@@ -9,6 +9,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Widget};
 
 use jiff::fmt::strtime;
 use jiff::tz::TimeZone;
+use jiff::Timestamp;
 
 use crate::i18n::{tr, Msg};
 use crate::output::{summary_text, HistoryEntry, OutputFilter, OutputPanelState, RunStatus};
@@ -76,9 +77,21 @@ fn clean(s: &str) -> String {
         .collect()
 }
 
-fn row_text(e: &HistoryEntry, width: u16, tz: &TimeZone) -> String {
-    let local = e.at.to_zoned_datetime(tz.clone());
-    let time = strtime::format("%H:%M:%S", &local).unwrap_or_default();
+/// When an entry ran, in `tz`: `HH:MM:SS` for today, `YYYY-MM-DD HH:MM`
+/// for older entries.
+fn time_label(at: Timestamp, now: Timestamp, tz: &TimeZone) -> String {
+    let local = at.to_zoned_datetime(tz.clone());
+    let today = now.to_zoned_datetime(tz.clone()).date();
+    let fmt = if local.date() == today {
+        "%H:%M:%S"
+    } else {
+        "%Y-%m-%d %H:%M"
+    };
+    strtime::format(fmt, &local).unwrap_or_default()
+}
+
+fn row_text(e: &HistoryEntry, width: u16, now: Timestamp, tz: &TimeZone) -> String {
+    let time = time_label(e.at, now, tz);
     let conn = clean(&e.connection_name);
     let tail = format!("{} ms  {}", e.duration_ms, clean(&summary_text(e)));
     let tail_w = crate::result::text_width(&tail);
@@ -129,6 +142,7 @@ impl Widget for OutputPanel<'_> {
         }
         let h = inner.height as usize;
         let tz = TimeZone::system();
+        let now = Timestamp::now();
         let selected = s.selected.min(rows.len() - 1);
         let offset = (selected + 1).saturating_sub(h);
         for (row, (i, e)) in rows.iter().enumerate().skip(offset).take(h).enumerate() {
@@ -143,7 +157,7 @@ impl Widget for OutputPanel<'_> {
                 buf.set_style(rect, Style::default().bg(t.selection_bg));
                 style = style.bg(t.selection_bg);
             }
-            Line::styled(row_text(e, inner.width, &tz), style).render(rect, buf);
+            Line::styled(row_text(e, inner.width, now, &tz), style).render(rect, buf);
         }
     }
 }
@@ -191,6 +205,20 @@ mod tests {
         let ctrl = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL);
         st.handle_key(ctrl, None);
         assert_eq!(st.visible().len(), 1);
+    }
+
+    #[test]
+    fn time_label_shows_the_date_for_older_entries() {
+        let tz = TimeZone::fixed(jiff::tz::offset(-3));
+        let at: Timestamp = "2026-11-28T12:34:56Z".parse().unwrap();
+        // Same local day: time only, with seconds.
+        let now: Timestamp = "2026-11-28T20:00:00Z".parse().unwrap();
+        assert_eq!(time_label(at, now, &tz), "09:34:56");
+        // Another local day (here: just after local midnight): date and time.
+        let now: Timestamp = "2026-11-29T03:00:01Z".parse().unwrap();
+        assert_eq!(time_label(at, now, &tz), "2026-11-28 09:34");
+        let old: Timestamp = "2025-01-02T03:04:05Z".parse().unwrap();
+        assert_eq!(time_label(old, now, &tz), "2025-01-02 00:04");
     }
 
     #[test]
