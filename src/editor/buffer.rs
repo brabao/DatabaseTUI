@@ -1,7 +1,7 @@
 //! Rope-backed text buffer with selection, motions and undo/redo.
 //!
-//! Every text mutation goes through the private [`Buffer::edit`] primitive,
-//! which records an [`Edit`] on the undo stack. Columns are counted in
+//! Every text mutation goes through the private `Buffer::edit` primitive,
+//! which records an `Edit` on the undo stack. Columns are counted in
 //! Unicode scalar values (chars), never bytes or display cells. The buffer
 //! only ever contains `\n` line endings: inserted text is normalized.
 

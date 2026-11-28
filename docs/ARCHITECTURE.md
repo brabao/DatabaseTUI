@@ -8,29 +8,43 @@ section numbers below refer to it.
 
 | Module | Responsibility |
 |---|---|
-| `app` | Global state, event loop, actions, focus |
-| `ui` | Layout, panels, modals, theme |
-| `editor` | Text buffer, cursor, selection, undo/redo, highlighting |
-| `keymap` | Standard and vim key schemes |
-| `output` | Execution history (Output panel and persistence) |
-| `db` | `Driver`/`Session` traits, neutral types, one file per driver |
-| `workspace` | File explorer and file I/O |
-| `config` | Connections, preferences |
-| `paths` | Config, data and workspace directories (`DATABASETUI_HOME` override) |
+| `app` | The `App` state machine: tabs, layout and focus, global keys (`app::keys`, the source of the help and status bar), running statements, the history writer task, drawing |
+| `ui` | Panel widgets and their local key handling (Files, Databases tree, Result grid, Output, tabs bar, status bar), modals, theme |
+| `editor` | Rope buffer, cursor, selection, undo/redo, the standard keymap (`editor::keymap`) and the highlighted view |
+| `sql` | Tolerant lexer (highlighting), statement splitting, "statement under the cursor", classification |
+| `db` | `Driver`/`Session` traits, neutral types, the per-tab session worker (`db::worker`), one file per driver |
+| `metadata` | Client-side metadata cache per connection (schemas, tables, columns, keys) |
+| `result` | Paged result set and grid cursor state |
+| `output` | Execution history: the `history.sqlite` store and the Output panel state |
+| `workspace` | Sandboxed SQL folder: listing and file I/O |
+| `config` | Saved connections (and, later, preferences) |
+| `paths` | Config, data and workspace directories (`DATABASETUI_HOME` override), user-typed paths |
 | `i18n` | Locales (`en`, `pt-BR`) and message lookup |
 
-Further modules (`format`, `plan`, `completion`, `ssh`, `export`) arrive in later milestones.
+Further modules (vim keymap, `format`, `plan`, `completion`, `ssh`, `export`) arrive in
+later milestones.
 
 ## Concurrency model (spec §7.3)
 
-- The main thread runs the UI loop: it reads terminal events, dispatches actions and
-  draws. It never performs database or network I/O.
-- Each session (an editor tab bound to a connection) is a tokio task that receives
-  commands (`Execute`, `Cancel`, `FetchMore`, `LoadMetadata`, ...) over one channel
-  and sends events (`Rows`, `Done`, `Error`, ...) over another.
+- The main thread runs the UI loop: it drains one `std::sync::mpsc` channel of
+  `AppEvent`s (terminal input from a dedicated input thread, worker events, history
+  updates, ticks), updates the `App` and draws. It never performs database or network
+  I/O and never blocks on a worker.
+- Each session (an editor tab bound to a connection) is a tokio task, the session
+  worker in `db::worker`. It receives `SessionCommand`s (`Execute`, `FetchMore`,
+  `Cancel`, `LoadMetadata`, `Close`) and reports `SessionEvent`s (`Connected` /
+  `ConnectFailed`, then per statement `Started`, `Columns`, `Rows`, and `Done` or
+  `Failed`; `Metadata` answers). The full event protocol (paging by 500 rows, which
+  statement waits for `FetchMore`, what a cancelled or superseded statement reports)
+  is documented at the top of [`src/db/worker.rs`](../src/db/worker.rs).
 - Every tab owns its own physical connection, so transactions and session variables
-  never leak between tabs.
-- Cancellation uses each database's native mechanism, not just dropping the future.
+  never leak between tabs. The Databases tree uses separate per-connection workers
+  for metadata.
+- Execution history is written by its own tokio task (`app::history`), fed over a
+  channel, so a slow disk never stalls the UI.
+- Cancellation uses each database's native mechanism (for SQLite,
+  `sqlite3_interrupt`, repeated until the statement returns), not just dropping the
+  future.
 
 ## Driver trait (spec §7.4)
 

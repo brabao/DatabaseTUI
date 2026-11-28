@@ -19,7 +19,7 @@
 //!    neither `Columns` nor `Rows`.
 //! 3. `Rows { complete: false }` as row batches arrive, until [`PAGE_SIZE`]
 //!    rows of the current page were delivered. The worker then stops reading
-//!    the session's [`RowSink`] (applying backpressure to the driver) until a
+//!    the session's [`RowSink`](super::types::RowSink) (applying backpressure to the driver) until a
 //!    [`SessionCommand::FetchMore`] opens another page.
 //! 4. When the result set ends, a final `Rows { complete: true }` (its `rows`
 //!    may be empty). It is only sent when `Columns` was sent.

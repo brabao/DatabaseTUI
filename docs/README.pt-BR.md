@@ -23,7 +23,8 @@ cargo run --release
 ```
 
 Para experimentar com dados de exemplo, crie um banco SQLite de demonstração (50 clientes,
-1200 pedidos) e adicione-o no painel Bancos com `a`:
+1200 pedidos) e adicione-o no painel Bancos com `a` (o caminho pode começar com `~`;
+caminhos relativos são resolvidos a partir do diretório atual):
 
 ```sh
 scripts/demo-db.sh /tmp/demo.sqlite   # usa o sqlite3, ou `cargo run --example demo_db` se não houver
@@ -68,6 +69,16 @@ Teclas locais de cada painel (também listadas na ajuda, `F12`):
 A Saída registra um `SELECT` grande na primeira página como `500+ linhas` (como no
 DataGrip); o título da grade de Resultado mostra a contagem completa depois que todas as
 páginas forem carregadas (role até o fim, por exemplo com `Ctrl+End`).
+
+### Limitações conhecidas
+
+- Os statements são separados por `;` e linhas em branco, sem um parser SQL completo;
+  por isso o corpo de um `CREATE TRIGGER ... BEGIN ...; END` (ou qualquer statement com
+  `;` ou linha em branco) é dividido em pedaços inválidos.
+- Quando uma seleção executa vários statements, um `SELECT` que não é o último para na
+  primeira página de 500 linhas (registrado como `500+ linhas`) para não segurar os
+  seguintes; execute-o sozinho para percorrer todas as linhas. Escritas com `RETURNING`
+  sempre vão até o fim.
 
 ### Idioma
 

@@ -17,3 +17,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Execution history in the Output panel, persisted in `history.sqlite` (5,000 entries).
 - Help dialog and status bar generated from the global shortcut table.
 - `scripts/demo-db.sh` and `examples/demo_db.rs` to create a demo SQLite database.
+
+### Changed
+
+- Dates and times use `jiff` instead of the unmaintained `chrono` (RUSTSEC-2026-0543).
+- `F1`–`F4` / `Alt+1`–`Alt+4` show and focus a hidden panel, focus a visible one and hide
+  it only when it already has focus.
+- The help dialog also lists the Files, Databases and Output keys, and scrolls.
+- The Output shows the date of entries from previous days.
+- The minimum supported Rust version is declared (`rust-version = "1.94"`).
+
+### Fixed
+
+- A multi-statement run no longer stalls behind a paged `SELECT` that is not its last
+  statement: that query stops at its first page and the following statements run.
+- A connection failure is recorded in the Output instead of being lost.
+- The Result title reads `500+ rows` like the Output, keeps the `+` after `F9` stops a
+  paged result, and no longer shows `0 ms` while the time is unknown.
+- SQLite paths in the connection form expand a leading `~` and are made absolute.
+- Saving a file deleted outside dbtui recreates it; saves keep the file's permissions
+  and never write through a leftover temporary file.
+- Metadata errors in the Databases tree are localized.

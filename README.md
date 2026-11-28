@@ -23,7 +23,8 @@ cargo run --release
 ```
 
 To try it with sample data, create a demo SQLite database (50 customers, 1200 orders)
-and add it from the Databases panel with `a`:
+and add it from the Databases panel with `a` (the path may start with `~`; relative paths
+are resolved against the current directory):
 
 ```sh
 scripts/demo-db.sh /tmp/demo.sqlite   # uses sqlite3, or falls back to `cargo run --example demo_db`
@@ -68,6 +69,16 @@ Panel-local keys (also listed in the help, `F12`):
 The Output records a large `SELECT` at its first page as `500+ rows` (like DataGrip);
 the Result grid title shows the full count once all pages have been loaded (scroll to
 the end, e.g. with `Ctrl+End`).
+
+### Known limitations
+
+- Statements are split on `;` and blank lines without a full SQL parser, so a
+  `CREATE TRIGGER ... BEGIN ...; END` body (or any statement containing `;` or a blank
+  line) is split into broken pieces.
+- When a selection runs several statements, a `SELECT` that is not the last one stops
+  after its first page of 500 rows (recorded as `500+ rows`) so the statements after
+  it are not held up; run it on its own to page through all of its rows. Writes with
+  `RETURNING` always run to completion.
 
 ### Language
 

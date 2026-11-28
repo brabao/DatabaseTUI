@@ -10,6 +10,10 @@ use crate::db::types::StatementKind;
 /// Statements are separated by `;` outside strings and comments, and by blank
 /// lines. Ranges are byte ranges without surrounding whitespace and without the
 /// `;`. Segments holding only whitespace and comments are dropped.
+///
+/// Known limitation: splitting is lexical, so a statement whose body contains
+/// `;` (e.g. `CREATE TRIGGER ... BEGIN ...; ...; END`) or a blank line is split
+/// into broken pieces. A real parser will handle these in a later milestone.
 pub fn split_statements(src: &str, dialect: Dialect) -> Vec<Range<usize>> {
     let mut out = Vec::new();
     // Start and end of the significant span of the current segment.
