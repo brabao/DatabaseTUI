@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use databasetui::app::event::AppEvent;
+use databasetui::app::layout::Focus;
 use databasetui::app::{App, Control};
 use databasetui::db::types::Value;
 use databasetui::db::worker::SessionEvent;
@@ -362,18 +363,28 @@ fn toggle_panels() {
         "{s}"
     );
 
+    // A visible panel is focused first, then hidden by a second press.
+    t.plain(KeyCode::F(1));
+    assert_eq!(t.app.focus(), Focus::Files);
+    assert!(t.screen().contains(&files));
     t.plain(KeyCode::F(1));
     assert!(!t.screen().contains(&files));
+    assert_eq!(t.app.focus(), Focus::Editor);
+    t.plain(KeyCode::F(2));
     t.plain(KeyCode::F(2));
     assert!(!t.screen().contains(&dbs));
+    t.plain(KeyCode::F(3));
     t.plain(KeyCode::F(3));
     let s = t.screen();
     assert!(!s.contains(&result), "{s}");
 
-    // Restore everything, then use fullscreen.
+    // A hidden panel is shown and focused at once.
     t.plain(KeyCode::F(1));
-    t.plain(KeyCode::F(2));
+    assert_eq!(t.app.focus(), Focus::Files);
+    t.key(KeyCode::Char('2'), KeyModifiers::ALT);
+    assert_eq!(t.app.focus(), Focus::Databases);
     t.plain(KeyCode::F(3));
+    assert_eq!(t.app.focus(), Focus::Bottom);
     let s = t.screen();
     assert!(
         s.contains(&files) && s.contains(&dbs) && s.contains(&result),

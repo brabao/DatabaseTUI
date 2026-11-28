@@ -142,6 +142,34 @@ pub enum Msg {
     KeyFocusMove,
     /// Key help: back to editor.
     KeyBackToEditor,
+    /// Help section title of the global shortcuts.
+    HelpGlobal,
+    /// Key help (Files): open a file or expand a folder.
+    KeyOpenExpand,
+    /// Key help (Files, Databases): collapse or go to the parent.
+    KeyCollapse,
+    /// Key help (Files): new file.
+    KeyNewFile,
+    /// Key help (Files): new folder.
+    KeyNewFolder,
+    /// Key help (Files): rename.
+    KeyRename,
+    /// Key help (Files): delete.
+    KeyDelete,
+    /// Key help (Databases): expand a node.
+    KeyExpand,
+    /// Key help (Databases): new connection.
+    KeyNewConnection,
+    /// Key help (Databases): edit the connection.
+    KeyEditConnection,
+    /// Key help (Databases): delete the connection.
+    KeyDeleteConnection,
+    /// Key help (Databases): reload the connection's metadata.
+    KeyReloadConnection,
+    /// Key help (Output): open the SQL in a new console.
+    KeyReopenSql,
+    /// Key help (Output): switch the filter.
+    KeyOutputFilter,
     /// Shown when there is no statement to run.
     NoStatement,
     /// Shown when cancelling while nothing runs.
@@ -318,14 +346,14 @@ fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::KeyQuit) => "Sair",
         (Locale::En, Msg::KeyHelp) => "Help",
         (Locale::PtBr, Msg::KeyHelp) => "Ajuda",
-        (Locale::En, Msg::KeyToggleFiles) => "Toggle Files",
-        (Locale::PtBr, Msg::KeyToggleFiles) => "Alternar Arquivos",
-        (Locale::En, Msg::KeyToggleDatabases) => "Toggle Databases",
-        (Locale::PtBr, Msg::KeyToggleDatabases) => "Alternar Bancos",
-        (Locale::En, Msg::KeyToggleResult) => "Toggle Result",
-        (Locale::PtBr, Msg::KeyToggleResult) => "Alternar Resultado",
-        (Locale::En, Msg::KeyToggleOutput) => "Toggle Output",
-        (Locale::PtBr, Msg::KeyToggleOutput) => "Alternar Saída",
+        (Locale::En, Msg::KeyToggleFiles) => "Files: show, focus, hide",
+        (Locale::PtBr, Msg::KeyToggleFiles) => "Arquivos: mostrar, focar, ocultar",
+        (Locale::En, Msg::KeyToggleDatabases) => "Databases: show, focus, hide",
+        (Locale::PtBr, Msg::KeyToggleDatabases) => "Bancos: mostrar, focar, ocultar",
+        (Locale::En, Msg::KeyToggleResult) => "Result: show, focus, hide",
+        (Locale::PtBr, Msg::KeyToggleResult) => "Resultado: mostrar, focar, ocultar",
+        (Locale::En, Msg::KeyToggleOutput) => "Output: show, focus, hide",
+        (Locale::PtBr, Msg::KeyToggleOutput) => "Saída: mostrar, focar, ocultar",
         (Locale::En, Msg::KeyFullscreen) => "Editor fullscreen",
         (Locale::PtBr, Msg::KeyFullscreen) => "Editor em tela cheia",
         (Locale::En, Msg::KeyFocusCycle) => "Cycle focus (outside editor)",
@@ -334,6 +362,34 @@ fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::KeyFocusMove) => "Mover foco",
         (Locale::En, Msg::KeyBackToEditor) => "Back to editor",
         (Locale::PtBr, Msg::KeyBackToEditor) => "Voltar ao editor",
+        (Locale::En, Msg::HelpGlobal) => "Global",
+        (Locale::PtBr, Msg::HelpGlobal) => "Globais",
+        (Locale::En, Msg::KeyOpenExpand) => "Open file / expand folder",
+        (Locale::PtBr, Msg::KeyOpenExpand) => "Abrir arquivo / expandir pasta",
+        (Locale::En, Msg::KeyCollapse) => "Collapse / go to parent",
+        (Locale::PtBr, Msg::KeyCollapse) => "Recolher / ir ao pai",
+        (Locale::En, Msg::KeyNewFile) => "New file",
+        (Locale::PtBr, Msg::KeyNewFile) => "Novo arquivo",
+        (Locale::En, Msg::KeyNewFolder) => "New folder",
+        (Locale::PtBr, Msg::KeyNewFolder) => "Nova pasta",
+        (Locale::En, Msg::KeyRename) => "Rename",
+        (Locale::PtBr, Msg::KeyRename) => "Renomear",
+        (Locale::En, Msg::KeyDelete) => "Delete",
+        (Locale::PtBr, Msg::KeyDelete) => "Excluir",
+        (Locale::En, Msg::KeyExpand) => "Expand",
+        (Locale::PtBr, Msg::KeyExpand) => "Expandir",
+        (Locale::En, Msg::KeyNewConnection) => "New connection",
+        (Locale::PtBr, Msg::KeyNewConnection) => "Nova conexão",
+        (Locale::En, Msg::KeyEditConnection) => "Edit connection",
+        (Locale::PtBr, Msg::KeyEditConnection) => "Editar conexão",
+        (Locale::En, Msg::KeyDeleteConnection) => "Delete connection",
+        (Locale::PtBr, Msg::KeyDeleteConnection) => "Excluir conexão",
+        (Locale::En, Msg::KeyReloadConnection) => "Reload metadata",
+        (Locale::PtBr, Msg::KeyReloadConnection) => "Recarregar metadados",
+        (Locale::En, Msg::KeyReopenSql) => "Open SQL in a new console",
+        (Locale::PtBr, Msg::KeyReopenSql) => "Abrir SQL em novo console",
+        (Locale::En, Msg::KeyOutputFilter) => "Filter: all / tab's connection",
+        (Locale::PtBr, Msg::KeyOutputFilter) => "Filtro: todas / conexão da aba",
         (Locale::En, Msg::NoStatement) => "No statement under the cursor",
         (Locale::PtBr, Msg::NoStatement) => "Nenhum statement sob o cursor",
         (Locale::En, Msg::NothingRunning) => "Nothing is running",
@@ -430,8 +486,8 @@ fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::No) => "não",
         (Locale::En, Msg::HelpTitle) => "Keyboard shortcuts",
         (Locale::PtBr, Msg::HelpTitle) => "Atalhos de teclado",
-        (Locale::En, Msg::HelpHint) => "Esc close",
-        (Locale::PtBr, Msg::HelpHint) => "Esc fechar",
+        (Locale::En, Msg::HelpHint) => "↑↓ PgUp/PgDn scroll  Esc close",
+        (Locale::PtBr, Msg::HelpHint) => "↑↓ PgUp/PgDn rolar  Esc fechar",
     }
 }
 

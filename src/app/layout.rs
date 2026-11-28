@@ -115,6 +115,48 @@ impl Visibility {
     }
 }
 
+/// A panel addressed by `F1`–`F4` / `Alt+1`–`Alt+4`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelKey {
+    /// `F1` / `Alt+1`.
+    Files,
+    /// `F2` / `Alt+2`.
+    Databases,
+    /// `F3` / `Alt+3` (Result) and `F4` / `Alt+4` (Output), which share the
+    /// bottom dock.
+    Bottom(BottomTab),
+}
+
+/// Applies a panel key: a hidden panel is shown and focused (leaving
+/// fullscreen if needed), a visible but unfocused one is focused, and a
+/// visible, focused one is hidden. Returns the new focus.
+pub fn panel_key(v: &mut Visibility, focus: Focus, panel: PanelKey) -> Focus {
+    let target = match panel {
+        PanelKey::Files => Focus::Files,
+        PanelKey::Databases => Focus::Databases,
+        PanelKey::Bottom(_) => Focus::Bottom,
+    };
+    let shown = match panel {
+        PanelKey::Bottom(tab) => v.is_visible(target) && v.bottom == Some(tab),
+        _ => v.is_visible(target),
+    };
+    if shown && focus == target {
+        match panel {
+            PanelKey::Files => v.files = false,
+            PanelKey::Databases => v.databases = false,
+            PanelKey::Bottom(_) => v.bottom = None,
+        }
+        return clamp_focus(focus, v);
+    }
+    v.fullscreen = false;
+    match panel {
+        PanelKey::Files => v.files = true,
+        PanelKey::Databases => v.databases = true,
+        PanelKey::Bottom(tab) => v.bottom = Some(tab),
+    }
+    target
+}
+
 /// Screen regions computed from the terminal area and [`Visibility`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rects {
@@ -323,6 +365,53 @@ mod tests {
         assert_eq!(v.bottom, None);
         v.toggle_bottom(BottomTab::Result);
         assert_eq!(v.bottom, Some(BottomTab::Result));
+    }
+
+    #[test]
+    fn panel_keys_show_focus_then_hide() {
+        let mut v = Visibility::default();
+        // Visible but unfocused: focus it.
+        let f = panel_key(&mut v, Focus::Editor, PanelKey::Files);
+        assert_eq!((f, v.files), (Focus::Files, true));
+        // Visible and focused: hide it, focus falls back to the editor.
+        let f = panel_key(&mut v, f, PanelKey::Files);
+        assert_eq!((f, v.files), (Focus::Editor, false));
+        // Hidden: show and focus.
+        let f = panel_key(&mut v, f, PanelKey::Files);
+        assert_eq!((f, v.files), (Focus::Files, true));
+        let f = panel_key(&mut v, f, PanelKey::Databases);
+        assert_eq!((f, v.databases), (Focus::Databases, true));
+        let f = panel_key(&mut v, f, PanelKey::Databases);
+        assert_eq!((f, v.databases), (Focus::Editor, false));
+    }
+
+    #[test]
+    fn panel_keys_share_the_bottom_dock() {
+        let mut v = Visibility::default();
+        assert_eq!(v.bottom, Some(BottomTab::Result));
+        // Output is not shown: switch the dock to it and focus it.
+        let f = panel_key(&mut v, Focus::Editor, PanelKey::Bottom(BottomTab::Output));
+        assert_eq!((f, v.bottom), (Focus::Bottom, Some(BottomTab::Output)));
+        // Result is not shown either (the dock holds Output): same rule.
+        let f = panel_key(&mut v, f, PanelKey::Bottom(BottomTab::Result));
+        assert_eq!((f, v.bottom), (Focus::Bottom, Some(BottomTab::Result)));
+        // Shown and focused: hide the dock.
+        let f = panel_key(&mut v, f, PanelKey::Bottom(BottomTab::Result));
+        assert_eq!((f, v.bottom), (Focus::Editor, None));
+        let f = panel_key(&mut v, f, PanelKey::Bottom(BottomTab::Result));
+        assert_eq!((f, v.bottom), (Focus::Bottom, Some(BottomTab::Result)));
+        // Shown but unfocused: focus only.
+        let f = panel_key(&mut v, Focus::Files, PanelKey::Bottom(BottomTab::Result));
+        assert_eq!((f, v.bottom), (Focus::Bottom, Some(BottomTab::Result)));
+    }
+
+    #[test]
+    fn panel_key_leaves_fullscreen_to_show_the_panel() {
+        let mut v = Visibility::default();
+        v.toggle_fullscreen();
+        let f = panel_key(&mut v, Focus::Editor, PanelKey::Files);
+        assert_eq!(f, Focus::Files);
+        assert!(!v.fullscreen && v.is_visible(Focus::Files));
     }
 
     #[test]

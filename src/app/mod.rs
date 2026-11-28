@@ -43,7 +43,9 @@ use crate::ui::statusbar::MessageLevel;
 use crate::ui::Theme;
 use crate::workspace::{Workspace, WorkspaceError};
 use event::AppEvent;
-use layout::{clamp_focus, compute, next_focus, BottomTab, Focus, FocusDir, Visibility};
+use layout::{
+    clamp_focus, compute, next_focus, panel_key, BottomTab, Focus, FocusDir, PanelKey, Visibility,
+};
 use tabs::Tabs;
 
 /// Whether the main loop goes on.
@@ -251,6 +253,9 @@ impl App {
     fn on_key(&mut self, k: KeyEvent) -> Control {
         if let Some(m) = self.modal.as_mut() {
             let outcome = m.handle_key(k, self.store.connections.len());
+            if let Modal::Help { scroll } = m {
+                *scroll = (*scroll).min(crate::ui::modal::help_max_scroll(self.area));
+            }
             return self.on_modal_outcome(outcome);
         }
         if let Some(c) = self.global_key(k) {
@@ -288,18 +293,18 @@ impl App {
             (KeyCode::PageUp, _) if ctrl => self.tabs.prev(),
             (_, Some('s')) if ctrl => self.save_active(),
             (_, Some('q')) if ctrl => return Some(self.request_quit()),
-            (KeyCode::F(12), _) => self.modal = Some(Modal::Help),
+            (KeyCode::F(12), _) => self.modal = Some(Modal::Help { scroll: 0 }),
             (KeyCode::Char('?'), _) if !in_editor && !ctrl && !alt => {
-                self.modal = Some(Modal::Help)
+                self.modal = Some(Modal::Help { scroll: 0 })
             }
-            (KeyCode::F(1), _) => self.toggle(|v| v.toggle_files()),
-            (_, Some('1')) if alt => self.toggle(|v| v.toggle_files()),
-            (KeyCode::F(2), _) => self.toggle(|v| v.toggle_databases()),
-            (_, Some('2')) if alt => self.toggle(|v| v.toggle_databases()),
-            (KeyCode::F(3), _) => self.toggle(|v| v.toggle_bottom(BottomTab::Result)),
-            (_, Some('3')) if alt => self.toggle(|v| v.toggle_bottom(BottomTab::Result)),
-            (KeyCode::F(4), _) => self.toggle(|v| v.toggle_bottom(BottomTab::Output)),
-            (_, Some('4')) if alt => self.toggle(|v| v.toggle_bottom(BottomTab::Output)),
+            (KeyCode::F(1), _) => self.panel(PanelKey::Files),
+            (_, Some('1')) if alt => self.panel(PanelKey::Files),
+            (KeyCode::F(2), _) => self.panel(PanelKey::Databases),
+            (_, Some('2')) if alt => self.panel(PanelKey::Databases),
+            (KeyCode::F(3), _) => self.panel(PanelKey::Bottom(BottomTab::Result)),
+            (_, Some('3')) if alt => self.panel(PanelKey::Bottom(BottomTab::Result)),
+            (KeyCode::F(4), _) => self.panel(PanelKey::Bottom(BottomTab::Output)),
+            (_, Some('4')) if alt => self.panel(PanelKey::Bottom(BottomTab::Output)),
             (KeyCode::F(11), _) => self.toggle(|v| v.toggle_fullscreen()),
             (_, Some('m')) if alt => self.toggle(|v| v.toggle_fullscreen()),
             (KeyCode::Left, _) if alt => self.move_focus(FocusDir::Left),
@@ -312,6 +317,11 @@ impl App {
             _ => return None,
         }
         Some(Control::Continue)
+    }
+
+    /// `F1`–`F4` / `Alt+1`–`Alt+4`: show and focus, focus, or hide.
+    fn panel(&mut self, p: PanelKey) {
+        self.focus = panel_key(&mut self.vis, self.focus, p);
     }
 
     fn toggle(&mut self, f: impl FnOnce(&mut Visibility)) {

@@ -12,7 +12,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Widget, Wrap};
 
-use crate::app::keys::GLOBAL_KEYS;
+use crate::app::keys::{GLOBAL_KEYS, PANEL_KEYS};
 use crate::config::connections::{ConnectionConfig, ConnectionParams};
 use crate::db::types::DriverKind;
 use crate::i18n::{tr, Msg};
@@ -200,8 +200,11 @@ pub enum Modal {
         /// Highlighted connection index.
         selected: usize,
     },
-    /// Key bindings.
-    Help,
+    /// Key bindings: global ones, then one section per panel.
+    Help {
+        /// First line shown (the list is taller than small terminals).
+        scroll: usize,
+    },
 }
 
 /// What the app should do after a modal handled a key.
@@ -280,10 +283,21 @@ impl Modal {
                 _ => ModalOutcome::Stay,
             },
             Modal::ConnectionForm(form) => form_key(form, key),
-            Modal::Help => match key.code {
-                KeyCode::Enter | KeyCode::F(12) | KeyCode::Char('?') => ModalOutcome::Close,
-                _ => ModalOutcome::Stay,
-            },
+            Modal::Help { scroll } => {
+                *scroll = match key.code {
+                    KeyCode::Enter | KeyCode::F(12) | KeyCode::Char('?') => {
+                        return ModalOutcome::Close
+                    }
+                    KeyCode::Up => scroll.saturating_sub(1),
+                    KeyCode::Down => scroll.saturating_add(1),
+                    KeyCode::PageUp => scroll.saturating_sub(HELP_PAGE),
+                    KeyCode::PageDown => scroll.saturating_add(HELP_PAGE),
+                    KeyCode::Home => 0,
+                    KeyCode::End => usize::MAX,
+                    _ => *scroll,
+                };
+                ModalOutcome::Stay
+            }
         }
     }
 
@@ -359,7 +373,7 @@ impl ModalView<'_> {
             Modal::Prompt { .. } => (60, 5),
             Modal::ConnectionForm(_) => (70, 10),
             Modal::ConnectionPicker { .. } => (50, (self.connections.len() as u16).max(1) + 3),
-            Modal::Help => (64, GLOBAL_KEYS.len() as u16 + 3),
+            Modal::Help { .. } => (64, help_len().saturating_add(2)),
         };
         centered(area, w, h)
     }
@@ -414,14 +428,14 @@ impl Widget for ModalView<'_> {
             Modal::ConnectionForm(f) if f.editing.is_some() => tr(Msg::FormEditTitle).into(),
             Modal::ConnectionForm(_) => tr(Msg::FormNewTitle).into(),
             Modal::ConnectionPicker { .. } => tr(Msg::PickerTitle).into(),
-            Modal::Help => tr(Msg::HelpTitle).into(),
+            Modal::Help { .. } => tr(Msg::HelpTitle).into(),
         };
         let hint = match self.modal {
             Modal::Confirm { .. } => tr(Msg::ConfirmHint),
             Modal::Prompt { .. } => tr(Msg::PromptHint),
             Modal::ConnectionForm(_) => tr(Msg::FormHint),
             Modal::ConnectionPicker { .. } => tr(Msg::PickerHint),
-            Modal::Help => tr(Msg::HelpHint),
+            Modal::Help { .. } => tr(Msg::HelpHint),
         };
         Clear.render(rect, buf);
         let block = Block::default()
@@ -468,20 +482,59 @@ impl Widget for ModalView<'_> {
                         .collect()
                 }
             }
-            Modal::Help => GLOBAL_KEYS
-                .iter()
-                .map(|(k, m)| {
-                    Line::from(vec![
-                        Span::styled(format!("{k:<18}"), Style::default().fg(t.accent)),
-                        Span::styled(tr(*m), text),
-                    ])
-                })
-                .collect(),
+            Modal::Help { .. } => help_lines(t),
+        };
+        let scroll = match self.modal {
+            Modal::Help { scroll } => {
+                let max = lines.len().saturating_sub(inner.height as usize);
+                u16::try_from((*scroll).min(max)).unwrap_or(u16::MAX)
+            }
+            _ => 0,
         };
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
+            .scroll((scroll, 0))
             .render(inner, buf);
     }
+}
+
+/// Lines scrolled by PageUp/PageDown in the help.
+const HELP_PAGE: usize = 10;
+
+/// The help text: global keys, then a section per panel.
+fn help_lines(t: &Theme) -> Vec<Line<'static>> {
+    let heading = |m: Msg| {
+        Line::styled(
+            tr(m),
+            Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+        )
+    };
+    let entry = |k: &str, m: Msg| {
+        Line::from(vec![
+            Span::styled(format!("  {k:<16}"), Style::default().fg(t.accent)),
+            Span::styled(tr(m), Style::default().fg(t.text)),
+        ])
+    };
+    let mut out = vec![heading(Msg::HelpGlobal)];
+    out.extend(GLOBAL_KEYS.iter().map(|(k, m)| entry(k, *m)));
+    for (title, keys) in PANEL_KEYS {
+        out.push(Line::raw(""));
+        out.push(heading(*title));
+        out.extend(keys.iter().map(|(k, m)| entry(k, *m)));
+    }
+    out
+}
+
+/// Number of lines of the help text.
+fn help_len() -> u16 {
+    let n = 1 + GLOBAL_KEYS.len() + PANEL_KEYS.iter().map(|(_, k)| k.len() + 2).sum::<usize>();
+    u16::try_from(n).unwrap_or(u16::MAX)
+}
+
+/// Largest useful [`Modal::Help`] scroll in a frame of `area`.
+pub fn help_max_scroll(area: Rect) -> usize {
+    let h = centered(area, 64, help_len().saturating_add(2)).height;
+    usize::from(help_len()).saturating_sub(usize::from(h.saturating_sub(2)))
 }
 
 fn form_lines(f: &ConnectionFormState, t: &Theme) -> Vec<Line<'static>> {
@@ -754,17 +807,64 @@ mod tests {
     #[test]
     fn help_lists_every_key_and_tiny_areas_are_safe() {
         init(Locale::PtBr);
-        let text = render(&Modal::Help, &[]);
-        for (k, _) in GLOBAL_KEYS {
-            assert!(text.contains(k), "{k}");
-        }
-        let mut buf = Buffer::empty(Rect::new(0, 0, 3, 2));
+        let help = Modal::Help { scroll: 0 };
+        let area = Rect::new(0, 0, 100, 60);
+        let mut buf = Buffer::empty(area);
         let theme = Theme::default();
         ModalView {
-            modal: &Modal::Help,
+            modal: &help,
+            connections: &[],
+            theme: &theme,
+        }
+        .render(area, &mut buf);
+        let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+        for (k, m) in GLOBAL_KEYS {
+            assert!(text.contains(k) && text.contains(tr(*m)), "{k}");
+        }
+        assert!(text.contains(tr(Msg::HelpGlobal)));
+        for (title, keys) in PANEL_KEYS {
+            assert!(text.contains(tr(*title)), "{}", tr(*title));
+            for (_, m) in *keys {
+                assert!(text.contains(tr(*m)), "{}", tr(*m));
+            }
+        }
+        let mut buf = Buffer::empty(Rect::new(0, 0, 3, 2));
+        ModalView {
+            modal: &help,
             connections: &[],
             theme: &theme,
         }
         .render(Rect::new(0, 0, 3, 2), &mut buf);
+    }
+
+    #[test]
+    fn help_scrolls_to_the_panel_sections_on_small_terminals() {
+        init(Locale::PtBr);
+        let area = Rect::new(0, 0, 80, 24);
+        let theme = Theme::default();
+        let draw = |m: &Modal| {
+            let mut buf = Buffer::empty(area);
+            ModalView {
+                modal: m,
+                connections: &[],
+                theme: &theme,
+            }
+            .render(area, &mut buf);
+            buf.content().iter().map(|c| c.symbol()).collect::<String>()
+        };
+        let last = tr(Msg::KeyOutputFilter);
+        let mut m = Modal::Help { scroll: 0 };
+        assert!(!draw(&m).contains(last));
+        assert!(help_max_scroll(area) > 0);
+        assert_eq!(m.handle_key(key(KeyCode::Down), 0), ModalOutcome::Stay);
+        assert_eq!(m, Modal::Help { scroll: 1 });
+        m.handle_key(key(KeyCode::End), 0);
+        assert!(draw(&m).contains(last));
+        m.handle_key(key(KeyCode::Home), 0);
+        assert_eq!(m, Modal::Help { scroll: 0 });
+        assert!(draw(&m).contains(tr(Msg::HelpGlobal)));
+        assert_eq!(m.handle_key(key(KeyCode::Enter), 0), ModalOutcome::Close);
+        // A tall frame shows everything: nothing to scroll.
+        assert_eq!(help_max_scroll(Rect::new(0, 0, 100, 60)), 0);
     }
 }

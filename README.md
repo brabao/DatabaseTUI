@@ -46,16 +46,19 @@ Then press `F6` to choose that connection for the current tab, type
 | `Ctrl+S` | Save |
 | `Ctrl+Q` | Quit |
 | `F12 / ?` | Help |
-| `F1 / Alt+1` | Toggle Files |
-| `F2 / Alt+2` | Toggle Databases |
-| `F3 / Alt+3` | Toggle Result |
-| `F4 / Alt+4` | Toggle Output |
+| `F1 / Alt+1` | Files: show, focus, hide |
+| `F2 / Alt+2` | Databases: show, focus, hide |
+| `F3 / Alt+3` | Result: show, focus, hide |
+| `F4 / Alt+4` | Output: show, focus, hide |
 | `F11 / Alt+m` | Editor fullscreen |
 | `Tab / Shift+Tab` | Cycle focus (outside editor) |
 | `Alt+←→↑↓` | Move focus |
 | `Esc` | Back to editor |
 
-Panel-local keys:
+`F1`–`F4` (or `Alt+1`–`Alt+4`) show and focus a hidden panel, focus a visible one, and
+hide the panel when it already has focus. Result and Output share the bottom dock.
+
+Panel-local keys (also listed in the help, `F12`):
 
 - **Files:** `a` new file, `A` new directory, `r` rename, `d` delete, `Enter`/`→` open or
   expand, `←` collapse.

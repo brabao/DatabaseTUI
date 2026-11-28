@@ -46,16 +46,19 @@ Depois pressione `F6` para escolher essa conexão na aba atual, digite
 | `Ctrl+S` | Salvar |
 | `Ctrl+Q` | Sair |
 | `F12 / ?` | Ajuda |
-| `F1 / Alt+1` | Alternar Arquivos |
-| `F2 / Alt+2` | Alternar Bancos |
-| `F3 / Alt+3` | Alternar Resultado |
-| `F4 / Alt+4` | Alternar Saída |
+| `F1 / Alt+1` | Arquivos: mostrar, focar, ocultar |
+| `F2 / Alt+2` | Bancos: mostrar, focar, ocultar |
+| `F3 / Alt+3` | Resultado: mostrar, focar, ocultar |
+| `F4 / Alt+4` | Saída: mostrar, focar, ocultar |
 | `F11 / Alt+m` | Editor em tela cheia |
 | `Tab / Shift+Tab` | Mudar foco (fora do editor) |
 | `Alt+←→↑↓` | Mover foco |
 | `Esc` | Voltar ao editor |
 
-Teclas locais de cada painel:
+`F1`–`F4` (ou `Alt+1`–`Alt+4`) mostram e focam um painel oculto, focam um painel visível e
+ocultam o painel quando ele já está em foco. Resultado e Saída dividem o painel inferior.
+
+Teclas locais de cada painel (também listadas na ajuda, `F12`):
 
 - **Arquivos:** `a` novo arquivo, `A` nova pasta, `r` renomear, `d` excluir, `Enter`/`→` abrir
   ou expandir, `←` recolher.

@@ -25,6 +25,37 @@ pub const GLOBAL_KEYS: &[(&str, Msg)] = &[
     ("Esc", Msg::KeyBackToEditor),
 ];
 
+/// Shortcuts of the focused panel, one help section per panel:
+/// `(panel title, [(key label, action text)])`.
+pub const PANEL_KEYS: &[(Msg, &[(&str, Msg)])] = &[
+    (
+        Msg::FilesTitle,
+        &[
+            ("Enter / →", Msg::KeyOpenExpand),
+            ("←", Msg::KeyCollapse),
+            ("a", Msg::KeyNewFile),
+            ("A", Msg::KeyNewFolder),
+            ("r", Msg::KeyRename),
+            ("d", Msg::KeyDelete),
+        ],
+    ),
+    (
+        Msg::DbTreeTitle,
+        &[
+            ("Enter / →", Msg::KeyExpand),
+            ("←", Msg::KeyCollapse),
+            ("a", Msg::KeyNewConnection),
+            ("e", Msg::KeyEditConnection),
+            ("d", Msg::KeyDeleteConnection),
+            ("R", Msg::KeyReloadConnection),
+        ],
+    ),
+    (
+        Msg::OutputTitle,
+        &[("Enter", Msg::KeyReopenSql), ("f", Msg::KeyOutputFilter)],
+    ),
+];
+
 /// Key labels (in [`GLOBAL_KEYS`]) shown in the status-bar hint, in order.
 /// Help and Quit come first so they survive truncation on narrow terminals.
 const HINT_KEYS: &[&str] = &["F12 / ?", "Ctrl+Q", "F5 / Ctrl+Enter", "F6", "Ctrl+T"];
@@ -49,6 +80,17 @@ mod tests {
         for (i, (k, m)) in GLOBAL_KEYS.iter().enumerate() {
             assert!(!tr(*m).is_empty());
             assert!(GLOBAL_KEYS[i + 1..].iter().all(|(k2, _)| k2 != k));
+        }
+    }
+
+    #[test]
+    fn panel_keys_are_unique_per_panel_and_translated() {
+        for (title, keys) in PANEL_KEYS {
+            assert!(!tr(*title).is_empty());
+            for (i, (k, m)) in keys.iter().enumerate() {
+                assert!(!tr(*m).is_empty());
+                assert!(keys[i + 1..].iter().all(|(k2, _)| k2 != k), "{k}");
+            }
         }
     }
 
