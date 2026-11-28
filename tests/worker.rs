@@ -506,9 +506,12 @@ fn metadata_is_served_when_idle() {
     h.send(SessionCommand::LoadMetadata(MetadataRequest::Tables {
         schema: "main".into(),
     }));
-    let evs = collect_until(&rx, |e| matches!(e, SessionEvent::Metadata(_)), TIMEOUT);
+    let evs = collect_until(&rx, |e| matches!(e, SessionEvent::Metadata { .. }), TIMEOUT);
     match evs.last().unwrap() {
-        SessionEvent::Metadata(Ok(MetadataResponse::Tables { schema, tables })) => {
+        SessionEvent::Metadata {
+            request: MetadataRequest::Tables { .. },
+            result: Ok(MetadataResponse::Tables { schema, tables }),
+        } => {
             assert_eq!(schema, "main");
             assert_eq!(tables.len(), 1);
             assert_eq!(tables[0].name, "n");
@@ -519,9 +522,9 @@ fn metadata_is_served_when_idle() {
         schema: "main".into(),
         table: "n".into(),
     }));
-    let evs = collect_until(&rx, |e| matches!(e, SessionEvent::Metadata(_)), TIMEOUT);
+    let evs = collect_until(&rx, |e| matches!(e, SessionEvent::Metadata { .. }), TIMEOUT);
     assert!(
-        matches!(evs.last().unwrap(), SessionEvent::Metadata(Ok(MetadataResponse::Table(d))) if d.columns.len() == 1),
+        matches!(evs.last().unwrap(), SessionEvent::Metadata { request: MetadataRequest::Table { .. }, result: Ok(MetadataResponse::Table(d)) } if d.columns.len() == 1),
         "{evs:?}"
     );
 }
@@ -540,7 +543,7 @@ fn metadata_is_queued_while_page_pending() {
     exec(&h, 2, &["SELECT 42"]);
     let evs = collect_until(&rx, |e| is_end(e, 2), TIMEOUT);
     assert!(
-        matches!(&evs[0], SessionEvent::Metadata(Ok(MetadataResponse::Schemas(s))) if s[0].name == "main"),
+        matches!(&evs[0], SessionEvent::Metadata { request: MetadataRequest::Schemas, result: Ok(MetadataResponse::Schemas(s)) } if s[0].name == "main"),
         "{evs:?}"
     );
     assert!(is_done(evs.last().unwrap(), 2), "{evs:?}");
