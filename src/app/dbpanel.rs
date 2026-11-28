@@ -1,0 +1,179 @@
+//! Saved connections, the connection picker and the Databases tree with its
+//! per-connection metadata workers.
+
+use crossterm::event::KeyEvent;
+
+use super::{db_error_text, App};
+use crate::config::connections::ConnectionConfig;
+use crate::db::worker::{spawn_session, MetadataRequest, SessionCommand, SessionEvent, SessionId};
+use crate::i18n::{tr, trf, Msg};
+use crate::ui::db_tree::{DbTreeAction, NodeKey};
+use crate::ui::modal::{ConnectionFormState, Modal, ModalAction};
+use crate::ui::statusbar::MessageLevel;
+
+impl App {
+    /// Opens the connection picker; `run_after` executes once one is chosen.
+    pub(super) fn open_picker(&mut self, run_after: bool) {
+        let current = self.tabs.active().connection_id.as_deref();
+        let selected = current
+            .and_then(|id| self.store.connections.iter().position(|c| c.id == id))
+            .unwrap_or(0);
+        self.run_after_pick = run_after;
+        self.modal = Some(Modal::ConnectionPicker { selected });
+    }
+
+    /// Uses connection `index` for the active tab (reconnecting on change).
+    pub(super) fn pick_connection(&mut self, index: usize) {
+        let Some(id) = self.store.connections.get(index).map(|c| c.id.clone()) else {
+            return;
+        };
+        let tab = self.tabs.active_mut();
+        if tab.connection_id.as_deref() != Some(id.as_str()) {
+            tab.close_session();
+            tab.connection_id = Some(id);
+        }
+        if std::mem::take(&mut self.run_after_pick) {
+            self.execute();
+        }
+    }
+
+    pub(super) fn tree_key(&mut self, k: KeyEvent) {
+        match self.tree.handle_key(k, &self.cache) {
+            DbTreeAction::None => {}
+            DbTreeAction::Request { conn, request } => self.request_metadata(&conn, request),
+            DbTreeAction::NewConnection => {
+                self.modal = Some(Modal::ConnectionForm(ConnectionFormState::default()));
+            }
+            DbTreeAction::Edit(id) => {
+                if let Some(c) = self.store.get(&id) {
+                    self.modal = Some(Modal::ConnectionForm(ConnectionFormState::edit(c)));
+                }
+            }
+            DbTreeAction::Delete(id) => {
+                if let Some(c) = self.store.get(&id) {
+                    self.modal = Some(Modal::Confirm {
+                        title: tr(Msg::DeleteTitle).to_string(),
+                        message: trf(Msg::DeleteConnection, &[("name", &c.name)]),
+                        on_yes: ModalAction::DeleteConnection(id),
+                    });
+                }
+            }
+            DbTreeAction::Reload(id) => {
+                self.cache.clear(&id);
+                self.tree.reset_conn(&id);
+                if let Some((conn, request)) = self.tree.toggle(&NodeKey::Conn(id), &self.cache) {
+                    self.request_metadata(&conn, request);
+                }
+            }
+        }
+    }
+
+    /// Sends `request` to the metadata worker of `conn`, starting it if needed.
+    fn request_metadata(&mut self, conn: &str, request: MetadataRequest) {
+        if !self.meta.contains_key(conn) {
+            let Some(cfg) = self.store.get(conn).cloned() else {
+                return;
+            };
+            let id = self.next_session_id();
+            let handle = spawn_session(&self.rt, id, cfg, self.session_tx.clone());
+            self.meta.insert(conn.to_string(), handle);
+        }
+        if let Some(h) = self.meta.get(conn) {
+            h.send(SessionCommand::LoadMetadata(request));
+        }
+    }
+
+    /// Connection id of the metadata worker with this session id.
+    pub(super) fn meta_conn(&self, id: SessionId) -> Option<String> {
+        self.meta
+            .iter()
+            .find(|(_, h)| h.id == id)
+            .map(|(c, _)| c.clone())
+    }
+
+    pub(super) fn on_meta_event(&mut self, conn: &str, ev: SessionEvent) {
+        match ev {
+            SessionEvent::Metadata { request, result } => {
+                if let Ok(resp) = &result {
+                    self.cache.apply(conn, resp.clone());
+                }
+                self.tree.on_metadata(conn, &request, &result);
+            }
+            SessionEvent::ConnectFailed(e) => {
+                // The worker stopped; expanding again starts a new one.
+                self.meta.remove(conn);
+                let msg = db_error_text(&e);
+                self.tree.set_conn_error(conn, msg.clone());
+                self.set_status(msg, MessageLevel::Error);
+            }
+            _ => {}
+        }
+    }
+
+    /// Stops the metadata worker of `conn` and forgets its tree state, and
+    /// disconnects tabs using it so they reconnect with fresh settings.
+    fn drop_connection_state(&mut self, conn: &str) {
+        if let Some(h) = self.meta.remove(conn) {
+            h.send(SessionCommand::Close);
+        }
+        self.cache.clear(conn);
+        self.tree.reset_conn(conn);
+        for t in self.tabs.iter_mut() {
+            if t.connection_id.as_deref() == Some(conn) {
+                t.close_session();
+            }
+        }
+    }
+
+    fn persist_connections(&mut self) -> bool {
+        if self.store_readonly {
+            self.set_status(tr(Msg::ConnectionsReadOnly), MessageLevel::Error);
+            return false;
+        }
+        if let Err(e) = self.store.save() {
+            let msg = trf(Msg::ConnectionsSaveFailed, &[("msg", &format!("{e:#}"))]);
+            self.set_status(msg, MessageLevel::Error);
+            return false;
+        }
+        true
+    }
+
+    /// Saves a new or edited connection.
+    pub(super) fn save_connection(&mut self, c: ConnectionConfig) {
+        if self.store_readonly {
+            self.set_status(tr(Msg::ConnectionsReadOnly), MessageLevel::Error);
+            return;
+        }
+        let existed = self.store.get(&c.id).is_some();
+        let name = c.name.clone();
+        let id = c.id.clone();
+        self.store.upsert(c);
+        if existed {
+            self.drop_connection_state(&id);
+        }
+        self.tree.set_connections(&self.store.connections);
+        if self.persist_connections() {
+            self.set_status(
+                trf(Msg::ConnectionSaved, &[("name", &name)]),
+                MessageLevel::Info,
+            );
+        }
+    }
+
+    /// Deletes a saved connection; tabs using it lose their connection.
+    pub(super) fn delete_connection(&mut self, id: &str) {
+        if self.store_readonly {
+            self.set_status(tr(Msg::ConnectionsReadOnly), MessageLevel::Error);
+            return;
+        }
+        self.drop_connection_state(id);
+        for t in self.tabs.iter_mut() {
+            if t.connection_id.as_deref() == Some(id) {
+                t.connection_id = None;
+            }
+        }
+        self.store.remove(id);
+        self.tree.set_connections(&self.store.connections);
+        self.persist_connections();
+    }
+}

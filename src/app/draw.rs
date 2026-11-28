@@ -1,0 +1,164 @@
+//! Rendering of the whole screen.
+
+use ratatui::style::Style;
+use ratatui::widgets::{Block, BorderType, Borders};
+use ratatui::Frame;
+
+use super::layout::{compute, render_too_small, BottomTab, Focus};
+use super::App;
+use crate::editor::EditorView;
+use crate::sql::Dialect;
+use crate::ui::db_tree::DbTreePanel;
+use crate::ui::files_panel::FilesPanel;
+use crate::ui::modal::ModalView;
+use crate::ui::output_panel::OutputPanel;
+use crate::ui::result_panel::ResultPanel;
+use crate::ui::statusbar::StatusBar;
+use crate::ui::tabs_bar::{TabTitle, TabsBar};
+
+impl App {
+    /// Draws the UI (or only the "terminal too small" warning).
+    pub fn draw(&mut self, f: &mut Frame) {
+        let area = f.area();
+        self.area = area;
+        let r = compute(area, &self.vis);
+        if r.too_small {
+            render_too_small(f);
+            return;
+        }
+        let theme = &self.theme;
+        let modal_open = self.modal.is_some();
+        let focused = |p: Focus| self.focus == p && !modal_open;
+
+        if let Some(a) = r.files {
+            f.render_widget(
+                FilesPanel {
+                    state: &self.files,
+                    focused: focused(Focus::Files),
+                    theme,
+                },
+                a,
+            );
+        }
+        if let Some(a) = r.databases {
+            f.render_widget(
+                DbTreePanel {
+                    state: &self.tree,
+                    cache: &self.cache,
+                    focused: focused(Focus::Databases),
+                    theme,
+                },
+                a,
+            );
+        }
+
+        let titles: Vec<TabTitle> = self
+            .tabs
+            .iter()
+            .map(|t| {
+                let conn = t.connection_id.as_deref().and_then(|id| self.store.get(id));
+                TabTitle {
+                    conn_label: conn.map(|c| c.name.clone()),
+                    title: t.title.clone(),
+                    dirty: t.buffer.is_dirty(),
+                    production: conn.is_some_and(|c| c.production),
+                    running: t.is_busy(),
+                }
+            })
+            .collect();
+        f.render_widget(
+            TabsBar {
+                titles: &titles,
+                active: self.tabs.active_index(),
+                theme,
+            },
+            r.tabs_bar,
+        );
+
+        let editor_focused = focused(Focus::Editor);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(if editor_focused {
+                theme.border_focused
+            } else {
+                theme.border
+            }));
+        let inner = block.inner(r.editor);
+        f.render_widget(block, r.editor);
+        let dialect = self
+            .tabs
+            .active()
+            .connection_id
+            .as_deref()
+            .and_then(|id| self.store.get(id))
+            .map_or(Dialect::Generic, |c| Dialect::for_kind(c.kind));
+        let tab = self.tabs.active_mut();
+        f.render_stateful_widget(
+            EditorView {
+                buf: &tab.buffer,
+                dialect,
+                theme,
+                focused: editor_focused,
+            },
+            inner,
+            &mut tab.view,
+        );
+        if editor_focused {
+            let view = EditorView {
+                buf: &tab.buffer,
+                dialect,
+                theme,
+                focused: true,
+            };
+            if let Some(pos) = view.cursor_screen_pos(inner, &tab.view) {
+                f.set_cursor_position(pos);
+            }
+        }
+
+        if let (Some(a), Some(which)) = (r.bottom, self.vis.bottom) {
+            let bottom_focused = self.focus == Focus::Bottom && !modal_open;
+            match which {
+                BottomTab::Result => f.render_widget(
+                    ResultPanel {
+                        rs: tab.result.as_ref(),
+                        state: &mut tab.grid,
+                        theme,
+                        focused: bottom_focused,
+                    },
+                    a,
+                ),
+                BottomTab::Output => f.render_widget(
+                    OutputPanel {
+                        state: &self.output,
+                        focused: bottom_focused,
+                        theme,
+                    },
+                    a,
+                ),
+            }
+        }
+
+        f.render_widget(
+            StatusBar {
+                hint: &self.hint,
+                message: self.status.as_ref().map(|(m, l)| (m.as_str(), *l)),
+                theme,
+            },
+            r.status,
+        );
+
+        if let Some(m) = &self.modal {
+            let view = ModalView {
+                modal: m,
+                connections: &self.store.connections,
+                theme,
+            };
+            let cursor = view.cursor(area);
+            f.render_widget(view, area);
+            if let Some(pos) = cursor {
+                f.set_cursor_position(pos);
+            }
+        }
+    }
+}

@@ -25,14 +25,15 @@ pub const GLOBAL_KEYS: &[(&str, Msg)] = &[
     ("Esc", Msg::KeyBackToEditor),
 ];
 
-/// Key labels (in [`GLOBAL_KEYS`]) shown in the status-bar hint.
-const HINT_KEYS: &[&str] = &["F5 / Ctrl+Enter", "F6", "Ctrl+T", "F12 / ?", "Ctrl+Q"];
+/// Key labels (in [`GLOBAL_KEYS`]) shown in the status-bar hint, in order.
+/// Help and Quit come first so they survive truncation on narrow terminals.
+const HINT_KEYS: &[&str] = &["F12 / ?", "Ctrl+Q", "F5 / Ctrl+Enter", "F6", "Ctrl+T"];
 
 /// Builds the status-bar hint from a few [`GLOBAL_KEYS`] entries.
 pub fn status_hint() -> String {
-    GLOBAL_KEYS
+    HINT_KEYS
         .iter()
-        .filter(|(k, _)| HINT_KEYS.contains(k))
+        .filter_map(|k| GLOBAL_KEYS.iter().find(|(label, _)| label == k))
         .map(|(k, m)| format!("{k} {}", crate::i18n::tr(*m)))
         .collect::<Vec<_>>()
         .join("  ")
@@ -57,5 +58,16 @@ mod tests {
         assert!(h.contains(&format!("F5 / Ctrl+Enter {}", tr(Msg::KeyRun))));
         assert!(h.contains(tr(Msg::KeyQuit)));
         assert_eq!(HINT_KEYS.len(), h.split("  ").count());
+    }
+
+    #[test]
+    fn hint_starts_with_help_and_quit_within_80_columns() {
+        use unicode_width::UnicodeWidthStr;
+        let h = status_hint();
+        let head = format!("F12 / ? {}  Ctrl+Q {}", tr(Msg::KeyHelp), tr(Msg::KeyQuit));
+        assert!(h.starts_with(&head), "{h}");
+        // Help and Quit must stay visible on an 80-column status bar even
+        // when a message takes the right half.
+        assert!(head.width() < 40, "{head}");
     }
 }

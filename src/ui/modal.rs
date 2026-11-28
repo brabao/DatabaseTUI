@@ -1,0 +1,750 @@
+//! Modal dialogs: confirmation, text prompt, connection form and picker, help.
+//!
+//! A modal only edits its own state and reports what the user decided through
+//! [`ModalOutcome`]; the app performs the action.
+
+use std::path::PathBuf;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Widget, Wrap};
+
+use crate::app::keys::GLOBAL_KEYS;
+use crate::config::connections::{ConnectionConfig, ConnectionParams};
+use crate::db::types::DriverKind;
+use crate::i18n::{tr, Msg};
+use crate::ui::theme::Theme;
+
+/// What a confirmation does when accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModalAction {
+    /// Close this tab, discarding its changes.
+    CloseTab(u64),
+    /// Quit the application.
+    Quit,
+    /// Delete this workspace path.
+    DeleteFile(PathBuf),
+    /// Delete the saved connection with this id.
+    DeleteConnection(String),
+}
+
+/// What a text prompt does with its input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptAction {
+    /// Save tab `id` as a new workspace file.
+    SaveAs(u64),
+    /// Create a file in this directory.
+    NewFile(PathBuf),
+    /// Create a directory in this directory.
+    NewDir(PathBuf),
+    /// Rename this path.
+    Rename(PathBuf),
+}
+
+/// A field of the connection form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormField {
+    /// Display name.
+    Name,
+    /// Engine.
+    Kind,
+    /// SQLite file path.
+    Path,
+    /// Production flag.
+    Production,
+}
+
+impl FormField {
+    const ORDER: [FormField; 4] = [
+        FormField::Name,
+        FormField::Kind,
+        FormField::Path,
+        FormField::Production,
+    ];
+
+    fn step(self, forward: bool) -> FormField {
+        let i = Self::ORDER.iter().position(|f| *f == self).unwrap_or(0);
+        let n = Self::ORDER.len();
+        Self::ORDER[if forward {
+            (i + 1) % n
+        } else {
+            (i + n - 1) % n
+        }]
+    }
+}
+
+/// Engines offered by the form, with whether they can be chosen in M1.
+const KINDS: [(DriverKind, &str, bool); 4] = [
+    (DriverKind::Sqlite, "sqlite", true),
+    (DriverKind::Postgres, "postgres", false),
+    (DriverKind::Mysql, "mysql", false),
+    (DriverKind::Mariadb, "mariadb", false),
+];
+
+/// State of the new/edit connection form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionFormState {
+    /// Id of the connection being edited, `None` for a new one.
+    pub editing: Option<String>,
+    /// Name field.
+    pub name: String,
+    /// Engine field (only SQLite is enabled in M1).
+    pub kind: DriverKind,
+    /// Path field.
+    pub path: String,
+    /// Production field.
+    pub production: bool,
+    /// Focused field.
+    pub field: FormField,
+    /// Validation message shown under the fields.
+    pub error: Option<Msg>,
+}
+
+impl Default for ConnectionFormState {
+    fn default() -> Self {
+        ConnectionFormState {
+            editing: None,
+            name: String::new(),
+            kind: DriverKind::Sqlite,
+            path: String::new(),
+            production: false,
+            field: FormField::Name,
+            error: None,
+        }
+    }
+}
+
+impl ConnectionFormState {
+    /// A form pre-filled with `c`, for editing.
+    pub fn edit(c: &ConnectionConfig) -> Self {
+        let path = match &c.params {
+            ConnectionParams::Sqlite { path } => path.display().to_string(),
+            ConnectionParams::Network { .. } => String::new(),
+        };
+        ConnectionFormState {
+            editing: Some(c.id.clone()),
+            name: c.name.clone(),
+            kind: c.kind,
+            path,
+            production: c.production,
+            ..Default::default()
+        }
+    }
+
+    /// Checks the fields; on success returns the connection to save, using
+    /// `new_id` when this is a new connection.
+    pub fn validate(&self, new_id: impl FnOnce() -> String) -> Result<ConnectionConfig, Msg> {
+        let name = self.name.trim();
+        if name.is_empty() {
+            return Err(Msg::FormNameRequired);
+        }
+        let path = self.path.trim();
+        if path.is_empty() {
+            return Err(Msg::FormPathRequired);
+        }
+        Ok(ConnectionConfig {
+            id: self.editing.clone().unwrap_or_else(new_id),
+            name: name.to_string(),
+            kind: DriverKind::Sqlite,
+            production: self.production,
+            params: ConnectionParams::Sqlite {
+                path: PathBuf::from(path),
+            },
+        })
+    }
+
+    fn text_field(&mut self) -> Option<&mut String> {
+        match self.field {
+            FormField::Name => Some(&mut self.name),
+            FormField::Path => Some(&mut self.path),
+            FormField::Kind | FormField::Production => None,
+        }
+    }
+
+    /// Inserts pasted text into the focused text field.
+    pub fn paste(&mut self, text: &str) {
+        if let Some(f) = self.text_field() {
+            f.extend(text.chars().filter(|c| !c.is_control()));
+        }
+    }
+}
+
+/// An open modal dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Modal {
+    /// Yes/no question.
+    Confirm {
+        /// Dialog title.
+        title: String,
+        /// Question.
+        message: String,
+        /// Action on `Enter`.
+        on_yes: ModalAction,
+    },
+    /// Single-line text input.
+    Prompt {
+        /// Dialog title.
+        title: String,
+        /// Current text.
+        input: String,
+        /// Action on `Enter`.
+        on_submit: PromptAction,
+    },
+    /// New or edit connection form.
+    ConnectionForm(ConnectionFormState),
+    /// Chooses the active tab's connection.
+    ConnectionPicker {
+        /// Highlighted connection index.
+        selected: usize,
+    },
+    /// Key bindings.
+    Help,
+}
+
+/// What the app should do after a modal handled a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModalOutcome {
+    /// Keep the modal open.
+    Stay,
+    /// Close the modal without doing anything.
+    Close,
+    /// Close the modal and perform this action.
+    Confirmed(ModalAction),
+    /// Close the modal and run this action with the text.
+    Submitted(PromptAction, String),
+    /// The form is valid: save this connection.
+    SaveConnection(ConnectionConfig),
+    /// Use the connection at this index for the active tab.
+    Picked(usize),
+    /// Open the new-connection form.
+    NewConnection,
+}
+
+fn edit_text(s: &mut String, key: &KeyEvent) -> bool {
+    match key.code {
+        KeyCode::Char(c)
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            s.push(c);
+            true
+        }
+        KeyCode::Backspace => {
+            s.pop();
+            true
+        }
+        _ => false,
+    }
+}
+
+impl Modal {
+    /// Handles a key; `conn_count` is the number of saved connections.
+    pub fn handle_key(&mut self, key: KeyEvent, conn_count: usize) -> ModalOutcome {
+        if key.kind == KeyEventKind::Release {
+            return ModalOutcome::Stay;
+        }
+        if key.code == KeyCode::Esc {
+            return ModalOutcome::Close;
+        }
+        match self {
+            Modal::Confirm { on_yes, .. } => match key.code {
+                KeyCode::Enter => ModalOutcome::Confirmed(on_yes.clone()),
+                _ => ModalOutcome::Stay,
+            },
+            Modal::Prompt {
+                input, on_submit, ..
+            } => match key.code {
+                KeyCode::Enter => ModalOutcome::Submitted(on_submit.clone(), input.clone()),
+                _ => {
+                    edit_text(input, &key);
+                    ModalOutcome::Stay
+                }
+            },
+            Modal::ConnectionPicker { selected } => match key.code {
+                KeyCode::Up => {
+                    *selected = selected.saturating_sub(1);
+                    ModalOutcome::Stay
+                }
+                KeyCode::Down => {
+                    *selected = (*selected + 1).min(conn_count.saturating_sub(1));
+                    ModalOutcome::Stay
+                }
+                KeyCode::Enter if conn_count > 0 => {
+                    ModalOutcome::Picked((*selected).min(conn_count - 1))
+                }
+                KeyCode::Char('a') => ModalOutcome::NewConnection,
+                _ => ModalOutcome::Stay,
+            },
+            Modal::ConnectionForm(form) => form_key(form, key),
+            Modal::Help => match key.code {
+                KeyCode::Enter | KeyCode::F(12) | KeyCode::Char('?') => ModalOutcome::Close,
+                _ => ModalOutcome::Stay,
+            },
+        }
+    }
+
+    /// Inserts pasted text into the modal's text input, if it has one.
+    pub fn paste(&mut self, text: &str) {
+        match self {
+            Modal::Prompt { input, .. } => {
+                input.extend(text.chars().filter(|c| !c.is_control()));
+            }
+            Modal::ConnectionForm(form) => form.paste(text),
+            _ => {}
+        }
+    }
+}
+
+fn form_key(form: &mut ConnectionFormState, key: KeyEvent) -> ModalOutcome {
+    match key.code {
+        KeyCode::Tab | KeyCode::Down => form.field = form.field.step(true),
+        KeyCode::BackTab | KeyCode::Up => form.field = form.field.step(false),
+        KeyCode::Enter => match form.validate(crate::config::connections::new_connection_id) {
+            Ok(c) => return ModalOutcome::SaveConnection(c),
+            Err(m) => form.error = Some(m),
+        },
+        KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right
+            if form.field == FormField::Production =>
+        {
+            form.production = !form.production;
+        }
+        // Only SQLite is enabled in M1, so the engine cannot change.
+        _ if form.field == FormField::Kind => {}
+        _ => {
+            if let Some(f) = form.text_field() {
+                if edit_text(f, &key) {
+                    form.error = None;
+                }
+            }
+        }
+    }
+    ModalOutcome::Stay
+}
+
+/// Widget drawing a modal centered over `area`.
+pub struct ModalView<'a> {
+    /// The modal to draw.
+    pub modal: &'a Modal,
+    /// Saved connections (for the picker).
+    pub connections: &'a [ConnectionConfig],
+    /// Colors.
+    pub theme: &'a Theme,
+}
+
+/// A `w` x `h` rectangle centered in `area`, clamped to it.
+pub fn centered(area: Rect, w: u16, h: u16) -> Rect {
+    let w = w.min(area.width);
+    let h = h.min(area.height);
+    Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    )
+}
+
+impl ModalView<'_> {
+    /// Rectangle the modal occupies within `area`.
+    pub fn rect(&self, area: Rect) -> Rect {
+        let (w, h) = match self.modal {
+            Modal::Confirm { message, .. } => {
+                // Border and padding take 4 columns; one blank row below.
+                let lines = text_cols(message).div_ceil(56).clamp(1, 12);
+                (60, lines + 3)
+            }
+            Modal::Prompt { .. } => (60, 5),
+            Modal::ConnectionForm(_) => (70, 10),
+            Modal::ConnectionPicker { .. } => (50, (self.connections.len() as u16).max(1) + 3),
+            Modal::Help => (64, GLOBAL_KEYS.len() as u16 + 3),
+        };
+        centered(area, w, h)
+    }
+
+    /// Screen position of the text cursor of the modal's input, if any.
+    pub fn cursor(&self, area: Rect) -> Option<(u16, u16)> {
+        let r = self.rect(area);
+        // Border plus one column of padding.
+        let (x0, y0) = (r.x.saturating_add(2), r.y.saturating_add(1));
+        let label_w = u16::try_from(form_label_width() + 2).unwrap_or(u16::MAX);
+        let (dx, dy) = match self.modal {
+            Modal::Prompt { input, .. } => (text_cols(input), 0),
+            Modal::ConnectionForm(f) => match f.field {
+                FormField::Name => (label_w.saturating_add(text_cols(&f.name)), 0),
+                FormField::Path => (label_w.saturating_add(text_cols(&f.path)), 2),
+                FormField::Kind | FormField::Production => return None,
+            },
+            _ => return None,
+        };
+        let x = x0.saturating_add(dx);
+        // Hidden once the text reaches the right border.
+        (x < r.right().saturating_sub(2)).then_some((x, y0 + dy))
+    }
+}
+
+fn text_cols(s: &str) -> u16 {
+    u16::try_from(unicode_width::UnicodeWidthStr::width(s)).unwrap_or(u16::MAX)
+}
+
+fn form_label_width() -> usize {
+    [
+        Msg::FormName,
+        Msg::FormKind,
+        Msg::FormPath,
+        Msg::FormProduction,
+    ]
+    .iter()
+    .map(|m| unicode_width::UnicodeWidthStr::width(tr(*m)))
+    .max()
+    .unwrap_or(0)
+}
+
+impl Widget for ModalView<'_> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        let t = self.theme;
+        let rect = self.rect(area);
+        if rect.width < 4 || rect.height < 3 {
+            return;
+        }
+        let title = match self.modal {
+            Modal::Confirm { title, .. } | Modal::Prompt { title, .. } => title.clone(),
+            Modal::ConnectionForm(f) if f.editing.is_some() => tr(Msg::FormEditTitle).into(),
+            Modal::ConnectionForm(_) => tr(Msg::FormNewTitle).into(),
+            Modal::ConnectionPicker { .. } => tr(Msg::PickerTitle).into(),
+            Modal::Help => tr(Msg::HelpTitle).into(),
+        };
+        let hint = match self.modal {
+            Modal::Confirm { .. } => tr(Msg::ConfirmHint),
+            Modal::Prompt { .. } => tr(Msg::PromptHint),
+            Modal::ConnectionForm(_) => tr(Msg::FormHint),
+            Modal::ConnectionPicker { .. } => tr(Msg::PickerHint),
+            Modal::Help => tr(Msg::HelpHint),
+        };
+        Clear.render(rect, buf);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(t.border_focused))
+            .padding(Padding::horizontal(1))
+            .title(Span::styled(
+                format!(" {title} "),
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+            ))
+            .title_bottom(Span::styled(
+                format!(" {hint} "),
+                Style::default().fg(t.dim),
+            ));
+        let inner = block.inner(rect);
+        block.render(rect, buf);
+        let text = Style::default().fg(t.text);
+        let lines: Vec<Line> = match self.modal {
+            Modal::Confirm { message, .. } => vec![Line::styled(message.clone(), text)],
+            Modal::Prompt { input, .. } => vec![Line::styled(input.clone(), text)],
+            Modal::ConnectionForm(f) => form_lines(f, t),
+            Modal::ConnectionPicker { selected } => {
+                if self.connections.is_empty() {
+                    vec![Line::styled(
+                        tr(Msg::PickerEmpty),
+                        Style::default().fg(t.dim),
+                    )]
+                } else {
+                    self.connections
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| {
+                            let mut st = text;
+                            if i == *selected {
+                                st = st.bg(t.selection_bg).add_modifier(Modifier::BOLD);
+                            }
+                            let mut spans = vec![Span::styled(format!(" {} ", c.name), st)];
+                            if c.production {
+                                spans.push(Span::styled("●", Style::default().fg(t.production)));
+                            }
+                            Line::from(spans)
+                        })
+                        .collect()
+                }
+            }
+            Modal::Help => GLOBAL_KEYS
+                .iter()
+                .map(|(k, m)| {
+                    Line::from(vec![
+                        Span::styled(format!("{k:<18}"), Style::default().fg(t.accent)),
+                        Span::styled(tr(*m), text),
+                    ])
+                })
+                .collect(),
+        };
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .render(inner, buf);
+    }
+}
+
+fn form_lines(f: &ConnectionFormState, t: &Theme) -> Vec<Line<'static>> {
+    let lw = form_label_width();
+    let label = |m: Msg, field: FormField| {
+        let style = if f.field == field {
+            Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(t.dim)
+        };
+        Span::styled(format!("{:<lw$}  ", tr(m)), style)
+    };
+    let value = Style::default().fg(t.text);
+    let mut kinds: Vec<Span> = KINDS
+        .iter()
+        .filter(|(_, _, enabled)| *enabled)
+        .flat_map(|(k, name, _)| {
+            let style = if *k == f.kind {
+                value.add_modifier(Modifier::BOLD | Modifier::REVERSED)
+            } else {
+                value
+            };
+            [Span::styled(*name, style), Span::raw("  ")]
+        })
+        .collect();
+    let soon: Vec<&str> = KINDS
+        .iter()
+        .filter(|(_, _, enabled)| !*enabled)
+        .map(|(_, name, _)| *name)
+        .collect();
+    kinds.push(Span::styled(
+        format!("{} {}", soon.join(" · "), tr(Msg::FormKindSoon)),
+        Style::default().fg(t.dim),
+    ));
+    let mut kind_line = vec![label(Msg::FormKind, FormField::Kind)];
+    kind_line.extend(kinds);
+    let prod = if f.production {
+        tr(Msg::Yes)
+    } else {
+        tr(Msg::No)
+    };
+    let mut out = vec![
+        Line::from(vec![
+            label(Msg::FormName, FormField::Name),
+            Span::styled(f.name.clone(), value),
+        ]),
+        Line::from(kind_line),
+        Line::from(vec![
+            label(Msg::FormPath, FormField::Path),
+            Span::styled(f.path.clone(), value),
+        ]),
+        Line::from(vec![
+            label(Msg::FormProduction, FormField::Production),
+            Span::styled(
+                format!("[{}] {prod}", if f.production { "x" } else { " " }),
+                Style::default().fg(if f.production { t.production } else { t.text }),
+            ),
+        ]),
+    ];
+    if let Some(e) = f.error {
+        out.push(Line::raw(""));
+        out.push(Line::styled(tr(e), Style::default().fg(t.error)));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{init, Locale};
+
+    fn key(c: KeyCode) -> KeyEvent {
+        KeyEvent::new(c, KeyModifiers::NONE)
+    }
+
+    fn render(m: &Modal, conns: &[ConnectionConfig]) -> String {
+        let area = Rect::new(0, 0, 100, 30);
+        let mut buf = Buffer::empty(area);
+        let theme = Theme::default();
+        ModalView {
+            modal: m,
+            connections: conns,
+            theme: &theme,
+        }
+        .render(area, &mut buf);
+        buf.content().iter().map(|c| c.symbol()).collect()
+    }
+
+    #[test]
+    fn confirm_enter_yes_esc_no() {
+        let mut m = Modal::Confirm {
+            title: "t".into(),
+            message: "m".into(),
+            on_yes: ModalAction::Quit,
+        };
+        assert_eq!(m.handle_key(key(KeyCode::Char('x')), 0), ModalOutcome::Stay);
+        assert_eq!(
+            m.handle_key(key(KeyCode::Enter), 0),
+            ModalOutcome::Confirmed(ModalAction::Quit)
+        );
+        assert_eq!(m.handle_key(key(KeyCode::Esc), 0), ModalOutcome::Close);
+    }
+
+    #[test]
+    fn prompt_edits_and_submits() {
+        let mut m = Modal::Prompt {
+            title: "t".into(),
+            input: String::new(),
+            on_submit: PromptAction::SaveAs(1),
+        };
+        for c in ['a', 'b', 'c'] {
+            m.handle_key(key(KeyCode::Char(c)), 0);
+        }
+        m.handle_key(key(KeyCode::Backspace), 0);
+        m.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL), 0);
+        m.paste("d\ne");
+        assert_eq!(
+            m.handle_key(key(KeyCode::Enter), 0),
+            ModalOutcome::Submitted(PromptAction::SaveAs(1), "abde".into())
+        );
+    }
+
+    #[test]
+    fn form_tabs_validates_and_saves() {
+        init(Locale::PtBr);
+        let mut m = Modal::ConnectionForm(ConnectionFormState::default());
+        assert_eq!(m.handle_key(key(KeyCode::Enter), 0), ModalOutcome::Stay);
+        let Modal::ConnectionForm(f) = &m else {
+            unreachable!()
+        };
+        assert_eq!(f.error, Some(Msg::FormNameRequired));
+        m.handle_key(key(KeyCode::Char('d')), 0);
+        m.handle_key(key(KeyCode::Tab), 0);
+        m.handle_key(key(KeyCode::Char('x')), 0); // Kind: ignored
+        m.handle_key(key(KeyCode::Tab), 0);
+        assert_eq!(m.handle_key(key(KeyCode::Enter), 0), ModalOutcome::Stay);
+        let Modal::ConnectionForm(f) = &m else {
+            unreachable!()
+        };
+        assert_eq!(f.error, Some(Msg::FormPathRequired));
+        m.paste("/tmp/x.db");
+        m.handle_key(key(KeyCode::Tab), 0);
+        m.handle_key(key(KeyCode::Char(' ')), 0);
+        let text = render(&m, &[]);
+        assert!(text.contains(tr(Msg::FormNewTitle)));
+        assert!(text.contains(tr(Msg::FormKindSoon)));
+        match m.handle_key(key(KeyCode::Enter), 0) {
+            ModalOutcome::SaveConnection(c) => {
+                assert_eq!(c.name, "d");
+                assert!(c.production);
+                assert_eq!(
+                    c.params,
+                    ConnectionParams::Sqlite {
+                        path: "/tmp/x.db".into()
+                    }
+                );
+                assert!(!c.id.is_empty());
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn edit_form_keeps_id() {
+        let c = ConnectionConfig {
+            id: "keep".into(),
+            name: "n".into(),
+            kind: DriverKind::Sqlite,
+            production: false,
+            params: ConnectionParams::Sqlite { path: "/p".into() },
+        };
+        let f = ConnectionFormState::edit(&c);
+        assert_eq!(f.validate(|| "new".into()).unwrap(), c);
+    }
+
+    #[test]
+    fn picker_moves_picks_and_offers_new() {
+        let mut m = Modal::ConnectionPicker { selected: 0 };
+        assert_eq!(m.handle_key(key(KeyCode::Enter), 0), ModalOutcome::Stay);
+        m.handle_key(key(KeyCode::Down), 3);
+        m.handle_key(key(KeyCode::Down), 3);
+        m.handle_key(key(KeyCode::Down), 3);
+        assert_eq!(
+            m.handle_key(key(KeyCode::Enter), 3),
+            ModalOutcome::Picked(2)
+        );
+        assert_eq!(
+            m.handle_key(key(KeyCode::Char('a')), 3),
+            ModalOutcome::NewConnection
+        );
+    }
+
+    #[test]
+    fn cursor_follows_prompt_and_form_text() {
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 100, 30);
+        let check = |m: &Modal, last: &str| {
+            let v = ModalView {
+                modal: m,
+                connections: &[],
+                theme: &theme,
+            };
+            let (x, y) = v.cursor(area).expect("cursor");
+            let mut buf = Buffer::empty(area);
+            v.render(area, &mut buf);
+            assert_eq!(buf[(x - 1, y)].symbol(), last);
+            assert_eq!(buf[(x, y)].symbol(), " ");
+        };
+        check(
+            &Modal::Prompt {
+                title: "t".into(),
+                input: "abc".into(),
+                on_submit: PromptAction::SaveAs(1),
+            },
+            "c",
+        );
+        let mut f = ConnectionFormState {
+            name: "nm".into(),
+            path: "/p/x".into(),
+            ..Default::default()
+        };
+        check(&Modal::ConnectionForm(f.clone()), "m");
+        f.field = FormField::Path;
+        check(&Modal::ConnectionForm(f.clone()), "x");
+        f.field = FormField::Production;
+        let v = ModalView {
+            modal: &Modal::ConnectionForm(f),
+            connections: &[],
+            theme: &theme,
+        };
+        assert!(v.cursor(area).is_none());
+    }
+
+    #[test]
+    fn long_confirmation_grows_and_wraps() {
+        let m = Modal::Confirm {
+            title: "t".into(),
+            message: "word ".repeat(40),
+            on_yes: ModalAction::Quit,
+        };
+        let theme = Theme::default();
+        let v = ModalView {
+            modal: &m,
+            connections: &[],
+            theme: &theme,
+        };
+        assert!(v.rect(Rect::new(0, 0, 100, 30)).height >= 6);
+    }
+
+    #[test]
+    fn help_lists_every_key_and_tiny_areas_are_safe() {
+        init(Locale::PtBr);
+        let text = render(&Modal::Help, &[]);
+        for (k, _) in GLOBAL_KEYS {
+            assert!(text.contains(k), "{k}");
+        }
+        let mut buf = Buffer::empty(Rect::new(0, 0, 3, 2));
+        let theme = Theme::default();
+        ModalView {
+            modal: &Modal::Help,
+            connections: &[],
+            theme: &theme,
+        }
+        .render(Rect::new(0, 0, 3, 2), &mut buf);
+    }
+}

@@ -1,6 +1,10 @@
 //! Layout, panel visibility and focus.
 
 use ratatui::layout::Rect;
+use ratatui::widgets::{Clear, Paragraph, Wrap};
+use ratatui::Frame;
+
+use crate::i18n::{tr, Msg};
 
 /// Minimum supported terminal width.
 pub const MIN_WIDTH: u16 = 80;
@@ -245,13 +249,33 @@ pub fn next_focus(current: Focus, v: &Visibility, dir: FocusDir) -> Focus {
     }
 }
 
+/// Returns `f`, or the editor when `f` is no longer visible under `v`.
+/// Call after every visibility change so focus never sits on a hidden panel.
+pub fn clamp_focus(f: Focus, v: &Visibility) -> Focus {
+    if v.is_visible(f) {
+        f
+    } else {
+        Focus::Editor
+    }
+}
+
+/// Clears the frame and draws only the "terminal too small" warning.
+pub fn render_too_small(f: &mut Frame) {
+    let area = f.area();
+    f.render_widget(Clear, area);
+    f.render_widget(
+        Paragraph::new(tr(Msg::TerminalTooSmall)).wrap(Wrap { trim: true }),
+        area,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::i18n::{self, tr, Locale, Msg};
     use ratatui::backend::TestBackend;
     use ratatui::layout::Rect;
-    use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
+    use ratatui::widgets::{Block, BorderType, Borders};
     use ratatui::Terminal;
 
     fn rect(w: u16, h: u16) -> Rect {
@@ -386,6 +410,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn clamp_focus_moves_hidden_panels_to_editor() {
+        let mut v = Visibility::default();
+        for f in [Focus::Files, Focus::Databases, Focus::Editor, Focus::Bottom] {
+            assert_eq!(clamp_focus(f, &v), f);
+        }
+        v.toggle_files();
+        assert_eq!(clamp_focus(Focus::Files, &v), Focus::Editor);
+        assert_eq!(clamp_focus(Focus::Databases, &v), Focus::Databases);
+        v.toggle_bottom(BottomTab::Result);
+        assert_eq!(clamp_focus(Focus::Bottom, &v), Focus::Editor);
+        let mut v = Visibility::default();
+        v.toggle_fullscreen();
+        assert_eq!(clamp_focus(Focus::Databases, &v), Focus::Editor);
+        assert_eq!(clamp_focus(Focus::Editor, &v), Focus::Editor);
+    }
+
     /// Draws empty bordered panels for each visible rect (or the warning).
     fn render_frame(v: &Visibility, w: u16, h: u16) -> Terminal<TestBackend> {
         // The locale is a process-wide OnceLock; pin pt-BR for stable text.
@@ -394,8 +435,7 @@ mod tests {
         term.draw(|f| {
             let r = compute(f.area(), v);
             if r.too_small {
-                f.render_widget(Clear, f.area());
-                f.render_widget(Paragraph::new(tr(Msg::TerminalTooSmall)), f.area());
+                render_too_small(f);
                 return;
             }
             let panel = |title: &str| {
@@ -450,6 +490,6 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(text.contains(tr(Msg::TerminalTooSmall)) || text.contains("Terminal pequeno"));
+        assert!(text.contains(tr(Msg::TerminalTooSmall)));
     }
 }

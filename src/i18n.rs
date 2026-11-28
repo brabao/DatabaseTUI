@@ -137,6 +137,98 @@ pub enum Msg {
     KeyFocusMove,
     /// Key help: back to editor.
     KeyBackToEditor,
+    /// Shown when there is no statement to run.
+    NoStatement,
+    /// Shown when cancelling while nothing runs.
+    NothingRunning,
+    /// Status message after a run was cancelled.
+    RunCancelled,
+    /// A connection could not be opened; arg `msg`.
+    ConnectFailed,
+    /// An unsupported operation; arg `msg`.
+    Unsupported,
+    /// The tab's connection no longer exists.
+    UnknownConnection,
+    /// History could not be opened or written; arg `msg`.
+    HistoryUnavailable,
+    /// connections.toml could not be read; arg `msg`.
+    ConnectionsLoadFailed,
+    /// connections.toml could not be written; arg `msg`.
+    ConnectionsSaveFailed,
+    /// Saving is blocked because connections.toml could not be read.
+    ConnectionsReadOnly,
+    /// A connection was saved; arg `name`.
+    ConnectionSaved,
+    /// A file was saved; arg `name`.
+    Saved,
+    /// Workspace error: path outside the workspace.
+    WsOutside,
+    /// Workspace error: invalid name.
+    WsInvalidName,
+    /// Workspace error: target exists.
+    WsExists,
+    /// Workspace error: file is not UTF-8.
+    WsNotUtf8,
+    /// Workspace error: I/O failure; arg `msg`.
+    WsIo,
+    /// Key hint of a confirmation dialog.
+    ConfirmHint,
+    /// Key hint of a text prompt.
+    PromptHint,
+    /// Title of the discard-changes confirmation.
+    UnsavedTitle,
+    /// Discard-changes question; arg `title`.
+    DiscardChanges,
+    /// Quit confirmation listing dirty tabs; arg `tabs`.
+    QuitDirty,
+    /// Title of a delete confirmation.
+    DeleteTitle,
+    /// Delete-file question; arg `name`.
+    DeleteFile,
+    /// Delete-connection question; arg `name`.
+    DeleteConnection,
+    /// Title of the save-as prompt.
+    SaveAsTitle,
+    /// Title of the new-file prompt.
+    NewFileTitle,
+    /// Title of the new-folder prompt.
+    NewDirTitle,
+    /// Title of the rename prompt.
+    RenameTitle,
+    /// Title of the tab connection picker.
+    PickerTitle,
+    /// Picker hint when no connection exists.
+    PickerEmpty,
+    /// Key hint of the connection picker.
+    PickerHint,
+    /// Title of the new-connection form.
+    FormNewTitle,
+    /// Title of the edit-connection form.
+    FormEditTitle,
+    /// Connection form field: name.
+    FormName,
+    /// Connection form field: engine.
+    FormKind,
+    /// Connection form field: SQLite file path.
+    FormPath,
+    /// Connection form field: production flag.
+    FormProduction,
+    /// Key hint of the connection form.
+    FormHint,
+    /// Validation: empty name.
+    FormNameRequired,
+    /// Validation: empty path.
+    FormPathRequired,
+    /// Marks an engine not available yet.
+    FormKindSoon,
+    /// Boolean yes.
+    Yes,
+    /// Boolean no.
+    No,
+    /// Title of the help dialog.
+    HelpTitle,
+    /// Key hint of the help dialog.
+    HelpHint,
 }
 
 /// Returns the text for `msg` in the current locale.
@@ -229,6 +321,104 @@ pub fn tr(msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::KeyFocusMove) => "Mover foco",
         (Locale::En, Msg::KeyBackToEditor) => "Back to editor",
         (Locale::PtBr, Msg::KeyBackToEditor) => "Voltar ao editor",
+        (Locale::En, Msg::NoStatement) => "No statement under the cursor",
+        (Locale::PtBr, Msg::NoStatement) => "Nenhum statement sob o cursor",
+        (Locale::En, Msg::NothingRunning) => "Nothing is running",
+        (Locale::PtBr, Msg::NothingRunning) => "Nada em execução",
+        (Locale::En, Msg::RunCancelled) => "Run cancelled",
+        (Locale::PtBr, Msg::RunCancelled) => "Execução cancelada",
+        (Locale::En, Msg::ConnectFailed) => "Connection failed: {msg}",
+        (Locale::PtBr, Msg::ConnectFailed) => "Falha ao conectar: {msg}",
+        (Locale::En, Msg::Unsupported) => "Unsupported: {msg}",
+        (Locale::PtBr, Msg::Unsupported) => "Não suportado: {msg}",
+        (Locale::En, Msg::UnknownConnection) => "The tab's connection no longer exists",
+        (Locale::PtBr, Msg::UnknownConnection) => "A conexão da aba não existe mais",
+        (Locale::En, Msg::HistoryUnavailable) => "History unavailable: {msg}",
+        (Locale::PtBr, Msg::HistoryUnavailable) => "Histórico indisponível: {msg}",
+        (Locale::En, Msg::ConnectionsLoadFailed) => "Could not read connections: {msg}",
+        (Locale::PtBr, Msg::ConnectionsLoadFailed) => "Erro ao ler conexões: {msg}",
+        (Locale::En, Msg::ConnectionsSaveFailed) => "Could not save connections: {msg}",
+        (Locale::PtBr, Msg::ConnectionsSaveFailed) => "Erro ao salvar conexões: {msg}",
+        (Locale::En, Msg::ConnectionsReadOnly) => {
+            "Connections file is unreadable; not overwriting it"
+        }
+        (Locale::PtBr, Msg::ConnectionsReadOnly) => {
+            "Arquivo de conexões ilegível; não será sobrescrito"
+        }
+        (Locale::En, Msg::ConnectionSaved) => "Connection saved: {name}",
+        (Locale::PtBr, Msg::ConnectionSaved) => "Conexão salva: {name}",
+        (Locale::En, Msg::Saved) => "Saved {name}",
+        (Locale::PtBr, Msg::Saved) => "Salvo: {name}",
+        (Locale::En, Msg::WsOutside) => "Path is outside the workspace",
+        (Locale::PtBr, Msg::WsOutside) => "Caminho fora do workspace",
+        (Locale::En, Msg::WsInvalidName) => "Invalid name",
+        (Locale::PtBr, Msg::WsInvalidName) => "Nome inválido",
+        (Locale::En, Msg::WsExists) => "Already exists",
+        (Locale::PtBr, Msg::WsExists) => "Já existe",
+        (Locale::En, Msg::WsNotUtf8) => "File is not valid UTF-8",
+        (Locale::PtBr, Msg::WsNotUtf8) => "O arquivo não é UTF-8 válido",
+        (Locale::En, Msg::WsIo) => "I/O error: {msg}",
+        (Locale::PtBr, Msg::WsIo) => "Erro de E/S: {msg}",
+        (Locale::En, Msg::ConfirmHint) => "Enter confirm · Esc cancel",
+        (Locale::PtBr, Msg::ConfirmHint) => "Enter confirmar · Esc cancelar",
+        (Locale::En, Msg::PromptHint) => "Enter ok · Esc cancel",
+        (Locale::PtBr, Msg::PromptHint) => "Enter ok · Esc cancelar",
+        (Locale::En, Msg::UnsavedTitle) => "Unsaved changes",
+        (Locale::PtBr, Msg::UnsavedTitle) => "Alterações não salvas",
+        (Locale::En, Msg::DiscardChanges) => "Discard changes to {title}?",
+        (Locale::PtBr, Msg::DiscardChanges) => "Descartar alterações em {title}?",
+        (Locale::En, Msg::QuitDirty) => "Unsaved changes in: {tabs}. Quit anyway?",
+        (Locale::PtBr, Msg::QuitDirty) => "Há alterações não salvas em: {tabs}. Sair mesmo assim?",
+        (Locale::En, Msg::DeleteTitle) => "Delete",
+        (Locale::PtBr, Msg::DeleteTitle) => "Excluir",
+        (Locale::En, Msg::DeleteFile) => "Delete {name}?",
+        (Locale::PtBr, Msg::DeleteFile) => "Excluir {name}?",
+        (Locale::En, Msg::DeleteConnection) => "Delete connection {name}?",
+        (Locale::PtBr, Msg::DeleteConnection) => "Excluir a conexão {name}?",
+        (Locale::En, Msg::SaveAsTitle) => "Save as (file name in the workspace)",
+        (Locale::PtBr, Msg::SaveAsTitle) => "Salvar como (nome do arquivo no workspace)",
+        (Locale::En, Msg::NewFileTitle) => "New file",
+        (Locale::PtBr, Msg::NewFileTitle) => "Novo arquivo",
+        (Locale::En, Msg::NewDirTitle) => "New folder",
+        (Locale::PtBr, Msg::NewDirTitle) => "Nova pasta",
+        (Locale::En, Msg::RenameTitle) => "Rename",
+        (Locale::PtBr, Msg::RenameTitle) => "Renomear",
+        (Locale::En, Msg::PickerTitle) => "Tab connection",
+        (Locale::PtBr, Msg::PickerTitle) => "Conexão da aba",
+        (Locale::En, Msg::PickerEmpty) => "No saved connections.",
+        (Locale::PtBr, Msg::PickerEmpty) => "Nenhuma conexão salva.",
+        (Locale::En, Msg::PickerHint) => "Enter choose · a new · Esc cancel",
+        (Locale::PtBr, Msg::PickerHint) => "Enter escolher · a nova · Esc cancelar",
+        (Locale::En, Msg::FormNewTitle) => "New connection",
+        (Locale::PtBr, Msg::FormNewTitle) => "Nova conexão",
+        (Locale::En, Msg::FormEditTitle) => "Edit connection",
+        (Locale::PtBr, Msg::FormEditTitle) => "Editar conexão",
+        (Locale::En, Msg::FormName) => "Name",
+        (Locale::PtBr, Msg::FormName) => "Nome",
+        (Locale::En, Msg::FormKind) => "Type",
+        (Locale::PtBr, Msg::FormKind) => "Tipo",
+        (Locale::En, Msg::FormPath) => "Path",
+        (Locale::PtBr, Msg::FormPath) => "Caminho",
+        (Locale::En, Msg::FormProduction) => "Production",
+        (Locale::PtBr, Msg::FormProduction) => "Produção",
+        (Locale::En, Msg::FormHint) => "Tab next field · Space toggle · Enter save · Esc cancel",
+        (Locale::PtBr, Msg::FormHint) => {
+            "Tab próximo campo · Espaço alterna · Enter salvar · Esc cancelar"
+        }
+        (Locale::En, Msg::FormNameRequired) => "Name is required",
+        (Locale::PtBr, Msg::FormNameRequired) => "O nome é obrigatório",
+        (Locale::En, Msg::FormPathRequired) => "Path is required",
+        (Locale::PtBr, Msg::FormPathRequired) => "O caminho é obrigatório",
+        (Locale::En, Msg::FormKindSoon) => "(coming soon)",
+        (Locale::PtBr, Msg::FormKindSoon) => "(em breve)",
+        (Locale::En, Msg::Yes) => "yes",
+        (Locale::PtBr, Msg::Yes) => "sim",
+        (Locale::En, Msg::No) => "no",
+        (Locale::PtBr, Msg::No) => "não",
+        (Locale::En, Msg::HelpTitle) => "Keyboard shortcuts",
+        (Locale::PtBr, Msg::HelpTitle) => "Atalhos de teclado",
+        (Locale::En, Msg::HelpHint) => "Esc close",
+        (Locale::PtBr, Msg::HelpHint) => "Esc fechar",
     }
 }
 

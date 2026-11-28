@@ -1,0 +1,477 @@
+//! End-to-end flows of the `App`, driven headlessly through `AppEvent`s and
+//! rendered on a `TestBackend`.
+
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use databasetui::app::event::AppEvent;
+use databasetui::app::{App, Control};
+use databasetui::i18n::{self, tr, trf, Locale, Msg};
+use databasetui::output::{summary_text, RunStatus};
+use databasetui::paths::AppPaths;
+use databasetui::ui::modal::Modal;
+use ratatui::backend::TestBackend;
+use ratatui::Terminal;
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{ConnectOptions, Connection};
+use tempfile::TempDir;
+use tokio::runtime::Runtime;
+
+const TIMEOUT: Duration = Duration::from_secs(3);
+const CONN_NAME: &str = "fixture";
+const LONG_QUERY: &str =
+    "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT count(*) FROM c";
+
+/// A headless app over a temporary home with one saved SQLite connection.
+struct TestApp {
+    // Dropped first: the app must go before the runtime it spawned on.
+    app: App,
+    rx: Receiver<AppEvent>,
+    _rt: Runtime,
+    tmp: TempDir,
+}
+
+/// Creates the fixture database: `customers` (Ana, Bia) and `n(x)` = 1..=1200.
+fn make_db(rt: &Runtime, path: &std::path::Path) {
+    rt.block_on(async {
+        let mut c = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE customers(id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+            "INSERT INTO customers VALUES (1,'Ana'),(2,'Bia')",
+            "CREATE TABLE n(x INTEGER)",
+            "INSERT INTO n WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<1200) SELECT x FROM c",
+        ] {
+            sqlx::query(sql).execute(&mut c).await.unwrap();
+        }
+        c.close().await.unwrap();
+    });
+}
+
+impl TestApp {
+    fn new() -> TestApp {
+        i18n::init(Locale::PtBr);
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::under(tmp.path()).unwrap();
+        let rt = Runtime::new().unwrap();
+        let db = tmp.path().join("fixture.db");
+        make_db(&rt, &db);
+        let toml = format!(
+            "[[connection]]\nid = \"c1\"\nname = \"{CONN_NAME}\"\nkind = \"sqlite\"\npath = {:?}\n",
+            db.to_str().unwrap()
+        );
+        std::fs::write(paths.config_dir.join("connections.toml"), toml).unwrap();
+        std::fs::write(paths.workspace_dir.join("a.sql"), "select 1;\n").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let app = App::new(paths, rt.handle().clone(), tx).unwrap();
+        TestApp {
+            app,
+            rx,
+            _rt: rt,
+            tmp,
+        }
+    }
+
+    fn send(&mut self, ev: AppEvent) -> Control {
+        self.app.handle(ev)
+    }
+
+    fn key(&mut self, code: KeyCode, mods: KeyModifiers) -> Control {
+        self.send(AppEvent::Input(Event::Key(KeyEvent::new(code, mods))))
+    }
+
+    fn plain(&mut self, code: KeyCode) -> Control {
+        self.key(code, KeyModifiers::NONE)
+    }
+
+    fn type_str(&mut self, s: &str) {
+        for c in s.chars() {
+            self.plain(KeyCode::Char(c));
+        }
+    }
+
+    /// Feeds pending events to the app until `pred` holds; panics after `timeout`.
+    fn pump_until(&mut self, what: &str, timeout: Duration, pred: impl Fn(&App) -> bool) {
+        let deadline = Instant::now() + timeout;
+        while !pred(&self.app) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "timed out waiting for {what}");
+            if let Ok(ev) = self.rx.recv_timeout(left.min(Duration::from_millis(20))) {
+                self.app.handle(ev);
+            }
+        }
+    }
+
+    /// Feeds whatever arrives within `wait`.
+    fn pump_for(&mut self, wait: Duration) {
+        let deadline = Instant::now() + wait;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            if let Ok(ev) = self.rx.recv_timeout(left) {
+                self.app.handle(ev);
+            }
+        }
+    }
+
+    fn screen_sized(&mut self, w: u16, h: u16) -> String {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| self.app.draw(f)).unwrap();
+        let buf = term.backend().buffer();
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn screen(&mut self) -> String {
+        self.screen_sized(120, 40)
+    }
+
+    /// Chooses the saved connection for the active tab (F6, Enter).
+    fn pick_connection(&mut self) {
+        self.plain(KeyCode::F(6));
+        assert!(matches!(
+            self.app.modal(),
+            Some(Modal::ConnectionPicker { .. })
+        ));
+        self.plain(KeyCode::Enter);
+        assert!(self.app.modal().is_none());
+        assert_eq!(
+            self.app.tabs().active().connection_id.as_deref(),
+            Some("c1")
+        );
+    }
+
+    fn result_rows(app: &App) -> usize {
+        app.tabs()
+            .active()
+            .result
+            .as_ref()
+            .map_or(0, |r| r.rows.len())
+    }
+
+    fn workspace(&self) -> PathBuf {
+        self.tmp.path().join("data").join("workspace")
+    }
+}
+
+/// Title of a bordered panel as drawn on its top border line.
+fn border_title(title: &str) -> String {
+    format!("╭ {title} ")
+}
+
+#[test]
+fn run_query_end_to_end() {
+    let mut t = TestApp::new();
+    t.pick_connection();
+    t.type_str("select name from customers order by id;");
+    t.plain(KeyCode::F(5));
+    assert!(t.app.tabs().active().running.is_some());
+    t.pump_until("result complete", TIMEOUT, |a| {
+        a.tabs().active().running.is_none() && TestApp::result_rows(a) == 2
+    });
+    let rows = trf(Msg::OutputRows, &[("n", &2)]);
+    let s = t.screen();
+    assert!(s.contains("Ana") && s.contains("Bia"), "{s}");
+    assert!(s.contains(&rows), "{s}");
+
+    t.pump_until("history entry", TIMEOUT, |a| !a.output().entries.is_empty());
+    t.plain(KeyCode::F(4));
+    let s = t.screen();
+    assert!(s.contains(&border_title(tr(Msg::OutputTitle))), "{s}");
+    assert!(
+        s.lines()
+            .any(|l| l.contains(&rows) && l.contains(CONN_NAME)),
+        "{s}"
+    );
+}
+
+#[test]
+fn fetch_more_on_scroll() {
+    let mut t = TestApp::new();
+    t.pick_connection();
+    t.type_str("select x from n");
+    t.plain(KeyCode::F(5));
+    t.pump_until("first page", TIMEOUT, |a| TestApp::result_rows(a) >= 500);
+    assert_eq!(TestApp::result_rows(&t.app), 500);
+    t.key(KeyCode::Down, KeyModifiers::ALT);
+    let deadline = Instant::now() + TIMEOUT;
+    while TestApp::result_rows(&t.app) < 1200 {
+        assert!(Instant::now() < deadline, "rows never reached 1200");
+        t.key(KeyCode::End, KeyModifiers::CONTROL);
+        t.pump_for(Duration::from_millis(30));
+    }
+    assert_eq!(TestApp::result_rows(&t.app), 1200);
+    assert!(t
+        .app
+        .tabs()
+        .active()
+        .result
+        .as_ref()
+        .is_some_and(|r| r.complete));
+}
+
+#[test]
+fn error_goes_to_output_and_status() {
+    let mut t = TestApp::new();
+    t.pick_connection();
+    t.type_str("selec 1");
+    t.plain(KeyCode::F(5));
+    t.pump_until("error entry", TIMEOUT, |a| {
+        a.output()
+            .entries
+            .iter()
+            .any(|e| e.status == RunStatus::Error)
+    });
+    let s = t.screen();
+    let status_line = s.lines().last().unwrap_or_default().to_string();
+    assert!(status_line.contains("syntax error"), "{status_line}");
+    let prefix = trf(Msg::OutputError, &[("msg", &"")]);
+    assert!(t
+        .app
+        .output()
+        .entries
+        .iter()
+        .any(|e| summary_text(e).starts_with(&prefix)));
+    assert!(t
+        .app
+        .tabs()
+        .active()
+        .result
+        .as_ref()
+        .is_some_and(|r| r.error.is_some() && r.complete));
+    t.plain(KeyCode::Char('x'));
+    assert_eq!(t.app.tabs().active().buffer.text(), "selec 1x");
+    assert!(t.app.status_message().is_none());
+}
+
+#[test]
+fn quit_with_dirty_tab_asks() {
+    let mut t = TestApp::new();
+    t.plain(KeyCode::Char('x'));
+    assert_eq!(
+        t.key(KeyCode::Char('q'), KeyModifiers::CONTROL),
+        Control::Continue
+    );
+    match t.app.modal() {
+        Some(Modal::Confirm { message, .. }) => assert!(message.contains("console-1")),
+        other => panic!("expected a confirmation, got {other:?}"),
+    }
+    let s = t.screen();
+    assert!(s.contains("console-1"));
+    assert_eq!(t.plain(KeyCode::Esc), Control::Continue);
+    assert!(t.app.modal().is_none());
+    assert_eq!(t.app.tabs().active().buffer.text(), "x");
+
+    assert_eq!(
+        t.key(KeyCode::Char('q'), KeyModifiers::CONTROL),
+        Control::Continue
+    );
+    assert_eq!(t.plain(KeyCode::Enter), Control::Quit);
+}
+
+#[test]
+fn quit_with_clean_tabs_quits_at_once() {
+    let mut t = TestApp::new();
+    assert_eq!(
+        t.key(KeyCode::Char('q'), KeyModifiers::CONTROL),
+        Control::Quit
+    );
+}
+
+#[test]
+fn delete_open_file_detaches_tab() {
+    let mut t = TestApp::new();
+    let file = t.workspace().canonicalize().unwrap().join("a.sql");
+    t.key(KeyCode::Left, KeyModifiers::ALT);
+    t.plain(KeyCode::Enter);
+    assert_eq!(t.app.tabs().active().path.as_deref(), Some(file.as_path()));
+    assert_eq!(t.app.tabs().active().buffer.text(), "select 1;\n");
+    assert!(!t.screen().contains('●'));
+
+    t.key(KeyCode::Left, KeyModifiers::ALT);
+    t.plain(KeyCode::Char('d'));
+    assert!(matches!(t.app.modal(), Some(Modal::Confirm { .. })));
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none());
+    assert!(!file.exists());
+    let tab = t.app.tabs().active();
+    assert!(tab.path.is_none());
+    assert!(tab.buffer.is_dirty());
+    assert!(t.screen().contains('●'));
+}
+
+#[test]
+fn toggle_panels() {
+    let mut t = TestApp::new();
+    let files = border_title(tr(Msg::FilesTitle));
+    let dbs = border_title(tr(Msg::DbTreeTitle));
+    let result = border_title(tr(Msg::ResultTitleEmpty));
+    let s = t.screen();
+    assert!(
+        s.contains(&files) && s.contains(&dbs) && s.contains(&result),
+        "{s}"
+    );
+
+    t.plain(KeyCode::F(1));
+    assert!(!t.screen().contains(&files));
+    t.plain(KeyCode::F(2));
+    assert!(!t.screen().contains(&dbs));
+    t.plain(KeyCode::F(3));
+    let s = t.screen();
+    assert!(!s.contains(&result), "{s}");
+
+    // Restore everything, then use fullscreen.
+    t.plain(KeyCode::F(1));
+    t.plain(KeyCode::F(2));
+    t.plain(KeyCode::F(3));
+    let s = t.screen();
+    assert!(
+        s.contains(&files) && s.contains(&dbs) && s.contains(&result),
+        "{s}"
+    );
+    t.key(KeyCode::Char('m'), KeyModifiers::ALT);
+    let s = t.screen();
+    assert!(
+        !s.contains(&files) && !s.contains(&dbs) && !s.contains(&result),
+        "{s}"
+    );
+    t.key(KeyCode::Char('m'), KeyModifiers::ALT);
+    let s = t.screen();
+    assert!(
+        s.contains(&files) && s.contains(&dbs) && s.contains(&result),
+        "{s}"
+    );
+}
+
+#[test]
+fn resize_tiny_while_running() {
+    let mut t = TestApp::new();
+    t.pick_connection();
+    t.type_str(LONG_QUERY);
+    t.plain(KeyCode::F(5));
+    t.pump_until("statement started", TIMEOUT, |a| {
+        a.tabs().active().result.is_some()
+    });
+    t.send(AppEvent::Input(Event::Resize(40, 10)));
+    let s = t.screen_sized(40, 10);
+    assert!(s.contains(tr(Msg::TerminalTooSmall)), "{s}");
+    t.plain(KeyCode::F(9));
+    t.pump_until("cancelled entry", TIMEOUT, |a| {
+        a.output()
+            .entries
+            .iter()
+            .any(|e| e.status == RunStatus::Cancelled)
+    });
+    let cancelled = tr(Msg::OutputCancelled);
+    assert!(t
+        .app
+        .output()
+        .entries
+        .iter()
+        .any(|e| summary_text(e) == cancelled));
+    assert!(t.app.tabs().active().running.is_none());
+}
+
+#[test]
+fn stale_run_events_do_not_overwrite_new_result() {
+    let mut t = TestApp::new();
+    t.pick_connection();
+    t.type_str(LONG_QUERY);
+    t.plain(KeyCode::F(5));
+    t.pump_until("long statement started", TIMEOUT, |a| {
+        a.tabs().active().result.is_some()
+    });
+    // Replace the text and run again while the first run is still going.
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.type_str("select name from customers order by id");
+    t.plain(KeyCode::F(5));
+    t.pump_until("second result and first run's outcome", TIMEOUT, |a| {
+        a.tabs().active().running.is_none()
+            && TestApp::result_rows(a) == 2
+            && a.output()
+                .entries
+                .iter()
+                .any(|e| e.status == RunStatus::Cancelled)
+            && a.output().entries.iter().any(|e| e.status == RunStatus::Ok)
+    });
+    t.pump_for(Duration::from_millis(200));
+    let rs = t.app.tabs().active().result.clone().unwrap();
+    assert_eq!(rs.rows.len(), 2);
+    assert!(rs.error.is_none());
+}
+
+#[test]
+fn execute_without_statement_warns() {
+    let mut t = TestApp::new();
+    t.pick_connection();
+    t.plain(KeyCode::F(5));
+    let msg = t.app.status_message().map(|(m, _)| m.to_string());
+    assert_eq!(msg.as_deref(), Some(tr(Msg::NoStatement)));
+    assert!(t.app.tabs().active().running.is_none());
+}
+
+#[test]
+fn execute_without_connection_opens_picker_then_runs() {
+    let mut t = TestApp::new();
+    t.type_str("select 1");
+    t.plain(KeyCode::F(5));
+    assert!(matches!(
+        t.app.modal(),
+        Some(Modal::ConnectionPicker { .. })
+    ));
+    t.plain(KeyCode::Enter);
+    assert!(t.app.tabs().active().running.is_some());
+    t.pump_until("run done", TIMEOUT, |a| {
+        a.tabs().active().running.is_none() && TestApp::result_rows(a) == 1
+    });
+}
+
+#[test]
+fn new_console_and_close_tab() {
+    let mut t = TestApp::new();
+    t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    assert_eq!(t.app.tabs().len(), 2);
+    assert_eq!(t.app.tabs().active().title, "console-2");
+    t.key(KeyCode::PageUp, KeyModifiers::CONTROL);
+    assert_eq!(t.app.tabs().active().title, "console-1");
+    t.type_str("x");
+    t.key(KeyCode::Char('w'), KeyModifiers::CONTROL);
+    match t.app.modal() {
+        Some(Modal::Confirm { message, .. }) => assert!(message.contains("console-1")),
+        other => panic!("expected a confirmation, got {other:?}"),
+    }
+    t.plain(KeyCode::Enter);
+    assert_eq!(t.app.tabs().len(), 1);
+    assert_eq!(t.app.tabs().active().title, "console-2");
+    // Closing the last tab leaves a fresh console.
+    t.key(KeyCode::Char('w'), KeyModifiers::CONTROL);
+    assert_eq!(t.app.tabs().len(), 1);
+    assert_eq!(t.app.tabs().active().title, "console-3");
+}
+
+#[test]
+fn save_console_prompts_for_name() {
+    let mut t = TestApp::new();
+    t.type_str("select 2;");
+    t.key(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    assert!(matches!(t.app.modal(), Some(Modal::Prompt { .. })));
+    t.type_str("b");
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none());
+    let path = t.workspace().join("b.sql");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "select 2;");
+    let tab = t.app.tabs().active();
+    assert!(!tab.buffer.is_dirty());
+    assert_eq!(tab.title, "b.sql");
+    assert!(tab.path.is_some());
+}

@@ -1,0 +1,440 @@
+//! Editor tabs: consoles and workspace files, each with its own session.
+
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use chrono::{DateTime, Local};
+
+use crate::db::worker::{SessionCommand, SessionHandle, SessionId, PAGE_SIZE};
+use crate::editor::{Buffer, EditorViewState};
+use crate::result::{GridState, ResultSet};
+use crate::sql::Dialect;
+use crate::workspace::LoadedFile;
+
+/// One statement of a run, as needed to build its history entry.
+#[derive(Debug, Clone)]
+pub struct PendingStatement {
+    /// Statement text.
+    pub sql: String,
+    /// Wall-clock start, set when the worker reports `Started`.
+    pub at: Option<DateTime<Local>>,
+    /// Monotonic start, set together with `at`.
+    pub started: Option<Instant>,
+}
+
+/// A run sent to a tab's worker whose outcome is not fully reported yet.
+#[derive(Debug, Clone)]
+pub struct PendingRun {
+    /// Run id echoed by the worker.
+    pub run_id: u64,
+    /// Connection id the run uses.
+    pub connection_id: String,
+    /// Connection display name at the time of the run.
+    pub connection_name: String,
+    /// Dialect used to classify failed statements.
+    pub dialect: Dialect,
+    /// The run's statements, in order.
+    pub statements: Vec<PendingStatement>,
+    /// Index of the statement that started last.
+    pub current: Option<usize>,
+}
+
+impl PendingRun {
+    /// Creates a pending run for `statements`.
+    pub fn new(
+        run_id: u64,
+        connection_id: String,
+        connection_name: String,
+        dialect: Dialect,
+        statements: &[String],
+    ) -> Self {
+        PendingRun {
+            run_id,
+            connection_id,
+            connection_name,
+            dialect,
+            statements: statements
+                .iter()
+                .map(|sql| PendingStatement {
+                    sql: sql.clone(),
+                    at: None,
+                    started: None,
+                })
+                .collect(),
+            current: None,
+        }
+    }
+}
+
+/// An editor tab.
+#[derive(Debug)]
+pub struct EditorTab {
+    /// Stable id within this process.
+    pub id: u64,
+    /// `console-N` or the file name.
+    pub title: String,
+    /// Workspace file backing the tab, if any.
+    pub path: Option<PathBuf>,
+    /// Whether the file used CRLF line endings (restored on save).
+    pub crlf: bool,
+    /// Text being edited.
+    pub buffer: Buffer,
+    /// Scroll and highlighting cache of the editor view.
+    pub view: EditorViewState,
+    /// Saved connection chosen for the tab.
+    pub connection_id: Option<String>,
+    /// The tab's worker, spawned on first execution.
+    pub session: Option<SessionHandle>,
+    /// Result of the last (or current) statement.
+    pub result: Option<ResultSet>,
+    /// Cursor of the result grid.
+    pub grid: GridState,
+    /// Id of the run whose events update `result`.
+    pub running: Option<u64>,
+    /// History bookkeeping of the current run.
+    pub pending: Option<PendingRun>,
+    /// Superseded runs whose final events may still arrive (kept for the
+    /// history only; their rows never reach `result`).
+    pub stale: Vec<PendingRun>,
+    /// Whether a `FetchMore` was sent and its rows have not arrived yet.
+    pub fetching: bool,
+}
+
+/// Superseded runs kept per tab while waiting for their final events.
+const MAX_STALE: usize = 8;
+
+impl EditorTab {
+    fn new(id: u64, title: String, path: Option<PathBuf>, text: &str, crlf: bool) -> Self {
+        EditorTab {
+            id,
+            title,
+            path,
+            crlf,
+            buffer: Buffer::from_text(text),
+            view: EditorViewState::default(),
+            connection_id: None,
+            session: None,
+            result: None,
+            grid: GridState::default(),
+            running: None,
+            pending: None,
+            stale: Vec::new(),
+            fetching: false,
+        }
+    }
+
+    /// Whether the current statement's result has a full page loaded and the
+    /// worker is waiting for a `FetchMore` (no statement is executing).
+    pub fn page_pending(&self) -> bool {
+        self.running.is_some()
+            && !self.fetching
+            && self.result.as_ref().is_some_and(|rs| {
+                !rs.columns.is_empty()
+                    && !rs.complete
+                    && !rs.rows.is_empty()
+                    && rs.rows.len() % PAGE_SIZE == 0
+            })
+    }
+
+    /// Whether a statement is executing (not just holding a paged result).
+    pub fn is_busy(&self) -> bool {
+        self.running.is_some() && !self.page_pending()
+    }
+
+    /// Moves the current run to the superseded list, keeping it bounded.
+    pub fn supersede(&mut self) {
+        if let Some(p) = self.pending.take() {
+            self.stale.push(p);
+            if self.stale.len() > MAX_STALE {
+                self.stale.remove(0);
+            }
+        }
+        self.running = None;
+        self.fetching = false;
+    }
+
+    /// The pending run (current or superseded) with this id.
+    pub fn run_mut(&mut self, run_id: u64) -> Option<&mut PendingRun> {
+        if self.pending.as_ref().is_some_and(|p| p.run_id == run_id) {
+            return self.pending.as_mut();
+        }
+        self.stale.iter_mut().find(|p| p.run_id == run_id)
+    }
+
+    /// Stops the worker (if any) and forgets the run state.
+    pub fn close_session(&mut self) {
+        if let Some(s) = self.session.take() {
+            s.send(SessionCommand::Close);
+        }
+        self.running = None;
+        self.pending = None;
+        self.stale.clear();
+        self.fetching = false;
+    }
+}
+
+/// The open editor tabs and which one is active.
+#[derive(Debug, Default)]
+pub struct Tabs {
+    tabs: Vec<EditorTab>,
+    active: usize,
+    next_id: u64,
+    next_console: u64,
+}
+
+impl Tabs {
+    /// Creates an empty tab list (the app opens a console right away).
+    pub fn new() -> Self {
+        Tabs::default()
+    }
+
+    fn push(&mut self, title: String, path: Option<PathBuf>, text: &str, crlf: bool) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.tabs.push(EditorTab::new(id, title, path, text, crlf));
+        self.active = self.tabs.len() - 1;
+        id
+    }
+
+    /// Opens and activates an empty console titled `console-N`.
+    pub fn open_console(&mut self) -> u64 {
+        self.next_console += 1;
+        let title = format!("console-{}", self.next_console);
+        self.push(title, None, "", false)
+    }
+
+    /// Opens and activates a console holding `text` (unsaved).
+    pub fn open_console_with(&mut self, text: &str) -> u64 {
+        let id = self.open_console();
+        if let Some(t) = self.active_mut_opt() {
+            t.buffer.insert_str(text);
+        }
+        id
+    }
+
+    /// Opens `path` in a new tab, or activates the tab already showing it.
+    pub fn open_file(&mut self, path: PathBuf, file: LoadedFile) -> u64 {
+        if let Some(i) = self
+            .tabs
+            .iter()
+            .position(|t| t.path.as_ref() == Some(&path))
+        {
+            self.active = i;
+            return self.tabs[i].id;
+        }
+        let title = file_title(&path);
+        self.push(title, Some(path), &file.text, file.crlf)
+    }
+
+    /// Closes tab `id`, stopping its worker. Returns the removed tab.
+    pub fn close(&mut self, id: u64) -> Option<EditorTab> {
+        let i = self.tabs.iter().position(|t| t.id == id)?;
+        let mut tab = self.tabs.remove(i);
+        tab.close_session();
+        if self.active > i || self.active >= self.tabs.len() {
+            self.active = self.active.saturating_sub(1);
+        }
+        Some(tab)
+    }
+
+    fn active_mut_opt(&mut self) -> Option<&mut EditorTab> {
+        self.tabs.get_mut(self.active)
+    }
+
+    /// The active tab.
+    ///
+    /// # Panics
+    /// If no tab is open; the app always keeps at least one.
+    pub fn active(&self) -> &EditorTab {
+        // Invariant: the app reopens a console whenever the last tab closes.
+        &self.tabs[self.active.min(self.tabs.len().saturating_sub(1))]
+    }
+
+    /// The active tab, mutably.
+    ///
+    /// # Panics
+    /// If no tab is open; the app always keeps at least one.
+    pub fn active_mut(&mut self) -> &mut EditorTab {
+        let i = self.active.min(self.tabs.len().saturating_sub(1));
+        // Invariant: the app reopens a console whenever the last tab closes.
+        &mut self.tabs[i]
+    }
+
+    /// Index of the active tab.
+    pub fn active_index(&self) -> usize {
+        self.active
+    }
+
+    /// Activates the next tab (wrapping).
+    pub fn next(&mut self) {
+        if !self.tabs.is_empty() {
+            self.active = (self.active + 1) % self.tabs.len();
+        }
+    }
+
+    /// Activates the previous tab (wrapping).
+    pub fn prev(&mut self) {
+        if !self.tabs.is_empty() {
+            self.active = (self.active + self.tabs.len() - 1) % self.tabs.len();
+        }
+    }
+
+    /// The tab whose worker has this session id.
+    pub fn by_session(&mut self, id: SessionId) -> Option<&mut EditorTab> {
+        self.tabs
+            .iter_mut()
+            .find(|t| t.session.as_ref().is_some_and(|s| s.id == id))
+    }
+
+    /// Tab with this id.
+    pub fn get_mut(&mut self, id: u64) -> Option<&mut EditorTab> {
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    /// Tab with this id.
+    pub fn get(&self, id: u64) -> Option<&EditorTab> {
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
+    /// Turns tabs showing `path` (or a file under it, for a directory) into
+    /// unsaved consoles: the path is dropped and the buffer marked dirty.
+    pub fn detach_path(&mut self, path: &Path) {
+        for t in &mut self.tabs {
+            if t.path.as_deref().is_some_and(|p| p.starts_with(path)) {
+                t.path = None;
+                t.buffer.mark_unsaved();
+            }
+        }
+    }
+
+    /// Points tabs showing `from` (or files under it) at `to` after a rename.
+    pub fn rename_path(&mut self, from: &Path, to: &Path) {
+        for t in &mut self.tabs {
+            let Some(p) = t.path.as_deref() else {
+                continue;
+            };
+            if let Ok(rest) = p.strip_prefix(from) {
+                let new = if rest.as_os_str().is_empty() {
+                    to.to_path_buf()
+                } else {
+                    to.join(rest)
+                };
+                t.title = file_title(&new);
+                t.path = Some(new);
+            }
+        }
+    }
+
+    /// All tabs, in order.
+    pub fn iter(&self) -> impl Iterator<Item = &EditorTab> {
+        self.tabs.iter()
+    }
+
+    /// All tabs, mutably.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut EditorTab> {
+        self.tabs.iter_mut()
+    }
+
+    /// Number of open tabs.
+    pub fn len(&self) -> usize {
+        self.tabs.len()
+    }
+
+    /// Whether no tab is open.
+    pub fn is_empty(&self) -> bool {
+        self.tabs.is_empty()
+    }
+}
+
+/// Tab title for a file: its name.
+pub fn file_title(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn loaded(text: &str) -> LoadedFile {
+        LoadedFile {
+            text: text.into(),
+            crlf: false,
+        }
+    }
+
+    #[test]
+    fn consoles_are_numbered_and_files_reuse_their_tab() {
+        let mut t = Tabs::new();
+        t.open_console();
+        t.open_console();
+        assert_eq!(t.active().title, "console-2");
+        let a = t.open_file("/w/a.sql".into(), loaded("x"));
+        assert_eq!(t.active().title, "a.sql");
+        t.prev();
+        assert_eq!(t.active().title, "console-2");
+        assert_eq!(t.open_file("/w/a.sql".into(), loaded("other")), a);
+        assert_eq!(t.len(), 3);
+        assert_eq!(t.active().buffer.text(), "x");
+        t.next();
+        assert_eq!(t.active().title, "console-1");
+    }
+
+    #[test]
+    fn close_keeps_a_sensible_active_tab() {
+        let mut t = Tabs::new();
+        let a = t.open_console();
+        let b = t.open_console();
+        let c = t.open_console();
+        assert!(t.close(c).is_some());
+        assert_eq!(t.active().id, b);
+        t.prev();
+        assert_eq!(t.active().id, a);
+        t.close(b);
+        assert_eq!(t.active().id, a);
+        assert!(t.close(99).is_none());
+        t.close(a);
+        assert!(t.is_empty());
+    }
+
+    #[test]
+    fn detach_and_rename_paths() {
+        let mut t = Tabs::new();
+        t.open_file("/w/d/a.sql".into(), loaded("x"));
+        t.open_file("/w/b.sql".into(), loaded("y"));
+        t.rename_path(Path::new("/w/d"), Path::new("/w/e"));
+        assert_eq!(
+            t.iter().next().unwrap().path.as_deref(),
+            Some(Path::new("/w/e/a.sql"))
+        );
+        t.detach_path(Path::new("/w/e"));
+        let first = t.iter().next().unwrap();
+        assert!(first.path.is_none() && first.buffer.is_dirty());
+        assert_eq!(first.title, "a.sql");
+        let second = t.iter().nth(1).unwrap();
+        assert!(second.path.is_some() && !second.buffer.is_dirty());
+    }
+
+    #[test]
+    fn superseded_runs_stay_reachable_but_bounded() {
+        let mut t = Tabs::new();
+        t.open_console();
+        let tab = t.active_mut();
+        for id in 0..20 {
+            tab.pending = Some(PendingRun::new(
+                id,
+                "c".into(),
+                "c".into(),
+                Dialect::Sqlite,
+                &["select 1".into()],
+            ));
+            tab.running = Some(id);
+            tab.supersede();
+        }
+        assert!(tab.running.is_none() && tab.pending.is_none());
+        assert_eq!(tab.stale.len(), MAX_STALE);
+        assert!(tab.run_mut(19).is_some());
+        assert!(tab.run_mut(0).is_none());
+    }
+}

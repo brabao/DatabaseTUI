@@ -1,3 +1,151 @@
-//! `dbtui` binary entry point.
+//! `dbtui` binary entry point: terminal setup, the main loop and teardown.
 
-fn main() {}
+use std::io::{self, Stdout};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::time::Duration;
+
+use anyhow::Context;
+use crossterm::event::{
+    DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, supports_keyboard_enhancement, EnterAlternateScreen,
+    LeaveAlternateScreen,
+};
+use crossterm::{cursor, execute};
+use databasetui::app::event::{spawn_input_thread, AppEvent};
+use databasetui::app::{App, Control};
+use databasetui::i18n;
+use databasetui::paths::AppPaths;
+use ratatui::backend::CrosstermBackend;
+use ratatui::Terminal;
+
+/// How long the loop waits for an event before redrawing anyway.
+const POLL: Duration = Duration::from_millis(250);
+/// How long to wait for pending history writes on exit.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
+/// Whether keyboard enhancement flags were pushed (and must be popped).
+static KEYBOARD_PUSHED: AtomicBool = AtomicBool::new(false);
+/// Whether the terminal is in raw mode / the alternate screen.
+static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+fn main() -> anyhow::Result<()> {
+    let paths = AppPaths::resolve()?;
+    i18n::init(i18n::detect(
+        config_language(&paths).as_deref(),
+        env_language().as_deref(),
+    ));
+    let rt = tokio::runtime::Runtime::new().context("starting the async runtime")?;
+    let (tx, rx) = mpsc::channel();
+    let mut app = App::new(paths, rt.handle().clone(), tx.clone())?;
+
+    install_panic_hook();
+    let result = setup_terminal().and_then(|mut terminal| {
+        spawn_input_thread(tx);
+        run(&mut terminal, &mut app, &rx)
+    });
+    restore_terminal();
+    // Stop the workers and give pending history writes a moment to land.
+    if let Some(task) = app.shutdown() {
+        rt.block_on(async {
+            let _ = tokio::time::timeout(SHUTDOWN_GRACE, task).await;
+        });
+    }
+    rt.shutdown_timeout(Duration::from_millis(500));
+    result
+}
+
+/// The UI loop: draw, wait for an event (or the poll timeout), then drain
+/// everything pending before drawing again.
+fn run(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    app: &mut App,
+    rx: &Receiver<AppEvent>,
+) -> anyhow::Result<()> {
+    loop {
+        terminal.draw(|f| app.draw(f))?;
+        let first = match rx.recv_timeout(POLL) {
+            Ok(ev) => ev,
+            Err(RecvTimeoutError::Timeout) => AppEvent::Tick,
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        };
+        if app.handle(first) == Control::Quit {
+            return Ok(());
+        }
+        while let Ok(ev) = rx.try_recv() {
+            if app.handle(ev) == Control::Quit {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Enters raw mode and the alternate screen, enables bracketed paste and,
+/// when supported, the kitty keyboard protocol's escape disambiguation.
+fn setup_terminal() -> anyhow::Result<Terminal<CrosstermBackend<Stdout>>> {
+    enable_raw_mode().context("enabling raw mode")?;
+    TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
+    let mut out = io::stdout();
+    execute!(out, EnterAlternateScreen, EnableBracketedPaste)
+        .context("entering the alternate screen")?;
+    if supports_keyboard_enhancement().unwrap_or(false) {
+        execute!(
+            out,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )
+        .context("enabling keyboard enhancement")?;
+        KEYBOARD_PUSHED.store(true, Ordering::SeqCst);
+    }
+    let mut terminal = Terminal::new(CrosstermBackend::new(out)).context("creating terminal")?;
+    terminal.clear()?;
+    Ok(terminal)
+}
+
+/// Undoes [`setup_terminal`]; safe to call more than once and from the panic hook.
+fn restore_terminal() {
+    if !TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    let mut out = io::stdout();
+    if KEYBOARD_PUSHED.swap(false, Ordering::SeqCst) {
+        let _ = execute!(out, PopKeyboardEnhancementFlags);
+    }
+    let _ = execute!(
+        out,
+        DisableBracketedPaste,
+        LeaveAlternateScreen,
+        cursor::Show
+    );
+    let _ = disable_raw_mode();
+}
+
+/// Restores the terminal before the default hook prints a panic of the UI
+/// thread. Panics in background threads (tokio tasks, which tokio catches)
+/// leave the terminal alone so the app keeps working.
+fn install_panic_hook() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().name() == Some("main") {
+            restore_terminal();
+        }
+        default(info);
+    }));
+}
+
+/// `language` from `<config_dir>/config.toml`, if set.
+fn config_language(paths: &AppPaths) -> Option<String> {
+    let text = std::fs::read_to_string(paths.config_dir.join("config.toml")).ok()?;
+    let table: toml::Table = toml::from_str(&text).ok()?;
+    table.get("language")?.as_str().map(str::to_string)
+}
+
+/// The locale from the environment: `LC_ALL` wins over `LANG`.
+fn env_language() -> Option<String> {
+    ["LC_ALL", "LANG"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .find(|v| !v.is_empty())
+}

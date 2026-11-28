@@ -537,6 +537,12 @@ impl Buffer {
         self.typing_open = false;
     }
 
+    /// Marks the buffer as differing from any saved state (e.g. its file was
+    /// deleted), so it stays dirty until saved again.
+    pub fn mark_unsaved(&mut self) {
+        self.saved = None;
+    }
+
     /// Counter that increments on every text change (including undo/redo).
     pub fn version(&self) -> u64 {
         self.version
@@ -571,6 +577,19 @@ mod tests {
         assert_eq!(b.text(), "");
         assert!(b.redo());
         assert_eq!(b.text(), "abc");
+    }
+
+    #[test]
+    fn mark_unsaved_makes_dirty_until_saved() {
+        let mut b = Buffer::from_text("x");
+        assert!(!b.is_dirty());
+        b.mark_unsaved();
+        assert!(b.is_dirty());
+        b.insert_str("y");
+        b.undo();
+        assert!(b.is_dirty());
+        b.mark_saved();
+        assert!(!b.is_dirty());
     }
 
     #[test]

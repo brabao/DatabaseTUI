@@ -1,5 +1,447 @@
-//! Application layer: layout, focus and global key bindings.
-//! The `App` state itself is added in a later task.
+//! Application layer: the [`App`] state machine, tabs, layout, focus and keys.
+//!
+//! [`App`] is driven by [`AppEvent`]s ([`App::handle`]) and drawn with
+//! [`App::draw`]; it never blocks and never touches a database itself:
+//! statements and metadata go to session workers, history writes to a tokio
+//! task, and their answers come back as events.
+//!
+//! The handlers are split by concern: `exec` (running statements and worker
+//! events), `files` (workspace files and saving), `dbpanel` (connections,
+//! the Databases tree and its metadata workers), `history` (the history
+//! writer task) and `draw` (rendering).
 
+mod dbpanel;
+mod draw;
+pub mod event;
+mod exec;
+mod files;
+mod history;
 pub mod keys;
 pub mod layout;
+pub mod tabs;
+
+use std::collections::HashMap;
+use std::sync::mpsc::{self, Sender};
+
+use anyhow::Context;
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::layout::Rect;
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::task::JoinHandle;
+
+use crate::config::connections::ConnectionStore;
+use crate::db::worker::{SessionEvent, SessionHandle, SessionId};
+use crate::db::DbError;
+use crate::editor::{self, KeyOutcome};
+use crate::i18n::{tr, trf, Msg};
+use crate::metadata::MetadataCache;
+use crate::output::{NewEntry, OutputPanelState};
+use crate::paths::AppPaths;
+use crate::ui::db_tree::DbTree;
+use crate::ui::files_panel::FilesPanelState;
+use crate::ui::modal::{Modal, ModalAction, ModalOutcome};
+use crate::ui::statusbar::MessageLevel;
+use crate::ui::Theme;
+use crate::workspace::{Workspace, WorkspaceError};
+use event::AppEvent;
+use layout::{clamp_focus, compute, next_focus, BottomTab, Focus, FocusDir, Visibility};
+use tabs::Tabs;
+
+/// Whether the main loop goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Control {
+    /// Keep running.
+    Continue,
+    /// Leave the main loop.
+    Quit,
+}
+
+/// The whole application state.
+pub struct App {
+    rt: tokio::runtime::Handle,
+    /// Cloned into every worker; the forwarder thread wraps its events.
+    session_tx: Sender<(SessionId, SessionEvent)>,
+    next_session: SessionId,
+    next_run: u64,
+    theme: Theme,
+    hint: String,
+    tabs: Tabs,
+    vis: Visibility,
+    focus: Focus,
+    modal: Option<Modal>,
+    status: Option<(String, MessageLevel)>,
+    clipboard: String,
+    store: ConnectionStore,
+    /// `connections.toml` exists but could not be read: never overwrite it.
+    store_readonly: bool,
+    tree: DbTree,
+    cache: MetadataCache,
+    /// Metadata worker per connection id (separate from the tabs' workers).
+    meta: HashMap<String, SessionHandle>,
+    workspace: Workspace,
+    files: FilesPanelState,
+    output: OutputPanelState,
+    history: Option<UnboundedSender<NewEntry>>,
+    history_task: Option<JoinHandle<()>>,
+    /// Run the active tab once the connection picker closes with a choice.
+    run_after_pick: bool,
+    /// Last known terminal area (for key handling that depends on sizes).
+    area: Rect,
+}
+
+impl App {
+    /// Creates the app: loads connections and the workspace, starts the
+    /// history writer on `rt` and opens an empty console without connection.
+    ///
+    /// Problems with the history or `connections.toml` are reported in the
+    /// status bar instead of failing; only an unusable workspace is an error.
+    pub fn new(
+        paths: AppPaths,
+        rt: tokio::runtime::Handle,
+        events: Sender<AppEvent>,
+    ) -> anyhow::Result<App> {
+        let (session_tx, session_rx) = mpsc::channel();
+        event::spawn_session_forwarder(session_rx, events.clone());
+
+        let mut status = None;
+        let conn_path = paths.config_dir.join("connections.toml");
+        let (store, store_readonly) = match ConnectionStore::load(&conn_path) {
+            Ok(s) => (s, false),
+            Err(e) => {
+                let msg = trf(Msg::ConnectionsLoadFailed, &[("msg", &format!("{e:#}"))]);
+                status = Some((msg, MessageLevel::Error));
+                (ConnectionStore::empty(conn_path), true)
+            }
+        };
+        let mut tree = DbTree::default();
+        tree.set_connections(&store.connections);
+
+        let workspace = Workspace::new(paths.workspace_dir.clone())
+            .with_context(|| format!("opening workspace {}", paths.workspace_dir.display()))?;
+        let mut files = FilesPanelState::new(workspace.clone());
+        if let Err(e) = files.refresh() {
+            status = Some((ws_error_text(&e), MessageLevel::Error));
+        }
+
+        let (history, history_task) =
+            history::spawn(&rt, paths.data_dir.join("history.sqlite"), events);
+
+        let mut tabs = Tabs::new();
+        tabs.open_console();
+        Ok(App {
+            rt,
+            session_tx,
+            next_session: 0,
+            next_run: 0,
+            theme: Theme::default(),
+            hint: keys::status_hint(),
+            tabs,
+            vis: Visibility::default(),
+            focus: Focus::Editor,
+            modal: None,
+            status,
+            clipboard: String::new(),
+            store,
+            store_readonly,
+            tree,
+            cache: MetadataCache::default(),
+            meta: HashMap::new(),
+            workspace,
+            files,
+            output: OutputPanelState::default(),
+            history: Some(history),
+            history_task: Some(history_task),
+            run_after_pick: false,
+            area: Rect::new(0, 0, layout::MIN_WIDTH, layout::MIN_HEIGHT),
+        })
+    }
+
+    /// Handles one event and says whether to keep running.
+    pub fn handle(&mut self, ev: AppEvent) -> Control {
+        match ev {
+            AppEvent::Input(e) => return self.on_input(e),
+            AppEvent::Session(id, ev) => self.on_session(id, ev),
+            AppEvent::History(e) => self.output.push_front(e),
+            AppEvent::HistoryLoaded(entries) => self.output.load(entries),
+            AppEvent::HistoryError(msg) => self.set_status(
+                trf(Msg::HistoryUnavailable, &[("msg", &msg)]),
+                MessageLevel::Error,
+            ),
+            AppEvent::Tick => {}
+        }
+        Control::Continue
+    }
+
+    /// Stops every worker and the history writer. Returns the writer task so
+    /// the caller can wait (briefly) for pending history writes.
+    pub fn shutdown(mut self) -> Option<JoinHandle<()>> {
+        for t in self.tabs.iter_mut() {
+            t.close_session();
+        }
+        for h in self.meta.values() {
+            h.send(crate::db::worker::SessionCommand::Close);
+        }
+        self.history = None;
+        self.history_task.take()
+    }
+
+    /// The open tabs.
+    pub fn tabs(&self) -> &Tabs {
+        &self.tabs
+    }
+
+    /// State of the Output panel.
+    pub fn output(&self) -> &OutputPanelState {
+        &self.output
+    }
+
+    /// The status-bar message, if any.
+    pub fn status_message(&self) -> Option<(&str, MessageLevel)> {
+        self.status.as_ref().map(|(m, l)| (m.as_str(), *l))
+    }
+
+    /// The open modal, if any.
+    pub fn modal(&self) -> Option<&Modal> {
+        self.modal.as_ref()
+    }
+
+    /// The focused panel.
+    pub fn focus(&self) -> Focus {
+        self.focus
+    }
+
+    /// Which panels are shown.
+    pub fn visibility(&self) -> &Visibility {
+        &self.vis
+    }
+
+    fn set_status(&mut self, msg: impl Into<String>, level: MessageLevel) {
+        self.status = Some((msg.into(), level));
+    }
+
+    fn next_session_id(&mut self) -> SessionId {
+        self.next_session += 1;
+        self.next_session
+    }
+
+    fn on_input(&mut self, e: Event) -> Control {
+        match e {
+            Event::Key(k) if k.kind == KeyEventKind::Release => Control::Continue,
+            Event::Key(k) => {
+                self.status = None;
+                self.on_key(k)
+            }
+            Event::Paste(text) => {
+                self.status = None;
+                if let Some(m) = self.modal.as_mut() {
+                    m.paste(&text);
+                } else if self.focus == Focus::Editor {
+                    editor::paste(&mut self.tabs.active_mut().buffer, &text);
+                }
+                Control::Continue
+            }
+            Event::Resize(w, h) => {
+                self.area = Rect::new(0, 0, w, h);
+                Control::Continue
+            }
+            _ => Control::Continue,
+        }
+    }
+
+    fn on_key(&mut self, k: KeyEvent) -> Control {
+        if let Some(m) = self.modal.as_mut() {
+            let outcome = m.handle_key(k, self.store.connections.len());
+            return self.on_modal_outcome(outcome);
+        }
+        if let Some(c) = self.global_key(k) {
+            return c;
+        }
+        match self.focus {
+            Focus::Editor => self.editor_key(k),
+            Focus::Files => self.files_key(k),
+            Focus::Databases => self.tree_key(k),
+            Focus::Bottom => self.bottom_key(k),
+        }
+        Control::Continue
+    }
+
+    /// Global shortcuts; `None` when `k` is not one of them.
+    fn global_key(&mut self, k: KeyEvent) -> Option<Control> {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        let in_editor = self.focus == Focus::Editor;
+        let ch = match k.code {
+            KeyCode::Char(c) => Some(c.to_ascii_lowercase()),
+            _ => None,
+        };
+        match (k.code, ch) {
+            (KeyCode::F(5), _) => self.execute(),
+            (KeyCode::Enter, _) if ctrl => self.execute(),
+            (KeyCode::F(9), _) => self.cancel_run(),
+            (KeyCode::F(6), _) => self.open_picker(false),
+            (_, Some('t')) if ctrl => {
+                self.tabs.open_console();
+                self.focus = Focus::Editor;
+            }
+            (_, Some('w')) if ctrl => self.request_close_tab(),
+            (KeyCode::PageDown, _) if ctrl => self.tabs.next(),
+            (KeyCode::PageUp, _) if ctrl => self.tabs.prev(),
+            (_, Some('s')) if ctrl => self.save_active(),
+            (_, Some('q')) if ctrl => return Some(self.request_quit()),
+            (KeyCode::F(12), _) => self.modal = Some(Modal::Help),
+            (KeyCode::Char('?'), _) if !in_editor && !ctrl && !alt => {
+                self.modal = Some(Modal::Help)
+            }
+            (KeyCode::F(1), _) => self.toggle(|v| v.toggle_files()),
+            (_, Some('1')) if alt => self.toggle(|v| v.toggle_files()),
+            (KeyCode::F(2), _) => self.toggle(|v| v.toggle_databases()),
+            (_, Some('2')) if alt => self.toggle(|v| v.toggle_databases()),
+            (KeyCode::F(3), _) => self.toggle(|v| v.toggle_bottom(BottomTab::Result)),
+            (_, Some('3')) if alt => self.toggle(|v| v.toggle_bottom(BottomTab::Result)),
+            (KeyCode::F(4), _) => self.toggle(|v| v.toggle_bottom(BottomTab::Output)),
+            (_, Some('4')) if alt => self.toggle(|v| v.toggle_bottom(BottomTab::Output)),
+            (KeyCode::F(11), _) => self.toggle(|v| v.toggle_fullscreen()),
+            (_, Some('m')) if alt => self.toggle(|v| v.toggle_fullscreen()),
+            (KeyCode::Left, _) if alt => self.move_focus(FocusDir::Left),
+            (KeyCode::Right, _) if alt => self.move_focus(FocusDir::Right),
+            (KeyCode::Up, _) if alt => self.move_focus(FocusDir::Up),
+            (KeyCode::Down, _) if alt => self.move_focus(FocusDir::Down),
+            (KeyCode::Tab, _) if !in_editor => self.move_focus(FocusDir::Next),
+            (KeyCode::BackTab, _) if !in_editor => self.move_focus(FocusDir::Prev),
+            (KeyCode::Esc, _) if !in_editor => self.focus = Focus::Editor,
+            _ => return None,
+        }
+        Some(Control::Continue)
+    }
+
+    fn toggle(&mut self, f: impl FnOnce(&mut Visibility)) {
+        f(&mut self.vis);
+        self.focus = clamp_focus(self.focus, &self.vis);
+    }
+
+    fn move_focus(&mut self, dir: FocusDir) {
+        self.focus = next_focus(self.focus, &self.vis, dir);
+    }
+
+    fn editor_key(&mut self, k: KeyEvent) {
+        let page = usize::from(
+            compute(self.area, &self.vis)
+                .editor
+                .height
+                .saturating_sub(2),
+        )
+        .max(1);
+        let tab = self.tabs.active_mut();
+        if editor::handle_key(&mut tab.buffer, k, &mut self.clipboard, page)
+            == KeyOutcome::NotHandled
+            && k.code == KeyCode::Esc
+        {
+            tab.buffer.clear_selection();
+        }
+    }
+
+    fn bottom_key(&mut self, k: KeyEvent) {
+        match self.vis.bottom {
+            Some(BottomTab::Result) => self.grid_key(k),
+            Some(BottomTab::Output) => self.output_key(k),
+            None => {}
+        }
+    }
+
+    fn on_modal_outcome(&mut self, outcome: ModalOutcome) -> Control {
+        match outcome {
+            ModalOutcome::Stay => {}
+            ModalOutcome::Close => {
+                self.modal = None;
+                self.run_after_pick = false;
+            }
+            ModalOutcome::Confirmed(action) => {
+                self.modal = None;
+                match action {
+                    ModalAction::Quit => return Control::Quit,
+                    ModalAction::CloseTab(id) => self.close_tab(id),
+                    ModalAction::DeleteFile(path) => self.delete_path(&path),
+                    ModalAction::DeleteConnection(id) => self.delete_connection(&id),
+                }
+            }
+            ModalOutcome::Submitted(action, text) => {
+                self.modal = None;
+                self.submit_prompt(action, text);
+            }
+            ModalOutcome::SaveConnection(c) => {
+                self.modal = None;
+                self.save_connection(c);
+            }
+            ModalOutcome::Picked(i) => {
+                self.modal = None;
+                self.pick_connection(i);
+            }
+            ModalOutcome::NewConnection => {
+                self.run_after_pick = false;
+                self.modal = Some(Modal::ConnectionForm(Default::default()));
+            }
+        }
+        Control::Continue
+    }
+
+    fn request_close_tab(&mut self) {
+        let tab = self.tabs.active();
+        if tab.buffer.is_dirty() {
+            self.modal = Some(Modal::Confirm {
+                title: tr(Msg::UnsavedTitle).to_string(),
+                message: trf(Msg::DiscardChanges, &[("title", &tab.title)]),
+                on_yes: ModalAction::CloseTab(tab.id),
+            });
+        } else {
+            let id = tab.id;
+            self.close_tab(id);
+        }
+    }
+
+    fn close_tab(&mut self, id: u64) {
+        self.tabs.close(id);
+        if self.tabs.is_empty() {
+            self.tabs.open_console();
+        }
+    }
+
+    fn request_quit(&mut self) -> Control {
+        let dirty: Vec<&str> = self
+            .tabs
+            .iter()
+            .filter(|t| t.buffer.is_dirty())
+            .map(|t| t.title.as_str())
+            .collect();
+        if dirty.is_empty() {
+            return Control::Quit;
+        }
+        let list = dirty.join(", ");
+        self.modal = Some(Modal::Confirm {
+            title: tr(Msg::KeyQuit).to_string(),
+            message: trf(Msg::QuitDirty, &[("tabs", &list)]),
+            on_yes: ModalAction::Quit,
+        });
+        Control::Continue
+    }
+}
+
+/// Localized text of a driver error (its `Display` is English-only).
+fn db_error_text(e: &DbError) -> String {
+    match e {
+        DbError::Query { message, .. } => message.clone(),
+        DbError::Cancelled => tr(Msg::RunCancelled).to_string(),
+        DbError::Connect(m) => trf(Msg::ConnectFailed, &[("msg", m)]),
+        DbError::Unsupported(m) => trf(Msg::Unsupported, &[("msg", m)]),
+    }
+}
+
+/// Localized text of a workspace error (its `Display` is English-only).
+fn ws_error_text(e: &WorkspaceError) -> String {
+    match e {
+        WorkspaceError::OutsideWorkspace => tr(Msg::WsOutside).to_string(),
+        WorkspaceError::InvalidName => tr(Msg::WsInvalidName).to_string(),
+        WorkspaceError::AlreadyExists => tr(Msg::WsExists).to_string(),
+        WorkspaceError::NotUtf8 => tr(Msg::WsNotUtf8).to_string(),
+        WorkspaceError::Io(io) => trf(Msg::WsIo, &[("msg", io)]),
+    }
+}

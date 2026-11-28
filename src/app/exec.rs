@@ -1,0 +1,373 @@
+//! Running statements: execute/cancel/fetch-more and the tab workers' events.
+
+use std::time::{Duration, Instant};
+
+use chrono::Local;
+use crossterm::event::KeyEvent;
+
+use super::layout::{compute, BottomTab};
+use super::tabs::{EditorTab, PendingRun};
+use super::{db_error_text, App};
+use crate::db::types::StatementKind;
+use crate::db::worker::{spawn_session, SessionCommand, SessionEvent, SessionId};
+use crate::db::DbError;
+use crate::i18n::{tr, Msg};
+use crate::output::{NewEntry, RunStatus};
+use crate::result::{GridOutcome, ResultSet};
+use crate::sql::{classify, split_statements, statement_at, Dialect};
+use crate::ui::output_panel::OutputAction;
+use crate::ui::result_panel::page_height;
+use crate::ui::statusbar::MessageLevel;
+
+/// Statements to run for the active editor state: the selection split into
+/// statements, or the statement under the cursor.
+fn statements_to_run(tab: &EditorTab, dialect: Dialect) -> Vec<String> {
+    let buf = &tab.buffer;
+    let text = buf.text();
+    match buf.selection() {
+        Some((a, b)) => {
+            let (x, y) = (buf.byte_offset(a), buf.byte_offset(b));
+            let sel = &text[x.min(y)..x.max(y)];
+            split_statements(sel, dialect)
+                .into_iter()
+                .map(|r| sel[r].to_string())
+                .collect()
+        }
+        None => statement_at(&text, buf.byte_offset(buf.cursor()), dialect)
+            .map(|r| vec![text[r].to_string()])
+            .unwrap_or_default(),
+    }
+}
+
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// History entry for statement `index` of `run`.
+fn entry(
+    run: &PendingRun,
+    index: usize,
+    kind: StatementKind,
+    status: RunStatus,
+    rows: Option<u64>,
+    elapsed: Duration,
+    error: Option<String>,
+) -> Option<NewEntry> {
+    let st = run.statements.get(index)?;
+    Some(NewEntry {
+        at: st.at.unwrap_or_else(Local::now),
+        connection_id: run.connection_id.clone(),
+        connection_name: run.connection_name.clone(),
+        sql: st.sql.clone(),
+        kind,
+        status,
+        rows,
+        duration_ms: millis(elapsed),
+        error,
+    })
+}
+
+impl App {
+    /// Runs the selection or the statement under the cursor on the active tab.
+    pub(super) fn execute(&mut self) {
+        let Some(conn_id) = self.tabs.active().connection_id.clone() else {
+            self.open_picker(true);
+            return;
+        };
+        let Some(cfg) = self.store.get(&conn_id).cloned() else {
+            self.tabs.active_mut().connection_id = None;
+            self.set_status(tr(Msg::UnknownConnection), MessageLevel::Error);
+            return;
+        };
+        let dialect = Dialect::for_kind(cfg.kind);
+        let statements = statements_to_run(self.tabs.active(), dialect);
+        if statements.is_empty() {
+            self.set_status(tr(Msg::NoStatement), MessageLevel::Warning);
+            return;
+        }
+        let new_session = self
+            .tabs
+            .active()
+            .session
+            .is_none()
+            .then(|| self.next_session_id());
+        self.next_run += 1;
+        let run_id = self.next_run;
+        let mut superseded = None;
+        let tab = self.tabs.active_mut();
+        if let Some(id) = new_session {
+            tab.session = Some(spawn_session(
+                &self.rt,
+                id,
+                cfg.clone(),
+                self.session_tx.clone(),
+            ));
+        }
+        if tab.running.is_some() {
+            superseded = supersede(tab);
+        }
+        if let Some(s) = &tab.session {
+            s.send(SessionCommand::Execute {
+                run_id,
+                statements: statements.clone(),
+            });
+        }
+        tab.running = Some(run_id);
+        tab.fetching = false;
+        tab.pending = Some(PendingRun::new(
+            run_id,
+            cfg.id.clone(),
+            cfg.name.clone(),
+            dialect,
+            &statements,
+        ));
+        if let Some(e) = superseded {
+            self.record(e);
+        }
+        if self.vis.bottom.is_none() {
+            self.vis.bottom = Some(BottomTab::Result);
+        }
+    }
+
+    /// Cancels the active tab's run.
+    pub(super) fn cancel_run(&mut self) {
+        let tab = self.tabs.active();
+        match (&tab.session, tab.running) {
+            (Some(s), Some(_)) => s.send(SessionCommand::Cancel),
+            _ => self.set_status(tr(Msg::NothingRunning), MessageLevel::Info),
+        }
+    }
+
+    /// Asks the active tab's worker for the next page, once per full page.
+    fn fetch_more(&mut self) {
+        let tab = self.tabs.active_mut();
+        if !tab.page_pending() {
+            return;
+        }
+        if let Some(s) = &tab.session {
+            s.send(SessionCommand::FetchMore);
+            tab.fetching = true;
+        }
+    }
+
+    /// Sends a history entry to the writer task.
+    fn record(&mut self, e: NewEntry) {
+        if let Some(tx) = &self.history {
+            if tx.send(e).is_err() {
+                self.history = None;
+            }
+        }
+    }
+
+    pub(super) fn grid_key(&mut self, k: KeyEvent) {
+        let h = page_height(compute(self.area, &self.vis).bottom.unwrap_or_default());
+        let tab = self.tabs.active_mut();
+        let Some(rs) = tab.result.as_ref() else {
+            return;
+        };
+        if tab.grid.handle_key(rs, k, h) == GridOutcome::NeedMore {
+            self.fetch_more();
+        }
+    }
+
+    pub(super) fn output_key(&mut self, k: KeyEvent) {
+        let selected = self
+            .output
+            .visible()
+            .get(self.output.selected)
+            .map(|e| e.connection_id.clone());
+        let current = self.tabs.active().connection_id.clone();
+        match self.output.handle_key(k, current.as_deref()) {
+            OutputAction::Reopen(sql) => {
+                self.tabs.open_console_with(&sql);
+                let conn = selected.filter(|c| self.store.get(c).is_some());
+                self.tabs.active_mut().connection_id = conn;
+                self.focus = super::layout::Focus::Editor;
+            }
+            OutputAction::FilterToggled | OutputAction::None => {}
+        }
+    }
+
+    /// Routes a worker event to the metadata worker or the tab that owns it.
+    pub(super) fn on_session(&mut self, id: SessionId, ev: SessionEvent) {
+        if let Some(conn) = self.meta_conn(id) {
+            self.on_meta_event(&conn, ev);
+            return;
+        }
+        let Some(tab) = self.tabs.by_session(id) else {
+            return; // the tab was closed
+        };
+        let (entry, status) = on_tab_event(tab, ev);
+        if let Some(e) = entry {
+            self.record(e);
+        }
+        if let Some((msg, level)) = status {
+            self.set_status(msg, level);
+        }
+    }
+}
+
+/// Moves a running run out of the way of a new one. A result waiting for
+/// `FetchMore` is discarded by the worker without any event, so its history
+/// entry is built here; otherwise the worker reports the old run's outcome.
+fn supersede(tab: &mut EditorTab) -> Option<NewEntry> {
+    let entry = if tab.page_pending() {
+        let rows = tab.result.as_ref().map_or(0, |rs| rs.rows.len() as u64);
+        tab.pending.take().and_then(|run| {
+            let i = run.current?;
+            let st = run.statements.get(i)?;
+            let elapsed = st.started.map_or(Duration::ZERO, |s| s.elapsed());
+            let kind = classify(&st.sql, run.dialect);
+            entry(&run, i, kind, RunStatus::Ok, Some(rows), elapsed, None)
+        })
+    } else {
+        None
+    };
+    tab.supersede();
+    entry
+}
+
+type Status = Option<(String, MessageLevel)>;
+
+/// Applies a worker event to its tab; returns a history entry to record and
+/// a status message to show.
+fn on_tab_event(tab: &mut EditorTab, ev: SessionEvent) -> (Option<NewEntry>, Status) {
+    let current = |tab: &EditorTab, run_id: u64| tab.running == Some(run_id);
+    match ev {
+        SessionEvent::Connected { .. } | SessionEvent::Metadata { .. } => (None, None),
+        SessionEvent::ConnectFailed(e) => {
+            // The worker has stopped; the next execution reconnects.
+            let msg = db_error_text(&e);
+            tab.session = None;
+            tab.running = None;
+            tab.pending = None;
+            tab.stale.clear();
+            tab.fetching = false;
+            tab.result = Some(failed_result(msg.clone(), None));
+            (None, Some((msg, MessageLevel::Error)))
+        }
+        SessionEvent::Started { run_id, index, .. } => {
+            if let Some(run) = tab.run_mut(run_id) {
+                run.current = Some(index);
+                if let Some(st) = run.statements.get_mut(index) {
+                    st.at = Some(Local::now());
+                    st.started = Some(Instant::now());
+                }
+            }
+            if current(tab, run_id) {
+                let mut rs = ResultSet::new(Vec::new());
+                rs.complete = false;
+                tab.result = Some(rs);
+                tab.grid = Default::default();
+                tab.fetching = false;
+            }
+            (None, None)
+        }
+        SessionEvent::Columns { run_id, columns } => {
+            if current(tab, run_id) {
+                tab.result = Some(ResultSet::new(columns));
+                tab.grid = Default::default();
+            }
+            (None, None)
+        }
+        SessionEvent::Rows {
+            run_id,
+            rows,
+            complete,
+        } => {
+            if current(tab, run_id) {
+                if let Some(rs) = tab.result.as_mut() {
+                    rs.push_rows(rows, complete);
+                }
+                // A page is over when it is full or the result ended.
+                if tab.result.as_ref().is_some_and(|rs| {
+                    rs.complete || rs.rows.len() % crate::db::worker::PAGE_SIZE == 0
+                }) {
+                    tab.fetching = false;
+                }
+            }
+            (None, None)
+        }
+        SessionEvent::Done {
+            run_id,
+            index,
+            summary,
+            elapsed,
+            rows_fetched,
+        } => {
+            let rows = match summary.kind {
+                StatementKind::Select => Some(rows_fetched),
+                _ => summary.rows_affected,
+            };
+            let kind = summary.kind;
+            let e = tab
+                .run_mut(run_id)
+                .and_then(|run| entry(run, index, kind, RunStatus::Ok, rows, elapsed, None));
+            if current(tab, run_id) {
+                if let Some(rs) = tab.result.as_mut() {
+                    rs.summary = Some(summary);
+                    rs.elapsed = Some(elapsed);
+                    // Nothing more will come for this statement.
+                    rs.complete = true;
+                }
+            }
+            finish_statement(tab, run_id, index, false);
+            (e, None)
+        }
+        SessionEvent::Failed {
+            run_id,
+            index,
+            error,
+            elapsed,
+        } => {
+            let cancelled = error == DbError::Cancelled;
+            let msg = db_error_text(&error);
+            let e = tab.run_mut(run_id).and_then(|run| {
+                let sql = run.statements.get(index).map(|s| s.sql.clone());
+                let kind = sql.map_or(StatementKind::Other, |s| classify(&s, run.dialect));
+                let (status, err) = if cancelled {
+                    (RunStatus::Cancelled, None)
+                } else {
+                    (RunStatus::Error, Some(msg.clone()))
+                };
+                entry(run, index, kind, status, None, elapsed, err)
+            });
+            let mut status = None;
+            if current(tab, run_id) {
+                tab.result = Some(failed_result(msg.clone(), Some(elapsed)));
+                status = Some(if cancelled {
+                    (msg, MessageLevel::Warning)
+                } else {
+                    (msg, MessageLevel::Error)
+                });
+            }
+            finish_statement(tab, run_id, index, true);
+            (e, status)
+        }
+    }
+}
+
+/// A finished result holding an error; never asks for more rows.
+fn failed_result(msg: String, elapsed: Option<Duration>) -> ResultSet {
+    let mut rs = ResultSet::new(Vec::new());
+    rs.error = Some(msg);
+    rs.elapsed = elapsed;
+    rs.complete = true;
+    rs
+}
+
+/// Forgets a run once its last statement (or a failing one) has reported.
+fn finish_statement(tab: &mut EditorTab, run_id: u64, index: usize, failed: bool) {
+    let last = |run: &PendingRun| failed || index + 1 >= run.statements.len();
+    if tab.running == Some(run_id) {
+        if tab.pending.as_ref().is_none_or(last) {
+            tab.running = None;
+            tab.pending = None;
+            tab.fetching = false;
+        }
+    } else if let Some(i) = tab.stale.iter().position(|r| r.run_id == run_id) {
+        if last(&tab.stale[i]) {
+            tab.stale.remove(i);
+        }
+    }
+}

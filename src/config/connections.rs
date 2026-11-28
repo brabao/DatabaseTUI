@@ -85,6 +85,15 @@ impl ConnectionStore {
         Ok(ConnectionStore { path, connections })
     }
 
+    /// An empty store backed by `path`, without reading it (used when the
+    /// file exists but cannot be loaded).
+    pub fn empty(path: impl Into<PathBuf>) -> Self {
+        ConnectionStore {
+            path: path.into(),
+            connections: Vec::new(),
+        }
+    }
+
     /// Path of the backing file.
     pub fn path(&self) -> &Path {
         &self.path
