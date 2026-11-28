@@ -1,0 +1,45 @@
+# M1 follow-ups (carry into later milestones)
+
+These items came out of the M1 task reviews and the final whole-branch review. None of them blocks M1. Each line names the milestone where it should be handled. Where a line says `<file>:<line>`, the line number is a hint as of the end of M1.
+
+## Before / during M2
+- **Output history accuracy (R13 edge cases).** A result of exactly 500 rows can be recorded as `500+`. A paged `… RETURNING` write is recorded with `rows = 500` instead of its real `rows_affected`. An error that happens after the first page is not recorded. Suggested model: record the entry at the first page, then update it with the final outcome.
+- **Non-last statements (R16).** While a non-last statement is running and has already filled its first page, the tab shows no `▶` and `FetchMore` is still honoured. Fix by sending an "is last statement" hint to the app, or by ignoring `FetchMore` in FirstPage mode.
+- **Grid data access.** `ResultSet.rows` and `ResultSet.columns` are `pub`, so code can push rows directly and bypass the column-width cache. Make them private before export (M2) starts touching result sets.
+- **Superseded runs.** Three small gaps: a race when the last rows of a page are still queued at the moment the run is superseded; synthesized durations include time spent idle; runs evicted by `MAX_STALE` are never recorded.
+- **UX gaps.** The connection picker does not scroll. The connection form loses the typed values when the connection store is read-only. A tab detached from its file keeps the file's title.
+- **CI.** `cancel-in-progress` also cancels runs on pushes to `main`. Use `${{ github.event_name == 'pull_request' }}` instead.
+- **Workspace writes.** No fsync on the parent directory after the atomic rename.
+
+## M3 (vim)
+- **Buffer.** Add an undo-group/transaction API (needed for `.` and visual-block insert) and restore the selection on undo. Also: PageUp/PageDown edge behaviour, `LineStart` on a whitespace-only line, and tests for `extend_selection_to` and `set_tab_width`.
+
+## M4 (Postgres / MySQL / MariaDB)
+- **Statement classification.** A data-modifying CTE under a SELECT (`WITH x AS (DELETE … RETURNING *) SELECT …`) classifies as Select. Fix this before the production confirmations and before the R16 first-page cut run against Postgres.
+- **Cancellation per driver.** Retrying every 50 ms is right for `sqlite3_interrupt`. It is wrong for MySQL `KILL QUERY` (which opens a new connection) and for the Postgres cancel request. Tie each cancel to a statement generation.
+- **Metadata keys.** Key `MetadataRequest` and `MetadataCache` by (connection, database).
+- **Error positions.** Store each statement's byte offset in `PendingStatement` so database error positions can move the editor cursor.
+- **Transactions on exit.** Closing a tab or quitting must be transaction-aware (spec §7.16).
+- **Lexer.** Postgres `E''` strings, nested comments, and the cost of scanning dollar-quote tags.
+- **Driver gaps.**
+  - When an empty result set is re-prepared, errors are swallowed.
+  - Hidden and generated columns are missing from the metadata (use `table_xinfo`).
+  - The `schema` argument is ignored.
+  - A closed sink is reported as `Cancelled`.
+  - A committed `INSERT … RETURNING` that is cancelled during row delivery is reported as `Cancelled`.
+- **Worker panics.** The worker's `JoinHandle` is discarded, so a panic leaves the tab `running` forever. Surface it to the UI.
+
+## M6 (autocomplete)
+- **Stale metadata.** Add a generation counter to `MetadataCache` so replies that arrive after a reload are dropped.
+- **Foreign keys to an implicit primary key** (SQLite `REFERENCES t`) show an empty target column. Resolve the parent table's primary key.
+
+## M8 (polish)
+- **Actions.** Introduce an `Action` enum and a single binding table. Today `GLOBAL_KEYS` (labels) and `App::global_key` (dispatch) are two sources of truth. Do this before the command palette (M2) and key remapping.
+- **Unicode.** Combining marks are dropped in the editor (this affects pt-BR text pasted in NFD form). Bidi and format characters are not sanitized. `fit` is wrong for ZWJ/VS16 emoji.
+- **Large files.** The editor re-tokenizes the whole text on every keystroke, and `statement_at` scans the whole buffer.
+- **Smaller items.**
+  - The tabs bar has no overflow indicator.
+  - The `F12 / ?` label does not mention the editor caveat.
+  - A case-only rename fails on macOS.
+  - The README paths are Linux-only.
+  - Edge cases in `demo-db.sh`.
