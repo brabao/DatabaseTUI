@@ -28,21 +28,39 @@ pub struct ResultSet {
     pub elapsed: Option<Duration>,
     /// Error message when the statement failed.
     pub error: Option<String>,
+    /// Cached display widths, kept up to date by `new` and `push_rows`.
+    widths: Vec<u16>,
 }
 
 impl ResultSet {
     /// Creates an empty, incomplete result with the given columns.
     pub fn new(columns: Vec<Column>) -> Self {
+        let widths = header_widths(&columns);
         ResultSet {
             columns,
+            widths,
             ..Default::default()
         }
     }
 
     /// Appends a page of rows and records whether more remain.
     pub fn push_rows(&mut self, rows: Vec<Vec<Value>>, complete: bool) {
+        if self.widths.len() != self.columns.len() {
+            // Built via struct update syntax: rebuild from scratch once.
+            self.widths = column_widths(self);
+        }
+        grow_widths(&mut self.widths, &rows);
         self.rows.extend(rows);
         self.complete = complete;
+    }
+
+    /// Column widths, from the cache when it is in sync with the columns.
+    pub fn widths(&self) -> std::borrow::Cow<'_, [u16]> {
+        if self.widths.len() == self.columns.len() {
+            std::borrow::Cow::Borrowed(&self.widths)
+        } else {
+            std::borrow::Cow::Owned(column_widths(self))
+        }
     }
 }
 
@@ -127,6 +145,9 @@ impl GridState {
         if key.kind == KeyEventKind::Release {
             return GridOutcome::Moved;
         }
+        if rs.columns.is_empty() || rs.error.is_some() {
+            return GridOutcome::Moved;
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Up => self.move_by(rs, -1, 0),
@@ -147,17 +168,30 @@ fn step(pos: usize, delta: isize, len: usize) -> usize {
     (pos as isize).saturating_add(delta).clamp(0, max) as usize
 }
 
+/// Maps one character of a cell to what the grid draws: `\r` is dropped,
+/// newlines become `↵`, other control characters become spaces.
+fn flat_char(c: char) -> Option<char> {
+    match c {
+        '\r' => None,
+        '\n' => Some('↵'),
+        c if c.is_control() => Some(' '),
+        c => Some(c),
+    }
+}
+
 /// One-line text of a cell: newlines become `↵`, `\r` is dropped, tabs and
 /// other control characters become spaces.
 pub fn cell_text(v: &Value) -> String {
+    v.display().chars().filter_map(flat_char).collect()
+}
+
+/// Like [`cell_text`] but reads at most `max_chars` characters, so huge cells
+/// cost a bounded amount of work when drawn.
+pub fn cell_text_prefix(v: &Value, max_chars: usize) -> String {
     v.display()
         .chars()
-        .filter(|&c| c != '\r')
-        .map(|c| match c {
-            '\n' => '↵',
-            c if c.is_control() => ' ',
-            c => c,
-        })
+        .take(max_chars)
+        .filter_map(flat_char)
         .collect()
 }
 
@@ -166,18 +200,47 @@ pub fn text_width(s: &str) -> usize {
     s.width()
 }
 
-/// Column widths: the widest of header and loaded cells, within
-/// [`MIN_COL_WIDTH`]..=[`MAX_COL_WIDTH`].
-pub fn column_widths(rs: &ResultSet) -> Vec<u16> {
-    let mut w: Vec<usize> = rs.columns.iter().map(|c| c.name.width()).collect();
-    for row in &rs.rows {
-        for (i, v) in row.iter().enumerate().take(w.len()) {
-            w[i] = w[i].max(text_width(&cell_text(v)));
+/// Width of a cell as drawn, without allocating; stops once `MAX_COL_WIDTH`
+/// is reached because wider cells are clamped anyway.
+fn cell_width(v: &Value) -> usize {
+    let mut w = 0;
+    for c in v.display().chars().filter_map(flat_char) {
+        w += c.width().unwrap_or(0);
+        if w >= MAX_COL_WIDTH as usize {
+            break;
         }
     }
-    w.into_iter()
-        .map(|n| n.clamp(MIN_COL_WIDTH as usize, MAX_COL_WIDTH as usize) as u16)
+    w
+}
+
+fn clamp_width(n: usize) -> u16 {
+    n.clamp(MIN_COL_WIDTH as usize, MAX_COL_WIDTH as usize) as u16
+}
+
+fn header_widths(columns: &[Column]) -> Vec<u16> {
+    columns
+        .iter()
+        .map(|c| clamp_width(c.name.width()))
         .collect()
+}
+
+fn grow_widths(widths: &mut [u16], rows: &[Vec<Value>]) {
+    for row in rows {
+        for (w, v) in widths.iter_mut().zip(row) {
+            if *w < MAX_COL_WIDTH {
+                *w = (*w).max(clamp_width(cell_width(v)));
+            }
+        }
+    }
+}
+
+/// Column widths computed from scratch: the widest of header and loaded
+/// cells, within [`MIN_COL_WIDTH`]..=[`MAX_COL_WIDTH`]. Prefer
+/// [`ResultSet::widths`], which is cached.
+pub fn column_widths(rs: &ResultSet) -> Vec<u16> {
+    let mut w = header_widths(&rs.columns);
+    grow_widths(&mut w, &rs.rows);
+    w
 }
 
 /// Cuts `s` to exactly `width` columns: truncated with a trailing `…`, or
@@ -269,6 +332,90 @@ mod tests {
             true,
         );
         assert_eq!(column_widths(&rs), vec![8, 40, 4]);
+    }
+
+    #[test]
+    fn cached_widths_match_from_scratch() {
+        let mut rs = ResultSet::new(vec![col("a"), col("bb")]);
+        rs.push_rows(
+            vec![vec![Value::Text("hello".into()), Value::Int(1)]],
+            false,
+        );
+        rs.push_rows(
+            vec![vec![
+                Value::Text("東京".into()),
+                Value::Text("x".repeat(99)),
+            ]],
+            true,
+        );
+        assert_eq!(rs.widths().to_vec(), column_widths(&rs));
+        assert_eq!(rs.widths().to_vec(), vec![5, 40]);
+        // Struct-update construction falls back to a correct computation.
+        let mut raw = ResultSet {
+            columns: vec![col("a")],
+            ..Default::default()
+        };
+        raw.push_rows(vec![vec![Value::Text("abcdefg".into())]], true);
+        assert_eq!(raw.widths().to_vec(), vec![7]);
+    }
+
+    #[test]
+    fn huge_cell_width_is_clamped() {
+        let mut rs = ResultSet::new(vec![col("x")]);
+        rs.push_rows(vec![vec![Value::Text("y".repeat(5 * 1024 * 1024))]], true);
+        assert_eq!(rs.widths().to_vec(), vec![40]);
+        assert_eq!(cell_text_prefix(&rs.rows[0][0], 100).len(), 100);
+    }
+
+    #[test]
+    fn handle_key_cases() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+        let mut rs = ResultSet::new(vec![col("a"), col("b")]);
+        rs.push_rows(
+            (0..30)
+                .map(|i| vec![Value::Int(i), Value::Int(i)])
+                .collect(),
+            false,
+        );
+        let key = |code, m| KeyEvent::new(code, m);
+        let mut st = GridState::default();
+        assert_eq!(
+            st.handle_key(&rs, key(KeyCode::PageDown, KeyModifiers::NONE), 7),
+            GridOutcome::Moved
+        );
+        assert_eq!(st.row, 7);
+        let mut rel = key(KeyCode::Down, KeyModifiers::NONE);
+        rel.kind = KeyEventKind::Release;
+        st.handle_key(&rs, rel, 7);
+        assert_eq!(st.row, 7);
+        assert_eq!(
+            st.handle_key(&rs, key(KeyCode::End, KeyModifiers::CONTROL), 7),
+            GridOutcome::NeedMore
+        );
+        assert_eq!((st.row, st.col), (29, 1));
+        st.handle_key(&rs, key(KeyCode::Home, KeyModifiers::CONTROL), 7);
+        assert_eq!((st.row, st.col), (0, 0));
+        // No columns or an error: never ask for more.
+        for bad in [
+            ResultSet::default(),
+            ResultSet {
+                columns: vec![col("a")],
+                error: Some("e".into()),
+                ..Default::default()
+            },
+        ] {
+            let mut st = GridState::default();
+            for code in [KeyCode::Down, KeyCode::PageDown] {
+                assert_eq!(
+                    st.handle_key(&bad, key(code, KeyModifiers::NONE), 5),
+                    GridOutcome::Moved
+                );
+            }
+            assert_eq!(
+                st.handle_key(&bad, key(KeyCode::End, KeyModifiers::CONTROL), 5),
+                GridOutcome::Moved
+            );
+        }
     }
 
     #[test]

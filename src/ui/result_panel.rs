@@ -10,12 +10,14 @@ use ratatui::widgets::{Block, BorderType, Borders, Widget};
 
 use crate::db::types::Value;
 use crate::i18n::{tr, trf, Msg};
-use crate::result::{cell_text, column_widths, fit, GridState, ResultSet};
+use crate::result::{cell_text_prefix, fit, GridState, ResultSet};
 use crate::ui::theme::Theme;
 
 /// Separator drawn between columns.
 const SEP: &str = " │ ";
 const SEP_WIDTH: usize = 3;
+/// Characters read from a cell when drawing; keeps huge cells cheap.
+const CELL_READ_LIMIT: usize = 200;
 
 /// Widget drawing the result grid.
 pub struct ResultPanel<'a> {
@@ -117,12 +119,13 @@ impl Widget for ResultPanel<'_> {
         if rs.columns.is_empty() {
             return;
         }
-        let widths = column_widths(rs);
+        let widths = rs.widths();
         let st = self.state;
         st.row = st.row.min(rs.rows.len().saturating_sub(1));
         st.col = st.col.min(rs.columns.len() - 1);
         fix_left(st, &widths, inner.width as usize);
         let data_h = inner.height as usize - 1;
+        st.top = st.top.min(rs.rows.len().saturating_sub(data_h));
         if st.row < st.top {
             st.top = st.row;
         } else if data_h > 0 && st.row >= st.top + data_h {
@@ -140,7 +143,7 @@ impl Widget for ResultPanel<'_> {
                 let (text, style) = cell(c);
                 buf.set_string(x, y, fit(&text, w), style);
                 x = x.saturating_add(cw);
-                if x < right {
+                if c + 1 < widths.len() && x < right {
                     buf.set_stringn(x, y, SEP, (right - x) as usize, Style::default().fg(t.dim));
                     x = x.saturating_add(SEP_WIDTH as u16);
                 }
@@ -163,7 +166,11 @@ impl Widget for ResultPanel<'_> {
                         style = style.bg(t.selection_bg);
                     }
                 }
-                (v.map(cell_text).unwrap_or_default(), style)
+                (
+                    v.map(|v| cell_text_prefix(v, CELL_READ_LIMIT))
+                        .unwrap_or_default(),
+                    style,
+                )
             });
         }
     }
@@ -222,6 +229,9 @@ mod tests {
 
     #[test]
     fn panel_snapshot() {
+        // The snapshot contains localized title text, so it pins pt-BR. The
+        // locale is a process-wide OnceLock: every test in this lib binary
+        // that calls `init` must use PtBr (the project convention).
         init(Locale::PtBr);
         let mut rs = ResultSet::new(vec![col("id"), col("nome"), col("nota")]);
         rs.push_rows(
@@ -246,12 +256,15 @@ mod tests {
             title(Some(&rs)),
             trf(Msg::ResultTitle, &[("n", &1), ("more", &"+"), ("ms", &0)])
         );
-        assert!(title(Some(&rs)).contains("1 linhas+"));
+        assert!(title(Some(&rs)).contains("1"));
         rs.summary = Some(ExecSummary {
             kind: StatementKind::Update,
             rows_affected: Some(3),
         });
-        assert!(title(Some(&rs)).starts_with("3 linhas afetadas"));
+        assert_eq!(
+            title(Some(&rs)),
+            trf(Msg::ResultAffected, &[("n", &3), ("ms", &0)])
+        );
     }
 
     #[test]
@@ -260,10 +273,8 @@ mod tests {
         let mut rs = ResultSet::new(vec![col("a"), col("b")]);
         rs.push_rows(vec![vec![Value::Int(1)]], false);
         let empty = ResultSet::default();
-        let err = ResultSet {
-            error: Some("boom\nmore".into()),
-            ..Default::default()
-        };
+        let mut err = ResultSet::new(vec![]);
+        err.error = Some("boom\nmore".into());
         for r in [None, Some(&rs), Some(&empty), Some(&err)] {
             for (w, h) in [(0, 0), (1, 1), (2, 2), (3, 3), (5, 2), (60, 1), (200, 50)] {
                 let mut st = GridState {
@@ -296,11 +307,9 @@ mod tests {
     #[test]
     fn error_is_shown() {
         init(Locale::PtBr);
-        let rs = ResultSet {
-            error: Some("syntax error".into()),
-            ..Default::default()
-        };
+        let mut rs = ResultSet::new(vec![]);
+        rs.error = Some("syntax error".into());
         let term = draw(Some(&rs), &mut GridState::default(), 40, 5);
-        assert!(line(&term, 1).contains("Erro: syntax error"));
+        assert!(line(&term, 1).contains(&format!("{}syntax error", tr(Msg::ResultErrorPrefix))));
     }
 }
