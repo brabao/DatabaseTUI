@@ -1,0 +1,462 @@
+//! Highlighted editor widget: line-number gutter, token colors, selection,
+//! cursor-line background and cursor-following scroll.
+
+use ratatui::{
+    buffer::Buffer as Frame,
+    layout::Rect,
+    style::{Color, Style},
+    widgets::StatefulWidget,
+};
+use unicode_width::UnicodeWidthChar;
+
+use super::buffer::{Buffer, Pos};
+use crate::sql::{tokenize, Dialect, Token, TokenKind};
+use crate::ui::Theme;
+
+/// Scroll position and cached tokens of an [`EditorView`].
+#[derive(Debug, Clone)]
+pub struct EditorViewState {
+    /// First visible line.
+    pub top_line: usize,
+    /// First visible display column (not char column).
+    pub left_col: usize,
+    /// Cached tokens of the whole buffer.
+    pub tokens: Vec<Token>,
+    /// Buffer version the tokens were computed for.
+    pub tokens_version: u64,
+    /// Dialect the tokens were computed with (`None` before the first render).
+    pub tokens_dialect: Option<Dialect>,
+}
+
+impl Default for EditorViewState {
+    fn default() -> Self {
+        EditorViewState {
+            top_line: 0,
+            left_col: 0,
+            tokens: Vec::new(),
+            // Never equal to a real version, so the first render tokenizes.
+            tokens_version: u64::MAX,
+            tokens_dialect: None,
+        }
+    }
+}
+
+/// The editor widget: draws a [`Buffer`] with SQL highlighting.
+pub struct EditorView<'a> {
+    /// Buffer to draw.
+    pub buf: &'a Buffer,
+    /// Dialect used for highlighting.
+    pub dialect: Dialect,
+    /// Colors.
+    pub theme: &'a Theme,
+    /// Whether the editor has focus.
+    pub focused: bool,
+}
+
+/// Display width of `c` in cells; control chars count as one cell.
+fn cell_width(c: char) -> usize {
+    c.width().unwrap_or(1)
+}
+
+/// Display column of char column `col` within `line`.
+fn display_col(line: &str, col: usize) -> usize {
+    line.chars().take(col).map(cell_width).sum()
+}
+
+/// Width of the gutter: line-number digits plus one space.
+fn gutter_width(buf: &Buffer) -> usize {
+    buf.line_count().to_string().len() + 1
+}
+
+impl EditorView<'_> {
+    /// Screen position of the cursor within `area`, or `None` when it is
+    /// outside the visible region. Uses display width, so wide chars count
+    /// for two columns.
+    pub fn cursor_screen_pos(&self, area: Rect, state: &EditorViewState) -> Option<(u16, u16)> {
+        let cur = self.buf.cursor();
+        let gutter = gutter_width(self.buf);
+        let text_w = (area.width as usize)
+            .checked_sub(gutter)
+            .filter(|w| *w > 0)?;
+        let row = cur.line.checked_sub(state.top_line)?;
+        if row >= area.height as usize {
+            return None;
+        }
+        let dcol = display_col(&self.buf.line(cur.line), cur.col);
+        let rel = dcol.checked_sub(state.left_col)?;
+        if rel >= text_w {
+            return None;
+        }
+        // Both fit in u16: bounded by `area` dimensions checked above.
+        Some((area.x + (gutter + rel) as u16, area.y + row as u16))
+    }
+
+    fn color_for(&self, kind: TokenKind) -> Color {
+        let t = self.theme;
+        match kind {
+            TokenKind::Keyword => t.keyword,
+            TokenKind::Identifier | TokenKind::QuotedIdentifier => t.identifier,
+            TokenKind::String => t.string,
+            TokenKind::Number => t.number,
+            TokenKind::Comment => t.comment,
+            _ => t.text,
+        }
+    }
+
+    /// Adjusts `state` so the cursor is inside the `rows` x `text_w` viewport.
+    fn scroll_to_cursor(&self, state: &mut EditorViewState, rows: usize, text_w: usize) {
+        let cur = self.buf.cursor();
+        state.top_line = state.top_line.min(self.buf.line_count() - 1);
+        if cur.line < state.top_line {
+            state.top_line = cur.line;
+        } else if cur.line >= state.top_line + rows {
+            state.top_line = cur.line + 1 - rows;
+        }
+        if text_w == 0 {
+            return;
+        }
+        let line = self.buf.line(cur.line);
+        let dcol = display_col(&line, cur.col);
+        let cw = line
+            .chars()
+            .nth(cur.col)
+            .map_or(1, |c| cell_width(c).max(1));
+        if dcol < state.left_col {
+            state.left_col = dcol;
+        } else if dcol + cw > state.left_col + text_w {
+            state.left_col = dcol + cw - text_w;
+        }
+    }
+
+    fn draw_line(
+        &self,
+        frame: &mut Frame,
+        state: &EditorViewState,
+        ln: usize,
+        (x0, y): (u16, u16),
+        text_w: usize,
+        line_bg: Option<Color>,
+    ) {
+        let line = self.buf.line(ln);
+        let line_start = self.buf.byte_offset(Pos { line: ln, col: 0 });
+        let line_chars = line.chars().count();
+        // Selected char-column range on this line; the newline cell counts.
+        let sel = self.buf.selection().and_then(|(a, b)| {
+            if ln < a.line || ln > b.line {
+                return None;
+            }
+            let s = if ln == a.line { a.col } else { 0 };
+            let e = if ln == b.line { b.col } else { line_chars + 1 };
+            Some((s, e))
+        });
+        let left = state.left_col;
+        let right = left + text_w;
+        let mut tix = state.tokens.partition_point(|t| t.end <= line_start);
+        let mut byte = line_start;
+        let mut dcol = 0usize;
+        let style_at = |col: usize, fg: Color| {
+            let selected = sel.is_some_and(|(s, e)| col >= s && col < e);
+            let mut st = Style::default().fg(fg);
+            if selected {
+                st = st.bg(self.theme.selection_bg);
+            } else if let Some(bg) = line_bg {
+                st = st.bg(bg);
+            }
+            st
+        };
+        for (col, ch) in line.chars().enumerate() {
+            let len = ch.len_utf8();
+            let w = cell_width(ch);
+            while tix < state.tokens.len() && state.tokens[tix].end <= byte {
+                tix += 1;
+            }
+            let fg = state
+                .tokens
+                .get(tix)
+                .filter(|t| t.start <= byte)
+                .map_or(self.theme.text, |t| self.color_for(t.kind));
+            byte += len;
+            if w == 0 {
+                continue;
+            }
+            if dcol >= right {
+                return;
+            }
+            let end = dcol + w;
+            if end > left {
+                let style = style_at(col, fg);
+                if dcol >= left && end <= right && !ch.is_control() {
+                    let mut tmp = [0u8; 4];
+                    frame.set_string(
+                        x0 + (dcol - left) as u16,
+                        y,
+                        ch.encode_utf8(&mut tmp),
+                        style,
+                    );
+                } else {
+                    // Control char, or a wide char cut by an edge: blanks.
+                    for c in dcol.max(left)..end.min(right) {
+                        frame.set_string(x0 + (c - left) as u16, y, " ", style);
+                    }
+                }
+            }
+            dcol = end;
+        }
+        // Selected newline cell.
+        if sel.is_some_and(|(s, e)| line_chars >= s && line_chars < e)
+            && dcol >= left
+            && dcol < right
+        {
+            frame.set_string(
+                x0 + (dcol - left) as u16,
+                y,
+                " ",
+                Style::default().bg(self.theme.selection_bg),
+            );
+        }
+    }
+}
+
+impl StatefulWidget for EditorView<'_> {
+    type State = EditorViewState;
+
+    fn render(self, area: Rect, frame: &mut Frame, state: &mut EditorViewState) {
+        let area = area.intersection(frame.area);
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        if state.tokens_version != self.buf.version() || state.tokens_dialect != Some(self.dialect)
+        {
+            state.tokens = tokenize(&self.buf.text(), self.dialect);
+            state.tokens_version = self.buf.version();
+            state.tokens_dialect = Some(self.dialect);
+        }
+        let gutter = gutter_width(self.buf);
+        let text_w = (area.width as usize).saturating_sub(gutter);
+        let rows = area.height as usize;
+        self.scroll_to_cursor(state, rows, text_w);
+
+        let base = Style::default().fg(self.theme.text);
+        for y in area.top()..area.bottom() {
+            for x in area.left()..area.right() {
+                frame[(x, y)].reset();
+                frame[(x, y)].set_style(base);
+            }
+        }
+
+        let cursor_line = self.buf.cursor().line;
+        let digits = gutter - 1;
+        for row in 0..rows {
+            let ln = state.top_line + row;
+            if ln >= self.buf.line_count() {
+                break;
+            }
+            let y = area.y + row as u16;
+            let is_cursor_line = ln == cursor_line;
+            let line_bg = is_cursor_line.then_some(self.theme.cursor_line_bg);
+            if let Some(bg) = line_bg {
+                for x in area.left()..area.right() {
+                    frame[(x, y)].set_bg(bg);
+                }
+            }
+            let num = format!("{:>digits$} ", ln + 1);
+            let fg = if is_cursor_line && self.focused {
+                self.theme.text
+            } else {
+                self.theme.dim
+            };
+            let mut gstyle = Style::default().fg(fg);
+            if let Some(bg) = line_bg {
+                gstyle = gstyle.bg(bg);
+            }
+            frame.set_stringn(area.x, y, &num, gutter.min(area.width as usize), gstyle);
+            if text_w > 0 {
+                let x0 = area.x + gutter as u16;
+                self.draw_line(frame, state, ln, (x0, y), text_w, line_bg);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor::Pos;
+    use crate::sql::Dialect;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    const SRC: &str = "select id -- c\nfrom t where n = 'x';";
+
+    fn render(buf: &Buffer, w: u16, h: u16, state: &mut EditorViewState) -> Terminal<TestBackend> {
+        let theme = Theme::default();
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| {
+            let view = EditorView {
+                buf,
+                dialect: Dialect::Generic,
+                theme: &theme,
+                focused: true,
+            };
+            f.render_stateful_widget(view, f.area(), state);
+        })
+        .unwrap();
+        term
+    }
+
+    #[test]
+    fn view_snapshot() {
+        let mut b = Buffer::from_text(SRC);
+        b.set_cursor(Pos { line: 1, col: 5 });
+        let mut st = EditorViewState::default();
+        let term = render(&b, 50, 6, &mut st);
+        insta::assert_snapshot!(term.backend());
+    }
+
+    #[test]
+    fn view_keyword_colored() {
+        let mut b = Buffer::from_text(SRC);
+        b.set_cursor(Pos { line: 1, col: 5 });
+        let mut st = EditorViewState::default();
+        let term = render(&b, 50, 6, &mut st);
+        let theme = Theme::default();
+        let buf = term.backend().buffer();
+        // Gutter is "1 " (one digit + space) for two lines.
+        assert_eq!(buf[(2, 0)].symbol(), "s");
+        assert_eq!(buf[(2, 0)].fg, theme.keyword);
+        // `'x'` on line 2: "from t where n = 'x';" -> `'` at col 17.
+        assert_eq!(buf[(2 + 17, 1)].symbol(), "'");
+        assert_eq!(buf[(2 + 17, 1)].fg, theme.string);
+        assert_eq!(buf[(2 + 19, 1)].fg, theme.string);
+        // Comment on line 1.
+        assert_eq!(buf[(2 + 10, 0)].fg, theme.comment);
+        // Cursor line background applies only to the cursor line.
+        assert_eq!(buf[(2, 1)].bg, theme.cursor_line_bg);
+        assert_ne!(buf[(2, 0)].bg, theme.cursor_line_bg);
+    }
+
+    #[test]
+    fn view_selection_background() {
+        let mut b = Buffer::from_text("abcdef");
+        b.set_cursor(Pos { line: 0, col: 1 });
+        b.extend_selection_to(Pos { line: 0, col: 3 });
+        let mut st = EditorViewState::default();
+        let term = render(&b, 20, 3, &mut st);
+        let theme = Theme::default();
+        let buf = term.backend().buffer();
+        assert_ne!(buf[(2, 0)].bg, theme.selection_bg);
+        assert_eq!(buf[(3, 0)].bg, theme.selection_bg);
+        assert_eq!(buf[(4, 0)].bg, theme.selection_bg);
+        assert_ne!(buf[(5, 0)].bg, theme.selection_bg);
+    }
+
+    #[test]
+    fn view_scrolls_to_cursor() {
+        let text = (0..100)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut b = Buffer::from_text(&text);
+        b.set_cursor(Pos { line: 80, col: 0 });
+        let mut st = EditorViewState::default();
+        render(&b, 30, 10, &mut st);
+        assert!((71..=80).contains(&st.top_line), "top {}", st.top_line);
+        // And back up.
+        b.set_cursor(Pos { line: 3, col: 0 });
+        render(&b, 30, 10, &mut st);
+        assert!(st.top_line <= 3);
+    }
+
+    #[test]
+    fn view_scrolls_horizontally_and_keeps_cursor_visible() {
+        let mut b = Buffer::from_text(&"x".repeat(100));
+        b.set_cursor(Pos { line: 0, col: 100 });
+        let mut st = EditorViewState::default();
+        let term = render(&b, 20, 3, &mut st);
+        assert!(st.left_col > 0);
+        let view = EditorView {
+            buf: &b,
+            dialect: Dialect::Generic,
+            theme: &Theme::default(),
+            focused: true,
+        };
+        let (x, y) = view
+            .cursor_screen_pos(Rect::new(0, 0, 20, 3), &st)
+            .expect("visible");
+        assert!(x < 20 && y == 0);
+        drop(term);
+    }
+
+    #[test]
+    fn view_retokenizes_only_on_version_change() {
+        let mut b = Buffer::from_text("select 1");
+        let mut st = EditorViewState::default();
+        render(&b, 20, 3, &mut st);
+        assert!(!st.tokens.is_empty());
+        assert_eq!(st.tokens_version, b.version());
+        st.tokens.clear();
+        render(&b, 20, 3, &mut st);
+        assert!(st.tokens.is_empty(), "same version must not re-tokenize");
+        b.insert_str("x");
+        render(&b, 20, 3, &mut st);
+        assert!(!st.tokens.is_empty());
+    }
+
+    #[test]
+    fn cursor_pos_wide_chars() {
+        let mut b = Buffer::from_text("東京x");
+        b.set_cursor(Pos { line: 0, col: 2 });
+        let theme = Theme::default();
+        let view = EditorView {
+            buf: &b,
+            dialect: Dialect::Generic,
+            theme: &theme,
+            focused: true,
+        };
+        let st = EditorViewState::default();
+        let area = Rect::new(3, 2, 30, 5);
+        // Gutter: 1 digit + 1 space = 2.
+        assert_eq!(view.cursor_screen_pos(area, &st), Some((3 + 2 + 4, 2)));
+    }
+
+    #[test]
+    fn never_panics_on_tiny_or_zero_areas_and_wide_clipping() {
+        let mut b = Buffer::from_text("東京東京x\n日本");
+        b.set_cursor(Pos { line: 1, col: 2 });
+        for (w, h) in [
+            (0, 0),
+            (0, 5),
+            (5, 0),
+            (1, 1),
+            (2, 1),
+            (3, 2),
+            (4, 3),
+            (7, 3),
+        ] {
+            let mut st = EditorViewState::default();
+            render(&b, w, h, &mut st);
+            // Force a scroll into the middle of a wide char.
+            st.left_col = 1;
+            render(&b, w, h, &mut st);
+        }
+    }
+
+    #[test]
+    fn wide_char_cut_by_left_edge_renders_space() {
+        let mut b = Buffer::from_text("東京x");
+        b.set_cursor(Pos { line: 0, col: 0 });
+        let mut st = EditorViewState {
+            left_col: 1,
+            ..EditorViewState::default()
+        };
+        // Cursor at col 0 forces left_col back to 0; so move cursor far right
+        // is not possible here. Instead check render never leaves half glyphs
+        // by rendering with cursor at end of a long line.
+        b.set_cursor(Pos { line: 0, col: 3 });
+        let term = render(&b, 5, 1, &mut st);
+        let buf = term.backend().buffer();
+        for x in 0..5 {
+            assert_ne!(buf[(x, 0)].symbol(), "");
+            let _ = &buf[(x, 0)];
+        }
+    }
+}

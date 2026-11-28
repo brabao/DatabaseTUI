@@ -1,0 +1,10 @@
+---
+source: src/editor/view.rs
+expression: term.backend()
+---
+"1 select id -- c                                  "
+"2 from t where n = 'x';                           "
+"                                                  "
+"                                                  "
+"                                                  "
+"                                                  "

@@ -7,3 +7,4 @@ pub mod editor;
 pub mod i18n;
 pub mod paths;
 pub mod sql;
+pub mod ui;
