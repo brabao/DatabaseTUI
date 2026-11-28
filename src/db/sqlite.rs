@@ -1,0 +1,436 @@
+//! SQLite driver built on sqlx.
+
+use std::ptr::NonNull;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures_util::StreamExt;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteRow};
+use sqlx::SqlSafeStr as _;
+use sqlx::{Column as _, ConnectOptions, Either, Executor, Row, Statement, TypeInfo, ValueRef};
+
+use super::types::{
+    Column, ColumnInfo, DriverKind, ExecSummary, ForeignKey, IndexInfo, RowSink, SchemaInfo,
+    ServerVersion, SinkMsg, StatementKind, TableDetail, TableInfo, TableType, Value,
+};
+use super::{CancelHandle, DbError, Driver, Session};
+use crate::config::connections::{ConnectionConfig, ConnectionParams};
+
+/// Rows per [`SinkMsg::Rows`] batch.
+const BATCH_SIZE: usize = 100;
+/// How long to wait on a locked database before failing.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+/// Primary result code of `SQLITE_INTERRUPT`.
+const SQLITE_INTERRUPT: &str = "9";
+
+/// Driver for local SQLite files.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SqliteDriver;
+
+/// Raw `sqlite3*` of a live connection.
+struct RawDb(NonNull<libsqlite3_sys::sqlite3>);
+
+// SAFETY: the pointer is only used to call `sqlite3_interrupt`, which SQLite
+// documents as safe to call from any thread. Validity is guaranteed by
+// `InterruptSlot`, which is cleared (under its mutex) before the connection
+// owning the pointer is dropped.
+unsafe impl Send for RawDb {}
+unsafe impl Sync for RawDb {}
+
+type InterruptSlot = Arc<Mutex<Option<RawDb>>>;
+
+/// A connected SQLite session (one physical connection).
+pub struct SqliteSession {
+    conn: sqlx::SqliteConnection,
+    interrupt: InterruptSlot,
+    version: ServerVersion,
+}
+
+impl Drop for SqliteSession {
+    fn drop(&mut self) {
+        // Invalidate the pointer before `conn` (dropped after this) goes away,
+        // so a late `cancel()` becomes a no-op. A poisoned lock still holds a
+        // usable value.
+        let mut slot = self.interrupt.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = None;
+    }
+}
+
+fn map_err(e: sqlx::Error) -> DbError {
+    if let sqlx::Error::Database(db) = &e {
+        if db.code().as_deref() == Some(SQLITE_INTERRUPT) {
+            return DbError::Cancelled;
+        }
+        return DbError::Query {
+            message: db.message().to_string(),
+            position: None,
+        };
+    }
+    DbError::Query {
+        message: e.to_string(),
+        position: None,
+    }
+}
+
+#[async_trait]
+impl Driver for SqliteDriver {
+    fn kind(&self) -> DriverKind {
+        DriverKind::Sqlite
+    }
+
+    async fn connect(&self, cfg: &ConnectionConfig) -> Result<Box<dyn Session>, DbError> {
+        let ConnectionParams::Sqlite { path } = &cfg.params else {
+            return Err(DbError::Connect("not a SQLite connection".into()));
+        };
+        let mut conn = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(false)
+            .busy_timeout(BUSY_TIMEOUT)
+            .connect()
+            .await
+            .map_err(|e| DbError::Connect(e.to_string()))?;
+        let raw = RawDb(
+            conn.lock_handle()
+                .await
+                .map_err(|e| DbError::Connect(e.to_string()))?
+                .as_raw_handle(),
+        );
+        let version: String = sqlx::query_scalar("SELECT sqlite_version()")
+            .fetch_one(&mut conn)
+            .await
+            .map_err(|e| DbError::Connect(e.to_string()))?;
+        Ok(Box::new(SqliteSession {
+            conn,
+            interrupt: Arc::new(Mutex::new(Some(raw))),
+            version: ServerVersion {
+                product: "SQLite".into(),
+                version,
+            },
+        }))
+    }
+}
+
+/// Classifies a statement by its first keyword, skipping leading comments.
+fn classify(sql: &str) -> StatementKind {
+    let mut rest = sql.trim_start();
+    loop {
+        if let Some(r) = rest.strip_prefix("--") {
+            rest = r.split_once('\n').map_or("", |(_, t)| t).trim_start();
+        } else if let Some(r) = rest.strip_prefix("/*") {
+            rest = r.split_once("*/").map_or("", |(_, t)| t).trim_start();
+        } else {
+            break;
+        }
+    }
+    let word: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect::<String>()
+        .to_ascii_uppercase();
+    match word.as_str() {
+        "SELECT" | "WITH" | "VALUES" | "PRAGMA" | "EXPLAIN" => StatementKind::Select,
+        "INSERT" | "REPLACE" => StatementKind::Insert,
+        "UPDATE" => StatementKind::Update,
+        "DELETE" => StatementKind::Delete,
+        "CREATE" | "ALTER" | "DROP" | "VACUUM" | "REINDEX" | "ANALYZE" => StatementKind::Ddl,
+        "BEGIN" | "COMMIT" | "END" | "ROLLBACK" | "SAVEPOINT" | "RELEASE" => {
+            StatementKind::Transaction
+        }
+        _ => StatementKind::Other,
+    }
+}
+
+fn columns_of(row: &SqliteRow) -> Vec<Column> {
+    row.columns()
+        .iter()
+        .map(|c| Column {
+            name: c.name().to_string(),
+            type_name: c.type_info().name().to_string(),
+        })
+        .collect()
+}
+
+fn value_at(row: &SqliteRow, idx: usize) -> Value {
+    let Ok(raw) = row.try_get_raw(idx) else {
+        return Value::Null;
+    };
+    if raw.is_null() {
+        return Value::Null;
+    }
+    let declared = row.columns()[idx].type_info().name().to_ascii_uppercase();
+    // Decode by the value's storage class, as SQLite typing is dynamic.
+    if let Ok(i) = row.try_get_unchecked::<i64, _>(idx) {
+        if raw.type_info().name() == "INTEGER" {
+            return Value::Int(i);
+        }
+    }
+    match raw.type_info().name() {
+        "REAL" => row
+            .try_get_unchecked::<f64, _>(idx)
+            .map_or(Value::Null, Value::Float),
+        "BLOB" => row
+            .try_get_unchecked::<Vec<u8>, _>(idx)
+            .map_or(Value::Null, Value::Bytes),
+        _ => {
+            let text = row.try_get_unchecked::<String, _>(idx).unwrap_or_default();
+            match declared.as_str() {
+                "DATE" => Value::Date(text),
+                "DATETIME" | "TIMESTAMP" => Value::Timestamp(text),
+                _ => Value::Text(text),
+            }
+        }
+    }
+}
+
+fn row_values(row: &SqliteRow) -> Vec<Value> {
+    (0..row.len()).map(|i| value_at(row, i)).collect()
+}
+
+async fn send(sink: &RowSink, msg: SinkMsg) -> Result<(), DbError> {
+    // A closed receiver means the consumer abandoned the result.
+    sink.send(msg).await.map_err(|_| DbError::Cancelled)
+}
+
+#[async_trait]
+impl Session for SqliteSession {
+    async fn execute(&mut self, sql: &str, sink: RowSink) -> Result<ExecSummary, DbError> {
+        let kind = classify(sql);
+        let mut columns_sent = false;
+        let mut batch: Vec<Vec<Value>> = Vec::with_capacity(BATCH_SIZE);
+        let mut rows_affected: u64 = 0;
+        {
+            let mut stream = (&mut self.conn).fetch_many(sqlx::AssertSqlSafe(sql.to_owned()));
+            while let Some(item) = stream.next().await {
+                match item.map_err(map_err)? {
+                    Either::Left(done) => rows_affected += done.rows_affected(),
+                    Either::Right(row) => {
+                        if !columns_sent {
+                            send(&sink, SinkMsg::Columns(columns_of(&row))).await?;
+                            columns_sent = true;
+                        }
+                        batch.push(row_values(&row));
+                        if batch.len() >= BATCH_SIZE {
+                            send(&sink, SinkMsg::Rows(std::mem::take(&mut batch))).await?;
+                        }
+                    }
+                }
+            }
+        }
+        if !batch.is_empty() {
+            send(&sink, SinkMsg::Rows(batch)).await?;
+        }
+        if !columns_sent {
+            // No rows: ask SQLite for the column list instead (best effort).
+            if let Ok(stmt) = (&mut self.conn)
+                .prepare(sqlx::AssertSqlSafe(sql.to_owned()).into_sql_str())
+                .await
+            {
+                if !stmt.columns().is_empty() {
+                    let cols = stmt
+                        .columns()
+                        .iter()
+                        .map(|c| Column {
+                            name: c.name().to_string(),
+                            type_name: c.type_info().name().to_string(),
+                        })
+                        .collect();
+                    send(&sink, SinkMsg::Columns(cols)).await?;
+                }
+            }
+        }
+        let rows_affected = matches!(
+            kind,
+            StatementKind::Insert | StatementKind::Update | StatementKind::Delete
+        )
+        .then_some(rows_affected);
+        Ok(ExecSummary {
+            kind,
+            rows_affected,
+        })
+    }
+
+    fn cancel_handle(&self) -> CancelHandle {
+        let slot = Arc::clone(&self.interrupt);
+        CancelHandle::new(move || {
+            let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(raw) = guard.as_ref() {
+                // SAFETY: the pointer is valid while the slot holds it (see
+                // `SqliteSession::drop`), and sqlite3_interrupt is thread-safe.
+                unsafe { libsqlite3_sys::sqlite3_interrupt(raw.0.as_ptr()) };
+            }
+        })
+    }
+
+    fn server_version(&self) -> &ServerVersion {
+        &self.version
+    }
+
+    fn has_database_level(&self) -> bool {
+        false
+    }
+
+    async fn list_databases(&mut self) -> Result<Vec<String>, DbError> {
+        Ok(vec!["main".to_string()])
+    }
+
+    async fn list_schemas(&mut self) -> Result<Vec<SchemaInfo>, DbError> {
+        Ok(vec![SchemaInfo {
+            name: "main".into(),
+        }])
+    }
+
+    async fn list_tables(&mut self, schema: &str) -> Result<Vec<TableInfo>, DbError> {
+        let rows = sqlx::query(
+            "SELECT name, type FROM sqlite_master \
+             WHERE type IN ('table','view') AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' \
+             ORDER BY name",
+        )
+        .fetch_all(&mut self.conn)
+        .await
+        .map_err(map_err)?;
+        Ok(rows
+            .iter()
+            .map(|r| TableInfo {
+                schema: schema.to_string(),
+                name: r.get("name"),
+                kind: if r.get::<String, _>("type") == "view" {
+                    TableType::View
+                } else {
+                    TableType::Table
+                },
+            })
+            .collect())
+    }
+
+    async fn describe_table(&mut self, schema: &str, table: &str) -> Result<TableDetail, DbError> {
+        let kind_row = sqlx::query("SELECT type FROM sqlite_master WHERE name = ?1")
+            .bind(table)
+            .fetch_optional(&mut self.conn)
+            .await
+            .map_err(map_err)?;
+        let kind = match kind_row {
+            Some(r) if r.get::<String, _>("type") == "view" => TableType::View,
+            _ => TableType::Table,
+        };
+        let columns = sqlx::query(
+            "SELECT name, type, \"notnull\" AS not_null, pk FROM pragma_table_info(?1) ORDER BY cid",
+        )
+        .bind(table)
+        .fetch_all(&mut self.conn)
+        .await
+        .map_err(map_err)?
+        .iter()
+        .map(|r| ColumnInfo {
+            name: r.get("name"),
+            type_name: r.get("type"),
+            nullable: r.get::<i64, _>("not_null") == 0,
+            primary_key: r.get::<i64, _>("pk") > 0,
+        })
+        .collect();
+
+        let index_rows =
+            sqlx::query("SELECT name, \"unique\" AS uniq FROM pragma_index_list(?1) ORDER BY seq")
+                .bind(table)
+                .fetch_all(&mut self.conn)
+                .await
+                .map_err(map_err)?;
+        let mut indexes = Vec::new();
+        for r in &index_rows {
+            let name: String = r.get("name");
+            let cols = sqlx::query(
+                "SELECT name FROM pragma_index_info(?1) WHERE name IS NOT NULL ORDER BY seqno",
+            )
+            .bind(&name)
+            .fetch_all(&mut self.conn)
+            .await
+            .map_err(map_err)?
+            .iter()
+            .map(|c| c.get::<String, _>("name"))
+            .collect();
+            indexes.push(IndexInfo {
+                name,
+                columns: cols,
+                unique: r.get::<i64, _>("uniq") != 0,
+            });
+        }
+        let foreign_keys = self.table_fks(schema, table).await?;
+        Ok(TableDetail {
+            table: TableInfo {
+                schema: schema.to_string(),
+                name: table.to_string(),
+                kind,
+            },
+            columns,
+            indexes,
+            foreign_keys,
+        })
+    }
+
+    async fn foreign_keys(&mut self, schema: &str) -> Result<Vec<ForeignKey>, DbError> {
+        let tables = self.list_tables(schema).await?;
+        let mut all = Vec::new();
+        for t in tables.iter().filter(|t| t.kind == TableType::Table) {
+            all.extend(self.table_fks(schema, &t.name).await?);
+        }
+        Ok(all)
+    }
+}
+
+impl SqliteSession {
+    /// Foreign keys declared on `table`, grouping multi-column keys by id.
+    async fn table_fks(&mut self, schema: &str, table: &str) -> Result<Vec<ForeignKey>, DbError> {
+        let rows = sqlx::query(
+            "SELECT id, \"table\" AS ref_table, \"from\" AS from_col, \"to\" AS to_col \
+             FROM pragma_foreign_key_list(?1) ORDER BY id, seq",
+        )
+        .bind(table)
+        .fetch_all(&mut self.conn)
+        .await
+        .map_err(map_err)?;
+        let mut out: Vec<(i64, ForeignKey)> = Vec::new();
+        for r in &rows {
+            let id: i64 = r.get("id");
+            let from: String = r.get("from_col");
+            // `to` is NULL when the key references the parent's primary key.
+            let to: Option<String> = r.get("to_col");
+            let to = to.unwrap_or_default();
+            match out.last_mut() {
+                Some((last, fk)) if *last == id => {
+                    fk.from_columns.push(from);
+                    fk.to_columns.push(to);
+                }
+                _ => out.push((
+                    id,
+                    ForeignKey {
+                        name: None,
+                        from_schema: schema.to_string(),
+                        from_table: table.to_string(),
+                        from_columns: vec![from],
+                        to_schema: schema.to_string(),
+                        to_table: r.get("ref_table"),
+                        to_columns: vec![to],
+                    },
+                )),
+            }
+        }
+        Ok(out.into_iter().map(|(_, fk)| fk).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_skips_comments() {
+        assert_eq!(
+            classify("  -- hi\n /* x */ select 1"),
+            StatementKind::Select
+        );
+        assert_eq!(classify("UPDATE t SET a=1"), StatementKind::Update);
+        assert_eq!(classify("create table t(a)"), StatementKind::Ddl);
+        assert_eq!(classify("BEGIN"), StatementKind::Transaction);
+        assert_eq!(classify("foo"), StatementKind::Other);
+    }
+}

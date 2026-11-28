@@ -417,6 +417,7 @@ dependencies = [
  "chrono",
  "crossterm",
  "directories",
+ "futures-util",
  "insta",
  "libsqlite3-sys",
  "ratatui",
