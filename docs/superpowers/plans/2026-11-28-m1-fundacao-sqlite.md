@@ -20,7 +20,17 @@
 - Diretórios: config `~/.config/databasetui/`, dados `~/.local/share/databasetui/`, workspace `<data_dir>/workspace/` (§7.6). A variável `DATABASETUI_HOME=<dir>` sobrepõe tudo para `<dir>/config` e `<dir>/data` (usada nos testes).
 - Conexões em `<config_dir>/connections.toml`, nunca com senha (§7.6).
 - Bordas `BorderType::Rounded`; painel em foco com borda na cor de destaque; paleta de 256 cores (`Color::Indexed`) no M1 — truecolor fica para o M8.
-- Textos de interface em português do Brasil.
+- **Projeto open source profissional** (pedido do usuário):
+  - **Idioma:** código, identificadores, comentários, rustdoc, mensagens de commit, `README.md`, `CONTRIBUTING.md` e `docs/ARCHITECTURE.md` em **inglês**.
+  - **Licença:** dupla `MIT OR Apache-2.0` (padrão do ecossistema Rust).
+  - **Commits:** [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `docs:`, `test:`, `chore:`, `refactor:`, `ci:`).
+  - **Documentação:** todo item `pub` tem doc comment (`#![warn(missing_docs)]` em `lib.rs`).
+  - **Robustez:** nada de `unwrap()`/`expect()` fora de testes, exceto em invariantes comentadas.
+- **Textos de interface via i18n**, nunca literais espalhados:
+  - todo texto visível passa por `crate::i18n`, com locales `en` (padrão) e `pt-BR`;
+  - o locale vem de `language` no `config.toml` ou, sem isso, de `LANG`/`LC_ALL` começando com `pt` → `pt-BR`;
+  - **os textos citados neste plano são os valores `pt-BR`**: o implementador escreve também a tradução `en`;
+  - os testes chamam `i18n::init(Locale::PtBr)` antes de verificar textos.
 - Cada aba tem sua própria conexão física (§7.3).
 - Todos os testes passam com `cargo test`; `cargo clippy --all-targets -- -D warnings` e `cargo fmt --check` limpos ao fim de cada task.
 
@@ -54,6 +64,7 @@ Cargo.toml
 src/main.rs              # bootstrap do terminal, panic hook, loop principal
 src/lib.rs               # declara os módulos
 src/paths.rs             # AppPaths
+src/i18n.rs              # Locale, Msg, tr/trf (en + pt-BR)
 src/config/mod.rs
 src/config/connections.rs# ConnectionConfig, ConnectionStore (connections.toml)
 src/db/mod.rs            # traits Driver/Session, DbError, CancelHandle, driver_for()
@@ -92,13 +103,27 @@ tests/app_flow.rs
 
 ---
 
-### Task 1: Esqueleto da crate e diretórios
+### Task 1: Esqueleto da crate, base open source, i18n e diretórios
 
 **Files:**
-- Create: `Cargo.toml`, `src/lib.rs`, `src/main.rs`, `src/paths.rs`, `.gitignore`, `rust-toolchain.toml` (channel `stable`)
+- Create: `Cargo.toml`, `src/lib.rs`, `src/main.rs`, `src/paths.rs`, `src/i18n.rs`, `.gitignore`, `rust-toolchain.toml` (channel `stable`, components `rustfmt`, `clippy`)
+- Create (base open source):
+  - licença: `LICENSE-MIT`, `LICENSE-APACHE` (textos oficiais; copyright `2026 DatabaseTUI contributors`);
+  - documentos: `README.md` (en: o que é, status "early development", roadmap resumido do `docs/superpowers/plans/2026-11-28-roadmap.md`, como compilar e testar, link para `docs/README.pt-BR.md`), `docs/README.pt-BR.md` (mesmo conteúdo em português), `CONTRIBUTING.md` (setup, `cargo fmt`/`clippy`/`test`, Conventional Commits, fluxo de PR, como adicionar um driver e textos de i18n), `CODE_OF_CONDUCT.md` (Contributor Covenant 2.1), `SECURITY.md` (reportar vulnerabilidades por GitHub Security Advisories), `CHANGELOG.md` (formato Keep a Changelog, seção `[Unreleased]`), `docs/ARCHITECTURE.md` (en: resumo dos módulos, modelo de concorrência e trait de driver do spec §7, sem duplicar o spec inteiro e apontando para ele);
+  - config de estilo: `.editorconfig` (utf-8, lf, 4 espaços em `.rs`, 2 em `.yml`/`.toml`/`.md`), `rustfmt.toml` (`edition = "2021"`, `max_width = 100`), `deny.toml` (cargo-deny: licenças permissivas permitidas, advisories negam vulnerabilidades);
+  - GitHub: `.github/workflows/ci.yml` (em `push` e `pull_request`: jobs `fmt`, `clippy -D warnings`, `test` em `ubuntu-latest` e `macos-latest`, e `cargo-deny`; cache via `Swatinem/rust-cache@v2`), `.github/ISSUE_TEMPLATE/bug_report.yml`, `.github/ISSUE_TEMPLATE/feature_request.yml`, `.github/pull_request_template.md` (resumo, como foi testado, checklist fmt/clippy/test/CHANGELOG).
 
 **Interfaces:**
 - Produces: `pub struct AppPaths { pub config_dir: PathBuf, pub data_dir: PathBuf, pub workspace_dir: PathBuf }` com `AppPaths::resolve() -> anyhow::Result<AppPaths>` (respeita `DATABASETUI_HOME`, cria os três diretórios) e `AppPaths::under(root: &Path) -> anyhow::Result<AppPaths>` (usado por `resolve` e pelos testes).
+- Produces (`crate::i18n`):
+  - `enum Locale { En, PtBr }`;
+  - `fn init(locale: Locale)`: define o locale do processo uma única vez (`OnceLock`); chamadas seguintes são ignoradas;
+  - `fn locale() -> Locale`: `En` se `init` não foi chamado;
+  - `fn detect(config_language: Option<&str>, env_lang: Option<&str>) -> Locale`;
+  - `enum Msg { … }`: uma variante por texto; cada task seguinte acrescenta as suas;
+  - `fn tr(msg: Msg) -> &'static str`: `match` exaustivo por locale, então o compilador garante as duas traduções;
+  - `fn trf(msg: Msg, args: &[(&str, &dyn Display)]) -> String`: substitui `{nome}`.
+  - A Task 1 cria só `Msg::TerminalTooSmall` (pt-BR `Terminal pequeno demais (mín. 80×24)`, en `Terminal too small (min. 80×24)`).
 
 - [ ] **Step 1: Criar `Cargo.toml`** com `[package] name = "databasetui"`, `[[bin]] name = "dbtui" path = "src/main.rs"` e as dependências do Tech Stack (sqlx com `default-features = false, features = ["runtime-tokio", "sqlite", "chrono"]`; tokio com `rt-multi-thread`, `macros`, `sync`, `time`). Criar `src/lib.rs` declarando `pub mod paths;` e `src/main.rs` com `fn main() {}`.
 - [ ] **Step 2: Escrever o teste** em `src/paths.rs`:
@@ -115,10 +140,29 @@ fn under_creates_layout() {
 }
 ```
 
-- [ ] **Step 3: Rodar** `cargo test paths` → FAIL (não compila).
-- [ ] **Step 4: Implementar `AppPaths`**. Sem `DATABASETUI_HOME`, usar `directories::ProjectDirs::from("", "", "databasetui")` (`config_dir()` e `data_dir()`).
-- [ ] **Step 5: Rodar** `cargo test paths && cargo clippy --all-targets -- -D warnings && cargo fmt --check` → PASS.
-- [ ] **Step 6: Commit** `git add -A && git commit -m "chore: scaffold crate and app paths"`
+  E em `src/i18n.rs`:
+
+```rust
+#[test]
+fn detect_locale() {
+    assert_eq!(detect(Some("pt-BR"), None), Locale::PtBr);
+    assert_eq!(detect(None, Some("pt_BR.UTF-8")), Locale::PtBr);
+    assert_eq!(detect(Some("en"), Some("pt_BR.UTF-8")), Locale::En);
+    assert_eq!(detect(None, Some("C")), Locale::En);
+    assert_eq!(detect(None, None), Locale::En);
+}
+#[test]
+fn trf_replaces_named_args() {
+    // usa uma Msg com placeholder criada para o teste, ou testa a função de substituição interna
+    assert_eq!(super::format_template("{n} rows", &[("n", &3)]), "3 rows");
+}
+```
+
+- [ ] **Step 3: Rodar** `cargo test paths i18n` → FAIL (não compila).
+- [ ] **Step 4: Implementar `AppPaths` e `i18n`**. Sem `DATABASETUI_HOME`, usar `directories::ProjectDirs::from("", "", "databasetui")` (`config_dir()` e `data_dir()`).
+- [ ] **Step 5: Criar os arquivos da base open source** listados acima.
+- [ ] **Step 6: Rodar** `cargo test && cargo clippy --all-targets -- -D warnings && cargo fmt --check` → PASS. Validar o YAML do workflow com `python3 -c "import yaml,sys;[yaml.safe_load(open(f)) for f in sys.argv[1:]]" .github/workflows/ci.yml .github/ISSUE_TEMPLATE/*.yml`.
+- [ ] **Step 7: Commit** `git add -A && git commit -m "chore: scaffold crate, open source foundation, i18n and app paths"`
 
 ---
 
@@ -491,9 +535,10 @@ Comportamento:
 ### Task 13: Verificação manual e README
 
 **Files:**
-- Create: `README.md` (em português: o que é, como compilar, `cargo run --release`, atalhos do M1 gerados a partir de `GLOBAL_KEYS`, onde ficam config e dados), `scripts/demo-db.sh` (cria `demo.sqlite` com `customers`/`orders` e 1.200 pedidos)
+- Modify: `README.md` e `docs/README.pt-BR.md` (acrescentar uso: `cargo run --release`, tabela de atalhos do M1 igual a `GLOBAL_KEYS`, onde ficam config e dados), `CHANGELOG.md` (entradas do M1 em `[Unreleased]`)
+- Create: `scripts/demo-db.sh` (cria `demo.sqlite` com `customers`/`orders` e 1.200 pedidos)
 
 - [ ] **Step 1: Gerar o banco de demonstração** com `bash scripts/demo-db.sh /tmp/demo.sqlite` e conferir que `sqlite3 /tmp/demo.sqlite 'select count(*) from orders'` imprime `1200`. Se o `sqlite3` não estiver instalado, o script usa `cargo run --example` ou o próprio binário; o implementador escolhe.
 - [ ] **Step 2: Rodar o app dentro do tmux** e capturar a tela: `DATABASETUI_HOME=$(mktemp -d) tmux new-session -d -x 120 -y 40 'cargo run --release'`; criar a conexão pelo `a` no painel Databases; executar `select * from orders;`; rolar até o fim da grade; `tmux capture-pane -p`. Conferir: grade com dados, título com `1200 linhas`, Output com a execução.
 - [ ] **Step 3: Conferir a restauração do terminal**: sair com `Ctrl+Q` → o shell volta normal (cursor visível, sem raw mode).
-- [ ] **Step 4: Commit** `git add README.md scripts && git commit -m "docs: README and demo database script"`
+- [ ] **Step 4: Commit** `git add README.md docs/README.pt-BR.md CHANGELOG.md scripts && git commit -m "docs: usage, shortcuts and demo database script"`
