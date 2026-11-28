@@ -83,6 +83,7 @@ fn unsaved(e: NewEntry, id: i64) -> HistoryEntry {
         kind: e.kind,
         status: e.status,
         rows: e.rows,
+        partial: e.partial,
         duration_ms: e.duration_ms,
         error: e.error,
     }
@@ -104,6 +105,7 @@ mod tests {
             kind: StatementKind::Select,
             status: RunStatus::Ok,
             rows: Some(1),
+            partial: false,
             duration_ms: 1,
             error: None,
         }

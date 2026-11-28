@@ -159,6 +159,7 @@ mod tests {
             kind: StatementKind::Select,
             status: RunStatus::Ok,
             rows: Some(2),
+            partial: false,
             duration_ms: 7,
             error: None,
         }

@@ -25,7 +25,7 @@ use ratatui::Terminal;
 /// How long the loop waits for an event before redrawing anyway.
 const POLL: Duration = Duration::from_millis(250);
 /// How long to wait for pending history writes on exit.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 
 /// Whether keyboard enhancement flags were pushed (and must be popped).
 static KEYBOARD_PUSHED: AtomicBool = AtomicBool::new(false);
@@ -72,10 +72,10 @@ fn run(
             Err(RecvTimeoutError::Timeout) => AppEvent::Tick,
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
         };
-        if app.handle(first) == Control::Quit {
-            return Ok(());
-        }
-        while let Ok(ev) = rx.try_recv() {
+        for ev in std::iter::once(first).chain(rx.try_iter()) {
+            if let AppEvent::InputClosed(Some(e)) = &ev {
+                anyhow::bail!("reading terminal input failed: {e}");
+            }
             if app.handle(ev) == Control::Quit {
                 return Ok(());
             }

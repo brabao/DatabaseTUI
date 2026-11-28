@@ -20,21 +20,48 @@ pub enum AppEvent {
     HistoryLoaded(Vec<HistoryEntry>),
     /// The history could not be opened, read or written.
     HistoryError(String),
+    /// The input thread stopped (read error, or it panicked); the app quits.
+    /// Carries the error text when there is one.
+    InputClosed(Option<String>),
     /// Periodic wake-up when nothing else happened.
     Tick,
 }
 
+/// Sends [`AppEvent::InputClosed`] when dropped, so the app also learns
+/// about an input thread that ends by panicking.
+struct InputGuard {
+    tx: Sender<AppEvent>,
+    error: Option<String>,
+}
+
+impl Drop for InputGuard {
+    fn drop(&mut self) {
+        let error = self
+            .error
+            .take()
+            .or_else(|| std::thread::panicking().then(|| "input thread panicked".to_string()));
+        let _ = self.tx.send(AppEvent::InputClosed(error));
+    }
+}
+
 /// Spawns a thread that blocks on terminal input and forwards every event.
-/// The thread ends when reading fails or the receiver is gone.
+/// The thread ends when reading fails or the receiver is gone; it then sends
+/// [`AppEvent::InputClosed`] (also when it panics) so the app can quit.
 pub fn spawn_input_thread(tx: Sender<AppEvent>) {
-    std::thread::spawn(move || loop {
-        match crossterm::event::read() {
-            Ok(ev) => {
-                if tx.send(AppEvent::Input(ev)).is_err() {
+    std::thread::spawn(move || {
+        let mut guard = InputGuard { tx, error: None };
+        loop {
+            match crossterm::event::read() {
+                Ok(ev) => {
+                    if guard.tx.send(AppEvent::Input(ev)).is_err() {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    guard.error = Some(e.to_string());
                     return;
                 }
             }
-            Err(_) => return,
         }
     });
 }
@@ -49,4 +76,33 @@ pub fn spawn_session_forwarder(rx: Receiver<(SessionId, SessionEvent)>, tx: Send
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guard_reports_a_panicking_input_thread() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = std::thread::spawn(move || {
+            let _guard = InputGuard { tx, error: None };
+            panic!("boom");
+        });
+        assert!(h.join().is_err());
+        match rx.recv().unwrap() {
+            AppEvent::InputClosed(Some(e)) => assert!(e.contains("panicked")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn guard_reports_read_errors() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(InputGuard {
+            tx,
+            error: Some("eof".into()),
+        });
+        assert!(matches!(rx.recv().unwrap(), AppEvent::InputClosed(Some(e)) if e == "eof"));
+    }
 }

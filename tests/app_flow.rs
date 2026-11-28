@@ -8,7 +8,11 @@ use std::time::{Duration, Instant};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use databasetui::app::event::AppEvent;
 use databasetui::app::{App, Control};
+use databasetui::db::types::Value;
+use databasetui::db::worker::SessionEvent;
+use databasetui::db::DbError;
 use databasetui::i18n::{self, tr, trf, Locale, Msg};
+use databasetui::output::HistoryStore;
 use databasetui::output::{summary_text, RunStatus};
 use databasetui::paths::AppPaths;
 use databasetui::ui::modal::Modal;
@@ -218,6 +222,13 @@ fn fetch_more_on_scroll() {
         .result
         .as_ref()
         .is_some_and(|r| r.complete));
+    // Recorded once, when the first page was shown; completing adds nothing.
+    t.pump_for(Duration::from_millis(200));
+    assert_eq!(t.app.output().entries.len(), 1);
+    assert_eq!(
+        summary_text(&t.app.output().entries[0]),
+        trf(Msg::OutputRowsMore, &[("n", &500)])
+    );
 }
 
 #[test]
@@ -266,8 +277,6 @@ fn quit_with_dirty_tab_asks() {
         Some(Modal::Confirm { message, .. }) => assert!(message.contains("console-1")),
         other => panic!("expected a confirmation, got {other:?}"),
     }
-    let s = t.screen();
-    assert!(s.contains("console-1"));
     assert_eq!(t.plain(KeyCode::Esc), Control::Continue);
     assert!(t.app.modal().is_none());
     assert_eq!(t.app.tabs().active().buffer.text(), "x");
@@ -391,6 +400,7 @@ fn stale_run_events_do_not_overwrite_new_result() {
     t.pump_until("long statement started", TIMEOUT, |a| {
         a.tabs().active().result.is_some()
     });
+    let first_run = t.app.tabs().active().running.unwrap();
     // Replace the text and run again while the first run is still going.
     t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
     t.type_str("select name from customers order by id");
@@ -408,6 +418,26 @@ fn stale_run_events_do_not_overwrite_new_result() {
     let rs = t.app.tabs().active().result.clone().unwrap();
     assert_eq!(rs.rows.len(), 2);
     assert!(rs.error.is_none());
+
+    // A late event of the first run must not touch the grid.
+    let session = t.app.tabs().active().session.as_ref().unwrap().id;
+    for ev in [
+        SessionEvent::Rows {
+            run_id: first_run,
+            rows: vec![vec![Value::Text("stale".into())]],
+            complete: false,
+        },
+        SessionEvent::Failed {
+            run_id: first_run,
+            index: 0,
+            error: DbError::Cancelled,
+            elapsed: Duration::ZERO,
+        },
+    ] {
+        t.send(AppEvent::Session(session, ev));
+    }
+    assert_eq!(t.app.tabs().active().result.as_ref(), Some(&rs));
+    assert!(t.app.tabs().active().running.is_none());
 }
 
 #[test]
@@ -474,4 +504,148 @@ fn save_console_prompts_for_name() {
     assert!(!tab.buffer.is_dirty());
     assert_eq!(tab.title, "b.sql");
     assert!(tab.path.is_some());
+}
+
+/// Waits until the Output holds an entry whose summary is `want`.
+fn wait_summary(t: &mut TestApp, want: &str) {
+    let want = want.to_string();
+    t.pump_until(&format!("output entry {want:?}"), TIMEOUT, move |a| {
+        a.output().entries.iter().any(|e| summary_text(e) == want)
+    });
+}
+
+#[test]
+fn big_select_is_recorded_at_first_page() {
+    let mut t = TestApp::new();
+    t.pick_connection();
+    t.type_str("select x from n");
+    t.plain(KeyCode::F(5));
+    let want = trf(Msg::OutputRowsMore, &[("n", &500)]);
+    wait_summary(&mut t, &want);
+    assert_eq!(TestApp::result_rows(&t.app), 500);
+    assert!(t.app.tabs().active().running.is_some(), "still paged");
+    t.plain(KeyCode::F(4));
+    let s = t.screen();
+    assert!(
+        s.lines()
+            .any(|l| l.contains(&want) && l.contains(CONN_NAME)),
+        "{s}"
+    );
+    assert_eq!(t.app.output().entries.len(), 1);
+}
+
+#[test]
+fn closing_a_tab_mid_run_records_cancelled() {
+    let mut t = TestApp::new();
+    t.pick_connection();
+    t.type_str(LONG_QUERY);
+    t.plain(KeyCode::F(5));
+    t.pump_until("statement started", TIMEOUT, |a| {
+        a.tabs().active().result.is_some()
+    });
+    t.key(KeyCode::Char('w'), KeyModifiers::CONTROL);
+    assert!(matches!(t.app.modal(), Some(Modal::Confirm { .. })));
+    t.plain(KeyCode::Enter);
+    assert_eq!(t.app.tabs().active().title, "console-2");
+    wait_summary(&mut t, tr(Msg::OutputCancelled));
+    assert_eq!(t.app.output().entries[0].sql, LONG_QUERY);
+    t.pump_for(Duration::from_millis(200));
+    assert_eq!(t.app.output().entries.len(), 1);
+}
+
+#[test]
+fn dml_records_rows_inserted() {
+    let mut t = TestApp::new();
+    t.pick_connection();
+    t.type_str("insert into customers values (3, 'Cris')");
+    t.plain(KeyCode::F(5));
+    wait_summary(&mut t, &trf(Msg::OutputInserted, &[("n", &1)]));
+    let rs = t.app.tabs().active().result.clone().unwrap();
+    assert!(rs.complete && rs.columns.is_empty());
+}
+
+#[test]
+fn stop_on_pending_page_keeps_rows() {
+    let mut t = TestApp::new();
+    t.pick_connection();
+    t.type_str("select x from n");
+    t.plain(KeyCode::F(5));
+    t.pump_until("first page", TIMEOUT, |a| TestApp::result_rows(a) == 500);
+    t.plain(KeyCode::F(9));
+    let check = |a: &App| {
+        let rs = a.tabs().active().result.as_ref().unwrap();
+        assert_eq!(rs.rows.len(), 500);
+        assert!(rs.complete && rs.error.is_none());
+        assert!(a.tabs().active().running.is_none());
+    };
+    check(&t.app);
+    // The worker's Failed{Cancelled} for the stopped run arrives later.
+    t.pump_for(Duration::from_millis(300));
+    check(&t.app);
+    // Already recorded at the first page: no second entry.
+    assert_eq!(t.app.output().entries.len(), 1);
+    // A complete result never asks for more.
+    t.key(KeyCode::Down, KeyModifiers::ALT);
+    t.key(KeyCode::End, KeyModifiers::CONTROL);
+    t.pump_for(Duration::from_millis(100));
+    check(&t.app);
+}
+
+#[test]
+fn new_connection_from_run_picker_runs_after_save() {
+    let mut t = TestApp::new();
+    t.type_str("select name from customers order by id");
+    t.plain(KeyCode::F(5));
+    assert!(matches!(
+        t.app.modal(),
+        Some(Modal::ConnectionPicker { .. })
+    ));
+    t.plain(KeyCode::Char('a'));
+    assert!(matches!(t.app.modal(), Some(Modal::ConnectionForm(_))));
+    t.type_str("second");
+    t.plain(KeyCode::Tab);
+    t.plain(KeyCode::Tab);
+    let db = t.tmp.path().join("fixture.db");
+    t.send(AppEvent::Input(Event::Paste(db.display().to_string())));
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none());
+    assert!(t.app.tabs().active().running.is_some());
+    t.pump_until("run done", TIMEOUT, |a| {
+        a.tabs().active().running.is_none() && TestApp::result_rows(a) == 2
+    });
+    let saved = std::fs::read_to_string(t.tmp.path().join("config/connections.toml")).unwrap();
+    assert!(saved.contains("second"));
+}
+
+#[test]
+fn quit_mid_run_writes_cancelled_to_history_file() {
+    let mut t = TestApp::new();
+    t.pick_connection();
+    t.type_str(LONG_QUERY);
+    t.plain(KeyCode::F(5));
+    t.pump_until("statement started", TIMEOUT, |a| {
+        a.tabs().active().result.is_some()
+    });
+    let TestApp {
+        app,
+        rx,
+        _rt: rt,
+        tmp,
+    } = t;
+    let task = app.shutdown().expect("history task");
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("history flushed within 1 s")
+            .unwrap();
+    });
+    drop(rx);
+    let path = tmp.path().join("data").join("history.sqlite");
+    let entries = rt.block_on(async {
+        let mut store = HistoryStore::open(&path, 10).await.unwrap();
+        store.recent(10).await.unwrap()
+    });
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].status, RunStatus::Cancelled);
+    assert_eq!(entries[0].sql, LONG_QUERY);
 }

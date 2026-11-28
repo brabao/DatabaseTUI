@@ -27,10 +27,10 @@ impl App {
         let Some(id) = self.store.connections.get(index).map(|c| c.id.clone()) else {
             return;
         };
-        let tab = self.tabs.active_mut();
-        if tab.connection_id.as_deref() != Some(id.as_str()) {
-            tab.close_session();
-            tab.connection_id = Some(id);
+        let active = self.tabs.active().id;
+        if self.tabs.active().connection_id.as_deref() != Some(id.as_str()) {
+            self.close_sessions(|t| t.id == active);
+            self.tabs.active_mut().connection_id = Some(id);
         }
         if std::mem::take(&mut self.run_after_pick) {
             self.execute();
@@ -118,11 +118,7 @@ impl App {
         }
         self.cache.clear(conn);
         self.tree.reset_conn(conn);
-        for t in self.tabs.iter_mut() {
-            if t.connection_id.as_deref() == Some(conn) {
-                t.close_session();
-            }
-        }
+        self.close_sessions(|t| t.connection_id.as_deref() == Some(conn));
     }
 
     fn persist_connections(&mut self) -> bool {
@@ -138,11 +134,11 @@ impl App {
         true
     }
 
-    /// Saves a new or edited connection.
-    pub(super) fn save_connection(&mut self, c: ConnectionConfig) {
+    /// Saves a new or edited connection; returns whether it is in the store.
+    pub(super) fn save_connection(&mut self, c: ConnectionConfig) -> bool {
         if self.store_readonly {
             self.set_status(tr(Msg::ConnectionsReadOnly), MessageLevel::Error);
-            return;
+            return false;
         }
         let existed = self.store.get(&c.id).is_some();
         let name = c.name.clone();
@@ -158,6 +154,7 @@ impl App {
                 MessageLevel::Info,
             );
         }
+        true
     }
 
     /// Deletes a saved connection; tabs using it lose their connection.

@@ -167,17 +167,18 @@ impl App {
                 trf(Msg::HistoryUnavailable, &[("msg", &msg)]),
                 MessageLevel::Error,
             ),
+            AppEvent::InputClosed(_) => return Control::Quit,
             AppEvent::Tick => {}
         }
         Control::Continue
     }
 
-    /// Stops every worker and the history writer. Returns the writer task so
-    /// the caller can wait (briefly) for pending history writes.
+    /// Stops every worker (recording the statements they interrupt) and the
+    /// history writer. Returns the writer task: it ends once every queued
+    /// entry is stored, so the caller should await it (with a bounded wait)
+    /// before dropping the runtime.
     pub fn shutdown(mut self) -> Option<JoinHandle<()>> {
-        for t in self.tabs.iter_mut() {
-            t.close_session();
-        }
+        self.close_sessions(|_| true);
         for h in self.meta.values() {
             h.send(crate::db::worker::SessionCommand::Close);
         }
@@ -370,14 +371,22 @@ impl App {
             }
             ModalOutcome::SaveConnection(c) => {
                 self.modal = None;
-                self.save_connection(c);
+                let id = c.id.clone();
+                // Reached from the picker opened by F5: use it and run.
+                let run = std::mem::take(&mut self.run_after_pick);
+                if self.save_connection(c) && run {
+                    if let Some(i) = self.store.connections.iter().position(|c| c.id == id) {
+                        self.run_after_pick = true;
+                        self.pick_connection(i);
+                    }
+                }
             }
             ModalOutcome::Picked(i) => {
                 self.modal = None;
                 self.pick_connection(i);
             }
             ModalOutcome::NewConnection => {
-                self.run_after_pick = false;
+                // `run_after_pick` survives: saving the form runs the query.
                 self.modal = Some(Modal::ConnectionForm(Default::default()));
             }
         }
@@ -399,7 +408,9 @@ impl App {
     }
 
     fn close_tab(&mut self, id: u64) {
-        self.tabs.close(id);
+        self.close_sessions(|t| t.id == id);
+        // The session is already closed, so there is nothing left to record.
+        let _ = self.tabs.close(id);
         if self.tabs.is_empty() {
             self.tabs.open_console();
         }

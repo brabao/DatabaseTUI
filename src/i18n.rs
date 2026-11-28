@@ -57,6 +57,8 @@ pub enum Msg {
     OutputFilterConnection,
     /// Summary of a SELECT: rows returned.
     OutputRows,
+    /// Summary of a SELECT whose result has more rows than were loaded.
+    OutputRowsMore,
     /// Summary of an INSERT: rows inserted.
     OutputInserted,
     /// Summary of an UPDATE: rows updated.
@@ -271,6 +273,8 @@ pub fn tr(msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::OutputFilterConnection) => "filtro: conexão",
         (Locale::En, Msg::OutputRows) => "{n} rows",
         (Locale::PtBr, Msg::OutputRows) => "{n} linhas",
+        (Locale::En, Msg::OutputRowsMore) => "{n}+ rows",
+        (Locale::PtBr, Msg::OutputRowsMore) => "{n}+ linhas",
         (Locale::En, Msg::OutputInserted) => "{n} inserted",
         (Locale::PtBr, Msg::OutputInserted) => "{n} inseridas",
         (Locale::En, Msg::OutputUpdated) => "{n} updated",

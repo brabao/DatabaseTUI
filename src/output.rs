@@ -27,7 +27,8 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS history (\
     status TEXT NOT NULL, \
     rows INTEGER, \
     duration_ms INTEGER NOT NULL, \
-    error TEXT)";
+    error TEXT, \
+    partial INTEGER NOT NULL DEFAULT 0)";
 
 /// How an execution ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +100,8 @@ pub struct NewEntry {
     pub status: RunStatus,
     /// Rows returned or affected, when known.
     pub rows: Option<u64>,
+    /// For a query: `rows` counts the rows loaded so far and more exist.
+    pub partial: bool,
     /// Wall-clock duration in milliseconds.
     pub duration_ms: u64,
     /// Error message when `status` is [`RunStatus::Error`].
@@ -124,6 +127,8 @@ pub struct HistoryEntry {
     pub status: RunStatus,
     /// Rows returned or affected, when known.
     pub rows: Option<u64>,
+    /// For a query: `rows` counts the rows loaded so far and more exist.
+    pub partial: bool,
     /// Wall-clock duration in milliseconds.
     pub duration_ms: u64,
     /// Error message when `status` is [`RunStatus::Error`].
@@ -145,6 +150,7 @@ pub fn summary_text(e: &HistoryEntry) -> String {
         RunStatus::Ok => {
             let n = e.rows.unwrap_or(0);
             match e.kind {
+                StatementKind::Select if e.partial => trf(Msg::OutputRowsMore, &[("n", &n)]),
                 StatementKind::Select => trf(Msg::OutputRows, &[("n", &n)]),
                 StatementKind::Insert => trf(Msg::OutputInserted, &[("n", &n)]),
                 StatementKind::Update => trf(Msg::OutputUpdated, &[("n", &n)]),
@@ -205,6 +211,17 @@ impl HistoryStore {
             .connect()
             .await?;
         sqlx::query(SCHEMA).execute(&mut conn).await?;
+        // Files created before the `partial` column existed.
+        let has_partial =
+            sqlx::query("SELECT 1 FROM pragma_table_info('history') WHERE name = 'partial'")
+                .fetch_optional(&mut conn)
+                .await?
+                .is_some();
+        if !has_partial {
+            sqlx::query("ALTER TABLE history ADD COLUMN partial INTEGER NOT NULL DEFAULT 0")
+                .execute(&mut conn)
+                .await?;
+        }
         Ok(HistoryStore { conn, cap })
     }
 
@@ -212,8 +229,8 @@ impl HistoryStore {
     pub async fn append(&mut self, e: NewEntry) -> Result<HistoryEntry> {
         let res = sqlx::query(
             "INSERT INTO history \
-             (at_ms, connection_id, connection_name, sql, kind, status, rows, duration_ms, error) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             (at_ms, connection_id, connection_name, sql, kind, status, rows, duration_ms, error, \
+             partial) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(e.at.timestamp_millis())
         .bind(&e.connection_id)
@@ -224,6 +241,7 @@ impl HistoryStore {
         .bind(e.rows.map(|r| i64::try_from(r).unwrap_or(i64::MAX)))
         .bind(i64::try_from(e.duration_ms).unwrap_or(i64::MAX))
         .bind(&e.error)
+        .bind(e.partial)
         .execute(&mut self.conn)
         .await?;
         let id = res.last_insert_rowid();
@@ -241,6 +259,7 @@ impl HistoryStore {
             kind: e.kind,
             status: e.status,
             rows: e.rows,
+            partial: e.partial,
             duration_ms: e.duration_ms,
             error: e.error,
         })
@@ -250,7 +269,7 @@ impl HistoryStore {
     pub async fn recent(&mut self, limit: usize) -> Result<Vec<HistoryEntry>> {
         let rows = sqlx::query(
             "SELECT id, at_ms, connection_id, connection_name, sql, kind, status, rows, \
-             duration_ms, error FROM history ORDER BY id DESC LIMIT ?",
+             duration_ms, error, partial FROM history ORDER BY id DESC LIMIT ?",
         )
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(&mut self.conn)
@@ -276,6 +295,7 @@ impl HistoryStore {
                     kind: parse_kind(&kind),
                     status: RunStatus::parse(&status),
                     rows: rows.map(|v| u64::try_from(v).unwrap_or(0)),
+                    partial: r.try_get::<bool, _>("partial")?,
                     duration_ms: u64::try_from(dur).unwrap_or(0),
                     error: r.try_get("error")?,
                 })
@@ -388,6 +408,7 @@ mod tests {
             kind: StatementKind::Select,
             status: RunStatus::Ok,
             rows: Some(1),
+            partial: false,
             duration_ms: 5,
             error: None,
         }
@@ -404,6 +425,7 @@ mod tests {
             kind: n.kind,
             status: n.status,
             rows: n.rows,
+            partial: n.partial,
             duration_ms: n.duration_ms,
             error: n.error,
         }
@@ -466,6 +488,66 @@ mod tests {
         assert_eq!(r[0].at.timestamp_millis(), saved.at.timestamp_millis());
     }
 
+    #[tokio::test]
+    async fn partial_round_trips() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("h.sqlite");
+        let mut s = HistoryStore::open(&p, 10).await.unwrap();
+        let mut n = new_entry("c1", "select * from big");
+        n.rows = Some(500);
+        n.partial = true;
+        assert!(s.append(n).await.unwrap().partial);
+        s.append(new_entry("c1", "select 1")).await.unwrap();
+        drop(s);
+        let mut s = HistoryStore::open(&p, 10).await.unwrap();
+        let r = s.recent(10).await.unwrap();
+        assert!(!r[0].partial);
+        assert!(r[1].partial);
+        assert_eq!(r[1].rows, Some(500));
+    }
+
+    #[tokio::test]
+    async fn old_files_gain_the_partial_column() {
+        use sqlx::sqlite::SqliteConnectOptions;
+        use sqlx::{ConnectOptions, Connection};
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("h.sqlite");
+        // The schema before `partial` existed, with one row.
+        let mut c = SqliteConnectOptions::new()
+            .filename(&p)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE history (id INTEGER PRIMARY KEY AUTOINCREMENT, at_ms INTEGER NOT NULL, \
+             connection_id TEXT NOT NULL, connection_name TEXT NOT NULL, sql TEXT NOT NULL, \
+             kind TEXT NOT NULL, status TEXT NOT NULL, rows INTEGER, \
+             duration_ms INTEGER NOT NULL, error TEXT)",
+        )
+        .execute(&mut c)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO history (at_ms, connection_id, connection_name, sql, kind, status, \
+             rows, duration_ms) VALUES (0, 'c', 'c', 'select 0', 'select', 'ok', 1, 1)",
+        )
+        .execute(&mut c)
+        .await
+        .unwrap();
+        c.close().await.unwrap();
+        let mut s = HistoryStore::open(&p, 10).await.unwrap();
+        let mut n = new_entry("c", "select 1");
+        n.partial = true;
+        s.append(n).await.unwrap();
+        let r = s.recent(10).await.unwrap();
+        assert_eq!(r.len(), 2);
+        assert!(r[0].partial && !r[1].partial);
+        drop(s);
+        // Reopening an already migrated file is a no-op.
+        assert!(HistoryStore::open(&p, 10).await.is_ok());
+    }
+
     #[test]
     fn summary_texts() {
         init(Locale::PtBr);
@@ -486,6 +568,9 @@ mod tests {
             e.kind = k;
             assert_eq!(summary_text(&e), want);
         }
+        e.kind = StatementKind::Select;
+        e.partial = true;
+        assert_eq!(summary_text(&e), trf(Msg::OutputRowsMore, &[("n", &3)]));
         e.status = RunStatus::Error;
         e.error = Some("first line\nsecond line".into());
         assert_eq!(

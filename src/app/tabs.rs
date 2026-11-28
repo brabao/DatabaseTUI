@@ -1,14 +1,16 @@
 //! Editor tabs: consoles and workspace files, each with its own session.
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local};
 
+use crate::db::types::StatementKind;
 use crate::db::worker::{SessionCommand, SessionHandle, SessionId, PAGE_SIZE};
 use crate::editor::{Buffer, EditorViewState};
+use crate::output::{NewEntry, RunStatus};
 use crate::result::{GridState, ResultSet};
-use crate::sql::Dialect;
+use crate::sql::{classify, Dialect};
 use crate::workspace::LoadedFile;
 
 /// One statement of a run, as needed to build its history entry.
@@ -20,6 +22,26 @@ pub struct PendingStatement {
     pub at: Option<DateTime<Local>>,
     /// Monotonic start, set together with `at`.
     pub started: Option<Instant>,
+    /// Whether its history entry was already produced (each statement is
+    /// recorded exactly once).
+    pub recorded: bool,
+}
+
+/// How a statement ended, for its history entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Outcome {
+    /// Statement classification.
+    pub kind: StatementKind,
+    /// How it ended.
+    pub status: RunStatus,
+    /// Rows returned or affected, when known.
+    pub rows: Option<u64>,
+    /// `rows` counts loaded rows of a query that has more.
+    pub partial: bool,
+    /// Execution time.
+    pub elapsed: Duration,
+    /// Error message for [`RunStatus::Error`].
+    pub error: Option<String>,
 }
 
 /// A run sent to a tab's worker whose outcome is not fully reported yet.
@@ -37,6 +59,8 @@ pub struct PendingRun {
     pub statements: Vec<PendingStatement>,
     /// Index of the statement that started last.
     pub current: Option<usize>,
+    /// Rows the worker delivered for the current statement.
+    pub rows_seen: u64,
 }
 
 impl PendingRun {
@@ -59,10 +83,64 @@ impl PendingRun {
                     sql: sql.clone(),
                     at: None,
                     started: None,
+                    recorded: false,
                 })
                 .collect(),
             current: None,
+            rows_seen: 0,
         }
+    }
+
+    /// The history entry of statement `index`, unless it was already
+    /// recorded; marks it recorded.
+    pub fn record(&mut self, index: usize, o: Outcome) -> Option<NewEntry> {
+        let st = self.statements.get_mut(index)?;
+        if std::mem::replace(&mut st.recorded, true) {
+            return None;
+        }
+        Some(NewEntry {
+            at: st.at.unwrap_or_else(Local::now),
+            connection_id: self.connection_id.clone(),
+            connection_name: self.connection_name.clone(),
+            sql: st.sql.clone(),
+            kind: o.kind,
+            status: o.status,
+            rows: o.rows,
+            partial: o.partial,
+            duration_ms: u64::try_from(o.elapsed.as_millis()).unwrap_or(u64::MAX),
+            error: o.error,
+        })
+    }
+
+    /// Time since statement `index` started (zero if it has not).
+    pub fn elapsed(&self, index: usize) -> Duration {
+        self.statements
+            .get(index)
+            .and_then(|s| s.started)
+            .map_or(Duration::ZERO, |t| t.elapsed())
+    }
+
+    /// Classification of statement `index`.
+    pub fn kind(&self, index: usize) -> StatementKind {
+        self.statements
+            .get(index)
+            .map_or(StatementKind::Other, |s| classify(&s.sql, self.dialect))
+    }
+
+    /// Entry for the statement in flight when its session is closed: it is
+    /// recorded as cancelled unless it never started or was recorded.
+    pub fn interrupted(&mut self) -> Option<NewEntry> {
+        let i = self.current?;
+        self.statements.get(i)?.started?;
+        let o = Outcome {
+            kind: self.kind(i),
+            status: RunStatus::Cancelled,
+            rows: None,
+            partial: false,
+            elapsed: self.elapsed(i),
+            error: None,
+        };
+        self.record(i, o)
     }
 }
 
@@ -161,8 +239,17 @@ impl EditorTab {
         self.stale.iter_mut().find(|p| p.run_id == run_id)
     }
 
-    /// Stops the worker (if any) and forgets the run state.
-    pub fn close_session(&mut self) {
+    /// Stops the worker (if any) and forgets the run state. The worker
+    /// reports nothing after `Close`, so the statements still in flight are
+    /// returned as cancelled history entries for the caller to record.
+    #[must_use = "the returned entries must be recorded in the history"]
+    pub fn close_session(&mut self) -> Vec<NewEntry> {
+        let entries = self
+            .pending
+            .iter_mut()
+            .chain(self.stale.iter_mut())
+            .filter_map(PendingRun::interrupted)
+            .collect();
         if let Some(s) = self.session.take() {
             s.send(SessionCommand::Close);
         }
@@ -170,6 +257,7 @@ impl EditorTab {
         self.pending = None;
         self.stale.clear();
         self.fetching = false;
+        entries
     }
 }
 
@@ -226,15 +314,17 @@ impl Tabs {
         self.push(title, Some(path), &file.text, file.crlf)
     }
 
-    /// Closes tab `id`, stopping its worker. Returns the removed tab.
-    pub fn close(&mut self, id: u64) -> Option<EditorTab> {
+    /// Closes tab `id`, stopping its worker. Returns the removed tab and the
+    /// history entries of statements it interrupted (see
+    /// [`EditorTab::close_session`]).
+    pub fn close(&mut self, id: u64) -> Option<(EditorTab, Vec<NewEntry>)> {
         let i = self.tabs.iter().position(|t| t.id == id)?;
         let mut tab = self.tabs.remove(i);
-        tab.close_session();
+        let entries = tab.close_session();
         if self.active > i || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
         }
-        Some(tab)
+        Some((tab, entries))
     }
 
     fn active_mut_opt(&mut self) -> Option<&mut EditorTab> {
@@ -414,6 +504,56 @@ mod tests {
         assert_eq!(first.title, "a.sql");
         let second = t.iter().nth(1).unwrap();
         assert!(second.path.is_some() && !second.buffer.is_dirty());
+    }
+
+    fn started_run(id: u64, sqls: &[&str]) -> PendingRun {
+        let sqls: Vec<String> = sqls.iter().map(|s| s.to_string()).collect();
+        let mut r = PendingRun::new(id, "c".into(), "conn".into(), Dialect::Sqlite, &sqls);
+        r.current = Some(0);
+        r.statements[0].at = Some(Local::now());
+        r.statements[0].started = Some(Instant::now());
+        r
+    }
+
+    #[test]
+    fn statements_are_recorded_once() {
+        let mut r = started_run(1, &["select 1"]);
+        let o = Outcome {
+            kind: StatementKind::Select,
+            status: RunStatus::Ok,
+            rows: Some(500),
+            partial: true,
+            elapsed: Duration::from_millis(3),
+            error: None,
+        };
+        let e = r.record(0, o.clone()).unwrap();
+        assert!(e.partial && e.rows == Some(500) && e.connection_name == "conn");
+        assert!(r.record(0, o).is_none());
+        assert!(r.interrupted().is_none());
+    }
+
+    #[test]
+    fn closing_records_statements_in_flight_as_cancelled() {
+        let mut t = Tabs::new();
+        let id = t.open_console();
+        let tab = t.active_mut();
+        tab.pending = Some(started_run(1, &["delete from t", "select 2"]));
+        tab.running = Some(1);
+        tab.supersede();
+        tab.pending = Some(PendingRun::new(
+            2,
+            "c".into(),
+            "conn".into(),
+            Dialect::Sqlite,
+            &["select 3".into()],
+        ));
+        tab.running = Some(2);
+        let (_, entries) = t.close(id).unwrap();
+        // Run 2 never started; run 1 was interrupted on its first statement.
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].status, RunStatus::Cancelled);
+        assert_eq!(entries[0].kind, StatementKind::Delete);
+        assert_eq!(entries[0].sql, "delete from t");
     }
 
     #[test]
