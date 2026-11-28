@@ -1,4 +1,5 @@
-//! Paged query results and the cursor state of the result grid.
+//! Paged query results (fetched in pages of [`crate::db::worker::PAGE_SIZE`]
+//! rows) and the cursor state of the result grid.
 
 use std::time::Duration;
 
@@ -6,8 +7,6 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::db::types::{Column, ExecSummary, Value};
 
-/// Rows fetched per page.
-pub const PAGE_SIZE: usize = 500;
 /// Narrowest a grid column is drawn.
 pub const MIN_COL_WIDTH: u16 = 4;
 /// Widest a grid column is drawn.
