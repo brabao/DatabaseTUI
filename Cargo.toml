@@ -2,6 +2,8 @@
 name = "databasetui"
 version = "0.1.0"
 edition = "2021"
+# Oldest supported Rust; bounded by sqlx 0.9 (checked by the `msrv` CI job).
+rust-version = "1.94"
 description = "A terminal database client with a DataGrip-like workflow"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/brabao/DatabaseTUI"
@@ -22,6 +24,9 @@ ratatui = "0.30"
 crossterm = "0.29"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
+# Used directly for `sqlite3_interrupt`. Its version must be the one sqlx-sqlite
+# depends on: the crate declares `links = "sqlite3"`, so two versions in one
+# build fail to resolve. Bump it together with sqlx.
 libsqlite3-sys = "0.40"
 ropey = { version = "1.6", default-features = false, features = ["simd"] }
 serde = { version = "1", features = ["derive"] }
