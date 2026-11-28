@@ -28,13 +28,23 @@ ele usa de verdade. A partir daí, tudo é melhoria incremental.
    - snippets (embutidos e definidos pelo usuário, com placeholders navegáveis).
 4. **Query result**: grade com os resultados, navegável por teclado, com
    **copiar e exportar** em múltiplos formatos.
-5. **Interface com painéis ocultáveis**: cada painel (Files, Databases, Result)
-   abre e fecha com um atalho; um atalho deixa o editor em tela cheia.
+5. **Interface com painéis ocultáveis**: cada painel (Files, Databases, Result,
+   Output) abre e fecha com um atalho; um atalho deixa o editor em tela cheia.
 6. **Múltiplas abas de editor**, cada uma ligada a uma conexão diferente, rodando
    queries de forma independente.
+7. **Dois esquemas de teclado: padrão e vim**. No modo vim, o editor tem os modos
+   normal/insert/visual e os painéis navegam com `hjkl`, `gg`/`G` e `/` (§7.7).
+8. **Buscar e substituir** no editor, nos dois modos de teclado.
+9. **Painel Output**: histórico das últimas queries executadas, com conexão, tempo,
+   linhas retornadas ou afetadas (inseridas/atualizadas/apagadas) e erros (§7.13).
+10. **EXPLAIN**: plano de execução do statement sob o cursor, exibido como árvore
+    (§7.14).
+11. **Formatar SQL**, respeitando `.editorconfig` (§7.15).
+12. **Transações**: autocommit por padrão, com um modo manual opcional de
+    Commit/Rollback e um indicador de transação aberta (§7.16).
 
-Bancos suportados na v1: **PostgreSQL, MySQL, MariaDB, SQLite**.
-Conexões podem passar por **túnel SSH**.
+Bancos suportados na v1: **PostgreSQL, MySQL, MariaDB, SQLite**, nas versões
+mínimas de §5. Conexões podem passar por **túnel SSH**.
 
 ## 3. Não-objetivos (v1)
 
@@ -46,7 +56,11 @@ deva impedi-los:
 - Redis e outros bancos não-SQL;
 - download de drivers extras (ADBC/ODBC). A **interface** de driver deve ficar
   pronta para isso, mas o carregador dinâmico não entra na v1;
-- modo vim no editor;
+- telas e modais para ver os dados de uma tabela, ver o DDL, criar ou alterar
+  tabelas. O usuário faz tudo isso por query;
+- partes avançadas do vim: macros, registradores nomeados além do clipboard,
+  visual block e `:` com comandos além de `:w`, `:q`, `:e`, `:s`, `:noh` e
+  `:<linha>`;
 - Windows. Linux é o alvo; macOS deve funcionar sem esforço extra, mas não é
   testado na v1.
 
@@ -67,6 +81,17 @@ deva impedi-los:
 - Funciona por SSH num servidor remoto (o próprio app rodando remotamente), então
   copiar para o clipboard precisa funcionar sem acesso ao X11/Wayland local.
 - Distribuição como binário único (sem runtime externo).
+- **Versões mínimas suportadas** (escolha minha; o usuário delegou):
+  - **PostgreSQL 13+**. Cobre as versões ainda em uso real. O catálogo
+    (`pg_catalog`) é estável a partir daí.
+  - **MySQL 8.0+**. O 5.7 está sem suporte desde 2023, e o único cliente em 5.6
+    vai migrar para Postgres. Isso permite `information_schema` moderno,
+    `EXPLAIN FORMAT=TREE/JSON` e autenticação `caching_sha2_password`, mantendo
+    também `mysql_native_password`.
+  - **MariaDB 10.6+**, a LTS mais antiga ainda comum.
+  - **SQLite**: a biblioteca vem embutida no binário (3.45+), e qualquer arquivo
+    SQLite 3 abre.
+  - Ao conectar numa versão mais antiga, o app **avisa mas deixa tentar**.
 
 ## 6. Abordagens consideradas
 
@@ -93,6 +118,7 @@ O usuário escolheu a abordagem A.
   trabalha sobre tokens, não sobre AST).
 - **Texto do editor**: `ropey` como buffer.
 - **Config**: `serde` + `toml`; diretórios via `directories`.
+- **EditorConfig**: `ec4rs` (ou equivalente) para resolver `.editorconfig`.
 - **Segredos**: `keyring` (Secret Service no Linux), com fallback descrito em §7.6.
 - **Clipboard**: OSC 52 (funciona por SSH e no tmux) com fallback para `arboard`.
 
@@ -103,7 +129,11 @@ src/
   main.rs            # bootstrap, terminal setup/teardown, panic hook
   app/               # estado global, loop de eventos, ações, foco
   ui/                # layout, painéis, modais, tema
-  editor/            # buffer, cursor, seleção, undo/redo, highlighting
+  editor/            # buffer, cursor, seleção, undo/redo, highlighting, busca
+  keymap/            # esquema padrão e esquema vim (modos, operadores, motions)
+  output/            # histórico de execução (painel Output, persistência)
+  format/            # formatador SQL + leitura de .editorconfig
+  plan/              # PlanNode e parsers de EXPLAIN por banco
   completion/        # contexto do cursor, cache de schema, JOIN, snippets
   db/
     mod.rs           # trait Driver, tipos neutros (Value, Column, Schema…)
@@ -121,8 +151,11 @@ src/
 - A thread principal roda o loop de UI: lê eventos do terminal, despacha ações,
   desenha. Nunca faz E/S de rede.
 - Cada **sessão** (aba de editor ligada a uma conexão) tem uma task tokio que
-  recebe comandos (`Execute`, `Cancel`, `FetchMore`, `LoadMetadata`) por canal e
-  devolve eventos (`Rows`, `Done`, `Error`, `Metadata`) por outro canal.
+  recebe comandos (`Execute`, `Explain`, `Cancel`, `FetchMore`, `Commit`,
+  `Rollback`, `SetAutocommit`, `LoadMetadata`) por canal e devolve eventos
+  (`Rows`, `Done`, `Error`, `Plan`, `TxState`, `Metadata`) por outro canal.
+- Enquanto um resultado está paginado ("fetch more" pendente), a conexão da aba
+  fica presa a ele. Executar outra query na mesma aba descarta o cursor anterior.
 - O cancelamento usa o mecanismo nativo de cada banco (`pg_cancel_backend` /
   `KILL QUERY` / interrupt do SQLite) e não apenas descarta o future.
 - Várias abas podem compartilhar a mesma conexão salva, mas **cada aba tem sua
@@ -158,7 +191,13 @@ pub trait Driver: Send + Sync {
 #[async_trait]
 pub trait Session: Send {
     async fn execute(&mut self, sql: &str, sink: RowSink) -> Result<ExecSummary>;
+    async fn explain(&mut self, sql: &str, analyze: bool) -> Result<PlanNode>;
     fn cancel_handle(&self) -> CancelHandle;
+    fn server_version(&self) -> &ServerVersion;
+    async fn set_autocommit(&mut self, on: bool) -> Result<()>;
+    async fn commit(&mut self) -> Result<()>;
+    async fn rollback(&mut self) -> Result<()>;
+    fn in_transaction(&self) -> bool;
     async fn list_databases(&mut self) -> Result<Vec<String>>;
     async fn list_schemas(&mut self) -> Result<Vec<SchemaInfo>>;
     async fn list_tables(&mut self, schema: &str) -> Result<Vec<TableInfo>>;
@@ -195,12 +234,39 @@ texto e nunca fazem a query falhar.
 
 ### 7.7 Editor
 
-- Sem modos (não é vim): teclas padrão (setas, Shift+setas para selecionar,
-  Ctrl+C/X/V, Ctrl+Z/Y, Ctrl+A, Home/End, Ctrl+←/→ por palavra).
+Há dois esquemas de teclado, escolhidos em `config.toml` (`keymap = "standard"`
+ou `"vim"`) e alternáveis em tempo de execução pela paleta de comandos.
+
+**Esquema padrão** (sem modos): setas, Shift+setas para selecionar,
+Ctrl+C/X/V, Ctrl+Z/Y, Ctrl+A, Home/End, Ctrl+←/→ por palavra, `Ctrl+F` para
+buscar e `Ctrl+H` para substituir.
+
+**Esquema vim**: o editor tem modos normal, insert, visual e visual-line, com o
+modo atual na barra de status e cursor diferente por modo. O subconjunto da v1
+(escolha minha):
+- movimentos `h j k l w b e W B E 0 ^ $ gg G f F t T ; , %`, `{ }` e
+  `Ctrl+d/u`, com contadores (`3w`, `5j`);
+- operadores `d c y` com movimentos e text objects (`iw aw i" a" i' a' i( a(
+  ip ap`), mais `dd cc yy D C x p P J r ~ o O`;
+- `u` e `Ctrl+r` para desfazer e refazer, e `.` para repetir a última edição;
+- busca `/` `?` `n` `N` `*` `#` com destaque;
+- comandos `:w`, `:q`, `:wq`, `:e <arquivo>`, `:<linha>`, `:s` e `:%s`
+  (substituir) e `:noh`;
+- registrador padrão ligado ao clipboard do sistema (OSC 52).
+
+No esquema vim, os painéis também navegam ao estilo vim: `j/k` sobem e descem,
+`h/l` recolhem e expandem na árvore e andam entre colunas na grade, `gg/G` vão
+ao início e ao fim, e `/` filtra a árvore ou busca na grade. As setas funcionam
+sempre, nos dois esquemas. No modo normal, `Esc` não sai do app nem do painel.
+A implementação é uma camada própria sobre o buffer `ropey`, não uma dependência
+externa de emulação.
+
 - **Executar**: `Ctrl+Enter` roda o statement sob o cursor (delimitado por `;` e
   linhas em branco, como no DataGrip) ou a seleção, se houver. Muitos terminais não
   distinguem `Ctrl+Enter` de `Enter`, então o app ativa o protocolo de teclado
   estendido (kitty) quando disponível e sempre oferece `F5` como alternativa.
+  No esquema vim, o modo normal também executa com `<leader>r`
+  (leader = espaço por padrão).
 - Highlighting por tokens. Comentários `--`, `/* */`, strings, dollar-quoting do
   Postgres e backticks do MySQL tratados corretamente.
 - Autosave do buffer em rascunho a cada poucos segundos, para não perder trabalho
@@ -249,20 +315,25 @@ Copiar vai para o clipboard; exportar grava arquivo e pergunta o caminho.
 ### 7.11 Interface e layout
 
 ```
-┌ Files ──────┬ [pg:prod] orders.sql │ [mysql:legacy] fix.sql ─────────┐
+┌ Files ──────┬ [pg:prod] orders.sql │ [mysql:app] fix.sql ── NORMAL ── TX ┐
 │ ▸ reports/  │ SELECT o.id, c.name                                     │
 │   orders.sql│ FROM orders o                                           │
 ├ Databases ──┤ JOIN customers c ON c.id = o.customer_id                │
 │ ▾ pg:prod   │                                                         │
-│   ▾ public  ├ Result (142 linhas · 38ms) ────── [y]copiar [e]exportar ┤
+│   ▾ public  ├ Result │ Output ─ 142 linhas · 38ms ─ [y]copiar [e]exportar ┤
 │     orders  │ id   │ name        │ total                              │
-│ ▸ mysql:leg │ 1021 │ Ana Souza   │ 310.00                             │
+│ ▸ mysql:app │ 1021 │ Ana Souza   │ 310.00                             │
 └─────────────┴─────────────────────────────────────────────────────────┘
- F1 files  F2 db  F3 result  F11 tela cheia  F5 executar  ? ajuda
+ F1 files  F2 db  F3 result  F4 output  F11 tela cheia  F5 executar  ? ajuda
 ```
 
 - Coluna esquerda: Files em cima, Databases embaixo (cada um ocultável; se ambos
-  ocultos, a coluna some). Direita: abas de editor em cima, Result embaixo.
+  ocultos, a coluna some). Direita: abas de editor em cima e, embaixo, a área
+  inferior com as abas **Result** e **Output**.
+- `F3` e `F4` mostram a área inferior na aba correspondente. Se ela já está
+  visível naquela aba, a tecla esconde a área.
+- O cabeçalho do editor mostra o modo vim (quando ativo) e `TX` quando há
+  transação aberta.
 - Divisórias redimensionáveis por teclado (e mouse, se habilitado).
 - Foco entre painéis com `Alt+←/→/↑/↓` ou `Tab`/`Shift+Tab`. O painel em foco tem a
   borda destacada.
@@ -278,12 +349,81 @@ Copiar vai para o clipboard; exportar grava arquivo e pergunta o caminho.
 Uma conexão pode ter `production = true`. Nela a aba ganha um indicador vermelho,
 e os comandos destrutivos listados em §4 pedem confirmação antes de executar.
 
+### 7.13 Painel Output (histórico de execução)
+
+- Cada execução gera uma linha com: horário, conexão/database, início do statement,
+  duração, status (ok, erro, cancelada) e resultado:
+  - `SELECT`: linhas retornadas;
+  - `INSERT`, `UPDATE`, `DELETE`: "N inseridas", "N atualizadas" ou
+    "N apagadas", conforme o tipo do statement;
+  - DDL e outros: "ok".
+- Erros mostram a mensagem do banco, com linha e posição quando o banco informar.
+  Selecionar o erro leva o cursor do editor ao ponto do erro.
+- Mostra as execuções de **todas as abas**, com filtro pela aba ou conexão atual.
+- Ações numa linha: reabrir o statement no editor, copiar o SQL, ver o texto
+  completo num modal.
+- O histórico é persistido em `~/.local/share/databasetui/history.sqlite`
+  (permissão 0600), limitado às últimas 5.000 execuções (configurável), e
+  pesquisável com `/`.
+
+### 7.14 EXPLAIN
+
+- Um atalho (`Ctrl+E`; `<leader>e` no vim) roda o plano do statement sob o
+  cursor. Uma variante roda `EXPLAIN ANALYZE`, que executa a query de verdade e
+  pede confirmação se o statement modificar dados.
+- Cada banco usa a forma mais rica disponível, convertida para uma árvore
+  neutra `PlanNode`: Postgres `EXPLAIN (FORMAT JSON [, ANALYZE, BUFFERS])`,
+  MySQL 8 `EXPLAIN FORMAT=JSON` / `EXPLAIN ANALYZE`, MariaDB
+  `EXPLAIN FORMAT=JSON` / `ANALYZE FORMAT=JSON` e SQLite `EXPLAIN QUERY PLAN`.
+- O plano aparece numa aba de resultado do tipo "Plan": uma árvore recolhível com
+  operação, objeto, custo estimado, linhas estimadas/reais e tempo. O nó mais caro
+  fica destacado. Um atalho alterna para o texto bruto do banco.
+
+### 7.15 Formatação de SQL
+
+- Um atalho (`Ctrl+Alt+L`, como no DataGrip; `<leader>f` ou `=` em visual no
+  vim) formata o arquivo inteiro ou a seleção.
+- Estilo de indentação (`indent_style`, `indent_size`, `max_line_length`) vem do
+  `.editorconfig` mais próximo do arquivo (procurando a partir da pasta do arquivo
+  até a raiz do workspace). Sem `.editorconfig`, usa `config.toml`.
+- Opções próprias em `config.toml`: caixa das palavras-chave (UPPER, lower ou
+  manter) e linhas em branco entre statements.
+- Nunca altera o conteúdo de strings, comentários e identificadores entre aspas.
+  Se o formatador não conseguir lidar com o trecho, ele não muda nada e avisa.
+- O `.editorconfig` também vale para o editor: indentação com Tab, tamanho do
+  tab, newline no fim do arquivo e remoção de espaços sobrando ao salvar.
+
+### 7.16 Transações
+
+- **Autocommit é o padrão**, como hoje: quem escreve `BEGIN … COMMIT` à mão
+  continua trabalhando do mesmo jeito.
+- Cada aba pode alternar para **modo manual**. Nele, cada statement fica dentro
+  de uma transação até o usuário confirmar (`Commit`) ou desfazer (`Rollback`)
+  pela paleta ou por atalho.
+- O indicador `TX` aparece no cabeçalho da aba **sempre que houver transação
+  aberta**, inclusive quando o usuário abriu com `BEGIN`/`START TRANSACTION`
+  manual no modo autocommit. A detecção usa o estado informado pelo protocolo do
+  banco quando disponível; senão, acompanha os statements de controle de
+  transação executados.
+- Fechar uma aba ou o app com transação aberta pede confirmação: fazer commit,
+  rollback ou cancelar.
+- Conexões marcadas como `production` abrem em modo manual por padrão
+  (configurável por conexão).
+
 ## 8. Testes
 
-- Unitários: tokenizer/contexto do autocomplete, sugestões de JOIN, expansão de
-  snippets, delimitação do statement sob o cursor, todos os formatos de export.
-- Integração dos drivers contra Postgres, MySQL 8 e MariaDB reais via Docker
-  (`docker compose` no repositório) e SQLite em arquivo temporário.
+- Unitários:
+  - tokenizer e contexto do autocomplete, sugestões de JOIN e expansão de
+    snippets;
+  - delimitação do statement sob o cursor e todos os formatos de export;
+  - comandos e movimentos vim (tabela de "estado + teclas → estado esperado");
+  - formatador (idempotência e preservação de strings e comentários) e leitura
+    de `.editorconfig`;
+  - conversão dos planos de EXPLAIN de cada banco para `PlanNode`.
+- Integração dos drivers via Docker (`docker compose` no repositório), na versão
+  mínima e na mais recente de cada banco: Postgres 13 e 18, MySQL 8.0 e 8.4 LTS,
+  MariaDB 10.6 e 11.4 LTS. SQLite roda em arquivo temporário. Inclui transações,
+  cancelamento e EXPLAIN.
 - Túnel SSH testado contra um container `openssh-server` na mesma compose.
 - Snapshot tests de renderização de UI com o `TestBackend` do ratatui para layouts
   principais (painéis visíveis/ocultos, tela cheia, modais).
@@ -291,7 +431,14 @@ e os comandos destrutivos listados em §4 pedem confirmação antes de executar.
 ## 9. Decisões tomadas por mim (não discutidas explicitamente)
 
 - Nome do binário: `dbtui` (provisório).
-- Editor sem modos com atalhos padrão; vim fica para depois.
+- Subconjunto vim da v1 (§7.7) e navegação estilo vim também nos painéis.
+- Versões mínimas: PostgreSQL 13, MySQL 8.0, MariaDB 10.6 (o usuário delegou).
+- Output e Result como abas da mesma área inferior (`F3`/`F4`).
+- Histórico do Output persistido (5.000 execuções) e mostrando todas as abas.
+- Atalhos: `Ctrl+E` para EXPLAIN, `Ctrl+Alt+L` para formatar, `<leader>` =
+  espaço no vim.
+- Transações: autocommit por padrão, modo manual opcional, `TX` também para
+  `BEGIN` manual, e conexões de produção abrindo em modo manual.
 - Cada aba tem sua própria conexão física.
 - Paginação de 500 linhas com "fetch more".
 - Confirmação de comandos destrutivos em conexões marcadas como produção.
@@ -307,8 +454,11 @@ e os comandos destrutivos listados em §4 pedem confirmação antes de executar.
 ## 10. Deixado para quem for construir
 
 - Ordem dos marcos de implementação (sugestão: esqueleto de UI e painéis → SQLite
-  ponta a ponta → editor → resultado e export → Postgres/MySQL → SSH →
-  autocomplete → snippets → polimento).
-- Escolha exata de crates auxiliares não listadas aqui.
+  ponta a ponta → editor padrão → resultado, Output e export → modo vim →
+  Postgres/MySQL/MariaDB → transações → SSH → autocomplete → snippets →
+  EXPLAIN → formatação → polimento).
+- Escolha exata de crates auxiliares não listadas aqui, incluindo o formatador.
+  Se nenhuma crate atender §7.15, escreva um formatador próprio sobre o
+  tokenizer.
 - Paleta de cores e detalhes visuais do tema padrão, dentro do espírito do btop.
 - Estrutura interna de estado e de mensagens da UI.
