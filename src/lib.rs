@@ -5,6 +5,7 @@ pub mod config;
 pub mod db;
 pub mod editor;
 pub mod i18n;
+pub mod metadata;
 pub mod paths;
 pub mod sql;
 pub mod ui;

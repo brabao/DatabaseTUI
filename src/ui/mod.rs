@@ -1,5 +1,6 @@
 //! Terminal UI building blocks shared by the screens.
 
+pub mod db_tree;
 pub mod files_panel;
 pub mod theme;
 

@@ -53,6 +53,22 @@ pub enum Msg {
     FilesTitle,
     /// Hint shown when the workspace has no files.
     FilesEmpty,
+    /// Title of the Databases panel.
+    DbTreeTitle,
+    /// Hint shown when there are no saved connections.
+    DbTreeEmpty,
+    /// Suffix of a tree node whose metadata is being loaded.
+    DbTreeLoading,
+    /// Tree folder listing a table's columns.
+    FolderColumns,
+    /// Tree folder listing a table's keys.
+    FolderKeys,
+    /// Tree folder listing a table's indexes.
+    FolderIndexes,
+    /// Suffix marking a view in the tree.
+    ViewSuffix,
+    /// Marker of a unique index in the tree.
+    IndexUnique,
 }
 
 /// Returns the text for `msg` in the current locale.
@@ -64,6 +80,20 @@ pub fn tr(msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::FilesTitle) => "Arquivos",
         (Locale::En, Msg::FilesEmpty) => "No files. Press a to create one.",
         (Locale::PtBr, Msg::FilesEmpty) => "Sem arquivos. Tecle a para criar.",
+        (Locale::En, Msg::DbTreeTitle) => "Databases",
+        (Locale::PtBr, Msg::DbTreeTitle) => "Bancos",
+        (Locale::En, Msg::DbTreeEmpty) => "No connections. Press a to add one.",
+        (Locale::PtBr, Msg::DbTreeEmpty) => "Sem conexões. Tecle a para criar.",
+        (Locale::En, Msg::DbTreeLoading) => "loading…",
+        (Locale::PtBr, Msg::DbTreeLoading) => "carregando…",
+        (Locale::En, Msg::FolderColumns) => "columns",
+        (Locale::PtBr, Msg::FolderColumns) => "colunas",
+        (Locale::En, Msg::FolderKeys) => "keys",
+        (Locale::PtBr, Msg::FolderKeys) => "chaves",
+        (Locale::En, Msg::FolderIndexes) => "indexes",
+        (Locale::PtBr, Msg::FolderIndexes) => "índices",
+        (Locale::En | Locale::PtBr, Msg::ViewSuffix) => "(view)",
+        (Locale::En | Locale::PtBr, Msg::IndexUnique) => "unique",
     }
 }
 
