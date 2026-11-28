@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use crate::db::types::{SchemaInfo, TableDetail, TableInfo};
+use crate::db::types::{ForeignKey, SchemaInfo, TableDetail, TableInfo};
 use crate::db::worker::MetadataResponse;
 
 #[derive(Debug, Default)]
@@ -13,6 +13,7 @@ struct ConnMeta {
     schemas: Option<Vec<SchemaInfo>>,
     tables: HashMap<String, Vec<TableInfo>>,
     details: HashMap<(String, String), TableDetail>,
+    foreign_keys: HashMap<String, Vec<ForeignKey>>,
 }
 
 /// Metadata answers received so far, per connection.
@@ -23,8 +24,6 @@ pub struct MetadataCache {
 
 impl MetadataCache {
     /// Stores a metadata answer for `conn_id`, replacing older data it covers.
-    ///
-    /// Foreign keys are not cached yet; they are consumed by later milestones.
     pub fn apply(&mut self, conn_id: &str, resp: MetadataResponse) {
         let meta = self.conns.entry(conn_id.to_string()).or_default();
         match resp {
@@ -37,7 +36,9 @@ impl MetadataCache {
                 let key = (detail.table.schema.clone(), detail.table.name.clone());
                 meta.details.insert(key, detail);
             }
-            MetadataResponse::ForeignKeys { .. } => {}
+            MetadataResponse::ForeignKeys { schema, fks } => {
+                meta.foreign_keys.insert(schema, fks);
+            }
         }
     }
 
@@ -56,6 +57,15 @@ impl MetadataCache {
         self.conns
             .get(conn_id)?
             .tables
+            .get(schema)
+            .map(Vec::as_slice)
+    }
+
+    /// Cached foreign keys of a schema, if loaded.
+    pub fn foreign_keys(&self, conn_id: &str, schema: &str) -> Option<&[ForeignKey]> {
+        self.conns
+            .get(conn_id)?
+            .foreign_keys
             .get(schema)
             .map(Vec::as_slice)
     }
@@ -105,6 +115,15 @@ mod tests {
         assert_eq!(c.schemas("x").unwrap()[0].name, "main");
         assert_eq!(c.tables("x", "main").unwrap(), &[t]);
         assert!(c.tables("x", "other").is_none());
+        assert!(c.foreign_keys("x", "main").is_none());
+        c.apply(
+            "x",
+            MetadataResponse::ForeignKeys {
+                schema: "main".into(),
+                fks: Vec::new(),
+            },
+        );
+        assert_eq!(c.foreign_keys("x", "main").unwrap().len(), 0);
         c.clear("x");
         assert!(c.schemas("x").is_none());
     }

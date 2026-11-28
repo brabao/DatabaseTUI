@@ -221,7 +221,12 @@ pub enum SessionEvent {
         elapsed: Duration,
     },
     /// The answer to a [`SessionCommand::LoadMetadata`].
-    Metadata(Result<MetadataResponse, DbError>),
+    Metadata {
+        /// The request being answered.
+        request: MetadataRequest,
+        /// Its outcome.
+        result: Result<MetadataResponse, DbError>,
+    },
 }
 
 /// Sends commands to a session worker. Cheap to clone; the worker stops once
@@ -351,6 +356,7 @@ async fn serve(
 }
 
 async fn answer_metadata(session: &mut dyn Session, req: MetadataRequest, out: &Emitter) {
+    let request = req.clone();
     let res = match req {
         MetadataRequest::Databases => session
             .list_databases()
@@ -370,7 +376,10 @@ async fn answer_metadata(session: &mut dyn Session, req: MetadataRequest, out: &
             .await
             .map(|fks| MetadataResponse::ForeignKeys { schema, fks }),
     };
-    out.emit(SessionEvent::Metadata(res));
+    out.emit(SessionEvent::Metadata {
+        request,
+        result: res,
+    });
 }
 
 async fn run(

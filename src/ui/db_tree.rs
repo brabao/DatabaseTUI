@@ -128,6 +128,31 @@ struct TreeLine {
     conn: String,
 }
 
+/// Stable identity of a visible row, so the selection survives rows being
+/// inserted or removed above it. Leaves are identified by their parent node
+/// and label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RowId {
+    Node(NodeKey),
+    Leaf { parent: NodeKey, label: String },
+}
+
+fn row_id(lines: &[TreeLine], i: usize) -> RowId {
+    let row = &lines[i].row;
+    match &row.key {
+        Some(k) => RowId::Node(k.clone()),
+        None => RowId::Leaf {
+            // A leaf is always preceded by its folder node.
+            parent: lines[..i]
+                .iter()
+                .rev()
+                .find_map(|l| l.row.key.clone())
+                .unwrap_or_else(|| NodeKey::Conn(lines[i].conn.clone())),
+            label: row.label.clone(),
+        },
+    }
+}
+
 /// Expansion, loading and selection state of the Databases tree.
 #[derive(Debug, Default)]
 pub struct DbTree {
@@ -135,8 +160,10 @@ pub struct DbTree {
     expanded: HashSet<NodeKey>,
     loading: HashSet<NodeKey>,
     errors: HashMap<NodeKey, String>,
-    /// Index of the selected row.
-    pub selected: usize,
+    /// Identity of the selected row; the index below is only the fallback
+    /// used when that row disappears.
+    selected_id: Option<RowId>,
+    selected: usize,
 }
 
 impl DbTree {
@@ -154,6 +181,25 @@ impl DbTree {
         self.expanded.retain(|k| k.conn() != conn);
         self.loading.retain(|k| k.conn() != conn);
         self.errors.retain(|k, _| k.conn() != conn);
+    }
+
+    /// Index of the selected row among [`rows`](Self::rows), following the
+    /// selected node when rows are inserted or removed.
+    pub fn selected_index(&self, cache: &MetadataCache) -> usize {
+        self.resolve(&self.lines(cache))
+    }
+
+    fn resolve(&self, lines: &[TreeLine]) -> usize {
+        let last = lines.len().saturating_sub(1);
+        self.selected_id
+            .as_ref()
+            .and_then(|id| (0..lines.len()).find(|&i| &row_id(lines, i) == id))
+            .unwrap_or_else(|| self.selected.min(last))
+    }
+
+    fn commit(&mut self, lines: &[TreeLine], idx: usize) {
+        self.selected = idx;
+        self.selected_id = (idx < lines.len()).then(|| row_id(lines, idx));
     }
 
     /// Visible rows, top to bottom.
@@ -305,43 +351,37 @@ impl DbTree {
 
     /// Records the outcome of a metadata request for `conn`.
     ///
-    /// Success clears the matching node's loading flag (the data itself lives
-    /// in the [`MetadataCache`]). A failure carries no node, so it is attached
-    /// to every node of the connection that was loading, which are collapsed
-    /// again so that expanding retries.
-    pub fn on_metadata(&mut self, conn: &str, result: &Result<MetadataResponse, DbError>) {
+    /// Success clears the node's loading flag (the data itself lives in the
+    /// [`MetadataCache`]). A failure is attached to that node only, which is
+    /// collapsed again so that expanding retries.
+    pub fn on_metadata(
+        &mut self,
+        conn: &str,
+        request: &MetadataRequest,
+        result: &Result<MetadataResponse, DbError>,
+    ) {
+        let conn = conn.to_string();
+        let key = match request {
+            MetadataRequest::Schemas => NodeKey::Conn(conn),
+            MetadataRequest::Tables { schema } => NodeKey::Schema {
+                conn,
+                schema: schema.clone(),
+            },
+            MetadataRequest::Table { schema, table } => NodeKey::Table {
+                conn,
+                schema: schema.clone(),
+                table: table.clone(),
+            },
+            MetadataRequest::Databases | MetadataRequest::ForeignKeys { .. } => return,
+        };
+        self.loading.remove(&key);
         match result {
-            Ok(resp) => {
-                let key = match resp {
-                    MetadataResponse::Schemas(_) => Some(NodeKey::Conn(conn.to_string())),
-                    MetadataResponse::Tables { schema, .. } => Some(NodeKey::Schema {
-                        conn: conn.to_string(),
-                        schema: schema.clone(),
-                    }),
-                    MetadataResponse::Table(d) => Some(NodeKey::Table {
-                        conn: conn.to_string(),
-                        schema: d.table.schema.clone(),
-                        table: d.table.name.clone(),
-                    }),
-                    MetadataResponse::Databases(_) | MetadataResponse::ForeignKeys { .. } => None,
-                };
-                if let Some(k) = key {
-                    self.loading.remove(&k);
-                    self.errors.remove(&k);
-                }
+            Ok(_) => {
+                self.errors.remove(&key);
             }
             Err(e) => {
-                let failed: Vec<NodeKey> = self
-                    .loading
-                    .iter()
-                    .filter(|k| k.conn() == conn)
-                    .cloned()
-                    .collect();
-                for k in failed {
-                    self.loading.remove(&k);
-                    self.expanded.remove(&k);
-                    self.errors.insert(k, e.to_string());
-                }
+                self.expanded.remove(&key);
+                self.errors.insert(key, e.to_string());
             }
         }
     }
@@ -356,19 +396,18 @@ impl DbTree {
 
     /// Moves the selection by `delta`, clamped to the visible rows.
     pub fn move_selection(&mut self, delta: isize, cache: &MetadataCache) {
-        let max = self.lines(cache).len().saturating_sub(1) as isize;
-        self.selected = (self.selected as isize + delta).clamp(0, max) as usize;
+        let lines = self.lines(cache);
+        let max = lines.len().saturating_sub(1) as isize;
+        let idx = (self.resolve(&lines) as isize + delta).clamp(0, max) as usize;
+        self.commit(&lines, idx);
     }
 
-    fn select_parent(&mut self, lines: &[TreeLine]) {
-        let Some(depth) = lines.get(self.selected).map(|l| l.row.depth) else {
+    fn select_parent(&mut self, lines: &[TreeLine], idx: usize) {
+        let Some(depth) = lines.get(idx).map(|l| l.row.depth) else {
             return;
         };
-        if let Some(i) = lines[..self.selected]
-            .iter()
-            .rposition(|l| l.row.depth < depth)
-        {
-            self.selected = i;
+        if let Some(i) = lines[..idx].iter().rposition(|l| l.row.depth < depth) {
+            self.commit(lines, i);
         }
     }
 
@@ -379,8 +418,9 @@ impl DbTree {
         }
         let plain = (key.modifiers - KeyModifiers::SHIFT).is_empty();
         let lines = self.lines(cache);
-        self.selected = self.selected.min(lines.len().saturating_sub(1));
-        let sel = lines.get(self.selected);
+        let idx = self.resolve(&lines);
+        self.commit(&lines, idx);
+        let sel = lines.get(idx);
         let conn = sel.map(|l| l.conn.clone());
         let toggle = |this: &mut Self| match sel.and_then(|l| l.row.key.as_ref()) {
             Some(k) => match this.toggle(k, cache) {
@@ -403,7 +443,7 @@ impl DbTree {
                 if sel.is_some_and(|l| l.row.expanded) {
                     return toggle(self);
                 }
-                self.select_parent(&lines);
+                self.select_parent(&lines, idx);
             }
             KeyCode::Char('a') => return DbTreeAction::NewConnection,
             KeyCode::Char('e') => return conn.map_or(DbTreeAction::None, DbTreeAction::Edit),
@@ -454,7 +494,7 @@ impl Widget for DbTreePanel<'_> {
             Line::styled(tr(Msg::DbTreeEmpty), Style::default().fg(t.dim)).render(inner, buf);
             return;
         }
-        let selected = s.selected.min(rows.len() - 1);
+        let selected = s.selected_index(self.cache);
         let h = inner.height as usize;
         let offset = (selected + 1).saturating_sub(h);
         for (y, (i, r)) in rows.iter().enumerate().skip(offset).take(h).enumerate() {
@@ -568,7 +608,7 @@ mod tests {
     use crate::db::types::*;
     use crate::db::worker::{MetadataRequest, MetadataResponse};
     use crate::db::DbError;
-    use crate::i18n::{self, Locale};
+    use crate::i18n::{self, tr, Locale, Msg};
     use crate::metadata::MetadataCache;
 
     fn conn() -> ConnectionConfig {
@@ -652,7 +692,14 @@ mod tests {
 
     fn feed(tree: &mut DbTree, cache: &mut MetadataCache, resp: MetadataResponse) {
         cache.apply("c1", resp.clone());
-        tree.on_metadata("c1", &Ok(resp));
+        let req = match &resp {
+            MetadataResponse::Schemas(_) => MetadataRequest::Schemas,
+            MetadataResponse::Tables { schema, .. } => MetadataRequest::Tables {
+                schema: schema.clone(),
+            },
+            _ => unreachable!("test helper"),
+        };
+        tree.on_metadata("c1", &req, &Ok(resp));
     }
 
     fn labels(tree: &DbTree, cache: &MetadataCache) -> Vec<String> {
@@ -732,11 +779,11 @@ mod tests {
             l.contains(&"idx_orders_customer (customer_id)".to_string()),
             "{l:?}"
         );
-        assert!(l.contains(&"v (view)".to_string()), "{l:?}");
+        assert!(l.contains(&format!("v {}", tr(Msg::ViewSuffix))), "{l:?}");
         assert!(
-            l.contains(&"colunas".to_string())
-                && l.contains(&"chaves".to_string())
-                && l.contains(&"índices".to_string())
+            l.contains(&tr(Msg::FolderColumns).to_string())
+                && l.contains(&tr(Msg::FolderKeys).to_string())
+                && l.contains(&tr(Msg::FolderIndexes).to_string())
         );
     }
 
@@ -778,7 +825,11 @@ mod tests {
         let cache = MetadataCache::default();
         tree.set_connections(&[conn()]);
         tree.toggle(&ckey(), &cache);
-        tree.on_metadata("c1", &Err(DbError::Connect("no such file".into())));
+        tree.on_metadata(
+            "c1",
+            &MetadataRequest::Schemas,
+            &Err(DbError::Connect("no such file".into())),
+        );
         let rows = tree.rows(&cache);
         assert!(!rows[0].loading);
         assert!(rows[0].error.as_deref().unwrap().contains("no such file"));
@@ -865,7 +916,104 @@ mod tests {
             .map(|y| (0..30).map(|x| buf[(x, y)].symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("Bancos"), "{text}");
+        assert!(text.contains(tr(Msg::DbTreeTitle)), "{text}");
         assert!(text.contains("Local"), "{text}");
+    }
+
+    #[test]
+    fn error_is_attributed_to_the_failing_request_only() {
+        let mut tree = DbTree::default();
+        let mut cache = MetadataCache::default();
+        tree.set_connections(&[conn()]);
+        cache.apply(
+            "c1",
+            MetadataResponse::Schemas(vec![SchemaInfo {
+                name: "main".into(),
+            }]),
+        );
+        tree.toggle(&ckey(), &cache);
+        tree.toggle(&skey(), &cache); // Tables{main} loading
+        cache.apply(
+            "c1",
+            MetadataResponse::Tables {
+                schema: "main".into(),
+                tables: vec![info("orders", TableType::Table)],
+            },
+        );
+        // Table request goes out while the Tables answer is still in flight.
+        tree.loading.insert(tkey());
+        tree.expanded.insert(tkey());
+        tree.on_metadata(
+            "c1",
+            &MetadataRequest::Table {
+                schema: "main".into(),
+                table: "orders".into(),
+            },
+            &Err(DbError::Connect("boom".into())),
+        );
+        let rows = tree.rows(&cache);
+        let main = rows.iter().find(|r| r.key == Some(skey())).unwrap();
+        let orders = rows.iter().find(|r| r.key == Some(tkey())).unwrap();
+        assert!(main.expanded && main.loading && main.error.is_none());
+        assert!(!orders.expanded && !orders.loading && orders.error.is_some());
+        // The other load completes normally.
+        let resp = MetadataResponse::Tables {
+            schema: "main".into(),
+            tables: vec![],
+        };
+        tree.on_metadata(
+            "c1",
+            &MetadataRequest::Tables {
+                schema: "main".into(),
+            },
+            &Ok(resp),
+        );
+        let main = tree
+            .rows(&cache)
+            .into_iter()
+            .find(|r| r.key == Some(skey()))
+            .unwrap();
+        assert!(main.expanded && !main.loading && main.error.is_none());
+    }
+
+    #[test]
+    fn selection_follows_node_when_rows_are_inserted_above() {
+        let mut a = conn();
+        a.id = "a".into();
+        a.name = "A".into();
+        let mut b = conn();
+        b.id = "b".into();
+        b.name = "B".into();
+        let mut tree = DbTree::default();
+        let mut cache = MetadataCache::default();
+        tree.set_connections(&[a, b]);
+        let a_key = NodeKey::Conn("a".into());
+        let b_key = NodeKey::Conn("b".into());
+        assert!(tree.toggle(&a_key, &cache).is_some());
+        tree.move_selection(1, &cache);
+        assert_eq!(
+            tree.rows(&cache)[tree.selected_index(&cache)].key,
+            Some(b_key.clone())
+        );
+        // A's schemas arrive and insert a row above B.
+        let resp = MetadataResponse::Schemas(vec![SchemaInfo {
+            name: "main".into(),
+        }]);
+        cache.apply("a", resp.clone());
+        tree.on_metadata("a", &MetadataRequest::Schemas, &Ok(resp));
+        assert_eq!(tree.rows(&cache).len(), 3);
+        assert_eq!(
+            tree.rows(&cache)[tree.selected_index(&cache)].key,
+            Some(b_key)
+        );
+        // Removing the selected connection falls back to a valid index.
+        tree.set_connections(&[conn_with_id("a")]);
+        assert!(tree.selected_index(&cache) < tree.rows(&cache).len());
+    }
+
+    fn conn_with_id(id: &str) -> ConnectionConfig {
+        let mut c = conn();
+        c.id = id.into();
+        c
     }
 }

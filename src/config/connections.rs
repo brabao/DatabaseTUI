@@ -271,4 +271,17 @@ user = "me"
         let b = new_connection_id();
         assert_ne!(a, b);
     }
+
+    #[test]
+    fn unicode_path_with_spaces_round_trips() {
+        let mut c = sqlite_conn("u");
+        c.params = ConnectionParams::Sqlite {
+            path: "/tmp/dados é/ação x.db".into(),
+        };
+        let file = File {
+            connection: vec![c.clone()],
+        };
+        let again: File = toml::from_str(&toml::to_string(&file).unwrap()).unwrap();
+        assert_eq!(again.connection, vec![c]);
+    }
 }
