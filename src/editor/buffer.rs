@@ -718,4 +718,165 @@ mod tests {
         b.undo();
         assert_eq!(b.text(), "hello world");
     }
+
+    fn p(line: usize, col: usize) -> Pos {
+        Pos { line, col }
+    }
+
+    #[test]
+    fn edit_after_undo_makes_saved_state_unreachable() {
+        let mut b = Buffer::from_text("");
+        b.insert_str("a");
+        b.mark_saved();
+        b.undo();
+        assert!(b.is_dirty());
+        b.insert_str("b");
+        // Undo depth equals the saved depth again, but the saved text is gone.
+        assert!(b.is_dirty());
+        b.undo();
+        assert!(b.is_dirty());
+    }
+
+    #[test]
+    fn backspace_breaks_typing_group() {
+        let mut b = Buffer::from_text("");
+        b.insert_str("a");
+        b.insert_str("b");
+        b.backspace();
+        b.insert_str("c");
+        assert_eq!(b.text(), "ac");
+        b.undo();
+        assert_eq!(b.text(), "a");
+        b.undo();
+        assert_eq!(b.text(), "ab");
+        b.undo();
+        assert_eq!(b.text(), "");
+    }
+
+    #[test]
+    fn delete_forward_breaks_typing_group() {
+        let mut b = Buffer::from_text("");
+        b.insert_str("a");
+        b.insert_str("b");
+        b.move_cursor(Motion::Left, false);
+        b.delete_forward();
+        b.insert_str("c");
+        assert_eq!(b.text(), "ac");
+        b.undo();
+        assert_eq!(b.text(), "a");
+        b.undo();
+        assert_eq!(b.text(), "ab");
+        b.undo();
+        assert_eq!(b.text(), "");
+    }
+
+    #[test]
+    fn select_all_breaks_typing_group() {
+        let mut b = Buffer::from_text("");
+        b.insert_str("a");
+        b.select_all();
+        b.clear_selection();
+        b.insert_str("b");
+        b.undo();
+        assert_eq!(b.text(), "a");
+    }
+
+    #[test]
+    fn extend_selection_breaks_typing_group() {
+        let mut b = Buffer::from_text("");
+        b.insert_str("a");
+        b.extend_selection_to(p(0, 1));
+        b.clear_selection();
+        b.insert_str("b");
+        b.undo();
+        assert_eq!(b.text(), "a");
+    }
+
+    #[test]
+    fn set_cursor_breaks_typing_group() {
+        let mut b = Buffer::from_text("");
+        b.insert_str("a");
+        b.set_cursor(p(0, 1));
+        b.insert_str("b");
+        b.undo();
+        assert_eq!(b.text(), "a");
+    }
+
+    #[test]
+    fn new_edit_after_undo_clears_redo() {
+        let mut b = Buffer::from_text("");
+        b.insert_str("a");
+        assert!(b.undo());
+        b.insert_str("b");
+        assert!(!b.redo());
+        assert_eq!(b.text(), "b");
+    }
+
+    #[test]
+    fn word_left_stops() {
+        let mut b = at_end("select o.id, c.name");
+        let mut stops = vec![];
+        for _ in 0..9 {
+            b.move_cursor(Motion::WordLeft, false);
+            stops.push(b.cursor().col);
+        }
+        assert_eq!(stops, [15, 14, 13, 11, 9, 8, 7, 6, 0]);
+        b.move_cursor(Motion::WordLeft, false);
+        assert_eq!(b.cursor().col, 0);
+    }
+
+    #[test]
+    fn page_motions_keep_desired_col_and_clamp() {
+        let mut b = Buffer::from_text("abcdef\nab\nabcdef\nx\nabcdef");
+        b.set_cursor(p(0, 5));
+        b.move_cursor(Motion::PageDown(2), false);
+        assert_eq!(b.cursor(), p(2, 5));
+        b.move_cursor(Motion::PageDown(99), false);
+        assert_eq!(b.cursor(), p(4, 5));
+        b.move_cursor(Motion::PageUp(1), false);
+        assert_eq!(b.cursor(), p(3, 1));
+        b.move_cursor(Motion::PageUp(1), false);
+        assert_eq!(b.cursor(), p(2, 5));
+        b.move_cursor(Motion::PageUp(99), false);
+        assert_eq!(b.cursor(), p(0, 5));
+    }
+
+    #[test]
+    fn up_on_first_line_and_down_on_last_line() {
+        let mut b = Buffer::from_text("abcdef\nxyz");
+        b.set_cursor(p(0, 3));
+        b.move_cursor(Motion::Up, false);
+        assert_eq!(b.cursor(), p(0, 0));
+        b.set_cursor(p(1, 1));
+        b.move_cursor(Motion::Down, false);
+        assert_eq!(b.cursor(), p(1, 3));
+    }
+
+    #[test]
+    fn multibyte_insert_undo_restores_text_and_cursor() {
+        let mut b = Buffer::from_text("ab");
+        b.set_cursor(p(0, 1));
+        b.insert_str("ção🚀");
+        assert_eq!(b.text(), "ação🚀b");
+        assert_eq!(b.cursor(), p(0, 5));
+        b.undo();
+        assert_eq!(b.text(), "ab");
+        assert_eq!(b.cursor(), p(0, 1));
+        b.redo();
+        assert_eq!(b.cursor(), p(0, 5));
+    }
+
+    #[test]
+    fn set_tab_width_changes_tab_stops() {
+        let mut b = Buffer::from_text("a");
+        b.set_tab_width(2);
+        assert_eq!(b.tab_width(), 2);
+        b.move_cursor(Motion::LineEnd, false);
+        b.insert_tab();
+        assert_eq!(b.text(), "a ");
+        b.insert_tab();
+        assert_eq!(b.text(), "a   ");
+        b.set_tab_width(0);
+        assert_eq!(b.tab_width(), 1);
+    }
 }
