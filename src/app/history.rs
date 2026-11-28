@@ -94,7 +94,6 @@ mod tests {
     use super::*;
     use crate::db::types::StatementKind;
     use crate::output::RunStatus;
-    use std::time::Duration;
 
     fn entry(sql: &str) -> NewEntry {
         NewEntry {
@@ -111,6 +110,20 @@ mod tests {
         }
     }
 
+    /// Runs a writer over `path` to completion: sends `sqls`, closes the
+    /// channel and waits for the task, then returns every event it reported.
+    /// No timeouts: the task ends once its input is closed and drained.
+    fn run_writer(rt: &tokio::runtime::Runtime, path: PathBuf, sqls: &[&str]) -> Vec<AppEvent> {
+        let (etx, erx) = std::sync::mpsc::channel();
+        let (tx, task) = spawn(rt.handle(), path, etx);
+        for sql in sqls {
+            tx.send(entry(sql)).unwrap();
+        }
+        drop(tx);
+        rt.block_on(task).unwrap();
+        erx.try_iter().collect()
+    }
+
     #[test]
     fn unopenable_store_degrades_to_unsaved_entries() {
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -118,20 +131,16 @@ mod tests {
         // A directory where the file should be: opening fails.
         let path = dir.path().join("history.sqlite");
         std::fs::create_dir(&path).unwrap();
-        let (etx, erx) = std::sync::mpsc::channel();
-        let (tx, task) = spawn(rt.handle(), path, etx);
-        let first = erx.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert!(matches!(first, AppEvent::HistoryError(_)), "{first:?}");
-        tx.send(entry("select 1")).unwrap();
-        match erx.recv_timeout(Duration::from_secs(3)).unwrap() {
+        let events = run_writer(&rt, path, &["select 1"]);
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(matches!(events[0], AppEvent::HistoryError(_)), "{events:?}");
+        match &events[1] {
             AppEvent::History(h) => {
                 assert!(h.id < 0);
                 assert_eq!(h.sql, "select 1");
             }
             other => panic!("{other:?}"),
         }
-        drop(tx);
-        rt.block_on(task).unwrap();
     }
 
     #[test]
@@ -139,27 +148,27 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history.sqlite");
-        let (etx, erx) = std::sync::mpsc::channel();
-        let (tx, task) = spawn(rt.handle(), path.clone(), etx);
-        assert!(matches!(
-            erx.recv_timeout(Duration::from_secs(3)).unwrap(),
-            AppEvent::HistoryLoaded(v) if v.is_empty()
-        ));
-        for i in 0..5 {
-            tx.send(entry(&format!("select {i}"))).unwrap();
-        }
-        for i in 0..5 {
-            match erx.recv_timeout(Duration::from_secs(3)).unwrap() {
-                AppEvent::History(h) => assert_eq!(h.sql, format!("select {i}")),
+        let sqls: Vec<String> = (0..5).map(|i| format!("select {i}")).collect();
+        let refs: Vec<&str> = sqls.iter().map(String::as_str).collect();
+        let events = run_writer(&rt, path.clone(), &refs);
+        assert_eq!(events.len(), 6, "{events:?}");
+        assert!(
+            matches!(&events[0], AppEvent::HistoryLoaded(v) if v.is_empty()),
+            "{events:?}"
+        );
+        for (ev, want) in events[1..].iter().zip(&sqls) {
+            match ev {
+                AppEvent::History(h) => {
+                    assert_eq!(&h.sql, want);
+                    assert!(h.id > 0);
+                }
                 other => panic!("{other:?}"),
             }
         }
-        drop(tx);
-        rt.block_on(task).unwrap();
-        let (etx, erx) = std::sync::mpsc::channel();
-        let (_tx, _task) = spawn(rt.handle(), path, etx);
-        match erx.recv_timeout(Duration::from_secs(3)).unwrap() {
-            AppEvent::HistoryLoaded(v) => {
+
+        let events = run_writer(&rt, path, &[]);
+        match events.as_slice() {
+            [AppEvent::HistoryLoaded(v)] => {
                 assert_eq!(v.len(), 5);
                 assert_eq!(v[0].sql, "select 4");
             }

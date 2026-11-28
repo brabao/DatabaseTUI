@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use databasetui::config::connections::{ConnectionConfig, ConnectionParams};
 use databasetui::db::types::*;
-use databasetui::db::{driver_for, DbError, Session};
+use databasetui::db::{driver_for, CancelHandle, DbError, Session};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, Connection};
 use tempfile::TempDir;
@@ -208,21 +208,33 @@ async fn null_and_unicode_roundtrip() {
     assert_eq!(rows(&m), vec![vec![Value::Null]]);
 }
 
+/// A query that takes minutes unless interrupted (bounded, so a lost
+/// interrupt cannot hang the suite forever).
+const LONG_QUERY: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c \
+     WHERE x < 1000000000) SELECT count(*) FROM c";
+
+/// Interrupts every 50 ms until `task` finishes, then returns its output.
+/// (An interrupt sent before SQLite starts the statement is lost, so a single
+/// one could leave the query running.)
+async fn cancel_until_done<T>(handle: &CancelHandle, task: tokio::task::JoinHandle<T>) -> T {
+    tokio::pin!(task);
+    loop {
+        handle.cancel();
+        tokio::select! {
+            res = &mut task => return res.unwrap(),
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    }
+}
+
 #[tokio::test]
 async fn cancel_interrupts_long_query() {
     let (_d, mut s) = fixture().await;
     let handle = s.cancel_handle();
     let start = Instant::now();
-    let task = tokio::spawn(async move {
-        run(
-            &mut s,
-            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT count(*) FROM c",
-        )
-        .await
-    });
+    let task = tokio::spawn(async move { run(&mut s, LONG_QUERY).await });
     tokio::time::sleep(Duration::from_millis(200)).await;
-    handle.cancel();
-    let res = task.await.unwrap();
+    let res = cancel_until_done(&handle, task).await;
     assert!(matches!(res, Err(DbError::Cancelled)), "{res:?}");
     assert!(start.elapsed() < Duration::from_secs(2));
 }
@@ -267,9 +279,6 @@ async fn value_mapping_covers_storage_classes() {
     );
 }
 
-const LONG_QUERY: &str =
-    "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT count(*) FROM c";
-
 #[tokio::test]
 async fn session_reusable_after_cancel() {
     let (_d, mut s) = fixture().await;
@@ -279,8 +288,7 @@ async fn session_reusable_after_cancel() {
         (s, r)
     });
     tokio::time::sleep(Duration::from_millis(200)).await;
-    handle.cancel();
-    let (mut s, res) = task.await.unwrap();
+    let (mut s, res) = cancel_until_done(&handle, task).await;
     assert!(matches!(res, Err(DbError::Cancelled)), "{res:?}");
     let (m, _) = run(&mut s, "SELECT 1").await.unwrap();
     assert_eq!(rows(&m), vec![vec![Value::Int(1)]]);

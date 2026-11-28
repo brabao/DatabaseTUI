@@ -16,8 +16,10 @@ use tokio::runtime::Runtime;
 const ID: SessionId = 7;
 const TIMEOUT: Duration = Duration::from_secs(2);
 const QUIET: Duration = Duration::from_millis(300);
-const LONG_QUERY: &str =
-    "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT count(*) FROM c";
+/// Runs for minutes unless interrupted; bounded so a lost interrupt cannot
+/// hang the suite forever.
+const LONG_QUERY: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c \
+     WHERE x < 1000000000) SELECT count(*) FROM c";
 
 type Events = Receiver<(SessionId, SessionEvent)>;
 
