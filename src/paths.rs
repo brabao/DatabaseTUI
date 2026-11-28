@@ -54,9 +54,75 @@ impl AppPaths {
     }
 }
 
+/// Resolves a path typed by the user (e.g. a SQLite file in the connection
+/// form): a leading `~` means the home directory, and a relative path is made
+/// absolute against the current directory, so the saved path does not depend
+/// on where the application is started next time.
+pub fn resolve_user_path(input: &str) -> PathBuf {
+    let base = directories::BaseDirs::new();
+    let cwd = std::env::current_dir().ok();
+    resolve_user_path_with(
+        input,
+        base.as_ref().map(directories::BaseDirs::home_dir),
+        cwd.as_deref(),
+    )
+}
+
+fn resolve_user_path_with(input: &str, home: Option<&Path>, cwd: Option<&Path>) -> PathBuf {
+    let expanded = match (input.strip_prefix('~'), home) {
+        (Some(""), Some(home)) => home.to_path_buf(),
+        (Some(rest), Some(home)) if rest.starts_with(std::path::is_separator) => {
+            home.join(rest.trim_start_matches(std::path::is_separator))
+        }
+        _ => PathBuf::from(input),
+    };
+    match cwd {
+        Some(cwd) if expanded.is_relative() => cwd.join(expanded),
+        _ => expanded,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_path_expands_tilde() {
+        let home = Path::new("/home/u");
+        let cwd = Path::new("/work");
+        let r = |s: &str| resolve_user_path_with(s, Some(home), Some(cwd));
+        assert_eq!(r("~"), PathBuf::from("/home/u"));
+        assert_eq!(r("~/db/x.sqlite"), PathBuf::from("/home/u/db/x.sqlite"));
+        // Only a leading `~` (alone or before a separator) means home.
+        assert_eq!(r("~bob/x.db"), PathBuf::from("/work/~bob/x.db"));
+        assert_eq!(r("/a/~/b.db"), PathBuf::from("/a/~/b.db"));
+        // Without a known home the text stays as typed (made absolute).
+        assert_eq!(
+            resolve_user_path_with("~/x.db", None, Some(cwd)),
+            PathBuf::from("/work/~/x.db")
+        );
+    }
+
+    #[test]
+    fn user_path_makes_relative_paths_absolute() {
+        let cwd = Path::new("/work");
+        let r = |s: &str| resolve_user_path_with(s, None, Some(cwd));
+        assert_eq!(r("x.db"), PathBuf::from("/work/x.db"));
+        assert_eq!(r("./data/x.db"), PathBuf::from("/work/./data/x.db"));
+        assert_eq!(r("/abs/x.db"), PathBuf::from("/abs/x.db"));
+        // Without a current directory a relative path is kept.
+        assert_eq!(
+            resolve_user_path_with("x.db", None, None),
+            PathBuf::from("x.db")
+        );
+    }
+
+    #[test]
+    fn user_path_uses_the_real_current_dir() {
+        let p = resolve_user_path("x.db");
+        assert!(p.is_absolute(), "{}", p.display());
+        assert_eq!(p, std::env::current_dir().unwrap().join("x.db"));
+    }
 
     #[test]
     fn under_creates_layout() {

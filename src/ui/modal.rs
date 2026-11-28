@@ -151,7 +151,7 @@ impl ConnectionFormState {
             kind: DriverKind::Sqlite,
             production: self.production,
             params: ConnectionParams::Sqlite {
-                path: PathBuf::from(path),
+                path: crate::paths::resolve_user_path(path),
             },
         })
     }
@@ -642,6 +642,26 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn form_resolves_home_and_relative_paths() {
+        let mut f = ConnectionFormState {
+            name: "d".into(),
+            path: " ~/x.db ".into(),
+            ..Default::default()
+        };
+        let path = |f: &ConnectionFormState| match f.validate(|| "id".into()).unwrap().params {
+            ConnectionParams::Sqlite { path } => path,
+            other => panic!("{other:?}"),
+        };
+        let home = directories::BaseDirs::new()
+            .unwrap()
+            .home_dir()
+            .to_path_buf();
+        assert_eq!(path(&f), home.join("x.db"));
+        f.path = "rel/x.db".into();
+        assert_eq!(path(&f), std::env::current_dir().unwrap().join("rel/x.db"));
     }
 
     #[test]
