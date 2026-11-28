@@ -1,0 +1,721 @@
+//! Rope-backed text buffer with selection, motions and undo/redo.
+//!
+//! Every text mutation goes through the private [`Buffer::edit`] primitive,
+//! which records an [`Edit`] on the undo stack. Columns are counted in
+//! Unicode scalar values (chars), never bytes or display cells. The buffer
+//! only ever contains `\n` line endings: inserted text is normalized.
+
+use std::borrow::Cow;
+
+use ropey::Rope;
+
+/// A position in the buffer: zero-based line and char column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Pos {
+    /// Zero-based line index.
+    pub line: usize,
+    /// Zero-based column, counted in chars.
+    pub col: usize,
+}
+
+/// A cursor motion understood by [`Buffer::move_cursor`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Motion {
+    /// One char left (wraps to the previous line).
+    Left,
+    /// One char right (wraps to the next line).
+    Right,
+    /// One line up, keeping the desired column.
+    Up,
+    /// One line down, keeping the desired column.
+    Down,
+    /// To the previous word boundary.
+    WordLeft,
+    /// To the next word boundary.
+    WordRight,
+    /// Smart home: first non-blank char, or column 0 if already there.
+    LineStart,
+    /// End of the line.
+    LineEnd,
+    /// Up by the given number of lines.
+    PageUp(usize),
+    /// Down by the given number of lines.
+    PageDown(usize),
+    /// Start of the document.
+    DocStart,
+    /// End of the document.
+    DocEnd,
+}
+
+/// One undoable text replacement: `removed` was replaced by `inserted` at
+/// char index `at`.
+#[derive(Debug, Clone)]
+struct Edit {
+    at: usize,
+    removed: String,
+    inserted: String,
+    cursor_before: Pos,
+    cursor_after: Pos,
+}
+
+/// An editable text buffer.
+#[derive(Debug, Clone)]
+pub struct Buffer {
+    rope: Rope,
+    cursor: Pos,
+    anchor: Option<Pos>,
+    desired_col: Option<usize>,
+    undo: Vec<Edit>,
+    redo: Vec<Edit>,
+    /// Undo-stack depth at the last save; `None` if that state is unreachable.
+    saved: Option<usize>,
+    /// True while the last edit was a lone char insert that the next one may extend.
+    typing_open: bool,
+    version: u64,
+    tab_width: usize,
+}
+
+impl Default for Buffer {
+    fn default() -> Self {
+        Self::from_text("")
+    }
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn normalize(s: &str) -> Cow<'_, str> {
+    if s.contains('\r') {
+        Cow::Owned(s.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
+impl Buffer {
+    /// Creates a buffer holding `text` (cursor at the start, clean state).
+    pub fn from_text(text: &str) -> Self {
+        Self {
+            rope: Rope::from_str(&normalize(text)),
+            cursor: Pos::default(),
+            anchor: None,
+            desired_col: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            saved: Some(0),
+            typing_open: false,
+            version: 0,
+            tab_width: 4,
+        }
+    }
+
+    /// The whole text.
+    pub fn text(&self) -> String {
+        self.rope.to_string()
+    }
+
+    /// Number of lines (an empty buffer has one empty line).
+    pub fn line_count(&self) -> usize {
+        self.rope.len_lines()
+    }
+
+    /// Line `i` without its trailing `\n`; empty if out of range.
+    pub fn line(&self, i: usize) -> Cow<'_, str> {
+        match self.rope.get_line(i) {
+            Some(l) => {
+                let len = self.line_len(i);
+                Cow::from(l.slice(..len))
+            }
+            None => Cow::Borrowed(""),
+        }
+    }
+
+    fn line_len(&self, i: usize) -> usize {
+        match self.rope.get_line(i) {
+            Some(l) => {
+                let n = l.len_chars();
+                if n > 0 && l.char(n - 1) == '\n' {
+                    n - 1
+                } else {
+                    n
+                }
+            }
+            None => 0,
+        }
+    }
+
+    /// Current cursor position.
+    pub fn cursor(&self) -> Pos {
+        self.cursor
+    }
+
+    /// Clamps `p` into the text.
+    fn clamp(&self, p: Pos) -> Pos {
+        let line = p.line.min(self.line_count() - 1);
+        Pos {
+            line,
+            col: p.col.min(self.line_len(line)),
+        }
+    }
+
+    fn char_idx(&self, p: Pos) -> usize {
+        let p = self.clamp(p);
+        self.rope.line_to_char(p.line) + p.col
+    }
+
+    fn pos_of_char(&self, idx: usize) -> Pos {
+        let idx = idx.min(self.rope.len_chars());
+        let line = self.rope.char_to_line(idx);
+        Pos {
+            line,
+            col: idx - self.rope.line_to_char(line),
+        }
+    }
+
+    /// Moves the cursor to `p` (clamped to the text) and clears the selection.
+    pub fn set_cursor(&mut self, p: Pos) {
+        self.cursor = self.clamp(p);
+        self.anchor = None;
+        self.desired_col = None;
+        self.typing_open = false;
+    }
+
+    /// Moves the cursor to `p` (clamped), extending the selection (mouse drag).
+    pub fn extend_selection_to(&mut self, p: Pos) {
+        if self.anchor.is_none() {
+            self.anchor = Some(self.cursor);
+        }
+        self.cursor = self.clamp(p);
+        self.desired_col = None;
+        self.typing_open = false;
+    }
+
+    /// The selection as an ordered `(start, end)` pair, if non-empty.
+    pub fn selection(&self) -> Option<(Pos, Pos)> {
+        let a = self.anchor?;
+        if a == self.cursor {
+            None
+        } else {
+            Some((a.min(self.cursor), a.max(self.cursor)))
+        }
+    }
+
+    /// Drops the selection, keeping the cursor.
+    pub fn clear_selection(&mut self) {
+        self.anchor = None;
+    }
+
+    /// Selects the whole text, leaving the cursor at the end.
+    pub fn select_all(&mut self) {
+        self.anchor = Some(Pos::default());
+        self.cursor = self.pos_of_char(self.rope.len_chars());
+        self.desired_col = None;
+        self.typing_open = false;
+    }
+
+    /// The selected text, if any.
+    pub fn selected_text(&self) -> Option<String> {
+        let (s, e) = self.selection()?;
+        Some(
+            self.rope
+                .slice(self.char_idx(s)..self.char_idx(e))
+                .to_string(),
+        )
+    }
+
+    /// Byte offset of `p` (clamped) in the text.
+    pub fn byte_offset(&self, p: Pos) -> usize {
+        self.rope.char_to_byte(self.char_idx(p))
+    }
+
+    /// Position of the char containing byte offset `b` (clamped to the text).
+    pub fn pos_at_byte(&self, b: usize) -> Pos {
+        let b = b.min(self.rope.len_bytes());
+        self.pos_of_char(self.rope.byte_to_char(b))
+    }
+
+    /// Tab width used by [`Buffer::insert_tab`] (default 4).
+    pub fn tab_width(&self) -> usize {
+        self.tab_width
+    }
+
+    /// Sets the tab width (minimum 1).
+    pub fn set_tab_width(&mut self, w: usize) {
+        self.tab_width = w.max(1);
+    }
+
+    // ---- edit primitive ----
+
+    /// Replaces `remove_len` chars at `at` with `insert`, placing the cursor at
+    /// char index `cursor_idx` of the *new* text. All mutations go through here.
+    fn edit(
+        &mut self,
+        at: usize,
+        remove_len: usize,
+        insert: &str,
+        cursor_idx: usize,
+        coalesce: bool,
+    ) {
+        let removed = self.rope.slice(at..at + remove_len).to_string();
+        let cursor_before = self.cursor;
+        if remove_len > 0 {
+            self.rope.remove(at..at + remove_len);
+        }
+        if !insert.is_empty() {
+            self.rope.insert(at, insert);
+        }
+        self.version += 1;
+        let cursor_after = self.pos_of_char(cursor_idx);
+        self.cursor = cursor_after;
+        self.anchor = None;
+        self.desired_col = None;
+
+        let merge = coalesce
+            && self.typing_open
+            && self
+                .undo
+                .last()
+                .is_some_and(|l| l.removed.is_empty() && l.at + l.inserted.chars().count() == at);
+        if merge {
+            if let Some(last) = self.undo.last_mut() {
+                last.inserted.push_str(insert);
+                last.cursor_after = cursor_after;
+            }
+        } else {
+            self.redo.clear();
+            if self.saved.is_some_and(|s| s > self.undo.len()) {
+                self.saved = None;
+            }
+            self.undo.push(Edit {
+                at,
+                removed,
+                inserted: insert.to_owned(),
+                cursor_before,
+                cursor_after,
+            });
+        }
+        self.typing_open = coalesce;
+    }
+
+    /// Replaces the range `start..end` (clamped, order-insensitive) with
+    /// `text` as a single undo step; the cursor lands after the new text.
+    pub fn replace_range(&mut self, start: Pos, end: Pos, text: &str) {
+        let (a, b) = (self.char_idx(start), self.char_idx(end));
+        let (a, b) = (a.min(b), a.max(b));
+        let text = normalize(text);
+        if a == b && text.is_empty() {
+            return;
+        }
+        self.edit(a, b - a, &text, a + text.chars().count(), false);
+    }
+
+    /// Char range to replace for a typing-style edit: the selection, or an
+    /// empty range at the cursor.
+    fn target_range(&self) -> (usize, usize) {
+        match self.selection() {
+            Some((s, e)) => (self.char_idx(s), self.char_idx(e)),
+            None => {
+                let i = self.char_idx(self.cursor);
+                (i, i)
+            }
+        }
+    }
+
+    /// Inserts `s` at the cursor, replacing the selection if any.
+    ///
+    /// Consecutive single-char inserts without selection form one undo step.
+    pub fn insert_str(&mut self, s: &str) {
+        let s = normalize(s);
+        let (a, b) = self.target_range();
+        if a == b && s.is_empty() {
+            return;
+        }
+        let n = s.chars().count();
+        let coalesce = a == b && n == 1 && s != "\n";
+        self.edit(a, b - a, &s, a + n, coalesce);
+    }
+
+    /// Inserts a newline, copying the current line's indentation.
+    pub fn newline(&mut self) {
+        let (a, b) = self.target_range();
+        let start = self.pos_of_char(a);
+        let indent: String = self
+            .line(start.line)
+            .chars()
+            .take(start.col)
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        let text = format!("\n{indent}");
+        let n = text.chars().count();
+        self.edit(a, b - a, &text, a + n, false);
+    }
+
+    /// Deletes the selection, or the char before the cursor.
+    pub fn backspace(&mut self) {
+        let (a, b) = self.target_range();
+        if a != b {
+            self.edit(a, b - a, "", a, false);
+        } else if a > 0 {
+            self.edit(a - 1, 1, "", a - 1, false);
+        }
+    }
+
+    /// Deletes the selection, or the char after the cursor.
+    pub fn delete_forward(&mut self) {
+        let (a, b) = self.target_range();
+        if a != b {
+            self.edit(a, b - a, "", a, false);
+        } else if a < self.rope.len_chars() {
+            self.edit(a, 1, "", a, false);
+        }
+    }
+
+    /// Inserts spaces up to the next multiple of the tab width.
+    pub fn insert_tab(&mut self) {
+        let (a, b) = self.target_range();
+        let col = self.pos_of_char(a).col;
+        let n = self.tab_width - col % self.tab_width;
+        self.edit(a, b - a, &" ".repeat(n), a + n, false);
+    }
+
+    /// Removes and returns the selected text.
+    pub fn cut(&mut self) -> Option<String> {
+        let text = self.selected_text()?;
+        let (a, b) = self.target_range();
+        self.edit(a, b - a, "", a, false);
+        Some(text)
+    }
+
+    // ---- motions ----
+
+    /// Moves the cursor; with `extend`, grows the selection from its anchor.
+    pub fn move_cursor(&mut self, m: Motion, extend: bool) {
+        self.typing_open = false;
+        if !extend {
+            if let (Some((s, e)), Motion::Left | Motion::Right) = (self.selection(), m) {
+                self.cursor = if m == Motion::Left { s } else { e };
+                self.anchor = None;
+                self.desired_col = None;
+                return;
+            }
+        } else if self.anchor.is_none() {
+            self.anchor = Some(self.cursor);
+        }
+        let (target, desired) = self.motion_target(m);
+        self.cursor = target;
+        self.desired_col = desired;
+        if !extend {
+            self.anchor = None;
+        }
+    }
+
+    /// Computes where `m` leads, plus the desired column to remember.
+    fn motion_target(&self, m: Motion) -> (Pos, Option<usize>) {
+        let idx = self.char_idx(self.cursor);
+        let len = self.rope.len_chars();
+        let Pos { line, col } = self.cursor;
+        let last = self.line_count() - 1;
+        let vertical = |to: usize| {
+            let want = self.desired_col.unwrap_or(col);
+            let p = Pos {
+                line: to,
+                col: want.min(self.line_len(to)),
+            };
+            (p, Some(want))
+        };
+        match m {
+            Motion::Left => (self.pos_of_char(idx.saturating_sub(1)), None),
+            Motion::Right => (self.pos_of_char((idx + 1).min(len)), None),
+            Motion::Up if line == 0 => (Pos::default(), None),
+            Motion::Up => vertical(line - 1),
+            Motion::Down if line == last => (
+                self.clamp(Pos {
+                    line,
+                    col: usize::MAX,
+                }),
+                None,
+            ),
+            Motion::Down => vertical(line + 1),
+            Motion::PageUp(n) => vertical(line.saturating_sub(n)),
+            Motion::PageDown(n) => vertical((line + n).min(last)),
+            Motion::WordLeft => {
+                let mut i = idx;
+                if i > 0 {
+                    let class = is_word(self.rope.char(i - 1));
+                    while i > 0 && is_word(self.rope.char(i - 1)) == class {
+                        i -= 1;
+                    }
+                }
+                (self.pos_of_char(i), None)
+            }
+            Motion::WordRight => {
+                let mut i = idx;
+                if i < len {
+                    let class = is_word(self.rope.char(i));
+                    while i < len && is_word(self.rope.char(i)) == class {
+                        i += 1;
+                    }
+                }
+                (self.pos_of_char(i), None)
+            }
+            Motion::LineStart => {
+                let first = self
+                    .line(line)
+                    .chars()
+                    .take_while(|c| c.is_whitespace())
+                    .count();
+                let col = if col == first { 0 } else { first };
+                (Pos { line, col }, None)
+            }
+            Motion::LineEnd => (
+                Pos {
+                    line,
+                    col: self.line_len(line),
+                },
+                None,
+            ),
+            Motion::DocStart => (Pos::default(), None),
+            Motion::DocEnd => (self.pos_of_char(len), None),
+        }
+    }
+
+    // ---- undo / redo / saved state ----
+
+    fn apply_swap(&mut self, e: &Edit, forward: bool) {
+        let (remove, insert) = if forward {
+            (&e.removed, &e.inserted)
+        } else {
+            (&e.inserted, &e.removed)
+        };
+        let n = remove.chars().count();
+        if n > 0 {
+            self.rope.remove(e.at..e.at + n);
+        }
+        if !insert.is_empty() {
+            self.rope.insert(e.at, insert);
+        }
+        self.version += 1;
+        self.cursor = self.clamp(if forward {
+            e.cursor_after
+        } else {
+            e.cursor_before
+        });
+        self.anchor = None;
+        self.desired_col = None;
+        self.typing_open = false;
+    }
+
+    /// Undoes the last step; returns `false` if there is nothing to undo.
+    pub fn undo(&mut self) -> bool {
+        let Some(e) = self.undo.pop() else {
+            return false;
+        };
+        self.apply_swap(&e, false);
+        self.redo.push(e);
+        true
+    }
+
+    /// Redoes the last undone step; returns `false` if there is nothing to redo.
+    pub fn redo(&mut self) -> bool {
+        let Some(e) = self.redo.pop() else {
+            return false;
+        };
+        self.apply_swap(&e, true);
+        self.undo.push(e);
+        true
+    }
+
+    /// True if the text differs from the last saved state.
+    pub fn is_dirty(&self) -> bool {
+        self.saved != Some(self.undo.len())
+    }
+
+    /// Records the current state as saved.
+    pub fn mark_saved(&mut self) {
+        self.saved = Some(self.undo.len());
+        self.typing_open = false;
+    }
+
+    /// Counter that increments on every text change (including undo/redo).
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at_end(text: &str) -> Buffer {
+        let mut b = Buffer::from_text(text);
+        b.move_cursor(Motion::DocEnd, false);
+        b
+    }
+
+    #[test]
+    fn insert_and_newline_keeps_indent() {
+        let mut b = at_end("  select");
+        b.newline();
+        assert_eq!(b.line(1), "  ");
+        assert_eq!(b.cursor(), Pos { line: 1, col: 2 });
+    }
+
+    #[test]
+    fn typing_groups_into_one_undo() {
+        let mut b = Buffer::from_text("");
+        for c in ["a", "b", "c"] {
+            b.insert_str(c);
+        }
+        assert!(b.undo());
+        assert_eq!(b.text(), "");
+        assert!(b.redo());
+        assert_eq!(b.text(), "abc");
+    }
+
+    #[test]
+    fn undo_to_saved_clears_dirty() {
+        let mut b = Buffer::from_text("x");
+        b.mark_saved();
+        assert!(!b.is_dirty());
+        b.insert_str("y");
+        assert!(b.is_dirty());
+        b.undo();
+        assert!(!b.is_dirty());
+        b.redo();
+        assert!(b.is_dirty());
+    }
+
+    #[test]
+    fn selection_replace() {
+        let mut b = Buffer::from_text("hello world");
+        b.set_cursor(Pos { line: 0, col: 6 });
+        for _ in 0..5 {
+            b.move_cursor(Motion::Right, true);
+        }
+        assert_eq!(b.selected_text().as_deref(), Some("world"));
+        b.insert_str("rust");
+        assert_eq!(b.text(), "hello rust");
+        assert!(b.selection().is_none());
+        // Replacement is a single undo step.
+        b.undo();
+        assert_eq!(b.text(), "hello world");
+    }
+
+    #[test]
+    fn smart_home() {
+        let mut b = Buffer::from_text("    x");
+        b.set_cursor(Pos { line: 0, col: 5 });
+        b.move_cursor(Motion::LineStart, false);
+        assert_eq!(b.cursor(), Pos { line: 0, col: 4 });
+        b.move_cursor(Motion::LineStart, false);
+        assert_eq!(b.cursor(), Pos { line: 0, col: 0 });
+    }
+
+    #[test]
+    fn vertical_motion_keeps_desired_col() {
+        let mut b = Buffer::from_text("abcdef\nab\nabcdef");
+        b.set_cursor(Pos { line: 0, col: 5 });
+        b.move_cursor(Motion::Down, false);
+        assert_eq!(b.cursor(), Pos { line: 1, col: 2 });
+        b.move_cursor(Motion::Down, false);
+        assert_eq!(b.cursor(), Pos { line: 2, col: 5 });
+    }
+
+    #[test]
+    fn word_motion() {
+        let mut b = Buffer::from_text("select o.id, c.name");
+        let mut stops = vec![];
+        for _ in 0..9 {
+            b.move_cursor(Motion::WordRight, false);
+            stops.push(b.cursor().col);
+        }
+        assert_eq!(stops, [6, 7, 8, 9, 11, 13, 14, 15, 19]);
+        b.move_cursor(Motion::WordLeft, false);
+        assert_eq!(b.cursor().col, 15);
+    }
+
+    #[test]
+    fn unicode_columns() {
+        let mut b = Buffer::from_text("ação 🚀");
+        for _ in 0..6 {
+            b.move_cursor(Motion::Right, false);
+        }
+        assert_eq!(b.cursor().col, 6);
+        b.backspace();
+        assert_eq!(b.text(), "ação ");
+    }
+
+    #[test]
+    fn byte_offset_roundtrip() {
+        let b = Buffer::from_text("ção\nab");
+        for (line, len) in [(0, 3), (1, 2)] {
+            for col in 0..=len {
+                let p = Pos { line, col };
+                assert_eq!(b.pos_at_byte(b.byte_offset(p)), p);
+            }
+        }
+        assert_eq!(b.byte_offset(Pos { line: 1, col: 0 }), 6);
+    }
+
+    #[test]
+    fn set_cursor_clamps() {
+        let mut b = Buffer::from_text("ab\nc");
+        b.set_cursor(Pos { line: 99, col: 99 });
+        assert_eq!(b.cursor(), Pos { line: 1, col: 1 });
+        b.set_cursor(Pos { line: 0, col: 99 });
+        assert_eq!(b.cursor(), Pos { line: 0, col: 2 });
+    }
+
+    #[test]
+    fn cursor_move_breaks_typing_group() {
+        let mut b = Buffer::from_text("");
+        b.insert_str("a");
+        b.move_cursor(Motion::Left, false);
+        b.move_cursor(Motion::Right, false);
+        b.insert_str("b");
+        b.undo();
+        assert_eq!(b.text(), "a");
+    }
+
+    #[test]
+    fn tab_newline_cut_and_delete() {
+        let mut b = Buffer::from_text("ab");
+        b.set_cursor(Pos { line: 0, col: 1 });
+        b.insert_tab();
+        assert_eq!(b.text(), "a   b");
+        b.select_all();
+        assert_eq!(b.cut().as_deref(), Some("a   b"));
+        assert_eq!(b.text(), "");
+        b.undo();
+        assert_eq!(b.text(), "a   b");
+        b.set_cursor(Pos { line: 0, col: 0 });
+        b.delete_forward();
+        assert_eq!(b.text(), "   b");
+        assert!(b.cut().is_none());
+    }
+
+    #[test]
+    fn version_bumps_on_every_text_change() {
+        let mut b = Buffer::from_text("a");
+        let v0 = b.version();
+        b.insert_str("b");
+        let v1 = b.version();
+        assert!(v1 > v0);
+        b.undo();
+        assert!(b.version() > v1);
+        b.move_cursor(Motion::Left, false);
+        let v2 = b.version();
+        b.move_cursor(Motion::Right, false);
+        assert_eq!(b.version(), v2);
+    }
+
+    #[test]
+    fn replace_range_is_one_step_and_normalizes_crlf() {
+        let mut b = Buffer::from_text("hello world");
+        b.replace_range(Pos { line: 0, col: 0 }, Pos { line: 0, col: 5 }, "a\r\nb");
+        assert_eq!(b.text(), "a\nb world");
+        b.undo();
+        assert_eq!(b.text(), "hello world");
+    }
+}
