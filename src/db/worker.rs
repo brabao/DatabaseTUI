@@ -38,11 +38,16 @@
 //! to start prevents it from starting at all. The interrupted statement reports
 //! what actually happened:
 //!
-//! - `Done` if it completed anyway and was not a query (a committed write, DDL,
-//!   ...). Rows of a `RETURNING` clause that were not delivered are dropped.
+//! - `Done` if the driver returned success before the abort took effect and
+//!   the statement was not a query (a write, DDL, ...).
 //! - `Failed` with the real error if one raced the cancel.
 //! - `Failed { error: Cancelled }` otherwise, including a query that finished
 //!   but whose remaining rows are dropped.
+//!
+//! Known limitation: a write that is aborted while its rows are being
+//! delivered (e.g. `INSERT ... RETURNING` on a pending page) is reported as
+//! `Failed { error: Cancelled }`, even though SQLite may already have
+//! committed it.
 //!
 //! A new `Execute` while a statement is running cancels the old run the same
 //! way (it gets its `Done`/`Failed`), then starts the new run. Only a pending
@@ -703,58 +708,67 @@ fn merge_abort(prev: Option<Abort>, next: Abort) -> Abort {
 
 #[cfg(test)]
 mod tests {
-    //! Deterministic tests with a fake session whose interrupts are lost until
-    //! the statement has really started (like `sqlite3_interrupt`).
+    //! Deterministic tests with a fake session that loses an interrupt sent
+    //! before its statement is running (like `sqlite3_interrupt`). The fake is
+    //! driven by events, never by timing: `execute` reports when it has been
+    //! entered, and every `cancel()` call wakes it.
 
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
     use std::sync::Arc;
 
     use async_trait::async_trait;
+    use tokio::sync::Notify;
 
     use super::*;
     use crate::db::types::RowSink;
 
-    /// How long the fake takes to "start" a statement.
-    const STARTUP: Duration = Duration::from_millis(100);
     const TIMEOUT: Duration = Duration::from_secs(2);
+    const QUIET: Duration = Duration::from_millis(300);
 
-    #[derive(Default)]
     struct Fake {
         running: Arc<AtomicBool>,
         interrupted: Arc<AtomicBool>,
+        /// Woken by every `cancel()` call, whether it interrupted or was lost.
+        cancel_called: Arc<Notify>,
+        /// Signalled when `execute` has been entered.
+        entered: mpsc::Sender<()>,
     }
 
     #[async_trait]
     impl Session for Fake {
         async fn execute(&mut self, sql: &str, _sink: RowSink) -> Result<ExecSummary, DbError> {
-            tokio::time::sleep(STARTUP).await;
+            let _ = self.entered.send(());
+            // Not running yet: the first interrupt is lost.
+            self.cancel_called.notified().await;
             match sql {
-                // Commits after STARTUP, ignoring interrupts.
+                // Commits once the (ignored) interrupt has arrived.
                 "dml" => Ok(ExecSummary {
                     kind: StatementKind::Insert,
                     rows_affected: Some(1),
                 }),
-                // Runs forever once started, until interrupted.
+                // Runs until a later interrupt reaches it.
                 _ => {
-                    self.interrupted.store(false, Ordering::SeqCst);
                     self.running.store(true, Ordering::SeqCst);
                     loop {
+                        self.cancel_called.notified().await;
                         if self.interrupted.swap(false, Ordering::SeqCst) {
                             self.running.store(false, Ordering::SeqCst);
                             return Err(DbError::Cancelled);
                         }
-                        tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                 }
             }
         }
         fn cancel_handle(&self) -> CancelHandle {
-            let (running, interrupted) = (self.running.clone(), self.interrupted.clone());
+            let running = self.running.clone();
+            let interrupted = self.interrupted.clone();
+            let called = self.cancel_called.clone();
             CancelHandle::new(move || {
                 if running.load(Ordering::SeqCst) {
                     interrupted.store(true, Ordering::SeqCst);
                 }
+                called.notify_one();
             })
         }
         fn server_version(&self) -> &ServerVersion {
@@ -782,70 +796,107 @@ mod tests {
 
     type Events = Receiver<(SessionId, SessionEvent)>;
 
-    fn spawn_fake(rt: &tokio::runtime::Runtime) -> (SessionHandle, Events) {
-        let (etx, erx) = mpsc::channel();
+    struct Harness {
+        _rt: tokio::runtime::Runtime,
+        handle: SessionHandle,
+        events: Events,
+        entered: Receiver<()>,
+    }
+
+    fn spawn_fake() -> Harness {
+        spawn_fake_with(Vec::new())
+    }
+
+    /// Spawns the worker with `queued` already in its command channel.
+    fn spawn_fake_with(queued: Vec<SessionCommand>) -> Harness {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (etx, events) = mpsc::channel();
         let (ctx, crx) = tmpsc::unbounded_channel();
+        for cmd in queued {
+            ctx.send(cmd).unwrap();
+        }
+        let (entered_tx, entered) = mpsc::channel();
         rt.spawn(async move {
-            let mut fake = Fake::default();
+            let mut fake = Fake {
+                running: Arc::default(),
+                interrupted: Arc::default(),
+                cancel_called: Arc::default(),
+                entered: entered_tx,
+            };
             serve(&mut fake, &Emitter { id: 1, tx: etx }, crx).await;
         });
-        (SessionHandle { id: 1, tx: ctx }, erx)
+        Harness {
+            _rt: rt,
+            handle: SessionHandle { id: 1, tx: ctx },
+            events,
+            entered,
+        }
     }
 
-    fn next(rx: &Events) -> SessionEvent {
-        rx.recv_timeout(TIMEOUT).expect("event").1
-    }
+    impl Harness {
+        fn next(&self) -> SessionEvent {
+            self.events.recv_timeout(TIMEOUT).expect("event").1
+        }
 
-    fn execute(h: &SessionHandle, sql: &str) {
-        h.send(SessionCommand::Execute {
-            run_id: 1,
-            statements: vec![sql.into(), "never".into()],
-        });
+        /// Runs `sql` (then a statement that must never start) and returns
+        /// once the fake is inside `execute`, past the worker's pre-start
+        /// check of queued commands.
+        fn execute_and_wait_entered(&self, sql: &str) {
+            self.handle.send(SessionCommand::Execute {
+                run_id: 1,
+                statements: vec![sql.into(), "never".into()],
+            });
+            assert!(matches!(
+                self.next(),
+                SessionEvent::Started { index: 0, .. }
+            ));
+            self.entered.recv_timeout(TIMEOUT).expect("execute entered");
+        }
+
+        fn assert_quiet(&self) {
+            assert!(matches!(
+                self.events.recv_timeout(QUIET),
+                Err(RecvTimeoutError::Timeout)
+            ));
+            assert!(self.entered.try_recv().is_err(), "next statement started");
+        }
     }
 
     #[test]
     fn cancel_before_engine_starts_is_retried() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let (h, rx) = spawn_fake(&rt);
-        execute(&h, "slow");
-        assert!(matches!(next(&rx), SessionEvent::Started { index: 0, .. }));
-        // The first interrupt lands before the fake is running and is lost.
-        h.send(SessionCommand::Cancel);
+        let h = spawn_fake();
+        h.execute_and_wait_entered("slow");
+        // The first interrupt is lost by construction; only a retry ends it.
+        h.handle.send(SessionCommand::Cancel);
         assert!(matches!(
-            next(&rx),
+            h.next(),
             SessionEvent::Failed {
                 index: 0,
                 error: DbError::Cancelled,
                 ..
             }
-        ),);
-        assert!(matches!(
-            rx.recv_timeout(Duration::from_millis(300)),
-            Err(RecvTimeoutError::Timeout)
         ));
+        h.assert_quiet();
     }
 
     #[test]
     fn close_before_engine_starts_stops_worker() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let (h, rx) = spawn_fake(&rt);
-        execute(&h, "slow");
-        assert!(matches!(next(&rx), SessionEvent::Started { .. }));
-        h.send(SessionCommand::Close);
+        let h = spawn_fake();
+        h.execute_and_wait_entered("slow");
+        h.handle.send(SessionCommand::Close);
         assert!(matches!(
-            rx.recv_timeout(TIMEOUT),
+            h.events.recv_timeout(TIMEOUT),
             Err(RecvTimeoutError::Disconnected)
         ));
     }
 
     #[test]
     fn cancelled_write_that_committed_is_done() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let (h, rx) = spawn_fake(&rt);
-        execute(&h, "dml");
-        assert!(matches!(next(&rx), SessionEvent::Started { .. }));
-        h.send(SessionCommand::Cancel);
-        match next(&rx) {
+        let h = spawn_fake();
+        h.execute_and_wait_entered("dml");
+        // The fake commits only after this cancel reached it.
+        h.handle.send(SessionCommand::Cancel);
+        match h.next() {
             SessionEvent::Done {
                 index: 0, summary, ..
             } => {
@@ -854,9 +905,29 @@ mod tests {
             other => panic!("{other:?}"),
         }
         // The run still ends: the next statement never starts.
+        h.assert_quiet();
+    }
+
+    #[test]
+    fn command_queued_before_start_skips_statement() {
+        // Both commands are queued before the worker task exists, so the
+        // pre-start check sees the Cancel and execute is never entered.
+        let h = spawn_fake_with(vec![
+            SessionCommand::Execute {
+                run_id: 1,
+                statements: vec!["slow".into()],
+            },
+            SessionCommand::Cancel,
+        ]);
+        assert!(matches!(h.next(), SessionEvent::Started { index: 0, .. }));
         assert!(matches!(
-            rx.recv_timeout(Duration::from_millis(300)),
-            Err(RecvTimeoutError::Timeout)
+            h.next(),
+            SessionEvent::Failed {
+                index: 0,
+                error: DbError::Cancelled,
+                ..
+            }
         ));
+        h.assert_quiet();
     }
 }
