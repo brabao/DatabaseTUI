@@ -58,13 +58,16 @@ fn main_kind(word: &str) -> Option<StatementKind> {
     }
 }
 
-/// Classifies a statement by its first keyword outside comments.
+/// Classifies a statement by its first keyword outside comments, lexing with
+/// the rules of `dialect` (so `#` is a comment only in MySQL and backslash
+/// escapes apply only in MySQL; with the wrong dialect a CTE can be
+/// misclassified, e.g. the Postgres `#>` operator would hide the main
+/// statement under MySQL rules).
 ///
 /// `WITH` queries are classified by the first top-level statement keyword after
 /// the CTE list, falling back to `Select` when it cannot be found.
-pub fn classify(sql: &str) -> StatementKind {
-    // Mysql rules are the most permissive about comments (`#`).
-    let mut sig = tokenize(sql, Dialect::Mysql)
+pub fn classify(sql: &str, dialect: Dialect) -> StatementKind {
+    let mut sig = tokenize(sql, dialect)
         .into_iter()
         .filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment));
     let Some(first) = sig.next() else {
@@ -324,33 +327,51 @@ mod tests {
                 for off in 0..=s.len() + 1 {
                     let _ = statement_at(s, off, d);
                 }
-                let _ = classify(s);
+                let _ = classify(s, d);
             }
         }
     }
 
     #[test]
     fn classify_cases() {
-        assert_eq!(classify("  -- c\nUPDATE t set a=1"), StatementKind::Update);
         assert_eq!(
-            classify("with x as (select 1) select * from x"),
+            classify("  -- c\nUPDATE t set a=1", Dialect::Generic),
+            StatementKind::Update
+        );
+        assert_eq!(
+            classify("with x as (select 1) select * from x", Dialect::Generic),
             StatementKind::Select
         );
-        assert_eq!(classify("drop table t"), StatementKind::Ddl);
-        assert_eq!(classify("begin"), StatementKind::Transaction);
+        assert_eq!(
+            classify("drop table t", Dialect::Generic),
+            StatementKind::Ddl
+        );
+        assert_eq!(
+            classify("begin", Dialect::Generic),
+            StatementKind::Transaction
+        );
     }
 
     #[test]
     fn classify_skips_comments_and_covers_keywords() {
         assert_eq!(
-            classify("  -- hi\n /* x */ select 1"),
+            classify("  -- hi\n /* x */ select 1", Dialect::Generic),
             StatementKind::Select
         );
-        assert_eq!(classify("UPDATE t SET a=1"), StatementKind::Update);
-        assert_eq!(classify("create table t(a)"), StatementKind::Ddl);
-        assert_eq!(classify("BEGIN"), StatementKind::Transaction);
-        assert_eq!(classify("foo"), StatementKind::Other);
-        assert_eq!(classify(""), StatementKind::Other);
+        assert_eq!(
+            classify("UPDATE t SET a=1", Dialect::Generic),
+            StatementKind::Update
+        );
+        assert_eq!(
+            classify("create table t(a)", Dialect::Generic),
+            StatementKind::Ddl
+        );
+        assert_eq!(
+            classify("BEGIN", Dialect::Generic),
+            StatementKind::Transaction
+        );
+        assert_eq!(classify("foo", Dialect::Generic), StatementKind::Other);
+        assert_eq!(classify("", Dialect::Generic), StatementKind::Other);
         for (s, k) in [
             ("show tables", StatementKind::Select),
             ("values (1)", StatementKind::Select),
@@ -368,7 +389,7 @@ mod tests {
             ("release s", StatementKind::Transaction),
             ("grant all", StatementKind::Other),
         ] {
-            assert_eq!(classify(s), k, "{s}");
+            assert_eq!(classify(s, Dialect::Generic), k, "{s}");
         }
     }
 
@@ -382,9 +403,33 @@ mod tests {
             ("with x as (select 'delete (') values (1)", StatementKind::Select),
             ("with x as (select 1", StatementKind::Select),
             ("with", StatementKind::Select),
+            // Known limitation: a data-modifying CTE under a SELECT is reported as
+            // Select, so Select is not proof that a statement is read-only.
             ("with x as (delete from t returning *) select * from x", StatementKind::Select),
         ] {
-            assert_eq!(classify(s), k, "{s}");
+            assert_eq!(classify(s, Dialect::Generic), k, "{s}");
         }
+    }
+
+    #[test]
+    fn classify_is_dialect_aware() {
+        let pg = Dialect::Postgres;
+        assert_eq!(
+            classify("with x as (select a #> '{b}' from t) delete from t", pg),
+            StatementKind::Delete
+        );
+        assert_eq!(
+            classify(r"with x as (select 'a\') delete from t", pg),
+            StatementKind::Delete
+        );
+        assert_eq!(
+            classify(r"with x as (select 'a\') delete from t", Dialect::Sqlite),
+            StatementKind::Delete
+        );
+        assert_eq!(classify("# x\nselect 1", pg), StatementKind::Other);
+        assert_eq!(
+            classify("# x\nselect 1", Dialect::Mysql),
+            StatementKind::Select
+        );
     }
 }

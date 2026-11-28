@@ -279,8 +279,9 @@ pub fn tokenize(src: &str, dialect: Dialect) -> Vec<Token> {
             (TokenKind::String, scan_quoted(b, i, mysql))
         } else if c == b'"' || (c == b'`' && backtick) {
             (TokenKind::QuotedIdentifier, scan_quoted(b, i, false))
-        } else if let Some(open) =
-            dollar_tag_len(b, i).filter(|_| c == b'$' && dialect == Dialect::Postgres)
+        } else if let Some(open) = (c == b'$' && dialect == Dialect::Postgres)
+            .then(|| dollar_tag_len(b, i))
+            .flatten()
         {
             let tag = &b[i..i + open];
             let end = find_sub(b, i + open, tag).map_or(b.len(), |p| p + open);

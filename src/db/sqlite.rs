@@ -177,7 +177,7 @@ async fn send(sink: &RowSink, msg: SinkMsg) -> Result<(), DbError> {
 #[async_trait]
 impl Session for SqliteSession {
     async fn execute(&mut self, sql: &str, sink: RowSink) -> Result<ExecSummary, DbError> {
-        let kind = crate::sql::classify(sql);
+        let kind = crate::sql::classify(sql, crate::sql::Dialect::Sqlite);
         let mut columns_sent = false;
         let mut batch: Vec<Vec<Value>> = Vec::with_capacity(BATCH_SIZE);
         let mut rows_affected: u64 = 0;
