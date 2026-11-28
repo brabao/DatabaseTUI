@@ -90,6 +90,7 @@ async fn select_streams_columns_then_rows() {
         ]
     );
     assert_eq!(sum.kind, StatementKind::Select);
+    assert_eq!(sum.rows_affected, None);
 }
 
 #[tokio::test]
@@ -232,4 +233,71 @@ async fn cancel_after_drop_is_noop() {
     let h = s.cancel_handle();
     drop(s);
     h.cancel();
+}
+
+#[tokio::test]
+async fn value_mapping_covers_storage_classes() {
+    let (_d, mut s) = fixture().await;
+    run(
+        &mut s,
+        "CREATE TABLE vals(i INTEGER, r REAL, t TEXT, b BLOB, n TEXT, d DATE, dt DATETIME, ts TIMESTAMP, dti DATETIME)",
+    )
+    .await
+    .unwrap();
+    run(
+        &mut s,
+        "INSERT INTO vals VALUES (42, 1.5, 'hi', x'dead', NULL, '2024-01-02', '2024-01-02 03:04:05', '2024-01-02T03:04:05Z', 1700000000)",
+    )
+    .await
+    .unwrap();
+    let (m, _) = run(&mut s, "SELECT * FROM vals").await.unwrap();
+    assert_eq!(
+        rows(&m),
+        vec![vec![
+            Value::Int(42),
+            Value::Float(1.5),
+            Value::Text("hi".into()),
+            Value::Bytes(vec![0xde, 0xad]),
+            Value::Null,
+            Value::Date("2024-01-02".into()),
+            Value::Timestamp("2024-01-02 03:04:05".into()),
+            Value::Timestamp("2024-01-02T03:04:05Z".into()),
+            Value::Int(1_700_000_000),
+        ]]
+    );
+}
+
+const LONG_QUERY: &str =
+    "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT count(*) FROM c";
+
+#[tokio::test]
+async fn session_reusable_after_cancel() {
+    let (_d, mut s) = fixture().await;
+    let handle = s.cancel_handle();
+    let task = tokio::spawn(async move {
+        let r = run(&mut s, LONG_QUERY).await;
+        (s, r)
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    handle.cancel();
+    let (mut s, res) = task.await.unwrap();
+    assert!(matches!(res, Err(DbError::Cancelled)), "{res:?}");
+    let (m, _) = run(&mut s, "SELECT 1").await.unwrap();
+    assert_eq!(rows(&m), vec![vec![Value::Int(1)]]);
+}
+
+#[tokio::test]
+async fn session_reusable_after_sink_closed() {
+    let (_d, mut s) = fixture().await;
+    let (tx, rx) = mpsc::channel(1);
+    drop(rx);
+    let res = s
+        .execute(
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<1000) SELECT x FROM c",
+            tx,
+        )
+        .await;
+    assert!(matches!(res, Err(DbError::Cancelled)), "{res:?}");
+    let (m, _) = run(&mut s, "SELECT 1").await.unwrap();
+    assert_eq!(rows(&m), vec![vec![Value::Int(1)]]);
 }

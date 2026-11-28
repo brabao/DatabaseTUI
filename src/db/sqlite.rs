@@ -151,35 +151,47 @@ fn columns_of(row: &SqliteRow) -> Vec<Column> {
         .collect()
 }
 
+/// Converts one cell to a [`Value`].
+///
+/// The mapping follows the runtime storage class (sqlx reports the stored
+/// value's class, falling back to the declared type only for NULL). A TEXT
+/// value in a column declared DATE/DATETIME/TIMESTAMP becomes
+/// `Date`/`Timestamp` with the original text. A cell that cannot be read is
+/// never shown as NULL or empty: it becomes `Value::Other("<undecodable: …>")`.
 fn value_at(row: &SqliteRow, idx: usize) -> Value {
-    let Ok(raw) = row.try_get_raw(idx) else {
-        return Value::Null;
+    fn undecodable(e: impl std::fmt::Display) -> Value {
+        Value::Other(format!("<undecodable: {e}>"))
+    }
+    let raw = match row.try_get_raw(idx) {
+        Ok(raw) => raw,
+        Err(e) => return undecodable(e),
     };
     if raw.is_null() {
         return Value::Null;
     }
-    let declared = row.columns()[idx].type_info().name().to_ascii_uppercase();
-    // Decode by the value's storage class, as SQLite typing is dynamic.
-    if let Ok(i) = row.try_get_unchecked::<i64, _>(idx) {
-        if raw.type_info().name() == "INTEGER" {
-            return Value::Int(i);
-        }
-    }
     match raw.type_info().name() {
+        "INTEGER" => row
+            .try_get_unchecked::<i64, _>(idx)
+            .map_or_else(undecodable, Value::Int),
         "REAL" => row
             .try_get_unchecked::<f64, _>(idx)
-            .map_or(Value::Null, Value::Float),
+            .map_or_else(undecodable, Value::Float),
         "BLOB" => row
             .try_get_unchecked::<Vec<u8>, _>(idx)
-            .map_or(Value::Null, Value::Bytes),
-        _ => {
-            let text = row.try_get_unchecked::<String, _>(idx).unwrap_or_default();
-            match declared.as_str() {
+            .map_or_else(undecodable, Value::Bytes),
+        _ => match row.try_get_unchecked::<String, _>(idx) {
+            Ok(text) => match row.columns()[idx]
+                .type_info()
+                .name()
+                .to_ascii_uppercase()
+                .as_str()
+            {
                 "DATE" => Value::Date(text),
                 "DATETIME" | "TIMESTAMP" => Value::Timestamp(text),
                 _ => Value::Text(text),
-            }
-        }
+            },
+            Err(e) => undecodable(e),
+        },
     }
 }
 
@@ -203,7 +215,7 @@ impl Session for SqliteSession {
             let mut stream = (&mut self.conn).fetch_many(sqlx::AssertSqlSafe(sql.to_owned()));
             while let Some(item) = stream.next().await {
                 match item.map_err(map_err)? {
-                    Either::Left(done) => rows_affected += done.rows_affected(),
+                    Either::Left(done) => rows_affected = done.rows_affected(),
                     Either::Right(row) => {
                         if !columns_sent {
                             send(&sink, SinkMsg::Columns(columns_of(&row))).await?;

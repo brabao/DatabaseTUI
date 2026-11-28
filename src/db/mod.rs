@@ -73,8 +73,10 @@ pub trait Driver: Send + Sync {
 /// One physical connection to a database.
 #[async_trait]
 pub trait Session: Send {
-    /// Runs `sql`, streaming columns then row batches (up to 100 rows each)
-    /// into `sink`. Awaiting `sink.send` provides backpressure.
+    /// Runs exactly ONE statement (the worker splits scripts); passing several
+    /// is unsupported and its results are unspecified. Streams columns then row batches (up to 100 rows each)
+    /// into `sink`. Awaiting `sink.send` provides backpressure. `rows_affected`
+    /// is `None` for queries and `Some` only for data-modifying statements.
     async fn execute(&mut self, sql: &str, sink: RowSink) -> Result<ExecSummary, DbError>;
     /// A handle that can cancel a statement running on this session.
     fn cancel_handle(&self) -> CancelHandle;
