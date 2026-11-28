@@ -3,15 +3,89 @@
 Um cliente de banco de dados rápido para o terminal, com fluxo de trabalho parecido com
 o DataGrip, escrito em Rust com [ratatui](https://ratatui.rs). O binário se chama `dbtui`.
 
-> **Status: em desenvolvimento inicial.** Ainda não há nada utilizável.
+> **Status: em desenvolvimento inicial — marco M1 (SQLite).** A fundação funciona
+> ponta a ponta, somente com SQLite.
 
-Recursos planejados: abas de editor SQL com teclado padrão ou vim, grade de resultados
-com paginação, árvore de bancos, histórico de execução e suporte a SQLite, PostgreSQL,
-MySQL e MariaDB.
+Disponível agora (M1): painéis Arquivos, Bancos (árvore de conexões), Saída (histórico
+de execução) e grade de Resultado paginada; abas de editor SQL; executar o statement
+sob o cursor ou a seleção; conexões salvas.
+
+Em breve: PostgreSQL, MySQL e MariaDB, teclado vim, túnel SSH, autocomplete e snippets.
+Veja o roteiro abaixo.
 
 Também disponível em: [English](../README.md).
 
+## Uso
+
+```sh
+cargo run --release
+# ou: cargo build --release && ./target/release/dbtui
+```
+
+Para experimentar com dados de exemplo, crie um banco SQLite de demonstração (50 clientes,
+1200 pedidos) e adicione-o no painel Bancos com `a`:
+
+```sh
+scripts/demo-db.sh /tmp/demo.sqlite   # usa o sqlite3, ou `cargo run --example demo_db` se não houver
+```
+
+Depois pressione `F6` para escolher essa conexão na aba atual, digite
+`select * from orders;` e pressione `F5`.
+
+### Atalhos de teclado
+
+| Tecla | Ação |
+|---|---|
+| `F5 / Ctrl+Enter` | Executar |
+| `F9` | Cancelar execução |
+| `F6` | Escolher conexão |
+| `Ctrl+T` | Novo console |
+| `Ctrl+W` | Fechar aba |
+| `Ctrl+PgDn` | Próxima aba |
+| `Ctrl+PgUp` | Aba anterior |
+| `Ctrl+S` | Salvar |
+| `Ctrl+Q` | Sair |
+| `F12 / ?` | Ajuda |
+| `F1 / Alt+1` | Alternar Arquivos |
+| `F2 / Alt+2` | Alternar Bancos |
+| `F3 / Alt+3` | Alternar Resultado |
+| `F4 / Alt+4` | Alternar Saída |
+| `F11 / Alt+m` | Editor em tela cheia |
+| `Tab / Shift+Tab` | Mudar foco (fora do editor) |
+| `Alt+←→↑↓` | Mover foco |
+| `Esc` | Voltar ao editor |
+
+Teclas locais de cada painel:
+
+- **Arquivos:** `a` novo arquivo, `A` nova pasta, `r` renomear, `d` excluir, `Enter`/`→` abrir
+  ou expandir, `←` recolher.
+- **Bancos:** `a` adicionar conexão, `e` editar, `d` excluir, `R` recarregar; `Enter` expande um nó.
+- **Saída:** `f` filtrar (todas as conexões ou a da aba atual), `Enter` reabrir a entrada.
+
+A Saída registra um `SELECT` grande na primeira página como `500+ linhas` (como no
+DataGrip); o título da grade de Resultado mostra a contagem completa depois que todas as
+páginas forem carregadas (role até o fim, por exemplo com `Ctrl+End`).
+
+### Idioma
+
+A interface existe em inglês e português do Brasil. O idioma vem de `language = "en"` ou
+`"pt-BR"` no `config.toml`; sem isso, `LANG`/`LC_ALL` começando com `pt` escolhe português
+e qualquer outro valor, inglês.
+
+### Arquivos e dados
+
+| Caminho | Conteúdo |
+|---|---|
+| `~/.config/databasetui/config.toml` | configurações (ex.: `language`) |
+| `~/.config/databasetui/connections.toml` | conexões salvas (nunca contém senhas) |
+| `~/.local/share/databasetui/workspace/` | seus arquivos SQL |
+| `~/.local/share/databasetui/history.sqlite` | histórico de execução (modo 0600, últimas 5.000 entradas) |
+
+Defina `DATABASETUI_HOME=<dir>` para usar `<dir>/config` e `<dir>/data`.
+
 ## Roteiro
+
+Detalhes em [docs/superpowers/plans/2026-11-28-roadmap.md](superpowers/plans/2026-11-28-roadmap.md).
 
 | Marco | Objetivo |
 |---|---|

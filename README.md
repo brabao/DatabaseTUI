@@ -3,15 +3,89 @@
 A fast terminal database client with a DataGrip-like workflow, written in Rust with
 [ratatui](https://ratatui.rs). The binary is called `dbtui`.
 
-> **Status: early development.** Nothing is usable yet.
+> **Status: early development — milestone M1 (SQLite).** The foundation works end to
+> end with SQLite only.
 
-Planned features: SQL editor tabs with a standard or vim keymap, a result grid with
-paging, a database tree, an execution history, and support for SQLite, PostgreSQL,
-MySQL and MariaDB.
+Available now (M1): panels for Files, Databases (connection tree), Output (execution
+history) and a paged Result grid; SQL editor tabs; run the statement under the cursor
+or a selection; saved connections.
+
+Upcoming: PostgreSQL, MySQL and MariaDB, a vim keymap, SSH tunnels, autocomplete and
+snippets. See the roadmap below.
 
 Also available in: [Português (Brasil)](docs/README.pt-BR.md).
 
+## Usage
+
+```sh
+cargo run --release
+# or: cargo build --release && ./target/release/dbtui
+```
+
+To try it with sample data, create a demo SQLite database (50 customers, 1200 orders)
+and add it from the Databases panel with `a`:
+
+```sh
+scripts/demo-db.sh /tmp/demo.sqlite   # uses sqlite3, or falls back to `cargo run --example demo_db`
+```
+
+Then press `F6` to choose that connection for the current tab, type
+`select * from orders;` and press `F5`.
+
+### Keyboard shortcuts
+
+| Key | Action |
+|---|---|
+| `F5 / Ctrl+Enter` | Run statement |
+| `F9` | Cancel run |
+| `F6` | Choose connection |
+| `Ctrl+T` | New console |
+| `Ctrl+W` | Close tab |
+| `Ctrl+PgDn` | Next tab |
+| `Ctrl+PgUp` | Previous tab |
+| `Ctrl+S` | Save |
+| `Ctrl+Q` | Quit |
+| `F12 / ?` | Help |
+| `F1 / Alt+1` | Toggle Files |
+| `F2 / Alt+2` | Toggle Databases |
+| `F3 / Alt+3` | Toggle Result |
+| `F4 / Alt+4` | Toggle Output |
+| `F11 / Alt+m` | Editor fullscreen |
+| `Tab / Shift+Tab` | Cycle focus (outside editor) |
+| `Alt+←→↑↓` | Move focus |
+| `Esc` | Back to editor |
+
+Panel-local keys:
+
+- **Files:** `a` new file, `A` new directory, `r` rename, `d` delete, `Enter`/`→` open or
+  expand, `←` collapse.
+- **Databases:** `a` add connection, `e` edit, `d` delete, `R` reload; `Enter` expands a node.
+- **Output:** `f` filter (all connections or the current tab's), `Enter` reopen the entry.
+
+The Output records a large `SELECT` at its first page as `500+ rows` (like DataGrip);
+the Result grid title shows the full count once all pages have been loaded (scroll to
+the end, e.g. with `Ctrl+End`).
+
+### Language
+
+The interface is available in English and Brazilian Portuguese. The language is picked
+from `language = "en"` or `"pt-BR"` in `config.toml`; without it, `LANG`/`LC_ALL`
+starting with `pt` selects Portuguese, anything else English.
+
+### Files and data
+
+| Path | Contents |
+|---|---|
+| `~/.config/databasetui/config.toml` | settings (e.g. `language`) |
+| `~/.config/databasetui/connections.toml` | saved connections (never contains passwords) |
+| `~/.local/share/databasetui/workspace/` | your SQL files |
+| `~/.local/share/databasetui/history.sqlite` | execution history (mode 0600, last 5,000 entries) |
+
+Set `DATABASETUI_HOME=<dir>` to use `<dir>/config` and `<dir>/data` instead.
+
 ## Roadmap
+
+Details in [docs/superpowers/plans/2026-11-28-roadmap.md](docs/superpowers/plans/2026-11-28-roadmap.md).
 
 | Milestone | Goal |
 |---|---|
