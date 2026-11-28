@@ -69,6 +69,18 @@ pub enum Msg {
     ViewSuffix,
     /// Marker of a unique index in the tree.
     IndexUnique,
+    /// Result panel title for a query; args `n`, `more` (`+` or empty), `ms`.
+    ResultTitle,
+    /// Result panel title for a data-changing statement; args `n`, `ms`.
+    ResultAffected,
+    /// Result panel title for a statement that returned nothing; arg `ms`.
+    ResultDone,
+    /// Result panel title when nothing has run yet.
+    ResultTitleEmpty,
+    /// Hint shown in the result panel before any query runs.
+    ResultHint,
+    /// Prefix of an error message in the result panel.
+    ResultErrorPrefix,
 }
 
 /// Returns the text for `msg` in the current locale.
@@ -94,6 +106,17 @@ pub fn tr(msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::FolderIndexes) => "índices",
         (Locale::En | Locale::PtBr, Msg::ViewSuffix) => "(view)",
         (Locale::En | Locale::PtBr, Msg::IndexUnique) => "unique",
+        (Locale::En, Msg::ResultTitle) => "Result — {n} rows{more} · {ms} ms",
+        (Locale::PtBr, Msg::ResultTitle) => "Result — {n} linhas{more} · {ms} ms",
+        (Locale::En, Msg::ResultAffected) => "{n} rows affected · {ms} ms",
+        (Locale::PtBr, Msg::ResultAffected) => "{n} linhas afetadas · {ms} ms",
+        (Locale::En, Msg::ResultDone) => "Done · {ms} ms",
+        (Locale::PtBr, Msg::ResultDone) => "Concluído · {ms} ms",
+        (Locale::En | Locale::PtBr, Msg::ResultTitleEmpty) => "Result",
+        (Locale::En, Msg::ResultHint) => "No result yet. Press F5 to run.",
+        (Locale::PtBr, Msg::ResultHint) => "Sem resultado. Tecle F5 para executar.",
+        (Locale::En, Msg::ResultErrorPrefix) => "Error: ",
+        (Locale::PtBr, Msg::ResultErrorPrefix) => "Erro: ",
     }
 }
 

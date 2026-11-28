@@ -7,6 +7,7 @@ pub mod editor;
 pub mod i18n;
 pub mod metadata;
 pub mod paths;
+pub mod result;
 pub mod sql;
 pub mod ui;
 pub mod workspace;

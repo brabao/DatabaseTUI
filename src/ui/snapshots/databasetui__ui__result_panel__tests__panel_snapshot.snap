@@ -1,0 +1,12 @@
+---
+source: src/ui/result_panel.rs
+expression: term.backend()
+---
+"╭ Result — 3 linhas · 12 ms ───────────────────────────────╮"
+"│id   │ nome │ nota │                                      │"
+"│1    │ 東京 │ 1.5  │                                      │" Hidden by multi-width symbols: [(9, " "), (11, " ")]
+"│2    │ NULL │ 2    │                                      │"
+"│3    │ a↵b  │ NULL │                                      │"
+"│                                                          │"
+"│                                                          │"
+"╰──────────────────────────────────────────────────────────╯"
