@@ -266,6 +266,35 @@ fn error_goes_to_output_and_status() {
 }
 
 #[test]
+fn connect_failure_goes_to_output_and_status() {
+    let mut t = TestApp::new();
+    std::fs::remove_file(t.tmp.path().join("fixture.db")).unwrap();
+    t.pick_connection();
+    t.type_str("select 1");
+    t.plain(KeyCode::F(5));
+    t.pump_until("connect error entry", TIMEOUT, |a| {
+        a.output()
+            .entries
+            .iter()
+            .any(|e| e.status == RunStatus::Error)
+    });
+    let e = &t.app.output().entries[0];
+    assert_eq!(e.sql, "select 1");
+    assert_eq!(e.connection_name, CONN_NAME);
+    let msg = e.error.clone().unwrap_or_default();
+    let prefix = trf(Msg::ConnectFailed, &[("msg", &"")]);
+    assert!(msg.starts_with(&prefix), "{msg}");
+    assert_eq!(
+        t.app.status_message().map(|(m, _)| m.to_string()),
+        Some(msg.clone())
+    );
+    let tab = t.app.tabs().active();
+    assert!(tab.running.is_none() && tab.session.is_none());
+    t.pump_for(Duration::from_millis(200));
+    assert_eq!(t.app.output().entries.len(), 1);
+}
+
+#[test]
 fn quit_with_dirty_tab_asks() {
     let mut t = TestApp::new();
     t.plain(KeyCode::Char('x'));

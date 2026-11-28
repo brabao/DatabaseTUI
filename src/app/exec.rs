@@ -196,8 +196,8 @@ impl App {
         let Some(tab) = self.tabs.by_session(id) else {
             return; // the tab was closed
         };
-        let (entry, status) = on_tab_event(tab, ev);
-        if let Some(e) = entry {
+        let (entries, status) = on_tab_event(tab, ev);
+        for e in entries {
             self.record(e);
         }
         if let Some((msg, level)) = status {
@@ -208,23 +208,52 @@ impl App {
 
 type Status = Option<(String, MessageLevel)>;
 
-/// Applies a worker event to its tab; returns a history entry to record and
-/// a status message to show.
-fn on_tab_event(tab: &mut EditorTab, ev: SessionEvent) -> (Option<NewEntry>, Status) {
+/// Applies a worker event to its tab; returns the history entries to record
+/// and a status message to show.
+fn on_tab_event(tab: &mut EditorTab, ev: SessionEvent) -> (Vec<NewEntry>, Status) {
+    match ev {
+        SessionEvent::ConnectFailed(e) => connect_failed(tab, &e),
+        ev => {
+            let (entry, status) = statement_event(tab, ev);
+            (entry.into_iter().collect(), status)
+        }
+    }
+}
+
+/// The worker could not connect and has stopped: every run sent to it fails
+/// with the connection error, recorded on its first statement (the others
+/// never started). The next execution reconnects.
+fn connect_failed(tab: &mut EditorTab, e: &DbError) -> (Vec<NewEntry>, Status) {
+    let msg = db_error_text(e);
+    let runs = tab.pending.take().into_iter().chain(tab.stale.drain(..));
+    let entries = runs
+        .filter_map(|mut run| {
+            let o = Outcome {
+                kind: run.kind(0),
+                status: RunStatus::Error,
+                rows: None,
+                partial: false,
+                elapsed: Duration::ZERO,
+                error: Some(msg.clone()),
+            };
+            run.record(0, o)
+        })
+        .collect();
+    tab.session = None;
+    tab.running = None;
+    tab.fetching = false;
+    tab.result = Some(failed_result(msg.clone(), None));
+    (entries, Some((msg, MessageLevel::Error)))
+}
+
+/// Applies a statement event (anything but `ConnectFailed`) to its tab.
+fn statement_event(tab: &mut EditorTab, ev: SessionEvent) -> (Option<NewEntry>, Status) {
     let current = |tab: &EditorTab, run_id: u64| tab.running == Some(run_id);
     match ev {
-        SessionEvent::Connected { .. } | SessionEvent::Metadata { .. } => (None, None),
-        SessionEvent::ConnectFailed(e) => {
-            // The worker has stopped; the next execution reconnects.
-            let msg = db_error_text(&e);
-            tab.session = None;
-            tab.running = None;
-            tab.pending = None;
-            tab.stale.clear();
-            tab.fetching = false;
-            tab.result = Some(failed_result(msg.clone(), None));
-            (None, Some((msg, MessageLevel::Error)))
-        }
+        // `ConnectFailed` is handled by `connect_failed`.
+        SessionEvent::Connected { .. }
+        | SessionEvent::Metadata { .. }
+        | SessionEvent::ConnectFailed(_) => (None, None),
         SessionEvent::Started { run_id, index, .. } => {
             if let Some(run) = tab.run_mut(run_id) {
                 run.current = Some(index);
