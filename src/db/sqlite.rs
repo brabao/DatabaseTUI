@@ -111,36 +111,6 @@ impl Driver for SqliteDriver {
     }
 }
 
-/// Classifies a statement by its first keyword, skipping leading comments.
-fn classify(sql: &str) -> StatementKind {
-    let mut rest = sql.trim_start();
-    loop {
-        if let Some(r) = rest.strip_prefix("--") {
-            rest = r.split_once('\n').map_or("", |(_, t)| t).trim_start();
-        } else if let Some(r) = rest.strip_prefix("/*") {
-            rest = r.split_once("*/").map_or("", |(_, t)| t).trim_start();
-        } else {
-            break;
-        }
-    }
-    let word: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_alphabetic())
-        .collect::<String>()
-        .to_ascii_uppercase();
-    match word.as_str() {
-        "SELECT" | "WITH" | "VALUES" | "PRAGMA" | "EXPLAIN" => StatementKind::Select,
-        "INSERT" | "REPLACE" => StatementKind::Insert,
-        "UPDATE" => StatementKind::Update,
-        "DELETE" => StatementKind::Delete,
-        "CREATE" | "ALTER" | "DROP" | "VACUUM" | "REINDEX" | "ANALYZE" => StatementKind::Ddl,
-        "BEGIN" | "COMMIT" | "END" | "ROLLBACK" | "SAVEPOINT" | "RELEASE" => {
-            StatementKind::Transaction
-        }
-        _ => StatementKind::Other,
-    }
-}
-
 fn columns_of(row: &SqliteRow) -> Vec<Column> {
     row.columns()
         .iter()
@@ -207,7 +177,7 @@ async fn send(sink: &RowSink, msg: SinkMsg) -> Result<(), DbError> {
 #[async_trait]
 impl Session for SqliteSession {
     async fn execute(&mut self, sql: &str, sink: RowSink) -> Result<ExecSummary, DbError> {
-        let kind = classify(sql);
+        let kind = crate::sql::classify(sql);
         let mut columns_sent = false;
         let mut batch: Vec<Vec<Value>> = Vec::with_capacity(BATCH_SIZE);
         let mut rows_affected: u64 = 0;
@@ -427,22 +397,5 @@ impl SqliteSession {
             }
         }
         Ok(out.into_iter().map(|(_, fk)| fk).collect())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn classify_skips_comments() {
-        assert_eq!(
-            classify("  -- hi\n /* x */ select 1"),
-            StatementKind::Select
-        );
-        assert_eq!(classify("UPDATE t SET a=1"), StatementKind::Update);
-        assert_eq!(classify("create table t(a)"), StatementKind::Ddl);
-        assert_eq!(classify("BEGIN"), StatementKind::Transaction);
-        assert_eq!(classify("foo"), StatementKind::Other);
     }
 }

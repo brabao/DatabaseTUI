@@ -1,0 +1,34 @@
+//! Tolerant SQL lexing and statement boundaries for highlighting and
+//! "run statement under cursor".
+
+mod lexer;
+mod statement;
+
+pub use lexer::{tokenize, Token, TokenKind};
+pub use statement::{classify, split_statements, statement_at};
+
+use crate::db::types::DriverKind;
+
+/// SQL dialect, selecting dialect-specific lexical rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Dialect {
+    /// No dialect-specific rules.
+    Generic,
+    /// PostgreSQL: dollar-quoted strings.
+    Postgres,
+    /// MySQL/MariaDB: backtick identifiers, `#` comments, backslash escapes.
+    Mysql,
+    /// SQLite: backtick identifiers.
+    Sqlite,
+}
+
+impl Dialect {
+    /// Returns the dialect matching a driver kind.
+    pub fn for_kind(k: DriverKind) -> Dialect {
+        match k {
+            DriverKind::Sqlite => Dialect::Sqlite,
+            DriverKind::Postgres => Dialect::Postgres,
+            DriverKind::Mysql | DriverKind::Mariadb => Dialect::Mysql,
+        }
+    }
+}
