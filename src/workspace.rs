@@ -420,7 +420,7 @@ mod tests {
         #[test]
         fn delete_inroot_link_removes_only_link() {
             let (_d, ws) = ws();
-            let real = ws.create_dir(&ws.root().to_path_buf(), "real").unwrap();
+            let real = ws.create_dir(ws.root(), "real").unwrap();
             ws.create_file(&real, "f").unwrap();
             let l = ws.root().join("link");
             symlink(&real, &l).unwrap();
@@ -447,7 +447,7 @@ mod tests {
         #[test]
         fn rename_moves_link_itself() {
             let (_d, ws) = ws();
-            let real = ws.create_dir(&ws.root().to_path_buf(), "real").unwrap();
+            let real = ws.create_dir(ws.root(), "real").unwrap();
             let l = ws.root().join("link");
             symlink(&real, &l).unwrap();
             let n = ws.rename(&l, "link2").unwrap();
@@ -460,7 +460,7 @@ mod tests {
             let o = outside();
             symlink(o.path(), ws.root().join("out")).unwrap();
             symlink(ws.root().join("nope"), ws.root().join("dangling")).unwrap();
-            let real = ws.create_dir(&ws.root().to_path_buf(), "real").unwrap();
+            let real = ws.create_dir(ws.root(), "real").unwrap();
             symlink(&real, ws.root().join("good")).unwrap();
             let mut exp = HashSet::new();
             exp.insert(ws.root().join("out"));
