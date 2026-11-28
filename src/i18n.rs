@@ -91,12 +91,15 @@ pub enum Msg {
     ViewSuffix,
     /// Marker of a unique index in the tree.
     IndexUnique,
-    /// Result panel title for a query; args `n`, `more` (`+` or empty), `ms`.
+    /// Result panel title for a query; args `n`, `more` (`+` when more rows
+    /// exist, else empty).
     ResultTitle,
-    /// Result panel title for a data-changing statement; args `n`, `ms`.
+    /// Result panel title for a data-changing statement; arg `n`.
     ResultAffected,
-    /// Result panel title for a statement that returned nothing; arg `ms`.
+    /// Result panel title for a statement that returned nothing.
     ResultDone,
+    /// A result panel title with the execution time; args `title`, `ms`.
+    ResultTimed,
     /// Result panel title when nothing has run yet.
     ResultTitleEmpty,
     /// Hint shown in the result panel before any query runs.
@@ -235,7 +238,12 @@ pub enum Msg {
 
 /// Returns the text for `msg` in the current locale.
 pub fn tr(msg: Msg) -> &'static str {
-    match (locale(), msg) {
+    text(locale(), msg)
+}
+
+/// The text of `msg` in locale `l`.
+fn text(l: Locale, msg: Msg) -> &'static str {
+    match (l, msg) {
         (Locale::En, Msg::TerminalTooSmall) => "Terminal too small (min. 80×24)",
         (Locale::PtBr, Msg::TerminalTooSmall) => "Terminal pequeno demais (mín. 80×24)",
         (Locale::En, Msg::FilesTitle) => "Files",
@@ -256,12 +264,13 @@ pub fn tr(msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::FolderIndexes) => "índices",
         (Locale::En | Locale::PtBr, Msg::ViewSuffix) => "(view)",
         (Locale::En | Locale::PtBr, Msg::IndexUnique) => "unique",
-        (Locale::En, Msg::ResultTitle) => "Result — {n} rows{more} · {ms} ms",
-        (Locale::PtBr, Msg::ResultTitle) => "Result — {n} linhas{more} · {ms} ms",
-        (Locale::En, Msg::ResultAffected) => "{n} rows affected · {ms} ms",
-        (Locale::PtBr, Msg::ResultAffected) => "{n} linhas afetadas · {ms} ms",
-        (Locale::En, Msg::ResultDone) => "Done · {ms} ms",
-        (Locale::PtBr, Msg::ResultDone) => "Concluído · {ms} ms",
+        (Locale::En, Msg::ResultTitle) => "Result — {n}{more} rows",
+        (Locale::PtBr, Msg::ResultTitle) => "Result — {n}{more} linhas",
+        (Locale::En, Msg::ResultAffected) => "{n} rows affected",
+        (Locale::PtBr, Msg::ResultAffected) => "{n} linhas afetadas",
+        (Locale::En, Msg::ResultDone) => "Done",
+        (Locale::PtBr, Msg::ResultDone) => "Concluído",
+        (Locale::En | Locale::PtBr, Msg::ResultTimed) => "{title} · {ms} ms",
         (Locale::En | Locale::PtBr, Msg::ResultTitleEmpty) => "Result",
         (Locale::En, Msg::ResultHint) => "No result yet. Press F5 to run.",
         (Locale::PtBr, Msg::ResultHint) => "Sem resultado. Tecle F5 para executar.",
@@ -450,6 +459,16 @@ mod tests {
         assert_eq!(detect(Some("en"), Some("pt_BR.UTF-8")), Locale::En);
         assert_eq!(detect(None, Some("C")), Locale::En);
         assert_eq!(detect(None, None), Locale::En);
+    }
+
+    #[test]
+    fn partial_result_title_matches_output_wording() {
+        for l in [Locale::En, Locale::PtBr] {
+            let args: [(&str, &dyn Display); 2] = [("n", &500), ("more", &"+")];
+            let title = format_template(text(l, Msg::ResultTitle), &args);
+            let output = format_template(text(l, Msg::OutputRowsMore), &[("n", &500)]);
+            assert!(title.contains(&output), "{title:?} vs {output:?}");
+        }
     }
 
     #[test]

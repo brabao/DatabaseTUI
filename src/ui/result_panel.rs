@@ -40,21 +40,26 @@ fn title(rs: Option<&ResultSet>) -> String {
     let Some(rs) = rs else {
         return tr(Msg::ResultTitleEmpty).to_string();
     };
-    let ms: &dyn Display = &rs.elapsed.map_or(0, |d| d.as_millis());
     if rs.error.is_some() {
         return tr(Msg::ResultTitleEmpty).to_string();
     }
-    if let Some(n) = rs.summary.as_ref().and_then(|s| s.rows_affected) {
-        return trf(Msg::ResultAffected, &[("n", &n), ("ms", ms)]);
+    let base = if let Some(n) = rs.summary.as_ref().and_then(|s| s.rows_affected) {
+        trf(Msg::ResultAffected, &[("n", &n)])
+    } else if rs.columns.is_empty() {
+        tr(Msg::ResultDone).to_string()
+    } else {
+        // `+` while more rows exist, fetched or not (also after a stop).
+        let more = if rs.complete { "" } else { "+" };
+        trf(Msg::ResultTitle, &[("n", &rs.rows.len()), ("more", &more)])
+    };
+    // The time is only shown once known (not while running or after a stop).
+    match rs.elapsed {
+        Some(d) => {
+            let ms: &dyn Display = &d.as_millis();
+            trf(Msg::ResultTimed, &[("title", &base), ("ms", ms)])
+        }
+        None => base,
     }
-    if rs.columns.is_empty() {
-        return trf(Msg::ResultDone, &[("ms", ms)]);
-    }
-    let more = if rs.complete { "" } else { "+" };
-    trf(
-        Msg::ResultTitle,
-        &[("n", &rs.rows.len()), ("more", &more), ("ms", ms)],
-    )
 }
 
 /// Adjusts `left_col` so the selected column is visible within `avail` columns.
@@ -250,21 +255,51 @@ mod tests {
     #[test]
     fn titles() {
         init(Locale::PtBr);
+        let timed =
+            |title: String, ms: u128| trf(Msg::ResultTimed, &[("title", &title), ("ms", &ms)]);
         let mut rs = ResultSet::new(vec![col("a")]);
         rs.push_rows(vec![vec![Value::Int(1)]], false);
+        // Still running: no elapsed time is known, so none is shown.
         assert_eq!(
             title(Some(&rs)),
-            trf(Msg::ResultTitle, &[("n", &1), ("more", &"+"), ("ms", &0)])
+            trf(Msg::ResultTitle, &[("n", &1), ("more", &"+")])
         );
-        assert!(title(Some(&rs)).contains("1"));
+        assert!(!title(Some(&rs)).contains("ms"), "{}", title(Some(&rs)));
+        rs.complete = true;
+        rs.elapsed = Some(std::time::Duration::from_millis(7));
+        assert_eq!(
+            title(Some(&rs)),
+            timed(trf(Msg::ResultTitle, &[("n", &1), ("more", &"")]), 7)
+        );
         rs.summary = Some(ExecSummary {
             kind: StatementKind::Update,
             rows_affected: Some(3),
         });
         assert_eq!(
             title(Some(&rs)),
-            trf(Msg::ResultAffected, &[("n", &3), ("ms", &0)])
+            timed(trf(Msg::ResultAffected, &[("n", &3)]), 7)
         );
+        let mut done = ResultSet::new(Vec::new());
+        done.complete = true;
+        assert_eq!(title(Some(&done)), tr(Msg::ResultDone));
+        done.elapsed = Some(std::time::Duration::from_millis(2));
+        assert_eq!(
+            title(Some(&done)),
+            timed(tr(Msg::ResultDone).to_string(), 2)
+        );
+    }
+
+    #[test]
+    fn stopped_result_title_stays_partial() {
+        init(Locale::PtBr);
+        let mut rs = ResultSet::new(vec![col("a")]);
+        rs.push_rows(vec![vec![Value::Int(1)]; 500], false);
+        rs.stopped = true;
+        assert!(!rs.can_fetch_more());
+        // Reads like the Output entry: "500+ rows".
+        let t = title(Some(&rs));
+        assert_eq!(t, trf(Msg::ResultTitle, &[("n", &500), ("more", &"+")]));
+        assert!(t.contains(&trf(Msg::OutputRowsMore, &[("n", &500)])), "{t}");
     }
 
     #[test]

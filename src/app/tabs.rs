@@ -208,7 +208,7 @@ impl EditorTab {
             && !self.fetching
             && self.result.as_ref().is_some_and(|rs| {
                 !rs.columns.is_empty()
-                    && !rs.complete
+                    && rs.can_fetch_more()
                     && !rs.rows.is_empty()
                     && rs.rows.len() % PAGE_SIZE == 0
             })

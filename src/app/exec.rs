@@ -100,8 +100,9 @@ impl App {
     }
 
     /// Cancels the active tab's run. When rows are already on screen this
-    /// means "stop fetching": the rows stay, the result is marked complete and
-    /// the run's final `Failed { Cancelled }` only reaches the history.
+    /// means "stop fetching": the rows stay, the result is marked stopped
+    /// (still partial) and the run's final `Failed { Cancelled }` only
+    /// reaches the history.
     pub(super) fn cancel_run(&mut self) {
         let tab = self.tabs.active_mut();
         let (Some(s), Some(_)) = (&tab.session, tab.running) else {
@@ -112,10 +113,10 @@ impl App {
         let rows_shown = tab
             .result
             .as_ref()
-            .is_some_and(|rs| !rs.columns.is_empty() && !rs.rows.is_empty() && !rs.complete);
+            .is_some_and(|rs| !rs.columns.is_empty() && !rs.rows.is_empty() && rs.can_fetch_more());
         if rows_shown {
             if let Some(rs) = tab.result.as_mut() {
-                rs.complete = true;
+                rs.stopped = true;
             }
             tab.supersede();
             self.set_status(tr(Msg::RunCancelled), MessageLevel::Warning);
@@ -344,8 +345,14 @@ fn statement_event(tab: &mut EditorTab, ev: SessionEvent) -> (Option<NewEntry>, 
                 if let Some(rs) = tab.result.as_mut() {
                     rs.summary = Some(summary);
                     rs.elapsed = Some(elapsed);
-                    // Nothing more will come for this statement.
-                    rs.complete = true;
+                    // Nothing more will come for this statement. A query
+                    // whose rows did not all arrive (cut short because later
+                    // statements followed) stays partial.
+                    if rs.columns.is_empty() || rs.complete {
+                        rs.complete = true;
+                    } else {
+                        rs.stopped = true;
+                    }
                 }
             }
             finish_statement(tab, run_id, index, false);

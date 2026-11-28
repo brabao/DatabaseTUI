@@ -625,16 +625,20 @@ fn stop_on_pending_page_keeps_rows() {
     let check = |a: &App| {
         let rs = a.tabs().active().result.as_ref().unwrap();
         assert_eq!(rs.rows.len(), 500);
-        assert!(rs.complete && rs.error.is_none());
+        // Stopped, not complete: the rows are partial.
+        assert!(rs.stopped && !rs.complete && rs.error.is_none());
         assert!(a.tabs().active().running.is_none());
     };
     check(&t.app);
+    let title = border_title(&trf(Msg::ResultTitle, &[("n", &500), ("more", &"+")]));
+    let s = t.screen();
+    assert!(s.contains(&title), "{s}");
     // The worker's Failed{Cancelled} for the stopped run arrives later.
     t.pump_for(Duration::from_millis(300));
     check(&t.app);
     // Already recorded at the first page: no second entry.
     assert_eq!(t.app.output().entries.len(), 1);
-    // A complete result never asks for more.
+    // A stopped result never asks for more.
     t.key(KeyCode::Down, KeyModifiers::ALT);
     t.key(KeyCode::End, KeyModifiers::CONTROL);
     t.pump_for(Duration::from_millis(100));

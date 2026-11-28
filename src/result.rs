@@ -22,6 +22,10 @@ pub struct ResultSet {
     pub rows: Vec<Vec<Value>>,
     /// Whether the server has no more rows to give.
     pub complete: bool,
+    /// Whether fetching stopped before the result ended (the user stopped
+    /// it, or later statements of the run went on): the rows are partial
+    /// and no more will be fetched.
+    pub stopped: bool,
     /// Summary for statements that do not return rows.
     pub summary: Option<ExecSummary>,
     /// Time the statement took.
@@ -52,6 +56,11 @@ impl ResultSet {
         grow_widths(&mut self.widths, &rows);
         self.rows.extend(rows);
         self.complete = complete;
+    }
+
+    /// Whether more rows may still be fetched for this result.
+    pub fn can_fetch_more(&self) -> bool {
+        !self.complete && !self.stopped
     }
 
     /// Column widths, from the cache when it is in sync with the columns.
@@ -98,7 +107,7 @@ impl GridState {
         let len = rs.rows.len();
         let last = len.saturating_sub(1);
         let target = self.row as isize + d_row;
-        if d_row > 0 && !rs.complete && (len == 0 || target > last as isize) {
+        if d_row > 0 && rs.can_fetch_more() && (len == 0 || target > last as isize) {
             self.row = last;
             return GridOutcome::NeedMore;
         }
@@ -127,7 +136,7 @@ impl GridState {
         self.col = rs.columns.len().saturating_sub(1);
         if ctrl {
             self.row = rs.rows.len().saturating_sub(1);
-            if !rs.complete {
+            if rs.can_fetch_more() {
                 return GridOutcome::NeedMore;
             }
         }
@@ -291,6 +300,10 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(st.move_by(&rs, 1, 0), GridOutcome::NeedMore);
+        rs.stopped = true;
+        assert_eq!(st.move_by(&rs, 1, 0), GridOutcome::Moved);
+        assert_eq!(st.end(&rs, true), GridOutcome::Moved);
+        rs.stopped = false;
         rs.complete = true;
         assert_eq!(st.move_by(&rs, 1, 0), GridOutcome::Moved);
         assert_eq!(st.row, 499);
