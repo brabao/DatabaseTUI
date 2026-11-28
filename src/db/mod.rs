@@ -35,6 +35,20 @@ pub enum DbError {
     Unsupported(&'static str),
 }
 
+impl DbError {
+    /// Localized, user-facing text of the error (its `Display` is English
+    /// only and meant for logs).
+    pub fn localized(&self) -> String {
+        use crate::i18n::{tr, trf, Msg};
+        match self {
+            DbError::Query { message, .. } => message.clone(),
+            DbError::Cancelled => tr(Msg::RunCancelled).to_string(),
+            DbError::Connect(m) => trf(Msg::ConnectFailed, &[("msg", m)]),
+            DbError::Unsupported(m) => trf(Msg::Unsupported, &[("msg", m)]),
+        }
+    }
+}
+
 /// Thread-safe handle that cancels the statement a session is running.
 #[derive(Clone)]
 pub struct CancelHandle(Arc<dyn Fn() + Send + Sync>);

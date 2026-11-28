@@ -31,7 +31,6 @@ use tokio::task::JoinHandle;
 
 use crate::config::connections::ConnectionStore;
 use crate::db::worker::{SessionEvent, SessionHandle, SessionId};
-use crate::db::DbError;
 use crate::editor::{self, KeyOutcome};
 use crate::i18n::{tr, trf, Msg};
 use crate::metadata::MetadataCache;
@@ -433,16 +432,6 @@ impl App {
             on_yes: ModalAction::Quit,
         });
         Control::Continue
-    }
-}
-
-/// Localized text of a driver error (its `Display` is English-only).
-fn db_error_text(e: &DbError) -> String {
-    match e {
-        DbError::Query { message, .. } => message.clone(),
-        DbError::Cancelled => tr(Msg::RunCancelled).to_string(),
-        DbError::Connect(m) => trf(Msg::ConnectFailed, &[("msg", m)]),
-        DbError::Unsupported(m) => trf(Msg::Unsupported, &[("msg", m)]),
     }
 }
 

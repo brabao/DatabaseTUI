@@ -381,7 +381,7 @@ impl DbTree {
             }
             Err(e) => {
                 self.expanded.remove(&key);
-                self.errors.insert(key, e.to_string());
+                self.errors.insert(key, e.localized());
             }
         }
     }
@@ -608,7 +608,7 @@ mod tests {
     use crate::db::types::*;
     use crate::db::worker::{MetadataRequest, MetadataResponse};
     use crate::db::DbError;
-    use crate::i18n::{self, tr, Locale, Msg};
+    use crate::i18n::{self, tr, trf, Locale, Msg};
     use crate::metadata::MetadataCache;
 
     fn conn() -> ConnectionConfig {
@@ -832,7 +832,9 @@ mod tests {
         );
         let rows = tree.rows(&cache);
         assert!(!rows[0].loading);
-        assert!(rows[0].error.as_deref().unwrap().contains("no such file"));
+        // Localized like every other database error, not the English Display.
+        let want = trf(Msg::ConnectFailed, &[("msg", &"no such file")]);
+        assert_eq!(rows[0].error.as_deref(), Some(want.as_str()));
     }
 
     #[test]

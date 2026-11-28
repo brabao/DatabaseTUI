@@ -7,7 +7,7 @@ use jiff::Timestamp;
 
 use super::layout::{compute, BottomTab};
 use super::tabs::{EditorTab, Outcome, PendingRun};
-use super::{db_error_text, App};
+use super::App;
 use crate::db::types::StatementKind;
 use crate::db::worker::{spawn_session, SessionCommand, SessionEvent, SessionId, PAGE_SIZE};
 use crate::db::DbError;
@@ -225,7 +225,7 @@ fn on_tab_event(tab: &mut EditorTab, ev: SessionEvent) -> (Vec<NewEntry>, Status
 /// with the connection error, recorded on its first statement (the others
 /// never started). The next execution reconnects.
 fn connect_failed(tab: &mut EditorTab, e: &DbError) -> (Vec<NewEntry>, Status) {
-    let msg = db_error_text(e);
+    let msg = e.localized();
     let runs = tab.pending.take().into_iter().chain(tab.stale.drain(..));
     let entries = runs
         .filter_map(|mut run| {
@@ -365,7 +365,7 @@ fn statement_event(tab: &mut EditorTab, ev: SessionEvent) -> (Option<NewEntry>, 
             elapsed,
         } => {
             let cancelled = error == DbError::Cancelled;
-            let msg = db_error_text(&error);
+            let msg = error.localized();
             let e = tab.run_mut(run_id).and_then(|run| {
                 let (status, error) = if cancelled {
                     (RunStatus::Cancelled, None)

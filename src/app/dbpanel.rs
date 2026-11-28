@@ -3,7 +3,7 @@
 
 use crossterm::event::KeyEvent;
 
-use super::{db_error_text, App};
+use super::App;
 use crate::config::connections::ConnectionConfig;
 use crate::db::worker::{spawn_session, MetadataRequest, SessionCommand, SessionEvent, SessionId};
 use crate::i18n::{tr, trf, Msg};
@@ -102,7 +102,7 @@ impl App {
             SessionEvent::ConnectFailed(e) => {
                 // The worker stopped; expanding again starts a new one.
                 self.meta.remove(conn);
-                let msg = db_error_text(&e);
+                let msg = e.localized();
                 self.tree.set_conn_error(conn, msg.clone());
                 self.set_status(msg, MessageLevel::Error);
             }
