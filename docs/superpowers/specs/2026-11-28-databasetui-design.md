@@ -58,8 +58,8 @@ deva impedi-los:
   pronta para isso, mas o carregador dinâmico não entra na v1;
 - telas e modais para ver os dados de uma tabela, ver o DDL, criar ou alterar
   tabelas. O usuário faz tudo isso por query;
-- partes avançadas do vim: macros, registradores nomeados além do clipboard,
-  visual block e `:` com comandos além de `:w`, `:q`, `:e`, `:s`, `:noh` e
+- partes avançadas do vim: macros, registradores nomeados além do clipboard
+  e `:` com comandos além de `:w`, `:q`, `:e`, `:s`, `:noh` e
   `:<linha>`;
 - Windows. Linux é o alvo; macOS deve funcionar sem esforço extra, mas não é
   testado na v1.
@@ -241,7 +241,8 @@ ou `"vim"`) e alternáveis em tempo de execução pela paleta de comandos.
 Ctrl+C/X/V, Ctrl+Z/Y, Ctrl+A, Home/End, Ctrl+←/→ por palavra, `Ctrl+F` para
 buscar e `Ctrl+H` para substituir.
 
-**Esquema vim**: o editor tem modos normal, insert, visual e visual-line, com o
+**Esquema vim**: o editor tem modos normal, insert, visual, visual-line e
+**visual block** (`Ctrl+v`), com o
 modo atual na barra de status e cursor diferente por modo. O subconjunto da v1
 (escolha minha):
 - movimentos `h j k l w b e W B E 0 ^ $ gg G f F t T ; , %`, `{ }` e
@@ -252,7 +253,18 @@ modo atual na barra de status e cursor diferente por modo. O subconjunto da v1
 - busca `/` `?` `n` `N` `*` `#` com destaque;
 - comandos `:w`, `:q`, `:wq`, `:e <arquivo>`, `:<linha>`, `:s` e `:%s`
   (substituir) e `:noh`;
-- registrador padrão ligado ao clipboard do sistema (OSC 52).
+- registrador padrão ligado ao clipboard do sistema (OSC 52);
+- **visual block** (`Ctrl+v`), que o usuário usa bastante, especialmente para
+  transformar listas em SQL (ex.: envolver IDs em aspas e vírgulas). Entram:
+  - seleção retangular, que se estende com `$` até o fim de cada linha;
+  - `I` e `A` para inserir texto em todas as linhas da seleção (o texto
+    aparece em todas ao sair do insert, como no vim);
+  - `c`, `d`, `y`, `p`, `r` e `~` sobre o bloco;
+  - `o` e `O` para trocar o canto ativo da seleção;
+  - linhas mais curtas que a coluna do bloco tratadas como no vim.
+
+  Além disso, `.` repete a edição em bloco, e `gv` reseleciona a última
+  seleção visual.
 
 No esquema vim, os painéis também navegam ao estilo vim: `j/k` sobem e descem,
 `h/l` recolhem e expandem na árvore e andam entre colunas na grade, `gg/G` vão
@@ -431,7 +443,7 @@ e os comandos destrutivos listados em §4 pedem confirmação antes de executar.
 ## 9. Decisões tomadas por mim (não discutidas explicitamente)
 
 - Nome do binário: `dbtui` (provisório).
-- Subconjunto vim da v1 (§7.7) e navegação estilo vim também nos painéis.
+- Subconjunto vim da v1 (§7.7), incluindo visual block (pedido do usuário), e navegação estilo vim também nos painéis.
 - Versões mínimas: PostgreSQL 13, MySQL 8.0, MariaDB 10.6 (o usuário delegou).
 - Output e Result como abas da mesma área inferior (`F3`/`F4`).
 - Histórico do Output persistido (5.000 execuções) e mostrando todas as abas.
