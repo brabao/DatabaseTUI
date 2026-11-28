@@ -1,0 +1,377 @@
+//! Workspace file operations: a sandboxed directory of `.sql` files.
+//!
+//! Every path handed to [`Workspace`] is validated to live inside the root
+//! before it is touched.
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Errors from workspace operations.
+#[derive(Debug, thiserror::Error)]
+pub enum WorkspaceError {
+    /// The path resolves outside the workspace root.
+    #[error("path is outside the workspace")]
+    OutsideWorkspace,
+    /// The file or directory name is not acceptable.
+    #[error("invalid name")]
+    InvalidName,
+    /// The target already exists.
+    #[error("already exists")]
+    AlreadyExists,
+    /// The file is not valid UTF-8.
+    #[error("file is not valid UTF-8")]
+    NotUtf8,
+    /// Underlying I/O failure.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+/// Result alias for workspace operations.
+pub type Result<T> = std::result::Result<T, WorkspaceError>;
+
+/// One visible row of the workspace tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// Absolute path.
+    pub path: PathBuf,
+    /// File name.
+    pub name: String,
+    /// Whether this is a directory.
+    pub is_dir: bool,
+    /// Nesting depth (0 for the root's children).
+    pub depth: usize,
+}
+
+/// File content read from disk, normalized to `\n` line endings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedFile {
+    /// Text with `\n` line endings.
+    pub text: String,
+    /// Whether the file used CRLF line endings.
+    pub crlf: bool,
+}
+
+/// A sandboxed directory holding the user's SQL files.
+#[derive(Debug, Clone)]
+pub struct Workspace {
+    root: PathBuf,
+}
+
+impl Workspace {
+    /// Opens (creating if needed) the workspace at `root`.
+    pub fn new(root: PathBuf) -> Result<Self> {
+        fs::create_dir_all(&root)?;
+        Ok(Workspace {
+            root: root.canonicalize()?,
+        })
+    }
+
+    /// The canonical root directory.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Canonicalizes an existing path and checks it is inside the root.
+    fn check(&self, path: &Path) -> Result<PathBuf> {
+        let canon = match path.canonicalize() {
+            Ok(c) => c,
+            // A path that does not exist cannot be proven inside the root.
+            Err(_) if path.is_absolute() && !path.starts_with(&self.root) => {
+                return Err(WorkspaceError::OutsideWorkspace);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if canon.starts_with(&self.root) {
+            Ok(canon)
+        } else {
+            Err(WorkspaceError::OutsideWorkspace)
+        }
+    }
+
+    /// Like [`Self::check`] but refuses the root itself.
+    fn check_not_root(&self, path: &Path) -> Result<PathBuf> {
+        let canon = self.check(path)?;
+        if canon == self.root {
+            Err(WorkspaceError::InvalidName)
+        } else {
+            Ok(canon)
+        }
+    }
+
+    fn validate_name(name: &str) -> Result<&str> {
+        if name.trim().is_empty()
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains("..")
+            || name.starts_with('.')
+        {
+            Err(WorkspaceError::InvalidName)
+        } else {
+            Ok(name)
+        }
+    }
+
+    /// Validates `dir` (an existing directory inside the root) and `name`,
+    /// returning the not-yet-existing target path.
+    fn target_in(&self, dir: &Path, name: &str) -> Result<PathBuf> {
+        let name = Self::validate_name(name)?;
+        let dir = self.check(dir)?;
+        if !dir.is_dir() {
+            return Err(WorkspaceError::InvalidName);
+        }
+        let target = dir.join(name);
+        if target.symlink_metadata().is_ok() {
+            return Err(WorkspaceError::AlreadyExists);
+        }
+        Ok(target)
+    }
+
+    /// Lists the visible tree: directories first, then case-insensitive
+    /// alphabetical; hidden entries excluded; children only of expanded dirs.
+    pub fn list(&self, expanded: &HashSet<PathBuf>) -> Result<Vec<Entry>> {
+        let mut out = Vec::new();
+        self.list_into(&self.root, 0, expanded, &mut out, true)?;
+        Ok(out)
+    }
+
+    fn list_into(
+        &self,
+        dir: &Path,
+        depth: usize,
+        expanded: &HashSet<PathBuf>,
+        out: &mut Vec<Entry>,
+        top: bool,
+    ) -> Result<()> {
+        let rd = match fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(e) if top => return Err(e.into()),
+            // An unreadable subdirectory just shows no children.
+            Err(_) => return Ok(()),
+        };
+        let mut items: Vec<Entry> = rd
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let name = e.file_name().into_string().ok()?;
+                if name.starts_with('.') {
+                    return None;
+                }
+                let path = e.path();
+                let is_dir = fs::metadata(&path).map(|m| m.is_dir()).unwrap_or(false);
+                Some(Entry {
+                    path,
+                    name,
+                    is_dir,
+                    depth,
+                })
+            })
+            .collect();
+        items.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        for item in items {
+            let descend = item.is_dir && expanded.contains(&item.path);
+            let path = item.path.clone();
+            out.push(item);
+            if descend {
+                self.list_into(&path, depth + 1, expanded, out, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Creates an empty file in `dir`, appending `.sql` when `name` has no
+    /// extension.
+    pub fn create_file(&self, dir: &Path, name: &str) -> Result<PathBuf> {
+        let mut name = name.trim().to_string();
+        Self::validate_name(&name)?;
+        if Path::new(&name).extension().is_none() {
+            name.push_str(".sql");
+        }
+        let target = self.target_in(dir, &name)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)?;
+        Ok(target)
+    }
+
+    /// Creates a directory in `dir`.
+    pub fn create_dir(&self, dir: &Path, name: &str) -> Result<PathBuf> {
+        let target = self.target_in(dir, name.trim())?;
+        fs::create_dir(&target)?;
+        Ok(target)
+    }
+
+    /// Renames `path` (within its directory) to `new_name`.
+    pub fn rename(&self, path: &Path, new_name: &str) -> Result<PathBuf> {
+        let from = self.check_not_root(path)?;
+        let parent = from.parent().ok_or(WorkspaceError::OutsideWorkspace)?;
+        let target = self.target_in(parent, new_name.trim())?;
+        fs::rename(&from, &target)?;
+        Ok(target)
+    }
+
+    /// Deletes a file, or a directory recursively. The root cannot be deleted.
+    pub fn delete(&self, path: &Path) -> Result<()> {
+        let p = self.check_not_root(path)?;
+        if p.is_dir() {
+            fs::remove_dir_all(p)?;
+        } else {
+            fs::remove_file(p)?;
+        }
+        Ok(())
+    }
+
+    /// Reads a UTF-8 file, normalizing CRLF to `\n`.
+    pub fn read(&self, path: &Path) -> Result<LoadedFile> {
+        let p = self.check(path)?;
+        let bytes = fs::read(p)?;
+        let raw = String::from_utf8(bytes).map_err(|_| WorkspaceError::NotUtf8)?;
+        let crlf = raw.contains("\r\n");
+        let text = if crlf { raw.replace("\r\n", "\n") } else { raw };
+        Ok(LoadedFile { text, crlf })
+    }
+
+    /// Atomically writes `text` (using `\n` internally) to `path`, converting
+    /// to CRLF when `crlf` is set.
+    pub fn write(&self, path: &Path, text: &str, crlf: bool) -> Result<()> {
+        let p = self.check(path)?;
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(WorkspaceError::InvalidName)?;
+        let tmp = p.with_file_name(format!(".{name}.tmp"));
+        let data = if crlf {
+            text.replace('\n', "\r\n")
+        } else {
+            text.to_string()
+        };
+        let res = fs::write(&tmp, data).and_then(|_| fs::rename(&tmp, &p));
+        if let Err(e) = res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::path::Path;
+
+    fn ws() -> (tempfile::TempDir, Workspace) {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(dir.path().to_path_buf()).unwrap();
+        (dir, ws)
+    }
+
+    fn names(v: &[Entry]) -> Vec<&str> {
+        v.iter().map(|e| e.name.as_str()).collect()
+    }
+
+    #[test]
+    fn list_dirs_first_sorted_hidden_excluded() {
+        let (d, ws) = ws();
+        std::fs::write(d.path().join("b.sql"), "").unwrap();
+        std::fs::write(d.path().join("A.sql"), "").unwrap();
+        std::fs::write(d.path().join(".hidden"), "").unwrap();
+        std::fs::create_dir(d.path().join("zdir")).unwrap();
+        let list = ws.list(&HashSet::new()).unwrap();
+        assert_eq!(names(&list), ["zdir", "A.sql", "b.sql"]);
+    }
+
+    #[test]
+    fn expanded_dir_shows_children_with_depth() {
+        let (d, ws) = ws();
+        std::fs::create_dir(d.path().join("zdir")).unwrap();
+        std::fs::write(d.path().join("zdir/x.sql"), "").unwrap();
+        std::fs::write(d.path().join("a.sql"), "").unwrap();
+        let mut exp = HashSet::new();
+        exp.insert(ws.root().join("zdir"));
+        let list = ws.list(&exp).unwrap();
+        assert_eq!(names(&list), ["zdir", "x.sql", "a.sql"]);
+        assert_eq!(list[1].depth, 1);
+        assert_eq!(list[0].depth, 0);
+    }
+
+    #[test]
+    fn create_file_adds_extension_and_rejects_duplicate() {
+        let (_d, ws) = ws();
+        let root = ws.root().to_path_buf();
+        let p = ws.create_file(&root, "q").unwrap();
+        assert_eq!(p.file_name().unwrap(), "q.sql");
+        assert!(p.exists());
+        assert!(matches!(
+            ws.create_file(&root, "q"),
+            Err(WorkspaceError::AlreadyExists)
+        ));
+    }
+
+    #[test]
+    fn rejects_escape_and_bad_names() {
+        let (_d, ws) = ws();
+        let root = ws.root().to_path_buf();
+        for bad in ["../x", "a/b", "a\\b", "", "  ", ".hid", ".."] {
+            assert!(
+                matches!(ws.create_file(&root, bad), Err(WorkspaceError::InvalidName)),
+                "{bad:?}"
+            );
+        }
+        assert!(matches!(
+            ws.rename(Path::new("/etc/passwd"), "x"),
+            Err(WorkspaceError::OutsideWorkspace)
+        ));
+        assert!(matches!(
+            ws.delete(&root),
+            Err(WorkspaceError::OutsideWorkspace | WorkspaceError::InvalidName)
+        ));
+        assert!(matches!(
+            ws.create_dir(Path::new("/tmp"), "x"),
+            Err(WorkspaceError::OutsideWorkspace)
+        ));
+    }
+
+    #[test]
+    fn rename_and_delete() {
+        let (_d, ws) = ws();
+        let root = ws.root().to_path_buf();
+        let f = ws.create_file(&root, "a").unwrap();
+        let g = ws.rename(&f, "b.sql").unwrap();
+        assert!(!f.exists() && g.exists());
+        let dir = ws.create_dir(&root, "sub").unwrap();
+        ws.create_file(&dir, "n").unwrap();
+        ws.delete(&dir).unwrap();
+        assert!(!dir.exists());
+        ws.delete(&g).unwrap();
+        assert!(ws.list(&HashSet::new()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn crlf_roundtrip() {
+        let (d, ws) = ws();
+        let p = d.path().join("c.sql");
+        std::fs::write(&p, b"a\r\nb\r\n").unwrap();
+        let f = ws.read(&p).unwrap();
+        assert_eq!(f.text, "a\nb\n");
+        assert!(f.crlf);
+        ws.write(&p, &f.text, true).unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"a\r\nb\r\n");
+        assert!(!d.path().join(".c.sql.tmp").exists());
+        ws.write(&p, "x\n", false).unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"x\n");
+    }
+
+    #[test]
+    fn non_utf8_is_error() {
+        let (d, ws) = ws();
+        let p = d.path().join("bin.sql");
+        std::fs::write(&p, [0xff, 0xfe]).unwrap();
+        assert!(matches!(ws.read(&p), Err(WorkspaceError::NotUtf8)));
+    }
+}

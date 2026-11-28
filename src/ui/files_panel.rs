@@ -1,0 +1,331 @@
+//! Files panel: state, key handling and the widget.
+//!
+//! Prompts and confirmations are the app's job; this module only reports
+//! what the user asked for through [`FilesAction`].
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Borders, Widget};
+
+use crate::i18n::{tr, Msg};
+use crate::ui::theme::Theme;
+use crate::workspace::{Entry, Workspace};
+
+/// What the user asked the app to do from the Files panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilesAction {
+    /// Nothing to do.
+    None,
+    /// Open this file in an editor tab.
+    Open(PathBuf),
+    /// Prompt for a new file name inside `dir`.
+    NewFile {
+        /// Target directory.
+        dir: PathBuf,
+    },
+    /// Prompt for a new directory name inside `dir`.
+    NewDir {
+        /// Target directory.
+        dir: PathBuf,
+    },
+    /// Prompt for a new name for this path.
+    Rename(PathBuf),
+    /// Confirm and delete this path.
+    Delete(PathBuf),
+}
+
+/// Selection and expansion state of the Files panel.
+#[derive(Debug, Default, Clone)]
+pub struct FilesPanelState {
+    /// Expanded directories.
+    pub expanded: HashSet<PathBuf>,
+    /// Index of the selected entry.
+    pub selected: usize,
+    /// Visible entries.
+    pub entries: Vec<Entry>,
+    root: PathBuf,
+}
+
+impl FilesPanelState {
+    /// Re-reads the workspace, keeping the same path selected when possible.
+    pub fn refresh(&mut self, ws: &Workspace) {
+        let prev = self.entries.get(self.selected).map(|e| e.path.clone());
+        self.root = ws.root().to_path_buf();
+        self.entries = ws.list(&self.expanded).unwrap_or_default();
+        self.selected = prev
+            .and_then(|p| self.entries.iter().position(|e| e.path == p))
+            .unwrap_or(self.selected);
+        self.clamp();
+    }
+
+    fn clamp(&mut self) {
+        self.selected = self.selected.min(self.entries.len().saturating_sub(1));
+    }
+
+    /// Moves the selection by `delta`, clamped to the list.
+    pub fn move_selection(&mut self, delta: isize) {
+        let max = self.entries.len().saturating_sub(1) as isize;
+        self.selected = (self.selected as isize + delta).clamp(0, max) as usize;
+    }
+
+    /// Expands/collapses a directory, or opens a file.
+    pub fn toggle_selected(&mut self) -> FilesAction {
+        let Some(e) = self.entries.get(self.selected) else {
+            return FilesAction::None;
+        };
+        if !e.is_dir {
+            return FilesAction::Open(e.path.clone());
+        }
+        let path = e.path.clone();
+        if !self.expanded.remove(&path) {
+            self.expanded.insert(path);
+        }
+        self.rebuild();
+        FilesAction::None
+    }
+
+    /// Re-lists after a local expansion change, keeping the selection.
+    fn rebuild(&mut self) {
+        let prev = self.entries.get(self.selected).map(|e| e.path.clone());
+        if self.root.as_os_str().is_empty() {
+            return;
+        }
+        if let Ok(ws) = Workspace::new(self.root.clone()) {
+            self.entries = ws.list(&self.expanded).unwrap_or_default();
+        }
+        self.selected = prev
+            .and_then(|p| self.entries.iter().position(|e| e.path == p))
+            .unwrap_or(self.selected);
+        self.clamp();
+    }
+
+    fn select_parent(&mut self) {
+        let Some(e) = self.entries.get(self.selected) else {
+            return;
+        };
+        if e.depth == 0 {
+            return;
+        }
+        let depth = e.depth;
+        if let Some(i) = self.entries[..self.selected]
+            .iter()
+            .rposition(|p| p.depth < depth)
+        {
+            self.selected = i;
+        }
+    }
+
+    fn target_dir(&self) -> PathBuf {
+        match self.entries.get(self.selected) {
+            Some(e) if e.is_dir => e.path.clone(),
+            Some(e) => e
+                .path
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| self.root.clone()),
+            None => self.root.clone(),
+        }
+    }
+
+    /// Handles a key press and reports the requested action.
+    pub fn handle_key(&mut self, key: KeyEvent) -> FilesAction {
+        if key.kind == KeyEventKind::Release {
+            return FilesAction::None;
+        }
+        let sel = self.entries.get(self.selected).cloned();
+        match key.code {
+            KeyCode::Up => self.move_selection(-1),
+            KeyCode::Down => self.move_selection(1),
+            KeyCode::Enter => return self.toggle_selected(),
+            KeyCode::Right => {
+                if let Some(e) = &sel {
+                    if !e.is_dir || !self.expanded.contains(&e.path) {
+                        return self.toggle_selected();
+                    }
+                }
+            }
+            KeyCode::Left => {
+                if let Some(e) = &sel {
+                    if e.is_dir && self.expanded.contains(&e.path) {
+                        self.toggle_selected();
+                    } else {
+                        self.select_parent();
+                    }
+                }
+            }
+            KeyCode::Char('a') => {
+                return FilesAction::NewFile {
+                    dir: self.target_dir(),
+                }
+            }
+            KeyCode::Char('A') => {
+                return FilesAction::NewDir {
+                    dir: self.target_dir(),
+                }
+            }
+            KeyCode::Char('r') => {
+                if let Some(e) = sel {
+                    return FilesAction::Rename(e.path);
+                }
+            }
+            KeyCode::Char('d') => {
+                if let Some(e) = sel {
+                    return FilesAction::Delete(e.path);
+                }
+            }
+            _ => {}
+        }
+        FilesAction::None
+    }
+}
+
+/// Widget drawing the Files panel.
+pub struct FilesPanel<'a> {
+    /// State to render.
+    pub state: &'a FilesPanelState,
+    /// Whether the panel has focus.
+    pub focused: bool,
+    /// Color theme.
+    pub theme: &'a Theme,
+}
+
+impl Widget for FilesPanel<'_> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        let t = self.theme;
+        let border = if self.focused {
+            t.border_focused
+        } else {
+            t.border
+        };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(border))
+            .title(Span::styled(
+                format!(" {} ", tr(Msg::FilesTitle)),
+                Style::default().fg(t.accent),
+            ));
+        let inner = block.inner(area);
+        block.render(area, buf);
+        if inner.height == 0 || inner.width == 0 {
+            return;
+        }
+        let s = self.state;
+        if s.entries.is_empty() {
+            Line::styled(tr(Msg::FilesEmpty), Style::default().fg(t.dim)).render(inner, buf);
+            return;
+        }
+        let h = inner.height as usize;
+        let offset = (s.selected + 1).saturating_sub(h);
+        for (row, (i, e)) in s
+            .entries
+            .iter()
+            .enumerate()
+            .skip(offset)
+            .take(h)
+            .enumerate()
+        {
+            let marker = if !e.is_dir {
+                "  "
+            } else if s.expanded.contains(&e.path) {
+                "▾ "
+            } else {
+                "▸ "
+            };
+            let text = format!("{}{}{}", "  ".repeat(e.depth), marker, e.name);
+            let fg = if e.is_dir { t.accent } else { t.text };
+            let mut style = Style::default().fg(fg);
+            if e.is_dir {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            let rect = Rect::new(inner.x, inner.y + row as u16, inner.width, 1);
+            if i == s.selected && self.focused {
+                buf.set_style(rect, Style::default().bg(t.selection_bg));
+                style = style.bg(t.selection_bg);
+            }
+            Line::styled(text, style).render(rect, buf);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::Workspace;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn key(c: KeyCode) -> KeyEvent {
+        KeyEvent::new(c, KeyModifiers::NONE)
+    }
+
+    fn setup() -> (tempfile::TempDir, Workspace, FilesPanelState) {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(d.path().to_path_buf()).unwrap();
+        std::fs::create_dir(ws.root().join("zdir")).unwrap();
+        std::fs::write(ws.root().join("zdir/x.sql"), "").unwrap();
+        std::fs::write(ws.root().join("a.sql"), "").unwrap();
+        let mut st = FilesPanelState::default();
+        st.refresh(&ws);
+        (d, ws, st)
+    }
+
+    #[test]
+    fn panel_left_on_child_selects_parent() {
+        let (_d, ws, mut st) = setup();
+        assert_eq!(st.handle_key(key(KeyCode::Enter)), FilesAction::None);
+        st.refresh(&ws);
+        st.move_selection(1);
+        assert_eq!(st.entries[st.selected].name, "x.sql");
+        st.handle_key(key(KeyCode::Left));
+        assert_eq!(st.entries[st.selected].name, "zdir");
+    }
+
+    #[test]
+    fn enter_on_file_opens_and_actions() {
+        let (_d, ws, mut st) = setup();
+        st.move_selection(1);
+        let a = ws.root().join("a.sql");
+        assert_eq!(
+            st.handle_key(key(KeyCode::Enter)),
+            FilesAction::Open(a.clone())
+        );
+        assert_eq!(
+            st.handle_key(key(KeyCode::Char('a'))),
+            FilesAction::NewFile {
+                dir: ws.root().to_path_buf()
+            }
+        );
+        assert_eq!(
+            st.handle_key(key(KeyCode::Char('d'))),
+            FilesAction::Delete(a.clone())
+        );
+        assert_eq!(
+            st.handle_key(key(KeyCode::Char('r'))),
+            FilesAction::Rename(a)
+        );
+        st.move_selection(-1);
+        assert_eq!(
+            st.handle_key(key(KeyCode::Char('A'))),
+            FilesAction::NewDir {
+                dir: ws.root().join("zdir")
+            }
+        );
+    }
+
+    #[test]
+    fn refresh_keeps_selection_on_same_path() {
+        let (_d, ws, mut st) = setup();
+        st.move_selection(1);
+        std::fs::write(ws.root().join("0.sql"), "").unwrap();
+        st.refresh(&ws);
+        assert_eq!(st.entries[st.selected].name, "a.sql");
+        st.move_selection(100);
+        assert_eq!(st.selected, st.entries.len() - 1);
+    }
+}

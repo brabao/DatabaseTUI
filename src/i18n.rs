@@ -49,6 +49,10 @@ pub fn detect(config_language: Option<&str>, env_lang: Option<&str>) -> Locale {
 pub enum Msg {
     /// Shown instead of the UI when the terminal is smaller than 80x24.
     TerminalTooSmall,
+    /// Title of the Files panel.
+    FilesTitle,
+    /// Hint shown when the workspace has no files.
+    FilesEmpty,
 }
 
 /// Returns the text for `msg` in the current locale.
@@ -56,6 +60,10 @@ pub fn tr(msg: Msg) -> &'static str {
     match (locale(), msg) {
         (Locale::En, Msg::TerminalTooSmall) => "Terminal too small (min. 80×24)",
         (Locale::PtBr, Msg::TerminalTooSmall) => "Terminal pequeno demais (mín. 80×24)",
+        (Locale::En, Msg::FilesTitle) => "Files",
+        (Locale::PtBr, Msg::FilesTitle) => "Arquivos",
+        (Locale::En, Msg::FilesEmpty) => "No files. Press a to create one.",
+        (Locale::PtBr, Msg::FilesEmpty) => "Sem arquivos. Tecle a para criar.",
     }
 }
 
