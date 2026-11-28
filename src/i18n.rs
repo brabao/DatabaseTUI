@@ -101,6 +101,42 @@ pub enum Msg {
     ResultHint,
     /// Prefix of an error message in the result panel.
     ResultErrorPrefix,
+    /// Key help: run statement.
+    KeyRun,
+    /// Key help: cancel run.
+    KeyCancel,
+    /// Key help: choose connection.
+    KeyConnection,
+    /// Key help: new console.
+    KeyNewConsole,
+    /// Key help: close tab.
+    KeyCloseTab,
+    /// Key help: next tab.
+    KeyNextTab,
+    /// Key help: previous tab.
+    KeyPrevTab,
+    /// Key help: save.
+    KeySave,
+    /// Key help: quit.
+    KeyQuit,
+    /// Key help: help.
+    KeyHelp,
+    /// Key help: toggle files.
+    KeyToggleFiles,
+    /// Key help: toggle databases.
+    KeyToggleDatabases,
+    /// Key help: toggle result.
+    KeyToggleResult,
+    /// Key help: toggle output.
+    KeyToggleOutput,
+    /// Key help: editor fullscreen.
+    KeyFullscreen,
+    /// Key help: cycle focus (outside editor).
+    KeyFocusCycle,
+    /// Key help: move focus.
+    KeyFocusMove,
+    /// Key help: back to editor.
+    KeyBackToEditor,
 }
 
 /// Returns the text for `msg` in the current locale.
@@ -157,6 +193,42 @@ pub fn tr(msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::OutputCancelled) => "cancelada",
         (Locale::En, Msg::ResultErrorPrefix) => "Error: ",
         (Locale::PtBr, Msg::ResultErrorPrefix) => "Erro: ",
+        (Locale::En, Msg::KeyRun) => "Run statement",
+        (Locale::PtBr, Msg::KeyRun) => "Executar",
+        (Locale::En, Msg::KeyCancel) => "Cancel run",
+        (Locale::PtBr, Msg::KeyCancel) => "Cancelar execução",
+        (Locale::En, Msg::KeyConnection) => "Choose connection",
+        (Locale::PtBr, Msg::KeyConnection) => "Escolher conexão",
+        (Locale::En, Msg::KeyNewConsole) => "New console",
+        (Locale::PtBr, Msg::KeyNewConsole) => "Novo console",
+        (Locale::En, Msg::KeyCloseTab) => "Close tab",
+        (Locale::PtBr, Msg::KeyCloseTab) => "Fechar aba",
+        (Locale::En, Msg::KeyNextTab) => "Next tab",
+        (Locale::PtBr, Msg::KeyNextTab) => "Próxima aba",
+        (Locale::En, Msg::KeyPrevTab) => "Previous tab",
+        (Locale::PtBr, Msg::KeyPrevTab) => "Aba anterior",
+        (Locale::En, Msg::KeySave) => "Save",
+        (Locale::PtBr, Msg::KeySave) => "Salvar",
+        (Locale::En, Msg::KeyQuit) => "Quit",
+        (Locale::PtBr, Msg::KeyQuit) => "Sair",
+        (Locale::En, Msg::KeyHelp) => "Help",
+        (Locale::PtBr, Msg::KeyHelp) => "Ajuda",
+        (Locale::En, Msg::KeyToggleFiles) => "Toggle Files",
+        (Locale::PtBr, Msg::KeyToggleFiles) => "Alternar Arquivos",
+        (Locale::En, Msg::KeyToggleDatabases) => "Toggle Databases",
+        (Locale::PtBr, Msg::KeyToggleDatabases) => "Alternar Bancos",
+        (Locale::En, Msg::KeyToggleResult) => "Toggle Result",
+        (Locale::PtBr, Msg::KeyToggleResult) => "Alternar Resultado",
+        (Locale::En, Msg::KeyToggleOutput) => "Toggle Output",
+        (Locale::PtBr, Msg::KeyToggleOutput) => "Alternar Saída",
+        (Locale::En, Msg::KeyFullscreen) => "Editor fullscreen",
+        (Locale::PtBr, Msg::KeyFullscreen) => "Editor em tela cheia",
+        (Locale::En, Msg::KeyFocusCycle) => "Cycle focus (outside editor)",
+        (Locale::PtBr, Msg::KeyFocusCycle) => "Mudar foco (fora do editor)",
+        (Locale::En, Msg::KeyFocusMove) => "Move focus",
+        (Locale::PtBr, Msg::KeyFocusMove) => "Mover foco",
+        (Locale::En, Msg::KeyBackToEditor) => "Back to editor",
+        (Locale::PtBr, Msg::KeyBackToEditor) => "Voltar ao editor",
     }
 }
 

@@ -1,0 +1,61 @@
+//! Global key bindings table: the source for the help modal and the status bar.
+
+use crate::i18n::Msg;
+
+/// Every global shortcut as `(key label, action text)`. The key label is a
+/// literal; the action is translated through i18n.
+pub const GLOBAL_KEYS: &[(&str, Msg)] = &[
+    ("F5 / Ctrl+Enter", Msg::KeyRun),
+    ("F9", Msg::KeyCancel),
+    ("F6", Msg::KeyConnection),
+    ("Ctrl+T", Msg::KeyNewConsole),
+    ("Ctrl+W", Msg::KeyCloseTab),
+    ("Ctrl+PgDn", Msg::KeyNextTab),
+    ("Ctrl+PgUp", Msg::KeyPrevTab),
+    ("Ctrl+S", Msg::KeySave),
+    ("Ctrl+Q", Msg::KeyQuit),
+    ("F12 / ?", Msg::KeyHelp),
+    ("F1 / Alt+1", Msg::KeyToggleFiles),
+    ("F2 / Alt+2", Msg::KeyToggleDatabases),
+    ("F3 / Alt+3", Msg::KeyToggleResult),
+    ("F4 / Alt+4", Msg::KeyToggleOutput),
+    ("F11 / Alt+m", Msg::KeyFullscreen),
+    ("Tab / Shift+Tab", Msg::KeyFocusCycle),
+    ("Alt+←→↑↓", Msg::KeyFocusMove),
+    ("Esc", Msg::KeyBackToEditor),
+];
+
+/// Key labels (in [`GLOBAL_KEYS`]) shown in the status-bar hint.
+const HINT_KEYS: &[&str] = &["F5 / Ctrl+Enter", "F6", "Ctrl+T", "F12 / ?", "Ctrl+Q"];
+
+/// Builds the status-bar hint from a few [`GLOBAL_KEYS`] entries.
+pub fn status_hint() -> String {
+    GLOBAL_KEYS
+        .iter()
+        .filter(|(k, _)| HINT_KEYS.contains(k))
+        .map(|(k, m)| format!("{k} {}", crate::i18n::tr(*m)))
+        .collect::<Vec<_>>()
+        .join("  ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::tr;
+
+    #[test]
+    fn keys_are_unique_and_translated() {
+        for (i, (k, m)) in GLOBAL_KEYS.iter().enumerate() {
+            assert!(!tr(*m).is_empty());
+            assert!(GLOBAL_KEYS[i + 1..].iter().all(|(k2, _)| k2 != k));
+        }
+    }
+
+    #[test]
+    fn hint_contains_run_and_quit() {
+        let h = status_hint();
+        assert!(h.contains(&format!("F5 / Ctrl+Enter {}", tr(Msg::KeyRun))));
+        assert!(h.contains(tr(Msg::KeyQuit)));
+        assert_eq!(HINT_KEYS.len(), h.split("  ").count());
+    }
+}
