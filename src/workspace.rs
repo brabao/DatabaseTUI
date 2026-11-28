@@ -252,8 +252,19 @@ impl Workspace {
 
     /// Atomically writes `text` (using `\n` internally) to `path`, converting
     /// to CRLF when `crlf` is set.
+    ///
+    /// A file deleted behind our back is recreated as long as its folder is
+    /// still inside the root. The data goes to a fresh `.<name>.tmp` (never
+    /// an existing one, which could be a planted link) that replaces the file
+    /// with a rename; the file's permissions are kept.
     pub fn write(&self, path: &Path, text: &str, crlf: bool) -> Result<()> {
-        let p = self.check(path)?;
+        let p = match self.check(path) {
+            Ok(p) => p,
+            Err(WorkspaceError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.check_entry(path)?
+            }
+            Err(e) => return Err(e),
+        };
         let name = p
             .file_name()
             .and_then(|n| n.to_str())
@@ -264,13 +275,33 @@ impl Workspace {
         } else {
             text.to_string()
         };
-        let res = fs::write(&tmp, data).and_then(|_| fs::rename(&tmp, &p));
+        let perms = fs::metadata(&p).ok().map(|m| m.permissions());
+        // A leftover temp file (or link) is removed, never written through.
+        match fs::remove_file(&tmp) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        let res = write_new(&tmp, data.as_bytes(), perms).and_then(|_| fs::rename(&tmp, &p));
         if let Err(e) = res {
             let _ = fs::remove_file(&tmp);
             return Err(e.into());
         }
         Ok(())
     }
+}
+
+/// Writes `data` to a file that must not exist yet, applying `perms`.
+fn write_new(path: &Path, data: &[u8], perms: Option<fs::Permissions>) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    f.write_all(data)?;
+    if let Some(perms) = perms {
+        f.set_permissions(perms)?;
+    }
+    f.sync_all()
 }
 
 #[cfg(test)]
@@ -467,6 +498,71 @@ mod tests {
             let list = ws.list(&exp).unwrap();
             assert_eq!(names(&list), ["good", "real"]);
             assert!(list[0].is_dir);
+        }
+    }
+
+    #[test]
+    fn write_recreates_a_file_deleted_externally() {
+        let (d, ws) = ws();
+        let p = ws.root().join("gone.sql");
+        std::fs::write(&p, "old").unwrap();
+        std::fs::remove_file(&p).unwrap();
+        ws.write(&p, "new", false).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "new");
+        assert!(!d.path().join(".gone.sql.tmp").exists());
+        // The parent is still validated: no writing into a missing folder or
+        // outside the root.
+        assert!(ws
+            .write(&ws.root().join("nodir/x.sql"), "x", false)
+            .is_err());
+        let o = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            ws.write(&o.path().join("x.sql"), "x", false),
+            Err(WorkspaceError::OutsideWorkspace)
+        ));
+        assert!(!o.path().join("x.sql").exists());
+    }
+
+    #[test]
+    fn write_replaces_a_stale_temp_file() {
+        let (_d, ws) = ws();
+        let p = ws.root().join("s.sql");
+        std::fs::write(&p, "old").unwrap();
+        std::fs::write(ws.root().join(".s.sql.tmp"), "stale leftovers").unwrap();
+        ws.write(&p, "new", false).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "new");
+        assert!(!ws.root().join(".s.sql.tmp").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_does_not_follow_a_planted_temp_link() {
+        use std::os::unix::fs::symlink;
+        let (_d, ws) = ws();
+        let o = tempfile::tempdir().unwrap();
+        let victim = o.path().join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        let p = ws.root().join("a.sql");
+        std::fs::write(&p, "old").unwrap();
+        symlink(&victim, ws.root().join(".a.sql.tmp")).unwrap();
+        ws.write(&p, "new", false).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "new");
+        assert!(!p.symlink_metadata().unwrap().file_type().is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_preserves_the_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, ws) = ws();
+        let p = ws.root().join("m.sql");
+        std::fs::write(&p, "old").unwrap();
+        for mode in [0o600, 0o640] {
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+            ws.write(&p, "new", false).unwrap();
+            let got = p.metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!(got, mode, "{got:o}");
         }
     }
 
