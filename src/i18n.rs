@@ -49,6 +49,26 @@ pub fn detect(config_language: Option<&str>, env_lang: Option<&str>) -> Locale {
 pub enum Msg {
     /// Shown instead of the UI when the terminal is smaller than 80x24.
     TerminalTooSmall,
+    /// Title of the Output panel.
+    OutputTitle,
+    /// Hint shown when no query has been executed yet.
+    OutputEmpty,
+    /// Title suffix shown while the Output panel is filtered by connection.
+    OutputFilterConnection,
+    /// Summary of a SELECT: rows returned.
+    OutputRows,
+    /// Summary of an INSERT: rows inserted.
+    OutputInserted,
+    /// Summary of an UPDATE: rows updated.
+    OutputUpdated,
+    /// Summary of a DELETE: rows deleted.
+    OutputDeleted,
+    /// Summary of a successful statement without a row count.
+    OutputOk,
+    /// Summary of a failed statement.
+    OutputError,
+    /// Summary of a cancelled statement.
+    OutputCancelled,
     /// Title of the Files panel.
     FilesTitle,
     /// Hint shown when the workspace has no files.
@@ -115,6 +135,26 @@ pub fn tr(msg: Msg) -> &'static str {
         (Locale::En | Locale::PtBr, Msg::ResultTitleEmpty) => "Result",
         (Locale::En, Msg::ResultHint) => "No result yet. Press F5 to run.",
         (Locale::PtBr, Msg::ResultHint) => "Sem resultado. Tecle F5 para executar.",
+        (Locale::En, Msg::OutputTitle) => "Output",
+        (Locale::PtBr, Msg::OutputTitle) => "Saída",
+        (Locale::En, Msg::OutputEmpty) => "No queries executed yet.",
+        (Locale::PtBr, Msg::OutputEmpty) => "Nenhuma consulta executada.",
+        (Locale::En, Msg::OutputFilterConnection) => "filter: connection",
+        (Locale::PtBr, Msg::OutputFilterConnection) => "filtro: conexão",
+        (Locale::En, Msg::OutputRows) => "{n} rows",
+        (Locale::PtBr, Msg::OutputRows) => "{n} linhas",
+        (Locale::En, Msg::OutputInserted) => "{n} inserted",
+        (Locale::PtBr, Msg::OutputInserted) => "{n} inseridas",
+        (Locale::En, Msg::OutputUpdated) => "{n} updated",
+        (Locale::PtBr, Msg::OutputUpdated) => "{n} atualizadas",
+        (Locale::En, Msg::OutputDeleted) => "{n} deleted",
+        (Locale::PtBr, Msg::OutputDeleted) => "{n} apagadas",
+        (Locale::En, Msg::OutputOk) => "ok",
+        (Locale::PtBr, Msg::OutputOk) => "ok",
+        (Locale::En, Msg::OutputError) => "error: {msg}",
+        (Locale::PtBr, Msg::OutputError) => "erro: {msg}",
+        (Locale::En, Msg::OutputCancelled) => "cancelled",
+        (Locale::PtBr, Msg::OutputCancelled) => "cancelada",
         (Locale::En, Msg::ResultErrorPrefix) => "Error: ",
         (Locale::PtBr, Msg::ResultErrorPrefix) => "Erro: ",
     }

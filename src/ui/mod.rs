@@ -2,6 +2,7 @@
 
 pub mod db_tree;
 pub mod files_panel;
+pub mod output_panel;
 pub mod result_panel;
 pub mod theme;
 
