@@ -187,12 +187,14 @@ impl EditorView<'_> {
                 let style = style_at(col, fg);
                 if dcol >= left && end <= right && !ch.is_control() {
                     let mut tmp = [0u8; 4];
-                    frame.set_string(
-                        x0 + (dcol - left) as u16,
-                        y,
-                        ch.encode_utf8(&mut tmp),
-                        style,
-                    );
+                    let x = x0 + (dcol - left) as u16;
+                    frame.set_string(x, y, ch.encode_utf8(&mut tmp), style);
+                    if w == 2 {
+                        // `set_string` resets the trailing cell; keep its bg.
+                        if let Some(bg) = style.bg {
+                            frame[(x + 1, y)].set_bg(bg);
+                        }
+                    }
                 } else {
                     // Control char, or a wide char cut by an edge: blanks.
                     for c in dcol.max(left)..end.min(right) {
@@ -419,7 +421,7 @@ mod tests {
     }
 
     #[test]
-    fn never_panics_on_tiny_or_zero_areas_and_wide_clipping() {
+    fn never_panics_on_tiny_or_zero_areas() {
         let mut b = Buffer::from_text("東京東京x\n日本");
         b.set_cursor(Pos { line: 1, col: 2 });
         for (w, h) in [
@@ -434,29 +436,86 @@ mod tests {
         ] {
             let mut st = EditorViewState::default();
             render(&b, w, h, &mut st);
-            // Force a scroll into the middle of a wide char.
-            st.left_col = 1;
             render(&b, w, h, &mut st);
         }
     }
 
     #[test]
+    fn draw_line_never_panics_for_any_clip_window() {
+        let b = Buffer::from_text("東京東京x\n日本");
+        let theme = Theme::default();
+        let view = EditorView {
+            buf: &b,
+            dialect: Dialect::Generic,
+            theme: &theme,
+            focused: true,
+        };
+        for left in 0..12 {
+            for text_w in 1..8 {
+                let mut frame = Frame::empty(Rect::new(0, 0, 20, 3));
+                let st = EditorViewState {
+                    left_col: left,
+                    ..EditorViewState::default()
+                };
+                view.draw_line(&mut frame, &st, 0, (2, 0), text_w, None);
+            }
+        }
+    }
+
+    #[test]
     fn wide_char_cut_by_left_edge_renders_space() {
-        let mut b = Buffer::from_text("東京x");
-        b.set_cursor(Pos { line: 0, col: 0 });
+        // Cursor on line 1 col 3 keeps left_col = 1 valid (no re-scroll).
+        let mut b = Buffer::from_text("東京x\nabcdef");
+        b.set_cursor(Pos { line: 1, col: 3 });
         let mut st = EditorViewState {
             left_col: 1,
             ..EditorViewState::default()
         };
-        // Cursor at col 0 forces left_col back to 0; so move cursor far right
-        // is not possible here. Instead check render never leaves half glyphs
-        // by rendering with cursor at end of a long line.
-        b.set_cursor(Pos { line: 0, col: 3 });
-        let term = render(&b, 5, 1, &mut st);
+        let term = render(&b, 7, 2, &mut st);
+        assert_eq!(st.left_col, 1, "scroll must not have moved");
         let buf = term.backend().buffer();
-        for x in 0..5 {
-            assert_ne!(buf[(x, 0)].symbol(), "");
-            let _ = &buf[(x, 0)];
-        }
+        // Text starts at x = 2. Column 0 is the right half of 東: blank.
+        assert_eq!(buf[(2, 0)].symbol(), " ");
+        // 京 occupies display columns 2..4 -> screen cells 3..5.
+        assert_eq!(buf[(3, 0)].symbol(), "京");
+        assert_eq!(buf[(5, 0)].symbol(), "x");
+    }
+
+    #[test]
+    fn wide_char_cut_by_right_edge_renders_space() {
+        let mut b = Buffer::from_text("東京x\nabc");
+        b.set_cursor(Pos { line: 1, col: 0 });
+        let mut st = EditorViewState::default();
+        // Width 5 = gutter 2 + 3 text cells: 東 fits, 京 is cut.
+        let term = render(&b, 5, 2, &mut st);
+        assert_eq!(st.left_col, 0);
+        let buf = term.backend().buffer();
+        assert_eq!(buf[(2, 0)].symbol(), "東");
+        assert_eq!(buf[(4, 0)].symbol(), " ");
+    }
+
+    #[test]
+    fn wide_glyph_background_covers_both_cells() {
+        let mut b = Buffer::from_text("東京");
+        b.set_cursor(Pos { line: 0, col: 0 });
+        b.extend_selection_to(Pos { line: 0, col: 1 });
+        let mut st = EditorViewState::default();
+        let theme = Theme::default();
+        // Render straight into a ratatui buffer: the terminal backend's diff
+        // skips the trailing cell of wide glyphs.
+        let mut buf = Frame::empty(Rect::new(0, 0, 10, 1));
+        let view = EditorView {
+            buf: &b,
+            dialect: Dialect::Generic,
+            theme: &theme,
+            focused: true,
+        };
+        view.render(buf.area, &mut buf, &mut st);
+        assert_eq!(buf[(2, 0)].symbol(), "東");
+        assert_eq!(buf[(2, 0)].bg, theme.selection_bg);
+        assert_eq!(buf[(3, 0)].bg, theme.selection_bg);
+        // 京 is unselected on the cursor line: both cells use the line bg.
+        assert_eq!(buf[(4, 0)].bg, theme.cursor_line_bg);
+        assert_eq!(buf[(5, 0)].bg, theme.cursor_line_bg);
     }
 }
