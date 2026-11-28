@@ -346,6 +346,129 @@ fn cancel_pending_page() {
     );
     assert_eq!(row_count(&evs, 1), 0);
     assert_quiet(&rx);
+
+    exec(&h, 2, &["SELECT 1"]);
+    let evs = collect_until(&rx, |e| is_end(e, 2), TIMEOUT);
+    assert!(is_done(evs.last().unwrap(), 2), "{evs:?}");
+    assert_eq!(all_rows(&evs, 2), vec![vec![Value::Int(1)]]);
+}
+
+#[test]
+fn cancel_sent_right_after_execute() {
+    let rt = Runtime::new().unwrap();
+    let (_d, path) = make_db(&rt);
+    let (h, rx) = start(&rt, &path);
+    // No sleep: the cancel may arrive before SQLite starts the statement.
+    exec(&h, 1, &[LONG_QUERY, "SELECT 2"]);
+    h.send(SessionCommand::Cancel);
+    let evs = collect_until(&rx, |e| is_end(e, 1), TIMEOUT);
+    assert!(
+        matches!(
+            evs.last().unwrap(),
+            SessionEvent::Failed {
+                run_id: 1,
+                index: 0,
+                error: DbError::Cancelled,
+                ..
+            }
+        ),
+        "{evs:?}"
+    );
+    assert_quiet(&rx);
+
+    exec(&h, 2, &["SELECT 1"]);
+    let evs = collect_until(&rx, |e| is_end(e, 2), TIMEOUT);
+    assert!(is_done(evs.last().unwrap(), 2), "{evs:?}");
+}
+
+#[test]
+fn close_sent_right_after_execute_stops_worker() {
+    let rt = Runtime::new().unwrap();
+    let (_d, path) = make_db(&rt);
+    let (h, rx) = start(&rt, &path);
+    exec(&h, 1, &[LONG_QUERY]);
+    h.send(SessionCommand::Close);
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(_) => {}
+            // The worker task ended and dropped its events sender.
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => panic!("worker did not stop"),
+        }
+    }
+}
+
+#[test]
+fn cancelled_insert_reports_what_happened() {
+    let rt = Runtime::new().unwrap();
+    let (_d, path) = make_db(&rt);
+    let (h, rx) = start(&rt, &path);
+    exec(&h, 1, &["INSERT INTO n VALUES (-5)"]);
+    h.send(SessionCommand::Cancel);
+    let evs = collect_until(&rx, |e| is_end(e, 1), TIMEOUT);
+    // Either outcome is legal depending on timing; it must match the data.
+    let committed = match evs.last().unwrap() {
+        SessionEvent::Done { summary, .. } => {
+            assert_eq!(summary.rows_affected, Some(1));
+            true
+        }
+        SessionEvent::Failed {
+            error: DbError::Cancelled,
+            ..
+        } => false,
+        other => panic!("{other:?}"),
+    };
+    exec(&h, 2, &["SELECT count(*) FROM n WHERE x = -5"]);
+    let evs = collect_until(&rx, |e| is_end(e, 2), TIMEOUT);
+    assert_eq!(
+        all_rows(&evs, 2),
+        vec![vec![Value::Int(i64::from(committed))]],
+        "outcome said committed={committed}"
+    );
+}
+
+#[test]
+fn new_execute_cancels_running_statement() {
+    let rt = Runtime::new().unwrap();
+    let (_d, path) = make_db(&rt);
+    let (h, rx) = start(&rt, &path);
+    exec(&h, 1, &[LONG_QUERY, "SELECT 2"]);
+    collect_until(
+        &rx,
+        |e| matches!(e, SessionEvent::Started { run_id: 1, .. }),
+        TIMEOUT,
+    );
+    std::thread::sleep(Duration::from_millis(200));
+
+    exec(&h, 2, &["SELECT 42"]);
+    let evs = collect_until(&rx, |e| is_end(e, 2), TIMEOUT);
+    assert!(
+        matches!(
+            &evs[0],
+            SessionEvent::Failed {
+                run_id: 1,
+                index: 0,
+                error: DbError::Cancelled,
+                ..
+            }
+        ),
+        "{evs:?}"
+    );
+    assert!(
+        matches!(
+            &evs[1],
+            SessionEvent::Started {
+                run_id: 2,
+                index: 0,
+                ..
+            }
+        ),
+        "{evs:?}"
+    );
+    assert!(is_done(evs.last().unwrap(), 2), "{evs:?}");
+    assert_eq!(all_rows(&evs, 2), vec![vec![Value::Int(42)]]);
+    assert_quiet(&rx);
 }
 
 #[test]

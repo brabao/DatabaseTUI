@@ -29,25 +29,48 @@
 //! A result whose size is an exact multiple of [`PAGE_SIZE`] completes without
 //! an extra `FetchMore` when the driver has already finished.
 //!
-//! [`SessionCommand::Cancel`] interrupts the running statement and the run
-//! ends with `Failed { error: Cancelled }`. A new `Execute` while a run is in
-//! progress (running, or holding a pending page) discards it quietly: no
-//! further events are emitted for the old `run_id`. `LoadMetadata` is only
-//! served between runs; requests that arrive during a run are queued and
-//! answered, in order, once the run ends or is discarded.
+//! # Interruptions
+//!
+//! [`SessionCommand::Cancel`] interrupts the running statement (re-sending the
+//! interrupt every 50 ms until the driver returns, since an interrupt sent
+//! before the engine starts the statement is lost) and ends the run, skipping
+//! the remaining statements. A command already queued when a statement is about
+//! to start prevents it from starting at all. The interrupted statement reports
+//! what actually happened:
+//!
+//! - `Done` if it completed anyway and was not a query (a committed write, DDL,
+//!   ...). Rows of a `RETURNING` clause that were not delivered are dropped.
+//! - `Failed` with the real error if one raced the cancel.
+//! - `Failed { error: Cancelled }` otherwise, including a query that finished
+//!   but whose remaining rows are dropped.
+//!
+//! A new `Execute` while a statement is running cancels the old run the same
+//! way (it gets its `Done`/`Failed`), then starts the new run. Only a pending
+//! paginated result (columns sent, page full, waiting for `FetchMore`) is
+//! discarded quietly: no further events are emitted for the old `run_id`.
+//! `Close` (or dropping every handle) interrupts and stops the worker without
+//! reporting.
+//!
+//! `LoadMetadata` is only served between runs; requests that arrive during a
+//! run are queued and answered, in order, once the run ends or is discarded.
 
 use std::collections::VecDeque;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
+use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{self as tmpsc, UnboundedReceiver, UnboundedSender};
+use tokio::time::MissedTickBehavior;
 
 use super::types::{
-    Column, ExecSummary, ForeignKey, SchemaInfo, ServerVersion, SinkMsg, TableDetail, TableInfo,
-    Value,
+    Column, ExecSummary, ForeignKey, SchemaInfo, ServerVersion, SinkMsg, StatementKind,
+    TableDetail, TableInfo, Value,
 };
 use super::{driver_for, CancelHandle, DbError, Session};
 use crate::config::connections::ConnectionConfig;
+
+/// How often an interrupt is re-sent until the interrupted statement returns.
+const CANCEL_RETRY: Duration = Duration::from_millis(50);
 
 /// Rows delivered per page before the worker waits for [`SessionCommand::FetchMore`].
 pub const PAGE_SIZE: usize = 500;
@@ -110,7 +133,8 @@ pub enum MetadataResponse {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionCommand {
     /// Runs `statements` in order, one [`Session::execute`] call each.
-    /// Discards any run still in progress.
+    /// Cancels a running statement, or quietly discards a pending page, of the
+    /// previous run first.
     Execute {
         /// Caller-chosen id echoed in the run's events.
         run_id: u64,
@@ -120,7 +144,8 @@ pub enum SessionCommand {
     /// Delivers one more page of up to [`PAGE_SIZE`] rows. Ignored unless the
     /// current page is full.
     FetchMore,
-    /// Cancels the running statement; the run ends with `Failed { Cancelled }`.
+    /// Cancels the running statement and ends the run (see the module docs for
+    /// the reported outcome).
     Cancel,
     /// Loads metadata; queued while a run is in progress.
     LoadMetadata(MetadataRequest),
@@ -249,16 +274,17 @@ enum RunEnd {
 
 /// How one statement ended.
 enum StmtEnd {
-    Done,
-    Failed,
-    Run(RunEnd),
+    /// Go on with the next statement of the run.
+    Next,
+    /// The run is over.
+    Stop(RunEnd),
 }
 
 async fn run_worker(
     id: SessionId,
     cfg: ConnectionConfig,
     events: Sender<(SessionId, SessionEvent)>,
-    mut cmds: UnboundedReceiver<SessionCommand>,
+    cmds: UnboundedReceiver<SessionCommand>,
 ) {
     let out = Emitter { id, tx: events };
     let connected = match driver_for(cfg.kind) {
@@ -276,13 +302,21 @@ async fn run_worker(
         version: session.server_version().clone(),
         has_database_level: session.has_database_level(),
     });
+    serve(session.as_mut(), &out, cmds).await;
+}
 
+/// Command loop of a connected worker; returns when the worker should stop.
+async fn serve(
+    session: &mut dyn Session,
+    out: &Emitter,
+    mut cmds: UnboundedReceiver<SessionCommand>,
+) {
     let mut queued_meta: VecDeque<MetadataRequest> = VecDeque::new();
     while let Some(cmd) = cmds.recv().await {
         let mut next = match cmd {
             SessionCommand::Execute { run_id, statements } => Some((run_id, statements)),
             SessionCommand::LoadMetadata(req) => {
-                answer_metadata(session.as_mut(), req, &out).await;
+                answer_metadata(&mut *session, req, out).await;
                 None
             }
             SessionCommand::FetchMore | SessionCommand::Cancel => None,
@@ -290,12 +324,12 @@ async fn run_worker(
         };
         while let Some((run_id, statements)) = next.take() {
             let end = run(
-                session.as_mut(),
+                &mut *session,
                 run_id,
                 statements,
                 &mut cmds,
                 &mut queued_meta,
-                &out,
+                out,
             )
             .await;
             match end {
@@ -305,7 +339,7 @@ async fn run_worker(
             }
             // Between runs: answer what was queued meanwhile, in order.
             while let Some(req) = queued_meta.pop_front() {
-                answer_metadata(session.as_mut(), req, &out).await;
+                answer_metadata(&mut *session, req, out).await;
             }
         }
     }
@@ -355,9 +389,8 @@ async fn run(
             cancel: session.cancel_handle(),
         };
         match stmt.run(session, &sql, cmds, queued_meta).await {
-            StmtEnd::Done => {}
-            StmtEnd::Failed => return RunEnd::Finished,
-            StmtEnd::Run(end) => return end,
+            StmtEnd::Next => {}
+            StmtEnd::Stop(end) => return end,
         }
     }
     RunEnd::Finished
@@ -365,15 +398,46 @@ async fn run(
 
 /// Why the worker stopped consuming a statement's results early.
 enum Abort {
-    /// The user cancelled: report `Failed { Cancelled }`.
+    /// The user cancelled: report the outcome and end the run.
     Cancel,
-    /// A new run replaces this one: end quietly.
+    /// A new run replaces this one: report the outcome (unless it was a
+    /// pending page), then start the new run.
     Supersede {
         run_id: u64,
         statements: Vec<String>,
     },
-    /// The worker is closing: end quietly.
+    /// The worker is closing: end without reporting.
     Close,
+}
+
+/// What a command received while a statement runs asks for.
+enum MidCommand {
+    /// Open another page.
+    FetchMore,
+    /// Stop this statement.
+    Abort(Abort),
+    /// Nothing for the statement (ignored, or metadata now queued).
+    None,
+}
+
+/// Classifies a command received mid-statement, queueing metadata requests.
+/// `None` (every handle dropped) means `Close`.
+fn mid_command(
+    cmd: Option<SessionCommand>,
+    queued_meta: &mut VecDeque<MetadataRequest>,
+) -> MidCommand {
+    match cmd {
+        Some(SessionCommand::FetchMore) => MidCommand::FetchMore,
+        Some(SessionCommand::LoadMetadata(req)) => {
+            queued_meta.push_back(req);
+            MidCommand::None
+        }
+        Some(SessionCommand::Execute { run_id, statements }) => {
+            MidCommand::Abort(Abort::Supersede { run_id, statements })
+        }
+        Some(SessionCommand::Cancel) => MidCommand::Abort(Abort::Cancel),
+        Some(SessionCommand::Close) | None => MidCommand::Abort(Abort::Close),
+    }
 }
 
 /// One statement being executed and paged.
@@ -401,6 +465,35 @@ impl Statement<'_> {
         queued_meta: &mut VecDeque<MetadataRequest>,
     ) -> StmtEnd {
         let started = Instant::now();
+
+        // A Cancel/Execute/Close already waiting: do not start the statement.
+        // (Interrupting a statement the engine has not started yet is a no-op.)
+        let mut queued: Option<Abort> = None;
+        loop {
+            let cmd = match cmds.try_recv() {
+                Ok(cmd) => Some(cmd),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => None,
+            };
+            let disconnected = cmd.is_none();
+            if let MidCommand::Abort(next) = mid_command(cmd, queued_meta) {
+                queued = Some(merge_abort(queued.take(), next));
+            }
+            if disconnected {
+                break;
+            }
+        }
+        if let Some(abort) = queued {
+            return self.aborted(
+                abort,
+                false,
+                Err(DbError::Cancelled),
+                started,
+                Duration::ZERO,
+                0,
+            );
+        }
+
         let mut paused_for = Duration::ZERO;
         let mut paused_at: Option<Instant> = None;
 
@@ -417,12 +510,16 @@ impl Statement<'_> {
         let mut columns_sent = false;
         let mut rows_fetched: u64 = 0;
         let mut abort: Option<Abort> = None;
+        // Whether the first abort was a new Execute hitting a pending page.
+        let mut quiet = false;
+        let mut retry = tokio::time::interval(CANCEL_RETRY);
+        retry.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         loop {
             if let Some(res) = result.take() {
                 // The driver has finished: everything it produced is in `carry`.
                 if let Some(abort) = abort.take() {
-                    return self.aborted(abort, res, started, paused_for);
+                    return self.aborted(abort, quiet, res, started, paused_for, rows_fetched);
                 }
                 if let Err(error) = res {
                     self.out.emit(SessionEvent::Failed {
@@ -431,7 +528,7 @@ impl Statement<'_> {
                         error,
                         elapsed: started.elapsed().saturating_sub(paused_for),
                     });
-                    return StmtEnd::Failed;
+                    return StmtEnd::Stop(RunEnd::Finished);
                 }
                 result = Some(res);
             }
@@ -462,7 +559,7 @@ impl Statement<'_> {
                             rows_fetched,
                         });
                     }
-                    return StmtEnd::Done;
+                    return StmtEnd::Next;
                 }
                 if budget == 0 && paused_at.is_none() {
                     paused_at = Some(Instant::now());
@@ -470,31 +567,27 @@ impl Statement<'_> {
             }
 
             let closing = matches!(abort, Some(Abort::Close));
+            let interrupting = abort.is_some() && result.is_none();
             tokio::select! {
                 biased;
                 // Disabled once closing: a closed channel would be ready forever.
-                cmd = cmds.recv(), if !closing => {
-                    let next = match cmd {
-                        Some(SessionCommand::FetchMore) => {
-                            if budget == 0 && abort.is_none() {
-                                budget = PAGE_SIZE;
-                                if let Some(at) = paused_at.take() {
-                                    paused_for += at.elapsed();
-                                }
+                cmd = cmds.recv(), if !closing => match mid_command(cmd, queued_meta) {
+                    MidCommand::FetchMore => {
+                        if budget == 0 && abort.is_none() {
+                            budget = PAGE_SIZE;
+                            if let Some(at) = paused_at.take() {
+                                paused_for += at.elapsed();
                             }
-                            None
                         }
-                        Some(SessionCommand::LoadMetadata(req)) => {
-                            queued_meta.push_back(req);
-                            None
+                    }
+                    MidCommand::None => {}
+                    MidCommand::Abort(next) => {
+                        if abort.is_none() {
+                            // Page full and nothing abandoned yet: the result
+                            // is waiting for FetchMore.
+                            let pending_page = columns_sent && budget == 0;
+                            quiet = pending_page && matches!(next, Abort::Supersede { .. });
                         }
-                        Some(SessionCommand::Execute { run_id, statements }) => {
-                            Some(Abort::Supersede { run_id, statements })
-                        }
-                        Some(SessionCommand::Cancel) => Some(Abort::Cancel),
-                        Some(SessionCommand::Close) | None => Some(Abort::Close),
-                    };
-                    if let Some(next) = next {
                         abort = Some(merge_abort(abort.take(), next));
                         if result.is_none() {
                             self.cancel.cancel();
@@ -505,7 +598,7 @@ impl Statement<'_> {
                         carry.clear();
                         budget = 0;
                     }
-                }
+                },
                 res = &mut exec, if result.is_none() => {
                     // `sink` was dropped with the finished future: move what
                     // is still buffered into `carry`.
@@ -517,6 +610,9 @@ impl Statement<'_> {
                     rx = None;
                     result = Some(res);
                 }
+                // An interrupt sent before the engine started the statement is
+                // lost: repeat it until the driver returns.
+                _ = retry.tick(), if interrupting => self.cancel.cancel(),
                 msg = recv_sink(&mut rx), if budget > 0 && carry.is_empty() => match msg {
                     Some(msg) => self.accept(msg, &mut carry, &mut columns_sent),
                     // The driver dropped the sink; its result follows.
@@ -540,35 +636,57 @@ impl Statement<'_> {
         }
     }
 
-    /// Ends a statement whose results were abandoned.
+    /// Ends a statement whose results were abandoned, reporting its outcome
+    /// unless it is closing or was a quietly discarded pending page.
     fn aborted(
         &self,
         abort: Abort,
+        quiet: bool,
         res: Result<ExecSummary, DbError>,
         started: Instant,
         paused_for: Duration,
+        rows_fetched: u64,
     ) -> StmtEnd {
-        match abort {
-            Abort::Cancel => {
-                // Report a genuine error that raced the cancel; otherwise the
-                // run was cancelled, even if the driver had already finished.
-                let error = match res {
-                    Err(e) if e != DbError::Cancelled => e,
-                    _ => DbError::Cancelled,
-                };
+        let next = match abort {
+            Abort::Close => return StmtEnd::Stop(RunEnd::Close),
+            Abort::Cancel => RunEnd::Finished,
+            Abort::Supersede { run_id, statements } => RunEnd::Superseded { run_id, statements },
+        };
+        if quiet {
+            return StmtEnd::Stop(next);
+        }
+        let elapsed = started.elapsed().saturating_sub(paused_for);
+        match res {
+            // It completed anyway and had effects (write, DDL, ...): say so.
+            Ok(summary) if summary.kind != StatementKind::Select => {
+                self.out.emit(SessionEvent::Done {
+                    run_id: self.run_id,
+                    index: self.index,
+                    summary,
+                    elapsed,
+                    rows_fetched,
+                });
+            }
+            // A genuine error that raced the cancel.
+            Err(error) if error != DbError::Cancelled => {
                 self.out.emit(SessionEvent::Failed {
                     run_id: self.run_id,
                     index: self.index,
                     error,
-                    elapsed: started.elapsed().saturating_sub(paused_for),
+                    elapsed,
                 });
-                StmtEnd::Failed
             }
-            Abort::Supersede { run_id, statements } => {
-                StmtEnd::Run(RunEnd::Superseded { run_id, statements })
+            // Interrupted, or a query whose remaining rows are dropped.
+            _ => {
+                self.out.emit(SessionEvent::Failed {
+                    run_id: self.run_id,
+                    index: self.index,
+                    error: DbError::Cancelled,
+                    elapsed,
+                });
             }
-            Abort::Close => StmtEnd::Run(RunEnd::Close),
         }
+        StmtEnd::Stop(next)
     }
 }
 
@@ -580,5 +698,165 @@ fn merge_abort(prev: Option<Abort>, next: Abort) -> Abort {
         (Some(Abort::Close), _) => Abort::Close,
         (Some(prev @ Abort::Supersede { .. }), Abort::Cancel) => prev,
         (_, next) => next,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Deterministic tests with a fake session whose interrupts are lost until
+    //! the statement has really started (like `sqlite3_interrupt`).
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+
+    use super::*;
+    use crate::db::types::RowSink;
+
+    /// How long the fake takes to "start" a statement.
+    const STARTUP: Duration = Duration::from_millis(100);
+    const TIMEOUT: Duration = Duration::from_secs(2);
+
+    #[derive(Default)]
+    struct Fake {
+        running: Arc<AtomicBool>,
+        interrupted: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl Session for Fake {
+        async fn execute(&mut self, sql: &str, _sink: RowSink) -> Result<ExecSummary, DbError> {
+            tokio::time::sleep(STARTUP).await;
+            match sql {
+                // Commits after STARTUP, ignoring interrupts.
+                "dml" => Ok(ExecSummary {
+                    kind: StatementKind::Insert,
+                    rows_affected: Some(1),
+                }),
+                // Runs forever once started, until interrupted.
+                _ => {
+                    self.interrupted.store(false, Ordering::SeqCst);
+                    self.running.store(true, Ordering::SeqCst);
+                    loop {
+                        if self.interrupted.swap(false, Ordering::SeqCst) {
+                            self.running.store(false, Ordering::SeqCst);
+                            return Err(DbError::Cancelled);
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
+            }
+        }
+        fn cancel_handle(&self) -> CancelHandle {
+            let (running, interrupted) = (self.running.clone(), self.interrupted.clone());
+            CancelHandle::new(move || {
+                if running.load(Ordering::SeqCst) {
+                    interrupted.store(true, Ordering::SeqCst);
+                }
+            })
+        }
+        fn server_version(&self) -> &ServerVersion {
+            unimplemented!()
+        }
+        fn has_database_level(&self) -> bool {
+            false
+        }
+        async fn list_databases(&mut self) -> Result<Vec<String>, DbError> {
+            Err(DbError::Unsupported("fake"))
+        }
+        async fn list_schemas(&mut self) -> Result<Vec<SchemaInfo>, DbError> {
+            Err(DbError::Unsupported("fake"))
+        }
+        async fn list_tables(&mut self, _: &str) -> Result<Vec<TableInfo>, DbError> {
+            Err(DbError::Unsupported("fake"))
+        }
+        async fn describe_table(&mut self, _: &str, _: &str) -> Result<TableDetail, DbError> {
+            Err(DbError::Unsupported("fake"))
+        }
+        async fn foreign_keys(&mut self, _: &str) -> Result<Vec<ForeignKey>, DbError> {
+            Err(DbError::Unsupported("fake"))
+        }
+    }
+
+    type Events = Receiver<(SessionId, SessionEvent)>;
+
+    fn spawn_fake(rt: &tokio::runtime::Runtime) -> (SessionHandle, Events) {
+        let (etx, erx) = mpsc::channel();
+        let (ctx, crx) = tmpsc::unbounded_channel();
+        rt.spawn(async move {
+            let mut fake = Fake::default();
+            serve(&mut fake, &Emitter { id: 1, tx: etx }, crx).await;
+        });
+        (SessionHandle { id: 1, tx: ctx }, erx)
+    }
+
+    fn next(rx: &Events) -> SessionEvent {
+        rx.recv_timeout(TIMEOUT).expect("event").1
+    }
+
+    fn execute(h: &SessionHandle, sql: &str) {
+        h.send(SessionCommand::Execute {
+            run_id: 1,
+            statements: vec![sql.into(), "never".into()],
+        });
+    }
+
+    #[test]
+    fn cancel_before_engine_starts_is_retried() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (h, rx) = spawn_fake(&rt);
+        execute(&h, "slow");
+        assert!(matches!(next(&rx), SessionEvent::Started { index: 0, .. }));
+        // The first interrupt lands before the fake is running and is lost.
+        h.send(SessionCommand::Cancel);
+        assert!(matches!(
+            next(&rx),
+            SessionEvent::Failed {
+                index: 0,
+                error: DbError::Cancelled,
+                ..
+            }
+        ),);
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_millis(300)),
+            Err(RecvTimeoutError::Timeout)
+        ));
+    }
+
+    #[test]
+    fn close_before_engine_starts_stops_worker() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (h, rx) = spawn_fake(&rt);
+        execute(&h, "slow");
+        assert!(matches!(next(&rx), SessionEvent::Started { .. }));
+        h.send(SessionCommand::Close);
+        assert!(matches!(
+            rx.recv_timeout(TIMEOUT),
+            Err(RecvTimeoutError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn cancelled_write_that_committed_is_done() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (h, rx) = spawn_fake(&rt);
+        execute(&h, "dml");
+        assert!(matches!(next(&rx), SessionEvent::Started { .. }));
+        h.send(SessionCommand::Cancel);
+        match next(&rx) {
+            SessionEvent::Done {
+                index: 0, summary, ..
+            } => {
+                assert_eq!(summary.rows_affected, Some(1));
+            }
+            other => panic!("{other:?}"),
+        }
+        // The run still ends: the next statement never starts.
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_millis(300)),
+            Err(RecvTimeoutError::Timeout)
+        ));
     }
 }
