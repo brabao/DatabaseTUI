@@ -29,6 +29,18 @@
 //! A result whose size is an exact multiple of [`PAGE_SIZE`] completes without
 //! an extra `FetchMore` when the driver has already finished.
 //!
+//! Only the **last** statement of a run waits for `FetchMore`, so a paged
+//! result never stalls the statements after it. A statement followed by
+//! others delivers at most its first page; once a row beyond that page shows
+//! up (proving the result has more):
+//!
+//! - a query (`SELECT`) stops there: its results are abandoned and it reports
+//!   `Done` with `rows_fetched` = [`PAGE_SIZE`], without a final
+//!   `Rows { complete: true }` (the result is partial);
+//! - any other statement (e.g. `UPDATE ... RETURNING`) runs to completion,
+//!   since stopping it would undo the write; rows beyond the first page are
+//!   dropped, then `Rows { complete: true }` and `Done` follow as usual.
+//!
 //! # Interruptions
 //!
 //! [`SessionCommand::Cancel`] interrupts the running statement (re-sending the
@@ -73,6 +85,7 @@ use super::types::{
 };
 use super::{driver_for, CancelHandle, DbError, Session};
 use crate::config::connections::ConnectionConfig;
+use crate::sql::{classify, Dialect};
 
 /// How often an interrupt is re-sent until the interrupted statement returns.
 const CANCEL_RETRY: Duration = Duration::from_millis(50);
@@ -312,12 +325,13 @@ async fn run_worker(
         version: session.server_version().clone(),
         has_database_level: session.has_database_level(),
     });
-    serve(session.as_mut(), &out, cmds).await;
+    serve(session.as_mut(), Dialect::for_kind(cfg.kind), &out, cmds).await;
 }
 
 /// Command loop of a connected worker; returns when the worker should stop.
 async fn serve(
     session: &mut dyn Session,
+    dialect: Dialect,
     out: &Emitter,
     mut cmds: UnboundedReceiver<SessionCommand>,
 ) {
@@ -335,6 +349,7 @@ async fn serve(
         while let Some((run_id, statements)) = next.take() {
             let end = run(
                 &mut *session,
+                dialect,
                 run_id,
                 statements,
                 &mut cmds,
@@ -384,23 +399,31 @@ async fn answer_metadata(session: &mut dyn Session, req: MetadataRequest, out: &
 
 async fn run(
     session: &mut dyn Session,
+    dialect: Dialect,
     run_id: u64,
     statements: Vec<String>,
     cmds: &mut UnboundedReceiver<SessionCommand>,
     queued_meta: &mut VecDeque<MetadataRequest>,
     out: &Emitter,
 ) -> RunEnd {
+    let last = statements.len().saturating_sub(1);
     for (index, sql) in statements.into_iter().enumerate() {
         out.emit(SessionEvent::Started {
             run_id,
             index,
             sql: sql.clone(),
         });
+        let paging = if index < last {
+            Paging::FirstPage(classify(&sql, dialect))
+        } else {
+            Paging::OnDemand
+        };
         let stmt = Statement {
             run_id,
             index,
             out,
             cancel: session.cancel_handle(),
+            paging,
         };
         match stmt.run(session, &sql, cmds, queued_meta).await {
             StmtEnd::Next => {}
@@ -454,12 +477,23 @@ fn mid_command(
     }
 }
 
+/// How a statement's result set is paged.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Paging {
+    /// The last statement of a run: pages open on [`SessionCommand::FetchMore`].
+    OnDemand,
+    /// Other statements follow: only the first page is delivered (see the
+    /// module docs). Holds the statement's classification.
+    FirstPage(StatementKind),
+}
+
 /// One statement being executed and paged.
 struct Statement<'a> {
     run_id: u64,
     index: usize,
     out: &'a Emitter,
     cancel: CancelHandle,
+    paging: Paging,
 }
 
 /// Receives from the sink, or never resolves once it is gone.
@@ -580,6 +614,33 @@ impl Statement<'_> {
                 }
             }
 
+            if let Paging::FirstPage(kind) = self.paging {
+                if budget == 0 && !carry.is_empty() && abort.is_none() {
+                    // The first page is out and more rows exist.
+                    if kind == StatementKind::Select {
+                        // Abandon the rest: dropping the receiver and the
+                        // future stops the driver; the session stays usable.
+                        drop(rx);
+                        drop(exec);
+                        self.out.emit(SessionEvent::Done {
+                            run_id: self.run_id,
+                            index: self.index,
+                            summary: ExecSummary {
+                                kind,
+                                rows_affected: None,
+                            },
+                            elapsed: started.elapsed().saturating_sub(paused_for),
+                            rows_fetched,
+                        });
+                        return StmtEnd::Next;
+                    }
+                    // A write must finish: drop what does not fit the page
+                    // and go on reading.
+                    carry.clear();
+                    continue;
+                }
+            }
+
             let closing = matches!(abort, Some(Abort::Close));
             let interrupting = abort.is_some() && result.is_none();
             tokio::select! {
@@ -599,7 +660,8 @@ impl Statement<'_> {
                         if abort.is_none() {
                             // Page full and nothing abandoned yet: the result
                             // is waiting for FetchMore.
-                            let pending_page = columns_sent && budget == 0;
+                            let pending_page =
+                                columns_sent && budget == 0 && self.paging == Paging::OnDemand;
                             quiet = pending_page && matches!(next, Abort::Supersede { .. });
                         }
                         abort = Some(merge_abort(abort.take(), next));
@@ -627,7 +689,10 @@ impl Statement<'_> {
                 // An interrupt sent before the engine started the statement is
                 // lost: repeat it until the driver returns.
                 _ = retry.tick(), if interrupting => self.cancel.cancel(),
-                msg = recv_sink(&mut rx), if budget > 0 && carry.is_empty() => match msg {
+                // With a full first page, keep reading to learn whether more
+                // rows exist (and to drain a write that must finish).
+                msg = recv_sink(&mut rx), if carry.is_empty()
+                    && (budget > 0 || (abort.is_none() && self.paging != Paging::OnDemand)) => match msg {
                     Some(msg) => self.accept(msg, &mut carry, &mut columns_sent),
                     // The driver dropped the sink; its result follows.
                     None => rx = None,
@@ -832,7 +897,13 @@ mod tests {
                 cancel_called: Arc::default(),
                 entered: entered_tx,
             };
-            serve(&mut fake, &Emitter { id: 1, tx: etx }, crx).await;
+            serve(
+                &mut fake,
+                Dialect::Generic,
+                &Emitter { id: 1, tx: etx },
+                crx,
+            )
+            .await;
         });
         Harness {
             _rt: rt,

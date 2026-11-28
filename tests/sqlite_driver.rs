@@ -301,3 +301,31 @@ async fn session_reusable_after_sink_closed() {
     let (m, _) = run(&mut s, "SELECT 1").await.unwrap();
     assert_eq!(rows(&m), vec![vec![Value::Int(1)]]);
 }
+
+#[tokio::test]
+async fn session_reusable_after_execute_dropped_mid_stream() {
+    let (_d, mut s) = fixture().await;
+    {
+        let (tx, mut rx) = mpsc::channel(1);
+        let exec = s.execute(
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<100000) SELECT x FROM c",
+            tx,
+        );
+        tokio::pin!(exec);
+        // Read the first rows, then abandon the statement half way.
+        let mut batches = 0;
+        while batches < 3 {
+            tokio::select! {
+                res = &mut exec => panic!("finished early: {res:?}"),
+                msg = rx.recv() => {
+                    if matches!(msg, Some(SinkMsg::Rows(_))) {
+                        batches += 1;
+                    }
+                }
+            }
+        }
+        drop(rx);
+    }
+    let (m, _) = run(&mut s, "SELECT count(*) FROM customers").await.unwrap();
+    assert_eq!(rows(&m), vec![vec![Value::Int(2)]]);
+}

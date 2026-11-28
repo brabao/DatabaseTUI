@@ -535,6 +535,27 @@ fn big_select_is_recorded_at_first_page() {
 }
 
 #[test]
+fn paged_select_does_not_stall_later_statements() {
+    let mut t = TestApp::new();
+    t.pick_connection();
+    t.type_str("select x from n;\ninsert into customers values (3, 'Cris');");
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::F(5));
+    // Nobody scrolls: the INSERT still runs once the first page is out.
+    let partial = trf(Msg::OutputRowsMore, &[("n", &500)]);
+    let inserted = trf(Msg::OutputInserted, &[("n", &1)]);
+    t.pump_until("both statements in Output", TIMEOUT, |a| {
+        let has = |want: &str| a.output().entries.iter().any(|e| summary_text(e) == want);
+        has(&partial) && has(&inserted) && a.tabs().active().running.is_none()
+    });
+    t.pump_for(Duration::from_millis(200));
+    assert_eq!(t.app.output().entries.len(), 2);
+    t.plain(KeyCode::F(4));
+    let s = t.screen();
+    assert!(s.contains(&partial) && s.contains(&inserted), "{s}");
+}
+
+#[test]
 fn closing_a_tab_mid_run_records_cancelled() {
     let mut t = TestApp::new();
     t.pick_connection();

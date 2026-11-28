@@ -268,6 +268,121 @@ fn multiple_statements_run_in_order() {
 }
 
 #[test]
+fn paged_select_before_other_statements_stops_at_first_page() {
+    let rt = Runtime::new().unwrap();
+    let (_d, path) = make_db(&rt);
+    let (h, rx) = start(&rt, &path);
+    exec(
+        &h,
+        3,
+        &["SELECT x FROM n ORDER BY x", "INSERT INTO n VALUES (0)"],
+    );
+    // No FetchMore is ever sent: the INSERT must still run.
+    let evs = collect_until(
+        &rx,
+        |e| matches!(e, SessionEvent::Done { index: 1, .. }),
+        TIMEOUT,
+    );
+    let done0 = evs
+        .iter()
+        .position(|e| matches!(e, SessionEvent::Done { index: 0, .. }))
+        .expect("Done 0");
+    match &evs[done0] {
+        SessionEvent::Done {
+            run_id: 3,
+            summary,
+            rows_fetched,
+            ..
+        } => {
+            assert_eq!(summary.kind, StatementKind::Select);
+            assert_eq!(summary.rows_affected, None);
+            assert_eq!(*rows_fetched, PAGE_SIZE as u64);
+        }
+        other => panic!("{other:?}"),
+    }
+    // Exactly the first page, never marked complete (more rows exist).
+    assert_eq!(row_count(&evs[..done0], 3), PAGE_SIZE);
+    assert_eq!(last_complete(&evs[..done0]), Some(false));
+    match evs.last().unwrap() {
+        SessionEvent::Done {
+            run_id: 3,
+            index: 1,
+            summary,
+            ..
+        } => {
+            assert_eq!(summary.kind, StatementKind::Insert);
+            assert_eq!(summary.rows_affected, Some(1));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_quiet(&rx);
+
+    // The session is reusable and the INSERT really happened.
+    exec(&h, 4, &["SELECT count(*) FROM n"]);
+    let evs = collect_until(&rx, |e| is_end(e, 4), TIMEOUT);
+    assert_eq!(all_rows(&evs, 4), vec![vec![Value::Int(1201)]]);
+}
+
+#[test]
+fn exact_page_before_other_statements_is_complete() {
+    let rt = Runtime::new().unwrap();
+    let (_d, path) = make_db(&rt);
+    let (h, rx) = start(&rt, &path);
+    exec(&h, 1, &["SELECT x FROM n LIMIT 500", "SELECT 2"]);
+    let evs = collect_until(
+        &rx,
+        |e| matches!(e, SessionEvent::Done { index: 1, .. }),
+        TIMEOUT,
+    );
+    let done0 = evs
+        .iter()
+        .position(|e| matches!(e, SessionEvent::Done { index: 0, .. }))
+        .expect("Done 0");
+    // Exactly one page and no more: reported complete, not cut short.
+    assert_eq!(row_count(&evs[..done0], 1), PAGE_SIZE);
+    assert_eq!(last_complete(&evs[..done0]), Some(true));
+}
+
+#[test]
+fn paged_write_before_other_statements_runs_to_completion() {
+    let rt = Runtime::new().unwrap();
+    let (_d, path) = make_db(&rt);
+    let (h, rx) = start(&rt, &path);
+    exec(
+        &h,
+        1,
+        &[
+            "UPDATE n SET x = x + 10000 RETURNING x",
+            "SELECT count(*) FROM n WHERE x > 10000",
+        ],
+    );
+    let evs = collect_until(
+        &rx,
+        |e| matches!(e, SessionEvent::Done { index: 1, .. }),
+        TIMEOUT,
+    );
+    let done0 = evs
+        .iter()
+        .position(|e| matches!(e, SessionEvent::Done { index: 0, .. }))
+        .expect("Done 0");
+    match &evs[done0] {
+        SessionEvent::Done {
+            summary,
+            rows_fetched,
+            ..
+        } => {
+            // The whole write happened; only the first page was delivered.
+            assert_eq!(summary.rows_affected, Some(1200));
+            assert_eq!(*rows_fetched, PAGE_SIZE as u64);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(row_count(&evs[..done0], 1), PAGE_SIZE);
+    let after: Vec<SessionEvent> = evs[done0..].to_vec();
+    assert_eq!(all_rows(&after, 1), vec![vec![Value::Int(1200)]]);
+}
+
+#[test]
 fn failure_stops_remaining_statements() {
     let rt = Runtime::new().unwrap();
     let (_d, path) = make_db(&rt);
@@ -328,7 +443,7 @@ fn cancel_pending_page() {
     let rt = Runtime::new().unwrap();
     let (_d, path) = make_db(&rt);
     let (h, rx) = start(&rt, &path);
-    exec(&h, 1, &["SELECT x FROM n", "SELECT 2"]);
+    exec(&h, 1, &["SELECT x FROM n"]);
     collect_rows(&rx, 1, PAGE_SIZE);
     h.send(SessionCommand::Cancel);
     let evs = collect_until(&rx, |e| is_end(e, 1), TIMEOUT);
@@ -476,7 +591,7 @@ fn new_execute_discards_pending_page() {
     let rt = Runtime::new().unwrap();
     let (_d, path) = make_db(&rt);
     let (h, rx) = start(&rt, &path);
-    exec(&h, 1, &["SELECT x FROM n ORDER BY x", "SELECT 2"]);
+    exec(&h, 1, &["SELECT x FROM n ORDER BY x"]);
     let page = collect_rows(&rx, 1, PAGE_SIZE);
     assert_eq!(row_count(&page, 1), 500);
 
