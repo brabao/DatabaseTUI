@@ -2,8 +2,8 @@
 
 use std::time::{Duration, Instant};
 
-use chrono::Local;
 use crossterm::event::KeyEvent;
+use jiff::Timestamp;
 
 use super::layout::{compute, BottomTab};
 use super::tabs::{EditorTab, Outcome, PendingRun};
@@ -230,7 +230,7 @@ fn on_tab_event(tab: &mut EditorTab, ev: SessionEvent) -> (Option<NewEntry>, Sta
                 run.current = Some(index);
                 run.rows_seen = 0;
                 if let Some(st) = run.statements.get_mut(index) {
-                    st.at = Some(Local::now());
+                    st.at = Some(Timestamp::now());
                     st.started = Some(Instant::now());
                 }
             }

@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Local};
+use jiff::Timestamp;
 
 use crate::db::types::StatementKind;
 use crate::db::worker::{SessionCommand, SessionHandle, SessionId, PAGE_SIZE};
@@ -19,7 +19,7 @@ pub struct PendingStatement {
     /// Statement text.
     pub sql: String,
     /// Wall-clock start, set when the worker reports `Started`.
-    pub at: Option<DateTime<Local>>,
+    pub at: Option<Timestamp>,
     /// Monotonic start, set together with `at`.
     pub started: Option<Instant>,
     /// Whether its history entry was already produced (each statement is
@@ -99,7 +99,7 @@ impl PendingRun {
             return None;
         }
         Some(NewEntry {
-            at: st.at.unwrap_or_else(Local::now),
+            at: st.at.unwrap_or_else(Timestamp::now),
             connection_id: self.connection_id.clone(),
             connection_name: self.connection_name.clone(),
             sql: st.sql.clone(),
@@ -510,7 +510,7 @@ mod tests {
         let sqls: Vec<String> = sqls.iter().map(|s| s.to_string()).collect();
         let mut r = PendingRun::new(id, "c".into(), "conn".into(), Dialect::Sqlite, &sqls);
         r.current = Some(0);
-        r.statements[0].at = Some(Local::now());
+        r.statements[0].at = Some(Timestamp::now());
         r.statements[0].started = Some(Instant::now());
         r
     }

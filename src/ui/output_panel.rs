@@ -7,6 +7,9 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Widget};
 
+use jiff::fmt::strtime;
+use jiff::tz::TimeZone;
+
 use crate::i18n::{tr, Msg};
 use crate::output::{summary_text, HistoryEntry, OutputFilter, OutputPanelState, RunStatus};
 use crate::result::fit;
@@ -73,8 +76,9 @@ fn clean(s: &str) -> String {
         .collect()
 }
 
-fn row_text(e: &HistoryEntry, width: u16) -> String {
-    let time = e.at.format("%H:%M:%S").to_string();
+fn row_text(e: &HistoryEntry, width: u16, tz: &TimeZone) -> String {
+    let local = e.at.to_zoned_datetime(tz.clone());
+    let time = strtime::format("%H:%M:%S", &local).unwrap_or_default();
     let conn = clean(&e.connection_name);
     let tail = format!("{} ms  {}", e.duration_ms, clean(&summary_text(e)));
     let tail_w = crate::result::text_width(&tail);
@@ -124,6 +128,7 @@ impl Widget for OutputPanel<'_> {
             return;
         }
         let h = inner.height as usize;
+        let tz = TimeZone::system();
         let selected = s.selected.min(rows.len() - 1);
         let offset = (selected + 1).saturating_sub(h);
         for (row, (i, e)) in rows.iter().enumerate().skip(offset).take(h).enumerate() {
@@ -138,7 +143,7 @@ impl Widget for OutputPanel<'_> {
                 buf.set_style(rect, Style::default().bg(t.selection_bg));
                 style = style.bg(t.selection_bg);
             }
-            Line::styled(row_text(e, inner.width), style).render(rect, buf);
+            Line::styled(row_text(e, inner.width, &tz), style).render(rect, buf);
         }
     }
 }
@@ -152,7 +157,7 @@ mod tests {
     fn entry(conn: &str, sql: &str) -> HistoryEntry {
         HistoryEntry {
             id: 1,
-            at: chrono::Local::now(),
+            at: jiff::Timestamp::now(),
             connection_id: conn.into(),
             connection_name: conn.into(),
             sql: sql.into(),

@@ -98,7 +98,7 @@ mod tests {
 
     fn entry(sql: &str) -> NewEntry {
         NewEntry {
-            at: chrono::Local::now(),
+            at: jiff::Timestamp::now(),
             connection_id: "c".into(),
             connection_name: "c".into(),
             sql: sql.into(),

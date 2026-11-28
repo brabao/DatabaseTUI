@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 
 use anyhow::Result;
-use chrono::{DateTime, Local, TimeZone, Utc};
+use jiff::Timestamp;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, Connection, Row, SqliteConnection};
 
@@ -87,7 +87,7 @@ fn parse_kind(s: &str) -> StatementKind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewEntry {
     /// When the execution started.
-    pub at: DateTime<Local>,
+    pub at: Timestamp,
     /// Stable id of the connection used.
     pub connection_id: String,
     /// Display name of the connection used.
@@ -114,7 +114,7 @@ pub struct HistoryEntry {
     /// Monotonic id assigned by the store.
     pub id: i64,
     /// When the execution started.
-    pub at: DateTime<Local>,
+    pub at: Timestamp,
     /// Stable id of the connection used.
     pub connection_id: String,
     /// Display name of the connection used.
@@ -232,7 +232,7 @@ impl HistoryStore {
              (at_ms, connection_id, connection_name, sql, kind, status, rows, duration_ms, error, \
              partial) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
-        .bind(e.at.timestamp_millis())
+        .bind(e.at.as_millisecond())
         .bind(&e.connection_id)
         .bind(&e.connection_name)
         .bind(&e.sql)
@@ -277,11 +277,7 @@ impl HistoryStore {
         rows.iter()
             .map(|r| {
                 let at_ms: i64 = r.try_get("at_ms")?;
-                let at = Utc
-                    .timestamp_millis_opt(at_ms)
-                    .single()
-                    .unwrap_or_default()
-                    .with_timezone(&Local);
+                let at = Timestamp::from_millisecond(at_ms).unwrap_or(Timestamp::UNIX_EPOCH);
                 let kind: String = r.try_get("kind")?;
                 let status: String = r.try_get("status")?;
                 let rows: Option<i64> = r.try_get("rows")?;
@@ -401,7 +397,7 @@ mod tests {
 
     fn new_entry(conn: &str, sql: &str) -> NewEntry {
         NewEntry {
-            at: chrono::Local::now(),
+            at: Timestamp::now(),
             connection_id: conn.into(),
             connection_name: format!("name-{conn}"),
             sql: sql.into(),
@@ -485,7 +481,7 @@ mod tests {
         assert_eq!(r[0].kind, StatementKind::Ddl);
         assert_eq!(r[0].rows, None);
         assert_eq!(r[0].error.as_deref(), Some("boom\nmore"));
-        assert_eq!(r[0].at.timestamp_millis(), saved.at.timestamp_millis());
+        assert_eq!(r[0].at.as_millisecond(), saved.at.as_millisecond());
     }
 
     #[tokio::test]
