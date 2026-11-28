@@ -89,14 +89,14 @@ impl Workspace {
         }
     }
 
-    /// Like [`Self::check`] but refuses the root itself.
-    fn check_not_root(&self, path: &Path) -> Result<PathBuf> {
-        let canon = self.check(path)?;
-        if canon == self.root {
-            Err(WorkspaceError::InvalidName)
-        } else {
-            Ok(canon)
-        }
+    /// Validates a path for delete/rename without following its last
+    /// component: the parent must resolve inside the root, and the returned
+    /// path is that parent joined with the final name. The root itself has a
+    /// parent outside the root, so it is refused as `OutsideWorkspace`.
+    fn check_entry(&self, path: &Path) -> Result<PathBuf> {
+        let name = path.file_name().ok_or(WorkspaceError::InvalidName)?;
+        let parent = path.parent().ok_or(WorkspaceError::OutsideWorkspace)?;
+        Ok(self.check(parent)?.join(name))
     }
 
     fn validate_name(name: &str) -> Result<&str> {
@@ -157,7 +157,18 @@ impl Workspace {
                     return None;
                 }
                 let path = e.path();
-                let is_dir = fs::metadata(&path).map(|m| m.is_dir()).unwrap_or(false);
+                let is_dir = match e.file_type().ok()? {
+                    ft if ft.is_symlink() => {
+                        // Only links whose canonical target is inside the root
+                        // are shown; escaping and dangling links are hidden.
+                        let canon = path.canonicalize().ok()?;
+                        if !canon.starts_with(&self.root) {
+                            return None;
+                        }
+                        canon.is_dir()
+                    }
+                    ft => ft.is_dir(),
+                };
                 Some(Entry {
                     path,
                     name,
@@ -208,17 +219,20 @@ impl Workspace {
 
     /// Renames `path` (within its directory) to `new_name`.
     pub fn rename(&self, path: &Path, new_name: &str) -> Result<PathBuf> {
-        let from = self.check_not_root(path)?;
+        let from = self.check_entry(path)?;
+        fs::symlink_metadata(&from)?;
         let parent = from.parent().ok_or(WorkspaceError::OutsideWorkspace)?;
         let target = self.target_in(parent, new_name.trim())?;
         fs::rename(&from, &target)?;
         Ok(target)
     }
 
-    /// Deletes a file, or a directory recursively. The root cannot be deleted.
+    /// Deletes a file, a symlink (the link only), or a directory recursively.
+    /// The root cannot be deleted.
     pub fn delete(&self, path: &Path) -> Result<()> {
-        let p = self.check_not_root(path)?;
-        if p.is_dir() {
+        let p = self.check_entry(path)?;
+        // `symlink_metadata` does not follow links: a link is removed itself.
+        if fs::symlink_metadata(&p)?.file_type().is_dir() {
             fs::remove_dir_all(p)?;
         } else {
             fs::remove_file(p)?;
@@ -329,7 +343,7 @@ mod tests {
         ));
         assert!(matches!(
             ws.delete(&root),
-            Err(WorkspaceError::OutsideWorkspace | WorkspaceError::InvalidName)
+            Err(WorkspaceError::OutsideWorkspace)
         ));
         assert!(matches!(
             ws.create_dir(Path::new("/tmp"), "x"),
@@ -373,5 +387,99 @@ mod tests {
         let p = d.path().join("bin.sql");
         std::fs::write(&p, [0xff, 0xfe]).unwrap();
         assert!(matches!(ws.read(&p), Err(WorkspaceError::NotUtf8)));
+    }
+
+    #[cfg(unix)]
+    mod links {
+        use super::*;
+        use std::os::unix::fs::symlink;
+
+        fn outside() -> tempfile::TempDir {
+            let o = tempfile::tempdir().unwrap();
+            std::fs::write(o.path().join("secret.sql"), "s").unwrap();
+            o
+        }
+
+        #[test]
+        fn read_write_through_escaping_link_rejected() {
+            let (_d, ws) = ws();
+            let o = outside();
+            let l = ws.root().join("l.sql");
+            symlink(o.path().join("secret.sql"), &l).unwrap();
+            assert!(matches!(ws.read(&l), Err(WorkspaceError::OutsideWorkspace)));
+            assert!(matches!(
+                ws.write(&l, "x", false),
+                Err(WorkspaceError::OutsideWorkspace)
+            ));
+            assert_eq!(
+                std::fs::read_to_string(o.path().join("secret.sql")).unwrap(),
+                "s"
+            );
+        }
+
+        #[test]
+        fn delete_inroot_link_removes_only_link() {
+            let (_d, ws) = ws();
+            let real = ws.create_dir(&ws.root().to_path_buf(), "real").unwrap();
+            ws.create_file(&real, "f").unwrap();
+            let l = ws.root().join("link");
+            symlink(&real, &l).unwrap();
+            ws.delete(&l).unwrap();
+            assert!(l.symlink_metadata().is_err());
+            assert!(real.join("f.sql").exists());
+        }
+
+        #[test]
+        fn delete_escaping_and_dangling_links() {
+            let (_d, ws) = ws();
+            let o = outside();
+            let l = ws.root().join("out");
+            symlink(o.path(), &l).unwrap();
+            ws.delete(&l).unwrap();
+            assert!(l.symlink_metadata().is_err());
+            assert!(o.path().join("secret.sql").exists());
+            let dl = ws.root().join("dangling");
+            symlink(ws.root().join("nope"), &dl).unwrap();
+            ws.delete(&dl).unwrap();
+            assert!(dl.symlink_metadata().is_err());
+        }
+
+        #[test]
+        fn rename_moves_link_itself() {
+            let (_d, ws) = ws();
+            let real = ws.create_dir(&ws.root().to_path_buf(), "real").unwrap();
+            let l = ws.root().join("link");
+            symlink(&real, &l).unwrap();
+            let n = ws.rename(&l, "link2").unwrap();
+            assert!(n.symlink_metadata().is_ok() && real.exists());
+        }
+
+        #[test]
+        fn list_hides_escaping_links_and_does_not_descend() {
+            let (_d, ws) = ws();
+            let o = outside();
+            symlink(o.path(), ws.root().join("out")).unwrap();
+            symlink(ws.root().join("nope"), ws.root().join("dangling")).unwrap();
+            let real = ws.create_dir(&ws.root().to_path_buf(), "real").unwrap();
+            symlink(&real, ws.root().join("good")).unwrap();
+            let mut exp = HashSet::new();
+            exp.insert(ws.root().join("out"));
+            let list = ws.list(&exp).unwrap();
+            assert_eq!(names(&list), ["good", "real"]);
+            assert!(list[0].is_dir);
+        }
+    }
+
+    #[test]
+    fn failed_rename_removes_temp_file() {
+        let (d, ws) = ws();
+        let p = d.path().join("t.sql");
+        std::fs::write(&p, "a").unwrap();
+        // Replace the target with a non-empty directory so the rename fails.
+        std::fs::remove_file(&p).unwrap();
+        std::fs::create_dir(&p).unwrap();
+        std::fs::write(p.join("keep"), "").unwrap();
+        assert!(ws.write(&p, "x", false).is_err());
+        assert!(!d.path().join(".t.sql.tmp").exists());
     }
 }

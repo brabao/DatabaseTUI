@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -15,7 +15,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Widget};
 
 use crate::i18n::{tr, Msg};
 use crate::ui::theme::Theme;
-use crate::workspace::{Entry, Workspace};
+use crate::workspace::{Entry, Workspace, WorkspaceError};
 
 /// What the user asked the app to do from the Files panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,7 +41,13 @@ pub enum FilesAction {
 }
 
 /// Selection and expansion state of the Files panel.
-#[derive(Debug, Default, Clone)]
+///
+/// Errors from re-listing the workspace never wipe the visible list: the
+/// previous entries are kept, [`refresh`](Self::refresh) returns the error,
+/// and failures during [`toggle_selected`](Self::toggle_selected) (which must
+/// return a [`FilesAction`]) are stored in `last_error` for the app to read
+/// with [`take_error`](Self::take_error).
+#[derive(Debug)]
 pub struct FilesPanelState {
     /// Expanded directories.
     pub expanded: HashSet<PathBuf>,
@@ -49,19 +55,43 @@ pub struct FilesPanelState {
     pub selected: usize,
     /// Visible entries.
     pub entries: Vec<Entry>,
-    root: PathBuf,
+    ws: Workspace,
+    last_error: Option<WorkspaceError>,
 }
 
 impl FilesPanelState {
+    /// Creates an empty state over `ws`; call [`refresh`](Self::refresh) to load it.
+    pub fn new(ws: Workspace) -> Self {
+        FilesPanelState {
+            expanded: HashSet::new(),
+            selected: 0,
+            entries: Vec::new(),
+            ws,
+            last_error: None,
+        }
+    }
+
+    /// Takes the error stored by a failed toggle, if any.
+    pub fn take_error(&mut self) -> Option<WorkspaceError> {
+        self.last_error.take()
+    }
+
     /// Re-reads the workspace, keeping the same path selected when possible.
-    pub fn refresh(&mut self, ws: &Workspace) {
+    /// On error the previous entries are kept.
+    pub fn refresh(&mut self) -> Result<(), WorkspaceError> {
+        self.expanded.retain(|p| p.is_dir());
+        self.reload()
+    }
+
+    fn reload(&mut self) -> Result<(), WorkspaceError> {
+        let entries = self.ws.list(&self.expanded)?;
         let prev = self.entries.get(self.selected).map(|e| e.path.clone());
-        self.root = ws.root().to_path_buf();
-        self.entries = ws.list(&self.expanded).unwrap_or_default();
+        self.entries = entries;
         self.selected = prev
             .and_then(|p| self.entries.iter().position(|e| e.path == p))
             .unwrap_or(self.selected);
         self.clamp();
+        Ok(())
     }
 
     fn clamp(&mut self) {
@@ -83,26 +113,20 @@ impl FilesPanelState {
             return FilesAction::Open(e.path.clone());
         }
         let path = e.path.clone();
-        if !self.expanded.remove(&path) {
-            self.expanded.insert(path);
+        let was_expanded = self.expanded.remove(&path);
+        if !was_expanded {
+            self.expanded.insert(path.clone());
         }
-        self.rebuild();
+        if let Err(err) = self.reload() {
+            // Roll back so the state matches the (kept) entries.
+            if was_expanded {
+                self.expanded.insert(path);
+            } else {
+                self.expanded.remove(&path);
+            }
+            self.last_error = Some(err);
+        }
         FilesAction::None
-    }
-
-    /// Re-lists after a local expansion change, keeping the selection.
-    fn rebuild(&mut self) {
-        let prev = self.entries.get(self.selected).map(|e| e.path.clone());
-        if self.root.as_os_str().is_empty() {
-            return;
-        }
-        if let Ok(ws) = Workspace::new(self.root.clone()) {
-            self.entries = ws.list(&self.expanded).unwrap_or_default();
-        }
-        self.selected = prev
-            .and_then(|p| self.entries.iter().position(|e| e.path == p))
-            .unwrap_or(self.selected);
-        self.clamp();
     }
 
     fn select_parent(&mut self) {
@@ -128,8 +152,8 @@ impl FilesPanelState {
                 .path
                 .parent()
                 .map(|p| p.to_path_buf())
-                .unwrap_or_else(|| self.root.clone()),
-            None => self.root.clone(),
+                .unwrap_or_else(|| self.ws.root().to_path_buf()),
+            None => self.ws.root().to_path_buf(),
         }
     }
 
@@ -139,7 +163,9 @@ impl FilesPanelState {
             return FilesAction::None;
         }
         let sel = self.entries.get(self.selected).cloned();
+        let plain = (key.modifiers - KeyModifiers::SHIFT).is_empty();
         match key.code {
+            KeyCode::Char(_) if !plain => {}
             KeyCode::Up => self.move_selection(-1),
             KeyCode::Down => self.move_selection(1),
             KeyCode::Enter => return self.toggle_selected(),
@@ -270,16 +296,16 @@ mod tests {
         std::fs::create_dir(ws.root().join("zdir")).unwrap();
         std::fs::write(ws.root().join("zdir/x.sql"), "").unwrap();
         std::fs::write(ws.root().join("a.sql"), "").unwrap();
-        let mut st = FilesPanelState::default();
-        st.refresh(&ws);
+        let mut st = FilesPanelState::new(ws.clone());
+        st.refresh().unwrap();
         (d, ws, st)
     }
 
     #[test]
     fn panel_left_on_child_selects_parent() {
-        let (_d, ws, mut st) = setup();
+        let (_d, _ws, mut st) = setup();
         assert_eq!(st.handle_key(key(KeyCode::Enter)), FilesAction::None);
-        st.refresh(&ws);
+        st.refresh().unwrap();
         st.move_selection(1);
         assert_eq!(st.entries[st.selected].name, "x.sql");
         st.handle_key(key(KeyCode::Left));
@@ -323,9 +349,43 @@ mod tests {
         let (_d, ws, mut st) = setup();
         st.move_selection(1);
         std::fs::write(ws.root().join("0.sql"), "").unwrap();
-        st.refresh(&ws);
+        st.refresh().unwrap();
         assert_eq!(st.entries[st.selected].name, "a.sql");
         st.move_selection(100);
         assert_eq!(st.selected, st.entries.len() - 1);
+    }
+
+    #[test]
+    fn release_ignored_and_ctrl_chars_ignored() {
+        let (_d, _ws, mut st) = setup();
+        let mut rel = key(KeyCode::Down);
+        rel.kind = crossterm::event::KeyEventKind::Release;
+        st.handle_key(rel);
+        assert_eq!(st.selected, 0);
+        let ctrl_d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert_eq!(st.handle_key(ctrl_d), FilesAction::None);
+    }
+
+    #[test]
+    fn right_expands_and_left_collapses() {
+        let (_d, _ws, mut st) = setup();
+        st.handle_key(key(KeyCode::Right));
+        assert_eq!(st.entries.len(), 3);
+        st.handle_key(key(KeyCode::Left));
+        assert_eq!(st.entries.len(), 2);
+        assert_eq!(st.selected, 0);
+    }
+
+    #[test]
+    fn refresh_error_keeps_entries_and_prunes_expanded() {
+        let (_d, ws, mut st) = setup();
+        st.handle_key(key(KeyCode::Right));
+        std::fs::remove_dir_all(ws.root().join("zdir")).unwrap();
+        st.refresh().unwrap();
+        assert!(st.expanded.is_empty());
+        let n = st.entries.len();
+        std::fs::remove_dir_all(ws.root()).unwrap();
+        assert!(st.refresh().is_err());
+        assert_eq!(st.entries.len(), n);
     }
 }
