@@ -14,7 +14,10 @@ use crate::export::job::{
 use crate::export::{guess_table, CappedWriter, ExportOptions, Exporter, Format};
 use crate::fuzzy::fold;
 use crate::i18n::{tr, trf, Msg};
-use crate::result::{clamp_range, find_cell, pretty_value, ResultTab};
+use crate::result::{
+    clamp_range, find_cell_within, pretty_value, FindOutcome, ResultTab, SearchResume,
+    SEARCH_BUDGET,
+};
 use crate::sql::Dialect;
 use crate::ui::input_line::{InputOutcome, LineInput};
 use crate::ui::modal::{CopyAsState, ExportFormState, Modal, ModalAction, TextViewState};
@@ -371,6 +374,7 @@ impl App {
         let Some(s) = t.search.as_mut() else {
             return false;
         };
+        t.search_resume = None;
         match s.key(k) {
             InputOutcome::NotHandled => false,
             InputOutcome::Edited => true,
@@ -411,18 +415,33 @@ impl App {
         };
         let needle = match &t.search {
             Some(s) if !s.text.is_empty() => fold(&s.text),
-            _ => return,
+            _ => return self.set_status(tr(Msg::GridNoSearch), MessageLevel::Warning),
         };
-        match find_cell(&t.rs, (t.grid.row, t.grid.col), &needle, forward) {
-            Some(((row, col), wrapped)) => {
+        let cursor = (t.grid.row, t.grid.col);
+        let resume = t
+            .search_resume
+            .take()
+            .filter(|r| r.cursor == cursor && r.forward == forward);
+        let (from, before) = resume.map_or((cursor, false), |r| (r.at, r.wrapped));
+        match find_cell_within(&t.rs, from, &needle, forward, SEARCH_BUDGET) {
+            FindOutcome::Found((row, col), wrapped) => {
                 t.grid.row = row;
                 t.grid.col = col;
                 t.grid.anchor = None;
-                if wrapped {
+                if wrapped || before {
                     self.set_status(tr(Msg::VimSearchWrapped), MessageLevel::Info);
                 }
             }
-            None => self.set_status(tr(Msg::GridNoMatch), MessageLevel::Warning),
+            FindOutcome::NotFound => self.set_status(tr(Msg::GridNoMatch), MessageLevel::Warning),
+            FindOutcome::Budget(at, wrapped) => {
+                t.search_resume = Some(SearchResume {
+                    cursor,
+                    at,
+                    forward,
+                    wrapped: wrapped || before,
+                });
+                self.set_status(tr(Msg::GridSearchContinues), MessageLevel::Info);
+            }
         }
     }
 

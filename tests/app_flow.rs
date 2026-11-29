@@ -2180,10 +2180,24 @@ fn grid_search_moves_cursor() {
     assert_eq!(grid_row(&t), 1);
     let (msg, _) = t.app.status_message().unwrap();
     assert_eq!(msg, tr(Msg::VimSearchWrapped));
-    t.key(KeyCode::Char('N'), KeyModifiers::SHIFT);
+
+    // Two matches: `n` and `N` move between rows.
+    t.plain(KeyCode::Char('/'));
+    t.plain(KeyCode::Backspace);
+    t.plain(KeyCode::Backspace);
+    t.plain(KeyCode::Backspace);
+    t.type_str("a");
+    t.plain(KeyCode::Enter);
+    assert_eq!(grid_row(&t), 0);
+    t.plain(KeyCode::Char('n'));
     assert_eq!(grid_row(&t), 1);
+    t.key(KeyCode::Char('N'), KeyModifiers::SHIFT);
+    assert_eq!(grid_row(&t), 0);
 
     t.plain(KeyCode::Char('/'));
+    for _ in 0..4 {
+        t.plain(KeyCode::Backspace);
+    }
     t.type_str("zzz");
     t.plain(KeyCode::Enter);
     let (msg, _) = t.app.status_message().unwrap();

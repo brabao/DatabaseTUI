@@ -9,6 +9,12 @@ pub fn fold(s: &str) -> String {
     s.chars().flat_map(char::to_lowercase).map(base).collect()
 }
 
+/// Appends the [`fold`]ed form of `chars` to `out` (no allocation of its
+/// own, for hot loops that reuse one buffer).
+pub fn fold_into(chars: impl Iterator<Item = char>, out: &mut String) {
+    out.extend(chars.flat_map(char::to_lowercase).map(base));
+}
+
 /// Marks the rows to show when filtering a tree given in display order:
 /// every `matched` row plus the nearest shallower row before it, and so on
 /// up to the top (`depths[i]` is row `i`'s nesting level).

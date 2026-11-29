@@ -12,15 +12,16 @@ use ratatui::widgets::{Block, BorderType, Borders, Widget};
 use crate::db::types::Value;
 use crate::fuzzy::fold;
 use crate::i18n::{tr, trf, Msg};
-use crate::result::{cell_text_prefix, fit, text_width, GridState, ResultSet, ResultTabs};
+use crate::result::{
+    cell_matches, cell_text_prefix, fit, text_width, GridState, ResultSet, ResultTabs,
+    CELL_READ_LIMIT,
+};
 use crate::ui::tabs_bar::visible_range;
 use crate::ui::theme::Theme;
 
 /// Separator drawn between columns.
 const SEP: &str = " │ ";
 const SEP_WIDTH: usize = 3;
-/// Characters read from a cell when drawing; keeps huge cells cheap.
-const CELL_READ_LIMIT: usize = 200;
 /// Columns of SQL shown in a result tab label.
 const LABEL_SQL_WIDTH: u16 = 20;
 /// Characters of SQL read for a label; keeps huge statements cheap.
@@ -268,6 +269,7 @@ fn draw_result(
             }
         }
     };
+    let scratch = std::cell::RefCell::new(String::new());
     let head = Style::default().fg(t.text).add_modifier(Modifier::BOLD);
     draw_row(buf, inner.y, &|c| (columns[c].name.clone(), head));
     for (i, row) in rows.iter().enumerate().skip(st.top).take(data_h) {
@@ -283,7 +285,7 @@ fn draw_result(
                 style = style.bg(t.cursor_line_bg);
             }
             if let (Some(n), Some(v)) = (needle, v) {
-                if fold(&cell_text_prefix(v, CELL_READ_LIMIT)).contains(n) {
+                if cell_matches(v, n, &mut scratch.borrow_mut()) {
                     style = style.bg(t.search_bg);
                 }
             }
