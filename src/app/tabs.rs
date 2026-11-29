@@ -194,8 +194,13 @@ pub struct EditorTab {
     /// Text being edited.
     pub buffer: Buffer,
     /// Buffer version of the last draft sent to the persistence task
-    /// (`None`: no draft of this tab exists).
+    /// (`None`: the next autosave writes a draft if the tab is dirty).
     pub draft_version: Option<u64>,
+    /// Whether a draft of this tab may exist on disk (one was sent or
+    /// recovered and not removed since). Kept apart from `draft_version`,
+    /// which a write failure resets, so saving or closing the tab still
+    /// deletes a draft written earlier.
+    pub draft_on_disk: bool,
     /// Scroll and highlighting cache of the editor view.
     pub view: EditorViewState,
     /// The find/replace bar, while open.
@@ -253,6 +258,7 @@ impl EditorTab {
             crlf,
             buffer: Buffer::from_text(text),
             draft_version: None,
+            draft_on_disk: false,
             view: EditorViewState::default(),
             find: None,
             settings: EditorSettings::default(),

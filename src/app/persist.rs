@@ -309,12 +309,13 @@ impl App {
                     };
                     if tx.send(cmd).is_ok() {
                         t.draft_version = Some(version);
+                        t.draft_on_disk = true;
                     }
                 }
-            } else if t.draft_version.is_some()
-                && tx.send(PersistCommand::RemoveDraft(t.key.clone())).is_ok()
+            } else if t.draft_on_disk && tx.send(PersistCommand::RemoveDraft(t.key.clone())).is_ok()
             {
                 t.draft_version = None;
+                t.draft_on_disk = false;
             }
         }
         if !self.session_writable {
@@ -326,13 +327,14 @@ impl App {
         }
     }
 
-    /// Deletes the draft of tab `id` (when one was written), e.g. after
+    /// Deletes the draft of tab `id` (when one may exist), e.g. after
     /// saving or closing it.
     pub(super) fn remove_draft(&mut self, id: u64) {
         let Some(t) = self.tabs.get_mut(id) else {
             return;
         };
-        if t.draft_version.take().is_some() {
+        t.draft_version = None;
+        if std::mem::take(&mut t.draft_on_disk) {
             if let Some(tx) = self.persist.as_ref() {
                 let _ = tx.send(PersistCommand::RemoveDraft(t.key.clone()));
             }
@@ -370,6 +372,7 @@ impl App {
                 t.buffer.replace_all(&text);
                 // The file stays until the tab is saved or closed.
                 t.draft_version = Some(t.buffer.version());
+                t.draft_on_disk = true;
                 recovered += 1;
                 continue;
             }
@@ -383,6 +386,7 @@ impl App {
             if let Some(t) = self.tabs.get_mut(id) {
                 t.key = key;
                 t.draft_version = Some(t.buffer.version());
+                t.draft_on_disk = true;
             }
             recovered += 1;
         }
