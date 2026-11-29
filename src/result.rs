@@ -331,7 +331,7 @@ fn step(pos: usize, delta: isize, len: usize) -> usize {
 
 /// Maps one character of a cell to what the grid draws: `\r` is dropped,
 /// newlines become `↵`, other control characters become spaces.
-fn flat_char(c: char) -> Option<char> {
+pub(crate) fn flat_char(c: char) -> Option<char> {
     match c {
         '\r' => None,
         '\n' => Some('↵'),

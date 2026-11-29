@@ -276,6 +276,8 @@ pub enum Msg {
     HelpTitle,
     /// Key hint of the help dialog.
     HelpHint,
+    /// Label of the aligned-text export format.
+    FormatText,
 }
 
 /// Returns the text for `msg` in the current locale.
@@ -286,6 +288,8 @@ pub fn tr(msg: Msg) -> &'static str {
 /// The text of `msg` in locale `l`.
 fn text(l: Locale, msg: Msg) -> &'static str {
     match (l, msg) {
+        (Locale::En, Msg::FormatText) => "Aligned text",
+        (Locale::PtBr, Msg::FormatText) => "Texto alinhado",
         (Locale::En, Msg::TerminalTooSmall) => "Terminal too small (min. 80×24)",
         (Locale::PtBr, Msg::TerminalTooSmall) => "Terminal pequeno demais (mín. 80×24)",
         (Locale::En, Msg::FilesTitle) => "Files",

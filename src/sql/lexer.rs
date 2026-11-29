@@ -187,7 +187,7 @@ pub(crate) const KEYWORDS: &[&str] = &[
     "WITHOUT",
 ];
 
-fn is_keyword(word: &str) -> bool {
+pub(crate) fn is_keyword(word: &str) -> bool {
     // Longer than any keyword: skip the allocation.
     if word.len() > 20 {
         return false;

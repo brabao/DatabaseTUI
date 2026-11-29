@@ -82,6 +82,23 @@ impl Value {
             }
         }
     }
+
+    /// Like [`Value::display`], but `Bytes` come out whole (`0x` + hex of
+    /// every byte), for export and copy.
+    pub fn full_text(&self) -> Cow<'_, str> {
+        match self {
+            Value::Bytes(b) => {
+                let mut out = String::with_capacity(2 + b.len() * 2);
+                out.push_str("0x");
+                for byte in b {
+                    // Writing to a String cannot fail.
+                    let _ = write!(out, "{byte:02x}");
+                }
+                Cow::Owned(out)
+            }
+            other => other.display(),
+        }
+    }
 }
 
 /// A result column.
@@ -236,5 +253,13 @@ mod tests {
         let long = Value::Bytes(vec![0xab; 33]).display().into_owned();
         assert_eq!(long, format!("0x{}…", "ab".repeat(32)));
         assert_eq!(Value::Int(7).display(), "7");
+    }
+
+    #[test]
+    fn full_text_keeps_all_bytes() {
+        let v = Value::Bytes(vec![0xab; 40]);
+        assert_eq!(v.full_text(), format!("0x{}", "ab".repeat(40)));
+        assert_eq!(Value::Text("x".into()).full_text(), "x");
+        assert_eq!(Value::Null.full_text(), "NULL");
     }
 }
