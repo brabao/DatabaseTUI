@@ -388,7 +388,7 @@ impl App {
         }
         self.tabs.set_active(active);
         if recovered > 0 {
-            self.warn_append(trf(Msg::DraftsRecovered, &[("n", &recovered)]));
+            self.warn(trf(Msg::DraftsRecovered, &[("n", &recovered)]));
         }
     }
 

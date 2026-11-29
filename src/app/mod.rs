@@ -160,13 +160,14 @@ impl App {
         let (session_tx, session_rx) = mpsc::channel();
         event::spawn_session_forwarder(session_rx, events.clone());
 
-        let mut status = None;
+        // Startup problems, all shown at once (see `App::append_status`).
+        let mut startup = Vec::new();
         let conn_path = paths.config_dir.join("connections.toml");
         let (store, store_readonly) = match ConnectionStore::load(&conn_path) {
             Ok(s) => (s, false),
             Err(e) => {
                 let msg = trf(Msg::ConnectionsLoadFailed, &[("msg", &format!("{e:#}"))]);
-                status = Some((msg, MessageLevel::Error));
+                startup.push((msg, MessageLevel::Error));
                 (ConnectionStore::empty(conn_path), true)
             }
         };
@@ -175,7 +176,7 @@ impl App {
             Ok(f) => (f, false),
             Err(e) => {
                 let msg = trf(Msg::FileConnectionsInvalid, &[("msg", &format!("{e:#}"))]);
-                status = Some((msg, MessageLevel::Warning));
+                startup.push((msg, MessageLevel::Warning));
                 (FileConnections::empty(fc_path), true)
             }
         };
@@ -186,7 +187,7 @@ impl App {
             .with_context(|| format!("opening workspace {}", paths.workspace_dir.display()))?;
         let mut files = FilesPanelState::new(workspace.clone());
         if let Err(e) = files.refresh() {
-            status = Some((ws_error_text(&e), MessageLevel::Error));
+            startup.push((ws_error_text(&e), MessageLevel::Error));
         }
 
         let (history, history_task) =
@@ -225,7 +226,7 @@ impl App {
             vis: Visibility::default(),
             focus: Focus::Editor,
             modal: None,
-            status,
+            status: None,
             clipboard: Clipboard::new(settings.clipboard, events.clone()),
             copy_format: Format::Tsv,
             copy_headers: true,
@@ -260,9 +261,12 @@ impl App {
             run_after_pick: false,
             area: Rect::new(0, 0, layout::MIN_WIDTH, layout::MIN_HEIGHT),
         };
+        for (msg, level) in startup {
+            app.append_status(msg, level);
+        }
         app.restore_session(loaded, &session_path);
         if shared {
-            app.warn_append(tr(Msg::InstanceLocked).to_string());
+            app.warn(tr(Msg::InstanceLocked).to_string());
         } else {
             app.recover_drafts(&paths.data_dir.join(persist::DRAFTS_DIR));
         }
@@ -358,21 +362,20 @@ impl App {
         self.clipboard.take_terminal_output()
     }
 
-    /// Shows `msg` as a warning, keeping a message already shown (joined
-    /// with ` · `) at the higher of the two severities.
-    fn warn_append(&mut self, msg: String) {
-        match self.status.take() {
-            Some((old, level)) => {
-                self.status = Some((format!("{old} · {msg}"), level.max(MessageLevel::Warning)));
-            }
-            None => self.warn(msg),
-        }
+    /// Shows `msg` at `level`, keeping a message already shown (joined
+    /// with ` · `) at the higher of the two severities, so no startup
+    /// problem hides another.
+    fn append_status(&mut self, msg: String, level: MessageLevel) {
+        self.status = Some(match self.status.take() {
+            Some((old, old_level)) => (format!("{old} · {msg}"), old_level.max(level)),
+            None => (msg, level),
+        });
     }
 
     /// Shows a startup warning (such as an invalid `config.toml`) in the
-    /// status bar.
+    /// status bar, after any startup message already shown.
     pub fn warn(&mut self, msg: String) {
-        self.set_status(msg, MessageLevel::Warning);
+        self.append_status(msg, MessageLevel::Warning);
     }
 
     /// Sets how copies reach the system clipboard (the internal clipboard's
