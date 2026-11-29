@@ -542,8 +542,10 @@ pub fn pretty_value(v: &Value) -> String {
 }
 
 fn pretty_json(s: &str) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_str(s).ok()?;
-    serde_json::to_string_pretty(&v).ok()
+    // serde_json only validates: the original text is re-indented so key
+    // order, duplicate keys and number text stay as stored.
+    serde_json::from_str::<serde::de::IgnoredAny>(s).ok()?;
+    Some(crate::export::pretty_json(s))
 }
 
 #[cfg(test)]
@@ -559,6 +561,23 @@ mod tests {
             "{\n  \"a\": 1\n}"
         );
         assert_eq!(pretty_value(&Value::Text("not json".into())), "not json");
+        let keep = |s: &str| pretty_value(&Value::Json(s.into()));
+        assert_eq!(keep(r#"{"b":1,"a":2}"#), "{\n  \"b\": 1,\n  \"a\": 2\n}");
+        assert_eq!(keep(r#"{"a":1,"a":2}"#), "{\n  \"a\": 1,\n  \"a\": 2\n}");
+        assert_eq!(
+            keep("[123456789012345678901234567890,1.50]"),
+            "[\n  123456789012345678901234567890,\n  1.50\n]"
+        );
+        assert_eq!(
+            keep(r#"{"a":{},"b":[]}"#),
+            "{\n  \"a\": {},\n  \"b\": []\n}"
+        );
+        assert_eq!(
+            keep(r#"[[1],{"x":[{}]}]"#),
+            "[\n  [\n    1\n  ],\n  {\n    \"x\": [\n      {}\n    ]\n  }\n]"
+        );
+        let tricky = r#"{"k": "a{,}\"  b"}"#;
+        assert_eq!(keep(tricky), "{\n  \"k\": \"a{,}\\\"  b\"\n}");
         assert_eq!(pretty_value(&Value::Text("{broken".into())), "{broken");
         assert_eq!(
             pretty_value(&Value::Bytes(vec![0xab; 40])).lines().count(),
