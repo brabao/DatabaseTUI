@@ -2644,3 +2644,133 @@ fn search_at_edges() {
         }
     }
 }
+
+#[test]
+fn ex_in_buffer() {
+    for (start, notation, want) in [
+        ("|a\nb\nc", ":3<CR>", "a\nb\n|c"),
+        ("|a\nb", ":999<CR>", "a\n|b"),
+        ("a\n|b", ":0<CR>", "|a\nb"),
+        ("|a\n  b", ":2<CR>", "a\n  |b"),
+        ("|x a a", ":s/a/b/g<CR>", "|x b b"),
+        ("a\n|b", ":%s/\\w/z/<CR>", "z\n|z"),
+        ("|a a\na a\na", ":%s/a/b/<CR>", "b a\nb a\n|b"),
+        ("|  x,y", ":s/,/\\r/<CR>", "  x\n|y"),
+        // A range from a count: `2:` is `.,.+1`.
+        ("|a\na\na", "2:s/a/b/<CR>", "b\n|b\na"),
+        // `'<,'>` from a visual selection.
+        ("a\n|a\na\na", "Vj<Esc>gg:'<,'>s/a/b/<CR>", "a\nb\n|b\na"),
+        ("a\n|a\na\na", "Vj:s/a/b/<CR>", "a\nb\n|b\na"),
+        // `i`/`I`; `\C` wins over `i`.
+        ("|A", ":s/a/x/i<CR>", "|x"),
+        ("|a", ":s/A/x/I<CR>", "|a"),
+        ("|A", ":s/a\\C/x/i<CR>", "|A"),
+        // An empty pattern is the last search.
+        ("|ab", "/b<CR>:s//x/<CR>", "|ax"),
+        // `:` lines never land in `.`: `x` stays the last change.
+        ("|abcd", "x:s/b/z/<CR>.", "|cd"),
+    ] {
+        case(start, notation, want);
+    }
+    let (_, _, out) = run("|abc", ":s/zzz/y/<CR>");
+    assert_eq!(
+        out.last(),
+        Some(&VimOutcome::Error(trf(
+            Msg::VimPatternNotFound,
+            &[("pattern", &"zzz")]
+        )))
+    );
+    let (_, _, out) = run("|a\na", ":%s/a/b/<CR>");
+    assert_eq!(
+        out.last(),
+        Some(&VimOutcome::Info(trf(
+            Msg::VimSubstituted,
+            &[("n", &2), ("lines", &2)]
+        )))
+    );
+    let (_, _, out) = run("|a", ":foo<CR>");
+    assert_eq!(
+        out.last(),
+        Some(&VimOutcome::Error(trf(
+            Msg::VimUnknownCommand,
+            &[("cmd", &"foo")]
+        )))
+    );
+    let (_, _, out) = run("|a", ":'<,'>s/a/b/<CR>");
+    assert_eq!(
+        out.last(),
+        Some(&VimOutcome::Error(tr(Msg::VimNoVisual).to_string()))
+    );
+    let (_, _, out) = run("|a", ":s//b/<CR>");
+    assert_eq!(
+        out.last(),
+        Some(&VimOutcome::Error(
+            tr(Msg::VimNoPreviousPattern).to_string()
+        ))
+    );
+    // The commands for the app.
+    let (_, _, out) = run("|a", ":w x.sql<CR>");
+    assert_eq!(
+        out.last(),
+        Some(&VimOutcome::Ex(ExCommand::Write {
+            path: Some("x.sql".into())
+        }))
+    );
+    let (_, _, out) = run("|a", ":q!<CR>");
+    assert_eq!(
+        out.last(),
+        Some(&VimOutcome::Ex(ExCommand::Quit { force: true }))
+    );
+    // An empty line does nothing.
+    let (got, _, out) = run("|a", ":<CR>");
+    assert_eq!(
+        (got.as_str(), out.last()),
+        ("|a", Some(&VimOutcome::Handled))
+    );
+}
+
+#[test]
+fn ex_line_prefill() {
+    let mut buf = buffer("|a\nb\nc\nd");
+    let mut sh = VimShared::default();
+    let mut vim = Vim::default();
+    feed(&mut vim, &mut sh, &mut buf, "Vj:");
+    assert_eq!(vim.cmdline(), Some((':', "'<,'>")));
+    assert_eq!(vim.mode(), Mode::Normal);
+    feed(&mut vim, &mut sh, &mut buf, "<Esc>3:");
+    assert_eq!(vim.cmdline(), Some((':', ".,.+2")));
+    feed(&mut vim, &mut sh, &mut buf, "<Esc>1:");
+    assert_eq!(vim.cmdline(), Some((':', ".")));
+    feed(&mut vim, &mut sh, &mut buf, "<Esc>:");
+    assert_eq!(vim.cmdline(), Some((':', "")));
+    // `gv` still finds the selection `:` left.
+    feed(&mut vim, &mut sh, &mut buf, "<Esc>gv");
+    assert_eq!(vim.mode(), Mode::VisualLine);
+}
+
+#[test]
+fn ex_substitute_is_one_undo_step_and_sets_the_search() {
+    let mut sh = VimShared::default();
+    let (buf, _, _) = run_buf(&mut sh, "|a a\na", ":%s/a/b/g<CR>");
+    assert_eq!(buf.text(), "b b\nb");
+    assert_eq!(sh.last_search(), Some("a"));
+    assert!(sh.highlight());
+    let (got, _, _) = run("|a a\na", ":%s/a/b/g<CR>u");
+    assert_eq!(got, "|a a\na");
+    // `:noh` turns the highlight off; a search turns it back on.
+    let mut buf = buffer("|a a");
+    let mut vim = Vim::default();
+    let mut sh = VimShared::default();
+    feed(&mut vim, &mut sh, &mut buf, "/a<CR>");
+    assert!(vim.highlights(&sh, &buf, ALL).is_some());
+    feed(&mut vim, &mut sh, &mut buf, ":noh<CR>");
+    assert_eq!(vim.highlights(&sh, &buf, ALL), None);
+    feed(&mut vim, &mut sh, &mut buf, "n");
+    assert!(vim.highlights(&sh, &buf, ALL).is_some());
+    // A failed `:s` changes nothing, not even the version.
+    let mut buf = buffer("|abc");
+    let v = buf.version();
+    feed(&mut vim, &mut sh, &mut buf, ":s/z/y/<CR>");
+    assert_eq!(buf.version(), v);
+    assert!(!buf.in_group());
+}

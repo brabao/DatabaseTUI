@@ -1,8 +1,8 @@
 //! Vim searches and the command line they are typed on: a vim pattern
 //! turned into a [`SearchQuery`] (Decision 15), the next match from a
 //! position (wrapping around the text), the word `*`/`#` look for, and the
-//! engine's side of `/`, `?`, `n`, `N`, `*`, `#`, the `:`/`/`/`?` line and
-//! the highlight of the matches.
+//! engine's side of `/`, `?`, `n`, `N`, `*`, `#` and the highlight of the
+//! matches (the line they are typed on lives in `cmdline`).
 //!
 //! Matches are taken as vim does with its default `cpoptions` (`c`): from
 //! the start of a line, each search goes on at the end of the match before
@@ -18,13 +18,10 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use regex::Regex;
 
 use super::motion::{Motion as M, Target};
-use super::{
-    clamp_normal, clamp_visual_pos, is_escape, MotionKind, Vim, VimContext, VimOutcome, VimShared,
-};
+use super::{clamp_normal, clamp_visual_pos, MotionKind, Vim, VimContext, VimOutcome, VimShared};
 use crate::editor::buffer::{Buffer, Pos};
 use crate::editor::find::MAX_MATCHES;
 use crate::editor::search::{self, SearchError, SearchQuery};
@@ -63,6 +60,18 @@ pub fn to_query(pattern: &str) -> SearchQuery {
         whole_word: false,
         regex: true,
     }
+}
+
+/// Whether vim pattern `pattern` holds `\c` or `\C`, which decide its
+/// case whatever else asks (the `i`/`I` flags of `:s`).
+pub fn sets_case(pattern: &str) -> bool {
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' && matches!(chars.next(), Some('c' | 'C')) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The regex of vim pattern `pattern` (`None` when it is empty once its
@@ -319,13 +328,6 @@ pub(super) fn word_at(buf: &Buffer, cur: Pos) -> Option<(usize, String)> {
     Some((s, regex::escape(&text)))
 }
 
-/// The command line being typed: `:`, `/` or `?`, and its text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct CmdLine {
-    pub(super) kind: char,
-    pub(super) text: String,
-}
-
 /// The last search, for `n`, `N`, an empty pattern and the highlight.
 #[derive(Debug, Clone)]
 pub(super) struct LastSearch {
@@ -395,11 +397,6 @@ impl VimShared {
 }
 
 impl Vim {
-    /// The command line being typed: its kind (`:`, `/` or `?`) and text.
-    pub fn cmdline(&self) -> Option<(char, &str)> {
-        self.cmdline.as_ref().map(|l| (l.kind, l.text.as_str()))
-    }
-
     /// The matches to highlight on `lines` (the lines on screen) of
     /// `buf`, as byte ranges into the whole text, at most [`MAX_MATCHES`]:
     /// while a search is typed, those of the text typed so far (none for
@@ -461,92 +458,18 @@ impl Vim {
         self.highlights.as_ref()?.matches.as_deref()
     }
 
-    /// Closes the command line, if open, dropping what was pending with
-    /// it (a count, an operator), as `Esc` would.
-    pub fn close_cmdline(&mut self) {
-        if self.cmdline.is_some() {
-            self.clear_pending();
-        }
-    }
-
-    /// Opens the command line for `kind` (`:`, `/`, `?`); a count or an
-    /// operator typed before it stays pending.
-    pub(super) fn open_cmdline(&mut self, kind: char) {
-        self.cmdline = Some(CmdLine {
-            kind,
-            text: String::new(),
-        });
-    }
-
-    /// A key while the command line is open (Decision 16): chars (AltGr's
-    /// too) are typed, `Backspace` deletes (on an empty line it closes it),
-    /// `Ctrl+U` clears, `Enter` runs, `Esc`/`Ctrl+C` cancel the line and
-    /// whatever was pending (a count, an operator). F keys, `Alt` chords
-    /// and the `Ctrl` chords the line does not use are left to the app
-    /// ([`VimOutcome::NotHandled`]); other keys do nothing.
-    pub(super) fn cmdline_key(
+    /// `Enter` on a `/` (`forward`) or `?` line holding `text`: the search
+    /// (an empty pattern is the last one) moves the cursor or gives the
+    /// pending operator its range.
+    pub(super) fn search_enter(
         &mut self,
         sh: &mut VimShared,
         buf: &mut Buffer,
-        key: KeyEvent,
+        forward: bool,
+        text: String,
         cx: &VimContext,
     ) -> VimOutcome {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        if is_escape(&key) {
-            self.clear_pending();
-            return VimOutcome::Handled;
-        }
-        let Some(line) = self.cmdline.as_mut() else {
-            return VimOutcome::NotHandled;
-        };
-        match key.code {
-            KeyCode::F(_) => return VimOutcome::NotHandled,
-            // AltGr arrives as Ctrl+Alt+char and types the char.
-            KeyCode::Char(c) if ctrl == alt => line.text.push(c),
-            KeyCode::Char('u' | 'U') if ctrl && !alt => line.text.clear(),
-            _ if ctrl || alt => return VimOutcome::NotHandled,
-            KeyCode::Backspace if line.text.is_empty() => self.clear_pending(),
-            KeyCode::Backspace => {
-                line.text.pop();
-            }
-            KeyCode::Enter => return self.cmdline_enter(sh, buf, cx),
-            _ => {}
-        }
-        VimOutcome::Handled
-    }
-
-    /// Text pasted by the terminal while the command line is open: typed
-    /// on it, without line breaks (and recorded for `.` as typed keys).
-    pub(super) fn paste_on_cmdline(&mut self, text: &str) {
-        let Some(line) = self.cmdline.as_mut() else {
-            return;
-        };
-        for c in text.chars().filter(|c| !matches!(c, '\n' | '\r')) {
-            line.text.push(c);
-            if let Some(r) = self.rec.as_mut() {
-                r.keys.push(KeyEvent::from(KeyCode::Char(c)));
-            }
-        }
-    }
-
-    /// `Enter` on the command line: a `/`/`?` search (an empty pattern is
-    /// the last one) moves the cursor or gives the pending operator its
-    /// range; a `:` line goes to [`Vim::ex_command`].
-    fn cmdline_enter(
-        &mut self,
-        sh: &mut VimShared,
-        buf: &mut Buffer,
-        cx: &VimContext,
-    ) -> VimOutcome {
-        let Some(line) = self.cmdline.take() else {
-            return VimOutcome::Handled;
-        };
-        if line.kind == ':' {
-            self.clear_pending();
-            return self.ex_command(sh, buf, &line.text, cx);
-        }
-        let pattern = if line.text.is_empty() {
+        let pattern = if text.is_empty() {
             match &sh.last_search {
                 Some(last) => last.pattern.clone(),
                 None => {
@@ -555,7 +478,7 @@ impl Vim {
                 }
             }
         } else {
-            line.text
+            text
         };
         // Compiled once; an invalid pattern is reported and not
         // remembered.
@@ -568,27 +491,11 @@ impl Vim {
         };
         sh.last_search = Some(LastSearch {
             pattern,
-            forward: line.kind == '/',
+            forward,
             regex,
         });
         let count = self.take_count().unwrap_or(1);
         self.motion(sh, buf, M::SearchNext { reverse: false }, count, cx)
-    }
-
-    /// A `:` command line. Ex commands are not supported yet: anything
-    /// but an empty line is an unknown command.
-    pub(super) fn ex_command(
-        &mut self,
-        _sh: &mut VimShared,
-        _buf: &mut Buffer,
-        text: &str,
-        _cx: &VimContext,
-    ) -> VimOutcome {
-        let cmd = text.trim();
-        if cmd.is_empty() {
-            return VimOutcome::Handled;
-        }
-        VimOutcome::Error(trf(Msg::VimUnknownCommand, &[("cmd", &cmd)]))
     }
 
     /// A search motion (`n`, `N`, `*`, `#`, and `/`/`?` once typed):

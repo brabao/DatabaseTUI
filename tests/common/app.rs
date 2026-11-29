@@ -152,11 +152,14 @@ impl TestApp {
         }
     }
 
-    /// Sends the keys written in vim notation (`"d2w<Esc>"`, `"<C-t>"`).
-    pub fn keys(&mut self, notation: &str) {
+    /// Sends the keys written in vim notation (`"d2w<Esc>"`, `"<C-t>"`);
+    /// returns what the last one did to the main loop.
+    pub fn keys(&mut self, notation: &str) -> Control {
+        let mut last = Control::Continue;
         for k in keys(notation) {
-            self.send(AppEvent::Input(Event::Key(k)));
+            last = self.send(AppEvent::Input(Event::Key(k)));
         }
+        last
     }
 
     /// Feeds pending events to the app until `pred` holds; panics after `timeout`.

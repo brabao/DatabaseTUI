@@ -494,8 +494,10 @@ impl App {
         // Then the vim command line (`:` `/` `?`) while open, leaving F
         // keys and the chords it does not use to the table.
         let cmdline = self.focus == Focus::Editor && self.vim_cmdline_open();
-        if cmdline && self.vim_key(k) {
-            return Control::Continue;
+        if cmdline {
+            if let Some(c) = self.vim_key(k) {
+                return c;
+            }
         }
         // Then the action table: every global shortcut works in any vim
         // mode or pending state, insert included.
@@ -510,7 +512,7 @@ impl App {
             // The command line already said it has no use for the key.
             Focus::Editor if cmdline => {}
             Focus::Editor if self.keymap == Keymap::Vim => {
-                self.vim_key(k);
+                return self.vim_key(k).unwrap_or(Control::Continue);
             }
             Focus::Editor => self.editor_key(k),
             Focus::Files => self.files_key(k),

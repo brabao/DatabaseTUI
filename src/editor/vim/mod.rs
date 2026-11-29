@@ -20,9 +20,12 @@
 //! motions), then the operators of normal mode (`operator_key`) and the
 //! commands of each mode (`command_key`, `visual_command`). While the
 //! command line (`:`, `/`, `?`) is open it takes every key (see
-//! [`search`]).
+//! `cmdline`); `Enter` there runs a search ([`search`]) or an ex command
+//! ([`ex`]).
 
 pub mod block;
+mod cmdline;
+pub mod ex;
 pub mod motion;
 pub mod notation;
 pub mod ops;
@@ -37,10 +40,12 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use super::buffer::{Buffer, Motion, Pos, StepStart};
 use crate::i18n::{tr, Msg};
 use block::Block;
+use cmdline::CmdLineState;
+pub use ex::ExCommand;
 pub use motion::{FindSpec, MotionKind};
 use motion::{Motion as M, Target};
 pub use ops::{Case, Operator, Register, RegisterKind};
-use search::{CmdLine, Highlights, LastSearch, TypedRegex};
+use search::{Highlights, LastSearch, TypedRegex};
 use textobj::TextObject;
 
 /// The vim mode of a tab.
@@ -188,6 +193,9 @@ pub enum VimOutcome {
     Info(String),
     /// Show this error in the status bar.
     Error(String),
+    /// Carry out this `:` command, which reaches outside the buffer
+    /// (saving, closing the tab, opening a file).
+    Ex(ExCommand),
 }
 
 /// Vim state shared by every tab, as in vim between windows.
@@ -282,7 +290,7 @@ pub struct Vim {
     /// read the register at once.
     replaying: bool,
     /// The command line (`:`, `/`, `?`) being typed.
-    cmdline: Option<CmdLine>,
+    cmdline: Option<CmdLineState>,
     /// The matches last highlighted, kept while the text, the pattern and
     /// the lines on screen stay the same.
     highlights: Option<Highlights>,
@@ -1013,7 +1021,8 @@ impl Vim {
             KeyCode::Char('v') if plain => self.enter_visual(buf, Mode::Visual),
             KeyCode::Char('V') if plain => self.enter_visual(buf, Mode::VisualLine),
             KeyCode::Char('v') if ctrl && !alt => self.enter_visual(buf, Mode::VisualBlock),
-            KeyCode::Char(':') if plain => self.open_cmdline(':'),
+            // The count becomes a range (`3:` opens `:.,.+2`).
+            KeyCode::Char(':') if plain => self.open_ex_line(count),
             // Not a command (yet): ignored, as vim does without a bell.
             _ => {}
         }
