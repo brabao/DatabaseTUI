@@ -1,7 +1,8 @@
-//! Rope-backed text buffer with selection, motions and undo/redo.
+//! Rope-backed text buffer with selection, motions and undo/redo (steps,
+//! optionally grouped, remember the cursor and selection around them).
 //!
 //! Every text mutation goes through the private `Buffer::edit` primitive,
-//! which records an `Edit` on the undo stack. Columns are counted in
+//! which records an `Edit` in a `Step` on the undo stack. Columns are counted in
 //! Unicode scalar values (chars), never bytes or display cells. The buffer
 //! only ever contains `\n` line endings: inserted text is normalized.
 
@@ -348,6 +349,11 @@ impl Buffer {
                 last.cursor_after = cursor_after;
             }
         } else if self.group_depth > 0 && self.group_started {
+            // A save inside the group left the saved state mid-step, which
+            // undo can never reach.
+            if self.saved == Some(self.undo.len()) {
+                self.saved = None;
+            }
             if let Some(last) = self.undo.last_mut() {
                 last.edits.push(new);
                 last.cursor_after = cursor_after;
@@ -706,7 +712,6 @@ impl Buffer {
     pub fn mark_saved(&mut self) {
         self.saved = Some(self.undo.len());
         self.typing_open = false;
-        self.group_started = false;
     }
 
     /// Marks the buffer as differing from any saved state (e.g. its file was
@@ -1199,6 +1204,23 @@ mod tests {
         assert!(!b.is_dirty());
         assert!(b.redo());
         assert!(b.is_dirty());
+    }
+
+    #[test]
+    fn save_inside_group_keeps_one_step() {
+        let mut b = Buffer::from_text("a");
+        b.begin_group();
+        b.insert_str("b");
+        b.mark_saved();
+        assert!(!b.is_dirty());
+        b.newline();
+        b.insert_str("c");
+        b.end_group();
+        assert!(b.is_dirty());
+        assert!(b.undo());
+        assert_eq!(b.text(), "a");
+        assert!(b.is_dirty());
+        assert!(!b.undo());
     }
 
     #[test]
