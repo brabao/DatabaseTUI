@@ -3,6 +3,7 @@
 
 use super::notation::keys;
 use super::*;
+use crate::i18n::trf;
 
 /// The context every table runs with.
 const CX: VimContext = VimContext { page: 20 };
@@ -397,6 +398,7 @@ fn edge_cases_never_panic() {
     operators_at_edges();
     text_objects_at_edges();
     block_at_edges();
+    search_at_edges();
 }
 
 #[test]
@@ -2278,6 +2280,281 @@ fn block_at_edges() {
                             c.col <= buf.line_len(c.line).saturating_sub(1),
                             "{what}: {c:?}"
                         );
+                        feed(&mut vim, &mut sh, &mut buf, "u");
+                        assert_eq!(buf.text(), text, "{what}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn search() {
+    for (start, notation, want) in [
+        ("|a foo b foo", "/foo<CR>", "a |foo b foo"),
+        ("|a foo b foo", "/foo<CR>n", "a foo b |foo"),
+        ("|a foo b foo", "/foo<CR>nn", "a |foo b foo"),
+        ("|a foo b foo", "/foo<CR>nN", "a |foo b foo"),
+        ("a foo b |foo", "?foo<CR>", "a |foo b foo"),
+        ("|foo foobar foo", "*", "foo foobar |foo"),
+        ("foo foobar |foo", "#", "|foo foobar foo"),
+        ("|a b", "d/b<CR>", "|b"),
+        ("|x a a a", "/a<CR>2n", "x a a |a"),
+        ("|x FOO", "/\\cfoo<CR>", "x |FOO"),
+        // An empty pattern is the last one.
+        ("|a foo", "/foo<CR>0/<CR>", "a |foo"),
+        ("|x a a a", "?a<CR>", "x a a |a"),
+        ("|x a a a", "?a<CR>n", "x a |a a"),
+        ("|x a a a", "?a<CR>N", "x |a a a"),
+        ("|x a a a", "2/a<CR>", "x a |a a"),
+        ("|x\ny a", "/a<CR>", "x\ny |a"),
+        ("|x\ny a", "/\\<y<CR>", "x\n|y a"),
+        // `*`/`#` start from the word's start; `#` from its middle.
+        ("foo |foo", "#", "|foo foo"),
+        ("fo|o x foo", "#", "foo x |foo"),
+        ("|.. x ..", "*", ".. |x .."),
+        ("|.. ..", "*", ".. |.."),
+        ("|Foo foo Foo", "*", "Foo foo |Foo"),
+        // As operator motions, repeated by `.`.
+        ("|a b a b", "d/b<CR>.", "|b"),
+        ("a b |c", "d?b<CR>", "a |c"),
+        ("|a b c", "c/c<CR>X<Esc>", "|Xc"),
+        ("|a b a b", "dn", "|a b a b"),
+        ("|a b a b", "/b<CR>0dn", "|b a b"),
+        ("|foo x foo", "d*", "|foo"),
+        ("|a b c", "y/c<CR>P", "a b| a b c"),
+        // From visual mode, the selection follows.
+        ("|a b c", "v/b<CR>d", "| c"),
+        ("|a b c", "v/b<CR><Esc>", "a |b c"),
+        // Not found, invalid, cancelled: nothing moves.
+        ("|abc", "/zzz<CR>", "|abc"),
+        ("|abc", "/(<CR>", "|abc"),
+        ("|abc", "/x<Esc>", "|abc"),
+        ("|abc", "/x<C-c>", "|abc"),
+        ("|abc", "/<BS>x", "|bc"),
+        ("|abc", "/zz<BS><BS>c<CR>", "ab|c"),
+        ("|abc", "/zz<C-u>c<CR>", "ab|c"),
+        ("|abc", "n", "|abc"),
+        ("|a b", "d/x<Esc>", "|a b"),
+        ("|a b", "d/x<Esc>x", "| b"),
+        ("|  ", "*", "|  "),
+    ] {
+        case(start, notation, want);
+    }
+}
+
+#[test]
+fn search_outcomes() {
+    let (got, _, out) = run("|a foo b foo", "/foo<CR>nn");
+    assert_eq!(got, "a |foo b foo");
+    let wrapped = VimOutcome::Info(tr(Msg::VimSearchWrapped).to_string());
+    assert_eq!(out.iter().filter(|o| **o == wrapped).count(), 1, "{out:?}");
+    let (got, _, out) = run("|abc", "/zzz<CR>");
+    assert_eq!(got, "|abc");
+    let not_found = VimOutcome::Error(trf(Msg::VimPatternNotFound, &[("pattern", &"zzz")]));
+    assert_eq!(out.last(), Some(&not_found));
+    let (got, _, out) = run("|abc", "/(<CR>");
+    assert_eq!(got, "|abc");
+    let prefix = trf(Msg::VimInvalidPattern, &[("msg", &"")]);
+    let errors = out
+        .iter()
+        .filter(|o| matches!(o, VimOutcome::Error(m) if m.starts_with(&prefix)))
+        .count();
+    assert_eq!(errors, 1, "{out:?}");
+    // An invalid pattern is not remembered.
+    let mut sh = VimShared::default();
+    run_with(&mut sh, "|abc", "/b<CR>/(<CR>");
+    assert_eq!(sh.last_search(), Some("b"));
+    // The not-found pattern is (as in vim).
+    run_with(&mut sh, "|abc", "/zzz<CR>");
+    assert_eq!(sh.last_search(), Some("zzz"));
+    // `*` remembers its pattern; a wrap with an operator still copies.
+    let mut sh = VimShared::default();
+    run_with(&mut sh, "|foo x foo", "*");
+    assert_eq!(sh.last_search(), Some("\\<foo\\>"));
+    let (got, _, out) = run("b a |b", "d/b<CR>");
+    assert_eq!(got, "|b");
+    assert!(
+        matches!(out.last(), Some(VimOutcome::Copied(t)) if t == "b a "),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn command_line_state() {
+    let mut buf = buffer("|abc");
+    let mut sh = VimShared::default();
+    let mut vim = Vim::default();
+    assert_eq!(vim.cmdline(), None);
+    feed(&mut vim, &mut sh, &mut buf, "/ab");
+    assert_eq!(vim.cmdline(), Some(('/', "ab")));
+    assert_eq!(vim.cursor_shape(), CursorShape::Bar);
+    feed(&mut vim, &mut sh, &mut buf, "<Esc>?x");
+    assert_eq!(vim.cmdline(), Some(('?', "x")));
+    feed(&mut vim, &mut sh, &mut buf, "<C-u>");
+    assert_eq!(vim.cmdline(), Some(('?', "")));
+    feed(&mut vim, &mut sh, &mut buf, "<BS>");
+    assert_eq!(vim.cmdline(), None);
+    assert_eq!(vim.cursor_shape(), CursorShape::Block);
+    feed(&mut vim, &mut sh, &mut buf, ":ab");
+    assert_eq!(vim.cmdline(), Some((':', "ab")));
+    // After an operator, the operator stays pending (and shown).
+    feed(&mut vim, &mut sh, &mut buf, "<Esc>d/x");
+    assert_eq!(vim.cmdline(), Some(('/', "x")));
+    assert_eq!(vim.pending_keys(), "d");
+    // Keys the line leaves to the app: F keys, Ctrl chords it does not
+    // use, Alt chords. AltGr (Ctrl+Alt+char) types the char.
+    for k in ["<F5>", "<C-q>", "<C-PageDown>", "<A-x>", "<C-CR>", "<C-h>"] {
+        let out = feed(&mut vim, &mut sh, &mut buf, k);
+        assert_eq!(out, vec![VimOutcome::NotHandled], "{k}");
+    }
+    assert_eq!(vim.cmdline(), Some(('/', "x")));
+    feed(&mut vim, &mut sh, &mut buf, "<C-A-\\><Left><Right><Tab>");
+    assert_eq!(vim.cmdline(), Some(('/', "x\\")));
+    // A terminal paste goes on the line (without line breaks).
+    vim.paste_text(&mut buf, "y\nz");
+    assert_eq!(vim.cmdline(), Some(('/', "x\\yz")));
+    assert_eq!(buf.text(), "abc");
+    // A reset closes it.
+    vim.reset(&mut sh, &mut buf);
+    assert_eq!(vim.cmdline(), None);
+    assert_eq!(vim.pending_keys(), "");
+    // Enter on `:` closes the line (the commands come with `:` support).
+    let (_, vim, _) = run_buf(&mut sh, "|abc", ":zz<CR>");
+    assert_eq!(vim.cmdline(), None);
+}
+
+#[test]
+fn search_dot_skips_unhandled_keys() {
+    // Keys the line left to the app are not part of the change `.` repeats.
+    let mut buf = buffer("|a b a b");
+    let mut sh = VimShared::default();
+    let mut vim = Vim::default();
+    feed(&mut vim, &mut sh, &mut buf, "d/<F5>b<CR>");
+    assert_eq!(marked(&buf), "|b a b");
+    feed(&mut vim, &mut sh, &mut buf, ".");
+    assert_eq!(marked(&buf), "|b");
+    // `.` after a search motion alone repeats the change before it.
+    case("|a b c d", "x/c<CR>.", " b | d");
+    // One undo step for the change.
+    let (mut buf, _, _) = run_buf(&mut VimShared::default(), "|a b a b", "d/b<CR>.");
+    assert!(!buf.in_group());
+    buf.undo();
+    assert_eq!(buf.text(), "b a b");
+}
+
+#[test]
+// Slices of byte ranges, not ranges to expand.
+#[allow(clippy::single_range_in_vec_init)]
+fn highlights() {
+    let mut sh = VimShared::default();
+    let (buf, mut vim, _) = run_buf(&mut sh, "|abcb", "/b<CR>");
+    assert_eq!(vim.highlights(&sh, &buf), Some(&[1..2, 3..4][..]));
+    assert_eq!(sh.last_search(), Some("b"));
+    assert!(sh.highlight());
+    // While typing: the matches of the text typed so far.
+    let mut sh = VimShared::default();
+    let (buf, mut vim, _) = run_buf(&mut sh, "|abcb", "/bc");
+    assert_eq!(vim.highlights(&sh, &buf), Some(&[1..3][..]));
+    // An invalid pattern being typed: no highlight and no error.
+    let (buf, mut vim, out) = run_buf(&mut sh, "|abcb", "/(");
+    assert_eq!(vim.highlights(&sh, &buf), None);
+    assert!(out.iter().all(|o| *o == VimOutcome::Handled), "{out:?}");
+    // Nothing searched yet: nothing highlighted.
+    let mut sh = VimShared::default();
+    let (buf, mut vim, _) = run_buf(&mut sh, "|abcb", "l");
+    assert_eq!(vim.highlights(&sh, &buf), None);
+    // The highlight follows edits, goes off and comes back with `n`.
+    let mut sh = VimShared::default();
+    let mut buf = buffer("|abcb");
+    let mut vim = Vim::default();
+    feed(&mut vim, &mut sh, &mut buf, "/b<CR>x");
+    assert_eq!(buf.text(), "acb");
+    assert_eq!(vim.highlights(&sh, &buf), Some(&[2..3][..]));
+    sh.set_highlight(false);
+    assert_eq!(vim.highlights(&sh, &buf), None);
+    // While typing with the highlight off, the typed text still shows.
+    feed(&mut vim, &mut sh, &mut buf, "/c");
+    assert_eq!(vim.highlights(&sh, &buf), Some(&[1..2][..]));
+    feed(&mut vim, &mut sh, &mut buf, "<Esc>");
+    assert_eq!(vim.highlights(&sh, &buf), None);
+    feed(&mut vim, &mut sh, &mut buf, "n");
+    assert_eq!(vim.highlights(&sh, &buf), Some(&[2..3][..]));
+    // `:` shows the last search's matches.
+    feed(&mut vim, &mut sh, &mut buf, ":x");
+    assert_eq!(vim.highlights(&sh, &buf), Some(&[2..3][..]));
+    // At most MAX_MATCHES.
+    let mut sh = VimShared::default();
+    let text = "a".repeat(crate::editor::find::MAX_MATCHES + 5);
+    let (buf, mut vim, _) = run_buf(&mut sh, &text, "/a<CR>");
+    assert_eq!(
+        vim.highlights(&sh, &buf).map(<[_]>::len),
+        Some(crate::editor::find::MAX_MATCHES)
+    );
+    // `set_last_search` (for `:s`) sets the pattern and turns it on.
+    let mut sh = VimShared::default();
+    sh.set_last_search("c");
+    let (buf, mut vim, _) = run_buf(&mut sh, "|abcb", "n");
+    assert_eq!(marked(&buf), "ab|cb");
+    assert_eq!(vim.highlights(&sh, &buf), Some(&[2..3][..]));
+}
+
+/// The search half of [`edge_cases_never_panic`].
+fn search_at_edges() {
+    let seqs = [
+        "*",
+        "#",
+        "*n",
+        "#N",
+        "n",
+        "/a<CR>",
+        "?a<CR>",
+        "/<CR>",
+        "/\\<<CR>",
+        "/$<CR>",
+        "/.<CR>3n",
+        "?.<CR>99999n",
+        "/\\n<CR>",
+        "/東<CR>",
+        "?ç<CR>",
+        "/x<Esc>",
+        "/<BS>",
+        "v/a<CR>",
+    ];
+    let ops = [
+        "d/a<CR>",
+        "d*",
+        "c#<Esc>",
+        "y?a<CR>",
+        "d/.<CR>",
+        "dn",
+        "d?\\n<CR>",
+    ];
+    for text in ["", "\n", "a", "ação\n東京", "\t\tx\n\n", "a \n  b"] {
+        let probe = Buffer::from_text(text);
+        for line in 0..probe.line_count() {
+            for col in 0..probe.line_len(line).max(1) {
+                for seq in seqs.iter().chain(&ops) {
+                    let mut buf = Buffer::from_text(text);
+                    buf.set_cursor(Pos { line, col });
+                    let mut vim = Vim::default();
+                    let mut sh = VimShared::default();
+                    feed(&mut vim, &mut sh, &mut buf, seq);
+                    feed(&mut vim, &mut sh, &mut buf, "<Esc>");
+                    let what = format!("{text:?} {line},{col} {seq}");
+                    let c = buf.cursor();
+                    assert_eq!(vim.mode(), Mode::Normal, "{what}");
+                    assert!(!buf.in_group(), "{what}");
+                    assert!(c.line < buf.line_count(), "{what}");
+                    assert!(
+                        c.col <= buf.line_len(c.line).saturating_sub(1),
+                        "{what}: {c:?}"
+                    );
+                    vim.highlights(&sh, &buf);
+                    if seqs.contains(seq) {
+                        assert_eq!(buf.text(), text, "{what}");
+                    } else {
                         feed(&mut vim, &mut sh, &mut buf, "u");
                         assert_eq!(buf.text(), text, "{what}");
                     }

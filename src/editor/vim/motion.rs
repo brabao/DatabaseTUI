@@ -96,6 +96,16 @@ pub enum Motion {
     HalfPageDown,
     /// `Ctrl+u`.
     HalfPageUp,
+    /// `n` (or `N` when `reverse`): the next match of the last search
+    /// (also how a `/` or `?` typed on the command line moves). Exclusive.
+    SearchNext {
+        /// `N`: the other way from the last search.
+        reverse: bool,
+    },
+    /// `*`: the next match of the word under the cursor. Exclusive.
+    Star,
+    /// `#`: the previous match of the word under the cursor. Exclusive.
+    Hash,
 }
 
 /// Where a motion lands.
@@ -269,6 +279,9 @@ pub fn target(
                 Linewise,
             )
         }
+        // Searches need the last search and report wraps and failures:
+        // the engine resolves them (`Vim::search_motion`).
+        Motion::SearchNext { .. } | Motion::Star | Motion::Hash => None,
     }
 }
 

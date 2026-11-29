@@ -361,3 +361,122 @@ fn keymap_toggle_in_block_mode() {
     t.key(KeyCode::Char('z'), KeyModifiers::CONTROL);
     assert_eq!(text(&t), "a\nb");
 }
+
+#[test]
+fn search_highlights_on_screen() {
+    use databasetui::ui::Theme;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    let mut t = TestApp::vim();
+    t.keys("iselect a from t where b from<Esc>");
+    t.keys("/fr");
+    // The line takes the editor's last line, with a bar cursor.
+    assert_eq!(t.app.tabs().active().vim.cmdline(), Some(('/', "fr")));
+    assert_eq!(t.app.cursor_shape(), CursorShape::Bar);
+    assert!(
+        t.screen().lines().any(|l| l.contains("│/fr ")),
+        "{}",
+        t.screen()
+    );
+    t.keys("om<CR>");
+    assert_eq!(t.app.tabs().active().vim.cmdline(), None);
+    assert_eq!(t.app.cursor_shape(), CursorShape::Block);
+    // From the end, the search wrapped to the first `from`.
+    assert_eq!(t.app.tabs().active().buffer.cursor().col, 9);
+    assert_eq!(
+        t.app.status_message().map(|(m, _)| m),
+        Some(tr(Msg::VimSearchWrapped))
+    );
+    let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    term.draw(|f| t.app.draw(f)).unwrap();
+    let buf = term.backend().buffer();
+    let theme = Theme::default();
+    let rows: Vec<String> = (0..40)
+        .map(|y| (0..120).map(|x| buf[(x, y)].symbol()).collect())
+        .collect();
+    let y = rows
+        .iter()
+        .position(|r| r.contains("select a from t where b from"))
+        .unwrap();
+    let row: Vec<char> = rows[y].chars().collect();
+    let line: String = row.iter().collect();
+    let start = line.find("select").unwrap();
+    let x0 = line[..start].chars().count();
+    let hits = [x0 + 9, x0 + 24];
+    for x in hits {
+        for dx in 0..4 {
+            let bg = buf[(u16::try_from(x + dx).unwrap(), u16::try_from(y).unwrap())].bg;
+            assert!(
+                bg == theme.search_bg || bg == theme.search_current_bg,
+                "cell {} of `from` at {x}: {bg:?}",
+                dx
+            );
+        }
+    }
+    // `select` is not a match.
+    let bg = buf[(u16::try_from(x0).unwrap(), u16::try_from(y).unwrap())].bg;
+    assert!(bg != theme.search_bg && bg != theme.search_current_bg);
+    // The line is gone from the editor's last line.
+    assert!(!rows.iter().any(|r| r.contains("/from")), "{rows:#?}");
+}
+
+#[test]
+fn global_keys_with_cmdline_open() {
+    use databasetui::app::Control;
+    let mut t = TestApp::vim();
+    t.keys(":");
+    assert_eq!(t.app.tabs().active().vim.cmdline(), Some((':', "")));
+    assert_eq!(
+        t.key(KeyCode::Char('q'), KeyModifiers::CONTROL),
+        Control::Quit
+    );
+
+    let mut t = TestApp::vim();
+    t.pick_connection();
+    t.keys("iselect 1;<Esc>:ab");
+    t.plain(KeyCode::F(5));
+    t.pump_until("result with 1", TIMEOUT, |a| {
+        a.tabs()
+            .active()
+            .results
+            .active()
+            .is_some_and(|r| r.rs.row_count() == 1)
+    });
+    assert_eq!(t.app.tabs().active().vim.cmdline(), Some((':', "ab")));
+    // Keys the table does not know are not typed twice nor reach vim.
+    t.keys("<A-z><F10>c");
+    assert_eq!(t.app.tabs().active().vim.cmdline(), Some((':', "abc")));
+    assert_eq!(text(&t), "select 1;");
+    // Esc closes it, leaving normal mode as it was.
+    t.keys("<Esc>");
+    assert_eq!(t.app.tabs().active().vim.cmdline(), None);
+    assert_eq!(mode(&t), Mode::Normal);
+    // A terminal paste goes on the line.
+    use crossterm::event::Event;
+    use databasetui::app::event::AppEvent;
+    t.keys("/");
+    t.send(AppEvent::Input(Event::Paste("select".into())));
+    assert_eq!(t.app.tabs().active().vim.cmdline(), Some(('/', "select")));
+    assert_eq!(text(&t), "select 1;");
+}
+
+#[test]
+fn hlsearch_survives_and_find_bar_wins() {
+    let mut t = TestApp::vim();
+    t.keys("iab ab<Esc>0/b<CR>");
+    assert!(t.app.tabs().active().vim.cmdline().is_none());
+    // The command line and the find bar both open: both drawn, the find bar
+    // takes the keys.
+    t.keys("/a");
+    t.key(KeyCode::Char('f'), KeyModifiers::CONTROL);
+    assert!(t.app.tabs().active().find.is_some());
+    t.type_str("x");
+    assert_eq!(t.app.tabs().active().vim.cmdline(), Some(('/', "a")));
+    let screen = t.screen();
+    assert!(screen.contains("│/a "), "{screen}");
+    t.plain(KeyCode::Esc);
+    assert!(t.app.tabs().active().find.is_none());
+    t.keys("<Esc>");
+    assert_eq!(t.app.tabs().active().vim.cmdline(), None);
+    assert_eq!(text(&t), "ab ab");
+}

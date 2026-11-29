@@ -3,7 +3,7 @@
 //! Each editor tab owns a [`Vim`] (its mode, the keys of a command being
 //! typed and its visual selection); what vim shares between windows lives in
 //! one [`VimShared`] (the register, the last change for `.`, the last
-//! `f`/`t`, and in later steps the last search).
+//! `f`/`t`, the last search and whether its matches are highlighted).
 //! [`Vim::handle_key`] applies one key to the buffer and returns a
 //! [`VimOutcome`] for whatever the app has to do outside the buffer (the
 //! clipboard, running statements, the status bar).
@@ -18,12 +18,15 @@
 //! keys first pass through the keys both share (`awaited_key`: the char or
 //! object a command waits for; `motion_key`: counts, `g` commands,
 //! motions), then the operators of normal mode (`operator_key`) and the
-//! commands of each mode (`command_key`, `visual_command`).
+//! commands of each mode (`command_key`, `visual_command`). While the
+//! command line (`:`, `/`, `?`) is open it takes every key (see
+//! [`search`]).
 
 pub mod block;
 pub mod motion;
 pub mod notation;
 pub mod ops;
+pub mod search;
 #[cfg(test)]
 mod tests;
 pub mod textobj;
@@ -37,6 +40,7 @@ use block::Block;
 pub use motion::{FindSpec, MotionKind};
 use motion::{Motion as M, Target};
 pub use ops::{Case, Operator, Register, RegisterKind};
+use search::{CmdLine, Highlights, LastSearch};
 use textobj::TextObject;
 
 /// The vim mode of a tab.
@@ -195,6 +199,10 @@ pub struct VimShared {
     pub last_find: Option<FindSpec>,
     /// The last change, repeated by `.`.
     last_change: Option<Change>,
+    /// The last search, repeated by `n` and `N`.
+    last_search: Option<LastSearch>,
+    /// Whether the last search's matches are highlighted (`hlsearch`).
+    hlsearch: bool,
 }
 
 /// A change `.` repeats: the keys of the command (and of the insert it
@@ -273,6 +281,11 @@ pub struct Vim {
     /// `.` is replaying the last change: keys are not recorded, and `p`/`P`
     /// read the register at once.
     replaying: bool,
+    /// The command line (`:`, `/`, `?`) being typed.
+    cmdline: Option<CmdLine>,
+    /// The matches last highlighted, kept while the text and the pattern
+    /// stay the same.
+    highlights: Option<Highlights>,
 }
 
 /// An insert on a visual block (`I`, `A`, `c`): when it ends with `Esc`,
@@ -337,6 +350,9 @@ impl Vim {
 
     /// The cursor shape for the current state.
     pub fn cursor_shape(&self) -> CursorShape {
+        if self.cmdline.is_some() {
+            return CursorShape::Bar;
+        }
         match self.mode {
             Mode::Insert => CursorShape::Bar,
             _ if self.find_pending.is_some()
@@ -377,8 +393,9 @@ impl Vim {
     }
 
     /// Drops the keys of a command in progress (count, operator, `g`,
-    /// `f`…).
+    /// `f`…) and closes the command line.
     fn clear_pending(&mut self) {
+        self.cmdline = None;
         self.pending.clear();
         self.count = None;
         self.g_pending = false;
@@ -396,9 +413,11 @@ impl Vim {
     }
 
     /// Whether a command waits for its next key (an operator, `g`, a char
-    /// argument, an object, the leader's key); a count alone is not.
+    /// argument, an object, the leader's key, the command line); a count
+    /// alone is not.
     fn waiting(&self) -> bool {
-        self.g_pending
+        self.cmdline.is_some()
+            || self.g_pending
             || self.find_pending.is_some()
             || self.op.is_some()
             || self.obj_pending.is_some()
@@ -495,6 +514,10 @@ impl Vim {
         if text.is_empty() {
             return;
         }
+        if self.cmdline.is_some() {
+            self.paste_on_cmdline(text);
+            return;
+        }
         if self.mode == Mode::Insert {
             buf.insert_str(text);
             // `.` types it again (a line break as a char: no indentation
@@ -548,6 +571,12 @@ impl Vim {
             r.keys.push(key);
         }
         let out = self.dispatch(sh, buf, key, cx);
+        // A key left to the app (by the command line) is no part of it.
+        if out == VimOutcome::NotHandled {
+            if let Some(r) = self.rec.as_mut() {
+                r.keys.pop();
+            }
+        }
         self.end_recording(sh, buf, &out);
         out
     }
@@ -559,6 +588,9 @@ impl Vim {
         key: KeyEvent,
         cx: &VimContext,
     ) -> VimOutcome {
+        if self.cmdline.is_some() {
+            return self.cmdline_key(sh, buf, key, cx);
+        }
         match self.mode {
             Mode::Insert => self.insert_key(buf, key, cx),
             Mode::Normal => self.normal_key(sh, buf, key, cx),
@@ -840,6 +872,11 @@ impl Vim {
                 self.pending.push(key);
                 Some(VimOutcome::Handled)
             }
+            // A search: its count and operator wait for the pattern.
+            KeyCode::Char(c @ ('/' | '?')) if plain => {
+                self.open_cmdline(c);
+                Some(VimOutcome::Handled)
+            }
             _ => None,
         }
     }
@@ -974,6 +1011,7 @@ impl Vim {
             KeyCode::Char('v') if plain => self.enter_visual(buf, Mode::Visual),
             KeyCode::Char('V') if plain => self.enter_visual(buf, Mode::VisualLine),
             KeyCode::Char('v') if ctrl && !alt => self.enter_visual(buf, Mode::VisualBlock),
+            KeyCode::Char(':') if plain => self.open_cmdline(':'),
             // Not a command (yet): ignored, as vim does without a bell.
             _ => {}
         }
@@ -1016,6 +1054,9 @@ impl Vim {
     ) -> VimOutcome {
         let op = self.op.map(|p| p.op);
         self.clear_pending();
+        if matches!(m, M::SearchNext { .. } | M::Star | M::Hash) {
+            return self.search_motion(sh, buf, op, m, count);
+        }
         match op {
             Some(op) => self.operate_motion(sh, buf, op, m, count, cx),
             None => {
@@ -1471,6 +1512,10 @@ fn motion_for(key: &KeyEvent) -> Option<M> {
         KeyCode::Char('{') if plain => M::ParagraphBack,
         KeyCode::Char('d') if ctrl && !alt => M::HalfPageDown,
         KeyCode::Char('u') if ctrl && !alt => M::HalfPageUp,
+        KeyCode::Char('n') if plain => M::SearchNext { reverse: false },
+        KeyCode::Char('N') if plain => M::SearchNext { reverse: true },
+        KeyCode::Char('*') if plain => M::Star,
+        KeyCode::Char('#') if plain => M::Hash,
         _ => return None,
     })
 }

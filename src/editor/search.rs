@@ -55,6 +55,13 @@ fn build(q: &SearchQuery) -> Result<Option<Regex>, SearchError> {
     compile(&format!("{flags}{core}")).map(Some)
 }
 
+/// The regex `q` searches with (see [`find_limited`] for how the options
+/// apply), or `None` for an empty pattern. For callers that walk the
+/// matches themselves (vim's `n`) without collecting them all.
+pub fn regex_for(q: &SearchQuery) -> Result<Option<Regex>, SearchError> {
+    build(q)
+}
+
 fn compile(pattern: &str) -> Result<Regex, SearchError> {
     Regex::new(pattern).map_err(|e| SearchError::InvalidRegex(one_line(&e)))
 }

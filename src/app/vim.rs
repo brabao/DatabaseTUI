@@ -46,7 +46,8 @@ impl App {
     /// The terminal cursor shape for the current state: the terminal's own
     /// with the standard keymap; with vim, a bar while typing in a modal, the
     /// find bar or a panel's input line, the tab's vim shape with the editor
-    /// focused, and the terminal's own elsewhere.
+    /// focused (a bar on the command line too), and the terminal's own
+    /// elsewhere.
     pub fn cursor_shape(&self) -> CursorShape {
         if self.keymap == Keymap::Standard {
             return CursorShape::Default;
@@ -74,15 +75,25 @@ impl App {
         })
     }
 
-    /// Gives `k` to the active tab's vim engine and carries out what it asks.
-    pub(super) fn vim_key(&mut self, k: KeyEvent) {
+    /// Gives `k` to the active tab's vim engine and carries out what it
+    /// asks. `false` when the engine left the key to the app (the command
+    /// line does so with F keys and the chords it does not use).
+    pub(super) fn vim_key(&mut self, k: KeyEvent) -> bool {
         let cx = VimContext {
             page: self.editor_page(),
         };
         let tab = self.tabs.active_mut();
         let tab_id = tab.id;
         let outcome = tab.vim.handle_key(&mut self.vim, &mut tab.buffer, k, &cx);
+        let used = outcome != VimOutcome::NotHandled;
         self.vim_outcome(tab_id, outcome);
+        used
+    }
+
+    /// Whether the active tab's vim command line (`:`, `/`, `?`) is open,
+    /// with the vim keymap on.
+    pub(super) fn vim_cmdline_open(&self) -> bool {
+        self.keymap == Keymap::Vim && self.tabs.active().vim.cmdline().is_some()
     }
 
     /// Carries out what the engine asked of the app for tab `tab_id`.
