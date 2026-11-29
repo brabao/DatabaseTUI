@@ -489,7 +489,12 @@ impl App {
         if self.focus == Focus::Editor && self.find_key(k) {
             return Control::Continue;
         }
-        // (The vim command line, `:` `/` `?`, takes its keys here.)
+        // Then the vim command line (`:` `/` `?`) while open, leaving F
+        // keys and the chords it does not use to the table.
+        let cmdline = self.focus == Focus::Editor && self.vim_cmdline_open();
+        if cmdline && self.vim_key(k) {
+            return Control::Continue;
+        }
         // Then the action table: every global shortcut works in any vim
         // mode or pending state, insert included.
         let cx = keys::KeyContext {
@@ -500,7 +505,11 @@ impl App {
             return self.dispatch(a);
         }
         match self.focus {
-            Focus::Editor if self.keymap == Keymap::Vim => self.vim_key(k),
+            // The command line already said it has no use for the key.
+            Focus::Editor if cmdline => {}
+            Focus::Editor if self.keymap == Keymap::Vim => {
+                self.vim_key(k);
+            }
             Focus::Editor => self.editor_key(k),
             Focus::Files => self.files_key(k),
             Focus::Databases => self.tree_key(k),
@@ -644,7 +653,8 @@ impl App {
             .active()
             .find
             .as_ref()
-            .map_or(0, crate::ui::find_bar::FindBar::height);
+            .map_or(0, crate::ui::find_bar::FindBar::height)
+            + u16::from(self.vim_cmdline_open());
         usize::from(
             compute(self.area, &self.vis)
                 .editor

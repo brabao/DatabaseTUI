@@ -26,7 +26,7 @@ pub struct FindBar<'a> {
 const OPTIONS: [&str; 3] = ["[Aa]", "[W]", "[.*]"];
 
 /// The last chars of `s` that fit in `max` cells.
-fn tail_fitting(s: &str, max: usize) -> &str {
+pub(crate) fn tail_fitting(s: &str, max: usize) -> &str {
     let mut w = 0;
     let mut start = s.len();
     for (i, c) in s.char_indices().rev() {

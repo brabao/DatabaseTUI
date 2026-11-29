@@ -415,6 +415,15 @@ pub enum Msg {
     /// Warning: a paste was dropped because the text changed while the
     /// clipboard was answering.
     VimPasteStale,
+    /// Info: a vim search went past the end of the text and went on from
+    /// the other end.
+    VimSearchWrapped,
+    /// Error: a vim search found nothing (`{pattern}`).
+    VimPatternNotFound,
+    /// Error: a vim search pattern is not valid (`{msg}`: the reason).
+    VimInvalidPattern,
+    /// Error: an unknown `:` command (`{cmd}`).
+    VimUnknownCommand,
 }
 
 /// Returns the text for `msg` in the current locale.
@@ -833,6 +842,14 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::VimCountTooLarge) => "Contador grande demais",
         (Locale::En, Msg::VimPasteStale) => "Paste dropped: the text changed while the clipboard answered",
         (Locale::PtBr, Msg::VimPasteStale) => "Colagem descartada: o texto mudou enquanto o clipboard respondia",
+        (Locale::En, Msg::VimSearchWrapped) => "Search hit the end, continuing from the start",
+        (Locale::PtBr, Msg::VimSearchWrapped) => "Busca chegou ao fim, continuando do início",
+        (Locale::En, Msg::VimPatternNotFound) => "Pattern not found: {pattern}",
+        (Locale::PtBr, Msg::VimPatternNotFound) => "Padrão não encontrado: {pattern}",
+        (Locale::En, Msg::VimInvalidPattern) => "Invalid pattern: {msg}",
+        (Locale::PtBr, Msg::VimInvalidPattern) => "Padrão inválido: {msg}",
+        (Locale::En, Msg::VimUnknownCommand) => "Unknown command: {cmd}",
+        (Locale::PtBr, Msg::VimUnknownCommand) => "Comando desconhecido: {cmd}",
     }
 }
 

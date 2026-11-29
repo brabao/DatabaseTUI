@@ -8,8 +8,10 @@ use ratatui::Frame;
 
 use super::layout::{compute, render_too_small, BottomTab, Focus};
 use super::App;
+use crate::config::settings::Keymap;
 use crate::editor::EditorView;
 use crate::sql::Dialect;
+use crate::ui::cmdline::CmdLine;
 use crate::ui::db_tree::DbTreePanel;
 use crate::ui::files_panel::FilesPanel;
 use crate::ui::find_bar::FindBar;
@@ -103,8 +105,30 @@ impl App {
             .as_deref()
             .and_then(|id| self.store.get(id))
             .map_or(Dialect::Generic, |c| Dialect::for_kind(c.kind));
+        let vim_on = self.keymap == Keymap::Vim;
+        let vim_shared = &self.vim;
         let tab = self.tabs.active_mut();
-        // The find bar takes the bottom lines of the editor while open.
+        // The vim command line takes the editor's last line while open,
+        // the find bar the lines above it.
+        let cmdline = tab
+            .vim
+            .cmdline()
+            .filter(|_| vim_on && inner.height > 1)
+            .map(|(prefix, text)| (prefix, text.to_string()));
+        let (inner, cmd_area) = match cmdline {
+            Some(_) => (
+                Rect {
+                    height: inner.height - 1,
+                    ..inner
+                },
+                Some(Rect {
+                    y: inner.y + inner.height - 1,
+                    height: 1,
+                    ..inner
+                }),
+            ),
+            None => (inner, None),
+        };
         let (text_area, bar_area) = match tab.find.as_mut() {
             Some(find) => {
                 find.refresh(&tab.buffer);
@@ -122,11 +146,16 @@ impl App {
             }
             None => (inner, None),
         };
-        let search = tab
-            .find
-            .as_ref()
-            .map(|st| (st.matches.as_slice(), st.current));
         let visual = tab.vim.visual_span(&tab.buffer);
+        // The find bar's matches while it is open, else vim's.
+        let search = match tab.find.as_ref() {
+            Some(st) => Some((st.matches.as_slice(), st.current)),
+            None if vim_on => tab
+                .vim
+                .highlights(vim_shared, &tab.buffer)
+                .map(|m| (m, None)),
+            None => None,
+        };
         f.render_stateful_widget(
             EditorView {
                 buf: &tab.buffer,
@@ -139,6 +168,16 @@ impl App {
             text_area,
             &mut tab.view,
         );
+        let mut cmd_cursor = None;
+        if let (Some((prefix, text)), Some(area)) = (&cmdline, cmd_area) {
+            let line = CmdLine {
+                prefix: *prefix,
+                text,
+                theme,
+            };
+            cmd_cursor = Some(line.cursor(area));
+            f.render_widget(line, area);
+        }
         if let (Some(find), Some(bar_area)) = (tab.find.as_ref(), bar_area) {
             let bar = FindBar { state: find, theme };
             let cursor = bar.cursor(bar_area);
@@ -148,6 +187,8 @@ impl App {
                     f.set_cursor_position(pos);
                 }
             }
+        } else if let (Some(pos), true) = (cmd_cursor, editor_focused) {
+            f.set_cursor_position(pos);
         } else if editor_focused {
             let view = EditorView {
                 buf: &tab.buffer,
