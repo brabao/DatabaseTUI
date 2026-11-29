@@ -8,7 +8,7 @@ use crate::clipboard::CopyResult;
 use crate::clipboard::OSC52_MAX;
 use crate::db::types::{Column, Value};
 use crate::export::job::{
-    spawn_file_export, spawn_query_export, ExportEvent, ExportRequest, ExportScope,
+    is_rerunnable, spawn_file_export, spawn_query_export, ExportEvent, ExportRequest, ExportScope,
 };
 use crate::export::{guess_table, CappedWriter, ExportOptions, Exporter, Format};
 use crate::i18n::{tr, trf, Msg};
@@ -155,7 +155,8 @@ impl App {
     }
 
     /// Result: opens the export dialog for the result tab shown. "All rows"
-    /// is offered when the result is not complete.
+    /// is offered when the result is not complete and its statement can run
+    /// again without writing ([`is_rerunnable`]).
     pub(super) fn open_export(&mut self) {
         let dialect = self.active_dialect();
         let Some(tab) = self.exportable() else {
@@ -170,7 +171,7 @@ impl App {
         let st = ExportFormState::new(
             self.export_format,
             &stem,
-            !tab.rs.complete,
+            !tab.rs.complete && is_rerunnable(&tab.sql, dialect),
             table,
             self.export_headers,
             dialect,

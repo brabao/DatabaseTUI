@@ -1244,3 +1244,16 @@ fn shutdown_cancels_exports() {
     assert!(!out.exists());
     assert!(!tmp.path().join(".endless.csv.part").exists());
 }
+
+#[test]
+fn incomplete_write_result_never_offers_export_all() {
+    use databasetui::ui::modal::ExportField;
+    let mut t = TestApp::new();
+    run_and_focus_grid(&mut t, "insert into n select x + 5000 from n returning x;");
+    t.pump_until("first page", TIMEOUT, |a| TestApp::result_rows(a) >= 500);
+    assert!(TestApp::result(&t.app).is_some_and(|r| !r.complete));
+    t.plain(KeyCode::Char('e'));
+    let st = export_form(&t.app);
+    assert!(!st.can_export_all);
+    assert!(!st.fields().contains(&ExportField::Scope));
+}
