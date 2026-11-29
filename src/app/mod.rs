@@ -309,6 +309,8 @@ impl App {
             Action::BackToEditor => self.focus = Focus::Editor,
             Action::OutputFilter => self.output_filter(),
             Action::OutputReopen => self.output_reopen(),
+            Action::PrevResultTab => self.prev_result_tab(),
+            Action::NextResultTab => self.next_result_tab(),
             Action::CommandPalette => self.modal = Some(Modal::Palette(PaletteState::new())),
         }
         Control::Continue

@@ -64,6 +64,8 @@ Panel-local keys (also listed in the help, `F12`):
 - **Files:** `a` new file, `A` new directory, `r` rename, `d` delete, `Enter`/`→` open or
   expand, `←` collapse.
 - **Databases:** `a` add connection, `e` edit, `d` delete, `R` reload; `Enter` expands a node.
+- **Result:** `[` / `]` previous / next result tab (a multi-statement run shows one
+  tab per statement that returned rows or failed).
 - **Output:** `f` filter (all connections or the current tab's), `Enter` reopen the entry.
 
 The Output records a large `SELECT` at its first page as `500+ rows` (like DataGrip)

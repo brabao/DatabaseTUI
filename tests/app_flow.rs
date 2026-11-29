@@ -16,6 +16,7 @@ use databasetui::i18n::{self, tr, trf, Locale, Msg};
 use databasetui::output::HistoryStore;
 use databasetui::output::{summary_text, RunStatus};
 use databasetui::paths::AppPaths;
+use databasetui::result::ResultSet;
 use databasetui::ui::modal::Modal;
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
@@ -172,12 +173,18 @@ impl TestApp {
         );
     }
 
+    /// Rows loaded in the active result tab.
     fn result_rows(app: &App) -> usize {
         app.tabs()
             .active()
-            .result
-            .as_ref()
-            .map_or(0, |r| r.rows.len())
+            .results
+            .active()
+            .map_or(0, |r| r.rs.row_count())
+    }
+
+    /// The active result tab's result.
+    fn result(app: &App) -> Option<&ResultSet> {
+        app.tabs().active().results.active().map(|t| &t.rs)
     }
 
     fn workspace(&self) -> PathBuf {
@@ -244,13 +251,7 @@ fn fetch_more_on_scroll() {
         t.pump_for(Duration::from_millis(30));
     }
     assert_eq!(TestApp::result_rows(&t.app), 1200);
-    assert!(t
-        .app
-        .tabs()
-        .active()
-        .result
-        .as_ref()
-        .is_some_and(|r| r.complete));
+    assert!(TestApp::result(&t.app).is_some_and(|r| r.complete));
     // Recorded once, when the first page was shown, then updated in place
     // with the final count once the result completed.
     wait_summary(&mut t, &trf(Msg::OutputRows, &[("n", &1200)]));
@@ -284,13 +285,7 @@ fn error_goes_to_output_and_status() {
         .entries
         .iter()
         .any(|e| summary_text(e).starts_with(&prefix)));
-    assert!(t
-        .app
-        .tabs()
-        .active()
-        .result
-        .as_ref()
-        .is_some_and(|r| r.error.is_some() && r.complete));
+    assert!(TestApp::result(&t.app).is_some_and(|r| r.error.is_some() && r.complete));
     t.plain(KeyCode::Char('x'));
     assert_eq!(t.app.tabs().active().buffer.text(), "selec 1x");
     assert!(t.app.status_message().is_none());
@@ -439,7 +434,7 @@ fn resize_tiny_while_running() {
     t.type_str(LONG_QUERY);
     t.plain(KeyCode::F(5));
     t.pump_until("statement started", TIMEOUT, |a| {
-        a.tabs().active().result.is_some()
+        !a.tabs().active().results.is_empty()
     });
     t.send(AppEvent::Input(Event::Resize(40, 10)));
     let s = t.screen_sized(40, 10);
@@ -468,7 +463,7 @@ fn stale_run_events_do_not_overwrite_new_result() {
     t.type_str(LONG_QUERY);
     t.plain(KeyCode::F(5));
     t.pump_until("long statement started", TIMEOUT, |a| {
-        a.tabs().active().result.is_some()
+        !a.tabs().active().results.is_empty()
     });
     let first_run = t.app.tabs().active().running.unwrap();
     // Replace the text and run again while the first run is still going.
@@ -485,8 +480,8 @@ fn stale_run_events_do_not_overwrite_new_result() {
             && a.output().entries.iter().any(|e| e.status == RunStatus::Ok)
     });
     t.pump_for(Duration::from_millis(200));
-    let rs = t.app.tabs().active().result.clone().unwrap();
-    assert_eq!(rs.rows.len(), 2);
+    let rs = TestApp::result(&t.app).cloned().unwrap();
+    assert_eq!(rs.row_count(), 2);
     assert!(rs.error.is_none());
 
     // A late event of the first run must not touch the grid.
@@ -506,7 +501,7 @@ fn stale_run_events_do_not_overwrite_new_result() {
     ] {
         t.send(AppEvent::Session(session, ev));
     }
-    assert_eq!(t.app.tabs().active().result.as_ref(), Some(&rs));
+    assert_eq!(TestApp::result(&t.app), Some(&rs));
     assert!(t.app.tabs().active().running.is_none());
 }
 
@@ -632,7 +627,7 @@ fn closing_a_tab_mid_run_records_cancelled() {
     t.type_str(LONG_QUERY);
     t.plain(KeyCode::F(5));
     t.pump_until("statement started", TIMEOUT, |a| {
-        a.tabs().active().result.is_some()
+        !a.tabs().active().results.is_empty()
     });
     t.key(KeyCode::Char('w'), KeyModifiers::CONTROL);
     assert!(matches!(t.app.modal(), Some(Modal::Confirm { .. })));
@@ -651,8 +646,8 @@ fn dml_records_rows_inserted() {
     t.type_str("insert into customers values (3, 'Cris')");
     t.plain(KeyCode::F(5));
     wait_summary(&mut t, &trf(Msg::OutputInserted, &[("n", &1)]));
-    let rs = t.app.tabs().active().result.clone().unwrap();
-    assert!(rs.complete && rs.columns.is_empty());
+    let rs = TestApp::result(&t.app).cloned().unwrap();
+    assert!(rs.complete && rs.columns().is_empty());
 }
 
 #[test]
@@ -664,8 +659,8 @@ fn stop_on_pending_page_keeps_rows() {
     t.pump_until("first page", TIMEOUT, |a| TestApp::result_rows(a) == 500);
     t.plain(KeyCode::F(9));
     let check = |a: &App| {
-        let rs = a.tabs().active().result.as_ref().unwrap();
-        assert_eq!(rs.rows.len(), 500);
+        let rs = TestApp::result(a).unwrap();
+        assert_eq!(rs.row_count(), 500);
         // Stopped, not complete: the rows are partial.
         assert!(rs.stopped && !rs.complete && rs.error.is_none());
         assert!(a.tabs().active().running.is_none());
@@ -723,7 +718,7 @@ fn quit_mid_run_writes_cancelled_to_history_file() {
     t.type_str(LONG_QUERY);
     t.plain(KeyCode::F(5));
     t.pump_until("statement started", TIMEOUT, |a| {
-        a.tabs().active().result.is_some()
+        !a.tabs().active().results.is_empty()
     });
     let TestApp {
         app,
@@ -821,14 +816,7 @@ fn error_after_first_page_updates_entry() {
     let id = t.app.output().entries[0].id;
     t.key(KeyCode::Down, KeyModifiers::ALT);
     let deadline = Instant::now() + TIMEOUT;
-    while !t
-        .app
-        .tabs()
-        .active()
-        .result
-        .as_ref()
-        .is_some_and(|r| r.error.is_some())
-    {
+    while !TestApp::result(&t.app).is_some_and(|r| r.error.is_some()) {
         assert!(Instant::now() < deadline, "the run never failed");
         t.key(KeyCode::End, KeyModifiers::CONTROL);
         t.pump_for(Duration::from_millis(30));
@@ -897,4 +885,71 @@ fn closing_a_paged_tab_updates_its_count() {
     });
     t.pump_for(Duration::from_millis(200));
     assert_eq!(t.app.output().entries.len(), 1);
+}
+
+#[test]
+fn multi_statement_selection_opens_result_tabs() {
+    let mut t = TestApp::new();
+    t.pick_connection();
+    t.type_str("select name from customers;\nselect count(*) from n;");
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::F(5));
+    t.pump_until("both statements done", TIMEOUT, |a| {
+        a.tabs().active().running.is_none()
+    });
+    let results = &t.app.tabs().active().results;
+    assert_eq!(results.len(), 2);
+    assert_eq!(results.active_index(), 1);
+    let s = t.screen();
+    assert!(
+        s.contains("1200") && s.contains("#1") && s.contains("#2"),
+        "{s}"
+    );
+    assert!(!s.contains("Ana"), "{s}");
+    t.key(KeyCode::Down, KeyModifiers::ALT);
+    assert_eq!(t.app.focus(), Focus::Bottom);
+    t.plain(KeyCode::Char('['));
+    assert_eq!(t.app.tabs().active().results.active_index(), 0);
+    let s = t.screen();
+    assert!(s.contains("Ana") && s.contains("Bia"), "{s}");
+    t.plain(KeyCode::Char(']'));
+    assert_eq!(t.app.tabs().active().results.active_index(), 1);
+    // A new run replaces every result tab.
+    t.key(KeyCode::Up, KeyModifiers::ALT);
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.type_str("select 7");
+    t.plain(KeyCode::F(5));
+    t.pump_until("new run done", TIMEOUT, |a| {
+        a.tabs().active().running.is_none()
+    });
+    assert_eq!(t.app.tabs().active().results.len(), 1);
+    let s = t.screen();
+    assert!(!s.contains("#1"), "{s}");
+}
+
+#[test]
+fn non_last_paged_statement_never_fetches_more() {
+    let mut t = TestApp::new();
+    t.pick_connection();
+    t.type_str("select x from n;\nselect name from customers;");
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::F(5));
+    t.pump_until("both statements done", TIMEOUT, |a| {
+        a.tabs().active().running.is_none()
+    });
+    t.key(KeyCode::Down, KeyModifiers::ALT);
+    t.plain(KeyCode::Char('['));
+    let first = TestApp::result(&t.app).cloned().unwrap();
+    assert_eq!(first.row_count(), 500);
+    assert!(first.stopped && !first.can_fetch_more());
+    // Scrolling to the end of the cut-short first result asks for nothing.
+    t.key(KeyCode::End, KeyModifiers::CONTROL);
+    assert!(!t.app.tabs().active().fetching);
+    t.pump_for(Duration::from_millis(100));
+    assert_eq!(TestApp::result_rows(&t.app), 500);
+    let s = t.screen();
+    assert!(
+        s.contains(&trf(Msg::ResultTitle, &[("n", &500), ("more", &"+")])),
+        "{s}"
+    );
 }

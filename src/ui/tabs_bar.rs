@@ -64,7 +64,7 @@ pub struct TabsBar<'a> {
 
 /// Picks the contiguous range of tabs to show: always includes `active`,
 /// grows to the left first (recent context), then right, while it fits.
-fn visible_range(widths: &[usize], active: usize, avail: usize) -> (usize, usize) {
+pub(crate) fn visible_range(widths: &[usize], active: usize, avail: usize) -> (usize, usize) {
     let mut lo = active;
     let mut hi = active;
     let mut used = widths[active].min(avail);

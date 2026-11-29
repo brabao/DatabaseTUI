@@ -1,4 +1,5 @@
-//! Result panel: draws a [`ResultSet`] as a scrollable grid.
+//! Result panel: draws the active [`ResultTabs`] tab as a scrollable grid,
+//! below a strip of tab labels when the run produced several results.
 
 use std::fmt::Display;
 
@@ -10,7 +11,8 @@ use ratatui::widgets::{Block, BorderType, Borders, Widget};
 
 use crate::db::types::Value;
 use crate::i18n::{tr, trf, Msg};
-use crate::result::{cell_text_prefix, fit, GridState, ResultSet};
+use crate::result::{cell_text_prefix, fit, text_width, GridState, ResultSet, ResultTabs};
+use crate::ui::tabs_bar::visible_range;
 use crate::ui::theme::Theme;
 
 /// Separator drawn between columns.
@@ -18,22 +20,83 @@ const SEP: &str = " │ ";
 const SEP_WIDTH: usize = 3;
 /// Characters read from a cell when drawing; keeps huge cells cheap.
 const CELL_READ_LIMIT: usize = 200;
+/// Columns of SQL shown in a result tab label.
+const LABEL_SQL_WIDTH: u16 = 20;
+/// Characters of SQL read for a label; keeps huge statements cheap.
+const LABEL_READ_LIMIT: usize = 200;
 
-/// Widget drawing the result grid.
+/// Widget drawing the result tabs.
 pub struct ResultPanel<'a> {
-    /// Result to show, if any statement has run.
-    pub rs: Option<&'a ResultSet>,
-    /// Cursor and scroll state; scroll offsets are adjusted while rendering.
-    pub state: &'a mut GridState,
+    /// The editor tab's result tabs; the active one's grid scroll offsets
+    /// are adjusted while rendering.
+    pub results: &'a mut ResultTabs,
     /// Colors.
     pub theme: &'a Theme,
     /// Whether the panel has focus.
     pub focused: bool,
 }
 
-/// Number of data rows visible in a panel of `area` (borders and header excluded).
-pub fn page_height(area: Rect) -> usize {
-    (area.height as usize).saturating_sub(3)
+/// Number of data rows visible in a panel of `area` showing `results`
+/// (borders, header and the tab strip excluded).
+pub fn page_height(area: Rect, results: &ResultTabs) -> usize {
+    (area.height as usize).saturating_sub(3 + strip_rows(results))
+}
+
+/// Lines taken by the tab strip: one when there are several results.
+fn strip_rows(results: &ResultTabs) -> usize {
+    usize::from(results.len() > 1)
+}
+
+/// Label of result tab `n` (1-based): `#n ` plus its SQL on one line, cut
+/// to [`LABEL_SQL_WIDTH`] columns.
+fn tab_label(n: usize, sql: &str) -> String {
+    let one_line = sql
+        .chars()
+        .take(LABEL_READ_LIMIT)
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let sql = if text_width(&one_line) > LABEL_SQL_WIDTH as usize {
+        fit(&one_line, LABEL_SQL_WIDTH).trim_end().to_string()
+    } else {
+        one_line
+    };
+    format!("#{n} {sql}")
+}
+
+/// Draws the tab strip on the line at `area`, keeping the active tab visible.
+fn draw_strip(results: &ResultTabs, area: Rect, buf: &mut Buffer, t: &Theme) {
+    // Each label is drawn with a space on both sides; `visible_range`
+    // accounts for one more column between labels.
+    let labels: Vec<String> = results
+        .iter()
+        .enumerate()
+        .map(|(i, tab)| format!(" {} ", tab_label(i + 1, &tab.sql)))
+        .collect();
+    let widths: Vec<usize> = labels.iter().map(|l| text_width(l)).collect();
+    let active = results.active_index().min(labels.len().saturating_sub(1));
+    let (lo, hi) = visible_range(&widths, active, area.width as usize);
+    let end = area.x.saturating_add(area.width);
+    let mut x = area.x;
+    for (i, label) in labels.iter().enumerate().take(hi + 1).skip(lo) {
+        if i > lo {
+            x = x.saturating_add(1);
+        }
+        if x >= end {
+            break;
+        }
+        let style = if i == active {
+            Style::default()
+                .fg(t.accent)
+                .bg(t.selection_bg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(t.dim)
+        };
+        let (nx, _) = buf.set_stringn(x, area.y, label, (end - x) as usize, style);
+        x = nx;
+    }
 }
 
 fn title(rs: Option<&ResultSet>) -> String {
@@ -45,12 +108,12 @@ fn title(rs: Option<&ResultSet>) -> String {
     }
     let base = if let Some(n) = rs.summary.as_ref().and_then(|s| s.rows_affected) {
         trf(Msg::ResultAffected, &[("n", &n)])
-    } else if rs.columns.is_empty() {
+    } else if rs.columns().is_empty() {
         tr(Msg::ResultDone).to_string()
     } else {
         // `+` while more rows exist, fetched or not (also after a stop).
         let more = if rs.complete { "" } else { "+" };
-        trf(Msg::ResultTitle, &[("n", &rs.rows.len()), ("more", &more)])
+        trf(Msg::ResultTitle, &[("n", &rs.row_count()), ("more", &more)])
     };
     // The time is only shown once known (not while running or after a stop).
     match rs.elapsed {
@@ -91,93 +154,108 @@ impl Widget for ResultPanel<'_> {
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(border))
             .title(Span::styled(
-                format!(" {} ", title(self.rs)),
+                format!(" {} ", title(self.results.active().map(|r| &r.rs))),
                 Style::default().fg(t.accent),
             ));
-        let inner = block.inner(area);
+        let mut inner = block.inner(area);
         block.render(area, buf);
         if inner.width == 0 || inner.height == 0 {
             return;
         }
-        let msg = |buf: &mut Buffer, text: String, color| {
+        if self.results.is_empty() {
             buf.set_stringn(
                 inner.x,
                 inner.y,
-                text,
+                tr(Msg::ResultHint),
                 inner.width as usize,
-                Style::default().fg(color),
-            );
-        };
-        let Some(rs) = self.rs else {
-            msg(buf, tr(Msg::ResultHint).to_string(), t.dim);
-            return;
-        };
-        if let Some(err) = &rs.error {
-            let first = err.lines().next().unwrap_or("");
-            msg(
-                buf,
-                format!("{}{first}", tr(Msg::ResultErrorPrefix)),
-                t.error,
+                Style::default().fg(t.dim),
             );
             return;
         }
-        if rs.columns.is_empty() {
-            return;
+        if strip_rows(self.results) > 0 {
+            draw_strip(self.results, Rect { height: 1, ..inner }, buf, t);
+            inner.y += 1;
+            inner.height -= 1;
+            if inner.height == 0 {
+                return;
+            }
         }
-        let widths = rs.widths();
-        let st = self.state;
-        st.row = st.row.min(rs.rows.len().saturating_sub(1));
-        st.col = st.col.min(rs.columns.len() - 1);
-        fix_left(st, &widths, inner.width as usize);
-        let data_h = inner.height as usize - 1;
-        st.top = st.top.min(rs.rows.len().saturating_sub(data_h));
-        if st.row < st.top {
-            st.top = st.row;
-        } else if data_h > 0 && st.row >= st.top + data_h {
-            st.top = st.row + 1 - data_h;
+        if let Some(tab) = self.results.active_mut() {
+            draw_result(&tab.rs, &mut tab.grid, inner, buf, t);
         }
+    }
+}
 
-        let right = inner.x + inner.width;
-        let draw_row = |buf: &mut Buffer, y: u16, cell: &dyn Fn(usize) -> (String, Style)| {
-            let mut x = inner.x;
-            for (c, &cw) in widths.iter().enumerate().skip(st.left_col) {
-                if x >= right {
-                    break;
-                }
-                let w = cw.min(right - x);
-                let (text, style) = cell(c);
-                buf.set_string(x, y, fit(&text, w), style);
-                x = x.saturating_add(cw);
-                if c + 1 < widths.len() && x < right {
-                    buf.set_stringn(x, y, SEP, (right - x) as usize, Style::default().fg(t.dim));
-                    x = x.saturating_add(SEP_WIDTH as u16);
+/// Draws one result (its error, or its grid) in `inner`, which is not empty.
+fn draw_result(rs: &ResultSet, st: &mut GridState, inner: Rect, buf: &mut Buffer, t: &Theme) {
+    if let Some(err) = &rs.error {
+        let first = err.lines().next().unwrap_or("");
+        buf.set_stringn(
+            inner.x,
+            inner.y,
+            format!("{}{first}", tr(Msg::ResultErrorPrefix)),
+            inner.width as usize,
+            Style::default().fg(t.error),
+        );
+        return;
+    }
+    let (columns, rows) = (rs.columns(), rs.rows());
+    if columns.is_empty() {
+        return;
+    }
+    let widths = rs.widths();
+    st.row = st.row.min(rows.len().saturating_sub(1));
+    st.col = st.col.min(columns.len() - 1);
+    fix_left(st, &widths, inner.width as usize);
+    let data_h = inner.height as usize - 1;
+    st.top = st.top.min(rows.len().saturating_sub(data_h));
+    if st.row < st.top {
+        st.top = st.row;
+    } else if data_h > 0 && st.row >= st.top + data_h {
+        st.top = st.row + 1 - data_h;
+    }
+    let st = &*st;
+
+    let right = inner.x + inner.width;
+    let draw_row = |buf: &mut Buffer, y: u16, cell: &dyn Fn(usize) -> (String, Style)| {
+        let mut x = inner.x;
+        for (c, &cw) in widths.iter().enumerate().skip(st.left_col) {
+            if x >= right {
+                break;
+            }
+            let w = cw.min(right - x);
+            let (text, style) = cell(c);
+            buf.set_string(x, y, fit(&text, w), style);
+            x = x.saturating_add(cw);
+            if c + 1 < widths.len() && x < right {
+                buf.set_stringn(x, y, SEP, (right - x) as usize, Style::default().fg(t.dim));
+                x = x.saturating_add(SEP_WIDTH as u16);
+            }
+        }
+    };
+    let head = Style::default().fg(t.text).add_modifier(Modifier::BOLD);
+    draw_row(buf, inner.y, &|c| (columns[c].name.clone(), head));
+    for (i, row) in rows.iter().enumerate().skip(st.top).take(data_h) {
+        let y = inner.y + 1 + (i - st.top) as u16;
+        let selected_row = i == st.row;
+        draw_row(buf, y, &|c| {
+            let v = row.get(c);
+            let mut style = Style::default().fg(t.text);
+            if matches!(v, Some(Value::Null)) {
+                style = Style::default().fg(t.null).add_modifier(Modifier::ITALIC);
+            }
+            if selected_row {
+                style = style.bg(t.cursor_line_bg);
+                if c == st.col {
+                    style = style.bg(t.selection_bg);
                 }
             }
-        };
-        let head = Style::default().fg(t.text).add_modifier(Modifier::BOLD);
-        draw_row(buf, inner.y, &|c| (rs.columns[c].name.clone(), head));
-        for (i, row) in rs.rows.iter().enumerate().skip(st.top).take(data_h) {
-            let y = inner.y + 1 + (i - st.top) as u16;
-            let selected_row = i == st.row;
-            draw_row(buf, y, &|c| {
-                let v = row.get(c);
-                let mut style = Style::default().fg(t.text);
-                if matches!(v, Some(Value::Null)) {
-                    style = Style::default().fg(t.null).add_modifier(Modifier::ITALIC);
-                }
-                if selected_row {
-                    style = style.bg(t.cursor_line_bg);
-                    if c == st.col {
-                        style = style.bg(t.selection_bg);
-                    }
-                }
-                (
-                    v.map(|v| cell_text_prefix(v, CELL_READ_LIMIT))
-                        .unwrap_or_default(),
-                    style,
-                )
-            });
-        }
+            (
+                v.map(|v| cell_text_prefix(v, CELL_READ_LIMIT))
+                    .unwrap_or_default(),
+                style,
+            )
+        });
     }
 }
 
@@ -196,14 +274,13 @@ mod tests {
         }
     }
 
-    fn draw(rs: Option<&ResultSet>, st: &mut GridState, w: u16, h: u16) -> Terminal<TestBackend> {
+    fn draw_tabs(results: &mut ResultTabs, w: u16, h: u16) -> Terminal<TestBackend> {
         let theme = Theme::default();
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         term.draw(|f| {
             f.render_widget(
                 ResultPanel {
-                    rs,
-                    state: st,
+                    results,
                     theme: &theme,
                     focused: true,
                 },
@@ -211,6 +288,23 @@ mod tests {
             )
         })
         .unwrap();
+        term
+    }
+
+    /// Draws `rs` (if any) as the only result tab, with the grid state `st`
+    /// (written back after rendering).
+    fn draw(rs: Option<&ResultSet>, st: &mut GridState, w: u16, h: u16) -> Terminal<TestBackend> {
+        let mut tabs = ResultTabs::default();
+        if let Some(rs) = rs {
+            tabs.start(0, String::new());
+            let t = tabs.current_mut().unwrap();
+            t.rs = rs.clone();
+            t.grid = *st;
+        }
+        let term = draw_tabs(&mut tabs, w, h);
+        if let Some(t) = tabs.current() {
+            *st = t.grid;
+        }
         term
     }
 
@@ -337,6 +431,53 @@ mod tests {
         let term = draw(Some(&rs), &mut st, 50, 6);
         assert!(st.left_col > 0);
         assert!(line(&term, 1).contains("column_5"));
+    }
+
+    fn screen(term: &Terminal<TestBackend>) -> String {
+        let h = term.backend().buffer().area.height;
+        (0..h).map(|y| line(term, y)).collect::<Vec<_>>().join("\n")
+    }
+
+    fn select_tab(tabs: &mut ResultTabs, index: usize, sql: &str, v: &str) {
+        tabs.start(index, sql.into());
+        let t = tabs.current_mut().unwrap();
+        t.rs = ResultSet::new(vec![col("v")]);
+        t.rs.push_rows(vec![vec![Value::Text(v.into())]], true);
+    }
+
+    #[test]
+    fn strip_only_with_several_results() {
+        init(Locale::PtBr);
+        let mut tabs = ResultTabs::default();
+        select_tab(&mut tabs, 0, "select name\nfrom customers", "Ana");
+        let s = screen(&draw_tabs(&mut tabs, 60, 8));
+        assert!(!s.contains("#1"), "{s}");
+        assert!(s.contains("Ana"), "{s}");
+        select_tab(&mut tabs, 1, "select count(*) from n", "1200");
+        let term = draw_tabs(&mut tabs, 60, 8);
+        let s = screen(&term);
+        assert!(s.contains("#1") && s.contains("#2"), "{s}");
+        // One line per label, the SQL cut to 20 columns.
+        assert!(line(&term, 1).contains("#1 select name from cu…"), "{s}");
+        // The grid of the active (last) tab comes below the strip.
+        assert!(s.contains("1200") && !s.contains("Ana"), "{s}");
+        tabs.prev();
+        let s = screen(&draw_tabs(&mut tabs, 60, 8));
+        assert!(s.contains("Ana") && !s.contains("1200"), "{s}");
+    }
+
+    #[test]
+    fn strip_keeps_active_tab_visible() {
+        init(Locale::PtBr);
+        let mut tabs = ResultTabs::default();
+        for i in 0..12 {
+            select_tab(&mut tabs, i, &format!("select {i} as long_name"), "v");
+        }
+        let s = screen(&draw_tabs(&mut tabs, 40, 8));
+        assert!(s.contains("#12"), "{s}");
+        tabs.next();
+        let s = screen(&draw_tabs(&mut tabs, 40, 8));
+        assert!(s.contains("#1 ") && !s.contains("#12"), "{s}");
     }
 
     #[test]

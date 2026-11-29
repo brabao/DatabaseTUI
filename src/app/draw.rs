@@ -121,8 +121,7 @@ impl App {
             match which {
                 BottomTab::Result => f.render_widget(
                     ResultPanel {
-                        rs: tab.result.as_ref(),
-                        state: &mut tab.grid,
+                        results: &mut tab.results,
                         theme,
                         focused: bottom_focused,
                     },

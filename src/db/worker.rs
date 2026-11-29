@@ -31,8 +31,8 @@
 //!
 //! Only the **last** statement of a run waits for `FetchMore`, so a paged
 //! result never stalls the statements after it. A statement followed by
-//! others delivers at most its first page; once a row beyond that page shows
-//! up (proving the result has more):
+//! others delivers at most its first page and ignores `FetchMore`; once a
+//! row beyond that page shows up (proving the result has more):
 //!
 //! - a query (`SELECT`) stops there: its results are abandoned and it reports
 //!   `Done` with `rows_fetched` = [`PAGE_SIZE`], without a final
@@ -160,7 +160,7 @@ pub enum SessionCommand {
         statements: Vec<String>,
     },
     /// Delivers one more page of up to [`PAGE_SIZE`] rows. Ignored unless the
-    /// current page is full.
+    /// current page is full and the statement is the last of its run.
     FetchMore,
     /// Cancels the running statement and ends the run (see the module docs for
     /// the reported outcome).
@@ -647,8 +647,10 @@ impl Statement<'_> {
                 biased;
                 // Disabled once closing: a closed channel would be ready forever.
                 cmd = cmds.recv(), if !closing => match mid_command(cmd, queued_meta) {
+                    // Only the last statement pages on demand (R16): a
+                    // statement followed by others never opens a page.
                     MidCommand::FetchMore => {
-                        if budget == 0 && abort.is_none() {
+                        if budget == 0 && abort.is_none() && self.paging == Paging::OnDemand {
                             budget = PAGE_SIZE;
                             if let Some(at) = paused_at.take() {
                                 paused_for += at.elapsed();
@@ -807,12 +809,39 @@ mod tests {
         cancel_called: Arc<Notify>,
         /// Signalled when `execute` has been entered.
         entered: mpsc::Sender<()>,
+        /// Lets `"select page"` deliver the row beyond its first page.
+        proceed: Arc<Notify>,
     }
 
     #[async_trait]
     impl Session for Fake {
-        async fn execute(&mut self, sql: &str, _sink: RowSink) -> Result<ExecSummary, DbError> {
+        async fn execute(&mut self, sql: &str, sink: RowSink) -> Result<ExecSummary, DbError> {
             let _ = self.entered.send(());
+            match sql {
+                // Exactly one page, then (once allowed) one more row.
+                "select page" => {
+                    let col = Column {
+                        name: "x".into(),
+                        type_name: String::new(),
+                    };
+                    let page = (0..PAGE_SIZE as i64).map(|i| vec![Value::Int(i)]);
+                    let _ = sink.send(SinkMsg::Columns(vec![col])).await;
+                    let _ = sink.send(SinkMsg::Rows(page.collect())).await;
+                    self.proceed.notified().await;
+                    let _ = sink.send(SinkMsg::Rows(vec![vec![Value::Int(-1)]])).await;
+                    return Ok(ExecSummary {
+                        kind: StatementKind::Select,
+                        rows_affected: None,
+                    });
+                }
+                "quick" => {
+                    return Ok(ExecSummary {
+                        kind: StatementKind::Other,
+                        rows_affected: None,
+                    })
+                }
+                _ => {}
+            }
             // Not running yet: the first interrupt is lost.
             self.cancel_called.notified().await;
             match sql {
@@ -875,6 +904,7 @@ mod tests {
         handle: SessionHandle,
         events: Events,
         entered: Receiver<()>,
+        proceed: Arc<Notify>,
     }
 
     fn spawn_fake() -> Harness {
@@ -890,12 +920,15 @@ mod tests {
             ctx.send(cmd).unwrap();
         }
         let (entered_tx, entered) = mpsc::channel();
+        let proceed = Arc::new(Notify::new());
+        let fake_proceed = proceed.clone();
         rt.spawn(async move {
             let mut fake = Fake {
                 running: Arc::default(),
                 interrupted: Arc::default(),
                 cancel_called: Arc::default(),
                 entered: entered_tx,
+                proceed: fake_proceed,
             };
             serve(
                 &mut fake,
@@ -910,6 +943,7 @@ mod tests {
             handle: SessionHandle { id: 1, tx: ctx },
             events,
             entered,
+            proceed,
         }
     }
 
@@ -1009,5 +1043,38 @@ mod tests {
             }
         ));
         h.assert_quiet();
+    }
+
+    #[test]
+    fn fetch_more_never_opens_a_page_of_a_non_last_statement() {
+        let h = spawn_fake();
+        h.handle.send(SessionCommand::Execute {
+            run_id: 1,
+            statements: vec!["select page".into(), "quick".into()],
+        });
+        assert!(matches!(h.next(), SessionEvent::Started { index: 0, .. }));
+        assert!(matches!(h.next(), SessionEvent::Columns { .. }));
+        match h.next() {
+            SessionEvent::Rows { rows, complete, .. } => {
+                assert_eq!(rows.len(), PAGE_SIZE);
+                assert!(!complete);
+            }
+            other => panic!("{other:?}"),
+        }
+        // The worker is now reading on to learn whether more rows exist. The
+        // FetchMore is queued before the fake may produce row 501, and the
+        // worker polls commands first, so it sees the FetchMore first.
+        h.handle.send(SessionCommand::FetchMore);
+        h.proceed.notify_one();
+        match h.next() {
+            SessionEvent::Done {
+                index: 0,
+                rows_fetched,
+                ..
+            } => assert_eq!(rows_fetched, PAGE_SIZE as u64),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(h.next(), SessionEvent::Started { index: 1, .. }));
+        assert!(matches!(h.next(), SessionEvent::Done { index: 1, .. }));
     }
 }

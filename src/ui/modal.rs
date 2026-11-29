@@ -647,6 +647,9 @@ fn help_lines(t: &Theme) -> Vec<Line<'static>> {
     let mut out = vec![heading(Msg::HelpGlobal)];
     out.extend(help_entries(|s| !matches!(s, Scope::Panel(_))).map(|(k, m)| entry(&k, m)));
     out.push(Line::raw(""));
+    out.push(heading(Msg::ResultTitleEmpty));
+    out.extend(help_entries(|s| s == Scope::Panel(PanelScope::Result)).map(|(k, m)| entry(&k, m)));
+    out.push(Line::raw(""));
     out.push(heading(Msg::OutputTitle));
     out.extend(help_entries(|s| s == Scope::Panel(PanelScope::Output)).map(|(k, m)| entry(&k, m)));
     out.push(entry("↑ / ↓", Msg::KeyMoveSelection));

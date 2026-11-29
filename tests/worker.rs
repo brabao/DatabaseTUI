@@ -326,6 +326,37 @@ fn paged_select_before_other_statements_stops_at_first_page() {
 }
 
 #[test]
+fn fetch_more_ignored_for_non_last_statement() {
+    let rt = Runtime::new().unwrap();
+    let (_d, path) = make_db(&rt);
+    let (h, rx) = start(&rt, &path);
+    exec(&h, 1, &["SELECT x FROM n ORDER BY x", "SELECT 1"]);
+    let page = collect_rows(&rx, 1, PAGE_SIZE);
+    assert_eq!(row_count(&page, 1), PAGE_SIZE);
+    // Only the last statement of a run pages on demand.
+    h.send(SessionCommand::FetchMore);
+    let evs = collect_until(
+        &rx,
+        |e| matches!(e, SessionEvent::Done { index: 1, .. }),
+        TIMEOUT,
+    );
+    let done0 = evs
+        .iter()
+        .position(|e| matches!(e, SessionEvent::Done { index: 0, .. }))
+        .expect("Done 0");
+    assert!(
+        matches!(
+            &evs[done0],
+            SessionEvent::Done { run_id: 1, index: 0, rows_fetched, .. } if *rows_fetched == PAGE_SIZE as u64
+        ),
+        "{evs:#?}"
+    );
+    assert_eq!(row_count(&evs[..done0], 1), 0, "{evs:#?}");
+    assert_eq!(all_rows(&evs[done0..], 1), vec![vec![Value::Int(1)]]);
+    assert_quiet(&rx);
+}
+
+#[test]
 fn exact_page_before_other_statements_is_complete() {
     let rt = Runtime::new().unwrap();
     let (_d, path) = make_db(&rt);
