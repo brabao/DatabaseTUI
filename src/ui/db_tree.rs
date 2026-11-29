@@ -16,12 +16,16 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Widget};
 
+use crossterm::event::KeyEvent;
+
 use crate::app::nav::{half, Nav, NavInput};
 use crate::config::connections::ConnectionConfig;
 use crate::db::worker::{MetadataRequest, MetadataResponse};
 use crate::db::DbError;
+use crate::fuzzy::{fold, with_ancestors};
 use crate::i18n::{tr, Msg};
 use crate::metadata::MetadataCache;
+use crate::ui::input_line::{InputOutcome, LineInput};
 use crate::ui::theme::Theme;
 
 /// A table sub-folder.
@@ -164,6 +168,9 @@ pub struct DbTree {
     /// used when that row disappears.
     selected_id: Option<RowId>,
     selected: usize,
+    /// The filter input (`/`): only the loaded rows matching it and their
+    /// ancestors are shown.
+    pub filter: Option<LineInput>,
 }
 
 impl DbTree {
@@ -233,7 +240,95 @@ impl DbTree {
         }
     }
 
+    /// The visible lines, narrowed by the filter when there is one.
     fn lines(&self, cache: &MetadataCache) -> Vec<TreeLine> {
+        let all = self.all_lines(cache);
+        let Some(f) = self.filter.as_ref().filter(|f| !f.text.is_empty()) else {
+            return all;
+        };
+        let needle = fold(&f.text);
+        let matched: Vec<bool> = all
+            .iter()
+            .map(|l| fold(&l.row.label).contains(&needle))
+            .collect();
+        let depths: Vec<usize> = all.iter().map(|l| l.row.depth).collect();
+        let keep = with_ancestors(&depths, &matched);
+        all.into_iter()
+            .zip(keep)
+            .filter_map(|(l, k)| k.then_some(l))
+            .collect()
+    }
+
+    /// Starts (or resumes) editing the filter.
+    pub fn begin_filter(&mut self) {
+        match self.filter.as_mut() {
+            Some(f) => f.editing = true,
+            None => {
+                self.filter = Some(LineInput {
+                    text: String::new(),
+                    editing: true,
+                })
+            }
+        }
+    }
+
+    /// Feeds a key to the filter while it is being edited; `true` when it
+    /// was used. `Esc` clears the filter.
+    pub fn filter_key(&mut self, k: &KeyEvent, cache: &MetadataCache) -> bool {
+        let Some(f) = self.filter.as_mut() else {
+            return false;
+        };
+        match f.key(k) {
+            InputOutcome::NotHandled => false,
+            InputOutcome::Edited => {
+                self.select_first_match(cache);
+                true
+            }
+            InputOutcome::Submitted => true,
+            InputOutcome::Cancelled => {
+                self.clear_filter();
+                true
+            }
+        }
+    }
+
+    /// Ends the editing of the filter keeping its text.
+    pub fn stop_filter(&mut self) {
+        if let Some(f) = self.filter.as_mut() {
+            f.editing = false;
+        }
+    }
+
+    /// Whether the filter is being edited.
+    pub fn filtering(&self) -> bool {
+        self.filter.as_ref().is_some_and(|f| f.editing)
+    }
+
+    /// Drops the filter; the selected row stays selected.
+    pub fn clear_filter(&mut self) {
+        self.filter = None;
+    }
+
+    /// Selects the first row that matches the filter itself (not just an
+    /// ancestor of a match).
+    fn select_first_match(&mut self, cache: &MetadataCache) {
+        let lines = self.lines(cache);
+        let needle = self
+            .filter
+            .as_ref()
+            .map_or_else(String::new, |f| fold(&f.text));
+        let idx = if needle.is_empty() {
+            self.resolve(&lines)
+        } else {
+            lines
+                .iter()
+                .position(|l| fold(&l.row.label).contains(&needle))
+                .unwrap_or_else(|| self.resolve(&lines))
+        };
+        self.commit(&lines, idx);
+    }
+
+    fn all_lines(&self, cache: &MetadataCache) -> Vec<TreeLine> {
         let mut out = Vec::new();
         for c in &self.connections {
             let id = c.id.as_str();
@@ -495,6 +590,13 @@ pub struct DbTreePanel<'a> {
 impl Widget for DbTreePanel<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let t = self.theme;
+        let s = self.state;
+        let text = s.filter.as_ref().map_or("", |f| f.text.as_str());
+        let title = if text.is_empty() {
+            format!(" {} ", tr(Msg::DbTreeTitle))
+        } else {
+            format!(" {} /{} ", tr(Msg::DbTreeTitle), text)
+        };
         let border = if self.focused {
             t.border_focused
         } else {
@@ -504,16 +606,21 @@ impl Widget for DbTreePanel<'_> {
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(border))
-            .title(Span::styled(
-                format!(" {} ", tr(Msg::DbTreeTitle)),
-                Style::default().fg(t.accent),
-            ));
-        let inner = block.inner(area);
+            .title(Span::styled(title, Style::default().fg(t.accent)));
+        let mut inner = block.inner(area);
         block.render(area, buf);
         if inner.height == 0 || inner.width == 0 {
             return;
         }
-        let s = self.state;
+        // While editing, the last line is the filter input.
+        if s.filtering() {
+            let line = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
+            Line::styled(format!("/{text}▏"), Style::default().fg(t.accent)).render(line, buf);
+            inner.height -= 1;
+            if inner.height == 0 {
+                return;
+            }
+        }
         let rows = s.rows(self.cache);
         if rows.is_empty() {
             Line::styled(tr(Msg::DbTreeEmpty), Style::default().fg(t.dim)).render(inner, buf);
@@ -1092,5 +1199,48 @@ mod tests {
         let mut c = conn();
         c.id = id.into();
         c
+    }
+
+    #[test]
+    fn filter_loaded_nodes() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let mut tree = DbTree::default();
+        let mut cache = MetadataCache::default();
+        tree.set_connections(&[conn()]);
+        cache.apply(
+            "c1",
+            MetadataResponse::Schemas(vec![SchemaInfo {
+                name: "main".into(),
+            }]),
+        );
+        cache.apply(
+            "c1",
+            MetadataResponse::Tables {
+                schema: "main".into(),
+                tables: vec![
+                    info("orders", TableType::Table),
+                    info("customers", TableType::Table),
+                ],
+            },
+        );
+        tree.expanded.insert(ckey());
+        tree.expanded.insert(skey());
+        tree.begin_filter();
+        assert!(tree.filtering());
+        for c in "ORD".chars() {
+            let k = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+            assert!(tree.filter_key(&k, &cache));
+        }
+        assert_eq!(labels(&tree, &cache), ["Local", "main", "orders"]);
+        assert_eq!(tree.selected_index(&cache), 2);
+        // Collapsing under a filter re-applies it (the match is hidden).
+        tree.expanded.remove(&skey());
+        assert!(labels(&tree, &cache).is_empty());
+        tree.expanded.insert(skey());
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(tree.filter_key(&esc, &cache));
+        assert!(tree.filter.is_none());
+        assert_eq!(labels(&tree, &cache).len(), 4);
+        assert_eq!(tree.selected_index(&cache), 2);
     }
 }

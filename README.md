@@ -87,6 +87,7 @@ hide the panel when it already has focus. Result and Output share the bottom doc
 | `A` | New folder |
 | `r` | Rename |
 | `d` | Delete file (folders too) |
+| `/` | Filter the tree |
 
 **Databases** (panel focused)
 
@@ -97,6 +98,7 @@ hide the panel when it already has focus. Result and Output share the bottom doc
 | `e` | Edit connection |
 | `d` | Delete connection |
 | `R` | Reload metadata |
+| `/` | Filter the tree |
 
 **Result** (panel focused)
 

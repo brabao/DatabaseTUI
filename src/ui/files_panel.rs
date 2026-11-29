@@ -6,6 +6,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+use crossterm::event::KeyEvent;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -13,9 +14,15 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Widget};
 
 use crate::app::nav::{half, Nav, NavInput};
+use crate::fuzzy::{fold, with_ancestors};
 use crate::i18n::{tr, Msg};
+use crate::ui::input_line::{InputOutcome, LineInput};
 use crate::ui::theme::Theme;
 use crate::workspace::{Entry, Workspace, WorkspaceError};
+
+/// Most entries the Files filter walks; past this the list is cut and the
+/// panel warns.
+pub const FILTER_LIMIT: usize = 10_000;
 
 /// What the user asked the app to do from the Files panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +62,11 @@ pub struct FilesPanelState {
     pub selected: usize,
     /// Visible entries.
     pub entries: Vec<Entry>,
+    /// The filter input (`/`); while it is set, `entries` holds the matches
+    /// of the whole workspace and their ancestor folders.
+    pub filter: Option<LineInput>,
+    /// Every workspace entry (up to [`FILTER_LIMIT`]) while filtering.
+    all: Vec<Entry>,
     ws: Workspace,
     last_error: Option<WorkspaceError>,
 }
@@ -66,6 +78,8 @@ impl FilesPanelState {
             expanded: HashSet::new(),
             selected: 0,
             entries: Vec::new(),
+            filter: None,
+            all: Vec::new(),
             ws,
             last_error: None,
         }
@@ -84,8 +98,13 @@ impl FilesPanelState {
     }
 
     fn reload(&mut self) -> Result<(), WorkspaceError> {
-        let entries = self.ws.list(&self.expanded)?;
         let prev = self.entries.get(self.selected).map(|e| e.path.clone());
+        if self.filter.is_some() {
+            self.all = self.ws.list_all(FILTER_LIMIT)?.0;
+            self.apply_filter(false);
+            return Ok(());
+        }
+        let entries = self.ws.list(&self.expanded)?;
         self.entries = entries;
         self.selected = prev
             .and_then(|p| self.entries.iter().position(|e| e.path == p))
@@ -96,6 +115,119 @@ impl FilesPanelState {
 
     fn clamp(&mut self) {
         self.selected = self.selected.min(self.entries.len().saturating_sub(1));
+    }
+
+    /// Starts (or resumes) editing the filter. Loads the whole workspace
+    /// the first time; returns whether that listing was cut at
+    /// [`FILTER_LIMIT`]. A workspace that cannot be read leaves no filter and
+    /// the error for [`take_error`](Self::take_error).
+    pub fn begin_filter(&mut self) -> bool {
+        if let Some(f) = self.filter.as_mut() {
+            f.editing = true;
+            return self.all.len() >= FILTER_LIMIT;
+        }
+        match self.ws.list_all(FILTER_LIMIT) {
+            Ok((all, truncated)) => {
+                self.all = all;
+                self.filter = Some(LineInput {
+                    text: String::new(),
+                    editing: true,
+                });
+                self.apply_filter(false);
+                truncated
+            }
+            Err(e) => {
+                self.last_error = Some(e);
+                false
+            }
+        }
+    }
+
+    /// Feeds a key to the filter while it is being edited; `true` when it
+    /// was used. `Esc` clears the filter.
+    pub fn filter_key(&mut self, k: &KeyEvent) -> bool {
+        let Some(f) = self.filter.as_mut() else {
+            return false;
+        };
+        match f.key(k) {
+            InputOutcome::NotHandled => false,
+            InputOutcome::Edited => {
+                self.apply_filter(true);
+                true
+            }
+            InputOutcome::Submitted => true,
+            InputOutcome::Cancelled => {
+                self.clear_filter();
+                true
+            }
+        }
+    }
+
+    /// Ends the editing of the filter keeping its text.
+    pub fn stop_filter(&mut self) {
+        if let Some(f) = self.filter.as_mut() {
+            f.editing = false;
+        }
+    }
+
+    /// Whether the filter is being edited.
+    pub fn filtering(&self) -> bool {
+        self.filter.as_ref().is_some_and(|f| f.editing)
+    }
+
+    /// Recomputes `entries` from the filter text; the selection follows its
+    /// path, or goes to the first match when `to_first` (the text changed).
+    fn apply_filter(&mut self, to_first: bool) {
+        let Some(f) = &self.filter else {
+            return;
+        };
+        let prev = self.entries.get(self.selected).map(|e| e.path.clone());
+        let needle = fold(&f.text);
+        let matched: Vec<bool> = self
+            .all
+            .iter()
+            .map(|e| fold(&e.name).contains(&needle))
+            .collect();
+        let depths: Vec<usize> = self.all.iter().map(|e| e.depth).collect();
+        let keep = with_ancestors(&depths, &matched);
+        let mut first = None;
+        let mut entries = Vec::new();
+        for (i, e) in self.all.iter().enumerate() {
+            if keep[i] {
+                if first.is_none() && matched[i] {
+                    first = Some(entries.len());
+                }
+                entries.push(e.clone());
+            }
+        }
+        self.entries = entries;
+        let keep_sel = prev.and_then(|p| self.entries.iter().position(|e| e.path == p));
+        self.selected = match (to_first && !needle.is_empty(), first) {
+            (true, Some(i)) => i,
+            _ => keep_sel.unwrap_or(0),
+        };
+        self.clamp();
+    }
+
+    /// Drops the filter and goes back to the normal listing, opening the
+    /// folders above the selected entry so it stays selected.
+    pub fn clear_filter(&mut self) {
+        if self.filter.take().is_none() {
+            return;
+        }
+        if let Some(e) = self.entries.get(self.selected) {
+            let root = self.ws.root();
+            for a in e.path.ancestors().skip(1) {
+                if a == root || !a.starts_with(root) {
+                    break;
+                }
+                self.expanded.insert(a.to_path_buf());
+            }
+        }
+        self.all = Vec::new();
+        if let Err(e) = self.reload() {
+            self.last_error = Some(e);
+        }
     }
 
     /// Moves the selection by `delta`, clamped to the list.
@@ -111,6 +243,10 @@ impl FilesPanelState {
         };
         if !e.is_dir {
             return FilesAction::Open(e.path.clone());
+        }
+        if self.filter.is_some() {
+            // The filtered list shows every folder open.
+            return FilesAction::None;
         }
         let path = e.path.clone();
         let was_expanded = self.expanded.remove(&path);
@@ -204,7 +340,7 @@ impl FilesPanelState {
             }
             Nav::Left => {
                 if let Some(e) = self.entries.get(self.selected) {
-                    if e.is_dir && self.expanded.contains(&e.path) {
+                    if e.is_dir && self.filter.is_none() && self.expanded.contains(&e.path) {
                         self.toggle_selected();
                     } else {
                         self.select_parent();
@@ -229,6 +365,13 @@ pub struct FilesPanel<'a> {
 impl Widget for FilesPanel<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let t = self.theme;
+        let s = self.state;
+        let text = s.filter.as_ref().map_or("", |f| f.text.as_str());
+        let title = if text.is_empty() {
+            format!(" {} ", tr(Msg::FilesTitle))
+        } else {
+            format!(" {} /{} ", tr(Msg::FilesTitle), text)
+        };
         let border = if self.focused {
             t.border_focused
         } else {
@@ -238,16 +381,21 @@ impl Widget for FilesPanel<'_> {
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(border))
-            .title(Span::styled(
-                format!(" {} ", tr(Msg::FilesTitle)),
-                Style::default().fg(t.accent),
-            ));
-        let inner = block.inner(area);
+            .title(Span::styled(title, Style::default().fg(t.accent)));
+        let mut inner = block.inner(area);
         block.render(area, buf);
         if inner.height == 0 || inner.width == 0 {
             return;
         }
-        let s = self.state;
+        // While editing, the last line is the filter input.
+        if s.filtering() {
+            let line = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
+            Line::styled(format!("/{text}▏"), Style::default().fg(t.accent)).render(line, buf);
+            inner.height -= 1;
+            if inner.height == 0 {
+                return;
+            }
+        }
         if s.entries.is_empty() {
             Line::styled(tr(Msg::FilesEmpty), Style::default().fg(t.dim)).render(inner, buf);
             return;
@@ -264,7 +412,7 @@ impl Widget for FilesPanel<'_> {
         {
             let marker = if !e.is_dir {
                 "  "
-            } else if s.expanded.contains(&e.path) {
+            } else if s.filter.is_some() || s.expanded.contains(&e.path) {
                 "▾ "
             } else {
                 "▸ "
@@ -289,6 +437,7 @@ impl Widget for FilesPanel<'_> {
 mod tests {
     use super::*;
     use crate::workspace::Workspace;
+    use crossterm::event::{KeyCode, KeyModifiers};
 
     fn go(st: &mut FilesPanelState, nav: Nav) -> FilesAction {
         st.nav(NavInput::once(nav), 10)
@@ -307,6 +456,44 @@ mod tests {
 
     fn name(st: &FilesPanelState) -> &str {
         &st.entries[st.selected].name
+    }
+
+    #[test]
+    fn filter_keeps_ancestors_and_clears_to_selection() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(d.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(ws.root().join("d/e")).unwrap();
+        std::fs::write(ws.root().join("a.sql"), "").unwrap();
+        std::fs::write(ws.root().join("d/b.sql"), "").unwrap();
+        std::fs::write(ws.root().join("d/e/report.sql"), "").unwrap();
+        let mut st = FilesPanelState::new(ws);
+        st.refresh().unwrap();
+        assert!(!st.begin_filter());
+        let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        for c in "rep".chars() {
+            assert!(st.filter_key(&key(c)));
+        }
+        let names = |st: &FilesPanelState| {
+            st.entries
+                .iter()
+                .map(|e| e.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&st), ["d", "e", "report.sql"]);
+        assert_eq!(name(&st), "report.sql");
+        for _ in 0..3 {
+            st.filter_key(&KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        }
+        for c in "RÉP".chars() {
+            st.filter_key(&key(c));
+        }
+        assert_eq!(names(&st), ["d", "e", "report.sql"]);
+        assert_eq!(name(&st), "report.sql");
+        st.clear_filter();
+        assert!(st.filter.is_none());
+        assert_eq!(names(&st), ["d", "e", "report.sql", "b.sql", "a.sql"]);
+        assert_eq!(name(&st), "report.sql");
+        assert_eq!(st.expanded.len(), 2);
     }
 
     #[test]

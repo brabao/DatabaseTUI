@@ -93,6 +93,8 @@ pub enum Action {
     FilesRename,
     /// Files: delete the selected entry.
     FilesDelete,
+    /// Files, Databases: filter the tree.
+    TreeFilter,
     /// Databases: expand or collapse the selected node.
     DbToggle,
     /// Databases: add a connection.
@@ -156,6 +158,7 @@ impl Action {
         Action::FilesNewFolder,
         Action::FilesRename,
         Action::FilesDelete,
+        Action::TreeFilter,
         Action::DbToggle,
         Action::DbNewConnection,
         Action::DbEditConnection,
@@ -226,6 +229,7 @@ impl Action {
             Action::FilesNewFolder => Msg::KeyNewFolder,
             Action::FilesRename => Msg::KeyRename,
             Action::FilesDelete => Msg::KeyDelete,
+            Action::TreeFilter => Msg::KeyTreeFilter,
             Action::DbToggle => Msg::KeyExpand,
             Action::DbNewConnection => Msg::KeyNewConnection,
             Action::DbEditConnection => Msg::KeyEditConnection,
@@ -487,6 +491,8 @@ pub const BINDINGS: &[Binding] = &[
     bind(Action::FilesNewFolder, &[key(KeyCode::Char('A'))], FILES),
     bind(Action::FilesRename, &[key(KeyCode::Char('r'))], FILES),
     bind(Action::FilesDelete, &[key(KeyCode::Char('d'))], FILES),
+    bind(Action::TreeFilter, &[key(KeyCode::Char('/'))], FILES),
+    bind(Action::TreeFilter, &[key(KeyCode::Char('/'))], DATABASES),
     bind(Action::DbToggle, &[key(KeyCode::Enter)], DATABASES),
     bind(
         Action::DbNewConnection,
@@ -608,13 +614,19 @@ pub fn action_for(k: &KeyEvent, cx: KeyContext) -> Option<Action> {
         .map(|b| b.action)
 }
 
-/// The chord labels of `a` joined by `" / "`, or `None` when unbound.
+/// The distinct chord labels of `a` joined by `" / "`, or `None` when unbound.
 pub fn keys_label(a: Action) -> Option<String> {
-    let labels: Vec<String> = BINDINGS
+    let mut labels: Vec<String> = Vec::new();
+    // An action bound in several panels (`/`) lists its key once.
+    for l in BINDINGS
         .iter()
         .filter(|b| b.action == a)
         .flat_map(|b| b.chords.iter().map(Chord::label))
-        .collect();
+    {
+        if !labels.contains(&l) {
+            labels.push(l);
+        }
+    }
     (!labels.is_empty()).then(|| labels.join(" / "))
 }
 
@@ -699,6 +711,7 @@ mod tests {
             | Action::FilesNewFolder
             | Action::FilesRename
             | Action::FilesDelete
+            | Action::TreeFilter
             | Action::DbToggle
             | Action::DbNewConnection
             | Action::DbEditConnection
@@ -796,6 +809,13 @@ mod tests {
             (KeyCode::Char('f'), n, out, Some(OutputFilter)),
             (KeyCode::Char('/'), n, out, Some(OutputSearch)),
             (KeyCode::Char('/'), n, res, None),
+            (KeyCode::Char('/'), n, files, Some(TreeFilter)),
+            (
+                KeyCode::Char('/'),
+                n,
+                cx(Focus::Databases, None),
+                Some(TreeFilter),
+            ),
             (KeyCode::Char('f'), ctrl, out, Some(Find)),
             (KeyCode::Char('f'), ctrl, ed, Some(Find)),
             (KeyCode::Char('F'), ctrl | shift, files, Some(Find)),

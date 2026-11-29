@@ -9,6 +9,24 @@ pub fn fold(s: &str) -> String {
     s.chars().flat_map(char::to_lowercase).map(base).collect()
 }
 
+/// Marks the rows to show when filtering a tree given in display order:
+/// every `matched` row plus the nearest shallower row before it, and so on
+/// up to the top (`depths[i]` is row `i`'s nesting level).
+pub fn with_ancestors(depths: &[usize], matched: &[bool]) -> Vec<bool> {
+    let mut keep = matched.to_vec();
+    // Rows at this depth or deeper are not ancestors of anything kept so far.
+    let mut need: Option<usize> = None;
+    for i in (0..keep.len()).rev() {
+        if keep[i] {
+            need = Some(need.map_or(depths[i], |n| n.min(depths[i])));
+        } else if need.is_some_and(|n| depths[i] < n) {
+            keep[i] = true;
+            need = Some(depths[i]);
+        }
+    }
+    keep
+}
+
 fn base(c: char) -> char {
     match c {
         'á' | 'à' | 'â' | 'ã' | 'ä' => 'a',

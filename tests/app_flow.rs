@@ -2109,3 +2109,55 @@ fn altgr_types_in_the_output_search() {
     );
     assert_eq!(t.app.output().search.as_ref().unwrap().text, "@");
 }
+
+fn filter_workspace(t: &TestApp) -> PathBuf {
+    let ws = t.workspace().canonicalize().unwrap();
+    std::fs::create_dir_all(ws.join("d/e")).unwrap();
+    std::fs::write(ws.join("d/e/report.sql"), "select 2;\n").unwrap();
+    ws
+}
+
+#[test]
+fn files_filter_open_and_escape() {
+    for vim in [false, true] {
+        let mut t = if vim { TestApp::vim() } else { TestApp::new() };
+        let ws = filter_workspace(&t);
+        t.plain(KeyCode::F(1));
+        t.plain(KeyCode::Char('/'));
+        assert!(t.app.files().filter.as_ref().unwrap().editing);
+        t.type_str("rep");
+        t.plain(KeyCode::Enter); // ends the editing
+        assert!(!t.app.files().filter.as_ref().unwrap().editing);
+        t.plain(KeyCode::Enter); // FilesOpen on the match
+        assert_eq!(
+            t.app.tabs().active().path.as_deref(),
+            Some(ws.join("d/e/report.sql").as_path())
+        );
+        assert_eq!(t.app.focus(), Focus::Editor);
+        t.plain(KeyCode::F(1));
+        assert_eq!(t.app.focus(), Focus::Files);
+        t.plain(KeyCode::Esc);
+        assert!(t.app.files().filter.is_none());
+        assert_eq!(t.app.focus(), Focus::Files);
+        let e = &t.app.files().entries[t.app.files().selected];
+        assert_eq!(e.name, "report.sql");
+        t.plain(KeyCode::Esc);
+        // Standard: the second Esc leaves; vim: Esc never leaves.
+        assert_eq!(
+            t.app.focus(),
+            if vim { Focus::Files } else { Focus::Editor }
+        );
+    }
+}
+
+#[test]
+fn files_filter_esc_while_editing_clears() {
+    let mut t = TestApp::vim();
+    filter_workspace(&t);
+    t.plain(KeyCode::F(1));
+    t.plain(KeyCode::Char('/'));
+    t.type_str("rep");
+    t.plain(KeyCode::Esc);
+    assert!(t.app.files().filter.is_none());
+    assert_eq!(t.app.focus(), Focus::Files);
+}
