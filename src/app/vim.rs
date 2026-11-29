@@ -90,6 +90,21 @@ impl App {
         used
     }
 
+    /// Closes the vim command line of the tab that was active (with the
+    /// focus it had) before an event, when the event changed the active
+    /// tab or took the focus off the editor, so coming back never types
+    /// into a stale `d/…`: the line and whatever was pending with it are
+    /// dropped.
+    pub(super) fn close_vim_cmdline_if_left(&mut self, (tab_id, focus): (u64, Focus)) {
+        let stays = self.tabs.active().id == tab_id && self.focus == focus;
+        if stays || focus != Focus::Editor {
+            return;
+        }
+        if let Some(tab) = self.tabs.get_mut(tab_id) {
+            tab.vim.close_cmdline();
+        }
+    }
+
     /// Whether the active tab's vim command line (`:`, `/`, `?`) is open,
     /// with the vim keymap on.
     pub(super) fn vim_cmdline_open(&self) -> bool {

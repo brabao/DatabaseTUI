@@ -8,6 +8,9 @@ use crate::i18n::trf;
 /// The context every table runs with.
 const CX: VimContext = VimContext { page: 20 };
 
+/// Every line, for [`Vim::highlights`].
+const ALL: std::ops::Range<usize> = 0..usize::MAX;
+
 /// A buffer holding `start` without its `|`, the cursor where it was (at
 /// (0,0) without one).
 pub(super) fn buffer(start: &str) -> Buffer {
@@ -2339,6 +2342,38 @@ fn search() {
         ("|a b", "d/x<Esc>", "|a b"),
         ("|a b", "d/x<Esc>x", "| b"),
         ("|  ", "*", "|  "),
+        // Matches as vim 9.1 takes them (default `cpoptions`): from the
+        // line start, each search goes on at the previous match's end.
+        ("|aaaa", "/aa<CR>", "aa|aa"),
+        ("|aaaa", "/aa<CR>n", "|aaaa"),
+        ("a|aaa", "/aa<CR>", "aa|aa"),
+        ("aaa|a", "?aa<CR>", "aa|aa"),
+        ("|xaaaa", "/aa<CR>nn", "x|aaaa"),
+        ("f|oo bar", "/\\w+<CR>", "foo |bar"),
+        ("fo|o bar", "/\\w+<CR>", "foo |bar"),
+        ("foo b|ar", "?\\w+<CR>", "foo |bar"),
+        ("foo bar ba|z", "?\\w+<CR>", "foo bar |baz"),
+        // Far apart: the search reads more lines until it finds one.
+        (
+            &format!("|x\n{}y", "\n".repeat(1000)),
+            "/y<CR>",
+            &format!("x\n{}|y", "\n".repeat(1000)),
+        ),
+        (
+            &format!("y\n{}|x", "\n".repeat(1000)),
+            "?y<CR>",
+            &format!("|y\n{}x", "\n".repeat(1000)),
+        ),
+        (
+            &format!("|y\n{}x", "\n".repeat(1000)),
+            "?y<CR>",
+            &format!("|y\n{}x", "\n".repeat(1000)),
+        ),
+        (
+            &format!("y\n{}|x", "\n".repeat(1000)),
+            "/y<CR>",
+            &format!("|y\n{}x", "\n".repeat(1000)),
+        ),
     ] {
         case(start, notation, want);
     }
@@ -2426,6 +2461,52 @@ fn command_line_state() {
 }
 
 #[test]
+// Slices of byte ranges, not ranges to expand.
+#[allow(clippy::single_range_in_vec_init)]
+fn highlights_read_only_the_lines_on_screen() {
+    // A 20 MB buffer with the highlight on: one insert keystroke and the
+    // highlight of the screen only touch the screen's lines.
+    let line = "select a from t where b = 1;\n";
+    let text = line.repeat(20 * 1024 * 1024 / line.len());
+    let mut sh = VimShared::default();
+    let mut buf = Buffer::from_text(&text);
+    let mut vim = Vim::default();
+    feed(&mut vim, &mut sh, &mut buf, "/from<CR>");
+    assert_eq!(buf.cursor(), Pos { line: 0, col: 9 });
+    let screen = 1000..1040;
+    let lo = buf.byte_offset(Pos { line: 1000, col: 0 });
+    let hi = buf.byte_offset(Pos { line: 1040, col: 0 });
+    let hl = vim.highlights(&sh, &buf, screen.clone()).unwrap().to_vec();
+    assert_eq!(hl.len(), 40);
+    assert!(hl.iter().all(|r| r.start >= lo && r.end <= hi), "{hl:?}");
+    assert_eq!(hl[0], lo + 9..lo + 13);
+    // An edit above the screen: recomputed, still only the screen's lines.
+    feed(&mut vim, &mut sh, &mut buf, "ix");
+    let hl2 = vim.highlights(&sh, &buf, screen.clone()).unwrap().to_vec();
+    assert_eq!(hl2.len(), 40);
+    assert_eq!(hl2[0], lo + 1 + 9..lo + 1 + 13);
+    // While typing a new search, the same: the screen's lines only.
+    feed(&mut vim, &mut sh, &mut buf, "<Esc>/where");
+    let typed = vim.highlights(&sh, &buf, 5..7).unwrap().to_vec();
+    let at = buf.byte_offset(Pos { line: 5, col: 16 });
+    assert_eq!(
+        typed,
+        vec![at..at + 5, at + line.len()..at + line.len() + 5]
+    );
+    // `n`/`N` find the next match nearby, and wrap from the far end.
+    feed(&mut vim, &mut sh, &mut buf, "<Esc>n");
+    assert_eq!(buf.cursor(), Pos { line: 0, col: 10 });
+    feed(&mut vim, &mut sh, &mut buf, "n");
+    assert_eq!(buf.cursor(), Pos { line: 1, col: 9 });
+    feed(&mut vim, &mut sh, &mut buf, "ggN");
+    assert_eq!(buf.cursor().line, buf.line_count() - 2);
+    // A screen past the end, or empty: nothing, no panic.
+    let n = buf.line_count();
+    assert_eq!(vim.highlights(&sh, &buf, n + 5..n + 9), Some(&[][..]));
+    assert_eq!(vim.highlights(&sh, &buf, 0..0).map(<[_]>::len), Some(1));
+}
+
+#[test]
 fn search_dot_skips_unhandled_keys() {
     // Keys the line left to the app are not part of the change `.` repeats.
     let mut buf = buffer("|a b a b");
@@ -2450,46 +2531,46 @@ fn search_dot_skips_unhandled_keys() {
 fn highlights() {
     let mut sh = VimShared::default();
     let (buf, mut vim, _) = run_buf(&mut sh, "|abcb", "/b<CR>");
-    assert_eq!(vim.highlights(&sh, &buf), Some(&[1..2, 3..4][..]));
+    assert_eq!(vim.highlights(&sh, &buf, ALL), Some(&[1..2, 3..4][..]));
     assert_eq!(sh.last_search(), Some("b"));
     assert!(sh.highlight());
     // While typing: the matches of the text typed so far.
     let mut sh = VimShared::default();
     let (buf, mut vim, _) = run_buf(&mut sh, "|abcb", "/bc");
-    assert_eq!(vim.highlights(&sh, &buf), Some(&[1..3][..]));
+    assert_eq!(vim.highlights(&sh, &buf, ALL), Some(&[1..3][..]));
     // An invalid pattern being typed: no highlight and no error.
     let (buf, mut vim, out) = run_buf(&mut sh, "|abcb", "/(");
-    assert_eq!(vim.highlights(&sh, &buf), None);
+    assert_eq!(vim.highlights(&sh, &buf, ALL), None);
     assert!(out.iter().all(|o| *o == VimOutcome::Handled), "{out:?}");
     // Nothing searched yet: nothing highlighted.
     let mut sh = VimShared::default();
     let (buf, mut vim, _) = run_buf(&mut sh, "|abcb", "l");
-    assert_eq!(vim.highlights(&sh, &buf), None);
+    assert_eq!(vim.highlights(&sh, &buf, ALL), None);
     // The highlight follows edits, goes off and comes back with `n`.
     let mut sh = VimShared::default();
     let mut buf = buffer("|abcb");
     let mut vim = Vim::default();
     feed(&mut vim, &mut sh, &mut buf, "/b<CR>x");
     assert_eq!(buf.text(), "acb");
-    assert_eq!(vim.highlights(&sh, &buf), Some(&[2..3][..]));
+    assert_eq!(vim.highlights(&sh, &buf, ALL), Some(&[2..3][..]));
     sh.set_highlight(false);
-    assert_eq!(vim.highlights(&sh, &buf), None);
+    assert_eq!(vim.highlights(&sh, &buf, ALL), None);
     // While typing with the highlight off, the typed text still shows.
     feed(&mut vim, &mut sh, &mut buf, "/c");
-    assert_eq!(vim.highlights(&sh, &buf), Some(&[1..2][..]));
+    assert_eq!(vim.highlights(&sh, &buf, ALL), Some(&[1..2][..]));
     feed(&mut vim, &mut sh, &mut buf, "<Esc>");
-    assert_eq!(vim.highlights(&sh, &buf), None);
+    assert_eq!(vim.highlights(&sh, &buf, ALL), None);
     feed(&mut vim, &mut sh, &mut buf, "n");
-    assert_eq!(vim.highlights(&sh, &buf), Some(&[2..3][..]));
+    assert_eq!(vim.highlights(&sh, &buf, ALL), Some(&[2..3][..]));
     // `:` shows the last search's matches.
     feed(&mut vim, &mut sh, &mut buf, ":x");
-    assert_eq!(vim.highlights(&sh, &buf), Some(&[2..3][..]));
+    assert_eq!(vim.highlights(&sh, &buf, ALL), Some(&[2..3][..]));
     // At most MAX_MATCHES.
     let mut sh = VimShared::default();
     let text = "a".repeat(crate::editor::find::MAX_MATCHES + 5);
     let (buf, mut vim, _) = run_buf(&mut sh, &text, "/a<CR>");
     assert_eq!(
-        vim.highlights(&sh, &buf).map(<[_]>::len),
+        vim.highlights(&sh, &buf, ALL).map(<[_]>::len),
         Some(crate::editor::find::MAX_MATCHES)
     );
     // `set_last_search` (for `:s`) sets the pattern and turns it on.
@@ -2497,7 +2578,7 @@ fn highlights() {
     sh.set_last_search("c");
     let (buf, mut vim, _) = run_buf(&mut sh, "|abcb", "n");
     assert_eq!(marked(&buf), "ab|cb");
-    assert_eq!(vim.highlights(&sh, &buf), Some(&[2..3][..]));
+    assert_eq!(vim.highlights(&sh, &buf, ALL), Some(&[2..3][..]));
 }
 
 /// The search half of [`edge_cases_never_panic`].
@@ -2551,7 +2632,7 @@ fn search_at_edges() {
                         c.col <= buf.line_len(c.line).saturating_sub(1),
                         "{what}: {c:?}"
                     );
-                    vim.highlights(&sh, &buf);
+                    vim.highlights(&sh, &buf, ALL);
                     if seqs.contains(seq) {
                         assert_eq!(buf.text(), text, "{what}");
                     } else {

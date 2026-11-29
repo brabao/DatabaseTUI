@@ -105,12 +105,7 @@ impl EditorView<'_> {
     /// Adjusts `state` so the cursor is inside the `rows` x `text_w` viewport.
     fn scroll_to_cursor(&self, state: &mut EditorViewState, rows: usize, text_w: usize) {
         let cur = self.buf.cursor();
-        state.top_line = state.top_line.min(self.buf.line_count() - 1);
-        if cur.line < state.top_line {
-            state.top_line = cur.line;
-        } else if cur.line >= state.top_line + rows {
-            state.top_line = cur.line + 1 - rows;
-        }
+        state.top_line = scrolled_top(self.buf, state.top_line, rows);
         if text_w == 0 {
             return;
         }
@@ -319,6 +314,21 @@ impl StatefulWidget for EditorView<'_> {
                 self.draw_line(frame, state, ln, (x0, y), text_w, line_bg);
             }
         }
+    }
+}
+
+/// The first line a view of `rows` text rows shows when it last started
+/// at `top`: moved just enough to show the cursor's line (what drawing
+/// does, so callers can tell the lines on screen beforehand).
+pub fn scrolled_top(buf: &Buffer, top: usize, rows: usize) -> usize {
+    let cur = buf.cursor().line;
+    let top = top.min(buf.line_count() - 1);
+    if cur < top {
+        cur
+    } else if cur >= top + rows {
+        cur + 1 - rows
+    } else {
+        top
     }
 }
 

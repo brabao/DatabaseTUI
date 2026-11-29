@@ -480,3 +480,36 @@ fn hlsearch_survives_and_find_bar_wins() {
     assert_eq!(t.app.tabs().active().vim.cmdline(), None);
     assert_eq!(text(&t), "ab ab");
 }
+
+#[test]
+fn cmdline_closes_when_tab_or_focus_changes() {
+    use databasetui::app::layout::Focus;
+    let mut t = TestApp::vim();
+    t.keys("iab<Esc>0d/b");
+    assert_eq!(t.app.tabs().active().vim.cmdline(), Some(('/', "b")));
+    // Another tab and back: the line and its `d` are gone.
+    t.keys("<C-t>");
+    assert_eq!(t.app.tabs().len(), 2);
+    t.keys("<C-PageUp>");
+    assert_eq!(t.app.tabs().active_index(), 0);
+    assert_eq!(t.app.tabs().active().vim.cmdline(), None);
+    assert_eq!(t.app.tabs().active().vim.pending_keys(), "");
+    t.keys("x");
+    assert_eq!(text(&t), "b");
+    // Focus on a panel and back: the same.
+    t.keys("2/zz");
+    assert_eq!(t.app.tabs().active().vim.cmdline(), Some(('/', "zz")));
+    t.plain(KeyCode::F(1));
+    assert_ne!(t.app.focus(), Focus::Editor);
+    assert_eq!(t.app.tabs().active().vim.cmdline(), None);
+    t.key(KeyCode::Right, KeyModifiers::ALT);
+    assert_eq!(t.app.focus(), Focus::Editor);
+    assert_eq!(t.app.tabs().active().vim.pending_keys(), "");
+    t.keys("ic<Esc>");
+    assert_eq!(text(&t), "cb");
+    // A modal (the palette) does not close it.
+    t.keys("/q");
+    t.key(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::Esc);
+    assert_eq!(t.app.tabs().active().vim.cmdline(), Some(('/', "q")));
+}
