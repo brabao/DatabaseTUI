@@ -293,7 +293,7 @@ impl App {
     }
 
     /// Sends the session to the persistence task if it changed since the
-    /// last time, and restarts the [`AUTOSAVE_EVERY`] countdown.
+    /// last time, and restarts the 5-second autosave countdown.
     pub fn autosave_now(&mut self) {
         self.next_autosave = Instant::now() + AUTOSAVE_EVERY;
         let Some(tx) = self.persist.as_ref() else {
