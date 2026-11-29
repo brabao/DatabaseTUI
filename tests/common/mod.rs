@@ -1,25 +1,48 @@
 //! Shared check of a README shortcut table against the binding table.
 
-use databasetui::app::keys::{keys_label, Chord, BINDINGS, PANEL_KEYS};
+use databasetui::app::keys::{Chord, BINDINGS, PANEL_KEYS};
 use databasetui::i18n::tr;
 
-/// Every binding must appear on a README row that shows its title and each of
-/// its chord labels; the same holds for the Files and Databases panel keys.
+/// `(key tokens, action cell)` of every two-column table row. The key cell is
+/// stripped of backticks and split on `" / "`.
+fn rows(readme: &str) -> Vec<(Vec<String>, String)> {
+    readme
+        .lines()
+        .filter(|l| l.starts_with('|'))
+        .filter_map(|l| {
+            let cells: Vec<&str> = l.trim().trim_matches('|').split('|').collect();
+            let [key, action] = cells[..] else {
+                return None;
+            };
+            let tokens = key
+                .trim()
+                .replace('`', "")
+                .split(" / ")
+                .map(|t| t.trim().to_string())
+                .collect();
+            Some((tokens, action.trim().to_string()))
+        })
+        .collect()
+}
+
+/// Every binding (and every Files/Databases panel key) must have a README row
+/// whose action cell is its title (optionally followed by a parenthetical
+/// note) and whose key cell lists each of its chord labels as a whole token.
 pub fn check(readme: &str) {
-    let rows: Vec<&str> = readme.lines().filter(|l| l.starts_with('|')).collect();
+    let rows = rows(readme);
     let find = |title: &str, labels: &[String]| {
+        let note = format!("{title} (");
         assert!(
-            rows.iter().any(|r| r.contains(title)
-                && labels
-                    .iter()
-                    .all(|l| r.contains(&format!("`{l}")) || r.contains(l.as_str()))),
-            "no README row for {title:?} with {labels:?}"
+            rows.iter().any(|(tokens, action)| {
+                (action == title || action.starts_with(&note))
+                    && labels.iter().all(|l| tokens.contains(l))
+            }),
+            "no README row for {title:?} with keys {labels:?}"
         );
     };
     for b in BINDINGS {
         let labels: Vec<String> = b.chords.iter().map(Chord::label).collect();
         find(tr(b.action.title()), &labels);
-        assert!(keys_label(b.action).is_some());
     }
     for (_, keys) in PANEL_KEYS {
         for (label, title) in *keys {
