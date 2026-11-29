@@ -2,7 +2,8 @@
 //!
 //! Each editor tab owns a [`Vim`] (its mode and the keys of a command being
 //! typed); what vim shares between windows lives in one [`VimShared`] (the
-//! register, and in later steps the last change, search and `f`/`t`).
+//! register, the last change for `.`, the last `f`/`t`, and in later steps
+//! the last search).
 //! [`Vim::handle_key`] applies one key to the buffer and returns a
 //! [`VimOutcome`] for whatever the app has to do outside the buffer (the
 //! clipboard, running statements, the status bar).
@@ -156,6 +157,30 @@ pub struct VimShared {
     pub register: Register,
     /// The last `f`/`F`/`t`/`T`, repeated by `;` and `,`.
     pub last_find: Option<FindSpec>,
+    /// The last change, repeated by `.`.
+    last_change: Option<Change>,
+}
+
+/// A change `.` repeats: the keys of the command (and of the insert it
+/// opened, up to its `Esc`) without the count, and the count apart, so that
+/// `{n}.` can replace it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Change {
+    keys: Vec<KeyEvent>,
+    count: Option<usize>,
+}
+
+/// The command being recorded as a possible [`Change`].
+#[derive(Debug, Clone)]
+struct Recording {
+    /// The keys typed since the command started, its count digits left out.
+    keys: Vec<KeyEvent>,
+    /// The count the command took.
+    count: Option<usize>,
+    /// The buffer's version when the command started.
+    version: u64,
+    /// Whether the command opened an insert.
+    insert: bool,
 }
 
 /// Per-tab vim state: the mode and the command being typed.
@@ -183,6 +208,11 @@ pub struct Vim {
     /// Whether this state opened an undo group on the buffer that is still
     /// open (an insert in progress).
     group_open: bool,
+    /// The command being typed, recorded for `.`.
+    rec: Option<Recording>,
+    /// `.` is replaying the last change: keys are not recorded, and `p`/`P`
+    /// read the register at once.
+    replaying: bool,
 }
 
 /// An operator waiting for its motion, with the count typed before it.
@@ -239,6 +269,7 @@ impl Vim {
     /// (one undo step), drops pending keys and any selection, and keeps the
     /// cursor within the normal-mode limits.
     pub fn reset(&mut self, buf: &mut Buffer) {
+        self.rec = None;
         self.insert_repeat = None;
         self.close_group(buf);
         self.mode = Mode::Normal;
@@ -260,15 +291,30 @@ impl Vim {
         self.replace_pending = false;
     }
 
+    /// Whether no key of a command is pending (a count, an operator, `g`,
+    /// a char argument…).
+    fn idle(&self) -> bool {
+        self.count.is_none()
+            && !self.g_pending
+            && self.find_pending.is_none()
+            && self.op.is_none()
+            && self.obj_pending.is_none()
+            && !self.replace_pending
+    }
+
     /// Takes the count of the command: the one typed before an operator
     /// times the one typed after it (capped at [`MAX_COUNT`]).
     fn take_count(&mut self) -> Option<usize> {
         let after = self.count.take();
         let before = self.op.as_mut().and_then(|p| p.count.take());
-        match (before, after) {
+        let count = match (before, after) {
             (None, None) => None,
             (a, b) => Some(a.unwrap_or(1).saturating_mul(b.unwrap_or(1)).min(MAX_COUNT)),
+        };
+        if let Some(r) = self.rec.as_mut() {
+            r.count = count;
         }
+        count
     }
 
     /// Puts `text` (the clipboard's) as `req` asks. The kind comes from the
@@ -316,8 +362,16 @@ impl Vim {
         }
         if self.mode == Mode::Insert {
             buf.insert_str(text);
+            // `.` types it again (a line break as a char: no indentation
+            // added, as in the paste).
+            if let Some(r) = self.rec.as_mut() {
+                let text = text.replace("\r\n", "\n").replace('\r', "\n");
+                r.keys
+                    .extend(text.chars().map(|c| KeyEvent::from(KeyCode::Char(c))));
+            }
             return;
         }
+        self.rec = None;
         self.clear_pending();
         self.mode = Mode::Normal;
         buf.clear_selection();
@@ -339,12 +393,113 @@ impl Vim {
         if key.kind == KeyEventKind::Release {
             return VimOutcome::NotHandled;
         }
+        if self.replaying {
+            return self.dispatch(sh, buf, key, cx);
+        }
+        // A command starts: record it, in case it turns out to be a change.
+        if self.mode == Mode::Normal && self.idle() {
+            self.rec = Some(Recording {
+                keys: Vec::new(),
+                count: None,
+                version: buf.version(),
+                insert: false,
+            });
+        }
+        if let Some(r) = self.rec.as_mut() {
+            r.keys.push(key);
+        }
+        let out = self.dispatch(sh, buf, key, cx);
+        self.end_recording(sh, buf, &out);
+        out
+    }
+
+    fn dispatch(
+        &mut self,
+        sh: &mut VimShared,
+        buf: &mut Buffer,
+        key: KeyEvent,
+        cx: &VimContext,
+    ) -> VimOutcome {
         match self.mode {
             Mode::Insert => self.insert_key(buf, key, cx),
             Mode::Normal | Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
                 self.normal_key(sh, buf, key, cx)
             }
         }
+    }
+
+    /// After a key: once the command being recorded is over (back in normal
+    /// mode with nothing pending), it becomes the last change if it changed
+    /// the buffer, opened an insert or asked for a paste.
+    fn end_recording(&mut self, sh: &mut VimShared, buf: &Buffer, out: &VimOutcome) {
+        let Some(r) = self.rec.as_mut() else {
+            return;
+        };
+        if self.mode == Mode::Insert {
+            r.insert = true;
+            return;
+        }
+        if self.mode != Mode::Normal || !self.idle() {
+            return;
+        }
+        let Some(r) = self.rec.take() else {
+            return;
+        };
+        if r.insert || buf.version() != r.version || matches!(out, VimOutcome::Paste(_)) {
+            sh.last_change = Some(Change {
+                keys: r.keys,
+                count: r.count,
+            });
+        }
+    }
+
+    /// `.`: replays the last change as one undo step, `count` (when given)
+    /// replacing its count from now on. When the replayed command ends
+    /// before its keys do (its motion failed), the rest is dropped, as vim
+    /// does. Returns what the app must do (a delete's text for the
+    /// clipboard first of all).
+    fn repeat(
+        &mut self,
+        sh: &mut VimShared,
+        buf: &mut Buffer,
+        count: Option<usize>,
+        cx: &VimContext,
+    ) -> VimOutcome {
+        // `.` itself is never the last change.
+        self.rec = None;
+        let Some(change) = sh.last_change.as_mut() else {
+            return VimOutcome::Handled;
+        };
+        if count.is_some() {
+            change.count = count;
+        }
+        let change = change.clone();
+        buf.clear_selection();
+        buf.begin_group();
+        self.replaying = true;
+        self.count = change.count;
+        let mut out = VimOutcome::Handled;
+        for (i, &key) in change.keys.iter().enumerate() {
+            let o = self.handle_key(sh, buf, key, cx);
+            // The clipboard must follow the register; other outcomes are
+            // messages, the last one shown.
+            if !matches!(o, VimOutcome::Handled | VimOutcome::NotHandled)
+                && !matches!(out, VimOutcome::Copied(_))
+            {
+                out = o;
+            }
+            if self.mode == Mode::Normal && self.idle() && i + 1 < change.keys.len() {
+                break;
+            }
+        }
+        // The keys of a change always end its insert; never stay in one.
+        if self.mode == Mode::Insert {
+            self.leave_insert(buf);
+        }
+        self.clear_pending();
+        self.replaying = false;
+        buf.end_group();
+        out
     }
 
     fn normal_key(
@@ -429,6 +584,10 @@ impl Vim {
                 let n = self.count.unwrap_or(0) * 10 + (d as usize - '0' as usize);
                 if n <= MAX_COUNT {
                     self.count = Some(n);
+                }
+                // The count is kept apart from the keys `.` replays.
+                if let Some(r) = self.rec.as_mut() {
+                    r.keys.pop();
                 }
                 self.pending.push(key);
                 return VimOutcome::Handled;
@@ -563,15 +722,29 @@ impl Vim {
             }
             KeyCode::Char(c @ ('o' | 'O')) if plain => self.open_line(buf, c == 'o', n),
             KeyCode::Char(c @ ('p' | 'P')) if plain => {
-                return VimOutcome::Paste(PasteRequest {
+                let req = PasteRequest {
                     before: c == 'P',
                     count: n,
                     version: buf.version(),
                     visual: None,
-                });
+                };
+                // `.` puts the register's text, without the clipboard.
+                if self.replaying {
+                    let text = sh.register.text.clone();
+                    return self.apply_paste(sh, buf, &text, &req);
+                }
+                return VimOutcome::Paste(req);
             }
-            KeyCode::Char('u') if plain => self.history(buf, n, Buffer::undo_step),
-            KeyCode::Char('r') if ctrl && !alt => self.history(buf, n, Buffer::redo_step),
+            KeyCode::Char('.') if plain => return self.repeat(sh, buf, count, cx),
+            // Undo and redo are not changes for `.`.
+            KeyCode::Char('u') if plain => {
+                self.rec = None;
+                self.history(buf, n, Buffer::undo_step);
+            }
+            KeyCode::Char('r') if ctrl && !alt => {
+                self.rec = None;
+                self.history(buf, n, Buffer::redo_step);
+            }
             // Not a command (yet): ignored, as vim does without a bell.
             _ => {}
         }
