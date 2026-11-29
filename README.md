@@ -66,7 +66,7 @@ Panel-local keys (also listed in the help, `F12`):
 - **Databases:** `a` add connection, `e` edit, `d` delete, `R` reload; `Enter` expands a node.
 - **Result:** `[` / `]` previous / next result tab (a multi-statement run shows one
   tab per statement that returned rows or failed).
-- **Output:** `f` filter (all connections or the current tab's), `Enter` reopen the entry.
+- **Output:** `f` cycles the filter (all, current tab, the tab's connection), `/` searches the history, `Enter` reopen the entry.
 
 The Output records a large `SELECT` at its first page as `500+ rows` (like DataGrip)
 and updates that entry when the query ends: the final count once all pages have been

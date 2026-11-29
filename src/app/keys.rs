@@ -59,6 +59,8 @@ pub enum Action {
     BackToEditor,
     /// Output: switch the history filter.
     OutputFilter,
+    /// Output: search the loaded history.
+    OutputSearch,
     /// Output: open the selected SQL in a new console.
     OutputReopen,
     /// Output: view the whole SQL of the selected entry.
@@ -107,6 +109,7 @@ impl Action {
         Action::FocusDown,
         Action::BackToEditor,
         Action::OutputFilter,
+        Action::OutputSearch,
         Action::OutputReopen,
         Action::OutputViewSql,
         Action::OutputCopySql,
@@ -143,6 +146,7 @@ impl Action {
             }
             Action::BackToEditor => Msg::KeyBackToEditor,
             Action::OutputFilter => Msg::KeyOutputFilter,
+            Action::OutputSearch => Msg::KeyOutputSearch,
             Action::OutputReopen => Msg::KeyReopenSql,
             Action::OutputViewSql => Msg::KeyViewSql,
             Action::OutputCopySql => Msg::KeyCopySql,
@@ -383,6 +387,11 @@ pub const BINDINGS: &[Binding] = &[
         Scope::Panel(PanelScope::Output),
     ),
     bind(
+        Action::OutputSearch,
+        &[key(KeyCode::Char('/'))],
+        Scope::Panel(PanelScope::Output),
+    ),
+    bind(
         Action::OutputViewSql,
         &[key(KeyCode::Char('v'))],
         Scope::Panel(PanelScope::Output),
@@ -531,6 +540,7 @@ mod tests {
             | Action::FocusDown
             | Action::BackToEditor
             | Action::OutputFilter
+            | Action::OutputSearch
             | Action::OutputReopen
             | Action::OutputViewSql
             | Action::OutputCopySql
@@ -603,6 +613,8 @@ mod tests {
             (KeyCode::Esc, n, files, Some(BackToEditor)),
             (KeyCode::Esc, n, ed, None),
             (KeyCode::Char('f'), n, out, Some(OutputFilter)),
+            (KeyCode::Char('/'), n, out, Some(OutputSearch)),
+            (KeyCode::Char('/'), n, res, None),
             (KeyCode::Char('f'), ctrl, out, None),
             (KeyCode::Char('f'), n, files, None),
             (KeyCode::Char('f'), n, res, None),

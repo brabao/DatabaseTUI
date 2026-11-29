@@ -95,8 +95,15 @@ impl Widget for OutputPanel<'_> {
             t.border
         };
         let mut title = format!(" {}", tr(Msg::OutputTitle));
-        if matches!(s.filter, OutputFilter::Connection(_)) {
-            title.push_str(&format!(" · {}", tr(Msg::OutputFilterConnection)));
+        match s.filter {
+            OutputFilter::All => {}
+            OutputFilter::Tab(_) => title.push_str(&format!(" · {}", tr(Msg::OutputFilterTab))),
+            OutputFilter::Connection(_) => {
+                title.push_str(&format!(" · {}", tr(Msg::OutputFilterConnection)));
+            }
+        }
+        if let Some(q) = s.search.as_ref().filter(|q| !q.text.is_empty()) {
+            title.push_str(&format!(" · /{}", clean(&q.text)));
         }
         title.push(' ');
         let block = Block::default()
@@ -108,6 +115,18 @@ impl Widget for OutputPanel<'_> {
         block.render(area, buf);
         if inner.height == 0 || inner.width == 0 {
             return;
+        }
+        // While editing, the last line is the search input.
+        let mut inner = inner;
+        if s.searching() {
+            let text = s.search.as_ref().map_or("", |q| q.text.as_str());
+            let line = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
+            Line::styled(format!("/{}▏", clean(text)), Style::default().fg(t.accent))
+                .render(line, buf);
+            inner.height -= 1;
+            if inner.height == 0 {
+                return;
+            }
         }
         let rows = s.visible();
         if rows.is_empty() {
@@ -177,6 +196,26 @@ mod tests {
         assert_eq!((st.selected, st.visible().len()), (1, 2));
         st.handle_key(key(KeyCode::Up));
         assert_eq!(st.selected, 0);
+    }
+
+    #[test]
+    fn search_keys_capture_input() {
+        let mut st = OutputPanelState::new(10);
+        st.push_front(entry("c1", "select 1"));
+        st.begin_search();
+        assert!(st.search_key(key(KeyCode::Char('f'))));
+        assert_eq!(st.filter, OutputFilter::All);
+        assert!(st.search_key(key(KeyCode::Enter)));
+        let s = st.search.as_ref().unwrap();
+        assert_eq!((s.text.as_str(), s.editing), ("f", false));
+        // Not editing any more: keys are not consumed.
+        assert!(!st.search_key(key(KeyCode::Char('x'))));
+        st.begin_search();
+        assert!(st.search_key(key(KeyCode::Backspace)));
+        assert!(!st.search_key(key(KeyCode::F(5))));
+        assert!(st.search_key(key(KeyCode::Char('q'))));
+        assert!(st.search_key(key(KeyCode::Esc)));
+        assert!(st.search.is_none());
     }
 
     #[test]

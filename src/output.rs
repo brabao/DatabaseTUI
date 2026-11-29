@@ -7,11 +7,13 @@ use std::collections::VecDeque;
 use std::path::Path;
 
 use anyhow::Result;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use jiff::Timestamp;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, Connection, Row, SqliteConnection};
 
 use crate::db::types::StatementKind;
+use crate::fuzzy::fold;
 use crate::i18n::{tr, trf, Msg};
 
 /// Maximum number of history entries kept on disk and in memory.
@@ -398,8 +400,19 @@ impl HistoryStore {
 pub enum OutputFilter {
     /// Every connection.
     All,
+    /// Only entries run from the editor tab with this stable key.
+    Tab(String),
     /// Only entries of this connection id.
     Connection(String),
+}
+
+/// The inline `/` search over the loaded history.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OutputSearch {
+    /// Text typed so far.
+    pub text: String,
+    /// Whether the input is still being edited (keys go to it first).
+    pub editing: bool,
 }
 
 /// In-memory state of the Output panel.
@@ -409,6 +422,8 @@ pub struct OutputPanelState {
     pub entries: VecDeque<HistoryEntry>,
     /// Active filter.
     pub filter: OutputFilter,
+    /// Active search, if any.
+    pub search: Option<OutputSearch>,
     /// Index of the selected row within [`visible`](Self::visible).
     pub selected: usize,
     cap: usize,
@@ -426,6 +441,7 @@ impl OutputPanelState {
         OutputPanelState {
             entries: VecDeque::new(),
             filter: OutputFilter::All,
+            search: None,
             selected: 0,
             cap,
         }
@@ -437,16 +453,31 @@ impl OutputPanelState {
         self.selected = 0;
     }
 
-    fn matches(&self, e: &HistoryEntry) -> bool {
-        match &self.filter {
+    /// The folded search text, when a non-empty search is active.
+    fn folded_search(&self) -> Option<String> {
+        self.search
+            .as_ref()
+            .filter(|s| !s.text.is_empty())
+            .map(|s| fold(&s.text))
+    }
+
+    fn matches(&self, e: &HistoryEntry, needle: Option<&str>) -> bool {
+        let filter = match &self.filter {
             OutputFilter::All => true,
+            OutputFilter::Tab(key) => e.tab_key.as_deref() == Some(key.as_str()),
             OutputFilter::Connection(id) => &e.connection_id == id,
-        }
+        };
+        filter
+            && needle.is_none_or(|n| {
+                fold(&e.sql).contains(n)
+                    || fold(&e.connection_name).contains(n)
+                    || e.error.as_deref().is_some_and(|m| fold(m).contains(n))
+            })
     }
 
     /// Adds a new newest entry, dropping the oldest beyond the cap.
     pub fn push_front(&mut self, e: HistoryEntry) {
-        let visible = self.matches(&e);
+        let visible = self.matches(&e, self.folded_search().as_deref());
         self.entries.push_front(e);
         self.entries.truncate(self.cap);
         if visible && self.selected > 0 {
@@ -465,18 +496,73 @@ impl OutputPanelState {
         }
     }
 
-    /// Entries passing the filter, newest first.
+    /// Entries passing the filter and the search, newest first.
     pub fn visible(&self) -> Vec<&HistoryEntry> {
-        self.entries.iter().filter(|e| self.matches(e)).collect()
+        let needle = self.folded_search();
+        self.entries
+            .iter()
+            .filter(|e| self.matches(e, needle.as_deref()))
+            .collect()
     }
 
-    /// Switches between all connections and `current_conn`.
-    pub fn toggle_filter(&mut self, current_conn: Option<&str>) {
-        self.filter = match (&self.filter, current_conn) {
-            (OutputFilter::All, Some(c)) => OutputFilter::Connection(c.to_string()),
-            _ => OutputFilter::All,
+    /// Cycles the filter: all, the tab `tab`, its connection `conn`, all.
+    /// A missing tab or connection skips its step.
+    pub fn cycle_filter(&mut self, tab: Option<&str>, conn: Option<&str>) {
+        let to_conn = || conn.map(|c| OutputFilter::Connection(c.to_string()));
+        self.filter = match &self.filter {
+            OutputFilter::All => tab
+                .map(|t| OutputFilter::Tab(t.to_string()))
+                .or_else(to_conn)
+                .unwrap_or(OutputFilter::All),
+            OutputFilter::Tab(_) => to_conn().unwrap_or(OutputFilter::All),
+            OutputFilter::Connection(_) => OutputFilter::All,
         };
         self.selected = 0;
+    }
+
+    /// Starts editing the search (keeping any text already typed).
+    pub fn begin_search(&mut self) {
+        self.search
+            .get_or_insert_with(OutputSearch::default)
+            .editing = true;
+        self.clamp();
+    }
+
+    /// Whether the search input is being edited.
+    pub fn searching(&self) -> bool {
+        self.search.as_ref().is_some_and(|s| s.editing)
+    }
+
+    /// Feeds `k` to the search input while it is being edited. Consumes
+    /// characters, `Backspace`, `Enter` (stop editing, keep the filter) and
+    /// `Esc` (drop the search); other keys are left to the caller.
+    pub fn search_key(&mut self, k: KeyEvent) -> bool {
+        let Some(s) = self.search.as_mut().filter(|s| s.editing) else {
+            return false;
+        };
+        match k.code {
+            KeyCode::Char(c)
+                if !k
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                s.text.push(c);
+            }
+            KeyCode::Backspace => {
+                s.text.pop();
+            }
+            KeyCode::Enter => {
+                s.editing = false;
+                if s.text.is_empty() {
+                    self.search = None;
+                }
+            }
+            KeyCode::Esc => self.search = None,
+            _ => return false,
+        }
+        self.selected = 0;
+        self.clamp();
+        true
     }
 
     pub(crate) fn clamp(&mut self) {
@@ -489,6 +575,7 @@ impl OutputPanelState {
 mod tests {
     use super::*;
     use crate::i18n::{init, tr, trf, Locale, Msg};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::os::unix::fs::PermissionsExt;
 
     fn new_entry(conn: &str, sql: &str) -> NewEntry {
@@ -789,19 +876,62 @@ mod tests {
         assert_eq!(summary_text(&e), tr(Msg::OutputCancelled));
     }
 
+    fn hist_tab(tab: &str, conn: &str, sql: &str) -> HistoryEntry {
+        let mut e = hist(conn, sql);
+        e.tab_key = Some(tab.into());
+        e
+    }
+
+    fn sqls(st: &OutputPanelState) -> Vec<&str> {
+        st.visible().iter().map(|e| e.sql.as_str()).collect()
+    }
+
     #[test]
-    fn filter_by_connection() {
+    fn filter_cycles_tab_connection_all() {
         let mut st = OutputPanelState::new(10);
-        st.push_front(hist("c1", "a"));
-        st.push_front(hist("c2", "b"));
-        st.push_front(hist("c1", "c"));
-        assert_eq!(st.visible().len(), 3);
-        st.toggle_filter(Some("c1"));
+        st.push_front(hist_tab("t1", "c1", "a"));
+        st.push_front(hist_tab("t2", "c1", "b"));
+        st.push_front(hist_tab("t3", "c2", "c"));
+        st.cycle_filter(Some("t1"), Some("c1"));
+        assert_eq!(st.filter, OutputFilter::Tab("t1".into()));
+        assert_eq!(sqls(&st), ["a"]);
+        st.cycle_filter(Some("t1"), Some("c1"));
         assert_eq!(st.filter, OutputFilter::Connection("c1".into()));
-        let v: Vec<&str> = st.visible().iter().map(|e| e.sql.as_str()).collect();
-        assert_eq!(v, ["c", "a"]);
-        st.toggle_filter(Some("c1"));
+        assert_eq!(sqls(&st), ["b", "a"]);
+        st.cycle_filter(Some("t1"), Some("c1"));
         assert_eq!(st.filter, OutputFilter::All);
+        assert_eq!(st.visible().len(), 3);
+        // A tab without a connection skips the connection step.
+        st.cycle_filter(Some("t1"), None);
+        assert_eq!(st.filter, OutputFilter::Tab("t1".into()));
+        st.cycle_filter(Some("t1"), None);
+        assert_eq!(st.filter, OutputFilter::All);
+    }
+
+    #[test]
+    fn search_matches_sql_connection_error_ignoring_accents() {
+        let mut st = OutputPanelState::new(10);
+        st.push_front(hist("c1", "select 'ação'"));
+        let mut failed = hist("c2", "select 2");
+        failed.error = Some("relation \"Usuários\" missing".into());
+        st.push_front(failed);
+        st.begin_search();
+        for c in "ACAO".chars() {
+            assert!(st.search_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)));
+        }
+        assert_eq!(sqls(&st), ["select 'ação'"]);
+        for (text, want) in [("name-c2", "select 2"), ("usuarios", "select 2")] {
+            st.search = Some(OutputSearch {
+                text: text.into(),
+                editing: false,
+            });
+            assert_eq!(sqls(&st), [want], "{text}");
+        }
+        st.search = Some(OutputSearch {
+            text: "zzz".into(),
+            editing: false,
+        });
+        assert!(st.visible().is_empty());
     }
 
     #[test]
