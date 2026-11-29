@@ -862,6 +862,30 @@ fn connection_form_keeps_values_when_store_is_read_only() {
 }
 
 #[test]
+fn startup_problems_are_all_shown() {
+    let t = TestApp::with_connections_toml("this is [not valid toml");
+    let t = t.restart(|p| {
+        std::fs::write(p.data_dir.join("session.toml"), "garbage [[[").unwrap();
+        std::fs::write(p.data_dir.join("file-connections.toml"), "[[[").unwrap();
+    });
+    let mut app = t.app;
+    // What `main` does with an invalid `config.toml`.
+    app.warn(Settings::warning("bad config"));
+    let (msg, level) = app.status_message().expect("startup messages");
+    let prefix = |m: Msg| tr(m).split('{').next().unwrap().to_string();
+    for want in [
+        prefix(Msg::ConnectionsLoadFailed),
+        prefix(Msg::FileConnectionsInvalid),
+        prefix(Msg::SessionInvalid),
+        Settings::warning("bad config"),
+    ] {
+        assert!(msg.contains(&want), "{want:?} missing from {msg:?}");
+    }
+    // The connections error keeps its severity.
+    assert_eq!(level, databasetui::ui::statusbar::MessageLevel::Error);
+}
+
+#[test]
 fn exactly_500_rows_recorded_without_plus() {
     let mut t = TestApp::new();
     t.pick_connection();
