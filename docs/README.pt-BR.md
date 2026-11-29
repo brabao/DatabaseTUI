@@ -205,6 +205,11 @@ também. Depois de uma queda, um rascunho substitui o texto da aba restaurada co
 chave (um passo de undo; a aba continua suja); um rascunho sem aba abre como console. Uma
 mensagem na barra de status avisa quando isso acontece.
 
+Só um dbtui por vez salva a sessão e os rascunhos de uma pasta de dados (ele trava o
+`instance.lock` dela). Outro dbtui aberto sobre a mesma pasta avisa que a sessão e os
+rascunhos dele não serão salvos: abre com um console vazio, nunca mexe nos arquivos do
+primeiro e pede confirmação ao sair com consoles não salvos.
+
 Um arquivo lembra a conexão escolhida para ele (`file-connections.toml`, indexado pelo
 caminho no workspace); renomear ou apagar no painel Arquivos atualiza esse índice.
 
@@ -271,6 +276,7 @@ e qualquer outro valor, inglês.
 | `~/.local/share/databasetui/session.toml` | abas abertas, conexões, cursores e painéis (modo 0600) |
 | `~/.local/share/databasetui/file-connections.toml` | a conexão que cada arquivo do workspace lembra |
 | `~/.local/share/databasetui/drafts/` | rascunhos de abas sujas, apagados ao sair normalmente (pasta 0700, arquivos 0600) |
+| `~/.local/share/databasetui/instance.lock` | travado pelo dbtui dono da sessão e dos rascunhos (modo 0600) |
 
 Defina `DATABASETUI_HOME=<dir>` para usar `<dir>/config` e `<dir>/data`.
 

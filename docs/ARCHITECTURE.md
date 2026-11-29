@@ -51,6 +51,10 @@ planned for M3. To add a shortcut: add an `Action` variant (and to `Action::ALL`
   quit deletes all of them, and a crash leaves them for the next startup, which applies a
   draft to the restored tab with the same key (one undo step, the tab dirty) or opens an
   orphan as a console.
+- Single instance: `App::new` takes an advisory lock (`File::try_lock`) on
+  `<data_dir>/instance.lock` and holds it while the app lives. When another instance
+  holds it, this one starts no persistence task, restores no session, recovers no drafts
+  and shows a warning; its quit confirmation then lists dirty consoles.
 - Every editor tab has a stable `EditorTab.key`, stored in the session, the drafts and
   the history, so the Output can filter by tab across restarts.
 - `file-connections.toml` (`config::file_connections`) maps a workspace-relative path to

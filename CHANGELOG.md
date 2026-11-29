@@ -40,7 +40,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `trim_trailing_whitespace`) for files in the workspace.
   - Files remember their connection (`file-connections.toml`).
   - Session restore (`session.toml`: tabs, connections, cursors, panels) and automatic
-    drafts of unsaved tabs (`drafts/`), recovered after a crash.
+    drafts of unsaved tabs (`drafts/`), recovered after a crash. A second instance over
+    the same data folder (`instance.lock`) warns and saves no session or drafts, so it
+    never overwrites the first one's.
   - Documentation of every M2 feature in the READMEs, plus a test that keeps the README
     shortcut tables in sync with the binding table.
 

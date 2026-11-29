@@ -131,6 +131,10 @@ pub struct App {
     /// Whether the user quit through the normal flow (drafts are then
     /// cleared on shutdown; otherwise they are kept for recovery).
     clean_quit: bool,
+    /// The single-instance lock on `<data_dir>/instance.lock`, held for the
+    /// app's lifetime (`None` when another instance has it, or no lock
+    /// could be taken).
+    _instance_lock: Option<std::fs::File>,
     /// Run the active tab once the connection picker closes with a choice.
     run_after_pick: bool,
     /// Last known terminal area (for key handling that depends on sizes).
@@ -144,7 +148,9 @@ impl App {
     ///
     /// Problems with the history, the session or `connections.toml` are
     /// reported in the status bar instead of failing; only an unusable
-    /// workspace is an error.
+    /// workspace is an error. When another instance holds the data
+    /// folder's `instance.lock`, the session and drafts are neither
+    /// restored nor written in this run (with a warning).
     pub fn new(
         paths: AppPaths,
         settings: Settings,
@@ -186,9 +192,26 @@ impl App {
         let (history, history_task) =
             history::spawn(&rt, paths.data_dir.join("history.sqlite"), events.clone());
 
-        let (persist, persist_task) = persist::spawn(&rt, paths.data_dir.clone(), events.clone());
+        // A second instance over the same data folder would overwrite the
+        // first one's session and adopt (then delete) its drafts: it runs
+        // without persistence instead.
+        let (instance_lock, shared) = match persist::lock_instance(&paths.data_dir) {
+            persist::InstanceLock::Held(f) => (Some(f), false),
+            persist::InstanceLock::Busy => (None, true),
+            persist::InstanceLock::Unavailable => (None, false),
+        };
+        let (persist, persist_task) = if shared {
+            (None, None)
+        } else {
+            let (tx, task) = persist::spawn(&rt, paths.data_dir.clone(), events.clone());
+            (Some(tx), Some(task))
+        };
         let session_path = paths.data_dir.join(persist::SESSION_FILE);
-        let loaded = crate::session::load(&session_path);
+        let loaded = if shared {
+            Ok(None)
+        } else {
+            crate::session::load(&session_path)
+        };
 
         let tabs = Tabs::with_defaults(settings.editor.clone());
         let mut app = App {
@@ -224,19 +247,25 @@ impl App {
             history: Some(history),
             next_entry_key: 0,
             history_task: Some(history_task),
-            persist: Some(persist),
-            persist_task: Some(persist_task),
+            persist,
+            persist_task,
             session_path: session_path.clone(),
             last_session: String::new(),
             next_autosave: Instant::now() + persist::AUTOSAVE_EVERY,
-            session_writable: true,
-            persist_failed: false,
+            session_writable: !shared,
+            // Consoles are not saved: quitting asks about them.
+            persist_failed: shared,
             clean_quit: false,
+            _instance_lock: instance_lock,
             run_after_pick: false,
             area: Rect::new(0, 0, layout::MIN_WIDTH, layout::MIN_HEIGHT),
         };
         app.restore_session(loaded, &session_path);
-        app.recover_drafts(&paths.data_dir.join(persist::DRAFTS_DIR));
+        if shared {
+            app.warn_append(tr(Msg::InstanceLocked).to_string());
+        } else {
+            app.recover_drafts(&paths.data_dir.join(persist::DRAFTS_DIR));
+        }
         Ok(app)
     }
 

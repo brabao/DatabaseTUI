@@ -203,6 +203,11 @@ quit. After a crash, a draft replaces the text of the restored tab with the same
 (one undo step, the tab stays unsaved); a draft with no tab opens as a console. A status
 message tells you when this happens.
 
+Only one dbtui saves the session and drafts of a data folder at a time (it locks
+`instance.lock` there). Another dbtui started over the same folder warns that its session
+and drafts will not be saved: it opens with an empty console, never touches the first
+one's files, and asks before quitting with unsaved consoles.
+
 A file remembers the connection you chose for it (`file-connections.toml`, keyed by its
 path in the workspace); renaming or deleting it in Files updates that index.
 
@@ -270,6 +275,7 @@ starting with `pt` selects Portuguese, anything else English.
 | `~/.local/share/databasetui/session.toml` | open tabs, connections, cursors and panels (mode 0600) |
 | `~/.local/share/databasetui/file-connections.toml` | the connection each workspace file remembers |
 | `~/.local/share/databasetui/drafts/` | unsaved-tab drafts, deleted on a normal quit (directory 0700, files 0600) |
+| `~/.local/share/databasetui/instance.lock` | locked by the dbtui that owns the session and drafts (mode 0600) |
 
 Set `DATABASETUI_HOME=<dir>` to use `<dir>/config` and `<dir>/data` instead.
 
