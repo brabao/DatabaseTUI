@@ -198,6 +198,8 @@ pub enum Msg {
     UnknownConnection,
     /// History could not be opened or written; arg `msg`.
     HistoryUnavailable,
+    /// A copy was too big for OSC 52 and no system clipboard is in use.
+    ClipboardTooLarge,
     /// connections.toml could not be read; arg `msg`.
     ConnectionsLoadFailed,
     /// connections.toml could not be written; arg `msg`.
@@ -436,6 +438,12 @@ fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::UnknownConnection) => "A conexão da aba não existe mais",
         (Locale::En, Msg::HistoryUnavailable) => "History unavailable: {msg}",
         (Locale::PtBr, Msg::HistoryUnavailable) => "Histórico indisponível: {msg}",
+        (Locale::En, Msg::ClipboardTooLarge) => {
+            "Too large for the terminal clipboard (OSC 52); use export"
+        }
+        (Locale::PtBr, Msg::ClipboardTooLarge) => {
+            "Grande demais para o clipboard do terminal (OSC 52); use exportar"
+        }
         (Locale::En, Msg::ConnectionsLoadFailed) => "Could not read connections: {msg}",
         (Locale::PtBr, Msg::ConnectionsLoadFailed) => "Erro ao ler conexões: {msg}",
         (Locale::En, Msg::ConnectionsSaveFailed) => "Could not save connections: {msg}",

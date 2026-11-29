@@ -1,6 +1,6 @@
 //! `dbtui` binary entry point: terminal setup, the main loop and teardown.
 
-use std::io::{self, Stdout};
+use std::io::{self, Stdout, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::Duration;
@@ -67,6 +67,17 @@ fn run(
 ) -> anyhow::Result<()> {
     loop {
         terminal.draw(|f| app.draw(f))?;
+        // OSC 52 copies queued by the app. A failed write only loses the
+        // terminal-side copy (the internal clipboard still has the text), so
+        // it is ignored rather than interrupting the session.
+        let osc = app.take_terminal_output();
+        if !osc.is_empty() {
+            let mut out = io::stdout();
+            for seq in osc {
+                let _ = out.write_all(seq.as_bytes());
+            }
+            let _ = out.flush();
+        }
         let first = match rx.recv_timeout(POLL) {
             Ok(ev) => ev,
             Err(RecvTimeoutError::Timeout) => AppEvent::Tick,

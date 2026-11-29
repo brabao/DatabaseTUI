@@ -953,3 +953,21 @@ fn non_last_paged_statement_never_fetches_more() {
         "{s}"
     );
 }
+
+#[test]
+fn editor_copy_emits_osc52() {
+    let mut t = TestApp::new();
+    let ctrl = KeyModifiers::CONTROL;
+    t.type_str("abc");
+    t.key(KeyCode::Char('a'), ctrl);
+    t.key(KeyCode::Char('c'), ctrl);
+    let out = t.app.take_terminal_output();
+    assert!(out.contains(&databasetui::clipboard::osc52_sequence("abc").unwrap()));
+    assert!(t.app.take_terminal_output().is_empty());
+
+    // Paste replaces the selection. With a system clipboard the text arrives
+    // asynchronously, so pump until the buffer is right.
+    t.key(KeyCode::Char('v'), ctrl);
+    t.pump_for(Duration::from_millis(300));
+    assert_eq!(t.app.tabs().active().buffer.text(), "abc");
+}
