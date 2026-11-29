@@ -10,7 +10,7 @@ use crate::db::types::StatementKind;
 use crate::db::worker::{SessionCommand, SessionHandle, SessionId, PAGE_SIZE};
 use crate::editor::{Buffer, EditorViewState};
 use crate::output::{NewEntry, RunStatus};
-use crate::result::{GridState, ResultSet};
+use crate::result::ResultTabs;
 use crate::sql::{classify, Dialect};
 use crate::workspace::LoadedFile;
 
@@ -197,16 +197,14 @@ pub struct EditorTab {
     pub connection_id: Option<String>,
     /// The tab's worker, spawned on first execution.
     pub session: Option<SessionHandle>,
-    /// Result of the last (or current) statement.
-    pub result: Option<ResultSet>,
-    /// Cursor of the result grid.
-    pub grid: GridState,
-    /// Id of the run whose events update `result`.
+    /// Result tabs of the last (or current) run.
+    pub results: ResultTabs,
+    /// Id of the run whose events update `results`.
     pub running: Option<u64>,
     /// History bookkeeping of the current run.
     pub pending: Option<PendingRun>,
     /// Superseded runs whose final events may still arrive (kept for the
-    /// history only; their rows never reach `result`).
+    /// history only; their rows never reach `results`).
     pub stale: Vec<PendingRun>,
     /// Whether a `FetchMore` was sent and its rows have not arrived yet.
     pub fetching: bool,
@@ -227,8 +225,7 @@ impl EditorTab {
             view: EditorViewState::default(),
             connection_id: None,
             session: None,
-            result: None,
-            grid: GridState::default(),
+            results: ResultTabs::default(),
             running: None,
             pending: None,
             stale: Vec::new(),
@@ -238,14 +235,21 @@ impl EditorTab {
 
     /// Whether the current statement's result has a full page loaded and the
     /// worker is waiting for a `FetchMore` (no statement is executing).
+    /// Only the last statement of a run ever waits (R16): a statement
+    /// followed by others delivers its first page and the worker moves on.
     pub fn page_pending(&self) -> bool {
-        self.running.is_some()
-            && !self.fetching
-            && self.result.as_ref().is_some_and(|rs| {
-                !rs.columns.is_empty()
+        let Some(run) = self.pending.as_ref().filter(|_| self.running.is_some()) else {
+            return false;
+        };
+        !self.fetching
+            && run.current.is_some_and(|i| i + 1 == run.statements.len())
+            && self.results.current().is_some_and(|t| {
+                let rs = &t.rs;
+                Some(t.index) == run.current
+                    && !rs.columns().is_empty()
                     && rs.can_fetch_more()
-                    && !rs.rows.is_empty()
-                    && rs.rows.len() % PAGE_SIZE == 0
+                    && rs.row_count() > 0
+                    && rs.row_count() % PAGE_SIZE == 0
             })
     }
 
@@ -653,6 +657,35 @@ mod tests {
         }
         assert_eq!(tab.stale.len(), MAX_STALE);
         assert!(tab.run_mut(1).is_none());
+    }
+
+    #[test]
+    fn page_pending_false_while_non_last_statement() {
+        use crate::db::types::{Column, Value};
+        use crate::result::ResultSet;
+        let mut t = Tabs::new();
+        t.open_console();
+        let tab = t.active_mut();
+        tab.pending = Some(started_run(1, &["select x from n", "select 1"]));
+        tab.running = Some(1);
+        tab.results.start(0, "select x from n".into());
+        let cur = tab.results.current_mut().unwrap();
+        cur.rs = ResultSet::new(vec![Column {
+            name: "x".into(),
+            type_name: String::new(),
+        }]);
+        cur.rs
+            .push_rows((0..500).map(|i| vec![Value::Int(i)]).collect(), false);
+        // A full first page, but later statements follow: the worker never
+        // waits for `FetchMore` there, so the run is still busy.
+        assert!(!tab.page_pending());
+        assert!(tab.is_busy());
+        // The same page on the last statement is pending.
+        let run = tab.pending.as_mut().unwrap();
+        run.current = Some(1);
+        tab.results.current_mut().unwrap().index = 1;
+        assert!(tab.page_pending());
+        assert!(!tab.is_busy());
     }
 
     #[test]

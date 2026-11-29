@@ -16,9 +16,9 @@ pub const MAX_COL_WIDTH: u16 = 40;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ResultSet {
     /// Result columns.
-    pub columns: Vec<Column>,
-    /// Rows loaded so far.
-    pub rows: Vec<Vec<Value>>,
+    columns: Vec<Column>,
+    /// Rows loaded so far (only ever appended, so the cached widths stay valid).
+    rows: Vec<Vec<Value>>,
     /// Whether the server has no more rows to give.
     pub complete: bool,
     /// Whether fetching stopped before the result ended (the user stopped
@@ -46,6 +46,31 @@ impl ResultSet {
         }
     }
 
+    /// A finished result holding an error; never asks for more rows.
+    pub fn failed(error: String, elapsed: Option<Duration>) -> Self {
+        ResultSet {
+            error: Some(error),
+            elapsed,
+            complete: true,
+            ..Default::default()
+        }
+    }
+
+    /// Result columns.
+    pub fn columns(&self) -> &[Column] {
+        &self.columns
+    }
+
+    /// Rows loaded so far.
+    pub fn rows(&self) -> &[Vec<Value>] {
+        &self.rows
+    }
+
+    /// Number of rows loaded so far.
+    pub fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+
     /// Appends a page of rows and records whether more remain.
     pub fn push_rows(&mut self, rows: Vec<Vec<Value>>, complete: bool) {
         if self.widths.len() != self.columns.len() {
@@ -69,6 +94,134 @@ impl ResultSet {
         } else {
             std::borrow::Cow::Owned(column_widths(self))
         }
+    }
+}
+
+/// The result of one statement of a run, shown as a result tab.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ResultTab {
+    /// Position of the statement in its run.
+    pub index: usize,
+    /// Statement text.
+    pub sql: String,
+    /// Rows loaded so far, plus how the statement went.
+    pub rs: ResultSet,
+    /// Cursor of the tab's grid.
+    pub grid: GridState,
+}
+
+/// The result tabs of an editor tab: one per statement of the last run that
+/// returned rows or failed (see [`ResultTabs::finish_without_rows`]). The
+/// last tab belongs to the statement that started last (the *current* one);
+/// the *active* tab is the one shown.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ResultTabs {
+    tabs: Vec<ResultTab>,
+    active: usize,
+}
+
+impl ResultTabs {
+    /// Removes every tab (a new run starts).
+    pub fn clear(&mut self) {
+        self.tabs.clear();
+        self.active = 0;
+    }
+
+    /// Adds an empty, incomplete tab for statement `index` and activates it.
+    pub fn start(&mut self, index: usize, sql: String) {
+        self.tabs.push(ResultTab {
+            index,
+            sql,
+            ..Default::default()
+        });
+        self.active = self.tabs.len() - 1;
+    }
+
+    /// The current statement's tab (the last one).
+    pub fn current(&self) -> Option<&ResultTab> {
+        self.tabs.last()
+    }
+
+    /// The current statement's tab (the last one), mutably.
+    pub fn current_mut(&mut self) -> Option<&mut ResultTab> {
+        self.tabs.last_mut()
+    }
+
+    /// Statement `index` ended without a result set. Its tab (holding the
+    /// summary) stays only when it is the run's last statement and no other
+    /// tab remains; otherwise it is removed and the last remaining tab
+    /// becomes active.
+    pub fn finish_without_rows(&mut self, index: usize, is_last: bool) {
+        let Some(i) = self.tabs.iter().rposition(|t| t.index == index) else {
+            return;
+        };
+        if is_last && self.tabs.len() == 1 {
+            return;
+        }
+        self.tabs.remove(i);
+        self.active = self.tabs.len().saturating_sub(1);
+    }
+
+    /// Statement `index` failed: its tab (the current one, added when it has
+    /// none yet) shows `error` and becomes active.
+    pub fn fail(&mut self, index: usize, sql: &str, error: String, elapsed: Option<Duration>) {
+        if self.current().is_none_or(|t| t.index != index) {
+            self.start(index, sql.to_string());
+        }
+        if let Some(t) = self.tabs.last_mut() {
+            t.rs = ResultSet::failed(error, elapsed);
+            t.grid = GridState::default();
+        }
+        self.active = self.tabs.len().saturating_sub(1);
+    }
+
+    /// The tab shown.
+    pub fn active(&self) -> Option<&ResultTab> {
+        self.tabs.get(self.active)
+    }
+
+    /// The tab shown, mutably.
+    pub fn active_mut(&mut self) -> Option<&mut ResultTab> {
+        self.tabs.get_mut(self.active)
+    }
+
+    /// Position of the tab shown.
+    pub fn active_index(&self) -> usize {
+        self.active
+    }
+
+    /// Whether the tab shown is the current statement's (the last one).
+    pub fn active_is_current(&self) -> bool {
+        self.active + 1 == self.tabs.len()
+    }
+
+    /// Shows the next tab (wrapping).
+    pub fn next(&mut self) {
+        if !self.tabs.is_empty() {
+            self.active = (self.active + 1) % self.tabs.len();
+        }
+    }
+
+    /// Shows the previous tab (wrapping).
+    pub fn prev(&mut self) {
+        if !self.tabs.is_empty() {
+            self.active = (self.active + self.tabs.len() - 1) % self.tabs.len();
+        }
+    }
+
+    /// Number of tabs.
+    pub fn len(&self) -> usize {
+        self.tabs.len()
+    }
+
+    /// Whether there is no tab.
+    pub fn is_empty(&self) -> bool {
+        self.tabs.is_empty()
+    }
+
+    /// The tabs, in order.
+    pub fn iter(&self) -> impl Iterator<Item = &ResultTab> {
+        self.tabs.iter()
     }
 }
 
@@ -428,6 +581,95 @@ mod tests {
                 GridOutcome::Moved
             );
         }
+    }
+
+    fn tab_with_rows(tabs: &mut ResultTabs, index: usize, sql: &str, n: i64) {
+        tabs.start(index, sql.into());
+        let t = tabs.current_mut().unwrap();
+        t.rs = ResultSet::new(vec![col("x")]);
+        t.rs.push_rows((0..n).map(|i| vec![Value::Int(i)]).collect(), true);
+    }
+
+    #[test]
+    fn tabs_select_then_update_keeps_only_select() {
+        let mut tabs = ResultTabs::default();
+        tab_with_rows(&mut tabs, 0, "select x", 2);
+        tabs.start(1, "update t set x = 1".into());
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs.active_index(), 1);
+        tabs.finish_without_rows(1, true);
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs.active().unwrap().index, 0);
+        assert_eq!(tabs.active().unwrap().rs.row_count(), 2);
+    }
+
+    #[test]
+    fn tabs_two_selects_last_active() {
+        let mut tabs = ResultTabs::default();
+        assert!(tabs.is_empty() && tabs.active().is_none() && tabs.current().is_none());
+        tab_with_rows(&mut tabs, 0, "select a", 1);
+        tab_with_rows(&mut tabs, 1, "select b", 3);
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs.active_index(), 1);
+        assert_eq!(tabs.active().unwrap().sql, "select b");
+        assert_eq!(tabs.current().unwrap().index, 1);
+        let indexes: Vec<usize> = tabs.iter().map(|t| t.index).collect();
+        assert_eq!(indexes, [0, 1]);
+        tabs.clear();
+        assert!(tabs.is_empty());
+        assert_eq!(tabs.active_index(), 0);
+    }
+
+    #[test]
+    fn tabs_only_dml_keeps_last_summary() {
+        let mut tabs = ResultTabs::default();
+        tabs.start(0, "insert into t values (1)".into());
+        tabs.finish_without_rows(0, false);
+        assert!(tabs.is_empty());
+        tabs.start(1, "delete from t".into());
+        tabs.finish_without_rows(1, true);
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs.active().unwrap().index, 1);
+    }
+
+    #[test]
+    fn tabs_failure_keeps_error_tab() {
+        let mut tabs = ResultTabs::default();
+        tab_with_rows(&mut tabs, 0, "select x", 2);
+        tabs.prev();
+        assert_eq!(tabs.active_index(), 0);
+        tabs.start(1, "selec 1".into());
+        tabs.fail(1, "selec 1", "syntax error".into(), None);
+        assert_eq!(tabs.len(), 2);
+        let active = tabs.active().unwrap();
+        assert_eq!(active.index, 1);
+        assert_eq!(active.rs.error.as_deref(), Some("syntax error"));
+        assert!(active.rs.complete && !active.rs.can_fetch_more());
+        // A failure without a tab of its own (e.g. never started) gets one.
+        tabs.fail(2, "select 2", "boom".into(), None);
+        assert_eq!(tabs.len(), 3);
+        assert_eq!(tabs.active().unwrap().index, 2);
+        assert_eq!(tabs.active().unwrap().sql, "select 2");
+    }
+
+    #[test]
+    fn tabs_next_prev_wrap() {
+        let mut tabs = ResultTabs::default();
+        // No tabs: nothing to move, no panic.
+        tabs.next();
+        tabs.prev();
+        for i in 0..3 {
+            tab_with_rows(&mut tabs, i, "select 1", 1);
+        }
+        assert_eq!(tabs.active_index(), 2);
+        tabs.next();
+        assert_eq!(tabs.active_index(), 0);
+        tabs.prev();
+        assert_eq!(tabs.active_index(), 2);
+        tabs.prev();
+        assert_eq!(tabs.active().unwrap().index, 1);
+        tabs.active_mut().unwrap().grid.row = 5;
+        assert_eq!(tabs.iter().nth(1).unwrap().grid.row, 5);
     }
 
     #[test]

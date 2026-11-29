@@ -176,6 +176,10 @@ pub enum Msg {
     KeyReloadConnection,
     /// Key help (Output): open the SQL in a new console.
     KeyReopenSql,
+    /// Key help (Result): show the previous result tab.
+    KeyPrevResult,
+    /// Key help (Result): show the next result tab.
+    KeyNextResult,
     /// Key help (Output): switch the filter.
     KeyOutputFilter,
     /// Key help (Output): move the selection.
@@ -406,6 +410,10 @@ fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::KeyReloadConnection) => "Recarregar metadados",
         (Locale::En, Msg::KeyReopenSql) => "Open SQL in a new console",
         (Locale::PtBr, Msg::KeyReopenSql) => "Abrir SQL em novo console",
+        (Locale::En, Msg::KeyPrevResult) => "Previous result",
+        (Locale::PtBr, Msg::KeyPrevResult) => "Resultado anterior",
+        (Locale::En, Msg::KeyNextResult) => "Next result",
+        (Locale::PtBr, Msg::KeyNextResult) => "Próximo resultado",
         (Locale::En, Msg::KeyOutputFilter) => "Filter: all / tab's connection",
         (Locale::PtBr, Msg::KeyOutputFilter) => "Filtro: todas / conexão da aba",
         (Locale::En, Msg::KeyMoveSelection) => "Move selection",

@@ -91,6 +91,8 @@ impl App {
         }
         tab.running = Some(run_id);
         tab.fetching = false;
+        // The new run's results replace every result tab.
+        tab.results.clear();
         tab.pending = Some(PendingRun::new(
             run_id,
             tab.key.clone(),
@@ -121,14 +123,13 @@ impl App {
             return;
         };
         s.send(SessionCommand::Cancel);
-        let rows_shown = tab
-            .result
-            .as_ref()
-            .is_some_and(|rs| !rs.columns.is_empty() && !rs.rows.is_empty() && rs.can_fetch_more());
-        if rows_shown {
-            if let Some(rs) = tab.result.as_mut() {
-                rs.stopped = true;
-            }
+        let shown = tab
+            .results
+            .current_mut()
+            .map(|t| &mut t.rs)
+            .filter(|rs| !rs.columns().is_empty() && rs.row_count() > 0 && rs.can_fetch_more());
+        if let Some(rs) = shown {
+            rs.stopped = true;
             for e in tab.supersede() {
                 self.record(e);
             }
@@ -136,10 +137,11 @@ impl App {
         }
     }
 
-    /// Asks the active tab's worker for the next page, once per full page.
+    /// Asks the active tab's worker for the next page, once per full page,
+    /// when the result tab shown is the current statement's.
     fn fetch_more(&mut self) {
         let tab = self.tabs.active_mut();
-        if !tab.page_pending() {
+        if !tab.results.active_is_current() || !tab.page_pending() {
             return;
         }
         if let Some(s) = &tab.session {
@@ -189,15 +191,27 @@ impl App {
         }
     }
 
+    /// Result: moves the cursor of the result tab shown.
     pub(super) fn grid_key(&mut self, k: KeyEvent) {
-        let h = page_height(compute(self.area, &self.vis).bottom.unwrap_or_default());
+        let area = compute(self.area, &self.vis).bottom.unwrap_or_default();
         let tab = self.tabs.active_mut();
-        let Some(rs) = tab.result.as_ref() else {
+        let h = page_height(area, &tab.results);
+        let Some(t) = tab.results.active_mut() else {
             return;
         };
-        if tab.grid.handle_key(rs, k, h) == GridOutcome::NeedMore {
+        if t.grid.handle_key(&t.rs, k, h) == GridOutcome::NeedMore {
             self.fetch_more();
         }
+    }
+
+    /// Result: shows the previous result tab.
+    pub(super) fn prev_result_tab(&mut self) {
+        self.tabs.active_mut().results.prev();
+    }
+
+    /// Result: shows the next result tab.
+    pub(super) fn next_result_tab(&mut self) {
+        self.tabs.active_mut().results.next();
     }
 
     pub(super) fn output_key(&mut self, k: KeyEvent) {
@@ -320,6 +334,12 @@ fn on_tab_event(
 /// never started). The next execution reconnects.
 fn connect_failed(tab: &mut EditorTab, e: &DbError) -> (Vec<NewEntry>, Status) {
     let msg = e.localized();
+    let sql = tab
+        .pending
+        .as_ref()
+        .and_then(|run| run.statements.first())
+        .map(|st| st.sql.clone())
+        .unwrap_or_default();
     let runs = tab.pending.take().into_iter().chain(tab.stale.drain(..));
     let entries = runs
         .filter_map(|mut run| {
@@ -337,7 +357,8 @@ fn connect_failed(tab: &mut EditorTab, e: &DbError) -> (Vec<NewEntry>, Status) {
     tab.session = None;
     tab.running = None;
     tab.fetching = false;
-    tab.result = Some(failed_result(msg.clone(), None));
+    tab.results.clear();
+    tab.results.fail(0, &sql, msg.clone(), None);
     (entries, Some((msg, MessageLevel::Error)))
 }
 
@@ -358,7 +379,7 @@ fn statement_event(
         SessionEvent::Connected { .. }
         | SessionEvent::Metadata { .. }
         | SessionEvent::ConnectFailed(_) => (None, None),
-        SessionEvent::Started { run_id, index, .. } => {
+        SessionEvent::Started { run_id, index, sql } => {
             if let Some(run) = tab.run_mut(run_id) {
                 run.current = Some(index);
                 run.rows_seen = 0;
@@ -369,18 +390,17 @@ fn statement_event(
                 }
             }
             if current(tab, run_id) {
-                let mut rs = ResultSet::new(Vec::new());
-                rs.complete = false;
-                tab.result = Some(rs);
-                tab.grid = Default::default();
+                tab.results.start(index, sql);
                 tab.fetching = false;
             }
             (None, None)
         }
         SessionEvent::Columns { run_id, columns } => {
             if current(tab, run_id) {
-                tab.result = Some(ResultSet::new(columns));
-                tab.grid = Default::default();
+                if let Some(t) = tab.results.current_mut() {
+                    t.rs = ResultSet::new(columns);
+                    t.grid = Default::default();
+                }
             }
             (None, None)
         }
@@ -421,16 +441,12 @@ fn statement_event(
                 })
             });
             if current(tab, run_id) {
-                if let Some(rs) = tab.result.as_mut() {
-                    rs.push_rows(rows, complete);
-                }
-                // A page is over when it is full or the result ended.
-                if tab
-                    .result
-                    .as_ref()
-                    .is_some_and(|rs| rs.complete || rs.rows.len() % PAGE_SIZE == 0)
-                {
-                    tab.fetching = false;
+                if let Some(t) = tab.results.current_mut() {
+                    t.rs.push_rows(rows, complete);
+                    // A page is over when it is full or the result ended.
+                    if t.rs.complete || t.rs.row_count() % PAGE_SIZE == 0 {
+                        tab.fetching = false;
+                    }
                 }
             }
             (first_page, None)
@@ -474,17 +490,26 @@ fn statement_event(
                         .map(|entry| HistoryCommand::Append { key: None, entry }),
                 });
             if current(tab, run_id) {
-                if let Some(rs) = tab.result.as_mut() {
+                let is_last = tab
+                    .pending
+                    .as_ref()
+                    .is_none_or(|run| index + 1 >= run.statements.len());
+                let mut without_rows = false;
+                if let Some(rs) = tab.results.current_mut().map(|t| &mut t.rs) {
                     rs.summary = Some(summary);
                     rs.elapsed = Some(elapsed);
                     // Nothing more will come for this statement. A query
                     // whose rows did not all arrive (cut short because later
                     // statements followed) stays partial.
-                    if rs.columns.is_empty() || rs.complete {
+                    without_rows = rs.columns().is_empty();
+                    if without_rows || rs.complete {
                         rs.complete = true;
                     } else {
                         rs.stopped = true;
                     }
+                }
+                if without_rows {
+                    tab.results.finish_without_rows(index, is_last);
                 }
             }
             finish_statement(tab, run_id, index, false);
@@ -531,7 +556,13 @@ fn statement_event(
             });
             let mut status = None;
             if current(tab, run_id) {
-                tab.result = Some(failed_result(msg.clone(), Some(elapsed)));
+                let sql = tab
+                    .pending
+                    .as_ref()
+                    .and_then(|run| run.statements.get(index))
+                    .map(|st| st.sql.clone())
+                    .unwrap_or_default();
+                tab.results.fail(index, &sql, msg.clone(), Some(elapsed));
                 status = Some(if cancelled {
                     (msg, MessageLevel::Warning)
                 } else {
@@ -542,15 +573,6 @@ fn statement_event(
             (e, status)
         }
     }
-}
-
-/// A finished result holding an error; never asks for more rows.
-fn failed_result(msg: String, elapsed: Option<Duration>) -> ResultSet {
-    let mut rs = ResultSet::new(Vec::new());
-    rs.error = Some(msg);
-    rs.elapsed = elapsed;
-    rs.complete = true;
-    rs
 }
 
 /// Forgets a run once its last statement (or a failing one) has reported.
@@ -625,7 +647,7 @@ mod tests {
         // A new run replaces it on screen.
         tab.pending = Some(run(2, "select 1"));
         tab.running = Some(2);
-        let before = tab.result.clone();
+        let before = tab.results.clone();
 
         let ev = SessionEvent::Rows {
             run_id: 1,
@@ -647,7 +669,7 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        assert_eq!(tab.result, before);
+        assert_eq!(tab.results, before);
         assert_eq!(tab.running, Some(2));
     }
 

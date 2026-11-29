@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Execution history in the Output panel, persisted in `history.sqlite` (5,000 entries).
 - Help dialog and status bar generated from the global shortcut table.
 - `scripts/demo-db.sh` and `examples/demo_db.rs` to create a demo SQLite database.
+- One Result tab per statement of a multi-statement run that returns rows or fails,
+  switched with `[` / `]`.
 
 ### Changed
 
@@ -31,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A multi-statement run no longer stalls behind a paged `SELECT` that is not its last
   statement: that query stops at its first page and the following statements run.
+  Scrolling to its end never asks for more rows, and the editor tab keeps showing the
+  run as busy (`▶`) until the following statements have run.
 - A connection failure is recorded in the Output instead of being lost.
 - The Result title reads `500+ rows` like the Output, keeps the `+` after `F9` stops a
   paged result, and no longer shows `0 ms` while the time is unknown.

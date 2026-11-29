@@ -61,6 +61,10 @@ pub enum Action {
     OutputFilter,
     /// Output: open the selected SQL in a new console.
     OutputReopen,
+    /// Result: show the previous result tab.
+    PrevResultTab,
+    /// Result: show the next result tab.
+    NextResultTab,
     /// Open the command palette.
     CommandPalette,
 }
@@ -92,6 +96,8 @@ impl Action {
         Action::BackToEditor,
         Action::OutputFilter,
         Action::OutputReopen,
+        Action::PrevResultTab,
+        Action::NextResultTab,
         Action::CommandPalette,
     ];
 
@@ -120,6 +126,8 @@ impl Action {
             Action::BackToEditor => Msg::KeyBackToEditor,
             Action::OutputFilter => Msg::KeyOutputFilter,
             Action::OutputReopen => Msg::KeyReopenSql,
+            Action::PrevResultTab => Msg::KeyPrevResult,
+            Action::NextResultTab => Msg::KeyNextResult,
             Action::CommandPalette => Msg::KeyCommandPalette,
         }
     }
@@ -316,6 +324,16 @@ pub const BINDINGS: &[Binding] = &[
         Scope::OutsideEditor,
     ),
     bind(
+        Action::PrevResultTab,
+        &[key(KeyCode::Char('['))],
+        Scope::Panel(PanelScope::Result),
+    ),
+    bind(
+        Action::NextResultTab,
+        &[key(KeyCode::Char(']'))],
+        Scope::Panel(PanelScope::Result),
+    ),
+    bind(
         Action::OutputReopen,
         &[key(KeyCode::Enter)],
         Scope::Panel(PanelScope::Output),
@@ -460,6 +478,8 @@ mod tests {
             | Action::BackToEditor
             | Action::OutputFilter
             | Action::OutputReopen
+            | Action::PrevResultTab
+            | Action::NextResultTab
             | Action::CommandPalette => assert!(Action::ALL.contains(&a), "{a:?}"),
         }
     }
@@ -529,6 +549,10 @@ mod tests {
             (KeyCode::Enter, n, out, Some(OutputReopen)),
             (KeyCode::Enter, n, res, None),
             (KeyCode::Enter, n, ed, None),
+            (KeyCode::Char('['), n, res, Some(PrevResultTab)),
+            (KeyCode::Char(']'), n, res, Some(NextResultTab)),
+            (KeyCode::Char('['), n, out, None),
+            (KeyCode::Char(']'), n, ed, None),
             // CONTROL and ALT must match exactly; SHIFT is ignored.
             (KeyCode::F(5), ctrl, ed, None),
             (KeyCode::F(5), shift, ed, Some(Run)),

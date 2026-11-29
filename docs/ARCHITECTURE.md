@@ -14,7 +14,7 @@ section numbers below refer to it.
 | `sql` | Tolerant lexer (highlighting), statement splitting, "statement under the cursor", classification |
 | `db` | `Driver`/`Session` traits, neutral types, the per-tab session worker (`db::worker`), one file per driver |
 | `metadata` | Client-side metadata cache per connection (schemas, tables, columns, keys) |
-| `result` | Paged result set and grid cursor state |
+| `result` | Paged result set, the result tabs of a run and grid cursor state |
 | `output` | Execution history: the `history.sqlite` store and the Output panel state |
 | `workspace` | Sandboxed SQL folder: listing and file I/O |
 | `config` | Saved connections (and, later, preferences) |
