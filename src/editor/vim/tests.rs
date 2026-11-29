@@ -395,6 +395,7 @@ fn edge_cases_never_panic() {
         }
     }
     operators_at_edges();
+    text_objects_at_edges();
 }
 
 #[test]
@@ -854,4 +855,130 @@ fn paste_count_too_large() {
     };
     let (text, _, _) = run_with(&mut sh, "|x", "10000p");
     assert_eq!(text.chars().count(), 10_000_001 + 1);
+}
+
+#[test]
+fn text_objects() {
+    for (start, notation, want) in [
+        // words
+        ("foo b|ar baz", "diw", "foo | baz"),
+        ("foo b|ar baz", "daw", "foo |baz"),
+        ("foo b|ar baz", "ciwX<Esc>", "foo |X baz"),
+        ("foo |bar", "daw", "fo|o"),
+        ("x |a.b y", "diW", "x | y"),
+        ("a\n|\nb", "daw", "|a"),
+        ("a\n|\n\nb", "daw", "a\n|b"),
+        ("a\n|\nb", "diw", "a\n|\nb"),
+        ("a\n|\nb", "ciwX<Esc>", "a\n|X\nb"),
+        ("foo  |\n  bar baz", "daw", "foo| baz"),
+        ("foo |  ", "daw", "foo |  "),
+        ("a\tb|\tc", "diw", "a\tb|c"),
+        // quotes
+        ("a 'b|c' d", "di'", "a '|' d"),
+        ("a 'b|c' d", "da'", "a |d"),
+        ("x = 'it''|s'", "di'", "x = '|'"),
+        ("|x = 'abc'", "ci'Z<Esc>", "x = '|Z'"),
+        ("say \"h|i\"", "di\"", "say \"|\""),
+        ("select `a|b` x", "di`", "select `|` x"),
+        // Between two pairs vim takes the text between them.
+        ("a 'b' |c 'd'", "di'", "a 'b'|'d'"),
+        ("a 'b' |c", "di'x", "a 'b'| "),
+        ("a 'b|' c 'd'", "di'", "a '|' c 'd'"),
+        ("a '|' b", "ci'X<Esc>", "a '|X' b"),
+        ("x 'a|b'", "da'", "|x"),
+        ("a 'b|c", "di'", "a 'b|c"),
+        // brackets
+        ("f(a, |b)", "di(", "f(|)"),
+        ("f(a, |b)", "da(", "|f"),
+        ("f(a, |b)", "dib", "f(|)"),
+        ("f(a, |b)", "di)", "f(|)"),
+        ("f(a, g(|b))", "di(", "f(a, g(|))"),
+        ("f(a, g|(b))", "di(", "f(a, g(|))"),
+        ("f(a, g(b)|)", "di(", "f(|)"),
+        ("in (\n  1,\n  |2\n)", "di(", "in (\n|)"),
+        ("a[1|2]", "di[", "a[|]"),
+        ("{|x}", "da{", "|"),
+        ("{|x}", "diB", "{|}"),
+        ("(a,\n  |b\n)", "di(", "|(\n)"),
+        ("(\n|)", "ci(X<Esc>", "(\n|X)"),
+        ("f(\n a, |b)", "di(", "f(\n|)"),
+        ("(|)", "ci(X<Esc>", "(|X)"),
+        // paragraphs
+        ("a\n|b\nc\n\nd", "dip", "|\nd"),
+        ("a\n|b\nc\n\nd", "dap", "|d"),
+        ("a\n\n|b\nc", "dap", "|a"),
+        ("a\n|\nb\nc", "dap", "|a"),
+        // not found
+        ("|abc", "di(x", "|bc"),
+        ("|abc", "da\"x", "|bc"),
+    ] {
+        case(start, notation, want);
+    }
+    let mut sh = VimShared::default();
+    run_with(&mut sh, "a\n|b\nc\n\nd", "yip");
+    assert_eq!(
+        (sh.register.text.as_str(), sh.register.kind),
+        ("a\nb\nc\n", RegisterKind::Line)
+    );
+    // `aw` on an empty line takes the line below too, as a linewise delete.
+    let mut sh = VimShared::default();
+    run_with(&mut sh, "a\n|\nb", "daw");
+    assert_eq!(
+        (sh.register.text.as_str(), sh.register.kind),
+        ("\nb\n", RegisterKind::Line)
+    );
+    // The lines between brackets are taken as lines.
+    let mut sh = VimShared::default();
+    run_with(&mut sh, "(\n  a\n  |)x", "di(");
+    assert_eq!(
+        (sh.register.text.as_str(), sh.register.kind),
+        ("  a\n", RegisterKind::Line)
+    );
+}
+
+/// The text-object half of [`edge_cases_never_panic`].
+fn text_objects_at_edges() {
+    let seqs = [
+        "diw", "daw", "diW", "daW", "di'", "da\"", "di(", "da(", "dip", "dap", "ci(<Esc>",
+        "ci'<Esc>", "ciw<Esc>", "yip", "yap", "da{", "di[", "dib", "diB",
+    ];
+    for text in [
+        "",
+        "\n",
+        "a",
+        "ação\n東京",
+        "\t\tx\n\n",
+        "a \n  b",
+        "'",
+        "''",
+        "()",
+        "(\n)",
+        "( \n )",
+        "'a''",
+        "\n\n",
+    ] {
+        let probe = Buffer::from_text(text);
+        for line in 0..probe.line_count() {
+            for col in 0..probe.line_len(line).max(1) {
+                for seq in seqs {
+                    let mut buf = Buffer::from_text(text);
+                    buf.set_cursor(Pos { line, col });
+                    let mut vim = Vim::default();
+                    let mut sh = VimShared::default();
+                    feed(&mut vim, &mut sh, &mut buf, seq);
+                    let c = buf.cursor();
+                    let what = format!("{text:?} {line},{col} {seq}");
+                    assert_eq!(vim.mode(), Mode::Normal, "{what}");
+                    assert!(!buf.in_group(), "{what}");
+                    assert!(c.line < buf.line_count(), "{what}");
+                    assert!(
+                        c.col <= buf.line_len(c.line).saturating_sub(1),
+                        "{what}: {c:?}"
+                    );
+                    feed(&mut vim, &mut sh, &mut buf, "u");
+                    assert_eq!(buf.text(), text, "{what}");
+                }
+            }
+        }
+    }
 }

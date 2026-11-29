@@ -401,6 +401,11 @@ impl Vim {
             let obj = match key.code {
                 KeyCode::Char('w') if plain => Some(TextObject::Word { big: false }),
                 KeyCode::Char('W') if plain => Some(TextObject::Word { big: true }),
+                KeyCode::Char(q @ ('"' | '\'' | '`')) if plain => Some(TextObject::Quote(q)),
+                KeyCode::Char('(' | ')' | 'b') if plain => Some(TextObject::Bracket('(')),
+                KeyCode::Char('[' | ']') if plain => Some(TextObject::Bracket('[')),
+                KeyCode::Char('{' | '}' | 'B') if plain => Some(TextObject::Bracket('{')),
+                KeyCode::Char('p') if plain => Some(TextObject::Paragraph),
                 _ => None,
             };
             let op = self.op.map(|p| p.op);
