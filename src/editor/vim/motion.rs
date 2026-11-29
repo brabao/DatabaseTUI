@@ -382,12 +382,18 @@ fn cls(buf: &Buffer, p: Pos, big: bool) -> u8 {
     } else {
         None
     };
-    match c {
-        None => 0,
-        Some(c) if is_blank(c) => 0,
-        Some(_) if big => 1,
-        Some(c) if c.is_alphanumeric() || c == '_' => 2,
-        Some(_) => 1,
+    c.map_or(0, |c| char_class(c, big))
+}
+
+/// The class of `c`: 0 blank, 1 punctuation, 2 word char; with `big` every
+/// non-blank is 1.
+pub(super) fn char_class(c: char, big: bool) -> u8 {
+    if is_blank(c) {
+        0
+    } else if big || !(c.is_alphanumeric() || c == '_') {
+        1
+    } else {
+        2
     }
 }
 

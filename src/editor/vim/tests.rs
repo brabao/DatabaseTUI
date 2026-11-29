@@ -880,8 +880,8 @@ fn text_objects() {
         ("|x = 'abc'", "ci'Z<Esc>", "x = '|Z'"),
         ("say \"h|i\"", "di\"", "say \"|\""),
         ("select `a|b` x", "di`", "select `|` x"),
-        // Between two pairs vim takes the text between them.
-        ("a 'b' |c 'd'", "di'", "a 'b'|'d'"),
+        // Outside any string: the first complete string ahead.
+        ("a 'b' |c 'd'", "di'", "a 'b' c '|'"),
         ("a 'b' |c", "di'x", "a 'b'| "),
         ("a 'b|' c 'd'", "di'", "a '|' c 'd'"),
         ("a '|' b", "ci'X<Esc>", "a '|X' b"),

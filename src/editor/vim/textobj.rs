@@ -1,7 +1,7 @@
 //! Text objects (`iw`, `i'`, `a(`, `ip`, …): the range an operator acts on
 //! around the cursor, whatever its position inside it.
 
-use super::motion::{is_blank, MotionKind};
+use super::motion::{char_class, is_blank, MotionKind};
 use crate::editor::buffer::{Buffer, Pos};
 
 /// A text object, typed after `i` (inner) or `a` (around).
@@ -62,12 +62,7 @@ fn word(buf: &Buffer, cur: Pos, big: bool, around: bool) -> Option<(Pos, Pos, Mo
             Some((at(line, 0), at(line, 0), MotionKind::Inclusive))
         };
     }
-    let class = |i: usize| match chars[i] {
-        c if is_blank(c) => 0u8,
-        _ if big => 1,
-        c if c.is_alphanumeric() || c == '_' => 2,
-        _ => 1,
-    };
+    let class = |i: usize| char_class(chars[i], big);
     let run_start = |mut i: usize| {
         let k = class(i);
         while i > 0 && class(i - 1) == k {
@@ -83,8 +78,7 @@ fn word(buf: &Buffer, cur: Pos, big: bool, around: bool) -> Option<(Pos, Pos, Mo
         i
     };
     let col = cur.col.min(len - 1);
-    let (s, mut e) = (run_start(col), run_end(col));
-    let mut s = s;
+    let (mut s, mut e) = (run_start(col), run_end(col));
     if around {
         if class(col) == 0 && e + 1 == len {
             // Blanks up to the end of the line: the next word is below.
@@ -115,13 +109,7 @@ fn word_on_later_lines(buf: &Buffer, line: usize, big: bool) -> Option<Pos> {
         let Some(first) = chars.iter().position(|&c| !is_blank(c)) else {
             continue;
         };
-        let class = |c: char| {
-            if big || !(c.is_alphanumeric() || c == '_') {
-                1
-            } else {
-                2
-            }
-        };
+        let class = |c: char| char_class(c, big);
         let k = class(chars[first]);
         let mut e = first;
         while e + 1 < chars.len() && !is_blank(chars[e + 1]) && class(chars[e + 1]) == k {
@@ -133,24 +121,16 @@ fn word_on_later_lines(buf: &Buffer, line: usize, big: bool) -> Option<Pos> {
 }
 
 /// `i'`/`a'` (and the other quotes): the first pair on the line that ends at
-/// or after the cursor, pairing the quotes from the start of the line. Between
-/// two pairs, the text between them is the pair, as in vim. Inside
-/// a pair, a doubled quote is an escape. `a` adds the blanks after the
+/// or after the cursor, pairing the quotes from the start of the line, so with
+/// the cursor outside any string it is the first complete string ahead (not
+/// vim's text between two strings). Inside a pair, a doubled quote is an escape. `a` adds the blanks after the
 /// closing quote, or before the opening one when there are none after.
 fn quote(buf: &Buffer, cur: Pos, q: char, around: bool) -> Option<(Pos, Pos, MotionKind)> {
     let line = cur.line;
     let chars: Vec<char> = buf.line(line).chars().collect();
     let mut i = 0;
-    let mut prev_close = None;
     let (open, close) = loop {
         let open = i + chars[i..].iter().position(|&c| c == q)?;
-        if open > cur.col {
-            // The cursor is before this quote, and past the previous pair:
-            // as in vim, the text between the two is the object.
-            if let Some(p) = prev_close {
-                break (p, open);
-            }
-        }
         let mut j = open + 1;
         let close = loop {
             match chars.get(j) {
@@ -168,7 +148,6 @@ fn quote(buf: &Buffer, cur: Pos, q: char, around: bool) -> Option<(Pos, Pos, Mot
         if close >= cur.col {
             break (open, close);
         }
-        prev_close = Some(close);
         i = close + 1;
     };
     let at = |col| Pos { line, col };
@@ -303,7 +282,7 @@ fn bracket(buf: &Buffer, cur: Pos, open: char, around: bool) -> Option<(Pos, Pos
             }
         }
     }
-    if buf.char_index(end) < buf.char_index(start) || start.col > buf.line_len(start.line) {
+    if buf.char_index(end) < buf.char_index(start) {
         return Some((start, start, MotionKind::Exclusive));
     }
     Some((start, end, MotionKind::Inclusive))
