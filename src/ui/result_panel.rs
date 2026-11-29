@@ -215,6 +215,7 @@ fn draw_result(rs: &ResultSet, st: &mut GridState, inner: Rect, buf: &mut Buffer
         st.top = st.row + 1 - data_h;
     }
     let st = &*st;
+    let sel = st.selection();
 
     let right = inner.x + inner.width;
     let draw_row = |buf: &mut Buffer, y: u16, cell: &dyn Fn(usize) -> (String, Style)| {
@@ -246,9 +247,12 @@ fn draw_result(rs: &ResultSet, st: &mut GridState, inner: Rect, buf: &mut Buffer
             }
             if selected_row {
                 style = style.bg(t.cursor_line_bg);
-                if c == st.col {
-                    style = style.bg(t.selection_bg);
-                }
+            }
+            if sel.rows.contains(&i) && sel.cols.contains(&c) {
+                style = style.bg(t.selection_bg);
+            }
+            if selected_row && c == st.col {
+                style = style.bg(t.selection_bg).add_modifier(Modifier::REVERSED);
             }
             (
                 v.map(|v| cell_text_prefix(v, CELL_READ_LIMIT))
@@ -344,6 +348,36 @@ mod tests {
         rs.elapsed = Some(std::time::Duration::from_millis(12));
         let term = draw(Some(&rs), &mut GridState::default(), 60, 8);
         insta::assert_snapshot!(term.backend());
+    }
+
+    #[test]
+    fn range_is_highlighted() {
+        init(Locale::PtBr);
+        let mut rs = ResultSet::new(vec![col("a"), col("b"), col("c")]);
+        rs.push_rows(
+            (0..3)
+                .map(|r| (0..3).map(|c| Value::Int(r * 3 + c)).collect())
+                .collect(),
+            true,
+        );
+        let mut st = GridState {
+            row: 1,
+            col: 1,
+            anchor: Some((0, 0)),
+            ..Default::default()
+        };
+        let term = draw(Some(&rs), &mut st, 40, 8);
+        let theme = Theme::default();
+        let buf = term.backend().buffer();
+        // Header on row 1 of the inner area; data rows start at y = 2.
+        // Columns are 4 wide with a 3-wide separator: x = 1, 8, 15.
+        for (x, y) in [(1, 2), (8, 2), (1, 3), (8, 3)] {
+            assert_eq!(buf[(x, y)].bg, theme.selection_bg, "({x},{y})");
+        }
+        assert!(buf[(8, 3)].modifier.contains(Modifier::REVERSED));
+        assert!(!buf[(1, 2)].modifier.contains(Modifier::REVERSED));
+        assert_ne!(buf[(15, 2)].bg, theme.selection_bg);
+        assert_ne!(buf[(1, 4)].bg, theme.selection_bg);
     }
 
     #[test]

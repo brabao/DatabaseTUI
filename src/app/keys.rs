@@ -65,6 +65,10 @@ pub enum Action {
     PrevResultTab,
     /// Result: show the next result tab.
     NextResultTab,
+    /// Result: copy the selected cell or range.
+    CopySelection,
+    /// Result: copy the selection after choosing the format.
+    CopyAs,
     /// Open the command palette.
     CommandPalette,
 }
@@ -98,6 +102,8 @@ impl Action {
         Action::OutputReopen,
         Action::PrevResultTab,
         Action::NextResultTab,
+        Action::CopySelection,
+        Action::CopyAs,
         Action::CommandPalette,
     ];
 
@@ -128,6 +134,8 @@ impl Action {
             Action::OutputReopen => Msg::KeyReopenSql,
             Action::PrevResultTab => Msg::KeyPrevResult,
             Action::NextResultTab => Msg::KeyNextResult,
+            Action::CopySelection => Msg::KeyCopy,
+            Action::CopyAs => Msg::KeyCopyAs,
             Action::CommandPalette => Msg::KeyCommandPalette,
         }
     }
@@ -334,6 +342,16 @@ pub const BINDINGS: &[Binding] = &[
         Scope::Panel(PanelScope::Result),
     ),
     bind(
+        Action::CopySelection,
+        &[key(KeyCode::Char('y')), ctrl(KeyCode::Char('C'))],
+        Scope::Panel(PanelScope::Result),
+    ),
+    bind(
+        Action::CopyAs,
+        &[key(KeyCode::Char('Y'))],
+        Scope::Panel(PanelScope::Result),
+    ),
+    bind(
         Action::OutputReopen,
         &[key(KeyCode::Enter)],
         Scope::Panel(PanelScope::Output),
@@ -480,6 +498,8 @@ mod tests {
             | Action::OutputReopen
             | Action::PrevResultTab
             | Action::NextResultTab
+            | Action::CopySelection
+            | Action::CopyAs
             | Action::CommandPalette => assert!(Action::ALL.contains(&a), "{a:?}"),
         }
     }
@@ -551,6 +571,11 @@ mod tests {
             (KeyCode::Enter, n, ed, None),
             (KeyCode::Char('['), n, res, Some(PrevResultTab)),
             (KeyCode::Char(']'), n, res, Some(NextResultTab)),
+            (KeyCode::Char('y'), n, res, Some(CopySelection)),
+            (KeyCode::Char('c'), ctrl, res, Some(CopySelection)),
+            (KeyCode::Char('Y'), shift, res, Some(CopyAs)),
+            (KeyCode::Char('y'), n, ed, None),
+            (KeyCode::Char('c'), ctrl, ed, None),
             (KeyCode::Char('['), n, out, None),
             (KeyCode::Char(']'), n, ed, None),
             // CONTROL and ALT must match exactly; SHIFT is ignored.

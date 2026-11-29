@@ -1009,3 +1009,74 @@ fn clipboard_text_goes_to_requesting_tab_and_ignores_closed_tabs() {
     });
     assert_eq!(t.app.tabs().active().buffer.text(), "");
 }
+
+/// Runs `sql` on the fixture connection and focuses the result grid.
+fn run_and_focus_grid(t: &mut TestApp, sql: &str) {
+    t.pick_connection();
+    t.type_str(sql);
+    t.plain(KeyCode::F(5));
+    t.pump_until("result loaded", TIMEOUT, |a| TestApp::result_rows(a) > 0);
+    t.key(KeyCode::Down, KeyModifiers::ALT);
+    assert_eq!(t.app.focus(), Focus::Bottom);
+}
+
+#[test]
+fn copy_cell_and_range() {
+    use databasetui::clipboard::osc52_sequence;
+    let mut t = TestApp::new();
+    run_and_focus_grid(&mut t, "select name from customers order by id;");
+    t.plain(KeyCode::Char('y'));
+    let out = t.app.take_terminal_output();
+    assert!(out.contains(&osc52_sequence("Ana").unwrap()), "{out:?}");
+    let (msg, _) = t.app.status_message().unwrap();
+    assert_eq!(msg, tr(Msg::CopiedCell));
+
+    t.key(KeyCode::Down, KeyModifiers::SHIFT);
+    t.key(KeyCode::Char('Y'), KeyModifiers::SHIFT);
+    assert!(matches!(t.app.modal(), Some(Modal::CopyAs(_))));
+    // TSV -> CSV, no header.
+    t.plain(KeyCode::Left);
+    t.plain(KeyCode::Char(' '));
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none());
+    let out = t.app.take_terminal_output();
+    assert!(
+        out.contains(&osc52_sequence("Ana\nBia\n").unwrap()),
+        "{out:?}"
+    );
+    let (msg, _) = t.app.status_message().unwrap();
+    assert_eq!(msg, trf(Msg::CopiedRows, &[("n", &2), ("format", &"CSV")]));
+
+    // The choice sticks for the next copy.
+    t.key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    let out = t.app.take_terminal_output();
+    assert!(
+        out.contains(&osc52_sequence("Ana\nBia\n").unwrap()),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn copy_without_result_warns() {
+    let mut t = TestApp::new();
+    t.key(KeyCode::Down, KeyModifiers::ALT);
+    assert_eq!(t.app.focus(), Focus::Bottom);
+    t.plain(KeyCode::Char('y'));
+    let (msg, _) = t.app.status_message().unwrap();
+    assert_eq!(msg, tr(Msg::NothingToCopy));
+    assert!(t.app.take_terminal_output().is_empty());
+}
+
+#[test]
+fn copy_huge_range_warns() {
+    let mut t = TestApp::new();
+    run_and_focus_grid(&mut t, "select x, printf('%.2000c', 'x') from n;");
+    // Ctrl+A only selects what is loaded: wait for the whole first page.
+    t.pump_until("first page", TIMEOUT, |a| TestApp::result_rows(a) >= 500);
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::Char('y'));
+    let (msg, level) = t.app.status_message().unwrap();
+    assert_eq!(msg, tr(Msg::ClipboardTooLarge));
+    assert_eq!(level, databasetui::ui::statusbar::MessageLevel::Warning);
+    assert!(t.app.take_terminal_output().is_empty());
+}

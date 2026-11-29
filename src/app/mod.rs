@@ -8,7 +8,7 @@
 //! The handlers are split by concern: `exec` (running statements and worker
 //! events), `files` (workspace files and saving), `dbpanel` (connections,
 //! the Databases tree and its metadata workers), `history` (the history
-//! writer task) and `draw` (rendering).
+//! writer task), `results` (copying from the grid) and `draw` (rendering).
 
 mod dbpanel;
 mod draw;
@@ -18,6 +18,7 @@ mod files;
 mod history;
 pub mod keys;
 pub mod layout;
+mod results;
 pub mod tabs;
 
 use std::collections::HashMap;
@@ -33,6 +34,7 @@ use crate::clipboard::{Clipboard, ClipboardMode, CopyResult};
 use crate::config::connections::ConnectionStore;
 use crate::db::worker::{SessionEvent, SessionHandle, SessionId};
 use crate::editor::{self, KeyOutcome};
+use crate::export::Format;
 use crate::i18n::{tr, trf, Msg};
 use crate::metadata::MetadataCache;
 use crate::output::OutputPanelState;
@@ -74,6 +76,10 @@ pub struct App {
     modal: Option<Modal>,
     status: Option<(String, MessageLevel)>,
     clipboard: Clipboard,
+    /// Format ranges are copied in from the result grid.
+    copy_format: Format,
+    /// Whether copies include the header row.
+    copy_headers: bool,
     store: ConnectionStore,
     /// `connections.toml` exists but could not be read: never overwrite it.
     store_readonly: bool,
@@ -146,6 +152,8 @@ impl App {
             modal: None,
             status,
             clipboard: Clipboard::new(ClipboardMode::Auto, events.clone()),
+            copy_format: Format::Tsv,
+            copy_headers: true,
             store,
             store_readonly,
             tree,
@@ -330,6 +338,8 @@ impl App {
             Action::OutputReopen => self.output_reopen(),
             Action::PrevResultTab => self.prev_result_tab(),
             Action::NextResultTab => self.next_result_tab(),
+            Action::CopySelection => self.copy_selection(),
+            Action::CopyAs => self.open_copy_as(),
             Action::CommandPalette => self.modal = Some(Modal::Palette(PaletteState::new())),
         }
         Control::Continue
@@ -427,6 +437,12 @@ impl App {
             ModalOutcome::RunAction(a) => {
                 self.modal = None;
                 return self.dispatch(a);
+            }
+            ModalOutcome::CopyAs(st) => {
+                self.modal = None;
+                self.copy_format = st.format;
+                self.copy_headers = st.headers;
+                self.copy_selection();
             }
             ModalOutcome::NewConnection => {
                 // `run_after_pick` survives: saving the form runs the query.
