@@ -248,6 +248,9 @@ pub enum Msg {
     ExportCancelled,
     /// The export destination folder does not exist; arg `dir`.
     ExportDirMissing,
+    /// Another export to the same destination is still writing its
+    /// temporary file; arg `path` (that temporary file).
+    ExportInProgress,
     /// connections.toml could not be read; arg `msg`.
     ConnectionsLoadFailed,
     /// connections.toml could not be written; arg `msg`.
@@ -546,6 +549,12 @@ fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::ExportCancelled) => "Exportação cancelada",
         (Locale::En, Msg::ExportDirMissing) => "Folder does not exist: {dir}",
         (Locale::PtBr, Msg::ExportDirMissing) => "A pasta não existe: {dir}",
+        (Locale::En, Msg::ExportInProgress) => {
+            "Another export to this file is in progress ({path})"
+        }
+        (Locale::PtBr, Msg::ExportInProgress) => {
+            "Outra exportação para este arquivo está em andamento ({path})"
+        }
         (Locale::En, Msg::ConnectionsLoadFailed) => "Could not read connections: {msg}",
         (Locale::PtBr, Msg::ConnectionsLoadFailed) => "Erro ao ler conexões: {msg}",
         (Locale::En, Msg::ConnectionsSaveFailed) => "Could not save connections: {msg}",

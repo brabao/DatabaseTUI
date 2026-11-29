@@ -15,7 +15,7 @@
 //! removes the temporary file, so no partial export is ever left behind.
 //! Every job ends with exactly one `Done`, `Failed` or `Cancelled` event.
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,9 +27,10 @@ use tokio::sync::{mpsc as tmpsc, oneshot};
 
 use crate::app::event::AppEvent;
 use crate::config::connections::ConnectionConfig;
-use crate::db::types::{Column, SinkMsg, Value};
+use crate::db::types::{Column, SinkMsg, StatementKind, Value};
 use crate::db::{driver_for, CancelHandle};
 use crate::i18n::{tr, trf, Msg};
+use crate::sql::{classify, tokenize, Dialect, TokenKind};
 
 use super::{ExportOptions, Exporter, Format};
 
@@ -45,6 +46,34 @@ const CHUNK_ROWS: usize = 1_000;
 /// How often an interrupt is re-sent until the cancelled statement returns
 /// (an interrupt sent before the engine starts the statement is lost).
 const CANCEL_RETRY: Duration = Duration::from_millis(50);
+
+/// Words that make a `WITH` statement write (a data-modifying CTE).
+const WRITE_WORDS: [&str; 5] = ["INSERT", "UPDATE", "DELETE", "REPLACE", "MERGE"];
+
+/// Whether `sql` can safely run again for an "export all": a query
+/// (`SELECT`, `VALUES`, ...) that writes nothing. A `WITH` statement
+/// qualifies only when none of its keyword or bare-word tokens is
+/// `INSERT`, `UPDATE`, `DELETE`, `REPLACE` or `MERGE` (strings, comments and
+/// quoted identifiers do not count). Conservative: a CTE calling the
+/// `replace()` function is refused too.
+pub fn is_rerunnable(sql: &str, dialect: Dialect) -> bool {
+    if classify(sql, dialect) != StatementKind::Select {
+        return false;
+    }
+    let mut toks = tokenize(sql, dialect)
+        .into_iter()
+        .filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment));
+    let starts_with_with = toks
+        .next()
+        .is_some_and(|t| sql[t.start..t.end].eq_ignore_ascii_case("WITH"));
+    !starts_with_with
+        || !toks.any(|t| {
+            matches!(t.kind, TokenKind::Keyword | TokenKind::Identifier)
+                && WRITE_WORDS
+                    .iter()
+                    .any(|w| sql[t.start..t.end].eq_ignore_ascii_case(w))
+        })
+}
 
 /// Which rows an export writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,6 +225,8 @@ fn io_message(path: &Path, e: &io::Error) -> String {
 /// The temporary `.{name}.part` file an export writes before renaming it
 /// over the destination. Dropping it without [`PartFile::commit`] removes
 /// the temporary file, so errors, cancellations and panics leave nothing.
+/// It only exists for a file this job created: a `.part` already there
+/// (another export to the same destination) fails the job and is left alone.
 struct PartFile {
     part: PathBuf,
     dest: PathBuf,
@@ -219,7 +250,20 @@ impl PartFile {
         part_name.push(name);
         part_name.push(".part");
         let part = dir.join(part_name);
-        let file = File::create(&part).map_err(|e| Stop::Failed(io_message(&part, &e)))?;
+        // `create_new`: never truncate the file of another export still
+        // writing to the same destination (and never remove it: the guard
+        // below only exists once this job created its own file).
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part)
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    Stop::Failed(trf(Msg::ExportInProgress, &[("path", &part.display())]))
+                } else {
+                    Stop::Failed(io_message(&part, &e))
+                }
+            })?;
         Ok((
             PartFile {
                 part,
@@ -437,7 +481,6 @@ mod tests {
     use crate::config::connections::ConnectionParams;
     use crate::db::types::DriverKind;
     use crate::export::to_string;
-    use crate::sql::Dialect;
     use sqlx::sqlite::SqliteConnectOptions;
     use sqlx::{ConnectOptions, Connection};
     use std::path::Path;
@@ -540,6 +583,29 @@ mod tests {
             production: false,
             params: ConnectionParams::Sqlite { path },
         }
+    }
+
+    #[test]
+    fn rerunnable_only_for_queries_that_write_nothing() {
+        let d = Dialect::Sqlite;
+        assert!(is_rerunnable("select x from n", d));
+        assert!(is_rerunnable("select 'delete'", d));
+        assert!(is_rerunnable("with x as (select 1) select * from x", d));
+        assert!(is_rerunnable(
+            "with x as (select 1 /* update */) select 'insert' from x",
+            d
+        ));
+        assert!(!is_rerunnable("insert into t select 1 returning x", d));
+        assert!(!is_rerunnable("update t set a = 1 returning a", d));
+        assert!(!is_rerunnable(
+            "with d as (delete from t returning *) select * from d",
+            d
+        ));
+        assert!(!is_rerunnable(
+            "with m as (merge into t using s on true) select 1",
+            Dialect::Postgres
+        ));
+        assert!(!is_rerunnable("create table t(a)", d));
     }
 
     #[test]
@@ -673,6 +739,101 @@ mod tests {
             ExportEvent::Failed { id: 6, .. }
         ));
         assert!(entries(&dir).is_empty());
+    }
+
+    #[test]
+    fn second_export_to_the_same_file_fails_and_spares_the_first() {
+        let rt = Runtime::new().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = make_db(&rt, tmp.path());
+        let out = tmp.path().join("same.csv");
+        let part = tmp.path().join(".same.csv.part");
+        let (tx1, rx1) = mpsc::channel();
+        // Paused until cancelled: its `.part` stays in place meanwhile.
+        let first = spawn_query_export(
+            rt.handle(),
+            20,
+            cfg.clone(),
+            LONG_QUERY.into(),
+            req(out.clone(), ExportScope::All),
+            tx1,
+        );
+        let deadline = Instant::now() + TIMEOUT;
+        while !part.exists() {
+            assert!(Instant::now() < deadline, "first .part never appeared");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (c, r) = fixture();
+        let (tx2, rx2) = mpsc::channel();
+        spawn_file_export(
+            rt.handle(),
+            21,
+            req(out.clone(), ExportScope::Loaded),
+            c,
+            r,
+            tx2,
+        );
+        match final_event(&rx2, TIMEOUT) {
+            ExportEvent::Failed { id: 21, message } => {
+                assert_eq!(
+                    message,
+                    trf(Msg::ExportInProgress, &[("path", &part.display())])
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        // The first job's file is untouched and still there.
+        assert!(part.exists());
+        assert!(!out.exists());
+        let (tx3, rx3) = mpsc::channel();
+        spawn_query_export(
+            rt.handle(),
+            22,
+            cfg,
+            "select x from n".into(),
+            req(out.clone(), ExportScope::All),
+            tx3,
+        );
+        assert!(matches!(
+            final_event(&rx3, TIMEOUT),
+            ExportEvent::Failed { id: 22, .. }
+        ));
+        assert!(part.exists());
+        first.cancel();
+        assert_eq!(
+            final_event(&rx1, Duration::from_secs(2)),
+            ExportEvent::Cancelled { id: 20 }
+        );
+        assert_eq!(entries(tmp.path()), vec!["db.sqlite".to_string()]);
+    }
+
+    #[test]
+    fn concurrent_exports_to_the_same_file_never_corrupt_it() {
+        let rt = Runtime::new().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = make_db(&rt, tmp.path());
+        let out = tmp.path().join("race.csv");
+        let (tx, rx) = mpsc::channel();
+        for id in 0..2 {
+            spawn_query_export(
+                rt.handle(),
+                id,
+                cfg.clone(),
+                "select x from n".into(),
+                req(out.clone(), ExportScope::All),
+                tx.clone(),
+            );
+        }
+        drop(tx);
+        let ends = [final_event(&rx, TIMEOUT), final_event(&rx, TIMEOUT)];
+        // Whatever the timing, every Done left a complete file.
+        assert!(ends
+            .iter()
+            .any(|e| matches!(e, ExportEvent::Done { rows: 1200, .. })));
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(text.lines().count(), 1201);
+        assert!(text.ends_with("\n1200\n"));
+        assert!(!tmp.path().join(".race.csv.part").exists());
     }
 
     #[test]
