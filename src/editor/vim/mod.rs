@@ -454,26 +454,8 @@ impl Vim {
                 self.start_insert(buf, n, false);
             }
             KeyCode::Char(c @ ('o' | 'O')) if plain => self.open_line(buf, c == 'o', n),
-            KeyCode::Char('u') if plain => {
-                let mut last = None;
-                for _ in 0..n {
-                    match buf.undo_step() {
-                        Some(s) => last = Some(s),
-                        None => break,
-                    }
-                }
-                self.after_history(buf, last);
-            }
-            KeyCode::Char('r') if ctrl && !alt => {
-                let mut last = None;
-                for _ in 0..n {
-                    match buf.redo_step() {
-                        Some(s) => last = Some(s),
-                        None => break,
-                    }
-                }
-                self.after_history(buf, last);
-            }
+            KeyCode::Char('u') if plain => self.history(buf, n, Buffer::undo_step),
+            KeyCode::Char('r') if ctrl && !alt => self.history(buf, n, Buffer::redo_step),
             // Not a command (yet): ignored, as vim does without a bell.
             _ => {}
         }
@@ -758,6 +740,18 @@ impl Vim {
         if std::mem::take(&mut self.group_open) {
             buf.end_group();
         }
+    }
+
+    /// `u` / `Ctrl+r`: `step` (undo or redo) up to `count` times, then the
+    /// cursor placed as vim does.
+    fn history(
+        &mut self,
+        buf: &mut Buffer,
+        count: usize,
+        step: fn(&mut Buffer) -> Option<StepStart>,
+    ) {
+        let last = (0..count).map_while(|_| step(buf)).last();
+        self.after_history(buf, last);
     }
 
     /// After `u` / `Ctrl+r`: no selection, and the cursor at the start of

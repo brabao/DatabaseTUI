@@ -60,9 +60,13 @@ impl Operator {
 /// - a linewise change keeps the first line's indentation.
 ///
 /// Returns the text taken, for the register; `None` when the range is
-/// empty (the buffer then only moves the cursor to the range start). The
-/// cursor ends at the start of the range (a delete: on the first non-blank
-/// for whole lines; a change: where the insert goes).
+/// empty (the buffer then only moves the cursor to the range start), or
+/// when a delete or change finds the buffer empty. A delete or change
+/// first puts the cursor at the start of the range (for whole lines: the
+/// first non-blank of a single line, else the earlier end of the motion),
+/// so the undo step starts where vim's does. The cursor
+/// ends at the start of the range (a delete: on the first non-blank for
+/// whole lines; a change: where the insert goes).
 pub fn apply_operator(buf: &mut Buffer, op: Operator, from: Pos, t: &Target) -> Option<Register> {
     let last = buf.line_count() - 1;
     let clamp = |p: Pos| Pos {
@@ -81,7 +85,7 @@ pub fn apply_operator(buf: &mut Buffer, op: Operator, from: Pos, t: &Target) -> 
         }
     }
     if kind == MotionKind::Linewise {
-        return Some(lines(buf, op, from, to, start.line, end.line));
+        return lines(buf, op, from, to, start.line, end.line);
     }
     let a = buf.char_index(start);
     let line_end = buf.char_index(Pos {
@@ -98,7 +102,7 @@ pub fn apply_operator(buf: &mut Buffer, op: Operator, from: Pos, t: &Target) -> 
         && in_indent(buf, start)
         && buf.slice_chars(b, line_end).chars().all(is_blank)
     {
-        return Some(lines(buf, op, from, to, start.line, end.line));
+        return lines(buf, op, from, to, start.line, end.line);
     }
     if a == b {
         buf.set_cursor(start);
@@ -107,7 +111,10 @@ pub fn apply_operator(buf: &mut Buffer, op: Operator, from: Pos, t: &Target) -> 
     let text = buf.slice_chars(a, b);
     match op {
         Operator::Yank => buf.set_cursor(buf.pos_at_char(a)),
-        Operator::Delete | Operator::Change => buf.replace_chars(a, b, "", a),
+        Operator::Delete | Operator::Change => {
+            buf.set_cursor(start);
+            buf.replace_chars(a, b, "", a);
+        }
     }
     Some(Register {
         text,
@@ -116,13 +123,36 @@ pub fn apply_operator(buf: &mut Buffer, op: Operator, from: Pos, t: &Target) -> 
 }
 
 /// `op` over lines `l0..=l1`; `from`/`to` are the ends of the motion (a
-/// yank leaves the cursor on the earlier one's line).
-fn lines(buf: &mut Buffer, op: Operator, from: Pos, to: Pos, l0: usize, l1: usize) -> Register {
+/// yank leaves the cursor on the earlier one's line). A delete or change of
+/// an empty buffer takes nothing (`None`, the register stays as it is).
+fn lines(
+    buf: &mut Buffer,
+    op: Operator,
+    from: Pos,
+    to: Pos,
+    l0: usize,
+    l1: usize,
+) -> Option<Register> {
     let last = buf.line_count() - 1;
     let start = buf.char_index(Pos { line: l0, col: 0 });
     let end = line_end(buf, l1);
     let mut text = buf.slice_chars(start, end);
     text.push('\n');
+    if op != Operator::Yank {
+        // Where vim's undo step starts: one line from its first non-blank,
+        // several from the earlier end of the motion.
+        buf.set_cursor(if l0 == l1 {
+            Pos {
+                line: l0,
+                col: first_non_blank(buf, l0),
+            }
+        } else {
+            from.min(to)
+        });
+        if buf.len_chars() == 0 {
+            return None;
+        }
+    }
     match op {
         Operator::Yank => buf.set_cursor(if to.line < from.line { to } else { from }),
         Operator::Delete => {
@@ -157,16 +187,17 @@ fn lines(buf: &mut Buffer, op: Operator, from: Pos, to: Pos, l0: usize, l1: usiz
             buf.set_cursor(Pos { line: l0, col: n });
         }
     }
-    Register {
+    Some(Register {
         text,
         kind: RegisterKind::Line,
-    }
+    })
 }
 
 /// `J`: joins `count` lines (at least two) from `line`, as vim does: the
 /// leading blanks of each joined line go, and one space separates the parts
-/// unless the line so far is empty or ends in a blank, or the next part is
-/// empty or starts with `)`. The cursor goes where the last part was
+/// unless the text so far is empty, the line before ends in a blank (its
+/// own last char: an empty line ends in none), or the next part is empty or
+/// starts with `)`. The cursor goes where the last part was
 /// joined. `false` (nothing changes) on the last line.
 pub fn join_lines(buf: &mut Buffer, line: usize, count: usize) -> bool {
     let last = buf.line_count() - 1;
@@ -177,14 +208,15 @@ pub fn join_lines(buf: &mut Buffer, line: usize, count: usize) -> bool {
     let mut joined = buf.line(line).into_owned();
     let mut len = joined.chars().count();
     let mut at = 0;
+    let mut ends = joined.chars().last();
     for l in line + 1..line + n {
         let next = buf.line(l);
         let rest = next.trim_start_matches([' ', '\t']);
-        let ends = joined.chars().last();
         let space = !rest.is_empty()
             && !rest.starts_with(')')
             && len > 0
             && !matches!(ends, Some(' ' | '\t'));
+        ends = rest.chars().last();
         at = len;
         if space {
             joined.push(' ');
@@ -200,7 +232,8 @@ pub fn join_lines(buf: &mut Buffer, line: usize, count: usize) -> bool {
 }
 
 /// `r{ch}`: replaces `count` chars from `cur` with `ch` (all of them with
-/// one line break for `\n`), the cursor on the last one. `false` (nothing
+/// one line break for `\n`, keeping the line's indentation as `Enter` in
+/// insert does), the cursor on the last one. `false` (nothing
 /// changes) when the line has fewer chars left.
 pub fn replace_with(buf: &mut Buffer, cur: Pos, ch: char, count: usize) -> bool {
     let count = count.max(1);
@@ -210,7 +243,10 @@ pub fn replace_with(buf: &mut Buffer, cur: Pos, ch: char, count: usize) -> bool 
     let a = buf.char_index(cur);
     let b = a + count;
     if ch == '\n' {
-        buf.replace_chars(a, b, "\n", a + 1);
+        let indent = indent_of(buf, cur.line);
+        let n = indent.chars().count().min(cur.col);
+        let indent: String = indent.chars().take(n).collect();
+        buf.replace_chars(a, b, &format!("\n{indent}"), a + 1 + n);
     } else {
         buf.replace_chars(a, b, &ch.to_string().repeat(count), b - 1);
     }
