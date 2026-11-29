@@ -7,9 +7,13 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::nav::{half, Nav, NavInput};
 use crate::db::types::{Column, ExecSummary, Value};
-use crate::fuzzy::fold;
+use crate::fuzzy::fold_into;
 use crate::ui::input_line::LineInput;
 
+/// Characters read from a cell when drawing and when searching, so what is
+/// highlighted is exactly what can be found, and huge cells cost a bounded
+/// amount of work.
+pub const CELL_READ_LIMIT: usize = 200;
 /// Narrowest a grid column is drawn.
 pub const MIN_COL_WIDTH: u16 = 4;
 /// Widest a grid column is drawn.
@@ -117,6 +121,22 @@ pub struct ResultTab {
     /// The grid search (`/`): the text typed, kept while the matches stay
     /// highlighted.
     pub search: Option<LineInput>,
+    /// Where a search press that ran out of budget stopped; the next press
+    /// in the same direction, with the cursor where it was, goes on from it.
+    pub search_resume: Option<SearchResume>,
+}
+
+/// Where an unfinished grid search goes on (see [`ResultTab::search_resume`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchResume {
+    /// The cursor when the search started (it must not have moved).
+    pub cursor: (usize, usize),
+    /// Last cell looked at.
+    pub at: (usize, usize),
+    /// Direction of the search.
+    pub forward: bool,
+    /// Whether the search had wrapped around by `at`.
+    pub wrapped: bool,
 }
 
 /// The result tabs of an editor tab: one per statement of the last run that
@@ -266,22 +286,70 @@ pub struct GridState {
     pub anchor: Option<(usize, usize)>,
 }
 
+/// Whether the first [`CELL_READ_LIMIT`] characters of `v`, as the grid draws
+/// them, contain `needle_folded` (already folded). `buf` is scratch space,
+/// reused between calls.
+pub fn cell_matches(v: &Value, needle_folded: &str, buf: &mut String) -> bool {
+    buf.clear();
+    fold_into(
+        v.display()
+            .chars()
+            .take(CELL_READ_LIMIT)
+            .filter_map(flat_char),
+        buf,
+    );
+    buf.contains(needle_folded)
+}
+
+/// Cells one search press looks at before giving up for now, which keeps a
+/// press on a huge result well under 100 ms (§4: the UI never stalls).
+pub const SEARCH_BUDGET: usize = 250_000;
+
+/// What [`find_cell_within`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FindOutcome {
+    /// A matching cell, and whether the search wrapped to reach it.
+    Found((usize, usize), bool),
+    /// Every cell was looked at: no match.
+    NotFound,
+    /// The budget ran out at this cell (and whether the search had wrapped
+    /// by then); searching on from it continues where this stopped.
+    Budget((usize, usize), bool),
+}
+
 /// The next cell after `from` (before it when not `forward`) whose text
-/// contains `needle_folded` (already [`fold`]ed), row by row over the loaded
+/// contains `needle_folded` (already folded), row by row over the loaded
 /// rows, wrapping around. The flag is `true` when the search wrapped (a
-/// lone match finds itself, wrapped). An empty needle finds nothing.
+/// lone match finds itself, wrapped). An empty needle finds nothing. Only
+/// the first [`CELL_READ_LIMIT`] characters of a cell count, which is what
+/// the grid draws.
 pub fn find_cell(
     rs: &ResultSet,
     from: (usize, usize),
     needle_folded: &str,
     forward: bool,
 ) -> Option<((usize, usize), bool)> {
+    match find_cell_within(rs, from, needle_folded, forward, usize::MAX) {
+        FindOutcome::Found(p, w) => Some((p, w)),
+        _ => None,
+    }
+}
+
+/// [`find_cell`] looking at no more than `budget` cells.
+pub fn find_cell_within(
+    rs: &ResultSet,
+    from: (usize, usize),
+    needle_folded: &str,
+    forward: bool,
+    budget: usize,
+) -> FindOutcome {
     let (nr, nc) = (rs.rows.len(), rs.columns.len());
     if needle_folded.is_empty() || nr == 0 || nc == 0 {
-        return None;
+        return FindOutcome::NotFound;
     }
     let total = nr * nc;
     let start = from.0.min(nr - 1) * nc + from.1.min(nc - 1);
+    let mut buf = String::new();
     for k in 1..=total {
         let (idx, wrapped) = if forward {
             let i = start + k;
@@ -293,12 +361,15 @@ pub fn find_cell(
         };
         let (r, c) = (idx / nc, idx % nc);
         if let Some(v) = rs.rows[r].get(c) {
-            if fold(&cell_text(v)).contains(needle_folded) {
-                return Some(((r, c), wrapped));
+            if cell_matches(v, needle_folded, &mut buf) {
+                return FindOutcome::Found((r, c), wrapped);
             }
         }
+        if k == budget && k < total {
+            return FindOutcome::Budget((r, c), wrapped);
+        }
     }
-    None
+    FindOutcome::NotFound
 }
 
 /// A rectangle of cells, both ranges inclusive.
@@ -617,6 +688,7 @@ fn pretty_json(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fuzzy::fold;
 
     #[test]
     fn pretty_value_json_and_bytes() {
@@ -788,6 +860,84 @@ mod tests {
         assert_eq!(find_cell(&rs, (0, 0), "", true), None);
         assert_eq!(find_cell(&rs, (0, 0), "zzz", true), None);
         assert_eq!(find_cell(&ResultSet::default(), (0, 0), "a", true), None);
+    }
+
+    #[test]
+    fn find_cell_reads_only_the_drawn_prefix() {
+        let mut rs = ResultSet::new(vec![col("a")]);
+        let late = format!("{}needle", "x".repeat(CELL_READ_LIMIT));
+        let early = format!("{}needle", "x".repeat(CELL_READ_LIMIT - 6));
+        rs.push_rows(
+            vec![vec![Value::Text(late)], vec![Value::Text(early)]],
+            true,
+        );
+        let n = fold("needle");
+        // Past the limit is not found: the match is row 1, not row 0.
+        assert_eq!(find_cell(&rs, (1, 0), &n, true), Some(((1, 0), true)));
+        assert_eq!(find_cell(&rs, (0, 0), &n, true), Some(((1, 0), false)));
+    }
+
+    #[test]
+    fn find_cell_terminates_on_a_large_result() {
+        let mut rs = ResultSet::new((0..20).map(|i| col(&format!("c{i}"))).collect());
+        let rows: Vec<Vec<Value>> = (0..5_000)
+            .map(|r| (0..20).map(|c| Value::Text(format!("v{r}-{c}"))).collect())
+            .collect();
+        rs.push_rows(rows, true);
+        assert_eq!(find_cell(&rs, (0, 0), "zzz", true), None);
+        assert_eq!(find_cell(&rs, (0, 0), "zzz", false), None);
+    }
+
+    #[test]
+    fn find_cell_budget_pauses_and_resumes() {
+        let mut rs = ResultSet::new(vec![col("a"), col("b")]);
+        let rows: Vec<Vec<Value>> = (0..10)
+            .map(|r| {
+                vec![
+                    Value::Int(r),
+                    Value::Text(if r == 8 { "hit" } else { "-" }.into()),
+                ]
+            })
+            .collect();
+        rs.push_rows(rows, true);
+        // 6 cells from (0,0): stops at (3,0), no match yet.
+        let FindOutcome::Budget(at, false) = find_cell_within(&rs, (0, 0), "hit", true, 6) else {
+            panic!("expected a pause");
+        };
+        assert_eq!(at, (3, 0));
+        assert_eq!(
+            find_cell_within(&rs, at, "hit", true, 100),
+            FindOutcome::Found((8, 1), false)
+        );
+        // Enough budget for the whole grid is not a pause.
+        assert_eq!(
+            find_cell_within(&rs, (0, 0), "nope", true, 20),
+            FindOutcome::NotFound
+        );
+    }
+
+    /// Release-build timing: `cargo test --release -- --ignored find_cell_timing --nocapture`.
+    #[test]
+    #[ignore]
+    fn find_cell_timing() {
+        let mut rs = ResultSet::new((0..20).map(|i| col(&format!("c{i}"))).collect());
+        let rows: Vec<Vec<Value>> = (0..100_000)
+            .map(|r| {
+                (0..20)
+                    .map(|c| Value::Text(format!("value {r} col {c}")))
+                    .collect()
+            })
+            .collect();
+        rs.push_rows(rows, true);
+        let t = std::time::Instant::now();
+        let r = find_cell(&rs, (0, 0), "zzz", true);
+        println!(
+            "100k x 20, no match, unbudgeted: {:?} -> {r:?}",
+            t.elapsed()
+        );
+        let t = std::time::Instant::now();
+        let r = find_cell_within(&rs, (0, 0), "zzz", true, SEARCH_BUDGET);
+        println!("100k x 20, one budgeted press: {:?} -> {r:?}", t.elapsed());
     }
 
     #[test]

@@ -226,6 +226,10 @@ pub enum Msg {
     KeyPrevMatch,
     /// Status warning: no cell matches the grid search.
     GridNoMatch,
+    /// Status warning: `n`/`N` without a grid search.
+    GridNoSearch,
+    /// Status: a grid search stopped early on a huge result; `n` goes on.
+    GridSearchContinues,
     /// Navigation help: one row up.
     NavUp,
     /// Navigation help: one row down.
@@ -690,6 +694,12 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::KeyNextMatch) => "Próxima ocorrência",
         (Locale::En, Msg::KeyPrevMatch) => "Previous match",
         (Locale::PtBr, Msg::KeyPrevMatch) => "Ocorrência anterior",
+        (Locale::En, Msg::GridSearchContinues) => "Large result: search paused, repeat to continue",
+        (Locale::PtBr, Msg::GridSearchContinues) => {
+            "Resultado grande: busca pausada, repita para continuar"
+        }
+        (Locale::En, Msg::GridNoSearch) => "No previous search",
+        (Locale::PtBr, Msg::GridNoSearch) => "Nenhuma busca anterior",
         (Locale::En, Msg::GridNoMatch) => "No cell matches",
         (Locale::PtBr, Msg::GridNoMatch) => "Nenhuma célula corresponde",
         (Locale::En, Msg::NavUp) => "Up",
