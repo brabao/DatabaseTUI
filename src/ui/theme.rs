@@ -31,6 +31,10 @@ pub struct Theme {
     pub selection_bg: Color,
     /// Background of the cursor line.
     pub cursor_line_bg: Color,
+    /// Background of find matches.
+    pub search_bg: Color,
+    /// Background of the current find match.
+    pub search_current_bg: Color,
     /// Error messages.
     pub error: Color,
     /// Warnings.
@@ -57,6 +61,8 @@ impl Default for Theme {
             null: Color::Indexed(168),
             selection_bg: Color::Indexed(24),
             cursor_line_bg: Color::Indexed(236),
+            search_bg: Color::Indexed(58),
+            search_current_bg: Color::Indexed(130),
             error: Color::Indexed(196),
             warning: Color::Indexed(214),
             ok: Color::Indexed(114),
@@ -77,5 +83,11 @@ mod tests {
         assert!(matches!(t.keyword, Color::Indexed(_)));
         assert!(matches!(t.cursor_line_bg, Color::Indexed(_)));
         assert_ne!(t.keyword, t.string);
+        for bg in [t.search_bg, t.search_current_bg] {
+            assert!(matches!(bg, Color::Indexed(_)));
+            assert_ne!(bg, t.selection_bg);
+            assert_ne!(bg, t.cursor_line_bg);
+        }
+        assert_ne!(t.search_bg, t.search_current_bg);
     }
 }

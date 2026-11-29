@@ -1,5 +1,6 @@
 //! Rendering of the whole screen.
 
+use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::widgets::{Block, BorderType, Borders};
 use ratatui::Frame;
@@ -10,6 +11,7 @@ use crate::editor::EditorView;
 use crate::sql::Dialect;
 use crate::ui::db_tree::DbTreePanel;
 use crate::ui::files_panel::FilesPanel;
+use crate::ui::find_bar::FindBar;
 use crate::ui::modal::ModalView;
 use crate::ui::output_panel::OutputPanel;
 use crate::ui::result_panel::ResultPanel;
@@ -94,24 +96,57 @@ impl App {
             .and_then(|id| self.store.get(id))
             .map_or(Dialect::Generic, |c| Dialect::for_kind(c.kind));
         let tab = self.tabs.active_mut();
+        // The find bar takes the bottom lines of the editor while open.
+        let (text_area, bar_area) = match tab.find.as_mut() {
+            Some(find) => {
+                find.refresh(&tab.buffer);
+                let h = FindBar::height(find).min(inner.height.saturating_sub(1));
+                let text = Rect {
+                    height: inner.height - h,
+                    ..inner
+                };
+                let bar = Rect {
+                    y: inner.y + text.height,
+                    height: h,
+                    ..inner
+                };
+                (text, Some(bar))
+            }
+            None => (inner, None),
+        };
+        let search = tab
+            .find
+            .as_ref()
+            .map(|st| (st.matches.as_slice(), st.current));
         f.render_stateful_widget(
             EditorView {
                 buf: &tab.buffer,
                 dialect,
                 theme,
                 focused: editor_focused,
+                search,
             },
-            inner,
+            text_area,
             &mut tab.view,
         );
-        if editor_focused {
+        if let (Some(find), Some(bar_area)) = (tab.find.as_ref(), bar_area) {
+            let bar = FindBar { state: find, theme };
+            let cursor = bar.cursor(bar_area);
+            f.render_widget(bar, bar_area);
+            if editor_focused {
+                if let Some(pos) = cursor {
+                    f.set_cursor_position(pos);
+                }
+            }
+        } else if editor_focused {
             let view = EditorView {
                 buf: &tab.buffer,
                 dialect,
                 theme,
                 focused: true,
+                search: None,
             };
-            if let Some(pos) = view.cursor_screen_pos(inner, &tab.view) {
+            if let Some(pos) = view.cursor_screen_pos(text_area, &tab.view) {
                 f.set_cursor_position(pos);
             }
         }

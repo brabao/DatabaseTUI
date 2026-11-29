@@ -43,6 +43,8 @@ unicode-width = "0.2"
 base64 = "0.22"
 # System clipboard (X11 by default on Linux, plus Wayland data-control).
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
+# Editor find and replace (literal patterns are escaped into a regex).
+regex = "1"
 
 [dev-dependencies]
 insta = "1"

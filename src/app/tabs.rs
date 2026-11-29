@@ -8,7 +8,7 @@ use jiff::Timestamp;
 
 use crate::db::types::StatementKind;
 use crate::db::worker::{SessionCommand, SessionHandle, SessionId, PAGE_SIZE};
-use crate::editor::{Buffer, EditorViewState};
+use crate::editor::{Buffer, EditorViewState, FindState};
 use crate::output::{NewEntry, RunStatus};
 use crate::result::ResultTabs;
 use crate::sql::{classify, Dialect};
@@ -193,6 +193,8 @@ pub struct EditorTab {
     pub buffer: Buffer,
     /// Scroll and highlighting cache of the editor view.
     pub view: EditorViewState,
+    /// The find/replace bar, while open.
+    pub find: Option<FindState>,
     /// Saved connection chosen for the tab.
     pub connection_id: Option<String>,
     /// The tab's worker, spawned on first execution.
@@ -223,6 +225,7 @@ impl EditorTab {
             crlf,
             buffer: Buffer::from_text(text),
             view: EditorViewState::default(),
+            find: None,
             connection_id: None,
             session: None,
             results: ResultTabs::default(),

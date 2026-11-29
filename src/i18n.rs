@@ -130,6 +130,20 @@ pub enum Msg {
     KeyHelp,
     /// Key help: command palette.
     KeyCommandPalette,
+    /// Key help: find in the editor.
+    KeyFind,
+    /// Key help: find and replace in the editor.
+    KeyReplace,
+    /// Find bar: label of the search field.
+    FindLabel,
+    /// Find bar: label of the replacement field.
+    ReplaceLabel,
+    /// Find bar: the pattern is not a valid regex (`{msg}`).
+    FindInvalidRegex,
+    /// Find bar: the pattern matches nothing.
+    FindNoMatch,
+    /// Status after replacing all matches (`{n}`).
+    ReplacedCount,
     /// Command palette title.
     PaletteTitle,
     /// Command palette hint.
@@ -435,6 +449,20 @@ fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::KeyHelp) => "Ajuda",
         (Locale::En, Msg::KeyCommandPalette) => "Command palette",
         (Locale::PtBr, Msg::KeyCommandPalette) => "Paleta de comandos",
+        (Locale::En, Msg::KeyFind) => "Find",
+        (Locale::PtBr, Msg::KeyFind) => "Buscar",
+        (Locale::En, Msg::KeyReplace) => "Replace",
+        (Locale::PtBr, Msg::KeyReplace) => "Substituir",
+        (Locale::En, Msg::FindLabel) => "Find",
+        (Locale::PtBr, Msg::FindLabel) => "Buscar",
+        (Locale::En, Msg::ReplaceLabel) => "Replace",
+        (Locale::PtBr, Msg::ReplaceLabel) => "Substituir",
+        (Locale::En, Msg::FindInvalidRegex) => "Invalid regex: {msg}",
+        (Locale::PtBr, Msg::FindInvalidRegex) => "Regex inválida: {msg}",
+        (Locale::En, Msg::FindNoMatch) => "No results",
+        (Locale::PtBr, Msg::FindNoMatch) => "Nenhum resultado",
+        (Locale::En, Msg::ReplacedCount) => "{n} occurrences replaced",
+        (Locale::PtBr, Msg::ReplacedCount) => "{n} ocorrências substituídas",
         (Locale::En, Msg::PaletteTitle) => "Command palette",
         (Locale::PtBr, Msg::PaletteTitle) => "Paleta de comandos",
         (Locale::En, Msg::PaletteHint) => "↑↓ choose · Enter run · Esc close",
