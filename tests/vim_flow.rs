@@ -277,14 +277,21 @@ fn visual_line_runs_selection() {
     assert_ne!(t.app.tabs().active().running, before);
     t.pump_until("both statements ran again", TIMEOUT, done);
     assert_eq!(mode(&t), Mode::VisualLine);
-    // Ctrl+Enter runs only the charwise selection: the first statement.
-    t.keys("<Esc>vf;");
+    // Ctrl+Enter runs a charwise selection: from the end of the second
+    // statement back into the first, both run (the statement under the
+    // cursor alone would give one result).
+    t.keys("<Esc>$vgg");
+    assert_eq!(t.app.tabs().active().buffer.cursor().line, 0);
+    t.key(KeyCode::Enter, KeyModifiers::CONTROL);
+    t.pump_until("the selection ran", TIMEOUT, done);
+    assert_eq!(mode(&t), Mode::Visual);
+    // Out of visual mode, only the statement under the cursor runs.
+    t.keys("<Esc>");
     t.key(KeyCode::Enter, KeyModifiers::CONTROL);
     t.pump_until("one statement ran", TIMEOUT, |a| {
         let tab = a.tabs().active();
         tab.running.is_none() && tab.results.len() == 1
     });
-    assert_eq!(mode(&t), Mode::Visual);
 }
 
 #[test]

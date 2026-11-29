@@ -1185,6 +1185,17 @@ fn visual() {
         // Motions and `o` move the free end only.
         ("|ab\ncd", "vjohd", "|d"),
         ("ab |cd\nef", "vwd", "ab |f"),
+        // `l` reaches the line break (and stops there).
+        ("ab|c\ndef", "vld", "ab|def"),
+        ("ab|c\ndef", "v2ld", "ab|def"),
+        ("a|bc\ndef", "v5ld", "a|def"),
+        ("ab|c\ndef", "vllld", "ab|def"),
+        ("ab|c\ndef", "vlhd", "a|b\ndef"),
+        ("ab|c", "vld", "a|b"),
+        // A charwise object makes a linewise selection charwise.
+        ("|foo bar\nbaz", "Viwd", "| bar\nbaz"),
+        ("x(a |b)y\nz", "Vi(d", "x(|)y\nz"),
+        ("|foo bar\nbaz", "Vawd", "|bar\nbaz"),
         // A text object over lines turns the selection linewise.
         ("a\n|b\nc\n\nd", "vipd", "|\nd"),
         ("a\n|b\nc\n\nd", "vip<Esc>", "a\nb\n|c\n\nd"),
@@ -1352,6 +1363,9 @@ fn visual_registers() {
             "c\nde\nfgh",
             Char,
         ),
+        ("ab|c\ndef", "vly", "ab|c\ndef", "c\n", Char),
+        ("|foo bar\nbaz", "Viwy", "|foo bar\nbaz", "foo", Char),
+        ("x(a |b)y\nz", "Vi(y", "x(|a b)y\nz", "a b", Char),
     ] {
         let mut sh = VimShared::default();
         let (got, mode, _) = run_with(&mut sh, start, notation);
