@@ -12,6 +12,7 @@
 //! mode the cursor never goes past the last char of the line (except on an
 //! empty line).
 
+pub mod motion;
 pub mod notation;
 pub mod ops;
 #[cfg(test)]
@@ -21,6 +22,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::buffer::{Buffer, Motion, Pos};
 use crate::i18n::Msg;
+pub use motion::{FindSpec, MotionKind};
 pub use ops::{Register, RegisterKind};
 
 /// The vim mode of a tab.
@@ -66,6 +68,9 @@ pub enum CursorShape {
     Underline,
 }
 
+/// The largest count the engine accepts; further digits are ignored.
+pub const MAX_COUNT: usize = 99_999;
+
 /// What the engine needs to know about the editor's screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VimContext {
@@ -95,6 +100,8 @@ pub enum VimOutcome {
 pub struct VimShared {
     /// The unnamed register.
     pub register: Register,
+    /// The last `f`/`F`/`t`/`T`, repeated by `;` and `,`.
+    pub last_find: Option<FindSpec>,
 }
 
 /// Per-tab vim state: the mode and the command being typed.
@@ -105,6 +112,12 @@ pub struct Vim {
     pending: Vec<KeyEvent>,
     /// Column `j`/`k` aim for; `None` follows the cursor.
     curswant: Option<usize>,
+    /// The count typed so far (capped at [`MAX_COUNT`]).
+    count: Option<usize>,
+    /// A `g` was typed and waits for its second key.
+    g_pending: bool,
+    /// An `f`/`F`/`t`/`T` (direction, till) waits for its char.
+    find_pending: Option<(bool, bool)>,
     /// Whether this state opened an undo group on the buffer that is still
     /// open (an insert in progress).
     group_open: bool,
@@ -125,6 +138,7 @@ impl Vim {
     pub fn cursor_shape(&self) -> CursorShape {
         match self.mode {
             Mode::Insert => CursorShape::Bar,
+            _ if self.find_pending.is_some() => CursorShape::Underline,
             Mode::Normal | Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
                 CursorShape::Block
             }
@@ -137,10 +151,18 @@ impl Vim {
     pub fn reset(&mut self, buf: &mut Buffer) {
         self.close_group(buf);
         self.mode = Mode::Normal;
-        self.pending.clear();
+        self.clear_pending();
         self.curswant = None;
         buf.clear_selection();
         clamp_normal(buf);
+    }
+
+    /// Drops the keys of a command in progress (count, `g`, `f`…).
+    fn clear_pending(&mut self) {
+        self.pending.clear();
+        self.count = None;
+        self.g_pending = false;
+        self.find_pending = None;
     }
 
     /// Applies `key` to `buf`. `sh` is the state shared with the other
@@ -158,22 +180,125 @@ impl Vim {
         match self.mode {
             Mode::Insert => self.insert_key(buf, key, cx),
             Mode::Normal | Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
-                self.normal_key(sh, buf, key)
+                self.normal_key(sh, buf, key, cx)
             }
         }
     }
 
-    fn normal_key(&mut self, _sh: &mut VimShared, buf: &mut Buffer, key: KeyEvent) -> VimOutcome {
+    fn normal_key(
+        &mut self,
+        sh: &mut VimShared,
+        buf: &mut Buffer,
+        key: KeyEvent,
+        cx: &VimContext,
+    ) -> VimOutcome {
         // The text may have changed under the cursor since the last key.
         clamp_normal(buf);
         if is_escape(&key) {
-            self.pending.clear();
+            self.clear_pending();
             self.mode = Mode::Normal;
             return VimOutcome::Handled;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let plain = !ctrl && !alt;
+        // The char `f`/`F`/`t`/`T` waits for (AltGr types a char).
+        if let Some((forward, till)) = self.find_pending.take() {
+            if let (KeyCode::Char(ch), true) = (key.code, ctrl == alt) {
+                sh.last_find = Some(FindSpec { ch, forward, till });
+                let count = self.count.take().unwrap_or(1);
+                self.pending.clear();
+                self.run_motion(
+                    sh,
+                    buf,
+                    motion::Motion::Find { ch, forward, till },
+                    count,
+                    cx,
+                );
+            } else {
+                self.clear_pending();
+            }
+            return VimOutcome::Handled;
+        }
+        // Counts: `0` only continues one.
+        if let (KeyCode::Char(d @ '0'..='9'), true) = (key.code, plain) {
+            if d != '0' || self.count.is_some() {
+                let n = self.count.unwrap_or(0) * 10 + (d as usize - '0' as usize);
+                if n <= MAX_COUNT {
+                    self.count = Some(n);
+                }
+                self.pending.push(key);
+                return VimOutcome::Handled;
+            }
+        }
+        if self.g_pending {
+            self.g_pending = false;
+            let count = self.count.take();
+            self.pending.clear();
+            if let (KeyCode::Char('g'), true) = (key.code, plain) {
+                self.run_motion(sh, buf, motion::Motion::GotoLine(count), 1, cx);
+            }
+            return VimOutcome::Handled;
+        }
+        use motion::Motion as M;
+        let motion = match key.code {
+            KeyCode::Char('h') | KeyCode::Left if plain => Some(M::Left),
+            KeyCode::Char('l') | KeyCode::Right if plain => Some(M::Right),
+            KeyCode::Char('j') | KeyCode::Down if plain => Some(M::Down),
+            KeyCode::Char('k') | KeyCode::Up if plain => Some(M::Up),
+            KeyCode::Char('w') if plain => Some(M::WordFwd { big: false }),
+            KeyCode::Char('W') if plain => Some(M::WordFwd { big: true }),
+            KeyCode::Char('b') if plain => Some(M::WordBack { big: false }),
+            KeyCode::Char('B') if plain => Some(M::WordBack { big: true }),
+            KeyCode::Char('e') if plain => Some(M::WordEnd { big: false }),
+            KeyCode::Char('E') if plain => Some(M::WordEnd { big: true }),
+            KeyCode::Char('0') | KeyCode::Home if plain => Some(M::LineStart),
+            KeyCode::Char('^') if plain => Some(M::FirstNonBlank),
+            KeyCode::Char('$') | KeyCode::End if plain => Some(M::LineEnd),
+            KeyCode::Char('G') if plain => Some(M::LastLine(self.count.take())),
+            KeyCode::Char(';') if plain => Some(M::RepeatFind { reverse: false }),
+            KeyCode::Char(',') if plain => Some(M::RepeatFind { reverse: true }),
+            KeyCode::Char('%') if plain => Some(M::MatchPair),
+            KeyCode::Char('}') if plain => Some(M::ParagraphFwd),
+            KeyCode::Char('{') if plain => Some(M::ParagraphBack),
+            KeyCode::Char('d') if ctrl && !alt => Some(M::HalfPageDown),
+            KeyCode::Char('u') if ctrl && !alt => Some(M::HalfPageUp),
+            _ => None,
+        };
+        if let Some(m) = motion {
+            // `G` took its count as a line number; the others repeat.
+            let count = self.count.take().unwrap_or(1);
+            self.pending.clear();
+            self.run_motion(sh, buf, m, count, cx);
+            return VimOutcome::Handled;
+        }
+        // PageUp/PageDown: a page of lines (the last line stays on screen).
+        if let (KeyCode::PageUp | KeyCode::PageDown, true) = (key.code, plain) {
+            let count = self.count.take().unwrap_or(1);
+            self.pending.clear();
+            let page = cx.page.saturating_sub(1).max(1).saturating_mul(count);
+            let m = if key.code == KeyCode::PageUp {
+                M::Up
+            } else {
+                M::Down
+            };
+            self.run_motion(sh, buf, m, page, cx);
+            return VimOutcome::Handled;
+        }
+        match key.code {
+            KeyCode::Char('g') if plain => {
+                self.g_pending = true;
+                self.pending.push(key);
+                return VimOutcome::Handled;
+            }
+            KeyCode::Char(c @ ('f' | 'F' | 't' | 'T')) if plain => {
+                self.find_pending = Some((c.is_ascii_lowercase(), c.eq_ignore_ascii_case(&'t')));
+                self.pending.push(key);
+                return VimOutcome::Handled;
+            }
+            _ => {}
+        }
+        self.clear_pending();
         match key.code {
             KeyCode::Char('i') if plain => self.enter_insert(buf),
             KeyCode::Char('a') if plain => {
@@ -186,14 +311,6 @@ impl Vim {
                 }
                 self.enter_insert(buf);
             }
-            KeyCode::Char('h') if plain => self.horizontal(buf, false),
-            KeyCode::Left if plain => self.horizontal(buf, false),
-            KeyCode::Char('l') if plain => self.horizontal(buf, true),
-            KeyCode::Right if plain => self.horizontal(buf, true),
-            KeyCode::Char('j') if plain => self.vertical(buf, true),
-            KeyCode::Down if plain => self.vertical(buf, true),
-            KeyCode::Char('k') if plain => self.vertical(buf, false),
-            KeyCode::Up if plain => self.vertical(buf, false),
             KeyCode::Char('u') if plain => {
                 buf.undo();
                 self.after_history(buf);
@@ -206,6 +323,24 @@ impl Vim {
             _ => {}
         }
         VimOutcome::Handled
+    }
+
+    /// Moves the cursor by `m` (a failed motion changes nothing).
+    fn run_motion(
+        &mut self,
+        sh: &VimShared,
+        buf: &mut Buffer,
+        m: motion::Motion,
+        count: usize,
+        cx: &VimContext,
+    ) {
+        let cur = buf.cursor();
+        let want = self.curswant.unwrap_or(cur.col);
+        if let Some(t) = motion::target(buf, cur, want, m, count, sh.last_find, cx) {
+            buf.set_cursor(t.pos);
+            clamp_normal(buf);
+            self.curswant = t.curswant;
+        }
     }
 
     fn insert_key(&mut self, buf: &mut Buffer, key: KeyEvent, cx: &VimContext) -> VimOutcome {
@@ -261,7 +396,7 @@ impl Vim {
             self.group_open = true;
         }
         self.mode = Mode::Insert;
-        self.pending.clear();
+        self.clear_pending();
         self.curswant = None;
     }
 
@@ -291,34 +426,6 @@ impl Vim {
         buf.clear_selection();
         self.curswant = None;
         clamp_normal(buf);
-    }
-
-    /// `h` / `l`: one char along the line, never wrapping.
-    fn horizontal(&mut self, buf: &mut Buffer, right: bool) {
-        let c = buf.cursor();
-        let col = if right {
-            (c.col + 1).min(last_col(buf, c.line))
-        } else {
-            c.col.saturating_sub(1)
-        };
-        buf.set_cursor(Pos { line: c.line, col });
-        self.curswant = None;
-    }
-
-    /// `j` / `k`: one line, aiming for the remembered column.
-    fn vertical(&mut self, buf: &mut Buffer, down: bool) {
-        let c = buf.cursor();
-        let line = if down {
-            (c.line + 1).min(buf.line_count() - 1)
-        } else {
-            c.line.saturating_sub(1)
-        };
-        let want = self.curswant.unwrap_or(c.col);
-        buf.set_cursor(Pos {
-            line,
-            col: want.min(last_col(buf, line)),
-        });
-        self.curswant = Some(want);
     }
 }
 
