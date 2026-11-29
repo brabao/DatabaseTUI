@@ -191,6 +191,7 @@ impl App {
             t.title = name.clone();
             t.path = Some(path);
         }
+        self.remove_draft(id);
         self.refresh_files();
         self.set_status(trf(Msg::Saved, &[("name", &name)]), MessageLevel::Info);
     }

@@ -36,6 +36,28 @@ pub(super) const SESSION_FILE: &str = "session.toml";
 pub enum PersistCommand {
     /// Writes this text as `session.toml`.
     Session(String),
+    /// Writes `text` as `drafts/<key>.sql` (ignored for an unsafe `key`).
+    Draft {
+        /// Stable key of the tab.
+        key: String,
+        /// Its unsaved text.
+        text: String,
+    },
+    /// Deletes the draft of the tab with this key.
+    RemoveDraft(String),
+    /// Deletes every `*.sql` draft.
+    ClearDrafts,
+}
+
+/// Name of the drafts folder inside the data directory.
+pub(super) const DRAFTS_DIR: &str = "drafts";
+
+/// Whether `key` is safe as a draft file name (it never leaves the folder).
+pub(super) fn valid_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 /// Starts the persistence task writing into `data_dir`. It ends once the
@@ -55,23 +77,115 @@ async fn run(
     data_dir: PathBuf,
     events: Sender<AppEvent>,
 ) {
-    let mut session_failed = false;
-    while let Some(cmd) = rx.recv().await {
-        let PersistCommand::Session(mut text) = cmd;
-        // Only the newest of the snapshots already queued matters.
-        while let Ok(PersistCommand::Session(newer)) = rx.try_recv() {
-            text = newer;
+    let (mut session_failed, mut draft_failed) = (false, false);
+    while let Some(first) = rx.recv().await {
+        // Everything already queued is handled as one batch: only the newest
+        // session snapshot is written, drafts keep their order.
+        let mut batch = vec![first];
+        while let Ok(c) = rx.try_recv() {
+            batch.push(c);
         }
-        let path = data_dir.join(SESSION_FILE);
-        let res = tokio::task::spawn_blocking(move || write_atomic(&path, &text, ".tmp"))
-            .await
-            .unwrap_or_else(|e| Err(anyhow::anyhow!("session writer stopped: {e}")));
+        let mut session = None;
+        let mut rest = Vec::new();
+        for c in batch {
+            match c {
+                PersistCommand::Session(text) => session = Some(text),
+                other => rest.push(other),
+            }
+        }
+        if let Some(text) = session {
+            let path = data_dir.join(SESSION_FILE);
+            let res = blocking(move || write_atomic(&path, &text, ".tmp")).await;
+            report(res, &mut session_failed, &events);
+        }
+        if !rest.is_empty() {
+            let dir = data_dir.join(DRAFTS_DIR);
+            let res = blocking(move || apply_drafts(&dir, rest)).await;
+            report(res, &mut draft_failed, &events);
+        }
+    }
+}
+
+/// Runs `f` on a blocking thread.
+async fn blocking<F>(f: F) -> anyhow::Result<()>
+where
+    F: FnOnce() -> anyhow::Result<()> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("writer stopped: {e}")))
+}
+
+/// Reports the first failure of each kind (`failed` remembers it).
+fn report(res: anyhow::Result<()>, failed: &mut bool, events: &Sender<AppEvent>) {
+    if let Err(e) = res {
+        if !std::mem::replace(failed, true) {
+            let _ = events.send(AppEvent::PersistError(format!("{e:#}")));
+        }
+    }
+}
+
+/// Applies draft commands in order inside `dir`; keeps going after an
+/// error and returns the first one.
+fn apply_drafts(dir: &Path, cmds: Vec<PersistCommand>) -> anyhow::Result<()> {
+    let mut first_err = None;
+    for c in cmds {
+        let res = match c {
+            PersistCommand::Draft { key, text } if valid_key(&key) => write_draft(dir, &key, &text),
+            PersistCommand::RemoveDraft(key) if valid_key(&key) => {
+                ignore_missing(std::fs::remove_file(dir.join(format!("{key}.sql"))))
+            }
+            PersistCommand::ClearDrafts => clear_drafts(dir),
+            _ => Ok(()),
+        };
         if let Err(e) = res {
-            if !std::mem::replace(&mut session_failed, true) {
-                let _ = events.send(AppEvent::PersistError(format!("{e:#}")));
+            first_err.get_or_insert(e);
+        }
+    }
+    first_err.map_or(Ok(()), Err)
+}
+
+fn ignore_missing(r: std::io::Result<()>) -> anyhow::Result<()> {
+    match r {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+fn write_draft(dir: &Path, key: &str, text: &str) -> anyhow::Result<()> {
+    create_private_dir(dir)?;
+    write_atomic(&dir.join(format!("{key}.sql")), text, ".tmp")
+}
+
+/// Creates `dir` (and parents) with mode 0700 on unix.
+fn create_private_dir(dir: &Path) -> anyhow::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(dir)
+        .with_context(|| format!("cannot create {}", dir.display()))
+}
+
+fn clear_drafts(dir: &Path) -> anyhow::Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut first_err = None;
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.extension().is_some_and(|x| x == "sql") {
+            if let Err(e) = ignore_missing(std::fs::remove_file(&p)) {
+                first_err.get_or_insert(e);
             }
         }
     }
+    first_err.map_or(Ok(()), Err)
 }
 
 /// Writes `text` to `path` through a temporary file in the same directory
@@ -149,16 +263,112 @@ impl App {
     /// last time, and restarts the [`AUTOSAVE_EVERY`] countdown.
     pub fn autosave_now(&mut self) {
         self.next_autosave = Instant::now() + AUTOSAVE_EVERY;
-        if !self.session_writable {
-            return;
-        }
         let Some(tx) = self.persist.as_ref() else {
             return;
         };
+        for t in self.tabs.iter_mut() {
+            let version = t.buffer.version();
+            if t.buffer.is_dirty() {
+                if t.draft_version != Some(version) {
+                    let cmd = PersistCommand::Draft {
+                        key: t.key.clone(),
+                        text: t.buffer.text(),
+                    };
+                    if tx.send(cmd).is_ok() {
+                        t.draft_version = Some(version);
+                    }
+                }
+            } else if t.draft_version.is_some()
+                && tx.send(PersistCommand::RemoveDraft(t.key.clone())).is_ok()
+            {
+                t.draft_version = None;
+            }
+        }
+        if !self.session_writable {
+            return;
+        }
         let text = session::to_toml(&self.session_state());
         if text != self.last_session && tx.send(PersistCommand::Session(text.clone())).is_ok() {
             self.last_session = text;
         }
+    }
+
+    /// Deletes the draft of tab `id` (when one was written), e.g. after
+    /// saving or closing it.
+    pub(super) fn remove_draft(&mut self, id: u64) {
+        let Some(t) = self.tabs.get_mut(id) else {
+            return;
+        };
+        if t.draft_version.take().is_some() {
+            if let Some(tx) = self.persist.as_ref() {
+                let _ = tx.send(PersistCommand::RemoveDraft(t.key.clone()));
+            }
+        }
+    }
+
+    /// Reads `dir`'s drafts: those of an open tab (same key) replace its
+    /// text (one undo step; the tab turns dirty), the others open as
+    /// consoles. Used drafts are deleted, or kept and tracked when they
+    /// belong to a tab. Says how many tabs were recovered.
+    pub(super) fn recover_drafts(&mut self, dir: &Path) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut found: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                let key = p.file_stem()?.to_str()?.to_string();
+                (p.extension()? == "sql" && valid_key(&key)).then_some((key, p))
+            })
+            .collect();
+        found.sort();
+        let active = self.tabs.active_index();
+        let mut recovered = 0usize;
+        for (key, path) in found {
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue; // unreadable: left alone
+            };
+            if let Some(t) = self.tabs.iter_mut().find(|t| t.key == key) {
+                if t.buffer.text() == text {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+                t.buffer.replace_all(&text);
+                // The file stays until the tab is saved or closed.
+                t.draft_version = Some(t.buffer.version());
+                recovered += 1;
+                continue;
+            }
+            if text.is_empty() {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+            self.open_recovered_console(&text);
+            let _ = std::fs::remove_file(&path);
+            recovered += 1;
+        }
+        self.tabs.set_active(active);
+        if recovered > 0 {
+            self.warn(trf(Msg::DraftsRecovered, &[("n", &recovered)]));
+        }
+    }
+
+    /// Shows `text` in a console: the lone untouched one when that is all
+    /// there is, a new one otherwise.
+    fn open_recovered_console(&mut self, text: &str) {
+        let blank = self.tabs.len() == 1
+            && self
+                .tabs
+                .iter()
+                .all(|t| t.path.is_none() && !t.buffer.is_dirty() && t.buffer.text().is_empty());
+        if blank {
+            if let Some(t) = self.tabs.iter_mut().next() {
+                t.buffer.replace_all(text);
+                return;
+            }
+        }
+        self.tabs.open_console_with(text);
     }
 
     /// Writes the session right away on the UI thread (a small write the
@@ -352,6 +562,78 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+    }
+
+    #[test]
+    fn draft_write_remove_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let drafts = data.join(DRAFTS_DIR);
+        let draft = |key: &str, text: &str| PersistCommand::Draft {
+            key: key.into(),
+            text: text.into(),
+        };
+        let events = run_task(
+            data.clone(),
+            vec![
+                draft("a1", "select 1"),
+                draft("a1", "select 2"),
+                draft("b_2-x", "select 3"),
+                draft("../x", "evil"),
+                draft("", "empty"),
+                draft("c.d", "dot"),
+            ],
+        );
+        assert!(events.is_empty(), "{events:?}");
+        let a = drafts.join("a1.sql");
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "select 2");
+        assert_eq!(
+            std::fs::read_to_string(drafts.join("b_2-x.sql")).unwrap(),
+            "select 3"
+        );
+        // Invalid keys never write anything, inside or outside the folder.
+        assert!(!data.join("x.sql").exists());
+        let mut names: Vec<_> = std::fs::read_dir(&drafts)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["a1.sql", "b_2-x.sql"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&a), 0o600);
+            assert_eq!(mode(&drafts), 0o700);
+        }
+
+        run_task(data.clone(), vec![PersistCommand::RemoveDraft("a1".into())]);
+        assert!(!a.exists());
+        assert!(drafts.join("b_2-x.sql").exists());
+
+        std::fs::write(drafts.join("keep.txt"), "x").unwrap();
+        run_task(data, vec![PersistCommand::ClearDrafts]);
+        assert!(!drafts.join("b_2-x.sql").exists());
+        assert!(drafts.join("keep.txt").exists());
+    }
+
+    #[test]
+    fn draft_then_clear_in_one_burst_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        run_task(
+            data.clone(),
+            vec![
+                PersistCommand::Draft {
+                    key: "k".into(),
+                    text: "t".into(),
+                },
+                PersistCommand::Session("version = 1\n".into()),
+                PersistCommand::ClearDrafts,
+            ],
+        );
+        assert!(!data.join(DRAFTS_DIR).join("k.sql").exists());
+        assert!(data.join(SESSION_FILE).exists());
     }
 
     #[test]

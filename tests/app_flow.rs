@@ -1858,3 +1858,130 @@ fn autosave_writes_session_file() {
     assert_eq!(s.tabs[0].key, t.app.tabs().active().key);
     assert_eq!(t.app.session_state(), s);
 }
+
+fn drafts_dir(t: &TestApp) -> PathBuf {
+    AppPaths::under(t.tmp.path())
+        .unwrap()
+        .data_dir
+        .join("drafts")
+}
+
+/// Names of the `*.sql` files in the drafts folder.
+fn draft_files(t: &TestApp) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(drafts_dir(t))
+        .map(|d| {
+            d.map(|e| e.unwrap().file_name().into_string().unwrap())
+                .filter(|n| n.ends_with(".sql"))
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// Waits (bounded) until `cond` holds, polling the filesystem.
+fn wait_until(what: &str, cond: impl Fn() -> bool) {
+    let start = std::time::Instant::now();
+    while !cond() {
+        assert!(start.elapsed() < TIMEOUT, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+impl TestApp {
+    /// Simulates a crash: the app is dropped without `shutdown`, then a new
+    /// one starts over the same directories.
+    fn crash(self) -> TestApp {
+        let TestApp { app, rx, _rt, tmp } = self;
+        drop(app);
+        drop(rx);
+        let paths = AppPaths::under(tmp.path()).unwrap();
+        let settings = Settings {
+            clipboard: ClipboardMode::Osc52,
+            ..Settings::default()
+        };
+        let (tx, new_rx) = mpsc::channel();
+        let app = App::new(paths, settings, _rt.handle().clone(), tx).unwrap();
+        TestApp {
+            app,
+            rx: new_rx,
+            _rt,
+            tmp,
+        }
+    }
+}
+
+#[test]
+fn draft_recovered_after_crash() {
+    let mut t = TestApp::new();
+    t.key(KeyCode::Left, KeyModifiers::ALT);
+    t.plain(KeyCode::Enter);
+    assert_eq!(t.app.tabs().active().title, "a.sql");
+    t.type_str("-- novo");
+    t.app.autosave_now();
+    let draft = drafts_dir(&t).join(format!("{}.sql", t.app.tabs().active().key));
+    let session = session_path(&t);
+    wait_until("draft and session files", || {
+        draft.exists() && session.exists()
+    });
+
+    let mut t = t.crash();
+    let tab = t.app.tabs().active();
+    assert_eq!(tab.title, "a.sql");
+    assert!(tab.buffer.text().contains("-- novo"));
+    assert!(tab.buffer.is_dirty());
+    assert!(status_is(&t.app, &trf(Msg::DraftsRecovered, &[("n", &1)])));
+    // One undo step back to what is on disk.
+    t.key(KeyCode::Char('z'), KeyModifiers::CONTROL);
+    assert_eq!(t.app.tabs().active().buffer.text(), "select 1;\n");
+}
+
+#[test]
+fn orphan_draft_opens_as_console() {
+    let t = TestApp::new();
+    let t = t.restart(|p| {
+        let d = p.data_dir.join("drafts");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("tx.sql"), "select 9").unwrap();
+        // Not a draft: wrong extension and an unsafe name.
+        std::fs::write(d.join("tx.txt"), "no").unwrap();
+        std::fs::write(d.join("a b.sql"), "no").unwrap();
+    });
+    let texts: Vec<String> = t.app.tabs().iter().map(|t| t.buffer.text()).collect();
+    assert_eq!(texts, ["select 9"]);
+    let tab = t.app.tabs().active();
+    assert!(tab.path.is_none());
+    assert!(tab.buffer.is_dirty());
+    assert!(status_is(&t.app, &trf(Msg::DraftsRecovered, &[("n", &1)])));
+    // The old draft is gone; the tab is draft-tracked again from scratch.
+    assert!(!drafts_dir(&t).join("tx.sql").exists());
+}
+
+#[test]
+fn clean_quit_and_save_remove_drafts() {
+    let mut t = TestApp::new();
+    t.key(KeyCode::Left, KeyModifiers::ALT);
+    t.plain(KeyCode::Enter);
+    t.type_str("-- x");
+    t.app.autosave_now();
+    let name = format!("{}.sql", t.app.tabs().active().key);
+    let path = drafts_dir(&t).join(&name);
+    wait_until("draft", || path.exists());
+    t.key(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    wait_until("draft removal after save", || !path.exists());
+
+    // A console draft, then a normal shutdown.
+    t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    t.type_str("select 5");
+    t.app.autosave_now();
+    wait_until("console draft", || !draft_files(&t).is_empty());
+    let dir = drafts_dir(&t);
+    let TestApp { app, _rt, .. } = t;
+    wait_all(&_rt, app.shutdown());
+    let left: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|n| n.to_string_lossy().ends_with(".sql"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
