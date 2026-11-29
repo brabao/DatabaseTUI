@@ -128,7 +128,21 @@ impl Action {
         Action::Replace,
     ];
 
-    /// The translated description of the action.
+    /// Description in the help and the README, where related actions share
+    /// one row: the focus cycle (`Tab / Shift+Tab`) and the focus moves
+    /// (`Alt+←→↑↓`). Any other action uses its [`Action::title`].
+    pub fn help_title(self) -> Msg {
+        match self {
+            Action::FocusNext | Action::FocusPrev => Msg::KeyFocusCycle,
+            Action::FocusLeft | Action::FocusRight | Action::FocusUp | Action::FocusDown => {
+                Msg::KeyFocusMove
+            }
+            other => other.title(),
+        }
+    }
+
+    /// The translated description of the action, distinct for every action
+    /// (the palette lists them all).
     pub fn title(self) -> Msg {
         match self {
             Action::Run => Msg::KeyRun,
@@ -146,10 +160,12 @@ impl Action {
             Action::ToggleResult => Msg::KeyToggleResult,
             Action::ToggleOutput => Msg::KeyToggleOutput,
             Action::Fullscreen => Msg::KeyFullscreen,
-            Action::FocusNext | Action::FocusPrev => Msg::KeyFocusCycle,
-            Action::FocusLeft | Action::FocusRight | Action::FocusUp | Action::FocusDown => {
-                Msg::KeyFocusMove
-            }
+            Action::FocusNext => Msg::KeyFocusNext,
+            Action::FocusPrev => Msg::KeyFocusPrev,
+            Action::FocusLeft => Msg::KeyFocusLeft,
+            Action::FocusRight => Msg::KeyFocusRight,
+            Action::FocusUp => Msg::KeyFocusUp,
+            Action::FocusDown => Msg::KeyFocusDown,
             Action::BackToEditor => Msg::KeyBackToEditor,
             Action::OutputFilter => Msg::KeyOutputFilter,
             Action::OutputSearch => Msg::KeyOutputSearch,
@@ -514,7 +530,7 @@ pub fn status_hint() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::i18n::{init, tr, Locale};
+    use crate::i18n::{init, text, tr, Locale};
 
     fn ev(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, mods)
@@ -572,6 +588,18 @@ mod tests {
             (Scope::Global, _) | (_, Scope::Global) => true,
             (Scope::OutsideEditor, _) | (_, Scope::OutsideEditor) => true,
             (Scope::Panel(x), Scope::Panel(y)) => x == y,
+        }
+    }
+
+    #[test]
+    fn palette_titles_are_distinct_in_every_locale() {
+        for locale in [Locale::En, Locale::PtBr] {
+            for (i, a) in Action::ALL.iter().enumerate() {
+                for b in &Action::ALL[i + 1..] {
+                    let (ta, tb) = (text(locale, a.title()), text(locale, b.title()));
+                    assert_ne!(ta, tb, "{a:?} / {b:?} in {locale:?}");
+                }
+            }
         }
     }
 

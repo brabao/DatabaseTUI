@@ -164,6 +164,18 @@ pub enum Msg {
     KeyFocusCycle,
     /// Key help: move focus.
     KeyFocusMove,
+    /// Palette: focus the next panel.
+    KeyFocusNext,
+    /// Palette: focus the previous panel.
+    KeyFocusPrev,
+    /// Palette: focus the panel to the left.
+    KeyFocusLeft,
+    /// Palette: focus the panel to the right.
+    KeyFocusRight,
+    /// Palette: focus the panel above.
+    KeyFocusUp,
+    /// Palette: focus the panel below.
+    KeyFocusDown,
     /// Key help: back to editor.
     KeyBackToEditor,
     /// Help section title of the global shortcuts.
@@ -388,7 +400,7 @@ pub fn tr(msg: Msg) -> &'static str {
 }
 
 /// The text of `msg` in locale `l`.
-fn text(l: Locale, msg: Msg) -> &'static str {
+pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
     match (l, msg) {
         (Locale::En, Msg::FormatText) => "Aligned text",
         (Locale::PtBr, Msg::FormatText) => "Texto alinhado",
@@ -504,6 +516,18 @@ fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::KeyFocusCycle) => "Mudar foco (fora do editor)",
         (Locale::En, Msg::KeyFocusMove) => "Move focus",
         (Locale::PtBr, Msg::KeyFocusMove) => "Mover foco",
+        (Locale::En, Msg::KeyFocusNext) => "Focus next panel",
+        (Locale::PtBr, Msg::KeyFocusNext) => "Focar o próximo painel",
+        (Locale::En, Msg::KeyFocusPrev) => "Focus previous panel",
+        (Locale::PtBr, Msg::KeyFocusPrev) => "Focar o painel anterior",
+        (Locale::En, Msg::KeyFocusLeft) => "Focus panel to the left",
+        (Locale::PtBr, Msg::KeyFocusLeft) => "Focar o painel à esquerda",
+        (Locale::En, Msg::KeyFocusRight) => "Focus panel to the right",
+        (Locale::PtBr, Msg::KeyFocusRight) => "Focar o painel à direita",
+        (Locale::En, Msg::KeyFocusUp) => "Focus panel above",
+        (Locale::PtBr, Msg::KeyFocusUp) => "Focar o painel acima",
+        (Locale::En, Msg::KeyFocusDown) => "Focus panel below",
+        (Locale::PtBr, Msg::KeyFocusDown) => "Focar o painel abaixo",
         (Locale::En, Msg::KeyBackToEditor) => "Back to editor",
         (Locale::PtBr, Msg::KeyBackToEditor) => "Voltar ao editor",
         (Locale::En, Msg::HelpGlobal) => "Global",
