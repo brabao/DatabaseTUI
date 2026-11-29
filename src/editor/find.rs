@@ -69,6 +69,9 @@ pub struct FindState {
     /// Byte offset where incremental search starts: the selection start
     /// (or the cursor) when the bar first looked at the buffer.
     origin: Option<usize>,
+    /// Buffer version `origin` was taken at: a different version (replace,
+    /// undo/redo) makes `refresh` take a new origin.
+    origin_version: u64,
     /// Buffer version and query `matches` were computed for.
     seen: Option<(u64, SearchQuery)>,
 }
@@ -95,6 +98,7 @@ impl FindState {
             error: None,
             more: false,
             origin: None,
+            origin_version: 0,
             seen: None,
         }
     }
@@ -105,11 +109,13 @@ impl FindState {
     }
 
     /// Recomputes the matches when the buffer or the query changed, and
-    /// which of them is selected in the buffer. The first call also fixes
-    /// where incremental search starts.
+    /// which of them is selected in the buffer. The first call, and the first
+    /// after the buffer text changed (replace, undo/redo), also fix where
+    /// incremental search starts.
     pub fn refresh(&mut self, buf: &Buffer) {
-        if self.origin.is_none() {
+        if self.origin.is_none() || self.origin_version != buf.version() {
             self.origin = Some(anchor_byte(buf));
+            self.origin_version = buf.version();
         }
         let fresh = self
             .seen
@@ -317,7 +323,11 @@ impl FindState {
     fn toggle(&mut self, buf: &mut Buffer, flag: impl FnOnce(&mut SearchQuery) -> &mut bool) {
         let f = flag(&mut self.query);
         *f = !*f;
-        self.search_incremental(buf);
+        self.refresh(buf);
+        // The selected occurrence still matching keeps the cursor put.
+        if self.current.is_none() {
+            self.search_incremental(buf);
+        }
     }
 
     /// Inserts pasted text in the active field: only its first line, since
@@ -517,6 +527,60 @@ mod tests {
             assert_eq!(st.handle_key(k, &mut b), FindOutcome::NotHandled, "{k:?}");
         }
         assert_eq!(st.handle_key(key(KeyCode::Esc), &mut b), FindOutcome::Close);
+    }
+
+    #[test]
+    fn origin_follows_replace_and_undo() {
+        let mut b = Buffer::from_text("x x x");
+        let mut st = FindState::new(true, "x");
+        st.replace = "y".into();
+        st.next(&mut b);
+        st.replace_current(&mut b);
+        assert_eq!(b.text(), "y x x");
+        assert_eq!(selected(&b), Some((p(0, 2), p(0, 3))));
+        st.handle_key(key(KeyCode::Char('x')), &mut b);
+        st.handle_key(key(KeyCode::Backspace), &mut b);
+        assert_eq!(selected(&b), Some((p(0, 2), p(0, 3))));
+        // Undo with the bar open: the search restarts from the cursor undo
+        // left (the replaced match is selected again, at column 0), not from
+        // the earlier origin.
+        assert!(b.undo());
+        assert_eq!(b.text(), "x x x");
+        st.handle_key(key(KeyCode::Char('x')), &mut b);
+        st.handle_key(key(KeyCode::Backspace), &mut b);
+        assert_eq!(selected(&b), Some((p(0, 0), p(0, 1))));
+        b.set_cursor(p(0, 4));
+        assert!(b.redo());
+        st.handle_key(key(KeyCode::Char('x')), &mut b);
+        st.handle_key(key(KeyCode::Backspace), &mut b);
+        assert_eq!(selected(&b), Some((p(0, 2), p(0, 3))));
+    }
+
+    #[test]
+    fn origin_moves_past_an_earlier_match_after_replace() {
+        let mut b = Buffer::from_text("x x x");
+        let mut st = FindState::new(true, "x");
+        st.replace = "y".into();
+        st.next(&mut b);
+        st.next(&mut b);
+        st.replace_current(&mut b);
+        assert_eq!(b.text(), "x y x");
+        assert_eq!(selected(&b), Some((p(0, 4), p(0, 5))));
+        st.handle_key(key(KeyCode::Char('x')), &mut b);
+        st.handle_key(key(KeyCode::Backspace), &mut b);
+        assert_eq!(selected(&b), Some((p(0, 4), p(0, 5))));
+    }
+
+    #[test]
+    fn toggling_option_keeps_cursor_on_current_match() {
+        let mut b = Buffer::from_text("ab ab");
+        let mut st = FindState::new(false, "ab");
+        st.next(&mut b);
+        st.next(&mut b);
+        assert_eq!(selected(&b), Some((p(0, 3), p(0, 5))));
+        st.handle_key(alt('w'), &mut b);
+        assert_eq!(selected(&b), Some((p(0, 3), p(0, 5))));
+        assert_eq!(st.current, Some(1));
     }
 
     #[test]

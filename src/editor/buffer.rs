@@ -8,6 +8,7 @@
 use std::borrow::Cow;
 
 use ropey::Rope;
+use unicode_width::UnicodeWidthChar;
 
 /// A position in the buffer: zero-based line and char column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -47,15 +48,46 @@ pub enum Motion {
     DocEnd,
 }
 
-/// One undoable text replacement: `removed` was replaced by `inserted` at
-/// char index `at`.
+/// One text replacement: `removed` was replaced by `inserted` at char
+/// index `at`.
 #[derive(Debug, Clone)]
 struct Edit {
     at: usize,
     removed: String,
     inserted: String,
+}
+
+/// One undo step: the edits of a single user action (or of a whole undo
+/// group), with the cursor and selection around them.
+#[derive(Debug, Clone)]
+struct Step {
+    edits: Vec<Edit>,
     cursor_before: Pos,
     cursor_after: Pos,
+    anchor_before: Option<Pos>,
+}
+
+/// Display width of `c` in cells; control chars count as one cell.
+fn cell_width(c: char) -> usize {
+    c.width().unwrap_or(1)
+}
+
+/// Cells `c` takes when it starts at display column `at`: a tab runs to the
+/// next multiple of `tab`, anything else is its [`cell_width`].
+pub(crate) fn cell_width_at(c: char, at: usize, tab: usize) -> usize {
+    if c == '\t' {
+        tab - at % tab
+    } else {
+        cell_width(c)
+    }
+}
+
+/// Display column of char column `col` within `line`, expanding tabs to
+/// multiples of `tab`.
+pub(crate) fn display_col(line: &str, col: usize, tab: usize) -> usize {
+    line.chars()
+        .take(col)
+        .fold(0, |at, c| at + cell_width_at(c, at, tab))
 }
 
 /// An editable text buffer.
@@ -65,12 +97,16 @@ pub struct Buffer {
     cursor: Pos,
     anchor: Option<Pos>,
     desired_col: Option<usize>,
-    undo: Vec<Edit>,
-    redo: Vec<Edit>,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
     /// Undo-stack depth at the last save; `None` if that state is unreachable.
     saved: Option<usize>,
     /// True while the last edit was a lone char insert that the next one may extend.
     typing_open: bool,
+    /// Nesting depth of `begin_group` calls.
+    group_depth: usize,
+    /// Whether the open group already pushed its undo step.
+    group_started: bool,
     version: u64,
     tab_width: usize,
     /// Whether `insert_tab` inserts a tab character instead of spaces.
@@ -109,6 +145,8 @@ impl Buffer {
             redo: Vec::new(),
             saved: Some(0),
             typing_open: false,
+            group_depth: 0,
+            group_started: false,
             version: 0,
             tab_width: 4,
             indent_tabs: false,
@@ -137,7 +175,8 @@ impl Buffer {
         }
     }
 
-    fn line_len(&self, i: usize) -> usize {
+    /// Length of line `i` in chars, without its `\n`; 0 if out of range.
+    pub fn line_len(&self, i: usize) -> usize {
         match self.rope.get_line(i) {
             Some(l) => {
                 let n = l.len_chars();
@@ -165,12 +204,14 @@ impl Buffer {
         }
     }
 
-    fn char_idx(&self, p: Pos) -> usize {
+    /// Char index of `p` (clamped to the text).
+    pub fn char_index(&self, p: Pos) -> usize {
         let p = self.clamp(p);
         self.rope.line_to_char(p.line) + p.col
     }
 
-    fn pos_of_char(&self, idx: usize) -> Pos {
+    /// Position of char index `idx` (clamped to the text).
+    pub fn pos_at_char(&self, idx: usize) -> Pos {
         let idx = idx.min(self.rope.len_chars());
         let line = self.rope.char_to_line(idx);
         Pos {
@@ -215,7 +256,7 @@ impl Buffer {
     /// Selects the whole text, leaving the cursor at the end.
     pub fn select_all(&mut self) {
         self.anchor = Some(Pos::default());
-        self.cursor = self.pos_of_char(self.rope.len_chars());
+        self.cursor = self.pos_at_char(self.rope.len_chars());
         self.desired_col = None;
         self.typing_open = false;
     }
@@ -225,20 +266,20 @@ impl Buffer {
         let (s, e) = self.selection()?;
         Some(
             self.rope
-                .slice(self.char_idx(s)..self.char_idx(e))
+                .slice(self.char_index(s)..self.char_index(e))
                 .to_string(),
         )
     }
 
     /// Byte offset of `p` (clamped) in the text.
     pub fn byte_offset(&self, p: Pos) -> usize {
-        self.rope.char_to_byte(self.char_idx(p))
+        self.rope.char_to_byte(self.char_index(p))
     }
 
     /// Position of the char containing byte offset `b` (clamped to the text).
     pub fn pos_at_byte(&self, b: usize) -> Pos {
         let b = b.min(self.rope.len_bytes());
-        self.pos_of_char(self.rope.byte_to_char(b))
+        self.pos_at_char(self.rope.byte_to_char(b))
     }
 
     /// Tab width used by [`Buffer::insert_tab`] (default 4).
@@ -275,6 +316,7 @@ impl Buffer {
     ) {
         let removed = self.rope.slice(at..at + remove_len).to_string();
         let cursor_before = self.cursor;
+        let anchor_before = self.anchor;
         if remove_len > 0 {
             self.rope.remove(at..at + remove_len);
         }
@@ -282,20 +324,32 @@ impl Buffer {
             self.rope.insert(at, insert);
         }
         self.version += 1;
-        let cursor_after = self.pos_of_char(cursor_idx);
+        let cursor_after = self.pos_at_char(cursor_idx);
         self.cursor = cursor_after;
         self.anchor = None;
         self.desired_col = None;
 
         let merge = coalesce
+            && self.group_depth == 0
             && self.typing_open
-            && self
-                .undo
-                .last()
-                .is_some_and(|l| l.removed.is_empty() && l.at + l.inserted.chars().count() == at);
+            && self.undo.last().is_some_and(|l| {
+                l.edits.len() == 1
+                    && l.edits[0].removed.is_empty()
+                    && l.edits[0].at + l.edits[0].inserted.chars().count() == at
+            });
+        let new = Edit {
+            at,
+            removed,
+            inserted: insert.to_owned(),
+        };
         if merge {
             if let Some(last) = self.undo.last_mut() {
-                last.inserted.push_str(insert);
+                last.edits[0].inserted.push_str(insert);
+                last.cursor_after = cursor_after;
+            }
+        } else if self.group_depth > 0 && self.group_started {
+            if let Some(last) = self.undo.last_mut() {
+                last.edits.push(new);
                 last.cursor_after = cursor_after;
             }
         } else {
@@ -303,13 +357,13 @@ impl Buffer {
             if self.saved.is_some_and(|s| s > self.undo.len()) {
                 self.saved = None;
             }
-            self.undo.push(Edit {
-                at,
-                removed,
-                inserted: insert.to_owned(),
+            self.undo.push(Step {
+                edits: vec![new],
                 cursor_before,
                 cursor_after,
+                anchor_before,
             });
+            self.group_started = self.group_depth > 0;
         }
         self.typing_open = coalesce;
     }
@@ -317,7 +371,7 @@ impl Buffer {
     /// Replaces the range `start..end` (clamped, order-insensitive) with
     /// `text` as a single undo step; the cursor lands after the new text.
     pub fn replace_range(&mut self, start: Pos, end: Pos, text: &str) {
-        let (a, b) = (self.char_idx(start), self.char_idx(end));
+        let (a, b) = (self.char_index(start), self.char_index(end));
         let (a, b) = (a.min(b), a.max(b));
         let text = normalize(text);
         if a == b && text.is_empty() {
@@ -342,13 +396,68 @@ impl Buffer {
         }
     }
 
+    /// Opens an undo group: until the matching [`Buffer::end_group`], every
+    /// edit joins one undo step. Groups nest; an empty group adds no step.
+    pub fn begin_group(&mut self) {
+        if self.group_depth == 0 {
+            self.group_started = false;
+            self.typing_open = false;
+        }
+        self.group_depth += 1;
+    }
+
+    /// Closes the innermost undo group (no-op when none is open).
+    pub fn end_group(&mut self) {
+        self.group_depth = self.group_depth.saturating_sub(1);
+        if self.group_depth == 0 {
+            self.group_started = false;
+            self.typing_open = false;
+        }
+    }
+
+    /// Whether an undo group is open.
+    pub fn in_group(&self) -> bool {
+        self.group_depth > 0
+    }
+
+    /// Number of chars in the text.
+    pub fn len_chars(&self) -> usize {
+        self.rope.len_chars()
+    }
+
+    /// The char at char index `idx`, if in range.
+    pub fn char_at(&self, idx: usize) -> Option<char> {
+        self.rope.get_char(idx)
+    }
+
+    /// The text between char indices `a` and `b` (clamped, any order).
+    pub fn slice_chars(&self, a: usize, b: usize) -> String {
+        let len = self.rope.len_chars();
+        let (a, b) = (a.min(len), b.min(len));
+        self.rope.slice(a.min(b)..a.max(b)).to_string()
+    }
+
+    /// Replaces the chars between `a` and `b` (clamped, any order) with
+    /// `text` as one edit; the cursor goes to char index `cursor` of the new
+    /// text (clamped).
+    pub fn replace_chars(&mut self, a: usize, b: usize, text: &str, cursor: usize) {
+        let len = self.rope.len_chars();
+        let (a, b) = (a.min(len), b.min(len));
+        let (a, b) = (a.min(b), a.max(b));
+        let text = normalize(text);
+        if a == b && text.is_empty() {
+            return;
+        }
+        self.edit(a, b - a, &text, cursor, false);
+    }
+
     /// Char range to replace for a typing-style edit: the selection, or an
     /// empty range at the cursor.
     fn target_range(&self) -> (usize, usize) {
         match self.selection() {
-            Some((s, e)) => (self.char_idx(s), self.char_idx(e)),
+            Some((s, e)) => (self.char_index(s), self.char_index(e)),
             None => {
-                let i = self.char_idx(self.cursor);
+                let i = self.char_index(self.cursor);
                 (i, i)
             }
         }
@@ -371,7 +480,7 @@ impl Buffer {
     /// Inserts a newline, copying the current line's indentation.
     pub fn newline(&mut self) {
         let (a, b) = self.target_range();
-        let start = self.pos_of_char(a);
+        let start = self.pos_at_char(a);
         let indent: String = self
             .line(start.line)
             .chars()
@@ -406,7 +515,8 @@ impl Buffer {
     /// Inserts spaces up to the next multiple of the tab width.
     pub fn insert_tab(&mut self) {
         let (a, b) = self.target_range();
-        let col = self.pos_of_char(a).col;
+        let start = self.pos_at_char(a);
+        let col = display_col(&self.line(start.line), start.col, self.tab_width);
         if self.indent_tabs {
             self.edit(a, b - a, "\t", a + 1, false);
             return;
@@ -449,7 +559,7 @@ impl Buffer {
 
     /// Computes where `m` leads, plus the desired column to remember.
     fn motion_target(&self, m: Motion) -> (Pos, Option<usize>) {
-        let idx = self.char_idx(self.cursor);
+        let idx = self.char_index(self.cursor);
         let len = self.rope.len_chars();
         let Pos { line, col } = self.cursor;
         let last = self.line_count() - 1;
@@ -462,8 +572,8 @@ impl Buffer {
             (p, Some(want))
         };
         match m {
-            Motion::Left => (self.pos_of_char(idx.saturating_sub(1)), None),
-            Motion::Right => (self.pos_of_char((idx + 1).min(len)), None),
+            Motion::Left => (self.pos_at_char(idx.saturating_sub(1)), None),
+            Motion::Right => (self.pos_at_char((idx + 1).min(len)), None),
             Motion::Up if line == 0 => (Pos::default(), None),
             Motion::Up => vertical(line - 1),
             Motion::Down if line == last => (
@@ -474,7 +584,15 @@ impl Buffer {
                 None,
             ),
             Motion::Down => vertical(line + 1),
+            Motion::PageUp(_) if line == 0 => (Pos::default(), None),
             Motion::PageUp(n) => vertical(line.saturating_sub(n)),
+            Motion::PageDown(_) if line == last => (
+                Pos {
+                    line,
+                    col: self.line_len(line),
+                },
+                None,
+            ),
             Motion::PageDown(n) => vertical((line + n).min(last)),
             Motion::WordLeft => {
                 let mut i = idx;
@@ -484,7 +602,7 @@ impl Buffer {
                         i -= 1;
                     }
                 }
-                (self.pos_of_char(i), None)
+                (self.pos_at_char(i), None)
             }
             Motion::WordRight => {
                 let mut i = idx;
@@ -494,7 +612,7 @@ impl Buffer {
                         i += 1;
                     }
                 }
-                (self.pos_of_char(i), None)
+                (self.pos_at_char(i), None)
             }
             Motion::LineStart => {
                 let first = self
@@ -502,7 +620,11 @@ impl Buffer {
                     .chars()
                     .take_while(|c| c.is_whitespace())
                     .count();
-                let col = if col == first { 0 } else { first };
+                let col = if col == first || first == self.line_len(line) {
+                    0
+                } else {
+                    first
+                };
                 (Pos { line, col }, None)
             }
             Motion::LineEnd => (
@@ -513,7 +635,7 @@ impl Buffer {
                 None,
             ),
             Motion::DocStart => (Pos::default(), None),
-            Motion::DocEnd => (self.pos_of_char(len), None),
+            Motion::DocEnd => (self.pos_at_char(len), None),
         }
     }
 
@@ -533,33 +655,45 @@ impl Buffer {
             self.rope.insert(e.at, insert);
         }
         self.version += 1;
-        self.cursor = self.clamp(if forward {
-            e.cursor_after
-        } else {
-            e.cursor_before
-        });
-        self.anchor = None;
-        self.desired_col = None;
+    }
+
+    /// Closes any open group and the typing run before undo/redo.
+    fn close_for_history(&mut self) {
+        self.group_depth = 0;
+        self.group_started = false;
         self.typing_open = false;
     }
 
-    /// Undoes the last step; returns `false` if there is nothing to undo.
+    /// Undoes the last step, restoring the cursor and selection it started
+    /// from; returns `false` if there is nothing to undo.
     pub fn undo(&mut self) -> bool {
-        let Some(e) = self.undo.pop() else {
+        self.close_for_history();
+        let Some(step) = self.undo.pop() else {
             return false;
         };
-        self.apply_swap(&e, false);
-        self.redo.push(e);
+        for e in step.edits.iter().rev() {
+            self.apply_swap(e, false);
+        }
+        self.cursor = self.clamp(step.cursor_before);
+        self.anchor = step.anchor_before.map(|a| self.clamp(a));
+        self.desired_col = None;
+        self.redo.push(step);
         true
     }
 
     /// Redoes the last undone step; returns `false` if there is nothing to redo.
     pub fn redo(&mut self) -> bool {
-        let Some(e) = self.redo.pop() else {
+        self.close_for_history();
+        let Some(step) = self.redo.pop() else {
             return false;
         };
-        self.apply_swap(&e, true);
-        self.undo.push(e);
+        for e in &step.edits {
+            self.apply_swap(e, true);
+        }
+        self.cursor = self.clamp(step.cursor_after);
+        self.anchor = None;
+        self.desired_col = None;
+        self.undo.push(step);
         true
     }
 
@@ -572,6 +706,7 @@ impl Buffer {
     pub fn mark_saved(&mut self) {
         self.saved = Some(self.undo.len());
         self.typing_open = false;
+        self.group_started = false;
     }
 
     /// Marks the buffer as differing from any saved state (e.g. its file was
@@ -985,5 +1120,143 @@ mod tests {
         b.insert_tab();
         assert_eq!(b.text(), "  ");
         assert_eq!(b.tab_width(), 4);
+    }
+
+    #[test]
+    fn group_is_one_undo_step() {
+        let mut b = Buffer::from_text("");
+        b.begin_group();
+        assert!(b.in_group());
+        b.insert_str("a");
+        b.newline();
+        b.insert_str("b");
+        b.end_group();
+        assert!(!b.in_group());
+        assert_eq!(b.text(), "a\nb");
+        assert!(b.undo());
+        assert_eq!(b.text(), "");
+        assert!(b.redo());
+        assert_eq!(b.text(), "a\nb");
+        assert_eq!(b.cursor(), p(1, 1));
+        assert!(b.undo());
+
+        b.begin_group();
+        b.begin_group();
+        b.insert_str("x");
+        b.end_group();
+        assert!(b.in_group());
+        b.insert_str("y");
+        b.end_group();
+        assert_eq!(b.text(), "xy");
+        assert!(b.undo());
+        assert_eq!(b.text(), "");
+        assert!(!b.undo());
+
+        b.begin_group();
+        b.end_group();
+        assert!(!b.undo());
+    }
+
+    #[test]
+    fn undo_inside_open_group_closes_it() {
+        let mut b = Buffer::from_text("");
+        b.insert_str("a");
+        b.begin_group();
+        b.insert_str("b");
+        b.newline();
+        assert!(b.undo());
+        assert!(!b.in_group());
+        assert_eq!(b.text(), "a");
+        b.insert_str("c");
+        assert!(b.undo());
+        assert_eq!(b.text(), "a");
+    }
+
+    #[test]
+    fn undo_restores_selection() {
+        let mut b = Buffer::from_text("abc def");
+        b.set_cursor(p(0, 0));
+        b.extend_selection_to(p(0, 3));
+        b.insert_str("X");
+        assert_eq!(b.text(), "X def");
+        assert!(b.undo());
+        assert_eq!(b.selected_text().as_deref(), Some("abc"));
+        assert!(b.redo());
+        assert!(b.selection().is_none());
+        assert_eq!(b.cursor(), p(0, 1));
+    }
+
+    #[test]
+    fn dirty_tracks_groups() {
+        let mut b = Buffer::from_text("a");
+        b.mark_saved();
+        b.begin_group();
+        b.insert_str("b");
+        b.newline();
+        b.end_group();
+        assert!(b.is_dirty());
+        assert!(b.undo());
+        assert!(!b.is_dirty());
+        assert!(b.redo());
+        assert!(b.is_dirty());
+    }
+
+    #[test]
+    fn char_accessors() {
+        let mut b = Buffer::from_text("aç\n東x");
+        assert_eq!(b.len_chars(), 5);
+        assert_eq!(b.char_at(4), Some('x'));
+        assert_eq!(b.char_at(5), None);
+        assert_eq!(b.pos_at_char(3), p(1, 0));
+        assert_eq!(b.char_index(p(9, 9)), 5);
+        assert_eq!(b.slice_chars(4, 1), "ç\n東");
+        assert_eq!(b.line_len(1), 2);
+        b.replace_chars(0, 2, "Z", 1);
+        assert_eq!(b.text(), "Z\n東x");
+        assert_eq!(b.cursor(), p(0, 1));
+        assert!(b.undo());
+        assert_eq!(b.text(), "aç\n東x");
+        assert!(!b.undo());
+    }
+
+    #[test]
+    fn page_and_home_edges() {
+        let mut b = Buffer::from_text("abcdef\nxy");
+        b.set_cursor(p(0, 3));
+        b.move_cursor(Motion::PageUp(10), false);
+        assert_eq!(b.cursor(), p(0, 0));
+        b.set_cursor(p(1, 0));
+        b.move_cursor(Motion::PageDown(10), false);
+        assert_eq!(b.cursor(), p(1, 2));
+        let mut b = Buffer::from_text("    ");
+        b.move_cursor(Motion::LineStart, false);
+        assert_eq!(b.cursor(), p(0, 0));
+        b.move_cursor(Motion::LineStart, false);
+        assert_eq!(b.cursor(), p(0, 0));
+    }
+
+    #[test]
+    fn insert_tab_uses_display_columns() {
+        let mut b = at_end("\tx");
+        b.insert_tab();
+        assert_eq!(b.text(), "\tx   ");
+        let mut b = at_end("東");
+        b.insert_tab();
+        assert_eq!(b.text(), "東  ");
+    }
+
+    #[test]
+    fn extend_selection_and_tab_width() {
+        let mut b = Buffer::from_text("abc");
+        b.set_cursor(p(0, 1));
+        b.extend_selection_to(p(0, 3));
+        assert_eq!(b.selection(), Some((p(0, 1), p(0, 3))));
+        b.extend_selection_to(p(0, 2));
+        assert_eq!(b.selection(), Some((p(0, 1), p(0, 2))));
+        b.extend_selection_to(p(5, 5));
+        assert_eq!(b.cursor(), p(0, 3));
+        assert_eq!(b.selection(), Some((p(0, 1), p(0, 3))));
+        b.set_tab_width(0);
+        assert_eq!(b.tab_width(), 1);
     }
 }
