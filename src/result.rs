@@ -259,20 +259,36 @@ pub struct CellRange {
     pub cols: std::ops::RangeInclusive<usize>,
 }
 
+/// The part of `r` that exists in `rs`: `(rows, columns)` as half-open index
+/// ranges, or `None` when nothing of it exists.
+pub fn clamp_range(
+    rs: &ResultSet,
+    r: &CellRange,
+) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>)> {
+    let limit = |range: &std::ops::RangeInclusive<usize>, len: usize| {
+        let end = (*range.end()).min(len.checked_sub(1)?);
+        (*range.start() <= end).then(|| *range.start()..end + 1)
+    };
+    Some((
+        limit(&r.rows, rs.rows.len())?,
+        limit(&r.cols, rs.columns.len())?,
+    ))
+}
+
 /// Clones the cells of `r` out of `rs`, limited to what exists: the columns
 /// and the rows (both possibly empty when the range lies outside the data).
 pub fn selected_data(rs: &ResultSet, r: &CellRange) -> (Vec<Column>, Vec<Vec<Value>>) {
-    let limit = |range: &std::ops::RangeInclusive<usize>, len: usize| {
-        let end = (*range.end()).min(len.saturating_sub(1));
-        if len == 0 || *range.start() > end {
-            0..0
-        } else {
-            *range.start()..end + 1
-        }
+    let Some((rows, cols)) = clamp_range(rs, r) else {
+        let cols = clamp_range(
+            rs,
+            &CellRange {
+                rows: 0..=0,
+                cols: r.cols.clone(),
+            },
+        )
+        .map_or(0..0, |(_, c)| c);
+        return (rs.columns[cols].to_vec(), Vec::new());
     };
-    let cols = limit(&r.cols, rs.columns.len());
-    let rows = limit(&r.rows, rs.rows.len());
-    let columns = rs.columns[cols.clone()].to_vec();
     let data = rs.rows[rows]
         .iter()
         .map(|row| {
@@ -281,7 +297,7 @@ pub fn selected_data(rs: &ResultSet, r: &CellRange) -> (Vec<Column>, Vec<Vec<Val
                 .collect()
         })
         .collect();
-    (columns, data)
+    (rs.columns[cols].to_vec(), data)
 }
 
 impl GridState {
