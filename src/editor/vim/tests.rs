@@ -228,3 +228,162 @@ fn normal_cursor_is_clamped_after_outside_edits() {
     feed(&mut vim, &mut sh, &mut buf, "k");
     assert_eq!(marked(&buf), "ab|c");
 }
+
+#[test]
+fn motions() {
+    for (start, notation, want) in [
+        // words
+        ("|foo bar", "w", "foo |bar"),
+        ("|foo.bar baz", "w", "foo|.bar baz"),
+        ("|foo.bar baz", "W", "foo.bar |baz"),
+        ("foo |bar", "b", "|foo bar"),
+        ("|foo bar", "e", "fo|o bar"),
+        ("|foo bar", "ee", "foo ba|r"),
+        ("|a b c d", "3w", "a b c |d"),
+        ("|foo\n\nbar", "w", "foo\n|\nbar"),
+        ("|foo\n\nbar", "ww", "foo\n\n|bar"),
+        ("foo |bar", "w", "foo ba|r"),
+        ("|ação x", "w", "ação |x"),
+        ("|ação x", "e", "açã|o x"),
+        ("x |a.b y", "B", "|x a.b y"),
+        ("|a.b c", "E", "a.|b c"),
+        // line
+        ("  |x", "0", "|  x"),
+        ("|  x", "^", "  |x"),
+        ("|abc", "$", "ab|c"),
+        ("|abc\nx", "$j", "abc\n|x"),
+        ("|abcdef\nx\nabcdef", "$jj", "abcdef\nx\nabcde|f"),
+        ("ab|cdef\nx\nabcdef", "jj", "abcdef\nx\nab|cdef"),
+        ("\t|x", "0", "|\tx"),
+        // document
+        ("|a\nb\nc\nd", "G", "a\nb\nc\n|d"),
+        ("a\nb\nc\n|d", "gg", "|a\nb\nc\nd"),
+        ("|a\nb\nc\nd", "2G", "a\n|b\nc\nd"),
+        ("|a\nb\nc\nd", "3gg", "a\nb\n|c\nd"),
+        ("  a\n|b", "gg", "  |a\nb"),
+        ("|a\nb\nc", "5j", "a\nb\n|c"),
+        ("|a", "5j", "|a"),
+        // chars
+        ("|select (a, b)", "fa", "select (|a, b)"),
+        ("|select (a, b)", "ta", "select |(a, b)"),
+        ("|a,b,c", "f,;", "a,b|,c"),
+        ("|a,b,c", "f,;,", "a|,b,c"),
+        ("a,b,|c", "F,", "a,b|,c"),
+        ("a,b,c|d", "T,", "a,b,|cd"),
+        ("|abc", "fz", "|abc"),
+        ("|a,b,c", "2f,", "a,b|,c"),
+        // pairs and paragraphs
+        ("|(a (b) c)", "%", "(a (b) c|)"),
+        ("(a |(b) c)", "%", "(a (b|) c)"),
+        ("|x (a)", "%", "x (a|)"),
+        ("|abc", "%", "|abc"),
+        ("a\n|b\n\nc\nd\n\ne", "}", "a\nb\n|\nc\nd\n\ne"),
+        ("a\n|b\n\nc\nd\n\ne", "2}", "a\nb\n\nc\nd\n|\ne"),
+        ("a\n\nc\n|d", "{", "a\n|\nc\nd"),
+        // no wrapping at line edges
+        ("ab|c", "l", "ab|c"),
+        ("a\n|b", "h", "a\n|b"),
+        // arrows, Home/End
+        ("|ab\ncd", "<Right><Down>", "ab\nc|d"),
+        ("a|b", "<Home>", "|ab"),
+        ("|ab", "<End>", "a|b"),
+        // counts and pending keys that do not make a command
+        ("|abcdef", "3l", "abc|def"),
+        ("|abcdef", "10l", "abcde|f"),
+        ("|abcdef", "20l0", "|abcdef"),
+        ("|abc", "3<Esc>l", "a|bc"),
+        ("|abc", "gx", "|abc"),
+        ("|a,b", "f<Esc>l", "a|,b"),
+        // the last find survives other keys; `t` then `;` moves on
+        ("|a,b,c,d", "t,;", "a,|b,c,d"),
+        // a count over the cap is ignored beyond 99999
+        ("|a\nb", "999999j", "a\n|b"),
+    ] {
+        case(start, notation, want);
+    }
+}
+
+#[test]
+fn half_page_motions() {
+    let text = (0..30)
+        .map(|i| format!("l{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (got, _, _) = run(&text, "<C-d>");
+    assert!(got.starts_with(&format!(
+        "{}|l10",
+        text.lines()
+            .take(10)
+            .map(|l| format!("{l}\n"))
+            .collect::<String>()
+    )));
+    case(&text, "<C-d><C-u>", &format!("|{text}"));
+    // The count is ignored.
+    let (a, _, _) = run(&text, "<C-d>");
+    let (b, _, _) = run(&text, "3<C-d>");
+    assert_eq!(a, b);
+}
+
+#[test]
+fn pending_keys_show_count_and_prefix() {
+    let mut buf = buffer("|abc");
+    let mut sh = VimShared::default();
+    let mut vim = Vim::default();
+    feed(&mut vim, &mut sh, &mut buf, "12");
+    assert_eq!(vim.pending_keys(), "12");
+    feed(&mut vim, &mut sh, &mut buf, "g");
+    assert_eq!(vim.pending_keys(), "12g");
+    feed(&mut vim, &mut sh, &mut buf, "g");
+    assert_eq!(vim.pending_keys(), "");
+    feed(&mut vim, &mut sh, &mut buf, "2f");
+    assert_eq!(vim.pending_keys(), "2f");
+    assert_eq!(vim.cursor_shape(), CursorShape::Underline);
+    feed(&mut vim, &mut sh, &mut buf, "c");
+    assert_eq!(
+        (vim.pending_keys().as_str(), vim.cursor_shape()),
+        ("", CursorShape::Block)
+    );
+    // `f` remembered for `;` even though it failed.
+    assert_eq!(
+        sh.last_find,
+        Some(FindSpec {
+            ch: 'c',
+            forward: true,
+            till: false
+        })
+    );
+    feed(&mut vim, &mut sh, &mut buf, "3<Esc>");
+    assert_eq!(vim.pending_keys(), "");
+}
+
+#[test]
+fn edge_cases_never_panic() {
+    let seqs = [
+        "w", "b", "e", "W", "B", "E", "0", "^", "$", "gg", "G", "%", "{", "}", "j", "k", "h", "l",
+        "fx", "Fx", "tx", "Tx", ";", ",", "<C-d>", "<C-u>", "99999j",
+    ];
+    for text in ["", "\n", "a", "ação\n東京", "\t\tx\n\n"] {
+        let probe = Buffer::from_text(text);
+        for line in 0..probe.line_count() {
+            for col in 0..probe.line_len(line).max(1) {
+                for seq in seqs {
+                    let mut buf = Buffer::from_text(text);
+                    buf.set_cursor(Pos { line, col });
+                    let mut vim = Vim::default();
+                    let mut sh = VimShared::default();
+                    // Seed a find so `;` and `,` have something to repeat.
+                    feed(&mut vim, &mut sh, &mut buf, "fx");
+                    buf.set_cursor(Pos { line, col });
+                    feed(&mut vim, &mut sh, &mut buf, seq);
+                    let c = buf.cursor();
+                    assert!(c.line < buf.line_count(), "{text:?} {line},{col} {seq}");
+                    assert!(
+                        c.col <= buf.line_len(c.line).saturating_sub(1),
+                        "{text:?} {line},{col} {seq}: {c:?}"
+                    );
+                    assert_eq!(buf.text(), text);
+                }
+            }
+        }
+    }
+}
