@@ -13,7 +13,8 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Widget, Wrap};
 
-use crate::app::keys::{keys_label, Action, PanelScope, Scope, BINDINGS, PANEL_KEYS};
+use crate::app::keys::{keys_label, Action, Chord, PanelScope, Scope, BINDINGS};
+use crate::app::nav::NAV_HELP;
 use crate::config::connections::{ConnectionConfig, ConnectionParams};
 use crate::db::types::DriverKind;
 use crate::export::job::{ExportRequest, ExportScope};
@@ -1178,7 +1179,8 @@ fn palette_lines(p: &PaletteState, t: &Theme, width: usize) -> Vec<Line<'static>
 /// Lines scrolled by PageUp/PageDown in the help.
 const HELP_PAGE: usize = 10;
 
-/// The help text: global keys, then a section per panel.
+/// The help text: global keys, a section per panel and the panels'
+/// navigation keys, all from [`BINDINGS`] and [`NAV_HELP`].
 fn help_lines(t: &Theme) -> Vec<Line<'static>> {
     let heading = |m: Msg| {
         Line::styled(
@@ -1188,57 +1190,53 @@ fn help_lines(t: &Theme) -> Vec<Line<'static>> {
     };
     let entry = |k: &str, m: Msg| {
         Line::from(vec![
-            Span::styled(format!("  {k:<16}"), Style::default().fg(t.accent)),
+            Span::styled(format!("  {k:<15} "), Style::default().fg(t.accent)),
             Span::styled(tr(m), Style::default().fg(t.text)),
         ])
     };
     let mut out = vec![heading(Msg::HelpGlobal)];
     out.extend(help_entries(|s| !matches!(s, Scope::Panel(_))).map(|(k, m)| entry(&k, m)));
-    out.push(Line::raw(""));
-    out.push(heading(Msg::ResultTitleEmpty));
-    out.extend(help_entries(|s| s == Scope::Panel(PanelScope::Result)).map(|(k, m)| entry(&k, m)));
-    out.push(Line::raw(""));
-    out.push(heading(Msg::OutputTitle));
-    out.extend(help_entries(|s| s == Scope::Panel(PanelScope::Output)).map(|(k, m)| entry(&k, m)));
-    out.push(entry("↑ / ↓", Msg::KeyMoveSelection));
-    for (title, keys) in PANEL_KEYS {
+    for (title, panel) in [
+        (Msg::FilesTitle, PanelScope::Files),
+        (Msg::DbTreeTitle, PanelScope::Databases),
+        (Msg::ResultTitleEmpty, PanelScope::Result),
+        (Msg::OutputTitle, PanelScope::Output),
+    ] {
         out.push(Line::raw(""));
-        out.push(heading(*title));
-        out.extend(keys.iter().map(|(k, m)| entry(k, *m)));
+        out.push(heading(title));
+        out.extend(help_entries(|s| s == Scope::Panel(panel)).map(|(k, m)| entry(&k, m)));
     }
+    out.push(Line::raw(""));
+    out.push(heading(Msg::HelpNavigation));
+    out.extend(
+        NAV_HELP
+            .iter()
+            .map(|(nav, standard, _vim)| entry(standard, nav.title())),
+    );
     out
 }
 
 /// Help rows `(key label, description)` for the actions bound in a scope
 /// accepted by `scope`. Actions sharing a [`Action::help_title`] (focus
-/// cycle, focus move) collapse into one row.
+/// cycle, focus move) collapse into one row, their labels joined by
+/// `" / "`.
 fn help_entries(scope: impl Fn(Scope) -> bool) -> impl Iterator<Item = (String, Msg)> {
-    let mut rows: Vec<(Vec<Action>, Msg)> = Vec::new();
+    let mut rows: Vec<(Vec<String>, Msg)> = Vec::new();
     for a in Action::ALL {
-        if !BINDINGS.iter().any(|b| b.action == *a && scope(b.scope)) {
+        let labels: Vec<String> = BINDINGS
+            .iter()
+            .filter(|b| b.action == *a && scope(b.scope))
+            .flat_map(|b| b.chords.iter().map(Chord::label))
+            .collect();
+        if labels.is_empty() {
             continue;
         }
         match rows.iter_mut().find(|(_, m)| *m == a.help_title()) {
-            Some((acts, _)) => acts.push(*a),
-            None => rows.push((vec![*a], a.help_title())),
+            Some((keys, _)) => keys.extend(labels),
+            None => rows.push((labels, a.help_title())),
         }
     }
-    rows.into_iter().map(|(acts, m)| (group_label(&acts), m))
-}
-
-/// Labels of `acts` joined by `" / "`; `Alt+←` … `Alt+↓` collapse into
-/// `Alt+←→↑↓`.
-fn group_label(acts: &[Action]) -> String {
-    let labels: Vec<String> = acts.iter().filter_map(|a| keys_label(*a)).collect();
-    let rest: Vec<&str> = labels
-        .iter()
-        .filter_map(|l| l.strip_prefix("Alt+"))
-        .collect();
-    if labels.len() > 1 && rest.len() == labels.len() && rest.iter().all(|r| r.chars().count() == 1)
-    {
-        return format!("Alt+{}", rest.concat());
-    }
-    labels.join(" / ")
+    rows.into_iter().map(|(keys, m)| (keys.join(" / "), m))
 }
 
 /// Number of lines of the help text.
@@ -1821,7 +1819,7 @@ mod tests {
     fn help_lists_every_key_and_tiny_areas_are_safe() {
         init(Locale::PtBr);
         let help = Modal::Help { scroll: 0 };
-        let area = Rect::new(0, 0, 100, 60);
+        let area = Rect::new(0, 0, 100, 90);
         let mut buf = Buffer::empty(area);
         let theme = Theme::default();
         ModalView {
@@ -1837,22 +1835,10 @@ mod tests {
             .filter(|a| !Action::PALETTE_ONLY.contains(a))
         {
             assert!(text.contains(tr(a.help_title())), "{a:?}");
-            let label = match a {
-                Action::FocusLeft | Action::FocusRight | Action::FocusUp | Action::FocusDown => {
-                    "Alt+←→↑↓".to_string()
-                }
-                _ => keys_label(*a).unwrap_or_default(),
-            };
+            let label = keys_label(*a).unwrap_or_default();
             assert!(text.contains(&label), "{a:?} {label}");
         }
-        assert!(text.contains(tr(Msg::KeyMoveSelection)));
         assert!(text.contains(tr(Msg::HelpGlobal)));
-        for (title, keys) in PANEL_KEYS {
-            assert!(text.contains(tr(*title)), "{}", tr(*title));
-            for (_, m) in *keys {
-                assert!(text.contains(tr(*m)), "{}", tr(*m));
-            }
-        }
         let mut buf = Buffer::empty(Rect::new(0, 0, 3, 2));
         ModalView {
             modal: &help,
@@ -1860,6 +1846,53 @@ mod tests {
             theme: &theme,
         }
         .render(Rect::new(0, 0, 3, 2), &mut buf);
+    }
+
+    #[test]
+    fn help_has_panel_and_navigation_sections() {
+        init(Locale::PtBr);
+        let lines: Vec<String> = help_lines(&Theme::default())
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        let has = |s: &str| lines.iter().any(|l| l.contains(s));
+        for m in [
+            Msg::HelpGlobal,
+            Msg::FilesTitle,
+            Msg::DbTreeTitle,
+            Msg::ResultTitleEmpty,
+            Msg::OutputTitle,
+            Msg::HelpNavigation,
+        ] {
+            assert!(lines.iter().any(|l| l == tr(m)), "{}", tr(m));
+        }
+        for (nav, standard, _) in NAV_HELP {
+            assert!(has(tr(nav.title())), "{nav:?}");
+            assert!(has(standard), "{standard}");
+        }
+        for a in [
+            Action::FilesNewFile,
+            Action::DbReload,
+            Action::ResultSelectAll,
+        ] {
+            assert!(has(tr(a.title())), "{a:?}");
+        }
+        // Actions sharing a help title share one line, keys joined.
+        let focus = tr(Msg::KeyFocusMove);
+        let rows: Vec<&String> = lines.iter().filter(|l| l.contains(focus)).collect();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(
+            rows[0].contains("Alt+← / Alt+→ / Alt+↑ / Alt+↓"),
+            "{}",
+            rows[0]
+        );
+        // The panel sections follow the global one in order.
+        let pos = |m: Msg| lines.iter().position(|l| l == tr(m)).unwrap();
+        assert!(pos(Msg::HelpGlobal) < pos(Msg::FilesTitle));
+        assert!(pos(Msg::FilesTitle) < pos(Msg::DbTreeTitle));
+        assert!(pos(Msg::DbTreeTitle) < pos(Msg::ResultTitleEmpty));
+        assert!(pos(Msg::ResultTitleEmpty) < pos(Msg::OutputTitle));
+        assert!(pos(Msg::OutputTitle) < pos(Msg::HelpNavigation));
     }
 
     #[test]
@@ -1877,7 +1910,7 @@ mod tests {
             .render(area, &mut buf);
             buf.content().iter().map(|c| c.symbol()).collect::<String>()
         };
-        let last = tr(Msg::KeyReloadConnection);
+        let last = tr(Msg::NavBottom);
         let mut m = Modal::Help { scroll: 0 };
         assert!(!draw(&m).contains(last));
         assert!(help_max_scroll(area) > 0);
@@ -1890,7 +1923,7 @@ mod tests {
         assert!(draw(&m).contains(tr(Msg::HelpGlobal)));
         assert_eq!(m.handle_key(key(KeyCode::Enter), 0), ModalOutcome::Close);
         // A tall frame shows everything: nothing to scroll.
-        assert_eq!(help_max_scroll(Rect::new(0, 0, 100, 60)), 0);
+        assert_eq!(help_max_scroll(Rect::new(0, 0, 100, 90)), 0);
     }
 
     #[test]

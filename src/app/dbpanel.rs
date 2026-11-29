@@ -1,8 +1,8 @@
 //! Saved connections, the connection picker and the Databases tree with its
 //! per-connection metadata workers.
 
-use crossterm::event::KeyEvent;
-
+use super::keys::Action;
+use super::layout::Focus;
 use super::App;
 use crate::config::connections::ConnectionConfig;
 use crate::db::worker::{spawn_session, MetadataRequest, SessionCommand, SessionEvent, SessionId};
@@ -40,8 +40,26 @@ impl App {
         }
     }
 
-    pub(super) fn tree_key(&mut self, k: KeyEvent) {
-        match self.tree.handle_key(k, &self.cache) {
+    /// A Databases action from the table (or the palette, which first
+    /// shows and focuses the panel): acts on the selected node or its
+    /// connection.
+    pub(super) fn tree_command(&mut self, a: Action) {
+        self.focus_side_panel(Focus::Databases);
+        let conn = self.tree.selected_conn(&self.cache);
+        let action = match a {
+            Action::DbToggle => self.tree.toggle_selected(&self.cache),
+            Action::DbNewConnection => DbTreeAction::NewConnection,
+            Action::DbEditConnection => conn.map_or(DbTreeAction::None, DbTreeAction::Edit),
+            Action::DbDeleteConnection => conn.map_or(DbTreeAction::None, DbTreeAction::Delete),
+            Action::DbReload => conn.map_or(DbTreeAction::None, DbTreeAction::Reload),
+            _ => DbTreeAction::None,
+        };
+        self.tree_action(action);
+    }
+
+    /// Carries out what the Databases tree asked for.
+    pub(super) fn tree_action(&mut self, action: DbTreeAction) {
+        match action {
             DbTreeAction::None => {}
             DbTreeAction::Request { conn, request } => self.request_metadata(&conn, request),
             DbTreeAction::NewConnection => {

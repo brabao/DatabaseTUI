@@ -4,7 +4,8 @@
 
 pub mod app;
 
-use databasetui::app::keys::{Chord, BINDINGS, PANEL_KEYS};
+use databasetui::app::keys::{Chord, BINDINGS};
+use databasetui::app::nav::NAV_HELP;
 use databasetui::i18n::tr;
 
 /// `(key tokens, action cell)` of every two-column table row. The key cell is
@@ -29,9 +30,10 @@ fn rows(readme: &str) -> Vec<(Vec<String>, String)> {
         .collect()
 }
 
-/// Every binding (and every Files/Databases panel key) must have a README row
-/// whose action cell is its title (optionally followed by a parenthetical
-/// note) and whose key cell lists each of its chord labels as a whole token.
+/// Every binding (the panels' ones included) and every navigation key must
+/// have a README row whose action cell is its title (optionally followed by
+/// a parenthetical note) and whose key cell lists each of its chord labels
+/// as a whole token. Navigation rows list the standard keys.
 pub fn check(readme: &str) {
     let rows = rows(readme);
     let find = |title: &str, labels: &[String]| {
@@ -49,10 +51,7 @@ pub fn check(readme: &str) {
         // The README mirrors the help, where related actions share a row.
         find(tr(b.action.help_title()), &labels);
     }
-    for (_, keys) in PANEL_KEYS {
-        for (label, title) in *keys {
-            let labels: Vec<String> = label.split(" / ").map(str::to_string).collect();
-            find(tr(*title), &labels);
-        }
+    for (nav, standard, _vim) in NAV_HELP {
+        find(tr(nav.title()), &[standard.to_string()]);
     }
 }

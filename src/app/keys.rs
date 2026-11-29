@@ -81,6 +81,28 @@ pub enum Action {
     CopyAs,
     /// Result: export the result to a file.
     ExportResult,
+    /// Result: select every loaded cell.
+    ResultSelectAll,
+    /// Files: open the selected file, or expand/collapse the folder.
+    FilesOpen,
+    /// Files: create a file next to the selection.
+    FilesNewFile,
+    /// Files: create a folder next to the selection.
+    FilesNewFolder,
+    /// Files: rename the selected entry.
+    FilesRename,
+    /// Files: delete the selected entry.
+    FilesDelete,
+    /// Databases: expand or collapse the selected node.
+    DbToggle,
+    /// Databases: add a connection.
+    DbNewConnection,
+    /// Databases: edit the selected connection.
+    DbEditConnection,
+    /// Databases: delete the selected connection.
+    DbDeleteConnection,
+    /// Databases: reload the selected connection's metadata.
+    DbReload,
     /// Open the command palette.
     CommandPalette,
     /// Open the editor's find bar.
@@ -128,6 +150,17 @@ impl Action {
         Action::CopySelection,
         Action::CopyAs,
         Action::ExportResult,
+        Action::ResultSelectAll,
+        Action::FilesOpen,
+        Action::FilesNewFile,
+        Action::FilesNewFolder,
+        Action::FilesRename,
+        Action::FilesDelete,
+        Action::DbToggle,
+        Action::DbNewConnection,
+        Action::DbEditConnection,
+        Action::DbDeleteConnection,
+        Action::DbReload,
         Action::CommandPalette,
         Action::Find,
         Action::Replace,
@@ -187,6 +220,17 @@ impl Action {
             Action::CopySelection => Msg::KeyCopy,
             Action::CopyAs => Msg::KeyCopyAs,
             Action::ExportResult => Msg::KeyExport,
+            Action::ResultSelectAll => Msg::KeySelectAll,
+            Action::FilesOpen => Msg::KeyOpenExpand,
+            Action::FilesNewFile => Msg::KeyNewFile,
+            Action::FilesNewFolder => Msg::KeyNewFolder,
+            Action::FilesRename => Msg::KeyRename,
+            Action::FilesDelete => Msg::KeyDelete,
+            Action::DbToggle => Msg::KeyExpand,
+            Action::DbNewConnection => Msg::KeyNewConnection,
+            Action::DbEditConnection => Msg::KeyEditConnection,
+            Action::DbDeleteConnection => Msg::KeyDeleteConnection,
+            Action::DbReload => Msg::KeyReloadConnection,
             Action::CommandPalette => Msg::KeyCommandPalette,
             Action::Find => Msg::KeyFind,
             Action::Replace => Msg::KeyReplace,
@@ -258,6 +302,10 @@ impl Chord {
 /// The panels that own bindings of their own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelScope {
+    /// The Files panel.
+    Files,
+    /// The Databases panel.
+    Databases,
     /// The Result grid.
     Result,
     /// The Output history.
@@ -271,8 +319,19 @@ pub enum Scope {
     Global,
     /// Whenever the editor does not have focus.
     OutsideEditor,
-    /// Only with the bottom dock focused on this panel.
+    /// Only with this panel focused (Result and Output: the bottom dock
+    /// focused and showing it).
     Panel(PanelScope),
+}
+
+/// The keymaps a binding is active in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keymaps {
+    /// Standard and vim.
+    Both,
+    /// Only the standard keymap (with vim the key belongs to the engine or
+    /// the navigation layer).
+    StandardOnly,
 }
 
 /// One row of the binding table.
@@ -284,6 +343,8 @@ pub struct Binding {
     pub chords: &'static [Chord],
     /// Where they are active.
     pub scope: Scope,
+    /// Which keymaps they are active in.
+    pub keymaps: Keymaps,
 }
 
 const NONE: KeyModifiers = KeyModifiers::NONE;
@@ -304,8 +365,18 @@ const fn bind(action: Action, chords: &'static [Chord], scope: Scope) -> Binding
         action,
         chords,
         scope,
+        keymaps: Keymaps::Both,
     }
 }
+const fn standard_only(b: Binding) -> Binding {
+    Binding {
+        keymaps: Keymaps::StandardOnly,
+        ..b
+    }
+}
+const FILES: Scope = Scope::Panel(PanelScope::Files);
+const DATABASES: Scope = Scope::Panel(PanelScope::Databases);
+const RESULT: Scope = Scope::Panel(PanelScope::Result);
 
 /// Every binding, in the order the help lists them. The first match wins.
 pub const BINDINGS: &[Binding] = &[
@@ -383,11 +454,35 @@ pub const BINDINGS: &[Binding] = &[
     bind(Action::FocusRight, &[alt(KeyCode::Right)], Scope::Global),
     bind(Action::FocusUp, &[alt(KeyCode::Up)], Scope::Global),
     bind(Action::FocusDown, &[alt(KeyCode::Down)], Scope::Global),
-    bind(
+    // With vim, `Esc` in a panel cancels what is pending and keeps the
+    // focus there.
+    standard_only(bind(
         Action::BackToEditor,
         &[key(KeyCode::Esc)],
         Scope::OutsideEditor,
+    )),
+    bind(Action::FilesOpen, &[key(KeyCode::Enter)], FILES),
+    bind(Action::FilesNewFile, &[key(KeyCode::Char('a'))], FILES),
+    bind(Action::FilesNewFolder, &[key(KeyCode::Char('A'))], FILES),
+    bind(Action::FilesRename, &[key(KeyCode::Char('r'))], FILES),
+    bind(Action::FilesDelete, &[key(KeyCode::Char('d'))], FILES),
+    bind(Action::DbToggle, &[key(KeyCode::Enter)], DATABASES),
+    bind(
+        Action::DbNewConnection,
+        &[key(KeyCode::Char('a'))],
+        DATABASES,
     ),
+    bind(
+        Action::DbEditConnection,
+        &[key(KeyCode::Char('e'))],
+        DATABASES,
+    ),
+    bind(
+        Action::DbDeleteConnection,
+        &[key(KeyCode::Char('d'))],
+        DATABASES,
+    ),
+    bind(Action::DbReload, &[key(KeyCode::Char('R'))], DATABASES),
     bind(
         Action::PrevResultTab,
         &[key(KeyCode::Char('['))],
@@ -443,6 +538,7 @@ pub const BINDINGS: &[Binding] = &[
         &[key(KeyCode::Enter)],
         Scope::Panel(PanelScope::Result),
     ),
+    bind(Action::ResultSelectAll, &[ctrl(KeyCode::Char('A'))], RESULT),
 ];
 
 /// What decides which scopes are active for a key press.
@@ -452,6 +548,8 @@ pub struct KeyContext {
     pub focus: Focus,
     /// The tab shown in the bottom dock, if any.
     pub bottom: Option<BottomTab>,
+    /// Whether the vim keymap is on.
+    pub vim: bool,
 }
 
 impl Scope {
@@ -459,14 +557,23 @@ impl Scope {
         match self {
             Scope::Global => true,
             Scope::OutsideEditor => cx.focus != Focus::Editor,
-            Scope::Panel(p) => {
-                cx.focus == Focus::Bottom
-                    && cx.bottom
-                        == Some(match p {
-                            PanelScope::Result => BottomTab::Result,
-                            PanelScope::Output => BottomTab::Output,
-                        })
+            Scope::Panel(PanelScope::Files) => cx.focus == Focus::Files,
+            Scope::Panel(PanelScope::Databases) => cx.focus == Focus::Databases,
+            Scope::Panel(PanelScope::Result) => {
+                cx.focus == Focus::Bottom && cx.bottom == Some(BottomTab::Result)
             }
+            Scope::Panel(PanelScope::Output) => {
+                cx.focus == Focus::Bottom && cx.bottom == Some(BottomTab::Output)
+            }
+        }
+    }
+}
+
+impl Keymaps {
+    fn active(self, cx: KeyContext) -> bool {
+        match self {
+            Keymaps::Both => true,
+            Keymaps::StandardOnly => !cx.vim,
         }
     }
 }
@@ -475,7 +582,7 @@ impl Scope {
 pub fn action_for(k: &KeyEvent, cx: KeyContext) -> Option<Action> {
     BINDINGS
         .iter()
-        .filter(|b| b.scope.active(cx))
+        .filter(|b| b.scope.active(cx) && b.keymaps.active(cx))
         .find(|b| b.chords.iter().any(|c| c.matches(k)))
         .map(|b| b.action)
 }
@@ -489,34 +596,6 @@ pub fn keys_label(a: Action) -> Option<String> {
         .collect();
     (!labels.is_empty()).then(|| labels.join(" / "))
 }
-
-/// Shortcuts of the Files and Databases panels (their widgets still handle
-/// the keys themselves), one help section per panel:
-/// `(panel title, [(key label, action text)])`.
-pub const PANEL_KEYS: &[(Msg, &[(&str, Msg)])] = &[
-    (
-        Msg::FilesTitle,
-        &[
-            ("Enter / →", Msg::KeyOpenExpand),
-            ("←", Msg::KeyCollapse),
-            ("a", Msg::KeyNewFile),
-            ("A", Msg::KeyNewFolder),
-            ("r", Msg::KeyRename),
-            ("d", Msg::KeyDelete),
-        ],
-    ),
-    (
-        Msg::DbTreeTitle,
-        &[
-            ("Enter / →", Msg::KeyExpand),
-            ("←", Msg::KeyCollapse),
-            ("a", Msg::KeyNewConnection),
-            ("e", Msg::KeyEditConnection),
-            ("d", Msg::KeyDeleteConnection),
-            ("R", Msg::KeyReloadConnection),
-        ],
-    ),
-];
 
 /// Actions shown in the status-bar hint, in order. Help and Quit come first
 /// so they survive truncation on narrow terminals.
@@ -549,7 +628,11 @@ mod tests {
     }
 
     fn cx(focus: Focus, bottom: Option<BottomTab>) -> KeyContext {
-        KeyContext { focus, bottom }
+        KeyContext {
+            focus,
+            bottom,
+            vim: false,
+        }
     }
 
     /// Exhaustive on purpose: adding a variant breaks compilation here until
@@ -589,6 +672,17 @@ mod tests {
             | Action::CopySelection
             | Action::CopyAs
             | Action::ExportResult
+            | Action::ResultSelectAll
+            | Action::FilesOpen
+            | Action::FilesNewFile
+            | Action::FilesNewFolder
+            | Action::FilesRename
+            | Action::FilesDelete
+            | Action::DbToggle
+            | Action::DbNewConnection
+            | Action::DbEditConnection
+            | Action::DbDeleteConnection
+            | Action::DbReload
             | Action::CommandPalette
             | Action::Find
             | Action::Replace
@@ -748,15 +842,48 @@ mod tests {
     }
 
     #[test]
-    fn panel_keys_are_unique_per_panel_and_translated() {
-        for (title, keys) in PANEL_KEYS {
-            assert!(!tr(*title).is_empty());
-            for (i, (k, m)) in keys.iter().enumerate() {
-                assert!(!tr(*m).is_empty());
-                assert!(keys[i + 1..].iter().all(|(k2, _)| k2 != k), "{k}");
-            }
+    fn action_for_panel_keys() {
+        use Action::*;
+        let n = KeyModifiers::NONE;
+        let shift = KeyModifiers::SHIFT;
+        let ctrl = KeyModifiers::CONTROL;
+        let ed = cx(Focus::Editor, None);
+        let files = cx(Focus::Files, None);
+        let dbs = cx(Focus::Databases, None);
+        let res = cx(Focus::Bottom, Some(BottomTab::Result));
+        let out = cx(Focus::Bottom, Some(BottomTab::Output));
+        let cases = [
+            (KeyCode::Char('a'), n, files, Some(FilesNewFile)),
+            (KeyCode::Char('a'), n, dbs, Some(DbNewConnection)),
+            (KeyCode::Char('a'), n, ed, None),
+            (KeyCode::Char('a'), n, res, None),
+            (KeyCode::Char('A'), shift, files, Some(FilesNewFolder)),
+            (KeyCode::Char('A'), shift, dbs, None),
+            (KeyCode::Char('r'), n, files, Some(FilesRename)),
+            (KeyCode::Char('d'), n, files, Some(FilesDelete)),
+            (KeyCode::Enter, n, files, Some(FilesOpen)),
+            (KeyCode::Char('e'), n, dbs, Some(DbEditConnection)),
+            (KeyCode::Char('d'), n, dbs, Some(DbDeleteConnection)),
+            (KeyCode::Char('R'), shift, dbs, Some(DbReload)),
+            (KeyCode::Char('r'), n, dbs, None),
+            (KeyCode::Enter, n, dbs, Some(DbToggle)),
+            (KeyCode::Char('a'), ctrl, res, Some(ResultSelectAll)),
+            (KeyCode::Char('a'), ctrl, out, None),
+            (KeyCode::Char('a'), ctrl, files, None),
+            (KeyCode::Char('d'), ctrl, files, None),
+            (KeyCode::Esc, n, files, Some(BackToEditor)),
+        ];
+        for (code, mods, c, want) in cases {
+            assert_eq!(action_for(&ev(code, mods), c), want, "{code:?} {c:?}");
         }
-        assert_eq!(PANEL_KEYS.len(), 2);
+        let vim = |c: KeyContext| KeyContext { vim: true, ..c };
+        assert_eq!(action_for(&ev(KeyCode::Esc, n), vim(files)), None);
+        assert_eq!(action_for(&ev(KeyCode::Esc, n), vim(res)), None);
+        assert_eq!(
+            action_for(&ev(KeyCode::Char('a'), n), vim(files)),
+            Some(FilesNewFile)
+        );
+        assert_eq!(action_for(&ev(KeyCode::F(5), n), vim(ed)), Some(Run));
     }
 
     #[test]

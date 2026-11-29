@@ -4,6 +4,7 @@ pub mod cmdline;
 pub mod db_tree;
 pub mod files_panel;
 pub mod find_bar;
+pub mod input_line;
 pub mod modal;
 pub mod output_panel;
 pub mod result_panel;

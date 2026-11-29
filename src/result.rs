@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::app::nav::{half, Nav, NavInput};
 use crate::db::types::{Column, ExecSummary, Value};
 
 /// Narrowest a grid column is drawn.
@@ -361,57 +362,60 @@ impl GridState {
         GridOutcome::Moved
     }
 
-    /// Handles a key press; `page_height` is the number of visible rows.
-    pub fn handle_key(
-        &mut self,
-        rs: &ResultSet,
-        key: crossterm::event::KeyEvent,
-        page_height: usize,
-    ) -> GridOutcome {
-        use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
-        if key.kind == KeyEventKind::Release {
-            return GridOutcome::Moved;
+    /// Selects every loaded cell (`Ctrl+A`): the anchor goes to the first
+    /// cell and the cursor to the last. Nothing happens without rows.
+    pub fn select_all(&mut self, rs: &ResultSet) {
+        if !rs.rows.is_empty() && !rs.columns.is_empty() {
+            self.anchor = Some((0, 0));
+            self.row = rs.rows.len() - 1;
+            self.col = rs.columns.len() - 1;
         }
+    }
+
+    /// Applies a navigation move; `page` is the number of visible rows.
+    /// `Home`/`End` go to the first/last column, `Top` to the first cell and
+    /// `Bottom` to the last loaded cell (asking for more rows when the
+    /// result is incomplete), `Row(n)` to row `n` in the same column. With
+    /// `extend` the move keeps (or sets) the selection's anchor; without it
+    /// the anchor is dropped.
+    pub fn nav(&mut self, rs: &ResultSet, n: NavInput, page: usize) -> GridOutcome {
         if rs.columns.is_empty() || rs.error.is_some() {
             return GridOutcome::Moved;
         }
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl && key.code == KeyCode::Char('a') {
-            if !rs.rows.is_empty() {
-                self.anchor = Some((0, 0));
-                self.row = rs.rows.len() - 1;
-                self.col = rs.columns.len() - 1;
-            }
-            return GridOutcome::Moved;
+        if n.extend {
+            self.anchor.get_or_insert((self.row, self.col));
+        } else {
+            self.anchor = None;
         }
-        let is_move = matches!(
-            key.code,
-            KeyCode::Up
-                | KeyCode::Down
-                | KeyCode::Left
-                | KeyCode::Right
-                | KeyCode::PageUp
-                | KeyCode::PageDown
-                | KeyCode::Home
-                | KeyCode::End
-        );
-        if is_move {
-            if key.modifiers.contains(KeyModifiers::SHIFT) {
-                self.anchor.get_or_insert((self.row, self.col));
-            } else {
-                self.anchor = None;
+        let count = isize::try_from(n.count.max(1)).unwrap_or(isize::MAX);
+        let rows = |k: usize| {
+            isize::try_from(k)
+                .unwrap_or(isize::MAX)
+                .saturating_mul(count)
+        };
+        match n.nav {
+            Nav::Up => self.move_by(rs, -rows(1), 0),
+            Nav::Down => self.move_by(rs, rows(1), 0),
+            Nav::Left => self.move_by(rs, 0, -rows(1)),
+            Nav::Right => self.move_by(rs, 0, rows(1)),
+            Nav::PageUp => self.move_rows(rs, -rows(page.max(1))),
+            Nav::PageDown => self.move_rows(rs, rows(page.max(1))),
+            Nav::HalfPageUp => self.move_rows(rs, -rows(half(page))),
+            Nav::HalfPageDown => self.move_rows(rs, rows(half(page))),
+            Nav::Home => self.home(rs, false),
+            Nav::End => self.end(rs, false),
+            Nav::Top => self.home(rs, true),
+            Nav::Bottom => self.end(rs, true),
+            Nav::Row(r) => {
+                let target = r.saturating_sub(1);
+                let len = rs.rows.len();
+                if target >= len && rs.can_fetch_more() {
+                    self.row = len.saturating_sub(1);
+                    return GridOutcome::NeedMore;
+                }
+                self.row = target.min(len.saturating_sub(1));
+                GridOutcome::Moved
             }
-        }
-        match key.code {
-            KeyCode::Up => self.move_by(rs, -1, 0),
-            KeyCode::Down => self.move_by(rs, 1, 0),
-            KeyCode::Left => self.move_by(rs, 0, -1),
-            KeyCode::Right => self.move_by(rs, 0, 1),
-            KeyCode::PageUp => self.page(rs, false, page_height),
-            KeyCode::PageDown => self.page(rs, true, page_height),
-            KeyCode::Home => self.home(rs, ctrl),
-            KeyCode::End => self.end(rs, ctrl),
-            _ => GridOutcome::Moved,
         }
     }
 }
@@ -685,9 +689,20 @@ mod tests {
         assert_eq!(cell_text_prefix(&rs.rows[0][0], 100).len(), 100);
     }
 
+    fn go(st: &mut GridState, rs: &ResultSet, nav: Nav, page: usize) -> GridOutcome {
+        st.nav(rs, NavInput::once(nav), page)
+    }
+
+    fn shift(nav: Nav) -> NavInput {
+        NavInput {
+            nav,
+            count: 1,
+            extend: true,
+        }
+    }
+
     #[test]
-    fn handle_key_cases() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+    fn nav_page_and_ends() {
         let mut rs = ResultSet::new(vec![col("a"), col("b")]);
         rs.push_rows(
             (0..30)
@@ -695,23 +710,12 @@ mod tests {
                 .collect(),
             false,
         );
-        let key = |code, m| KeyEvent::new(code, m);
         let mut st = GridState::default();
-        assert_eq!(
-            st.handle_key(&rs, key(KeyCode::PageDown, KeyModifiers::NONE), 7),
-            GridOutcome::Moved
-        );
+        assert_eq!(go(&mut st, &rs, Nav::PageDown, 7), GridOutcome::Moved);
         assert_eq!(st.row, 7);
-        let mut rel = key(KeyCode::Down, KeyModifiers::NONE);
-        rel.kind = KeyEventKind::Release;
-        st.handle_key(&rs, rel, 7);
-        assert_eq!(st.row, 7);
-        assert_eq!(
-            st.handle_key(&rs, key(KeyCode::End, KeyModifiers::CONTROL), 7),
-            GridOutcome::NeedMore
-        );
+        assert_eq!(go(&mut st, &rs, Nav::Bottom, 7), GridOutcome::NeedMore);
         assert_eq!((st.row, st.col), (29, 1));
-        st.handle_key(&rs, key(KeyCode::Home, KeyModifiers::CONTROL), 7);
+        go(&mut st, &rs, Nav::Top, 7);
         assert_eq!((st.row, st.col), (0, 0));
         // No columns or an error: never ask for more.
         for bad in [
@@ -723,17 +727,73 @@ mod tests {
             },
         ] {
             let mut st = GridState::default();
-            for code in [KeyCode::Down, KeyCode::PageDown] {
-                assert_eq!(
-                    st.handle_key(&bad, key(code, KeyModifiers::NONE), 5),
-                    GridOutcome::Moved
-                );
+            for nav in [Nav::Down, Nav::PageDown, Nav::Bottom, Nav::Row(9)] {
+                assert_eq!(go(&mut st, &bad, nav, 5), GridOutcome::Moved);
             }
-            assert_eq!(
-                st.handle_key(&bad, key(KeyCode::End, KeyModifiers::CONTROL), 5),
-                GridOutcome::Moved
-            );
         }
+    }
+
+    #[test]
+    fn nav_cases() {
+        let mut rs = ResultSet::new(vec![col("a"), col("b"), col("c")]);
+        rs.push_rows(
+            (0..10)
+                .map(|i| vec![Value::Int(i), Value::Int(i), Value::Int(i)])
+                .collect(),
+            true,
+        );
+        let mut st = GridState {
+            row: 4,
+            col: 1,
+            ..Default::default()
+        };
+        go(&mut st, &rs, Nav::Home, 5);
+        assert_eq!((st.row, st.col), (4, 0));
+        go(&mut st, &rs, Nav::End, 5);
+        assert_eq!((st.row, st.col), (4, 2));
+        go(&mut st, &rs, Nav::Top, 5);
+        assert_eq!((st.row, st.col), (0, 0));
+        assert_eq!(go(&mut st, &rs, Nav::Bottom, 5), GridOutcome::Moved);
+        assert_eq!((st.row, st.col), (9, 2));
+        go(&mut st, &rs, Nav::Row(3), 5);
+        assert_eq!((st.row, st.col), (2, 2));
+        go(&mut st, &rs, Nav::Row(0), 5);
+        assert_eq!(st.row, 0);
+        go(&mut st, &rs, Nav::Row(99), 5);
+        assert_eq!(st.row, 9);
+        go(&mut st, &rs, Nav::HalfPageUp, 5);
+        assert_eq!(st.row, 7);
+        // Counts repeat relative moves.
+        st.nav(
+            &rs,
+            NavInput {
+                nav: Nav::Up,
+                count: 3,
+                extend: false,
+            },
+            5,
+        );
+        assert_eq!(st.row, 4);
+        // `extend` sets the anchor where the cursor was and keeps it.
+        st.nav(&rs, shift(Nav::Down), 5);
+        assert_eq!(st.anchor, Some((4, 2)));
+        st.nav(&rs, shift(Nav::Left), 5);
+        assert_eq!(st.anchor, Some((4, 2)));
+        assert_eq!((st.row, st.col), (5, 1));
+        // A move without it drops the anchor.
+        go(&mut st, &rs, Nav::Right, 5);
+        assert_eq!(st.anchor, None);
+        // An incomplete result asks for more when the end is reached.
+        let mut more = ResultSet::new(vec![col("a")]);
+        more.push_rows((0..5).map(|i| vec![Value::Int(i)]).collect(), false);
+        let mut st = GridState::default();
+        assert_eq!(go(&mut st, &more, Nav::Bottom, 5), GridOutcome::NeedMore);
+        assert_eq!(st.row, 4);
+        let mut st = GridState::default();
+        assert_eq!(go(&mut st, &more, Nav::Row(50), 5), GridOutcome::NeedMore);
+        assert_eq!(st.row, 4);
+        assert_eq!(go(&mut st, &more, Nav::Row(2), 5), GridOutcome::Moved);
+        assert_eq!(st.row, 1);
     }
 
     fn grid_3x3() -> ResultSet {
@@ -749,12 +809,10 @@ mod tests {
 
     #[test]
     fn shift_moves_extend_rectangle() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let rs = grid_3x3();
         let mut st = GridState::default();
-        let shift = |code| KeyEvent::new(code, KeyModifiers::SHIFT);
-        st.handle_key(&rs, shift(KeyCode::Down), 5);
-        st.handle_key(&rs, shift(KeyCode::Right), 5);
+        st.nav(&rs, shift(Nav::Down), 5);
+        st.nav(&rs, shift(Nav::Right), 5);
         assert_eq!(
             st.selection(),
             CellRange {
@@ -763,9 +821,9 @@ mod tests {
             }
         );
         // Extending back past the anchor flips the rectangle.
-        st.handle_key(&rs, shift(KeyCode::Left), 5);
+        st.nav(&rs, shift(Nav::Left), 5);
         assert_eq!(st.selection().cols, 0..=0);
-        st.handle_key(&rs, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), 5);
+        go(&mut st, &rs, Nav::Down, 5);
         assert_eq!(st.anchor, None);
         assert_eq!(
             st.selection(),
@@ -778,14 +836,9 @@ mod tests {
 
     #[test]
     fn ctrl_a_selects_all_loaded() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let rs = grid_3x3();
         let mut st = GridState::default();
-        st.handle_key(
-            &rs,
-            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
-            5,
-        );
+        st.select_all(&rs);
         assert_eq!(
             st.selection(),
             CellRange {
@@ -796,11 +849,7 @@ mod tests {
         // No rows loaded: nothing to select.
         let empty = ResultSet::new(vec![col("a")]);
         let mut st = GridState::default();
-        st.handle_key(
-            &empty,
-            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
-            5,
-        );
+        st.select_all(&empty);
         assert_eq!(st.anchor, None);
     }
 

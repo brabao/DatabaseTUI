@@ -9,7 +9,7 @@ section numbers below refer to it.
 | Module | Responsibility |
 |---|---|
 | `app` | The `App` state machine: tabs, layout and focus, the action table (`app::keys`, the source of dispatch, help, palette and status bar), running statements, result tabs (`app::results`), the history writer task, session restore and the persistence task (`app::persist`), drawing |
-| `ui` | Panel widgets and their local key handling (Files, Databases tree, Result grid, Output, tabs bar, status bar, find bar), modals (including the command palette, the copy/export dialogs and the text viewer), theme |
+| `ui` | Panel widgets and their navigation (Files, Databases tree, Result grid, Output, tabs bar, status bar, find bar, panel input line), modals (including the command palette, the copy/export dialogs and the text viewer), theme |
 | `editor` | Rope buffer, cursor, selection, undo/redo, the standard keymap (`editor::keymap`), the highlighted view, find/replace (`editor::search`, regex-based; `editor::find`, the find bar state) and `.editorconfig` rules (`editor::editorconfig`) |
 | `fuzzy` | Fuzzy matching and accent/case folding (`fuzzy::fold`), used by the command palette and the Output search |
 | `clipboard` | Internal clipboard, OSC 52 sequences (1,000,000 base64 byte cap) and the `arboard` system clipboard on its own thread |
@@ -28,16 +28,27 @@ section numbers below refer to it.
 ## Actions and key bindings
 
 `app::keys` holds one `Action` enum (everything a shortcut can do) and one `BINDINGS`
-table: `Binding { action, chords, scope }` with scopes `Global`, `OutsideEditor` and
-`Panel(Result | Output)`. A key matches when the key code matches (letters ignoring case
+table: `Binding { action, chords, scope, keymaps }` with scopes `Global`, `OutsideEditor`
+and `Panel(Files | Databases | Result | Output)`, and `keymaps` either `Both` or
+`StandardOnly` (`Esc` back to the editor is standard-only: with vim it cancels what is
+pending in the panel). A key matches when the key code matches (letters ignoring case
 only with `Ctrl`/`Alt`) and the `CONTROL` and `ALT` bits are equal; `SHIFT` is ignored.
-`action_for` resolves a key for the current focus, `App::dispatch` handles the action,
-and the help dialog, the status-bar hint and the command palette read the same table
-(`Action::title`, `keys_label`). The Files and Databases panels still handle their keys
-inside their widgets and list them in `PANEL_KEYS`, for the help only; moving them is
-planned for M3. To add a shortcut: add an `Action` variant (and to `Action::ALL` and
-`Action::title`), add a `Binding`, handle it in `dispatch`, and update the README tables
-(`tests/readme_shortcuts*.rs` fail when they drift from the table).
+`action_for` resolves a key for the current focus and keymap (`KeyContext`),
+`App::dispatch` handles the action, and the help dialog, the status-bar hint and the
+command palette read the same table (`Action::title`, `keys_label`). A panel action run
+from the palette shows and focuses its panel and acts on its selection.
+
+Keys reach the app in this order: an open modal; the input line of the focused panel
+while it is being edited (`ui::input_line::LineInput`: the Output search); the editor's
+find bar; the vim command line while open; the action table; then the vim engine (editor)
+or the navigation layer (panels). `app::nav` turns keys into `Nav` moves (`NavKeys`,
+listed for the help and the README in `NAV_HELP`), and each panel applies them with its
+own `nav` (`FilesPanelState`, `DbTree`, `GridState`, `OutputPanelState`). Leaving a panel
+ends the editing of its input line and keeps the text.
+
+To add a shortcut: add an `Action` variant (and to `Action::ALL` and `Action::title`), add
+a `Binding`, handle it in `dispatch`, and update the README tables
+(`tests/readme_shortcuts*.rs` fail when they drift from the table and `NAV_HELP`).
 
 ## Persistence flow
 

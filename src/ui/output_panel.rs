@@ -1,6 +1,6 @@
-//! Output panel: key handling and the widget listing executed queries.
+//! Output panel: the widget listing executed queries (moves are
+//! [`OutputPanelState::nav`], the other keys app actions).
 
-use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -15,19 +15,6 @@ use crate::i18n::{tr, Msg};
 use crate::output::{summary_text, HistoryEntry, OutputFilter, OutputPanelState, RunStatus};
 use crate::result::fit;
 use crate::ui::theme::Theme;
-
-impl OutputPanelState {
-    /// Moves the selection with `↑`/`↓`. Filter and reopen are app actions
-    /// (see `app::keys`).
-    pub fn handle_key(&mut self, key: KeyEvent) {
-        let max = self.visible().len().saturating_sub(1);
-        match key.code {
-            KeyCode::Up => self.selected = self.selected.saturating_sub(1),
-            KeyCode::Down => self.selected = (self.selected + 1).min(max),
-            _ => {}
-        }
-    }
-}
 
 /// Collapses whitespace runs and control characters into single spaces.
 fn one_line(sql: &str) -> String {
@@ -130,7 +117,14 @@ impl Widget for OutputPanel<'_> {
         }
         let rows = s.visible();
         if rows.is_empty() {
-            Line::styled(tr(Msg::OutputEmpty), Style::default().fg(t.dim)).render(inner, buf);
+            // Entries hidden by the filter or the search are not "nothing
+            // executed yet".
+            let msg = if s.entries.is_empty() {
+                Msg::OutputEmpty
+            } else {
+                Msg::OutputNoMatch
+            };
+            Line::styled(tr(msg), Style::default().fg(t.dim)).render(inner, buf);
             return;
         }
         let h = inner.height as usize;
@@ -160,6 +154,7 @@ mod tests {
     use super::*;
     use crate::db::types::StatementKind;
     use crate::i18n::{init, Locale};
+    use crossterm::event::{KeyCode, KeyEvent};
 
     fn entry(conn: &str, sql: &str) -> HistoryEntry {
         HistoryEntry {
@@ -183,38 +178,32 @@ mod tests {
     }
 
     #[test]
-    fn arrows_move_the_selection_and_other_keys_do_nothing() {
-        let mut st = OutputPanelState::new(10);
-        st.push_front(entry("c1", "select 1"));
-        st.push_front(entry("c2", "select 2"));
-        st.handle_key(key(KeyCode::Down));
-        assert_eq!(st.selected, 1);
-        st.handle_key(key(KeyCode::Down));
-        assert_eq!(st.selected, 1);
-        st.handle_key(key(KeyCode::Char('f')));
-        st.handle_key(key(KeyCode::Enter));
-        assert_eq!((st.selected, st.visible().len()), (1, 2));
-        st.handle_key(key(KeyCode::Up));
-        assert_eq!(st.selected, 0);
-    }
-
-    #[test]
     fn search_keys_capture_input() {
         let mut st = OutputPanelState::new(10);
         st.push_front(entry("c1", "select 1"));
         st.begin_search();
-        assert!(st.search_key(key(KeyCode::Char('f'))));
+        assert!(st.search_key(&key(KeyCode::Char('f'))));
         assert_eq!(st.filter, OutputFilter::All);
-        assert!(st.search_key(key(KeyCode::Enter)));
+        assert!(st.search_key(&key(KeyCode::Enter)));
         let s = st.search.as_ref().unwrap();
         assert_eq!((s.text.as_str(), s.editing), ("f", false));
         // Not editing any more: keys are not consumed.
-        assert!(!st.search_key(key(KeyCode::Char('x'))));
+        assert!(!st.search_key(&key(KeyCode::Char('x'))));
         st.begin_search();
-        assert!(st.search_key(key(KeyCode::Backspace)));
-        assert!(!st.search_key(key(KeyCode::F(5))));
-        assert!(st.search_key(key(KeyCode::Char('q'))));
-        assert!(st.search_key(key(KeyCode::Esc)));
+        assert!(st.search_key(&key(KeyCode::Backspace)));
+        assert!(!st.search_key(&key(KeyCode::F(5))));
+        assert!(st.search_key(&key(KeyCode::Char('q'))));
+        assert!(st.search_key(&key(KeyCode::Esc)));
+        assert!(st.search.is_none());
+        // Leaving the panel stops editing and keeps the text.
+        st.begin_search();
+        st.search_key(&key(KeyCode::Char('s')));
+        st.stop_search();
+        let s = st.search.as_ref().unwrap();
+        assert_eq!((s.text.as_str(), s.editing), ("s", false));
+        st.search = None;
+        st.begin_search();
+        st.stop_search();
         assert!(st.search.is_none());
     }
 
