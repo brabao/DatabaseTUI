@@ -220,6 +220,25 @@ impl TestApp {
         app.tabs().active().results.active().map(|t| &t.rs)
     }
 
+    fn index_path(&self) -> PathBuf {
+        AppPaths::under(self.tmp.path())
+            .unwrap()
+            .data_dir
+            .join("file-connections.toml")
+    }
+
+    fn index_text(&self) -> String {
+        std::fs::read_to_string(self.index_path()).unwrap_or_default()
+    }
+
+    /// Opens the first Files entry and binds it to `c1`.
+    fn open_first_and_pick(&mut self) {
+        self.key(KeyCode::Left, KeyModifiers::ALT);
+        self.plain(KeyCode::Enter);
+        self.pick_connection();
+        self.key(KeyCode::Left, KeyModifiers::ALT);
+    }
+
     fn workspace(&self) -> PathBuf {
         self.tmp.path().join("data").join("workspace")
     }
@@ -1519,6 +1538,81 @@ fn invalid_file_connections_warns_and_is_not_overwritten() {
     t.key(KeyCode::Left, KeyModifiers::ALT);
     t.plain(KeyCode::Enter);
     t.pick_connection();
-    let p = t.tmp.path().join("data").join("file-connections.toml");
+    let p = t.index_path();
     assert_eq!(std::fs::read_to_string(p).unwrap(), "files = [oops");
+}
+
+#[test]
+fn rename_moves_file_binding() {
+    let mut t = TestApp::new();
+    t.open_first_and_pick();
+    assert!(t.index_text().contains("\"a.sql\""));
+    t.plain(KeyCode::Char('r'));
+    for _ in 0..5 {
+        t.plain(KeyCode::Backspace);
+    }
+    t.type_str("z.sql");
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none());
+    assert!(t.workspace().join("z.sql").exists());
+    let idx = t.index_text();
+    assert!(
+        idx.contains("\"z.sql\"") && !idx.contains("\"a.sql\""),
+        "{idx}"
+    );
+    t.key(KeyCode::Char('w'), KeyModifiers::CONTROL);
+    let mut t = t.restart(|_| {});
+    t.key(KeyCode::Left, KeyModifiers::ALT);
+    t.plain(KeyCode::Enter);
+    assert_eq!(t.app.tabs().active().connection_id.as_deref(), Some("c1"));
+}
+
+#[test]
+fn delete_removes_file_binding() {
+    let mut t = TestApp::new();
+    t.open_first_and_pick();
+    assert!(t.index_text().contains("\"a.sql\""));
+    t.plain(KeyCode::Char('d'));
+    t.plain(KeyCode::Enter);
+    assert!(!t.workspace().join("a.sql").exists());
+    assert!(!t.index_text().contains("a.sql"));
+}
+
+#[test]
+fn save_console_with_connection_binds_new_file() {
+    let mut t = TestApp::new();
+    t.pick_connection();
+    t.type_str("select 2;");
+    t.key(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    t.type_str("b");
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none());
+    let idx = t.index_text();
+    assert!(idx.contains("\"b.sql\"") && idx.contains("\"c1\""), "{idx}");
+}
+
+#[test]
+fn unknown_connection_binding_is_kept() {
+    let t = TestApp::new();
+    let mut t = t.restart(|p| {
+        std::fs::write(
+            p.data_dir.join("file-connections.toml"),
+            "[files.\"a.sql\"]\nconnection = \"zz\"\n",
+        )
+        .unwrap();
+    });
+    t.key(KeyCode::Left, KeyModifiers::ALT);
+    t.plain(KeyCode::Enter);
+    assert!(t.app.tabs().active().path.is_some());
+    assert!(t.app.tabs().active().connection_id.is_none());
+    assert!(t.index_text().contains("\"zz\""));
+    // Binding another file rewrites the index; the unknown one survives.
+    t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    t.pick_connection();
+    t.type_str("x");
+    t.key(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    t.type_str("b");
+    t.plain(KeyCode::Enter);
+    let idx = t.index_text();
+    assert!(idx.contains("\"zz\"") && idx.contains("\"b.sql\""), "{idx}");
 }
