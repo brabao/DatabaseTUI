@@ -1375,6 +1375,52 @@ fn export_all_reruns_query() {
     assert_eq!(TestApp::result_rows(&t.app), 500);
 }
 
+#[test]
+fn export_all_uses_the_connection_that_produced_the_result() {
+    let t = TestApp::new();
+    // A second connection, to an empty database without table `n`.
+    let mut t = t.restart(|p| {
+        let other = p.config_dir.parent().unwrap().join("other.db");
+        std::fs::write(&other, "").unwrap();
+        let conns = p.config_dir.join("connections.toml");
+        let mut toml = std::fs::read_to_string(&conns).unwrap();
+        toml.push_str(&format!(
+            "\n[[connection]]\nid = \"c2\"\nname = \"other\"\nkind = \"sqlite\"\npath = {:?}\n",
+            other.to_str().unwrap()
+        ));
+        std::fs::write(&conns, toml).unwrap();
+    });
+    run_and_focus_grid(&mut t, "select x from n;");
+    t.pump_until("first page", TIMEOUT, |a| TestApp::result_rows(a) >= 500);
+    // The tab moves to c2 without running again.
+    t.plain(KeyCode::F(6));
+    t.plain(KeyCode::Down);
+    t.plain(KeyCode::Enter);
+    assert_eq!(t.app.tabs().active().connection_id.as_deref(), Some("c2"));
+    let out = t.tmp.path().join("n.csv");
+    fill_export(&mut t, &out, true);
+    t.plain(KeyCode::Enter);
+    let done = trf(Msg::Exported, &[("n", &1200), ("path", &out.display())]);
+    t.pump_until("export done", TIMEOUT, |a| status_is(a, &done));
+    assert_eq!(std::fs::read_to_string(&out).unwrap().lines().count(), 1201);
+
+    // Once c1 is deleted, exporting everything fails instead of using c2.
+    t.key(KeyCode::Char('2'), KeyModifiers::ALT);
+    assert_eq!(t.app.focus(), Focus::Databases);
+    t.plain(KeyCode::Char('d'));
+    assert!(matches!(t.app.modal(), Some(Modal::Confirm { .. })));
+    t.plain(KeyCode::Enter);
+    t.key(KeyCode::Right, KeyModifiers::ALT);
+    t.key(KeyCode::Down, KeyModifiers::ALT);
+    assert_eq!(t.app.focus(), Focus::Bottom);
+    let out2 = t.tmp.path().join("n2.csv");
+    fill_export(&mut t, &out2, true);
+    t.plain(KeyCode::Enter);
+    assert!(status_is(&t.app, tr(Msg::UnknownConnection)));
+    t.pump_for(Duration::from_millis(200));
+    assert!(!out2.exists());
+}
+
 /// Endless rows: an export of everything only ends when cancelled.
 const ENDLESS_ROWS: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c \
      WHERE x < 1000000000) SELECT x FROM c";

@@ -415,7 +415,9 @@ fn statement_event(
         | SessionEvent::Metadata { .. }
         | SessionEvent::ConnectFailed(_) => (None, None),
         SessionEvent::Started { run_id, index, sql } => {
+            let mut conn = None;
             if let Some(run) = tab.run_mut(run_id) {
+                conn = Some(run.connection_id.clone());
                 run.current = Some(index);
                 run.rows_seen = 0;
                 run.rows_complete = false;
@@ -426,6 +428,9 @@ fn statement_event(
             }
             if current(tab, run_id) {
                 tab.results.start(index, sql);
+                if let Some(t) = tab.results.current_mut() {
+                    t.connection_id = conn;
+                }
                 tab.fetching = false;
             }
             (None, None)

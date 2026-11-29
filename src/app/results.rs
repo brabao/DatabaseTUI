@@ -165,12 +165,14 @@ impl App {
         }));
     }
 
-    /// Dialect of the active tab's connection.
+    /// Dialect of the connection that produced the result shown, or else
+    /// of the active tab's connection.
     fn active_dialect(&self) -> Dialect {
-        self.tabs
+        let tab = self.tabs.active();
+        tab.results
             .active()
-            .connection_id
-            .as_deref()
+            .and_then(|r| r.connection_id.as_deref())
+            .or(tab.connection_id.as_deref())
             .and_then(|id| self.store.get(id))
             .map_or(Dialect::Generic, |c| Dialect::for_kind(c.kind))
     }
@@ -226,7 +228,8 @@ impl App {
 
     /// Starts an export job for the result tab shown: its loaded rows are
     /// written by a blocking task, or its statement runs again on a new
-    /// connection of the tab's connection.
+    /// connection to the connection that produced it (an error when that
+    /// connection was deleted).
     pub(super) fn start_export(&mut self, req: ExportRequest) {
         let tab_id = self.tabs.active().id;
         let id = self.next_export + 1;
@@ -245,9 +248,9 @@ impl App {
                     self.events.clone(),
                 ),
                 ExportScope::All => {
-                    let cfg = self
-                        .tabs
-                        .active()
+                    // The connection that produced the result, even when
+                    // the editor tab moved to another one since.
+                    let cfg = tab
                         .connection_id
                         .as_deref()
                         .and_then(|c| self.store.get(c))
