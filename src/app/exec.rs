@@ -218,10 +218,11 @@ impl App {
         self.output.handle_key(k);
     }
 
-    /// Output: switch the history filter (all / the tab's connection).
+    /// Output: cycle the history filter (all / the tab / the tab's connection).
     pub(super) fn output_filter(&mut self) {
-        let current = self.tabs.active().connection_id.clone();
-        self.output.toggle_filter(current.as_deref());
+        let tab = self.tabs.active();
+        let (key, conn) = (tab.key.clone(), tab.connection_id.clone());
+        self.output.cycle_filter(Some(&key), conn.as_deref());
     }
 
     /// Output: open the selected entry's SQL in a new console, on its

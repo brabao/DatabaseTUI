@@ -55,6 +55,8 @@ pub enum Msg {
     OutputEmpty,
     /// Title suffix shown while the Output panel is filtered by connection.
     OutputFilterConnection,
+    /// Title suffix shown while the Output panel is filtered by editor tab.
+    OutputFilterTab,
     /// Summary of a SELECT: rows returned.
     OutputRows,
     /// Summary of a SELECT whose result has more rows than were loaded.
@@ -182,6 +184,8 @@ pub enum Msg {
     KeyNextResult,
     /// Key help (Output): switch the filter.
     KeyOutputFilter,
+    /// Key help (Output): search the history.
+    KeyOutputSearch,
     /// Key help (Output): move the selection.
     KeyMoveSelection,
     /// Shown when there is no statement to run.
@@ -387,6 +391,8 @@ fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::OutputTitle) => "Saída",
         (Locale::En, Msg::OutputEmpty) => "No queries executed yet.",
         (Locale::PtBr, Msg::OutputEmpty) => "Nenhuma consulta executada.",
+        (Locale::En, Msg::OutputFilterTab) => "filter: current tab",
+        (Locale::PtBr, Msg::OutputFilterTab) => "filtro: aba atual",
         (Locale::En, Msg::OutputFilterConnection) => "filter: connection",
         (Locale::PtBr, Msg::OutputFilterConnection) => "filtro: conexão",
         (Locale::En, Msg::OutputRows) => "{n} rows",
@@ -481,8 +487,10 @@ fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::KeyPrevResult) => "Resultado anterior",
         (Locale::En, Msg::KeyNextResult) => "Next result",
         (Locale::PtBr, Msg::KeyNextResult) => "Próximo resultado",
-        (Locale::En, Msg::KeyOutputFilter) => "Filter: all / tab's connection",
-        (Locale::PtBr, Msg::KeyOutputFilter) => "Filtro: todas / conexão da aba",
+        (Locale::En, Msg::KeyOutputFilter) => "Filter: all / tab / tab's connection",
+        (Locale::PtBr, Msg::KeyOutputFilter) => "Filtro: todas / aba / conexão da aba",
+        (Locale::En, Msg::KeyOutputSearch) => "Search the history",
+        (Locale::PtBr, Msg::KeyOutputSearch) => "Pesquisar no histórico",
         (Locale::En, Msg::KeyMoveSelection) => "Move selection",
         (Locale::PtBr, Msg::KeyMoveSelection) => "Mover seleção",
         (Locale::En, Msg::NoStatement) => "No statement under the cursor",

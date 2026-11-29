@@ -1111,6 +1111,34 @@ fn output_view_and_copy_sql() {
 }
 
 #[test]
+fn output_filter_by_tab() {
+    let mut t = TestApp::new();
+    t.pick_connection();
+    t.type_str("select 1;");
+    t.plain(KeyCode::F(5));
+    t.pump_until("first entry", TIMEOUT, |a| a.output().entries.len() == 1);
+    t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    t.pick_connection();
+    t.type_str("select 2;");
+    t.plain(KeyCode::F(5));
+    t.pump_until("second entry", TIMEOUT, |a| a.output().entries.len() == 2);
+    t.plain(KeyCode::F(4));
+    assert_eq!(t.app.output().visible().len(), 2);
+    t.plain(KeyCode::Char('f'));
+    let v = t.app.output().visible();
+    assert_eq!(v.len(), 1);
+    assert!(v[0].sql.starts_with("select 2"));
+    t.plain(KeyCode::Char('/'));
+    // `f`, `v`, `y` edit the search instead of acting.
+    t.type_str("zzz");
+    assert!(t.app.output().visible().is_empty());
+    assert!(t.app.modal().is_none());
+    t.plain(KeyCode::Esc);
+    assert_eq!(t.app.output().visible().len(), 1);
+    assert_eq!(t.app.focus(), Focus::Bottom);
+}
+
+#[test]
 fn copy_without_result_warns() {
     let mut t = TestApp::new();
     t.key(KeyCode::Down, KeyModifiers::ALT);

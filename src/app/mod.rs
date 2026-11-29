@@ -309,6 +309,13 @@ impl App {
             }
             return self.on_modal_outcome(outcome);
         }
+        // An Output search being edited takes its keys before the table.
+        if self.focus == Focus::Bottom
+            && self.vis.bottom == Some(BottomTab::Output)
+            && self.output.search_key(k)
+        {
+            return Control::Continue;
+        }
         let cx = keys::KeyContext {
             focus: self.focus,
             bottom: self.vis.bottom,
@@ -354,6 +361,7 @@ impl App {
             Action::FocusDown => self.move_focus(FocusDir::Down),
             Action::BackToEditor => self.focus = Focus::Editor,
             Action::OutputFilter => self.output_filter(),
+            Action::OutputSearch => self.output.begin_search(),
             Action::OutputReopen => self.output_reopen(),
             Action::OutputViewSql => self.output_view_sql(),
             Action::OutputCopySql => self.output_copy_sql(),
