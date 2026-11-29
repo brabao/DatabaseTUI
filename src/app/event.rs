@@ -26,6 +26,15 @@ pub enum AppEvent {
     /// The input thread stopped (read error, or it panicked); the app quits.
     /// Carries the error text when there is one.
     InputClosed(Option<String>),
+    /// The clipboard thread answered a paste request for the tab with this
+    /// id; `None` means the system clipboard could not be read (the app then
+    /// pastes its internal clipboard).
+    ClipboardText {
+        /// Tab that asked for the text.
+        tab_id: u64,
+        /// Text read from the system clipboard.
+        text: Option<String>,
+    },
     /// Periodic wake-up when nothing else happened.
     Tick,
 }

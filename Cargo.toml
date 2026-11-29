@@ -39,6 +39,10 @@ anyhow = "1"
 async-trait = "0.1"
 futures-util = { version = "0.3", default-features = false }
 unicode-width = "0.2"
+# OSC 52 payloads. Same version sqlx pulls, so Cargo.lock keeps one base64.
+base64 = "0.22"
+# System clipboard (X11 by default on Linux, plus Wayland data-control).
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 
 [dev-dependencies]
 insta = "1"

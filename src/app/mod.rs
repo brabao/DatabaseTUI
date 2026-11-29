@@ -29,6 +29,7 @@ use ratatui::layout::Rect;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
 
+use crate::clipboard::{Clipboard, ClipboardMode, CopyResult};
 use crate::config::connections::ConnectionStore;
 use crate::db::worker::{SessionEvent, SessionHandle, SessionId};
 use crate::editor::{self, KeyOutcome};
@@ -72,7 +73,7 @@ pub struct App {
     focus: Focus,
     modal: Option<Modal>,
     status: Option<(String, MessageLevel)>,
-    clipboard: String,
+    clipboard: Clipboard,
     store: ConnectionStore,
     /// `connections.toml` exists but could not be read: never overwrite it.
     store_readonly: bool,
@@ -128,7 +129,7 @@ impl App {
         }
 
         let (history, history_task) =
-            history::spawn(&rt, paths.data_dir.join("history.sqlite"), events);
+            history::spawn(&rt, paths.data_dir.join("history.sqlite"), events.clone());
 
         let mut tabs = Tabs::new();
         tabs.open_console();
@@ -144,7 +145,7 @@ impl App {
             focus: Focus::Editor,
             modal: None,
             status,
-            clipboard: String::new(),
+            clipboard: Clipboard::new(ClipboardMode::Auto, events.clone()),
             store,
             store_readonly,
             tree,
@@ -173,6 +174,12 @@ impl App {
                 trf(Msg::HistoryUnavailable, &[("msg", &msg)]),
                 MessageLevel::Error,
             ),
+            AppEvent::ClipboardText { tab_id, text } => {
+                let text = text.unwrap_or_else(|| self.clipboard.internal().to_string());
+                if let Some(tab) = self.tabs.get_mut(tab_id) {
+                    editor::paste(&mut tab.buffer, &text);
+                }
+            }
             AppEvent::InputClosed(_) => return Control::Quit,
             AppEvent::Tick => {}
         }
@@ -190,6 +197,12 @@ impl App {
         }
         self.history = None;
         self.history_task.take()
+    }
+
+    /// OSC 52 sequences queued by copies since the last call. The main loop
+    /// writes them to the terminal after each draw.
+    pub fn take_terminal_output(&mut self) -> Vec<String> {
+        self.clipboard.take_terminal_output()
     }
 
     /// The open tabs.
@@ -339,11 +352,20 @@ impl App {
         )
         .max(1);
         let tab = self.tabs.active_mut();
-        if editor::handle_key(&mut tab.buffer, k, &mut self.clipboard, page)
-            == KeyOutcome::NotHandled
-            && k.code == KeyCode::Esc
-        {
-            tab.buffer.clear_selection();
+        let tab_id = tab.id;
+        match editor::handle_key(&mut tab.buffer, k, page) {
+            KeyOutcome::NotHandled if k.code == KeyCode::Esc => tab.buffer.clear_selection(),
+            KeyOutcome::Copied(text) => {
+                if self.clipboard.copy(text) == CopyResult::TooLargeForTerminal {
+                    self.set_status(tr(Msg::ClipboardTooLarge), MessageLevel::Warning);
+                }
+            }
+            KeyOutcome::PasteRequested => {
+                if let Some(text) = self.clipboard.request_paste(tab_id) {
+                    editor::paste(&mut self.tabs.active_mut().buffer, &text);
+                }
+            }
+            _ => {}
         }
     }
 

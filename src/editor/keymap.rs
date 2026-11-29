@@ -5,26 +5,26 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use super::buffer::{Buffer, Motion};
 
 /// Whether the editor consumed a key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyOutcome {
     /// The editor handled the key.
     Handled,
     /// The key is not an editing key; the caller should process it.
     NotHandled,
+    /// Ctrl+C / Ctrl+X: the text to put on the clipboard (already cut).
+    Copied(String),
+    /// Ctrl+V: the caller must fetch the clipboard text and [`paste`] it.
+    PasteRequested,
 }
 
 /// Applies `key` to `buf`.
 ///
-/// `clipboard` is the editor's internal clipboard and `page` the number of
-/// lines moved by PageUp/PageDown. Global keys (F-keys, Alt combinations,
+/// `page` is the number of lines moved by PageUp/PageDown. Clipboard keys do
+/// not touch a clipboard: see [`KeyOutcome::Copied`] and
+/// [`KeyOutcome::PasteRequested`]. Global keys (F-keys, Alt combinations,
 /// Ctrl+S/T/W/Q/P/K, Ctrl+Enter, Esc, BackTab) are left to the caller.
-pub fn handle_key(
-    buf: &mut Buffer,
-    key: KeyEvent,
-    clipboard: &mut String,
-    page: usize,
-) -> KeyOutcome {
-    use KeyOutcome::{Handled, NotHandled};
+pub fn handle_key(buf: &mut Buffer, key: KeyEvent, page: usize) -> KeyOutcome {
+    use KeyOutcome::{Copied, Handled, NotHandled, PasteRequested};
 
     if key.kind == KeyEventKind::Release {
         return NotHandled;
@@ -47,23 +47,9 @@ pub fn handle_key(
                 buf.select_all();
                 Handled
             }
-            'c' => {
-                if let Some(t) = buf.selected_text() {
-                    *clipboard = t;
-                }
-                Handled
-            }
-            'x' => {
-                if let Some(t) = buf.cut() {
-                    *clipboard = t;
-                }
-                Handled
-            }
-            'v' => {
-                let text = clipboard.clone();
-                paste(buf, &text);
-                Handled
-            }
+            'c' => buf.selected_text().map_or(Handled, Copied),
+            'x' => buf.cut().map_or(Handled, Copied),
+            'v' => PasteRequested,
             'z' if shift => {
                 buf.redo();
                 Handled
@@ -134,54 +120,64 @@ mod tests {
         KeyEvent::new(code, m)
     }
 
-    fn press(buf: &mut Buffer, clip: &mut String, code: KeyCode, m: KeyModifiers) -> KeyOutcome {
-        handle_key(buf, k(code, m), clip, 10)
+    fn press(buf: &mut Buffer, code: KeyCode, m: KeyModifiers) -> KeyOutcome {
+        handle_key(buf, k(code, m), 10)
     }
 
     #[test]
     fn keymap_shift_arrow_selects() {
         let mut b = Buffer::from_text("abc");
-        let mut clip = String::new();
         for _ in 0..2 {
-            press(&mut b, &mut clip, KeyCode::Right, KeyModifiers::SHIFT);
+            press(&mut b, KeyCode::Right, KeyModifiers::SHIFT);
         }
         assert_eq!(b.selected_text().as_deref(), Some("ab"));
     }
 
     #[test]
-    fn keymap_cut_paste() {
+    fn copy_cut_paste_outcomes() {
         let mut b = Buffer::from_text("abc");
-        let mut clip = String::new();
         let ctrl = KeyModifiers::CONTROL;
-        press(&mut b, &mut clip, KeyCode::Char('a'), ctrl);
-        press(&mut b, &mut clip, KeyCode::Char('x'), ctrl);
-        assert_eq!(b.text(), "");
-        assert_eq!(clip, "abc");
-        press(&mut b, &mut clip, KeyCode::Char('v'), ctrl);
-        press(&mut b, &mut clip, KeyCode::Char('v'), ctrl);
-        assert_eq!(b.text(), "abcabc");
+        press(&mut b, KeyCode::Right, KeyModifiers::NONE);
+        press(&mut b, KeyCode::Right, KeyModifiers::NONE);
+        press(&mut b, KeyCode::Left, KeyModifiers::SHIFT);
+        press(&mut b, KeyCode::Left, KeyModifiers::SHIFT);
+        assert_eq!(
+            press(&mut b, KeyCode::Char('c'), ctrl),
+            KeyOutcome::Copied("ab".into())
+        );
+        assert_eq!(b.text(), "abc");
+        assert_eq!(
+            press(&mut b, KeyCode::Char('x'), ctrl),
+            KeyOutcome::Copied("ab".into())
+        );
+        assert_eq!(b.text(), "c");
+        assert_eq!(
+            press(&mut b, KeyCode::Char('v'), ctrl),
+            KeyOutcome::PasteRequested
+        );
+        // Without a selection copy does nothing.
+        assert_eq!(press(&mut b, KeyCode::Char('c'), ctrl), KeyOutcome::Handled);
     }
 
     #[test]
     fn keymap_global_keys_not_handled() {
         let mut b = Buffer::from_text("abc");
-        let mut clip = String::new();
         let ctrl = KeyModifiers::CONTROL;
         assert_eq!(
-            press(&mut b, &mut clip, KeyCode::F(5), KeyModifiers::NONE),
+            press(&mut b, KeyCode::F(5), KeyModifiers::NONE),
             KeyOutcome::NotHandled
         );
         assert_eq!(
-            press(&mut b, &mut clip, KeyCode::Char('s'), ctrl),
+            press(&mut b, KeyCode::Char('s'), ctrl),
             KeyOutcome::NotHandled
         );
         assert_eq!(
-            press(&mut b, &mut clip, KeyCode::Char('q'), ctrl),
+            press(&mut b, KeyCode::Char('q'), ctrl),
             KeyOutcome::NotHandled
         );
         for c in ['t', 'w', 'p', 'k'] {
             assert_eq!(
-                press(&mut b, &mut clip, KeyCode::Char(c), ctrl),
+                press(&mut b, KeyCode::Char(c), ctrl),
                 KeyOutcome::NotHandled
             );
         }
@@ -192,7 +188,7 @@ mod tests {
             (KeyCode::Char('x'), KeyModifiers::ALT),
             (KeyCode::Left, KeyModifiers::ALT),
         ] {
-            assert_eq!(press(&mut b, &mut clip, code, m), KeyOutcome::NotHandled);
+            assert_eq!(press(&mut b, code, m), KeyOutcome::NotHandled);
         }
         assert_eq!(b.text(), "abc");
     }
@@ -200,59 +196,50 @@ mod tests {
     #[test]
     fn keymap_ignores_release_events() {
         let mut b = Buffer::from_text("");
-        let mut clip = String::new();
         let ev = KeyEvent::new_with_kind(
             KeyCode::Char('a'),
             KeyModifiers::NONE,
             KeyEventKind::Release,
         );
-        assert_eq!(
-            handle_key(&mut b, ev, &mut clip, 10),
-            KeyOutcome::NotHandled
-        );
+        assert_eq!(handle_key(&mut b, ev, 10), KeyOutcome::NotHandled);
         assert_eq!(b.text(), "");
     }
 
     #[test]
     fn keymap_typing_editing_and_undo() {
         let mut b = Buffer::from_text("");
-        let mut clip = String::new();
         let n = KeyModifiers::NONE;
-        press(&mut b, &mut clip, KeyCode::Char('a'), n);
-        press(&mut b, &mut clip, KeyCode::Char('B'), KeyModifiers::SHIFT);
-        press(&mut b, &mut clip, KeyCode::Enter, n);
-        press(&mut b, &mut clip, KeyCode::Char('c'), n);
+        press(&mut b, KeyCode::Char('a'), n);
+        press(&mut b, KeyCode::Char('B'), KeyModifiers::SHIFT);
+        press(&mut b, KeyCode::Enter, n);
+        press(&mut b, KeyCode::Char('c'), n);
         assert_eq!(b.text(), "aB\nc");
-        press(&mut b, &mut clip, KeyCode::Backspace, n);
+        press(&mut b, KeyCode::Backspace, n);
         assert_eq!(b.text(), "aB\n");
-        press(&mut b, &mut clip, KeyCode::Tab, n);
+        press(&mut b, KeyCode::Tab, n);
         assert_eq!(b.text(), format!("aB\n{}", " ".repeat(b.tab_width())));
         let ctrl = KeyModifiers::CONTROL;
-        press(&mut b, &mut clip, KeyCode::Char('z'), ctrl);
+        press(&mut b, KeyCode::Char('z'), ctrl);
         assert_eq!(b.text(), "aB\n");
-        press(
-            &mut b,
-            &mut clip,
-            KeyCode::Char('Z'),
-            ctrl | KeyModifiers::SHIFT,
-        );
+        press(&mut b, KeyCode::Char('Z'), ctrl | KeyModifiers::SHIFT);
         assert_eq!(b.text(), format!("aB\n{}", " ".repeat(b.tab_width())));
-        press(&mut b, &mut clip, KeyCode::Char('z'), ctrl);
-        press(&mut b, &mut clip, KeyCode::Char('y'), ctrl);
+        press(&mut b, KeyCode::Char('z'), ctrl);
+        press(&mut b, KeyCode::Char('y'), ctrl);
         assert_eq!(b.text(), format!("aB\n{}", " ".repeat(b.tab_width())));
     }
 
     #[test]
     fn keymap_ctrl_arrows_and_copy() {
         let mut b = Buffer::from_text("foo bar");
-        let mut clip = String::new();
         let ctrl = KeyModifiers::CONTROL;
-        press(&mut b, &mut clip, KeyCode::End, KeyModifiers::NONE);
-        press(&mut b, &mut clip, KeyCode::Left, ctrl | KeyModifiers::SHIFT);
-        press(&mut b, &mut clip, KeyCode::Char('c'), ctrl);
-        assert_eq!(clip, "bar");
+        press(&mut b, KeyCode::End, KeyModifiers::NONE);
+        press(&mut b, KeyCode::Left, ctrl | KeyModifiers::SHIFT);
+        assert_eq!(
+            press(&mut b, KeyCode::Char('c'), ctrl),
+            KeyOutcome::Copied("bar".into())
+        );
         assert_eq!(b.text(), "foo bar");
-        press(&mut b, &mut clip, KeyCode::Home, ctrl);
+        press(&mut b, KeyCode::Home, ctrl);
         assert_eq!(b.cursor().col, 0);
     }
 
