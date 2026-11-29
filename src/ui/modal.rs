@@ -12,7 +12,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Widget, Wrap};
 
-use crate::app::keys::{GLOBAL_KEYS, PANEL_KEYS};
+use crate::app::keys::{keys_label, Action, PanelScope, Scope, BINDINGS, PANEL_KEYS};
 use crate::config::connections::{ConnectionConfig, ConnectionParams};
 use crate::db::types::DriverKind;
 use crate::i18n::{tr, Msg};
@@ -522,7 +522,11 @@ fn help_lines(t: &Theme) -> Vec<Line<'static>> {
         ])
     };
     let mut out = vec![heading(Msg::HelpGlobal)];
-    out.extend(GLOBAL_KEYS.iter().map(|(k, m)| entry(k, *m)));
+    out.extend(help_entries(|s| !matches!(s, Scope::Panel(_))).map(|(k, m)| entry(&k, m)));
+    out.push(Line::raw(""));
+    out.push(heading(Msg::OutputTitle));
+    out.extend(help_entries(|s| s == Scope::Panel(PanelScope::Output)).map(|(k, m)| entry(&k, m)));
+    out.push(entry("↑ / ↓", Msg::KeyMoveSelection));
     for (title, keys) in PANEL_KEYS {
         out.push(Line::raw(""));
         out.push(heading(*title));
@@ -531,10 +535,41 @@ fn help_lines(t: &Theme) -> Vec<Line<'static>> {
     out
 }
 
+/// Help rows `(key label, description)` for the actions bound in a scope
+/// accepted by `scope`. Actions sharing a description (focus cycle, focus
+/// move) collapse into one row.
+fn help_entries(scope: impl Fn(Scope) -> bool) -> impl Iterator<Item = (String, Msg)> {
+    let mut rows: Vec<(Vec<Action>, Msg)> = Vec::new();
+    for a in Action::ALL {
+        if !BINDINGS.iter().any(|b| b.action == *a && scope(b.scope)) {
+            continue;
+        }
+        match rows.iter_mut().find(|(_, m)| *m == a.title()) {
+            Some((acts, _)) => acts.push(*a),
+            None => rows.push((vec![*a], a.title())),
+        }
+    }
+    rows.into_iter().map(|(acts, m)| (group_label(&acts), m))
+}
+
+/// Labels of `acts` joined by `" / "`; `Alt+←` … `Alt+↓` collapse into
+/// `Alt+←→↑↓`.
+fn group_label(acts: &[Action]) -> String {
+    let labels: Vec<String> = acts.iter().filter_map(|a| keys_label(*a)).collect();
+    let rest: Vec<&str> = labels
+        .iter()
+        .filter_map(|l| l.strip_prefix("Alt+"))
+        .collect();
+    if labels.len() > 1 && rest.len() == labels.len() && rest.iter().all(|r| r.chars().count() == 1)
+    {
+        return format!("Alt+{}", rest.concat());
+    }
+    labels.join(" / ")
+}
+
 /// Number of lines of the help text.
 fn help_len() -> u16 {
-    let n = 1 + GLOBAL_KEYS.len() + PANEL_KEYS.iter().map(|(_, k)| k.len() + 2).sum::<usize>();
-    u16::try_from(n).unwrap_or(u16::MAX)
+    u16::try_from(help_lines(&Theme::default()).len()).unwrap_or(u16::MAX)
 }
 
 /// Largest useful [`Modal::Help`] scroll in a frame of `area`.
@@ -850,9 +885,17 @@ mod tests {
         }
         .render(area, &mut buf);
         let text: String = buf.content().iter().map(|c| c.symbol()).collect();
-        for (k, m) in GLOBAL_KEYS {
-            assert!(text.contains(k) && text.contains(tr(*m)), "{k}");
+        for a in Action::ALL {
+            assert!(text.contains(tr(a.title())), "{a:?}");
+            let label = match a {
+                Action::FocusLeft | Action::FocusRight | Action::FocusUp | Action::FocusDown => {
+                    "Alt+←→↑↓".to_string()
+                }
+                _ => keys_label(*a).unwrap_or_default(),
+            };
+            assert!(text.contains(&label), "{a:?} {label}");
         }
+        assert!(text.contains(tr(Msg::KeyMoveSelection)));
         assert!(text.contains(tr(Msg::HelpGlobal)));
         for (title, keys) in PANEL_KEYS {
             assert!(text.contains(tr(*title)), "{}", tr(*title));
@@ -884,7 +927,7 @@ mod tests {
             .render(area, &mut buf);
             buf.content().iter().map(|c| c.symbol()).collect::<String>()
         };
-        let last = tr(Msg::KeyOutputFilter);
+        let last = tr(Msg::KeyReloadConnection);
         let mut m = Modal::Help { scroll: 0 };
         assert!(!draw(&m).contains(last));
         assert!(help_max_scroll(area) > 0);

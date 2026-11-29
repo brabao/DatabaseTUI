@@ -1,31 +1,365 @@
-//! Global key bindings table: the source for the help modal and the status bar.
+//! Key bindings: one [`Action`] enum and one [`BINDINGS`] table.
+//!
+//! The table is the single source of truth for dispatch ([`action_for`]),
+//! the help modal and the status-bar hint. To add a shortcut: add an
+//! [`Action`] variant (and to [`Action::ALL`] and [`Action::title`]), add a
+//! [`Binding`] to [`BINDINGS`], and handle the action in `App::dispatch`.
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use super::layout::{BottomTab, Focus};
 use crate::i18n::Msg;
 
-/// Every global shortcut as `(key label, action text)`. The key label is a
-/// literal; the action is translated through i18n.
-pub const GLOBAL_KEYS: &[(&str, Msg)] = &[
-    ("F5 / Ctrl+Enter", Msg::KeyRun),
-    ("F9", Msg::KeyCancel),
-    ("F6", Msg::KeyConnection),
-    ("Ctrl+T", Msg::KeyNewConsole),
-    ("Ctrl+W", Msg::KeyCloseTab),
-    ("Ctrl+PgDn", Msg::KeyNextTab),
-    ("Ctrl+PgUp", Msg::KeyPrevTab),
-    ("Ctrl+S", Msg::KeySave),
-    ("Ctrl+Q", Msg::KeyQuit),
-    ("F12 / ?", Msg::KeyHelp),
-    ("F1 / Alt+1", Msg::KeyToggleFiles),
-    ("F2 / Alt+2", Msg::KeyToggleDatabases),
-    ("F3 / Alt+3", Msg::KeyToggleResult),
-    ("F4 / Alt+4", Msg::KeyToggleOutput),
-    ("F11 / Alt+m", Msg::KeyFullscreen),
-    ("Tab / Shift+Tab", Msg::KeyFocusCycle),
-    ("Alt+←→↑↓", Msg::KeyFocusMove),
-    ("Esc", Msg::KeyBackToEditor),
+/// Everything a shortcut can ask the app to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Action {
+    /// Run the statement under the cursor (or the selection).
+    Run,
+    /// Cancel the running statement.
+    Cancel,
+    /// Open the connection picker.
+    ChooseConnection,
+    /// Open a new console tab.
+    NewConsole,
+    /// Close the active tab.
+    CloseTab,
+    /// Activate the next tab.
+    NextTab,
+    /// Activate the previous tab.
+    PrevTab,
+    /// Save the active file.
+    Save,
+    /// Quit the application.
+    Quit,
+    /// Open the help.
+    Help,
+    /// Show, focus or hide the Files panel.
+    ToggleFiles,
+    /// Show, focus or hide the Databases panel.
+    ToggleDatabases,
+    /// Show, focus or hide the Result panel.
+    ToggleResult,
+    /// Show, focus or hide the Output panel.
+    ToggleOutput,
+    /// Toggle the editor fullscreen.
+    Fullscreen,
+    /// Move focus to the next panel.
+    FocusNext,
+    /// Move focus to the previous panel.
+    FocusPrev,
+    /// Move focus to the panel on the left.
+    FocusLeft,
+    /// Move focus to the panel on the right.
+    FocusRight,
+    /// Move focus to the panel above.
+    FocusUp,
+    /// Move focus to the panel below.
+    FocusDown,
+    /// Give focus back to the editor.
+    BackToEditor,
+    /// Output: switch the history filter.
+    OutputFilter,
+    /// Output: open the selected SQL in a new console.
+    OutputReopen,
+}
+
+impl Action {
+    /// Every action, in the order the help lists them.
+    pub const ALL: &'static [Action] = &[
+        Action::Run,
+        Action::Cancel,
+        Action::ChooseConnection,
+        Action::NewConsole,
+        Action::CloseTab,
+        Action::NextTab,
+        Action::PrevTab,
+        Action::Save,
+        Action::Quit,
+        Action::Help,
+        Action::ToggleFiles,
+        Action::ToggleDatabases,
+        Action::ToggleResult,
+        Action::ToggleOutput,
+        Action::Fullscreen,
+        Action::FocusNext,
+        Action::FocusPrev,
+        Action::FocusLeft,
+        Action::FocusRight,
+        Action::FocusUp,
+        Action::FocusDown,
+        Action::BackToEditor,
+        Action::OutputFilter,
+        Action::OutputReopen,
+    ];
+
+    /// The translated description of the action.
+    pub fn title(self) -> Msg {
+        match self {
+            Action::Run => Msg::KeyRun,
+            Action::Cancel => Msg::KeyCancel,
+            Action::ChooseConnection => Msg::KeyConnection,
+            Action::NewConsole => Msg::KeyNewConsole,
+            Action::CloseTab => Msg::KeyCloseTab,
+            Action::NextTab => Msg::KeyNextTab,
+            Action::PrevTab => Msg::KeyPrevTab,
+            Action::Save => Msg::KeySave,
+            Action::Quit => Msg::KeyQuit,
+            Action::Help => Msg::KeyHelp,
+            Action::ToggleFiles => Msg::KeyToggleFiles,
+            Action::ToggleDatabases => Msg::KeyToggleDatabases,
+            Action::ToggleResult => Msg::KeyToggleResult,
+            Action::ToggleOutput => Msg::KeyToggleOutput,
+            Action::Fullscreen => Msg::KeyFullscreen,
+            Action::FocusNext | Action::FocusPrev => Msg::KeyFocusCycle,
+            Action::FocusLeft | Action::FocusRight | Action::FocusUp | Action::FocusDown => {
+                Msg::KeyFocusMove
+            }
+            Action::BackToEditor => Msg::KeyBackToEditor,
+            Action::OutputFilter => Msg::KeyOutputFilter,
+            Action::OutputReopen => Msg::KeyReopenSql,
+        }
+    }
+}
+
+/// A key plus the modifiers it needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Chord {
+    /// The key.
+    pub code: KeyCode,
+    /// Required `CONTROL`/`ALT` bits (`SHIFT` is never required).
+    pub mods: KeyModifiers,
+}
+
+impl Chord {
+    /// A chord of `code` with `mods`.
+    pub const fn new(code: KeyCode, mods: KeyModifiers) -> Chord {
+        Chord { code, mods }
+    }
+
+    /// Whether `k` triggers this chord: the key code matches (letters
+    /// ignoring case) and the `CONTROL` and `ALT` bits equal the chord's.
+    /// `SHIFT` is ignored: `?` arrives with it, and `Shift+Tab` is `BackTab`.
+    pub fn matches(&self, k: &KeyEvent) -> bool {
+        let code_ok = match (self.code, k.code) {
+            (KeyCode::Char(a), KeyCode::Char(b)) => a.eq_ignore_ascii_case(&b),
+            (a, b) => a == b,
+        };
+        let mask = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        code_ok && (k.modifiers & mask) == (self.mods & mask)
+    }
+
+    /// The chord as shown to the user, e.g. `Ctrl+Enter` or `Alt+←`.
+    pub fn label(&self) -> String {
+        let mut out = String::new();
+        if self.mods.contains(KeyModifiers::CONTROL) {
+            out.push_str("Ctrl+");
+        }
+        if self.mods.contains(KeyModifiers::ALT) {
+            out.push_str("Alt+");
+        }
+        match self.code {
+            KeyCode::Char(c) => out.push(c),
+            KeyCode::F(n) => out.push_str(&format!("F{n}")),
+            KeyCode::Enter => out.push_str("Enter"),
+            KeyCode::Esc => out.push_str("Esc"),
+            KeyCode::Tab => out.push_str("Tab"),
+            KeyCode::BackTab => out.push_str("Shift+Tab"),
+            KeyCode::PageDown => out.push_str("PgDn"),
+            KeyCode::PageUp => out.push_str("PgUp"),
+            KeyCode::Left => out.push('←'),
+            KeyCode::Right => out.push('→'),
+            KeyCode::Up => out.push('↑'),
+            KeyCode::Down => out.push('↓'),
+            other => out.push_str(&format!("{other:?}")),
+        }
+        out
+    }
+}
+
+/// The panels that own bindings of their own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelScope {
+    /// The Result grid.
+    Result,
+    /// The Output history.
+    Output,
+}
+
+/// Where a binding is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// Always.
+    Global,
+    /// Whenever the editor does not have focus.
+    OutsideEditor,
+    /// Only with the bottom dock focused on this panel.
+    Panel(PanelScope),
+}
+
+/// One row of the binding table.
+#[derive(Debug, Clone, Copy)]
+pub struct Binding {
+    /// What the chords do.
+    pub action: Action,
+    /// Alternative chords for the action.
+    pub chords: &'static [Chord],
+    /// Where they are active.
+    pub scope: Scope,
+}
+
+const NONE: KeyModifiers = KeyModifiers::NONE;
+const CTRL: KeyModifiers = KeyModifiers::CONTROL;
+const ALT: KeyModifiers = KeyModifiers::ALT;
+
+const fn key(code: KeyCode) -> Chord {
+    Chord::new(code, NONE)
+}
+const fn ctrl(code: KeyCode) -> Chord {
+    Chord::new(code, CTRL)
+}
+const fn alt(code: KeyCode) -> Chord {
+    Chord::new(code, ALT)
+}
+const fn bind(action: Action, chords: &'static [Chord], scope: Scope) -> Binding {
+    Binding {
+        action,
+        chords,
+        scope,
+    }
+}
+
+/// Every binding, in the order the help lists them. The first match wins.
+pub const BINDINGS: &[Binding] = &[
+    bind(
+        Action::Run,
+        &[key(KeyCode::F(5)), ctrl(KeyCode::Enter)],
+        Scope::Global,
+    ),
+    bind(Action::Cancel, &[key(KeyCode::F(9))], Scope::Global),
+    bind(
+        Action::ChooseConnection,
+        &[key(KeyCode::F(6))],
+        Scope::Global,
+    ),
+    bind(
+        Action::NewConsole,
+        &[ctrl(KeyCode::Char('T'))],
+        Scope::Global,
+    ),
+    bind(Action::CloseTab, &[ctrl(KeyCode::Char('W'))], Scope::Global),
+    bind(Action::NextTab, &[ctrl(KeyCode::PageDown)], Scope::Global),
+    bind(Action::PrevTab, &[ctrl(KeyCode::PageUp)], Scope::Global),
+    bind(Action::Save, &[ctrl(KeyCode::Char('S'))], Scope::Global),
+    bind(Action::Quit, &[ctrl(KeyCode::Char('Q'))], Scope::Global),
+    bind(Action::Help, &[key(KeyCode::F(12))], Scope::Global),
+    bind(
+        Action::Help,
+        &[key(KeyCode::Char('?'))],
+        Scope::OutsideEditor,
+    ),
+    bind(
+        Action::ToggleFiles,
+        &[key(KeyCode::F(1)), alt(KeyCode::Char('1'))],
+        Scope::Global,
+    ),
+    bind(
+        Action::ToggleDatabases,
+        &[key(KeyCode::F(2)), alt(KeyCode::Char('2'))],
+        Scope::Global,
+    ),
+    bind(
+        Action::ToggleResult,
+        &[key(KeyCode::F(3)), alt(KeyCode::Char('3'))],
+        Scope::Global,
+    ),
+    bind(
+        Action::ToggleOutput,
+        &[key(KeyCode::F(4)), alt(KeyCode::Char('4'))],
+        Scope::Global,
+    ),
+    bind(
+        Action::Fullscreen,
+        &[key(KeyCode::F(11)), alt(KeyCode::Char('m'))],
+        Scope::Global,
+    ),
+    bind(
+        Action::FocusNext,
+        &[key(KeyCode::Tab)],
+        Scope::OutsideEditor,
+    ),
+    bind(
+        Action::FocusPrev,
+        &[key(KeyCode::BackTab)],
+        Scope::OutsideEditor,
+    ),
+    bind(Action::FocusLeft, &[alt(KeyCode::Left)], Scope::Global),
+    bind(Action::FocusRight, &[alt(KeyCode::Right)], Scope::Global),
+    bind(Action::FocusUp, &[alt(KeyCode::Up)], Scope::Global),
+    bind(Action::FocusDown, &[alt(KeyCode::Down)], Scope::Global),
+    bind(
+        Action::BackToEditor,
+        &[key(KeyCode::Esc)],
+        Scope::OutsideEditor,
+    ),
+    bind(
+        Action::OutputReopen,
+        &[key(KeyCode::Enter)],
+        Scope::Panel(PanelScope::Output),
+    ),
+    bind(
+        Action::OutputFilter,
+        &[key(KeyCode::Char('f'))],
+        Scope::Panel(PanelScope::Output),
+    ),
 ];
 
-/// Shortcuts of the focused panel, one help section per panel:
+/// What decides which scopes are active for a key press.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyContext {
+    /// The focused panel.
+    pub focus: Focus,
+    /// The tab shown in the bottom dock, if any.
+    pub bottom: Option<BottomTab>,
+}
+
+impl Scope {
+    fn active(self, cx: KeyContext) -> bool {
+        match self {
+            Scope::Global => true,
+            Scope::OutsideEditor => cx.focus != Focus::Editor,
+            Scope::Panel(p) => {
+                cx.focus == Focus::Bottom
+                    && cx.bottom
+                        == Some(match p {
+                            PanelScope::Result => BottomTab::Result,
+                            PanelScope::Output => BottomTab::Output,
+                        })
+            }
+        }
+    }
+}
+
+/// The action bound to `k` in the context `cx`, if any.
+pub fn action_for(k: &KeyEvent, cx: KeyContext) -> Option<Action> {
+    BINDINGS
+        .iter()
+        .filter(|b| b.scope.active(cx))
+        .find(|b| b.chords.iter().any(|c| c.matches(k)))
+        .map(|b| b.action)
+}
+
+/// The chord labels of `a` joined by `" / "`, or `None` when unbound.
+pub fn keys_label(a: Action) -> Option<String> {
+    let labels: Vec<String> = BINDINGS
+        .iter()
+        .filter(|b| b.action == a)
+        .flat_map(|b| b.chords.iter().map(Chord::label))
+        .collect();
+    (!labels.is_empty()).then(|| labels.join(" / "))
+}
+
+/// Shortcuts of the Files and Databases panels (their widgets still handle
+/// the keys themselves), one help section per panel:
 /// `(panel title, [(key label, action text)])`.
 pub const PANEL_KEYS: &[(Msg, &[(&str, Msg)])] = &[
     (
@@ -50,22 +384,23 @@ pub const PANEL_KEYS: &[(Msg, &[(&str, Msg)])] = &[
             ("R", Msg::KeyReloadConnection),
         ],
     ),
-    (
-        Msg::OutputTitle,
-        &[("Enter", Msg::KeyReopenSql), ("f", Msg::KeyOutputFilter)],
-    ),
 ];
 
-/// Key labels (in [`GLOBAL_KEYS`]) shown in the status-bar hint, in order.
-/// Help and Quit come first so they survive truncation on narrow terminals.
-const HINT_KEYS: &[&str] = &["F12 / ?", "Ctrl+Q", "F5 / Ctrl+Enter", "F6", "Ctrl+T"];
+/// Actions shown in the status-bar hint, in order. Help and Quit come first
+/// so they survive truncation on narrow terminals.
+const HINT_ACTIONS: &[Action] = &[
+    Action::Help,
+    Action::Quit,
+    Action::Run,
+    Action::ChooseConnection,
+    Action::NewConsole,
+];
 
-/// Builds the status-bar hint from a few [`GLOBAL_KEYS`] entries.
+/// Builds the status-bar hint from [`HINT_ACTIONS`].
 pub fn status_hint() -> String {
-    HINT_KEYS
+    HINT_ACTIONS
         .iter()
-        .filter_map(|k| GLOBAL_KEYS.iter().find(|(label, _)| label == k))
-        .map(|(k, m)| format!("{k} {}", crate::i18n::tr(*m)))
+        .filter_map(|a| keys_label(*a).map(|k| format!("{k} {}", crate::i18n::tr(a.title()))))
         .collect::<Vec<_>>()
         .join("  ")
 }
@@ -73,14 +408,131 @@ pub fn status_hint() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::i18n::tr;
+    use crate::i18n::{init, tr, Locale};
+
+    fn ev(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, mods)
+    }
+
+    fn cx(focus: Focus, bottom: Option<BottomTab>) -> KeyContext {
+        KeyContext { focus, bottom }
+    }
+
+    /// Exhaustive on purpose: adding a variant breaks compilation here until
+    /// it is also added to [`Action::ALL`].
+    fn check_listed(a: Action) {
+        match a {
+            Action::Run
+            | Action::Cancel
+            | Action::ChooseConnection
+            | Action::NewConsole
+            | Action::CloseTab
+            | Action::NextTab
+            | Action::PrevTab
+            | Action::Save
+            | Action::Quit
+            | Action::Help
+            | Action::ToggleFiles
+            | Action::ToggleDatabases
+            | Action::ToggleResult
+            | Action::ToggleOutput
+            | Action::Fullscreen
+            | Action::FocusNext
+            | Action::FocusPrev
+            | Action::FocusLeft
+            | Action::FocusRight
+            | Action::FocusUp
+            | Action::FocusDown
+            | Action::BackToEditor
+            | Action::OutputFilter
+            | Action::OutputReopen => assert!(Action::ALL.contains(&a), "{a:?}"),
+        }
+    }
+
+    fn overlap(a: Scope, b: Scope) -> bool {
+        match (a, b) {
+            (Scope::Global, _) | (_, Scope::Global) => true,
+            (Scope::OutsideEditor, _) | (_, Scope::OutsideEditor) => true,
+            (Scope::Panel(x), Scope::Panel(y)) => x == y,
+        }
+    }
 
     #[test]
-    fn keys_are_unique_and_translated() {
-        for (i, (k, m)) in GLOBAL_KEYS.iter().enumerate() {
-            assert!(!tr(*m).is_empty());
-            assert!(GLOBAL_KEYS[i + 1..].iter().all(|(k2, _)| k2 != k));
+    fn every_action_is_listed_titled_and_bound_once() {
+        init(Locale::PtBr);
+        for (i, a) in Action::ALL.iter().enumerate() {
+            check_listed(*a);
+            assert!(!Action::ALL[i + 1..].contains(a), "{a:?} repeated");
+            assert!(!tr(a.title()).is_empty());
+            assert!(keys_label(*a).is_some(), "{a:?} has no binding");
         }
+        for (i, x) in BINDINGS.iter().enumerate() {
+            for y in &BINDINGS[i + 1..] {
+                if !overlap(x.scope, y.scope) {
+                    continue;
+                }
+                for c in x.chords {
+                    assert!(!y.chords.contains(c), "{c:?} bound twice");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn action_for_m1_keys() {
+        use Action::*;
+        let n = KeyModifiers::NONE;
+        let ctrl = KeyModifiers::CONTROL;
+        let alt = KeyModifiers::ALT;
+        let shift = KeyModifiers::SHIFT;
+        let ed = cx(Focus::Editor, None);
+        let files = cx(Focus::Files, None);
+        let out = cx(Focus::Bottom, Some(BottomTab::Output));
+        let res = cx(Focus::Bottom, Some(BottomTab::Result));
+        let cases = [
+            (KeyCode::F(5), n, ed, Some(Run)),
+            (KeyCode::Enter, ctrl, ed, Some(Run)),
+            (KeyCode::Char('t'), ctrl, ed, Some(NewConsole)),
+            (KeyCode::Char('T'), ctrl | shift, ed, Some(NewConsole)),
+            (KeyCode::Char('?'), shift, files, Some(Help)),
+            (KeyCode::Char('?'), shift, ed, None),
+            (KeyCode::F(12), n, ed, Some(Help)),
+            (KeyCode::Tab, n, ed, None),
+            (KeyCode::Tab, n, files, Some(FocusNext)),
+            (KeyCode::BackTab, shift, files, Some(FocusPrev)),
+            (KeyCode::Char('1'), alt, ed, Some(ToggleFiles)),
+            (KeyCode::Char('M'), alt, ed, Some(Fullscreen)),
+            (KeyCode::Left, alt, ed, Some(FocusLeft)),
+            (KeyCode::Left, n, ed, None),
+            (KeyCode::PageDown, ctrl, ed, Some(NextTab)),
+            (KeyCode::Esc, n, files, Some(BackToEditor)),
+            (KeyCode::Esc, n, ed, None),
+            (KeyCode::Char('f'), n, out, Some(OutputFilter)),
+            (KeyCode::Char('f'), ctrl, out, None),
+            (KeyCode::Char('f'), n, files, None),
+            (KeyCode::Char('f'), n, res, None),
+            (KeyCode::Enter, n, out, Some(OutputReopen)),
+            (KeyCode::Enter, n, res, None),
+            (KeyCode::Enter, n, ed, None),
+            // CONTROL and ALT must match exactly; SHIFT is ignored.
+            (KeyCode::F(5), ctrl, ed, None),
+            (KeyCode::F(5), shift, ed, Some(Run)),
+        ];
+        for (code, mods, c, want) in cases {
+            assert_eq!(action_for(&ev(code, mods), c), want, "{code:?} {mods:?}");
+        }
+    }
+
+    #[test]
+    fn labels() {
+        assert_eq!(keys_label(Action::Run), Some("F5 / Ctrl+Enter".into()));
+        assert_eq!(keys_label(Action::FocusLeft), Some("Alt+←".into()));
+        assert_eq!(keys_label(Action::Help), Some("F12 / ?".into()));
+        let l = |c, m| Chord::new(c, m).label();
+        assert_eq!(l(KeyCode::PageDown, KeyModifiers::CONTROL), "Ctrl+PgDn");
+        assert_eq!(l(KeyCode::BackTab, KeyModifiers::NONE), "Shift+Tab");
+        assert_eq!(l(KeyCode::Esc, KeyModifiers::NONE), "Esc");
+        assert_eq!(l(KeyCode::Char('1'), KeyModifiers::ALT), "Alt+1");
     }
 
     #[test]
@@ -92,6 +544,7 @@ mod tests {
                 assert!(keys[i + 1..].iter().all(|(k2, _)| k2 != k), "{k}");
             }
         }
+        assert_eq!(PANEL_KEYS.len(), 2);
     }
 
     #[test]
@@ -99,7 +552,7 @@ mod tests {
         let h = status_hint();
         assert!(h.contains(&format!("F5 / Ctrl+Enter {}", tr(Msg::KeyRun))));
         assert!(h.contains(tr(Msg::KeyQuit)));
-        assert_eq!(HINT_KEYS.len(), h.split("  ").count());
+        assert_eq!(HINT_ACTIONS.len(), h.split("  ").count());
     }
 
     #[test]

@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::sync::mpsc::{self, Sender};
 
 use anyhow::Context;
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind};
 use ratatui::layout::Rect;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
@@ -43,6 +43,7 @@ use crate::ui::statusbar::MessageLevel;
 use crate::ui::Theme;
 use crate::workspace::{Workspace, WorkspaceError};
 use event::AppEvent;
+use keys::Action;
 use layout::{
     clamp_focus, compute, next_focus, panel_key, BottomTab, Focus, FocusDir, PanelKey, Visibility,
 };
@@ -258,8 +259,12 @@ impl App {
             }
             return self.on_modal_outcome(outcome);
         }
-        if let Some(c) = self.global_key(k) {
-            return c;
+        let cx = keys::KeyContext {
+            focus: self.focus,
+            bottom: self.vis.bottom,
+        };
+        if let Some(a) = keys::action_for(&k, cx) {
+            return self.dispatch(a);
         }
         match self.focus {
             Focus::Editor => self.editor_key(k),
@@ -270,53 +275,38 @@ impl App {
         Control::Continue
     }
 
-    /// Global shortcuts; `None` when `k` is not one of them.
-    fn global_key(&mut self, k: KeyEvent) -> Option<Control> {
-        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = k.modifiers.contains(KeyModifiers::ALT);
-        let in_editor = self.focus == Focus::Editor;
-        let ch = match k.code {
-            KeyCode::Char(c) => Some(c.to_ascii_lowercase()),
-            _ => None,
-        };
-        match (k.code, ch) {
-            (KeyCode::F(5), _) => self.execute(),
-            (KeyCode::Enter, _) if ctrl => self.execute(),
-            (KeyCode::F(9), _) => self.cancel_run(),
-            (KeyCode::F(6), _) => self.open_picker(false),
-            (_, Some('t')) if ctrl => {
+    /// Performs `a`, the action a shortcut resolved to.
+    fn dispatch(&mut self, a: Action) -> Control {
+        match a {
+            Action::Run => self.execute(),
+            Action::Cancel => self.cancel_run(),
+            Action::ChooseConnection => self.open_picker(false),
+            Action::NewConsole => {
                 self.tabs.open_console();
                 self.focus = Focus::Editor;
             }
-            (_, Some('w')) if ctrl => self.request_close_tab(),
-            (KeyCode::PageDown, _) if ctrl => self.tabs.next(),
-            (KeyCode::PageUp, _) if ctrl => self.tabs.prev(),
-            (_, Some('s')) if ctrl => self.save_active(),
-            (_, Some('q')) if ctrl => return Some(self.request_quit()),
-            (KeyCode::F(12), _) => self.modal = Some(Modal::Help { scroll: 0 }),
-            (KeyCode::Char('?'), _) if !in_editor && !ctrl && !alt => {
-                self.modal = Some(Modal::Help { scroll: 0 })
-            }
-            (KeyCode::F(1), _) => self.panel(PanelKey::Files),
-            (_, Some('1')) if alt => self.panel(PanelKey::Files),
-            (KeyCode::F(2), _) => self.panel(PanelKey::Databases),
-            (_, Some('2')) if alt => self.panel(PanelKey::Databases),
-            (KeyCode::F(3), _) => self.panel(PanelKey::Bottom(BottomTab::Result)),
-            (_, Some('3')) if alt => self.panel(PanelKey::Bottom(BottomTab::Result)),
-            (KeyCode::F(4), _) => self.panel(PanelKey::Bottom(BottomTab::Output)),
-            (_, Some('4')) if alt => self.panel(PanelKey::Bottom(BottomTab::Output)),
-            (KeyCode::F(11), _) => self.toggle(|v| v.toggle_fullscreen()),
-            (_, Some('m')) if alt => self.toggle(|v| v.toggle_fullscreen()),
-            (KeyCode::Left, _) if alt => self.move_focus(FocusDir::Left),
-            (KeyCode::Right, _) if alt => self.move_focus(FocusDir::Right),
-            (KeyCode::Up, _) if alt => self.move_focus(FocusDir::Up),
-            (KeyCode::Down, _) if alt => self.move_focus(FocusDir::Down),
-            (KeyCode::Tab, _) if !in_editor => self.move_focus(FocusDir::Next),
-            (KeyCode::BackTab, _) if !in_editor => self.move_focus(FocusDir::Prev),
-            (KeyCode::Esc, _) if !in_editor => self.focus = Focus::Editor,
-            _ => return None,
+            Action::CloseTab => self.request_close_tab(),
+            Action::NextTab => self.tabs.next(),
+            Action::PrevTab => self.tabs.prev(),
+            Action::Save => self.save_active(),
+            Action::Quit => return self.request_quit(),
+            Action::Help => self.modal = Some(Modal::Help { scroll: 0 }),
+            Action::ToggleFiles => self.panel(PanelKey::Files),
+            Action::ToggleDatabases => self.panel(PanelKey::Databases),
+            Action::ToggleResult => self.panel(PanelKey::Bottom(BottomTab::Result)),
+            Action::ToggleOutput => self.panel(PanelKey::Bottom(BottomTab::Output)),
+            Action::Fullscreen => self.toggle(|v| v.toggle_fullscreen()),
+            Action::FocusNext => self.move_focus(FocusDir::Next),
+            Action::FocusPrev => self.move_focus(FocusDir::Prev),
+            Action::FocusLeft => self.move_focus(FocusDir::Left),
+            Action::FocusRight => self.move_focus(FocusDir::Right),
+            Action::FocusUp => self.move_focus(FocusDir::Up),
+            Action::FocusDown => self.move_focus(FocusDir::Down),
+            Action::BackToEditor => self.focus = Focus::Editor,
+            Action::OutputFilter => self.output_filter(),
+            Action::OutputReopen => self.output_reopen(),
         }
-        Some(Control::Continue)
+        Control::Continue
     }
 
     /// `F1`–`F4` / `Alt+1`–`Alt+4`: show and focus, focus, or hide.

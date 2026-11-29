@@ -1,6 +1,6 @@
 //! Output panel: key handling and the widget listing executed queries.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -16,42 +16,16 @@ use crate::output::{summary_text, HistoryEntry, OutputFilter, OutputPanelState, 
 use crate::result::fit;
 use crate::ui::theme::Theme;
 
-/// What the user asked the app to do from the Output panel.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OutputAction {
-    /// Nothing to do.
-    None,
-    /// Open this SQL in a new console tab.
-    Reopen(String),
-    /// The filter changed; the app may want to refresh its status line.
-    FilterToggled,
-}
-
 impl OutputPanelState {
-    /// Handles a key press. `current_conn` is the active tab's connection id,
-    /// used when `f` switches the filter on.
-    pub fn handle_key(&mut self, key: KeyEvent, current_conn: Option<&str>) -> OutputAction {
-        if key.kind == KeyEventKind::Release {
-            return OutputAction::None;
-        }
-        let plain = (key.modifiers - KeyModifiers::SHIFT).is_empty();
+    /// Moves the selection with `↑`/`↓`. Filter and reopen are app actions
+    /// (see `app::keys`).
+    pub fn handle_key(&mut self, key: KeyEvent) {
         let max = self.visible().len().saturating_sub(1);
         match key.code {
-            KeyCode::Char(_) if !plain => {}
             KeyCode::Up => self.selected = self.selected.saturating_sub(1),
             KeyCode::Down => self.selected = (self.selected + 1).min(max),
-            KeyCode::Char('f') => {
-                self.toggle_filter(current_conn);
-                return OutputAction::FilterToggled;
-            }
-            KeyCode::Enter => {
-                if let Some(e) = self.visible().get(self.selected) {
-                    return OutputAction::Reopen(e.sql.clone());
-                }
-            }
             _ => {}
         }
-        OutputAction::None
     }
 }
 
@@ -185,26 +159,23 @@ mod tests {
     }
 
     fn key(c: KeyCode) -> KeyEvent {
-        KeyEvent::new(c, KeyModifiers::NONE)
+        KeyEvent::new(c, crossterm::event::KeyModifiers::NONE)
     }
 
     #[test]
-    fn keys_navigate_filter_and_reopen() {
+    fn arrows_move_the_selection_and_other_keys_do_nothing() {
         let mut st = OutputPanelState::new(10);
         st.push_front(entry("c1", "select 1"));
         st.push_front(entry("c2", "select 2"));
-        assert_eq!(st.handle_key(key(KeyCode::Down), None), OutputAction::None);
+        st.handle_key(key(KeyCode::Down));
         assert_eq!(st.selected, 1);
-        assert_eq!(
-            st.handle_key(key(KeyCode::Enter), None),
-            OutputAction::Reopen("select 1".into())
-        );
-        st.handle_key(key(KeyCode::Char('f')), Some("c2"));
-        assert_eq!(st.visible().len(), 1);
+        st.handle_key(key(KeyCode::Down));
+        assert_eq!(st.selected, 1);
+        st.handle_key(key(KeyCode::Char('f')));
+        st.handle_key(key(KeyCode::Enter));
+        assert_eq!((st.selected, st.visible().len()), (1, 2));
+        st.handle_key(key(KeyCode::Up));
         assert_eq!(st.selected, 0);
-        let ctrl = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL);
-        st.handle_key(ctrl, None);
-        assert_eq!(st.visible().len(), 1);
     }
 
     #[test]
