@@ -126,6 +126,14 @@ pub enum Msg {
     KeyQuit,
     /// Key help: help.
     KeyHelp,
+    /// Key help: command palette.
+    KeyCommandPalette,
+    /// Command palette title.
+    PaletteTitle,
+    /// Command palette hint.
+    PaletteHint,
+    /// Command palette: nothing matches.
+    PaletteNoMatch,
     /// Key help: toggle files.
     KeyToggleFiles,
     /// Key help: toggle databases.
@@ -348,6 +356,14 @@ fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::KeyQuit) => "Sair",
         (Locale::En, Msg::KeyHelp) => "Help",
         (Locale::PtBr, Msg::KeyHelp) => "Ajuda",
+        (Locale::En, Msg::KeyCommandPalette) => "Command palette",
+        (Locale::PtBr, Msg::KeyCommandPalette) => "Paleta de comandos",
+        (Locale::En, Msg::PaletteTitle) => "Command palette",
+        (Locale::PtBr, Msg::PaletteTitle) => "Paleta de comandos",
+        (Locale::En, Msg::PaletteHint) => "↑↓ choose · Enter run · Esc close",
+        (Locale::PtBr, Msg::PaletteHint) => "↑↓ escolher · Enter executar · Esc fechar",
+        (Locale::En, Msg::PaletteNoMatch) => "No command found",
+        (Locale::PtBr, Msg::PaletteNoMatch) => "Nenhum comando encontrado",
         (Locale::En, Msg::KeyToggleFiles) => "Files: show, focus, hide",
         (Locale::PtBr, Msg::KeyToggleFiles) => "Arquivos: mostrar, focar, ocultar",
         (Locale::En, Msg::KeyToggleDatabases) => "Databases: show, focus, hide",

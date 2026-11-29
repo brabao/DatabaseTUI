@@ -205,6 +205,74 @@ pub enum Modal {
         /// First line shown (the list is taller than small terminals).
         scroll: usize,
     },
+    /// Command palette: fuzzy search over every action.
+    Palette(PaletteState),
+}
+
+/// State of the command palette.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteState {
+    /// Text typed so far.
+    pub query: String,
+    /// Highlighted index within `matches`.
+    pub selected: usize,
+    /// Actions matching `query`, best first.
+    pub matches: Vec<Action>,
+}
+
+impl Default for PaletteState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PaletteState {
+    /// An empty palette listing every action.
+    pub fn new() -> Self {
+        let mut p = PaletteState {
+            query: String::new(),
+            selected: 0,
+            matches: Vec::new(),
+        };
+        p.refresh();
+        p
+    }
+
+    /// Recomputes `matches` for the current query and resets the selection.
+    pub fn refresh(&mut self) {
+        let actions: Vec<Action> = Action::ALL
+            .iter()
+            .copied()
+            .filter(|a| *a != Action::CommandPalette)
+            .collect();
+        let titles: Vec<&str> = actions.iter().map(|a| tr(a.title())).collect();
+        self.matches = crate::fuzzy::rank(&self.query, titles)
+            .into_iter()
+            .map(|i| actions[i])
+            .collect();
+        self.selected = 0;
+    }
+
+    fn key(&mut self, key: KeyEvent) -> ModalOutcome {
+        match key.code {
+            KeyCode::Up => self.selected = self.selected.saturating_sub(1),
+            KeyCode::Down => {
+                self.selected = (self.selected + 1).min(self.matches.len().saturating_sub(1));
+            }
+            KeyCode::Enter => {
+                return match self.matches.get(self.selected) {
+                    Some(a) => ModalOutcome::RunAction(*a),
+                    None => ModalOutcome::Stay,
+                };
+            }
+            _ => {
+                if edit_text(&mut self.query, &key) {
+                    self.refresh();
+                }
+            }
+        }
+        ModalOutcome::Stay
+    }
 }
 
 /// What the app should do after a modal handled a key.
@@ -224,6 +292,8 @@ pub enum ModalOutcome {
     Picked(usize),
     /// Open the new-connection form.
     NewConnection,
+    /// Close the modal and run this action.
+    RunAction(Action),
 }
 
 fn edit_text(s: &mut String, key: &KeyEvent) -> bool {
@@ -283,6 +353,7 @@ impl Modal {
                 _ => ModalOutcome::Stay,
             },
             Modal::ConnectionForm(form) => form_key(form, key),
+            Modal::Palette(p) => p.key(key),
             Modal::Help { scroll } => {
                 *scroll = match key.code {
                     KeyCode::Enter | KeyCode::F(12) | KeyCode::Char('?') => {
@@ -306,6 +377,10 @@ impl Modal {
         match self {
             Modal::Prompt { input, .. } => {
                 input.extend(text.chars().filter(|c| !c.is_control()));
+            }
+            Modal::Palette(p) => {
+                p.query.extend(text.chars().filter(|c| !c.is_control()));
+                p.refresh();
             }
             Modal::ConnectionForm(form) => form.paste(text),
             _ => {}
@@ -374,6 +449,10 @@ impl ModalView<'_> {
             Modal::ConnectionForm(_) => (70, 10),
             Modal::ConnectionPicker { .. } => (50, (self.connections.len() as u16).max(1) + 3),
             Modal::Help { .. } => (64, help_len().saturating_add(2)),
+            Modal::Palette(_) => (
+                area.width.saturating_sub(4).min(70),
+                PALETTE_ITEMS as u16 + 3,
+            ),
         };
         centered(area, w, h)
     }
@@ -386,6 +465,7 @@ impl ModalView<'_> {
         let label_w = u16::try_from(form_label_width() + 2).unwrap_or(u16::MAX);
         let (dx, dy) = match self.modal {
             Modal::Prompt { input, .. } => (text_cols(input), 0),
+            Modal::Palette(p) => (2 + text_cols(&p.query), 0),
             Modal::ConnectionForm(f) => match f.field {
                 FormField::Name => (label_w.saturating_add(text_cols(&f.name)), 0),
                 FormField::Path => (label_w.saturating_add(text_cols(&f.path)), 2),
@@ -429,6 +509,7 @@ impl Widget for ModalView<'_> {
             Modal::ConnectionForm(_) => tr(Msg::FormNewTitle).into(),
             Modal::ConnectionPicker { .. } => tr(Msg::PickerTitle).into(),
             Modal::Help { .. } => tr(Msg::HelpTitle).into(),
+            Modal::Palette(_) => tr(Msg::PaletteTitle).into(),
         };
         let hint = match self.modal {
             Modal::Confirm { .. } => tr(Msg::ConfirmHint),
@@ -436,6 +517,7 @@ impl Widget for ModalView<'_> {
             Modal::ConnectionForm(_) => tr(Msg::FormHint),
             Modal::ConnectionPicker { .. } => tr(Msg::PickerHint),
             Modal::Help { .. } => tr(Msg::HelpHint),
+            Modal::Palette(_) => tr(Msg::PaletteHint),
         };
         Clear.render(rect, buf);
         let block = Block::default()
@@ -483,6 +565,7 @@ impl Widget for ModalView<'_> {
                 }
             }
             Modal::Help { .. } => help_lines(t),
+            Modal::Palette(p) => palette_lines(p, t, inner.width as usize),
         };
         let scroll = match self.modal {
             Modal::Help { scroll } => {
@@ -502,6 +585,46 @@ impl Widget for ModalView<'_> {
             .scroll((scroll, 0))
             .render(inner, buf);
     }
+}
+
+/// Most commands the palette lists at once.
+const PALETTE_ITEMS: usize = 12;
+
+/// The palette's query line and the visible window of matches.
+fn palette_lines(p: &PaletteState, t: &Theme, width: usize) -> Vec<Line<'static>> {
+    use unicode_width::UnicodeWidthStr;
+    let mut out = vec![Line::styled(
+        format!("> {}", p.query),
+        Style::default().fg(t.text),
+    )];
+    if p.matches.is_empty() {
+        out.push(Line::styled(
+            tr(Msg::PaletteNoMatch),
+            Style::default().fg(t.dim),
+        ));
+        return out;
+    }
+    let first = (p.selected + 1).saturating_sub(PALETTE_ITEMS);
+    for (i, a) in p.matches.iter().enumerate().skip(first).take(PALETTE_ITEMS) {
+        let title = tr(a.title());
+        let keys = keys_label(*a).unwrap_or_default();
+        let pad = width.saturating_sub(title.width() + keys.width()).max(1);
+        let mut st = Style::default().fg(t.text);
+        if i == p.selected {
+            st = st.bg(t.selection_bg).add_modifier(Modifier::BOLD);
+        }
+        let key_st = if i == p.selected {
+            st
+        } else {
+            Style::default().fg(t.dim)
+        };
+        out.push(Line::from(vec![
+            Span::styled(title.to_string(), st),
+            Span::styled(" ".repeat(pad), st),
+            Span::styled(keys, key_st),
+        ]));
+    }
+    out
 }
 
 /// Lines scrolled by PageUp/PageDown in the help.
@@ -676,6 +799,41 @@ mod tests {
             m.handle_key(key(KeyCode::Enter), 0),
             ModalOutcome::Confirmed(ModalAction::Quit)
         );
+        assert_eq!(m.handle_key(key(KeyCode::Esc), 0), ModalOutcome::Close);
+    }
+
+    #[test]
+    fn palette_filters_and_runs() {
+        init(Locale::PtBr);
+        let mut m = Modal::Palette(PaletteState::new());
+        for c in tr(Msg::KeySave).chars() {
+            m.handle_key(key(KeyCode::Char(c)), 0);
+        }
+        match &m {
+            Modal::Palette(p) => assert_eq!(p.matches[0], Action::Save),
+            _ => unreachable!(),
+        }
+        assert!(render(&m, &[]).contains("Ctrl+S"));
+        assert_eq!(
+            m.handle_key(key(KeyCode::Enter), 0),
+            ModalOutcome::RunAction(Action::Save)
+        );
+        for _ in 0..200 {
+            m.handle_key(key(KeyCode::Down), 0);
+        }
+        match &m {
+            Modal::Palette(p) => assert_eq!(p.selected, p.matches.len() - 1),
+            _ => unreachable!(),
+        }
+        for c in "zzzz".chars() {
+            m.handle_key(key(KeyCode::Char(c)), 0);
+        }
+        match &m {
+            Modal::Palette(p) => assert!(p.matches.is_empty()),
+            _ => unreachable!(),
+        }
+        assert!(render(&m, &[]).contains(tr(Msg::PaletteNoMatch)));
+        assert_eq!(m.handle_key(key(KeyCode::Enter), 0), ModalOutcome::Stay);
         assert_eq!(m.handle_key(key(KeyCode::Esc), 0), ModalOutcome::Close);
     }
 

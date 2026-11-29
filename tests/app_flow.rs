@@ -188,6 +188,18 @@ fn border_title(title: &str) -> String {
 }
 
 #[test]
+fn palette_runs_new_console() {
+    let mut t = TestApp::new();
+    assert_eq!(t.app.tabs().len(), 1);
+    t.key(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    assert!(matches!(t.app.modal(), Some(Modal::Palette(_))));
+    t.type_str(tr(Msg::KeyNewConsole));
+    t.plain(KeyCode::Enter);
+    assert_eq!(t.app.tabs().len(), 2);
+    assert!(t.app.modal().is_none());
+}
+
+#[test]
 fn run_query_end_to_end() {
     let mut t = TestApp::new();
     t.pick_connection();
