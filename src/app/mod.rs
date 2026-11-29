@@ -34,7 +34,7 @@ use crate::db::worker::{SessionEvent, SessionHandle, SessionId};
 use crate::editor::{self, KeyOutcome};
 use crate::i18n::{tr, trf, Msg};
 use crate::metadata::MetadataCache;
-use crate::output::{NewEntry, OutputPanelState};
+use crate::output::OutputPanelState;
 use crate::paths::AppPaths;
 use crate::ui::db_tree::DbTree;
 use crate::ui::files_panel::FilesPanelState;
@@ -83,7 +83,9 @@ pub struct App {
     workspace: Workspace,
     files: FilesPanelState,
     output: OutputPanelState,
-    history: Option<UnboundedSender<NewEntry>>,
+    history: Option<UnboundedSender<history::HistoryCommand>>,
+    /// Last key given to a history entry that will be updated later.
+    next_entry_key: u64,
     history_task: Option<JoinHandle<()>>,
     /// Run the active tab once the connection picker closes with a choice.
     run_after_pick: bool,
@@ -152,6 +154,7 @@ impl App {
             files,
             output: OutputPanelState::default(),
             history: Some(history),
+            next_entry_key: 0,
             history_task: Some(history_task),
             run_after_pick: false,
             area: Rect::new(0, 0, layout::MIN_WIDTH, layout::MIN_HEIGHT),
@@ -164,6 +167,7 @@ impl App {
             AppEvent::Input(e) => return self.on_input(e),
             AppEvent::Session(id, ev) => self.on_session(id, ev),
             AppEvent::History(e) => self.output.push_front(e),
+            AppEvent::HistoryUpdated(e) => self.output.replace(e),
             AppEvent::HistoryLoaded(entries) => self.output.load(entries),
             AppEvent::HistoryError(msg) => self.set_status(
                 trf(Msg::HistoryUnavailable, &[("msg", &msg)]),

@@ -16,6 +16,9 @@ pub enum AppEvent {
     Session(SessionId, SessionEvent),
     /// An execution was recorded in the history.
     History(HistoryEntry),
+    /// An entry recorded before its execution ended received its final
+    /// outcome (same id as the entry it replaces).
+    HistoryUpdated(HistoryEntry),
     /// The history was opened; its most recent entries, newest first.
     HistoryLoaded(Vec<HistoryEntry>),
     /// The history could not be opened, read or written.

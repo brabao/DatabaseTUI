@@ -28,7 +28,17 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS history (\
     rows INTEGER, \
     duration_ms INTEGER NOT NULL, \
     error TEXT, \
-    partial INTEGER NOT NULL DEFAULT 0)";
+    partial INTEGER NOT NULL DEFAULT 0, \
+    tab_key TEXT)";
+
+/// Columns selected when reading entries back (a macro, so that `concat!`
+/// keeps the queries static strings).
+macro_rules! entry_columns {
+    () => {
+        "id, at_ms, connection_id, connection_name, sql, kind, status, rows, duration_ms, \
+         error, partial, tab_key"
+    };
+}
 
 /// How an execution ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +116,9 @@ pub struct NewEntry {
     pub duration_ms: u64,
     /// Error message when `status` is [`RunStatus::Error`].
     pub error: Option<String>,
+    /// Stable key of the editor tab that ran it (`None` for entries written
+    /// before tab keys existed).
+    pub tab_key: Option<String>,
 }
 
 /// A stored history entry.
@@ -133,6 +146,87 @@ pub struct HistoryEntry {
     pub duration_ms: u64,
     /// Error message when `status` is [`RunStatus::Error`].
     pub error: Option<String>,
+    /// Stable key of the editor tab that ran it (`None` for entries written
+    /// before tab keys existed).
+    pub tab_key: Option<String>,
+}
+
+impl HistoryEntry {
+    /// The stored form of `e`, under `id`.
+    pub fn from_new(id: i64, e: NewEntry) -> Self {
+        HistoryEntry {
+            id,
+            at: e.at,
+            connection_id: e.connection_id,
+            connection_name: e.connection_name,
+            sql: e.sql,
+            kind: e.kind,
+            status: e.status,
+            rows: e.rows,
+            partial: e.partial,
+            duration_ms: e.duration_ms,
+            error: e.error,
+            tab_key: e.tab_key,
+        }
+    }
+
+    /// Applies the final outcome `u` (the duration stays as recorded).
+    pub fn apply(&mut self, u: &EntryUpdate) {
+        self.status = u.status;
+        self.rows = u.rows;
+        self.partial = u.partial;
+        self.error = u.error.clone();
+    }
+}
+
+/// The final outcome of an entry recorded before its execution ended (a
+/// paged query recorded at its first page). The duration is not part of it:
+/// it stays the time to the first page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EntryUpdate {
+    /// How it ended.
+    pub status: RunStatus,
+    /// Rows returned or affected, when known.
+    pub rows: Option<u64>,
+    /// `rows` counts the rows loaded so far and more exist.
+    pub partial: bool,
+    /// Error message when `status` is [`RunStatus::Error`].
+    pub error: Option<String>,
+}
+
+/// Reads one `history` row selected with `entry_columns!()`.
+fn entry_from_row(r: &sqlx::sqlite::SqliteRow) -> Result<HistoryEntry> {
+    let at_ms: i64 = r.try_get("at_ms")?;
+    let at = Timestamp::from_millisecond(at_ms).unwrap_or(Timestamp::UNIX_EPOCH);
+    let kind: String = r.try_get("kind")?;
+    let status: String = r.try_get("status")?;
+    let rows: Option<i64> = r.try_get("rows")?;
+    let dur: i64 = r.try_get("duration_ms")?;
+    Ok(HistoryEntry {
+        id: r.try_get("id")?,
+        at,
+        connection_id: r.try_get("connection_id")?,
+        connection_name: r.try_get("connection_name")?,
+        sql: r.try_get("sql")?,
+        kind: parse_kind(&kind),
+        status: RunStatus::parse(&status),
+        rows: rows.map(|v| u64::try_from(v).unwrap_or(0)),
+        partial: r.try_get::<bool, _>("partial")?,
+        duration_ms: u64::try_from(dur).unwrap_or(0),
+        error: r.try_get("error")?,
+        tab_key: r.try_get("tab_key")?,
+    })
+}
+
+/// Whether the `history` table has column `name`.
+async fn has_column(conn: &mut SqliteConnection, name: &str) -> Result<bool> {
+    Ok(
+        sqlx::query("SELECT 1 FROM pragma_table_info('history') WHERE name = ?")
+            .bind(name)
+            .fetch_optional(conn)
+            .await?
+            .is_some(),
+    )
 }
 
 /// One-line, localized summary of what an execution did.
@@ -211,16 +305,18 @@ impl HistoryStore {
             .connect()
             .await?;
         sqlx::query(SCHEMA).execute(&mut conn).await?;
-        // Files created before the `partial` column existed.
-        let has_partial =
-            sqlx::query("SELECT 1 FROM pragma_table_info('history') WHERE name = 'partial'")
-                .fetch_optional(&mut conn)
-                .await?
-                .is_some();
-        if !has_partial {
-            sqlx::query("ALTER TABLE history ADD COLUMN partial INTEGER NOT NULL DEFAULT 0")
-                .execute(&mut conn)
-                .await?;
+        // Files created before these columns existed; old rows keep the
+        // column default.
+        for (name, add) in [
+            (
+                "partial",
+                "ALTER TABLE history ADD COLUMN partial INTEGER NOT NULL DEFAULT 0",
+            ),
+            ("tab_key", "ALTER TABLE history ADD COLUMN tab_key TEXT"),
+        ] {
+            if !has_column(&mut conn, name).await? {
+                sqlx::query(add).execute(&mut conn).await?;
+            }
         }
         Ok(HistoryStore { conn, cap })
     }
@@ -230,7 +326,7 @@ impl HistoryStore {
         let res = sqlx::query(
             "INSERT INTO history \
              (at_ms, connection_id, connection_name, sql, kind, status, rows, duration_ms, error, \
-             partial) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             partial, tab_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(e.at.as_millisecond())
         .bind(&e.connection_id)
@@ -242,6 +338,7 @@ impl HistoryStore {
         .bind(i64::try_from(e.duration_ms).unwrap_or(i64::MAX))
         .bind(&e.error)
         .bind(e.partial)
+        .bind(&e.tab_key)
         .execute(&mut self.conn)
         .await?;
         let id = res.last_insert_rowid();
@@ -250,53 +347,43 @@ impl HistoryStore {
             .bind(id.saturating_sub(keep))
             .execute(&mut self.conn)
             .await?;
-        Ok(HistoryEntry {
-            id,
-            at: e.at,
-            connection_id: e.connection_id,
-            connection_name: e.connection_name,
-            sql: e.sql,
-            kind: e.kind,
-            status: e.status,
-            rows: e.rows,
-            partial: e.partial,
-            duration_ms: e.duration_ms,
-            error: e.error,
-        })
+        Ok(HistoryEntry::from_new(id, e))
+    }
+
+    /// Records the final outcome of entry `id` (its duration is kept) and
+    /// returns the updated entry. Fails when the entry no longer exists.
+    pub async fn update(&mut self, id: i64, u: &EntryUpdate) -> Result<HistoryEntry> {
+        sqlx::query("UPDATE history SET status = ?, rows = ?, partial = ?, error = ? WHERE id = ?")
+            .bind(u.status.as_str())
+            .bind(u.rows.map(|r| i64::try_from(r).unwrap_or(i64::MAX)))
+            .bind(u.partial)
+            .bind(&u.error)
+            .bind(id)
+            .execute(&mut self.conn)
+            .await?;
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            entry_columns!(),
+            " FROM history WHERE id = ?"
+        ))
+        .bind(id)
+        .fetch_optional(&mut self.conn)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("history entry {id} no longer exists"))?;
+        entry_from_row(&row)
     }
 
     /// Returns up to `limit` entries, newest first.
     pub async fn recent(&mut self, limit: usize) -> Result<Vec<HistoryEntry>> {
-        let rows = sqlx::query(
-            "SELECT id, at_ms, connection_id, connection_name, sql, kind, status, rows, \
-             duration_ms, error, partial FROM history ORDER BY id DESC LIMIT ?",
-        )
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            entry_columns!(),
+            " FROM history ORDER BY id DESC LIMIT ?"
+        ))
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(&mut self.conn)
         .await?;
-        rows.iter()
-            .map(|r| {
-                let at_ms: i64 = r.try_get("at_ms")?;
-                let at = Timestamp::from_millisecond(at_ms).unwrap_or(Timestamp::UNIX_EPOCH);
-                let kind: String = r.try_get("kind")?;
-                let status: String = r.try_get("status")?;
-                let rows: Option<i64> = r.try_get("rows")?;
-                let dur: i64 = r.try_get("duration_ms")?;
-                Ok(HistoryEntry {
-                    id: r.try_get("id")?,
-                    at,
-                    connection_id: r.try_get("connection_id")?,
-                    connection_name: r.try_get("connection_name")?,
-                    sql: r.try_get("sql")?,
-                    kind: parse_kind(&kind),
-                    status: RunStatus::parse(&status),
-                    rows: rows.map(|v| u64::try_from(v).unwrap_or(0)),
-                    partial: r.try_get::<bool, _>("partial")?,
-                    duration_ms: u64::try_from(dur).unwrap_or(0),
-                    error: r.try_get("error")?,
-                })
-            })
-            .collect()
+        rows.iter().map(entry_from_row).collect()
     }
 
     /// Closes the connection, flushing the file.
@@ -369,6 +456,15 @@ impl OutputPanelState {
         self.clamp();
     }
 
+    /// Replaces the entry with the same id (an update of its outcome),
+    /// keeping its position and the selection. Ignored when it is no longer
+    /// in memory.
+    pub fn replace(&mut self, e: HistoryEntry) {
+        if let Some(slot) = self.entries.iter_mut().find(|x| x.id == e.id) {
+            *slot = e;
+        }
+    }
+
     /// Entries passing the filter, newest first.
     pub fn visible(&self) -> Vec<&HistoryEntry> {
         self.entries.iter().filter(|e| self.matches(e)).collect()
@@ -407,6 +503,7 @@ mod tests {
             partial: false,
             duration_ms: 5,
             error: None,
+            tab_key: None,
         }
     }
 
@@ -424,6 +521,7 @@ mod tests {
             partial: n.partial,
             duration_ms: n.duration_ms,
             error: n.error,
+            tab_key: n.tab_key,
         }
     }
 
@@ -542,6 +640,120 @@ mod tests {
         drop(s);
         // Reopening an already migrated file is a no-op.
         assert!(HistoryStore::open(&p, 10).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn migrates_old_schema() {
+        use sqlx::sqlite::SqliteConnectOptions;
+        use sqlx::{ConnectOptions, Connection};
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("history.sqlite");
+        // The M1 schema (with `partial`, without `tab_key`), with one row.
+        let mut c = SqliteConnectOptions::new()
+            .filename(&p)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE history (id INTEGER PRIMARY KEY AUTOINCREMENT, at_ms INTEGER NOT NULL, \
+             connection_id TEXT NOT NULL, connection_name TEXT NOT NULL, sql TEXT NOT NULL, \
+             kind TEXT NOT NULL, status TEXT NOT NULL, rows INTEGER, \
+             duration_ms INTEGER NOT NULL, error TEXT, partial INTEGER NOT NULL DEFAULT 0)",
+        )
+        .execute(&mut c)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO history (at_ms, connection_id, connection_name, sql, kind, status, \
+             rows, duration_ms) VALUES (0, 'c', 'c', 'select 0', 'select', 'ok', 1, 1)",
+        )
+        .execute(&mut c)
+        .await
+        .unwrap();
+        c.close().await.unwrap();
+        let mut s = HistoryStore::open(&p, 10).await.unwrap();
+        let r = s.recent(10).await.unwrap();
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].sql, "select 0");
+        assert_eq!(r[0].tab_key, None);
+        let mut n = new_entry("c", "select 1");
+        n.tab_key = Some("t1".into());
+        assert_eq!(s.append(n).await.unwrap().tab_key.as_deref(), Some("t1"));
+        let r = s.recent(10).await.unwrap();
+        assert_eq!(r[0].tab_key.as_deref(), Some("t1"));
+        assert_eq!(r[1].tab_key, None);
+        drop(s);
+        // Reopening an already migrated file is a no-op.
+        assert!(HistoryStore::open(&p, 10).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn update_changes_outcome_but_not_duration() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = HistoryStore::open(&d.path().join("h.sqlite"), 10)
+            .await
+            .unwrap();
+        let mut n = new_entry("c", "select x from n");
+        n.rows = Some(500);
+        n.partial = true;
+        n.duration_ms = 12;
+        let saved = s.append(n).await.unwrap();
+        let u = EntryUpdate {
+            status: RunStatus::Ok,
+            rows: Some(500),
+            partial: false,
+            error: None,
+        };
+        let updated = s.update(saved.id, &u).await.unwrap();
+        assert_eq!(updated.id, saved.id);
+        assert!(!updated.partial);
+        let r = s.recent(1).await.unwrap();
+        assert_eq!(r[0].id, saved.id);
+        assert_eq!(r[0].rows, Some(500));
+        assert!(!r[0].partial);
+        assert_eq!(r[0].duration_ms, 12);
+        assert_eq!(r[0], updated);
+
+        let u = EntryUpdate {
+            status: RunStatus::Error,
+            rows: None,
+            partial: false,
+            error: Some("boom".into()),
+        };
+        s.update(saved.id, &u).await.unwrap();
+        let r = s.recent(1).await.unwrap();
+        assert_eq!(r[0].status, RunStatus::Error);
+        assert_eq!(r[0].error.as_deref(), Some("boom"));
+        assert_eq!(r[0].rows, None);
+        assert_eq!(r[0].duration_ms, 12);
+        assert!(s.update(saved.id + 1, &u).await.is_err());
+    }
+
+    #[test]
+    fn replace_keeps_position() {
+        let mut st = OutputPanelState::new(10);
+        for (id, sql) in [(1, "a"), (2, "b"), (3, "c")] {
+            let mut e = hist("c", sql);
+            e.id = id;
+            st.push_front(e);
+        }
+        st.selected = 1;
+        let mut e = st.entries[1].clone();
+        assert_eq!(e.id, 2);
+        e.rows = Some(42);
+        e.partial = false;
+        st.replace(e.clone());
+        assert_eq!(st.entries.len(), 3);
+        assert_eq!(st.entries[1], e);
+        assert_eq!(st.selected, 1);
+        let ids: Vec<i64> = st.entries.iter().map(|e| e.id).collect();
+        assert_eq!(ids, [3, 2, 1]);
+        // An entry no longer in memory is ignored.
+        let mut gone = hist("c", "z");
+        gone.id = 99;
+        st.replace(gone);
+        assert_eq!(st.entries.len(), 3);
     }
 
     #[test]

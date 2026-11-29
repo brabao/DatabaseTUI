@@ -1,7 +1,8 @@
 //! Editor tabs: consoles and workspace files, each with its own session.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use jiff::Timestamp;
 
@@ -25,6 +26,9 @@ pub struct PendingStatement {
     /// Whether its history entry was already produced (each statement is
     /// recorded exactly once).
     pub recorded: bool,
+    /// Key of its history entry when it was recorded at its first page and
+    /// still awaits its final outcome (an update under this key).
+    pub entry_key: Option<u64>,
 }
 
 /// How a statement ended, for its history entry.
@@ -49,6 +53,8 @@ pub struct Outcome {
 pub struct PendingRun {
     /// Run id echoed by the worker.
     pub run_id: u64,
+    /// Stable key of the editor tab that started the run.
+    pub tab_key: String,
     /// Connection id the run uses.
     pub connection_id: String,
     /// Connection display name at the time of the run.
@@ -61,12 +67,16 @@ pub struct PendingRun {
     pub current: Option<usize>,
     /// Rows the worker delivered for the current statement.
     pub rows_seen: u64,
+    /// Whether the current statement's result set ended (a
+    /// `Rows { complete: true }` arrived).
+    pub rows_complete: bool,
 }
 
 impl PendingRun {
     /// Creates a pending run for `statements`.
     pub fn new(
         run_id: u64,
+        tab_key: String,
         connection_id: String,
         connection_name: String,
         dialect: Dialect,
@@ -74,6 +84,7 @@ impl PendingRun {
     ) -> Self {
         PendingRun {
             run_id,
+            tab_key,
             connection_id,
             connection_name,
             dialect,
@@ -84,10 +95,12 @@ impl PendingRun {
                     at: None,
                     started: None,
                     recorded: false,
+                    entry_key: None,
                 })
                 .collect(),
             current: None,
             rows_seen: 0,
+            rows_complete: false,
         }
     }
 
@@ -109,7 +122,14 @@ impl PendingRun {
             partial: o.partial,
             duration_ms: u64::try_from(o.elapsed.as_millis()).unwrap_or(u64::MAX),
             error: o.error,
+            tab_key: Some(self.tab_key.clone()),
         })
+    }
+
+    /// Takes the key of statement `index`'s entry recorded at its first
+    /// page, if it still awaits its final outcome.
+    pub fn take_entry_key(&mut self, index: usize) -> Option<u64> {
+        self.statements.get_mut(index)?.entry_key.take()
     }
 
     /// Time since statement `index` started (zero if it has not).
@@ -144,11 +164,25 @@ impl PendingRun {
     }
 }
 
+/// Generates a tab key from the current time and a process-wide counter
+/// (the scheme of `new_connection_id`, prefixed with `t`).
+pub fn new_tab_key() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("t{millis:x}-{n:x}")
+}
+
 /// An editor tab.
 #[derive(Debug)]
 pub struct EditorTab {
     /// Stable id within this process.
     pub id: u64,
+    /// Stable key across sessions, recorded with the tab's history entries.
+    pub key: String,
     /// `console-N` or the file name.
     pub title: String,
     /// Workspace file backing the tab, if any.
@@ -185,6 +219,7 @@ impl EditorTab {
     fn new(id: u64, title: String, path: Option<PathBuf>, text: &str, crlf: bool) -> Self {
         EditorTab {
             id,
+            key: new_tab_key(),
             title,
             path,
             crlf,
@@ -220,15 +255,22 @@ impl EditorTab {
     }
 
     /// Moves the current run to the superseded list, keeping it bounded.
-    pub fn supersede(&mut self) {
+    /// A run evicted from the list will never be heard of again: its
+    /// statement in flight is returned as a cancelled history entry (see
+    /// [`PendingRun::interrupted`]) for the caller to record.
+    #[must_use = "the returned entries must be recorded in the history"]
+    pub fn supersede(&mut self) -> Vec<NewEntry> {
+        let mut entries = Vec::new();
         if let Some(p) = self.pending.take() {
             self.stale.push(p);
             if self.stale.len() > MAX_STALE {
-                self.stale.remove(0);
+                let mut evicted = self.stale.remove(0);
+                entries.extend(evicted.interrupted());
             }
         }
         self.running = None;
         self.fetching = false;
+        entries
     }
 
     /// The pending run (current or superseded) with this id.
@@ -511,7 +553,14 @@ mod tests {
 
     fn started_run(id: u64, sqls: &[&str]) -> PendingRun {
         let sqls: Vec<String> = sqls.iter().map(|s| s.to_string()).collect();
-        let mut r = PendingRun::new(id, "c".into(), "conn".into(), Dialect::Sqlite, &sqls);
+        let mut r = PendingRun::new(
+            id,
+            "t1".into(),
+            "c".into(),
+            "conn".into(),
+            Dialect::Sqlite,
+            &sqls,
+        );
         r.current = Some(0);
         r.statements[0].at = Some(Timestamp::now());
         r.statements[0].started = Some(Instant::now());
@@ -542,9 +591,10 @@ mod tests {
         let tab = t.active_mut();
         tab.pending = Some(started_run(1, &["delete from t", "select 2"]));
         tab.running = Some(1);
-        tab.supersede();
+        assert!(tab.supersede().is_empty());
         tab.pending = Some(PendingRun::new(
             2,
+            "t1".into(),
             "c".into(),
             "conn".into(),
             Dialect::Sqlite,
@@ -567,17 +617,68 @@ mod tests {
         for id in 0..20 {
             tab.pending = Some(PendingRun::new(
                 id,
+                "t1".into(),
                 "c".into(),
                 "c".into(),
                 Dialect::Sqlite,
                 &["select 1".into()],
             ));
             tab.running = Some(id);
-            tab.supersede();
+            // Never started: nothing to record when evicted.
+            assert!(tab.supersede().is_empty());
         }
         assert!(tab.running.is_none() && tab.pending.is_none());
         assert_eq!(tab.stale.len(), MAX_STALE);
         assert!(tab.run_mut(19).is_some());
         assert!(tab.run_mut(0).is_none());
+    }
+
+    #[test]
+    fn supersede_evicting_records_interrupted() {
+        let mut t = Tabs::new();
+        t.open_console();
+        let tab = t.active_mut();
+        for id in 1..=9 {
+            tab.pending = Some(started_run(id, &[&format!("select {id}")]));
+            tab.running = Some(id);
+            let entries = tab.supersede();
+            if id <= MAX_STALE as u64 {
+                assert!(entries.is_empty(), "run {id}: {entries:?}");
+            } else {
+                // The oldest superseded run is evicted and recorded.
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].status, RunStatus::Cancelled);
+                assert_eq!(entries[0].sql, "select 1");
+            }
+        }
+        assert_eq!(tab.stale.len(), MAX_STALE);
+        assert!(tab.run_mut(1).is_none());
+    }
+
+    #[test]
+    fn entries_carry_tab_key() {
+        let mut r = started_run(1, &["select 1"]);
+        r.tab_key = "t9".into();
+        let o = Outcome {
+            kind: StatementKind::Select,
+            status: RunStatus::Ok,
+            rows: Some(1),
+            partial: false,
+            elapsed: Duration::from_millis(1),
+            error: None,
+        };
+        let e = r.record(0, o).unwrap();
+        assert_eq!(e.tab_key.as_deref(), Some("t9"));
+    }
+
+    #[test]
+    fn tab_keys_are_unique_and_prefixed() {
+        let mut t = Tabs::new();
+        t.open_console();
+        t.open_console();
+        let keys: Vec<&str> = t.iter().map(|tab| tab.key.as_str()).collect();
+        assert!(keys.iter().all(|k| k.starts_with('t')), "{keys:?}");
+        assert_ne!(keys[0], keys[1]);
+        assert_ne!(new_tab_key(), new_tab_key());
     }
 }

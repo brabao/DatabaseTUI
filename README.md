@@ -66,9 +66,11 @@ Panel-local keys (also listed in the help, `F12`):
 - **Databases:** `a` add connection, `e` edit, `d` delete, `R` reload; `Enter` expands a node.
 - **Output:** `f` filter (all connections or the current tab's), `Enter` reopen the entry.
 
-The Output records a large `SELECT` at its first page as `500+ rows` (like DataGrip);
-the Result grid title shows the full count once all pages have been loaded (scroll to
-the end, e.g. with `Ctrl+End`).
+The Output records a large `SELECT` at its first page as `500+ rows` (like DataGrip)
+and updates that entry when the query ends: the final count once all pages have been
+loaded (scroll to the end, e.g. with `Ctrl+End`), the error if a later page fails, or
+the rows loaded so far (still with `+`) when you stop it. The entry keeps the time to
+the first page.
 
 ### Known limitations
 

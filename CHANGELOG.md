@@ -38,3 +38,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Saving a file deleted outside dbtui recreates it; saves keep the file's permissions
   and never write through a leftover temporary file.
 - Metadata errors in the Databases tree are localized.
+- A paged query recorded in the Output at its first page is updated with its final
+  outcome (row count, error, or stop), and a write with `RETURNING` followed by other
+  statements records its rows affected instead of the rows shown.

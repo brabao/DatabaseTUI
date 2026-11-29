@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::KeyEvent;
 use jiff::Timestamp;
 
+use super::history::HistoryCommand;
 use super::layout::{compute, BottomTab};
 use super::tabs::{EditorTab, Outcome, PendingRun};
 use super::App;
@@ -12,7 +13,7 @@ use crate::db::types::StatementKind;
 use crate::db::worker::{spawn_session, SessionCommand, SessionEvent, SessionId, PAGE_SIZE};
 use crate::db::DbError;
 use crate::i18n::{tr, Msg};
-use crate::output::{NewEntry, RunStatus};
+use crate::output::{EntryUpdate, NewEntry, RunStatus};
 use crate::result::{GridOutcome, ResultSet};
 use crate::sql::{split_statements, statement_at, Dialect};
 use crate::ui::result_panel::page_height;
@@ -73,11 +74,13 @@ impl App {
                 self.session_tx.clone(),
             ));
         }
-        if tab.running.is_some() {
+        let evicted = if tab.running.is_some() {
             // The worker reports the old run's outcome (or discards a page
             // that was already recorded when it was first shown).
-            tab.supersede();
-        }
+            tab.supersede()
+        } else {
+            Vec::new()
+        };
         if let Some(s) = &tab.session {
             s.send(SessionCommand::Execute {
                 run_id,
@@ -88,11 +91,15 @@ impl App {
         tab.fetching = false;
         tab.pending = Some(PendingRun::new(
             run_id,
+            tab.key.clone(),
             cfg.id.clone(),
             cfg.name.clone(),
             dialect,
             &statements,
         ));
+        for e in evicted {
+            self.record(e);
+        }
         if self.vis.bottom.is_none() {
             self.vis.bottom = Some(BottomTab::Result);
         }
@@ -101,7 +108,7 @@ impl App {
     /// Cancels the active tab's run. When rows are already on screen this
     /// means "stop fetching": the rows stay, the result is marked stopped
     /// (still partial) and the run's final `Failed { Cancelled }` only
-    /// reaches the history.
+    /// reaches the history (updating the entry recorded at the first page).
     pub(super) fn cancel_run(&mut self) {
         let tab = self.tabs.active_mut();
         let (Some(s), Some(_)) = (&tab.session, tab.running) else {
@@ -117,7 +124,9 @@ impl App {
             if let Some(rs) = tab.result.as_mut() {
                 rs.stopped = true;
             }
-            tab.supersede();
+            for e in tab.supersede() {
+                self.record(e);
+            }
             self.set_status(tr(Msg::RunCancelled), MessageLevel::Warning);
         }
     }
@@ -134,10 +143,18 @@ impl App {
         }
     }
 
-    /// Sends a history entry to the writer task.
+    /// Sends a history entry that is final as it is to the writer task.
     fn record(&mut self, e: NewEntry) {
+        self.send_history(HistoryCommand::Append {
+            key: None,
+            entry: e,
+        });
+    }
+
+    /// Sends a command to the history writer task.
+    fn send_history(&mut self, cmd: HistoryCommand) {
         if let Some(tx) = &self.history {
-            if tx.send(e).is_err() {
+            if tx.send(cmd).is_err() {
                 self.history = None;
             }
         }
@@ -205,9 +222,9 @@ impl App {
         let Some(tab) = self.tabs.by_session(id) else {
             return; // the tab was closed
         };
-        let (entries, status) = on_tab_event(tab, ev);
-        for e in entries {
-            self.record(e);
+        let (cmds, status) = on_tab_event(tab, ev, &mut self.next_entry_key);
+        for c in cmds {
+            self.send_history(c);
         }
         if let Some((msg, level)) = status {
             self.set_status(msg, level);
@@ -217,14 +234,26 @@ impl App {
 
 type Status = Option<(String, MessageLevel)>;
 
-/// Applies a worker event to its tab; returns the history entries to record
-/// and a status message to show.
-fn on_tab_event(tab: &mut EditorTab, ev: SessionEvent) -> (Vec<NewEntry>, Status) {
+/// Applies a worker event to its tab; returns the history commands to send
+/// and a status message to show. `next_key` numbers the history entries
+/// that will be updated later.
+fn on_tab_event(
+    tab: &mut EditorTab,
+    ev: SessionEvent,
+    next_key: &mut u64,
+) -> (Vec<HistoryCommand>, Status) {
     match ev {
-        SessionEvent::ConnectFailed(e) => connect_failed(tab, &e),
+        SessionEvent::ConnectFailed(e) => {
+            let (entries, status) = connect_failed(tab, &e);
+            let cmds = entries
+                .into_iter()
+                .map(|entry| HistoryCommand::Append { key: None, entry })
+                .collect();
+            (cmds, status)
+        }
         ev => {
-            let (entry, status) = statement_event(tab, ev);
-            (entry.into_iter().collect(), status)
+            let (cmd, status) = statement_event(tab, ev, next_key);
+            (cmd.into_iter().collect(), status)
         }
     }
 }
@@ -256,7 +285,16 @@ fn connect_failed(tab: &mut EditorTab, e: &DbError) -> (Vec<NewEntry>, Status) {
 }
 
 /// Applies a statement event (anything but `ConnectFailed`) to its tab.
-fn statement_event(tab: &mut EditorTab, ev: SessionEvent) -> (Option<NewEntry>, Status) {
+///
+/// History (R13): a statement whose first page fills up while more rows
+/// remain is appended right away, partial, under a fresh key from
+/// `next_key`; its `Done`/`Failed` then updates that entry with the final
+/// outcome. Any other statement is appended once, when it ends.
+fn statement_event(
+    tab: &mut EditorTab,
+    ev: SessionEvent,
+    next_key: &mut u64,
+) -> (Option<HistoryCommand>, Status) {
     let current = |tab: &EditorTab, run_id: u64| tab.running == Some(run_id);
     match ev {
         // `ConnectFailed` is handled by `connect_failed`.
@@ -267,6 +305,7 @@ fn statement_event(tab: &mut EditorTab, ev: SessionEvent) -> (Option<NewEntry>, 
             if let Some(run) = tab.run_mut(run_id) {
                 run.current = Some(index);
                 run.rows_seen = 0;
+                run.rows_complete = false;
                 if let Some(st) = run.statements.get_mut(index) {
                     st.at = Some(Timestamp::now());
                     st.started = Some(Instant::now());
@@ -294,11 +333,13 @@ fn statement_event(tab: &mut EditorTab, ev: SessionEvent) -> (Option<NewEntry>, 
             complete,
         } => {
             // A query is recorded when its first page is shown (R13): the
-            // loaded count, marked partial. Counted for superseded runs too,
-            // whose quietly discarded page would otherwise never be recorded.
+            // loaded count, marked partial, updated when the statement ends.
+            // Counted for superseded runs too, whose quietly discarded page
+            // would otherwise never be recorded.
             let n = rows.len() as u64;
             let first_page = tab.run_mut(run_id).and_then(|run| {
                 run.rows_seen += n;
+                run.rows_complete |= complete;
                 let i = run.current?;
                 if complete || run.rows_seen < PAGE_SIZE as u64 {
                     return None;
@@ -311,7 +352,16 @@ fn statement_event(tab: &mut EditorTab, ev: SessionEvent) -> (Option<NewEntry>, 
                     elapsed: run.elapsed(i),
                     error: None,
                 };
-                run.record(i, o)
+                let entry = run.record(i, o)?;
+                *next_key += 1;
+                let key = *next_key;
+                if let Some(st) = run.statements.get_mut(i) {
+                    st.entry_key = Some(key);
+                }
+                Some(HistoryCommand::Append {
+                    key: Some(key),
+                    entry,
+                })
             });
             if current(tab, run_id) {
                 if let Some(rs) = tab.result.as_mut() {
@@ -347,8 +397,25 @@ fn statement_event(tab: &mut EditorTab, ev: SessionEvent) -> (Option<NewEntry>, 
                 elapsed,
                 error: None,
             };
-            // `None` when its first page was already recorded.
-            let e = tab.run_mut(run_id).and_then(|run| run.record(index, o));
+            let e = tab
+                .run_mut(run_id)
+                .and_then(|run| match run.take_entry_key(index) {
+                    // Recorded at its first page: the final count. Rows that
+                    // never all arrived (stopped, or cut short because later
+                    // statements followed) leave the result partial.
+                    Some(key) => Some(HistoryCommand::Update {
+                        key,
+                        update: EntryUpdate {
+                            status: RunStatus::Ok,
+                            rows,
+                            partial: !run.rows_complete,
+                            error: None,
+                        },
+                    }),
+                    None => run
+                        .record(index, o)
+                        .map(|entry| HistoryCommand::Append { key: None, entry }),
+                });
             if current(tab, run_id) {
                 if let Some(rs) = tab.result.as_mut() {
                     rs.summary = Some(summary);
@@ -375,6 +442,26 @@ fn statement_event(tab: &mut EditorTab, ev: SessionEvent) -> (Option<NewEntry>, 
             let cancelled = error == DbError::Cancelled;
             let msg = error.localized();
             let e = tab.run_mut(run_id).and_then(|run| {
+                if let Some(key) = run.take_entry_key(index) {
+                    // Recorded at its first page. Stopping a paged query
+                    // keeps it `ok`, with the rows loaded and a `+`.
+                    let update = if cancelled {
+                        EntryUpdate {
+                            status: RunStatus::Ok,
+                            rows: Some(run.rows_seen),
+                            partial: true,
+                            error: None,
+                        }
+                    } else {
+                        EntryUpdate {
+                            status: RunStatus::Error,
+                            rows: None,
+                            partial: false,
+                            error: Some(msg.clone()),
+                        }
+                    };
+                    return Some(HistoryCommand::Update { key, update });
+                }
                 let (status, error) = if cancelled {
                     (RunStatus::Cancelled, None)
                 } else {
@@ -389,6 +476,7 @@ fn statement_event(tab: &mut EditorTab, ev: SessionEvent) -> (Option<NewEntry>, 
                     error,
                 };
                 run.record(index, o)
+                    .map(|entry| HistoryCommand::Append { key: None, entry })
             });
             let mut status = None;
             if current(tab, run_id) {
@@ -427,5 +515,88 @@ fn finish_statement(tab: &mut EditorTab, run_id: u64, index: usize, failed: bool
         if last(&tab.stale[i]) {
             tab.stale.remove(i);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::history::HistoryCommand;
+    use crate::app::tabs::Tabs;
+    use crate::db::types::{Column, Value};
+
+    fn rows(from: i64, n: i64) -> Vec<Vec<Value>> {
+        (from..from + n).map(|x| vec![Value::Int(x)]).collect()
+    }
+
+    fn run(id: u64, sql: &str) -> PendingRun {
+        PendingRun::new(
+            id,
+            "t1".into(),
+            "c".into(),
+            "conn".into(),
+            Dialect::Sqlite,
+            &[sql.to_string()],
+        )
+    }
+
+    #[test]
+    fn rows_of_superseded_run_still_complete_its_first_page() {
+        let mut tabs = Tabs::new();
+        tabs.open_console();
+        let tab = tabs.active_mut();
+        let mut next_key = 0;
+        tab.pending = Some(run(1, "select x from n"));
+        tab.running = Some(1);
+        for ev in [
+            SessionEvent::Started {
+                run_id: 1,
+                index: 0,
+                sql: "select x from n".into(),
+            },
+            SessionEvent::Columns {
+                run_id: 1,
+                columns: vec![Column {
+                    name: "x".into(),
+                    type_name: "INTEGER".into(),
+                }],
+            },
+            SessionEvent::Rows {
+                run_id: 1,
+                rows: rows(1, 300),
+                complete: false,
+            },
+        ] {
+            let (cmd, _) = statement_event(tab, ev, &mut next_key);
+            assert!(cmd.is_none(), "{cmd:?}");
+        }
+        assert!(tab.supersede().is_empty());
+        // A new run replaces it on screen.
+        tab.pending = Some(run(2, "select 1"));
+        tab.running = Some(2);
+        let before = tab.result.clone();
+
+        let ev = SessionEvent::Rows {
+            run_id: 1,
+            rows: rows(301, 200),
+            complete: false,
+        };
+        let (cmds, status) = on_tab_event(tab, ev, &mut next_key);
+        assert!(status.is_none());
+        match cmds.as_slice() {
+            [HistoryCommand::Append {
+                key: Some(k),
+                entry,
+            }] => {
+                assert_eq!(entry.rows, Some(500));
+                assert!(entry.partial);
+                assert_eq!(entry.status, RunStatus::Ok);
+                assert_eq!(entry.sql, "select x from n");
+                assert_eq!(tab.stale[0].statements[0].entry_key, Some(*k));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(tab.result, before);
+        assert_eq!(tab.running, Some(2));
     }
 }

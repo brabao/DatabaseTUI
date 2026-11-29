@@ -155,6 +155,7 @@ mod tests {
             partial: false,
             duration_ms: 7,
             error: None,
+            tab_key: None,
         }
     }
 
