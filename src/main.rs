@@ -60,16 +60,45 @@ fn main() -> anyhow::Result<()> {
     // Stop the workers and give pending history and session writes a
     // moment to land.
     let tasks = app.shutdown();
-    rt.block_on(async {
-        let _ = tokio::time::timeout(SHUTDOWN_GRACE, async {
-            for task in tasks {
-                let _ = task.await;
+    let unfinished = rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE;
+        let mut unfinished = 0usize;
+        for task in tasks {
+            if !matches!(tokio::time::timeout_at(deadline, task).await, Ok(Ok(()))) {
+                unfinished += 1;
             }
-        })
-        .await;
+        }
+        unfinished
     });
+    report_lost_writes(unfinished, &rx);
     rt.shutdown_timeout(Duration::from_millis(500));
     result
+}
+
+/// Prints to stderr (the terminal is restored by now) what the UI can no
+/// longer show: background writes that did not finish in time and write
+/// errors reported after the loop stopped.
+fn report_lost_writes(unfinished: usize, rx: &Receiver<AppEvent>) {
+    if unfinished > 0 {
+        eprintln!("{}", i18n::tr(i18n::Msg::ShutdownWritesUnfinished));
+    }
+    for ev in rx.try_iter() {
+        match ev {
+            AppEvent::PersistError(msg) => {
+                eprintln!(
+                    "{}",
+                    i18n::trf(i18n::Msg::SessionSaveFailed, &[("msg", &msg)])
+                );
+            }
+            AppEvent::HistoryError(msg) => {
+                eprintln!(
+                    "{}",
+                    i18n::trf(i18n::Msg::HistoryUnavailable, &[("msg", &msg)])
+                );
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The UI loop: draw, wait for an event (or the poll timeout), then drain

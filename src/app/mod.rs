@@ -115,7 +115,10 @@ pub struct App {
     /// Commands for the persistence task (`None` after shutdown).
     persist: Option<UnboundedSender<persist::PersistCommand>>,
     persist_task: Option<JoinHandle<()>>,
-    /// Session text last sent to the persistence task.
+    /// `<data_dir>/session.toml`.
+    session_path: std::path::PathBuf,
+    /// Session text last sent to the persistence task (cleared when a write
+    /// fails, so the next autosave sends it again).
     last_session: String,
     /// When the session is next saved (if it changed).
     next_autosave: Instant,
@@ -220,6 +223,7 @@ impl App {
             history_task: Some(history_task),
             persist: Some(persist),
             persist_task: Some(persist_task),
+            session_path: session_path.clone(),
             last_session: String::new(),
             next_autosave: Instant::now() + persist::AUTOSAVE_EVERY,
             session_writable: true,
@@ -259,6 +263,7 @@ impl App {
             AppEvent::Export(e) => self.on_export(e),
             AppEvent::PersistError(msg) => {
                 self.persist_failed = true;
+                self.last_session.clear();
                 self.set_status(
                     trf(Msg::SessionSaveFailed, &[("msg", &msg)]),
                     MessageLevel::Error,
@@ -653,8 +658,22 @@ impl App {
     }
 
     /// Asks before quitting with unsaved files. Consoles live in the saved
-    /// session, so they are listed only when saving it failed in this run.
+    /// session: with a dirty console the session is written right away, and
+    /// consoles are listed only when saving it failed in this run.
     fn request_quit(&mut self) -> Control {
+        let dirty_console = self
+            .tabs
+            .iter()
+            .any(|t| t.path.is_none() && t.buffer.is_dirty());
+        if dirty_console && !self.persist_failed {
+            if let Err(msg) = self.save_session_now() {
+                self.persist_failed = true;
+                self.set_status(
+                    trf(Msg::SessionSaveFailed, &[("msg", &msg)]),
+                    MessageLevel::Error,
+                );
+            }
+        }
         let dirty: Vec<&str> = self
             .tabs
             .iter()
