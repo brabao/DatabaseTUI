@@ -218,6 +218,14 @@ pub enum Msg {
     FilterTruncated,
     /// Key help (Result): select every loaded cell.
     KeySelectAll,
+    /// Key help (Result): search the grid.
+    KeyResultSearch,
+    /// Key help (Result): next match of the grid search.
+    KeyNextMatch,
+    /// Key help (Result): previous match of the grid search.
+    KeyPrevMatch,
+    /// Status warning: no cell matches the grid search.
+    GridNoMatch,
     /// Navigation help: one row up.
     NavUp,
     /// Navigation help: one row down.
@@ -676,6 +684,14 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::FilterTruncated) => "Filtro limitado às primeiras {limit} entradas",
         (Locale::En, Msg::KeySelectAll) => "Select all",
         (Locale::PtBr, Msg::KeySelectAll) => "Selecionar tudo",
+        (Locale::En, Msg::KeyResultSearch) => "Search the grid",
+        (Locale::PtBr, Msg::KeyResultSearch) => "Buscar na grade",
+        (Locale::En, Msg::KeyNextMatch) => "Next match",
+        (Locale::PtBr, Msg::KeyNextMatch) => "Próxima ocorrência",
+        (Locale::En, Msg::KeyPrevMatch) => "Previous match",
+        (Locale::PtBr, Msg::KeyPrevMatch) => "Ocorrência anterior",
+        (Locale::En, Msg::GridNoMatch) => "No cell matches",
+        (Locale::PtBr, Msg::GridNoMatch) => "Nenhuma célula corresponde",
         (Locale::En, Msg::NavUp) => "Up",
         (Locale::PtBr, Msg::NavUp) => "Para cima",
         (Locale::En, Msg::NavDown) => "Down",

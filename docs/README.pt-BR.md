@@ -112,6 +112,9 @@ ocultam o painel quando ele já está em foco. Resultado e Saída dividem o pain
 | `Y` | Copiar como… |
 | `e` | Exportar… |
 | `Ctrl+A` | Selecionar tudo |
+| `/` | Buscar na grade |
+| `n` | Próxima ocorrência |
+| `N` | Ocorrência anterior |
 
 `Shift` com uma tecla de movimento estende a seleção para um intervalo; `Ctrl+A`
 seleciona tudo o que já foi carregado.

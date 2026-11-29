@@ -7,6 +7,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::nav::{half, Nav, NavInput};
 use crate::db::types::{Column, ExecSummary, Value};
+use crate::fuzzy::fold;
+use crate::ui::input_line::LineInput;
 
 /// Narrowest a grid column is drawn.
 pub const MIN_COL_WIDTH: u16 = 4;
@@ -112,6 +114,9 @@ pub struct ResultTab {
     pub rs: ResultSet,
     /// Cursor of the tab's grid.
     pub grid: GridState,
+    /// The grid search (`/`): the text typed, kept while the matches stay
+    /// highlighted.
+    pub search: Option<LineInput>,
 }
 
 /// The result tabs of an editor tab: one per statement of the last run that
@@ -199,6 +204,13 @@ impl ResultTabs {
         self.active + 1 == self.tabs.len()
     }
 
+    /// Ends the editing of every tab's search input, keeping its text.
+    pub fn stop_search(&mut self) {
+        for s in self.tabs.iter_mut().filter_map(|t| t.search.as_mut()) {
+            s.editing = false;
+        }
+    }
+
     /// Shows the next tab (wrapping).
     pub fn next(&mut self) {
         if !self.tabs.is_empty() {
@@ -252,6 +264,41 @@ pub struct GridState {
     /// Other corner of the selected rectangle (`(row, col)`), when a range
     /// is being selected; the cursor is the corner that moves.
     pub anchor: Option<(usize, usize)>,
+}
+
+/// The next cell after `from` (before it when not `forward`) whose text
+/// contains `needle_folded` (already [`fold`]ed), row by row over the loaded
+/// rows, wrapping around. The flag is `true` when the search wrapped (a
+/// lone match finds itself, wrapped). An empty needle finds nothing.
+pub fn find_cell(
+    rs: &ResultSet,
+    from: (usize, usize),
+    needle_folded: &str,
+    forward: bool,
+) -> Option<((usize, usize), bool)> {
+    let (nr, nc) = (rs.rows.len(), rs.columns.len());
+    if needle_folded.is_empty() || nr == 0 || nc == 0 {
+        return None;
+    }
+    let total = nr * nc;
+    let start = from.0.min(nr - 1) * nc + from.1.min(nc - 1);
+    for k in 1..=total {
+        let (idx, wrapped) = if forward {
+            let i = start + k;
+            (i % total, i >= total)
+        } else if k <= start {
+            (start - k, false)
+        } else {
+            (start + total - k, true)
+        };
+        let (r, c) = (idx / nc, idx % nc);
+        if let Some(v) = rs.rows[r].get(c) {
+            if fold(&cell_text(v)).contains(needle_folded) {
+                return Some(((r, c), wrapped));
+            }
+        }
+    }
+    None
 }
 
 /// A rectangle of cells, both ranges inclusive.
@@ -711,6 +758,36 @@ mod tests {
             count: 1,
             extend: true,
         }
+    }
+
+    #[test]
+    fn find_cell_cases() {
+        let mut rs = ResultSet::new(vec![col("a"), col("b")]);
+        rs.push_rows(
+            vec![
+                vec![Value::Text("Ana".into()), Value::Int(1)],
+                vec![Value::Text("Bia".into()), Value::Int(2)],
+                vec![Value::Text("ação".into()), Value::Int(3)],
+            ],
+            true,
+        );
+        let n = fold("acao");
+        assert_eq!(find_cell(&rs, (0, 0), &n, true), Some(((2, 0), false)));
+        // The only match finds itself, wrapped, in both directions.
+        assert_eq!(find_cell(&rs, (2, 0), &n, true), Some(((2, 0), true)));
+        assert_eq!(find_cell(&rs, (2, 0), &n, false), Some(((2, 0), true)));
+        assert_eq!(find_cell(&rs, (2, 1), &n, false), Some(((2, 0), false)));
+        // Several matches: row by row, then wrapping.
+        let a = fold("a");
+        assert_eq!(find_cell(&rs, (0, 0), &a, true), Some(((1, 0), false)));
+        assert_eq!(find_cell(&rs, (2, 0), &a, true), Some(((0, 0), true)));
+        assert_eq!(find_cell(&rs, (0, 0), &a, false), Some(((2, 0), true)));
+        assert_eq!(find_cell(&rs, (2, 0), &a, false), Some(((1, 0), false)));
+        // Numbers match by their text; the second column is reached.
+        assert_eq!(find_cell(&rs, (0, 0), "2", true), Some(((1, 1), false)));
+        assert_eq!(find_cell(&rs, (0, 0), "", true), None);
+        assert_eq!(find_cell(&rs, (0, 0), "zzz", true), None);
+        assert_eq!(find_cell(&ResultSet::default(), (0, 0), "a", true), None);
     }
 
     #[test]

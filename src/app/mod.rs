@@ -71,6 +71,8 @@ enum PanelLine {
     FilesFilter,
     /// The Databases filter.
     DbFilter,
+    /// The Result grid search.
+    GridSearch,
 }
 
 impl PanelLine {
@@ -78,6 +80,7 @@ impl PanelLine {
         PanelLine::OutputSearch,
         PanelLine::FilesFilter,
         PanelLine::DbFilter,
+        PanelLine::GridSearch,
     ];
 }
 
@@ -523,7 +526,7 @@ impl App {
             self.nav_keys.reset();
             return Control::Continue;
         }
-        // An applied tree filter goes away with `Esc`, before `Esc` does
+        // An applied tree filter or grid search goes away with `Esc`, before `Esc` does
         // anything else (leaving the panel with the standard keymap).
         if self.clear_applied_filter(&k) {
             self.nav_keys.reset();
@@ -569,6 +572,7 @@ impl App {
     fn focused_line(&self) -> Option<PanelLine> {
         match (self.focus, self.vis.bottom) {
             (Focus::Bottom, Some(BottomTab::Output)) => Some(PanelLine::OutputSearch),
+            (Focus::Bottom, Some(BottomTab::Result)) => Some(PanelLine::GridSearch),
             (Focus::Files, _) => Some(PanelLine::FilesFilter),
             (Focus::Databases, _) => Some(PanelLine::DbFilter),
             _ => None,
@@ -584,6 +588,7 @@ impl App {
         match self.focus {
             Focus::Files if self.files.filter.is_some() => self.files.clear_filter(),
             Focus::Databases if self.tree.filter.is_some() => self.tree.clear_filter(),
+            Focus::Bottom => return self.clear_grid_search(),
             _ => return false,
         }
         true
@@ -596,6 +601,7 @@ impl App {
             Some(PanelLine::OutputSearch) => self.output.search_key(k),
             Some(PanelLine::FilesFilter) => self.files.filter_key(k),
             Some(PanelLine::DbFilter) => self.tree.filter_key(k, &self.cache),
+            Some(PanelLine::GridSearch) => self.grid_search_key(k),
             None => false,
         }
     }
@@ -606,6 +612,7 @@ impl App {
             Some(PanelLine::OutputSearch) => self.output.searching(),
             Some(PanelLine::FilesFilter) => self.files.filtering(),
             Some(PanelLine::DbFilter) => self.tree.filtering(),
+            Some(PanelLine::GridSearch) => self.grid_searching(),
             None => false,
         }
     }
@@ -622,6 +629,11 @@ impl App {
                 PanelLine::OutputSearch => self.output.stop_search(),
                 PanelLine::FilesFilter => self.files.stop_filter(),
                 PanelLine::DbFilter => self.tree.stop_filter(),
+                PanelLine::GridSearch => {
+                    for tab in self.tabs.iter_mut() {
+                        tab.results.stop_search();
+                    }
+                }
             }
         }
     }
@@ -704,6 +716,9 @@ impl App {
             Action::CopyAs => self.open_copy_as(),
             Action::ExportResult => self.open_export(),
             Action::ResultSelectAll => self.select_all(),
+            Action::ResultSearch => self.grid_search_begin(),
+            Action::ResultNextMatch => self.grid_find(true),
+            Action::ResultPrevMatch => self.grid_find(false),
             Action::FilesOpen
             | Action::FilesNewFile
             | Action::FilesNewFolder

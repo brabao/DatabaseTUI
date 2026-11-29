@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use super::layout::{BottomTab, Focus, PanelKey};
 use super::App;
 use crate::clipboard::CopyResult;
 use crate::clipboard::OSC52_MAX;
@@ -11,11 +12,14 @@ use crate::export::job::{
     is_rerunnable, spawn_file_export, spawn_query_export, ExportEvent, ExportRequest, ExportScope,
 };
 use crate::export::{guess_table, CappedWriter, ExportOptions, Exporter, Format};
+use crate::fuzzy::fold;
 use crate::i18n::{tr, trf, Msg};
-use crate::result::{clamp_range, pretty_value, ResultTab};
+use crate::result::{clamp_range, find_cell, pretty_value, ResultTab};
 use crate::sql::Dialect;
+use crate::ui::input_line::{InputOutcome, LineInput};
 use crate::ui::modal::{CopyAsState, ExportFormState, Modal, ModalAction, TextViewState};
 use crate::ui::statusbar::MessageLevel;
+use crossterm::event::KeyEvent;
 
 /// Table name used in `INSERT` statements when the SQL gives none.
 const DEFAULT_TABLE: &str = "my_table";
@@ -157,8 +161,18 @@ impl App {
         }
     }
 
-    /// Result: opens the "Copy as…" dialog with the current copy settings.
+    /// Result: opens the "Copy as…" dialog with the current copy settings
+    /// (nothing to copy: only says so).
     pub(super) fn open_copy_as(&mut self) {
+        let has_cells = self
+            .tabs
+            .active()
+            .results
+            .active()
+            .is_some_and(|t| t.rs.error.is_none() && t.rs.row_count() > 0);
+        if !has_cells {
+            return self.nothing_to_copy();
+        }
         self.modal = Some(Modal::CopyAs(CopyAsState {
             format: self.copy_format,
             headers: self.copy_headers,
@@ -315,6 +329,100 @@ impl App {
                 self.exports.remove(&id);
                 self.set_status(tr(Msg::ExportCancelled), MessageLevel::Warning);
             }
+        }
+    }
+
+    /// Shows and focuses the Result panel (a grid action run from the
+    /// palette acts there).
+    fn focus_result(&mut self) {
+        let shown = self.focus == Focus::Bottom && self.vis.bottom == Some(BottomTab::Result);
+        if !shown {
+            self.panel(PanelKey::Bottom(BottomTab::Result));
+        }
+    }
+
+    /// Result: starts editing the grid search (keeping the text of the
+    /// previous one, as the Output search does).
+    pub(super) fn grid_search_begin(&mut self) {
+        self.focus_result();
+        if let Some(t) = self.tabs.active_mut().results.active_mut() {
+            t.search.get_or_insert_with(LineInput::default).editing = true;
+        }
+    }
+
+    /// Whether the grid search of the result tab shown is being edited.
+    pub(super) fn grid_searching(&self) -> bool {
+        self.tabs
+            .active()
+            .results
+            .active()
+            .and_then(|t| t.search.as_ref())
+            .is_some_and(|s| s.editing)
+    }
+
+    /// Feeds `k` to the grid search input while it is being edited: `Enter`
+    /// goes to the first match after the cursor (an empty search is
+    /// dropped), `Esc` drops the search. `false` when the key is left to the
+    /// caller.
+    pub(super) fn grid_search_key(&mut self, k: &KeyEvent) -> bool {
+        let Some(t) = self.tabs.active_mut().results.active_mut() else {
+            return false;
+        };
+        let Some(s) = t.search.as_mut() else {
+            return false;
+        };
+        match s.key(k) {
+            InputOutcome::NotHandled => false,
+            InputOutcome::Edited => true,
+            InputOutcome::Submitted => {
+                if s.text.is_empty() {
+                    t.search = None;
+                } else {
+                    self.grid_find(true);
+                }
+                true
+            }
+            InputOutcome::Cancelled => {
+                t.search = None;
+                true
+            }
+        }
+    }
+
+    /// `Esc` with a grid search applied: drops it. `true` when there was
+    /// one.
+    pub(super) fn clear_grid_search(&mut self) -> bool {
+        if self.vis.bottom != Some(BottomTab::Result) {
+            return false;
+        }
+        self.tabs
+            .active_mut()
+            .results
+            .active_mut()
+            .is_some_and(|t| t.search.take().is_some())
+    }
+
+    /// Result: moves the cursor to the next (or previous) cell matching the
+    /// grid search, wrapping around the loaded rows.
+    pub(super) fn grid_find(&mut self, forward: bool) {
+        self.focus_result();
+        let Some(t) = self.tabs.active_mut().results.active_mut() else {
+            return;
+        };
+        let needle = match &t.search {
+            Some(s) if !s.text.is_empty() => fold(&s.text),
+            _ => return,
+        };
+        match find_cell(&t.rs, (t.grid.row, t.grid.col), &needle, forward) {
+            Some(((row, col), wrapped)) => {
+                t.grid.row = row;
+                t.grid.col = col;
+                t.grid.anchor = None;
+                if wrapped {
+                    self.set_status(tr(Msg::VimSearchWrapped), MessageLevel::Info);
+                }
+            }
+            None => self.set_status(tr(Msg::GridNoMatch), MessageLevel::Warning),
         }
     }
 
