@@ -344,19 +344,24 @@ impl App {
                 let _ = std::fs::remove_file(&path);
                 continue;
             }
-            self.open_recovered_console(&text);
-            let _ = std::fs::remove_file(&path);
+            // The console adopts the draft's key and the file stays, so a
+            // second crash before the next autosave loses nothing.
+            let id = self.open_recovered_console(&text);
+            if let Some(t) = self.tabs.get_mut(id) {
+                t.key = key;
+                t.draft_version = Some(t.buffer.version());
+            }
             recovered += 1;
         }
         self.tabs.set_active(active);
         if recovered > 0 {
-            self.warn(trf(Msg::DraftsRecovered, &[("n", &recovered)]));
+            self.warn_append(trf(Msg::DraftsRecovered, &[("n", &recovered)]));
         }
     }
 
-    /// Shows `text` in a console: the lone untouched one when that is all
-    /// there is, a new one otherwise.
-    fn open_recovered_console(&mut self, text: &str) {
+    /// Shows `text` in a console (the lone untouched one when that is all
+    /// there is, a new one otherwise) and returns its id.
+    fn open_recovered_console(&mut self, text: &str) -> u64 {
         let blank = self.tabs.len() == 1
             && self
                 .tabs
@@ -365,10 +370,10 @@ impl App {
         if blank {
             if let Some(t) = self.tabs.iter_mut().next() {
                 t.buffer.replace_all(text);
-                return;
+                return t.id;
             }
         }
-        self.tabs.open_console_with(text);
+        self.tabs.open_console_with(text)
     }
 
     /// Writes the session right away on the UI thread (a small write the

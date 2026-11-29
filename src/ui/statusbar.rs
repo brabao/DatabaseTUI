@@ -10,7 +10,7 @@ use crate::result::fit;
 use crate::ui::theme::Theme;
 
 /// Severity of a status message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MessageLevel {
     /// Informational.
     Info,
