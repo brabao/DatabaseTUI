@@ -396,6 +396,7 @@ fn edge_cases_never_panic() {
     }
     operators_at_edges();
     text_objects_at_edges();
+    block_at_edges();
 }
 
 #[test]
@@ -1644,6 +1645,604 @@ fn visual_at_edges() {
                         c.col <= buf.line_len(c.line).saturating_sub(1),
                         "{what}: {c:?}"
                     );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn visual_block() {
+    // Every expected value checked against vim 9.1.
+    for (start, notation, want) in [
+        ("|1\n2\n3", "<C-v>jjI'<Esc>", "|'1\n'2\n'3"),
+        // The flow the block exists for: a list into SQL values.
+        (
+            "|10\n20\n300",
+            "<C-v>jjI'<Esc>gv$A',<Esc>",
+            "|'10',\n'20',\n'300',",
+        ),
+        // `I` skips the lines that end before the block; `A` pads them;
+        // `$A` appends at every line's end.
+        ("ab|cd\nx\nabcd", "<C-v>jjI-<Esc>", "ab|-cd\nx\nab-cd"),
+        ("ab|cd\nab\nabcd", "<C-v>jjI-<Esc>", "ab|-cd\nab-\nab-cd"),
+        ("a|bc\nx\nabc", "<C-v>jjA-<Esc>", "a|b-c\nx -\nab-c"),
+        ("|ab\nx\nabc", "<C-v>jj$A;<Esc>", "|ab;\nx;\nabc;"),
+        ("|a\n\nb", "<C-v>jjI-<Esc>", "|-a\n-\n-b"),
+        ("|a\n\nb", "<C-v>jjA-<Esc>", "|a-\n -\nb-"),
+        ("|a\n\nb", "<C-v>jj$A-<Esc>", "|a-\n-\nb-"),
+        // After `I`/`A` the cursor goes to the block's left column; with
+        // nothing typed, or off the first line, it stays as `Esc` leaves it.
+        ("a|bc\nabc\nabc", "<C-v>jjIxy<Esc>", "a|xybc\naxybc\naxybc"),
+        ("a|bc\nabc\nabc", "<C-v>jjlAxy<Esc>", "a|bcxy\nabcxy\nabcxy"),
+        ("a|bc", "<C-v>Ixy<Esc>", "a|xybc"),
+        ("a|bc", "<C-v>Axy<Esc>", "a|bxyc"),
+        ("a|bc\nabc", "<C-v>jI<Esc>", "|abc\nabc"),
+        ("a|bc\nabc", "<C-v>jIx<Left>y<Esc>", "a|yxbc\nayxbc"),
+        ("a|bc\nabc", "<C-v>jIx<Down>y<Esc>", "axbc\nab|yc"),
+        (
+            "a|bc\nabc\nabc",
+            "<C-v>jj3Ix<Esc>",
+            "a|xxxbc\naxxxbc\naxxxbc",
+        ),
+        // A line break typed keeps the text on the first line only.
+        ("|a\nb", "<C-v>jIx<CR>y<Esc>", "x\n|ya\nb"),
+        ("a|bc\nabc", "<C-v>jlAx<CR>y<Esc>", "abcx\n|y\nabc"),
+        // Delete and change; the cursor at the top-left corner.
+        ("|abc\nabc\nabc", "<C-v>jjld", "|c\nc\nc"),
+        ("a|bc\nx\nabc", "<C-v>jjld", "|a\nx\na"),
+        ("ab|c\nabc", "<C-v>jhd", "|a\na"),
+        ("abc\nab|c", "<C-v>khd", "|a\na"),
+        ("ab|cdef\nx\nabc", "<C-v>jj$d", "a|b\nx\nab"),
+        ("|abc\nabc", "<C-v>jlcX<Esc>", "|Xc\nXc"),
+        ("a|bcd\nabcd\nabcd", "<C-v>jjlcxy<Esc>", "ax|yd\naxyd\naxyd"),
+        ("a|bc\nx\nabc", "<C-v>jjlcxy<Esc>", "ax|y\nxxy\naxy"),
+        ("ab|c\nx\nabc", "<C-v>jjcxy<Esc>", "abx|y\nx\nabxy"),
+        ("a|bc\nx\nabc", "<C-v>jj$cxy<Esc>", "ax|y\nxxy\naxy"),
+        ("a|bc\nabc", "<C-v>jlc<Esc>", "|a\na"),
+        // Replace and case, on what each line has.
+        ("|abc\nabc", "<C-v>jlrx", "|xxc\nxxc"),
+        ("|abc\nabc", "<C-v>jl~", "|ABc\nABc"),
+        ("a|bc\nx\nabc", "<C-v>jjlrx", "a|xx\nx\naxx"),
+        ("a|bc\nx\nabc", "<C-v>jj$rx", "a|xx\nx\naxx"),
+        ("a|bc\nx\nabc", "<C-v>jj$U", "a|BC\nx\naBC"),
+        ("abc\nx\na|bc", "<C-v>kklU", "a|BC\nx\naBC"),
+        ("a|BC\nABC", "<C-v>jlu", "a|bc\nAbc"),
+        // Corners: `o` goes diagonally, `O` along the line.
+        ("|abc\nabc", "<C-v>jlOld", "a|c\nac"),
+        ("|abc\nabc", "<C-v>jlold", "a|c\nac"),
+        ("a|bcd\nab", "<C-v>jllOd", "a|d\na"),
+        ("abcd\na|b", "<C-v>kllOd", "a|d\na"),
+        ("a|bcd\nabcd", "<C-v>j$Od", "|a\na"),
+        ("a|bcd\nabcd", "<C-v>j$od", "|a\na"),
+        // Ctrl+v switches to and from the other visual modes.
+        ("a|bcd\nabcd", "vjl<C-v>d", "a|d\nad"),
+        ("a|bcd\nabcd", "Vjl<C-v>d", "a|d\nad"),
+        ("a|bcd\nabcd", "<C-v>jlvd", "a|d"),
+        ("a|bcd\nabcd", "<C-v>jlVd", "|"),
+        ("a|bcd\nabcd", "<C-v>jl<C-v>d", "abcd\nab|cd"),
+        // Putting a block.
+        ("|abc\nabc", "<C-v>jly$p", "abc|ab\nabcab"),
+        ("|Z\n1\n2", "ylj<C-v>jp", "Z\n|Z\nZ"),
+        // Repeat and undo.
+        (
+            "|1\n2\n3\n4\n5\n6",
+            "<C-v>jI-<Esc>jj.",
+            "-1\n-2\n|-3\n-4\n5\n6",
+        ),
+        (
+            "|1\n2\n3\n4\n5\n6",
+            "<C-v>j$A,<Esc>jj.",
+            "1,\n2,\n|3,\n4,\n5\n6",
+        ),
+        (
+            "|12\n2\n3\n4\n5\n6",
+            "<C-v>jlA,<Esc>jj.",
+            "12,\n2 ,\n|3 ,\n4 ,\n5\n6",
+        ),
+        (
+            "|abc\nabc\nabc\nabc",
+            "<C-v>jlcX<Esc>jj.",
+            "Xc\nXc\n|Xc\nXc",
+        ),
+        ("a|bc\nabc\nabc", "<C-v>jjd.", "|a\na\na"),
+        ("|1\n2\n3", "<C-v>jjI'<Esc>u", "|1\n2\n3"),
+        ("a|bc\nabc\nabc", "<C-v>jjIxy<Esc>u", "a|bc\nabc\nabc"),
+        ("a|bc\nx\nabc", "<C-v>jjAxy<Esc>u", "ab|c\nx\nabc"),
+        ("|abc\nabc", "<C-v>jl$A,<Esc>u", "ab|c\nabc"),
+        (
+            "|abc\nabc\nabc\nabc",
+            "<C-v>jlcX<Esc>u",
+            "|abc\nabc\nabc\nabc",
+        ),
+        ("a|bc\nabc", "<C-v>jlcX<Esc>u", "a|bc\nabc"),
+        // `gv` after a change selects the same corners again.
+        ("a|bc\nx\nabc", "<C-v>jjAxy<Esc>gvd", "a|xyc\nxxy\naxyc"),
+        ("a|bc\nabc\nabc", "<C-v>jjIxy<Esc>gvd", "a|ybc\naybc\naybc"),
+        ("a|bcde\nabcde\nabcde", "<C-v>jjdgvd", "a|de\nade\nade"),
+    ] {
+        case(start, notation, want);
+    }
+}
+
+#[test]
+fn visual_block_corners_state() {
+    let block = Some(VisualSpan::Block {
+        first: 0,
+        last: 1,
+        left: 0,
+        right: Some(1),
+    });
+    for (notation, cursor) in [
+        ("<C-v>jlO", Pos { line: 1, col: 0 }),
+        ("<C-v>jlo", Pos { line: 0, col: 0 }),
+    ] {
+        let (buf, vim, _) = run_buf(&mut VimShared::default(), "|abc\nabc", notation);
+        assert_eq!(vim.mode(), Mode::VisualBlock, "{notation}");
+        assert_eq!(buf.cursor(), cursor, "{notation}");
+        assert_eq!(vim.visual_span(&buf), block, "{notation}");
+    }
+    // `$` makes the block run to the end of every line.
+    let (buf, vim, _) = run_buf(&mut VimShared::default(), "a|bc\nx\nabcd", "<C-v>jj$");
+    assert_eq!(
+        vim.visual_span(&buf),
+        Some(VisualSpan::Block {
+            first: 0,
+            last: 2,
+            left: 1,
+            right: None
+        })
+    );
+    assert_eq!(vim.selected_text(&buf), Some("bc\n\nbcd".into()));
+}
+
+#[test]
+fn visual_block_registers() {
+    use RegisterKind::Block;
+    // (start, keys, want, register text); checked against vim 9.1. A
+    // line that ends before the block gives spaces as wide as the block
+    // (with `$`, as wide as the longest line's part), one that reaches
+    // it the part it has.
+    for (start, notation, want, text) in [
+        ("|abc\nabc", "<C-v>jly", "|abc\nabc", "ab\nab"),
+        ("abc\na|bc", "<C-v>kly", "a|bc\nabc", "bc\nbc"),
+        ("ab|c\nabc", "<C-v>jhy", "a|bc\nabc", "bc\nbc"),
+        ("ab|c\nx\nabc", "<C-v>jjy", "ab|c\nx\nabc", "c\n \nc"),
+        ("ab|c\n\nabc", "<C-v>jjy", "ab|c\n\nabc", "c\n \nc"),
+        ("a|bc\nx\nabcd", "<C-v>jj$y", "a|bc\nx\nabcd", "bc\n\nbcd"),
+        ("ab|c\nx\nabcd", "<C-v>jj$y", "ab|c\nx\nabcd", "c\n   \ncd"),
+        ("|abc\nabc", "<C-v>jl$y", "|abc\nabc", "abc\nabc"),
+        ("ab|c\nx\nabc", "<C-v>jjd", "a|b\nx\nab", "c\n \nc"),
+        ("a|bc\nx\nabc", "<C-v>jjld", "|a\nx\na", "bc\n\nbc"),
+        (
+            "ab|cdef\nx\nabc",
+            "<C-v>jj$d",
+            "a|b\nx\nab",
+            "cdef\n     \nc",
+        ),
+        ("|abc\nabc", "<C-v>jlcX<Esc>", "|Xc\nXc", "ab\nab"),
+    ] {
+        let mut sh = VimShared::default();
+        let (got, mode, _) = run_with(&mut sh, start, notation);
+        let what = format!("{start:?} + {notation:?}");
+        assert_eq!((got.as_str(), mode), (want, Mode::Normal), "{what}");
+        assert_eq!(
+            sh.register,
+            Register {
+                text: text.into(),
+                kind: Block
+            },
+            "{what}"
+        );
+    }
+    let (_, _, out) = run("|abc\nabc", "<C-v>jly");
+    assert_eq!(out.last(), Some(&VimOutcome::Copied("ab\nab".into())));
+}
+
+#[test]
+fn block_paste() {
+    use RegisterKind::{Block, Char, Line};
+    // (start, keys, register, want, register after); checked against vim
+    // 9.1. A row is padded to the block's width when text follows it.
+    for (start, notation, preset, want, after) in [
+        ("|ab", "p", ("1\n2", Block), "a|1b\n 2", ("1\n2", Block)),
+        (
+            "a|bcd\nabcd\nabcd",
+            "p",
+            ("X\nYY", Block),
+            "ab|X cd\nabYYcd\nabcd",
+            ("X\nYY", Block),
+        ),
+        (
+            "a|bcd\nabcd\nabcd",
+            "P",
+            ("X\nYY", Block),
+            "a|X bcd\naYYbcd\nabcd",
+            ("X\nYY", Block),
+        ),
+        (
+            "a|bcd\nab\nabcd",
+            "p",
+            ("X\nYY\nZ", Block),
+            "ab|X cd\nabYY\nabZ cd",
+            ("X\nYY\nZ", Block),
+        ),
+        (
+            "a|bcd\nab\nabcd",
+            "lp",
+            ("X\nYY\nZ", Block),
+            "abc|X d\nab YY\nabcZ d",
+            ("X\nYY\nZ", Block),
+        ),
+        (
+            "abc|d\nab",
+            "p",
+            ("X\nYY\nZ", Block),
+            "abcd|X\nab  YY\n    Z",
+            ("X\nYY\nZ", Block),
+        ),
+        (
+            "a|bcd\nabcd",
+            "3p",
+            ("X\nYY", Block),
+            "ab|X X X cd\nabYYYYYYcd",
+            ("X\nYY", Block),
+        ),
+        (
+            "abc|d\nab",
+            "3p",
+            ("X\nYY", Block),
+            "abcd|X X X\nab  YYYYYY",
+            ("X\nYY", Block),
+        ),
+        ("|", "p", ("X\nYY", Block), "|X\nYY", ("X\nYY", Block)),
+        ("|", "P", ("X\nYY", Block), "|X\nYY", ("X\nYY", Block)),
+        (
+            "\n|\nab",
+            "p",
+            ("X\nYY", Block),
+            "\n|X\nYYab",
+            ("X\nYY", Block),
+        ),
+        ("a|b\nab", "p", ("X\n", Block), "ab|X\nab", ("X\n", Block)),
+        (
+            "a|bcd\nabcd\nabcd",
+            "pu",
+            ("X\nYY", Block),
+            "a|bcd\nabcd\nabcd",
+            ("X\nYY", Block),
+        ),
+        (
+            "a|bcd\nabcd\nabcd",
+            "jpu",
+            ("X\nYY", Block),
+            "abcd\na|bcd\nabcd",
+            ("X\nYY", Block),
+        ),
+        (
+            "a|bcd\nabcd\nabcd",
+            "p.",
+            ("X\nYY", Block),
+            "abX|X  cd\nabYYYYcd\nabcd",
+            ("X\nYY", Block),
+        ),
+        (
+            "a|b\tc\nab\tc",
+            "p",
+            ("X\nYY", Block),
+            "ab|X \tc\nabYY\tc",
+            ("X\nYY", Block),
+        ),
+        // Over a block: a block goes in its place…
+        (
+            "a|bcd\nabcd\nabcd",
+            "<C-v>jlp",
+            ("X\nYY", Block),
+            "a|X d\naYYd\nabcd",
+            ("bc\nbc", Block),
+        ),
+        (
+            "a|bcd\nabcd\nabcd",
+            "<C-v>jlP",
+            ("X\nYY", Block),
+            "a|X d\naYYd\nabcd",
+            ("X\nYY", Block),
+        ),
+        (
+            "ab|c\nabc\nabc",
+            "<C-v>jlp",
+            ("X\nYY", Block),
+            "ab|X\nabYY\nabc",
+            ("c\nc", Block),
+        ),
+        (
+            "abcd\na|bcd\nabcd",
+            "<C-v>klp",
+            ("X\nYY", Block),
+            "a|X d\naYYd\nabcd",
+            ("bc\nbc", Block),
+        ),
+        (
+            "a|bcd\nabcd",
+            "<C-v>jlp",
+            ("X\nYY\nZ", Block),
+            "a|X d\naYYd\n Z",
+            ("bc\nbc", Block),
+        ),
+        (
+            "a|bcd\nabcd\nabcd",
+            "<C-v>jl2p",
+            ("X\nYY", Block),
+            "a|X X d\naYYYYd\nabcd",
+            ("bc\nbc", Block),
+        ),
+        (
+            "a|bcd\nabcd\nabcd",
+            "<C-v>jlpu",
+            ("X\nYY", Block),
+            "a|bcd\nabcd\nabcd",
+            ("bc\nbc", Block),
+        ),
+        // …one line of chars replaces it on every line that reaches it…
+        (
+            "a|bcd\nabcd\nabcd",
+            "<C-v>jjlp",
+            ("Z", Char),
+            "a|Zd\naZd\naZd",
+            ("bc\nbc\nbc", Block),
+        ),
+        (
+            "a|bcd\nabcd\nabcd",
+            "<C-v>jjlP",
+            ("Z", Char),
+            "a|Zd\naZd\naZd",
+            ("Z", Char),
+        ),
+        (
+            "a|bcd\nx\nabcd",
+            "<C-v>jjlp",
+            ("Z", Char),
+            "a|Zd\nxZ\naZd",
+            ("bc\n\nbc", Block),
+        ),
+        (
+            "ab|cd\nx\nabcd",
+            "<C-v>jjlp",
+            ("Z", Char),
+            "ab|Z\nx\nabZ",
+            ("cd\n  \ncd", Block),
+        ),
+        (
+            "a|bcd\nabcd\nabcd",
+            "<C-v>jjl2p",
+            ("Z", Char),
+            "aZ|Zd\naZZd\naZZd",
+            ("bc\nbc\nbc", Block),
+        ),
+        (
+            "a|bcd\nabcd\nabcd",
+            "<C-v>jjlp",
+            ("XY", Char),
+            "aX|Yd\naXYd\naXYd",
+            ("bc\nbc\nbc", Block),
+        ),
+        (
+            "a|bc\nabc\nabc",
+            "<C-v>jj$p",
+            ("Z", Char),
+            "a|Z\naZ\naZ",
+            ("bc\nbc\nbc", Block),
+        ),
+        (
+            "a|bcd\nabcd\nabcd",
+            "<C-v>jlp",
+            ("", Char),
+            "a|d\nad\nabcd",
+            ("bc\nbc", Block),
+        ),
+        // …lines go below it (above for `P`), other chars at its corner.
+        (
+            "a|bcd\nabcd\nabcd",
+            "<C-v>jlp",
+            ("L1\nL2\n", Line),
+            "ad\nad\n|L1\nL2\nabcd",
+            ("bc\nbc", Block),
+        ),
+        (
+            "a|bcd\nabcd\nabcd",
+            "<C-v>jlP",
+            ("L1\nL2\n", Line),
+            "|L1\nL2\nad\nad\nabcd",
+            ("L1\nL2\n", Line),
+        ),
+        (
+            "ab|c\nabc\nabc",
+            "<C-v>jlp",
+            ("L1\nL2\n", Line),
+            "ab\nab\n|L1\nL2\nabc",
+            ("c\nc", Block),
+        ),
+        (
+            "a|bcd\n  abcd\nabcd",
+            "<C-v>jlp",
+            ("  L1\nL2\n", Line),
+            "ad\n bcd\n  |L1\nL2\nabcd",
+            ("bc\n a", Block),
+        ),
+        (
+            "a|bcd\nabcd\nabcd",
+            "<C-v>jlp",
+            ("M1\nM2", Char),
+            "a|M1\nM2d\nad\nabcd",
+            ("bc\nbc", Block),
+        ),
+        (
+            "a|bcd\nabcd\nabcd",
+            "<C-v>jlP",
+            ("M1\nM2", Char),
+            "a|M1\nM2d\nad\nabcd",
+            ("M1\nM2", Char),
+        ),
+        (
+            "ab|c\nabc\nabc",
+            "<C-v>jlp",
+            ("M1\nM2", Char),
+            "ab|M1\nM2\nab\nabc",
+            ("c\nc", Block),
+        ),
+    ] {
+        let mut sh = VimShared {
+            register: Register {
+                text: preset.0.into(),
+                kind: preset.1,
+            },
+            ..VimShared::default()
+        };
+        let (got, mode, _) = run_with(&mut sh, start, notation);
+        let what = format!("{start:?} + {notation:?}");
+        assert_eq!((got.as_str(), mode), (want, Mode::Normal), "{what}");
+        assert_eq!(
+            (sh.register.text.as_str(), sh.register.kind),
+            after,
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn block_paste_count_too_large() {
+    // The padded block is what counts: 3 rows × 5000 chars × 1000.
+    let row = "x".repeat(5000);
+    let mut sh = VimShared {
+        register: Register {
+            text: format!("{row}\n\n"),
+            kind: RegisterKind::Block,
+        },
+        ..VimShared::default()
+    };
+    let (got, _, out) = run_with(&mut sh, "|ab", "1000p");
+    assert_eq!(got, "|ab");
+    assert_eq!(
+        out.last(),
+        Some(&VimOutcome::Error(tr(Msg::VimCountTooLarge).to_string()))
+    );
+}
+
+#[test]
+fn block_insert_is_one_undo_group() {
+    let (mut buf, vim, _) = run_buf(&mut VimShared::default(), "|a\nb\nc", "<C-v>jjAxy<Esc>");
+    assert_eq!(buf.text(), "axy\nbxy\ncxy");
+    assert_eq!(vim.mode(), Mode::Normal);
+    assert!(!buf.in_group());
+    buf.undo();
+    assert_eq!(buf.text(), "a\nb\nc");
+    // The text appears on the other lines only when the insert ends.
+    let mut buf = buffer("|a\nb\nc");
+    let mut sh = VimShared::default();
+    let mut vim = Vim::default();
+    feed(&mut vim, &mut sh, &mut buf, "<C-v>jjIxy");
+    assert_eq!(
+        (vim.mode(), buf.text().as_str()),
+        (Mode::Insert, "xya\nb\nc")
+    );
+    // A reset (the keymap switch) ends the insert without replicating it,
+    // as one undo step.
+    vim.reset(&mut sh, &mut buf);
+    assert_eq!(
+        (vim.mode(), buf.text().as_str()),
+        (Mode::Normal, "xya\nb\nc")
+    );
+    assert!(!buf.in_group());
+    buf.undo();
+    assert_eq!(buf.text(), "a\nb\nc");
+}
+
+#[test]
+fn block_dot_records_the_shape() {
+    let mut sh = VimShared::default();
+    run_with(&mut sh, "|abc\nabc\nabc", "<C-v>jjlIx<Esc>");
+    let change = sh.last_change.clone().expect("change");
+    assert_eq!(change.keys, keys("Ix<Esc>"));
+    assert_eq!(
+        change.visual,
+        Some(VisualShape {
+            mode: Mode::VisualBlock,
+            lines: 3,
+            width: Some(2),
+        })
+    );
+    run_with(&mut sh, "|abc\nabc", "<C-v>j$A,<Esc>");
+    assert_eq!(
+        sh.last_change.clone().and_then(|c| c.visual),
+        Some(VisualShape {
+            mode: Mode::VisualBlock,
+            lines: 2,
+            width: None,
+        })
+    );
+    // `.` replicates as one undo step.
+    let (mut buf, _, _) = run_buf(&mut VimShared::default(), "|a\nb\nc\nd", "<C-v>jI-<Esc>jj.");
+    assert_eq!(buf.text(), "-a\n-b\n-c\n-d");
+    assert!(!buf.in_group());
+    buf.undo();
+    assert_eq!(buf.text(), "-a\n-b\nc\nd");
+}
+
+/// Block commands from every position of awkward texts: back in normal
+/// mode, no undo group left open, the cursor within the text, and one undo
+/// step bringing the text back.
+fn block_at_edges() {
+    let seqs = [
+        "<C-v>jjI-<Esc>",
+        "<C-v>jj$A-<Esc>",
+        "<C-v>Gd",
+        "<C-v>jlrx",
+        "<C-v>jlA-<Esc>",
+        "<C-v>jlc-<Esc>",
+        "<C-v>j$c-<Esc>",
+        "<C-v>Gy",
+        "<C-v>jl~",
+        "<C-v>jlp",
+        "<C-v>jlP",
+        "<C-v>jI-<CR>-<Esc>",
+        "<C-v>jI<BS><BS>-<Esc>",
+        "p",
+        "P",
+        "3p",
+    ];
+    for text in ["", "\n", "a", "ação\n東京", "\t\tx\n\n", "a \n  b"] {
+        let probe = Buffer::from_text(text);
+        for line in 0..probe.line_count() {
+            for col in 0..probe.line_len(line).max(1) {
+                for seq in seqs {
+                    for preset in ["z\nyy", "q"] {
+                        let mut buf = Buffer::from_text(text);
+                        buf.set_cursor(Pos { line, col });
+                        let mut vim = Vim::default();
+                        let mut sh = VimShared {
+                            register: Register {
+                                text: preset.into(),
+                                kind: if preset.contains('\n') {
+                                    RegisterKind::Block
+                                } else {
+                                    RegisterKind::Char
+                                },
+                            },
+                            ..VimShared::default()
+                        };
+                        feed(&mut vim, &mut sh, &mut buf, seq);
+                        let c = buf.cursor();
+                        let what = format!("{text:?} {line},{col} {seq} {preset:?}");
+                        assert_eq!(vim.mode(), Mode::Normal, "{what}");
+                        assert!(!buf.in_group(), "{what}");
+                        assert!(c.line < buf.line_count(), "{what}");
+                        assert!(
+                            c.col <= buf.line_len(c.line).saturating_sub(1),
+                            "{what}: {c:?}"
+                        );
+                        feed(&mut vim, &mut sh, &mut buf, "u");
+                        assert_eq!(buf.text(), text, "{what}");
+                    }
                 }
             }
         }

@@ -20,6 +20,7 @@
 //! motions), then the operators of normal mode (`operator_key`) and the
 //! commands of each mode (`command_key`, `visual_command`).
 
+pub mod block;
 pub mod motion;
 pub mod notation;
 pub mod ops;
@@ -32,6 +33,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::buffer::{Buffer, Motion, Pos, StepStart};
 use crate::i18n::{tr, Msg};
+use block::Block;
 pub use motion::{FindSpec, MotionKind};
 use motion::{Motion as M, Target};
 pub use ops::{Case, Operator, Register, RegisterKind};
@@ -260,6 +262,9 @@ pub struct Vim {
     last_visual: Option<LastVisual>,
     /// What a counted insert (`3ix<Esc>`) repeats when it ends.
     insert_repeat: Option<InsertRepeat>,
+    /// The block an insert started by `I`, `A` or `c` in visual block
+    /// mode copies its text to when it ends.
+    block_insert: Option<BlockInsert>,
     /// Whether this state opened an undo group on the buffer that is still
     /// open (an insert in progress).
     group_open: bool,
@@ -268,6 +273,33 @@ pub struct Vim {
     /// `.` is replaying the last change: keys are not recorded, and `p`/`P`
     /// read the register at once.
     replaying: bool,
+}
+
+/// An insert on a visual block (`I`, `A`, `c`): when it ends with `Esc`,
+/// the text typed on the first line goes on the block's other lines.
+#[derive(Debug, Clone, Copy)]
+struct BlockInsert {
+    /// The block.
+    block: Block,
+    /// The command that started it.
+    kind: BlockInsertKind,
+    /// The column the typing started at on the first line.
+    col: usize,
+    /// How many chars the first line had from that column on.
+    rest: usize,
+    /// How many lines the text had.
+    lines: usize,
+}
+
+/// The command a [`BlockInsert`] comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockInsertKind {
+    /// `I`: before the block.
+    Insert,
+    /// `A`: after the block.
+    Append,
+    /// `c`: where the block was.
+    Change,
 }
 
 /// An operator waiting for its motion, with the count typed before it.
@@ -329,7 +361,9 @@ impl Vim {
         if let Some(r) = self.rec.take().filter(|r| r.insert) {
             sh.last_change = Some(r.into());
         }
+        // A block insert is copied to the other lines only by `Esc`.
         self.insert_repeat = None;
+        self.block_insert = None;
         self.close_group(buf);
         self.leave_visual(buf);
         self.mode = Mode::Normal;
@@ -392,8 +426,9 @@ impl Vim {
     /// put more than [`MAX_REPEAT_CHARS`] is refused with
     /// [`Msg::VimCountTooLarge`]. A request from visual mode replaces its
     /// selection, `p` sending the replaced text to the register and out to
-    /// the clipboard (`P` keeps the register, as vim 9 does). One undo step,
-    /// the cursor as vim leaves it.
+    /// the clipboard (`P` keeps the register, as vim 9 does). A block
+    /// counts as padded to its width, and one line of chars over a block
+    /// once per line. One undo step, the cursor as vim leaves it.
     pub fn apply_paste(
         &mut self,
         sh: &mut VimShared,
@@ -409,9 +444,6 @@ impl Vim {
             return VimOutcome::Handled;
         }
         let count = req.count.max(1);
-        if count.saturating_mul(text.chars().count()) > MAX_REPEAT_CHARS {
-            return VimOutcome::Error(tr(Msg::VimCountTooLarge).to_string());
-        }
         let kind = if text == sh.register.text {
             sh.register.kind
         } else if text.ends_with('\n') {
@@ -419,6 +451,20 @@ impl Vim {
         } else {
             RegisterKind::Char
         };
+        let size = match (kind, req.visual) {
+            (RegisterKind::Block, _) => block::put_size(text, count),
+            (RegisterKind::Char, Some(VisualSpan::Block { first, last, .. }))
+                if !text.contains('\n') =>
+            {
+                count
+                    .saturating_mul(text.chars().count())
+                    .saturating_mul(last - first + 1)
+            }
+            _ => count.saturating_mul(text.chars().count()),
+        };
+        if size > MAX_REPEAT_CHARS {
+            return VimOutcome::Error(tr(Msg::VimCountTooLarge).to_string());
+        }
         clamp_normal(buf);
         let Some(span) = req.visual else {
             self.change(buf, |buf| ops::put(buf, text, kind, req.before, count));
@@ -426,7 +472,7 @@ impl Vim {
         };
         let mut taken = None;
         self.change(buf, |buf| {
-            taken = ops::put_over(buf, span, text, kind, count);
+            taken = ops::put_over(buf, span, text, kind, count, req.before);
         });
         match taken {
             Some(reg) if !req.before => {
@@ -924,6 +970,7 @@ impl Vim {
             }
             KeyCode::Char('v') if plain => self.enter_visual(buf, Mode::Visual),
             KeyCode::Char('V') if plain => self.enter_visual(buf, Mode::VisualLine),
+            KeyCode::Char('v') if ctrl && !alt => self.enter_visual(buf, Mode::VisualBlock),
             // Not a command (yet): ignored, as vim does without a bell.
             _ => {}
         }
@@ -1228,26 +1275,89 @@ impl Vim {
         self.clear_pending();
         self.curswant = None;
         self.insert_repeat = None;
+        self.block_insert = None;
     }
 
-    /// `Esc` in insert: repeats the text typed for a count, back to normal,
-    /// the cursor one char left (never past column 0), the whole command
+    /// `Esc` in insert: repeats the text typed for a count and copies it
+    /// to the lines of a block insert, back to normal, the cursor one char
+    /// left (never past column 0) — after a block's `I`/`A` that copied
+    /// something, at the block's left column instead — the whole command
     /// closed as one undo step.
     fn leave_insert(&mut self, buf: &mut Buffer) -> VimOutcome {
-        let out = match self.insert_repeat.take() {
+        let mut out = match self.insert_repeat.take() {
             Some(r) => repeat_insert(buf, &r),
             None => VimOutcome::Handled,
         };
+        let mut placed = false;
+        if let Some(bi) = self.block_insert.take() {
+            match finish_block_insert(buf, &bi) {
+                Ok(p) => placed = p,
+                Err(e) => out = e,
+            }
+        }
         self.close_group(buf);
         self.mode = Mode::Normal;
         self.curswant = None;
-        let c = buf.cursor();
-        buf.set_cursor(Pos {
-            line: c.line,
-            col: c.col.saturating_sub(1),
-        });
+        if !placed {
+            let c = buf.cursor();
+            buf.set_cursor(Pos {
+                line: c.line,
+                col: c.col.saturating_sub(1),
+            });
+        }
         clamp_normal(buf);
         out
+    }
+
+    /// `I` (`append` false) or `A` on the visual block `span`: inserts
+    /// before the block (after it; with `$`, at the end of the line) on its
+    /// first line, padding a short line with spaces up to there for `A`;
+    /// `Esc` then copies the text to the other lines. `count` repeats the
+    /// text typed, as for `i`.
+    fn start_block_insert(
+        &mut self,
+        buf: &mut Buffer,
+        span: VisualSpan,
+        append: bool,
+        count: usize,
+    ) {
+        let b = Block::from(span);
+        buf.clear_selection();
+        self.open_group(buf);
+        let len = buf.line_len(b.first);
+        let (col, kind) = match (append, b.right) {
+            (false, _) => (b.left.min(len), BlockInsertKind::Insert),
+            (true, Some(r)) => (r.saturating_add(1), BlockInsertKind::Append),
+            (true, None) => (len, BlockInsertKind::Append),
+        };
+        let at = Pos { line: b.first, col };
+        buf.set_cursor(at);
+        if col > len {
+            let end = buf.char_index(at);
+            buf.replace_chars(end, end, &" ".repeat(col - len), end + col - len);
+        }
+        self.start_insert(buf, count, false);
+        self.block_insert = Some(BlockInsert {
+            block: b,
+            kind,
+            col,
+            rest: buf.line_len(b.first).saturating_sub(col),
+            lines: buf.line_count(),
+        });
+    }
+
+    /// After a visual block's `c` deleted it and opened the insert: `Esc`
+    /// copies what is typed to the block's other lines.
+    fn start_block_change(&mut self, buf: &Buffer, span: VisualSpan) {
+        let b = Block::from(span);
+        let col = buf.cursor().col;
+        self.block_insert = Some(BlockInsert {
+            block: b,
+            kind: BlockInsertKind::Change,
+            col,
+            rest: buf.line_len(b.first).saturating_sub(col),
+            lines: buf.line_count(),
+        });
     }
 
     /// Opens the undo group of a change, unless one is open already.
@@ -1392,6 +1502,49 @@ fn repeat_insert(buf: &mut Buffer, r: &InsertRepeat) -> VimOutcome {
     let more = r.count - 1;
     buf.replace_chars(end, end, &unit.repeat(more), end + more * size);
     VimOutcome::Handled
+}
+
+/// At the end of a block insert: when the cursor is still on the block's
+/// first line (and no line break was left typed), the text typed there —
+/// what the line gained from the column the typing started at, as vim
+/// measures it — goes on the block's other lines: before the block on
+/// every line that reaches its left column (`I`, `c`), after it on every
+/// line, short ones padded with spaces (`A`), or at the end of every line
+/// (`$A`). `Ok(true)` when the cursor went back to the block's left column
+/// (an `I`/`A` that put text in); an error when the copies would take more
+/// than [`MAX_REPEAT_CHARS`] (then none is made).
+fn finish_block_insert(buf: &mut Buffer, bi: &BlockInsert) -> Result<bool, VimOutcome> {
+    let b = bi.block;
+    if buf.cursor().line != b.first || buf.line_count() != bi.lines {
+        return Ok(false);
+    }
+    let rest = buf.line_len(b.first).saturating_sub(bi.col);
+    if rest <= bi.rest {
+        return Ok(false);
+    }
+    let n = rest - bi.rest;
+    if n.saturating_mul(b.last - b.first) > MAX_REPEAT_CHARS {
+        return Err(VimOutcome::Error(tr(Msg::VimCountTooLarge).to_string()));
+    }
+    let text: String = buf.line(b.first).chars().skip(bi.col).take(n).collect();
+    let left = b.left;
+    match (bi.kind, b.right) {
+        (BlockInsertKind::Insert | BlockInsertKind::Change, _) => {
+            block::replicate(buf, &b, |len| (len >= left).then_some(left), &text);
+        }
+        (BlockInsertKind::Append, Some(r)) => {
+            block::replicate(buf, &b, |_| Some(r.saturating_add(1)), &text);
+        }
+        (BlockInsertKind::Append, None) => block::replicate(buf, &b, Some, &text),
+    }
+    if bi.kind == BlockInsertKind::Change {
+        return Ok(false);
+    }
+    buf.set_cursor(Pos {
+        line: b.first,
+        col: left,
+    });
+    Ok(true)
 }
 
 /// `Esc`, or its vim alias `Ctrl+C`.

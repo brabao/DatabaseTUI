@@ -332,3 +332,32 @@ fn toggle_keymap_leaves_visual() {
     t.keys("gvd");
     assert_eq!(text(&t), "");
 }
+
+#[test]
+fn block_turns_list_into_sql() {
+    let mut t = TestApp::vim();
+    t.keys("i10<CR>20<CR>300<Esc>gg<C-v>G");
+    assert_eq!(mode(&t), Mode::VisualBlock);
+    assert!(t.screen().contains(tr(Msg::VimVisualBlock)));
+    t.keys("I'<Esc>gv$A',<Esc>G$x");
+    assert_eq!(text(&t), "'10',\n'20',\n'300'");
+    assert_eq!(mode(&t), Mode::Normal);
+    // One `u` takes back the `x` only.
+    t.keys("u");
+    assert_eq!(text(&t), "'10',\n'20',\n'300',");
+}
+
+#[test]
+fn keymap_toggle_in_block_mode() {
+    let mut t = TestApp::vim();
+    t.keys("ia<CR>b<Esc>gg<C-v>jI");
+    assert_eq!(mode(&t), Mode::Insert);
+    t.keys("-");
+    palette(&mut t, Msg::KeyToggleKeymap);
+    assert_eq!(t.app.keymap(), Keymap::Standard);
+    // The insert ends as `Esc` would, without replicating half-way.
+    assert_eq!(text(&t), "-a\nb");
+    assert!(!t.app.tabs().active().buffer.in_group());
+    t.key(KeyCode::Char('z'), KeyModifiers::CONTROL);
+    assert_eq!(text(&t), "a\nb");
+}
