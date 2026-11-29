@@ -9,7 +9,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use databasetui::app::event::AppEvent;
 use databasetui::app::layout::Focus;
 use databasetui::app::{App, Control};
-use databasetui::clipboard::ClipboardMode;
+use databasetui::clipboard::{ClipboardMode, PasteTarget};
 use databasetui::config::settings::Settings;
 use databasetui::db::types::Value;
 use databasetui::db::worker::SessionEvent;
@@ -1078,6 +1078,7 @@ fn clipboard_text_none_pastes_internal() {
     let id = t.app.tabs().active().id;
     t.send(AppEvent::ClipboardText {
         tab_id: id,
+        target: PasteTarget::Editor,
         text: None,
     });
     assert_eq!(t.app.tabs().active().buffer.text(), "abab");
@@ -1092,6 +1093,7 @@ fn clipboard_text_goes_to_requesting_tab_and_ignores_closed_tabs() {
     assert_ne!(first, second);
     t.send(AppEvent::ClipboardText {
         tab_id: first,
+        target: PasteTarget::Editor,
         text: Some("zz".into()),
     });
     assert_eq!(t.app.tabs().get(first).unwrap().buffer.text(), "zz");
@@ -1099,6 +1101,7 @@ fn clipboard_text_goes_to_requesting_tab_and_ignores_closed_tabs() {
     // A tab that no longer exists: nothing happens.
     t.send(AppEvent::ClipboardText {
         tab_id: 9999,
+        target: PasteTarget::Editor,
         text: Some("qq".into()),
     });
     assert_eq!(t.app.tabs().active().buffer.text(), "");
@@ -1488,6 +1491,54 @@ fn find_and_replace() {
     assert!(status_is(&t.app, &trf(Msg::ReplacedCount, &[("n", &2)])));
     t.plain(KeyCode::Esc);
     t.key(KeyCode::Char('z'), ctrl);
+    assert_eq!(t.app.tabs().active().buffer.text(), original);
+}
+
+#[test]
+fn find_bar_keeps_delete_and_clipboard_keys_off_the_buffer() {
+    let mut t = TestApp::new();
+    let ctrl = KeyModifiers::CONTROL;
+    let original = "select zz from t;";
+    t.type_str(original);
+    // Copy "zz" to the clipboard, then search for "t".
+    t.key(KeyCode::Char('f'), ctrl);
+    t.type_str("zz");
+    t.plain(KeyCode::Esc);
+    t.key(KeyCode::Char('c'), ctrl);
+    t.key(KeyCode::Char('f'), ctrl);
+    t.key(KeyCode::Char('x'), ctrl); // cuts the field, not the match
+    t.type_str("from");
+    assert_eq!(
+        t.app.tabs().active().buffer.selected_text().as_deref(),
+        Some("from")
+    );
+    t.plain(KeyCode::Delete);
+    t.key(KeyCode::Char('x'), ctrl); // "from" goes to the clipboard
+    t.type_str(" t ");
+    t.key(KeyCode::Char('v'), ctrl);
+    assert_eq!(t.app.tabs().active().buffer.text(), original);
+    let find = t.app.tabs().active().find.as_ref().expect("bar open");
+    assert_eq!(
+        find.query.pattern, " t from",
+        "cut, then pasted into the field"
+    );
+    // A system clipboard answer for the bar goes to the bar too.
+    let id = t.app.tabs().active().id;
+    t.send(AppEvent::ClipboardText {
+        tab_id: id,
+        target: PasteTarget::FindBar,
+        text: Some("!".into()),
+    });
+    let find = t.app.tabs().active().find.as_ref().expect("bar open");
+    assert_eq!(find.query.pattern, " t from!");
+    assert_eq!(t.app.tabs().active().buffer.text(), original);
+    // ...and is dropped once the bar is closed.
+    t.plain(KeyCode::Esc);
+    t.send(AppEvent::ClipboardText {
+        tab_id: id,
+        target: PasteTarget::FindBar,
+        text: Some("!".into()),
+    });
     assert_eq!(t.app.tabs().active().buffer.text(), original);
 }
 

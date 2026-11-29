@@ -33,7 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Output: filter by current tab or the tab's connection (`f`), search (`/`), view the
     full SQL (`v`) and copy it (`y`).
   - Find and replace in the editor (`Ctrl+F`, `Ctrl+H`) with case, whole-word and regex
-    options and replace-all as one undo step.
+    options and replace-all as one undo step; while the bar is open, `Ctrl+C`, `Ctrl+X`
+    and `Ctrl+V` act on its field and `Delete` never edits the SQL.
   - `config.toml` settings (`language`, `clipboard`, `[editor]`) and `.editorconfig`
     support (`indent_style`, `indent_size`, `tab_width`, `insert_final_newline`,
     `trim_trailing_whitespace`) for files in the workspace.

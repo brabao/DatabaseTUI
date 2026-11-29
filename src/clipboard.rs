@@ -62,10 +62,19 @@ pub enum CopyResult {
     TooLargeForTerminal,
 }
 
+/// Where an asynchronous paste goes once the clipboard text arrives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasteTarget {
+    /// The tab's text.
+    Editor,
+    /// The active field of the tab's find bar (dropped if the bar closed).
+    FindBar,
+}
+
 /// Request to the clipboard thread.
 enum ClipRequest {
     Set(String),
-    Get { tab_id: u64 },
+    Get { tab_id: u64, target: PasteTarget },
 }
 
 /// What the clipboard thread needs from a system clipboard.
@@ -190,11 +199,12 @@ impl Clipboard {
         }
     }
 
-    /// Asks for the clipboard text for `tab_id`. Returns the internal
-    /// clipboard right away when there is no system clipboard; otherwise the
-    /// answer arrives as [`AppEvent::ClipboardText`] and this returns `None`.
-    pub fn request_paste(&mut self, tab_id: u64) -> Option<String> {
-        if self.use_system() && self.send(ClipRequest::Get { tab_id }) {
+    /// Asks for the clipboard text for `target` in `tab_id`. Returns the
+    /// internal clipboard right away when there is no system clipboard;
+    /// otherwise the answer arrives as [`AppEvent::ClipboardText`] and this
+    /// returns `None`.
+    pub fn request_paste(&mut self, tab_id: u64, target: PasteTarget) -> Option<String> {
+        if self.use_system() && self.send(ClipRequest::Get { tab_id, target }) {
             None
         } else {
             Some(self.internal.clone())
@@ -271,10 +281,14 @@ fn clipboard_thread(
                     }
                 }
             }
-            ClipRequest::Get { tab_id } => {
+            ClipRequest::Get { tab_id, target } => {
                 let text = clip.and_then(|c| c.get());
                 if events
-                    .send(AppEvent::ClipboardText { tab_id, text })
+                    .send(AppEvent::ClipboardText {
+                        tab_id,
+                        target,
+                        text,
+                    })
                     .is_err()
                 {
                     return;
@@ -329,7 +343,10 @@ mod tests {
         assert_eq!(c.copy("x".into()), CopyResult::Copied);
         assert_eq!(c.take_terminal_output().len(), 1);
         assert!(c.take_terminal_output().is_empty());
-        assert_eq!(c.request_paste(1), Some("x".to_string()));
+        assert_eq!(
+            c.request_paste(1, PasteTarget::Editor),
+            Some("x".to_string())
+        );
     }
 
     #[test]
@@ -365,7 +382,10 @@ mod tests {
         // Later copies and pastes no longer use the system clipboard.
         assert_eq!(c.copy("y".into()), CopyResult::Copied);
         assert_eq!(c.take_terminal_output(), vec![osc52_sequence("y").unwrap()]);
-        assert_eq!(c.request_paste(1), Some("y".to_string()));
+        assert_eq!(
+            c.request_paste(1, PasteTarget::Editor),
+            Some("y".to_string())
+        );
         assert!(rx.try_recv().is_err());
     }
 
@@ -373,10 +393,11 @@ mod tests {
     fn failed_backend_answers_paste_with_none() {
         let (tx, rx) = mpsc::channel();
         let mut c = Clipboard::with_backend(ClipboardMode::Auto, tx, true, Arc::new(|| None));
-        assert_eq!(c.request_paste(7), None);
+        assert_eq!(c.request_paste(7, PasteTarget::FindBar), None);
         match rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap() {
             AppEvent::ClipboardText {
                 tab_id: 7,
+                target: PasteTarget::FindBar,
                 text: None,
             } => {}
             other => panic!("{other:?}"),

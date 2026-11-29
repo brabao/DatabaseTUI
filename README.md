@@ -168,7 +168,9 @@ the query); `Ctrl+H` also shows the replacement. `Enter`/`↓` next match, `↑`
 `Tab` switches to the replacement (`Enter` there replaces the current match), `Alt+A`
 replaces all (one undo step), `Alt+C` / `Alt+W` / `Alt+R` toggle case, whole word and
 regex (with regex on, `$1` and `${name}` in the replacement expand to groups), `Esc`
-closes it. At most 10,000 matches are highlighted.
+closes it. While the bar is open, `Ctrl+C` / `Ctrl+X` / `Ctrl+V` copy, cut and paste the
+active field and `Delete` does nothing, so they never edit the SQL behind the bar. At most
+10,000 matches are highlighted.
 
 ### Command palette
 
