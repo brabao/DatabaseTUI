@@ -136,15 +136,20 @@ impl Chord {
         Chord { code, mods }
     }
 
-    /// Whether `k` triggers this chord: the key code matches (letters
-    /// ignoring case) and the `CONTROL` and `ALT` bits equal the chord's.
-    /// `SHIFT` is ignored: `?` arrives with it, and `Shift+Tab` is `BackTab`.
+    /// Whether `k` triggers this chord: the key code matches and the
+    /// `CONTROL` and `ALT` bits equal the chord's. Letters ignore case only
+    /// when the chord has `CONTROL` or `ALT` (`Ctrl+T` and `Ctrl+Shift+T`
+    /// both match); a plain-letter chord needs the exact character (`f` does
+    /// not match `F`). `SHIFT` itself is ignored: `?` arrives with it, and
+    /// `Shift+Tab` is `BackTab`.
     pub fn matches(&self, k: &KeyEvent) -> bool {
+        let mask = KeyModifiers::CONTROL | KeyModifiers::ALT;
         let code_ok = match (self.code, k.code) {
-            (KeyCode::Char(a), KeyCode::Char(b)) => a.eq_ignore_ascii_case(&b),
+            (KeyCode::Char(a), KeyCode::Char(b)) if self.mods.intersects(mask) => {
+                a.eq_ignore_ascii_case(&b)
+            }
             (a, b) => a == b,
         };
-        let mask = KeyModifiers::CONTROL | KeyModifiers::ALT;
         code_ok && (k.modifiers & mask) == (self.mods & mask)
     }
 
@@ -521,6 +526,24 @@ mod tests {
         for (code, mods, c, want) in cases {
             assert_eq!(action_for(&ev(code, mods), c), want, "{code:?} {mods:?}");
         }
+    }
+
+    #[test]
+    fn letter_case_matters_only_without_ctrl_or_alt() {
+        let f = Chord::new(KeyCode::Char('f'), KeyModifiers::NONE);
+        let shift_f = ev(KeyCode::Char('F'), KeyModifiers::SHIFT);
+        assert!(!f.matches(&shift_f));
+        assert!(f.matches(&ev(KeyCode::Char('f'), KeyModifiers::SHIFT)));
+        let big_y = Chord::new(KeyCode::Char('Y'), KeyModifiers::NONE);
+        assert!(big_y.matches(&ev(KeyCode::Char('Y'), KeyModifiers::SHIFT)));
+        assert!(!big_y.matches(&ev(KeyCode::Char('y'), KeyModifiers::NONE)));
+        let ct = Chord::new(KeyCode::Char('t'), KeyModifiers::CONTROL);
+        assert!(ct.matches(&ev(
+            KeyCode::Char('T'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        )));
+        let am = Chord::new(KeyCode::Char('m'), KeyModifiers::ALT);
+        assert!(am.matches(&ev(KeyCode::Char('M'), KeyModifiers::ALT)));
     }
 
     #[test]
