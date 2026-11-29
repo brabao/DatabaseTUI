@@ -91,7 +91,9 @@ impl TestApp {
         std::fs::write(paths.config_dir.join("connections.toml"), toml).unwrap();
         std::fs::write(paths.workspace_dir.join("a.sql"), "select 1;\n").unwrap();
         let (tx, rx) = mpsc::channel();
-        let app = App::new(paths, rt.handle().clone(), tx).unwrap();
+        let mut app = App::new(paths, rt.handle().clone(), tx).unwrap();
+        // Hermetic: never touch the real system clipboard; paste is synchronous.
+        app.set_clipboard_mode(databasetui::clipboard::ClipboardMode::Osc52);
         TestApp {
             app,
             rx,
@@ -965,9 +967,45 @@ fn editor_copy_emits_osc52() {
     assert!(out.contains(&databasetui::clipboard::osc52_sequence("abc").unwrap()));
     assert!(t.app.take_terminal_output().is_empty());
 
-    // Paste replaces the selection. With a system clipboard the text arrives
-    // asynchronously, so pump until the buffer is right.
+    // Clear the selection (cursor to the end), then paste: "abcabc".
+    t.plain(KeyCode::End);
     t.key(KeyCode::Char('v'), ctrl);
-    t.pump_for(Duration::from_millis(300));
-    assert_eq!(t.app.tabs().active().buffer.text(), "abc");
+    assert_eq!(t.app.tabs().active().buffer.text(), "abcabc");
+}
+
+#[test]
+fn clipboard_text_none_pastes_internal() {
+    let mut t = TestApp::new();
+    let ctrl = KeyModifiers::CONTROL;
+    t.type_str("ab");
+    t.key(KeyCode::Char('a'), ctrl);
+    t.key(KeyCode::Char('c'), ctrl);
+    t.plain(KeyCode::End);
+    let id = t.app.tabs().active().id;
+    t.send(AppEvent::ClipboardText {
+        tab_id: id,
+        text: None,
+    });
+    assert_eq!(t.app.tabs().active().buffer.text(), "abab");
+}
+
+#[test]
+fn clipboard_text_goes_to_requesting_tab_and_ignores_closed_tabs() {
+    let mut t = TestApp::new();
+    let first = t.app.tabs().active().id;
+    t.key(KeyCode::Char('t'), KeyModifiers::CONTROL); // new console, now active
+    let second = t.app.tabs().active().id;
+    assert_ne!(first, second);
+    t.send(AppEvent::ClipboardText {
+        tab_id: first,
+        text: Some("zz".into()),
+    });
+    assert_eq!(t.app.tabs().get(first).unwrap().buffer.text(), "zz");
+    assert_eq!(t.app.tabs().get(second).unwrap().buffer.text(), "");
+    // A tab that no longer exists: nothing happens.
+    t.send(AppEvent::ClipboardText {
+        tab_id: 9999,
+        text: Some("qq".into()),
+    });
+    assert_eq!(t.app.tabs().active().buffer.text(), "");
 }
