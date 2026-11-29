@@ -46,6 +46,8 @@ Then press `F6` to choose that connection for the current tab, type
 | `Ctrl+PgUp` | Previous tab |
 | `Ctrl+S` | Save |
 | `Ctrl+Q` | Quit |
+| `Ctrl+F` | Find in the editor |
+| `Ctrl+H` | Find and replace in the editor |
 | `F12 / ?` | Help |
 | `F1 / Alt+1` | Files: show, focus, hide |
 | `F2 / Alt+2` | Databases: show, focus, hide |
@@ -68,6 +70,12 @@ Panel-local keys (also listed in the help, `F12`):
   tab per statement that returned rows or failed).
 - **Output:** `f` cycles the filter (all, current tab, the tab's connection), `/` searches the history, `Enter` reopen the entry.
 
+The find bar opens at the bottom of the editor (a single-line selection becomes the
+query): `Enter`/`↓` next match, `↑` previous, `Tab` switches to the replacement
+(`Enter` there replaces the current match), `Alt+A` replaces all (one undo step),
+`Alt+C` / `Alt+W` / `Alt+R` toggle case, whole word and regex (with regex on, `$1` and
+`${name}` in the replacement expand to groups), `Esc` closes it.
+
 The Output records a large `SELECT` at its first page as `500+ rows` (like DataGrip)
 and updates that entry when the query ends: the final count once all pages have been
 loaded (scroll to the end, e.g. with `Ctrl+End`), the error if a later page fails, or
@@ -83,6 +91,7 @@ the first page.
   after its first page of 500 rows (recorded as `500+ rows`) so the statements after
   it are not held up; run it on its own to page through all of its rows. Writes with
   `RETURNING` always run to completion.
+- Many terminals send `Ctrl+Backspace` as `Ctrl+H`, so it opens find and replace.
 
 ### Language
 

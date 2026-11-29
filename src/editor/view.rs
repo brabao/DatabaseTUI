@@ -1,6 +1,8 @@
 //! Highlighted editor widget: line-number gutter, token colors, selection,
 //! cursor-line background and cursor-following scroll.
 
+use std::ops::Range;
+
 use ratatui::{
     buffer::Buffer as Frame,
     layout::Rect,
@@ -51,6 +53,9 @@ pub struct EditorView<'a> {
     pub theme: &'a Theme,
     /// Whether the editor has focus.
     pub focused: bool,
+    /// Find matches to highlight (sorted, non-overlapping byte ranges) and
+    /// the index of the current one.
+    pub search: Option<(&'a [Range<usize>], Option<usize>)>,
 }
 
 /// Display width of `c` in cells; control chars count as one cell.
@@ -152,17 +157,24 @@ impl EditorView<'_> {
         let left = state.left_col;
         let right = left + text_w;
         let mut tix = state.tokens.partition_point(|t| t.end <= line_start);
+        let (matches, current) = self.search.unwrap_or((&[], None));
+        let mut mix = matches.partition_point(|m| m.end <= line_start);
         let mut byte = line_start;
         let mut dcol = 0usize;
-        let style_at = |col: usize, fg: Color| {
+        // Precedence: current match, selection, other matches, line.
+        let style_at = |col: usize, fg: Color, hit: Option<usize>| {
             let selected = sel.is_some_and(|(s, e)| col >= s && col < e);
-            let mut st = Style::default().fg(fg);
-            if selected {
-                st = st.bg(self.theme.selection_bg);
-            } else if let Some(bg) = line_bg {
-                st = st.bg(bg);
+            let bg = match hit {
+                Some(i) if Some(i) == current => Some(self.theme.search_current_bg),
+                _ if selected => Some(self.theme.selection_bg),
+                Some(_) => Some(self.theme.search_bg),
+                None => line_bg,
+            };
+            let st = Style::default().fg(fg);
+            match bg {
+                Some(bg) => st.bg(bg),
+                None => st,
             }
-            st
         };
         for (col, ch) in line.chars().enumerate() {
             let len = ch.len_utf8();
@@ -175,6 +187,10 @@ impl EditorView<'_> {
                 .get(tix)
                 .filter(|t| t.start <= byte)
                 .map_or(self.theme.text, |t| self.color_for(t.kind));
+            while mix < matches.len() && matches[mix].end <= byte {
+                mix += 1;
+            }
+            let hit = matches.get(mix).filter(|m| m.start <= byte).map(|_| mix);
             byte += len;
             if w == 0 {
                 continue;
@@ -184,7 +200,7 @@ impl EditorView<'_> {
             }
             let end = dcol + w;
             if end > left {
-                let style = style_at(col, fg);
+                let style = style_at(col, fg, hit);
                 if dcol >= left && end <= right && !ch.is_control() {
                     let mut tmp = [0u8; 4];
                     let x = x0 + (dcol - left) as u16;
@@ -290,6 +306,16 @@ mod tests {
     const SRC: &str = "select id -- c\nfrom t where n = 'x';";
 
     fn render(buf: &Buffer, w: u16, h: u16, state: &mut EditorViewState) -> Terminal<TestBackend> {
+        render_with(buf, w, h, state, None)
+    }
+
+    fn render_with(
+        buf: &Buffer,
+        w: u16,
+        h: u16,
+        state: &mut EditorViewState,
+        search: Option<(&[Range<usize>], Option<usize>)>,
+    ) -> Terminal<TestBackend> {
         let theme = Theme::default();
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         term.draw(|f| {
@@ -298,6 +324,7 @@ mod tests {
                 dialect: Dialect::Generic,
                 theme: &theme,
                 focused: true,
+                search,
             };
             f.render_stateful_widget(view, f.area(), state);
         })
@@ -352,6 +379,47 @@ mod tests {
     }
 
     #[test]
+    fn search_highlights() {
+        let b = Buffer::from_text("ab ab ab\nxab");
+        let matches = [0..2, 3..5, 6..8, 10..12];
+        let mut st = EditorViewState::default();
+        let term = render_with(&b, 20, 3, &mut st, Some((&matches, Some(1))));
+        let theme = Theme::default();
+        let buf = term.backend().buffer();
+        // Gutter "1 ": text starts at x = 2. Line 0 is the cursor line.
+        assert_eq!(buf[(2, 0)].bg, theme.search_bg);
+        assert_eq!(buf[(3, 0)].bg, theme.search_bg);
+        assert_eq!(buf[(4, 0)].bg, theme.cursor_line_bg);
+        assert_eq!(buf[(5, 0)].bg, theme.search_current_bg);
+        assert_eq!(buf[(6, 0)].bg, theme.search_current_bg);
+        assert_eq!(buf[(8, 0)].bg, theme.search_bg);
+        // Highlighting keeps the token colors.
+        assert_eq!(buf[(5, 0)].fg, theme.identifier);
+        // Second line: "xab" with the match on "ab".
+        assert_ne!(buf[(2, 1)].bg, theme.search_bg);
+        assert_eq!(buf[(3, 1)].bg, theme.search_bg);
+        assert_eq!(buf[(4, 1)].bg, theme.search_bg);
+        assert_ne!(buf[(5, 1)].bg, theme.search_bg);
+    }
+
+    #[test]
+    fn current_match_wins_over_selection() {
+        let mut b = Buffer::from_text("ab ab");
+        b.set_cursor(Pos { line: 0, col: 0 });
+        b.extend_selection_to(Pos { line: 0, col: 4 });
+        let matches = [0..2, 3..5];
+        let mut st = EditorViewState::default();
+        let term = render_with(&b, 20, 2, &mut st, Some((&matches, Some(0))));
+        let theme = Theme::default();
+        let buf = term.backend().buffer();
+        assert_eq!(buf[(2, 0)].bg, theme.search_current_bg);
+        // A plain match under the selection shows the selection.
+        assert_eq!(buf[(4, 0)].bg, theme.selection_bg);
+        assert_eq!(buf[(5, 0)].bg, theme.selection_bg);
+        assert_eq!(buf[(6, 0)].bg, theme.search_bg);
+    }
+
+    #[test]
     fn view_scrolls_to_cursor() {
         let text = (0..100)
             .map(|i| format!("line {i}"))
@@ -380,6 +448,7 @@ mod tests {
             dialect: Dialect::Generic,
             theme: &Theme::default(),
             focused: true,
+            search: None,
         };
         let (x, y) = view
             .cursor_screen_pos(Rect::new(0, 0, 20, 3), &st)
@@ -413,6 +482,7 @@ mod tests {
             dialect: Dialect::Generic,
             theme: &theme,
             focused: true,
+            search: None,
         };
         let st = EditorViewState::default();
         let area = Rect::new(3, 2, 30, 5);
@@ -449,6 +519,7 @@ mod tests {
             dialect: Dialect::Generic,
             theme: &theme,
             focused: true,
+            search: None,
         };
         for left in 0..12 {
             for text_w in 1..8 {
@@ -509,6 +580,7 @@ mod tests {
             dialect: Dialect::Generic,
             theme: &theme,
             focused: true,
+            search: None,
         };
         view.render(buf.area, &mut buf, &mut st);
         assert_eq!(buf[(2, 0)].symbol(), "東");

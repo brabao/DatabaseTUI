@@ -310,6 +310,22 @@ impl Buffer {
         self.edit(a, b - a, &text, a + text.chars().count(), false);
     }
 
+    /// Replaces the whole text with `text` as a single undo step, keeping
+    /// the cursor where it was (clamped to the new text). Identical text is
+    /// a no-op.
+    pub fn replace_all(&mut self, text: &str) {
+        let text = normalize(text);
+        if self.rope == text.as_ref() {
+            return;
+        }
+        let keep = self.cursor;
+        self.edit(0, self.rope.len_chars(), &text, 0, false);
+        self.cursor = self.clamp(keep);
+        if let Some(last) = self.undo.last_mut() {
+            last.cursor_after = self.cursor;
+        }
+    }
+
     /// Char range to replace for a typing-style edit: the selection, or an
     /// empty range at the cursor.
     fn target_range(&self) -> (usize, usize) {
@@ -727,6 +743,38 @@ mod tests {
         let v2 = b.version();
         b.move_cursor(Motion::Right, false);
         assert_eq!(b.version(), v2);
+    }
+
+    #[test]
+    fn replace_all_is_one_undo_step_and_keeps_cursor() {
+        let mut b = Buffer::from_text("hello world");
+        b.mark_saved();
+        b.set_cursor(p(0, 6));
+        b.extend_selection_to(p(0, 8));
+        b.replace_all("HELLO WORLD!");
+        assert_eq!(b.text(), "HELLO WORLD!");
+        assert_eq!(b.cursor(), p(0, 8));
+        assert!(b.selection().is_none());
+        assert!(b.is_dirty());
+        b.set_cursor(p(0, 12));
+        b.replace_all("ab\r\ncd");
+        assert_eq!(b.text(), "ab\ncd");
+        assert_eq!(b.cursor(), p(0, 2), "clamped to the new text");
+        assert!(b.undo());
+        assert_eq!(b.text(), "HELLO WORLD!");
+        assert_eq!(b.cursor(), p(0, 12));
+        assert!(b.undo());
+        assert_eq!(b.text(), "hello world");
+        assert!(!b.is_dirty());
+        assert!(b.redo());
+        assert_eq!(b.text(), "HELLO WORLD!");
+        assert_eq!(b.cursor(), p(0, 8));
+        // The same text records nothing.
+        let v = b.version();
+        b.replace_all("HELLO WORLD!");
+        assert_eq!(b.version(), v);
+        assert!(b.undo());
+        assert_eq!(b.text(), "hello world");
     }
 
     #[test]

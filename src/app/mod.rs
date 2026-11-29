@@ -33,7 +33,7 @@ use tokio::task::JoinHandle;
 use crate::clipboard::{Clipboard, ClipboardMode, CopyResult};
 use crate::config::connections::ConnectionStore;
 use crate::db::worker::{SessionEvent, SessionHandle, SessionId};
-use crate::editor::{self, KeyOutcome};
+use crate::editor::{self, FindOutcome, FindState, KeyOutcome};
 use crate::export::job::ExportHandle;
 use crate::export::Format;
 use crate::i18n::{tr, trf, Msg};
@@ -289,7 +289,11 @@ impl App {
                 if let Some(m) = self.modal.as_mut() {
                     m.paste(&text);
                 } else if self.focus == Focus::Editor {
-                    editor::paste(&mut self.tabs.active_mut().buffer, &text);
+                    let tab = self.tabs.active_mut();
+                    match tab.find.as_mut() {
+                        Some(f) => f.paste(&text, &mut tab.buffer),
+                        None => editor::paste(&mut tab.buffer, &text),
+                    }
                 }
                 Control::Continue
             }
@@ -314,6 +318,10 @@ impl App {
             && self.vis.bottom == Some(BottomTab::Output)
             && self.output.search_key(k)
         {
+            return Control::Continue;
+        }
+        // So does the editor's find bar, leaving the keys it does not use.
+        if self.focus == Focus::Editor && self.find_key(k) {
             return Control::Continue;
         }
         let cx = keys::KeyContext {
@@ -372,6 +380,8 @@ impl App {
             Action::CopyAs => self.open_copy_as(),
             Action::ExportResult => self.open_export(),
             Action::CommandPalette => self.modal = Some(Modal::Palette(PaletteState::new())),
+            Action::Find => self.open_find(false),
+            Action::Replace => self.open_find(true),
         }
         Control::Continue
     }
@@ -390,15 +400,71 @@ impl App {
         self.focus = next_focus(self.focus, &self.vis, dir);
     }
 
+    /// `Ctrl+F` / `Ctrl+H`: focuses the editor and opens its find bar, or
+    /// reopens it in the requested mode keeping the options and the
+    /// replacement. A single-line selection becomes the query, unless it is
+    /// the open bar's current match.
+    fn open_find(&mut self, replace: bool) {
+        self.focus = Focus::Editor;
+        let tab = self.tabs.active_mut();
+        let selection = tab
+            .buffer
+            .selected_text()
+            .filter(|s| !s.is_empty() && !s.contains('\n'));
+        let mut old = tab.find.take();
+        if let Some(o) = old.as_mut() {
+            o.refresh(&tab.buffer);
+        }
+        let initial = match (&selection, &old) {
+            // The selection is the bar's own current match: keep the query.
+            (_, Some(o)) if o.current.is_some() => o.query.pattern.clone(),
+            (Some(s), Some(o)) if o.query.regex => regex::escape(s),
+            (Some(s), _) => s.clone(),
+            (None, Some(o)) => o.query.pattern.clone(),
+            (None, None) => String::new(),
+        };
+        let mut st = FindState::new(replace, &initial);
+        if let Some(o) = old {
+            st.query.case_sensitive = o.query.case_sensitive;
+            st.query.whole_word = o.query.whole_word;
+            st.query.regex = o.query.regex;
+            st.replace = o.replace;
+        }
+        st.refresh(&tab.buffer);
+        tab.find = Some(st);
+    }
+
+    /// Gives `k` to the active tab's find bar, if open; `true` when the bar
+    /// used it.
+    fn find_key(&mut self, k: KeyEvent) -> bool {
+        let tab = self.tabs.active_mut();
+        let Some(find) = tab.find.as_mut() else {
+            return false;
+        };
+        match find.handle_key(k, &mut tab.buffer) {
+            FindOutcome::NotHandled => return false,
+            FindOutcome::Handled => {}
+            FindOutcome::Close => tab.find = None,
+            FindOutcome::ReplacedAll(n) => {
+                self.set_status(trf(Msg::ReplacedCount, &[("n", &n)]), MessageLevel::Info);
+            }
+        }
+        true
+    }
+
     fn editor_key(&mut self, k: KeyEvent) {
+        let tab = self.tabs.active_mut();
+        let bar = tab
+            .find
+            .as_ref()
+            .map_or(0, crate::ui::find_bar::FindBar::height);
         let page = usize::from(
             compute(self.area, &self.vis)
                 .editor
                 .height
-                .saturating_sub(2),
+                .saturating_sub(2 + bar),
         )
         .max(1);
-        let tab = self.tabs.active_mut();
         let tab_id = tab.id;
         match editor::handle_key(&mut tab.buffer, k, page) {
             KeyOutcome::NotHandled if k.code == KeyCode::Esc => tab.buffer.clear_selection(),

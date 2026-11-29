@@ -1339,3 +1339,90 @@ fn incomplete_write_result_never_offers_export_all() {
     assert!(!st.can_export_all);
     assert!(!st.fields().contains(&ExportField::Scope));
 }
+
+#[test]
+fn find_and_replace() {
+    let mut t = TestApp::new();
+    let ctrl = KeyModifiers::CONTROL;
+    let alt = KeyModifiers::ALT;
+    let original = "select a from t; select b from t;";
+    t.type_str(original);
+    t.key(KeyCode::Char('f'), ctrl);
+    assert!(t.app.tabs().active().find.is_some());
+    t.type_str("from t");
+    t.plain(KeyCode::Enter);
+    let buf = &t.app.tabs().active().buffer;
+    assert_eq!(buf.selected_text().as_deref(), Some("from t"));
+    assert_eq!(buf.text(), original, "typing went to the bar");
+    assert!(t
+        .screen()
+        .contains(&format!("{}: from t", tr(Msg::FindLabel))));
+    // Keys the bar does not use still reach the table: F5 asks for a connection.
+    t.plain(KeyCode::F(5));
+    assert!(matches!(
+        t.app.modal(),
+        Some(Modal::ConnectionPicker { .. })
+    ));
+    t.plain(KeyCode::Esc);
+    assert!(t.app.modal().is_none());
+    assert!(t.app.tabs().active().find.is_some());
+    // Esc closes the bar and keeps the match selected.
+    t.plain(KeyCode::Esc);
+    assert!(t.app.tabs().active().find.is_none());
+    assert_eq!(
+        t.app.tabs().active().buffer.selected_text().as_deref(),
+        Some("from t")
+    );
+
+    t.key(KeyCode::Char('h'), ctrl);
+    let find = t.app.tabs().active().find.as_ref().expect("bar open");
+    assert!(find.replace_mode);
+    assert_eq!(
+        find.query.pattern, "from t",
+        "pre-filled with the selection"
+    );
+    t.plain(KeyCode::Tab);
+    t.type_str("from u");
+    assert!(t
+        .screen()
+        .contains(&format!("{}: from u", tr(Msg::ReplaceLabel))));
+    t.key(KeyCode::Char('a'), alt);
+    assert_eq!(
+        t.app.tabs().active().buffer.text(),
+        "select a from u; select b from u;"
+    );
+    assert!(status_is(&t.app, &trf(Msg::ReplacedCount, &[("n", &2)])));
+    t.plain(KeyCode::Esc);
+    t.key(KeyCode::Char('z'), ctrl);
+    assert_eq!(t.app.tabs().active().buffer.text(), original);
+}
+
+#[test]
+fn find_bar_opens_from_any_panel_and_closes_with_the_editor_unfocused() {
+    let mut t = TestApp::new();
+    t.type_str("select 1;");
+    t.plain(KeyCode::F(1));
+    assert_eq!(t.app.focus(), Focus::Files);
+    t.key(KeyCode::Char('f'), KeyModifiers::CONTROL);
+    assert_eq!(t.app.focus(), Focus::Editor);
+    assert!(t.app.tabs().active().find.is_some());
+    t.type_str("1");
+    assert_eq!(t.app.tabs().active().buffer.text(), "select 1;");
+    // With the focus elsewhere, keys go to that panel, not to the bar.
+    t.plain(KeyCode::F(1));
+    assert_eq!(t.app.focus(), Focus::Files);
+    t.plain(KeyCode::Esc);
+    assert_eq!(t.app.focus(), Focus::Editor);
+    assert!(t.app.tabs().active().find.is_some());
+    // An invalid regex shows its error in the bar instead of a count.
+    t.key(KeyCode::Char('r'), KeyModifiers::ALT);
+    t.type_str("(");
+    let find = t.app.tabs().active().find.as_ref().unwrap();
+    let err = find.error.clone().expect("invalid regex");
+    assert!(t
+        .screen()
+        .contains(&trf(Msg::FindInvalidRegex, &[("msg", &err)])));
+    // Ctrl+F with the bar open keeps the options.
+    t.key(KeyCode::Char('f'), KeyModifiers::CONTROL);
+    assert!(t.app.tabs().active().find.as_ref().unwrap().query.regex);
+}

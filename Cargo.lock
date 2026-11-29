@@ -387,6 +387,7 @@ dependencies = [
  "jiff",
  "libsqlite3-sys",
  "ratatui",
+ "regex",
  "ropey",
  "serde",
  "serde_json",

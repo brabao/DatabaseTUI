@@ -81,6 +81,10 @@ pub enum Action {
     ExportResult,
     /// Open the command palette.
     CommandPalette,
+    /// Open the editor's find bar.
+    Find,
+    /// Open the editor's find and replace bar.
+    Replace,
 }
 
 impl Action {
@@ -120,6 +124,8 @@ impl Action {
         Action::CopyAs,
         Action::ExportResult,
         Action::CommandPalette,
+        Action::Find,
+        Action::Replace,
     ];
 
     /// The translated description of the action.
@@ -157,6 +163,8 @@ impl Action {
             Action::CopyAs => Msg::KeyCopyAs,
             Action::ExportResult => Msg::KeyExport,
             Action::CommandPalette => Msg::KeyCommandPalette,
+            Action::Find => Msg::KeyFind,
+            Action::Replace => Msg::KeyReplace,
         }
     }
 }
@@ -301,6 +309,9 @@ pub const BINDINGS: &[Binding] = &[
         &[ctrl(KeyCode::Char('P'))],
         Scope::Global,
     ),
+    bind(Action::Find, &[ctrl(KeyCode::Char('F'))], Scope::Global),
+    // Many terminals send Ctrl+Backspace as Ctrl+H too (byte 0x08).
+    bind(Action::Replace, &[ctrl(KeyCode::Char('H'))], Scope::Global),
     bind(Action::Help, &[key(KeyCode::F(12))], Scope::Global),
     bind(
         Action::Help,
@@ -550,7 +561,9 @@ mod tests {
             | Action::CopySelection
             | Action::CopyAs
             | Action::ExportResult
-            | Action::CommandPalette => assert!(Action::ALL.contains(&a), "{a:?}"),
+            | Action::CommandPalette
+            | Action::Find
+            | Action::Replace => assert!(Action::ALL.contains(&a), "{a:?}"),
         }
     }
 
@@ -615,7 +628,13 @@ mod tests {
             (KeyCode::Char('f'), n, out, Some(OutputFilter)),
             (KeyCode::Char('/'), n, out, Some(OutputSearch)),
             (KeyCode::Char('/'), n, res, None),
-            (KeyCode::Char('f'), ctrl, out, None),
+            (KeyCode::Char('f'), ctrl, out, Some(Find)),
+            (KeyCode::Char('f'), ctrl, ed, Some(Find)),
+            (KeyCode::Char('F'), ctrl | shift, files, Some(Find)),
+            (KeyCode::Char('h'), ctrl, ed, Some(Replace)),
+            (KeyCode::Char('h'), ctrl, res, Some(Replace)),
+            (KeyCode::Char('h'), n, ed, None),
+            (KeyCode::Char('f'), alt, ed, None),
             (KeyCode::Char('f'), n, files, None),
             (KeyCode::Char('f'), n, res, None),
             (KeyCode::Enter, n, out, Some(OutputReopen)),

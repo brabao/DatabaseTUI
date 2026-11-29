@@ -10,7 +10,7 @@ section numbers below refer to it.
 |---|---|
 | `app` | The `App` state machine: tabs, layout and focus, global keys (`app::keys`, the source of the help and status bar), running statements, the history writer task, drawing |
 | `ui` | Panel widgets and their local key handling (Files, Databases tree, Result grid, Output, tabs bar, status bar), modals, theme |
-| `editor` | Rope buffer, cursor, selection, undo/redo, the standard keymap (`editor::keymap`) and the highlighted view |
+| `editor` | Rope buffer, cursor, selection, undo/redo, the standard keymap (`editor::keymap`), the highlighted view and find/replace (`editor::search`, regex-based; `editor::find`, the find bar state) |
 | `sql` | Tolerant lexer (highlighting), statement splitting, "statement under the cursor", classification |
 | `db` | `Driver`/`Session` traits, neutral types, the per-tab session worker (`db::worker`), one file per driver |
 | `metadata` | Client-side metadata cache per connection (schemas, tables, columns, keys) |
