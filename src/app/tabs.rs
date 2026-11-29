@@ -392,6 +392,36 @@ impl Tabs {
         id
     }
 
+    /// Opens and activates a tab restored from a saved session. It keeps
+    /// `key` unless another open tab already uses it (a new key is made
+    /// then); a console titled `console-N` moves the console numbering past
+    /// `N`. `text` is the console's text or the file's contents.
+    pub fn restore(
+        &mut self,
+        key: String,
+        title: String,
+        path: Option<PathBuf>,
+        text: &str,
+        crlf: bool,
+    ) -> u64 {
+        if path.is_none() {
+            if let Some(n) = console_number(&title) {
+                self.next_console = self.next_console.max(n);
+            }
+        }
+        let unique = !key.is_empty() && !self.tabs.iter().any(|t| t.key == key);
+        let id = self.push(title, path, text, crlf);
+        if unique {
+            self.active_mut().key = key;
+        }
+        id
+    }
+
+    /// Activates the tab at index `i` (clamped to the last tab).
+    pub fn set_active(&mut self, i: usize) {
+        self.active = i.min(self.tabs.len().saturating_sub(1));
+    }
+
     /// Opens `path` in a new tab, or activates the tab already showing it.
     pub fn open_file(&mut self, path: PathBuf, file: LoadedFile) -> u64 {
         if let Some(i) = self
@@ -529,6 +559,11 @@ impl Tabs {
     pub fn is_empty(&self) -> bool {
         self.tabs.is_empty()
     }
+}
+
+/// `N` of a `console-N` title.
+fn console_number(title: &str) -> Option<u64> {
+    title.strip_prefix("console-")?.parse().ok()
 }
 
 /// Tab title for a file: its name.
@@ -748,6 +783,37 @@ mod tests {
         };
         let e = r.record(0, o).unwrap();
         assert_eq!(e.tab_key.as_deref(), Some("t9"));
+    }
+
+    #[test]
+    fn restore_keeps_keys_and_continues_numbering() {
+        let mut t = Tabs::new();
+        t.restore("k1".into(), "console-4".into(), None, "x", false);
+        t.restore(
+            "k2".into(),
+            "a.sql".into(),
+            Some("/w/a.sql".into()),
+            "y",
+            false,
+        );
+        // A file named like a console does not count; a duplicate key is replaced.
+        t.restore(
+            "k1".into(),
+            "console-9".into(),
+            Some("/w/c".into()),
+            "",
+            false,
+        );
+        let keys: Vec<&str> = t.iter().map(|tab| tab.key.as_str()).collect();
+        assert_eq!(&keys[..2], ["k1", "k2"]);
+        assert_ne!(keys[2], "k1");
+        assert_eq!(t.active_index(), 2);
+        t.set_active(9);
+        assert_eq!(t.active_index(), 2);
+        t.set_active(0);
+        assert_eq!(t.active().buffer.text(), "x");
+        t.open_console();
+        assert_eq!(t.active().title, "console-5");
     }
 
     #[test]

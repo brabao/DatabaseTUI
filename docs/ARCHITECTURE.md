@@ -8,7 +8,7 @@ section numbers below refer to it.
 
 | Module | Responsibility |
 |---|---|
-| `app` | The `App` state machine: tabs, layout and focus, global keys (`app::keys`, the source of the help and status bar), running statements, the history writer task, drawing |
+| `app` | The `App` state machine: tabs, layout and focus, global keys (`app::keys`, the source of the help and status bar), running statements, the history writer task, session restore and the persistence task (`app::persist`), drawing |
 | `ui` | Panel widgets and their local key handling (Files, Databases tree, Result grid, Output, tabs bar, status bar), modals, theme |
 | `editor` | Rope buffer, cursor, selection, undo/redo, the standard keymap (`editor::keymap`), the highlighted view and find/replace (`editor::search`, regex-based; `editor::find`, the find bar state) |
 | `sql` | Tolerant lexer (highlighting), statement splitting, "statement under the cursor", classification |
@@ -17,6 +17,7 @@ section numbers below refer to it.
 | `result` | Paged result set, the result tabs of a run and grid cursor state |
 | `export` | Result serializers (CSV, TSV, JSON, JSON Lines, Markdown, SQL INSERT, HTML, aligned text) and background file exports (`export::job`) |
 | `output` | Execution history: the `history.sqlite` store and the Output panel state |
+| `session` | Shape of `session.toml` (open tabs, connections, cursors, panels), loading and serializing it |
 | `workspace` | Sandboxed SQL folder: listing and file I/O |
 | `config` | Saved connections (and, later, preferences) |
 | `paths` | Config, data and workspace directories (`DATABASETUI_HOME` override), user-typed paths |

@@ -78,7 +78,7 @@ impl App {
 
     /// Gives tab `id` the connection remembered for `path`, when that
     /// connection still exists (otherwise the binding is kept untouched).
-    fn apply_file_connection(&mut self, id: u64, path: &Path) {
+    pub(super) fn apply_file_connection(&mut self, id: u64, path: &Path) {
         let Some(key) = workspace_key(self.workspace.root(), path) else {
             return;
         };
@@ -124,7 +124,7 @@ impl App {
     }
 
     /// Resolves `.editorconfig` for `path` and applies it to tab `id`.
-    fn apply_editorconfig(&mut self, id: u64, path: &Path) {
+    pub(super) fn apply_editorconfig(&mut self, id: u64, path: &Path) {
         let s = editorconfig::resolve(path, self.workspace.root(), self.tabs.defaults());
         if let Some(t) = self.tabs.get_mut(id) {
             t.set_settings(s);

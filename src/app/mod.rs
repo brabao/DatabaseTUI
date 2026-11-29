@@ -8,7 +8,8 @@
 //! The handlers are split by concern: `exec` (running statements and worker
 //! events), `files` (workspace files and saving), `dbpanel` (connections,
 //! the Databases tree and its metadata workers), `history` (the history
-//! writer task), `results` (copying and exporting results) and `draw` (rendering).
+//! writer task), `persist` (restoring the session and the task that saves
+//! it), `results` (copying and exporting results) and `draw` (rendering).
 
 mod dbpanel;
 mod draw;
@@ -18,11 +19,13 @@ mod files;
 mod history;
 pub mod keys;
 pub mod layout;
+mod persist;
 mod results;
 pub mod tabs;
 
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Sender};
+use std::time::Instant;
 
 use anyhow::Context;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind};
@@ -109,6 +112,19 @@ pub struct App {
     /// Last key given to a history entry that will be updated later.
     next_entry_key: u64,
     history_task: Option<JoinHandle<()>>,
+    /// Commands for the persistence task (`None` after shutdown).
+    persist: Option<UnboundedSender<persist::PersistCommand>>,
+    persist_task: Option<JoinHandle<()>>,
+    /// Session text last sent to the persistence task.
+    last_session: String,
+    /// When the session is next saved (if it changed).
+    next_autosave: Instant,
+    /// `false` when an unusable session file could not be backed up: it is
+    /// then never overwritten in this run.
+    session_writable: bool,
+    /// Whether saving the session failed in this run (quitting then also
+    /// asks about dirty consoles).
+    persist_failed: bool,
     /// Run the active tab once the connection picker closes with a choice.
     run_after_pick: bool,
     /// Last known terminal area (for key handling that depends on sizes).
@@ -117,10 +133,12 @@ pub struct App {
 
 impl App {
     /// Creates the app: loads connections and the workspace, starts the
-    /// history writer on `rt` and opens an empty console without connection.
+    /// history writer and the persistence task on `rt` and restores the
+    /// last session (or opens an empty console without connection).
     ///
-    /// Problems with the history or `connections.toml` are reported in the
-    /// status bar instead of failing; only an unusable workspace is an error.
+    /// Problems with the history, the session or `connections.toml` are
+    /// reported in the status bar instead of failing; only an unusable
+    /// workspace is an error.
     pub fn new(
         paths: AppPaths,
         settings: Settings,
@@ -162,9 +180,12 @@ impl App {
         let (history, history_task) =
             history::spawn(&rt, paths.data_dir.join("history.sqlite"), events.clone());
 
-        let mut tabs = Tabs::with_defaults(settings.editor.clone());
-        tabs.open_console();
-        Ok(App {
+        let (persist, persist_task) = persist::spawn(&rt, paths.data_dir.clone(), events.clone());
+        let session_path = paths.data_dir.join(persist::SESSION_FILE);
+        let loaded = crate::session::load(&session_path);
+
+        let tabs = Tabs::with_defaults(settings.editor.clone());
+        let mut app = App {
             rt,
             session_tx,
             next_session: 0,
@@ -197,13 +218,28 @@ impl App {
             history: Some(history),
             next_entry_key: 0,
             history_task: Some(history_task),
+            persist: Some(persist),
+            persist_task: Some(persist_task),
+            last_session: String::new(),
+            next_autosave: Instant::now() + persist::AUTOSAVE_EVERY,
+            session_writable: true,
+            persist_failed: false,
             run_after_pick: false,
             area: Rect::new(0, 0, layout::MIN_WIDTH, layout::MIN_HEIGHT),
-        })
+        };
+        app.restore_session(loaded, &session_path);
+        Ok(app)
     }
 
-    /// Handles one event and says whether to keep running.
+    /// Handles one event and says whether to keep running. Saves the
+    /// session when its countdown is over (see [`App::autosave_now`]).
     pub fn handle(&mut self, ev: AppEvent) -> Control {
+        let control = self.on_event(ev);
+        self.autosave_if_due();
+        control
+    }
+
+    fn on_event(&mut self, ev: AppEvent) -> Control {
         match ev {
             AppEvent::Input(e) => return self.on_input(e),
             AppEvent::Session(id, ev) => self.on_session(id, ev),
@@ -221,18 +257,27 @@ impl App {
                 }
             }
             AppEvent::Export(e) => self.on_export(e),
+            AppEvent::PersistError(msg) => {
+                self.persist_failed = true;
+                self.set_status(
+                    trf(Msg::SessionSaveFailed, &[("msg", &msg)]),
+                    MessageLevel::Error,
+                );
+            }
             AppEvent::InputClosed(_) => return Control::Quit,
             AppEvent::Tick => {}
         }
         Control::Continue
     }
 
-    /// Stops every worker (recording the statements they interrupt), cancels
-    /// every export (their temporary files are removed) and stops the
-    /// history writer. Returns the writer task: it ends once every queued
-    /// entry is stored, so the caller should await it (with a bounded wait)
-    /// before dropping the runtime.
-    pub fn shutdown(mut self) -> Option<JoinHandle<()>> {
+    /// Sends the final session to the persistence task, stops every worker
+    /// (recording the statements they interrupt), cancels every export
+    /// (their temporary files are removed) and stops the history writer and
+    /// the persistence task. Returns those two tasks: they end once
+    /// everything queued is written, so the caller should await them (with
+    /// a bounded wait) before dropping the runtime.
+    pub fn shutdown(mut self) -> Vec<JoinHandle<()>> {
+        self.autosave_now();
         self.close_sessions(|_| true);
         for (_, h) in self.exports.values() {
             h.cancel();
@@ -241,7 +286,12 @@ impl App {
             h.send(crate::db::worker::SessionCommand::Close);
         }
         self.history = None;
-        self.history_task.take()
+        self.persist = None;
+        self.history_task
+            .take()
+            .into_iter()
+            .chain(self.persist_task.take())
+            .collect()
     }
 
     /// OSC 52 sequences queued by copies since the last call. The main loop
@@ -602,11 +652,13 @@ impl App {
         }
     }
 
+    /// Asks before quitting with unsaved files. Consoles live in the saved
+    /// session, so they are listed only when saving it failed in this run.
     fn request_quit(&mut self) -> Control {
         let dirty: Vec<&str> = self
             .tabs
             .iter()
-            .filter(|t| t.buffer.is_dirty())
+            .filter(|t| t.buffer.is_dirty() && (t.path.is_some() || self.persist_failed))
             .map(|t| t.title.as_str())
             .collect();
         if dirty.is_empty() {
