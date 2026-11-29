@@ -8,9 +8,11 @@ section numbers below refer to it.
 
 | Module | Responsibility |
 |---|---|
-| `app` | The `App` state machine: tabs, layout and focus, global keys (`app::keys`, the source of the help and status bar), running statements, the history writer task, session restore and the persistence task (`app::persist`), drawing |
-| `ui` | Panel widgets and their local key handling (Files, Databases tree, Result grid, Output, tabs bar, status bar), modals, theme |
-| `editor` | Rope buffer, cursor, selection, undo/redo, the standard keymap (`editor::keymap`), the highlighted view and find/replace (`editor::search`, regex-based; `editor::find`, the find bar state) |
+| `app` | The `App` state machine: tabs, layout and focus, the action table (`app::keys`, the source of dispatch, help, palette and status bar), running statements, result tabs (`app::results`), the history writer task, session restore and the persistence task (`app::persist`), drawing |
+| `ui` | Panel widgets and their local key handling (Files, Databases tree, Result grid, Output, tabs bar, status bar, find bar), modals (including the command palette, the copy/export dialogs and the text viewer), theme |
+| `editor` | Rope buffer, cursor, selection, undo/redo, the standard keymap (`editor::keymap`), the highlighted view, find/replace (`editor::search`, regex-based; `editor::find`, the find bar state) and `.editorconfig` rules (`editor::editorconfig`) |
+| `fuzzy` | Fuzzy matching and accent/case folding (`fuzzy::fold`), used by the command palette and the Output search |
+| `clipboard` | Internal clipboard, OSC 52 sequences (1,000,000 base64 byte cap) and the `arboard` system clipboard on its own thread |
 | `sql` | Tolerant lexer (highlighting), statement splitting, "statement under the cursor", classification |
 | `db` | `Driver`/`Session` traits, neutral types, the per-tab session worker (`db::worker`), one file per driver |
 | `metadata` | Client-side metadata cache per connection (schemas, tables, columns, keys) |
@@ -19,9 +21,44 @@ section numbers below refer to it.
 | `output` | Execution history: the `history.sqlite` store and the Output panel state |
 | `session` | Shape of `session.toml` (open tabs, connections, cursors, panels), loading and serializing it |
 | `workspace` | Sandboxed SQL folder: listing and file I/O |
-| `config` | Saved connections (and, later, preferences) |
+| `config` | Saved connections, `config.toml` settings (`config::settings`) and the file-to-connection index (`config::file_connections`) |
 | `paths` | Config, data and workspace directories (`DATABASETUI_HOME` override), user-typed paths |
 | `i18n` | Locales (`en`, `pt-BR`) and message lookup |
+
+## Actions and key bindings
+
+`app::keys` holds one `Action` enum (everything a shortcut can do) and one `BINDINGS`
+table: `Binding { action, chords, scope }` with scopes `Global`, `OutsideEditor` and
+`Panel(Result | Output)`. A key matches when the key code matches (letters ignoring case
+only with `Ctrl`/`Alt`) and the `CONTROL` and `ALT` bits are equal; `SHIFT` is ignored.
+`action_for` resolves a key for the current focus, `App::dispatch` handles the action,
+and the help dialog, the status-bar hint and the command palette read the same table
+(`Action::title`, `keys_label`). The Files and Databases panels still handle their keys
+inside their widgets and list them in `PANEL_KEYS`, for the help only; moving them is
+planned for M3. To add a shortcut: add an `Action` variant (and to `Action::ALL` and
+`Action::title`), add a `Binding`, handle it in `dispatch`, and update the README tables
+(`tests/readme_shortcuts*.rs` fail when they drift from the table).
+
+## Persistence flow
+
+- `session.toml`: the app builds a `SessionFile` snapshot of its state and `app::persist`
+  writes it from a background task every 5 seconds when it changed, and once more on
+  quit before the terminal is restored. On startup it is loaded and the tabs, their
+  connections, cursors and panels are rebuilt; missing files drop their tab with a
+  warning, and a corrupt file is renamed to `session.toml.bak`.
+- Drafts: the same task writes `drafts/<tab key>.sql` for each dirty tab whose text
+  changed since its last draft. Saving or closing a tab deletes its draft, a confirmed
+  quit deletes all of them, and a crash leaves them for the next startup, which applies a
+  draft to the restored tab with the same key (one undo step, the tab dirty) or opens an
+  orphan as a console.
+- Every editor tab has a stable `EditorTab.key`, stored in the session, the drafts and
+  the history, so the Output can filter by tab across restarts.
+- `file-connections.toml` (`config::file_connections`) maps a workspace-relative path to
+  its connection; Files rename/delete keep it current. Small user-triggered writes
+  (connections, this index, saving a file) stay synchronous; periodic writes and exports
+  never run on the UI thread.
+- State files are mode 0600 and the drafts directory 0700; an unreadable or corrupt state
+  file never stops the app and is never overwritten without keeping a copy.
 
 Further modules (vim keymap, `format`, `plan`, `completion`, `ssh`) arrive in
 later milestones.
