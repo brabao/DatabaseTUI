@@ -15,13 +15,14 @@ section numbers below refer to it.
 | `db` | `Driver`/`Session` traits, neutral types, the per-tab session worker (`db::worker`), one file per driver |
 | `metadata` | Client-side metadata cache per connection (schemas, tables, columns, keys) |
 | `result` | Paged result set, the result tabs of a run and grid cursor state |
+| `export` | Result serializers (CSV, TSV, JSON, JSON Lines, Markdown, SQL INSERT, HTML, aligned text) and background file exports (`export::job`) |
 | `output` | Execution history: the `history.sqlite` store and the Output panel state |
 | `workspace` | Sandboxed SQL folder: listing and file I/O |
 | `config` | Saved connections (and, later, preferences) |
 | `paths` | Config, data and workspace directories (`DATABASETUI_HOME` override), user-typed paths |
 | `i18n` | Locales (`en`, `pt-BR`) and message lookup |
 
-Further modules (vim keymap, `format`, `plan`, `completion`, `ssh`, `export`) arrive in
+Further modules (vim keymap, `format`, `plan`, `completion`, `ssh`) arrive in
 later milestones.
 
 ## Concurrency model (spec §7.3)
@@ -42,6 +43,11 @@ later milestones.
   for metadata.
 - Execution history is written by its own tokio task (`app::history`), fed over a
   channel, so a slow disk never stalls the UI.
+- File exports run off the UI thread (`export::job`): loaded rows are written by a
+  `spawn_blocking` task; "export all" runs the statement again on an extra physical
+  connection and streams its rows to a blocking writer. Both write a `.{name}.part`
+  file next to the destination and rename it at the end; errors and cancellation
+  remove it.
 - Cancellation uses each database's native mechanism (for SQLite,
   `sqlite3_interrupt`, repeated until the statement returns), not just dropping the
   future.

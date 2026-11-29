@@ -1,14 +1,20 @@
-//! Result grid actions of the [`App`]: copying the selected cell or range.
+//! Result grid actions of the [`App`]: copying the selected cell or range,
+//! and exporting the result to a file.
+
+use std::path::Path;
 
 use super::App;
 use crate::clipboard::CopyResult;
 use crate::clipboard::OSC52_MAX;
 use crate::db::types::{Column, Value};
+use crate::export::job::{
+    spawn_file_export, spawn_query_export, ExportEvent, ExportRequest, ExportScope,
+};
 use crate::export::{guess_table, CappedWriter, ExportOptions, Exporter, Format};
 use crate::i18n::{tr, trf, Msg};
-use crate::result::clamp_range;
+use crate::result::{clamp_range, ResultTab};
 use crate::sql::Dialect;
-use crate::ui::modal::{CopyAsState, Modal};
+use crate::ui::modal::{CopyAsState, ExportFormState, Modal, ModalAction};
 use crate::ui::statusbar::MessageLevel;
 
 /// Table name used in `INSERT` statements when the SQL gives none.
@@ -60,13 +66,7 @@ impl App {
     /// Result: copies the selected cell (its full value) or range (in the
     /// current copy format) of the result tab shown.
     pub(super) fn copy_selection(&mut self) {
-        let dialect = self
-            .tabs
-            .active()
-            .connection_id
-            .as_deref()
-            .and_then(|id| self.store.get(id))
-            .map_or(Dialect::Generic, |c| Dialect::for_kind(c.kind));
+        let dialect = self.active_dialect();
         // Over the OSC 52 budget the copy cannot reach the terminal anyway:
         // stop formatting as soon as it is exceeded. With the system
         // clipboard in use there is no such limit and the whole text is
@@ -133,6 +133,155 @@ impl App {
             format: self.copy_format,
             headers: self.copy_headers,
         }));
+    }
+
+    /// Dialect of the active tab's connection.
+    fn active_dialect(&self) -> Dialect {
+        self.tabs
+            .active()
+            .connection_id
+            .as_deref()
+            .and_then(|id| self.store.get(id))
+            .map_or(Dialect::Generic, |c| Dialect::for_kind(c.kind))
+    }
+
+    /// The result tab shown, when it holds rows that can be exported.
+    fn exportable(&self) -> Option<&ResultTab> {
+        self.tabs
+            .active()
+            .results
+            .active()
+            .filter(|t| t.rs.error.is_none() && !t.rs.columns().is_empty())
+    }
+
+    /// Result: opens the export dialog for the result tab shown. "All rows"
+    /// is offered when the result is not complete.
+    pub(super) fn open_export(&mut self) {
+        let dialect = self.active_dialect();
+        let Some(tab) = self.exportable() else {
+            self.set_status(tr(Msg::NothingToExport), MessageLevel::Warning);
+            return;
+        };
+        let title = &self.tabs.active().title;
+        let stem = Path::new(title)
+            .file_stem()
+            .map_or_else(|| title.clone(), |s| s.to_string_lossy().into_owned());
+        let table = guess_table(&tab.sql, dialect).unwrap_or_else(|| DEFAULT_TABLE.into());
+        let st = ExportFormState::new(
+            self.export_format,
+            &stem,
+            !tab.rs.complete,
+            table,
+            self.export_headers,
+            dialect,
+        );
+        self.modal = Some(Modal::Export(st));
+    }
+
+    /// Starts `req`, asking first when the destination exists.
+    pub(super) fn request_export(&mut self, req: ExportRequest) {
+        self.export_format = req.format;
+        self.export_headers = req.options.headers;
+        if req.path.exists() {
+            self.modal = Some(Modal::Confirm {
+                title: tr(Msg::ExportTitle).to_string(),
+                message: trf(Msg::OverwriteFile, &[("path", &req.path.display())]),
+                on_yes: ModalAction::Export(req),
+            });
+        } else {
+            self.start_export(req);
+        }
+    }
+
+    /// Starts an export job for the result tab shown: its loaded rows are
+    /// written by a blocking task, or its statement runs again on a new
+    /// connection of the tab's connection.
+    pub(super) fn start_export(&mut self, req: ExportRequest) {
+        let tab_id = self.tabs.active().id;
+        let id = self.next_export + 1;
+        let handle = {
+            let Some(tab) = self.exportable() else {
+                self.set_status(tr(Msg::NothingToExport), MessageLevel::Warning);
+                return;
+            };
+            match req.scope {
+                ExportScope::Loaded => spawn_file_export(
+                    &self.rt,
+                    id,
+                    req,
+                    tab.rs.columns().to_vec(),
+                    tab.rs.rows().to_vec(),
+                    self.events.clone(),
+                ),
+                ExportScope::All => {
+                    let cfg = self
+                        .tabs
+                        .active()
+                        .connection_id
+                        .as_deref()
+                        .and_then(|c| self.store.get(c))
+                        .cloned();
+                    let Some(cfg) = cfg else {
+                        self.set_status(tr(Msg::UnknownConnection), MessageLevel::Error);
+                        return;
+                    };
+                    spawn_query_export(&self.rt, id, cfg, tab.sql.clone(), req, self.events.clone())
+                }
+            }
+        };
+        self.next_export = id;
+        self.exports.insert(id, (tab_id, handle));
+        self.set_status(trf(Msg::Exporting, &[("n", &0)]), MessageLevel::Info);
+    }
+
+    /// `F9`: cancels the active tab's statement while one executes;
+    /// otherwise the tab's exports, if any; otherwise stops a paged result
+    /// (or says nothing is running).
+    pub(super) fn cancel(&mut self) {
+        let tab = self.tabs.active();
+        if !tab.is_busy() {
+            let tab_id = tab.id;
+            let mut cancelled = false;
+            for (t, h) in self.exports.values() {
+                if *t == tab_id {
+                    h.cancel();
+                    cancelled = true;
+                }
+            }
+            if cancelled {
+                return;
+            }
+        }
+        self.cancel_run();
+    }
+
+    /// Reacts to an export job's progress or outcome.
+    pub(super) fn on_export(&mut self, ev: ExportEvent) {
+        match ev {
+            ExportEvent::Progress { id, rows } => {
+                if self.exports.contains_key(&id) {
+                    self.set_status(trf(Msg::Exporting, &[("n", &rows)]), MessageLevel::Info);
+                }
+            }
+            ExportEvent::Done { id, rows, path } => {
+                self.exports.remove(&id);
+                self.set_status(
+                    trf(Msg::Exported, &[("n", &rows), ("path", &path.display())]),
+                    MessageLevel::Info,
+                );
+            }
+            ExportEvent::Failed { id, message } => {
+                self.exports.remove(&id);
+                self.set_status(
+                    trf(Msg::ExportFailed, &[("msg", &message)]),
+                    MessageLevel::Error,
+                );
+            }
+            ExportEvent::Cancelled { id } => {
+                self.exports.remove(&id);
+                self.set_status(tr(Msg::ExportCancelled), MessageLevel::Warning);
+            }
+        }
     }
 
     fn nothing_to_copy(&mut self) {

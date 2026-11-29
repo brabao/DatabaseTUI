@@ -15,8 +15,10 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wi
 use crate::app::keys::{keys_label, Action, PanelScope, Scope, BINDINGS, PANEL_KEYS};
 use crate::config::connections::{ConnectionConfig, ConnectionParams};
 use crate::db::types::DriverKind;
-use crate::export::Format;
+use crate::export::job::{ExportRequest, ExportScope};
+use crate::export::{ExportOptions, Format};
 use crate::i18n::{tr, Msg};
+use crate::sql::Dialect;
 use crate::ui::theme::Theme;
 
 /// What a confirmation does when accepted.
@@ -30,6 +32,8 @@ pub enum ModalAction {
     DeleteFile(PathBuf),
     /// Delete the saved connection with this id.
     DeleteConnection(String),
+    /// Run this export, replacing the existing destination file.
+    Export(ExportRequest),
 }
 
 /// What a text prompt does with its input.
@@ -210,6 +214,209 @@ pub enum Modal {
     Palette(PaletteState),
     /// Chooses the format the grid selection is copied in.
     CopyAs(CopyAsState),
+    /// Exports the result shown to a file.
+    Export(ExportFormState),
+}
+
+/// A field of the export dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportField {
+    /// Output format.
+    Format,
+    /// Loaded rows or all rows (only when the result is incomplete).
+    Scope,
+    /// Destination file.
+    Path,
+    /// Target table (only for SQL INSERT).
+    Table,
+    /// Header row toggle.
+    Headers,
+}
+
+/// State of the export dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportFormState {
+    /// Output format.
+    pub format: Format,
+    /// Which rows to export.
+    pub scope: ExportScope,
+    /// Whether "all rows" can be chosen (the result is not complete).
+    pub can_export_all: bool,
+    /// Destination path as typed (`~` allowed).
+    pub path: String,
+    /// The user edited the path: changing the format keeps it as is.
+    pub path_edited: bool,
+    /// Target table of SQL INSERT statements.
+    pub table: String,
+    /// Whether to write the header row.
+    pub headers: bool,
+    /// Focused field.
+    pub field: ExportField,
+    /// Validation message shown under the fields.
+    pub error: Option<Msg>,
+    /// Dialect used to quote SQL INSERT output.
+    pub dialect: Dialect,
+}
+
+impl ExportFormState {
+    /// A dialog on the format field, exporting the loaded rows to
+    /// `~/{stem}.{extension}`.
+    pub fn new(
+        format: Format,
+        stem: &str,
+        can_export_all: bool,
+        table: String,
+        headers: bool,
+        dialect: Dialect,
+    ) -> Self {
+        ExportFormState {
+            format,
+            scope: ExportScope::Loaded,
+            can_export_all,
+            path: format!("~/{stem}.{}", format.extension()),
+            path_edited: false,
+            table,
+            headers,
+            field: ExportField::Format,
+            error: None,
+            dialect,
+        }
+    }
+
+    /// The fields shown, in order: `Scope` only when "all rows" can be
+    /// chosen, `Table` only for SQL INSERT.
+    pub fn fields(&self) -> Vec<ExportField> {
+        let mut v = vec![ExportField::Format];
+        if self.can_export_all {
+            v.push(ExportField::Scope);
+        }
+        v.push(ExportField::Path);
+        if self.format == Format::SqlInsert {
+            v.push(ExportField::Table);
+        }
+        v.push(ExportField::Headers);
+        v
+    }
+
+    /// Inserts pasted text into the focused text field.
+    pub fn paste(&mut self, text: &str) {
+        let field = self.field;
+        if let Some(f) = self.text_field() {
+            f.extend(text.chars().filter(|c| !c.is_control()));
+            self.edited(field);
+        }
+    }
+
+    fn text_field(&mut self) -> Option<&mut String> {
+        match self.field {
+            ExportField::Path => Some(&mut self.path),
+            ExportField::Table => Some(&mut self.table),
+            ExportField::Format | ExportField::Scope | ExportField::Headers => None,
+        }
+    }
+
+    /// After typing in `field`: clears the error, and an edited path stops
+    /// following the format.
+    fn edited(&mut self, field: ExportField) {
+        self.error = None;
+        if field == ExportField::Path {
+            self.path_edited = true;
+        }
+    }
+
+    /// Moves focus to the next (or previous) field shown, wrapping around.
+    fn step_field(&mut self, forward: bool) {
+        let fields = self.fields();
+        let n = fields.len();
+        let i = fields.iter().position(|f| *f == self.field).unwrap_or(0);
+        self.field = fields[if forward {
+            (i + 1) % n
+        } else {
+            (i + n - 1) % n
+        }];
+    }
+
+    /// Moves to the next (or previous) format; an untouched path follows
+    /// with the new extension.
+    fn step_format(&mut self, forward: bool) {
+        let all = Format::ALL;
+        let old = self.format;
+        let i = all.iter().position(|f| *f == old).unwrap_or(0);
+        self.format = all[if forward {
+            (i + 1) % all.len()
+        } else {
+            (i + all.len() - 1) % all.len()
+        }];
+        if !self.path_edited {
+            if let Some(base) = self.path.strip_suffix(old.extension()) {
+                self.path = format!("{base}{}", self.format.extension());
+            }
+        }
+    }
+
+    /// Checks the fields; on success returns the export to run.
+    pub fn validate(&self) -> Result<ExportRequest, Msg> {
+        let path = self.path.trim();
+        if path.is_empty() {
+            return Err(Msg::FormPathRequired);
+        }
+        let table = self.table.trim();
+        if self.format == Format::SqlInsert && table.is_empty() {
+            return Err(Msg::ExportTableRequired);
+        }
+        Ok(ExportRequest {
+            format: self.format,
+            scope: if self.can_export_all {
+                self.scope
+            } else {
+                ExportScope::Loaded
+            },
+            path: crate::paths::resolve_user_path(path),
+            options: ExportOptions {
+                headers: self.headers,
+                table: table.to_string(),
+                dialect: self.dialect,
+            },
+        })
+    }
+
+    fn key(&mut self, key: KeyEvent) -> ModalOutcome {
+        match key.code {
+            KeyCode::Tab | KeyCode::Down => self.step_field(true),
+            KeyCode::BackTab | KeyCode::Up => self.step_field(false),
+            KeyCode::Enter => match self.validate() {
+                Ok(req) => return ModalOutcome::Export(req),
+                Err(m) => self.error = Some(m),
+            },
+            KeyCode::Left | KeyCode::Right => {
+                let forward = key.code == KeyCode::Right;
+                match self.field {
+                    ExportField::Format => self.step_format(forward),
+                    ExportField::Scope if self.can_export_all => {
+                        self.scope = match self.scope {
+                            ExportScope::Loaded => ExportScope::All,
+                            ExportScope::All => ExportScope::Loaded,
+                        };
+                    }
+                    ExportField::Headers => self.headers = !self.headers,
+                    _ => {}
+                }
+            }
+            _ => {
+                let field = self.field;
+                match self.text_field() {
+                    Some(f) => {
+                        if edit_text(f, &key) {
+                            self.edited(field);
+                        }
+                    }
+                    None if key.code == KeyCode::Char(' ') => self.headers = !self.headers,
+                    None => {}
+                }
+            }
+        }
+        ModalOutcome::Stay
+    }
 }
 
 /// State of the "Copy as…" dialog.
@@ -321,6 +528,8 @@ pub enum ModalOutcome {
     RunAction(Action),
     /// Close the modal and copy the selection with these settings.
     CopyAs(CopyAsState),
+    /// Close the modal and run this export.
+    Export(ExportRequest),
 }
 
 fn edit_text(s: &mut String, key: &KeyEvent) -> bool {
@@ -381,6 +590,7 @@ impl Modal {
             },
             Modal::ConnectionForm(form) => form_key(form, key),
             Modal::Palette(p) => p.key(key),
+            Modal::Export(st) => st.key(key),
             Modal::CopyAs(st) => match key.code {
                 KeyCode::Left => {
                     st.step(false);
@@ -426,6 +636,7 @@ impl Modal {
                 p.refresh();
             }
             Modal::ConnectionForm(form) => form.paste(text),
+            Modal::Export(st) => st.paste(text),
             _ => {}
         }
     }
@@ -496,6 +707,11 @@ impl ModalView<'_> {
                 text_cols(tr(Msg::CopyAsHint)).saturating_add(6).max(50),
                 5,
             ),
+            Modal::Export(st) => (
+                text_cols(tr(Msg::ExportHint)).saturating_add(6).max(70),
+                // Fields, borders, and a blank line plus the error.
+                st.fields().len() as u16 + 2 + if st.error.is_some() { 2 } else { 0 },
+            ),
             Modal::Help { .. } => (64, help_len().saturating_add(2)),
             Modal::Palette(_) => (
                 area.width.saturating_sub(4).min(70),
@@ -519,6 +735,19 @@ impl ModalView<'_> {
                 FormField::Path => (label_w.saturating_add(text_cols(&f.path)), 2),
                 FormField::Kind | FormField::Production => return None,
             },
+            Modal::Export(st) => {
+                let text = match st.field {
+                    ExportField::Path => &st.path,
+                    ExportField::Table => &st.table,
+                    _ => return None,
+                };
+                let row = st.fields().iter().position(|f| *f == st.field).unwrap_or(0);
+                let lw = u16::try_from(export_label_width() + 2).unwrap_or(u16::MAX);
+                (
+                    lw.saturating_add(text_cols(text)),
+                    u16::try_from(row).unwrap_or(0),
+                )
+            }
             _ => return None,
         };
         let x = x0.saturating_add(dx);
@@ -529,6 +758,20 @@ impl ModalView<'_> {
 
 fn text_cols(s: &str) -> u16 {
     u16::try_from(unicode_width::UnicodeWidthStr::width(s)).unwrap_or(u16::MAX)
+}
+
+fn export_label_width() -> usize {
+    [
+        Msg::CopyAsFormat,
+        Msg::ExportScopeLabel,
+        Msg::FormPath,
+        Msg::ExportTable,
+        Msg::CopyAsHeaders,
+    ]
+    .iter()
+    .map(|m| unicode_width::UnicodeWidthStr::width(tr(*m)))
+    .max()
+    .unwrap_or(0)
 }
 
 fn form_label_width() -> usize {
@@ -559,6 +802,7 @@ impl Widget for ModalView<'_> {
             Modal::Help { .. } => tr(Msg::HelpTitle).into(),
             Modal::Palette(_) => tr(Msg::PaletteTitle).into(),
             Modal::CopyAs(_) => tr(Msg::CopyAsTitle).into(),
+            Modal::Export(_) => tr(Msg::ExportTitle).into(),
         };
         let hint = match self.modal {
             Modal::Confirm { .. } => tr(Msg::ConfirmHint),
@@ -568,6 +812,7 @@ impl Widget for ModalView<'_> {
             Modal::Help { .. } => tr(Msg::HelpHint),
             Modal::Palette(_) => tr(Msg::PaletteHint),
             Modal::CopyAs(_) => tr(Msg::CopyAsHint),
+            Modal::Export(_) => tr(Msg::ExportHint),
         };
         Clear.render(rect, buf);
         let block = Block::default()
@@ -615,6 +860,7 @@ impl Widget for ModalView<'_> {
                 }
             }
             Modal::Help { .. } => help_lines(t),
+            Modal::Export(st) => export_lines(st, t),
             Modal::Palette(p) => palette_lines(p, t, inner.width as usize),
             Modal::CopyAs(st) => {
                 let check = if st.headers { "[x]" } else { "[ ]" };
@@ -764,6 +1010,47 @@ pub fn help_max_scroll(area: Rect) -> usize {
     usize::from(help_len()).saturating_sub(usize::from(h.saturating_sub(2)))
 }
 
+fn export_lines(st: &ExportFormState, t: &Theme) -> Vec<Line<'static>> {
+    let lw = export_label_width();
+    let value = Style::default().fg(t.text);
+    let mut out: Vec<Line> = st
+        .fields()
+        .into_iter()
+        .map(|field| {
+            let (label, text) = match field {
+                ExportField::Format => (Msg::CopyAsFormat, format!("◀ {} ▶", st.format.label())),
+                ExportField::Scope => {
+                    let scope = match st.scope {
+                        ExportScope::Loaded => tr(Msg::ExportScopeLoaded),
+                        ExportScope::All => tr(Msg::ExportScopeAll),
+                    };
+                    (Msg::ExportScopeLabel, format!("◀ {scope} ▶"))
+                }
+                ExportField::Path => (Msg::FormPath, st.path.clone()),
+                ExportField::Table => (Msg::ExportTable, st.table.clone()),
+                ExportField::Headers => (
+                    Msg::CopyAsHeaders,
+                    if st.headers { "[x]" } else { "[ ]" }.to_string(),
+                ),
+            };
+            let style = if st.field == field {
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(t.dim)
+            };
+            Line::from(vec![
+                Span::styled(format!("{:<lw$}  ", tr(label)), style),
+                Span::styled(text, value),
+            ])
+        })
+        .collect();
+    if let Some(e) = st.error {
+        out.push(Line::raw(""));
+        out.push(Line::styled(tr(e), Style::default().fg(t.error)));
+    }
+    out
+}
+
 fn form_lines(f: &ConnectionFormState, t: &Theme) -> Vec<Line<'static>> {
     let lw = form_label_width();
     let label = |m: Msg, field: FormField| {
@@ -881,6 +1168,142 @@ mod tests {
         assert!(text.contains(tr(Msg::CopyAsTitle)));
         assert!(text.contains("CSV"));
         assert!(text.contains(tr(Msg::CopyAsHint)), "{text}");
+    }
+
+    fn export_form(can_export_all: bool) -> Modal {
+        Modal::Export(ExportFormState::new(
+            Format::Tsv,
+            "console-1",
+            can_export_all,
+            "t".into(),
+            true,
+            Dialect::Sqlite,
+        ))
+    }
+
+    fn export_state(m: &Modal) -> &ExportFormState {
+        match m {
+            Modal::Export(st) => st,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn export_format_change_updates_extension_until_edited() {
+        let mut m = export_form(true);
+        assert_eq!(export_state(&m).path, "~/console-1.tsv");
+        m.handle_key(key(KeyCode::Right), 0);
+        assert_eq!(export_state(&m).format, Format::Json);
+        assert_eq!(export_state(&m).path, "~/console-1.json");
+        m.handle_key(key(KeyCode::Left), 0);
+        assert_eq!(export_state(&m).path, "~/console-1.tsv");
+        // Format -> Scope -> Path.
+        m.handle_key(key(KeyCode::Tab), 0);
+        m.handle_key(key(KeyCode::Tab), 0);
+        assert_eq!(export_state(&m).field, ExportField::Path);
+        m.handle_key(key(KeyCode::Char('x')), 0);
+        assert_eq!(export_state(&m).path, "~/console-1.tsvx");
+        assert!(export_state(&m).path_edited);
+        m.handle_key(key(KeyCode::Up), 0);
+        m.handle_key(key(KeyCode::Up), 0);
+        assert_eq!(export_state(&m).field, ExportField::Format);
+        m.handle_key(key(KeyCode::Right), 0);
+        assert_eq!(export_state(&m).format, Format::Json);
+        assert_eq!(export_state(&m).path, "~/console-1.tsvx");
+    }
+
+    #[test]
+    fn export_scope_only_when_incomplete() {
+        let mut m = export_form(false);
+        let mut seen = Vec::new();
+        for _ in 0..10 {
+            m.handle_key(key(KeyCode::Tab), 0);
+            seen.push(export_state(&m).field);
+        }
+        assert!(!seen.contains(&ExportField::Scope), "{seen:?}");
+        // Table only exists for SQL INSERT.
+        assert!(!seen.contains(&ExportField::Table), "{seen:?}");
+        assert!(seen.contains(&ExportField::Path) && seen.contains(&ExportField::Headers));
+        let mut m = export_form(true);
+        m.handle_key(key(KeyCode::Tab), 0);
+        assert_eq!(export_state(&m).field, ExportField::Scope);
+        m.handle_key(key(KeyCode::Right), 0);
+        assert_eq!(export_state(&m).scope, ExportScope::All);
+        m.handle_key(key(KeyCode::Left), 0);
+        assert_eq!(export_state(&m).scope, ExportScope::Loaded);
+        // Without the choice the scope cannot change.
+        let mut m = export_form(false);
+        m.handle_key(key(KeyCode::Tab), 0);
+        m.handle_key(key(KeyCode::Right), 0);
+        assert_eq!(export_state(&m).scope, ExportScope::Loaded);
+    }
+
+    #[test]
+    fn export_table_field_for_sql_insert_and_submit() {
+        init(Locale::PtBr);
+        let mut m = export_form(false);
+        while export_state(&m).format != Format::SqlInsert {
+            m.handle_key(key(KeyCode::Right), 0);
+        }
+        // Format -> Path -> Table.
+        m.handle_key(key(KeyCode::Tab), 0);
+        m.handle_key(key(KeyCode::Down), 0);
+        assert_eq!(export_state(&m).field, ExportField::Table);
+        m.handle_key(key(KeyCode::Backspace), 0);
+        assert_eq!(m.handle_key(key(KeyCode::Enter), 0), ModalOutcome::Stay);
+        assert_eq!(export_state(&m).error, Some(Msg::ExportTableRequired));
+        m.paste("people");
+        assert_eq!(export_state(&m).error, None);
+        m.handle_key(key(KeyCode::Tab), 0);
+        assert_eq!(export_state(&m).field, ExportField::Headers);
+        m.handle_key(key(KeyCode::Char(' ')), 0);
+        let text = render(&m, &[]);
+        assert!(text.contains(tr(Msg::ExportTitle)), "{text}");
+        assert!(text.contains("SQL INSERT"), "{text}");
+        assert!(text.contains("~/console-1.sql"), "{text}");
+        match m.handle_key(key(KeyCode::Enter), 0) {
+            ModalOutcome::Export(req) => {
+                assert_eq!(req.format, Format::SqlInsert);
+                assert_eq!(req.scope, ExportScope::Loaded);
+                assert_eq!(req.path, crate::paths::resolve_user_path("~/console-1.sql"));
+                assert_eq!(
+                    req.options,
+                    ExportOptions {
+                        headers: false,
+                        table: "people".into(),
+                        dialect: Dialect::Sqlite,
+                    }
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn export_requires_a_path() {
+        let mut m = export_form(false);
+        m.handle_key(key(KeyCode::Tab), 0);
+        assert_eq!(export_state(&m).field, ExportField::Path);
+        for _ in 0..40 {
+            m.handle_key(key(KeyCode::Backspace), 0);
+        }
+        m.handle_key(key(KeyCode::Char(' ')), 0);
+        assert_eq!(export_state(&m).path, " ");
+        assert_eq!(m.handle_key(key(KeyCode::Enter), 0), ModalOutcome::Stay);
+        assert_eq!(export_state(&m).error, Some(Msg::FormPathRequired));
+        // The cursor sits after the path text.
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 100, 30);
+        m.paste("/tmp/a.csv");
+        let v = ModalView {
+            modal: &m,
+            connections: &[],
+            theme: &theme,
+        };
+        let (x, y) = v.cursor(area).expect("cursor");
+        let mut buf = Buffer::empty(area);
+        v.render(area, &mut buf);
+        assert_eq!(buf[(x - 1, y)].symbol(), "v");
     }
 
     #[test]
