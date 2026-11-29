@@ -62,6 +62,17 @@ use layout::{
 };
 use tabs::Tabs;
 
+/// A panel's one-line input ([`crate::ui::input_line::LineInput`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PanelLine {
+    /// The Output search.
+    OutputSearch,
+}
+
+impl PanelLine {
+    const ALL: &'static [PanelLine] = &[PanelLine::OutputSearch];
+}
+
 /// Whether the main loop goes on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Control {
@@ -291,9 +302,13 @@ impl App {
     /// session when its countdown is over (see [`App::autosave_now`]).
     pub fn handle(&mut self, ev: AppEvent) -> Control {
         let before = (self.tabs.active().id, self.focus);
+        let panel = (self.focus, self.vis.bottom);
         let control = self.on_event(ev);
         self.close_vim_cmdline_if_left(before);
         self.stop_unfocused_inputs();
+        if (self.focus, self.vis.bottom) != panel {
+            self.nav_keys.reset();
+        }
         self.autosave_if_due();
         control
     }
@@ -477,6 +492,7 @@ impl App {
 
     fn on_key(&mut self, k: KeyEvent) -> Control {
         if let Some(m) = self.modal.as_mut() {
+            self.nav_keys.reset();
             let outcome = m.handle_key(k, self.store.connections.len());
             if let Modal::Help { scroll } = m {
                 *scroll = (*scroll).min(crate::ui::modal::help_max_scroll(self.area));
@@ -486,6 +502,7 @@ impl App {
         // The input line of the focused panel takes its keys before the
         // table while it is being edited.
         if self.panel_input_key(&k) {
+            self.nav_keys.reset();
             return Control::Continue;
         }
         // So does the editor's find bar, leaving the keys it does not use.
@@ -508,6 +525,7 @@ impl App {
             vim: self.keymap == Keymap::Vim,
         };
         if let Some(a) = keys::action_for(&k, cx) {
+            self.nav_keys.reset();
             return self.dispatch(a);
         }
         match self.focus {
@@ -522,29 +540,43 @@ impl App {
         Control::Continue
     }
 
-    /// Gives `k` to the input line of the focused panel while it is being
-    /// edited (the Output search); `true` when the line used it.
-    fn panel_input_key(&mut self, k: &KeyEvent) -> bool {
+    /// The input line of the focused panel, if it has one. The only place
+    /// that says which panel owns which line.
+    fn focused_line(&self) -> Option<PanelLine> {
         match (self.focus, self.vis.bottom) {
-            (Focus::Bottom, Some(BottomTab::Output)) => self.output.search_key(k),
-            _ => false,
+            (Focus::Bottom, Some(BottomTab::Output)) => Some(PanelLine::OutputSearch),
+            _ => None,
+        }
+    }
+
+    /// Gives `k` to the input line of the focused panel while it is being
+    /// edited; `true` when the line used it.
+    fn panel_input_key(&mut self, k: &KeyEvent) -> bool {
+        match self.focused_line() {
+            Some(PanelLine::OutputSearch) => self.output.search_key(k),
+            None => false,
         }
     }
 
     /// Whether the focused panel's input line is being edited.
     fn panel_input_editing(&self) -> bool {
-        match (self.focus, self.vis.bottom) {
-            (Focus::Bottom, Some(BottomTab::Output)) => self.output.searching(),
-            _ => false,
+        match self.focused_line() {
+            Some(PanelLine::OutputSearch) => self.output.searching(),
+            None => false,
         }
     }
 
     /// Ends the editing of the input lines of panels without focus (their
     /// text stays as the panel's filter).
     fn stop_unfocused_inputs(&mut self) {
-        let output = self.focus == Focus::Bottom && self.vis.bottom == Some(BottomTab::Output);
-        if !output {
-            self.output.stop_search();
+        let focused = self.focused_line();
+        for line in PanelLine::ALL {
+            if focused == Some(*line) {
+                continue;
+            }
+            match line {
+                PanelLine::OutputSearch => self.output.stop_search(),
+            }
         }
     }
 

@@ -934,7 +934,7 @@ impl ModalView<'_> {
                 // Fields, borders, and a blank line plus the error.
                 st.fields().len() as u16 + 2 + if st.error.is_some() { 2 } else { 0 },
             ),
-            Modal::Help { .. } => (64, help_len().saturating_add(2)),
+            Modal::Help { .. } => (HELP_WIDTH, help_len().saturating_add(2)),
             Modal::TextView(st) => {
                 let w = (u32::from(area.width) * 9 / 10) as u16;
                 let cap = (u32::from(area.height) * 9 / 10) as u16;
@@ -1176,6 +1176,9 @@ fn palette_lines(p: &PaletteState, t: &Theme, width: usize) -> Vec<Line<'static>
     out
 }
 
+/// Width of the help dialog (fits an 80-column terminal).
+const HELP_WIDTH: u16 = 72;
+
 /// Lines scrolled by PageUp/PageDown in the help.
 const HELP_PAGE: usize = 10;
 
@@ -1246,7 +1249,7 @@ fn help_len() -> u16 {
 
 /// Largest useful [`Modal::Help`] scroll in a frame of `area`.
 pub fn help_max_scroll(area: Rect) -> usize {
-    let h = centered(area, 64, help_len().saturating_add(2)).height;
+    let h = centered(area, HELP_WIDTH, help_len().saturating_add(2)).height;
     usize::from(help_len()).saturating_sub(usize::from(h.saturating_sub(2)))
 }
 
@@ -1886,6 +1889,13 @@ mod tests {
             "{}",
             rows[0]
         );
+        // Every line fits the dialog (borders and padding aside).
+        for l in &lines {
+            assert!(
+                l.chars().count() <= usize::from(HELP_WIDTH) - 4,
+                "too wide: {l}"
+            );
+        }
         // The panel sections follow the global one in order.
         let pos = |m: Msg| lines.iter().position(|l| l == tr(m)).unwrap();
         assert!(pos(Msg::HelpGlobal) < pos(Msg::FilesTitle));
