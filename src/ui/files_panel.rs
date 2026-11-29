@@ -67,6 +67,8 @@ pub struct FilesPanelState {
     pub filter: Option<LineInput>,
     /// Every workspace entry (up to [`FILTER_LIMIT`]) while filtering.
     all: Vec<Entry>,
+    /// Whether `all` was cut at [`FILTER_LIMIT`].
+    truncated: bool,
     ws: Workspace,
     last_error: Option<WorkspaceError>,
 }
@@ -80,6 +82,7 @@ impl FilesPanelState {
             entries: Vec::new(),
             filter: None,
             all: Vec::new(),
+            truncated: false,
             ws,
             last_error: None,
         }
@@ -100,7 +103,7 @@ impl FilesPanelState {
     fn reload(&mut self) -> Result<(), WorkspaceError> {
         let prev = self.entries.get(self.selected).map(|e| e.path.clone());
         if self.filter.is_some() {
-            self.all = self.ws.list_all(FILTER_LIMIT)?.0;
+            (self.all, self.truncated) = self.ws.list_all(FILTER_LIMIT)?;
             self.apply_filter(false);
             return Ok(());
         }
@@ -124,11 +127,12 @@ impl FilesPanelState {
     pub fn begin_filter(&mut self) -> bool {
         if let Some(f) = self.filter.as_mut() {
             f.editing = true;
-            return self.all.len() >= FILTER_LIMIT;
+            return self.truncated;
         }
         match self.ws.list_all(FILTER_LIMIT) {
             Ok((all, truncated)) => {
                 self.all = all;
+                self.truncated = truncated;
                 self.filter = Some(LineInput {
                     text: String::new(),
                     editing: true,
@@ -494,6 +498,23 @@ mod tests {
         assert_eq!(names(&st), ["d", "e", "report.sql", "b.sql", "a.sql"]);
         assert_eq!(name(&st), "report.sql");
         assert_eq!(st.expanded.len(), 2);
+    }
+
+    #[test]
+    fn filter_keeps_parent_before_later_shallower_match() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(d.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(ws.root().join("src/sub")).unwrap();
+        std::fs::write(ws.root().join("src/sub/report.sql"), "").unwrap();
+        std::fs::write(ws.root().join("src/rep.sql"), "").unwrap();
+        let mut st = FilesPanelState::new(ws);
+        st.refresh().unwrap();
+        st.begin_filter();
+        for c in "rep".chars() {
+            st.filter_key(&KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        let names: Vec<_> = st.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["src", "sub", "report.sql", "rep.sql"]);
     }
 
     #[test]

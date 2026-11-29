@@ -14,15 +14,18 @@ pub fn fold(s: &str) -> String {
 /// up to the top (`depths[i]` is row `i`'s nesting level).
 pub fn with_ancestors(depths: &[usize], matched: &[bool]) -> Vec<bool> {
     let mut keep = matched.to_vec();
-    // Rows at this depth or deeper are not ancestors of anything kept so far.
-    let mut need: Option<usize> = None;
-    for i in (0..keep.len()).rev() {
-        if keep[i] {
-            need = Some(need.map_or(depths[i], |n| n.min(depths[i])));
-        } else if need.is_some_and(|n| depths[i] < n) {
-            keep[i] = true;
-            need = Some(depths[i]);
+    // The rows above the current one, one per depth, shallowest first.
+    let mut stack: Vec<usize> = Vec::new();
+    for i in 0..keep.len() {
+        while stack.last().is_some_and(|&t| depths[t] >= depths[i]) {
+            stack.pop();
         }
+        if matched[i] {
+            for &a in &stack {
+                keep[a] = true;
+            }
+        }
+        stack.push(i);
     }
     keep
 }
@@ -146,5 +149,23 @@ mod tests {
             vec![1]
         );
         assert_eq!(rank("", ["a", "b"]), vec![0, 1]);
+    }
+
+    #[test]
+    fn with_ancestors_keeps_every_parent() {
+        // src(0) sub(1) report.sql(2) rep.sql(1): both parents of the deep
+        // match stay although a shallower match follows.
+        let d = [0, 1, 2, 1];
+        assert_eq!(
+            with_ancestors(&d, &[false, false, true, true]),
+            [true, true, true, true]
+        );
+        // No match, no ancestors.
+        assert_eq!(with_ancestors(&d, &[false; 4]), [false; 4]);
+        // A match only keeps its own chain.
+        assert_eq!(
+            with_ancestors(&[0, 1, 0, 1], &[false, false, false, true]),
+            [false, false, true, true]
+        );
     }
 }
