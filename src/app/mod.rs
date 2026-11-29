@@ -355,6 +355,9 @@ impl App {
             Action::BackToEditor => self.focus = Focus::Editor,
             Action::OutputFilter => self.output_filter(),
             Action::OutputReopen => self.output_reopen(),
+            Action::OutputViewSql => self.output_view_sql(),
+            Action::OutputCopySql => self.output_copy_sql(),
+            Action::ViewCell => self.view_cell(),
             Action::PrevResultTab => self.prev_result_tab(),
             Action::NextResultTab => self.next_result_tab(),
             Action::CopySelection => self.copy_selection(),
@@ -465,6 +468,7 @@ impl App {
                 self.copy_headers = st.headers;
                 self.copy_selection();
             }
+            ModalOutcome::Copy(text) => self.copy_text(text),
             ModalOutcome::Export(req) => {
                 self.modal = None;
                 self.request_export(req);
