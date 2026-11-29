@@ -154,6 +154,12 @@ impl Clipboard {
         self.mode = mode;
     }
 
+    /// Whether copies currently also go to the system clipboard (so the
+    /// OSC 52 size limit does not make a copy fail).
+    pub fn uses_system(&self) -> bool {
+        self.use_system()
+    }
+
     fn use_system(&self) -> bool {
         self.available
             && self.mode != ClipboardMode::Osc52

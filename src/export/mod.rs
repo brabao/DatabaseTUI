@@ -300,6 +300,46 @@ fn write_text_line<W: Write>(w: &mut W, cells: &[TextCell], widths: &[usize]) ->
     writeln!(w, "{}", line.trim_end())
 }
 
+/// A growing buffer that refuses writes once it would exceed `cap` bytes, so
+/// a caller can abandon an export that is already too big.
+#[derive(Debug)]
+pub struct CappedWriter {
+    buf: Vec<u8>,
+    cap: usize,
+}
+
+impl CappedWriter {
+    /// A writer accepting at most `cap` bytes.
+    pub fn new(cap: usize) -> Self {
+        CappedWriter {
+            buf: Vec::new(),
+            cap,
+        }
+    }
+
+    /// The text written so far.
+    pub fn into_string(self) -> String {
+        String::from_utf8_lossy(&self.buf).into_owned()
+    }
+}
+
+impl Write for CappedWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.cap {
+            return Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "output over the size budget",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Serializes the whole result into a `String`.
 pub fn to_string(
     format: Format,
@@ -637,6 +677,14 @@ fn sql_value(v: &Value, dialect: Dialect) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capped_writer_stops_over_budget() {
+        let mut w = CappedWriter::new(5);
+        w.write_all(b"abc").unwrap();
+        assert!(w.write_all(b"def").is_err());
+        assert_eq!(w.into_string(), "abc");
+    }
 
     fn cols(names: &[&str]) -> Vec<Column> {
         names

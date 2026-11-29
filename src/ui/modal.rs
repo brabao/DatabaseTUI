@@ -491,7 +491,11 @@ impl ModalView<'_> {
             Modal::Prompt { .. } => (60, 5),
             Modal::ConnectionForm(_) => (70, 10),
             Modal::ConnectionPicker { .. } => (50, (self.connections.len() as u16).max(1) + 3),
-            Modal::CopyAs(_) => (50, 5),
+            Modal::CopyAs(_) => (
+                // The hint sits on the bottom border: borders, padding, spaces.
+                text_cols(tr(Msg::CopyAsHint)).saturating_add(6).max(50),
+                5,
+            ),
             Modal::Help { .. } => (64, help_len().saturating_add(2)),
             Modal::Palette(_) => (
                 area.width.saturating_sub(4).min(70),
@@ -876,6 +880,7 @@ mod tests {
         let text = render(&m, &[]);
         assert!(text.contains(tr(Msg::CopyAsTitle)));
         assert!(text.contains("CSV"));
+        assert!(text.contains(tr(Msg::CopyAsHint)), "{text}");
     }
 
     #[test]
