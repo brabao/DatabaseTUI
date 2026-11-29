@@ -1,5 +1,6 @@
 //! Text editor core: the rope-backed [`Buffer`] with selection and undo,
-//! the standard keymap, the highlighted view widget and find/replace.
+//! the standard keymap, the vim engine, the highlighted view widget and
+//! find/replace.
 
 pub mod buffer;
 pub mod editorconfig;
@@ -7,6 +8,7 @@ pub mod find;
 pub mod keymap;
 pub mod search;
 pub mod view;
+pub mod vim;
 
 pub use buffer::{Buffer, Motion, Pos};
 pub use find::{FindField, FindOutcome, FindState};

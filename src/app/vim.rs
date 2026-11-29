@@ -1,0 +1,96 @@
+//! Glue between the vim engine (`editor::vim`) and the app: keys reach the
+//! active tab's [`Vim`](crate::editor::vim::Vim), and its
+//! [`VimOutcome`]s turn into clipboard copies, runs and status messages.
+//! Also the keymap switch and the cursor shape the main loop applies.
+
+use crossterm::event::KeyEvent;
+
+use super::layout::{BottomTab, Focus};
+use super::App;
+use crate::clipboard::CopyResult;
+use crate::config::settings::Keymap;
+use crate::editor::vim::{CursorShape, VimContext, VimOutcome};
+use crate::i18n::{tr, trf, Msg};
+use crate::ui::statusbar::MessageLevel;
+
+impl App {
+    /// The editor's current key scheme.
+    pub fn keymap(&self) -> Keymap {
+        self.keymap
+    }
+
+    /// Switches the key scheme for this run (`config.toml` is never
+    /// written). Every tab goes back to normal mode: an insert in progress
+    /// ends as one undo step and selections are dropped.
+    pub fn set_keymap(&mut self, k: Keymap) {
+        for tab in self.tabs.iter_mut() {
+            tab.vim.reset(&mut tab.buffer);
+        }
+        self.keymap = k;
+    }
+
+    /// The palette's "Toggle standard/vim keymap": switches and says which
+    /// keymap is now active.
+    pub(super) fn toggle_keymap(&mut self) {
+        let (next, name) = match self.keymap {
+            Keymap::Standard => (Keymap::Vim, Msg::KeymapVimName),
+            Keymap::Vim => (Keymap::Standard, Msg::KeymapStandardName),
+        };
+        self.set_keymap(next);
+        self.set_status(
+            trf(Msg::KeymapNow, &[("name", &tr(name))]),
+            MessageLevel::Info,
+        );
+    }
+
+    /// The terminal cursor shape for the current state: the terminal's own
+    /// with the standard keymap; with vim, a bar while typing in a modal, the
+    /// find bar or a panel's input line, the tab's vim shape with the editor
+    /// focused, and the terminal's own elsewhere.
+    pub fn cursor_shape(&self) -> CursorShape {
+        if self.keymap == Keymap::Standard {
+            return CursorShape::Default;
+        }
+        let output_search = self.focus == Focus::Bottom
+            && self.vis.bottom == Some(BottomTab::Output)
+            && self.output.searching();
+        let tab = self.tabs.active();
+        let find_bar = self.focus == Focus::Editor && tab.find.is_some();
+        if self.modal.is_some() || find_bar || output_search {
+            return CursorShape::Bar;
+        }
+        match self.focus {
+            Focus::Editor => tab.vim.cursor_shape(),
+            Focus::Files | Focus::Databases | Focus::Bottom => CursorShape::Default,
+        }
+    }
+
+    /// The vim mode label and pending keys of the active tab, for the
+    /// status bar and the editor border (`None` with the standard keymap).
+    pub(super) fn vim_status(&self) -> Option<(&'static str, String)> {
+        (self.keymap == Keymap::Vim).then(|| {
+            let vim = &self.tabs.active().vim;
+            (tr(vim.mode().label()), vim.pending_keys())
+        })
+    }
+
+    /// Gives `k` to the active tab's vim engine and carries out what it asks.
+    pub(super) fn vim_key(&mut self, k: KeyEvent) {
+        let cx = VimContext {
+            page: self.editor_page(),
+        };
+        let tab = self.tabs.active_mut();
+        let outcome = tab.vim.handle_key(&mut self.vim, &mut tab.buffer, k, &cx);
+        match outcome {
+            VimOutcome::Handled | VimOutcome::NotHandled => {}
+            VimOutcome::Copied(text) => {
+                if self.clipboard.copy(text) == CopyResult::TooLargeForTerminal {
+                    self.set_status(tr(Msg::ClipboardTooLarge), MessageLevel::Warning);
+                }
+            }
+            VimOutcome::Run => self.execute(),
+            VimOutcome::Info(msg) => self.set_status(msg, MessageLevel::Info),
+            VimOutcome::Error(msg) => self.set_status(msg, MessageLevel::Error),
+        }
+    }
+}

@@ -18,6 +18,7 @@ use crossterm::{cursor, execute};
 use databasetui::app::event::{spawn_input_thread, AppEvent};
 use databasetui::app::{App, Control};
 use databasetui::config::settings::Settings;
+use databasetui::editor::vim::CursorShape;
 use databasetui::i18n;
 use databasetui::paths::AppPaths;
 use ratatui::backend::CrosstermBackend;
@@ -108,8 +109,16 @@ fn run(
     app: &mut App,
     rx: &Receiver<AppEvent>,
 ) -> anyhow::Result<()> {
+    // The terminal starts with its own cursor shape.
+    let mut shape = CursorShape::Default;
     loop {
         terminal.draw(|f| app.draw(f))?;
+        let want = app.cursor_shape();
+        if want != shape {
+            // A failed write only leaves the previous shape on screen.
+            let _ = execute!(io::stdout(), cursor_style(want));
+            shape = want;
+        }
         // OSC 52 copies queued by the app. A failed write only loses the
         // terminal-side copy (the internal clipboard still has the text), so
         // it is ignored rather than interrupting the session.
@@ -134,6 +143,16 @@ fn run(
                 return Ok(());
             }
         }
+    }
+}
+
+/// The terminal command that sets `shape`.
+fn cursor_style(shape: CursorShape) -> cursor::SetCursorStyle {
+    match shape {
+        CursorShape::Default => cursor::SetCursorStyle::DefaultUserShape,
+        CursorShape::Block => cursor::SetCursorStyle::SteadyBlock,
+        CursorShape::Bar => cursor::SetCursorStyle::SteadyBar,
+        CursorShape::Underline => cursor::SetCursorStyle::SteadyUnderScore,
     }
 }
 
@@ -171,6 +190,7 @@ fn restore_terminal() {
         out,
         DisableBracketedPaste,
         LeaveAlternateScreen,
+        cursor::SetCursorStyle::DefaultUserShape,
         cursor::Show
     );
     let _ = disable_raw_mode();

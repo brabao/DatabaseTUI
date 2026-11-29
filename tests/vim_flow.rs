@@ -1,0 +1,168 @@
+//! End-to-end flows of the vim keymap in the `App`.
+
+mod common;
+
+use crossterm::event::{KeyCode, KeyModifiers};
+use databasetui::config::settings::Keymap;
+use databasetui::editor::vim::{CursorShape, Mode};
+use databasetui::i18n::{tr, trf, Msg};
+use databasetui::ui::modal::Modal;
+
+use common::app::{TestApp, TIMEOUT};
+
+/// The active tab's vim mode.
+fn mode(t: &TestApp) -> Mode {
+    t.app.tabs().active().vim.mode()
+}
+
+/// The active tab's text.
+fn text(t: &TestApp) -> String {
+    t.app.tabs().active().buffer.text()
+}
+
+/// Runs the palette action titled `title`.
+fn palette(t: &mut TestApp, title: Msg) {
+    t.key(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    assert!(matches!(t.app.modal(), Some(Modal::Palette(_))));
+    t.type_str(tr(title));
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none());
+}
+
+#[test]
+fn config_vim_starts_in_normal() {
+    let mut t = TestApp::vim();
+    assert_eq!(t.app.keymap(), Keymap::Vim);
+    t.keys("xyz");
+    assert_eq!(text(&t), "");
+    assert_eq!(mode(&t), Mode::Normal);
+    let screen = t.screen();
+    assert!(screen.contains(tr(Msg::VimNormal)), "{screen}");
+    // The label shows in the status bar and on the editor's top border.
+    let lines: Vec<&str> = screen.lines().collect();
+    assert!(lines[lines.len() - 1].contains(tr(Msg::VimNormal)));
+    assert!(screen.matches(tr(Msg::VimNormal)).count() >= 2, "{screen}");
+    t.keys("i");
+    assert!(t.screen().contains(tr(Msg::VimInsert)));
+}
+
+#[test]
+fn standard_keymap_shows_no_mode() {
+    let mut t = TestApp::new();
+    assert_eq!(t.app.keymap(), Keymap::Standard);
+    let screen = t.screen();
+    assert!(!screen.contains(tr(Msg::VimNormal)), "{screen}");
+}
+
+#[test]
+fn palette_toggles_keymap() {
+    let mut t = TestApp::new();
+    palette(&mut t, Msg::KeyToggleKeymap);
+    assert_eq!(t.app.keymap(), Keymap::Vim);
+    let want = trf(Msg::KeymapNow, &[("name", &tr(Msg::KeymapVimName))]);
+    assert_eq!(t.app.status_message().map(|(m, _)| m), Some(want.as_str()));
+    assert_eq!(mode(&t), Mode::Normal);
+    t.type_str("x");
+    assert_eq!(text(&t), "");
+
+    palette(&mut t, Msg::KeyToggleKeymap);
+    assert_eq!(t.app.keymap(), Keymap::Standard);
+    let want = trf(Msg::KeymapNow, &[("name", &tr(Msg::KeymapStandardName))]);
+    assert_eq!(t.app.status_message().map(|(m, _)| m), Some(want.as_str()));
+    t.type_str("x");
+    assert_eq!(text(&t), "x");
+}
+
+#[test]
+fn cursor_shape_follows_mode() {
+    let mut t = TestApp::vim();
+    assert_eq!(t.app.cursor_shape(), CursorShape::Block);
+    t.keys("i");
+    assert_eq!(t.app.cursor_shape(), CursorShape::Bar);
+    t.keys("<Esc>");
+    assert_eq!(t.app.cursor_shape(), CursorShape::Block);
+    // Inputs take a bar: a modal, the find bar.
+    t.key(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    assert_eq!(t.app.cursor_shape(), CursorShape::Bar);
+    t.plain(KeyCode::Esc);
+    t.key(KeyCode::Char('f'), KeyModifiers::CONTROL);
+    assert_eq!(t.app.cursor_shape(), CursorShape::Bar);
+    t.plain(KeyCode::Esc);
+    assert_eq!(t.app.cursor_shape(), CursorShape::Block);
+    // Focus on a panel: the terminal's own shape.
+    t.plain(KeyCode::F(1));
+    assert_eq!(t.app.cursor_shape(), CursorShape::Default);
+
+    let t = TestApp::new();
+    assert_eq!(t.app.cursor_shape(), CursorShape::Default);
+}
+
+#[test]
+fn global_keys_work_in_insert() {
+    let mut t = TestApp::vim();
+    t.pick_connection();
+    t.keys("iselect 1;");
+    assert_eq!(mode(&t), Mode::Insert);
+    t.plain(KeyCode::F(5));
+    t.pump_until("result with 1", TIMEOUT, |a| {
+        a.tabs()
+            .active()
+            .results
+            .active()
+            .is_some_and(|r| r.rs.row_count() == 1)
+    });
+    assert_eq!(mode(&t), Mode::Insert);
+
+    t.keys("<C-t>");
+    assert_eq!(t.app.tabs().len(), 2);
+    assert_eq!(mode(&t), Mode::Normal);
+    t.keys("<C-PageUp>");
+    assert_eq!(t.app.tabs().active_index(), 0);
+    assert_eq!(mode(&t), Mode::Insert);
+    t.keys(" x<Esc>");
+    assert_eq!(text(&t), "select 1; x");
+    assert_eq!(mode(&t), Mode::Normal);
+    // The whole insert, before and after switching tabs, is one undo step.
+    t.keys("u");
+    assert_eq!(text(&t), "");
+    assert!(!t.app.tabs().active().buffer.in_group());
+}
+
+#[test]
+fn toggle_mid_insert_closes_group() {
+    let mut t = TestApp::vim();
+    t.keys("iab");
+    assert_eq!(mode(&t), Mode::Insert);
+    palette(&mut t, Msg::KeyToggleKeymap);
+    assert_eq!(t.app.keymap(), Keymap::Standard);
+    assert!(!t.app.tabs().active().buffer.in_group());
+    // Typing in the standard keymap is a step of its own.
+    t.type_str("c");
+    t.key(KeyCode::Char('z'), KeyModifiers::CONTROL);
+    assert_eq!(text(&t), "ab");
+    t.key(KeyCode::Char('z'), KeyModifiers::CONTROL);
+    assert_eq!(text(&t), "");
+}
+
+#[test]
+fn toggle_puts_every_tab_in_normal() {
+    let mut t = TestApp::vim();
+    t.keys("ia<C-t>ib");
+    assert_eq!(t.app.tabs().len(), 2);
+    palette(&mut t, Msg::KeyToggleKeymap);
+    palette(&mut t, Msg::KeyToggleKeymap);
+    assert_eq!(t.app.keymap(), Keymap::Vim);
+    for tab in t.app.tabs().iter() {
+        assert_eq!(tab.vim.mode(), Mode::Normal);
+        assert!(!tab.buffer.in_group());
+    }
+}
+
+#[test]
+fn escape_in_normal_never_leaves_the_editor() {
+    let mut t = TestApp::vim();
+    t.keys("<Esc><Esc><C-c>");
+    assert!(t.app.modal().is_none());
+    assert_eq!(mode(&t), Mode::Normal);
+    assert_eq!(t.app.focus(), databasetui::app::layout::Focus::Editor);
+}

@@ -392,6 +392,24 @@ pub enum Msg {
     HelpHint,
     /// Label of the aligned-text export format.
     FormatText,
+    /// Palette action: switch between the standard and the vim keymap.
+    KeyToggleKeymap,
+    /// Status after switching keymaps; `{name}` is the new keymap's name.
+    KeymapNow,
+    /// Name of the standard keymap.
+    KeymapStandardName,
+    /// Name of the vim keymap.
+    KeymapVimName,
+    /// Vim mode label: normal.
+    VimNormal,
+    /// Vim mode label: insert.
+    VimInsert,
+    /// Vim mode label: visual (charwise).
+    VimVisual,
+    /// Vim mode label: visual line.
+    VimVisualLine,
+    /// Vim mode label: visual block.
+    VimVisualBlock,
 }
 
 /// Returns the text for `msg` in the current locale.
@@ -788,6 +806,24 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::HelpTitle) => "Atalhos de teclado",
         (Locale::En, Msg::HelpHint) => "↑↓ PgUp/PgDn scroll  Esc close",
         (Locale::PtBr, Msg::HelpHint) => "↑↓ PgUp/PgDn rolar  Esc fechar",
+        (Locale::En, Msg::KeyToggleKeymap) => "Toggle standard/vim keymap",
+        (Locale::PtBr, Msg::KeyToggleKeymap) => "Alternar teclado padrão/vim",
+        (Locale::En, Msg::KeymapNow) => "Keymap: {name}",
+        (Locale::PtBr, Msg::KeymapNow) => "Teclado: {name}",
+        (Locale::En, Msg::KeymapStandardName) => "standard",
+        (Locale::PtBr, Msg::KeymapStandardName) => "padrão",
+        (Locale::En, Msg::KeymapVimName) => "vim",
+        (Locale::PtBr, Msg::KeymapVimName) => "vim",
+        (Locale::En, Msg::VimNormal) => "NORMAL",
+        (Locale::PtBr, Msg::VimNormal) => "NORMAL",
+        (Locale::En, Msg::VimInsert) => "INSERT",
+        (Locale::PtBr, Msg::VimInsert) => "INSERÇÃO",
+        (Locale::En, Msg::VimVisual) => "VISUAL",
+        (Locale::PtBr, Msg::VimVisual) => "VISUAL",
+        (Locale::En, Msg::VimVisualLine) => "VISUAL LINE",
+        (Locale::PtBr, Msg::VimVisualLine) => "VISUAL DE LINHA",
+        (Locale::En, Msg::VimVisualBlock) => "VISUAL BLOCK",
+        (Locale::PtBr, Msg::VimVisualBlock) => "VISUAL DE BLOCO",
     }
 }
 

@@ -1,5 +1,5 @@
-//! User settings from `<config_dir>/config.toml`: language, clipboard mode
-//! and editor defaults. The file is only ever read, never written.
+//! User settings from `<config_dir>/config.toml`: language, clipboard mode,
+//! keymap and editor defaults. The file is only ever read, never written.
 
 use std::path::Path;
 
@@ -17,6 +17,17 @@ pub enum IndentStyle {
     Space,
     /// Indent with tab characters.
     Tab,
+}
+
+/// The editor's key scheme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Keymap {
+    /// Conventional editing keys (the default).
+    #[default]
+    Standard,
+    /// Modal editing in the style of vim.
+    Vim,
 }
 
 /// The `[editor]` table: defaults for files without `.editorconfig` rules
@@ -56,6 +67,8 @@ pub struct Settings {
     pub language: Option<String>,
     /// How copies reach the system clipboard.
     pub clipboard: ClipboardMode,
+    /// Editor key scheme (`standard` or `vim`).
+    pub keymap: Keymap,
     /// Editor defaults.
     pub editor: EditorDefaults,
 }
@@ -125,6 +138,24 @@ mod tests {
                 trim_trailing_whitespace: true,
             }
         );
+    }
+
+    #[test]
+    fn keymap_parses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "language = \"en\"\n").unwrap();
+        let (s, warn) = Settings::load(&path);
+        assert_eq!((s.keymap, warn), (Keymap::Standard, None));
+
+        std::fs::write(&path, "keymap = \"vim\"\n").unwrap();
+        let (s, warn) = Settings::load(&path);
+        assert_eq!((s.keymap, warn), (Keymap::Vim, None));
+
+        std::fs::write(&path, "keymap = \"emacs\"\n").unwrap();
+        let (s, warn) = Settings::load(&path);
+        assert_eq!(s, Settings::default());
+        assert!(warn.is_some());
     }
 
     #[test]

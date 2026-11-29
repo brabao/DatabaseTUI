@@ -1599,6 +1599,33 @@ mod tests {
     }
 
     #[test]
+    fn palette_window_scrolls_past_12_matches() {
+        init(Locale::PtBr);
+        let mut m = Modal::Palette(PaletteState::new());
+        for _ in 0..15 {
+            m.handle_key(key(KeyCode::Down), 0);
+        }
+        let Modal::Palette(p) = &m else {
+            unreachable!()
+        };
+        assert_eq!(p.selected, 15);
+        let selected = tr(p.matches[15].title());
+        let first = tr(p.matches[0].title());
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buf = Buffer::empty(area);
+        let theme = Theme::default();
+        ModalView {
+            modal: &m,
+            connections: &[],
+            theme: &theme,
+        }
+        .render(area, &mut buf);
+        let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains(selected), "{selected} not shown");
+        assert!(!text.contains(first), "{first} still shown");
+    }
+
+    #[test]
     fn prompt_edits_and_submits() {
         let mut m = Modal::Prompt {
             title: "t".into(),
@@ -1804,7 +1831,11 @@ mod tests {
         }
         .render(area, &mut buf);
         let text: String = buf.content().iter().map(|c| c.symbol()).collect();
-        for a in Action::ALL {
+        // Palette-only actions have no keys to show.
+        for a in Action::ALL
+            .iter()
+            .filter(|a| !Action::PALETTE_ONLY.contains(a))
+        {
             assert!(text.contains(tr(a.help_title())), "{a:?}");
             let label = match a {
                 Action::FocusLeft | Action::FocusRight | Action::FocusUp | Action::FocusDown => {
