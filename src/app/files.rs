@@ -8,6 +8,7 @@ use crossterm::event::KeyEvent;
 use super::layout::Focus;
 use super::tabs::file_title;
 use super::{ws_error_text, App};
+use crate::config::file_connections::{workspace_key, FileBinding};
 use crate::editor::editorconfig;
 use crate::i18n::{tr, trf, Msg};
 use crate::ui::files_panel::FilesAction;
@@ -68,9 +69,57 @@ impl App {
             Ok(file) => {
                 let id = self.tabs.open_file(path.clone(), file);
                 self.apply_editorconfig(id, &path);
+                self.apply_file_connection(id, &path);
                 self.focus = Focus::Editor;
             }
             Err(e) => self.set_status(ws_error_text(&e), MessageLevel::Error),
+        }
+    }
+
+    /// Gives tab `id` the connection remembered for `path`, when that
+    /// connection still exists (otherwise the binding is kept untouched).
+    fn apply_file_connection(&mut self, id: u64, path: &Path) {
+        let Some(key) = workspace_key(self.workspace.root(), path) else {
+            return;
+        };
+        let Some(conn) = self.file_conns.get(&key).map(|b| b.connection.clone()) else {
+            return;
+        };
+        if self.store.get(&conn).is_none() {
+            return;
+        }
+        if let Some(t) = self.tabs.get_mut(id) {
+            if t.connection_id.is_none() {
+                t.connection_id = Some(conn);
+            }
+        }
+    }
+
+    /// Remembers `conn` as the connection of the workspace file `path`.
+    pub(super) fn remember_file_connection(&mut self, path: &Path, conn: &str) {
+        let Some(key) = workspace_key(self.workspace.root(), path) else {
+            return;
+        };
+        let binding = FileBinding {
+            connection: conn.to_string(),
+            database: self.file_conns.get(&key).and_then(|b| b.database.clone()),
+        };
+        self.file_conns.set(key, binding);
+        self.persist_file_conns();
+    }
+
+    /// Writes the index; a failure is a status warning (memory keeps the
+    /// bindings). Never overwrites a file that could not be read.
+    fn persist_file_conns(&mut self) {
+        if self.file_conns_readonly {
+            return;
+        }
+        if let Err(e) = self.file_conns.save() {
+            let msg = trf(
+                Msg::FileConnectionsSaveFailed,
+                &[("msg", &format!("{e:#}"))],
+            );
+            self.set_status(msg, MessageLevel::Warning);
         }
     }
 
@@ -92,6 +141,10 @@ impl App {
     pub(super) fn delete_path(&mut self, path: &Path) {
         match self.workspace.delete(path) {
             Ok(()) => {
+                if let Some(key) = workspace_key(self.workspace.root(), path) {
+                    self.file_conns.remove_prefix(&key);
+                    self.persist_file_conns();
+                }
                 self.tabs.detach_path(path);
                 self.refresh_files();
             }
@@ -167,6 +220,10 @@ impl App {
                     let _ = self.workspace.delete(&path);
                     return Err(e);
                 }
+                let conn = self.tabs.get(*id).and_then(|t| t.connection_id.clone());
+                if let Some(conn) = conn {
+                    self.remember_file_connection(&path, &conn);
+                }
                 self.saved(*id, path);
             }
             PromptAction::NewFile(dir) => {
@@ -180,6 +237,11 @@ impl App {
             }
             PromptAction::Rename(from) => {
                 let to = self.workspace.rename(from, text)?;
+                let keys = (workspace_key(&root, from), workspace_key(&root, &to));
+                if let (Some(a), Some(b)) = keys {
+                    self.file_conns.rename_prefix(&a, &b);
+                    self.persist_file_conns();
+                }
                 self.tabs.rename_path(from, &to);
                 self.refresh_files();
             }

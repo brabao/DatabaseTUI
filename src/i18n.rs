@@ -287,6 +287,10 @@ pub enum Msg {
     ConnectionsSaveFailed,
     /// Saving is blocked because connections.toml could not be read.
     ConnectionsReadOnly,
+    /// file-connections.toml could not be read; arg `msg`.
+    FileConnectionsInvalid,
+    /// file-connections.toml could not be written; arg `msg`.
+    FileConnectionsSaveFailed,
     /// A connection was saved; arg `name`.
     ConnectionSaved,
     /// A file was saved; arg `name`.
@@ -624,6 +628,18 @@ fn text(l: Locale, msg: Msg) -> &'static str {
         }
         (Locale::PtBr, Msg::ConnectionsReadOnly) => {
             "Arquivo de conexões ilegível; não será sobrescrito"
+        }
+        (Locale::En, Msg::FileConnectionsInvalid) => {
+            "Could not read file-connections.toml ({msg}); files will not remember connections"
+        }
+        (Locale::PtBr, Msg::FileConnectionsInvalid) => {
+            "Erro ao ler file-connections.toml ({msg}); os arquivos não lembrarão a conexão"
+        }
+        (Locale::En, Msg::FileConnectionsSaveFailed) => {
+            "Could not save file-connections.toml: {msg}"
+        }
+        (Locale::PtBr, Msg::FileConnectionsSaveFailed) => {
+            "Erro ao salvar file-connections.toml: {msg}"
         }
         (Locale::En, Msg::ConnectionSaved) => "Connection saved: {name}",
         (Locale::PtBr, Msg::ConnectionSaved) => "Conexão salva: {name}",

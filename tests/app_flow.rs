@@ -107,6 +107,32 @@ impl TestApp {
         }
     }
 
+    /// Shuts the app down and starts a new one over the same directories;
+    /// `before` runs between the two (to prepare files).
+    fn restart(self, before: impl FnOnce(&AppPaths)) -> TestApp {
+        let TestApp { app, rx, _rt, tmp } = self;
+        if let Some(h) = app.shutdown() {
+            _rt.block_on(async {
+                let _ = tokio::time::timeout(TIMEOUT, h).await;
+            });
+        }
+        let paths = AppPaths::under(tmp.path()).unwrap();
+        before(&paths);
+        let settings = Settings {
+            clipboard: ClipboardMode::Osc52,
+            ..Settings::default()
+        };
+        let (tx, new_rx) = mpsc::channel();
+        drop(rx);
+        let app = App::new(paths, settings, _rt.handle().clone(), tx).unwrap();
+        TestApp {
+            app,
+            rx: new_rx,
+            _rt,
+            tmp,
+        }
+    }
+
     fn send(&mut self, ev: AppEvent) -> Control {
         self.app.handle(ev)
     }
@@ -1455,4 +1481,44 @@ fn find_bar_opens_from_any_panel_and_closes_with_the_editor_unfocused() {
     // Ctrl+F with the bar open keeps the options.
     t.key(KeyCode::Char('f'), KeyModifiers::CONTROL);
     assert!(t.app.tabs().active().find.as_ref().unwrap().query.regex);
+}
+
+#[test]
+fn file_remembers_connection() {
+    let mut t = TestApp::new();
+    let file = t.workspace().canonicalize().unwrap().join("a.sql");
+    t.key(KeyCode::Left, KeyModifiers::ALT);
+    t.plain(KeyCode::Enter);
+    assert_eq!(t.app.tabs().active().path.as_deref(), Some(file.as_path()));
+    assert!(t.app.tabs().active().connection_id.is_none());
+    t.pick_connection();
+    t.key(KeyCode::Char('w'), KeyModifiers::CONTROL);
+    t.key(KeyCode::Left, KeyModifiers::ALT);
+    t.plain(KeyCode::Enter);
+    assert_eq!(t.app.tabs().active().path.as_deref(), Some(file.as_path()));
+    assert_eq!(t.app.tabs().active().connection_id.as_deref(), Some("c1"));
+
+    // A fresh app over the same directories remembers it too.
+    let mut t = t.restart(|_| {});
+    t.key(KeyCode::Left, KeyModifiers::ALT);
+    t.plain(KeyCode::Enter);
+    assert_eq!(t.app.tabs().active().path.as_deref(), Some(file.as_path()));
+    assert_eq!(t.app.tabs().active().connection_id.as_deref(), Some("c1"));
+}
+
+#[test]
+fn invalid_file_connections_warns_and_is_not_overwritten() {
+    let t = TestApp::new();
+    let mut t = t.restart(|p| {
+        std::fs::write(p.data_dir.join("file-connections.toml"), "files = [oops").unwrap();
+    });
+    assert_eq!(
+        t.app.status_message().map(|(_, l)| l),
+        Some(databasetui::ui::statusbar::MessageLevel::Warning)
+    );
+    t.key(KeyCode::Left, KeyModifiers::ALT);
+    t.plain(KeyCode::Enter);
+    t.pick_connection();
+    let p = t.tmp.path().join("data").join("file-connections.toml");
+    assert_eq!(std::fs::read_to_string(p).unwrap(), "files = [oops");
 }

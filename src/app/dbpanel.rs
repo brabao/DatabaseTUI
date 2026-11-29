@@ -30,7 +30,10 @@ impl App {
         let active = self.tabs.active().id;
         if self.tabs.active().connection_id.as_deref() != Some(id.as_str()) {
             self.close_sessions(|t| t.id == active);
-            self.tabs.active_mut().connection_id = Some(id);
+            self.tabs.active_mut().connection_id = Some(id.clone());
+        }
+        if let Some(path) = self.tabs.active().path.clone() {
+            self.remember_file_connection(&path, &id);
         }
         if std::mem::take(&mut self.run_after_pick) {
             self.execute();

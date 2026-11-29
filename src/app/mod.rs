@@ -32,6 +32,7 @@ use tokio::task::JoinHandle;
 
 use crate::clipboard::{Clipboard, ClipboardMode, CopyResult};
 use crate::config::connections::ConnectionStore;
+use crate::config::file_connections::FileConnections;
 use crate::config::settings::Settings;
 use crate::db::worker::{SessionEvent, SessionHandle, SessionId};
 use crate::editor::{self, FindOutcome, FindState, KeyOutcome};
@@ -93,6 +94,10 @@ pub struct App {
     store: ConnectionStore,
     /// `connections.toml` exists but could not be read: never overwrite it.
     store_readonly: bool,
+    /// Last connection of each workspace file.
+    file_conns: FileConnections,
+    /// `file-connections.toml` exists but could not be read: never overwrite it.
+    file_conns_readonly: bool,
     tree: DbTree,
     cache: MetadataCache,
     /// Metadata worker per connection id (separate from the tabs' workers).
@@ -135,6 +140,15 @@ impl App {
                 (ConnectionStore::empty(conn_path), true)
             }
         };
+        let fc_path = paths.data_dir.join("file-connections.toml");
+        let (file_conns, file_conns_readonly) = match FileConnections::load(&fc_path) {
+            Ok(f) => (f, false),
+            Err(e) => {
+                let msg = trf(Msg::FileConnectionsInvalid, &[("msg", &format!("{e:#}"))]);
+                status = Some((msg, MessageLevel::Warning));
+                (FileConnections::empty(fc_path), true)
+            }
+        };
         let mut tree = DbTree::default();
         tree.set_connections(&store.connections);
 
@@ -172,6 +186,8 @@ impl App {
             events: events.clone(),
             store,
             store_readonly,
+            file_conns,
+            file_conns_readonly,
             tree,
             cache: MetadataCache::default(),
             meta: HashMap::new(),
