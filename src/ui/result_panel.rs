@@ -6,10 +6,11 @@ use std::fmt::Display;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
-use ratatui::text::Span;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Widget};
 
 use crate::db::types::Value;
+use crate::fuzzy::fold;
 use crate::i18n::{tr, trf, Msg};
 use crate::result::{cell_text_prefix, fit, text_width, GridState, ResultSet, ResultTabs};
 use crate::ui::tabs_bar::visible_range;
@@ -39,7 +40,17 @@ pub struct ResultPanel<'a> {
 /// Number of data rows visible in a panel of `area` showing `results`
 /// (borders, header and the tab strip excluded).
 pub fn page_height(area: Rect, results: &ResultTabs) -> usize {
-    (area.height as usize).saturating_sub(3 + strip_rows(results))
+    (area.height as usize).saturating_sub(3 + strip_rows(results) + search_rows(results))
+}
+
+/// Lines taken by the search input: one while the active tab's is edited.
+fn search_rows(results: &ResultTabs) -> usize {
+    usize::from(
+        results
+            .active()
+            .and_then(|t| t.search.as_ref())
+            .is_some_and(|s| s.editing),
+    )
 }
 
 /// Lines taken by the tab strip: one when there are several results.
@@ -181,13 +192,36 @@ impl Widget for ResultPanel<'_> {
             }
         }
         if let Some(tab) = self.results.active_mut() {
-            draw_result(&tab.rs, &mut tab.grid, inner, buf, t);
+            let search = tab.search.as_ref().filter(|s| !s.text.is_empty());
+            let needle = search.map(|s| fold(&s.text));
+            // While editing, the last line is the search input.
+            if tab.search.as_ref().is_some_and(|s| s.editing) {
+                let text = search.map_or("", |s| s.text.as_str());
+                let line = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
+                Line::styled(
+                    format!("/{}▏", text.replace(['\n', '\r'], " ")),
+                    Style::default().fg(t.accent),
+                )
+                .render(line, buf);
+                inner.height -= 1;
+                if inner.height == 0 {
+                    return;
+                }
+            }
+            draw_result(&tab.rs, &mut tab.grid, needle.as_deref(), inner, buf, t);
         }
     }
 }
 
 /// Draws one result (its error, or its grid) in `inner`, which is not empty.
-fn draw_result(rs: &ResultSet, st: &mut GridState, inner: Rect, buf: &mut Buffer, t: &Theme) {
+fn draw_result(
+    rs: &ResultSet,
+    st: &mut GridState,
+    needle: Option<&str>,
+    inner: Rect,
+    buf: &mut Buffer,
+    t: &Theme,
+) {
     if let Some(err) = &rs.error {
         let first = err.lines().next().unwrap_or("");
         buf.set_stringn(
@@ -247,6 +281,11 @@ fn draw_result(rs: &ResultSet, st: &mut GridState, inner: Rect, buf: &mut Buffer
             }
             if selected_row {
                 style = style.bg(t.cursor_line_bg);
+            }
+            if let (Some(n), Some(v)) = (needle, v) {
+                if fold(&cell_text_prefix(v, CELL_READ_LIMIT)).contains(n) {
+                    style = style.bg(t.search_bg);
+                }
             }
             if sel.rows.contains(&i) && sel.cols.contains(&c) {
                 style = style.bg(t.selection_bg);
@@ -348,6 +387,42 @@ mod tests {
         rs.elapsed = Some(std::time::Duration::from_millis(12));
         let term = draw(Some(&rs), &mut GridState::default(), 60, 8);
         insta::assert_snapshot!(term.backend());
+    }
+
+    #[test]
+    fn search_highlights_matches() {
+        init(Locale::PtBr);
+        let mut rs = ResultSet::new(vec![col("nome")]);
+        rs.push_rows(
+            vec![
+                vec![Value::Text("Ana".into())],
+                vec![Value::Text("Bia".into())],
+                vec![Value::Text("Joao".into())],
+            ],
+            true,
+        );
+        let mut tabs = ResultTabs::default();
+        tabs.start(0, String::new());
+        let t = tabs.current_mut().unwrap();
+        t.rs = rs;
+        t.grid.row = 2;
+        t.search = Some(crate::ui::input_line::LineInput {
+            text: "AN".into(),
+            editing: false,
+        });
+        let term = draw_tabs(&mut tabs, 40, 8);
+        let theme = Theme::default();
+        let buf = term.backend().buffer();
+        // Data rows start at y = 2; the column starts at x = 1.
+        assert_eq!(buf[(1, 2)].bg, theme.search_bg);
+        assert_ne!(buf[(1, 3)].bg, theme.search_bg);
+        // While editing, the last inner line shows the input.
+        let t = tabs.current_mut().unwrap();
+        if let Some(s) = t.search.as_mut() {
+            s.editing = true;
+        }
+        let term = draw_tabs(&mut tabs, 40, 8);
+        assert!(line(&term, 6).starts_with("│/AN"), "{}", line(&term, 6));
     }
 
     #[test]

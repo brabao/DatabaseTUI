@@ -2161,3 +2161,102 @@ fn files_filter_esc_while_editing_clears() {
     assert!(t.app.files().filter.is_none());
     assert_eq!(t.app.focus(), Focus::Files);
 }
+
+/// The grid cursor of the active result tab.
+fn grid_row(t: &TestApp) -> usize {
+    t.app.tabs().active().results.active().unwrap().grid.row
+}
+
+#[test]
+fn grid_search_moves_cursor() {
+    let mut t = TestApp::new();
+    run_and_focus_grid(&mut t, "select name from customers order by id;");
+    t.plain(KeyCode::Char('/'));
+    t.type_str("bia");
+    t.plain(KeyCode::Enter);
+    assert_eq!(grid_row(&t), 1);
+    // The only match: `n` wraps around onto it.
+    t.plain(KeyCode::Char('n'));
+    assert_eq!(grid_row(&t), 1);
+    let (msg, _) = t.app.status_message().unwrap();
+    assert_eq!(msg, tr(Msg::VimSearchWrapped));
+    t.key(KeyCode::Char('N'), KeyModifiers::SHIFT);
+    assert_eq!(grid_row(&t), 1);
+
+    t.plain(KeyCode::Char('/'));
+    t.type_str("zzz");
+    t.plain(KeyCode::Enter);
+    let (msg, _) = t.app.status_message().unwrap();
+    assert_eq!(msg, tr(Msg::GridNoMatch));
+    // Esc while editing drops the search; Esc after Enter drops it too.
+    t.plain(KeyCode::Char('/'));
+    t.plain(KeyCode::Esc);
+    assert!(t
+        .app
+        .tabs()
+        .active()
+        .results
+        .active()
+        .unwrap()
+        .search
+        .is_none());
+    t.plain(KeyCode::Char('/'));
+    t.type_str("a");
+    t.plain(KeyCode::Enter);
+    assert!(t
+        .app
+        .tabs()
+        .active()
+        .results
+        .active()
+        .unwrap()
+        .search
+        .is_some());
+    t.plain(KeyCode::Esc);
+    assert!(t
+        .app
+        .tabs()
+        .active()
+        .results
+        .active()
+        .unwrap()
+        .search
+        .is_none());
+    assert_eq!(t.app.focus(), Focus::Bottom);
+}
+
+#[test]
+fn copy_as_without_result_does_nothing() {
+    let mut t = TestApp::new();
+    t.key(KeyCode::Down, KeyModifiers::ALT);
+    assert_eq!(t.app.focus(), Focus::Bottom);
+    t.key(KeyCode::Char('Y'), KeyModifiers::SHIFT);
+    assert!(t.app.modal().is_none());
+    let (msg, _) = t.app.status_message().unwrap();
+    assert_eq!(msg, tr(Msg::NothingToCopy));
+}
+
+#[test]
+fn new_result_clears_grid_anchor() {
+    let mut t = TestApp::new();
+    run_and_focus_grid(&mut t, "select name from customers order by id;");
+    t.key(KeyCode::Down, KeyModifiers::SHIFT);
+    assert!(t
+        .app
+        .tabs()
+        .active()
+        .results
+        .active()
+        .unwrap()
+        .grid
+        .anchor
+        .is_some());
+    t.plain(KeyCode::F(5));
+    t.pump_until("rerun loaded", TIMEOUT, |a| {
+        a.tabs().active().running.is_none() && TestApp::result_rows(a) == 2
+    });
+    let g = t.app.tabs().active().results.active().unwrap().grid;
+    assert_eq!(g.anchor, None);
+    assert_eq!(g.selection().rows, g.row..=g.row);
+    assert_eq!(g.selection().cols, g.col..=g.col);
+}

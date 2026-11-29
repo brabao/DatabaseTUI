@@ -111,6 +111,9 @@ hide the panel when it already has focus. Result and Output share the bottom doc
 | `Y` | Copy as… |
 | `e` | Export… |
 | `Ctrl+A` | Select all |
+| `/` | Search the grid |
+| `n` | Next match |
+| `N` | Previous match |
 
 `Shift` plus a movement key extends the selection to a range; `Ctrl+A` selects
 everything loaded so far.

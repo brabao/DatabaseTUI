@@ -83,6 +83,12 @@ pub enum Action {
     ExportResult,
     /// Result: select every loaded cell.
     ResultSelectAll,
+    /// Result: search the loaded cells.
+    ResultSearch,
+    /// Result: go to the next match of the search.
+    ResultNextMatch,
+    /// Result: go to the previous match of the search.
+    ResultPrevMatch,
     /// Files: open the selected file, or expand/collapse the folder.
     FilesOpen,
     /// Files: create a file next to the selection.
@@ -153,6 +159,9 @@ impl Action {
         Action::CopyAs,
         Action::ExportResult,
         Action::ResultSelectAll,
+        Action::ResultSearch,
+        Action::ResultNextMatch,
+        Action::ResultPrevMatch,
         Action::FilesOpen,
         Action::FilesNewFile,
         Action::FilesNewFolder,
@@ -224,6 +233,9 @@ impl Action {
             Action::CopyAs => Msg::KeyCopyAs,
             Action::ExportResult => Msg::KeyExport,
             Action::ResultSelectAll => Msg::KeySelectAll,
+            Action::ResultSearch => Msg::KeyResultSearch,
+            Action::ResultNextMatch => Msg::KeyNextMatch,
+            Action::ResultPrevMatch => Msg::KeyPrevMatch,
             Action::FilesOpen => Msg::KeyOpenExpand,
             Action::FilesNewFile => Msg::KeyNewFile,
             Action::FilesNewFolder => Msg::KeyNewFolder,
@@ -566,6 +578,9 @@ pub const BINDINGS: &[Binding] = &[
         Scope::Panel(PanelScope::Result),
     ),
     bind(Action::ResultSelectAll, &[ctrl(KeyCode::Char('A'))], RESULT),
+    bind(Action::ResultSearch, &[key(KeyCode::Char('/'))], RESULT),
+    bind(Action::ResultNextMatch, &[key(KeyCode::Char('n'))], RESULT),
+    bind(Action::ResultPrevMatch, &[key(KeyCode::Char('N'))], RESULT),
 ];
 
 /// What decides which scopes are active for a key press.
@@ -706,6 +721,9 @@ mod tests {
             | Action::CopyAs
             | Action::ExportResult
             | Action::ResultSelectAll
+            | Action::ResultSearch
+            | Action::ResultNextMatch
+            | Action::ResultPrevMatch
             | Action::FilesOpen
             | Action::FilesNewFile
             | Action::FilesNewFolder
@@ -808,7 +826,6 @@ mod tests {
             (KeyCode::Esc, n, ed, None),
             (KeyCode::Char('f'), n, out, Some(OutputFilter)),
             (KeyCode::Char('/'), n, out, Some(OutputSearch)),
-            (KeyCode::Char('/'), n, res, None),
             (KeyCode::Char('/'), n, files, Some(TreeFilter)),
             (
                 KeyCode::Char('/'),
@@ -909,6 +926,9 @@ mod tests {
             (KeyCode::Char('r'), n, dbs, None),
             (KeyCode::Enter, n, dbs, Some(DbToggle)),
             (KeyCode::Char('a'), ctrl, res, Some(ResultSelectAll)),
+            (KeyCode::Char('/'), n, res, Some(ResultSearch)),
+            (KeyCode::Char('n'), n, res, Some(ResultNextMatch)),
+            (KeyCode::Char('N'), shift, res, Some(ResultPrevMatch)),
             (KeyCode::Char('a'), ctrl, out, None),
             (KeyCode::Char('a'), ctrl, files, None),
             (KeyCode::Char('d'), ctrl, files, None),
