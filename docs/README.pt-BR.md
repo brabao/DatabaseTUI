@@ -152,8 +152,10 @@ editor; as abas de resultado não são salvas na sessão.
   um temporário oculto `.{nome}.part` na mesma pasta e o renomeia no fim; falha ou
   cancelamento o apagam.
 - Quando o resultado não está completo (há mais páginas), "todas as linhas" executa a
-  consulta da aba de novo numa conexão nova e grava todas as linhas em streaming. `F9`
-  cancela uma consulta em execução; sem execução, cancela a exportação em andamento.
+  consulta da aba de novo numa conexão nova e grava todas as linhas em streaming. Ela usa
+  a conexão que produziu o resultado, mesmo que a aba tenha trocado de conexão depois; se
+  essa conexão foi apagada, a exportação falha com um erro. `F9` cancela uma consulta em
+  execução; sem execução, cancela a exportação em andamento.
 
 **Clipboard.** Copiar sempre grava no clipboard interno do dbtui e envia uma sequência
 OSC 52 ao terminal (funciona por SSH). Com um desktop local (macOS fora de SSH; Linux com

@@ -151,7 +151,9 @@ editor tab; result tabs are not saved in the session.
   The file is written to a hidden `.{name}.part` next to it and renamed at the end;
   failure or cancellation removes it.
 - When the result is not complete (more pages to load), "all rows" runs the tab's
-  query again on a new connection and streams every row to the file. `F9` cancels a
+  query again on a new connection and streams every row to the file. It uses the
+  connection that produced the result, even if the tab was switched to another one
+  since; if that connection was deleted, the export fails with an error. `F9` cancels a
   running query; with nothing running it cancels the export in progress.
 
 **Clipboard.** Copying always fills dbtui's internal clipboard and sends an OSC 52

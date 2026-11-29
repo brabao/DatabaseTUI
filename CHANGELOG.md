@@ -27,7 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - System clipboard through OSC 52 and `arboard`, with `clipboard = "auto" | "osc52" |
     "system"` in `config.toml`; `Ctrl+V` pastes from the system clipboard.
   - Export of a result to a file (`e`), written in the background through a `.part`
-    file; "all rows" re-runs a read-only query on a new connection and streams it.
+    file; "all rows" re-runs a read-only query on a new connection to the connection that
+    produced the result and streams it.
   - Text viewer (`Enter`) for the whole value of a cell and for the SQL of an Output
     entry, with line wrapping and pretty-printed JSON.
   - Output: filter by current tab or the tab's connection (`f`), search (`/`), view the

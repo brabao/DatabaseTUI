@@ -104,6 +104,9 @@ pub struct ResultTab {
     pub index: usize,
     /// Statement text.
     pub sql: String,
+    /// Id of the connection the statement ran on (exporting every row runs
+    /// it there again, whatever the editor tab uses now).
+    pub connection_id: Option<String>,
     /// Rows loaded so far, plus how the statement went.
     pub rs: ResultSet,
     /// Cursor of the tab's grid.
