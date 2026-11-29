@@ -384,11 +384,17 @@ fn cls(buf: &Buffer, p: Pos, big: bool) -> u8 {
     };
     match c {
         None => 0,
-        Some(c) if c.is_whitespace() => 0,
+        Some(c) if is_blank(c) => 0,
         Some(_) if big => 1,
         Some(c) if c.is_alphanumeric() || c == '_' => 2,
         Some(_) => 1,
     }
+}
+
+/// A space or a tab (vim's "white"): the only chars that count as blanks for
+/// words, indentation and text objects.
+pub(super) fn is_blank(c: char) -> bool {
+    c == ' ' || c == '\t'
 }
 
 /// Moves along the run of class `class`; true when the text ended.

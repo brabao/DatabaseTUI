@@ -1,7 +1,7 @@
 //! Operators over char and line ranges, the register they fill, and the
 //! other editing commands of normal mode (`J`, `r`, `~`).
 
-use super::motion::{first_non_blank, MotionKind, Target};
+use super::motion::{first_non_blank, is_blank, MotionKind, Target};
 use crate::editor::buffer::{Buffer, Pos};
 
 /// What kind of text a [`Register`] holds, which decides how it is pasted.
@@ -329,11 +329,6 @@ fn toggle(c: char) -> char {
     } else {
         c
     }
-}
-
-/// A space or a tab (vim's "white").
-fn is_blank(c: char) -> bool {
-    c == ' ' || c == '\t'
 }
 
 /// The leading blanks of `line`.
