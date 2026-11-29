@@ -1646,11 +1646,55 @@ fn session_path(t: &TestApp) -> PathBuf {
 #[test]
 fn quit_with_dirty_console_does_not_ask() {
     let mut t = TestApp::new();
-    t.plain(KeyCode::Char('x'));
+    t.type_str("select 7");
     assert_eq!(
         t.key(KeyCode::Char('q'), KeyModifiers::CONTROL),
         Control::Quit
     );
+    // Written before quitting, not left to the background task.
+    let s = databasetui::session::load(&session_path(&t))
+        .unwrap()
+        .expect("session written on quit");
+    assert_eq!(s.tabs[0].text.as_deref(), Some("select 7"));
+}
+
+#[test]
+fn quit_with_dirty_console_asks_when_session_unwritable() {
+    let mut t = TestApp::new();
+    // A directory where the session file goes: writing it fails, even as root.
+    std::fs::create_dir(session_path(&t)).unwrap();
+    t.type_str("select 7");
+    assert_eq!(
+        t.key(KeyCode::Char('q'), KeyModifiers::CONTROL),
+        Control::Continue
+    );
+    match t.app.modal() {
+        Some(Modal::Confirm { message, .. }) => assert!(message.contains("console-1")),
+        other => panic!("expected a confirmation, got {other:?}"),
+    }
+    let prefix = tr(Msg::SessionSaveFailed).split("{msg}").next().unwrap();
+    let (msg, level) = t.app.status_message().expect("an error");
+    assert!(msg.starts_with(prefix), "{msg}");
+    assert_eq!(level, databasetui::ui::statusbar::MessageLevel::Error);
+    assert_eq!(t.plain(KeyCode::Enter), Control::Quit);
+}
+
+#[test]
+fn persist_error_retries_same_snapshot() {
+    let mut t = TestApp::new();
+    t.type_str("select 9");
+    t.app.autosave_now();
+    let path = session_path(&t);
+    t.pump_until("session written", TIMEOUT, |_| path.exists());
+    std::fs::remove_file(&path).unwrap();
+    // Unchanged session: nothing new is sent...
+    t.app.autosave_now();
+    t.pump_for(Duration::from_millis(200));
+    assert!(!path.exists());
+    // ...unless the last write failed: then the same snapshot goes again.
+    t.send(AppEvent::PersistError("disk full".into()));
+    t.app.autosave_now();
+    t.pump_until("session rewritten", TIMEOUT, |_| path.exists());
 }
 
 #[test]

@@ -300,6 +300,8 @@ pub enum Msg {
     SessionBackupFailed,
     /// The session could not be written; arg `msg`.
     SessionSaveFailed,
+    /// Printed on exit when a background write did not finish in time.
+    ShutdownWritesUnfinished,
     /// A connection was saved; arg `name`.
     ConnectionSaved,
     /// A file was saved; arg `name`.
@@ -670,6 +672,12 @@ fn text(l: Locale, msg: Msg) -> &'static str {
         }
         (Locale::En, Msg::SessionSaveFailed) => "Could not save the session: {msg}",
         (Locale::PtBr, Msg::SessionSaveFailed) => "Erro ao salvar a sessão: {msg}",
+        (Locale::En, Msg::ShutdownWritesUnfinished) => {
+            "Some changes may not have been saved: a background write did not finish in time"
+        }
+        (Locale::PtBr, Msg::ShutdownWritesUnfinished) => {
+            "Algumas alterações podem não ter sido salvas: uma gravação em segundo plano não terminou a tempo"
+        }
         (Locale::En, Msg::ConnectionSaved) => "Connection saved: {name}",
         (Locale::PtBr, Msg::ConnectionSaved) => "Conexão salva: {name}",
         (Locale::En, Msg::Saved) => "Saved {name}",

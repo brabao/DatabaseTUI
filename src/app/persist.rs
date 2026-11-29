@@ -63,7 +63,7 @@ async fn run(
             text = newer;
         }
         let path = data_dir.join(SESSION_FILE);
-        let res = tokio::task::spawn_blocking(move || write_atomic(&path, &text))
+        let res = tokio::task::spawn_blocking(move || write_atomic(&path, &text, ".tmp"))
             .await
             .unwrap_or_else(|e| Err(anyhow::anyhow!("session writer stopped: {e}")));
         if let Err(e) = res {
@@ -74,14 +74,15 @@ async fn run(
     }
 }
 
-/// Writes `text` to `path` through a temporary file in the same directory,
-/// owner-only on unix, then renames it over `path`.
-fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
+/// Writes `text` to `path` through a temporary file in the same directory
+/// (`path` plus `tmp_suffix`), owner-only on unix, then renames it over
+/// `path`. Writers that may run at the same time use different suffixes.
+fn write_atomic(path: &Path, text: &str, tmp_suffix: &str) -> anyhow::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     }
     let mut tmp = path.to_path_buf().into_os_string();
-    tmp.push(".tmp");
+    tmp.push(tmp_suffix);
     let tmp = PathBuf::from(tmp);
     write_private(&tmp, text).with_context(|| format!("cannot write {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("cannot replace {}", path.display()))
@@ -158,6 +159,24 @@ impl App {
         if text != self.last_session && tx.send(PersistCommand::Session(text.clone())).is_ok() {
             self.last_session = text;
         }
+    }
+
+    /// Writes the session right away on the UI thread (a small write the
+    /// user triggers by quitting), so console text never depends on the
+    /// background task finishing after the UI is gone. The error text when
+    /// it cannot be written (or must not be, see `session_writable`).
+    pub(super) fn save_session_now(&mut self) -> Result<(), String> {
+        if !self.session_writable {
+            return Err(format!(
+                "{} could not be backed up; not overwriting it",
+                self.session_path.display()
+            ));
+        }
+        let text = session::to_toml(&self.session_state());
+        // `last_session` is left alone: a snapshot still queued in the task
+        // may land after this one, so shutdown must send this text again
+        // whenever it differs from the last one sent.
+        write_atomic(&self.session_path, &text, ".quit.tmp").map_err(|e| format!("{e:#}"))
     }
 
     /// Saves the session when the autosave countdown is over.
