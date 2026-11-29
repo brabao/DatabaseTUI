@@ -126,6 +126,7 @@ impl App {
             .find
             .as_ref()
             .map(|st| (st.matches.as_slice(), st.current));
+        let visual = tab.vim.visual_span(&tab.buffer);
         f.render_stateful_widget(
             EditorView {
                 buf: &tab.buffer,
@@ -133,6 +134,7 @@ impl App {
                 theme,
                 focused: editor_focused,
                 search,
+                visual,
             },
             text_area,
             &mut tab.view,
@@ -153,6 +155,7 @@ impl App {
                 theme,
                 focused: true,
                 search: None,
+                visual: None,
             };
             if let Some(pos) = view.cursor_screen_pos(text_area, &tab.view) {
                 f.set_cursor_position(pos);

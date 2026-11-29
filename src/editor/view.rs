@@ -1,5 +1,6 @@
-//! Highlighted editor widget: line-number gutter, token colors, selection,
-//! cursor-line background and cursor-following scroll.
+//! Highlighted editor widget: line-number gutter, token colors, selection
+//! (the editor's or vim's visual one), cursor-line background and
+//! cursor-following scroll.
 
 use std::ops::Range;
 
@@ -11,6 +12,7 @@ use ratatui::{
 };
 
 use super::buffer::{cell_width_at, display_col, Buffer, Pos};
+use super::vim::VisualSpan;
 use crate::sql::{tokenize, Dialect, Token, TokenKind};
 use crate::ui::Theme;
 
@@ -55,6 +57,9 @@ pub struct EditorView<'a> {
     /// Find matches to highlight (sorted, non-overlapping byte ranges) and
     /// the index of the current one.
     pub search: Option<(&'a [Range<usize>], Option<usize>)>,
+    /// Vim's visual selection, drawn as the selection (in place of the
+    /// buffer's own).
+    pub visual: Option<VisualSpan>,
 }
 
 /// Width of the gutter: line-number digits plus one space.
@@ -122,6 +127,46 @@ impl EditorView<'_> {
         }
     }
 
+    /// The selected char columns `[s, e)` of line `ln` (`line_chars` long):
+    /// vim's visual selection when there is one, else the buffer's. Column
+    /// `line_chars` is the line-break cell: a charwise or linewise selection
+    /// that goes past it takes it, a block never does.
+    fn selected_cols(&self, ln: usize, line_chars: usize) -> Option<(usize, usize)> {
+        let past = line_chars + 1;
+        let Some(span) = self.visual else {
+            return self.buf.selection().and_then(|(a, b)| {
+                if ln < a.line || ln > b.line {
+                    return None;
+                }
+                let s = if ln == a.line { a.col } else { 0 };
+                let e = if ln == b.line { b.col } else { past };
+                Some((s, e))
+            });
+        };
+        match span {
+            VisualSpan::Chars { start, end } if (start.line..=end.line).contains(&ln) => {
+                let s = if ln == start.line { start.col } else { 0 };
+                let e = if ln == end.line {
+                    (end.col + 1).min(past)
+                } else {
+                    past
+                };
+                Some((s, e))
+            }
+            VisualSpan::Lines { first, last } if (first..=last).contains(&ln) => Some((0, past)),
+            VisualSpan::Block {
+                first,
+                last,
+                left,
+                right,
+            } if (first..=last).contains(&ln) => {
+                let e = right.map_or(line_chars, |r| r.saturating_add(1).min(line_chars));
+                (left < e).then_some((left, e))
+            }
+            _ => None,
+        }
+    }
+
     fn draw_line(
         &self,
         frame: &mut Frame,
@@ -134,15 +179,7 @@ impl EditorView<'_> {
         let line = self.buf.line(ln);
         let line_start = self.buf.byte_offset(Pos { line: ln, col: 0 });
         let line_chars = line.chars().count();
-        // Selected char-column range on this line; the newline cell counts.
-        let sel = self.buf.selection().and_then(|(a, b)| {
-            if ln < a.line || ln > b.line {
-                return None;
-            }
-            let s = if ln == a.line { a.col } else { 0 };
-            let e = if ln == b.line { b.col } else { line_chars + 1 };
-            Some((s, e))
-        });
+        let sel = self.selected_cols(ln, line_chars);
         let left = state.left_col;
         let right = left + text_w;
         let mut tix = state.tokens.partition_point(|t| t.end <= line_start);
@@ -314,6 +351,7 @@ mod tests {
                 theme: &theme,
                 focused: true,
                 search,
+                visual: None,
             };
             f.render_stateful_widget(view, f.area(), state);
         })
@@ -438,6 +476,7 @@ mod tests {
             theme: &Theme::default(),
             focused: true,
             search: None,
+            visual: None,
         };
         let (x, y) = view
             .cursor_screen_pos(Rect::new(0, 0, 20, 3), &st)
@@ -472,6 +511,7 @@ mod tests {
             theme: &theme,
             focused: true,
             search: None,
+            visual: None,
         };
         let st = EditorViewState::default();
         let area = Rect::new(3, 2, 30, 5);
@@ -495,6 +535,7 @@ mod tests {
             theme: &Theme::default(),
             focused: true,
             search: None,
+            visual: None,
         };
         assert_eq!(
             view.cursor_screen_pos(Rect::new(0, 0, 20, 3), &st),
@@ -538,6 +579,7 @@ mod tests {
             theme: &theme,
             focused: true,
             search: None,
+            visual: None,
         };
         for left in 0..12 {
             for text_w in 1..8 {
@@ -599,6 +641,7 @@ mod tests {
             theme: &theme,
             focused: true,
             search: None,
+            visual: None,
         };
         view.render(buf.area, &mut buf, &mut st);
         assert_eq!(buf[(2, 0)].symbol(), "東");
@@ -607,5 +650,73 @@ mod tests {
         // 京 is unselected on the cursor line: both cells use the line bg.
         assert_eq!(buf[(4, 0)].bg, theme.cursor_line_bg);
         assert_eq!(buf[(5, 0)].bg, theme.cursor_line_bg);
+    }
+
+    #[test]
+    fn visual_char_line_block_render() {
+        use crate::editor::vim::VisualSpan;
+        let theme = Theme::default();
+        // The cells of rows 0..3 (gutter "1 " of two cells) whose background
+        // is the selection's.
+        let painted = |text: &str, span: VisualSpan| -> Vec<Vec<usize>> {
+            let mut b = Buffer::from_text(text);
+            // Keep the cursor line (with its own background) out of the way.
+            b.set_cursor(Pos { line: 3, col: 0 });
+            let mut frame = Frame::empty(Rect::new(0, 0, 12, 4));
+            let view = EditorView {
+                buf: &b,
+                dialect: Dialect::Generic,
+                theme: &theme,
+                focused: true,
+                search: None,
+                visual: Some(span),
+            };
+            view.render(frame.area, &mut frame, &mut EditorViewState::default());
+            (0..3)
+                .map(|y| {
+                    (2..12)
+                        .filter(|&x| frame[(x, y)].bg == theme.selection_bg)
+                        .map(|x| usize::from(x - 2))
+                        .collect()
+                })
+                .collect()
+        };
+        // Chars from (0,1) to (1,0): `bc`, line 0's line break, `d`.
+        let span = VisualSpan::Chars {
+            start: Pos { line: 0, col: 1 },
+            end: Pos { line: 1, col: 0 },
+        };
+        assert_eq!(
+            painted("abc\nde\nf\nz", span),
+            vec![vec![1, 2, 3], vec![0], vec![]]
+        );
+        // Whole lines, with their line breaks.
+        let span = VisualSpan::Lines { first: 0, last: 1 };
+        assert_eq!(
+            painted("abc\nde\nf\nz", span),
+            vec![vec![0, 1, 2, 3], vec![0, 1, 2], vec![]]
+        );
+        // A block: its columns on every line that reaches them.
+        let span = VisualSpan::Block {
+            first: 0,
+            last: 2,
+            left: 1,
+            right: Some(2),
+        };
+        assert_eq!(
+            painted("abcd\nx\nabcd\nz", span),
+            vec![vec![1, 2], vec![], vec![1, 2]]
+        );
+        // A block to the end of the lines stops at their last char.
+        let span = VisualSpan::Block {
+            first: 0,
+            last: 1,
+            left: 1,
+            right: None,
+        };
+        assert_eq!(
+            painted("abcd\nab\nx\nz", span),
+            vec![vec![1, 2, 3], vec![1], vec![]]
+        );
     }
 }

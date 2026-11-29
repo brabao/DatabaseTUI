@@ -257,3 +257,71 @@ fn terminal_paste_in_normal_mode() {
     assert_eq!(text(&t), "cd");
     assert_eq!(mode(&t), Mode::Insert);
 }
+
+#[test]
+fn visual_line_runs_selection() {
+    let mut t = TestApp::vim();
+    t.pick_connection();
+    t.keys("iselect name from customers;<CR>select count(*) from n;<Esc>ggVj");
+    assert_eq!(mode(&t), Mode::VisualLine);
+    let done = |a: &databasetui::app::App| {
+        let tab = a.tabs().active();
+        tab.running.is_none() && tab.results.len() == 2
+    };
+    t.plain(KeyCode::F(5));
+    t.pump_until("both statements ran", TIMEOUT, done);
+    assert_eq!(mode(&t), Mode::VisualLine);
+    // The leader runs the selection again, still in visual mode.
+    let before = t.app.tabs().active().running;
+    t.keys("<Space>r");
+    assert_ne!(t.app.tabs().active().running, before);
+    t.pump_until("both statements ran again", TIMEOUT, done);
+    assert_eq!(mode(&t), Mode::VisualLine);
+    // Ctrl+Enter runs only the charwise selection: the first statement.
+    t.keys("<Esc>vf;");
+    t.key(KeyCode::Enter, KeyModifiers::CONTROL);
+    t.pump_until("one statement ran", TIMEOUT, |a| {
+        let tab = a.tabs().active();
+        tab.running.is_none() && tab.results.len() == 1
+    });
+    assert_eq!(mode(&t), Mode::Visual);
+}
+
+#[test]
+fn save_in_visual_keeps_mode() {
+    let mut t = TestApp::vim();
+    t.key(KeyCode::Left, KeyModifiers::ALT);
+    t.plain(KeyCode::Enter);
+    assert_eq!(text(&t), "select 1;\n");
+    t.keys("x");
+    t.keys("vl");
+    assert_eq!(mode(&t), Mode::Visual);
+    t.key(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    let saved = std::fs::read_to_string(t.workspace().join("a.sql")).unwrap();
+    assert_eq!(saved, "elect 1;\n");
+    assert!(!t.app.tabs().active().buffer.is_dirty());
+    assert_eq!(mode(&t), Mode::Visual);
+    // The selection is still there and still acts.
+    t.keys("d");
+    assert_eq!(text(&t), "ect 1;\n");
+}
+
+#[test]
+fn toggle_keymap_leaves_visual() {
+    let mut t = TestApp::vim();
+    t.keys("iab<Esc>0vl");
+    let span = t
+        .app
+        .tabs()
+        .active()
+        .vim
+        .visual_span(&t.app.tabs().active().buffer);
+    assert!(span.is_some());
+    assert!(t.screen().contains(tr(Msg::VimVisual)));
+    // Switching the keymap leaves visual mode.
+    palette(&mut t, Msg::KeyToggleKeymap);
+    assert_eq!(mode(&t), Mode::Normal);
+    palette(&mut t, Msg::KeyToggleKeymap);
+    t.keys("gvd");
+    assert_eq!(text(&t), "");
+}

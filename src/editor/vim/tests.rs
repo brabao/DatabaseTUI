@@ -212,7 +212,7 @@ fn release_events_are_not_handled() {
 fn reset_closes_the_insert_and_clamps() {
     let (mut buf, mut vim, _) = run_buf(&mut VimShared::default(), "|ab", "laxy");
     assert!(buf.in_group());
-    vim.reset(&mut buf);
+    vim.reset(&mut VimShared::default(), &mut buf);
     assert_eq!((vim.mode(), marked(&buf)), (Mode::Normal, "abx|y".into()));
     assert!(!buf.in_group());
     // The insert is one step; typing after the reset is a step of its own.
@@ -224,7 +224,7 @@ fn reset_closes_the_insert_and_clamps() {
     // A reset without an insert leaves the buffer's groups alone.
     let mut buf = buffer("a|b");
     buf.begin_group();
-    Vim::default().reset(&mut buf);
+    Vim::default().reset(&mut VimShared::default(), &mut buf);
     assert!(buf.in_group());
 }
 
@@ -1088,15 +1088,17 @@ fn dot_repeat_recording() {
     want.insert(3, KeyEvent::from(KeyCode::Char('\n')));
     want.extend(keys("<Esc>"));
     assert_eq!(change, Some((want, None)));
-    // A command left half typed and `reset` record nothing.
+    // A command left half typed and `reset` record nothing; an insert
+    // ended by `reset` is the last change, as any insert left in vim.
     feed(&mut vim, &mut sh, &mut buf, "d");
-    vim.reset(&mut buf);
-    feed(&mut vim, &mut sh, &mut buf, "ixx");
-    vim.reset(&mut buf);
+    vim.reset(&mut sh, &mut buf);
     assert_eq!(sh.last_change.as_ref().map(|c| c.keys.len()), Some(6));
+    feed(&mut vim, &mut sh, &mut buf, "ixx");
+    vim.reset(&mut sh, &mut buf);
+    assert_eq!(sh.last_change.clone().map(|c| c.keys), Some(keys("ixx")));
     // `.` itself, `u` and `Ctrl+r` never become the last change.
     feed(&mut vim, &mut sh, &mut buf, ".u<C-r>");
-    assert_eq!(sh.last_change.as_ref().map(|c| c.keys.len()), Some(6));
+    assert_eq!(sh.last_change.clone().map(|c| c.keys), Some(keys("ixx")));
 }
 
 #[test]
@@ -1151,4 +1153,485 @@ fn paste_undo_cursor_below_the_first_line() {
     case("|a\nb\nc", "jyy2pu", "a\n|b\nc");
     case("|a\nb\nc", "jyyjpu", "a\nb\n|c");
     case("|a\nb\nc", "jyyjPu", "a\nb\n|c");
+}
+
+#[test]
+fn visual() {
+    // Every expected value checked against vim 9.1.
+    for (start, notation, want) in [
+        ("|abc def", "vlld", "| def"),
+        ("|a\nb\nc", "Vjd", "|c"),
+        ("|abc", "vlcX<Esc>", "|Xc"),
+        ("|abc", "vl~", "|ABc"),
+        ("|abc", "vlU", "|ABc"),
+        ("|ABc", "vlu", "|abc"),
+        ("|abc", "vlrx", "|xxc"),
+        ("|a\nb\nc", "VjJ", "a| b\nc"),
+        ("|abcd", "vllold", "a|d"),
+        ("|abc", "vl<Esc>gvd", "|c"),
+        ("|ab", "v<Esc>", "|ab"),
+        ("|ab cd", "yiwwviwp", "ab a|b"),
+        ("|abcd abcd", "vldw.", "cd |cd"),
+        ("|foo bar", "vawd", "|bar"),
+        // On an empty line the selection holds its line break.
+        ("a\n|\nb", "vd", "a\n|b"),
+        // `$` takes the line break too (none on the last line).
+        ("a|bc", "v$d", "|a"),
+        ("a|bc\ndef", "v$cX<Esc>", "a|Xdef"),
+        ("a|bc\ndef", "v$jd", "|a"),
+        // `j` keeps the wanted column, up to the line break.
+        ("ab|c\ncd\nef", "vjd", "ab|ef"),
+        ("ab|c\ndef", "vhjd", "ab|f"),
+        // Motions and `o` move the free end only.
+        ("|ab\ncd", "vjohd", "|d"),
+        ("ab |cd\nef", "vwd", "ab |f"),
+        // A text object over lines turns the selection linewise.
+        ("a\n|b\nc\n\nd", "vipd", "|\nd"),
+        ("a\n|b\nc\n\nd", "vip<Esc>", "a\nb\n|c\n\nd"),
+        // Case, `r` and `J` over lines; the cursor at the start.
+        ("ab|c\ndef\nghi", "vj~", "ab|C\nDEF\nghi"),
+        ("ab|c\ndef\nghi", "Vj~", "|ABC\nDEF\nghi"),
+        ("ab|c\ndef\nghi", "vjrx", "ab|x\nxxx\nghi"),
+        ("ab|c\ndef\nghi", "Vjrx", "|xxx\nxxx\nghi"),
+        ("ab|c\ndef\nghi", "vjJ", "abc| def\nghi"),
+        ("a\nb\nc\nd", "VjjJ", "a b| c\nd"),
+        ("|abc\nd", "vlJ", "abc| d"),
+        // Counts do not change what a visual command takes.
+        ("|abc", "vl3~", "|ABc"),
+        ("|abc\ndef\nghi", "Vj3J", "abc| def\nghi"),
+        // Esc: the cursor stays (back within the line); `r<Esc>` only
+        // cancels the `r`.
+        ("ab|c\ndef", "vj<Esc>", "abc\nde|f"),
+        ("|abc\nd", "v$<Esc>", "ab|c\nd"),
+        ("|abc", "vlr<Esc>d", "|c"),
+        ("|abc", "vl2<Esc>d", "a|bc"),
+        // `v`/`V` switch the kind of selection, keeping its ends.
+        ("a|bc\ndef", "vVd", "|def"),
+        ("a|bc\ndef", "Vvd", "a|c\ndef"),
+        // `gv` in normal and in visual (swapping with the current one).
+        ("ab|c\ndef", "vjoh<Esc>gv<Esc>", "a|bc\ndef"),
+        ("|abc\ndef", "vl<Esc>jvgvd", "|c\ndef"),
+        ("|abc\ndef", "vl<Esc>jvgv<Esc>", "a|bc\ndef"),
+        ("|abc\ndef", "v$<Esc>jgvd", "|def"),
+        ("|abc def", "vlld<Esc>gvd", "|f"),
+        ("|ab", "gvd", "|ab"),
+        // `.` after a visual change: a region of the same shape.
+        ("|a\nb\nc\nd\ne", "Vjdj.", "|c"),
+        ("|abcd\nefgh\nijkl\nmnop", "vjld.", "|kl\nmnop"),
+        ("|abc\nd\nef", "vjd.", "|f"),
+        ("|abc def ghi", "v$d.", "|"),
+        ("|abc\ndef\nghi", "v$d.", "|ghi"),
+        ("|abc", "vl~.", "|abc"),
+        ("|abcdef", "vlrxll.", "xx|xxef"),
+        // Undo puts the cursor at the start of the change.
+        ("ab|c\ndef", "vjdu", "ab|c\ndef"),
+        ("ab|c\ndef", "vjhhdu", "ab|c\ndef"),
+        ("a|bc\ndef", "Vjdu", "|abc\ndef"),
+        ("  a|b", "Vdu", "|  ab"),
+        ("x\n  a|b\ncd", "Vjdu", "x\n|  ab\ncd"),
+        ("x\nab|c\ndef", "vk~u", "|x\nabc\ndef"),
+        ("a\nb\nc\nd", "VjjJu", "|a\nb\nc\nd"),
+        ("a|b\ncd\nef", "yyjVjpu", "ab\n|cd\nef"),
+        ("a|b\ncd", "ylvpu", "a|b\ncd"),
+    ] {
+        case(start, notation, want);
+    }
+}
+
+#[test]
+fn visual_paste() {
+    let reg = |text: &str, kind| VimShared {
+        register: Register {
+            text: text.into(),
+            kind,
+        },
+        ..VimShared::default()
+    };
+    use RegisterKind::{Char, Line};
+    // (start, keys, register, want, register after); checked against vim.
+    for (start, notation, preset, want, after) in [
+        ("|ab\ncd", "vp", ("xy\n", Line), "\n|xy\nb\ncd", ("a", Char)),
+        ("|ab\ncd", "Vp", ("xy", Char), "|xy\ncd", ("ab\n", Line)),
+        (
+            "a|bc\ncd",
+            "vlp",
+            ("xy\n", Line),
+            "a\n|xy\n\ncd",
+            ("bc", Char),
+        ),
+        (
+            "a|bc\ncd",
+            "vlp",
+            ("x\ny", Char),
+            "a|x\ny\ncd",
+            ("bc", Char),
+        ),
+        (
+            "ab\n|cd\nef",
+            "Vp",
+            ("x\ny\n", Line),
+            "ab\n|x\ny\nef",
+            ("cd\n", Line),
+        ),
+        (
+            "ab\n|cd\nef",
+            "Vjp",
+            ("x\n", Line),
+            "ab\n|x",
+            ("cd\nef\n", Line),
+        ),
+        ("|abc", "v$p", ("x", Char), "|x", ("abc", Char)),
+        ("|ab\ncd", "V2p", ("x", Char), "|x\nx\ncd", ("ab\n", Line)),
+        (
+            "|ab\ncd",
+            "v2p",
+            ("x\n", Line),
+            "\n|x\nx\nb\ncd",
+            ("a", Char),
+        ),
+        // An empty register still deletes the selection.
+        ("|ab\ncd", "vlp", ("", Char), "|\ncd", ("ab", Char)),
+        // `P` keeps the register (vim 9).
+        ("|ab\ncd", "VP", ("xy", Char), "|xy\ncd", ("xy", Char)),
+        ("a|bc\ncd", "vlP", ("xy", Char), "ax|y\ncd", ("xy", Char)),
+    ] {
+        let mut sh = reg(preset.0, preset.1);
+        let (got, mode, out) = run_with(&mut sh, start, notation);
+        let what = format!("{start:?} + {notation:?}");
+        assert_eq!(got, want, "{what}");
+        assert_eq!(mode, Mode::Normal, "{what}");
+        assert_eq!(
+            (sh.register.text.as_str(), sh.register.kind),
+            after,
+            "{what}"
+        );
+        // `p` sends the replaced text to the clipboard; `P` sends nothing.
+        let copied = out.iter().any(|o| matches!(o, VimOutcome::Copied(_)));
+        assert_eq!(copied, notation.ends_with('p'), "{what}");
+    }
+    // The request carries the selection.
+    let mut buf = buffer("a|bc");
+    let mut vim = Vim::default();
+    let mut sh = VimShared::default();
+    feed(&mut vim, &mut sh, &mut buf, "vl");
+    let out = vim.handle_key(&mut sh, &mut buf, keys("p")[0], &CX);
+    let VimOutcome::Paste(req) = out else {
+        panic!("{out:?}");
+    };
+    assert_eq!(
+        req.visual,
+        Some(VisualSpan::Chars {
+            start: Pos { line: 0, col: 1 },
+            end: Pos { line: 0, col: 2 },
+        })
+    );
+    assert_eq!(vim.mode(), Mode::Normal);
+}
+
+#[test]
+fn visual_registers() {
+    use RegisterKind::{Char, Line};
+    for (start, notation, want, text, kind) in [
+        ("a|bc", "vy", "a|bc", "b", Char),
+        ("|a\nb\nc", "Vjy", "|a\nb\nc", "a\nb\n", Line),
+        ("|abc\nde", "v$y", "|abc\nde", "abc\n", Char),
+        ("|foo bar", "viwy", "|foo bar", "foo", Char),
+        ("|ab cd", "yiwwviwp", "ab a|b", "cd", Char),
+        // A yank puts the cursor at the start (linewise: column 0 unless
+        // the cursor is on the first line), as vim does.
+        ("ab|c\ndef", "vhjy", "ab|c\ndef", "c\nde", Char),
+        ("ab\n|cd\nef", "Vky", "|ab\ncd\nef", "ab\ncd\n", Line),
+        ("ab\ncd|e\nef", "Vky", "a|b\ncde\nef", "ab\ncde\n", Line),
+        ("a|bc\ndef", "Vjy", "|abc\ndef", "abc\ndef\n", Line),
+        ("ab|c", "Vhy", "|abc", "abc\n", Line),
+        ("|abc\nde\nfgh", "v$jy", "|abc\nde\nfgh", "abc\nde\n", Char),
+        (
+            "|abc\nde\nfghij",
+            "lllvjjy",
+            "ab|c\nde\nfghij",
+            "c\nde\nfgh",
+            Char,
+        ),
+    ] {
+        let mut sh = VimShared::default();
+        let (got, mode, _) = run_with(&mut sh, start, notation);
+        let what = format!("{start:?} + {notation:?}");
+        assert_eq!((got.as_str(), mode), (want, Mode::Normal), "{what}");
+        assert_eq!(
+            (sh.register.text.as_str(), sh.register.kind),
+            (text, kind),
+            "{what}"
+        );
+    }
+    // `y` reports the text for the clipboard.
+    let (_, _, out) = run("a|bc", "vly");
+    assert_eq!(out.last(), Some(&VimOutcome::Copied("bc".into())));
+}
+
+#[test]
+fn visual_modes() {
+    for (notation, mode) in [
+        ("v", Mode::Visual),
+        ("vV", Mode::VisualLine),
+        ("Vv", Mode::Visual),
+        ("vv", Mode::Normal),
+        ("VV", Mode::Normal),
+        ("v<Esc>", Mode::Normal),
+        ("v<C-c>", Mode::Normal),
+        ("vlx", Mode::Normal),
+        ("vlc", Mode::Insert),
+        ("vlr", Mode::Visual),
+        ("viw", Mode::Visual),
+    ] {
+        let (_, got, _) = run("|ab cd", notation);
+        assert_eq!(got, mode, "{notation:?}");
+    }
+    // The leader runs, in normal and in visual (which stays).
+    let (_, mode, out) = run("|ab", "<Space>r");
+    assert_eq!((mode, out.last()), (Mode::Normal, Some(&VimOutcome::Run)));
+    let (_, mode, out) = run("|ab", "vl<Space>r");
+    assert_eq!((mode, out.last()), (Mode::Visual, Some(&VimOutcome::Run)));
+    // The leader shows as pending; another key after it does nothing.
+    let mut buf = buffer("|ab");
+    let mut vim = Vim::default();
+    let mut sh = VimShared::default();
+    feed(&mut vim, &mut sh, &mut buf, "<Space>");
+    assert_eq!(vim.pending_keys(), "<Space>");
+    let out = feed(&mut vim, &mut sh, &mut buf, "x");
+    assert_eq!(out, vec![VimOutcome::Handled]);
+    assert_eq!(
+        (marked(&buf), vim.pending_keys()),
+        ("|ab".into(), "".into())
+    );
+    // Visual mode keeps the block cursor; waiting for `r`'s char, an
+    // underline.
+    feed(&mut vim, &mut sh, &mut buf, "v");
+    assert_eq!(vim.cursor_shape(), CursorShape::Block);
+    feed(&mut vim, &mut sh, &mut buf, "r");
+    assert_eq!(vim.cursor_shape(), CursorShape::Underline);
+}
+
+#[test]
+fn visual_span_and_text() {
+    let span = |start: &str, notation: &str| {
+        let (buf, vim, _) = run_buf(&mut VimShared::default(), start, notation);
+        (vim.visual_span(&buf), vim.selected_text(&buf))
+    };
+    let p = |line, col| Pos { line, col };
+    assert_eq!(span("|ab", "l"), (None, None));
+    assert_eq!(
+        span("a|bc\nde", "vj"),
+        (
+            Some(VisualSpan::Chars {
+                start: p(0, 1),
+                end: p(1, 1)
+            }),
+            Some("bc\nde".into())
+        )
+    );
+    // Backwards: the ends come ordered.
+    assert_eq!(
+        span("ab\nc|d", "vk").0,
+        Some(VisualSpan::Chars {
+            start: p(0, 1),
+            end: p(1, 1)
+        })
+    );
+    assert_eq!(
+        span("ab\n|cd\nef", "Vk"),
+        (
+            Some(VisualSpan::Lines { first: 0, last: 1 }),
+            Some("ab\ncd\n".into())
+        )
+    );
+    // `$` reaches the line break.
+    assert_eq!(
+        span("|ab\ncd", "v$"),
+        (
+            Some(VisualSpan::Chars {
+                start: p(0, 0),
+                end: p(0, 2)
+            }),
+            Some("ab\n".into())
+        )
+    );
+    // An empty buffer selects nothing.
+    assert_eq!(span("", "v").1, Some(String::new()));
+    // The last selection is kept for `gv` and the marks.
+    let (buf, vim, _) = run_buf(&mut VimShared::default(), "|abc\nd", "vj$<Esc>");
+    let last = vim.last_visual().expect("last visual");
+    assert_eq!(
+        (last.mode, last.anchor, last.cursor, last.dollar),
+        (Mode::Visual, p(0, 0), p(1, 1), true)
+    );
+    assert_eq!(vim.visual_span(&buf), None);
+}
+
+#[test]
+fn visual_dot_records_from_the_operator() {
+    let mut buf = buffer("|abc def");
+    let mut sh = VimShared::default();
+    let mut vim = Vim::default();
+    // `v` and the motions are not replayed: only the operator, and the
+    // shape of the region taken before it.
+    feed(&mut vim, &mut sh, &mut buf, "vlld");
+    let change = sh.last_change.clone().expect("change");
+    assert_eq!(change.keys, keys("d"));
+    assert_eq!(
+        change.visual,
+        Some(VisualShape {
+            mode: Mode::Visual,
+            lines: 1,
+            width: Some(3),
+        })
+    );
+    feed(&mut vim, &mut sh, &mut buf, "Vc");
+    feed(&mut vim, &mut sh, &mut buf, "xy<Esc>");
+    let change = sh.last_change.clone().expect("change");
+    assert_eq!(change.keys, keys("cxy<Esc>"));
+    assert_eq!(
+        change.visual,
+        Some(VisualShape {
+            mode: Mode::VisualLine,
+            lines: 1,
+            width: None,
+        })
+    );
+    // A yank, a motion or leaving the selection is no change.
+    feed(&mut vim, &mut sh, &mut buf, "vy");
+    feed(&mut vim, &mut sh, &mut buf, "vl<Esc>");
+    assert_eq!(
+        sh.last_change.clone().map(|c| c.keys),
+        Some(keys("cxy<Esc>"))
+    );
+    // Multi-line charwise: the end column; `$`: to the end of the line.
+    let (_, _, _) = run_with(&mut sh, "|ab\ncd\nef", "vjjld");
+    assert_eq!(
+        sh.last_change.clone().and_then(|c| c.visual),
+        Some(VisualShape {
+            mode: Mode::Visual,
+            lines: 3,
+            width: Some(1),
+        })
+    );
+    let (_, _, _) = run_with(&mut sh, "|ab\ncd", "v$d");
+    assert_eq!(
+        sh.last_change.clone().and_then(|c| c.visual),
+        Some(VisualShape {
+            mode: Mode::Visual,
+            lines: 1,
+            width: None,
+        })
+    );
+    // `.` replays as one undo step, leaving visual mode.
+    let (mut buf, vim, _) = run_buf(&mut VimShared::default(), "|ab\ncd\nef\ngh", "Vjdj.");
+    assert_eq!(vim.mode(), Mode::Normal);
+    assert!(!buf.in_group());
+    buf.undo();
+    assert_eq!(buf.text(), "ef\ngh");
+}
+
+#[test]
+fn reset_commits_an_insert_for_dot() {
+    let mut buf = buffer("|a");
+    let mut sh = VimShared::default();
+    let mut vim = Vim::default();
+    feed(&mut vim, &mut sh, &mut buf, "ix");
+    vim.reset(&mut sh, &mut buf);
+    assert_eq!(sh.last_change.clone().map(|c| c.keys), Some(keys("ix")));
+    feed(&mut vim, &mut sh, &mut buf, "l.");
+    assert_eq!(marked(&buf), "x|xa");
+    // A reset in visual mode leaves it, keeping the selection for `gv`.
+    feed(&mut vim, &mut sh, &mut buf, "0vl");
+    vim.reset(&mut sh, &mut buf);
+    assert_eq!(vim.mode(), Mode::Normal);
+    feed(&mut vim, &mut sh, &mut buf, "gvd");
+    assert_eq!(marked(&buf), "|a");
+}
+
+#[test]
+fn async_paste_is_dropped_in_visual_or_pending() {
+    for pending in ["v", "V", "d", "2", "g", "<Space>"] {
+        let mut buf = buffer("|ab");
+        let mut sh = VimShared::default();
+        let mut vim = Vim::default();
+        let req = PasteRequest {
+            before: false,
+            count: 1,
+            version: buf.version(),
+            visual: None,
+        };
+        feed(&mut vim, &mut sh, &mut buf, pending);
+        let out = vim.apply_paste(&mut sh, &mut buf, "x", &req);
+        assert_eq!(
+            out,
+            VimOutcome::Error(tr(Msg::VimPasteStale).to_string()),
+            "{pending:?}"
+        );
+        assert_eq!(buf.text(), "ab", "{pending:?}");
+    }
+}
+
+#[test]
+fn visual_at_edges() {
+    let seqs = [
+        "vd",
+        "vx",
+        "vjd",
+        "Vd",
+        "Vjd",
+        "v$d",
+        "vjc<Esc>",
+        "Vc<Esc>",
+        "vy",
+        "Vjy",
+        "vp",
+        "VP",
+        "vr-",
+        "v~",
+        "VU",
+        "vu",
+        "vJ",
+        "VjJ",
+        "voh<Esc>",
+        "viwd",
+        "vawd",
+        "vipd",
+        "vi(d",
+        "vjd.",
+        "Vd.",
+        "vl<Esc>gvd",
+        "v$jy",
+        "vkd",
+        "Vkd",
+    ];
+    for text in ["", "\n", "a", "ação\n東京", "\t\tx\n\n", "a \n  b"] {
+        let probe = Buffer::from_text(text);
+        for line in 0..probe.line_count() {
+            for col in 0..probe.line_len(line).max(1) {
+                for seq in seqs {
+                    let mut buf = Buffer::from_text(text);
+                    buf.set_cursor(Pos { line, col });
+                    let mut vim = Vim::default();
+                    let mut sh = VimShared {
+                        register: Register {
+                            text: "z".into(),
+                            kind: RegisterKind::Char,
+                        },
+                        ..VimShared::default()
+                    };
+                    feed(&mut vim, &mut sh, &mut buf, seq);
+                    let c = buf.cursor();
+                    let what = format!("{text:?} {line},{col} {seq}");
+                    assert_eq!(vim.mode(), Mode::Normal, "{what}");
+                    assert!(!buf.in_group(), "{what}");
+                    assert!(c.line < buf.line_count(), "{what}");
+                    assert!(
+                        c.col <= buf.line_len(c.line).saturating_sub(1),
+                        "{what}: {c:?}"
+                    );
+                }
+            }
+        }
+    }
 }

@@ -1,9 +1,9 @@
 //! Vim emulation over a [`Buffer`]: a pure state machine, no I/O.
 //!
-//! Each editor tab owns a [`Vim`] (its mode and the keys of a command being
-//! typed); what vim shares between windows lives in one [`VimShared`] (the
-//! register, the last change for `.`, the last `f`/`t`, and in later steps
-//! the last search).
+//! Each editor tab owns a [`Vim`] (its mode, the keys of a command being
+//! typed and its visual selection); what vim shares between windows lives in
+//! one [`VimShared`] (the register, the last change for `.`, the last
+//! `f`/`t`, and in later steps the last search).
 //! [`Vim::handle_key`] applies one key to the buffer and returns a
 //! [`VimOutcome`] for whatever the app has to do outside the buffer (the
 //! clipboard, running statements, the status bar).
@@ -11,7 +11,14 @@
 //! The layer depends only on [`Buffer`], `editor::search`, `i18n` and
 //! crossterm's key events. Columns are chars, as in the buffer. In normal
 //! mode the cursor never goes past the last char of the line (except on an
-//! empty line).
+//! empty line); in visual mode it may rest on the line break (after `$`, or
+//! `j`/`k` aiming past the end), which the selection then takes.
+//!
+//! Keys go to `Vim::dispatch` by mode: insert keys type; normal and visual
+//! keys first pass through the keys both share (`awaited_key`: the char or
+//! object a command waits for; `motion_key`: counts, `g` commands,
+//! motions), then the operators of normal mode (`operator_key`) and the
+//! commands of each mode (`command_key`, `visual_command`).
 
 pub mod motion;
 pub mod notation;
@@ -26,7 +33,7 @@ use super::buffer::{Buffer, Motion, Pos, StepStart};
 use crate::i18n::{tr, Msg};
 pub use motion::{FindSpec, MotionKind};
 use motion::{Motion as M, Target};
-pub use ops::{Operator, Register, RegisterKind};
+pub use ops::{Case, Operator, Register, RegisterKind};
 use textobj::TextObject;
 
 /// The vim mode of a tab.
@@ -124,6 +131,32 @@ pub struct PasteRequest {
     pub visual: Option<VisualSpan>,
 }
 
+/// The last visual selection of a tab, for `gv` and the `'<`/`'>` marks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LastVisual {
+    /// Its mode.
+    pub mode: Mode,
+    /// Its fixed end.
+    pub anchor: Pos,
+    /// The end the cursor was on.
+    pub cursor: Pos,
+    /// Whether it ran to the end of the line (`$`).
+    pub dollar: bool,
+}
+
+/// The shape of a visual selection a change was made on, which `.` takes
+/// again from the cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VisualShape {
+    /// The visual mode.
+    mode: Mode,
+    /// How many lines it spans.
+    lines: usize,
+    /// Charwise on one line, or a block: its width in chars; charwise on
+    /// several lines: the column it ends at. `None`: to the end of the line.
+    width: Option<usize>,
+}
+
 /// What the engine needs to know about the editor's screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VimContext {
@@ -163,11 +196,13 @@ pub struct VimShared {
 
 /// A change `.` repeats: the keys of the command (and of the insert it
 /// opened, up to its `Esc`) without the count, and the count apart, so that
-/// `{n}.` can replace it.
+/// `{n}.` can replace it. A change made in visual mode keeps the keys from
+/// its operator on, and the shape of the selection it acted on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Change {
     keys: Vec<KeyEvent>,
     count: Option<usize>,
+    visual: Option<VisualShape>,
 }
 
 /// The command being recorded as a possible [`Change`].
@@ -181,9 +216,12 @@ struct Recording {
     version: u64,
     /// Whether the command opened an insert.
     insert: bool,
+    /// The shape of the selection, for a command typed in visual mode.
+    visual: Option<VisualShape>,
 }
 
-/// Per-tab vim state: the mode and the command being typed.
+/// Per-tab vim state: the mode, the command being typed and the visual
+/// selection.
 #[derive(Debug, Clone, Default)]
 pub struct Vim {
     mode: Mode,
@@ -203,6 +241,12 @@ pub struct Vim {
     obj_pending: Option<bool>,
     /// `r` waits for its char.
     replace_pending: bool,
+    /// The leader (`<Space>`) waits for its key.
+    leader_pending: bool,
+    /// The fixed end of the visual selection (the cursor is the other).
+    anchor: Pos,
+    /// The last visual selection.
+    last_visual: Option<LastVisual>,
     /// What a counted insert (`3ix<Esc>`) repeats when it ends.
     insert_repeat: Option<InsertRepeat>,
     /// Whether this state opened an undo group on the buffer that is still
@@ -266,17 +310,70 @@ impl Vim {
     }
 
     /// Back to normal mode: closes the undo group of an insert in progress
-    /// (one undo step), drops pending keys and any selection, and keeps the
-    /// cursor within the normal-mode limits.
-    pub fn reset(&mut self, buf: &mut Buffer) {
-        self.rec = None;
+    /// (one undo step, which becomes the last change for `.`, as an insert
+    /// left any way does in vim), drops pending keys and any selection
+    /// (keeping a visual one for `gv`), and keeps the cursor within the
+    /// normal-mode limits.
+    pub fn reset(&mut self, sh: &mut VimShared, buf: &mut Buffer) {
+        if let Some(r) = self.rec.take().filter(|r| r.insert) {
+            sh.last_change = Some(Change {
+                keys: r.keys,
+                count: r.count,
+                visual: r.visual,
+            });
+        }
         self.insert_repeat = None;
         self.close_group(buf);
+        if self.is_visual() {
+            self.take_visual(buf);
+        }
         self.mode = Mode::Normal;
         self.clear_pending();
         self.curswant = None;
         buf.clear_selection();
         clamp_normal(buf);
+    }
+
+    /// The visual selection, while in a visual mode (its ends ordered, a
+    /// `$` block running to the end of the lines).
+    pub fn visual_span(&self, buf: &Buffer) -> Option<VisualSpan> {
+        let a = clamp_visual_pos(buf, self.anchor);
+        let c = clamp_visual_pos(buf, buf.cursor());
+        let (start, end) = (a.min(c), a.max(c));
+        match self.mode {
+            Mode::Visual => Some(VisualSpan::Chars { start, end }),
+            Mode::VisualLine => Some(VisualSpan::Lines {
+                first: start.line,
+                last: end.line,
+            }),
+            Mode::VisualBlock => Some(VisualSpan::Block {
+                first: start.line,
+                last: end.line,
+                left: a.col.min(c.col),
+                right: (self.curswant != Some(usize::MAX)).then_some(a.col.max(c.col)),
+            }),
+            Mode::Normal | Mode::Insert => None,
+        }
+    }
+
+    /// The text of the visual selection, as `y` would copy it (`None`
+    /// outside visual mode).
+    pub fn selected_text(&self, buf: &Buffer) -> Option<String> {
+        self.visual_span(buf)
+            .map(|span| ops::visual_text(buf, span).text)
+    }
+
+    /// The last visual selection left (for `gv` and the `'<`/`'>` marks).
+    pub fn last_visual(&self) -> Option<LastVisual> {
+        self.last_visual
+    }
+
+    /// Whether a visual mode is on.
+    fn is_visual(&self) -> bool {
+        matches!(
+            self.mode,
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+        )
     }
 
     /// Drops the keys of a command in progress (count, operator, `g`,
@@ -289,17 +386,24 @@ impl Vim {
         self.op = None;
         self.obj_pending = None;
         self.replace_pending = false;
+        self.leader_pending = false;
     }
 
     /// Whether no key of a command is pending (a count, an operator, `g`,
     /// a char argument…).
     fn idle(&self) -> bool {
-        self.count.is_none()
-            && !self.g_pending
-            && self.find_pending.is_none()
-            && self.op.is_none()
-            && self.obj_pending.is_none()
-            && !self.replace_pending
+        self.count.is_none() && !self.waiting()
+    }
+
+    /// Whether a command waits for its next key (an operator, `g`, a char
+    /// argument, an object, the leader's key); a count alone is not.
+    fn waiting(&self) -> bool {
+        self.g_pending
+            || self.find_pending.is_some()
+            || self.op.is_some()
+            || self.obj_pending.is_some()
+            || self.replace_pending
+            || self.leader_pending
     }
 
     /// Takes the count of the command: the one typed before an operator
@@ -320,10 +424,13 @@ impl Vim {
     /// Puts `text` (the clipboard's) as `req` asks. The kind comes from the
     /// register when `text` is its own text, else lines when it ends in a
     /// line break and chars otherwise. A request whose buffer changed since
-    /// (or that finds an insert in progress) is dropped with
-    /// [`Msg::VimPasteStale`]; a count that would put more than
-    /// [`MAX_REPEAT_CHARS`] is refused with [`Msg::VimCountTooLarge`]. One
-    /// undo step, the cursor as vim leaves it.
+    /// (or that finds an insert, a visual selection or a command in
+    /// progress) is dropped with [`Msg::VimPasteStale`]; a count that would
+    /// put more than [`MAX_REPEAT_CHARS`] is refused with
+    /// [`Msg::VimCountTooLarge`]. A request from visual mode replaces its
+    /// selection, `p` sending the replaced text to the register and out to
+    /// the clipboard (`P` keeps the register, as vim 9 does). One undo step,
+    /// the cursor as vim leaves it.
     pub fn apply_paste(
         &mut self,
         sh: &mut VimShared,
@@ -331,10 +438,11 @@ impl Vim {
         text: &str,
         req: &PasteRequest,
     ) -> VimOutcome {
-        if buf.version() != req.version || self.mode == Mode::Insert {
+        if buf.version() != req.version || self.mode != Mode::Normal || !self.idle() {
             return VimOutcome::Error(tr(Msg::VimPasteStale).to_string());
         }
-        if text.is_empty() {
+        // Over a selection, nothing to put still deletes it (as vim does).
+        if text.is_empty() && req.visual.is_none() {
             return VimOutcome::Handled;
         }
         let count = req.count.max(1);
@@ -349,13 +457,28 @@ impl Vim {
             RegisterKind::Char
         };
         clamp_normal(buf);
-        self.change(buf, |buf| ops::put(buf, text, kind, req.before, count));
-        VimOutcome::Handled
+        let Some(span) = req.visual else {
+            self.change(buf, |buf| ops::put(buf, text, kind, req.before, count));
+            return VimOutcome::Handled;
+        };
+        let mut taken = None;
+        self.change(buf, |buf| {
+            taken = ops::put_over(buf, span, text, kind, count);
+        });
+        match taken {
+            Some(reg) if !req.before => {
+                let text = reg.text.clone();
+                sh.register = reg;
+                VimOutcome::Copied(text)
+            }
+            _ => VimOutcome::Handled,
+        }
     }
 
     /// Text pasted by the terminal (bracketed paste). In insert mode it is
     /// typed at the cursor; otherwise it goes in like a charwise `P` (one
-    /// undo step, the register untouched) and vim stays in normal mode.
+    /// undo step, the register untouched) and vim stays in, or goes back
+    /// to, normal mode.
     pub fn paste_text(&mut self, buf: &mut Buffer, text: &str) {
         if text.is_empty() {
             return;
@@ -372,6 +495,9 @@ impl Vim {
             return;
         }
         self.rec = None;
+        if self.is_visual() {
+            self.take_visual(buf);
+        }
         self.clear_pending();
         self.mode = Mode::Normal;
         buf.clear_selection();
@@ -397,12 +523,15 @@ impl Vim {
             return self.dispatch(sh, buf, key, cx);
         }
         // A command starts: record it, in case it turns out to be a change.
-        if self.mode == Mode::Normal && self.idle() {
+        // In visual mode only the command typed on the selection is kept
+        // (never `v` or the motions), with the selection's shape.
+        if self.mode != Mode::Insert && self.idle() {
             self.rec = Some(Recording {
                 keys: Vec::new(),
                 count: None,
                 version: buf.version(),
                 insert: false,
+                visual: self.visual_shape(buf),
             });
         }
         if let Some(r) = self.rec.as_mut() {
@@ -422,25 +551,34 @@ impl Vim {
     ) -> VimOutcome {
         match self.mode {
             Mode::Insert => self.insert_key(buf, key, cx),
-            Mode::Normal | Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
-                self.normal_key(sh, buf, key, cx)
+            Mode::Normal => self.normal_key(sh, buf, key, cx),
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
+                self.visual_key(sh, buf, key, cx)
             }
         }
     }
 
     /// After a key: once the command being recorded is over (back in normal
     /// mode with nothing pending), it becomes the last change if it changed
-    /// the buffer, opened an insert or asked for a paste.
+    /// the buffer, opened an insert or asked for a paste. A key that leaves
+    /// visual mode on and idle (a motion, `o`…) was no change.
     fn end_recording(&mut self, sh: &mut VimShared, buf: &Buffer, out: &VimOutcome) {
         let Some(r) = self.rec.as_mut() else {
             return;
         };
-        if self.mode == Mode::Insert {
-            r.insert = true;
-            return;
-        }
-        if self.mode != Mode::Normal || !self.idle() {
-            return;
+        match self.mode {
+            Mode::Insert => {
+                r.insert = true;
+                return;
+            }
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
+                if self.idle() {
+                    self.rec = None;
+                }
+                return;
+            }
+            Mode::Normal if !self.idle() => return,
+            Mode::Normal => {}
         }
         let Some(r) = self.rec.take() else {
             return;
@@ -449,15 +587,17 @@ impl Vim {
             sh.last_change = Some(Change {
                 keys: r.keys,
                 count: r.count,
+                visual: r.visual,
             });
         }
     }
 
     /// `.`: replays the last change as one undo step, `count` (when given)
-    /// replacing its count from now on. When the replayed command ends
-    /// before its keys do (its motion failed), the rest is dropped, as vim
-    /// does. Returns what the app must do (a delete's text for the
-    /// clipboard first of all).
+    /// replacing its count from now on. A change made in visual mode acts
+    /// on a selection of the same shape from the cursor. When the replayed
+    /// command ends before its keys do (its motion failed), the rest is
+    /// dropped, as vim does. Returns what the app must do (a delete's text
+    /// for the clipboard first of all).
     fn repeat(
         &mut self,
         sh: &mut VimShared,
@@ -477,6 +617,9 @@ impl Vim {
         buf.clear_selection();
         buf.begin_group();
         self.replaying = true;
+        if let Some(shape) = change.visual {
+            self.select_shape(buf, shape);
+        }
         self.count = change.count;
         let mut out = VimOutcome::Handled;
         for (i, &key) in change.keys.iter().enumerate() {
@@ -492,14 +635,74 @@ impl Vim {
                 break;
             }
         }
-        // The keys of a change always end its insert; never stay in one.
+        // The keys of a change always end its insert; never stay in one,
+        // nor in the selection.
         if self.mode == Mode::Insert {
             self.leave_insert(buf);
+        }
+        if self.is_visual() {
+            self.take_visual(buf);
+            self.mode = Mode::Normal;
+            clamp_normal(buf);
         }
         self.clear_pending();
         self.replaying = false;
         buf.end_group();
         out
+    }
+
+    /// The shape of the visual selection, for `.` (`None` outside visual
+    /// mode).
+    fn visual_shape(&self, buf: &Buffer) -> Option<VisualShape> {
+        let dollar = self.curswant == Some(usize::MAX);
+        let shape = |mode, first: usize, last: usize, width| VisualShape {
+            mode,
+            lines: last - first + 1,
+            width: if dollar { None } else { width },
+        };
+        Some(match self.visual_span(buf)? {
+            VisualSpan::Chars { start, end } if start.line == end.line => shape(
+                Mode::Visual,
+                start.line,
+                end.line,
+                Some(end.col - start.col + 1),
+            ),
+            VisualSpan::Chars { start, end } => {
+                shape(Mode::Visual, start.line, end.line, Some(end.col))
+            }
+            VisualSpan::Lines { first, last } => VisualShape {
+                mode: Mode::VisualLine,
+                lines: last - first + 1,
+                width: None,
+            },
+            VisualSpan::Block {
+                first,
+                last,
+                left,
+                right,
+            } => shape(Mode::VisualBlock, first, last, right.map(|r| r - left + 1)),
+        })
+    }
+
+    /// Selects a region of `shape` from the cursor (for `.`), as far as the
+    /// text goes.
+    fn select_shape(&mut self, buf: &mut Buffer, shape: VisualShape) {
+        let cur = buf.cursor();
+        let line = cur
+            .line
+            .saturating_add(shape.lines.saturating_sub(1))
+            .min(buf.line_count() - 1);
+        let col = match (shape.mode, shape.width) {
+            (Mode::VisualLine, _) => cur.col,
+            (_, None) => usize::MAX,
+            (Mode::Visual, Some(w)) if shape.lines > 1 => w,
+            (_, Some(w)) => cur.col + w.saturating_sub(1),
+        };
+        self.mode = shape.mode;
+        self.anchor = cur;
+        self.curswant =
+            (shape.width.is_none() && shape.mode != Mode::VisualLine).then_some(usize::MAX);
+        buf.set_cursor(clamp_visual_pos(buf, Pos { line, col }));
     }
 
     fn normal_key(
@@ -513,9 +716,30 @@ impl Vim {
         clamp_normal(buf);
         if is_escape(&key) {
             self.clear_pending();
-            self.mode = Mode::Normal;
             return VimOutcome::Handled;
         }
+        if let Some(out) = self
+            .awaited_key(sh, buf, key, cx)
+            .or_else(|| self.motion_key(sh, buf, key, cx))
+        {
+            return out;
+        }
+        if let Some(out) = self.operator_key(sh, buf, key) {
+            return out;
+        }
+        self.command_key(sh, buf, key, cx)
+    }
+
+    /// The key a command waits for, in normal or visual mode: the char of
+    /// `f`/`F`/`t`/`T` or `r`, the object after `i`/`a`, the leader's key.
+    /// `None` when no command waits.
+    fn awaited_key(
+        &mut self,
+        sh: &mut VimShared,
+        buf: &mut Buffer,
+        key: KeyEvent,
+        cx: &VimContext,
+    ) -> Option<VimOutcome> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let plain = !ctrl && !alt;
@@ -528,11 +752,11 @@ impl Vim {
         if let Some((forward, till)) = self.find_pending.take() {
             let Some(ch) = typed else {
                 self.clear_pending();
-                return VimOutcome::Handled;
+                return Some(VimOutcome::Handled);
             };
             sh.last_find = Some(FindSpec { ch, forward, till });
             let count = self.take_count().unwrap_or(1);
-            return self.motion(sh, buf, M::Find { ch, forward, till }, count, cx);
+            return Some(self.motion(sh, buf, M::Find { ch, forward, till }, count, cx));
         }
         // The char `r` waits for.
         if self.replace_pending {
@@ -543,41 +767,70 @@ impl Vim {
             };
             let count = self.take_count().unwrap_or(1);
             self.clear_pending();
-            if let Some(ch) = ch {
-                let cur = buf.cursor();
-                self.change(buf, |buf| {
-                    ops::replace_with(buf, cur, ch, count);
-                });
+            match ch {
+                // Vim puts a literal CR there: not in this editor.
+                Some('\n') if self.is_visual() => {}
+                Some(ch) if self.is_visual() => {
+                    self.on_selection(buf, |buf, span| ops::replace_span(buf, span, ch));
+                }
+                Some(ch) => {
+                    let cur = buf.cursor();
+                    self.change(buf, |buf| {
+                        ops::replace_with(buf, cur, ch, count);
+                    });
+                }
+                None => {}
             }
-            return VimOutcome::Handled;
+            return Some(VimOutcome::Handled);
         }
-        // The object after an operator's `i`/`a` (its count is ignored).
+        // The object after `i`/`a` (its count is ignored): an operator's
+        // range, or the selection in visual mode.
         if let Some(around) = self.obj_pending.take() {
-            let obj = match key.code {
-                KeyCode::Char('w') if plain => Some(TextObject::Word { big: false }),
-                KeyCode::Char('W') if plain => Some(TextObject::Word { big: true }),
-                KeyCode::Char(q @ ('"' | '\'' | '`')) if plain => Some(TextObject::Quote(q)),
-                KeyCode::Char('(' | ')' | 'b') if plain => Some(TextObject::Bracket('(')),
-                KeyCode::Char('[' | ']') if plain => Some(TextObject::Bracket('[')),
-                KeyCode::Char('{' | '}' | 'B') if plain => Some(TextObject::Bracket('{')),
-                KeyCode::Char('p') if plain => Some(TextObject::Paragraph),
-                _ => None,
-            };
+            let obj = text_object_for(&key);
             let op = self.op.map(|p| p.op);
             self.clear_pending();
             let cur = buf.cursor();
-            if let (Some(obj), Some(op)) = (obj, op) {
-                if let Some((from, to, kind)) = textobj::select(buf, cur, obj, around) {
-                    let t = Target {
-                        pos: to,
-                        kind,
-                        curswant: None,
-                    };
-                    return self.operate(sh, buf, op, from, &t);
+            let found = obj.and_then(|obj| textobj::select(buf, cur, obj, around));
+            if let Some((from, to, kind)) = found {
+                match op {
+                    Some(op) => {
+                        let t = Target {
+                            pos: to,
+                            kind,
+                            curswant: None,
+                        };
+                        return Some(self.operate(sh, buf, op, from, &t));
+                    }
+                    None if self.is_visual() => self.select_object(buf, from, to, kind),
+                    None => {}
                 }
             }
-            return VimOutcome::Handled;
+            return Some(VimOutcome::Handled);
         }
+        // The key after the leader: only `r` (run) means something.
+        if self.leader_pending {
+            self.clear_pending();
+            return Some(match key.code {
+                KeyCode::Char('r') if plain => VimOutcome::Run,
+                _ => VimOutcome::Handled,
+            });
+        }
+        None
+    }
+
+    /// Keys normal and visual mode share once no command waits: counts,
+    /// `g` commands, motions, and `g` and `f`/`F`/`t`/`T` themselves. `None`
+    /// when `key` is none of them.
+    fn motion_key(
+        &mut self,
+        sh: &mut VimShared,
+        buf: &mut Buffer,
+        key: KeyEvent,
+        cx: &VimContext,
+    ) -> Option<VimOutcome> {
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         // Counts: `0` only continues one.
         if let (KeyCode::Char(d @ '0'..='9'), true) = (key.code, plain) {
             if d != '0' || self.count.is_some() {
@@ -590,17 +843,23 @@ impl Vim {
                     r.keys.pop();
                 }
                 self.pending.push(key);
-                return VimOutcome::Handled;
+                return Some(VimOutcome::Handled);
             }
         }
         if self.g_pending {
             self.g_pending = false;
-            if let (KeyCode::Char('g'), true) = (key.code, plain) {
-                let count = self.take_count();
-                return self.motion(sh, buf, M::GotoLine(count), 1, cx);
+            match key.code {
+                KeyCode::Char('g') if plain => {
+                    let count = self.take_count();
+                    return Some(self.motion(sh, buf, M::GotoLine(count), 1, cx));
+                }
+                KeyCode::Char('v') if plain && self.op.is_none() => {
+                    self.clear_pending();
+                    self.reselect(buf);
+                }
+                _ => self.clear_pending(),
             }
-            self.clear_pending();
-            return VimOutcome::Handled;
+            return Some(VimOutcome::Handled);
         }
         if let Some(m) = motion_for(&key) {
             // `G` takes its count as a line number; the others repeat.
@@ -609,7 +868,7 @@ impl Vim {
                 M::LastLine(_) => (M::LastLine(count), 1),
                 m => (m, count.unwrap_or(1)),
             };
-            return self.motion(sh, buf, m, count, cx);
+            return Some(self.motion(sh, buf, m, count, cx));
         }
         // PageUp/PageDown: a page of lines (the last line stays on screen).
         if let (KeyCode::PageUp | KeyCode::PageDown, true) = (key.code, plain) {
@@ -620,28 +879,41 @@ impl Vim {
             } else {
                 M::Down
             };
-            return self.motion(sh, buf, m, page, cx);
+            return Some(self.motion(sh, buf, m, page, cx));
         }
         match key.code {
             KeyCode::Char('g') if plain => {
                 self.g_pending = true;
                 self.pending.push(key);
-                return VimOutcome::Handled;
+                Some(VimOutcome::Handled)
             }
             KeyCode::Char(c @ ('f' | 'F' | 't' | 'T')) if plain => {
                 self.find_pending = Some((c.is_ascii_lowercase(), c.eq_ignore_ascii_case(&'t')));
                 self.pending.push(key);
-                return VimOutcome::Handled;
+                Some(VimOutcome::Handled)
             }
-            _ => {}
+            _ => None,
         }
+    }
+
+    /// Normal mode's operators: the key after a pending one (doubled, it
+    /// acts on lines; `i`/`a` start an object; anything else cancels it),
+    /// or `d`/`c`/`y` starting one. `None` when `key` is neither.
+    fn operator_key(
+        &mut self,
+        sh: &mut VimShared,
+        buf: &mut Buffer,
+        key: KeyEvent,
+    ) -> Option<VimOutcome> {
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         if let Some(p) = self.op {
-            // Doubled, the operator acts on lines; `i`/`a` start an object.
             match key.code {
                 KeyCode::Char(c) if plain && c == p.op.key() => {
                     let count = self.take_count().unwrap_or(1);
                     self.clear_pending();
-                    return self.line_op(sh, buf, p.op, count);
+                    return Some(self.line_op(sh, buf, p.op, count));
                 }
                 KeyCode::Char(c @ ('i' | 'a')) if plain => {
                     self.obj_pending = Some(c == 'a');
@@ -649,22 +921,39 @@ impl Vim {
                 }
                 _ => self.clear_pending(),
             }
-            return VimOutcome::Handled;
+            return Some(VimOutcome::Handled);
         }
         let op = match key.code {
-            KeyCode::Char('d') if plain => Some(Operator::Delete),
-            KeyCode::Char('c') if plain => Some(Operator::Change),
-            KeyCode::Char('y') if plain => Some(Operator::Yank),
-            _ => None,
+            KeyCode::Char('d') if plain => Operator::Delete,
+            KeyCode::Char('c') if plain => Operator::Change,
+            KeyCode::Char('y') if plain => Operator::Yank,
+            _ => return None,
         };
-        if let Some(op) = op {
-            let count = self.count.take();
-            self.op = Some(PendingOp { op, count });
-            self.pending.push(key);
-            return VimOutcome::Handled;
+        let count = self.count.take();
+        self.op = Some(PendingOp { op, count });
+        self.pending.push(key);
+        Some(VimOutcome::Handled)
+    }
+
+    /// Normal mode's other commands: editing, inserting, pasting, `.`,
+    /// undo, entering visual mode, and `r` and the leader waiting for their
+    /// key. Anything else is ignored, as vim does without a bell.
+    fn command_key(
+        &mut self,
+        sh: &mut VimShared,
+        buf: &mut Buffer,
+        key: KeyEvent,
+        cx: &VimContext,
+    ) -> VimOutcome {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let plain = !ctrl && !alt;
+        match key.code {
+            KeyCode::Char('r') if plain => self.replace_pending = true,
+            KeyCode::Char(' ') if plain => self.leader_pending = true,
+            _ => {}
         }
-        if let (KeyCode::Char('r'), true) = (key.code, plain) {
-            self.replace_pending = true;
+        if self.waiting() {
             self.pending.push(key);
             return VimOutcome::Handled;
         }
@@ -722,18 +1011,7 @@ impl Vim {
             }
             KeyCode::Char(c @ ('o' | 'O')) if plain => self.open_line(buf, c == 'o', n),
             KeyCode::Char(c @ ('p' | 'P')) if plain => {
-                let req = PasteRequest {
-                    before: c == 'P',
-                    count: n,
-                    version: buf.version(),
-                    visual: None,
-                };
-                // `.` puts the register's text, without the clipboard.
-                if self.replaying {
-                    let text = sh.register.text.clone();
-                    return self.apply_paste(sh, buf, &text, &req);
-                }
-                return VimOutcome::Paste(req);
+                return self.paste(sh, buf, c == 'P', n, None);
             }
             KeyCode::Char('.') if plain => return self.repeat(sh, buf, count, cx),
             // Undo and redo are not changes for `.`.
@@ -745,14 +1023,260 @@ impl Vim {
                 self.rec = None;
                 self.history(buf, n, Buffer::redo_step);
             }
+            KeyCode::Char('v') if plain => self.enter_visual(buf, Mode::Visual),
+            KeyCode::Char('V') if plain => self.enter_visual(buf, Mode::VisualLine),
             // Not a command (yet): ignored, as vim does without a bell.
             _ => {}
         }
         VimOutcome::Handled
     }
 
-    /// A motion typed in normal mode: moves the cursor, or gives the range
-    /// to the pending operator.
+    /// `p`/`P` (over `visual`, a selection just left): asks the app for the
+    /// clipboard's text, or puts the register's at once while `.` replays.
+    fn paste(
+        &mut self,
+        sh: &mut VimShared,
+        buf: &mut Buffer,
+        before: bool,
+        count: usize,
+        visual: Option<VisualSpan>,
+    ) -> VimOutcome {
+        let req = PasteRequest {
+            before,
+            count,
+            version: buf.version(),
+            visual,
+        };
+        // `.` puts the register's text, without the clipboard.
+        if self.replaying {
+            let text = sh.register.text.clone();
+            return self.apply_paste(sh, buf, &text, &req);
+        }
+        VimOutcome::Paste(req)
+    }
+
+    /// A key in visual mode.
+    fn visual_key(
+        &mut self,
+        sh: &mut VimShared,
+        buf: &mut Buffer,
+        key: KeyEvent,
+        cx: &VimContext,
+    ) -> VimOutcome {
+        // The text may have changed under the cursor since the last key.
+        let cur = buf.cursor();
+        let fixed = clamp_visual_pos(buf, cur);
+        if fixed != cur {
+            buf.set_cursor(fixed);
+        }
+        // `Esc` cancels a key being waited for, else leaves visual mode.
+        if is_escape(&key) {
+            let waiting = self.waiting();
+            self.clear_pending();
+            if !waiting {
+                self.take_visual(buf);
+                self.mode = Mode::Normal;
+                clamp_normal(buf);
+            }
+            return VimOutcome::Handled;
+        }
+        if let Some(out) = self
+            .awaited_key(sh, buf, key, cx)
+            .or_else(|| self.motion_key(sh, buf, key, cx))
+        {
+            return out;
+        }
+        self.visual_command(sh, buf, key)
+    }
+
+    /// Visual mode's commands on the selection (Decision 13); anything else
+    /// is ignored. Counts make no difference here, except to `p`/`P`.
+    fn visual_command(
+        &mut self,
+        sh: &mut VimShared,
+        buf: &mut Buffer,
+        key: KeyEvent,
+    ) -> VimOutcome {
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let KeyCode::Char(c) = key.code else {
+            self.clear_pending();
+            return VimOutcome::Handled;
+        };
+        if !plain {
+            self.clear_pending();
+            return VimOutcome::Handled;
+        }
+        match c {
+            'r' => self.replace_pending = true,
+            ' ' => self.leader_pending = true,
+            'i' | 'a' => self.obj_pending = Some(c == 'a'),
+            _ => {}
+        }
+        if self.waiting() {
+            self.pending.push(key);
+            return VimOutcome::Handled;
+        }
+        let n = self.take_count().unwrap_or(1);
+        self.clear_pending();
+        match c {
+            'v' => self.switch_visual(buf, Mode::Visual),
+            'V' => self.switch_visual(buf, Mode::VisualLine),
+            'o' | 'O' => {
+                let cur = buf.cursor();
+                buf.set_cursor(self.anchor);
+                self.anchor = cur;
+                self.curswant = None;
+            }
+            'd' | 'x' => return self.visual_operate(sh, buf, Operator::Delete),
+            'c' | 's' => return self.visual_operate(sh, buf, Operator::Change),
+            'y' => return self.visual_operate(sh, buf, Operator::Yank),
+            'p' | 'P' => {
+                // The selection is replaced when the text arrives; until
+                // then the cursor rests as in normal mode.
+                let span = self.take_visual(buf);
+                clamp_normal(buf);
+                return self.paste(sh, buf, c == 'P', n, span);
+            }
+            '~' => self.on_selection(buf, |buf, span| ops::change_case(buf, span, Case::Toggle)),
+            'u' => self.on_selection(buf, |buf, span| ops::change_case(buf, span, Case::Lower)),
+            'U' => self.on_selection(buf, |buf, span| ops::change_case(buf, span, Case::Upper)),
+            'J' => self.on_selection(buf, |buf, span| {
+                let (first, last) = match span {
+                    VisualSpan::Chars { start, end } => (start.line, end.line),
+                    VisualSpan::Lines { first, last } | VisualSpan::Block { first, last, .. } => {
+                        (first, last)
+                    }
+                };
+                buf.set_cursor(ops::span_start(span));
+                ops::join_lines(buf, first, last - first + 1);
+            }),
+            _ => {}
+        }
+        VimOutcome::Handled
+    }
+
+    /// `v`/`V` (`mode`) in normal mode: starts a selection at the cursor.
+    fn enter_visual(&mut self, buf: &Buffer, mode: Mode) {
+        self.anchor = buf.cursor();
+        self.mode = mode;
+    }
+
+    /// `v`/`V` (`mode`) in visual mode: leaves it when already in `mode`,
+    /// else turns the selection into one of that kind.
+    fn switch_visual(&mut self, buf: &mut Buffer, mode: Mode) {
+        if self.mode == mode {
+            self.take_visual(buf);
+            self.mode = Mode::Normal;
+            clamp_normal(buf);
+        } else {
+            self.mode = mode;
+        }
+    }
+
+    /// Leaves visual mode for a command on the selection: remembers it for
+    /// `gv` and returns it. The mode becomes normal; the cursor stays where
+    /// it is (the command moves it).
+    fn take_visual(&mut self, buf: &Buffer) -> Option<VisualSpan> {
+        let span = self.visual_span(buf);
+        if self.is_visual() {
+            self.last_visual = Some(LastVisual {
+                mode: self.mode,
+                anchor: self.anchor,
+                cursor: buf.cursor(),
+                dollar: self.curswant == Some(usize::MAX),
+            });
+        }
+        self.mode = Mode::Normal;
+        self.clear_pending();
+        span
+    }
+
+    /// `gv`: selects the last visual selection again (in visual mode, it
+    /// trades places with the current one). Nothing without one.
+    fn reselect(&mut self, buf: &mut Buffer) {
+        let Some(last) = self.last_visual else {
+            return;
+        };
+        if self.is_visual() {
+            self.take_visual(buf);
+        }
+        self.mode = last.mode;
+        self.anchor = clamp_visual_pos(buf, last.anchor);
+        let mut cursor = last.cursor;
+        if last.dollar {
+            cursor.col = usize::MAX;
+        }
+        buf.set_cursor(clamp_visual_pos(buf, cursor));
+        self.curswant = last.dollar.then_some(usize::MAX);
+    }
+
+    /// In visual mode, `i`/`a` + object: selects the object from `from` to
+    /// `to` (taken as `kind`), or, with more than one char selected, grows
+    /// the selection to cover it. A linewise object makes a charwise
+    /// selection linewise.
+    fn select_object(&mut self, buf: &mut Buffer, from: Pos, to: Pos, kind: MotionKind) {
+        let end = if kind == MotionKind::Exclusive {
+            let (a, b) = (buf.char_index(from), buf.char_index(to));
+            if b <= a {
+                return;
+            }
+            buf.pos_at_char(b - 1)
+        } else {
+            to
+        };
+        if kind == MotionKind::Linewise && self.mode == Mode::Visual {
+            self.mode = Mode::VisualLine;
+        }
+        let cur = buf.cursor();
+        let (anchor, cursor) = if self.anchor == cur {
+            (from, end)
+        } else {
+            (
+                from.min(cur).min(self.anchor),
+                end.max(cur).max(self.anchor),
+            )
+        };
+        self.anchor = anchor;
+        buf.set_cursor(clamp_visual_pos(buf, cursor));
+        self.curswant = None;
+    }
+
+    /// `d`, `c`, `y` (and `x`, `s`) on the selection: as [`Vim::operate`],
+    /// with visual mode's ranges.
+    fn visual_operate(&mut self, sh: &mut VimShared, buf: &mut Buffer, op: Operator) -> VimOutcome {
+        let cur = buf.cursor();
+        let anchor = self.anchor;
+        let Some(span) = self.take_visual(buf) else {
+            return VimOutcome::Handled;
+        };
+        buf.clear_selection();
+        if op != Operator::Yank {
+            self.open_group(buf);
+        }
+        let taken = ops::apply_visual(buf, op, span);
+        // A linewise yank leaves the cursor where it was when that is on
+        // the first line and above the other end (vim's rule).
+        if op == Operator::Yank
+            && matches!(span, VisualSpan::Lines { .. })
+            && cur.line < anchor.line
+        {
+            buf.set_cursor(cur);
+        }
+        self.finish_operator(sh, buf, op, taken)
+    }
+
+    /// Runs `f` over the selection (leaving visual mode) as one undo step,
+    /// then the cursor within the normal-mode limits.
+    fn on_selection(&mut self, buf: &mut Buffer, f: impl FnOnce(&mut Buffer, VisualSpan)) {
+        if let Some(span) = self.take_visual(buf) {
+            self.change(buf, |buf| f(buf, span));
+        }
+    }
+
+    /// A motion: moves the cursor, or gives the range to the pending
+    /// operator.
     fn motion(
         &mut self,
         sh: &mut VimShared,
@@ -772,7 +1296,9 @@ impl Vim {
         }
     }
 
-    /// Moves the cursor by `m` (a failed motion changes nothing).
+    /// Moves the cursor by `m` (a failed motion changes nothing). In visual
+    /// mode, a motion that aims at a column (`j`, `k`, `$`) may rest on the
+    /// line break, as in vim.
     fn run_motion(
         &mut self,
         sh: &VimShared,
@@ -784,8 +1310,19 @@ impl Vim {
         let cur = buf.cursor();
         let want = self.curswant.unwrap_or(cur.col);
         if let Some(t) = motion::target(buf, cur, want, m, count, sh.last_find, cx) {
-            buf.set_cursor(t.pos);
-            clamp_normal(buf);
+            match t.curswant {
+                Some(want) if self.is_visual() => {
+                    let pos = Pos {
+                        line: t.pos.line,
+                        col: want,
+                    };
+                    buf.set_cursor(clamp_visual_pos(buf, pos));
+                }
+                _ => {
+                    buf.set_cursor(t.pos);
+                    clamp_normal(buf);
+                }
+            }
             // `l` at the end of the line fails in vim: `$` is remembered.
             let failed = matches!(m, M::Left | M::Right) && buf.cursor() == cur;
             if !failed {
@@ -864,6 +1401,20 @@ impl Vim {
             self.open_group(buf);
         }
         let taken = ops::apply_operator(buf, op, from, t);
+        self.finish_operator(sh, buf, op, taken)
+    }
+
+    /// After an operator took its text (the group of a delete or change
+    /// already open): a change goes on into insert mode, anything else
+    /// closes its undo step; the text taken goes to the register and out
+    /// to the clipboard.
+    fn finish_operator(
+        &mut self,
+        sh: &mut VimShared,
+        buf: &mut Buffer,
+        op: Operator,
+        taken: Option<Register>,
+    ) -> VimOutcome {
         self.curswant = None;
         if op == Operator::Change {
             self.enter_insert(buf);
@@ -1078,6 +1629,26 @@ impl Vim {
     }
 }
 
+/// The text object a key names after `i`/`a`.
+fn text_object_for(key: &KeyEvent) -> Option<TextObject> {
+    if key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
+        return None;
+    }
+    Some(match key.code {
+        KeyCode::Char('w') => TextObject::Word { big: false },
+        KeyCode::Char('W') => TextObject::Word { big: true },
+        KeyCode::Char(q @ ('"' | '\'' | '`')) => TextObject::Quote(q),
+        KeyCode::Char('(' | ')' | 'b') => TextObject::Bracket('('),
+        KeyCode::Char('[' | ']') => TextObject::Bracket('['),
+        KeyCode::Char('{' | '}' | 'B') => TextObject::Bracket('{'),
+        KeyCode::Char('p') => TextObject::Paragraph,
+        _ => return None,
+    })
+}
+
 /// The motion a key stands for in normal mode (`G` without its count).
 fn motion_for(key: &KeyEvent) -> Option<M> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -1155,6 +1726,15 @@ fn is_escape(key: &KeyEvent) -> bool {
 /// The last column the normal-mode cursor may take on `line`.
 fn last_col(buf: &Buffer, line: usize) -> usize {
     buf.line_len(line).saturating_sub(1)
+}
+
+/// `p` within the text, its column allowed on the line break (visual mode).
+fn clamp_visual_pos(buf: &Buffer, p: Pos) -> Pos {
+    let line = p.line.min(buf.line_count() - 1);
+    Pos {
+        line,
+        col: p.col.min(buf.line_len(line)),
+    }
 }
 
 /// Moves the cursor back onto the last char of its line when it is past it

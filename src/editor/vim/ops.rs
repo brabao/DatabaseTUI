@@ -1,7 +1,9 @@
 //! Operators over char and line ranges, the register they fill, and the
-//! other editing commands of normal mode (`J`, `r`, `~`).
+//! other editing commands of normal mode (`J`, `r`, `~`); also their visual
+//! forms, over a [`VisualSpan`].
 
 use super::motion::{first_non_blank, is_blank, MotionKind, Target};
+use super::VisualSpan;
 use crate::editor::buffer::{Buffer, Pos};
 
 /// What kind of text a [`Register`] holds, which decides how it is pasted.
@@ -85,7 +87,7 @@ pub fn apply_operator(buf: &mut Buffer, op: Operator, from: Pos, t: &Target) -> 
         }
     }
     if kind == MotionKind::Linewise {
-        return lines(buf, op, from, to, start.line, end.line);
+        return lines_of_motion(buf, op, from, to, start.line, end.line);
     }
     let a = buf.char_index(start);
     let line_end = buf.char_index(Pos {
@@ -102,7 +104,7 @@ pub fn apply_operator(buf: &mut Buffer, op: Operator, from: Pos, t: &Target) -> 
         && in_indent(buf, start)
         && buf.slice_chars(b, line_end).chars().all(is_blank)
     {
-        return lines(buf, op, from, to, start.line, end.line);
+        return lines_of_motion(buf, op, from, to, start.line, end.line);
     }
     if a == b {
         buf.set_cursor(start);
@@ -122,10 +124,10 @@ pub fn apply_operator(buf: &mut Buffer, op: Operator, from: Pos, t: &Target) -> 
     })
 }
 
-/// `op` over lines `l0..=l1`; `from`/`to` are the ends of the motion (a
-/// yank leaves the cursor on the earlier one's line). A delete or change of
-/// an empty buffer takes nothing (`None`, the register stays as it is).
-fn lines(
+/// `op` over lines `l0..=l1` for a motion from `from` to `to`: a yank
+/// leaves the cursor on the earlier end's line; vim's undo step starts at
+/// the first non-blank of a single line, else at the earlier end.
+fn lines_of_motion(
     buf: &mut Buffer,
     op: Operator,
     from: Pos,
@@ -133,28 +135,43 @@ fn lines(
     l0: usize,
     l1: usize,
 ) -> Option<Register> {
+    let yank_at = if to.line < from.line { to } else { from };
+    let undo_at = if l0 == l1 {
+        Pos {
+            line: l0,
+            col: first_non_blank(buf, l0),
+        }
+    } else {
+        from.min(to)
+    };
+    lines(buf, op, l0, l1, yank_at, undo_at)
+}
+
+/// `op` over lines `l0..=l1`: a yank puts the cursor at `yank_at`; a delete
+/// or change first puts it at `undo_at`, where its undo step starts. A
+/// delete or change of an empty buffer takes nothing (`None`, the register
+/// stays as it is).
+fn lines(
+    buf: &mut Buffer,
+    op: Operator,
+    l0: usize,
+    l1: usize,
+    yank_at: Pos,
+    undo_at: Pos,
+) -> Option<Register> {
     let last = buf.line_count() - 1;
     let start = buf.char_index(Pos { line: l0, col: 0 });
     let end = line_end(buf, l1);
     let mut text = buf.slice_chars(start, end);
     text.push('\n');
     if op != Operator::Yank {
-        // Where vim's undo step starts: one line from its first non-blank,
-        // several from the earlier end of the motion.
-        buf.set_cursor(if l0 == l1 {
-            Pos {
-                line: l0,
-                col: first_non_blank(buf, l0),
-            }
-        } else {
-            from.min(to)
-        });
+        buf.set_cursor(undo_at);
         if buf.len_chars() == 0 {
             return None;
         }
     }
     match op {
-        Operator::Yank => buf.set_cursor(if to.line < from.line { to } else { from }),
+        Operator::Yank => buf.set_cursor(yank_at),
         Operator::Delete => {
             // Take the line break after the lines, or before them at the
             // end of the text.
@@ -191,6 +208,222 @@ fn lines(
         text,
         kind: RegisterKind::Line,
     })
+}
+
+/// The char range `[a, b)` of a charwise selection from `start` to `end`
+/// (inclusive; an end on a line break takes it, as in vim's visual mode).
+fn char_range(buf: &Buffer, start: Pos, end: Pos) -> (usize, usize) {
+    let a = buf.char_index(start);
+    let b = (buf.char_index(end) + 1).min(buf.len_chars());
+    (a, b.max(a))
+}
+
+/// Where a visual selection starts: its first char, or column 0 of its
+/// first line (vim's start for lines and the undo step of a visual change).
+pub fn span_start(span: VisualSpan) -> Pos {
+    match span {
+        VisualSpan::Chars { start, .. } => start,
+        VisualSpan::Lines { first, .. } => Pos {
+            line: first,
+            col: 0,
+        },
+        VisualSpan::Block { first, left, .. } => Pos {
+            line: first,
+            col: left,
+        },
+    }
+}
+
+/// The text of a visual selection, as `y` takes it: the chars (a selection
+/// ending on a line break takes it), whole lines ending in `\n`, or a
+/// block's rows joined by `\n` (each row the chars of its line between the
+/// block's columns).
+pub fn visual_text(buf: &Buffer, span: VisualSpan) -> Register {
+    match span {
+        VisualSpan::Chars { start, end } => {
+            let (a, b) = char_range(buf, start, end);
+            Register {
+                text: buf.slice_chars(a, b),
+                kind: RegisterKind::Char,
+            }
+        }
+        VisualSpan::Lines { first, last } => {
+            let a = buf.char_index(Pos {
+                line: first,
+                col: 0,
+            });
+            let mut text = buf.slice_chars(a, line_end(buf, last));
+            text.push('\n');
+            Register {
+                text,
+                kind: RegisterKind::Line,
+            }
+        }
+        VisualSpan::Block {
+            first,
+            last,
+            left,
+            right,
+        } => {
+            let rows: Vec<String> = (first..=last.min(buf.line_count() - 1))
+                .map(|l| {
+                    let line = buf.line(l);
+                    let n = right.map_or(usize::MAX, |r| r.saturating_sub(left) + 1);
+                    line.chars().skip(left).take(n).collect()
+                })
+                .collect();
+            Register {
+                text: rows.join("\n"),
+                kind: RegisterKind::Block,
+            }
+        }
+    }
+}
+
+/// Applies `op` to a visual selection, with none of the adjustments vim
+/// makes for a motion (no linewise promotion; an end on a line break,
+/// including an empty line, takes it). Chars: the cursor ends at the start
+/// (a yank, delete or change); lines: as `dd`/`cc`, a yank at column 0 of
+/// the first line, the undo step starting there. Returns the text taken, or
+/// `None` for an empty selection (an empty buffer). A block is not handled
+/// here (nothing happens).
+pub fn apply_visual(buf: &mut Buffer, op: Operator, span: VisualSpan) -> Option<Register> {
+    let start = span_start(span);
+    match span {
+        VisualSpan::Chars { start, end } => {
+            let (a, b) = char_range(buf, start, end);
+            buf.set_cursor(start);
+            if a == b {
+                return None;
+            }
+            let text = buf.slice_chars(a, b);
+            if op != Operator::Yank {
+                buf.replace_chars(a, b, "", a);
+            }
+            Some(Register {
+                text,
+                kind: RegisterKind::Char,
+            })
+        }
+        VisualSpan::Lines { first, last } => lines(buf, op, first, last, start, start),
+        VisualSpan::Block { .. } => None,
+    }
+}
+
+/// `p`/`P` over a visual selection: replaces it with `text` (taken as
+/// `kind`) `count` times, as vim does. Over chars, lines go on lines of
+/// their own between the two halves of the line (the cursor on the first
+/// non-blank of the first one put), chars where the selection was (the
+/// cursor as [`put`] leaves it); over lines, the text (chars too) takes
+/// their place as whole lines, the cursor on the first non-blank. Returns
+/// the text replaced. One edit, its undo step starting at the selection's
+/// start. A block is not handled here (nothing happens).
+pub fn put_over(
+    buf: &mut Buffer,
+    span: VisualSpan,
+    text: &str,
+    kind: RegisterKind,
+    count: usize,
+) -> Option<Register> {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let count = count.max(1);
+    let body = |text: &str| {
+        let body = if kind == RegisterKind::Line {
+            text.strip_suffix('\n').unwrap_or(text)
+        } else {
+            text
+        };
+        vec![body; count].join("\n")
+    };
+    let start = span_start(span);
+    let taken = visual_text(buf, span);
+    match span {
+        VisualSpan::Chars { start, end } => {
+            let (a, b) = char_range(buf, start, end);
+            buf.set_cursor(start);
+            if kind == RegisterKind::Line {
+                let s = format!("\n{}\n", body(&text));
+                buf.replace_chars(a, b, &s, a + 1);
+                let line = buf.cursor().line;
+                buf.set_cursor(Pos {
+                    line,
+                    col: first_non_blank(buf, line),
+                });
+            } else {
+                let s = text.repeat(count);
+                let n = s.chars().count();
+                let cursor = if s.contains('\n') || n == 0 {
+                    a
+                } else {
+                    a + n - 1
+                };
+                buf.replace_chars(a, b, &s, cursor);
+            }
+            (a < b).then_some(taken)
+        }
+        VisualSpan::Lines { first, last } => {
+            let a = buf.char_index(start);
+            let b = line_end(buf, last);
+            buf.set_cursor(start);
+            buf.replace_chars(a, b, &body(&text), a);
+            buf.set_cursor(Pos {
+                line: first,
+                col: first_non_blank(buf, first),
+            });
+            Some(taken)
+        }
+        VisualSpan::Block { .. } => None,
+    }
+}
+
+/// How `~`, `u` and `U` change the case of a visual selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Case {
+    /// `~`: the other case.
+    Toggle,
+    /// `u`: lowercase.
+    Lower,
+    /// `U`: uppercase.
+    Upper,
+}
+
+/// Maps every char of a charwise or linewise selection but its line breaks
+/// through `f`, as one edit (none when nothing changes); the cursor ends at
+/// the selection's start, where the undo step starts too. A block is not
+/// handled here.
+fn map_span(buf: &mut Buffer, span: VisualSpan, f: impl Fn(char) -> char) {
+    let start = span_start(span);
+    let (a, b) = match span {
+        VisualSpan::Chars { start, end } => char_range(buf, start, end),
+        VisualSpan::Lines { last, .. } => (buf.char_index(start), line_end(buf, last)),
+        VisualSpan::Block { .. } => return,
+    };
+    buf.set_cursor(start);
+    let old = buf.slice_chars(a, b);
+    let new: String = old
+        .chars()
+        .map(|c| if c == '\n' { c } else { f(c) })
+        .collect();
+    if new != old {
+        buf.replace_chars(a, b, &new, a);
+        buf.set_cursor(start);
+    }
+}
+
+/// Visual `~`, `u`, `U`: changes the case of the selection (a char whose
+/// new case is not a single char stays).
+pub fn change_case(buf: &mut Buffer, span: VisualSpan, case: Case) {
+    map_span(buf, span, |c| match case {
+        Case::Toggle => toggle(c),
+        Case::Lower => single_char(c.to_lowercase(), c),
+        Case::Upper => single_char(c.to_uppercase(), c),
+    });
+}
+
+/// Visual `r{ch}`: every char of the selection but its line breaks becomes
+/// `ch`.
+pub fn replace_span(buf: &mut Buffer, span: VisualSpan, ch: char) {
+    map_span(buf, span, |_| ch);
 }
 
 /// `p` / `P`: puts `text` (taken as `kind`) `count` times after (`before`
@@ -314,18 +547,20 @@ pub fn toggle_case(buf: &mut Buffer, cur: Pos, count: usize) -> bool {
     true
 }
 
+/// The only char of `it`, or `c` when it holds more (or none).
+fn single_char(mut it: impl Iterator<Item = char>, c: char) -> char {
+    match (it.next(), it.next()) {
+        (Some(x), None) => x,
+        _ => c,
+    }
+}
+
 /// `c` in the other case, when that is a single char.
 fn toggle(c: char) -> char {
-    fn single(mut it: impl Iterator<Item = char>, c: char) -> char {
-        match (it.next(), it.next()) {
-            (Some(x), None) => x,
-            _ => c,
-        }
-    }
     if c.is_lowercase() {
-        single(c.to_uppercase(), c)
+        single_char(c.to_uppercase(), c)
     } else if c.is_uppercase() {
-        single(c.to_lowercase(), c)
+        single_char(c.to_lowercase(), c)
     } else {
         c
     }

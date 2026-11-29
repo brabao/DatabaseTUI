@@ -21,10 +21,10 @@ impl App {
 
     /// Switches the key scheme for this run (`config.toml` is never
     /// written). Every tab goes back to normal mode: an insert in progress
-    /// ends as one undo step and selections are dropped.
+    /// ends as one undo step and selections (visual ones too) are dropped.
     pub fn set_keymap(&mut self, k: Keymap) {
         for tab in self.tabs.iter_mut() {
-            tab.vim.reset(&mut tab.buffer);
+            tab.vim.reset(&mut self.vim, &mut tab.buffer);
         }
         self.keymap = k;
     }

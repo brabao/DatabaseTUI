@@ -19,23 +19,22 @@ use crate::sql::{split_statements, statement_at, Dialect};
 use crate::ui::result_panel::page_height;
 use crate::ui::statusbar::MessageLevel;
 
-/// Statements to run for the active editor state: the selection split into
+/// Statements to run for the active editor state: the selection (vim's
+/// visual one included, see [`EditorTab::run_text`]) split into
 /// statements, or the statement under the cursor.
 fn statements_to_run(tab: &EditorTab, dialect: Dialect) -> Vec<String> {
-    let buf = &tab.buffer;
-    let text = buf.text();
-    match buf.selection() {
-        Some((a, b)) => {
-            let (x, y) = (buf.byte_offset(a), buf.byte_offset(b));
-            let sel = &text[x.min(y)..x.max(y)];
-            split_statements(sel, dialect)
-                .into_iter()
-                .map(|r| sel[r].to_string())
-                .collect()
+    match tab.run_text() {
+        Some(sel) => split_statements(&sel, dialect)
+            .into_iter()
+            .map(|r| sel[r].to_string())
+            .collect(),
+        None => {
+            let buf = &tab.buffer;
+            let text = buf.text();
+            statement_at(&text, buf.byte_offset(buf.cursor()), dialect)
+                .map(|r| vec![text[r].to_string()])
+                .unwrap_or_default()
         }
-        None => statement_at(&text, buf.byte_offset(buf.cursor()), dialect)
-            .map(|r| vec![text[r].to_string()])
-            .unwrap_or_default(),
     }
 }
 
