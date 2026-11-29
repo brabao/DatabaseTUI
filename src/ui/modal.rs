@@ -1210,17 +1210,17 @@ fn help_lines(t: &Theme) -> Vec<Line<'static>> {
 }
 
 /// Help rows `(key label, description)` for the actions bound in a scope
-/// accepted by `scope`. Actions sharing a description (focus cycle, focus
-/// move) collapse into one row.
+/// accepted by `scope`. Actions sharing a [`Action::help_title`] (focus
+/// cycle, focus move) collapse into one row.
 fn help_entries(scope: impl Fn(Scope) -> bool) -> impl Iterator<Item = (String, Msg)> {
     let mut rows: Vec<(Vec<Action>, Msg)> = Vec::new();
     for a in Action::ALL {
         if !BINDINGS.iter().any(|b| b.action == *a && scope(b.scope)) {
             continue;
         }
-        match rows.iter_mut().find(|(_, m)| *m == a.title()) {
+        match rows.iter_mut().find(|(_, m)| *m == a.help_title()) {
             Some((acts, _)) => acts.push(*a),
-            None => rows.push((vec![*a], a.title())),
+            None => rows.push((vec![*a], a.help_title())),
         }
     }
     rows.into_iter().map(|(acts, m)| (group_label(&acts), m))
@@ -1805,7 +1805,7 @@ mod tests {
         .render(area, &mut buf);
         let text: String = buf.content().iter().map(|c| c.symbol()).collect();
         for a in Action::ALL {
-            assert!(text.contains(tr(a.title())), "{a:?}");
+            assert!(text.contains(tr(a.help_title())), "{a:?}");
             let label = match a {
                 Action::FocusLeft | Action::FocusRight | Action::FocusUp | Action::FocusDown => {
                     "Alt+←→↑↓".to_string()

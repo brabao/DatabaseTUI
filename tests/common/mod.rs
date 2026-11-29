@@ -42,7 +42,8 @@ pub fn check(readme: &str) {
     };
     for b in BINDINGS {
         let labels: Vec<String> = b.chords.iter().map(Chord::label).collect();
-        find(tr(b.action.title()), &labels);
+        // The README mirrors the help, where related actions share a row.
+        find(tr(b.action.help_title()), &labels);
     }
     for (_, keys) in PANEL_KEYS {
         for (label, title) in *keys {
