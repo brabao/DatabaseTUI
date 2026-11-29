@@ -549,7 +549,6 @@ mod tests {
         st.handle_key(key(KeyCode::Char('x')), &mut b);
         st.handle_key(key(KeyCode::Backspace), &mut b);
         assert_eq!(selected(&b), Some((p(0, 0), p(0, 1))));
-        b.set_cursor(p(0, 4));
         assert!(b.redo());
         st.handle_key(key(KeyCode::Char('x')), &mut b);
         st.handle_key(key(KeyCode::Backspace), &mut b);
