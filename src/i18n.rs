@@ -238,6 +238,38 @@ pub enum Msg {
     NavRow,
     /// Help section title of the navigation keys.
     HelpNavigation,
+    /// Help section: the vim keymap's keys.
+    HelpVim,
+    /// Vim help: `i a I A o O`.
+    VimHelpInsert,
+    /// Vim help: `v V Ctrl+v`.
+    VimHelpVisual,
+    /// Vim help: `u / Ctrl+r`.
+    VimHelpUndo,
+    /// Vim help: `.`.
+    VimHelpRepeat,
+    /// Vim help: `gv`.
+    VimHelpReselect,
+    /// Vim help: `/ ? n N * #`.
+    VimHelpSearch,
+    /// Vim help: `<Space>r`.
+    VimHelpRun,
+    /// Vim help: `:w`.
+    VimHelpWrite,
+    /// Vim help: `:q`.
+    VimHelpQuit,
+    /// Vim help: `:q!`.
+    VimHelpQuitForce,
+    /// Vim help: `:wq`.
+    VimHelpWriteQuit,
+    /// Vim help: `:e {file}`.
+    VimHelpEdit,
+    /// Vim help: `:{N}`.
+    VimHelpGoto,
+    /// Vim help: `:s/a/b/g`.
+    VimHelpSubstitute,
+    /// Vim help: `:noh`.
+    VimHelpNoHl,
     /// Shown when there is no statement to run.
     NoStatement,
     /// Shown when cancelling while nothing runs.
@@ -658,6 +690,38 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::En, Msg::NavRow) => "Go to row n",
         (Locale::PtBr, Msg::NavRow) => "Ir à linha n",
         (Locale::PtBr, Msg::NavBottom) => "Última linha (grade: última célula carregada)",
+        (Locale::En, Msg::HelpVim) => "Vim",
+        (Locale::PtBr, Msg::HelpVim) => "Vim",
+        (Locale::En, Msg::VimHelpInsert) => "Enter insert mode",
+        (Locale::PtBr, Msg::VimHelpInsert) => "Entrar no modo de inserção",
+        (Locale::En, Msg::VimHelpVisual) => "Visual, visual line and visual block",
+        (Locale::PtBr, Msg::VimHelpVisual) => "Visual, visual de linha e visual de bloco",
+        (Locale::En, Msg::VimHelpUndo) => "Undo / redo",
+        (Locale::PtBr, Msg::VimHelpUndo) => "Desfazer / refazer",
+        (Locale::En, Msg::VimHelpRepeat) => "Repeat the last change",
+        (Locale::PtBr, Msg::VimHelpRepeat) => "Repetir a última mudança",
+        (Locale::En, Msg::VimHelpReselect) => "Select the last selection again",
+        (Locale::PtBr, Msg::VimHelpReselect) => "Selecionar de novo",
+        (Locale::En, Msg::VimHelpSearch) => "Search the text",
+        (Locale::PtBr, Msg::VimHelpSearch) => "Buscar no texto",
+        (Locale::En, Msg::VimHelpRun) => "Run the query",
+        (Locale::PtBr, Msg::VimHelpRun) => "Executar a consulta",
+        (Locale::En, Msg::VimHelpWrite) => "Save the file",
+        (Locale::PtBr, Msg::VimHelpWrite) => "Salvar o arquivo",
+        (Locale::En, Msg::VimHelpQuit) => "Close the tab (or quit)",
+        (Locale::PtBr, Msg::VimHelpQuit) => "Fechar a aba (ou sair)",
+        (Locale::En, Msg::VimHelpQuitForce) => "Close discarding changes",
+        (Locale::PtBr, Msg::VimHelpQuitForce) => "Fechar descartando mudanças",
+        (Locale::En, Msg::VimHelpWriteQuit) => "Save and close",
+        (Locale::PtBr, Msg::VimHelpWriteQuit) => "Salvar e fechar",
+        (Locale::En, Msg::VimHelpEdit) => "Open a file",
+        (Locale::PtBr, Msg::VimHelpEdit) => "Abrir um arquivo",
+        (Locale::En, Msg::VimHelpGoto) => "Go to line N",
+        (Locale::PtBr, Msg::VimHelpGoto) => "Ir à linha N",
+        (Locale::En, Msg::VimHelpSubstitute) => "Substitute with a pattern",
+        (Locale::PtBr, Msg::VimHelpSubstitute) => "Substituir por padrão",
+        (Locale::En, Msg::VimHelpNoHl) => "Clear the search highlight",
+        (Locale::PtBr, Msg::VimHelpNoHl) => "Limpar o destaque da busca",
         (Locale::En, Msg::HelpNavigation) => "Navigation (panels)",
         (Locale::PtBr, Msg::HelpNavigation) => "Navegação (painéis)",
         (Locale::En, Msg::NoStatement) => "No statement under the cursor",

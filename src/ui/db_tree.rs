@@ -452,8 +452,8 @@ impl DbTree {
             Nav::PageDown => down(page.max(1)),
             Nav::HalfPageUp => up(half(page)),
             Nav::HalfPageDown => down(half(page)),
-            Nav::Home | Nav::Top => 0,
-            Nav::End | Nav::Bottom => last,
+            Nav::Home | Nav::Top | Nav::FirstRow => 0,
+            Nav::End | Nav::Bottom | Nav::LastRow => last,
             Nav::Row(r) => r.saturating_sub(1).min(last),
             Nav::Right => {
                 self.commit(&lines, idx);

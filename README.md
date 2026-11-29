@@ -127,16 +127,40 @@ everything loaded so far.
 
 | Key | Action |
 |---|---|
-| `↑` | Up |
-| `↓` | Down |
-| `←` | Left / collapse / go to parent |
-| `→` | Right / expand / open file |
-| `PgUp` | Page up |
-| `PgDn` | Page down |
-| `Home` | First item (grid: first column) |
-| `End` | Last item (grid: last column) |
-| `Ctrl+Home` | First row (grid: first cell) |
-| `Ctrl+End` | Last row (grid: last loaded cell) |
+| `↑` / `k` | Up |
+| `↓` / `j` | Down |
+| `←` / `h` | Left / collapse / go to parent |
+| `→` / `l` | Right / expand / open file |
+| `PgUp` / `Ctrl+u` | Page up |
+| `PgDn` / `Ctrl+d` | Page down |
+| `Home` / `0` | First item (grid: first column) |
+| `End` / `$` | Last item (grid: last column) |
+| `Ctrl+Home` / `gg` | First row (grid: first cell) |
+| `Ctrl+End` / `G` | Last row (grid: last loaded cell) |
+
+With the vim keymap, each key is also listed with its vim equivalent (`^` is `0` too). Counts work (`5j`, `3G`, `12gg`, up to 99999); `gg` and `G` keep the column in the result grid, and `{n}G` past the loaded rows goes to the last loaded row while more rows are fetched. The arrows always work.
+
+**Vim** (vim keymap)
+
+| Key | Action |
+|---|---|
+| `i a I A o O` | Enter insert mode |
+| `v / V / Ctrl+v` | Visual, visual line and visual block |
+| `u / Ctrl+r` | Undo / redo |
+| `.` | Repeat the last change |
+| `gv` | Select the last selection again |
+| `/ ? n N * #` | Search the text |
+| `<Space>r` | Run the query |
+| `:w` | Save the file |
+| `:q` | Close the tab (or quit) |
+| `:q!` | Close discarding changes |
+| `:wq` | Save and close |
+| `:e {file}` | Open a file |
+| `:{N}` | Go to line N |
+| `:s/a/b/g` | Substitute with a pattern |
+| `:noh` | Clear the search highlight |
+
+With the vim keymap on, Esc in a panel only cancels a pending count or filter and keeps the focus; leave a panel with `F1`–`F4`, `Alt`+arrows or `Tab`.
 
 `Ctrl+V` pastes from the system clipboard when there is one (otherwise from dbtui's own
 clipboard); pasting through the terminal works as before.

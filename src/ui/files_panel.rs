@@ -192,8 +192,8 @@ impl FilesPanelState {
             Nav::PageDown => self.move_selection(rows(page.max(1))),
             Nav::HalfPageUp => self.move_selection(-rows(half(page))),
             Nav::HalfPageDown => self.move_selection(rows(half(page))),
-            Nav::Home | Nav::Top => self.selected = 0,
-            Nav::End | Nav::Bottom => self.selected = last,
+            Nav::Home | Nav::Top | Nav::FirstRow => self.selected = 0,
+            Nav::End | Nav::Bottom | Nav::LastRow => self.selected = last,
             Nav::Row(r) => self.selected = r.saturating_sub(1).min(last),
             Nav::Right => {
                 if let Some(e) = self.entries.get(self.selected) {

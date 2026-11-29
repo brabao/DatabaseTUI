@@ -70,7 +70,13 @@ impl App {
     pub(super) fn vim_status(&self) -> Option<(&'static str, String)> {
         (self.keymap == Keymap::Vim).then(|| {
             let vim = &self.tabs.active().vim;
-            (tr(vim.mode().label()), vim.pending_keys())
+            // A panel shows its own pending count or `g`.
+            let keys = if self.focus == Focus::Editor {
+                vim.pending_keys()
+            } else {
+                self.nav_keys.pending()
+            };
+            (tr(vim.mode().label()), keys)
         })
     }
 
