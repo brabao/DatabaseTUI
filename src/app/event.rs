@@ -33,6 +33,8 @@ pub enum AppEvent {
     ClipboardText {
         /// Tab that asked for the text.
         tab_id: u64,
+        /// Where in that tab the text goes.
+        target: crate::clipboard::PasteTarget,
         /// Text read from the system clipboard.
         text: Option<String>,
     },

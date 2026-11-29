@@ -169,7 +169,9 @@ um aviso. No tmux, habilite com `set -g set-clipboard on`.
 alterna para a substituição (`Enter` ali substitui a ocorrência atual), `Alt+A` substitui
 tudo (um único passo de undo), `Alt+C` / `Alt+W` / `Alt+R` alternam maiúsculas, palavra
 inteira e regex (com regex ligado, `$1` e `${nome}` na substituição expandem grupos), `Esc`
-fecha. No máximo 10.000 ocorrências são destacadas.
+fecha. Com a barra aberta, `Ctrl+C` / `Ctrl+X` / `Ctrl+V` copiam, recortam e colam no campo
+ativo e `Delete` não faz nada, para nunca editarem o SQL atrás da barra. No máximo 10.000
+ocorrências são destacadas.
 
 ### Paleta de comandos
 

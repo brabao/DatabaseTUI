@@ -35,6 +35,12 @@ pub enum FindOutcome {
     Close,
     /// Every match was replaced; the number of replacements.
     ReplacedAll(usize),
+    /// `Ctrl+C`/`Ctrl+X`: the caller copies this field text to the
+    /// clipboard (`Ctrl+X` already cleared the field).
+    Copied(String),
+    /// `Ctrl+V`: the caller pastes the clipboard into the active field with
+    /// [`FindState::paste`].
+    PasteRequested,
 }
 
 /// The find/replace bar of an editor tab.
@@ -253,8 +259,11 @@ impl FindState {
     /// fields (replace mode); `Enter`/`↓` go to the next match (`Enter` in
     /// the replacement field replaces the current one first); `↑` goes to
     /// the previous one; `Alt+A` replaces all (replace mode);
-    /// `Alt+C`/`Alt+W`/`Alt+R` toggle case, whole word and regex; `Esc`
-    /// closes. Anything else is [`FindOutcome::NotHandled`].
+    /// `Alt+C`/`Alt+W`/`Alt+R` toggle case, whole word and regex; `Ctrl+C`,
+    /// `Ctrl+X` and `Ctrl+V` copy, cut and paste the active field; `Delete`
+    /// does nothing (the fields have no cursor), so that none of these
+    /// edit the buffer while the bar is open; `Esc` closes. Anything else is
+    /// [`FindOutcome::NotHandled`].
     pub fn handle_key(&mut self, k: KeyEvent, buf: &mut Buffer) -> FindOutcome {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let alt = k.modifiers.contains(KeyModifiers::ALT);
@@ -266,7 +275,22 @@ impl FindState {
                 'r' => self.toggle(buf, |q| &mut q.regex),
                 _ => return FindOutcome::NotHandled,
             },
+            KeyCode::Char(c) if ctrl && !alt => match c.to_ascii_lowercase() {
+                'c' | 'x' => {
+                    let text = self.field_text().clone();
+                    if text.is_empty() {
+                        return FindOutcome::Handled;
+                    }
+                    if c.eq_ignore_ascii_case(&'x') {
+                        self.edit_field(buf, String::clear);
+                    }
+                    return FindOutcome::Copied(text);
+                }
+                'v' => return FindOutcome::PasteRequested,
+                _ => return FindOutcome::NotHandled,
+            },
             KeyCode::Char(c) if !ctrl && !alt => self.edit_field(buf, |s| s.push(c)),
+            KeyCode::Delete if !ctrl && !alt => {}
             KeyCode::Backspace if !alt => self.edit_field(buf, |s| {
                 s.pop();
             }),
@@ -518,5 +542,46 @@ mod tests {
         st.field = FindField::Replace;
         st.paste("upd\nx", &mut b);
         assert_eq!(st.replace, "upd");
+    }
+
+    #[test]
+    fn clipboard_and_delete_keys_act_on_the_field_not_the_buffer() {
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        let mut b = Buffer::from_text("ab ab");
+        let mut st = FindState::new(true, "ab");
+        st.next(&mut b);
+        assert_eq!(b.selected_text().as_deref(), Some("ab"));
+        // Delete: the fields have no cursor, so nothing to delete forward.
+        assert_eq!(
+            st.handle_key(key(KeyCode::Delete), &mut b),
+            FindOutcome::Handled
+        );
+        assert_eq!(st.query.pattern, "ab");
+        // Ctrl+V asks the caller for the clipboard (pasted with `paste`).
+        assert_eq!(
+            st.handle_key(ctrl('v'), &mut b),
+            FindOutcome::PasteRequested
+        );
+        // Ctrl+C copies the field; Ctrl+X cuts it.
+        assert_eq!(
+            st.handle_key(ctrl('c'), &mut b),
+            FindOutcome::Copied("ab".into())
+        );
+        assert_eq!(st.query.pattern, "ab");
+        assert_eq!(
+            st.handle_key(ctrl('x'), &mut b),
+            FindOutcome::Copied("ab".into())
+        );
+        assert_eq!(st.query.pattern, "");
+        st.field = FindField::Replace;
+        st.replace = "cd".into();
+        assert_eq!(
+            st.handle_key(ctrl('x'), &mut b),
+            FindOutcome::Copied("cd".into())
+        );
+        assert_eq!(st.replace, "");
+        // An empty field copies nothing.
+        assert_eq!(st.handle_key(ctrl('c'), &mut b), FindOutcome::Handled);
+        assert_eq!(b.text(), "ab ab");
     }
 }

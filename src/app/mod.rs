@@ -33,7 +33,7 @@ use ratatui::layout::Rect;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
 
-use crate::clipboard::{Clipboard, ClipboardMode, CopyResult};
+use crate::clipboard::{Clipboard, ClipboardMode, CopyResult, PasteTarget};
 use crate::config::connections::ConnectionStore;
 use crate::config::file_connections::FileConnections;
 use crate::config::settings::Settings;
@@ -259,10 +259,19 @@ impl App {
                 trf(Msg::HistoryUnavailable, &[("msg", &msg)]),
                 MessageLevel::Error,
             ),
-            AppEvent::ClipboardText { tab_id, text } => {
+            AppEvent::ClipboardText {
+                tab_id,
+                target,
+                text,
+            } => {
                 let text = text.unwrap_or_else(|| self.clipboard.internal().to_string());
                 if let Some(tab) = self.tabs.get_mut(tab_id) {
-                    editor::paste(&mut tab.buffer, &text);
+                    match (target, tab.find.as_mut()) {
+                        (PasteTarget::Editor, _) => editor::paste(&mut tab.buffer, &text),
+                        (PasteTarget::FindBar, Some(f)) => f.paste(&text, &mut tab.buffer),
+                        // Meant for a bar closed meanwhile: never the text.
+                        (PasteTarget::FindBar, None) => {}
+                    }
                 }
             }
             AppEvent::Export(e) => self.on_export(e),
@@ -553,6 +562,20 @@ impl App {
             FindOutcome::ReplacedAll(n) => {
                 self.set_status(trf(Msg::ReplacedCount, &[("n", &n)]), MessageLevel::Info);
             }
+            FindOutcome::Copied(text) => {
+                if self.clipboard.copy(text) == CopyResult::TooLargeForTerminal {
+                    self.set_status(tr(Msg::ClipboardTooLarge), MessageLevel::Warning);
+                }
+            }
+            FindOutcome::PasteRequested => {
+                let tab_id = tab.id;
+                if let Some(text) = self.clipboard.request_paste(tab_id, PasteTarget::FindBar) {
+                    let tab = self.tabs.active_mut();
+                    if let Some(f) = tab.find.as_mut() {
+                        f.paste(&text, &mut tab.buffer);
+                    }
+                }
+            }
         }
         true
     }
@@ -579,7 +602,7 @@ impl App {
                 }
             }
             KeyOutcome::PasteRequested => {
-                if let Some(text) = self.clipboard.request_paste(tab_id) {
+                if let Some(text) = self.clipboard.request_paste(tab_id, PasteTarget::Editor) {
                     editor::paste(&mut self.tabs.active_mut().buffer, &text);
                 }
             }
