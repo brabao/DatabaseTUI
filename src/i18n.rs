@@ -412,6 +412,9 @@ pub enum Msg {
     VimVisualBlock,
     /// Error: a count times the text it repeats is too large.
     VimCountTooLarge,
+    /// Warning: a paste was dropped because the text changed while the
+    /// clipboard was answering.
+    VimPasteStale,
 }
 
 /// Returns the text for `msg` in the current locale.
@@ -828,6 +831,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::VimVisualBlock) => "VISUAL DE BLOCO",
         (Locale::En, Msg::VimCountTooLarge) => "Count too large",
         (Locale::PtBr, Msg::VimCountTooLarge) => "Contador grande demais",
+        (Locale::En, Msg::VimPasteStale) => "Paste dropped: the text changed while the clipboard answered",
+        (Locale::PtBr, Msg::VimPasteStale) => "Colagem descartada: o texto mudou enquanto o clipboard respondia",
     }
 }
 

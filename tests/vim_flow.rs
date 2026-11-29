@@ -166,3 +166,94 @@ fn escape_in_normal_never_leaves_the_editor() {
     assert_eq!(mode(&t), Mode::Normal);
     assert_eq!(t.app.focus(), databasetui::app::layout::Focus::Editor);
 }
+
+#[test]
+fn yank_reaches_terminal_clipboard() {
+    use databasetui::clipboard::osc52_sequence;
+    let mut t = TestApp::vim();
+    t.keys("iselect 1<Esc>yy");
+    let out = t.app.take_terminal_output();
+    assert!(
+        out.contains(&osc52_sequence("select 1\n").unwrap()),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn paste_text_copied_elsewhere() {
+    let mut t = TestApp::vim();
+    t.pick_connection();
+    t.keys("iselect name from customers order by id;<Esc>");
+    t.plain(KeyCode::F(5));
+    t.pump_until("result loaded", TIMEOUT, |a| TestApp::result_rows(a) > 0);
+    t.key(KeyCode::Down, KeyModifiers::ALT);
+    assert_eq!(t.app.focus(), databasetui::app::layout::Focus::Bottom);
+    // The grid copies the cell `Ana` to the clipboard.
+    t.plain(KeyCode::Char('y'));
+    t.key(KeyCode::Up, KeyModifiers::ALT);
+    assert_eq!(t.app.focus(), databasetui::app::layout::Focus::Editor);
+    // `p` reads the clipboard, not the register (which is empty).
+    t.keys("G$p");
+    assert!(text(&t).ends_with("Ana"), "{}", text(&t));
+    assert_eq!(mode(&t), Mode::Normal);
+}
+
+#[test]
+fn async_paste_after_close_is_ignored() {
+    use databasetui::app::event::AppEvent;
+    use databasetui::clipboard::PasteTarget;
+    use databasetui::editor::vim::PasteRequest;
+    let mut t = TestApp::vim();
+    t.keys("iab<Esc>");
+    let req = PasteRequest {
+        before: false,
+        count: 1,
+        version: t.app.tabs().active().buffer.version(),
+        visual: None,
+    };
+    t.send(AppEvent::ClipboardText {
+        tab_id: 999,
+        target: PasteTarget::Vim(req),
+        text: Some("x".into()),
+    });
+    assert_eq!(text(&t), "ab");
+    // The same request for a live tab whose text changed is dropped with a
+    // message; for one that did not change, it goes in.
+    let id = t.app.tabs().active().id;
+    t.keys("x");
+    t.send(AppEvent::ClipboardText {
+        tab_id: id,
+        target: PasteTarget::Vim(req),
+        text: Some("x".into()),
+    });
+    assert_eq!(text(&t), "a");
+    let msg = t.app.status_message().map(|(m, _)| m.to_string());
+    assert_eq!(msg.as_deref(), Some(tr(Msg::VimPasteStale)));
+    let req = PasteRequest {
+        version: t.app.tabs().active().buffer.version(),
+        ..req
+    };
+    t.send(AppEvent::ClipboardText {
+        tab_id: id,
+        target: PasteTarget::Vim(req),
+        text: Some("x".into()),
+    });
+    assert_eq!(text(&t), "ax");
+}
+
+#[test]
+fn terminal_paste_in_normal_mode() {
+    use crossterm::event::Event;
+    use databasetui::app::event::AppEvent;
+    let mut t = TestApp::vim();
+    t.send(AppEvent::Input(Event::Paste("ab".into())));
+    assert_eq!(text(&t), "ab");
+    assert_eq!(mode(&t), Mode::Normal);
+    t.keys("u");
+    assert_eq!(text(&t), "");
+    // In insert mode it is typed.
+    t.keys("i");
+    t.send(AppEvent::Input(Event::Paste("cd".into())));
+    assert_eq!(text(&t), "cd");
+    assert_eq!(mode(&t), Mode::Insert);
+}

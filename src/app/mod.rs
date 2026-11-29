@@ -308,12 +308,15 @@ impl App {
                 text,
             } => {
                 let text = text.unwrap_or_else(|| self.clipboard.internal().to_string());
-                if let Some(tab) = self.tabs.get_mut(tab_id) {
+                if let PasteTarget::Vim(req) = target {
+                    self.vim_paste(tab_id, &text, &req);
+                } else if let Some(tab) = self.tabs.get_mut(tab_id) {
                     match (target, tab.find.as_mut()) {
                         (PasteTarget::Editor, _) => editor::paste(&mut tab.buffer, &text),
                         (PasteTarget::FindBar, Some(f)) => f.paste(&text, &mut tab.buffer),
                         // Meant for a bar closed meanwhile: never the text.
                         (PasteTarget::FindBar, None) => {}
+                        (PasteTarget::Vim(_), _) => {}
                     }
                 }
             }
@@ -449,6 +452,9 @@ impl App {
                     let tab = self.tabs.active_mut();
                     match tab.find.as_mut() {
                         Some(f) => f.paste(&text, &mut tab.buffer),
+                        None if self.keymap == Keymap::Vim => {
+                            tab.vim.paste_text(&mut tab.buffer, &text)
+                        }
                         None => editor::paste(&mut tab.buffer, &text),
                     }
                 }

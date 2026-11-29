@@ -5,6 +5,7 @@
 //! channel to a thread named `clipboard`, created on first use, and answers
 //! come back as [`AppEvent::ClipboardText`].
 
+use crate::editor::vim::PasteRequest;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -69,6 +70,8 @@ pub enum PasteTarget {
     Editor,
     /// The active field of the tab's find bar (dropped if the bar closed).
     FindBar,
+    /// A vim `p`/`P`, with what it asked for.
+    Vim(PasteRequest),
 }
 
 /// Request to the clipboard thread.
@@ -345,6 +348,22 @@ mod tests {
         assert!(c.take_terminal_output().is_empty());
         assert_eq!(
             c.request_paste(1, PasteTarget::Editor),
+            Some("x".to_string())
+        );
+    }
+
+    #[test]
+    fn vim_paste_target_is_answered_synchronously_without_system_clipboard() {
+        let mut c = clip(ClipboardMode::Osc52, true);
+        c.copy("x".into());
+        let req = PasteRequest {
+            before: true,
+            count: 2,
+            version: 7,
+            visual: None,
+        };
+        assert_eq!(
+            c.request_paste(1, PasteTarget::Vim(req)),
             Some("x".to_string())
         );
     }
