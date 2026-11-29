@@ -59,6 +59,24 @@ impl App {
         self.files_action(action);
     }
 
+    /// `/` in the tree panels (or the palette, which shows and focuses the
+    /// panel it acts on: Databases when that has the focus, else Files):
+    /// starts the filter.
+    pub(super) fn tree_filter(&mut self) {
+        if self.focus == Focus::Databases {
+            self.focus_side_panel(Focus::Databases);
+            self.tree.begin_filter();
+            return;
+        }
+        self.focus_side_panel(Focus::Files);
+        let truncated = self.files.begin_filter();
+        if let Some(e) = self.files.take_error() {
+            self.set_status(ws_error_text(&e), MessageLevel::Error);
+        } else if truncated {
+            self.set_status(tr(Msg::FilterTruncated), MessageLevel::Warning);
+        }
+    }
+
     /// Carries out what the Files panel asked for (and reports an error a
     /// toggle left behind).
     pub(super) fn files_action(&mut self, action: FilesAction) {

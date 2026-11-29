@@ -212,6 +212,10 @@ pub enum Msg {
     KeyOutputFilter,
     /// Key help (Output): search the history.
     KeyOutputSearch,
+    /// Key help (Files, Databases): filter the tree.
+    KeyTreeFilter,
+    /// Status warning: the Files filter only covers the first entries.
+    FilterTruncated,
     /// Key help (Result): select every loaded cell.
     KeySelectAll,
     /// Navigation help: one row up.
@@ -666,6 +670,10 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::KeyOutputFilter) => "Filtro: todas / aba / conexão da aba",
         (Locale::En, Msg::KeyOutputSearch) => "Search the history",
         (Locale::PtBr, Msg::KeyOutputSearch) => "Pesquisar no histórico",
+        (Locale::En, Msg::KeyTreeFilter) => "Filter the tree",
+        (Locale::PtBr, Msg::KeyTreeFilter) => "Filtrar árvore",
+        (Locale::En, Msg::FilterTruncated) => "Filter limited to the first 10,000 entries",
+        (Locale::PtBr, Msg::FilterTruncated) => "Filtro limitado às primeiras 10.000 entradas",
         (Locale::En, Msg::KeySelectAll) => "Select all",
         (Locale::PtBr, Msg::KeySelectAll) => "Selecionar tudo",
         (Locale::En, Msg::NavUp) => "Up",

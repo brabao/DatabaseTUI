@@ -88,6 +88,7 @@ ocultam o painel quando ele já está em foco. Resultado e Saída dividem o pain
 | `A` | Nova pasta |
 | `r` | Renomear |
 | `d` | Excluir arquivo (ou pasta) |
+| `/` | Filtrar árvore |
 
 **Bancos** (painel em foco)
 
@@ -98,6 +99,7 @@ ocultam o painel quando ele já está em foco. Resultado e Saída dividem o pain
 | `e` | Editar conexão |
 | `d` | Excluir conexão |
 | `R` | Recarregar metadados |
+| `/` | Filtrar árvore |
 
 **Resultado** (painel em foco)
 

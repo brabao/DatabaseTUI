@@ -131,23 +131,34 @@ impl Workspace {
     /// alphabetical; hidden entries excluded; children only of expanded dirs.
     pub fn list(&self, expanded: &HashSet<PathBuf>) -> Result<Vec<Entry>> {
         let mut out = Vec::new();
-        self.list_into(&self.root, 0, expanded, &mut out, true)?;
+        self.list_into(&self.root, 0, Some(expanded), usize::MAX, &mut out, true)?;
         Ok(out)
+    }
+
+    /// Every entry of the workspace in tree order (same order and rules as
+    /// [`list`](Self::list), every directory open; symlinked directories are
+    /// not descended), up to `limit` entries. The flag says the walk stopped
+    /// at the limit.
+    pub fn list_all(&self, limit: usize) -> Result<(Vec<Entry>, bool)> {
+        let mut out = Vec::new();
+        let truncated = self.list_into(&self.root, 0, None, limit, &mut out, true)?;
+        Ok((out, truncated))
     }
 
     fn list_into(
         &self,
         dir: &Path,
         depth: usize,
-        expanded: &HashSet<PathBuf>,
+        expanded: Option<&HashSet<PathBuf>>,
+        limit: usize,
         out: &mut Vec<Entry>,
         top: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let rd = match fs::read_dir(dir) {
             Ok(rd) => rd,
             Err(e) if top => return Err(e.into()),
             // An unreadable subdirectory just shows no children.
-            Err(_) => return Ok(()),
+            Err(_) => return Ok(false),
         };
         let mut items: Vec<Entry> = rd
             .filter_map(|e| e.ok())
@@ -184,14 +195,24 @@ impl Workspace {
                 .then_with(|| a.name.cmp(&b.name))
         });
         for item in items {
-            let descend = item.is_dir && expanded.contains(&item.path);
+            if out.len() >= limit {
+                return Ok(true);
+            }
+            let descend = item.is_dir
+                && match expanded {
+                    Some(set) => set.contains(&item.path),
+                    // Everything open, but never through a link (cycles).
+                    None => {
+                        !fs::symlink_metadata(&item.path).is_ok_and(|m| m.file_type().is_symlink())
+                    }
+                };
             let path = item.path.clone();
             out.push(item);
-            if descend {
-                self.list_into(&path, depth + 1, expanded, out, false)?;
+            if descend && self.list_into(&path, depth + 1, expanded, limit, out, false)? {
+                return Ok(true);
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Creates an empty file in `dir`, appending `.sql` when `name` has no
@@ -326,6 +347,21 @@ mod tests {
 
     fn names(v: &[Entry]) -> Vec<&str> {
         v.iter().map(|e| e.name.as_str()).collect()
+    }
+
+    #[test]
+    fn list_all_walks_and_truncates() {
+        let (d, ws) = ws();
+        std::fs::create_dir_all(d.path().join("d/e")).unwrap();
+        std::fs::write(d.path().join("a.sql"), "").unwrap();
+        std::fs::write(d.path().join("d/b.sql"), "").unwrap();
+        std::fs::write(d.path().join("d/e/report.sql"), "").unwrap();
+        let (all, truncated) = ws.list_all(100).unwrap();
+        assert_eq!(names(&all), ["d", "e", "report.sql", "b.sql", "a.sql"]);
+        assert!(!truncated);
+        let (some, truncated) = ws.list_all(2).unwrap();
+        assert_eq!(names(&some), ["d", "e"]);
+        assert!(truncated);
     }
 
     #[test]

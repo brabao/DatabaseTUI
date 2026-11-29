@@ -67,10 +67,18 @@ use tabs::Tabs;
 enum PanelLine {
     /// The Output search.
     OutputSearch,
+    /// The Files filter.
+    FilesFilter,
+    /// The Databases filter.
+    DbFilter,
 }
 
 impl PanelLine {
-    const ALL: &'static [PanelLine] = &[PanelLine::OutputSearch];
+    const ALL: &'static [PanelLine] = &[
+        PanelLine::OutputSearch,
+        PanelLine::FilesFilter,
+        PanelLine::DbFilter,
+    ];
 }
 
 /// Whether the main loop goes on.
@@ -515,6 +523,12 @@ impl App {
             self.nav_keys.reset();
             return Control::Continue;
         }
+        // An applied tree filter goes away with `Esc`, before `Esc` does
+        // anything else (leaving the panel with the standard keymap).
+        if self.clear_applied_filter(&k) {
+            self.nav_keys.reset();
+            return Control::Continue;
+        }
         // So does the editor's find bar, leaving the keys it does not use.
         if self.focus == Focus::Editor && self.find_key(k) {
             return Control::Continue;
@@ -555,8 +569,24 @@ impl App {
     fn focused_line(&self) -> Option<PanelLine> {
         match (self.focus, self.vis.bottom) {
             (Focus::Bottom, Some(BottomTab::Output)) => Some(PanelLine::OutputSearch),
+            (Focus::Files, _) => Some(PanelLine::FilesFilter),
+            (Focus::Databases, _) => Some(PanelLine::DbFilter),
             _ => None,
         }
+    }
+
+    /// `Esc` in Files or Databases with a filter applied (not being edited):
+    /// clears it; `true` when it did.
+    fn clear_applied_filter(&mut self, k: &KeyEvent) -> bool {
+        if k.code != KeyCode::Esc || !k.modifiers.is_empty() {
+            return false;
+        }
+        match self.focus {
+            Focus::Files if self.files.filter.is_some() => self.files.clear_filter(),
+            Focus::Databases if self.tree.filter.is_some() => self.tree.clear_filter(),
+            _ => return false,
+        }
+        true
     }
 
     /// Gives `k` to the input line of the focused panel while it is being
@@ -564,6 +594,8 @@ impl App {
     fn panel_input_key(&mut self, k: &KeyEvent) -> bool {
         match self.focused_line() {
             Some(PanelLine::OutputSearch) => self.output.search_key(k),
+            Some(PanelLine::FilesFilter) => self.files.filter_key(k),
+            Some(PanelLine::DbFilter) => self.tree.filter_key(k, &self.cache),
             None => false,
         }
     }
@@ -572,6 +604,8 @@ impl App {
     fn panel_input_editing(&self) -> bool {
         match self.focused_line() {
             Some(PanelLine::OutputSearch) => self.output.searching(),
+            Some(PanelLine::FilesFilter) => self.files.filtering(),
+            Some(PanelLine::DbFilter) => self.tree.filtering(),
             None => false,
         }
     }
@@ -586,6 +620,8 @@ impl App {
             }
             match line {
                 PanelLine::OutputSearch => self.output.stop_search(),
+                PanelLine::FilesFilter => self.files.stop_filter(),
+                PanelLine::DbFilter => self.tree.stop_filter(),
             }
         }
     }
@@ -673,6 +709,7 @@ impl App {
             | Action::FilesNewFolder
             | Action::FilesRename
             | Action::FilesDelete => self.files_command(a),
+            Action::TreeFilter => self.tree_filter(),
             Action::DbToggle
             | Action::DbNewConnection
             | Action::DbEditConnection
