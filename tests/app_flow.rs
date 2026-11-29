@@ -40,7 +40,8 @@ struct TestApp {
     tmp: TempDir,
 }
 
-/// Creates the fixture database: `customers` (Ana, Bia) and `n(x)` = 1..=1200.
+/// Creates the fixture database: `customers` (Ana, Bia), `n(x)` = 1..=1200
+/// and `five(x)` = 1..=500 (exactly one page).
 fn make_db(rt: &Runtime, path: &std::path::Path) {
     rt.block_on(async {
         let mut c = SqliteConnectOptions::new()
@@ -54,6 +55,8 @@ fn make_db(rt: &Runtime, path: &std::path::Path) {
             "INSERT INTO customers VALUES (1,'Ana'),(2,'Bia')",
             "CREATE TABLE n(x INTEGER)",
             "INSERT INTO n WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<1200) SELECT x FROM c",
+            "CREATE TABLE five(x INTEGER)",
+            "INSERT INTO five SELECT x FROM n WHERE x <= 500",
         ] {
             sqlx::query(sql).execute(&mut c).await.unwrap();
         }
@@ -248,12 +251,14 @@ fn fetch_more_on_scroll() {
         .result
         .as_ref()
         .is_some_and(|r| r.complete));
-    // Recorded once, when the first page was shown; completing adds nothing.
+    // Recorded once, when the first page was shown, then updated in place
+    // with the final count once the result completed.
+    wait_summary(&mut t, &trf(Msg::OutputRows, &[("n", &1200)]));
     t.pump_for(Duration::from_millis(200));
     assert_eq!(t.app.output().entries.len(), 1);
     assert_eq!(
         summary_text(&t.app.output().entries[0]),
-        trf(Msg::OutputRowsMore, &[("n", &500)])
+        trf(Msg::OutputRows, &[("n", &1200)])
     );
 }
 
@@ -672,8 +677,12 @@ fn stop_on_pending_page_keeps_rows() {
     // The worker's Failed{Cancelled} for the stopped run arrives later.
     t.pump_for(Duration::from_millis(300));
     check(&t.app);
-    // Already recorded at the first page: no second entry.
+    // Recorded at the first page and updated by the stop, which keeps it
+    // `ok` with the loaded rows and a `+`: still a single entry.
     assert_eq!(t.app.output().entries.len(), 1);
+    let e = &t.app.output().entries[0];
+    assert_eq!(e.status, RunStatus::Ok);
+    assert_eq!(summary_text(e), trf(Msg::OutputRowsMore, &[("n", &500)]));
     // A stopped result never asks for more.
     t.key(KeyCode::Down, KeyModifiers::ALT);
     t.key(KeyCode::End, KeyModifiers::CONTROL);
@@ -759,4 +768,78 @@ fn connection_form_keeps_values_when_store_is_read_only() {
     }
     let s = t.screen();
     assert!(s.contains(tr(Msg::ConnectionsReadOnly)), "{s}");
+}
+
+#[test]
+fn exactly_500_rows_recorded_without_plus() {
+    let mut t = TestApp::new();
+    t.pick_connection();
+    t.type_str("select x from five;");
+    t.plain(KeyCode::F(5));
+    wait_summary(&mut t, &trf(Msg::OutputRows, &[("n", &500)]));
+    t.pump_until("run done", TIMEOUT, |a| a.tabs().active().running.is_none());
+    t.pump_for(Duration::from_millis(200));
+    assert_eq!(t.app.output().entries.len(), 1);
+    assert_eq!(
+        summary_text(&t.app.output().entries[0]),
+        trf(Msg::OutputRows, &[("n", &500)])
+    );
+}
+
+#[test]
+fn non_last_returning_write_records_rows_affected() {
+    let mut t = TestApp::new();
+    t.pick_connection();
+    t.type_str("insert into n select x + 2000 from n returning x;\nselect 1;");
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::F(5));
+    let inserted = trf(Msg::OutputInserted, &[("n", &1200)]);
+    let one = trf(Msg::OutputRows, &[("n", &1)]);
+    t.pump_until("both statements in Output", TIMEOUT, |a| {
+        let has = |want: &str| a.output().entries.iter().any(|e| summary_text(e) == want);
+        has(&inserted) && has(&one) && a.tabs().active().running.is_none()
+    });
+    t.pump_for(Duration::from_millis(200));
+    assert_eq!(t.app.output().entries.len(), 2);
+    let insert = t
+        .app
+        .output()
+        .entries
+        .iter()
+        .find(|e| e.sql.starts_with("insert"))
+        .unwrap();
+    assert_eq!(summary_text(insert), inserted);
+}
+
+#[test]
+fn error_after_first_page_updates_entry() {
+    let mut t = TestApp::new();
+    t.pick_connection();
+    t.type_str("select x, case when x = 900 then abs(-9223372036854775807 - 1) else x end from n;");
+    t.plain(KeyCode::F(5));
+    wait_summary(&mut t, &trf(Msg::OutputRowsMore, &[("n", &500)]));
+    let id = t.app.output().entries[0].id;
+    t.key(KeyCode::Down, KeyModifiers::ALT);
+    let deadline = Instant::now() + TIMEOUT;
+    while !t
+        .app
+        .tabs()
+        .active()
+        .result
+        .as_ref()
+        .is_some_and(|r| r.error.is_some())
+    {
+        assert!(Instant::now() < deadline, "the run never failed");
+        t.key(KeyCode::End, KeyModifiers::CONTROL);
+        t.pump_for(Duration::from_millis(30));
+    }
+    t.pump_until("entry updated to error", TIMEOUT, |a| {
+        a.output().entries[0].status == RunStatus::Error
+    });
+    t.pump_for(Duration::from_millis(200));
+    let entries = &t.app.output().entries;
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0].id, id);
+    assert_eq!(entries[0].status, RunStatus::Error);
+    assert!(entries[0].error.is_some());
 }
