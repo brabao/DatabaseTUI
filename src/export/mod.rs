@@ -315,9 +315,37 @@ pub fn to_string(
     String::from_utf8_lossy(&result.unwrap_or_default()).into_owned()
 }
 
+/// Keywords that end the `FROM` clause.
+const CLAUSE_ENDERS: [&str; 10] = [
+    "WHERE",
+    "GROUP",
+    "ORDER",
+    "LIMIT",
+    "HAVING",
+    "UNION",
+    "INTERSECT",
+    "EXCEPT",
+    "OFFSET",
+    "WINDOW",
+];
+
+/// Strips the quotes of a quoted identifier and unescapes doubled quotes.
+/// A quoted part containing `.` yields `None`: the dotted result could not be
+/// split back into parts unambiguously.
+fn unquote_part(raw: &str, kind: TokenKind) -> Option<String> {
+    if kind != TokenKind::QuotedIdentifier {
+        return Some(raw.to_string());
+    }
+    let q = raw.chars().next()?;
+    let inner = raw.get(1..raw.len().checked_sub(1)?)?;
+    let name = inner.replace(&format!("{q}{q}"), &q.to_string());
+    (!name.contains('.')).then_some(name)
+}
+
 /// Guesses the table a `SELECT` reads from: the identifier (with an optional
 /// `schema.` prefix) after the only `FROM`, when there is no `JOIN` and no
-/// comma in the `FROM` list.
+/// comma in the `FROM` clause. Quoted parts come back unquoted (so they can
+/// be fed to the SQL INSERT quoting); a quoted part containing `.` gives `None`.
 pub fn guess_table(sql: &str, dialect: Dialect) -> Option<String> {
     let toks: Vec<_> = tokenize(sql, dialect)
         .into_iter()
@@ -345,13 +373,35 @@ pub fn guess_table(sql: &str, dialect: Dialect) -> Option<String> {
     if end + 2 < toks.len() && text(end + 1) == "." && is_name(end + 2) {
         end += 2;
     }
-    if toks
-        .get(end + 1)
-        .is_some_and(|t| &sql[t.start..t.end] == ",")
-    {
-        return None;
+    // The whole FROM clause (paren depth 0) must have no comma: an alias
+    // may sit between the table and the comma.
+    let mut depth = 0usize;
+    for (i, tok) in toks.iter().enumerate().skip(end + 1) {
+        let t = text(i);
+        match tok.kind {
+            TokenKind::Semicolon => break,
+            _ if t == "(" => depth += 1,
+            _ if t == ")" => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            _ if depth == 0 && t == "," => return None,
+            TokenKind::Keyword | TokenKind::Identifier
+                if depth == 0 && CLAUSE_ENDERS.iter().any(|k| t.eq_ignore_ascii_case(k)) =>
+            {
+                break
+            }
+            _ => {}
+        }
     }
-    Some(sql[toks[first].start..toks[end].end].to_string())
+    let parts: Option<Vec<String>> = [first, end]
+        .iter()
+        .take(if end > first { 2 } else { 1 })
+        .map(|&i| unquote_part(text(i), toks[i].kind))
+        .collect();
+    Some(parts?.join("."))
 }
 
 fn join_csv<'a>(fields: impl Iterator<Item = std::borrow::Cow<'a, str>>) -> String {
@@ -490,6 +540,30 @@ fn is_json_number(s: &str) -> bool {
     i == b.len()
 }
 
+/// Removes whitespace outside JSON strings from already-validated JSON.
+fn minify_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let (mut in_str, mut escaped) = (false, false);
+    for c in s.chars() {
+        if in_str {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+        } else if c == '"' {
+            in_str = true;
+            out.push(c);
+        } else if !c.is_whitespace() {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn json_value(v: &Value) -> String {
     match v {
         Value::Null => "null".into(),
@@ -498,8 +572,10 @@ fn json_value(v: &Value) -> String {
         Value::Float(f) if f.is_finite() => serde_json::Number::from_f64(*f)
             .map_or_else(|| json_string(&v.full_text()), |n| n.to_string()),
         Value::Decimal(s) if is_json_number(s) => s.clone(),
-        Value::Json(s) => match serde_json::from_str::<serde_json::Value>(s) {
-            Ok(doc) => doc.to_string(),
+        // serde_json only validates; the original text is embedded so key
+        // order and number precision are untouched.
+        Value::Json(s) => match serde_json::from_str::<serde::de::IgnoredAny>(s) {
+            Ok(_) => minify_json(s),
             Err(_) => json_string(s),
         },
         other => json_string(&other.full_text()),
@@ -531,6 +607,7 @@ fn quote_path(path: &str, dialect: Dialect) -> String {
 
 fn sql_string(s: &str, dialect: Dialect) -> String {
     let mut body = s.replace('\'', "''");
+    // MySQL treats backslash as an escape inside string literals.
     if dialect == Dialect::Mysql {
         body = body.replace('\\', "\\\\");
     }
@@ -820,5 +897,73 @@ mod tests {
         assert_eq!(g("select * from a join b on true"), None);
         assert_eq!(g("select * from a, b"), None);
         assert_eq!(g("select 1"), None);
+    }
+
+    #[test]
+    fn guess_table_looks_at_whole_from_clause() {
+        let g = |s| guess_table(s, Dialect::Generic);
+        assert_eq!(g("select * from orders o, b"), None);
+        assert_eq!(g("select * from a as x, b"), None);
+        assert_eq!(g("select * from t where x in (1,2)"), Some("t".into()));
+        assert_eq!(g("select * from t as x"), Some("t".into()));
+        assert_eq!(g("select * from t order by a, b"), Some("t".into()));
+    }
+
+    #[test]
+    fn guess_table_unquotes_for_insert() {
+        let sql = r#"select * from public."Orders""#;
+        let t = guess_table(sql, Dialect::Postgres).unwrap();
+        assert_eq!(t, "public.Orders");
+        let (c, r) = fixture();
+        let o = ExportOptions {
+            table: t,
+            dialect: Dialect::Postgres,
+            ..opts()
+        };
+        assert!(to_string(Format::SqlInsert, &o, &c, &r)
+            .starts_with("INSERT INTO public.\"Orders\" (id, name, note)"));
+        assert_eq!(
+            guess_table(r#"select * from "a""b""#, Dialect::Postgres),
+            Some("a\"b".into())
+        );
+        assert_eq!(
+            guess_table(r#"select * from "a.b""#, Dialect::Postgres),
+            None
+        );
+    }
+
+    #[test]
+    fn json_embeds_original_text_minified() {
+        let c = cols(&["j"]);
+        let r = vec![
+            vec![Value::Json(
+                "{ \"b\": 1, \"a\": 12345678901234567890.5 }".into(),
+            )],
+            vec![Value::Json("[ \"a  \\\" b\" ]".into())],
+        ];
+        assert_eq!(
+            to_string(Format::JsonLines, &opts(), &c, &r),
+            "{\"j\":{\"b\":1,\"a\":12345678901234567890.5}}\n{\"j\":[\"a  \\\" b\"]}\n"
+        );
+    }
+
+    #[test]
+    fn sql_mysql_backslash_and_non_finite_float() {
+        let c = cols(&["a", "f"]);
+        let r = vec![vec![
+            Value::Text("a\\b".into()),
+            Value::Float(f64::INFINITY),
+        ]];
+        let mut o = ExportOptions {
+            table: "t".into(),
+            dialect: Dialect::Mysql,
+            ..opts()
+        };
+        assert_eq!(
+            to_string(Format::SqlInsert, &o, &c, &r),
+            "INSERT INTO t (a, f) VALUES ('a\\\\b', 'inf');\n"
+        );
+        o.dialect = Dialect::Sqlite;
+        assert!(to_string(Format::SqlInsert, &o, &c, &r).contains("('a\\b', 'inf')"));
     }
 }
