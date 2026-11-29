@@ -1933,6 +1933,42 @@ fn block_paste() {
             "ab|X \tc\nabYY\tc",
             ("X\nYY", Block),
         ),
+        // A block over chars goes in as a block from their start.
+        (
+            "a|bcd\nabcd",
+            "vlp",
+            ("X\nYY", Block),
+            "a|X d\naYYbcd",
+            ("bc", Char),
+        ),
+        (
+            "a|bcd\nabcd",
+            "vjp",
+            ("X\nYY", Block),
+            "a|X cd\n YY",
+            ("bcd\nab", Char),
+        ),
+        (
+            "a|bcd\nabcd",
+            "viwp",
+            ("X\nYY", Block),
+            "|X\nYYabcd",
+            ("abcd", Char),
+        ),
+        (
+            "a|bcd\nabcd",
+            "vl2p",
+            ("X\nYY", Block),
+            "a|X X d\naYYYYbcd",
+            ("bc", Char),
+        ),
+        (
+            "ab|c\nabcd",
+            "vlp",
+            ("X\nYY", Block),
+            "ab|X abcd\n  YY",
+            ("c\n", Char),
+        ),
         // Over a block: a block goes in its place…
         (
             "a|bcd\nabcd\nabcd",
@@ -2153,6 +2189,8 @@ fn block_insert_is_one_undo_group() {
         (Mode::Normal, "xya\nb\nc")
     );
     assert!(!buf.in_group());
+    // Cut off, it is no change for `.` (which would replicate it).
+    assert_eq!(sh.last_change, None);
     buf.undo();
     assert_eq!(buf.text(), "a\nb\nc");
 }

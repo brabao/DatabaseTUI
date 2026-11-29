@@ -354,16 +354,19 @@ impl Vim {
 
     /// Back to normal mode: closes the undo group of an insert in progress
     /// (one undo step, which becomes the last change for `.`, as an insert
-    /// left any way does in vim), drops pending keys and any selection
+    /// left any way does in vim — except a block insert, which is cut off
+    /// before its text went on the other lines, so `.` keeps the change
+    /// before it), drops pending keys and any selection
     /// (keeping a visual one for `gv`), and keeps the cursor within the
     /// normal-mode limits.
     pub fn reset(&mut self, sh: &mut VimShared, buf: &mut Buffer) {
-        if let Some(r) = self.rec.take().filter(|r| r.insert) {
+        // A block insert is copied to the other lines only by `Esc`; cut
+        // off here, it is no change `.` could replay faithfully.
+        let block_cut = self.block_insert.take().is_some();
+        if let Some(r) = self.rec.take().filter(|r| r.insert && !block_cut) {
             sh.last_change = Some(r.into());
         }
-        // A block insert is copied to the other lines only by `Esc`.
         self.insert_repeat = None;
-        self.block_insert = None;
         self.close_group(buf);
         self.leave_visual(buf);
         self.mode = Mode::Normal;

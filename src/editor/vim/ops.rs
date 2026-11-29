@@ -315,7 +315,8 @@ pub fn apply_visual(buf: &mut Buffer, op: Operator, span: VisualSpan) -> Option<
 /// `kind`) `count` times, as vim does. Over chars, lines go on lines of
 /// their own between the two halves of the line (the cursor on the first
 /// non-blank of the first one put), chars where the selection was (the
-/// cursor as [`put`] leaves it); over lines, the text (chars too) takes
+/// cursor as [`put`] leaves it), a block as [`block::paste`] puts it from
+/// the selection's start (the cursor there); over lines, the text (chars too) takes
 /// their place as whole lines, the cursor on the first non-blank. Over a
 /// block, as vim 9 does: a block takes its place (the cursor at its
 /// corner); one line of chars replaces it on every line that reaches its
@@ -347,7 +348,10 @@ pub fn put_over(
         VisualSpan::Chars { start, end } => {
             let (a, b) = char_range(buf, start, end);
             buf.set_cursor(start);
-            if kind == RegisterKind::Line {
+            if kind == RegisterKind::Block {
+                buf.replace_chars(a, b, "", a);
+                block::paste(buf, start, &block::rows(&text, count));
+            } else if kind == RegisterKind::Line {
                 let s = format!("\n{}\n", body(&text));
                 buf.replace_chars(a, b, &s, a + 1);
                 let line = buf.cursor().line;
@@ -402,46 +406,27 @@ fn put_over_block(
     match kind {
         RegisterKind::Block => block::paste(buf, corner, &block::rows(text, count)),
         RegisterKind::Char if !text.contains('\n') => {
+            // The first line always reaches the corner (the cursor was on
+            // it); the others when they are long enough.
             let s = text.repeat(count);
-            for l in b.first..=b.last.min(buf.line_count() - 1) {
-                if buf.line_len(l) >= b.left {
-                    let a = buf.char_index(Pos {
-                        line: l,
-                        col: b.left,
-                    });
-                    buf.replace_chars(a, a, &s, a);
-                }
-            }
-            let n = s.chars().count();
+            let a = buf.char_index(corner);
+            buf.replace_chars(a, a, &s, a);
+            let left = b.left;
+            block::replicate(buf, &b, |len| (len >= left).then_some(left), &s);
             buf.set_cursor(Pos {
                 line: b.first,
-                col: b.left + n.saturating_sub(1),
+                col: left + s.chars().count().saturating_sub(1),
             });
         }
         RegisterKind::Line => {
-            let body = text.strip_suffix('\n').unwrap_or(text);
-            let unit = vec![body; count].join("\n");
-            let line = if before {
-                let at = buf.char_index(Pos {
-                    line: b.first,
-                    col: 0,
-                });
-                buf.replace_chars(at, at, &format!("{unit}\n"), at);
-                b.first
-            } else {
-                let last = b.last.min(buf.line_count() - 1);
-                let at = line_end(buf, last);
-                buf.replace_chars(at, at, &format!("\n{unit}"), at + 1);
-                last + 1
-            };
-            buf.set_cursor(Pos {
-                line,
-                col: first_non_blank(buf, line),
-            });
+            // Below the block (above it for `P`), as `p`/`P` from there.
+            let line = if before { b.first } else { b.last };
+            buf.set_cursor(Pos { line, col: 0 });
+            put(buf, text, kind, before, count);
         }
         RegisterKind::Char => {
-            let at = buf.char_index(corner);
-            buf.replace_chars(at, at, &text.repeat(count), at);
+            buf.set_cursor(corner);
+            put(buf, text, kind, true, count);
         }
     }
 }
