@@ -518,7 +518,9 @@ const HINT_ACTIONS: &[Action] = &[
     Action::NewConsole,
 ];
 
-/// Builds the status-bar hint from [`HINT_ACTIONS`].
+/// Builds the status-bar hint: Help, Quit, Run, Choose connection and New
+/// console, with their keys (Help and Quit first, so they survive
+/// truncation).
 pub fn status_hint() -> String {
     HINT_ACTIONS
         .iter()
