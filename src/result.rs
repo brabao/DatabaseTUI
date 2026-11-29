@@ -245,9 +245,56 @@ pub struct GridState {
     pub top: usize,
     /// First visible column.
     pub left_col: usize,
+    /// Other corner of the selected rectangle (`(row, col)`), when a range
+    /// is being selected; the cursor is the corner that moves.
+    pub anchor: Option<(usize, usize)>,
+}
+
+/// A rectangle of cells, both ranges inclusive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CellRange {
+    /// Rows covered.
+    pub rows: std::ops::RangeInclusive<usize>,
+    /// Columns covered.
+    pub cols: std::ops::RangeInclusive<usize>,
+}
+
+/// Clones the cells of `r` out of `rs`, limited to what exists: the columns
+/// and the rows (both possibly empty when the range lies outside the data).
+pub fn selected_data(rs: &ResultSet, r: &CellRange) -> (Vec<Column>, Vec<Vec<Value>>) {
+    let limit = |range: &std::ops::RangeInclusive<usize>, len: usize| {
+        let end = (*range.end()).min(len.saturating_sub(1));
+        if len == 0 || *range.start() > end {
+            0..0
+        } else {
+            *range.start()..end + 1
+        }
+    };
+    let cols = limit(&r.cols, rs.columns.len());
+    let rows = limit(&r.rows, rs.rows.len());
+    let columns = rs.columns[cols.clone()].to_vec();
+    let data = rs.rows[rows]
+        .iter()
+        .map(|row| {
+            cols.clone()
+                .map(|c| row.get(c).cloned().unwrap_or(Value::Null))
+                .collect()
+        })
+        .collect();
+    (columns, data)
 }
 
 impl GridState {
+    /// The selected rectangle: anchor to cursor, or just the current cell
+    /// when there is no anchor.
+    pub fn selection(&self) -> CellRange {
+        let (ar, ac) = self.anchor.unwrap_or((self.row, self.col));
+        CellRange {
+            rows: ar.min(self.row)..=ar.max(self.row),
+            cols: ac.min(self.col)..=ac.max(self.col),
+        }
+    }
+
     /// Moves the cursor by the given deltas, clamped to the loaded data.
     /// Moving down from the last loaded row of an incomplete result asks for more.
     pub fn move_by(&mut self, rs: &ResultSet, d_row: isize, d_col: isize) -> GridOutcome {
@@ -310,6 +357,32 @@ impl GridState {
             return GridOutcome::Moved;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && key.code == KeyCode::Char('a') {
+            if !rs.rows.is_empty() {
+                self.anchor = Some((0, 0));
+                self.row = rs.rows.len() - 1;
+                self.col = rs.columns.len() - 1;
+            }
+            return GridOutcome::Moved;
+        }
+        let is_move = matches!(
+            key.code,
+            KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+                | KeyCode::Home
+                | KeyCode::End
+        );
+        if is_move {
+            if key.modifiers.contains(KeyModifiers::SHIFT) {
+                self.anchor.get_or_insert((self.row, self.col));
+            } else {
+                self.anchor = None;
+            }
+        }
         match key.code {
             KeyCode::Up => self.move_by(rs, -1, 0),
             KeyCode::Down => self.move_by(rs, 1, 0),
@@ -581,6 +654,114 @@ mod tests {
                 GridOutcome::Moved
             );
         }
+    }
+
+    fn grid_3x3() -> ResultSet {
+        let mut rs = ResultSet::new(vec![col("a"), col("b"), col("c")]);
+        rs.push_rows(
+            (0..3)
+                .map(|r| (0..3).map(|c| Value::Int(r * 3 + c)).collect())
+                .collect(),
+            true,
+        );
+        rs
+    }
+
+    #[test]
+    fn shift_moves_extend_rectangle() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let rs = grid_3x3();
+        let mut st = GridState::default();
+        let shift = |code| KeyEvent::new(code, KeyModifiers::SHIFT);
+        st.handle_key(&rs, shift(KeyCode::Down), 5);
+        st.handle_key(&rs, shift(KeyCode::Right), 5);
+        assert_eq!(
+            st.selection(),
+            CellRange {
+                rows: 0..=1,
+                cols: 0..=1
+            }
+        );
+        // Extending back past the anchor flips the rectangle.
+        st.handle_key(&rs, shift(KeyCode::Left), 5);
+        assert_eq!(st.selection().cols, 0..=0);
+        st.handle_key(&rs, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), 5);
+        assert_eq!(st.anchor, None);
+        assert_eq!(
+            st.selection(),
+            CellRange {
+                rows: 2..=2,
+                cols: 0..=0
+            }
+        );
+    }
+
+    #[test]
+    fn ctrl_a_selects_all_loaded() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let rs = grid_3x3();
+        let mut st = GridState::default();
+        st.handle_key(
+            &rs,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            5,
+        );
+        assert_eq!(
+            st.selection(),
+            CellRange {
+                rows: 0..=2,
+                cols: 0..=2
+            }
+        );
+        // No rows loaded: nothing to select.
+        let empty = ResultSet::new(vec![col("a")]);
+        let mut st = GridState::default();
+        st.handle_key(
+            &empty,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            5,
+        );
+        assert_eq!(st.anchor, None);
+    }
+
+    #[test]
+    fn selected_data_submatrix() {
+        let rs = grid_3x3();
+        let (cols, rows) = selected_data(
+            &rs,
+            &CellRange {
+                rows: 1..=2,
+                cols: 1..=2,
+            },
+        );
+        assert_eq!(
+            cols.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            ["b", "c"]
+        );
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Int(4), Value::Int(5)],
+                vec![Value::Int(7), Value::Int(8)]
+            ]
+        );
+        // Out-of-range ends are limited to what exists.
+        let (cols, rows) = selected_data(
+            &rs,
+            &CellRange {
+                rows: 2..=9,
+                cols: 2..=9,
+            },
+        );
+        assert_eq!((cols.len(), rows), (1, vec![vec![Value::Int(8)]]));
+        let (cols, rows) = selected_data(
+            &rs,
+            &CellRange {
+                rows: 5..=9,
+                cols: 0..=0,
+            },
+        );
+        assert_eq!((cols.len(), rows.len()), (1, 0));
     }
 
     fn tab_with_rows(tabs: &mut ResultTabs, index: usize, sql: &str, n: i64) {

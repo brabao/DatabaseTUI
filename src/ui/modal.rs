@@ -15,6 +15,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wi
 use crate::app::keys::{keys_label, Action, PanelScope, Scope, BINDINGS, PANEL_KEYS};
 use crate::config::connections::{ConnectionConfig, ConnectionParams};
 use crate::db::types::DriverKind;
+use crate::export::Format;
 use crate::i18n::{tr, Msg};
 use crate::ui::theme::Theme;
 
@@ -207,6 +208,30 @@ pub enum Modal {
     },
     /// Command palette: fuzzy search over every action.
     Palette(PaletteState),
+    /// Chooses the format the grid selection is copied in.
+    CopyAs(CopyAsState),
+}
+
+/// State of the "Copy as…" dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyAsState {
+    /// Format to copy in.
+    pub format: Format,
+    /// Whether to include the header row (formats that have one).
+    pub headers: bool,
+}
+
+impl CopyAsState {
+    /// Moves to the next (or previous) format, wrapping around.
+    fn step(&mut self, forward: bool) {
+        let all = Format::ALL;
+        let i = all.iter().position(|f| *f == self.format).unwrap_or(0);
+        self.format = all[if forward {
+            (i + 1) % all.len()
+        } else {
+            (i + all.len() - 1) % all.len()
+        }];
+    }
 }
 
 /// State of the command palette.
@@ -294,6 +319,8 @@ pub enum ModalOutcome {
     NewConnection,
     /// Close the modal and run this action.
     RunAction(Action),
+    /// Close the modal and copy the selection with these settings.
+    CopyAs(CopyAsState),
 }
 
 fn edit_text(s: &mut String, key: &KeyEvent) -> bool {
@@ -354,6 +381,22 @@ impl Modal {
             },
             Modal::ConnectionForm(form) => form_key(form, key),
             Modal::Palette(p) => p.key(key),
+            Modal::CopyAs(st) => match key.code {
+                KeyCode::Left => {
+                    st.step(false);
+                    ModalOutcome::Stay
+                }
+                KeyCode::Right => {
+                    st.step(true);
+                    ModalOutcome::Stay
+                }
+                KeyCode::Char(' ') => {
+                    st.headers = !st.headers;
+                    ModalOutcome::Stay
+                }
+                KeyCode::Enter => ModalOutcome::CopyAs(*st),
+                _ => ModalOutcome::Stay,
+            },
             Modal::Help { scroll } => {
                 *scroll = match key.code {
                     KeyCode::Enter | KeyCode::F(12) | KeyCode::Char('?') => {
@@ -448,6 +491,7 @@ impl ModalView<'_> {
             Modal::Prompt { .. } => (60, 5),
             Modal::ConnectionForm(_) => (70, 10),
             Modal::ConnectionPicker { .. } => (50, (self.connections.len() as u16).max(1) + 3),
+            Modal::CopyAs(_) => (50, 5),
             Modal::Help { .. } => (64, help_len().saturating_add(2)),
             Modal::Palette(_) => (
                 area.width.saturating_sub(4).min(70),
@@ -510,6 +554,7 @@ impl Widget for ModalView<'_> {
             Modal::ConnectionPicker { .. } => tr(Msg::PickerTitle).into(),
             Modal::Help { .. } => tr(Msg::HelpTitle).into(),
             Modal::Palette(_) => tr(Msg::PaletteTitle).into(),
+            Modal::CopyAs(_) => tr(Msg::CopyAsTitle).into(),
         };
         let hint = match self.modal {
             Modal::Confirm { .. } => tr(Msg::ConfirmHint),
@@ -518,6 +563,7 @@ impl Widget for ModalView<'_> {
             Modal::ConnectionPicker { .. } => tr(Msg::PickerHint),
             Modal::Help { .. } => tr(Msg::HelpHint),
             Modal::Palette(_) => tr(Msg::PaletteHint),
+            Modal::CopyAs(_) => tr(Msg::CopyAsHint),
         };
         Clear.render(rect, buf);
         let block = Block::default()
@@ -566,6 +612,16 @@ impl Widget for ModalView<'_> {
             }
             Modal::Help { .. } => help_lines(t),
             Modal::Palette(p) => palette_lines(p, t, inner.width as usize),
+            Modal::CopyAs(st) => {
+                let check = if st.headers { "[x]" } else { "[ ]" };
+                vec![
+                    Line::styled(
+                        format!("{}: ◀ {} ▶", tr(Msg::CopyAsFormat), st.format.label()),
+                        text,
+                    ),
+                    Line::styled(format!("{}: {check}", tr(Msg::CopyAsHeaders)), text),
+                ]
+            }
         };
         let scroll = match self.modal {
             Modal::Help { scroll } => {
@@ -788,6 +844,38 @@ mod tests {
         }
         .render(area, &mut buf);
         buf.content().iter().map(|c| c.symbol()).collect()
+    }
+
+    #[test]
+    fn copy_as_cycles_formats_and_headers() {
+        use crate::export::Format;
+        let mut m = Modal::CopyAs(CopyAsState {
+            format: Format::Tsv,
+            headers: true,
+        });
+        m.handle_key(key(KeyCode::Right), 0);
+        assert!(matches!(&m, Modal::CopyAs(s) if s.format == Format::Json));
+        m.handle_key(key(KeyCode::Left), 0);
+        m.handle_key(key(KeyCode::Left), 0);
+        assert!(matches!(&m, Modal::CopyAs(s) if s.format == Format::Csv));
+        // Circular both ways.
+        m.handle_key(key(KeyCode::Left), 0);
+        assert!(matches!(&m, Modal::CopyAs(s) if s.format == Format::Text));
+        m.handle_key(key(KeyCode::Right), 0);
+        assert!(matches!(&m, Modal::CopyAs(s) if s.format == Format::Csv));
+        assert_eq!(m.handle_key(key(KeyCode::Char(' ')), 0), ModalOutcome::Stay);
+        assert_eq!(
+            m.handle_key(key(KeyCode::Enter), 0),
+            ModalOutcome::CopyAs(CopyAsState {
+                format: Format::Csv,
+                headers: false
+            })
+        );
+        assert_eq!(m.handle_key(key(KeyCode::Esc), 0), ModalOutcome::Close);
+        init(Locale::PtBr);
+        let text = render(&m, &[]);
+        assert!(text.contains(tr(Msg::CopyAsTitle)));
+        assert!(text.contains("CSV"));
     }
 
     #[test]

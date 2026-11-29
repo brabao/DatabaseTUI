@@ -200,6 +200,24 @@ pub enum Msg {
     HistoryUnavailable,
     /// A copy was too big for OSC 52 and no system clipboard is in use.
     ClipboardTooLarge,
+    /// Key help (Result): copy the selection.
+    KeyCopy,
+    /// Key help (Result): copy the selection choosing the format.
+    KeyCopyAs,
+    /// A single cell value was copied.
+    CopiedCell,
+    /// A range was copied; args `n` (rows) and `format`.
+    CopiedRows,
+    /// There is no result data to copy.
+    NothingToCopy,
+    /// Title of the "Copy as…" dialog.
+    CopyAsTitle,
+    /// Hint of the "Copy as…" dialog.
+    CopyAsHint,
+    /// Label of the format row in the "Copy as…" dialog.
+    CopyAsFormat,
+    /// Label of the header toggle in the "Copy as…" dialog.
+    CopyAsHeaders,
     /// connections.toml could not be read; arg `msg`.
     ConnectionsLoadFailed,
     /// connections.toml could not be written; arg `msg`.
@@ -444,6 +462,26 @@ fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::ClipboardTooLarge) => {
             "Grande demais para o clipboard do terminal (OSC 52); use exportar"
         }
+        (Locale::En, Msg::KeyCopy) => "Copy selection",
+        (Locale::PtBr, Msg::KeyCopy) => "Copiar seleção",
+        (Locale::En, Msg::KeyCopyAs) => "Copy as…",
+        (Locale::PtBr, Msg::KeyCopyAs) => "Copiar como…",
+        (Locale::En, Msg::CopiedCell) => "Value copied",
+        (Locale::PtBr, Msg::CopiedCell) => "Valor copiado",
+        (Locale::En, Msg::CopiedRows) => "{n} rows copied ({format})",
+        (Locale::PtBr, Msg::CopiedRows) => "{n} linhas copiadas ({format})",
+        (Locale::En, Msg::NothingToCopy) => "Nothing to copy",
+        (Locale::PtBr, Msg::NothingToCopy) => "Nada para copiar",
+        (Locale::En, Msg::CopyAsTitle) => "Copy as…",
+        (Locale::PtBr, Msg::CopyAsTitle) => "Copiar como…",
+        (Locale::En, Msg::CopyAsHint) => "←→ format · Space header · Enter copy · Esc cancel",
+        (Locale::PtBr, Msg::CopyAsHint) => {
+            "←→ formato · Espaço cabeçalho · Enter copiar · Esc cancelar"
+        }
+        (Locale::En, Msg::CopyAsFormat) => "Format",
+        (Locale::PtBr, Msg::CopyAsFormat) => "Formato",
+        (Locale::En, Msg::CopyAsHeaders) => "Header",
+        (Locale::PtBr, Msg::CopyAsHeaders) => "Cabeçalho",
         (Locale::En, Msg::ConnectionsLoadFailed) => "Could not read connections: {msg}",
         (Locale::PtBr, Msg::ConnectionsLoadFailed) => "Erro ao ler conexões: {msg}",
         (Locale::En, Msg::ConnectionsSaveFailed) => "Could not save connections: {msg}",
