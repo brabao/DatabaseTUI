@@ -123,6 +123,9 @@ impl App {
             return;
         };
         s.send(SessionCommand::Cancel);
+        if let Some(run) = tab.pending.as_mut() {
+            run.cancel_requested = true;
+        }
         let shown = tab
             .results
             .current_mut()
@@ -357,10 +360,7 @@ fn on_tab_event(
                 .collect();
             (cmds, status)
         }
-        ev => {
-            let (cmd, status) = statement_event(tab, ev, next_key);
-            (cmd.into_iter().collect(), status)
-        }
+        ev => statement_event(tab, ev, next_key),
     }
 }
 
@@ -407,13 +407,13 @@ fn statement_event(
     tab: &mut EditorTab,
     ev: SessionEvent,
     next_key: &mut u64,
-) -> (Option<HistoryCommand>, Status) {
+) -> (Vec<HistoryCommand>, Status) {
     let current = |tab: &EditorTab, run_id: u64| tab.running == Some(run_id);
     match ev {
         // `ConnectFailed` is handled by `connect_failed`.
         SessionEvent::Connected { .. }
         | SessionEvent::Metadata { .. }
-        | SessionEvent::ConnectFailed(_) => (None, None),
+        | SessionEvent::ConnectFailed(_) => (Vec::new(), None),
         SessionEvent::Started { run_id, index, sql } => {
             let mut conn = None;
             if let Some(run) = tab.run_mut(run_id) {
@@ -433,7 +433,7 @@ fn statement_event(
                 }
                 tab.fetching = false;
             }
-            (None, None)
+            (Vec::new(), None)
         }
         SessionEvent::Columns { run_id, columns } => {
             if current(tab, run_id) {
@@ -442,7 +442,7 @@ fn statement_event(
                     t.grid = Default::default();
                 }
             }
-            (None, None)
+            (Vec::new(), None)
         }
         SessionEvent::Rows {
             run_id,
@@ -489,7 +489,7 @@ fn statement_event(
                     }
                 }
             }
-            (first_page, None)
+            (first_page.into_iter().collect(), None)
         }
         SessionEvent::Done {
             run_id,
@@ -552,8 +552,13 @@ fn statement_event(
                     tab.results.finish_without_rows(index, is_last);
                 }
             }
-            finish_statement(tab, run_id, index, false);
-            (e, None)
+            let mut cmds: Vec<HistoryCommand> = e.into_iter().collect();
+            cmds.extend(
+                finish_statement(tab, run_id, index, false)
+                    .into_iter()
+                    .map(|entry| HistoryCommand::Append { key: None, entry }),
+            );
+            (cmds, None)
         }
         SessionEvent::Failed {
             run_id,
@@ -609,26 +614,37 @@ fn statement_event(
                     (msg, MessageLevel::Error)
                 });
             }
-            finish_statement(tab, run_id, index, true);
-            (e, status)
+            // A failure always ends the run: nothing is superseded.
+            let _ = finish_statement(tab, run_id, index, true);
+            (e.into_iter().collect(), status)
         }
     }
 }
 
 /// Forgets a run once its last statement (or a failing one) has reported.
-fn finish_statement(tab: &mut EditorTab, run_id: u64, index: usize, failed: bool) {
+///
+/// A run the user cancelled also ends after any statement's `Done` (a write
+/// that completed before the interrupt took effect is the worker's last
+/// event for it). It moves to the superseded runs rather than being
+/// forgotten, in case the worker had already started the next statement
+/// before seeing the cancel: that one still reports and is recorded. Returns
+/// the history entries of a superseded run evicted to make room.
+fn finish_statement(tab: &mut EditorTab, run_id: u64, index: usize, failed: bool) -> Vec<NewEntry> {
     let last = |run: &PendingRun| failed || index + 1 >= run.statements.len();
     if tab.running == Some(run_id) {
         if tab.pending.as_ref().is_none_or(last) {
             tab.running = None;
             tab.pending = None;
             tab.fetching = false;
+        } else if tab.pending.as_ref().is_some_and(|run| run.cancel_requested) {
+            return tab.supersede();
         }
     } else if let Some(i) = tab.stale.iter().position(|r| r.run_id == run_id) {
         if last(&tab.stale[i]) {
             tab.stale.remove(i);
         }
     }
+    Vec::new()
 }
 
 #[cfg(test)]
@@ -680,8 +696,8 @@ mod tests {
                 complete: false,
             },
         ] {
-            let (cmd, _) = statement_event(tab, ev, &mut next_key);
-            assert!(cmd.is_none(), "{cmd:?}");
+            let (cmds, _) = statement_event(tab, ev, &mut next_key);
+            assert!(cmds.is_empty(), "{cmds:?}");
         }
         assert!(tab.supersede().is_empty());
         // A new run replaces it on screen.
@@ -740,10 +756,10 @@ mod tests {
             },
         ];
         for ev in events {
-            if let (Some(HistoryCommand::Append { key: k, .. }), _) =
-                statement_event(tab, ev, next_key)
+            if let Some(HistoryCommand::Append { key: k, .. }) =
+                statement_event(tab, ev, next_key).0.first()
             {
-                key = k;
+                key = *k;
             }
         }
         // The user scrolled to the end: a second page arrives.
@@ -753,7 +769,7 @@ mod tests {
             rows: rows(501, 500),
             complete: false,
         };
-        assert!(statement_event(tab, ev, next_key).0.is_none());
+        assert!(statement_event(tab, ev, next_key).0.is_empty());
         assert!(tab.page_pending());
         key.expect("appended at the first page")
     }
@@ -793,5 +809,82 @@ mod tests {
         assert_eq!(unreported_updates(tab), [stopped_update(key, 1000)]);
         assert!(unreported_updates(tab).is_empty());
         assert!(tab.close_session().is_empty());
+    }
+
+    fn update_done(run_id: u64, index: usize) -> SessionEvent {
+        SessionEvent::Done {
+            run_id,
+            index,
+            summary: crate::db::types::ExecSummary {
+                kind: StatementKind::Update,
+                rows_affected: Some(1),
+            },
+            elapsed: Duration::ZERO,
+            rows_fetched: 0,
+        }
+    }
+
+    #[test]
+    fn cancelled_run_ends_at_the_write_that_completed_anyway() {
+        let sqls = [
+            "update t set x = 1".to_string(),
+            "update t set x = 2".into(),
+        ];
+        let two = |id| {
+            PendingRun::new(
+                id,
+                "t1".into(),
+                "c".into(),
+                "conn".into(),
+                Dialect::Sqlite,
+                &sqls,
+            )
+        };
+        let started = |run_id, index: usize| SessionEvent::Started {
+            run_id,
+            index,
+            sql: sqls[index].clone(),
+        };
+        let mut tabs = Tabs::new();
+        tabs.open_console();
+        let tab = tabs.active_mut();
+        let mut next_key = 0;
+
+        // Without F9, the first statement's Done leaves the run going.
+        tab.pending = Some(two(1));
+        tab.running = Some(1);
+        statement_event(tab, started(1, 0), &mut next_key);
+        statement_event(tab, update_done(1, 0), &mut next_key);
+        assert_eq!(tab.running, Some(1));
+
+        // F9 during the first write, which completes anyway: the worker
+        // reports its Done and ends the run, so the run is over.
+        tab.pending = Some(two(2));
+        tab.running = Some(2);
+        statement_event(tab, started(2, 0), &mut next_key);
+        tab.pending.as_mut().unwrap().cancel_requested = true;
+        let (cmds, _) = statement_event(tab, update_done(2, 0), &mut next_key);
+        assert_eq!(cmds.len(), 1, "{cmds:?}");
+        assert_eq!(tab.running, None);
+        assert!(!tab.is_busy());
+        // Had the worker started the next statement before seeing the
+        // cancel, that one still reports, and is still recorded.
+        statement_event(tab, started(2, 1), &mut next_key);
+        let ev = SessionEvent::Failed {
+            run_id: 2,
+            index: 1,
+            error: DbError::Cancelled,
+            elapsed: Duration::ZERO,
+        };
+        let (cmds, status) = statement_event(tab, ev, &mut next_key);
+        match cmds.as_slice() {
+            [HistoryCommand::Append { key: None, entry }] => {
+                assert_eq!(entry.status, RunStatus::Cancelled);
+                assert_eq!(entry.sql, "update t set x = 2");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(status.is_none(), "not shown: the run is over");
+        assert!(tab.stale.iter().all(|r| r.run_id != 2));
     }
 }

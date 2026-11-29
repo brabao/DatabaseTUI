@@ -72,6 +72,9 @@ pub struct PendingRun {
     /// Whether the current statement's result set ended (a
     /// `Rows { complete: true }` arrived).
     pub rows_complete: bool,
+    /// The user cancelled the run (`F9`): the worker ends it after the
+    /// statement it reports next, even one that is not the last.
+    pub cancel_requested: bool,
 }
 
 impl PendingRun {
@@ -103,6 +106,7 @@ impl PendingRun {
             current: None,
             rows_seen: 0,
             rows_complete: false,
+            cancel_requested: false,
         }
     }
 
