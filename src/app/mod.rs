@@ -32,6 +32,7 @@ use tokio::task::JoinHandle;
 
 use crate::clipboard::{Clipboard, ClipboardMode, CopyResult};
 use crate::config::connections::ConnectionStore;
+use crate::config::settings::Settings;
 use crate::db::worker::{SessionEvent, SessionHandle, SessionId};
 use crate::editor::{self, FindOutcome, FindState, KeyOutcome};
 use crate::export::job::ExportHandle;
@@ -117,6 +118,7 @@ impl App {
     /// status bar instead of failing; only an unusable workspace is an error.
     pub fn new(
         paths: AppPaths,
+        settings: Settings,
         rt: tokio::runtime::Handle,
         events: Sender<AppEvent>,
     ) -> anyhow::Result<App> {
@@ -146,7 +148,7 @@ impl App {
         let (history, history_task) =
             history::spawn(&rt, paths.data_dir.join("history.sqlite"), events.clone());
 
-        let mut tabs = Tabs::new();
+        let mut tabs = Tabs::with_defaults(settings.editor.clone());
         tabs.open_console();
         Ok(App {
             rt,
@@ -160,7 +162,7 @@ impl App {
             focus: Focus::Editor,
             modal: None,
             status,
-            clipboard: Clipboard::new(ClipboardMode::Auto, events.clone()),
+            clipboard: Clipboard::new(settings.clipboard, events.clone()),
             copy_format: Format::Tsv,
             copy_headers: true,
             export_format: Format::Csv,
@@ -230,6 +232,12 @@ impl App {
     /// writes them to the terminal after each draw.
     pub fn take_terminal_output(&mut self) -> Vec<String> {
         self.clipboard.take_terminal_output()
+    }
+
+    /// Shows a startup warning (such as an invalid `config.toml`) in the
+    /// status bar.
+    pub fn warn(&mut self, msg: String) {
+        self.set_status(msg, MessageLevel::Warning);
     }
 
     /// Sets how copies reach the system clipboard (the internal clipboard's

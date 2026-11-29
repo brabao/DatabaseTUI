@@ -73,6 +73,10 @@ pub struct Buffer {
     typing_open: bool,
     version: u64,
     tab_width: usize,
+    /// Whether `insert_tab` inserts a tab character instead of spaces.
+    indent_tabs: bool,
+    /// Width of the spaces `insert_tab` inserts; the tab width when `None`.
+    indent_size: Option<usize>,
 }
 
 impl Default for Buffer {
@@ -107,6 +111,8 @@ impl Buffer {
             typing_open: false,
             version: 0,
             tab_width: 4,
+            indent_tabs: false,
+            indent_size: None,
         }
     }
 
@@ -243,6 +249,16 @@ impl Buffer {
     /// Sets the tab width (minimum 1).
     pub fn set_tab_width(&mut self, w: usize) {
         self.tab_width = w.max(1);
+    }
+
+    /// Makes `insert_tab` insert a tab character (`on`) or spaces (default).
+    pub fn set_indent_tabs(&mut self, on: bool) {
+        self.indent_tabs = on;
+    }
+
+    /// Sets the width `insert_tab` indents by when using spaces (minimum 1).
+    pub fn set_indent_size(&mut self, size: usize) {
+        self.indent_size = Some(size.max(1));
     }
 
     // ---- edit primitive ----
@@ -391,7 +407,12 @@ impl Buffer {
     pub fn insert_tab(&mut self) {
         let (a, b) = self.target_range();
         let col = self.pos_of_char(a).col;
-        let n = self.tab_width - col % self.tab_width;
+        if self.indent_tabs {
+            self.edit(a, b - a, "\t", a + 1, false);
+            return;
+        }
+        let size = self.indent_size.unwrap_or(self.tab_width);
+        let n = size - col % size;
         self.edit(a, b - a, &" ".repeat(n), a + n, false);
     }
 
@@ -945,5 +966,24 @@ mod tests {
         assert_eq!(b.text(), "a   ");
         b.set_tab_width(0);
         assert_eq!(b.tab_width(), 1);
+    }
+
+    #[test]
+    fn indent_tabs_inserts_tab_char() {
+        let mut b = Buffer::from_text("a");
+        b.set_indent_tabs(true);
+        b.move_cursor(Motion::LineEnd, false);
+        b.insert_tab();
+        assert_eq!(b.text(), "a\t");
+        assert_eq!(b.cursor(), p(0, 2));
+    }
+
+    #[test]
+    fn indent_size_sets_space_indent_width() {
+        let mut b = Buffer::from_text("");
+        b.set_indent_size(2);
+        b.insert_tab();
+        assert_eq!(b.text(), "  ");
+        assert_eq!(b.tab_width(), 4);
     }
 }

@@ -1,5 +1,6 @@
 //! Workspace files: the Files panel actions, prompts and saving tabs.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use crossterm::event::KeyEvent;
@@ -7,6 +8,7 @@ use crossterm::event::KeyEvent;
 use super::layout::Focus;
 use super::tabs::file_title;
 use super::{ws_error_text, App};
+use crate::editor::editorconfig;
 use crate::i18n::{tr, trf, Msg};
 use crate::ui::files_panel::FilesAction;
 use crate::ui::modal::{Modal, ModalAction, PromptAction};
@@ -64,10 +66,19 @@ impl App {
     fn open_path(&mut self, path: PathBuf) {
         match self.workspace.read(&path) {
             Ok(file) => {
-                self.tabs.open_file(path, file);
+                let id = self.tabs.open_file(path.clone(), file);
+                self.apply_editorconfig(id, &path);
                 self.focus = Focus::Editor;
             }
             Err(e) => self.set_status(ws_error_text(&e), MessageLevel::Error),
+        }
+    }
+
+    /// Resolves `.editorconfig` for `path` and applies it to tab `id`.
+    fn apply_editorconfig(&mut self, id: u64, path: &Path) {
+        let s = editorconfig::resolve(path, self.workspace.root(), self.tabs.defaults());
+        if let Some(t) = self.tabs.get_mut(id) {
+            t.set_settings(s);
         }
     }
 
@@ -96,10 +107,27 @@ impl App {
             self.modal = Some(prompt(PromptAction::SaveAs(id), String::new()));
             return;
         };
-        let (text, crlf, id) = (tab.buffer.text(), tab.crlf, tab.id);
+        let (crlf, id) = (tab.crlf, tab.id);
+        let text = self.clean_for_save(id);
         match self.workspace.write(&path, &text, crlf) {
             Ok(()) => self.saved(id, path),
             Err(e) => self.set_status(ws_error_text(&e), MessageLevel::Error),
+        }
+    }
+
+    /// The text of tab `id` after the save-time rules. When they change it,
+    /// the buffer takes the cleaned text too (one undo step).
+    fn clean_for_save(&mut self, id: u64) -> String {
+        let Some(tab) = self.tabs.get_mut(id) else {
+            return String::new();
+        };
+        let text = tab.buffer.text();
+        match editorconfig::apply_on_save(&text, &tab.settings) {
+            Cow::Borrowed(_) => text,
+            Cow::Owned(clean) => {
+                tab.buffer.replace_all(&clean);
+                clean
+            }
         }
     }
 
@@ -129,8 +157,11 @@ impl App {
                 let Some(tab) = self.tabs.get(*id) else {
                     return Ok(()); // the tab was closed meanwhile
                 };
-                let (body, crlf) = (tab.buffer.text(), tab.crlf);
+                let crlf = tab.crlf;
                 let path = self.workspace.create_file(&root, text)?;
+                // The new name decides which `.editorconfig` rules apply.
+                self.apply_editorconfig(*id, &path);
+                let body = self.clean_for_save(*id);
                 if let Err(e) = self.workspace.write(&path, &body, crlf) {
                     // Do not leave an empty file behind.
                     let _ = self.workspace.delete(&path);

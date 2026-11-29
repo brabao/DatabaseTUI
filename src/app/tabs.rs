@@ -6,8 +6,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use jiff::Timestamp;
 
+use crate::config::settings::EditorDefaults;
 use crate::db::types::StatementKind;
 use crate::db::worker::{SessionCommand, SessionHandle, SessionId, PAGE_SIZE};
+use crate::editor::editorconfig::EditorSettings;
 use crate::editor::{Buffer, EditorViewState, FindState};
 use crate::output::{NewEntry, RunStatus};
 use crate::result::ResultTabs;
@@ -195,6 +197,8 @@ pub struct EditorTab {
     pub view: EditorViewState,
     /// The find/replace bar, while open.
     pub find: Option<FindState>,
+    /// Indentation and save-time rules of the tab (from `.editorconfig`).
+    pub settings: EditorSettings,
     /// Saved connection chosen for the tab.
     pub connection_id: Option<String>,
     /// The tab's worker, spawned on first execution.
@@ -216,7 +220,28 @@ pub struct EditorTab {
 const MAX_STALE: usize = 8;
 
 impl EditorTab {
-    fn new(id: u64, title: String, path: Option<PathBuf>, text: &str, crlf: bool) -> Self {
+    fn new(
+        id: u64,
+        title: String,
+        path: Option<PathBuf>,
+        text: &str,
+        crlf: bool,
+        settings: EditorSettings,
+    ) -> Self {
+        let mut tab = EditorTab::build(id, title, path, text, crlf);
+        tab.set_settings(settings);
+        tab
+    }
+
+    /// Makes `settings` the tab's and applies the indentation ones to its buffer.
+    pub fn set_settings(&mut self, settings: EditorSettings) {
+        self.buffer.set_indent_tabs(settings.indent_tabs);
+        self.buffer.set_indent_size(settings.indent_size);
+        self.buffer.set_tab_width(settings.tab_width);
+        self.settings = settings;
+    }
+
+    fn build(id: u64, title: String, path: Option<PathBuf>, text: &str, crlf: bool) -> Self {
         EditorTab {
             id,
             key: new_tab_key(),
@@ -226,6 +251,7 @@ impl EditorTab {
             buffer: Buffer::from_text(text),
             view: EditorViewState::default(),
             find: None,
+            settings: EditorSettings::default(),
             connection_id: None,
             session: None,
             results: ResultTabs::default(),
@@ -313,6 +339,8 @@ impl EditorTab {
 /// The open editor tabs and which one is active.
 #[derive(Debug, Default)]
 pub struct Tabs {
+    /// Editor defaults, used by consoles and before a file's rules resolve.
+    defaults: EditorDefaults,
     tabs: Vec<EditorTab>,
     active: usize,
     next_id: u64,
@@ -325,10 +353,25 @@ impl Tabs {
         Tabs::default()
     }
 
+    /// Creates an empty tab list whose tabs start with the `[editor]` defaults.
+    pub fn with_defaults(defaults: EditorDefaults) -> Self {
+        Tabs {
+            defaults,
+            ..Tabs::default()
+        }
+    }
+
+    /// The `[editor]` defaults.
+    pub fn defaults(&self) -> &EditorDefaults {
+        &self.defaults
+    }
+
     fn push(&mut self, title: String, path: Option<PathBuf>, text: &str, crlf: bool) -> u64 {
         self.next_id += 1;
         let id = self.next_id;
-        self.tabs.push(EditorTab::new(id, title, path, text, crlf));
+        let settings = EditorSettings::from_defaults(&self.defaults);
+        self.tabs
+            .push(EditorTab::new(id, title, path, text, crlf, settings));
         self.active = self.tabs.len() - 1;
         id
     }

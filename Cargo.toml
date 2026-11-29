@@ -45,6 +45,8 @@ base64 = "0.22"
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 # Editor find and replace (literal patterns are escaped into a regex).
 regex = "1"
+# `.editorconfig` lookup and parsing for the editor.
+ec4rs = "1.2"
 
 [dev-dependencies]
 insta = "1"
