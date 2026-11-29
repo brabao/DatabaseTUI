@@ -205,6 +205,12 @@ impl App {
         self.clipboard.take_terminal_output()
     }
 
+    /// Sets how copies reach the system clipboard (the internal clipboard's
+    /// text is kept).
+    pub fn set_clipboard_mode(&mut self, mode: ClipboardMode) {
+        self.clipboard.set_mode(mode);
+    }
+
     /// The open tabs.
     pub fn tabs(&self) -> &Tabs {
         &self.tabs

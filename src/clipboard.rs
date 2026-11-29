@@ -5,7 +5,9 @@
 //! channel to a thread named `clipboard`, created on first use, and answers
 //! come back as [`AppEvent::ClipboardText`].
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -66,6 +68,42 @@ enum ClipRequest {
     Get { tab_id: u64 },
 }
 
+/// What the clipboard thread needs from a system clipboard.
+trait Backend {
+    fn set(&mut self, text: &str) -> bool;
+    fn get(&mut self) -> Option<String>;
+}
+
+impl Backend for arboard::Clipboard {
+    fn set(&mut self, text: &str) -> bool {
+        self.set_text(text).is_ok()
+    }
+    fn get(&mut self) -> Option<String> {
+        self.get_text().ok()
+    }
+}
+
+/// Creates the backend on the clipboard thread; `None` when unavailable.
+type Factory = Arc<dyn Fn() -> Option<Box<dyn Backend>> + Send + Sync>;
+
+fn arboard_factory() -> Factory {
+    Arc::new(|| {
+        arboard::Clipboard::new()
+            .ok()
+            .map(|c| Box::new(c) as Box<dyn Backend>)
+    })
+}
+
+/// State the clipboard thread reports back to the UI side.
+#[derive(Default)]
+struct Shared {
+    /// The system clipboard failed (init or set): stop using it.
+    failed: AtomicBool,
+    /// OSC 52 sequences for copies the system clipboard could not take
+    /// (only filled in `System` mode, where OSC 52 was not queued up front).
+    fallback: Mutex<Vec<String>>,
+}
+
 /// The clipboard: an internal buffer, queued OSC 52 output and (lazily) a
 /// thread talking to the system clipboard.
 pub struct Clipboard {
@@ -75,6 +113,8 @@ pub struct Clipboard {
     internal: String,
     pending: Vec<String>,
     thread: Option<Sender<ClipRequest>>,
+    factory: Factory,
+    shared: Arc<Shared>,
 }
 
 impl Clipboard {
@@ -88,6 +128,15 @@ impl Clipboard {
         events: Sender<AppEvent>,
         available: bool,
     ) -> Clipboard {
+        Self::with_backend(mode, events, available, arboard_factory())
+    }
+
+    fn with_backend(
+        mode: ClipboardMode,
+        events: Sender<AppEvent>,
+        available: bool,
+        factory: Factory,
+    ) -> Clipboard {
         Clipboard {
             mode,
             events,
@@ -95,11 +144,20 @@ impl Clipboard {
             internal: String::new(),
             pending: Vec::new(),
             thread: None,
+            factory,
+            shared: Arc::new(Shared::default()),
         }
     }
 
+    /// Changes the mode; the internal clipboard is kept.
+    pub fn set_mode(&mut self, mode: ClipboardMode) {
+        self.mode = mode;
+    }
+
     fn use_system(&self) -> bool {
-        self.available && self.mode != ClipboardMode::Osc52
+        self.available
+            && self.mode != ClipboardMode::Osc52
+            && !self.shared.failed.load(Ordering::SeqCst)
     }
 
     /// Copies `text`: always into the internal clipboard, then through OSC 52
@@ -145,7 +203,11 @@ impl Clipboard {
     /// OSC 52 sequences queued since the last call; the caller writes them to
     /// the terminal.
     pub fn take_terminal_output(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.pending)
+        let mut out = std::mem::take(&mut self.pending);
+        if let Ok(mut f) = self.shared.fallback.lock() {
+            out.append(&mut f);
+        }
+        out
     }
 
     /// Sends to the thread, starting it first when needed. A failure turns
@@ -154,9 +216,12 @@ impl Clipboard {
         if self.thread.is_none() {
             let (tx, rx) = mpsc::channel();
             let events = self.events.clone();
+            let factory = self.factory.clone();
+            let shared = self.shared.clone();
+            let osc_fallback = self.mode == ClipboardMode::System;
             let spawned = std::thread::Builder::new()
                 .name("clipboard".into())
-                .spawn(move || clipboard_thread(rx, events));
+                .spawn(move || clipboard_thread(rx, events, factory, shared, osc_fallback));
             if spawned.is_err() {
                 self.available = false;
                 return false;
@@ -172,23 +237,36 @@ impl Clipboard {
     }
 }
 
-/// Body of the `clipboard` thread. Creates the `arboard` handle on the first
-/// request; when that fails the system clipboard stays off (sets are dropped,
-/// reads answer `None`).
-fn clipboard_thread(rx: mpsc::Receiver<ClipRequest>, events: Sender<AppEvent>) {
-    let mut handle: Option<Option<arboard::Clipboard>> = None;
+/// Body of the `clipboard` thread. Creates the backend on the first request;
+/// when that fails (or a set fails) it flags [`Shared::failed`], so the UI
+/// side stops using the system clipboard. Failed sets are re-queued as OSC 52
+/// when `osc_fallback` (the copy skipped OSC 52 up front); reads answer `None`.
+fn clipboard_thread(
+    rx: mpsc::Receiver<ClipRequest>,
+    events: Sender<AppEvent>,
+    factory: Factory,
+    shared: Arc<Shared>,
+    osc_fallback: bool,
+) {
+    let mut backend: Option<Option<Box<dyn Backend>>> = None;
     for req in rx {
-        let clip = handle
-            .get_or_insert_with(|| arboard::Clipboard::new().ok())
-            .as_mut();
+        let clip = backend.get_or_insert_with(|| factory()).as_mut();
         match req {
             ClipRequest::Set(text) => {
-                if let Some(c) = clip {
-                    let _ = c.set_text(text);
+                let ok = clip.is_some_and(|c| c.set(&text));
+                if !ok {
+                    shared.failed.store(true, Ordering::SeqCst);
+                    if osc_fallback {
+                        if let (Some(seq), Ok(mut f)) =
+                            (osc52_sequence(&text), shared.fallback.lock())
+                        {
+                            f.push(seq);
+                        }
+                    }
                 }
             }
             ClipRequest::Get { tab_id } => {
-                let text = clip.and_then(|c| c.get_text().ok());
+                let text = clip.and_then(|c| c.get());
                 if events
                     .send(AppEvent::ClipboardText { tab_id, text })
                     .is_err()
@@ -262,5 +340,40 @@ mod tests {
         let mut c = clip(ClipboardMode::System, false);
         assert_eq!(c.copy("x".into()), CopyResult::Copied);
         assert_eq!(c.take_terminal_output().len(), 1);
+    }
+
+    #[test]
+    fn system_mode_falls_back_to_osc52_when_backend_fails() {
+        let (tx, rx) = mpsc::channel();
+        let mut c = Clipboard::with_backend(ClipboardMode::System, tx, true, Arc::new(|| None));
+        assert_eq!(c.copy("x".into()), CopyResult::Copied);
+        // The thread reports the failure; the fallback sequence shows up.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut got = Vec::new();
+        while got.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "no fallback sequence");
+            got = c.take_terminal_output();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(got, vec![osc52_sequence("x").unwrap()]);
+        // Later copies and pastes no longer use the system clipboard.
+        assert_eq!(c.copy("y".into()), CopyResult::Copied);
+        assert_eq!(c.take_terminal_output(), vec![osc52_sequence("y").unwrap()]);
+        assert_eq!(c.request_paste(1), Some("y".to_string()));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn failed_backend_answers_paste_with_none() {
+        let (tx, rx) = mpsc::channel();
+        let mut c = Clipboard::with_backend(ClipboardMode::Auto, tx, true, Arc::new(|| None));
+        assert_eq!(c.request_paste(7), None);
+        match rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap() {
+            AppEvent::ClipboardText {
+                tab_id: 7,
+                text: None,
+            } => {}
+            other => panic!("{other:?}"),
+        }
     }
 }
