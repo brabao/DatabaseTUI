@@ -198,7 +198,7 @@ pub fn target(
             at(p, Exclusive)
         }
         Motion::WordEnd { big } => {
-            let mut p = end_word(buf, cur, big, count);
+            let mut p = end_word(buf, cur, big, count, false);
             // A failed `e` may rest on the end-of-line blank: step back.
             let len = buf.line_len(p.line);
             if p.col >= len && len > 0 {
@@ -274,7 +274,7 @@ pub fn target(
 
 /// The column of the first non-blank char of `line` (the last char when the
 /// line is all blanks, 0 when empty).
-fn first_non_blank(buf: &Buffer, line: usize) -> usize {
+pub(super) fn first_non_blank(buf: &Buffer, line: usize) -> usize {
     let len = buf.line_len(line);
     let start = buf.char_index(Pos { line, col: 0 });
     (0..len)
@@ -467,8 +467,9 @@ fn bck_word(buf: &Buffer, mut p: Pos, big: bool, count: usize) -> Pos {
     p
 }
 
-/// `e`.
-fn end_word(buf: &Buffer, mut p: Pos, big: bool, count: usize) -> Pos {
+/// `e`. With `stop`, a cursor already on the last char of a word stays
+/// there for the first count (what `cw` needs).
+fn end_word(buf: &Buffer, mut p: Pos, big: bool, count: usize, mut stop: bool) -> Pos {
     for _ in 0..count {
         let sclass = cls(buf, p, big);
         if inc(buf, &mut p) == -1 {
@@ -478,7 +479,7 @@ fn end_word(buf: &Buffer, mut p: Pos, big: bool, count: usize) -> Pos {
             if skip_chars(buf, &mut p, sclass, true, big) {
                 return p;
             }
-        } else {
+        } else if !stop || sclass == 0 {
             while cls(buf, p, big) == 0 {
                 if inc(buf, &mut p) == -1 {
                     return p;
@@ -490,8 +491,94 @@ fn end_word(buf: &Buffer, mut p: Pos, big: bool, count: usize) -> Pos {
             }
         }
         dec(buf, &mut p);
+        stop = false;
     }
     p
+}
+
+/// `w` under an operator (vim's `fwd_word` with `eol`): the last word moved
+/// over stops at the end of its line instead of going on to the next one.
+fn fwd_word_eol(buf: &Buffer, mut p: Pos, big: bool, count: usize) -> Pos {
+    let last = buf.line_count() - 1;
+    for left in (0..count).rev() {
+        let sclass = cls(buf, p, big);
+        let last_line = p.line == last;
+        let i = inc(buf, &mut p);
+        // At the end of the text, or started on the last char of a line.
+        if i == -1 || (i >= 1 && (last_line || left == 0)) {
+            return p;
+        }
+        if sclass != 0 {
+            while cls(buf, p, big) == sclass {
+                let i = inc(buf, &mut p);
+                if i == -1 || (i >= 1 && left == 0) {
+                    return p;
+                }
+            }
+        }
+        // Next non-blank; an empty line is a word of its own.
+        while cls(buf, p, big) == 0 {
+            if empty_line_start(buf, p) {
+                break;
+            }
+            let i = inc(buf, &mut p);
+            if i == -1 || (i >= 1 && left == 0) {
+                return p;
+            }
+        }
+    }
+    p
+}
+
+/// `w`/`W`/`e`/`E` under an operator (vim's `nv_wordcmd`); `None` for any
+/// other motion. `w` stops at the end of the line its last word is on;
+/// with `change`, `w` on a non-blank acts as `e` and keeps to a word's last
+/// char (`cw` = `ce`). A motion that runs out of text still covers what it
+/// passed, and a range ending past a line's last char takes that char
+/// inclusively.
+pub fn word_for_operator(
+    buf: &Buffer,
+    cur: Pos,
+    m: Motion,
+    count: usize,
+    change: bool,
+) -> Option<Target> {
+    let (big, mut word_end) = match m {
+        Motion::WordFwd { big } => (big, false),
+        Motion::WordEnd { big } => (big, true),
+        _ => return None,
+    };
+    let count = count.max(1);
+    let line = cur.line.min(buf.line_count() - 1);
+    let cur = Pos {
+        line,
+        col: cur.col.min(buf.line_len(line)),
+    };
+    let mut stop = false;
+    if !word_end && change && cur.col < buf.line_len(line) {
+        word_end = cls(buf, cur, big) != 0;
+        stop = true;
+    }
+    let mut pos = if word_end {
+        end_word(buf, cur, big, count, stop)
+    } else {
+        fwd_word_eol(buf, cur, big, count)
+    };
+    let mut kind = if word_end {
+        MotionKind::Inclusive
+    } else {
+        MotionKind::Exclusive
+    };
+    // vim's `adjust_cursor`: never rest on the end-of-line "NUL".
+    if pos > cur && pos.col > 0 && pos.col >= buf.line_len(pos.line) {
+        pos.col -= 1;
+        kind = MotionKind::Inclusive;
+    }
+    Some(Target {
+        pos,
+        kind,
+        curswant: None,
+    })
 }
 
 // --- pairs and paragraphs ---------------------------------------------------
@@ -543,7 +630,9 @@ fn match_pair(buf: &Buffer, cur: Pos) -> Option<Pos> {
 }
 
 /// `{` / `}`: the `count`-th empty line away from the cursor's line (a
-/// paragraph boundary), or the end of the text.
+/// paragraph boundary), or the start or end of the text. Like vim, the last
+/// count never fails, even without moving (so `d}` on the last char takes
+/// it).
 fn paragraph(buf: &Buffer, cur: Pos, count: usize, forward: bool) -> Option<Target> {
     let last = buf.line_count() - 1;
     let mut curr = cur.line;
@@ -577,7 +666,7 @@ fn paragraph(buf: &Buffer, cur: Pos, count: usize, forward: bool) -> Option<Targ
     } else {
         (0, MotionKind::Exclusive)
     };
-    (Pos { line: curr, col } != cur).then_some(Target {
+    Some(Target {
         pos: Pos { line: curr, col },
         kind,
         curswant: None,

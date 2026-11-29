@@ -410,6 +410,8 @@ pub enum Msg {
     VimVisualLine,
     /// Vim mode label: visual block.
     VimVisualBlock,
+    /// Error: a count times the text it repeats is too large.
+    VimCountTooLarge,
 }
 
 /// Returns the text for `msg` in the current locale.
@@ -824,6 +826,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::VimVisualLine) => "VISUAL DE LINHA",
         (Locale::En, Msg::VimVisualBlock) => "VISUAL BLOCK",
         (Locale::PtBr, Msg::VimVisualBlock) => "VISUAL DE BLOCO",
+        (Locale::En, Msg::VimCountTooLarge) => "Count too large",
+        (Locale::PtBr, Msg::VimCountTooLarge) => "Contador grande demais",
     }
 }
 
