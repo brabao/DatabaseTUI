@@ -53,7 +53,7 @@ fn clean(s: &str) -> String {
 
 /// When an entry ran, in `tz`: `HH:MM:SS` for today, `YYYY-MM-DD HH:MM`
 /// for older entries.
-fn time_label(at: Timestamp, now: Timestamp, tz: &TimeZone) -> String {
+pub(crate) fn time_label(at: Timestamp, now: Timestamp, tz: &TimeZone) -> String {
     let local = at.to_zoned_datetime(tz.clone());
     let today = now.to_zoned_datetime(tz.clone()).date();
     let fmt = if local.date() == today {

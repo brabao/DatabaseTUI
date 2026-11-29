@@ -61,6 +61,12 @@ pub enum Action {
     OutputFilter,
     /// Output: open the selected SQL in a new console.
     OutputReopen,
+    /// Output: view the whole SQL of the selected entry.
+    OutputViewSql,
+    /// Output: copy the SQL of the selected entry.
+    OutputCopySql,
+    /// Result: view the whole value of the selected cell.
+    ViewCell,
     /// Result: show the previous result tab.
     PrevResultTab,
     /// Result: show the next result tab.
@@ -102,6 +108,9 @@ impl Action {
         Action::BackToEditor,
         Action::OutputFilter,
         Action::OutputReopen,
+        Action::OutputViewSql,
+        Action::OutputCopySql,
+        Action::ViewCell,
         Action::PrevResultTab,
         Action::NextResultTab,
         Action::CopySelection,
@@ -135,6 +144,9 @@ impl Action {
             Action::BackToEditor => Msg::KeyBackToEditor,
             Action::OutputFilter => Msg::KeyOutputFilter,
             Action::OutputReopen => Msg::KeyReopenSql,
+            Action::OutputViewSql => Msg::KeyViewSql,
+            Action::OutputCopySql => Msg::KeyCopySql,
+            Action::ViewCell => Msg::KeyViewCell,
             Action::PrevResultTab => Msg::KeyPrevResult,
             Action::NextResultTab => Msg::KeyNextResult,
             Action::CopySelection => Msg::KeyCopy,
@@ -370,6 +382,21 @@ pub const BINDINGS: &[Binding] = &[
         &[key(KeyCode::Char('f'))],
         Scope::Panel(PanelScope::Output),
     ),
+    bind(
+        Action::OutputViewSql,
+        &[key(KeyCode::Char('v'))],
+        Scope::Panel(PanelScope::Output),
+    ),
+    bind(
+        Action::OutputCopySql,
+        &[key(KeyCode::Char('y'))],
+        Scope::Panel(PanelScope::Output),
+    ),
+    bind(
+        Action::ViewCell,
+        &[key(KeyCode::Enter)],
+        Scope::Panel(PanelScope::Result),
+    ),
 ];
 
 /// What decides which scopes are active for a key press.
@@ -505,6 +532,9 @@ mod tests {
             | Action::BackToEditor
             | Action::OutputFilter
             | Action::OutputReopen
+            | Action::OutputViewSql
+            | Action::OutputCopySql
+            | Action::ViewCell
             | Action::PrevResultTab
             | Action::NextResultTab
             | Action::CopySelection
@@ -577,7 +607,10 @@ mod tests {
             (KeyCode::Char('f'), n, files, None),
             (KeyCode::Char('f'), n, res, None),
             (KeyCode::Enter, n, out, Some(OutputReopen)),
-            (KeyCode::Enter, n, res, None),
+            (KeyCode::Enter, n, res, Some(ViewCell)),
+            (KeyCode::Char('v'), n, out, Some(OutputViewSql)),
+            (KeyCode::Char('y'), n, out, Some(OutputCopySql)),
+            (KeyCode::Char('v'), n, res, None),
             (KeyCode::Enter, n, ed, None),
             (KeyCode::Char('['), n, res, Some(PrevResultTab)),
             (KeyCode::Char(']'), n, res, Some(NextResultTab)),

@@ -1057,6 +1057,60 @@ fn copy_cell_and_range() {
 }
 
 #[test]
+fn cell_value_modal() {
+    use databasetui::clipboard::osc52_sequence;
+    let mut t = TestApp::new();
+    run_and_focus_grid(&mut t, r#"select '{"a":[1,2]}' as j;"#);
+    t.plain(KeyCode::Enter);
+    let Some(Modal::TextView(st)) = t.app.modal() else {
+        panic!("{:?}", t.app.modal());
+    };
+    assert!(st.text.contains("\"a\": ["), "{}", st.text);
+    let pretty = st.text.clone();
+    t.plain(KeyCode::Char('y'));
+    let out = t.app.take_terminal_output();
+    assert!(out.contains(&osc52_sequence(&pretty).unwrap()), "{out:?}");
+    let (msg, _) = t.app.status_message().unwrap();
+    assert_eq!(msg, tr(Msg::CopiedCell));
+    t.plain(KeyCode::Esc);
+    assert!(t.app.modal().is_none());
+}
+
+#[test]
+fn view_cell_without_result_warns() {
+    let mut t = TestApp::new();
+    t.key(KeyCode::Down, KeyModifiers::ALT);
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none());
+    let (msg, _) = t.app.status_message().unwrap();
+    assert_eq!(msg, tr(Msg::NoCell));
+}
+
+#[test]
+fn output_view_and_copy_sql() {
+    use databasetui::clipboard::osc52_sequence;
+    let mut t = TestApp::new();
+    t.pick_connection();
+    t.type_str("select 1;");
+    t.plain(KeyCode::F(5));
+    t.pump_until("entry recorded", TIMEOUT, |a| {
+        !a.output().entries.is_empty()
+    });
+    t.plain(KeyCode::F(4));
+    t.plain(KeyCode::Char('v'));
+    let Some(Modal::TextView(st)) = t.app.modal() else {
+        panic!("{:?}", t.app.modal());
+    };
+    assert!(st.text.starts_with("select 1"), "{}", st.text);
+    t.plain(KeyCode::Esc);
+    assert!(t.app.modal().is_none());
+    let sql = t.app.output().entries[0].sql.clone();
+    t.plain(KeyCode::Char('y'));
+    let out = t.app.take_terminal_output();
+    assert!(out.contains(&osc52_sequence(&sql).unwrap()), "{out:?}");
+}
+
+#[test]
 fn copy_without_result_warns() {
     let mut t = TestApp::new();
     t.key(KeyCode::Down, KeyModifiers::ALT);

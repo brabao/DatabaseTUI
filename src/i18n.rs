@@ -210,6 +210,16 @@ pub enum Msg {
     CopiedRows,
     /// There is no result data to copy.
     NothingToCopy,
+    /// No cell is selected (nothing to view).
+    NoCell,
+    /// Key help (Result): view the whole cell value.
+    KeyViewCell,
+    /// Key help (Output): view the whole SQL of the entry.
+    KeyViewSql,
+    /// Key help (Output): copy the SQL of the entry.
+    KeyCopySql,
+    /// Hint of the text viewer.
+    TextViewHint,
     /// Title of the "Copy as…" dialog.
     CopyAsTitle,
     /// Hint of the "Copy as…" dialog.
@@ -503,6 +513,16 @@ fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::CopiedCell) => "Valor copiado",
         (Locale::En, Msg::CopiedRows) => "{n} rows copied ({format})",
         (Locale::PtBr, Msg::CopiedRows) => "{n} linhas copiadas ({format})",
+        (Locale::En, Msg::NoCell) => "No cell selected",
+        (Locale::PtBr, Msg::NoCell) => "Nenhuma célula selecionada",
+        (Locale::En, Msg::KeyViewCell) => "View value",
+        (Locale::PtBr, Msg::KeyViewCell) => "Ver valor",
+        (Locale::En, Msg::KeyViewSql) => "View full SQL",
+        (Locale::PtBr, Msg::KeyViewSql) => "Ver SQL completo",
+        (Locale::En, Msg::KeyCopySql) => "Copy SQL",
+        (Locale::PtBr, Msg::KeyCopySql) => "Copiar SQL",
+        (Locale::En, Msg::TextViewHint) => "y copy · w wrap lines · Esc close",
+        (Locale::PtBr, Msg::TextViewHint) => "y copiar · w quebrar linhas · Esc fechar",
         (Locale::En, Msg::NothingToCopy) => "Nothing to copy",
         (Locale::PtBr, Msg::NothingToCopy) => "Nada para copiar",
         (Locale::En, Msg::CopyAsTitle) => "Copy as…",

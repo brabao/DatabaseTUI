@@ -3,6 +3,7 @@
 //! A modal only edits its own state and reports what the user decided through
 //! [`ModalOutcome`]; the app performs the action.
 
+use std::cell::Cell;
 use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -216,6 +217,118 @@ pub enum Modal {
     CopyAs(CopyAsState),
     /// Exports the result shown to a file.
     Export(ExportFormState),
+    /// Scrollable viewer of a long text (a cell value, an Output entry's SQL).
+    TextView(TextViewState),
+}
+
+/// State of the text viewer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextViewState {
+    /// Dialog title.
+    pub title: String,
+    /// The text shown (and copied) as is.
+    pub text: String,
+    /// First line shown (of the wrapped text when `wrap` is on).
+    pub scroll: usize,
+    /// First column shown (only without wrapping).
+    pub hscroll: usize,
+    /// Whether long lines wrap instead of scrolling sideways.
+    pub wrap: bool,
+    /// Inner size `(width, height)` of the last frame drawn, so keys clamp
+    /// the scroll to what the screen can show.
+    view: Cell<(usize, usize)>,
+}
+
+impl TextViewState {
+    /// A viewer at the top of `text`, wrapping long lines.
+    pub fn new(title: impl Into<String>, text: impl Into<String>) -> Self {
+        TextViewState {
+            title: title.into(),
+            text: text.into(),
+            scroll: 0,
+            hscroll: 0,
+            wrap: true,
+            view: Cell::new((0, 0)),
+        }
+    }
+
+    /// Lines as displayed in a viewport `width` columns wide.
+    fn lines(&self, width: usize) -> Vec<String> {
+        view_lines(&self.text, self.wrap.then_some(width.max(1)))
+    }
+
+    /// Clamps the scrolls to the content of the last frame drawn.
+    fn clamp(&mut self) {
+        let (w, h) = self.view.get();
+        let lines = self.lines(w);
+        let rows = if h == 0 { 1 } else { h };
+        self.scroll = self.scroll.min(lines.len().saturating_sub(rows));
+        let widest = lines.iter().map(|l| str_cols(l)).max().unwrap_or(0);
+        self.hscroll = if self.wrap {
+            0
+        } else {
+            self.hscroll.min(widest.saturating_sub(w))
+        };
+    }
+
+    fn key(&mut self, key: KeyEvent) -> ModalOutcome {
+        let page = self.view.get().1.max(2) - 1;
+        match key.code {
+            KeyCode::Enter | KeyCode::Char('q') => return ModalOutcome::Close,
+            KeyCode::Char('y') => return ModalOutcome::Copy(self.text.clone()),
+            KeyCode::Char('w') => {
+                self.wrap = !self.wrap;
+                self.scroll = 0;
+            }
+            KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
+            KeyCode::Down => self.scroll = self.scroll.saturating_add(1),
+            KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(page),
+            KeyCode::PageDown => self.scroll = self.scroll.saturating_add(page),
+            KeyCode::Home => self.scroll = 0,
+            KeyCode::End => self.scroll = usize::MAX,
+            KeyCode::Left if !self.wrap => self.hscroll = self.hscroll.saturating_sub(4),
+            KeyCode::Right if !self.wrap => self.hscroll = self.hscroll.saturating_add(4),
+            _ => {}
+        }
+        self.clamp();
+        ModalOutcome::Stay
+    }
+}
+
+fn str_cols(s: &str) -> usize {
+    unicode_width::UnicodeWidthStr::width(s)
+}
+
+/// Splits `text` into display lines: tabs become 4 spaces, other control
+/// characters spaces; with `wrap` set, lines are cut at that many columns.
+fn view_lines(text: &str, wrap: Option<usize>) -> Vec<String> {
+    use unicode_width::UnicodeWidthChar;
+    let mut out = Vec::new();
+    for raw in text.split('\n') {
+        let raw = raw.strip_suffix('\r').unwrap_or(raw);
+        let mut line = String::new();
+        let mut cols = 0;
+        for c in raw.chars() {
+            let piece = match c {
+                '\t' => "    ".to_string(),
+                c if c.is_control() => " ".to_string(),
+                c => c.to_string(),
+            };
+            for c in piece.chars() {
+                let w = c.width().unwrap_or(0);
+                if let Some(max) = wrap {
+                    if cols + w > max && cols > 0 {
+                        out.push(std::mem::take(&mut line));
+                        cols = 0;
+                    }
+                }
+                line.push(c);
+                cols += w;
+            }
+        }
+        out.push(line);
+    }
+    out
 }
 
 /// A field of the export dialog.
@@ -530,6 +643,8 @@ pub enum ModalOutcome {
     CopyAs(CopyAsState),
     /// Close the modal and run this export.
     Export(ExportRequest),
+    /// Copy this text (the modal stays open).
+    Copy(String),
 }
 
 fn edit_text(s: &mut String, key: &KeyEvent) -> bool {
@@ -607,6 +722,7 @@ impl Modal {
                 KeyCode::Enter => ModalOutcome::CopyAs(*st),
                 _ => ModalOutcome::Stay,
             },
+            Modal::TextView(st) => st.key(key),
             Modal::Help { scroll } => {
                 *scroll = match key.code {
                     KeyCode::Enter | KeyCode::F(12) | KeyCode::Char('?') => {
@@ -713,6 +829,13 @@ impl ModalView<'_> {
                 st.fields().len() as u16 + 2 + if st.error.is_some() { 2 } else { 0 },
             ),
             Modal::Help { .. } => (64, help_len().saturating_add(2)),
+            Modal::TextView(st) => {
+                let w = (u32::from(area.width) * 9 / 10) as u16;
+                let cap = (u32::from(area.height) * 9 / 10) as u16;
+                let inner = usize::from(w.saturating_sub(4));
+                let rows = u16::try_from(st.lines(inner).len()).unwrap_or(u16::MAX);
+                (w, rows.saturating_add(2).clamp(3, cap.max(3)))
+            }
             Modal::Palette(_) => (
                 area.width.saturating_sub(4).min(70),
                 PALETTE_ITEMS as u16 + 3,
@@ -803,6 +926,7 @@ impl Widget for ModalView<'_> {
             Modal::Palette(_) => tr(Msg::PaletteTitle).into(),
             Modal::CopyAs(_) => tr(Msg::CopyAsTitle).into(),
             Modal::Export(_) => tr(Msg::ExportTitle).into(),
+            Modal::TextView(st) => st.title.clone(),
         };
         let hint = match self.modal {
             Modal::Confirm { .. } => tr(Msg::ConfirmHint),
@@ -813,6 +937,7 @@ impl Widget for ModalView<'_> {
             Modal::Palette(_) => tr(Msg::PaletteHint),
             Modal::CopyAs(_) => tr(Msg::CopyAsHint),
             Modal::Export(_) => tr(Msg::ExportHint),
+            Modal::TextView(_) => tr(Msg::TextViewHint),
         };
         Clear.render(rect, buf);
         let block = Block::default()
@@ -860,6 +985,13 @@ impl Widget for ModalView<'_> {
                 }
             }
             Modal::Help { .. } => help_lines(t),
+            Modal::TextView(st) => {
+                st.view.set((inner.width as usize, inner.height as usize));
+                st.lines(inner.width as usize)
+                    .into_iter()
+                    .map(|l| Line::styled(l, text))
+                    .collect()
+            }
             Modal::Export(st) => export_lines(st, t),
             Modal::Palette(p) => palette_lines(p, t, inner.width as usize),
             Modal::CopyAs(st) => {
@@ -886,6 +1018,14 @@ impl Widget for ModalView<'_> {
             }
             _ => 0,
         };
+        if let Modal::TextView(st) = self.modal {
+            // Already split to the width: no further wrapping.
+            let rows = lines.len().saturating_sub(inner.height as usize);
+            let h = u16::try_from(st.hscroll).unwrap_or(u16::MAX);
+            let v = u16::try_from(st.scroll.min(rows)).unwrap_or(u16::MAX);
+            Paragraph::new(lines).scroll((v, h)).render(inner, buf);
+            return;
+        }
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
             .scroll((scroll, 0))
@@ -1618,5 +1758,66 @@ mod tests {
         assert_eq!(m.handle_key(key(KeyCode::Enter), 0), ModalOutcome::Close);
         // A tall frame shows everything: nothing to scroll.
         assert_eq!(help_max_scroll(Rect::new(0, 0, 100, 60)), 0);
+    }
+
+    #[test]
+    fn text_view_scroll_wrap_copy() {
+        init(Locale::PtBr);
+        let text = (0..100)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut m = Modal::TextView(TextViewState::new("T", text.clone()));
+        let drawn = render(&m, &[]);
+        assert!(drawn.contains("line 0") && !drawn.contains("line 99"));
+        assert!(drawn.contains(tr(Msg::TextViewHint)));
+        let Modal::TextView(st) = &m else { panic!() };
+        let h = st.view.get().1;
+        assert!(h > 0 && h < 100);
+        m.handle_key(key(KeyCode::End), 0);
+        let Modal::TextView(st) = &m else { panic!() };
+        assert_eq!(st.scroll, 100 - h);
+        assert!(render(&m, &[]).contains("line 99"));
+        // Up works from the real end, not from "infinity".
+        m.handle_key(key(KeyCode::Up), 0);
+        let Modal::TextView(st) = &m else { panic!() };
+        assert_eq!(st.scroll, 100 - h - 1);
+        m.handle_key(key(KeyCode::Home), 0);
+        m.handle_key(key(KeyCode::PageDown), 0);
+        let Modal::TextView(st) = &m else { panic!() };
+        assert_eq!(st.scroll, h - 1);
+        // Wrap toggles; sideways scrolling only without it.
+        m.handle_key(key(KeyCode::Right), 0);
+        let Modal::TextView(st) = &m else { panic!() };
+        assert!(st.wrap && st.hscroll == 0);
+        m.handle_key(key(KeyCode::Char('w')), 0);
+        let Modal::TextView(st) = &m else { panic!() };
+        assert!(!st.wrap);
+        assert_eq!(
+            m.handle_key(key(KeyCode::Char('y')), 0),
+            ModalOutcome::Copy(text)
+        );
+        assert_eq!(m.handle_key(key(KeyCode::Esc), 0), ModalOutcome::Close);
+        assert_eq!(
+            m.handle_key(key(KeyCode::Char('q')), 0),
+            ModalOutcome::Close
+        );
+    }
+
+    #[test]
+    fn text_view_sanitizes_and_scrolls_sideways() {
+        init(Locale::PtBr);
+        assert_eq!(view_lines("a\tb\r\nc\u{7}d", None), ["a    b", "c d"]);
+        assert_eq!(view_lines("abcdef", Some(4)), ["abcd", "ef"]);
+        let mut m = Modal::TextView(TextViewState::new("T", "x".repeat(300)));
+        m.handle_key(key(KeyCode::Char('w')), 0);
+        render(&m, &[]);
+        m.handle_key(key(KeyCode::Right), 0);
+        let Modal::TextView(st) = &m else { panic!() };
+        assert_eq!(st.hscroll, 4);
+        m.handle_key(key(KeyCode::Left), 0);
+        m.handle_key(key(KeyCode::Left), 0);
+        let Modal::TextView(st) = &m else { panic!() };
+        assert_eq!(st.hscroll, 0);
     }
 }

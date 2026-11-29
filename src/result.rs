@@ -521,9 +521,51 @@ pub fn fit(s: &str, width: u16) -> String {
     out
 }
 
+/// The full value of a cell laid out for reading: JSON (a `Json` value, or
+/// `Text` that looks like a JSON object or array) pretty-printed, bytes as
+/// hex in lines of 32 bytes, anything else as its full text.
+pub fn pretty_value(v: &Value) -> String {
+    match v {
+        Value::Json(s) => pretty_json(s).unwrap_or_else(|| s.clone()),
+        Value::Text(s) if s.trim_start().starts_with(['{', '[']) => {
+            pretty_json(s).unwrap_or_else(|| s.clone())
+        }
+        Value::Bytes(b) if !b.is_empty() => {
+            let lines: Vec<String> = b
+                .chunks(32)
+                .map(|c| c.iter().map(|x| format!("{x:02x}")).collect())
+                .collect();
+            format!("0x{}", lines.join("\n"))
+        }
+        other => other.full_text().into_owned(),
+    }
+}
+
+fn pretty_json(s: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(s).ok()?;
+    serde_json::to_string_pretty(&v).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pretty_value_json_and_bytes() {
+        let p = pretty_value(&Value::Json("{\"a\":[1,2]}".into()));
+        assert!(p.contains("\n  \"a\": [\n"), "{p}");
+        assert_eq!(
+            pretty_value(&Value::Text("{\"a\":1}".into())),
+            "{\n  \"a\": 1\n}"
+        );
+        assert_eq!(pretty_value(&Value::Text("not json".into())), "not json");
+        assert_eq!(pretty_value(&Value::Text("{broken".into())), "{broken");
+        assert_eq!(
+            pretty_value(&Value::Bytes(vec![0xab; 40])).lines().count(),
+            2
+        );
+        assert_eq!(pretty_value(&Value::Int(5)), "5");
+    }
 
     fn col(n: &str) -> Column {
         Column {

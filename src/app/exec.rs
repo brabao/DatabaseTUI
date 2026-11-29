@@ -241,6 +241,40 @@ impl App {
         self.focus = super::layout::Focus::Editor;
     }
 
+    /// Output: shows the whole SQL (and error) of the selected entry.
+    pub(super) fn output_view_sql(&mut self) {
+        let Some(e) = self.output.visible().get(self.output.selected).copied() else {
+            return;
+        };
+        let time = crate::ui::output_panel::time_label(
+            e.at,
+            jiff::Timestamp::now(),
+            &jiff::tz::TimeZone::system(),
+        );
+        let mut text = e.sql.clone();
+        if let Some(err) = &e.error {
+            text.push_str("\n\n");
+            text.push_str(err);
+        }
+        let title = format!("{} · {}", e.connection_name, time);
+        self.modal = Some(super::Modal::TextView(
+            crate::ui::modal::TextViewState::new(title, text),
+        ));
+    }
+
+    /// Output: copies the SQL of the selected entry.
+    pub(super) fn output_copy_sql(&mut self) {
+        let Some(sql) = self
+            .output
+            .visible()
+            .get(self.output.selected)
+            .map(|e| e.sql.clone())
+        else {
+            return;
+        };
+        self.copy_text(sql);
+    }
+
     /// Routes a worker event to the metadata worker or the tab that owns it.
     pub(super) fn on_session(&mut self, id: SessionId, ev: SessionEvent) {
         if let Some(conn) = self.meta_conn(id) {

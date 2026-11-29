@@ -12,9 +12,9 @@ use crate::export::job::{
 };
 use crate::export::{guess_table, CappedWriter, ExportOptions, Exporter, Format};
 use crate::i18n::{tr, trf, Msg};
-use crate::result::{clamp_range, ResultTab};
+use crate::result::{clamp_range, pretty_value, ResultTab};
 use crate::sql::Dialect;
-use crate::ui::modal::{CopyAsState, ExportFormState, Modal, ModalAction};
+use crate::ui::modal::{CopyAsState, ExportFormState, Modal, ModalAction, TextViewState};
 use crate::ui::statusbar::MessageLevel;
 
 /// Table name used in `INSERT` statements when the SQL gives none.
@@ -124,6 +124,36 @@ impl App {
                 }
             }
             None => self.set_status(tr(Msg::ClipboardTooLarge), MessageLevel::Warning),
+        }
+    }
+
+    /// Result: shows the whole value of the selected cell.
+    pub(super) fn view_cell(&mut self) {
+        let view = self.tabs.active().results.active().and_then(|tab| {
+            if tab.rs.error.is_some() {
+                return None;
+            }
+            let col = tab.rs.columns().get(tab.grid.col)?;
+            let value = tab.rs.rows().get(tab.grid.row)?.get(tab.grid.col)?;
+            let title = if col.type_name.is_empty() {
+                col.name.clone()
+            } else {
+                format!("{} ({})", col.name, col.type_name)
+            };
+            Some(TextViewState::new(title, pretty_value(value)))
+        });
+        match view {
+            Some(st) => self.modal = Some(Modal::TextView(st)),
+            None => self.set_status(tr(Msg::NoCell), MessageLevel::Warning),
+        }
+    }
+
+    /// Copies `text` and reports it as a copied value.
+    pub(super) fn copy_text(&mut self, text: String) {
+        if self.clipboard.copy(text) == CopyResult::TooLargeForTerminal {
+            self.set_status(tr(Msg::ClipboardTooLarge), MessageLevel::Warning);
+        } else {
+            self.set_status(tr(Msg::CopiedCell), MessageLevel::Info);
         }
     }
 
