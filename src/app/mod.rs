@@ -9,7 +9,8 @@
 //! events), `files` (workspace files and saving), `dbpanel` (connections,
 //! the Databases tree and its metadata workers), `history` (the history
 //! writer task), `persist` (restoring the session and the task that saves
-//! it), `results` (copying and exporting results) and `draw` (rendering).
+//! it), `results` (copying and exporting results), `vim` (the glue between
+//! the vim engine and the app) and `draw` (rendering).
 
 mod dbpanel;
 mod draw;
@@ -22,6 +23,7 @@ pub mod layout;
 mod persist;
 mod results;
 pub mod tabs;
+mod vim;
 
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Sender};
@@ -36,8 +38,9 @@ use tokio::task::JoinHandle;
 use crate::clipboard::{Clipboard, ClipboardMode, CopyResult, PasteTarget};
 use crate::config::connections::ConnectionStore;
 use crate::config::file_connections::FileConnections;
-use crate::config::settings::Settings;
+use crate::config::settings::{Keymap, Settings};
 use crate::db::worker::{SessionEvent, SessionHandle, SessionId};
+use crate::editor::vim::VimShared;
 use crate::editor::{self, FindOutcome, FindState, KeyOutcome};
 use crate::export::job::ExportHandle;
 use crate::export::Format;
@@ -139,6 +142,11 @@ pub struct App {
     run_after_pick: bool,
     /// Last known terminal area (for key handling that depends on sizes).
     area: Rect,
+    /// The editor's key scheme (from `config.toml`, switched from the
+    /// palette for this run only).
+    keymap: Keymap,
+    /// Vim state shared by every tab (the register, ...).
+    vim: VimShared,
 }
 
 impl App {
@@ -260,6 +268,8 @@ impl App {
             _instance_lock: instance_lock,
             run_after_pick: false,
             area: Rect::new(0, 0, layout::MIN_WIDTH, layout::MIN_HEIGHT),
+            keymap: settings.keymap,
+            vim: VimShared::default(),
         };
         for (msg, level) in startup {
             app.append_status(msg, level);
@@ -460,7 +470,9 @@ impl App {
             }
             return self.on_modal_outcome(outcome);
         }
-        // An Output search being edited takes its keys before the table.
+        // The input line of the focused panel takes its keys before the
+        // table while it is being edited (for now only the Output search;
+        // the tree filters and the grid search join it here).
         if self.focus == Focus::Bottom
             && self.vis.bottom == Some(BottomTab::Output)
             && self.output.search_key(k)
@@ -471,6 +483,9 @@ impl App {
         if self.focus == Focus::Editor && self.find_key(k) {
             return Control::Continue;
         }
+        // (The vim command line, `:` `/` `?`, takes its keys here.)
+        // Then the action table: every global shortcut works in any vim
+        // mode or pending state, insert included.
         let cx = keys::KeyContext {
             focus: self.focus,
             bottom: self.vis.bottom,
@@ -479,6 +494,7 @@ impl App {
             return self.dispatch(a);
         }
         match self.focus {
+            Focus::Editor if self.keymap == Keymap::Vim => self.vim_key(k),
             Focus::Editor => self.editor_key(k),
             Focus::Files => self.files_key(k),
             Focus::Databases => self.tree_key(k),
@@ -529,6 +545,7 @@ impl App {
             Action::CommandPalette => self.modal = Some(Modal::Palette(PaletteState::new())),
             Action::Find => self.open_find(false),
             Action::Replace => self.open_find(true),
+            Action::ToggleKeymap => self.toggle_keymap(),
         }
         Control::Continue
     }
@@ -613,19 +630,27 @@ impl App {
         true
     }
 
-    fn editor_key(&mut self, k: KeyEvent) {
-        let tab = self.tabs.active_mut();
-        let bar = tab
+    /// Text lines visible in the editor (at least one): its height without
+    /// the borders and the find bar.
+    fn editor_page(&self) -> usize {
+        let bar = self
+            .tabs
+            .active()
             .find
             .as_ref()
             .map_or(0, crate::ui::find_bar::FindBar::height);
-        let page = usize::from(
+        usize::from(
             compute(self.area, &self.vis)
                 .editor
                 .height
                 .saturating_sub(2 + bar),
         )
-        .max(1);
+        .max(1)
+    }
+
+    fn editor_key(&mut self, k: KeyEvent) {
+        let page = self.editor_page();
+        let tab = self.tabs.active_mut();
         let tab_id = tab.id;
         match editor::handle_key(&mut tab.buffer, k, page) {
             KeyOutcome::NotHandled if k.code == KeyCode::Esc => tab.buffer.clear_selection(),

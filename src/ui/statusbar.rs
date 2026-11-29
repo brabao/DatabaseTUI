@@ -1,8 +1,9 @@
-//! Bottom status line: key hint on the left, colored message on the right.
+//! Bottom status line: the vim mode (when active) and the key hint on the
+//! left, a colored message on the right.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::widgets::Widget;
 use unicode_width::UnicodeWidthStr;
 
@@ -24,6 +25,9 @@ pub enum MessageLevel {
 pub struct StatusBar<'a> {
     /// Left-hand hint text.
     pub hint: &'a str,
+    /// With the vim keymap: the translated mode label (drawn first, on the
+    /// accent color) and the pending keys in vim notation (`2d`, `g`).
+    pub mode: Option<(&'a str, &'a str)>,
     /// Right-aligned message with its level; takes priority over the hint.
     pub message: Option<(&'a str, MessageLevel)>,
     /// Colors.
@@ -36,31 +40,67 @@ impl Widget for StatusBar<'_> {
             return;
         }
         let w = area.width as usize;
+        let cols = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
         buf.set_string(
             area.x,
             area.y,
             " ".repeat(w),
             Style::default().fg(self.theme.dim),
         );
+        // Columns taken on the left by the mode label and pending keys.
+        let mut left = 0;
+        if let Some((label, keys)) = self.mode {
+            let raw = format!(" {label} ");
+            let block = if raw.width() <= w {
+                raw
+            } else {
+                fit(&raw, cols(w))
+            };
+            let block_w = block.width();
+            buf.set_stringn(
+                area.x,
+                area.y,
+                &block,
+                block_w,
+                Style::default()
+                    .fg(self.theme.on_accent)
+                    .bg(self.theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            );
+            left = block_w;
+            if !keys.is_empty() && left + 1 < w {
+                let k = fit(keys, cols(w - left - 1));
+                let k = k.trim_end();
+                buf.set_string(
+                    area.x + cols(left + 1),
+                    area.y,
+                    k,
+                    Style::default().fg(self.theme.text),
+                );
+                left += 1 + k.width();
+            }
+        }
         let msg_w = self
             .message
-            .map_or(0, |(m, _)| (m.width() + 1).min(w.saturating_sub(1)));
-        let hint_w = w.saturating_sub(msg_w + 1);
-        let hint = fit(self.hint, u16::try_from(hint_w).unwrap_or(u16::MAX));
-        buf.set_string(
-            area.x.saturating_add(1),
-            area.y,
-            hint.trim_end(),
-            Style::default().fg(self.theme.dim),
-        );
+            .map_or(0, |(m, _)| (m.width() + 1).min(w.saturating_sub(left + 1)));
+        let hint_w = w.saturating_sub(left + msg_w + 1);
+        if hint_w > 0 {
+            let hint = fit(self.hint, cols(hint_w));
+            buf.set_string(
+                area.x + cols(left + 1),
+                area.y,
+                hint.trim_end(),
+                Style::default().fg(self.theme.dim),
+            );
+        }
         if let Some((m, level)) = self.message {
             let color = match level {
                 MessageLevel::Info => self.theme.ok,
                 MessageLevel::Warning => self.theme.warning,
                 MessageLevel::Error => self.theme.error,
             };
-            let text = fit(m, u16::try_from(msg_w).unwrap_or(u16::MAX));
-            let x = area.x + area.width - msg_w as u16;
+            let text = fit(m, cols(msg_w));
+            let x = area.x + area.width - cols(msg_w);
             buf.set_string(x, area.y, text.trim_end(), Style::default().fg(color));
         }
     }
@@ -76,6 +116,7 @@ mod tests {
         let mut buf = Buffer::empty(area);
         StatusBar {
             hint,
+            mode: None,
             message: msg,
             theme: &theme,
         }
@@ -97,6 +138,47 @@ mod tests {
         assert_eq!(buf[(26, 0)].fg, theme.error);
         let buf = render("h", Some(("w", MessageLevel::Warning)), 10);
         assert_eq!(buf[(8, 0)].fg, theme.warning);
+    }
+
+    #[test]
+    fn mode_label_before_hint() {
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 60, 1);
+        let mut buf = Buffer::empty(area);
+        StatusBar {
+            hint: "hint",
+            mode: Some(("NORMAL", "2d")),
+            message: Some(("boom", MessageLevel::Error)),
+            theme: &theme,
+        }
+        .render(area, &mut buf);
+        let l = line(&buf);
+        assert!(l.starts_with(" NORMAL "), "{l}");
+        let (mode, keys, hint) = (l.find("NORMAL"), l.find("2d"), l.find("hint"));
+        assert!(mode < keys && keys < hint, "{l}");
+        assert!(l.trim_end().ends_with("boom"), "{l}");
+        assert_eq!(buf[(1, 0)].bg, theme.accent);
+        assert_ne!(buf[(10, 0)].bg, theme.accent);
+        // Without pending keys the hint follows the label.
+        let mut buf = Buffer::empty(area);
+        StatusBar {
+            hint: "hint",
+            mode: Some(("INSERT", "")),
+            message: None,
+            theme: &theme,
+        }
+        .render(area, &mut buf);
+        assert!(line(&buf).starts_with(" INSERT  hint"), "{}", line(&buf));
+        // A label wider than the bar is cut, never overflowing.
+        let area = Rect::new(0, 0, 4, 1);
+        let mut buf = Buffer::empty(area);
+        StatusBar {
+            hint: "hint",
+            mode: Some(("VISUAL BLOCK", "2d")),
+            message: None,
+            theme: &theme,
+        }
+        .render(area, &mut buf);
     }
 
     #[test]

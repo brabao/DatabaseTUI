@@ -10,6 +10,7 @@ use crate::config::settings::EditorDefaults;
 use crate::db::types::StatementKind;
 use crate::db::worker::{SessionCommand, SessionHandle, SessionId, PAGE_SIZE};
 use crate::editor::editorconfig::EditorSettings;
+use crate::editor::vim::Vim;
 use crate::editor::{Buffer, EditorViewState, FindState};
 use crate::output::{NewEntry, RunStatus};
 use crate::result::ResultTabs;
@@ -209,6 +210,8 @@ pub struct EditorTab {
     pub view: EditorViewState,
     /// The find/replace bar, while open.
     pub find: Option<FindState>,
+    /// The tab's vim state (its mode), used with the vim keymap.
+    pub vim: Vim,
     /// Indentation and save-time rules of the tab (from `.editorconfig`).
     pub settings: EditorSettings,
     /// Saved connection chosen for the tab.
@@ -265,6 +268,7 @@ impl EditorTab {
             draft_on_disk: false,
             view: EditorViewState::default(),
             find: None,
+            vim: Vim::default(),
             settings: EditorSettings::default(),
             connection_id: None,
             session: None,

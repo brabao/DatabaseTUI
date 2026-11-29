@@ -1,4 +1,8 @@
-//! Shared check of a README shortcut table against the binding table.
+//! Helpers shared by the integration tests: the README shortcut check and
+//! the headless [`app::TestApp`]. Each test crate uses only part of them.
+#![allow(dead_code)]
+
+pub mod app;
 
 use databasetui::app::keys::{Chord, BINDINGS, PANEL_KEYS};
 use databasetui::i18n::tr;

@@ -4,6 +4,8 @@
 //! the help modal and the status-bar hint. To add a shortcut: add an
 //! [`Action`] variant (and to [`Action::ALL`] and [`Action::title`]), add a
 //! [`Binding`] to [`BINDINGS`], and handle the action in `App::dispatch`.
+//! An action reached only from the command palette goes in
+//! [`Action::PALETTE_ONLY`] instead of the table.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -85,6 +87,9 @@ pub enum Action {
     Find,
     /// Open the editor's find and replace bar.
     Replace,
+    /// Switch the editor between the standard and the vim keymap (palette
+    /// only).
+    ToggleKeymap,
 }
 
 impl Action {
@@ -126,7 +131,11 @@ impl Action {
         Action::CommandPalette,
         Action::Find,
         Action::Replace,
+        Action::ToggleKeymap,
     ];
+
+    /// Actions with no shortcut, reached from the command palette only.
+    pub const PALETTE_ONLY: &'static [Action] = &[Action::ToggleKeymap];
 
     /// Description in the help and the README, where related actions share
     /// one row: the focus cycle (`Tab / Shift+Tab`) and the focus moves
@@ -181,6 +190,7 @@ impl Action {
             Action::CommandPalette => Msg::KeyCommandPalette,
             Action::Find => Msg::KeyFind,
             Action::Replace => Msg::KeyReplace,
+            Action::ToggleKeymap => Msg::KeyToggleKeymap,
         }
     }
 }
@@ -581,7 +591,8 @@ mod tests {
             | Action::ExportResult
             | Action::CommandPalette
             | Action::Find
-            | Action::Replace => assert!(Action::ALL.contains(&a), "{a:?}"),
+            | Action::Replace
+            | Action::ToggleKeymap => assert!(Action::ALL.contains(&a), "{a:?}"),
         }
     }
 
@@ -612,7 +623,11 @@ mod tests {
             check_listed(*a);
             assert!(!Action::ALL[i + 1..].contains(a), "{a:?} repeated");
             assert!(!tr(a.title()).is_empty());
-            assert!(keys_label(*a).is_some(), "{a:?} has no binding");
+            if Action::PALETTE_ONLY.contains(a) {
+                assert!(keys_label(*a).is_none(), "{a:?} is palette-only");
+            } else {
+                assert!(keys_label(*a).is_some(), "{a:?} has no binding");
+            }
         }
         for (i, x) in BINDINGS.iter().enumerate() {
             for y in &BINDINGS[i + 1..] {
@@ -624,6 +639,14 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn palette_only_actions_are_listed() {
+        for a in Action::PALETTE_ONLY {
+            assert!(Action::ALL.contains(a), "{a:?}");
+        }
+        assert!(Action::PALETTE_ONLY.contains(&Action::ToggleKeymap));
     }
 
     #[test]

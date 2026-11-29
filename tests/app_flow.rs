@@ -1,6 +1,8 @@
 //! End-to-end flows of the `App`, driven headlessly through `AppEvent`s and
 //! rendered on a `TestBackend`.
 
+mod common;
+
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -14,244 +16,18 @@ use databasetui::config::settings::Settings;
 use databasetui::db::types::Value;
 use databasetui::db::worker::SessionEvent;
 use databasetui::db::DbError;
-use databasetui::i18n::{self, tr, trf, Locale, Msg};
+use databasetui::i18n::{tr, trf, Msg};
 use databasetui::output::HistoryStore;
 use databasetui::output::{summary_text, RunStatus};
 use databasetui::paths::AppPaths;
-use databasetui::result::ResultSet;
 use databasetui::ui::modal::Modal;
-use ratatui::backend::TestBackend;
-use ratatui::Terminal;
-use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{ConnectOptions, Connection};
-use tempfile::TempDir;
-use tokio::runtime::Runtime;
 
-const TIMEOUT: Duration = Duration::from_secs(3);
-const CONN_NAME: &str = "fixture";
+use common::app::{wait_all, TestApp, CONN_NAME, TIMEOUT};
+
 /// Runs for minutes unless interrupted; bounded so a lost interrupt cannot
 /// hang the suite forever.
 const LONG_QUERY: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c \
      WHERE x < 1000000000) SELECT count(*) FROM c";
-
-/// A headless app over a temporary home with one saved SQLite connection.
-struct TestApp {
-    // Dropped first: the app must go before the runtime it spawned on.
-    app: App,
-    rx: Receiver<AppEvent>,
-    _rt: Runtime,
-    tmp: TempDir,
-}
-
-/// Creates the fixture database: `customers` (Ana, Bia), `n(x)` = 1..=1200
-/// and `five(x)` = 1..=500 (exactly one page).
-fn make_db(rt: &Runtime, path: &std::path::Path) {
-    rt.block_on(async {
-        let mut c = SqliteConnectOptions::new()
-            .filename(path)
-            .create_if_missing(true)
-            .connect()
-            .await
-            .unwrap();
-        for sql in [
-            "CREATE TABLE customers(id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
-            "INSERT INTO customers VALUES (1,'Ana'),(2,'Bia')",
-            "CREATE TABLE n(x INTEGER)",
-            "INSERT INTO n WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<1200) SELECT x FROM c",
-            "CREATE TABLE five(x INTEGER)",
-            "INSERT INTO five SELECT x FROM n WHERE x <= 500",
-        ] {
-            sqlx::query(sql).execute(&mut c).await.unwrap();
-        }
-        c.close().await.unwrap();
-    });
-}
-
-impl TestApp {
-    fn new() -> TestApp {
-        Self::build(None)
-    }
-
-    /// Like [`TestApp::new`], but `connections.toml` holds `toml` verbatim.
-    fn with_connections_toml(toml: &str) -> TestApp {
-        Self::build(Some(toml))
-    }
-
-    fn build(custom_toml: Option<&str>) -> TestApp {
-        i18n::init(Locale::PtBr);
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = AppPaths::under(tmp.path()).unwrap();
-        let rt = Runtime::new().unwrap();
-        let db = tmp.path().join("fixture.db");
-        make_db(&rt, &db);
-        let toml = custom_toml.map(str::to_string).unwrap_or_else(|| {
-            format!(
-                "[[connection]]\nid = \"c1\"\nname = \"{CONN_NAME}\"\nkind = \"sqlite\"\npath = {:?}\n",
-                db.to_str().unwrap()
-            )
-        });
-        std::fs::write(paths.config_dir.join("connections.toml"), toml).unwrap();
-        std::fs::write(paths.workspace_dir.join("a.sql"), "select 1;\n").unwrap();
-        let (tx, rx) = mpsc::channel();
-        // Hermetic: never touch the real system clipboard; paste is synchronous.
-        let settings = Settings {
-            clipboard: ClipboardMode::Osc52,
-            ..Settings::default()
-        };
-        let app = App::new(paths, settings, rt.handle().clone(), tx).unwrap();
-        TestApp {
-            app,
-            rx,
-            _rt: rt,
-            tmp,
-        }
-    }
-
-    /// Shuts the app down and starts a new one over the same directories;
-    /// `before` runs between the two (to prepare files).
-    fn restart(self, before: impl FnOnce(&AppPaths)) -> TestApp {
-        let TestApp { app, rx, _rt, tmp } = self;
-        wait_all(&_rt, app.shutdown());
-        let paths = AppPaths::under(tmp.path()).unwrap();
-        before(&paths);
-        let settings = Settings {
-            clipboard: ClipboardMode::Osc52,
-            ..Settings::default()
-        };
-        let (tx, new_rx) = mpsc::channel();
-        drop(rx);
-        let app = App::new(paths, settings, _rt.handle().clone(), tx).unwrap();
-        TestApp {
-            app,
-            rx: new_rx,
-            _rt,
-            tmp,
-        }
-    }
-
-    fn send(&mut self, ev: AppEvent) -> Control {
-        self.app.handle(ev)
-    }
-
-    fn key(&mut self, code: KeyCode, mods: KeyModifiers) -> Control {
-        self.send(AppEvent::Input(Event::Key(KeyEvent::new(code, mods))))
-    }
-
-    fn plain(&mut self, code: KeyCode) -> Control {
-        self.key(code, KeyModifiers::NONE)
-    }
-
-    fn type_str(&mut self, s: &str) {
-        for c in s.chars() {
-            self.plain(KeyCode::Char(c));
-        }
-    }
-
-    /// Feeds pending events to the app until `pred` holds; panics after `timeout`.
-    fn pump_until(&mut self, what: &str, timeout: Duration, pred: impl Fn(&App) -> bool) {
-        let deadline = Instant::now() + timeout;
-        while !pred(&self.app) {
-            let left = deadline.saturating_duration_since(Instant::now());
-            assert!(!left.is_zero(), "timed out waiting for {what}");
-            if let Ok(ev) = self.rx.recv_timeout(left.min(Duration::from_millis(20))) {
-                self.app.handle(ev);
-            }
-        }
-    }
-
-    /// Feeds whatever arrives within `wait`.
-    fn pump_for(&mut self, wait: Duration) {
-        let deadline = Instant::now() + wait;
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return;
-            }
-            if let Ok(ev) = self.rx.recv_timeout(left) {
-                self.app.handle(ev);
-            }
-        }
-    }
-
-    fn screen_sized(&mut self, w: u16, h: u16) -> String {
-        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-        term.draw(|f| self.app.draw(f)).unwrap();
-        let buf = term.backend().buffer();
-        (0..h)
-            .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    fn screen(&mut self) -> String {
-        self.screen_sized(120, 40)
-    }
-
-    /// Chooses the saved connection for the active tab (F6, Enter).
-    fn pick_connection(&mut self) {
-        self.plain(KeyCode::F(6));
-        assert!(matches!(
-            self.app.modal(),
-            Some(Modal::ConnectionPicker { .. })
-        ));
-        self.plain(KeyCode::Enter);
-        assert!(self.app.modal().is_none());
-        assert_eq!(
-            self.app.tabs().active().connection_id.as_deref(),
-            Some("c1")
-        );
-    }
-
-    /// Rows loaded in the active result tab.
-    fn result_rows(app: &App) -> usize {
-        app.tabs()
-            .active()
-            .results
-            .active()
-            .map_or(0, |r| r.rs.row_count())
-    }
-
-    /// The active result tab's result.
-    fn result(app: &App) -> Option<&ResultSet> {
-        app.tabs().active().results.active().map(|t| &t.rs)
-    }
-
-    fn index_path(&self) -> PathBuf {
-        AppPaths::under(self.tmp.path())
-            .unwrap()
-            .data_dir
-            .join("file-connections.toml")
-    }
-
-    fn index_text(&self) -> String {
-        std::fs::read_to_string(self.index_path()).unwrap_or_default()
-    }
-
-    /// Opens the first Files entry and binds it to `c1`.
-    fn open_first_and_pick(&mut self) {
-        self.key(KeyCode::Left, KeyModifiers::ALT);
-        self.plain(KeyCode::Enter);
-        self.pick_connection();
-        self.key(KeyCode::Left, KeyModifiers::ALT);
-    }
-
-    fn workspace(&self) -> PathBuf {
-        self.tmp.path().join("data").join("workspace")
-    }
-}
-
-/// Waits (bounded) for the tasks returned by `App::shutdown`, panicking if
-/// one does not finish in time.
-fn wait_all(rt: &Runtime, tasks: Vec<tokio::task::JoinHandle<()>>) {
-    rt.block_on(async {
-        for h in tasks {
-            tokio::time::timeout(TIMEOUT, h)
-                .await
-                .expect("shutdown task finished in time")
-                .unwrap();
-        }
-    });
-}
 
 /// Title of a bordered panel as drawn on its top border line.
 fn border_title(title: &str) -> String {

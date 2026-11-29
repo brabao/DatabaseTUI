@@ -2,6 +2,7 @@
 
 use ratatui::layout::Rect;
 use ratatui::style::Style;
+use ratatui::text::Line;
 use ratatui::widgets::{Block, BorderType, Borders};
 use ratatui::Frame;
 
@@ -78,7 +79,8 @@ impl App {
         );
 
         let editor_focused = focused(Focus::Editor);
-        let block = Block::default()
+        let vim = self.vim_status();
+        let mut block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(if editor_focused {
@@ -86,6 +88,12 @@ impl App {
             } else {
                 theme.border
             }));
+        if let Some((label, _)) = &vim {
+            block = block.title_top(
+                Line::styled(format!(" {label} "), Style::default().fg(theme.accent))
+                    .right_aligned(),
+            );
+        }
         let inner = block.inner(r.editor);
         f.render_widget(block, r.editor);
         let dialect = self
@@ -176,6 +184,7 @@ impl App {
         f.render_widget(
             StatusBar {
                 hint: &self.hint,
+                mode: vim.as_ref().map(|(l, k)| (*l, k.as_str())),
                 message: self.status.as_ref().map(|(m, l)| (m.as_str(), *l)),
                 theme,
             },

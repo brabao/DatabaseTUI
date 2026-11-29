@@ -7,6 +7,8 @@ use ratatui::style::Color;
 pub struct Theme {
     /// Accent color (titles, active items).
     pub accent: Color,
+    /// Text drawn on the accent color (the vim mode label).
+    pub on_accent: Color,
     /// Border of an unfocused panel.
     pub border: Color,
     /// Border of the focused panel.
@@ -49,6 +51,7 @@ impl Default for Theme {
     fn default() -> Self {
         Theme {
             accent: Color::Indexed(73),
+            on_accent: Color::Indexed(234),
             border: Color::Indexed(240),
             border_focused: Color::Indexed(73),
             text: Color::Indexed(252),
