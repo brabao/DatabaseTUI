@@ -3,7 +3,7 @@
 //! A modal only edits its own state and reports what the user decided through
 //! [`ModalOutcome`]; the app performs the action.
 
-use std::cell::Cell;
+use std::cell::{Cell, Ref, RefCell};
 use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -222,11 +222,12 @@ pub enum Modal {
 }
 
 /// State of the text viewer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct TextViewState {
     /// Dialog title.
     pub title: String,
-    /// The text shown (and copied) as is.
+    /// The text shown (and copied) as is. Set once: the display lines are
+    /// cached from it.
     pub text: String,
     /// First line shown (of the wrapped text when `wrap` is on).
     pub scroll: usize,
@@ -237,7 +238,26 @@ pub struct TextViewState {
     /// Inner size `(width, height)` of the last frame drawn, so keys clamp
     /// the scroll to what the screen can show.
     view: Cell<(usize, usize)>,
+    /// Display lines of the last layout asked for, so a frame (layout,
+    /// cursor, render) and a key never split a large text again.
+    cache: RefCell<ViewLines>,
+    /// How many times the text was split into display lines.
+    wraps: Cell<usize>,
 }
+
+impl PartialEq for TextViewState {
+    fn eq(&self, other: &Self) -> bool {
+        // The cache and its counter are derived data.
+        self.title == other.title
+            && self.text == other.text
+            && self.scroll == other.scroll
+            && self.hscroll == other.hscroll
+            && self.wrap == other.wrap
+            && self.view == other.view
+    }
+}
+
+impl Eq for TextViewState {}
 
 impl TextViewState {
     /// A viewer at the top of `text`, wrapping long lines.
@@ -249,21 +269,37 @@ impl TextViewState {
             hscroll: 0,
             wrap: true,
             view: Cell::new((0, 0)),
+            cache: RefCell::new(ViewLines::default()),
+            wraps: Cell::new(0),
         }
     }
 
-    /// Lines as displayed in a viewport `width` columns wide.
-    fn lines(&self, width: usize) -> Vec<String> {
-        view_lines(&self.text, self.wrap.then_some(width.max(1)))
+    /// Lines as displayed in a viewport `width` columns wide, split again
+    /// only when the width (with wrapping on) or the wrap mode changed.
+    fn lines(&self, width: usize) -> Ref<'_, ViewLines> {
+        let layout = Some(self.wrap.then_some(width.max(1)));
+        if self.cache.borrow().layout != layout {
+            self.wraps.set(self.wraps.get() + 1);
+            *self.cache.borrow_mut() =
+                ViewLines::build(&self.text, self.wrap.then_some(width.max(1)));
+        }
+        self.cache.borrow()
     }
 
     /// Clamps the scrolls to the content of the last frame drawn.
     fn clamp(&mut self) {
         let (w, h) = self.view.get();
-        let lines = self.lines(w);
+        if w == 0 {
+            // Not drawn yet: the render clamps instead of splitting the text
+            // for a zero-width viewport.
+            return;
+        }
+        let (len, widest) = {
+            let lines = self.lines(w);
+            (lines.len(), lines.widest)
+        };
         let rows = if h == 0 { 1 } else { h };
-        self.scroll = self.scroll.min(lines.len().saturating_sub(rows));
-        let widest = lines.iter().map(|l| str_cols(l)).max().unwrap_or(0);
+        self.scroll = self.scroll.min(len.saturating_sub(rows));
         self.hscroll = if self.wrap {
             0
         } else {
@@ -293,40 +329,109 @@ impl TextViewState {
         self.clamp();
         ModalOutcome::Stay
     }
+
+    /// The rows visible in a `width`×`height` viewport at the current
+    /// scroll: only that window is built, however long the text is.
+    fn window(&self, width: usize, height: usize) -> Vec<String> {
+        let lines = self.lines(width);
+        let first = self.scroll.min(lines.len().saturating_sub(height));
+        let hscroll = if self.wrap { 0 } else { self.hscroll };
+        (first..lines.len())
+            .take(height)
+            .map(|i| cols_window(lines.line(i), hscroll, width))
+            .collect()
+    }
 }
 
-fn str_cols(s: &str) -> usize {
-    unicode_width::UnicodeWidthStr::width(s)
+/// The text viewer's display lines for one layout: tabs become 4 spaces,
+/// other control characters spaces; with a wrap width, lines are cut at that
+/// many columns. Stored as one string plus line ends, so a text of millions
+/// of lines costs two allocations.
+#[derive(Debug, Clone, Default)]
+struct ViewLines {
+    /// The layout built: `Some(wrap width)` (`None` inside without
+    /// wrapping); `None` before the first build.
+    layout: Option<Option<usize>>,
+    /// Every display line, back to back.
+    text: String,
+    /// Byte offset in `text` where each line ends.
+    ends: Vec<usize>,
+    /// Width in columns of the widest line.
+    widest: usize,
 }
 
-/// Splits `text` into display lines: tabs become 4 spaces, other control
-/// characters spaces; with `wrap` set, lines are cut at that many columns.
-fn view_lines(text: &str, wrap: Option<usize>) -> Vec<String> {
-    use unicode_width::UnicodeWidthChar;
-    let mut out = Vec::new();
-    for raw in text.split('\n') {
-        let raw = raw.strip_suffix('\r').unwrap_or(raw);
-        let mut line = String::new();
-        let mut cols = 0;
-        for c in raw.chars() {
-            let piece = match c {
-                '\t' => "    ".to_string(),
-                c if c.is_control() => " ".to_string(),
-                c => c.to_string(),
-            };
-            for c in piece.chars() {
+impl ViewLines {
+    fn build(text: &str, wrap: Option<usize>) -> Self {
+        use unicode_width::UnicodeWidthChar;
+        let mut out = ViewLines {
+            layout: Some(wrap),
+            text: String::with_capacity(text.len()),
+            ends: Vec::new(),
+            widest: 0,
+        };
+        for raw in text.split('\n') {
+            let raw = raw.strip_suffix('\r').unwrap_or(raw);
+            let mut cols = 0;
+            for c in raw.chars() {
+                let (c, times) = match c {
+                    '\t' => (' ', 4),
+                    c if c.is_control() => (' ', 1),
+                    c => (c, 1),
+                };
                 let w = c.width().unwrap_or(0);
-                if let Some(max) = wrap {
-                    if cols + w > max && cols > 0 {
-                        out.push(std::mem::take(&mut line));
-                        cols = 0;
+                for _ in 0..times {
+                    if let Some(max) = wrap {
+                        if cols + w > max && cols > 0 {
+                            out.ends.push(out.text.len());
+                            out.widest = out.widest.max(cols);
+                            cols = 0;
+                        }
                     }
+                    out.text.push(c);
+                    cols += w;
                 }
-                line.push(c);
-                cols += w;
             }
+            out.ends.push(out.text.len());
+            out.widest = out.widest.max(cols);
         }
-        out.push(line);
+        out
+    }
+
+    fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// Line `i` (`i < len()`).
+    fn line(&self, i: usize) -> &str {
+        let start = if i == 0 { 0 } else { self.ends[i - 1] };
+        self.text.get(start..self.ends[i]).unwrap_or("")
+    }
+}
+
+/// The part of `line` from column `skip`, at most `width` columns wide. A
+/// wide character cut by either edge becomes a space.
+fn cols_window(line: &str, skip: usize, width: usize) -> String {
+    use unicode_width::UnicodeWidthChar;
+    let mut out = String::new();
+    let (mut col, mut used) = (0, 0);
+    for c in line.chars() {
+        let w = c.width().unwrap_or(0);
+        if col < skip {
+            col += w;
+            if col > skip && used < width {
+                out.push(' ');
+                used += 1;
+            }
+            continue;
+        }
+        if used + w > width {
+            if used < width {
+                out.push(' ');
+            }
+            break;
+        }
+        out.push(c);
+        used += w;
     }
     out
 }
@@ -987,7 +1092,7 @@ impl Widget for ModalView<'_> {
             Modal::Help { .. } => help_lines(t),
             Modal::TextView(st) => {
                 st.view.set((inner.width as usize, inner.height as usize));
-                st.lines(inner.width as usize)
+                st.window(inner.width as usize, inner.height as usize)
                     .into_iter()
                     .map(|l| Line::styled(l, text))
                     .collect()
@@ -1018,12 +1123,9 @@ impl Widget for ModalView<'_> {
             }
             _ => 0,
         };
-        if let Modal::TextView(st) = self.modal {
-            // Already split to the width: no further wrapping.
-            let rows = lines.len().saturating_sub(inner.height as usize);
-            let h = u16::try_from(st.hscroll).unwrap_or(u16::MAX);
-            let v = u16::try_from(st.scroll.min(rows)).unwrap_or(u16::MAX);
-            Paragraph::new(lines).scroll((v, h)).render(inner, buf);
+        if let Modal::TextView(_) = self.modal {
+            // Already the visible window, cut to the width.
+            Paragraph::new(lines).render(inner, buf);
             return;
         }
         Paragraph::new(lines)
@@ -1807,8 +1909,18 @@ mod tests {
     #[test]
     fn text_view_sanitizes_and_scrolls_sideways() {
         init(Locale::PtBr);
-        assert_eq!(view_lines("a\tb\r\nc\u{7}d", None), ["a    b", "c d"]);
-        assert_eq!(view_lines("abcdef", Some(4)), ["abcd", "ef"]);
+        let lines = |text: &str, wrap| {
+            let v = ViewLines::build(text, wrap);
+            (0..v.len())
+                .map(|i| v.line(i).to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(lines("a\tb\r\nc\u{7}d", None), ["a    b", "c d"]);
+        assert_eq!(lines("abcdef", Some(4)), ["abcd", "ef"]);
+        assert_eq!(lines("", Some(4)), [""]);
+        assert_eq!(cols_window("abcdef", 2, 3), "cde");
+        assert_eq!(cols_window("a界b", 2, 5), " b");
+        assert_eq!(cols_window("ab界", 0, 3), "ab ");
         let mut m = Modal::TextView(TextViewState::new("T", "x".repeat(300)));
         m.handle_key(key(KeyCode::Char('w')), 0);
         render(&m, &[]);
@@ -1819,5 +1931,50 @@ mod tests {
         m.handle_key(key(KeyCode::Left), 0);
         let Modal::TextView(st) = &m else { panic!() };
         assert_eq!(st.hscroll, 0);
+    }
+
+    #[test]
+    fn text_view_huge_value_wraps_once_and_scrolls_past_u16() {
+        init(Locale::PtBr);
+        let text = (0..200_000)
+            .map(|i| format!("row {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut m = Modal::TextView(TextViewState::new("T", text));
+        render(&m, &[]);
+        m.handle_key(key(KeyCode::End), 0);
+        let drawn = render(&m, &[]);
+        assert!(drawn.contains("row 199999"), "End shows the real last line");
+        let Modal::TextView(st) = &m else { panic!() };
+        assert!(st.scroll > usize::from(u16::MAX));
+        // Two draws, a key and the cursor query share one wrap pass.
+        assert_eq!(st.wraps.get(), 1);
+        m.handle_key(key(KeyCode::Up), 0);
+        render(&m, &[]);
+        let Modal::TextView(st) = &m else { panic!() };
+        assert_eq!(st.wraps.get(), 1);
+        // Toggling wrap is a new layout: one more pass, then cached again.
+        m.handle_key(key(KeyCode::Char('w')), 0);
+        render(&m, &[]);
+        render(&m, &[]);
+        let Modal::TextView(st) = &m else { panic!() };
+        assert_eq!(st.wraps.get(), 2);
+    }
+
+    #[test]
+    fn text_view_scrolls_sideways_past_u16_without_wrap() {
+        init(Locale::PtBr);
+        let text = format!("{}TAIL", "x".repeat(100_000));
+        let mut m = Modal::TextView(TextViewState::new("T", text));
+        m.handle_key(key(KeyCode::Char('w')), 0);
+        render(&m, &[]);
+        if let Modal::TextView(st) = &mut m {
+            st.hscroll = usize::MAX;
+        }
+        m.handle_key(key(KeyCode::Right), 0);
+        let drawn = render(&m, &[]);
+        assert!(drawn.contains("xTAIL"));
+        let Modal::TextView(st) = &m else { panic!() };
+        assert!(st.hscroll > usize::from(u16::MAX));
     }
 }
