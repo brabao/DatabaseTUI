@@ -128,6 +128,9 @@ pub struct App {
     /// Whether saving the session failed in this run (quitting then also
     /// asks about dirty consoles).
     persist_failed: bool,
+    /// Whether the user quit through the normal flow (drafts are then
+    /// cleared on shutdown; otherwise they are kept for recovery).
+    clean_quit: bool,
     /// Run the active tab once the connection picker closes with a choice.
     run_after_pick: bool,
     /// Last known terminal area (for key handling that depends on sizes).
@@ -228,6 +231,7 @@ impl App {
             next_autosave: Instant::now() + persist::AUTOSAVE_EVERY,
             session_writable: true,
             persist_failed: false,
+            clean_quit: false,
             run_after_pick: false,
             area: Rect::new(0, 0, layout::MIN_WIDTH, layout::MIN_HEIGHT),
         };
@@ -297,8 +301,11 @@ impl App {
         }
         self.history = None;
         if let Some(tx) = self.persist.take() {
-            // A clean quit leaves no drafts (after the final session).
-            let _ = tx.send(persist::PersistCommand::ClearDrafts);
+            // A quit the user went through leaves no drafts (after the final
+            // session); any other exit keeps them for recovery.
+            if self.clean_quit {
+                let _ = tx.send(persist::PersistCommand::ClearDrafts);
+            }
         }
         self.history_task
             .take()
@@ -311,6 +318,17 @@ impl App {
     /// writes them to the terminal after each draw.
     pub fn take_terminal_output(&mut self) -> Vec<String> {
         self.clipboard.take_terminal_output()
+    }
+
+    /// Shows `msg` as a warning, keeping a message already shown (joined
+    /// with ` · `) at the higher of the two severities.
+    fn warn_append(&mut self, msg: String) {
+        match self.status.take() {
+            Some((old, level)) => {
+                self.status = Some((format!("{old} · {msg}"), level.max(MessageLevel::Warning)));
+            }
+            None => self.warn(msg),
+        }
     }
 
     /// Shows a startup warning (such as an invalid `config.toml`) in the
@@ -587,7 +605,10 @@ impl App {
             ModalOutcome::Confirmed(action) => {
                 self.modal = None;
                 match action {
-                    ModalAction::Quit => return Control::Quit,
+                    ModalAction::Quit => {
+                        self.clean_quit = true;
+                        return Control::Quit;
+                    }
                     ModalAction::CloseTab(id) => self.close_tab(id),
                     ModalAction::DeleteFile(path) => self.delete_path(&path),
                     ModalAction::DeleteConnection(id) => self.delete_connection(&id),
@@ -690,6 +711,7 @@ impl App {
             .map(|t| t.title.as_str())
             .collect();
         if dirty.is_empty() {
+            self.clean_quit = true;
             return Control::Quit;
         }
         let list = dirty.join(", ");

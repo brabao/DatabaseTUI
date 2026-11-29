@@ -1891,11 +1891,12 @@ fn wait_until(what: &str, cond: impl Fn() -> bool) {
 impl TestApp {
     /// Simulates a crash: the app is dropped without `shutdown`, then a new
     /// one starts over the same directories.
-    fn crash(self) -> TestApp {
+    fn crash(self, before: impl FnOnce(&AppPaths)) -> TestApp {
         let TestApp { app, rx, _rt, tmp } = self;
         drop(app);
         drop(rx);
         let paths = AppPaths::under(tmp.path()).unwrap();
+        before(&paths);
         let settings = Settings {
             clipboard: ClipboardMode::Osc52,
             ..Settings::default()
@@ -1925,7 +1926,7 @@ fn draft_recovered_after_crash() {
         draft.exists() && session.exists()
     });
 
-    let mut t = t.crash();
+    let mut t = t.crash(|_| {});
     let tab = t.app.tabs().active();
     assert_eq!(tab.title, "a.sql");
     assert!(tab.buffer.text().contains("-- novo"));
@@ -1953,8 +1954,9 @@ fn orphan_draft_opens_as_console() {
     assert!(tab.path.is_none());
     assert!(tab.buffer.is_dirty());
     assert!(status_is(&t.app, &trf(Msg::DraftsRecovered, &[("n", &1)])));
-    // The old draft is gone; the tab is draft-tracked again from scratch.
-    assert!(!drafts_dir(&t).join("tx.sql").exists());
+    // The draft stays (a second crash loses nothing) under the same key.
+    assert_eq!(tab.key, "tx");
+    assert!(drafts_dir(&t).join("tx.sql").exists());
 }
 
 #[test]
@@ -1976,6 +1978,10 @@ fn clean_quit_and_save_remove_drafts() {
     t.app.autosave_now();
     wait_until("console draft", || !draft_files(&t).is_empty());
     let dir = drafts_dir(&t);
+    assert_eq!(
+        t.key(KeyCode::Char('q'), KeyModifiers::CONTROL),
+        Control::Quit
+    );
     let TestApp { app, _rt, .. } = t;
     wait_all(&_rt, app.shutdown());
     let left: Vec<_> = std::fs::read_dir(&dir)
@@ -1984,4 +1990,81 @@ fn clean_quit_and_save_remove_drafts() {
         .filter(|n| n.to_string_lossy().ends_with(".sql"))
         .collect();
     assert!(left.is_empty(), "{left:?}");
+}
+
+/// Opens `a.sql`, types `-- novo`, and waits for its draft and the session.
+fn dirty_a_with_draft(t: &mut TestApp) -> String {
+    t.key(KeyCode::Left, KeyModifiers::ALT);
+    t.plain(KeyCode::Enter);
+    t.type_str("-- novo");
+    t.app.autosave_now();
+    let draft = drafts_dir(t).join(format!("{}.sql", t.app.tabs().active().key));
+    let session = session_path(t);
+    wait_until("draft and session", || draft.exists() && session.exists());
+    t.app.tabs().active().buffer.text()
+}
+
+#[test]
+fn draft_beats_file_changed_on_disk() {
+    let mut t = TestApp::new();
+    let text = dirty_a_with_draft(&mut t);
+    let t = t.crash(|p| std::fs::write(p.workspace_dir.join("a.sql"), "select 2;\n").unwrap());
+    let tab = t.app.tabs().active();
+    assert_eq!(tab.title, "a.sql");
+    assert_eq!(tab.buffer.text(), text);
+    assert!(tab.buffer.is_dirty());
+}
+
+#[test]
+fn draft_of_deleted_file_opens_as_console() {
+    let mut t = TestApp::new();
+    let text = dirty_a_with_draft(&mut t);
+    let t = t.crash(|p| std::fs::remove_file(p.workspace_dir.join("a.sql")).unwrap());
+    let tab = t.app.tabs().active();
+    assert!(tab.path.is_none());
+    assert_eq!(tab.buffer.text(), text);
+    assert!(tab.buffer.is_dirty());
+}
+
+#[test]
+fn input_closed_keeps_drafts() {
+    let mut t = TestApp::new();
+    let text = dirty_a_with_draft(&mut t);
+    assert_eq!(t.send(AppEvent::InputClosed(None)), Control::Quit);
+    let TestApp { app, rx, _rt, tmp } = t;
+    wait_all(&_rt, app.shutdown());
+    let t = TestApp {
+        app: App::new(
+            AppPaths::under(tmp.path()).unwrap(),
+            Settings::default(),
+            _rt.handle().clone(),
+            mpsc::channel().0,
+        )
+        .unwrap(),
+        rx,
+        _rt,
+        tmp,
+    };
+    let tab = t.app.tabs().active();
+    assert_eq!(tab.buffer.text(), text);
+    assert!(tab.buffer.is_dirty());
+}
+
+#[test]
+fn recovery_message_keeps_session_warning() {
+    let t = TestApp::new();
+    let t = t.restart(|p| {
+        std::fs::write(p.data_dir.join("session.toml"), "garbage [[[").unwrap();
+        let d = p.data_dir.join("drafts");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("tx.sql"), "select 9").unwrap();
+    });
+    let (msg, level) = t.app.status_message().unwrap();
+    let prefix = tr(Msg::SessionInvalid).split("{msg}").next().unwrap();
+    assert!(msg.contains(prefix), "{msg}");
+    assert!(
+        msg.contains(&trf(Msg::DraftsRecovered, &[("n", &1)])),
+        "{msg}"
+    );
+    assert_ne!(level, databasetui::ui::statusbar::MessageLevel::Info);
 }
