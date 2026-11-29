@@ -5,6 +5,7 @@ pub mod app;
 pub mod config;
 pub mod db;
 pub mod editor;
+pub mod fuzzy;
 pub mod i18n;
 pub mod metadata;
 pub mod output;

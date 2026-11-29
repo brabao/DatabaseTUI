@@ -38,7 +38,7 @@ use crate::output::{NewEntry, OutputPanelState};
 use crate::paths::AppPaths;
 use crate::ui::db_tree::DbTree;
 use crate::ui::files_panel::FilesPanelState;
-use crate::ui::modal::{Modal, ModalAction, ModalOutcome};
+use crate::ui::modal::{Modal, ModalAction, ModalOutcome, PaletteState};
 use crate::ui::statusbar::MessageLevel;
 use crate::ui::Theme;
 use crate::workspace::{Workspace, WorkspaceError};
@@ -305,6 +305,7 @@ impl App {
             Action::BackToEditor => self.focus = Focus::Editor,
             Action::OutputFilter => self.output_filter(),
             Action::OutputReopen => self.output_reopen(),
+            Action::CommandPalette => self.modal = Some(Modal::Palette(PaletteState::new())),
         }
         Control::Continue
     }
@@ -388,6 +389,10 @@ impl App {
             ModalOutcome::Picked(i) => {
                 self.modal = None;
                 self.pick_connection(i);
+            }
+            ModalOutcome::RunAction(a) => {
+                self.modal = None;
+                return self.dispatch(a);
             }
             ModalOutcome::NewConnection => {
                 // `run_after_pick` survives: saving the form runs the query.

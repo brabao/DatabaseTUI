@@ -61,6 +61,8 @@ pub enum Action {
     OutputFilter,
     /// Output: open the selected SQL in a new console.
     OutputReopen,
+    /// Open the command palette.
+    CommandPalette,
 }
 
 impl Action {
@@ -90,6 +92,7 @@ impl Action {
         Action::BackToEditor,
         Action::OutputFilter,
         Action::OutputReopen,
+        Action::CommandPalette,
     ];
 
     /// The translated description of the action.
@@ -117,6 +120,7 @@ impl Action {
             Action::BackToEditor => Msg::KeyBackToEditor,
             Action::OutputFilter => Msg::KeyOutputFilter,
             Action::OutputReopen => Msg::KeyReopenSql,
+            Action::CommandPalette => Msg::KeyCommandPalette,
         }
     }
 }
@@ -256,6 +260,11 @@ pub const BINDINGS: &[Binding] = &[
     bind(Action::PrevTab, &[ctrl(KeyCode::PageUp)], Scope::Global),
     bind(Action::Save, &[ctrl(KeyCode::Char('S'))], Scope::Global),
     bind(Action::Quit, &[ctrl(KeyCode::Char('Q'))], Scope::Global),
+    bind(
+        Action::CommandPalette,
+        &[ctrl(KeyCode::Char('P'))],
+        Scope::Global,
+    ),
     bind(Action::Help, &[key(KeyCode::F(12))], Scope::Global),
     bind(
         Action::Help,
@@ -450,7 +459,8 @@ mod tests {
             | Action::FocusDown
             | Action::BackToEditor
             | Action::OutputFilter
-            | Action::OutputReopen => assert!(Action::ALL.contains(&a), "{a:?}"),
+            | Action::OutputReopen
+            | Action::CommandPalette => assert!(Action::ALL.contains(&a), "{a:?}"),
         }
     }
 
