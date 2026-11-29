@@ -36,6 +36,8 @@ pub enum AppEvent {
         /// Text read from the system clipboard.
         text: Option<String>,
     },
+    /// The session (or a draft) could not be written; carries the error.
+    PersistError(String),
     /// Progress or outcome of a file export.
     Export(ExportEvent),
     /// Periodic wake-up when nothing else happened.

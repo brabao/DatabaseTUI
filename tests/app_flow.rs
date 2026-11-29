@@ -111,11 +111,7 @@ impl TestApp {
     /// `before` runs between the two (to prepare files).
     fn restart(self, before: impl FnOnce(&AppPaths)) -> TestApp {
         let TestApp { app, rx, _rt, tmp } = self;
-        if let Some(h) = app.shutdown() {
-            _rt.block_on(async {
-                let _ = tokio::time::timeout(TIMEOUT, h).await;
-            });
-        }
+        wait_all(&_rt, app.shutdown());
         let paths = AppPaths::under(tmp.path()).unwrap();
         before(&paths);
         let settings = Settings {
@@ -242,6 +238,19 @@ impl TestApp {
     fn workspace(&self) -> PathBuf {
         self.tmp.path().join("data").join("workspace")
     }
+}
+
+/// Waits (bounded) for the tasks returned by `App::shutdown`, panicking if
+/// one does not finish in time.
+fn wait_all(rt: &Runtime, tasks: Vec<tokio::task::JoinHandle<()>>) {
+    rt.block_on(async {
+        for h in tasks {
+            tokio::time::timeout(TIMEOUT, h)
+                .await
+                .expect("shutdown task finished in time")
+                .unwrap();
+        }
+    });
 }
 
 /// Title of a bordered panel as drawn on its top border line.
@@ -375,18 +384,25 @@ fn connect_failure_goes_to_output_and_status() {
 #[test]
 fn quit_with_dirty_tab_asks() {
     let mut t = TestApp::new();
+    // A dirty console is kept by the session: only the file is listed.
+    t.plain(KeyCode::Char('x'));
+    t.key(KeyCode::Left, KeyModifiers::ALT);
+    t.plain(KeyCode::Enter);
     t.plain(KeyCode::Char('x'));
     assert_eq!(
         t.key(KeyCode::Char('q'), KeyModifiers::CONTROL),
         Control::Continue
     );
     match t.app.modal() {
-        Some(Modal::Confirm { message, .. }) => assert!(message.contains("console-1")),
+        Some(Modal::Confirm { message, .. }) => {
+            assert!(message.contains("a.sql"), "{message}");
+            assert!(!message.contains("console-1"), "{message}");
+        }
         other => panic!("expected a confirmation, got {other:?}"),
     }
     assert_eq!(t.plain(KeyCode::Esc), Control::Continue);
     assert!(t.app.modal().is_none());
-    assert_eq!(t.app.tabs().active().buffer.text(), "x");
+    assert_eq!(t.app.tabs().active().buffer.text(), "xselect 1;\n");
 
     assert_eq!(
         t.key(KeyCode::Char('q'), KeyModifiers::CONTROL),
@@ -803,12 +819,15 @@ fn quit_mid_run_writes_cancelled_to_history_file() {
         _rt: rt,
         tmp,
     } = t;
-    let task = app.shutdown().expect("history task");
+    let tasks = app.shutdown();
+    assert_eq!(tasks.len(), 2, "history and persistence tasks");
     rt.block_on(async {
-        tokio::time::timeout(Duration::from_secs(1), task)
-            .await
-            .expect("history flushed within 1 s")
-            .unwrap();
+        for task in tasks {
+            tokio::time::timeout(Duration::from_secs(1), task)
+                .await
+                .expect("history flushed within 1 s")
+                .unwrap();
+        }
     });
     drop(rx);
     let path = tmp.path().join("data").join("history.sqlite");
@@ -1615,4 +1634,183 @@ fn unknown_connection_binding_is_kept() {
     t.plain(KeyCode::Enter);
     let idx = t.index_text();
     assert!(idx.contains("\"zz\"") && idx.contains("\"b.sql\""), "{idx}");
+}
+
+fn session_path(t: &TestApp) -> PathBuf {
+    AppPaths::under(t.tmp.path())
+        .unwrap()
+        .data_dir
+        .join("session.toml")
+}
+
+#[test]
+fn quit_with_dirty_console_does_not_ask() {
+    let mut t = TestApp::new();
+    t.plain(KeyCode::Char('x'));
+    assert_eq!(
+        t.key(KeyCode::Char('q'), KeyModifiers::CONTROL),
+        Control::Quit
+    );
+}
+
+#[test]
+fn quit_with_dirty_console_asks_after_persist_error() {
+    let mut t = TestApp::new();
+    t.plain(KeyCode::Char('x'));
+    t.send(AppEvent::PersistError("disk full".into()));
+    assert_eq!(
+        t.app.status_message().map(|(_, l)| l),
+        Some(databasetui::ui::statusbar::MessageLevel::Error)
+    );
+    assert_eq!(
+        t.key(KeyCode::Char('q'), KeyModifiers::CONTROL),
+        Control::Continue
+    );
+    match t.app.modal() {
+        Some(Modal::Confirm { message, .. }) => assert!(message.contains("console-1")),
+        other => panic!("expected a confirmation, got {other:?}"),
+    }
+}
+
+#[test]
+fn session_restored_on_reopen() {
+    use databasetui::editor::Pos;
+    let mut t = TestApp::new();
+    let file = t.workspace().canonicalize().unwrap().join("a.sql");
+    t.key(KeyCode::Left, KeyModifiers::ALT);
+    t.plain(KeyCode::Enter);
+    t.pick_connection();
+    t.plain(KeyCode::End);
+    // Close the empty console-1 so only the two tabs of interest remain.
+    t.key(KeyCode::PageUp, KeyModifiers::CONTROL);
+    assert_eq!(t.app.tabs().active().title, "console-1");
+    t.key(KeyCode::Char('w'), KeyModifiers::CONTROL);
+    t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    t.type_str("select 2");
+    t.plain(KeyCode::F(1));
+    t.plain(KeyCode::F(1));
+    assert!(!t.app.visibility().files);
+    let keys: Vec<String> = t.app.tabs().iter().map(|t| t.key.clone()).collect();
+
+    let mut t = t.restart(|_| {});
+    let tabs: Vec<_> = t.app.tabs().iter().collect();
+    assert_eq!(tabs.len(), 2);
+    assert_eq!(tabs[0].path.as_deref(), Some(file.as_path()));
+    assert_eq!(tabs[0].title, "a.sql");
+    assert_eq!(tabs[0].connection_id.as_deref(), Some("c1"));
+    assert_eq!(tabs[0].buffer.text(), "select 1;\n");
+    assert!(!tabs[0].buffer.is_dirty());
+    assert_eq!(tabs[0].buffer.cursor(), Pos { line: 0, col: 9 });
+    assert_eq!(tabs[1].path, None);
+    assert_eq!(tabs[1].title, "console-2");
+    assert_eq!(tabs[1].buffer.text(), "select 2");
+    assert!(tabs[1].buffer.is_dirty());
+    assert_eq!(tabs[1].buffer.cursor(), Pos { line: 0, col: 8 });
+    assert!(tabs[1].connection_id.is_none());
+    let restored: Vec<String> = tabs.iter().map(|t| t.key.clone()).collect();
+    assert_eq!(restored, keys);
+    assert_eq!(t.app.tabs().active_index(), 1);
+    assert!(!t.app.visibility().files);
+    assert!(t.app.visibility().databases);
+    assert_eq!(t.app.focus(), Focus::Editor);
+    // Console numbering continues after the restored ones.
+    t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    assert_eq!(t.app.tabs().active().title, "console-3");
+}
+
+#[test]
+fn session_skips_missing_file_and_warns() {
+    let mut t = TestApp::new();
+    t.key(KeyCode::Left, KeyModifiers::ALT);
+    t.plain(KeyCode::Enter);
+    assert_eq!(t.app.tabs().len(), 2);
+    let t = t.restart(|p| std::fs::remove_file(p.workspace_dir.join("a.sql")).unwrap());
+    assert_eq!(t.app.tabs().len(), 1);
+    assert_eq!(t.app.tabs().active().title, "console-1");
+    assert!(status_is(
+        &t.app,
+        &trf(Msg::SessionMissingFiles, &[("n", &1)])
+    ));
+}
+
+#[test]
+fn invalid_session_is_backed_up() {
+    let t = TestApp::new();
+    let t = t.restart(|p| std::fs::write(p.data_dir.join("session.toml"), "garbage [[[").unwrap());
+    assert_eq!(t.app.tabs().len(), 1);
+    assert_eq!(t.app.tabs().active().title, "console-1");
+    assert_eq!(t.app.tabs().active().buffer.text(), "");
+    let bak = session_path(&t).with_extension("toml.bak");
+    assert_eq!(std::fs::read_to_string(&bak).unwrap(), "garbage [[[");
+    let prefix = tr(Msg::SessionInvalid).split("{msg}").next().unwrap();
+    let (msg, level) = t.app.status_message().expect("a warning");
+    assert!(msg.starts_with(prefix), "{msg}");
+    assert_eq!(level, databasetui::ui::statusbar::MessageLevel::Warning);
+    // The next save writes a valid session; the copy stays.
+    let t = t.restart(|_| {});
+    assert!(t.app.status_message().is_none());
+    assert!(databasetui::session::load(&session_path(&t))
+        .unwrap()
+        .is_some());
+    assert_eq!(std::fs::read_to_string(&bak).unwrap(), "garbage [[[");
+}
+
+#[test]
+fn session_restores_hand_written_file() {
+    use databasetui::editor::Pos;
+    let t = TestApp::new();
+    let mut t = t.restart(|p| {
+        std::fs::write(
+            p.data_dir.join("file-connections.toml"),
+            "[files.\"a.sql\"]\nconnection = \"c1\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.data_dir.join("session.toml"),
+            "version = 1\nactive = 7\n\
+             [panels]\nfiles = true\ndatabases = false\nbottom = \"output\"\nfullscreen = false\n\
+             [[tabs]]\nkey = \"tk1\"\nfile = \"a.sql\"\ntitle = \"a.sql\"\nconnection = \"zz\"\ncursor = [5, 50]\n\
+             [[tabs]]\nkey = \"tk2\"\ntitle = \"console-7\"\nconnection = \"zz\"\ntext = \"x\"\n\
+             [[tabs]]\nkey = \"tk3\"\nfile = \"../escape.sql\"\ntitle = \"escape.sql\"\n",
+        )
+        .unwrap();
+    });
+    let tabs: Vec<_> = t.app.tabs().iter().collect();
+    assert_eq!(tabs.len(), 2);
+    // Unknown session connection: the file's own binding applies.
+    assert_eq!(tabs[0].key, "tk1");
+    assert_eq!(tabs[0].connection_id.as_deref(), Some("c1"));
+    assert_eq!(tabs[0].buffer.cursor(), Pos { line: 1, col: 0 });
+    assert_eq!(tabs[1].key, "tk2");
+    assert_eq!(tabs[1].title, "console-7");
+    assert!(tabs[1].connection_id.is_none());
+    assert_eq!(tabs[1].buffer.text(), "x");
+    assert_eq!(t.app.tabs().active_index(), 1);
+    assert!(!t.app.visibility().databases);
+    assert_eq!(
+        t.app.visibility().bottom,
+        Some(databasetui::app::layout::BottomTab::Output)
+    );
+    assert!(status_is(
+        &t.app,
+        &trf(Msg::SessionMissingFiles, &[("n", &1)])
+    ));
+    t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    assert_eq!(t.app.tabs().active().title, "console-8");
+}
+
+#[test]
+fn autosave_writes_session_file() {
+    let mut t = TestApp::new();
+    t.type_str("select 9");
+    t.app.autosave_now();
+    let path = session_path(&t);
+    t.pump_until("session written", TIMEOUT, |_| {
+        std::fs::read_to_string(&path).is_ok_and(|s| s.contains("select 9"))
+    });
+    let s = databasetui::session::load(&path).unwrap().unwrap();
+    assert_eq!(s.tabs.len(), 1);
+    assert_eq!(s.tabs[0].text.as_deref(), Some("select 9"));
+    assert_eq!(s.tabs[0].key, t.app.tabs().active().key);
+    assert_eq!(t.app.session_state(), s);
 }

@@ -25,7 +25,7 @@ use ratatui::Terminal;
 
 /// How long the loop waits for an event before redrawing anyway.
 const POLL: Duration = Duration::from_millis(250);
-/// How long to wait for pending history writes on exit.
+/// How long to wait for pending history and session writes on exit.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 
 /// Whether keyboard enhancement flags were pushed (and must be popped).
@@ -57,12 +57,17 @@ fn main() -> anyhow::Result<()> {
         run(&mut terminal, &mut app, &rx)
     });
     restore_terminal();
-    // Stop the workers and give pending history writes a moment to land.
-    if let Some(task) = app.shutdown() {
-        rt.block_on(async {
-            let _ = tokio::time::timeout(SHUTDOWN_GRACE, task).await;
-        });
-    }
+    // Stop the workers and give pending history and session writes a
+    // moment to land.
+    let tasks = app.shutdown();
+    rt.block_on(async {
+        let _ = tokio::time::timeout(SHUTDOWN_GRACE, async {
+            for task in tasks {
+                let _ = task.await;
+            }
+        })
+        .await;
+    });
     rt.shutdown_timeout(Duration::from_millis(500));
     result
 }

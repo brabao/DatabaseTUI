@@ -291,6 +291,15 @@ pub enum Msg {
     FileConnectionsInvalid,
     /// file-connections.toml could not be written; arg `msg`.
     FileConnectionsSaveFailed,
+    /// Files of the restored session that no longer exist; arg `n`.
+    SessionMissingFiles,
+    /// session.toml was invalid and was renamed to session.toml.bak; arg `msg`.
+    SessionInvalid,
+    /// session.toml was invalid and could not be backed up (the session will
+    /// not be saved); arg `msg`.
+    SessionBackupFailed,
+    /// The session could not be written; arg `msg`.
+    SessionSaveFailed,
     /// A connection was saved; arg `name`.
     ConnectionSaved,
     /// A file was saved; arg `name`.
@@ -641,6 +650,26 @@ fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::FileConnectionsSaveFailed) => {
             "Erro ao salvar file-connections.toml: {msg}"
         }
+        (Locale::En, Msg::SessionMissingFiles) => {
+            "{n} file(s) from the last session no longer exist"
+        }
+        (Locale::PtBr, Msg::SessionMissingFiles) => {
+            "{n} arquivo(s) da última sessão não existem mais"
+        }
+        (Locale::En, Msg::SessionInvalid) => {
+            "Could not restore the last session ({msg}); kept a copy as session.toml.bak"
+        }
+        (Locale::PtBr, Msg::SessionInvalid) => {
+            "Erro ao restaurar a última sessão ({msg}); cópia guardada em session.toml.bak"
+        }
+        (Locale::En, Msg::SessionBackupFailed) => {
+            "Could not restore the last session ({msg}) nor back it up; the session will not be saved"
+        }
+        (Locale::PtBr, Msg::SessionBackupFailed) => {
+            "Erro ao restaurar a última sessão ({msg}) e ao guardar uma cópia; a sessão não será salva"
+        }
+        (Locale::En, Msg::SessionSaveFailed) => "Could not save the session: {msg}",
+        (Locale::PtBr, Msg::SessionSaveFailed) => "Erro ao salvar a sessão: {msg}",
         (Locale::En, Msg::ConnectionSaved) => "Connection saved: {name}",
         (Locale::PtBr, Msg::ConnectionSaved) => "Conexão salva: {name}",
         (Locale::En, Msg::Saved) => "Saved {name}",
