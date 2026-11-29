@@ -52,6 +52,39 @@ pub enum PersistCommand {
 /// Name of the drafts folder inside the data directory.
 pub(super) const DRAFTS_DIR: &str = "drafts";
 
+/// File the running instance locks inside the data directory.
+pub(super) const LOCK_FILE: &str = "instance.lock";
+
+/// Outcome of taking the single-instance lock.
+pub(super) enum InstanceLock {
+    /// This instance owns the data directory while the file stays open.
+    Held(std::fs::File),
+    /// Another instance holds the lock: session and drafts are its own.
+    Busy,
+    /// No lock could be taken (the file cannot be opened, or locks are not
+    /// supported there): run as usual, unprotected.
+    Unavailable,
+}
+
+/// Takes the advisory lock on `<data_dir>/instance.lock` without waiting.
+pub(super) fn lock_instance(data_dir: &Path) -> InstanceLock {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let Ok(file) = opts.open(data_dir.join(LOCK_FILE)) else {
+        return InstanceLock::Unavailable;
+    };
+    match file.try_lock() {
+        Ok(()) => InstanceLock::Held(file),
+        Err(std::fs::TryLockError::WouldBlock) => InstanceLock::Busy,
+        Err(std::fs::TryLockError::Error(_)) => InstanceLock::Unavailable,
+    }
+}
+
 /// Whether `key` is safe as a draft file name (it never leaves the folder).
 pub(super) fn valid_key(key: &str) -> bool {
     !key.is_empty()

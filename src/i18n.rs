@@ -300,6 +300,8 @@ pub enum Msg {
     /// session.toml was invalid and could not be backed up (the session will
     /// not be saved); arg `msg`.
     SessionBackupFailed,
+    /// Another instance holds the data folder: nothing is persisted here.
+    InstanceLocked,
     /// The session could not be written; arg `msg`.
     SessionSaveFailed,
     /// Printed on exit when a background write did not finish in time.
@@ -673,6 +675,12 @@ fn text(l: Locale, msg: Msg) -> &'static str {
         }
         (Locale::PtBr, Msg::SessionBackupFailed) => {
             "Erro ao restaurar a última sessão ({msg}) e ao guardar uma cópia; a sessão não será salva"
+        }
+        (Locale::En, Msg::InstanceLocked) => {
+            "Another dbtui instance is using this data folder; this window's session and drafts will not be saved"
+        }
+        (Locale::PtBr, Msg::InstanceLocked) => {
+            "Outra instância do dbtui está usando esta pasta de dados; a sessão e os rascunhos desta janela não serão salvos"
         }
         (Locale::En, Msg::SessionSaveFailed) => "Could not save the session: {msg}",
         (Locale::PtBr, Msg::SessionSaveFailed) => "Erro ao salvar a sessão: {msg}",

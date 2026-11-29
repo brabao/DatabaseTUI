@@ -2119,3 +2119,74 @@ fn recovery_message_keeps_session_warning() {
     );
     assert_ne!(level, databasetui::ui::statusbar::MessageLevel::Info);
 }
+
+impl TestApp {
+    /// A second app over the same directories while this one keeps running.
+    fn second_instance(&self) -> (App, Receiver<AppEvent>) {
+        let paths = AppPaths::under(self.tmp.path()).unwrap();
+        let settings = Settings {
+            clipboard: ClipboardMode::Osc52,
+            ..Settings::default()
+        };
+        let (tx, rx) = mpsc::channel();
+        let app = App::new(paths, settings, self._rt.handle().clone(), tx).unwrap();
+        (app, rx)
+    }
+}
+
+#[test]
+fn second_instance_never_touches_session_or_drafts() {
+    let mut t = TestApp::new();
+    t.type_str("select 'first'");
+    t.app.autosave_now();
+    let draft = drafts_dir(&t).join(format!("{}.sql", t.app.tabs().active().key));
+    let session = session_path(&t);
+    wait_until("first draft and session", || {
+        draft.exists() && session.exists()
+    });
+    let session_text = std::fs::read_to_string(&session).unwrap();
+
+    let (mut second, _rx) = t.second_instance();
+    let (msg, _) = second.status_message().expect("a warning");
+    assert!(msg.contains(tr(Msg::InstanceLocked)), "{msg}");
+    // The first one's session and draft are not adopted.
+    let texts: Vec<String> = second.tabs().iter().map(|t| t.buffer.text()).collect();
+    assert_eq!(texts, [""]);
+    for c in "select 'second'".chars() {
+        second.handle(AppEvent::Input(Event::Key(KeyEvent::new(
+            KeyCode::Char(c),
+            KeyModifiers::NONE,
+        ))));
+    }
+    second.autosave_now();
+    // Quitting lists the dirty console: nothing will keep its text.
+    let quit = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL);
+    assert_eq!(
+        second.handle(AppEvent::Input(Event::Key(quit))),
+        Control::Continue
+    );
+    match second.modal() {
+        Some(Modal::Confirm { message, .. }) => {
+            assert!(message.contains("console-1"), "{message}")
+        }
+        other => panic!("expected a confirmation, got {other:?}"),
+    }
+    let yes = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(
+        second.handle(AppEvent::Input(Event::Key(yes))),
+        Control::Quit
+    );
+    wait_all(&t._rt, second.shutdown());
+
+    assert_eq!(std::fs::read_to_string(&session).unwrap(), session_text);
+    assert_eq!(std::fs::read_to_string(&draft).unwrap(), "select 'first'");
+    assert_eq!(draft_files(&t).len(), 1, "{:?}", draft_files(&t));
+
+    // Once the first one is gone, a new instance owns the folder again.
+    let t = t.restart(|_| {});
+    assert!(t
+        .app
+        .status_message()
+        .is_none_or(|(m, _)| !m.contains(tr(Msg::InstanceLocked))));
+    assert_eq!(t.app.tabs().active().buffer.text(), "select 'first'");
+}
