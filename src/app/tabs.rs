@@ -280,6 +280,16 @@ impl EditorTab {
         }
     }
 
+    /// The text F5 runs (before it is split into statements): the visual
+    /// selection while vim is in a visual mode (in a block, the text `y`
+    /// would copy), else the editor's selection. `None` runs the statement
+    /// under the cursor.
+    pub fn run_text(&self) -> Option<String> {
+        self.vim
+            .selected_text(&self.buffer)
+            .or_else(|| self.buffer.selected_text())
+    }
+
     /// Whether the current statement's result has a full page loaded and the
     /// worker is waiting for a `FetchMore` (no statement is executing).
     /// Only the last statement of a run ever waits (R16): a statement
