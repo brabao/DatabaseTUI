@@ -196,6 +196,81 @@ impl App {
         self.set_status(trf(Msg::Saved, &[("name", &name)]), MessageLevel::Info);
     }
 
+    /// Saves tab `id` as the new file `name` in `dir` (the "Save as"
+    /// prompt, `:w {file}`): never over an existing file, never outside
+    /// the workspace.
+    fn save_as(&mut self, id: u64, dir: &Path, name: &str) -> Result<(), WorkspaceError> {
+        let Some(tab) = self.tabs.get(id) else {
+            return Ok(()); // the tab was closed meanwhile
+        };
+        let crlf = tab.crlf;
+        let path = self.workspace.create_file(dir, name)?;
+        // The new name decides which `.editorconfig` rules apply.
+        self.apply_editorconfig(id, &path);
+        let body = self.clean_for_save(id);
+        if let Err(e) = self.workspace.write(&path, &body, crlf) {
+            // Do not leave an empty file behind.
+            let _ = self.workspace.delete(&path);
+            return Err(e);
+        }
+        let conn = self.tabs.get(id).and_then(|t| t.connection_id.clone());
+        if let Some(conn) = conn {
+            self.remember_file_connection(&path, &conn);
+        }
+        self.saved(id, path);
+        Ok(())
+    }
+
+    /// `:w {file}`: saves the active tab as `rel`, a path relative to the
+    /// workspace root, as the "Save as" prompt does (a new file inside the
+    /// workspace; an existing one or a path outside is an error). Naming
+    /// the tab's own file saves it.
+    pub(super) fn save_active_as(&mut self, rel: &str) {
+        let root = self.workspace.root().to_path_buf();
+        let rel = Path::new(rel);
+        let (Some(parent), Some(name)) = (rel.parent(), rel.file_name().and_then(|n| n.to_str()))
+        else {
+            self.set_status(
+                ws_error_text(&WorkspaceError::InvalidName),
+                MessageLevel::Error,
+            );
+            return;
+        };
+        let dir = root.join(parent);
+        // The name the file would get (`create_file` adds `.sql`).
+        let file = match Path::new(name).extension() {
+            Some(_) => name.to_string(),
+            None => format!("{name}.sql"),
+        };
+        let tab = self.tabs.active();
+        let own = tab
+            .path
+            .as_ref()
+            .is_some_and(|p| dir.canonicalize().is_ok_and(|d| *p == d.join(&file)));
+        if own {
+            self.save_active();
+            return;
+        }
+        let id = tab.id;
+        if let Err(e) = self.save_as(id, &dir, name) {
+            self.set_status(ws_error_text(&e), MessageLevel::Error);
+        }
+    }
+
+    /// `:e {file}`: opens (or switches to) the existing file `rel`, a path
+    /// relative to the workspace root. Nothing is created: a missing file
+    /// is an error, and so is one outside the workspace.
+    pub(super) fn edit_path(&mut self, rel: &str) {
+        let path = self.workspace.root().join(rel);
+        match path.canonicalize() {
+            Ok(p) => self.open_path(p),
+            Err(_) => self.set_status(
+                trf(Msg::VimNoSuchFile, &[("path", &rel)]),
+                MessageLevel::Error,
+            ),
+        }
+    }
+
     /// Runs a prompt's action; on failure reopens the prompt with the text.
     pub(super) fn submit_prompt(&mut self, action: PromptAction, text: String) {
         if let Err(e) = self.try_submit(&action, &text) {
@@ -207,26 +282,7 @@ impl App {
     fn try_submit(&mut self, action: &PromptAction, text: &str) -> Result<(), WorkspaceError> {
         let root = self.workspace.root().to_path_buf();
         match action {
-            PromptAction::SaveAs(id) => {
-                let Some(tab) = self.tabs.get(*id) else {
-                    return Ok(()); // the tab was closed meanwhile
-                };
-                let crlf = tab.crlf;
-                let path = self.workspace.create_file(&root, text)?;
-                // The new name decides which `.editorconfig` rules apply.
-                self.apply_editorconfig(*id, &path);
-                let body = self.clean_for_save(*id);
-                if let Err(e) = self.workspace.write(&path, &body, crlf) {
-                    // Do not leave an empty file behind.
-                    let _ = self.workspace.delete(&path);
-                    return Err(e);
-                }
-                let conn = self.tabs.get(*id).and_then(|t| t.connection_id.clone());
-                if let Some(conn) = conn {
-                    self.remember_file_connection(&path, &conn);
-                }
-                self.saved(*id, path);
-            }
+            PromptAction::SaveAs(id) => self.save_as(*id, &root, text)?,
             PromptAction::NewFile(dir) => {
                 let path = self.workspace.create_file(dir, text)?;
                 self.refresh_files();

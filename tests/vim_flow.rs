@@ -513,3 +513,238 @@ fn cmdline_closes_when_tab_or_focus_changes() {
     t.plain(KeyCode::Esc);
     assert_eq!(t.app.tabs().active().vim.cmdline(), Some(('/', "q")));
 }
+
+/// Opens the workspace's `a.sql` (`select 1;\n`) from the Files panel.
+fn open_a(t: &mut TestApp) {
+    t.key(KeyCode::Left, KeyModifiers::ALT);
+    t.plain(KeyCode::Enter);
+    assert_eq!(t.app.tabs().active().title, "a.sql");
+    assert_eq!(text(t), "select 1;\n");
+}
+
+/// The status bar's message.
+fn status(t: &TestApp) -> Option<String> {
+    t.app.status_message().map(|(m, _)| m.to_string())
+}
+
+/// Waits (bounded) until `cond` holds, polling the filesystem.
+fn wait_until(what: &str, cond: impl Fn() -> bool) {
+    let start = std::time::Instant::now();
+    while !cond() {
+        assert!(start.elapsed() < TIMEOUT, "timed out waiting for {what}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn ex_write_saves_file() {
+    let mut t = TestApp::vim();
+    open_a(&mut t);
+    t.keys("A x<Esc>:w<CR>");
+    let saved = std::fs::read_to_string(t.workspace().join("a.sql")).unwrap();
+    assert_eq!(saved, "select 1; x\n");
+    assert!(!t.app.tabs().active().buffer.is_dirty());
+    // `:w a.sql` names the tab's own file: a plain save.
+    t.keys("A y<Esc>:w a.sql<CR>");
+    let saved = std::fs::read_to_string(t.workspace().join("a.sql")).unwrap();
+    assert_eq!(saved, "select 1; x y\n");
+    assert!(!t.app.tabs().active().buffer.is_dirty());
+}
+
+#[test]
+fn ex_write_as_from_console() {
+    let mut t = TestApp::vim();
+    assert!(t.app.tabs().active().path.is_none());
+    t.keys("iselect 2<Esc>:w novo.sql<CR>");
+    let path = t.workspace().join("novo.sql");
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.starts_with("select 2"), "{saved:?}");
+    let tab = t.app.tabs().active();
+    assert_eq!(
+        tab.path.as_ref().map(|p| p.canonicalize().unwrap()),
+        Some(path.canonicalize().unwrap())
+    );
+    assert!(!tab.buffer.is_dirty());
+    assert!(t.app.modal().is_none());
+    // `:w!` never overwrites another file: the "Save as" rule.
+    t.keys("<C-t>iselect 3<Esc>:w! novo.sql<CR>");
+    assert_eq!(status(&t).as_deref(), Some(tr(Msg::WsExists)));
+    assert!(std::fs::read_to_string(&path)
+        .unwrap()
+        .starts_with("select 2"));
+    assert!(t.app.tabs().active().buffer.is_dirty());
+}
+
+#[test]
+fn ex_write_outside_workspace_fails() {
+    let mut t = TestApp::vim();
+    t.keys("iselect 2<Esc>:w ../fora.sql<CR>");
+    assert_eq!(status(&t).as_deref(), Some(tr(Msg::WsOutside)));
+    assert!(!t.workspace().join("../fora.sql").exists());
+    assert!(t.app.tabs().active().path.is_none());
+    assert!(t.app.tabs().active().buffer.is_dirty());
+    assert!(t.app.modal().is_none());
+    let abs = t.tmp.path().join("abs.sql");
+    t.keys(&format!(":w {}<CR>", abs.display()));
+    assert_eq!(status(&t).as_deref(), Some(tr(Msg::WsOutside)));
+    assert!(!abs.exists());
+}
+
+#[test]
+fn ex_quit_asks_when_dirty_and_force_discards() {
+    let mut t = TestApp::vim();
+    // A dirty console that must survive the `:q!` of another tab.
+    t.keys("iother<Esc>");
+    open_a(&mut t);
+    t.keys("A x<Esc>");
+    assert_eq!(t.app.tabs().len(), 2);
+    t.app.autosave_now();
+    let drafts = t.tmp.path().join("data").join("drafts");
+    let key = t.app.tabs().active().key.clone();
+    let draft = drafts.join(format!("{key}.sql"));
+    wait_until("draft", || draft.exists());
+    let other = t
+        .app
+        .tabs()
+        .iter()
+        .find(|x| x.key != key)
+        .unwrap()
+        .key
+        .clone();
+    let other_draft = drafts.join(format!("{other}.sql"));
+    wait_until("other draft", || other_draft.exists());
+
+    t.keys(":q<CR>");
+    assert!(matches!(t.app.modal(), Some(Modal::Confirm { .. })));
+    assert_eq!(t.app.tabs().len(), 2);
+    t.plain(KeyCode::Esc);
+    assert!(t.app.modal().is_none());
+    assert_eq!(t.app.tabs().len(), 2);
+
+    t.keys(":q!<CR>");
+    assert!(t.app.modal().is_none());
+    assert_eq!(t.app.tabs().len(), 1);
+    assert!(t.app.tabs().iter().all(|x| x.key != key));
+    wait_until("draft removal", || !draft.exists());
+    // The other tab and its draft are untouched; the file too.
+    assert_eq!(text(&t), "other");
+    assert!(t.app.tabs().active().buffer.is_dirty());
+    assert!(other_draft.exists());
+    let on_disk = std::fs::read_to_string(t.workspace().join("a.sql")).unwrap();
+    assert_eq!(on_disk, "select 1;\n");
+}
+
+#[test]
+fn ex_quit_last_clean_tab_quits() {
+    use databasetui::app::Control;
+    let mut t = TestApp::vim();
+    assert_eq!(t.app.tabs().len(), 1);
+    assert_eq!(t.keys(":q<CR>"), Control::Quit);
+
+    // `:q!` on the last, dirty tab quits without asking, and discards it:
+    // the session keeps no text of it.
+    let mut t = TestApp::vim();
+    t.keys("igone<Esc>");
+    assert_eq!(t.keys(":q!<CR>"), Control::Quit);
+    assert!(t.app.modal().is_none());
+    assert!(t
+        .app
+        .tabs()
+        .iter()
+        .all(|x| !x.buffer.text().contains("gone")));
+}
+
+#[test]
+fn ex_wq_on_unnamed_console_keeps_tab() {
+    let mut t = TestApp::vim();
+    t.keys("<C-t>iselect 2<Esc>");
+    assert_eq!(t.app.tabs().len(), 2);
+    t.keys(":wq<CR>");
+    assert!(matches!(t.app.modal(), Some(Modal::Prompt { .. })));
+    assert_eq!(t.app.tabs().len(), 2);
+    t.plain(KeyCode::Esc);
+    // `:x` too.
+    t.keys(":x<CR>");
+    assert!(matches!(t.app.modal(), Some(Modal::Prompt { .. })));
+    t.plain(KeyCode::Esc);
+    assert_eq!(t.app.tabs().len(), 2);
+    assert!(t.app.tabs().active().buffer.is_dirty());
+}
+
+#[test]
+fn ex_wq_saves_then_closes() {
+    use databasetui::app::Control;
+    let mut t = TestApp::vim();
+    open_a(&mut t);
+    assert_eq!(t.app.tabs().len(), 2);
+    t.keys("A x<Esc>:wq<CR>");
+    let saved = std::fs::read_to_string(t.workspace().join("a.sql")).unwrap();
+    assert_eq!(saved, "select 1; x\n");
+    assert_eq!(t.app.tabs().len(), 1);
+    // A save that fails keeps the tab.
+    open_a_again_and_break(&mut t);
+    t.keys("A y<Esc>:wq<CR>");
+    assert_eq!(t.app.tabs().len(), 2);
+    assert!(t.app.tabs().active().buffer.is_dirty());
+    // On the last, clean tab `:wq` quits.
+    let mut t = TestApp::vim();
+    assert_eq!(t.keys(":x<CR>"), Control::Quit);
+}
+
+/// Opens `a.sql` again and breaks its next save: a folder takes the
+/// file's place on disk.
+fn open_a_again_and_break(t: &mut TestApp) {
+    t.keys(":e a.sql<CR>");
+    assert_eq!(t.app.tabs().active().title, "a.sql");
+    let a = t.workspace().join("a.sql");
+    std::fs::remove_file(&a).unwrap();
+    std::fs::create_dir(&a).unwrap();
+}
+
+#[test]
+fn ex_edit_opens_existing_only() {
+    let mut t = TestApp::vim();
+    // The current tab dirty: `:e` opens a tab of its own, nothing lost.
+    t.keys("ikeep<Esc>");
+    t.keys(":e a.sql<CR>");
+    assert_eq!(t.app.tabs().active().title, "a.sql");
+    assert_eq!(t.app.tabs().len(), 2);
+    assert_eq!(t.app.tabs().iter().next().unwrap().buffer.text(), "keep");
+    // Again: the same tab is activated.
+    t.keys("<C-PageUp>:e a.sql<CR>");
+    assert_eq!(t.app.tabs().len(), 2);
+    assert_eq!(t.app.tabs().active().title, "a.sql");
+    t.keys(":e nada.sql<CR>");
+    assert_eq!(
+        status(&t),
+        Some(trf(Msg::VimNoSuchFile, &[("path", &"nada.sql")]))
+    );
+    assert_eq!(t.app.tabs().len(), 2);
+    assert!(!t.workspace().join("nada.sql").exists());
+    t.keys(":e<CR>");
+    assert_eq!(status(&t).as_deref(), Some(tr(Msg::VimArgumentRequired)));
+    // A file outside the workspace is refused.
+    let out = t.workspace().join("../out.sql");
+    std::fs::write(&out, "x").unwrap();
+    t.keys(":e ../out.sql<CR>");
+    assert_eq!(status(&t).as_deref(), Some(tr(Msg::WsOutside)));
+    assert_eq!(t.app.tabs().len(), 2);
+}
+
+#[test]
+fn ex_visual_range_and_status() {
+    let mut t = TestApp::vim();
+    t.keys("ia<CR>a<CR>a<Esc>ggVj:");
+    assert_eq!(t.app.tabs().active().vim.cmdline(), Some((':', "'<,'>")));
+    t.keys("s/a/b/<CR>");
+    assert_eq!(text(&t), "b\nb\na");
+    assert_eq!(
+        status(&t),
+        Some(trf(Msg::VimSubstituted, &[("n", &2), ("lines", &2)]))
+    );
+    t.keys(":zz<CR>");
+    assert_eq!(
+        status(&t),
+        Some(trf(Msg::VimUnknownCommand, &[("cmd", &"zz")]))
+    );
+}

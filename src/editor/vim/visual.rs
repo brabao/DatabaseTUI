@@ -208,6 +208,7 @@ impl Vim {
                 self.anchor = cur;
                 self.curswant = None;
             }
+            ':' => self.open_ex_line_on_selection(buf),
             'd' | 'x' => return self.visual_operate(sh, buf, Operator::Delete),
             'c' | 's' => return self.visual_operate(sh, buf, Operator::Change),
             'y' => return self.visual_operate(sh, buf, Operator::Yank),

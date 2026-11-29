@@ -424,6 +424,20 @@ pub enum Msg {
     VimInvalidPattern,
     /// Error: an unknown `:` command (`{cmd}`).
     VimUnknownCommand,
+    /// Error: a `:` command needs an argument (`:e`).
+    VimArgumentRequired,
+    /// Error: a `:` range outside the text, backwards, or not allowed.
+    VimBadRange,
+    /// Error: flags `:s` does not know (`{flags}`).
+    VimBadFlags,
+    /// Error: `'<`/`'>` used before any visual selection.
+    VimNoVisual,
+    /// Error: `:s//…/` with no search made before.
+    VimNoPreviousPattern,
+    /// Status: what `:s` did (`{n}` replacements on `{lines}` lines).
+    VimSubstituted,
+    /// Error: `:e` names no existing file (`{path}`).
+    VimNoSuchFile,
 }
 
 /// Returns the text for `msg` in the current locale.
@@ -850,6 +864,20 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::VimInvalidPattern) => "Padrão inválido: {msg}",
         (Locale::En, Msg::VimUnknownCommand) => "Unknown command: {cmd}",
         (Locale::PtBr, Msg::VimUnknownCommand) => "Comando desconhecido: {cmd}",
+        (Locale::En, Msg::VimArgumentRequired) => "Argument required",
+        (Locale::PtBr, Msg::VimArgumentRequired) => "Argumento obrigatório",
+        (Locale::En, Msg::VimBadRange) => "Invalid range",
+        (Locale::PtBr, Msg::VimBadRange) => "Intervalo inválido",
+        (Locale::En, Msg::VimBadFlags) => "Invalid flags: {flags}",
+        (Locale::PtBr, Msg::VimBadFlags) => "Flags inválidas: {flags}",
+        (Locale::En, Msg::VimNoVisual) => "No previous visual selection",
+        (Locale::PtBr, Msg::VimNoVisual) => "Nenhuma seleção visual anterior",
+        (Locale::En, Msg::VimNoPreviousPattern) => "No previous search pattern",
+        (Locale::PtBr, Msg::VimNoPreviousPattern) => "Nenhum padrão de busca anterior",
+        (Locale::En, Msg::VimSubstituted) => "{n} substitutions on {lines} lines",
+        (Locale::PtBr, Msg::VimSubstituted) => "{n} substituições em {lines} linhas",
+        (Locale::En, Msg::VimNoSuchFile) => "File not found: {path}",
+        (Locale::PtBr, Msg::VimNoSuchFile) => "Arquivo não encontrado: {path}",
     }
 }
 

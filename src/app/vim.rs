@@ -1,15 +1,16 @@
 //! Glue between the vim engine (`editor::vim`) and the app: keys reach the
 //! active tab's [`Vim`](crate::editor::vim::Vim), and its
-//! [`VimOutcome`]s turn into clipboard copies, runs and status messages.
+//! [`VimOutcome`]s turn into clipboard copies, runs, status messages and
+//! the `:` commands that save, close and open files.
 //! Also the keymap switch and the cursor shape the main loop applies.
 
 use crossterm::event::KeyEvent;
 
 use super::layout::{BottomTab, Focus};
-use super::App;
+use super::{App, Control};
 use crate::clipboard::{CopyResult, PasteTarget};
 use crate::config::settings::Keymap;
-use crate::editor::vim::{CursorShape, PasteRequest, VimContext, VimOutcome};
+use crate::editor::vim::{CursorShape, ExCommand, PasteRequest, VimContext, VimOutcome};
 use crate::i18n::{tr, trf, Msg};
 use crate::ui::statusbar::MessageLevel;
 
@@ -76,18 +77,20 @@ impl App {
     }
 
     /// Gives `k` to the active tab's vim engine and carries out what it
-    /// asks. `false` when the engine left the key to the app (the command
-    /// line does so with F keys and the chords it does not use).
-    pub(super) fn vim_key(&mut self, k: KeyEvent) -> bool {
+    /// asks (a `:q` may end the app). `None` when the engine left the key
+    /// to the app (the command line does so with F keys and the chords it
+    /// does not use).
+    pub(super) fn vim_key(&mut self, k: KeyEvent) -> Option<Control> {
         let cx = VimContext {
             page: self.editor_page(),
         };
         let tab = self.tabs.active_mut();
         let tab_id = tab.id;
         let outcome = tab.vim.handle_key(&mut self.vim, &mut tab.buffer, k, &cx);
-        let used = outcome != VimOutcome::NotHandled;
-        self.vim_outcome(tab_id, outcome);
-        used
+        if outcome == VimOutcome::NotHandled {
+            return None;
+        }
+        Some(self.vim_outcome(tab_id, outcome))
     }
 
     /// Closes the vim command line of the tab that was active (with the
@@ -112,7 +115,7 @@ impl App {
     }
 
     /// Carries out what the engine asked of the app for tab `tab_id`.
-    fn vim_outcome(&mut self, tab_id: u64, outcome: VimOutcome) {
+    fn vim_outcome(&mut self, tab_id: u64, outcome: VimOutcome) -> Control {
         match outcome {
             VimOutcome::Handled | VimOutcome::NotHandled => {}
             VimOutcome::Copied(text) => {
@@ -128,6 +131,61 @@ impl App {
             VimOutcome::Run => self.execute(),
             VimOutcome::Info(msg) => self.set_status(msg, MessageLevel::Info),
             VimOutcome::Error(msg) => self.set_status(msg, MessageLevel::Error),
+            VimOutcome::Ex(cmd) => return self.ex_command(cmd),
+        }
+        Control::Continue
+    }
+
+    /// Carries out a `:` command on the active tab (Decision 16). Nothing
+    /// is lost without asking (spec §4): `:q` asks for a dirty tab, `:wq`
+    /// closes only a tab the save left clean, `:w {file}` never overwrites
+    /// a file and stays in the workspace, `:e` opens a tab of its own; only
+    /// `:q!` discards, and only the active tab's changes.
+    fn ex_command(&mut self, cmd: ExCommand) -> Control {
+        match cmd {
+            ExCommand::Write { path: None } => self.save_active(),
+            ExCommand::Write { path: Some(p) } => self.save_active_as(&p),
+            ExCommand::Quit { force: false } => return self.ex_quit(),
+            ExCommand::Quit { force: true } => {
+                let id = self.tabs.active().id;
+                if self.tabs.len() > 1 {
+                    self.close_tab(id);
+                } else {
+                    // The last tab: its changes go (a dirty one is closed,
+                    // so the session keeps no console text and no draft
+                    // is left), then the app quits.
+                    if self.tabs.active().buffer.is_dirty() {
+                        self.close_tab(id);
+                    }
+                    self.clean_quit = true;
+                    return Control::Quit;
+                }
+            }
+            ExCommand::WriteQuit => {
+                if self.tabs.active().buffer.is_dirty() {
+                    self.save_active();
+                }
+                // Unnamed (the "Save as" prompt is open) or not saved:
+                // the tab stays.
+                if self.modal.is_none() && !self.tabs.active().buffer.is_dirty() {
+                    return self.ex_quit();
+                }
+            }
+            ExCommand::Edit(p) => self.edit_path(&p),
+            // The engine runs these itself.
+            ExCommand::Goto(_) | ExCommand::Substitute { .. } | ExCommand::NoHighlight => {}
+        }
+        Control::Continue
+    }
+
+    /// `:q`: closes the active tab as `Ctrl+W` does (asking when dirty);
+    /// on the last tab, quits as `Ctrl+Q` does.
+    fn ex_quit(&mut self) -> Control {
+        if self.tabs.len() > 1 {
+            self.request_close_tab();
+            Control::Continue
+        } else {
+            self.request_quit()
         }
     }
 
@@ -144,6 +202,7 @@ impl App {
         let outcome = tab
             .vim
             .apply_paste(&mut self.vim, &mut tab.buffer, text, req);
-        self.vim_outcome(tab_id, outcome);
+        // A paste asks nothing that could end the app.
+        let _ = self.vim_outcome(tab_id, outcome);
     }
 }
