@@ -187,6 +187,9 @@ impl Workspace {
                     depth,
                 })
             })
+            // One more than the room left: enough to know the cap was hit,
+            // and a huge directory never costs more than the cap.
+            .take(limit.saturating_sub(out.len()).saturating_add(1))
             .collect();
         items.sort_by(|a, b| {
             b.is_dir

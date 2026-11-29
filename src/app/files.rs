@@ -10,7 +10,7 @@ use super::{ws_error_text, App};
 use crate::config::file_connections::{workspace_key, FileBinding};
 use crate::editor::editorconfig;
 use crate::i18n::{tr, trf, Msg};
-use crate::ui::files_panel::FilesAction;
+use crate::ui::files_panel::{FilesAction, FILTER_LIMIT};
 use crate::ui::modal::{Modal, ModalAction, PromptAction};
 use crate::ui::statusbar::MessageLevel;
 use crate::workspace::WorkspaceError;
@@ -73,7 +73,8 @@ impl App {
         if let Some(e) = self.files.take_error() {
             self.set_status(ws_error_text(&e), MessageLevel::Error);
         } else if truncated {
-            self.set_status(tr(Msg::FilterTruncated), MessageLevel::Warning);
+            let msg = trf(Msg::FilterTruncated, &[("limit", &FILTER_LIMIT)]);
+            self.set_status(msg, MessageLevel::Warning);
         }
     }
 
