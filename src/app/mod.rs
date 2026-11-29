@@ -286,7 +286,9 @@ impl App {
     /// Handles one event and says whether to keep running. Saves the
     /// session when its countdown is over (see [`App::autosave_now`]).
     pub fn handle(&mut self, ev: AppEvent) -> Control {
+        let before = (self.tabs.active().id, self.focus);
         let control = self.on_event(ev);
+        self.close_vim_cmdline_if_left(before);
         self.autosave_if_due();
         control
     }

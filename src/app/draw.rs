@@ -9,6 +9,7 @@ use ratatui::Frame;
 use super::layout::{compute, render_too_small, BottomTab, Focus};
 use super::App;
 use crate::config::settings::Keymap;
+use crate::editor::view::scrolled_top;
 use crate::editor::EditorView;
 use crate::sql::Dialect;
 use crate::ui::cmdline::CmdLine;
@@ -147,13 +148,17 @@ impl App {
             None => (inner, None),
         };
         let visual = tab.vim.visual_span(&tab.buffer);
-        // The find bar's matches while it is open, else vim's.
+        // The find bar's matches while it is open, else vim's (only those
+        // on the lines the view is about to show).
         let search = match tab.find.as_ref() {
             Some(st) => Some((st.matches.as_slice(), st.current)),
-            None if vim_on => tab
-                .vim
-                .highlights(vim_shared, &tab.buffer)
-                .map(|m| (m, None)),
+            None if vim_on => {
+                let rows = usize::from(text_area.height);
+                let top = scrolled_top(&tab.buffer, tab.view.top_line, rows);
+                tab.vim
+                    .highlights(vim_shared, &tab.buffer, top..top + rows)
+                    .map(|m| (m, None))
+            }
             None => None,
         };
         f.render_stateful_widget(

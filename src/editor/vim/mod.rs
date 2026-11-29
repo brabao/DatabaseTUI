@@ -40,7 +40,7 @@ use block::Block;
 pub use motion::{FindSpec, MotionKind};
 use motion::{Motion as M, Target};
 pub use ops::{Case, Operator, Register, RegisterKind};
-use search::{CmdLine, Highlights, LastSearch};
+use search::{CmdLine, Highlights, LastSearch, TypedRegex};
 use textobj::TextObject;
 
 /// The vim mode of a tab.
@@ -283,9 +283,11 @@ pub struct Vim {
     replaying: bool,
     /// The command line (`:`, `/`, `?`) being typed.
     cmdline: Option<CmdLine>,
-    /// The matches last highlighted, kept while the text and the pattern
-    /// stay the same.
+    /// The matches last highlighted, kept while the text, the pattern and
+    /// the lines on screen stay the same.
     highlights: Option<Highlights>,
+    /// The pattern being typed, compiled.
+    typed_regex: Option<TypedRegex>,
 }
 
 /// An insert on a visual block (`I`, `A`, `c`): when it ends with `Esc`,
