@@ -293,6 +293,8 @@ pub enum Msg {
     FileConnectionsSaveFailed,
     /// Files of the restored session that no longer exist; arg `n`.
     SessionMissingFiles,
+    /// Unsaved changes recovered from drafts after a crash; arg `n` (tabs).
+    DraftsRecovered,
     /// session.toml was invalid and was renamed to session.toml.bak; arg `msg`.
     SessionInvalid,
     /// session.toml was invalid and could not be backed up (the session will
@@ -658,6 +660,8 @@ fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SessionMissingFiles) => {
             "{n} arquivo(s) da última sessão não existem mais"
         }
+        (Locale::En, Msg::DraftsRecovered) => "Recovered unsaved changes in {n} tab(s)",
+        (Locale::PtBr, Msg::DraftsRecovered) => "Alterações não salvas recuperadas em {n} aba(s)",
         (Locale::En, Msg::SessionInvalid) => {
             "Could not restore the last session ({msg}); kept a copy as session.toml.bak"
         }

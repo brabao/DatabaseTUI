@@ -232,6 +232,7 @@ impl App {
             area: Rect::new(0, 0, layout::MIN_WIDTH, layout::MIN_HEIGHT),
         };
         app.restore_session(loaded, &session_path);
+        app.recover_drafts(&paths.data_dir.join(persist::DRAFTS_DIR));
         Ok(app)
     }
 
@@ -264,6 +265,10 @@ impl App {
             AppEvent::PersistError(msg) => {
                 self.persist_failed = true;
                 self.last_session.clear();
+                // Unknown which drafts were lost: write them all again.
+                for t in self.tabs.iter_mut() {
+                    t.draft_version = None;
+                }
                 self.set_status(
                     trf(Msg::SessionSaveFailed, &[("msg", &msg)]),
                     MessageLevel::Error,
@@ -291,7 +296,10 @@ impl App {
             h.send(crate::db::worker::SessionCommand::Close);
         }
         self.history = None;
-        self.persist = None;
+        if let Some(tx) = self.persist.take() {
+            // A clean quit leaves no drafts (after the final session).
+            let _ = tx.send(persist::PersistCommand::ClearDrafts);
+        }
         self.history_task
             .take()
             .into_iter()
@@ -651,6 +659,7 @@ impl App {
     fn close_tab(&mut self, id: u64) {
         self.close_sessions(|t| t.id == id);
         // The session is already closed, so there is nothing left to record.
+        self.remove_draft(id);
         let _ = self.tabs.close(id);
         if self.tabs.is_empty() {
             self.tabs.open_console();

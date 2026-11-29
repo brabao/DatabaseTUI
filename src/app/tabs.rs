@@ -193,6 +193,9 @@ pub struct EditorTab {
     pub crlf: bool,
     /// Text being edited.
     pub buffer: Buffer,
+    /// Buffer version of the last draft sent to the persistence task
+    /// (`None`: no draft of this tab exists).
+    pub draft_version: Option<u64>,
     /// Scroll and highlighting cache of the editor view.
     pub view: EditorViewState,
     /// The find/replace bar, while open.
@@ -249,6 +252,7 @@ impl EditorTab {
             path,
             crlf,
             buffer: Buffer::from_text(text),
+            draft_version: None,
             view: EditorViewState::default(),
             find: None,
             settings: EditorSettings::default(),
