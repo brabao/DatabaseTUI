@@ -9,9 +9,8 @@ use ratatui::{
     style::{Color, Style},
     widgets::StatefulWidget,
 };
-use unicode_width::UnicodeWidthChar;
 
-use super::buffer::{Buffer, Pos};
+use super::buffer::{cell_width_at, display_col, Buffer, Pos};
 use crate::sql::{tokenize, Dialect, Token, TokenKind};
 use crate::ui::Theme;
 
@@ -56,29 +55,6 @@ pub struct EditorView<'a> {
     /// Find matches to highlight (sorted, non-overlapping byte ranges) and
     /// the index of the current one.
     pub search: Option<(&'a [Range<usize>], Option<usize>)>,
-}
-
-/// Display width of `c` in cells; control chars count as one cell.
-fn cell_width(c: char) -> usize {
-    c.width().unwrap_or(1)
-}
-
-/// Cells `c` takes when it starts at display column `at`: a tab runs to the
-/// next multiple of `tab`, anything else is its [`cell_width`].
-fn cell_width_at(c: char, at: usize, tab: usize) -> usize {
-    if c == '\t' {
-        tab - at % tab
-    } else {
-        cell_width(c)
-    }
-}
-
-/// Display column of char column `col` within `line`, expanding tabs to
-/// multiples of `tab`.
-fn display_col(line: &str, col: usize, tab: usize) -> usize {
-    line.chars()
-        .take(col)
-        .fold(0, |at, c| at + cell_width_at(c, at, tab))
 }
 
 /// Width of the gutter: line-number digits plus one space.
