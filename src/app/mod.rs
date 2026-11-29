@@ -311,7 +311,8 @@ impl App {
             AppEvent::PersistError(msg) => {
                 self.persist_failed = true;
                 self.last_session.clear();
-                // Unknown which drafts were lost: write them all again.
+                // Unknown which drafts were lost: write them all again
+                // (those already on disk are still removed on save/close).
                 for t in self.tabs.iter_mut() {
                     t.draft_version = None;
                 }

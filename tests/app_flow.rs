@@ -2113,6 +2113,23 @@ fn clean_quit_and_save_remove_drafts() {
     assert!(left.is_empty(), "{left:?}");
 }
 
+#[test]
+fn save_removes_the_draft_even_after_a_persist_error() {
+    let mut t = TestApp::new();
+    t.key(KeyCode::Left, KeyModifiers::ALT);
+    t.plain(KeyCode::Enter);
+    t.type_str("-- x");
+    t.app.autosave_now();
+    let path = drafts_dir(&t).join(format!("{}.sql", t.app.tabs().active().key));
+    wait_until("draft", || path.exists());
+    // Some later write failed: every draft is due to be written again...
+    t.send(AppEvent::PersistError("disk full".into()));
+    // ...but the one on disk is still known, so saving deletes it.
+    t.key(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    assert!(!t.app.tabs().active().buffer.is_dirty());
+    wait_until("draft removal after save", || !path.exists());
+}
+
 /// Opens `a.sql`, types `-- novo`, and waits for its draft and the session.
 fn dirty_a_with_draft(t: &mut TestApp) -> String {
     t.key(KeyCode::Left, KeyModifiers::ALT);
