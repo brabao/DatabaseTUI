@@ -286,6 +286,14 @@ impl Workspace {
             let _ = fs::remove_file(&tmp);
             return Err(e.into());
         }
+        // Persist the rename itself. Best effort: the file is already written
+        // and renamed, so a failure here (or a platform that cannot sync a
+        // directory) must not turn a successful save into an error.
+        if let Some(dir) = p.parent() {
+            if let Ok(d) = fs::File::open(dir) {
+                let _ = d.sync_all();
+            }
+        }
         Ok(())
     }
 }

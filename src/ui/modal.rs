@@ -489,6 +489,12 @@ impl Widget for ModalView<'_> {
                 let max = lines.len().saturating_sub(inner.height as usize);
                 u16::try_from((*scroll).min(max)).unwrap_or(u16::MAX)
             }
+            // The picker keeps the highlighted row in view.
+            Modal::ConnectionPicker { selected } => {
+                let max = lines.len().saturating_sub(inner.height as usize);
+                let first = (*selected + 1).saturating_sub(inner.height as usize);
+                u16::try_from(first.min(max)).unwrap_or(u16::MAX)
+            }
             _ => 0,
         };
         Paragraph::new(lines)
@@ -728,6 +734,32 @@ mod tests {
         };
         let f = ConnectionFormState::edit(&c);
         assert_eq!(f.validate(|| "new".into()).unwrap(), c);
+    }
+
+    #[test]
+    fn picker_scrolls_to_selection() {
+        let conns: Vec<ConnectionConfig> = (0..30)
+            .map(|i| ConnectionConfig {
+                id: format!("id{i}"),
+                name: format!("conn-{i:02}"),
+                kind: DriverKind::Sqlite,
+                production: false,
+                params: ConnectionParams::Sqlite { path: "/p".into() },
+            })
+            .collect();
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buf = Buffer::empty(area);
+        let theme = Theme::default();
+        let m = Modal::ConnectionPicker { selected: 25 };
+        ModalView {
+            modal: &m,
+            connections: &conns,
+            theme: &theme,
+        }
+        .render(area, &mut buf);
+        let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("conn-25"), "{text}");
+        assert!(!text.contains("conn-00"), "{text}");
     }
 
     #[test]
