@@ -4,7 +4,7 @@
 
 pub mod app;
 
-use databasetui::app::keys::{Chord, BINDINGS};
+use databasetui::app::keys::{Chord, BINDINGS, VIM_HELP};
 use databasetui::app::nav::NAV_HELP;
 use databasetui::i18n::tr;
 
@@ -33,7 +33,8 @@ fn rows(readme: &str) -> Vec<(Vec<String>, String)> {
 /// Every binding (the panels' ones included) and every navigation key must
 /// have a README row whose action cell is its title (optionally followed by
 /// a parenthetical note) and whose key cell lists each of its chord labels
-/// as a whole token. Navigation rows list the standard keys.
+/// as a whole token. Navigation rows list the standard and the vim keys;
+/// the vim section rows list the vim keys.
 pub fn check(readme: &str) {
     let rows = rows(readme);
     let find = |title: &str, labels: &[String]| {
@@ -51,7 +52,11 @@ pub fn check(readme: &str) {
         // The README mirrors the help, where related actions share a row.
         find(tr(b.action.help_title()), &labels);
     }
-    for (nav, standard, _vim) in NAV_HELP {
-        find(tr(nav.title()), &[standard.to_string()]);
+    for (nav, standard, vim) in NAV_HELP {
+        find(tr(nav.title()), &[standard.to_string(), vim.to_string()]);
+    }
+    for (keys, msg) in VIM_HELP {
+        let labels: Vec<String> = keys.split(" / ").map(str::to_string).collect();
+        find(tr(*msg), &labels);
     }
 }

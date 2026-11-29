@@ -378,6 +378,27 @@ const FILES: Scope = Scope::Panel(PanelScope::Files);
 const DATABASES: Scope = Scope::Panel(PanelScope::Databases);
 const RESULT: Scope = Scope::Panel(PanelScope::Result);
 
+/// The vim keymap's keys in the help and the README: `(keys, description)`.
+/// Keys separated by `" / "` are separate README tokens. Shown only with
+/// the vim keymap on (the README always lists them).
+pub const VIM_HELP: &[(&str, Msg)] = &[
+    ("i a I A o O", Msg::VimHelpInsert),
+    ("v / V / Ctrl+v", Msg::VimHelpVisual),
+    ("u / Ctrl+r", Msg::VimHelpUndo),
+    (".", Msg::VimHelpRepeat),
+    ("gv", Msg::VimHelpReselect),
+    ("/ ? n N * #", Msg::VimHelpSearch),
+    ("<Space>r", Msg::VimHelpRun),
+    (":w", Msg::VimHelpWrite),
+    (":q", Msg::VimHelpQuit),
+    (":q!", Msg::VimHelpQuitForce),
+    (":wq", Msg::VimHelpWriteQuit),
+    (":e {file}", Msg::VimHelpEdit),
+    (":{N}", Msg::VimHelpGoto),
+    (":s/a/b/g", Msg::VimHelpSubstitute),
+    (":noh", Msg::VimHelpNoHl),
+];
+
 /// Every binding, in the order the help lists them. The first match wins.
 pub const BINDINGS: &[Binding] = &[
     bind(

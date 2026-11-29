@@ -128,16 +128,40 @@ seleciona tudo o que já foi carregado.
 
 | Tecla | Ação |
 |---|---|
-| `↑` | Para cima |
-| `↓` | Para baixo |
-| `←` | Esquerda / recolher / ir ao pai |
-| `→` | Direita / expandir / abrir arquivo |
-| `PgUp` | Página acima |
-| `PgDn` | Página abaixo |
-| `Home` | Primeiro item (grade: primeira coluna) |
-| `End` | Último item (grade: última coluna) |
-| `Ctrl+Home` | Primeira linha (grade: primeira célula) |
-| `Ctrl+End` | Última linha (grade: última célula carregada) |
+| `↑` / `k` | Para cima |
+| `↓` / `j` | Para baixo |
+| `←` / `h` | Esquerda / recolher / ir ao pai |
+| `→` / `l` | Direita / expandir / abrir arquivo |
+| `PgUp` / `Ctrl+u` | Página acima |
+| `PgDn` / `Ctrl+d` | Página abaixo |
+| `Home` / `0` | Primeiro item (grade: primeira coluna) |
+| `End` / `$` | Último item (grade: última coluna) |
+| `Ctrl+Home` / `gg` | Primeira linha (grade: primeira célula) |
+| `Ctrl+End` / `G` | Última linha (grade: última célula carregada) |
+
+Com o teclado vim, cada tecla aparece também com o equivalente vim (`^` também é `0`). Contadores funcionam (`5j`, `3G`, `12gg`, até 99999); `gg` e `G` mantêm a coluna na grade de resultado, e `{n}G` além das linhas carregadas vai à última linha carregada enquanto busca mais linhas. As setas sempre funcionam.
+
+**Vim** (teclado vim)
+
+| Tecla | Ação |
+|---|---|
+| `i a I A o O` | Entrar no modo de inserção |
+| `v / V / Ctrl+v` | Visual, visual de linha e visual de bloco |
+| `u / Ctrl+r` | Desfazer / refazer |
+| `.` | Repetir a última mudança |
+| `gv` | Selecionar de novo |
+| `/ ? n N * #` | Buscar no texto |
+| `<Space>r` | Executar a consulta |
+| `:w` | Salvar o arquivo |
+| `:q` | Fechar a aba (ou sair) |
+| `:q!` | Fechar descartando mudanças |
+| `:wq` | Salvar e fechar |
+| `:e {file}` | Abrir um arquivo |
+| `:{N}` | Ir à linha N |
+| `:s/a/b/g` | Substituir por padrão |
+| `:noh` | Limpar o destaque da busca |
+
+Com o teclado vim, `Esc` num painel só cancela um contador ou filtro pendente e mantém o foco; saia do painel com `F1`–`F4`, `Alt`+setas ou `Tab`.
 
 `Ctrl+V` cola do clipboard do sistema quando há um (senão, do clipboard interno do
 dbtui); colar pelo terminal continua funcionando como antes.

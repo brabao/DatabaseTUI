@@ -3,6 +3,7 @@
 mod common;
 
 use crossterm::event::{KeyCode, KeyModifiers};
+use databasetui::app::layout::Focus;
 use databasetui::config::settings::Keymap;
 use databasetui::editor::vim::{CursorShape, Mode};
 use databasetui::i18n::{tr, trf, Msg};
@@ -747,4 +748,146 @@ fn ex_visual_range_and_status() {
         status(&t),
         Some(trf(Msg::VimUnknownCommand, &[("cmd", &"zz")]))
     );
+}
+
+/// The cursor `(row, col)` of the active result tab's grid.
+fn grid_cursor(t: &TestApp) -> (usize, usize) {
+    let g = &t.app.tabs().active().results.active().unwrap().grid;
+    (g.row, g.col)
+}
+
+/// Runs `sql` (typed in insert mode) and focuses the grid with `F3`.
+fn run_and_focus_result(t: &mut TestApp, sql: &str) {
+    t.pick_connection();
+    t.keys("i");
+    t.type_str(sql);
+    t.keys("<Esc>");
+    t.plain(KeyCode::F(5));
+    t.pump_until("result loaded", TIMEOUT, |a| TestApp::result_rows(a) > 0);
+    t.plain(KeyCode::F(3));
+    assert_eq!(t.app.focus(), Focus::Bottom);
+}
+
+#[test]
+fn panels_navigate_with_hjkl() {
+    let mut t = TestApp::vim();
+    // A second file, created from the panel.
+    t.plain(KeyCode::F(1));
+    t.plain(KeyCode::Char('a'));
+    t.type_str("z.sql");
+    t.plain(KeyCode::Enter);
+    t.plain(KeyCode::F(1));
+    assert_eq!(t.app.focus(), Focus::Files);
+    let name = |t: &TestApp| {
+        let f = t.app.files();
+        f.entries[f.selected].path.file_name().unwrap().to_owned()
+    };
+    t.keys("G");
+    assert_eq!(name(&t), "z.sql");
+    t.keys("gg");
+    assert_eq!(name(&t), "a.sql");
+    t.keys("2G");
+    assert_eq!(name(&t), "z.sql");
+    t.keys("l");
+    assert_eq!(t.app.focus(), Focus::Editor);
+    assert_eq!(text(&t), "");
+    t.plain(KeyCode::F(1));
+    t.keys("gg");
+    t.keys("l");
+    assert_eq!(t.app.focus(), Focus::Editor);
+    assert_eq!(text(&t), "select 1;\n");
+
+    t.plain(KeyCode::F(2));
+    assert_eq!(t.app.focus(), Focus::Databases);
+    assert_eq!(t.app.tree_selected_index(), 0);
+    t.keys("l");
+    // The children arrive after the connection is made.
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while t.app.tree_selected_index() == 0 {
+        assert!(std::time::Instant::now() < deadline, "tree never expanded");
+        t.pump_for(std::time::Duration::from_millis(20));
+        t.keys("j");
+    }
+    t.keys("h");
+    assert_eq!(t.app.tree_selected_index(), 0);
+}
+
+#[test]
+fn esc_keeps_panel_focus_in_vim() {
+    let mut t = TestApp::vim();
+    t.plain(KeyCode::F(1));
+    t.plain(KeyCode::Esc);
+    assert_eq!(t.app.focus(), Focus::Files);
+    let mut t = TestApp::new();
+    t.plain(KeyCode::F(1));
+    t.plain(KeyCode::Esc);
+    assert_eq!(t.app.focus(), Focus::Editor);
+}
+
+#[test]
+fn grid_hjkl_and_counts() {
+    let mut t = TestApp::vim();
+    run_and_focus_result(&mut t, "select x, x * 2 from n;");
+    t.keys("l");
+    assert_eq!(grid_cursor(&t), (0, 1));
+    t.keys("3j");
+    assert_eq!(grid_cursor(&t), (3, 1));
+    // `gg` and `G` keep the column; `G` loads the rest of the page.
+    t.keys("G");
+    assert_eq!(grid_cursor(&t).1, 1);
+    let loaded = TestApp::result_rows(&t.app);
+    assert_eq!(grid_cursor(&t).0, loaded - 1);
+    t.keys("gg");
+    assert_eq!(grid_cursor(&t), (0, 1));
+    t.plain(KeyCode::Down);
+    assert_eq!(grid_cursor(&t), (1, 1));
+    t.keys("5G");
+    assert_eq!(grid_cursor(&t), (4, 1));
+    t.keys("0");
+    assert_eq!(grid_cursor(&t), (4, 0));
+    t.keys("$");
+    assert_eq!(grid_cursor(&t), (4, 1));
+    t.keys("<C-d>");
+    assert!(grid_cursor(&t).0 > 4);
+    t.keys("<C-u>");
+    assert_eq!(grid_cursor(&t).0, 4);
+}
+
+/// The text right after the mode label on the status bar.
+fn pending_shown(t: &mut TestApp) -> String {
+    let screen = t.screen();
+    let last = screen.lines().last().unwrap();
+    let after = last.split(tr(Msg::VimNormal)).nth(1).unwrap();
+    after.trim_start().split("  ").next().unwrap().to_string()
+}
+
+#[test]
+fn panel_pending_keys_show_in_the_status_bar_and_clear() {
+    let mut t = TestApp::vim();
+    t.plain(KeyCode::F(1));
+    t.keys("12");
+    assert!(pending_shown(&mut t).starts_with("12"));
+    // Esc cancels the count (and keeps the focus).
+    t.keys("<Esc>");
+    assert_eq!(t.app.focus(), Focus::Files);
+    assert!(!pending_shown(&mut t).starts_with("12"));
+    t.keys("g");
+    assert!(pending_shown(&mut t).starts_with('g'));
+    // Changing the focus drops what was pending.
+    t.plain(KeyCode::F(2));
+    t.plain(KeyCode::F(1));
+    assert!(!pending_shown(&mut t).starts_with('g'));
+}
+
+#[test]
+fn a_count_before_a_table_action_is_discarded() {
+    let mut t = TestApp::vim();
+    t.plain(KeyCode::F(1));
+    t.keys("3");
+    // `a` (new file) is a Files action: it runs once and eats the count.
+    t.plain(KeyCode::Char('a'));
+    assert!(t.app.modal().is_some(), "the action ran");
+    t.keys("<Esc>");
+    assert!(t.app.modal().is_none());
+    assert!(!pending_shown(&mut t).starts_with('3'));
 }

@@ -406,6 +406,18 @@ impl GridState {
             Nav::End => self.end(rs, false),
             Nav::Top => self.home(rs, true),
             Nav::Bottom => self.end(rs, true),
+            Nav::FirstRow => {
+                self.row = 0;
+                GridOutcome::Moved
+            }
+            Nav::LastRow => {
+                self.row = rs.rows.len().saturating_sub(1);
+                if rs.can_fetch_more() {
+                    GridOutcome::NeedMore
+                } else {
+                    GridOutcome::Moved
+                }
+            }
             Nav::Row(r) => {
                 let target = r.saturating_sub(1);
                 let len = rs.rows.len();
@@ -717,6 +729,12 @@ mod tests {
         assert_eq!((st.row, st.col), (29, 1));
         go(&mut st, &rs, Nav::Top, 7);
         assert_eq!((st.row, st.col), (0, 0));
+        // Vim's `G` and `gg` keep the column.
+        st.col = 1;
+        assert_eq!(go(&mut st, &rs, Nav::LastRow, 7), GridOutcome::NeedMore);
+        assert_eq!((st.row, st.col), (29, 1));
+        go(&mut st, &rs, Nav::FirstRow, 7);
+        assert_eq!((st.row, st.col), (0, 1));
         // No columns or an error: never ask for more.
         for bad in [
             ResultSet::default(),

@@ -425,6 +425,16 @@ impl App {
         &self.tabs
     }
 
+    /// State of the Files panel.
+    pub fn files(&self) -> &FilesPanelState {
+        &self.files
+    }
+
+    /// Index of the selected row of the Databases panel.
+    pub fn tree_selected_index(&self) -> usize {
+        self.tree.selected_index(&self.cache)
+    }
+
     /// State of the Output panel.
     pub fn output(&self) -> &OutputPanelState {
         &self.output
@@ -494,8 +504,8 @@ impl App {
         if let Some(m) = self.modal.as_mut() {
             self.nav_keys.reset();
             let outcome = m.handle_key(k, self.store.connections.len());
-            if let Modal::Help { scroll } = m {
-                *scroll = (*scroll).min(crate::ui::modal::help_max_scroll(self.area));
+            if let Modal::Help { scroll, vim } = m {
+                *scroll = (*scroll).min(crate::ui::modal::help_max_scroll(self.area, *vim));
             }
             return self.on_modal_outcome(outcome);
         }
@@ -628,7 +638,12 @@ impl App {
             Action::PrevTab => self.tabs.prev(),
             Action::Save => self.save_active(),
             Action::Quit => return self.request_quit(),
-            Action::Help => self.modal = Some(Modal::Help { scroll: 0 }),
+            Action::Help => {
+                self.modal = Some(Modal::Help {
+                    scroll: 0,
+                    vim: self.keymap == Keymap::Vim,
+                })
+            }
             Action::ToggleFiles => self.panel(PanelKey::Files),
             Action::ToggleDatabases => self.panel(PanelKey::Databases),
             Action::ToggleResult => self.panel(PanelKey::Bottom(BottomTab::Result)),

@@ -13,7 +13,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Widget, Wrap};
 
-use crate::app::keys::{keys_label, Action, Chord, PanelScope, Scope, BINDINGS};
+use crate::app::keys::{keys_label, Action, Chord, Keymaps, PanelScope, Scope, BINDINGS, VIM_HELP};
 use crate::app::nav::NAV_HELP;
 use crate::config::connections::{ConnectionConfig, ConnectionParams};
 use crate::db::types::DriverKind;
@@ -211,6 +211,9 @@ pub enum Modal {
     Help {
         /// First line shown (the list is taller than small terminals).
         scroll: usize,
+        /// Whether the vim keymap is on: the help then lists the vim keys
+        /// and leaves out the standard-only bindings.
+        vim: bool,
     },
     /// Command palette: fuzzy search over every action.
     Palette(PaletteState),
@@ -829,7 +832,7 @@ impl Modal {
                 _ => ModalOutcome::Stay,
             },
             Modal::TextView(st) => st.key(key),
-            Modal::Help { scroll } => {
+            Modal::Help { scroll, .. } => {
                 *scroll = match key.code {
                     KeyCode::Enter | KeyCode::F(12) | KeyCode::Char('?') => {
                         return ModalOutcome::Close
@@ -934,7 +937,7 @@ impl ModalView<'_> {
                 // Fields, borders, and a blank line plus the error.
                 st.fields().len() as u16 + 2 + if st.error.is_some() { 2 } else { 0 },
             ),
-            Modal::Help { .. } => (HELP_WIDTH, help_len().saturating_add(2)),
+            Modal::Help { vim, .. } => (HELP_WIDTH, help_len(*vim).saturating_add(2)),
             Modal::TextView(st) => {
                 let w = (u32::from(area.width) * 9 / 10) as u16;
                 let cap = (u32::from(area.height) * 9 / 10) as u16;
@@ -1090,7 +1093,7 @@ impl Widget for ModalView<'_> {
                         .collect()
                 }
             }
-            Modal::Help { .. } => help_lines(t),
+            Modal::Help { vim, .. } => help_lines(t, *vim),
             Modal::TextView(st) => {
                 st.view.set((inner.width as usize, inner.height as usize));
                 st.window(inner.width as usize, inner.height as usize)
@@ -1112,7 +1115,7 @@ impl Widget for ModalView<'_> {
             }
         };
         let scroll = match self.modal {
-            Modal::Help { scroll } => {
+            Modal::Help { scroll, .. } => {
                 let max = lines.len().saturating_sub(inner.height as usize);
                 u16::try_from((*scroll).min(max)).unwrap_or(u16::MAX)
             }
@@ -1184,7 +1187,7 @@ const HELP_PAGE: usize = 10;
 
 /// The help text: global keys, a section per panel and the panels'
 /// navigation keys, all from [`BINDINGS`] and [`NAV_HELP`].
-fn help_lines(t: &Theme) -> Vec<Line<'static>> {
+fn help_lines(t: &Theme, vim: bool) -> Vec<Line<'static>> {
     let heading = |m: Msg| {
         Line::styled(
             tr(m),
@@ -1198,7 +1201,7 @@ fn help_lines(t: &Theme) -> Vec<Line<'static>> {
         ])
     };
     let mut out = vec![heading(Msg::HelpGlobal)];
-    out.extend(help_entries(|s| !matches!(s, Scope::Panel(_))).map(|(k, m)| entry(&k, m)));
+    out.extend(help_entries(|s| !matches!(s, Scope::Panel(_)), vim).map(|(k, m)| entry(&k, m)));
     for (title, panel) in [
         (Msg::FilesTitle, PanelScope::Files),
         (Msg::DbTreeTitle, PanelScope::Databases),
@@ -1207,15 +1210,18 @@ fn help_lines(t: &Theme) -> Vec<Line<'static>> {
     ] {
         out.push(Line::raw(""));
         out.push(heading(title));
-        out.extend(help_entries(|s| s == Scope::Panel(panel)).map(|(k, m)| entry(&k, m)));
+        out.extend(help_entries(|s| s == Scope::Panel(panel), vim).map(|(k, m)| entry(&k, m)));
     }
     out.push(Line::raw(""));
     out.push(heading(Msg::HelpNavigation));
-    out.extend(
-        NAV_HELP
-            .iter()
-            .map(|(nav, standard, _vim)| entry(standard, nav.title())),
-    );
+    out.extend(NAV_HELP.iter().map(|(nav, standard, vim_keys)| {
+        entry(if vim { vim_keys } else { standard }, nav.title())
+    }));
+    if vim {
+        out.push(Line::raw(""));
+        out.push(heading(Msg::HelpVim));
+        out.extend(VIM_HELP.iter().map(|(k, m)| entry(k, *m)));
+    }
     out
 }
 
@@ -1223,12 +1229,12 @@ fn help_lines(t: &Theme) -> Vec<Line<'static>> {
 /// accepted by `scope`. Actions sharing a [`Action::help_title`] (focus
 /// cycle, focus move) collapse into one row, their labels joined by
 /// `" / "`.
-fn help_entries(scope: impl Fn(Scope) -> bool) -> impl Iterator<Item = (String, Msg)> {
+fn help_entries(scope: impl Fn(Scope) -> bool, vim: bool) -> impl Iterator<Item = (String, Msg)> {
     let mut rows: Vec<(Vec<String>, Msg)> = Vec::new();
     for a in Action::ALL {
         let labels: Vec<String> = BINDINGS
             .iter()
-            .filter(|b| b.action == *a && scope(b.scope))
+            .filter(|b| b.action == *a && scope(b.scope) && (!vim || b.keymaps == Keymaps::Both))
             .flat_map(|b| b.chords.iter().map(Chord::label))
             .collect();
         if labels.is_empty() {
@@ -1243,14 +1249,15 @@ fn help_entries(scope: impl Fn(Scope) -> bool) -> impl Iterator<Item = (String, 
 }
 
 /// Number of lines of the help text.
-fn help_len() -> u16 {
-    u16::try_from(help_lines(&Theme::default()).len()).unwrap_or(u16::MAX)
+fn help_len(vim: bool) -> u16 {
+    u16::try_from(help_lines(&Theme::default(), vim).len()).unwrap_or(u16::MAX)
 }
 
 /// Largest useful [`Modal::Help`] scroll in a frame of `area`.
-pub fn help_max_scroll(area: Rect) -> usize {
-    let h = centered(area, HELP_WIDTH, help_len().saturating_add(2)).height;
-    usize::from(help_len()).saturating_sub(usize::from(h.saturating_sub(2)))
+pub fn help_max_scroll(area: Rect, vim: bool) -> usize {
+    let len = help_len(vim);
+    let h = centered(area, HELP_WIDTH, len.saturating_add(2)).height;
+    usize::from(len).saturating_sub(usize::from(h.saturating_sub(2)))
 }
 
 fn export_lines(st: &ExportFormState, t: &Theme) -> Vec<Line<'static>> {
@@ -1821,7 +1828,10 @@ mod tests {
     #[test]
     fn help_lists_every_key_and_tiny_areas_are_safe() {
         init(Locale::PtBr);
-        let help = Modal::Help { scroll: 0 };
+        let help = Modal::Help {
+            scroll: 0,
+            vim: false,
+        };
         let area = Rect::new(0, 0, 100, 90);
         let mut buf = Buffer::empty(area);
         let theme = Theme::default();
@@ -1851,10 +1861,54 @@ mod tests {
         .render(Rect::new(0, 0, 3, 2), &mut buf);
     }
 
+    fn help_text(vim: bool) -> Vec<String> {
+        help_lines(&Theme::default(), vim)
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn help_vim_section_only_with_vim() {
+        {
+            init(Locale::PtBr);
+            let on = help_text(true);
+            let off = help_text(false);
+            let has = |lines: &[String], s: &str| lines.iter().any(|l| l.contains(s));
+            assert!(on.iter().any(|l| l == tr(Msg::HelpVim)));
+            assert!(!off.iter().any(|l| l == tr(Msg::HelpVim)));
+            for (keys, m) in VIM_HELP {
+                assert!(has(&on, keys) && has(&on, tr(*m)), "{keys}");
+                assert!(!has(&off, tr(*m)), "{keys}");
+            }
+            // The navigation rows switch columns.
+            for (nav, standard, vim_keys) in NAV_HELP {
+                let row = |lines: &[String]| {
+                    lines
+                        .iter()
+                        .find(|l| l.trim_end().ends_with(tr(nav.title())) && l.starts_with("  "))
+                        .cloned()
+                        .unwrap()
+                };
+                assert!(row(&on).contains(vim_keys), "{nav:?}");
+                assert!(row(&off).contains(standard), "{nav:?}");
+            }
+            // `Esc` back to the editor is inactive with vim.
+            assert!(has(&off, tr(Msg::KeyBackToEditor)));
+            assert!(!has(&on, tr(Msg::KeyBackToEditor)));
+            for line in &on {
+                assert!(
+                    line.chars().count() <= usize::from(HELP_WIDTH) - 4,
+                    "{line}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn help_has_panel_and_navigation_sections() {
         init(Locale::PtBr);
-        let lines: Vec<String> = help_lines(&Theme::default())
+        let lines: Vec<String> = help_lines(&Theme::default(), false)
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
             .collect();
@@ -1921,19 +1975,34 @@ mod tests {
             buf.content().iter().map(|c| c.symbol()).collect::<String>()
         };
         let last = tr(Msg::NavBottom);
-        let mut m = Modal::Help { scroll: 0 };
+        let mut m = Modal::Help {
+            scroll: 0,
+            vim: false,
+        };
         assert!(!draw(&m).contains(last));
-        assert!(help_max_scroll(area) > 0);
+        assert!(help_max_scroll(area, false) > 0);
         assert_eq!(m.handle_key(key(KeyCode::Down), 0), ModalOutcome::Stay);
-        assert_eq!(m, Modal::Help { scroll: 1 });
+        assert_eq!(
+            m,
+            Modal::Help {
+                scroll: 1,
+                vim: false
+            }
+        );
         m.handle_key(key(KeyCode::End), 0);
         assert!(draw(&m).contains(last));
         m.handle_key(key(KeyCode::Home), 0);
-        assert_eq!(m, Modal::Help { scroll: 0 });
+        assert_eq!(
+            m,
+            Modal::Help {
+                scroll: 0,
+                vim: false
+            }
+        );
         assert!(draw(&m).contains(tr(Msg::HelpGlobal)));
         assert_eq!(m.handle_key(key(KeyCode::Enter), 0), ModalOutcome::Close);
         // A tall frame shows everything: nothing to scroll.
-        assert_eq!(help_max_scroll(Rect::new(0, 0, 100, 90)), 0);
+        assert_eq!(help_max_scroll(Rect::new(0, 0, 100, 90), false), 0);
     }
 
     #[test]

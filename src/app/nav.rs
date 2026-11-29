@@ -3,9 +3,10 @@
 //! own selection (`nav` on the panel's state).
 //!
 //! Both keymaps move with the arrows, `PgUp`/`PgDn`, `Home`/`End` and
-//! `Ctrl+Home`/`Ctrl+End`; `Shift` extends the grid's selection. The vim
-//! column of [`NAV_HELP`] (`h j k l`, `gg`, `G`, counts, ...) is not active
-//! yet.
+//! `Ctrl+Home`/`Ctrl+End`; `Shift` extends the grid's selection. With the
+//! vim keymap the layer also reads `h j k l`, `gg`, `G`, `{n}G`, `{n}gg`,
+//! `0`, `^`, `$`, `Ctrl+d`/`Ctrl+u` and counts (the vim column of
+//! [`NAV_HELP`]).
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -42,6 +43,11 @@ pub enum Nav {
     Bottom,
     /// Row `n`, counted from 1.
     Row(usize),
+    /// The first row, keeping the column (vim `gg`).
+    FirstRow,
+    /// The last row, keeping the column (vim `G`); the grid asks for more
+    /// rows while the result is incomplete.
+    LastRow,
 }
 
 impl Nav {
@@ -57,8 +63,8 @@ impl Nav {
             Nav::PageDown | Nav::HalfPageDown => Msg::NavPageDown,
             Nav::Home => Msg::NavHome,
             Nav::End => Msg::NavEnd,
-            Nav::Top => Msg::NavTop,
-            Nav::Bottom => Msg::NavBottom,
+            Nav::Top | Nav::FirstRow => Msg::NavTop,
+            Nav::Bottom | Nav::LastRow => Msg::NavBottom,
             Nav::Row(_) => Msg::NavRow,
         }
     }
@@ -100,20 +106,50 @@ pub enum NavStep {
     None,
 }
 
+/// The largest count a navigation key takes.
+const MAX_COUNT: usize = 99_999;
+
 /// Translates keys into [`NavStep`]s, keeping the pending part of a
 /// sequence between keys.
 #[derive(Debug, Clone, Default)]
-pub struct NavKeys {}
+pub struct NavKeys {
+    /// The count typed so far (vim).
+    count: Option<usize>,
+    /// Whether a `g` is waiting for its second key (vim).
+    g: bool,
+}
 
 impl NavKeys {
     /// Drops any pending part of a sequence (a count, `g`). The app calls
     /// it whenever a key goes elsewhere (the panel's input line, the action
     /// table, a modal) and when the focus changes, so nothing goes stale.
-    pub fn reset(&mut self) {}
+    pub fn reset(&mut self) {
+        self.count = None;
+        self.g = false;
+    }
+
+    /// The pending keys in vim notation (`12`, `3g`), for the status bar;
+    /// empty when nothing is pending.
+    pub fn pending(&self) -> String {
+        let count = self.count.map(|c| c.to_string()).unwrap_or_default();
+        format!("{count}{}", if self.g { "g" } else { "" })
+    }
 
     /// Translates `k`; `vim` says whether the vim keymap is on.
     pub fn translate(&mut self, k: &KeyEvent, vim: bool) -> NavStep {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        if !vim {
+            self.reset();
+        }
+        let (count, g) = (self.count.take(), std::mem::take(&mut self.g));
+        let once = |nav, count: Option<usize>| {
+            NavStep::Nav(NavInput {
+                nav,
+                count: count.unwrap_or(1),
+                extend: false,
+            })
+        };
         let nav = match k.code {
             KeyCode::Up => Nav::Up,
             KeyCode::Down => Nav::Down,
@@ -126,11 +162,48 @@ impl NavKeys {
             KeyCode::Home => Nav::Home,
             KeyCode::End => Nav::End,
             KeyCode::Esc if vim => return NavStep::Cancelled,
+            KeyCode::Char(c) if vim && !alt => {
+                if g {
+                    // `gg` and `{n}gg`; `g` and any other key cancel.
+                    return match (c, ctrl) {
+                        ('g', false) => once(count.map_or(Nav::FirstRow, Nav::Row), None),
+                        _ => NavStep::Cancelled,
+                    };
+                }
+                if ctrl {
+                    return match c {
+                        'd' => once(Nav::HalfPageDown, count),
+                        'u' => once(Nav::HalfPageUp, count),
+                        _ => NavStep::None,
+                    };
+                }
+                let nav = match c {
+                    '1'..='9' | '0' if c != '0' || count.is_some() => {
+                        let d = c as usize - '0' as usize;
+                        let n = count.unwrap_or(0).saturating_mul(10).saturating_add(d);
+                        self.count = Some(n.min(MAX_COUNT));
+                        return NavStep::Pending;
+                    }
+                    'g' => {
+                        (self.count, self.g) = (count, true);
+                        return NavStep::Pending;
+                    }
+                    'j' => Nav::Down,
+                    'k' => Nav::Up,
+                    'h' => Nav::Left,
+                    'l' => Nav::Right,
+                    'G' => return once(count.map_or(Nav::LastRow, Nav::Row), None),
+                    '0' | '^' => Nav::Home,
+                    '$' => Nav::End,
+                    _ => return NavStep::None,
+                };
+                return once(nav, count);
+            }
             _ => return NavStep::None,
         };
         NavStep::Nav(NavInput {
             nav,
-            count: 1,
+            count: count.unwrap_or(1),
             extend: k.modifiers.contains(KeyModifiers::SHIFT),
         })
     }
@@ -196,6 +269,78 @@ mod tests {
             assert_eq!(k.translate(&ev(code, mods), false), want, "{code:?}");
         }
         assert_eq!(k.translate(&ev(KeyCode::Esc, n), true), NavStep::Cancelled);
+    }
+
+    fn step(k: &mut NavKeys, code: KeyCode) -> NavStep {
+        k.translate(&ev(code, KeyModifiers::NONE), true)
+    }
+
+    fn feed(k: &mut NavKeys, keys: &str) -> NavStep {
+        keys.chars()
+            .map(|c| step(k, KeyCode::Char(c)))
+            .last()
+            .unwrap()
+    }
+
+    fn counted(nav: Nav, count: usize) -> NavStep {
+        NavStep::Nav(NavInput {
+            nav,
+            count,
+            extend: false,
+        })
+    }
+
+    #[test]
+    fn vim_translation() {
+        let mut k = NavKeys::default();
+        assert_eq!(feed(&mut k, "j"), counted(Nav::Down, 1));
+        assert_eq!(feed(&mut k, "5j"), counted(Nav::Down, 5));
+        assert_eq!(feed(&mut k, "10j"), counted(Nav::Down, 10));
+        assert_eq!(feed(&mut k, "3k"), counted(Nav::Up, 3));
+        assert_eq!(feed(&mut k, "h"), counted(Nav::Left, 1));
+        assert_eq!(feed(&mut k, "2l"), counted(Nav::Right, 2));
+        assert_eq!(feed(&mut k, "gg"), counted(Nav::FirstRow, 1));
+        assert_eq!(feed(&mut k, "G"), counted(Nav::LastRow, 1));
+        assert_eq!(feed(&mut k, "3G"), counted(Nav::Row(3), 1));
+        assert_eq!(feed(&mut k, "12gg"), counted(Nav::Row(12), 1));
+        assert_eq!(feed(&mut k, "0"), counted(Nav::Home, 1));
+        assert_eq!(feed(&mut k, "^"), counted(Nav::Home, 1));
+        assert_eq!(feed(&mut k, "$"), counted(Nav::End, 1));
+        let ctrl = |c| ev(KeyCode::Char(c), KeyModifiers::CONTROL);
+        assert_eq!(k.translate(&ctrl('d'), true), counted(Nav::HalfPageDown, 1));
+        assert_eq!(k.translate(&ctrl('u'), true), counted(Nav::HalfPageUp, 1));
+        // A count applies to the arrows too; they work as before.
+        assert_eq!(feed(&mut k, "4"), NavStep::Pending);
+        assert_eq!(step(&mut k, KeyCode::Down), counted(Nav::Down, 4));
+        assert_eq!(step(&mut k, KeyCode::Up), counted(Nav::Up, 1));
+        // The count is capped.
+        assert_eq!(feed(&mut k, "9999999j"), counted(Nav::Down, 99_999));
+        // Standard keymap: letters are not navigation.
+        let j = ev(KeyCode::Char('j'), KeyModifiers::NONE);
+        assert_eq!(k.translate(&j, false), NavStep::None);
+    }
+
+    #[test]
+    fn vim_pending_sequences() {
+        let mut k = NavKeys::default();
+        assert_eq!(feed(&mut k, "g"), NavStep::Pending);
+        assert_eq!(k.pending(), "g");
+        assert_eq!(feed(&mut k, "x"), NavStep::Cancelled);
+        assert_eq!(k.pending(), "");
+        assert_eq!(feed(&mut k, "5"), NavStep::Pending);
+        assert_eq!(feed(&mut k, "2"), NavStep::Pending);
+        assert_eq!(k.pending(), "52");
+        assert_eq!(step(&mut k, KeyCode::Esc), NavStep::Cancelled);
+        assert_eq!(k.pending(), "");
+        assert_eq!(feed(&mut k, "j"), counted(Nav::Down, 1));
+        feed(&mut k, "3g");
+        assert_eq!(k.pending(), "3g");
+        k.reset();
+        assert_eq!(k.pending(), "");
+        // A key that is no navigation drops the count.
+        feed(&mut k, "3");
+        assert_eq!(feed(&mut k, "x"), NavStep::None);
+        assert_eq!(feed(&mut k, "j"), counted(Nav::Down, 1));
     }
 
     #[test]
