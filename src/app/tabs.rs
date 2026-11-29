@@ -387,10 +387,13 @@ impl Tabs {
     }
 
     /// Turns tabs showing `path` (or a file under it, for a directory) into
-    /// unsaved consoles: the path is dropped and the buffer marked dirty.
+    /// unsaved consoles: the path is dropped, the buffer marked dirty and the
+    /// tab retitled with the next `console-N`.
     pub fn detach_path(&mut self, path: &Path) {
         for t in &mut self.tabs {
             if t.path.as_deref().is_some_and(|p| p.starts_with(path)) {
+                self.next_console += 1;
+                t.title = format!("console-{}", self.next_console);
                 t.path = None;
                 t.buffer.mark_unsaved();
             }
@@ -501,7 +504,7 @@ mod tests {
         t.detach_path(Path::new("/w/e"));
         let first = t.iter().next().unwrap();
         assert!(first.path.is_none() && first.buffer.is_dirty());
-        assert_eq!(first.title, "a.sql");
+        assert!(first.title.starts_with("console-") && first.title != "a.sql");
         let second = t.iter().nth(1).unwrap();
         assert!(second.path.is_some() && !second.buffer.is_dirty());
     }

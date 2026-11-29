@@ -63,16 +63,27 @@ fn make_db(rt: &Runtime, path: &std::path::Path) {
 
 impl TestApp {
     fn new() -> TestApp {
+        Self::build(None)
+    }
+
+    /// Like [`TestApp::new`], but `connections.toml` holds `toml` verbatim.
+    fn with_connections_toml(toml: &str) -> TestApp {
+        Self::build(Some(toml))
+    }
+
+    fn build(custom_toml: Option<&str>) -> TestApp {
         i18n::init(Locale::PtBr);
         let tmp = tempfile::tempdir().unwrap();
         let paths = AppPaths::under(tmp.path()).unwrap();
         let rt = Runtime::new().unwrap();
         let db = tmp.path().join("fixture.db");
         make_db(&rt, &db);
-        let toml = format!(
-            "[[connection]]\nid = \"c1\"\nname = \"{CONN_NAME}\"\nkind = \"sqlite\"\npath = {:?}\n",
-            db.to_str().unwrap()
-        );
+        let toml = custom_toml.map(str::to_string).unwrap_or_else(|| {
+            format!(
+                "[[connection]]\nid = \"c1\"\nname = \"{CONN_NAME}\"\nkind = \"sqlite\"\npath = {:?}\n",
+                db.to_str().unwrap()
+            )
+        });
         std::fs::write(paths.config_dir.join("connections.toml"), toml).unwrap();
         std::fs::write(paths.workspace_dir.join("a.sql"), "select 1;\n").unwrap();
         let (tx, rx) = mpsc::channel();
@@ -715,4 +726,25 @@ fn quit_mid_run_writes_cancelled_to_history_file() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].status, RunStatus::Cancelled);
     assert_eq!(entries[0].sql, LONG_QUERY);
+}
+
+#[test]
+fn connection_form_keeps_values_when_store_is_read_only() {
+    let mut t = TestApp::with_connections_toml("this is [not valid toml");
+    t.plain(KeyCode::F(2));
+    t.plain(KeyCode::Char('a'));
+    t.type_str("x1");
+    t.plain(KeyCode::Tab);
+    t.plain(KeyCode::Tab);
+    t.type_str("/tmp/x.db");
+    t.plain(KeyCode::Enter);
+    match t.app.modal() {
+        Some(Modal::ConnectionForm(f)) => {
+            assert_eq!(f.name, "x1");
+            assert_eq!(f.path, "/tmp/x.db");
+        }
+        other => panic!("{other:?}"),
+    }
+    let s = t.screen();
+    assert!(s.contains(tr(Msg::ConnectionsReadOnly)), "{s}");
 }

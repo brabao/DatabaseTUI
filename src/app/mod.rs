@@ -379,6 +379,11 @@ impl App {
                 self.submit_prompt(action, text);
             }
             ModalOutcome::SaveConnection(c) => {
+                if self.store_readonly {
+                    // Keep the form (and what was typed) open instead of losing it.
+                    self.set_status(tr(Msg::ConnectionsReadOnly), MessageLevel::Error);
+                    return Control::Continue;
+                }
                 self.modal = None;
                 let id = c.id.clone();
                 // Reached from the picker opened by F5: use it and run.
