@@ -1,7 +1,8 @@
 //! Operators over char and line ranges, the register they fill, and the
 //! other editing commands of normal mode (`J`, `r`, `~`); also their visual
-//! forms, over a [`VisualSpan`].
+//! forms, over a [`VisualSpan`] (a block's through [`super::block`]).
 
+use super::block::{self, Block};
 use super::motion::{first_non_blank, is_blank, MotionKind, Target};
 use super::VisualSpan;
 use crate::editor::buffer::{Buffer, Pos};
@@ -236,8 +237,7 @@ pub fn span_start(span: VisualSpan) -> Pos {
 
 /// The text of a visual selection, as `y` takes it: the chars (a selection
 /// ending on a line break takes it), whole lines ending in `\n`, or a
-/// block's rows joined by `\n` (each row the chars of its line between the
-/// block's columns).
+/// block's rows joined by `\n` (as [`block::yank`] takes them).
 pub fn visual_text(buf: &Buffer, span: VisualSpan) -> Register {
     match span {
         VisualSpan::Chars { start, end } => {
@@ -259,24 +259,10 @@ pub fn visual_text(buf: &Buffer, span: VisualSpan) -> Register {
                 kind: RegisterKind::Line,
             }
         }
-        VisualSpan::Block {
-            first,
-            last,
-            left,
-            right,
-        } => {
-            let rows: Vec<String> = (first..=last.min(buf.line_count() - 1))
-                .map(|l| {
-                    let line = buf.line(l);
-                    let n = right.map_or(usize::MAX, |r| r.saturating_sub(left) + 1);
-                    line.chars().skip(left).take(n).collect()
-                })
-                .collect();
-            Register {
-                text: rows.join("\n"),
-                kind: RegisterKind::Block,
-            }
-        }
+        VisualSpan::Block { .. } => Register {
+            text: block::yank(buf, &Block::from(span)).join("\n"),
+            kind: RegisterKind::Block,
+        },
     }
 }
 
@@ -284,9 +270,9 @@ pub fn visual_text(buf: &Buffer, span: VisualSpan) -> Register {
 /// makes for a motion (no linewise promotion; an end on a line break,
 /// including an empty line, takes it). Chars: the cursor ends at the start
 /// (a yank, delete or change); lines: as `dd`/`cc`, a yank at column 0 of
-/// the first line, the undo step starting there. Returns the text taken, or
-/// `None` for an empty selection (an empty buffer). A block is not handled
-/// here (nothing happens).
+/// the first line, the undo step starting there; a block: the cursor at
+/// its top-left corner ([`block::delete`]). Returns the text taken, or
+/// `None` for an empty selection (an empty buffer).
 pub fn apply_visual(buf: &mut Buffer, op: Operator, span: VisualSpan) -> Option<Register> {
     let start = span_start(span);
     match span {
@@ -306,7 +292,22 @@ pub fn apply_visual(buf: &mut Buffer, op: Operator, span: VisualSpan) -> Option<
             })
         }
         VisualSpan::Lines { first, last } => lines(buf, op, first, last, start, start),
-        VisualSpan::Block { .. } => None,
+        VisualSpan::Block { .. } => {
+            buf.set_cursor(start);
+            if buf.len_chars() == 0 {
+                return None;
+            }
+            let b = Block::from(span);
+            let rows = if op == Operator::Yank {
+                block::yank(buf, &b)
+            } else {
+                block::delete(buf, &b)
+            };
+            Some(Register {
+                text: rows.join("\n"),
+                kind: RegisterKind::Block,
+            })
+        }
     }
 }
 
@@ -315,15 +316,20 @@ pub fn apply_visual(buf: &mut Buffer, op: Operator, span: VisualSpan) -> Option<
 /// their own between the two halves of the line (the cursor on the first
 /// non-blank of the first one put), chars where the selection was (the
 /// cursor as [`put`] leaves it); over lines, the text (chars too) takes
-/// their place as whole lines, the cursor on the first non-blank. Returns
-/// the text replaced. One edit, its undo step starting at the selection's
-/// start. A block is not handled here (nothing happens).
+/// their place as whole lines, the cursor on the first non-blank. Over a
+/// block, as vim 9 does: a block takes its place (the cursor at its
+/// corner); one line of chars replaces it on every line that reaches its
+/// left column (the cursor on the last char put on the first line); lines
+/// go below it (above it for `P`, `before`), the cursor on the first
+/// non-blank; other chars go in at its corner, the cursor there. Returns
+/// the text replaced. Its undo step starts at the selection's start.
 pub fn put_over(
     buf: &mut Buffer,
     span: VisualSpan,
     text: &str,
     kind: RegisterKind,
     count: usize,
+    before: bool,
 ) -> Option<Register> {
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
     let count = count.max(1);
@@ -372,7 +378,71 @@ pub fn put_over(
             });
             Some(taken)
         }
-        VisualSpan::Block { .. } => None,
+        VisualSpan::Block { .. } => {
+            put_over_block(buf, Block::from(span), &text, kind, count, before);
+            Some(taken)
+        }
+    }
+}
+
+/// [`put_over`] for a block (see there).
+fn put_over_block(
+    buf: &mut Buffer,
+    b: Block,
+    text: &str,
+    kind: RegisterKind,
+    count: usize,
+    before: bool,
+) {
+    let corner = Pos {
+        line: b.first,
+        col: b.left,
+    };
+    block::delete(buf, &b);
+    match kind {
+        RegisterKind::Block => block::paste(buf, corner, &block::rows(text, count)),
+        RegisterKind::Char if !text.contains('\n') => {
+            let s = text.repeat(count);
+            for l in b.first..=b.last.min(buf.line_count() - 1) {
+                if buf.line_len(l) >= b.left {
+                    let a = buf.char_index(Pos {
+                        line: l,
+                        col: b.left,
+                    });
+                    buf.replace_chars(a, a, &s, a);
+                }
+            }
+            let n = s.chars().count();
+            buf.set_cursor(Pos {
+                line: b.first,
+                col: b.left + n.saturating_sub(1),
+            });
+        }
+        RegisterKind::Line => {
+            let body = text.strip_suffix('\n').unwrap_or(text);
+            let unit = vec![body; count].join("\n");
+            let line = if before {
+                let at = buf.char_index(Pos {
+                    line: b.first,
+                    col: 0,
+                });
+                buf.replace_chars(at, at, &format!("{unit}\n"), at);
+                b.first
+            } else {
+                let last = b.last.min(buf.line_count() - 1);
+                let at = line_end(buf, last);
+                buf.replace_chars(at, at, &format!("\n{unit}"), at + 1);
+                last + 1
+            };
+            buf.set_cursor(Pos {
+                line,
+                col: first_non_blank(buf, line),
+            });
+        }
+        RegisterKind::Char => {
+            let at = buf.char_index(corner);
+            buf.replace_chars(at, at, &text.repeat(count), at);
+        }
     }
 }
 
@@ -388,15 +458,15 @@ pub enum Case {
 }
 
 /// Maps every char of a charwise or linewise selection but its line breaks
-/// through `f`, as one edit (none when nothing changes); the cursor ends at
-/// the selection's start, where the undo step starts too. A block is not
-/// handled here.
+/// through `f`, as one edit (none when nothing changes; a block: one per
+/// line); the cursor ends at the selection's start, where the undo step
+/// starts too.
 fn map_span(buf: &mut Buffer, span: VisualSpan, f: impl Fn(char) -> char) {
     let start = span_start(span);
     let (a, b) = match span {
         VisualSpan::Chars { start, end } => char_range(buf, start, end),
         VisualSpan::Lines { last, .. } => (buf.char_index(start), line_end(buf, last)),
-        VisualSpan::Block { .. } => return,
+        VisualSpan::Block { .. } => return block::map_chars(buf, &Block::from(span), f),
     };
     buf.set_cursor(start);
     let old = buf.slice_chars(a, b);
@@ -431,12 +501,25 @@ pub fn replace_span(buf: &mut Buffer, span: VisualSpan, ch: char) {
 /// `P`) with the cursor on the last char put, or on the first when the text
 /// spans lines; lines go below (above) the cursor's line, also when it is
 /// the last line without a line break, the cursor on the first non-blank of
-/// the first line put. A block is put as chars. One edit.
+/// the first line put; a block goes in as [`block::paste`] puts it, from
+/// the column after the cursor (at it for `P`, or on an empty line), the
+/// cursor at its corner. One edit (a block: one per line).
 pub fn put(buf: &mut Buffer, text: &str, kind: RegisterKind, before: bool, count: usize) {
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
     let count = count.max(1);
     let cur = buf.cursor();
-    if kind == RegisterKind::Line {
+    if kind == RegisterKind::Block {
+        let col = if before || buf.line_len(cur.line) == 0 {
+            cur.col
+        } else {
+            cur.col + 1
+        };
+        let at = Pos {
+            line: cur.line,
+            col,
+        };
+        block::paste(buf, at, &block::rows(&text, count));
+    } else if kind == RegisterKind::Line {
         let body = text.strip_suffix('\n').unwrap_or(&text);
         let unit = vec![body; count].join("\n");
         let line = if before {

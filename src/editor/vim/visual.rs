@@ -1,6 +1,6 @@
-//! Visual mode (charwise and linewise; the block in a later step): the
-//! selection between the anchor and the cursor, its keys, the commands on
-//! it, `gv`, and the shape `.` takes again.
+//! Visual mode (charwise, linewise and block): the selection between the
+//! anchor and the cursor, its keys, the commands on it, `gv`, and the
+//! shape `.` takes again. The block's edits live in [`super::block`].
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -141,7 +141,8 @@ impl Vim {
     }
 
     /// Visual mode's commands on the selection (Decision 13); anything else
-    /// is ignored. Counts make no difference here, except to `p`/`P`.
+    /// is ignored. Counts make no difference here, except to `p`/`P` and
+    /// the block's `I`/`A`.
     fn visual_command(
         &mut self,
         sh: &mut VimShared,
@@ -151,6 +152,13 @@ impl Vim {
         let plain = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let ctrl_only = key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT);
+        if key.code == KeyCode::Char('v') && ctrl_only {
+            self.clear_pending();
+            self.switch_visual(buf, Mode::VisualBlock);
+            return VimOutcome::Handled;
+        }
         let KeyCode::Char(c) = key.code else {
             self.clear_pending();
             return VimOutcome::Handled;
@@ -174,6 +182,26 @@ impl Vim {
         match c {
             'v' => self.switch_visual(buf, Mode::Visual),
             'V' => self.switch_visual(buf, Mode::VisualLine),
+            // In a block, `O` goes to the other corner of the same line.
+            'O' if self.mode == Mode::VisualBlock => {
+                let cur = buf.cursor();
+                let anchor = self.anchor;
+                self.anchor = clamp_visual_pos(
+                    buf,
+                    Pos {
+                        line: anchor.line,
+                        col: cur.col,
+                    },
+                );
+                buf.set_cursor(clamp_visual_pos(
+                    buf,
+                    Pos {
+                        line: cur.line,
+                        col: anchor.col,
+                    },
+                ));
+                self.curswant = None;
+            }
             'o' | 'O' => {
                 let cur = buf.cursor();
                 buf.set_cursor(self.anchor);
@@ -183,6 +211,11 @@ impl Vim {
             'd' | 'x' => return self.visual_operate(sh, buf, Operator::Delete),
             'c' | 's' => return self.visual_operate(sh, buf, Operator::Change),
             'y' => return self.visual_operate(sh, buf, Operator::Yank),
+            'I' | 'A' if self.mode == Mode::VisualBlock => {
+                if let Some(span) = self.take_visual(buf) {
+                    self.start_block_insert(buf, span, c == 'A', n);
+                }
+            }
             'p' | 'P' => {
                 // The selection is replaced when the text arrives; until
                 // then the cursor rests as in normal mode.
@@ -328,7 +361,11 @@ impl Vim {
         {
             buf.set_cursor(cur);
         }
-        self.finish_operator(sh, buf, op, taken)
+        let out = self.finish_operator(sh, buf, op, taken);
+        if op == Operator::Change && matches!(span, VisualSpan::Block { .. }) {
+            self.start_block_change(buf, span);
+        }
+        out
     }
 
     /// Runs `f` over the selection (leaving visual mode) as one undo step,
