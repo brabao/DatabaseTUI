@@ -61,6 +61,17 @@ All visible text goes through `src/i18n.rs`; never put string literals in UI cod
    rejects a missing one.
 3. Use `tr(Msg::...)`, or `trf` for `{name}` placeholders.
 
+## Adding or changing a shortcut
+
+Shortcuts live in `src/app/keys.rs` (see "Actions and key bindings" in
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)).
+
+1. Add an `Action` variant, list it in `Action::ALL` and give it a title in
+   `Action::title` (a `Msg` with both translations).
+2. Add a `Binding` to `BINDINGS` with its scope, and handle the action in `App::dispatch`.
+3. Update the shortcut tables in `README.md` and `docs/README.pt-BR.md`; the
+   `readme_shortcuts` tests fail when a binding is missing from them.
+
 ## License
 
 By contributing you agree that your work is dual licensed under MIT OR Apache-2.0.

@@ -17,8 +17,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Execution history in the Output panel, persisted in `history.sqlite` (5,000 entries).
 - Help dialog and status bar generated from the global shortcut table.
 - `scripts/demo-db.sh` and `examples/demo_db.rs` to create a demo SQLite database.
-- One Result tab per statement of a multi-statement run that returns rows or fails,
-  switched with `[` / `]`.
+- Milestone M2, editor and result productivity:
+  - One Result tab per statement of a multi-statement run that returns rows or fails,
+    switched with `[` / `]`.
+  - Command palette (`Ctrl+P`) with fuzzy matching over every action.
+  - Range selection in the Result grid (`Shift`+movement, `Ctrl+A`) and copy (`y`,
+    `Ctrl+C`; `Y` to choose the format) in eight formats: CSV, TSV, JSON, JSON Lines,
+    Markdown, SQL INSERT, HTML and aligned text.
+  - System clipboard through OSC 52 and `arboard`, with `clipboard = "auto" | "osc52" |
+    "system"` in `config.toml`; `Ctrl+V` pastes from the system clipboard.
+  - Export of a result to a file (`e`), written in the background through a `.part`
+    file; "all rows" re-runs a read-only query on a new connection and streams it.
+  - Text viewer (`Enter`) for the whole value of a cell and for the SQL of an Output
+    entry, with line wrapping and pretty-printed JSON.
+  - Output: filter by current tab or the tab's connection (`f`), search (`/`), view the
+    full SQL (`v`) and copy it (`y`).
+  - Find and replace in the editor (`Ctrl+F`, `Ctrl+H`) with case, whole-word and regex
+    options and replace-all as one undo step.
+  - `config.toml` settings (`language`, `clipboard`, `[editor]`) and `.editorconfig`
+    support (`indent_style`, `indent_size`, `tab_width`, `insert_final_newline`,
+    `trim_trailing_whitespace`) for files in the workspace.
+  - Files remember their connection (`file-connections.toml`).
+  - Session restore (`session.toml`: tabs, connections, cursors, panels) and automatic
+    drafts of unsaved tabs (`drafts/`), recovered after a crash.
+  - Documentation of every M2 feature in the READMEs, plus a test that keeps the README
+    shortcut tables in sync with the binding table.
 
 ### Changed
 
@@ -28,6 +51,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The help dialog also lists the Files, Databases and Output keys, and scrolls.
 - The Output shows the date of entries from previous days.
 - The minimum supported Rust version is declared (`rust-version = "1.94"`).
+- Global shortcuts, help and status bar come from a single `Action` enum and binding
+  table (`app::keys`); the help also lists the Result and Output keys.
+- Quitting asks for confirmation only for unsaved file tabs; consoles are kept by the
+  session.
+- `ResultSet` keeps its rows and columns private, so the column-width cache cannot be
+  bypassed.
 
 ### Fixed
 
@@ -45,3 +74,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A paged query recorded in the Output at its first page is updated with its final
   outcome (row count, error, or stop), and a write with `RETURNING` followed by other
   statements records its rows affected instead of the rows shown.
+- Plain-letter shortcuts match case-sensitively (`f` is not `F`).
+- The Output entry of a paged query discarded by a new run or by closing the tab is
+  updated with the rows loaded so far.
+- Pretty-printed JSON in the value viewer keeps the original text for copying.
+- Export never re-runs a write (only read-only statements) and refuses a destination
+  whose `.part` file is busy.
+- Drafts are kept on exits that were not confirmed, orphan drafts are kept, and session
+  warnings are not lost.
+- The connection picker scrolls, the connection form keeps typed values when the store
+  is read-only, a detached tab no longer keeps the file's title, CI no longer cancels
+  runs on `main`, and workspace writes fsync the parent directory.
+
+### Known limitations
+
+- `Ctrl+Backspace` arrives as `Ctrl+H` in many terminals and opens Replace.
+- "Export all" re-runs only read-only statements on a new connection.
+- With the system clipboard in use, a very large copy is formatted synchronously.
+- OSC 52 copies are capped at 1,000,000 base64 bytes (tmux needs `set -g
+  set-clipboard on`).
+- `trim_trailing_whitespace` also trims inside multi-line SQL string literals.
+- A `.part` file left by a crash blocks exporting to that file until it is removed.

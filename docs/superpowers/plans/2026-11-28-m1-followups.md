@@ -3,13 +3,13 @@
 These items came out of the M1 task reviews and the final whole-branch review. None of them blocks M1. Each line names the milestone where it should be handled. Where a line says `<file>:<line>`, the line number is a hint as of the end of M1.
 
 ## Before / during M2
-- **Output history accuracy (R13 edge cases).** A result of exactly 500 rows can be recorded as `500+`. A paged `… RETURNING` write is recorded with `rows = 500` instead of its real `rows_affected`. An error that happens after the first page is not recorded. Suggested model: record the entry at the first page, then update it with the final outcome.
-- **Non-last statements (R16).** While a non-last statement is running and has already filled its first page, the tab shows no `▶` and `FetchMore` is still honoured. Fix by sending an "is last statement" hint to the app, or by ignoring `FetchMore` in FirstPage mode.
-- **Grid data access.** `ResultSet.rows` and `ResultSet.columns` are `pub`, so code can push rows directly and bypass the column-width cache. Make them private before export (M2) starts touching result sets.
-- **Superseded runs.** Three small gaps: a race when the last rows of a page are still queued at the moment the run is superseded; synthesized durations include time spent idle; runs evicted by `MAX_STALE` are never recorded.
-- **UX gaps.** The connection picker does not scroll. The connection form loses the typed values when the connection store is read-only. A tab detached from its file keeps the file's title.
-- **CI.** `cancel-in-progress` also cancels runs on pushes to `main`. Use `${{ github.event_name == 'pull_request' }}` instead.
-- **Workspace writes.** No fsync on the parent directory after the atomic rename.
+- **Output history accuracy (R13 edge cases).** A result of exactly 500 rows can be recorded as `500+`. A paged `… RETURNING` write is recorded with `rows = 500` instead of its real `rows_affected`. An error that happens after the first page is not recorded. Suggested model: record the entry at the first page, then update it with the final outcome. **Resolved in M2:** an entry is recorded at the first page and updated with its final outcome (count, error or stop).
+- **Non-last statements (R16).** While a non-last statement is running and has already filled its first page, the tab shows no `▶` and `FetchMore` is still honoured. Fix by sending an "is last statement" hint to the app, or by ignoring `FetchMore` in FirstPage mode. **Resolved in M2:** the tab keeps `▶` while later statements run and `FetchMore` is ignored for a non-last query.
+- **Grid data access.** `ResultSet.rows` and `ResultSet.columns` are `pub`, so code can push rows directly and bypass the column-width cache. Make them private before export (M2) starts touching result sets. **Resolved in M2:** `ResultSet.rows` and `.columns` are private (`columns()` and accessors).
+- **Superseded runs.** Three small gaps: a race when the last rows of a page are still queued at the moment the run is superseded; synthesized durations include time spent idle; runs evicted by `MAX_STALE` are never recorded. **Partly resolved in M2:** the entry of a paged run discarded by a new run or a close is updated with the rows loaded so far; the race, the idle-time durations and `MAX_STALE` evictions remain open.
+- **UX gaps.** The connection picker does not scroll. The connection form loses the typed values when the connection store is read-only. A tab detached from its file keeps the file's title. **Resolved in M2** (picker scroll, read-only form, detached title).
+- **CI.** `cancel-in-progress` also cancels runs on pushes to `main`. Use `${{ github.event_name == 'pull_request' }}` instead. **Resolved in M2.**
+- **Workspace writes.** No fsync on the parent directory after the atomic rename. **Resolved in M2.**
 
 ## M3 (vim)
 - **Buffer.** Add an undo-group/transaction API (needed for `.` and visual-block insert) and restore the selection on undo. Also: PageUp/PageDown edge behaviour, `LineStart` on a whitespace-only line, and tests for `extend_selection_to` and `set_tab_width`.
@@ -34,7 +34,7 @@ These items came out of the M1 task reviews and the final whole-branch review. N
 - **Foreign keys to an implicit primary key** (SQLite `REFERENCES t`) show an empty target column. Resolve the parent table's primary key.
 
 ## M8 (polish)
-- **Actions.** Introduce an `Action` enum and a single binding table. Today `GLOBAL_KEYS` (labels) and `App::global_key` (dispatch) are two sources of truth. Do this before the command palette (M2) and key remapping.
+- **Actions.** Introduce an `Action` enum and a single binding table. Today `GLOBAL_KEYS` (labels) and `App::global_key` (dispatch) are two sources of truth. Do this before the command palette (M2) and key remapping. **Resolved in M2:** `Action` enum and `BINDINGS` table in `app::keys` (the Files and Databases panels still keep their keys in the widgets, listed in `PANEL_KEYS`; that migration is planned for M3).
 - **Unicode.** Combining marks are dropped in the editor (this affects pt-BR text pasted in NFD form). Bidi and format characters are not sanitized. `fit` is wrong for ZWJ/VS16 emoji.
 - **Large files.** The editor re-tokenizes the whole text on every keystroke, and `statement_at` scans the whole buffer.
 - **Smaller items.**
