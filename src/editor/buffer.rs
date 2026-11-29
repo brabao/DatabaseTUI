@@ -68,6 +68,25 @@ struct Step {
     anchor_before: Option<Pos>,
 }
 
+/// Where an undone or redone step starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepStart {
+    /// Char index where the step's first change is: the text before it is
+    /// the same before and after the step.
+    pub at: usize,
+    /// The cursor from before the step.
+    pub cursor_before: Pos,
+}
+
+impl StepStart {
+    fn of(step: &Step) -> Self {
+        Self {
+            at: step.edits.iter().map(|e| e.at).min().unwrap_or(0),
+            cursor_before: step.cursor_before,
+        }
+    }
+}
+
 /// Display width of `c` in cells; control chars count as one cell.
 fn cell_width(c: char) -> usize {
     c.width().unwrap_or(1)
@@ -673,34 +692,44 @@ impl Buffer {
     /// Undoes the last step, restoring the cursor and selection it started
     /// from; returns `false` if there is nothing to undo.
     pub fn undo(&mut self) -> bool {
+        self.undo_step().is_some()
+    }
+
+    /// [`Buffer::undo`], also saying where the undone step starts (for an
+    /// editor that places the cursor itself, like vim's `u`).
+    pub fn undo_step(&mut self) -> Option<StepStart> {
         self.close_for_history();
-        let Some(step) = self.undo.pop() else {
-            return false;
-        };
+        let step = self.undo.pop()?;
         for e in step.edits.iter().rev() {
             self.apply_swap(e, false);
         }
         self.cursor = self.clamp(step.cursor_before);
         self.anchor = step.anchor_before.map(|a| self.clamp(a));
         self.desired_col = None;
+        let start = StepStart::of(&step);
         self.redo.push(step);
-        true
+        Some(start)
     }
 
     /// Redoes the last undone step; returns `false` if there is nothing to redo.
     pub fn redo(&mut self) -> bool {
+        self.redo_step().is_some()
+    }
+
+    /// [`Buffer::redo`], also saying where the redone step starts (for an
+    /// editor that places the cursor itself, like vim's `Ctrl+r`).
+    pub fn redo_step(&mut self) -> Option<StepStart> {
         self.close_for_history();
-        let Some(step) = self.redo.pop() else {
-            return false;
-        };
+        let step = self.redo.pop()?;
         for e in &step.edits {
             self.apply_swap(e, true);
         }
         self.cursor = self.clamp(step.cursor_after);
         self.anchor = None;
         self.desired_col = None;
+        let start = StepStart::of(&step);
         self.undo.push(step);
-        true
+        Some(start)
     }
 
     /// True if the text differs from the last saved state.
@@ -1125,6 +1154,29 @@ mod tests {
         b.insert_tab();
         assert_eq!(b.text(), "  ");
         assert_eq!(b.tab_width(), 4);
+    }
+
+    #[test]
+    fn undo_and_redo_steps_say_where_they_start() {
+        let mut b = Buffer::from_text("abc\ndef");
+        b.set_cursor(p(1, 2));
+        b.begin_group();
+        b.replace_chars(5, 6, "", 5);
+        b.replace_chars(1, 2, "X", 2);
+        b.end_group();
+        assert_eq!(b.text(), "aXc\ndf");
+        let want = StepStart {
+            at: 1,
+            cursor_before: p(1, 2),
+        };
+        assert_eq!(b.undo_step(), Some(want));
+        assert_eq!((b.text().as_str(), b.cursor()), ("abc\ndef", p(1, 2)));
+        assert_eq!(b.redo_step(), Some(want));
+        assert_eq!(b.text(), "aXc\ndf");
+        assert_eq!(b.redo_step(), None);
+        assert!(b.undo());
+        assert!(!b.undo());
+        assert_eq!(b.undo_step(), None);
     }
 
     #[test]

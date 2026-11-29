@@ -102,7 +102,8 @@ fn skeleton() {
         ("a|b", "l", "a|b"),
         ("|a\nbc", "jl", "a\nb|c"),
         ("|ab", "ixy<BS><Esc>", "|xab"),
-        ("|ab", "x", "|ab"),
+        // `x` exists since the operators (plan ruling R2).
+        ("|ab", "x", "|b"),
         // Esc/Ctrl+C never go past column 0; `a` on an empty line.
         ("|ab", "i<Esc>", "|ab"),
         ("a|b", "i<C-c>", "|ab"),
@@ -382,6 +383,314 @@ fn edge_cases_never_panic() {
                         "{text:?} {line},{col} {seq}: {c:?}"
                     );
                     assert_eq!(buf.text(), text);
+                }
+            }
+        }
+    }
+    operators_at_edges();
+}
+
+#[test]
+fn operators() {
+    for (start, notation, want) in [
+        // words
+        ("foo |bar baz", "dw", "foo |baz"),
+        ("foo |bar", "dw", "foo| "),
+        ("foo |bar\nbaz", "dw", "foo| \nbaz"),
+        ("|foo bar", "cwX<Esc>", "|X bar"),
+        ("|foo bar", "de", "| bar"),
+        ("a |b c d", "d2w", "a |d"),
+        ("a |b c d", "2dw", "a |d"),
+        ("|a b c d e f g", "2d3w", "|g"),
+        // lines
+        ("a\n|b\nc", "dd", "a\n|c"),
+        ("a\nb\n|c", "dd", "a\n|b"),
+        ("|a", "dd", "|"),
+        ("|a\nb\nc\nd", "2dd", "|c\nd"),
+        ("|a\nb\nc\nd", "dj", "|c\nd"),
+        ("a\nb\n|c", "dk", "|a"),
+        ("a\n|b\nc", "dG", "|a"),
+        ("a\n|b\nc", "dgg", "|c"),
+        ("  x\n|y", "kccz<Esc>", "  |z\ny"),
+        ("|a\nb\n\nc", "d}", "|\nc"),
+        // end of line and chars
+        ("ab|cd", "D", "a|b"),
+        ("ab|cd", "CX<Esc>", "ab|X"),
+        ("|abc", "x", "|bc"),
+        ("|abc", "3x", "|"),
+        ("ab|c", "x", "a|b"),
+        ("a|bc", "X", "|bc"),
+        ("|abc", "sX<Esc>", "|Xbc"),
+        ("(a|, b)", "dt)", "(a|)"),
+        ("(|a, b)", "df,", "(| b)"),
+        ("|(a) b", "d%", "| b"),
+        // join, replace, case
+        ("|a\n  b\nc", "J", "a| b\nc"),
+        ("|a\nb\nc", "3J", "a b| c"),
+        ("|a", "J", "|a"),
+        ("|abc", "rx", "|xbc"),
+        ("|abc", "3rx", "xx|x"),
+        ("|abc", "5rx", "|abc"),
+        ("|aBc", "~", "A|Bc"),
+        ("|aBc", "3~", "Ab|C"),
+        // insert
+        ("|a", "oX<Esc>", "a\n|X"),
+        ("|a", "OX<Esc>", "|X\na"),
+        ("  |a", "oX<Esc>", "  a\n  |X"),
+        ("a|bc", "iX<Esc>", "a|Xbc"),
+        ("a|bc", "aX<Esc>", "ab|Xc"),
+        ("  a|bc", "IX<Esc>", "  |Xabc"),
+        ("  a|bc", "AX<Esc>", "  abc|X"),
+        ("|", "3ix<Esc>", "xx|x"),
+        ("|", "2oa<Esc>", "\na\n|a"),
+        // undo / redo
+        ("|foo bar", "dwu", "|foo bar"),
+        ("|foo bar", "dwu<C-r>", "|bar"),
+        ("|foo bar", "ciwX<Esc>u", "|foo bar"),
+        ("|abc", "3xu", "|abc"),
+        ("|abc", "d<Esc>x", "|bc"),
+        // The brief lists `("|a", "99999999dd", "|")`, but vim's `{n}dd`
+        // fails on the last line (`cursor_down` cannot move): nothing
+        // changes. From an earlier line the count stops at the last line.
+        ("|a", "99999999dd", "|a"),
+        ("|a\nb", "99999999dd", "|"),
+        ("a\n|b\nc", "99999999dd", "|a"),
+    ] {
+        case(start, notation, want);
+    }
+}
+
+#[test]
+fn operator_edges() {
+    for (start, notation, want) in [
+        // An empty line: `$` has no char to take, nothing joins.
+        ("a\n|\nb", "D", "a\n|\nb"),
+        ("a\n|\nb", "d$", "a\n|\nb"),
+        ("a\n|\nb", "CX<Esc>", "a\n|X\nb"),
+        ("a\n|\nb", "x", "a\n|\nb"),
+        ("a\n|\nb", "sX<Esc>", "a\n|X\nb"),
+        ("a\n|\nb", "rx", "a\n|\nb"),
+        ("a\n|\nb", "~", "a\n|\nb"),
+        // `}` at the end of the text acts on the rest of it.
+        ("a\nb|c", "d}", "a\n|b"),
+        ("a\n|bc", "d}", "a\n|"),
+        ("a\nb|c", "c}X<Esc>", "a\nb|X"),
+        ("ab|c", "d{", "|c"),
+        // `cw` on a blank acts as `dw`; on a word's last char it keeps to it.
+        ("a|  b", "cwX<Esc>", "a|Xb"),
+        ("a|b c", "cwX<Esc>", "a|X c"),
+        ("|a b", "cwX<Esc>", "|X b"),
+        ("|foo bar baz", "c2wX<Esc>", "|X baz"),
+        ("|a.b c", "cWX<Esc>", "|X c"),
+        // `dw` at the end of the text, and across lines.
+        ("ab|c", "dw", "a|b"),
+        ("a |b\nc d", "d2w", "a |d"),
+        ("|foo\n\nbar", "dw", "|\n\nbar"),
+        // `:h exclusive`: ending in column 0 of a later line.
+        ("a|b\ncd", "dj", "|"),
+        ("x a|b\n\ncd", "d}", "x |a\n\ncd"),
+        ("  |a\n  b\n\nc", "d}", "|\nc"),
+        // `c` over lines keeps the first line's indentation.
+        ("  a\n|  b\nc", "cjX<Esc>", "  a\n  |X"),
+        ("  |a", "SX<Esc>", "  |X"),
+        // a failed motion cancels the operator
+        ("|abc", "dfz", "|abc"),
+        ("|abc", "dj", "|abc"),
+        ("a\n|b", "2dd", "a\n|b"),
+        ("|abc", "dqx", "|bc"),
+        // join: leading blanks go, `)` and empty lines get no space
+        ("|a \nb", "J", "a |b"),
+        ("|a\n)", "J", "a|)"),
+        ("|a\n\nb", "3J", "a| b"),
+        ("|a\nb", "5J", "a| b"),
+        ("|\nb", "J", "|b"),
+        // replace with a line break, toggle case of non-ASCII
+        ("a|bc", "r<CR>", "a\n|c"),
+        ("|ação", "4~", "AÇÃ|O"),
+        // counted inserts
+        ("|ab", "2Ax<Esc>", "abx|x"),
+        ("|b", "3Oa<Esc>", "a\na\n|a\nb"),
+        ("|ab", "2ixy<BS>z<Esc>", "xzx|zab"),
+        ("|a", "3o<Esc>", "a\n\n\n|"),
+        ("  |a", "2Ox<Esc>", "  x\n  |x\n  a"),
+        // Cursor keys drop the count (the typing is no longer one run).
+        ("|ab", "3ix<Left><Esc>", "|xab"),
+        // `u`/`Ctrl+r` with a count, and at the start of the change.
+        ("|a b c", "dwdw2u", "|a b c"),
+        ("|a b c", "dwdwuu2<C-r>", "|c"),
+        // vim: the first changed line, at its first non-blank.
+        ("a\nb\n|c", "dku", "a\n|b\nc"),
+        ("a|bc", "Xu<C-r>", "b|c"),
+        ("a\n|b\nc", "ddu<C-r>", "a\n|c"),
+    ] {
+        case(start, notation, want);
+    }
+}
+
+#[test]
+fn registers() {
+    let mut sh = VimShared::default();
+    let (_, _, out) = run_with(&mut sh, "|a\nb", "yy");
+    assert_eq!(
+        sh.register,
+        Register {
+            text: "a\n".into(),
+            kind: RegisterKind::Line
+        }
+    );
+    assert_eq!(out.last(), Some(&VimOutcome::Copied("a\n".into())));
+    let reg = |start: &str, notation: &str| {
+        let mut sh = VimShared::default();
+        let (got, _, out) = run_with(&mut sh, start, notation);
+        assert_eq!(
+            out.last(),
+            Some(&VimOutcome::Copied(sh.register.text.clone())),
+            "{start:?} + {notation:?}"
+        );
+        (got, sh.register.text, sh.register.kind)
+    };
+    assert_eq!(
+        reg("|foo bar", "yw"),
+        ("|foo bar".into(), "foo ".into(), RegisterKind::Char)
+    );
+    assert_eq!(
+        reg("a b|c", "yb"),
+        ("a |bc".into(), "b".into(), RegisterKind::Char)
+    );
+    assert_eq!(
+        reg("|abc", "x"),
+        ("|bc".into(), "a".into(), RegisterKind::Char)
+    );
+    assert_eq!(
+        reg("|a\nb", "dd"),
+        ("|b".into(), "a\n".into(), RegisterKind::Line)
+    );
+    assert_eq!(
+        reg("|a\nb", "cw"),
+        ("|\nb".into(), "a".into(), RegisterKind::Char)
+    );
+    assert_eq!(
+        reg("a\nb|c", "y}"),
+        ("a\nb|c".into(), "c".into(), RegisterKind::Char)
+    );
+    assert_eq!(
+        reg("x\n|a\nb", "2Y"),
+        ("x\n|a\nb".into(), "a\nb\n".into(), RegisterKind::Line)
+    );
+    assert_eq!(
+        reg("x\n  |a\nb", "yj"),
+        ("x\n  |a\nb".into(), "  a\nb\n".into(), RegisterKind::Line)
+    );
+    assert_eq!(
+        reg("x\n  a\n|b", "yk"),
+        ("x\n|  a\nb".into(), "  a\nb\n".into(), RegisterKind::Line)
+    );
+    // Nothing to take: the register keeps its text and nothing is copied.
+    let mut sh = VimShared::default();
+    sh.register.text = "keep".into();
+    let (_, _, out) = run_with(&mut sh, "a\n|\nb", "D");
+    assert_eq!(sh.register.text, "keep");
+    assert!(!out.iter().any(|o| matches!(o, VimOutcome::Copied(_))));
+}
+
+#[test]
+fn changes_are_one_undo_group() {
+    for (start, notation) in [
+        ("|foo bar", "cwX<Esc>"),
+        ("|foo bar", "ccX<CR>Y<Esc>"),
+        ("|a\nb", "3oX<Esc>"),
+        ("|a\nb", "J"),
+        ("|abc", "3~"),
+        ("|abc", "2rx"),
+        ("|  a", "SX<Esc>"),
+    ] {
+        let (mut buf, vim, _) = run_buf(&mut VimShared::default(), start, notation);
+        assert!(!buf.in_group(), "{start:?} + {notation:?}");
+        assert_eq!(vim.mode(), Mode::Normal);
+        assert!(buf.undo());
+        assert_eq!(marked(&buf).replace('|', ""), start.replace('|', ""));
+        assert!(!buf.undo(), "{start:?} + {notation:?}: more than one step");
+    }
+}
+
+#[test]
+fn operator_pending_state() {
+    let mut buf = buffer("|abc");
+    let mut sh = VimShared::default();
+    let mut vim = Vim::default();
+    feed(&mut vim, &mut sh, &mut buf, "2d3");
+    assert_eq!(vim.pending_keys(), "2d3");
+    assert_eq!(vim.cursor_shape(), CursorShape::Underline);
+    feed(&mut vim, &mut sh, &mut buf, "<Esc>");
+    assert_eq!(
+        (vim.pending_keys().as_str(), vim.cursor_shape()),
+        ("", CursorShape::Block)
+    );
+    feed(&mut vim, &mut sh, &mut buf, "r");
+    assert_eq!(vim.cursor_shape(), CursorShape::Underline);
+    feed(&mut vim, &mut sh, &mut buf, "<Esc>l");
+    assert_eq!(marked(&buf), "a|bc");
+}
+
+#[test]
+fn curswant_survives_a_failed_motion() {
+    case("|abc\nx\nabcd", "$lj", "abc\n|x\nabcd");
+    case("|abc\nx\nabcd", "$ljj", "abc\nx\nabc|d");
+}
+
+#[test]
+fn count_too_large() {
+    let typed = "x".repeat(101);
+    let (got, mode, out) = run("|", &format!("99999i{typed}<Esc>"));
+    assert_eq!(got.replace('|', ""), typed);
+    assert_eq!(mode, Mode::Normal);
+    assert!(out.contains(&VimOutcome::Error(
+        crate::i18n::tr(Msg::VimCountTooLarge).to_string()
+    )));
+    let (got, _, _) = run("|a", "123456789x");
+    assert_eq!(got, "|");
+    // Digits past the cap are ignored: the count is 12345.
+    let text = "y".repeat(12_346);
+    let (got, _, _) = run(&format!("|{text}"), "123456789x");
+    assert_eq!(got, "|y");
+}
+
+/// The operator half of [`edge_cases_never_panic`]: every edit at every
+/// position of the edge texts keeps the cursor in the text, ends in normal
+/// mode with no undo group open, and one `u` brings the text back.
+fn operators_at_edges() {
+    let seqs = [
+        "dw", "de", "db", "dd", "cc<Esc>", "yy", "D", "C<Esc>", "x", "X", "J", "r!", "~",
+        "cw<Esc>", "d}", "d{", "y}", "dG", "dgg", "d$", "3dd", "3J", "3x", "s<Esc>", "S<Esc>",
+        "o<Esc>", "O<Esc>", "3ix<Esc>", "dj", "dk", "d%", "3~", "3rx",
+    ];
+    for text in ["", "\n", "a", "ação\n東京", "\t\tx\n\n", "a \n  b"] {
+        let probe = Buffer::from_text(text);
+        for line in 0..probe.line_count() {
+            for col in 0..probe.line_len(line).max(1) {
+                for seq in seqs {
+                    let mut buf = Buffer::from_text(text);
+                    buf.set_cursor(Pos { line, col });
+                    let mut vim = Vim::default();
+                    let mut sh = VimShared::default();
+                    feed(&mut vim, &mut sh, &mut buf, seq);
+                    let c = buf.cursor();
+                    let what = format!("{text:?} {line},{col} {seq}");
+                    assert_eq!(vim.mode(), Mode::Normal, "{what}");
+                    assert!(!buf.in_group(), "{what}");
+                    assert!(c.line < buf.line_count(), "{what}");
+                    assert!(
+                        c.col <= buf.line_len(c.line).saturating_sub(1),
+                        "{what}: {c:?}"
+                    );
+                    // One undo step brings the text back.
+                    feed(&mut vim, &mut sh, &mut buf, "u");
+                    assert_eq!(buf.text(), text, "{what}");
+                    let c = buf.cursor();
+                    assert!(
+                        c.col <= buf.line_len(c.line).saturating_sub(1),
+                        "{what}: {c:?}"
+                    );
                 }
             }
         }
