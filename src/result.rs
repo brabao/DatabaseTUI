@@ -336,7 +336,7 @@ impl GridState {
 
     /// Moves one page up or down; `height` is the number of visible rows.
     pub fn page(&mut self, rs: &ResultSet, down: bool, height: usize) -> GridOutcome {
-        let h = height.max(1) as isize;
+        let h = isize::try_from(height.max(1)).unwrap_or(isize::MAX);
         self.move_rows(rs, if down { h } else { -h })
     }
 
@@ -398,8 +398,8 @@ impl GridState {
             Nav::Down => self.move_by(rs, rows(1), 0),
             Nav::Left => self.move_by(rs, 0, -rows(1)),
             Nav::Right => self.move_by(rs, 0, rows(1)),
-            Nav::PageUp => self.move_rows(rs, -rows(page.max(1))),
-            Nav::PageDown => self.move_rows(rs, rows(page.max(1))),
+            Nav::PageUp => self.page(rs, false, page.max(1).saturating_mul(n.count.max(1))),
+            Nav::PageDown => self.page(rs, true, page.max(1).saturating_mul(n.count.max(1))),
             Nav::HalfPageUp => self.move_rows(rs, -rows(half(page))),
             Nav::HalfPageDown => self.move_rows(rs, rows(half(page))),
             Nav::Home => self.home(rs, false),

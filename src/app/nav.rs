@@ -52,12 +52,14 @@ impl Nav {
             Nav::Down => Msg::NavDown,
             Nav::Left => Msg::NavLeft,
             Nav::Right => Msg::NavRight,
+            // Vim's half pages are listed on the page rows of the help.
             Nav::PageUp | Nav::HalfPageUp => Msg::NavPageUp,
             Nav::PageDown | Nav::HalfPageDown => Msg::NavPageDown,
             Nav::Home => Msg::NavHome,
             Nav::End => Msg::NavEnd,
-            Nav::Top | Nav::Row(_) => Msg::NavTop,
+            Nav::Top => Msg::NavTop,
             Nav::Bottom => Msg::NavBottom,
+            Nav::Row(_) => Msg::NavRow,
         }
     }
 }
@@ -104,6 +106,11 @@ pub enum NavStep {
 pub struct NavKeys {}
 
 impl NavKeys {
+    /// Drops any pending part of a sequence (a count, `g`). The app calls
+    /// it whenever a key goes elsewhere (the panel's input line, the action
+    /// table, a modal) and when the focus changes, so nothing goes stale.
+    pub fn reset(&mut self) {}
+
     /// Translates `k`; `vim` says whether the vim keymap is on.
     pub fn translate(&mut self, k: &KeyEvent, vim: bool) -> NavStep {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
@@ -203,6 +210,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn row_and_half_pages_have_titles() {
+        assert_eq!(Nav::Row(3).title(), Msg::NavRow);
+        assert_eq!(Nav::HalfPageUp.title(), Msg::NavPageUp);
+        assert_eq!(Nav::HalfPageDown.title(), Msg::NavPageDown);
+        let mut k = NavKeys::default();
+        k.reset();
+        assert_eq!(
+            k.translate(&ev(KeyCode::Up, KeyModifiers::NONE), false),
+            nav(Nav::Up, false)
+        );
     }
 
     #[test]

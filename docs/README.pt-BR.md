@@ -87,7 +87,7 @@ ocultam o painel quando ele já está em foco. Resultado e Saída dividem o pain
 | `a` | Novo arquivo |
 | `A` | Nova pasta |
 | `r` | Renomear |
-| `d` | Apagar arquivo (ou pasta) |
+| `d` | Excluir arquivo (ou pasta) |
 
 **Bancos** (painel em foco)
 
@@ -96,7 +96,7 @@ ocultam o painel quando ele já está em foco. Resultado e Saída dividem o pain
 | `Enter` | Expandir / recolher nó |
 | `a` | Nova conexão |
 | `e` | Editar conexão |
-| `d` | Apagar conexão |
+| `d` | Excluir conexão |
 | `R` | Recarregar metadados |
 
 **Resultado** (painel em foco)
@@ -137,7 +137,7 @@ seleciona tudo o que já foi carregado.
 | `Home` | Primeiro item (grade: primeira coluna) |
 | `End` | Último item (grade: última coluna) |
 | `Ctrl+Home` | Primeira linha (grade: primeira célula) |
-| `Ctrl+End` | Última linha (grade: última célula carregada, buscando mais linhas) |
+| `Ctrl+End` | Última linha (grade: última célula carregada) |
 
 `Ctrl+V` cola do clipboard do sistema quando há um (senão, do clipboard interno do
 dbtui); colar pelo terminal continua funcionando como antes.

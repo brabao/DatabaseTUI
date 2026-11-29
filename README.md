@@ -136,7 +136,7 @@ everything loaded so far.
 | `Home` | First item (grid: first column) |
 | `End` | Last item (grid: last column) |
 | `Ctrl+Home` | First row (grid: first cell) |
-| `Ctrl+End` | Last row (grid: last loaded cell, fetching more rows) |
+| `Ctrl+End` | Last row (grid: last loaded cell) |
 
 `Ctrl+V` pastes from the system clipboard when there is one (otherwise from dbtui's own
 clipboard); pasting through the terminal works as before.

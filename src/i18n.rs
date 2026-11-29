@@ -234,6 +234,8 @@ pub enum Msg {
     NavTop,
     /// Navigation help: the last row.
     NavBottom,
+    /// Navigation help: row n (vim `{n}G`).
+    NavRow,
     /// Help section title of the navigation keys.
     HelpNavigation,
     /// Shown when there is no statement to run.
@@ -611,7 +613,7 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::En, Msg::KeyRename) => "Rename",
         (Locale::PtBr, Msg::KeyRename) => "Renomear",
         (Locale::En, Msg::KeyDelete) => "Delete file",
-        (Locale::PtBr, Msg::KeyDelete) => "Apagar arquivo",
+        (Locale::PtBr, Msg::KeyDelete) => "Excluir arquivo",
         (Locale::En, Msg::KeyExpand) => "Expand / collapse node",
         (Locale::PtBr, Msg::KeyExpand) => "Expandir / recolher nó",
         (Locale::En, Msg::KeyNewConnection) => "New connection",
@@ -619,7 +621,7 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::En, Msg::KeyEditConnection) => "Edit connection",
         (Locale::PtBr, Msg::KeyEditConnection) => "Editar conexão",
         (Locale::En, Msg::KeyDeleteConnection) => "Delete connection",
-        (Locale::PtBr, Msg::KeyDeleteConnection) => "Apagar conexão",
+        (Locale::PtBr, Msg::KeyDeleteConnection) => "Excluir conexão",
         (Locale::En, Msg::KeyReloadConnection) => "Reload metadata",
         (Locale::PtBr, Msg::KeyReloadConnection) => "Recarregar metadados",
         (Locale::En, Msg::KeyReopenSql) => "Open SQL in a new console",
@@ -650,10 +652,12 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::NavHome) => "Primeiro item (grade: primeira coluna)",
         (Locale::En, Msg::NavEnd) => "Last item (grid: last column)",
         (Locale::PtBr, Msg::NavEnd) => "Último item (grade: última coluna)",
-        (Locale::En, Msg::NavTop) => "First row",
-        (Locale::PtBr, Msg::NavTop) => "Primeira linha",
-        (Locale::En, Msg::NavBottom) => "Last row",
-        (Locale::PtBr, Msg::NavBottom) => "Última linha",
+        (Locale::En, Msg::NavTop) => "First row (grid: first cell)",
+        (Locale::PtBr, Msg::NavTop) => "Primeira linha (grade: primeira célula)",
+        (Locale::En, Msg::NavBottom) => "Last row (grid: last loaded cell)",
+        (Locale::En, Msg::NavRow) => "Go to row n",
+        (Locale::PtBr, Msg::NavRow) => "Ir à linha n",
+        (Locale::PtBr, Msg::NavBottom) => "Última linha (grade: última célula carregada)",
         (Locale::En, Msg::HelpNavigation) => "Navigation (panels)",
         (Locale::PtBr, Msg::HelpNavigation) => "Navegação (painéis)",
         (Locale::En, Msg::NoStatement) => "No statement under the cursor",
