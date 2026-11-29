@@ -170,6 +170,8 @@ pub enum Msg {
     KeyReopenSql,
     /// Key help (Output): switch the filter.
     KeyOutputFilter,
+    /// Key help (Output): move the selection.
+    KeyMoveSelection,
     /// Shown when there is no statement to run.
     NoStatement,
     /// Shown when cancelling while nothing runs.
@@ -390,6 +392,8 @@ fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::KeyReopenSql) => "Abrir SQL em novo console",
         (Locale::En, Msg::KeyOutputFilter) => "Filter: all / tab's connection",
         (Locale::PtBr, Msg::KeyOutputFilter) => "Filtro: todas / conexão da aba",
+        (Locale::En, Msg::KeyMoveSelection) => "Move selection",
+        (Locale::PtBr, Msg::KeyMoveSelection) => "Mover seleção",
         (Locale::En, Msg::NoStatement) => "No statement under the cursor",
         (Locale::PtBr, Msg::NoStatement) => "Nenhum statement sob o cursor",
         (Locale::En, Msg::NothingRunning) => "Nothing is running",

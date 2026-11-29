@@ -15,7 +15,6 @@ use crate::i18n::{tr, Msg};
 use crate::output::{NewEntry, RunStatus};
 use crate::result::{GridOutcome, ResultSet};
 use crate::sql::{split_statements, statement_at, Dialect};
-use crate::ui::output_panel::OutputAction;
 use crate::ui::result_panel::page_height;
 use crate::ui::statusbar::MessageLevel;
 
@@ -171,21 +170,30 @@ impl App {
     }
 
     pub(super) fn output_key(&mut self, k: KeyEvent) {
-        let selected = self
+        self.output.handle_key(k);
+    }
+
+    /// Output: switch the history filter (all / the tab's connection).
+    pub(super) fn output_filter(&mut self) {
+        let current = self.tabs.active().connection_id.clone();
+        self.output.toggle_filter(current.as_deref());
+    }
+
+    /// Output: open the selected entry's SQL in a new console, on its
+    /// connection when that still exists.
+    pub(super) fn output_reopen(&mut self) {
+        let Some((sql, conn)) = self
             .output
             .visible()
             .get(self.output.selected)
-            .map(|e| e.connection_id.clone());
-        let current = self.tabs.active().connection_id.clone();
-        match self.output.handle_key(k, current.as_deref()) {
-            OutputAction::Reopen(sql) => {
-                self.tabs.open_console_with(&sql);
-                let conn = selected.filter(|c| self.store.get(c).is_some());
-                self.tabs.active_mut().connection_id = conn;
-                self.focus = super::layout::Focus::Editor;
-            }
-            OutputAction::FilterToggled | OutputAction::None => {}
-        }
+            .map(|e| (e.sql.clone(), e.connection_id.clone()))
+        else {
+            return;
+        };
+        self.tabs.open_console_with(&sql);
+        let conn = Some(conn).filter(|c| self.store.get(c).is_some());
+        self.tabs.active_mut().connection_id = conn;
+        self.focus = super::layout::Focus::Editor;
     }
 
     /// Routes a worker event to the metadata worker or the tab that owns it.
