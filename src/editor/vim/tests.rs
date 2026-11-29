@@ -982,3 +982,173 @@ fn text_objects_at_edges() {
         }
     }
 }
+
+#[test]
+fn dot_repeat() {
+    for (start, notation, want) in [
+        ("|a b c d", "dw.", "|c d"),
+        ("|a b c d e f g", "d3w.", "|g"),
+        ("|a b c d e f g", "d3w2.", "|f g"),
+        ("|a b c d", "dw2.", "|d"),
+        ("|x\ny", "ciwA<Esc>j.", "A\n|A"),
+        ("|a\nb", "A;<Esc>j.", "a;\nb|;"),
+        ("|a", "ox<Esc>.", "a\nx\n|x"),
+        ("|a", "yyp.", "a\na\n|a"),
+        ("|abc", "x..", "|"),
+        ("|a b c", "dw.u", "|b c"),
+        ("|a b", "dwu.", "|b"),
+        ("|abc", "~.", "AB|c"),
+        ("|a\nb\nc", "J.", "a b| c"),
+        // `.` replaces the same char again.
+        ("|ab", "rx.", "|xb"),
+        // A yank is no change: `.` with no change before does nothing.
+        ("|a b", "yw.", "|a b"),
+        // A count given to `.` stays for the next ones, as in vim.
+        ("|a b c d e f g", "d3w2..", "|"),
+        ("|abcdef", "3x.", "|"),
+        ("|x", "3ia<Esc>.", "aaaa|aax"),
+        ("|x", "3ia<Esc>2.", "aaa|aax"),
+        ("|abc", "yl3p2.", "aaaaa|abc"),
+        ("|a\nb\nc\nd\ne", "2dd.", "|e"),
+        // Motions, `u` and `Ctrl+r` are not changes.
+        ("|a b c d", "dwuw.", "a |c d"),
+        ("|a b c d", "dw.u<C-r>.", "|d"),
+        // Arrows in an insert are part of the change (Decision 12).
+        ("|ab\ncd", "ix<Right>y<Esc>j0.", "xayb\nxc|yd"),
+        // A command that fails drops the rest of the change, as in vim.
+        ("|axb\ncd", "cfxZ<Esc>j.", "Zb\n|cd"),
+        ("|axb\ncd", "cfxoq<Esc>j.", "oqb\nc|d"),
+    ] {
+        case(start, notation, want);
+    }
+}
+
+#[test]
+fn dot_repeat_is_one_undo_group() {
+    for (start, notation, after_first) in [
+        ("|a b c d", "dw.", "b c d"),
+        ("|x\ny", "ciwAB<Esc>j.", "AB\ny"),
+        ("|a", "3ox<Esc>.", "a\nx\nx\nx"),
+        ("|abc", "yl3p.", "aaaabc"),
+        ("|a\nb\nc", "J.", "a b\nc"),
+    ] {
+        let (mut buf, vim, _) = run_buf(&mut VimShared::default(), start, notation);
+        let what = format!("{start:?} + {notation:?}");
+        assert!(!buf.in_group(), "{what}");
+        assert_eq!(vim.mode(), Mode::Normal, "{what}");
+        assert!(buf.undo(), "{what}");
+        assert_eq!(buf.text(), after_first, "{what}");
+    }
+    // A failed repeat adds no undo step.
+    case("|axb\ncd", "cfxZ<Esc>j.u", "|axb\ncd");
+}
+
+#[test]
+fn dot_repeat_outcome_and_register() {
+    // The replayed delete still reports its text for the clipboard.
+    let mut sh = VimShared::default();
+    let (got, _, out) = run_with(&mut sh, "|ab cd", "dw.");
+    assert_eq!(got, "|");
+    assert_eq!(out.last(), Some(&VimOutcome::Copied("cd".into())));
+    assert_eq!(sh.register.text, "cd");
+    // A change replayed reports its text even though the insert follows.
+    let (_, _, out) = run_with(&mut VimShared::default(), "|a b", "cwX<Esc>w.");
+    assert_eq!(out.last(), Some(&VimOutcome::Copied("b".into())));
+    // `p` replayed reads the register at once, with no clipboard round trip.
+    let mut buf = buffer("|ab");
+    let mut sh = VimShared::default();
+    let mut vim = Vim::default();
+    feed(&mut vim, &mut sh, &mut buf, "ylp");
+    let out = vim.handle_key(&mut sh, &mut buf, keys(".")[0], &CX);
+    assert_eq!(out, VimOutcome::Handled);
+    assert_eq!(marked(&buf), "aa|ab");
+    // The change is shared between tabs, as in vim.
+    let mut other = buffer("|xyz");
+    let mut vim2 = Vim::default();
+    feed(&mut vim2, &mut sh, &mut other, ".");
+    assert_eq!(marked(&other), "x|ayz");
+}
+
+#[test]
+fn dot_repeat_recording() {
+    let mut buf = buffer("|abc");
+    let mut sh = VimShared::default();
+    let mut vim = Vim::default();
+    // Counts are not part of the keys: `.` takes the count apart.
+    feed(&mut vim, &mut sh, &mut buf, "2d1l");
+    let change = sh.last_change.clone().map(|c| (c.keys, c.count));
+    assert_eq!(change, Some((keys("dl"), Some(2))));
+    // An insert is recorded up to its Esc, a terminal paste in it too.
+    feed(&mut vim, &mut sh, &mut buf, "ix");
+    vim.paste_text(&mut buf, "y\r\nz");
+    feed(&mut vim, &mut sh, &mut buf, "<Esc>");
+    let change = sh.last_change.clone().map(|c| (c.keys, c.count));
+    let mut want = keys("ix");
+    want.extend(keys("y").into_iter().chain(keys("z")));
+    want.insert(3, KeyEvent::from(KeyCode::Char('\n')));
+    want.extend(keys("<Esc>"));
+    assert_eq!(change, Some((want, None)));
+    // A command left half typed and `reset` record nothing.
+    feed(&mut vim, &mut sh, &mut buf, "d");
+    vim.reset(&mut buf);
+    feed(&mut vim, &mut sh, &mut buf, "ixx");
+    vim.reset(&mut buf);
+    assert_eq!(sh.last_change.as_ref().map(|c| c.keys.len()), Some(6));
+    // `.` itself, `u` and `Ctrl+r` never become the last change.
+    feed(&mut vim, &mut sh, &mut buf, ".u<C-r>");
+    assert_eq!(sh.last_change.as_ref().map(|c| c.keys.len()), Some(6));
+}
+
+#[test]
+fn dot_repeat_at_edges() {
+    let seqs = [
+        "x.",
+        "dw.",
+        "dd.",
+        "J.",
+        "~.",
+        "rx.",
+        "ox<Esc>.",
+        "ciwx<Esc>.",
+        "yyp.",
+        "3x.",
+        "2dd3.",
+        "A!<Esc>j.",
+        "S<Esc>.",
+        "D.",
+        "cc<Esc>k.",
+    ];
+    for text in ["", "\n", "a", "ação\n東京", "\t\tx\n\n", "a \n  b"] {
+        let probe = Buffer::from_text(text);
+        for line in 0..probe.line_count() {
+            for col in 0..probe.line_len(line).max(1) {
+                for seq in seqs {
+                    let mut buf = Buffer::from_text(text);
+                    buf.set_cursor(Pos { line, col });
+                    let mut vim = Vim::default();
+                    let mut sh = VimShared::default();
+                    feed(&mut vim, &mut sh, &mut buf, seq);
+                    let c = buf.cursor();
+                    let what = format!("{text:?} {line},{col} {seq}");
+                    assert_eq!(vim.mode(), Mode::Normal, "{what}");
+                    assert!(!buf.in_group(), "{what}");
+                    assert!(c.line < buf.line_count(), "{what}");
+                    assert!(
+                        c.col <= buf.line_len(c.line).saturating_sub(1),
+                        "{what}: {c:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn paste_undo_cursor_below_the_first_line() {
+    // Checked against vim 9.1.
+    case("|a\nb\nc", "jyyPu", "a\n|b\nc");
+    case("|a\nb\nc", "jyypu", "a\n|b\nc");
+    case("|a\nb\nc", "jyy2pu", "a\n|b\nc");
+    case("|a\nb\nc", "jyyjpu", "a\nb\n|c");
+    case("|a\nb\nc", "jyyjPu", "a\nb\n|c");
+}
