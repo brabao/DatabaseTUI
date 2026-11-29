@@ -7,9 +7,9 @@ use crossterm::event::KeyEvent;
 
 use super::layout::{BottomTab, Focus};
 use super::App;
-use crate::clipboard::CopyResult;
+use crate::clipboard::{CopyResult, PasteTarget};
 use crate::config::settings::Keymap;
-use crate::editor::vim::{CursorShape, VimContext, VimOutcome};
+use crate::editor::vim::{CursorShape, PasteRequest, VimContext, VimOutcome};
 use crate::i18n::{tr, trf, Msg};
 use crate::ui::statusbar::MessageLevel;
 
@@ -80,7 +80,13 @@ impl App {
             page: self.editor_page(),
         };
         let tab = self.tabs.active_mut();
+        let tab_id = tab.id;
         let outcome = tab.vim.handle_key(&mut self.vim, &mut tab.buffer, k, &cx);
+        self.vim_outcome(tab_id, outcome);
+    }
+
+    /// Carries out what the engine asked of the app for tab `tab_id`.
+    fn vim_outcome(&mut self, tab_id: u64, outcome: VimOutcome) {
         match outcome {
             VimOutcome::Handled | VimOutcome::NotHandled => {}
             VimOutcome::Copied(text) => {
@@ -88,9 +94,30 @@ impl App {
                     self.set_status(tr(Msg::ClipboardTooLarge), MessageLevel::Warning);
                 }
             }
+            VimOutcome::Paste(req) => {
+                if let Some(text) = self.clipboard.request_paste(tab_id, PasteTarget::Vim(req)) {
+                    self.vim_paste(tab_id, &text, &req);
+                }
+            }
             VimOutcome::Run => self.execute(),
             VimOutcome::Info(msg) => self.set_status(msg, MessageLevel::Info),
             VimOutcome::Error(msg) => self.set_status(msg, MessageLevel::Error),
         }
+    }
+
+    /// Puts clipboard `text` into tab `tab_id` for the vim paste `req`. A
+    /// tab closed meanwhile, or a keymap switched back to standard, drops it
+    /// silently; a buffer that changed drops it with a message.
+    pub(super) fn vim_paste(&mut self, tab_id: u64, text: &str, req: &PasteRequest) {
+        if self.keymap != Keymap::Vim {
+            return;
+        }
+        let Some(tab) = self.tabs.get_mut(tab_id) else {
+            return;
+        };
+        let outcome = tab
+            .vim
+            .apply_paste(&mut self.vim, &mut tab.buffer, text, req);
+        self.vim_outcome(tab_id, outcome);
     }
 }

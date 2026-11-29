@@ -38,10 +38,17 @@ pub(super) fn feed(
     buf: &mut Buffer,
     notation: &str,
 ) -> Vec<VimOutcome> {
-    // A paste request (added later) is resolved here with the register.
+    // A paste request is resolved at once with the register's text, as the
+    // app does with a clipboard that holds it.
     keys(notation)
         .into_iter()
-        .map(|k| vim.handle_key(sh, buf, k, &CX))
+        .map(|k| match vim.handle_key(sh, buf, k, &CX) {
+            VimOutcome::Paste(req) => {
+                let text = sh.register.text.clone();
+                vim.apply_paste(sh, buf, &text, &req)
+            }
+            out => out,
+        })
         .collect()
 }
 
@@ -720,4 +727,131 @@ fn operators_at_edges() {
             }
         }
     }
+}
+
+#[test]
+fn paste() {
+    case("|ab", "ylp", "a|ab");
+    case("a|bc", "ylP", "a|bbc");
+    case("|a\nb", "yyp", "a\n|a\nb");
+    case("|a\nb", "yyP", "|a\na\nb");
+    case("|ab", "xp", "b|a");
+    case("|a\nb", "ddp", "b\n|a");
+    case("|a", "yy3p", "a\n|a\na\na");
+    case("  |a", "yyp", "  a\n  |a");
+    // The last line without a line break, an empty buffer.
+    case("a\n|b", "yyp", "a\nb\n|b");
+    case("|", "ixy<Esc>yyddp", "\n|xy");
+    // Chars on an empty line; several lines of chars start at the text.
+    case("|", "ixy<Esc>xxp", "|x");
+    let mut sh = VimShared {
+        register: Register {
+            text: "X\nY".into(),
+            kind: RegisterKind::Char,
+        },
+        ..Default::default()
+    };
+    assert_eq!(run_with(&mut sh, "a|bc", "p").0, "ab|X\nYc");
+    assert_eq!(run_with(&mut sh, "a|bc", "P").0, "a|X\nYbc");
+    // One undo step puts the cursor back where it was.
+    case("a|bc", "yl3pu", "a|bc");
+    case("|a\nb", "yy2pu", "|a\nb");
+    case("|a\nb", "yy2pu<C-r>", "|a\na\na\nb");
+}
+
+#[test]
+fn terminal_paste_text() {
+    let mut buf = buffer("a|b");
+    let mut vim = Vim::default();
+    vim.paste_text(&mut buf, "xy\r\nz");
+    assert_eq!(marked(&buf), "ax|y\nzb".replace("x|y", "|xy"));
+    assert_eq!(vim.mode(), Mode::Normal);
+    feed(&mut vim, &mut VimShared::default(), &mut buf, "u");
+    assert_eq!(marked(&buf), "a|b");
+    // In insert mode it is typed.
+    feed(&mut vim, &mut VimShared::default(), &mut buf, "i");
+    vim.paste_text(&mut buf, "xy");
+    assert_eq!(vim.mode(), Mode::Insert);
+    assert_eq!(marked(&buf), "axy|b");
+}
+
+#[test]
+fn paste_kind_from_outside_text() {
+    let sh = &mut VimShared {
+        register: Register {
+            text: "x".into(),
+            kind: RegisterKind::Char,
+        },
+        ..Default::default()
+    };
+    let mut try_paste = |text: &str| {
+        let mut buf = buffer("|ab");
+        let mut vim = Vim::default();
+        let req = PasteRequest {
+            before: false,
+            count: 1,
+            version: buf.version(),
+            visual: None,
+        };
+        vim.apply_paste(sh, &mut buf, text, &req);
+        marked(&buf)
+    };
+    assert_eq!(try_paste("l1\nl2\n"), "ab\n|l1\nl2");
+    assert_eq!(try_paste("zz"), "az|zb");
+    assert_eq!(try_paste("x"), "a|xb");
+}
+
+#[test]
+fn stale_paste_is_dropped() {
+    let sh = &mut VimShared::default();
+    let mut buf = buffer("|abc");
+    let mut vim = Vim::default();
+    feed(&mut vim, sh, &mut buf, "yl");
+    let out = vim.handle_key(sh, &mut buf, keys("p")[0], &CX);
+    let VimOutcome::Paste(req) = out else {
+        panic!("{out:?}")
+    };
+    feed(&mut vim, sh, &mut buf, "x");
+    let out = vim.apply_paste(sh, &mut buf, "a", &req);
+    assert_eq!(out, VimOutcome::Error(tr(Msg::VimPasteStale).to_string()));
+    assert_eq!(marked(&buf), "|bc");
+    // An insert in progress drops it too.
+    let mut buf = buffer("|abc");
+    let req = PasteRequest {
+        version: buf.version(),
+        before: false,
+        count: 1,
+        visual: None,
+    };
+    feed(&mut vim, sh, &mut buf, "i");
+    let out = vim.apply_paste(sh, &mut buf, "a", &req);
+    assert!(matches!(out, VimOutcome::Error(_)));
+    assert_eq!(buf.text(), "abc");
+}
+
+#[test]
+fn paste_count_too_large() {
+    let mut sh = VimShared {
+        register: Register {
+            text: "a".repeat(1000),
+            kind: RegisterKind::Char,
+        },
+        ..Default::default()
+    };
+    let (text, _, out) = run_with(&mut sh, "|x", "20000p");
+    assert_eq!(text, "|x");
+    assert_eq!(
+        out.last(),
+        Some(&VimOutcome::Error(tr(Msg::VimCountTooLarge).to_string()))
+    );
+    // Exactly at the limit still goes in.
+    let mut sh = VimShared {
+        register: Register {
+            text: "a".repeat(1000),
+            kind: RegisterKind::Char,
+        },
+        ..Default::default()
+    };
+    let (text, _, _) = run_with(&mut sh, "|x", "10000p");
+    assert_eq!(text.chars().count(), 10_000_001 + 1);
 }

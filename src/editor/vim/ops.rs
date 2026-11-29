@@ -193,6 +193,47 @@ fn lines(
     })
 }
 
+/// `p` / `P`: puts `text` (taken as `kind`) `count` times after (`before`
+/// false) or before the cursor. Chars go after the cursor's char (at it for
+/// `P`) with the cursor on the last char put, or on the first when the text
+/// spans lines; lines go below (above) the cursor's line, also when it is
+/// the last line without a line break, the cursor on the first non-blank of
+/// the first line put. A block is put as chars. One edit.
+pub fn put(buf: &mut Buffer, text: &str, kind: RegisterKind, before: bool, count: usize) {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let count = count.max(1);
+    let cur = buf.cursor();
+    if kind == RegisterKind::Line {
+        let body = text.strip_suffix('\n').unwrap_or(&text);
+        let unit = vec![body; count].join("\n");
+        let line = if before {
+            let at = buf.char_index(Pos {
+                line: cur.line,
+                col: 0,
+            });
+            buf.replace_chars(at, at, &format!("{unit}\n"), at);
+            cur.line
+        } else {
+            let at = line_end(buf, cur.line);
+            buf.replace_chars(at, at, &format!("\n{unit}"), at + 1);
+            cur.line + 1
+        };
+        buf.set_cursor(Pos {
+            line,
+            col: first_non_blank(buf, line),
+        });
+    } else {
+        let mut at = buf.char_index(cur);
+        if !before && buf.line_len(cur.line) > 0 {
+            at += 1;
+        }
+        let s = text.repeat(count);
+        let n = s.chars().count();
+        let cursor = if s.contains('\n') { at } else { at + n - 1 };
+        buf.replace_chars(at, at, &s, cursor);
+    }
+}
+
 /// `J`: joins `count` lines (at least two) from `line`, as vim does: the
 /// leading blanks of each joined line go, and one space separates the parts
 /// unless the text so far is empty, the line before ends in a blank (its

@@ -78,6 +78,51 @@ pub const MAX_COUNT: usize = 99_999;
 /// text length above this is refused with [`Msg::VimCountTooLarge`].
 pub const MAX_REPEAT_CHARS: usize = 10_000_000;
 
+/// The visual selection a paste replaces (inclusive ends).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisualSpan {
+    /// A charwise selection.
+    Chars {
+        /// First selected char.
+        start: Pos,
+        /// Last selected char.
+        end: Pos,
+    },
+    /// Whole lines.
+    Lines {
+        /// First selected line.
+        first: usize,
+        /// Last selected line.
+        last: usize,
+    },
+    /// A rectangle of chars.
+    Block {
+        /// First selected line.
+        first: usize,
+        /// Last selected line.
+        last: usize,
+        /// First selected column.
+        left: usize,
+        /// Last selected column; `None` runs to the end of every line.
+        right: Option<usize>,
+    },
+}
+
+/// A `p`/`P` waiting for the clipboard text (which may arrive later, from
+/// the system clipboard); [`Vim::apply_paste`] carries it out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PasteRequest {
+    /// `P`: put before the cursor instead of after it.
+    pub before: bool,
+    /// How many times to put the text.
+    pub count: usize,
+    /// The buffer's version when the key was typed; a paste whose buffer
+    /// changed since is dropped.
+    pub version: u64,
+    /// The selection to replace, for a paste from visual mode.
+    pub visual: Option<VisualSpan>,
+}
+
 /// What the engine needs to know about the editor's screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VimContext {
@@ -94,6 +139,8 @@ pub enum VimOutcome {
     NotHandled,
     /// Put this text on the clipboard (a yank, delete or change).
     Copied(String),
+    /// Ask the clipboard for its text and give it to [`Vim::apply_paste`].
+    Paste(PasteRequest),
     /// Run the selection or the statement under the cursor.
     Run,
     /// Show this message in the status bar.
@@ -222,6 +269,62 @@ impl Vim {
             (None, None) => None,
             (a, b) => Some(a.unwrap_or(1).saturating_mul(b.unwrap_or(1)).min(MAX_COUNT)),
         }
+    }
+
+    /// Puts `text` (the clipboard's) as `req` asks. The kind comes from the
+    /// register when `text` is its own text, else lines when it ends in a
+    /// line break and chars otherwise. A request whose buffer changed since
+    /// (or that finds an insert in progress) is dropped with
+    /// [`Msg::VimPasteStale`]; a count that would put more than
+    /// [`MAX_REPEAT_CHARS`] is refused with [`Msg::VimCountTooLarge`]. One
+    /// undo step, the cursor as vim leaves it.
+    pub fn apply_paste(
+        &mut self,
+        sh: &mut VimShared,
+        buf: &mut Buffer,
+        text: &str,
+        req: &PasteRequest,
+    ) -> VimOutcome {
+        if buf.version() != req.version || self.mode == Mode::Insert {
+            return VimOutcome::Error(tr(Msg::VimPasteStale).to_string());
+        }
+        if text.is_empty() {
+            return VimOutcome::Handled;
+        }
+        let count = req.count.max(1);
+        if count.saturating_mul(text.chars().count()) > MAX_REPEAT_CHARS {
+            return VimOutcome::Error(tr(Msg::VimCountTooLarge).to_string());
+        }
+        let kind = if text == sh.register.text {
+            sh.register.kind
+        } else if text.ends_with('\n') {
+            RegisterKind::Line
+        } else {
+            RegisterKind::Char
+        };
+        clamp_normal(buf);
+        self.change(buf, |buf| ops::put(buf, text, kind, req.before, count));
+        VimOutcome::Handled
+    }
+
+    /// Text pasted by the terminal (bracketed paste). In insert mode it is
+    /// typed at the cursor; otherwise it goes in like a charwise `P` (one
+    /// undo step, the register untouched) and vim stays in normal mode.
+    pub fn paste_text(&mut self, buf: &mut Buffer, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if self.mode == Mode::Insert {
+            buf.insert_str(text);
+            return;
+        }
+        self.clear_pending();
+        self.mode = Mode::Normal;
+        buf.clear_selection();
+        clamp_normal(buf);
+        self.change(buf, |buf| {
+            ops::put(buf, text, RegisterKind::Char, true, 1);
+        });
     }
 
     /// Applies `key` to `buf`. `sh` is the state shared with the other
@@ -454,6 +557,14 @@ impl Vim {
                 self.start_insert(buf, n, false);
             }
             KeyCode::Char(c @ ('o' | 'O')) if plain => self.open_line(buf, c == 'o', n),
+            KeyCode::Char(c @ ('p' | 'P')) if plain => {
+                return VimOutcome::Paste(PasteRequest {
+                    before: c == 'P',
+                    count: n,
+                    version: buf.version(),
+                    visual: None,
+                });
+            }
             KeyCode::Char('u') if plain => self.history(buf, n, Buffer::undo_step),
             KeyCode::Char('r') if ctrl && !alt => self.history(buf, n, Buffer::redo_step),
             // Not a command (yet): ignored, as vim does without a bell.
