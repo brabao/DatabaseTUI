@@ -843,3 +843,58 @@ fn error_after_first_page_updates_entry() {
     assert_eq!(entries[0].status, RunStatus::Error);
     assert!(entries[0].error.is_some());
 }
+
+/// Runs `select x from n` and scrolls once: two pages (1000 rows) loaded,
+/// the third waiting for "fetch more".
+fn two_pages_loaded(t: &mut TestApp) {
+    t.pick_connection();
+    t.type_str("select x from n");
+    t.plain(KeyCode::F(5));
+    wait_summary(t, &trf(Msg::OutputRowsMore, &[("n", &500)]));
+    t.key(KeyCode::Down, KeyModifiers::ALT);
+    t.key(KeyCode::End, KeyModifiers::CONTROL);
+    t.pump_until("second page", TIMEOUT, |a| {
+        TestApp::result_rows(a) == 1000 && !a.tabs().active().fetching
+    });
+    assert!(t.app.tabs().active().running.is_some(), "still paged");
+}
+
+#[test]
+fn superseding_a_paged_run_updates_its_count() {
+    let mut t = TestApp::new();
+    two_pages_loaded(&mut t);
+    let id = t.app.output().entries[0].id;
+    t.key(KeyCode::Up, KeyModifiers::ALT);
+    assert_eq!(t.app.focus(), Focus::Editor);
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.type_str("select 1");
+    t.plain(KeyCode::F(5));
+    let more = trf(Msg::OutputRowsMore, &[("n", &1000)]);
+    t.pump_until("updated entry and the new run", TIMEOUT, |a| {
+        let e = a.output().entries.iter().find(|e| e.id == id);
+        e.is_some_and(|e| summary_text(e) == more && e.status == RunStatus::Ok)
+            && a.output().entries.iter().any(|e| e.sql == "select 1")
+    });
+    t.pump_for(Duration::from_millis(200));
+    assert_eq!(t.app.output().entries.len(), 2);
+}
+
+#[test]
+fn closing_a_paged_tab_updates_its_count() {
+    let mut t = TestApp::new();
+    two_pages_loaded(&mut t);
+    let id = t.app.output().entries[0].id;
+    t.key(KeyCode::Char('w'), KeyModifiers::CONTROL);
+    assert!(matches!(t.app.modal(), Some(Modal::Confirm { .. })));
+    t.plain(KeyCode::Enter);
+    assert_eq!(t.app.tabs().active().title, "console-2");
+    let more = trf(Msg::OutputRowsMore, &[("n", &1000)]);
+    t.pump_until("updated entry", TIMEOUT, |a| {
+        a.output()
+            .entries
+            .iter()
+            .any(|e| e.id == id && summary_text(e) == more)
+    });
+    t.pump_for(Duration::from_millis(200));
+    assert_eq!(t.app.output().entries.len(), 1);
+}

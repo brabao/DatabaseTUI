@@ -74,9 +74,11 @@ impl App {
                 self.session_tx.clone(),
             ));
         }
+        // A pending page is discarded quietly by the worker: its entry gets
+        // the rows loaded so far now.
+        let page_update = pending_page_update(tab);
         let evicted = if tab.running.is_some() {
-            // The worker reports the old run's outcome (or discards a page
-            // that was already recorded when it was first shown).
+            // The worker reports the old run's outcome.
             tab.supersede()
         } else {
             Vec::new()
@@ -97,6 +99,9 @@ impl App {
             dialect,
             &statements,
         ));
+        if let Some(c) = page_update {
+            self.send_history(c);
+        }
         for e in evicted {
             self.record(e);
         }
@@ -161,17 +166,26 @@ impl App {
     }
 
     /// Closes the workers of the tabs matching `which`, recording the
-    /// statements they interrupt (the worker reports nothing after `Close`).
+    /// statements they interrupt and the final outcome of entries recorded
+    /// at their first page (the worker reports nothing after `Close`).
     /// Every session close goes through here.
     pub(super) fn close_sessions(&mut self, which: impl Fn(&EditorTab) -> bool) {
-        let entries: Vec<NewEntry> = self
+        let cmds: Vec<HistoryCommand> = self
             .tabs
             .iter_mut()
             .filter(|t| which(t))
-            .flat_map(EditorTab::close_session)
+            .flat_map(|t| {
+                let mut cmds = unreported_updates(t);
+                cmds.extend(
+                    t.close_session()
+                        .into_iter()
+                        .map(|entry| HistoryCommand::Append { key: None, entry }),
+                );
+                cmds
+            })
             .collect();
-        for e in entries {
-            self.record(e);
+        for c in cmds {
+            self.send_history(c);
         }
     }
 
@@ -233,6 +247,49 @@ impl App {
 }
 
 type Status = Option<(String, MessageLevel)>;
+
+/// The update of an entry stopped with `rows` loaded: still `ok`, partial.
+fn stopped_update(key: u64, rows: u64) -> HistoryCommand {
+    HistoryCommand::Update {
+        key,
+        update: EntryUpdate {
+            status: RunStatus::Ok,
+            rows: Some(rows),
+            partial: true,
+            error: None,
+        },
+    }
+}
+
+/// When the tab's current statement holds a full page waiting for
+/// `FetchMore` and its entry was recorded at the first page, takes that
+/// entry's key and returns its update with the rows loaded so far. Used
+/// before a new run supersedes it: the worker discards a pending page
+/// quietly, so no `Done`/`Failed` will ever update the entry. A run still
+/// fetching is not pending and gets its `Failed { Cancelled }` instead.
+fn pending_page_update(tab: &mut EditorTab) -> Option<HistoryCommand> {
+    if !tab.page_pending() {
+        return None;
+    }
+    let run = tab.pending.as_mut()?;
+    let key = run.take_entry_key(run.current?)?;
+    Some(stopped_update(key, run.rows_seen))
+}
+
+/// Updates for every entry of the tab's runs (current or superseded) that
+/// was recorded at its first page and still awaits its outcome, with the
+/// rows loaded so far. Used before closing the session, after which the
+/// worker reports nothing.
+fn unreported_updates(tab: &mut EditorTab) -> Vec<HistoryCommand> {
+    tab.pending
+        .iter_mut()
+        .chain(tab.stale.iter_mut())
+        .filter_map(|run| {
+            let key = run.take_entry_key(run.current?)?;
+            Some(stopped_update(key, run.rows_seen))
+        })
+        .collect()
+}
 
 /// Applies a worker event to its tab; returns the history commands to send
 /// and a status message to show. `next_key` numbers the history entries
@@ -445,20 +502,14 @@ fn statement_event(
                 if let Some(key) = run.take_entry_key(index) {
                     // Recorded at its first page. Stopping a paged query
                     // keeps it `ok`, with the rows loaded and a `+`.
-                    let update = if cancelled {
-                        EntryUpdate {
-                            status: RunStatus::Ok,
-                            rows: Some(run.rows_seen),
-                            partial: true,
-                            error: None,
-                        }
-                    } else {
-                        EntryUpdate {
-                            status: RunStatus::Error,
-                            rows: None,
-                            partial: false,
-                            error: Some(msg.clone()),
-                        }
+                    if cancelled {
+                        return Some(stopped_update(key, run.rows_seen));
+                    }
+                    let update = EntryUpdate {
+                        status: RunStatus::Error,
+                        rows: None,
+                        partial: false,
+                        error: Some(msg.clone()),
                     };
                     return Some(HistoryCommand::Update { key, update });
                 }
@@ -598,5 +649,87 @@ mod tests {
         }
         assert_eq!(tab.result, before);
         assert_eq!(tab.running, Some(2));
+    }
+
+    /// A tab whose run 1 loaded two full pages (1000 rows) of a query and
+    /// waits for `FetchMore`; its entry was appended at the first page.
+    /// Returns the entry's key.
+    fn two_pages_loaded(tab: &mut EditorTab, next_key: &mut u64) -> u64 {
+        tab.pending = Some(run(1, "select x from n"));
+        tab.running = Some(1);
+        let mut key = None;
+        let events = [
+            SessionEvent::Started {
+                run_id: 1,
+                index: 0,
+                sql: "select x from n".into(),
+            },
+            SessionEvent::Columns {
+                run_id: 1,
+                columns: vec![Column {
+                    name: "x".into(),
+                    type_name: "INTEGER".into(),
+                }],
+            },
+            SessionEvent::Rows {
+                run_id: 1,
+                rows: rows(1, 500),
+                complete: false,
+            },
+        ];
+        for ev in events {
+            if let (Some(HistoryCommand::Append { key: k, .. }), _) =
+                statement_event(tab, ev, next_key)
+            {
+                key = k;
+            }
+        }
+        // The user scrolled to the end: a second page arrives.
+        tab.fetching = true;
+        let ev = SessionEvent::Rows {
+            run_id: 1,
+            rows: rows(501, 500),
+            complete: false,
+        };
+        assert!(statement_event(tab, ev, next_key).0.is_none());
+        assert!(tab.page_pending());
+        key.expect("appended at the first page")
+    }
+
+    #[test]
+    fn superseding_a_pending_page_updates_its_entry() {
+        let mut tabs = Tabs::new();
+        tabs.open_console();
+        let tab = tabs.active_mut();
+        let mut next_key = 0;
+        let key = two_pages_loaded(tab, &mut next_key);
+        // The worker will discard this page quietly: update the entry now.
+        assert_eq!(pending_page_update(tab), Some(stopped_update(key, 1000)));
+        // Once only.
+        assert_eq!(pending_page_update(tab), None);
+
+        // A run still fetching gets its `Failed { Cancelled }`: no update.
+        let tab = tabs.active_mut();
+        let key = two_pages_loaded(tab, &mut next_key);
+        tab.fetching = true;
+        assert_eq!(pending_page_update(tab), None);
+        assert_eq!(
+            tab.pending.as_ref().unwrap().statements[0].entry_key,
+            Some(key)
+        );
+    }
+
+    #[test]
+    fn closing_updates_entries_still_awaiting_their_outcome() {
+        let mut tabs = Tabs::new();
+        tabs.open_console();
+        let tab = tabs.active_mut();
+        let mut next_key = 0;
+        let key = two_pages_loaded(tab, &mut next_key);
+        // Nothing is reported after `Close`, not even for a fetching run.
+        tab.fetching = true;
+        assert_eq!(unreported_updates(tab), [stopped_update(key, 1000)]);
+        assert!(unreported_updates(tab).is_empty());
+        assert!(tab.close_session().is_empty());
     }
 }
