@@ -606,6 +606,81 @@ fn minify_json(s: &str) -> String {
     out
 }
 
+/// Re-indents already-validated JSON (2 spaces) without touching its
+/// content: key order, duplicate keys and number text are kept verbatim.
+pub(crate) fn pretty_json(s: &str) -> String {
+    fn newline(out: &mut String, depth: usize) {
+        out.push('\n');
+        out.push_str(&"  ".repeat(depth));
+    }
+    let mut out = String::with_capacity(s.len() * 2);
+    let (mut in_str, mut escaped) = (false, false);
+    let mut depth = 0usize;
+    // Last significant character written outside strings.
+    let mut prev = '\0';
+    for c in s.chars() {
+        if in_str {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            c if c.is_whitespace() => continue,
+            '"' => {
+                if matches!(prev, '{' | '[') {
+                    depth += 1;
+                    newline(&mut out, depth);
+                } else if prev == ',' {
+                    newline(&mut out, depth);
+                }
+                in_str = true;
+                out.push(c);
+            }
+            '{' | '[' => {
+                if prev == ',' {
+                    newline(&mut out, depth);
+                } else if matches!(prev, '{' | '[') {
+                    depth += 1;
+                    newline(&mut out, depth);
+                }
+                out.push(c);
+            }
+            '}' | ']' => {
+                if matches!(prev, '{' | '[') {
+                    // Empty container stays on one line.
+                } else {
+                    depth = depth.saturating_sub(1);
+                    newline(&mut out, depth);
+                }
+                out.push(c);
+            }
+            ',' => out.push(c),
+            ':' => out.push_str(": "),
+            _ => {
+                // A number, `true`, `false` or `null`.
+                if matches!(prev, '{' | '[') {
+                    depth += 1;
+                    newline(&mut out, depth);
+                } else if prev == ',' {
+                    newline(&mut out, depth);
+                }
+                out.push(c);
+                // Token continues: keep `prev` neutral so no break is added.
+                prev = 'x';
+                continue;
+            }
+        }
+        prev = c;
+    }
+    out
+}
+
 fn json_value(v: &Value) -> String {
     match v {
         Value::Null => "null".into(),
