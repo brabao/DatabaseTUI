@@ -502,10 +502,13 @@ fn operator_edges() {
         ("|a \nb", "J", "a |b"),
         ("|a\n)", "J", "a|)"),
         ("|a\n\nb", "3J", "a| b"),
+        // The blank test looks at the line before only (vim's do_join).
+        ("|a \n\nb", "3J", "a | b"),
         ("|a\nb", "5J", "a| b"),
         ("|\nb", "J", "|b"),
         // replace with a line break, toggle case of non-ASCII
         ("a|bc", "r<CR>", "a\n|c"),
+        ("  a|bc", "r<CR>", "  a\n  |c"),
         ("|ação", "4~", "AÇÃ|O"),
         // counted inserts
         ("|ab", "2Ax<Esc>", "abx|x"),
@@ -520,7 +523,22 @@ fn operator_edges() {
         ("|a b c", "dwdwuu2<C-r>", "|c"),
         // vim: the first changed line, at its first non-blank.
         ("a\nb\n|c", "dku", "a\n|b\nc"),
-        ("a|bc", "Xu<C-r>", "b|c"),
+        ("a|bc", "Xu<C-r>", "|bc"),
+        // A backward range: the change starts at its start (vim 9.1).
+        ("a|bc", "Xu", "|abc"),
+        ("foo ba|r", "dbu", "foo |bar"),
+        ("abc d|ef", "d0u<C-r>", "|ef"),
+        ("foo b|ar baz", "dTou", "foo| bar baz"),
+        // Whole lines: one line from its first non-blank, several from the
+        // earlier end of the motion.
+        ("a\n|bcd", "llddu", "a\n|bcd"),
+        ("  a\n  b|cd\ne", "lddu", "  a\n  |bcd\ne"),
+        ("a\nbc|d\ne", "ccX<Esc>u", "a\n|bcd\ne"),
+        ("a\n  b|cd\ne", "2ddu", "a\n  b|cd\ne"),
+        ("a\n  b|cd\ne", "2ddu<C-r>", "|a"),
+        ("x   y\n  b|c\nz", "dku", "x  | y\n  bc\nz"),
+        ("a\n  bc\n d|e", "dggu", "|a\n  bc\n de"),
+        ("  |a\n  b\n\nc", "d}u", "  |a\n  b\n\nc"),
         ("a\n|b\nc", "ddu<C-r>", "a\n|c"),
     ] {
         case(start, notation, want);
@@ -585,12 +603,19 @@ fn registers() {
         reg("x\n  a\n|b", "yk"),
         ("x\n|  a\nb".into(), "  a\nb\n".into(), RegisterKind::Line)
     );
-    // Nothing to take: the register keeps its text and nothing is copied.
-    let mut sh = VimShared::default();
-    sh.register.text = "keep".into();
-    let (_, _, out) = run_with(&mut sh, "a\n|\nb", "D");
-    assert_eq!(sh.register.text, "keep");
-    assert!(!out.iter().any(|o| matches!(o, VimOutcome::Copied(_))));
+    // Nothing to take: the register keeps its text and nothing is copied
+    // (`dd`/`cc` on an empty buffer too; `yy` there takes a line break).
+    for (start, notation) in [("a\n|\nb", "D"), ("|", "dd"), ("|", "ccx<Esc>")] {
+        let mut sh = VimShared::default();
+        sh.register.text = "keep".into();
+        let (_, _, out) = run_with(&mut sh, start, notation);
+        assert_eq!(sh.register.text, "keep", "{start:?} + {notation:?}");
+        assert!(!out.iter().any(|o| matches!(o, VimOutcome::Copied(_))));
+    }
+    assert_eq!(
+        reg("|", "yy"),
+        ("|".into(), "\n".into(), RegisterKind::Line)
+    );
 }
 
 #[test]
