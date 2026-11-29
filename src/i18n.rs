@@ -53,6 +53,8 @@ pub enum Msg {
     OutputTitle,
     /// Hint shown when no query has been executed yet.
     OutputEmpty,
+    /// Hint shown when the filter or the search hides every execution.
+    OutputNoMatch,
     /// Title suffix shown while the Output panel is filtered by connection.
     OutputFilterConnection,
     /// Title suffix shown while the Output panel is filtered by editor tab.
@@ -182,8 +184,6 @@ pub enum Msg {
     HelpGlobal,
     /// Key help (Files): open a file or expand a folder.
     KeyOpenExpand,
-    /// Key help (Files, Databases): collapse or go to the parent.
-    KeyCollapse,
     /// Key help (Files): new file.
     KeyNewFile,
     /// Key help (Files): new folder.
@@ -212,8 +212,30 @@ pub enum Msg {
     KeyOutputFilter,
     /// Key help (Output): search the history.
     KeyOutputSearch,
-    /// Key help (Output): move the selection.
-    KeyMoveSelection,
+    /// Key help (Result): select every loaded cell.
+    KeySelectAll,
+    /// Navigation help: one row up.
+    NavUp,
+    /// Navigation help: one row down.
+    NavDown,
+    /// Navigation help: left (previous column, collapse, parent).
+    NavLeft,
+    /// Navigation help: right (next column, expand, open).
+    NavRight,
+    /// Navigation help: page up.
+    NavPageUp,
+    /// Navigation help: page down.
+    NavPageDown,
+    /// Navigation help: the start (first column in the grid).
+    NavHome,
+    /// Navigation help: the end (last column in the grid).
+    NavEnd,
+    /// Navigation help: the first row.
+    NavTop,
+    /// Navigation help: the last row.
+    NavBottom,
+    /// Help section title of the navigation keys.
+    HelpNavigation,
     /// Shown when there is no statement to run.
     NoStatement,
     /// Shown when cancelling while nothing runs.
@@ -484,6 +506,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::OutputTitle) => "Saída",
         (Locale::En, Msg::OutputEmpty) => "No queries executed yet.",
         (Locale::PtBr, Msg::OutputEmpty) => "Nenhuma consulta executada.",
+        (Locale::En, Msg::OutputNoMatch) => "No execution matches the filter",
+        (Locale::PtBr, Msg::OutputNoMatch) => "Nenhuma execução corresponde ao filtro",
         (Locale::En, Msg::OutputFilterTab) => "filter: current tab",
         (Locale::PtBr, Msg::OutputFilterTab) => "filtro: aba atual",
         (Locale::En, Msg::OutputFilterConnection) => "filter: connection",
@@ -580,24 +604,22 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::HelpGlobal) => "Globais",
         (Locale::En, Msg::KeyOpenExpand) => "Open file / expand folder",
         (Locale::PtBr, Msg::KeyOpenExpand) => "Abrir arquivo / expandir pasta",
-        (Locale::En, Msg::KeyCollapse) => "Collapse / go to parent",
-        (Locale::PtBr, Msg::KeyCollapse) => "Recolher / ir ao pai",
         (Locale::En, Msg::KeyNewFile) => "New file",
         (Locale::PtBr, Msg::KeyNewFile) => "Novo arquivo",
         (Locale::En, Msg::KeyNewFolder) => "New folder",
         (Locale::PtBr, Msg::KeyNewFolder) => "Nova pasta",
         (Locale::En, Msg::KeyRename) => "Rename",
         (Locale::PtBr, Msg::KeyRename) => "Renomear",
-        (Locale::En, Msg::KeyDelete) => "Delete",
-        (Locale::PtBr, Msg::KeyDelete) => "Excluir",
-        (Locale::En, Msg::KeyExpand) => "Expand",
-        (Locale::PtBr, Msg::KeyExpand) => "Expandir",
+        (Locale::En, Msg::KeyDelete) => "Delete file",
+        (Locale::PtBr, Msg::KeyDelete) => "Apagar arquivo",
+        (Locale::En, Msg::KeyExpand) => "Expand / collapse node",
+        (Locale::PtBr, Msg::KeyExpand) => "Expandir / recolher nó",
         (Locale::En, Msg::KeyNewConnection) => "New connection",
         (Locale::PtBr, Msg::KeyNewConnection) => "Nova conexão",
         (Locale::En, Msg::KeyEditConnection) => "Edit connection",
         (Locale::PtBr, Msg::KeyEditConnection) => "Editar conexão",
         (Locale::En, Msg::KeyDeleteConnection) => "Delete connection",
-        (Locale::PtBr, Msg::KeyDeleteConnection) => "Excluir conexão",
+        (Locale::PtBr, Msg::KeyDeleteConnection) => "Apagar conexão",
         (Locale::En, Msg::KeyReloadConnection) => "Reload metadata",
         (Locale::PtBr, Msg::KeyReloadConnection) => "Recarregar metadados",
         (Locale::En, Msg::KeyReopenSql) => "Open SQL in a new console",
@@ -610,8 +632,30 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::KeyOutputFilter) => "Filtro: todas / aba / conexão da aba",
         (Locale::En, Msg::KeyOutputSearch) => "Search the history",
         (Locale::PtBr, Msg::KeyOutputSearch) => "Pesquisar no histórico",
-        (Locale::En, Msg::KeyMoveSelection) => "Move selection",
-        (Locale::PtBr, Msg::KeyMoveSelection) => "Mover seleção",
+        (Locale::En, Msg::KeySelectAll) => "Select all",
+        (Locale::PtBr, Msg::KeySelectAll) => "Selecionar tudo",
+        (Locale::En, Msg::NavUp) => "Up",
+        (Locale::PtBr, Msg::NavUp) => "Para cima",
+        (Locale::En, Msg::NavDown) => "Down",
+        (Locale::PtBr, Msg::NavDown) => "Para baixo",
+        (Locale::En, Msg::NavLeft) => "Left / collapse / go to parent",
+        (Locale::PtBr, Msg::NavLeft) => "Esquerda / recolher / ir ao pai",
+        (Locale::En, Msg::NavRight) => "Right / expand / open file",
+        (Locale::PtBr, Msg::NavRight) => "Direita / expandir / abrir arquivo",
+        (Locale::En, Msg::NavPageUp) => "Page up",
+        (Locale::PtBr, Msg::NavPageUp) => "Página acima",
+        (Locale::En, Msg::NavPageDown) => "Page down",
+        (Locale::PtBr, Msg::NavPageDown) => "Página abaixo",
+        (Locale::En, Msg::NavHome) => "First item (grid: first column)",
+        (Locale::PtBr, Msg::NavHome) => "Primeiro item (grade: primeira coluna)",
+        (Locale::En, Msg::NavEnd) => "Last item (grid: last column)",
+        (Locale::PtBr, Msg::NavEnd) => "Último item (grade: última coluna)",
+        (Locale::En, Msg::NavTop) => "First row",
+        (Locale::PtBr, Msg::NavTop) => "Primeira linha",
+        (Locale::En, Msg::NavBottom) => "Last row",
+        (Locale::PtBr, Msg::NavBottom) => "Última linha",
+        (Locale::En, Msg::HelpNavigation) => "Navigation (panels)",
+        (Locale::PtBr, Msg::HelpNavigation) => "Navegação (painéis)",
         (Locale::En, Msg::NoStatement) => "No statement under the cursor",
         (Locale::PtBr, Msg::NoStatement) => "Nenhum statement sob o cursor",
         (Locale::En, Msg::NothingRunning) => "Nothing is running",

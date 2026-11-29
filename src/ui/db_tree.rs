@@ -10,13 +10,13 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Widget};
 
+use crate::app::nav::{half, Nav, NavInput};
 use crate::config::connections::ConnectionConfig;
 use crate::db::worker::{MetadataRequest, MetadataResponse};
 use crate::db::DbError;
@@ -411,46 +411,71 @@ impl DbTree {
         }
     }
 
-    /// Handles a key press and reports what the app should do.
-    pub fn handle_key(&mut self, key: KeyEvent, cache: &MetadataCache) -> DbTreeAction {
-        if key.kind == KeyEventKind::Release {
-            return DbTreeAction::None;
-        }
-        let plain = (key.modifiers - KeyModifiers::SHIFT).is_empty();
+    /// Expands or collapses the selected node (Enter), with the metadata
+    /// request to send when expanding needs one.
+    pub fn toggle_selected(&mut self, cache: &MetadataCache) -> DbTreeAction {
         let lines = self.lines(cache);
         let idx = self.resolve(&lines);
         self.commit(&lines, idx);
-        let sel = lines.get(idx);
-        let conn = sel.map(|l| l.conn.clone());
-        let toggle = |this: &mut Self| match sel.and_then(|l| l.row.key.as_ref()) {
-            Some(k) => match this.toggle(k, cache) {
-                Some((conn, request)) => DbTreeAction::Request { conn, request },
-                None => DbTreeAction::None,
-            },
+        let key = lines.get(idx).and_then(|l| l.row.key.clone());
+        self.toggle_action(key.as_ref(), cache)
+    }
+
+    fn toggle_action(&mut self, key: Option<&NodeKey>, cache: &MetadataCache) -> DbTreeAction {
+        match key.and_then(|k| self.toggle(k, cache)) {
+            Some((conn, request)) => DbTreeAction::Request { conn, request },
             None => DbTreeAction::None,
-        };
-        match key.code {
-            KeyCode::Char(_) if !plain => {}
-            KeyCode::Up => self.move_selection(-1, cache),
-            KeyCode::Down => self.move_selection(1, cache),
-            KeyCode::Enter => return toggle(self),
-            KeyCode::Right => {
+        }
+    }
+
+    /// Id of the connection the selected row belongs to.
+    pub fn selected_conn(&self, cache: &MetadataCache) -> Option<String> {
+        let lines = self.lines(cache);
+        let idx = self.resolve(&lines);
+        lines.get(idx).map(|l| l.conn.clone())
+    }
+
+    /// Applies a navigation move; `page` is the number of visible rows.
+    /// `Right` expands a collapsed node; `Left` collapses an expanded node
+    /// or goes to the parent.
+    pub fn nav(&mut self, n: NavInput, cache: &MetadataCache, page: usize) -> DbTreeAction {
+        let lines = self.lines(cache);
+        let idx = self.resolve(&lines);
+        let last = lines.len().saturating_sub(1);
+        let count = n.count.max(1);
+        let down = |k: usize| idx.saturating_add(k.saturating_mul(count)).min(last);
+        let up = |k: usize| idx.saturating_sub(k.saturating_mul(count));
+        let target = match n.nav {
+            Nav::Up => up(1),
+            Nav::Down => down(1),
+            Nav::PageUp => up(page.max(1)),
+            Nav::PageDown => down(page.max(1)),
+            Nav::HalfPageUp => up(half(page)),
+            Nav::HalfPageDown => down(half(page)),
+            Nav::Home | Nav::Top => 0,
+            Nav::End | Nav::Bottom => last,
+            Nav::Row(r) => r.saturating_sub(1).min(last),
+            Nav::Right => {
+                self.commit(&lines, idx);
+                let sel = lines.get(idx);
                 if sel.is_some_and(|l| l.row.expandable && !l.row.expanded) {
-                    return toggle(self);
+                    let key = sel.and_then(|l| l.row.key.clone());
+                    return self.toggle_action(key.as_ref(), cache);
                 }
+                return DbTreeAction::None;
             }
-            KeyCode::Left => {
+            Nav::Left => {
+                self.commit(&lines, idx);
+                let sel = lines.get(idx);
                 if sel.is_some_and(|l| l.row.expanded) {
-                    return toggle(self);
+                    let key = sel.and_then(|l| l.row.key.clone());
+                    return self.toggle_action(key.as_ref(), cache);
                 }
                 self.select_parent(&lines, idx);
+                return DbTreeAction::None;
             }
-            KeyCode::Char('a') => return DbTreeAction::NewConnection,
-            KeyCode::Char('e') => return conn.map_or(DbTreeAction::None, DbTreeAction::Edit),
-            KeyCode::Char('d') => return conn.map_or(DbTreeAction::None, DbTreeAction::Delete),
-            KeyCode::Char('R') => return conn.map_or(DbTreeAction::None, DbTreeAction::Reload),
-            _ => {}
-        }
+        };
+        self.commit(&lines, target);
         DbTreeAction::None
     }
 }
@@ -867,35 +892,85 @@ mod tests {
     }
 
     #[test]
-    fn keys_emit_actions() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        let k = |c| KeyEvent::new(c, KeyModifiers::NONE);
+    fn selection_targets_and_toggle() {
         let mut tree = DbTree::default();
         let cache = MetadataCache::default();
+        assert_eq!(tree.selected_conn(&cache), None);
+        assert_eq!(tree.toggle_selected(&cache), DbTreeAction::None);
         tree.set_connections(&[conn()]);
+        assert_eq!(tree.selected_conn(&cache), Some("c1".into()));
         assert_eq!(
-            tree.handle_key(k(KeyCode::Char('e')), &cache),
-            DbTreeAction::Edit("c1".into())
-        );
-        assert_eq!(
-            tree.handle_key(k(KeyCode::Char('d')), &cache),
-            DbTreeAction::Delete("c1".into())
-        );
-        assert_eq!(
-            tree.handle_key(k(KeyCode::Char('R')), &cache),
-            DbTreeAction::Reload("c1".into())
-        );
-        assert_eq!(
-            tree.handle_key(k(KeyCode::Char('a')), &cache),
-            DbTreeAction::NewConnection
-        );
-        assert_eq!(
-            tree.handle_key(k(KeyCode::Enter), &cache),
+            tree.toggle_selected(&cache),
             DbTreeAction::Request {
                 conn: "c1".into(),
                 request: MetadataRequest::Schemas
             }
         );
+    }
+
+    #[test]
+    fn nav_expands_and_collapses() {
+        let mut tree = DbTree::default();
+        let mut cache = MetadataCache::default();
+        tree.set_connections(&[conn()]);
+        cache.apply(
+            "c1",
+            MetadataResponse::Schemas(vec![SchemaInfo {
+                name: "main".into(),
+            }]),
+        );
+        cache.apply(
+            "c1",
+            MetadataResponse::Tables {
+                schema: "main".into(),
+                tables: vec![info("orders", TableType::Table), info("v", TableType::View)],
+            },
+        );
+        let go = |tree: &mut DbTree, nav: Nav| tree.nav(NavInput::once(nav), &cache, 10);
+        let sel = |tree: &DbTree| tree.rows(&cache)[tree.selected_index(&cache)].key.clone();
+        // Right on the collapsed connection expands it (from the cache).
+        assert_eq!(go(&mut tree, Nav::Right), DbTreeAction::None);
+        assert_eq!(tree.rows(&cache).len(), 2);
+        // Right on an expanded node does nothing more.
+        assert_eq!(go(&mut tree, Nav::Right), DbTreeAction::None);
+        assert_eq!(tree.rows(&cache).len(), 2);
+        go(&mut tree, Nav::Down);
+        assert_eq!(sel(&tree), Some(skey()));
+        go(&mut tree, Nav::Right);
+        assert_eq!(tree.rows(&cache).len(), 4);
+        go(&mut tree, Nav::Down);
+        assert_eq!(sel(&tree), Some(tkey()));
+        // Right on a table without detail asks for it.
+        assert_eq!(
+            go(&mut tree, Nav::Right),
+            DbTreeAction::Request {
+                conn: "c1".into(),
+                request: MetadataRequest::Table {
+                    schema: "main".into(),
+                    table: "orders".into()
+                }
+            }
+        );
+        go(&mut tree, Nav::Left); // collapses the table again
+        assert_eq!(sel(&tree), Some(tkey()));
+        go(&mut tree, Nav::Left); // goes to the schema
+        assert_eq!(sel(&tree), Some(skey()));
+        go(&mut tree, Nav::Bottom);
+        assert_eq!(tree.selected_index(&cache), 3);
+        go(&mut tree, Nav::Top);
+        assert_eq!(sel(&tree), Some(ckey()));
+        go(&mut tree, Nav::Row(3));
+        assert_eq!(sel(&tree), Some(tkey()));
+        go(&mut tree, Nav::PageUp);
+        assert_eq!(sel(&tree), Some(ckey()));
+        go(&mut tree, Nav::Down);
+        go(&mut tree, Nav::Left); // the schema: collapse it
+        assert_eq!(tree.rows(&cache).len(), 2);
+        go(&mut tree, Nav::Left); // to the connection
+        go(&mut tree, Nav::Left); // collapse it
+        assert_eq!(tree.rows(&cache).len(), 1);
+        go(&mut tree, Nav::Left); // a root without parent stays
+        assert_eq!(sel(&tree), Some(ckey()));
     }
 
     #[test]

@@ -2,11 +2,11 @@
 
 use std::time::{Duration, Instant};
 
-use crossterm::event::KeyEvent;
 use jiff::Timestamp;
 
 use super::history::HistoryCommand;
 use super::layout::{compute, BottomTab};
+use super::nav::NavInput;
 use super::tabs::{EditorTab, Outcome, PendingRun};
 use super::App;
 use crate::db::types::StatementKind;
@@ -194,15 +194,22 @@ impl App {
     }
 
     /// Result: moves the cursor of the result tab shown.
-    pub(super) fn grid_key(&mut self, k: KeyEvent) {
+    pub(super) fn grid_nav(&mut self, n: NavInput) {
         let area = compute(self.area, &self.vis).bottom.unwrap_or_default();
         let tab = self.tabs.active_mut();
         let h = page_height(area, &tab.results);
         let Some(t) = tab.results.active_mut() else {
             return;
         };
-        if t.grid.handle_key(&t.rs, k, h) == GridOutcome::NeedMore {
+        if t.grid.nav(&t.rs, n, h) == GridOutcome::NeedMore {
             self.fetch_more();
+        }
+    }
+
+    /// Result: selects every loaded cell of the result tab shown.
+    pub(super) fn select_all(&mut self) {
+        if let Some(t) = self.tabs.active_mut().results.active_mut() {
+            t.grid.select_all(&t.rs);
         }
     }
 
@@ -214,10 +221,6 @@ impl App {
     /// Result: shows the next result tab.
     pub(super) fn next_result_tab(&mut self) {
         self.tabs.active_mut().results.next();
-    }
-
-    pub(super) fn output_key(&mut self, k: KeyEvent) {
-        self.output.handle_key(k);
     }
 
     /// Output: cycle the history filter (all / the tab / the tab's connection).

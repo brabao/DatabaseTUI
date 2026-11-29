@@ -1,4 +1,4 @@
-//! Files panel: state, key handling and the widget.
+//! Files panel: state, navigation and the widget.
 //!
 //! Prompts and confirmations are the app's job; this module only reports
 //! what the user asked for through [`FilesAction`].
@@ -6,13 +6,13 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Widget};
 
+use crate::app::nav::{half, Nav, NavInput};
 use crate::i18n::{tr, Msg};
 use crate::ui::theme::Theme;
 use crate::workspace::{Entry, Workspace, WorkspaceError};
@@ -157,27 +157,53 @@ impl FilesPanelState {
         }
     }
 
-    /// Handles a key press and reports the requested action.
-    pub fn handle_key(&mut self, key: KeyEvent) -> FilesAction {
-        if key.kind == KeyEventKind::Release {
-            return FilesAction::None;
-        }
-        let sel = self.entries.get(self.selected).cloned();
-        let plain = (key.modifiers - KeyModifiers::SHIFT).is_empty();
-        match key.code {
-            KeyCode::Char(_) if !plain => {}
-            KeyCode::Up => self.move_selection(-1),
-            KeyCode::Down => self.move_selection(1),
-            KeyCode::Enter => return self.toggle_selected(),
-            KeyCode::Right => {
-                if let Some(e) = &sel {
+    /// Enter: opens the selected file, or expands/collapses the folder.
+    pub fn open_selected(&mut self) -> FilesAction {
+        self.toggle_selected()
+    }
+
+    /// The folder a new file or folder goes in: the selected folder, the
+    /// selected file's folder, or the workspace root.
+    pub fn new_file_target(&self) -> PathBuf {
+        self.target_dir()
+    }
+
+    /// The entry a rename applies to (the selected one).
+    pub fn rename_target(&self) -> Option<PathBuf> {
+        self.entries.get(self.selected).map(|e| e.path.clone())
+    }
+
+    /// The entry a delete applies to (the selected one).
+    pub fn delete_target(&self) -> Option<PathBuf> {
+        self.rename_target()
+    }
+
+    /// Applies a navigation move; `page` is the number of visible rows.
+    /// `Right` opens a file or expands a collapsed folder; `Left` collapses
+    /// an expanded folder or goes to the parent.
+    pub fn nav(&mut self, n: NavInput, page: usize) -> FilesAction {
+        let count = n.count.max(1);
+        let rows = |k: usize| isize::try_from(k.saturating_mul(count)).unwrap_or(isize::MAX);
+        let last = self.entries.len().saturating_sub(1);
+        match n.nav {
+            Nav::Up => self.move_selection(-rows(1)),
+            Nav::Down => self.move_selection(rows(1)),
+            Nav::PageUp => self.move_selection(-rows(page.max(1))),
+            Nav::PageDown => self.move_selection(rows(page.max(1))),
+            Nav::HalfPageUp => self.move_selection(-rows(half(page))),
+            Nav::HalfPageDown => self.move_selection(rows(half(page))),
+            Nav::Home | Nav::Top => self.selected = 0,
+            Nav::End | Nav::Bottom => self.selected = last,
+            Nav::Row(r) => self.selected = r.saturating_sub(1).min(last),
+            Nav::Right => {
+                if let Some(e) = self.entries.get(self.selected) {
                     if !e.is_dir || !self.expanded.contains(&e.path) {
                         return self.toggle_selected();
                     }
                 }
             }
-            KeyCode::Left => {
-                if let Some(e) = &sel {
+            Nav::Left => {
+                if let Some(e) = self.entries.get(self.selected) {
                     if e.is_dir && self.expanded.contains(&e.path) {
                         self.toggle_selected();
                     } else {
@@ -185,27 +211,6 @@ impl FilesPanelState {
                     }
                 }
             }
-            KeyCode::Char('a') => {
-                return FilesAction::NewFile {
-                    dir: self.target_dir(),
-                }
-            }
-            KeyCode::Char('A') => {
-                return FilesAction::NewDir {
-                    dir: self.target_dir(),
-                }
-            }
-            KeyCode::Char('r') => {
-                if let Some(e) = sel {
-                    return FilesAction::Rename(e.path);
-                }
-            }
-            KeyCode::Char('d') => {
-                if let Some(e) = sel {
-                    return FilesAction::Delete(e.path);
-                }
-            }
-            _ => {}
         }
         FilesAction::None
     }
@@ -284,10 +289,9 @@ impl Widget for FilesPanel<'_> {
 mod tests {
     use super::*;
     use crate::workspace::Workspace;
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-    fn key(c: KeyCode) -> KeyEvent {
-        KeyEvent::new(c, KeyModifiers::NONE)
+    fn go(st: &mut FilesPanelState, nav: Nav) -> FilesAction {
+        st.nav(NavInput::once(nav), 10)
     }
 
     fn setup() -> (tempfile::TempDir, Workspace, FilesPanelState) {
@@ -301,15 +305,19 @@ mod tests {
         (d, ws, st)
     }
 
+    fn name(st: &FilesPanelState) -> &str {
+        &st.entries[st.selected].name
+    }
+
     #[test]
     fn panel_left_on_child_selects_parent() {
         let (_d, _ws, mut st) = setup();
-        assert_eq!(st.handle_key(key(KeyCode::Enter)), FilesAction::None);
+        assert_eq!(st.open_selected(), FilesAction::None);
         st.refresh().unwrap();
         st.move_selection(1);
-        assert_eq!(st.entries[st.selected].name, "x.sql");
-        st.handle_key(key(KeyCode::Left));
-        assert_eq!(st.entries[st.selected].name, "zdir");
+        assert_eq!(name(&st), "x.sql");
+        go(&mut st, Nav::Left);
+        assert_eq!(name(&st), "zdir");
     }
 
     #[test]
@@ -317,31 +325,12 @@ mod tests {
         let (_d, ws, mut st) = setup();
         st.move_selection(1);
         let a = ws.root().join("a.sql");
-        assert_eq!(
-            st.handle_key(key(KeyCode::Enter)),
-            FilesAction::Open(a.clone())
-        );
-        assert_eq!(
-            st.handle_key(key(KeyCode::Char('a'))),
-            FilesAction::NewFile {
-                dir: ws.root().to_path_buf()
-            }
-        );
-        assert_eq!(
-            st.handle_key(key(KeyCode::Char('d'))),
-            FilesAction::Delete(a.clone())
-        );
-        assert_eq!(
-            st.handle_key(key(KeyCode::Char('r'))),
-            FilesAction::Rename(a)
-        );
+        assert_eq!(st.open_selected(), FilesAction::Open(a.clone()));
+        assert_eq!(st.new_file_target(), ws.root().to_path_buf());
+        assert_eq!(st.delete_target(), Some(a.clone()));
+        assert_eq!(st.rename_target(), Some(a));
         st.move_selection(-1);
-        assert_eq!(
-            st.handle_key(key(KeyCode::Char('A'))),
-            FilesAction::NewDir {
-                dir: ws.root().join("zdir")
-            }
-        );
+        assert_eq!(st.new_file_target(), ws.root().join("zdir"));
     }
 
     #[test]
@@ -350,36 +339,83 @@ mod tests {
         st.move_selection(1);
         std::fs::write(ws.root().join("0.sql"), "").unwrap();
         st.refresh().unwrap();
-        assert_eq!(st.entries[st.selected].name, "a.sql");
+        assert_eq!(name(&st), "a.sql");
         st.move_selection(100);
         assert_eq!(st.selected, st.entries.len() - 1);
     }
 
     #[test]
-    fn release_ignored_and_ctrl_chars_ignored() {
-        let (_d, _ws, mut st) = setup();
-        let mut rel = key(KeyCode::Down);
-        rel.kind = crossterm::event::KeyEventKind::Release;
-        st.handle_key(rel);
-        assert_eq!(st.selected, 0);
-        let ctrl_d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
-        assert_eq!(st.handle_key(ctrl_d), FilesAction::None);
-    }
-
-    #[test]
     fn right_expands_and_left_collapses() {
         let (_d, _ws, mut st) = setup();
-        st.handle_key(key(KeyCode::Right));
+        go(&mut st, Nav::Right);
         assert_eq!(st.entries.len(), 3);
-        st.handle_key(key(KeyCode::Left));
+        go(&mut st, Nav::Left);
         assert_eq!(st.entries.len(), 2);
         assert_eq!(st.selected, 0);
     }
 
     #[test]
+    fn nav_moves_expands_and_opens() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(d.path().to_path_buf()).unwrap();
+        std::fs::create_dir(ws.root().join("d")).unwrap();
+        std::fs::write(ws.root().join("d/b.sql"), "").unwrap();
+        std::fs::write(ws.root().join("a.sql"), "").unwrap();
+        let mut st = FilesPanelState::new(ws.clone());
+        st.refresh().unwrap();
+        assert_eq!(name(&st), "d");
+        // Right on the folder expands it.
+        assert_eq!(go(&mut st, Nav::Right), FilesAction::None);
+        assert_eq!(st.entries.len(), 3);
+        // Right on the expanded folder does nothing more.
+        assert_eq!(go(&mut st, Nav::Right), FilesAction::None);
+        go(&mut st, Nav::Down);
+        assert_eq!(name(&st), "b.sql");
+        let b = st.entries[st.selected].path.clone();
+        assert_eq!(go(&mut st, Nav::Right), FilesAction::Open(b));
+        // Left on a file goes to its folder; on the expanded folder, collapses.
+        go(&mut st, Nav::Left);
+        assert_eq!(name(&st), "d");
+        go(&mut st, Nav::Left);
+        assert_eq!(st.entries.len(), 2);
+        assert_eq!(name(&st), "d");
+        go(&mut st, Nav::Bottom);
+        assert_eq!(name(&st), "a.sql");
+        go(&mut st, Nav::Top);
+        assert_eq!(name(&st), "d");
+        go(&mut st, Nav::End);
+        assert_eq!(name(&st), "a.sql");
+        go(&mut st, Nav::Home);
+        assert_eq!(name(&st), "d");
+        go(&mut st, Nav::Row(2));
+        assert_eq!(name(&st), "a.sql");
+        go(&mut st, Nav::Row(99));
+        assert_eq!(name(&st), "a.sql");
+        go(&mut st, Nav::PageUp);
+        assert_eq!(name(&st), "d");
+        st.nav(
+            NavInput {
+                nav: Nav::Down,
+                count: 5,
+                extend: true,
+            },
+            10,
+        );
+        assert_eq!(name(&st), "a.sql");
+        // An empty list stays put.
+        let empty = tempfile::tempdir().unwrap();
+        let mut st = FilesPanelState::new(Workspace::new(empty.path().to_path_buf()).unwrap());
+        st.refresh().unwrap();
+        for n in [Nav::Down, Nav::Bottom, Nav::Right, Nav::Left, Nav::Row(3)] {
+            assert_eq!(go(&mut st, n), FilesAction::None);
+            assert_eq!(st.selected, 0);
+        }
+    }
+
+    #[test]
     fn refresh_error_keeps_entries_and_prunes_expanded() {
         let (_d, ws, mut st) = setup();
-        st.handle_key(key(KeyCode::Right));
+        go(&mut st, Nav::Right);
         std::fs::remove_dir_all(ws.root().join("zdir")).unwrap();
         st.refresh().unwrap();
         assert!(st.expanded.is_empty());

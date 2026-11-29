@@ -3,8 +3,7 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
-use crossterm::event::KeyEvent;
-
+use super::keys::Action;
 use super::layout::Focus;
 use super::tabs::file_title;
 use super::{ws_error_text, App};
@@ -36,8 +35,33 @@ fn prompt(action: PromptAction, input: String) -> Modal {
 }
 
 impl App {
-    pub(super) fn files_key(&mut self, k: KeyEvent) {
-        let action = self.files.handle_key(k);
+    /// A Files action from the table (or the palette, which first shows and
+    /// focuses the panel): acts on the selected entry.
+    pub(super) fn files_command(&mut self, a: Action) {
+        self.focus_side_panel(Focus::Files);
+        let f = &mut self.files;
+        let action = match a {
+            Action::FilesOpen => f.open_selected(),
+            Action::FilesNewFile => FilesAction::NewFile {
+                dir: f.new_file_target(),
+            },
+            Action::FilesNewFolder => FilesAction::NewDir {
+                dir: f.new_file_target(),
+            },
+            Action::FilesRename => f
+                .rename_target()
+                .map_or(FilesAction::None, FilesAction::Rename),
+            Action::FilesDelete => f
+                .delete_target()
+                .map_or(FilesAction::None, FilesAction::Delete),
+            _ => FilesAction::None,
+        };
+        self.files_action(action);
+    }
+
+    /// Carries out what the Files panel asked for (and reports an error a
+    /// toggle left behind).
+    pub(super) fn files_action(&mut self, action: FilesAction) {
         if let Some(e) = self.files.take_error() {
             self.set_status(ws_error_text(&e), MessageLevel::Error);
         }

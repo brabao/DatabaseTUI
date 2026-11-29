@@ -73,7 +73,7 @@ the binding table in `src/app/keys.rs`.
 | `F11 / Alt+m` | Editor fullscreen |
 | `Tab / Shift+Tab` | Cycle focus (outside editor) |
 | `Alt+← / Alt+→ / Alt+↑ / Alt+↓` | Move focus |
-| `Esc` | Back to editor (outside the editor) |
+| `Esc` | Back to editor (outside the editor; standard keymap only) |
 
 `F1`–`F4` (or `Alt+1`–`Alt+4`) show and focus a hidden panel, focus a visible one, and
 hide the panel when it already has focus. Result and Output share the bottom dock.
@@ -82,19 +82,17 @@ hide the panel when it already has focus. Result and Output share the bottom doc
 
 | Key | Action |
 |---|---|
-| `Enter / →` | Open file / expand folder |
-| `←` | Collapse / go to parent |
+| `Enter` | Open file / expand folder |
 | `a` | New file |
 | `A` | New folder |
 | `r` | Rename |
-| `d` | Delete |
+| `d` | Delete file (folders too) |
 
 **Databases** (panel focused)
 
 | Key | Action |
 |---|---|
-| `Enter / →` | Expand |
-| `←` | Collapse / go to parent |
+| `Enter` | Expand / collapse node |
 | `a` | New connection |
 | `e` | Edit connection |
 | `d` | Delete connection |
@@ -110,6 +108,7 @@ hide the panel when it already has focus. Result and Output share the bottom doc
 | `y / Ctrl+C` | Copy selection |
 | `Y` | Copy as… |
 | `e` | Export… |
+| `Ctrl+A` | Select all |
 
 `Shift` plus a movement key extends the selection to a range; `Ctrl+A` selects
 everything loaded so far.
@@ -123,6 +122,21 @@ everything loaded so far.
 | `/` | Search the history |
 | `v` | View full SQL |
 | `y` | Copy SQL |
+
+**Navigation** (Files, Databases, Result and Output)
+
+| Key | Action |
+|---|---|
+| `↑` | Up |
+| `↓` | Down |
+| `←` | Left / collapse / go to parent |
+| `→` | Right / expand / open file |
+| `PgUp` | Page up |
+| `PgDn` | Page down |
+| `Home` | First item (grid: first column) |
+| `End` | Last item (grid: last column) |
+| `Ctrl+Home` | First row (grid: first cell) |
+| `Ctrl+End` | Last row (grid: last loaded cell, fetching more rows) |
 
 `Ctrl+V` pastes from the system clipboard when there is one (otherwise from dbtui's own
 clipboard); pasting through the terminal works as before.

@@ -2053,3 +2053,59 @@ fn second_instance_never_touches_session_or_drafts() {
         .is_none_or(|(m, _)| !m.contains(tr(Msg::InstanceLocked))));
     assert_eq!(t.app.tabs().active().buffer.text(), "select 'first'");
 }
+
+#[test]
+fn output_search_stops_when_focus_leaves() {
+    let mut t = TestApp::new();
+    t.plain(KeyCode::F(4));
+    t.plain(KeyCode::Char('/'));
+    t.type_str("se");
+    t.key(KeyCode::Up, KeyModifiers::ALT);
+    assert_eq!(t.app.focus(), Focus::Editor);
+    let s = t.app.output().search.as_ref().expect("search kept");
+    assert_eq!(s.text, "se");
+    assert!(!s.editing);
+    // Back in the panel, keys are commands again, not search text.
+    t.plain(KeyCode::F(4));
+    t.plain(KeyCode::Char('f'));
+    assert_eq!(t.app.output().search.as_ref().unwrap().text, "se");
+}
+
+#[test]
+fn palette_runs_panel_actions_on_the_panel() {
+    let mut t = TestApp::new();
+    t.plain(KeyCode::F(1)); // focus Files
+    t.plain(KeyCode::F(1)); // hide it
+    assert!(!t.app.visibility().files);
+    t.key(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    t.type_str(tr(Msg::KeyNewFile));
+    t.plain(KeyCode::Enter);
+    assert!(matches!(t.app.modal(), Some(Modal::Prompt { .. })));
+    assert_eq!(t.app.focus(), Focus::Files);
+    assert!(t.app.visibility().files);
+}
+
+#[test]
+fn esc_keeps_the_panel_focused_with_vim() {
+    let mut t = TestApp::vim();
+    t.plain(KeyCode::F(1));
+    assert_eq!(t.app.focus(), Focus::Files);
+    t.plain(KeyCode::Esc);
+    assert_eq!(t.app.focus(), Focus::Files);
+    let mut t = TestApp::new();
+    t.plain(KeyCode::F(1));
+    t.plain(KeyCode::Esc);
+    assert_eq!(t.app.focus(), Focus::Editor);
+}
+
+#[test]
+fn altgr_types_in_the_output_search() {
+    let mut t = TestApp::new();
+    t.plain(KeyCode::F(4));
+    t.plain(KeyCode::Char('/'));
+    t.key(
+        KeyCode::Char('@'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    );
+    assert_eq!(t.app.output().search.as_ref().unwrap().text, "@");
+}

@@ -6,7 +6,7 @@
 
 use crossterm::event::KeyEvent;
 
-use super::layout::{BottomTab, Focus};
+use super::layout::Focus;
 use super::{App, Control};
 use crate::clipboard::{CopyResult, PasteTarget};
 use crate::config::settings::Keymap;
@@ -53,12 +53,10 @@ impl App {
         if self.keymap == Keymap::Standard {
             return CursorShape::Default;
         }
-        let output_search = self.focus == Focus::Bottom
-            && self.vis.bottom == Some(BottomTab::Output)
-            && self.output.searching();
+        let panel_input = self.panel_input_editing();
         let tab = self.tabs.active();
         let find_bar = self.focus == Focus::Editor && tab.find.is_some();
-        if self.modal.is_some() || find_bar || output_search {
+        if self.modal.is_some() || find_bar || panel_input {
             return CursorShape::Bar;
         }
         match self.focus {

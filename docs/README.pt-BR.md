@@ -74,7 +74,7 @@ batem com a tabela de atalhos em `src/app/keys.rs`.
 | `F11 / Alt+m` | Editor em tela cheia |
 | `Tab / Shift+Tab` | Mudar foco (fora do editor) |
 | `Alt+← / Alt+→ / Alt+↑ / Alt+↓` | Mover foco |
-| `Esc` | Voltar ao editor (fora do editor) |
+| `Esc` | Voltar ao editor (fora do editor; só no teclado padrão) |
 
 `F1`–`F4` (ou `Alt+1`–`Alt+4`) mostram e focam um painel oculto, focam um painel visível e
 ocultam o painel quando ele já está em foco. Resultado e Saída dividem o painel inferior.
@@ -83,22 +83,20 @@ ocultam o painel quando ele já está em foco. Resultado e Saída dividem o pain
 
 | Tecla | Ação |
 |---|---|
-| `Enter / →` | Abrir arquivo / expandir pasta |
-| `←` | Recolher / ir ao pai |
+| `Enter` | Abrir arquivo / expandir pasta |
 | `a` | Novo arquivo |
 | `A` | Nova pasta |
 | `r` | Renomear |
-| `d` | Excluir |
+| `d` | Apagar arquivo (ou pasta) |
 
 **Bancos** (painel em foco)
 
 | Tecla | Ação |
 |---|---|
-| `Enter / →` | Expandir |
-| `←` | Recolher / ir ao pai |
+| `Enter` | Expandir / recolher nó |
 | `a` | Nova conexão |
 | `e` | Editar conexão |
-| `d` | Excluir conexão |
+| `d` | Apagar conexão |
 | `R` | Recarregar metadados |
 
 **Resultado** (painel em foco)
@@ -111,6 +109,7 @@ ocultam o painel quando ele já está em foco. Resultado e Saída dividem o pain
 | `y / Ctrl+C` | Copiar seleção |
 | `Y` | Copiar como… |
 | `e` | Exportar… |
+| `Ctrl+A` | Selecionar tudo |
 
 `Shift` com uma tecla de movimento estende a seleção para um intervalo; `Ctrl+A`
 seleciona tudo o que já foi carregado.
@@ -124,6 +123,21 @@ seleciona tudo o que já foi carregado.
 | `/` | Pesquisar no histórico |
 | `v` | Ver SQL completo |
 | `y` | Copiar SQL |
+
+**Navegação** (Arquivos, Bancos, Resultado e Saída)
+
+| Tecla | Ação |
+|---|---|
+| `↑` | Para cima |
+| `↓` | Para baixo |
+| `←` | Esquerda / recolher / ir ao pai |
+| `→` | Direita / expandir / abrir arquivo |
+| `PgUp` | Página acima |
+| `PgDn` | Página abaixo |
+| `Home` | Primeiro item (grade: primeira coluna) |
+| `End` | Último item (grade: última coluna) |
+| `Ctrl+Home` | Primeira linha (grade: primeira célula) |
+| `Ctrl+End` | Última linha (grade: última célula carregada, buscando mais linhas) |
 
 `Ctrl+V` cola do clipboard do sistema quando há um (senão, do clipboard interno do
 dbtui); colar pelo terminal continua funcionando como antes.

@@ -7,14 +7,16 @@ use std::collections::VecDeque;
 use std::path::Path;
 
 use anyhow::Result;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::KeyEvent;
 use jiff::Timestamp;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, Connection, Row, SqliteConnection};
 
+use crate::app::nav::{half, Nav, NavInput};
 use crate::db::types::StatementKind;
 use crate::fuzzy::fold;
 use crate::i18n::{tr, trf, Msg};
+use crate::ui::input_line::{InputOutcome, LineInput};
 
 /// Maximum number of history entries kept on disk and in memory.
 pub const HISTORY_CAP: usize = 5_000;
@@ -406,15 +408,6 @@ pub enum OutputFilter {
     Connection(String),
 }
 
-/// The inline `/` search over the loaded history.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct OutputSearch {
-    /// Text typed so far.
-    pub text: String,
-    /// Whether the input is still being edited (keys go to it first).
-    pub editing: bool,
-}
-
 /// In-memory state of the Output panel.
 #[derive(Debug, Clone)]
 pub struct OutputPanelState {
@@ -422,8 +415,8 @@ pub struct OutputPanelState {
     pub entries: VecDeque<HistoryEntry>,
     /// Active filter.
     pub filter: OutputFilter,
-    /// Active search, if any.
-    pub search: Option<OutputSearch>,
+    /// The inline `/` search over the loaded history, if any.
+    pub search: Option<LineInput>,
     /// Index of the selected row within [`visible`](Self::visible).
     pub selected: usize,
     cap: usize,
@@ -522,9 +515,7 @@ impl OutputPanelState {
 
     /// Starts editing the search (keeping any text already typed).
     pub fn begin_search(&mut self) {
-        self.search
-            .get_or_insert_with(OutputSearch::default)
-            .editing = true;
+        self.search.get_or_insert_with(LineInput::default).editing = true;
         self.clamp();
     }
 
@@ -533,36 +524,56 @@ impl OutputPanelState {
         self.search.as_ref().is_some_and(|s| s.editing)
     }
 
-    /// Feeds `k` to the search input while it is being edited. Consumes
-    /// characters, `Backspace`, `Enter` (stop editing, keep the filter) and
-    /// `Esc` (drop the search); other keys are left to the caller.
-    pub fn search_key(&mut self, k: KeyEvent) -> bool {
-        let Some(s) = self.search.as_mut().filter(|s| s.editing) else {
+    /// Feeds `k` to the search input while it is being edited (see
+    /// [`LineInput::key`]): `Enter` keeps the search (an empty one is
+    /// dropped), `Esc` drops it. `false` when the key is left to the caller.
+    pub fn search_key(&mut self, k: &KeyEvent) -> bool {
+        let Some(s) = self.search.as_mut() else {
             return false;
         };
-        match k.code {
-            KeyCode::Char(c)
-                if !k
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                s.text.push(c);
-            }
-            KeyCode::Backspace => {
-                s.text.pop();
-            }
-            KeyCode::Enter => {
-                s.editing = false;
-                if s.text.is_empty() {
-                    self.search = None;
-                }
-            }
-            KeyCode::Esc => self.search = None,
-            _ => return false,
+        match s.key(k) {
+            InputOutcome::NotHandled => return false,
+            InputOutcome::Edited => {}
+            InputOutcome::Submitted if s.text.is_empty() => self.search = None,
+            InputOutcome::Submitted => {}
+            InputOutcome::Cancelled => self.search = None,
         }
         self.selected = 0;
         self.clamp();
         true
+    }
+
+    /// Stops editing the search, keeping its text (focus left the panel);
+    /// an empty search is dropped.
+    pub fn stop_search(&mut self) {
+        if let Some(s) = self.search.as_mut() {
+            s.editing = false;
+            if s.text.is_empty() {
+                self.search = None;
+            }
+        }
+    }
+
+    /// Applies a navigation move to the selection; `page` is the number of
+    /// visible rows. `Left`/`Right` do nothing.
+    pub fn nav(&mut self, n: NavInput, page: usize) {
+        let last = self.visible().len().saturating_sub(1);
+        let count = n.count.max(1);
+        let sel = self.selected.min(last);
+        let down = |k: usize| sel.saturating_add(k.saturating_mul(count)).min(last);
+        let up = |k: usize| sel.saturating_sub(k.saturating_mul(count));
+        self.selected = match n.nav {
+            Nav::Up => up(1),
+            Nav::Down => down(1),
+            Nav::PageUp => up(page.max(1)),
+            Nav::PageDown => down(page.max(1)),
+            Nav::HalfPageUp => up(half(page)),
+            Nav::HalfPageDown => down(half(page)),
+            Nav::Home | Nav::Top => 0,
+            Nav::End | Nav::Bottom => last,
+            Nav::Row(r) => r.saturating_sub(1).min(last),
+            Nav::Left | Nav::Right => sel,
+        };
     }
 
     pub(crate) fn clamp(&mut self) {
@@ -917,21 +928,97 @@ mod tests {
         st.push_front(failed);
         st.begin_search();
         for c in "ACAO".chars() {
-            assert!(st.search_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)));
+            assert!(st.search_key(&KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)));
         }
         assert_eq!(sqls(&st), ["select 'ação'"]);
         for (text, want) in [("name-c2", "select 2"), ("usuarios", "select 2")] {
-            st.search = Some(OutputSearch {
+            st.search = Some(LineInput {
                 text: text.into(),
                 editing: false,
             });
             assert_eq!(sqls(&st), [want], "{text}");
         }
-        st.search = Some(OutputSearch {
+        st.search = Some(LineInput {
             text: "zzz".into(),
             editing: false,
         });
         assert!(st.visible().is_empty());
+    }
+
+    #[test]
+    fn nav_moves_selection() {
+        let mut st = OutputPanelState::new(10);
+        for i in 0..6 {
+            st.push_front(hist("c", &i.to_string()));
+        }
+        let go = |st: &mut OutputPanelState, nav: Nav| st.nav(NavInput::once(nav), 2);
+        go(&mut st, Nav::Down);
+        assert_eq!(st.selected, 1);
+        go(&mut st, Nav::PageDown);
+        assert_eq!(st.selected, 3);
+        go(&mut st, Nav::Right);
+        assert_eq!(st.selected, 3);
+        go(&mut st, Nav::Bottom);
+        assert_eq!(st.selected, 5);
+        go(&mut st, Nav::Down);
+        assert_eq!(st.selected, 5);
+        go(&mut st, Nav::Top);
+        assert_eq!(st.selected, 0);
+        go(&mut st, Nav::Up);
+        assert_eq!(st.selected, 0);
+        go(&mut st, Nav::End);
+        assert_eq!(st.selected, 5);
+        go(&mut st, Nav::Row(2));
+        assert_eq!(st.selected, 1);
+        st.nav(
+            NavInput {
+                nav: Nav::Down,
+                count: 3,
+                extend: false,
+            },
+            2,
+        );
+        assert_eq!(st.selected, 4);
+        go(&mut st, Nav::HalfPageUp);
+        assert_eq!(st.selected, 3);
+        // An empty list stays at 0.
+        let mut empty = OutputPanelState::new(10);
+        go(&mut empty, Nav::Bottom);
+        assert_eq!(empty.selected, 0);
+    }
+
+    #[test]
+    fn empty_filtered_list_message() {
+        use crate::ui::output_panel::OutputPanel;
+        use crate::ui::theme::Theme;
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+        use ratatui::widgets::Widget;
+        init(Locale::PtBr);
+        let draw = |st: &OutputPanelState| {
+            let area = Rect::new(0, 0, 80, 5);
+            let mut buf = Buffer::empty(area);
+            OutputPanel {
+                state: st,
+                focused: true,
+                theme: &Theme::default(),
+            }
+            .render(area, &mut buf);
+            buf.content().iter().map(|c| c.symbol()).collect::<String>()
+        };
+        let mut st = OutputPanelState::new(10);
+        assert!(draw(&st).contains(tr(Msg::OutputEmpty)));
+        st.push_front(hist("c1", "select 1"));
+        st.search = Some(LineInput {
+            text: "zzz".into(),
+            editing: false,
+        });
+        let screen = draw(&st);
+        assert!(screen.contains(tr(Msg::OutputNoMatch)), "{screen}");
+        assert!(!screen.contains(tr(Msg::OutputEmpty)));
+        st.search = None;
+        st.filter = OutputFilter::Tab("other".into());
+        assert!(draw(&st).contains(tr(Msg::OutputNoMatch)));
     }
 
     #[test]

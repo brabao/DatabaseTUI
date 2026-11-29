@@ -20,6 +20,7 @@ mod files;
 mod history;
 pub mod keys;
 pub mod layout;
+pub mod nav;
 mod persist;
 mod results;
 pub mod tabs;
@@ -147,6 +148,8 @@ pub struct App {
     keymap: Keymap,
     /// Vim state shared by every tab (the register, ...).
     vim: VimShared,
+    /// The panels' navigation layer (its pending keys).
+    nav_keys: nav::NavKeys,
 }
 
 impl App {
@@ -270,6 +273,7 @@ impl App {
             area: Rect::new(0, 0, layout::MIN_WIDTH, layout::MIN_HEIGHT),
             keymap: settings.keymap,
             vim: VimShared::default(),
+            nav_keys: nav::NavKeys::default(),
         };
         for (msg, level) in startup {
             app.append_status(msg, level);
@@ -289,6 +293,7 @@ impl App {
         let before = (self.tabs.active().id, self.focus);
         let control = self.on_event(ev);
         self.close_vim_cmdline_if_left(before);
+        self.stop_unfocused_inputs();
         self.autosave_if_due();
         control
     }
@@ -479,12 +484,8 @@ impl App {
             return self.on_modal_outcome(outcome);
         }
         // The input line of the focused panel takes its keys before the
-        // table while it is being edited (for now only the Output search;
-        // the tree filters and the grid search join it here).
-        if self.focus == Focus::Bottom
-            && self.vis.bottom == Some(BottomTab::Output)
-            && self.output.search_key(k)
-        {
+        // table while it is being edited.
+        if self.panel_input_key(&k) {
             return Control::Continue;
         }
         // So does the editor's find bar, leaving the keys it does not use.
@@ -504,6 +505,7 @@ impl App {
         let cx = keys::KeyContext {
             focus: self.focus,
             bottom: self.vis.bottom,
+            vim: self.keymap == Keymap::Vim,
         };
         if let Some(a) = keys::action_for(&k, cx) {
             return self.dispatch(a);
@@ -515,11 +517,68 @@ impl App {
                 return self.vim_key(k).unwrap_or(Control::Continue);
             }
             Focus::Editor => self.editor_key(k),
-            Focus::Files => self.files_key(k),
-            Focus::Databases => self.tree_key(k),
-            Focus::Bottom => self.bottom_key(k),
+            Focus::Files | Focus::Databases | Focus::Bottom => self.panel_nav_key(&k),
         }
         Control::Continue
+    }
+
+    /// Gives `k` to the input line of the focused panel while it is being
+    /// edited (the Output search); `true` when the line used it.
+    fn panel_input_key(&mut self, k: &KeyEvent) -> bool {
+        match (self.focus, self.vis.bottom) {
+            (Focus::Bottom, Some(BottomTab::Output)) => self.output.search_key(k),
+            _ => false,
+        }
+    }
+
+    /// Whether the focused panel's input line is being edited.
+    fn panel_input_editing(&self) -> bool {
+        match (self.focus, self.vis.bottom) {
+            (Focus::Bottom, Some(BottomTab::Output)) => self.output.searching(),
+            _ => false,
+        }
+    }
+
+    /// Ends the editing of the input lines of panels without focus (their
+    /// text stays as the panel's filter).
+    fn stop_unfocused_inputs(&mut self) {
+        let output = self.focus == Focus::Bottom && self.vis.bottom == Some(BottomTab::Output);
+        if !output {
+            self.output.stop_search();
+        }
+    }
+
+    /// The navigation layer of the focused panel: keys become moves of its
+    /// selection.
+    fn panel_nav_key(&mut self, k: &KeyEvent) {
+        let vim = self.keymap == Keymap::Vim;
+        if let nav::NavStep::Nav(n) = self.nav_keys.translate(k, vim) {
+            self.panel_nav(n);
+        }
+    }
+
+    /// Applies `n` to the focused panel.
+    fn panel_nav(&mut self, n: nav::NavInput) {
+        let rects = compute(self.area, &self.vis);
+        // Rows inside a panel's borders.
+        let inner = |r: Option<Rect>| usize::from(r.unwrap_or_default().height.saturating_sub(2));
+        match (self.focus, self.vis.bottom) {
+            (Focus::Files, _) => {
+                let action = self.files.nav(n, inner(rects.files));
+                self.files_action(action);
+            }
+            (Focus::Databases, _) => {
+                let action = self.tree.nav(n, &self.cache, inner(rects.databases));
+                self.tree_action(action);
+            }
+            (Focus::Bottom, Some(BottomTab::Result)) => self.grid_nav(n),
+            (Focus::Bottom, Some(BottomTab::Output)) => {
+                let search = usize::from(self.output.searching());
+                let page = inner(rects.bottom).saturating_sub(search);
+                self.output.nav(n, page);
+            }
+            _ => {}
+        }
     }
 
     /// Performs `a`, the action a shortcut resolved to.
@@ -561,6 +620,17 @@ impl App {
             Action::CopySelection => self.copy_selection(),
             Action::CopyAs => self.open_copy_as(),
             Action::ExportResult => self.open_export(),
+            Action::ResultSelectAll => self.select_all(),
+            Action::FilesOpen
+            | Action::FilesNewFile
+            | Action::FilesNewFolder
+            | Action::FilesRename
+            | Action::FilesDelete => self.files_command(a),
+            Action::DbToggle
+            | Action::DbNewConnection
+            | Action::DbEditConnection
+            | Action::DbDeleteConnection
+            | Action::DbReload => self.tree_command(a),
             Action::CommandPalette => self.modal = Some(Modal::Palette(PaletteState::new())),
             Action::Find => self.open_find(false),
             Action::Replace => self.open_find(true),
@@ -572,6 +642,18 @@ impl App {
     /// `F1`–`F4` / `Alt+1`–`Alt+4`: show and focus, focus, or hide.
     fn panel(&mut self, p: PanelKey) {
         self.focus = panel_key(&mut self.vis, self.focus, p);
+    }
+
+    /// Shows and focuses the Files or Databases panel (a panel action run
+    /// from the palette acts there).
+    fn focus_side_panel(&mut self, target: Focus) {
+        let p = match target {
+            Focus::Databases => PanelKey::Databases,
+            _ => PanelKey::Files,
+        };
+        if self.focus != target {
+            self.panel(p);
+        }
     }
 
     fn toggle(&mut self, f: impl FnOnce(&mut Visibility)) {
@@ -685,14 +767,6 @@ impl App {
                 }
             }
             _ => {}
-        }
-    }
-
-    fn bottom_key(&mut self, k: KeyEvent) {
-        match self.vis.bottom {
-            Some(BottomTab::Result) => self.grid_key(k),
-            Some(BottomTab::Output) => self.output_key(k),
-            None => {}
         }
     }
 
