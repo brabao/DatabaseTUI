@@ -5,6 +5,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use crossterm::event::Event;
 
 use crate::db::worker::{SessionEvent, SessionId};
+use crate::export::job::ExportEvent;
 use crate::output::HistoryEntry;
 
 /// Everything the UI loop reacts to.
@@ -35,6 +36,8 @@ pub enum AppEvent {
         /// Text read from the system clipboard.
         text: Option<String>,
     },
+    /// Progress or outcome of a file export.
+    Export(ExportEvent),
     /// Periodic wake-up when nothing else happened.
     Tick,
 }

@@ -8,7 +8,7 @@
 //! The handlers are split by concern: `exec` (running statements and worker
 //! events), `files` (workspace files and saving), `dbpanel` (connections,
 //! the Databases tree and its metadata workers), `history` (the history
-//! writer task), `results` (copying from the grid) and `draw` (rendering).
+//! writer task), `results` (copying and exporting results) and `draw` (rendering).
 
 mod dbpanel;
 mod draw;
@@ -34,6 +34,7 @@ use crate::clipboard::{Clipboard, ClipboardMode, CopyResult};
 use crate::config::connections::ConnectionStore;
 use crate::db::worker::{SessionEvent, SessionHandle, SessionId};
 use crate::editor::{self, KeyOutcome};
+use crate::export::job::ExportHandle;
 use crate::export::Format;
 use crate::i18n::{tr, trf, Msg};
 use crate::metadata::MetadataCache;
@@ -80,6 +81,14 @@ pub struct App {
     copy_format: Format,
     /// Whether copies include the header row.
     copy_headers: bool,
+    /// Format and header choice of the last export (the dialog's defaults).
+    export_format: Format,
+    export_headers: bool,
+    /// Running export jobs: job id -> (editor tab id, handle).
+    exports: HashMap<u64, (u64, ExportHandle)>,
+    next_export: u64,
+    /// Where background jobs (exports) report.
+    events: Sender<AppEvent>,
     store: ConnectionStore,
     /// `connections.toml` exists but could not be read: never overwrite it.
     store_readonly: bool,
@@ -154,6 +163,11 @@ impl App {
             clipboard: Clipboard::new(ClipboardMode::Auto, events.clone()),
             copy_format: Format::Tsv,
             copy_headers: true,
+            export_format: Format::Csv,
+            export_headers: true,
+            exports: HashMap::new(),
+            next_export: 0,
+            events: events.clone(),
             store,
             store_readonly,
             tree,
@@ -188,18 +202,23 @@ impl App {
                     editor::paste(&mut tab.buffer, &text);
                 }
             }
+            AppEvent::Export(e) => self.on_export(e),
             AppEvent::InputClosed(_) => return Control::Quit,
             AppEvent::Tick => {}
         }
         Control::Continue
     }
 
-    /// Stops every worker (recording the statements they interrupt) and the
+    /// Stops every worker (recording the statements they interrupt), cancels
+    /// every export (their temporary files are removed) and stops the
     /// history writer. Returns the writer task: it ends once every queued
     /// entry is stored, so the caller should await it (with a bounded wait)
     /// before dropping the runtime.
     pub fn shutdown(mut self) -> Option<JoinHandle<()>> {
         self.close_sessions(|_| true);
+        for (_, h) in self.exports.values() {
+            h.cancel();
+        }
         for h in self.meta.values() {
             h.send(crate::db::worker::SessionCommand::Close);
         }
@@ -310,7 +329,7 @@ impl App {
     fn dispatch(&mut self, a: Action) -> Control {
         match a {
             Action::Run => self.execute(),
-            Action::Cancel => self.cancel_run(),
+            Action::Cancel => self.cancel(),
             Action::ChooseConnection => self.open_picker(false),
             Action::NewConsole => {
                 self.tabs.open_console();
@@ -340,6 +359,7 @@ impl App {
             Action::NextResultTab => self.next_result_tab(),
             Action::CopySelection => self.copy_selection(),
             Action::CopyAs => self.open_copy_as(),
+            Action::ExportResult => self.open_export(),
             Action::CommandPalette => self.modal = Some(Modal::Palette(PaletteState::new())),
         }
         Control::Continue
@@ -407,6 +427,7 @@ impl App {
                     ModalAction::CloseTab(id) => self.close_tab(id),
                     ModalAction::DeleteFile(path) => self.delete_path(&path),
                     ModalAction::DeleteConnection(id) => self.delete_connection(&id),
+                    ModalAction::Export(req) => self.start_export(req),
                 }
             }
             ModalOutcome::Submitted(action, text) => {
@@ -443,6 +464,10 @@ impl App {
                 self.copy_format = st.format;
                 self.copy_headers = st.headers;
                 self.copy_selection();
+            }
+            ModalOutcome::Export(req) => {
+                self.modal = None;
+                self.request_export(req);
             }
             ModalOutcome::NewConnection => {
                 // `run_after_pick` survives: saving the form runs the query.

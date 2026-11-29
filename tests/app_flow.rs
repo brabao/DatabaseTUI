@@ -1080,3 +1080,167 @@ fn copy_huge_range_warns() {
     assert_eq!(level, databasetui::ui::statusbar::MessageLevel::Warning);
     assert!(t.app.take_terminal_output().is_empty());
 }
+
+/// The export dialog's state; panics when another modal is open.
+fn export_form(app: &App) -> databasetui::ui::modal::ExportFormState {
+    match app.modal() {
+        Some(Modal::Export(st)) => st.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// From the focused grid: opens the export dialog, replaces the path with
+/// `path`, chooses CSV and, with `all`, every row.
+fn fill_export(t: &mut TestApp, path: &std::path::Path, all: bool) {
+    use databasetui::export::job::ExportScope;
+    use databasetui::export::Format;
+    use databasetui::ui::modal::ExportField;
+    t.plain(KeyCode::Char('e'));
+    let st = export_form(&t.app);
+    assert_eq!(st.can_export_all, all);
+    while export_form(&t.app).field != ExportField::Path {
+        t.plain(KeyCode::Tab);
+    }
+    for _ in 0..st.path.chars().count() {
+        t.plain(KeyCode::Backspace);
+    }
+    let path = path.to_str().unwrap();
+    t.type_str(path);
+    while export_form(&t.app).field != ExportField::Format {
+        t.plain(KeyCode::BackTab);
+    }
+    while export_form(&t.app).format != Format::Csv {
+        t.plain(KeyCode::Right);
+    }
+    assert_eq!(export_form(&t.app).path, path);
+    if all {
+        t.plain(KeyCode::Tab);
+        assert_eq!(export_form(&t.app).field, ExportField::Scope);
+        t.plain(KeyCode::Right);
+        assert_eq!(export_form(&t.app).scope, ExportScope::All);
+    }
+}
+
+fn status_is(app: &App, msg: &str) -> bool {
+    app.status_message().is_some_and(|(m, _)| m == msg)
+}
+
+#[test]
+fn export_loaded_rows() {
+    let mut t = TestApp::new();
+    run_and_focus_grid(&mut t, "select name from customers order by id;");
+    t.pump_until("complete result", TIMEOUT, |a| {
+        TestApp::result(a).is_some_and(|r| r.complete)
+    });
+    let out = t.tmp.path().join("c.csv");
+    fill_export(&mut t, &out, false);
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none());
+    let done = trf(Msg::Exported, &[("n", &2), ("path", &out.display())]);
+    t.pump_until("export done", TIMEOUT, |a| status_is(a, &done));
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "name\nAna\nBia\n");
+
+    // Again: the file exists, so the app asks before replacing it.
+    std::fs::write(&out, "old").unwrap();
+    fill_export(&mut t, &out, false);
+    t.plain(KeyCode::Enter);
+    match t.app.modal() {
+        Some(Modal::Confirm { message, .. }) => {
+            assert_eq!(
+                *message,
+                trf(Msg::OverwriteFile, &[("path", &out.display())])
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "old");
+    t.plain(KeyCode::Enter);
+    t.pump_until("export replaced", TIMEOUT, |a| status_is(a, &done));
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "name\nAna\nBia\n");
+    let names: Vec<_> = std::fs::read_dir(t.tmp.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(!names.iter().any(|n| n.ends_with(".part")), "{names:?}");
+}
+
+#[test]
+fn export_into_missing_folder_reports_error() {
+    let mut t = TestApp::new();
+    run_and_focus_grid(&mut t, "select name from customers order by id;");
+    let out = t.tmp.path().join("missing").join("c.csv");
+    fill_export(&mut t, &out, false);
+    t.plain(KeyCode::Enter);
+    t.pump_until("export failure", TIMEOUT, |a| {
+        a.status_message().is_some_and(|(m, l)| {
+            l == databasetui::ui::statusbar::MessageLevel::Error
+                && m.starts_with(&trf(Msg::ExportFailed, &[("msg", &"")]))
+        })
+    });
+    assert!(!t.tmp.path().join("missing").exists());
+}
+
+#[test]
+fn export_all_reruns_query() {
+    let mut t = TestApp::new();
+    run_and_focus_grid(&mut t, "select x from n;");
+    t.pump_until("first page", TIMEOUT, |a| TestApp::result_rows(a) >= 500);
+    let out = t.tmp.path().join("n.csv");
+    fill_export(&mut t, &out, true);
+    t.plain(KeyCode::Enter);
+    let done = trf(Msg::Exported, &[("n", &1200), ("path", &out.display())]);
+    t.pump_until("export done", TIMEOUT, |a| status_is(a, &done));
+    let text = std::fs::read_to_string(&out).unwrap();
+    assert_eq!(text.lines().count(), 1201);
+    // The grid still holds only its first page.
+    assert_eq!(TestApp::result_rows(&t.app), 500);
+}
+
+/// Endless rows: an export of everything only ends when cancelled.
+const ENDLESS_ROWS: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c \
+     WHERE x < 1000000000) SELECT x FROM c";
+
+/// Runs [`ENDLESS_ROWS`], stops it after its first page (F9) and starts
+/// exporting every row to `out`.
+fn start_endless_export(t: &mut TestApp, out: &std::path::Path) {
+    run_and_focus_grid(t, ENDLESS_ROWS);
+    t.pump_until("first page", TIMEOUT, |a| TestApp::result_rows(a) >= 500);
+    t.plain(KeyCode::F(9));
+    assert!(TestApp::result(&t.app).is_some_and(|r| r.stopped));
+    fill_export(t, out, true);
+    t.plain(KeyCode::Enter);
+    t.pump_until("export progress", TIMEOUT, |a| {
+        a.status_message()
+            .is_some_and(|(m, _)| m == trf(Msg::Exporting, &[("n", &5_000)]))
+    });
+}
+
+#[test]
+fn f9_cancels_the_tabs_export() {
+    let mut t = TestApp::new();
+    let out = t.tmp.path().join("endless.csv");
+    start_endless_export(&mut t, &out);
+    t.plain(KeyCode::F(9));
+    t.pump_until("export cancelled", TIMEOUT, |a| {
+        status_is(a, tr(Msg::ExportCancelled))
+    });
+    assert!(!out.exists());
+    assert!(!t.tmp.path().join(".endless.csv.part").exists());
+    // Nothing left to cancel.
+    t.plain(KeyCode::F(9));
+    assert!(status_is(&t.app, tr(Msg::NothingRunning)));
+}
+
+#[test]
+fn shutdown_cancels_exports() {
+    let mut t = TestApp::new();
+    let out = t.tmp.path().join("endless.csv");
+    start_endless_export(&mut t, &out);
+    let TestApp { app, rx, _rt, tmp } = t;
+    drop(app.shutdown());
+    // Dropping the runtime waits for the export's blocking writer.
+    drop(_rt);
+    drop(rx);
+    assert!(!out.exists());
+    assert!(!tmp.path().join(".endless.csv.part").exists());
+}

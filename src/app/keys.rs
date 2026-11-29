@@ -69,6 +69,8 @@ pub enum Action {
     CopySelection,
     /// Result: copy the selection after choosing the format.
     CopyAs,
+    /// Result: export the result to a file.
+    ExportResult,
     /// Open the command palette.
     CommandPalette,
 }
@@ -104,6 +106,7 @@ impl Action {
         Action::NextResultTab,
         Action::CopySelection,
         Action::CopyAs,
+        Action::ExportResult,
         Action::CommandPalette,
     ];
 
@@ -136,6 +139,7 @@ impl Action {
             Action::NextResultTab => Msg::KeyNextResult,
             Action::CopySelection => Msg::KeyCopy,
             Action::CopyAs => Msg::KeyCopyAs,
+            Action::ExportResult => Msg::KeyExport,
             Action::CommandPalette => Msg::KeyCommandPalette,
         }
     }
@@ -352,6 +356,11 @@ pub const BINDINGS: &[Binding] = &[
         Scope::Panel(PanelScope::Result),
     ),
     bind(
+        Action::ExportResult,
+        &[key(KeyCode::Char('e'))],
+        Scope::Panel(PanelScope::Result),
+    ),
+    bind(
         Action::OutputReopen,
         &[key(KeyCode::Enter)],
         Scope::Panel(PanelScope::Output),
@@ -500,6 +509,7 @@ mod tests {
             | Action::NextResultTab
             | Action::CopySelection
             | Action::CopyAs
+            | Action::ExportResult
             | Action::CommandPalette => assert!(Action::ALL.contains(&a), "{a:?}"),
         }
     }
@@ -574,6 +584,9 @@ mod tests {
             (KeyCode::Char('y'), n, res, Some(CopySelection)),
             (KeyCode::Char('c'), ctrl, res, Some(CopySelection)),
             (KeyCode::Char('Y'), shift, res, Some(CopyAs)),
+            (KeyCode::Char('e'), n, res, Some(ExportResult)),
+            (KeyCode::Char('e'), n, ed, None),
+            (KeyCode::Char('e'), n, out, None),
             (KeyCode::Char('y'), n, ed, None),
             (KeyCode::Char('c'), ctrl, ed, None),
             (KeyCode::Char('['), n, out, None),

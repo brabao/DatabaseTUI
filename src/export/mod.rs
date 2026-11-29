@@ -5,6 +5,8 @@
 //! format streams row batches except [`Format::Text`], which needs all rows
 //! to compute column widths and writes on [`Exporter::finish`].
 
+pub mod job;
+
 use std::io::{self, Write};
 
 use crate::db::types::{Column, Value};
@@ -76,7 +78,7 @@ impl Format {
 }
 
 /// Options shared by all formats.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportOptions {
     /// Write the header row (CSV, TSV and aligned text; the others ignore it
     /// or always write one).

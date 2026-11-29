@@ -218,6 +218,36 @@ pub enum Msg {
     CopyAsFormat,
     /// Label of the header toggle in the "Copy as…" dialog.
     CopyAsHeaders,
+    /// Key help (Result): export the result to a file.
+    KeyExport,
+    /// There is no result data to export.
+    NothingToExport,
+    /// Title of the export dialog.
+    ExportTitle,
+    /// Hint of the export dialog.
+    ExportHint,
+    /// Label of the scope row in the export dialog.
+    ExportScopeLabel,
+    /// Scope choice: the rows already loaded.
+    ExportScopeLoaded,
+    /// Scope choice: every row, running the statement again.
+    ExportScopeAll,
+    /// Label of the table row in the export dialog.
+    ExportTable,
+    /// Validation: empty table name for SQL INSERT.
+    ExportTableRequired,
+    /// Overwrite confirmation; arg `path`.
+    OverwriteFile,
+    /// Export progress; arg `n` (rows written).
+    Exporting,
+    /// Export finished; args `n` (rows) and `path`.
+    Exported,
+    /// Export failed; arg `msg`.
+    ExportFailed,
+    /// The export was cancelled.
+    ExportCancelled,
+    /// The export destination folder does not exist; arg `dir`.
+    ExportDirMissing,
     /// connections.toml could not be read; arg `msg`.
     ConnectionsLoadFailed,
     /// connections.toml could not be written; arg `msg`.
@@ -482,6 +512,40 @@ fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::CopyAsFormat) => "Formato",
         (Locale::En, Msg::CopyAsHeaders) => "Header",
         (Locale::PtBr, Msg::CopyAsHeaders) => "Cabeçalho",
+        (Locale::En, Msg::KeyExport) => "Export…",
+        (Locale::PtBr, Msg::KeyExport) => "Exportar…",
+        (Locale::En, Msg::NothingToExport) => "Nothing to export",
+        (Locale::PtBr, Msg::NothingToExport) => "Nada para exportar",
+        (Locale::En, Msg::ExportTitle) => "Export result",
+        (Locale::PtBr, Msg::ExportTitle) => "Exportar resultado",
+        (Locale::En, Msg::ExportHint) => {
+            "Tab field · ←→ change · Space header · Enter export · Esc cancel"
+        }
+        (Locale::PtBr, Msg::ExportHint) => {
+            "Tab campo · ←→ alterar · Espaço cabeçalho · Enter exportar · Esc cancelar"
+        }
+        (Locale::En, Msg::ExportScopeLabel) => "Scope",
+        (Locale::PtBr, Msg::ExportScopeLabel) => "Escopo",
+        (Locale::En, Msg::ExportScopeLoaded) => "loaded rows",
+        (Locale::PtBr, Msg::ExportScopeLoaded) => "linhas carregadas",
+        (Locale::En, Msg::ExportScopeAll) => "all rows (runs the query again)",
+        (Locale::PtBr, Msg::ExportScopeAll) => "todas as linhas (executa a consulta de novo)",
+        (Locale::En, Msg::ExportTable) => "Table",
+        (Locale::PtBr, Msg::ExportTable) => "Tabela",
+        (Locale::En, Msg::ExportTableRequired) => "Table is required",
+        (Locale::PtBr, Msg::ExportTableRequired) => "A tabela é obrigatória",
+        (Locale::En, Msg::OverwriteFile) => "Replace {path}?",
+        (Locale::PtBr, Msg::OverwriteFile) => "Substituir {path}?",
+        (Locale::En, Msg::Exporting) => "Exporting… {n} rows",
+        (Locale::PtBr, Msg::Exporting) => "Exportando… {n} linhas",
+        (Locale::En, Msg::Exported) => "{n} rows exported to {path}",
+        (Locale::PtBr, Msg::Exported) => "{n} linhas exportadas para {path}",
+        (Locale::En, Msg::ExportFailed) => "Export failed: {msg}",
+        (Locale::PtBr, Msg::ExportFailed) => "Falha ao exportar: {msg}",
+        (Locale::En, Msg::ExportCancelled) => "Export cancelled",
+        (Locale::PtBr, Msg::ExportCancelled) => "Exportação cancelada",
+        (Locale::En, Msg::ExportDirMissing) => "Folder does not exist: {dir}",
+        (Locale::PtBr, Msg::ExportDirMissing) => "A pasta não existe: {dir}",
         (Locale::En, Msg::ConnectionsLoadFailed) => "Could not read connections: {msg}",
         (Locale::PtBr, Msg::ConnectionsLoadFailed) => "Erro ao ler conexões: {msg}",
         (Locale::En, Msg::ConnectionsSaveFailed) => "Could not save connections: {msg}",
