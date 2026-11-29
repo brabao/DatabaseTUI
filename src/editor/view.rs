@@ -63,9 +63,22 @@ fn cell_width(c: char) -> usize {
     c.width().unwrap_or(1)
 }
 
-/// Display column of char column `col` within `line`.
-fn display_col(line: &str, col: usize) -> usize {
-    line.chars().take(col).map(cell_width).sum()
+/// Cells `c` takes when it starts at display column `at`: a tab runs to the
+/// next multiple of `tab`, anything else is its [`cell_width`].
+fn cell_width_at(c: char, at: usize, tab: usize) -> usize {
+    if c == '\t' {
+        tab - at % tab
+    } else {
+        cell_width(c)
+    }
+}
+
+/// Display column of char column `col` within `line`, expanding tabs to
+/// multiples of `tab`.
+fn display_col(line: &str, col: usize, tab: usize) -> usize {
+    line.chars()
+        .take(col)
+        .fold(0, |at, c| at + cell_width_at(c, at, tab))
 }
 
 /// Width of the gutter: line-number digits plus one space.
@@ -87,7 +100,7 @@ impl EditorView<'_> {
         if row >= area.height as usize {
             return None;
         }
-        let dcol = display_col(&self.buf.line(cur.line), cur.col);
+        let dcol = display_col(&self.buf.line(cur.line), cur.col, self.buf.tab_width());
         let rel = dcol.checked_sub(state.left_col)?;
         if rel >= text_w {
             return None;
@@ -121,11 +134,11 @@ impl EditorView<'_> {
             return;
         }
         let line = self.buf.line(cur.line);
-        let dcol = display_col(&line, cur.col);
+        let dcol = display_col(&line, cur.col, self.buf.tab_width());
         let cw = line
             .chars()
             .nth(cur.col)
-            .map_or(1, |c| cell_width(c).max(1));
+            .map_or(1, |c| cell_width_at(c, dcol, self.buf.tab_width()).max(1));
         if dcol < state.left_col {
             state.left_col = dcol;
         } else if dcol + cw > state.left_col + text_w {
@@ -178,7 +191,7 @@ impl EditorView<'_> {
         };
         for (col, ch) in line.chars().enumerate() {
             let len = ch.len_utf8();
-            let w = cell_width(ch);
+            let w = cell_width_at(ch, dcol, self.buf.tab_width());
             while tix < state.tokens.len() && state.tokens[tix].end <= byte {
                 tix += 1;
             }
@@ -488,6 +501,35 @@ mod tests {
         let area = Rect::new(3, 2, 30, 5);
         // Gutter: 1 digit + 1 space = 2.
         assert_eq!(view.cursor_screen_pos(area, &st), Some((3 + 2 + 4, 2)));
+    }
+
+    #[test]
+    fn tab_expands_to_tab_stop() {
+        let mut b = Buffer::from_text("\tx");
+        b.set_tab_width(4);
+        b.set_cursor(Pos { line: 0, col: 1 });
+        let mut st = EditorViewState::default();
+        let term = render(&b, 20, 3, &mut st);
+        // Gutter: 1 digit + 1 space = 2.
+        assert_eq!(term.backend().buffer()[(2 + 4, 0)].symbol(), "x");
+        assert_eq!(term.backend().buffer()[(2 + 1, 0)].symbol(), " ");
+        let view = EditorView {
+            buf: &b,
+            dialect: Dialect::Generic,
+            theme: &Theme::default(),
+            focused: true,
+            search: None,
+        };
+        assert_eq!(
+            view.cursor_screen_pos(Rect::new(0, 0, 20, 3), &st),
+            Some((2 + 4, 0))
+        );
+        // A tab after text only reaches the next stop.
+        let mut b = Buffer::from_text("ab\tx");
+        b.set_tab_width(4);
+        b.set_cursor(Pos { line: 0, col: 3 });
+        let term = render(&b, 20, 3, &mut st);
+        assert_eq!(term.backend().buffer()[(2 + 4, 0)].symbol(), "x");
     }
 
     #[test]

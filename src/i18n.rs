@@ -216,6 +216,8 @@ pub enum Msg {
     UnknownConnection,
     /// History could not be opened or written; arg `msg`.
     HistoryUnavailable,
+    /// `config.toml` could not be read; arg `msg`.
+    ConfigInvalid,
     /// A copy was too big for OSC 52 and no system clipboard is in use.
     ClipboardTooLarge,
     /// Key help (Result): copy the selection.
@@ -535,6 +537,8 @@ fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::UnknownConnection) => "A conexão da aba não existe mais",
         (Locale::En, Msg::HistoryUnavailable) => "History unavailable: {msg}",
         (Locale::PtBr, Msg::HistoryUnavailable) => "Histórico indisponível: {msg}",
+        (Locale::En, Msg::ConfigInvalid) => "Invalid config.toml ({msg}); using the defaults",
+        (Locale::PtBr, Msg::ConfigInvalid) => "config.toml inválido ({msg}); usando os padrões",
         (Locale::En, Msg::ClipboardTooLarge) => {
             "Too large for the terminal clipboard (OSC 52); use export"
         }

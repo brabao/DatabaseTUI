@@ -17,6 +17,7 @@ use crossterm::terminal::{
 use crossterm::{cursor, execute};
 use databasetui::app::event::{spawn_input_thread, AppEvent};
 use databasetui::app::{App, Control};
+use databasetui::config::settings::Settings;
 use databasetui::i18n;
 use databasetui::paths::AppPaths;
 use ratatui::backend::CrosstermBackend;
@@ -34,13 +35,21 @@ static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn main() -> anyhow::Result<()> {
     let paths = AppPaths::resolve()?;
+    // The warning text needs the locale, so it is built after `i18n::init`.
+    let (settings, settings_error) = match Settings::read(&paths.config_dir.join("config.toml")) {
+        Ok(s) => (s, None),
+        Err(msg) => (Settings::default(), Some(msg)),
+    };
     i18n::init(i18n::detect(
-        config_language(&paths).as_deref(),
+        settings.language.as_deref(),
         env_language().as_deref(),
     ));
     let rt = tokio::runtime::Runtime::new().context("starting the async runtime")?;
     let (tx, rx) = mpsc::channel();
-    let mut app = App::new(paths, rt.handle().clone(), tx.clone())?;
+    let mut app = App::new(paths, settings, rt.handle().clone(), tx.clone())?;
+    if let Some(msg) = settings_error {
+        app.warn(Settings::warning(&msg));
+    }
 
     install_panic_hook();
     let result = setup_terminal().and_then(|mut terminal| {
@@ -144,13 +153,6 @@ fn install_panic_hook() {
         }
         default(info);
     }));
-}
-
-/// `language` from `<config_dir>/config.toml`, if set.
-fn config_language(paths: &AppPaths) -> Option<String> {
-    let text = std::fs::read_to_string(paths.config_dir.join("config.toml")).ok()?;
-    let table: toml::Table = toml::from_str(&text).ok()?;
-    table.get("language")?.as_str().map(str::to_string)
 }
 
 /// The locale from the environment: `LC_ALL` wins over `LANG`.

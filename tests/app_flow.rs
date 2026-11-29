@@ -9,6 +9,8 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use databasetui::app::event::AppEvent;
 use databasetui::app::layout::Focus;
 use databasetui::app::{App, Control};
+use databasetui::clipboard::ClipboardMode;
+use databasetui::config::settings::Settings;
 use databasetui::db::types::Value;
 use databasetui::db::worker::SessionEvent;
 use databasetui::db::DbError;
@@ -91,9 +93,12 @@ impl TestApp {
         std::fs::write(paths.config_dir.join("connections.toml"), toml).unwrap();
         std::fs::write(paths.workspace_dir.join("a.sql"), "select 1;\n").unwrap();
         let (tx, rx) = mpsc::channel();
-        let mut app = App::new(paths, rt.handle().clone(), tx).unwrap();
         // Hermetic: never touch the real system clipboard; paste is synchronous.
-        app.set_clipboard_mode(databasetui::clipboard::ClipboardMode::Osc52);
+        let settings = Settings {
+            clipboard: ClipboardMode::Osc52,
+            ..Settings::default()
+        };
+        let app = App::new(paths, settings, rt.handle().clone(), tx).unwrap();
         TestApp {
             app,
             rx,
@@ -374,6 +379,31 @@ fn delete_open_file_detaches_tab() {
     assert!(tab.path.is_none());
     assert!(tab.buffer.is_dirty());
     assert!(t.screen().contains('●'));
+}
+
+#[test]
+fn editorconfig_applies_on_edit_and_save() {
+    let mut t = TestApp::new();
+    std::fs::write(
+        t.workspace().join(".editorconfig"),
+        "root = true\n[*.sql]\nindent_style = tab\nindent_size = 2\n\
+         insert_final_newline = true\ntrim_trailing_whitespace = true\n",
+    )
+    .unwrap();
+    t.key(KeyCode::Left, KeyModifiers::ALT);
+    t.plain(KeyCode::Enter);
+    assert_eq!(t.app.tabs().active().buffer.text(), "select 1;\n");
+    t.key(KeyCode::End, KeyModifiers::CONTROL);
+    t.plain(KeyCode::Tab);
+    t.type_str("x  ");
+    assert_eq!(t.app.tabs().active().buffer.text(), "select 1;\n\tx  ");
+    t.key(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    let saved = std::fs::read_to_string(t.workspace().join("a.sql")).unwrap();
+    assert_eq!(saved, "select 1;\n\tx\n");
+    // The buffer got the same text and the cleanup is one undo step.
+    let tab = t.app.tabs().active();
+    assert_eq!(tab.buffer.text(), saved);
+    assert!(!tab.buffer.is_dirty());
 }
 
 #[test]

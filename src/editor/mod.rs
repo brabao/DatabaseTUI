@@ -2,6 +2,7 @@
 //! the standard keymap, the highlighted view widget and find/replace.
 
 pub mod buffer;
+pub mod editorconfig;
 pub mod find;
 pub mod keymap;
 pub mod search;
