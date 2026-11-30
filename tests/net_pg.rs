@@ -1,7 +1,7 @@
 //! PostgreSQL driver against the servers of `compose.yaml` (13 and 18):
 //! connecting, TLS, authentication, types, paging, cancelling, error
-//! positions and a lost connection. Skipped unless `DBTUI_IT=1` (run
-//! `scripts/it.sh pg13 pg18`).
+//! positions, a lost connection, catalog metadata and transactions.
+//! Skipped unless `DBTUI_IT=1` (run `scripts/it.sh pg13 pg18`).
 
 mod common;
 
@@ -562,4 +562,471 @@ fn server_restart_reports_disconnected() {
         );
         drop(h);
     }
+}
+
+/// Starts a worker on `t` in `mode` and waits for the first `TxState`.
+fn start_mode(rt: &Runtime, t: &Target, mode: TxMode) -> (SessionHandle, Events) {
+    let (tx, rx) = mpsc::channel();
+    let spec = SessionSpec {
+        config: config(t),
+        database: None,
+        secrets: secrets(),
+        timeout: CONNECT,
+        mode,
+    };
+    let h = spawn_session(rt.handle(), ID, spec, tx);
+    let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CONNECT);
+    assert!(
+        matches!(evs.last(), Some(SessionEvent::TxState { state: TxState::Idle, mode: m }) if *m == mode),
+        "{}: {evs:?}",
+        t.name
+    );
+    (h, rx)
+}
+
+/// Runs `sql` (one or more statements, autocommit) on a new connection to
+/// `t`, panicking on error.
+async fn setup(t: &Target, sql: &[&str]) {
+    let mut s = open(t).await;
+    for stmt in sql {
+        query(&mut s, stmt)
+            .await
+            .unwrap_or_else(|e| panic!("{}: {stmt}: {e}", t.name));
+    }
+}
+
+/// The number of rows of `table`, counted on a new connection.
+async fn count(t: &Target, table: &str) -> i64 {
+    let mut s = open(t).await;
+    match one_row(&mut s, &format!("select count(*) from {table}")).await[..] {
+        [Value::Int(n)] => n,
+        ref other => panic!("{other:?}"),
+    }
+}
+
+fn tx_state_is(e: &SessionEvent, want: TxState) -> bool {
+    matches!(e, SessionEvent::TxState { state, .. } if *state == want)
+}
+
+fn last_tx_state(evs: &[SessionEvent]) -> Option<TxState> {
+    evs.iter().rev().find_map(|e| match e {
+        SessionEvent::TxState { state, .. } => Some(*state),
+        _ => None,
+    })
+}
+
+#[test]
+fn metadata_lists() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            setup(
+                &t,
+                &[
+                    "drop schema if exists s cascade",
+                    "create schema s",
+                    "create table s.p(id int primary key)",
+                    "create table s.c(id int, p_id int references s.p(id), \
+                     g int generated always as (id*2) stored)",
+                    "create index ci on s.c(p_id)",
+                    "create view s.v as select 1",
+                ],
+            )
+            .await;
+            let mut s = open(&t).await;
+            let dbs = s.list_databases().await.unwrap();
+            assert!(dbs.iter().any(|d| d == "dbtui"), "{dbs:?}");
+            assert!(dbs.iter().any(|d| d == "other"), "{dbs:?}");
+            assert!(!dbs.iter().any(|d| d.starts_with("template")), "{dbs:?}");
+            let mut sorted = dbs.clone();
+            sorted.sort();
+            assert_eq!(dbs, sorted);
+
+            let schemas: Vec<String> = s
+                .list_schemas()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|x| x.name)
+                .collect();
+            assert!(schemas.iter().any(|n| n == "s"), "{schemas:?}");
+            assert!(schemas.iter().any(|n| n == "public"), "{schemas:?}");
+            assert!(
+                !schemas
+                    .iter()
+                    .any(|n| n.starts_with("pg_") || n == "information_schema"),
+                "{schemas:?}"
+            );
+
+            let tables = s.list_tables("s").await.unwrap();
+            let table = |name: &str, kind| TableInfo {
+                schema: "s".into(),
+                name: name.into(),
+                kind,
+            };
+            assert_eq!(
+                tables,
+                [
+                    table("c", TableType::Table),
+                    table("p", TableType::Table),
+                    table("v", TableType::View)
+                ]
+            );
+
+            let d = s.describe_table("s", "c").await.unwrap();
+            assert_eq!(d.table, table("c", TableType::Table));
+            let cols: Vec<_> = d
+                .columns
+                .iter()
+                .map(|c| (c.name.as_str(), c.type_name.as_str(), c.generated))
+                .collect();
+            assert_eq!(
+                cols,
+                [
+                    ("id", "integer", false),
+                    ("p_id", "integer", false),
+                    ("g", "integer", true)
+                ]
+            );
+            assert!(d.columns.iter().all(|c| c.nullable && !c.primary_key));
+            assert_eq!(
+                d.indexes,
+                [IndexInfo {
+                    name: "ci".into(),
+                    columns: vec!["p_id".into()],
+                    unique: false
+                }]
+            );
+            let fk = ForeignKey {
+                name: Some("c_p_id_fkey".into()),
+                from_schema: "s".into(),
+                from_table: "c".into(),
+                from_columns: vec!["p_id".into()],
+                to_schema: "s".into(),
+                to_table: "p".into(),
+                to_columns: vec!["id".into()],
+            };
+            assert_eq!(d.foreign_keys, std::slice::from_ref(&fk));
+            assert_eq!(s.foreign_keys("s").await.unwrap(), [fk]);
+
+            let p = s.describe_table("s", "p").await.unwrap();
+            assert_eq!(p.columns.len(), 1);
+            assert!(p.columns[0].primary_key && !p.columns[0].nullable);
+            assert_eq!(p.indexes.len(), 1);
+            assert!(p.indexes[0].unique, "{:?}", p.indexes);
+            assert!(p.foreign_keys.is_empty());
+
+            let v = s.describe_table("s", "v").await.unwrap();
+            assert_eq!(v.table.kind, TableType::View);
+            assert_eq!(v.columns.len(), 1);
+
+            match s.describe_table("s", "nope").await {
+                Err(DbError::Query { message, .. }) => {
+                    assert!(message.contains("nope"), "{message}")
+                }
+                other => panic!("{}: {other:?}", t.name),
+            }
+            assert_eq!(s.tx_state(), TxState::Idle);
+        }
+    });
+}
+
+#[test]
+fn metadata_keeps_the_transaction() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            setup(
+                &t,
+                &[
+                    "drop table if exists it_meta_tx",
+                    "create table it_meta_tx(id int)",
+                ],
+            )
+            .await;
+            let mut s = open(&t).await;
+            query(&mut s, "begin").await.unwrap();
+            query(&mut s, "insert into it_meta_tx values (1)")
+                .await
+                .unwrap();
+            assert_eq!(s.tx_state(), TxState::Open);
+            // A failing lookup inside the transaction does not abort it.
+            assert!(matches!(
+                s.describe_table("public", "it_nope").await,
+                Err(DbError::Query { .. })
+            ));
+            assert_eq!(s.tx_state(), TxState::Open);
+            // One that succeeds sees the transaction's own work.
+            let d = s.describe_table("public", "it_meta_tx").await.unwrap();
+            assert_eq!(d.columns[0].name, "id");
+            assert_eq!(one_row(&mut s, "select 1").await, [Value::Int(1)]);
+            s.commit().await.unwrap();
+            assert_eq!(s.tx_state(), TxState::Idle);
+            assert_eq!(count(&t, "it_meta_tx").await, 1);
+
+            // In a failed transaction a lookup fails and changes nothing.
+            query(&mut s, "begin").await.unwrap();
+            assert!(query(&mut s, "select 1/0").await.is_err());
+            assert_eq!(s.tx_state(), TxState::Failed);
+            assert!(s.list_schemas().await.is_err());
+            assert_eq!(s.tx_state(), TxState::Failed);
+            s.rollback().await.unwrap();
+            assert_eq!(s.tx_state(), TxState::Idle);
+            assert!(!s.list_schemas().await.unwrap().is_empty());
+        }
+    });
+}
+
+#[test]
+fn manual_mode_commit_and_rollback() {
+    let rt = Runtime::new().unwrap();
+    for t in targets() {
+        rt.block_on(setup(
+            &t,
+            &[
+                "drop table if exists it_manual",
+                "create table it_manual(id int)",
+            ],
+        ));
+        let (h, rx) = start_mode(&rt, &t, TxMode::Auto);
+        h.send(SessionCommand::SetTxMode(TxMode::Manual));
+        let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CONNECT);
+        assert!(evs.contains(&SessionEvent::TxDone {
+            op: TxOp::SetMode,
+            result: Ok(())
+        }));
+
+        exec(&h, 1, "insert into it_manual values (1)");
+        let evs = collect_until(&rx, |e| tx_state_is(e, TxState::Open), CONNECT);
+        assert!(
+            evs.iter().any(|e| matches!(e, SessionEvent::Done { .. })),
+            "{evs:?}"
+        );
+        h.send(SessionCommand::Rollback);
+        let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CONNECT);
+        assert!(evs.contains(&SessionEvent::TxDone {
+            op: TxOp::Rollback,
+            result: Ok(())
+        }));
+        assert_eq!(last_tx_state(&evs), Some(TxState::Idle));
+        assert_eq!(rt.block_on(count(&t, "it_manual")), 0);
+
+        exec(&h, 2, "insert into it_manual values (2)");
+        collect_until(&rx, |e| tx_state_is(e, TxState::Open), CONNECT);
+        // Not visible elsewhere before the commit.
+        assert_eq!(rt.block_on(count(&t, "it_manual")), 0);
+        h.send(SessionCommand::Commit);
+        let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CONNECT);
+        assert!(evs.contains(&SessionEvent::TxDone {
+            op: TxOp::Commit,
+            result: Ok(())
+        }));
+        assert_eq!(last_tx_state(&evs), Some(TxState::Idle));
+        assert!(
+            !evs.iter().any(|e| matches!(e, SessionEvent::TxNotice(_))),
+            "{evs:?}"
+        );
+        assert_eq!(rt.block_on(count(&t, "it_manual")), 1);
+    }
+}
+
+#[test]
+fn failed_transaction_state() {
+    let rt = Runtime::new().unwrap();
+    for t in targets() {
+        rt.block_on(setup(
+            &t,
+            &[
+                "drop table if exists it_failed",
+                "create table it_failed(id int)",
+            ],
+        ));
+        let (h, rx) = start_mode(&rt, &t, TxMode::Auto);
+        h.send(SessionCommand::Execute {
+            run_id: 1,
+            statements: vec![
+                "begin".into(),
+                "insert into it_failed values (1)".into(),
+                "select 1/0".into(),
+            ],
+        });
+        let evs = collect_until(&rx, |e| tx_state_is(e, TxState::Failed), CONNECT);
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, SessionEvent::Failed { index: 2, .. })),
+            "{evs:?}"
+        );
+        h.send(SessionCommand::Commit);
+        let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CONNECT);
+        assert_eq!(
+            evs,
+            [
+                SessionEvent::TxDone {
+                    op: TxOp::Commit,
+                    result: Ok(())
+                },
+                SessionEvent::TxNotice(Msg::TxFailedRolledBack),
+                SessionEvent::TxState {
+                    state: TxState::Idle,
+                    mode: TxMode::Auto
+                }
+            ]
+        );
+        assert_eq!(rt.block_on(count(&t, "it_failed")), 0);
+    }
+}
+
+#[test]
+fn manual_mode_vacuum() {
+    let rt = Runtime::new().unwrap();
+    for t in targets() {
+        rt.block_on(setup(
+            &t,
+            &[
+                "drop table if exists it_vacuum",
+                "create table it_vacuum(id int)",
+            ],
+        ));
+        let (h, rx) = start_mode(&rt, &t, TxMode::Manual);
+        exec(&h, 1, "vacuum it_vacuum");
+        let evs = collect_until(&rx, |e| is_end(e, 1), CONNECT);
+        assert!(
+            matches!(evs.last(), Some(SessionEvent::Done { .. })),
+            "{}: {evs:?}",
+            t.name
+        );
+        // Still Idle: no TxState follows.
+        assert!(
+            rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "{}",
+            t.name
+        );
+
+        exec(&h, 2, "insert into it_vacuum values (1)");
+        collect_until(&rx, |e| tx_state_is(e, TxState::Open), CONNECT);
+        exec(&h, 3, "vacuum it_vacuum");
+        let evs = collect_until(&rx, |e| is_end(e, 3), CONNECT);
+        assert!(
+            matches!(
+                evs.last(),
+                Some(SessionEvent::Failed {
+                    error: DbError::Refused(Msg::TxBlocksStatement),
+                    ..
+                })
+            ),
+            "{evs:?}"
+        );
+        // Nothing reached the server: the transaction is still open.
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        h.send(SessionCommand::Commit);
+        let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CONNECT);
+        assert!(evs.contains(&SessionEvent::TxDone {
+            op: TxOp::Commit,
+            result: Ok(())
+        }));
+        assert_eq!(rt.block_on(count(&t, "it_vacuum")), 1);
+    }
+}
+
+#[test]
+fn manual_mode_pending_page_commit() {
+    let rt = Runtime::new().unwrap();
+    for t in targets() {
+        rt.block_on(setup(
+            &t,
+            &[
+                "drop table if exists it_pending",
+                "create table it_pending(id int)",
+            ],
+        ));
+        let (h, rx) = start_mode(&rt, &t, TxMode::Manual);
+        exec(&h, 1, "insert into it_pending values (1)");
+        collect_until(&rx, |e| tx_state_is(e, TxState::Open), CONNECT);
+        exec(&h, 2, "select generate_series(1, 2000)");
+        collect_rows(&rx, 500);
+        h.send(SessionCommand::Commit);
+        let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CONNECT);
+        assert_eq!(evs[0], SessionEvent::Draining { run_id: 2 }, "{evs:?}");
+        assert!(evs.contains(&SessionEvent::TxDone {
+            op: TxOp::Commit,
+            result: Ok(())
+        }));
+        assert_eq!(last_tx_state(&evs), Some(TxState::Idle));
+        assert_eq!(rt.block_on(count(&t, "it_pending")), 1);
+    }
+}
+
+#[test]
+fn second_database_session() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            let mut s = open_session(&config(&t), Some("other"), &secrets(), CONNECT)
+                .await
+                .unwrap_or_else(|e| panic!("{}: {e}", t.name));
+            assert_eq!(s.current_database(), Some("other"));
+            assert_eq!(
+                one_row(&mut s, "select current_database()").await,
+                [Value::Text("other".into())]
+            );
+            let d = open(&t).await;
+            assert_eq!(d.current_database(), Some("dbtui"));
+        }
+    });
+}
+
+#[test]
+fn metadata_orders_key_columns() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            setup(
+                &t,
+                &[
+                    "drop schema if exists s2 cascade",
+                    "create schema s2",
+                    "create table s2.p(a int, b int, primary key (b, a))",
+                    "create table s2.c(x int, y int, \
+                     constraint c_fk foreign key (y, x) references s2.p(b, a))",
+                    "create index ce on s2.c((x + 1), y) include (x)",
+                    "create table s2.part(id int) partition by range (id)",
+                    "create materialized view s2.mv as select 1 as one",
+                    r#"create table s2."Odd ""x"" T"(id int)"#,
+                ],
+            )
+            .await;
+            let mut s = open(&t).await;
+            let kinds: Vec<_> = s
+                .list_tables("s2")
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|x| (x.name, x.kind))
+                .collect();
+            assert_eq!(
+                kinds,
+                [
+                    ("Odd \"x\" T".to_string(), TableType::Table),
+                    ("c".to_string(), TableType::Table),
+                    ("mv".to_string(), TableType::View),
+                    ("p".to_string(), TableType::Table),
+                    ("part".to_string(), TableType::Table)
+                ]
+            );
+            let d = s.describe_table("s2", "c").await.unwrap();
+            assert_eq!(d.foreign_keys.len(), 1);
+            let fk = &d.foreign_keys[0];
+            assert_eq!(fk.name.as_deref(), Some("c_fk"));
+            assert_eq!(fk.from_columns, ["y", "x"]);
+            assert_eq!(fk.to_columns, ["b", "a"]);
+            assert_eq!(d.indexes[0].name, "ce");
+            assert_eq!(d.indexes[0].columns, ["(x + 1)", "y"]);
+            let p = s.describe_table("s2", "p").await.unwrap();
+            assert!(p.columns.iter().all(|c| c.primary_key));
+            assert_eq!(p.indexes[0].columns, ["b", "a"]);
+            // Names that need quoting are not a problem.
+            let odd = s.describe_table("s2", "Odd \"x\" T").await.unwrap();
+            assert_eq!(odd.columns[0].name, "id");
+        }
+    });
 }

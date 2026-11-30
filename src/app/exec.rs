@@ -444,6 +444,7 @@ fn statement_event(
         | SessionEvent::WorkerDied { .. }
         | SessionEvent::TxState { .. }
         | SessionEvent::TxDone { .. }
+        | SessionEvent::TxNotice(_)
         | SessionEvent::Draining { .. }
         | SessionEvent::CancelFailed { .. }
         | SessionEvent::DatabaseChanged { .. } => (Vec::new(), None),

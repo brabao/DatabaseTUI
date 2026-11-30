@@ -7,6 +7,11 @@
 //! also decides the `BEGIN` of manual mode. A statement is cancelled from a
 //! short side connection running `pg_cancel_backend`.
 //!
+//! Metadata comes from `pg_catalog` through prepared statements with bound
+//! parameters. Inside an open transaction each lookup runs under a
+//! savepoint (`dbtui_meta`), so a lookup that fails is rolled back to it
+//! and never aborts the user's transaction.
+//!
 //! Known limitation: sqlx sends `TimeZone=UTC` (and `DateStyle=ISO, MDY`)
 //! in the startup packet, so `timestamptz` values show in UTC rather than
 //! in the server's configured zone as psql would show them; `RESET
@@ -18,6 +23,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
+use sqlx::postgres::types::Oid;
 use sqlx::postgres::{
     PgConnectOptions, PgDatabaseError, PgErrorPosition, PgRow, PgSslMode, PgTypeInfo,
 };
@@ -27,8 +33,9 @@ use sqlx::{SqlSafeStr as _, Statement as _, TypeInfo, ValueRef};
 use super::net::{self, TextType};
 use super::tx::{Before, Tracker};
 use super::types::{
-    Column, DriverKind, ExecSummary, ForeignKey, Product, RowSink, SchemaInfo, ServerVersion,
-    SinkMsg, StatementKind, SyncedState, TableDetail, TableInfo, TxMode, TxState, Value,
+    Column, ColumnInfo, DriverKind, ExecSummary, ForeignKey, IndexInfo, Product, RowSink,
+    SchemaInfo, ServerVersion, SinkMsg, StatementKind, SyncedState, TableDetail, TableInfo,
+    TableType, TxMode, TxState, Value,
 };
 use super::{CancelHandle, ConnectTarget, DbError, Driver, Release, Session};
 use crate::config::connections::{ConnectionParams, TlsMode};
@@ -46,6 +53,9 @@ const QUERY_CANCELED: &str = "57014";
 /// SQLSTATEs of rejected credentials: `invalid_password` and
 /// `invalid_authorization_specification` (e.g. no `pg_hba.conf` entry).
 const AUTH_FAILED: [&str; 2] = ["28P01", "28000"];
+/// SQLSTATE `no_active_sql_transaction`: a `SAVEPOINT` outside a
+/// transaction block.
+const NO_ACTIVE_TRANSACTION: &str = "25P01";
 
 /// Driver for PostgreSQL servers.
 #[derive(Debug, Default, Clone, Copy)]
@@ -396,6 +406,209 @@ fn byte_position(sql: &str, chars: usize) -> Option<usize> {
         .nth(index)
 }
 
+/// Databases a session can open: no templates, none closed to connections.
+const DATABASES_SQL: &str = "SELECT datname::text FROM pg_catalog.pg_database \
+     WHERE NOT datistemplate AND datallowconn ORDER BY datname";
+
+/// User schemas: none of the system ones (`pg_catalog`, `pg_toast`,
+/// `pg_temp_N`, ...) nor `information_schema`.
+const SCHEMAS_SQL: &str = "SELECT nspname::text FROM pg_catalog.pg_namespace \
+     WHERE nspname NOT LIKE 'pg\\_%' AND nspname <> 'information_schema' \
+     ORDER BY nspname";
+
+/// Tables (plain, partitioned and foreign) and views (plain and
+/// materialized) of schema `$1`.
+const TABLES_SQL: &str = "SELECT c.relname::text, c.relkind::text \
+     FROM pg_catalog.pg_class c \
+     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+     WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'f', 'v', 'm') \
+     ORDER BY c.relname";
+
+/// The OID and kind of table `$2` in schema `$1`. The cast to `regclass`
+/// fails with the server's own "relation does not exist" when it is not
+/// there; `format('%I.%I')` quotes both names.
+const TABLE_SQL: &str = "SELECT c.oid, c.relkind::text FROM pg_catalog.pg_class c \
+     WHERE c.oid = pg_catalog.format('%I.%I', $1::text, $2::text)::regclass";
+
+/// Columns of table `$1` (an OID), in order: formatted type, nullability,
+/// membership in the primary key, and whether the column is generated.
+const COLUMNS_SQL: &str = "SELECT a.attname::text, \
+     pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnotnull, \
+     COALESCE(a.attnum = ANY (pk.indkey::int2[]), false), a.attgenerated <> '' \
+     FROM pg_catalog.pg_attribute a \
+     LEFT JOIN pg_catalog.pg_index pk ON pk.indrelid = a.attrelid AND pk.indisprimary \
+     WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped \
+     ORDER BY a.attnum";
+
+/// Indexes of table `$1` (an OID) with their key columns in order (an
+/// expression key shows as its text; `INCLUDE` columns are left out).
+const INDEXES_SQL: &str = "SELECT ic.relname::text, i.indisunique, \
+     ARRAY(SELECT COALESCE(a.attname::text, \
+                           pg_catalog.pg_get_indexdef(i.indexrelid, k.ord::int, true)) \
+           FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord) \
+           LEFT JOIN pg_catalog.pg_attribute a \
+             ON a.attrelid = i.indrelid AND a.attnum = k.attnum AND k.attnum <> 0 \
+           WHERE k.ord <= i.indnkeyatts \
+           ORDER BY k.ord) \
+     FROM pg_catalog.pg_index i \
+     JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid \
+     WHERE i.indrelid = $1 \
+     ORDER BY ic.relname";
+
+/// The foreign keys matching `$filter` (which binds `$1`), with their
+/// columns in `conkey`/`confkey` order. The copies PostgreSQL keeps for
+/// partitions (`conparentid <> 0`) are left out.
+macro_rules! fk_sql {
+    ($filter:literal) => {
+        concat!(
+            "SELECT con.conname::text, n.nspname::text, c.relname::text, \
+             ARRAY(SELECT a.attname::text \
+                   FROM unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord) \
+                   JOIN pg_catalog.pg_attribute a \
+                     ON a.attrelid = con.conrelid AND a.attnum = k.attnum \
+                   ORDER BY k.ord), \
+             fn.nspname::text, fc.relname::text, \
+             ARRAY(SELECT a.attname::text \
+                   FROM unnest(con.confkey) WITH ORDINALITY AS k(attnum, ord) \
+                   JOIN pg_catalog.pg_attribute a \
+                     ON a.attrelid = con.confrelid AND a.attnum = k.attnum \
+                   ORDER BY k.ord) \
+             FROM pg_catalog.pg_constraint con \
+             JOIN pg_catalog.pg_class c ON c.oid = con.conrelid \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             JOIN pg_catalog.pg_class fc ON fc.oid = con.confrelid \
+             JOIN pg_catalog.pg_namespace fn ON fn.oid = fc.relnamespace \
+             WHERE con.contype = 'f' AND con.conparentid = 0 AND ",
+            $filter,
+            " ORDER BY c.relname, con.conname"
+        )
+    };
+}
+
+/// Foreign keys of table `$1` (an OID).
+const TABLE_FKS_SQL: &str = fk_sql!("con.conrelid = $1");
+/// Foreign keys of the tables of schema `$1`.
+const SCHEMA_FKS_SQL: &str = fk_sql!("n.nspname = $1");
+
+/// The kind of a `relkind`: views and materialized views are views,
+/// everything else a table.
+fn table_type(relkind: &str) -> TableType {
+    match relkind {
+        "v" | "m" => TableType::View,
+        _ => TableType::Table,
+    }
+}
+
+async fn query_databases(conn: &mut PgConnection) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(DATABASES_SQL).fetch_all(conn).await
+}
+
+async fn query_schemas(conn: &mut PgConnection) -> Result<Vec<SchemaInfo>, sqlx::Error> {
+    let names: Vec<String> = sqlx::query_scalar(SCHEMAS_SQL).fetch_all(conn).await?;
+    Ok(names.into_iter().map(|name| SchemaInfo { name }).collect())
+}
+
+async fn query_tables(
+    conn: &mut PgConnection,
+    schema: &str,
+) -> Result<Vec<TableInfo>, sqlx::Error> {
+    let rows: Vec<(String, String)> = sqlx::query_as(TABLES_SQL)
+        .bind(schema)
+        .fetch_all(conn)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(name, relkind)| TableInfo {
+            schema: schema.to_string(),
+            name,
+            kind: table_type(&relkind),
+        })
+        .collect())
+}
+
+/// A row of [`fk_sql`]: name, from schema, table and columns, to schema,
+/// table and columns.
+type FkRow = (
+    String,
+    String,
+    String,
+    Vec<String>,
+    String,
+    String,
+    Vec<String>,
+);
+
+fn foreign_key(r: FkRow) -> ForeignKey {
+    let (name, from_schema, from_table, from_columns, to_schema, to_table, to_columns) = r;
+    ForeignKey {
+        name: Some(name),
+        from_schema,
+        from_table,
+        from_columns,
+        to_schema,
+        to_table,
+        to_columns,
+    }
+}
+
+async fn query_fks<'q>(
+    conn: &mut PgConnection,
+    sql: &'static str,
+    arg: impl sqlx::Encode<'q, sqlx::Postgres> + sqlx::Type<sqlx::Postgres> + Send + 'q,
+) -> Result<Vec<ForeignKey>, sqlx::Error> {
+    let rows: Vec<FkRow> = sqlx::query_as(sql).bind(arg).fetch_all(conn).await?;
+    Ok(rows.into_iter().map(foreign_key).collect())
+}
+
+async fn query_table(
+    conn: &mut PgConnection,
+    schema: &str,
+    table: &str,
+) -> Result<TableDetail, sqlx::Error> {
+    let (oid, relkind): (Oid, String) = sqlx::query_as(TABLE_SQL)
+        .bind(schema)
+        .bind(table)
+        .fetch_one(&mut *conn)
+        .await?;
+    let columns: Vec<(String, String, bool, bool, bool)> = sqlx::query_as(COLUMNS_SQL)
+        .bind(oid)
+        .fetch_all(&mut *conn)
+        .await?;
+    let indexes: Vec<(String, bool, Vec<String>)> = sqlx::query_as(INDEXES_SQL)
+        .bind(oid)
+        .fetch_all(&mut *conn)
+        .await?;
+    let foreign_keys = query_fks(conn, TABLE_FKS_SQL, oid).await?;
+    Ok(TableDetail {
+        table: TableInfo {
+            schema: schema.to_string(),
+            name: table.to_string(),
+            kind: table_type(&relkind),
+        },
+        columns: columns
+            .into_iter()
+            .map(
+                |(name, type_name, not_null, primary_key, generated)| ColumnInfo {
+                    name,
+                    type_name,
+                    nullable: !not_null,
+                    primary_key,
+                    generated,
+                },
+            )
+            .collect(),
+        indexes: indexes
+            .into_iter()
+            .map(|(name, unique, columns)| IndexInfo {
+                name,
+                columns,
+                unique,
+            })
+            .collect(),
+        foreign_keys,
+    })
+}
+
 impl PgSession {
     /// The password filter for messages from this session.
     fn secret(&self) -> Option<&Secret> {
@@ -466,6 +679,79 @@ impl PgSession {
         let res = self.control(sql).await;
         let lost = matches!(res, Err(DbError::ConnectionLost(_)));
         self.tracker.after(sql, res.is_ok(), lost);
+        res
+    }
+
+    /// Maps an error of an internal (metadata) query: no position, since
+    /// it would point into the catalog query.
+    fn meta_err(&self, e: sqlx::Error) -> DbError {
+        match self.map_err(e, "") {
+            DbError::Query { message, .. } => DbError::Query {
+                message,
+                position: None,
+            },
+            other => other,
+        }
+    }
+
+    /// Prepares a metadata lookup; `true` when it runs under the
+    /// `dbtui_meta` savepoint, which [`PgSession::meta_end`] then settles.
+    ///
+    /// With no transaction open, the lookup runs on its own. In a failed
+    /// one, it runs as it is: the server refuses it and the transaction
+    /// stays as it was. In an open one (or one that may be open), a
+    /// savepoint keeps a failing lookup from aborting it.
+    async fn meta_begin(&mut self) -> Result<bool, DbError> {
+        self.cancel_requested.store(false, Ordering::SeqCst);
+        match self.tracker.state() {
+            TxState::Idle | TxState::Failed => Ok(false),
+            TxState::Open | TxState::Unknown => {
+                match sqlx::raw_sql("SAVEPOINT dbtui_meta")
+                    .execute(&mut self.conn)
+                    .await
+                {
+                    Ok(_) => Ok(true),
+                    // No transaction after all.
+                    Err(sqlx::Error::Database(db))
+                        if db.code().as_deref() == Some(NO_ACTIVE_TRANSACTION) =>
+                    {
+                        Ok(false)
+                    }
+                    Err(e) => Err(self.meta_err(e)),
+                }
+            }
+        }
+    }
+
+    /// Ends a metadata lookup that returned `res`: releases the savepoint
+    /// when `guarded`, after rolling back to it when the lookup failed.
+    async fn meta_end<T>(
+        &mut self,
+        guarded: bool,
+        res: Result<T, sqlx::Error>,
+    ) -> Result<T, DbError> {
+        let res = res.map_err(|e| self.meta_err(e));
+        if !guarded || matches!(res, Err(DbError::ConnectionLost(_))) {
+            return res;
+        }
+        let settle = if res.is_ok() {
+            "RELEASE SAVEPOINT dbtui_meta"
+        } else {
+            "ROLLBACK TO SAVEPOINT dbtui_meta; RELEASE SAVEPOINT dbtui_meta"
+        };
+        if let Err(e) = sqlx::raw_sql(settle).execute(&mut self.conn).await {
+            let e = self.meta_err(e);
+            if matches!(e, DbError::ConnectionLost(_)) {
+                return Err(e);
+            }
+            // The savepoint could not be settled: the transaction is in
+            // an error state now.
+            self.tracker.apply_sync(&SyncedState {
+                tx: Some(TxState::Failed),
+                ..SyncedState::default()
+            });
+            return res.and(Err(e));
+        }
         res
     }
 }
@@ -590,27 +876,33 @@ impl Session for PgSession {
     }
 
     async fn list_databases(&mut self) -> Result<Vec<String>, DbError> {
-        Err(DbError::Unsupported("PostgreSQL metadata"))
+        let guarded = self.meta_begin().await?;
+        let res = query_databases(&mut self.conn).await;
+        self.meta_end(guarded, res).await
     }
 
     async fn list_schemas(&mut self) -> Result<Vec<SchemaInfo>, DbError> {
-        Err(DbError::Unsupported("PostgreSQL metadata"))
+        let guarded = self.meta_begin().await?;
+        let res = query_schemas(&mut self.conn).await;
+        self.meta_end(guarded, res).await
     }
 
-    async fn list_tables(&mut self, _schema: &str) -> Result<Vec<TableInfo>, DbError> {
-        Err(DbError::Unsupported("PostgreSQL metadata"))
+    async fn list_tables(&mut self, schema: &str) -> Result<Vec<TableInfo>, DbError> {
+        let guarded = self.meta_begin().await?;
+        let res = query_tables(&mut self.conn, schema).await;
+        self.meta_end(guarded, res).await
     }
 
-    async fn describe_table(
-        &mut self,
-        _schema: &str,
-        _table: &str,
-    ) -> Result<TableDetail, DbError> {
-        Err(DbError::Unsupported("PostgreSQL metadata"))
+    async fn describe_table(&mut self, schema: &str, table: &str) -> Result<TableDetail, DbError> {
+        let guarded = self.meta_begin().await?;
+        let res = query_table(&mut self.conn, schema, table).await;
+        self.meta_end(guarded, res).await
     }
 
-    async fn foreign_keys(&mut self, _schema: &str) -> Result<Vec<ForeignKey>, DbError> {
-        Err(DbError::Unsupported("PostgreSQL metadata"))
+    async fn foreign_keys(&mut self, schema: &str) -> Result<Vec<ForeignKey>, DbError> {
+        let guarded = self.meta_begin().await?;
+        let res = query_fks(&mut self.conn, SCHEMA_FKS_SQL, schema.to_owned()).await;
+        self.meta_end(guarded, res).await
     }
 }
 
@@ -689,6 +981,16 @@ mod tests {
         assert!(!may("insert into t values ('returning')"));
         assert!(!may("create table t(id int)"));
         assert!(!may("commit"));
+    }
+
+    #[test]
+    fn relkinds_map_to_table_types() {
+        for k in ["r", "p", "f"] {
+            assert_eq!(table_type(k), TableType::Table, "{k}");
+        }
+        for k in ["v", "m"] {
+            assert_eq!(table_type(k), TableType::View, "{k}");
+        }
     }
 
     #[test]

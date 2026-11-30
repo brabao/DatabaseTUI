@@ -1398,6 +1398,47 @@ fn transaction_state_and_commands_are_reported() {
     assert_quiet(&rx);
 }
 
+/// A `Commit` of a failed PostgreSQL transaction succeeds (the server rolls
+/// it back) and comes with a warning saying so; one of an open transaction
+/// does not.
+#[test]
+fn commit_of_a_failed_transaction_warns() {
+    let rt = Runtime::new().unwrap();
+    let (fake, _probe) = FakeSession::new();
+    let mut tracker = Tracker::new(Product::Postgres, TxMode::Auto);
+    tracker.after("BEGIN", true, false);
+    tracker.after("select 1/0", false, false);
+    assert_eq!(tracker.state(), TxState::Failed);
+    let (h, rx) = start_fake(&rt, fake.tracker(tracker), TxMode::Auto);
+    h.send(SessionCommand::Commit);
+    let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), TIMEOUT);
+    assert_eq!(
+        evs,
+        [
+            SessionEvent::TxDone {
+                op: TxOp::Commit,
+                result: Ok(())
+            },
+            SessionEvent::TxNotice(Msg::TxFailedRolledBack),
+            SessionEvent::TxState {
+                state: TxState::Idle,
+                mode: TxMode::Auto
+            }
+        ]
+    );
+    assert_quiet(&rx);
+
+    exec(&h, 1, &["begin"]);
+    collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), TIMEOUT);
+    h.send(SessionCommand::Commit);
+    let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), TIMEOUT);
+    assert!(
+        !evs.iter().any(|e| matches!(e, SessionEvent::TxNotice(_))),
+        "{evs:?}"
+    );
+    assert_quiet(&rx);
+}
+
 #[test]
 fn sync_after_a_statement_reports_what_the_server_says() {
     let rt = Runtime::new().unwrap();
