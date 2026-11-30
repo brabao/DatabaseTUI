@@ -478,7 +478,7 @@ pub fn spawn_query_export(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::connections::ConnectionParams;
+    use crate::config::connections::{ConnectionParams, TxDefault};
     use crate::db::types::DriverKind;
     use crate::export::to_string;
     use sqlx::sqlite::SqliteConnectOptions;
@@ -581,6 +581,7 @@ mod tests {
             name: "t".into(),
             kind: DriverKind::Sqlite,
             production: false,
+            transactions: TxDefault::Default,
             params: ConnectionParams::Sqlite { path },
         }
     }

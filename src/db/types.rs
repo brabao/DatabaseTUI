@@ -19,6 +19,17 @@ pub enum DriverKind {
     Mariadb,
 }
 
+/// How a session ends transactions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxMode {
+    /// Autocommit: each statement outside an explicit transaction commits
+    /// on its own.
+    Auto,
+    /// Manual: the first statement opens a transaction that stays open
+    /// until an explicit Commit or Rollback.
+    Manual,
+}
+
 /// A single cell value in a result set.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {

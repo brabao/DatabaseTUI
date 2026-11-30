@@ -47,7 +47,24 @@ arboard = { version = "3.7", default-features = false, features = ["wayland-data
 regex = "1"
 # `.editorconfig` lookup and parsing for the editor.
 ec4rs = "1.2"
+# Wipes passwords from memory when they are dropped (`secrets::Secret`).
+zeroize = "1"
+
+# OS keyring (`secrets::KeyringStore`): the keyring-core API plus one native
+# backend per platform. Other platforms keep passwords in memory only.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+keyring-core = "1"
+
+# Secret Service over zbus: pure Rust (tokio runtime, Rust crypto), no libdbus.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus-secret-service-keyring-store = { version = "1", features = ["rt-tokio-crypto-rust"] }
+
+# The macOS login keychain.
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1", features = ["keychain"] }
 
 [dev-dependencies]
 insta = "1"
+# Paused clock for timeout tests (`#[tokio::test(start_paused = true)]`).
+tokio = { version = "1", features = ["test-util"] }
 tempfile = "3"

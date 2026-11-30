@@ -736,7 +736,7 @@ fn folder_leaves(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::connections::{ConnectionConfig, ConnectionParams};
+    use crate::config::connections::{ConnectionConfig, ConnectionParams, TxDefault};
     use crate::db::types::*;
     use crate::db::worker::{MetadataRequest, MetadataResponse};
     use crate::db::DbError;
@@ -749,6 +749,7 @@ mod tests {
             name: "Local".into(),
             kind: DriverKind::Sqlite,
             production: false,
+            transactions: TxDefault::Default,
             params: ConnectionParams::Sqlite {
                 path: "x.db".into(),
             },

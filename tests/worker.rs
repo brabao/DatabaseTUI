@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use databasetui::config::connections::{ConnectionConfig, ConnectionParams};
+use databasetui::config::connections::{ConnectionConfig, ConnectionParams, TxDefault};
 use databasetui::db::types::*;
 use databasetui::db::worker::*;
 use databasetui::db::DbError;
@@ -29,6 +29,7 @@ fn cfg(path: PathBuf) -> ConnectionConfig {
         name: "t".into(),
         kind: DriverKind::Sqlite,
         production: false,
+        transactions: TxDefault::Default,
         params: ConnectionParams::Sqlite { path },
     }
 }
