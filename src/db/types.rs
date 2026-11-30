@@ -226,6 +226,8 @@ pub struct ColumnInfo {
     pub nullable: bool,
     /// Whether the column is part of the primary key.
     pub primary_key: bool,
+    /// Whether the column is generated (computed from other columns).
+    pub generated: bool,
 }
 
 /// An index.

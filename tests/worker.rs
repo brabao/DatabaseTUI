@@ -590,6 +590,29 @@ fn cancelled_insert_reports_what_happened() {
 }
 
 #[test]
+fn cancelled_returning_write_reports_done() {
+    let rt = Runtime::new().unwrap();
+    let (_d, path) = make_db(&rt);
+    let (h, rx) = start(&rt, &path);
+    exec(
+        &h,
+        1,
+        &["INSERT INTO n SELECT x + 10000 FROM n RETURNING *"],
+    );
+    collect_rows(&rx, 1, 1);
+    h.send(SessionCommand::Cancel);
+    let evs = collect_until(&rx, |e| is_end(e, 1), TIMEOUT);
+    match evs.last().unwrap() {
+        SessionEvent::Done { summary, .. } => assert_eq!(summary.rows_affected, Some(1200)),
+        other => panic!("{other:?}"),
+    }
+    assert_quiet(&rx);
+    exec(&h, 2, &["SELECT count(*) FROM n"]);
+    let evs = collect_until(&rx, |e| is_end(e, 2), TIMEOUT);
+    assert_eq!(all_rows(&evs, 2), vec![vec![Value::Int(2400)]]);
+}
+
+#[test]
 fn new_execute_cancels_running_statement() {
     let rt = Runtime::new().unwrap();
     let (_d, path) = make_db(&rt);
