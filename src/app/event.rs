@@ -4,7 +4,9 @@ use std::sync::mpsc::{Receiver, Sender};
 
 use crossterm::event::Event;
 
+use crate::db::types::ServerVersion;
 use crate::db::worker::{SessionEvent, SessionId};
+use crate::db::DbError;
 use crate::export::job::ExportEvent;
 use crate::output::HistoryEntry;
 
@@ -42,6 +44,16 @@ pub enum AppEvent {
     PersistError(String),
     /// Progress or outcome of a file export.
     Export(ExportEvent),
+    /// Outcome of the connection form's "Test connection".
+    ConnectTest {
+        /// The test run this answers (one per `Ctrl+T`); an answer for a
+        /// test that was cancelled, or whose form closed, is dropped.
+        form_id: u64,
+        /// The server reached, or why connecting failed.
+        result: Result<ServerVersion, DbError>,
+    },
+    /// Saving a password in the keyring failed; it is kept in memory.
+    KeyringStoreFailed,
     /// Periodic wake-up when nothing else happened.
     Tick,
 }

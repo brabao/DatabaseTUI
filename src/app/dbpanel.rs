@@ -10,6 +10,7 @@ use crate::db::worker::{
     spawn_session, MetadataRequest, SessionCommand, SessionEvent, SessionId, SessionSpec,
 };
 use crate::i18n::{tr, trf, Msg};
+use crate::secrets::Secret;
 use crate::ui::db_tree::{DbTreeAction, NodeKey};
 use crate::ui::modal::{ConnectionFormState, Modal, ModalAction};
 use crate::ui::statusbar::MessageLevel;
@@ -171,26 +172,34 @@ impl App {
         true
     }
 
-    /// Saves a new or edited connection; returns whether it is in the store.
-    pub(super) fn save_connection(&mut self, c: ConnectionConfig) -> bool {
+    /// Saves a new or edited connection with the password typed in its
+    /// form (see [`App::update_saved_password`]); returns whether it is in
+    /// the store.
+    pub(super) fn save_connection(
+        &mut self,
+        c: ConnectionConfig,
+        password: Option<Secret>,
+    ) -> bool {
         if self.store_readonly {
             self.set_status(tr(Msg::ConnectionsReadOnly), MessageLevel::Error);
             return false;
         }
-        let existed = self.store.get(&c.id).is_some();
+        let previous = self.store.get(&c.id).cloned();
         let name = c.name.clone();
         let id = c.id.clone();
-        self.store.upsert(c);
-        if existed {
+        self.store.upsert(c.clone());
+        if previous.is_some() {
             self.drop_connection_state(&id);
         }
         self.tree.set_connections(&self.store.connections);
-        if self.persist_connections() {
+        let persisted = self.persist_connections();
+        if persisted {
             self.set_status(
                 trf(Msg::ConnectionSaved, &[("name", &name)]),
                 MessageLevel::Info,
             );
         }
+        self.update_saved_password(previous.as_ref(), &c, password, persisted);
         true
     }
 
@@ -201,6 +210,9 @@ impl App {
             return;
         }
         self.drop_connection_state(id);
+        if let Some(c) = self.store.get(id).cloned() {
+            self.forget_deleted_password(&c);
+        }
         for t in self.tabs.iter_mut() {
             if t.connection_id.as_deref() == Some(id) {
                 t.connection_id = None;
