@@ -306,6 +306,10 @@ pub enum Msg {
     ConnectionLost,
     /// A statement that cannot run inside the open transaction was refused.
     TxBlocksStatement,
+    /// A cancellation request could not be made; arg `msg`.
+    CancelFailed,
+    /// A cancellation request did not answer and the connection was closed.
+    CancelTimeout,
     /// The tab's connection no longer exists.
     UnknownConnection,
     /// History could not be opened or written; arg `msg`.
@@ -794,6 +798,14 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::ConnectTimeout) => "Tempo esgotado ao conectar",
         (Locale::En, Msg::ConnectionLost) => "Connection lost: {msg}",
         (Locale::PtBr, Msg::ConnectionLost) => "Conexão perdida: {msg}",
+        (Locale::En, Msg::CancelFailed) => "Cancel request failed: {msg}",
+        (Locale::PtBr, Msg::CancelFailed) => "Falha ao pedir o cancelamento: {msg}",
+        (Locale::En, Msg::CancelTimeout) => {
+            "The cancel request did not answer; the connection was closed"
+        }
+        (Locale::PtBr, Msg::CancelTimeout) => {
+            "O pedido de cancelamento não respondeu; a conexão foi fechada"
+        }
         (Locale::En, Msg::TxBlocksStatement) => {
             "This command does not run inside a transaction: commit or roll back first"
         }

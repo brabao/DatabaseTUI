@@ -51,6 +51,13 @@ pub enum DbError {
     /// The operation is not supported by this driver.
     #[error("unsupported: {0}")]
     Unsupported(&'static str),
+    /// A cancellation request could not be made; holds why.
+    #[error("cancel request failed: {0}")]
+    CancelFailed(String),
+    /// A cancellation request did not complete in time, so the worker
+    /// closed the connection.
+    #[error("cancel request timed out; connection closed")]
+    CancelTimeout,
     /// The session refused to run the statement (it would fail in the
     /// current transaction state); holds the reason.
     #[error("refused: {0:?}")]
@@ -72,6 +79,8 @@ impl DbError {
             DbError::ConnectionLost(m) => trf(Msg::ConnectionLost, &[("msg", m)]),
             DbError::Unsupported(m) => trf(Msg::Unsupported, &[("msg", m)]),
             DbError::Refused(m) => tr(*m).to_string(),
+            DbError::CancelFailed(m) => trf(Msg::CancelFailed, &[("msg", m)]),
+            DbError::CancelTimeout => tr(Msg::CancelTimeout).to_string(),
         }
     }
 }
@@ -164,6 +173,13 @@ pub trait Session: Send {
     /// In [`TxMode::Manual`], with no transaction open, the session itself
     /// opens one (`BEGIN`) before a statement that is not transaction
     /// control.
+    ///
+    /// When the receiver of `sink` is dropped (the worker releasing a
+    /// pending result), the session stops sending but keeps reading and
+    /// discarding the rest of the result before it returns: it never
+    /// cancels on its own (with [`Release::DrainOnly`] that would abort the
+    /// open transaction; cancelling is the worker's decision, through the
+    /// [`CancelHandle`]) and never leaves unread results for the next call.
     async fn execute(&mut self, sql: &str, sink: RowSink) -> Result<ExecSummary, DbError>;
     /// A handle that can cancel a statement running on this session.
     fn cancel_handle(&self) -> CancelHandle;
@@ -426,6 +442,11 @@ mod tests {
             DbError::ConnectionLost("eof".into()).localized(),
             trf(Msg::ConnectionLost, &[("msg", &"eof")])
         );
+        assert_eq!(
+            DbError::CancelFailed("x".into()).localized(),
+            trf(Msg::CancelFailed, &[("msg", &"x")])
+        );
+        assert_eq!(DbError::CancelTimeout.localized(), tr(Msg::CancelTimeout));
         assert_eq!(
             DbError::Refused(Msg::TxBlocksStatement).localized(),
             tr(Msg::TxBlocksStatement)
