@@ -452,7 +452,8 @@ impl ConnectionFormState {
             self.test = TestState::Idle;
         }
         if self.field == FormField::Port {
-            self.port_edited = true;
+            // An emptied port is no choice: the engine's default comes back.
+            self.port_edited = !self.port.trim().is_empty();
         }
     }
 
@@ -585,6 +586,71 @@ pub enum Modal {
     Export(ExportFormState),
     /// Scrollable viewer of a long text (a cell value, an Output entry's SQL).
     TextView(TextViewState),
+    /// Asks for the password of a connection that needs one (none known,
+    /// or the server rejected it). `Enter` connects, `Esc` gives up.
+    Password {
+        /// Id of the connection.
+        conn_id: String,
+        /// Its name (for the title).
+        conn_name: String,
+        /// Why the last attempt failed (the server's message), if it did.
+        error: Option<String>,
+        /// The password typed so far; drawn as one `•` per character.
+        input: PasswordInput,
+    },
+}
+
+/// The masked text of the password dialog. `Debug` prints `***`, and the
+/// text is wiped from memory when dropped (it is a [`Secret`]).
+pub struct PasswordInput(Secret);
+
+impl PasswordInput {
+    /// Appends a character.
+    pub fn push(&mut self, c: char) {
+        self.0.push(c);
+    }
+
+    /// Removes the last character.
+    pub fn pop(&mut self) {
+        self.0.pop();
+    }
+
+    /// Number of characters typed (for the mask).
+    pub fn char_count(&self) -> usize {
+        self.0.char_count()
+    }
+
+    /// Takes the password out, leaving the input empty.
+    pub fn take(&mut self) -> Secret {
+        std::mem::replace(&mut self.0, Secret::new(String::new()))
+    }
+}
+
+impl Default for PasswordInput {
+    fn default() -> Self {
+        PasswordInput(Secret::new(String::new()))
+    }
+}
+
+impl Clone for PasswordInput {
+    fn clone(&self) -> Self {
+        // An explicit copy: `Secret` has no `Clone` on purpose.
+        PasswordInput(Secret::new(self.0.expose().to_owned()))
+    }
+}
+
+impl PartialEq for PasswordInput {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.expose() == other.0.expose()
+    }
+}
+
+impl Eq for PasswordInput {}
+
+impl std::fmt::Debug for PasswordInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("***")
+    }
 }
 
 /// State of the text viewer.
@@ -1120,6 +1186,9 @@ pub enum ModalOutcome {
     Export(ExportRequest),
     /// Copy this text (the modal stays open).
     Copy(String),
+    /// Connect with the password typed in the password dialog (the app
+    /// takes it from the dialog, which is still open).
+    SubmitPassword,
 }
 
 fn edit_text(s: &mut String, key: &KeyEvent) -> bool {
@@ -1205,6 +1274,22 @@ impl Modal {
                 _ => ModalOutcome::Stay,
             },
             Modal::TextView(st) => st.key(key),
+            Modal::Password { input, .. } => match key.code {
+                KeyCode::Enter => ModalOutcome::SubmitPassword,
+                KeyCode::Backspace => {
+                    input.pop();
+                    ModalOutcome::Stay
+                }
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    input.push(c);
+                    ModalOutcome::Stay
+                }
+                _ => ModalOutcome::Stay,
+            },
             Modal::Help { scroll, .. } => {
                 *scroll = match key.code {
                     KeyCode::Enter | KeyCode::F(12) | KeyCode::Char('?') => {
@@ -1235,6 +1320,11 @@ impl Modal {
             }
             Modal::ConnectionForm(form) => form.paste(text),
             Modal::Export(st) => st.paste(text),
+            Modal::Password { input, .. } => {
+                for c in text.chars().filter(|c| !c.is_control()) {
+                    input.push(c);
+                }
+            }
             _ => {}
         }
     }
@@ -1334,6 +1424,16 @@ impl ModalView<'_> {
                 area.width.saturating_sub(4).min(70),
                 PALETTE_ITEMS as u16 + 3,
             ),
+            Modal::Password { error, .. } => {
+                // The field, then a blank line and the error; borders.
+                let error_rows = error.as_deref().map_or(0, |e| {
+                    text_cols(e)
+                        .div_ceil(PASSWORD_WIDTH - 4)
+                        .clamp(1, 4)
+                        .saturating_add(1)
+                });
+                (PASSWORD_WIDTH, 3 + error_rows)
+            }
         };
         centered(area, w, h)
     }
@@ -1347,6 +1447,11 @@ impl ModalView<'_> {
         let (dx, dy) = match self.modal {
             Modal::Prompt { input, .. } => (text_cols(input), 0),
             Modal::Palette(p) => (2 + text_cols(&p.query), 0),
+            Modal::Password { input, .. } => (
+                text_cols(&password_label())
+                    .saturating_add(u16::try_from(input.char_count()).unwrap_or(u16::MAX)),
+                0,
+            ),
             Modal::ConnectionForm(f) => {
                 let cols = match f.field {
                     FormField::Name => text_cols(&f.name),
@@ -1469,6 +1574,9 @@ impl Widget for ModalView<'_> {
             Modal::CopyAs(_) => tr(Msg::CopyAsTitle).into(),
             Modal::Export(_) => tr(Msg::ExportTitle).into(),
             Modal::TextView(st) => st.title.clone(),
+            Modal::Password { conn_name, .. } => {
+                crate::i18n::trf(Msg::PasswordTitle, &[("name", conn_name)])
+            }
         };
         let hint = match self.modal {
             Modal::Confirm { .. } => tr(Msg::ConfirmHint),
@@ -1480,6 +1588,7 @@ impl Widget for ModalView<'_> {
             Modal::CopyAs(_) => tr(Msg::CopyAsHint),
             Modal::Export(_) => tr(Msg::ExportHint),
             Modal::TextView(_) => tr(Msg::TextViewHint),
+            Modal::Password { .. } => tr(Msg::PasswordHint),
         };
         Clear.render(rect, buf);
         let block = Block::default()
@@ -1536,6 +1645,17 @@ impl Widget for ModalView<'_> {
             }
             Modal::Export(st) => export_lines(st, t),
             Modal::Palette(p) => palette_lines(p, t, inner.width as usize),
+            Modal::Password { error, input, .. } => {
+                let mut out = vec![Line::styled(
+                    format!("{}{}", password_label(), "•".repeat(input.char_count())),
+                    text,
+                )];
+                if let Some(e) = error {
+                    out.push(Line::default());
+                    out.push(Line::styled(e.clone(), Style::default().fg(t.error)));
+                }
+                out
+            }
             Modal::CopyAs(st) => {
                 let check = if st.headers { "[x]" } else { "[ ]" };
                 vec![
@@ -1570,6 +1690,14 @@ impl Widget for ModalView<'_> {
             .scroll((scroll, 0))
             .render(inner, buf);
     }
+}
+
+/// Width of the password dialog.
+const PASSWORD_WIDTH: u16 = 60;
+
+/// The label before the password dialog's masked field.
+fn password_label() -> String {
+    format!("{}: ", tr(Msg::FormPassword))
 }
 
 /// Most commands the palette lists at once.
@@ -2427,6 +2555,68 @@ mod tests {
             *port = 5432;
         }
         assert!(!ConnectionFormState::edit(&c).port_edited);
+    }
+
+    #[test]
+    fn emptied_port_takes_the_engine_default_again() {
+        let mut m = Modal::ConnectionForm(ConnectionFormState::default());
+        focus(&mut m, FormField::Kind);
+        m.handle_key(key(KeyCode::Right), 0);
+        focus(&mut m, FormField::Port);
+        for _ in 0..4 {
+            m.handle_key(key(KeyCode::Backspace), 0);
+        }
+        assert_eq!(form_of(&m).port, "");
+        assert!(!form_of(&m).port_edited);
+        focus(&mut m, FormField::Kind);
+        m.handle_key(key(KeyCode::Right), 0);
+        assert_eq!(form_of(&m).kind, DriverKind::Mysql);
+        assert_eq!(form_of(&m).port, "3306");
+    }
+
+    fn password_modal(error: Option<&str>) -> Modal {
+        Modal::Password {
+            conn_id: "c".into(),
+            conn_name: "prod db".into(),
+            error: error.map(str::to_owned),
+            input: PasswordInput::default(),
+        }
+    }
+
+    #[test]
+    fn password_dialog_masks_and_submits() {
+        init(Locale::PtBr);
+        let mut m = password_modal(None);
+        type_in(&mut m, "hunter2");
+        m.handle_key(key(KeyCode::Backspace), 0);
+        m.paste("x\ny");
+        let Modal::Password { input, .. } = &m else {
+            unreachable!()
+        };
+        assert_eq!(input.char_count(), 8);
+        let shown = render(&m, &[]);
+        assert!(shown.contains(&"•".repeat(8)), "{shown}");
+        assert!(!shown.contains("hunter"), "{shown}");
+        assert!(shown.contains(&crate::i18n::trf(
+            Msg::PasswordTitle,
+            &[("name", &"prod db")]
+        )));
+        assert!(!format!("{m:?}").contains("hunter"));
+        assert!(!format!("{:?}", m.clone()).contains("hunter"));
+        assert_eq!(
+            m.handle_key(key(KeyCode::Enter), 0),
+            ModalOutcome::SubmitPassword
+        );
+        let Modal::Password { mut input, .. } = m else {
+            unreachable!()
+        };
+        assert_eq!(input.take().expose(), "hunterxy");
+        assert_eq!(input.char_count(), 0);
+
+        // The server's message is shown; Esc gives up.
+        let mut m = password_modal(Some("password authentication failed"));
+        assert!(render(&m, &[]).contains("password authentication failed"));
+        assert_eq!(m.handle_key(key(KeyCode::Esc), 0), ModalOutcome::Close);
     }
 
     /// Renders `m` on a `w` x `h` test terminal.

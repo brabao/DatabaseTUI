@@ -8,7 +8,8 @@
 //! The handlers are split by concern: `exec` (running statements and worker
 //! events), `files` (workspace files and saving), `dbpanel` (connections,
 //! the Databases tree and its metadata workers), `connect` (connecting from
-//! the UI: the connection form's test and saved passwords), `history` (the history
+//! the UI: the connection form's test, saved passwords and the password
+//! dialog that redoes the action that needed one), `history` (the history
 //! writer task), `persist` (restoring the session and the task that saves
 //! it), `results` (copying and exporting results), `vim` (the glue between
 //! the vim engine and the app) and `draw` (rendering).
@@ -27,6 +28,8 @@ mod persist;
 mod results;
 pub mod tabs;
 mod vim;
+
+pub use connect::PendingConnect;
 
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Sender};
@@ -138,6 +141,9 @@ pub struct App {
     cache: MetadataCache,
     /// Metadata worker per connection id (separate from the tabs' workers).
     meta: HashMap<String, SessionHandle>,
+    /// Requests sent to each metadata worker and not answered yet (redone
+    /// after a password prompt when the worker could not connect).
+    meta_unanswered: HashMap<String, Vec<crate::db::worker::MetadataRequest>>,
     workspace: Workspace,
     files: FilesPanelState,
     output: OutputPanelState,
@@ -174,6 +180,8 @@ pub struct App {
     connect_test: Option<(u64, tokio::task::AbortHandle)>,
     /// Id of the last connection test started.
     next_connect_test: u64,
+    /// The action waiting for the password dialog (open while this is set).
+    pending_connect: Option<PendingConnect>,
     /// Last known terminal area (for key handling that depends on sizes).
     area: Rect,
     /// The editor's key scheme (from `config.toml`, switched from the
@@ -292,6 +300,7 @@ impl App {
             tree,
             cache: MetadataCache::default(),
             meta: HashMap::new(),
+            meta_unanswered: HashMap::new(),
             workspace,
             files,
             output: OutputPanelState::default(),
@@ -311,6 +320,7 @@ impl App {
             run_after_pick: false,
             connect_test: None,
             next_connect_test: 0,
+            pending_connect: None,
             area: Rect::new(0, 0, layout::MIN_WIDTH, layout::MIN_HEIGHT),
             keymap: settings.keymap,
             vim: VimShared::default(),
@@ -346,6 +356,19 @@ impl App {
     }
 
     fn on_event(&mut self, ev: AppEvent) -> Control {
+        // Events of the tasks that may have asked the keyring.
+        if matches!(
+            ev,
+            AppEvent::Session(..) | AppEvent::ConnectTest { .. } | AppEvent::Export(_)
+        ) {
+            let control = self.on_event_inner(ev);
+            self.keyring_notice();
+            return control;
+        }
+        self.on_event_inner(ev)
+    }
+
+    fn on_event_inner(&mut self, ev: AppEvent) -> Control {
         match ev {
             AppEvent::Input(e) => return self.on_input(e),
             AppEvent::Session(id, ev) => self.on_session(id, ev),
@@ -376,9 +399,7 @@ impl App {
             }
             AppEvent::Export(e) => self.on_export(e),
             AppEvent::ConnectTest { form_id, result } => self.on_connect_test(form_id, result),
-            AppEvent::KeyringStoreFailed => {
-                self.set_status(tr(Msg::KeyringStoreFailed), MessageLevel::Warning);
-            }
+            AppEvent::KeyringStoreFailed(e) => self.on_keyring_store_failed(&e),
             AppEvent::PersistError(msg) => {
                 self.persist_failed = true;
                 self.last_session.clear();
@@ -484,6 +505,11 @@ impl App {
     /// The open modal, if any.
     pub fn modal(&self) -> Option<&Modal> {
         self.modal.as_ref()
+    }
+
+    /// The action waiting for the password dialog, if any.
+    pub fn pending_connect(&self) -> Option<&PendingConnect> {
+        self.pending_connect.as_ref()
     }
 
     /// The focused panel.
@@ -897,10 +923,14 @@ impl App {
     fn on_modal_outcome(&mut self, outcome: ModalOutcome) -> Control {
         match outcome {
             ModalOutcome::Stay => {}
+            ModalOutcome::Close if matches!(self.modal, Some(Modal::Password { .. })) => {
+                self.cancel_password();
+            }
             ModalOutcome::Close => {
                 self.modal = None;
                 self.run_after_pick = false;
             }
+            ModalOutcome::SubmitPassword => self.submit_password(),
             ModalOutcome::Confirmed(action) => {
                 self.modal = None;
                 match action {

@@ -8,7 +8,7 @@ use super::history::HistoryCommand;
 use super::layout::{compute, BottomTab};
 use super::nav::NavInput;
 use super::tabs::{EditorTab, Outcome, PendingRun};
-use super::App;
+use super::{App, PendingConnect};
 use crate::db::types::{StatementKind, TxMode};
 use crate::db::worker::{
     spawn_session, SessionCommand, SessionEvent, SessionId, SessionSpec, PAGE_SIZE,
@@ -297,6 +297,19 @@ impl App {
         let Some(tab) = self.tabs.by_session(id) else {
             return; // the tab was closed
         };
+        let tab_id = tab.id;
+        let ev = match ev {
+            SessionEvent::ConnectFailed(e) if super::connect::needs_password(&e) => {
+                if self.password_for_tab(tab_id, &e) {
+                    return;
+                }
+                SessionEvent::ConnectFailed(e)
+            }
+            ev => ev,
+        };
+        let Some(tab) = self.tabs.get_mut(tab_id) else {
+            return;
+        };
         let (cmds, status) = on_tab_event(tab, ev, &mut self.next_entry_key);
         for c in cmds {
             self.send_history(c);
@@ -304,6 +317,39 @@ impl App {
         if let Some((msg, level)) = status {
             self.set_status(msg, level);
         }
+    }
+}
+
+impl App {
+    /// The worker of tab `tab_id` could not connect for want of a (valid)
+    /// password: opens the password dialog, which runs the tab again once a
+    /// password is typed. The run that asked is not recorded (it never
+    /// started and will run again); the tab forgets its stopped worker.
+    /// Returns false when the dialog could not open (another one is open).
+    fn password_for_tab(&mut self, tab_id: u64, e: &DbError) -> bool {
+        let conn = self.tabs.get(tab_id).and_then(|t| t.connection_id.clone());
+        let Some(cfg) = conn.and_then(|c| self.store.get(&c).cloned()) else {
+            return false;
+        };
+        if !self.ask_password(
+            &cfg.id,
+            &cfg.name,
+            e,
+            PendingConnect::Execute { tab: tab_id },
+        ) {
+            return false;
+        }
+        let Some(tab) = self.tabs.get_mut(tab_id) else {
+            return true;
+        };
+        tab.pending = None;
+        // Superseded runs that never started are recorded as interrupted.
+        let entries = tab.close_session();
+        tab.results.clear();
+        for e in entries {
+            self.record(e);
+        }
+        true
     }
 }
 

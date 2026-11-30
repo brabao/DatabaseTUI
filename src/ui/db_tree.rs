@@ -157,6 +157,24 @@ fn row_id(lines: &[TreeLine], i: usize) -> RowId {
     }
 }
 
+/// The tree node a metadata request loads, if it loads one.
+fn request_node(conn: &str, request: &MetadataRequest) -> Option<NodeKey> {
+    let conn = conn.to_string();
+    Some(match request {
+        MetadataRequest::Schemas => NodeKey::Conn(conn),
+        MetadataRequest::Tables { schema } => NodeKey::Schema {
+            conn,
+            schema: schema.clone(),
+        },
+        MetadataRequest::Table { schema, table } => NodeKey::Table {
+            conn,
+            schema: schema.clone(),
+            table: table.clone(),
+        },
+        MetadataRequest::Databases | MetadataRequest::ForeignKeys { .. } => return None,
+    })
+}
+
 /// Expansion, loading and selection state of the Databases tree.
 #[derive(Debug, Default)]
 pub struct DbTree {
@@ -455,19 +473,8 @@ impl DbTree {
         request: &MetadataRequest,
         result: &Result<MetadataResponse, DbError>,
     ) {
-        let conn = conn.to_string();
-        let key = match request {
-            MetadataRequest::Schemas => NodeKey::Conn(conn),
-            MetadataRequest::Tables { schema } => NodeKey::Schema {
-                conn,
-                schema: schema.clone(),
-            },
-            MetadataRequest::Table { schema, table } => NodeKey::Table {
-                conn,
-                schema: schema.clone(),
-                table: table.clone(),
-            },
-            MetadataRequest::Databases | MetadataRequest::ForeignKeys { .. } => return,
+        let Some(key) = request_node(conn, request) else {
+            return;
         };
         self.loading.remove(&key);
         match result {
@@ -478,6 +485,16 @@ impl DbTree {
                 self.expanded.remove(&key);
                 self.errors.insert(key, e.localized());
             }
+        }
+    }
+
+    /// Forgets a request that will not be answered (its connection was
+    /// given up): the node stops loading and collapses, without an error,
+    /// so expanding it asks again.
+    pub fn abandon(&mut self, conn: &str, request: &MetadataRequest) {
+        if let Some(key) = request_node(conn, request) {
+            self.loading.remove(&key);
+            self.expanded.remove(&key);
         }
     }
 

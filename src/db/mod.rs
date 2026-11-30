@@ -4,6 +4,8 @@ pub mod mysql;
 pub mod net;
 pub mod postgres;
 pub mod sqlite;
+#[doc(hidden)]
+pub mod testing;
 pub mod tx;
 pub mod types;
 pub mod worker;
@@ -264,20 +266,29 @@ pub fn driver_for(kind: DriverKind) -> Result<Box<dyn Driver>, DbError> {
     }
 }
 
+/// The driver for a saved connection: [`driver_for`] its kind, unless a
+/// test registered a fake server for its host (see [`testing`]).
+pub fn driver_for_config(cfg: &ConnectionConfig) -> Result<Box<dyn Driver>, DbError> {
+    match testing::fake_driver(cfg) {
+        Some(fake) => Ok(fake),
+        None => driver_for(cfg.kind),
+    }
+}
+
 /// Opens a session on `cfg` (in `database`, or the connection's default
 /// when `None`): the single entry point for every connection the app makes.
 ///
-/// The password comes from `secrets` for the `keyring` and `ask` modes
-/// ([`DbError::PasswordRequired`] when it has none, or the keyring fails);
-/// `none` and SQLite send no password. Connecting is bounded by `timeout`
-/// ([`DbError::Timeout`]).
+/// The password comes from `secrets`: memory then keyring in the `keyring`
+/// mode, memory only in the `ask` mode ([`DbError::PasswordRequired`] when
+/// there is none, or the keyring fails); `none` and SQLite send no
+/// password. Connecting is bounded by `timeout` ([`DbError::Timeout`]).
 pub async fn open_session(
     cfg: &ConnectionConfig,
     database: Option<&str>,
     secrets: &Secrets,
     timeout: Duration,
 ) -> Result<Box<dyn Session>, DbError> {
-    let driver = driver_for(cfg.kind)?;
+    let driver = driver_for_config(cfg)?;
     connect_with(driver.as_ref(), cfg, database, secrets, timeout).await
 }
 
@@ -296,13 +307,21 @@ async fn connect_with(
             ..
         } => None,
         ConnectionParams::Network {
-            password: PasswordMode::Keyring | PasswordMode::Ask,
+            password: PasswordMode::Keyring,
             ..
         } => match secrets.lookup(&cfg.id).await {
             Ok(Some(s)) => Some(s),
             // A keyring that fails is switched off by `Secrets`; asking
             // the user is the way forward either way.
             Ok(None) | Err(_) => return Err(DbError::PasswordRequired),
+        },
+        // Never kept in the keyring: never asked there either.
+        ConnectionParams::Network {
+            password: PasswordMode::Ask,
+            ..
+        } => match secrets.recall(&cfg.id) {
+            Some(s) => Some(s),
+            None => return Err(DbError::PasswordRequired),
         },
     };
     let target = ConnectTarget {
@@ -431,6 +450,24 @@ mod tests {
             assert!(matches!(res, Err(DbError::AuthFailed(_))));
             assert_eq!(*rec.0.lock().unwrap(), Some(Some("hunter2".into())));
         }
+    }
+
+    #[tokio::test]
+    async fn ask_mode_never_reads_the_keyring() {
+        let keyring = Arc::new(MemorySecretStore::new());
+        crate::secrets::SecretStore::set(keyring.as_ref(), "pg", &Secret::new("kept".into()))
+            .unwrap();
+        let s = Secrets::new(keyring);
+        let timeout = Duration::from_secs(10);
+        let rec = Record(Default::default());
+        let res = connect_with(&rec, &network(PasswordMode::Ask), None, &s, timeout).await;
+        assert!(matches!(res, Err(DbError::PasswordRequired)));
+        assert_eq!(*rec.0.lock().unwrap(), None, "never connected");
+        assert!(s.recall("pg").is_none(), "nothing read from the keyring");
+        // The keyring mode does find it.
+        let rec = Record(Default::default());
+        let _ = connect_with(&rec, &network(PasswordMode::Keyring), None, &s, timeout).await;
+        assert_eq!(*rec.0.lock().unwrap(), Some(Some("kept".into())));
     }
 
     #[test]

@@ -44,6 +44,8 @@ pub struct TestApp {
     /// The keyring stand-in behind the app's `Secrets` (unless the app was
     /// built with [`TestApp::with_keyring`]).
     pub keyring: Arc<MemorySecretStore>,
+    /// A handle on the app's passwords (shares its memory layer).
+    pub secrets: Secrets,
 }
 
 /// Creates the fixture database: `customers` (Ana, Bia), `n(x)` = 1..=1200
@@ -134,13 +136,14 @@ impl TestApp {
         };
         let keyring = Arc::new(MemorySecretStore::new());
         let secrets = Secrets::new(other_keyring.unwrap_or_else(|| keyring.clone()));
-        let app = App::new(paths, settings, secrets, rt.handle().clone(), tx).unwrap();
+        let app = App::new(paths, settings, secrets.clone(), rt.handle().clone(), tx).unwrap();
         TestApp {
             app,
             rx,
             _rt: rt,
             tmp,
             keyring,
+            secrets,
         }
     }
 
@@ -153,6 +156,7 @@ impl TestApp {
             _rt,
             tmp,
             keyring,
+            ..
         } = self;
         wait_all(&_rt, app.shutdown());
         let paths = AppPaths::under(tmp.path()).unwrap();
@@ -164,13 +168,14 @@ impl TestApp {
         let (tx, new_rx) = mpsc::channel();
         drop(rx);
         let secrets = Secrets::new(keyring.clone());
-        let app = App::new(paths, settings, secrets, _rt.handle().clone(), tx).unwrap();
+        let app = App::new(paths, settings, secrets.clone(), _rt.handle().clone(), tx).unwrap();
         TestApp {
             app,
             rx: new_rx,
             _rt,
             tmp,
             keyring,
+            secrets,
         }
     }
 

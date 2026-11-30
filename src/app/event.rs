@@ -52,8 +52,8 @@ pub enum AppEvent {
         /// The server reached, or why connecting failed.
         result: Result<ServerVersion, DbError>,
     },
-    /// Saving a password in the keyring failed; it is kept in memory.
-    KeyringStoreFailed,
+    /// Saving a password in the keyring failed (why); it is kept in memory.
+    KeyringStoreFailed(crate::secrets::SecretError),
     /// Periodic wake-up when nothing else happened.
     Tick,
 }

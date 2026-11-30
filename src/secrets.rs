@@ -4,8 +4,9 @@
 //! memory when dropped. [`Secrets`] is the handle the rest of the app uses:
 //! it answers from memory first and only then asks the keyring, always off
 //! the calling thread (`spawn_blocking`) and with a [`KEYRING_TIMEOUT`]. The
-//! first time the keyring is unavailable or times out, it is switched off
-//! for the rest of the process and passwords live in memory only.
+//! first time a keyring call fails (unavailable, an error or a timeout), the
+//! keyring is switched off for the rest of the process and passwords live
+//! in memory only; [`Secrets::take_unavailable_notice`] tells the UI once.
 //!
 //! Best effort only: the bytes are wiped when a [`Secret`] is dropped, but
 //! copies made elsewhere (the keyring backends, the drivers' connection
@@ -122,6 +123,24 @@ pub enum SecretError {
     /// The keyring answered with an error.
     #[error("keyring error: {0}")]
     Backend(String),
+}
+
+impl SecretError {
+    /// The interface text for this error (its `Display` is English only,
+    /// for logs, and quotes backend details).
+    pub fn msg(&self) -> crate::i18n::Msg {
+        use crate::i18n::Msg;
+        match self {
+            SecretError::Unavailable(_) => Msg::SecretUnavailable,
+            SecretError::Timeout => Msg::SecretTimeout,
+            SecretError::Backend(_) => Msg::SecretBackend,
+        }
+    }
+
+    /// Localized, user-facing text of the error.
+    pub fn localized(&self) -> String {
+        crate::i18n::tr(self.msg()).to_string()
+    }
 }
 
 /// A password store keyed by connection id. Calls may block (the OS
@@ -319,10 +338,27 @@ struct Inner {
     /// bring the password back (in memory or in the keyring). Locked
     /// before `memory` whenever both are held.
     generations: Mutex<HashMap<String, u64>>,
+    /// Per connection id: the sequence number of the last `store` and the
+    /// lock its keyring write takes. Writes of one id run one at a time and
+    /// a store that is no longer the last one skips its write, so an older
+    /// password never overwrites (or deletes) a newer one.
+    writes: Mutex<HashMap<String, WriteSlot>>,
     keyring: Arc<dyn SecretStore>,
-    /// Set after the first `Unavailable` or timeout; the keyring is not
-    /// called again in this process.
+    /// Set after the first failed keyring call; the keyring is not called
+    /// again in this process.
     keyring_off: AtomicBool,
+    /// The error that switched the keyring off, until the UI takes it (see
+    /// [`Secrets::take_unavailable_notice`]).
+    off_notice: Mutex<Option<SecretError>>,
+}
+
+/// The keyring-write state of one connection id.
+#[derive(Default)]
+struct WriteSlot {
+    /// Sequence number of the last `store` started.
+    last: u64,
+    /// Held while a keyring write (and the delete that may follow it) runs.
+    lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Secrets {
@@ -333,16 +369,18 @@ impl Secrets {
             inner: Arc::new(Inner {
                 memory: MemorySecretStore::new(),
                 generations: Mutex::new(HashMap::new()),
+                writes: Mutex::new(HashMap::new()),
                 keyring,
                 keyring_off: AtomicBool::new(false),
+                off_notice: Mutex::new(None),
             }),
         }
     }
 
     /// The password for `conn_id`: from memory, else from the keyring (and
     /// then kept in memory). `Ok(None)` when neither has one, or when the
-    /// keyring was switched off earlier. A timeout or an unavailable keyring
-    /// is reported once and switches the keyring off. A password the
+    /// keyring was switched off earlier. A failed keyring call is reported
+    /// once and switches the keyring off. A password the
     /// keyring returns after a [`Secrets::forget`] of the same id is
     /// dropped (`Ok(None)`).
     pub async fn lookup(&self, conn_id: &str) -> Result<Option<Secret>, SecretError> {
@@ -383,7 +421,9 @@ impl Secrets {
     /// password still stays in memory for this process; with the keyring
     /// switched off this reports [`SecretError::Unavailable`]. When the id
     /// is forgotten before the write, nothing is written; when that happens
-    /// during the write, the entry is deleted again.
+    /// during the write, the entry is deleted again. Stores of one id write
+    /// one at a time, and a store overtaken by a newer one of the same id
+    /// writes nothing: the keyring ends with the newest password.
     pub fn store(
         &self,
         conn_id: &str,
@@ -395,10 +435,19 @@ impl Secrets {
             self.inner.memory.insert(conn_id, s);
             gens.get(conn_id).copied().unwrap_or(0)
         };
+        let (seq, lock) = {
+            let mut writes = self.writes();
+            let slot = writes.entry(conn_id.to_owned()).or_default();
+            slot.last += 1;
+            (slot.last, slot.lock.clone())
+        };
         let this = self.clone();
         let id = conn_id.to_owned();
         async move {
-            if this.generation(&id) != generation {
+            let _turn = lock.lock_owned().await;
+            if this.last_write(&id) != seq || this.generation(&id) != generation {
+                // A newer store (already in memory) writes, or the password
+                // was forgotten.
                 return Ok(());
             }
             if this.keyring_unavailable() {
@@ -454,14 +503,36 @@ impl Secrets {
         self.generations().get(conn_id).copied().unwrap_or(0)
     }
 
-    /// Whether the keyring was switched off (unavailable or timed out).
+    fn writes(&self) -> MutexGuard<'_, HashMap<String, WriteSlot>> {
+        // Counters and lock handles: valid after any panic.
+        self.inner.writes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Sequence number of the last `store` of `conn_id`.
+    fn last_write(&self, conn_id: &str) -> u64 {
+        self.writes().get(conn_id).map_or(0, |w| w.last)
+    }
+
+    /// Whether the keyring was switched off (a call failed or timed out).
     pub fn keyring_unavailable(&self) -> bool {
         self.inner.keyring_off.load(Ordering::Relaxed)
     }
 
+    /// The error that switched the keyring off, returned once (the first
+    /// call after it happened); `None` before and afterwards. The UI uses it
+    /// to warn a single time that passwords live in memory only.
+    pub fn take_unavailable_notice(&self) -> Option<SecretError> {
+        self.inner
+            .off_notice
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
     /// Runs `call` against the keyring in the blocking pool, bounded by
     /// [`KEYRING_TIMEOUT`]. A call that times out keeps running in the
-    /// background; its result is dropped.
+    /// background; its result is dropped. Any failure (the design treats
+    /// every keyring error as "unavailable") switches the keyring off.
     async fn keyring_call<T: Send + 'static>(
         &self,
         call: impl FnOnce(&dyn SecretStore) -> Result<T, SecretError> + Send + 'static,
@@ -474,11 +545,14 @@ impl Secrets {
             Ok(Err(_)) => Err(SecretError::Backend("keyring call panicked".into())),
             Err(_) => Err(SecretError::Timeout),
         };
-        if matches!(
-            result,
-            Err(SecretError::Unavailable(_) | SecretError::Timeout)
-        ) {
-            self.inner.keyring_off.store(true, Ordering::Relaxed);
+        if let Err(e) = &result {
+            if !self.inner.keyring_off.swap(true, Ordering::Relaxed) {
+                *self
+                    .inner
+                    .off_notice
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
+            }
         }
         result
     }
@@ -501,6 +575,8 @@ mod tests {
         gate: Option<Mutex<mpsc::Receiver<()>>>,
         /// Like `gate`, for `set`.
         set_gate: Option<Mutex<mpsc::Receiver<()>>>,
+        /// When set, `set_gate` only holds writes of this password.
+        gate_only: Option<String>,
     }
 
     impl FakeKeyring {
@@ -537,7 +613,8 @@ mod tests {
 
         fn set(&self, conn_id: &str, s: &Secret) -> Result<(), SecretError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            if let Some(gate) = &self.set_gate {
+            let gated = self.gate_only.as_deref().is_none_or(|p| p == s.expose());
+            if let (Some(gate), true) = (&self.set_gate, gated) {
                 let _ = gate.lock().unwrap().recv();
             }
             self.map
@@ -872,5 +949,111 @@ mod tests {
             keyring_error(K::PlatformFailure(Box::new(std::io::Error::other("x")))),
             SecretError::Backend(_)
         ));
+    }
+
+    /// A keyring whose every call fails with a backend error.
+    struct BrokenKeyring(AtomicUsize);
+
+    impl SecretStore for BrokenKeyring {
+        fn get(&self, _: &str) -> Result<Option<Secret>, SecretError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(SecretError::Backend("dbus said no".into()))
+        }
+        fn set(&self, _: &str, _: &Secret) -> Result<(), SecretError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(SecretError::Backend("dbus said no".into()))
+        }
+        fn delete(&self, _: &str) -> Result<(), SecretError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(SecretError::Backend("dbus said no".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn backend_error_switches_the_keyring_off() {
+        let broken = Arc::new(BrokenKeyring(AtomicUsize::new(0)));
+        let secrets = Secrets::new(broken.clone());
+        assert!(secrets.take_unavailable_notice().is_none());
+        assert!(matches!(
+            secrets.lookup("a").await,
+            Err(SecretError::Backend(_))
+        ));
+        assert!(secrets.keyring_unavailable());
+        // Reported once, with the error that switched it off.
+        assert!(matches!(
+            secrets.take_unavailable_notice(),
+            Some(SecretError::Backend(_))
+        ));
+        assert!(secrets.take_unavailable_notice().is_none());
+        // Never asked again.
+        assert_eq!(secrets.lookup("a").await.unwrap().map(|_| ()), None);
+        assert!(matches!(
+            secrets.store("a", Secret::new("p".into())).await,
+            Err(SecretError::Unavailable(_))
+        ));
+        secrets.forget("b").await;
+        assert_eq!(broken.0.load(Ordering::SeqCst), 1);
+        assert!(secrets.take_unavailable_notice().is_none());
+    }
+
+    #[tokio::test]
+    async fn an_older_store_never_overwrites_a_newer_one() {
+        let (release, gate) = mpsc::channel();
+        let fake = Arc::new(FakeKeyring {
+            set_gate: Some(Mutex::new(gate)),
+            gate_only: Some("old".into()),
+            ..FakeKeyring::default()
+        });
+        let secrets = Secrets::new(fake.clone());
+        // The first write hangs inside the keyring...
+        let old = tokio::spawn(secrets.store("a", Secret::new("old".into())));
+        while fake.calls() == 0 {
+            tokio::task::yield_now().await;
+        }
+        // ...while a newer password is stored.
+        let new = tokio::spawn(secrets.store("a", Secret::new("new".into())));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        release.send(()).unwrap();
+        old.await.unwrap().unwrap();
+        new.await.unwrap().unwrap();
+        assert_eq!(
+            fake.map.lock().unwrap().get("a").map(String::as_str),
+            Some("new")
+        );
+        assert_eq!(
+            secrets
+                .recall("a")
+                .map(|s| s.expose().to_owned())
+                .as_deref(),
+            Some("new")
+        );
+
+        // A store overtaken before its turn writes nothing at all.
+        let fake = Arc::new(FakeKeyring::default());
+        let secrets = Secrets::new(fake.clone());
+        let first = secrets.store("a", Secret::new("one".into()));
+        let second = secrets.store("a", Secret::new("two".into()));
+        second.await.unwrap();
+        first.await.unwrap();
+        assert_eq!(
+            fake.map.lock().unwrap().get("a").map(String::as_str),
+            Some("two")
+        );
+        assert_eq!(fake.calls(), 1, "the overtaken store skipped its write");
+    }
+
+    #[test]
+    fn secret_errors_have_interface_text() {
+        crate::i18n::init(crate::i18n::Locale::PtBr);
+        use crate::i18n::{tr, Msg};
+        let cases = [
+            (SecretError::Unavailable("x".into()), Msg::SecretUnavailable),
+            (SecretError::Timeout, Msg::SecretTimeout),
+            (SecretError::Backend("x".into()), Msg::SecretBackend),
+        ];
+        for (e, m) in cases {
+            assert_eq!(e.msg(), m);
+            assert_eq!(e.localized(), tr(m));
+        }
     }
 }

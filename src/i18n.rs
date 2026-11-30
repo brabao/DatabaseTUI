@@ -521,6 +521,21 @@ pub enum Msg {
     TxDefaultManual,
     /// Saving a password in the keyring failed; it stays in memory.
     KeyringStoreFailed,
+    /// The keyring turned out unavailable (warned once per process).
+    KeyringUnavailable,
+    /// Why the keyring failed: no usable keyring.
+    SecretUnavailable,
+    /// Why the keyring failed: it did not answer in time.
+    SecretTimeout,
+    /// Why the keyring failed: it answered with an error.
+    SecretBackend,
+    /// Title of the password dialog (`{name}`: the connection).
+    PasswordTitle,
+    /// Key hint of the password dialog.
+    PasswordHint,
+    /// The password dialog was dismissed: the action that needed the
+    /// connection is dropped.
+    ConnectAborted,
     /// Boolean yes.
     Yes,
     /// Boolean no.
@@ -1127,6 +1142,24 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::KeyringStoreFailed) => {
             "Não foi possível guardar a senha no keyring: ela fica só nesta sessão"
         }
+        (Locale::En, Msg::KeyringUnavailable) => {
+            "Keyring unavailable: passwords will be asked for and kept for this session only"
+        }
+        (Locale::PtBr, Msg::KeyringUnavailable) => {
+            "Keyring indisponível: senhas serão pedidas e guardadas só nesta sessão"
+        }
+        (Locale::En, Msg::SecretUnavailable) => "no usable keyring service",
+        (Locale::PtBr, Msg::SecretUnavailable) => "nenhum serviço de keyring utilizável",
+        (Locale::En, Msg::SecretTimeout) => "the keyring did not answer in time",
+        (Locale::PtBr, Msg::SecretTimeout) => "o keyring não respondeu a tempo",
+        (Locale::En, Msg::SecretBackend) => "the keyring answered with an error",
+        (Locale::PtBr, Msg::SecretBackend) => "o keyring respondeu com um erro",
+        (Locale::En, Msg::PasswordTitle) => "Password for {name}",
+        (Locale::PtBr, Msg::PasswordTitle) => "Senha de {name}",
+        (Locale::En, Msg::PasswordHint) => "Enter connect · Esc cancel",
+        (Locale::PtBr, Msg::PasswordHint) => "Enter conectar · Esc cancelar",
+        (Locale::En, Msg::ConnectAborted) => "Connection cancelled",
+        (Locale::PtBr, Msg::ConnectAborted) => "Conexão cancelada",
         (Locale::En, Msg::Yes) => "yes",
         (Locale::PtBr, Msg::Yes) => "sim",
         (Locale::En, Msg::No) => "no",
