@@ -38,6 +38,8 @@ pub enum CancelMode {
     Delay(Duration),
     /// Never completes.
     Hang,
+    /// Panics with `cancel exploded`.
+    Panic,
 }
 
 /// What the test keeps to observe the fake after the worker took it.
@@ -245,6 +247,7 @@ impl Session for FakeSession {
                     CancelMode::Immediate => {}
                     CancelMode::Delay(d) => tokio::time::sleep(d).await,
                     CancelMode::Hang => std::future::pending::<()>().await,
+                    CancelMode::Panic => panic!("cancel exploded"),
                 }
                 *probe.cancel_done.lock().unwrap() = Some(Instant::now());
                 Ok(())

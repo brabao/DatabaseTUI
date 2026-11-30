@@ -9,7 +9,7 @@ use super::layout::{compute, BottomTab};
 use super::nav::NavInput;
 use super::tabs::{EditorTab, Outcome, PendingRun};
 use super::App;
-use crate::db::types::StatementKind;
+use crate::db::types::{StatementKind, TxMode};
 use crate::db::worker::{
     spawn_session, SessionCommand, SessionEvent, SessionId, SessionSpec, PAGE_SIZE,
 };
@@ -73,7 +73,10 @@ impl App {
                 database: None,
                 secrets: self.secrets.clone(),
                 timeout: self.connect_timeout,
-                mode: cfg.initial_tx_mode(),
+                // Task 14 switches to `cfg.initial_tx_mode()` together with
+                // the Commit/Rollback/TX UI; until then no tab starts in
+                // manual mode, where its writes could not be committed.
+                mode: TxMode::Auto,
             };
             tab.session = Some(spawn_session(&self.rt, id, spec, self.session_tx.clone()));
         }

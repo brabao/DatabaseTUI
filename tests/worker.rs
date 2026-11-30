@@ -1035,7 +1035,7 @@ async fn hung_cancel(statement: &str) {
         matches!(
             evs.last().unwrap(),
             SessionEvent::Disconnected {
-                error: DbError::Timeout,
+                error: DbError::CancelTimeout,
                 tx_lost: true
             }
         ),
@@ -1435,4 +1435,31 @@ fn sync_after_a_statement_reports_what_the_server_says() {
     collect_until(&rx, |e| is_end(e, 2), TIMEOUT);
     assert_quiet(&rx);
     assert_eq!(probe.count("sync"), 1);
+}
+
+/// A cancellation whose task panics is a failed request, not a dead worker:
+/// the statement goes on and the session stays usable.
+#[test]
+fn panicking_cancel_is_a_failed_request() {
+    let rt = Runtime::new().unwrap();
+    let (fake, probe) = FakeSession::new();
+    let (h, rx) = start_fake(&rt, fake.cancel(CancelMode::Panic), TxMode::Auto);
+    exec(&h, 1, &["sleep 300"]);
+    wait_logged(&probe, "execute:sleep 300");
+    h.send(SessionCommand::Cancel);
+    let evs = collect_until(&rx, |e| is_end(e, 1), TIMEOUT);
+    assert!(
+        evs.iter().any(|e| matches!(
+            e,
+            SessionEvent::CancelFailed { error: DbError::CancelFailed(m) } if m.contains("cancel exploded")
+        )),
+        "{evs:?}"
+    );
+    assert!(
+        matches!(evs.last().unwrap(), SessionEvent::Done { run_id: 1, .. }),
+        "{evs:?}"
+    );
+    exec(&h, 2, &["select 1"]);
+    let evs = collect_until(&rx, |e| is_end(e, 2), TIMEOUT);
+    assert!(is_done(evs.last().unwrap(), 2), "{evs:?}");
 }

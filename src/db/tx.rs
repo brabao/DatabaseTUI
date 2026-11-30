@@ -196,6 +196,9 @@ impl Tracker {
             Class::EndChain if ok => Open,
             Class::EndChain => Idle,
             // A procedure may commit, or open a transaction and leave it.
+            // MySQL cannot tell afterwards: the state is never claimed Idle.
+            // MariaDB reports `@@in_transaction` in the sync that follows.
+            Class::Call if self.engine == Product::Mysql => Unknown,
             Class::Call if self.mode == TxMode::Auto && self.state == Idle => Idle,
             Class::Call => Unknown,
             _ if ok && implicit_commit(sql) => {
@@ -370,6 +373,20 @@ mod tests {
                 Mysql,
                 Auto,
                 &[("START TRANSACTION", true), ("CALL p()", true)],
+                Unknown,
+            ),
+            (Mysql, Auto, &[("CALL p()", true)], Unknown),
+            (
+                Mysql,
+                Manual,
+                &[("select 1", true), ("call p()", true)],
+                Unknown,
+            ),
+            (Mariadb, Auto, &[("CALL p()", true)], Idle),
+            (
+                Mariadb,
+                Auto,
+                &[("begin", true), ("CALL p()", true)],
                 Unknown,
             ),
             (

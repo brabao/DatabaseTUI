@@ -63,7 +63,8 @@
 //! anything else on the session. A cancellation that has not completed
 //! [`CANCEL_TIMEOUT`] after it was sent closes the connection instead:
 //! the statement still running reports `Failed { error: Cancelled }`, then
-//! `Disconnected { error: Timeout, tx_lost }` follows and the worker stops.
+//! `Disconnected { error: CancelTimeout, tx_lost }` follows and the worker
+//! stops.
 //!
 //! A command already queued when a statement is about to start prevents it
 //! from starting at all. The interrupted statement reports what actually
@@ -104,7 +105,10 @@
 //! - [`Release::DrainOnly`] (cancelling would abort the open transaction):
 //!   the worker emits `Draining { run_id }` and drains without cancelling. A
 //!   `Cancel` while draining cancels nothing: the worker emits `Draining`
-//!   again and cancels only on [`SessionCommand::ConfirmAbortTx`].
+//!   again and cancels only on [`SessionCommand::ConfirmAbortTx`]. If the
+//!   drain completes before any confirmation, the run still ends as the
+//!   user asked: the statement reports `Failed { error: Cancelled }` (its
+//!   remaining rows were dropped) while the transaction stays open.
 //!
 //! A query released for a transaction command (or cut at its first page)
 //! reports `Done` with the rows delivered; one released by a `Cancel` reports
@@ -1021,17 +1025,26 @@ impl Cancels {
         if self.inflight.is_empty() {
             self.deadline = None;
         }
-        joined.unwrap_or_else(|e| Err(DbError::Connect(e.to_string())))
+        joined.unwrap_or_else(|e| {
+            // The request's task panicked (or was aborted): it is over, and
+            // the statement goes on.
+            let why = if e.is_panic() {
+                panic_message(e.into_panic())
+            } else {
+                e.to_string()
+            };
+            Err(DbError::CancelFailed(why))
+        })
     }
 
-    /// Waits for every request in flight; `Err(Timeout)` when one is still
+    /// Waits for every request in flight; `Err(CancelTimeout)` when one is still
     /// running at its deadline.
     async fn settle(&mut self) -> Result<(), DbError> {
         while self.busy() {
             let deadline = self.deadline;
             tokio::select! {
                 _ = self.next() => {}
-                _ = sleep_until(deadline) => return Err(DbError::Timeout),
+                _ = sleep_until(deadline) => return Err(DbError::CancelTimeout),
             }
         }
         Ok(())
@@ -1318,7 +1331,7 @@ impl Statement<'_> {
                             elapsed: elapsed(),
                         });
                     }
-                    return StmtEnd::Stop(RunEnd::Lost(DbError::Timeout));
+                    return StmtEnd::Stop(RunEnd::Lost(DbError::CancelTimeout));
                 }
                 res = cancels.next(), if cancels.busy() => {
                     if let Err(error) = res {
