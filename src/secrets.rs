@@ -499,7 +499,10 @@ impl Secrets {
             .unwrap_or_else(|e| e.into_inner())
     }
 
-    fn generation(&self, conn_id: &str) -> u64 {
+    /// How many times the password of `conn_id` was forgotten. A caller
+    /// holding on to a password can compare it later to learn that the
+    /// password was forgotten meanwhile.
+    pub fn generation(&self, conn_id: &str) -> u64 {
         self.generations().get(conn_id).copied().unwrap_or(0)
     }
 

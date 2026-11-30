@@ -2479,6 +2479,27 @@ fn keyring_failure_warns_and_keeps_the_password_in_memory() {
         Some("s3"),
         "the password stays in memory"
     );
+
+    // With the keyring off, the next saved password goes straight to
+    // memory: no store is tried, so no second warning.
+    t.plain(KeyCode::F(2)); // hide the Databases panel: the next F2 shows it
+    fill_postgres(&mut t, "pg2", "localhost", None);
+    form_focus(&mut t, FormField::Password);
+    t.type_str("s4");
+    t.plain(KeyCode::Enter);
+    t.pump_for(Duration::from_millis(200));
+    assert!(t.app.status_message().is_none_or(|(m, _)| {
+        !m.starts_with(tr(Msg::KeyringStoreFailed)) && !m.starts_with(tr(Msg::KeyringUnavailable))
+    }));
+    let saved = saved_connections(&t);
+    let c = saved.iter().find(|c| c.name == "pg2").expect("saved");
+    assert_eq!(
+        t.secrets
+            .recall(&c.id)
+            .map(|s| s.expose().to_owned())
+            .as_deref(),
+        Some("s4")
+    );
 }
 
 fn status_starts(app: &App, prefix: &str) -> bool {
@@ -2720,9 +2741,59 @@ fn missing_password_prompts_then_runs() {
         .entries
         .iter()
         .all(|e| e.status == RunStatus::Ok));
-    // A password typed after "password required" stays in memory only.
+    // It worked: now it is saved in the keyring too.
+    wait_until("keyring write", || {
+        keyring_password(&t.keyring, "f1").as_deref() == Some("ok")
+    });
+}
+
+#[test]
+fn prompted_password_waits_for_a_working_connection() {
+    let host = "fake://prompted_password_waits_for_a_working_connection";
+    let server = register_fake(
+        DriverKind::Postgres,
+        FakeBehaviour::new(host)
+            .password("ok")
+            .connect(databasetui::db::testing::FakeConnect::Hang),
+    );
+    let mut t = TestApp::with_connections_toml(&fake_toml(host, "keyring"));
+    run_until_prompt(&mut t, "select 6");
+    t.type_str("ok");
+    t.plain(KeyCode::Enter);
+    t.pump_until("the attempt", TIMEOUT, |_| server.attempts() == 1);
+    t.pump_for(Duration::from_millis(200));
+    // Not connected yet: in memory only.
     assert_eq!(keyring_password(&t.keyring, "f1"), None);
-    assert!(t.secrets.recall("f1").is_some());
+    assert_eq!(
+        t.secrets
+            .recall("f1")
+            .map(|s| s.expose().to_owned())
+            .as_deref(),
+        Some("ok")
+    );
+}
+
+#[test]
+fn replaced_run_says_it_was_dropped() {
+    let (mut t, _server) = fake_app("replaced_run_says_it_was_dropped", "ask");
+    // Two tabs on the same connection run before either prompt shows.
+    t.plain(KeyCode::F(6));
+    t.plain(KeyCode::Enter);
+    t.type_str("select 7");
+    t.plain(KeyCode::F(5));
+    t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::F(6));
+    t.plain(KeyCode::Enter);
+    t.type_str("select 8");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the second failure replaces the first run", TIMEOUT, |a| {
+        status_is(a, tr(Msg::ConnectAborted))
+    });
+    assert!(password_modal(&t.app).is_some());
+    assert!(matches!(
+        t.app.pending_connect(),
+        Some(databasetui::app::PendingConnect::Execute { .. })
+    ));
 }
 
 #[test]
@@ -2738,12 +2809,14 @@ fn wrong_password_reprompts() {
     );
     let (_, error) = password_modal(&t.app).unwrap();
     assert!(error.unwrap().contains("password authentication failed"));
+    // The rejected password never reaches the keyring.
+    assert_eq!(keyring_password(&t.keyring, "f1"), None);
     assert!(t.screen().contains("password authentication failed"));
     assert_eq!(server.connections(), 0);
     t.type_str("ok");
     t.plain(KeyCode::Enter);
     t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 2") == 1);
-    // After a rejected password the new one replaces it in the keyring too.
+    // Only the password that worked is saved.
     wait_until("keyring write", || {
         keyring_password(&t.keyring, "f1").as_deref() == Some("ok")
     });
