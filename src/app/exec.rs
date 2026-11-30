@@ -290,7 +290,11 @@ impl App {
 
     /// Routes a worker event to the metadata worker or the tab that owns it.
     pub(super) fn on_session(&mut self, id: SessionId, ev: SessionEvent) {
+        let connected = matches!(ev, SessionEvent::Connected { .. });
         if let Some(conn) = self.meta_conn(id) {
+            if connected {
+                self.password_verified(&conn);
+            }
             self.on_meta_event(&conn, ev);
             return;
         }
@@ -298,6 +302,11 @@ impl App {
             return; // the tab was closed
         };
         let tab_id = tab.id;
+        if connected {
+            if let Some(conn) = tab.connection_id.clone() {
+                self.password_verified(&conn);
+            }
+        }
         let ev = match ev {
             SessionEvent::ConnectFailed(e) if super::connect::needs_password(&e) => {
                 if self.password_for_tab(tab_id, &e) {

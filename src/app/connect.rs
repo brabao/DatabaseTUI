@@ -170,7 +170,9 @@ impl App {
             None
         };
         match (mode, password) {
-            (Some(PasswordMode::Keyring), Some(p)) if persisted => {
+            (Some(PasswordMode::Keyring), Some(p))
+                if persisted && !self.secrets.keyring_unavailable() =>
+            {
                 let store = self.secrets.store(&c.id, p);
                 let events = self.events.clone();
                 // One task, so the old entry is deleted before the new
@@ -239,6 +241,8 @@ impl App {
             DbError::AuthFailed(_) => Some(e.localized()),
             _ => None,
         };
+        // The password waiting to be verified did not work.
+        self.verify_then_store.remove(conn_id);
         match &mut self.modal {
             None => {
                 self.modal = Some(Modal::Password {
@@ -263,16 +267,14 @@ impl App {
         true
     }
 
-    /// The password dialog's `Enter`: keeps the password (in memory; after
-    /// a rejected password in `keyring` mode, also in the keyring, in the
-    /// background) and does the waiting action again. A form's test gets
-    /// the password in the form's password field instead, and runs again.
+    /// The password dialog's `Enter`: keeps the password in memory and
+    /// does the waiting action again. In `keyring` mode the password goes
+    /// to the keyring only once a connection with it succeeds (see
+    /// [`App::password_verified`]). A form's test gets the password in the
+    /// form's password field instead, and runs again.
     pub(super) fn submit_password(&mut self) {
         let Some(Modal::Password {
-            conn_id,
-            error,
-            mut input,
-            ..
+            conn_id, mut input, ..
         }) = self.modal.take()
         else {
             return;
@@ -302,18 +304,16 @@ impl App {
             self.set_status(tr(Msg::UnknownConnection), MessageLevel::Error);
             return;
         };
-        if error.is_some() && password_mode(&cfg) == Some(PasswordMode::Keyring) {
-            // The saved password was rejected: the new one replaces it.
-            let store = self.secrets.store(&cfg.id, password);
-            let events = self.events.clone();
-            self.rt.spawn(async move {
-                if let Err(e) = store.await {
-                    let _ = events.send(AppEvent::KeyringStoreFailed(e));
-                }
-            });
-        } else {
-            self.secrets.remember(&cfg.id, password);
+        if password_mode(&cfg) == Some(PasswordMode::Keyring) && !self.secrets.keyring_unavailable()
+        {
+            // Saved in the keyring only once a connection with it works
+            // (see `password_verified`).
+            let copy = Secret::new(password.expose().to_owned());
+            let generation = self.secrets.generation(&cfg.id);
+            self.verify_then_store
+                .insert(cfg.id.clone(), (generation, copy));
         }
+        self.secrets.remember(&cfg.id, password);
         self.resume(pending);
     }
 
@@ -337,10 +337,37 @@ impl App {
                     self.modal = Some(Modal::ConnectionForm(form));
                 }
             }
-            PendingConnect::Execute { .. }
-            | PendingConnect::Export(_)
-            | PendingConnect::Databases { .. } => {}
+            // A run that was waiting is dropped: say so.
+            PendingConnect::Execute { .. } => {
+                self.set_status(tr(Msg::ConnectAborted), MessageLevel::Warning);
+            }
+            PendingConnect::Export(_) | PendingConnect::Databases { .. } => {}
         }
+    }
+
+    /// A session of connection `conn_id` connected: a password typed in the
+    /// password dialog (`keyring` mode) works, so it now goes to the
+    /// keyring, in the background. Nothing happens when the password was
+    /// forgotten or changed since it was typed, or the keyring is off.
+    pub(super) fn password_verified(&mut self, conn_id: &str) {
+        let Some((generation, typed)) = self.verify_then_store.remove(conn_id) else {
+            return;
+        };
+        let current = self.secrets.recall(conn_id);
+        let same = current.is_some_and(|c| c.expose() == typed.expose());
+        if !same
+            || self.secrets.generation(conn_id) != generation
+            || self.secrets.keyring_unavailable()
+        {
+            return;
+        }
+        let store = self.secrets.store(conn_id, typed);
+        let events = self.events.clone();
+        self.rt.spawn(async move {
+            if let Err(e) = store.await {
+                let _ = events.send(AppEvent::KeyringStoreFailed(e));
+            }
+        });
     }
 
     /// Does a waiting action again (the password is in memory now).

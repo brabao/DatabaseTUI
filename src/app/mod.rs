@@ -182,6 +182,10 @@ pub struct App {
     next_connect_test: u64,
     /// The action waiting for the password dialog (open while this is set).
     pending_connect: Option<PendingConnect>,
+    /// Passwords typed in the password dialog for `keyring` connections,
+    /// by connection id, with the `Secrets` generation then: written to
+    /// the keyring once a connection with them succeeds.
+    verify_then_store: HashMap<String, (u64, crate::secrets::Secret)>,
     /// Last known terminal area (for key handling that depends on sizes).
     area: Rect,
     /// The editor's key scheme (from `config.toml`, switched from the
@@ -321,6 +325,7 @@ impl App {
             connect_test: None,
             next_connect_test: 0,
             pending_connect: None,
+            verify_then_store: HashMap::new(),
             area: Rect::new(0, 0, layout::MIN_WIDTH, layout::MIN_HEIGHT),
             keymap: settings.keymap,
             vim: VimShared::default(),
@@ -356,10 +361,14 @@ impl App {
     }
 
     fn on_event(&mut self, ev: AppEvent) -> Control {
-        // Events of the tasks that may have asked the keyring.
+        // Events of the tasks that may have asked the keyring, and the
+        // tick (so the notice never waits for one of those).
         if matches!(
             ev,
-            AppEvent::Session(..) | AppEvent::ConnectTest { .. } | AppEvent::Export(_)
+            AppEvent::Session(..)
+                | AppEvent::ConnectTest { .. }
+                | AppEvent::Export(_)
+                | AppEvent::Tick
         ) {
             let control = self.on_event_inner(ev);
             self.keyring_notice();
