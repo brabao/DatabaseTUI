@@ -2274,3 +2274,19 @@ fn new_result_clears_grid_anchor() {
     assert_eq!(g.selection().rows, g.row..=g.row);
     assert_eq!(g.selection().cols, g.col..=g.col);
 }
+
+#[test]
+fn grid_search_pauses_then_ends_without_a_match() {
+    let mut t = TestApp::new();
+    run_and_focus_grid(&mut t, "select name from customers order by id;");
+    // 2 cells, one per press: the first press pauses, the second ends.
+    t.app.set_search_budget(1);
+    t.plain(KeyCode::Char('/'));
+    t.type_str("zzz");
+    t.plain(KeyCode::Enter);
+    let (msg, _) = t.app.status_message().unwrap();
+    assert_eq!(msg, tr(Msg::GridSearchContinues));
+    t.plain(KeyCode::Char('n'));
+    let (msg, _) = t.app.status_message().unwrap();
+    assert_eq!(msg, tr(Msg::GridNoMatch));
+}
