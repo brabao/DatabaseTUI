@@ -12,11 +12,34 @@
 //!
 //! One driver serves MySQL and MariaDB: the product comes from the
 //! server's version string (`SELECT VERSION()`), whatever the connection
-//! is marked as ([`ServerVersion::differs_from`] tells the app). The
-//! transaction state is followed by a [`Tracker`]; manual mode is the
-//! server's `autocommit = 0`, so the session never sends a `BEGIN` of its
-//! own. A statement is cancelled with `KILL QUERY` from a short side
-//! connection.
+//! is marked as ([`ServerVersion::differs_from`] tells the app). A
+//! statement is cancelled with `KILL QUERY` from a short side connection.
+//!
+//! # Transactions
+//!
+//! The transaction state is followed by a [`Tracker`]. Manual mode is the
+//! server's own `SET autocommit = 0`, so the session never sends a `BEGIN`
+//! of its own; switching back to autocommit (`SET autocommit = 1`) commits
+//! an open transaction, as the server does. After a statement whose effect
+//! the tracker cannot predict (`CALL`, a `SET` of `autocommit`, `USE`),
+//! [`Session::sync_after`] asks for [`Session::sync_state`], which reads
+//! `@@autocommit` and `DATABASE()` back, plus `@@in_transaction` on
+//! MariaDB. MySQL has no such variable: after a `CALL` its state stays
+//! [`TxState::Unknown`].
+//!
+//! # Metadata
+//!
+//! Metadata comes from `information_schema`, through prepared statements
+//! with bound parameters; the system schemas (`mysql`, `sys`,
+//! `performance_schema`, `information_schema`) are left out. There is no
+//! database level: [`Session::list_databases`] lists the schemas. Names
+//! are ordered by their bytes (as in Rust and PostgreSQL), whatever the
+//! collation of `information_schema`. A lookup never changes
+//! `@@autocommit`, the current database or the tracked state, and a MySQL
+//! error does not end a transaction. In manual mode with no transaction
+//! open, the lookup is followed by a `ROLLBACK`: on MySQL, reading
+//! `information_schema` with autocommit off starts a transaction with a
+//! snapshot the user's next statements would read from.
 //!
 //! A statement that returns several result sets (a `CALL`) shows the first
 //! one; the others are read, dropped and counted in
@@ -36,8 +59,9 @@ use sqlx::{SqlSafeStr as _, Statement as _, Type, TypeInfo, ValueRef};
 use super::net::{self, TextType};
 use super::tx::{Before, Tracker};
 use super::types::{
-    Column, DriverKind, ExecSummary, ForeignKey, Product, RowSink, SchemaInfo, ServerVersion,
-    SinkMsg, StatementKind, TableDetail, TableInfo, TxMode, TxState, Value,
+    Column, ColumnInfo, DriverKind, ExecSummary, ForeignKey, IndexInfo, Product, RowSink,
+    SchemaInfo, ServerVersion, SinkMsg, StatementKind, SyncedState, TableDetail, TableInfo,
+    TableType, TxMode, TxState, Value,
 };
 use super::{CancelHandle, ConnectTarget, DbError, Driver, Release, Session};
 use crate::config::connections::{ConnectionParams, TlsMode};
@@ -103,6 +127,10 @@ pub struct MySqlSession {
     /// The current database (schema), if any.
     database: Option<String>,
     tracker: Tracker,
+    /// Whether the last statement asked for [`Session::sync_state`].
+    sync_pending: bool,
+    /// Whether the last statement was a `CALL`.
+    last_call: bool,
     /// Where a cancel goes: the session's own target and connection id.
     side: Arc<Side>,
     /// Set when a cancel was requested during the current statement, so a
@@ -245,14 +273,20 @@ impl Driver for MySqlDriver {
         // (nothing is logged, and a lost connection fails the next query).
         let _ = sqlx::raw_sql(DROP_IGNORE_SPACE).execute(&mut conn).await;
         // The handshake's version is `5.5.5-10.x` on MariaDB: ask instead.
-        let row = sqlx::query("SELECT VERSION(), CAST(CONNECTION_ID() AS UNSIGNED), DATABASE()")
-            .fetch_one(&mut conn)
-            .await
-            .map_err(|e| connect_error(&e, secret))?;
+        let row = sqlx::query(
+            "SELECT VERSION(), CAST(CONNECTION_ID() AS UNSIGNED), DATABASE(), \
+             CAST(@@autocommit AS SIGNED)",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .map_err(|e| connect_error(&e, secret))?;
         let read = |e: sqlx::Error| connect_error(&e, secret);
         let version: String = row.try_get(0).map_err(read)?;
         let id: u64 = row.try_get(1).map_err(read)?;
         let database: Option<String> = row.try_get(2).map_err(read)?;
+        // A server whose default is autocommit off starts in manual mode
+        // (the worker then sets the tab's mode).
+        let autocommit: i64 = row.try_get(3).map_err(read)?;
         let (product, version) = product_of(&version);
         // `KILL QUERY` needs no database: the side connection opens none,
         // so one dropped since (the session's own, after a `USE`) cannot
@@ -274,7 +308,9 @@ impl Driver for MySqlDriver {
             conn,
             version: ServerVersion::new(product, version),
             database,
-            tracker: Tracker::new(product, TxMode::Auto),
+            tracker: Tracker::new(product, mode_of(autocommit)),
+            sync_pending: false,
+            last_call: false,
             side: Arc::new(side),
             cancel_requested: Arc::new(AtomicBool::new(false)),
         }))
@@ -572,6 +608,279 @@ fn error_line_to_byte(sql: &str, message: &str) -> Option<usize> {
     }
 }
 
+/// The transaction mode an `@@autocommit` value means.
+fn mode_of(autocommit: i64) -> TxMode {
+    if autocommit == 0 {
+        TxMode::Manual
+    } else {
+        TxMode::Auto
+    }
+}
+
+/// What a sync read back, against what the session knew: the mode
+/// (`autocommit`) and the database only when they changed, and the
+/// transaction state only when the server reports it (`in_transaction`,
+/// MariaDB).
+fn synced_state(
+    mode: TxMode,
+    current: Option<&str>,
+    autocommit: i64,
+    database: Option<String>,
+    in_transaction: Option<i64>,
+) -> SyncedState {
+    let server_mode = mode_of(autocommit);
+    SyncedState {
+        tx: in_transaction.map(|n| if n == 0 { TxState::Idle } else { TxState::Open }),
+        mode: (server_mode != mode).then_some(server_mode),
+        database: database.filter(|d| Some(d.as_str()) != current),
+    }
+}
+
+/// `USE` of database `db`, its name quoted (backticks doubled).
+fn use_sql(db: &str) -> String {
+    format!("USE `{}`", db.replace('`', "``"))
+}
+
+/// What a sync reads on MySQL.
+const SYNC_SQL: &str = "SELECT CAST(@@autocommit AS SIGNED), DATABASE()";
+/// What a sync reads on MariaDB, which also knows whether a transaction
+/// is open.
+const SYNC_SQL_MARIADB: &str =
+    "SELECT CAST(@@autocommit AS SIGNED), DATABASE(), CAST(@@in_transaction AS SIGNED)";
+
+/// User schemas: none of the system ones.
+const SCHEMAS_SQL: &str = "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA \
+     WHERE SCHEMA_NAME NOT IN ('mysql', 'sys', 'performance_schema', 'information_schema') \
+     ORDER BY CAST(SCHEMA_NAME AS BINARY)";
+
+/// Tables and views of schema `?`.
+const TABLES_SQL: &str = "SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES \
+     WHERE TABLE_SCHEMA = ? ORDER BY CAST(TABLE_NAME AS BINARY)";
+
+/// The type of table `?` (name) in schema `?` (bound schema first).
+const TABLE_SQL: &str = "SELECT TABLE_TYPE FROM information_schema.TABLES \
+     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?";
+
+/// Columns of table `?` in schema `?` (bound schema first), in order:
+/// full type, nullability and `EXTRA` (which says whether it is generated).
+const COLUMNS_SQL: &str = "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, EXTRA \
+     FROM information_schema.COLUMNS \
+     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION";
+
+/// Index key parts of table `?` in schema `?` (bound schema first), each
+/// index's parts in order. A functional key part (MySQL 8.0.13+) has no
+/// column: it shows as its expression.
+macro_rules! indexes_sql {
+    ($column:literal) => {
+        concat!(
+            "SELECT INDEX_NAME, CAST(NON_UNIQUE AS SIGNED), ",
+            $column,
+            " FROM information_schema.STATISTICS \
+             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
+             ORDER BY CAST(INDEX_NAME AS BINARY), SEQ_IN_INDEX"
+        )
+    };
+}
+
+/// [`indexes_sql`] for servers with `STATISTICS.EXPRESSION`.
+const INDEXES_SQL_EXPRESSION: &str = indexes_sql!("COALESCE(COLUMN_NAME, EXPRESSION)");
+/// [`indexes_sql`] for the others (MariaDB, MySQL before 8.0.13).
+const INDEXES_SQL: &str = indexes_sql!("COLUMN_NAME");
+
+/// Foreign key columns matching `$filter` (bound after the schema, which
+/// both tables are also filtered on so the server reads only that
+/// schema), each constraint's columns in order.
+macro_rules! fk_sql {
+    ($filter:literal) => {
+        concat!(
+            "SELECT k.CONSTRAINT_NAME, k.TABLE_NAME, k.COLUMN_NAME, \
+             k.REFERENCED_TABLE_SCHEMA, k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME \
+             FROM information_schema.KEY_COLUMN_USAGE k \
+             JOIN information_schema.REFERENTIAL_CONSTRAINTS r \
+               ON r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA \
+              AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME \
+              AND r.TABLE_NAME = k.TABLE_NAME \
+             WHERE k.TABLE_SCHEMA = ? AND r.CONSTRAINT_SCHEMA = ?",
+            $filter,
+            " ORDER BY CAST(k.TABLE_NAME AS BINARY), CAST(k.CONSTRAINT_NAME AS BINARY), \
+             k.ORDINAL_POSITION"
+        )
+    };
+}
+
+/// Foreign keys of the tables of schema `?` (bound twice).
+const SCHEMA_FKS_SQL: &str = fk_sql!("");
+/// Foreign keys of table `?` in schema `?` (schema twice, then the table
+/// twice).
+const TABLE_FKS_SQL: &str = fk_sql!(" AND k.TABLE_NAME = ? AND r.TABLE_NAME = ?");
+
+/// The kind of a `TABLE_TYPE`: views (`VIEW`, `SYSTEM VIEW`) are views,
+/// everything else (`BASE TABLE`, MariaDB's `SEQUENCE` ...) a table.
+fn table_type(t: &str) -> TableType {
+    match t {
+        "VIEW" | "SYSTEM VIEW" => TableType::View,
+        _ => TableType::Table,
+    }
+}
+
+/// Whether a column's `EXTRA` marks it generated (`VIRTUAL GENERATED`,
+/// `STORED GENERATED`); a default expression (MySQL's
+/// `DEFAULT_GENERATED`) does not.
+fn is_generated(extra: &str) -> bool {
+    extra
+        .split_whitespace()
+        .any(|w| w.eq_ignore_ascii_case("GENERATED"))
+}
+
+/// A row of [`fk_sql`]: constraint, table, column, referenced schema,
+/// table and column.
+type FkRow = (String, String, String, String, String, String);
+
+/// Groups the rows of [`fk_sql`] of schema `schema` into foreign keys.
+fn foreign_keys_of(schema: &str, rows: Vec<FkRow>) -> Vec<ForeignKey> {
+    let mut out: Vec<ForeignKey> = Vec::new();
+    for (name, table, column, to_schema, to_table, to_column) in rows {
+        match out.last_mut() {
+            Some(fk) if fk.name.as_deref() == Some(name.as_str()) && fk.from_table == table => {
+                fk.from_columns.push(column);
+                fk.to_columns.push(to_column);
+            }
+            _ => out.push(ForeignKey {
+                name: Some(name),
+                from_schema: schema.to_string(),
+                from_table: table,
+                from_columns: vec![column],
+                to_schema,
+                to_table,
+                to_columns: vec![to_column],
+            }),
+        }
+    }
+    out
+}
+
+/// Groups the rows of [`indexes_sql`] (name, non-unique, column) into
+/// indexes.
+fn indexes_of(rows: Vec<(String, i64, Option<String>)>) -> Vec<IndexInfo> {
+    let mut out: Vec<IndexInfo> = Vec::new();
+    for (name, non_unique, column) in rows {
+        let column = column.unwrap_or_default();
+        match out.last_mut() {
+            Some(ix) if ix.name == name => ix.columns.push(column),
+            _ => out.push(IndexInfo {
+                name,
+                columns: vec![column],
+                unique: non_unique == 0,
+            }),
+        }
+    }
+    out
+}
+
+/// The name of the primary key's index.
+const PRIMARY: &str = "PRIMARY";
+
+async fn query_schemas(conn: &mut MySqlConnection) -> Result<Vec<SchemaInfo>, sqlx::Error> {
+    let names: Vec<String> = sqlx::query_scalar(SCHEMAS_SQL).fetch_all(conn).await?;
+    Ok(names.into_iter().map(|name| SchemaInfo { name }).collect())
+}
+
+async fn query_tables(
+    conn: &mut MySqlConnection,
+    schema: &str,
+) -> Result<Vec<TableInfo>, sqlx::Error> {
+    let rows: Vec<(String, String)> = sqlx::query_as(TABLES_SQL)
+        .bind(schema)
+        .fetch_all(conn)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(name, kind)| TableInfo {
+            schema: schema.to_string(),
+            name,
+            kind: table_type(&kind),
+        })
+        .collect())
+}
+
+async fn query_schema_fks(
+    conn: &mut MySqlConnection,
+    schema: &str,
+) -> Result<Vec<ForeignKey>, sqlx::Error> {
+    let rows: Vec<FkRow> = sqlx::query_as(SCHEMA_FKS_SQL)
+        .bind(schema)
+        .bind(schema)
+        .fetch_all(conn)
+        .await?;
+    Ok(foreign_keys_of(schema, rows))
+}
+
+/// Describes `schema`.`table`; `Ok(None)` when there is no such table.
+/// `expression`: the server has `STATISTICS.EXPRESSION`.
+async fn query_table(
+    conn: &mut MySqlConnection,
+    schema: &str,
+    table: &str,
+    expression: bool,
+) -> Result<Option<TableDetail>, sqlx::Error> {
+    let kind: Option<String> = sqlx::query_scalar(TABLE_SQL)
+        .bind(schema)
+        .bind(table)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let Some(kind) = kind else {
+        return Ok(None);
+    };
+    let columns: Vec<(String, String, String, String)> = sqlx::query_as(COLUMNS_SQL)
+        .bind(schema)
+        .bind(table)
+        .fetch_all(&mut *conn)
+        .await?;
+    let indexes_sql = if expression {
+        INDEXES_SQL_EXPRESSION
+    } else {
+        INDEXES_SQL
+    };
+    let indexes = indexes_of(
+        sqlx::query_as(indexes_sql)
+            .bind(schema)
+            .bind(table)
+            .fetch_all(&mut *conn)
+            .await?,
+    );
+    let fks: Vec<FkRow> = sqlx::query_as(TABLE_FKS_SQL)
+        .bind(schema)
+        .bind(schema)
+        .bind(table)
+        .bind(table)
+        .fetch_all(&mut *conn)
+        .await?;
+    let primary: &[String] = indexes
+        .iter()
+        .find(|ix| ix.name == PRIMARY)
+        .map_or(&[], |ix| &ix.columns);
+    let columns = columns
+        .into_iter()
+        .map(|(name, type_name, nullable, extra)| ColumnInfo {
+            primary_key: primary.contains(&name),
+            name,
+            type_name,
+            nullable: nullable == "YES",
+            generated: is_generated(&extra),
+        })
+        .collect();
+    Ok(Some(TableDetail {
+        table: TableInfo {
+            schema: schema.to_string(),
+            name: table.to_string(),
+            kind: table_type(&kind),
+        },
+        columns,
+        indexes,
+        foreign_keys: foreign_keys_of(schema, fks),
+    }))
+}
+
 impl MySqlSession {
     /// The password filter for messages from this session.
     fn secret(&self) -> Option<&Secret> {
@@ -605,24 +914,65 @@ impl MySqlSession {
         }
     }
 
+    /// Maps an error of an internal query: no position, since it would
+    /// point into that query.
+    fn meta_err(&self, e: sqlx::Error) -> DbError {
+        match self.map_err(e, "") {
+            DbError::Query { message, .. } => DbError::Query {
+                message,
+                position: None,
+            },
+            other => other,
+        }
+    }
+
+    /// Runs session command `sql` (not a user statement) through the text
+    /// protocol. A lost connection is recorded (no transaction is left).
+    async fn command(&mut self, sql: &str) -> Result<(), DbError> {
+        self.cancel_requested.store(false, Ordering::SeqCst);
+        let res = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
+            .execute(&mut self.conn)
+            .await
+            .map(|_| ())
+            .map_err(|e| self.meta_err(e));
+        if matches!(res, Err(DbError::ConnectionLost(_))) {
+            self.tracker.after(sql, false, true);
+        }
+        res
+    }
+
     /// Commits or rolls back (`sql`) unless no transaction is open.
     async fn end_tx(&mut self, sql: &'static str) -> Result<(), DbError> {
         if self.tracker.state() == TxState::Idle {
             return Ok(());
         }
-        let res = sqlx::raw_sql(sql)
-            .execute(&mut self.conn)
-            .await
-            .map(|_| ())
-            .map_err(|e| self.map_err(e, sql));
+        let res = self.command(sql).await;
         let lost = matches!(res, Err(DbError::ConnectionLost(_)));
         self.tracker.after(sql, res.is_ok(), lost);
         res
     }
-}
 
-/// Metadata of MySQL and MariaDB is not read yet.
-const NO_METADATA: DbError = DbError::Unsupported("metadata of MySQL and MariaDB");
+    /// Prepares a metadata lookup.
+    fn meta_begin(&mut self) {
+        self.cancel_requested.store(false, Ordering::SeqCst);
+    }
+
+    /// Ends a metadata lookup that returned `res`. In manual mode with no
+    /// transaction open, the transaction the lookup may have started on
+    /// the server (with its snapshot, on MySQL) is rolled back.
+    async fn meta_end<T>(&mut self, res: Result<T, sqlx::Error>) -> Result<T, DbError> {
+        let res = res.map_err(|e| self.meta_err(e));
+        if matches!(res, Err(DbError::ConnectionLost(_))) {
+            return res;
+        }
+        if self.tracker.mode() == TxMode::Manual && self.tracker.state() == TxState::Idle {
+            if let Err(e) = self.command("ROLLBACK").await {
+                return res.and(Err(e));
+            }
+        }
+        res
+    }
+}
 
 #[async_trait]
 impl Session for MySqlSession {
@@ -630,9 +980,13 @@ impl Session for MySqlSession {
     /// asks for a `BEGIN` here (and the session never sends one).
     async fn execute(&mut self, sql: &str, sink: RowSink) -> Result<ExecSummary, DbError> {
         self.cancel_requested.store(false, Ordering::SeqCst);
+        self.sync_pending = false;
+        self.last_call = false;
         if self.tracker.before(sql) == Before::Refuse {
             return Err(DbError::Refused(Msg::TxBlocksStatement));
         }
+        self.sync_pending = self.tracker.needs_sync(sql);
+        self.last_call = words(sql).first().is_some_and(|w| w == "CALL");
         let res = stream(&mut self.conn, sql, &sink)
             .await
             .map_err(|e| self.map_err(e, sql));
@@ -675,18 +1029,17 @@ impl Session for MySqlSession {
         self.tracker.state()
     }
 
-    /// Only autocommit for now: manual mode (`SET autocommit = 0`) is not
-    /// wired yet.
+    /// `SET autocommit = 0` (manual) or `= 1` (auto). Switching to auto
+    /// commits an open transaction (the server does): callers confirm
+    /// that with the user first.
     async fn set_tx_mode(&mut self, mode: TxMode) -> Result<(), DbError> {
-        match mode {
-            TxMode::Auto => {
-                self.tracker.set_mode(mode);
-                Ok(())
-            }
-            TxMode::Manual => Err(DbError::Unsupported(
-                "manual transactions on MySQL and MariaDB",
-            )),
-        }
+        let sql = match mode {
+            TxMode::Auto => "SET autocommit = 1",
+            TxMode::Manual => "SET autocommit = 0",
+        };
+        self.command(sql).await?;
+        self.tracker.set_mode(mode);
+        Ok(())
     }
 
     async fn commit(&mut self) -> Result<(), DbError> {
@@ -697,8 +1050,67 @@ impl Session for MySqlSession {
         self.end_tx("ROLLBACK").await
     }
 
+    /// `USE`, with the name quoted; the transaction stays as it was.
+    async fn use_database(&mut self, db: &str) -> Result<(), DbError> {
+        self.command(&use_sql(db)).await?;
+        self.database = Some(db.to_owned());
+        Ok(())
+    }
+
     fn current_database(&self) -> Option<&str> {
         self.database.as_deref()
+    }
+
+    /// After `CALL`, a `SET` of `autocommit` and `USE` (see
+    /// [`Tracker::needs_sync`]), whether or not it succeeded.
+    fn sync_after(&self) -> bool {
+        self.sync_pending
+    }
+
+    /// Reads `@@autocommit` and `DATABASE()` (and `@@in_transaction` on
+    /// MariaDB) and adopts them. On MySQL `tx` is always `None`, so the
+    /// [`TxState::Unknown`] a `CALL` leaves stays. When the read fails
+    /// (the connection still up), the tracked state stays, except that a
+    /// `CALL` on MariaDB, which the tracker leaves as it was until this
+    /// read, becomes [`TxState::Unknown`] rather than claim no transaction.
+    async fn sync_state(&mut self) -> Result<SyncedState, DbError> {
+        self.sync_pending = false;
+        self.cancel_requested.store(false, Ordering::SeqCst);
+        let mariadb = self.version.product == Product::Mariadb;
+        let sql = if mariadb { SYNC_SQL_MARIADB } else { SYNC_SQL };
+        let read = async {
+            let row = sqlx::query(sql).fetch_one(&mut self.conn).await?;
+            let autocommit: i64 = row.try_get(0)?;
+            let database: Option<String> = row.try_get(1)?;
+            let in_transaction: Option<i64> = if mariadb { Some(row.try_get(2)?) } else { None };
+            Ok::<_, sqlx::Error>((autocommit, database, in_transaction))
+        };
+        let (autocommit, database, in_transaction) = match read.await {
+            Ok(r) => r,
+            Err(e) => {
+                let e = self.meta_err(e);
+                // A lost connection leaves the state as it was, for the
+                // worker's `tx_lost`.
+                let lost = matches!(e, DbError::ConnectionLost(_));
+                if !lost && self.last_call && self.tracker.state() == TxState::Idle {
+                    self.tracker.apply_sync(&SyncedState {
+                        tx: Some(TxState::Unknown),
+                        ..SyncedState::default()
+                    });
+                }
+                return Err(e);
+            }
+        };
+        let synced = synced_state(
+            self.tracker.mode(),
+            self.database.as_deref(),
+            autocommit,
+            database.clone(),
+            in_transaction,
+        );
+        self.tracker.apply_sync(&synced);
+        self.database = database;
+        Ok(synced)
     }
 
     /// `KILL QUERY` stops the statement, never the transaction, so a
@@ -708,27 +1120,43 @@ impl Session for MySqlSession {
         Release::CancelThenDrain
     }
 
+    /// The schemas: there is no database level.
     async fn list_databases(&mut self) -> Result<Vec<String>, DbError> {
-        Err(NO_METADATA)
+        let schemas = self.list_schemas().await?;
+        Ok(schemas.into_iter().map(|s| s.name).collect())
     }
 
     async fn list_schemas(&mut self) -> Result<Vec<SchemaInfo>, DbError> {
-        Err(NO_METADATA)
+        self.meta_begin();
+        let res = query_schemas(&mut self.conn).await;
+        self.meta_end(res).await
     }
 
     async fn list_tables(&mut self, schema: &str) -> Result<Vec<TableInfo>, DbError> {
-        let _ = schema;
-        Err(NO_METADATA)
+        self.meta_begin();
+        let res = query_tables(&mut self.conn, schema).await;
+        self.meta_end(res).await
     }
 
     async fn describe_table(&mut self, schema: &str, table: &str) -> Result<TableDetail, DbError> {
-        let _ = (schema, table);
-        Err(NO_METADATA)
+        self.meta_begin();
+        let expression = self.version.product == Product::Mysql
+            && self.version.numeric.is_some_and(|v| v >= (8, 0, 13));
+        let res = query_table(&mut self.conn, schema, table, expression).await;
+        match self.meta_end(res).await? {
+            Some(detail) => Ok(detail),
+            // The server's own words (`ER_NO_SUCH_TABLE`).
+            None => Err(DbError::Query {
+                message: format!("Table '{schema}.{table}' doesn't exist"),
+                position: None,
+            }),
+        }
     }
 
     async fn foreign_keys(&mut self, schema: &str) -> Result<Vec<ForeignKey>, DbError> {
-        let _ = schema;
-        Err(NO_METADATA)
+        self.meta_begin();
+        let res = query_schema_fks(&mut self.conn, schema).await;
+        self.meta_end(res).await
     }
 }
 
@@ -887,6 +1315,121 @@ mod tests {
         ] {
             assert!(!may(sql), "{sql}");
         }
+    }
+
+    #[test]
+    fn sync_reports_what_changed() {
+        // Same mode and database: nothing but MariaDB's transaction state.
+        assert_eq!(
+            synced_state(TxMode::Auto, Some("db"), 1, Some("db".into()), None),
+            SyncedState::default()
+        );
+        assert_eq!(
+            synced_state(TxMode::Auto, Some("db"), 1, Some("db".into()), Some(1)),
+            SyncedState {
+                tx: Some(TxState::Open),
+                ..SyncedState::default()
+            }
+        );
+        assert_eq!(
+            synced_state(TxMode::Manual, None, 0, None, Some(0)).tx,
+            Some(TxState::Idle)
+        );
+        // A changed autocommit flag is a new mode; a changed database is
+        // reported.
+        assert_eq!(
+            synced_state(TxMode::Auto, Some("db"), 0, Some("d2".into()), None),
+            SyncedState {
+                tx: None,
+                mode: Some(TxMode::Manual),
+                database: Some("d2".into()),
+            }
+        );
+        assert_eq!(
+            synced_state(TxMode::Manual, None, 1, None, None).mode,
+            Some(TxMode::Auto)
+        );
+        assert_eq!(mode_of(0), TxMode::Manual);
+        assert_eq!(mode_of(1), TxMode::Auto);
+    }
+
+    #[test]
+    fn use_quotes_the_name() {
+        assert_eq!(use_sql("dbtui"), "USE `dbtui`");
+        assert_eq!(use_sql("a`b"), "USE `a``b`");
+        assert_eq!(
+            use_sql("x`; drop database y; `"),
+            "USE `x``; drop database y; ```"
+        );
+    }
+
+    #[test]
+    fn metadata_rows_convert() {
+        assert_eq!(table_type("BASE TABLE"), TableType::Table);
+        assert_eq!(table_type("VIEW"), TableType::View);
+        assert_eq!(table_type("SYSTEM VIEW"), TableType::View);
+        assert_eq!(table_type("SEQUENCE"), TableType::Table);
+        for extra in ["VIRTUAL GENERATED", "STORED GENERATED", "stored generated"] {
+            assert!(is_generated(extra), "{extra}");
+        }
+        for extra in [
+            "",
+            "auto_increment",
+            "DEFAULT_GENERATED",
+            "on update CURRENT_TIMESTAMP",
+        ] {
+            assert!(!is_generated(extra), "{extra}");
+        }
+        let s = |x: &str| x.to_string();
+        let ix = indexes_of(vec![
+            (s("PRIMARY"), 0, Some(s("b"))),
+            (s("PRIMARY"), 0, Some(s("a"))),
+            (s("f"), 1, Some(s("(lower(x))"))),
+            (s("u"), 0, None),
+        ]);
+        assert_eq!(
+            ix,
+            [
+                IndexInfo {
+                    name: s("PRIMARY"),
+                    columns: vec![s("b"), s("a")],
+                    unique: true
+                },
+                IndexInfo {
+                    name: s("f"),
+                    columns: vec![s("(lower(x))")],
+                    unique: false
+                },
+                IndexInfo {
+                    name: s("u"),
+                    columns: vec![s("")],
+                    unique: true
+                },
+            ]
+        );
+        let row = |n: &str, t: &str, c: &str, rt: &str, rc: &str| {
+            (s(n), s(t), s(c), s("o"), s(rt), s(rc))
+        };
+        let fks = foreign_keys_of(
+            "sc",
+            vec![
+                row("k", "a", "x", "p", "px"),
+                row("k", "a", "y", "p", "py"),
+                // The same name on another table is another key.
+                row("k", "b", "z", "p", "pz"),
+            ],
+        );
+        assert_eq!(fks.len(), 2);
+        assert_eq!(fks[0].from_columns, ["x", "y"]);
+        assert_eq!(fks[0].to_columns, ["px", "py"]);
+        assert_eq!(
+            (fks[0].from_schema.as_str(), fks[0].to_schema.as_str()),
+            ("sc", "o")
+        );
+        assert_eq!(
+            (fks[1].from_table.as_str(), fks[1].to_columns.len()),
+            ("b", 1)
+        );
     }
 
     #[test]

@@ -1,7 +1,10 @@
 //! MySQL and MariaDB driver against the servers of `compose.yaml` (MySQL
 //! 8.0 and 8.4, MariaDB 10.6 and 11.4): connecting, product detection,
 //! the server's own session defaults, TLS, authentication, types, several
-//! result sets, paging, cancelling, error positions and a lost connection.
+//! result sets, paging, cancelling, error positions, a lost connection,
+//! `information_schema` metadata, transactions (autocommit and manual,
+//! implicit commits, `CALL`) and the server sync after `SET autocommit`
+//! and `USE`.
 //! Skipped unless `DBTUI_IT=1` (run
 //! `scripts/it.sh mysql80 mysql84 mariadb106 mariadb114`).
 
@@ -10,14 +13,16 @@ mod common;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use databasetui::config::connections::{ConnectionConfig, TlsMode};
+use databasetui::config::connections::{ConnectionConfig, ConnectionParams, TlsMode};
 use databasetui::db::types::*;
 use databasetui::db::worker::*;
 use databasetui::db::{open_session, DbError, Session};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc as tmpsc;
 
-use common::net::{config, config_tls, enabled, running, secrets, secrets_with, Target, MY};
+use common::net::{
+    config, config_tls, enabled, running, secrets, secrets_with, Target, MY, PASSWORD,
+};
 
 const CONNECT: Duration = Duration::from_secs(10);
 const ID: SessionId = 1;
@@ -647,4 +652,582 @@ fn tls_require_connects() {
             }
         }
     });
+}
+
+/// A session on `t` as `root`, for what user `dbtui` may not do (create
+/// databases, grant).
+async fn admin(t: &Target) -> Box<dyn Session> {
+    let mut cfg = config(t);
+    if let ConnectionParams::Network { user, .. } = &mut cfg.params {
+        *user = "root".into();
+    }
+    // See `compose.yaml`.
+    let password = match product(t) {
+        Product::Mysql => "dbtui-root",
+        _ => PASSWORD,
+    };
+    open_session(&cfg, None, &secrets_with(password), CONNECT)
+        .await
+        .unwrap_or_else(|e| panic!("{}: {e}", t.name))
+}
+
+/// Runs `sql` on `s`, in order, panicking on error.
+async fn run_all(t: &Target, s: &mut Box<dyn Session>, sql: &[&str]) {
+    for stmt in sql {
+        query(s, stmt)
+            .await
+            .unwrap_or_else(|e| panic!("{}: {stmt}: {e}", t.name));
+    }
+}
+
+/// Runs `sql` (autocommit) as user `dbtui` on a new connection to `t`.
+async fn setup(t: &Target, sql: &[&str]) {
+    run_all(t, &mut open(t).await, sql).await;
+}
+
+/// Creates database `db` (dropping it first) as `root` and lets `dbtui`
+/// use it.
+async fn fresh_database(t: &Target, db: &str) {
+    let quoted = format!("`{}`", db.replace('`', "``"));
+    run_all(
+        t,
+        &mut admin(t).await,
+        &[
+            &format!("drop database if exists {quoted}"),
+            &format!("create database {quoted}"),
+            &format!("grant all on {quoted}.* to 'dbtui'@'%'"),
+        ],
+    )
+    .await;
+}
+
+/// The number of rows of `table`, counted on a new connection.
+async fn count(t: &Target, table: &str) -> i64 {
+    let mut s = open(t).await;
+    match one_row(&mut s, &format!("select count(*) from {table}")).await[..] {
+        [Value::Int(n)] => n,
+        ref other => panic!("{other:?}"),
+    }
+}
+
+fn tx_state_is(e: &SessionEvent, want: TxState) -> bool {
+    matches!(e, SessionEvent::TxState { state, .. } if *state == want)
+}
+
+fn last_tx_state(evs: &[SessionEvent]) -> Option<(TxState, TxMode)> {
+    evs.iter().rev().find_map(|e| match e {
+        SessionEvent::TxState { state, mode } => Some((*state, *mode)),
+        _ => None,
+    })
+}
+
+/// Runs `statements` as one run and collects its events until the worker
+/// reported the state after its last statement. The marker is a metadata
+/// lookup sent right after, which waits for the run and changes nothing.
+fn exec_run(h: &SessionHandle, rx: &Events, run_id: u64, statements: &[&str]) -> Vec<SessionEvent> {
+    h.send(SessionCommand::Execute {
+        run_id,
+        statements: statements.iter().map(|s| s.to_string()).collect(),
+    });
+    h.send(SessionCommand::LoadMetadata(MetadataRequest::Schemas));
+    let evs = collect_until(rx, |e| matches!(e, SessionEvent::Metadata { .. }), CONNECT);
+    assert!(evs.iter().any(|e| is_end(e, run_id)), "{evs:?}");
+    evs
+}
+
+#[test]
+fn metadata_lists() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            fresh_database(&t, "it_meta").await;
+            setup(
+                &t,
+                &[
+                    "create table it_meta.p(id int primary key)",
+                    // The index makes the FK need no index of its own.
+                    "create table it_meta.c(id int, p_id int, \
+                     g int generated always as (id*2) stored, \
+                     d timestamp null default current_timestamp, \
+                     index ci (p_id), \
+                     constraint c_p_id_fkey foreign key (p_id) references it_meta.p(id))",
+                    "create view it_meta.v as select 1 as one",
+                ],
+            )
+            .await;
+            let mut s = open(&t).await;
+            let schemas: Vec<String> = s
+                .list_schemas()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|x| x.name)
+                .collect();
+            assert!(schemas.iter().any(|n| n == "dbtui"), "{schemas:?}");
+            assert!(schemas.iter().any(|n| n == "it_meta"), "{schemas:?}");
+            for system in ["mysql", "sys", "performance_schema", "information_schema"] {
+                assert!(!schemas.iter().any(|n| n == system), "{schemas:?}");
+            }
+            let mut sorted = schemas.clone();
+            sorted.sort();
+            assert_eq!(schemas, sorted);
+            // The "database" of MySQL is the schema.
+            assert_eq!(s.list_databases().await.unwrap(), schemas);
+
+            let tables = s.list_tables("it_meta").await.unwrap();
+            let table = |name: &str, kind| TableInfo {
+                schema: "it_meta".into(),
+                name: name.into(),
+                kind,
+            };
+            assert_eq!(
+                tables,
+                [
+                    table("c", TableType::Table),
+                    table("p", TableType::Table),
+                    table("v", TableType::View)
+                ]
+            );
+
+            let d = s.describe_table("it_meta", "c").await.unwrap();
+            assert_eq!(d.table, table("c", TableType::Table));
+            // MariaDB keeps the display width of integers; MySQL 8 dropped it.
+            let int = match product(&t) {
+                Product::Mysql => "int",
+                _ => "int(11)",
+            };
+            let cols: Vec<_> = d
+                .columns
+                .iter()
+                .map(|c| (c.name.as_str(), c.type_name.as_str(), c.generated))
+                .collect();
+            // `DEFAULT_GENERATED` (a default expression) is not generated.
+            assert_eq!(
+                cols,
+                [
+                    ("id", int, false),
+                    ("p_id", int, false),
+                    ("g", int, true),
+                    ("d", "timestamp", false)
+                ],
+                "{}",
+                t.name
+            );
+            assert!(d.columns.iter().all(|c| c.nullable && !c.primary_key));
+            assert_eq!(
+                d.indexes,
+                [IndexInfo {
+                    name: "ci".into(),
+                    columns: vec!["p_id".into()],
+                    unique: false
+                }]
+            );
+            let fk = ForeignKey {
+                name: Some("c_p_id_fkey".into()),
+                from_schema: "it_meta".into(),
+                from_table: "c".into(),
+                from_columns: vec!["p_id".into()],
+                to_schema: "it_meta".into(),
+                to_table: "p".into(),
+                to_columns: vec!["id".into()],
+            };
+            assert_eq!(d.foreign_keys, std::slice::from_ref(&fk));
+            assert_eq!(s.foreign_keys("it_meta").await.unwrap(), [fk]);
+
+            let p = s.describe_table("it_meta", "p").await.unwrap();
+            assert_eq!(p.columns.len(), 1);
+            assert!(p.columns[0].primary_key && !p.columns[0].nullable);
+            assert_eq!(p.indexes.len(), 1);
+            assert!(p.indexes[0].unique, "{:?}", p.indexes);
+            assert!(p.foreign_keys.is_empty());
+
+            let v = s.describe_table("it_meta", "v").await.unwrap();
+            assert_eq!(v.table.kind, TableType::View);
+            assert_eq!(v.columns.len(), 1);
+
+            match s.describe_table("it_meta", "nope").await {
+                Err(DbError::Query { message, .. }) => {
+                    assert!(message.contains("nope"), "{message}")
+                }
+                other => panic!("{}: {other:?}", t.name),
+            }
+            assert_eq!(s.tx_state(), TxState::Idle);
+            // Nothing of the session changed.
+            assert_eq!(s.current_database(), Some("dbtui"));
+            assert_eq!(
+                one_row(&mut s, "select @@autocommit, database()").await,
+                [Value::Int(1), Value::Text("dbtui".into())]
+            );
+        }
+    });
+}
+
+#[test]
+fn metadata_composite_keys_in_order() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            fresh_database(&t, "it_meta2").await;
+            setup(
+                &t,
+                &[
+                    "create table it_meta2.p(a int, b int, primary key (b, a))",
+                    "create table it_meta2.c(x int, y int, \
+                     unique index cu (y, x), \
+                     constraint c_fk foreign key (y, x) references it_meta2.p(b, a))",
+                ],
+            )
+            .await;
+            let mut s = open(&t).await;
+            let p = s.describe_table("it_meta2", "p").await.unwrap();
+            assert_eq!(
+                p.indexes,
+                [IndexInfo {
+                    name: "PRIMARY".into(),
+                    columns: vec!["b".into(), "a".into()],
+                    unique: true
+                }]
+            );
+            assert!(p.columns.iter().all(|c| c.primary_key));
+            let c = s.describe_table("it_meta2", "c").await.unwrap();
+            assert_eq!(c.foreign_keys.len(), 1, "{:?}", c.foreign_keys);
+            let fk = &c.foreign_keys[0];
+            assert_eq!(fk.from_columns, ["y", "x"]);
+            assert_eq!(fk.to_columns, ["b", "a"]);
+            assert_eq!(c.indexes[0].columns, ["y", "x"]);
+            // A functional key part (MySQL) shows as its expression.
+            if product(&t) == Product::Mysql {
+                setup(&t, &["create index fx on it_meta2.c((x + 1))"]).await;
+                let c = s.describe_table("it_meta2", "c").await.unwrap();
+                let fx = c.indexes.iter().find(|i| i.name == "fx").unwrap();
+                assert!(
+                    matches!(&fx.columns[..], [e] if e.contains('x') && e.contains('1')),
+                    "{fx:?}"
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn metadata_keeps_the_transaction() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            setup(
+                &t,
+                &[
+                    "drop table if exists it_meta_tx",
+                    "create table it_meta_tx(id int)",
+                ],
+            )
+            .await;
+            let mut s = open(&t).await;
+            query(&mut s, "start transaction").await.unwrap();
+            query(&mut s, "insert into it_meta_tx values (1)")
+                .await
+                .unwrap();
+            assert_eq!(s.tx_state(), TxState::Open);
+            // A failing lookup inside the transaction does not end it.
+            assert!(matches!(
+                s.describe_table("dbtui", "it_nope").await,
+                Err(DbError::Query { .. })
+            ));
+            assert!(!s.list_schemas().await.unwrap().is_empty());
+            assert_eq!(s.tx_state(), TxState::Open);
+            assert_eq!(count(&t, "it_meta_tx").await, 0);
+            s.commit().await.unwrap();
+            assert_eq!(s.tx_state(), TxState::Idle);
+            assert_eq!(count(&t, "it_meta_tx").await, 1);
+
+            // Manual mode with no transaction: a lookup leaves none behind
+            // (on MySQL, reading information_schema would take a snapshot
+            // the next statements would read from).
+            s.set_tx_mode(TxMode::Manual).await.unwrap();
+            s.list_tables("dbtui").await.unwrap();
+            s.describe_table("dbtui", "it_meta_tx").await.unwrap();
+            assert_eq!(s.tx_state(), TxState::Idle);
+            setup(&t, &["insert into it_meta_tx values (2)"]).await;
+            assert_eq!(
+                one_row(&mut s, "select count(*) from it_meta_tx").await,
+                [Value::Int(2)],
+                "{}",
+                t.name
+            );
+            assert_eq!(s.tx_state(), TxState::Open);
+            // A lookup inside that transaction keeps it.
+            s.list_tables("dbtui").await.unwrap();
+            assert_eq!(s.tx_state(), TxState::Open);
+            s.rollback().await.unwrap();
+            assert_eq!(
+                one_row(&mut s, "select @@autocommit").await,
+                [Value::Int(0)]
+            );
+        }
+    });
+}
+
+#[test]
+fn implicit_commit_ends_tx() {
+    let rt = Runtime::new().unwrap();
+    for t in targets() {
+        rt.block_on(setup(
+            &t,
+            &[
+                "drop table if exists it_implicit, it_implicit_z",
+                "create table it_implicit(id int)",
+            ],
+        ));
+        let (h, rx, _) = start(&rt, &t);
+        let evs = exec_run(
+            &h,
+            &rx,
+            1,
+            &[
+                "start transaction",
+                "insert into it_implicit values (1)",
+                "create table it_implicit_z(a int)",
+            ],
+        );
+        assert!(evs.iter().any(|e| tx_state_is(e, TxState::Open)), "{evs:?}");
+        assert_eq!(
+            last_tx_state(&evs),
+            Some((TxState::Idle, TxMode::Auto)),
+            "{}: {evs:?}",
+            t.name
+        );
+        assert_eq!(rt.block_on(count(&t, "it_implicit")), 1);
+    }
+}
+
+#[test]
+fn manual_mode_select_opens() {
+    let rt = Runtime::new().unwrap();
+    for t in targets() {
+        let (h, rx, _) = start(&rt, &t);
+        h.send(SessionCommand::SetTxMode(TxMode::Manual));
+        let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CONNECT);
+        assert!(
+            evs.contains(&SessionEvent::TxDone {
+                op: TxOp::SetMode,
+                result: Ok(())
+            }),
+            "{}: {evs:?}",
+            t.name
+        );
+        assert_eq!(last_tx_state(&evs), Some((TxState::Idle, TxMode::Manual)));
+
+        let evs = exec_run(&h, &rx, 1, &["select @@autocommit"]);
+        assert!(
+            evs.iter().any(|e| matches!(
+                e,
+                SessionEvent::Rows { rows, .. } if rows == &[vec![Value::Int(0)]]
+            )),
+            "{}: {evs:?}",
+            t.name
+        );
+        assert_eq!(last_tx_state(&evs), Some((TxState::Open, TxMode::Manual)));
+
+        h.send(SessionCommand::Rollback);
+        let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CONNECT);
+        assert!(evs.contains(&SessionEvent::TxDone {
+            op: TxOp::Rollback,
+            result: Ok(())
+        }));
+        assert_eq!(last_tx_state(&evs), Some((TxState::Idle, TxMode::Manual)));
+
+        // Back to autocommit.
+        h.send(SessionCommand::SetTxMode(TxMode::Auto));
+        let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CONNECT);
+        assert_eq!(last_tx_state(&evs), Some((TxState::Idle, TxMode::Auto)));
+        let evs = exec_run(&h, &rx, 2, &["select @@autocommit"]);
+        assert!(
+            evs.iter().any(|e| matches!(
+                e,
+                SessionEvent::Rows { rows, .. } if rows == &[vec![Value::Int(1)]]
+            )),
+            "{}: {evs:?}",
+            t.name
+        );
+        assert!(
+            !evs.iter()
+                .any(|e| matches!(e, SessionEvent::TxState { .. })),
+            "{evs:?}"
+        );
+    }
+}
+
+#[test]
+fn switching_to_auto_commits() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            setup(
+                &t,
+                &[
+                    "drop table if exists it_to_auto",
+                    "create table it_to_auto(id int)",
+                ],
+            )
+            .await;
+            let mut s = open(&t).await;
+            s.set_tx_mode(TxMode::Manual).await.unwrap();
+            query(&mut s, "insert into it_to_auto values (1)")
+                .await
+                .unwrap();
+            assert_eq!(s.tx_state(), TxState::Open);
+            assert_eq!(count(&t, "it_to_auto").await, 0);
+            // `SET autocommit = 1` commits the open transaction.
+            s.set_tx_mode(TxMode::Auto).await.unwrap();
+            assert_eq!(s.tx_state(), TxState::Idle);
+            assert_eq!(count(&t, "it_to_auto").await, 1);
+        }
+    });
+}
+
+#[test]
+fn user_set_autocommit_syncs_mode() {
+    let rt = Runtime::new().unwrap();
+    for t in targets() {
+        rt.block_on(setup(
+            &t,
+            &[
+                "drop table if exists it_user_ac",
+                "create table it_user_ac(id int)",
+            ],
+        ));
+        let (h, rx, _) = start(&rt, &t);
+        let evs = exec_run(&h, &rx, 1, &["set autocommit = 0"]);
+        assert_eq!(
+            last_tx_state(&evs),
+            Some((TxState::Idle, TxMode::Manual)),
+            "{}: {evs:?}",
+            t.name
+        );
+        let evs = exec_run(&h, &rx, 2, &["insert into it_user_ac values (1)"]);
+        assert_eq!(last_tx_state(&evs), Some((TxState::Open, TxMode::Manual)));
+        assert_eq!(rt.block_on(count(&t, "it_user_ac")), 0);
+        // `SET autocommit = 1` commits.
+        let evs = exec_run(&h, &rx, 3, &["SET @@session.autocommit = ON"]);
+        assert_eq!(
+            last_tx_state(&evs),
+            Some((TxState::Idle, TxMode::Auto)),
+            "{}: {evs:?}",
+            t.name
+        );
+        assert_eq!(rt.block_on(count(&t, "it_user_ac")), 1);
+    }
+}
+
+#[test]
+fn use_changes_database() {
+    let rt = Runtime::new().unwrap();
+    for t in targets() {
+        rt.block_on(fresh_database(&t, "it_d2"));
+        let (h, rx, _) = start(&rt, &t);
+        let evs = exec_run(&h, &rx, 1, &["use it_d2"]);
+        assert!(
+            evs.contains(&SessionEvent::DatabaseChanged {
+                database: Some("it_d2".into())
+            }),
+            "{}: {evs:?}",
+            t.name
+        );
+        // A `USE` that fails changes nothing.
+        let evs = exec_run(&h, &rx, 2, &["use it_no_such_db"]);
+        assert!(
+            !evs.iter()
+                .any(|e| matches!(e, SessionEvent::DatabaseChanged { .. })),
+            "{evs:?}"
+        );
+        h.send(SessionCommand::UseDatabase("dbtui".into()));
+        let evs = collect_until(
+            &rx,
+            |e| matches!(e, SessionEvent::DatabaseChanged { .. }),
+            CONNECT,
+        );
+        assert!(
+            evs.contains(&SessionEvent::TxDone {
+                op: TxOp::UseDatabase,
+                result: Ok(())
+            }),
+            "{evs:?}"
+        );
+        assert_eq!(
+            evs.last(),
+            Some(&SessionEvent::DatabaseChanged {
+                database: Some("dbtui".into())
+            })
+        );
+        let evs = exec_run(&h, &rx, 3, &["select database()"]);
+        assert!(
+            evs.iter().any(|e| matches!(
+                e,
+                SessionEvent::Rows { rows, .. } if rows == &[vec![Value::Text("dbtui".into())]]
+            )),
+            "{evs:?}"
+        );
+    }
+    // On the session: `current_database`, and a name with a backtick.
+    rt.block_on(async {
+        for t in targets() {
+            fresh_database(&t, "it_`q").await;
+            let mut s = open(&t).await;
+            assert_eq!(s.current_database(), Some("dbtui"));
+            s.use_database("it_`q").await.unwrap();
+            assert_eq!(s.current_database(), Some("it_`q"));
+            assert_eq!(
+                one_row(&mut s, "select database()").await,
+                [Value::Text("it_`q".into())]
+            );
+            assert!(matches!(
+                s.use_database("it_no_such_db").await,
+                Err(DbError::Query { .. })
+            ));
+            assert_eq!(s.current_database(), Some("it_`q"));
+            // A `USE` of the user's syncs.
+            query(&mut s, "use dbtui").await.unwrap();
+            assert!(s.sync_after());
+            let synced = s.sync_state().await.unwrap();
+            assert_eq!(synced.database.as_deref(), Some("dbtui"));
+            assert_eq!(synced.mode, None);
+            assert_eq!(s.current_database(), Some("dbtui"));
+            query(&mut s, "select 1").await.unwrap();
+            assert!(!s.sync_after());
+        }
+    });
+}
+
+#[test]
+fn call_leaving_tx_open() {
+    let rt = Runtime::new().unwrap();
+    for t in targets() {
+        rt.block_on(setup(
+            &t,
+            &[
+                "drop table if exists it_call_tx",
+                "create table it_call_tx(id int)",
+                "drop procedure if exists it_call_open",
+                "create procedure it_call_open() \
+                 begin start transaction; insert into it_call_tx values (1); end",
+            ],
+        ));
+        let (h, rx, _) = start(&rt, &t);
+        let evs = exec_run(&h, &rx, 1, &["call it_call_open()"]);
+        // MariaDB reports `@@in_transaction`; MySQL cannot tell.
+        let want = match product(&t) {
+            Product::Mariadb => TxState::Open,
+            _ => TxState::Unknown,
+        };
+        assert_eq!(
+            last_tx_state(&evs),
+            Some((want, TxMode::Auto)),
+            "{}: {evs:?}",
+            t.name
+        );
+        h.send(SessionCommand::Rollback);
+        let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CONNECT);
+        assert_eq!(last_tx_state(&evs), Some((TxState::Idle, TxMode::Auto)));
+        assert_eq!(rt.block_on(count(&t, "it_call_tx")), 0);
+    }
 }
