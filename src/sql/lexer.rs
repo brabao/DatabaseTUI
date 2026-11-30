@@ -240,6 +240,28 @@ fn dollar_tag_len(b: &[u8], start: usize) -> Option<usize> {
     (b.get(i) == Some(&b'$')).then_some(i + 1 - start)
 }
 
+/// Returns the end of a `/* ... */` comment starting at `start`, where
+/// comments nest (PostgreSQL). Unterminated comments end at the end of input.
+fn scan_nested_comment(b: &[u8], start: usize) -> usize {
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < b.len() {
+        if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+            depth += 1;
+            i += 2;
+        } else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+            depth -= 1;
+            i += 2;
+            if depth == 0 {
+                return i;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    b.len()
+}
+
 fn find_sub(hay: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
     hay.get(from..)?
         .windows(needle.len())
@@ -266,15 +288,28 @@ pub fn tokenize(src: &str, dialect: Dialect) -> Vec<Token> {
                 j += 1;
             }
             (TokenKind::Whitespace, j)
-        } else if c == b'-' && next == Some(b'-') || (mysql && c == b'#') {
+        } else if (c == b'-'
+            && next == Some(b'-')
+            && (!mysql
+                || b.get(i + 2)
+                    .is_none_or(|d| d.is_ascii_whitespace() || *d < 0x20)))
+            || (mysql && c == b'#')
+        {
             let end = b[i..]
                 .iter()
                 .position(|&x| x == b'\n')
                 .map_or(b.len(), |p| i + p);
             (TokenKind::Comment, end)
         } else if c == b'/' && next == Some(b'*') {
-            let end = find_sub(b, i + 2, b"*/").map_or(b.len(), |p| p + 2);
+            let end = if dialect == Dialect::Postgres {
+                scan_nested_comment(b, i)
+            } else {
+                find_sub(b, i + 2, b"*/").map_or(b.len(), |p| p + 2)
+            };
             (TokenKind::Comment, end)
+        } else if dialect == Dialect::Postgres && matches!(c, b'e' | b'E') && next == Some(b'\'') {
+            // Escape string `E'...'`: backslash escapes the next byte.
+            (TokenKind::String, scan_quoted(b, i + 1, true))
         } else if c == b'\'' {
             (TokenKind::String, scan_quoted(b, i, mysql))
         } else if c == b'"' || (c == b'`' && backtick) {
@@ -364,4 +399,61 @@ pub fn tokenize(src: &str, dialect: Dialect) -> Vec<Token> {
         i = end;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kinds(src: &str, d: Dialect) -> Vec<(TokenKind, &str)> {
+        tokenize(src, d)
+            .into_iter()
+            .filter(|t| t.kind != TokenKind::Whitespace)
+            .map(|t| (t.kind, &src[t.start..t.end]))
+            .collect()
+    }
+
+    #[test]
+    fn postgres_escape_string() {
+        let src = "select E'it\\'s' ; x";
+        let toks = kinds(src, Dialect::Postgres);
+        assert_eq!(toks[1], (TokenKind::String, "E'it\\'s'"));
+        assert_eq!(toks[2].0, TokenKind::Semicolon);
+        let lower = kinds("select e'a\\'b'", Dialect::Postgres);
+        assert_eq!(lower[1], (TokenKind::String, "e'a\\'b'"));
+        // Without the dialect, the backslash does not escape.
+        let generic = kinds(src, Dialect::Generic);
+        assert_ne!(generic[1], (TokenKind::String, "E'it\\'s'"));
+        assert_eq!(generic[2], (TokenKind::String, "'it\\'"));
+    }
+
+    #[test]
+    fn nested_comments_postgres() {
+        let src = "/* a /* b */ c */ select 1";
+        let pg = kinds(src, Dialect::Postgres);
+        assert_eq!(pg[0], (TokenKind::Comment, "/* a /* b */ c */"));
+        let my = kinds(src, Dialect::Mysql);
+        assert_eq!(my[0], (TokenKind::Comment, "/* a /* b */"));
+    }
+
+    #[test]
+    fn dollar_quote_is_linear() {
+        let src = "$a ".repeat(100_000);
+        let start = std::time::Instant::now();
+        let toks = tokenize(&src, Dialect::Postgres);
+        assert!(start.elapsed() < std::time::Duration::from_millis(50));
+        assert!(!toks.is_empty());
+    }
+
+    #[test]
+    fn mysql_double_dash_needs_space() {
+        let no = kinds("select 1--2", Dialect::Mysql);
+        assert!(no.iter().all(|(k, _)| *k != TokenKind::Comment));
+        let yes = kinds("select 1 -- x", Dialect::Mysql);
+        assert_eq!(yes.last(), Some(&(TokenKind::Comment, "-- x")));
+        let end = kinds("select 1 --", Dialect::Mysql);
+        assert_eq!(end.last(), Some(&(TokenKind::Comment, "--")));
+        let pg = kinds("select 1--2", Dialect::Postgres);
+        assert_eq!(pg.last(), Some(&(TokenKind::Comment, "--2")));
+    }
 }

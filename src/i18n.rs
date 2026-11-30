@@ -510,6 +510,14 @@ pub enum Msg {
     VimSubstituted,
     /// Error: `:e` names no existing file (`{path}`).
     VimNoSuchFile,
+    /// Production confirmation: a `DELETE` with no `WHERE`.
+    DestructiveDeleteNoWhere,
+    /// Production confirmation: an `UPDATE` with no `WHERE`.
+    DestructiveUpdateNoWhere,
+    /// Production confirmation: a `DROP` statement.
+    DestructiveDrop,
+    /// Production confirmation: a `TRUNCATE` statement.
+    DestructiveTruncate,
 }
 
 /// Returns the text for `msg` in the current locale.
@@ -1024,6 +1032,12 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::VimSubstituted) => "{n} substituições em {lines} linhas",
         (Locale::En, Msg::VimNoSuchFile) => "File not found: {path}",
         (Locale::PtBr, Msg::VimNoSuchFile) => "Arquivo não encontrado: {path}",
+        (Locale::En, Msg::DestructiveDeleteNoWhere) => "DELETE without WHERE",
+        (Locale::PtBr, Msg::DestructiveDeleteNoWhere) => "DELETE sem WHERE",
+        (Locale::En, Msg::DestructiveUpdateNoWhere) => "UPDATE without WHERE",
+        (Locale::PtBr, Msg::DestructiveUpdateNoWhere) => "UPDATE sem WHERE",
+        (Locale::En | Locale::PtBr, Msg::DestructiveDrop) => "DROP",
+        (Locale::En | Locale::PtBr, Msg::DestructiveTruncate) => "TRUNCATE",
     }
 }
 

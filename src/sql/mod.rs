@@ -2,6 +2,7 @@
 //! "run statement under cursor".
 
 mod lexer;
+pub mod safety;
 mod statement;
 
 pub(crate) use lexer::is_keyword;

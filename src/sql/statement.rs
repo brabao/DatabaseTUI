@@ -89,25 +89,57 @@ pub fn classify(sql: &str, dialect: Dialect) -> StatementKind {
         "BEGIN" | "START" | "COMMIT" | "END" | "ROLLBACK" | "SAVEPOINT" | "RELEASE" => {
             StatementKind::Transaction
         }
-        "WITH" => {
-            let mut depth = 0usize;
-            for t in sig {
-                let text = &sql[t.start..t.end];
-                match (t.kind, text) {
-                    (TokenKind::Punct, "(") => depth += 1,
-                    (TokenKind::Punct, ")") => depth = depth.saturating_sub(1),
-                    (TokenKind::Keyword, _) if depth == 0 => {
-                        if let Some(k) = main_kind(&text.to_ascii_uppercase()) {
-                            return k;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            StatementKind::Select
-        }
+        "WITH" => classify_with(sql, sig.collect()),
         _ => StatementKind::Other,
     }
+}
+
+/// Classifies a `WITH` query (`rest` holds the significant tokens after
+/// `WITH`): the strongest data-modifying statement (`Delete` > `Update` >
+/// `Insert`) at the start of any CTE body, at any nesting depth; without one,
+/// the main statement after the CTE list, or `Select` when it cannot be found.
+fn classify_with(sql: &str, rest: Vec<super::Token>) -> StatementKind {
+    let rank = |k: StatementKind| match k {
+        StatementKind::Delete => 3,
+        StatementKind::Update => 2,
+        _ => 1,
+    };
+    let mut depth = 0usize;
+    let mut prev_open = false;
+    let mut strongest: Option<StatementKind> = None;
+    let mut main = None;
+    for t in rest {
+        let text = &sql[t.start..t.end];
+        match (t.kind, text) {
+            (TokenKind::Punct, "(") => {
+                depth += 1;
+                prev_open = true;
+                continue;
+            }
+            (TokenKind::Punct, ")") => depth = depth.saturating_sub(1),
+            (TokenKind::Keyword, _) => {
+                let kind = main_kind(&text.to_ascii_uppercase());
+                if depth == 0 {
+                    if let Some(k) = kind {
+                        main = Some(k);
+                        break;
+                    }
+                } else if prev_open {
+                    if let Some(
+                        k @ (StatementKind::Delete | StatementKind::Update | StatementKind::Insert),
+                    ) = kind
+                    {
+                        if strongest.is_none_or(|s| rank(k) > rank(s)) {
+                            strongest = Some(k);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        prev_open = false;
+    }
+    strongest.or(main).unwrap_or(StatementKind::Select)
 }
 
 #[cfg(test)]
@@ -407,9 +439,8 @@ mod tests {
             ("with x as (select 'delete (') values (1)", StatementKind::Select),
             ("with x as (select 1", StatementKind::Select),
             ("with", StatementKind::Select),
-            // Known limitation: a data-modifying CTE under a SELECT is reported as
-            // Select, so Select is not proof that a statement is read-only.
-            ("with x as (delete from t returning *) select * from x", StatementKind::Select),
+            // A data-modifying CTE wins over the main statement.
+            ("with x as (delete from t returning *) select * from x", StatementKind::Delete),
         ] {
             assert_eq!(classify(s, Dialect::Generic), k, "{s}");
         }
@@ -435,5 +466,23 @@ mod tests {
             classify("# x\nselect 1", Dialect::Mysql),
             StatementKind::Select
         );
+    }
+
+    #[test]
+    fn classify_data_modifying_cte() {
+        use StatementKind::*;
+        for (sql, want) in [
+            ("WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d", Delete),
+            (
+                "WITH u AS (UPDATE t SET a=1 RETURNING *), i AS (INSERT INTO l SELECT * FROM u) SELECT 1",
+                Update,
+            ),
+            ("WITH x AS (SELECT 1) SELECT * FROM x", Select),
+            ("WITH x AS (SELECT 1) DELETE FROM t", Delete),
+            ("WITH a AS (WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d) SELECT 1", Delete),
+            ("WITH x AS (SELECT replace(a, 'b', 'c') FROM t) SELECT * FROM x", Select),
+        ] {
+            assert_eq!(classify(sql, Dialect::Postgres), want, "{sql}");
+        }
     }
 }
