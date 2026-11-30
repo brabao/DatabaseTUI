@@ -771,8 +771,15 @@ fn metadata_lists() {
             let mut sorted = schemas.clone();
             sorted.sort();
             assert_eq!(schemas, sorted);
-            // The "database" of MySQL is the schema.
-            assert_eq!(s.list_databases().await.unwrap(), schemas);
+            // The "database" of MySQL is the schema. (Other tests create
+            // databases meanwhile: only membership and order are checked.)
+            let dbs = s.list_databases().await.unwrap();
+            assert!(dbs.iter().any(|n| n == "dbtui"), "{dbs:?}");
+            assert!(dbs.iter().any(|n| n == "it_meta"), "{dbs:?}");
+            assert!(!dbs.iter().any(|n| n == "mysql"), "{dbs:?}");
+            let mut sorted = dbs.clone();
+            sorted.sort();
+            assert_eq!(dbs, sorted);
 
             let tables = s.list_tables("it_meta").await.unwrap();
             let table = |name: &str, kind| TableInfo {
@@ -895,6 +902,23 @@ fn metadata_composite_keys_in_order() {
             assert_eq!(fk.from_columns, ["y", "x"]);
             assert_eq!(fk.to_columns, ["b", "a"]);
             assert_eq!(c.indexes[0].columns, ["y", "x"]);
+            // A unique key named like the foreign key is not part of it.
+            setup(
+                &t,
+                &[
+                    "create table it_meta2.q(id int primary key)",
+                    "create table it_meta2.u(x int, unique key fk_x (x), \
+                     constraint fk_x foreign key (x) references it_meta2.q(id))",
+                ],
+            )
+            .await;
+            let u = s.describe_table("it_meta2", "u").await.unwrap();
+            assert_eq!(u.foreign_keys.len(), 1, "{:?}", u.foreign_keys);
+            assert_eq!(u.foreign_keys[0].from_columns, ["x"], "{}", t.name);
+            assert_eq!(u.foreign_keys[0].to_columns, ["id"], "{}", t.name);
+            let all = s.foreign_keys("it_meta2").await.unwrap();
+            let fx = all.iter().find(|k| k.from_table == "u").unwrap();
+            assert_eq!(fx.from_columns, ["x"], "{}", t.name);
             // A functional key part (MySQL) shows as its expression.
             if product(&t) == Product::Mysql {
                 setup(&t, &["create index fx on it_meta2.c((x + 1))"]).await;
@@ -1116,6 +1140,19 @@ fn user_set_autocommit_syncs_mode() {
             t.name
         );
         assert_eq!(rt.block_on(count(&t, "it_user_ac")), 1);
+        // A value the app cannot read: the sync tells, and switching to
+        // autocommit settles the transaction the server committed.
+        exec_run(&h, &rx, 4, &["set autocommit = 0"]);
+        let evs = exec_run(&h, &rx, 5, &["insert into it_user_ac values (2)"]);
+        assert_eq!(last_tx_state(&evs), Some((TxState::Open, TxMode::Manual)));
+        let evs = exec_run(&h, &rx, 6, &["set @it_one = 1", "set autocommit = @it_one"]);
+        assert_eq!(
+            last_tx_state(&evs),
+            Some((TxState::Idle, TxMode::Auto)),
+            "{}: {evs:?}",
+            t.name
+        );
+        assert_eq!(rt.block_on(count(&t, "it_user_ac")), 2);
     }
 }
 
@@ -1230,4 +1267,39 @@ fn call_leaving_tx_open() {
         assert_eq!(last_tx_state(&evs), Some((TxState::Idle, TxMode::Auto)));
         assert_eq!(rt.block_on(count(&t, "it_call_tx")), 0);
     }
+}
+
+#[test]
+fn failed_end_keeps_the_transaction() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            setup(
+                &t,
+                &[
+                    "drop table if exists it_end_tx",
+                    "create table it_end_tx(id int)",
+                ],
+            )
+            .await;
+            let mut s = open(&t).await;
+            s.set_tx_mode(TxMode::Manual).await.unwrap();
+            query(&mut s, "insert into it_end_tx values (1)")
+                .await
+                .unwrap();
+            assert_eq!(s.tx_state(), TxState::Open);
+            // `END` is a syntax error here: the transaction stays.
+            assert!(matches!(
+                query(&mut s, "end").await,
+                Err(DbError::Query { .. })
+            ));
+            assert_eq!(s.tx_state(), TxState::Open, "{}", t.name);
+            // So a lookup does not roll it back.
+            s.describe_table("dbtui", "it_end_tx").await.unwrap();
+            assert_eq!(s.tx_state(), TxState::Open);
+            s.commit().await.unwrap();
+            assert_eq!(s.tx_state(), TxState::Idle);
+            assert_eq!(count(&t, "it_end_tx").await, 1, "{}", t.name);
+        }
+    });
 }
