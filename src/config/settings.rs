@@ -1,9 +1,11 @@
 //! User settings from `<config_dir>/config.toml`: language, clipboard mode,
-//! keymap and editor defaults. The file is only ever read, never written.
+//! keymap, connect timeout and editor defaults. The file is only ever read,
+//! never written.
 
 use std::path::Path;
+use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 use crate::clipboard::ClipboardMode;
 use crate::i18n::{trf, Msg};
@@ -59,8 +61,14 @@ impl Default for EditorDefaults {
     }
 }
 
+/// Default of [`Settings::connect_timeout`].
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Accepted range of `connect_timeout_secs`, in seconds.
+const CONNECT_TIMEOUT_SECS: std::ops::RangeInclusive<u64> = 1..=120;
+
 /// Everything read from `config.toml`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// UI language (`pt-BR` or `en`); the environment decides when absent.
@@ -71,6 +79,37 @@ pub struct Settings {
     pub keymap: Keymap,
     /// Editor defaults.
     pub editor: EditorDefaults,
+    /// How long opening a network connection may take
+    /// (`connect_timeout_secs`, 1 to 120 seconds).
+    #[serde(rename = "connect_timeout_secs", deserialize_with = "connect_timeout")]
+    pub connect_timeout: Duration,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            language: None,
+            clipboard: ClipboardMode::default(),
+            keymap: Keymap::default(),
+            editor: EditorDefaults::default(),
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+        }
+    }
+}
+
+/// Reads `connect_timeout_secs`; a value out of range is an error, so the
+/// file falls back to the defaults with a warning like any other bad value.
+fn connect_timeout<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+    let secs = u64::deserialize(d)?;
+    if CONNECT_TIMEOUT_SECS.contains(&secs) {
+        Ok(Duration::from_secs(secs))
+    } else {
+        Err(serde::de::Error::custom(format!(
+            "connect_timeout_secs must be between {} and {}, got {secs}",
+            CONNECT_TIMEOUT_SECS.start(),
+            CONNECT_TIMEOUT_SECS.end()
+        )))
+    }
 }
 
 impl Settings {
@@ -156,6 +195,25 @@ mod tests {
         let (s, warn) = Settings::load(&path);
         assert_eq!(s, Settings::default());
         assert!(warn.is_some());
+    }
+
+    #[test]
+    fn connect_timeout_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert_eq!(Settings::default().connect_timeout, Duration::from_secs(10));
+        for bad in ["0", "999", "-1", "\"10\""] {
+            std::fs::write(&path, format!("connect_timeout_secs = {bad}\n")).unwrap();
+            let (s, warn) = Settings::load(&path);
+            assert_eq!(s, Settings::default(), "{bad}");
+            assert!(warn.is_some(), "{bad}");
+        }
+        for (secs, want) in [(30, 30), (1, 1), (120, 120)] {
+            std::fs::write(&path, format!("connect_timeout_secs = {secs}\n")).unwrap();
+            let (s, warn) = Settings::load(&path);
+            assert_eq!(warn, None);
+            assert_eq!(s.connect_timeout, Duration::from_secs(want));
+        }
     }
 
     #[test]

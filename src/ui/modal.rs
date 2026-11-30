@@ -15,7 +15,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wi
 
 use crate::app::keys::{keys_label, Action, Chord, Keymaps, PanelScope, Scope, BINDINGS, VIM_HELP};
 use crate::app::nav::NAV_HELP;
-use crate::config::connections::{ConnectionConfig, ConnectionParams};
+use crate::config::connections::{ConnectionConfig, ConnectionParams, TxDefault};
 use crate::db::types::DriverKind;
 use crate::export::job::{ExportRequest, ExportScope};
 use crate::export::{ExportOptions, Format};
@@ -157,6 +157,7 @@ impl ConnectionFormState {
             name: name.to_string(),
             kind: DriverKind::Sqlite,
             production: self.production,
+            transactions: TxDefault::Default,
             params: ConnectionParams::Sqlite {
                 path: crate::paths::resolve_user_path(path),
             },
@@ -1719,6 +1720,7 @@ mod tests {
             name: "n".into(),
             kind: DriverKind::Sqlite,
             production: false,
+            transactions: TxDefault::Default,
             params: ConnectionParams::Sqlite { path: "/p".into() },
         };
         let f = ConnectionFormState::edit(&c);
@@ -1733,6 +1735,7 @@ mod tests {
                 name: format!("conn-{i:02}"),
                 kind: DriverKind::Sqlite,
                 production: false,
+                transactions: TxDefault::Default,
                 params: ConnectionParams::Sqlite { path: "/p".into() },
             })
             .collect();

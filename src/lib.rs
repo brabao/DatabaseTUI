@@ -13,6 +13,7 @@ pub mod metadata;
 pub mod output;
 pub mod paths;
 pub mod result;
+pub mod secrets;
 pub mod session;
 pub mod sql;
 pub mod ui;

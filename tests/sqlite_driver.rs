@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use databasetui::config::connections::{ConnectionConfig, ConnectionParams};
+use databasetui::config::connections::{ConnectionConfig, ConnectionParams, TxDefault};
 use databasetui::db::types::*;
 use databasetui::db::{driver_for, CancelHandle, DbError, Session};
 use sqlx::sqlite::SqliteConnectOptions;
@@ -17,6 +17,7 @@ fn cfg(path: PathBuf) -> ConnectionConfig {
         name: "t".into(),
         kind: DriverKind::Sqlite,
         production: false,
+        transactions: TxDefault::Default,
         params: ConnectionParams::Sqlite { path },
     }
 }

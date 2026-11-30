@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
-use crate::db::types::DriverKind;
+use crate::db::types::{DriverKind, TxMode};
 
 /// One saved connection, as stored in a `[[connection]]` TOML table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,15 +21,79 @@ pub struct ConnectionConfig {
     /// Marks the connection as production (extra safeguards in the UI).
     #[serde(default)]
     pub production: bool,
+    /// Transaction mode new tabs start in (see
+    /// [`ConnectionConfig::initial_tx_mode`]).
+    #[serde(default)]
+    pub transactions: TxDefault,
     /// Engine-specific parameters, flattened into the same TOML table.
     #[serde(flatten)]
     pub params: ConnectionParams,
 }
 
+impl ConnectionConfig {
+    /// The transaction mode a new tab on this connection starts in: an
+    /// explicit `auto` or `manual` as is; `default` is manual on production
+    /// connections and autocommit elsewhere.
+    pub fn initial_tx_mode(&self) -> TxMode {
+        match self.transactions {
+            TxDefault::Auto => TxMode::Auto,
+            TxDefault::Manual => TxMode::Manual,
+            TxDefault::Default if self.production => TxMode::Manual,
+            TxDefault::Default => TxMode::Auto,
+        }
+    }
+}
+
+/// Where a network connection's password comes from. The password itself is
+/// never stored in `connections.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PasswordMode {
+    /// Kept in the OS keyring (and in memory once read).
+    #[default]
+    Keyring,
+    /// Asked once per process, kept in memory only.
+    Ask,
+    /// No password is sent (trust or peer authentication).
+    None,
+}
+
+/// TLS policy of a network connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TlsMode {
+    /// Plain connection only.
+    Disable,
+    /// TLS when the server offers it, plain otherwise.
+    #[default]
+    Prefer,
+    /// TLS required, certificate not verified.
+    Require,
+    /// TLS required, certificate chain verified.
+    VerifyCa,
+    /// TLS required, certificate chain and host name verified.
+    VerifyFull,
+}
+
+/// The `transactions` setting of a saved connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TxDefault {
+    /// Manual on production connections, autocommit elsewhere.
+    #[default]
+    Default,
+    /// Always start in autocommit.
+    Auto,
+    /// Always start in manual mode.
+    Manual,
+}
+
 /// Engine-specific connection parameters.
 ///
 /// Untagged so that the TOML table stays flat: the engine is selected by the
-/// sibling `kind` field of [`ConnectionConfig`].
+/// sibling `kind` field of [`ConnectionConfig`]. The variants are told apart
+/// by their required fields (`path` against `host`, `port` and `user`); the
+/// newer network fields are all defaulted so older files keep loading.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ConnectionParams {
@@ -48,6 +112,15 @@ pub enum ConnectionParams {
         user: String,
         /// Default database, if any.
         database: Option<String>,
+        /// Where the password comes from.
+        #[serde(default)]
+        password: PasswordMode,
+        /// TLS policy.
+        #[serde(default)]
+        tls: TlsMode,
+        /// Extra CA certificate (PEM) trusted by the `verify-*` modes.
+        #[serde(default)]
+        tls_ca: Option<PathBuf>,
     },
 }
 
@@ -172,6 +245,7 @@ pub fn new_connection_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::types::TxMode;
 
     #[derive(Serialize, Deserialize)]
     struct File {
@@ -212,12 +286,183 @@ user = "me"
         assert_eq!(again.connection, file.connection);
     }
 
+    const OLD_TOML: &str = r#"
+[[connection]]
+id = "a"
+name = "Local"
+kind = "sqlite"
+production = false
+path = "/tmp/x.db"
+
+[[connection]]
+id = "b"
+name = "Prod"
+kind = "postgres"
+production = true
+host = "db.example.com"
+port = 5432
+user = "me"
+"#;
+
+    #[test]
+    fn old_network_toml_reads_with_defaults() {
+        let file: File = toml::from_str(OLD_TOML).unwrap();
+        let net = &file.connection[1];
+        assert_eq!(net.transactions, TxDefault::Default);
+        match &net.params {
+            ConnectionParams::Network {
+                password,
+                tls,
+                tls_ca,
+                database,
+                ..
+            } => {
+                assert_eq!(*password, PasswordMode::Keyring);
+                assert_eq!(*tls, TlsMode::Prefer);
+                assert_eq!(*tls_ca, None);
+                assert_eq!(*database, None);
+            }
+            other => panic!("expected a network entry, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn untagged_params_pick_the_right_variant() {
+        // Old files: the new defaulted fields must not blur the variants.
+        let file: File = toml::from_str(OLD_TOML).unwrap();
+        assert!(matches!(
+            file.connection[0].params,
+            ConnectionParams::Sqlite { .. }
+        ));
+        assert_eq!(file.connection[0].transactions, TxDefault::Default);
+        assert!(matches!(
+            file.connection[1].params,
+            ConnectionParams::Network { .. }
+        ));
+        // A SQLite entry with the shared `transactions` key stays SQLite.
+        let text = "[[connection]]\nid = \"s\"\nname = \"S\"\nkind = \"sqlite\"\n\
+                    path = \"/tmp/s.db\"\ntransactions = \"manual\"\n";
+        let file: File = toml::from_str(text).unwrap();
+        assert_eq!(
+            file.connection[0].params,
+            ConnectionParams::Sqlite {
+                path: "/tmp/s.db".into()
+            }
+        );
+        assert_eq!(file.connection[0].transactions, TxDefault::Manual);
+        // A network entry with every new field is still a network entry.
+        let text = "[[connection]]\nid = \"n\"\nname = \"N\"\nkind = \"mysql\"\n\
+                    host = \"h\"\nport = 3306\nuser = \"u\"\npassword = \"none\"\n\
+                    tls = \"disable\"\n";
+        let file: File = toml::from_str(text).unwrap();
+        assert!(matches!(
+            file.connection[0].params,
+            ConnectionParams::Network {
+                password: PasswordMode::None,
+                tls: TlsMode::Disable,
+                ..
+            }
+        ));
+        // Written back, each variant reads as itself again.
+        let again: File = toml::from_str(&toml::to_string(&file).unwrap()).unwrap();
+        assert_eq!(again.connection, file.connection);
+        let sqlite = File {
+            connection: vec![sqlite_conn("x")],
+        };
+        let again: File = toml::from_str(&toml::to_string(&sqlite).unwrap()).unwrap();
+        assert_eq!(again.connection, sqlite.connection);
+    }
+
+    fn network_conn(production: bool, transactions: TxDefault) -> ConnectionConfig {
+        ConnectionConfig {
+            id: "n".into(),
+            name: "Net".into(),
+            kind: DriverKind::Postgres,
+            production,
+            transactions,
+            params: ConnectionParams::Network {
+                host: "db".into(),
+                port: 5432,
+                user: "app".into(),
+                database: Some("app".into()),
+                password: PasswordMode::Keyring,
+                tls: TlsMode::Prefer,
+                tls_ca: None,
+            },
+        }
+    }
+
+    #[test]
+    fn network_fields_round_trip() {
+        let mut c = network_conn(true, TxDefault::Manual);
+        c.params = ConnectionParams::Network {
+            host: "db".into(),
+            port: 5432,
+            user: "app".into(),
+            database: Some("app".into()),
+            password: PasswordMode::Ask,
+            tls: TlsMode::VerifyFull,
+            tls_ca: Some("/x/ca.pem".into()),
+        };
+        let file = File {
+            connection: vec![c.clone()],
+        };
+        let text = toml::to_string(&file).unwrap();
+        assert!(text.contains("tls = \"verify-full\""), "{text}");
+        assert!(text.contains("tls_ca = \"/x/ca.pem\""), "{text}");
+        assert!(text.contains("transactions = \"manual\""), "{text}");
+        assert!(!text.contains("secret"), "{text}");
+        let password_lines: Vec<&str> = text.lines().filter(|l| l.contains("password")).collect();
+        assert_eq!(password_lines, vec!["password = \"ask\""], "{text}");
+        let again: File = toml::from_str(&text).unwrap();
+        assert_eq!(again.connection, vec![c]);
+
+        let text = "[[connection]]\nid = \"n\"\nname = \"N\"\nkind = \"postgres\"\n\
+                    host = \"h\"\nport = 1\nuser = \"u\"\ntls = \"verify-ca\"\n\
+                    transactions = \"auto\"\n";
+        let file: File = toml::from_str(text).unwrap();
+        assert_eq!(file.connection[0].transactions, TxDefault::Auto);
+        assert!(matches!(
+            file.connection[0].params,
+            ConnectionParams::Network {
+                tls: TlsMode::VerifyCa,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn initial_tx_mode_rules() {
+        assert_eq!(
+            network_conn(true, TxDefault::Default).initial_tx_mode(),
+            TxMode::Manual
+        );
+        assert_eq!(
+            network_conn(false, TxDefault::Default).initial_tx_mode(),
+            TxMode::Auto
+        );
+        assert_eq!(
+            network_conn(true, TxDefault::Auto).initial_tx_mode(),
+            TxMode::Auto
+        );
+        assert_eq!(
+            network_conn(false, TxDefault::Manual).initial_tx_mode(),
+            TxMode::Manual
+        );
+        assert_eq!(
+            sqlite_conn("s").initial_tx_mode(),
+            TxMode::Manual,
+            "the SQLite helper is a production connection"
+        );
+    }
+
     fn sqlite_conn(id: &str) -> ConnectionConfig {
         ConnectionConfig {
             id: id.into(),
             name: "Local".into(),
             kind: DriverKind::Sqlite,
             production: true,
+            transactions: TxDefault::Default,
             params: ConnectionParams::Sqlite {
                 path: "/tmp/x.db".into(),
             },
