@@ -238,6 +238,10 @@ pub trait Session: Send {
         Release::CancelThenDrain
     }
     /// Lists databases.
+    ///
+    /// This and the other metadata lookups below leave the transaction
+    /// state as it was: inside an open transaction, a lookup that fails
+    /// must not abort it.
     async fn list_databases(&mut self) -> Result<Vec<String>, DbError>;
     /// Lists schemas.
     async fn list_schemas(&mut self) -> Result<Vec<SchemaInfo>, DbError>;

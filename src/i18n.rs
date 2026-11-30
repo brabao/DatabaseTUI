@@ -306,6 +306,8 @@ pub enum Msg {
     ConnectionLost,
     /// A statement that cannot run inside the open transaction was refused.
     TxBlocksStatement,
+    /// A `COMMIT` of a failed transaction rolled it back (PostgreSQL).
+    TxFailedRolledBack,
     /// A `COPY ... FROM STDIN` / `TO STDOUT` was refused: the client side of
     /// COPY is not supported.
     CopyClientUnsupported,
@@ -815,6 +817,10 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::TxBlocksStatement) => {
             "Este comando não roda dentro de uma transação: faça commit ou rollback antes"
         }
+        (Locale::En, Msg::TxFailedRolledBack) => {
+            "The transaction had failed: COMMIT rolled everything back"
+        }
+        (Locale::PtBr, Msg::TxFailedRolledBack) => "A transação tinha falhado: o COMMIT desfez tudo",
         (Locale::En, Msg::CopyClientUnsupported) => {
             "COPY to/from the client is not supported; use a file on the server or \\copy in psql"
         }

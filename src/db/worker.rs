@@ -122,7 +122,14 @@
 //! does not wait for `FetchMore`: queued behind a pending result, it releases
 //! the session at once. Each transaction command answers
 //! `TxDone { op, result }`, then `TxState` and `DatabaseChanged` as they
-//! changed.
+//! changed. A `Commit` of a failed transaction (PostgreSQL,
+//! [`TxState::Failed`]) succeeds, because the server rolls the transaction
+//! back instead; its `TxDone { result: Ok }` is followed by
+//! `TxNotice(Msg::TxFailedRolledBack)` before the `TxState` (`Idle`).
+//!
+//! `LoadMetadata` never changes the transaction state: sessions answer
+//! metadata lookups without disturbing an open transaction (a failing
+//! lookup does not abort it).
 //!
 //! # Losing the session
 //!
@@ -149,6 +156,7 @@ use super::types::{
 };
 use super::{open_session, CancelHandle, DbError, Release, Session};
 use crate::config::connections::ConnectionConfig;
+use crate::i18n::Msg;
 use crate::secrets::Secrets;
 use crate::sql::{classify, Dialect};
 
@@ -350,6 +358,10 @@ pub enum SessionEvent {
         /// Its outcome.
         result: Result<(), DbError>,
     },
+    /// A warning about the transaction command just answered by `TxDone`,
+    /// for the status bar: a `Commit` of a failed transaction rolled it back
+    /// ([`Msg::TxFailedRolledBack`]).
+    TxNotice(Msg),
     /// The pending result of `run_id` is being read to its end and dropped,
     /// without cancelling it (which would abort the open transaction). Sent
     /// again when a `Cancel` arrives meanwhile: the UI asks, and
@@ -695,6 +707,9 @@ impl<'a> Worker<'a> {
             }
             Queued::Tx(cmd) => cmd,
         };
+        // Only PostgreSQL reports `Failed`, and its `COMMIT` of a failed
+        // transaction succeeds as a rollback.
+        let commit_rolls_back = session.tx_state() == TxState::Failed;
         let (op, result) = match cmd {
             TxCommand::Commit => (TxOp::Commit, session.commit().await),
             TxCommand::Rollback => (TxOp::Rollback, session.rollback().await),
@@ -708,9 +723,14 @@ impl<'a> Worker<'a> {
             TxCommand::UseDatabase(db) => (TxOp::UseDatabase, session.use_database(&db).await),
         };
         let lost = lost(&result);
+        let notice = (op == TxOp::Commit && commit_rolls_back && result.is_ok())
+            .then_some(Msg::TxFailedRolledBack);
         self.out.emit(SessionEvent::TxDone { op, result });
         if let Some(e) = lost {
             return Err(e);
+        }
+        if let Some(msg) = notice {
+            self.out.emit(SessionEvent::TxNotice(msg));
         }
         self.report_state(session, None);
         Ok(())
