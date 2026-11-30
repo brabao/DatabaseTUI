@@ -58,7 +58,8 @@
 //!   but whose remaining rows are dropped.
 //!
 //! A write whose rows were still being delivered when the abort came (e.g.
-//! `INSERT ... RETURNING` on a pending page) has already made its changes, so
+//! `INSERT ... RETURNING` on a pending page) has already made its changes when
+//! the session says so ([`Session::writes_done_before_rows`], SQLite), so
 //! it is not interrupted: the receiver is dropped, the driver stops
 //! delivering and lets the write end, and the statement is reported as `Done`
 //! with the `rows_affected` the driver knows. A write interrupted before it
@@ -432,6 +433,7 @@ async fn run(
             retry: session.cancel_retry(),
             paging,
             kind: classify(&sql, dialect),
+            writes_done_before_rows: session.writes_done_before_rows(),
         };
         match stmt.run(session, &sql, cmds, queued_meta).await {
             StmtEnd::Next => {}
@@ -506,6 +508,8 @@ struct Statement<'a> {
     paging: Paging,
     /// Classification of the statement.
     kind: StatementKind,
+    /// [`Session::writes_done_before_rows`] of the session.
+    writes_done_before_rows: bool,
 }
 
 /// Receives from the sink, or never resolves once it is gone.
@@ -677,6 +681,7 @@ impl Statement<'_> {
             // the output is left): dropping the receiver ends it without
             // undoing them, so it is not interrupted.
             let write_applied = columns_sent
+                && self.writes_done_before_rows
                 && matches!(
                     self.kind,
                     StatementKind::Insert | StatementKind::Update | StatementKind::Delete
@@ -703,7 +708,9 @@ impl Statement<'_> {
                             // is waiting for FetchMore.
                             let pending_page =
                                 columns_sent && budget == 0 && self.paging == Paging::OnDemand;
-                            quiet = pending_page && matches!(next, Abort::Supersede { .. });
+                            quiet = pending_page
+                                && self.kind == StatementKind::Select
+                                && matches!(next, Abort::Supersede { .. });
                         }
                         abort = Some(merge_abort(abort.take(), next));
                         if result.is_none() && !write_applied {
@@ -850,6 +857,8 @@ mod tests {
         entered: mpsc::Sender<()>,
         /// Lets `"select page"` deliver the row beyond its first page.
         proceed: Arc<Notify>,
+        /// What [`Session::writes_done_before_rows`] answers.
+        writes_done: bool,
     }
 
     #[async_trait]
@@ -872,6 +881,33 @@ mod tests {
                         kind: StatementKind::Select,
                         rows_affected: None,
                     });
+                }
+                // A write with one result row, then it waits to be
+                // interrupted (rolled back) or to see its sink closed.
+                "insert returning x" => {
+                    let col = Column {
+                        name: "x".into(),
+                        type_name: String::new(),
+                    };
+                    let _ = sink.send(SinkMsg::Columns(vec![col])).await;
+                    let _ = sink.send(SinkMsg::Rows(vec![vec![Value::Int(1)]])).await;
+                    self.running.store(true, Ordering::SeqCst);
+                    loop {
+                        tokio::select! {
+                            _ = self.cancel_called.notified() => {}
+                            _ = sink.closed() => {}
+                        }
+                        if self.interrupted.swap(false, Ordering::SeqCst) {
+                            self.running.store(false, Ordering::SeqCst);
+                            return Err(DbError::Cancelled);
+                        }
+                        if sink.is_closed() {
+                            return Ok(ExecSummary {
+                                kind: StatementKind::Insert,
+                                rows_affected: Some(1),
+                            });
+                        }
+                    }
                 }
                 "quick" => {
                     return Ok(ExecSummary {
@@ -917,6 +953,9 @@ mod tests {
         /// Like SQLite, an early interrupt is lost: it must be repeated.
         fn cancel_retry(&self) -> Option<Duration> {
             Some(Duration::from_millis(50))
+        }
+        fn writes_done_before_rows(&self) -> bool {
+            self.writes_done
         }
         fn tx_state(&self) -> TxState {
             TxState::Idle
@@ -967,8 +1006,16 @@ mod tests {
         spawn_fake_with(Vec::new())
     }
 
+    fn spawn_fake_writes_done(writes_done: bool) -> Harness {
+        spawn_fake_cfg(Vec::new(), writes_done)
+    }
+
     /// Spawns the worker with `queued` already in its command channel.
     fn spawn_fake_with(queued: Vec<SessionCommand>) -> Harness {
+        spawn_fake_cfg(queued, false)
+    }
+
+    fn spawn_fake_cfg(queued: Vec<SessionCommand>, writes_done: bool) -> Harness {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (etx, events) = mpsc::channel();
         let (ctx, crx) = tmpsc::unbounded_channel();
@@ -985,6 +1032,7 @@ mod tests {
                 cancel_called: Arc::default(),
                 entered: entered_tx,
                 proceed: fake_proceed,
+                writes_done,
             };
             serve(
                 &mut fake,
@@ -1076,6 +1124,38 @@ mod tests {
         }
         // The run still ends: the next statement never starts.
         h.assert_quiet();
+    }
+
+    /// Cancels `insert returning x` after its first row.
+    fn cancel_after_first_row(writes_done: bool) -> SessionEvent {
+        let h = spawn_fake_writes_done(writes_done);
+        h.execute_and_wait_entered("insert returning x");
+        loop {
+            if matches!(h.next(), SessionEvent::Rows { .. }) {
+                break;
+            }
+        }
+        h.handle.send(SessionCommand::Cancel);
+        h.next()
+    }
+
+    #[test]
+    fn cancel_of_applied_write_is_not_interrupted_when_the_session_says_so() {
+        assert!(matches!(
+            cancel_after_first_row(true),
+            SessionEvent::Done { .. }
+        ));
+    }
+
+    #[test]
+    fn cancel_after_first_row_of_a_write_interrupts_by_default() {
+        assert!(matches!(
+            cancel_after_first_row(false),
+            SessionEvent::Failed {
+                error: DbError::Cancelled,
+                ..
+            }
+        ));
     }
 
     #[test]

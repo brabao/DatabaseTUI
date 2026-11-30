@@ -609,3 +609,14 @@ async fn attached_schema_is_listed_and_used() {
         .iter()
         .all(|t| t.name != "t"));
 }
+
+#[tokio::test]
+async fn temp_schema_listed_only_when_it_has_objects() {
+    let (_d, mut s) = fixture().await;
+    let names = |v: Vec<SchemaInfo>| v.into_iter().map(|x| x.name).collect::<Vec<_>>();
+    assert_eq!(names(s.list_schemas().await.unwrap()), ["main"]);
+    run(&mut s, "create temp table tt(a int)").await.unwrap();
+    assert_eq!(names(s.list_schemas().await.unwrap()), ["main", "temp"]);
+    let tables = s.list_tables("temp").await.unwrap();
+    assert_eq!(tables.iter().map(|t| &*t.name).collect::<Vec<_>>(), ["tt"]);
+}
