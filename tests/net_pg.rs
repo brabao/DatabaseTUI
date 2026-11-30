@@ -12,6 +12,7 @@ use databasetui::config::connections::TlsMode;
 use databasetui::db::types::*;
 use databasetui::db::worker::*;
 use databasetui::db::{open_session, DbError, Session};
+use databasetui::i18n::Msg;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc as tmpsc;
 
@@ -149,6 +150,27 @@ fn collect_rows(rx: &Events, target: usize) -> Vec<SessionEvent> {
 
 fn is_end(e: &SessionEvent, run: u64) -> bool {
     matches!(e, SessionEvent::Done { run_id, .. } | SessionEvent::Failed { run_id, .. } if *run_id == run)
+}
+
+/// Waits until a statement containing `marker` is running on `t` (seen
+/// from another connection) and returns its backend pid.
+async fn wait_active(t: &Target, marker: &str) -> i64 {
+    let mut s = open(t).await;
+    // Split so this query never matches itself.
+    let (head, tail) = marker.split_at(1);
+    let sql = format!(
+        "select pid::int8 from pg_stat_activity where state = 'active' \
+         and query like '%{head}' || '{tail}%' and pid <> pg_backend_pid()"
+    );
+    let deadline = Instant::now() + CONNECT;
+    loop {
+        let (_, rows) = query(&mut s, &sql).await.unwrap();
+        if let Some(Value::Int(pid)) = rows.first().map(|r| r[0].clone()) {
+            return pid;
+        }
+        assert!(Instant::now() < deadline, "{marker} never showed up");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 #[test]
@@ -331,11 +353,11 @@ fn paging_and_cancel() {
             "{evs:?}"
         );
 
-        exec(&h, 2, "select pg_sleep(30)");
+        exec(&h, 2, "select pg_sleep(30), 'cancel-me'");
         collect_until(&rx, |e| matches!(e, SessionEvent::Started { .. }), CONNECT);
-        // Let the statement reach the server: a cancel that arrives first
-        // finds nothing to cancel.
-        std::thread::sleep(Duration::from_millis(500));
+        // A cancel that reaches the server before the statement finds
+        // nothing to cancel: wait until it runs.
+        rt.block_on(wait_active(&t, "cancel-me"));
         let at = Instant::now();
         h.send(SessionCommand::Cancel);
         let evs = collect_until(&rx, |e| is_end(e, 2), CONNECT);
@@ -379,6 +401,101 @@ fn discard_pending_page_is_fast() {
 }
 
 #[test]
+fn manual_mode_pending_query_is_cancelled_not_drained() {
+    let rt = Runtime::new().unwrap();
+    for t in targets() {
+        let (tx, rx) = mpsc::channel();
+        let spec = SessionSpec {
+            config: config(&t),
+            database: None,
+            secrets: secrets(),
+            timeout: CONNECT,
+            mode: TxMode::Manual,
+        };
+        let h = spawn_session(rt.handle(), ID, spec, tx);
+        let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CONNECT);
+        assert!(
+            matches!(
+                evs.last(),
+                Some(SessionEvent::TxState {
+                    state: TxState::Idle,
+                    mode: TxMode::Manual
+                })
+            ),
+            "{evs:?}"
+        );
+        exec(&h, 1, "select generate_series(1, 5000000)");
+        collect_rows(&rx, 500);
+        let at = Instant::now();
+        exec(&h, 2, "select 1");
+        let evs = collect_until(
+            &rx,
+            |e| matches!(e, SessionEvent::Started { run_id: 2, .. }),
+            CONNECT,
+        );
+        // Cancelled, not drained: the transaction held only the session's
+        // BEGIN, which was rolled back, so the state never left Idle.
+        assert!(
+            !evs.iter().any(|e| matches!(
+                e,
+                SessionEvent::Draining { .. } | SessionEvent::TxState { .. }
+            )),
+            "{evs:?}"
+        );
+        let evs = collect_until(&rx, |e| is_end(e, 2), CONNECT);
+        assert!(
+            matches!(evs.last(), Some(SessionEvent::Done { .. })),
+            "{evs:?}"
+        );
+        assert!(at.elapsed() < Duration::from_secs(3), "{:?}", at.elapsed());
+        // `select 1` runs in a new transaction of its own; rolling it back
+        // ends Idle.
+        let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CONNECT);
+        assert!(
+            matches!(
+                evs.last(),
+                Some(SessionEvent::TxState {
+                    state: TxState::Open,
+                    ..
+                })
+            ),
+            "{evs:?}"
+        );
+        h.send(SessionCommand::Rollback);
+        let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CONNECT);
+        assert!(
+            matches!(
+                evs.last(),
+                Some(SessionEvent::TxState {
+                    state: TxState::Idle,
+                    ..
+                })
+            ),
+            "{evs:?}"
+        );
+    }
+}
+
+#[test]
+fn client_copy_is_refused() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            let mut s = open(&t).await;
+            for sql in ["copy (select 1) to stdout", "COPY pg_class FROM STDIN"] {
+                match query(&mut s, sql).await {
+                    Err(DbError::Refused(Msg::CopyClientUnsupported)) => {}
+                    other => panic!("{}: {sql}: {other:?}", t.name),
+                }
+            }
+            // Nothing was sent: the session is fine.
+            assert_eq!(one_row(&mut s, "select 1").await, [Value::Int(1)]);
+            assert_eq!(s.tx_state(), TxState::Idle);
+        }
+    });
+}
+
+#[test]
 fn error_position_after_multibyte() {
     let rt = Runtime::new().unwrap();
     rt.block_on(async {
@@ -411,22 +528,11 @@ fn server_restart_reports_disconnected() {
         exec(&h, 1, "select pg_sleep(30), 'terminate-me'");
         collect_until(&rx, |e| matches!(e, SessionEvent::Started { .. }), CONNECT);
         let at = rt.block_on(async {
+            let pid = wait_active(&t, "terminate-me").await;
             let mut killer = open(&t).await;
-            let deadline = Instant::now() + CONNECT;
-            loop {
-                let (_, rows) = query(
-                    &mut killer,
-                    "select pg_terminate_backend(pid) from pg_stat_activity \
-                     where query like '%terminate' || '-me%' and pid <> pg_backend_pid()",
-                )
-                .await
-                .unwrap();
-                if rows.iter().any(|r| r[0] == Value::Bool(true)) {
-                    return Instant::now();
-                }
-                assert!(Instant::now() < deadline, "the statement never showed up");
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+            let sql = format!("select pg_terminate_backend({pid})");
+            assert_eq!(one_row(&mut killer, &sql).await, [Value::Bool(true)]);
+            Instant::now()
         });
         let evs = collect_until(
             &rx,

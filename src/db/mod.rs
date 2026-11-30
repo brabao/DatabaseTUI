@@ -229,11 +229,12 @@ pub trait Session: Send {
     async fn sync_state(&mut self) -> Result<SyncedState, DbError> {
         Ok(SyncedState::default())
     }
-    /// How to free this session while a result is pending. The worker reads
-    /// it before each statement starts, so it must describe the state the
-    /// statement runs in (including a transaction the session itself opens
-    /// for it in manual mode).
-    fn release_policy(&self) -> Release {
+    /// How to free this session while the result of `sql` is pending. The
+    /// worker asks right before it runs `sql`, so the answer must describe
+    /// the state `sql` will run in (including a transaction the session
+    /// itself opens for it in manual mode) and may depend on what `sql` is.
+    fn release_policy(&self, sql: &str) -> Release {
+        let _ = sql;
         Release::CancelThenDrain
     }
     /// Lists databases.

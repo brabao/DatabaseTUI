@@ -148,24 +148,36 @@ pub trait SideConnect: Sized + Send {
 /// Opens a new connection of type `C` to `target` (same host, user,
 /// password and TLS as the session) and runs `f` on it, which takes the
 /// connection and closes it. Connecting and running together are bounded
-/// by [`SIDE_TIMEOUT`] ([`DbError::Timeout`]); a failure of `f` comes back
-/// as [`DbError::Query`], with the password filtered out.
+/// by [`SIDE_TIMEOUT`] ([`DbError::Timeout`]); see [`on_side_connection`]
+/// for the errors.
 pub async fn with_side_connection<C, F, Fut>(target: &ConnectTarget, f: F) -> Result<(), DbError>
 where
     C: SideConnect,
     F: FnOnce(C) -> Fut,
     Fut: Future<Output = Result<(), sqlx::Error>>,
 {
-    let work = async {
-        let conn = C::open(target).await?;
-        f(conn).await.map_err(|e| DbError::Query {
-            message: redact(&e.to_string(), target.password.as_ref()),
-            position: None,
-        })
-    };
-    tokio::time::timeout(SIDE_TIMEOUT, work)
+    tokio::time::timeout(SIDE_TIMEOUT, on_side_connection(target, f))
         .await
         .unwrap_or(Err(DbError::Timeout))
+}
+
+/// [`with_side_connection`] without a time limit of its own, for callers
+/// that bound it themselves: a cancel request, which the worker waits for
+/// up to its `CANCEL_TIMEOUT` before closing the session, so a shorter
+/// limit here would only turn a slow cancel into a failed one. Connecting
+/// fails as `C` reports it; a failure of `f` comes back as
+/// [`DbError::Query`], with the password filtered out.
+pub async fn on_side_connection<C, F, Fut>(target: &ConnectTarget, f: F) -> Result<(), DbError>
+where
+    C: SideConnect,
+    F: FnOnce(C) -> Fut,
+    Fut: Future<Output = Result<(), sqlx::Error>>,
+{
+    let conn = C::open(target).await?;
+    f(conn).await.map_err(|e| DbError::Query {
+        message: redact(&e.to_string(), target.password.as_ref()),
+        position: None,
+    })
 }
 
 #[cfg(test)]

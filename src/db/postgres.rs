@@ -6,6 +6,12 @@
 //! parameters. The transaction state is followed by a [`Tracker`], which
 //! also decides the `BEGIN` of manual mode. A statement is cancelled from a
 //! short side connection running `pg_cancel_backend`.
+//!
+//! Known limitation: sqlx sends `TimeZone=UTC` (and `DateStyle=ISO, MDY`)
+//! in the startup packet, so `timestamptz` values show in UTC rather than
+//! in the server's configured zone as psql would show them; `RESET
+//! TimeZone` returns to that startup value, so there is no way back to the
+//! server default from here.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -22,13 +28,13 @@ use super::net::{self, TextType};
 use super::tx::{Before, Tracker};
 use super::types::{
     Column, DriverKind, ExecSummary, ForeignKey, Product, RowSink, SchemaInfo, ServerVersion,
-    SinkMsg, StatementKind, TableDetail, TableInfo, TxMode, TxState, Value,
+    SinkMsg, StatementKind, SyncedState, TableDetail, TableInfo, TxMode, TxState, Value,
 };
 use super::{CancelHandle, ConnectTarget, DbError, Driver, Release, Session};
 use crate::config::connections::{ConnectionParams, TlsMode};
 use crate::i18n::Msg;
 use crate::secrets::Secret;
-use crate::sql::{classify, Dialect};
+use crate::sql::{classify, tokenize, Dialect, TokenKind};
 
 /// Rows per [`SinkMsg::Rows`] batch.
 const BATCH_SIZE: usize = 100;
@@ -70,8 +76,8 @@ struct Side {
 /// `.pgpass`, and no `PG*` environment variable for anything that can be
 /// set here, the password included (design §6.3). sqlx offers no way to
 /// clear `PGHOSTADDR`, `PGSSLCERT`, `PGSSLKEY`, `PGOPTIONS`, nor
-/// `PGSSLROOTCERT` when the connection has no `tls_ca`, so those still
-/// apply when set.
+/// `PGSSLROOTCERT` when the connection has no `tls_ca`; the `dbtui` binary
+/// removes the libpq variables at startup for that reason.
 ///
 /// Never format the result with `Debug`: it holds the password.
 fn options(target: &ConnectTarget) -> Result<PgConnectOptions, DbError> {
@@ -317,7 +323,7 @@ async fn stream(
     if !closed {
         if !batch.is_empty() {
             send(sink, SinkMsg::Rows(batch)).await;
-        } else if !columns_sent && returns_rows(kind) {
+        } else if !columns_sent && may_return_rows(sql, kind) {
             // No rows: ask for the column list (a Parse and Describe of
             // the statement, which does not run it). Best effort.
             if let Ok(stmt) = (&mut *conn)
@@ -349,17 +355,35 @@ async fn stream(
     })
 }
 
-/// Whether a statement of `kind` may produce a result set (a query, or a
-/// write with `RETURNING`).
-fn returns_rows(kind: StatementKind) -> bool {
-    matches!(
-        kind,
-        StatementKind::Select
-            | StatementKind::Insert
-            | StatementKind::Update
-            | StatementKind::Delete
-            | StatementKind::Other
-    )
+/// The upper-cased keywords and identifiers of `sql`, in order (strings,
+/// quoted identifiers and comments left out).
+fn words(sql: &str) -> Vec<String> {
+    tokenize(sql, Dialect::Postgres)
+        .into_iter()
+        .filter(|t| matches!(t.kind, TokenKind::Keyword | TokenKind::Identifier))
+        .map(|t| sql[t.start..t.end].to_ascii_uppercase())
+        .collect()
+}
+
+/// Whether `sql`, of kind `kind`, may produce a result set that came back
+/// empty, so its column list is worth a Parse and Describe: a query, an
+/// unclassified statement (`SHOW`, `EXPLAIN`, `FETCH`, ...), or a write
+/// with `RETURNING`. Never plain DML, DDL or transaction control.
+fn may_return_rows(sql: &str, kind: StatementKind) -> bool {
+    match kind {
+        StatementKind::Select | StatementKind::Other => true,
+        StatementKind::Insert | StatementKind::Update | StatementKind::Delete => {
+            words(sql).iter().any(|w| w == "RETURNING")
+        }
+        StatementKind::Ddl | StatementKind::Transaction => false,
+    }
+}
+
+/// Whether `sql` is a `COPY` to or from the client (`FROM STDIN`, `TO
+/// STDOUT`), whose data the session cannot exchange.
+fn client_copy(sql: &str) -> bool {
+    let w = words(sql);
+    w.first().is_some_and(|f| f == "COPY") && w.iter().any(|x| x == "STDIN" || x == "STDOUT")
 }
 
 /// Converts PostgreSQL's error position (1-based, in characters of `sql`)
@@ -449,6 +473,9 @@ impl PgSession {
 #[async_trait]
 impl Session for PgSession {
     async fn execute(&mut self, sql: &str, sink: RowSink) -> Result<ExecSummary, DbError> {
+        if client_copy(sql) {
+            return Err(DbError::Refused(Msg::CopyClientUnsupported));
+        }
         self.cancel_requested.store(false, Ordering::SeqCst);
         let before = self.tracker.before(sql);
         match before {
@@ -469,7 +496,22 @@ impl Session for PgSession {
         if before == Before::BeginFirst && res.is_err() && !lost {
             // The statement failed in the transaction opened just for it:
             // undo that BEGIN. The user's error stands.
-            let _ = self.control("ROLLBACK").await;
+            match self.control("ROLLBACK").await {
+                Ok(()) => {}
+                Err(e @ DbError::ConnectionLost(_)) => {
+                    self.tracker.after(sql, false, true);
+                    return Err(e);
+                }
+                Err(_) => {
+                    // The failed transaction is still there.
+                    self.tracker.after(sql, false, false);
+                    self.tracker.apply_sync(&SyncedState {
+                        tx: Some(TxState::Failed),
+                        ..SyncedState::default()
+                    });
+                    return res;
+                }
+            }
         }
         self.tracker.after(sql, res.is_ok(), lost);
         res
@@ -483,7 +525,8 @@ impl Session for PgSession {
             let side = Arc::clone(&side);
             Box::pin(async move {
                 let pid = side.pid;
-                net::with_side_connection(&side.target, move |mut c: PgConnection| async move {
+                // No time limit here: the worker bounds the request.
+                net::on_side_connection(&side.target, move |mut c: PgConnection| async move {
                     sqlx::query("SELECT pg_cancel_backend($1)")
                         .bind(pid)
                         .execute(&mut c)
@@ -528,13 +571,20 @@ impl Session for PgSession {
     }
 
     /// Cancelling inside a transaction block aborts the whole transaction,
-    /// so a pending result is drained instead: with a transaction open, and
-    /// in manual mode, where the statement runs in the one the session
-    /// opens for it.
-    fn release_policy(&self) -> Release {
+    /// so a pending result is drained instead while one is open. In manual
+    /// mode with none open, `sql` runs in the transaction the session opens
+    /// for it: a write there is drained (cancelling would undo what the
+    /// user means to commit), while a query is cancelled, since that
+    /// transaction holds nothing else and the failed statement's `BEGIN`
+    /// is rolled back.
+    fn release_policy(&self, sql: &str) -> Release {
         match self.tracker.state() {
             TxState::Open | TxState::Failed => Release::DrainOnly,
-            _ if self.tracker.mode() == TxMode::Manual => Release::DrainOnly,
+            _ if self.tracker.before(sql) == Before::BeginFirst
+                && classify(sql, Dialect::Postgres) != StatementKind::Select =>
+            {
+                Release::DrainOnly
+            }
             _ => Release::CancelThenDrain,
         }
     }
@@ -618,6 +668,27 @@ mod tests {
         let o = options(&target(Some("other"), TlsMode::Disable)).unwrap();
         assert_eq!(o.get_database(), Some("other"));
         assert!(matches!(o.get_ssl_mode(), PgSslMode::Disable));
+    }
+
+    #[test]
+    fn client_copy_is_recognized() {
+        assert!(client_copy("COPY t FROM STDIN"));
+        assert!(client_copy("copy (select 1) to stdout with (format csv)"));
+        assert!(!client_copy("copy t from '/tmp/stdin'"));
+        assert!(!client_copy("select 'copy stdin'"));
+        assert!(!client_copy("COPY t TO '/tmp/x.csv'"));
+    }
+
+    #[test]
+    fn describe_only_what_may_return_rows() {
+        let may = |sql: &str| may_return_rows(sql, classify(sql, Dialect::Postgres));
+        assert!(may("select 1 where false"));
+        assert!(may("show work_mem"));
+        assert!(may("delete from t returning id"));
+        assert!(!may("delete from t"));
+        assert!(!may("insert into t values ('returning')"));
+        assert!(!may("create table t(id int)"));
+        assert!(!may("commit"));
     }
 
     #[test]
