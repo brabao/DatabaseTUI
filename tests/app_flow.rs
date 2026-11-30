@@ -29,6 +29,7 @@ use databasetui::secrets::{Secret, SecretError, SecretStore};
 use databasetui::ui::modal::{ConnectionFormState, FormField, Modal, TestState};
 
 use common::app::{keyring_password, test_secrets, wait_all, TestApp, CONN_NAME, TIMEOUT};
+use databasetui::db::testing::{register_fake, FakeBehaviour, FakeServer};
 
 /// Runs for minutes unless interrupted; bounded so a lost interrupt cannot
 /// hang the suite forever.
@@ -1804,6 +1805,7 @@ impl TestApp {
             _rt,
             tmp,
             keyring,
+            ..
         } = self;
         drop(app);
         drop(rx);
@@ -1814,13 +1816,15 @@ impl TestApp {
             ..Settings::default()
         };
         let (tx, new_rx) = mpsc::channel();
-        let app = App::new(paths, settings, test_secrets(), _rt.handle().clone(), tx).unwrap();
+        let secrets = test_secrets();
+        let app = App::new(paths, settings, secrets.clone(), _rt.handle().clone(), tx).unwrap();
         TestApp {
             app,
             rx: new_rx,
             _rt,
             tmp,
             keyring,
+            secrets,
         }
     }
 }
@@ -1967,13 +1971,14 @@ fn input_closed_keeps_drafts() {
         _rt,
         tmp,
         keyring,
+        secrets,
     } = t;
     wait_all(&_rt, app.shutdown());
     let t = TestApp {
         app: App::new(
             AppPaths::under(tmp.path()).unwrap(),
             Settings::default(),
-            test_secrets(),
+            secrets.clone(),
             _rt.handle().clone(),
             mpsc::channel().0,
         )
@@ -1982,6 +1987,7 @@ fn input_closed_keeps_drafts() {
         _rt,
         tmp,
         keyring,
+        secrets,
     };
     let tab = t.app.tabs().active();
     assert_eq!(tab.buffer.text(), text);
@@ -2457,10 +2463,27 @@ fn keyring_failure_warns_and_keeps_the_password_in_memory() {
     t.type_str("s3");
     t.plain(KeyCode::Enter);
     assert!(t.app.modal().is_none());
+    // The first failure says the keyring is off for the process; a
+    // later one, that this password stays in memory.
     t.pump_until("keyring warning", TIMEOUT, |a| {
-        status_is(a, tr(Msg::KeyringStoreFailed))
+        status_starts(a, tr(Msg::KeyringUnavailable))
+            || status_starts(a, tr(Msg::KeyringStoreFailed))
     });
-    assert!(saved_connections(&t).iter().any(|c| c.name == "pg"));
+    let saved = saved_connections(&t);
+    let c = saved.iter().find(|c| c.name == "pg").expect("saved");
+    assert_eq!(
+        t.secrets
+            .recall(&c.id)
+            .map(|s| s.expose().to_owned())
+            .as_deref(),
+        Some("s3"),
+        "the password stays in memory"
+    );
+}
+
+fn status_starts(app: &App, prefix: &str) -> bool {
+    app.status_message()
+        .is_some_and(|(m, _)| m.starts_with(prefix))
 }
 
 #[test]
@@ -2619,4 +2642,234 @@ fn editing_only_the_name_keeps_manual_transactions() {
             ..
         }
     ));
+}
+
+// --- Password prompt and retry of the action that needed the connection ---
+
+/// A saved Postgres connection `f1` named `fake` on the fake server `host`.
+fn fake_toml(host: &str, mode: &str) -> String {
+    format!(
+        "[[connection]]\nid = \"f1\"\nname = \"fake\"\nkind = \"postgres\"\nhost = \"{host}\"\n\
+         port = 5432\nuser = \"u\"\npassword = \"{mode}\"\n"
+    )
+}
+
+/// A fake Postgres server at `fake://{name}` that only accepts `ok`.
+fn fake_server(name: &str) -> (String, FakeServer) {
+    let host = format!("fake://{name}");
+    let server = register_fake(
+        DriverKind::Postgres,
+        FakeBehaviour::new(&host)
+            .password("ok")
+            .schemas(&["sales_schema"]),
+    );
+    (host, server)
+}
+
+/// An app whose only connection is `f1` on the fake server `name`.
+fn fake_app(name: &str, mode: &str) -> (TestApp, FakeServer) {
+    let (host, server) = fake_server(name);
+    (
+        TestApp::with_connections_toml(&fake_toml(&host, mode)),
+        server,
+    )
+}
+
+fn password_modal(app: &App) -> Option<(&str, Option<&str>)> {
+    match app.modal() {
+        Some(Modal::Password { conn_id, error, .. }) => Some((conn_id, error.as_deref())),
+        _ => None,
+    }
+}
+
+/// Picks `f1` for the active tab, types `sql` and runs it; waits for the
+/// password dialog.
+fn run_until_prompt(t: &mut TestApp, sql: &str) {
+    t.plain(KeyCode::F(6));
+    t.plain(KeyCode::Enter);
+    assert_eq!(t.app.tabs().active().connection_id.as_deref(), Some("f1"));
+    t.type_str(sql);
+    t.plain(KeyCode::F(5));
+    t.pump_until("password dialog", TIMEOUT, |a| password_modal(a).is_some());
+}
+
+fn ok_entries(app: &App, sql: &str) -> usize {
+    app.output()
+        .entries
+        .iter()
+        .filter(|e| e.sql == sql && e.status == RunStatus::Ok)
+        .count()
+}
+
+#[test]
+fn missing_password_prompts_then_runs() {
+    let (mut t, server) = fake_app("missing_password_prompts_then_runs", "keyring");
+    run_until_prompt(&mut t, "select 1");
+    assert_eq!(password_modal(&t.app), Some(("f1", None)));
+    assert_eq!(server.attempts(), 0, "no password: the server is not asked");
+    t.type_str("ok");
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none());
+    t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 1") == 1);
+    assert_eq!(server.connections(), 1);
+    assert_eq!(server.executed(), ["select 1"]);
+    // Asking for the password is not an error of the run.
+    assert!(t
+        .app
+        .output()
+        .entries
+        .iter()
+        .all(|e| e.status == RunStatus::Ok));
+    // A password typed after "password required" stays in memory only.
+    assert_eq!(keyring_password(&t.keyring, "f1"), None);
+    assert!(t.secrets.recall("f1").is_some());
+}
+
+#[test]
+fn wrong_password_reprompts() {
+    let (mut t, server) = fake_app("wrong_password_reprompts", "keyring");
+    run_until_prompt(&mut t, "select 2");
+    t.type_str("no");
+    t.plain(KeyCode::Enter);
+    t.pump_until(
+        "the dialog again, with the server's message",
+        TIMEOUT,
+        |a| password_modal(a).is_some_and(|(_, e)| e.is_some()),
+    );
+    let (_, error) = password_modal(&t.app).unwrap();
+    assert!(error.unwrap().contains("password authentication failed"));
+    assert!(t.screen().contains("password authentication failed"));
+    assert_eq!(server.connections(), 0);
+    t.type_str("ok");
+    t.plain(KeyCode::Enter);
+    t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 2") == 1);
+    // After a rejected password the new one replaces it in the keyring too.
+    wait_until("keyring write", || {
+        keyring_password(&t.keyring, "f1").as_deref() == Some("ok")
+    });
+}
+
+#[test]
+fn password_never_rendered() {
+    let (mut t, _server) = fake_app("password_never_rendered", "keyring");
+    run_until_prompt(&mut t, "select 3");
+    assert!(
+        !t.screen().contains("ok"),
+        "no `ok` on screen before typing"
+    );
+    t.type_str("ok");
+    let screen = t.screen();
+    assert!(screen.contains("••"), "{screen}");
+    assert!(!screen.contains("ok"), "{screen}");
+    assert!(screen.contains(&trf(Msg::PasswordTitle, &[("name", &"fake")])));
+    assert!(!format!("{:?}", t.app.modal()).contains("ok"));
+}
+
+#[test]
+fn escape_password_drops_action() {
+    let (mut t, server) = fake_app("escape_password_drops_action", "ask");
+    run_until_prompt(&mut t, "select 4");
+    t.plain(KeyCode::Esc);
+    assert!(t.app.modal().is_none());
+    assert!(status_is(&t.app, tr(Msg::ConnectAborted)));
+    t.pump_for(Duration::from_millis(200));
+    assert_eq!(server.attempts(), 0);
+    assert_eq!(ok_entries(&t.app, "select 4"), 0);
+    assert!(t.app.tabs().active().running.is_none());
+    assert!(t.app.pending_connect().is_none());
+}
+
+/// Feeds events until the screen shows `text`.
+fn screen_until(t: &mut TestApp, text: &str) {
+    let deadline = Instant::now() + TIMEOUT;
+    while !t.screen().contains(text) {
+        assert!(Instant::now() < deadline, "timed out waiting for {text:?}");
+        t.pump_for(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn tree_expand_prompts_password() {
+    let (mut t, server) = fake_app("tree_expand_prompts_password", "ask");
+    t.plain(KeyCode::F(2));
+    t.plain(KeyCode::Enter);
+    t.pump_until("password dialog", TIMEOUT, |a| password_modal(a).is_some());
+    assert!(!t.screen().contains("sales_schema"));
+    t.type_str("ok");
+    t.plain(KeyCode::Enter);
+    screen_until(&mut t, "sales_schema");
+    assert_eq!(server.connections(), 1);
+    // `ask` passwords never reach the keyring.
+    assert_eq!(keyring_password(&t.keyring, "f1"), None);
+}
+
+#[test]
+fn tree_password_escape_stops_loading() {
+    let (mut t, server) = fake_app("tree_password_escape_stops_loading", "ask");
+    t.plain(KeyCode::F(2));
+    t.plain(KeyCode::Enter);
+    t.pump_until("password dialog", TIMEOUT, |a| password_modal(a).is_some());
+    t.plain(KeyCode::Esc);
+    assert!(status_is(&t.app, tr(Msg::ConnectAborted)));
+    assert!(!t.screen().contains(tr(Msg::DbTreeLoading)));
+    // Expanding again asks again.
+    t.plain(KeyCode::Enter);
+    t.pump_until("password dialog", TIMEOUT, |a| password_modal(a).is_some());
+    t.type_str("ok");
+    t.plain(KeyCode::Enter);
+    screen_until(&mut t, "sales_schema");
+    assert_eq!(server.connections(), 1);
+}
+
+#[test]
+fn test_connection_prompts_for_password_and_retests() {
+    let (host, server) = fake_server("test_connection_prompts_for_password");
+    let mut t = TestApp::new();
+    fill_postgres(&mut t, "pgfake", &host, None);
+    t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    t.pump_until("password dialog", TIMEOUT, |a| password_modal(a).is_some());
+    assert!(t
+        .screen()
+        .contains(&trf(Msg::PasswordTitle, &[("name", &"pgfake")])));
+    // Esc goes back to the form, test dropped.
+    t.plain(KeyCode::Esc);
+    assert_eq!(conn_form(&t.app).test, TestState::Idle);
+    assert_eq!(conn_form(&t.app).name, "pgfake");
+    assert!(status_is(&t.app, tr(Msg::ConnectAborted)));
+    // Again, with the password: back to the form with the test running.
+    t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    t.pump_until("password dialog", TIMEOUT, |a| password_modal(a).is_some());
+    t.type_str("ok");
+    t.plain(KeyCode::Enter);
+    assert_eq!(conn_form(&t.app).test, TestState::Running);
+    t.pump_until("test result", TIMEOUT, |a| {
+        matches!(&conn_form(a).test, TestState::Ok(_))
+    });
+    assert_eq!(server.connections(), 1);
+    // The password went into the form (saved with it, if saved).
+    assert_eq!(
+        conn_form(&t.app)
+            .typed_password()
+            .map(|s| s.expose().to_owned())
+            .as_deref(),
+        Some("ok")
+    );
+    assert!(saved_connections(&t).iter().all(|c| c.name != "pgfake"));
+}
+
+#[test]
+fn keyring_unavailable_warns_once() {
+    let (host, _server) = fake_server("keyring_unavailable_warns_once");
+    let mut t = TestApp::with_keyring(&fake_toml(&host, "keyring"), Arc::new(DeadKeyring));
+    run_until_prompt(&mut t, "select 5");
+    assert!(
+        status_starts(&t.app, tr(Msg::KeyringUnavailable)),
+        "{:?}",
+        t.app.status_message()
+    );
+    t.plain(KeyCode::Esc);
+    t.plain(KeyCode::F(5));
+    t.pump_until("password dialog", TIMEOUT, |a| password_modal(a).is_some());
+    t.pump_for(Duration::from_millis(100));
+    assert!(!status_starts(&t.app, tr(Msg::KeyringUnavailable)));
 }

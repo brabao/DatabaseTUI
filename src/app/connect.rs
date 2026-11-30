@@ -1,7 +1,9 @@
-//! Connecting from the UI: the connection form's "Test connection" and the
-//! passwords saved with a connection. Every connection attempt and keyring
-//! call runs in a tokio task; the UI thread only touches the in-memory
-//! password layer.
+//! Connecting from the UI: the connection form's "Test connection", the
+//! passwords saved with a connection, and the password dialog that opens
+//! when a connection needs a password it does not have (then redoes the
+//! action that needed it). Every connection attempt and keyring call runs
+//! in a tokio task; the UI thread only touches the in-memory password
+//! layer.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,10 +12,48 @@ use super::event::AppEvent;
 use super::App;
 use crate::config::connections::{ConnectionConfig, ConnectionParams, PasswordMode};
 use crate::db::types::ServerVersion;
+use crate::db::worker::MetadataRequest;
 use crate::db::{open_session, DbError};
-use crate::i18n::{trf, Msg};
-use crate::secrets::{MemorySecretStore, Secret, Secrets};
-use crate::ui::modal::{Modal, TestState};
+use crate::export::job::ExportRequest;
+use crate::i18n::{tr, trf, Msg};
+use crate::secrets::{MemorySecretStore, Secret, SecretError, Secrets};
+use crate::ui::modal::{ConnectionFormState, Modal, PasswordInput, TestState};
+use crate::ui::statusbar::MessageLevel;
+
+/// An action that needed a connection and waits, while the password
+/// dialog is open, to be done again with the password typed there.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PendingConnect {
+    /// Run the statements of this editor tab again (`F5` on it).
+    Execute {
+        /// Id of the editor tab.
+        tab: u64,
+    },
+    /// Send this metadata request again (expanding the Databases tree).
+    Metadata {
+        /// Connection id.
+        conn: String,
+        /// The database the request is about (`None`: the default).
+        database: Option<String>,
+        /// The request.
+        request: MetadataRequest,
+    },
+    /// Start this export again.
+    Export(ExportRequest),
+    /// Test the connection of this form again; the form comes back with
+    /// the typed password in its password field.
+    Test(ConnectionFormState),
+    /// List the databases of this editor tab's connection again.
+    Databases {
+        /// Id of the editor tab.
+        tab: u64,
+    },
+}
+
+/// Whether `e` means "ask the user for the password".
+pub(super) fn needs_password(e: &DbError) -> bool {
+    matches!(e, DbError::PasswordRequired | DbError::AuthFailed(_))
+}
 
 /// The password mode of a network connection; `None` for SQLite.
 fn password_mode(c: &ConnectionConfig) -> Option<PasswordMode> {
@@ -51,12 +91,28 @@ impl App {
 
     /// Shows a test result in the form that asked for it; answers for a
     /// test that was cancelled or replaced, or whose form closed, are
-    /// dropped.
+    /// dropped. A missing or rejected password opens the password dialog
+    /// instead (for a connection that uses one), which tests again.
     pub(super) fn on_connect_test(&mut self, form_id: u64, result: Result<ServerVersion, DbError>) {
         if self.connect_test.as_ref().map(|(id, _)| *id) != Some(form_id) {
             return;
         }
         self.connect_test = None;
+        if let (Err(e), Some(Modal::ConnectionForm(f))) = (&result, &self.modal) {
+            let asks = f.test == TestState::Running
+                && f.kind != crate::db::types::DriverKind::Sqlite
+                && f.password_mode != PasswordMode::None;
+            if needs_password(e) && asks {
+                let Some(Modal::ConnectionForm(mut form)) = self.modal.take() else {
+                    unreachable!("matched just above")
+                };
+                form.test = TestState::Idle;
+                let id = form.editing.clone().unwrap_or_default();
+                let name = form.name.trim().to_string();
+                self.ask_password(&id, &name, e, PendingConnect::Test(form));
+                return;
+            }
+        }
         if let Some(Modal::ConnectionForm(f)) = &mut self.modal {
             if f.test == TestState::Running {
                 f.test = match result {
@@ -123,8 +179,8 @@ impl App {
                     if let Some(forget) = forget {
                         forget.await;
                     }
-                    if store.await.is_err() {
-                        let _ = events.send(AppEvent::KeyringStoreFailed);
+                    if let Err(e) = store.await {
+                        let _ = events.send(AppEvent::KeyringStoreFailed(e));
                     }
                 });
                 return;
@@ -163,6 +219,176 @@ impl App {
             self.rt.spawn(forget);
         }
     }
+
+    /// Opens the password dialog for connection `conn_id` (named
+    /// `conn_name`) after `e` (no password, or the server rejected it),
+    /// keeping `action` to do again once a password is typed. With the
+    /// dialog already open for the same connection, `action` replaces the
+    /// one waiting there (which is given up) and the dialog shows the
+    /// newer error. Returns false, leaving everything as it was, when
+    /// another dialog is open (or the one waiting is a form's test, whose
+    /// form must not be lost): the caller then reports `e` as usual.
+    pub(super) fn ask_password(
+        &mut self,
+        conn_id: &str,
+        conn_name: &str,
+        e: &DbError,
+        action: PendingConnect,
+    ) -> bool {
+        let message = match e {
+            DbError::AuthFailed(_) => Some(e.localized()),
+            _ => None,
+        };
+        match &mut self.modal {
+            None => {
+                self.modal = Some(Modal::Password {
+                    conn_id: conn_id.to_string(),
+                    conn_name: conn_name.to_string(),
+                    error: message,
+                    input: PasswordInput::default(),
+                });
+            }
+            Some(Modal::Password {
+                conn_id: id, error, ..
+            }) if id == conn_id
+                && !matches!(self.pending_connect, Some(PendingConnect::Test(_))) =>
+            {
+                *error = message;
+            }
+            Some(_) => return false,
+        }
+        if let Some(old) = self.pending_connect.replace(action) {
+            self.give_up(old);
+        }
+        true
+    }
+
+    /// The password dialog's `Enter`: keeps the password (in memory; after
+    /// a rejected password in `keyring` mode, also in the keyring, in the
+    /// background) and does the waiting action again. A form's test gets
+    /// the password in the form's password field instead, and runs again.
+    pub(super) fn submit_password(&mut self) {
+        let Some(Modal::Password {
+            conn_id,
+            error,
+            mut input,
+            ..
+        }) = self.modal.take()
+        else {
+            return;
+        };
+        let password = input.take();
+        let Some(pending) = self.pending_connect.take() else {
+            return;
+        };
+        if let PendingConnect::Test(mut form) = pending {
+            form.password = (!password.is_empty()).then_some(password);
+            match form.validate(crate::config::connections::new_connection_id) {
+                Ok((cfg, _)) => {
+                    form.error = None;
+                    form.test = TestState::Running;
+                    self.modal = Some(Modal::ConnectionForm(form));
+                    self.test_connection(cfg);
+                }
+                Err(m) => {
+                    form.error = Some(m);
+                    self.modal = Some(Modal::ConnectionForm(form));
+                }
+            }
+            return;
+        }
+        let Some(cfg) = self.store.get(&conn_id).cloned() else {
+            // Deleted meanwhile.
+            self.set_status(tr(Msg::UnknownConnection), MessageLevel::Error);
+            return;
+        };
+        if error.is_some() && password_mode(&cfg) == Some(PasswordMode::Keyring) {
+            // The saved password was rejected: the new one replaces it.
+            let store = self.secrets.store(&cfg.id, password);
+            let events = self.events.clone();
+            self.rt.spawn(async move {
+                if let Err(e) = store.await {
+                    let _ = events.send(AppEvent::KeyringStoreFailed(e));
+                }
+            });
+        } else {
+            self.secrets.remember(&cfg.id, password);
+        }
+        self.resume(pending);
+    }
+
+    /// The password dialog's `Esc`: the waiting action is given up (a
+    /// form's test goes back to its form).
+    pub(super) fn cancel_password(&mut self) {
+        self.modal = None;
+        if let Some(p) = self.pending_connect.take() {
+            self.give_up(p);
+        }
+        self.set_status(tr(Msg::ConnectAborted), MessageLevel::Warning);
+    }
+
+    /// Cleans up after an action that will not be done: a tree node stops
+    /// loading, a form comes back (when no other dialog took its place).
+    fn give_up(&mut self, p: PendingConnect) {
+        match p {
+            PendingConnect::Metadata { conn, request, .. } => self.tree.abandon(&conn, &request),
+            PendingConnect::Test(form) => {
+                if self.modal.is_none() {
+                    self.modal = Some(Modal::ConnectionForm(form));
+                }
+            }
+            PendingConnect::Execute { .. }
+            | PendingConnect::Export(_)
+            | PendingConnect::Databases { .. } => {}
+        }
+    }
+
+    /// Does a waiting action again (the password is in memory now).
+    fn resume(&mut self, p: PendingConnect) {
+        match p {
+            PendingConnect::Execute { tab } => {
+                let index = self.tabs.iter().position(|t| t.id == tab);
+                if let Some(i) = index {
+                    self.tabs.set_active(i);
+                    self.execute();
+                }
+            }
+            PendingConnect::Metadata { conn, request, .. } => self.request_metadata(&conn, request),
+            PendingConnect::Export(req) => self.start_export(req),
+            PendingConnect::Databases { tab } => {
+                let conn = self.tabs.get(tab).and_then(|t| t.connection_id.clone());
+                if let Some(conn) = conn {
+                    self.request_metadata(&conn, MetadataRequest::Databases);
+                }
+            }
+            // Handled by `submit_password` (it needs the password).
+            PendingConnect::Test(_) => {}
+        }
+    }
+
+    /// Warns once per process, the first time the keyring turned out
+    /// unavailable, that passwords now live in memory only (added to the
+    /// message already shown).
+    pub(super) fn keyring_notice(&mut self) {
+        if let Some(e) = self.secrets.take_unavailable_notice() {
+            self.append_status(keyring_off_text(&e), MessageLevel::Warning);
+        }
+    }
+
+    /// Reports a failed keyring write: as the once-per-process notice when
+    /// it is what switched the keyring off, otherwise as a failed save.
+    pub(super) fn on_keyring_store_failed(&mut self, e: &SecretError) {
+        let msg = match self.secrets.take_unavailable_notice() {
+            Some(off) => keyring_off_text(&off),
+            None => format!("{} ({})", tr(Msg::KeyringStoreFailed), e.localized()),
+        };
+        self.set_status(msg, MessageLevel::Warning);
+    }
+}
+
+/// The notice that the keyring is off, with why.
+fn keyring_off_text(e: &SecretError) -> String {
+    format!("{} ({})", tr(Msg::KeyringUnavailable), e.localized())
 }
 
 /// Connects once with `cfg` and reports the server reached. The password
