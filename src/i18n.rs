@@ -304,6 +304,8 @@ pub enum Msg {
     ConnectTimeout,
     /// An open connection dropped; arg `msg`.
     ConnectionLost,
+    /// A statement that cannot run inside the open transaction was refused.
+    TxBlocksStatement,
     /// The tab's connection no longer exists.
     UnknownConnection,
     /// History could not be opened or written; arg `msg`.
@@ -792,6 +794,12 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::ConnectTimeout) => "Tempo esgotado ao conectar",
         (Locale::En, Msg::ConnectionLost) => "Connection lost: {msg}",
         (Locale::PtBr, Msg::ConnectionLost) => "Conexão perdida: {msg}",
+        (Locale::En, Msg::TxBlocksStatement) => {
+            "This command does not run inside a transaction: commit or roll back first"
+        }
+        (Locale::PtBr, Msg::TxBlocksStatement) => {
+            "Este comando não roda dentro de uma transação: faça commit ou rollback antes"
+        }
         (Locale::En, Msg::UnknownConnection) => "The tab's connection no longer exists",
         (Locale::PtBr, Msg::UnknownConnection) => "A conexão da aba não existe mais",
         (Locale::En, Msg::HistoryUnavailable) => "History unavailable: {msg}",

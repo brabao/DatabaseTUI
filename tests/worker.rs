@@ -1,4 +1,7 @@
-//! Integration tests for the session worker (paging, ordering, cancellation).
+//! Integration tests for the session worker (paging, ordering, cancellation,
+//! releasing a session, transactions, connection loss and panics).
+
+mod common;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -6,14 +9,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use databasetui::config::connections::{ConnectionConfig, ConnectionParams, TxDefault};
+use databasetui::db::tx::Tracker;
 use databasetui::db::types::*;
 use databasetui::db::worker::*;
-use databasetui::db::DbError;
+use databasetui::db::{DbError, Release, Session};
+use databasetui::i18n::Msg;
 use databasetui::secrets::{MemorySecretStore, Secrets};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, Connection};
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
+
+use common::fake_session::{CancelMode, FakeSession, Probe};
 
 const ID: SessionId = 7;
 const TIMEOUT: Duration = Duration::from_secs(2);
@@ -96,18 +103,33 @@ fn spawn(
     tx: mpsc::Sender<(SessionId, SessionEvent)>,
 ) -> SessionHandle {
     let secrets = Secrets::new(Arc::new(MemorySecretStore::new()));
-    spawn_session(rt.handle(), ID, cfg, secrets, Duration::from_secs(10), tx)
+    let spec = SessionSpec {
+        config: cfg,
+        database: None,
+        secrets,
+        timeout: Duration::from_secs(10),
+        mode: TxMode::Auto,
+    };
+    spawn_session(rt.handle(), ID, spec, tx)
 }
 
-/// Spawns a worker on `path` and waits for `Connected`.
+/// Spawns a worker on `path` and waits for `Connected` and the first
+/// `TxState`.
 fn start(rt: &Runtime, path: &Path) -> (SessionHandle, Events) {
     let (tx, rx) = mpsc::channel();
     let h = spawn(rt, cfg(path.to_path_buf()), tx);
     assert_eq!(h.id, ID);
-    let ev = collect_until(&rx, |_| true, TIMEOUT);
+    let ev = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), TIMEOUT);
     assert!(
-        matches!(&ev[0], SessionEvent::Connected { version, has_database_level: false } if version.product == Product::Sqlite),
+        matches!(&ev[0], SessionEvent::Connected { version, has_database_level: false, .. } if version.product == Product::Sqlite),
         "{ev:?}"
+    );
+    assert_eq!(
+        ev[1],
+        SessionEvent::TxState {
+            state: TxState::Idle,
+            mode: TxMode::Auto
+        }
     );
     (h, rx)
 }
@@ -806,4 +828,611 @@ fn busy_database_is_query_error() {
         sqlx::query("ROLLBACK").execute(&mut locker).await.unwrap();
         locker.close().await.unwrap();
     });
+}
+
+// ---------------------------------------------------------------------------
+// Scripted sessions (see `common::fake_session`).
+
+/// Spawns a worker on `fake`, opened in `mode`.
+fn spawn_fake(
+    rt: &tokio::runtime::Handle,
+    fake: FakeSession,
+    mode: TxMode,
+) -> (SessionHandle, Events) {
+    let (tx, rx) = mpsc::channel();
+    let open =
+        move || -> futures_util::future::BoxFuture<'static, Result<Box<dyn Session>, DbError>> {
+            Box::pin(async move { Ok(Box::new(fake) as Box<dyn Session>) })
+        };
+    let h = spawn_session_with(rt, ID, open, mode, tx);
+    (h, rx)
+}
+
+/// Spawns a worker on `fake` and waits for `Connected` and its `TxState`.
+fn start_fake(rt: &Runtime, fake: FakeSession, mode: TxMode) -> (SessionHandle, Events) {
+    let (h, rx) = spawn_fake(rt.handle(), fake, mode);
+    let ev = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), TIMEOUT);
+    assert!(
+        matches!(&ev[0], SessionEvent::Connected { has_database_level: true, database: Some(d), .. } if d == "app"),
+        "{ev:?}"
+    );
+    (h, rx)
+}
+
+/// Waits until the fake logged `line`.
+fn wait_logged(probe: &Probe, line: &str) {
+    let deadline = Instant::now() + TIMEOUT;
+    while !probe.log().iter().any(|l| l == line) {
+        assert!(
+            Instant::now() < deadline,
+            "{line} never logged: {:?}",
+            probe.log()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Waits until the worker stopped (its event channel closed), returning
+/// what it sent meanwhile.
+fn wait_stopped(rx: &Events) -> Vec<SessionEvent> {
+    let deadline = Instant::now() + TIMEOUT;
+    let mut out = Vec::new();
+    loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok((_, ev)) => out.push(ev),
+            Err(RecvTimeoutError::Disconnected) => return out,
+            Err(RecvTimeoutError::Timeout) => panic!("worker did not stop: {out:?}"),
+        }
+    }
+}
+
+#[test]
+fn cancel_is_awaited_before_next_statement() {
+    let rt = Runtime::new().unwrap();
+    let (fake, probe) = FakeSession::new();
+    let fake = fake.cancel(CancelMode::Delay(Duration::from_millis(200)));
+    let (h, rx) = start_fake(&rt, fake, TxMode::Auto);
+    exec(&h, 1, &["long", "select 1"]);
+    wait_logged(&probe, "execute:long");
+    h.send(SessionCommand::Cancel);
+    // `long` ends as soon as the cancel starts; its request still takes
+    // 200 ms to complete.
+    let evs = collect_until(&rx, |e| is_end(e, 1), TIMEOUT);
+    assert!(
+        matches!(
+            evs.last().unwrap(),
+            SessionEvent::Failed {
+                run_id: 1,
+                index: 0,
+                error: DbError::Cancelled,
+                ..
+            }
+        ),
+        "{evs:?}"
+    );
+    exec(&h, 2, &["select 1"]);
+    let evs = collect_until(
+        &rx,
+        |e| matches!(e, SessionEvent::Started { run_id: 2, .. }),
+        TIMEOUT,
+    );
+    let started_at = Instant::now();
+    assert!(
+        !evs.iter()
+            .any(|e| matches!(e, SessionEvent::Started { run_id: 1, .. })),
+        "the run went on after the cancel: {evs:?}"
+    );
+    let done = probe.cancel_done().expect("the cancel completed");
+    assert!(
+        done <= started_at,
+        "next statement started before the cancel completed"
+    );
+    assert_eq!(probe.count("cancel"), 1);
+    // Only run 2 ever ran `select 1`.
+    collect_until(&rx, |e| is_end(e, 2), TIMEOUT);
+    assert_eq!(probe.count("execute:select 1"), 1, "{:?}", probe.log());
+}
+
+/// The network path (`cancel_retry() == None`): one cancellation per
+/// request, even while the statement goes on running after it.
+#[test]
+fn single_cancel_without_retry_is_awaited() {
+    let rt = Runtime::new().unwrap();
+    let (fake, probe) = FakeSession::new();
+    let fake = fake.cancel(CancelMode::Delay(Duration::from_millis(100)));
+    let (h, rx) = start_fake(&rt, fake, TxMode::Auto);
+    exec(&h, 1, &["sleep 400", "select 1"]);
+    wait_logged(&probe, "execute:sleep 400");
+    h.send(SessionCommand::Cancel);
+    let evs = collect_until(&rx, |e| is_end(e, 1), TIMEOUT);
+    // The statement ignored the cancel and finished: it is not a query.
+    assert!(
+        matches!(
+            evs.last().unwrap(),
+            SessionEvent::Done {
+                run_id: 1,
+                index: 0,
+                ..
+            }
+        ),
+        "{evs:?}"
+    );
+    assert_eq!(probe.count("cancel"), 1, "{:?}", probe.log());
+    assert_quiet(&rx);
+
+    // A request while one is in flight sends nothing more; one after it
+    // completed sends another.
+    exec(&h, 2, &["sleep 1000"]);
+    wait_logged(&probe, "execute:sleep 1000");
+    let before = probe.cancel_done();
+    h.send(SessionCommand::Cancel);
+    h.send(SessionCommand::Cancel);
+    let deadline = Instant::now() + TIMEOUT;
+    while probe.cancel_done() == before {
+        assert!(Instant::now() < deadline, "the cancel never completed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(probe.count("cancel"), 2, "{:?}", probe.log());
+    h.send(SessionCommand::Cancel);
+    collect_until(&rx, |e| is_end(e, 2), TIMEOUT);
+    assert_eq!(probe.count("cancel"), 3, "{:?}", probe.log());
+}
+
+/// Paused-clock helper: the next event, with the (virtual) time it came.
+async fn next_paused(rx: &Events) -> (SessionEvent, tokio::time::Instant) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        match rx.try_recv() {
+            Ok((_, ev)) => return (ev, tokio::time::Instant::now()),
+            Err(mpsc::TryRecvError::Empty) => {
+                assert!(tokio::time::Instant::now() < deadline, "no event");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+}
+
+/// Paused-clock helper: events until `pred` matches.
+async fn until_paused(
+    rx: &Events,
+    mut pred: impl FnMut(&SessionEvent) -> bool,
+) -> (Vec<SessionEvent>, tokio::time::Instant) {
+    let mut out = Vec::new();
+    loop {
+        let (ev, at) = next_paused(rx).await;
+        let stop = pred(&ev);
+        out.push(ev);
+        if stop {
+            return (out, at);
+        }
+    }
+}
+
+/// Paused-clock helper: waits until the fake logged `line`.
+async fn logged_paused(probe: &Probe, line: &str) {
+    while !probe.log().iter().any(|l| l == line) {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+async fn hung_cancel(statement: &str) {
+    let (fake, probe) = FakeSession::new();
+    let fake = fake.cancel(CancelMode::Hang).tx(TxState::Open);
+    let (h, rx) = spawn_fake(&tokio::runtime::Handle::current(), fake, TxMode::Auto);
+    until_paused(&rx, |e| matches!(e, SessionEvent::TxState { .. })).await;
+    exec(&h, 1, &[statement, "select 1"]);
+    logged_paused(&probe, &format!("execute:{statement}")).await;
+    let t0 = tokio::time::Instant::now();
+    h.send(SessionCommand::Cancel);
+    let (evs, at) = until_paused(&rx, |e| matches!(e, SessionEvent::Disconnected { .. })).await;
+    let waited = at - t0;
+    assert!(
+        waited >= Duration::from_secs(5) && waited < Duration::from_millis(5200),
+        "{waited:?}"
+    );
+    assert!(
+        matches!(
+            evs.last().unwrap(),
+            SessionEvent::Disconnected {
+                error: DbError::Timeout,
+                tx_lost: true
+            }
+        ),
+        "{evs:?}"
+    );
+    assert!(!evs
+        .iter()
+        .any(|e| matches!(e, SessionEvent::Started { index: 1, .. })));
+    assert_eq!(probe.count("execute:select 1"), 0);
+    // The worker is gone: the channel closes.
+    loop {
+        match rx.try_recv() {
+            Err(mpsc::TryRecvError::Disconnected) => break,
+            Ok((_, ev)) => panic!("event after Disconnected: {ev:?}"),
+            Err(mpsc::TryRecvError::Empty) => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    }
+}
+
+/// The statement returns at once, but its cancel never completes.
+#[tokio::test(start_paused = true)]
+async fn hung_cancel_closes_connection() {
+    hung_cancel("long").await;
+}
+
+/// Neither the statement nor its cancel ever completes.
+#[tokio::test(start_paused = true)]
+async fn hung_cancel_and_statement_closes_connection() {
+    hung_cancel("hang").await;
+}
+
+/// A page of `rows 1200` is pending in run 1.
+fn pending_page(fake: FakeSession, sql: &str) -> (Runtime, SessionHandle, Events) {
+    let rt = Runtime::new().unwrap();
+    let (h, rx) = start_fake(&rt, fake, TxMode::Auto);
+    exec(&h, 1, &[sql]);
+    let page = collect_rows(&rx, 1, PAGE_SIZE);
+    assert_eq!(row_count(&page, 1), PAGE_SIZE);
+    assert_quiet(&rx);
+    (rt, h, rx)
+}
+
+fn is_tx_done(e: &SessionEvent) -> bool {
+    matches!(e, SessionEvent::TxDone { .. })
+}
+
+#[test]
+fn commit_with_pending_page_drains() {
+    let (fake, probe) = FakeSession::new();
+    let fake = fake.release(Release::DrainOnly).tx(TxState::Open);
+    let (_rt, h, rx) = pending_page(fake, "rows 1200");
+    // No FetchMore: the Commit releases the session by draining.
+    h.send(SessionCommand::Commit);
+    let evs = collect_until(&rx, is_tx_done, TIMEOUT);
+    assert_eq!(evs[0], SessionEvent::Draining { run_id: 1 }, "{evs:?}");
+    // The drained query ends like a cut one: done, with the rows delivered.
+    assert!(
+        evs.iter().any(|e| matches!(
+            e,
+            SessionEvent::Done { run_id: 1, index: 0, rows_fetched, .. } if *rows_fetched == PAGE_SIZE as u64
+        )),
+        "{evs:?}"
+    );
+    assert_eq!(
+        evs.last().unwrap(),
+        &SessionEvent::TxDone {
+            op: TxOp::Commit,
+            result: Ok(())
+        }
+    );
+    assert_eq!(
+        probe.log(),
+        ["set_mode:Auto", "execute:rows 1200", "commit"]
+    );
+    assert_eq!(probe.count("commit"), 1);
+    assert_eq!(probe.count("cancel"), 0, "{:?}", probe.log());
+}
+
+#[test]
+fn rollback_with_pending_page_cancels() {
+    let (fake, probe) = FakeSession::new();
+    let fake = fake.release(Release::DrainOnly).tx(TxState::Open);
+    let (_rt, h, rx) = pending_page(fake, "rows 1200");
+    h.send(SessionCommand::Rollback);
+    let evs = collect_until(&rx, is_tx_done, TIMEOUT);
+    assert!(
+        !evs.iter()
+            .any(|e| matches!(e, SessionEvent::Draining { .. })),
+        "{evs:?}"
+    );
+    assert_eq!(
+        evs.last().unwrap(),
+        &SessionEvent::TxDone {
+            op: TxOp::Rollback,
+            result: Ok(())
+        }
+    );
+    let log = probe.log();
+    let cancel = log.iter().position(|l| l == "cancel").expect("cancelled");
+    let rollback = log
+        .iter()
+        .position(|l| l == "rollback")
+        .expect("rolled back");
+    assert!(cancel < rollback, "{log:?}");
+}
+
+#[test]
+fn cancel_while_draining_waits_for_confirmation() {
+    let (fake, probe) = FakeSession::new();
+    let fake = fake.release(Release::DrainOnly).tx(TxState::Open);
+    let (_rt, h, rx) = pending_page(fake, "rows 1200 drain 5000");
+    h.send(SessionCommand::Commit);
+    let evs = collect_until(&rx, |_| true, TIMEOUT);
+    assert_eq!(evs[0], SessionEvent::Draining { run_id: 1 });
+    // F9 while draining: asked again, nothing cancelled yet.
+    h.send(SessionCommand::Cancel);
+    let evs = collect_until(&rx, |_| true, TIMEOUT);
+    assert_eq!(evs[0], SessionEvent::Draining { run_id: 1 });
+    assert_quiet(&rx);
+    assert_eq!(probe.count("cancel"), 0);
+    // Confirmed: the statement is cancelled, then the Commit runs.
+    h.send(SessionCommand::ConfirmAbortTx);
+    let evs = collect_until(&rx, is_tx_done, TIMEOUT);
+    assert!(
+        matches!(
+            &evs[0],
+            SessionEvent::Failed {
+                run_id: 1,
+                index: 0,
+                error: DbError::Cancelled,
+                ..
+            }
+        ),
+        "{evs:?}"
+    );
+    assert_eq!(probe.count("cancel"), 1);
+    assert_eq!(probe.count("commit"), 1);
+}
+
+#[test]
+fn cancel_of_pending_page_drains_when_cancelling_would_abort() {
+    let (fake, probe) = FakeSession::new();
+    let fake = fake.release(Release::DrainOnly).tx(TxState::Open);
+    let (_rt, h, rx) = pending_page(fake, "rows 1200");
+    h.send(SessionCommand::Cancel);
+    let evs = collect_until(&rx, |e| is_end(e, 1), TIMEOUT);
+    assert_eq!(evs[0], SessionEvent::Draining { run_id: 1 }, "{evs:?}");
+    assert!(
+        matches!(
+            evs.last().unwrap(),
+            SessionEvent::Failed {
+                error: DbError::Cancelled,
+                ..
+            }
+        ),
+        "{evs:?}"
+    );
+    assert_eq!(probe.count("cancel"), 0);
+}
+
+#[test]
+fn tx_command_during_a_running_statement_waits_for_it() {
+    let rt = Runtime::new().unwrap();
+    let (fake, probe) = FakeSession::new();
+    let (h, rx) = start_fake(&rt, fake.release(Release::DrainOnly), TxMode::Auto);
+    exec(&h, 1, &["sleep 200", "select 1"]);
+    wait_logged(&probe, "execute:sleep 200");
+    h.send(SessionCommand::Commit);
+    let evs = collect_until(&rx, is_tx_done, TIMEOUT);
+    let done1 = evs
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                SessionEvent::Done {
+                    run_id: 1,
+                    index: 1,
+                    ..
+                }
+            )
+        })
+        .expect("the whole run ran");
+    assert_eq!(done1 + 1, evs.len() - 1, "{evs:?}");
+    assert_eq!(probe.count("cancel"), 0);
+}
+
+#[test]
+fn refused_statement_fails_without_running() {
+    let rt = Runtime::new().unwrap();
+    let mut tracker = Tracker::new(Product::Postgres, TxMode::Auto);
+    tracker.after("BEGIN", true, false);
+    let (fake, probe) = FakeSession::new();
+    let (h, rx) = start_fake(&rt, fake.tracker(tracker), TxMode::Auto);
+    exec(&h, 1, &["vacuum", "select 1"]);
+    let evs = collect_until(&rx, |e| is_end(e, 1), TIMEOUT);
+    assert!(
+        matches!(
+            evs.last().unwrap(),
+            SessionEvent::Failed {
+                run_id: 1,
+                index: 0,
+                error: DbError::Refused(Msg::TxBlocksStatement),
+                ..
+            }
+        ),
+        "{evs:?}"
+    );
+    assert_quiet(&rx);
+    assert!(
+        !probe.log().iter().any(|l| l.starts_with("execute:")),
+        "{:?}",
+        probe.log()
+    );
+}
+
+#[test]
+fn panic_reports_worker_died() {
+    let rt = Runtime::new().unwrap();
+    let (fake, _probe) = FakeSession::new();
+    let (h, rx) = start_fake(&rt, fake, TxMode::Auto);
+    exec(&h, 1, &["panic"]);
+    let evs = wait_stopped(&rx);
+    assert!(
+        matches!(evs.last(), Some(SessionEvent::WorkerDied { message }) if message.contains("fake session exploded")),
+        "{evs:?}"
+    );
+}
+
+#[test]
+fn connection_lost_reports_disconnected() {
+    let rt = Runtime::new().unwrap();
+    let (fake, _probe) = FakeSession::new();
+    let (h, rx) = spawn_fake(rt.handle(), fake.tx(TxState::Open), TxMode::Auto);
+    let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), TIMEOUT);
+    assert_eq!(
+        evs.last().unwrap(),
+        &SessionEvent::TxState {
+            state: TxState::Open,
+            mode: TxMode::Auto
+        }
+    );
+    exec(&h, 1, &["lost", "select 1"]);
+    let evs = wait_stopped(&rx);
+    assert!(
+        matches!(
+            &evs[..],
+            [
+                SessionEvent::Started { index: 0, .. },
+                SessionEvent::Failed {
+                    error: DbError::ConnectionLost(_),
+                    ..
+                },
+                SessionEvent::Disconnected {
+                    error: DbError::ConnectionLost(_),
+                    tx_lost: true
+                },
+            ]
+        ),
+        "{evs:?}"
+    );
+}
+
+#[test]
+fn transaction_state_and_commands_are_reported() {
+    let rt = Runtime::new().unwrap();
+    let (fake, probe) = FakeSession::new();
+    let fake = fake.tracker(Tracker::new(Product::Postgres, TxMode::Auto));
+    let (h, rx) = spawn_fake(rt.handle(), fake, TxMode::Manual);
+    let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), TIMEOUT);
+    assert_eq!(
+        evs,
+        [
+            SessionEvent::Connected {
+                version: ServerVersion::new(Product::Postgres, "16.4".into()),
+                has_database_level: true,
+                database: Some("app".into()),
+            },
+            SessionEvent::TxState {
+                state: TxState::Idle,
+                mode: TxMode::Manual
+            }
+        ]
+    );
+    assert_eq!(probe.log(), ["set_mode:Manual"]);
+
+    // Manual mode: the statement opens a transaction; reported once.
+    exec(&h, 1, &["insert 1", "insert 2"]);
+    let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), TIMEOUT);
+    assert!(
+        matches!(evs[evs.len() - 2], SessionEvent::Done { index: 0, .. }),
+        "{evs:?}"
+    );
+    assert_eq!(
+        evs.last().unwrap(),
+        &SessionEvent::TxState {
+            state: TxState::Open,
+            mode: TxMode::Manual
+        }
+    );
+    let evs = collect_until(
+        &rx,
+        |e| is_end(e, 1) && matches!(e, SessionEvent::Done { index: 1, .. }),
+        TIMEOUT,
+    );
+    assert!(!evs
+        .iter()
+        .any(|e| matches!(e, SessionEvent::TxState { .. })));
+    assert_quiet(&rx);
+
+    h.send(SessionCommand::Commit);
+    let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), TIMEOUT);
+    assert_eq!(
+        evs,
+        [
+            SessionEvent::TxDone {
+                op: TxOp::Commit,
+                result: Ok(())
+            },
+            SessionEvent::TxState {
+                state: TxState::Idle,
+                mode: TxMode::Manual
+            }
+        ]
+    );
+
+    h.send(SessionCommand::SetTxMode(TxMode::Auto));
+    let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), TIMEOUT);
+    assert_eq!(
+        evs,
+        [
+            SessionEvent::TxDone {
+                op: TxOp::SetMode,
+                result: Ok(())
+            },
+            SessionEvent::TxState {
+                state: TxState::Idle,
+                mode: TxMode::Auto
+            }
+        ]
+    );
+
+    h.send(SessionCommand::UseDatabase("other".into()));
+    let evs = collect_until(
+        &rx,
+        |e| matches!(e, SessionEvent::DatabaseChanged { .. }),
+        TIMEOUT,
+    );
+    assert_eq!(
+        evs,
+        [
+            SessionEvent::TxDone {
+                op: TxOp::UseDatabase,
+                result: Ok(())
+            },
+            SessionEvent::DatabaseChanged {
+                database: Some("other".into())
+            }
+        ]
+    );
+    assert_quiet(&rx);
+}
+
+#[test]
+fn sync_after_a_statement_reports_what_the_server_says() {
+    let rt = Runtime::new().unwrap();
+    let (fake, probe) = FakeSession::new();
+    let fake = fake
+        .tracker(Tracker::new(Product::Mariadb, TxMode::Auto))
+        .synced(SyncedState {
+            tx: Some(TxState::Open),
+            mode: Some(TxMode::Manual),
+            database: Some("db2".into()),
+        });
+    let (h, rx) = start_fake(&rt, fake, TxMode::Auto);
+    exec(&h, 1, &["call p()"]);
+    let evs = collect_until(
+        &rx,
+        |e| matches!(e, SessionEvent::DatabaseChanged { .. }),
+        TIMEOUT,
+    );
+    assert!(
+        evs.contains(&SessionEvent::TxState {
+            state: TxState::Open,
+            mode: TxMode::Manual
+        }),
+        "{evs:?}"
+    );
+    assert_eq!(
+        evs.last().unwrap(),
+        &SessionEvent::DatabaseChanged {
+            database: Some("db2".into())
+        }
+    );
+    assert_eq!(probe.count("sync"), 1);
+    // A statement that needs no sync does not ask.
+    exec(&h, 2, &["select 1"]);
+    collect_until(&rx, |e| is_end(e, 2), TIMEOUT);
+    assert_quiet(&rx);
+    assert_eq!(probe.count("sync"), 1);
 }

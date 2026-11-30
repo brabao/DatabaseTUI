@@ -157,12 +157,17 @@ Further modules (`format`, `plan`, `completion`, `ssh`) arrive in later mileston
   updates, ticks), updates the `App` and draws. It never performs database or network
   I/O and never blocks on a worker.
 - Each session (an editor tab bound to a connection) is a tokio task, the session
-  worker in `db::worker`. It receives `SessionCommand`s (`Execute`, `FetchMore`,
-  `Cancel`, `LoadMetadata`, `Close`) and reports `SessionEvent`s (`Connected` /
-  `ConnectFailed`, then per statement `Started`, `Columns`, `Rows`, and `Done` or
-  `Failed`; `Metadata` answers). The full event protocol (paging by 500 rows, which
-  statement waits for `FetchMore`, what a cancelled or superseded statement reports)
-  is documented at the top of [`src/db/worker.rs`](../src/db/worker.rs).
+  worker in `db::worker`, started by `spawn_session(SessionSpec)`. It receives
+  `SessionCommand`s (`Execute`, `FetchMore`, `Cancel`, `ConfirmAbortTx`,
+  `LoadMetadata`, `Commit`, `Rollback`, `SetTxMode`, `UseDatabase`, `Close`) and
+  reports `SessionEvent`s (`Connected` / `ConnectFailed`, then per statement
+  `Started`, `Columns`, `Rows`, and `Done` or `Failed`; `Metadata` and `TxDone`
+  answers; `TxState`, `DatabaseChanged` and `Draining` as the session changes;
+  `Disconnected` when the connection is lost). A second task watches the worker and
+  reports `WorkerDied` if it panics. The full event protocol (paging by 500 rows,
+  which statement waits for `FetchMore`, what a cancelled or superseded statement
+  reports, how a pending result is released, why a cancel is awaited before the next
+  statement) is documented at the top of [`src/db/worker.rs`](../src/db/worker.rs).
 - Every tab owns its own physical connection, so transactions and session variables
   never leak between tabs. The Databases tree uses separate per-connection workers
   for metadata.
@@ -175,7 +180,11 @@ Further modules (`format`, `plan`, `completion`, `ssh`) arrive in later mileston
   remove it.
 - Cancellation uses each database's native mechanism (for SQLite,
   `sqlite3_interrupt`, repeated until the statement returns), not just dropping the
-  future.
+  future. The worker waits for a cancellation to complete (5 s at most, then it
+  closes the connection) before it starts anything else on the session, so a cancel
+  never reaches the next statement.
+- The transaction state of network sessions is followed by a pure tracker
+  (`db::tx::Tracker`) inside each session; SQLite reads its real state.
 
 ## Driver trait (spec §7.4)
 
