@@ -1,5 +1,7 @@
 //! Saved connections, the connection picker and the Databases tree with its
-//! per-connection metadata workers.
+//! metadata workers: one per connection, or per database of a connection
+//! for engines with a database level (opened when that database is
+//! expanded).
 
 use super::keys::Action;
 use super::layout::Focus;
@@ -10,6 +12,7 @@ use crate::db::worker::{
     spawn_session, MetadataRequest, SessionCommand, SessionEvent, SessionId, SessionSpec,
 };
 use crate::i18n::{tr, trf, Msg};
+use crate::metadata::MetaKey;
 use crate::secrets::Secret;
 use crate::ui::db_tree::{DbTreeAction, NodeKey};
 use crate::ui::modal::{ConnectionFormState, Modal, ModalAction};
@@ -50,12 +53,13 @@ impl App {
     pub(super) fn tree_command(&mut self, a: Action) {
         self.focus_side_panel(Focus::Databases);
         let conn = self.tree.selected_conn(&self.cache);
+        let scope = self.tree.selected_meta_key(&self.cache);
         let action = match a {
             Action::DbToggle => self.tree.toggle_selected(&self.cache),
             Action::DbNewConnection => DbTreeAction::NewConnection,
             Action::DbEditConnection => conn.map_or(DbTreeAction::None, DbTreeAction::Edit),
             Action::DbDeleteConnection => conn.map_or(DbTreeAction::None, DbTreeAction::Delete),
-            Action::DbReload => conn.map_or(DbTreeAction::None, DbTreeAction::Reload),
+            Action::DbReload => scope.map_or(DbTreeAction::None, DbTreeAction::Reload),
             _ => DbTreeAction::None,
         };
         self.tree_action(action);
@@ -65,7 +69,7 @@ impl App {
     pub(super) fn tree_action(&mut self, action: DbTreeAction) {
         match action {
             DbTreeAction::None => {}
-            DbTreeAction::Request { conn, request } => self.request_metadata(&conn, request),
+            DbTreeAction::Request { key, request } => self.request_metadata(&key, request),
             DbTreeAction::NewConnection => {
                 self.modal = Some(Modal::ConnectionForm(ConnectionFormState::default()));
             }
@@ -83,119 +87,157 @@ impl App {
                     });
                 }
             }
-            DbTreeAction::Reload(id) => {
-                self.cache.clear(&id);
-                self.tree.reset_conn(&id);
-                if let Some((conn, request)) = self.tree.toggle(&NodeKey::Conn(id), &self.cache) {
-                    self.request_metadata(&conn, request);
+            DbTreeAction::Reload(key) => self.reload_metadata(key),
+        }
+    }
+
+    /// Drops the cached metadata of `key` and loads it again from a new
+    /// worker: for a connection (`database: None`) every worker of it
+    /// is closed, for a database only that database's.
+    fn reload_metadata(&mut self, key: MetaKey) {
+        let node = match &key.database {
+            None => {
+                self.close_meta_workers(|k| k.conn == key.conn);
+                self.cache.clear_conn(&key.conn);
+                self.tree.reset_conn(&key.conn);
+                NodeKey::Conn(key.conn)
+            }
+            Some(db) => {
+                self.close_meta_workers(|k| *k == key);
+                self.cache.clear(&key);
+                self.tree.reset_database(&key.conn, db);
+                NodeKey::Database {
+                    conn: key.conn.clone(),
+                    database: db.clone(),
                 }
+            }
+        };
+        if let Some((key, request)) = self.tree.toggle(&node, &self.cache) {
+            self.request_metadata(&key, request);
+        }
+    }
+
+    /// Closes the metadata workers whose key matches; what they were
+    /// still loading stops loading in the tree.
+    fn close_meta_workers(&mut self, matches: impl Fn(&MetaKey) -> bool) {
+        let keys: Vec<MetaKey> = self.meta.keys().filter(|k| matches(k)).cloned().collect();
+        for key in keys {
+            if let Some(h) = self.meta.get(&key) {
+                h.send(SessionCommand::Close);
+            }
+            for r in self.forget_meta_worker(&key) {
+                self.tree.abandon(&key, &r);
             }
         }
     }
 
-    /// Sends `request` to the metadata worker of `conn`, starting it if needed.
-    pub(super) fn request_metadata(&mut self, conn: &str, request: MetadataRequest) {
-        if !self.meta.contains_key(conn) {
-            let Some(cfg) = self.store.get(conn).cloned() else {
+    /// Sends `request` to the metadata worker of `key`, starting it (on
+    /// `key`'s database) if needed.
+    pub(super) fn request_metadata(&mut self, key: &MetaKey, request: MetadataRequest) {
+        if !self.meta.contains_key(key) {
+            let Some(cfg) = self.store.get(&key.conn).cloned() else {
                 return;
             };
             let id = self.next_session_id();
             // Metadata never runs in a transaction of its own.
             let spec = SessionSpec {
                 config: cfg,
-                database: None,
+                database: key.database.clone(),
                 secrets: self.secrets.clone(),
                 timeout: self.connect_timeout,
                 mode: TxMode::Auto,
             };
             let handle = spawn_session(&self.rt, id, spec, self.session_tx.clone());
-            self.meta.insert(conn.to_string(), handle);
+            self.meta.insert(key.clone(), handle);
         }
-        if let Some(h) = self.meta.get(conn) {
+        if let Some(h) = self.meta.get(key) {
             h.send(SessionCommand::LoadMetadata(request.clone()));
             self.meta_unanswered
-                .entry(conn.to_string())
+                .entry(key.clone())
                 .or_default()
                 .push(request);
         }
     }
 
-    /// Stops tracking the metadata worker of `conn` (it stopped, or is
+    /// Stops tracking the metadata worker of `key` (it stopped, or is
     /// being closed); returns the requests it never answered.
-    fn forget_meta_worker(&mut self, conn: &str) -> Vec<MetadataRequest> {
-        self.meta.remove(conn);
-        self.meta_unanswered.remove(conn).unwrap_or_default()
+    fn forget_meta_worker(&mut self, key: &MetaKey) -> Vec<MetadataRequest> {
+        self.meta.remove(key);
+        self.meta_unanswered.remove(key).unwrap_or_default()
     }
 
-    /// Connection id of the metadata worker with this session id.
-    pub(super) fn meta_conn(&self, id: SessionId) -> Option<String> {
+    /// Key of the metadata worker with this session id.
+    pub(super) fn meta_key(&self, id: SessionId) -> Option<MetaKey> {
         self.meta
             .iter()
             .find(|(_, h)| h.id == id)
-            .map(|(c, _)| c.clone())
+            .map(|(k, _)| k.clone())
     }
 
-    pub(super) fn on_meta_event(&mut self, conn: &str, ev: SessionEvent) {
+    /// Session id of the metadata worker of `key`, if one is running.
+    pub fn metadata_session(&self, key: &MetaKey) -> Option<SessionId> {
+        self.meta.get(key).map(|h| h.id)
+    }
+
+    pub(super) fn on_meta_event(&mut self, key: &MetaKey, ev: SessionEvent) {
         match ev {
             SessionEvent::Metadata { request, result } => {
-                if let Some(sent) = self.meta_unanswered.get_mut(conn) {
+                if let Some(sent) = self.meta_unanswered.get_mut(key) {
                     if let Some(i) = sent.iter().position(|r| *r == request) {
                         sent.remove(i);
                     }
                 }
                 if let Ok(resp) = &result {
-                    self.cache.apply(conn, resp.clone());
+                    self.cache.apply(key, resp.clone());
                 }
-                self.tree.on_metadata(conn, &request, &result);
+                self.tree.on_metadata(key, &request, &result);
             }
             SessionEvent::ConnectFailed(e) if super::connect::needs_password(&e) => {
-                let unanswered = self.forget_meta_worker(conn);
-                let name = self.store.get(conn).map(|c| c.name.clone());
+                let unanswered = self.forget_meta_worker(key);
+                let name = self.store.get(&key.conn).map(|c| c.name.clone());
                 let mut asked = false;
                 if let (Some(name), Some(request)) = (name, unanswered.first()) {
                     let action = PendingConnect::Metadata {
-                        conn: conn.to_string(),
-                        database: None,
+                        conn: key.conn.clone(),
+                        database: key.database.clone(),
                         request: request.clone(),
                     };
-                    asked = self.ask_password(conn, &name, &e, action);
+                    asked = self.ask_password(&key.conn, &name, &e, action);
                 }
                 if asked {
                     // Only the first request is done again; the others
                     // are asked for again by expanding their nodes.
                     for r in unanswered.iter().skip(1) {
-                        self.tree.abandon(conn, r);
+                        self.tree.abandon(key, r);
                     }
                 } else {
                     let msg = e.localized();
-                    self.tree.set_conn_error(conn, msg.clone());
+                    self.tree.set_meta_error(key, msg.clone());
                     self.set_status(msg, MessageLevel::Error);
                 }
             }
             SessionEvent::ConnectFailed(e) | SessionEvent::Disconnected { error: e, .. } => {
                 // The worker stopped; expanding again starts a new one.
-                self.forget_meta_worker(conn);
+                self.forget_meta_worker(key);
                 let msg = e.localized();
-                self.tree.set_conn_error(conn, msg.clone());
+                self.tree.set_meta_error(key, msg.clone());
                 self.set_status(msg, MessageLevel::Error);
             }
             SessionEvent::WorkerDied { message: msg } => {
-                self.forget_meta_worker(conn);
-                self.tree.set_conn_error(conn, msg.clone());
+                self.forget_meta_worker(key);
+                self.tree.set_meta_error(key, msg.clone());
                 self.set_status(msg, MessageLevel::Error);
             }
             _ => {}
         }
     }
 
-    /// Stops the metadata worker of `conn` and forgets its tree state, and
-    /// disconnects tabs using it so they reconnect with fresh settings.
+    /// Stops every metadata worker of `conn` and forgets its cache and
+    /// tree state, and disconnects tabs using it so they reconnect with
+    /// fresh settings.
     fn drop_connection_state(&mut self, conn: &str) {
-        if let Some(h) = self.meta.get(conn) {
-            h.send(SessionCommand::Close);
-        }
-        self.forget_meta_worker(conn);
-        self.cache.clear(conn);
+        self.close_meta_workers(|k| k.conn == conn);
+        self.cache.clear_conn(conn);
         self.tree.reset_conn(conn);
         self.close_sessions(|t| t.connection_id.as_deref() == Some(conn));
     }

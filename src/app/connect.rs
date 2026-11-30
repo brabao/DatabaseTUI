@@ -16,6 +16,7 @@ use crate::db::worker::MetadataRequest;
 use crate::db::{open_session, DbError};
 use crate::export::job::ExportRequest;
 use crate::i18n::{tr, trf, Msg};
+use crate::metadata::MetaKey;
 use crate::secrets::{MemorySecretStore, Secret, SecretError, Secrets};
 use crate::ui::modal::{ConnectionFormState, Modal, PasswordInput, TestState};
 use crate::ui::statusbar::MessageLevel;
@@ -331,7 +332,13 @@ impl App {
     /// loading, a form comes back (when no other dialog took its place).
     fn give_up(&mut self, p: PendingConnect) {
         match p {
-            PendingConnect::Metadata { conn, request, .. } => self.tree.abandon(&conn, &request),
+            PendingConnect::Metadata {
+                conn,
+                database,
+                request,
+            } => self
+                .tree
+                .abandon(&MetaKey::new(&conn, database.as_deref()), &request),
             PendingConnect::Test(form) => {
                 if self.modal.is_none() {
                     self.modal = Some(Modal::ConnectionForm(form));
@@ -380,12 +387,19 @@ impl App {
                     self.execute();
                 }
             }
-            PendingConnect::Metadata { conn, request, .. } => self.request_metadata(&conn, request),
+            PendingConnect::Metadata {
+                conn,
+                database,
+                request,
+            } => self.request_metadata(&MetaKey::new(&conn, database.as_deref()), request),
             PendingConnect::Export(req) => self.start_export(req),
             PendingConnect::Databases { tab } => {
                 let conn = self.tabs.get(tab).and_then(|t| t.connection_id.clone());
-                if let Some(conn) = conn {
-                    self.request_metadata(&conn, MetadataRequest::Databases);
+                // Asked to the worker that answers for the whole
+                // connection (its default database's, for PostgreSQL).
+                let key = conn.and_then(|c| self.store.get(&c)).map(MetaKey::home);
+                if let Some(key) = key {
+                    self.request_metadata(&key, MetadataRequest::Databases);
                 }
             }
             // Handled by `submit_password` (it needs the password).

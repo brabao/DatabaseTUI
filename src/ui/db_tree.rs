@@ -1,12 +1,15 @@
-//! Databases panel: a lazily loaded tree of connections, schemas, tables and
-//! their columns, keys and indexes.
+//! Databases panel: a lazily loaded tree of connections, (PostgreSQL)
+//! databases, schemas, tables and their columns, keys and indexes.
 //!
 //! The tree never talks to a database. Expanding a node without cached data
-//! returns the [`MetadataRequest`] the app must send to that connection's
-//! metadata worker; the answer comes back through [`DbTree::on_metadata`].
+//! returns the [`MetadataRequest`] the app must send, and the [`MetaKey`]
+//! of the metadata worker it goes to; the answer comes back through
+//! [`DbTree::on_metadata`].
 //!
-//! The optional database level (PostgreSQL and friends) is left for M4: in M1
-//! SQLite goes connection -> schema directly.
+//! PostgreSQL goes connection -> database -> schema: expanding the
+//! connection lists its databases (asked to its default database's
+//! worker, the default listed first and marked `*`), and each database has
+//! its own worker. MySQL, MariaDB and SQLite go connection -> schema.
 
 use std::collections::{HashMap, HashSet};
 
@@ -24,7 +27,7 @@ use crate::db::worker::{MetadataRequest, MetadataResponse};
 use crate::db::DbError;
 use crate::fuzzy::{fold, with_ancestors};
 use crate::i18n::{tr, Msg};
-use crate::metadata::MetadataCache;
+use crate::metadata::{default_database, has_database_level, MetaKey, MetadataCache};
 use crate::ui::input_line::{InputOutcome, LineInput};
 use crate::ui::theme::Theme;
 
@@ -44,10 +47,19 @@ pub enum FolderKind {
 pub enum NodeKey {
     /// A saved connection.
     Conn(String),
+    /// A database of a connection (engines with a database level).
+    Database {
+        /// Connection id.
+        conn: String,
+        /// Database name.
+        database: String,
+    },
     /// A schema of a connection.
     Schema {
         /// Connection id.
         conn: String,
+        /// Database the schema is in (`None` without a database level).
+        database: Option<String>,
         /// Schema name.
         schema: String,
     },
@@ -55,6 +67,8 @@ pub enum NodeKey {
     Table {
         /// Connection id.
         conn: String,
+        /// Database the table is in (`None` without a database level).
+        database: Option<String>,
         /// Schema name.
         schema: String,
         /// Table name.
@@ -64,6 +78,8 @@ pub enum NodeKey {
     Folder {
         /// Connection id.
         conn: String,
+        /// Database the table is in (`None` without a database level).
+        database: Option<String>,
         /// Schema name.
         schema: String,
         /// Table name.
@@ -77,10 +93,28 @@ impl NodeKey {
     fn conn(&self) -> &str {
         match self {
             NodeKey::Conn(c)
+            | NodeKey::Database { conn: c, .. }
             | NodeKey::Schema { conn: c, .. }
             | NodeKey::Table { conn: c, .. }
             | NodeKey::Folder { conn: c, .. } => c,
         }
+    }
+
+    /// The database the node is in, or is (`None` for a connection, and
+    /// under engines without a database level).
+    fn database(&self) -> Option<&str> {
+        match self {
+            NodeKey::Conn(_) => None,
+            NodeKey::Database { database, .. } => Some(database),
+            NodeKey::Schema { database, .. }
+            | NodeKey::Table { database, .. }
+            | NodeKey::Folder { database, .. } => database.as_deref(),
+        }
+    }
+
+    /// Whether the node belongs to the metadata worker of `key`.
+    fn in_scope(&self, key: &MetaKey) -> bool {
+        self.conn() == key.conn && self.database() == key.database.as_deref()
     }
 }
 
@@ -110,10 +144,10 @@ pub struct TreeRow {
 pub enum DbTreeAction {
     /// Nothing to do.
     None,
-    /// Send this request to the connection's metadata worker.
+    /// Send this request to the metadata worker of `key`.
     Request {
-        /// Connection id.
-        conn: String,
+        /// The worker: connection and database.
+        key: MetaKey,
         /// Request to send.
         request: MetadataRequest,
     },
@@ -123,13 +157,17 @@ pub enum DbTreeAction {
     Edit(String),
     /// Confirm and delete this connection.
     Delete(String),
-    /// Drop cached metadata of this connection and reload it.
-    Reload(String),
+    /// Drop cached metadata and reload it: of a whole connection
+    /// (`database: None`) or of one of its databases.
+    Reload(MetaKey),
 }
 
 struct TreeLine {
     row: TreeRow,
     conn: String,
+    /// The database the row is in (`None` for connections and under
+    /// engines without a database level).
+    database: Option<String>,
 }
 
 /// Stable identity of a visible row, so the selection survives rows being
@@ -155,24 +193,6 @@ fn row_id(lines: &[TreeLine], i: usize) -> RowId {
             label: row.label.clone(),
         },
     }
-}
-
-/// The tree node a metadata request loads, if it loads one.
-fn request_node(conn: &str, request: &MetadataRequest) -> Option<NodeKey> {
-    let conn = conn.to_string();
-    Some(match request {
-        MetadataRequest::Schemas => NodeKey::Conn(conn),
-        MetadataRequest::Tables { schema } => NodeKey::Schema {
-            conn,
-            schema: schema.clone(),
-        },
-        MetadataRequest::Table { schema, table } => NodeKey::Table {
-            conn,
-            schema: schema.clone(),
-            table: table.clone(),
-        },
-        MetadataRequest::Databases | MetadataRequest::ForeignKeys { .. } => return None,
-    })
 }
 
 /// Expansion, loading and selection state of the Databases tree.
@@ -206,6 +226,50 @@ impl DbTree {
         self.expanded.retain(|k| k.conn() != conn);
         self.loading.retain(|k| k.conn() != conn);
         self.errors.retain(|k, _| k.conn() != conn);
+    }
+
+    /// Forgets expansion, loading and errors of one database of a
+    /// connection and everything under it (used on reload).
+    pub fn reset_database(&mut self, conn: &str, database: &str) {
+        let inside = |k: &NodeKey| k.conn() == conn && k.database() == Some(database);
+        self.expanded.retain(|k| !inside(k));
+        self.loading.retain(|k| !inside(k));
+        self.errors.retain(|k, _| !inside(k));
+    }
+
+    fn config(&self, conn: &str) -> Option<&ConnectionConfig> {
+        self.connections.iter().find(|c| c.id == conn)
+    }
+
+    /// Whether connection `conn` has a database level in the tree.
+    fn has_level(&self, conn: &str) -> bool {
+        self.config(conn).is_some_and(has_database_level)
+    }
+
+    /// The tree node a metadata request to the worker of `key` loads, if
+    /// it loads one.
+    fn request_node(&self, key: &MetaKey, request: &MetadataRequest) -> Option<NodeKey> {
+        let conn = key.conn.clone();
+        let database = key.database.clone();
+        Some(match request {
+            MetadataRequest::Databases if self.has_level(&conn) => NodeKey::Conn(conn),
+            MetadataRequest::Schemas => match database {
+                Some(database) if self.has_level(&conn) => NodeKey::Database { conn, database },
+                _ => NodeKey::Conn(conn),
+            },
+            MetadataRequest::Tables { schema } => NodeKey::Schema {
+                conn,
+                database,
+                schema: schema.clone(),
+            },
+            MetadataRequest::Table { schema, table } => NodeKey::Table {
+                conn,
+                database,
+                schema: schema.clone(),
+                table: table.clone(),
+            },
+            MetadataRequest::Databases | MetadataRequest::ForeignKeys { .. } => return None,
+        })
     }
 
     /// Index of the selected row among [`rows`](Self::rows), following the
@@ -349,131 +413,202 @@ impl DbTree {
     fn all_lines(&self, cache: &MetadataCache) -> Vec<TreeLine> {
         let mut out = Vec::new();
         for c in &self.connections {
-            let id = c.id.as_str();
-            let push = |out: &mut Vec<TreeLine>, row: TreeRow| {
-                out.push(TreeLine {
-                    row,
-                    conn: id.to_string(),
-                })
-            };
             let ckey = NodeKey::Conn(c.id.clone());
             let icon = if c.production { "●" } else { "" };
             let open = self.expanded.contains(&ckey);
-            push(&mut out, self.node(ckey, 0, c.name.clone(), icon));
-            let Some(schemas) = cache.schemas(id).filter(|_| open) else {
+            out.push(TreeLine {
+                row: self.node(ckey, 0, c.name.clone(), icon),
+                conn: c.id.clone(),
+                database: None,
+            });
+            if !open {
+                continue;
+            }
+            if !has_database_level(c) {
+                self.schema_lines(&mut out, cache, &MetaKey::new(&c.id, None), 1);
+                continue;
+            }
+            let Some(dbs) = cache.databases(&c.id) else {
                 continue;
             };
-            for s in schemas {
-                let skey = NodeKey::Schema {
+            for (db, default) in databases_in_order(dbs, default_database(c).as_deref()) {
+                let dkey = NodeKey::Database {
                     conn: c.id.clone(),
-                    schema: s.name.clone(),
+                    database: db.to_owned(),
                 };
-                let open = self.expanded.contains(&skey);
-                push(&mut out, self.node(skey, 1, s.name.clone(), ""));
-                let Some(tables) = cache.tables(id, &s.name).filter(|_| open) else {
-                    continue;
+                let open = self.expanded.contains(&dkey);
+                let label = if default {
+                    format!("{db} *")
+                } else {
+                    db.to_owned()
                 };
-                for t in tables {
-                    let tkey = NodeKey::Table {
-                        conn: c.id.clone(),
-                        schema: s.name.clone(),
-                        table: t.name.clone(),
-                    };
-                    let open = self.expanded.contains(&tkey);
-                    let label = match t.kind {
-                        crate::db::types::TableType::Table => t.name.clone(),
-                        crate::db::types::TableType::View => {
-                            format!("{} {}", t.name, tr(Msg::ViewSuffix))
-                        }
-                    };
-                    push(&mut out, self.node(tkey, 2, label, ""));
-                    let Some(detail) = cache.table(id, &s.name, &t.name).filter(|_| open) else {
-                        continue;
-                    };
-                    for folder in [FolderKind::Columns, FolderKind::Keys, FolderKind::Indexes] {
-                        let fkey = NodeKey::Folder {
-                            conn: c.id.clone(),
-                            schema: s.name.clone(),
-                            table: t.name.clone(),
-                            folder,
-                        };
-                        let open = self.expanded.contains(&fkey);
-                        let name = match folder {
-                            FolderKind::Columns => tr(Msg::FolderColumns),
-                            FolderKind::Keys => tr(Msg::FolderKeys),
-                            FolderKind::Indexes => tr(Msg::FolderIndexes),
-                        };
-                        push(&mut out, self.node(fkey, 3, name.to_string(), ""));
-                        if !open {
-                            continue;
-                        }
-                        for (label, icon) in folder_leaves(folder, detail) {
-                            push(&mut out, Self::leaf(4, label, icon));
-                        }
-                    }
+                out.push(TreeLine {
+                    row: self.node(dkey, 1, label, ""),
+                    conn: c.id.clone(),
+                    database: Some(db.to_owned()),
+                });
+                if open {
+                    self.schema_lines(&mut out, cache, &MetaKey::new(&c.id, Some(db)), 2);
                 }
             }
         }
         out
     }
 
+    /// The schemas of the worker of `key` (at nesting `depth`) and, as far
+    /// as they are expanded, their tables and table folders.
+    fn schema_lines(
+        &self,
+        out: &mut Vec<TreeLine>,
+        cache: &MetadataCache,
+        key: &MetaKey,
+        depth: usize,
+    ) {
+        let Some(schemas) = cache.schemas(key) else {
+            return;
+        };
+        let mut push = |row: TreeRow| {
+            out.push(TreeLine {
+                row,
+                conn: key.conn.clone(),
+                database: key.database.clone(),
+            })
+        };
+        for s in schemas {
+            let skey = NodeKey::Schema {
+                conn: key.conn.clone(),
+                database: key.database.clone(),
+                schema: s.name.clone(),
+            };
+            let open = self.expanded.contains(&skey);
+            push(self.node(skey, depth, s.name.clone(), ""));
+            let Some(tables) = cache.tables(key, &s.name).filter(|_| open) else {
+                continue;
+            };
+            for t in tables {
+                let tkey = NodeKey::Table {
+                    conn: key.conn.clone(),
+                    database: key.database.clone(),
+                    schema: s.name.clone(),
+                    table: t.name.clone(),
+                };
+                let open = self.expanded.contains(&tkey);
+                let label = match t.kind {
+                    crate::db::types::TableType::Table => t.name.clone(),
+                    crate::db::types::TableType::View => {
+                        format!("{} {}", t.name, tr(Msg::ViewSuffix))
+                    }
+                };
+                push(self.node(tkey, depth + 1, label, ""));
+                let Some(detail) = cache.table(key, &s.name, &t.name).filter(|_| open) else {
+                    continue;
+                };
+                for folder in [FolderKind::Columns, FolderKind::Keys, FolderKind::Indexes] {
+                    let fkey = NodeKey::Folder {
+                        conn: key.conn.clone(),
+                        database: key.database.clone(),
+                        schema: s.name.clone(),
+                        table: t.name.clone(),
+                        folder,
+                    };
+                    let open = self.expanded.contains(&fkey);
+                    let name = match folder {
+                        FolderKind::Columns => tr(Msg::FolderColumns),
+                        FolderKind::Keys => tr(Msg::FolderKeys),
+                        FolderKind::Indexes => tr(Msg::FolderIndexes),
+                    };
+                    push(self.node(fkey, depth + 2, name.to_string(), ""));
+                    if !open {
+                        continue;
+                    }
+                    for (label, icon) in folder_leaves(folder, detail) {
+                        push(Self::leaf(depth + 3, label, icon));
+                    }
+                }
+            }
+        }
+    }
+
     /// Expands or collapses a node. Expanding a node whose data is not in
-    /// `cache` returns the connection id and the request to send, and marks
-    /// the node as loading.
+    /// `cache` returns the worker to ask (connection and database) and the
+    /// request to send, and marks the node as loading.
     pub fn toggle(
         &mut self,
         key: &NodeKey,
         cache: &MetadataCache,
-    ) -> Option<(String, MetadataRequest)> {
+    ) -> Option<(MetaKey, MetadataRequest)> {
         if self.expanded.remove(key) {
             return None;
         }
         self.expanded.insert(key.clone());
-        let request = match key {
-            NodeKey::Conn(c) => cache
-                .schemas(c)
-                .is_none()
-                .then_some(MetadataRequest::Schemas),
-            NodeKey::Schema { conn, schema } => {
-                cache
-                    .tables(conn, schema)
-                    .is_none()
-                    .then(|| MetadataRequest::Tables {
-                        schema: schema.clone(),
-                    })
+        let (meta, request) = match key {
+            NodeKey::Conn(c) => match self.config(c) {
+                Some(cfg) if has_database_level(cfg) => (
+                    MetaKey::home(cfg),
+                    cache
+                        .databases(c)
+                        .is_none()
+                        .then_some(MetadataRequest::Databases),
+                ),
+                _ => {
+                    let meta = MetaKey::new(c, None);
+                    let missing = cache.schemas(&meta).is_none();
+                    (meta, missing.then_some(MetadataRequest::Schemas))
+                }
+            },
+            NodeKey::Database { conn, database } => {
+                let meta = MetaKey::new(conn, Some(database));
+                let missing = cache.schemas(&meta).is_none();
+                (meta, missing.then_some(MetadataRequest::Schemas))
+            }
+            NodeKey::Schema {
+                conn,
+                database,
+                schema,
+            } => {
+                let meta = MetaKey::new(conn, database.as_deref());
+                let missing = cache.tables(&meta, schema).is_none();
+                let request = MetadataRequest::Tables {
+                    schema: schema.clone(),
+                };
+                (meta, missing.then_some(request))
             }
             NodeKey::Table {
                 conn,
+                database,
                 schema,
                 table,
-            } => cache
-                .table(conn, schema, table)
-                .is_none()
-                .then(|| MetadataRequest::Table {
+            } => {
+                let meta = MetaKey::new(conn, database.as_deref());
+                let missing = cache.table(&meta, schema, table).is_none();
+                let request = MetadataRequest::Table {
                     schema: schema.clone(),
                     table: table.clone(),
-                }),
-            NodeKey::Folder { .. } => None,
-        }?;
+                };
+                (meta, missing.then_some(request))
+            }
+            NodeKey::Folder { .. } => return None,
+        };
+        let request = request?;
         if !self.loading.insert(key.clone()) {
             return None; // already requested
         }
         self.errors.remove(key);
-        Some((key.conn().to_string(), request))
+        Some((meta, request))
     }
 
-    /// Records the outcome of a metadata request for `conn`.
+    /// Records the outcome of a metadata request to the worker of `key`.
     ///
     /// Success clears the node's loading flag (the data itself lives in the
     /// [`MetadataCache`]). A failure is attached to that node only, which is
     /// collapsed again so that expanding retries.
     pub fn on_metadata(
         &mut self,
-        conn: &str,
+        key: &MetaKey,
         request: &MetadataRequest,
         result: &Result<MetadataResponse, DbError>,
     ) {
-        let Some(key) = request_node(conn, request) else {
+        let Some(key) = self.request_node(key, request) else {
             return;
         };
         self.loading.remove(&key);
@@ -491,19 +626,33 @@ impl DbTree {
     /// Forgets a request that will not be answered (its connection was
     /// given up): the node stops loading and collapses, without an error,
     /// so expanding it asks again.
-    pub fn abandon(&mut self, conn: &str, request: &MetadataRequest) {
-        if let Some(key) = request_node(conn, request) {
+    pub fn abandon(&mut self, key: &MetaKey, request: &MetadataRequest) {
+        if let Some(key) = self.request_node(key, request) {
             self.loading.remove(&key);
             self.expanded.remove(&key);
         }
     }
 
-    /// Marks a connection as failed (e.g. it could not be opened).
-    pub fn set_conn_error(&mut self, conn: &str, message: String) {
-        let key = NodeKey::Conn(conn.to_string());
-        self.loading.remove(&key);
-        self.expanded.remove(&key);
-        self.errors.insert(key, message);
+    /// Marks the metadata worker of `key` as failed (it could not connect,
+    /// or lost its connection): its nodes stop loading, and the error goes
+    /// on its database node, or on the connection when the worker serves
+    /// the whole connection (no database level) or was listing its
+    /// databases.
+    pub fn set_meta_error(&mut self, key: &MetaKey, message: String) {
+        let conn = NodeKey::Conn(key.conn.clone());
+        let listing = self.loading.contains(&conn)
+            && self.config(&key.conn).map(MetaKey::home).as_ref() == Some(key);
+        let node = match &key.database {
+            Some(db) if self.has_level(&key.conn) && !listing => NodeKey::Database {
+                conn: key.conn.clone(),
+                database: db.clone(),
+            },
+            _ => conn,
+        };
+        self.loading.retain(|k| !k.in_scope(key));
+        self.loading.remove(&node);
+        self.expanded.remove(&node);
+        self.errors.insert(node, message);
     }
 
     /// Moves the selection by `delta`, clamped to the visible rows.
@@ -535,7 +684,7 @@ impl DbTree {
 
     fn toggle_action(&mut self, key: Option<&NodeKey>, cache: &MetadataCache) -> DbTreeAction {
         match key.and_then(|k| self.toggle(k, cache)) {
-            Some((conn, request)) => DbTreeAction::Request { conn, request },
+            Some((key, request)) => DbTreeAction::Request { key, request },
             None => DbTreeAction::None,
         }
     }
@@ -545,6 +694,17 @@ impl DbTree {
         let lines = self.lines(cache);
         let idx = self.resolve(&lines);
         lines.get(idx).map(|l| l.conn.clone())
+    }
+
+    /// The connection and database the selected row belongs to
+    /// (`database: None` on a connection row and under engines without a
+    /// database level): what `Reload` reloads.
+    pub fn selected_meta_key(&self, cache: &MetadataCache) -> Option<MetaKey> {
+        let lines = self.lines(cache);
+        let idx = self.resolve(&lines);
+        lines
+            .get(idx)
+            .map(|l| MetaKey::new(&l.conn, l.database.as_deref()))
     }
 
     /// Applies a navigation move; `page` is the number of visible rows.
@@ -696,6 +856,17 @@ impl Widget for DbTreePanel<'_> {
     }
 }
 
+/// The databases in tree order: the default one (when listed) first,
+/// flagged, then the others as listed.
+fn databases_in_order<'a>(dbs: &'a [String], default: Option<&str>) -> Vec<(&'a str, bool)> {
+    let is_default = |d: &str| Some(d) == default;
+    dbs.iter()
+        .filter(|d| is_default(d))
+        .chain(dbs.iter().filter(|d| !is_default(d)))
+        .map(|d| (d.as_str(), is_default(d)))
+        .collect()
+}
+
 fn folder_leaves(
     folder: FolderKind,
     d: &crate::db::types::TableDetail,
@@ -758,7 +929,7 @@ mod tests {
     use crate::db::worker::{MetadataRequest, MetadataResponse};
     use crate::db::DbError;
     use crate::i18n::{self, tr, trf, Locale, Msg};
-    use crate::metadata::MetadataCache;
+    use crate::metadata::{MetaKey, MetadataCache};
 
     fn conn() -> ConnectionConfig {
         ConnectionConfig {
@@ -773,18 +944,24 @@ mod tests {
         }
     }
 
+    fn mk() -> MetaKey {
+        MetaKey::new("c1", None)
+    }
+
     fn ckey() -> NodeKey {
         NodeKey::Conn("c1".into())
     }
     fn skey() -> NodeKey {
         NodeKey::Schema {
             conn: "c1".into(),
+            database: None,
             schema: "main".into(),
         }
     }
     fn tkey() -> NodeKey {
         NodeKey::Table {
             conn: "c1".into(),
+            database: None,
             schema: "main".into(),
             table: "orders".into(),
         }
@@ -792,6 +969,7 @@ mod tests {
     fn fkey(folder: FolderKind) -> NodeKey {
         NodeKey::Folder {
             conn: "c1".into(),
+            database: None,
             schema: "main".into(),
             table: "orders".into(),
             folder,
@@ -843,7 +1021,7 @@ mod tests {
     }
 
     fn feed(tree: &mut DbTree, cache: &mut MetadataCache, resp: MetadataResponse) {
-        cache.apply("c1", resp.clone());
+        cache.apply(&mk(), resp.clone());
         let req = match &resp {
             MetadataResponse::Schemas(_) => MetadataRequest::Schemas,
             MetadataResponse::Tables { schema, .. } => MetadataRequest::Tables {
@@ -851,7 +1029,7 @@ mod tests {
             },
             _ => unreachable!("test helper"),
         };
-        tree.on_metadata("c1", &req, &Ok(resp));
+        tree.on_metadata(&mk(), &req, &Ok(resp));
     }
 
     fn labels(tree: &DbTree, cache: &MetadataCache) -> Vec<String> {
@@ -866,7 +1044,7 @@ mod tests {
         tree.set_connections(&[conn()]);
         assert_eq!(
             tree.toggle(&ckey(), &cache),
-            Some(("c1".to_string(), MetadataRequest::Schemas))
+            Some((mk(), MetadataRequest::Schemas))
         );
         assert!(tree.rows(&cache)[0].loading);
         feed(
@@ -882,7 +1060,7 @@ mod tests {
         assert_eq!(
             tree.toggle(&skey(), &cache),
             Some((
-                "c1".to_string(),
+                mk(),
                 MetadataRequest::Tables {
                     schema: "main".into()
                 }
@@ -897,19 +1075,19 @@ mod tests {
         let mut cache = MetadataCache::default();
         tree.set_connections(&[conn()]);
         cache.apply(
-            "c1",
+            &mk(),
             MetadataResponse::Schemas(vec![SchemaInfo {
                 name: "main".into(),
             }]),
         );
         cache.apply(
-            "c1",
+            &mk(),
             MetadataResponse::Tables {
                 schema: "main".into(),
                 tables: vec![info("orders", TableType::Table), info("v", TableType::View)],
             },
         );
-        cache.apply("c1", MetadataResponse::Table(orders()));
+        cache.apply(&mk(), MetadataResponse::Table(orders()));
         for k in [
             ckey(),
             skey(),
@@ -945,13 +1123,13 @@ mod tests {
         let mut cache = MetadataCache::default();
         tree.set_connections(&[conn()]);
         cache.apply(
-            "c1",
+            &mk(),
             MetadataResponse::Schemas(vec![SchemaInfo {
                 name: "main".into(),
             }]),
         );
         cache.apply(
-            "c1",
+            &mk(),
             MetadataResponse::Tables {
                 schema: "main".into(),
                 tables: vec![info("orders", TableType::Table)],
@@ -962,7 +1140,7 @@ mod tests {
         assert_eq!(
             tree.toggle(&tkey(), &cache),
             Some((
-                "c1".to_string(),
+                mk(),
                 MetadataRequest::Table {
                     schema: "main".into(),
                     table: "orders".into()
@@ -978,7 +1156,7 @@ mod tests {
         tree.set_connections(&[conn()]);
         tree.toggle(&ckey(), &cache);
         tree.on_metadata(
-            "c1",
+            &mk(),
             &MetadataRequest::Schemas,
             &Err(DbError::Connect("no such file".into())),
         );
@@ -1029,7 +1207,7 @@ mod tests {
         assert_eq!(
             tree.toggle_selected(&cache),
             DbTreeAction::Request {
-                conn: "c1".into(),
+                key: mk(),
                 request: MetadataRequest::Schemas
             }
         );
@@ -1041,13 +1219,13 @@ mod tests {
         let mut cache = MetadataCache::default();
         tree.set_connections(&[conn()]);
         cache.apply(
-            "c1",
+            &mk(),
             MetadataResponse::Schemas(vec![SchemaInfo {
                 name: "main".into(),
             }]),
         );
         cache.apply(
-            "c1",
+            &mk(),
             MetadataResponse::Tables {
                 schema: "main".into(),
                 tables: vec![info("orders", TableType::Table), info("v", TableType::View)],
@@ -1071,7 +1249,7 @@ mod tests {
         assert_eq!(
             go(&mut tree, Nav::Right),
             DbTreeAction::Request {
-                conn: "c1".into(),
+                key: mk(),
                 request: MetadataRequest::Table {
                     schema: "main".into(),
                     table: "orders".into()
@@ -1130,7 +1308,7 @@ mod tests {
         let mut cache = MetadataCache::default();
         tree.set_connections(&[conn()]);
         cache.apply(
-            "c1",
+            &mk(),
             MetadataResponse::Schemas(vec![SchemaInfo {
                 name: "main".into(),
             }]),
@@ -1138,7 +1316,7 @@ mod tests {
         tree.toggle(&ckey(), &cache);
         tree.toggle(&skey(), &cache); // Tables{main} loading
         cache.apply(
-            "c1",
+            &mk(),
             MetadataResponse::Tables {
                 schema: "main".into(),
                 tables: vec![info("orders", TableType::Table)],
@@ -1148,7 +1326,7 @@ mod tests {
         tree.loading.insert(tkey());
         tree.expanded.insert(tkey());
         tree.on_metadata(
-            "c1",
+            &mk(),
             &MetadataRequest::Table {
                 schema: "main".into(),
                 table: "orders".into(),
@@ -1166,7 +1344,7 @@ mod tests {
             tables: vec![],
         };
         tree.on_metadata(
-            "c1",
+            &mk(),
             &MetadataRequest::Tables {
                 schema: "main".into(),
             },
@@ -1203,8 +1381,12 @@ mod tests {
         let resp = MetadataResponse::Schemas(vec![SchemaInfo {
             name: "main".into(),
         }]);
-        cache.apply("a", resp.clone());
-        tree.on_metadata("a", &MetadataRequest::Schemas, &Ok(resp));
+        cache.apply(&MetaKey::new("a", None), resp.clone());
+        tree.on_metadata(
+            &MetaKey::new("a", None),
+            &MetadataRequest::Schemas,
+            &Ok(resp),
+        );
         assert_eq!(tree.rows(&cache).len(), 3);
         assert_eq!(
             tree.rows(&cache)[tree.selected_index(&cache)].key,
@@ -1228,13 +1410,13 @@ mod tests {
         let mut cache = MetadataCache::default();
         tree.set_connections(&[conn()]);
         cache.apply(
-            "c1",
+            &mk(),
             MetadataResponse::Schemas(vec![SchemaInfo {
                 name: "main".into(),
             }]),
         );
         cache.apply(
-            "c1",
+            &mk(),
             MetadataResponse::Tables {
                 schema: "main".into(),
                 tables: vec![
@@ -1262,5 +1444,246 @@ mod tests {
         assert!(tree.filter.is_none());
         assert_eq!(labels(&tree, &cache).len(), 4);
         assert_eq!(tree.selected_index(&cache), 2);
+    }
+
+    fn pg_conn() -> ConnectionConfig {
+        ConnectionConfig {
+            id: "pg".into(),
+            name: "PG".into(),
+            kind: DriverKind::Postgres,
+            production: false,
+            transactions: TxDefault::Default,
+            params: ConnectionParams::Network {
+                host: "db".into(),
+                port: 5432,
+                user: "me".into(),
+                database: Some("app".into()),
+                password: Default::default(),
+                tls: Default::default(),
+                tls_ca: None,
+            },
+        }
+    }
+
+    #[test]
+    fn postgres_shows_database_level() {
+        i18n::init(Locale::PtBr);
+        let mut tree = DbTree::default();
+        let mut cache = MetadataCache::default();
+        tree.set_connections(&[pg_conn()]);
+        let pg = NodeKey::Conn("pg".into());
+        let app = MetaKey::new("pg", Some("app"));
+        let other = MetaKey::new("pg", Some("other"));
+        // Expanding the connection asks the default database's worker for
+        // the list of databases.
+        assert_eq!(
+            tree.toggle(&pg, &cache),
+            Some((app.clone(), MetadataRequest::Databases))
+        );
+        let dbs = MetadataResponse::Databases(vec!["other".into(), "app".into()]);
+        cache.apply(&app, dbs.clone());
+        tree.on_metadata(&app, &MetadataRequest::Databases, &Ok(dbs));
+        // The default database comes first, marked.
+        assert_eq!(labels(&tree, &cache), ["PG", "app *", "other"]);
+        let rows = tree.rows(&cache);
+        assert!(!rows[0].loading);
+        assert_eq!(rows[1].depth, 1);
+        let other_node = NodeKey::Database {
+            conn: "pg".into(),
+            database: "other".into(),
+        };
+        assert_eq!(rows[2].key, Some(other_node.clone()));
+        // Expanding a database asks that database's worker for schemas.
+        tree.move_selection(2, &cache);
+        assert_eq!(
+            tree.toggle_selected(&cache),
+            DbTreeAction::Request {
+                key: other.clone(),
+                request: MetadataRequest::Schemas
+            }
+        );
+        assert!(tree.rows(&cache)[2].loading);
+        let schemas = MetadataResponse::Schemas(vec![SchemaInfo {
+            name: "public".into(),
+        }]);
+        cache.apply(&other, schemas.clone());
+        tree.on_metadata(&other, &MetadataRequest::Schemas, &Ok(schemas));
+        assert_eq!(labels(&tree, &cache), ["PG", "app *", "other", "public"]);
+        let public = NodeKey::Schema {
+            conn: "pg".into(),
+            database: Some("other".into()),
+            schema: "public".into(),
+        };
+        assert_eq!(tree.rows(&cache)[3].key, Some(public.clone()));
+        assert_eq!(tree.rows(&cache)[3].depth, 2);
+        assert_eq!(
+            tree.toggle(&public, &cache),
+            Some((
+                other.clone(),
+                MetadataRequest::Tables {
+                    schema: "public".into()
+                }
+            ))
+        );
+        // The same schema in the default database is another node.
+        cache.apply(
+            &app,
+            MetadataResponse::Schemas(vec![SchemaInfo {
+                name: "public".into(),
+            }]),
+        );
+        let app_node = NodeKey::Database {
+            conn: "pg".into(),
+            database: "app".into(),
+        };
+        assert_eq!(tree.toggle(&app_node, &cache), None);
+        assert_eq!(
+            labels(&tree, &cache),
+            ["PG", "app *", "public", "other", "public"]
+        );
+        // The selection follows the row, and reload targets its database.
+        assert_eq!(tree.selected_meta_key(&cache), Some(other.clone()));
+        tree.move_selection(-10, &cache);
+        assert_eq!(
+            tree.selected_meta_key(&cache),
+            Some(MetaKey::new("pg", None))
+        );
+        // A failed worker marks its database, not the connection.
+        tree.set_meta_error(&other, "boom".into());
+        let rows = tree.rows(&cache);
+        let o = rows
+            .iter()
+            .find(|r| r.key == Some(other_node.clone()))
+            .unwrap();
+        assert_eq!(o.error.as_deref(), Some("boom"));
+        assert!(!o.expanded);
+        assert!(rows[0].error.is_none());
+        // The filter keeps the database of a match.
+        tree.begin_filter();
+        for c in "pub".chars() {
+            let k = KeyEvent::new(
+                crossterm::event::KeyCode::Char(c),
+                crossterm::event::KeyModifiers::NONE,
+            );
+            tree.filter_key(&k, &cache);
+        }
+        assert_eq!(labels(&tree, &cache), ["PG", "app *", "public"]);
+    }
+
+    #[test]
+    fn postgres_database_reset_keeps_the_others() {
+        let mut tree = DbTree::default();
+        let mut cache = MetadataCache::default();
+        tree.set_connections(&[pg_conn()]);
+        let app = MetaKey::new("pg", Some("app"));
+        let other = MetaKey::new("pg", Some("other"));
+        cache.apply(
+            &app,
+            MetadataResponse::Databases(vec!["app".into(), "other".into()]),
+        );
+        let public = MetadataResponse::Schemas(vec![SchemaInfo {
+            name: "public".into(),
+        }]);
+        cache.apply(&app, public.clone());
+        cache.apply(&other, public);
+        tree.toggle(&NodeKey::Conn("pg".into()), &cache);
+        for db in ["app", "other"] {
+            tree.toggle(
+                &NodeKey::Database {
+                    conn: "pg".into(),
+                    database: db.into(),
+                },
+                &cache,
+            );
+        }
+        assert_eq!(labels(&tree, &cache).len(), 5);
+        tree.reset_database("pg", "other");
+        assert_eq!(labels(&tree, &cache), ["PG", "app *", "public", "other"]);
+        // A connection-level failure of the default worker while the
+        // databases load goes on the connection.
+        tree.reset_conn("pg");
+        cache.clear_conn("pg");
+        assert!(tree.toggle(&NodeKey::Conn("pg".into()), &cache).is_some());
+        tree.set_meta_error(&app, "down".into());
+        let rows = tree.rows(&cache);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].error.as_deref(), Some("down"));
+        assert!(!rows[0].loading && !rows[0].expanded);
+    }
+
+    #[test]
+    fn sqlite_tree_unchanged() {
+        i18n::init(Locale::PtBr);
+        let mut tree = DbTree::default();
+        let mut cache = MetadataCache::default();
+        let mut prod = conn_with_id("c2");
+        prod.name = "Prod".into();
+        prod.production = true;
+        tree.set_connections(&[conn(), prod]);
+        cache.apply(
+            &mk(),
+            MetadataResponse::Schemas(vec![SchemaInfo {
+                name: "main".into(),
+            }]),
+        );
+        cache.apply(
+            &mk(),
+            MetadataResponse::Tables {
+                schema: "main".into(),
+                tables: vec![info("orders", TableType::Table), info("v", TableType::View)],
+            },
+        );
+        cache.apply(&mk(), MetadataResponse::Table(orders()));
+        for k in [
+            ckey(),
+            skey(),
+            tkey(),
+            fkey(FolderKind::Columns),
+            fkey(FolderKind::Keys),
+            fkey(FolderKind::Indexes),
+        ] {
+            assert_eq!(tree.toggle(&k, &cache), None);
+        }
+        assert_eq!(
+            tree.toggle(&NodeKey::Conn("c2".into()), &cache),
+            Some((MetaKey::new("c2", None), MetadataRequest::Schemas))
+        );
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 44, 18);
+        let mut buf = Buffer::empty(area);
+        DbTreePanel {
+            state: &tree,
+            cache: &cache,
+            focused: true,
+            theme: &theme,
+        }
+        .render(area, &mut buf);
+        let text: Vec<String> = (0..18)
+            .map(|y| (0..44).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect();
+        // The rendering of a SQLite tree before the database level existed.
+        let want = [
+            "╭ Bancos ──────────────────────────────────╮",
+            "│▾ Local                                   │",
+            "│  ▾ main                                  │",
+            "│    ▾ orders                              │",
+            "│      ▾ colunas                           │",
+            "│          🔑  id  INTEGER                  │",
+            "│          customer_id  INTEGER            │",
+            "│      ▾ chaves                            │",
+            "│          🔑  PK (id)                      │",
+            "│          FK customer_id → customers.id   │",
+            "│      ▾ índices                           │",
+            "│          idx_orders_customer (customer_id│",
+            "│    ▸ v (view)                            │",
+            "│▾ ● Prod carregando…                      │",
+            "│                                          │",
+            "│                                          │",
+            "│                                          │",
+            "╰──────────────────────────────────────────╯",
+        ];
+        assert_eq!(text, want);
+        let depths: Vec<usize> = tree.rows(&cache).iter().map(|r| r.depth).collect();
+        assert_eq!(depths, [0, 1, 2, 3, 4, 4, 3, 4, 4, 3, 4, 2, 0]);
     }
 }
