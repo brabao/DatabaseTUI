@@ -41,7 +41,7 @@ use super::{CancelHandle, ConnectTarget, DbError, Driver, Release, Session};
 use crate::config::connections::{ConnectionParams, TlsMode};
 use crate::i18n::Msg;
 use crate::secrets::Secret;
-use crate::sql::{classify, tokenize, Dialect, TokenKind};
+use crate::sql::{classify, Dialect};
 
 /// Rows per [`SinkMsg::Rows`] batch.
 const BATCH_SIZE: usize = 100;
@@ -366,14 +366,9 @@ async fn stream(
     })
 }
 
-/// The upper-cased keywords and identifiers of `sql`, in order (strings,
-/// quoted identifiers and comments left out).
+/// The upper-cased keywords and identifiers of `sql`, in order.
 fn words(sql: &str) -> Vec<String> {
-    tokenize(sql, Dialect::Postgres)
-        .into_iter()
-        .filter(|t| matches!(t.kind, TokenKind::Keyword | TokenKind::Identifier))
-        .map(|t| sql[t.start..t.end].to_ascii_uppercase())
-        .collect()
+    net::words(sql, Dialect::Postgres)
 }
 
 /// Whether `sql`, of kind `kind`, may produce a result set that came back

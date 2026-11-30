@@ -292,13 +292,15 @@ fn odd_values_and_multi_results() {
         for t in targets() {
             let mut s = open(&t).await;
             // A bit-value literal is a binary string; geometry comes as
-            // WKB, shown in hex.
-            let row = one_row(&mut s, "select b'101', st_geomfromtext('POINT(1 2)')").await;
+            // SRID + WKB, always shown in hex (even when, as for POINT(2 3),
+            // the bytes happen to be valid UTF-8).
+            let row = one_row(&mut s, "select b'101', st_geomfromtext('POINT(2 3)')").await;
             assert_eq!(row[0], Value::Bytes(vec![5]), "{}", t.name);
-            assert!(
-                matches!(&row[1], Value::Other(h) if h.starts_with("0x") && h.len() == 2 + 2 * 25),
-                "{:?}",
-                row[1]
+            assert_eq!(
+                row[1],
+                Value::Other("0x00000000010100000000000000000000400000000000000840".into()),
+                "{}",
+                t.name
             );
             // TINYINT(1) stays an integer, as the server says; BIT shows in
             // hex; text in a `_bin` collation is text, a BLOB bytes.
@@ -369,6 +371,50 @@ fn odd_values_and_multi_results() {
             assert_eq!(one_row(&mut s, "select 3").await, [Value::Int(3)]);
             let (_, _, summary) = run(&mut s, "select 4").await.unwrap();
             assert_eq!(summary.extra_results, 0);
+        }
+    });
+}
+
+/// The `Level`, `Code` and `Message` rows of `SHOW WARNINGS`.
+async fn warnings(s: &mut Box<dyn Session>) -> Vec<Vec<Value>> {
+    query(s, "show warnings").await.unwrap().1
+}
+
+#[test]
+fn server_diagnostics_kept() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            let mut s = open(&t).await;
+            // A query with rows: its warning is there to read.
+            query(&mut s, "select cast('abc' as signed)").await.unwrap();
+            let w = warnings(&mut s).await;
+            assert!(
+                matches!(&w[..], [r] if r[2].display().contains("Truncated")),
+                "{}: {w:?}",
+                t.name
+            );
+            // A statement without a result set: nothing runs after it that
+            // would replace its warning.
+            query(&mut s, "do cast('abc' as signed)").await.unwrap();
+            let w = warnings(&mut s).await;
+            assert!(
+                matches!(&w[..], [r] if r[2].display().contains("Truncated")),
+                "{}: {w:?}",
+                t.name
+            );
+            // Nor an error of a prepare the server refuses (1295 for
+            // `USE`). Whether `USE` and `SET` clear the earlier warning is
+            // the server's business (MariaDB keeps it after `USE`).
+            for sql in ["use dbtui", "set @x = 1"] {
+                query(&mut s, sql).await.unwrap();
+                let w = warnings(&mut s).await;
+                assert!(
+                    w.iter().all(|r| r[0] != Value::Text("Error".into())),
+                    "{}: {sql}: {w:?}",
+                    t.name
+                );
+            }
         }
     });
 }

@@ -43,24 +43,36 @@ use super::{CancelHandle, ConnectTarget, DbError, Driver, Release, Session};
 use crate::config::connections::{ConnectionParams, TlsMode};
 use crate::i18n::Msg;
 use crate::secrets::Secret;
-use crate::sql::{classify, tokenize, Dialect, TokenKind};
+use crate::sql::{classify, Dialect};
 
 /// Rows per [`SinkMsg::Rows`] batch.
 const BATCH_SIZE: usize = 100;
 /// `ER_ACCESS_DENIED_ERROR`: rejected credentials.
 const ACCESS_DENIED: u16 = 1045;
-/// `ER_QUERY_INTERRUPTED`: the statement was stopped by `KILL QUERY` (or
-/// a `KILL` of the connection).
-const QUERY_INTERRUPTED: u16 = 1317;
-/// Error numbers that mean the connection is gone: the client's
-/// `CR_SERVER_GONE_ERROR` (2006) and `CR_SERVER_LOST` (2013), and the
-/// server's shutdown (1053), killed connection (1927) and idle timeout
-/// (4031, MySQL 8.0.24+).
-const CONNECTION_LOST: [u16; 5] = [2006, 2013, 1053, 1927, 4031];
+/// What a statement stopped by `KILL QUERY` fails with:
+/// `ER_QUERY_INTERRUPTED` (1317), or `ER_FILSORT_ABORT` (1028, "Sort
+/// aborted") when the kill landed in a sort.
+const INTERRUPTED: [u16; 2] = [1317, 1028];
+/// Error numbers that mean the connection is gone on both products: the
+/// client's `CR_SERVER_GONE_ERROR` (2006) and `CR_SERVER_LOST` (2013), and
+/// the server's shutdown (1053).
+const CONNECTION_LOST: [u16; 3] = [2006, 2013, 1053];
+/// MySQL's `ER_CLIENT_INTERACTION_TIMEOUT` (4031, 8.0.24+): the idle
+/// connection was closed. On MariaDB 4031 is
+/// `ER_REFERENCED_TRG_DOES_NOT_EXIST`, a plain statement error.
+const MYSQL_IDLE_TIMEOUT: u16 = 4031;
+/// MariaDB's `ER_CONNECTION_KILLED` (1927): a `KILL` of the connection.
+/// MySQL has no such server error.
+const MARIADB_CONNECTION_KILLED: u16 = 1927;
 /// Takes `IGNORE_SPACE` back out of the session's `sql_mode` unless the
 /// server's own mode has it: sqlx always connects with the
 /// `CLIENT_IGNORE_SPACE` capability, which adds it (and with it makes
 /// built-in function names such as `count` reserved words).
+///
+/// The server runs `init_connect` before this, so a mode it set stays,
+/// except an `IGNORE_SPACE` it added while the global mode has none: that
+/// one is taken out too (the handshake's and `init_connect`'s cannot be
+/// told apart).
 const DROP_IGNORE_SPACE: &str = "SET SESSION sql_mode = IF(\
      FIND_IN_SET('IGNORE_SPACE', @@GLOBAL.sql_mode), @@SESSION.sql_mode, \
      TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',IGNORE_SPACE,', ',')))";
@@ -186,9 +198,19 @@ fn connect_error(e: &sqlx::Error, secret: Option<&Secret>) -> DbError {
     DbError::Connect(net::redact(&e.to_string(), secret))
 }
 
-/// Whether `e` means the connection is gone.
-fn is_connection_lost(e: &sqlx::Error) -> bool {
-    net::is_connection_lost(e) || error_number(e).is_some_and(|n| CONNECTION_LOST.contains(&n))
+/// Whether `e`, from a session on `product`, means the connection is gone.
+fn is_connection_lost(e: &sqlx::Error, product: Product) -> bool {
+    net::is_connection_lost(e) || error_number(e).is_some_and(|n| lost_number(n, product))
+}
+
+/// Whether error number `n` on `product` means the connection is gone.
+fn lost_number(n: u16, product: Product) -> bool {
+    match (n, product) {
+        (n, _) if CONNECTION_LOST.contains(&n) => true,
+        (MYSQL_IDLE_TIMEOUT, Product::Mysql) => true,
+        (MARIADB_CONNECTION_KILLED, Product::Mariadb) => true,
+        _ => false,
+    }
 }
 
 impl net::SideConnect for MySqlConnection {
@@ -219,10 +241,9 @@ impl Driver for MySqlDriver {
     async fn connect(&self, target: &ConnectTarget) -> Result<Box<dyn Session>, DbError> {
         let mut conn = connect(target).await?;
         let secret = target.password.as_ref();
-        sqlx::raw_sql(DROP_IGNORE_SPACE)
-            .execute(&mut conn)
-            .await
-            .map_err(|e| connect_error(&e, secret))?;
+        // Best effort: a server that refuses it keeps the mode it gave
+        // (nothing is logged, and a lost connection fails the next query).
+        let _ = sqlx::raw_sql(DROP_IGNORE_SPACE).execute(&mut conn).await;
         // The handshake's version is `5.5.5-10.x` on MariaDB: ask instead.
         let row = sqlx::query("SELECT VERSION(), CAST(CONNECTION_ID() AS UNSIGNED), DATABASE()")
             .fetch_one(&mut conn)
@@ -267,8 +288,9 @@ enum Kind {
     Text(TextType),
     /// The bytes as they came.
     Bytes,
-    /// Bits (`BIT(n)`), shown in hex.
-    Bit,
+    /// Binary data shown in hex as [`Value::Other`]: bits (`BIT(n)`) and
+    /// geometry (SRID + WKB).
+    Hex,
 }
 
 /// The string types (character or binary, by collation).
@@ -311,8 +333,8 @@ fn kind_of(ty: &MySqlTypeInfo) -> Kind {
         "DATE" => Kind::Text(TextType::Date),
         "TIME" => Kind::Text(TextType::Time),
         "DATETIME" | "TIMESTAMP" => Kind::Text(TextType::Timestamp),
-        "BIT" => Kind::Bit,
-        "GEOMETRY" | "VECTOR" | "NULL" => Kind::Text(TextType::Other),
+        "BIT" | "GEOMETRY" => Kind::Hex,
+        "VECTOR" | "NULL" => Kind::Text(TextType::Other),
         n if STRING_TYPES.contains(&n) && is_binary(ty) => Kind::Bytes,
         // Character strings, ENUM and SET.
         _ => Kind::Text(TextType::Text),
@@ -355,7 +377,7 @@ fn hex(bytes: &[u8]) -> String {
 fn cell(kind: Kind, bytes: &[u8]) -> Value {
     match kind {
         Kind::Bytes => Value::Bytes(bytes.to_vec()),
-        Kind::Bit => Value::Other(hex(bytes)),
+        Kind::Hex => Value::Other(hex(bytes)),
         Kind::Text(t) => match std::str::from_utf8(bytes) {
             Ok(s) => net::text_value(t, s),
             Err(_) => Value::Other(hex(bytes)),
@@ -485,25 +507,48 @@ async fn stream(
     })
 }
 
-/// The upper-cased keywords and identifiers of `sql`, in order (strings,
-/// quoted identifiers and comments left out).
+/// The upper-cased keywords and identifiers of `sql`, in order.
 fn words(sql: &str) -> Vec<String> {
-    tokenize(sql, Dialect::Mysql)
-        .into_iter()
-        .filter(|t| matches!(t.kind, TokenKind::Keyword | TokenKind::Identifier))
-        .map(|t| sql[t.start..t.end].to_ascii_uppercase())
-        .collect()
+    net::words(sql, Dialect::Mysql)
+}
+
+/// Whether the words `w` of an unclassified statement start one that
+/// returns rows: `DESCRIBE`/`DESC`, `HELP`, `TABLE`, `HANDLER ... READ`,
+/// `XA RECOVER`, and `CHECK`/`ANALYZE`/`OPTIMIZE`/`REPAIR`/`CHECKSUM
+/// TABLE` (`ANALYZE` classifies as DDL here and never gets this far).
+/// Never `CALL`, whose result sets a prepare does not describe.
+fn returns_rows(w: &[String]) -> bool {
+    let at = |i: usize| w.get(i).map_or("", String::as_str);
+    match at(0) {
+        "DESCRIBE" | "DESC" | "HELP" | "TABLE" => true,
+        "HANDLER" => w.iter().any(|x| x == "READ"),
+        "XA" => at(1) == "RECOVER",
+        // `TABLE` may follow `NO_WRITE_TO_BINLOG` or `LOCAL`.
+        "CHECK" | "ANALYZE" | "OPTIMIZE" | "REPAIR" | "CHECKSUM" => w
+            .iter()
+            .skip(1)
+            .take(2)
+            .any(|x| x == "TABLE" || x == "TABLES"),
+        _ => false,
+    }
 }
 
 /// Whether `sql`, of kind `kind`, may produce a result set that came back
 /// empty, so its column list is worth a prepare: a query, an unclassified
-/// statement (`SHOW`, `EXPLAIN`, ...) other than `CALL` (whose result
-/// sets a prepare does not describe), or a write with `RETURNING`
-/// (MariaDB). Never plain DML, DDL or transaction control.
+/// statement that returns rows ([`returns_rows`]), or a write with
+/// `RETURNING` (MariaDB). Never plain DML, DDL, transaction control or any
+/// other statement.
+///
+/// The prepare replaces the server's diagnostics: after an empty result
+/// that got its columns this way, `@@warning_count` and `SHOW WARNINGS`
+/// describe the prepare, not the statement. Column headers in the grid are
+/// worth that for queries; every other statement keeps its diagnostics
+/// (its warnings, and no error of a prepare the server refuses, such as
+/// 1295 for `USE`).
 fn may_return_rows(sql: &str, kind: StatementKind) -> bool {
     match kind {
         StatementKind::Select => true,
-        StatementKind::Other => words(sql).first().is_none_or(|w| w != "CALL"),
+        StatementKind::Other => returns_rows(&words(sql)),
         StatementKind::Insert | StatementKind::Update | StatementKind::Delete => {
             words(sql).iter().any(|w| w == "RETURNING")
         }
@@ -536,7 +581,7 @@ impl MySqlSession {
     /// Maps an error of running `sql`.
     fn map_err(&self, e: sqlx::Error, sql: &str) -> DbError {
         let redact = |m: &str| net::redact(m, self.secret());
-        if is_connection_lost(&e) {
+        if is_connection_lost(&e, self.version.product) {
             let msg = match &e {
                 sqlx::Error::Database(db) => db.message().to_string(),
                 e => e.to_string(),
@@ -549,7 +594,7 @@ impl MySqlSession {
                 position: None,
             };
         };
-        if error_number(&e) == Some(QUERY_INTERRUPTED)
+        if error_number(&e).is_some_and(|n| INTERRUPTED.contains(&n))
             && self.cancel_requested.load(Ordering::SeqCst)
         {
             return DbError::Cancelled;
@@ -793,7 +838,7 @@ mod tests {
         // Binary data is taken as it is, never as PostgreSQL's `\x` hex.
         assert_eq!(cell(Kind::Bytes, b"\\x00"), Value::Bytes(b"\\x00".to_vec()));
         assert_eq!(
-            cell(Kind::Bit, &[0x01, 0xff]),
+            cell(Kind::Hex, &[0x01, 0xff]),
             Value::Other("0x01ff".into())
         );
         assert_eq!(
@@ -809,12 +854,52 @@ mod tests {
     #[test]
     fn describe_only_what_may_return_rows() {
         let may = |sql: &str| may_return_rows(sql, classify(sql, Dialect::Mysql));
-        assert!(may("select 1 from dual where false"));
-        assert!(may("show tables"));
-        assert!(may("delete from t returning id"));
-        assert!(!may("call p()"));
-        assert!(!may("delete from t"));
-        assert!(!may("create table t(id int)"));
-        assert!(!may("commit"));
+        for sql in [
+            "select 1 from dual where false",
+            "show tables",
+            "explain select 1",
+            "delete from t returning id",
+            "describe t",
+            "desc t",
+            "help 'select'",
+            "table t",
+            "handler h read first",
+            "xa recover",
+            "check table t",
+            "optimize no_write_to_binlog table t",
+            "repair local table t",
+            "checksum table t",
+        ] {
+            assert!(may(sql), "{sql}");
+        }
+        for sql in [
+            "call p()",
+            "do sleep(0)",
+            "set @x = 1",
+            "use dbtui",
+            "handler h open",
+            "xa start 'x'",
+            "flush status",
+            "kill query 1",
+            "delete from t",
+            "create table t(id int)",
+            "commit",
+        ] {
+            assert!(!may(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn connection_lost_numbers_by_product() {
+        for p in [Product::Mysql, Product::Mariadb] {
+            for n in [2006, 2013, 1053] {
+                assert!(lost_number(n, p), "{n} {p:?}");
+            }
+            assert!(!lost_number(1317, p));
+        }
+        assert!(lost_number(4031, Product::Mysql));
+        assert!(!lost_number(4031, Product::Mariadb));
+        assert!(lost_number(1927, Product::Mariadb));
+        assert!(!lost_number(1927, Product::Mysql));
     }
 }
