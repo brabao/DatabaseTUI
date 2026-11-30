@@ -22,8 +22,16 @@ path = "src/main.rs"
 [dependencies]
 ratatui = "0.30"
 crossterm = "0.29"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
+# 1.44: `task::coop::consume_budget` (the PostgreSQL driver's row loop).
+tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "sync", "time"] }
+# Network engines use rustls with the ring provider and the system's root
+# certificates (`tls = "verify-*"`), so the binary needs no OpenSSL.
+sqlx = { version = "0.9", default-features = false, features = [
+  "runtime-tokio",
+  "sqlite",
+  "postgres",
+  "tls-rustls-ring-native-roots",
+] }
 # Used directly for `sqlite3_interrupt`. Its version must be the one sqlx-sqlite
 # depends on: the crate declares `links = "sqlite3"`, so two versions in one
 # build fail to resolve. Bump it together with sqlx.

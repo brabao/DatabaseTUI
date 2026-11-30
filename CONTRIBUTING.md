@@ -24,6 +24,44 @@ cargo test
 
 All three must be clean. Update `CHANGELOG.md` under `[Unreleased]`.
 
+## Integration tests
+
+The PostgreSQL, MySQL and MariaDB drivers are tested against real servers in
+Docker (`tests/net_*.rs`). Without `DBTUI_IT=1` these tests print
+`skipped: set DBTUI_IT=1 (see CONTRIBUTING.md)` and pass, so `cargo test` needs no
+Docker. To run them you need Docker with the Compose plugin (2.23.1 or newer, for
+inline `configs`):
+
+```sh
+scripts/it.sh              # every server
+scripts/it.sh pg13 pg18    # only these services
+scripts/it.sh --down pg18  # stop the containers afterwards
+```
+
+The script starts the services of `compose.yaml` and waits for their health checks
+(`docker compose up -d --wait`), then runs `cargo test --test 'net_*'` with
+`DBTUI_IT=1` and `DBTUI_IT_SERVICES` set to the services it started (tests skip the
+servers not listed). It exits with the status of `cargo test`. The containers keep
+running between runs, so tests must be repeatable: create objects inside a
+transaction that is rolled back, or under names no other test uses.
+
+| Service | Image | Host port |
+|---|---|---|
+| `pg13` | `postgres:13` | 54313 |
+| `pg18` | `postgres:18` | 54318 |
+| `mysql80` | `mysql:8.0` | 33080 |
+| `mysql84` | `mysql:8.4` | 33084 |
+| `mariadb106` | `mariadb:10.6` | 33106 |
+| `mariadb114` | `mariadb:11.4` | 33114 |
+
+Every server has user `dbtui` and database `dbtui`; PostgreSQL also has a database
+`other`. The password, `p@ss:w/ord ção"'\`, mixes the characters that break naive
+quoting in URLs, shells and SQL (`tests/common/net.rs` has it as `PASSWORD`).
+PostgreSQL runs with TLS on, using the Debian "snakeoil" self-signed certificate that
+ships in the image: enough for `tls = "require"`, which does not verify the
+certificate. The CI job `integration` runs `scripts/it.sh --down` on every pull
+request and on `main`.
+
 ## Code conventions
 
 - Code, comments, rustdoc, commit messages and docs are written in English.
@@ -39,7 +77,8 @@ We use [Conventional Commits](https://www.conventionalcommits.org/): `feat:`,
 1. Fork the repository and create a branch.
 2. Make focused commits with tests.
 3. Open a pull request and fill in the template.
-4. CI (fmt, clippy, tests on Linux and macOS, cargo-deny) must pass.
+4. CI (fmt, clippy, tests on Linux and macOS, the integration tests, cargo-deny) must
+   pass.
 
 ## Adding a database driver
 
