@@ -291,11 +291,11 @@ impl App {
     /// Routes a worker event to the metadata worker or the tab that owns it.
     pub(super) fn on_session(&mut self, id: SessionId, ev: SessionEvent) {
         let connected = matches!(ev, SessionEvent::Connected { .. });
-        if let Some(conn) = self.meta_conn(id) {
+        if let Some(key) = self.meta_key(id) {
             if connected {
-                self.password_verified(&conn);
+                self.password_verified(&key.conn);
             }
-            self.on_meta_event(&conn, ev);
+            self.on_meta_event(&key, ev);
             return;
         }
         let Some(tab) = self.tabs.by_session(id) else {

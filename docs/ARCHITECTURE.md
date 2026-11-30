@@ -15,7 +15,7 @@ section numbers below refer to it.
 | `clipboard` | Internal clipboard, OSC 52 sequences (1,000,000 base64 byte cap) and the `arboard` system clipboard on its own thread |
 | `sql` | Tolerant lexer (highlighting), statement splitting, "statement under the cursor", classification |
 | `db` | `Driver`/`Session` traits, neutral types, the per-tab session worker (`db::worker`), one file per driver |
-| `metadata` | Client-side metadata cache per connection (schemas, tables, columns, keys) |
+| `metadata` | Client-side metadata cache per connection and database (`MetaKey`: databases, schemas, tables, columns, keys) |
 | `result` | Paged result set, the result tabs of a run and grid cursor state |
 | `export` | Result serializers (CSV, TSV, JSON, JSON Lines, Markdown, SQL INSERT, HTML, aligned text) and background file exports (`export::job`) |
 | `output` | Execution history: the `history.sqlite` store and the Output panel state |
@@ -169,8 +169,10 @@ Further modules (`format`, `plan`, `completion`, `ssh`) arrive in later mileston
   reports, how a pending result is released, why a cancel is awaited before the next
   statement) is documented at the top of [`src/db/worker.rs`](../src/db/worker.rs).
 - Every tab owns its own physical connection, so transactions and session variables
-  never leak between tabs. The Databases tree uses separate per-connection workers
-  for metadata.
+  never leak between tabs. The Databases tree uses separate workers for metadata,
+  keyed by `MetaKey` (connection, database): one per connection for MySQL, MariaDB
+  and SQLite, and one per expanded database for PostgreSQL, whose tree has a
+  database level (the list of databases is asked to the default database's worker).
 - Execution history is written by its own tokio task (`app::history`), fed over a
   channel, so a slow disk never stalls the UI.
 - File exports run off the UI thread (`export::job`): loaded rows are written by a

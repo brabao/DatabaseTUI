@@ -22,6 +22,7 @@ use databasetui::db::types::{DriverKind, Product, ServerVersion};
 use databasetui::db::worker::SessionEvent;
 use databasetui::db::DbError;
 use databasetui::i18n::{tr, trf, Msg};
+use databasetui::metadata::MetaKey;
 use databasetui::output::HistoryStore;
 use databasetui::output::{summary_text, RunStatus};
 use databasetui::paths::AppPaths;
@@ -2387,7 +2388,7 @@ fn fill_postgres(t: &mut TestApp, name: &str, host: &str, port: Option<u16>) {
 fn network_toml(id: &str, mode: &str) -> String {
     format!(
         "[[connection]]\nid = \"{id}\"\nname = \"net\"\nkind = \"postgres\"\nhost = \"localhost\"\n\
-         port = 5432\nuser = \"u\"\npassword = \"{mode}\"\n"
+         port = 5432\nuser = \"u\"\ndatabase = \"app\"\npassword = \"{mode}\"\n"
     )
 }
 
@@ -2671,7 +2672,7 @@ fn editing_only_the_name_keeps_manual_transactions() {
 fn fake_toml(host: &str, mode: &str) -> String {
     format!(
         "[[connection]]\nid = \"f1\"\nname = \"fake\"\nkind = \"postgres\"\nhost = \"{host}\"\n\
-         port = 5432\nuser = \"u\"\npassword = \"{mode}\"\n"
+         port = 5432\nuser = \"u\"\ndatabase = \"app\"\npassword = \"{mode}\"\n"
     )
 }
 
@@ -2861,6 +2862,95 @@ fn screen_until(t: &mut TestApp, text: &str) {
     }
 }
 
+/// With the fake connection expanded (its databases loading), waits for
+/// the default database `app` and expands it: its schema shows, through
+/// the same worker that listed the databases.
+fn expand_default_database(t: &mut TestApp) {
+    screen_until(t, "app *");
+    t.plain(KeyCode::Down);
+    t.plain(KeyCode::Enter);
+    screen_until(t, "sales_schema");
+}
+
+fn count_on_screen(t: &mut TestApp, text: &str) -> usize {
+    t.screen().matches(text).count()
+}
+
+/// An app whose connection `f1` reaches a fake Postgres with the databases
+/// `app` (the default) and `other`; the tree shows the connection
+/// expanded and both databases expanded, each with its `public` schema.
+fn two_databases_expanded(name: &str) -> (TestApp, FakeServer) {
+    let host = format!("fake://{name}");
+    let server = register_fake(
+        DriverKind::Postgres,
+        FakeBehaviour::new(&host).databases(&["app", "other"]),
+    );
+    let mut t = TestApp::with_connections_toml(&fake_toml(&host, "none"));
+    t.plain(KeyCode::F(2));
+    t.plain(KeyCode::Enter);
+    screen_until(&mut t, "other");
+    assert!(t.screen().contains("app *"));
+    t.plain(KeyCode::Down);
+    t.plain(KeyCode::Enter);
+    screen_until(&mut t, "public");
+    t.plain(KeyCode::Down);
+    t.plain(KeyCode::Down);
+    t.plain(KeyCode::Enter);
+    let deadline = Instant::now() + TIMEOUT;
+    while count_on_screen(&mut t, "public") < 2 {
+        assert!(Instant::now() < deadline, "timed out waiting for other");
+        t.pump_for(Duration::from_millis(20));
+    }
+    (t, server)
+}
+
+fn meta_session(app: &App, database: &str) -> Option<u64> {
+    app.metadata_session(&MetaKey::new("f1", Some(database)))
+}
+
+#[test]
+fn reload_database_closes_only_its_worker() {
+    let (mut t, server) = two_databases_expanded("reload_database_closes_only_its_worker");
+    // One worker per database; `app`'s also listed the databases.
+    assert_eq!(server.connections(), 2);
+    let app_worker = meta_session(&t.app, "app").expect("app worker");
+    let other_worker = meta_session(&t.app, "other").expect("other worker");
+    assert_ne!(app_worker, other_worker);
+    // `R` on `other` (selected) reloads that database only.
+    t.key(KeyCode::Char('R'), KeyModifiers::SHIFT);
+    t.pump_until("other reconnected", TIMEOUT, |a| {
+        meta_session(a, "other").is_some_and(|id| id != other_worker)
+    });
+    let deadline = Instant::now() + TIMEOUT;
+    while count_on_screen(&mut t, "public") < 2 {
+        assert!(Instant::now() < deadline, "timed out waiting for other");
+        t.pump_for(Duration::from_millis(20));
+    }
+    assert_eq!(meta_session(&t.app, "app"), Some(app_worker));
+    assert_eq!(server.connections(), 3);
+}
+
+#[test]
+fn reload_connection_closes_all_its_workers() {
+    let (mut t, server) = two_databases_expanded("reload_connection_closes_all_its_workers");
+    let app_worker = meta_session(&t.app, "app").expect("app worker");
+    let other_worker = meta_session(&t.app, "other").expect("other worker");
+    for _ in 0..3 {
+        t.plain(KeyCode::Up);
+    }
+    t.key(KeyCode::Char('R'), KeyModifiers::SHIFT);
+    // The connection collapses its databases and lists them again from a
+    // new worker of the default database.
+    assert_eq!(meta_session(&t.app, "other"), None);
+    t.pump_until("databases listed again", TIMEOUT, |a| {
+        meta_session(a, "app").is_some_and(|id| id != app_worker)
+    });
+    screen_until(&mut t, "app *");
+    assert_eq!(count_on_screen(&mut t, "public"), 0);
+    assert_ne!(meta_session(&t.app, "app"), Some(other_worker));
+    assert_eq!(server.connections(), 3);
+}
+
 #[test]
 fn tree_expand_prompts_password() {
     let (mut t, server) = fake_app("tree_expand_prompts_password", "ask");
@@ -2870,7 +2960,7 @@ fn tree_expand_prompts_password() {
     assert!(!t.screen().contains("sales_schema"));
     t.type_str("ok");
     t.plain(KeyCode::Enter);
-    screen_until(&mut t, "sales_schema");
+    expand_default_database(&mut t);
     assert_eq!(server.connections(), 1);
     // `ask` passwords never reach the keyring.
     assert_eq!(keyring_password(&t.keyring, "f1"), None);
@@ -2890,7 +2980,7 @@ fn tree_password_escape_stops_loading() {
     t.pump_until("password dialog", TIMEOUT, |a| password_modal(a).is_some());
     t.type_str("ok");
     t.plain(KeyCode::Enter);
-    screen_until(&mut t, "sales_schema");
+    expand_default_database(&mut t);
     assert_eq!(server.connections(), 1);
 }
 

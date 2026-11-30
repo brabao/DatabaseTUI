@@ -51,7 +51,7 @@ use crate::editor::{self, FindOutcome, FindState, KeyOutcome};
 use crate::export::job::ExportHandle;
 use crate::export::Format;
 use crate::i18n::{tr, trf, Msg};
-use crate::metadata::MetadataCache;
+use crate::metadata::{MetaKey, MetadataCache};
 use crate::output::OutputPanelState;
 use crate::paths::AppPaths;
 use crate::secrets::Secrets;
@@ -139,11 +139,12 @@ pub struct App {
     file_conns_readonly: bool,
     tree: DbTree,
     cache: MetadataCache,
-    /// Metadata worker per connection id (separate from the tabs' workers).
-    meta: HashMap<String, SessionHandle>,
+    /// Metadata worker per connection, or per database of a connection
+    /// with a database level (separate from the tabs' workers).
+    meta: HashMap<MetaKey, SessionHandle>,
     /// Requests sent to each metadata worker and not answered yet (redone
     /// after a password prompt when the worker could not connect).
-    meta_unanswered: HashMap<String, Vec<crate::db::worker::MetadataRequest>>,
+    meta_unanswered: HashMap<MetaKey, Vec<crate::db::worker::MetadataRequest>>,
     workspace: Workspace,
     files: FilesPanelState,
     output: OutputPanelState,
