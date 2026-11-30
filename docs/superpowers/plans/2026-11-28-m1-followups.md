@@ -12,7 +12,7 @@ These items came out of the M1 task reviews and the final whole-branch review. N
 - **Workspace writes.** No fsync on the parent directory after the atomic rename. **Resolved in M2.**
 
 ## M3 (vim)
-- **Buffer.** Add an undo-group/transaction API (needed for `.` and visual-block insert) and restore the selection on undo. Also: PageUp/PageDown edge behaviour, `LineStart` on a whitespace-only line, and tests for `extend_selection_to` and `set_tab_width`.
+- **Buffer.** Add an undo-group/transaction API (needed for `.` and visual-block insert) and restore the selection on undo. Also: PageUp/PageDown edge behaviour, `LineStart` on a whitespace-only line, and tests for `extend_selection_to` and `set_tab_width`. **Resolved in M3:** nestable undo groups (`Buffer::begin_group`/`end_group`, kept as one step across a save), undo restores the selection, the PageUp/PageDown and `LineStart` edges are fixed, and both tests exist.
 
 ## M4 (Postgres / MySQL / MariaDB)
 - **Statement classification.** A data-modifying CTE under a SELECT (`WITH x AS (DELETE … RETURNING *) SELECT …`) classifies as Select. Fix this before the production confirmations and before the R16 first-page cut run against Postgres.
@@ -34,7 +34,7 @@ These items came out of the M1 task reviews and the final whole-branch review. N
 - **Foreign keys to an implicit primary key** (SQLite `REFERENCES t`) show an empty target column. Resolve the parent table's primary key.
 
 ## M8 (polish)
-- **Actions.** Introduce an `Action` enum and a single binding table. Today `GLOBAL_KEYS` (labels) and `App::global_key` (dispatch) are two sources of truth. Do this before the command palette (M2) and key remapping. **Resolved in M2:** `Action` enum and `BINDINGS` table in `app::keys` (the Files and Databases panels still keep their keys in the widgets, listed in `PANEL_KEYS`; that migration is planned for M3).
+- **Actions.** Introduce an `Action` enum and a single binding table. Today `GLOBAL_KEYS` (labels) and `App::global_key` (dispatch) are two sources of truth. Do this before the command palette (M2) and key remapping. **Resolved in M2:** `Action` enum and `BINDINGS` table in `app::keys` (the Files and Databases panels still keep their keys in the widgets, listed in `PANEL_KEYS`; that migration is planned for M3). **Resolved in M3:** the Files and Databases keys are actions in `BINDINGS` and `PANEL_KEYS` is gone.
 - **Unicode.** Combining marks are dropped in the editor (this affects pt-BR text pasted in NFD form). Bidi and format characters are not sanitized. `fit` is wrong for ZWJ/VS16 emoji.
 - **Large files.** The editor re-tokenizes the whole text on every keystroke, and `statement_at` scans the whole buffer.
 - **Smaller items.**

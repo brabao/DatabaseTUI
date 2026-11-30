@@ -46,6 +46,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     never overwrites the first one's.
   - Documentation of every M2 feature in the READMEs, plus a test that keeps the README
     shortcut tables in sync with the binding table.
+- Milestone M3, vim mode:
+  - `keymap = "standard" | "vim"` in `config.toml`, and "Toggle standard/vim keymap" in
+    the command palette (for the current run only; palette-only actions are listed in
+    `Action::PALETTE_ONLY`).
+  - A vim engine for the editor (`editor::vim`, one state per tab plus the state vim
+    shares between tabs): normal, insert, visual, visual line and visual block modes;
+    motions with counts; the `d`, `c` and `y` operators and the editing commands;
+    text objects (words, quotes with SQL's doubled-quote escape, brackets, paragraphs);
+    `u` / `Ctrl+r`; `.`; `gv`; and `<Space>r` to run.
+  - One unnamed register that also fills the clipboard; `p` / `P` read the clipboard, so
+    text copied elsewhere pastes too.
+  - Visual block with `I`, `A` (also after `$`), `c`, `r`, case changes, block yank and
+    block put.
+  - Search with `/`, `?`, `n`, `N`, `*` and `#` (the `regex` crate syntax plus `\<`,
+    `\>`, `\c`, `\C`), with the matches highlighted until `:noh`.
+  - `:` commands: `:w`, `:w {file}`, `:q`, `:q!`, `:wq`, `:x`, `:e {file}`, `:{N}`,
+    `:[range]s/pattern/replacement/[flags]` and `:noh`.
+  - The mode label in the status bar and on the editor border, the pending keys, and the
+    terminal cursor shape following the mode (restored on exit).
+  - Vim navigation in the Files, Databases, Result and Output panels (`h j k l`, `gg`,
+    `G`, `{n}G`, `0`, `^`, `$`, `Ctrl+d` / `Ctrl+u`, counts); with vim, `Esc` in a panel
+    cancels what is pending and keeps the focus.
+  - `/` filters the Files tree (the whole workspace, up to 10,000 entries) and the
+    Databases tree (the loaded nodes), keeping the ancestors of each match.
+  - `/` searches the loaded cells of the Result grid, with `n` / `N` and the matches
+    highlighted; `Ctrl+A` in the grid is an action of the binding table.
+  - Help sections for Files, Databases, Navigation and, with vim on, Vim; the README
+    tables of all of them are checked against the code.
+  - Documentation of the vim mode in the READMEs, `docs/ARCHITECTURE.md` and
+    `CONTRIBUTING.md`.
 
 ### Changed
 
@@ -61,6 +91,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   session.
 - `ResultSet` keeps its rows and columns private, so the column-width cache cannot be
   bypassed.
+- The Files and Databases keys moved from the panel widgets into the binding table
+  (`Panel(Files)`, `Panel(Databases)` scopes), so the palette lists them too; the four
+  panels move through one navigation layer (`app::nav`).
+- `Esc` back to the editor is a standard-keymap binding only.
+- The Output search is a shared panel input line (`ui::input_line::LineInput`): AltGr
+  characters can be typed, leaving the panel ends the editing and keeps the text, and an
+  Output emptied by its filter says that nothing matches.
+- The buffer has undo groups; `Ctrl+Z` restores the selection that existed before the
+  edit.
+- The help groups related actions by their shared title instead of by the `Alt+` prefix
+  of their keys.
+- pt-BR delete titles read "Excluir", like the dialogs.
 
 ### Fixed
 
@@ -89,6 +131,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The connection picker scrolls, the connection form keeps typed values when the store
   is read-only, a detached tab no longer keeps the file's title, CI no longer cancels
   runs on `main`, and workspace writes fsync the parent directory.
+- Editor edges: `PageUp` on the first line goes to column 0, `PageDown` on the last line
+  to its end, `Home` on a line of only spaces always goes to column 0, and `Tab` finds
+  the next tab stop by display column (after a tab or a wide character).
+- The find bar searches from the cursor left by a replace or an undo, and toggling an
+  option keeps the current match when it still matches.
+- `Y` in the grid without a result says there is nothing to copy instead of opening the
+  dialog, and a new result drops the old selection anchor.
 
 ### Known limitations
 
@@ -99,3 +148,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   set-clipboard on`).
 - `trim_trailing_whitespace` also trims inside multi-line SQL string literals.
 - A `.part` file left by a crash blocks exporting to that file until it is removed.
+- Vim mode: global shortcuts take priority in insert mode (`Ctrl+W` closes the tab);
+  visual block columns are chars; patterns use the `regex` crate syntax; no macros or
+  named registers; the palette's keymap switch is not saved.
+- The Databases filter only sees loaded nodes, and the grid search only loaded rows (a
+  search over a very large result pauses and `n` / `N` continue it).

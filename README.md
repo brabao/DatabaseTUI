@@ -3,8 +3,8 @@
 A fast terminal database client with a DataGrip-like workflow, written in Rust with
 [ratatui](https://ratatui.rs). The binary is called `dbtui`.
 
-> **Status: early development — milestone M2 (SQLite).** Editor and result
-> productivity on top of the M1 foundation; SQLite is the only database for now.
+> **Status: early development — milestone M3 (SQLite).** A vim keymap on top of the
+> M1 foundation and the M2 productivity features; SQLite is the only database for now.
 
 Available now:
 
@@ -20,9 +20,14 @@ Available now:
   app, and unsaved changes survive a crash.
 - **Output (M2):** filter by tab or connection, search with `/`, and view or copy the
   whole SQL of an entry.
+- **Vim mode (M3):** an optional vim keymap for the editor (normal, insert, visual,
+  visual line and visual block modes, operators, text objects, counts, `.`, search,
+  `:` commands and a register tied to the clipboard) and vim navigation in the panels.
+  With either keymap, `/` filters the Files and Databases trees and searches the Result
+  grid.
 
-Upcoming: PostgreSQL, MySQL and MariaDB, a vim keymap, SSH tunnels, autocomplete and
-snippets. See the roadmap below.
+Upcoming: PostgreSQL, MySQL and MariaDB, SSH tunnels, autocomplete and snippets. See the
+roadmap below.
 
 Also available in: [Português (Brasil)](docs/README.pt-BR.md).
 
@@ -143,7 +148,10 @@ everything loaded so far.
 | `Ctrl+Home` / `gg` | First row (grid: first cell) |
 | `Ctrl+End` / `G` | Last row (grid: last loaded cell) |
 
-With the vim keymap, each key is also listed with its vim equivalent (`^` is `0` too). Counts work (`5j`, `3G`, `12gg`, up to 99999); `gg` and `G` keep the column in the result grid, and `{n}G` past the loaded rows goes to the last loaded row while more rows are fetched. The arrows always work.
+With the vim keymap, each key is also listed with its vim equivalent (`^` is `0` too;
+`Ctrl+u` / `Ctrl+d` move half a page). Counts work (`5j`, `3G`, `12gg`, up to 99999);
+`gg` and `G` keep the column in the result grid, and `{n}G` past the loaded rows goes to
+the last loaded row while more rows are fetched. The arrows always work.
 
 **Vim** (vim keymap)
 
@@ -165,10 +173,14 @@ With the vim keymap, each key is also listed with its vim equivalent (`^` is `0`
 | `:s/a/b/g` | Substitute with a pattern |
 | `:noh` | Clear the search highlight |
 
-With the vim keymap on, Esc in a panel only cancels a pending count or filter and keeps the focus; leave a panel with `F1`–`F4`, `Alt`+arrows or `Tab`.
+The help lists this section only while the vim keymap is on; see
+[Vim mode](#vim-mode) for everything it supports. With the vim keymap on, `Esc` in a
+panel only cancels a pending count, filter or search and keeps the focus; leave a panel
+with `F1`–`F4`, `Alt`+arrows or `Tab`.
 
-`Ctrl+V` pastes from the system clipboard when there is one (otherwise from dbtui's own
-clipboard); pasting through the terminal works as before.
+With the standard keymap, `Ctrl+V` pastes from the system clipboard when there is one
+(otherwise from dbtui's own clipboard); pasting through the terminal works as before.
+With vim, `Ctrl+v` starts a visual block and `p` / `P` paste.
 
 ### Result tabs
 
@@ -222,6 +234,169 @@ active field and `Delete` does nothing, so they never edit the SQL behind the ba
 `Ctrl+P` opens a fuzzy-searchable list of every action; `Enter` runs it. Typing `exp`
 finds "Export…", for example.
 
+### Filtering the trees and searching the grid
+
+These work with both keymaps.
+
+- `/` in Files filters the whole workspace (up to 10,000 entries; past that a warning
+  says the filter is limited) and in Databases the nodes already loaded. Names match when
+  they contain the text, ignoring case and accents; the folders above a match stay
+  visible. The panel title shows `/{text}`. `Enter` stops typing and keeps the filter
+  (`Enter` again opens or expands the selection), `Esc` clears it; the selected entry
+  stays selected (in Files, with its folders expanded).
+- `/` in the Result grid searches the loaded cells the same way; `Enter` goes to the
+  first match from the cursor, `n` / `N` to the next / previous one (wrapping, with a
+  message) and the matching cells on screen are highlighted. `Esc` clears the search.
+- With the standard keymap, the first `Esc` clears an applied filter or search and the
+  next one goes back to the editor; with vim, `Esc` never leaves the panel.
+
+### Vim mode
+
+Turn it on with `keymap = "vim"` in `config.toml` (the default is `"standard"`), or for
+the current run with "Toggle standard/vim keymap" in the command palette (`Ctrl+P`; it
+has no shortcut). The palette switch is not saved: dbtui never writes `config.toml`.
+Switching puts every tab in normal mode (or back to the standard editor), ends an insert
+in progress as one undo step and drops visual selections.
+
+**Modes.** Normal, insert, visual, visual line and visual block. The mode is shown at the
+left of the status bar, followed by the keys typed so far in vim notation (`2d`, `g`,
+`<Space>`), and at the right of the editor's top border. The cursor is a block in normal
+and visual mode, a bar in insert mode and on input lines, and an underline while an
+operator or a char (`r`, `f`, `t`, …) is pending; the standard keymap and quitting give
+the terminal its own cursor shape back. In normal mode `Esc` (or `Ctrl+C`) only cancels
+pending keys.
+
+**Commands.** Anything not listed is ignored in normal mode, as vim does without a bell.
+
+- Motions: `h j k l w b e W B E 0 ^ $ gg G f F t T ; , % { }`, `Ctrl+d` / `Ctrl+u` (half
+  the editor's height; a count is ignored), `n N * #`, `/` and `?`; the arrows, `Home`,
+  `End`, `PgUp` and `PgDn` too. Counts go up to 99999 (`3w`, `5j`, `12G`, `12gg`);
+  further digits are ignored.
+- Operators `d c y` with a motion or a text object (`d2w`, `2dw`, `ci(`, `d/from<CR>`);
+  `dd cc yy D C x X s S Y J r ~ p P o O i a I A`; `u`, `Ctrl+r` and `.`; `gv`;
+  `v V Ctrl+v`; `:`; `<Space>r`.
+- Text objects: ``iw aw iW aW i" a" i' a' i` a` i( a( ib ab i) a) i[ a[ i] a] i{ a{ iB
+  aB ip ap`` (a count on a text object is ignored). Quote objects take the pair on the
+  cursor's line, or the first one ahead on it; a doubled quote inside (`'it''s'`) is an
+  escape, as in SQL, and a backslash is not special. Brackets span lines.
+- In visual modes: motions, text objects, `d x c s y p P r ~ u U J o O $ :`, `<Space>r`
+  and `F5`; `I` and `A` in visual block only (there `O` goes to the other corner on the
+  same line).
+- Not supported: macros, named registers, marks other than `'<` and `'>`, `>` and `<`,
+  `gu` / `gU`, replace mode (`R`), `Ctrl+a` / `Ctrl+x`, `H M L`, `zz`.
+
+Insert mode types chars, `Enter` (keeping the indentation), `Backspace`, `Delete` and
+`Tab` (indenting as `.editorconfig` says); the arrows, `Home`, `End`, `PgUp` and `PgDn`
+move without leaving it (and `.` repeats them). `Esc` or `Ctrl+C` goes back to normal
+mode with the cursor one char to the left. Vim's insert-mode chords (`Ctrl+W`, `Ctrl+U`,
+`Ctrl+R`, `Ctrl+O`) do not exist. A paste through the terminal types the text in insert
+mode; in normal and visual mode it goes in at the cursor like a charwise `P` (one undo
+step, still in normal mode).
+
+**Global shortcuts come first.** Every shortcut of the Global table works in any vim
+mode, insert included, and in the middle of a pending command: `Ctrl+W` closes the tab,
+`Ctrl+H` opens replace, `Ctrl+F` find and `Ctrl+T` a new console, as in the standard
+keymap. Vim only uses chords the table leaves free: `Ctrl+r`, `Ctrl+v`, `Ctrl+d`,
+`Ctrl+u` and `Ctrl+c` (which is `Esc`). The find bar (`Ctrl+F`, `Ctrl+H`) works as usual.
+
+**Register and clipboard.** There is one register, the unnamed one. Every yank, delete
+and change fills it and also copies the text to the clipboard (OSC 52 and, when there is
+one, the system clipboard — like vim with `clipboard=unnamedplus`; the limits under
+[Copy and export](#copy-and-export) apply). `p` / `P` read the clipboard, so text copied
+anywhere else (a grid cell with `y`, another program) pastes too: when it is the
+register's own text it keeps the register's kind (charwise, linewise or block); otherwise
+it pastes linewise if it ends in a line break and charwise if not. A paste whose text
+arrives from the system clipboard after the buffer changed is dropped with a message.
+A paste or a counted insert of more than 10,000,000 chars is refused (`Count too
+large`).
+
+**Undo and repeat.** One change is one undo step: the command and the insert it opened,
+a `.`, a `:s`, a block insert with its copies. `u` puts the cursor at the start of the
+change. `.` repeats the last change; `{n}.` replaces its count (after `d3w`, `2.`
+deletes two words). A change made in visual mode repeats on a region of the same shape
+from the cursor. Motions, yanks, `u` / `Ctrl+r` and `:` commands are not repeated.
+
+**Search.** `/` (forward) and `?` (backward) take a pattern in the
+[`regex` crate syntax](https://docs.rs/regex/latest/regex/#syntax), plus `\<` and `\>`
+(word boundaries, both become `\b`) and `\c` / `\C` anywhere in it (ignore / match
+case; `\c` wins if both appear). Searches match case by default. `n` / `N` go to the
+next / previous match; past the end the search wraps with a message. An empty pattern
+(`/<CR>`) repeats the last one, and `/` and `?` work after an operator too
+(`d/from<CR>`). While you type, the matches of the text typed so far are highlighted (an
+invalid pattern shows nothing, and is reported only on `Enter`); after `Enter` they stay
+highlighted until `:noh`, and a new search turns the highlight on again. `*` / `#` search
+for the word under the cursor as a whole word, matching case.
+
+**`:` commands.** The command line takes the last line of the editor. It accepts chars,
+`Backspace` (on an empty line it closes the line), `Ctrl+U` (clears it), `Enter` and
+`Esc`; there is no history. Global shortcuts still work while it is open.
+
+- `:w` saves the file; on a console without a file it opens "Save as", like `Ctrl+S`.
+  `:w!` is the same.
+- `:w {file}` (or `:w! {file}`) saves as `{file}`, a path relative to the workspace root
+  that must stay inside it. Like "Save as", it creates a new file (adding `.sql` when the
+  name has no extension) and never overwrites an existing one; naming the tab's own file
+  just saves it.
+- `:q` closes the tab like `Ctrl+W` (a tab with unsaved changes asks first); on the last
+  tab it quits like `Ctrl+Q`. `:q!` closes the tab discarding its changes without asking,
+  and on the last tab quits.
+- `:wq` and `:x` save the tab if it has changes, then close it only if it is clean: on a
+  console without a file they open "Save as" and keep the tab, and a failed save keeps it
+  too.
+- `:e {file}` opens an existing file of the workspace (or switches to its tab). A missing
+  file or one outside the workspace is an error and nothing is created; `:e` without a
+  file is an error too.
+- `:{N}` goes to line N (clamped to the text), on its first non-blank char.
+- `:[range]s/pattern/replacement/[flags]` substitutes, line by line. The range is `%` or
+  one or two addresses `a,b`, each `N`, `.`, `$`, `'<` or `'>` with optional `+N` / `-N`;
+  without one, the cursor's line. Any punctuation works as the delimiter except `\`, `"`
+  and `|` (`:s#a#b#`). Flags: `g` (every match on a line), `i` / `I` (ignore / match
+  case). The pattern uses the search syntax above, and an empty one means the last
+  search. In the replacement, `&` and `\0` are the match, `\1`–`\9` its groups, `\r` and
+  `\n` a line break, `\t` a tab, and `\&`, `\\` and a backslash before the delimiter
+  stand for the char itself. It is one undo step, becomes the last search (highlighted),
+  and the status bar says `{n} substitutions on {lines} lines`; no match is an error.
+- `:noh` (or `:nohlsearch`) turns the search highlight off.
+
+`:` in visual mode opens the line with `'<,'>` already typed, and a count before `:`
+gives a range (`3:` opens `:.,.+2`). Commands also take their full or abbreviated vim
+names (`:write`, `:quit`, `:xit`, `:edit`, `:sub`, `:nohl`).
+
+**Visual block.** `Ctrl+v` selects a rectangle. `I` inserts before the block on every
+line that reaches its left column (shorter lines stay as they are); `A` appends after the
+block, padding short lines with spaces, and after `$` it appends at the end of every
+line; `c` deletes the block and inserts like `I`. The text typed shows up on the other
+lines when you leave insert mode with `Esc`; if it contains a line break, only the first
+line gets it. `y` copies the block (its lines joined by line breaks) and `p` / `P` put a
+copied block as a block. Columns are chars, as in the rest of the editor: with tabs or
+wide characters the highlighted block can look ragged, but it is exactly what gets
+edited.
+
+For example, to turn a list of values into SQL literals:
+
+```text
+10       '10',
+20   →   '20',
+300      '300',
+```
+
+type `gg<C-v>GI'<Esc>gv$A',<Esc>`: `gg` goes to the first line, `Ctrl+v` starts a block,
+`G` stretches it to the last line, `I'<Esc>` puts `'` before every line, `gv` selects the
+block again, `$` extends it to the end of every line and `A',<Esc>` appends `',` to each
+one. `G$x` then drops the last comma.
+
+**Running.** `<Space>r`, `F5` and `Ctrl+Enter` run the statement under the cursor; in
+visual mode they run the selected text (in a block, the text `y` would copy) and the
+selection stays. The leader is `Space`, with no timeout; the leader followed by any key
+other than `r` does nothing.
+
+**Panels.** In Files, Databases, Result and Output the vim keymap adds `h j k l`, `gg`,
+`G`, `{n}G`, `{n}gg`, `0`, `^`, `$`, `Ctrl+d` / `Ctrl+u` and counts to the arrows (see
+the Navigation table): `h` / `l` collapse and expand in the trees (`l` on a file opens
+it) and move between columns in the grid. The pending count shows in the status bar.
+`Esc` in a panel cancels a pending count, filter or search and never takes the focus
+away from the panel; leave it with `F1`–`F4`, `Alt`+arrows or `Tab`.
+
 ### Output
 
 The Output records a large `SELECT` at its first page as `500+ rows` (like DataGrip)
@@ -264,6 +439,7 @@ and a warning in the status bar):
 ```toml
 language = "en"        # or "pt-BR"; otherwise LANG/LC_ALL decides
 clipboard = "auto"     # "auto", "osc52" or "system"
+keymap = "standard"    # or "vim"
 
 [editor]               # defaults for consoles and for files without .editorconfig
 indent_style = "space" # or "tab"
@@ -302,6 +478,21 @@ settings as a single undo step.
   remove it.
 - The pretty-printed JSON in the value viewer is for reading; copying gives the original
   text.
+- Vim mode: global shortcuts win over vim in every mode, so in insert mode `Ctrl+W`
+  closes the tab instead of deleting a word (and `Ctrl+H` opens replace).
+- Vim mode: visual block columns are chars, not screen columns, so with tabs or wide
+  characters a block can look ragged.
+- Vim mode: search and `:s` patterns use the `regex` crate syntax (plus `\<`, `\>`, `\c`
+  and `\C`), not vim's own regex dialect (`\v`, `\(…\)`, `\{n}` and the like).
+- Vim mode: no macros, named registers, marks other than `'<` / `'>`, `>` / `<`,
+  `gu` / `gU`, replace mode, `Ctrl+a` / `Ctrl+x`, `H M L` or `zz`.
+- Switching the keymap from the command palette lasts until you quit; set `keymap` in
+  `config.toml` to keep it.
+- The Databases filter only sees the nodes already loaded (expand a connection or schema
+  first).
+- The grid search only sees the loaded rows (scroll to the end, e.g. with `G` or
+  `Ctrl+End`, to load the rest); on a very large result it pauses after 250,000 cells and
+  `n` / `N` go on from there.
 
 ### Language
 
@@ -313,7 +504,7 @@ starting with `pt` selects Portuguese, anything else English.
 
 | Path | Contents |
 |---|---|
-| `~/.config/databasetui/config.toml` | settings (`language`, `clipboard`, `[editor]`) |
+| `~/.config/databasetui/config.toml` | settings (`language`, `clipboard`, `keymap`, `[editor]`) |
 | `~/.config/databasetui/connections.toml` | saved connections (never contains passwords) |
 | `~/.local/share/databasetui/workspace/` | your SQL files (and their `.editorconfig`) |
 | `~/.local/share/databasetui/history.sqlite` | execution history (mode 0600, last 5,000 entries) |
@@ -332,7 +523,7 @@ Details in [docs/superpowers/plans/2026-11-28-roadmap.md](docs/superpowers/plans
 |---|---|
 | M1 | Foundation and end-to-end SQLite: panels, editor tabs, run the statement under the cursor, paged result grid, history |
 | M2 (done) | Editor and result productivity: copy/export, search/replace, command palette, session restore |
-| M3 | Vim mode |
+| M3 (done) | Vim mode |
 | M4 | PostgreSQL, MySQL and MariaDB |
 | M5 | SSH tunnel |
 | M6 | Autocomplete and snippets |
