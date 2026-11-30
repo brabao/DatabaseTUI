@@ -129,14 +129,13 @@ pub struct ResultTab {
 /// Where an unfinished grid search goes on (see [`ResultTab::search_resume`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SearchResume {
-    /// The cursor when the search started (it must not have moved).
+    /// The cursor when the search started (it must not have moved); the
+    /// scan goes on from there, past the cells already covered.
     pub cursor: (usize, usize),
-    /// Last cell looked at.
-    pub at: (usize, usize),
     /// Direction of the search.
     pub forward: bool,
-    /// Whether the search had wrapped around by `at`.
-    pub wrapped: bool,
+    /// Cells already looked at since `cursor`.
+    pub covered: usize,
 }
 
 /// The result tabs of an editor tab: one per statement of the last run that
@@ -312,9 +311,9 @@ pub enum FindOutcome {
     Found((usize, usize), bool),
     /// Every cell was looked at: no match.
     NotFound,
-    /// The budget ran out at this cell (and whether the search had wrapped
-    /// by then); searching on from it continues where this stopped.
-    Budget((usize, usize), bool),
+    /// The budget ran out; the count is the cells looked at so far since
+    /// the start, to pass back as `covered` to go on.
+    Budget(usize),
 }
 
 /// The next cell after `from` (before it when not `forward`) whose text
@@ -329,18 +328,21 @@ pub fn find_cell(
     needle_folded: &str,
     forward: bool,
 ) -> Option<((usize, usize), bool)> {
-    match find_cell_within(rs, from, needle_folded, forward, usize::MAX) {
+    match find_cell_within(rs, from, needle_folded, forward, 0, usize::MAX) {
         FindOutcome::Found(p, w) => Some((p, w)),
         _ => None,
     }
 }
 
-/// [`find_cell`] looking at no more than `budget` cells.
+/// [`find_cell`] looking at no more than `budget` cells, after the `covered`
+/// ones a paused search already did (`0` for a new search; `from` stays the
+/// original start, so the scan ends there).
 pub fn find_cell_within(
     rs: &ResultSet,
     from: (usize, usize),
     needle_folded: &str,
     forward: bool,
+    covered: usize,
     budget: usize,
 ) -> FindOutcome {
     let (nr, nc) = (rs.rows.len(), rs.columns.len());
@@ -350,7 +352,7 @@ pub fn find_cell_within(
     let total = nr * nc;
     let start = from.0.min(nr - 1) * nc + from.1.min(nc - 1);
     let mut buf = String::new();
-    for k in 1..=total {
+    for k in covered + 1..=total {
         let (idx, wrapped) = if forward {
             let i = start + k;
             (i % total, i >= total)
@@ -365,8 +367,8 @@ pub fn find_cell_within(
                 return FindOutcome::Found((r, c), wrapped);
             }
         }
-        if k == budget && k < total {
-            return FindOutcome::Budget((r, c), wrapped);
+        if k - covered == budget && k < total {
+            return FindOutcome::Budget(k);
         }
     }
     FindOutcome::NotFound
@@ -888,6 +890,25 @@ mod tests {
         assert_eq!(find_cell(&rs, (0, 0), "zzz", false), None);
     }
 
+    /// Runs a budgeted search to its end; returns the outcome and the calls.
+    fn run_budgeted(
+        rs: &ResultSet,
+        from: (usize, usize),
+        needle: &str,
+        forward: bool,
+        budget: usize,
+    ) -> (FindOutcome, usize) {
+        let (mut covered, mut calls) = (0, 0);
+        loop {
+            calls += 1;
+            match find_cell_within(rs, from, needle, forward, covered, budget) {
+                FindOutcome::Budget(c) => covered = c,
+                done => return (done, calls),
+            }
+            assert!(calls < 1000, "never terminates");
+        }
+    }
+
     #[test]
     fn find_cell_budget_pauses_and_resumes() {
         let mut rs = ResultSet::new(vec![col("a"), col("b")]);
@@ -900,18 +921,28 @@ mod tests {
             })
             .collect();
         rs.push_rows(rows, true);
-        // 6 cells from (0,0): stops at (3,0), no match yet.
-        let FindOutcome::Budget(at, false) = find_cell_within(&rs, (0, 0), "hit", true, 6) else {
-            panic!("expected a pause");
-        };
-        assert_eq!(at, (3, 0));
+        // 20 cells, budget 6: a no-match search ends after ceil(20/6) calls.
         assert_eq!(
-            find_cell_within(&rs, at, "hit", true, 100),
-            FindOutcome::Found((8, 1), false)
+            run_budgeted(&rs, (0, 0), "nope", true, 6),
+            (FindOutcome::NotFound, 4)
         );
-        // Enough budget for the whole grid is not a pause.
         assert_eq!(
-            find_cell_within(&rs, (0, 0), "nope", true, 20),
+            run_budgeted(&rs, (5, 1), "nope", false, 6),
+            (FindOutcome::NotFound, 4)
+        );
+        // A match 17 cells ahead is found on the third call.
+        assert_eq!(
+            run_budgeted(&rs, (0, 0), "hit", true, 6),
+            (FindOutcome::Found((8, 1), false), 3)
+        );
+        // Wrapping is still reported after resumes: from (9,0) forward.
+        assert_eq!(
+            run_budgeted(&rs, (9, 0), "hit", true, 6),
+            (FindOutcome::Found((8, 1), true), 4)
+        );
+        // A budget covering the whole grid is never a pause.
+        assert_eq!(
+            find_cell_within(&rs, (0, 0), "nope", true, 0, 20),
             FindOutcome::NotFound
         );
     }
@@ -936,7 +967,7 @@ mod tests {
             t.elapsed()
         );
         let t = std::time::Instant::now();
-        let r = find_cell_within(&rs, (0, 0), "zzz", true, SEARCH_BUDGET);
+        let r = find_cell_within(&rs, (0, 0), "zzz", true, 0, SEARCH_BUDGET);
         println!("100k x 20, one budgeted press: {:?} -> {r:?}", t.elapsed());
     }
 

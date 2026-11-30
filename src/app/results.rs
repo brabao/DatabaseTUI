@@ -16,7 +16,6 @@ use crate::fuzzy::fold;
 use crate::i18n::{tr, trf, Msg};
 use crate::result::{
     clamp_range, find_cell_within, pretty_value, FindOutcome, ResultTab, SearchResume,
-    SEARCH_BUDGET,
 };
 use crate::sql::Dialect;
 use crate::ui::input_line::{InputOutcome, LineInput};
@@ -374,7 +373,9 @@ impl App {
         let Some(s) = t.search.as_mut() else {
             return false;
         };
-        t.search_resume = None;
+        if s.editing {
+            t.search_resume = None;
+        }
         match s.key(k) {
             InputOutcome::NotHandled => false,
             InputOutcome::Edited => true,
@@ -418,31 +419,36 @@ impl App {
             _ => return self.set_status(tr(Msg::GridNoSearch), MessageLevel::Warning),
         };
         let cursor = (t.grid.row, t.grid.col);
-        let resume = t
+        let covered = t
             .search_resume
             .take()
-            .filter(|r| r.cursor == cursor && r.forward == forward);
-        let (from, before) = resume.map_or((cursor, false), |r| (r.at, r.wrapped));
-        match find_cell_within(&t.rs, from, &needle, forward, SEARCH_BUDGET) {
+            .filter(|r| r.cursor == cursor && r.forward == forward)
+            .map_or(0, |r| r.covered);
+        match find_cell_within(&t.rs, cursor, &needle, forward, covered, self.search_budget) {
             FindOutcome::Found((row, col), wrapped) => {
                 t.grid.row = row;
                 t.grid.col = col;
                 t.grid.anchor = None;
-                if wrapped || before {
+                if wrapped {
                     self.set_status(tr(Msg::VimSearchWrapped), MessageLevel::Info);
                 }
             }
             FindOutcome::NotFound => self.set_status(tr(Msg::GridNoMatch), MessageLevel::Warning),
-            FindOutcome::Budget(at, wrapped) => {
+            FindOutcome::Budget(covered) => {
                 t.search_resume = Some(SearchResume {
                     cursor,
-                    at,
                     forward,
-                    wrapped: wrapped || before,
+                    covered,
                 });
                 self.set_status(tr(Msg::GridSearchContinues), MessageLevel::Info);
             }
         }
+    }
+
+    /// Sets how many cells one grid search press looks at (a small value
+    /// lets tests exercise the pause on tiny results).
+    pub fn set_search_budget(&mut self, cells: usize) {
+        self.search_budget = cells.max(1);
     }
 
     fn nothing_to_copy(&mut self) {

@@ -172,6 +172,8 @@ pub struct App {
     vim: VimShared,
     /// The panels' navigation layer (its pending keys).
     nav_keys: nav::NavKeys,
+    /// Cells one grid search press looks at.
+    search_budget: usize,
 }
 
 impl App {
@@ -296,6 +298,7 @@ impl App {
             keymap: settings.keymap,
             vim: VimShared::default(),
             nav_keys: nav::NavKeys::default(),
+            search_budget: crate::result::SEARCH_BUDGET,
         };
         for (msg, level) in startup {
             app.append_status(msg, level);
