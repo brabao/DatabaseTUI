@@ -1,4 +1,5 @@
-//! Saved connections, the connection picker and the Databases tree with its
+//! Saved connections, the tab's connection picker (connection, then
+//! database for the network engines) and the Databases tree with its
 //! metadata workers: one per connection, or per database of a connection
 //! for engines with a database level (opened when that database is
 //! expanded).
@@ -6,13 +7,15 @@
 use super::keys::Action;
 use super::layout::Focus;
 use super::{App, PendingConnect};
-use crate::config::connections::ConnectionConfig;
-use crate::db::types::TxMode;
+use crate::config::connections::{ConnectionConfig, ConnectionParams};
+use crate::db::types::{DriverKind, TxMode, TxState};
 use crate::db::worker::{
-    spawn_session, MetadataRequest, SessionCommand, SessionEvent, SessionId, SessionSpec,
+    spawn_session, MetadataRequest, MetadataResponse, SessionCommand, SessionEvent, SessionHandle,
+    SessionId, SessionSpec,
 };
+use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
-use crate::metadata::MetaKey;
+use crate::metadata::{default_database, MetaKey};
 use crate::secrets::Secret;
 use crate::ui::db_tree::{DbTreeAction, NodeKey};
 use crate::ui::modal::{ConnectionFormState, Modal, ModalAction};
@@ -29,22 +32,198 @@ impl App {
         self.modal = Some(Modal::ConnectionPicker { selected });
     }
 
-    /// Uses connection `index` for the active tab (reconnecting on change).
+    /// Step 1 of the picker chose connection `index`: SQLite is used at
+    /// once; the network engines go on to the database step.
     pub(super) fn pick_connection(&mut self, index: usize) {
-        let Some(id) = self.store.connections.get(index).map(|c| c.id.clone()) else {
+        let Some(cfg) = self.store.connections.get(index).cloned() else {
             return;
         };
-        let active = self.tabs.active().id;
-        if self.tabs.active().connection_id.as_deref() != Some(id.as_str()) {
-            self.close_sessions(|t| t.id == active);
-            self.tabs.active_mut().connection_id = Some(id.clone());
+        if cfg.kind == DriverKind::Sqlite {
+            self.use_connection(&cfg.id, None);
+        } else {
+            self.open_database_picker(&cfg);
         }
-        if let Some(path) = self.tabs.active().path.clone() {
-            self.remember_file_connection(&path, &id);
+    }
+
+    /// Opens the picker's database step for `cfg`: the cached list of its
+    /// databases or, while it loads in the background, "loading".
+    pub(super) fn open_database_picker(&mut self, cfg: &ConnectionConfig) {
+        let items = self.cache.databases(&cfg.id).map(<[String]>::to_vec);
+        let selected = items
+            .as_deref()
+            .map_or(0, |list| self.preferred_database(cfg, list));
+        let loading = items.is_none();
+        self.modal = Some(Modal::DatabasePicker {
+            conn_id: cfg.id.clone(),
+            items,
+            selected,
+        });
+        if loading {
+            // Asked to the worker that answers for the whole connection.
+            // Not tracked as the tree's: when the picker is gone before
+            // the answer, nobody waits for it.
+            let key = MetaKey::home(cfg);
+            if let Some(h) = self.meta_worker(&key) {
+                h.send(SessionCommand::LoadMetadata(MetadataRequest::Databases));
+            }
+        }
+    }
+
+    /// Index in `list` to highlight first: the active tab's database when
+    /// it already uses `cfg`, else the connection's own database.
+    fn preferred_database(&self, cfg: &ConnectionConfig, list: &[String]) -> usize {
+        let tab = self.tabs.active();
+        let current = tab
+            .database
+            .clone()
+            .filter(|_| tab.connection_id.as_deref() == Some(cfg.id.as_str()));
+        let configured = match &cfg.params {
+            ConnectionParams::Network { database, .. } => database.clone(),
+            ConnectionParams::Sqlite { .. } => None,
+        };
+        current
+            .or(configured)
+            .or_else(|| default_database(cfg))
+            .and_then(|db| list.iter().position(|d| *d == db))
+            .unwrap_or(0)
+    }
+
+    /// The database step chose `database` (`None`: no list to choose from;
+    /// the tab keeps its database on the same connection, otherwise the
+    /// connection's default).
+    pub(super) fn pick_database(&mut self, database: Option<String>) {
+        let Some(Modal::DatabasePicker { conn_id, .. }) = self.modal.take() else {
+            return;
+        };
+        let tab = self.tabs.active();
+        let database = match database {
+            Some(db) => Some(db),
+            None if tab.connection_id.as_deref() == Some(conn_id.as_str()) => tab.database.clone(),
+            None => None,
+        };
+        self.use_connection(&conn_id, database);
+    }
+
+    /// The database step's `Esc`: back to step 1, on its connection.
+    pub(super) fn database_picker_back(&mut self) {
+        let Some(Modal::DatabasePicker { conn_id, .. }) = self.modal.take() else {
+            return;
+        };
+        let selected = self
+            .store
+            .connections
+            .iter()
+            .position(|c| c.id == conn_id)
+            .unwrap_or(0);
+        self.modal = Some(Modal::ConnectionPicker { selected });
+    }
+
+    /// Uses connection `conn` and `database` for the active tab: a new
+    /// connection closes its session; a new database closes it too
+    /// (PostgreSQL, whose sessions are bound to one database) or is made
+    /// current in it (MySQL/MariaDB `USE`, after which the tab follows the
+    /// session's `DatabaseChanged`). Then runs the tab when the picker was
+    /// opened by `F5`.
+    pub(super) fn use_connection(&mut self, conn: &str, database: Option<String>) {
+        let Some(cfg) = self.store.get(conn).cloned() else {
+            return;
+        };
+        let tab = self.tabs.active();
+        let same_conn = tab.connection_id.as_deref() == Some(conn);
+        let changes = !same_conn || tab.database != database;
+        if changes && tab.session.is_some() && tab.tx != TxState::Idle {
+            // Never switch away from an open transaction silently. Task 14
+            // asks instead: `Modal::TxClose` with
+            // `AfterTx::SwitchConnection` / `AfterTx::SwitchDatabase`.
+            self.run_after_pick = false;
+            self.set_status(tr(Msg::TxBlocksSwitch), MessageLevel::Warning);
+            return;
+        }
+        let active = tab.id;
+        if !same_conn {
+            self.close_sessions(|t| t.id == active);
+            let tab = self.tabs.active_mut();
+            tab.connection_id = Some(conn.to_string());
+            tab.database = database;
+        } else if changes {
+            self.switch_database(&cfg, database);
+        }
+        let tab = self.tabs.active();
+        if let Some(path) = tab.path.clone() {
+            let database = tab.database.clone();
+            self.remember_file_connection(&path, conn, database);
         }
         if std::mem::take(&mut self.run_after_pick) {
             self.execute();
         }
+    }
+
+    /// Makes `database` the active tab's on its connection `cfg`.
+    fn switch_database(&mut self, cfg: &ConnectionConfig, database: Option<String>) {
+        let active = self.tabs.active().id;
+        let use_in_session = match (&self.tabs.active().session, &database) {
+            (Some(s), Some(db)) if matches!(cfg.kind, DriverKind::Mysql | DriverKind::Mariadb) => {
+                Some((s.clone(), db.clone()))
+            }
+            _ => None,
+        };
+        match use_in_session {
+            // The tab follows once the session reports `DatabaseChanged`.
+            Some((s, db)) => s.send(SessionCommand::UseDatabase(db)),
+            // PostgreSQL opens the next session in the new database (as
+            // does MySQL to go back to the connection's default, which
+            // `USE` cannot do).
+            None => {
+                self.close_sessions(|t| t.id == active);
+                self.tabs.active_mut().database = database;
+            }
+        }
+    }
+
+    /// Whether the picker's database step waits for the list that the
+    /// metadata worker of `key` is loading.
+    fn picker_waits_on(&self, key: &MetaKey) -> bool {
+        let Some(Modal::DatabasePicker {
+            conn_id,
+            items: None,
+            ..
+        }) = &self.modal
+        else {
+            return false;
+        };
+        *conn_id == key.conn && self.store.get(conn_id).map(MetaKey::home).as_ref() == Some(key)
+    }
+
+    /// Gives the picker's database step waiting on `key` its list.
+    fn fill_database_picker(&mut self, key: &MetaKey, list: Vec<String>) {
+        if !self.picker_waits_on(key) {
+            return;
+        }
+        let Some(cfg) = self.store.get(&key.conn).cloned() else {
+            return;
+        };
+        let preferred = self.preferred_database(&cfg, &list);
+        if let Some(Modal::DatabasePicker {
+            items, selected, ..
+        }) = &mut self.modal
+        {
+            *selected = preferred;
+            *items = Some(list);
+        }
+    }
+
+    /// The list the picker's database step waits for on `key` will not
+    /// come: it shows an empty list (`Enter` takes the default) and the
+    /// status shows why. Returns whether the picker was waiting.
+    fn fail_database_picker(&mut self, key: &MetaKey, msg: &str) -> bool {
+        if !self.picker_waits_on(key) {
+            return false;
+        }
+        if let Some(Modal::DatabasePicker { items, .. }) = &mut self.modal {
+            *items = Some(Vec::new());
+        }
+        self.set_status(msg.to_string(), MessageLevel::Error);
+        true
     }
 
     /// A Databases action from the table (or the palette, which first
@@ -131,13 +310,11 @@ impl App {
         }
     }
 
-    /// Sends `request` to the metadata worker of `key`, starting it (on
-    /// `key`'s database) if needed.
-    pub(super) fn request_metadata(&mut self, key: &MetaKey, request: MetadataRequest) {
+    /// The metadata worker of `key`, started (on `key`'s database) if
+    /// needed; `None` when its connection is gone.
+    fn meta_worker(&mut self, key: &MetaKey) -> Option<SessionHandle> {
         if !self.meta.contains_key(key) {
-            let Some(cfg) = self.store.get(&key.conn).cloned() else {
-                return;
-            };
+            let cfg = self.store.get(&key.conn).cloned()?;
             let id = self.next_session_id();
             // Metadata never runs in a transaction of its own.
             let spec = SessionSpec {
@@ -150,7 +327,13 @@ impl App {
             let handle = spawn_session(&self.rt, id, spec, self.session_tx.clone());
             self.meta.insert(key.clone(), handle);
         }
-        if let Some(h) = self.meta.get(key) {
+        self.meta.get(key).cloned()
+    }
+
+    /// Sends `request` to the metadata worker of `key`, starting it (on
+    /// `key`'s database) if needed; the tree waits for its answer.
+    pub(super) fn request_metadata(&mut self, key: &MetaKey, request: MetadataRequest) {
+        if let Some(h) = self.meta_worker(key) {
             h.send(SessionCommand::LoadMetadata(request.clone()));
             self.meta_unanswered
                 .entry(key.clone())
@@ -182,18 +365,45 @@ impl App {
     pub(super) fn on_meta_event(&mut self, key: &MetaKey, ev: SessionEvent) {
         match ev {
             SessionEvent::Metadata { request, result } => {
+                // Answers nobody tracked were asked by the picker.
+                let mut tracked = false;
                 if let Some(sent) = self.meta_unanswered.get_mut(key) {
                     if let Some(i) = sent.iter().position(|r| *r == request) {
                         sent.remove(i);
+                        tracked = true;
                     }
                 }
                 if let Ok(resp) = &result {
                     self.cache.apply(key, resp.clone());
                 }
-                self.tree.on_metadata(key, &request, &result);
+                if request == MetadataRequest::Databases {
+                    match &result {
+                        Ok(MetadataResponse::Databases(list)) => {
+                            self.fill_database_picker(key, list.clone());
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            self.fail_database_picker(key, &e.localized());
+                        }
+                    }
+                }
+                if tracked {
+                    self.tree.on_metadata(key, &request, &result);
+                }
             }
             SessionEvent::ConnectFailed(e) if super::connect::needs_password(&e) => {
                 let unanswered = self.forget_meta_worker(key);
+                if self.database_picker_password(key, &e) {
+                    // The dialog brings the picker back; the tree asks
+                    // again when its nodes are expanded again.
+                    for r in &unanswered {
+                        self.tree.abandon(key, r);
+                    }
+                    return;
+                }
+                if unanswered.is_empty() {
+                    return; // asked by a picker that is gone
+                }
                 let name = self.store.get(&key.conn).map(|c| c.name.clone());
                 let mut asked = false;
                 if let (Some(name), Some(request)) = (name, unanswered.first()) {
@@ -216,20 +426,52 @@ impl App {
                     self.set_status(msg, MessageLevel::Error);
                 }
             }
-            SessionEvent::ConnectFailed(e) | SessionEvent::Disconnected { error: e, .. } => {
-                // The worker stopped; expanding again starts a new one.
-                self.forget_meta_worker(key);
+            // The worker stopped; expanding again starts a new one.
+            SessionEvent::ConnectFailed(e) => {
+                let unanswered = self.forget_meta_worker(key);
                 let msg = e.localized();
-                self.tree.set_meta_error(key, msg.clone());
-                self.set_status(msg, MessageLevel::Error);
+                self.fail_database_picker(key, &msg);
+                if !unanswered.is_empty() {
+                    self.tree.set_meta_error(key, msg.clone());
+                    self.set_status(msg, MessageLevel::Error);
+                }
             }
-            SessionEvent::WorkerDied { message: msg } => {
-                self.forget_meta_worker(key);
-                self.tree.set_meta_error(key, msg.clone());
-                self.set_status(msg, MessageLevel::Error);
+            SessionEvent::Disconnected { error, .. } => {
+                self.meta_worker_ended(key, error.localized());
+            }
+            SessionEvent::WorkerDied { message } => {
+                self.meta_worker_ended(key, trf(Msg::WorkerDied, &[("message", &message)]));
             }
             _ => {}
         }
+    }
+
+    /// The metadata worker of `key` lost its connection or died.
+    fn meta_worker_ended(&mut self, key: &MetaKey, msg: String) {
+        self.forget_meta_worker(key);
+        self.fail_database_picker(key, &msg);
+        self.tree.set_meta_error(key, msg.clone());
+        self.set_status(msg, MessageLevel::Error);
+    }
+
+    /// The list for the picker's database step could not be loaded for
+    /// want of a password: the picker gives way to the password dialog,
+    /// which brings it back (`PendingConnect::Databases`). Returns whether
+    /// the picker was waiting on `key`.
+    fn database_picker_password(&mut self, key: &MetaKey, e: &DbError) -> bool {
+        if !self.picker_waits_on(key) {
+            return false;
+        }
+        let Some(name) = self.store.get(&key.conn).map(|c| c.name.clone()) else {
+            return false;
+        };
+        let picker = self.modal.take();
+        let tab = self.tabs.active().id;
+        if self.ask_password(&key.conn, &name, e, PendingConnect::Databases { tab }) {
+            return true;
+        }
+        self.modal = picker;
+        self.fail_database_picker(key, &e.localized())
     }
 
     /// Stops every metadata worker of `conn` and forgets its cache and
@@ -299,6 +541,7 @@ impl App {
         for t in self.tabs.iter_mut() {
             if t.connection_id.as_deref() == Some(id) {
                 t.connection_id = None;
+                t.database = None;
             }
         }
         self.store.remove(id);

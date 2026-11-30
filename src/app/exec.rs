@@ -9,12 +9,12 @@ use super::layout::{compute, BottomTab};
 use super::nav::NavInput;
 use super::tabs::{EditorTab, Outcome, PendingRun};
 use super::{App, PendingConnect};
-use crate::db::types::{StatementKind, TxMode};
+use crate::db::types::{Product, ServerVersion, StatementKind, TxMode};
 use crate::db::worker::{
     spawn_session, SessionCommand, SessionEvent, SessionId, SessionSpec, PAGE_SIZE,
 };
 use crate::db::DbError;
-use crate::i18n::{tr, Msg};
+use crate::i18n::{tr, trf, Msg};
 use crate::output::{EntryUpdate, NewEntry, RunStatus};
 use crate::result::{GridOutcome, ResultSet};
 use crate::sql::{split_statements, statement_at, Dialect};
@@ -49,6 +49,7 @@ impl App {
         };
         let Some(cfg) = self.store.get(&conn_id).cloned() else {
             self.tabs.active_mut().connection_id = None;
+            self.tabs.active_mut().database = None;
             self.set_status(tr(Msg::UnknownConnection), MessageLevel::Error);
             return;
         };
@@ -70,7 +71,7 @@ impl App {
         if let Some(id) = new_session {
             let spec = SessionSpec {
                 config: cfg.clone(),
-                database: None,
+                database: tab.database.clone(),
                 secrets: self.secrets.clone(),
                 timeout: self.connect_timeout,
                 // Task 14 switches to `cfg.initial_tx_mode()` together with
@@ -290,10 +291,14 @@ impl App {
 
     /// Routes a worker event to the metadata worker or the tab that owns it.
     pub(super) fn on_session(&mut self, id: SessionId, ev: SessionEvent) {
-        let connected = matches!(ev, SessionEvent::Connected { .. });
+        let version = match &ev {
+            SessionEvent::Connected { version, .. } => Some(version.clone()),
+            _ => None,
+        };
         if let Some(key) = self.meta_key(id) {
-            if connected {
+            if let Some(v) = &version {
                 self.password_verified(&key.conn);
+                self.server_warnings(&key.conn, v);
             }
             self.on_meta_event(&key, ev);
             return;
@@ -302,12 +307,15 @@ impl App {
             return; // the tab was closed
         };
         let tab_id = tab.id;
-        if connected {
-            if let Some(conn) = tab.connection_id.clone() {
-                self.password_verified(&conn);
-            }
+        if let (Some(v), Some(conn)) = (&version, tab.connection_id.clone()) {
+            self.password_verified(&conn);
+            self.server_warnings(&conn, v);
         }
         let ev = match ev {
+            SessionEvent::DatabaseChanged { database } => {
+                self.database_changed(tab_id, database);
+                return;
+            }
             SessionEvent::ConnectFailed(e) if super::connect::needs_password(&e) => {
                 if self.password_for_tab(tab_id, &e) {
                     return;
@@ -326,6 +334,61 @@ impl App {
         if let Some((msg, level)) = status {
             self.set_status(msg, level);
         }
+    }
+
+    /// The session of tab `tab_id` is now in `database` (a MySQL `USE`,
+    /// typed or sent by the picker): the tab and its file follow.
+    fn database_changed(&mut self, tab_id: u64, database: Option<String>) {
+        let Some(tab) = self.tabs.get_mut(tab_id) else {
+            return;
+        };
+        tab.database = database.clone();
+        if let (Some(path), Some(conn)) = (tab.path.clone(), tab.connection_id.clone()) {
+            self.remember_file_connection(&path, &conn, database);
+        }
+    }
+
+    /// Warns, once per connection per process, that the server reached by
+    /// connection `conn_id` is older than supported or is not the product
+    /// the connection is marked as.
+    fn server_warnings(&mut self, conn_id: &str, version: &ServerVersion) {
+        let Some(cfg) = self.store.get(conn_id) else {
+            return;
+        };
+        let mut warnings = Vec::new();
+        if version.below_minimum() && self.version_warned.insert(conn_id.to_string()) {
+            warnings.push(trf(
+                Msg::ServerTooOld,
+                &[
+                    ("product", &version.product.name()),
+                    ("version", &version.version),
+                    ("min", &minimum_version(version.product)),
+                ],
+            ));
+        }
+        if version.differs_from(cfg.kind) && self.kind_warned.insert(conn_id.to_string()) {
+            warnings.push(trf(
+                Msg::KindMismatch,
+                &[
+                    ("chosen", &cfg.kind.product().name()),
+                    ("server", &version.product.name()),
+                ],
+            ));
+        }
+        if !warnings.is_empty() {
+            self.set_status(warnings.join(" · "), MessageLevel::Warning);
+        }
+    }
+}
+
+/// The oldest supported version of `product`, as the warning shows it
+/// (the versions `ServerVersion::below_minimum` checks against).
+fn minimum_version(product: Product) -> &'static str {
+    match product {
+        Product::Postgres => "13",
+        Product::Mysql => "8.0",
+        Product::Mariadb => "10.6",
+        Product::Sqlite => "",
     }
 }
 
@@ -425,21 +488,77 @@ fn on_tab_event(
             (cmds, status)
         }
         // The worker stopped: the next execution starts a new session.
-        SessionEvent::Disconnected { error, .. } => session_ended(tab, error.localized()),
-        SessionEvent::WorkerDied { message } => session_ended(tab, message),
-        ev => statement_event(tab, ev, next_key),
+        // A cancel that timed out says so itself (`CancelTimeout`).
+        SessionEvent::Disconnected { error, tx_lost } => {
+            let mut msg = error.localized();
+            if tx_lost {
+                msg = format!("{msg} · {}", tr(Msg::TxLost));
+            }
+            session_ended(tab, msg)
+        }
+        SessionEvent::WorkerDied { message } => {
+            session_ended(tab, trf(Msg::WorkerDied, &[("message", &message)]))
+        }
+        ev => session_event(tab, ev, next_key),
     }
 }
 
-/// The worker stopped after the connection was lost or it panicked: the
-/// statements still in flight are recorded as interrupted and the tab
-/// forgets the session.
+/// Applies a session-state event (transactions, cancellation) to its tab,
+/// or a statement event (see [`statement_event`]).
+fn session_event(
+    tab: &mut EditorTab,
+    ev: SessionEvent,
+    next_key: &mut u64,
+) -> (Vec<HistoryCommand>, Status) {
+    let status = match ev {
+        SessionEvent::TxState { state, mode } => {
+            tab.tx = state;
+            tab.tx_mode = mode;
+            None
+        }
+        SessionEvent::TxDone { result, .. } => {
+            tab.draining = false;
+            result.err().map(|e| (e.localized(), MessageLevel::Error))
+        }
+        SessionEvent::TxNotice(msg) => Some((tr(msg).to_string(), MessageLevel::Warning)),
+        // Task 14 asks before a cancel that would abort the transaction.
+        SessionEvent::Draining { .. } => {
+            tab.draining = true;
+            Some((tr(Msg::Draining).to_string(), MessageLevel::Info))
+        }
+        SessionEvent::CancelFailed { error } => Some((error.localized(), MessageLevel::Warning)),
+        ev => return statement_event(tab, ev, next_key),
+    };
+    (Vec::new(), status)
+}
+
+/// The worker stopped after the connection was lost or it panicked
+/// (`msg` says which): the statement in flight is recorded as failed with
+/// `msg` (and shown so, when it is the current run's), entries recorded at
+/// their first page keep the rows loaded, and the tab forgets the session.
 fn session_ended(tab: &mut EditorTab, msg: String) -> (Vec<HistoryCommand>, Status) {
-    let cmds = tab
-        .close_session()
-        .into_iter()
-        .map(|entry| HistoryCommand::Append { key: None, entry })
+    let mut cmds = unreported_updates(tab);
+    if let (Some(run), true) = (tab.pending.as_ref(), tab.running.is_some()) {
+        let shown = run.current.and_then(|i| {
+            let st = run.statements.get(i)?;
+            (st.started.is_some() && !st.recorded).then(|| (i, st.sql.clone(), run.elapsed(i)))
+        });
+        if let Some((i, sql, elapsed)) = shown {
+            tab.results.fail(i, &sql, msg.clone(), Some(elapsed));
+        }
+    }
+    let lost: Vec<NewEntry> = tab
+        .pending
+        .iter_mut()
+        .chain(tab.stale.iter_mut())
+        .filter_map(|run| run.lost(&msg))
         .collect();
+    cmds.extend(
+        lost.into_iter()
+            .map(|entry| HistoryCommand::Append { key: None, entry }),
+    );
+    // The worker is gone: nothing to close.
+    tab.forget_session_state();
     (cmds, Some((msg, MessageLevel::Error)))
 }
 
@@ -489,9 +608,9 @@ fn statement_event(
 ) -> (Vec<HistoryCommand>, Status) {
     let current = |tab: &EditorTab, run_id: u64| tab.running == Some(run_id);
     match ev {
-        // `ConnectFailed`, `Disconnected` and `WorkerDied` are handled by
-        // `on_tab_event`; the transaction events have no effect on the tab
-        // yet.
+        // Handled by `on_tab_event` and `session_event` (and
+        // `DatabaseChanged` by the app, which also updates the file's
+        // binding).
         SessionEvent::Connected { .. }
         | SessionEvent::Metadata { .. }
         | SessionEvent::ConnectFailed(_)
@@ -587,6 +706,14 @@ fn statement_event(
             elapsed,
             rows_fetched,
         } => {
+            // A MySQL `CALL` may return results the grid does not show.
+            let extra = (summary.extra_results > 0 && current(tab, run_id)).then(|| {
+                let n = summary.extra_results;
+                (
+                    trf(Msg::ExtraResultsDropped, &[("n", &n)]),
+                    MessageLevel::Warning,
+                )
+            });
             let rows = match summary.kind {
                 StatementKind::Select => Some(rows_fetched),
                 _ => summary.rows_affected,
@@ -647,7 +774,7 @@ fn statement_event(
                     .into_iter()
                     .map(|entry| HistoryCommand::Append { key: None, entry }),
             );
-            (cmds, None)
+            (cmds, extra)
         }
         SessionEvent::Failed {
             run_id,
@@ -725,6 +852,7 @@ fn finish_statement(tab: &mut EditorTab, run_id: u64, index: usize, failed: bool
             tab.running = None;
             tab.pending = None;
             tab.fetching = false;
+            tab.draining = false;
         } else if tab.pending.as_ref().is_some_and(|run| run.cancel_requested) {
             return tab.supersede();
         }
@@ -741,7 +869,7 @@ mod tests {
     use super::*;
     use crate::app::history::HistoryCommand;
     use crate::app::tabs::Tabs;
-    use crate::db::types::{Column, Value};
+    use crate::db::types::{Column, TxState, Value};
 
     fn rows(from: i64, n: i64) -> Vec<Vec<Value>> {
         (from..from + n).map(|x| vec![Value::Int(x)]).collect()
@@ -785,13 +913,145 @@ mod tests {
                 &mut next_key,
             );
             assert!(status.is_none());
+            tab.tx = TxState::Open;
             let (cmds, status) = on_tab_event(tab, ev, &mut next_key);
-            // The statement in flight is recorded as interrupted.
-            assert_eq!(cmds.len(), 1, "{cmds:?}");
-            assert!(matches!(status, Some((_, MessageLevel::Error))));
+            // The statement in flight is recorded as failed, with the
+            // status bar's message, and shown so in the grid.
+            let Some((msg, MessageLevel::Error)) = status else {
+                panic!("{status:?}");
+            };
+            match cmds.as_slice() {
+                [HistoryCommand::Append { key: None, entry }] => {
+                    assert_eq!(entry.status, RunStatus::Error);
+                    assert_eq!(entry.error.as_deref(), Some(msg.as_str()));
+                }
+                other => panic!("{other:?}"),
+            }
+            assert!(tab.results.current().is_some_and(|t| t.rs.error.is_some()));
             assert!(tab.running.is_none() && tab.pending.is_none());
             assert!(tab.session.is_none());
+            assert_eq!(tab.tx, TxState::Idle);
         }
+    }
+
+    #[test]
+    fn lost_session_messages() {
+        crate::i18n::init(crate::i18n::Locale::PtBr);
+        let ended = |ev| {
+            let mut tabs = Tabs::new();
+            tabs.open_console();
+            let (_, status) = on_tab_event(tabs.active_mut(), ev, &mut 0);
+            status.unwrap().0
+        };
+        let lost = DbError::ConnectionLost("eof".into());
+        let msg = ended(SessionEvent::Disconnected {
+            error: lost.clone(),
+            tx_lost: true,
+        });
+        assert_eq!(msg, format!("{} · {}", lost.localized(), tr(Msg::TxLost)));
+        let msg = ended(SessionEvent::Disconnected {
+            error: lost.clone(),
+            tx_lost: false,
+        });
+        assert_eq!(msg, lost.localized());
+        // A cancel that never answered says so, not "timed out connecting".
+        let msg = ended(SessionEvent::Disconnected {
+            error: DbError::CancelTimeout,
+            tx_lost: false,
+        });
+        assert_eq!(msg, tr(Msg::CancelTimeout));
+        let msg = ended(SessionEvent::WorkerDied {
+            message: "boom".into(),
+        });
+        assert_eq!(msg, trf(Msg::WorkerDied, &[("message", &"boom")]));
+    }
+
+    #[test]
+    fn session_state_events_reach_the_tab() {
+        crate::i18n::init(crate::i18n::Locale::PtBr);
+        let mut tabs = Tabs::new();
+        tabs.open_console();
+        let tab = tabs.active_mut();
+        let mut k = 0;
+        // A MySQL user typing `SET autocommit = 0`.
+        let ev = SessionEvent::TxState {
+            state: TxState::Idle,
+            mode: TxMode::Manual,
+        };
+        assert_eq!(on_tab_event(tab, ev, &mut k).1, None);
+        assert_eq!((tab.tx, tab.tx_mode), (TxState::Idle, TxMode::Manual));
+        let ev = SessionEvent::CancelFailed {
+            error: DbError::CancelFailed("refused".into()),
+        };
+        let status = on_tab_event(tab, ev, &mut k).1;
+        assert_eq!(
+            status,
+            Some((
+                trf(Msg::CancelFailed, &[("msg", &"refused")]),
+                MessageLevel::Warning
+            ))
+        );
+        let ev = SessionEvent::TxNotice(Msg::TxFailedRolledBack);
+        let status = on_tab_event(tab, ev, &mut k).1;
+        assert_eq!(
+            status,
+            Some((
+                tr(Msg::TxFailedRolledBack).to_string(),
+                MessageLevel::Warning
+            ))
+        );
+        let ev = SessionEvent::Draining { run_id: 1 };
+        on_tab_event(tab, ev, &mut k);
+        assert!(tab.draining);
+        let ev = SessionEvent::TxDone {
+            op: crate::db::worker::TxOp::UseDatabase,
+            result: Err(DbError::Query {
+                message: "unknown database".into(),
+                position: None,
+            }),
+        };
+        let status = on_tab_event(tab, ev, &mut k).1;
+        assert!(
+            matches!(status, Some((_, MessageLevel::Error))),
+            "{status:?}"
+        );
+        assert!(!tab.draining);
+    }
+
+    #[test]
+    fn extra_results_are_reported() {
+        crate::i18n::init(crate::i18n::Locale::PtBr);
+        let mut tabs = Tabs::new();
+        tabs.open_console();
+        let tab = tabs.active_mut();
+        let mut k = 0;
+        tab.pending = Some(run(1, "call p()"));
+        tab.running = Some(1);
+        let started = SessionEvent::Started {
+            run_id: 1,
+            index: 0,
+            sql: "call p()".into(),
+        };
+        statement_event(tab, started, &mut k);
+        let done = SessionEvent::Done {
+            run_id: 1,
+            index: 0,
+            summary: crate::db::types::ExecSummary {
+                kind: StatementKind::Other,
+                rows_affected: None,
+                extra_results: 2,
+            },
+            elapsed: Duration::ZERO,
+            rows_fetched: 0,
+        };
+        let (_, status) = on_tab_event(tab, done, &mut k);
+        assert_eq!(
+            status,
+            Some((
+                trf(Msg::ExtraResultsDropped, &[("n", &2)]),
+                MessageLevel::Warning
+            ))
+        );
     }
 
     #[test]

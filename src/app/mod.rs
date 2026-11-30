@@ -31,7 +31,7 @@ mod vim;
 
 pub use connect::PendingConnect;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
 
@@ -181,6 +181,12 @@ pub struct App {
     connect_test: Option<(u64, tokio::task::AbortHandle)>,
     /// Id of the last connection test started.
     next_connect_test: u64,
+    /// Connections whose server was reported older than supported (the
+    /// warning shows once per connection per process).
+    version_warned: HashSet<String>,
+    /// Connections whose server was reported not to be the product they
+    /// are marked as (once per connection per process).
+    kind_warned: HashSet<String>,
     /// The action waiting for the password dialog (open while this is set).
     pending_connect: Option<PendingConnect>,
     /// Passwords typed in the password dialog for `keyring` connections,
@@ -325,6 +331,8 @@ impl App {
             run_after_pick: false,
             connect_test: None,
             next_connect_test: 0,
+            version_warned: HashSet::new(),
+            kind_warned: HashSet::new(),
             pending_connect: None,
             verify_then_store: HashMap::new(),
             area: Rect::new(0, 0, layout::MIN_WIDTH, layout::MIN_HEIGHT),
@@ -936,6 +944,9 @@ impl App {
             ModalOutcome::Close if matches!(self.modal, Some(Modal::Password { .. })) => {
                 self.cancel_password();
             }
+            ModalOutcome::Close if matches!(self.modal, Some(Modal::DatabasePicker { .. })) => {
+                self.database_picker_back();
+            }
             ModalOutcome::Close => {
                 self.modal = None;
                 self.run_after_pick = false;
@@ -983,6 +994,7 @@ impl App {
                 self.modal = None;
                 self.pick_connection(i);
             }
+            ModalOutcome::PickedDatabase(db) => self.pick_database(db),
             ModalOutcome::RunAction(a) => {
                 self.modal = None;
                 return self.dispatch(a);

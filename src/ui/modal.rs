@@ -570,6 +570,17 @@ pub enum Modal {
         /// Highlighted connection index.
         selected: usize,
     },
+    /// The picker's second step for engines with databases (PostgreSQL,
+    /// MySQL, MariaDB): chooses the database of the connection picked in
+    /// step 1. `Enter` chooses, `Esc` goes back to step 1.
+    DatabasePicker {
+        /// Id of the connection picked in step 1.
+        conn_id: String,
+        /// Its databases; `None` while they load.
+        items: Option<Vec<String>>,
+        /// Highlighted database index.
+        selected: usize,
+    },
     /// Key bindings: global ones, then one section per panel.
     Help {
         /// First line shown (the list is taller than small terminals).
@@ -1176,6 +1187,10 @@ pub enum ModalOutcome {
     TestConnection(ConnectionConfig),
     /// Use the connection at this index for the active tab.
     Picked(usize),
+    /// Use this database (of the [`Modal::DatabasePicker`]'s connection)
+    /// for the active tab; `None` when the list was not there to choose
+    /// from (still loading, or empty).
+    PickedDatabase(Option<String>),
     /// Open the new-connection form.
     NewConnection,
     /// Close the modal and run this action.
@@ -1254,6 +1269,25 @@ impl Modal {
                 KeyCode::Char('a') => ModalOutcome::NewConnection,
                 _ => ModalOutcome::Stay,
             },
+            Modal::DatabasePicker {
+                items, selected, ..
+            } => {
+                let n = items.as_ref().map_or(0, Vec::len);
+                match key.code {
+                    KeyCode::Up => {
+                        *selected = selected.saturating_sub(1);
+                        ModalOutcome::Stay
+                    }
+                    KeyCode::Down => {
+                        *selected = (*selected + 1).min(n.saturating_sub(1));
+                        ModalOutcome::Stay
+                    }
+                    KeyCode::Enter => ModalOutcome::PickedDatabase(
+                        items.as_ref().and_then(|v| v.get(*selected)).cloned(),
+                    ),
+                    _ => ModalOutcome::Stay,
+                }
+            }
             Modal::ConnectionForm(form) => form_key(form, key),
             Modal::Palette(p) => p.key(key),
             Modal::Export(st) => st.key(key),
@@ -1402,6 +1436,13 @@ impl ModalView<'_> {
             Modal::Prompt { .. } => (60, 5),
             Modal::ConnectionForm(f) => (FORM_WIDTH, form_height(f)),
             Modal::ConnectionPicker { .. } => (50, (self.connections.len() as u16).max(1) + 3),
+            Modal::DatabasePicker { items, .. } => {
+                let rows = items.as_ref().map_or(1, |v| v.len().max(1));
+                (
+                    50,
+                    u16::try_from(rows).unwrap_or(u16::MAX).saturating_add(3),
+                )
+            }
             Modal::CopyAs(_) => (
                 // The hint sits on the bottom border: borders, padding, spaces.
                 text_cols(tr(Msg::CopyAsHint)).saturating_add(6).max(50),
@@ -1569,6 +1610,14 @@ impl Widget for ModalView<'_> {
             Modal::ConnectionForm(f) if f.editing.is_some() => tr(Msg::FormEditTitle).into(),
             Modal::ConnectionForm(_) => tr(Msg::FormNewTitle).into(),
             Modal::ConnectionPicker { .. } => tr(Msg::PickerTitle).into(),
+            Modal::DatabasePicker { conn_id, .. } => {
+                let name = self
+                    .connections
+                    .iter()
+                    .find(|c| &c.id == conn_id)
+                    .map_or(conn_id.as_str(), |c| c.name.as_str());
+                crate::i18n::trf(Msg::DatabasePickerTitle, &[("name", &name)])
+            }
             Modal::Help { .. } => tr(Msg::HelpTitle).into(),
             Modal::Palette(_) => tr(Msg::PaletteTitle).into(),
             Modal::CopyAs(_) => tr(Msg::CopyAsTitle).into(),
@@ -1583,6 +1632,7 @@ impl Widget for ModalView<'_> {
             Modal::Prompt { .. } => tr(Msg::PromptHint),
             Modal::ConnectionForm(_) => tr(Msg::FormHint),
             Modal::ConnectionPicker { .. } => tr(Msg::PickerHint),
+            Modal::DatabasePicker { .. } => tr(Msg::DatabasePickerHint),
             Modal::Help { .. } => tr(Msg::HelpHint),
             Modal::Palette(_) => tr(Msg::PaletteHint),
             Modal::CopyAs(_) => tr(Msg::CopyAsHint),
@@ -1635,6 +1685,29 @@ impl Widget for ModalView<'_> {
                         .collect()
                 }
             }
+            Modal::DatabasePicker {
+                items, selected, ..
+            } => match items {
+                None => vec![Line::styled(
+                    tr(Msg::DbTreeLoading),
+                    Style::default().fg(t.dim),
+                )],
+                Some(v) if v.is_empty() => vec![Line::styled(
+                    tr(Msg::DatabasePickerEmpty),
+                    Style::default().fg(t.dim),
+                )],
+                Some(v) => v
+                    .iter()
+                    .enumerate()
+                    .map(|(i, db)| {
+                        let mut st = text;
+                        if i == *selected {
+                            st = st.bg(t.selection_bg).add_modifier(Modifier::BOLD);
+                        }
+                        Line::styled(format!(" {db} "), st)
+                    })
+                    .collect(),
+            },
             Modal::Help { vim, .. } => help_lines(t, *vim),
             Modal::TextView(st) => {
                 st.view.set((inner.width as usize, inner.height as usize));
@@ -1672,8 +1745,8 @@ impl Widget for ModalView<'_> {
                 let max = lines.len().saturating_sub(inner.height as usize);
                 u16::try_from((*scroll).min(max)).unwrap_or(u16::MAX)
             }
-            // The picker keeps the highlighted row in view.
-            Modal::ConnectionPicker { selected } => {
+            // The pickers keep the highlighted row in view.
+            Modal::ConnectionPicker { selected } | Modal::DatabasePicker { selected, .. } => {
                 let max = lines.len().saturating_sub(inner.height as usize);
                 let first = (*selected + 1).saturating_sub(inner.height as usize);
                 u16::try_from(first.min(max)).unwrap_or(u16::MAX)
@@ -2750,6 +2823,32 @@ mod tests {
         let text: String = buf.content().iter().map(|c| c.symbol()).collect();
         assert!(text.contains("conn-25"), "{text}");
         assert!(!text.contains("conn-00"), "{text}");
+    }
+
+    #[test]
+    fn database_picker_moves_and_picks() {
+        let mut m = Modal::DatabasePicker {
+            conn_id: "c".into(),
+            items: None,
+            selected: 0,
+        };
+        // Still loading: Enter leaves the choice to the app.
+        m.handle_key(key(KeyCode::Down), 0);
+        assert_eq!(
+            m.handle_key(key(KeyCode::Enter), 0),
+            ModalOutcome::PickedDatabase(None)
+        );
+        if let Modal::DatabasePicker { items, .. } = &mut m {
+            *items = Some(vec!["a".into(), "b".into()]);
+        }
+        for _ in 0..3 {
+            m.handle_key(key(KeyCode::Down), 0);
+        }
+        assert_eq!(
+            m.handle_key(key(KeyCode::Enter), 0),
+            ModalOutcome::PickedDatabase(Some("b".into()))
+        );
+        assert_eq!(m.handle_key(key(KeyCode::Esc), 0), ModalOutcome::Close);
     }
 
     #[test]
