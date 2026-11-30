@@ -19,6 +19,18 @@ pub enum DriverKind {
     Mariadb,
 }
 
+impl DriverKind {
+    /// The product a connection of this kind expects to reach.
+    pub fn product(self) -> Product {
+        match self {
+            DriverKind::Sqlite => Product::Sqlite,
+            DriverKind::Postgres => Product::Postgres,
+            DriverKind::Mysql => Product::Mysql,
+            DriverKind::Mariadb => Product::Mariadb,
+        }
+    }
+}
+
 /// How a session ends transactions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TxMode {
@@ -174,6 +186,9 @@ pub struct ExecSummary {
     pub kind: StatementKind,
     /// Rows changed, for statements that modify data.
     pub rows_affected: Option<u64>,
+    /// Result sets after the first that the statement returned and the
+    /// session read and dropped (a MySQL `CALL`); 0 everywhere else.
+    pub extra_results: usize,
 }
 
 /// A message streamed from a session while a statement runs.
@@ -334,6 +349,15 @@ impl ServerVersion {
         }
     }
 
+    /// Whether the server is not the product a connection of kind `chosen`
+    /// expects: a connection marked MySQL that reached MariaDB, or the
+    /// other way round. The session follows the server; the app warns
+    /// with `Msg::KindMismatch` (`chosen` and `server` are
+    /// [`Product::name`]s).
+    pub fn differs_from(&self, chosen: DriverKind) -> bool {
+        self.product != chosen.product()
+    }
+
     /// Whether the server is older than the oldest supported version
     /// (PostgreSQL 13, MySQL 8.0, MariaDB 10.6; SQLite never is). An
     /// unreadable version is not reported as too old.
@@ -381,6 +405,15 @@ mod tests {
         let long = Value::Bytes(vec![0xab; 33]).display().into_owned();
         assert_eq!(long, format!("0x{}…", "ab".repeat(32)));
         assert_eq!(Value::Int(7).display(), "7");
+    }
+
+    #[test]
+    fn kind_mismatch() {
+        let maria = ServerVersion::new(Product::Mariadb, "11.4.2-MariaDB".into());
+        assert!(maria.differs_from(DriverKind::Mysql));
+        assert!(!maria.differs_from(DriverKind::Mariadb));
+        let pg = ServerVersion::new(Product::Postgres, "18.1".into());
+        assert!(!pg.differs_from(DriverKind::Postgres));
     }
 
     #[test]

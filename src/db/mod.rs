@@ -1,5 +1,6 @@
 //! Database abstraction: neutral types, the [`Driver`]/[`Session`] traits and drivers.
 
+pub mod mysql;
 pub mod net;
 pub mod postgres;
 pub mod sqlite;
@@ -253,14 +254,13 @@ pub trait Session: Send {
     async fn foreign_keys(&mut self, schema: &str) -> Result<Vec<ForeignKey>, DbError>;
 }
 
-/// Returns the driver for an engine (SQLite and PostgreSQL so far).
+/// Returns the driver for an engine. MySQL and MariaDB share one, which
+/// follows the server it reaches whatever the connection is marked as.
 pub fn driver_for(kind: DriverKind) -> Result<Box<dyn Driver>, DbError> {
     match kind {
         DriverKind::Sqlite => Ok(Box::new(sqlite::SqliteDriver)),
         DriverKind::Postgres => Ok(Box::new(postgres::PostgresDriver)),
-        DriverKind::Mysql | DriverKind::Mariadb => {
-            Err(DbError::Unsupported("driver not available yet"))
-        }
+        DriverKind::Mysql | DriverKind::Mariadb => Ok(Box::new(mysql::MySqlDriver::new(kind))),
     }
 }
 

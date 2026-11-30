@@ -276,6 +276,7 @@ async fn stream(
     let summary = ExecSummary {
         kind,
         rows_affected,
+        extra_results: 0,
     };
     Ok((summary, last))
 }

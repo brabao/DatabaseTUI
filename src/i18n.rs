@@ -311,6 +311,12 @@ pub enum Msg {
     /// A `COPY ... FROM STDIN` / `TO STDOUT` was refused: the client side of
     /// COPY is not supported.
     CopyClientUnsupported,
+    /// The server is not the product the connection is marked as (MySQL
+    /// vs MariaDB); args `chosen` and `server`.
+    KindMismatch,
+    /// A statement (a MySQL `CALL`) returned more result sets than the
+    /// first, which were not shown; arg `n`.
+    ExtraResultsDropped,
     /// A cancellation request could not be made; arg `msg`.
     CancelFailed,
     /// A cancellation request did not answer and the connection was closed.
@@ -803,6 +809,18 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::ConnectTimeout) => "Tempo esgotado ao conectar",
         (Locale::En, Msg::ConnectionLost) => "Connection lost: {msg}",
         (Locale::PtBr, Msg::ConnectionLost) => "Conexão perdida: {msg}",
+        (Locale::En, Msg::KindMismatch) => {
+            "Connection set up as {chosen}, but the server is {server}"
+        }
+        (Locale::PtBr, Msg::KindMismatch) => {
+            "Conexão marcada como {chosen}, mas o servidor é {server}"
+        }
+        (Locale::En, Msg::ExtraResultsDropped) => {
+            "The procedure returned {n} more results, not shown"
+        }
+        (Locale::PtBr, Msg::ExtraResultsDropped) => {
+            "O procedimento devolveu mais {n} resultados, não exibidos"
+        }
         (Locale::En, Msg::CancelFailed) => "Cancel request failed: {msg}",
         (Locale::PtBr, Msg::CancelFailed) => "Falha ao pedir o cancelamento: {msg}",
         (Locale::En, Msg::CancelTimeout) => {

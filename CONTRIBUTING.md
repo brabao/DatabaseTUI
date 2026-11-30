@@ -59,7 +59,8 @@ Every server has user `dbtui` and database `dbtui`; PostgreSQL also has a databa
 quoting in URLs, shells and SQL (`tests/common/net.rs` has it as `PASSWORD`).
 PostgreSQL runs with TLS on, using the Debian "snakeoil" self-signed certificate that
 ships in the image: enough for `tls = "require"`, which does not verify the
-certificate. The CI job `integration` runs `scripts/it.sh --down` on every pull
+certificate. MySQL and MariaDB 11.4 make their own self-signed certificates, and
+MariaDB 10.6 gets one generated when its container starts. The CI job `integration` runs `scripts/it.sh --down` on every pull
 request and on `main`.
 
 ## Code conventions

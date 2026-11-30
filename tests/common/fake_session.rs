@@ -141,6 +141,7 @@ impl FakeSession {
         ExecSummary {
             kind,
             rows_affected: None,
+            extra_results: 0,
         }
     }
 
