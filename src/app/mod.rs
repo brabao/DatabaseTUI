@@ -209,7 +209,10 @@ pub struct App {
     /// The Commit/Rollback a [`Modal::TxClose`] sent: the tab, the action
     /// waiting for it and when it was sent (given up after
     /// [`tx::TX_WAIT`]).
-    tx_wait: Option<(u64, tx::AfterTx, Instant)>,
+    tx_wait: Option<tx::TxWait>,
+    /// The action whose Commit/Rollback succeeded while the user had a
+    /// modal open: it goes on (from its tab) once no modal is open.
+    tx_resume: Option<(u64, tx::AfterTx)>,
     /// The connection form whose save waits for a transaction to end
     /// (`AfterTx::EditConnection`): it comes back if the save is given up.
     tx_form: Option<ConnectionFormState>,
@@ -350,6 +353,7 @@ impl App {
             nav_keys: nav::NavKeys::default(),
             search_budget: crate::result::SEARCH_BUDGET,
             tx_wait: None,
+            tx_resume: None,
             tx_form: None,
         };
         for (msg, level) in startup {
@@ -370,7 +374,10 @@ impl App {
     pub fn handle(&mut self, ev: AppEvent) -> Control {
         let before = (self.tabs.active().id, self.focus);
         let panel = (self.focus, self.vis.bottom);
-        let control = self.on_event(ev);
+        let mut control = self.on_event(ev);
+        if control == Control::Continue {
+            control = self.tx_after_event();
+        }
         self.sync_idle_tx_modes();
         self.drop_stale_connect_test();
         self.close_vim_cmdline_if_left(before);
@@ -445,7 +452,8 @@ impl App {
                 );
             }
             AppEvent::InputClosed(_) => return Control::Quit,
-            AppEvent::Tick => self.check_tx_wait(),
+            // `App::handle` checks the awaited Commit/Rollback after every event.
+            AppEvent::Tick => {}
         }
         Control::Continue
     }
@@ -1016,6 +1024,12 @@ impl App {
                     .tabs
                     .iter()
                     .any(|t| t.has_open_tx() && t.connection_id.as_deref() == Some(c.id.as_str()));
+                if editing && in_tx && (self.tx_busy() || self.tx_form.is_some()) {
+                    // Another edit already waits: keep this form open.
+                    self.modal = form.map(Modal::ConnectionForm);
+                    self.refuse_while_busy();
+                    return Control::Continue;
+                }
                 if editing && in_tx {
                     self.tx_form = form;
                     let origin = self.tabs.active().id;

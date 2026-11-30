@@ -3862,3 +3862,89 @@ fn editing_a_connection_in_use_asks_and_esc_keeps_the_form() {
     });
     assert_eq!(saved_connections(&t)[0].name, "fixture2");
 }
+
+#[test]
+fn manual_pending_write_asks_and_commits() {
+    let mut t = sqlite_app_with("transactions = \"manual\"\n");
+    t.pick_connection();
+    t.type_str("update n set x = x + 10000 returning x");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the first page", TIMEOUT, |a| {
+        a.tabs().active().page_pending()
+    });
+    // The worker has not reported the transaction yet: it may be open.
+    let screen = t.screen();
+    assert!(screen.contains("console-1● TX? "), "{screen}");
+    t.key(KeyCode::Char('w'), KeyModifiers::CONTROL);
+    assert!(
+        matches!(
+            tx_close(&t.app),
+            Some((_, databasetui::app::tx::AfterTx::CloseTab))
+        ),
+        "{:?}",
+        t.app.modal()
+    );
+    t.plain(KeyCode::Esc);
+    // F7 releases the page and commits.
+    t.plain(KeyCode::F(7));
+    t.pump_until("the commit", TIMEOUT, |a| {
+        let tab = a.tabs().active();
+        status_is(a, tr(Msg::TxCommitted)) && tab.running.is_none() && tab.tx == TxState::Idle
+    });
+    assert_eq!(
+        t.fixture_scalar("select count(*) from n where x > 10000"),
+        1200
+    );
+}
+
+#[test]
+fn manual_pending_select_asks() {
+    let mut t = sqlite_app_with("transactions = \"manual\"\n");
+    t.pick_connection();
+    t.type_str("select x from n");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the first page", TIMEOUT, |a| {
+        a.tabs().active().page_pending()
+    });
+    t.key(KeyCode::Char('w'), KeyModifiers::CONTROL);
+    assert!(tx_close(&t.app).is_some(), "{:?}", t.app.modal());
+}
+
+#[test]
+fn commit_waits_for_the_running_statement() {
+    let (mut t, server) = fake_pg_app("commit_waits_for_the_running_statement", |b| {
+        b.respond("select slow", FakeExec::UntilCancelled)
+    });
+    pick_fake_database(&mut t, 0);
+    t.type_str("begin;");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the transaction", TIMEOUT, |a| {
+        a.tabs().active().tx == TxState::Open && a.tabs().active().running.is_none()
+    });
+    t.type_str("\nselect slow");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the statement", TIMEOUT, |a| {
+        !a.tabs().active().results.is_empty()
+    });
+    let id = t.app.tabs().active().id;
+    t.key(KeyCode::Char('w'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::Char('c'));
+    assert!(status_is(&t.app, tr(Msg::TxBusy)));
+    // The commit waits behind the statement: no new run meanwhile.
+    t.plain(KeyCode::F(5));
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    assert!(status_is(&t.app, tr(Msg::TxBusyRefused)));
+    // Cancelling lets the commit through; a modal opened meanwhile stays.
+    t.plain(KeyCode::F(9));
+    t.plain(KeyCode::F(12));
+    t.pump_until("the commit", TIMEOUT, |_| server.commits() == 1);
+    t.pump_for(Duration::from_millis(200));
+    assert!(matches!(t.app.modal(), Some(Modal::Help { .. })));
+    assert_eq!(t.app.tabs().active().id, id);
+    // Once it closes, the close goes on (asking about the unsaved console).
+    t.plain(KeyCode::Esc);
+    match t.app.modal() {
+        Some(Modal::Confirm { message, .. }) => assert!(message.contains("console-1")),
+        other => panic!("expected the discard question, got {other:?}"),
+    }
+}

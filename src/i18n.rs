@@ -343,9 +343,12 @@ pub enum Msg {
     /// The commit or rollback asked by the transaction dialog did not
     /// answer in time; the action was not done.
     TxWaitTimeout,
-    /// Another commit or rollback asked by the transaction dialog is
-    /// still waiting for its answer.
+    /// The commit or rollback asked by the transaction dialog is waiting
+    /// for its answer.
     TxBusy,
+    /// An action was not done because the transaction dialog's commit or
+    /// rollback is still waiting for its answer.
+    TxBusyRefused,
     /// A commit succeeded.
     TxCommitted,
     /// A rollback succeeded.
@@ -971,6 +974,12 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         }
         (Locale::En, Msg::TxBusy) => "Waiting for the commit or rollback…",
         (Locale::PtBr, Msg::TxBusy) => "Aguardando o commit ou rollback…",
+        (Locale::En, Msg::TxBusyRefused) => {
+            "Waiting for the commit/rollback: action not done"
+        }
+        (Locale::PtBr, Msg::TxBusyRefused) => {
+            "Aguardando o commit/rollback: ação não executada"
+        }
         (Locale::En, Msg::TxCommitted) => "Transaction committed",
         (Locale::PtBr, Msg::TxCommitted) => "Commit feito",
         (Locale::En, Msg::TxRolledBack) => "Transaction rolled back",
