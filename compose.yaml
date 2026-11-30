@@ -8,7 +8,9 @@
 #
 # PostgreSQL also has a second database, `other`, and TLS on with the Debian
 # "snakeoil" self-signed certificate shipped in the image (enough for
-# `tls = require`, which does not verify the certificate).
+# `tls = require`, which does not verify the certificate). MySQL and MariaDB
+# 11.4 make their own self-signed certificates; MariaDB 10.6 gets one at
+# startup.
 
 x-password: &password 'p@ss:w/ord ção"''\'
 
@@ -86,6 +88,18 @@ services:
     <<: *mariadb
     image: mariadb:10.6
     ports: ["33106:3306"]
+    # MariaDB 10.6 has no TLS of its own (11.4 makes a certificate at
+    # startup): give it a throwaway self-signed one, enough for
+    # `tls = require`.
+    entrypoint:
+      - sh
+      - -c
+      - >-
+        openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj /CN=mariadb106
+        -keyout /tmp/tls-key.pem -out /tmp/tls-cert.pem 2>/dev/null &&
+        chown mysql:mysql /tmp/tls-key.pem /tmp/tls-cert.pem &&
+        exec docker-entrypoint.sh mariadbd
+        --ssl-cert=/tmp/tls-cert.pem --ssl-key=/tmp/tls-key.pem
   mariadb114:
     <<: *mariadb
     image: mariadb:11.4

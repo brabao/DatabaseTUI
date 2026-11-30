@@ -1462,6 +1462,7 @@ impl Statement<'_> {
             Err(_) if released && self.kind == StatementKind::Select => done(ExecSummary {
                 kind: StatementKind::Select,
                 rows_affected: None,
+                extra_results: 0,
             }),
             // Interrupted, or a query whose remaining rows are dropped.
             _ => {
@@ -1525,6 +1526,7 @@ mod tests {
                     return Ok(ExecSummary {
                         kind: StatementKind::Select,
                         rows_affected: None,
+                        extra_results: 0,
                     });
                 }
                 // A write with one result row, then it waits to be
@@ -1550,6 +1552,7 @@ mod tests {
                             return Ok(ExecSummary {
                                 kind: StatementKind::Insert,
                                 rows_affected: Some(1),
+                                extra_results: 0,
                             });
                         }
                     }
@@ -1558,6 +1561,7 @@ mod tests {
                     return Ok(ExecSummary {
                         kind: StatementKind::Other,
                         rows_affected: None,
+                        extra_results: 0,
                     })
                 }
                 _ => {}
@@ -1569,6 +1573,7 @@ mod tests {
                 "dml" => Ok(ExecSummary {
                     kind: StatementKind::Insert,
                     rows_affected: Some(1),
+                    extra_results: 0,
                 }),
                 // Runs until a later interrupt reaches it.
                 _ => {

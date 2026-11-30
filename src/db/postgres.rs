@@ -362,6 +362,7 @@ async fn stream(
     Ok(ExecSummary {
         kind,
         rows_affected,
+        extra_results: 0,
     })
 }
 

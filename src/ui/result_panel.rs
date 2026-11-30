@@ -479,6 +479,7 @@ mod tests {
         rs.summary = Some(ExecSummary {
             kind: StatementKind::Update,
             rows_affected: Some(3),
+            extra_results: 0,
         });
         assert_eq!(
             title(Some(&rs)),

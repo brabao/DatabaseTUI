@@ -888,6 +888,7 @@ mod tests {
             summary: crate::db::types::ExecSummary {
                 kind: StatementKind::Update,
                 rows_affected: Some(1),
+                extra_results: 0,
             },
             elapsed: Duration::ZERO,
             rows_fetched: 0,

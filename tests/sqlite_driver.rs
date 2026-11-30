@@ -141,7 +141,8 @@ async fn dml_reports_rows_affected() {
         sum,
         ExecSummary {
             kind: StatementKind::Update,
-            rows_affected: Some(3)
+            rows_affected: Some(3),
+            extra_results: 0,
         }
     );
 }
