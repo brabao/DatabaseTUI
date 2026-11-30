@@ -798,12 +798,14 @@ mod tests {
                     type_name: "INTEGER".into(),
                     nullable: false,
                     primary_key: true,
+                    generated: false,
                 },
                 ColumnInfo {
                     name: "customer_id".into(),
                     type_name: "INTEGER".into(),
                     nullable: false,
                     primary_key: false,
+                    generated: false,
                 },
             ],
             indexes: vec![IndexInfo {

@@ -71,6 +71,11 @@ impl Drop for SqliteSession {
     }
 }
 
+/// Quotes an identifier for SQLite: double quotes, doubled inside.
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
 fn map_err(e: sqlx::Error) -> DbError {
     if let sqlx::Error::Database(db) = &e {
         if db.code().as_deref() == Some(SQLITE_INTERRUPT) {
@@ -185,17 +190,9 @@ fn row_values(row: &SqliteRow) -> Vec<Value> {
     (0..row.len()).map(|i| value_at(row, i)).collect()
 }
 
-async fn send(sink: &RowSink, msg: SinkMsg) -> Result<(), DbError> {
-    // A closed receiver means the consumer abandoned the result.
-    sink.send(msg).await.map_err(|_| DbError::Cancelled)
-}
-
-/// Why [`stream`] failed.
-enum Failure {
-    /// SQLite (or sqlx) reported an error.
-    Sqlx(sqlx::Error),
-    /// Anything else (the consumer went away).
-    Db(DbError),
+/// Sends `msg`; `false` when the consumer is gone.
+async fn send(sink: &RowSink, msg: SinkMsg) -> bool {
+    sink.send(msg).await.is_ok()
 }
 
 /// Runs `sql` on `conn`, streaming its result into `sink`, except for the
@@ -206,51 +203,64 @@ async fn stream(
     conn: &mut sqlx::SqliteConnection,
     sql: &str,
     sink: &RowSink,
-) -> Result<(ExecSummary, Option<SinkMsg>), Failure> {
+) -> Result<(ExecSummary, Option<SinkMsg>), sqlx::Error> {
     let kind = crate::sql::classify(sql, Dialect::Sqlite);
+    let is_write = !matches!(kind, StatementKind::Select);
     let mut columns_sent = false;
     let mut batch: Vec<Vec<Value>> = Vec::with_capacity(BATCH_SIZE);
     let mut rows_affected: u64 = 0;
+    // The consumer went away. A query then runs on without delivering, so a
+    // real error is still reported and a cancel interrupts it; a write
+    // already did its work (SQLite applies a `RETURNING` write on the first
+    // step), so it stops being read.
+    let mut closed = false;
     {
         let mut stream = (&mut *conn).fetch_many(sqlx::AssertSqlSafe(sql.to_owned()));
         while let Some(item) = stream.next().await {
-            match item.map_err(Failure::Sqlx)? {
+            match item? {
                 Either::Left(done) => rows_affected = done.rows_affected(),
+                Either::Right(_) if closed => {}
                 Either::Right(row) => {
                     if !columns_sent {
-                        send(sink, SinkMsg::Columns(columns_of(&row)))
-                            .await
-                            .map_err(Failure::Db)?;
+                        closed = !send(sink, SinkMsg::Columns(columns_of(&row))).await;
                         columns_sent = true;
                     }
-                    batch.push(row_values(&row));
-                    if batch.len() >= BATCH_SIZE {
-                        send(sink, SinkMsg::Rows(std::mem::take(&mut batch)))
-                            .await
-                            .map_err(Failure::Db)?;
+                    if !closed {
+                        batch.push(row_values(&row));
+                        if batch.len() >= BATCH_SIZE {
+                            closed = !send(sink, SinkMsg::Rows(std::mem::take(&mut batch))).await;
+                        }
                     }
                 }
             }
+            if closed && is_write {
+                break;
+            }
         }
     }
-    let mut last = (!batch.is_empty()).then_some(SinkMsg::Rows(batch));
-    if !columns_sent {
-        // No rows: ask SQLite for the column list instead (best effort).
-        if let Ok(stmt) = (&mut *conn)
+    if closed && is_write {
+        // The stream was dropped, which finished the statement: SQLite now
+        // reports the changes it made.
+        rows_affected = changes(conn).await;
+    }
+    let mut last = (!closed && !batch.is_empty()).then_some(SinkMsg::Rows(batch));
+    // No rows: ask SQLite for the column list instead. Not for schema
+    // changes or transaction control: they have no columns, and compiling
+    // them again against the changed schema fails.
+    if !columns_sent && !matches!(kind, StatementKind::Ddl | StatementKind::Transaction) {
+        let stmt = (&mut *conn)
             .prepare(sqlx::AssertSqlSafe(sql.to_owned()).into_sql_str())
-            .await
-        {
-            if !stmt.columns().is_empty() {
-                let cols = stmt
-                    .columns()
-                    .iter()
-                    .map(|c| Column {
-                        name: c.name().to_string(),
-                        type_name: c.type_info().name().to_string(),
-                    })
-                    .collect();
-                last = Some(SinkMsg::Columns(cols));
-            }
+            .await?;
+        if !stmt.columns().is_empty() {
+            let cols = stmt
+                .columns()
+                .iter()
+                .map(|c| Column {
+                    name: c.name().to_string(),
+                    type_name: c.type_info().name().to_string(),
+                })
+                .collect();
+            last = Some(SinkMsg::Columns(cols));
         }
     }
     let rows_affected = matches!(
@@ -263,6 +273,18 @@ async fn stream(
         rows_affected,
     };
     Ok((summary, last))
+}
+
+/// Rows changed by the most recent completed INSERT, UPDATE or DELETE.
+async fn changes(conn: &mut sqlx::SqliteConnection) -> u64 {
+    let Ok(mut handle) = conn.lock_handle().await else {
+        return 0;
+    };
+    let db = handle.as_raw_handle();
+    // SAFETY: `handle` holds sqlx's lock on the connection, so `db` is a live
+    // `sqlite3*` that sqlx's worker thread does not use during the call.
+    let n = unsafe { libsqlite3_sys::sqlite3_changes64(db.as_ptr()) };
+    u64::try_from(n).unwrap_or(0)
 }
 
 /// PRAGMAs that only read, even with an argument.
@@ -353,8 +375,7 @@ impl Session for SqliteSession {
         }
         let res = match stream(&mut self.conn, sql, &sink).await {
             Ok(done) => Ok(done),
-            Err(Failure::Db(e)) => Err(e),
-            Err(Failure::Sqlx(e)) => {
+            Err(e) => {
                 let engine = matches!(e, sqlx::Error::Database(_));
                 let mut err = map_err(e);
                 if let DbError::Query { message, position } = &mut err {
@@ -375,7 +396,9 @@ impl Session for SqliteSession {
         let _ = self.refresh_tx().await;
         let (summary, last) = res?;
         if let Some(msg) = last {
-            send(&sink, msg).await?;
+            // A consumer that left needs no more; the statement's own result
+            // stands.
+            let _ = send(&sink, msg).await;
         }
         Ok(summary)
     }
@@ -428,20 +451,31 @@ impl Session for SqliteSession {
     }
 
     async fn list_schemas(&mut self) -> Result<Vec<SchemaInfo>, DbError> {
-        Ok(vec![SchemaInfo {
-            name: "main".into(),
-        }])
+        // `main` plus ATTACHed databases; the empty `temp` is left out.
+        let rows =
+            sqlx::query("SELECT name FROM pragma_database_list WHERE name <> 'temp' ORDER BY seq")
+                .fetch_all(&mut self.conn)
+                .await
+                .map_err(map_err)?;
+        Ok(rows
+            .iter()
+            .map(|r| SchemaInfo {
+                name: r.get("name"),
+            })
+            .collect())
     }
 
     async fn list_tables(&mut self, schema: &str) -> Result<Vec<TableInfo>, DbError> {
-        let rows = sqlx::query(
-            "SELECT name, type FROM sqlite_master \
+        let sql = format!(
+            "SELECT name, type FROM {}.sqlite_master \
              WHERE type IN ('table','view') AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' \
              ORDER BY name",
-        )
-        .fetch_all(&mut self.conn)
-        .await
-        .map_err(map_err)?;
+            quote_ident(schema)
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .fetch_all(&mut self.conn)
+            .await
+            .map_err(map_err)?;
         Ok(rows
             .iter()
             .map(|r| TableInfo {
@@ -457,7 +491,11 @@ impl Session for SqliteSession {
     }
 
     async fn describe_table(&mut self, schema: &str, table: &str) -> Result<TableDetail, DbError> {
-        let kind_row = sqlx::query("SELECT type FROM sqlite_master WHERE name = ?1")
+        let sql = format!(
+            "SELECT type FROM {}.sqlite_master WHERE name = ?1",
+            quote_ident(schema)
+        );
+        let kind_row = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(table)
             .fetch_optional(&mut self.conn)
             .await
@@ -466,10 +504,14 @@ impl Session for SqliteSession {
             Some(r) if r.get::<String, _>("type") == "view" => TableType::View,
             _ => TableType::Table,
         };
+        // `table_xinfo` also lists hidden columns; `hidden` 2 and 3 are
+        // generated (virtual and stored).
         let columns = sqlx::query(
-            "SELECT name, type, \"notnull\" AS not_null, pk FROM pragma_table_info(?1) ORDER BY cid",
+            "SELECT name, type, \"notnull\" AS not_null, pk, hidden \
+             FROM pragma_table_xinfo(?1, ?2) ORDER BY cid",
         )
         .bind(table)
+        .bind(schema)
         .fetch_all(&mut self.conn)
         .await
         .map_err(map_err)?
@@ -479,22 +521,26 @@ impl Session for SqliteSession {
             type_name: r.get("type"),
             nullable: r.get::<i64, _>("not_null") == 0,
             primary_key: r.get::<i64, _>("pk") > 0,
+            generated: matches!(r.get::<i64, _>("hidden"), 2 | 3),
         })
         .collect();
 
-        let index_rows =
-            sqlx::query("SELECT name, \"unique\" AS uniq FROM pragma_index_list(?1) ORDER BY seq")
-                .bind(table)
-                .fetch_all(&mut self.conn)
-                .await
-                .map_err(map_err)?;
+        let index_rows = sqlx::query(
+            "SELECT name, \"unique\" AS uniq FROM pragma_index_list(?1, ?2) ORDER BY seq",
+        )
+        .bind(table)
+        .bind(schema)
+        .fetch_all(&mut self.conn)
+        .await
+        .map_err(map_err)?;
         let mut indexes = Vec::new();
         for r in &index_rows {
             let name: String = r.get("name");
             let cols = sqlx::query(
-                "SELECT name FROM pragma_index_info(?1) WHERE name IS NOT NULL ORDER BY seqno",
+                "SELECT name FROM pragma_index_info(?1, ?2) WHERE name IS NOT NULL ORDER BY seqno",
             )
             .bind(&name)
+            .bind(schema)
             .fetch_all(&mut self.conn)
             .await
             .map_err(map_err)?
@@ -589,9 +635,10 @@ impl SqliteSession {
     async fn table_fks(&mut self, schema: &str, table: &str) -> Result<Vec<ForeignKey>, DbError> {
         let rows = sqlx::query(
             "SELECT id, \"table\" AS ref_table, \"from\" AS from_col, \"to\" AS to_col \
-             FROM pragma_foreign_key_list(?1) ORDER BY id, seq",
+             FROM pragma_foreign_key_list(?1, ?2) ORDER BY id, seq",
         )
         .bind(table)
+        .bind(schema)
         .fetch_all(&mut self.conn)
         .await
         .map_err(map_err)?;

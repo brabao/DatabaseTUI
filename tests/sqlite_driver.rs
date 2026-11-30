@@ -314,7 +314,9 @@ async fn session_reusable_after_sink_closed() {
             tx,
         )
         .await;
-    assert!(matches!(res, Err(DbError::Cancelled)), "{res:?}");
+    // The driver cannot tell why the consumer left: only the user's cancel
+    // is `Cancelled`; here the statement simply ran to its end.
+    assert!(res.is_ok(), "{res:?}");
     let (m, _) = run(&mut s, "SELECT 1").await.unwrap();
     assert_eq!(rows(&m), vec![vec![Value::Int(1)]]);
 }
@@ -516,4 +518,94 @@ async fn open_session_password_modes_ignored() {
     assert_eq!(s.cancel_retry(), Some(Duration::from_millis(50)));
     let (m, _) = run(&mut s, "SELECT 1").await.unwrap();
     assert_eq!(rows(&m), vec![vec![Value::Int(1)]]);
+}
+
+#[tokio::test]
+async fn empty_result_reprepare_reports_error() {
+    let (dir, mut s) = fixture().await;
+    sqlx::query("CREATE TABLE gone(a INTEGER)")
+        .execute(&mut raw_conn(&dir).await)
+        .await
+        .unwrap();
+    // Cache the statement, then drop its table from another connection.
+    run(&mut s, "select * from gone where 0").await.unwrap();
+    sqlx::query("DROP TABLE gone")
+        .execute(&mut raw_conn(&dir).await)
+        .await
+        .unwrap();
+    let res = run(&mut s, "select * from gone where 0").await;
+    assert!(matches!(res, Err(DbError::Query { .. })), "{res:?}");
+}
+
+async fn raw_conn(dir: &TempDir) -> sqlx::SqliteConnection {
+    SqliteConnectOptions::new()
+        .filename(dir.path().join("t.db"))
+        .connect()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn generated_columns_listed() {
+    let (dir, mut s) = fixture().await;
+    sqlx::query("CREATE TABLE g(a int, b int generated always as (a*2), c int generated always as (a+1) stored)")
+        .execute(&mut raw_conn(&dir).await)
+        .await
+        .unwrap();
+    let d = s.describe_table("main", "g").await.unwrap();
+    let flags: Vec<_> = d
+        .columns
+        .iter()
+        .map(|c| (c.name.as_str(), c.generated))
+        .collect();
+    assert_eq!(flags, [("a", false), ("b", true), ("c", true)]);
+}
+
+#[tokio::test]
+async fn attached_schema_is_listed_and_used() {
+    let (dir, mut s) = fixture().await;
+    let other = dir.path().join("o.db");
+    let mut c = SqliteConnectOptions::new()
+        .filename(&other)
+        .create_if_missing(true)
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE t(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES t(id))")
+        .execute(&mut c)
+        .await
+        .unwrap();
+    c.close().await.unwrap();
+    let quoted = other.display().to_string().replace('\'', "''");
+    run(&mut s, &format!("attach '{quoted}' as other"))
+        .await
+        .unwrap();
+
+    let names: Vec<_> = s
+        .list_schemas()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|x| x.name)
+        .collect();
+    assert_eq!(names, ["main", "other"]);
+    let tables = s.list_tables("other").await.unwrap();
+    assert_eq!(
+        tables
+            .iter()
+            .map(|t| (&*t.schema, &*t.name))
+            .collect::<Vec<_>>(),
+        [("other", "t")]
+    );
+    let d = s.describe_table("other", "t").await.unwrap();
+    assert_eq!(d.columns.len(), 2);
+    assert_eq!(d.foreign_keys.len(), 1);
+    assert_eq!(s.foreign_keys("other").await.unwrap().len(), 1);
+    // The main schema is unaffected.
+    assert!(s
+        .list_tables("main")
+        .await
+        .unwrap()
+        .iter()
+        .all(|t| t.name != "t"));
 }

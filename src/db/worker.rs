@@ -57,10 +57,14 @@
 //! - `Failed { error: Cancelled }` otherwise, including a query that finished
 //!   but whose remaining rows are dropped.
 //!
-//! Known limitation: a write that is aborted while its rows are being
-//! delivered (e.g. `INSERT ... RETURNING` on a pending page) is reported as
-//! `Failed { error: Cancelled }`, even though SQLite may already have
-//! committed it.
+//! A write whose rows were still being delivered when the abort came (e.g.
+//! `INSERT ... RETURNING` on a pending page) has already made its changes, so
+//! it is not interrupted: the receiver is dropped, the driver stops
+//! delivering and lets the write end, and the statement is reported as `Done`
+//! with the `rows_affected` the driver knows. A write interrupted before it
+//! produced rows that the interrupt rolled back is `Failed { error: Cancelled }`.
+//! `Cancelled` always means the user's cancel took effect; a consumer that
+//! merely went away is not one.
 //!
 //! A new `Execute` while a statement is running cancels the old run the same
 //! way (it gets its `Done`/`Failed`), then starts the new run. Only a pending
@@ -427,6 +431,7 @@ async fn run(
             cancel: session.cancel_handle(),
             retry: session.cancel_retry(),
             paging,
+            kind: classify(&sql, dialect),
         };
         match stmt.run(session, &sql, cmds, queued_meta).await {
             StmtEnd::Next => {}
@@ -499,6 +504,8 @@ struct Statement<'a> {
     /// [`Session::cancel_retry`] of the session.
     retry: Option<Duration>,
     paging: Paging,
+    /// Classification of the statement.
+    kind: StatementKind,
 }
 
 /// Receives from the sink, or never resolves once it is gone.
@@ -666,7 +673,15 @@ impl Statement<'_> {
             }
 
             let closing = matches!(abort, Some(Abort::Close));
-            let interrupting = abort.is_some() && result.is_none();
+            // A write that already produced rows has made its changes (only
+            // the output is left): dropping the receiver ends it without
+            // undoing them, so it is not interrupted.
+            let write_applied = columns_sent
+                && matches!(
+                    self.kind,
+                    StatementKind::Insert | StatementKind::Update | StatementKind::Delete
+                );
+            let interrupting = abort.is_some() && result.is_none() && !write_applied;
             tokio::select! {
                 biased;
                 // Disabled once closing: a closed channel would be ready forever.
@@ -691,7 +706,7 @@ impl Statement<'_> {
                             quiet = pending_page && matches!(next, Abort::Supersede { .. });
                         }
                         abort = Some(merge_abort(abort.take(), next));
-                        if result.is_none() {
+                        if result.is_none() && !write_applied {
                             self.fire_cancel();
                         }
                         // Dropping the receiver unblocks a driver waiting on
