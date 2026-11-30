@@ -315,7 +315,7 @@ impl App {
                 .insert(cfg.id.clone(), (generation, copy));
         }
         self.secrets.remember(&cfg.id, password);
-        self.resume(pending);
+        self.resume(pending, &cfg);
     }
 
     /// The password dialog's `Esc`: the waiting action is given up (a
@@ -348,7 +348,9 @@ impl App {
             PendingConnect::Execute { .. } => {
                 self.set_status(tr(Msg::ConnectAborted), MessageLevel::Warning);
             }
-            PendingConnect::Export(_) | PendingConnect::Databases { .. } => {}
+            // The picker that was waiting is gone: no run after it.
+            PendingConnect::Databases { .. } => self.run_after_pick = false,
+            PendingConnect::Export(_) => {}
         }
     }
 
@@ -377,8 +379,9 @@ impl App {
         });
     }
 
-    /// Does a waiting action again (the password is in memory now).
-    fn resume(&mut self, p: PendingConnect) {
+    /// Does a waiting action again (the password of `cfg` is in memory
+    /// now).
+    fn resume(&mut self, p: PendingConnect, cfg: &ConnectionConfig) {
         match p {
             PendingConnect::Execute { tab } => {
                 let index = self.tabs.iter().position(|t| t.id == tab);
@@ -393,13 +396,15 @@ impl App {
                 request,
             } => self.request_metadata(&MetaKey::new(&conn, database.as_deref()), request),
             PendingConnect::Export(req) => self.start_export(req),
+            // The picker's database step comes back (loading again).
             PendingConnect::Databases { tab } => {
-                let conn = self.tabs.get(tab).and_then(|t| t.connection_id.clone());
-                // Asked to the worker that answers for the whole
-                // connection (its default database's, for PostgreSQL).
-                let key = conn.and_then(|c| self.store.get(&c)).map(MetaKey::home);
-                if let Some(key) = key {
-                    self.request_metadata(&key, MetadataRequest::Databases);
+                let index = self.tabs.iter().position(|t| t.id == tab);
+                match index {
+                    Some(i) => {
+                        self.tabs.set_active(i);
+                        self.open_database_picker(cfg);
+                    }
+                    None => self.run_after_pick = false,
                 }
             }
             // Handled by `submit_password` (it needs the password).

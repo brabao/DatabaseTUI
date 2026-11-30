@@ -1,6 +1,6 @@
 //! The editor session saved across restarts (`<data_dir>/session.toml`):
 //! the open tabs (a workspace file, or a console with its text), each tab's
-//! connection and cursor, the active tab and the visible panels.
+//! connection, database and cursor, the active tab and the visible panels.
 //!
 //! This module only defines the file's shape and reads/serializes it; the
 //! app builds a [`SessionState`] from its tabs and the background
@@ -27,6 +27,9 @@ pub struct TabState {
     /// Id of the saved connection chosen for the tab.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection: Option<String>,
+    /// Database of that connection the tab uses (`None`: its default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
     /// Cursor as zero-based (line, char column).
     #[serde(default)]
     pub cursor: (usize, usize),
@@ -145,6 +148,7 @@ mod tests {
                     file: Some("d/a.sql".into()),
                     title: "a.sql".into(),
                     connection: Some("c1".into()),
+                    database: Some("app".into()),
                     cursor: (2, 3),
                     text: None,
                 },
@@ -153,6 +157,7 @@ mod tests {
                     file: None,
                     title: "console-3".into(),
                     connection: None,
+                    database: None,
                     cursor: (0, 7),
                     text: Some("select 'ção'\n".into()),
                 },

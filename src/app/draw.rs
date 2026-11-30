@@ -1,8 +1,8 @@
 //! Rendering of the whole screen.
 
 use ratatui::layout::Rect;
-use ratatui::style::Style;
-use ratatui::text::Line;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders};
 use ratatui::Frame;
 
@@ -20,9 +20,44 @@ use crate::ui::modal::ModalView;
 use crate::ui::output_panel::OutputPanel;
 use crate::ui::result_panel::ResultPanel;
 use crate::ui::statusbar::StatusBar;
-use crate::ui::tabs_bar::{TabTitle, TabsBar};
+use crate::ui::tabs_bar::{
+    conn_db_text, tx_indicator, tx_indicator_style, TabLabel, TabsBar, PRODUCTION,
+};
 
 impl App {
+    /// The editor's header (plan decisions 2 and 3): the active tab's
+    /// `[connection/database]`, after a `●` on a production connection,
+    /// and its transaction indicator. `None` without a connection.
+    fn editor_header(&self) -> Option<Line<'static>> {
+        let theme = &self.theme;
+        let tab = self.tabs.active();
+        let conn = tab
+            .connection_id
+            .as_deref()
+            .and_then(|id| self.store.get(id))?;
+        let style = if conn.production {
+            Style::default()
+                .fg(theme.production)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.dim)
+        };
+        let mut spans = vec![Span::raw(" ")];
+        if conn.production {
+            spans.push(Span::styled(PRODUCTION, style));
+        }
+        spans.push(Span::styled(
+            format!("[{}]", conn_db_text(&conn.name, tab.database.as_deref())),
+            style,
+        ));
+        if let Some(tx) = tx_indicator(tab.tx, tab.tx_mode) {
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled(tx, tx_indicator_style(tab.tx, theme)));
+        }
+        spans.push(Span::raw(" "));
+        Some(Line::from(spans))
+    }
+
     /// Draws the UI (or only the "terminal too small" warning).
     pub fn draw(&mut self, f: &mut Frame) {
         let area = f.area();
@@ -58,17 +93,20 @@ impl App {
             );
         }
 
-        let titles: Vec<TabTitle> = self
+        let titles: Vec<TabLabel> = self
             .tabs
             .iter()
             .map(|t| {
                 let conn = t.connection_id.as_deref().and_then(|id| self.store.get(id));
-                TabTitle {
+                TabLabel {
                     conn_label: conn.map(|c| c.name.clone()),
+                    database: t.database.clone(),
                     title: t.title.clone(),
                     dirty: t.buffer.is_dirty(),
                     production: conn.is_some_and(|c| c.production),
                     running: t.is_busy(),
+                    tx: t.tx,
+                    tx_mode: t.tx_mode,
                 }
             })
             .collect();
@@ -91,6 +129,9 @@ impl App {
             } else {
                 theme.border
             }));
+        if let Some(header) = self.editor_header() {
+            block = block.title_top(header);
+        }
         if let Some((label, _)) = &vim {
             block = block.title_top(
                 Line::styled(format!(" {label} "), Style::default().fg(theme.accent))

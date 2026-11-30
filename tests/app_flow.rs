@@ -18,7 +18,7 @@ use databasetui::config::connections::{
 };
 use databasetui::config::settings::Settings;
 use databasetui::db::types::Value;
-use databasetui::db::types::{DriverKind, Product, ServerVersion};
+use databasetui::db::types::{DriverKind, Product, ServerVersion, TxState};
 use databasetui::db::worker::SessionEvent;
 use databasetui::db::DbError;
 use databasetui::i18n::{tr, trf, Msg};
@@ -30,7 +30,7 @@ use databasetui::secrets::{Secret, SecretError, SecretStore};
 use databasetui::ui::modal::{ConnectionFormState, FormField, Modal, TestState};
 
 use common::app::{keyring_password, test_secrets, wait_all, TestApp, CONN_NAME, TIMEOUT};
-use databasetui::db::testing::{register_fake, FakeBehaviour, FakeServer};
+use databasetui::db::testing::{register_fake, FakeBehaviour, FakeExec, FakeServer};
 
 /// Runs for minutes unless interrupted; bounded so a lost interrupt cannot
 /// hang the suite forever.
@@ -2709,6 +2709,8 @@ fn password_modal(app: &App) -> Option<(&str, Option<&str>)> {
 fn run_until_prompt(t: &mut TestApp, sql: &str) {
     t.plain(KeyCode::F(6));
     t.plain(KeyCode::Enter);
+    // The database step: `Enter` before the list loads takes the default.
+    t.plain(KeyCode::Enter);
     assert_eq!(t.app.tabs().active().connection_id.as_deref(), Some("f1"));
     t.type_str(sql);
     t.plain(KeyCode::F(5));
@@ -2780,10 +2782,12 @@ fn replaced_run_says_it_was_dropped() {
     // Two tabs on the same connection run before either prompt shows.
     t.plain(KeyCode::F(6));
     t.plain(KeyCode::Enter);
+    t.plain(KeyCode::Enter);
     t.type_str("select 7");
     t.plain(KeyCode::F(5));
     t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
     t.plain(KeyCode::F(6));
+    t.plain(KeyCode::Enter);
     t.plain(KeyCode::Enter);
     t.type_str("select 8");
     t.plain(KeyCode::F(5));
@@ -3035,4 +3039,368 @@ fn keyring_unavailable_warns_once() {
     t.pump_until("password dialog", TIMEOUT, |a| password_modal(a).is_some());
     t.pump_for(Duration::from_millis(100));
     assert!(!status_starts(&t.app, tr(Msg::KeyringUnavailable)));
+}
+
+// --- Connection and database per tab, session events ---
+
+/// A saved Postgres connection `f1` (`fake`, no password) on the fake
+/// server registered with `behaviour` at `fake://{name}`.
+fn fake_pg_app(
+    name: &str,
+    behaviour: impl FnOnce(FakeBehaviour) -> FakeBehaviour,
+) -> (TestApp, FakeServer) {
+    let host = format!("fake://{name}");
+    let server = register_fake(DriverKind::Postgres, behaviour(FakeBehaviour::new(&host)));
+    (
+        TestApp::with_connections_toml(&fake_toml(&host, "none")),
+        server,
+    )
+}
+
+fn database_picker(app: &App) -> Option<(&str, Option<&[String]>, usize)> {
+    match app.modal() {
+        Some(Modal::DatabasePicker {
+            conn_id,
+            items,
+            selected,
+        }) => Some((conn_id.as_str(), items.as_deref(), *selected)),
+        _ => None,
+    }
+}
+
+/// F6 on the fake connection `f1`, then its database list (waited for)
+/// and `Enter` on the database at `index`.
+fn pick_fake_database(t: &mut TestApp, index: usize) {
+    t.plain(KeyCode::F(6));
+    t.plain(KeyCode::Enter);
+    t.pump_until("the databases", TIMEOUT, |a| {
+        database_picker(a).is_some_and(|(_, items, _)| items.is_some())
+    });
+    while database_picker(&t.app).is_some_and(|(_, _, s)| s > index) {
+        t.plain(KeyCode::Up);
+    }
+    while database_picker(&t.app).is_some_and(|(_, _, s)| s < index) {
+        t.plain(KeyCode::Down);
+    }
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+}
+
+fn tab_session(app: &App) -> Option<u64> {
+    app.tabs().active().session.as_ref().map(|s| s.id)
+}
+
+#[test]
+fn picker_two_steps_for_postgres() {
+    let (mut t, _server) = fake_pg_app("picker_two_steps_for_postgres", |b| {
+        b.databases(&["app", "other"])
+    });
+    t.plain(KeyCode::F(6));
+    t.plain(KeyCode::Enter);
+    // Step 2: the databases load in the background.
+    assert_eq!(database_picker(&t.app), Some(("f1", None, 0)));
+    assert!(t.screen().contains(tr(Msg::DbTreeLoading)));
+    t.pump_until("the databases", TIMEOUT, |a| {
+        database_picker(a).is_some_and(|(_, items, _)| items.is_some())
+    });
+    let (_, items, selected) = database_picker(&t.app).unwrap();
+    assert_eq!(items.unwrap(), ["app", "other"]);
+    assert_eq!(selected, 0, "the connection's database comes first");
+    // Esc goes back to step 1; the list is cached now.
+    t.plain(KeyCode::Esc);
+    assert!(matches!(
+        t.app.modal(),
+        Some(Modal::ConnectionPicker { .. })
+    ));
+    t.plain(KeyCode::Enter);
+    let (_, items, _) = database_picker(&t.app).unwrap();
+    assert_eq!(items.unwrap(), ["app", "other"]);
+    t.plain(KeyCode::Down);
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none());
+    let tab = t.app.tabs().active();
+    assert_eq!(tab.connection_id.as_deref(), Some("f1"));
+    assert_eq!(tab.database.as_deref(), Some("other"));
+    assert!(t.screen().contains("[fake/other]"), "{}", t.screen());
+    // The restored session remembers the database.
+    let mut t = t.restart(|_| {});
+    let tab = t.app.tabs().active();
+    assert_eq!(tab.connection_id.as_deref(), Some("f1"));
+    assert_eq!(tab.database.as_deref(), Some("other"));
+    assert!(t.screen().contains("[fake/other]"));
+}
+
+#[test]
+fn picker_database_opens_the_session_there() {
+    let (mut t, server) = fake_pg_app("picker_database_opens_the_session_there", |b| {
+        b.databases(&["app", "other"])
+    });
+    pick_fake_database(&mut t, 1);
+    t.type_str("select 1");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 1") == 1);
+    let first = tab_session(&t.app).expect("a session");
+    // Back to `app`: PostgreSQL closes the session; the next run opens
+    // another one there.
+    pick_fake_database(&mut t, 0);
+    assert!(tab_session(&t.app).is_none());
+    assert_eq!(t.app.tabs().active().database.as_deref(), Some("app"));
+    t.plain(KeyCode::F(5));
+    t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 1") == 2);
+    assert_ne!(tab_session(&t.app), Some(first));
+    // The picker's worker and the tab's two sessions.
+    assert_eq!(server.connections(), 3);
+}
+
+#[test]
+fn file_remembers_its_database() {
+    let (mut t, _server) = fake_pg_app("file_remembers_its_database", |b| {
+        b.databases(&["app", "other"])
+    });
+    t.key(KeyCode::Left, KeyModifiers::ALT);
+    t.plain(KeyCode::Enter);
+    assert_eq!(t.app.tabs().active().title, "a.sql");
+    pick_fake_database(&mut t, 1);
+    let index = t.index_text();
+    assert!(index.contains("connection = \"f1\""), "{index}");
+    assert!(index.contains("database = \"other\""), "{index}");
+}
+
+#[test]
+fn disconnect_frees_tab() {
+    let (mut t, _server) = fake_pg_app("disconnect_frees_tab", |b| {
+        b.respond(
+            "select lost",
+            FakeExec::Fail(DbError::ConnectionLost("server closed".into())),
+        )
+    });
+    pick_fake_database(&mut t, 0);
+    t.type_str("begin");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the transaction", TIMEOUT, |a| {
+        a.tabs().active().tx == TxState::Open
+    });
+    let screen = t.screen();
+    // The tab's label and the editor's header.
+    assert!(screen.contains("[fake/app] console-1● TX"), "{screen}");
+    assert!(screen.contains("╭ [fake/app] TX ─"), "{screen}");
+    let first = tab_session(&t.app).expect("a session");
+    t.type_str(";\nselect lost");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the session to end", TIMEOUT, |a| {
+        a.tabs().active().session.is_none()
+    });
+    let tab = t.app.tabs().active();
+    assert!(tab.running.is_none());
+    assert_eq!(tab.tx, TxState::Idle);
+    let (status, _) = t.app.status_message().unwrap();
+    assert!(status.contains(tr(Msg::TxLost)), "{status}");
+    assert!(status.contains("server closed"), "{status}");
+    t.pump_until("the failure in the Output", TIMEOUT, |a| {
+        a.output()
+            .entries
+            .iter()
+            .any(|e| e.sql == "select lost" && e.status == RunStatus::Error)
+    });
+    // The next run reconnects.
+    t.plain(KeyCode::F(5));
+    t.pump_until("a new session", TIMEOUT, |a| {
+        tab_session(a).is_some_and(|id| id != first)
+    });
+}
+
+#[test]
+fn worker_panic_frees_tab() {
+    let (mut t, _server) = fake_pg_app("worker_panic_frees_tab", |b| {
+        b.respond("select boom", FakeExec::Panic)
+    });
+    pick_fake_database(&mut t, 0);
+    t.type_str("select boom");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the worker to die", TIMEOUT, |a| {
+        a.tabs().active().session.is_none()
+    });
+    assert!(t.app.tabs().active().running.is_none());
+    let prefix = trf(Msg::WorkerDied, &[("message", &"")]);
+    assert!(
+        status_starts(&t.app, &prefix),
+        "{:?}",
+        t.app.status_message()
+    );
+    // The grid shows the error too.
+    assert!(t.screen().contains("fake server panicked"));
+    t.pump_until("the run in the Output", TIMEOUT, |a| {
+        a.output().entries.iter().any(|e| e.sql == "select boom")
+    });
+    let entry = t
+        .app
+        .output()
+        .entries
+        .iter()
+        .find(|e| e.sql == "select boom")
+        .unwrap();
+    assert_eq!(entry.status, RunStatus::Error);
+    assert!(entry.error.as_deref().unwrap().contains("panicked"));
+}
+
+#[test]
+fn old_server_warns_once() {
+    let (mut t, server) = fake_pg_app("old_server_warns_once", |b| {
+        b.version(Product::Postgres, "12.9")
+    });
+    let warning = trf(
+        Msg::ServerTooOld,
+        &[
+            ("product", &"PostgreSQL"),
+            ("version", &"12.9"),
+            ("min", &"13"),
+        ],
+    );
+    let warned = |a: &App| {
+        a.status_message()
+            .is_some_and(|(m, _)| m.contains(&warning))
+    };
+    // The first connection (the picker's, listing the databases) warns.
+    t.plain(KeyCode::F(6));
+    t.plain(KeyCode::Enter);
+    t.pump_until("the warning", TIMEOUT, warned);
+    t.pump_until("the databases", TIMEOUT, |a| {
+        database_picker(a).is_some_and(|(_, items, _)| items.is_some())
+    });
+    t.plain(KeyCode::Enter);
+    // The tab's own session, then another tab's: no second warning.
+    t.type_str("select 1");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the run", TIMEOUT, |a| {
+        assert!(!warned(a), "warned again");
+        ok_entries(a, "select 1") == 1
+    });
+    t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    pick_fake_database(&mut t, 0);
+    t.type_str("select 2");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the second run", TIMEOUT, |a| {
+        assert!(!warned(a), "warned again");
+        ok_entries(a, "select 2") == 1
+    });
+    assert_eq!(server.connections(), 3);
+}
+
+#[test]
+fn kind_mismatch_warns() {
+    let host = "fake://kind_mismatch_warns";
+    register_fake(
+        DriverKind::Mysql,
+        FakeBehaviour::new(host).version(Product::Mariadb, "11.4.2-MariaDB"),
+    );
+    let toml = format!(
+        "[[connection]]\nid = \"m1\"\nname = \"my\"\nkind = \"mysql\"\nhost = \"{host}\"\n\
+         port = 3306\nuser = \"u\"\npassword = \"none\"\n"
+    );
+    let mut t = TestApp::with_connections_toml(&toml);
+    t.plain(KeyCode::F(6));
+    t.plain(KeyCode::Enter);
+    let warning = trf(
+        Msg::KindMismatch,
+        &[("chosen", &"MySQL"), ("server", &"MariaDB")],
+    );
+    t.pump_until("the warning", TIMEOUT, |a| {
+        a.status_message()
+            .is_some_and(|(m, _)| m.contains(&warning))
+    });
+}
+
+#[test]
+fn picker_asks_password_then_lists_databases() {
+    let (mut t, server) = fake_app("picker_asks_password_then_lists_databases", "ask");
+    t.type_str("select 9");
+    t.plain(KeyCode::F(5));
+    // F5 without a connection: the picker, then its database step.
+    assert!(matches!(
+        t.app.modal(),
+        Some(Modal::ConnectionPicker { .. })
+    ));
+    t.plain(KeyCode::Enter);
+    t.pump_until("password dialog", TIMEOUT, |a| password_modal(a).is_some());
+    assert!(matches!(
+        t.app.pending_connect(),
+        Some(databasetui::app::PendingConnect::Databases { .. })
+    ));
+    t.type_str("ok");
+    t.plain(KeyCode::Enter);
+    // The database step comes back and loads.
+    assert_eq!(
+        database_picker(&t.app).map(|(c, i, _)| (c, i)),
+        Some(("f1", None))
+    );
+    t.pump_until("the databases", TIMEOUT, |a| {
+        database_picker(a).is_some_and(|(_, items, _)| items.is_some())
+    });
+    t.plain(KeyCode::Enter);
+    assert_eq!(t.app.tabs().active().database.as_deref(), Some("app"));
+    // ... and the run F5 asked for goes on, with the password typed.
+    t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 9") == 1);
+    assert_eq!(server.connections(), 2);
+}
+
+#[test]
+fn picker_password_escape_gives_up() {
+    let (mut t, _server) = fake_app("picker_password_escape_gives_up", "ask");
+    t.plain(KeyCode::F(6));
+    t.plain(KeyCode::Enter);
+    t.pump_until("password dialog", TIMEOUT, |a| password_modal(a).is_some());
+    t.plain(KeyCode::Esc);
+    assert!(t.app.modal().is_none());
+    assert!(status_is(&t.app, tr(Msg::ConnectAborted)));
+    assert!(t.app.tabs().active().connection_id.is_none());
+}
+
+/// A saved MySQL connection `m1` (`my`) on the fake server at `host`.
+fn fake_mysql_toml(host: &str) -> String {
+    format!(
+        "[[connection]]\nid = \"f1\"\nname = \"my\"\nkind = \"mysql\"\nhost = \"{host}\"\n\
+         port = 3306\nuser = \"u\"\ndatabase = \"app\"\npassword = \"none\"\n"
+    )
+}
+
+#[test]
+fn mysql_switches_database_in_the_session() {
+    let host = "fake://mysql_switches_database_in_the_session";
+    register_fake(
+        DriverKind::Mysql,
+        FakeBehaviour::new(host).databases(&["app", "other"]),
+    );
+    let mut t = TestApp::with_connections_toml(&fake_mysql_toml(host));
+    pick_fake_database(&mut t, 0);
+    t.type_str("select 1");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 1") == 1);
+    let session = tab_session(&t.app).expect("a session");
+    // `USE` in the same session; the tab follows the session.
+    pick_fake_database(&mut t, 1);
+    t.pump_until("the database change", TIMEOUT, |a| {
+        a.tabs().active().database.as_deref() == Some("other")
+    });
+    assert_eq!(tab_session(&t.app), Some(session));
+    assert!(t.screen().contains("[my/other]"));
+}
+
+#[test]
+fn open_transaction_blocks_switching_database() {
+    let (mut t, _server) = fake_pg_app("open_transaction_blocks_switching_database", |b| {
+        b.databases(&["app", "other"])
+    });
+    pick_fake_database(&mut t, 0);
+    t.type_str("begin");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the transaction", TIMEOUT, |a| {
+        a.tabs().active().tx == TxState::Open
+    });
+    let session = tab_session(&t.app);
+    pick_fake_database(&mut t, 1);
+    assert!(status_is(&t.app, tr(Msg::TxBlocksSwitch)));
+    let tab = t.app.tabs().active();
+    assert_eq!(tab.database.as_deref(), Some("app"));
+    assert_eq!(tab_session(&t.app), session);
+    assert_eq!(tab.tx, TxState::Open);
 }

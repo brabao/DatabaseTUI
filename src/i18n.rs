@@ -321,6 +321,26 @@ pub enum Msg {
     CancelFailed,
     /// A cancellation request did not answer and the connection was closed.
     CancelTimeout,
+    /// The server is older than the oldest supported version; args
+    /// `product`, `version` and `min`.
+    ServerTooOld,
+    /// The connection dropped with a transaction open, which the server
+    /// rolled back.
+    TxLost,
+    /// A session worker panicked; arg `message`.
+    WorkerDied,
+    /// A pending result is being read to its end and dropped (cancelling
+    /// it would abort the open transaction).
+    Draining,
+    /// Switching the connection or database of a tab with an open
+    /// transaction was refused.
+    TxBlocksSwitch,
+    /// Title of the database step of the tab's connection picker; arg `name`.
+    DatabasePickerTitle,
+    /// Hint of the database step of the picker.
+    DatabasePickerHint,
+    /// The database step's list is empty (or could not be loaded).
+    DatabasePickerEmpty,
     /// The tab's connection no longer exists.
     UnknownConnection,
     /// History could not be opened or written; arg `msg`.
@@ -885,6 +905,32 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         }
         (Locale::PtBr, Msg::CancelTimeout) => {
             "O pedido de cancelamento não respondeu; a conexão foi fechada"
+        }
+        (Locale::En, Msg::ServerTooOld) => {
+            "{product} {version} is older than the oldest supported version ({min}); some features may fail"
+        }
+        (Locale::PtBr, Msg::ServerTooOld) => {
+            "{product} {version} é anterior à versão mínima suportada ({min}); alguns recursos podem falhar"
+        }
+        (Locale::En, Msg::TxLost) => "The open transaction was rolled back by the server",
+        (Locale::PtBr, Msg::TxLost) => "A transação aberta foi desfeita pelo servidor",
+        (Locale::En, Msg::WorkerDied) => "Internal session error: {message}",
+        (Locale::PtBr, Msg::WorkerDied) => "Erro interno na sessão: {message}",
+        (Locale::En, Msg::Draining) => "Discarding the result…",
+        (Locale::PtBr, Msg::Draining) => "Descartando resultado…",
+        (Locale::En, Msg::TxBlocksSwitch) => {
+            "This tab has an open transaction: commit or roll back before switching its connection or database"
+        }
+        (Locale::PtBr, Msg::TxBlocksSwitch) => {
+            "Esta aba tem uma transação aberta: faça commit ou rollback antes de trocar a conexão ou a database"
+        }
+        (Locale::En, Msg::DatabasePickerTitle) => "Database of {name}",
+        (Locale::PtBr, Msg::DatabasePickerTitle) => "Database de {name}",
+        (Locale::En, Msg::DatabasePickerHint) => "Enter choose · Esc back",
+        (Locale::PtBr, Msg::DatabasePickerHint) => "Enter escolher · Esc voltar",
+        (Locale::En, Msg::DatabasePickerEmpty) => "No databases listed; Enter uses the default.",
+        (Locale::PtBr, Msg::DatabasePickerEmpty) => {
+            "Nenhuma database listada; Enter usa a padrão."
         }
         (Locale::En, Msg::TxBlocksStatement) => {
             "This command does not run inside a transaction: commit or roll back first"

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use jiff::Timestamp;
 
 use crate::config::settings::EditorDefaults;
-use crate::db::types::StatementKind;
+use crate::db::types::{StatementKind, TxMode, TxState};
 use crate::db::worker::{SessionCommand, SessionHandle, SessionId, PAGE_SIZE};
 use crate::editor::editorconfig::EditorSettings;
 use crate::editor::vim::Vim;
@@ -154,6 +154,23 @@ impl PendingRun {
             .map_or(StatementKind::Other, |s| classify(&s.sql, self.dialect))
     }
 
+    /// Entry for the statement in flight when its session was lost (or
+    /// its worker died): it failed with `error`, unless it never started
+    /// or was recorded.
+    pub fn lost(&mut self, error: &str) -> Option<NewEntry> {
+        let i = self.current?;
+        self.statements.get(i)?.started?;
+        let o = Outcome {
+            kind: self.kind(i),
+            status: RunStatus::Error,
+            rows: None,
+            partial: false,
+            elapsed: self.elapsed(i),
+            error: Some(error.to_string()),
+        };
+        self.record(i, o)
+    }
+
     /// Entry for the statement in flight when its session is closed: it is
     /// recorded as cancelled unless it never started or was recorded.
     pub fn interrupted(&mut self) -> Option<NewEntry> {
@@ -216,6 +233,16 @@ pub struct EditorTab {
     pub settings: EditorSettings,
     /// Saved connection chosen for the tab.
     pub connection_id: Option<String>,
+    /// Database of the connection the tab uses (`None`: the connection's
+    /// default). Follows the session (`DatabaseChanged`, a MySQL `USE`).
+    pub database: Option<String>,
+    /// Transaction state of the tab's session, as last reported.
+    pub tx: TxState,
+    /// Transaction mode of the tab's session, as last reported.
+    pub tx_mode: TxMode,
+    /// The session is reading a pending result to its end without
+    /// cancelling it (`Draining`), until the run or command ends.
+    pub draining: bool,
     /// The tab's worker, spawned on first execution.
     pub session: Option<SessionHandle>,
     /// Result tabs of the last (or current) run.
@@ -271,6 +298,10 @@ impl EditorTab {
             vim: Vim::default(),
             settings: EditorSettings::default(),
             connection_id: None,
+            database: None,
+            tx: TxState::Idle,
+            tx_mode: TxMode::Auto,
+            draining: false,
             session: None,
             results: ResultTabs::default(),
             running: None,
@@ -331,6 +362,7 @@ impl EditorTab {
         }
         self.running = None;
         self.fetching = false;
+        self.draining = false;
         entries
     }
 
@@ -340,6 +372,21 @@ impl EditorTab {
             return self.pending.as_mut();
         }
         self.stale.iter_mut().find(|p| p.run_id == run_id)
+    }
+
+    /// Forgets the run and transaction state of a session that is gone
+    /// (closed, lost or dead); the next run starts a new one.
+    pub fn forget_session_state(&mut self) {
+        self.session = None;
+        self.running = None;
+        self.pending = None;
+        self.stale.clear();
+        self.fetching = false;
+        self.draining = false;
+        self.tx = TxState::Idle;
+        // Task 14: the next session starts in the connection's initial
+        // mode; until then every session starts in autocommit.
+        self.tx_mode = TxMode::Auto;
     }
 
     /// Stops the worker (if any) and forgets the run state. The worker
@@ -356,10 +403,7 @@ impl EditorTab {
         if let Some(s) = self.session.take() {
             s.send(SessionCommand::Close);
         }
-        self.running = None;
-        self.pending = None;
-        self.stale.clear();
-        self.fetching = false;
+        self.forget_session_state();
         entries
     }
 }

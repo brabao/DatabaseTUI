@@ -1,4 +1,6 @@
-//! Editor tabs bar rendered as `[conn] title●`.
+//! Editor tabs bar rendered as `●[conn/db] title● TX`: a production
+//! marker, the tab's connection and database, its title with the unsaved
+//! marker, and its transaction indicator.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -6,6 +8,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::widgets::Widget;
 use unicode_width::UnicodeWidthStr;
 
+use crate::db::types::{TxMode, TxState};
 use crate::ui::theme::Theme;
 
 /// Marker appended to the title of a tab with unsaved changes.
@@ -14,27 +17,82 @@ const DIRTY: &str = "●";
 const RUNNING: &str = "▶ ";
 /// Separator between tabs.
 const SEP: &str = "│";
+/// Marker before the connection label of a production connection.
+pub const PRODUCTION: &str = "●";
+
+/// The transaction indicator of a tab (plan decision 2): `TX` (open),
+/// `TX!` (failed), `TX?` (unknown), `MANUAL` (manual mode, no transaction),
+/// nothing in autocommit mode without a transaction.
+pub fn tx_indicator(tx: TxState, mode: TxMode) -> Option<&'static str> {
+    match (tx, mode) {
+        (TxState::Open, _) => Some("TX"),
+        (TxState::Failed, _) => Some("TX!"),
+        (TxState::Unknown, _) => Some("TX?"),
+        (TxState::Idle, TxMode::Manual) => Some("MANUAL"),
+        (TxState::Idle, TxMode::Auto) => None,
+    }
+}
+
+/// The color of [`tx_indicator`]'s text.
+pub fn tx_indicator_style(tx: TxState, theme: &Theme) -> Style {
+    let fg = match tx {
+        TxState::Open => theme.accent,
+        TxState::Failed => theme.error,
+        TxState::Unknown => theme.warning,
+        TxState::Idle => theme.dim,
+    };
+    Style::default().fg(fg).add_modifier(Modifier::BOLD)
+}
+
+/// `conn/db` (or `conn` without a database), as shown between brackets.
+pub fn conn_db_text(conn: &str, database: Option<&str>) -> String {
+    match database {
+        Some(db) => format!("{conn}/{db}"),
+        None => conn.to_string(),
+    }
+}
 
 /// What the tabs bar needs to know about one tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TabTitle {
+pub struct TabLabel {
     /// Label of the tab's connection, if it has one.
     pub conn_label: Option<String>,
+    /// The tab's database, when one is chosen (shown as `[conn/db]`).
+    pub database: Option<String>,
     /// File or console title.
     pub title: String,
     /// Unsaved changes.
     pub dirty: bool,
-    /// Connection is a production one (label shown in the production color).
+    /// Connection is a production one (label shown in the production
+    /// color, after a [`PRODUCTION`] marker).
     pub production: bool,
     /// A statement is running.
     pub running: bool,
+    /// Transaction state of the tab's session.
+    pub tx: TxState,
+    /// Transaction mode of the tab's session.
+    pub tx_mode: TxMode,
 }
 
-impl TabTitle {
+impl TabLabel {
+    fn marker_text(&self) -> &'static str {
+        if self.production && self.conn_label.is_some() {
+            PRODUCTION
+        } else {
+            ""
+        }
+    }
+
     fn conn_text(&self) -> String {
         self.conn_label
             .as_ref()
-            .map(|c| format!("[{c}] "))
+            .map(|c| format!("[{}] ", conn_db_text(c, self.database.as_deref())))
+            .unwrap_or_default()
+    }
+
+    fn tx_text(&self) -> String {
+        tx_indicator(self.tx, self.tx_mode)
+            .map(|t| format!(" {t}"))
             .unwrap_or_default()
     }
 
@@ -48,14 +106,18 @@ impl TabTitle {
     }
 
     fn width(&self) -> usize {
-        1 + self.conn_text().width() + self.title_text().width() + 1
+        1 + self.marker_text().width()
+            + self.conn_text().width()
+            + self.title_text().width()
+            + self.tx_text().width()
+            + 1
     }
 }
 
 /// The tabs bar widget.
 pub struct TabsBar<'a> {
-    /// Tab titles in order.
-    pub titles: &'a [TabTitle],
+    /// Tab labels in order.
+    pub titles: &'a [TabLabel],
     /// Index of the active tab.
     pub active: usize,
     /// Colors.
@@ -92,7 +154,7 @@ impl Widget for TabsBar<'_> {
             return;
         }
         let active = self.active.min(self.titles.len() - 1);
-        let widths: Vec<usize> = self.titles.iter().map(TabTitle::width).collect();
+        let widths: Vec<usize> = self.titles.iter().map(TabLabel::width).collect();
         let (lo, hi) = visible_range(&widths, active, area.width as usize);
         let end = area.x.saturating_add(area.width);
         let mut x = area.x;
@@ -122,8 +184,13 @@ impl Widget for TabsBar<'_> {
             } else {
                 base
             };
+            put(buf, &mut x, t.marker_text(), conn_style);
             put(buf, &mut x, &t.conn_text(), conn_style);
             put(buf, &mut x, &t.title_text(), base);
+            let tx = t.tx_text();
+            if !tx.is_empty() {
+                put(buf, &mut x, &tx, tx_indicator_style(t.tx, self.theme));
+            }
             put(buf, &mut x, " ", base);
         }
     }
@@ -133,17 +200,80 @@ impl Widget for TabsBar<'_> {
 mod tests {
     use super::*;
 
-    fn tab(conn: Option<&str>, title: &str) -> TabTitle {
-        TabTitle {
+    fn tab(conn: Option<&str>, title: &str) -> TabLabel {
+        TabLabel {
             conn_label: conn.map(String::from),
+            database: None,
             title: title.into(),
             dirty: false,
             production: false,
             running: false,
+            tx: TxState::Idle,
+            tx_mode: TxMode::Auto,
         }
     }
 
-    fn render(titles: &[TabTitle], active: usize, w: u16) -> (Buffer, String) {
+    /// Column where `needle` starts on the (one-line) buffer.
+    fn col_of(buf: &Buffer, needle: &str) -> u16 {
+        let symbols: Vec<&str> = buf.content().iter().map(|c| c.symbol()).collect();
+        let n: Vec<String> = needle.chars().map(String::from).collect();
+        let i = symbols
+            .windows(n.len())
+            .position(|w| w.iter().zip(&n).all(|(a, b)| a == b))
+            .unwrap_or_else(|| panic!("{needle:?} not on {symbols:?}"));
+        i as u16
+    }
+
+    #[test]
+    fn label_shows_database_and_tx() {
+        let theme = Theme::default();
+        let mut t = tab(Some("pg"), "q.sql");
+        t.database = Some("app".into());
+        t.tx = TxState::Open;
+        let (buf, s) = render(std::slice::from_ref(&t), 0, 40);
+        assert!(s.contains("[pg/app] q.sql TX "), "{s}");
+        assert!(!s.contains('●'), "{s}");
+        assert_eq!(buf[(col_of(&buf, "TX"), 0)].fg, theme.accent);
+
+        // Production: a marker before the bracket, in the production color.
+        t.production = true;
+        let (buf, s) = render(std::slice::from_ref(&t), 0, 40);
+        assert!(s.contains("●[pg/app] q.sql TX"), "{s}");
+        assert_eq!(buf[(col_of(&buf, "●"), 0)].fg, theme.production);
+        assert_eq!(buf[(col_of(&buf, "[pg"), 0)].fg, theme.production);
+
+        // Failed and unknown transactions.
+        t.tx = TxState::Failed;
+        let (buf, s) = render(std::slice::from_ref(&t), 0, 40);
+        assert!(s.contains("q.sql TX! "), "{s}");
+        assert_eq!(buf[(col_of(&buf, "TX!"), 0)].fg, theme.error);
+        t.tx = TxState::Unknown;
+        let (buf, s) = render(std::slice::from_ref(&t), 0, 40);
+        assert!(s.contains("q.sql TX? "), "{s}");
+        assert_eq!(buf[(col_of(&buf, "TX?"), 0)].fg, theme.warning);
+
+        // Manual mode without a transaction; autocommit shows nothing.
+        t.tx = TxState::Idle;
+        t.tx_mode = TxMode::Manual;
+        let (buf, s) = render(std::slice::from_ref(&t), 0, 40);
+        assert!(s.contains("q.sql MANUAL "), "{s}");
+        assert_eq!(buf[(col_of(&buf, "MANUAL"), 0)].fg, theme.dim);
+        t.tx = TxState::Open;
+        let (_, s) = render(std::slice::from_ref(&t), 0, 40);
+        assert!(s.contains("q.sql TX ") && !s.contains("MANUAL"), "{s}");
+        t.tx = TxState::Idle;
+        t.tx_mode = TxMode::Auto;
+        let (_, s) = render(std::slice::from_ref(&t), 0, 40);
+        assert!(s.contains("[pg/app] q.sql "), "{s}");
+        assert!(!s.contains("TX") && !s.contains("MANUAL"), "{s}");
+
+        // No database chosen: the connection alone.
+        t.database = None;
+        let (_, s) = render(&[t], 0, 40);
+        assert!(s.contains("●[pg] q.sql"), "{s}");
+    }
+
+    fn render(titles: &[TabLabel], active: usize, w: u16) -> (Buffer, String) {
         let theme = Theme::default();
         let area = Rect::new(0, 0, w, 1);
         let mut buf = Buffer::empty(area);
@@ -178,7 +308,7 @@ mod tests {
 
     #[test]
     fn active_tab_stays_visible_when_overflowing() {
-        let titles: Vec<TabTitle> = (0..10)
+        let titles: Vec<TabLabel> = (0..10)
             .map(|i| tab(Some("db"), &format!("file{i}.sql")))
             .collect();
         for active in [0, 5, 9] {

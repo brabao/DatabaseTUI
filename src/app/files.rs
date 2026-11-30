@@ -125,28 +125,38 @@ impl App {
         let Some(key) = workspace_key(self.workspace.root(), path) else {
             return;
         };
-        let Some(conn) = self.file_conns.get(&key).map(|b| b.connection.clone()) else {
+        let Some(b) = self.file_conns.get(&key).cloned() else {
             return;
         };
-        if self.store.get(&conn).is_none() {
+        if self.store.get(&b.connection).is_none() {
             return;
         }
         if let Some(t) = self.tabs.get_mut(id) {
             if t.connection_id.is_none() {
-                t.connection_id = Some(conn);
+                t.connection_id = Some(b.connection);
+                t.database = b.database;
             }
         }
     }
 
-    /// Remembers `conn` as the connection of the workspace file `path`.
-    pub(super) fn remember_file_connection(&mut self, path: &Path, conn: &str) {
+    /// Remembers `conn` and `database` as the connection of the workspace
+    /// file `path` (written only when that changes it).
+    pub(super) fn remember_file_connection(
+        &mut self,
+        path: &Path,
+        conn: &str,
+        database: Option<String>,
+    ) {
         let Some(key) = workspace_key(self.workspace.root(), path) else {
             return;
         };
         let binding = FileBinding {
             connection: conn.to_string(),
-            database: self.file_conns.get(&key).and_then(|b| b.database.clone()),
+            database,
         };
+        if self.file_conns.get(&key) == Some(&binding) {
+            return;
+        }
         self.file_conns.set(key, binding);
         self.persist_file_conns();
     }
@@ -256,9 +266,12 @@ impl App {
             let _ = self.workspace.delete(&path);
             return Err(e);
         }
-        let conn = self.tabs.get(id).and_then(|t| t.connection_id.clone());
-        if let Some(conn) = conn {
-            self.remember_file_connection(&path, &conn);
+        let conn = self
+            .tabs
+            .get(id)
+            .and_then(|t| Some((t.connection_id.clone()?, t.database.clone())));
+        if let Some((conn, database)) = conn {
+            self.remember_file_connection(&path, &conn, database);
         }
         self.saved(id, path);
         Ok(())

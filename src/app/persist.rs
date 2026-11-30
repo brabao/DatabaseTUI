@@ -258,8 +258,8 @@ fn bottom_name(b: BottomTab) -> &'static str {
 
 impl App {
     /// The session as it would be saved now: the tabs (files by their
-    /// workspace path, consoles with their text), each tab's connection
-    /// and cursor, the active tab and the visible panels.
+    /// workspace path, consoles with their text), each tab's connection,
+    /// database and cursor, the active tab and the visible panels.
     pub fn session_state(&self) -> SessionState {
         let root = self.workspace.root();
         let tabs = self
@@ -275,6 +275,7 @@ impl App {
                     file,
                     title: t.title.clone(),
                     connection: t.connection_id.clone(),
+                    database: t.database.clone(),
                     cursor: (c.line, c.col),
                 }
             })
@@ -482,6 +483,7 @@ impl App {
                 file,
                 title,
                 connection,
+                database,
                 cursor,
                 text,
             } = t;
@@ -514,6 +516,7 @@ impl App {
             };
             let known = connection.filter(|c| self.store.get(c).is_some());
             if let Some(tab) = self.tabs.get_mut(id) {
+                tab.database = database.filter(|_| known.is_some());
                 tab.connection_id = known;
                 tab.buffer.set_cursor(Pos {
                     line: cursor.0,
