@@ -61,6 +61,8 @@ batem com a tabela de atalhos em `src/app/keys.rs`.
 |---|---|
 | `F5 / Ctrl+Enter` | Executar |
 | `F9` | Cancelar execução |
+| `F7` | Commit |
+| `F8` | Rollback |
 | `F6` | Escolher conexão |
 | `Ctrl+T` | Novo console |
 | `Ctrl+W` | Fechar aba |

@@ -14,7 +14,7 @@ use super::connections::write_private;
 pub struct FileBinding {
     /// Id of the saved connection.
     pub connection: String,
-    /// Database to use on that connection (unused until M4).
+    /// Database to use on that connection (`None`: the connection's own).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub database: Option<String>,
 }

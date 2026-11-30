@@ -1,6 +1,8 @@
 //! Editor tabs bar rendered as `●[conn/db] title● TX`: a production
 //! marker, the tab's connection and database, its title with the unsaved
-//! marker, and its transaction indicator.
+//! marker, and its transaction indicator. When the active tab's label is
+//! wider than the bar, its connection and database names are shortened
+//! first.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -112,7 +114,48 @@ impl TabLabel {
             + self.tx_text().width()
             + 1
     }
+
+    /// The label within `avail` columns when it can be: the connection and
+    /// database names are shortened (ending in `…`, the longer one first)
+    /// before anything else, so the title and the transaction indicator
+    /// stay whole.
+    fn fit(&self, avail: usize) -> TabLabel {
+        let mut t = self.clone();
+        let (Some(mut conn), mut db) = (t.conn_label.take(), t.database.take()) else {
+            return t;
+        };
+        loop {
+            t.conn_label = Some(conn.clone());
+            t.database.clone_from(&db);
+            if t.width() <= avail {
+                return t;
+            }
+            let db_longer = db.as_ref().is_some_and(|d| d.width() > conn.width());
+            let mut names = [Some(&mut conn), db.as_mut()];
+            if db_longer {
+                names.reverse();
+            }
+            if !names.into_iter().flatten().any(shorten) {
+                return t;
+            }
+        }
+    }
 }
+
+/// Drops the last character of `s` (before its `…`) and ends it with
+/// `…`; false when nothing is left to drop.
+fn shorten(s: &mut String) -> bool {
+    let mut base: String = s.strip_suffix(ELLIPSIS).unwrap_or(s).to_string();
+    if base.pop().is_none() {
+        return false;
+    }
+    base.push_str(ELLIPSIS);
+    *s = base;
+    true
+}
+
+/// Ends a shortened connection or database name.
+const ELLIPSIS: &str = "…";
 
 /// The tabs bar widget.
 pub struct TabsBar<'a> {
@@ -154,7 +197,15 @@ impl Widget for TabsBar<'_> {
             return;
         }
         let active = self.active.min(self.titles.len() - 1);
-        let widths: Vec<usize> = self.titles.iter().map(TabLabel::width).collect();
+        let fitted = self.titles[active].fit(area.width as usize);
+        let label = |i: usize| {
+            if i == active {
+                &fitted
+            } else {
+                &self.titles[i]
+            }
+        };
+        let widths: Vec<usize> = (0..self.titles.len()).map(|i| label(i).width()).collect();
         let (lo, hi) = visible_range(&widths, active, area.width as usize);
         let end = area.x.saturating_add(area.width);
         let mut x = area.x;
@@ -166,7 +217,7 @@ impl Widget for TabsBar<'_> {
             *x = nx;
         };
         for i in lo..=hi {
-            let t = &self.titles[i];
+            let t = label(i);
             let is_active = i == active;
             let base = if is_active {
                 Style::default()
@@ -315,6 +366,32 @@ mod tests {
             let (_, s) = render(&titles, active, 40);
             assert!(s.contains(&format!("file{active}.sql")), "{active}: {s}");
         }
+    }
+
+    #[test]
+    fn long_names_shorten_before_the_title_and_tx() {
+        let mut t = tab(
+            Some(&format!("production-{}", "c".repeat(30))),
+            "report.sql",
+        );
+        t.database = Some(format!("warehouse_{}", "d".repeat(40)));
+        t.tx = TxState::Open;
+        t.dirty = true;
+        assert!(t.width() > 80);
+        let (_, s) = render(std::slice::from_ref(&t), 0, 80);
+        assert!(s.contains("report.sql● TX "), "{s}");
+        assert!(s.contains("[production-") && s.contains('…'), "{s}");
+        assert!(s.contains("/warehouse_"), "{s}");
+        // A label that fits is left alone.
+        let (_, s) = render(&[tab(Some("pg"), "q.sql")], 0, 80);
+        assert!(s.contains("[pg] q.sql") && !s.contains('…'), "{s}");
+        // Shortening as far as it goes is safe.
+        let (_, s) = render(std::slice::from_ref(&t), 0, 20);
+        assert!(s.contains('…'), "{s}");
+        let mut a = "ab".to_string();
+        assert!(shorten(&mut a) && a == "a…");
+        assert!(shorten(&mut a) && a == "…");
+        assert!(!shorten(&mut a));
     }
 
     #[test]

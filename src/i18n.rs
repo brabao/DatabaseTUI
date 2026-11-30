@@ -332,9 +332,35 @@ pub enum Msg {
     /// A pending result is being read to its end and dropped (cancelling
     /// it would abort the open transaction).
     Draining,
-    /// Switching the connection or database of a tab with an open
-    /// transaction was refused.
-    TxBlocksSwitch,
+    /// Commit or Rollback with no transaction open in the active tab.
+    NoTransaction,
+    /// Title of the dialog asking what to do with an open transaction.
+    TxCloseTitle,
+    /// The dialog's question; arg `tab` (the tab's title).
+    TxCloseMessage,
+    /// Key hint of the transaction dialog.
+    TxCloseHint,
+    /// The commit or rollback asked by the transaction dialog did not
+    /// answer in time; the action was not done.
+    TxWaitTimeout,
+    /// Another commit or rollback asked by the transaction dialog is
+    /// still waiting for its answer.
+    TxBusy,
+    /// A commit succeeded.
+    TxCommitted,
+    /// A rollback succeeded.
+    TxRolledBack,
+    /// Status after switching the transaction mode; arg `name`.
+    TxModeNow,
+    /// Name of the autocommit mode.
+    TxModeAutoName,
+    /// Name of the manual transaction mode.
+    TxModeManualName,
+    /// Confirmation of `F9` while a result is drained in a transaction.
+    AbortTxConfirm,
+    /// Confirmation of a new run while a statement runs inside an open
+    /// PostgreSQL transaction.
+    RerunAbortsTx,
     /// Title of the database step of the tab's connection picker; arg `name`.
     DatabasePickerTitle,
     /// Hint of the database step of the picker.
@@ -568,6 +594,13 @@ pub enum Msg {
     FormatText,
     /// Palette action: switch between the standard and the vim keymap.
     KeyToggleKeymap,
+    /// Action: commit the active tab's transaction.
+    KeyCommit,
+    /// Action: roll back the active tab's transaction.
+    KeyRollback,
+    /// Palette action: switch the active tab between autocommit and
+    /// manual transactions.
+    KeyToggleTxMode,
     /// Status after switching keymaps; `{name}` is the new keymap's name.
     KeymapNow,
     /// Name of the standard keymap.
@@ -918,11 +951,47 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::WorkerDied) => "Erro interno na sessão: {message}",
         (Locale::En, Msg::Draining) => "Discarding the result…",
         (Locale::PtBr, Msg::Draining) => "Descartando resultado…",
-        (Locale::En, Msg::TxBlocksSwitch) => {
-            "This tab has an open transaction: commit or roll back before switching its connection or database"
+        (Locale::En, Msg::NoTransaction) => "No open transaction",
+        (Locale::PtBr, Msg::NoTransaction) => "Nenhuma transação aberta",
+        (Locale::En, Msg::TxCloseTitle) => "Open transaction",
+        (Locale::PtBr, Msg::TxCloseTitle) => "Transação aberta",
+        (Locale::En, Msg::TxCloseMessage) => {
+            "{tab} has an open transaction. Commit or roll it back first?"
         }
-        (Locale::PtBr, Msg::TxBlocksSwitch) => {
-            "Esta aba tem uma transação aberta: faça commit ou rollback antes de trocar a conexão ou a database"
+        (Locale::PtBr, Msg::TxCloseMessage) => {
+            "{tab} tem uma transação aberta. Fazer commit ou rollback antes?"
+        }
+        (Locale::En, Msg::TxCloseHint) => "C commit · R rollback · Esc cancel",
+        (Locale::PtBr, Msg::TxCloseHint) => "C commit · R rollback · Esc cancelar",
+        (Locale::En, Msg::TxWaitTimeout) => {
+            "The commit or rollback did not answer within 10 s; nothing was closed"
+        }
+        (Locale::PtBr, Msg::TxWaitTimeout) => {
+            "O commit ou rollback não respondeu em 10 s; nada foi fechado"
+        }
+        (Locale::En, Msg::TxBusy) => "Waiting for the commit or rollback…",
+        (Locale::PtBr, Msg::TxBusy) => "Aguardando o commit ou rollback…",
+        (Locale::En, Msg::TxCommitted) => "Transaction committed",
+        (Locale::PtBr, Msg::TxCommitted) => "Commit feito",
+        (Locale::En, Msg::TxRolledBack) => "Transaction rolled back",
+        (Locale::PtBr, Msg::TxRolledBack) => "Rollback feito",
+        (Locale::En, Msg::TxModeNow) => "Transactions: {name}",
+        (Locale::PtBr, Msg::TxModeNow) => "Transações: {name}",
+        (Locale::En, Msg::TxModeAutoName) => "autocommit",
+        (Locale::PtBr, Msg::TxModeAutoName) => "autocommit",
+        (Locale::En, Msg::TxModeManualName) => "manual",
+        (Locale::PtBr, Msg::TxModeManualName) => "manual",
+        (Locale::En, Msg::AbortTxConfirm) => {
+            "Cancelling now aborts the open transaction. Continue?"
+        }
+        (Locale::PtBr, Msg::AbortTxConfirm) => {
+            "Cancelar agora aborta a transação aberta. Continuar?"
+        }
+        (Locale::En, Msg::RerunAbortsTx) => {
+            "Running again cancels the running query and aborts the open transaction. Continue?"
+        }
+        (Locale::PtBr, Msg::RerunAbortsTx) => {
+            "Rodar de novo cancela a query em andamento e aborta a transação aberta. Continuar?"
         }
         (Locale::En, Msg::DatabasePickerTitle) => "Database of {name}",
         (Locale::PtBr, Msg::DatabasePickerTitle) => "Database de {name}",
@@ -1216,6 +1285,12 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::HelpHint) => "↑↓ PgUp/PgDn rolar  Esc fechar",
         (Locale::En, Msg::KeyToggleKeymap) => "Toggle standard/vim keymap",
         (Locale::PtBr, Msg::KeyToggleKeymap) => "Alternar teclado padrão/vim",
+        (Locale::En, Msg::KeyCommit) => "Commit",
+        (Locale::PtBr, Msg::KeyCommit) => "Commit",
+        (Locale::En, Msg::KeyRollback) => "Rollback",
+        (Locale::PtBr, Msg::KeyRollback) => "Rollback",
+        (Locale::En, Msg::KeyToggleTxMode) => "Toggle autocommit/manual",
+        (Locale::PtBr, Msg::KeyToggleTxMode) => "Alternar autocommit/manual",
         (Locale::En, Msg::KeymapNow) => "Keymap: {name}",
         (Locale::PtBr, Msg::KeymapNow) => "Teclado: {name}",
         (Locale::En, Msg::KeymapStandardName) => "standard",

@@ -144,7 +144,8 @@ impl App {
     /// is lost without asking (spec §4): `:q` asks for a dirty tab, `:wq`
     /// closes only a tab the save left clean, `:w {file}` never overwrites
     /// a file and stays in the workspace, `:e` opens a tab of its own; only
-    /// `:q!` discards, and only the active tab's changes.
+    /// `:q!` discards, and only the active tab's changes (and transaction).
+    /// `:q`, `:wq` and `:x` ask about an open transaction as `Ctrl+W` does.
     fn ex_command(&mut self, cmd: ExCommand) -> Control {
         match cmd {
             ExCommand::Write { path: None } => self.save_active(),
@@ -152,6 +153,9 @@ impl App {
             ExCommand::Quit { force: false } => return self.ex_quit(),
             ExCommand::Quit { force: true } => {
                 let id = self.tabs.active().id;
+                // Vim's "discard": an open transaction is rolled back
+                // without asking (design §6.7).
+                self.rollback_quietly(id);
                 if self.tabs.len() > 1 {
                     self.close_tab(id);
                 } else {

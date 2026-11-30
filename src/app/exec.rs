@@ -8,10 +8,10 @@ use super::history::HistoryCommand;
 use super::layout::{compute, BottomTab};
 use super::nav::NavInput;
 use super::tabs::{EditorTab, Outcome, PendingRun};
-use super::{App, PendingConnect};
-use crate::db::types::{Product, ServerVersion, StatementKind, TxMode};
+use super::{App, Control, PendingConnect};
+use crate::db::types::{DriverKind, Product, ServerVersion, StatementKind, TxState};
 use crate::db::worker::{
-    spawn_session, SessionCommand, SessionEvent, SessionId, SessionSpec, PAGE_SIZE,
+    spawn_session, SessionCommand, SessionEvent, SessionId, SessionSpec, TxOp, PAGE_SIZE,
 };
 use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
@@ -43,6 +43,13 @@ fn statements_to_run(tab: &EditorTab, dialect: Dialect) -> Vec<String> {
 impl App {
     /// Runs the selection or the statement under the cursor on the active tab.
     pub(super) fn execute(&mut self) {
+        self.run_active(false);
+    }
+
+    /// [`App::execute`]; `aborting_tx`: the user agreed that cancelling the
+    /// statement running inside an open PostgreSQL transaction aborts it
+    /// (otherwise that asks first).
+    pub(super) fn run_active(&mut self, aborting_tx: bool) {
         let Some(conn_id) = self.tabs.active().connection_id.clone() else {
             self.open_picker(true);
             return;
@@ -59,12 +66,24 @@ impl App {
             self.set_status(tr(Msg::NoStatement), MessageLevel::Warning);
             return;
         }
-        let new_session = self
-            .tabs
-            .active()
-            .session
-            .is_none()
-            .then(|| self.next_session_id());
+        let tab = self.tabs.active();
+        if !aborting_tx
+            && cfg.kind == DriverKind::Postgres
+            && tab.session.is_some()
+            && tab.tx == TxState::Open
+            && tab.is_busy()
+        {
+            // The new run would cancel the running statement, which
+            // aborts the transaction (`TX!`).
+            self.modal = Some(super::Modal::Confirm {
+                title: tr(Msg::TxCloseTitle).to_string(),
+                message: tr(Msg::RerunAbortsTx).to_string(),
+                on_yes: crate::ui::modal::ModalAction::RunAbortingTx(tab.id),
+            });
+            return;
+        }
+        let mode = self.next_session_mode(tab);
+        let new_session = tab.session.is_none().then(|| self.next_session_id());
         self.next_run += 1;
         let run_id = self.next_run;
         let tab = self.tabs.active_mut();
@@ -74,10 +93,7 @@ impl App {
                 database: tab.database.clone(),
                 secrets: self.secrets.clone(),
                 timeout: self.connect_timeout,
-                // Task 14 switches to `cfg.initial_tx_mode()` together with
-                // the Commit/Rollback/TX UI; until then no tab starts in
-                // manual mode, where its writes could not be committed.
-                mode: TxMode::Auto,
+                mode,
             };
             tab.session = Some(spawn_session(&self.rt, id, spec, self.session_tx.clone()));
         }
@@ -289,8 +305,10 @@ impl App {
         self.copy_text(sql);
     }
 
-    /// Routes a worker event to the metadata worker or the tab that owns it.
-    pub(super) fn on_session(&mut self, id: SessionId, ev: SessionEvent) {
+    /// Routes a worker event to the metadata worker or the tab that owns
+    /// it. The answer to a Commit/Rollback may end the app (a quit that
+    /// waited for it).
+    pub(super) fn on_session(&mut self, id: SessionId, ev: SessionEvent) -> Control {
         let version = match &ev {
             SessionEvent::Connected { version, .. } => Some(version.clone()),
             _ => None,
@@ -301,12 +319,15 @@ impl App {
                 self.server_warnings(&key.conn, v);
             }
             self.on_meta_event(&key, ev);
-            return;
+            return Control::Continue;
         }
         let Some(tab) = self.tabs.by_session(id) else {
-            return; // the tab was closed
+            return Control::Continue; // the tab was closed
         };
         let tab_id = tab.id;
+        if let SessionEvent::Connected { database, .. } = &ev {
+            tab.session_database.clone_from(database);
+        }
         if let (Some(v), Some(conn)) = (&version, tab.connection_id.clone()) {
             self.password_verified(&conn);
             self.server_warnings(&conn, v);
@@ -314,18 +335,22 @@ impl App {
         let ev = match ev {
             SessionEvent::DatabaseChanged { database } => {
                 self.database_changed(tab_id, database);
-                return;
+                return Control::Continue;
             }
             SessionEvent::ConnectFailed(e) if super::connect::needs_password(&e) => {
                 if self.password_for_tab(tab_id, &e) {
-                    return;
+                    return Control::Continue;
                 }
                 SessionEvent::ConnectFailed(e)
             }
             ev => ev,
         };
+        let done = match &ev {
+            SessionEvent::TxDone { op, result } => Some((*op, result.clone())),
+            _ => None,
+        };
         let Some(tab) = self.tabs.get_mut(tab_id) else {
-            return;
+            return Control::Continue;
         };
         let (cmds, status) = on_tab_event(tab, ev, &mut self.next_entry_key);
         for c in cmds {
@@ -333,6 +358,10 @@ impl App {
         }
         if let Some((msg, level)) = status {
             self.set_status(msg, level);
+        }
+        match done {
+            Some((op, result)) => self.tx_done(tab_id, op, &result),
+            None => Control::Continue,
         }
     }
 
@@ -342,6 +371,7 @@ impl App {
         let Some(tab) = self.tabs.get_mut(tab_id) else {
             return;
         };
+        tab.session_database.clone_from(&database);
         tab.database = database.clone();
         if let (Some(path), Some(conn)) = (tab.path.clone(), tab.connection_id.clone()) {
             self.remember_file_connection(&path, &conn, database);
@@ -381,14 +411,18 @@ impl App {
     }
 }
 
-/// The oldest supported version of `product`, as the warning shows it
-/// (the versions `ServerVersion::below_minimum` checks against).
-fn minimum_version(product: Product) -> &'static str {
-    match product {
-        Product::Postgres => "13",
-        Product::Mysql => "8.0",
-        Product::Mariadb => "10.6",
-        Product::Sqlite => "",
+/// The oldest supported version of `product` ([`Product::minimum`], the
+/// one `ServerVersion::below_minimum` checks against), as the warning
+/// shows it: `13` (PostgreSQL numbers its majors alone), `8.0`, `10.6`;
+/// a patch level only when it is not 0.
+fn minimum_version(product: Product) -> String {
+    let Some((major, minor, patch)) = product.minimum() else {
+        return String::new();
+    };
+    match (product, minor, patch) {
+        (_, _, p) if p != 0 => format!("{major}.{minor}.{p}"),
+        (Product::Postgres, 0, _) => major.to_string(),
+        _ => format!("{major}.{minor}"),
     }
 }
 
@@ -415,8 +449,12 @@ impl App {
             return true;
         };
         tab.pending = None;
+        // The session is redone with the password: a mode chosen for it
+        // still holds.
+        let chosen = tab.chosen_mode.take();
         // Superseded runs that never started are recorded as interrupted.
         let entries = tab.close_session();
+        tab.chosen_mode = chosen;
         tab.results.clear();
         for e in entries {
             self.record(e);
@@ -516,12 +554,19 @@ fn session_event(
             tab.tx_mode = mode;
             None
         }
-        SessionEvent::TxDone { result, .. } => {
+        SessionEvent::TxDone { op, result } => {
             tab.draining = false;
-            result.err().map(|e| (e.localized(), MessageLevel::Error))
+            match (op, result) {
+                (_, Err(e)) => Some((e.localized(), MessageLevel::Error)),
+                (TxOp::Commit, Ok(())) => Some((tr(Msg::TxCommitted).into(), MessageLevel::Info)),
+                (TxOp::Rollback, Ok(())) => {
+                    Some((tr(Msg::TxRolledBack).into(), MessageLevel::Info))
+                }
+                (TxOp::SetMode | TxOp::UseDatabase, Ok(())) => None,
+            }
         }
         SessionEvent::TxNotice(msg) => Some((tr(msg).to_string(), MessageLevel::Warning)),
-        // Task 14 asks before a cancel that would abort the transaction.
+        // `F9` now asks before a cancel that would abort the transaction.
         SessionEvent::Draining { .. } => {
             tab.draining = true;
             Some((tr(Msg::Draining).to_string(), MessageLevel::Info))
@@ -869,7 +914,7 @@ mod tests {
     use super::*;
     use crate::app::history::HistoryCommand;
     use crate::app::tabs::Tabs;
-    use crate::db::types::{Column, TxState, Value};
+    use crate::db::types::{Column, TxMode, TxState, Value};
 
     fn rows(from: i64, n: i64) -> Vec<Vec<Value>> {
         (from..from + n).map(|x| vec![Value::Int(x)]).collect()
@@ -1016,6 +1061,34 @@ mod tests {
             "{status:?}"
         );
         assert!(!tab.draining);
+    }
+
+    #[test]
+    fn minimum_versions_as_shown() {
+        assert_eq!(minimum_version(Product::Postgres), "13");
+        assert_eq!(minimum_version(Product::Mysql), "8.0");
+        assert_eq!(minimum_version(Product::Mariadb), "10.6");
+        assert_eq!(minimum_version(Product::Sqlite), "");
+    }
+
+    #[test]
+    fn commit_and_rollback_say_so() {
+        crate::i18n::init(crate::i18n::Locale::PtBr);
+        let mut tabs = Tabs::new();
+        tabs.open_console();
+        let tab = tabs.active_mut();
+        let done = |op| SessionEvent::TxDone { op, result: Ok(()) };
+        let status = on_tab_event(tab, done(TxOp::Commit), &mut 0).1;
+        assert_eq!(
+            status,
+            Some((tr(Msg::TxCommitted).to_string(), MessageLevel::Info))
+        );
+        let status = on_tab_event(tab, done(TxOp::Rollback), &mut 0).1;
+        assert_eq!(
+            status,
+            Some((tr(Msg::TxRolledBack).to_string(), MessageLevel::Info))
+        );
+        assert_eq!(on_tab_event(tab, done(TxOp::SetMode), &mut 0).1, None);
     }
 
     #[test]

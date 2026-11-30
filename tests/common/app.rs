@@ -295,6 +295,63 @@ impl TestApp {
         self.key(KeyCode::Left, KeyModifiers::ALT);
     }
 
+    /// Runs `sql` on another connection to the fixture database and
+    /// returns the first column of its first row.
+    pub fn fixture_scalar(&self, sql: &str) -> i64 {
+        use sqlx::Row;
+        let path = self.tmp.path().join("fixture.db");
+        self._rt.block_on(async {
+            let mut c = SqliteConnectOptions::new()
+                .filename(&path)
+                .connect()
+                .await
+                .unwrap();
+            let v: i64 = sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
+                .fetch_one(&mut c)
+                .await
+                .unwrap()
+                .get(0);
+            c.close().await.unwrap();
+            v
+        })
+    }
+
+    /// Customers named `name` in the fixture database, seen from another
+    /// connection (committed rows only).
+    pub fn customers_named(&self, name: &str) -> i64 {
+        self.fixture_scalar(&format!(
+            "select count(*) from customers where name = '{name}'"
+        ))
+    }
+
+    /// Waits until another connection can take the fixture database's
+    /// write lock: no transaction of the app holds it any more.
+    pub fn wait_write_lock_free(&self) {
+        let path = self.tmp.path().join("fixture.db");
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let free = self._rt.block_on(async {
+                let mut c = SqliteConnectOptions::new()
+                    .filename(&path)
+                    .busy_timeout(Duration::ZERO)
+                    .connect()
+                    .await
+                    .unwrap();
+                let ok = sqlx::raw_sql("BEGIN IMMEDIATE; ROLLBACK")
+                    .execute(&mut c)
+                    .await
+                    .is_ok();
+                c.close().await.unwrap();
+                ok
+            });
+            if free {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the write lock stayed taken");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     pub fn workspace(&self) -> PathBuf {
         self.tmp.path().join("data").join("workspace")
     }
