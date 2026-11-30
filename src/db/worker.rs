@@ -44,8 +44,9 @@
 //! # Interruptions
 //!
 //! [`SessionCommand::Cancel`] interrupts the running statement (re-sending the
-//! interrupt every 50 ms until the driver returns, since an interrupt sent
-//! before the engine starts the statement is lost) and ends the run, skipping
+//! interrupt every [`Session::cancel_retry`] until the driver returns, for
+//! engines like SQLite where an interrupt sent before the engine starts the
+//! statement is lost) and ends the run, skipping
 //! the remaining statements. A command already queued when a statement is about
 //! to start prevents it from starting at all. The interrupted statement reports
 //! what actually happened:
@@ -83,12 +84,10 @@ use super::types::{
     Column, ExecSummary, ForeignKey, SchemaInfo, ServerVersion, SinkMsg, StatementKind,
     TableDetail, TableInfo, Value,
 };
-use super::{driver_for, CancelHandle, DbError, Session};
+use super::{open_session, CancelHandle, DbError, Session};
 use crate::config::connections::ConnectionConfig;
+use crate::secrets::Secrets;
 use crate::sql::{classify, Dialect};
-
-/// How often an interrupt is re-sent until the interrupted statement returns.
-const CANCEL_RETRY: Duration = Duration::from_millis(50);
 
 /// Rows delivered per page before the worker waits for [`SessionCommand::FetchMore`].
 pub const PAGE_SIZE: usize = 500;
@@ -258,15 +257,19 @@ impl SessionHandle {
     }
 }
 
-/// Spawns a worker on `rt` that connects with `cfg` and reports to `events`.
+/// Spawns a worker on `rt` that connects with `cfg` (through
+/// [`open_session`], with passwords from `secrets` and the connect
+/// `timeout`) and reports to `events`.
 pub fn spawn_session(
     rt: &tokio::runtime::Handle,
     id: SessionId,
     cfg: ConnectionConfig,
+    secrets: Secrets,
+    timeout: Duration,
     events: Sender<(SessionId, SessionEvent)>,
 ) -> SessionHandle {
     let (tx, rx) = tmpsc::unbounded_channel();
-    rt.spawn(run_worker(id, cfg, events, rx));
+    rt.spawn(run_worker(id, cfg, secrets, timeout, events, rx));
     SessionHandle { id, tx }
 }
 
@@ -306,14 +309,13 @@ enum StmtEnd {
 async fn run_worker(
     id: SessionId,
     cfg: ConnectionConfig,
+    secrets: Secrets,
+    timeout: Duration,
     events: Sender<(SessionId, SessionEvent)>,
     cmds: UnboundedReceiver<SessionCommand>,
 ) {
     let out = Emitter { id, tx: events };
-    let connected = match driver_for(cfg.kind) {
-        Ok(driver) => driver.connect(&cfg).await,
-        Err(e) => Err(e),
-    };
+    let connected = open_session(&cfg, None, &secrets, timeout).await;
     let mut session = match connected {
         Ok(s) => s,
         Err(e) => {
@@ -423,6 +425,7 @@ async fn run(
             index,
             out,
             cancel: session.cancel_handle(),
+            retry: session.cancel_retry(),
             paging,
         };
         match stmt.run(session, &sql, cmds, queued_meta).await {
@@ -493,6 +496,8 @@ struct Statement<'a> {
     index: usize,
     out: &'a Emitter,
     cancel: CancelHandle,
+    /// [`Session::cancel_retry`] of the session.
+    retry: Option<Duration>,
     paging: Paging,
 }
 
@@ -504,7 +509,23 @@ async fn recv_sink(rx: &mut Option<tmpsc::Receiver<SinkMsg>>) -> Option<SinkMsg>
     }
 }
 
+/// Waits for the next retry tick, or forever without retries.
+async fn retry_tick(retry: &mut Option<tokio::time::Interval>) {
+    match retry {
+        Some(i) => {
+            i.tick().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
 impl Statement<'_> {
+    /// Starts a cancellation without waiting for it: the request runs on
+    /// its own task while the statement goes on being polled.
+    fn fire_cancel(&self) {
+        drop(tokio::spawn(self.cancel.start()));
+    }
+
     async fn run(
         &self,
         session: &mut dyn Session,
@@ -560,8 +581,11 @@ impl Statement<'_> {
         let mut abort: Option<Abort> = None;
         // Whether the first abort was a new Execute hitting a pending page.
         let mut quiet = false;
-        let mut retry = tokio::time::interval(CANCEL_RETRY);
-        retry.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut retry = self.retry.map(|period| {
+            let mut i = tokio::time::interval(period);
+            i.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            i
+        });
 
         loop {
             if let Some(res) = result.take() {
@@ -668,7 +692,7 @@ impl Statement<'_> {
                         }
                         abort = Some(merge_abort(abort.take(), next));
                         if result.is_none() {
-                            self.cancel.cancel();
+                            self.fire_cancel();
                         }
                         // Dropping the receiver unblocks a driver waiting on
                         // `sink.send`; nothing more is delivered.
@@ -690,7 +714,7 @@ impl Statement<'_> {
                 }
                 // An interrupt sent before the engine started the statement is
                 // lost: repeat it until the driver returns.
-                _ = retry.tick(), if interrupting => self.cancel.cancel(),
+                _ = retry_tick(&mut retry), if interrupting => self.fire_cancel(),
                 // With a full first page, keep reading to learn whether more
                 // rows exist (and to drain a write that must finish).
                 msg = recv_sink(&mut rx), if carry.is_empty()
@@ -797,7 +821,7 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::*;
-    use crate::db::types::RowSink;
+    use crate::db::types::{RowSink, TxMode, TxState};
 
     const TIMEOUT: Duration = Duration::from_secs(2);
     const QUIET: Duration = Duration::from_millis(300);
@@ -872,7 +896,24 @@ mod tests {
                     interrupted.store(true, Ordering::SeqCst);
                 }
                 called.notify_one();
+                Box::pin(std::future::ready(Ok(())))
             })
+        }
+        /// Like SQLite, an early interrupt is lost: it must be repeated.
+        fn cancel_retry(&self) -> Option<Duration> {
+            Some(Duration::from_millis(50))
+        }
+        fn tx_state(&self) -> TxState {
+            TxState::Idle
+        }
+        async fn set_tx_mode(&mut self, _: TxMode) -> Result<(), DbError> {
+            Ok(())
+        }
+        async fn commit(&mut self) -> Result<(), DbError> {
+            Ok(())
+        }
+        async fn rollback(&mut self) -> Result<(), DbError> {
+            Ok(())
         }
         fn server_version(&self) -> &ServerVersion {
             unimplemented!()

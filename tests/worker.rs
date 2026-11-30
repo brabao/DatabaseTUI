@@ -2,12 +2,14 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use databasetui::config::connections::{ConnectionConfig, ConnectionParams, TxDefault};
 use databasetui::db::types::*;
 use databasetui::db::worker::*;
 use databasetui::db::DbError;
+use databasetui::secrets::{MemorySecretStore, Secrets};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, Connection};
 use tempfile::TempDir;
@@ -87,14 +89,24 @@ fn assert_quiet(rx: &Events) {
     }
 }
 
+/// Spawns a worker on `cfg` (passwords in memory only).
+fn spawn(
+    rt: &Runtime,
+    cfg: ConnectionConfig,
+    tx: mpsc::Sender<(SessionId, SessionEvent)>,
+) -> SessionHandle {
+    let secrets = Secrets::new(Arc::new(MemorySecretStore::new()));
+    spawn_session(rt.handle(), ID, cfg, secrets, Duration::from_secs(10), tx)
+}
+
 /// Spawns a worker on `path` and waits for `Connected`.
 fn start(rt: &Runtime, path: &Path) -> (SessionHandle, Events) {
     let (tx, rx) = mpsc::channel();
-    let h = spawn_session(rt.handle(), ID, cfg(path.to_path_buf()), tx);
+    let h = spawn(rt, cfg(path.to_path_buf()), tx);
     assert_eq!(h.id, ID);
     let ev = collect_until(&rx, |_| true, TIMEOUT);
     assert!(
-        matches!(&ev[0], SessionEvent::Connected { version, has_database_level: false } if version.product == "SQLite"),
+        matches!(&ev[0], SessionEvent::Connected { version, has_database_level: false } if version.product == Product::Sqlite),
         "{ev:?}"
     );
     (h, rx)
@@ -703,7 +715,7 @@ fn connect_failure_reported() {
     let rt = Runtime::new().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let (tx, rx) = mpsc::channel();
-    let h = spawn_session(rt.handle(), ID, cfg(dir.path().join("missing.db")), tx);
+    let h = spawn(&rt, cfg(dir.path().join("missing.db")), tx);
     let evs = collect_until(&rx, |_| true, TIMEOUT);
     assert!(
         matches!(&evs[0], SessionEvent::ConnectFailed(DbError::Connect(_))),

@@ -296,6 +296,14 @@ pub enum Msg {
     ConnectFailed,
     /// An unsupported operation; arg `msg`.
     Unsupported,
+    /// A connection needs a password and none is known.
+    PasswordRequired,
+    /// The server rejected the credentials; arg `msg`.
+    AuthFailed,
+    /// Connecting took longer than the connect timeout.
+    ConnectTimeout,
+    /// An open connection dropped; arg `msg`.
+    ConnectionLost,
     /// The tab's connection no longer exists.
     UnknownConnection,
     /// History could not be opened or written; arg `msg`.
@@ -776,6 +784,14 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::ConnectFailed) => "Falha ao conectar: {msg}",
         (Locale::En, Msg::Unsupported) => "Unsupported: {msg}",
         (Locale::PtBr, Msg::Unsupported) => "Não suportado: {msg}",
+        (Locale::En, Msg::PasswordRequired) => "Password required",
+        (Locale::PtBr, Msg::PasswordRequired) => "Senha necessária",
+        (Locale::En, Msg::AuthFailed) => "Authentication failed: {msg}",
+        (Locale::PtBr, Msg::AuthFailed) => "Autenticação falhou: {msg}",
+        (Locale::En, Msg::ConnectTimeout) => "Timed out while connecting",
+        (Locale::PtBr, Msg::ConnectTimeout) => "Tempo esgotado ao conectar",
+        (Locale::En, Msg::ConnectionLost) => "Connection lost: {msg}",
+        (Locale::PtBr, Msg::ConnectionLost) => "Conexão perdida: {msg}",
         (Locale::En, Msg::UnknownConnection) => "The tab's connection no longer exists",
         (Locale::PtBr, Msg::UnknownConnection) => "A conexão da aba não existe mais",
         (Locale::En, Msg::HistoryUnavailable) => "History unavailable: {msg}",

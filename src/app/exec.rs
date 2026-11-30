@@ -70,6 +70,8 @@ impl App {
                 &self.rt,
                 id,
                 cfg.clone(),
+                self.secrets.clone(),
+                self.connect_timeout,
                 self.session_tx.clone(),
             ));
         }

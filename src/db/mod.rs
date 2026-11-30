@@ -5,12 +5,16 @@ pub mod types;
 pub mod worker;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 
-use crate::config::connections::ConnectionConfig;
+use crate::config::connections::{ConnectionConfig, ConnectionParams, PasswordMode};
+use crate::secrets::{Secret, Secrets};
 use types::{
-    DriverKind, ExecSummary, ForeignKey, RowSink, SchemaInfo, ServerVersion, TableDetail, TableInfo,
+    DriverKind, ExecSummary, ForeignKey, RowSink, SchemaInfo, ServerVersion, SyncedState,
+    TableDetail, TableInfo, TxMode, TxState,
 };
 
 /// Errors produced by drivers.
@@ -19,12 +23,25 @@ pub enum DbError {
     /// The connection could not be established.
     #[error("connection failed: {0}")]
     Connect(String),
+    /// The connection needs a password and none is known (ask the user).
+    #[error("password required")]
+    PasswordRequired,
+    /// The server rejected the credentials; holds the server's message.
+    #[error("authentication failed: {0}")]
+    AuthFailed(String),
+    /// Connecting took longer than the connect timeout.
+    #[error("timed out while connecting")]
+    Timeout,
+    /// The connection dropped (I/O error, server restart, idle timeout);
+    /// the session is unusable.
+    #[error("connection lost: {0}")]
+    ConnectionLost(String),
     /// A statement failed; `message` comes from the database.
     #[error("{message}")]
     Query {
         /// Database error message.
         message: String,
-        /// Character offset of the error in the statement, if known.
+        /// Byte offset of the error in the statement, if known.
         position: Option<usize>,
     },
     /// The statement was cancelled by the user.
@@ -44,28 +61,47 @@ impl DbError {
             DbError::Query { message, .. } => message.clone(),
             DbError::Cancelled => tr(Msg::RunCancelled).to_string(),
             DbError::Connect(m) => trf(Msg::ConnectFailed, &[("msg", m)]),
+            DbError::PasswordRequired => tr(Msg::PasswordRequired).to_string(),
+            DbError::AuthFailed(m) => trf(Msg::AuthFailed, &[("msg", m)]),
+            DbError::Timeout => tr(Msg::ConnectTimeout).to_string(),
+            DbError::ConnectionLost(m) => trf(Msg::ConnectionLost, &[("msg", m)]),
             DbError::Unsupported(m) => trf(Msg::Unsupported, &[("msg", m)]),
         }
     }
 }
 
+/// The function behind a [`CancelHandle`].
+type CancelFn = dyn Fn() -> BoxFuture<'static, Result<(), DbError>> + Send + Sync;
+
 /// Thread-safe handle that cancels the statement a session is running.
 #[derive(Clone)]
-pub struct CancelHandle(Arc<dyn Fn() + Send + Sync>);
+pub struct CancelHandle(Arc<CancelFn>);
 
 impl CancelHandle {
-    /// Wraps a cancel function.
-    pub fn new(f: impl Fn() + Send + Sync + 'static) -> Self {
+    /// Wraps a cancel function. Calling it starts the cancellation (work
+    /// that can be done at once, such as `sqlite3_interrupt`, happens in
+    /// the call); the future it returns completes it (e.g. a request on a
+    /// side connection).
+    pub fn new(
+        f: impl Fn() -> BoxFuture<'static, Result<(), DbError>> + Send + Sync + 'static,
+    ) -> Self {
         Self(Arc::new(f))
     }
 
     /// A handle that does nothing.
     pub fn noop() -> Self {
-        Self::new(|| {})
+        Self::new(|| Box::pin(std::future::ready(Ok(()))))
     }
 
-    /// Requests cancellation of the running statement; safe from any thread.
-    pub fn cancel(&self) {
+    /// Requests cancellation of the running statement and waits until the
+    /// request was delivered; safe from any task.
+    pub async fn cancel(&self) -> Result<(), DbError> {
+        self.start().await
+    }
+
+    /// Starts a cancellation now and returns the future that completes it,
+    /// which owns everything it needs (so it can be spawned).
+    pub fn start(&self) -> BoxFuture<'static, Result<(), DbError>> {
         (self.0)()
     }
 }
@@ -76,13 +112,39 @@ impl std::fmt::Debug for CancelHandle {
     }
 }
 
+/// Everything a driver needs to open a connection.
+#[derive(Debug)]
+pub struct ConnectTarget {
+    /// The saved connection.
+    pub config: ConnectionConfig,
+    /// The database to open; `None` uses the connection's default.
+    pub database: Option<String>,
+    /// The password, already resolved (see [`open_session`]).
+    pub password: Option<Secret>,
+    /// How long connecting may take. [`open_session`] enforces it; drivers
+    /// may also hand it to the client library.
+    pub timeout: Duration,
+}
+
+/// How the worker frees a session that still has a result pending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Release {
+    /// Cancel the statement on the server, then read what is left.
+    CancelThenDrain,
+    /// Read what is left without cancelling (cancelling would abort the
+    /// open transaction, as on PostgreSQL).
+    DrainOnly,
+}
+
 /// A database engine driver; creates sessions.
 #[async_trait]
 pub trait Driver: Send + Sync {
     /// The engine this driver talks to.
     fn kind(&self) -> DriverKind;
-    /// Opens a new physical connection.
-    async fn connect(&self, cfg: &ConnectionConfig) -> Result<Box<dyn Session>, DbError>;
+    /// Opens a new physical connection. Callers go through
+    /// [`open_session`], which resolves the password and applies the
+    /// timeout.
+    async fn connect(&self, target: &ConnectTarget) -> Result<Box<dyn Session>, DbError>;
 }
 
 /// One physical connection to a database.
@@ -92,13 +154,55 @@ pub trait Session: Send {
     /// is unsupported and its results are unspecified. Streams columns then row batches (up to 100 rows each)
     /// into `sink`. Awaiting `sink.send` provides backpressure. `rows_affected`
     /// is `None` for queries and `Some` only for data-modifying statements.
+    ///
+    /// In [`TxMode::Manual`], with no transaction open, the session itself
+    /// opens one (`BEGIN`) before a statement that is not transaction
+    /// control.
     async fn execute(&mut self, sql: &str, sink: RowSink) -> Result<ExecSummary, DbError>;
     /// A handle that can cancel a statement running on this session.
     fn cancel_handle(&self) -> CancelHandle;
+    /// How often a cancellation must be repeated until the statement
+    /// returns, for engines that lose a cancel sent before the statement
+    /// starts (SQLite). `None`: one cancellation per request.
+    fn cancel_retry(&self) -> Option<Duration> {
+        None
+    }
     /// Server product and version.
     fn server_version(&self) -> &ServerVersion;
     /// Whether the engine has a database level above schemas.
     fn has_database_level(&self) -> bool;
+    /// Transaction state after the last statement, commit or rollback.
+    fn tx_state(&self) -> TxState;
+    /// Switches between autocommit and manual transactions.
+    async fn set_tx_mode(&mut self, mode: TxMode) -> Result<(), DbError>;
+    /// Commits the open transaction (a no-op without one).
+    async fn commit(&mut self) -> Result<(), DbError>;
+    /// Rolls back the open transaction (a no-op without one).
+    async fn rollback(&mut self) -> Result<(), DbError>;
+    /// Makes `db` the current database of this session (MySQL `USE`).
+    async fn use_database(&mut self, db: &str) -> Result<(), DbError> {
+        let _ = db;
+        Err(DbError::Unsupported("switching databases in a session"))
+    }
+    /// The database this session is in, for engines with databases.
+    fn current_database(&self) -> Option<&str> {
+        None
+    }
+    /// Whether the last executed statement may have changed session state
+    /// the session cannot track by itself; the caller then calls
+    /// [`Session::sync_state`].
+    fn sync_after(&self) -> bool {
+        false
+    }
+    /// Asks the server for the session state (transaction, autocommit,
+    /// current database) and adopts it.
+    async fn sync_state(&mut self) -> Result<SyncedState, DbError> {
+        Ok(SyncedState::default())
+    }
+    /// How to free this session while a result is pending.
+    fn release_policy(&self) -> Release {
+        Release::CancelThenDrain
+    }
     /// Lists databases.
     async fn list_databases(&mut self) -> Result<Vec<String>, DbError>;
     /// Lists schemas.
@@ -111,12 +215,219 @@ pub trait Session: Send {
     async fn foreign_keys(&mut self, schema: &str) -> Result<Vec<ForeignKey>, DbError>;
 }
 
-/// Returns the driver for an engine; only SQLite is available in M1.
+/// Returns the driver for an engine; only SQLite is available so far.
 pub fn driver_for(kind: DriverKind) -> Result<Box<dyn Driver>, DbError> {
     match kind {
         DriverKind::Sqlite => Ok(Box::new(sqlite::SqliteDriver)),
         DriverKind::Postgres | DriverKind::Mysql | DriverKind::Mariadb => {
             Err(DbError::Unsupported("driver not available yet"))
         }
+    }
+}
+
+/// Opens a session on `cfg` (in `database`, or the connection's default
+/// when `None`): the single entry point for every connection the app makes.
+///
+/// The password comes from `secrets` for the `keyring` and `ask` modes
+/// ([`DbError::PasswordRequired`] when it has none, or the keyring fails);
+/// `none` and SQLite send no password. Connecting is bounded by `timeout`
+/// ([`DbError::Timeout`]).
+pub async fn open_session(
+    cfg: &ConnectionConfig,
+    database: Option<&str>,
+    secrets: &Secrets,
+    timeout: Duration,
+) -> Result<Box<dyn Session>, DbError> {
+    let driver = driver_for(cfg.kind)?;
+    connect_with(driver.as_ref(), cfg, database, secrets, timeout).await
+}
+
+/// [`open_session`] with a given driver.
+async fn connect_with(
+    driver: &dyn Driver,
+    cfg: &ConnectionConfig,
+    database: Option<&str>,
+    secrets: &Secrets,
+    timeout: Duration,
+) -> Result<Box<dyn Session>, DbError> {
+    let password = match &cfg.params {
+        ConnectionParams::Sqlite { .. }
+        | ConnectionParams::Network {
+            password: PasswordMode::None,
+            ..
+        } => None,
+        ConnectionParams::Network {
+            password: PasswordMode::Keyring | PasswordMode::Ask,
+            ..
+        } => match secrets.lookup(&cfg.id).await {
+            Ok(Some(s)) => Some(s),
+            // A keyring that fails is switched off by `Secrets`; asking
+            // the user is the way forward either way.
+            Ok(None) | Err(_) => return Err(DbError::PasswordRequired),
+        },
+    };
+    let target = ConnectTarget {
+        config: cfg.clone(),
+        database: database.map(str::to_owned),
+        password,
+        timeout,
+    };
+    tokio::time::timeout(timeout, driver.connect(&target))
+        .await
+        .unwrap_or(Err(DbError::Timeout))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::connections::{ConnectionParams, PasswordMode, TlsMode, TxDefault};
+    use crate::secrets::{MemorySecretStore, Secret};
+    use types::{Product, ServerVersion};
+
+    fn version(product: Product, v: &str) -> ServerVersion {
+        ServerVersion::new(product, v.to_string())
+    }
+
+    #[test]
+    fn server_version_minimums() {
+        assert!(version(Product::Postgres, "12.9").below_minimum());
+        assert!(!version(Product::Postgres, "13.0").below_minimum());
+        assert!(!version(Product::Postgres, "18.1 (Debian 18.1-1.pgdg13+2)").below_minimum());
+        assert!(version(Product::Mysql, "5.7.44").below_minimum());
+        assert!(!version(Product::Mysql, "8.0.40").below_minimum());
+        assert!(version(Product::Mariadb, "10.5").below_minimum());
+        assert!(!version(Product::Mariadb, "10.6.1").below_minimum());
+        assert!(!version(Product::Sqlite, "3.0.0").below_minimum());
+        // An unreadable version never warns.
+        assert!(!version(Product::Postgres, "devel").below_minimum());
+        assert_eq!(
+            version(Product::Mariadb, "10.6.12-MariaDB-1:10.6.12+maria~ubu2004").numeric,
+            Some((10, 6, 12))
+        );
+    }
+
+    /// A driver whose connect never finishes, recording the password it got.
+    struct Hang(std::sync::Mutex<Option<Option<String>>>);
+
+    #[async_trait]
+    impl Driver for Hang {
+        fn kind(&self) -> DriverKind {
+            DriverKind::Postgres
+        }
+        async fn connect(&self, t: &ConnectTarget) -> Result<Box<dyn Session>, DbError> {
+            *self.0.lock().unwrap() = Some(t.password.as_ref().map(|s| s.expose().to_owned()));
+            std::future::pending().await
+        }
+    }
+
+    fn network(password: PasswordMode) -> ConnectionConfig {
+        ConnectionConfig {
+            id: "pg".into(),
+            name: "pg".into(),
+            kind: DriverKind::Postgres,
+            production: false,
+            transactions: TxDefault::Default,
+            params: ConnectionParams::Network {
+                host: "localhost".into(),
+                port: 5432,
+                user: "u".into(),
+                database: None,
+                password,
+                tls: TlsMode::Prefer,
+                tls_ca: None,
+            },
+        }
+    }
+
+    fn secrets() -> Secrets {
+        Secrets::new(Arc::new(MemorySecretStore::new()))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn open_session_timeout() {
+        let hang = Hang(Default::default());
+        let res = connect_with(
+            &hang,
+            &network(PasswordMode::None),
+            None,
+            &secrets(),
+            Duration::from_secs(10),
+        )
+        .await;
+        assert!(matches!(res, Err(DbError::Timeout)));
+        // `None` sends no password.
+        assert_eq!(*hang.0.lock().unwrap(), Some(None));
+    }
+
+    /// A driver that records the password it got and refuses to connect.
+    struct Record(std::sync::Mutex<Option<Option<String>>>);
+
+    #[async_trait]
+    impl Driver for Record {
+        fn kind(&self) -> DriverKind {
+            DriverKind::Postgres
+        }
+        async fn connect(&self, t: &ConnectTarget) -> Result<Box<dyn Session>, DbError> {
+            *self.0.lock().unwrap() = Some(t.password.as_ref().map(|s| s.expose().to_owned()));
+            Err(DbError::AuthFailed("recorded".into()))
+        }
+    }
+
+    // Real time: a paused clock would spin while `Secrets` waits on its
+    // blocking keyring call.
+    #[tokio::test]
+    async fn open_session_resolves_passwords() {
+        let s = secrets();
+        let timeout = Duration::from_secs(10);
+        for mode in [PasswordMode::Keyring, PasswordMode::Ask] {
+            let rec = Record(Default::default());
+            let res = connect_with(&rec, &network(mode), None, &s, timeout).await;
+            assert!(matches!(res, Err(DbError::PasswordRequired)), "{mode:?}");
+            assert_eq!(*rec.0.lock().unwrap(), None, "never connected");
+        }
+        s.remember("pg", Secret::new("hunter2".into()));
+        for mode in [PasswordMode::Keyring, PasswordMode::Ask] {
+            let rec = Record(Default::default());
+            let res = connect_with(&rec, &network(mode), None, &s, timeout).await;
+            assert!(matches!(res, Err(DbError::AuthFailed(_))));
+            assert_eq!(*rec.0.lock().unwrap(), Some(Some("hunter2".into())));
+        }
+    }
+
+    #[test]
+    fn new_errors_are_localized() {
+        crate::i18n::init(crate::i18n::Locale::PtBr);
+        use crate::i18n::{tr, trf, Msg};
+        assert_eq!(
+            DbError::PasswordRequired.localized(),
+            tr(Msg::PasswordRequired)
+        );
+        assert_eq!(DbError::Timeout.localized(), tr(Msg::ConnectTimeout));
+        assert_eq!(
+            DbError::AuthFailed("bad".into()).localized(),
+            trf(Msg::AuthFailed, &[("msg", &"bad")])
+        );
+        assert_eq!(
+            DbError::ConnectionLost("eof".into()).localized(),
+            trf(Msg::ConnectionLost, &[("msg", &"eof")])
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_handle_runs_its_future() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h = {
+            let hits = hits.clone();
+            CancelHandle::new(move || {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async { Err(DbError::Cancelled) })
+            })
+        };
+        assert_eq!(h.cancel().await, Err(DbError::Cancelled));
+        // `start` runs the synchronous part at once.
+        let fut = h.start();
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(fut.await, Err(DbError::Cancelled));
+        assert_eq!(CancelHandle::noop().cancel().await, Ok(()));
     }
 }

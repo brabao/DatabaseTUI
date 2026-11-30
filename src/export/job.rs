@@ -20,16 +20,17 @@ use std::io::{self, BufWriter};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{mpsc as tmpsc, oneshot};
 
 use crate::app::event::AppEvent;
 use crate::config::connections::ConnectionConfig;
+use crate::db::open_session;
 use crate::db::types::{Column, SinkMsg, StatementKind, Value};
-use crate::db::{driver_for, CancelHandle};
 use crate::i18n::{tr, trf, Msg};
+use crate::secrets::Secrets;
 use crate::sql::{classify, tokenize, Dialect, TokenKind};
 
 use super::{ExportOptions, Exporter, Format};
@@ -43,9 +44,10 @@ const SINK_CAPACITY: usize = 4;
 /// Rows written between two cancellation checks of a file export.
 const CHUNK_ROWS: usize = 1_000;
 
-/// How often an interrupt is re-sent until the cancelled statement returns
-/// (an interrupt sent before the engine starts the statement is lost).
-const CANCEL_RETRY: Duration = Duration::from_millis(50);
+/// How often a running query export checks for a cancellation (and, for
+/// engines that need it, re-sends the interrupt until the statement
+/// returns).
+const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 /// Words that make a `WITH` statement write (a data-modifying CTE).
 const WRITE_WORDS: [&str; 5] = ["INSERT", "UPDATE", "DELETE", "REPLACE", "MERGE"];
@@ -134,17 +136,11 @@ pub enum ExportEvent {
 #[derive(Debug, Default)]
 struct Shared {
     cancelled: AtomicBool,
-    /// The session's cancel handle, once connected (query exports).
-    session: Mutex<Option<CancelHandle>>,
 }
 
 impl Shared {
     fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
-    }
-
-    fn session_cancel(&self) -> Option<CancelHandle> {
-        self.session.lock().ok().and_then(|g| g.clone())
     }
 }
 
@@ -160,10 +156,9 @@ impl ExportHandle {
     /// Asks the job to stop; it then reports [`ExportEvent::Cancelled`]
     /// (unless it already finished). Safe to call more than once.
     pub fn cancel(&self) {
+        // A running query notices within `CANCEL_POLL` and interrupts the
+        // statement from its own task.
         self.shared.cancelled.store(true, Ordering::SeqCst);
-        if let Some(c) = self.shared.session_cancel() {
-            c.cancel();
-        }
     }
 }
 
@@ -415,32 +410,36 @@ fn write_stream(
 }
 
 /// Connects, runs `sql` into `sink` and returns how the statement ended.
-/// While it runs, a cancellation re-sends the interrupt until it returns.
+/// While it runs, a cancellation interrupts it (again every poll for
+/// engines with [`Session::cancel_retry`](crate::db::Session::cancel_retry)).
 async fn run_query(
     cfg: &ConnectionConfig,
+    secrets: &Secrets,
+    timeout: Duration,
     sql: &str,
     sink: tmpsc::Sender<SinkMsg>,
     shared: &Shared,
 ) -> Result<(), String> {
-    let driver = driver_for(cfg.kind).map_err(|e| e.localized())?;
-    let mut session = driver.connect(cfg).await.map_err(|e| e.localized())?;
+    let mut session = open_session(cfg, None, secrets, timeout)
+        .await
+        .map_err(|e| e.localized())?;
     let cancel = session.cancel_handle();
-    if let Ok(mut slot) = shared.session.lock() {
-        *slot = Some(cancel.clone());
-    }
+    let repeat = session.cancel_retry().is_some();
     // Cancelled while connecting, or the writer already gave up.
     if shared.is_cancelled() || sink.is_closed() {
         return Ok(());
     }
     let exec = session.execute(sql, sink);
     tokio::pin!(exec);
-    let mut retry = tokio::time::interval(CANCEL_RETRY);
+    let mut poll = tokio::time::interval(CANCEL_POLL);
+    let mut sent = false;
     let res = loop {
         tokio::select! {
             res = &mut exec => break res,
-            _ = retry.tick() => {
-                if shared.is_cancelled() {
-                    cancel.cancel();
+            _ = poll.tick() => {
+                if shared.is_cancelled() && (repeat || !sent) {
+                    sent = true;
+                    drop(tokio::spawn(cancel.start()));
                 }
             }
         }
@@ -448,12 +447,16 @@ async fn run_query(
     res.map(|_| ()).map_err(|e| e.localized())
 }
 
-/// Runs `sql` on a new connection made from `cfg` and streams every row to
-/// `req.path`.
+/// Runs `sql` on a new connection made from `cfg` (through
+/// [`open_session`], with passwords from `secrets` and the connect
+/// `timeout`) and streams every row to `req.path`.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_query_export(
     rt: &tokio::runtime::Handle,
     id: u64,
     cfg: ConnectionConfig,
+    secrets: Secrets,
+    timeout: Duration,
     sql: String,
     req: ExportRequest,
     events: Sender<AppEvent>,
@@ -469,7 +472,7 @@ pub fn spawn_query_export(
     });
     let query = Arc::clone(&shared);
     rt.spawn(async move {
-        let res = run_query(&cfg, &sql, sink, &query).await;
+        let res = run_query(&cfg, &secrets, timeout, &sql, sink, &query).await;
         let _ = outcome_tx.send(res);
     });
     ExportHandle { id, shared }
@@ -487,6 +490,12 @@ mod tests {
     use std::sync::mpsc::{self, Receiver};
     use std::time::{Duration, Instant};
     use tokio::runtime::Runtime;
+
+    const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+    fn secrets() -> Secrets {
+        Secrets::new(Arc::new(crate::secrets::MemorySecretStore::new()))
+    }
 
     const TIMEOUT: Duration = Duration::from_secs(5);
     /// Runs for minutes unless interrupted.
@@ -701,6 +710,8 @@ mod tests {
             rt.handle(),
             5,
             cfg,
+            secrets(),
+            CONNECT_TIMEOUT,
             "select x from n".into(),
             req(out, ExportScope::All),
             tx,
@@ -755,6 +766,8 @@ mod tests {
             rt.handle(),
             20,
             cfg.clone(),
+            secrets(),
+            CONNECT_TIMEOUT,
             LONG_QUERY.into(),
             req(out.clone(), ExportScope::All),
             tx1,
@@ -791,6 +804,8 @@ mod tests {
             rt.handle(),
             22,
             cfg,
+            secrets(),
+            CONNECT_TIMEOUT,
             "select x from n".into(),
             req(out.clone(), ExportScope::All),
             tx3,
@@ -820,6 +835,8 @@ mod tests {
                 rt.handle(),
                 id,
                 cfg.clone(),
+                secrets(),
+                CONNECT_TIMEOUT,
                 "select x from n".into(),
                 req(out.clone(), ExportScope::All),
                 tx.clone(),
@@ -848,6 +865,8 @@ mod tests {
             rt.handle(),
             8,
             cfg,
+            secrets(),
+            CONNECT_TIMEOUT,
             "select x from n".into(),
             req(out.clone(), ExportScope::All),
             tx,
@@ -878,6 +897,8 @@ mod tests {
             rt.handle(),
             9,
             cfg,
+            secrets(),
+            CONNECT_TIMEOUT,
             "select nope from n".into(),
             req(out.clone(), ExportScope::All),
             tx,
@@ -902,6 +923,8 @@ mod tests {
             rt.handle(),
             10,
             cfg,
+            secrets(),
+            CONNECT_TIMEOUT,
             LONG_QUERY.into(),
             req(out.clone(), ExportScope::All),
             tx,
@@ -931,6 +954,8 @@ mod tests {
             rt.handle(),
             11,
             cfg,
+            secrets(),
+            CONNECT_TIMEOUT,
             "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c \
              WHERE x < 1000000000) SELECT x FROM c"
                 .into(),

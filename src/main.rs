@@ -3,6 +3,7 @@
 use std::io::{self, Stdout, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -21,6 +22,7 @@ use databasetui::config::settings::Settings;
 use databasetui::editor::vim::CursorShape;
 use databasetui::i18n;
 use databasetui::paths::AppPaths;
+use databasetui::secrets::{KeyringStore, Secrets};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
@@ -47,7 +49,8 @@ fn main() -> anyhow::Result<()> {
     ));
     let rt = tokio::runtime::Runtime::new().context("starting the async runtime")?;
     let (tx, rx) = mpsc::channel();
-    let mut app = App::new(paths, settings, rt.handle().clone(), tx.clone())?;
+    let secrets = Secrets::new(Arc::new(KeyringStore::new()));
+    let mut app = App::new(paths, settings, secrets, rt.handle().clone(), tx.clone())?;
     if let Some(msg) = settings_error {
         app.warn(Settings::warning(&msg));
     }

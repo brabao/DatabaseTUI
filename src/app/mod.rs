@@ -28,7 +28,7 @@ mod vim;
 
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Sender};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind};
@@ -49,6 +49,7 @@ use crate::i18n::{tr, trf, Msg};
 use crate::metadata::MetadataCache;
 use crate::output::OutputPanelState;
 use crate::paths::AppPaths;
+use crate::secrets::Secrets;
 use crate::ui::db_tree::DbTree;
 use crate::ui::files_panel::FilesPanelState;
 use crate::ui::modal::{Modal, ModalAction, ModalOutcome, PaletteState};
@@ -96,6 +97,10 @@ pub enum Control {
 /// The whole application state.
 pub struct App {
     rt: tokio::runtime::Handle,
+    /// Connection passwords (memory, then the OS keyring).
+    secrets: Secrets,
+    /// How long opening a connection may take (`connect_timeout_secs`).
+    connect_timeout: Duration,
     /// Cloned into every worker; the forwarder thread wraps its events.
     session_tx: Sender<(SessionId, SessionEvent)>,
     next_session: SessionId,
@@ -180,6 +185,7 @@ impl App {
     /// Creates the app: loads connections and the workspace, starts the
     /// history writer and the persistence task on `rt` and restores the
     /// last session (or opens an empty console without connection).
+    /// Connections take their passwords from `secrets`.
     ///
     /// Problems with the history, the session or `connections.toml` are
     /// reported in the status bar instead of failing; only an unusable
@@ -189,6 +195,7 @@ impl App {
     pub fn new(
         paths: AppPaths,
         settings: Settings,
+        secrets: Secrets,
         rt: tokio::runtime::Handle,
         events: Sender<AppEvent>,
     ) -> anyhow::Result<App> {
@@ -252,6 +259,8 @@ impl App {
         let tabs = Tabs::with_defaults(settings.editor.clone());
         let mut app = App {
             rt,
+            secrets,
+            connect_timeout: settings.connect_timeout,
             session_tx,
             next_session: 0,
             next_run: 0,

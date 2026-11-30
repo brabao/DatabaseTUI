@@ -11,11 +11,13 @@ use sqlx::SqlSafeStr as _;
 use sqlx::{Column as _, ConnectOptions, Either, Executor, Row, Statement, TypeInfo, ValueRef};
 
 use super::types::{
-    Column, ColumnInfo, DriverKind, ExecSummary, ForeignKey, IndexInfo, RowSink, SchemaInfo,
-    ServerVersion, SinkMsg, StatementKind, TableDetail, TableInfo, TableType, Value,
+    Column, ColumnInfo, DriverKind, ExecSummary, ForeignKey, IndexInfo, Product, RowSink,
+    SchemaInfo, ServerVersion, SinkMsg, StatementKind, TableDetail, TableInfo, TableType, TxMode,
+    TxState, Value,
 };
-use super::{CancelHandle, DbError, Driver, Session};
-use crate::config::connections::{ConnectionConfig, ConnectionParams};
+use super::{CancelHandle, ConnectTarget, DbError, Driver, Session};
+use crate::config::connections::ConnectionParams;
+use crate::sql::{tokenize, Dialect, TokenKind};
 
 /// Rows per [`SinkMsg::Rows`] batch.
 const BATCH_SIZE: usize = 100;
@@ -23,6 +25,11 @@ const BATCH_SIZE: usize = 100;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 /// Primary result code of `SQLITE_INTERRUPT`.
 const SQLITE_INTERRUPT: &str = "9";
+/// SQLite's message for a statement that ends too early.
+const INCOMPLETE_INPUT: &str = "incomplete input";
+/// How often an interrupt is repeated until the statement returns: an
+/// interrupt sent before SQLite starts the statement is lost.
+const CANCEL_RETRY: Duration = Duration::from_millis(50);
 
 /// Driver for local SQLite files.
 #[derive(Debug, Default, Clone, Copy)]
@@ -45,6 +52,13 @@ pub struct SqliteSession {
     conn: sqlx::SqliteConnection,
     interrupt: InterruptSlot,
     version: ServerVersion,
+    mode: TxMode,
+    /// Transaction state, read from SQLite after each statement, commit
+    /// and rollback.
+    tx: TxState,
+    /// Set while a statement runs: an `execute` future dropped midway
+    /// leaves `tx` unconfirmed until the next refresh.
+    tx_stale: bool,
 }
 
 impl Drop for SqliteSession {
@@ -79,8 +93,10 @@ impl Driver for SqliteDriver {
         DriverKind::Sqlite
     }
 
-    async fn connect(&self, cfg: &ConnectionConfig) -> Result<Box<dyn Session>, DbError> {
-        let ConnectionParams::Sqlite { path } = &cfg.params else {
+    /// Opens the file (never creating it). The password, database and
+    /// timeout of `target` do not apply to SQLite.
+    async fn connect(&self, target: &ConnectTarget) -> Result<Box<dyn Session>, DbError> {
+        let ConnectionParams::Sqlite { path } = &target.config.params else {
             return Err(DbError::Connect("not a SQLite connection".into()));
         };
         let mut conn = SqliteConnectOptions::new()
@@ -103,10 +119,10 @@ impl Driver for SqliteDriver {
         Ok(Box::new(SqliteSession {
             conn,
             interrupt: Arc::new(Mutex::new(Some(raw))),
-            version: ServerVersion {
-                product: "SQLite".into(),
-                version,
-            },
+            version: ServerVersion::new(Product::Sqlite, version),
+            mode: TxMode::Auto,
+            tx: TxState::Idle,
+            tx_stale: false,
         }))
     }
 }
@@ -174,66 +190,181 @@ async fn send(sink: &RowSink, msg: SinkMsg) -> Result<(), DbError> {
     sink.send(msg).await.map_err(|_| DbError::Cancelled)
 }
 
-#[async_trait]
-impl Session for SqliteSession {
-    async fn execute(&mut self, sql: &str, sink: RowSink) -> Result<ExecSummary, DbError> {
-        let kind = crate::sql::classify(sql, crate::sql::Dialect::Sqlite);
-        let mut columns_sent = false;
-        let mut batch: Vec<Vec<Value>> = Vec::with_capacity(BATCH_SIZE);
-        let mut rows_affected: u64 = 0;
-        {
-            let mut stream = (&mut self.conn).fetch_many(sqlx::AssertSqlSafe(sql.to_owned()));
-            while let Some(item) = stream.next().await {
-                match item.map_err(map_err)? {
-                    Either::Left(done) => rows_affected = done.rows_affected(),
-                    Either::Right(row) => {
-                        if !columns_sent {
-                            send(&sink, SinkMsg::Columns(columns_of(&row))).await?;
-                            columns_sent = true;
-                        }
-                        batch.push(row_values(&row));
-                        if batch.len() >= BATCH_SIZE {
-                            send(&sink, SinkMsg::Rows(std::mem::take(&mut batch))).await?;
-                        }
+/// Why [`stream`] failed.
+enum Failure {
+    /// SQLite (or sqlx) reported an error.
+    Sqlx(sqlx::Error),
+    /// Anything else (the consumer went away).
+    Db(DbError),
+}
+
+/// Runs `sql` on `conn`, streaming its result into `sink`, except for the
+/// last message, which is returned for the caller to send right before it
+/// returns: a consumer then sees the end of the result together with its
+/// last rows.
+async fn stream(
+    conn: &mut sqlx::SqliteConnection,
+    sql: &str,
+    sink: &RowSink,
+) -> Result<(ExecSummary, Option<SinkMsg>), Failure> {
+    let kind = crate::sql::classify(sql, Dialect::Sqlite);
+    let mut columns_sent = false;
+    let mut batch: Vec<Vec<Value>> = Vec::with_capacity(BATCH_SIZE);
+    let mut rows_affected: u64 = 0;
+    {
+        let mut stream = (&mut *conn).fetch_many(sqlx::AssertSqlSafe(sql.to_owned()));
+        while let Some(item) = stream.next().await {
+            match item.map_err(Failure::Sqlx)? {
+                Either::Left(done) => rows_affected = done.rows_affected(),
+                Either::Right(row) => {
+                    if !columns_sent {
+                        send(sink, SinkMsg::Columns(columns_of(&row)))
+                            .await
+                            .map_err(Failure::Db)?;
+                        columns_sent = true;
+                    }
+                    batch.push(row_values(&row));
+                    if batch.len() >= BATCH_SIZE {
+                        send(sink, SinkMsg::Rows(std::mem::take(&mut batch)))
+                            .await
+                            .map_err(Failure::Db)?;
                     }
                 }
             }
         }
-        if !batch.is_empty() {
-            send(&sink, SinkMsg::Rows(batch)).await?;
-        }
-        if !columns_sent {
-            // No rows: ask SQLite for the column list instead (best effort).
-            if let Ok(stmt) = (&mut self.conn)
-                .prepare(sqlx::AssertSqlSafe(sql.to_owned()).into_sql_str())
-                .await
-            {
-                if !stmt.columns().is_empty() {
-                    let cols = stmt
-                        .columns()
-                        .iter()
-                        .map(|c| Column {
-                            name: c.name().to_string(),
-                            type_name: c.type_info().name().to_string(),
-                        })
-                        .collect();
-                    send(&sink, SinkMsg::Columns(cols)).await?;
-                }
+    }
+    let mut last = (!batch.is_empty()).then_some(SinkMsg::Rows(batch));
+    if !columns_sent {
+        // No rows: ask SQLite for the column list instead (best effort).
+        if let Ok(stmt) = (&mut *conn)
+            .prepare(sqlx::AssertSqlSafe(sql.to_owned()).into_sql_str())
+            .await
+        {
+            if !stmt.columns().is_empty() {
+                let cols = stmt
+                    .columns()
+                    .iter()
+                    .map(|c| Column {
+                        name: c.name().to_string(),
+                        type_name: c.type_info().name().to_string(),
+                    })
+                    .collect();
+                last = Some(SinkMsg::Columns(cols));
             }
         }
-        let rows_affected = matches!(
-            kind,
-            StatementKind::Insert | StatementKind::Update | StatementKind::Delete
-        )
-        .then_some(rows_affected);
-        Ok(ExecSummary {
-            kind,
-            rows_affected,
-        })
+    }
+    let rows_affected = matches!(
+        kind,
+        StatementKind::Insert | StatementKind::Update | StatementKind::Delete
+    )
+    .then_some(rows_affected);
+    let summary = ExecSummary {
+        kind,
+        rows_affected,
+    };
+    Ok((summary, last))
+}
+
+/// Whether manual mode opens a transaction before `sql`. Not before
+/// transaction control (the user's own `BEGIN`, `COMMIT`, ...), nor before
+/// what SQLite refuses (`VACUUM`, `ATTACH`, `DETACH`) or partly ignores
+/// (`PRAGMA`) inside a transaction, nor before an empty statement.
+fn opens_transaction(sql: &str) -> bool {
+    let Some(first) = tokenize(sql, Dialect::Sqlite)
+        .into_iter()
+        .find(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment))
+    else {
+        return false;
+    };
+    !matches!(
+        sql[first.start..first.end].to_ascii_uppercase().as_str(),
+        "BEGIN"
+            | "COMMIT"
+            | "END"
+            | "ROLLBACK"
+            | "SAVEPOINT"
+            | "RELEASE"
+            | "VACUUM"
+            | "ATTACH"
+            | "DETACH"
+            | "PRAGMA"
+    )
+}
+
+/// Converts an offset from `sqlite3_error_offset` (bytes into the text
+/// SQLite compiled, which sqlx trims first) into a byte offset in `sql`.
+/// `None` for -1 (no token) or an offset outside the statement.
+fn statement_offset(sql: &str, offset: std::ffi::c_int) -> Option<usize> {
+    let offset = usize::try_from(offset).ok()?;
+    let lead = sql.len() - sql.trim_start().len();
+    if offset > sql.trim().len() {
+        return None;
+    }
+    let pos = lead + offset;
+    sql.is_char_boundary(pos).then_some(pos)
+}
+
+#[async_trait]
+impl Session for SqliteSession {
+    async fn execute(&mut self, sql: &str, sink: RowSink) -> Result<ExecSummary, DbError> {
+        if self.tx_stale {
+            self.refresh_tx().await?;
+        }
+        if self.mode == TxMode::Manual && self.tx == TxState::Idle && opens_transaction(sql) {
+            sqlx::raw_sql("BEGIN")
+                .execute(&mut self.conn)
+                .await
+                .map_err(map_err)?;
+            self.tx = TxState::Open;
+        }
+        self.tx_stale = true;
+        let res = match stream(&mut self.conn, sql, &sink).await {
+            Ok(done) => Ok(done),
+            Err(Failure::Db(e)) => Err(e),
+            Err(Failure::Sqlx(e)) => {
+                let engine = matches!(e, sqlx::Error::Database(_));
+                let mut err = map_err(e);
+                if let DbError::Query { message, position } = &mut err {
+                    if engine {
+                        *position = self.error_position(sql, message).await;
+                    }
+                }
+                Err(err)
+            }
+        };
+        // A failed refresh leaves `tx_stale` set; the next call retries.
+        let _ = self.refresh_tx().await;
+        let (summary, last) = res?;
+        if let Some(msg) = last {
+            send(&sink, msg).await?;
+        }
+        Ok(summary)
+    }
+
+    fn cancel_retry(&self) -> Option<Duration> {
+        Some(CANCEL_RETRY)
+    }
+
+    fn tx_state(&self) -> TxState {
+        self.tx
+    }
+
+    async fn set_tx_mode(&mut self, mode: TxMode) -> Result<(), DbError> {
+        self.mode = mode;
+        Ok(())
+    }
+
+    async fn commit(&mut self) -> Result<(), DbError> {
+        self.end_tx("COMMIT").await
+    }
+
+    async fn rollback(&mut self) -> Result<(), DbError> {
+        self.end_tx("ROLLBACK").await
     }
 
     fn cancel_handle(&self) -> CancelHandle {
         let slot = Arc::clone(&self.interrupt);
+        // The interrupt happens in the call itself; the future is ready.
         CancelHandle::new(move || {
             let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(raw) = guard.as_ref() {
@@ -241,6 +372,7 @@ impl Session for SqliteSession {
                 // `SqliteSession::drop`), and sqlite3_interrupt is thread-safe.
                 unsafe { libsqlite3_sys::sqlite3_interrupt(raw.0.as_ptr()) };
             }
+            Box::pin(std::future::ready(Ok(())))
         })
     }
 
@@ -360,6 +492,59 @@ impl Session for SqliteSession {
 }
 
 impl SqliteSession {
+    /// Reads the transaction state from SQLite (`sqlite3_get_autocommit`).
+    async fn refresh_tx(&mut self) -> Result<(), DbError> {
+        let mut handle = self
+            .conn
+            .lock_handle()
+            .await
+            .map_err(|e| DbError::ConnectionLost(e.to_string()))?;
+        let db = handle.as_raw_handle();
+        // SAFETY: `handle` holds sqlx's lock on the connection, so `db` is a
+        // live `sqlite3*` and sqlx's worker thread does not use it while we
+        // read the autocommit flag.
+        let autocommit = unsafe { libsqlite3_sys::sqlite3_get_autocommit(db.as_ptr()) };
+        drop(handle);
+        self.tx = if autocommit == 0 {
+            TxState::Open
+        } else {
+            TxState::Idle
+        };
+        self.tx_stale = false;
+        Ok(())
+    }
+
+    /// Byte offset in `sql` of the error SQLite just reported (`message`):
+    /// the token it names (`sqlite3_error_offset`), or the end of the
+    /// statement for "incomplete input", which names none. Best effort:
+    /// read right after the failure, before any other call on the
+    /// connection.
+    async fn error_position(&mut self, sql: &str, message: &str) -> Option<usize> {
+        let mut handle = self.conn.lock_handle().await.ok()?;
+        let db = handle.as_raw_handle();
+        // SAFETY: as in `refresh_tx`, the lock keeps `db` alive and unused
+        // by other threads during the call.
+        let offset = unsafe { libsqlite3_sys::sqlite3_error_offset(db.as_ptr()) };
+        drop(handle);
+        statement_offset(sql, offset)
+            .or_else(|| (message == INCOMPLETE_INPUT).then(|| sql.trim_end().len()))
+    }
+
+    /// Commits or rolls back (`sql`), unless no transaction is open.
+    async fn end_tx(&mut self, sql: &'static str) -> Result<(), DbError> {
+        self.refresh_tx().await?;
+        if self.tx == TxState::Idle {
+            return Ok(());
+        }
+        let res = sqlx::raw_sql(sql)
+            .execute(&mut self.conn)
+            .await
+            .map(|_| ())
+            .map_err(map_err);
+        let refreshed = self.refresh_tx().await;
+        res.and(refreshed)
+    }
+
     /// Foreign keys declared on `table`, grouping multi-column keys by id.
     async fn table_fks(&mut self, schema: &str, table: &str) -> Result<Vec<ForeignKey>, DbError> {
         let rows = sqlx::query(

@@ -275,7 +275,16 @@ impl App {
                         self.set_status(tr(Msg::UnknownConnection), MessageLevel::Error);
                         return;
                     };
-                    spawn_query_export(&self.rt, id, cfg, tab.sql.clone(), req, self.events.clone())
+                    spawn_query_export(
+                        &self.rt,
+                        id,
+                        cfg,
+                        self.secrets.clone(),
+                        self.connect_timeout,
+                        tab.sql.clone(),
+                        req,
+                        self.events.clone(),
+                    )
                 }
             }
         };
