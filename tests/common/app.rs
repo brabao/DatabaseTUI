@@ -16,7 +16,7 @@ use databasetui::editor::vim::notation::keys;
 use databasetui::i18n::{self, Locale};
 use databasetui::paths::AppPaths;
 use databasetui::result::ResultSet;
-use databasetui::secrets::{MemorySecretStore, Secrets};
+use databasetui::secrets::{MemorySecretStore, SecretStore, Secrets};
 use databasetui::ui::modal::Modal;
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
@@ -41,6 +41,9 @@ pub struct TestApp {
     pub _rt: Runtime,
     /// The temporary home (config, data and workspace).
     pub tmp: TempDir,
+    /// The keyring stand-in behind the app's `Secrets` (unless the app was
+    /// built with [`TestApp::with_keyring`]).
+    pub keyring: Arc<MemorySecretStore>,
 }
 
 /// Creates the fixture database: `customers` (Ana, Bia), `n(x)` = 1..=1200
@@ -72,6 +75,11 @@ pub fn test_secrets() -> Secrets {
     Secrets::new(Arc::new(MemorySecretStore::new()))
 }
 
+/// The password `keyring` holds for `id`.
+pub fn keyring_password(keyring: &MemorySecretStore, id: &str) -> Option<String> {
+    keyring.get(id).unwrap().map(|s| s.expose().to_owned())
+}
+
 impl TestApp {
     /// An app with the standard keymap.
     pub fn new() -> TestApp {
@@ -88,7 +96,21 @@ impl TestApp {
         Self::build(Some(toml), Keymap::Standard)
     }
 
+    /// Like [`TestApp::with_connections_toml`], with passwords going to
+    /// `keyring` (a test double) instead of [`TestApp::keyring`].
+    pub fn with_keyring(toml: &str, keyring: Arc<dyn SecretStore>) -> TestApp {
+        Self::build_with(Some(toml), Keymap::Standard, Some(keyring))
+    }
+
     fn build(custom_toml: Option<&str>, keymap: Keymap) -> TestApp {
+        Self::build_with(custom_toml, keymap, None)
+    }
+
+    fn build_with(
+        custom_toml: Option<&str>,
+        keymap: Keymap,
+        other_keyring: Option<Arc<dyn SecretStore>>,
+    ) -> TestApp {
         i18n::init(Locale::PtBr);
         let tmp = tempfile::tempdir().unwrap();
         let paths = AppPaths::under(tmp.path()).unwrap();
@@ -110,19 +132,28 @@ impl TestApp {
             keymap,
             ..Settings::default()
         };
-        let app = App::new(paths, settings, test_secrets(), rt.handle().clone(), tx).unwrap();
+        let keyring = Arc::new(MemorySecretStore::new());
+        let secrets = Secrets::new(other_keyring.unwrap_or_else(|| keyring.clone()));
+        let app = App::new(paths, settings, secrets, rt.handle().clone(), tx).unwrap();
         TestApp {
             app,
             rx,
             _rt: rt,
             tmp,
+            keyring,
         }
     }
 
     /// Shuts the app down and starts a new one over the same directories;
     /// `before` runs between the two (to prepare files).
     pub fn restart(self, before: impl FnOnce(&AppPaths)) -> TestApp {
-        let TestApp { app, rx, _rt, tmp } = self;
+        let TestApp {
+            app,
+            rx,
+            _rt,
+            tmp,
+            keyring,
+        } = self;
         wait_all(&_rt, app.shutdown());
         let paths = AppPaths::under(tmp.path()).unwrap();
         before(&paths);
@@ -132,12 +163,14 @@ impl TestApp {
         };
         let (tx, new_rx) = mpsc::channel();
         drop(rx);
-        let app = App::new(paths, settings, test_secrets(), _rt.handle().clone(), tx).unwrap();
+        let secrets = Secrets::new(keyring.clone());
+        let app = App::new(paths, settings, secrets, _rt.handle().clone(), tx).unwrap();
         TestApp {
             app,
             rx: new_rx,
             _rt,
             tmp,
+            keyring,
         }
     }
 

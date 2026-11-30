@@ -5,6 +5,7 @@ mod common;
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
@@ -12,17 +13,22 @@ use databasetui::app::event::AppEvent;
 use databasetui::app::layout::Focus;
 use databasetui::app::{App, Control};
 use databasetui::clipboard::{ClipboardMode, PasteTarget};
+use databasetui::config::connections::{
+    ConnectionConfig, ConnectionParams, ConnectionStore, PasswordMode, TlsMode, TxDefault,
+};
 use databasetui::config::settings::Settings;
 use databasetui::db::types::Value;
+use databasetui::db::types::{DriverKind, Product, ServerVersion};
 use databasetui::db::worker::SessionEvent;
 use databasetui::db::DbError;
 use databasetui::i18n::{tr, trf, Msg};
 use databasetui::output::HistoryStore;
 use databasetui::output::{summary_text, RunStatus};
 use databasetui::paths::AppPaths;
-use databasetui::ui::modal::Modal;
+use databasetui::secrets::{Secret, SecretError, SecretStore};
+use databasetui::ui::modal::{ConnectionFormState, FormField, Modal, TestState};
 
-use common::app::{test_secrets, wait_all, TestApp, CONN_NAME, TIMEOUT};
+use common::app::{keyring_password, test_secrets, wait_all, TestApp, CONN_NAME, TIMEOUT};
 
 /// Runs for minutes unless interrupted; bounded so a lost interrupt cannot
 /// hang the suite forever.
@@ -594,6 +600,7 @@ fn quit_mid_run_writes_cancelled_to_history_file() {
         rx,
         _rt: rt,
         tmp,
+        ..
     } = t;
     let tasks = app.shutdown();
     assert_eq!(tasks.len(), 2, "history and persistence tasks");
@@ -1261,7 +1268,9 @@ fn shutdown_cancels_exports() {
     let mut t = TestApp::new();
     let out = t.tmp.path().join("endless.csv");
     start_endless_export(&mut t, &out);
-    let TestApp { app, rx, _rt, tmp } = t;
+    let TestApp {
+        app, rx, _rt, tmp, ..
+    } = t;
     drop(app.shutdown());
     // Dropping the runtime waits for the export's blocking writer.
     drop(_rt);
@@ -1789,7 +1798,13 @@ impl TestApp {
     /// Simulates a crash: the app is dropped without `shutdown`, then a new
     /// one starts over the same directories.
     fn crash(self, before: impl FnOnce(&AppPaths)) -> TestApp {
-        let TestApp { app, rx, _rt, tmp } = self;
+        let TestApp {
+            app,
+            rx,
+            _rt,
+            tmp,
+            keyring,
+        } = self;
         drop(app);
         drop(rx);
         let paths = AppPaths::under(tmp.path()).unwrap();
@@ -1805,6 +1820,7 @@ impl TestApp {
             rx: new_rx,
             _rt,
             tmp,
+            keyring,
         }
     }
 }
@@ -1945,7 +1961,13 @@ fn input_closed_keeps_drafts() {
     let mut t = TestApp::new();
     let text = dirty_a_with_draft(&mut t);
     assert_eq!(t.send(AppEvent::InputClosed(None)), Control::Quit);
-    let TestApp { app, rx, _rt, tmp } = t;
+    let TestApp {
+        app,
+        rx,
+        _rt,
+        tmp,
+        keyring,
+    } = t;
     wait_all(&_rt, app.shutdown());
     let t = TestApp {
         app: App::new(
@@ -1959,6 +1981,7 @@ fn input_closed_keeps_drafts() {
         rx,
         _rt,
         tmp,
+        keyring,
     };
     let tab = t.app.tabs().active();
     assert_eq!(tab.buffer.text(), text);
@@ -2297,4 +2320,303 @@ fn grid_search_pauses_then_ends_without_a_match() {
     t.plain(KeyCode::Char('n'));
     let (msg, _) = t.app.status_message().unwrap();
     assert_eq!(msg, tr(Msg::GridNoMatch));
+}
+
+// --- Network connection form, saved passwords and "Test connection" ---
+
+fn connections_path(t: &TestApp) -> PathBuf {
+    t.tmp.path().join("config").join("connections.toml")
+}
+
+fn saved_connections(t: &TestApp) -> Vec<ConnectionConfig> {
+    ConnectionStore::load(connections_path(t))
+        .unwrap()
+        .connections
+}
+
+fn conn_form(app: &App) -> &ConnectionFormState {
+    match app.modal() {
+        Some(Modal::ConnectionForm(f)) => f,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Opens the new-connection form from the Databases panel.
+fn open_new_form(t: &mut TestApp) {
+    t.plain(KeyCode::F(2));
+    t.plain(KeyCode::Char('a'));
+    conn_form(&t.app);
+}
+
+/// Moves the form's focus to `field`.
+fn form_focus(t: &mut TestApp, field: FormField) {
+    for _ in 0..20 {
+        if conn_form(&t.app).field == field {
+            return;
+        }
+        t.plain(KeyCode::Tab);
+    }
+    panic!("{field:?} not reachable");
+}
+
+/// Fills a new Postgres connection `name` on `host:port` as user `u`.
+fn fill_postgres(t: &mut TestApp, name: &str, host: &str, port: Option<u16>) {
+    open_new_form(t);
+    t.type_str(name);
+    form_focus(t, FormField::Kind);
+    t.plain(KeyCode::Right);
+    form_focus(t, FormField::Host);
+    t.type_str(host);
+    if let Some(port) = port {
+        form_focus(t, FormField::Port);
+        for _ in 0..4 {
+            t.plain(KeyCode::Backspace);
+        }
+        t.type_str(&port.to_string());
+    }
+    form_focus(t, FormField::User);
+    t.type_str("u");
+}
+
+fn network_toml(id: &str, mode: &str) -> String {
+    format!(
+        "[[connection]]\nid = \"{id}\"\nname = \"net\"\nkind = \"postgres\"\nhost = \"localhost\"\n\
+         port = 5432\nuser = \"u\"\npassword = \"{mode}\"\n"
+    )
+}
+
+#[test]
+fn save_network_connection_stores_secret() {
+    let mut t = TestApp::new();
+    fill_postgres(&mut t, "pg", "localhost", None);
+    form_focus(&mut t, FormField::Password);
+    t.type_str("s3");
+    assert!(!t.screen().contains("s3"));
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none());
+    let saved = saved_connections(&t);
+    let c = saved.iter().find(|c| c.name == "pg").expect("saved");
+    assert_eq!(c.kind, DriverKind::Postgres);
+    assert!(matches!(
+        &c.params,
+        ConnectionParams::Network {
+            port: 5432,
+            password: PasswordMode::Keyring,
+            ..
+        }
+    ));
+    let id = c.id.clone();
+    wait_until("keyring write", || {
+        keyring_password(&t.keyring, &id).as_deref() == Some("s3")
+    });
+    let fixture = t.tmp.path().join("fixture.db");
+    let text = std::fs::read_to_string(connections_path(&t)).unwrap();
+    let text = text.replace(fixture.to_str().unwrap(), "");
+    assert!(!text.contains("s3"), "{text}");
+}
+
+#[test]
+fn ask_password_never_reaches_the_keyring() {
+    let mut t = TestApp::new();
+    fill_postgres(&mut t, "pg", "localhost", None);
+    form_focus(&mut t, FormField::Password);
+    t.type_str("s3");
+    form_focus(&mut t, FormField::PasswordMode);
+    t.plain(KeyCode::Right);
+    assert_eq!(conn_form(&t.app).password_mode, PasswordMode::Ask);
+    t.plain(KeyCode::Enter);
+    let id = saved_connections(&t)
+        .into_iter()
+        .find(|c| c.name == "pg")
+        .unwrap()
+        .id;
+    t.pump_for(Duration::from_millis(200));
+    assert_eq!(keyring_password(&t.keyring, &id), None);
+}
+
+/// A keyring that refuses every call.
+struct DeadKeyring;
+
+impl SecretStore for DeadKeyring {
+    fn get(&self, _: &str) -> Result<Option<Secret>, SecretError> {
+        Err(SecretError::Backend("locked".into()))
+    }
+    fn set(&self, _: &str, _: &Secret) -> Result<(), SecretError> {
+        Err(SecretError::Backend("locked".into()))
+    }
+    fn delete(&self, _: &str) -> Result<(), SecretError> {
+        Err(SecretError::Backend("locked".into()))
+    }
+}
+
+#[test]
+fn keyring_failure_warns_and_keeps_the_password_in_memory() {
+    let mut t = TestApp::with_keyring("", Arc::new(DeadKeyring));
+    fill_postgres(&mut t, "pg", "localhost", None);
+    form_focus(&mut t, FormField::Password);
+    t.type_str("s3");
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none());
+    t.pump_until("keyring warning", TIMEOUT, |a| {
+        status_is(a, tr(Msg::KeyringStoreFailed))
+    });
+    assert!(saved_connections(&t).iter().any(|c| c.name == "pg"));
+}
+
+#[test]
+fn test_connection_reports_failure_without_saving() {
+    let mut t = TestApp::new();
+    open_new_form(&mut t);
+    t.type_str("ghost");
+    form_focus(&mut t, FormField::Path);
+    let missing = t.tmp.path().join("no-such-dir").join("ghost.db");
+    t.type_str(missing.to_str().unwrap());
+    t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    assert_eq!(conn_form(&t.app).test, TestState::Running);
+    assert!(t.screen().contains(tr(Msg::FormTesting)));
+    t.pump_until("test result", Duration::from_secs(2), |a| {
+        matches!(&conn_form(a).test, TestState::Failed(_))
+    });
+    let TestState::Failed(msg) = conn_form(&t.app).test.clone() else {
+        unreachable!()
+    };
+    let head: String = msg.chars().take(20).collect();
+    assert!(t.screen().contains(&head), "{msg}");
+    assert!(saved_connections(&t).iter().all(|c| c.name != "ghost"));
+    // The form stays open with what was typed.
+    assert_eq!(conn_form(&t.app).name, "ghost");
+}
+
+#[test]
+fn test_connection_ok_shows_the_version() {
+    let mut t = TestApp::new();
+    open_new_form(&mut t);
+    t.type_str("again");
+    form_focus(&mut t, FormField::Path);
+    let db = t.tmp.path().join("fixture.db");
+    t.type_str(db.to_str().unwrap());
+    t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    t.pump_until("test result", TIMEOUT, |a| {
+        matches!(&conn_form(a).test, TestState::Ok(_))
+    });
+    let TestState::Ok(line) = conn_form(&t.app).test.clone() else {
+        unreachable!()
+    };
+    assert!(line.contains("SQLite"), "{line}");
+    assert!(t.screen().contains(&line));
+}
+
+#[test]
+fn test_connection_esc_aborts_and_keeps_form() {
+    // Accepts the TCP connection (in the backlog) and never answers, so
+    // connecting hangs until it is cancelled.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut t = TestApp::new();
+    fill_postgres(&mut t, "hang", "127.0.0.1", Some(port));
+    form_focus(&mut t, FormField::PasswordMode);
+    t.plain(KeyCode::Left);
+    assert_eq!(conn_form(&t.app).password_mode, PasswordMode::None);
+
+    t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    t.pump_for(Duration::from_millis(300));
+    assert_eq!(conn_form(&t.app).test, TestState::Running);
+    // An answer for another test run is dropped.
+    let version = ServerVersion::new(Product::Postgres, "16.4".into());
+    t.send(AppEvent::ConnectTest {
+        form_id: 999,
+        result: Ok(version.clone()),
+    });
+    assert_eq!(conn_form(&t.app).test, TestState::Running);
+
+    t.plain(KeyCode::Esc);
+    assert_eq!(conn_form(&t.app).test, TestState::Idle);
+    assert_eq!(conn_form(&t.app).name, "hang");
+    // The test task is gone: its socket closes long before the 10 s
+    // connect timeout.
+    let (mut sock, _) = listener.accept().unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut buf = [0u8; 256];
+    loop {
+        match std::io::Read::read(&mut sock, &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break,
+            Err(e) => panic!("the aborted test still holds its connection: {e}"),
+        }
+    }
+    // Nothing arrives for the cancelled test, not even a late answer.
+    for form_id in 0..4 {
+        t.send(AppEvent::ConnectTest {
+            form_id,
+            result: Ok(version.clone()),
+        });
+    }
+    t.pump_for(Duration::from_millis(200));
+    assert_eq!(conn_form(&t.app).test, TestState::Idle);
+    t.plain(KeyCode::Esc);
+    assert!(t.app.modal().is_none());
+    assert!(saved_connections(&t).iter().all(|c| c.name != "hang"));
+    drop(listener);
+}
+
+#[test]
+fn delete_connection_forgets_secret() {
+    let mut t = TestApp::with_connections_toml(&network_toml("pg1", "keyring"));
+    t.keyring.set("pg1", &Secret::new("pw".into())).unwrap();
+    t.plain(KeyCode::F(2));
+    t.plain(KeyCode::Char('d'));
+    assert!(matches!(t.app.modal(), Some(Modal::Confirm { .. })));
+    t.plain(KeyCode::Enter);
+    wait_until("keyring delete", || {
+        keyring_password(&t.keyring, "pg1").is_none()
+    });
+    assert!(saved_connections(&t).is_empty());
+}
+
+#[test]
+fn changing_the_engine_forgets_the_saved_password() {
+    let mut t = TestApp::with_connections_toml(&network_toml("pg1", "keyring"));
+    t.keyring.set("pg1", &Secret::new("pw".into())).unwrap();
+    t.plain(KeyCode::F(2));
+    t.plain(KeyCode::Char('e'));
+    assert!(conn_form(&t.app).keeps_saved_password());
+    assert!(t.screen().contains(tr(Msg::FormPasswordKeep)));
+    form_focus(&mut t, FormField::Kind);
+    t.plain(KeyCode::Right);
+    assert_eq!(conn_form(&t.app).kind, DriverKind::Mysql);
+    assert_eq!(conn_form(&t.app).port, "3306");
+    assert!(!conn_form(&t.app).keeps_saved_password());
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none());
+    wait_until("keyring delete", || {
+        keyring_password(&t.keyring, "pg1").is_none()
+    });
+    assert_eq!(saved_connections(&t)[0].kind, DriverKind::Mysql);
+}
+
+#[test]
+fn editing_only_the_name_keeps_manual_transactions() {
+    let mut t = TestApp::with_connections_toml(&format!(
+        "{}transactions = \"manual\"\ntls = \"verify-full\"\n",
+        network_toml("pg1", "ask")
+    ));
+    t.plain(KeyCode::F(2));
+    t.plain(KeyCode::Char('e'));
+    assert_eq!(conn_form(&t.app).transactions, TxDefault::Manual);
+    t.type_str("2");
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none());
+    let saved = saved_connections(&t);
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].name, "net2");
+    assert_eq!(saved[0].transactions, TxDefault::Manual);
+    assert!(matches!(
+        &saved[0].params,
+        ConnectionParams::Network {
+            password: PasswordMode::Ask,
+            tls: TlsMode::VerifyFull,
+            ..
+        }
+    ));
 }

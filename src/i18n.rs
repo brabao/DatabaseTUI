@@ -477,8 +477,50 @@ pub enum Msg {
     FormNameRequired,
     /// Validation: empty path.
     FormPathRequired,
-    /// Marks an engine not available yet.
-    FormKindSoon,
+    /// Connection form field: server host.
+    FormHost,
+    /// Connection form field: server port.
+    FormPort,
+    /// Connection form field: user name.
+    FormUser,
+    /// Connection form field: password (masked).
+    FormPassword,
+    /// Connection form field: where the password comes from.
+    FormPasswordMode,
+    /// Connection form field: default database.
+    FormDatabase,
+    /// Connection form field: TLS policy.
+    FormTls,
+    /// Connection form field: extra CA certificate.
+    FormTlsCa,
+    /// Connection form field: transaction mode of new tabs.
+    FormTransactions,
+    /// Hint in the empty password field while editing a connection.
+    FormPasswordKeep,
+    /// Validation: empty host.
+    FormHostRequired,
+    /// Validation: empty user.
+    FormUserRequired,
+    /// Validation: port outside 1-65535.
+    FormPortInvalid,
+    /// The connection test is running.
+    FormTesting,
+    /// The connection test succeeded (`{product}`, `{version}`).
+    FormTestOk,
+    /// Password mode `keyring`.
+    PasswordModeKeyring,
+    /// Password mode `ask`.
+    PasswordModeAsk,
+    /// Password mode `none`.
+    PasswordModeNone,
+    /// Transactions setting `default`.
+    TxDefaultDefault,
+    /// Transactions setting `auto`.
+    TxDefaultAuto,
+    /// Transactions setting `manual`.
+    TxDefaultManual,
+    /// Saving a password in the keyring failed; it stays in memory.
+    KeyringStoreFailed,
     /// Boolean yes.
     Yes,
     /// Boolean no.
@@ -1039,16 +1081,52 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::FormPath) => "Caminho",
         (Locale::En, Msg::FormProduction) => "Production",
         (Locale::PtBr, Msg::FormProduction) => "Produção",
-        (Locale::En, Msg::FormHint) => "Tab next field · Space toggle · Enter save · Esc cancel",
-        (Locale::PtBr, Msg::FormHint) => {
-            "Tab próximo campo · Espaço alterna · Enter salvar · Esc cancelar"
-        }
+        (Locale::En, Msg::FormHint) => "Enter save · Ctrl+T test · Esc cancel",
+        (Locale::PtBr, Msg::FormHint) => "Enter salvar · Ctrl+T testar · Esc cancelar",
         (Locale::En, Msg::FormNameRequired) => "Name is required",
         (Locale::PtBr, Msg::FormNameRequired) => "O nome é obrigatório",
         (Locale::En, Msg::FormPathRequired) => "Path is required",
         (Locale::PtBr, Msg::FormPathRequired) => "O caminho é obrigatório",
-        (Locale::En, Msg::FormKindSoon) => "(coming soon)",
-        (Locale::PtBr, Msg::FormKindSoon) => "(em breve)",
+        (Locale::En | Locale::PtBr, Msg::FormHost) => "Host",
+        (Locale::En, Msg::FormPort) => "Port",
+        (Locale::PtBr, Msg::FormPort) => "Porta",
+        (Locale::En, Msg::FormUser) => "User",
+        (Locale::PtBr, Msg::FormUser) => "Usuário",
+        (Locale::En, Msg::FormPassword) => "Password",
+        (Locale::PtBr, Msg::FormPassword) => "Senha",
+        (Locale::En, Msg::FormPasswordMode) => "Password mode",
+        (Locale::PtBr, Msg::FormPasswordMode) => "Modo da senha",
+        (Locale::En | Locale::PtBr, Msg::FormDatabase) => "Database",
+        (Locale::En | Locale::PtBr, Msg::FormTls) => "TLS",
+        (Locale::En | Locale::PtBr, Msg::FormTlsCa) => "CA",
+        (Locale::En, Msg::FormTransactions) => "Transactions",
+        (Locale::PtBr, Msg::FormTransactions) => "Transações",
+        (Locale::En, Msg::FormPasswordKeep) => "leave empty to keep the saved password",
+        (Locale::PtBr, Msg::FormPasswordKeep) => "deixe vazio para manter a senha salva",
+        (Locale::En, Msg::FormHostRequired) => "Enter the host",
+        (Locale::PtBr, Msg::FormHostRequired) => "Informe o host",
+        (Locale::En, Msg::FormUserRequired) => "Enter the user",
+        (Locale::PtBr, Msg::FormUserRequired) => "Informe o usuário",
+        (Locale::En, Msg::FormPortInvalid) => "Invalid port",
+        (Locale::PtBr, Msg::FormPortInvalid) => "Porta inválida",
+        (Locale::En, Msg::FormTesting) => "Testing…",
+        (Locale::PtBr, Msg::FormTesting) => "Testando…",
+        (Locale::En | Locale::PtBr, Msg::FormTestOk) => "OK — {product} {version}",
+        (Locale::En | Locale::PtBr, Msg::PasswordModeKeyring) => "keyring",
+        (Locale::En, Msg::PasswordModeAsk) => "ask",
+        (Locale::PtBr, Msg::PasswordModeAsk) => "perguntar",
+        (Locale::En, Msg::PasswordModeNone) => "none",
+        (Locale::PtBr, Msg::PasswordModeNone) => "nenhuma",
+        (Locale::En, Msg::TxDefaultDefault) => "default",
+        (Locale::PtBr, Msg::TxDefaultDefault) => "padrão",
+        (Locale::En | Locale::PtBr, Msg::TxDefaultAuto) => "auto",
+        (Locale::En | Locale::PtBr, Msg::TxDefaultManual) => "manual",
+        (Locale::En, Msg::KeyringStoreFailed) => {
+            "Could not save the password in the keyring: it is kept for this session only"
+        }
+        (Locale::PtBr, Msg::KeyringStoreFailed) => {
+            "Não foi possível guardar a senha no keyring: ela fica só nesta sessão"
+        }
         (Locale::En, Msg::Yes) => "yes",
         (Locale::PtBr, Msg::Yes) => "sim",
         (Locale::En, Msg::No) => "no",

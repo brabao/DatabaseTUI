@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -45,6 +46,39 @@ impl Secret {
     /// An explicit copy (kept private so copies stay visible in review).
     fn duplicate(&self) -> Secret {
         Secret::new(self.0.clone())
+    }
+
+    /// Whether the password is empty.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Number of characters (for masked display).
+    pub fn char_count(&self) -> usize {
+        self.0.chars().count()
+    }
+
+    /// Appends a character (typing into a masked field). The text moves to
+    /// a bigger buffer by hand so the old one is wiped, not just freed.
+    pub fn push(&mut self, c: char) {
+        if self.0.capacity() - self.0.len() < c.len_utf8() {
+            let mut grown = String::with_capacity((self.0.capacity() * 2).max(32));
+            grown.push_str(&self.0);
+            self.0.zeroize();
+            self.0 = grown;
+        }
+        self.0.push(c);
+    }
+
+    /// Removes the last character (backspace in a masked field), wiping
+    /// the buffer that held it.
+    pub fn pop(&mut self) {
+        let mut shorter = String::with_capacity(self.0.capacity());
+        let mut chars = self.0.chars();
+        chars.next_back();
+        shorter.push_str(chars.as_str());
+        self.0.zeroize();
+        self.0 = shorter;
     }
 }
 
@@ -125,6 +159,15 @@ impl MemorySecretStore {
 
     fn lookup(&self, conn_id: &str) -> Option<Secret> {
         self.map().get(conn_id).map(Secret::duplicate)
+    }
+
+    /// Keeps `s` unless a password is already there; returns a copy of the
+    /// one kept.
+    fn insert_if_absent(&self, conn_id: &str, s: Secret) -> Secret {
+        self.map()
+            .entry(conn_id.to_owned())
+            .or_insert(s)
+            .duplicate()
     }
 
     fn remove(&self, conn_id: &str) {
@@ -271,6 +314,11 @@ pub struct Secrets {
 
 struct Inner {
     memory: MemorySecretStore,
+    /// Bumped by every `forget` of a connection id. A `lookup` or `store`
+    /// that started before a `forget` sees a newer generation and does not
+    /// bring the password back (in memory or in the keyring). Locked
+    /// before `memory` whenever both are held.
+    generations: Mutex<HashMap<String, u64>>,
     keyring: Arc<dyn SecretStore>,
     /// Set after the first `Unavailable` or timeout; the keyring is not
     /// called again in this process.
@@ -284,6 +332,7 @@ impl Secrets {
         Secrets {
             inner: Arc::new(Inner {
                 memory: MemorySecretStore::new(),
+                generations: Mutex::new(HashMap::new()),
                 keyring,
                 keyring_off: AtomicBool::new(false),
             }),
@@ -293,7 +342,9 @@ impl Secrets {
     /// The password for `conn_id`: from memory, else from the keyring (and
     /// then kept in memory). `Ok(None)` when neither has one, or when the
     /// keyring was switched off earlier. A timeout or an unavailable keyring
-    /// is reported once and switches the keyring off.
+    /// is reported once and switches the keyring off. A password the
+    /// keyring returns after a [`Secrets::forget`] of the same id is
+    /// dropped (`Ok(None)`).
     pub async fn lookup(&self, conn_id: &str) -> Result<Option<Secret>, SecretError> {
         if let Some(s) = self.inner.memory.lookup(conn_id) {
             return Ok(Some(s));
@@ -301,12 +352,24 @@ impl Secrets {
         if self.keyring_unavailable() {
             return Ok(None);
         }
+        let generation = self.generation(conn_id);
         let id = conn_id.to_owned();
         let found = self.keyring_call(move |k| k.get(&id)).await?;
-        if let Some(s) = &found {
-            self.inner.memory.insert(conn_id, s.duplicate());
+        let Some(found) = found else {
+            return Ok(None);
+        };
+        let gens = self.generations();
+        if gens.get(conn_id).copied().unwrap_or(0) != generation {
+            return Ok(None);
         }
-        Ok(found)
+        // A password stored or remembered meanwhile is newer: keep it.
+        Ok(Some(self.inner.memory.insert_if_absent(conn_id, found)))
+    }
+
+    /// The password for `conn_id` from memory only; never asks the
+    /// keyring (for `ask` connections). Never blocks.
+    pub fn recall(&self, conn_id: &str) -> Option<Secret> {
+        self.inner.memory.lookup(conn_id)
     }
 
     /// Keeps `s` in memory only (an `ask` password, or one the keyring
@@ -315,30 +378,80 @@ impl Secrets {
         self.inner.memory.insert(conn_id, s);
     }
 
-    /// Keeps `s` in memory and saves it in the keyring. On error the
+    /// Keeps `s` in memory at once and returns the future that saves it in
+    /// the keyring (spawn it; the memory part needs no await). On error the
     /// password still stays in memory for this process; with the keyring
-    /// switched off this reports [`SecretError::Unavailable`].
-    pub async fn store(&self, conn_id: &str, s: Secret) -> Result<(), SecretError> {
+    /// switched off this reports [`SecretError::Unavailable`]. When the id
+    /// is forgotten before the write, nothing is written; when that happens
+    /// during the write, the entry is deleted again.
+    pub fn store(
+        &self,
+        conn_id: &str,
+        s: Secret,
+    ) -> impl Future<Output = Result<(), SecretError>> + Send + 'static {
         let copy = s.duplicate();
-        self.inner.memory.insert(conn_id, s);
-        if self.keyring_unavailable() {
-            return Err(SecretError::Unavailable(
-                "switched off after an earlier failure".into(),
-            ));
-        }
+        let generation = {
+            let gens = self.generations();
+            self.inner.memory.insert(conn_id, s);
+            gens.get(conn_id).copied().unwrap_or(0)
+        };
+        let this = self.clone();
         let id = conn_id.to_owned();
-        self.keyring_call(move |k| k.set(&id, &copy)).await
+        async move {
+            if this.generation(&id) != generation {
+                return Ok(());
+            }
+            if this.keyring_unavailable() {
+                return Err(SecretError::Unavailable(
+                    "switched off after an earlier failure".into(),
+                ));
+            }
+            let key = id.clone();
+            let result = this.keyring_call(move |k| k.set(&key, &copy)).await;
+            if this.generation(&id) != generation {
+                // Forgotten while writing: the delete may have run first.
+                let key = id.clone();
+                let _ = this.keyring_call(move |k| k.delete(&key)).await;
+                return Ok(());
+            }
+            result
+        }
     }
 
-    /// Drops the password from memory and from the keyring; keyring errors
-    /// are ignored.
-    pub async fn forget(&self, conn_id: &str) {
-        self.inner.memory.remove(conn_id);
-        if self.keyring_unavailable() {
-            return;
-        }
+    /// Drops the password from memory at once and returns the future that
+    /// deletes it from the keyring (keyring errors are ignored). Lookups
+    /// and stores of `conn_id` still running never bring it back.
+    pub fn forget(&self, conn_id: &str) -> impl Future<Output = ()> + Send + 'static {
+        self.forget_in_memory(conn_id);
+        let this = self.clone();
         let id = conn_id.to_owned();
-        let _ = self.keyring_call(move |k| k.delete(&id)).await;
+        async move {
+            if this.keyring_unavailable() {
+                return;
+            }
+            let _ = this.keyring_call(move |k| k.delete(&id)).await;
+        }
+    }
+
+    /// Drops the password from memory only (connections whose password is
+    /// never in the keyring). Like [`Secrets::forget`], lookups and stores
+    /// still running never bring it back. Never blocks.
+    pub fn forget_in_memory(&self, conn_id: &str) {
+        let mut gens = self.generations();
+        *gens.entry(conn_id.to_owned()).or_insert(0) += 1;
+        self.inner.memory.remove(conn_id);
+    }
+
+    fn generations(&self) -> MutexGuard<'_, HashMap<String, u64>> {
+        // A plain counter map: valid after any panic.
+        self.inner
+            .generations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn generation(&self, conn_id: &str) -> u64 {
+        self.generations().get(conn_id).copied().unwrap_or(0)
     }
 
     /// Whether the keyring was switched off (unavailable or timed out).
@@ -386,6 +499,8 @@ mod tests {
         map: Mutex<HashMap<String, String>>,
         calls: AtomicUsize,
         gate: Option<Mutex<mpsc::Receiver<()>>>,
+        /// Like `gate`, for `set`.
+        set_gate: Option<Mutex<mpsc::Receiver<()>>>,
     }
 
     impl FakeKeyring {
@@ -422,6 +537,9 @@ mod tests {
 
         fn set(&self, conn_id: &str, s: &Secret) -> Result<(), SecretError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(gate) = &self.set_gate {
+                let _ = gate.lock().unwrap().recv();
+            }
             self.map
                 .lock()
                 .unwrap()
@@ -582,6 +700,150 @@ mod tests {
         secrets.forget("a").await;
         assert_eq!(secrets.lookup("a").await.unwrap().map(|_| ()), None);
         assert_eq!(dead.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn secret_push_and_pop() {
+        let mut s = Secret::new(String::new());
+        assert!(s.is_empty());
+        for c in "pásswörd-longer-than-thirty-two-bytes".chars() {
+            s.push(c);
+        }
+        assert_eq!(s.expose(), "pásswörd-longer-than-thirty-two-bytes");
+        assert_eq!(s.char_count(), 37);
+        s.pop();
+        s.pop();
+        assert_eq!(s.expose(), "pásswörd-longer-than-thirty-two-byt");
+        let mut t = Secret::new("ö".into());
+        t.pop();
+        t.pop();
+        assert!(t.is_empty());
+    }
+
+    #[tokio::test]
+    async fn recall_never_asks_the_keyring() {
+        let fake = Arc::new(FakeKeyring::with("a", "k"));
+        let secrets = Secrets::new(fake.clone());
+        assert!(secrets.recall("a").is_none());
+        secrets.remember("a", Secret::new("m".into()));
+        assert_eq!(
+            secrets
+                .recall("a")
+                .map(|s| s.expose().to_owned())
+                .as_deref(),
+            Some("m")
+        );
+        assert_eq!(fake.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn forget_wins_over_a_slow_lookup() {
+        let (release, gate) = mpsc::channel();
+        let fake = Arc::new(FakeKeyring {
+            gate: Some(Mutex::new(gate)),
+            ..FakeKeyring::with("a", "k")
+        });
+        let secrets = Secrets::new(fake.clone());
+        let pending = tokio::spawn({
+            let secrets = secrets.clone();
+            async move { secrets.lookup("a").await }
+        });
+        while fake.calls() == 0 {
+            tokio::task::yield_now().await;
+        }
+        // Deleted while the keyring is still answering.
+        let forget = secrets.forget("a");
+        release.send(()).unwrap();
+        let found = pending.await.unwrap().unwrap();
+        assert!(found.is_none(), "a forgotten password is not handed out");
+        forget.await;
+        assert!(secrets.recall("a").is_none(), "nor kept in memory");
+        assert!(fake.map.lock().unwrap().get("a").is_none());
+    }
+
+    #[tokio::test]
+    async fn forget_wins_over_a_slow_store() {
+        let (release, gate) = mpsc::channel();
+        let fake = Arc::new(FakeKeyring {
+            set_gate: Some(Mutex::new(gate)),
+            ..FakeKeyring::default()
+        });
+        let secrets = Secrets::new(fake.clone());
+        let pending = tokio::spawn(secrets.store("a", Secret::new("p".into())));
+        while fake.calls() == 0 {
+            tokio::task::yield_now().await;
+        }
+        // The delete runs (and finds nothing) before the write lands.
+        secrets.forget("a").await;
+        release.send(()).unwrap();
+        pending.await.unwrap().unwrap();
+        assert!(
+            fake.map.lock().unwrap().get("a").is_none(),
+            "the late write was deleted again"
+        );
+        assert!(secrets.recall("a").is_none());
+
+        // A store that starts after the forget is kept.
+        let (release, gate) = mpsc::channel();
+        let fake = Arc::new(FakeKeyring {
+            set_gate: Some(Mutex::new(gate)),
+            ..FakeKeyring::default()
+        });
+        let secrets = Secrets::new(fake.clone());
+        let forget = secrets.forget("a");
+        let store = secrets.store("a", Secret::new("q".into()));
+        release.send(()).unwrap();
+        forget.await;
+        store.await.unwrap();
+        assert_eq!(
+            fake.map.lock().unwrap().get("a").map(String::as_str),
+            Some("q")
+        );
+        assert_eq!(
+            secrets
+                .recall("a")
+                .map(|s| s.expose().to_owned())
+                .as_deref(),
+            Some("q")
+        );
+    }
+
+    #[tokio::test]
+    async fn store_not_started_before_forget_writes_nothing() {
+        let fake = Arc::new(FakeKeyring::default());
+        let secrets = Secrets::new(fake.clone());
+        let store = secrets.store("a", Secret::new("p".into()));
+        secrets.forget("a").await;
+        store.await.unwrap();
+        assert!(fake.map.lock().unwrap().get("a").is_none());
+        assert!(secrets.recall("a").is_none());
+    }
+
+    #[tokio::test]
+    async fn lookup_keeps_a_newer_password_in_memory() {
+        let (release, gate) = mpsc::channel();
+        let fake = Arc::new(FakeKeyring {
+            gate: Some(Mutex::new(gate)),
+            ..FakeKeyring::with("a", "old")
+        });
+        let secrets = Secrets::new(fake.clone());
+        let pending = tokio::spawn({
+            let secrets = secrets.clone();
+            async move { secrets.lookup("a").await }
+        });
+        while fake.calls() == 0 {
+            tokio::task::yield_now().await;
+        }
+        secrets.remember("a", Secret::new("new".into()));
+        release.send(()).unwrap();
+        assert_eq!(exposed(pending.await.unwrap()).as_deref(), Some("new"));
+        assert_eq!(
+            secrets
+                .recall("a")
+                .map(|s| s.expose().to_owned())
+                .as_deref(),
+            Some("new")
+        );
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

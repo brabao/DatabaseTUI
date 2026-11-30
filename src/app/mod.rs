@@ -7,11 +7,13 @@
 //!
 //! The handlers are split by concern: `exec` (running statements and worker
 //! events), `files` (workspace files and saving), `dbpanel` (connections,
-//! the Databases tree and its metadata workers), `history` (the history
+//! the Databases tree and its metadata workers), `connect` (connecting from
+//! the UI: the connection form's test and saved passwords), `history` (the history
 //! writer task), `persist` (restoring the session and the task that saves
 //! it), `results` (copying and exporting results), `vim` (the glue between
 //! the vim engine and the app) and `draw` (rendering).
 
+mod connect;
 mod dbpanel;
 mod draw;
 pub mod event;
@@ -168,6 +170,10 @@ pub struct App {
     _instance_lock: Option<std::fs::File>,
     /// Run the active tab once the connection picker closes with a choice.
     run_after_pick: bool,
+    /// The connection form's running test: its id and its task.
+    connect_test: Option<(u64, tokio::task::AbortHandle)>,
+    /// Id of the last connection test started.
+    next_connect_test: u64,
     /// Last known terminal area (for key handling that depends on sizes).
     area: Rect,
     /// The editor's key scheme (from `config.toml`, switched from the
@@ -303,6 +309,8 @@ impl App {
             clean_quit: false,
             _instance_lock: instance_lock,
             run_after_pick: false,
+            connect_test: None,
+            next_connect_test: 0,
             area: Rect::new(0, 0, layout::MIN_WIDTH, layout::MIN_HEIGHT),
             keymap: settings.keymap,
             vim: VimShared::default(),
@@ -327,6 +335,7 @@ impl App {
         let before = (self.tabs.active().id, self.focus);
         let panel = (self.focus, self.vis.bottom);
         let control = self.on_event(ev);
+        self.drop_stale_connect_test();
         self.close_vim_cmdline_if_left(before);
         self.stop_unfocused_inputs();
         if (self.focus, self.vis.bottom) != panel {
@@ -366,6 +375,10 @@ impl App {
                 }
             }
             AppEvent::Export(e) => self.on_export(e),
+            AppEvent::ConnectTest { form_id, result } => self.on_connect_test(form_id, result),
+            AppEvent::KeyringStoreFailed => {
+                self.set_status(tr(Msg::KeyringStoreFailed), MessageLevel::Warning);
+            }
             AppEvent::PersistError(msg) => {
                 self.persist_failed = true;
                 self.last_session.clear();
@@ -911,17 +924,21 @@ impl App {
                     self.set_status(tr(Msg::ConnectionsReadOnly), MessageLevel::Error);
                     return Control::Continue;
                 }
-                self.modal = None;
+                let password = match self.modal.take() {
+                    Some(Modal::ConnectionForm(f)) => f.typed_password(),
+                    _ => None,
+                };
                 let id = c.id.clone();
                 // Reached from the picker opened by F5: use it and run.
                 let run = std::mem::take(&mut self.run_after_pick);
-                if self.save_connection(c) && run {
+                if self.save_connection(c, password) && run {
                     if let Some(i) = self.store.connections.iter().position(|c| c.id == id) {
                         self.run_after_pick = true;
                         self.pick_connection(i);
                     }
                 }
             }
+            ModalOutcome::TestConnection(c) => self.test_connection(c),
             ModalOutcome::Picked(i) => {
                 self.modal = None;
                 self.pick_connection(i);
