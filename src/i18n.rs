@@ -306,6 +306,9 @@ pub enum Msg {
     ConnectionLost,
     /// A statement that cannot run inside the open transaction was refused.
     TxBlocksStatement,
+    /// A `COPY ... FROM STDIN` / `TO STDOUT` was refused: the client side of
+    /// COPY is not supported.
+    CopyClientUnsupported,
     /// A cancellation request could not be made; arg `msg`.
     CancelFailed,
     /// A cancellation request did not answer and the connection was closed.
@@ -811,6 +814,12 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         }
         (Locale::PtBr, Msg::TxBlocksStatement) => {
             "Este comando não roda dentro de uma transação: faça commit ou rollback antes"
+        }
+        (Locale::En, Msg::CopyClientUnsupported) => {
+            "COPY to/from the client is not supported; use a file on the server or \\copy in psql"
+        }
+        (Locale::PtBr, Msg::CopyClientUnsupported) => {
+            "COPY de/para o cliente não é suportado; use um arquivo no servidor ou o \\copy do psql"
         }
         (Locale::En, Msg::UnknownConnection) => "The tab's connection no longer exists",
         (Locale::PtBr, Msg::UnknownConnection) => "A conexão da aba não existe mais",

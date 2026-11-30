@@ -7,11 +7,12 @@
 # Starts the given services (all of them by default) and waits for their
 # health checks, then runs the tests with DBTUI_IT=1. Tests only use the
 # services named here (DBTUI_IT_SERVICES). The containers keep running for
-# the next run unless --down is given. Exits with the status of `cargo test`.
+# the next run unless --down is given (which also removes their volumes).
+# Exits with the status of `cargo test`. Runs on bash 3.2 (macOS).
 set -euo pipefail
 
 usage() {
-  sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 down=0
@@ -35,16 +36,22 @@ done
 cd "$(dirname "$0")/.."
 
 if [ ${#services[@]} -eq 0 ]; then
-  mapfile -t services < <(docker compose config --services)
+  # Word splitting is fine: service names have no spaces.
+  # shellcheck disable=SC2207
+  services=($(docker compose config --services))
 fi
 
-docker compose up -d --wait "${services[@]}"
+if ! docker compose up -d --wait "${services[@]}"; then
+  echo "it.sh: services did not become healthy; their logs follow" >&2
+  docker compose logs --no-color --tail 100 "${services[@]}" >&2 || true
+  exit 1
+fi
 
 status=0
 DBTUI_IT=1 DBTUI_IT_SERVICES="${services[*]}" \
   cargo test --test 'net_*' -- --test-threads=4 || status=$?
 
 if [ "$down" -eq 1 ]; then
-  docker compose down
+  docker compose down -v
 fi
 exit "$status"

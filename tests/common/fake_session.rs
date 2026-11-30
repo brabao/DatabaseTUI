@@ -318,7 +318,7 @@ impl Session for FakeSession {
         Ok(self.synced.clone())
     }
 
-    fn release_policy(&self) -> Release {
+    fn release_policy(&self, _sql: &str) -> Release {
         self.release
     }
 

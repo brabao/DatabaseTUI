@@ -802,7 +802,7 @@ impl<'a> Worker<'a> {
                 },
                 kind,
                 writes_done_before_rows: session.writes_done_before_rows(),
-                policy: session.release_policy(),
+                policy: session.release_policy(&sql),
             };
             // A Cancel/Execute/Close already waiting: do not start the
             // statement. (Interrupting a statement the engine has not

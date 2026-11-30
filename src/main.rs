@@ -36,7 +36,31 @@ static KEYBOARD_PUSHED: AtomicBool = AtomicBool::new(false);
 /// Whether the terminal is in raw mode / the alternate screen.
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// libpq environment variables that sqlx's PostgreSQL options read.
+const LIBPQ_ENV: [&str; 13] = [
+    "PGHOST",
+    "PGHOSTADDR",
+    "PGPORT",
+    "PGUSER",
+    "PGPASSWORD",
+    "PGDATABASE",
+    "PGSSLMODE",
+    "PGSSLROOTCERT",
+    "PGSSLCERT",
+    "PGSSLKEY",
+    "PGOPTIONS",
+    "PGAPPNAME",
+    "PGPASSFILE",
+];
+
 fn main() -> anyhow::Result<()> {
+    // A connection depends only on the saved connection (design §6.3), but
+    // sqlx's PostgreSQL options start from these variables and offer no way
+    // to clear some of them (PGHOSTADDR, PGSSLCERT, ...). Remove them while
+    // the process is still single-threaded: no runtime or thread exists yet.
+    for var in LIBPQ_ENV {
+        std::env::remove_var(var);
+    }
     let paths = AppPaths::resolve()?;
     // The warning text needs the locale, so it is built after `i18n::init`.
     let (settings, settings_error) = match Settings::read(&paths.config_dir.join("config.toml")) {
