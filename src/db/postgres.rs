@@ -1,0 +1,629 @@
+//! PostgreSQL driver built on sqlx.
+//!
+//! User statements run through the simple query protocol
+//! ([`sqlx::raw_sql`]), so every value arrives as text and is converted by
+//! column type ([`net::text_value`]); internal queries are prepared with
+//! parameters. The transaction state is followed by a [`Tracker`], which
+//! also decides the `BEGIN` of manual mode. A statement is cancelled from a
+//! short side connection running `pg_cancel_backend`.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use futures_util::StreamExt;
+use sqlx::postgres::{
+    PgConnectOptions, PgDatabaseError, PgErrorPosition, PgRow, PgSslMode, PgTypeInfo,
+};
+use sqlx::{Column as _, ConnectOptions, Connection, Either, Executor, PgConnection, Row};
+use sqlx::{SqlSafeStr as _, Statement as _, TypeInfo, ValueRef};
+
+use super::net::{self, TextType};
+use super::tx::{Before, Tracker};
+use super::types::{
+    Column, DriverKind, ExecSummary, ForeignKey, Product, RowSink, SchemaInfo, ServerVersion,
+    SinkMsg, StatementKind, TableDetail, TableInfo, TxMode, TxState, Value,
+};
+use super::{CancelHandle, ConnectTarget, DbError, Driver, Release, Session};
+use crate::config::connections::{ConnectionParams, TlsMode};
+use crate::i18n::Msg;
+use crate::secrets::Secret;
+use crate::sql::{classify, Dialect};
+
+/// Rows per [`SinkMsg::Rows`] batch.
+const BATCH_SIZE: usize = 100;
+/// `application_name` of every connection.
+const APPLICATION_NAME: &str = "dbtui";
+/// SQLSTATE of a statement cancelled by `pg_cancel_backend` (or by
+/// `statement_timeout`).
+const QUERY_CANCELED: &str = "57014";
+/// SQLSTATEs of rejected credentials: `invalid_password` and
+/// `invalid_authorization_specification` (e.g. no `pg_hba.conf` entry).
+const AUTH_FAILED: [&str; 2] = ["28P01", "28000"];
+
+/// Driver for PostgreSQL servers.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PostgresDriver;
+
+/// A connected PostgreSQL session (one physical connection).
+pub struct PgSession {
+    conn: PgConnection,
+    version: ServerVersion,
+    /// The database the session is in.
+    database: String,
+    tracker: Tracker,
+    /// Where a cancel goes: the session's own target and backend pid.
+    side: Arc<Side>,
+    /// Set when a cancel was requested during the current statement, so a
+    /// `57014` is the user's cancel rather than a `statement_timeout`.
+    cancel_requested: Arc<AtomicBool>,
+}
+
+/// What a cancel request needs; deliberately no reference to the session's
+/// connection.
+struct Side {
+    target: ConnectTarget,
+    pid: i32,
+}
+
+/// The connection options for `target`, every field set from it: no
+/// `.pgpass`, and no `PG*` environment variable for anything that can be
+/// set here, the password included (design §6.3). sqlx offers no way to
+/// clear `PGHOSTADDR`, `PGSSLCERT`, `PGSSLKEY`, `PGOPTIONS`, nor
+/// `PGSSLROOTCERT` when the connection has no `tls_ca`, so those still
+/// apply when set.
+///
+/// Never format the result with `Debug`: it holds the password.
+fn options(target: &ConnectTarget) -> Result<PgConnectOptions, DbError> {
+    let ConnectionParams::Network {
+        host,
+        port,
+        user,
+        database,
+        tls,
+        tls_ca,
+        ..
+    } = &target.config.params
+    else {
+        return Err(DbError::Connect("not a network connection".into()));
+    };
+    // Like libpq, the database defaults to the user name.
+    let db = target
+        .database
+        .as_deref()
+        .or(database.as_deref())
+        .unwrap_or(user);
+    let mode = match tls {
+        TlsMode::Disable => PgSslMode::Disable,
+        TlsMode::Prefer => PgSslMode::Prefer,
+        TlsMode::Require => PgSslMode::Require,
+        TlsMode::VerifyCa => PgSslMode::VerifyCa,
+        TlsMode::VerifyFull => PgSslMode::VerifyFull,
+    };
+    // `new_without_pgpass` starts from the environment; each field below
+    // overrides it. An empty password is what sqlx sends for none, and it
+    // replaces `PGPASSWORD`.
+    let mut opts = PgConnectOptions::new_without_pgpass()
+        .host(host)
+        .port(*port)
+        .username(user)
+        .password(target.password.as_ref().map_or("", Secret::expose))
+        .database(db)
+        .ssl_mode(mode)
+        .application_name(APPLICATION_NAME)
+        // The server's own float output, as psql gets it.
+        .extra_float_digits(None)
+        // Internal queries use the unnamed statement: no cache that grows.
+        .statement_cache_capacity(0)
+        .disable_statement_logging();
+    if let Some(ca) = tls_ca {
+        opts = opts.ssl_root_cert(ca);
+    }
+    Ok(opts)
+}
+
+/// Opens a connection to `target`, mapping errors (passwords filtered out).
+async fn connect(target: &ConnectTarget) -> Result<PgConnection, DbError> {
+    let opts = options(target)?;
+    PgConnection::connect_with(&opts)
+        .await
+        .map_err(|e| connect_error(&e, target.password.as_ref()))
+}
+
+fn connect_error(e: &sqlx::Error, secret: Option<&Secret>) -> DbError {
+    if let sqlx::Error::Database(db) = e {
+        let message = net::redact(db.message(), secret);
+        return match db.code() {
+            Some(code) if AUTH_FAILED.contains(&code.as_ref()) => DbError::AuthFailed(message),
+            _ => DbError::Connect(message),
+        };
+    }
+    DbError::Connect(net::redact(&e.to_string(), secret))
+}
+
+impl net::SideConnect for PgConnection {
+    fn open(target: &ConnectTarget) -> impl std::future::Future<Output = Result<Self, DbError>> {
+        connect(target)
+    }
+}
+
+/// `major.minor.patch` from `server_version_num` (`180001` is 18.1, and
+/// `90624` is 9.6.24).
+fn version_numbers(num: i32) -> Option<(u32, u32, u32)> {
+    let n = u32::try_from(num).ok()?;
+    Some(if n >= 100_000 {
+        (n / 10_000, n % 10_000, 0)
+    } else {
+        (n / 10_000, n / 100 % 100, n % 100)
+    })
+}
+
+#[async_trait]
+impl Driver for PostgresDriver {
+    fn kind(&self) -> DriverKind {
+        DriverKind::Postgres
+    }
+
+    async fn connect(&self, target: &ConnectTarget) -> Result<Box<dyn Session>, DbError> {
+        let mut conn = connect(target).await?;
+        let secret = target.password.as_ref();
+        let row = sqlx::query(
+            "SELECT current_setting('server_version'), \
+             current_setting('server_version_num')::int4, pg_backend_pid(), current_database()",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .map_err(|e| connect_error(&e, secret))?;
+        let read = |e: sqlx::Error| connect_error(&e, secret);
+        let version: String = row.try_get(0).map_err(read)?;
+        let num: i32 = row.try_get(1).map_err(read)?;
+        let pid: i32 = row.try_get(2).map_err(read)?;
+        let database: String = row.try_get(3).map_err(read)?;
+        let mut version = ServerVersion::new(Product::Postgres, version);
+        version.numeric = version_numbers(num).or(version.numeric);
+        let side = Side {
+            target: ConnectTarget {
+                config: target.config.clone(),
+                database: Some(database.clone()),
+                password: secret.map(|s| Secret::new(s.expose().to_owned())),
+                timeout: target.timeout,
+            },
+            pid,
+        };
+        Ok(Box::new(PgSession {
+            conn,
+            version,
+            database,
+            tracker: Tracker::new(Product::Postgres, TxMode::Auto),
+            side: Arc::new(side),
+            cancel_requested: Arc::new(AtomicBool::new(false)),
+        }))
+    }
+}
+
+/// How the text of a column of type `ty` converts, by type OID (built-in
+/// types only; anything else, arrays included, is [`TextType::Other`]).
+fn text_type(ty: &PgTypeInfo) -> TextType {
+    match ty.oid().map(|o| o.0) {
+        Some(16) => TextType::Bool,
+        Some(17) => TextType::Bytes,
+        // char, name, text, unknown, bpchar, varchar
+        Some(18 | 19 | 25 | 705 | 1042 | 1043) => TextType::Text,
+        // int8, int2, int4
+        Some(20 | 21 | 23) => TextType::Int,
+        // oid
+        Some(26) => TextType::UInt,
+        // json, jsonb
+        Some(114 | 3802) => TextType::Json,
+        // float4, float8
+        Some(700 | 701) => TextType::Float,
+        Some(1700) => TextType::Decimal,
+        Some(2950) => TextType::Uuid,
+        Some(1082) => TextType::Date,
+        // time, timetz
+        Some(1083 | 1266) => TextType::Time,
+        // timestamp, timestamptz
+        Some(1114 | 1184) => TextType::Timestamp,
+        _ => TextType::Other,
+    }
+}
+
+/// The name shown for a column type: sqlx's name for the types it knows
+/// (`INT4`, `TEXT`, ...), the OID for the others (enums, extensions).
+fn type_name(ty: &PgTypeInfo) -> String {
+    match (ty.name(), ty.oid()) {
+        ("?", Some(oid)) => format!("oid {}", oid.0),
+        (name, _) => name.to_string(),
+    }
+}
+
+fn columns_of(row: &PgRow) -> Vec<Column> {
+    row.columns()
+        .iter()
+        .map(|c| Column {
+            name: c.name().to_string(),
+            type_name: type_name(c.type_info()),
+        })
+        .collect()
+}
+
+/// The values of `row`, converted from the text protocol.
+fn row_values(row: &PgRow) -> Vec<Value> {
+    (0..row.len())
+        .map(|i| {
+            let raw = match row.try_get_raw(i) {
+                Ok(raw) => raw,
+                Err(e) => return Value::Other(format!("<undecodable: {e}>")),
+            };
+            if raw.is_null() {
+                return Value::Null;
+            }
+            let kind = text_type(&raw.type_info());
+            match raw.as_str() {
+                Ok(s) => net::text_value(kind, s),
+                // The session is UTF-8; keep whatever came anyway.
+                Err(_) => {
+                    Value::Other(String::from_utf8_lossy(raw.as_bytes().unwrap_or(&[])).into())
+                }
+            }
+        })
+        .collect()
+}
+
+/// Sends `msg`; `false` when the consumer is gone.
+async fn send(sink: &RowSink, msg: SinkMsg) -> bool {
+    sink.send(msg).await.is_ok()
+}
+
+/// Runs `sql` on `conn`, streaming its result into `sink`. Once the
+/// consumer is gone, the rest of the result is read and dropped (never
+/// cancelled: that is the worker's call).
+async fn stream(
+    conn: &mut PgConnection,
+    sql: &str,
+    sink: &RowSink,
+) -> Result<ExecSummary, sqlx::Error> {
+    let kind = classify(sql, Dialect::Postgres);
+    let mut columns_sent = false;
+    let mut batch: Vec<Vec<Value>> = Vec::with_capacity(BATCH_SIZE);
+    let mut rows_affected: u64 = 0;
+    let mut closed = false;
+    {
+        let mut results = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned())).fetch_many(&mut *conn);
+        while let Some(item) = results.next().await {
+            // sqlx reads buffered rows without yielding: give the runtime
+            // back now and then, or a task spawned from here (a cancel
+            // request) could wait behind millions of rows.
+            tokio::task::coop::consume_budget().await;
+            match item? {
+                Either::Left(done) => rows_affected += done.rows_affected(),
+                Either::Right(_) if closed => {}
+                Either::Right(row) => {
+                    if !columns_sent {
+                        columns_sent = true;
+                        closed = !send(sink, SinkMsg::Columns(columns_of(&row))).await;
+                        if closed {
+                            continue;
+                        }
+                    }
+                    batch.push(row_values(&row));
+                    if batch.len() >= BATCH_SIZE {
+                        closed = !send(sink, SinkMsg::Rows(std::mem::take(&mut batch))).await;
+                    }
+                }
+            }
+        }
+    }
+    if !closed {
+        if !batch.is_empty() {
+            send(sink, SinkMsg::Rows(batch)).await;
+        } else if !columns_sent && returns_rows(kind) {
+            // No rows: ask for the column list (a Parse and Describe of
+            // the statement, which does not run it). Best effort.
+            if let Ok(stmt) = (&mut *conn)
+                .prepare(sqlx::AssertSqlSafe(sql.to_owned()).into_sql_str())
+                .await
+            {
+                if !stmt.columns().is_empty() {
+                    let cols = stmt
+                        .columns()
+                        .iter()
+                        .map(|c| Column {
+                            name: c.name().to_string(),
+                            type_name: type_name(c.type_info()),
+                        })
+                        .collect();
+                    send(sink, SinkMsg::Columns(cols)).await;
+                }
+            }
+        }
+    }
+    let rows_affected = matches!(
+        kind,
+        StatementKind::Insert | StatementKind::Update | StatementKind::Delete
+    )
+    .then_some(rows_affected);
+    Ok(ExecSummary {
+        kind,
+        rows_affected,
+    })
+}
+
+/// Whether a statement of `kind` may produce a result set (a query, or a
+/// write with `RETURNING`).
+fn returns_rows(kind: StatementKind) -> bool {
+    matches!(
+        kind,
+        StatementKind::Select
+            | StatementKind::Insert
+            | StatementKind::Update
+            | StatementKind::Delete
+            | StatementKind::Other
+    )
+}
+
+/// Converts PostgreSQL's error position (1-based, in characters of `sql`)
+/// into a byte offset in `sql`; the end of the statement counts.
+fn byte_position(sql: &str, chars: usize) -> Option<usize> {
+    let index = chars.checked_sub(1)?;
+    sql.char_indices()
+        .map(|(b, _)| b)
+        .chain(std::iter::once(sql.len()))
+        .nth(index)
+}
+
+impl PgSession {
+    /// The password filter for messages from this session.
+    fn secret(&self) -> Option<&Secret> {
+        self.side.target.password.as_ref()
+    }
+
+    /// Maps an error of running `sql`.
+    fn map_err(&self, e: sqlx::Error, sql: &str) -> DbError {
+        let redact = |m: &str| net::redact(m, self.secret());
+        if net::is_connection_lost(&e) {
+            let msg = match &e {
+                sqlx::Error::Database(db) => db.message().to_string(),
+                e => e.to_string(),
+            };
+            return DbError::ConnectionLost(redact(&msg));
+        }
+        let sqlx::Error::Database(db) = &e else {
+            return DbError::Query {
+                message: redact(&e.to_string()),
+                position: None,
+            };
+        };
+        if db.code().as_deref() == Some(QUERY_CANCELED)
+            && self.cancel_requested.load(Ordering::SeqCst)
+        {
+            return DbError::Cancelled;
+        }
+        let Some(pg) = db.try_downcast_ref::<PgDatabaseError>() else {
+            return DbError::Query {
+                message: redact(db.message()),
+                position: None,
+            };
+        };
+        let mut message = pg.message().to_string();
+        if let Some(detail) = pg.detail() {
+            message.push_str("\nDETAIL: ");
+            message.push_str(detail);
+        }
+        if let Some(hint) = pg.hint() {
+            message.push_str("\nHINT: ");
+            message.push_str(hint);
+        }
+        // An internal position points into a function body, not the editor.
+        let position = match pg.position() {
+            Some(PgErrorPosition::Original(n)) => byte_position(sql, n),
+            _ => None,
+        };
+        DbError::Query {
+            message: redact(&message),
+            position,
+        }
+    }
+
+    /// Runs transaction control `sql` (`BEGIN`, `COMMIT`, `ROLLBACK`).
+    async fn control(&mut self, sql: &'static str) -> Result<(), DbError> {
+        sqlx::raw_sql(sql)
+            .execute(&mut self.conn)
+            .await
+            .map(|_| ())
+            .map_err(|e| self.map_err(e, sql))
+    }
+
+    /// Commits or rolls back (`sql`) unless no transaction is open.
+    async fn end_tx(&mut self, sql: &'static str) -> Result<(), DbError> {
+        if self.tracker.state() == TxState::Idle {
+            return Ok(());
+        }
+        let res = self.control(sql).await;
+        let lost = matches!(res, Err(DbError::ConnectionLost(_)));
+        self.tracker.after(sql, res.is_ok(), lost);
+        res
+    }
+}
+
+#[async_trait]
+impl Session for PgSession {
+    async fn execute(&mut self, sql: &str, sink: RowSink) -> Result<ExecSummary, DbError> {
+        self.cancel_requested.store(false, Ordering::SeqCst);
+        let before = self.tracker.before(sql);
+        match before {
+            Before::Refuse => return Err(DbError::Refused(Msg::TxBlocksStatement)),
+            Before::BeginFirst => {
+                if let Err(e) = self.control("BEGIN").await {
+                    let lost = matches!(e, DbError::ConnectionLost(_));
+                    self.tracker.after("BEGIN", false, lost);
+                    return Err(e);
+                }
+            }
+            Before::Run => {}
+        }
+        let res = stream(&mut self.conn, sql, &sink)
+            .await
+            .map_err(|e| self.map_err(e, sql));
+        let lost = matches!(res, Err(DbError::ConnectionLost(_)));
+        if before == Before::BeginFirst && res.is_err() && !lost {
+            // The statement failed in the transaction opened just for it:
+            // undo that BEGIN. The user's error stands.
+            let _ = self.control("ROLLBACK").await;
+        }
+        self.tracker.after(sql, res.is_ok(), lost);
+        res
+    }
+
+    fn cancel_handle(&self) -> CancelHandle {
+        let side = Arc::clone(&self.side);
+        let requested = Arc::clone(&self.cancel_requested);
+        CancelHandle::new(move || {
+            requested.store(true, Ordering::SeqCst);
+            let side = Arc::clone(&side);
+            Box::pin(async move {
+                let pid = side.pid;
+                net::with_side_connection(&side.target, move |mut c: PgConnection| async move {
+                    sqlx::query("SELECT pg_cancel_backend($1)")
+                        .bind(pid)
+                        .execute(&mut c)
+                        .await?;
+                    c.close().await
+                })
+                .await
+                .map_err(|e| DbError::CancelFailed(e.to_string()))
+            })
+        })
+    }
+
+    fn server_version(&self) -> &ServerVersion {
+        &self.version
+    }
+
+    fn has_database_level(&self) -> bool {
+        true
+    }
+
+    fn tx_state(&self) -> TxState {
+        self.tracker.state()
+    }
+
+    async fn set_tx_mode(&mut self, mode: TxMode) -> Result<(), DbError> {
+        self.tracker.set_mode(mode);
+        Ok(())
+    }
+
+    /// A `COMMIT` of a failed transaction succeeds: PostgreSQL rolls it
+    /// back instead.
+    async fn commit(&mut self) -> Result<(), DbError> {
+        self.end_tx("COMMIT").await
+    }
+
+    async fn rollback(&mut self) -> Result<(), DbError> {
+        self.end_tx("ROLLBACK").await
+    }
+
+    fn current_database(&self) -> Option<&str> {
+        Some(&self.database)
+    }
+
+    /// Cancelling inside a transaction block aborts the whole transaction,
+    /// so a pending result is drained instead: with a transaction open, and
+    /// in manual mode, where the statement runs in the one the session
+    /// opens for it.
+    fn release_policy(&self) -> Release {
+        match self.tracker.state() {
+            TxState::Open | TxState::Failed => Release::DrainOnly,
+            _ if self.tracker.mode() == TxMode::Manual => Release::DrainOnly,
+            _ => Release::CancelThenDrain,
+        }
+    }
+
+    async fn list_databases(&mut self) -> Result<Vec<String>, DbError> {
+        Err(DbError::Unsupported("PostgreSQL metadata"))
+    }
+
+    async fn list_schemas(&mut self) -> Result<Vec<SchemaInfo>, DbError> {
+        Err(DbError::Unsupported("PostgreSQL metadata"))
+    }
+
+    async fn list_tables(&mut self, _schema: &str) -> Result<Vec<TableInfo>, DbError> {
+        Err(DbError::Unsupported("PostgreSQL metadata"))
+    }
+
+    async fn describe_table(
+        &mut self,
+        _schema: &str,
+        _table: &str,
+    ) -> Result<TableDetail, DbError> {
+        Err(DbError::Unsupported("PostgreSQL metadata"))
+    }
+
+    async fn foreign_keys(&mut self, _schema: &str) -> Result<Vec<ForeignKey>, DbError> {
+        Err(DbError::Unsupported("PostgreSQL metadata"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn positions_count_characters() {
+        let sql = "select 'ação', from x";
+        let p = byte_position(sql, 16).unwrap();
+        assert!(sql[p..].starts_with("from"), "{p}");
+        assert_eq!(byte_position(sql, 1), Some(0));
+        // One past the last character: the end of the statement.
+        assert_eq!(byte_position(sql, sql.chars().count() + 1), Some(sql.len()));
+        assert_eq!(byte_position(sql, sql.chars().count() + 2), None);
+        assert_eq!(byte_position(sql, 0), None);
+    }
+
+    fn target(database: Option<&str>, tls: TlsMode) -> ConnectTarget {
+        use crate::config::connections::{ConnectionConfig, PasswordMode, TxDefault};
+        ConnectTarget {
+            config: ConnectionConfig {
+                id: "pg".into(),
+                name: "pg".into(),
+                kind: DriverKind::Postgres,
+                production: false,
+                transactions: TxDefault::Default,
+                params: ConnectionParams::Network {
+                    host: "db.example".into(),
+                    port: 6543,
+                    user: "app".into(),
+                    database: Some("main".into()),
+                    password: PasswordMode::Keyring,
+                    tls,
+                    tls_ca: None,
+                },
+            },
+            database: database.map(str::to_owned),
+            password: None,
+            timeout: std::time::Duration::from_secs(10),
+        }
+    }
+
+    #[test]
+    fn options_come_from_the_connection() {
+        let o = options(&target(None, TlsMode::VerifyFull)).unwrap();
+        assert_eq!(o.get_host(), "db.example");
+        assert_eq!(o.get_port(), 6543);
+        assert_eq!(o.get_username(), "app");
+        assert_eq!(o.get_database(), Some("main"));
+        assert!(matches!(o.get_ssl_mode(), PgSslMode::VerifyFull));
+        assert_eq!(o.get_application_name(), Some("dbtui"));
+        // The tab's database wins over the connection's.
+        let o = options(&target(Some("other"), TlsMode::Disable)).unwrap();
+        assert_eq!(o.get_database(), Some("other"));
+        assert!(matches!(o.get_ssl_mode(), PgSslMode::Disable));
+    }
+
+    #[test]
+    fn version_from_server_version_num() {
+        assert_eq!(version_numbers(180001), Some((18, 1, 0)));
+        assert_eq!(version_numbers(130023), Some((13, 23, 0)));
+        assert_eq!(version_numbers(90624), Some((9, 6, 24)));
+    }
+}

@@ -1,0 +1,102 @@
+# Database servers for the network integration tests (`tests/net_*.rs`).
+# Start them and run the tests with `scripts/it.sh` (see CONTRIBUTING.md).
+#
+# Every server has user `dbtui`, database `dbtui` and the password below,
+# which mixes the characters that break naive quoting in URLs, shells and SQL.
+# In a single-quoted YAML scalar a `'` is written twice and `\` is literal,
+# so the value is exactly: p@ss:w/ord ção"'\
+#
+# PostgreSQL also has a second database, `other`, and TLS on with the Debian
+# "snakeoil" self-signed certificate shipped in the image (enough for
+# `tls = require`, which does not verify the certificate).
+
+x-password: &password 'p@ss:w/ord ção"''\'
+
+x-postgres: &postgres
+  environment:
+    POSTGRES_USER: dbtui
+    POSTGRES_DB: dbtui
+    POSTGRES_PASSWORD: *password
+  command:
+    - postgres
+    - -c
+    - ssl=on
+    - -c
+    - ssl_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem
+    - -c
+    - ssl_key_file=/etc/ssl/private/ssl-cert-snakeoil.key
+  configs:
+    - source: pg-other-database
+      target: /docker-entrypoint-initdb.d/other.sql
+  healthcheck:
+    # TCP, not the socket: the server the entrypoint runs during
+    # initialization only listens on the socket.
+    test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "dbtui", "-d", "dbtui"]
+    interval: 1s
+    timeout: 5s
+    retries: 120
+
+x-mysql: &mysql
+  # The MySQL entrypoint pastes passwords into SQL unescaped, so `dbtui` is
+  # created by an init script with the password as an escaped literal.
+  environment:
+    MYSQL_ROOT_PASSWORD: dbtui-root
+    MYSQL_DATABASE: dbtui
+  configs:
+    - source: mysql-user
+      target: /docker-entrypoint-initdb.d/user.sql
+  healthcheck:
+    # `ping` succeeds once the server answers, even without credentials;
+    # TCP skips the networking-less server of the initialization.
+    test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "--silent"]
+    interval: 1s
+    timeout: 5s
+    retries: 180
+
+x-mariadb: &mariadb
+  environment:
+    MARIADB_ROOT_PASSWORD: *password
+    MARIADB_USER: dbtui
+    MARIADB_PASSWORD: *password
+    MARIADB_DATABASE: dbtui
+  healthcheck:
+    test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+    interval: 1s
+    timeout: 5s
+    retries: 180
+
+services:
+  pg13:
+    <<: *postgres
+    image: postgres:13
+    ports: ["54313:5432"]
+  pg18:
+    <<: *postgres
+    image: postgres:18
+    ports: ["54318:5432"]
+  mysql80:
+    <<: *mysql
+    image: mysql:8.0
+    ports: ["33080:3306"]
+  mysql84:
+    <<: *mysql
+    image: mysql:8.4
+    ports: ["33084:3306"]
+  mariadb106:
+    <<: *mariadb
+    image: mariadb:10.6
+    ports: ["33106:3306"]
+  mariadb114:
+    <<: *mariadb
+    image: mariadb:11.4
+    ports: ["33114:3306"]
+
+configs:
+  pg-other-database:
+    content: |
+      CREATE DATABASE other;
+  # In a MySQL string literal `'` is doubled and `\` escaped.
+  mysql-user:
+    content: |
+      CREATE USER 'dbtui'@'%' IDENTIFIED BY 'p@ss:w/ord ção"''\\';
+      GRANT ALL ON dbtui.* TO 'dbtui'@'%';
