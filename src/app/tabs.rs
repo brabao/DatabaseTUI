@@ -405,10 +405,29 @@ impl EditorTab {
         self.chosen_mode = None;
     }
 
-    /// Whether the tab's session has a transaction that closing it would
-    /// end: open, failed or unknown.
+    /// Whether the tab's session has (or may have) a transaction that
+    /// closing it would end: open, failed or unknown, or a manual-mode
+    /// session with a run going on (the worker reports the transaction its
+    /// `BEGIN` opened only once the statement ends; design §4 prefers
+    /// asking for nothing to losing work).
     pub fn has_open_tx(&self) -> bool {
-        self.session.is_some() && self.tx != TxState::Idle
+        self.session.is_some() && (self.tx != TxState::Idle || self.tx_pending_report())
+    }
+
+    /// The transaction state to show: [`TxState::Unknown`] (`TX?`) while a
+    /// manual-mode statement may have opened a transaction not reported
+    /// yet, else the state last reported.
+    pub fn shown_tx(&self) -> TxState {
+        if self.session.is_some() && self.tx == TxState::Idle && self.tx_pending_report() {
+            TxState::Unknown
+        } else {
+            self.tx
+        }
+    }
+
+    /// A manual-mode run is going on (executing, or holding a page).
+    fn tx_pending_report(&self) -> bool {
+        self.tx_mode == TxMode::Manual && self.running.is_some()
     }
 
     /// Stops the worker (if any) and forgets the run state. The worker

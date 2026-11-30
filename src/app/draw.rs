@@ -50,9 +50,10 @@ impl App {
             format!("[{}]", conn_db_text(&conn.name, tab.database.as_deref())),
             style,
         ));
-        if let Some(tx) = tx_indicator(tab.tx, tab.tx_mode) {
+        let shown = tab.shown_tx();
+        if let Some(tx) = tx_indicator(shown, tab.tx_mode) {
             spans.push(Span::raw(" "));
-            spans.push(Span::styled(tx, tx_indicator_style(tab.tx, theme)));
+            spans.push(Span::styled(tx, tx_indicator_style(shown, theme)));
         }
         spans.push(Span::raw(" "));
         Some(Line::from(spans))
@@ -105,7 +106,7 @@ impl App {
                     dirty: t.buffer.is_dirty(),
                     production: conn.is_some_and(|c| c.production),
                     running: t.is_busy(),
-                    tx: t.tx,
+                    tx: t.shown_tx(),
                     tx_mode: t.tx_mode,
                 }
             })

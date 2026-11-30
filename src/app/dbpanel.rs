@@ -43,7 +43,7 @@ impl App {
         if tab.connection_id.as_deref() != Some(cfg.id.as_str()) && tab.has_open_tx() {
             // Another connection ends the session: its transaction first.
             let id = tab.id;
-            let _ = self.after_tx(id, AfterTx::SwitchConnection(index));
+            let _ = self.after_tx(id, AfterTx::SwitchConnection(cfg.id));
             return;
         }
         if cfg.kind == DriverKind::Sqlite {
@@ -148,8 +148,7 @@ impl App {
             let then = if same_conn {
                 AfterTx::SwitchDatabase(database)
             } else {
-                let i = self.store.connections.iter().position(|c| c.id == conn);
-                AfterTx::SwitchConnection(i.unwrap_or_default())
+                AfterTx::SwitchConnection(conn.to_string())
             };
             let _ = self.after_tx(active, then);
             return;

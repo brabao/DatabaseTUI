@@ -28,6 +28,20 @@ use super::tabs::EditorTab;
 /// that waits for it is given up.
 pub const TX_WAIT: Duration = Duration::from_secs(10);
 
+/// A Commit or Rollback sent by the [`Modal::TxClose`], waiting for its
+/// `TxDone`.
+#[derive(Debug)]
+pub(super) struct TxWait {
+    /// The tab whose worker got it.
+    pub(super) tab: u64,
+    /// [`TxOp::Commit`] or [`TxOp::Rollback`]: only its `TxDone` answers.
+    pub(super) op: TxOp,
+    /// What goes on once it succeeded.
+    pub(super) then: AfterTx,
+    /// When it was sent (given up after [`TX_WAIT`]).
+    pub(super) since: Instant,
+}
+
 /// What waits for a tab's transaction to end (plan decision 8).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AfterTx {
@@ -35,8 +49,8 @@ pub enum AfterTx {
     CloseTab,
     /// Quit the app (every tab with a transaction asks, in order).
     Quit,
-    /// Use the saved connection at this index for the tab.
-    SwitchConnection(usize),
+    /// Use the saved connection with this id for the tab.
+    SwitchConnection(String),
     /// Use this database of the tab's connection (`None`: its default).
     SwitchDatabase(Option<String>),
     /// Save this edited connection (tabs using it reconnect).
@@ -68,8 +82,10 @@ impl App {
     /// worker answers `TxDone` (and the new `TxState`).
     pub(super) fn tx_command(&mut self, commit: bool) {
         let tab = self.tabs.active();
-        match (&tab.session, tab.tx) {
-            (Some(s), tx) if tx != TxState::Idle => s.send(if commit {
+        // Conservative (see `EditorTab::has_open_tx`): during a manual
+        // session's statement the worker has not reported its BEGIN yet.
+        match &tab.session {
+            Some(s) if tab.has_open_tx() => s.send(if commit {
                 SessionCommand::Commit
             } else {
                 SessionCommand::Rollback
@@ -165,17 +181,17 @@ impl App {
 
     /// Does `then` (asked from tab `origin`) once no tab it involves has a
     /// transaction: the first one that has opens the [`Modal::TxClose`].
-    /// While another Commit/Rollback is awaited, an action that needs to
-    /// ask is given up instead.
+    /// While another Commit/Rollback is awaited (or its action is
+    /// deferred), an action that needs to ask is refused instead.
     pub(super) fn after_tx(&mut self, origin: u64, then: AfterTx) -> Control {
         let asking = self
             .tabs
             .iter()
             .find(|t| t.has_open_tx() && then.involves(t, origin))
             .map(|t| (t.id, t.title.clone()));
-        if asking.is_some() && self.tx_wait.is_some() {
-            self.set_status(tr(Msg::TxBusy), MessageLevel::Warning);
-            self.tx_given_up(then);
+        if asking.is_some() && self.tx_busy() {
+            self.refuse_while_busy();
+            self.tx_given_up();
             return Control::Continue;
         }
         if let Some((tab, tab_title)) = asking {
@@ -205,16 +221,59 @@ impl App {
         } else {
             SessionCommand::Rollback
         });
-        self.tx_wait = Some((tab, then, Instant::now()));
+        let op = if commit { TxOp::Commit } else { TxOp::Rollback };
+        self.tx_wait = Some(TxWait {
+            tab,
+            op,
+            then,
+            since: Instant::now(),
+        });
         self.set_status(tr(Msg::TxBusy), MessageLevel::Info);
         Control::Continue
     }
 
     /// `Esc` on the [`Modal::TxClose`]: the action is given up.
     pub(super) fn tx_close_cancelled(&mut self) {
-        if let Some(Modal::TxClose { then, .. }) = self.modal.take() {
-            self.tx_given_up(then);
+        if let Some(Modal::TxClose { .. }) = self.modal.take() {
+            self.tx_given_up();
         }
+    }
+
+    /// Whether a Commit/Rollback of the [`Modal::TxClose`] is awaited, or
+    /// the action after it waits for a modal to close.
+    pub(super) fn tx_busy(&self) -> bool {
+        self.tx_wait.is_some() || self.tx_resume.is_some()
+    }
+
+    /// Whether tab `id` waits for the dialog's Commit/Rollback (it must not
+    /// run anything meanwhile).
+    pub(super) fn tx_waits_on(&self, id: u64) -> bool {
+        self.tx_wait.as_ref().is_some_and(|w| w.tab == id)
+    }
+
+    /// Says an action was not done because a Commit/Rollback is awaited.
+    pub(super) fn refuse_while_busy(&mut self) {
+        self.set_status(tr(Msg::TxBusyRefused), MessageLevel::Warning);
+    }
+
+    /// After every event: gives up a Commit/Rollback that took too long
+    /// (or whose tab or session is gone), goes on with an action deferred
+    /// while a modal was open, and brings back the connection form of an
+    /// edit that was given up. May end the app (a deferred quit).
+    pub(super) fn tx_after_event(&mut self) -> Control {
+        self.check_tx_wait();
+        if self.modal.is_some() || self.tx_wait.is_some() {
+            return Control::Continue;
+        }
+        if let Some((origin, then)) = self.tx_resume.take() {
+            return self.after_tx(origin, then);
+        }
+        // An edit's form still held when nothing waits: the save was given
+        // up; the form comes back as it was typed.
+        if let Some(f) = self.tx_form.take() {
+            self.modal = Some(Modal::ConnectionForm(f));
+        }
+        Control::Continue
     }
 
     /// Tab `tab_id`'s worker answered a transaction command: the action
@@ -239,16 +298,18 @@ impl App {
             }
             return Control::Continue;
         }
-        let waited = matches!(op, TxOp::Commit | TxOp::Rollback)
-            && self.tx_wait.as_ref().is_some_and(|(t, _, _)| *t == tab_id);
+        let waited = self
+            .tx_wait
+            .as_ref()
+            .is_some_and(|w| w.tab == tab_id && w.op == op);
         if !waited {
             return Control::Continue;
         }
-        let Some((_, then, _)) = self.tx_wait.take() else {
+        let Some(TxWait { then, .. }) = self.tx_wait.take() else {
             return Control::Continue;
         };
         if result.is_err() {
-            self.tx_given_up(then);
+            self.tx_given_up();
             return Control::Continue;
         }
         // The worker's `TxState` (Idle) follows; the next question must
@@ -256,26 +317,31 @@ impl App {
         if let Some(tab) = self.tabs.get_mut(tab_id) {
             tab.tx = TxState::Idle;
         }
+        if self.modal.is_some() {
+            // Opened by the user while waiting: never replaced. The action
+            // goes on once it closes.
+            self.tx_resume = Some((tab_id, then));
+            return Control::Continue;
+        }
         self.after_tx(tab_id, then)
     }
 
     /// Gives up the action waiting for a Commit/Rollback that took longer
-    /// than [`TX_WAIT`], or whose tab or session is gone. Run on each tick.
-    pub(super) fn check_tx_wait(&mut self) {
-        let Some((tab, _, since)) = &self.tx_wait else {
+    /// than [`TX_WAIT`], or whose tab or session is gone.
+    fn check_tx_wait(&mut self) {
+        let Some(w) = &self.tx_wait else {
             return;
         };
-        let gone = self.tabs.get(*tab).is_none_or(|t| t.session.is_none());
-        let late = since.elapsed() >= TX_WAIT;
+        let gone = self.tabs.get(w.tab).is_none_or(|t| t.session.is_none());
+        let late = w.since.elapsed() >= TX_WAIT;
         if !gone && !late {
             return;
         }
-        if let Some((_, then, _)) = self.tx_wait.take() {
-            if late && !gone {
-                self.set_status(tr(Msg::TxWaitTimeout), MessageLevel::Error);
-            }
-            self.tx_given_up(then);
+        self.tx_wait = None;
+        if late && !gone {
+            self.set_status(tr(Msg::TxWaitTimeout), MessageLevel::Error);
         }
+        self.tx_given_up();
     }
 
     /// `:q!`: rolls back tab `id`'s transaction without asking. The worker
@@ -292,14 +358,11 @@ impl App {
         }
     }
 
-    /// The action `then` will not happen: an edited connection's form comes
-    /// back as it was typed.
-    fn tx_given_up(&mut self, then: AfterTx) {
+    /// The action waiting for a transaction will not happen. An edited
+    /// connection's form stays in `tx_form` and comes back as it was typed
+    /// once no modal is open ([`App::tx_after_event`]).
+    fn tx_given_up(&mut self) {
         self.run_after_pick = false;
-        let form = self.tx_form.take();
-        if let (AfterTx::EditConnection(_), Some(f), None) = (&then, form, &self.modal) {
-            self.modal = Some(Modal::ConnectionForm(f));
-        }
     }
 
     /// Does `then`, asked from tab `origin`, now that no transaction is in
@@ -308,9 +371,11 @@ impl App {
         match then {
             AfterTx::CloseTab => self.close_tab_asking(origin),
             AfterTx::Quit => return self.quit_asking(),
-            AfterTx::SwitchConnection(i) => {
-                if self.activate(origin) {
-                    self.pick_connection(i);
+            AfterTx::SwitchConnection(id) => {
+                let index = self.store.connections.iter().position(|c| c.id == id);
+                match index {
+                    Some(i) if self.activate(origin) => self.pick_connection(i),
+                    _ => self.run_after_pick = false,
                 }
             }
             AfterTx::SwitchDatabase(db) => {

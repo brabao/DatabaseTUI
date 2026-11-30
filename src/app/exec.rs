@@ -50,6 +50,11 @@ impl App {
     /// statement running inside an open PostgreSQL transaction aborts it
     /// (otherwise that asks first).
     pub(super) fn run_active(&mut self, aborting_tx: bool) {
+        if self.tx_waits_on(self.tabs.active().id) {
+            // Its Commit/Rollback is queued: a run would come first.
+            self.refuse_while_busy();
+            return;
+        }
         let Some(conn_id) = self.tabs.active().connection_id.clone() else {
             self.open_picker(true);
             return;
