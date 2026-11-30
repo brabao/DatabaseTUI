@@ -129,8 +129,9 @@ pub struct MySqlSession {
     tracker: Tracker,
     /// Whether the last statement asked for [`Session::sync_state`].
     sync_pending: bool,
-    /// Whether the last statement was a `CALL`.
-    last_call: bool,
+    /// Whether the transaction state after the last statement rests on
+    /// the sync that follows it (`CALL`, a `SET` of `autocommit`).
+    tx_uncertain: bool,
     /// Where a cancel goes: the session's own target and connection id.
     side: Arc<Side>,
     /// Set when a cancel was requested during the current statement, so a
@@ -310,7 +311,7 @@ impl Driver for MySqlDriver {
             database,
             tracker: Tracker::new(product, mode_of(autocommit)),
             sync_pending: false,
-            last_call: false,
+            tx_uncertain: false,
             side: Arc::new(side),
             cancel_requested: Arc::new(AtomicBool::new(false)),
         }))
@@ -689,7 +690,9 @@ const INDEXES_SQL: &str = indexes_sql!("COLUMN_NAME");
 
 /// Foreign key columns matching `$filter` (bound after the schema, which
 /// both tables are also filtered on so the server reads only that
-/// schema), each constraint's columns in order.
+/// schema), each constraint's columns in order. Only key columns that
+/// reference a table count: a unique key of the same table may carry the
+/// constraint's name.
 macro_rules! fk_sql {
     ($filter:literal) => {
         concat!(
@@ -700,7 +703,8 @@ macro_rules! fk_sql {
                ON r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA \
               AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME \
               AND r.TABLE_NAME = k.TABLE_NAME \
-             WHERE k.TABLE_SCHEMA = ? AND r.CONSTRAINT_SCHEMA = ?",
+             WHERE k.TABLE_SCHEMA = ? AND r.CONSTRAINT_SCHEMA = ? \
+               AND k.REFERENCED_TABLE_NAME IS NOT NULL",
             $filter,
             " ORDER BY CAST(k.TABLE_NAME AS BINARY), CAST(k.CONSTRAINT_NAME AS BINARY), \
              k.ORDINAL_POSITION"
@@ -981,12 +985,12 @@ impl Session for MySqlSession {
     async fn execute(&mut self, sql: &str, sink: RowSink) -> Result<ExecSummary, DbError> {
         self.cancel_requested.store(false, Ordering::SeqCst);
         self.sync_pending = false;
-        self.last_call = false;
+        self.tx_uncertain = false;
         if self.tracker.before(sql) == Before::Refuse {
             return Err(DbError::Refused(Msg::TxBlocksStatement));
         }
         self.sync_pending = self.tracker.needs_sync(sql);
-        self.last_call = words(sql).first().is_some_and(|w| w == "CALL");
+        self.tx_uncertain = self.sync_pending && words(sql).first().is_none_or(|w| w != "USE");
         let res = stream(&mut self.conn, sql, &sink)
             .await
             .map_err(|e| self.map_err(e, sql));
@@ -1069,10 +1073,15 @@ impl Session for MySqlSession {
 
     /// Reads `@@autocommit` and `DATABASE()` (and `@@in_transaction` on
     /// MariaDB) and adopts them. On MySQL `tx` is always `None`, so the
-    /// [`TxState::Unknown`] a `CALL` leaves stays. When the read fails
-    /// (the connection still up), the tracked state stays, except that a
-    /// `CALL` on MariaDB, which the tracker leaves as it was until this
-    /// read, becomes [`TxState::Unknown`] rather than claim no transaction.
+    /// [`TxState::Unknown`] a `CALL` leaves stays. A changed autocommit
+    /// flag switches the tracker's mode as [`Tracker::set_mode`] does (to
+    /// autocommit: the server committed), then MariaDB's transaction state
+    /// is adopted.
+    ///
+    /// When the read fails (the connection still up), the state after a
+    /// `CALL` or a `SET` of `autocommit`, which rested on this read,
+    /// becomes [`TxState::Unknown`] rather than claim what the tracker
+    /// guessed; after a `USE` it stays.
     async fn sync_state(&mut self) -> Result<SyncedState, DbError> {
         self.sync_pending = false;
         self.cancel_requested.store(false, Ordering::SeqCst);
@@ -1092,7 +1101,7 @@ impl Session for MySqlSession {
                 // A lost connection leaves the state as it was, for the
                 // worker's `tx_lost`.
                 let lost = matches!(e, DbError::ConnectionLost(_));
-                if !lost && self.last_call && self.tracker.state() == TxState::Idle {
+                if !lost && self.tx_uncertain {
                     self.tracker.apply_sync(&SyncedState {
                         tx: Some(TxState::Unknown),
                         ..SyncedState::default()
@@ -1108,6 +1117,9 @@ impl Session for MySqlSession {
             database.clone(),
             in_transaction,
         );
+        if let Some(m) = synced.mode {
+            self.tracker.set_mode(m);
+        }
         self.tracker.apply_sync(&synced);
         self.database = database;
         Ok(synced)

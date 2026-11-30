@@ -192,9 +192,12 @@ impl Tracker {
         let manual = self.mode == TxMode::Manual;
         match class {
             Class::Begin if ok => Open,
-            Class::End => Idle,
+            // An error does not end the transaction here (unlike
+            // PostgreSQL's failed COMMIT): a failed `COMMIT`/`ROLLBACK`,
+            // or an `END`/`ABORT` (syntax errors on these servers), keeps
+            // the state.
+            Class::End if ok => Idle,
             Class::EndChain if ok => Open,
-            Class::EndChain => Idle,
             // A procedure may commit, or open a transaction and leave it.
             // MySQL cannot tell afterwards: the state is never claimed Idle.
             // MariaDB reports `@@in_transaction` in the sync that follows.
@@ -413,6 +416,20 @@ mod tests {
             ),
             (Mysql, Auto, &[("begin", true), ("insert x", false)], Open),
             (Mysql, Manual, &[("select 1", true), ("commit", true)], Idle),
+            // A failed transaction end keeps the transaction (MySQL and
+            // MariaDB errors never end one).
+            (Mysql, Manual, &[("insert x", true), ("end", false)], Open),
+            (Mariadb, Auto, &[("begin", true), ("commit", false)], Open),
+            (Mysql, Auto, &[("begin", true), ("rollback", false)], Open),
+            (
+                Mariadb,
+                Auto,
+                &[("begin", true), ("commit and chain", false)],
+                Open,
+            ),
+            (Mysql, Manual, &[("abort", false)], Idle),
+            // PostgreSQL: a failed COMMIT still ends the transaction.
+            (Postgres, Auto, &[("begin", true), ("commit", false)], Idle),
             (
                 Mysql,
                 Manual,
