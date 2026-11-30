@@ -8,6 +8,7 @@ use std::time::Duration;
 use super::types::Value;
 use super::{ConnectTarget, DbError};
 use crate::secrets::Secret;
+use crate::sql::{tokenize, Dialect, TokenKind};
 
 /// How long a side connection may take to connect and run its action.
 pub const SIDE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -105,6 +106,16 @@ fn hex(s: &str) -> Option<Vec<u8>> {
     s.as_bytes()
         .chunks(2)
         .map(|p| Some((digit(p[0])? * 16 + digit(p[1])?) as u8))
+        .collect()
+}
+
+/// The upper-cased keywords and identifiers of `sql` in `dialect`, in
+/// order (strings, quoted identifiers and comments left out).
+pub fn words(sql: &str, dialect: Dialect) -> Vec<String> {
+    tokenize(sql, dialect)
+        .into_iter()
+        .filter(|t| matches!(t.kind, TokenKind::Keyword | TokenKind::Identifier))
+        .map(|t| sql[t.start..t.end].to_ascii_uppercase())
         .collect()
 }
 
@@ -236,6 +247,18 @@ mod tests {
             Value::Float(f) => assert!(f.is_nan()),
             other => panic!("NaN gave {other:?}"),
         }
+    }
+
+    #[test]
+    fn words_skip_strings_and_comments() {
+        assert_eq!(
+            words(
+                "delete /* returning */ from t where a = 'returning' returning id",
+                Dialect::Postgres
+            ),
+            ["DELETE", "FROM", "T", "WHERE", "A", "RETURNING", "ID"]
+        );
+        assert_eq!(words("desc `t`", Dialect::Mysql), ["DESC"]);
     }
 
     #[test]
