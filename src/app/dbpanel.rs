@@ -96,7 +96,14 @@ impl App {
                 return;
             };
             let id = self.next_session_id();
-            let handle = spawn_session(&self.rt, id, cfg, self.session_tx.clone());
+            let handle = spawn_session(
+                &self.rt,
+                id,
+                cfg,
+                self.secrets.clone(),
+                self.connect_timeout,
+                self.session_tx.clone(),
+            );
             self.meta.insert(conn.to_string(), handle);
         }
         if let Some(h) = self.meta.get(conn) {

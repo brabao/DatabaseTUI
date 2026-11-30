@@ -30,6 +30,33 @@ pub enum TxMode {
     Manual,
 }
 
+/// Transaction state of a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TxState {
+    /// No transaction is open.
+    #[default]
+    Idle,
+    /// A transaction is open.
+    Open,
+    /// The open transaction failed and only accepts a rollback (PostgreSQL).
+    Failed,
+    /// The state cannot be known (e.g. after a procedure that may commit).
+    Unknown,
+}
+
+/// What a session learned from the server after a statement whose effect
+/// on the session state the app cannot predict (see
+/// `Session::sync_state`). `None` means "not reported".
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncedState {
+    /// Transaction state, when the server reports it.
+    pub tx: Option<TxState>,
+    /// Transaction mode (the server's autocommit flag), when reported.
+    pub mode: Option<TxMode>,
+    /// Current database, when reported.
+    pub database: Option<String>,
+}
+
 /// A single cell value in a result set.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -244,13 +271,101 @@ pub struct TableDetail {
     pub foreign_keys: Vec<ForeignKey>,
 }
 
+/// The database product a session talks to (the real server, which may
+/// differ from the configured [`DriverKind`]: MySQL and MariaDB are told
+/// apart by the version string).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Product {
+    /// SQLite.
+    Sqlite,
+    /// PostgreSQL.
+    Postgres,
+    /// MySQL.
+    Mysql,
+    /// MariaDB.
+    Mariadb,
+}
+
+impl Product {
+    /// Display name of the product, e.g. `PostgreSQL`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Product::Sqlite => "SQLite",
+            Product::Postgres => "PostgreSQL",
+            Product::Mysql => "MySQL",
+            Product::Mariadb => "MariaDB",
+        }
+    }
+
+    /// Oldest supported version, if the product has one.
+    fn minimum(self) -> Option<(u32, u32, u32)> {
+        match self {
+            Product::Sqlite => None,
+            Product::Postgres => Some((13, 0, 0)),
+            Product::Mysql => Some((8, 0, 0)),
+            Product::Mariadb => Some((10, 6, 0)),
+        }
+    }
+}
+
 /// Server product and version.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerVersion {
-    /// Product name, e.g. `SQLite`.
-    pub product: String,
-    /// Version string.
+    /// The product.
+    pub product: Product,
+    /// Version string as the server reports it.
     pub version: String,
+    /// `(major, minor, patch)` read from the start of `version`, when it
+    /// starts with a number.
+    pub numeric: Option<(u32, u32, u32)>,
+}
+
+impl ServerVersion {
+    /// A version of `product`, with [`ServerVersion::numeric`] parsed from
+    /// `version`.
+    pub fn new(product: Product, version: String) -> ServerVersion {
+        let numeric = parse_version(&version);
+        ServerVersion {
+            product,
+            version,
+            numeric,
+        }
+    }
+
+    /// Whether the server is older than the oldest supported version
+    /// (PostgreSQL 13, MySQL 8.0, MariaDB 10.6; SQLite never is). An
+    /// unreadable version is not reported as too old.
+    pub fn below_minimum(&self) -> bool {
+        match (self.product.minimum(), self.numeric) {
+            (Some(min), Some(v)) => v < min,
+            _ => false,
+        }
+    }
+}
+
+/// Reads `major[.minor[.patch]]` from the start of `s` (missing parts are
+/// 0; anything after the numbers is ignored): `12.9` is `(12, 9, 0)`,
+/// `10.6.12-MariaDB-...` is `(10, 6, 12)`. `None` without a leading number.
+fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = [0u32; 3];
+    let mut rest = s;
+    for (i, part) in parts.iter_mut().enumerate() {
+        if i > 0 {
+            match rest.strip_prefix('.') {
+                Some(r) if r.starts_with(|c: char| c.is_ascii_digit()) => rest = r,
+                _ => break,
+            }
+        }
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        if end == 0 {
+            return None;
+        }
+        *part = rest[..end].parse().ok()?;
+        rest = &rest[end..];
+    }
+    Some((parts[0], parts[1], parts[2]))
 }
 
 #[cfg(test)]

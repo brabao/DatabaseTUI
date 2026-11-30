@@ -22,7 +22,7 @@ use databasetui::output::{summary_text, RunStatus};
 use databasetui::paths::AppPaths;
 use databasetui::ui::modal::Modal;
 
-use common::app::{wait_all, TestApp, CONN_NAME, TIMEOUT};
+use common::app::{test_secrets, wait_all, TestApp, CONN_NAME, TIMEOUT};
 
 /// Runs for minutes unless interrupted; bounded so a lost interrupt cannot
 /// hang the suite forever.
@@ -1799,7 +1799,7 @@ impl TestApp {
             ..Settings::default()
         };
         let (tx, new_rx) = mpsc::channel();
-        let app = App::new(paths, settings, _rt.handle().clone(), tx).unwrap();
+        let app = App::new(paths, settings, test_secrets(), _rt.handle().clone(), tx).unwrap();
         TestApp {
             app,
             rx: new_rx,
@@ -1951,6 +1951,7 @@ fn input_closed_keeps_drafts() {
         app: App::new(
             AppPaths::under(tmp.path()).unwrap(),
             Settings::default(),
+            test_secrets(),
             _rt.handle().clone(),
             mpsc::channel().0,
         )
@@ -1992,7 +1993,14 @@ impl TestApp {
             ..Settings::default()
         };
         let (tx, rx) = mpsc::channel();
-        let app = App::new(paths, settings, self._rt.handle().clone(), tx).unwrap();
+        let app = App::new(
+            paths,
+            settings,
+            test_secrets(),
+            self._rt.handle().clone(),
+            tx,
+        )
+        .unwrap();
         (app, rx)
     }
 }

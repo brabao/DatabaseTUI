@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
@@ -15,6 +16,7 @@ use databasetui::editor::vim::notation::keys;
 use databasetui::i18n::{self, Locale};
 use databasetui::paths::AppPaths;
 use databasetui::result::ResultSet;
+use databasetui::secrets::{MemorySecretStore, Secrets};
 use databasetui::ui::modal::Modal;
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
@@ -65,6 +67,11 @@ pub fn make_db(rt: &Runtime, path: &std::path::Path) {
     });
 }
 
+/// Passwords in memory only: tests never touch the real keyring.
+pub fn test_secrets() -> Secrets {
+    Secrets::new(Arc::new(MemorySecretStore::new()))
+}
+
 impl TestApp {
     /// An app with the standard keymap.
     pub fn new() -> TestApp {
@@ -103,7 +110,7 @@ impl TestApp {
             keymap,
             ..Settings::default()
         };
-        let app = App::new(paths, settings, rt.handle().clone(), tx).unwrap();
+        let app = App::new(paths, settings, test_secrets(), rt.handle().clone(), tx).unwrap();
         TestApp {
             app,
             rx,
@@ -125,7 +132,7 @@ impl TestApp {
         };
         let (tx, new_rx) = mpsc::channel();
         drop(rx);
-        let app = App::new(paths, settings, _rt.handle().clone(), tx).unwrap();
+        let app = App::new(paths, settings, test_secrets(), _rt.handle().clone(), tx).unwrap();
         TestApp {
             app,
             rx: new_rx,

@@ -1,11 +1,13 @@
 //! Integration tests for the SQLite driver.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use databasetui::config::connections::{ConnectionConfig, ConnectionParams, TxDefault};
 use databasetui::db::types::*;
-use databasetui::db::{driver_for, CancelHandle, DbError, Session};
+use databasetui::db::{driver_for, open_session, CancelHandle, ConnectTarget, DbError, Session};
+use databasetui::secrets::{MemorySecretStore, Secrets};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, Connection};
 use tempfile::TempDir;
@@ -23,9 +25,15 @@ fn cfg(path: PathBuf) -> ConnectionConfig {
 }
 
 async fn open(path: PathBuf) -> Result<Box<dyn Session>, DbError> {
+    let target = ConnectTarget {
+        config: cfg(path),
+        database: None,
+        password: None,
+        timeout: Duration::from_secs(10),
+    };
     driver_for(DriverKind::Sqlite)
         .unwrap()
-        .connect(&cfg(path))
+        .connect(&target)
         .await
 }
 
@@ -220,7 +228,7 @@ const LONG_QUERY: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 
 async fn cancel_until_done<T>(handle: &CancelHandle, task: tokio::task::JoinHandle<T>) -> T {
     tokio::pin!(task);
     loop {
-        handle.cancel();
+        handle.cancel().await.unwrap();
         tokio::select! {
             res = &mut task => return res.unwrap(),
             _ = tokio::time::sleep(Duration::from_millis(50)) => {}
@@ -245,7 +253,7 @@ async fn cancel_after_drop_is_noop() {
     let (_d, s) = fixture().await;
     let h = s.cancel_handle();
     drop(s);
-    h.cancel();
+    assert_eq!(h.cancel().await, Ok(()));
 }
 
 #[tokio::test]
@@ -337,4 +345,113 @@ async fn session_reusable_after_execute_dropped_mid_stream() {
     }
     let (m, _) = run(&mut s, "SELECT count(*) FROM customers").await.unwrap();
     assert_eq!(rows(&m), vec![vec![Value::Int(2)]]);
+}
+
+#[tokio::test]
+async fn tx_state_follows_begin_commit() {
+    let (_d, mut s) = fixture().await;
+    assert_eq!(s.tx_state(), TxState::Idle);
+    run(&mut s, "BEGIN").await.unwrap();
+    assert_eq!(s.tx_state(), TxState::Open);
+    run(&mut s, "COMMIT").await.unwrap();
+    assert_eq!(s.tx_state(), TxState::Idle);
+
+    s.set_tx_mode(TxMode::Manual).await.unwrap();
+    run(&mut s, "INSERT INTO customers VALUES (9, 'Zé')")
+        .await
+        .unwrap();
+    assert_eq!(s.tx_state(), TxState::Open);
+    s.rollback().await.unwrap();
+    assert_eq!(s.tx_state(), TxState::Idle);
+    let (m, _) = run(&mut s, "SELECT count(*) FROM customers WHERE id = 9")
+        .await
+        .unwrap();
+    assert_eq!(rows(&m), vec![vec![Value::Int(0)]]);
+    // That SELECT opened a new transaction (manual mode); commit closes it.
+    assert_eq!(s.tx_state(), TxState::Open);
+    s.commit().await.unwrap();
+    assert_eq!(s.tx_state(), TxState::Idle);
+    // Commit and rollback without a transaction are no-ops.
+    s.commit().await.unwrap();
+    s.rollback().await.unwrap();
+    assert_eq!(s.tx_state(), TxState::Idle);
+
+    // The user's own transaction control is never wrapped in a BEGIN.
+    run(&mut s, "BEGIN").await.unwrap();
+    assert_eq!(s.tx_state(), TxState::Open);
+    run(&mut s, "INSERT INTO customers VALUES (10, 'Lu')")
+        .await
+        .unwrap();
+    run(&mut s, "COMMIT").await.unwrap();
+    assert_eq!(s.tx_state(), TxState::Idle);
+
+    // Back in autocommit: statements commit on their own.
+    s.set_tx_mode(TxMode::Auto).await.unwrap();
+    run(&mut s, "DELETE FROM customers WHERE id = 10")
+        .await
+        .unwrap();
+    assert_eq!(s.tx_state(), TxState::Idle);
+}
+
+#[tokio::test]
+async fn manual_mode_leaves_vacuum_and_pragma_outside_transactions() {
+    let (_d, mut s) = fixture().await;
+    s.set_tx_mode(TxMode::Manual).await.unwrap();
+    run(&mut s, "VACUUM").await.unwrap();
+    run(&mut s, "PRAGMA foreign_keys = ON").await.unwrap();
+    assert_eq!(s.tx_state(), TxState::Idle);
+}
+
+#[tokio::test]
+async fn syntax_error_has_byte_position() {
+    let (_d, mut s) = fixture().await;
+    // Byte offsets, not char counts: "ação" is 4 chars and 6 bytes.
+    // SQLite reports an unfinished statement without a token; the
+    // position is then the end of the text.
+    let cases = [
+        ("select ação from", 18),
+        ("\n  select ação from  ", 21),
+        ("select ação, from customers", 15),
+        ("  select ação, from customers", 17),
+    ];
+    for (sql, want) in cases {
+        match run(&mut s, sql).await {
+            Err(DbError::Query { position, .. }) => assert_eq!(position, Some(want), "{sql:?}"),
+            other => panic!("{sql:?}: unexpected {other:?}"),
+        }
+    }
+    assert_eq!(&"select ação, from customers"[15..19], "from");
+    // An error that is not about a token has no position.
+    run(&mut s, "CREATE TABLE u(a INTEGER UNIQUE)")
+        .await
+        .unwrap();
+    run(&mut s, "INSERT INTO u VALUES (1)").await.unwrap();
+    match run(&mut s, "INSERT INTO u VALUES (1)").await {
+        Err(DbError::Query { position, .. }) => assert_eq!(position, None),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn open_session_password_modes_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true)
+        .connect()
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+    let secrets = Secrets::new(Arc::new(MemorySecretStore::new()));
+    let mut s = open_session(&cfg(path), None, &secrets, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(s.server_version().product, Product::Sqlite);
+    assert!(!s.server_version().below_minimum());
+    assert_eq!(s.cancel_retry(), Some(Duration::from_millis(50)));
+    let (m, _) = run(&mut s, "SELECT 1").await.unwrap();
+    assert_eq!(rows(&m), vec![vec![Value::Int(1)]]);
 }

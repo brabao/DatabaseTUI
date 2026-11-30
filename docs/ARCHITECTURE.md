@@ -185,17 +185,23 @@ Drivers sit behind a common interface, which also allows ADBC/ODBC drivers later
 #[async_trait]
 pub trait Driver: Send + Sync {
     fn kind(&self) -> DriverKind;
-    async fn connect(&self, cfg: &ConnectionConfig) -> Result<Box<dyn Session>>;
+    // `ConnectTarget`: the saved connection, database, resolved password, timeout.
+    async fn connect(&self, target: &ConnectTarget) -> Result<Box<dyn Session>>;
 }
 
 #[async_trait]
 pub trait Session: Send {
     async fn execute(&mut self, sql: &str, sink: RowSink) -> Result<ExecSummary>;
-    fn cancel_handle(&self) -> CancelHandle;
+    fn cancel_handle(&self) -> CancelHandle; // async `cancel()`
+    fn tx_state(&self) -> TxState;
+    async fn commit(&mut self) -> Result<()>;
     async fn list_tables(&mut self, schema: &str) -> Result<Vec<TableInfo>>;
-    // ... see the spec for the complete list
+    // ... see `src/db/mod.rs` for the complete list
 }
 ```
+
+Every connection the app opens goes through `db::open_session`, which resolves the
+password (`secrets`) and bounds connecting by the connect timeout.
 
 Values arrive as a neutral `Value` type; unmapped database types become text and never
 make a query fail.
