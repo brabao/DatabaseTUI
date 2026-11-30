@@ -8,10 +8,10 @@ section numbers below refer to it.
 
 | Module | Responsibility |
 |---|---|
-| `app` | The `App` state machine: tabs, layout and focus, the action table (`app::keys`, the source of dispatch, help, palette and status bar), running statements, result tabs (`app::results`), the history writer task, session restore and the persistence task (`app::persist`), drawing |
-| `ui` | Panel widgets and their navigation (Files, Databases tree, Result grid, Output, tabs bar, status bar, find bar, panel input line), modals (including the command palette, the copy/export dialogs and the text viewer), theme |
-| `editor` | Rope buffer, cursor, selection, undo/redo, the standard keymap (`editor::keymap`), the highlighted view, find/replace (`editor::search`, regex-based; `editor::find`, the find bar state) and `.editorconfig` rules (`editor::editorconfig`) |
-| `fuzzy` | Fuzzy matching and accent/case folding (`fuzzy::fold`), used by the command palette and the Output search |
+| `app` | The `App` state machine: tabs, layout and focus, the action table (`app::keys`, the source of dispatch, help, palette and status bar), the panel navigation layer (`app::nav`), the glue to the vim engine (`app::vim`), running statements, result tabs (`app::results`), the history writer task, session restore and the persistence task (`app::persist`), drawing |
+| `ui` | Panel widgets and their navigation (Files, Databases tree, Result grid, Output, tabs bar, status bar, find bar, the vim command line `ui::cmdline`, the panel input line `ui::input_line`), modals (including the command palette, the copy/export dialogs and the text viewer), theme |
+| `editor` | Rope buffer, cursor, selection, undo/redo with undo groups, the standard keymap (`editor::keymap`), the vim keymap (`editor::vim`), the highlighted view, find/replace (`editor::search`, regex-based; `editor::find`, the find bar state) and `.editorconfig` rules (`editor::editorconfig`) |
+| `fuzzy` | Fuzzy matching and accent/case folding (`fuzzy::fold`), used by the command palette, the Output search, the tree filters and the grid search |
 | `clipboard` | Internal clipboard, OSC 52 sequences (1,000,000 base64 byte cap) and the `arboard` system clipboard on its own thread |
 | `sql` | Tolerant lexer (highlighting), statement splitting, "statement under the cursor", classification |
 | `db` | `Driver`/`Session` traits, neutral types, the per-tab session worker (`db::worker`), one file per driver |
@@ -21,7 +21,7 @@ section numbers below refer to it.
 | `output` | Execution history: the `history.sqlite` store and the Output panel state |
 | `session` | Shape of `session.toml` (open tabs, connections, cursors, panels), loading and serializing it |
 | `workspace` | Sandboxed SQL folder: listing and file I/O |
-| `config` | Saved connections, `config.toml` settings (`config::settings`) and the file-to-connection index (`config::file_connections`) |
+| `config` | Saved connections, `config.toml` settings (`config::settings`, including `keymap`) and the file-to-connection index (`config::file_connections`) |
 | `paths` | Config, data and workspace directories (`DATABASETUI_HOME` override), user-typed paths |
 | `i18n` | Locales (`en`, `pt-BR`) and message lookup |
 
@@ -38,17 +38,90 @@ only with `Ctrl`/`Alt`) and the `CONTROL` and `ALT` bits are equal; `SHIFT` is i
 command palette read the same table (`Action::title`, `keys_label`). A panel action run
 from the palette shows and focuses its panel and acts on its selection.
 
-Keys reach the app in this order: an open modal; the input line of the focused panel
-while it is being edited (`ui::input_line::LineInput`: the Output search); the editor's
-find bar; the vim command line while open; the action table; then the vim engine (editor)
-or the navigation layer (panels). `app::nav` turns keys into `Nav` moves (`NavKeys`,
-listed for the help and the README in `NAV_HELP`), and each panel applies them with its
-own `nav` (`FilesPanelState`, `DbTree`, `GridState`, `OutputPanelState`). Leaving a panel
-ends the editing of its input line and keeps the text.
+Actions without a shortcut (today only `ToggleKeymap`) are listed in
+`Action::PALETTE_ONLY`: the palette shows them, and the table must not bind them.
+
+### Key routing
+
+`App::on_key` gives every key to the first of these that takes it:
+
+1. an open modal (dialogs, the palette, the help);
+2. the input line of the focused panel while it is being edited
+   (`ui::input_line::LineInput`: the Output search, the Files and Databases filters, the
+   grid search);
+3. `Esc` with a tree filter or grid search applied (not being edited): it clears it, in
+   both keymaps, before `Esc` can mean anything else;
+4. the editor's find bar (`Ctrl+F` / `Ctrl+H` exist in both keymaps);
+5. the vim command line (`:`, `/`, `?`) while it is open; it hands back F keys and the
+   `Ctrl`/`Alt` chords it does not use (`NotHandled`), so they reach the table;
+6. the action table (`action_for`);
+7. with the editor focused, the vim engine (vim keymap) or `editor::keymap` (standard);
+   with a panel focused, the navigation layer.
+
+The table comes before the vim engine on purpose: every global shortcut has `Ctrl`, `Alt`
+or an F key and works in any vim mode or pending state, insert included, so `Ctrl+W`,
+`Ctrl+H`, `Ctrl+F` and `Ctrl+T` keep their app meaning in insert mode. The engine only
+uses chords the table leaves free (`Ctrl+r`, `Ctrl+v`, `Ctrl+d`, `Ctrl+u`, `Ctrl+c`).
+A shortcut taken in the middle of an insert keeps it one undo step: the group belongs to
+the tab's buffer, so switching to another tab and back continues the same insert, and a
+keymap switch closes it as one step (`Vim::reset`, which never replicates a half-typed
+block insert onto the other lines).
+
+`app::nav` turns keys into `Nav` moves (`NavKeys::translate`: arrows, `PgUp`/`PgDn`,
+`Home`/`End` and `Ctrl+Home`/`Ctrl+End` in both keymaps, plus `h j k l`, `gg`, `G`,
+`{n}G`, `0`, `^`, `$`, `Ctrl+d`/`Ctrl+u` and counts with vim), listed for the help and
+the README in `NAV_HELP`. Each panel applies them with its own `nav`
+(`FilesPanelState`, `DbTree`, `GridState`, `OutputPanelState`). `NavKeys` keeps the
+pending count or `g` between keys and is reset whenever a key goes elsewhere or the focus
+changes. Leaving a panel ends the editing of its input line and keeps the text.
 
 To add a shortcut: add an `Action` variant (and to `Action::ALL` and `Action::title`), add
 a `Binding`, handle it in `dispatch`, and update the README tables
-(`tests/readme_shortcuts*.rs` fail when they drift from the table and `NAV_HELP`).
+(`tests/readme_shortcuts*.rs` fail when they drift from the table, `NAV_HELP` and
+`VIM_HELP`).
+
+## Vim mode (spec §7.7)
+
+`editor::vim` is a pure layer over `Buffer`: it depends only on the buffer,
+`editor::search`, `i18n` and crossterm's key events, and does no I/O.
+
+- `Vim` is the per-tab state (`EditorTab.vim`): the mode, the keys of the command being
+  typed, the visual anchor and the last visual selection (for `gv` and `'<`/`'>`), the
+  command line and the highlight cache. `VimShared` (`App.vim`) holds what vim shares
+  between windows: the unnamed register, the last change for `.`, the last `f`/`t`, the
+  last search and whether its matches are highlighted.
+- `Vim::handle_key(&mut VimShared, &mut Buffer, KeyEvent, &VimContext) -> VimOutcome`
+  applies one key. Whatever needs the app comes back as a `VimOutcome`: `Copied` (to the
+  clipboard), `Paste(PasteRequest)` (read the clipboard, then `Vim::apply_paste`; the
+  request carries the buffer version, and a stale paste is dropped), `Run`, `Ex` (`:w`,
+  `:q`, `:wq`, `:x`, `:e`), `Info` / `Error` (status bar). `app::vim` carries them out.
+- Submodules: `motion` (motions and their exclusive/inclusive/linewise kind), `ops`
+  (operators, the register, put), `textobj`, `visual`, `block` (visual block geometry
+  and the replicated insert), `search` (vim patterns to `SearchQuery`, windowed search,
+  highlight of the lines on screen), `cmdline` and `ex` (the `:` parser and `:s`), and
+  `notation` (`keys("d2w<Esc>")`, also used to show pending keys).
+- Tests are tables of "text with a `|` cursor + keys → expected text with cursor"
+  (`editor::vim::tests`, `case(start, keys, want)` and `run`), including
+  `edge_cases_never_panic`, which runs every motion and operator from every position of
+  awkward texts (empty, one line, tabs, `ação`, `東京`). App-level flows live in
+  `tests/vim_flow.rs` with `TestApp::vim()` and `TestApp::keys("…")` from
+  `tests/common/app.rs`.
+- The mode label and pending keys go to the status bar and the editor border
+  (`App::vim_status`); `App::cursor_shape` picks the terminal cursor (block, bar,
+  underline or the terminal's own), which `main.rs` sets with `SetCursorStyle` after a
+  draw and restores on exit.
+
+### Undo groups
+
+`Buffer::begin_group` / `end_group` (nestable) make every edit in between one undo step;
+an empty group adds none, and `undo`/`redo` close an open group first. Each step keeps
+the cursor and selection it started from, so `undo` restores the selection (in the
+standard keymap too) and `undo_step` / `redo_step` say where the step starts (vim's `u`
+puts the cursor there). Vim opens a group at the first key of a change and closes it when
+it is back in normal mode: a command and the insert it opened, a `.`, a `:s` and a block
+insert with its copies are each one step. Typing outside groups still merges into one
+step per run of typing, and a save inside a group (its `.editorconfig` fixes) stays in
+that step.
 
 ## Persistence flow
 
@@ -75,8 +148,7 @@ a `Binding`, handle it in `dispatch`, and update the README tables
 - State files are mode 0600 and the drafts directory 0700; an unreadable or corrupt state
   file never stops the app and is never overwritten without keeping a copy.
 
-Further modules (vim keymap, `format`, `plan`, `completion`, `ssh`) arrive in
-later milestones.
+Further modules (`format`, `plan`, `completion`, `ssh`) arrive in later milestones.
 
 ## Concurrency model (spec §7.3)
 

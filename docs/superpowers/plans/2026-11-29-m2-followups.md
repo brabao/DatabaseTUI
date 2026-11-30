@@ -13,11 +13,11 @@ These items came out of the M2 task reviews and the final whole-branch review. N
 - **File connections.** A stale `.tmp` remains if the rename fails. Bindings of files deleted outside the app stay in the index. Picking the same connection again rewrites the file.
 
 ## UX
-- **Output search** keeps editing after focus leaves the panel. AltGr characters (reported as Ctrl+Alt) cannot be typed into it. An empty filtered list shows "no queries executed yet". A tab filter stays after its tab is closed.
-- **Find bar**: the search origin is not updated after replace or undo; toggling an option moves the cursor back to the origin; `Ctrl+C` with the bar open copies the field, not the match (intentional, documented).
-- **Grid copy**: `Y` opens the dialog with no result; the selection anchor survives a new result; any exporter error during a copy is reported as "too large".
-- **Editor**: `insert_tab` counts char columns, not display columns, after a literal tab or a wide character.
-- **Palette**: the window with more than 12 matches is untested; long titles can wrap.
+- **Output search** keeps editing after focus leaves the panel. AltGr characters (reported as Ctrl+Alt) cannot be typed into it. An empty filtered list shows "no queries executed yet". A tab filter stays after its tab is closed. **Resolved in M3** except the tab filter: the search is a `LineInput` that stops editing when the focus leaves, types AltGr characters, and an empty filtered list says nothing matches.
+- **Find bar**: the search origin is not updated after replace or undo; toggling an option moves the cursor back to the origin; `Ctrl+C` with the bar open copies the field, not the match (intentional, documented). **Resolved in M3:** the origin follows a replace and an undo/redo, and toggling an option keeps the current match.
+- **Grid copy**: `Y` opens the dialog with no result; the selection anchor survives a new result; any exporter error during a copy is reported as "too large". **Resolved in M3** except the exporter error: `Y` without a result says there is nothing to copy, and a new result drops the anchor.
+- **Editor**: `insert_tab` counts char columns, not display columns, after a literal tab or a wide character. **Resolved in M3.**
+- **Palette**: the window with more than 12 matches is untested; long titles can wrap. **Resolved in M3** except the long titles: a test covers the window past 12 matches.
 
 ## Tests to add
 - History: partial `Append` → `Rows([], complete)` → `Done`, and a cut-short non-final query, as deterministic unit tests.
@@ -29,5 +29,5 @@ These items came out of the M2 task reviews and the final whole-branch review. N
 
 ## Housekeeping
 - The picker and help scroll math is duplicated in `ui/modal.rs`.
-- The help groups `Alt+←→↑↓` using a heuristic based on the `Alt+` label prefix.
+- The help groups `Alt+←→↑↓` using a heuristic based on the `Alt+` label prefix. **Resolved in M3:** the help groups actions by `Action::help_title`.
 - `arboard` adds duplicate crate versions (`hashbrown`, `foldhash`); `cargo deny` only warns.
