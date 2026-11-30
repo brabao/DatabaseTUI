@@ -1,7 +1,7 @@
 # M4 — Postgres, MySQL e MariaDB — Design
 
 Data: 2026-11-30
-Status: rascunho para aprovação
+Status: revisado (verificação do construtor feita), aguardando aprovação
 Spec geral: `docs/superpowers/specs/2026-11-28-databasetui-design.md` (§5, 7.3, 7.3.1, 7.4, 7.6, 7.12, 7.13, 7.16, 8)
 Roteiro: `docs/superpowers/plans/2026-11-28-roadmap.md` (linha M4)
 Pendências incluídas: `2026-11-28-m1-followups.md` (seção "M4") e o item "Exports: connect is not cancellable" de `2026-11-29-m2-followups.md`.
@@ -112,6 +112,13 @@ Texto que não converte vira `Other` com o texto original (nunca erro).
 Metadados e queries internas usam queries preparadas com parâmetros (nunca
 concatenação de identificadores).
 
+**Sessão igual à do cliente oficial.** No MySQL/MariaDB, o sqlx por padrão acrescenta
+`PIPES_AS_CONCAT` (e `NO_ENGINE_SUBSTITUTION`) ao `sql_mode` e força
+`time_zone='+00:00'`. Isso muda o significado de `||` e de `NOW()`/`TIMESTAMP`, então
+o driver desliga os dois e mantém os padrões do servidor. O `utf8mb4` continua, porque
+a conversão de texto depende dele. No Postgres, as opções são montadas campo a campo,
+sem ler variáveis `PG*` nem o `.pgpass` (ver §6.3).
+
 ### 6.2 Conexões, formulário e `connections.toml`
 
 `ConnectionParams::Network` ganha campos, todos com `#[serde(default)]` para que
@@ -167,10 +174,18 @@ transactions = "default"   # default | auto | manual   (default: manual se produ
 - Salvar o formulário com senha digitada grava no keyring (em background, com
   aviso se falhar: "a senha ficará só nesta sessão"); apagar a conexão apaga a
   senha.
-- `ConnectionConfig` nunca carrega senha; a senha viaja num tipo `Secret` cujo
-  `Debug`/`Display` imprimem `***` e que zera a memória ao ser descartado.
-  Mensagens de erro de driver passam por um filtro que remove a senha se o servidor
-  ecoá-la.
+- `ConnectionConfig` nunca carrega senha. A senha viaja num tipo `Secret`, cujo
+  `Debug`/`Display` imprimem `***` e que zera a memória ao ser descartado (crate
+  `zeroize`). Mensagens de erro de driver passam por um filtro que remove a senha
+  se o servidor ecoá-la.
+- **Requisito rígido:** a senha nunca é impressa, registrada em log, persistida ou
+  mostrada. **Melhor esforço:** zerar a memória, porque as opções de conexão do sqlx
+  guardam cópias comuns em `String` (limitação documentada). Por isso as opções do
+  sqlx nunca são formatadas com `Debug` em lugar nenhum; elas derivam `Debug`, e isso
+  imprimiria a senha.
+- `password = "none"` não envia senha e **ignora** `PGPASSWORD` e `.pgpass`
+  (`PgConnectOptions::new_without_pgpass`), para que o comportamento dependa só do
+  que está na conexão salva.
 
 ### 6.4 Drivers
 
@@ -197,12 +212,32 @@ timeout, filtro de segredo, conversão de texto em `Value`).
     connect (`CONNECTION_ID()`);
   - SQLite: continua `sqlite3_interrupt` reenviado a cada 50 ms, agora só enquanto
     a geração estiver viva.
-  As redes enviam **um** cancelamento por pedido (não a cada 50 ms); se o statement
-  não terminar em 5 s, um novo `F9` reenvia. Falha da conexão auxiliar aparece na
-  barra de status e a query continua rodando.
-- **Descartar uma página pendente** (nova execução na aba com resultado paginado):
-  nos bancos de rede, o worker cancela o statement no servidor antes de drenar o
-  resto do resultado, para nunca ler milhões de linhas só para jogá-las fora.
+  Nos bancos de rede vai **um** cancelamento por pedido, não um a cada 50 ms. Se o
+  statement não terminar em 5 s, um novo `F9` reenvia. Uma falha da conexão
+  auxiliar aparece na barra de status, e a query continua rodando.
+- **Um cancelamento nunca atinge o statement seguinte.** `pg_cancel_backend` e
+  `KILL QUERY` agem sobre o que estiver rodando quando o servidor os processa. Por
+  isso o worker **espera o cancelamento terminar** (timeout de 5 s) antes de
+  começar qualquer statement novo nessa sessão. Se a conexão auxiliar não responder
+  nesse prazo, o worker **fecha a conexão física** em vez de arriscar: isso é
+  reportado como `Disconnected { tx_lost }`, com aviso, e a próxima execução
+  reconecta. É um caso raro, e perder a conexão é preferível a cancelar o statement
+  errado.
+- **Liberar uma sessão com resultado pendente.** Isso acontece com uma nova execução
+  na aba enquanto há resultado paginado, com Commit/Rollback, com a troca de
+  database e com o corte da primeira página de um SELECT que não é o último
+  statement (R16). Hoje o worker só descarta o future, e o sqlx então lê o resto do
+  resultado antes da próxima query, que podem ser milhões de linhas. Regra:
+  - **sem transação aberta**, ou no **MySQL/MariaDB** (onde `KILL QUERY` desfaz só
+    o statement, não a transação), ou ao liberar para um **Rollback**: o worker
+    cancela no servidor e depois drena o que restou (rápido);
+  - **Postgres com transação aberta**, onde cancelar abortaria a transação inteira:
+    o worker **drena sem cancelar**, preservando o trabalho do usuário. A aba mostra
+    "descartando resultado…". Um `F9` nesse estado abre uma confirmação: cancelar
+    mesmo assim aborta a transação (`TX!`). Só segue com o sim do usuário.
+  Commit, Rollback e `UseDatabase` enfileirados atrás de um resultado pendente
+  liberam a sessão por essa regra e só depois rodam. Eles **não** ficam presos
+  esperando um `FetchMore`.
 - **Conexão caiu** (erro de E/S, servidor reiniciou, ociosidade): o driver
   classifica o erro como `DbError::ConnectionLost`; o worker reporta e termina; a
   aba volta ao estado "sem sessão" e a próxima execução reconecta. Se havia
@@ -267,8 +302,17 @@ paleta e atalhos (definidos no plano, sem conflitar com `BINDINGS`) oferecem
 - Postgres e SQLite: antes do primeiro statement de um run, se não houver
   transação aberta, o worker envia `BEGIN`. Statements de controle do usuário
   (`BEGIN`, `COMMIT`, …) seguem valendo.
-- MySQL/MariaDB: `SET autocommit = 0` na sessão (manual) / `= 1` (auto) — o
-  mecanismo nativo, que também cobre statements que o app não reconhece.
+- MySQL/MariaDB: `SET autocommit = 0` na sessão (manual) ou `= 1` (auto), o
+  mecanismo nativo do servidor, que também cobre statements que o app não
+  reconhece.
+- **Postgres: statements que não rodam dentro de transação** (`VACUUM`,
+  `CREATE/DROP/REINDEX … CONCURRENTLY`, `CREATE/DROP DATABASE`,
+  `CREATE/DROP TABLESPACE`, `ALTER SYSTEM`, `CLUSTER` sem tabela, entre outros; a
+  lista exata fica no plano, com testes). No modo manual e **sem** transação
+  aberta, o worker não envia o `BEGIN` antes deles: o statement roda sozinho e o
+  estado continua `Idle`. **Com** transação aberta, o app recusa o statement
+  antes de enviá-lo, com `tr(Msg::TxBlocksStatement)` ("faça commit ou rollback
+  antes"), para que um erro previsível não aborte o trabalho do usuário.
 - Voltar para Auto com transação aberta pede confirmação: Commit, Rollback ou
   cancelar a troca.
 
@@ -290,9 +334,22 @@ que pode dar commit).
     modo manual, onde a próxima instrução reabre);
   - modo manual MySQL: qualquer statement bem-sucedido que não seja
     COMMIT/ROLLBACK/commit implícito → `Open`;
-  - `CALL`, `DO` e blocos anônimos com estado `Idle` no modo auto → continua
-    `Idle`; com `Open` → `Unknown`.
+  - Postgres: `CALL`/`DO` são determinísticos. Dentro de um bloco de transação, uma
+    procedure não pode fazer commit; fora dele, não pode deixar uma transação
+    aberta. Logo, o estado não muda.
   - **Erros de conexão perdida** → `Idle` com `tx_lost`.
+- **Sincronizar com o servidor quando o acompanhamento não basta.** O `Tracker`
+  continua puro e diz quando o estado ficou incerto. Nesses casos, o worker faz
+  **uma** consulta curta logo depois do statement, na mesma sessão, antes de
+  reportar:
+  - MySQL/MariaDB, depois de `CALL`, `SET` que mencione `autocommit` e `USE`:
+    `SELECT @@autocommit, DATABASE()`, mais `@@in_transaction` no MariaDB, que a
+    tem. `@@autocommit` mudado pelo usuário troca o modo da aba (Auto/Manual) e o
+    indicador. `DATABASE()` diferente atualiza a database da aba (rótulo, chave de
+    metadados, arquivo lembrado). No **MySQL**, que não tem `@@in_transaction`,
+    `CALL` com estado incerto vira `Unknown` (`TX?`), e fechar a aba pergunta;
+  - Postgres: nenhuma consulta é necessária (o `USE` não existe; trocar de
+    database é sempre uma sessão nova).
 - Indicador no cabeçalho do editor e no rótulo da aba: `TX` (aberta), `TX!`
   (Failed, cor de erro), `TX?` (Unknown), e `MANUAL` (modo manual sem transação
   aberta, discreto).
@@ -325,10 +382,15 @@ desfaz a transação.
 
 - A UI guarda, por statement do run, o **offset em bytes** dele no buffer e a
   versão do buffer no envio.
-- Posição do erro por engine: Postgres usa `position` do `DbError` (1-based, em
-  caracteres) e `internal_position` quando houver; MySQL/MariaDB extraem `at line N`
-  da mensagem (posição = início da linha N do statement); SQLite usa
-  `sqlite3_error_offset` (disponível na versão embutida).
+- Posição do erro por engine:
+  - Postgres usa `position` (1-based, em caracteres do statement). A
+    `internal_position` é ignorada, porque aponta para uma query interna (o corpo
+    de uma função), não para o texto do editor;
+  - MySQL/MariaDB extraem `at line N` da mensagem (posição = início da linha N do
+    statement);
+  - SQLite usa `sqlite3_error_offset`, lido do handle bruto logo depois da falha, em
+    **melhor esforço**: se o sqlx tiver feito outra chamada que limpou o offset, o
+    erro fica sem posição. Um teste confirma o caso comum (erro de sintaxe).
 - O histórico guarda (offset do statement, posição do erro, chave da aba). No
   Output, `Enter` numa entrada de erro (ação "ir para o erro") ativa a aba e põe o
   cursor no ponto do erro **se** o texto do statement ainda estiver naquele offset;
@@ -402,8 +464,13 @@ texto, cancelamento por geração, rastreamento de transação), `CONTRIBUTING.m
 
 Todas as deste documento, com destaque para: sqlx com protocolo de texto; TLS
 `prefer` por padrão; senha `keyring|ask|none`; cancelamento por conexão auxiliar
-amarrado a geração; `TX` por acompanhamento de statements (real no SQLite) com
-estados `Failed`/`Unknown`; MySQL manual via `SET autocommit = 0`; `:q!` faz
+amarrado a geração e aguardado antes do próximo statement (conexão fechada se o
+cancelamento travar); Postgres com transação aberta drena o resultado em vez de
+cancelar; sem `BEGIN` automático para statements que não rodam em transação; `TX`
+por acompanhamento de statements (real no SQLite) com estados `Failed`/`Unknown` e
+sincronização com o servidor no MySQL/MariaDB depois de `CALL`/`SET`/`USE`; sessão
+MySQL com os padrões do servidor (sem `PIPES_AS_CONCAT` nem fuso forçado); senha
+nunca exibida (zerar memória é melhor esforço); MySQL manual via `SET autocommit = 0`; `:q!` faz
 rollback; o cursor só vai ao erro quando pedido no Output; produção confirma
 `DELETE`/`UPDATE` sem `WHERE` de topo, `DROP` e `TRUNCATE`; integração pulada sem
 Docker.
