@@ -238,8 +238,19 @@ pub struct EditorTab {
     pub database: Option<String>,
     /// Transaction state of the tab's session, as last reported.
     pub tx: TxState,
-    /// Transaction mode of the tab's session, as last reported.
+    /// Transaction mode of the tab's session, as last reported; without a
+    /// session, the mode the next one starts in (the connection's initial
+    /// mode, unless [`EditorTab::chosen_mode`] says otherwise).
     pub tx_mode: TxMode,
+    /// The mode the user chose (palette) for the next session on this
+    /// connection id, before one exists. Ignored on another connection.
+    pub chosen_mode: Option<(String, TxMode)>,
+    /// The database the session reported it is in (`Connected`,
+    /// `DatabaseChanged`), which `database` may leave unnamed (`None`).
+    pub session_database: Option<String>,
+    /// The database of a `UseDatabase` sent and not answered yet: the tab
+    /// takes it when the session confirms (`TxDone`).
+    pub use_pending: Option<String>,
     /// The session is reading a pending result to its end without
     /// cancelling it (`Draining`), until the run or command ends.
     pub draining: bool,
@@ -301,6 +312,9 @@ impl EditorTab {
             database: None,
             tx: TxState::Idle,
             tx_mode: TxMode::Auto,
+            chosen_mode: None,
+            session_database: None,
+            use_pending: None,
             draining: false,
             session: None,
             results: ResultTabs::default(),
@@ -384,9 +398,17 @@ impl EditorTab {
         self.fetching = false;
         self.draining = false;
         self.tx = TxState::Idle;
-        // Task 14: the next session starts in the connection's initial
-        // mode; until then every session starts in autocommit.
-        self.tx_mode = TxMode::Auto;
+        self.session_database = None;
+        self.use_pending = None;
+        // The next session starts in the connection's initial mode, which
+        // the app puts in `tx_mode` (it knows the connection).
+        self.chosen_mode = None;
+    }
+
+    /// Whether the tab's session has a transaction that closing it would
+    /// end: open, failed or unknown.
+    pub fn has_open_tx(&self) -> bool {
+        self.session.is_some() && self.tx != TxState::Idle
     }
 
     /// Stops the worker (if any) and forgets the run state. The worker

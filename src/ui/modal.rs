@@ -15,6 +15,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wi
 
 use crate::app::keys::{keys_label, Action, Chord, Keymaps, PanelScope, Scope, BINDINGS, VIM_HELP};
 use crate::app::nav::NAV_HELP;
+use crate::app::tx::AfterTx;
 use crate::config::connections::{
     ConnectionConfig, ConnectionParams, PasswordMode, TlsMode, TxDefault,
 };
@@ -39,6 +40,12 @@ pub enum ModalAction {
     DeleteConnection(String),
     /// Run this export, replacing the existing destination file.
     Export(ExportRequest),
+    /// Cancel the result tab `u64` is draining, aborting its open
+    /// transaction (`ConfirmAbortTx`).
+    AbortTx(u64),
+    /// Run tab `u64` again, cancelling its running statement and aborting
+    /// its open transaction.
+    RunAbortingTx(u64),
 }
 
 /// What a text prompt does with its input.
@@ -608,6 +615,17 @@ pub enum Modal {
         error: Option<String>,
         /// The password typed so far; drawn as one `•` per character.
         input: PasswordInput,
+    },
+    /// Tab `tab` has an open (failed, unknown) transaction and `then`
+    /// would end it (plan decision 8): `C` commits, `R` rolls back, and
+    /// `then` goes on once that succeeded; `Esc` gives `then` up.
+    TxClose {
+        /// Id of the tab with the transaction.
+        tab: u64,
+        /// Its title, for the question.
+        tab_title: String,
+        /// What waits for the transaction to end.
+        then: AfterTx,
     },
 }
 
@@ -1204,6 +1222,12 @@ pub enum ModalOutcome {
     /// Connect with the password typed in the password dialog (the app
     /// takes it from the dialog, which is still open).
     SubmitPassword,
+    /// Commit the transaction of the [`Modal::TxClose`] (the app takes the
+    /// dialog's tab and action from it, still open).
+    TxCommit,
+    /// Roll back the transaction of the [`Modal::TxClose`] (as
+    /// [`ModalOutcome::TxCommit`]).
+    TxRollback,
 }
 
 fn edit_text(s: &mut String, key: &KeyEvent) -> bool {
@@ -1243,6 +1267,11 @@ impl Modal {
         match self {
             Modal::Confirm { on_yes, .. } => match key.code {
                 KeyCode::Enter => ModalOutcome::Confirmed(on_yes.clone()),
+                _ => ModalOutcome::Stay,
+            },
+            Modal::TxClose { .. } => match key.code {
+                KeyCode::Char('c' | 'C') => ModalOutcome::TxCommit,
+                KeyCode::Char('r' | 'R') => ModalOutcome::TxRollback,
                 _ => ModalOutcome::Stay,
             },
             Modal::Prompt {
@@ -1431,6 +1460,12 @@ impl ModalView<'_> {
             Modal::Confirm { message, .. } => {
                 // Border and padding take 4 columns; one blank row below.
                 let lines = text_cols(message).div_ceil(56).clamp(1, 12);
+                (60, lines + 3)
+            }
+            Modal::TxClose { tab_title, .. } => {
+                let lines = text_cols(&tx_close_message(tab_title))
+                    .div_ceil(56)
+                    .clamp(1, 12);
                 (60, lines + 3)
             }
             Modal::Prompt { .. } => (60, 5),
@@ -1626,6 +1661,7 @@ impl Widget for ModalView<'_> {
             Modal::Password { conn_name, .. } => {
                 crate::i18n::trf(Msg::PasswordTitle, &[("name", conn_name)])
             }
+            Modal::TxClose { .. } => tr(Msg::TxCloseTitle).into(),
         };
         let hint = match self.modal {
             Modal::Confirm { .. } => tr(Msg::ConfirmHint),
@@ -1639,6 +1675,7 @@ impl Widget for ModalView<'_> {
             Modal::Export(_) => tr(Msg::ExportHint),
             Modal::TextView(_) => tr(Msg::TextViewHint),
             Modal::Password { .. } => tr(Msg::PasswordHint),
+            Modal::TxClose { .. } => tr(Msg::TxCloseHint),
         };
         Clear.render(rect, buf);
         let block = Block::default()
@@ -1659,6 +1696,9 @@ impl Widget for ModalView<'_> {
         let text = Style::default().fg(t.text);
         let lines: Vec<Line> = match self.modal {
             Modal::Confirm { message, .. } => vec![Line::styled(message.clone(), text)],
+            Modal::TxClose { tab_title, .. } => {
+                vec![Line::styled(tx_close_message(tab_title), text)]
+            }
             Modal::Prompt { input, .. } => vec![Line::styled(input.clone(), text)],
             Modal::ConnectionForm(f) => form_lines(f, t),
             Modal::ConnectionPicker { selected } => {
@@ -1763,6 +1803,11 @@ impl Widget for ModalView<'_> {
             .scroll((scroll, 0))
             .render(inner, buf);
     }
+}
+
+/// The question of the [`Modal::TxClose`] about the tab titled `tab`.
+fn tx_close_message(tab: &str) -> String {
+    crate::i18n::trf(Msg::TxCloseMessage, &[("tab", &tab)])
 }
 
 /// Width of the password dialog.

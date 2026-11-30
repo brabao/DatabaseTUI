@@ -5,6 +5,7 @@ mod common;
 use crossterm::event::{KeyCode, KeyModifiers};
 use databasetui::app::layout::Focus;
 use databasetui::config::settings::Keymap;
+use databasetui::db::types::TxState;
 use databasetui::editor::vim::{CursorShape, Mode};
 use databasetui::i18n::{tr, trf, Msg};
 use databasetui::ui::modal::Modal;
@@ -890,4 +891,39 @@ fn a_count_before_a_table_action_is_discarded() {
     t.keys("<Esc>");
     assert!(t.app.modal().is_none());
     assert!(!pending_shown(&mut t).starts_with('3'));
+}
+
+#[test]
+fn force_quit_rolls_back() {
+    let mut t = TestApp::vim();
+    // The transaction lives in a second tab, so `:q!` closes only it.
+    t.keys("<C-t>");
+    t.pick_connection();
+    t.keys("ibegin;<Esc>");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the transaction", TIMEOUT, |a| {
+        a.tabs().active().tx == TxState::Open && a.tabs().active().running.is_none()
+    });
+    t.keys("oinsert into customers values (3, 'Cid');<Esc>");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the insert", TIMEOUT, |a| {
+        a.tabs().active().running.is_none()
+    });
+    assert_eq!(t.app.tabs().active().tx, TxState::Open);
+    assert_eq!(t.app.tabs().len(), 2);
+    // `:q` asks about the transaction.
+    t.keys(":q<CR>");
+    assert!(
+        matches!(t.app.modal(), Some(Modal::TxClose { .. })),
+        "{:?}",
+        t.app.modal()
+    );
+    t.plain(KeyCode::Esc);
+    assert_eq!(t.app.tabs().len(), 2);
+    // `:q!` rolls back and closes without asking.
+    t.keys(":q!<CR>");
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    assert_eq!(t.app.tabs().len(), 1);
+    t.wait_write_lock_free();
+    assert_eq!(t.customers_named("Cid"), 0);
 }

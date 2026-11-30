@@ -6,9 +6,10 @@
 
 use super::keys::Action;
 use super::layout::Focus;
+use super::tx::AfterTx;
 use super::{App, PendingConnect};
 use crate::config::connections::{ConnectionConfig, ConnectionParams};
-use crate::db::types::{DriverKind, TxMode, TxState};
+use crate::db::types::{DriverKind, TxMode};
 use crate::db::worker::{
     spawn_session, MetadataRequest, MetadataResponse, SessionCommand, SessionEvent, SessionHandle,
     SessionId, SessionSpec,
@@ -38,6 +39,13 @@ impl App {
         let Some(cfg) = self.store.connections.get(index).cloned() else {
             return;
         };
+        let tab = self.tabs.active();
+        if tab.connection_id.as_deref() != Some(cfg.id.as_str()) && tab.has_open_tx() {
+            // Another connection ends the session: its transaction first.
+            let id = tab.id;
+            let _ = self.after_tx(id, AfterTx::SwitchConnection(index));
+            return;
+        }
         if cfg.kind == DriverKind::Sqlite {
             self.use_connection(&cfg.id, None);
         } else {
@@ -122,24 +130,30 @@ impl App {
     /// connection closes its session; a new database closes it too
     /// (PostgreSQL, whose sessions are bound to one database) or is made
     /// current in it (MySQL/MariaDB `USE`, after which the tab follows the
-    /// session's `DatabaseChanged`). Then runs the tab when the picker was
-    /// opened by `F5`.
+    /// session). The database the session is already in changes nothing
+    /// but the tab's label. A transaction in the way is asked about first
+    /// ([`AfterTx`]). Then runs the tab when the picker was opened by `F5`.
     pub(super) fn use_connection(&mut self, conn: &str, database: Option<String>) {
         let Some(cfg) = self.store.get(conn).cloned() else {
             return;
         };
         let tab = self.tabs.active();
         let same_conn = tab.connection_id.as_deref() == Some(conn);
-        let changes = !same_conn || tab.database != database;
-        if changes && tab.session.is_some() && tab.tx != TxState::Idle {
-            // Never switch away from an open transaction silently. Task 14
-            // asks instead: `Modal::TxClose` with
-            // `AfterTx::SwitchConnection` / `AfterTx::SwitchDatabase`.
-            self.run_after_pick = false;
-            self.set_status(tr(Msg::TxBlocksSwitch), MessageLevel::Warning);
+        // The session may be in the database without the tab naming it.
+        let session_there =
+            tab.session.is_some() && database.is_some() && tab.session_database == database;
+        let changes = !same_conn || (tab.database != database && !session_there);
+        let active = tab.id;
+        if changes && tab.has_open_tx() {
+            let then = if same_conn {
+                AfterTx::SwitchDatabase(database)
+            } else {
+                let i = self.store.connections.iter().position(|c| c.id == conn);
+                AfterTx::SwitchConnection(i.unwrap_or_default())
+            };
+            let _ = self.after_tx(active, then);
             return;
         }
-        let active = tab.id;
         if !same_conn {
             self.close_sessions(|t| t.id == active);
             let tab = self.tabs.active_mut();
@@ -147,6 +161,8 @@ impl App {
             tab.database = database;
         } else if changes {
             self.switch_database(&cfg, database);
+        } else if session_there {
+            self.tabs.active_mut().database = database;
         }
         let tab = self.tabs.active();
         if let Some(path) = tab.path.clone() {
@@ -168,8 +184,11 @@ impl App {
             _ => None,
         };
         match use_in_session {
-            // The tab follows once the session reports `DatabaseChanged`.
-            Some((s, db)) => s.send(SessionCommand::UseDatabase(db)),
+            // The tab follows once the session confirms (`TxDone`).
+            Some((s, db)) => {
+                s.send(SessionCommand::UseDatabase(db.clone()));
+                self.tabs.active_mut().use_pending = Some(db);
+            }
             // PostgreSQL opens the next session in the new database (as
             // does MySQL to go back to the connection's default, which
             // `USE` cannot do).

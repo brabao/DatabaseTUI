@@ -314,8 +314,9 @@ impl Product {
         }
     }
 
-    /// Oldest supported version, if the product has one.
-    fn minimum(self) -> Option<(u32, u32, u32)> {
+    /// The oldest supported version as `(major, minor, patch)`; `None`
+    /// for SQLite, which has no minimum.
+    pub fn minimum(self) -> Option<(u32, u32, u32)> {
         match self {
             Product::Sqlite => None,
             Product::Postgres => Some((13, 0, 0)),

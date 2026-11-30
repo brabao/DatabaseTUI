@@ -19,6 +19,10 @@ pub enum Action {
     Run,
     /// Cancel the running statement.
     Cancel,
+    /// Commit the active tab's transaction.
+    Commit,
+    /// Roll back the active tab's transaction.
+    Rollback,
     /// Open the connection picker.
     ChooseConnection,
     /// Open a new console tab.
@@ -120,6 +124,9 @@ pub enum Action {
     /// Switch the editor between the standard and the vim keymap (palette
     /// only).
     ToggleKeymap,
+    /// Switch the active tab between autocommit and manual transactions
+    /// (palette only).
+    ToggleTxMode,
 }
 
 impl Action {
@@ -127,6 +134,8 @@ impl Action {
     pub const ALL: &'static [Action] = &[
         Action::Run,
         Action::Cancel,
+        Action::Commit,
+        Action::Rollback,
         Action::ChooseConnection,
         Action::NewConsole,
         Action::CloseTab,
@@ -177,10 +186,11 @@ impl Action {
         Action::Find,
         Action::Replace,
         Action::ToggleKeymap,
+        Action::ToggleTxMode,
     ];
 
     /// Actions with no shortcut, reached from the command palette only.
-    pub const PALETTE_ONLY: &'static [Action] = &[Action::ToggleKeymap];
+    pub const PALETTE_ONLY: &'static [Action] = &[Action::ToggleKeymap, Action::ToggleTxMode];
 
     /// Description in the help and the README, where related actions share
     /// one row: the focus cycle (`Tab / Shift+Tab`) and the focus moves
@@ -201,6 +211,8 @@ impl Action {
         match self {
             Action::Run => Msg::KeyRun,
             Action::Cancel => Msg::KeyCancel,
+            Action::Commit => Msg::KeyCommit,
+            Action::Rollback => Msg::KeyRollback,
             Action::ChooseConnection => Msg::KeyConnection,
             Action::NewConsole => Msg::KeyNewConsole,
             Action::CloseTab => Msg::KeyCloseTab,
@@ -251,6 +263,7 @@ impl Action {
             Action::Find => Msg::KeyFind,
             Action::Replace => Msg::KeyReplace,
             Action::ToggleKeymap => Msg::KeyToggleKeymap,
+            Action::ToggleTxMode => Msg::KeyToggleTxMode,
         }
     }
 }
@@ -423,6 +436,8 @@ pub const BINDINGS: &[Binding] = &[
         Scope::Global,
     ),
     bind(Action::Cancel, &[key(KeyCode::F(9))], Scope::Global),
+    bind(Action::Commit, &[key(KeyCode::F(7))], Scope::Global),
+    bind(Action::Rollback, &[key(KeyCode::F(8))], Scope::Global),
     bind(
         Action::ChooseConnection,
         &[key(KeyCode::F(6))],
@@ -689,6 +704,8 @@ mod tests {
         match a {
             Action::Run
             | Action::Cancel
+            | Action::Commit
+            | Action::Rollback
             | Action::ChooseConnection
             | Action::NewConsole
             | Action::CloseTab
@@ -738,7 +755,8 @@ mod tests {
             | Action::CommandPalette
             | Action::Find
             | Action::Replace
-            | Action::ToggleKeymap => assert!(Action::ALL.contains(&a), "{a:?}"),
+            | Action::ToggleKeymap
+            | Action::ToggleTxMode => assert!(Action::ALL.contains(&a), "{a:?}"),
         }
     }
 
@@ -793,6 +811,7 @@ mod tests {
             assert!(Action::ALL.contains(a), "{a:?}");
         }
         assert!(Action::PALETTE_ONLY.contains(&Action::ToggleKeymap));
+        assert!(Action::PALETTE_ONLY.contains(&Action::ToggleTxMode));
     }
 
     #[test]
@@ -809,6 +828,9 @@ mod tests {
         let cases = [
             (KeyCode::F(5), n, ed, Some(Run)),
             (KeyCode::Enter, ctrl, ed, Some(Run)),
+            (KeyCode::F(7), n, ed, Some(Commit)),
+            (KeyCode::F(8), n, files, Some(Rollback)),
+            (KeyCode::F(7), n, res, Some(Commit)),
             (KeyCode::Char('t'), ctrl, ed, Some(NewConsole)),
             (KeyCode::Char('T'), ctrl | shift, ed, Some(NewConsole)),
             (KeyCode::Char('?'), shift, files, Some(Help)),

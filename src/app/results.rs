@@ -8,6 +8,7 @@ use super::App;
 use crate::clipboard::CopyResult;
 use crate::clipboard::OSC52_MAX;
 use crate::db::types::{Column, Value};
+use crate::db::worker::SessionCommand;
 use crate::export::job::{
     is_rerunnable, spawn_file_export, spawn_query_export, ExportEvent, ExportRequest, ExportScope,
 };
@@ -298,6 +299,15 @@ impl App {
     /// (or says nothing is running).
     pub(super) fn cancel(&mut self) {
         let tab = self.tabs.active();
+        if tab.draining && tab.session.is_some() {
+            // Cancelling the result being drained aborts the transaction.
+            self.modal = Some(Modal::Confirm {
+                title: tr(Msg::TxCloseTitle).to_string(),
+                message: tr(Msg::AbortTxConfirm).to_string(),
+                on_yes: ModalAction::AbortTx(tab.id),
+            });
+            return;
+        }
         if !tab.is_busy() {
             let tab_id = tab.id;
             let mut cancelled = false;
@@ -312,6 +322,20 @@ impl App {
             }
         }
         self.cancel_run();
+    }
+
+    /// The user agreed to cancel the result tab `id` is draining, aborting
+    /// its open transaction.
+    pub(super) fn abort_tx(&mut self, id: u64) {
+        let Some(tab) = self.tabs.get_mut(id) else {
+            return;
+        };
+        if let Some(s) = &tab.session {
+            s.send(SessionCommand::ConfirmAbortTx);
+        }
+        if let Some(run) = tab.pending.as_mut() {
+            run.cancel_requested = true;
+        }
     }
 
     /// Reacts to an export job's progress or outcome.

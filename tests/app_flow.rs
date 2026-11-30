@@ -18,7 +18,7 @@ use databasetui::config::connections::{
 };
 use databasetui::config::settings::Settings;
 use databasetui::db::types::Value;
-use databasetui::db::types::{DriverKind, Product, ServerVersion, TxState};
+use databasetui::db::types::{DriverKind, Product, ServerVersion, TxMode, TxState};
 use databasetui::db::worker::SessionEvent;
 use databasetui::db::DbError;
 use databasetui::i18n::{tr, trf, Msg};
@@ -3385,9 +3385,308 @@ fn mysql_switches_database_in_the_session() {
     assert!(t.screen().contains("[my/other]"));
 }
 
+// --- Transactions: F7/F8, the mode toggle and transaction-aware closing ---
+
+/// An app whose fixture SQLite connection `c1` also has the `extra` TOML
+/// lines (`transactions = "manual"`, `production = true`).
+fn sqlite_app_with(extra: &str) -> TestApp {
+    let t = TestApp::new();
+    let db = t.tmp.path().join("fixture.db");
+    t.restart(|p| {
+        let toml = format!(
+            "[[connection]]\nid = \"c1\"\nname = \"{CONN_NAME}\"\nkind = \"sqlite\"\npath = {:?}\n{extra}",
+            db.to_str().unwrap()
+        );
+        std::fs::write(p.config_dir.join("connections.toml"), toml).unwrap();
+    })
+}
+
+/// Runs the whole text of the active tab (Ctrl+A, F5) and waits for the
+/// run to end with the transaction `tx` (reported after the statement).
+fn run_all(t: &mut TestApp, tx: TxState) {
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::F(5));
+    t.pump_until("the run", TIMEOUT, |a| {
+        a.tabs().active().running.is_none() && a.tabs().active().tx == tx
+    });
+}
+
+fn tx_close(app: &App) -> Option<(u64, &databasetui::app::tx::AfterTx)> {
+    match app.modal() {
+        Some(Modal::TxClose { tab, then, .. }) => Some((*tab, then)),
+        _ => None,
+    }
+}
+
+/// Runs the palette action titled `title`.
+fn palette_action(t: &mut TestApp, title: Msg) {
+    t.key(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    assert!(matches!(t.app.modal(), Some(Modal::Palette(_))));
+    t.type_str(tr(title));
+    t.plain(KeyCode::Enter);
+}
+
 #[test]
-fn open_transaction_blocks_switching_database() {
-    let (mut t, _server) = fake_pg_app("open_transaction_blocks_switching_database", |b| {
+fn manual_mode_commit_with_f7() {
+    let mut t = sqlite_app_with("transactions = \"manual\"\n");
+    t.pick_connection();
+    assert_eq!(t.app.tabs().active().tx_mode, TxMode::Manual);
+    t.type_str("insert into customers values (3, 'Cid')");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the transaction", TIMEOUT, |a| {
+        a.tabs().active().tx == TxState::Open
+    });
+    t.pump_until("the run", TIMEOUT, |a| a.tabs().active().running.is_none());
+    let screen = t.screen();
+    assert!(screen.contains("console-1● TX "), "{screen}");
+    assert_eq!(t.customers_named("Cid"), 0);
+    t.plain(KeyCode::F(7));
+    t.pump_until("the commit", TIMEOUT, |a| {
+        a.tabs().active().tx == TxState::Idle
+    });
+    assert_eq!(t.customers_named("Cid"), 1);
+    let tab = t.app.tabs().active();
+    assert_eq!(tab.tx_mode, TxMode::Manual);
+    let screen = t.screen();
+    assert!(!screen.contains("console-1● TX "), "{screen}");
+    assert!(screen.contains("console-1● MANUAL"), "{screen}");
+}
+
+#[test]
+fn rollback_with_f8() {
+    let mut t = sqlite_app_with("transactions = \"manual\"\n");
+    t.pick_connection();
+    t.type_str("insert into customers values (3, 'Cid')");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the transaction", TIMEOUT, |a| {
+        a.tabs().active().tx == TxState::Open
+    });
+    t.pump_until("the run", TIMEOUT, |a| a.tabs().active().running.is_none());
+    t.plain(KeyCode::F(8));
+    t.pump_until("the rollback", TIMEOUT, |a| {
+        a.tabs().active().tx == TxState::Idle
+    });
+    t.wait_write_lock_free();
+    assert_eq!(t.customers_named("Cid"), 0);
+}
+
+#[test]
+fn commit_without_transaction_says_so() {
+    let mut t = TestApp::new();
+    t.plain(KeyCode::F(7));
+    assert!(status_is(&t.app, tr(Msg::NoTransaction)));
+    t.pick_connection();
+    t.type_str("select 1");
+    run_all(&mut t, TxState::Idle);
+    t.plain(KeyCode::F(8));
+    assert!(status_is(&t.app, tr(Msg::NoTransaction)));
+}
+
+#[test]
+fn close_tab_with_tx_asks() {
+    let mut t = TestApp::new();
+    t.pick_connection();
+    t.type_str("begin; insert into customers values (3, 'Cid');");
+    run_all(&mut t, TxState::Open);
+    assert_eq!(t.app.tabs().active().tx, TxState::Open);
+    let id = t.app.tabs().active().id;
+    t.key(KeyCode::Char('w'), KeyModifiers::CONTROL);
+    assert!(
+        matches!(
+            tx_close(&t.app),
+            Some((tab, databasetui::app::tx::AfterTx::CloseTab)) if tab == id
+        ),
+        "{:?}",
+        t.app.modal()
+    );
+    // Esc keeps the tab and its transaction.
+    t.plain(KeyCode::Esc);
+    assert!(t.app.modal().is_none());
+    assert_eq!(t.app.tabs().active().id, id);
+    t.key(KeyCode::Char('w'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::Char('R'));
+    // Then the unsaved console asks as usual.
+    t.pump_until("the discard question", TIMEOUT, |a| {
+        matches!(a.modal(), Some(Modal::Confirm { .. }))
+    });
+    t.plain(KeyCode::Enter);
+    assert!(t.app.tabs().iter().all(|x| x.id != id));
+    t.wait_write_lock_free();
+    assert_eq!(t.customers_named("Cid"), 0);
+}
+
+#[test]
+fn quit_with_open_transactions() {
+    let mut t = TestApp::new();
+    // Tab 1 writes in a transaction; tab 2 has none; tab 3 only began one.
+    t.pick_connection();
+    t.type_str("begin; insert into customers values (3, 'Cid');");
+    run_all(&mut t, TxState::Open);
+    let first = t.app.tabs().active().id;
+    t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    t.pick_connection();
+    t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    t.pick_connection();
+    t.type_str("begin");
+    run_all(&mut t, TxState::Open);
+    let third = t.app.tabs().active().id;
+    assert_eq!(t.app.tabs().active().tx, TxState::Open);
+
+    assert_eq!(
+        t.key(KeyCode::Char('q'), KeyModifiers::CONTROL),
+        Control::Continue
+    );
+    assert!(
+        matches!(
+            tx_close(&t.app),
+            Some((tab, databasetui::app::tx::AfterTx::Quit)) if tab == first
+        ),
+        "{:?}",
+        t.app.modal()
+    );
+    t.plain(KeyCode::Char('c'));
+    t.pump_until("the third tab's question", TIMEOUT, |a| {
+        tx_close(a).is_some_and(|(tab, _)| tab == third)
+    });
+    assert_eq!(t.plain(KeyCode::Esc), Control::Continue);
+    assert!(t.app.modal().is_none());
+    assert_eq!(t.app.tabs().get(third).unwrap().tx, TxState::Open);
+    assert_eq!(t.app.tabs().get(first).unwrap().tx, TxState::Idle);
+    assert_eq!(t.customers_named("Cid"), 1);
+}
+
+#[test]
+fn tx_close_commit_fails_keeps_tab() {
+    let (mut t, server) = fake_pg_app("tx_close_commit_fails_keeps_tab", |b| {
+        b.commit_error(DbError::Query {
+            message: "commit refused".into(),
+            position: None,
+        })
+    });
+    pick_fake_database(&mut t, 0);
+    t.type_str("begin");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the transaction", TIMEOUT, |a| {
+        a.tabs().active().tx == TxState::Open
+    });
+    let id = t.app.tabs().active().id;
+    t.key(KeyCode::Char('w'), KeyModifiers::CONTROL);
+    assert!(tx_close(&t.app).is_some(), "{:?}", t.app.modal());
+    t.plain(KeyCode::Char('C'));
+    t.pump_until("the error", TIMEOUT, |a| {
+        a.status_message()
+            .is_some_and(|(m, _)| m.contains("commit refused"))
+    });
+    assert!(t.app.modal().is_none());
+    let tab = t.app.tabs().active();
+    assert_eq!(tab.id, id);
+    assert_eq!(tab.tx, TxState::Open);
+    assert!(tab.session.is_some());
+    assert_eq!(server.commits(), 0);
+}
+
+#[test]
+fn production_opens_manual() {
+    let mut t = sqlite_app_with("production = true\n");
+    t.pick_connection();
+    assert_eq!(t.app.tabs().active().tx_mode, TxMode::Manual);
+    let screen = t.screen();
+    assert!(screen.contains("[fixture] console-1 MANUAL"), "{screen}");
+    // The session starts in manual mode too: a write opens a transaction.
+    t.type_str("insert into customers values (3, 'Cid')");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the transaction", TIMEOUT, |a| {
+        a.tabs().active().tx == TxState::Open
+    });
+}
+
+#[test]
+fn f9_while_draining_asks() {
+    let host = "fake://f9_while_draining_asks";
+    let rows: Vec<Vec<Value>> = (0..1200).map(|i| vec![Value::Int(i)]).collect();
+    register_fake(
+        DriverKind::Postgres,
+        FakeBehaviour::new(host)
+            .release(databasetui::db::Release::DrainOnly)
+            .respond(
+                "select big",
+                FakeExec::Rows {
+                    columns: vec!["x".into()],
+                    rows,
+                },
+            ),
+    );
+    let toml = format!("{}transactions = \"manual\"\n", fake_toml(host, "none"));
+    let mut t = TestApp::with_connections_toml(&toml);
+    pick_fake_database(&mut t, 0);
+    // The first statement opens the transaction (reported once it ends).
+    t.type_str("select 1;\n");
+    t.key(KeyCode::Up, KeyModifiers::NONE);
+    t.plain(KeyCode::F(5));
+    t.pump_until("the transaction", TIMEOUT, |a| {
+        a.tabs().active().tx == TxState::Open && a.tabs().active().running.is_none()
+    });
+    t.key(KeyCode::Down, KeyModifiers::NONE);
+    t.type_str("select big");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the first page", TIMEOUT, |a| {
+        a.tabs().active().page_pending()
+    });
+    assert_eq!(t.app.tabs().active().tx, TxState::Open);
+    t.plain(KeyCode::F(7));
+    t.pump_until("the drain", TIMEOUT, |a| a.tabs().active().draining);
+    t.plain(KeyCode::F(9));
+    match t.app.modal() {
+        Some(Modal::Confirm { message, .. }) => {
+            assert_eq!(message, tr(Msg::AbortTxConfirm));
+        }
+        other => panic!("expected a confirmation, got {other:?}"),
+    }
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none());
+}
+
+#[test]
+fn rerun_inside_postgres_transaction_asks() {
+    let (mut t, _server) = fake_pg_app("rerun_inside_postgres_transaction_asks", |b| {
+        b.respond("select slow", FakeExec::UntilCancelled)
+    });
+    pick_fake_database(&mut t, 0);
+    t.type_str("begin;");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the transaction", TIMEOUT, |a| {
+        a.tabs().active().tx == TxState::Open && a.tabs().active().running.is_none()
+    });
+    t.type_str("\nselect slow");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the statement", TIMEOUT, |a| {
+        !a.tabs().active().results.is_empty()
+    });
+    let run = t.app.tabs().active().running;
+    assert!(run.is_some());
+    t.plain(KeyCode::F(5));
+    match t.app.modal() {
+        Some(Modal::Confirm { message, .. }) => {
+            assert_eq!(message, tr(Msg::RerunAbortsTx));
+        }
+        other => panic!("expected a confirmation, got {other:?}"),
+    }
+    // Esc keeps the running statement.
+    t.plain(KeyCode::Esc);
+    assert!(t.app.modal().is_none());
+    assert_eq!(t.app.tabs().active().running, run);
+    t.pump_for(Duration::from_millis(100));
+    assert_eq!(t.app.tabs().active().running, run);
+    // Enter runs again (cancelling the old statement).
+    t.plain(KeyCode::F(5));
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none());
+    assert_ne!(t.app.tabs().active().running, run);
+}
+
+#[test]
+fn switching_database_with_transaction_asks() {
+    let (mut t, _server) = fake_pg_app("switching_database_with_transaction_asks", |b| {
         b.databases(&["app", "other"])
     });
     pick_fake_database(&mut t, 0);
@@ -3397,10 +3696,169 @@ fn open_transaction_blocks_switching_database() {
         a.tabs().active().tx == TxState::Open
     });
     let session = tab_session(&t.app);
-    pick_fake_database(&mut t, 1);
-    assert!(status_is(&t.app, tr(Msg::TxBlocksSwitch)));
+    // The database step asks instead of switching.
+    t.plain(KeyCode::F(6));
+    t.plain(KeyCode::Enter);
+    t.plain(KeyCode::Down);
+    t.plain(KeyCode::Enter);
+    assert!(
+        matches!(
+            tx_close(&t.app),
+            Some((_, databasetui::app::tx::AfterTx::SwitchDatabase(Some(db)))) if db == "other"
+        ),
+        "{:?}",
+        t.app.modal()
+    );
+    t.plain(KeyCode::Esc);
     let tab = t.app.tabs().active();
     assert_eq!(tab.database.as_deref(), Some("app"));
     assert_eq!(tab_session(&t.app), session);
     assert_eq!(tab.tx, TxState::Open);
+    // Rolling back goes on with the switch.
+    t.plain(KeyCode::F(6));
+    t.plain(KeyCode::Enter);
+    t.plain(KeyCode::Down);
+    t.plain(KeyCode::Enter);
+    t.plain(KeyCode::Char('r'));
+    t.pump_until("the switch", TIMEOUT, |a| {
+        a.tabs().active().database.as_deref() == Some("other")
+    });
+    assert!(tab_session(&t.app).is_none());
+}
+
+#[test]
+fn picking_the_current_database_keeps_the_session() {
+    let (mut t, server) = fake_pg_app("picking_the_current_database_keeps_the_session", |b| {
+        b.databases(&["app", "other"])
+    });
+    // `Enter` before the list loads: the connection's default database.
+    t.plain(KeyCode::F(6));
+    t.plain(KeyCode::Enter);
+    t.plain(KeyCode::Enter);
+    assert_eq!(t.app.tabs().active().database, None);
+    t.type_str("select 1");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 1") == 1);
+    let session = tab_session(&t.app).expect("a session");
+    // The session is already on `app`: nothing to change.
+    pick_fake_database(&mut t, 0);
+    assert_eq!(tab_session(&t.app), Some(session));
+    assert_eq!(t.app.tabs().active().database.as_deref(), Some("app"));
+    assert!(t.screen().contains("[fake/app]"));
+    t.plain(KeyCode::F(5));
+    t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 1") == 2);
+    // The picker's worker and the tab's one session.
+    assert_eq!(server.connections(), 2);
+}
+
+#[test]
+fn mysql_picking_the_current_database_shows_it() {
+    let host = "fake://mysql_picking_the_current_database_shows_it";
+    register_fake(
+        DriverKind::Mysql,
+        FakeBehaviour::new(host).databases(&["app", "other"]),
+    );
+    let mut t = TestApp::with_connections_toml(&fake_mysql_toml(host));
+    t.plain(KeyCode::F(6));
+    t.plain(KeyCode::Enter);
+    t.plain(KeyCode::Enter);
+    assert_eq!(t.app.tabs().active().database, None);
+    t.type_str("select 1");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 1") == 1);
+    let session = tab_session(&t.app).expect("a session");
+    pick_fake_database(&mut t, 0);
+    t.pump_for(Duration::from_millis(100));
+    assert_eq!(tab_session(&t.app), Some(session));
+    assert_eq!(t.app.tabs().active().database.as_deref(), Some("app"));
+    assert!(t.screen().contains("[my/app]"), "{}", t.screen());
+}
+
+#[test]
+fn palette_toggles_transaction_mode() {
+    let mut t = TestApp::new();
+    t.pick_connection();
+    assert_eq!(t.app.tabs().active().tx_mode, TxMode::Auto);
+    // Before any session: the next one starts in manual mode.
+    palette_action(&mut t, Msg::KeyToggleTxMode);
+    assert!(t.app.modal().is_none());
+    assert_eq!(t.app.tabs().active().tx_mode, TxMode::Manual);
+    t.type_str("insert into customers values (3, 'Cid')");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the transaction", TIMEOUT, |a| {
+        a.tabs().active().tx == TxState::Open && a.tabs().active().running.is_none()
+    });
+    // Back to autocommit with a transaction open asks first.
+    palette_action(&mut t, Msg::KeyToggleTxMode);
+    assert!(
+        matches!(
+            tx_close(&t.app),
+            Some((_, databasetui::app::tx::AfterTx::ToggleMode))
+        ),
+        "{:?}",
+        t.app.modal()
+    );
+    t.plain(KeyCode::Char('c'));
+    t.pump_until("autocommit", TIMEOUT, |a| {
+        let tab = a.tabs().active();
+        tab.tx == TxState::Idle && tab.tx_mode == TxMode::Auto
+    });
+    assert_eq!(t.customers_named("Cid"), 1);
+}
+
+#[test]
+fn deleting_a_connection_in_use_asks() {
+    let mut t = TestApp::new();
+    t.pick_connection();
+    t.type_str("begin; insert into customers values (3, 'Cid');");
+    run_all(&mut t, TxState::Open);
+    t.plain(KeyCode::F(2));
+    t.plain(KeyCode::Char('d'));
+    assert!(matches!(t.app.modal(), Some(Modal::Confirm { .. })));
+    t.plain(KeyCode::Enter);
+    assert!(
+        matches!(
+            tx_close(&t.app),
+            Some((_, databasetui::app::tx::AfterTx::DeleteConnection(id))) if id == "c1"
+        ),
+        "{:?}",
+        t.app.modal()
+    );
+    t.plain(KeyCode::Char('r'));
+    t.pump_until("the deletion", TIMEOUT, |a| {
+        a.tabs().active().connection_id.is_none()
+    });
+    assert!(saved_connections(&t).is_empty());
+    t.wait_write_lock_free();
+    assert_eq!(t.customers_named("Cid"), 0);
+}
+
+#[test]
+fn editing_a_connection_in_use_asks_and_esc_keeps_the_form() {
+    let mut t = TestApp::new();
+    t.pick_connection();
+    t.type_str("begin");
+    run_all(&mut t, TxState::Open);
+    t.plain(KeyCode::F(2));
+    t.plain(KeyCode::Char('e'));
+    t.type_str("2");
+    t.plain(KeyCode::Enter);
+    assert!(
+        matches!(
+            tx_close(&t.app),
+            Some((_, databasetui::app::tx::AfterTx::EditConnection(c))) if c.name == "fixture2"
+        ),
+        "{:?}",
+        t.app.modal()
+    );
+    // Esc brings the form back, as it was typed.
+    t.plain(KeyCode::Esc);
+    assert_eq!(conn_form(&t.app).name, "fixture2");
+    assert_eq!(saved_connections(&t)[0].name, CONN_NAME);
+    t.plain(KeyCode::Enter);
+    t.plain(KeyCode::Char('c'));
+    t.pump_until("the save", TIMEOUT, |a| {
+        a.modal().is_none() && a.tabs().active().tx == TxState::Idle
+    });
+    assert_eq!(saved_connections(&t)[0].name, "fixture2");
 }

@@ -60,6 +60,8 @@ the binding table in `src/app/keys.rs`.
 |---|---|
 | `F5 / Ctrl+Enter` | Run statement |
 | `F9` | Cancel run |
+| `F7` | Commit |
+| `F8` | Rollback |
 | `F6` | Choose connection |
 | `Ctrl+T` | New console |
 | `Ctrl+W` | Close tab |

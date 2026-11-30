@@ -11,8 +11,9 @@
 //! the UI: the connection form's test, saved passwords and the password
 //! dialog that redoes the action that needed one), `history` (the history
 //! writer task), `persist` (restoring the session and the task that saves
-//! it), `results` (copying and exporting results), `vim` (the glue between
-//! the vim engine and the app) and `draw` (rendering).
+//! it), `results` (copying and exporting results), `tx` (Commit/Rollback,
+//! the transaction mode and closing with a transaction open), `vim` (the
+//! glue between the vim engine and the app) and `draw` (rendering).
 
 mod connect;
 mod dbpanel;
@@ -27,6 +28,7 @@ pub mod nav;
 mod persist;
 mod results;
 pub mod tabs;
+pub mod tx;
 mod vim;
 
 pub use connect::PendingConnect;
@@ -57,7 +59,7 @@ use crate::paths::AppPaths;
 use crate::secrets::Secrets;
 use crate::ui::db_tree::DbTree;
 use crate::ui::files_panel::FilesPanelState;
-use crate::ui::modal::{Modal, ModalAction, ModalOutcome, PaletteState};
+use crate::ui::modal::{ConnectionFormState, Modal, ModalAction, ModalOutcome, PaletteState};
 use crate::ui::statusbar::MessageLevel;
 use crate::ui::Theme;
 use crate::workspace::{Workspace, WorkspaceError};
@@ -204,6 +206,13 @@ pub struct App {
     nav_keys: nav::NavKeys,
     /// Cells one grid search press looks at.
     search_budget: usize,
+    /// The Commit/Rollback a [`Modal::TxClose`] sent: the tab, the action
+    /// waiting for it and when it was sent (given up after
+    /// [`tx::TX_WAIT`]).
+    tx_wait: Option<(u64, tx::AfterTx, Instant)>,
+    /// The connection form whose save waits for a transaction to end
+    /// (`AfterTx::EditConnection`): it comes back if the save is given up.
+    tx_form: Option<ConnectionFormState>,
 }
 
 impl App {
@@ -340,11 +349,14 @@ impl App {
             vim: VimShared::default(),
             nav_keys: nav::NavKeys::default(),
             search_budget: crate::result::SEARCH_BUDGET,
+            tx_wait: None,
+            tx_form: None,
         };
         for (msg, level) in startup {
             app.append_status(msg, level);
         }
         app.restore_session(loaded, &session_path);
+        app.sync_idle_tx_modes();
         if shared {
             app.warn(tr(Msg::InstanceLocked).to_string());
         } else {
@@ -359,6 +371,7 @@ impl App {
         let before = (self.tabs.active().id, self.focus);
         let panel = (self.focus, self.vis.bottom);
         let control = self.on_event(ev);
+        self.sync_idle_tx_modes();
         self.drop_stale_connect_test();
         self.close_vim_cmdline_if_left(before);
         self.stop_unfocused_inputs();
@@ -389,7 +402,7 @@ impl App {
     fn on_event_inner(&mut self, ev: AppEvent) -> Control {
         match ev {
             AppEvent::Input(e) => return self.on_input(e),
-            AppEvent::Session(id, ev) => self.on_session(id, ev),
+            AppEvent::Session(id, ev) => return self.on_session(id, ev),
             AppEvent::History(e) => self.output.push_front(e),
             AppEvent::HistoryUpdated(e) => self.output.replace(e),
             AppEvent::HistoryLoaded(entries) => self.output.load(entries),
@@ -432,7 +445,7 @@ impl App {
                 );
             }
             AppEvent::InputClosed(_) => return Control::Quit,
-            AppEvent::Tick => {}
+            AppEvent::Tick => self.check_tx_wait(),
         }
         Control::Continue
     }
@@ -745,6 +758,8 @@ impl App {
         match a {
             Action::Run => self.execute(),
             Action::Cancel => self.cancel(),
+            Action::Commit => self.tx_command(true),
+            Action::Rollback => self.tx_command(false),
             Action::ChooseConnection => self.open_picker(false),
             Action::NewConsole => {
                 self.tabs.open_console();
@@ -803,6 +818,7 @@ impl App {
             Action::Find => self.open_find(false),
             Action::Replace => self.open_find(true),
             Action::ToggleKeymap => self.toggle_keymap(),
+            Action::ToggleTxMode => self.toggle_tx_mode(),
         }
         Control::Continue
     }
@@ -947,6 +963,11 @@ impl App {
             ModalOutcome::Close if matches!(self.modal, Some(Modal::DatabasePicker { .. })) => {
                 self.database_picker_back();
             }
+            ModalOutcome::Close if matches!(self.modal, Some(Modal::TxClose { .. })) => {
+                self.tx_close_cancelled();
+            }
+            ModalOutcome::TxCommit => return self.tx_close_chosen(true),
+            ModalOutcome::TxRollback => return self.tx_close_chosen(false),
             ModalOutcome::Close => {
                 self.modal = None;
                 self.run_after_pick = false;
@@ -961,8 +982,17 @@ impl App {
                     }
                     ModalAction::CloseTab(id) => self.close_tab(id),
                     ModalAction::DeleteFile(path) => self.delete_path(&path),
-                    ModalAction::DeleteConnection(id) => self.delete_connection(&id),
+                    ModalAction::DeleteConnection(id) => {
+                        let origin = self.tabs.active().id;
+                        return self.after_tx(origin, tx::AfterTx::DeleteConnection(id));
+                    }
                     ModalAction::Export(req) => self.start_export(req),
+                    ModalAction::AbortTx(id) => self.abort_tx(id),
+                    ModalAction::RunAbortingTx(id) => {
+                        if self.tabs.active().id == id {
+                            self.run_active(true);
+                        }
+                    }
                 }
             }
             ModalOutcome::Submitted(action, text) => {
@@ -975,19 +1005,24 @@ impl App {
                     self.set_status(tr(Msg::ConnectionsReadOnly), MessageLevel::Error);
                     return Control::Continue;
                 }
-                let password = match self.modal.take() {
-                    Some(Modal::ConnectionForm(f)) => f.typed_password(),
+                let form = match self.modal.take() {
+                    Some(Modal::ConnectionForm(f)) => Some(f),
                     _ => None,
                 };
-                let id = c.id.clone();
-                // Reached from the picker opened by F5: use it and run.
-                let run = std::mem::take(&mut self.run_after_pick);
-                if self.save_connection(c, password) && run {
-                    if let Some(i) = self.store.connections.iter().position(|c| c.id == id) {
-                        self.run_after_pick = true;
-                        self.pick_connection(i);
-                    }
+                // Saving an edit reconnects the tabs using the connection:
+                // their transactions end first.
+                let editing = self.store.get(&c.id).is_some();
+                let in_tx = self
+                    .tabs
+                    .iter()
+                    .any(|t| t.has_open_tx() && t.connection_id.as_deref() == Some(c.id.as_str()));
+                if editing && in_tx {
+                    self.tx_form = form;
+                    let origin = self.tabs.active().id;
+                    return self.after_tx(origin, tx::AfterTx::EditConnection(c));
                 }
+                let password = form.and_then(|f| f.typed_password());
+                self.save_edited_connection(c, password);
             }
             ModalOutcome::TestConnection(c) => self.test_connection(c),
             ModalOutcome::Picked(i) => {
@@ -1018,8 +1053,36 @@ impl App {
         Control::Continue
     }
 
+    /// Saves the connection `c` of the form (new or edited) with the
+    /// password typed there; reached from the picker opened by `F5`, uses
+    /// it for the tab and runs.
+    fn save_edited_connection(
+        &mut self,
+        c: crate::config::connections::ConnectionConfig,
+        password: Option<crate::secrets::Secret>,
+    ) {
+        let id = c.id.clone();
+        let run = std::mem::take(&mut self.run_after_pick);
+        if self.save_connection(c, password) && run {
+            if let Some(i) = self.store.connections.iter().position(|c| c.id == id) {
+                self.run_after_pick = true;
+                self.pick_connection(i);
+            }
+        }
+    }
+
+    /// `Ctrl+W`, `:q`: closes the active tab once its transaction ended
+    /// and, when dirty, the user agreed.
     fn request_close_tab(&mut self) {
-        let tab = self.tabs.active();
+        let id = self.tabs.active().id;
+        let _ = self.after_tx(id, tx::AfterTx::CloseTab);
+    }
+
+    /// Closes tab `id`, asking first when it has unsaved changes.
+    fn close_tab_asking(&mut self, id: u64) {
+        let Some(tab) = self.tabs.get(id) else {
+            return;
+        };
         if tab.buffer.is_dirty() {
             self.modal = Some(Modal::Confirm {
                 title: tr(Msg::UnsavedTitle).to_string(),
@@ -1042,10 +1105,18 @@ impl App {
         }
     }
 
+    /// `Ctrl+Q`, `:q` on the last tab: quits once every transaction ended
+    /// (one question per tab, in order) and the user agreed to lose
+    /// unsaved files.
+    fn request_quit(&mut self) -> Control {
+        let origin = self.tabs.active().id;
+        self.after_tx(origin, tx::AfterTx::Quit)
+    }
+
     /// Asks before quitting with unsaved files. Consoles live in the saved
     /// session: with a dirty console the session is written right away, and
     /// consoles are listed only when saving it failed in this run.
-    fn request_quit(&mut self) -> Control {
+    fn quit_asking(&mut self) -> Control {
         let dirty_console = self
             .tabs
             .iter()
