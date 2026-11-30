@@ -209,17 +209,16 @@ async fn stream(
     let mut columns_sent = false;
     let mut batch: Vec<Vec<Value>> = Vec::with_capacity(BATCH_SIZE);
     let mut rows_affected: u64 = 0;
-    // The consumer went away. A query then runs on without delivering, so a
-    // real error is still reported and a cancel interrupts it; a write
-    // already did its work (SQLite applies a `RETURNING` write on the first
-    // step), so it stops being read.
+    // The consumer went away: stop reading (dropping the stream finishes
+    // the statement; a `RETURNING` write already did its work on the first
+    // step). The outcome is the driver's own; the consumer decides whether
+    // a cancel is to blame.
     let mut closed = false;
     {
         let mut stream = (&mut *conn).fetch_many(sqlx::AssertSqlSafe(sql.to_owned()));
         while let Some(item) = stream.next().await {
             match item? {
                 Either::Left(done) => rows_affected = done.rows_affected(),
-                Either::Right(_) if closed => {}
                 Either::Right(row) => {
                     if !columns_sent {
                         closed = !send(sink, SinkMsg::Columns(columns_of(&row))).await;
@@ -233,7 +232,7 @@ async fn stream(
                     }
                 }
             }
-            if closed && is_write {
+            if closed {
                 break;
             }
         }
@@ -248,10 +247,16 @@ async fn stream(
     // changes or transaction control: they have no columns, and compiling
     // them again against the changed schema fails.
     if !columns_sent && !matches!(kind, StatementKind::Ddl | StatementKind::Transaction) {
-        let stmt = (&mut *conn)
+        let prepared = (&mut *conn)
             .prepare(sqlx::AssertSqlSafe(sql.to_owned()).into_sql_str())
-            .await?;
-        if !stmt.columns().is_empty() {
+            .await;
+        // A write already succeeded: its column list is best effort.
+        let stmt = match prepared {
+            Ok(stmt) => Some(stmt),
+            Err(_) if is_write => None,
+            Err(e) => return Err(e),
+        };
+        if let Some(stmt) = stmt.filter(|s| !s.columns().is_empty()) {
             let cols = stmt
                 .columns()
                 .iter()
@@ -407,6 +412,11 @@ impl Session for SqliteSession {
         Some(CANCEL_RETRY)
     }
 
+    /// SQLite applies a `RETURNING` write on the first step.
+    fn writes_done_before_rows(&self) -> bool {
+        true
+    }
+
     fn tx_state(&self) -> TxState {
         self.tx
     }
@@ -451,12 +461,15 @@ impl Session for SqliteSession {
     }
 
     async fn list_schemas(&mut self) -> Result<Vec<SchemaInfo>, DbError> {
-        // `main` plus ATTACHed databases; the empty `temp` is left out.
-        let rows =
-            sqlx::query("SELECT name FROM pragma_database_list WHERE name <> 'temp' ORDER BY seq")
-                .fetch_all(&mut self.conn)
-                .await
-                .map_err(map_err)?;
+        // `main` plus ATTACHed databases; `temp` only once it holds objects.
+        let rows = sqlx::query(
+            "SELECT name FROM pragma_database_list \
+             WHERE name <> 'temp' OR EXISTS (SELECT 1 FROM temp.sqlite_master) \
+             ORDER BY seq",
+        )
+        .fetch_all(&mut self.conn)
+        .await
+        .map_err(map_err)?;
         Ok(rows
             .iter()
             .map(|r| SchemaInfo {

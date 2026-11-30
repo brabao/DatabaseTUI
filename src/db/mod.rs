@@ -167,6 +167,12 @@ pub trait Session: Send {
     fn cancel_retry(&self) -> Option<Duration> {
         None
     }
+    /// True when a data-modifying statement has applied all its changes
+    /// before its first result row, so interrupting while rows are delivered
+    /// would only roll back a finished write.
+    fn writes_done_before_rows(&self) -> bool {
+        false
+    }
     /// Server product and version.
     fn server_version(&self) -> &ServerVersion;
     /// Whether the engine has a database level above schemas.
