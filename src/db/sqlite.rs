@@ -265,30 +265,59 @@ async fn stream(
     Ok((summary, last))
 }
 
+/// PRAGMAs that only read, even with an argument.
+const READ_PRAGMAS: [&str; 6] = [
+    "TABLE_INFO",
+    "TABLE_XINFO",
+    "INDEX_LIST",
+    "INDEX_INFO",
+    "FOREIGN_KEY_LIST",
+    "DATABASE_LIST",
+];
+
+/// PRAGMA writes SQLite refuses or ignores inside a transaction.
+const OUTSIDE_PRAGMAS: [&str; 3] = ["JOURNAL_MODE", "FOREIGN_KEYS", "LOCKING_MODE"];
+
 /// Whether manual mode opens a transaction before `sql`. Not before
 /// transaction control (the user's own `BEGIN`, `COMMIT`, ...), nor before
-/// what SQLite refuses (`VACUUM`, `ATTACH`, `DETACH`) or partly ignores
-/// (`PRAGMA`) inside a transaction, nor before an empty statement.
+/// what SQLite refuses inside a transaction (`VACUUM`, `ATTACH`, `DETACH`),
+/// nor before a PRAGMA that only reads or that a transaction would break
+/// (see [`pragma_outside_transaction`]), nor before an empty statement.
 fn opens_transaction(sql: &str) -> bool {
-    let Some(first) = tokenize(sql, Dialect::Sqlite)
+    let words: Vec<String> = tokenize(sql, Dialect::Sqlite)
         .into_iter()
-        .find(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment))
-    else {
+        .filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment))
+        .map(|t| sql[t.start..t.end].to_ascii_uppercase())
+        .collect();
+    let Some(first) = words.first() else {
         return false;
     };
-    !matches!(
-        sql[first.start..first.end].to_ascii_uppercase().as_str(),
-        "BEGIN"
-            | "COMMIT"
-            | "END"
-            | "ROLLBACK"
-            | "SAVEPOINT"
-            | "RELEASE"
-            | "VACUUM"
-            | "ATTACH"
-            | "DETACH"
-            | "PRAGMA"
-    )
+    match first.as_str() {
+        "BEGIN" | "COMMIT" | "END" | "ROLLBACK" | "SAVEPOINT" | "RELEASE" | "VACUUM" | "ATTACH"
+        | "DETACH" => false,
+        "PRAGMA" => !pragma_outside_transaction(&words[1..]),
+        _ => true,
+    }
+}
+
+/// Whether the PRAGMA whose words (after `PRAGMA`, uppercased) are `rest`
+/// runs without a transaction: a read (`PRAGMA user_version`, or the
+/// argument form of [`READ_PRAGMAS`]) or one of [`OUTSIDE_PRAGMAS`]. Any
+/// other write (`PRAGMA user_version = 5`) is wrapped like other statements.
+fn pragma_outside_transaction(rest: &[String]) -> bool {
+    // `[schema .] name`
+    let (name, args) = match rest {
+        [_, dot, name, args @ ..] if dot == "." => (name, args),
+        [name, args @ ..] => (name, args),
+        [] => return false,
+    };
+    let name = name.trim_matches(|c| matches!(c, '"' | '`' | '[' | ']'));
+    match args.first().map(String::as_str) {
+        None | Some(";") => true,
+        Some("=") | Some("(") if OUTSIDE_PRAGMAS.contains(&name) => true,
+        Some("(") => READ_PRAGMAS.contains(&name),
+        _ => false,
+    }
 }
 
 /// Converts an offset from `sqlite3_error_offset` (bytes into the text
@@ -310,14 +339,18 @@ impl Session for SqliteSession {
         if self.tx_stale {
             self.refresh_tx().await?;
         }
-        if self.mode == TxMode::Manual && self.tx == TxState::Idle && opens_transaction(sql) {
+        // Set before every await: a future dropped midway leaves the state
+        // to be read again.
+        self.tx_stale = true;
+        let auto_begin =
+            self.mode == TxMode::Manual && self.tx == TxState::Idle && opens_transaction(sql);
+        if auto_begin {
             sqlx::raw_sql("BEGIN")
                 .execute(&mut self.conn)
                 .await
                 .map_err(map_err)?;
             self.tx = TxState::Open;
         }
-        self.tx_stale = true;
         let res = match stream(&mut self.conn, sql, &sink).await {
             Ok(done) => Ok(done),
             Err(Failure::Db(e)) => Err(e),
@@ -328,6 +361,12 @@ impl Session for SqliteSession {
                     if engine {
                         *position = self.error_position(sql, message).await;
                     }
+                }
+                // The statement failed in the transaction opened just for
+                // it: undo that BEGIN (after reading the error position,
+                // which the ROLLBACK would clear). The user's error stands.
+                if auto_begin {
+                    let _ = sqlx::raw_sql("ROLLBACK").execute(&mut self.conn).await;
                 }
                 Err(err)
             }
@@ -536,6 +575,7 @@ impl SqliteSession {
         if self.tx == TxState::Idle {
             return Ok(());
         }
+        self.tx_stale = true;
         let res = sqlx::raw_sql(sql)
             .execute(&mut self.conn)
             .await

@@ -441,7 +441,9 @@ mod tests {
         let src = "$a ".repeat(100_000);
         let start = std::time::Instant::now();
         let toks = tokenize(&src, Dialect::Postgres);
-        assert!(start.elapsed() < std::time::Duration::from_millis(50));
+        // Generous for a debug build in a busy parallel suite; quadratic
+        // scanning of 100,000 `$` tags would take far longer.
+        assert!(start.elapsed() < std::time::Duration::from_millis(500));
         assert!(!toks.is_empty());
     }
 

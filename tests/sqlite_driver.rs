@@ -394,12 +394,74 @@ async fn tx_state_follows_begin_commit() {
 }
 
 #[tokio::test]
-async fn manual_mode_leaves_vacuum_and_pragma_outside_transactions() {
+async fn manual_mode_leaves_vacuum_and_some_pragmas_outside_transactions() {
     let (_d, mut s) = fixture().await;
     s.set_tx_mode(TxMode::Manual).await.unwrap();
-    run(&mut s, "VACUUM").await.unwrap();
-    run(&mut s, "PRAGMA foreign_keys = ON").await.unwrap();
+    for sql in [
+        "VACUUM",
+        "PRAGMA foreign_keys = ON",
+        "PRAGMA main.journal_mode = DELETE",
+        "pragma locking_mode=NORMAL",
+        "PRAGMA user_version",
+        "PRAGMA table_info(customers)",
+        "PRAGMA main.index_list('orders')",
+        "PRAGMA foreign_key_list(orders)",
+        "PRAGMA database_list",
+    ] {
+        run(&mut s, sql).await.unwrap();
+        assert_eq!(s.tx_state(), TxState::Idle, "{sql}");
+    }
+}
+
+/// `PRAGMA user_version` read back.
+async fn user_version(s: &mut Box<dyn Session>) -> Value {
+    let (m, _) = run(s, "PRAGMA user_version").await.unwrap();
+    rows(&m)[0][0].clone()
+}
+
+#[tokio::test]
+async fn manual_mode_wraps_other_pragma_writes() {
+    let (_d, mut s) = fixture().await;
+    s.set_tx_mode(TxMode::Manual).await.unwrap();
+    assert_eq!(user_version(&mut s).await, Value::Int(0));
+    for sql in ["PRAGMA user_version = 5", "PRAGMA user_version(5)"] {
+        run(&mut s, sql).await.unwrap();
+        assert_eq!(s.tx_state(), TxState::Open, "{sql}");
+        assert_eq!(user_version(&mut s).await, Value::Int(5));
+        s.rollback().await.unwrap();
+        assert_eq!(s.tx_state(), TxState::Idle);
+        assert_eq!(user_version(&mut s).await, Value::Int(0), "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn failed_statement_rolls_back_the_automatic_begin() {
+    let (_d, mut s) = fixture().await;
+    s.set_tx_mode(TxMode::Manual).await.unwrap();
+    // A prepare error: the message is the user's, the BEGIN is undone.
+    match run(&mut s, "selec 1").await {
+        Err(DbError::Query { message, position }) => {
+            assert!(message.contains("syntax error"), "{message}");
+            assert_eq!(position, Some(0));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
     assert_eq!(s.tx_state(), TxState::Idle);
+    // A run error too.
+    let dup = run(&mut s, "INSERT INTO customers VALUES (1, 'dup')").await;
+    assert!(matches!(dup, Err(DbError::Query { .. })), "{dup:?}");
+    assert_eq!(s.tx_state(), TxState::Idle);
+    // Inside a transaction already open, a failure leaves it open.
+    run(&mut s, "INSERT INTO customers VALUES (7, 'Gi')")
+        .await
+        .unwrap();
+    assert!(run(&mut s, "selec 1").await.is_err());
+    assert_eq!(s.tx_state(), TxState::Open);
+    s.commit().await.unwrap();
+    let (m, _) = run(&mut s, "SELECT name FROM customers WHERE id = 7")
+        .await
+        .unwrap();
+    assert_eq!(rows(&m), vec![vec![Value::Text("Gi".into())]]);
 }
 
 #[tokio::test]
