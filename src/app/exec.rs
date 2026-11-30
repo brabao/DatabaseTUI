@@ -10,7 +10,9 @@ use super::nav::NavInput;
 use super::tabs::{EditorTab, Outcome, PendingRun};
 use super::App;
 use crate::db::types::StatementKind;
-use crate::db::worker::{spawn_session, SessionCommand, SessionEvent, SessionId, PAGE_SIZE};
+use crate::db::worker::{
+    spawn_session, SessionCommand, SessionEvent, SessionId, SessionSpec, PAGE_SIZE,
+};
 use crate::db::DbError;
 use crate::i18n::{tr, Msg};
 use crate::output::{EntryUpdate, NewEntry, RunStatus};
@@ -66,14 +68,14 @@ impl App {
         let run_id = self.next_run;
         let tab = self.tabs.active_mut();
         if let Some(id) = new_session {
-            tab.session = Some(spawn_session(
-                &self.rt,
-                id,
-                cfg.clone(),
-                self.secrets.clone(),
-                self.connect_timeout,
-                self.session_tx.clone(),
-            ));
+            let spec = SessionSpec {
+                config: cfg.clone(),
+                database: None,
+                secrets: self.secrets.clone(),
+                timeout: self.connect_timeout,
+                mode: cfg.initial_tx_mode(),
+            };
+            tab.session = Some(spawn_session(&self.rt, id, spec, self.session_tx.clone()));
         }
         // A pending page is discarded quietly by the worker: its entry gets
         // the rows loaded so far now.
@@ -364,8 +366,23 @@ fn on_tab_event(
                 .collect();
             (cmds, status)
         }
+        // The worker stopped: the next execution starts a new session.
+        SessionEvent::Disconnected { error, .. } => session_ended(tab, error.localized()),
+        SessionEvent::WorkerDied { message } => session_ended(tab, message),
         ev => statement_event(tab, ev, next_key),
     }
+}
+
+/// The worker stopped after the connection was lost or it panicked: the
+/// statements still in flight are recorded as interrupted and the tab
+/// forgets the session.
+fn session_ended(tab: &mut EditorTab, msg: String) -> (Vec<HistoryCommand>, Status) {
+    let cmds = tab
+        .close_session()
+        .into_iter()
+        .map(|entry| HistoryCommand::Append { key: None, entry })
+        .collect();
+    (cmds, Some((msg, MessageLevel::Error)))
 }
 
 /// The worker could not connect and has stopped: every run sent to it fails
@@ -414,10 +431,19 @@ fn statement_event(
 ) -> (Vec<HistoryCommand>, Status) {
     let current = |tab: &EditorTab, run_id: u64| tab.running == Some(run_id);
     match ev {
-        // `ConnectFailed` is handled by `connect_failed`.
+        // `ConnectFailed`, `Disconnected` and `WorkerDied` are handled by
+        // `on_tab_event`; the transaction events have no effect on the tab
+        // yet.
         SessionEvent::Connected { .. }
         | SessionEvent::Metadata { .. }
-        | SessionEvent::ConnectFailed(_) => (Vec::new(), None),
+        | SessionEvent::ConnectFailed(_)
+        | SessionEvent::Disconnected { .. }
+        | SessionEvent::WorkerDied { .. }
+        | SessionEvent::TxState { .. }
+        | SessionEvent::TxDone { .. }
+        | SessionEvent::Draining { .. }
+        | SessionEvent::CancelFailed { .. }
+        | SessionEvent::DatabaseChanged { .. } => (Vec::new(), None),
         SessionEvent::Started { run_id, index, sql } => {
             let mut conn = None;
             if let Some(run) = tab.run_mut(run_id) {
@@ -671,6 +697,42 @@ mod tests {
             Dialect::Sqlite,
             &[sql.to_string()],
         )
+    }
+
+    #[test]
+    fn lost_or_dead_worker_ends_the_run_and_the_session() {
+        for ev in [
+            SessionEvent::Disconnected {
+                error: DbError::ConnectionLost("eof".into()),
+                tx_lost: true,
+            },
+            SessionEvent::WorkerDied {
+                message: "boom".into(),
+            },
+        ] {
+            let mut tabs = Tabs::new();
+            tabs.open_console();
+            let tab = tabs.active_mut();
+            let mut next_key = 0;
+            tab.pending = Some(run(1, "select 1"));
+            tab.running = Some(1);
+            let (_, status) = statement_event(
+                tab,
+                SessionEvent::Started {
+                    run_id: 1,
+                    index: 0,
+                    sql: "select 1".into(),
+                },
+                &mut next_key,
+            );
+            assert!(status.is_none());
+            let (cmds, status) = on_tab_event(tab, ev, &mut next_key);
+            // The statement in flight is recorded as interrupted.
+            assert_eq!(cmds.len(), 1, "{cmds:?}");
+            assert!(matches!(status, Some((_, MessageLevel::Error))));
+            assert!(tab.running.is_none() && tab.pending.is_none());
+            assert!(tab.session.is_none());
+        }
     }
 
     #[test]

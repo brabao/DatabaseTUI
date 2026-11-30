@@ -1,6 +1,7 @@
 //! Database abstraction: neutral types, the [`Driver`]/[`Session`] traits and drivers.
 
 pub mod sqlite;
+pub mod tx;
 pub mod types;
 pub mod worker;
 
@@ -50,6 +51,10 @@ pub enum DbError {
     /// The operation is not supported by this driver.
     #[error("unsupported: {0}")]
     Unsupported(&'static str),
+    /// The session refused to run the statement (it would fail in the
+    /// current transaction state); holds the reason.
+    #[error("refused: {0:?}")]
+    Refused(crate::i18n::Msg),
 }
 
 impl DbError {
@@ -66,6 +71,7 @@ impl DbError {
             DbError::Timeout => tr(Msg::ConnectTimeout).to_string(),
             DbError::ConnectionLost(m) => trf(Msg::ConnectionLost, &[("msg", m)]),
             DbError::Unsupported(m) => trf(Msg::Unsupported, &[("msg", m)]),
+            DbError::Refused(m) => tr(*m).to_string(),
         }
     }
 }
@@ -205,7 +211,10 @@ pub trait Session: Send {
     async fn sync_state(&mut self) -> Result<SyncedState, DbError> {
         Ok(SyncedState::default())
     }
-    /// How to free this session while a result is pending.
+    /// How to free this session while a result is pending. The worker reads
+    /// it before each statement starts, so it must describe the state the
+    /// statement runs in (including a transaction the session itself opens
+    /// for it in manual mode).
     fn release_policy(&self) -> Release {
         Release::CancelThenDrain
     }
@@ -416,6 +425,10 @@ mod tests {
         assert_eq!(
             DbError::ConnectionLost("eof".into()).localized(),
             trf(Msg::ConnectionLost, &[("msg", &"eof")])
+        );
+        assert_eq!(
+            DbError::Refused(Msg::TxBlocksStatement).localized(),
+            tr(Msg::TxBlocksStatement)
         );
     }
 

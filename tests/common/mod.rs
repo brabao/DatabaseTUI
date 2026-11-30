@@ -1,8 +1,9 @@
-//! Helpers shared by the integration tests: the README shortcut check and
-//! the headless [`app::TestApp`]. Each test crate uses only part of them.
+//! Helpers shared by the integration tests: the README shortcut check, the
+//! headless [`app::TestApp`] and the scripted [`fake_session::FakeSession`]. Each test crate uses only part of them.
 #![allow(dead_code)]
 
 pub mod app;
+pub mod fake_session;
 
 use databasetui::app::keys::{Chord, BINDINGS, VIM_HELP};
 use databasetui::app::nav::NAV_HELP;

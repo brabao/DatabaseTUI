@@ -5,7 +5,10 @@ use super::keys::Action;
 use super::layout::Focus;
 use super::App;
 use crate::config::connections::ConnectionConfig;
-use crate::db::worker::{spawn_session, MetadataRequest, SessionCommand, SessionEvent, SessionId};
+use crate::db::types::TxMode;
+use crate::db::worker::{
+    spawn_session, MetadataRequest, SessionCommand, SessionEvent, SessionId, SessionSpec,
+};
 use crate::i18n::{tr, trf, Msg};
 use crate::ui::db_tree::{DbTreeAction, NodeKey};
 use crate::ui::modal::{ConnectionFormState, Modal, ModalAction};
@@ -96,14 +99,15 @@ impl App {
                 return;
             };
             let id = self.next_session_id();
-            let handle = spawn_session(
-                &self.rt,
-                id,
-                cfg,
-                self.secrets.clone(),
-                self.connect_timeout,
-                self.session_tx.clone(),
-            );
+            // Metadata never runs in a transaction of its own.
+            let spec = SessionSpec {
+                config: cfg,
+                database: None,
+                secrets: self.secrets.clone(),
+                timeout: self.connect_timeout,
+                mode: TxMode::Auto,
+            };
+            let handle = spawn_session(&self.rt, id, spec, self.session_tx.clone());
             self.meta.insert(conn.to_string(), handle);
         }
         if let Some(h) = self.meta.get(conn) {
@@ -127,10 +131,15 @@ impl App {
                 }
                 self.tree.on_metadata(conn, &request, &result);
             }
-            SessionEvent::ConnectFailed(e) => {
+            SessionEvent::ConnectFailed(e) | SessionEvent::Disconnected { error: e, .. } => {
                 // The worker stopped; expanding again starts a new one.
                 self.meta.remove(conn);
                 let msg = e.localized();
+                self.tree.set_conn_error(conn, msg.clone());
+                self.set_status(msg, MessageLevel::Error);
+            }
+            SessionEvent::WorkerDied { message: msg } => {
+                self.meta.remove(conn);
                 self.tree.set_conn_error(conn, msg.clone());
                 self.set_status(msg, MessageLevel::Error);
             }
