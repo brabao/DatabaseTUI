@@ -729,6 +729,19 @@ pub enum Msg {
     SshLost,
     /// SSH: the server closed the login while a question waited.
     SshServerGaveUp,
+    /// SSH: added to a failed authentication when the server closed the
+    /// login after too many attempts.
+    SshAuthTooMany,
+    /// SSH: a network step took longer than its limit (`{secs}`).
+    SshTimedOut,
+    /// SSH warning: a trusted host key could not be saved (`{file}`,
+    /// `{msg}`).
+    SshHostKeyNotSaved,
+    /// SSH warning: a named identity file does not exist (`{path}`).
+    SshIdentityMissing,
+    /// SSH warning: a key or certificate file cannot be used (`{path}`,
+    /// `{msg}`).
+    SshKeyUnusable,
     /// `ssh_config`: the file is not UTF-8.
     SshConfigNotUtf8,
     /// `ssh_config`: the file could not be read (`{msg}`).
@@ -1514,6 +1527,16 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SshLost) => "Túnel SSH caiu: {msg}",
         (Locale::En, Msg::SshServerGaveUp) => "the server ended the login while waiting for your answer; try again",
         (Locale::PtBr, Msg::SshServerGaveUp) => "o servidor encerrou o login enquanto esperava sua resposta; tente de novo",
+        (Locale::En, Msg::SshAuthTooMany) => "the server closed the login after too many attempts; set IdentitiesOnly yes in ~/.ssh/config or choose the key in the SSH key field",
+        (Locale::PtBr, Msg::SshAuthTooMany) => "o servidor encerrou o login depois de tentativas demais; use IdentitiesOnly yes no ~/.ssh/config ou escolha a chave no campo SSH chave",
+        (Locale::En, Msg::SshTimedOut) => "timed out after {secs} s",
+        (Locale::PtBr, Msg::SshTimedOut) => "tempo esgotado depois de {secs} s",
+        (Locale::En, Msg::SshHostKeyNotSaved) => "the host key could not be saved to {file} ({msg}); it is trusted until dbtui exits",
+        (Locale::PtBr, Msg::SshHostKeyNotSaved) => "não foi possível gravar a chave do host em {file} ({msg}); ela fica confiada até o dbtui fechar",
+        (Locale::En, Msg::SshIdentityMissing) => "the identity file {path} does not exist",
+        (Locale::PtBr, Msg::SshIdentityMissing) => "o arquivo de identidade {path} não existe",
+        (Locale::En, Msg::SshKeyUnusable) => "cannot use {path}: {msg}",
+        (Locale::PtBr, Msg::SshKeyUnusable) => "não foi possível usar {path}: {msg}",
         (Locale::En, Msg::SshConfigNotUtf8) => "not valid UTF-8",
         (Locale::PtBr, Msg::SshConfigNotUtf8) => "não é UTF-8 válido",
         (Locale::En, Msg::SshConfigReadFailed) => "cannot read the file: {msg}",
