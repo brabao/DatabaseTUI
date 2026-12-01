@@ -148,7 +148,7 @@ impl TestSshServer {
         let opts = Arc::new(opts);
         let config = Arc::new(server::Config {
             keys: vec![host],
-            methods: offered(&opts, &[]),
+            methods: method_set(&offered(&opts, &[])),
             auth_rejection_time: Duration::from_millis(5),
             auth_rejection_time_initial: Some(Duration::ZERO),
             max_auth_attempts: opts.max_auth_tries as usize,
@@ -231,20 +231,42 @@ impl Drop for TestSshServer {
     }
 }
 
-/// The methods still open after `done` succeeded.
-fn offered(opts: &ServerOpts, done: &[&'static str]) -> MethodSet {
-    let mut kinds = Vec::new();
-    let wanted =
-        |m: &str| (opts.require.is_empty() || opts.require.contains(&m)) && !done.contains(&m);
-    if (!opts.authorized.is_empty() || opts.trusted_ca.is_some()) && wanted("publickey") {
-        kinds.push(MethodKind::PublicKey);
+/// The methods the server lists after `done` succeeded, like sshd's
+/// `AuthenticationMethods`: without `require`, every configured method;
+/// with it, only the next method of the chain.
+fn offered(opts: &ServerOpts, done: &[&'static str]) -> Vec<&'static str> {
+    let configured = |m: &str| match m {
+        "publickey" => !opts.authorized.is_empty() || opts.trusted_ca.is_some(),
+        "keyboard-interactive" => !opts.kbd_rounds.is_empty(),
+        "password" => opts.password.is_some(),
+        _ => false,
+    };
+    if opts.require.is_empty() {
+        ["publickey", "keyboard-interactive", "password"]
+            .into_iter()
+            .filter(|m| configured(m))
+            .collect()
+    } else {
+        opts.require
+            .iter()
+            .copied()
+            .find(|m| !done.contains(m))
+            .filter(|m| configured(m))
+            .into_iter()
+            .collect()
     }
-    if !opts.kbd_rounds.is_empty() && wanted("keyboard-interactive") {
-        kinds.push(MethodKind::KeyboardInteractive);
-    }
-    if opts.password.is_some() && wanted("password") {
-        kinds.push(MethodKind::Password);
-    }
+}
+
+fn method_set(names: &[&str]) -> MethodSet {
+    let kinds: Vec<MethodKind> = names
+        .iter()
+        .filter_map(|m| match *m {
+            "publickey" => Some(MethodKind::PublicKey),
+            "keyboard-interactive" => Some(MethodKind::KeyboardInteractive),
+            "password" => Some(MethodKind::Password),
+            _ => None,
+        })
+        .collect();
     MethodSet::from(&kinds[..])
 }
 
@@ -261,21 +283,31 @@ struct Conn {
 impl Conn {
     fn reject(&self) -> Auth {
         Auth::Reject {
-            proceed_with_methods: Some(offered(&self.opts, &self.done)),
+            proceed_with_methods: Some(method_set(&offered(&self.opts, &self.done))),
             partial_success: false,
         }
     }
 
-    /// `method` succeeded: in, or on to the next required method.
+    /// Whether `method` may be tried now (listed in the current offer).
+    fn allowed(&self, method: &str) -> bool {
+        offered(&self.opts, &self.done).contains(&method)
+    }
+
+    /// `method` succeeded: in, on to the next method of the chain (partial
+    /// success), or refused when the chain does not want it now.
     fn passed(&mut self, method: &'static str) -> Auth {
-        if !self.done.contains(&method) {
-            self.done.push(method);
+        if !self.allowed(method) {
+            return self.reject();
         }
+        if self.opts.require.is_empty() {
+            return Auth::Accept;
+        }
+        self.done.push(method);
         if self.opts.require.iter().all(|m| self.done.contains(m)) {
             Auth::Accept
         } else {
             Auth::Reject {
-                proceed_with_methods: Some(offered(&self.opts, &self.done)),
+                proceed_with_methods: Some(method_set(&offered(&self.opts, &self.done))),
                 partial_success: true,
             }
         }
@@ -315,7 +347,8 @@ impl server::Handler for Conn {
             .authorized
             .iter()
             .any(|k| k.key_data() == offer.public_key.key_data());
-        if user == self.opts.user && (known || self.opts.trusted_ca.is_some()) {
+        let candidate = known || self.opts.trusted_ca.is_some();
+        if user == self.opts.user && candidate && self.allowed("publickey") {
             Ok(Auth::Accept)
         } else {
             Ok(self.reject())
@@ -371,7 +404,7 @@ impl server::Handler for Conn {
         _submethods: &str,
         response: Option<server::Response<'a>>,
     ) -> Result<Auth, Self::Error> {
-        if user != self.opts.user || self.opts.kbd_rounds.is_empty() {
+        if user != self.opts.user || !self.allowed("keyboard-interactive") {
             return Ok(self.reject());
         }
         let Some(response) = response else {

@@ -2,11 +2,8 @@
 //! order within the methods the server offers) and the login loop.
 //!
 //! Public key authentication uses the agent's identities (certificates
-//! included), then the identity files, each with its certificate. An
-//! encrypted key's passphrase comes from [`Secrets`] when one is stored
-//! for that very key (owner: its canonical path), else from the user, at
-//! most [`PASSPHRASE_TRIES`] times; a passphrase that decrypts the key is
-//! kept in memory at once.
+//! included), then the identity files ([`super::keys`]), each with its
+//! certificate.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -16,24 +13,18 @@ use std::time::Duration;
 use russh::client::AuthResult;
 use russh::keys::agent::client::{AgentClient, AgentStream};
 use russh::keys::agent::AgentIdentity;
-use russh::keys::{Algorithm, Certificate, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey};
+use russh::keys::{Algorithm, HashAlg, PrivateKeyWithHashAlg, PublicKey};
 use russh::MethodSet;
-use zeroize::Zeroizing;
 
 use super::config::{AgentSource, ResolvedHost};
 use super::deadline::{Deadline, Elapsed};
-use super::hop::{blocking, timed_out, warning, HopConn};
-use super::prompt::{PromptAnswer, PromptRequest, Prompter};
+use super::hop::{blocking, timed_out, HopConn};
+use super::keys::{key_files, load_certificate, unlock, unusable, KeyFile};
+use super::prompt::Prompter;
 use super::{HopLabel, Method, SshEnv, SshError};
 use crate::config::connections::PasswordMode;
 use crate::i18n::{trf, Msg};
 use crate::secrets::{Secret, Secrets, SshSecretKind};
-
-/// How many passphrases the user may type for one key.
-pub const PASSPHRASE_TRIES: usize = 3;
-
-/// The first line of a key in OpenSSH's own format.
-const OPENSSH_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----";
 
 /// One authentication attempt, in the order [`plan`] gives them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,18 +57,6 @@ pub struct AgentKey {
     pub cert: bool,
     /// The agent's comment for it.
     pub comment: String,
-}
-
-/// One private key file that exists, as [`plan`] sees it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KeyFile {
-    /// The private key.
-    pub path: PathBuf,
-    /// Its public key, when it can be read without the passphrase (from
-    /// an OpenSSH key or the `.pub` next to it).
-    pub public: Option<PublicKey>,
-    /// The certificate that goes with it.
-    pub cert: Option<PathBuf>,
 }
 
 /// The attempts to make, in order (design §6.8). The methods follow
@@ -240,8 +219,10 @@ pub(crate) struct AuthOutcome {
     /// The method that let the user in; `None` when the server asked for
     /// none.
     pub(crate) method: Option<Method>,
-    /// The secrets that worked (`kind`, owner, secret). The caller decides
-    /// where they go (the keyring holds only the last hop's).
+    /// The secrets the user typed (or changed) that worked (`kind`, owner,
+    /// secret); a stored one that worked as it was is left out, so the
+    /// keyring is not rewritten on every login. The caller decides where
+    /// they go (the keyring holds only the last hop's).
     pub(crate) to_store: Vec<(SshSecretKind, String, Secret)>,
     /// Localized warnings (key files that could not be used, an agent that
     /// would not sign).
@@ -527,258 +508,13 @@ async fn file_attempt(
     }))
 }
 
-async fn load_certificate(path: &Path) -> Result<Certificate, String> {
-    let path = path.to_path_buf();
-    blocking(move || russh::keys::load_openssh_certificate(&path).map_err(|e| e.to_string()))
-        .await
-        .and_then(|loaded| loaded)
-}
-
-/// Reads and, when encrypted, decrypts the key in `path`. Returns the key
-/// with the passphrase that decrypted it (and its owner), or `None` when
-/// the key cannot be used: unreadable (a warning), or no passphrase that
-/// works (none stored, the user declined, `secrets = none`, `BatchMode`,
-/// or [`PASSPHRASE_TRIES`] wrong ones). The `bool` tells whether the user
-/// was asked.
-async fn unlock(
-    hop: &HopLabel,
-    path: &Path,
-    r: &ResolvedHost,
-    ctx: &AuthCtx<'_>,
-    warnings: &mut Vec<String>,
-) -> (Option<(PrivateKey, Option<(String, Secret)>)>, bool) {
-    let p = path.to_path_buf();
-    let text = match blocking(move || std::fs::read_to_string(p).map(Zeroizing::new)).await {
-        Ok(Ok(text)) => text,
-        Ok(Err(e)) => {
-            warnings.push(unusable(hop, path, &e.to_string()));
-            return (None, false);
-        }
-        Err(message) => {
-            warnings.push(unusable(hop, path, &message));
-            return (None, false);
-        }
-    };
-    match decode_in_background(&text, None).await {
-        Ok(key) => return (Some((key, None)), false),
-        Err(Decode::Encrypted | Decode::Wrong) => {}
-        Err(Decode::Bad(message)) => {
-            warnings.push(unusable(hop, path, &message));
-            return (None, false);
-        }
-    }
-
-    let owner = {
-        let p = path.to_path_buf();
-        blocking(move || std::fs::canonicalize(&p).unwrap_or(p))
-            .await
-            .unwrap_or_else(|_| path.to_path_buf())
-            .display()
-            .to_string()
-    };
-    let kind = SshSecretKind::Passphrase;
-    let mut stored = match ctx.mode {
-        PasswordMode::Keyring => ctx
-            .secrets
-            .ssh_lookup(ctx.conn_id, kind, &owner)
-            .await
-            .ok()
-            .flatten(),
-        PasswordMode::Ask => ctx.secrets.ssh_recall(ctx.conn_id, kind, &owner),
-        PasswordMode::None => None,
-    };
-    let may_ask = ctx.mode != PasswordMode::None && !r.batch_mode;
-    let mut typed = 0;
-    let mut retry = false;
-    loop {
-        let passphrase = match stored.take() {
-            Some(s) => s,
-            None if may_ask && typed < PASSPHRASE_TRIES => {
-                typed += 1;
-                let req = PromptRequest::Passphrase {
-                    hop: hop.clone(),
-                    key_path: path.to_path_buf(),
-                    retry,
-                };
-                let answer = {
-                    let _asking = ctx.deadline.pause();
-                    ctx.prompter.ask(req).await
-                };
-                match answer {
-                    PromptAnswer::Secret(s) => s,
-                    _ => return (None, true),
-                }
-            }
-            None => return (None, typed > 0),
-        };
-        match decode_in_background(&text, Some(&passphrase)).await {
-            Ok(key) => {
-                // Proven right: kept in memory now, so a retry after the
-                // server gives up does not ask again.
-                let copy = Secret::new(passphrase.expose().to_owned());
-                ctx.secrets.ssh_remember(ctx.conn_id, kind, &owner, copy);
-                return (Some((key, Some((owner, passphrase)))), typed > 0);
-            }
-            Err(Decode::Encrypted | Decode::Wrong) => retry = true,
-            Err(Decode::Bad(message)) => {
-                warnings.push(unusable(hop, path, &message));
-                return (None, typed > 0);
-            }
-        }
-    }
-}
-
-/// Why a key could not be decoded.
-enum Decode {
-    /// It is encrypted and no passphrase was given.
-    Encrypted,
-    /// The passphrase does not decrypt it.
-    Wrong,
-    /// It is not a key we can read.
-    Bad(String),
-}
-
-/// Decodes (and decrypts, which is slow by design) off the async threads.
-async fn decode_in_background(
-    text: &Zeroizing<String>,
-    passphrase: Option<&Secret>,
-) -> Result<PrivateKey, Decode> {
-    let text = text.clone();
-    let passphrase = passphrase.map(|s| Secret::new(s.expose().to_owned()));
-    blocking(move || decode(&text, passphrase.as_ref().map(Secret::expose)))
-        .await
-        .unwrap_or_else(|message| Err(Decode::Bad(message)))
-}
-
-/// Decodes a private key file's text, decrypting it with `passphrase`.
-fn decode(text: &str, passphrase: Option<&str>) -> Result<PrivateKey, Decode> {
-    if text.contains(OPENSSH_KEY) {
-        let key = PrivateKey::from_openssh(text).map_err(|e| Decode::Bad(e.to_string()))?;
-        if !key.is_encrypted() {
-            return Ok(key);
-        }
-        let Some(passphrase) = passphrase else {
-            return Err(Decode::Encrypted);
-        };
-        return key.decrypt(passphrase).map_err(|_| Decode::Wrong);
-    }
-    // PEM and PKCS#8 keys (`ssh-keygen -m PEM`, older OpenSSH).
-    let encrypted =
-        text.contains("Proc-Type: 4,ENCRYPTED") || text.contains("BEGIN ENCRYPTED PRIVATE KEY");
-    match (encrypted, passphrase) {
-        (true, None) => Err(Decode::Encrypted),
-        (true, Some(p)) => russh::keys::decode_secret_key(text, Some(p)).map_err(|_| Decode::Wrong),
-        (false, _) => {
-            russh::keys::decode_secret_key(text, None).map_err(|e| Decode::Bad(e.to_string()))
-        }
-    }
-}
-
-/// The identity files of `r` that exist, each with its public key and
-/// certificate, plus localized warnings: a named file that does not exist
-/// (the default `~/.ssh/id_*` are skipped quietly) and files that cannot
-/// be read. Reads the files.
-pub(crate) fn key_files(r: &ResolvedHost, hop: &HopLabel) -> (Vec<KeyFile>, Vec<String>) {
-    let mut warnings = Vec::new();
-    let certs: Vec<(PathBuf, Certificate)> = r
-        .certificate_files
-        .iter()
-        .filter_map(|path| match russh::keys::load_openssh_certificate(path) {
-            Ok(cert) => Some((path.clone(), cert)),
-            Err(e) => {
-                warnings.push(unusable(hop, path, &e.to_string()));
-                None
-            }
-        })
-        .collect();
-    let mut files: Vec<KeyFile> = Vec::new();
-    for id in &r.identity_files {
-        if files.iter().any(|f| f.path == id.path) {
-            continue;
-        }
-        let text = match std::fs::read_to_string(&id.path) {
-            Ok(text) => Zeroizing::new(text),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if id.explicit {
-                    let text = trf(Msg::SshIdentityMissing, &[("path", &id.path.display())]);
-                    warnings.push(warning(hop, &text));
-                }
-                continue;
-            }
-            Err(e) => {
-                warnings.push(unusable(hop, &id.path, &e.to_string()));
-                continue;
-            }
-        };
-        let public = public_of(&text, &id.path);
-        let cert = certificate_for(&id.path, public.as_ref(), &certs);
-        files.push(KeyFile {
-            path: id.path.clone(),
-            public,
-            cert,
-        });
-    }
-    (files, warnings)
-}
-
-/// The public key of a private key file: inside it (OpenSSH format, even
-/// encrypted), else in `<path>.pub`.
-fn public_of(text: &str, path: &Path) -> Option<PublicKey> {
-    if text.contains(OPENSSH_KEY) {
-        if let Ok(key) = PrivateKey::from_openssh(text) {
-            return Some(key.public_key().clone());
-        }
-    }
-    russh::keys::load_public_key(with_suffix(path, ".pub")).ok()
-}
-
-/// The certificate for the key in `path`: a `CertificateFile` of the same
-/// key, else `<path>-cert.pub` (when it certifies that key, or when the
-/// key's public part is unknown).
-fn certificate_for(
-    path: &Path,
-    public: Option<&PublicKey>,
-    certs: &[(PathBuf, Certificate)],
-) -> Option<PathBuf> {
-    if let Some(public) = public {
-        if let Some((cert_path, _)) = certs
-            .iter()
-            .find(|(_, c)| c.public_key() == public.key_data())
-        {
-            return Some(cert_path.clone());
-        }
-    }
-    let own = with_suffix(path, "-cert.pub");
-    match russh::keys::load_openssh_certificate(&own) {
-        Ok(c) if public.is_none_or(|p| c.public_key() == p.key_data()) => Some(own),
-        _ => None,
-    }
-}
-
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(suffix);
-    PathBuf::from(name)
-}
-
-/// A warning about a key or certificate file that cannot be used.
-fn unusable(hop: &HopLabel, path: &Path, message: &str) -> String {
-    let text = trf(
-        Msg::SshKeyUnusable,
-        &[("path", &path.display()), ("msg", &message)],
-    );
-    warning(hop, &text)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::secrets::MemorySecretStore;
     use crate::ssh::config::{resolve, Overrides};
-    use crate::ssh::prompt::ScriptedPrompter;
     use crate::ssh::SshEnv;
     use russh::keys::ssh_key::private::Ed25519Keypair;
-    use russh::keys::ssh_key::{Cipher, Kdf, LineEnding};
+    use russh::keys::PrivateKey;
 
     fn key(seed: u8) -> PublicKey {
         PrivateKey::from(Ed25519Keypair::from_seed(&[seed; 32]))
@@ -886,152 +622,5 @@ mod tests {
                 },
             ]
         );
-    }
-
-    fn hop() -> HopLabel {
-        HopLabel {
-            user: "u".into(),
-            host: "h".into(),
-            port: 22,
-            via: None,
-        }
-    }
-
-    /// An ed25519 key encrypted with `passphrase` in `dir/id`, and its
-    /// canonical path (the owner of its passphrase).
-    fn encrypted_key(dir: &Path, passphrase: &str) -> (PathBuf, String) {
-        let key = PrivateKey::from(Ed25519Keypair::from_seed(&[4; 32]))
-            .encrypt_with(
-                Cipher::Aes256Ctr,
-                Kdf::Bcrypt {
-                    salt: vec![1; 16],
-                    rounds: 1,
-                },
-                7,
-                passphrase,
-            )
-            .unwrap();
-        let path = dir.join("id");
-        std::fs::write(&path, key.to_openssh(LineEnding::LF).unwrap().as_bytes()).unwrap();
-        let owner = std::fs::canonicalize(&path).unwrap().display().to_string();
-        (path, owner)
-    }
-
-    fn secrets() -> Secrets {
-        Secrets::new(Arc::new(MemorySecretStore::new()))
-    }
-
-    async fn try_unlock(
-        path: &Path,
-        secrets: &Secrets,
-        mode: PasswordMode,
-        prompter: &ScriptedPrompter,
-    ) -> Option<Option<(String, String)>> {
-        let deadline = Deadline::new(Duration::from_secs(5));
-        let ctx = AuthCtx {
-            secrets,
-            conn_id: "c",
-            mode,
-            prompter,
-            deadline: &deadline,
-            agent: None,
-        };
-        let mut warnings = Vec::new();
-        let (unlocked, _) = unlock(&hop(), path, &host("Host h\n"), &ctx, &mut warnings).await;
-        assert!(warnings.is_empty(), "{warnings:?}");
-        unlocked.map(|(_, pass)| pass.map(|(owner, s)| (owner, s.expose().to_owned())))
-    }
-
-    fn asked(path: &Path, retry: bool) -> PromptRequest {
-        PromptRequest::Passphrase {
-            hop: hop(),
-            key_path: path.to_path_buf(),
-            retry,
-        }
-    }
-
-    #[tokio::test]
-    async fn wrong_stored_passphrase_reprompts_once() {
-        let d = tempfile::tempdir().unwrap();
-        let (path, owner) = encrypted_key(d.path(), "certa");
-        let s = secrets();
-        let old = || Secret::new("velha".into());
-        s.ssh_remember("c", SshSecretKind::Passphrase, &owner, old());
-
-        let p = ScriptedPrompter::new(vec![PromptAnswer::Secret(Secret::new("certa".into()))]);
-        let got = try_unlock(&path, &s, PasswordMode::Keyring, &p).await;
-        assert_eq!(got, Some(Some((owner.clone(), "certa".to_owned()))));
-        assert_eq!(p.requests(), vec![asked(&path, true)]);
-        let kept = s
-            .ssh_recall("c", SshSecretKind::Passphrase, &owner)
-            .unwrap();
-        assert_eq!(kept.expose(), "certa", "kept in memory once it decrypted");
-
-        // Declining gives up on the key: one question, no loop.
-        s.ssh_remember("c", SshSecretKind::Passphrase, &owner, old());
-        let p = ScriptedPrompter::new(vec![PromptAnswer::Declined]);
-        assert_eq!(try_unlock(&path, &s, PasswordMode::Keyring, &p).await, None);
-        assert_eq!(p.requests(), vec![asked(&path, true)]);
-    }
-
-    #[tokio::test]
-    async fn stored_secret_wrong_owner_not_sent() {
-        let d = tempfile::tempdir().unwrap();
-        let (path, owner) = encrypted_key(d.path(), "certa");
-        let s = secrets();
-        // The right passphrase, but stored for another key: never used.
-        s.ssh_remember(
-            "c",
-            SshSecretKind::Passphrase,
-            "/elsewhere/id",
-            Secret::new("certa".into()),
-        );
-        let p = ScriptedPrompter::new(vec![PromptAnswer::Secret(Secret::new("certa".into()))]);
-        let got = try_unlock(&path, &s, PasswordMode::Ask, &p).await;
-        assert_eq!(got, Some(Some((owner, "certa".to_owned()))));
-        assert_eq!(p.requests(), vec![asked(&path, false)]);
-    }
-
-    #[tokio::test]
-    async fn three_wrong_passphrases_then_give_up() {
-        let d = tempfile::tempdir().unwrap();
-        let (path, _) = encrypted_key(d.path(), "certa");
-        let wrong = || PromptAnswer::Secret(Secret::new("errada".into()));
-        let p = ScriptedPrompter::new(vec![wrong(), wrong(), wrong(), wrong()]);
-        assert_eq!(
-            try_unlock(&path, &secrets(), PasswordMode::Keyring, &p).await,
-            None
-        );
-        assert_eq!(
-            p.requests(),
-            vec![asked(&path, false), asked(&path, true), asked(&path, true)]
-        );
-    }
-
-    #[tokio::test]
-    async fn secrets_none_never_asks_nor_uses_stored() {
-        let d = tempfile::tempdir().unwrap();
-        let (path, owner) = encrypted_key(d.path(), "certa");
-        let s = secrets();
-        s.ssh_remember(
-            "c",
-            SshSecretKind::Passphrase,
-            &owner,
-            Secret::new("certa".into()),
-        );
-        let p = ScriptedPrompter::new(vec![PromptAnswer::Secret(Secret::new("certa".into()))]);
-        assert_eq!(try_unlock(&path, &s, PasswordMode::None, &p).await, None);
-        assert!(p.requests().is_empty());
-    }
-
-    #[test]
-    fn decode_tells_encrypted_wrong_and_bad_apart() {
-        let d = tempfile::tempdir().unwrap();
-        let (path, _) = encrypted_key(d.path(), "certa");
-        let text = std::fs::read_to_string(path).unwrap();
-        assert!(matches!(decode(&text, None), Err(Decode::Encrypted)));
-        assert!(matches!(decode(&text, Some("x")), Err(Decode::Wrong)));
-        assert!(decode(&text, Some("certa")).is_ok());
-        assert!(matches!(decode("not a key", None), Err(Decode::Bad(_))));
     }
 }

@@ -19,7 +19,7 @@ use databasetui::ssh::{HopLabel, Method, PromptAnswer, PromptRequest, SshEnv, Ss
 use tempfile::TempDir;
 
 use common::ssh_server::{
-    ed25519, user_certificate, write_key, ServerOpts, TestAgent, TestSshServer,
+    ed25519, user_certificate, write_key, KbdRound, ServerOpts, TestAgent, TestSshServer,
 };
 
 const CONN: &str = "c";
@@ -401,8 +401,12 @@ async fn stored_passphrase_is_used_without_asking() {
     );
     let r = home.resolve(&server, &identity(&path));
     let p = prompter(vec![]);
-    try_login(&r, &home.ctx(&s, &p)).await.unwrap();
+    let mut login = try_login(&r, &home.ctx(&s, &p)).await.unwrap();
     assert!(p.requests().is_empty());
+    assert!(
+        login.take_secrets().is_empty(),
+        "unchanged: nothing to store again"
+    );
 }
 
 #[tokio::test]
@@ -544,4 +548,105 @@ async fn deadline_pauses_while_prompting() {
     let login = try_login(&r, &home.ctx(&secrets(), &p)).await.unwrap();
     assert_eq!(login.method(), Some(&Method::Key(path)));
     assert_eq!(p.requests().len(), 2);
+}
+
+/// A bare `russh` client that trusts any host key, to look at what the
+/// test server offers.
+struct AnyHost;
+
+impl russh::client::Handler for AnyHost {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        _key: &russh::keys::PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        Ok(true)
+    }
+}
+
+#[tokio::test]
+async fn test_server_offers_one_step_of_the_chain_at_a_time() {
+    use russh::client::{AuthResult, KeyboardInteractiveAuthResponse as Kbd};
+    use russh::keys::PrivateKeyWithHashAlg;
+    use russh::MethodKind;
+
+    let key = ed25519(1);
+    let server = TestSshServer::start(ServerOpts {
+        authorized: vec![key.public_key().clone()],
+        password: Some("pw".into()),
+        kbd_rounds: vec![KbdRound {
+            name: String::new(),
+            instruction: String::new(),
+            prompts: vec![("Verification code: ".into(), false)],
+            answers: vec!["123456".into()],
+        }],
+        require: vec!["publickey", "keyboard-interactive"],
+        ..Default::default()
+    })
+    .await;
+    let mut c = russh::client::connect(
+        Arc::new(russh::client::Config::default()),
+        server.addr(),
+        AnyHost,
+    )
+    .await
+    .unwrap();
+    let offered = |r: AuthResult| match r {
+        AuthResult::Failure {
+            remaining_methods,
+            partial_success,
+        } => (remaining_methods.to_vec(), partial_success),
+        AuthResult::Success => panic!("let in too early"),
+    };
+
+    // Only the first step of the chain is offered.
+    let none = c.authenticate_none("dbtui").await.unwrap();
+    assert_eq!(offered(none), (vec![MethodKind::PublicKey], false));
+    // Methods out of order, or outside the chain, are refused even with
+    // the right credentials, and the offer does not move.
+    let pw = c.authenticate_password("dbtui", "pw").await.unwrap();
+    assert_eq!(offered(pw), (vec![MethodKind::PublicKey], false));
+    match c
+        .authenticate_keyboard_interactive_start("dbtui", None)
+        .await
+        .unwrap()
+    {
+        Kbd::Failure {
+            remaining_methods,
+            partial_success,
+        } => assert_eq!(
+            (remaining_methods.to_vec(), partial_success),
+            (vec![MethodKind::PublicKey], false)
+        ),
+        other => panic!("{other:?}"),
+    }
+
+    // The key passes the first step: partial success, then only the
+    // second step is offered.
+    let signed = PrivateKeyWithHashAlg::new(Arc::new(key), None);
+    let pk = c.authenticate_publickey("dbtui", signed).await.unwrap();
+    assert_eq!(offered(pk), (vec![MethodKind::KeyboardInteractive], true));
+    let pw = c.authenticate_password("dbtui", "pw").await.unwrap();
+    assert_eq!(offered(pw), (vec![MethodKind::KeyboardInteractive], false));
+    assert_eq!(server.logins(), 0);
+
+    let round = c
+        .authenticate_keyboard_interactive_start("dbtui", None)
+        .await
+        .unwrap();
+    assert!(matches!(round, Kbd::InfoRequest { .. }), "{round:?}");
+    let done = c
+        .authenticate_keyboard_interactive_respond(vec!["123456".into()])
+        .await
+        .unwrap();
+    assert!(matches!(done, Kbd::Success), "{done:?}");
+    // `auth_succeeded` runs in the server's session task.
+    for _ in 0..100 {
+        if server.logins() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(server.logins(), 1);
 }
