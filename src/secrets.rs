@@ -572,6 +572,17 @@ impl Secrets {
         Ok(Some(kept))
     }
 
+    /// The SSH secret `kind` of `conn_id` for `owner` from memory only;
+    /// never asks the keyring (for `ask` connections). Never blocks.
+    pub fn ssh_recall(&self, conn_id: &str, kind: SshSecretKind, owner: &str) -> Option<Secret> {
+        let key = SshKey {
+            conn_id: conn_id.to_owned(),
+            kind,
+            owner: owner.to_owned(),
+        };
+        self.ssh_memory().get(&key).map(Secret::duplicate)
+    }
+
     /// Keeps the SSH secret `kind` of `conn_id` for `owner` in memory only
     /// (an `ask` secret, an intermediate hop, or one not verified yet).
     /// Never blocks.
@@ -1384,6 +1395,19 @@ mod tests {
             Some("z")
         );
         assert_eq!(fake.calls(), before, "answered from memory");
+
+        // `ssh_recall` reads memory only, by owner.
+        let fresh = Secrets::new(fake.clone());
+        assert!(fresh.ssh_recall("c", Password, "u@a:22").is_none());
+        assert_eq!(fake.calls(), before, "the keyring was not asked");
+        assert_eq!(
+            secrets
+                .ssh_recall("f", Password, "u@h:22")
+                .as_ref()
+                .map(Secret::expose),
+            Some("z")
+        );
+        assert!(secrets.ssh_recall("f", Password, "u@g:22").is_none());
     }
 
     #[tokio::test]

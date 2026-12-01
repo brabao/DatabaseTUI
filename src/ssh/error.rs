@@ -138,12 +138,15 @@ pub enum SshError {
         hop: HopLabel,
     },
     /// Every authentication method failed.
-    #[error("{hop}: authentication failed (tried {tried:?})")]
+    #[error("{hop}: authentication failed (tried {tried:?}{})", if *too_many { "; too many attempts" } else { "" })]
     AuthFailed {
         /// The hop.
         hop: HopLabel,
         /// What was tried, in order.
         tried: Vec<Method>,
+        /// The server closed the login after too many attempts (the text
+        /// suggests `IdentitiesOnly`).
+        too_many: bool,
     },
     /// The SSH agent could not be used (a warning: login goes on without
     /// it).
@@ -241,12 +244,20 @@ impl SshError {
                 &trf(Msg::SshHostKeyUnknown, &[("fingerprint", fingerprint)]),
             ),
             SshError::HostKeyRejected { hop } => hopped(hop, tr(Msg::SshHostKeyRejected)),
-            SshError::AuthFailed { hop, tried } => {
-                let text = if tried.is_empty() {
+            SshError::AuthFailed {
+                hop,
+                tried,
+                too_many,
+            } => {
+                let mut text = if tried.is_empty() {
                     tr(Msg::SshAuthNothingTried).to_string()
                 } else {
                     trf(Msg::SshAuthFailed, &[("tried", &tried_list(tried))])
                 };
+                if *too_many {
+                    text.push_str("; ");
+                    text.push_str(tr(Msg::SshAuthTooMany));
+                }
                 hopped(hop, &text)
             }
             SshError::Agent { message } => plain(&trf(Msg::SshAgentFailed, &[("msg", message)])),
@@ -398,6 +409,7 @@ mod tests {
                 Method::Key(PathBuf::from("/h/.ssh/id_ed25519")),
                 Method::Password,
             ],
+            too_many: false,
         };
         let tried = format!(
             "{}, /h/.ssh/id_ed25519, {}",
@@ -414,10 +426,24 @@ mod tests {
         let e = SshError::AuthFailed {
             hop: hop("h", None),
             tried: vec![],
+            too_many: false,
         };
         assert_eq!(
             e.localized(),
             format!("SSH srvmgf@h:22222: {}", tr(Msg::SshAuthNothingTried))
+        );
+        let e = SshError::AuthFailed {
+            hop: hop("h", None),
+            tried: vec![Method::Agent],
+            too_many: true,
+        };
+        assert_eq!(
+            e.localized(),
+            format!(
+                "SSH srvmgf@h:22222: {}; {}",
+                trf(Msg::SshAuthFailed, &[("tried", &tr(Msg::SshMethodAgent))]),
+                tr(Msg::SshAuthTooMany)
+            )
         );
     }
 

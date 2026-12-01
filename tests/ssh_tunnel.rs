@@ -1,0 +1,547 @@
+//! The SSH login of one hop against an in-process `russh` server: host key
+//! checks, prompts, the pausable time limit and public key authentication
+//! (agent, key files, passphrases and certificates).
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use databasetui::config::connections::PasswordMode;
+use databasetui::i18n::{self, tr, trf, Locale, Msg};
+use databasetui::secrets::{MemorySecretStore, Secret, Secrets, SshSecretKind};
+use databasetui::ssh::config::{resolve, Overrides, ResolvedHost};
+use databasetui::ssh::hop::{login, EstablishCtx, Login};
+use databasetui::ssh::known_hosts;
+use databasetui::ssh::prompt::ScriptedPrompter;
+use databasetui::ssh::{HopLabel, Method, PromptAnswer, PromptRequest, SshEnv, SshError};
+use tempfile::TempDir;
+
+use common::ssh_server::{
+    ed25519, user_certificate, write_key, ServerOpts, TestAgent, TestSshServer,
+};
+
+const CONN: &str = "c";
+
+/// A home directory with an `ssh_config` whose `Host test` points at the
+/// server, plus whatever `extra` lines are given.
+struct Home {
+    dir: TempDir,
+    env: SshEnv,
+}
+
+impl Home {
+    fn new() -> Home {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".ssh")).unwrap();
+        let env = SshEnv::isolated(dir.path());
+        Home { dir, env }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn known_hosts(&self) -> PathBuf {
+        self.path(".ssh/known_hosts")
+    }
+
+    fn resolve(&self, server: &TestSshServer, extra: &str) -> ResolvedHost {
+        let config = format!(
+            "Host test\n  HostName 127.0.0.1\n  Port {}\n  User dbtui\n{extra}",
+            server.port()
+        );
+        std::fs::write(self.path(".ssh/config"), config).unwrap();
+        resolve("test", &Overrides::default(), &self.env).unwrap()
+    }
+
+    /// Records the server's host key, so no host key question comes up.
+    fn trust(&self, server: &TestSshServer) {
+        let name = format!("[127.0.0.1]:{}", server.port());
+        known_hosts::append(&self.known_hosts(), &name, &server.host_key(), false).unwrap();
+    }
+
+    fn ctx(&self, secrets: &Secrets, prompter: &Arc<ScriptedPrompter>) -> EstablishCtx {
+        EstablishCtx::new(
+            self.env.clone(),
+            secrets.clone(),
+            CONN,
+            PasswordMode::Keyring,
+            prompter.clone(),
+            Duration::from_secs(5),
+        )
+    }
+}
+
+fn secrets() -> Secrets {
+    Secrets::new(Arc::new(MemorySecretStore::new()))
+}
+
+fn prompter(answers: Vec<PromptAnswer>) -> Arc<ScriptedPrompter> {
+    Arc::new(ScriptedPrompter::new(answers))
+}
+
+fn secret(s: &str) -> PromptAnswer {
+    PromptAnswer::Secret(Secret::new(s.into()))
+}
+
+fn hop(server: &TestSshServer) -> HopLabel {
+    HopLabel {
+        user: "dbtui".into(),
+        host: "127.0.0.1".into(),
+        port: server.port(),
+        via: None,
+    }
+}
+
+/// A server that accepts the key of seed 1, and that key written to
+/// `id_test` in `home`.
+async fn key_server(home: &Home) -> (TestSshServer, PathBuf) {
+    let key = ed25519(1);
+    let server = TestSshServer::start(ServerOpts {
+        authorized: vec![key.public_key().clone()],
+        ..Default::default()
+    })
+    .await;
+    let path = home.path(".ssh/id_test");
+    write_key(&path, &key, None);
+    (server, path)
+}
+
+fn identity(path: &Path) -> String {
+    format!("  IdentityFile {}\n", path.display())
+}
+
+async fn try_login(r: &ResolvedHost, ctx: &EstablishCtx) -> Result<Login, SshError> {
+    tokio::time::timeout(Duration::from_secs(20), login(r, ctx))
+        .await
+        .expect("login hung")
+}
+
+#[tokio::test]
+async fn host_key_unknown_trust_and_decline() {
+    let home = Home::new();
+    let (server, key) = key_server(&home).await;
+    let r = home.resolve(&server, &identity(&key));
+    let p = prompter(vec![PromptAnswer::Trust]);
+    let login = try_login(&r, &home.ctx(&secrets(), &p)).await.unwrap();
+    assert_eq!(login.method(), Some(&Method::Key(key.clone())));
+    assert_eq!(login.host_key_algorithm(), "ssh-ed25519");
+    let name = format!("[127.0.0.1]:{}", server.port());
+    assert_eq!(
+        p.requests(),
+        vec![PromptRequest::HostKey {
+            hop: hop(&server),
+            host_key_name: name.clone(),
+            algorithm: "ssh-ed25519".into(),
+            fingerprint_sha256: known_hosts::fingerprint(&server.host_key()),
+            save_to: home.known_hosts(),
+        }]
+    );
+    let saved = std::fs::read_to_string(home.known_hosts()).unwrap();
+    assert!(
+        saved.starts_with(&format!("{name} ssh-ed25519 ")),
+        "{saved}"
+    );
+    assert_eq!(
+        known_hosts::check(&[home.known_hosts()], &name, &server.host_key()),
+        known_hosts::HostKeyStatus::Trusted
+    );
+
+    let home = Home::new();
+    let (server, key) = key_server(&home).await;
+    let r = home.resolve(&server, &identity(&key));
+    let p = prompter(vec![PromptAnswer::Declined]);
+    let err = try_login(&r, &home.ctx(&secrets(), &p))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err, SshError::HostKeyRejected { hop: hop(&server) });
+    assert_eq!(p.requests().len(), 1);
+    assert!(!home.known_hosts().exists());
+    assert_eq!(server.logins(), 0);
+}
+
+#[tokio::test]
+async fn host_key_changed_never_asks() {
+    let home = Home::new();
+    let (server, key) = key_server(&home).await;
+    let name = format!("[127.0.0.1]:{}", server.port());
+    let other = ed25519(99).public_key().clone();
+    known_hosts::append(&home.known_hosts(), &name, &other, false).unwrap();
+    let r = home.resolve(&server, &identity(&key));
+    let p = prompter(vec![PromptAnswer::Trust]);
+    let err = try_login(&r, &home.ctx(&secrets(), &p))
+        .await
+        .err()
+        .unwrap();
+    match err {
+        SshError::HostKeyChanged { hop: h, change } => {
+            assert_eq!(h, hop(&server));
+            assert_eq!(change.file, home.known_hosts());
+            assert_eq!(change.line, 1);
+            assert_eq!(
+                change.fingerprint,
+                known_hosts::fingerprint(&server.host_key())
+            );
+            assert_eq!(change.known, vec![known_hosts::fingerprint(&other)]);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(p.requests().is_empty());
+}
+
+#[tokio::test]
+async fn host_key_revoked_is_an_error() {
+    let home = Home::new();
+    let (server, key) = key_server(&home).await;
+    let name = format!("[127.0.0.1]:{}", server.port());
+    let line = format!(
+        "@revoked {name} {}\n",
+        server.host_key().to_openssh().unwrap()
+    );
+    std::fs::write(home.known_hosts(), line).unwrap();
+    let r = home.resolve(&server, &identity(&key));
+    let p = prompter(vec![PromptAnswer::Trust]);
+    let err = try_login(&r, &home.ctx(&secrets(), &p))
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(err, SshError::HostKeyRevoked { .. }), "{err:?}");
+    assert!(p.requests().is_empty());
+}
+
+#[tokio::test]
+async fn strict_yes_and_accept_new() {
+    let home = Home::new();
+    let (server, key) = key_server(&home).await;
+    let r = home.resolve(
+        &server,
+        &format!("{}  StrictHostKeyChecking yes\n", identity(&key)),
+    );
+    let p = prompter(vec![PromptAnswer::Trust]);
+    let err = try_login(&r, &home.ctx(&secrets(), &p))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        err,
+        SshError::HostKeyUnknown {
+            hop: hop(&server),
+            fingerprint: known_hosts::fingerprint(&server.host_key()),
+        }
+    );
+    assert!(p.requests().is_empty());
+    assert!(!home.known_hosts().exists());
+
+    let r = home.resolve(
+        &server,
+        &format!("{}  StrictHostKeyChecking accept-new\n", identity(&key)),
+    );
+    let login = try_login(&r, &home.ctx(&secrets(), &p)).await.unwrap();
+    assert_eq!(login.method(), Some(&Method::Key(key)));
+    assert!(p.requests().is_empty());
+    let name = format!("[127.0.0.1]:{}", server.port());
+    assert_eq!(
+        known_hosts::check(&[home.known_hosts()], &name, &server.host_key()),
+        known_hosts::HostKeyStatus::Trusted
+    );
+}
+
+#[tokio::test]
+async fn unsaved_host_key_is_trusted_for_this_run_with_a_warning() {
+    i18n::init(Locale::PtBr);
+    let home = Home::new();
+    let (server, key) = key_server(&home).await;
+    // A directory where the file should be: the write fails.
+    std::fs::create_dir_all(home.path("kh-dir")).unwrap();
+    let r = home.resolve(
+        &server,
+        &format!(
+            "{}  StrictHostKeyChecking accept-new\n  UserKnownHostsFile {}\n",
+            identity(&key),
+            home.path("kh-dir").display()
+        ),
+    );
+    let p = prompter(vec![]);
+    let ctx = home.ctx(&secrets(), &p);
+    let login = try_login(&r, &ctx).await.unwrap();
+    let w = login.warnings();
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(
+        w[0].contains(&home.path("kh-dir").display().to_string()),
+        "{w:?}"
+    );
+
+    // Still trusted on the next login of this run, with `ask` and no
+    // question.
+    let r = home.resolve(
+        &server,
+        &format!(
+            "{}  UserKnownHostsFile {}\n",
+            identity(&key),
+            home.path("kh-dir").display()
+        ),
+    );
+    try_login(&r, &ctx).await.unwrap();
+    assert!(p.requests().is_empty());
+}
+
+#[tokio::test]
+async fn agent_key_auth() {
+    let home = Home::new();
+    let key = ed25519(1);
+    let server = TestSshServer::start(ServerOpts {
+        authorized: vec![key.public_key().clone()],
+        ..Default::default()
+    })
+    .await;
+    let agent = TestAgent::start(home.dir.path()).await;
+    agent.add(&ed25519(5)).await;
+    agent.add(&key).await;
+    home.trust(&server);
+    let r = home.resolve(
+        &server,
+        &format!("  IdentityAgent {}\n", agent.path().display()),
+    );
+    let p = prompter(vec![]);
+    let login = try_login(&r, &home.ctx(&secrets(), &p)).await.unwrap();
+    assert_eq!(login.method(), Some(&Method::Agent));
+    assert!(login.warnings().is_empty(), "{:?}", login.warnings());
+    assert_eq!(server.logins(), 1);
+    assert!(!login.is_closed());
+}
+
+#[tokio::test]
+async fn unreachable_agent_warns_and_login_goes_on() {
+    i18n::init(Locale::PtBr);
+    let home = Home::new();
+    let (server, key) = key_server(&home).await;
+    home.trust(&server);
+    let r = home.resolve(
+        &server,
+        &format!(
+            "{}  IdentityAgent {}\n",
+            identity(&key),
+            home.path("no-agent.sock").display()
+        ),
+    );
+    let p = prompter(vec![]);
+    let login = try_login(&r, &home.ctx(&secrets(), &p)).await.unwrap();
+    assert_eq!(login.method(), Some(&Method::Key(key)));
+    let prefix = trf(Msg::SshAgentFailed, &[("msg", &"")]);
+    assert!(
+        login
+            .warnings()
+            .iter()
+            .any(|w| w.contains(prefix.trim_end())),
+        "{:?}",
+        login.warnings()
+    );
+}
+
+#[tokio::test]
+async fn encrypted_key_passphrase() {
+    let home = Home::new();
+    let key = ed25519(1);
+    let server = TestSshServer::start(ServerOpts {
+        authorized: vec![key.public_key().clone()],
+        ..Default::default()
+    })
+    .await;
+    let path = home.path(".ssh/id_test");
+    write_key(&path, &key, Some("certa"));
+    home.trust(&server);
+    let r = home.resolve(&server, &identity(&path));
+    let p = prompter(vec![secret("errada"), secret("certa")]);
+    let s = secrets();
+    let mut login = try_login(&r, &home.ctx(&s, &p)).await.unwrap();
+    assert_eq!(login.method(), Some(&Method::Key(path.clone())));
+    let asked = |retry| PromptRequest::Passphrase {
+        hop: hop(&server),
+        key_path: path.clone(),
+        retry,
+    };
+    assert_eq!(p.requests(), vec![asked(false), asked(true)]);
+
+    let owner = std::fs::canonicalize(&path).unwrap().display().to_string();
+    let kept = s
+        .ssh_lookup(CONN, SshSecretKind::Passphrase, &owner)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.expose(), "certa");
+    let to_store = login.take_secrets();
+    assert_eq!(to_store.len(), 1);
+    assert_eq!(to_store[0].0, SshSecretKind::Passphrase);
+    assert_eq!(to_store[0].1, owner);
+    assert_eq!(to_store[0].2.expose(), "certa");
+}
+
+#[tokio::test]
+async fn stored_passphrase_is_used_without_asking() {
+    let home = Home::new();
+    let key = ed25519(1);
+    let server = TestSshServer::start(ServerOpts {
+        authorized: vec![key.public_key().clone()],
+        ..Default::default()
+    })
+    .await;
+    let path = home.path(".ssh/id_test");
+    write_key(&path, &key, Some("certa"));
+    home.trust(&server);
+    let owner = std::fs::canonicalize(&path).unwrap().display().to_string();
+    let s = secrets();
+    s.ssh_remember(
+        CONN,
+        SshSecretKind::Passphrase,
+        &owner,
+        Secret::new("certa".into()),
+    );
+    let r = home.resolve(&server, &identity(&path));
+    let p = prompter(vec![]);
+    try_login(&r, &home.ctx(&s, &p)).await.unwrap();
+    assert!(p.requests().is_empty());
+}
+
+#[tokio::test]
+async fn wrong_stored_passphrase_then_declined_fails_without_looping() {
+    let home = Home::new();
+    let key = ed25519(1);
+    let server = TestSshServer::start(ServerOpts {
+        authorized: vec![key.public_key().clone()],
+        ..Default::default()
+    })
+    .await;
+    let path = home.path(".ssh/id_test");
+    write_key(&path, &key, Some("certa"));
+    home.trust(&server);
+    let owner = std::fs::canonicalize(&path).unwrap().display().to_string();
+    let s = secrets();
+    s.ssh_remember(
+        CONN,
+        SshSecretKind::Passphrase,
+        &owner,
+        Secret::new("velha".into()),
+    );
+    let r = home.resolve(&server, &identity(&path));
+    let p = prompter(vec![PromptAnswer::Declined]);
+    let err = try_login(&r, &home.ctx(&s, &p)).await.err().unwrap();
+    assert!(matches!(err, SshError::AuthFailed { .. }), "{err:?}");
+    assert_eq!(
+        p.requests(),
+        vec![PromptRequest::Passphrase {
+            hop: hop(&server),
+            key_path: path,
+            retry: true,
+        }]
+    );
+}
+
+#[tokio::test]
+async fn certificate_auth() {
+    let home = Home::new();
+    let ca = ed25519(40);
+    let key = ed25519(41);
+    let server = TestSshServer::start(ServerOpts {
+        trusted_ca: Some(ca.public_key().clone()),
+        ..Default::default()
+    })
+    .await;
+    let path = home.path(".ssh/id_cert");
+    write_key(&path, &key, None);
+    let cert = user_certificate(&ca, key.public_key(), "dbtui");
+    std::fs::write(
+        home.path(".ssh/id_cert-cert.pub"),
+        cert.to_openssh().unwrap() + "\n",
+    )
+    .unwrap();
+    home.trust(&server);
+    let r = home.resolve(&server, &identity(&path));
+    let p = prompter(vec![]);
+    let login = try_login(&r, &home.ctx(&secrets(), &p)).await.unwrap();
+    assert_eq!(login.method(), Some(&Method::Certificate(path)));
+}
+
+#[tokio::test]
+async fn certificate_file_is_paired_with_its_key() {
+    let home = Home::new();
+    let ca = ed25519(40);
+    let key = ed25519(42);
+    let server = TestSshServer::start(ServerOpts {
+        trusted_ca: Some(ca.public_key().clone()),
+        ..Default::default()
+    })
+    .await;
+    let path = home.path(".ssh/id_other");
+    write_key(&path, &key, None);
+    let cert = user_certificate(&ca, key.public_key(), "dbtui");
+    let cert_path = home.path("certs/mine.pub");
+    std::fs::create_dir_all(home.path("certs")).unwrap();
+    std::fs::write(&cert_path, cert.to_openssh().unwrap() + "\n").unwrap();
+    home.trust(&server);
+    let r = home.resolve(
+        &server,
+        &format!(
+            "{}  CertificateFile {}\n",
+            identity(&path),
+            cert_path.display()
+        ),
+    );
+    let p = prompter(vec![]);
+    let login = try_login(&r, &home.ctx(&secrets(), &p)).await.unwrap();
+    assert_eq!(login.method(), Some(&Method::Certificate(path)));
+}
+
+#[tokio::test]
+async fn too_many_failures_hint() {
+    i18n::init(Locale::PtBr);
+    let home = Home::new();
+    let server = TestSshServer::start(ServerOpts {
+        authorized: vec![ed25519(1).public_key().clone()],
+        max_auth_tries: 2,
+        ..Default::default()
+    })
+    .await;
+    let agent = TestAgent::start(home.dir.path()).await;
+    for seed in [11, 12, 13] {
+        agent.add(&ed25519(seed)).await;
+    }
+    home.trust(&server);
+    let r = home.resolve(
+        &server,
+        &format!("  IdentityAgent {}\n", agent.path().display()),
+    );
+    let p = prompter(vec![]);
+    let err = try_login(&r, &home.ctx(&secrets(), &p))
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(err, SshError::AuthFailed { .. }), "{err:?}");
+    let text = err.localized();
+    assert!(text.contains(tr(Msg::SshAuthTooMany)), "{text}");
+    assert!(tr(Msg::SshAuthTooMany).contains("IdentitiesOnly"));
+}
+
+#[tokio::test]
+async fn deadline_pauses_while_prompting() {
+    let home = Home::new();
+    let key = ed25519(1);
+    let server = TestSshServer::start(ServerOpts {
+        authorized: vec![key.public_key().clone()],
+        ..Default::default()
+    })
+    .await;
+    let path = home.path(".ssh/id_test");
+    write_key(&path, &key, Some("certa"));
+    let r = home.resolve(&server, &format!("{}  ConnectTimeout 1\n", identity(&path)));
+    // Each answer takes longer than the whole time limit.
+    let p = Arc::new(
+        ScriptedPrompter::new(vec![PromptAnswer::Trust, secret("certa")])
+            .with_delay(Duration::from_millis(1500)),
+    );
+    let login = try_login(&r, &home.ctx(&secrets(), &p)).await.unwrap();
+    assert_eq!(login.method(), Some(&Method::Key(path)));
+    assert_eq!(p.requests().len(), 2);
+}
