@@ -23,7 +23,16 @@ path = "src/main.rs"
 ratatui = "0.30"
 crossterm = "0.29"
 # 1.44: `task::coop::consume_budget` (the PostgreSQL driver's row loop).
-tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { version = "1.44", features = [
+  "rt-multi-thread",
+  "macros",
+  "sync",
+  "time",
+  "net",
+  "process",
+  "io-util",
+  "fs",
+] }
 # Network engines use rustls with the ring provider and the system's root
 # certificates (`tls = "verify-*"`), so the binary needs no OpenSSL.
 sqlx = { version = "0.9", default-features = false, features = [
@@ -58,6 +67,12 @@ regex = "1"
 ec4rs = "1.2"
 # Wipes passwords from memory when they are dropped (`secrets::Secret`).
 zeroize = "1"
+# SSH tunnels: the protocol, keys and the agent client. The `ring` backend is
+# the one rustls already uses (no aws-lc/cmake); `rsa` adds RSA keys and hosts.
+russh = { version = "0.65", default-features = false, features = ["ring", "rsa"] }
+# HMAC-SHA1 of hashed `known_hosts` names and the salt of new ones. Already in
+# the tree through rustls and russh; same version.
+ring = "0.17"
 
 # OS keyring (`secrets::KeyringStore`): the keyring-core API plus one native
 # backend per platform. Other platforms keep passwords in memory only.
