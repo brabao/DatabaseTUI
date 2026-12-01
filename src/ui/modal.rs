@@ -17,7 +17,7 @@ use crate::app::keys::{keys_label, Action, Chord, Keymaps, PanelScope, Scope, BI
 use crate::app::nav::NAV_HELP;
 use crate::app::tx::AfterTx;
 use crate::config::connections::{
-    ConnectionConfig, ConnectionParams, PasswordMode, TlsMode, TxDefault,
+    ConnectionConfig, ConnectionParams, PasswordMode, SshParams, TlsMode, TxDefault,
 };
 use crate::db::types::DriverKind;
 use crate::export::job::{ExportRequest, ExportScope};
@@ -218,6 +218,9 @@ pub struct ConnectionFormState {
     pub error: Option<Msg>,
     /// "Test connection" progress, shown under the fields.
     pub test: TestState,
+    /// SSH tunnel of a network connection, kept as saved: the form has no
+    /// SSH fields yet, and saving writes it back unchanged.
+    pub ssh: Option<SshParams>,
 }
 
 impl Clone for ConnectionFormState {
@@ -246,6 +249,7 @@ impl Clone for ConnectionFormState {
             field: self.field,
             error: self.error,
             test: self.test.clone(),
+            ssh: self.ssh.clone(),
         }
     }
 }
@@ -272,6 +276,7 @@ impl PartialEq for ConnectionFormState {
             && self.field == other.field
             && self.error == other.error
             && self.test == other.test
+            && self.ssh == other.ssh
     }
 }
 
@@ -299,6 +304,7 @@ impl Default for ConnectionFormState {
             field: FormField::Name,
             error: None,
             test: TestState::Idle,
+            ssh: None,
         }
     }
 }
@@ -326,8 +332,7 @@ impl ConnectionFormState {
                 password,
                 tls,
                 tls_ca,
-                // The form has no SSH fields yet: saving it drops the tunnel.
-                ssh: _,
+                ssh,
             } => {
                 f.host = host.clone();
                 f.port = port.to_string();
@@ -341,6 +346,7 @@ impl ConnectionFormState {
                     .as_ref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_default();
+                f.ssh = ssh.clone();
             }
         }
         f
@@ -432,7 +438,7 @@ impl ConnectionFormState {
                 password: self.password_mode,
                 tls: self.tls,
                 tls_ca: (!ca.is_empty()).then(|| crate::paths::resolve_user_path(ca)),
-                ssh: None,
+                ssh: self.ssh.clone(),
             }
         };
         let config = ConnectionConfig {
@@ -2717,6 +2723,27 @@ mod tests {
             );
             assert!(password.is_none(), "an empty field keeps the saved one");
         }
+        // The SSH tunnel is kept as saved (the form has no SSH fields yet).
+        let mut tunnel = net_conn(TxDefault::Default);
+        if let ConnectionParams::Network { ssh, .. } = &mut tunnel.params {
+            *ssh = Some(crate::config::connections::SshParams {
+                host: "bastion".into(),
+                user: Some("srvmgf".into()),
+                port: Some(22222),
+                identity_file: Some("/k/id_ed25519".into()),
+                secrets: PasswordMode::Ask,
+            });
+        }
+        let mut m = Modal::ConnectionForm(ConnectionFormState::edit(&tunnel));
+        m.handle_key(key(KeyCode::Char('2')), 0);
+        let (saved, _) = form_of(&m).validate(|| "new".into()).unwrap();
+        assert_eq!(
+            ConnectionConfig {
+                name: "app".into(),
+                ..saved
+            },
+            tunnel
+        );
         let sqlite = ConnectionConfig {
             transactions: TxDefault::Manual,
             ..ConnectionConfig {
