@@ -147,7 +147,8 @@ fn executed_start(s: &[Word]) -> Option<usize> {
         i = close + 1;
     } else {
         // `EXPLAIN [ANALYZE] [VERBOSE] …` (PostgreSQL), `EXPLAIN [FORMAT =
-        // x] [ANALYZE] [FORMAT = x] …` (MySQL), in any order.
+        // x] [ANALYZE] [FORMAT = x] [FOR {SCHEMA | DATABASE} name] …`
+        // (MySQL), in any order.
         loop {
             match w(i).map(|(_, t)| t.as_str()) {
                 Some("ANALYZE" | "ANALYSE") => {
@@ -156,6 +157,7 @@ fn executed_start(s: &[Word]) -> Option<usize> {
                 }
                 Some("VERBOSE" | "EXTENDED" | "PARTITIONS") => i += 1,
                 Some("FORMAT") => i = skip_format(s, i),
+                Some("FOR") if is(w(i + 1), "SCHEMA") || is(w(i + 1), "DATABASE") => i += 3,
                 _ => break,
             }
         }
@@ -354,6 +356,17 @@ mod tests {
                 Dialect::Mysql,
                 Some(UpdateWithoutWhere),
             ),
+            (
+                "EXPLAIN ANALYZE FOR SCHEMA db DELETE FROM t",
+                Dialect::Mysql,
+                Some(DeleteWithoutWhere),
+            ),
+            (
+                "explain format=tree analyze for database `db` update t set a = 1",
+                Dialect::Mysql,
+                Some(UpdateWithoutWhere),
+            ),
+            ("explain for schema db delete from t", Dialect::Mysql, None),
             ("analyze table t", Dialect::Mysql, None),
             ("analyze update t set a = 1 where id = 1", Dialect::Mysql, None),
             ("analyze t", Dialect::Postgres, None),
