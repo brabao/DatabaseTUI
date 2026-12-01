@@ -621,3 +621,45 @@ async fn temp_schema_listed_only_when_it_has_objects() {
     let tables = s.list_tables("temp").await.unwrap();
     assert_eq!(tables.iter().map(|t| &*t.name).collect::<Vec<_>>(), ["tt"]);
 }
+
+/// Runs `sql` with a sink whose receiver is already gone, the path the
+/// worker takes when it releases a pending result.
+async fn run_closed(s: &mut Box<dyn Session>, sql: &str) -> Result<ExecSummary, DbError> {
+    let (tx, rx) = mpsc::channel(1);
+    drop(rx);
+    s.execute(sql, tx).await
+}
+
+#[tokio::test]
+async fn deferred_fk_error_after_early_break_is_reported() {
+    let (_d, mut s) = fixture().await;
+    run(&mut s, "PRAGMA foreign_keys=ON").await.unwrap();
+    run(&mut s, "create table p(id integer primary key)")
+        .await
+        .unwrap();
+    run(
+        &mut s,
+        "create table c(p integer references p deferrable initially deferred)",
+    )
+    .await
+    .unwrap();
+    let res = run_closed(&mut s, "insert into c values (1) returning p").await;
+    match res {
+        Err(DbError::Query { message, .. }) => {
+            assert!(message.contains("FOREIGN KEY"), "{message}");
+        }
+        other => panic!("expected a query error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn returning_write_completed_still_done() {
+    let (_d, mut s) = fixture().await;
+    run(&mut s, "create table p(id integer primary key)")
+        .await
+        .unwrap();
+    let summary = run_closed(&mut s, "insert into p values (1) returning id")
+        .await
+        .unwrap();
+    assert_eq!(summary.rows_affected, Some(1));
+}
