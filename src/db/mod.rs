@@ -146,6 +146,23 @@ pub struct ConnectTarget {
     pub timeout: Duration,
 }
 
+impl ConnectTarget {
+    /// A copy for a session's side connections. [`Secret`] is not `Clone`
+    /// (so a password is never copied by accident); this copies it on
+    /// purpose.
+    pub fn duplicate(&self) -> ConnectTarget {
+        ConnectTarget {
+            config: self.config.clone(),
+            database: self.database.clone(),
+            password: self
+                .password
+                .as_ref()
+                .map(|s| Secret::new(s.expose().to_owned())),
+            timeout: self.timeout,
+        }
+    }
+}
+
 /// How the worker frees a session that still has a result pending.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Release {
@@ -346,6 +363,26 @@ mod tests {
 
     fn version(product: Product, v: &str) -> ServerVersion {
         ServerVersion::new(product, v.to_string())
+    }
+
+    #[test]
+    fn connect_target_duplicate_keeps_password() {
+        let t = ConnectTarget {
+            config: network(PasswordMode::Keyring),
+            database: Some("d".into()),
+            password: Some(Secret::new("s3cret".into())),
+            timeout: Duration::from_secs(3),
+        };
+        let d = t.duplicate();
+        assert_eq!(d.password.as_ref().map(Secret::expose), Some("s3cret"));
+        assert_eq!(d.database.as_deref(), Some("d"));
+        assert_eq!(d.timeout, t.timeout);
+        assert!(!format!("{d:?}").contains("s3cret"));
+        let none = ConnectTarget {
+            password: None,
+            ..t
+        };
+        assert!(none.duplicate().password.is_none());
     }
 
     #[test]
