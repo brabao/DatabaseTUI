@@ -98,6 +98,11 @@
 //! way (it gets its `Done`/`Failed`), then starts the new run. Only a pending
 //! paginated result (columns sent, page full, waiting for `FetchMore`) is
 //! discarded quietly: no further events are emitted for the old `run_id`.
+//! A `Cancel` that arrives while the old run is still being stopped (or its
+//! pending result drained) for a new `Execute` cancels the new run instead:
+//! it never starts and reports `Failed { index: 0, error: Cancelled }` at
+//! once, without a `Started`; the old run then reports its outcome as if
+//! the `Cancel` had come alone.
 //! `Close` (or dropping every handle) interrupts and stops the worker without
 //! reporting.
 //!
@@ -849,7 +854,7 @@ impl<'a> Worker<'a> {
             };
             let disconnected = cmd.is_none();
             if let MidCommand::Abort(next) = mid_command(cmd, &mut self.queue) {
-                queued = Some(merge_abort(queued.take(), next));
+                queued = Some(merge_abort(self.out, queued.take(), next));
             }
             if disconnected {
                 break;
@@ -986,13 +991,24 @@ impl Abort {
     }
 }
 
-/// Combines a new abort reason with an earlier one: the stronger wins, and
-/// a newer `Execute` beats an older one (so a `Cancel` never downgrades a
-/// pending `Execute`, and nothing beats `Close`).
-fn merge_abort(prev: Option<Abort>, next: Abort) -> Abort {
-    match prev {
-        Some(prev) if prev.rank() > next.rank() => prev,
-        _ => next,
+/// Combines a new abort reason with an earlier one: the stronger wins, a
+/// newer `Execute` beats an older one and nothing beats `Close`. A `Cancel`
+/// after an `Execute` cancels that run, which has not started: it is
+/// reported to `out` as `Failed { index: 0, error: Cancelled }` and the
+/// abort becomes the `Cancel`.
+fn merge_abort(out: &Emitter, prev: Option<Abort>, next: Abort) -> Abort {
+    match (prev, next) {
+        (Some(Abort::Supersede { run_id, .. }), Abort::Cancel) => {
+            out.emit(SessionEvent::Failed {
+                run_id,
+                index: 0,
+                error: DbError::Cancelled,
+                elapsed: Duration::ZERO,
+            });
+            Abort::Cancel
+        }
+        (Some(prev), next) if prev.rank() > next.rank() => prev,
+        (_, next) => next,
     }
 }
 
@@ -1214,8 +1230,13 @@ impl Statement<'_> {
                 && matches!(next, Abort::Supersede { .. });
         }
         let user_cancel = matches!(next, Abort::Cancel);
+        if user_cancel && matches!(p.abort, Some(Abort::Supersede { .. })) {
+            // The new run is dropped: this statement's outcome is the
+            // cancelled run's again, reported even for a pending page.
+            p.quiet = false;
+        }
         let forced = matches!(next, Abort::Close | Abort::Release { rollback: true });
-        p.abort = Some(merge_abort(p.abort.take(), next));
+        p.abort = Some(merge_abort(self.out, p.abort.take(), next));
         // Dropping the receiver unblocks a driver waiting on `sink.send`;
         // nothing more is delivered.
         p.rx = None;
