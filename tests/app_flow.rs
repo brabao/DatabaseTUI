@@ -2658,28 +2658,27 @@ fn delete_connection_forgets_ssh_secrets() {
     assert!(saved_connections(&t).is_empty());
 }
 
-/// Editing a connection's SSH settings forgets its SSH secrets and keeps
-/// its database password. (The form has no SSH fields yet, so saving it
-/// turns the tunnel off, which counts as an SSH change.)
+/// Editing a connection without touching its tunnel keeps the `ssh` block
+/// and the SSH secrets. (Changing the tunnel forgets them: the rules are in
+/// `app::connect`'s unit tests until the form has SSH fields.)
 #[test]
-fn editing_ssh_host_forgets_ssh_secrets() {
+fn rename_keeps_ssh_and_its_secrets() {
     let mut t = TestApp::with_connections_toml(&ssh_toml("pg1", "keyring"));
-    assert!(saved_connections(&t)[0].ssh().is_some());
+    let before = saved_connections(&t)[0].ssh().cloned();
+    assert!(before.is_some());
     keyring_with_ssh(&t, "pg1");
     t.plain(KeyCode::F(2));
     t.plain(KeyCode::Char('e'));
     t.type_str("2");
     t.plain(KeyCode::Enter);
     assert!(t.app.modal().is_none());
-    wait_until("ssh keyring delete", || {
-        keyring_password(&t.keyring, "pg1:ssh-password").is_none()
-            && keyring_password(&t.keyring, "pg1:ssh-passphrase").is_none()
-    });
-    t.pump_for(Duration::from_millis(100));
-    assert_eq!(keyring_password(&t.keyring, "pg1").as_deref(), Some("pw"));
+    t.pump_for(Duration::from_millis(200));
     let saved = saved_connections(&t);
     assert_eq!(saved[0].name, "net2");
-    assert_eq!(saved[0].ssh(), None);
+    assert_eq!(saved[0].ssh(), before.as_ref());
+    for user in ["pg1", "pg1:ssh-password", "pg1:ssh-passphrase"] {
+        assert!(keyring_password(&t.keyring, user).is_some(), "{user}");
+    }
 }
 
 #[test]

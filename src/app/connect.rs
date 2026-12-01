@@ -43,7 +43,7 @@ pub enum PendingConnect {
     Export(ExportRequest),
     /// Test the connection of this form again; the form comes back with
     /// the typed password in its password field.
-    Test(ConnectionFormState),
+    Test(Box<ConnectionFormState>),
     /// List the databases of this editor tab's connection again.
     Databases {
         /// Id of the editor tab.
@@ -128,7 +128,7 @@ impl App {
                         form.test = TestState::Idle;
                         let id = form.editing.clone().unwrap_or_default();
                         let name = form.name.trim().to_string();
-                        self.ask_password(&id, &name, e, PendingConnect::Test(form));
+                        self.ask_password(&id, &name, e, PendingConnect::Test(Box::new(form)));
                         return;
                     }
                     other => self.modal = other,
@@ -354,12 +354,12 @@ impl App {
                 Ok((cfg, _)) => {
                     form.error = None;
                     form.test = TestState::Running;
-                    self.modal = Some(Modal::ConnectionForm(form));
+                    self.modal = Some(Modal::ConnectionForm(*form));
                     self.test_connection(cfg);
                 }
                 Err(m) => {
                     form.error = Some(m);
-                    self.modal = Some(Modal::ConnectionForm(form));
+                    self.modal = Some(Modal::ConnectionForm(*form));
                 }
             }
             return;
@@ -405,7 +405,7 @@ impl App {
                 .abandon(&MetaKey::new(&conn, database.as_deref()), &request),
             PendingConnect::Test(form) => {
                 if self.modal.is_none() {
-                    self.modal = Some(Modal::ConnectionForm(form));
+                    self.modal = Some(Modal::ConnectionForm(*form));
                 }
             }
             // A run that was waiting is dropped: say so.
