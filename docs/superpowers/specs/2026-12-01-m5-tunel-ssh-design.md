@@ -1,7 +1,7 @@
 # M5 — Túnel SSH — Design
 
 Data: 2026-12-01
-Status: em revisão
+Status: revisado (verificação do construtor feita), aguardando aprovação
 Spec geral: `docs/superpowers/specs/2026-11-28-databasetui-design.md` (§7.5, 7.6, 8)
 Roteiro: `docs/superpowers/plans/2026-11-28-roadmap.md` (linha M5)
 Pendências incluídas: itens de `2026-12-01-m4-followups.md` (mapa na seção 7). Os
@@ -126,8 +126,9 @@ O usuário delegou as decisões técnicas ao arquiteto do projeto (este document
 - O `ssh2-config` não tem `Match`, `IdentitiesOnly`, `IdentityAgent`,
   `UserKnownHostsFile`, `HashKnownHosts` nem `HostKeyAlias`, e embute tabelas de
   algoritmos.
-- O `russh::keys::known_hosts` só casa o nome exato. Ignora padrões e marcadores
-  e falha no arquivo inteiro diante de uma linha com tipo de chave desconhecido.
+- O `russh::keys::known_hosts` casa o nome exato e entradas com hash, mas ignora
+  padrões com curinga e `!` e marcadores como `@revoked`, e uma chave que não
+  consegue ler numa linha do host faz a consulta falhar.
 
 Por isso, `ssh::config` e `ssh::known_hosts` são módulos nossos, pequenos e
 testados por tabela. O `russh` cuida do protocolo, das chaves (`russh::keys`,
@@ -152,6 +153,13 @@ open_session ─► Tunnels::lease ───┘        cada accept → canal dir
 2. pede um `TunnelLease` ao `Tunnels`, que reusa um túnel vivo ou abre um. As
    perguntas SSH acontecem aqui, ao vivo (§6.6);
 3. conecta o driver no ponto local do lease, com o limite de tempo do M4.
+
+Para não espalhar parâmetros, `open_session` passa a receber um
+`ConnectContext { secrets: Secrets, tunnels: Tunnels, prompter: Arc<dyn Prompter>,
+progress: Option<ProgressFn> }` (todos `Clone`), em vez do `&Secrets` atual. O
+`progress` recebe as etapas para o `SessionEvent::Connecting` (§6.10). Todo
+chamador muda uma vez: worker, metadados, export, teste de conexão e testes de
+rede.
 
 O `TunnelLease` entra no `ConnectTarget` (campo novo `via: Option<TunnelLease>`,
 um `Arc` clonável). A sessão do driver guarda o target, e a conexão auxiliar de
@@ -286,7 +294,9 @@ Result<TunnelLease, DbError>`.
 - **Etapas**, para cada salto, do primeiro ao último:
   1. transporte: TCP (`ConnectTimeout` do config, senão o `connect_timeout` do
      app), `ProxyCommand` (§6.5) ou canal `direct-tcpip` pelo salto anterior;
-  2. handshake e chave do host (§6.7);
+  2. handshake e chave do host (§6.7). O `client::Config` de cada salto ordena
+     `preferred.key` pelos algoritmos que o `known_hosts` já tem para aquele
+     nome (como o OpenSSH), e `preferred.host_key_certificates` fica vazio;
   3. autenticação (§6.8).
 
   Depois do último salto, o túnel abre o socket local. Antes de devolver o
@@ -353,10 +363,21 @@ pub enum PromptAnswer { Trust, Secret(Secret), Answers(Vec<Secret>), Declined }
   oneshot::Sender<PromptAnswer> }`. A UI enfileira os pedidos e mostra um por
   vez (fila FIFO). Se o `reply` foi largado (cancelado), o pedido sai da fila e o
   modal fecha.
-- **Modal aberto**: se outro modal está aberto quando o pedido chega, o pedido
-  espera na fila e aparece quando o modal fecha. Exceção: o formulário de
-  conexão durante o "Testar conexão" é guardado e volta depois da pergunta, como
-  o M4 já faz com a senha.
+- **Modal aberto**: uma pergunta SSH **passa na frente** de qualquer modal que
+  não seja outra pergunta SSH. O modal aberto (paleta, ajuda, formulário durante
+  o "Testar conexão", senha do banco…) é guardado com o seu estado e volta
+  quando a fila de perguntas esvazia. Motivo: o servidor conta o
+  `LoginGraceTime` (120 s no padrão do `sshd`) enquanto o usuário não responde,
+  então a pergunta não pode ficar esperando atrás de um modal esquecido.
+- **O servidor desiste enquanto espera** (`LoginGraceTime`): o túnel falha com
+  `SshError::ServerGaveUp { hop }` ("o servidor encerrou o login enquanto
+  esperava sua resposta; tente de novo"), sem reconectar sozinho. Nada do que
+  já foi respondido se perde: a confiança no host já foi gravada e uma
+  passphrase que decifrou a chave fica na memória na hora (§6.9). Assim, a
+  nova tentativa só pergunta o que é de uso único.
+- `AppEvent` deriva `Clone`, e `oneshot::Sender` não é `Clone`. Por isso, a
+  resposta viaja num `PromptReply(Arc<Mutex<Option<oneshot::Sender<…>>>>)`,
+  que responde uma vez só.
 - Sem UI (testes de driver/integração): `ScriptedPrompter` com respostas
   prontas. Com `secrets = "none"` ou `BatchMode yes`, só a pergunta de chave de
   host pode aparecer; passphrase, senha e 2FA viram erro direto ("autenticação
@@ -364,11 +385,19 @@ pub enum PromptAnswer { Trust, Secret(Secret), Answers(Vec<Secret>), Declined }
 - **Senha e passphrase** consultam primeiro o `Secrets`, com chaves novas por
   conexão (§6.9). Só perguntam quando não há segredo guardado ou quando o
   guardado falhou (`retry: true`, com o aviso "senha anterior recusada").
-- **Keyboard-interactive**: uma rodada com **exatamente uma** pergunta oculta é
-  tratada como senha (guardada conforme `secrets`), porque é assim que
-  servidores com PAM pedem senha. Qualquer outra rodada (OTP, várias perguntas,
-  push com instrução) é sempre perguntada e nunca guardada. Respostas de 2FA
-  nunca são guardadas, nem em memória.
+- **Keyboard-interactive**: uma rodada é tratada como **senha** (guardada
+  conforme `secrets`) só quando tudo isto vale:
+  - tem exatamente uma pergunta;
+  - a pergunta é oculta;
+  - o texto contém `password`, `senha`, `contraseña`, `passwort` ou
+    `mot de passe` (sem distinção de maiúsculas);
+  - o texto não contém `code`, `código`, `otp`, `token`, `verification`,
+    `verificação` nem `one-time`.
+
+  Servidores com PAM pedem a senha assim (`Password:`). O Google Authenticator
+  (`Verification code:`) e o Duo não passam no filtro. Qualquer outra rodada é
+  sempre perguntada e nunca guardada, nem em memória. Se uma resposta guardada
+  pela regra falhar, a próxima tentativa pergunta (`retry`).
 
 ### 6.7 Chave do host (`ssh::known_hosts`, módulo nosso)
 
@@ -401,17 +430,24 @@ pub enum PromptAnswer { Trust, Secret(Secret), Answers(Vec<Secret>), Declined }
   `HashKnownHosts yes`. A linha entra numa única escrita `O_APPEND`, como o
   OpenSSH faz. Isso roda na task do túnel, nunca na UI. Se a gravação falhar, o
   host é confiado **só nesta execução do app** e o aviso diz por quê.
-- O algoritmo da chave do host que o `russh` negocia segue a preferência padrão
-  do `russh`. O OpenSSH prefere um algoritmo que já esteja no `known_hosts`, e
-  isso está fora do M5. Se o servidor apresentar um algoritmo diferente do que
-  está gravado, o resultado é `Changed` (seguro). A mensagem sugere conferir com
-  `ssh-keyscan`. O plano verifica se o `russh` deixa ordenar os algoritmos
-  conforme o `known_hosts`; se deixar, faz isso.
+- **Algoritmo**: como no OpenSSH, o túnel prefere na negociação os algoritmos
+  que o `known_hosts` já tem para o nome (§6.4), então "mesma máquina, outro
+  algoritmo" quase não acontece. Se acontecer, o resultado é `Changed`
+  (seguro), e a mensagem sugere conferir com `ssh-keyscan`.
+- O `check_server_key` do `russh` recebe `PublicKeyOrCertificate`. Um
+  certificado de host nunca é negociado (lista vazia), e o código trata o caso
+  como `Unknown` pela chave pública dele, por defesa.
 
 ### 6.8 Autenticação
 
 Segue a ordem do OpenSSH dentro dos métodos que o servidor oferece
 (`PreferredAuthentications` muda a ordem), parando no primeiro sucesso:
+
+**Vários fatores** (`AuthenticationMethods publickey,keyboard-interactive` no
+servidor, o 2FA mais comum em bastions): uma falha com `partial_success` conta
+como etapa vencida. O laço continua com os métodos que o servidor ainda lista
+(`remaining_methods`), sem repetir o método vencido. A autenticação só termina
+com `Success` ou quando nada mais pode ser tentado.
 
 1. **`publickey`** (se `PubkeyAuthentication` não for `no`):
    - **Ordem das identidades**:
@@ -433,6 +469,9 @@ Segue a ordem do OpenSSH dentro dos métodos que o servidor oferece
 3. **`password`**: o segredo guardado ou uma pergunta. Até
    `NumberOfPasswordPrompts` tentativas (padrão 3).
 
+Senha e passphrase guardadas só são oferecidas ao salto ao qual pertencem
+(§6.9).
+
 Falha final: `SshError::AuthFailed { hop, tried: Vec<Method> }`, com a lista do
 que foi tentado ("tentou: agent (2 chaves), ~/.ssh/id_ed25519, senha").
 
@@ -446,10 +485,21 @@ O `Secrets` do M4 passa a ser indexado por `SecretKey { conn_id, kind }`, com
 
 - **Entradas no keyring**: o usuário da entrada continua `conn_id` para `Db`
   (compatível com o M4), `conn_id:ssh-password` e `conn_id:ssh-passphrase`.
-- **Passphrase**: uma por conexão. Se a conexão tiver duas chaves cifradas,
-  guarda a da última que funcionou (a outra pergunta de novo, o que é raro). O
-  motivo de ser por conexão é poder apagar tudo da conexão sem listar o keyring
-  (o `keyring-core` não lista).
+- **Dono do segredo**: o valor guardado é um registro
+  `{ owner, secret }`, serializado só para o keyring e com `zeroize`. O `owner`
+  é `user@host:port` do salto (senha) ou o caminho canônico da chave
+  (passphrase). Um segredo só é oferecido quando o `owner` bate. Assim, com
+  `ProxyJump a,b`, a senha de `a` nunca vai para `b`, e um `HostName` trocado no
+  `~/.ssh/config` não recebe a senha do host antigo. Quando o `owner` não bate,
+  o app pergunta, e o novo segredo substitui o antigo depois de funcionar.
+- **Keyring**: guarda só os segredos do **último salto** (o bastion da conexão)
+  e a passphrase da chave usada nele. Os saltos intermediários do `ProxyJump`
+  ficam só na memória do processo, indexados pelo `owner`. Com isso, o keyring
+  tem no máximo uma senha e uma passphrase por conexão, que podem ser apagadas
+  sem listar o keyring (o `keyring-core` não lista).
+- **Passphrase na memória**: fica na memória assim que decifra a chave (essa é
+  a prova de que está certa). Vai para o keyring depois de a autenticação
+  funcionar.
 - **Ao editar ou apagar** a conexão: `forget_password`, `update_saved_password`
   e `forget_deleted_password` tratam as três chaves. Mudar o `ssh.host`, o
   `ssh.user` ou a `identity_file` esquece os segredos SSH.
@@ -492,7 +542,14 @@ outro modal. Esboço com SSH ligado (o formulário rola):
   túnel está ligado.
 - **Testar conexão**: abre o túnel com um `Tunnels` temporário (que não é
   compartilhado e fecha ao terminar), mostra as perguntas e depois conecta o
-  banco. O resultado tem as duas etapas: `SSH ok: srvmgf@177.128.224.191:22222
+  banco.
+  - **Segredos**: lê os segredos SSH já guardados quando a conexão está sendo
+    editada. Grava num `Secrets` temporário, como o M4 faz com a senha do
+    banco. Senha e passphrase digitadas durante o teste ficam no estado do
+    formulário (como a senha do banco do M4) e só vão para o `Secrets` real
+    quando o formulário é salvo.
+  - **`known_hosts`**: confiar num host durante o teste grava no `known_hosts`
+    normalmente. A chave pertence ao host, não à conexão. O resultado tem as duas etapas: `SSH ok: srvmgf@177.128.224.191:22222
   (ED25519) · MySQL 8.0.36`, ou o erro com a etapa. Os avisos de config aparecem
   abaixo.
 
@@ -648,7 +705,11 @@ visual block, `failure_status`, altura CJK, os testes a acrescentar.
   aceita; o `known_hosts` gravado é o do usuário, o mesmo do OpenSSH.
 - Keyboard-interactive com uma única pergunta oculta é tratado como senha;
   respostas de 2FA nunca guardadas.
-- Uma passphrase guardada por conexão.
+- Segredos SSH guardados com o dono (salto ou chave). No keyring ficam só os do
+  último salto; os saltos intermediários ficam na memória.
+- Pergunta SSH passa na frente de outros modais; o servidor desistir é erro
+  claro, sem reconexão automática.
+- `partial_success` (vários fatores) suportado.
 - `ProxyJump`, `ProxyCommand`, keyboard-interactive e certificados entram (o
   spec geral deixava `ProxyJump` fora; mudou por ser um projeto aberto, a
   pedido do usuário).
@@ -659,7 +720,8 @@ visual block, `failure_status`, altura CJK, os testes a acrescentar.
 
 ## 9. Deixado para o plano
 
-Versões exatas e a checagem no `cargo deny` (advisories do `rsa`), o caminho
+Features do tokio que faltam (`net`, `process`, `io-util`), versões exatas e a
+checagem no `cargo deny` (advisories do `rsa`), o caminho
 exato do socket e o nome dos diretórios, os textos pt-BR/en, a imagem e o
 `Dockerfile` do `sshd`, como o servidor em processo é montado, a ordem e a
 divisão das tasks.
