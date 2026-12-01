@@ -6,31 +6,40 @@
 //! - the first value obtained for a keyword wins (the form's fields come
 //!   first, like `ssh -l -p -i`); `IdentityFile`, `CertificateFile` and
 //!   `LocalForward` accumulate;
-//! - `Host` patterns use `*` and `?`, case-insensitive; a pattern starting
-//!   with `!` that matches excludes the block;
+//! - `Host` patterns use `*` and `?` and ignore case, as in OpenSSH
+//!   (which lowercases the host); a pattern starting with `!` that
+//!   matches excludes the block;
 //! - `Match` supports `all`, `host`, `originalhost`, `user` and
 //!   `localuser` (each may be negated with `!`). `host` matches the
 //!   `HostName` set by an earlier line (with `%h` expanded), or the alias
 //!   when none was; `originalhost` matches the alias as typed; `user` the
-//!   remote user obtained so far (or the local user). Other criteria make
-//!   the block not apply, with a warning when the supported criteria of the
-//!   line matched;
+//!   remote user obtained so far (or the local user). `canonical` and
+//!   `final` are true: hosts are never canonicalized, so the single pass
+//!   made here is the final one. Other criteria (`exec`, `localnetwork`,
+//!   `tagged`, unknown ones) make the block not apply, with a warning when
+//!   the supported criteria of the line matched;
 //! - `Include` paths are globbed (`*`, `?`) and sorted; relative ones live
 //!   in `~/.ssh` (user file) or the system file's directory. An `Include`
 //!   inside a block that does not apply is read with every `Host`/`Match`
 //!   of it not matching, and a `Match`/`Host` inside an included file does
 //!   not change the state of the including file. At most 16 levels; a
 //!   cycle is an error;
-//! - tokens (`%%`, `%h`, `%p`, `%r`, `%u`, `%n`, `%d`, `%l`, `%L`, `%i`),
-//!   `~` and `${VAR}` where OpenSSH expands them;
+//! - tokens (`%%`, `%h`, `%p`, `%r`, `%u`, `%n`, `%d`, `%l`, `%L`, `%i`,
+//!   `%k`, `%j`), `~` and `${VAR}` where OpenSSH expands them; `%C` is not
+//!   supported yet;
 //! - keywords this crate does not support but that would change the
 //!   connection (`ControlMaster`, `ControlPath`, `ProxyUseFdpass`,
-//!   `CanonicalizeHostname`, `GSSAPIAuthentication yes`) give warnings;
-//!   other keywords are ignored. Values OpenSSH would reject give a warning
-//!   and the line is skipped (a broken `Host`/`Match` line turns its block
-//!   off); a keyword without a value or with an unterminated quote warns
-//!   even in a block that does not apply, since OpenSSH rejects the whole
-//!   file for it.
+//!   `CanonicalizeHostname`, `RevokedHostKeys`, `KnownHostsCommand`) give
+//!   warnings; other keywords (`GSSAPIAuthentication` among them) are
+//!   ignored.
+//!
+//! Lines OpenSSH would reject never fall back to something weaker. A
+//! broken `Host`, `Match` or `Include` line, and a value that cannot be
+//! used (or expanded) for `HostName`, `Port`, `ProxyJump`, `ProxyCommand`,
+//! `UserKnownHostsFile` or `StrictHostKeyChecking` in a block that
+//! applies, are [`SshError::Config`] errors. Other unusable values give a
+//! warning and the line is skipped; a keyword without a value or with an
+//! unterminated quote warns even in a block that does not apply.
 //!
 //! Files are read through a small `ConfigFiles` trait, so the resolver is a
 //! pure function of the files' contents.

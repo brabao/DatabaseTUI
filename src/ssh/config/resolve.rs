@@ -113,7 +113,31 @@ pub(super) fn resolve_in(
     };
     r.read_file(&env.user_config, Scope::User, 0, false, &mut true)?;
     r.read_file(&env.system_config, Scope::System, 0, false, &mut true)?;
-    Ok(r.finish(ov))
+    r.finish(ov)
+}
+
+/// An error at line `loc`.
+fn config_error(loc: &Loc, message: String) -> SshError {
+    SshError::Config {
+        file: loc.file.clone(),
+        line: Some(loc.line),
+        message,
+    }
+}
+
+/// Keywords that decide where the connection goes or how host keys are
+/// checked: a value of theirs that cannot be used is an error, never a
+/// fallback to something weaker (another route, no `known_hosts`).
+fn decides_route_or_host_keys(kw: &str) -> bool {
+    matches!(
+        kw,
+        "hostname"
+            | "port"
+            | "proxyjump"
+            | "proxycommand"
+            | "userknownhostsfile"
+            | "stricthostkeychecking"
+    )
 }
 
 impl Resolver<'_> {
@@ -180,30 +204,35 @@ impl Resolver<'_> {
             return Ok(());
         }
         let kw = keyword.to_ascii_lowercase();
-        let starts_block = kw == "host" || kw == "match";
-        let Some(args) = split_args(rest) else {
-            self.warn(loc, tr(Msg::SshConfigBadQuotes).to_string());
-            // A broken block header must not leave the previous block on.
-            if starts_block {
-                *active = false;
+        // A broken `Host`/`Match`/`Include` line would change which lines
+        // apply, and a broken route or host-key line what they mean: both
+        // are errors (as in OpenSSH, which rejects the whole file for
+        // any). Other broken lines only warn.
+        let fatal = matches!(kw.as_str(), "host" | "match" | "include")
+            || (*active && decides_route_or_host_keys(&kw));
+        let problem = match split_args(rest) {
+            None => Err(tr(Msg::SshConfigBadQuotes).to_string()),
+            Some(args) if args.is_empty() => {
+                Err(trf(Msg::SshConfigMissingArgument, &[("keyword", &keyword)]))
             }
-            return Ok(());
+            Some(args) => Ok(args),
         };
-        if args.is_empty() {
-            self.warn(
-                loc,
-                trf(Msg::SshConfigMissingArgument, &[("keyword", &keyword)]),
-            );
-            if starts_block {
-                *active = false;
+        let args = match problem {
+            Ok(args) => args,
+            Err(message) if fatal => return Err(config_error(loc, message)),
+            Err(message) => {
+                self.warn(loc, message);
+                return Ok(());
             }
-            return Ok(());
-        }
+        };
         match kw.as_str() {
             "host" => *active = !never_match && host_matches(self.alias, &args),
-            "match" => *active = !never_match && self.match_line(&args, loc),
+            "match" => {
+                let matched = self.match_line(&args, loc)?;
+                *active = !never_match && matched;
+            }
             "include" => self.include(&args, loc, scope, depth, *active, never_match)?,
-            _ if *active => self.apply(&kw, keyword, &args, rest, loc),
+            _ if *active => self.apply(&kw, keyword, &args, rest, loc)?,
             _ => {}
         }
         Ok(())
@@ -218,9 +247,12 @@ impl Resolver<'_> {
         }
     }
 
-    /// Whether a `Match` line applies. Unsupported criteria make it not
-    /// apply, with a warning when the supported ones matched.
-    fn match_line(&mut self, args: &[String], loc: &Loc) -> bool {
+    /// Whether a `Match` line applies. `canonical` and `final` are true
+    /// (this single pass is the final one: hosts are never
+    /// canonicalized). Other unsupported criteria make it not apply, with
+    /// a warning when the supported ones matched. A malformed line is an
+    /// error.
+    fn match_line(&mut self, args: &[String], loc: &Loc) -> Result<bool, SshError> {
         let mut result = true;
         let mut unsupported: Vec<String> = Vec::new();
         let mut bad = false;
@@ -245,10 +277,7 @@ impl Resolver<'_> {
                     }
                     true
                 }
-                "canonical" | "final" => {
-                    unsupported.push(name.to_string());
-                    continue;
-                }
+                "canonical" | "final" => true,
                 "host" | "originalhost" | "user" | "localuser" => {
                     let Some(list) = args.get(i) else {
                         bad = true;
@@ -285,8 +314,7 @@ impl Resolver<'_> {
             }
         }
         if bad {
-            self.warn(loc, tr(Msg::SshConfigBadMatch).to_string());
-            return false;
+            return Err(config_error(loc, tr(Msg::SshConfigBadMatch).to_string()));
         }
         if !unsupported.is_empty() {
             if result {
@@ -297,9 +325,9 @@ impl Resolver<'_> {
                     );
                 }
             }
-            return false;
+            return Ok(false);
         }
-        result
+        Ok(result)
     }
 
     fn include(
@@ -313,29 +341,26 @@ impl Resolver<'_> {
     ) -> Result<(), SshError> {
         for arg in args {
             let Some(pattern) = self.include_path(arg, scope) else {
-                self.warn(
+                return Err(config_error(
                     loc,
                     trf(
                         Msg::SshConfigBadValue,
                         &[("keyword", &"Include"), ("value", arg)],
                     ),
-                );
-                continue;
+                ));
             };
             for file in glob(self.files, &pattern) {
                 if self.stack.contains(&file) {
-                    return Err(SshError::Config {
-                        file: loc.file.clone(),
-                        line: Some(loc.line),
-                        message: trf(Msg::SshConfigIncludeCycle, &[("path", &file.display())]),
-                    });
+                    return Err(config_error(
+                        loc,
+                        trf(Msg::SshConfigIncludeCycle, &[("path", &file.display())]),
+                    ));
                 }
                 if depth + 1 > MAX_INCLUDE_DEPTH {
-                    return Err(SshError::Config {
-                        file: loc.file.clone(),
-                        line: Some(loc.line),
-                        message: trf(Msg::SshConfigIncludeDepth, &[("max", &MAX_INCLUDE_DEPTH)]),
-                    });
+                    return Err(config_error(
+                        loc,
+                        trf(Msg::SshConfigIncludeDepth, &[("max", &MAX_INCLUDE_DEPTH)]),
+                    ));
                 }
                 // A Host/Match inside the file does not change the state
                 // of the including file.
@@ -371,19 +396,40 @@ impl Resolver<'_> {
         })
     }
 
-    /// Applies one line of a block that applies.
-    fn apply(&mut self, kw: &str, keyword: &str, args: &[String], rest: &str, loc: &Loc) {
+    /// Applies one line of a block that applies. A value that cannot be
+    /// used is an error for the keywords of [`decides_route_or_host_keys`]
+    /// and a warning for the others.
+    fn apply(
+        &mut self,
+        kw: &str,
+        keyword: &str,
+        args: &[String],
+        rest: &str,
+        loc: &Loc,
+    ) -> Result<(), SshError> {
         let a0 = args[0].as_str();
         let located = |value: String| Located {
             value,
             loc: loc.clone(),
         };
+        let bad_value = || {
+            trf(
+                Msg::SshConfigBadValue,
+                &[("keyword", &keyword), ("value", &rest)],
+            )
+        };
         let ok = match kw {
             "hostname" => {
+                // Only `%h` and `%%`; checked now, expanded later.
+                percent(a0, &[('h', "")]).map_err(|m| config_error(loc, m))?;
                 first(&mut self.s.hostname, a0.to_string());
                 true
             }
-            "port" => port(a0).map(|p| first(&mut self.s.port, p)).is_some(),
+            "port" => {
+                let p = port(a0).ok_or_else(|| config_error(loc, bad_value()))?;
+                first(&mut self.s.port, p);
+                true
+            }
             "user" => {
                 first(&mut self.s.user, a0.to_string());
                 true
@@ -434,9 +480,12 @@ impl Resolver<'_> {
                 .is_ok(),
             "proxyjump" => {
                 let none = a0.eq_ignore_ascii_case("none");
-                let valid = args.len() == 1 && (none || jump_list(a0).is_some());
-                // ProxyJump and ProxyCommand: the first one obtained wins.
-                if valid && self.s.proxy_jump.is_none() && self.s.proxy_command.is_none() {
+                if args.len() != 1 || !(none || jump_list(a0).is_some()) {
+                    return Err(config_error(loc, bad_value()));
+                }
+                // ProxyJump and ProxyCommand: the first one obtained wins
+                // (OpenSSH's `parse_jump`).
+                if self.s.proxy_jump.is_none() && self.s.proxy_command.is_none() {
                     if none {
                         self.s.proxy_jump = Some(located("none".to_string()));
                     } else {
@@ -444,11 +493,15 @@ impl Resolver<'_> {
                         self.s.proxy_command = Some(located("none".to_string()));
                     }
                 }
-                valid
+                true
             }
             "proxycommand" => {
-                // The raw rest of the line, quotes included: it goes to sh.
-                first(&mut self.s.proxy_command, located(rest.to_string()));
+                // Like OpenSSH's `oProxyCommand`: skipped once any
+                // ProxyJump, `none` included, was obtained. The raw rest of
+                // the line, quotes included: it goes to sh.
+                if self.s.proxy_jump.is_none() {
+                    first(&mut self.s.proxy_command, located(rest.to_string()));
+                }
                 true
             }
             "userknownhostsfile" => {
@@ -472,7 +525,9 @@ impl Resolver<'_> {
                     "accept-new" | "no" | "off" | "false" => Some(StrictMode::AcceptNew),
                     _ => None,
                 };
-                mode.map(|m| first(&mut self.s.strict, m)).is_some()
+                let mode = mode.ok_or_else(|| config_error(loc, bad_value()))?;
+                first(&mut self.s.strict, mode);
+                true
             }
             "hashknownhosts" => flag(a0)
                 .map(|v| first(&mut self.s.hash_known_hosts, v))
@@ -499,23 +554,22 @@ impl Resolver<'_> {
             | "controlpath"
             | "proxyusefdpass"
             | "canonicalizehostname"
-            | "gssapiauthentication" => {
+            | "revokedhostkeys"
+            | "knownhostscommand" => {
                 self.unsupported(kw, keyword, a0, loc);
                 true
             }
             // AddKeysToAgent is ignored on purpose (keys are never added),
-            // like every keyword that does not matter here.
+            // and so is GSSAPIAuthentication (stock Debian/Ubuntu turn it on
+            // for every host; OpenSSH skips it too when GSSAPI is not
+            // available), like every keyword that does not matter here.
             _ => true,
         };
         if !ok {
-            self.warn(
-                loc,
-                trf(
-                    Msg::SshConfigBadValue,
-                    &[("keyword", &keyword), ("value", &rest)],
-                ),
-            );
+            let message = bad_value();
+            self.warn(loc, message);
         }
+        Ok(())
     }
 
     /// Warns about an unsupported keyword whose first value would change
@@ -528,8 +582,8 @@ impl Resolver<'_> {
         let v = value.to_ascii_lowercase();
         let changes = match kw {
             "controlmaster" => !matches!(v.as_str(), "no" | "false"),
-            "controlpath" => v != "none",
             "canonicalizehostname" => matches!(v.as_str(), "yes" | "always" | "true"),
+            "controlpath" | "revokedhostkeys" | "knownhostscommand" => v != "none",
             _ => flag(&v) == Some(true),
         };
         if changes {
@@ -540,8 +594,10 @@ impl Resolver<'_> {
         }
     }
 
-    /// Expands the tokens and fills in the defaults.
-    fn finish(mut self, ov: &Overrides) -> ResolvedHost {
+    /// Expands the tokens and fills in the defaults. A `ProxyCommand`,
+    /// `ProxyJump` or `UserKnownHostsFile` that cannot be expanded is an
+    /// error.
+    fn finish(mut self, ov: &Overrides) -> Result<ResolvedHost, SshError> {
         let s = std::mem::take(&mut self.s);
         let env = self.env;
         let hostname = match &s.hostname {
@@ -559,7 +615,12 @@ impl Resolver<'_> {
         let port_text = port.to_string();
         let home = env.home.display().to_string();
         let uid = env.uid.to_string();
-        let tokens: [(char, &str); 9] = [
+        let key_alias = s.host_key_alias.as_deref().unwrap_or(&hostname);
+        let jump = match &s.proxy_jump {
+            Some(j) if j.value != "none" => j.value.as_str(),
+            _ => "",
+        };
+        let tokens: [(char, &str); 11] = [
             ('h', &hostname),
             ('p', &port_text),
             ('r', &user),
@@ -569,6 +630,8 @@ impl Resolver<'_> {
             ('l', &env.local_host),
             ('L', &short_host),
             ('i', &uid),
+            ('k', key_alias),
+            ('j', jump),
         ];
         let proxy_tokens: [(char, &str); 4] = [
             ('h', &hostname),
@@ -637,7 +700,10 @@ impl Resolver<'_> {
             Some(l) if l.value == "none" => AgentSource::Disabled,
             Some(l) if l.value == "SSH_AUTH_SOCK" => AgentSource::Default,
             Some(l) => {
-                let resolved = match l.value.strip_prefix('$') {
+                // `$VAR` names a variable holding the socket; `${VAR}/…` is
+                // an ordinary path with a variable in it.
+                let variable = l.value.strip_prefix('$').filter(|n| !n.starts_with('{'));
+                let resolved = match variable {
                     Some("SSH_AUTH_SOCK") => Ok(None),
                     Some(name) => env
                         .vars
@@ -663,13 +729,9 @@ impl Resolver<'_> {
         };
 
         let proxy = match (&s.proxy_command, &s.proxy_jump) {
-            (Some(c), _) if c.value != "none" => match percent(&c.value, &proxy_tokens) {
-                Ok(cmd) => Proxy::Command(cmd),
-                Err(m) => {
-                    self.warn(&c.loc, m);
-                    Proxy::Direct
-                }
-            },
+            (Some(c), _) if c.value != "none" => Proxy::Command(
+                percent(&c.value, &proxy_tokens).map_err(|m| config_error(&c.loc, m))?,
+            ),
             (_, Some(j)) if j.value != "none" => {
                 let list = percent(&j.value, &proxy_tokens).and_then(|v| {
                     jump_list(&v).ok_or_else(|| {
@@ -679,13 +741,7 @@ impl Resolver<'_> {
                         )
                     })
                 });
-                match list {
-                    Ok(list) => Proxy::Jump(list),
-                    Err(m) => {
-                        self.warn(&j.loc, m);
-                        Proxy::Direct
-                    }
-                }
+                Proxy::Jump(list.map_err(|m| config_error(&j.loc, m))?)
             }
             _ => Proxy::Direct,
         };
@@ -695,10 +751,7 @@ impl Resolver<'_> {
             Some(l) => {
                 let mut files = Vec::new();
                 for raw in &l.value {
-                    match path(raw) {
-                        Ok(p) => files.push(p),
-                        Err(m) => self.warn(&l.loc, m),
-                    }
+                    files.push(path(raw).map_err(|m| config_error(&l.loc, m))?);
                 }
                 files
             }
@@ -719,7 +772,7 @@ impl Resolver<'_> {
             }
         };
 
-        ResolvedHost {
+        Ok(ResolvedHost {
             alias: self.alias.to_string(),
             hostname,
             port,
@@ -751,7 +804,7 @@ impl Resolver<'_> {
             alive_count: s.alive_count.unwrap_or(3),
             local_forwards: s.local_forwards,
             warnings: self.warnings,
-        }
+        })
     }
 }
 
@@ -762,8 +815,8 @@ fn system_dir(env: &SshEnv) -> PathBuf {
         .map_or_else(|| PathBuf::from("/etc/ssh"), Path::to_path_buf)
 }
 
-/// `HostName` accepts `%h` (the alias) and `%%`; a value with another
-/// token is kept as written.
+/// `HostName` accepts `%h` (the alias) and `%%` (checked when the line is
+/// read; anything else is kept as written).
 fn expand_hostname(raw: &str, alias: &str) -> String {
     percent(raw, &[('h', alias)]).unwrap_or_else(|_| raw.to_string())
 }
@@ -805,7 +858,8 @@ fn dollar(raw: &str, vars: &BTreeMap<String, String>) -> Result<String, String> 
     Ok(out)
 }
 
-/// `%x` tokens from `tokens`, and `%%`; any other is an error.
+/// `%x` tokens from `tokens`, and `%%`; any other is an error (`%C`, the
+/// connection hash, is not supported yet).
 fn percent(raw: &str, tokens: &[(char, &str)]) -> Result<String, String> {
     let mut out = String::new();
     let mut chars = raw.chars();
@@ -818,6 +872,12 @@ fn percent(raw: &str, tokens: &[(char, &str)]) -> Result<String, String> {
             Some('%') => out.push('%'),
             Some(t) => match tokens.iter().find(|(k, _)| *k == t) {
                 Some((_, v)) => out.push_str(v),
+                None if t == 'C' => {
+                    return Err(trf(
+                        Msg::SshConfigTokenUnsupported,
+                        &[("token", &"%C"), ("value", &raw)],
+                    ))
+                }
                 None => {
                     return Err(trf(
                         Msg::SshConfigUnknownToken,

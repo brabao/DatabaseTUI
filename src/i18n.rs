@@ -758,6 +758,8 @@ pub enum Msg {
     SshConfigUnsetVariable,
     /// `ssh_config`: a `${` without its `}` (`{value}`).
     SshConfigBadVariable,
+    /// `ssh_config`: a `%` token not supported yet (`{token}`, `{value}`).
+    SshConfigTokenUnsupported,
 }
 
 /// Returns the text for `msg` in the current locale.
@@ -1524,20 +1526,22 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SshConfigMissingArgument) => "{keyword} sem valor",
         (Locale::En, Msg::SshConfigBadValue) => "invalid value for {keyword}: {value}",
         (Locale::PtBr, Msg::SshConfigBadValue) => "valor inválido para {keyword}: {value}",
-        (Locale::En, Msg::SshConfigBadQuotes) => "unterminated quote; line ignored",
-        (Locale::PtBr, Msg::SshConfigBadQuotes) => "aspas sem fechamento; linha ignorada",
-        (Locale::En, Msg::SshConfigBadMatch) => "invalid Match line; this block is skipped",
-        (Locale::PtBr, Msg::SshConfigBadMatch) => "linha Match inválida; este bloco foi ignorado",
+        (Locale::En, Msg::SshConfigBadQuotes) => "unterminated quote",
+        (Locale::PtBr, Msg::SshConfigBadQuotes) => "aspas sem fechamento",
+        (Locale::En, Msg::SshConfigBadMatch) => "invalid Match line",
+        (Locale::PtBr, Msg::SshConfigBadMatch) => "linha Match inválida",
         (Locale::En, Msg::SshConfigMatchUnsupported) => "Match {criterion} is not supported; this block is skipped",
         (Locale::PtBr, Msg::SshConfigMatchUnsupported) => "Match {criterion} não é suportado; este bloco foi ignorado",
         (Locale::En, Msg::SshConfigUnsupported) => "{keyword} is not supported and is ignored",
         (Locale::PtBr, Msg::SshConfigUnsupported) => "{keyword} não é suportado e foi ignorado",
-        (Locale::En, Msg::SshConfigUnknownToken) => "unknown token {token} in {value}; value ignored",
-        (Locale::PtBr, Msg::SshConfigUnknownToken) => "token desconhecido {token} em {value}; valor ignorado",
-        (Locale::En, Msg::SshConfigUnsetVariable) => "environment variable {name} is not set ({value}); value ignored",
-        (Locale::PtBr, Msg::SshConfigUnsetVariable) => "a variável de ambiente {name} não está definida ({value}); valor ignorado",
-        (Locale::En, Msg::SshConfigBadVariable) => "${ without its closing brace in {value}; value ignored",
-        (Locale::PtBr, Msg::SshConfigBadVariable) => "${ sem a chave de fechamento em {value}; valor ignorado",
+        (Locale::En, Msg::SshConfigUnknownToken) => "unknown token {token} in {value}",
+        (Locale::PtBr, Msg::SshConfigUnknownToken) => "token desconhecido {token} em {value}",
+        (Locale::En, Msg::SshConfigUnsetVariable) => "environment variable {name} is not set ({value})",
+        (Locale::PtBr, Msg::SshConfigUnsetVariable) => "a variável de ambiente {name} não está definida ({value})",
+        (Locale::En, Msg::SshConfigBadVariable) => "${ without its closing brace in {value}",
+        (Locale::PtBr, Msg::SshConfigBadVariable) => "${ sem a chave de fechamento em {value}",
+        (Locale::En, Msg::SshConfigTokenUnsupported) => "token {token} is not supported yet ({value})",
+        (Locale::PtBr, Msg::SshConfigTokenUnsupported) => "o token {token} ainda não é suportado ({value})",
     }
 }
 
