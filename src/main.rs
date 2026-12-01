@@ -36,21 +36,24 @@ static KEYBOARD_PUSHED: AtomicBool = AtomicBool::new(false);
 /// Whether the terminal is in raw mode / the alternate screen.
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// libpq environment variables that sqlx's PostgreSQL options read.
+/// libpq environment variables that sqlx-postgres 0.9.1 reads, each in
+/// `src/options/mod.rs` (`PgConnectOptions::new_without_pgpass`) except
+/// `PGPASSFILE`, which `src/options/pgpass.rs` reads. A variable sqlx does
+/// not read does not belong here.
 const LIBPQ_ENV: [&str; 13] = [
-    "PGHOST",
-    "PGHOSTADDR",
-    "PGPORT",
-    "PGUSER",
-    "PGPASSWORD",
-    "PGDATABASE",
-    "PGSSLMODE",
-    "PGSSLROOTCERT",
-    "PGSSLCERT",
-    "PGSSLKEY",
-    "PGOPTIONS",
-    "PGAPPNAME",
-    "PGPASSFILE",
+    "PGHOST",        // host
+    "PGHOSTADDR",    // hostaddr
+    "PGPORT",        // port
+    "PGUSER",        // username
+    "PGPASSWORD",    // password
+    "PGDATABASE",    // database
+    "PGSSLMODE",     // ssl_mode
+    "PGSSLROOTCERT", // ssl_root_cert
+    "PGSSLCERT",     // ssl_client_cert
+    "PGSSLKEY",      // ssl_client_key
+    "PGOPTIONS",     // options
+    "PGAPPNAME",     // application_name
+    "PGPASSFILE",    // pgpass.rs: custom password file
 ];
 
 fn main() -> anyhow::Result<()> {
@@ -242,4 +245,35 @@ fn env_language() -> Option<String> {
         .iter()
         .filter_map(|k| std::env::var(k).ok())
         .find(|v| !v.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LIBPQ_ENV;
+
+    #[test]
+    fn libpq_env_matches_sqlx() {
+        // Every variable `PgConnectOptions::new_without_pgpass` and the
+        // pgpass lookup read in sqlx-postgres 0.9.1 (checked with
+        // `grep -rn 'var("PG' sqlx-postgres-0.9.1/src`).
+        for var in [
+            "PGHOST",
+            "PGHOSTADDR",
+            "PGPORT",
+            "PGUSER",
+            "PGPASSWORD",
+            "PGDATABASE",
+            "PGSSLMODE",
+            "PGSSLROOTCERT",
+            "PGSSLCERT",
+            "PGSSLKEY",
+            "PGOPTIONS",
+            "PGAPPNAME",
+            "PGPASSFILE",
+        ] {
+            assert!(LIBPQ_ENV.contains(&var), "{var} missing");
+        }
+        // Nothing sqlx does not read (`PGSSLCRL`, `PGCONNECT_TIMEOUT`, ...).
+        assert_eq!(LIBPQ_ENV.len(), 13);
+    }
 }

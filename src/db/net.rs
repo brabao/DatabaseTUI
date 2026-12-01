@@ -1,17 +1,20 @@
 //! What the network drivers (PostgreSQL, MySQL/MariaDB) share: text values
 //! into [`Value`], the password filter for messages, connection-loss
-//! detection and short side connections (used to cancel statements).
+//! detection, short side connections and the cancel handle built on them,
+//! the connect error classification and the commit/rollback step.
 
 use std::future::Future;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
+use async_trait::async_trait;
+
+use super::tx::Tracker;
+use super::types::TxState;
 use super::types::Value;
-use super::{ConnectTarget, DbError};
+use super::{CancelHandle, ConnectTarget, DbError};
 use crate::secrets::Secret;
 use crate::sql::{tokenize, Dialect, TokenKind};
-
-/// How long a side connection may take to connect and run its action.
-pub const SIDE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What a column's text holds, decided by the driver from the column type;
 /// [`text_value`] converts the text accordingly.
@@ -150,7 +153,7 @@ pub fn is_connection_lost(e: &sqlx::Error) -> bool {
 }
 
 /// A connection a driver can open from a [`ConnectTarget`] for
-/// [`with_side_connection`].
+/// [`on_side_connection`].
 pub trait SideConnect: Sized + Send {
     /// Opens a connection to `target`.
     fn open(target: &ConnectTarget) -> impl Future<Output = Result<Self, DbError>> + Send;
@@ -158,26 +161,12 @@ pub trait SideConnect: Sized + Send {
 
 /// Opens a new connection of type `C` to `target` (same host, user,
 /// password and TLS as the session) and runs `f` on it, which takes the
-/// connection and closes it. Connecting and running together are bounded
-/// by [`SIDE_TIMEOUT`] ([`DbError::Timeout`]); see [`on_side_connection`]
-/// for the errors.
-pub async fn with_side_connection<C, F, Fut>(target: &ConnectTarget, f: F) -> Result<(), DbError>
-where
-    C: SideConnect,
-    F: FnOnce(C) -> Fut,
-    Fut: Future<Output = Result<(), sqlx::Error>>,
-{
-    tokio::time::timeout(SIDE_TIMEOUT, on_side_connection(target, f))
-        .await
-        .unwrap_or(Err(DbError::Timeout))
-}
-
-/// [`with_side_connection`] without a time limit of its own, for callers
-/// that bound it themselves: a cancel request, which the worker waits for
-/// up to its `CANCEL_TIMEOUT` before closing the session, so a shorter
-/// limit here would only turn a slow cancel into a failed one. Connecting
-/// fails as `C` reports it; a failure of `f` comes back as
-/// [`DbError::Query`], with the password filtered out.
+/// connection and closes it. There is no time limit here: the caller
+/// bounds it (a cancel request, which the worker waits for up to its
+/// `CANCEL_TIMEOUT` before closing the session, so a shorter limit would
+/// only turn a slow cancel into a failed one). Connecting fails as `C`
+/// reports it; a failure of `f` comes back as [`DbError::Query`], with the
+/// password filtered out.
 pub async fn on_side_connection<C, F, Fut>(target: &ConnectTarget, f: F) -> Result<(), DbError>
 where
     C: SideConnect,
@@ -189,6 +178,95 @@ where
         message: redact(&e.to_string(), target.password.as_ref()),
         position: None,
     })
+}
+
+/// A cancel handle for a session whose statement is cancelled from a side
+/// connection of type `C` to `target`. Calling it sets `requested` (so the
+/// session can tell its user's cancel from the server's own) and runs
+/// `action` on the side connection, which takes it and closes it. The
+/// handle puts no time limit on the request: the worker bounds it.
+pub fn side_cancel<C, A, Fut>(
+    target: Arc<ConnectTarget>,
+    requested: Arc<AtomicBool>,
+    action: A,
+) -> CancelHandle
+where
+    C: SideConnect,
+    A: Fn(C) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<(), sqlx::Error>> + Send + 'static,
+{
+    let action = Arc::new(action);
+    CancelHandle::new(move || {
+        requested.store(true, Ordering::SeqCst);
+        let target = Arc::clone(&target);
+        let action = Arc::clone(&action);
+        Box::pin(async move {
+            on_side_connection(&target, |c: C| action(c))
+                .await
+                .map_err(cancel_failed)
+        })
+    })
+}
+
+/// The error code of a server error, in the form a driver lists as
+/// authentication failures: MySQL's error number (its SQLSTATE `28000`
+/// covers more than bad credentials), otherwise the SQLSTATE.
+fn server_code(db: &dyn sqlx::error::DatabaseError) -> Option<String> {
+    match db.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>() {
+        Some(my) => Some(my.number().to_string()),
+        None => db.code().map(|c| c.into_owned()),
+    }
+}
+
+/// A failed connect or handshake query as [`DbError`], with the password
+/// filtered out: [`DbError::AuthFailed`] when the server's error code is
+/// one of `auth_codes` (PostgreSQL's SQLSTATEs, MySQL's error numbers as
+/// text), [`DbError::Connect`] otherwise.
+pub fn connect_error(e: sqlx::Error, secret: Option<&Secret>, auth_codes: &[&str]) -> DbError {
+    if let sqlx::Error::Database(db) = &e {
+        let message = redact(db.message(), secret);
+        return match server_code(db.as_ref()) {
+            Some(code) if auth_codes.contains(&code.as_str()) => DbError::AuthFailed(message),
+            _ => DbError::Connect(message),
+        };
+    }
+    DbError::Connect(redact(&e.to_string(), secret))
+}
+
+/// A session's mapped error of an internal (metadata) query: a
+/// [`DbError::Query`] loses its position, since it would point into the
+/// internal query, not the editor. Each driver maps `e` first (its
+/// `map_err` knows the cancel flag and the engine's codes).
+pub fn meta_err(mapped: DbError) -> DbError {
+    match mapped {
+        DbError::Query { message, .. } => DbError::Query {
+            message,
+            position: None,
+        },
+        other => other,
+    }
+}
+
+/// A session that [`end_tx`] can commit or roll back.
+#[async_trait]
+pub trait TxControl: Send {
+    /// The session's transaction tracker.
+    fn tracker(&mut self) -> &mut Tracker;
+    /// Runs transaction control `sql` (`COMMIT`, `ROLLBACK`) on the
+    /// connection, mapping its errors.
+    async fn control(&mut self, sql: &'static str) -> Result<(), DbError>;
+}
+
+/// Commits or rolls back (`sql`) unless no transaction is open, and
+/// records the outcome in the session's tracker.
+pub async fn end_tx<S: TxControl>(session: &mut S, sql: &'static str) -> Result<(), DbError> {
+    if session.tracker().state() == TxState::Idle {
+        return Ok(());
+    }
+    let res = session.control(sql).await;
+    let lost = matches!(res, Err(DbError::ConnectionLost(_)));
+    session.tracker().after(sql, res.is_ok(), lost);
+    res
 }
 
 /// A failed cancel request (on the side connection) as
@@ -324,5 +402,78 @@ mod tests {
         assert!(is_connection_lost(&sqlx::Error::PoolClosed));
         assert!(is_connection_lost(&sqlx::Error::Protocol("eof".into())));
         assert!(!is_connection_lost(&sqlx::Error::RowNotFound));
+    }
+
+    /// A server error with a fixed message and SQLSTATE, for the tests.
+    #[derive(Debug)]
+    struct FakeDbError(&'static str, String);
+
+    impl std::fmt::Display for FakeDbError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.1)
+        }
+    }
+
+    impl std::error::Error for FakeDbError {}
+
+    impl sqlx::error::DatabaseError for FakeDbError {
+        fn message(&self) -> &str {
+            &self.1
+        }
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some(self.0.into())
+        }
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    #[test]
+    fn connect_error_classifies_auth() {
+        let secret = Secret::new("hunter2".into());
+        let fake = |code, msg: &str| sqlx::Error::Database(Box::new(FakeDbError(code, msg.into())));
+        let pg = ["28P01", "28000"];
+        let auth = connect_error(
+            fake("28P01", "password hunter2 rejected"),
+            Some(&secret),
+            &pg,
+        );
+        assert_eq!(auth, DbError::AuthFailed("password *** rejected".into()));
+        let other = connect_error(fake("42601", "syntax hunter2"), Some(&secret), &pg);
+        assert_eq!(other, DbError::Connect("syntax ***".into()));
+        let io = connect_error(
+            sqlx::Error::Io(std::io::Error::other("refused hunter2")),
+            Some(&secret),
+            &pg,
+        );
+        assert!(
+            matches!(&io, DbError::Connect(m) if !m.contains("hunter2")),
+            "{io:?}"
+        );
+    }
+
+    #[test]
+    fn meta_err_drops_the_position() {
+        let q = DbError::Query {
+            message: "boom".into(),
+            position: Some(3),
+        };
+        assert_eq!(
+            meta_err(q),
+            DbError::Query {
+                message: "boom".into(),
+                position: None
+            }
+        );
+        assert_eq!(meta_err(DbError::Cancelled), DbError::Cancelled);
     }
 }

@@ -72,7 +72,7 @@ use crate::sql::{classify, Dialect};
 /// Rows per [`SinkMsg::Rows`] batch.
 const BATCH_SIZE: usize = 100;
 /// `ER_ACCESS_DENIED_ERROR`: rejected credentials.
-const ACCESS_DENIED: u16 = 1045;
+const ACCESS_DENIED_CODE: &str = "1045";
 /// What a statement stopped by `KILL QUERY` fails with:
 /// `ER_QUERY_INTERRUPTED` (1317), or `ER_FILSORT_ABORT` (1028, "Sort
 /// aborted") when the kill landed in a sort.
@@ -142,7 +142,7 @@ pub struct MySqlSession {
 /// What a cancel request needs; deliberately no reference to the session's
 /// connection.
 struct Side {
-    target: ConnectTarget,
+    target: Arc<ConnectTarget>,
     id: u64,
 }
 
@@ -202,7 +202,7 @@ async fn connect(target: &ConnectTarget) -> Result<MySqlConnection, DbError> {
     let opts = options(target)?;
     MySqlConnection::connect_with(&opts)
         .await
-        .map_err(|e| connect_error(&e, target.password.as_ref()))
+        .map_err(|e| connect_error(e, target.password.as_ref()))
 }
 
 /// The MySQL error number of `e`, when the server (or the client
@@ -216,15 +216,9 @@ fn error_number(e: &sqlx::Error) -> Option<u16> {
     }
 }
 
-fn connect_error(e: &sqlx::Error, secret: Option<&Secret>) -> DbError {
-    if let sqlx::Error::Database(db) = e {
-        let message = net::redact(db.message(), secret);
-        return match error_number(e) {
-            Some(ACCESS_DENIED) => DbError::AuthFailed(message),
-            _ => DbError::Connect(message),
-        };
-    }
-    DbError::Connect(net::redact(&e.to_string(), secret))
+/// A failed connect or handshake query (passwords filtered out).
+fn connect_error(e: sqlx::Error, secret: Option<&Secret>) -> DbError {
+    net::connect_error(e, secret, &[ACCESS_DENIED_CODE])
 }
 
 /// Whether `e`, from a session on `product`, means the connection is gone.
@@ -280,8 +274,8 @@ impl Driver for MySqlDriver {
         )
         .fetch_one(&mut conn)
         .await
-        .map_err(|e| connect_error(&e, secret))?;
-        let read = |e: sqlx::Error| connect_error(&e, secret);
+        .map_err(|e| connect_error(e, secret))?;
+        let read = |e: sqlx::Error| connect_error(e, secret);
         let version: String = row.try_get(0).map_err(read)?;
         let id: u64 = row.try_get(1).map_err(read)?;
         let database: Option<String> = row.try_get(2).map_err(read)?;
@@ -292,17 +286,13 @@ impl Driver for MySqlDriver {
         // `KILL QUERY` needs no database: the side connection opens none,
         // so one dropped since (the session's own, after a `USE`) cannot
         // make the cancel fail.
-        let mut config = target.config.clone();
-        if let ConnectionParams::Network { database, .. } = &mut config.params {
+        let mut side_target = target.duplicate();
+        side_target.database = None;
+        if let ConnectionParams::Network { database, .. } = &mut side_target.config.params {
             *database = None;
         }
         let side = Side {
-            target: ConnectTarget {
-                config,
-                database: None,
-                password: secret.map(|s| Secret::new(s.expose().to_owned())),
-                timeout: target.timeout,
-            },
+            target: Arc::new(side_target),
             id,
         };
         Ok(Box::new(MySqlSession {
@@ -885,6 +875,17 @@ async fn query_table(
     }))
 }
 
+#[async_trait]
+impl net::TxControl for MySqlSession {
+    fn tracker(&mut self) -> &mut Tracker {
+        &mut self.tracker
+    }
+
+    async fn control(&mut self, sql: &'static str) -> Result<(), DbError> {
+        self.command(sql).await
+    }
+}
+
 impl MySqlSession {
     /// The password filter for messages from this session.
     fn secret(&self) -> Option<&Secret> {
@@ -918,16 +919,9 @@ impl MySqlSession {
         }
     }
 
-    /// Maps an error of an internal query: no position, since it would
-    /// point into that query.
+    /// Maps an error of an internal query.
     fn meta_err(&self, e: sqlx::Error) -> DbError {
-        match self.map_err(e, "") {
-            DbError::Query { message, .. } => DbError::Query {
-                message,
-                position: None,
-            },
-            other => other,
-        }
+        net::meta_err(self.map_err(e, ""))
     }
 
     /// Runs session command `sql` (not a user statement) through the text
@@ -942,17 +936,6 @@ impl MySqlSession {
         if matches!(res, Err(DbError::ConnectionLost(_))) {
             self.tracker.after(sql, false, true);
         }
-        res
-    }
-
-    /// Commits or rolls back (`sql`) unless no transaction is open.
-    async fn end_tx(&mut self, sql: &'static str) -> Result<(), DbError> {
-        if self.tracker.state() == TxState::Idle {
-            return Ok(());
-        }
-        let res = self.command(sql).await;
-        let lost = matches!(res, Err(DbError::ConnectionLost(_)));
-        self.tracker.after(sql, res.is_ok(), lost);
         res
     }
 
@@ -1000,24 +983,20 @@ impl Session for MySqlSession {
     }
 
     fn cancel_handle(&self) -> CancelHandle {
-        let side = Arc::clone(&self.side);
-        let requested = Arc::clone(&self.cancel_requested);
-        CancelHandle::new(move || {
-            requested.store(true, Ordering::SeqCst);
-            let side = Arc::clone(&side);
-            Box::pin(async move {
-                let kill = format!("KILL QUERY {}", side.id);
-                // No time limit here: the worker bounds the request.
-                net::on_side_connection(&side.target, move |mut c: MySqlConnection| async move {
+        let kill = format!("KILL QUERY {}", self.side.id);
+        net::side_cancel(
+            Arc::clone(&self.side.target),
+            Arc::clone(&self.cancel_requested),
+            move |mut c: MySqlConnection| {
+                let kill = kill.clone();
+                async move {
                     sqlx::raw_sql(sqlx::AssertSqlSafe(kill))
                         .execute(&mut c)
                         .await?;
                     c.close().await
-                })
-                .await
-                .map_err(net::cancel_failed)
-            })
-        })
+                }
+            },
+        )
     }
 
     fn server_version(&self) -> &ServerVersion {
@@ -1047,11 +1026,11 @@ impl Session for MySqlSession {
     }
 
     async fn commit(&mut self) -> Result<(), DbError> {
-        self.end_tx("COMMIT").await
+        net::end_tx(self, "COMMIT").await
     }
 
     async fn rollback(&mut self) -> Result<(), DbError> {
-        self.end_tx("ROLLBACK").await
+        net::end_tx(self, "ROLLBACK").await
     }
 
     /// `USE`, with the name quoted; the transaction stays as it was.

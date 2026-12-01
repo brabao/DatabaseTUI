@@ -78,7 +78,7 @@ pub struct PgSession {
 /// What a cancel request needs; deliberately no reference to the session's
 /// connection.
 struct Side {
-    target: ConnectTarget,
+    target: Arc<ConnectTarget>,
     pid: i32,
 }
 
@@ -143,18 +143,12 @@ async fn connect(target: &ConnectTarget) -> Result<PgConnection, DbError> {
     let opts = options(target)?;
     PgConnection::connect_with(&opts)
         .await
-        .map_err(|e| connect_error(&e, target.password.as_ref()))
+        .map_err(|e| connect_error(e, target.password.as_ref()))
 }
 
-fn connect_error(e: &sqlx::Error, secret: Option<&Secret>) -> DbError {
-    if let sqlx::Error::Database(db) = e {
-        let message = net::redact(db.message(), secret);
-        return match db.code() {
-            Some(code) if AUTH_FAILED.contains(&code.as_ref()) => DbError::AuthFailed(message),
-            _ => DbError::Connect(message),
-        };
-    }
-    DbError::Connect(net::redact(&e.to_string(), secret))
+/// A failed connect or handshake query (passwords filtered out).
+fn connect_error(e: sqlx::Error, secret: Option<&Secret>) -> DbError {
+    net::connect_error(e, secret, &AUTH_FAILED)
 }
 
 impl net::SideConnect for PgConnection {
@@ -189,8 +183,8 @@ impl Driver for PostgresDriver {
         )
         .fetch_one(&mut conn)
         .await
-        .map_err(|e| connect_error(&e, secret))?;
-        let read = |e: sqlx::Error| connect_error(&e, secret);
+        .map_err(|e| connect_error(e, secret))?;
+        let read = |e: sqlx::Error| connect_error(e, secret);
         let version: String = row.try_get(0).map_err(read)?;
         let num: i32 = row.try_get(1).map_err(read)?;
         let pid: i32 = row.try_get(2).map_err(read)?;
@@ -198,12 +192,10 @@ impl Driver for PostgresDriver {
         let mut version = ServerVersion::new(Product::Postgres, version);
         version.numeric = version_numbers(num).or(version.numeric);
         let side = Side {
-            target: ConnectTarget {
-                config: target.config.clone(),
+            target: Arc::new(ConnectTarget {
                 database: Some(database.clone()),
-                password: secret.map(|s| Secret::new(s.expose().to_owned())),
-                timeout: target.timeout,
-            },
+                ..target.duplicate()
+            }),
             pid,
         };
         Ok(Box::new(PgSession {
@@ -605,6 +597,17 @@ async fn query_table(
     })
 }
 
+#[async_trait]
+impl net::TxControl for PgSession {
+    fn tracker(&mut self) -> &mut Tracker {
+        &mut self.tracker
+    }
+
+    async fn control(&mut self, sql: &'static str) -> Result<(), DbError> {
+        PgSession::control(self, sql).await
+    }
+}
+
 impl PgSession {
     /// The password filter for messages from this session.
     fn secret(&self) -> Option<&Secret> {
@@ -667,27 +670,9 @@ impl PgSession {
             .map_err(|e| self.map_err(e, sql))
     }
 
-    /// Commits or rolls back (`sql`) unless no transaction is open.
-    async fn end_tx(&mut self, sql: &'static str) -> Result<(), DbError> {
-        if self.tracker.state() == TxState::Idle {
-            return Ok(());
-        }
-        let res = self.control(sql).await;
-        let lost = matches!(res, Err(DbError::ConnectionLost(_)));
-        self.tracker.after(sql, res.is_ok(), lost);
-        res
-    }
-
-    /// Maps an error of an internal (metadata) query: no position, since
-    /// it would point into the catalog query.
+    /// Maps an error of an internal (metadata) query.
     fn meta_err(&self, e: sqlx::Error) -> DbError {
-        match self.map_err(e, "") {
-            DbError::Query { message, .. } => DbError::Query {
-                message,
-                position: None,
-            },
-            other => other,
-        }
+        net::meta_err(self.map_err(e, ""))
     }
 
     /// Prepares a metadata lookup; `true` when it runs under the
@@ -800,25 +785,18 @@ impl Session for PgSession {
     }
 
     fn cancel_handle(&self) -> CancelHandle {
-        let side = Arc::clone(&self.side);
-        let requested = Arc::clone(&self.cancel_requested);
-        CancelHandle::new(move || {
-            requested.store(true, Ordering::SeqCst);
-            let side = Arc::clone(&side);
-            Box::pin(async move {
-                let pid = side.pid;
-                // No time limit here: the worker bounds the request.
-                net::on_side_connection(&side.target, move |mut c: PgConnection| async move {
-                    sqlx::query("SELECT pg_cancel_backend($1)")
-                        .bind(pid)
-                        .execute(&mut c)
-                        .await?;
-                    c.close().await
-                })
-                .await
-                .map_err(net::cancel_failed)
-            })
-        })
+        let pid = self.side.pid;
+        net::side_cancel(
+            Arc::clone(&self.side.target),
+            Arc::clone(&self.cancel_requested),
+            move |mut c: PgConnection| async move {
+                sqlx::query("SELECT pg_cancel_backend($1)")
+                    .bind(pid)
+                    .execute(&mut c)
+                    .await?;
+                c.close().await
+            },
+        )
     }
 
     fn server_version(&self) -> &ServerVersion {
@@ -841,11 +819,11 @@ impl Session for PgSession {
     /// A `COMMIT` of a failed transaction succeeds: PostgreSQL rolls it
     /// back instead.
     async fn commit(&mut self) -> Result<(), DbError> {
-        self.end_tx("COMMIT").await
+        net::end_tx(self, "COMMIT").await
     }
 
     async fn rollback(&mut self) -> Result<(), DbError> {
-        self.end_tx("ROLLBACK").await
+        net::end_tx(self, "ROLLBACK").await
     }
 
     fn current_database(&self) -> Option<&str> {
