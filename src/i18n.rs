@@ -102,6 +102,8 @@ pub enum Msg {
     ResultAffected,
     /// Result panel title for a statement that returned nothing.
     ResultDone,
+    /// Result panel title while a statement runs and has sent no columns yet.
+    ResultRunning,
     /// A result panel title with the execution time; args `title`, `ms`.
     ResultTimed,
     /// Result panel title when nothing has run yet.
@@ -717,6 +719,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::ResultTitle) => "Result — {n}{more} linhas",
         (Locale::En, Msg::ResultAffected) => "{n} rows affected",
         (Locale::PtBr, Msg::ResultAffected) => "{n} linhas afetadas",
+        (Locale::En, Msg::ResultRunning) => "Running…",
+        (Locale::PtBr, Msg::ResultRunning) => "Executando…",
         (Locale::En, Msg::ResultDone) => "Done",
         (Locale::PtBr, Msg::ResultDone) => "Concluído",
         (Locale::En | Locale::PtBr, Msg::ResultTimed) => "{title} · {ms} ms",
