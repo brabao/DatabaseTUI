@@ -3636,7 +3636,7 @@ fn f9_while_draining_asks() {
     });
     assert_eq!(t.app.tabs().active().tx, TxState::Open);
     t.plain(KeyCode::F(7));
-    t.pump_until("the drain", TIMEOUT, |a| a.tabs().active().draining);
+    t.pump_until("the drain", TIMEOUT, |a| a.tabs().active().is_draining());
     t.plain(KeyCode::F(9));
     match t.app.modal() {
         Some(Modal::Confirm { message, .. }) => {
@@ -4431,4 +4431,130 @@ fn export_panic_reports_error() {
     assert!(no_files_but(t.tmp.path(), &[]));
     // Not stuck: nothing left to cancel.
     assert_no_export_left(&mut t);
+}
+
+#[test]
+fn f9_on_a_connecting_tab_gives_up() {
+    use databasetui::db::testing::FakeConnect;
+    let name = "f9_on_a_connecting_tab_gives_up";
+    let (mut t, _server) = fake_pg_app(name, |b| b);
+    pick_fake_database(&mut t, 0);
+    // From now on the server never answers a new connection.
+    let host = format!("fake://{name}");
+    let server = register_fake(
+        DriverKind::Postgres,
+        FakeBehaviour::new(&host).connect(FakeConnect::Hang),
+    );
+    t.type_str("select 1");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the attempt", TIMEOUT, |_| server.attempts() == 1);
+    assert!(t.screen().contains("▶"));
+    let asked = Instant::now();
+    t.plain(KeyCode::F(9));
+    t.pump_until("the tab to be free", TIMEOUT, |a| {
+        a.tabs().active().running.is_none()
+    });
+    // A loose bound (scheduling noise); the connect timeout is 10 s.
+    assert!(asked.elapsed() < Duration::from_secs(2));
+    assert!(!t.screen().contains("▶"), "{}", t.screen());
+    assert!(t.app.tabs().active().session.is_none());
+    assert!(status_is(&t.app, tr(Msg::ConnectAborted)));
+    t.pump_until("the entry", TIMEOUT, |a| !a.output().entries.is_empty());
+    let e = &t.app.output().entries[0];
+    assert_eq!(e.status, RunStatus::Cancelled);
+    assert_eq!(e.error, None);
+}
+
+#[test]
+fn f9_after_a_drain_ended_cancels_the_next_run() {
+    let host = "fake://f9_after_a_drain_ended_cancels_the_next_run";
+    let rows: Vec<Vec<Value>> = (0..1200).map(|i| vec![Value::Int(i)]).collect();
+    let server = register_fake(
+        DriverKind::Postgres,
+        FakeBehaviour::new(host)
+            .release(databasetui::db::Release::DrainOnly)
+            .respond(
+                "select big",
+                FakeExec::Rows {
+                    columns: vec!["x".into()],
+                    rows,
+                },
+            )
+            .respond("select slow", FakeExec::UntilCancelled),
+    );
+    let toml = format!("{}transactions = \"manual\"\n", fake_toml(host, "none"));
+    let mut t = TestApp::with_connections_toml(&toml);
+    pick_fake_database(&mut t, 0);
+    t.type_str("select 1;\n");
+    t.key(KeyCode::Up, KeyModifiers::NONE);
+    t.plain(KeyCode::F(5));
+    t.pump_until("the transaction", TIMEOUT, |a| {
+        a.tabs().active().tx == TxState::Open && a.tabs().active().running.is_none()
+    });
+    t.key(KeyCode::Down, KeyModifiers::NONE);
+    t.type_str("select big");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the first page", TIMEOUT, |a| {
+        a.tabs().active().page_pending()
+    });
+    // F9 on the pending page stops it; the session drains it (the
+    // transaction stays open) and the run ends cancelled.
+    t.plain(KeyCode::F(9));
+    assert!(t.app.modal().is_none());
+    t.pump_until("the drain", TIMEOUT, |a| status_is(a, tr(Msg::Draining)));
+    t.pump_until("the end of the drained run", TIMEOUT, |a| {
+        a.tabs().active().stale.is_empty()
+    });
+    t.pump_for(Duration::from_millis(50));
+    assert_eq!(t.app.tabs().active().tx, TxState::Open);
+    assert_eq!(t.app.tabs().active().draining, None);
+    // A new run: F9 cancels it, without asking about a drain long over.
+    t.type_str(";\nselect slow");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the statement", TIMEOUT, |_| {
+        server.executed().iter().any(|s| s == "select slow")
+    });
+    t.plain(KeyCode::F(9));
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    t.pump_until("the cancel", TIMEOUT, |a| {
+        a.tabs().active().running.is_none()
+    });
+}
+
+#[test]
+fn rerun_inside_sqlite_transaction_asks() {
+    // Interrupting a write inside a transaction rolls the whole
+    // transaction back on SQLite.
+    let mut t = TestApp::new();
+    t.pick_connection();
+    t.type_str("begin;\n");
+    t.key(KeyCode::Up, KeyModifiers::NONE);
+    t.plain(KeyCode::F(5));
+    t.pump_until("the transaction", TIMEOUT, |a| {
+        a.tabs().active().tx == TxState::Open && a.tabs().active().running.is_none()
+    });
+    t.key(KeyCode::Down, KeyModifiers::NONE);
+    t.type_str(
+        "insert into customers select x + 100, 'n' from (WITH RECURSIVE c(x) AS \
+         (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 1000000000) SELECT x FROM c)",
+    );
+    t.plain(KeyCode::F(5));
+    t.pump_until("the statement", TIMEOUT, |a| {
+        !a.tabs().active().results.is_empty()
+    });
+    let run = t.app.tabs().active().running;
+    assert!(run.is_some());
+    t.plain(KeyCode::F(5));
+    match t.app.modal() {
+        Some(Modal::Confirm { message, .. }) => {
+            assert_eq!(message, tr(Msg::RerunAbortsTx));
+        }
+        other => panic!("expected a confirmation, got {other:?}"),
+    }
+    t.plain(KeyCode::Esc);
+    assert_eq!(t.app.tabs().active().running, run);
+    t.plain(KeyCode::F(9));
+    t.pump_until("the cancel", TIMEOUT, |a| {
+        a.tabs().active().running.is_none()
+    });
 }
