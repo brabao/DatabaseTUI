@@ -1661,18 +1661,21 @@ impl ModalView<'_> {
                 0,
             ),
             Modal::ConnectionForm(f) => {
+                let room =
+                    usize::from(r.width.saturating_sub(4)).saturating_sub(form_label_width() + 2);
+                let shown = |s: &str| text_cols(&field_view(s, room));
                 let cols = match f.field {
-                    FormField::Name => text_cols(&f.name),
-                    FormField::Path => text_cols(&f.path),
-                    FormField::Host => text_cols(&f.host),
-                    FormField::Port => text_cols(&f.port),
-                    FormField::User => text_cols(&f.user),
-                    FormField::Database => text_cols(&f.database),
-                    FormField::TlsCa => text_cols(&f.tls_ca),
+                    FormField::Name => shown(&f.name),
+                    FormField::Path => shown(&f.path),
+                    FormField::Host => shown(&f.host),
+                    FormField::Port => shown(&f.port),
+                    FormField::User => shown(&f.user),
+                    FormField::Database => shown(&f.database),
+                    FormField::TlsCa => shown(&f.tls_ca),
                     FormField::Password => f
                         .password
                         .as_ref()
-                        .map_or(0, |s| u16::try_from(s.char_count()).unwrap_or(u16::MAX)),
+                        .map_or(0, |s| shown(&"•".repeat(s.char_count()))),
                     _ => return None,
                 };
                 let row = f.fields().iter().position(|x| *x == f.field).unwrap_or(0);
@@ -1690,8 +1693,10 @@ impl ModalView<'_> {
                 };
                 let row = st.fields().iter().position(|f| *f == st.field).unwrap_or(0);
                 let lw = u16::try_from(export_label_width() + 2).unwrap_or(u16::MAX);
+                let room =
+                    usize::from(r.width.saturating_sub(4)).saturating_sub(export_label_width() + 2);
                 (
-                    lw.saturating_add(text_cols(text)),
+                    lw.saturating_add(text_cols(&field_view(text, room))),
                     u16::try_from(row).unwrap_or(0),
                 )
             }
@@ -1705,6 +1710,32 @@ impl ModalView<'_> {
 
 fn text_cols(s: &str) -> u16 {
     u16::try_from(unicode_width::UnicodeWidthStr::width(s)).unwrap_or(u16::MAX)
+}
+
+/// A one-line text field `room` columns wide: the value as is when it fits
+/// with a column left for the cursor, else `…` and its end (where the cursor
+/// is), so a long value never wraps and pushes the dialog's other lines out.
+fn field_view(s: &str, room: usize) -> String {
+    use unicode_width::UnicodeWidthChar;
+    if room == 0 {
+        return String::new();
+    }
+    if unicode_width::UnicodeWidthStr::width(s) < room {
+        return s.to_string();
+    }
+    // `…` plus the tail, leaving the last column for the cursor.
+    let budget = room.saturating_sub(2);
+    let mut used = 0;
+    let mut start = s.len();
+    for (i, c) in s.char_indices().rev() {
+        let w = c.width().unwrap_or(0);
+        if used + w > budget {
+            break;
+        }
+        used += w;
+        start = i;
+    }
+    format!("…{}", &s[start..])
 }
 
 fn export_label_width() -> usize {
@@ -1837,7 +1868,7 @@ impl Widget for ModalView<'_> {
             }
             Modal::ConfirmDestructive { items, .. } => destructive_lines(items, t),
             Modal::Prompt { input, .. } => vec![Line::styled(input.clone(), text)],
-            Modal::ConnectionForm(f) => form_lines(f, t),
+            Modal::ConnectionForm(f) => form_lines(f, t, usize::from(inner.width)),
             Modal::ConnectionPicker { selected } => {
                 if self.connections.is_empty() {
                     vec![Line::styled(
@@ -1893,7 +1924,7 @@ impl Widget for ModalView<'_> {
                     .map(|l| Line::styled(l, text))
                     .collect()
             }
-            Modal::Export(st) => export_lines(st, t),
+            Modal::Export(st) => export_lines(st, t, usize::from(inner.width)),
             Modal::Palette(p) => palette_lines(p, t, inner.width as usize),
             Modal::Password { error, input, .. } => {
                 let mut out = vec![Line::styled(
@@ -2076,8 +2107,9 @@ pub fn help_max_scroll(area: Rect, vim: bool) -> usize {
     usize::from(len).saturating_sub(usize::from(h.saturating_sub(2)))
 }
 
-fn export_lines(st: &ExportFormState, t: &Theme) -> Vec<Line<'static>> {
+fn export_lines(st: &ExportFormState, t: &Theme, width: usize) -> Vec<Line<'static>> {
     let lw = export_label_width();
+    let room = width.saturating_sub(lw + 2);
     let value = Style::default().fg(t.text);
     let mut out: Vec<Line> = st
         .fields()
@@ -2092,8 +2124,8 @@ fn export_lines(st: &ExportFormState, t: &Theme) -> Vec<Line<'static>> {
                     };
                     (Msg::ExportScopeLabel, format!("◀ {scope} ▶"))
                 }
-                ExportField::Path => (Msg::FormPath, st.path.clone()),
-                ExportField::Table => (Msg::ExportTable, st.table.clone()),
+                ExportField::Path => (Msg::FormPath, field_view(&st.path, room)),
+                ExportField::Table => (Msg::ExportTable, field_view(&st.table, room)),
                 ExportField::Headers => (
                     Msg::CopyAsHeaders,
                     if st.headers { "[x]" } else { "[ ]" }.to_string(),
@@ -2123,9 +2155,12 @@ fn export_lines(st: &ExportFormState, t: &Theme) -> Vec<Line<'static>> {
     out
 }
 
-fn form_lines(f: &ConnectionFormState, t: &Theme) -> Vec<Line<'static>> {
+fn form_lines(f: &ConnectionFormState, t: &Theme, width: usize) -> Vec<Line<'static>> {
     let lw = form_label_width();
+    let room = width.saturating_sub(lw + 2);
     let value = Style::default().fg(t.text);
+    // One row per field: a long value shows its end, where the cursor is.
+    let text_field = |s: &str| vec![Span::styled(field_view(s, room), value)];
     let dim = Style::default().fg(t.dim);
     // One choice row: every option, the chosen one highlighted.
     let choices = |options: Vec<(String, bool)>| -> Vec<Span<'static>> {
@@ -2146,7 +2181,7 @@ fn form_lines(f: &ConnectionFormState, t: &Theme) -> Vec<Line<'static>> {
         .into_iter()
         .map(|field| {
             let (label, rest): (Msg, Vec<Span>) = match field {
-                FormField::Name => (Msg::FormName, vec![Span::styled(f.name.clone(), value)]),
+                FormField::Name => (Msg::FormName, text_field(&f.name)),
                 FormField::Kind => (
                     Msg::FormKind,
                     choices(
@@ -2156,13 +2191,15 @@ fn form_lines(f: &ConnectionFormState, t: &Theme) -> Vec<Line<'static>> {
                             .collect(),
                     ),
                 ),
-                FormField::Path => (Msg::FormPath, vec![Span::styled(f.path.clone(), value)]),
-                FormField::Host => (Msg::FormHost, vec![Span::styled(f.host.clone(), value)]),
-                FormField::Port => (Msg::FormPort, vec![Span::styled(f.port.clone(), value)]),
-                FormField::User => (Msg::FormUser, vec![Span::styled(f.user.clone(), value)]),
+                FormField::Path => (Msg::FormPath, text_field(&f.path)),
+                FormField::Host => (Msg::FormHost, text_field(&f.host)),
+                FormField::Port => (Msg::FormPort, text_field(&f.port)),
+                FormField::User => (Msg::FormUser, text_field(&f.user)),
                 FormField::Password => {
                     let span = match &f.password {
-                        Some(s) if !s.is_empty() => Span::styled("•".repeat(s.char_count()), value),
+                        Some(s) if !s.is_empty() => {
+                            Span::styled(field_view(&"•".repeat(s.char_count()), room), value)
+                        }
                         _ if f.keeps_saved_password() => {
                             Span::styled(tr(Msg::FormPasswordKeep), dim)
                         }
@@ -2179,10 +2216,7 @@ fn form_lines(f: &ConnectionFormState, t: &Theme) -> Vec<Line<'static>> {
                             .collect(),
                     ),
                 ),
-                FormField::Database => (
-                    Msg::FormDatabase,
-                    vec![Span::styled(f.database.clone(), value)],
-                ),
+                FormField::Database => (Msg::FormDatabase, text_field(&f.database)),
                 FormField::Tls => (
                     Msg::FormTls,
                     choices(
@@ -2192,7 +2226,7 @@ fn form_lines(f: &ConnectionFormState, t: &Theme) -> Vec<Line<'static>> {
                             .collect(),
                     ),
                 ),
-                FormField::TlsCa => (Msg::FormTlsCa, vec![Span::styled(f.tls_ca.clone(), value)]),
+                FormField::TlsCa => (Msg::FormTlsCa, text_field(&f.tls_ca)),
                 FormField::Production => {
                     let prod = if f.production {
                         tr(Msg::Yes)
@@ -2954,6 +2988,66 @@ mod tests {
         assert!(text.contains(tr(Msg::FormUserRequired)), "{text}");
         assert!(text.contains(tr(Msg::FormHint)), "{text}");
         insta::assert_snapshot!("network_form_80x24", term.backend());
+    }
+
+    #[test]
+    fn field_view_keeps_the_end_of_long_values() {
+        assert_eq!(field_view("abc", 10), "abc");
+        assert_eq!(field_view("abc", 0), "");
+        // Exactly the room: no column left for the cursor, so it is cut.
+        assert_eq!(field_view("abcdefghij", 10), "…cdefghij");
+        assert_eq!(field_view("/a/very/long/path/x.db", 8), "…h/x.db");
+        // Wide characters never overflow the room.
+        let v = field_view("東京東京東京", 6);
+        assert!(
+            unicode_width::UnicodeWidthStr::width(v.as_str()) <= 5,
+            "{v}"
+        );
+        assert!(v.starts_with('…') && v.ends_with('京'));
+    }
+
+    #[test]
+    fn long_path_never_hides_the_test_line() {
+        init(Locale::PtBr);
+        let long = format!("/var/folders/{}/T/.tmpAbCdEf/fixture.db", "x".repeat(120));
+        let mut f = ConnectionFormState {
+            name: "long".into(),
+            path: long.clone(),
+            field: FormField::Path,
+            ..Default::default()
+        };
+        f.test = TestState::Running;
+        let m = Modal::ConnectionForm(f);
+        let screen = render(&m, &[]);
+        assert!(screen.contains(tr(Msg::FormTesting)));
+        assert!(screen.contains("fixture.db"));
+        // The cursor sits right after the visible end of the path.
+        let area = Rect::new(0, 0, 100, 30);
+        let view = ModalView {
+            modal: &m,
+            connections: &[],
+            theme: &Theme::default(),
+        };
+        let (x, _) = view.cursor(area).expect("cursor shown");
+        assert!(x < view.rect(area).right().saturating_sub(1));
+    }
+
+    #[test]
+    fn long_export_path_never_hides_connecting() {
+        init(Locale::PtBr);
+        let mut st = ExportFormState::new(
+            crate::export::Format::Csv,
+            "x",
+            true,
+            "t".into(),
+            true,
+            Dialect::Generic,
+        );
+        st.path = format!("/var/folders/{}/T/big.csv", "y".repeat(150));
+        st.connecting = Some(1);
+        let screen = render(&Modal::Export(st), &[]);
+        assert!(screen.contains(tr(Msg::ExportConnecting)));
+        assert!(screen.contains("big.csv"));
     }
 
     #[test]
