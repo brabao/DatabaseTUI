@@ -209,10 +209,14 @@ async fn stream(
     let mut columns_sent = false;
     let mut batch: Vec<Vec<Value>> = Vec::with_capacity(BATCH_SIZE);
     let mut rows_affected: u64 = 0;
-    // The consumer went away: stop reading (dropping the stream finishes
-    // the statement; a `RETURNING` write already did its work on the first
-    // step). The outcome is the driver's own; the consumer decides whether
-    // a cancel is to blame.
+    // The consumer went away: stop sending. A SELECT also stops reading
+    // (dropping the stream resets the statement, and a read has nothing left
+    // to report). A write keeps reading and discarding until the statement
+    // finishes: sqlx ignores the result of `sqlite3_reset` when the stream is
+    // dropped early, which swallows a deferred foreign key or commit error
+    // that SQLite reports only at the final step. Stepping to the end does
+    // not run anything twice. The outcome is the driver's own; the consumer
+    // decides whether a cancel is to blame.
     let mut closed = false;
     {
         let mut stream = (&mut *conn).fetch_many(sqlx::AssertSqlSafe(sql.to_owned()));
@@ -232,15 +236,10 @@ async fn stream(
                     }
                 }
             }
-            if closed {
+            if closed && !is_write {
                 break;
             }
         }
-    }
-    if closed && is_write {
-        // The stream was dropped, which finished the statement: SQLite now
-        // reports the changes it made.
-        rows_affected = changes(conn).await;
     }
     let mut last = (!closed && !batch.is_empty()).then_some(SinkMsg::Rows(batch));
     // No rows: ask SQLite for the column list instead. Not for schema
@@ -279,18 +278,6 @@ async fn stream(
         extra_results: 0,
     };
     Ok((summary, last))
-}
-
-/// Rows changed by the most recent completed INSERT, UPDATE or DELETE.
-async fn changes(conn: &mut sqlx::SqliteConnection) -> u64 {
-    let Ok(mut handle) = conn.lock_handle().await else {
-        return 0;
-    };
-    let db = handle.as_raw_handle();
-    // SAFETY: `handle` holds sqlx's lock on the connection, so `db` is a live
-    // `sqlite3*` that sqlx's worker thread does not use during the call.
-    let n = unsafe { libsqlite3_sys::sqlite3_changes64(db.as_ptr()) };
-    u64::try_from(n).unwrap_or(0)
 }
 
 /// PRAGMAs that only read, even with an argument.
