@@ -132,8 +132,9 @@ impl Login {
         &self.warnings
     }
 
-    /// The secrets that worked (`kind`, owner, secret), to be stored by
-    /// the caller; taken once.
+    /// The secrets the user typed that worked (`kind`, owner, secret), to
+    /// be stored by the caller; a stored secret that worked unchanged is
+    /// not among them. Taken once.
     pub fn take_secrets(&mut self) -> Vec<(SshSecretKind, String, Secret)> {
         std::mem::take(&mut self.to_store)
     }
