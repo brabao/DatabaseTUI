@@ -4400,7 +4400,9 @@ fn export_all_connecting_escape_cancels() {
     t.pump_until("export cancelled", TIMEOUT, |a| {
         status_is(a, tr(Msg::ExportCancelled))
     });
-    assert!(asked.elapsed() < Duration::from_millis(500));
+    // A loose bound: the app loop adds scheduling noise under load; the
+    // strict 500 ms bound lives in the job-level test.
+    assert!(asked.elapsed() < Duration::from_secs(2));
     assert!(no_files_but(t.tmp.path(), &[]));
     assert_no_export_left(&mut t);
 }

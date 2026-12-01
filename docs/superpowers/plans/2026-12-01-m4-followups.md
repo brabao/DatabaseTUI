@@ -1,0 +1,34 @@
+# M4 follow-ups (carry into later milestones)
+
+These items came out of the M4 task reviews and the manual verification against the Docker servers. None of them blocks M4. Known limitations that users can see are documented in the README ("Known limitations") and are not repeated here. Line numbers are hints as of the end of M4.
+
+## Connecting
+- **A connecting tab cannot be cancelled.** Design §6.4 says `Esc`/`F9` on a tab that is still connecting abandons the attempt. `db::worker::run_worker` awaits `open()` without reading its command channel, so the `Cancel` that `F9` sends waits in the channel and the tab stays `▶` until the connect finishes or times out (10 s by default). Race the connect against `Cancel`/`Close` from the channel (keeping any queued `Execute`) and report the abandoned attempt like `ConnectAborted`. Found in the manual verification.
+- **libpq environment.** `LIBPQ_ENV` in `main.rs` does not remove `PGSERVICE`, `PGCONNECT_TIMEOUT`, `PGTARGETSESSIONATTRS` and `PGSYSCONFDIR`; check which of them sqlx reads.
+- **Password dialog.** The cursor is not kept visible past about 56 characters. After a password prompt, the export restart uses the active tab's current result instead of the one captured when the export started.
+- **Database picker.** Picking a database from the picker leaves the connection's home metadata worker connected. Upgrading an old session drops the database of a file binding.
+- `unreachable!` in `app/connect.rs` (~107) guards a match done just above; turn it into a `let … else` that returns.
+
+## Secrets
+- A keyring store that timed out can still land after the connection's password was forgotten (keyring already switched off), leaving a stale entry. The password is forgotten even when writing `connections.toml` failed.
+- `verify_then_store` keeps its marker copy after a delete or a non-password failure (functionally inert).
+
+## Drivers
+- **sqlx `reset()`** swallows a deferred foreign-key or commit error after an early break, reporting `Done { 0 }` (SQLite).
+- `changes()` returns 0 when `lock_handle` fails; `classify` runs twice per statement.
+- PostgreSQL: `text_value` turns non-hex or odd-length `bytea` text into literal bytes instead of `Value::Other`; the fixed savepoint name `dbtui_meta`; partition-inherited foreign keys are hidden; `ColumnInfo` has no column defaults; a `COPY` whose table is named `stdin` is refused (fails safe).
+- `ServerVersion.numeric` is a public field; MariaDB's `5.5.5-` handshake prefix handling has no test of its own.
+- `db::testing` (the fake driver for app tests) ships in the release binary; move it behind a cargo feature (M8).
+
+## Transactions and output
+- A paged query that fails after its first page loses its error position in the history.
+- Vim visual-block runs compute the statement offset of the first line only.
+- `failure_status` copies the buffer text to build the status line.
+- The production confirmation estimates the dialog height without accounting for wide (CJK) text.
+- **Result title while running.** A statement that has not sent its columns yet (for example `select pg_sleep(30)` on PostgreSQL, whose text protocol sends the row description with the result) shows the Result title `Done` with an empty body while it runs. Show a running state instead (`ui/result_panel.rs`, `title`). Found in the manual verification.
+- **Output with long errors.** A long error message squeezes the SQL column of an Output entry down to `…` (for example a lost connection). Give the SQL a minimum width or truncate the error first.
+
+## Tests to add
+- Network drivers: the failed manual-mode auto-ROLLBACK branch (PostgreSQL) and the `Unknown` metadata branch.
+- App: "editor changed while the production dialog was open → asks again".
+- `tests/common/fake_session.rs`: the `Notify` stray-permit case (tests only).

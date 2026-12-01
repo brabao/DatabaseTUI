@@ -3,8 +3,9 @@
 Um cliente de banco de dados rápido para o terminal, com fluxo de trabalho parecido com
 o DataGrip, escrito em Rust com [ratatui](https://ratatui.rs). O binário se chama `dbtui`.
 
-> **Status: em desenvolvimento inicial — marco M3 (SQLite).** Um teclado vim sobre a
-> fundação do M1 e a produtividade do M2; por enquanto o SQLite é o único banco.
+> **Status: em desenvolvimento inicial — marco M4 (PostgreSQL, MySQL e MariaDB).**
+> Bancos de rede, transações e proteções para produção sobre a fundação com SQLite (M1),
+> a produtividade (M2) e o teclado vim (M3).
 
 Disponível agora:
 
@@ -26,8 +27,18 @@ Disponível agora:
   busca, comandos `:` e um registrador ligado ao clipboard) e navegação vim nos painéis.
   Nos dois teclados, `/` filtra as árvores de Arquivos e Bancos e busca na grade de
   Resultado.
+- **Bancos de rede (M4):** PostgreSQL 13+, MySQL 8.0+ e MariaDB 10.6+ ao lado do SQLite:
+  formulário de conexão com "Testar conexão", TLS, senhas no keyring do sistema (ou
+  pedidas quando não há um), todas as databases do PostgreSQL na árvore, uma conexão e
+  uma database por aba, e cancelamento de verdade no servidor (`F9`).
+- **Transações (M4):** modo autocommit ou manual por aba, `F7` commit e `F8` rollback,
+  indicadores `TX` / `TX!` / `TX?` / `MANUAL`, e uma pergunta antes de fechar uma aba com
+  transação aberta.
+- **Segurança (M4):** conexões de produção marcadas com um `●` vermelho que confirmam
+  statements destrutivos antes de executá-los, e erros do banco com linha e coluna ("ir
+  para o erro" pela Saída).
 
-Em breve: PostgreSQL, MySQL e MariaDB, túnel SSH, autocomplete e snippets. Veja o roteiro
+Em breve: túnel SSH, autocomplete e snippets, EXPLAIN e formatação de SQL. Veja o roteiro
 abaixo.
 
 Também disponível em: [English](../README.md).
@@ -49,6 +60,14 @@ scripts/demo-db.sh /tmp/demo.sqlite   # usa o sqlite3, ou `cargo run --example d
 
 Depois pressione `F6` para escolher essa conexão na aba atual, digite
 `select * from orders;` e pressione `F5`.
+
+Para experimentar um banco de rede, suba um dos servidores do `compose.yaml` (Docker com o
+plugin Compose) e adicione uma conexão `postgres` para o host `127.0.0.1`, porta `54318`,
+usuário e database `dbtui`, com a senha escrita no `compose.yaml`:
+
+```sh
+docker compose up -d --wait pg18   # também: pg13, mysql80, mysql84, mariadb106, mariadb114
+```
 
 ### Atalhos de teclado
 
@@ -187,6 +206,158 @@ No teclado padrão, `Ctrl+V` cola do clipboard do sistema quando há um (senão,
 clipboard interno do dbtui); colar pelo terminal continua funcionando como antes. No vim,
 `Ctrl+v` começa um visual de bloco e `p` / `P` colam.
 
+### Conectar ao PostgreSQL, MySQL e MariaDB
+
+No painel Bancos, `a` abre o formulário de conexão, `e` edita a conexão selecionada e `d`
+a exclui. No formulário, `Tab` / `↓` e `Shift+Tab` / `↑` andam entre os campos, `Espaço`
+ou `←` / `→` trocam uma opção, `Enter` salva, `Ctrl+T` testa a conexão e `Esc` fecha o
+formulário.
+
+| Campo | Significado |
+|---|---|
+| Nome | O nome mostrado na árvore e nas abas |
+| Tipo | `sqlite`, `postgres`, `mysql` ou `mariadb`; trocá-lo sugere a porta padrão (5432 ou 3306), a não ser que você tenha digitado uma |
+| Caminho | Só SQLite: o arquivo do banco |
+| Host, Porta, Usuário | Onde e como quem conectar |
+| Senha | Digitada mascarada (`•`). Ao editar, deixe vazia para manter a senha salva |
+| Modo da senha | `keyring` (padrão), `perguntar` ou `nenhuma`; veja abaixo |
+| Database | A database a abrir (PostgreSQL) ou o schema padrão (MySQL, MariaDB); vazio usa o padrão do servidor |
+| TLS | `disable`; `prefer` (padrão: TLS quando o servidor oferece, sem TLS se não); `require` (TLS, sem conferir o certificado); `verify-ca` (o certificado precisa ser assinado por uma CA confiável); `verify-full` (confere também o nome do host) |
+| CA | Só com `verify-ca` / `verify-full`: um arquivo PEM confiável além das raízes do sistema |
+| Produção | Marca a conexão como de produção (veja [Conexões de produção](#conexões-de-produção)) |
+| Transações | `padrão` (manual em conexões de produção, autocommit nas outras), `auto` ou `manual` |
+
+**Testar conexão** (`Ctrl+T`) conecta em segundo plano, sem salvar, e mostra
+`OK — {produto} {versão}` ou o erro abaixo dos campos; `Esc` interrompe um teste em
+andamento e mantém o formulário. Conectar nunca trava a interface e desiste depois de
+`connect_timeout_secs` (10 segundos por padrão, veja [Configuração](#configuração)).
+
+**Senhas.** O dbtui nunca grava uma senha em arquivo, log, histórico ou mensagem. Com
+`keyring`, a senha fica no keyring do sistema (o Secret Service no Linux, como o GNOME
+Keyring ou o KWallet; o Keychain no macOS) no serviço `databasetui`: a digitada no
+formulário, ao salvar, e a digitada no diálogo de senha, depois que ela funciona. Com
+`perguntar`, ela é pedida na primeira vez que uma conexão precisa dela e fica na memória
+até você sair. Com `nenhuma`, nenhuma senha é enviada (autenticação trust ou peer); o
+dbtui ignora `PGPASSWORD`, `.pgpass` e as outras variáveis `PG*`, então uma conexão só
+usa o que está salvo nela. Quando falta a senha ou o servidor a recusa, um diálogo a pede
+(com a mensagem do servidor) e a ação que precisava da conexão (executar, expandir a
+árvore, exportar, testar) continua; `Esc` desiste. Excluir uma conexão apaga a senha
+dela, e trocar o Tipo descarta a senha salva (ela é de outra conta).
+
+Quando não há keyring utilizável (nenhum Secret Service rodando, um erro ou nenhuma
+resposta em 5 segundos, por exemplo enquanto ele espera ser desbloqueado), o dbtui avisa
+uma vez por execução e guarda as senhas só na memória: elas são pedidas de novo na
+próxima vez que você abrir o app.
+
+**Databases e abas.** Uma conexão PostgreSQL lista sob o seu nó todas as databases do
+servidor que aceitam conexão (os templates ficam de fora), com a padrão marcada com `*`;
+cada database expandida abre a sua própria conexão para os metadados. MySQL e MariaDB
+listam os schemas direto, como o SQLite. `F6` escolhe a conexão da aba e depois a
+database (a lista carrega em segundo plano, com a database padrão selecionada). O rótulo
+da aba fica `[conexão/database] título`. Escolher outra database abre uma sessão nova no
+PostgreSQL e executa `USE` no MySQL e no MariaDB; um `USE` que você mesmo executa também
+atualiza o rótulo. Os arquivos e a sessão lembram a database de cada aba.
+
+**Versões do servidor.** Servidores mais antigos que PostgreSQL 13, MySQL 8.0 e MariaDB
+10.6 geram um aviso na barra de status, uma vez por conexão e execução, e o dbtui conecta
+mesmo assim. Um servidor MariaDB salvo como `mysql` (ou o contrário) é usado como o que
+ele realmente é, com um aviso.
+
+**Valores.** Os statements que você digita usam o protocolo de texto, então toda coluna
+chega como texto e é mostrada conforme o tipo: inteiros, floats e decimais (um inteiro
+grande demais para 64 bits, como um `BIGINT UNSIGNED` grande, vira decimal), booleanos
+(só no PostgreSQL; o `TINYINT(1)` do MySQL continua número, como o servidor diz), bytes,
+JSON, UUIDs, datas e horas como o servidor as escreve. Tipos que o dbtui não conhece
+(enums, arrays, geometria, extensões) aparecem como texto e nunca fazem a consulta
+falhar. As sessões MySQL e MariaDB mantêm o `sql_mode` e o fuso horário do servidor, como
+o cliente oficial.
+
+**Cancelar.** `F9` envia o cancelamento do próprio banco por uma conexão extra curta
+(`pg_cancel_backend` no PostgreSQL, `KILL QUERY` no MySQL e no MariaDB), um por toque; se
+o statement não parar em 5 segundos, toque de novo. O dbtui espera o cancelamento
+terminar antes de começar qualquer outra coisa naquela conexão, então um cancelamento
+atrasado nunca atinge o statement seguinte; se a conexão extra não responder em 5
+segundos, ele fecha a conexão da aba (a próxima execução reconecta). Um pedido de
+cancelamento que falha aparece na barra de status e a consulta continua.
+
+Uma execução nova numa aba cujo resultado ainda tem linhas a buscar primeiro cancela esse
+resultado no servidor. Dentro de uma transação PostgreSQL, onde cancelar abortaria a
+transação inteira, o dbtui lê e descarta as linhas restantes (`Descartando o
+resultado…`); `F9` então pergunta antes de cancelar mesmo assim, e uma execução nova
+enquanto um statement de uma transação PostgreSQL aberta ainda roda também pergunta.
+
+Se a conexão cair (o servidor reiniciou, a rede falhou), a aba fica livre, a mensagem diz
+quando uma transação aberta foi perdida e a próxima execução reconecta.
+
+**Túnel SSH** chega no M5. Até lá, abra um com o `ssh` e aponte a conexão para ele, por
+exemplo `ssh -N -L 15432:db.interno:5432 eu@bastion` e depois host `127.0.0.1`, porta
+`15432`.
+
+### Transações
+
+Cada aba roda em modo **autocommit** (o padrão) ou **manual**. O campo Transações da
+conexão define o modo inicial (`padrão` é manual em conexões de produção e autocommit nas
+outras), e "Alternar autocommit/manual" na paleta de comandos (`Ctrl+P`; não tem atalho)
+troca o da aba atual. Voltar para autocommit com uma transação aberta pede commit ou
+rollback antes.
+
+- No modo manual a transação abre sozinha: PostgreSQL e SQLite recebem um `BEGIN` antes
+  do primeiro statement de uma execução quando não há transação aberta, e MySQL e MariaDB
+  rodam com `SET autocommit = 0`. Os seus próprios `BEGIN`, `COMMIT`, `ROLLBACK` e
+  savepoints valem nos dois modos, e `SET autocommit = …` no MySQL ou no MariaDB troca o
+  modo da aba.
+- `F7` faz commit e `F8` faz rollback da transação da aba (os dois também estão na
+  paleta).
+- No PostgreSQL, statements que não rodam dentro de transação (`VACUUM`,
+  `CREATE INDEX CONCURRENTLY`, `CREATE DATABASE`, `ALTER SYSTEM` e afins) rodam sozinhos
+  no modo manual quando não há transação aberta. Com uma aberta, o dbtui os recusa antes
+  de enviá-los, para que um erro previsível nunca aborte o seu trabalho.
+- O rótulo da aba e a borda do editor mostram o estado: `TX` (há uma transação aberta),
+  `TX!` (ela falhou: no PostgreSQL um erro dentro de uma transação faz com que ela só
+  aceite rollback, e `F7` então faz rollback e avisa), `TX?` (desconhecido, por exemplo
+  depois de um `CALL` no MySQL, cuja procedure pode fazer commit) e `MANUAL` (modo
+  manual, sem transação aberta).
+- O SQLite informa o estado real. Nos bancos de rede o dbtui acompanha os statements que
+  executa e, no MySQL e no MariaDB, consulta o servidor depois de `CALL`,
+  `SET … autocommit` e `USE`.
+
+**Fechar com transação aberta.** Fechar a aba, `:q`, escolher outra conexão ou database
+para ela, editar ou excluir a conexão dela, trocar o modo e sair do app perguntam antes
+quando a transação dela está aberta (`TX`, `TX!` ou `TX?`): `C` faz commit, `R` faz
+rollback, `Esc` cancela. Sair pergunta uma vez por aba, na ordem das abas. A ação só
+continua depois que o commit ou o rollback dá certo (10 segundos no máximo); um commit
+que falha mantém a aba aberta e mostra o erro. `:q!` faz rollback sem perguntar (é o
+"descartar" do vim). Fechar o terminal não pergunta: a conexão cai e o servidor desfaz a
+transação.
+
+### Conexões de produção
+
+Marque Produção no formulário de uma conexão e o dbtui:
+
+- mostra um `●` vermelho antes do nome dela na árvore e antes do `[` das abas dela;
+- abre as abas dela no modo manual (a não ser que o campo Transações diga `auto`);
+- confere cada execução antes de enviá-la (`F5`, `Ctrl+Enter`, `<Space>r`, uma seleção)
+  e, quando há um statement destrutivo, lista os statements perigosos e o motivo num
+  diálogo "Conexão de produção": `Enter` executa tudo, `Esc` cancela tudo.
+
+Destrutivo é `DELETE` ou `UPDATE` sem `WHERE` no próprio nível (um `WHERE` só dentro de
+uma subquery não conta), também dentro de uma CTE (`WITH x AS (DELETE …)`) ou na forma
+multi-tabela do MySQL; `DROP` de qualquer coisa; e `TRUNCATE`. `EXPLAIN ANALYZE` conta como
+o statement que ele executa. Commit e rollback nunca perguntam.
+
+### Erros e posições
+
+Quando um statement falha e o banco diz onde, a barra de status mostra
+`Linha L, coluna C: mensagem`; o cursor fica onde estava. Na Saída, `Enter` numa entrada
+de erro vai até o erro: ativa a aba e põe o cursor no erro quando o statement ainda está
+no mesmo lugar do editor, o encontra em outro ponto do texto quando ele mudou de lugar e,
+senão, avisa que o statement não está mais no editor. Nas outras entradas `Enter` abre o
+SQL num console novo, e `o` faz isso em qualquer entrada.
+
+O PostgreSQL dá o caractere exato; MySQL e MariaDB dão uma linha (`at line N`), então o
+cursor vai para o começo daquela linha do statement; a posição do SQLite é de melhor
+esforço.
+
 ### Abas de resultado
 
 Cada statement que devolve linhas ganha a sua aba de resultado, e um statement que falha
@@ -213,8 +384,10 @@ editor; as abas de resultado não são salvas na sessão.
 - Quando o resultado não está completo (há mais páginas), "todas as linhas" executa a
   consulta da aba de novo numa conexão nova e grava todas as linhas em streaming. Ela usa
   a conexão que produziu o resultado, mesmo que a aba tenha trocado de conexão depois; se
-  essa conexão foi apagada, a exportação falha com um erro. `F9` cancela uma consulta em
-  execução; sem execução, cancela a exportação em andamento.
+  essa conexão foi apagada, a exportação falha com um erro. Ela conecta com a mesma senha
+  e o mesmo limite de tempo da aba: enquanto conecta, o diálogo mostra `Conectando…` e
+  `Esc` cancela. `F9` cancela uma consulta em execução; sem execução, cancela a exportação
+  em andamento.
 
 **Clipboard.** Copiar sempre grava no clipboard interno do dbtui e envia uma sequência
 OSC 52 ao terminal (funciona por SSH). Com um desktop local (macOS fora de SSH; Linux com
@@ -452,6 +625,7 @@ significa valores padrão e um aviso na barra de status):
 language = "pt-BR"     # ou "en"; senão LANG/LC_ALL decide
 clipboard = "auto"     # "auto", "osc52" ou "system"
 keymap = "standard"    # ou "vim"
+connect_timeout_secs = 10  # de 1 a 120: quanto tempo conectar pode levar
 
 [editor]               # padrões para consoles e para arquivos sem .editorconfig
 indent_style = "space" # ou "tab"
@@ -470,7 +644,33 @@ passo de undo.
 
 - Os statements são separados por `;` e linhas em branco, sem um parser SQL completo;
   por isso o corpo de um `CREATE TRIGGER ... BEGIN ...; END` (ou qualquer statement com
-  `;` ou linha em branco) é dividido em pedaços inválidos.
+  `;` ou linha em branco) é dividido em pedaços inválidos. O comando `DELIMITER` do
+  cliente `mysql` não é SQL e não existe aqui: um script que o usa falha com a mensagem do
+  servidor.
+- MySQL e MariaDB: um `CALL` mostra só o primeiro result set da procedure (uma mensagem
+  diz quantos outros ela devolveu), e no MySQL a aba mostra `TX?` depois de um `CALL`,
+  porque a procedure pode ter feito commit ou aberto uma transação (o MariaDB informa).
+- Uma aba no modo manual mostra `TX?`, e pergunta antes de fechar, enquanto um statement
+  ainda roda ou segura uma página de linhas, mesmo sem transação aberta ainda.
+- A conferência de produção lê os tokens do statement; ela não olha dentro de código que
+  roda depois ou a partir de texto: `PREPARE` / `EXECUTE`, os corpos de triggers, funções
+  e procedures (nem o `CALL` que as executa) e blocos `DO` do PostgreSQL. `ALTER … DROP
+  COLUMN` e um `WHERE` sempre verdadeiro também não são detectados.
+- As sessões PostgreSQL rodam com `TimeZone = UTC` (a biblioteca do driver define isso),
+  então valores `timestamptz` aparecem com `+00` e `now()::date` é a data em UTC.
+- Colunas `JSON` do MariaDB aparecem como texto (o servidor as envia como `LONGTEXT`).
+- MySQL e MariaDB: um resultado vazio de `SELECT` ou `RETURNING`, e a consulta que o
+  dbtui faz depois de `CALL`, `SET … autocommit` e `USE` para acompanhar o estado da
+  transação, zeram o `SHOW WARNINGS`, que então não descreve mais o seu statement.
+- As senhas são apagadas da memória em melhor esforço: o driver do banco guarda as
+  próprias cópias enquanto uma conexão existe.
+- A posição de erro do SQLite é de melhor esforço; alguns erros vêm sem ela.
+- Uma aba que ainda está conectando não pode ser cancelada com `F9`: ela espera o
+  servidor responder ou o `connect_timeout_secs` acabar.
+- `COPY … FROM STDIN` / `TO STDOUT` não é suportado (use um arquivo no servidor ou o
+  `\copy` do `psql`), nem o `LOAD DATA LOCAL` do MySQL.
+- Sem túnel SSH até o M5: use `ssh -L` e aponte a conexão para `127.0.0.1` (veja
+  [Conectar](#conectar-ao-postgresql-mysql-e-mariadb)).
 - Quando uma seleção executa vários statements, um `SELECT` que não é o último para na
   primeira página de 500 linhas (registrado como `500+ linhas`) para não segurar os
   seguintes; execute-o sozinho para percorrer todas as linhas. Escritas com `RETURNING`
@@ -516,12 +716,12 @@ e qualquer outro valor, inglês.
 
 | Caminho | Conteúdo |
 |---|---|
-| `~/.config/databasetui/config.toml` | configurações (`language`, `clipboard`, `keymap`, `[editor]`) |
-| `~/.config/databasetui/connections.toml` | conexões salvas (nunca contém senhas) |
+| `~/.config/databasetui/config.toml` | configurações (`language`, `clipboard`, `keymap`, `connect_timeout_secs`, `[editor]`) |
+| `~/.config/databasetui/connections.toml` | conexões salvas (nunca contém senhas; elas vão para o keyring do sistema) |
 | `~/.local/share/databasetui/workspace/` | seus arquivos SQL (e seus `.editorconfig`) |
-| `~/.local/share/databasetui/history.sqlite` | histórico de execução (modo 0600, últimas 5.000 entradas) |
-| `~/.local/share/databasetui/session.toml` | abas abertas, conexões, cursores e painéis (modo 0600) |
-| `~/.local/share/databasetui/file-connections.toml` | a conexão que cada arquivo do workspace lembra |
+| `~/.local/share/databasetui/history.sqlite` | histórico de execução, com a database e a posição do erro de cada entrada (modo 0600, últimas 5.000 entradas) |
+| `~/.local/share/databasetui/session.toml` | abas abertas, conexões e databases, cursores e painéis (modo 0600) |
+| `~/.local/share/databasetui/file-connections.toml` | a conexão e a database que cada arquivo do workspace lembra |
 | `~/.local/share/databasetui/drafts/` | rascunhos de abas sujas, apagados ao sair normalmente (pasta 0700, arquivos 0600) |
 | `~/.local/share/databasetui/instance.lock` | travado pelo dbtui dono da sessão e dos rascunhos (modo 0600) |
 
@@ -533,10 +733,10 @@ Detalhes em [docs/superpowers/plans/2026-11-28-roadmap.md](superpowers/plans/202
 
 | Marco | Objetivo |
 |---|---|
-| M1 | Fundação e SQLite ponta a ponta: painéis, abas de editor, executar o statement sob o cursor, grade paginada, histórico |
+| M1 (concluído) | Fundação e SQLite ponta a ponta: painéis, abas de editor, executar o statement sob o cursor, grade paginada, histórico |
 | M2 (concluído) | Produtividade de editor e resultado: copiar/exportar, buscar/substituir, paleta de comandos, restaurar sessão |
 | M3 (concluído) | Modo vim |
-| M4 | PostgreSQL, MySQL e MariaDB |
+| M4 (concluído) | PostgreSQL, MySQL e MariaDB |
 | M5 | Túnel SSH |
 | M6 | Autocomplete e snippets |
 | M7 | EXPLAIN e formatação de SQL |
@@ -549,6 +749,7 @@ cargo build
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
+scripts/it.sh   # testes de integração com PostgreSQL, MySQL e MariaDB no Docker
 ```
 
 Veja [CONTRIBUTING.md](../CONTRIBUTING.md) e [ARCHITECTURE.md](ARCHITECTURE.md) (em inglês).
