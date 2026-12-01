@@ -83,6 +83,18 @@ impl Fx {
     fn resolve(&self, host: &str) -> ResolvedHost {
         self.try_resolve(host, &Overrides::default()).unwrap()
     }
+
+    /// The line of the `Config` error resolving `host` gives (user file).
+    fn error_line(&self, host: &str) -> usize {
+        match self.try_resolve(host, &Overrides::default()) {
+            Err(SshError::Config {
+                file,
+                line: Some(line),
+                ..
+            }) if file == self.env.user_config => line,
+            other => panic!("{other:?}"),
+        }
+    }
 }
 
 const DESIGN_ALIAS: &str = "Host tunel-7lagoas-db
@@ -214,6 +226,20 @@ fn match_supported_and_unsupported() {
     let r = f.resolve("x");
     assert_eq!(r.port, 22);
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    // `final` and `canonical` are true: this pass is the final one.
+    let mut f = fx();
+    f.user(
+        "Match final host x
+ Port 2304
+Match canonical all
+ User c
+Match !final
+ User n
+",
+    );
+    let r = f.resolve("x");
+    assert_eq!((r.port, r.user.as_str()), (2304, "c"));
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
 }
 
 #[test]
@@ -341,7 +367,25 @@ fn tokens_and_tilde() {
     assert_eq!(r.certificate_files, vec![PathBuf::from("/certs/c.pub")]);
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
 
-    // Unknown tokens and unset variables: a warning, the value is skipped.
+    // `%k` is HostKeyAlias (else the host name), `%j` the ProxyJump value
+    // (empty without one).
+    let mut f = fx();
+    f.user(
+        "Host x\n HostName real\n UserKnownHostsFile ~/kh-%k-[%j]\n IdentityFile ~/id-%k\n\
+         HostKeyAlias ka\n ProxyJump gw:2200\n",
+    );
+    let r = f.resolve("x");
+    assert_eq!(r.user_known_hosts, vec![f.home().join("kh-ka-[gw:2200]")]);
+    assert_eq!(r.identity_files[0].path, f.home().join("id-ka"));
+    let mut f = fx();
+    f.user("UserKnownHostsFile ~/kh-%k-[%j]\n");
+    assert_eq!(
+        f.resolve("x").user_known_hosts,
+        vec![f.home().join("kh-x-[]")]
+    );
+
+    // Unknown tokens and unset variables in a key path: a warning, the
+    // value is skipped.
     let mut f = fx();
     f.user("IdentityFile ~/a%C\nIdentityFile ${NOPE}/b\nIdentityFile ~/ok\n");
     let r = f.resolve("x");
@@ -349,7 +393,59 @@ fn tokens_and_tilde() {
     assert_eq!(r.identity_files[0].path, f.home().join("ok"));
     assert_eq!(r.warnings.len(), 2);
     assert_eq!(r.warnings[0].line, 1);
+    assert_eq!(
+        r.warnings[0].message,
+        trf(
+            Msg::SshConfigTokenUnsupported,
+            &[
+                ("token", &"%C"),
+                ("value", &format!("{}/a%C", f.home().display()))
+            ]
+        )
+    );
     assert_eq!(r.warnings[1].line, 2);
+}
+
+#[test]
+fn unusable_route_and_host_key_values_are_errors() {
+    // Each line, in a block that applies, is an error at that line (never
+    // a fallback to another route or to no known_hosts).
+    for (text, line) in [
+        ("Port 2222x\n", 1),
+        ("Host x\n Port\n", 2),
+        ("HostName h%p\n", 1),
+        ("ProxyJump a:99999\nProxyJump b\n", 1),
+        ("ProxyJump a b\n", 1),
+        ("ProxyJump @:\n", 1),
+        ("ProxyJump \"a\n", 1),
+        ("ProxyJump a-%u\n", 1),
+        ("ProxyCommand nc %x %p\n", 1),
+        ("ProxyCommand nc %C\n", 1),
+        ("UserKnownHostsFile ~/ok ${NOPE}/kh\n", 1),
+        ("UserKnownHostsFile ~/kh-%C\n", 1),
+        ("UserKnownHostsFile ${\n", 1),
+        ("StrictHostKeyChecking maybe\nStrictHostKeyChecking no\n", 1),
+        ("Host x\n User a\nHost \"y\n Port 2700\n", 3),
+        ("Host\n", 1),
+        ("Match host\n", 1),
+        ("Match all host x\n", 1),
+        ("Include\n", 1),
+    ] {
+        let mut f = fx();
+        f.user(text);
+        assert_eq!(f.error_line("x"), line, "{text:?}");
+    }
+    // The same values in a block that does not apply only warn when they
+    // are malformed, and are otherwise not looked at.
+    let mut f = fx();
+    f.user(
+        "Host other\n Port 2222x\n ProxyJump a b\n ProxyCommand nc %x\n Port\n\
+         UserKnownHostsFile ${NOPE}\n StrictHostKeyChecking maybe\n",
+    );
+    let r = f.resolve("x");
+    assert_eq!((r.port, &r.proxy), (22, &Proxy::Direct));
+    let lines: Vec<usize> = r.warnings.iter().map(|w| w.line).collect();
+    assert_eq!(lines, vec![5]);
 }
 
 #[test]
@@ -402,19 +498,15 @@ fn proxyjump_parsing() {
             },
         ])
     );
-    // A bad port is a warning, and the line does not count.
+    // `ProxyJump none` also skips a later ProxyCommand (OpenSSH's
+    // oProxyCommand), but a ProxyCommand before it still wins.
     let mut f = fx();
-    f.user("ProxyJump a:99999\nProxyJump b\n");
-    let r = f.resolve("x");
+    f.user("Host x\n ProxyJump none\nHost *\n ProxyCommand ssh -W %h:%p gw\n");
+    assert_eq!(f.resolve("x").proxy, Proxy::Direct);
     assert_eq!(
-        r.proxy,
-        Proxy::Jump(vec![JumpSpec {
-            user: None,
-            host: "b".into(),
-            port: None
-        }])
+        f.resolve("y").proxy,
+        Proxy::Command("ssh -W y:22 gw".into())
     );
-    assert_eq!(r.warnings.len(), 1);
 }
 
 #[test]
@@ -546,6 +638,18 @@ fn other_keywords() {
     let r = f.resolve("d");
     assert_eq!(r.identity_agent, AgentSource::Disabled);
     assert_eq!(r.warnings.len(), 1);
+    // `${VAR}/…` is a path with a variable in it, not the `$VAR` form.
+    let mut f = fx();
+    f.env
+        .vars
+        .insert("XDG_RUNTIME_DIR".into(), "/run/user/1000".into());
+    f.user("IdentityAgent ${XDG_RUNTIME_DIR}/ssh-agent.socket\n");
+    let r = f.resolve("x");
+    assert_eq!(
+        r.identity_agent,
+        AgentSource::Path("/run/user/1000/ssh-agent.socket".into())
+    );
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
 }
 
 #[test]
@@ -554,18 +658,23 @@ fn unsupported_keywords_warn_by_first_value() {
     f.user(
         "Host x\n ControlMaster no\n ControlPath none\n GSSAPIAuthentication no\n\
          CanonicalizeHostname no\nHost *\n ControlMaster auto\n ControlPath ~/.ssh/cm-%r\n\
-         GSSAPIAuthentication yes\n ProxyUseFdpass yes\n CanonicalizeHostname yes\n",
+         GSSAPIAuthentication yes\n ProxyUseFdpass yes\n CanonicalizeHostname yes\n\
+         RevokedHostKeys ~/.ssh/revoked\n KnownHostsCommand /bin/kh %H\n",
     );
     let r = f.resolve("x");
     let lines: Vec<usize> = r.warnings.iter().map(|w| w.line).collect();
-    assert_eq!(lines, vec![10]);
+    assert_eq!(lines, vec![10, 12, 13]);
     assert_eq!(
         r.warnings[0].message,
         trf(Msg::SshConfigUnsupported, &[("keyword", &"ProxyUseFdpass")])
     );
     let r = f.resolve("y");
     let lines: Vec<usize> = r.warnings.iter().map(|w| w.line).collect();
-    assert_eq!(lines, vec![7, 8, 9, 10, 11]);
+    // GSSAPIAuthentication (line 9) is ignored without a warning.
+    assert_eq!(lines, vec![7, 8, 10, 11, 12, 13]);
+    let mut f = fx();
+    f.user("RevokedHostKeys none\nKnownHostsCommand none\n");
+    assert!(f.resolve("x").warnings.is_empty());
 }
 
 #[test]
@@ -620,24 +729,17 @@ fn messy_real_world_files() {
         }]
     );
 
-    // A broken block header turns the previous block off.
-    let mut f = fx();
-    f.user("Host x\n User a\nHost \"y\n Port 2700\nHost\n Port 2701\n");
-    let r = f.resolve("x");
-    assert_eq!((r.user.as_str(), r.port), ("a", 22));
-    assert_eq!(r.warnings.len(), 2);
-
-    // Garbage never panics.
+    // Garbage that does not decide the route or host keys warns and never
+    // panics (the fatal kinds are in unusable_route_and_host_key_values_are_errors).
     let mut f = fx();
     f.user(
-        "=\n\"\nHost\nMatch\nMatch host\nMatch all host x\nMatch nonsense\nPort 99999\nPort -1\n\
-         IdentityFile %\nIdentityFile ${\nUser \"unterminated\nProxyJump @:\nProxyJump a b\n\
-         LocalForward 1\nLocalForward x y:z\nConnectTimeout 5q\nServerAliveCountMax -3\n\
-         StrictHostKeyChecking maybe\nInclude\nInclude ../../../../*\nHostName ü\u{0}\n\
-         ### \t\r\n   \t\n",
+        "=\n\"\nIdentityFile %\nIdentityFile ${\nUser \"unterminated\nLocalForward 1\n\
+         LocalForward x y:z\nConnectTimeout 5q\nServerAliveCountMax -3\nInclude ../../../../*\n\
+         HostName ü\u{0}\nMatch nonsense\nHost other\n Port -1\n ProxyJump\n### \t\r\n   \t\n",
     );
     let r = f.resolve("x");
-    assert!(!r.warnings.is_empty());
+    assert_eq!(r.hostname, "ü\u{0}");
+    assert!(r.warnings.len() >= 8, "{:?}", r.warnings);
 
     // Not UTF-8: an error naming the file and the line.
     let dir = tempfile::tempdir().unwrap();
