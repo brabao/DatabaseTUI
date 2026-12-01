@@ -111,6 +111,10 @@ pub struct ServerOpts {
     pub forward: ForwardPolicy,
     /// Failed attempts before it disconnects (`MaxAuthTries`).
     pub max_auth_tries: u32,
+    /// Disconnects with this message right after refusing a password or
+    /// a keyboard-interactive answer (Dropbear's "Max auth tries
+    /// reached", appliances that allow one try).
+    pub disconnect_after_reject: Option<&'static str>,
 }
 
 impl Default for ServerOpts {
@@ -124,6 +128,7 @@ impl Default for ServerOpts {
             require: Vec::new(),
             forward: ForwardPolicy::Allow,
             max_auth_tries: 6,
+            disconnect_after_reject: None,
         }
     }
 }
@@ -307,6 +312,28 @@ impl Conn {
         }
     }
 
+    /// Refuses a password or keyboard-interactive answer, then hangs up
+    /// when [`ServerOpts::disconnect_after_reject`] says so (the refusal
+    /// goes out first: the session sends it before it reads the handle's
+    /// disconnect).
+    fn refuse_answer(&self) -> Auth {
+        if let Some(message) = self.opts.disconnect_after_reject {
+            let handle = self.handle.lock().unwrap().clone();
+            if let Some(h) = handle {
+                tokio::spawn(async move {
+                    let _ = h
+                        .disconnect(
+                            russh::Disconnect::ByApplication,
+                            message.into(),
+                            String::new(),
+                        )
+                        .await;
+                });
+            }
+        }
+        self.reject()
+    }
+
     /// Whether `method` may be tried now (listed in the current offer).
     fn allowed(&self, method: &str) -> bool {
         offered(&self.opts, &self.done).contains(&method)
@@ -429,7 +456,7 @@ impl server::Handler for Conn {
         if user == self.opts.user && self.opts.password.as_deref() == Some(password) {
             Ok(self.passed("password"))
         } else {
-            Ok(self.reject())
+            Ok(self.refuse_answer())
         }
     }
 
@@ -450,7 +477,7 @@ impl server::Handler for Conn {
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .collect();
         if given != self.opts.kbd_rounds[self.round].answers {
-            return Ok(self.reject());
+            return Ok(self.refuse_answer());
         }
         self.round += 1;
         if self.round < self.opts.kbd_rounds.len() {

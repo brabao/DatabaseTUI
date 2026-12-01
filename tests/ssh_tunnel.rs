@@ -1026,3 +1026,296 @@ async fn password_typed_before_the_server_gave_up_is_stored_after_the_retry() {
         )]
     );
 }
+
+#[tokio::test]
+async fn refused_answer_then_hang_up_is_an_auth_failure() {
+    // The server refuses the answer, then disconnects with a message
+    // that does not say "too many": the login failed, the server did not
+    // give up waiting.
+    for (opts, answer, tried) in [
+        (
+            ServerOpts {
+                password: Some("pw".into()),
+                disconnect_after_reject: Some("Max auth tries reached - user dbtui"),
+                ..Default::default()
+            },
+            secret("wrong"),
+            Method::Password,
+        ),
+        (
+            ServerOpts {
+                kbd_rounds: vec![round("Verification code: ", "123456")],
+                disconnect_after_reject: Some("Max auth tries reached - user dbtui"),
+                ..Default::default()
+            },
+            otp("000000"),
+            Method::KeyboardInteractive,
+        ),
+    ] {
+        let home = Home::new();
+        let server = TestSshServer::start(opts).await;
+        home.trust(&server);
+        let r = home.resolve(&server, "");
+        for _ in 0..5 {
+            let p = prompter(vec![answer_copy(&answer)]);
+            let err = try_login(&r, &home.ctx(&secrets(), &p))
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(
+                err,
+                SshError::AuthFailed {
+                    hop: hop(&server),
+                    tried: vec![tried.clone()],
+                    too_many: false,
+                    non_interactive: false,
+                },
+                "{tried:?}"
+            );
+        }
+    }
+}
+
+fn answer_copy(a: &PromptAnswer) -> PromptAnswer {
+    match a {
+        PromptAnswer::Secret(s) => secret(s.expose()),
+        PromptAnswer::Answers(v) => {
+            PromptAnswer::Answers(v.iter().map(|s| Secret::new(s.expose().into())).collect())
+        }
+        PromptAnswer::Trust => PromptAnswer::Trust,
+        PromptAnswer::Declined => PromptAnswer::Declined,
+    }
+}
+
+async fn password_and_otp_round_server(home: &Home) -> TestSshServer {
+    let server = TestSshServer::start(ServerOpts {
+        kbd_rounds: vec![
+            round("Password: ", "pw"),
+            round("Verification code: ", "123456"),
+        ],
+        ..Default::default()
+    })
+    .await;
+    home.trust(&server);
+    server
+}
+
+#[tokio::test]
+async fn stored_password_and_otp_in_one_exchange() {
+    let home = Home::new();
+    let server = password_and_otp_round_server(&home).await;
+    let owner = password_owner(&server);
+    let r = home.resolve(&server, "");
+
+    // Right stored password: only the code is asked, nothing to store,
+    // and the code is kept nowhere.
+    let keyring = Arc::new(MemorySecretStore::new());
+    let s = Secrets::new(keyring.clone());
+    s.ssh_store(
+        CONN,
+        SshSecretKind::Password,
+        &owner,
+        Secret::new("pw".into()),
+    )
+    .await
+    .unwrap();
+    let p = prompter(vec![otp("123456")]);
+    let mut login = try_login(&r, &home.ctx(&s, &p)).await.unwrap();
+    assert_eq!(login.method(), Some(&Method::KeyboardInteractive));
+    assert_eq!(p.requests(), vec![otp_request(&server)]);
+    assert!(login.take_secrets().is_empty());
+    let kept = s.ssh_recall(CONN, SshSecretKind::Password, &owner).unwrap();
+    assert_eq!(kept.expose(), "pw");
+    assert_eq!(
+        keyring
+            .get(&format!("{CONN}:ssh-password"))
+            .unwrap()
+            .unwrap()
+            .expose(),
+        format!("dbtui-ssh-v1\n{owner}\npw")
+    );
+    assert!(keyring
+        .get(&format!("{CONN}:ssh-passphrase"))
+        .unwrap()
+        .is_none());
+
+    // Wrong stored password: the next exchange asks for it again.
+    let s = secrets();
+    s.ssh_store(
+        CONN,
+        SshSecretKind::Password,
+        &owner,
+        Secret::new("old".into()),
+    )
+    .await
+    .unwrap();
+    let p = prompter(vec![secret("pw"), otp("123456")]);
+    let mut login = try_login(&r, &home.ctx(&s, &p)).await.unwrap();
+    assert_eq!(
+        p.requests(),
+        vec![
+            PromptRequest::Password {
+                hop: hop(&server),
+                retry: true,
+            },
+            otp_request(&server),
+        ]
+    );
+    assert_eq!(
+        exposed(login.take_secrets()),
+        vec![(SshSecretKind::Password, owner, "pw".into())]
+    );
+}
+
+#[tokio::test]
+async fn batch_mode_kbd_with_stored_password_and_otp_is_barred() {
+    let home = Home::new();
+    let server = password_and_otp_round_server(&home).await;
+    let owner = password_owner(&server);
+    let s = secrets();
+    s.ssh_store(
+        CONN,
+        SshSecretKind::Password,
+        &owner,
+        Secret::new("pw".into()),
+    )
+    .await
+    .unwrap();
+    let r = home.resolve(&server, "  BatchMode yes\n");
+    let p = prompter(vec![otp("123456")]);
+    let err = try_login(&r, &home.ctx(&s, &p)).await.err().unwrap();
+    assert_eq!(
+        err,
+        SshError::AuthFailed {
+            hop: hop(&server),
+            tried: vec![Method::KeyboardInteractive],
+            too_many: false,
+            non_interactive: true,
+        }
+    );
+    assert!(p.requests().is_empty());
+    assert_eq!(server.logins(), 0);
+}
+
+#[tokio::test]
+async fn stored_password_of_another_owner_is_not_offered() {
+    let home = Home::new();
+    let server = password_server(&home).await;
+    let s = secrets();
+    // The right password, but stored for another host and user.
+    for other in [
+        format!("dbtui@127.0.0.2:{}", server.port()),
+        format!("root@127.0.0.1:{}", server.port()),
+    ] {
+        s.ssh_remember(
+            CONN,
+            SshSecretKind::Password,
+            &other,
+            Secret::new("pw".into()),
+        );
+    }
+    let r = home.resolve(&server, "");
+    let p = prompter(vec![]);
+    let err = try_login(&r, &home.ctx(&s, &p)).await.err().unwrap();
+    assert!(matches!(err, SshError::AuthFailed { .. }), "{err:?}");
+    assert_eq!(
+        p.requests(),
+        vec![PromptRequest::Password {
+            hop: hop(&server),
+            retry: false,
+        }]
+    );
+    assert_eq!(server.logins(), 0);
+}
+
+#[tokio::test]
+async fn only_the_first_password_round_is_the_password() {
+    // PAM's expired-password flow: the later password rounds are asked
+    // with the server's text, and never stored nor remembered.
+    let home = Home::new();
+    let server = TestSshServer::start(ServerOpts {
+        kbd_rounds: vec![
+            round("Password: ", "pw"),
+            round("New password: ", "new"),
+            round("Retype new password: ", "new"),
+        ],
+        ..Default::default()
+    })
+    .await;
+    home.trust(&server);
+    let owner = password_owner(&server);
+    let s = secrets();
+    s.ssh_store(
+        CONN,
+        SshSecretKind::Password,
+        &owner,
+        Secret::new("pw".into()),
+    )
+    .await
+    .unwrap();
+    let r = home.resolve(&server, "");
+    let p = prompter(vec![otp("new"), otp("new")]);
+    let mut login = try_login(&r, &home.ctx(&s, &p)).await.unwrap();
+    let kbd = |text: &str| PromptRequest::KeyboardInteractive {
+        hop: hop(&server),
+        name: String::new(),
+        instruction: String::new(),
+        prompts: vec![(text.into(), false)],
+    };
+    assert_eq!(
+        p.requests(),
+        vec![kbd("New password: "), kbd("Retype new password: ")]
+    );
+    assert!(login.take_secrets().is_empty());
+    let kept = s.ssh_recall(CONN, SshSecretKind::Password, &owner).unwrap();
+    assert_eq!(kept.expose(), "pw");
+}
+
+#[tokio::test]
+async fn no_password_prompts_skips_keyboard_interactive() {
+    let home = Home::new();
+    let server = TestSshServer::start(ServerOpts {
+        kbd_rounds: vec![round("Verification code: ", "123456")],
+        ..Default::default()
+    })
+    .await;
+    home.trust(&server);
+    let r = home.resolve(&server, "  NumberOfPasswordPrompts 0\n");
+    let p = prompter(vec![otp("123456")]);
+    let err = try_login(&r, &home.ctx(&secrets(), &p))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        err,
+        SshError::AuthFailed {
+            hop: hop(&server),
+            tried: vec![],
+            too_many: false,
+            non_interactive: false,
+        }
+    );
+    assert!(p.requests().is_empty());
+
+    // A stored password still answers a password round.
+    let server = TestSshServer::start(ServerOpts {
+        kbd_rounds: vec![round("Password: ", "pw")],
+        ..Default::default()
+    })
+    .await;
+    home.trust(&server);
+    let s = secrets();
+    s.ssh_store(
+        CONN,
+        SshSecretKind::Password,
+        &password_owner(&server),
+        Secret::new("pw".into()),
+    )
+    .await
+    .unwrap();
+    let r = home.resolve(&server, "  NumberOfPasswordPrompts 0\n");
+    let p = prompter(vec![]);
+    let login = try_login(&r, &home.ctx(&s, &p)).await.unwrap();
+    assert_eq!(login.method(), Some(&Method::KeyboardInteractive));
+    assert!(p.requests().is_empty());
+}
