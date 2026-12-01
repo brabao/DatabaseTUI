@@ -4269,3 +4269,164 @@ fn output_o_reopens_and_enter_reopens_non_errors() {
     assert_eq!(t.app.tabs().len(), 3);
     assert_eq!(t.app.tabs().active().buffer.text(), "select 1");
 }
+
+/// Rows of the fake "big" query: more than a page, so "all rows" is
+/// offered.
+const BIG_SQL: &str = "select x from big";
+
+/// A fake Postgres server at `fake://{name}` that only accepts `ok` and
+/// answers [`BIG_SQL`] with 1200 rows; `extra` adds to it.
+fn big_behaviour(host: &str) -> FakeBehaviour {
+    FakeBehaviour::new(host).password("ok").respond(
+        BIG_SQL,
+        FakeExec::Rows {
+            columns: vec!["x".into()],
+            rows: (1..=1200).map(|i| vec![Value::Int(i)]).collect(),
+        },
+    )
+}
+
+/// An app on the fake server `name` (`ask` mode) whose grid shows the
+/// first page of [`BIG_SQL`], focused; the password `ok` is in memory.
+fn fake_big_result(name: &str) -> (TestApp, String, FakeServer) {
+    let host = format!("fake://{name}");
+    let server = register_fake(DriverKind::Postgres, big_behaviour(&host));
+    let mut t = TestApp::with_connections_toml(&fake_toml(&host, "ask"));
+    run_until_prompt(&mut t, BIG_SQL);
+    t.type_str("ok");
+    t.plain(KeyCode::Enter);
+    t.pump_until("first page", TIMEOUT, |a| TestApp::result_rows(a) >= 500);
+    t.key(KeyCode::Down, KeyModifiers::ALT);
+    assert_eq!(t.app.focus(), Focus::Bottom);
+    (t, host, server)
+}
+
+/// `F9` cancels the tab's exports before anything else: once the paged
+/// result is stopped too, a second `F9` finds nothing running only when no
+/// export is left.
+fn assert_no_export_left(t: &mut TestApp) {
+    t.plain(KeyCode::F(9));
+    assert!(TestApp::result(&t.app).is_some_and(|r| r.stopped));
+    t.plain(KeyCode::F(9));
+    assert!(status_is(&t.app, tr(Msg::NothingRunning)));
+}
+
+fn no_files_but(dir: &std::path::Path, keep: &[&str]) -> bool {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .all(|n| keep.contains(&n.as_str()) || !(n.ends_with(".csv") || n.ends_with(".part")))
+}
+
+#[test]
+fn export_all_prompts_password() {
+    let (mut t, _host, server) = fake_big_result("export_all_prompts_password");
+    // The password is gone (another process would not have it either).
+    t.secrets.forget_in_memory("f1");
+    let out = t.tmp.path().join("big.csv");
+    fill_export(&mut t, &out, true);
+    t.plain(KeyCode::Enter);
+    t.pump_until("password dialog", TIMEOUT, |a| password_modal(a).is_some());
+    assert!(matches!(
+        t.app.pending_connect(),
+        Some(databasetui::app::PendingConnect::Export(_))
+    ));
+    // Nothing written while waiting for the password.
+    assert!(no_files_but(t.tmp.path(), &[]));
+    t.type_str("ok");
+    t.plain(KeyCode::Enter);
+    let done = trf(Msg::Exported, &[("n", &1200), ("path", &out.display())]);
+    t.pump_until("export done", TIMEOUT, |a| status_is(a, &done));
+    let text = std::fs::read_to_string(&out).unwrap();
+    assert_eq!(text.lines().count(), 1201);
+    assert!(text.starts_with("x\n1\n2\n"));
+    // The tab's session, then the export's (in the result's database).
+    assert_eq!(server.connections(), 2);
+    let database = t
+        .app
+        .tabs()
+        .active()
+        .results
+        .active()
+        .unwrap()
+        .database
+        .clone();
+    assert_eq!(server.connected_to().last(), Some(&database));
+    assert!(no_files_but(t.tmp.path(), &["big.csv"]));
+}
+
+#[test]
+fn export_all_password_escape_gives_up() {
+    let (mut t, _host, _server) = fake_big_result("export_all_password_escape_gives_up");
+    t.secrets.forget_in_memory("f1");
+    let out = t.tmp.path().join("big.csv");
+    fill_export(&mut t, &out, true);
+    t.plain(KeyCode::Enter);
+    t.pump_until("password dialog", TIMEOUT, |a| password_modal(a).is_some());
+    t.plain(KeyCode::Esc);
+    assert!(t.app.modal().is_none());
+    assert!(t.app.pending_connect().is_none());
+    assert!(status_is(&t.app, tr(Msg::ConnectAborted)));
+    t.pump_for(Duration::from_millis(100));
+    assert!(no_files_but(t.tmp.path(), &[]));
+    // Nothing left running.
+    assert_no_export_left(&mut t);
+}
+
+#[test]
+fn export_all_connecting_escape_cancels() {
+    use databasetui::db::testing::FakeConnect;
+    let (mut t, host, _) = fake_big_result("export_all_connecting_escape_cancels");
+    // From now on the server never answers a new connection.
+    let server = register_fake(
+        DriverKind::Postgres,
+        big_behaviour(&host).connect(FakeConnect::Hang),
+    );
+    let out = t.tmp.path().join("big.csv");
+    fill_export(&mut t, &out, true);
+    t.plain(KeyCode::Enter);
+    // The dialog stays, connecting.
+    let st = export_form(&t.app);
+    assert!(st.connecting.is_some());
+    t.pump_until("the attempt", TIMEOUT, |_| server.attempts() == 1);
+    assert!(t.screen().contains(tr(Msg::ExportConnecting)));
+    // Other keys do nothing there.
+    t.plain(KeyCode::Tab);
+    t.type_str("zz");
+    assert_eq!(export_form(&t.app).path, st.path);
+    let asked = Instant::now();
+    t.plain(KeyCode::Esc);
+    assert!(t.app.modal().is_none());
+    t.pump_until("export cancelled", TIMEOUT, |a| {
+        status_is(a, tr(Msg::ExportCancelled))
+    });
+    assert!(asked.elapsed() < Duration::from_millis(500));
+    assert!(no_files_but(t.tmp.path(), &[]));
+    assert_no_export_left(&mut t);
+}
+
+#[test]
+fn export_panic_reports_error() {
+    use databasetui::db::testing::FakeConnect;
+    let (mut t, host, _) = fake_big_result("export_panic_reports_error");
+    register_fake(
+        DriverKind::Postgres,
+        big_behaviour(&host).connect(FakeConnect::Panic),
+    );
+    let out = t.tmp.path().join("big.csv");
+    fill_export(&mut t, &out, true);
+    t.plain(KeyCode::Enter);
+    let died = trf(
+        Msg::WorkerDied,
+        &[("message", &"fake server panicked while connecting")],
+    );
+    let failed = trf(Msg::ExportFailed, &[("msg", &died)]);
+    t.pump_until("export failure", TIMEOUT, |a| {
+        a.status_message()
+            .is_some_and(|(m, l)| m == failed && l == MessageLevel::Error)
+    });
+    assert!(t.app.modal().is_none());
+    assert!(no_files_but(t.tmp.path(), &[]));
+    // Not stuck: nothing left to cancel.
+    assert_no_export_left(&mut t);
+}

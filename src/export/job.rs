@@ -12,8 +12,12 @@
 //!
 //! Both write to `.{name}.part` in the destination folder and rename it over
 //! the destination once everything is written; an error or a cancellation
-//! removes the temporary file, so no partial export is ever left behind.
-//! Every job ends with exactly one `Done`, `Failed` or `Cancelled` event.
+//! removes the temporary file, so no partial export is ever left behind. A
+//! query export creates that file only once its connection is open, so
+//! cancelling it (or failing) while it connects leaves nothing on disk.
+//! Every job ends with exactly one `Done`, `Failed`, `Cancelled` or (query
+//! exports) `ConnectFailed` event, even when one of its tasks panics: that
+//! is reported as `Failed` with the panic message.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter};
@@ -27,8 +31,9 @@ use tokio::sync::{mpsc as tmpsc, oneshot};
 
 use crate::app::event::AppEvent;
 use crate::config::connections::ConnectionConfig;
-use crate::db::open_session;
 use crate::db::types::{Column, SinkMsg, StatementKind, Value};
+use crate::db::worker::panic_message;
+use crate::db::{open_session, DbError, Session};
 use crate::i18n::{tr, trf, Msg};
 use crate::secrets::Secrets;
 use crate::sql::{classify, tokenize, Dialect, TokenKind};
@@ -130,6 +135,38 @@ pub enum ExportEvent {
         /// Job id.
         id: u64,
     },
+    /// A query export's connection is open: the statement runs and rows
+    /// follow (until then, the job is connecting).
+    Connected {
+        /// Job id.
+        id: u64,
+    },
+    /// A query export could not connect (nothing was written). A
+    /// [`DbError::PasswordRequired`] or [`DbError::AuthFailed`] lets the
+    /// app ask for the password and start the export again.
+    ConnectFailed {
+        /// Job id.
+        id: u64,
+        /// Why connecting failed.
+        error: DbError,
+    },
+}
+
+/// How a query export makes its own connection: the tab's saved
+/// connection and database, with the tab's passwords and connect timeout.
+/// The session always runs in [`TxMode::Auto`](crate::db::types::TxMode):
+/// the export only reads, so it never inherits the tab's manual mode (and
+/// never leaves a transaction open).
+#[derive(Clone)]
+pub struct ConnectSpec {
+    /// The saved connection.
+    pub config: ConnectionConfig,
+    /// The database to use (`None`: the connection's default).
+    pub database: Option<String>,
+    /// Where the password comes from.
+    pub secrets: Secrets,
+    /// Connect timeout.
+    pub timeout: Duration,
 }
 
 /// State shared by a job and its handle.
@@ -160,12 +197,32 @@ impl ExportHandle {
         // statement from its own task.
         self.shared.cancelled.store(true, Ordering::SeqCst);
     }
+
+    /// Whether [`ExportHandle::cancel`] was called.
+    pub fn is_cancelled(&self) -> bool {
+        self.shared.is_cancelled()
+    }
 }
 
 /// Why a job stopped before completing.
+#[derive(Debug)]
 enum Stop {
     Cancelled,
     Failed(String),
+    /// A query export could not connect.
+    Connect(DbError),
+}
+
+/// `Stop` for a job task that ended without returning: a panic is a
+/// failure ([`Msg::WorkerDied`] with its message); a task dropped by a
+/// runtime shutting down is a cancellation.
+fn join_failure(e: tokio::task::JoinError) -> Stop {
+    if e.is_panic() {
+        let message = panic_message(e.into_panic());
+        Stop::Failed(trf(Msg::WorkerDied, &[("message", &message)]))
+    } else {
+        Stop::Cancelled
+    }
 }
 
 /// Sends a job's events; a vanished receiver (UI gone) is ignored.
@@ -208,6 +265,7 @@ impl Reporter {
             Ok((rows, path)) => ExportEvent::Done { id, rows, path },
             Err(Stop::Cancelled) => ExportEvent::Cancelled { id },
             Err(Stop::Failed(message)) => ExportEvent::Failed { id, message },
+            Err(Stop::Connect(error)) => ExportEvent::ConnectFailed { id, error },
         });
     }
 }
@@ -229,8 +287,9 @@ struct PartFile {
 }
 
 impl PartFile {
-    /// Creates the temporary file next to `dest`. The folder must exist.
-    fn create(dest: &Path) -> Result<(PartFile, File), Stop> {
+    /// The temporary file of `dest`; fails when `dest` has no file name or
+    /// its folder does not exist.
+    fn path_for(dest: &Path) -> Result<PathBuf, Stop> {
         let name = dest
             .file_name()
             .ok_or_else(|| Stop::Failed(tr(Msg::WsInvalidName).to_string()))?;
@@ -244,7 +303,26 @@ impl PartFile {
         let mut part_name = std::ffi::OsString::from(".");
         part_name.push(name);
         part_name.push(".part");
-        let part = dir.join(part_name);
+        Ok(dir.join(part_name))
+    }
+
+    /// Checks, without creating anything, that [`PartFile::create`] can
+    /// work now: the folder exists and no other export writes there. A
+    /// query export checks before connecting, to fail early.
+    fn check(dest: &Path) -> Result<(), Stop> {
+        let part = Self::path_for(dest)?;
+        if part.exists() {
+            return Err(Stop::Failed(trf(
+                Msg::ExportInProgress,
+                &[("path", &part.display())],
+            )));
+        }
+        Ok(())
+    }
+
+    /// Creates the temporary file next to `dest`. The folder must exist.
+    fn create(dest: &Path) -> Result<(PartFile, File), Stop> {
+        let part = Self::path_for(dest)?;
         // `create_new`: never truncate the file of another export still
         // writing to the same destination (and never remove it: the guard
         // below only exists once this job created its own file).
@@ -341,10 +419,12 @@ pub fn spawn_file_export(
 ) -> ExportHandle {
     let shared = Arc::new(Shared::default());
     let job = Arc::clone(&shared);
-    rt.spawn_blocking(move || {
-        let mut report = Reporter::new(id, events);
-        let res = write_loaded(&req, &columns, &rows, &job, &mut report);
-        report.finish(res);
+    let mut progress = Reporter::new(id, events.clone());
+    let writer =
+        rt.spawn_blocking(move || write_loaded(&req, &columns, &rows, &job, &mut progress));
+    rt.spawn(async move {
+        let res = writer.await.unwrap_or_else(|e| Err(join_failure(e)));
+        Reporter::new(id, events).finish(res);
     });
     ExportHandle { id, shared }
 }
@@ -356,7 +436,7 @@ pub fn spawn_file_export(
 fn write_stream(
     req: &ExportRequest,
     mut rx: tmpsc::Receiver<SinkMsg>,
-    outcome: oneshot::Receiver<Result<(), String>>,
+    outcome: oneshot::Receiver<Result<(), Stop>>,
     shared: &Shared,
     report: &mut Reporter,
 ) -> Result<(u64, PathBuf), Stop> {
@@ -392,7 +472,7 @@ fn write_stream(
     match outcome.blocking_recv() {
         _ if shared.is_cancelled() => return Err(Stop::Cancelled),
         Ok(Ok(())) => {}
-        Ok(Err(message)) => return Err(Stop::Failed(message)),
+        Ok(Err(stop)) => return Err(stop),
         // The runtime is shutting down.
         Err(_) => return Err(Stop::Cancelled),
     }
@@ -409,27 +489,29 @@ fn write_stream(
     Ok((n, part.commit(w)?))
 }
 
-/// Connects, runs `sql` into `sink` and returns how the statement ended.
-/// While it runs, a cancellation interrupts it (again every poll for
-/// engines with [`Session::cancel_retry`](crate::db::Session::cancel_retry)).
-async fn run_query(
-    cfg: &ConnectionConfig,
-    secrets: &Secrets,
-    timeout: Duration,
-    sql: &str,
+/// Resolves once the job is cancelled (checked every [`CANCEL_POLL`]).
+async fn cancelled(shared: &Shared) {
+    while !shared.is_cancelled() {
+        tokio::time::sleep(CANCEL_POLL).await;
+    }
+}
+
+/// Runs `sql` on `session` into `sink` and returns how the statement
+/// ended. While it runs, a cancellation interrupts it (again every poll
+/// for engines with [`Session::cancel_retry`]).
+async fn run_statement(
+    mut session: Box<dyn Session>,
+    sql: String,
     sink: tmpsc::Sender<SinkMsg>,
-    shared: &Shared,
-) -> Result<(), String> {
-    let mut session = open_session(cfg, None, secrets, timeout)
-        .await
-        .map_err(|e| e.localized())?;
+    shared: Arc<Shared>,
+) -> Result<(), Stop> {
     let cancel = session.cancel_handle();
     let repeat = session.cancel_retry().is_some();
-    // Cancelled while connecting, or the writer already gave up.
+    // Cancelled meanwhile, or the writer already gave up.
     if shared.is_cancelled() || sink.is_closed() {
         return Ok(());
     }
-    let exec = session.execute(sql, sink);
+    let exec = session.execute(&sql, sink);
     tokio::pin!(exec);
     let mut poll = tokio::time::interval(CANCEL_POLL);
     let mut sent = false;
@@ -444,36 +526,69 @@ async fn run_query(
             }
         }
     };
-    res.map(|_| ()).map_err(|e| e.localized())
+    res.map(|_| ()).map_err(|e| Stop::Failed(e.localized()))
 }
 
-/// Runs `sql` on a new connection made from `cfg` (through
-/// [`open_session`], with passwords from `secrets` and the connect
-/// `timeout`) and streams every row to `req.path`.
-#[allow(clippy::too_many_arguments)]
+/// The whole query export: connects (abandoned at once on cancel), then
+/// runs the statement while a blocking task writes what it streams.
+/// `progress` reports the writer's progress; the final event is the
+/// caller's.
+async fn query_job(
+    id: u64,
+    spec: ConnectSpec,
+    sql: String,
+    req: ExportRequest,
+    shared: Arc<Shared>,
+    mut progress: Reporter,
+) -> Result<(u64, PathBuf), Stop> {
+    // Fail early (before connecting) when the file cannot be written.
+    PartFile::check(&req.path)?;
+    let connect = open_session(
+        &spec.config,
+        spec.database.as_deref(),
+        &spec.secrets,
+        spec.timeout,
+    );
+    // Dropping the connect future abandons the attempt.
+    let session = tokio::select! {
+        res = connect => res.map_err(Stop::Connect)?,
+        () = cancelled(&shared) => return Err(Stop::Cancelled),
+    };
+    // A new session starts in auto mode; nothing changes it here.
+    progress.send(ExportEvent::Connected { id });
+    let (sink, rx) = tmpsc::channel(SINK_CAPACITY);
+    let (outcome_tx, outcome_rx) = oneshot::channel();
+    let writer_shared = Arc::clone(&shared);
+    let writer = tokio::task::spawn_blocking(move || {
+        write_stream(&req, rx, outcome_rx, &writer_shared, &mut progress)
+    });
+    // In its own task, so a panicking session still lets the writer clean
+    // up before the job reports.
+    let outcome = tokio::spawn(run_statement(session, sql, sink, shared))
+        .await
+        .unwrap_or_else(|e| Err(join_failure(e)));
+    let _ = outcome_tx.send(outcome);
+    writer.await.unwrap_or_else(|e| Err(join_failure(e)))
+}
+
+/// Runs `sql` on a new connection made from `spec` (through
+/// [`open_session`]) and streams every row to `req.path`. The job reports
+/// [`ExportEvent::Connected`] once connected; a cancellation while it
+/// connects abandons the attempt at once.
 pub fn spawn_query_export(
     rt: &tokio::runtime::Handle,
     id: u64,
-    cfg: ConnectionConfig,
-    secrets: Secrets,
-    timeout: Duration,
+    spec: ConnectSpec,
     sql: String,
     req: ExportRequest,
     events: Sender<AppEvent>,
 ) -> ExportHandle {
     let shared = Arc::new(Shared::default());
-    let (sink, rx) = tmpsc::channel(SINK_CAPACITY);
-    let (outcome_tx, outcome_rx) = oneshot::channel();
-    let writer = Arc::clone(&shared);
-    rt.spawn_blocking(move || {
-        let mut report = Reporter::new(id, events);
-        let res = write_stream(&req, rx, outcome_rx, &writer, &mut report);
-        report.finish(res);
-    });
-    let query = Arc::clone(&shared);
+    let progress = Reporter::new(id, events.clone());
+    let job = rt.spawn(query_job(id, spec, sql, req, Arc::clone(&shared), progress));
     rt.spawn(async move {
-        let res = run_query(&cfg, &secrets, timeout, &sql, sink, &query).await;
-        let _ = outcome_tx.send(res);
+        let res = job.await.unwrap_or_else(|e| Err(join_failure(e)));
+        Reporter::new(id, events).finish(res);
     });
     ExportHandle { id, shared }
 }
@@ -481,7 +596,8 @@ pub fn spawn_query_export(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::connections::{ConnectionParams, TxDefault};
+    use crate::config::connections::{ConnectionParams, PasswordMode, TlsMode, TxDefault};
+    use crate::db::testing::{register_fake, FakeBehaviour, FakeConnect, FakeExec};
     use crate::db::types::DriverKind;
     use crate::export::to_string;
     use sqlx::sqlite::SqliteConnectOptions;
@@ -495,6 +611,44 @@ mod tests {
 
     fn secrets() -> Secrets {
         Secrets::new(Arc::new(crate::secrets::MemorySecretStore::new()))
+    }
+
+    /// Connects with `cfg` in its default database.
+    fn spec(cfg: ConnectionConfig) -> ConnectSpec {
+        ConnectSpec {
+            config: cfg,
+            database: None,
+            secrets: secrets(),
+            timeout: CONNECT_TIMEOUT,
+        }
+    }
+
+    /// A Postgres connection to the fake server `host`, with `mode`.
+    fn fake_cfg(host: &str, mode: PasswordMode) -> ConnectionConfig {
+        ConnectionConfig {
+            id: "f".into(),
+            name: "f".into(),
+            kind: DriverKind::Postgres,
+            production: false,
+            transactions: TxDefault::Default,
+            params: ConnectionParams::Network {
+                host: host.into(),
+                port: 5432,
+                user: "u".into(),
+                database: Some("app".into()),
+                password: mode,
+                tls: TlsMode::default(),
+                tls_ca: None,
+            },
+        }
+    }
+
+    fn wait_for(what: &str, cond: impl Fn() -> bool) {
+        let deadline = Instant::now() + TIMEOUT;
+        while !cond() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     const TIMEOUT: Duration = Duration::from_secs(5);
@@ -550,7 +704,9 @@ mod tests {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match rx.recv_timeout(left) {
-                Ok(AppEvent::Export(ExportEvent::Progress { .. })) => {}
+                Ok(AppEvent::Export(
+                    ExportEvent::Progress { .. } | ExportEvent::Connected { .. },
+                )) => {}
                 Ok(AppEvent::Export(ev)) => return ev,
                 Ok(other) => panic!("unexpected event {other:?}"),
                 Err(e) => panic!("{e:?} waiting for the export to end"),
@@ -709,9 +865,7 @@ mod tests {
         spawn_query_export(
             rt.handle(),
             5,
-            cfg,
-            secrets(),
-            CONNECT_TIMEOUT,
+            spec(cfg),
             "select x from n".into(),
             req(out, ExportScope::All),
             tx,
@@ -765,9 +919,7 @@ mod tests {
         let first = spawn_query_export(
             rt.handle(),
             20,
-            cfg.clone(),
-            secrets(),
-            CONNECT_TIMEOUT,
+            spec(cfg.clone()),
             LONG_QUERY.into(),
             req(out.clone(), ExportScope::All),
             tx1,
@@ -803,9 +955,7 @@ mod tests {
         spawn_query_export(
             rt.handle(),
             22,
-            cfg,
-            secrets(),
-            CONNECT_TIMEOUT,
+            spec(cfg),
             "select x from n".into(),
             req(out.clone(), ExportScope::All),
             tx3,
@@ -834,9 +984,7 @@ mod tests {
             spawn_query_export(
                 rt.handle(),
                 id,
-                cfg.clone(),
-                secrets(),
-                CONNECT_TIMEOUT,
+                spec(cfg.clone()),
                 "select x from n".into(),
                 req(out.clone(), ExportScope::All),
                 tx.clone(),
@@ -864,9 +1012,7 @@ mod tests {
         spawn_query_export(
             rt.handle(),
             8,
-            cfg,
-            secrets(),
-            CONNECT_TIMEOUT,
+            spec(cfg),
             "select x from n".into(),
             req(out.clone(), ExportScope::All),
             tx,
@@ -896,9 +1042,7 @@ mod tests {
         spawn_query_export(
             rt.handle(),
             9,
-            cfg,
-            secrets(),
-            CONNECT_TIMEOUT,
+            spec(cfg),
             "select nope from n".into(),
             req(out.clone(), ExportScope::All),
             tx,
@@ -922,9 +1066,7 @@ mod tests {
         let h = spawn_query_export(
             rt.handle(),
             10,
-            cfg,
-            secrets(),
-            CONNECT_TIMEOUT,
+            spec(cfg),
             LONG_QUERY.into(),
             req(out.clone(), ExportScope::All),
             tx,
@@ -953,16 +1095,18 @@ mod tests {
         let h = spawn_query_export(
             rt.handle(),
             11,
-            cfg,
-            secrets(),
-            CONNECT_TIMEOUT,
+            spec(cfg),
             "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c \
              WHERE x < 1000000000) SELECT x FROM c"
                 .into(),
             req(out.clone(), ExportScope::All),
             tx,
         );
-        // Wait until rows are flowing (the first progress event).
+        // Connected first, then rows flow (the first progress event).
+        assert!(matches!(
+            rx.recv_timeout(TIMEOUT),
+            Ok(AppEvent::Export(ExportEvent::Connected { id: 11 }))
+        ));
         match rx.recv_timeout(TIMEOUT) {
             Ok(AppEvent::Export(ExportEvent::Progress { id: 11, rows })) => {
                 assert_eq!(rows, 5_000);
@@ -976,5 +1120,174 @@ mod tests {
             ExportEvent::Cancelled { id: 11 }
         );
         assert_eq!(entries(tmp.path()), vec!["db.sqlite".to_string()]);
+    }
+
+    #[test]
+    fn connect_phase_is_cancellable() {
+        let rt = Runtime::new().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let host = "fake://job_connect_phase_is_cancellable";
+        let server = register_fake(
+            DriverKind::Postgres,
+            FakeBehaviour::new(host).connect(FakeConnect::Hang),
+        );
+        let out = tmp.path().join("hang.csv");
+        let (tx, rx) = mpsc::channel();
+        let h = spawn_query_export(
+            rt.handle(),
+            30,
+            spec(fake_cfg(host, PasswordMode::None)),
+            "select 1".into(),
+            req(out.clone(), ExportScope::All),
+            tx,
+        );
+        wait_for("the connection attempt", || server.attempts() == 1);
+        std::thread::sleep(Duration::from_millis(50));
+        // Still connecting: nothing written yet.
+        assert!(entries(tmp.path()).is_empty());
+        let asked = Instant::now();
+        h.cancel();
+        assert_eq!(
+            final_event(&rx, Duration::from_secs(2)),
+            ExportEvent::Cancelled { id: 30 }
+        );
+        assert!(asked.elapsed() < Duration::from_millis(500));
+        assert_eq!(server.connections(), 0);
+        assert!(entries(tmp.path()).is_empty());
+    }
+
+    #[test]
+    fn connect_failure_carries_the_error() {
+        let rt = Runtime::new().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let host = "fake://job_connect_failure_carries_the_error";
+        let server = register_fake(
+            DriverKind::Postgres,
+            FakeBehaviour::new(host).password("ok"),
+        );
+        let (tx, rx) = mpsc::channel();
+        // `ask` mode with nothing in memory: the server is never asked.
+        spawn_query_export(
+            rt.handle(),
+            31,
+            spec(fake_cfg(host, PasswordMode::Ask)),
+            "select 1".into(),
+            req(tmp.path().join("p.csv"), ExportScope::All),
+            tx,
+        );
+        assert_eq!(
+            final_event(&rx, TIMEOUT),
+            ExportEvent::ConnectFailed {
+                id: 31,
+                error: DbError::PasswordRequired
+            }
+        );
+        assert_eq!(server.attempts(), 0);
+        assert!(entries(tmp.path()).is_empty());
+    }
+
+    #[test]
+    fn query_export_uses_the_given_database_in_auto_mode() {
+        let rt = Runtime::new().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let host = "fake://job_query_export_uses_the_given_database";
+        let server = register_fake(
+            DriverKind::Postgres,
+            FakeBehaviour::new(host)
+                .databases(&["app", "other"])
+                .respond(
+                    "select x",
+                    FakeExec::Rows {
+                        columns: vec!["x".into()],
+                        rows: (1..=250).map(|i| vec![Value::Int(i)]).collect(),
+                    },
+                ),
+        );
+        let out = tmp.path().join("x.csv");
+        let (tx, rx) = mpsc::channel();
+        let mut s = spec(fake_cfg(host, PasswordMode::None));
+        s.database = Some("other".into());
+        spawn_query_export(
+            rt.handle(),
+            32,
+            s,
+            "select x".into(),
+            req(out.clone(), ExportScope::All),
+            tx,
+        );
+        assert!(matches!(
+            rx.recv_timeout(TIMEOUT),
+            Ok(AppEvent::Export(ExportEvent::Connected { id: 32 }))
+        ));
+        assert_eq!(
+            final_event(&rx, TIMEOUT),
+            ExportEvent::Done {
+                id: 32,
+                rows: 250,
+                path: out.clone()
+            }
+        );
+        assert_eq!(server.connected_to(), vec![Some("other".to_string())]);
+        // Only the statement: no BEGIN, nothing to commit (auto mode).
+        assert_eq!(server.executed(), ["select x"]);
+        assert_eq!(server.commits() + server.rollbacks(), 0);
+        assert_eq!(std::fs::read_to_string(&out).unwrap().lines().count(), 251);
+    }
+
+    #[test]
+    fn panic_reports_error() {
+        let rt = Runtime::new().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        // While connecting.
+        let host = "fake://job_panic_reports_error";
+        register_fake(
+            DriverKind::Postgres,
+            FakeBehaviour::new(host).connect(FakeConnect::Panic),
+        );
+        let (tx, rx) = mpsc::channel();
+        spawn_query_export(
+            rt.handle(),
+            33,
+            spec(fake_cfg(host, PasswordMode::None)),
+            "select 1".into(),
+            req(tmp.path().join("p.csv"), ExportScope::All),
+            tx,
+        );
+        let died = trf(
+            Msg::WorkerDied,
+            &[("message", &"fake server panicked while connecting")],
+        );
+        assert_eq!(
+            final_event(&rx, TIMEOUT),
+            ExportEvent::Failed {
+                id: 33,
+                message: died
+            }
+        );
+        assert!(entries(tmp.path()).is_empty());
+
+        // While the statement runs (the file is being written).
+        let host = "fake://job_panic_reports_error_running";
+        register_fake(
+            DriverKind::Postgres,
+            FakeBehaviour::new(host).respond("select 1", FakeExec::Panic),
+        );
+        let (tx, rx) = mpsc::channel();
+        spawn_query_export(
+            rt.handle(),
+            34,
+            spec(fake_cfg(host, PasswordMode::None)),
+            "select 1".into(),
+            req(tmp.path().join("p.csv"), ExportScope::All),
+            tx,
+        );
+        match final_event(&rx, TIMEOUT) {
+            ExportEvent::Failed { id: 34, message } => {
+                let prefix = trf(Msg::WorkerDied, &[("message", &"")]);
+                assert!(message.starts_with(&prefix), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(entries(tmp.path()).is_empty());
     }
 }

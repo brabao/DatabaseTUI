@@ -114,6 +114,9 @@ pub struct ResultTab {
     /// Id of the connection the statement ran on (exporting every row runs
     /// it there again, whatever the editor tab uses now).
     pub connection_id: Option<String>,
+    /// Database the statement ran in (`None`: the connection's default);
+    /// exporting every row uses it too.
+    pub database: Option<String>,
     /// Rows loaded so far, plus how the statement went.
     pub rs: ResultSet,
     /// Cursor of the tab's grid.

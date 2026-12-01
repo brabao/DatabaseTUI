@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use super::connect::{needs_password, PendingConnect};
 use super::layout::{BottomTab, Focus, PanelKey};
 use super::App;
 use crate::clipboard::CopyResult;
@@ -10,7 +11,8 @@ use crate::clipboard::OSC52_MAX;
 use crate::db::types::{Column, Value};
 use crate::db::worker::SessionCommand;
 use crate::export::job::{
-    is_rerunnable, spawn_file_export, spawn_query_export, ExportEvent, ExportRequest, ExportScope,
+    is_rerunnable, spawn_file_export, spawn_query_export, ConnectSpec, ExportEvent, ExportHandle,
+    ExportRequest, ExportScope,
 };
 use crate::export::{guess_table, CappedWriter, ExportOptions, Exporter, Format};
 use crate::fuzzy::fold;
@@ -23,6 +25,19 @@ use crate::ui::input_line::{InputOutcome, LineInput};
 use crate::ui::modal::{CopyAsState, ExportFormState, Modal, ModalAction, TextViewState};
 use crate::ui::statusbar::MessageLevel;
 use crossterm::event::KeyEvent;
+
+/// A running export job.
+#[derive(Debug)]
+pub(super) struct RunningExport {
+    /// Id of the editor tab that started it (`F9` there cancels it).
+    pub(super) tab: u64,
+    /// Controls the job.
+    pub(super) handle: ExportHandle,
+    /// What it writes: the export started again after a password prompt.
+    pub(super) request: ExportRequest,
+    /// The connection an "all rows" export connects to.
+    pub(super) conn: Option<String>,
+}
 
 /// Table name used in `INSERT` statements when the SQL gives none.
 const DEFAULT_TABLE: &str = "my_table";
@@ -245,24 +260,29 @@ impl App {
 
     /// Starts an export job for the result tab shown: its loaded rows are
     /// written by a blocking task, or its statement runs again on a new
-    /// connection to the connection that produced it (an error when that
-    /// connection was deleted).
+    /// connection to the connection that produced it, in the database it
+    /// ran in (an error when that connection was deleted). While that
+    /// connection opens, the export dialog shows it connecting and `Esc`
+    /// there cancels the export.
     pub(super) fn start_export(&mut self, req: ExportRequest) {
         let tab_id = self.tabs.active().id;
         let id = self.next_export + 1;
-        let handle = {
+        let (handle, conn) = {
             let Some(tab) = self.exportable() else {
                 self.set_status(tr(Msg::NothingToExport), MessageLevel::Warning);
                 return;
             };
             match req.scope {
-                ExportScope::Loaded => spawn_file_export(
-                    &self.rt,
-                    id,
-                    req,
-                    tab.rs.columns().to_vec(),
-                    tab.rs.rows().to_vec(),
-                    self.events.clone(),
+                ExportScope::Loaded => (
+                    spawn_file_export(
+                        &self.rt,
+                        id,
+                        req.clone(),
+                        tab.rs.columns().to_vec(),
+                        tab.rs.rows().to_vec(),
+                        self.events.clone(),
+                    ),
+                    None,
                 ),
                 ExportScope::All => {
                     // The connection that produced the result, even when
@@ -276,22 +296,56 @@ impl App {
                         self.set_status(tr(Msg::UnknownConnection), MessageLevel::Error);
                         return;
                     };
-                    spawn_query_export(
+                    let conn = cfg.id.clone();
+                    let spec = ConnectSpec {
+                        config: cfg,
+                        database: tab.database.clone(),
+                        secrets: self.secrets.clone(),
+                        timeout: self.connect_timeout,
+                    };
+                    let handle = spawn_query_export(
                         &self.rt,
                         id,
-                        cfg,
-                        self.secrets.clone(),
-                        self.connect_timeout,
+                        spec,
                         tab.sql.clone(),
-                        req,
+                        req.clone(),
                         self.events.clone(),
-                    )
+                    );
+                    (handle, Some(conn))
                 }
             }
         };
         self.next_export = id;
-        self.exports.insert(id, (tab_id, handle));
+        if conn.is_some() && self.modal.is_none() {
+            self.modal = Some(Modal::Export(ExportFormState::connecting(&req, id)));
+        }
+        self.exports.insert(
+            id,
+            RunningExport {
+                tab: tab_id,
+                handle,
+                request: req,
+                conn,
+            },
+        );
         self.set_status(trf(Msg::Exporting, &[("n", &0)]), MessageLevel::Info);
+    }
+
+    /// `Esc` in the export dialog while its export connects: cancels that
+    /// export (it reports [`ExportEvent::Cancelled`]).
+    pub(super) fn cancel_connecting_export(&mut self) {
+        if let Some(Modal::Export(st)) = self.modal.take() {
+            if let Some(job) = st.connecting.and_then(|id| self.exports.get(&id)) {
+                job.handle.cancel();
+            }
+        }
+    }
+
+    /// Closes the export dialog when it shows export `id` connecting.
+    fn close_connecting_dialog(&mut self, id: u64) {
+        if matches!(&self.modal, Some(Modal::Export(st)) if st.connecting == Some(id)) {
+            self.modal = None;
+        }
     }
 
     /// `F9`: cancels the active tab's statement while one executes;
@@ -311,9 +365,9 @@ impl App {
         if !tab.is_busy() {
             let tab_id = tab.id;
             let mut cancelled = false;
-            for (t, h) in self.exports.values() {
-                if *t == tab_id {
-                    h.cancel();
+            for job in self.exports.values() {
+                if job.tab == tab_id {
+                    job.handle.cancel();
                     cancelled = true;
                 }
             }
@@ -346,7 +400,40 @@ impl App {
                     self.set_status(trf(Msg::Exporting, &[("n", &rows)]), MessageLevel::Info);
                 }
             }
+            ExportEvent::Connected { id } => {
+                self.close_connecting_dialog(id);
+                // A password typed for this export works.
+                let conn = self.exports.get(&id).and_then(|j| j.conn.clone());
+                if let Some(conn) = conn {
+                    self.password_verified(&conn);
+                }
+            }
+            ExportEvent::ConnectFailed { id, error } => {
+                self.close_connecting_dialog(id);
+                let Some(job) = self.exports.remove(&id) else {
+                    return;
+                };
+                if job.handle.is_cancelled() {
+                    // Cancelled while the attempt was failing anyway.
+                    self.set_status(tr(Msg::ExportCancelled), MessageLevel::Warning);
+                    return;
+                }
+                if needs_password(&error) {
+                    let cfg = job.conn.as_deref().and_then(|c| self.store.get(c)).cloned();
+                    if let Some(cfg) = cfg {
+                        let action = PendingConnect::Export(job.request);
+                        if self.ask_password(&cfg.id, &cfg.name, &error, action) {
+                            return;
+                        }
+                    }
+                }
+                self.set_status(
+                    trf(Msg::ExportFailed, &[("msg", &error.localized())]),
+                    MessageLevel::Error,
+                );
+            }
             ExportEvent::Done { id, rows, path } => {
+                self.close_connecting_dialog(id);
                 self.exports.remove(&id);
                 self.set_status(
                     trf(Msg::Exported, &[("n", &rows), ("path", &path.display())]),
@@ -354,6 +441,7 @@ impl App {
                 );
             }
             ExportEvent::Failed { id, message } => {
+                self.close_connecting_dialog(id);
                 self.exports.remove(&id);
                 self.set_status(
                     trf(Msg::ExportFailed, &[("msg", &message)]),
@@ -361,6 +449,7 @@ impl App {
                 );
             }
             ExportEvent::Cancelled { id } => {
+                self.close_connecting_dialog(id);
                 self.exports.remove(&id);
                 self.set_status(tr(Msg::ExportCancelled), MessageLevel::Warning);
             }

@@ -225,6 +225,7 @@ struct Stats {
     commits: AtomicUsize,
     rollbacks: AtomicUsize,
     executed: Mutex<Vec<String>>,
+    connected_to: Mutex<Vec<Option<String>>>,
 }
 
 /// Observes a registered fake server. Cheap to clone.
@@ -246,6 +247,12 @@ impl FakeServer {
     /// Statements run, in order.
     pub fn executed(&self) -> Vec<String> {
         lock(&self.0.executed).clone()
+    }
+
+    /// The database each session opened asked for (`None`: the
+    /// connection's default), in order.
+    pub fn connected_to(&self) -> Vec<Option<String>> {
+        lock(&self.0.connected_to).clone()
     }
 
     /// Successful commits.
@@ -338,6 +345,7 @@ impl Driver for FakeDriver {
             FakeConnect::Panic => panic!("fake server panicked while connecting"),
         }
         self.server.0.connections.fetch_add(1, Ordering::SeqCst);
+        lock(&self.server.0.connected_to).push(target.database.clone());
         let version = b.version.clone().unwrap_or_else(|| {
             let v = match self.kind {
                 DriverKind::Sqlite => "3.45.0",

@@ -806,9 +806,11 @@ fn statement_event(
                 }
             }
             if current(tab, run_id) {
+                let database = tab.database.clone();
                 tab.results.start(index, sql);
                 if let Some(t) = tab.results.current_mut() {
                     t.connection_id = conn;
+                    t.database = database;
                 }
                 tab.fetching = false;
             }
