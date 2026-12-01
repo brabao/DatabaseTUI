@@ -1196,6 +1196,80 @@ fn cancel_of_pending_page_drains_when_cancelling_would_abort() {
     assert_eq!(probe.count("cancel"), 0);
 }
 
+/// `Failed { error: Cancelled }` of statement 0 of `run_id`, as reported
+/// for a run that a `Cancel` dropped before it started.
+fn dropped(run_id: u64) -> SessionEvent {
+    SessionEvent::Failed {
+        run_id,
+        index: 0,
+        error: DbError::Cancelled,
+        elapsed: Duration::ZERO,
+    }
+}
+
+#[test]
+fn cancel_behind_a_drain_drops_the_queued_run() {
+    let (fake, probe) = FakeSession::new();
+    let fake = fake.release(Release::DrainOnly).tx(TxState::Open);
+    let (_rt, h, rx) = pending_page(fake, "rows 1200 drain 5000");
+    // A new run: the pending page is drained first.
+    exec(&h, 2, &["select 2"]);
+    let evs = collect_until(&rx, |_| true, TIMEOUT);
+    assert_eq!(evs, [SessionEvent::Draining { run_id: 1 }]);
+    // F9: the queued run never starts, and the drain asks again.
+    h.send(SessionCommand::Cancel);
+    let evs = collect_until(&rx, |e| matches!(e, SessionEvent::Draining { .. }), TIMEOUT);
+    assert_eq!(evs, [dropped(2), SessionEvent::Draining { run_id: 1 }]);
+    assert_quiet(&rx);
+    assert_eq!(probe.count("cancel"), 0);
+    // Confirmed: the drained statement is cancelled; nothing runs after.
+    h.send(SessionCommand::ConfirmAbortTx);
+    let evs = collect_until(&rx, |e| is_end(e, 1), TIMEOUT);
+    assert!(
+        matches!(
+            evs.as_slice(),
+            [SessionEvent::Failed {
+                run_id: 1,
+                index: 0,
+                error: DbError::Cancelled,
+                ..
+            }]
+        ),
+        "{evs:?}"
+    );
+    assert_quiet(&rx);
+    assert_eq!(probe.count("cancel"), 1);
+    assert_eq!(probe.count("execute:select 2"), 0, "{:?}", probe.log());
+}
+
+#[test]
+fn cancel_while_the_old_run_stops_drops_the_new_one() {
+    let rt = Runtime::new().unwrap();
+    let (fake, probe) = FakeSession::new();
+    let (h, rx) = start_fake(&rt, fake, TxMode::Auto);
+    let started = |run| move |e: &SessionEvent| matches!(e, SessionEvent::Started { run_id, .. } if *run_id == run);
+    // A statement that ignores cancels, so it outlives the new run's
+    // Execute and the F9 after it.
+    exec(&h, 1, &["sleep 300"]);
+    collect_until(&rx, started(1), TIMEOUT);
+    wait_logged(&probe, "execute:sleep 300");
+    exec(&h, 2, &["select 2"]);
+    h.send(SessionCommand::Cancel);
+    let evs = collect_until(&rx, |e| is_end(e, 1), TIMEOUT);
+    // The new run is dropped at once, before the old one ends.
+    assert_eq!(evs.first(), Some(&dropped(2)), "{evs:?}");
+    assert!(is_done(evs.last().unwrap(), 1), "{evs:?}");
+    assert_quiet(&rx);
+    assert_eq!(probe.count("execute:select 2"), 0, "{:?}", probe.log());
+    // A Cancel before the new run's Execute still leaves it running.
+    exec(&h, 3, &["sleep 300"]);
+    collect_until(&rx, started(3), TIMEOUT);
+    h.send(SessionCommand::Cancel);
+    exec(&h, 4, &["select 4"]);
+    let evs = collect_until(&rx, |e| is_end(e, 4), TIMEOUT);
+    assert!(is_done(evs.last().unwrap(), 4), "{evs:?}");
+}
+
 #[test]
 fn tx_command_during_a_running_statement_waits_for_it() {
     let rt = Runtime::new().unwrap();
