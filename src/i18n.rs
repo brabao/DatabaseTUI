@@ -683,6 +683,81 @@ pub enum Msg {
     DestructiveMore,
     /// Status: the production confirmation was refused; nothing ran.
     RunCancelledByUser,
+    /// SSH: the hop's address could not be resolved (`{msg}`).
+    SshResolveFailed,
+    /// SSH: the hop could not be reached (`{msg}`).
+    SshConnectFailed,
+    /// SSH: the `ProxyCommand` exited (`{code}`).
+    SshProxyCommandExit,
+    /// SSH: the `ProxyCommand` ended without an exit code.
+    SshProxyCommandKilled,
+    /// SSH: the host key changed (`{fingerprint}`, `{file}`, `{line}`,
+    /// `{known}`).
+    SshHostKeyChanged,
+    /// SSH: the host key is revoked (`{fingerprint}`).
+    SshHostKeyRevoked,
+    /// SSH: the host key is unknown under strict checking
+    /// (`{fingerprint}`).
+    SshHostKeyUnknown,
+    /// SSH: the user did not trust the host key.
+    SshHostKeyRejected,
+    /// SSH: authentication failed (`{tried}`: what was tried).
+    SshAuthFailed,
+    /// SSH: authentication failed with nothing to try.
+    SshAuthNothingTried,
+    /// SSH: the agent, in the list of what was tried.
+    SshMethodAgent,
+    /// SSH: the agent's keys, in the list of what was tried (`{n}`).
+    SshMethodAgentKeys,
+    /// SSH: a key with its certificate, in the list of what was tried
+    /// (`{path}`).
+    SshMethodCertificate,
+    /// SSH: keyboard-interactive, in the list of what was tried.
+    SshMethodKbd,
+    /// SSH: password, in the list of what was tried.
+    SshMethodPassword,
+    /// SSH: the agent could not be used (`{msg}`).
+    SshAgentFailed,
+    /// SSH: the last hop could not open the database's address (`{host}`,
+    /// `{port}`, `{reason}`).
+    SshForwardRefused,
+    /// SSH: the private socket could not be used (`{path}`, `{msg}`).
+    SshLocalSocket,
+    /// SSH: a feature that is not supported (`{what}`).
+    SshUnsupported,
+    /// SSH: the tunnel went down (`{msg}`).
+    SshLost,
+    /// SSH: the server closed the login while a question waited.
+    SshServerGaveUp,
+    /// `ssh_config`: the file is not UTF-8.
+    SshConfigNotUtf8,
+    /// `ssh_config`: the file could not be read (`{msg}`).
+    SshConfigReadFailed,
+    /// `ssh_config`: an `Include` cycle (`{path}`).
+    SshConfigIncludeCycle,
+    /// `ssh_config`: `Include`s nested too deep (`{max}`).
+    SshConfigIncludeDepth,
+    /// `ssh_config`: a keyword without a value (`{keyword}`).
+    SshConfigMissingArgument,
+    /// `ssh_config`: an invalid value (`{keyword}`, `{value}`).
+    SshConfigBadValue,
+    /// `ssh_config`: a quote that is not closed.
+    SshConfigBadQuotes,
+    /// `ssh_config`: an invalid `Match` line.
+    SshConfigBadMatch,
+    /// `ssh_config`: a `Match` criterion that is not supported
+    /// (`{criterion}`).
+    SshConfigMatchUnsupported,
+    /// `ssh_config`: a keyword that is not supported and would change the
+    /// connection (`{keyword}`).
+    SshConfigUnsupported,
+    /// `ssh_config`: an unknown `%` token (`{token}`, `{value}`).
+    SshConfigUnknownToken,
+    /// `ssh_config`: an environment variable that is not set (`{name}`,
+    /// `{value}`).
+    SshConfigUnsetVariable,
+    /// `ssh_config`: a `${` without its `}` (`{value}`).
+    SshConfigBadVariable,
 }
 
 /// Returns the text for `msg` in the current locale.
@@ -1397,6 +1472,72 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::DestructiveMore) => "… e mais {n}",
         (Locale::En, Msg::RunCancelledByUser) => "Run cancelled",
         (Locale::PtBr, Msg::RunCancelledByUser) => "Execução cancelada",
+        (Locale::En, Msg::SshResolveFailed) => "cannot resolve the server's address: {msg}",
+        (Locale::PtBr, Msg::SshResolveFailed) => "não foi possível resolver o endereço do servidor: {msg}",
+        (Locale::En, Msg::SshConnectFailed) => "cannot reach the server: {msg}",
+        (Locale::PtBr, Msg::SshConnectFailed) => "não alcança o servidor: {msg}",
+        (Locale::En, Msg::SshProxyCommandExit) => "ProxyCommand exited with code {code}",
+        (Locale::PtBr, Msg::SshProxyCommandExit) => "o ProxyCommand saiu com código {code}",
+        (Locale::En, Msg::SshProxyCommandKilled) => "ProxyCommand ended without an exit code",
+        (Locale::PtBr, Msg::SshProxyCommandKilled) => "o ProxyCommand terminou sem código de saída",
+        (Locale::En, Msg::SshHostKeyChanged) => "THE HOST KEY HAS CHANGED! Someone could be eavesdropping on you right now (man-in-the-middle attack), or the host key was just replaced. The server sent {fingerprint}; {file}:{line} has {known}. If the change is expected, check the new key (ssh-keyscan) and fix line {file}:{line}.",
+        (Locale::PtBr, Msg::SshHostKeyChanged) => "A CHAVE DO HOST MUDOU! Alguém pode estar interceptando a conexão agora (possível ataque man-in-the-middle), ou a chave do host acabou de ser trocada. O servidor enviou {fingerprint}; {file}:{line} tem {known}. Se a troca é esperada, confira a chave nova (ssh-keyscan) e corrija a linha {file}:{line}.",
+        (Locale::En, Msg::SshHostKeyRevoked) => "the host key {fingerprint} is marked as revoked in known_hosts",
+        (Locale::PtBr, Msg::SshHostKeyRevoked) => "a chave do host {fingerprint} está marcada como revogada no known_hosts",
+        (Locale::En, Msg::SshHostKeyUnknown) => "the host key {fingerprint} is not known and StrictHostKeyChecking is yes",
+        (Locale::PtBr, Msg::SshHostKeyUnknown) => "a chave do host {fingerprint} não é conhecida e StrictHostKeyChecking é yes",
+        (Locale::En, Msg::SshHostKeyRejected) => "the host key was not trusted",
+        (Locale::PtBr, Msg::SshHostKeyRejected) => "a chave do host não foi confiada",
+        (Locale::En, Msg::SshAuthFailed) => "authentication failed (tried: {tried})",
+        (Locale::PtBr, Msg::SshAuthFailed) => "autenticação falhou (tentou: {tried})",
+        (Locale::En, Msg::SshAuthNothingTried) => "authentication failed: no method could be tried",
+        (Locale::PtBr, Msg::SshAuthNothingTried) => "autenticação falhou: nenhum método pôde ser tentado",
+        (Locale::En | Locale::PtBr, Msg::SshMethodAgent) => "agent",
+        (Locale::En, Msg::SshMethodAgentKeys) => "agent ({n} keys)",
+        (Locale::PtBr, Msg::SshMethodAgentKeys) => "agent ({n} chaves)",
+        (Locale::En, Msg::SshMethodCertificate) => "{path} (certificate)",
+        (Locale::PtBr, Msg::SshMethodCertificate) => "{path} (certificado)",
+        (Locale::En | Locale::PtBr, Msg::SshMethodKbd) => "keyboard-interactive",
+        (Locale::En, Msg::SshMethodPassword) => "password",
+        (Locale::PtBr, Msg::SshMethodPassword) => "senha",
+        (Locale::En, Msg::SshAgentFailed) => "the agent is unavailable: {msg}",
+        (Locale::PtBr, Msg::SshAgentFailed) => "o agent está indisponível: {msg}",
+        (Locale::En, Msg::SshForwardRefused) => "the bastion could not open {host}:{port}: {reason}",
+        (Locale::PtBr, Msg::SshForwardRefused) => "o bastion não conseguiu abrir {host}:{port}: {reason}",
+        (Locale::En, Msg::SshLocalSocket) => "local socket {path}: {msg}",
+        (Locale::PtBr, Msg::SshLocalSocket) => "socket local {path}: {msg}",
+        (Locale::En, Msg::SshUnsupported) => "not supported: {what}",
+        (Locale::PtBr, Msg::SshUnsupported) => "não suportado: {what}",
+        (Locale::En, Msg::SshLost) => "SSH tunnel dropped: {msg}",
+        (Locale::PtBr, Msg::SshLost) => "Túnel SSH caiu: {msg}",
+        (Locale::En, Msg::SshServerGaveUp) => "the server ended the login while waiting for your answer; try again",
+        (Locale::PtBr, Msg::SshServerGaveUp) => "o servidor encerrou o login enquanto esperava sua resposta; tente de novo",
+        (Locale::En, Msg::SshConfigNotUtf8) => "not valid UTF-8",
+        (Locale::PtBr, Msg::SshConfigNotUtf8) => "não é UTF-8 válido",
+        (Locale::En, Msg::SshConfigReadFailed) => "cannot read the file: {msg}",
+        (Locale::PtBr, Msg::SshConfigReadFailed) => "não foi possível ler o arquivo: {msg}",
+        (Locale::En, Msg::SshConfigIncludeCycle) => "Include cycle: {path}",
+        (Locale::PtBr, Msg::SshConfigIncludeCycle) => "Include em ciclo: {path}",
+        (Locale::En, Msg::SshConfigIncludeDepth) => "Include nested more than {max} levels deep",
+        (Locale::PtBr, Msg::SshConfigIncludeDepth) => "Include com mais de {max} níveis",
+        (Locale::En, Msg::SshConfigMissingArgument) => "{keyword} without a value",
+        (Locale::PtBr, Msg::SshConfigMissingArgument) => "{keyword} sem valor",
+        (Locale::En, Msg::SshConfigBadValue) => "invalid value for {keyword}: {value}",
+        (Locale::PtBr, Msg::SshConfigBadValue) => "valor inválido para {keyword}: {value}",
+        (Locale::En, Msg::SshConfigBadQuotes) => "unterminated quote; line ignored",
+        (Locale::PtBr, Msg::SshConfigBadQuotes) => "aspas sem fechamento; linha ignorada",
+        (Locale::En, Msg::SshConfigBadMatch) => "invalid Match line; this block is skipped",
+        (Locale::PtBr, Msg::SshConfigBadMatch) => "linha Match inválida; este bloco foi ignorado",
+        (Locale::En, Msg::SshConfigMatchUnsupported) => "Match {criterion} is not supported; this block is skipped",
+        (Locale::PtBr, Msg::SshConfigMatchUnsupported) => "Match {criterion} não é suportado; este bloco foi ignorado",
+        (Locale::En, Msg::SshConfigUnsupported) => "{keyword} is not supported and is ignored",
+        (Locale::PtBr, Msg::SshConfigUnsupported) => "{keyword} não é suportado e foi ignorado",
+        (Locale::En, Msg::SshConfigUnknownToken) => "unknown token {token} in {value}; value ignored",
+        (Locale::PtBr, Msg::SshConfigUnknownToken) => "token desconhecido {token} em {value}; valor ignorado",
+        (Locale::En, Msg::SshConfigUnsetVariable) => "environment variable {name} is not set ({value}); value ignored",
+        (Locale::PtBr, Msg::SshConfigUnsetVariable) => "a variável de ambiente {name} não está definida ({value}); valor ignorado",
+        (Locale::En, Msg::SshConfigBadVariable) => "${ without its closing brace in {value}; value ignored",
+        (Locale::PtBr, Msg::SshConfigBadVariable) => "${ sem a chave de fechamento em {value}; valor ignorado",
     }
 }
 
