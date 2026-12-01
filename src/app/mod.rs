@@ -802,6 +802,7 @@ impl App {
             Action::BackToEditor => self.focus = Focus::Editor,
             Action::OutputFilter => self.output_filter(),
             Action::OutputSearch => self.output.begin_search(),
+            Action::OutputGoToError => self.output_go_to_error(),
             Action::OutputReopen => self.output_reopen(),
             Action::OutputViewSql => self.output_view_sql(),
             Action::OutputCopySql => self.output_copy_sql(),

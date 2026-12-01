@@ -33,14 +33,17 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS history (\
     duration_ms INTEGER NOT NULL, \
     error TEXT, \
     partial INTEGER NOT NULL DEFAULT 0, \
-    tab_key TEXT)";
+    tab_key TEXT, \
+    stmt_offset INTEGER, \
+    error_pos INTEGER, \
+    database TEXT)";
 
 /// Columns selected when reading entries back (a macro, so that `concat!`
 /// keeps the queries static strings).
 macro_rules! entry_columns {
     () => {
         "id, at_ms, connection_id, connection_name, sql, kind, status, rows, duration_ms, \
-         error, partial, tab_key"
+         error, partial, tab_key, stmt_offset, error_pos, database"
     };
 }
 
@@ -123,6 +126,14 @@ pub struct NewEntry {
     /// Stable key of the editor tab that ran it (`None` for entries written
     /// before tab keys existed).
     pub tab_key: Option<String>,
+    /// Byte offset of the statement in its tab's buffer when it ran
+    /// (`None` for entries written before offsets were recorded).
+    pub stmt_offset: Option<usize>,
+    /// Byte offset of the error in the statement, when the database gave
+    /// one.
+    pub error_pos: Option<usize>,
+    /// Database the statement ran in, when known.
+    pub database: Option<String>,
 }
 
 /// A stored history entry.
@@ -153,6 +164,14 @@ pub struct HistoryEntry {
     /// Stable key of the editor tab that ran it (`None` for entries written
     /// before tab keys existed).
     pub tab_key: Option<String>,
+    /// Byte offset of the statement in its tab's buffer when it ran
+    /// (`None` for entries written before offsets were recorded).
+    pub stmt_offset: Option<usize>,
+    /// Byte offset of the error in the statement, when the database gave
+    /// one.
+    pub error_pos: Option<usize>,
+    /// Database the statement ran in, when known.
+    pub database: Option<String>,
 }
 
 impl HistoryEntry {
@@ -171,6 +190,9 @@ impl HistoryEntry {
             duration_ms: e.duration_ms,
             error: e.error,
             tab_key: e.tab_key,
+            stmt_offset: e.stmt_offset,
+            error_pos: e.error_pos,
+            database: e.database,
         }
     }
 
@@ -206,6 +228,10 @@ fn entry_from_row(r: &sqlx::sqlite::SqliteRow) -> Result<HistoryEntry> {
     let status: String = r.try_get("status")?;
     let rows: Option<i64> = r.try_get("rows")?;
     let dur: i64 = r.try_get("duration_ms")?;
+    let offset = |name: &str| -> Result<Option<usize>> {
+        let v: Option<i64> = r.try_get(name)?;
+        Ok(v.and_then(|v| usize::try_from(v).ok()))
+    };
     Ok(HistoryEntry {
         id: r.try_get("id")?,
         at,
@@ -219,7 +245,15 @@ fn entry_from_row(r: &sqlx::sqlite::SqliteRow) -> Result<HistoryEntry> {
         duration_ms: u64::try_from(dur).unwrap_or(0),
         error: r.try_get("error")?,
         tab_key: r.try_get("tab_key")?,
+        stmt_offset: offset("stmt_offset")?,
+        error_pos: offset("error_pos")?,
+        database: r.try_get("database")?,
     })
+}
+
+/// `v` as stored in an `INTEGER` column (saturating).
+fn to_i64(v: usize) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
 }
 
 /// Whether the `history` table has column `name`.
@@ -317,6 +351,15 @@ impl HistoryStore {
                 "ALTER TABLE history ADD COLUMN partial INTEGER NOT NULL DEFAULT 0",
             ),
             ("tab_key", "ALTER TABLE history ADD COLUMN tab_key TEXT"),
+            (
+                "stmt_offset",
+                "ALTER TABLE history ADD COLUMN stmt_offset INTEGER",
+            ),
+            (
+                "error_pos",
+                "ALTER TABLE history ADD COLUMN error_pos INTEGER",
+            ),
+            ("database", "ALTER TABLE history ADD COLUMN database TEXT"),
         ] {
             if !has_column(&mut conn, name).await? {
                 sqlx::query(add).execute(&mut conn).await?;
@@ -330,7 +373,8 @@ impl HistoryStore {
         let res = sqlx::query(
             "INSERT INTO history \
              (at_ms, connection_id, connection_name, sql, kind, status, rows, duration_ms, error, \
-             partial, tab_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             partial, tab_key, stmt_offset, error_pos, database) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(e.at.as_millisecond())
         .bind(&e.connection_id)
@@ -343,6 +387,9 @@ impl HistoryStore {
         .bind(&e.error)
         .bind(e.partial)
         .bind(&e.tab_key)
+        .bind(e.stmt_offset.map(to_i64))
+        .bind(e.error_pos.map(to_i64))
+        .bind(&e.database)
         .execute(&mut self.conn)
         .await?;
         let id = res.last_insert_rowid();
@@ -602,6 +649,9 @@ mod tests {
             duration_ms: 5,
             error: None,
             tab_key: None,
+            stmt_offset: None,
+            error_pos: None,
+            database: None,
         }
     }
 
@@ -620,6 +670,9 @@ mod tests {
             duration_ms: n.duration_ms,
             error: n.error,
             tab_key: n.tab_key,
+            stmt_offset: n.stmt_offset,
+            error_pos: n.error_pos,
+            database: n.database,
         }
     }
 
@@ -784,6 +837,76 @@ mod tests {
         drop(s);
         // Reopening an already migrated file is a no-op.
         assert!(HistoryStore::open(&p, 10).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn history_columns_migrate() {
+        use sqlx::sqlite::SqliteConnectOptions;
+        use sqlx::{ConnectOptions, Connection};
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("history.sqlite");
+        // The M3 schema (with `partial` and `tab_key`), with one row.
+        let mut c = SqliteConnectOptions::new()
+            .filename(&p)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE history (id INTEGER PRIMARY KEY AUTOINCREMENT, at_ms INTEGER NOT NULL, \
+             connection_id TEXT NOT NULL, connection_name TEXT NOT NULL, sql TEXT NOT NULL, \
+             kind TEXT NOT NULL, status TEXT NOT NULL, rows INTEGER, \
+             duration_ms INTEGER NOT NULL, error TEXT, partial INTEGER NOT NULL DEFAULT 0, \
+             tab_key TEXT)",
+        )
+        .execute(&mut c)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO history (at_ms, connection_id, connection_name, sql, kind, status, \
+             rows, duration_ms, error, tab_key) \
+             VALUES (0, 'c', 'c', 'selec 0', 'other', 'error', NULL, 1, 'boom', 't0')",
+        )
+        .execute(&mut c)
+        .await
+        .unwrap();
+        c.close().await.unwrap();
+        let mut s = HistoryStore::open(&p, 10).await.unwrap();
+        let r = s.recent(10).await.unwrap();
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].sql, "selec 0");
+        assert_eq!(r[0].tab_key.as_deref(), Some("t0"));
+        assert_eq!(
+            (r[0].stmt_offset, r[0].error_pos, r[0].database.as_deref()),
+            (None, None, None)
+        );
+        let mut n = new_entry("c", "selec 1");
+        n.status = RunStatus::Error;
+        n.stmt_offset = Some(12);
+        n.error_pos = Some(0);
+        n.database = Some("app".into());
+        let saved = s.append(n).await.unwrap();
+        assert_eq!(saved.stmt_offset, Some(12));
+        drop(s);
+        // Reopening an already migrated file is a no-op, and the new
+        // columns round-trip.
+        let mut s = HistoryStore::open(&p, 10).await.unwrap();
+        let r = s.recent(10).await.unwrap();
+        assert_eq!(
+            (r[0].stmt_offset, r[0].error_pos, r[0].database.as_deref()),
+            (Some(12), Some(0), Some("app"))
+        );
+        assert_eq!(r[1].stmt_offset, None);
+        // An update keeps them.
+        let u = EntryUpdate {
+            status: RunStatus::Error,
+            rows: None,
+            partial: false,
+            error: Some("x".into()),
+        };
+        let updated = s.update(r[0].id, &u).await.unwrap();
+        assert_eq!(updated.stmt_offset, Some(12));
+        assert_eq!(updated.database.as_deref(), Some("app"));
     }
 
     #[tokio::test]

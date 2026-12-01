@@ -10,8 +10,8 @@ use crate::config::settings::EditorDefaults;
 use crate::db::types::{StatementKind, TxMode, TxState};
 use crate::db::worker::{SessionCommand, SessionHandle, SessionId, PAGE_SIZE};
 use crate::editor::editorconfig::EditorSettings;
-use crate::editor::vim::Vim;
-use crate::editor::{Buffer, EditorViewState, FindState};
+use crate::editor::vim::{Vim, VisualSpan};
+use crate::editor::{Buffer, EditorViewState, FindState, Pos};
 use crate::output::{NewEntry, RunStatus};
 use crate::result::ResultTabs;
 use crate::sql::{classify, Dialect};
@@ -22,6 +22,9 @@ use crate::workspace::LoadedFile;
 pub struct PendingStatement {
     /// Statement text.
     pub sql: String,
+    /// Byte offset of the statement in the tab's buffer when the run was
+    /// sent (in the buffer's own text, whose line breaks are `\n`).
+    pub offset: usize,
     /// Wall-clock start, set when the worker reports `Started`.
     pub at: Option<Timestamp>,
     /// Monotonic start, set together with `at`.
@@ -76,17 +79,24 @@ pub struct PendingRun {
     /// The user cancelled the run (`F9`): the worker ends it after the
     /// statement it reports next, even one that is not the last.
     pub cancel_requested: bool,
+    /// [`Buffer::version`] of the tab's buffer when the run was sent: while
+    /// it is unchanged, the statements' offsets still hold.
+    pub buffer_version: u64,
+    /// Database the run uses, when known (recorded with its entries).
+    pub database: Option<String>,
 }
 
 impl PendingRun {
-    /// Creates a pending run for `statements`.
+    /// Creates a pending run for `statements`, each with its byte offset
+    /// in the tab's buffer. [`PendingRun::buffer_version`] and
+    /// [`PendingRun::database`] start unset (0 and `None`).
     pub fn new(
         run_id: u64,
         tab_key: String,
         connection_id: String,
         connection_name: String,
         dialect: Dialect,
-        statements: &[String],
+        statements: &[(String, usize)],
     ) -> Self {
         PendingRun {
             run_id,
@@ -96,8 +106,9 @@ impl PendingRun {
             dialect,
             statements: statements
                 .iter()
-                .map(|sql| PendingStatement {
+                .map(|(sql, offset)| PendingStatement {
                     sql: sql.clone(),
+                    offset: *offset,
                     at: None,
                     started: None,
                     recorded: false,
@@ -108,6 +119,8 @@ impl PendingRun {
             rows_seen: 0,
             rows_complete: false,
             cancel_requested: false,
+            buffer_version: 0,
+            database: None,
         }
     }
 
@@ -130,6 +143,9 @@ impl PendingRun {
             duration_ms: u64::try_from(o.elapsed.as_millis()).unwrap_or(u64::MAX),
             error: o.error,
             tab_key: Some(self.tab_key.clone()),
+            stmt_offset: Some(st.offset),
+            error_pos: None,
+            database: self.database.clone(),
         })
     }
 
@@ -335,9 +351,32 @@ impl EditorTab {
     /// would copy), else the editor's selection. `None` runs the statement
     /// under the cursor.
     pub fn run_text(&self) -> Option<String> {
-        self.vim
-            .selected_text(&self.buffer)
-            .or_else(|| self.buffer.selected_text())
+        self.run_selection().map(|(text, _)| text)
+    }
+
+    /// [`EditorTab::run_text`] with the byte offset in the buffer where it
+    /// starts. A vim block selection is not contiguous in the buffer: its
+    /// offset is the block's top-left corner, right for its first line
+    /// only.
+    pub fn run_selection(&self) -> Option<(String, usize)> {
+        let buf = &self.buffer;
+        if let Some(span) = self.vim.visual_span(buf) {
+            let start = match span {
+                VisualSpan::Chars { start, .. } => start,
+                VisualSpan::Lines { first, .. } => Pos {
+                    line: first,
+                    col: 0,
+                },
+                VisualSpan::Block { first, left, .. } => Pos {
+                    line: first,
+                    col: left,
+                },
+            };
+            let text = self.vim.selected_text(buf)?;
+            return Some((text, buf.byte_offset(start)));
+        }
+        let (start, _) = buf.selection()?;
+        Some((buf.selected_text()?, buf.byte_offset(start)))
     }
 
     /// Whether the current statement's result has a full page loaded and the
@@ -755,7 +794,7 @@ mod tests {
     }
 
     fn started_run(id: u64, sqls: &[&str]) -> PendingRun {
-        let sqls: Vec<String> = sqls.iter().map(|s| s.to_string()).collect();
+        let sqls: Vec<(String, usize)> = sqls.iter().map(|s| (s.to_string(), 0)).collect();
         let mut r = PendingRun::new(
             id,
             "t1".into(),
@@ -801,7 +840,7 @@ mod tests {
             "c".into(),
             "conn".into(),
             Dialect::Sqlite,
-            &["select 3".into()],
+            &[("select 3".into(), 0)],
         ));
         tab.running = Some(2);
         let (_, entries) = t.close(id).unwrap();
@@ -824,7 +863,7 @@ mod tests {
                 "c".into(),
                 "c".into(),
                 Dialect::Sqlite,
-                &["select 1".into()],
+                &[("select 1".into(), 0)],
             ));
             tab.running = Some(id);
             // Never started: nothing to record when evicted.

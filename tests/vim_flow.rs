@@ -975,3 +975,32 @@ fn leader_r_asks_in_production() {
             .any(|e| e.sql == "truncate x" && e.status == RunStatus::Error)
     });
 }
+
+#[test]
+fn go_to_error_from_a_visual_run() {
+    let mut t = TestApp::vim();
+    t.pick_connection();
+    t.keys("iselect 1;<CR>select nope from customers;<Esc>");
+    assert_eq!(text(&t), "select 1;\nselect nope from customers;");
+    // Line-wise visual selection of both lines: offsets from its start.
+    t.keys("ggVj");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the failure in the Output", TIMEOUT, |a| {
+        a.output()
+            .entries
+            .iter()
+            .any(|e| e.status == RunStatus::Error)
+    });
+    let e = &t.app.output().entries[0];
+    assert_eq!(e.stmt_offset, Some(10));
+    // In visual mode again when going to the error: back to normal.
+    t.keys("<Esc>ggv");
+    assert_eq!(mode(&t), Mode::Visual);
+    t.plain(KeyCode::F(4));
+    t.plain(KeyCode::Enter);
+    assert_eq!(t.app.focus(), Focus::Editor);
+    assert_eq!(mode(&t), Mode::Normal);
+    let at = t.app.tabs().active().buffer.cursor();
+    assert_eq!(at.line, 1);
+    assert!(at.col == 7 || at.col == 0, "{at:?}");
+}

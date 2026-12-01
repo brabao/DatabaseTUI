@@ -396,6 +396,16 @@ pub enum Msg {
     KeyViewSql,
     /// Key help (Output): copy the SQL of the entry.
     KeyCopySql,
+    /// Key help (Output): put the editor cursor where the entry's error is
+    /// (on an entry that is not an error, opens its SQL in a new console).
+    KeyGoToError,
+    /// A failed statement with a known error position; args `line`, `col`
+    /// (1-based, the column in chars) and `msg`.
+    ErrorAt,
+    /// "Go to error": the failed statement is no longer in its tab.
+    ErrorStatementGone,
+    /// "Go to error": the tab that ran the failed statement was closed.
+    ErrorTabGone,
     /// Hint of the text viewer.
     TextViewHint,
     /// Title of the "Copy as…" dialog.
@@ -1062,6 +1072,14 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::KeyViewSql) => "Ver SQL completo",
         (Locale::En, Msg::KeyCopySql) => "Copy SQL",
         (Locale::PtBr, Msg::KeyCopySql) => "Copiar SQL",
+        (Locale::En, Msg::KeyGoToError) => "Go to the error",
+        (Locale::PtBr, Msg::KeyGoToError) => "Ir para o erro",
+        (Locale::En, Msg::ErrorAt) => "Line {line}, column {col}: {msg}",
+        (Locale::PtBr, Msg::ErrorAt) => "Linha {line}, coluna {col}: {msg}",
+        (Locale::En, Msg::ErrorStatementGone) => "The statement is no longer in the editor",
+        (Locale::PtBr, Msg::ErrorStatementGone) => "O statement não está mais no editor",
+        (Locale::En, Msg::ErrorTabGone) => "The tab of this error was closed",
+        (Locale::PtBr, Msg::ErrorTabGone) => "A aba desse erro foi fechada",
         (Locale::En, Msg::TextViewHint) => "y copy · w wrap lines · Esc close",
         (Locale::PtBr, Msg::TextViewHint) => "y copiar · w quebrar linhas · Esc fechar",
         (Locale::En, Msg::NothingToCopy) => "Nothing to copy",

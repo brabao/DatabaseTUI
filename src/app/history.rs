@@ -185,6 +185,9 @@ mod tests {
             duration_ms: 1,
             error: None,
             tab_key: Some("t1".into()),
+            stmt_offset: None,
+            error_pos: None,
+            database: None,
         }
     }
 

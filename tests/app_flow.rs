@@ -4139,3 +4139,133 @@ fn production_confirmation_then_rerun_confirmation() {
         server.executed().iter().any(|s| s == "drop table x")
     });
 }
+
+/// Types `select 1;` / `select nope from customers;` on two lines, runs
+/// both (`Ctrl+A`, `F5`) and waits for the failure in the Output. Returns
+/// the status message.
+fn run_two_with_error(t: &mut TestApp) -> String {
+    t.pick_connection();
+    t.type_str("select 1;");
+    t.plain(KeyCode::Enter);
+    t.type_str("select nope from customers;");
+    assert_eq!(
+        t.app.tabs().active().buffer.text(),
+        "select 1;\nselect nope from customers;"
+    );
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::F(5));
+    t.pump_until("the failure in the Output", TIMEOUT, |a| {
+        a.tabs().active().running.is_none()
+            && a.output()
+                .entries
+                .iter()
+                .any(|e| e.status == RunStatus::Error)
+    });
+    let e = &t.app.output().entries[0];
+    assert_eq!(e.status, RunStatus::Error);
+    assert_eq!(e.sql, "select nope from customers");
+    assert_eq!(e.stmt_offset, Some(10));
+    t.app.status_message().expect("status").0.to_string()
+}
+
+/// The cursor "go to error" must reach on `line` (0-based): on `nope`
+/// when SQLite gave the position, else the start of the statement.
+fn assert_on_error(t: &TestApp, line: usize) {
+    let tab = t.app.tabs().active();
+    let at = tab.buffer.cursor();
+    assert_eq!(at.line, line, "{at:?}");
+    assert!(at.col == 7 || at.col == 0, "{at:?}");
+    assert_eq!(t.app.focus(), Focus::Editor);
+}
+
+#[test]
+fn go_to_error_moves_cursor() {
+    let mut t = TestApp::new();
+    let status = run_two_with_error(&mut t);
+    let e = &t.app.output().entries[0];
+    let col = e.error_pos.map_or(1, |p| p + 1);
+    let head = trf(Msg::ErrorAt, &[("line", &2), ("col", &col), ("msg", &"")]);
+    assert!(status.starts_with(&head), "{status}");
+    // Failing does not move the cursor by itself (`Ctrl+A` left it at the
+    // end).
+    assert_eq!(t.app.tabs().active().buffer.cursor().col, 27);
+    let key = t.app.tabs().active().key.clone();
+    // Another tab is active: going to the error comes back to this one.
+    t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    assert_ne!(t.app.tabs().active().key, key);
+    t.plain(KeyCode::F(4));
+    assert_eq!(t.app.focus(), Focus::Bottom);
+    t.plain(KeyCode::Enter);
+    assert_eq!(t.app.tabs().active().key, key);
+    assert_eq!(t.app.tabs().len(), 2, "no new console");
+    assert_on_error(&t, 1);
+    if t.app.output().entries[0].error_pos.is_some() {
+        assert_eq!(t.app.tabs().active().buffer.cursor().col, 7);
+    }
+}
+
+#[test]
+fn go_to_error_after_edit_searches() {
+    let mut t = TestApp::new();
+    run_two_with_error(&mut t);
+    t.key(KeyCode::Home, KeyModifiers::CONTROL);
+    t.type_str("-- top");
+    t.plain(KeyCode::Enter);
+    assert_eq!(
+        t.app.tabs().active().buffer.text(),
+        "-- top\nselect 1;\nselect nope from customers;"
+    );
+    t.plain(KeyCode::F(4));
+    t.plain(KeyCode::Enter);
+    assert_on_error(&t, 2);
+}
+
+#[test]
+fn go_to_error_statement_gone() {
+    let mut t = TestApp::new();
+    run_two_with_error(&mut t);
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::Backspace);
+    assert_eq!(t.app.tabs().active().buffer.text(), "");
+    t.plain(KeyCode::F(4));
+    t.plain(KeyCode::Enter);
+    let (msg, _) = t.app.status_message().expect("status");
+    assert_eq!(msg, tr(Msg::ErrorStatementGone));
+    assert_eq!(t.app.tabs().len(), 1, "no new console");
+}
+
+#[test]
+fn go_to_error_tab_gone() {
+    let mut t = TestApp::new();
+    run_two_with_error(&mut t);
+    t.key(KeyCode::Char('w'), KeyModifiers::CONTROL);
+    if matches!(t.app.modal(), Some(Modal::Confirm { .. })) {
+        t.plain(KeyCode::Enter);
+    }
+    assert!(t.app.modal().is_none());
+    assert_eq!(t.app.tabs().active().buffer.text(), "");
+    t.plain(KeyCode::F(4));
+    t.plain(KeyCode::Enter);
+    let (msg, _) = t.app.status_message().expect("status");
+    assert_eq!(msg, tr(Msg::ErrorTabGone));
+}
+
+#[test]
+fn output_o_reopens_and_enter_reopens_non_errors() {
+    let mut t = TestApp::new();
+    t.pick_connection();
+    t.type_str("select 1;");
+    t.plain(KeyCode::F(5));
+    t.pump_until("entry recorded", TIMEOUT, |a| {
+        !a.output().entries.is_empty()
+    });
+    t.plain(KeyCode::F(4));
+    t.plain(KeyCode::Enter);
+    assert_eq!(t.app.tabs().len(), 2);
+    assert_eq!(t.app.tabs().active().buffer.text(), "select 1");
+    assert_eq!(t.app.focus(), Focus::Editor);
+    t.plain(KeyCode::F(4));
+    t.plain(KeyCode::Char('o'));
+    assert_eq!(t.app.tabs().len(), 3);
+    assert_eq!(t.app.tabs().active().buffer.text(), "select 1");
+}
