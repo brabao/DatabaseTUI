@@ -77,8 +77,9 @@ pub(super) struct RunConsent {
     /// ([`Modal::ConfirmDestructive`](crate::ui::modal::Modal::ConfirmDestructive)):
     /// a run of exactly these does not ask; any other run does.
     pub destructive: Option<Vec<String>>,
-    /// Cancelling the statement running inside an open PostgreSQL
-    /// transaction, which aborts it.
+    /// Cancelling the statement running inside an open transaction, which
+    /// may abort it (every engine but MySQL and MariaDB, see
+    /// [`App::run_active`]).
     pub aborting_tx: bool,
 }
 
@@ -103,7 +104,9 @@ impl App {
     /// connection, destructive statements ask first
     /// ([`Modal::ConfirmDestructive`](crate::ui::modal::Modal::ConfirmDestructive));
     /// a new run that would cancel a statement running inside an open
-    /// PostgreSQL transaction (aborting it) asks next. The production
+    /// transaction asks next: that aborts it on PostgreSQL, and on SQLite
+    /// interrupting a write rolls the whole transaction back (MySQL and
+    /// MariaDB undo only the statement, so they do not ask). The production
     /// question comes first: it is about what the run does, and the
     /// other one about the state of the session when it starts, which may
     /// change while the first dialog is open (it is looked at afresh after
@@ -145,13 +148,14 @@ impl App {
         }
         let tab = self.tabs.active();
         if !consent.aborting_tx
-            && cfg.kind == DriverKind::Postgres
+            && !matches!(cfg.kind, DriverKind::Mysql | DriverKind::Mariadb)
             && tab.session.is_some()
             && tab.tx == TxState::Open
             && tab.is_busy()
         {
             // The new run would cancel the running statement, which
-            // aborts the transaction (`TX!`).
+            // aborts the transaction (PostgreSQL `TX!`; SQLite rolls it
+            // back when the statement is a write).
             self.modal = Some(super::Modal::Confirm {
                 title: tr(Msg::TxCloseTitle).to_string(),
                 message: tr(Msg::RerunAbortsTx).to_string(),
@@ -190,6 +194,7 @@ impl App {
             s.send(SessionCommand::Execute { run_id, statements });
         }
         tab.running = Some(run_id);
+        tab.draining = None;
         tab.confirmed_run = confirmed;
         tab.fetching = false;
         // The new run's results replace every result tab.
@@ -681,7 +686,7 @@ fn session_event(
             None
         }
         SessionEvent::TxDone { op, result } => {
-            tab.draining = false;
+            tab.draining = None;
             match (op, result) {
                 (_, Err(e)) => Some((e.localized(), MessageLevel::Error)),
                 (TxOp::Commit, Ok(())) => Some((tr(Msg::TxCommitted).into(), MessageLevel::Info)),
@@ -693,9 +698,13 @@ fn session_event(
         }
         SessionEvent::TxNotice(msg) => Some((tr(msg).to_string(), MessageLevel::Warning)),
         // `F9` now asks before a cancel that would abort the transaction.
-        SessionEvent::Draining { .. } => {
-            tab.draining = true;
-            Some((tr(Msg::Draining).to_string(), MessageLevel::Info))
+        // A run the tab no longer follows has nothing left to cancel.
+        SessionEvent::Draining { run_id } => {
+            let known = tab.running == Some(run_id) || tab.stale.iter().any(|r| r.run_id == run_id);
+            known.then(|| {
+                tab.draining = Some(run_id);
+                (tr(Msg::Draining).to_string(), MessageLevel::Info)
+            })
         }
         SessionEvent::CancelFailed { error } => Some((error.localized(), MessageLevel::Warning)),
         ev => return statement_event(tab, ev, next_key),
@@ -735,9 +744,15 @@ fn session_ended(tab: &mut EditorTab, msg: String) -> (Vec<HistoryCommand>, Stat
 
 /// The worker could not connect and has stopped: every run sent to it fails
 /// with the connection error, recorded on its first statement (the others
-/// never started). The next execution reconnects.
+/// never started). The next execution reconnects. A connection given up
+/// with `F9` (`Cancelled`) is no error: the runs are recorded as cancelled.
 fn connect_failed(tab: &mut EditorTab, e: &DbError) -> (Vec<NewEntry>, Status) {
-    let msg = e.localized();
+    let aborted = *e == DbError::Cancelled;
+    let msg = if aborted {
+        tr(Msg::ConnectAborted).to_string()
+    } else {
+        e.localized()
+    };
     let sql = tab
         .pending
         .as_ref()
@@ -749,11 +764,15 @@ fn connect_failed(tab: &mut EditorTab, e: &DbError) -> (Vec<NewEntry>, Status) {
         .filter_map(|mut run| {
             let o = Outcome {
                 kind: run.kind(0),
-                status: RunStatus::Error,
+                status: if aborted {
+                    RunStatus::Cancelled
+                } else {
+                    RunStatus::Error
+                },
                 rows: None,
                 partial: false,
                 elapsed: Duration::ZERO,
-                error: Some(msg.clone()),
+                error: (!aborted).then(|| msg.clone()),
             };
             run.record(0, o)
         })
@@ -762,6 +781,9 @@ fn connect_failed(tab: &mut EditorTab, e: &DbError) -> (Vec<NewEntry>, Status) {
     tab.running = None;
     tab.fetching = false;
     tab.results.clear();
+    if aborted {
+        return (entries, Some((msg, MessageLevel::Warning)));
+    }
     tab.results.fail(0, &sql, msg.clone(), None);
     (entries, Some((msg, MessageLevel::Error)))
 }
@@ -794,6 +816,10 @@ fn statement_event(
         | SessionEvent::CancelFailed { .. }
         | SessionEvent::DatabaseChanged { .. } => (Vec::new(), None),
         SessionEvent::Started { run_id, index, sql } => {
+            // The worker drains one statement at a time: any drain is over.
+            if tab.draining.is_some_and(|d| d != run_id) {
+                tab.draining = None;
+            }
             let mut conn = None;
             if let Some(run) = tab.run_mut(run_id) {
                 conn = Some(run.connection_id.clone());
@@ -1055,12 +1081,15 @@ fn failure_status(tab: &EditorTab, index: usize, position: Option<usize>, msg: S
 /// the history entries of a superseded run evicted to make room.
 fn finish_statement(tab: &mut EditorTab, run_id: u64, index: usize, failed: bool) -> Vec<NewEntry> {
     let last = |run: &PendingRun| failed || index + 1 >= run.statements.len();
+    // A drain lasts until its statement ends.
+    if tab.draining == Some(run_id) {
+        tab.draining = None;
+    }
     if tab.running == Some(run_id) {
         if tab.pending.as_ref().is_none_or(last) {
             tab.running = None;
             tab.pending = None;
             tab.fetching = false;
-            tab.draining = false;
         } else if tab.pending.as_ref().is_some_and(|run| run.cancel_requested) {
             return tab.supersede();
         }
@@ -1227,6 +1256,40 @@ mod tests {
     }
 
     #[test]
+    fn draining_follows_its_run() {
+        let mut tabs = Tabs::new();
+        tabs.open_console();
+        let tab = tabs.active_mut();
+        let mut k = 0;
+        // A superseded run being drained (F9 on its pending page).
+        tab.stale.push(run(1, "select big"));
+        tab.pending = Some(run(2, "select 2"));
+        tab.running = Some(2);
+        on_tab_event(tab, SessionEvent::Draining { run_id: 1 }, &mut k);
+        assert_eq!(tab.draining, Some(1));
+        // Its statement ends: the drain is over.
+        let ev = SessionEvent::Failed {
+            run_id: 1,
+            index: 0,
+            error: DbError::Cancelled,
+            elapsed: Duration::ZERO,
+        };
+        on_tab_event(tab, ev, &mut k);
+        assert_eq!(tab.draining, None);
+        // A drain whose run reports nothing more (a page discarded quietly)
+        // is over once a later run starts.
+        on_tab_event(tab, SessionEvent::Draining { run_id: 2 }, &mut k);
+        assert_eq!(tab.draining, Some(2));
+        let ev = SessionEvent::Started {
+            run_id: 3,
+            index: 0,
+            sql: "select 3".into(),
+        };
+        on_tab_event(tab, ev, &mut k);
+        assert_eq!(tab.draining, None);
+    }
+
+    #[test]
     fn lost_or_dead_worker_ends_the_run_and_the_session() {
         for ev in [
             SessionEvent::Disconnected {
@@ -1340,9 +1403,14 @@ mod tests {
                 MessageLevel::Warning
             ))
         );
+        // Only a run the tab follows.
+        let ev = SessionEvent::Draining { run_id: 1 };
+        assert_eq!(on_tab_event(tab, ev, &mut k).1, None);
+        assert_eq!(tab.draining, None);
+        tab.running = Some(1);
         let ev = SessionEvent::Draining { run_id: 1 };
         on_tab_event(tab, ev, &mut k);
-        assert!(tab.draining);
+        assert_eq!(tab.draining, Some(1));
         let ev = SessionEvent::TxDone {
             op: crate::db::worker::TxOp::UseDatabase,
             result: Err(DbError::Query {
@@ -1355,7 +1423,7 @@ mod tests {
             matches!(status, Some((_, MessageLevel::Error))),
             "{status:?}"
         );
-        assert!(!tab.draining);
+        assert_eq!(tab.draining, None);
     }
 
     #[test]

@@ -271,9 +271,10 @@ pub struct EditorTab {
     /// The database of a `UseDatabase` sent and not answered yet: the tab
     /// takes it when the session confirms (`TxDone`).
     pub use_pending: Option<String>,
-    /// The session is reading a pending result to its end without
-    /// cancelling it (`Draining`), until the run or command ends.
-    pub draining: bool,
+    /// The run (current or superseded) whose pending result the session is
+    /// reading to its end without cancelling it (`Draining`), until that
+    /// statement ends, a later run starts or a transaction command answers.
+    pub draining: Option<u64>,
     /// The tab's worker, spawned on first execution.
     pub session: Option<SessionHandle>,
     /// Result tabs of the last (or current) run.
@@ -336,7 +337,7 @@ impl EditorTab {
             confirmed_run: None,
             session_database: None,
             use_pending: None,
-            draining: false,
+            draining: None,
             session: None,
             results: ResultTabs::default(),
             running: None,
@@ -420,8 +421,18 @@ impl EditorTab {
         }
         self.running = None;
         self.fetching = false;
-        self.draining = false;
+        self.draining = None;
         entries
+    }
+
+    /// Whether the session is draining a result of one of the tab's runs
+    /// (current or superseded), so that cancelling it aborts the open
+    /// transaction and `F9` asks first.
+    pub fn is_draining(&self) -> bool {
+        self.session.is_some()
+            && self.draining.is_some_and(|id| {
+                self.running == Some(id) || self.stale.iter().any(|r| r.run_id == id)
+            })
     }
 
     /// The pending run (current or superseded) with this id.
@@ -440,7 +451,7 @@ impl EditorTab {
         self.pending = None;
         self.stale.clear();
         self.fetching = false;
-        self.draining = false;
+        self.draining = None;
         self.tx = TxState::Idle;
         self.session_database = None;
         self.use_pending = None;

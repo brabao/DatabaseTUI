@@ -362,7 +362,7 @@ pub enum Msg {
     /// Confirmation of `F9` while a result is drained in a transaction.
     AbortTxConfirm,
     /// Confirmation of a new run while a statement runs inside an open
-    /// PostgreSQL transaction.
+    /// transaction (any engine but MySQL and MariaDB).
     RerunAbortsTx,
     /// Title of the database step of the tab's connection picker; arg `name`.
     DatabasePickerTitle,
@@ -1019,10 +1019,10 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
             "Cancelar agora aborta a transação aberta. Continuar?"
         }
         (Locale::En, Msg::RerunAbortsTx) => {
-            "Running again cancels the running query and aborts the open transaction. Continue?"
+            "Running again cancels the running statement, which can abort the open transaction. Continue?"
         }
         (Locale::PtBr, Msg::RerunAbortsTx) => {
-            "Rodar de novo cancela a query em andamento e aborta a transação aberta. Continuar?"
+            "Rodar de novo cancela o statement em andamento, o que pode abortar a transação aberta. Continuar?"
         }
         (Locale::En, Msg::DatabasePickerTitle) => "Database of {name}",
         (Locale::PtBr, Msg::DatabasePickerTitle) => "Database de {name}",

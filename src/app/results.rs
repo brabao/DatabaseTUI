@@ -353,7 +353,7 @@ impl App {
     /// (or says nothing is running).
     pub(super) fn cancel(&mut self) {
         let tab = self.tabs.active();
-        if tab.draining && tab.session.is_some() {
+        if tab.is_draining() {
             // Cancelling the result being drained aborts the transaction.
             self.modal = Some(Modal::Confirm {
                 title: tr(Msg::TxCloseTitle).to_string(),

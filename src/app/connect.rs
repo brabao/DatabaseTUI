@@ -99,19 +99,23 @@ impl App {
             return;
         }
         self.connect_test = None;
-        if let (Err(e), Some(Modal::ConnectionForm(f))) = (&result, &self.modal) {
-            let asks = f.test == TestState::Running
-                && f.kind != crate::db::types::DriverKind::Sqlite
-                && f.password_mode != PasswordMode::None;
-            if needs_password(e) && asks {
-                let Some(Modal::ConnectionForm(mut form)) = self.modal.take() else {
-                    unreachable!("matched just above")
+        if let Err(e) = &result {
+            if needs_password(e) {
+                let asks = |f: &ConnectionFormState| {
+                    f.test == TestState::Running
+                        && f.kind != crate::db::types::DriverKind::Sqlite
+                        && f.password_mode != PasswordMode::None
                 };
-                form.test = TestState::Idle;
-                let id = form.editing.clone().unwrap_or_default();
-                let name = form.name.trim().to_string();
-                self.ask_password(&id, &name, e, PendingConnect::Test(form));
-                return;
+                match self.modal.take() {
+                    Some(Modal::ConnectionForm(mut form)) if asks(&form) => {
+                        form.test = TestState::Idle;
+                        let id = form.editing.clone().unwrap_or_default();
+                        let name = form.name.trim().to_string();
+                        self.ask_password(&id, &name, e, PendingConnect::Test(form));
+                        return;
+                    }
+                    other => self.modal = other,
+                }
             }
         }
         if let Some(Modal::ConnectionForm(f)) = &mut self.modal {
