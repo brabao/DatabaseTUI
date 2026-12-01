@@ -230,7 +230,8 @@ formulário.
 **Testar conexão** (`Ctrl+T`) conecta em segundo plano, sem salvar, e mostra
 `OK — {produto} {versão}` ou o erro abaixo dos campos; `Esc` interrompe um teste em
 andamento e mantém o formulário. Conectar nunca trava a interface e desiste depois de
-`connect_timeout_secs` (10 segundos por padrão, veja [Configuração](#configuração)).
+`connect_timeout_secs` (10 segundos por padrão, veja [Configuração](#configuração));
+`F9` numa aba que ainda está conectando desiste na hora.
 
 **Senhas.** O dbtui nunca grava uma senha em arquivo, log, histórico ou mensagem. Com
 `keyring`, a senha fica no keyring do sistema (o Secret Service no Linux, como o GNOME
@@ -283,8 +284,10 @@ cancelamento que falha aparece na barra de status e a consulta continua.
 Uma execução nova numa aba cujo resultado ainda tem linhas a buscar primeiro cancela esse
 resultado no servidor. Dentro de uma transação PostgreSQL, onde cancelar abortaria a
 transação inteira, o dbtui lê e descarta as linhas restantes (`Descartando o
-resultado…`); `F9` então pergunta antes de cancelar mesmo assim, e uma execução nova
-enquanto um statement de uma transação PostgreSQL aberta ainda roda também pergunta.
+resultado…`); `F9` então pergunta antes de cancelar mesmo assim. Uma execução nova
+enquanto um statement de uma transação aberta ainda roda também pergunta, exceto no MySQL
+e no MariaDB: cancelá-lo aborta a transação no PostgreSQL, e no SQLite interromper uma
+escrita desfaz a transação inteira.
 
 Se a conexão cair (o servidor reiniciou, a rede falhou), a aba fica livre, a mensagem diz
 quando uma transação aberta foi perdida e a próxima execução reconecta.
@@ -306,6 +309,10 @@ rollback antes.
   rodam com `SET autocommit = 0`. Os seus próprios `BEGIN`, `COMMIT`, `ROLLBACK` e
   savepoints valem nos dois modos, e `SET autocommit = …` no MySQL ou no MariaDB troca o
   modo da aba.
+- No SQLite em modo rollback journal (não WAL), o `BEGIN` do modo manual antes de um
+  `SELECT` mantém um lock de leitura no arquivo até o commit ou o rollback, e outros
+  processos não conseguem gravar no banco enquanto isso. Conexões de produção começam no
+  modo manual: encerre a transação com `F7` ou `F8` depois de ler, ou use autocommit.
 - `F7` faz commit e `F8` faz rollback da transação da aba (os dois também estão na
   paleta).
 - No PostgreSQL, statements que não rodam dentro de transação (`VACUUM`,
@@ -382,7 +389,9 @@ editor; as abas de resultado não são salvas na sessão.
   um temporário oculto `.{nome}.part` na mesma pasta e o renomeia no fim; falha ou
   cancelamento o apagam.
 - Quando o resultado não está completo (há mais páginas), "todas as linhas" executa a
-  consulta da aba de novo numa conexão nova e grava todas as linhas em streaming. Ela usa
+  consulta da aba de novo numa conexão nova e grava todas as linhas em streaming. Por ser
+  outra conexão, ela não vê o que a aba mudou e ainda não confirmou (modo manual ou
+  transação aberta). Ela usa
   a conexão que produziu o resultado, mesmo que a aba tenha trocado de conexão depois; se
   essa conexão foi apagada, a exportação falha com um erro. Ela conecta com a mesma senha
   e o mesmo limite de tempo da aba: enquanto conecta, o diálogo mostra `Conectando…` e
@@ -665,8 +674,6 @@ passo de undo.
 - As senhas são apagadas da memória em melhor esforço: o driver do banco guarda as
   próprias cópias enquanto uma conexão existe.
 - A posição de erro do SQLite é de melhor esforço; alguns erros vêm sem ela.
-- Uma aba que ainda está conectando não pode ser cancelada com `F9`: ela espera o
-  servidor responder ou o `connect_timeout_secs` acabar.
 - `COPY … FROM STDIN` / `TO STDOUT` não é suportado (use um arquivo no servidor ou o
   `\copy` do `psql`), nem o `LOAD DATA LOCAL` do MySQL.
 - Sem túnel SSH até o M5: use `ssh -L` e aponte a conexão para `127.0.0.1` (veja

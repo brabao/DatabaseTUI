@@ -228,7 +228,8 @@ and `d` deletes it. In the form, `Tab` / `↓` and `Shift+Tab` / `↑` move betw
 **Test connection** (`Ctrl+T`) connects in the background without saving and shows
 `OK — {product} {version}` or the error under the fields; `Esc` stops a test in progress
 and keeps the form. Connecting never blocks the interface and gives up after
-`connect_timeout_secs` (10 seconds by default, see [Configuration](#configuration)).
+`connect_timeout_secs` (10 seconds by default, see [Configuration](#configuration));
+`F9` on a tab that is still connecting gives up at once.
 
 **Passwords.** dbtui never writes a password to a file, a log, the history or a
 message. With `keyring`, the password is saved in the system keyring (the Secret
@@ -280,8 +281,10 @@ the status bar and the query goes on.
 A new run in a tab whose result still has rows to fetch first cancels that result on the
 server. Inside a PostgreSQL transaction, where a cancel would abort the whole
 transaction, dbtui reads and discards the remaining rows instead (`Discarding the
-result…`); `F9` then asks before cancelling anyway, and so does a new run while a
-statement of an open PostgreSQL transaction is still running.
+result…`); `F9` then asks before cancelling anyway. A new run while a statement of an
+open transaction is still running asks too, except on MySQL and MariaDB: cancelling it
+aborts the transaction on PostgreSQL, and on SQLite interrupting a write rolls the whole
+transaction back.
 
 If the connection drops (the server restarted, the network failed), the tab is free
 again, the message says when an open transaction was lost, and the next run reconnects.
@@ -302,6 +305,10 @@ transaction open asks to commit or roll it back first.
   before the first statement of a run when none is open, and MySQL and MariaDB run with
   `SET autocommit = 0`. Your own `BEGIN`, `COMMIT`, `ROLLBACK` and savepoints work in both
   modes, and `SET autocommit = …` on MySQL or MariaDB switches the tab's mode.
+- On SQLite in rollback-journal mode (not WAL), the `BEGIN` of manual mode before a
+  `SELECT` keeps a read lock on the file until you commit or roll back, and other
+  processes cannot write to the database meanwhile. Production connections start in
+  manual mode: end the transaction with `F7` or `F8` after reading, or use autocommit.
 - `F7` commits and `F8` rolls back the tab's transaction (both are in the palette too).
 - On PostgreSQL, statements that cannot run inside a transaction (`VACUUM`,
   `CREATE INDEX CONCURRENTLY`, `CREATE DATABASE`, `ALTER SYSTEM` and the like) run on
@@ -374,7 +381,9 @@ editor tab; result tabs are not saved in the session.
   The file is written to a hidden `.{name}.part` next to it and renamed at the end;
   failure or cancellation removes it.
 - When the result is not complete (more pages to load), "all rows" runs the tab's
-  query again on a new connection and streams every row to the file. It uses the
+  query again on a new connection and streams every row to the file. Being another
+  connection, it does not see what the tab changed and has not committed yet (manual
+  mode or an open transaction). It uses the
   connection that produced the result, even if the tab was switched to another one
   since; if that connection was deleted, the export fails with an error. It connects
   with the same password and timeout as the tab: while it connects the dialog shows
@@ -649,8 +658,6 @@ settings as a single undo step.
 - Passwords are wiped from memory on a best-effort basis: the database driver keeps its
   own copies while a connection exists.
 - SQLite's error position is best effort; some errors come without one.
-- A tab that is still connecting cannot be cancelled with `F9`: it waits until the
-  server answers or `connect_timeout_secs` runs out.
 - `COPY … FROM STDIN` / `TO STDOUT` is not supported (use a file on the server or
   `\copy` in `psql`), and neither is MySQL's `LOAD DATA LOCAL`.
 - No SSH tunnel until M5: use `ssh -L` and point the connection at `127.0.0.1` (see
