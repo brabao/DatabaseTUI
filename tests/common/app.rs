@@ -101,16 +101,23 @@ impl TestApp {
     /// Like [`TestApp::with_connections_toml`], with passwords going to
     /// `keyring` (a test double) instead of [`TestApp::keyring`].
     pub fn with_keyring(toml: &str, keyring: Arc<dyn SecretStore>) -> TestApp {
-        Self::build_with(Some(toml), Keymap::Standard, Some(keyring))
+        Self::build_with(Some(toml), Keymap::Standard, "", Some(keyring))
+    }
+
+    /// Like [`TestApp::vim`], with the `extra` TOML lines added to the
+    /// fixture connection `c1` (`production = true`, ...).
+    pub fn vim_with(extra: &str) -> TestApp {
+        Self::build_with(None, Keymap::Vim, extra, None)
     }
 
     fn build(custom_toml: Option<&str>, keymap: Keymap) -> TestApp {
-        Self::build_with(custom_toml, keymap, None)
+        Self::build_with(custom_toml, keymap, "", None)
     }
 
     fn build_with(
         custom_toml: Option<&str>,
         keymap: Keymap,
+        extra: &str,
         other_keyring: Option<Arc<dyn SecretStore>>,
     ) -> TestApp {
         i18n::init(Locale::PtBr);
@@ -121,7 +128,7 @@ impl TestApp {
         make_db(&rt, &db);
         let toml = custom_toml.map(str::to_string).unwrap_or_else(|| {
             format!(
-                "[[connection]]\nid = \"c1\"\nname = \"{CONN_NAME}\"\nkind = \"sqlite\"\npath = {:?}\n",
+                "[[connection]]\nid = \"c1\"\nname = \"{CONN_NAME}\"\nkind = \"sqlite\"\npath = {:?}\n{extra}",
                 db.to_str().unwrap()
             )
         });

@@ -17,7 +17,9 @@ use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
 use crate::output::{EntryUpdate, NewEntry, RunStatus};
 use crate::result::{GridOutcome, ResultSet};
+use crate::sql::safety::{destructive, DestructiveReason};
 use crate::sql::{split_statements, statement_at, Dialect};
+use crate::ui::modal::statement_start;
 use crate::ui::result_panel::page_height;
 use crate::ui::statusbar::MessageLevel;
 
@@ -40,16 +42,46 @@ fn statements_to_run(tab: &EditorTab, dialect: Dialect) -> Vec<String> {
     }
 }
 
+/// What the user already agreed to for a run of the active tab, so
+/// [`App::run_active`] does not ask it again.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct RunConsent {
+    /// The statements accepted on the production confirmation
+    /// ([`Modal::ConfirmDestructive`](crate::ui::modal::Modal::ConfirmDestructive)):
+    /// a run of exactly these does not ask; any other run does.
+    pub destructive: Option<Vec<String>>,
+    /// Cancelling the statement running inside an open PostgreSQL
+    /// transaction, which aborts it.
+    pub aborting_tx: bool,
+}
+
+/// The destructive statements of `statements` (under `dialect`), as the
+/// [`Modal::ConfirmDestructive`](crate::ui::modal::Modal::ConfirmDestructive)
+/// lists them.
+fn destructive_items(statements: &[String], dialect: Dialect) -> Vec<(String, DestructiveReason)> {
+    statements
+        .iter()
+        .filter_map(|s| destructive(s, dialect).map(|r| (statement_start(s), r)))
+        .collect()
+}
+
 impl App {
     /// Runs the selection or the statement under the cursor on the active tab.
     pub(super) fn execute(&mut self) {
-        self.run_active(false);
+        self.run_active(RunConsent::default());
     }
 
-    /// [`App::execute`]; `aborting_tx`: the user agreed that cancelling the
-    /// statement running inside an open PostgreSQL transaction aborts it
-    /// (otherwise that asks first).
-    pub(super) fn run_active(&mut self, aborting_tx: bool) {
+    /// [`App::execute`], with what the user already agreed to. The checks,
+    /// in order: a Commit/Rollback awaited refuses the run; on a production
+    /// connection, destructive statements ask first
+    /// ([`Modal::ConfirmDestructive`](crate::ui::modal::Modal::ConfirmDestructive));
+    /// a new run that would cancel a statement running inside an open
+    /// PostgreSQL transaction (aborting it) asks next. The production
+    /// question comes first: it is about what the run does, and the
+    /// other one about the state of the session when it starts, which may
+    /// change while the first dialog is open (it is looked at afresh after
+    /// it).
+    pub(super) fn run_active(&mut self, consent: RunConsent) {
         if self.tx_waits_on(self.tabs.active().id) {
             // Its Commit/Rollback is queued: a run would come first.
             self.refuse_while_busy();
@@ -71,8 +103,20 @@ impl App {
             self.set_status(tr(Msg::NoStatement), MessageLevel::Warning);
             return;
         }
+        // The production confirmation holds only for the statements it
+        // listed (the editor may have changed since, e.g. a late paste).
+        let confirmed = consent.destructive.filter(|c| *c == statements);
+        if cfg.production && confirmed.is_none() {
+            let items = destructive_items(&statements, dialect);
+            if !items.is_empty() {
+                let tab = self.tabs.active().id;
+                self.destructive_run = Some(statements);
+                self.modal = Some(super::Modal::ConfirmDestructive { tab, items });
+                return;
+            }
+        }
         let tab = self.tabs.active();
-        if !aborting_tx
+        if !consent.aborting_tx
             && cfg.kind == DriverKind::Postgres
             && tab.session.is_some()
             && tab.tx == TxState::Open
@@ -83,7 +127,10 @@ impl App {
             self.modal = Some(super::Modal::Confirm {
                 title: tr(Msg::TxCloseTitle).to_string(),
                 message: tr(Msg::RerunAbortsTx).to_string(),
-                on_yes: crate::ui::modal::ModalAction::RunAbortingTx(tab.id),
+                on_yes: crate::ui::modal::ModalAction::RunAbortingTx {
+                    tab: tab.id,
+                    confirmed,
+                },
             });
             return;
         }
@@ -118,6 +165,7 @@ impl App {
             });
         }
         tab.running = Some(run_id);
+        tab.confirmed_run = confirmed;
         tab.fetching = false;
         // The new run's results replace every result tab.
         tab.results.clear();
@@ -920,6 +968,30 @@ mod tests {
     use crate::app::history::HistoryCommand;
     use crate::app::tabs::Tabs;
     use crate::db::types::{Column, TxMode, TxState, Value};
+
+    #[test]
+    fn destructive_items_use_the_dialect() {
+        let statements = [
+            "select 1".to_string(),
+            "delete from t # where id = 1".to_string(),
+            "drop\n  table   t".to_string(),
+        ];
+        // `#` starts a comment only in MySQL.
+        assert_eq!(
+            destructive_items(&statements, Dialect::Mysql),
+            [
+                (
+                    "delete from t # where id = 1".to_string(),
+                    DestructiveReason::DeleteWithoutWhere
+                ),
+                ("drop table t".to_string(), DestructiveReason::Drop),
+            ]
+        );
+        assert_eq!(
+            destructive_items(&statements, Dialect::Postgres),
+            [("drop table t".to_string(), DestructiveReason::Drop)]
+        );
+    }
 
     fn rows(from: i64, n: i64) -> Vec<Vec<Value>> {
         (from..from + n).map(|x| vec![Value::Int(x)]).collect()

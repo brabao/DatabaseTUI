@@ -95,14 +95,16 @@ pub fn classify(sql: &str, dialect: Dialect) -> StatementKind {
 }
 
 /// Classifies a `WITH` query (`rest` holds the significant tokens after
-/// `WITH`): the strongest data-modifying statement (`Delete` > `Update` >
-/// `Insert`) at the start of any CTE body, at any nesting depth; without one,
-/// the main statement after the CTE list, or `Select` when it cannot be found.
+/// `WITH`): the strongest (`Delete` > `Update` > `Insert` > `Select`) of the
+/// data-modifying statements at the start of any CTE body, at any nesting
+/// depth, and the main statement after the CTE list (`Select` when it
+/// cannot be found).
 fn classify_with(sql: &str, rest: Vec<super::Token>) -> StatementKind {
     let rank = |k: StatementKind| match k {
         StatementKind::Delete => 3,
         StatementKind::Update => 2,
-        _ => 1,
+        StatementKind::Insert => 1,
+        _ => 0,
     };
     let mut depth = 0usize;
     let mut prev_open = false;
@@ -139,7 +141,11 @@ fn classify_with(sql: &str, rest: Vec<super::Token>) -> StatementKind {
         }
         prev_open = false;
     }
-    strongest.or(main).unwrap_or(StatementKind::Select)
+    let main = main.unwrap_or(StatementKind::Select);
+    match strongest {
+        Some(k) if rank(k) >= rank(main) => k,
+        _ => main,
+    }
 }
 
 #[cfg(test)]
@@ -481,6 +487,13 @@ mod tests {
             ("WITH x AS (SELECT 1) DELETE FROM t", Delete),
             ("WITH a AS (WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d) SELECT 1", Delete),
             ("WITH x AS (SELECT replace(a, 'b', 'c') FROM t) SELECT * FROM x", Select),
+            // The stronger of the CTE writes and the main statement.
+            ("WITH i AS (INSERT INTO l VALUES (1) RETURNING *) DELETE FROM t", Delete),
+            ("WITH i AS (INSERT INTO l VALUES (1) RETURNING *) UPDATE t SET a = 1", Update),
+            ("WITH u AS (UPDATE t SET a = 1 RETURNING *) DELETE FROM l", Delete),
+            ("WITH d AS (DELETE FROM t RETURNING *) INSERT INTO l SELECT * FROM d", Delete),
+            ("WITH d AS (DELETE FROM t RETURNING *) UPDATE l SET a = 1", Delete),
+            ("WITH i AS (INSERT INTO l VALUES (1) RETURNING *) INSERT INTO m SELECT 1", Insert),
         ] {
             assert_eq!(classify(sql, Dialect::Postgres), want, "{sql}");
         }

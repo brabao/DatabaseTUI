@@ -216,6 +216,9 @@ pub struct App {
     /// The connection form whose save waits for a transaction to end
     /// (`AfterTx::EditConnection`): it comes back if the save is given up.
     tx_form: Option<ConnectionFormState>,
+    /// The statements the open [`Modal::ConfirmDestructive`] asks about:
+    /// its `Enter` runs the tab again with these accepted.
+    destructive_run: Option<Vec<String>>,
 }
 
 impl App {
@@ -355,6 +358,7 @@ impl App {
             tx_wait: None,
             tx_resume: None,
             tx_form: None,
+            destructive_run: None,
         };
         for (msg, level) in startup {
             app.append_status(msg, level);
@@ -974,6 +978,11 @@ impl App {
             ModalOutcome::Close if matches!(self.modal, Some(Modal::TxClose { .. })) => {
                 self.tx_close_cancelled();
             }
+            ModalOutcome::Close if matches!(self.modal, Some(Modal::ConfirmDestructive { .. })) => {
+                self.modal = None;
+                self.destructive_run = None;
+                self.set_status(tr(Msg::RunCancelledByUser), MessageLevel::Warning);
+            }
             ModalOutcome::TxCommit => return self.tx_close_chosen(true),
             ModalOutcome::TxRollback => return self.tx_close_chosen(false),
             ModalOutcome::Close => {
@@ -996,9 +1005,21 @@ impl App {
                     }
                     ModalAction::Export(req) => self.start_export(req),
                     ModalAction::AbortTx(id) => self.abort_tx(id),
-                    ModalAction::RunAbortingTx(id) => {
-                        if self.tabs.active().id == id {
-                            self.run_active(true);
+                    ModalAction::RunAbortingTx { tab, confirmed } => {
+                        if self.tabs.active().id == tab {
+                            self.run_active(exec::RunConsent {
+                                destructive: confirmed,
+                                aborting_tx: true,
+                            });
+                        }
+                    }
+                    ModalAction::RunDestructive(tab) => {
+                        let confirmed = self.destructive_run.take();
+                        if self.tabs.active().id == tab {
+                            self.run_active(exec::RunConsent {
+                                destructive: confirmed,
+                                aborting_tx: false,
+                            });
                         }
                     }
                 }
