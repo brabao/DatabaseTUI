@@ -61,7 +61,7 @@ pub(super) struct RunConsent {
 fn destructive_items(statements: &[String], dialect: Dialect) -> Vec<(String, DestructiveReason)> {
     statements
         .iter()
-        .filter_map(|s| destructive(s, dialect).map(|r| (statement_start(s), r)))
+        .filter_map(|s| destructive(s, dialect).map(|r| (statement_start(s, dialect), r)))
         .collect()
 }
 
@@ -974,7 +974,7 @@ mod tests {
         let statements = [
             "select 1".to_string(),
             "delete from t # where id = 1".to_string(),
-            "drop\n  table   t".to_string(),
+            "-- old\ndrop\n  table   t".to_string(),
         ];
         // `#` starts a comment only in MySQL.
         assert_eq!(

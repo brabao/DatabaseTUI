@@ -660,11 +660,21 @@ const STATEMENT_START_CHARS: usize = 60;
 /// Width of the [`Modal::ConfirmDestructive`] (the minimum terminal width).
 const DESTRUCTIVE_WIDTH: u16 = 80;
 
-/// The start of `sql` as the [`Modal::ConfirmDestructive`] shows it: on one
-/// line (each run of whitespace, line breaks included, becomes one space),
-/// cut to its first 60 characters, with `…` when cut.
-pub fn statement_start(sql: &str) -> String {
-    let line = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+/// The start of `sql` as the [`Modal::ConfirmDestructive`] shows it: past
+/// the comments before the statement (lexed with `dialect`), on one line
+/// (each run of whitespace, line breaks included, becomes one space), cut
+/// to its first 60 characters, with `…` when cut.
+pub fn statement_start(sql: &str, dialect: Dialect) -> String {
+    let from = crate::sql::tokenize(sql, dialect)
+        .into_iter()
+        .find(|t| {
+            !matches!(
+                t.kind,
+                crate::sql::TokenKind::Whitespace | crate::sql::TokenKind::Comment
+            )
+        })
+        .map_or(sql.len(), |t| t.start);
+    let line = sql[from..].split_whitespace().collect::<Vec<_>>().join(" ");
     let mut chars = line.chars();
     let mut out: String = chars.by_ref().take(STATEMENT_START_CHARS).collect();
     if chars.next().is_some() {
@@ -3044,17 +3054,29 @@ mod tests {
 
     #[test]
     fn statement_start_is_one_line_and_char_safe() {
+        let pg = Dialect::Postgres;
         assert_eq!(
-            statement_start("delete\n  from\tcustomers\r\n"),
+            statement_start("delete\n  from\tcustomers\r\n", pg),
             "delete from customers"
         );
         let long = format!("update t set name = '{}'", "ç".repeat(80));
-        let start = statement_start(&long);
+        let start = statement_start(&long, pg);
         assert_eq!(start.chars().count(), 61);
         assert!(start.starts_with("update t set name = 'ççç"));
         assert!(start.ends_with("ç…"));
         let exact = "a".repeat(60);
-        assert_eq!(statement_start(&exact), exact);
+        assert_eq!(statement_start(&exact, pg), exact);
+        // Leading comments are skipped, later ones kept.
+        let commented = format!(
+            "-- {}\n/* clean up */ drop table t /* old */",
+            "x".repeat(70)
+        );
+        assert_eq!(statement_start(&commented, pg), "drop table t /* old */");
+        assert_eq!(
+            statement_start("# note\ntruncate t", Dialect::Mysql),
+            "truncate t"
+        );
+        assert_eq!(statement_start("-- only a comment", pg), "");
     }
 
     #[test]
@@ -3071,7 +3093,8 @@ mod tests {
         let text = render(&m, &[]);
         assert!(text.contains(tr(Msg::ProductionTitle)), "{text}");
         assert!(text.contains(tr(Msg::ConfirmHint)), "{text}");
-        assert!(text.contains("drop table t9 — DROP"), "{text}");
+        let drop = tr(DestructiveReason::Drop.msg());
+        assert!(text.contains(&format!("drop table t9 — {drop}")), "{text}");
         assert!(!text.contains("drop table t10"), "{text}");
         assert!(!text.contains("delete from customers"), "{text}");
         assert!(
