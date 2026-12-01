@@ -435,6 +435,9 @@ impl App {
                 let Some(job) = self.exports.remove(&id) else {
                     return;
                 };
+                if let Some(conn) = &job.conn {
+                    self.drop_unverified_password(conn, &error);
+                }
                 if job.handle.is_cancelled() {
                     // Cancelled while the attempt was failing anyway.
                     self.set_status(tr(Msg::ExportCancelled), MessageLevel::Warning);

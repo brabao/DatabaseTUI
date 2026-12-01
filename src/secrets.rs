@@ -8,6 +8,13 @@
 //! keyring is switched off for the rest of the process and passwords live
 //! in memory only; [`Secrets::take_unavailable_notice`] tells the UI once.
 //!
+//! A connection may also have SSH secrets (the tunnel's password and its
+//! key's passphrase). Each is bound to an owner (`user@host:port` of the
+//! SSH server, or the key's canonical path) and only handed out for that
+//! owner. In the keyring they live next to the database password, under the
+//! users `{conn_id}:ssh-password` and `{conn_id}:ssh-passphrase`, as the
+//! text `dbtui-ssh-v1\n{owner}\n{secret}`.
+//!
 //! Best effort only: the bytes are wiped when a [`Secret`] is dropped, but
 //! copies made elsewhere (the keyring backends, the drivers' connection
 //! options) are out of reach.
@@ -25,8 +32,87 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 /// for the user to unlock the keyring).
 pub const KEYRING_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The keyring service name; the keyring user is the connection id.
+/// The keyring service name; the keyring user is the connection id (and
+/// `{conn_id}:ssh-password` or `{conn_id}:ssh-passphrase` for the SSH
+/// secrets).
 pub const KEYRING_SERVICE: &str = "databasetui";
+
+/// First line of an SSH secret's keyring value.
+const SSH_VALUE_TAG: &str = "dbtui-ssh-v1";
+
+/// Which SSH secret of a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SshSecretKind {
+    /// The SSH server's password (owner: `user@host:port`).
+    Password,
+    /// The private key's passphrase (owner: the key's canonical path).
+    Passphrase,
+}
+
+impl SshSecretKind {
+    /// The keyring user holding this secret of connection `conn_id`.
+    fn keyring_user(self, conn_id: &str) -> String {
+        match self {
+            SshSecretKind::Password => format!("{conn_id}:ssh-password"),
+            SshSecretKind::Passphrase => format!("{conn_id}:ssh-passphrase"),
+        }
+    }
+}
+
+/// The keyring value of an SSH secret: `dbtui-ssh-v1\n{owner}\n{secret}`,
+/// built in one buffer of the final size so no partial copy is left behind.
+fn ssh_value(owner: &str, s: &Secret) -> Secret {
+    let mut text = String::with_capacity(SSH_VALUE_TAG.len() + owner.len() + s.expose().len() + 2);
+    text.push_str(SSH_VALUE_TAG);
+    text.push('\n');
+    text.push_str(owner);
+    text.push('\n');
+    text.push_str(s.expose());
+    Secret::new(text)
+}
+
+/// The secret in an SSH keyring value when it belongs to `owner`; `None`
+/// when the owner differs or the value does not follow the format.
+fn ssh_secret_for(value: &Secret, owner: &str) -> Option<Secret> {
+    let rest = value
+        .expose()
+        .strip_prefix(SSH_VALUE_TAG)?
+        .strip_prefix('\n')?;
+    let (stored_owner, secret) = rest.split_once('\n')?;
+    (stored_owner == owner).then(|| Secret::new(secret.to_owned()))
+}
+
+/// Which secrets of a connection a forget drops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// The database password and the SSH secrets.
+    All,
+    /// The database password only.
+    Database,
+    /// The SSH secrets only.
+    Ssh,
+}
+
+impl Scope {
+    /// The keyring users of connection `conn_id` in this scope.
+    fn keyring_users(self, conn_id: &str) -> Vec<String> {
+        let ssh =
+            [SshSecretKind::Password, SshSecretKind::Passphrase].map(|k| k.keyring_user(conn_id));
+        match self {
+            Scope::All => std::iter::once(conn_id.to_owned()).chain(ssh).collect(),
+            Scope::Database => vec![conn_id.to_owned()],
+            Scope::Ssh => ssh.to_vec(),
+        }
+    }
+}
+
+/// Where an SSH secret is kept in memory.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SshKey {
+    conn_id: String,
+    kind: SshSecretKind,
+    owner: String,
+}
 
 /// A password. `Debug` and `Display` print `***`, and the text is wiped
 /// from memory on drop. There is deliberately no `Clone`: a copy is made
@@ -143,8 +229,11 @@ impl SecretError {
     }
 }
 
-/// A password store keyed by connection id. Calls may block (the OS
-/// keyring does I/O), so they are only made from `spawn_blocking`.
+/// A password store keyed by keyring user: the connection id for the
+/// database password, `{conn_id}:ssh-password` and
+/// `{conn_id}:ssh-passphrase` for the SSH secrets (see [`Secrets`]). Calls
+/// may block (the OS keyring does I/O), so they are only made from
+/// `spawn_blocking`.
 pub trait SecretStore: Send + Sync {
     /// The password saved for `conn_id`, if any.
     fn get(&self, conn_id: &str) -> Result<Option<Secret>, SecretError>;
@@ -212,9 +301,9 @@ impl SecretStore for MemorySecretStore {
 
 /// The OS keyring: the Secret Service on Linux (pure Rust over D-Bus), the
 /// login keychain on macOS, and always [`SecretError::Unavailable`]
-/// elsewhere. Entries use the service [`KEYRING_SERVICE`] and the
-/// connection id as user. Creating one does no I/O: the backend connects on
-/// first use.
+/// elsewhere. Entries use the service [`KEYRING_SERVICE`] and the keyring
+/// user given (see [`SecretStore`]). Creating one does no I/O: the backend
+/// connects on first use.
 #[derive(Default)]
 pub struct KeyringStore {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -333,15 +422,20 @@ pub struct Secrets {
 
 struct Inner {
     memory: MemorySecretStore,
-    /// Bumped by every `forget` of a connection id. A `lookup` or `store`
-    /// that started before a `forget` sees a newer generation and does not
-    /// bring the password back (in memory or in the keyring). Locked
-    /// before `memory` whenever both are held.
+    /// SSH secrets kept in memory, by connection, kind and owner (the
+    /// intermediate hops of a `ProxyJump` are only ever here).
+    ssh_memory: Mutex<HashMap<SshKey, Secret>>,
+    /// Bumped by every forget of a connection id (of any of its secrets,
+    /// database or SSH). A lookup or store that started before a forget
+    /// sees a newer generation and does not bring the secret back (in
+    /// memory or in the keyring). Locked before `memory` and `ssh_memory`
+    /// whenever both are held.
     generations: Mutex<HashMap<String, u64>>,
-    /// Per connection id: the sequence number of the last `store` and the
-    /// lock its keyring write takes. Writes of one id run one at a time and
-    /// a store that is no longer the last one skips its write, so an older
-    /// password never overwrites (or deletes) a newer one.
+    /// Per keyring user (see [`KEYRING_SERVICE`]): the sequence number of
+    /// the last store and the lock its keyring write takes. Writes of one
+    /// user run one at a time and a store that is no longer the last one
+    /// skips its write, so an older secret never overwrites (or deletes) a
+    /// newer one.
     writes: Mutex<HashMap<String, WriteSlot>>,
     keyring: Arc<dyn SecretStore>,
     /// Set after the first failed keyring call; the keyring is not called
@@ -368,6 +462,7 @@ impl Secrets {
         Secrets {
             inner: Arc::new(Inner {
                 memory: MemorySecretStore::new(),
+                ssh_memory: Mutex::new(HashMap::new()),
                 generations: Mutex::new(HashMap::new()),
                 writes: Mutex::new(HashMap::new()),
                 keyring,
@@ -421,9 +516,10 @@ impl Secrets {
     /// password still stays in memory for this process; with the keyring
     /// switched off this reports [`SecretError::Unavailable`]. When the id
     /// is forgotten before the write, nothing is written; when that happens
-    /// during the write, the entry is deleted again. Stores of one id write
-    /// one at a time, and a store overtaken by a newer one of the same id
-    /// writes nothing: the keyring ends with the newest password.
+    /// during the write, the entry is deleted again (even when the write
+    /// lands after its timeout). Stores of one id write one at a time, and
+    /// a store overtaken by a newer one of the same id writes nothing: the
+    /// keyring ends with the newest password.
     pub fn store(
         &self,
         conn_id: &str,
@@ -435,9 +531,108 @@ impl Secrets {
             self.inner.memory.insert(conn_id, s);
             gens.get(conn_id).copied().unwrap_or(0)
         };
+        self.write_keyring(conn_id, conn_id.to_owned(), copy, generation)
+    }
+
+    /// The SSH secret `kind` of connection `conn_id` for `owner`: from
+    /// memory, else from the keyring when the entry there belongs to
+    /// `owner` (then kept in memory). `Ok(None)` when neither has one for
+    /// that owner, when the keyring value does not follow the format, or
+    /// when the keyring was switched off earlier. Keyring failures and
+    /// forgets behave as in [`Secrets::lookup`].
+    pub async fn ssh_lookup(
+        &self,
+        conn_id: &str,
+        kind: SshSecretKind,
+        owner: &str,
+    ) -> Result<Option<Secret>, SecretError> {
+        let key = SshKey {
+            conn_id: conn_id.to_owned(),
+            kind,
+            owner: owner.to_owned(),
+        };
+        if let Some(s) = self.ssh_memory().get(&key).map(Secret::duplicate) {
+            return Ok(Some(s));
+        }
+        if self.keyring_unavailable() {
+            return Ok(None);
+        }
+        let generation = self.generation(conn_id);
+        let user = kind.keyring_user(conn_id);
+        let found = self.keyring_call(move |k| k.get(&user)).await?;
+        let Some(secret) = found.and_then(|v| ssh_secret_for(&v, owner)) else {
+            return Ok(None);
+        };
+        let gens = self.generations();
+        if gens.get(conn_id).copied().unwrap_or(0) != generation {
+            return Ok(None);
+        }
+        // A secret stored or remembered meanwhile is newer: keep it.
+        let kept = self.ssh_memory().entry(key).or_insert(secret).duplicate();
+        Ok(Some(kept))
+    }
+
+    /// Keeps the SSH secret `kind` of `conn_id` for `owner` in memory only
+    /// (an `ask` secret, an intermediate hop, or one not verified yet).
+    /// Never blocks.
+    pub fn ssh_remember(&self, conn_id: &str, kind: SshSecretKind, owner: &str, s: Secret) {
+        self.ssh_memory().insert(
+            SshKey {
+                conn_id: conn_id.to_owned(),
+                kind,
+                owner: owner.to_owned(),
+            },
+            s,
+        );
+    }
+
+    /// Keeps the SSH secret `kind` of `conn_id` for `owner` in memory at
+    /// once and returns the future that saves it, with its owner, in the
+    /// keyring entry of that kind (replacing the one there). It behaves
+    /// like [`Secrets::store`], sharing the connection's forgets. An owner
+    /// containing a new line is never written: the secret stays in memory
+    /// and the future does nothing.
+    pub fn ssh_store(
+        &self,
+        conn_id: &str,
+        kind: SshSecretKind,
+        owner: &str,
+        s: Secret,
+    ) -> impl Future<Output = Result<(), SecretError>> + Send + 'static {
+        let value = (!owner.contains('\n')).then(|| ssh_value(owner, &s));
+        let generation = {
+            let gens = self.generations();
+            self.ssh_remember(conn_id, kind, owner, s);
+            gens.get(conn_id).copied().unwrap_or(0)
+        };
+        let write =
+            value.map(|v| self.write_keyring(conn_id, kind.keyring_user(conn_id), v, generation));
+        async move {
+            match write {
+                Some(write) => write.await,
+                None => Ok(()),
+            }
+        }
+    }
+
+    /// Writes `value` to the keyring as `user` (an entry of connection
+    /// `conn_id`), unless a newer store of `user` came after it or the
+    /// connection was forgotten since `generation`. The generation is
+    /// checked again inside the keyring call, right before and right after
+    /// the write: a write that starts late writes nothing, and one that
+    /// lands after a forget (even after its own timeout, when the keyring
+    /// is already switched off and the forget sent no delete) is deleted
+    /// again.
+    fn write_keyring(
+        &self,
+        conn_id: &str,
+        user: String,
+        value: Secret,
+        generation: u64,
+    ) -> impl Future<Output = Result<(), SecretError>> + Send + 'static {
         let (seq, lock) = {
             let mut writes = self.writes();
-            let slot = writes.entry(conn_id.to_owned()).or_default();
+            let slot = writes.entry(user.clone()).or_default();
             slot.last += 1;
             (slot.last, slot.lock.clone())
         };
@@ -445,8 +640,8 @@ impl Secrets {
         let id = conn_id.to_owned();
         async move {
             let _turn = lock.lock_owned().await;
-            if this.last_write(&id) != seq || this.generation(&id) != generation {
-                // A newer store (already in memory) writes, or the password
+            if this.last_write(&user) != seq || this.generation(&id) != generation {
+                // A newer store (already in memory) writes, or the secret
                 // was forgotten.
                 return Ok(());
             }
@@ -455,40 +650,97 @@ impl Secrets {
                     "switched off after an earlier failure".into(),
                 ));
             }
-            let key = id.clone();
-            let result = this.keyring_call(move |k| k.set(&key, &copy)).await;
+            let check = this.clone();
+            let conn = id.clone();
+            let result = this
+                .keyring_call(move |k| {
+                    if check.generation(&conn) != generation {
+                        return Ok(());
+                    }
+                    let written = k.set(&user, &value);
+                    if check.generation(&conn) != generation {
+                        // Forgotten while writing: the forget's delete may
+                        // have run first, or not at all.
+                        let _ = k.delete(&user);
+                    }
+                    written
+                })
+                .await;
             if this.generation(&id) != generation {
-                // Forgotten while writing: the delete may have run first.
-                let key = id.clone();
-                let _ = this.keyring_call(move |k| k.delete(&key)).await;
                 return Ok(());
             }
             result
         }
     }
 
-    /// Drops the password from memory at once and returns the future that
-    /// deletes it from the keyring (keyring errors are ignored). Lookups
-    /// and stores of `conn_id` still running never bring it back.
+    /// Drops every secret of the connection (its database password and
+    /// its SSH secrets) from memory at once and returns the future that
+    /// deletes them from the keyring (keyring errors are ignored). Lookups
+    /// and stores of `conn_id` still running never bring them back.
     pub fn forget(&self, conn_id: &str) -> impl Future<Output = ()> + Send + 'static {
-        self.forget_in_memory(conn_id);
+        self.forget_scope(conn_id, Scope::All)
+    }
+
+    /// Like [`Secrets::forget`], for the database password only.
+    pub fn forget_password(&self, conn_id: &str) -> impl Future<Output = ()> + Send + 'static {
+        self.forget_scope(conn_id, Scope::Database)
+    }
+
+    /// Like [`Secrets::forget`], for the SSH secrets only (both kinds,
+    /// every owner).
+    pub fn forget_ssh(&self, conn_id: &str) -> impl Future<Output = ()> + Send + 'static {
+        self.forget_scope(conn_id, Scope::Ssh)
+    }
+
+    /// Drops the database password from memory only (connections whose
+    /// password is never in the keyring). Like [`Secrets::forget`], lookups
+    /// and stores still running never bring it back. Never blocks.
+    pub fn forget_in_memory(&self, conn_id: &str) {
+        self.forget_memory(conn_id, Scope::Database);
+    }
+
+    /// Like [`Secrets::forget_in_memory`], for the SSH secrets.
+    pub fn forget_ssh_in_memory(&self, conn_id: &str) {
+        self.forget_memory(conn_id, Scope::Ssh);
+    }
+
+    fn forget_scope(
+        &self,
+        conn_id: &str,
+        scope: Scope,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        self.forget_memory(conn_id, scope);
         let this = self.clone();
-        let id = conn_id.to_owned();
+        let users = scope.keyring_users(conn_id);
         async move {
             if this.keyring_unavailable() {
                 return;
             }
-            let _ = this.keyring_call(move |k| k.delete(&id)).await;
+            let _ = this
+                .keyring_call(move |k| users.iter().try_for_each(|u| k.delete(u)))
+                .await;
         }
     }
 
-    /// Drops the password from memory only (connections whose password is
-    /// never in the keyring). Like [`Secrets::forget`], lookups and stores
-    /// still running never bring it back. Never blocks.
-    pub fn forget_in_memory(&self, conn_id: &str) {
+    /// Bumps the generation of `conn_id` and drops its secrets in `scope`
+    /// from memory.
+    fn forget_memory(&self, conn_id: &str, scope: Scope) {
         let mut gens = self.generations();
         *gens.entry(conn_id.to_owned()).or_insert(0) += 1;
-        self.inner.memory.remove(conn_id);
+        if scope != Scope::Ssh {
+            self.inner.memory.remove(conn_id);
+        }
+        if scope != Scope::Database {
+            self.ssh_memory().retain(|k, _| k.conn_id != conn_id);
+        }
+    }
+
+    fn ssh_memory(&self) -> MutexGuard<'_, HashMap<SshKey, Secret>> {
+        // The map is valid after any panic (each operation is one call).
+        self.inner
+            .ssh_memory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     fn generations(&self) -> MutexGuard<'_, HashMap<String, u64>> {
@@ -499,9 +751,9 @@ impl Secrets {
             .unwrap_or_else(|e| e.into_inner())
     }
 
-    /// How many times the password of `conn_id` was forgotten. A caller
-    /// holding on to a password can compare it later to learn that the
-    /// password was forgotten meanwhile.
+    /// How many times secrets of `conn_id` (its database password or its
+    /// SSH secrets) were forgotten. A caller holding on to a secret can
+    /// compare it later to learn that it was forgotten meanwhile.
     pub fn generation(&self, conn_id: &str) -> u64 {
         self.generations().get(conn_id).copied().unwrap_or(0)
     }
@@ -511,9 +763,9 @@ impl Secrets {
         self.inner.writes.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Sequence number of the last `store` of `conn_id`.
-    fn last_write(&self, conn_id: &str) -> u64 {
-        self.writes().get(conn_id).map_or(0, |w| w.last)
+    /// Sequence number of the last store of keyring user `user`.
+    fn last_write(&self, user: &str) -> u64 {
+        self.writes().get(user).map_or(0, |w| w.last)
     }
 
     /// Whether the keyring was switched off (a call failed or timed out).
@@ -1043,6 +1295,206 @@ mod tests {
             Some("two")
         );
         assert_eq!(fake.calls(), 1, "the overtaken store skipped its write");
+    }
+
+    fn keyring_value(fake: &FakeKeyring, user: &str) -> Option<String> {
+        fake.map.lock().unwrap().get(user).cloned()
+    }
+
+    #[tokio::test]
+    async fn ssh_owner_must_match() {
+        use SshSecretKind::{Passphrase, Password};
+        let fake = Arc::new(FakeKeyring::default());
+        let secrets = Secrets::new(fake.clone());
+        secrets
+            .ssh_store("c", Password, "u@a:22", Secret::new("x".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            keyring_value(&fake, "c:ssh-password").as_deref(),
+            Some("dbtui-ssh-v1\nu@a:22\nx")
+        );
+        assert_eq!(
+            exposed(secrets.ssh_lookup("c", Password, "u@b:22").await),
+            None
+        );
+        assert_eq!(
+            exposed(secrets.ssh_lookup("c", Password, "u@a:22").await).as_deref(),
+            Some("x")
+        );
+        assert_eq!(
+            exposed(secrets.ssh_lookup("c", Passphrase, "u@a:22").await),
+            None
+        );
+        assert_eq!(
+            exposed(secrets.lookup("c").await),
+            None,
+            "not a DB password"
+        );
+
+        // A new process reads the owner back from the keyring.
+        let fresh = Secrets::new(fake.clone());
+        assert_eq!(
+            exposed(fresh.ssh_lookup("c", Password, "u@b:22").await),
+            None
+        );
+        assert_eq!(
+            exposed(fresh.ssh_lookup("c", Password, "u@a:22").await).as_deref(),
+            Some("x")
+        );
+
+        // Values that do not follow the format are absent.
+        for junk in ["lixo", "dbtui-ssh-v1\nu@a:22", "dbtui-ssh-v2\nu@a:22\nx"] {
+            let secrets = Secrets::new(Arc::new(FakeKeyring::with("c:ssh-password", junk)));
+            assert_eq!(
+                exposed(secrets.ssh_lookup("c", Password, "u@a:22").await),
+                None,
+                "{junk:?}"
+            );
+            assert!(!secrets.keyring_unavailable());
+        }
+
+        // A secret may hold new lines; an owner never does.
+        secrets
+            .ssh_store("d", Passphrase, "/k/id", Secret::new("a\nb".into()))
+            .await
+            .unwrap();
+        let fresh = Secrets::new(fake.clone());
+        assert_eq!(
+            exposed(fresh.ssh_lookup("d", Passphrase, "/k/id").await).as_deref(),
+            Some("a\nb")
+        );
+        secrets
+            .ssh_store("e", Password, "u@a\n:22", Secret::new("y".into()))
+            .await
+            .unwrap();
+        assert_eq!(keyring_value(&fake, "e:ssh-password"), None);
+        assert_eq!(
+            exposed(secrets.ssh_lookup("e", Password, "u@a\n:22").await).as_deref(),
+            Some("y"),
+            "kept in memory only"
+        );
+
+        // `ssh_remember` never touches the keyring.
+        let before = fake.calls();
+        secrets.ssh_remember("f", Password, "u@h:22", Secret::new("z".into()));
+        assert_eq!(fake.calls(), before);
+        assert_eq!(
+            exposed(secrets.ssh_lookup("f", Password, "u@h:22").await).as_deref(),
+            Some("z")
+        );
+        assert_eq!(fake.calls(), before, "answered from memory");
+    }
+
+    #[tokio::test]
+    async fn ssh_entries_named_and_forgotten() {
+        use SshSecretKind::{Passphrase, Password};
+        let fake = Arc::new(FakeKeyring::default());
+        let secrets = Secrets::new(fake.clone());
+        let store_all = || async {
+            secrets.store("c", Secret::new("db".into())).await.unwrap();
+            secrets
+                .ssh_store("c", Password, "u@h:22", Secret::new("pw".into()))
+                .await
+                .unwrap();
+            secrets
+                .ssh_store("c", Passphrase, "/k/id", Secret::new("pp".into()))
+                .await
+                .unwrap();
+        };
+        let users = |fake: &FakeKeyring| {
+            let mut v: Vec<String> = fake.map.lock().unwrap().keys().cloned().collect();
+            v.sort();
+            v
+        };
+        store_all().await;
+        assert_eq!(users(&fake), ["c", "c:ssh-passphrase", "c:ssh-password"]);
+
+        // `forget_ssh` leaves the database password alone.
+        secrets.forget_ssh("c").await;
+        assert_eq!(users(&fake), ["c"]);
+        assert_eq!(
+            secrets
+                .recall("c")
+                .map(|s| s.expose().to_owned())
+                .as_deref(),
+            Some("db")
+        );
+        assert_eq!(
+            exposed(secrets.ssh_lookup("c", Password, "u@h:22").await),
+            None
+        );
+
+        // `forget` drops all three.
+        store_all().await;
+        secrets.forget("c").await;
+        assert!(users(&fake).is_empty(), "{:?}", users(&fake));
+        assert!(secrets.recall("c").is_none());
+        assert_eq!(
+            exposed(secrets.ssh_lookup("c", Passphrase, "/k/id").await),
+            None
+        );
+
+        // The memory-only variants never touch the keyring.
+        store_all().await;
+        let before = fake.calls();
+        secrets.forget_ssh_in_memory("c");
+        assert_eq!(fake.calls(), before);
+        assert_eq!(users(&fake).len(), 3);
+        // (The keyring still has it, so a lookup finds it there again.)
+        assert_eq!(
+            exposed(secrets.ssh_lookup("c", Password, "u@h:22").await).as_deref(),
+            Some("pw")
+        );
+    }
+
+    #[tokio::test]
+    async fn ssh_store_waits_for_forget_like_store() {
+        let fake = Arc::new(FakeKeyring::default());
+        let secrets = Secrets::new(fake.clone());
+        let store = secrets.ssh_store(
+            "c",
+            SshSecretKind::Password,
+            "u@h:22",
+            Secret::new("pw".into()),
+        );
+        // A forget of the database password alone counts too: one
+        // generation per connection.
+        secrets.forget_in_memory("c");
+        store.await.unwrap();
+        assert_eq!(keyring_value(&fake, "c:ssh-password"), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_store_after_forget_is_dropped() {
+        let (release, gate) = mpsc::channel();
+        let fake = Arc::new(FakeKeyring {
+            set_gate: Some(Mutex::new(gate)),
+            ..FakeKeyring::default()
+        });
+        let secrets = Secrets::new(fake.clone());
+        let store = tokio::spawn(secrets.store("a", Secret::new("p".into())));
+        while fake.calls() == 0 {
+            tokio::task::yield_now().await;
+        }
+        // The write hangs past the timeout: the keyring is switched off.
+        tokio::time::advance(KEYRING_TIMEOUT).await;
+        let result = store.await.unwrap();
+        assert!(matches!(result, Err(SecretError::Timeout)), "{result:?}");
+        assert!(secrets.keyring_unavailable());
+        // Forgotten while the keyring is off: no delete is sent...
+        secrets.forget("a").await;
+        assert_eq!(fake.calls(), 1);
+        // ...and then the write lands after all.
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while (fake.calls() < 2 || keyring_value(&fake, "a").is_some())
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(keyring_value(&fake, "a"), None, "the late write was undone");
+        assert!(secrets.recall("a").is_none());
     }
 
     #[test]

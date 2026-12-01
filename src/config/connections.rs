@@ -42,6 +42,15 @@ impl ConnectionConfig {
             TxDefault::Default => TxMode::Auto,
         }
     }
+
+    /// The SSH tunnel of this connection; `None` for direct and SQLite
+    /// connections.
+    pub fn ssh(&self) -> Option<&SshParams> {
+        match &self.params {
+            ConnectionParams::Network { ssh, .. } => ssh.as_ref(),
+            ConnectionParams::Sqlite { .. } => None,
+        }
+    }
 }
 
 /// Where a network connection's password comes from. The password itself is
@@ -121,7 +130,33 @@ pub enum ConnectionParams {
         /// Extra CA certificate (PEM) trusted by the `verify-*` modes.
         #[serde(default)]
         tls_ca: Option<PathBuf>,
+        /// SSH tunnel to reach the server through, if any (a
+        /// `[connection.ssh]` subtable; absent from files without one).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ssh: Option<SshParams>,
     },
+}
+
+/// The SSH tunnel of a network connection: the `[connection.ssh]` table.
+/// The database `host` and `port` are then seen from the SSH server. The
+/// optional fields override `~/.ssh/config`, like `ssh -l user -p port -i
+/// key host`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshParams {
+    /// A `~/.ssh/config` alias, a host name or an address.
+    pub host: String,
+    /// SSH user name (overrides the config).
+    #[serde(default)]
+    pub user: Option<String>,
+    /// SSH port (overrides the config).
+    #[serde(default)]
+    pub port: Option<u16>,
+    /// Private key tried before the config's `IdentityFile`s.
+    #[serde(default)]
+    pub identity_file: Option<PathBuf>,
+    /// Where the SSH password and the key passphrase come from.
+    #[serde(default)]
+    pub secrets: PasswordMode,
 }
 
 /// On-disk shape of `connections.toml`.
@@ -388,6 +423,7 @@ user = "me"
                 password: PasswordMode::Keyring,
                 tls: TlsMode::Prefer,
                 tls_ca: None,
+                ssh: None,
             },
         }
     }
@@ -403,6 +439,7 @@ user = "me"
             password: PasswordMode::Ask,
             tls: TlsMode::VerifyFull,
             tls_ca: Some("/x/ca.pem".into()),
+            ssh: None,
         };
         let file = File {
             connection: vec![c.clone()],
@@ -429,6 +466,80 @@ user = "me"
                 ..
             }
         ));
+    }
+
+    /// The `[connection.ssh]` example of the design (§6.3).
+    const SSH_TOML: &str = r#"
+[[connection]]
+id = "s"
+name = "7lagoas"
+kind = "mysql"
+host = "db"
+port = 3306
+user = "app"
+password = "keyring"
+
+[connection.ssh]
+host = "tunel-7lagoas-db"
+secrets = "keyring"
+"#;
+
+    #[test]
+    fn ssh_block_round_trips() {
+        let file: File = toml::from_str(SSH_TOML).unwrap();
+        let conn = &file.connection[0];
+        assert_eq!(
+            conn.ssh(),
+            Some(&SshParams {
+                host: "tunel-7lagoas-db".into(),
+                user: None,
+                port: None,
+                identity_file: None,
+                secrets: PasswordMode::Keyring,
+            })
+        );
+        assert!(matches!(
+            conn.params,
+            ConnectionParams::Network { port: 3306, .. }
+        ));
+        let text = toml::to_string(&file).unwrap();
+        assert!(text.contains("[connection.ssh]"), "{text}");
+        let again: File = toml::from_str(&text).unwrap();
+        assert_eq!(again.connection, file.connection);
+
+        // Every field set, including a non-default secrets mode.
+        let mut full = file.connection[0].clone();
+        if let ConnectionParams::Network { ssh, .. } = &mut full.params {
+            *ssh = Some(SshParams {
+                host: "bastion".into(),
+                user: Some("srvmgf".into()),
+                port: Some(22222),
+                identity_file: Some("~/.ssh/id_ed25519".into()),
+                secrets: PasswordMode::Ask,
+            });
+        }
+        let file = File {
+            connection: vec![full.clone(), sqlite_conn("x")],
+        };
+        let text = toml::to_string(&file).unwrap();
+        assert!(text.contains("secrets = \"ask\""), "{text}");
+        let again: File = toml::from_str(&text).unwrap();
+        assert_eq!(again.connection, file.connection);
+        assert_eq!(again.connection[1].ssh(), None);
+    }
+
+    #[test]
+    fn no_ssh_block_unchanged() {
+        let file: File = toml::from_str(OLD_TOML).unwrap();
+        assert_eq!(file.connection[1].ssh(), None);
+        assert!(matches!(
+            file.connection[1].params,
+            ConnectionParams::Network { ssh: None, .. }
+        ));
+        let text = toml::to_string(&file).unwrap();
+        assert!(!text.contains("ssh"), "{text}");
+        let again: File = toml::from_str(&text).unwrap();
+        assert_eq!(again.connection, file.connection);
     }
 
     #[test]

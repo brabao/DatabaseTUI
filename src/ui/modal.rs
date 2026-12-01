@@ -326,6 +326,8 @@ impl ConnectionFormState {
                 password,
                 tls,
                 tls_ca,
+                // The form has no SSH fields yet: saving it drops the tunnel.
+                ssh: _,
             } => {
                 f.host = host.clone();
                 f.port = port.to_string();
@@ -430,6 +432,7 @@ impl ConnectionFormState {
                 password: self.password_mode,
                 tls: self.tls,
                 tls_ca: (!ca.is_empty()).then(|| crate::paths::resolve_user_path(ca)),
+                ssh: None,
             }
         };
         let config = ConnectionConfig {
@@ -2684,6 +2687,7 @@ mod tests {
                 password: PasswordMode::Keyring,
                 tls: TlsMode::VerifyFull,
                 tls_ca: Some("/etc/ca.pem".into()),
+                ssh: None,
             },
         }
     }
@@ -2810,6 +2814,7 @@ mod tests {
                 password: PasswordMode::Keyring,
                 tls: TlsMode::VerifyCa,
                 tls_ca: None,
+                ssh: None,
             }
         );
         assert_eq!(password.as_ref().map(Secret::expose), Some("s3cret"));

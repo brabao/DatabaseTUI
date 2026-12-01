@@ -2621,6 +2621,108 @@ fn delete_connection_forgets_secret() {
     assert!(saved_connections(&t).is_empty());
 }
 
+/// `network_toml` with an SSH tunnel through `bastion`.
+fn ssh_toml(id: &str, mode: &str) -> String {
+    format!(
+        "{}\n[connection.ssh]\nhost = \"bastion\"\nsecrets = \"keyring\"\n",
+        network_toml(id, mode)
+    )
+}
+
+/// Fills the keyring with the three secrets of connection `id`.
+fn keyring_with_ssh(t: &TestApp, id: &str) {
+    t.keyring.set(id, &Secret::new("pw".into())).unwrap();
+    for (user, secret) in [
+        (
+            format!("{id}:ssh-password"),
+            "dbtui-ssh-v1\nu@bastion:22\nsp",
+        ),
+        (format!("{id}:ssh-passphrase"), "dbtui-ssh-v1\n/k/id\npp"),
+    ] {
+        t.keyring.set(&user, &Secret::new(secret.into())).unwrap();
+    }
+}
+
+#[test]
+fn delete_connection_forgets_ssh_secrets() {
+    let mut t = TestApp::with_connections_toml(&ssh_toml("pg1", "ask"));
+    keyring_with_ssh(&t, "pg1");
+    t.plain(KeyCode::F(2));
+    t.plain(KeyCode::Char('d'));
+    t.plain(KeyCode::Enter);
+    wait_until("keyring delete", || {
+        ["pg1", "pg1:ssh-password", "pg1:ssh-passphrase"]
+            .iter()
+            .all(|u| keyring_password(&t.keyring, u).is_none())
+    });
+    assert!(saved_connections(&t).is_empty());
+}
+
+/// Editing a connection's SSH settings forgets its SSH secrets and keeps
+/// its database password. (The form has no SSH fields yet, so saving it
+/// turns the tunnel off, which counts as an SSH change.)
+#[test]
+fn editing_ssh_host_forgets_ssh_secrets() {
+    let mut t = TestApp::with_connections_toml(&ssh_toml("pg1", "keyring"));
+    assert!(saved_connections(&t)[0].ssh().is_some());
+    keyring_with_ssh(&t, "pg1");
+    t.plain(KeyCode::F(2));
+    t.plain(KeyCode::Char('e'));
+    t.type_str("2");
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none());
+    wait_until("ssh keyring delete", || {
+        keyring_password(&t.keyring, "pg1:ssh-password").is_none()
+            && keyring_password(&t.keyring, "pg1:ssh-passphrase").is_none()
+    });
+    t.pump_for(Duration::from_millis(100));
+    assert_eq!(keyring_password(&t.keyring, "pg1").as_deref(), Some("pw"));
+    let saved = saved_connections(&t);
+    assert_eq!(saved[0].name, "net2");
+    assert_eq!(saved[0].ssh(), None);
+}
+
+#[test]
+fn forget_password_waits_for_toml_write() {
+    let mut t = TestApp::with_connections_toml(&network_toml("pg1", "keyring"));
+    t.keyring.set("pg1", &Secret::new("pw".into())).unwrap();
+    t.secrets.remember("pg1", Secret::new("pw".into()));
+    // The save writes a temp file next to `connections.toml` first: a
+    // directory in its place makes the write fail (even as root).
+    let mut tmp = connections_path(&t).into_os_string();
+    tmp.push(".tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    t.plain(KeyCode::F(2));
+    t.plain(KeyCode::Char('e'));
+    form_focus(&mut t, FormField::PasswordMode);
+    t.plain(KeyCode::Right);
+    assert_eq!(conn_form(&t.app).password_mode, PasswordMode::Ask);
+    t.plain(KeyCode::Enter);
+    let failed = tr(Msg::ConnectionsSaveFailed);
+    let failed = failed.split('{').next().unwrap();
+    assert!(
+        status_starts(&t.app, failed),
+        "{:?}",
+        t.app.status_message()
+    );
+    t.pump_for(Duration::from_millis(200));
+    assert_eq!(keyring_password(&t.keyring, "pg1").as_deref(), Some("pw"));
+    assert_eq!(
+        t.secrets
+            .recall("pg1")
+            .map(|s| s.expose().to_owned())
+            .as_deref(),
+        Some("pw")
+    );
+    assert!(matches!(
+        saved_connections(&t)[0].params,
+        ConnectionParams::Network {
+            password: PasswordMode::Keyring,
+            ..
+        }
+    ));
+}
+
 #[test]
 fn changing_the_engine_forgets_the_saved_password() {
     let mut t = TestApp::with_connections_toml(&network_toml("pg1", "keyring"));
@@ -2776,6 +2878,37 @@ fn prompted_password_waits_for_a_working_connection() {
             .as_deref(),
         Some("ok")
     );
+}
+
+#[test]
+fn typed_password_not_saved_after_another_failure() {
+    let host = "fake://typed_password_not_saved_after_another_failure";
+    let failing = FakeBehaviour::new(host).password("ok").connect(
+        databasetui::db::testing::FakeConnect::Fail(DbError::Connect("network unreachable".into())),
+    );
+    register_fake(DriverKind::Postgres, failing);
+    let mut t = TestApp::with_connections_toml(&fake_toml(host, "keyring"));
+    run_until_prompt(&mut t, "select 9");
+    t.type_str("ok");
+    t.plain(KeyCode::Enter);
+    t.pump_until("the failed run", TIMEOUT, |a| {
+        a.output()
+            .entries
+            .iter()
+            .any(|e| e.sql == "select 9" && e.status == RunStatus::Error)
+    });
+    // The server comes back: the password typed earlier (still in memory)
+    // connects, but it was never verified against this server, so it is
+    // not saved in the keyring.
+    let server = register_fake(
+        DriverKind::Postgres,
+        FakeBehaviour::new(host).password("ok"),
+    );
+    t.plain(KeyCode::F(5));
+    t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 9") == 1);
+    assert_eq!(server.connections(), 1);
+    t.pump_for(Duration::from_millis(200));
+    assert_eq!(keyring_password(&t.keyring, "f1"), None);
 }
 
 #[test]

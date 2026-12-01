@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use super::event::AppEvent;
 use super::App;
-use crate::config::connections::{ConnectionConfig, ConnectionParams, PasswordMode};
+use crate::config::connections::{ConnectionConfig, ConnectionParams, PasswordMode, SshParams};
 use crate::db::types::ServerVersion;
 use crate::db::worker::MetadataRequest;
 use crate::db::{open_session, DbError};
@@ -61,6 +61,23 @@ fn password_mode(c: &ConnectionConfig) -> Option<PasswordMode> {
     match &c.params {
         ConnectionParams::Network { password, .. } => Some(*password),
         ConnectionParams::Sqlite { .. } => None,
+    }
+}
+
+/// Whether the SSH secrets saved for `previous` no longer belong to the
+/// tunnel of `current`: the tunnel was turned off, or its host, user or
+/// key changed (a secret is tied to those), or its secrets mode no longer
+/// keeps them in the keyring.
+fn ssh_secrets_invalidated(previous: Option<&SshParams>, current: Option<&SshParams>) -> bool {
+    match (previous, current) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(p), Some(c)) => {
+            p.host != c.host
+                || p.user != c.user
+                || p.identity_file != c.identity_file
+                || (p.secrets == PasswordMode::Keyring && c.secrets != PasswordMode::Keyring)
+        }
     }
 }
 
@@ -148,13 +165,16 @@ impl App {
         }
     }
 
-    /// Brings the saved password in line with a connection just saved:
+    /// Brings the saved secrets in line with a connection just saved:
     /// `previous` is the connection as it was (`None` when new), `password`
     /// what was typed in the form. A new engine, or a mode that keeps no
-    /// keyring copy, drops the old password; a typed password goes to the
-    /// keyring (`keyring` mode, in the background, falling back to memory
-    /// with a warning) or to memory only (`ask`, or when the connection
-    /// could not be written to disk).
+    /// keyring copy, drops the old password, and a changed SSH tunnel (see
+    /// [`ssh_secrets_invalidated`]) drops the SSH secrets, but only once
+    /// the connection was written to disk (`persisted`): until then the
+    /// file still describes the old connection. A typed password goes to
+    /// the keyring (`keyring` mode, in the background, falling back to
+    /// memory with a warning) or to memory only (`ask`, or when the
+    /// connection could not be written to disk).
     pub(super) fn update_saved_password(
         &mut self,
         previous: Option<&ConnectionConfig>,
@@ -164,11 +184,18 @@ impl App {
     ) {
         let mode = password_mode(c);
         let old_mode = previous.and_then(password_mode);
-        let invalidate = previous.is_some_and(|p| {
-            p.kind != c.kind
-                || matches!(mode, Some(PasswordMode::None))
-                || (old_mode == Some(PasswordMode::Keyring) && mode != old_mode)
-        });
+        let invalidate = persisted
+            && previous.is_some_and(|p| {
+                p.kind != c.kind
+                    || matches!(mode, Some(PasswordMode::None))
+                    || (old_mode == Some(PasswordMode::Keyring) && mode != old_mode)
+            });
+        if persisted && ssh_secrets_invalidated(previous.and_then(|p| p.ssh()), c.ssh()) {
+            let old_ssh = previous.and_then(|p| p.ssh()).map(|s| s.secrets);
+            if let Some(forget) = self.forget_ssh_secrets(&c.id, old_ssh) {
+                self.rt.spawn(forget);
+            }
+        }
         let forget = if invalidate {
             self.forget_password(&c.id, old_mode)
         } else {
@@ -212,18 +239,51 @@ impl App {
         mode: Option<PasswordMode>,
     ) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
         if mode == Some(PasswordMode::Keyring) {
-            Some(self.secrets.forget(id))
+            Some(self.secrets.forget_password(id))
         } else {
             self.secrets.forget_in_memory(id);
             None
         }
     }
 
-    /// Forgets the password of a connection being deleted (in the
-    /// background for the keyring).
+    /// Like [`App::forget_password`], for the SSH secrets of connection
+    /// `id`, whose tunnel's secrets mode was `mode`.
+    fn forget_ssh_secrets(
+        &self,
+        id: &str,
+        mode: Option<PasswordMode>,
+    ) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
+        if mode == Some(PasswordMode::Keyring) {
+            Some(self.secrets.forget_ssh(id))
+        } else {
+            self.secrets.forget_ssh_in_memory(id);
+            None
+        }
+    }
+
+    /// Forgets every secret of a connection just deleted (in the
+    /// background for the keyring): its database password and its SSH
+    /// secrets. The keyring is only asked when one of the two modes keeps
+    /// secrets there.
     pub(super) fn forget_deleted_password(&mut self, c: &ConnectionConfig) {
-        if let Some(forget) = self.forget_password(&c.id, password_mode(c)) {
-            self.rt.spawn(forget);
+        let keyring = password_mode(c) == Some(PasswordMode::Keyring)
+            || c.ssh().is_some_and(|s| s.secrets == PasswordMode::Keyring);
+        if keyring {
+            self.rt.spawn(self.secrets.forget(&c.id));
+        } else {
+            self.secrets.forget_in_memory(&c.id);
+            self.secrets.forget_ssh_in_memory(&c.id);
+        }
+    }
+
+    /// A connection attempt of `conn_id` failed with `e`: unless the
+    /// password was the problem (the password dialog takes over then), a
+    /// password typed in the dialog and waiting to be verified is dropped
+    /// (see [`App::password_verified`]); it is only saved after a
+    /// connection with it works right away.
+    pub(super) fn drop_unverified_password(&mut self, conn_id: &str, e: &DbError) {
+        if !needs_password(e) {
+            self.verify_then_store.remove(conn_id);
         }
     }
 
@@ -473,4 +533,49 @@ async fn run_test(
     }
     let session = open_session(&cfg, None, &scratch, timeout).await?;
     Ok(session.server_version().clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tunnel(host: &str) -> SshParams {
+        SshParams {
+            host: host.into(),
+            user: None,
+            port: None,
+            identity_file: None,
+            secrets: PasswordMode::Keyring,
+        }
+    }
+
+    #[test]
+    fn ssh_secrets_follow_the_tunnel() {
+        let base = tunnel("bastion");
+        let changed = |f: fn(&mut SshParams)| {
+            let mut c = base.clone();
+            f(&mut c);
+            ssh_secrets_invalidated(Some(&base), Some(&c))
+        };
+        // Kept: no tunnel before, the same tunnel, another port (the owner
+        // check refuses the old secret anyway), or a mode that now keeps
+        // them in the keyring.
+        assert!(!ssh_secrets_invalidated(None, None));
+        assert!(!ssh_secrets_invalidated(None, Some(&base)));
+        assert!(!changed(|_| {}));
+        assert!(!changed(|c| c.port = Some(2222)));
+        let ask = SshParams {
+            secrets: PasswordMode::Ask,
+            ..base.clone()
+        };
+        assert!(!ssh_secrets_invalidated(Some(&ask), Some(&base)));
+        // Forgotten: the tunnel turned off, or another host, user or key,
+        // or a mode that no longer keeps them in the keyring.
+        assert!(ssh_secrets_invalidated(Some(&base), None));
+        assert!(changed(|c| c.host = "other".into()));
+        assert!(changed(|c| c.user = Some("root".into())));
+        assert!(changed(|c| c.identity_file = Some("/k/id".into())));
+        assert!(changed(|c| c.secrets = PasswordMode::Ask));
+        assert!(changed(|c| c.secrets = PasswordMode::None));
+    }
 }

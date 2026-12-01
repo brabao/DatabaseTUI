@@ -1213,6 +1213,7 @@ mod tests {
                     password: PasswordMode::Keyring,
                     tls,
                     tls_ca: None,
+                    ssh: None,
                 },
             },
             database: database.map(str::to_owned),

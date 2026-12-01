@@ -102,6 +102,7 @@ pub fn config(t: &Target) -> ConnectionConfig {
             password: PasswordMode::Keyring,
             tls: TlsMode::Prefer,
             tls_ca: None,
+            ssh: None,
         },
     }
 }
