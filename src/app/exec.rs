@@ -14,6 +14,7 @@ use crate::db::worker::{
     spawn_session, SessionCommand, SessionEvent, SessionId, SessionSpec, TxOp, PAGE_SIZE,
 };
 use crate::db::DbError;
+use crate::editor::{Buffer, Pos};
 use crate::i18n::{tr, trf, Msg};
 use crate::output::{EntryUpdate, NewEntry, RunStatus};
 use crate::result::{GridOutcome, ResultSet};
@@ -24,22 +25,48 @@ use crate::ui::result_panel::page_height;
 use crate::ui::statusbar::MessageLevel;
 
 /// Statements to run for the active editor state: the selection (vim's
-/// visual one included, see [`EditorTab::run_text`]) split into
-/// statements, or the statement under the cursor.
-fn statements_to_run(tab: &EditorTab, dialect: Dialect) -> Vec<String> {
-    match tab.run_text() {
-        Some(sel) => split_statements(&sel, dialect)
+/// visual one included, see [`EditorTab::run_selection`]) split into
+/// statements, or the statement under the cursor. Each comes with its byte
+/// offset in the buffer's text (for a selection, where the selection
+/// starts plus the statement's offset in it).
+fn statements_to_run(tab: &EditorTab, dialect: Dialect) -> Vec<(String, usize)> {
+    match tab.run_selection() {
+        Some((sel, start)) => split_statements(&sel, dialect)
             .into_iter()
-            .map(|r| sel[r].to_string())
+            .map(|r| (sel[r.clone()].to_string(), start + r.start))
             .collect(),
         None => {
             let buf = &tab.buffer;
             let text = buf.text();
             statement_at(&text, buf.byte_offset(buf.cursor()), dialect)
-                .map(|r| vec![text[r].to_string()])
+                .map(|r| vec![(text[r.clone()].to_string(), r.start)])
                 .unwrap_or_default()
         }
     }
+}
+
+/// Where the error of statement `sql` is in `buf`: `error_pos` (a byte
+/// offset in `sql`; `None`, the start of the statement) from where the
+/// statement is. That is `offset` (its byte offset when it ran) when the
+/// text there still starts with `sql`; otherwise, when `search` allows it,
+/// the first occurrence of `sql` in the buffer. `None` when the statement
+/// is not found.
+pub(super) fn error_cursor(
+    buf: &Buffer,
+    sql: &str,
+    offset: Option<usize>,
+    error_pos: Option<usize>,
+    search: bool,
+) -> Option<Pos> {
+    let text = buf.text();
+    let still_there = offset.filter(|&o| text.get(o..).is_some_and(|t| t.starts_with(sql)));
+    let start = match still_there {
+        Some(o) => o,
+        None if search => text.find(sql)?,
+        None => return None,
+    };
+    let within = error_pos.unwrap_or(0).min(sql.len());
+    Some(buf.pos_at_byte(start + within))
 }
 
 /// What the user already agreed to for a run of the active tab, so
@@ -98,7 +125,8 @@ impl App {
             return;
         };
         let dialect = Dialect::for_kind(cfg.kind);
-        let statements = statements_to_run(self.tabs.active(), dialect);
+        let located = statements_to_run(self.tabs.active(), dialect);
+        let statements: Vec<String> = located.iter().map(|(sql, _)| sql.clone()).collect();
         if statements.is_empty() {
             self.set_status(tr(Msg::NoStatement), MessageLevel::Warning);
             return;
@@ -159,24 +187,27 @@ impl App {
             Vec::new()
         };
         if let Some(s) = &tab.session {
-            s.send(SessionCommand::Execute {
-                run_id,
-                statements: statements.clone(),
-            });
+            s.send(SessionCommand::Execute { run_id, statements });
         }
         tab.running = Some(run_id);
         tab.confirmed_run = confirmed;
         tab.fetching = false;
         // The new run's results replace every result tab.
         tab.results.clear();
-        tab.pending = Some(PendingRun::new(
+        let mut run = PendingRun::new(
             run_id,
             tab.key.clone(),
             cfg.id.clone(),
             cfg.name.clone(),
             dialect,
-            &statements,
-        ));
+            &located,
+        );
+        run.buffer_version = tab.buffer.version();
+        run.database = tab
+            .session_database
+            .clone()
+            .or_else(|| tab.database.clone());
+        tab.pending = Some(run);
         if let Some(c) = page_update {
             self.send_history(c);
         }
@@ -305,6 +336,48 @@ impl App {
         let tab = self.tabs.active();
         let (key, conn) = (tab.key.clone(), tab.connection_id.clone());
         self.output.cycle_filter(Some(&key), conn.as_deref());
+    }
+
+    /// Output: "go to error". On an error entry, activates the tab that ran
+    /// it and puts the cursor where the error is (see [`error_cursor`]);
+    /// says so when the tab was closed or the statement is no longer in it.
+    /// Any other entry opens its SQL in a new console
+    /// ([`App::output_reopen`]).
+    pub(super) fn output_go_to_error(&mut self) {
+        let Some(e) = self
+            .output
+            .visible()
+            .get(self.output.selected)
+            .map(|e| (*e).clone())
+        else {
+            return;
+        };
+        if e.status != RunStatus::Error {
+            self.output_reopen();
+            return;
+        }
+        let index = e
+            .tab_key
+            .as_deref()
+            .and_then(|k| self.tabs.iter().position(|t| t.key == k));
+        let Some(i) = index else {
+            self.set_status(tr(Msg::ErrorTabGone), MessageLevel::Warning);
+            return;
+        };
+        self.tabs.set_active(i);
+        let vim = self.keymap == crate::config::settings::Keymap::Vim;
+        let tab = self.tabs.active_mut();
+        match error_cursor(&tab.buffer, &e.sql, e.stmt_offset, e.error_pos, true) {
+            Some(at) => {
+                if vim {
+                    // Out of a visual selection or an insert first.
+                    tab.vim.reset(&mut self.vim, &mut tab.buffer);
+                }
+                tab.buffer.set_cursor(at);
+                self.focus = super::layout::Focus::Editor;
+            }
+            None => self.set_status(tr(Msg::ErrorStatementGone), MessageLevel::Warning),
+        }
     }
 
     /// Output: open the selected entry's SQL in a new console, on its
@@ -881,6 +954,10 @@ fn statement_event(
             elapsed,
         } => {
             let cancelled = error == DbError::Cancelled;
+            let position = match &error {
+                DbError::Query { position, .. } => *position,
+                _ => None,
+            };
             let msg = error.localized();
             let e = tab.run_mut(run_id).and_then(|run| {
                 if let Some(key) = run.take_entry_key(index) {
@@ -910,8 +987,10 @@ fn statement_event(
                     elapsed,
                     error,
                 };
-                run.record(index, o)
-                    .map(|entry| HistoryCommand::Append { key: None, entry })
+                run.record(index, o).map(|mut entry| {
+                    entry.error_pos = position;
+                    HistoryCommand::Append { key: None, entry }
+                })
             });
             let mut status = None;
             if current(tab, run_id) {
@@ -925,13 +1004,42 @@ fn statement_event(
                 status = Some(if cancelled {
                     (msg, MessageLevel::Warning)
                 } else {
-                    (msg, MessageLevel::Error)
+                    (
+                        failure_status(tab, index, position, msg),
+                        MessageLevel::Error,
+                    )
                 });
             }
             // A failure always ends the run: nothing is superseded.
             let _ = finish_statement(tab, run_id, index, true);
             (e.into_iter().collect(), status)
         }
+    }
+}
+
+/// The status bar's message for statement `index` of the tab's current run
+/// failing with `msg`: with the line and column (1-based, the column in
+/// chars) of `position` (a byte offset in the statement) in the editor,
+/// when the database gave one and the statement is found there. While the
+/// buffer is unchanged since the run, only the statement's own offset
+/// counts; after an edit, the statement is searched for.
+fn failure_status(tab: &EditorTab, index: usize, position: Option<usize>, msg: String) -> String {
+    let at = position.and_then(|p| {
+        let run = tab.pending.as_ref()?;
+        let st = run.statements.get(index)?;
+        let edited = tab.buffer.version() != run.buffer_version;
+        error_cursor(&tab.buffer, &st.sql, Some(st.offset), Some(p), edited)
+    });
+    match at {
+        Some(at) => trf(
+            Msg::ErrorAt,
+            &[
+                ("line", &(at.line + 1)),
+                ("col", &(at.col + 1)),
+                ("msg", &msg),
+            ],
+        ),
+        None => msg,
     }
 }
 
@@ -993,6 +1101,114 @@ mod tests {
         );
     }
 
+    #[test]
+    fn selection_offsets() {
+        use crate::editor::Pos;
+        let mut tabs = Tabs::new();
+        tabs.open_console_with("select 1; select 2;");
+        let tab = tabs.active_mut();
+        // `select 2`, selected in the middle of the text.
+        tab.buffer.set_cursor(Pos { line: 0, col: 10 });
+        tab.buffer.extend_selection_to(Pos { line: 0, col: 18 });
+        assert_eq!(
+            statements_to_run(tab, Dialect::Sqlite),
+            [("select 2".to_string(), 10)]
+        );
+        tab.buffer.select_all();
+        assert_eq!(
+            statements_to_run(tab, Dialect::Sqlite),
+            [("select 1".to_string(), 0), ("select 2".to_string(), 10)]
+        );
+        // Under the cursor: the statement's own offset.
+        tab.buffer.set_cursor(Pos { line: 0, col: 12 });
+        assert_eq!(
+            statements_to_run(tab, Dialect::Sqlite),
+            [("select 2".to_string(), 10)]
+        );
+    }
+
+    #[test]
+    fn error_cursor_maps_chars_to_bytes() {
+        use crate::editor::{Buffer, Pos};
+        let buf = Buffer::from_text("-- c\nselect 'ação' frm x;");
+        let sql = "select 'ação' frm x";
+        let pos = sql.find("frm").unwrap();
+        assert_eq!(pos, 16, "bytes, not chars");
+        let at = error_cursor(&buf, sql, Some(5), Some(pos), false);
+        assert_eq!(at, Some(Pos { line: 1, col: 14 }));
+        // Without a position: the start of the statement.
+        let at = error_cursor(&buf, sql, Some(5), None, false);
+        assert_eq!(at, Some(Pos { line: 1, col: 0 }));
+        // The statement moved: found by searching, unless forbidden.
+        let buf = Buffer::from_text("\n\n-- c\nselect 'ação' frm x;");
+        assert_eq!(error_cursor(&buf, sql, Some(5), Some(pos), false), None);
+        let at = error_cursor(&buf, sql, Some(5), Some(pos), true);
+        assert_eq!(at, Some(Pos { line: 3, col: 14 }));
+        // No offset recorded (an old entry): searched too.
+        let at = error_cursor(&buf, sql, None, Some(pos), true);
+        assert_eq!(at, Some(Pos { line: 3, col: 14 }));
+        // Gone.
+        let buf = Buffer::from_text("select 1");
+        assert_eq!(error_cursor(&buf, sql, Some(5), Some(pos), true), None);
+    }
+
+    #[test]
+    fn failure_status_has_line_and_column() {
+        crate::i18n::init(crate::i18n::Locale::PtBr);
+        let mut tabs = Tabs::new();
+        tabs.open_console_with("select 1;\nselect 'ação', nope;");
+        let tab = tabs.active_mut();
+        let sql = "select 'ação', nope";
+        let mut r = PendingRun::new(
+            1,
+            "t1".into(),
+            "c".into(),
+            "conn".into(),
+            Dialect::Sqlite,
+            &[("select 1".to_string(), 0), (sql.to_string(), 10)],
+        );
+        r.buffer_version = tab.buffer.version();
+        r.database = Some("main".into());
+        tab.pending = Some(r);
+        tab.running = Some(1);
+        let cursor = tab.buffer.cursor();
+        let mut k = 0;
+        let started = SessionEvent::Started {
+            run_id: 1,
+            index: 1,
+            sql: sql.into(),
+        };
+        statement_event(tab, started, &mut k);
+        let error = DbError::Query {
+            message: "no such column: nope".into(),
+            position: Some(sql.find("nope").unwrap()),
+        };
+        let ev = SessionEvent::Failed {
+            run_id: 1,
+            index: 1,
+            error,
+            elapsed: Duration::ZERO,
+        };
+        let (cmds, status) = statement_event(tab, ev, &mut k);
+        let want = trf(
+            Msg::ErrorAt,
+            &[("line", &2), ("col", &16), ("msg", &"no such column: nope")],
+        );
+        assert_eq!(status, Some((want, MessageLevel::Error)));
+        match cmds.as_slice() {
+            [HistoryCommand::Append { key: None, entry }] => {
+                assert_eq!(entry.stmt_offset, Some(10));
+                assert_eq!(entry.error_pos, Some(17));
+                assert_eq!(entry.database.as_deref(), Some("main"));
+                // The history keeps the plain message.
+                assert_eq!(entry.error.as_deref(), Some("no such column: nope"));
+            }
+            other => panic!("{other:?}"),
+        }
+        // The cursor stays where it was.
+        assert_eq!(tab.buffer.cursor(), cursor);
+    }
+
     fn rows(from: i64, n: i64) -> Vec<Vec<Value>> {
         (from..from + n).map(|x| vec![Value::Int(x)]).collect()
     }
@@ -1004,7 +1220,7 @@ mod tests {
             "c".into(),
             "conn".into(),
             Dialect::Sqlite,
-            &[sql.to_string()],
+            &[(sql.to_string(), 0)],
         )
     }
 
@@ -1367,13 +1583,14 @@ mod tests {
             "update t set x = 2".into(),
         ];
         let two = |id| {
+            let with_offsets: Vec<(String, usize)> = sqls.iter().map(|s| (s.clone(), 0)).collect();
             PendingRun::new(
                 id,
                 "t1".into(),
                 "c".into(),
                 "conn".into(),
                 Dialect::Sqlite,
-                &sqls,
+                &with_offsets,
             )
         };
         let started = |run_id, index: usize| SessionEvent::Started {

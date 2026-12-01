@@ -129,7 +129,8 @@ everything loaded so far.
 
 | Key | Action |
 |---|---|
-| `Enter` | Open SQL in a new console |
+| `Enter` | Go to the error (on other entries: open SQL in a new console) |
+| `o` | Open SQL in a new console |
 | `f` | Filter: all / tab / tab's connection |
 | `/` | Search the history |
 | `v` | View full SQL |

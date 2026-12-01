@@ -130,7 +130,8 @@ seleciona tudo o que já foi carregado.
 
 | Tecla | Ação |
 |---|---|
-| `Enter` | Abrir SQL em novo console |
+| `Enter` | Ir para o erro (nas outras entradas: abrir SQL em novo console) |
+| `o` | Abrir SQL em novo console |
 | `f` | Filtro: todas / aba / conexão da aba |
 | `/` | Pesquisar no histórico |
 | `v` | Ver SQL completo |

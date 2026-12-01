@@ -67,6 +67,9 @@ pub enum Action {
     OutputFilter,
     /// Output: search the loaded history.
     OutputSearch,
+    /// Output: put the editor cursor on the selected entry's error (an
+    /// entry that is not an error opens its SQL in a new console instead).
+    OutputGoToError,
     /// Output: open the selected SQL in a new console.
     OutputReopen,
     /// Output: view the whole SQL of the selected entry.
@@ -158,6 +161,7 @@ impl Action {
         Action::BackToEditor,
         Action::OutputFilter,
         Action::OutputSearch,
+        Action::OutputGoToError,
         Action::OutputReopen,
         Action::OutputViewSql,
         Action::OutputCopySql,
@@ -235,6 +239,7 @@ impl Action {
             Action::BackToEditor => Msg::KeyBackToEditor,
             Action::OutputFilter => Msg::KeyOutputFilter,
             Action::OutputSearch => Msg::KeyOutputSearch,
+            Action::OutputGoToError => Msg::KeyGoToError,
             Action::OutputReopen => Msg::KeyReopenSql,
             Action::OutputViewSql => Msg::KeyViewSql,
             Action::OutputCopySql => Msg::KeyCopySql,
@@ -563,8 +568,13 @@ pub const BINDINGS: &[Binding] = &[
         Scope::Panel(PanelScope::Result),
     ),
     bind(
-        Action::OutputReopen,
+        Action::OutputGoToError,
         &[key(KeyCode::Enter)],
+        Scope::Panel(PanelScope::Output),
+    ),
+    bind(
+        Action::OutputReopen,
+        &[key(KeyCode::Char('o'))],
         Scope::Panel(PanelScope::Output),
     ),
     bind(
@@ -728,6 +738,7 @@ mod tests {
             | Action::BackToEditor
             | Action::OutputFilter
             | Action::OutputSearch
+            | Action::OutputGoToError
             | Action::OutputReopen
             | Action::OutputViewSql
             | Action::OutputCopySql
@@ -864,7 +875,9 @@ mod tests {
             (KeyCode::Char('f'), alt, ed, None),
             (KeyCode::Char('f'), n, files, None),
             (KeyCode::Char('f'), n, res, None),
-            (KeyCode::Enter, n, out, Some(OutputReopen)),
+            (KeyCode::Enter, n, out, Some(OutputGoToError)),
+            (KeyCode::Char('o'), n, out, Some(OutputReopen)),
+            (KeyCode::Char('o'), n, res, None),
             (KeyCode::Enter, n, res, Some(ViewCell)),
             (KeyCode::Char('v'), n, out, Some(OutputViewSql)),
             (KeyCode::Char('y'), n, out, Some(OutputCopySql)),

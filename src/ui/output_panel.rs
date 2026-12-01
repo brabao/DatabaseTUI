@@ -170,6 +170,9 @@ mod tests {
             duration_ms: 7,
             error: None,
             tab_key: None,
+            stmt_offset: None,
+            error_pos: None,
+            database: None,
         }
     }
 
