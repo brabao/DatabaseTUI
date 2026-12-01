@@ -191,9 +191,52 @@ where
     })
 }
 
+/// A failed cancel request (on the side connection) as
+/// [`DbError::CancelFailed`]. It keeps the server's or driver's own message
+/// rather than the error's English `Display`, since the UI words the rest;
+/// an error without one gives its localized text.
+pub fn cancel_failed(e: DbError) -> DbError {
+    let why = match e {
+        DbError::Connect(m)
+        | DbError::AuthFailed(m)
+        | DbError::ConnectionLost(m)
+        | DbError::CancelFailed(m) => m,
+        DbError::Query { message, .. } => message,
+        other => other.localized(),
+    };
+    DbError::CancelFailed(why)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancel_failed_keeps_the_inner_message() {
+        crate::i18n::init(crate::i18n::Locale::PtBr);
+        let cases = [
+            (DbError::Connect("refused".into()), "refused".to_string()),
+            (
+                DbError::AuthFailed("bad password".into()),
+                "bad password".into(),
+            ),
+            (DbError::ConnectionLost("eof".into()), "eof".into()),
+            (
+                DbError::Query {
+                    message: "permission denied".into(),
+                    position: None,
+                },
+                "permission denied".into(),
+            ),
+            (
+                DbError::Timeout,
+                crate::i18n::tr(crate::i18n::Msg::ConnectTimeout).to_string(),
+            ),
+        ];
+        for (e, why) in cases {
+            assert_eq!(cancel_failed(e), DbError::CancelFailed(why));
+        }
+    }
 
     #[test]
     fn text_value_table() {

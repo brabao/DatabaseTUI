@@ -816,7 +816,7 @@ impl Session for PgSession {
                     c.close().await
                 })
                 .await
-                .map_err(|e| DbError::CancelFailed(e.to_string()))
+                .map_err(net::cancel_failed)
             })
         })
     }
