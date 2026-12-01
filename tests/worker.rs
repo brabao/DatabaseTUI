@@ -1504,3 +1504,114 @@ fn panicking_cancel_is_a_failed_request() {
     let evs = collect_until(&rx, |e| is_end(e, 2), TIMEOUT);
     assert!(is_done(evs.last().unwrap(), 2), "{evs:?}");
 }
+
+// ---------------------------------------------------------------------------
+// Commands sent while the session is connecting.
+
+/// Spawns a worker whose connect hangs until `release` fires (or forever,
+/// when it is dropped), then opens `fake`.
+fn spawn_connecting(
+    rt: &Runtime,
+    fake: FakeSession,
+) -> (SessionHandle, Events, tokio::sync::oneshot::Sender<()>) {
+    let (tx, rx) = mpsc::channel();
+    let (release, wait) = tokio::sync::oneshot::channel::<()>();
+    let open =
+        move || -> futures_util::future::BoxFuture<'static, Result<Box<dyn Session>, DbError>> {
+            Box::pin(async move {
+                if wait.await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+                Ok(Box::new(fake) as Box<dyn Session>)
+            })
+        };
+    let h = spawn_session_with(rt.handle(), ID, open, TxMode::Auto, tx);
+    (h, rx, release)
+}
+
+#[test]
+fn cancel_while_connecting_gives_up_the_attempt() {
+    let rt = Runtime::new().unwrap();
+    let (fake, _probe) = FakeSession::new();
+    let (h, rx, _release) = spawn_connecting(&rt, fake);
+    exec(&h, 1, &["select 1"]);
+    assert_quiet(&rx);
+    let t = Instant::now();
+    h.send(SessionCommand::Cancel);
+    let evs = wait_stopped(&rx);
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    assert_eq!(evs, [SessionEvent::ConnectFailed(DbError::Cancelled)]);
+}
+
+#[test]
+fn close_or_dropped_handles_while_connecting_stop_the_worker() {
+    let rt = Runtime::new().unwrap();
+    let (fake, _probe) = FakeSession::new();
+    let (h, rx, _release) = spawn_connecting(&rt, fake);
+    h.send(SessionCommand::Close);
+    assert_eq!(
+        wait_stopped(&rx),
+        [SessionEvent::ConnectFailed(DbError::Cancelled)]
+    );
+    let (fake, _probe) = FakeSession::new();
+    let (h, rx, _release) = spawn_connecting(&rt, fake);
+    drop(h);
+    assert_eq!(
+        wait_stopped(&rx),
+        [SessionEvent::ConnectFailed(DbError::Cancelled)]
+    );
+}
+
+#[test]
+fn commands_sent_while_connecting_run_once_connected() {
+    let rt = Runtime::new().unwrap();
+    let (fake, probe) = FakeSession::new();
+    let (h, rx, release) = spawn_connecting(&rt, fake);
+    exec(&h, 1, &["select 1"]);
+    h.send(SessionCommand::FetchMore);
+    h.send(SessionCommand::UseDatabase("other".into()));
+    h.send(SessionCommand::ConfirmAbortTx);
+    exec(&h, 2, &["select 2"]);
+    h.send(SessionCommand::Commit);
+    assert_quiet(&rx);
+    release.send(()).unwrap();
+    let commit = |e: &SessionEvent| {
+        matches!(
+            e,
+            SessionEvent::TxDone {
+                op: TxOp::Commit,
+                ..
+            }
+        )
+    };
+    let evs: Vec<_> = collect_until(&rx, commit, TIMEOUT)
+        .into_iter()
+        .filter(|e| !matches!(e, SessionEvent::TxState { .. }))
+        .collect();
+    // In the order sent, the commit sent after the latest run last.
+    assert!(
+        matches!(
+            &evs[..],
+            [
+                SessionEvent::Connected { .. },
+                SessionEvent::TxDone {
+                    op: TxOp::UseDatabase,
+                    result: Ok(())
+                },
+                SessionEvent::DatabaseChanged { .. },
+                SessionEvent::Started { run_id: 2, .. },
+                SessionEvent::Done { run_id: 2, .. },
+                SessionEvent::TxDone {
+                    op: TxOp::Commit,
+                    result: Ok(())
+                },
+            ]
+        ),
+        "{evs:?}"
+    );
+    assert_eq!(probe.count("execute:select 1"), 0);
+    assert_eq!(
+        probe.log(),
+        ["set_mode:Auto", "use:other", "execute:select 2", "commit"]
+    );
+}

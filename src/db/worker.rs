@@ -12,6 +12,14 @@
 //! [`SessionEvent::Connected`] followed by one [`SessionEvent::TxState`], or
 //! [`SessionEvent::ConnectFailed`] (after which it stops).
 //!
+//! Connecting can be given up: a `Cancel` or `Close` received meanwhile (or
+//! every handle dropped) abandons the attempt at once and reports
+//! `ConnectFailed(Cancelled)`. The other commands received meanwhile wait
+//! for the session and are then served in the order they came, as if they
+//! had just arrived, except that only the latest `Execute` is kept (the
+//! earlier runs report nothing) and `FetchMore` and `ConfirmAbortTx`,
+//! which have nothing to act on yet, are dropped.
+//!
 //! For each statement of an [`SessionCommand::Execute`], in order:
 //!
 //! 1. `Started { index, sql }`.
@@ -513,19 +521,21 @@ async fn run_worker(
     open: impl FnOnce() -> OpenFuture,
     mode: TxMode,
     out: Emitter,
-    cmds: UnboundedReceiver<SessionCommand>,
+    mut cmds: UnboundedReceiver<SessionCommand>,
 ) {
-    let mut session = match open().await {
+    let connect = async move {
+        let mut session = open().await?;
+        session.set_tx_mode(mode).await?;
+        Ok(session)
+    };
+    let mut early = VecDeque::new();
+    let mut session = match connecting(connect, &mut cmds, &mut early).await {
         Ok(s) => s,
         Err(e) => {
             out.emit(SessionEvent::ConnectFailed(e));
             return;
         }
     };
-    if let Err(e) = session.set_tx_mode(mode).await {
-        out.emit(SessionEvent::ConnectFailed(e));
-        return;
-    }
     let known = Known {
         tx: session.tx_state(),
         mode,
@@ -541,9 +551,65 @@ async fn run_worker(
         mode,
     });
     let dialect = dialect_of(session.server_version().product);
-    Worker::new(&out, dialect, cmds, known)
+    let inbox = Inbox { early, rx: cmds };
+    Worker::new(&out, dialect, inbox, known)
         .serve(session.as_mut())
         .await;
+}
+
+/// Awaits `connect` while taking in the commands that arrive meanwhile
+/// (see the module docs): `Cancel`, `Close` or every handle dropped gives
+/// up the attempt (`Err(Cancelled)`); the others are kept in `early`, in
+/// order, for the connected worker, except that only the latest `Execute`
+/// is kept and `FetchMore`/`ConfirmAbortTx` (nothing to act on) are dropped.
+async fn connecting(
+    connect: impl std::future::Future<Output = Result<Box<dyn Session>, DbError>>,
+    cmds: &mut UnboundedReceiver<SessionCommand>,
+    early: &mut VecDeque<SessionCommand>,
+) -> Result<Box<dyn Session>, DbError> {
+    tokio::pin!(connect);
+    loop {
+        tokio::select! {
+            res = &mut connect => return res,
+            cmd = cmds.recv() => match cmd {
+                None | Some(SessionCommand::Cancel | SessionCommand::Close) => {
+                    // Dropping `connect` abandons the attempt.
+                    return Err(DbError::Cancelled);
+                }
+                Some(SessionCommand::FetchMore | SessionCommand::ConfirmAbortTx) => {}
+                Some(cmd @ SessionCommand::Execute { .. }) => {
+                    early.retain(|c| !matches!(c, SessionCommand::Execute { .. }));
+                    early.push_back(cmd);
+                }
+                Some(cmd) => early.push_back(cmd),
+            },
+        }
+    }
+}
+
+/// The commands of a connected worker: those kept while it connected
+/// first, then the channel's.
+struct Inbox {
+    early: VecDeque<SessionCommand>,
+    rx: UnboundedReceiver<SessionCommand>,
+}
+
+impl Inbox {
+    /// The next command; `None` once every handle is dropped. Cancel-safe.
+    async fn recv(&mut self) -> Option<SessionCommand> {
+        match self.early.pop_front() {
+            Some(cmd) => Some(cmd),
+            None => self.rx.recv().await,
+        }
+    }
+
+    /// The next command, if one is waiting.
+    fn try_recv(&mut self) -> Result<SessionCommand, TryRecvError> {
+        match self.early.pop_front() {
+            Some(cmd) => Ok(cmd),
+            None => self.rx.try_recv(),
+        }
+    }
 }
 
 /// Session state as last reported to the UI.
@@ -625,7 +691,7 @@ enum StmtEnd {
 struct Worker<'a> {
     out: &'a Emitter,
     dialect: Dialect,
-    cmds: UnboundedReceiver<SessionCommand>,
+    cmds: Inbox,
     /// Commands waiting for the current run to end, in arrival order.
     queue: VecDeque<Queued>,
     /// The current transaction mode.
@@ -635,12 +701,7 @@ struct Worker<'a> {
 }
 
 impl<'a> Worker<'a> {
-    fn new(
-        out: &'a Emitter,
-        dialect: Dialect,
-        cmds: UnboundedReceiver<SessionCommand>,
-        known: Known,
-    ) -> Self {
+    fn new(out: &'a Emitter, dialect: Dialect, cmds: Inbox, known: Known) -> Self {
         Worker {
             out,
             dialect,
@@ -1197,7 +1258,7 @@ impl Statement<'_> {
         &self,
         session: &mut dyn Session,
         sql: &str,
-        cmds: &mut UnboundedReceiver<SessionCommand>,
+        cmds: &mut Inbox,
         queue: &mut VecDeque<Queued>,
         cancels: &mut Cancels,
     ) -> StmtEnd {
@@ -1690,9 +1751,17 @@ mod tests {
                 mode: TxMode::Auto,
                 database: None,
             };
-            Worker::new(&out, Dialect::Generic, crx, known)
-                .serve(&mut fake)
-                .await;
+            Worker::new(
+                &out,
+                Dialect::Generic,
+                Inbox {
+                    early: VecDeque::new(),
+                    rx: crx,
+                },
+                known,
+            )
+            .serve(&mut fake)
+            .await;
         });
         Harness {
             _rt: rt,

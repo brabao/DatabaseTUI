@@ -243,7 +243,10 @@ string, with differences keyed on `ServerVersion`) are built on `sqlx`.
   forces `TimeZone = UTC` on PostgreSQL (a documented limitation).
 - **Connecting** is bounded by `connect_timeout_secs` and the version is checked against
   `Product::minimum`; a MariaDB behind a `mysql` connection (or the other way round) is
-  driven as the server it is, and the app warns once.
+  driven as the server it is, and the app warns once. The worker reads its commands while
+  it connects: a `Cancel` (`F9`), a `Close` or dropping every handle abandons the attempt
+  with `ConnectFailed(Cancelled)`, which the app records as cancelled (`ConnectAborted`),
+  and the other commands wait for the session (only the latest `Execute`).
 
 ### Passwords (`secrets`)
 
