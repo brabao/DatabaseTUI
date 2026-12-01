@@ -120,6 +120,9 @@ fn title(rs: Option<&ResultSet>) -> String {
     }
     let base = if let Some(n) = rs.summary.as_ref().and_then(|s| s.rows_affected) {
         trf(Msg::ResultAffected, &[("n", &n)])
+    } else if rs.columns().is_empty() && !rs.complete && !rs.stopped {
+        // Running and no columns yet: not "Done".
+        return tr(Msg::ResultRunning).to_string();
     } else if rs.columns().is_empty() {
         tr(Msg::ResultDone).to_string()
     } else {
@@ -493,6 +496,15 @@ mod tests {
             title(Some(&done)),
             timed(tr(Msg::ResultDone).to_string(), 2)
         );
+    }
+
+    #[test]
+    fn title_running_before_columns() {
+        init(Locale::PtBr);
+        let rs = ResultSet::new(Vec::new());
+        let t = title(Some(&rs));
+        assert!(t.contains(tr(Msg::ResultRunning)), "{t}");
+        assert!(!t.contains(tr(Msg::ResultDone)), "{t}");
     }
 
     #[test]

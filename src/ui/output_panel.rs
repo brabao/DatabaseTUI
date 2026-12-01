@@ -51,14 +51,31 @@ pub(crate) fn time_label(at: Timestamp, now: Timestamp, tz: &TimeZone) -> String
     strtime::format(fmt, &local).unwrap_or_default()
 }
 
+/// Minimum columns the SQL text keeps in an Output row.
+const MIN_SQL_WIDTH: usize = 20;
+
 fn row_text(e: &HistoryEntry, width: u16, now: Timestamp, tz: &TimeZone) -> String {
     let time = time_label(e.at, now, tz);
     let conn = clean(&e.connection_name);
     let tail = format!("{} ms  {}", e.duration_ms, clean(&summary_text(e)));
     let tail_w = crate::result::text_width(&tail);
-    let fixed = time.len() + 2 + crate::result::text_width(&conn) + 2 + 2 + tail_w;
-    let sql_w = (width as usize).saturating_sub(fixed).max(1);
+    let width = width as usize;
+    let head = time.len() + 2 + crate::result::text_width(&conn) + 2;
+    // The SQL keeps at least `MIN_SQL_WIDTH` columns (or whatever is left);
+    // a long summary (an error) is truncated to fit the rest.
+    let sql_w = width
+        .saturating_sub(head + 2 + tail_w)
+        .max(MIN_SQL_WIDTH.min(width.saturating_sub(head)))
+        .max(1);
     let sql = fit(&one_line(&e.sql), sql_w.min(u16::MAX as usize) as u16);
+    let tail_budget = width.saturating_sub(head + sql_w + 2);
+    let tail = if tail_w <= tail_budget {
+        tail
+    } else {
+        fit(&tail, tail_budget.min(u16::MAX as usize) as u16)
+            .trim_end()
+            .to_string()
+    };
     format!("{time}  {conn}  {sql}  {tail}")
 }
 
@@ -222,6 +239,19 @@ mod tests {
         assert_eq!(time_label(at, now, &tz), "2026-11-28 09:34");
         let old: Timestamp = "2025-01-02T03:04:05Z".parse().unwrap();
         assert_eq!(time_label(old, now, &tz), "2025-01-02 00:04");
+    }
+
+    #[test]
+    fn long_error_keeps_sql_visible() {
+        init(Locale::PtBr);
+        let mut e = entry("db", "select * from pedidos");
+        e.status = RunStatus::Error;
+        e.error = Some("x".repeat(300));
+        let tz = TimeZone::UTC;
+        let line = row_text(&e, 80, Timestamp::now(), &tz);
+        assert!(line.contains("select * from"), "{line}");
+        assert!(line.ends_with('…'), "{line}");
+        assert!(crate::result::text_width(&line) <= 80, "{line}");
     }
 
     #[test]
