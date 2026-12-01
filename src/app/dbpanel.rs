@@ -478,6 +478,7 @@ impl App {
             }
             // The worker stopped; expanding again starts a new one.
             SessionEvent::ConnectFailed(e) => {
+                self.drop_unverified_password(&key.conn, &e);
                 let unanswered = self.forget_meta_worker(key);
                 let msg = e.localized();
                 self.fail_database_picker(key, &msg);
@@ -585,9 +586,8 @@ impl App {
             return;
         }
         self.drop_connection_state(id);
-        if let Some(c) = self.store.get(id).cloned() {
-            self.forget_deleted_password(&c);
-        }
+        self.verify_then_store.remove(id);
+        let deleted = self.store.get(id).cloned();
         for t in self.tabs.iter_mut() {
             if t.connection_id.as_deref() == Some(id) {
                 t.connection_id = None;
@@ -596,6 +596,11 @@ impl App {
         }
         self.store.remove(id);
         self.tree.set_connections(&self.store.connections);
-        self.persist_connections();
+        // The secrets go only once the file no longer has the connection.
+        if self.persist_connections() {
+            if let Some(c) = deleted {
+                self.forget_deleted_password(&c);
+            }
+        }
     }
 }

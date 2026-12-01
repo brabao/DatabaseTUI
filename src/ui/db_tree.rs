@@ -1461,6 +1461,7 @@ mod tests {
                 password: Default::default(),
                 tls: Default::default(),
                 tls_ca: None,
+                ssh: None,
             },
         }
     }

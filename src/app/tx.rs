@@ -54,7 +54,7 @@ pub enum AfterTx {
     /// Use this database of the tab's connection (`None`: its default).
     SwitchDatabase(Option<String>),
     /// Save this edited connection (tabs using it reconnect).
-    EditConnection(ConnectionConfig),
+    EditConnection(Box<ConnectionConfig>),
     /// Delete the saved connection with this id.
     DeleteConnection(String),
     /// Switch the tab from manual transactions to autocommit.
@@ -387,7 +387,7 @@ impl App {
             }
             AfterTx::EditConnection(c) => {
                 let password = self.tx_form.take().and_then(|f| f.typed_password());
-                self.save_edited_connection(c, password);
+                self.save_edited_connection(*c, password);
             }
             AfterTx::DeleteConnection(id) => self.delete_connection(&id),
             AfterTx::ToggleMode => {

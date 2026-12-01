@@ -478,9 +478,13 @@ impl App {
         let Some(tab) = self.tabs.get_mut(tab_id) else {
             return Control::Continue;
         };
-        if let (Some(v), Some(conn)) = (&version, tab.connection_id.clone()) {
-            self.password_verified(&conn);
-            self.server_warnings(&conn, v);
+        let conn = tab.connection_id.clone();
+        if let (Some(v), Some(conn)) = (&version, &conn) {
+            self.password_verified(conn);
+            self.server_warnings(conn, v);
+        }
+        if let (SessionEvent::ConnectFailed(e), Some(conn)) = (&ev, &conn) {
+            self.drop_unverified_password(conn, e);
         }
         let ev = match ev {
             SessionEvent::DatabaseChanged { database } => {

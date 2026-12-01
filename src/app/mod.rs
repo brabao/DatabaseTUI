@@ -1063,7 +1063,7 @@ impl App {
                 if editing && in_tx {
                     self.tx_form = form;
                     let origin = self.tabs.active().id;
-                    return self.after_tx(origin, tx::AfterTx::EditConnection(c));
+                    return self.after_tx(origin, tx::AfterTx::EditConnection(Box::new(c)));
                 }
                 let password = form.and_then(|f| f.typed_password());
                 self.save_edited_connection(c, password);

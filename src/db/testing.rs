@@ -668,6 +668,7 @@ mod tests {
                 password: mode,
                 tls: TlsMode::Prefer,
                 tls_ca: None,
+                ssh: None,
             },
         }
     }
