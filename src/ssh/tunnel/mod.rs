@@ -1,0 +1,791 @@
+//! The tunnels (design §6.4): one shared tunnel per saved connection and
+//! destination, reached through a private Unix socket (`socket`), each
+//! connection to it forwarded over its own `direct-tcpip` channel
+//! (`serve`).
+//!
+//! - **Tunnel key**: the connection's id, its `ssh` block and the
+//!   database's host and port. Editing the connection makes another
+//!   tunnel; the old one closes after its last lease.
+//! - **Single flight**: concurrent [`Tunnels::lease`] calls for one key
+//!   wait for the same establishment, which runs in a task of its own: one
+//!   login, each question asked once, the same error for all. When a
+//!   caller gives up (its future is dropped) the others keep waiting; when
+//!   the last one does, the establishment stops (its question goes away,
+//!   nothing is left behind).
+//! - **Establishment**: the chain of hops (`hop::chain`), with
+//!   progress before each hop; the verified secrets of the last hop go to
+//!   the keyring when the connection keeps them there, all the others stay
+//!   in memory; a probe channel to the database before the lease is handed
+//!   out ([`SshError::ForwardRefused`]); then the socket.
+//! - **Life**: a tunnel closes [`IDLE_CLOSE`] after its last lease is
+//!   dropped, at once on [`Tunnels::shutdown`], and when an SSH connection
+//!   of it ends ([`TunnelLease::lost_reason`] then says why).
+
+mod serve;
+mod socket;
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Duration;
+
+use tokio::sync::{watch, Notify};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+use super::config::{Overrides, ResolvedHost};
+use super::deadline::{Deadline, Elapsed};
+use super::hop::chain::{self, PlannedHop};
+use super::hop::{blocking, step_limit, timed_out, EstablishCtx, Login, TrustedKeys};
+use super::prompt::Prompter;
+use super::{HopLabel, SshEnv, SshError};
+use crate::config::connections::{ConnectionConfig, ConnectionParams, PasswordMode, SshParams};
+use crate::i18n::{tr, Msg};
+use crate::secrets::{Secret, Secrets, SshSecretKind};
+
+pub use socket::socket_root;
+use socket::{Listener, TunnelDir};
+
+/// How long a tunnel stays open after its last lease is dropped, so a
+/// quick reconnect does not log in again.
+pub const IDLE_CLOSE: Duration = Duration::from_secs(60);
+
+/// What a connection attempt is doing, for the tab's status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectStage {
+    /// Logging in to this SSH hop.
+    Ssh(HopLabel),
+    /// Connecting to the database.
+    Database,
+}
+
+/// What [`Tunnels::lease`] needs from the caller.
+pub struct LeaseRequest<'a> {
+    /// Stored SSH passwords and passphrases, and where verified ones go.
+    pub secrets: &'a Secrets,
+    /// Asks the user (host keys, passphrases, passwords, codes).
+    pub prompter: Arc<dyn Prompter>,
+    /// The limit of each network step when `ssh_config` sets no
+    /// `ConnectTimeout` (the app's `connect_timeout`).
+    pub timeout: Duration,
+    /// Told before each hop's login.
+    pub progress: Option<&'a (dyn Fn(ConnectStage) + Send + Sync)>,
+}
+
+/// What a tunnel went through, for "Test connection" and the Output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TunnelSummary {
+    /// The hops, first to last.
+    pub hops: Vec<HopLabel>,
+    /// The last hop's host key algorithm (`ssh-ed25519`).
+    pub host_key_algorithm: String,
+    /// Localized warnings: `ssh_config` lines ignored or only partly
+    /// understood (every hop's), and the logins' (agent unavailable, host
+    /// key not saved, key files that could not be used).
+    pub warnings: Vec<String>,
+}
+
+/// A hold on a live tunnel: while any clone of it exists, the tunnel stays
+/// open. Clones share one hold.
+#[derive(Clone)]
+pub struct TunnelLease {
+    hold: Arc<Hold>,
+}
+
+/// Releases its tunnel when dropped.
+struct Hold {
+    tunnel: Arc<Shared>,
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.tunnel.release();
+    }
+}
+
+impl TunnelLease {
+    /// A lease on a hold already counted.
+    fn counted(tunnel: Arc<Shared>) -> TunnelLease {
+        TunnelLease {
+            hold: Arc::new(Hold { tunnel }),
+        }
+    }
+
+    /// The tunnel's socket (`…/t<pid>-<n>/.s.PGSQL.<db_port>`).
+    pub fn endpoint(&self) -> &Path {
+        &self.hold.tunnel.endpoint
+    }
+
+    /// The directory holding the socket (PostgreSQL's `host`).
+    pub fn socket_dir(&self) -> &Path {
+        &self.hold.tunnel.dir
+    }
+
+    /// The hops, the host key algorithm and the warnings.
+    pub fn summary(&self) -> &TunnelSummary {
+        &self.hold.tunnel.summary
+    }
+
+    /// Localized: why the tunnel went down, or why the last connection
+    /// through it could not be opened (the last hop refused the channel to
+    /// the database); `None` while all is well.
+    pub fn lost_reason(&self) -> Option<String> {
+        lock(&self.hold.tunnel.lost).clone()
+    }
+}
+
+impl fmt::Debug for TunnelLease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TunnelLease")
+            .field("endpoint", &self.endpoint())
+            .field("hops", &self.summary().hops)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The tunnels of the app: one per connection key, shared by every
+/// session on it. Clones share the tunnels.
+#[derive(Clone)]
+pub struct Tunnels {
+    inner: Arc<Manager>,
+}
+
+impl fmt::Debug for Tunnels {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tunnels")
+            .field("tunnels", &lock(&self.inner.slots).len())
+            .finish_non_exhaustive()
+    }
+}
+
+struct Manager {
+    env: SshEnv,
+    /// Host keys trusted until the process exits, for every tunnel.
+    trusted: TrustedKeys,
+    /// How long a tunnel without leases stays open.
+    idle: Duration,
+    /// Establishing and live tunnels.
+    slots: Mutex<Vec<Slot>>,
+}
+
+/// What makes two leases share a tunnel (design §6.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TunnelKey {
+    conn_id: String,
+    ssh: SshParams,
+    db_host: String,
+    db_port: u16,
+}
+
+struct Slot {
+    key: TunnelKey,
+    /// Tells this slot from a later one of the same key.
+    id: u64,
+    state: SlotState,
+    /// The task that establishes the tunnel, then serves it.
+    task: Option<JoinHandle<()>>,
+}
+
+enum SlotState {
+    /// Being established.
+    Flight {
+        /// For new waiters to follow the flight.
+        view: watch::Receiver<View>,
+        /// Callers waiting for it.
+        waiters: usize,
+    },
+    /// Open.
+    Live(Arc<Shared>),
+}
+
+/// What waiters see of a flight: the hops started so far, then the
+/// outcome.
+#[derive(Clone, Default)]
+struct View {
+    stages: Vec<HopLabel>,
+    outcome: Option<Result<Arc<Shared>, SshError>>,
+}
+
+/// The state of a live tunnel that its leases and its task share.
+struct Shared {
+    endpoint: PathBuf,
+    dir: PathBuf,
+    summary: TunnelSummary,
+    /// See [`TunnelLease::lost_reason`].
+    lost: Mutex<Option<String>>,
+    life: Mutex<Life>,
+    /// Wakes the tunnel's task: a lease came or went, or close was asked.
+    changed: Notify,
+}
+
+struct Life {
+    leases: usize,
+    /// Since when there is no lease.
+    idle_since: Instant,
+    /// No new lease may come (closing or closed).
+    closed: bool,
+    /// [`Tunnels::shutdown`] asked it to close now.
+    close_now: bool,
+}
+
+impl Shared {
+    /// A new lease, unless the tunnel is closing.
+    fn acquire(self: &Arc<Shared>) -> Option<TunnelLease> {
+        let mut life = lock(&self.life);
+        if life.closed {
+            return None;
+        }
+        life.leases += 1;
+        drop(life);
+        self.changed.notify_one();
+        Some(TunnelLease::counted(self.clone()))
+    }
+
+    /// A lease was dropped.
+    fn release(&self) {
+        let mut life = lock(&self.life);
+        life.leases = life.leases.saturating_sub(1);
+        if life.leases == 0 {
+            life.idle_since = Instant::now();
+        }
+        drop(life);
+        self.changed.notify_one();
+    }
+
+    fn set_lost(&self, reason: String) {
+        *lock(&self.lost) = Some(reason);
+    }
+}
+
+/// Everything an establishment needs, owned (it runs in a task of its
+/// own).
+struct Job {
+    ctx: EstablishCtx,
+    host: String,
+    overrides: Overrides,
+    db_host: String,
+    db_port: u16,
+}
+
+/// A tunnel ready to serve.
+pub(super) struct Established {
+    logins: Vec<Login>,
+    listener: Listener,
+    dir: TunnelDir,
+    endpoint: PathBuf,
+    summary: TunnelSummary,
+}
+
+impl Tunnels {
+    /// The tunnels of this process, with the environment `env`. Removes
+    /// the socket directories left by processes that no longer run
+    /// (blocking file work, and `kill -0` where there is no `/proc`: call
+    /// it in `main`, before the UI runs).
+    pub fn new(env: SshEnv) -> Tunnels {
+        Tunnels::with_idle(env, IDLE_CLOSE)
+    }
+
+    /// Like [`Tunnels::new`], closing tunnels `idle` after their last
+    /// lease instead of [`IDLE_CLOSE`] (tests).
+    pub fn with_idle(env: SshEnv, idle: Duration) -> Tunnels {
+        if let Ok(root) = socket_root(&env) {
+            socket::remove_leftovers(&root);
+        }
+        Tunnels {
+            inner: Arc::new(Manager {
+                env,
+                trusted: TrustedKeys::default(),
+                idle,
+                slots: Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
+    /// Tunnels shared with nobody, with their own run-only host key trust,
+    /// for "Test connection": each closes as soon as its last lease is
+    /// dropped.
+    pub fn scratch(&self) -> Tunnels {
+        Tunnels {
+            inner: Arc::new(Manager {
+                env: self.inner.env.clone(),
+                trusted: TrustedKeys::default(),
+                idle: Duration::ZERO,
+                slots: Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
+    /// A lease on the tunnel of `cfg`: the live one, the one being
+    /// established, or a new one. Questions go to `req.prompter`; dropping
+    /// the returned future gives up waiting (see the module docs). `cfg`
+    /// must be a network connection with an `ssh` block.
+    pub async fn lease(
+        &self,
+        cfg: &ConnectionConfig,
+        req: LeaseRequest<'_>,
+    ) -> Result<TunnelLease, SshError> {
+        let key = key_of(cfg)?;
+        let waiter = match self.join(key, &req) {
+            Joined::Lease(lease) => return Ok(lease),
+            Joined::Waiter(waiter) => waiter,
+        };
+        waiter.wait(req.progress).await
+    }
+
+    /// Closes every tunnel now and stops the establishments; returns once
+    /// they are closed (sockets removed, connections ended).
+    pub async fn shutdown(&self) {
+        let tasks: Vec<JoinHandle<()>> = {
+            let mut slots = lock(&self.inner.slots);
+            slots
+                .drain(..)
+                .filter_map(|mut slot| {
+                    match &slot.state {
+                        SlotState::Flight { .. } => {
+                            if let Some(task) = &slot.task {
+                                task.abort();
+                            }
+                        }
+                        SlotState::Live(tunnel) => {
+                            lock(&tunnel.life).close_now = true;
+                            tunnel.changed.notify_one();
+                        }
+                    }
+                    slot.task.take()
+                })
+                .collect()
+        };
+        for task in tasks {
+            let _ = task.await;
+        }
+    }
+
+    /// The live tunnel of `key` (a new lease on it), or a waiter on its
+    /// flight (started now when there is none).
+    fn join(&self, key: TunnelKey, req: &LeaseRequest<'_>) -> Joined {
+        let mut slots = lock(&self.inner.slots);
+        if let Some(i) = slots.iter().position(|s| s.key == key) {
+            let id = slots[i].id;
+            match &mut slots[i].state {
+                SlotState::Live(tunnel) => match tunnel.acquire() {
+                    Some(lease) => return Joined::Lease(lease),
+                    // Closing: its task removes it; a new one takes its
+                    // place now.
+                    None => {
+                        slots.remove(i);
+                    }
+                },
+                SlotState::Flight { view, waiters } => {
+                    *waiters += 1;
+                    return Joined::Waiter(Waiter {
+                        manager: self.inner.clone(),
+                        id,
+                        view: view.clone(),
+                        done: false,
+                    });
+                }
+            }
+        }
+        let id = next_id();
+        let (tx, view) = watch::channel(View::default());
+        let job = Job {
+            ctx: EstablishCtx {
+                trusted: self.inner.trusted.clone(),
+                ..EstablishCtx::new(
+                    self.inner.env.clone(),
+                    req.secrets.clone(),
+                    &key.conn_id,
+                    key.ssh.secrets,
+                    req.prompter.clone(),
+                    req.timeout,
+                )
+            },
+            host: key.ssh.host.clone(),
+            overrides: Overrides {
+                user: key.ssh.user.clone(),
+                port: key.ssh.port,
+                identity_file: key.ssh.identity_file.clone(),
+            },
+            db_host: key.db_host.clone(),
+            db_port: key.db_port,
+        };
+        let task = tokio::spawn(run(Arc::downgrade(&self.inner), id, tx, job));
+        slots.push(Slot {
+            key,
+            id,
+            state: SlotState::Flight {
+                view: view.clone(),
+                waiters: 1,
+            },
+            task: Some(task),
+        });
+        Joined::Waiter(Waiter {
+            manager: self.inner.clone(),
+            id,
+            view,
+            done: false,
+        })
+    }
+}
+
+enum Joined {
+    Lease(TunnelLease),
+    Waiter(Waiter),
+}
+
+/// A caller waiting for a flight. Dropped before it got the outcome, it
+/// leaves the flight (the last one to leave stops it); dropped after a
+/// success it did not take, it gives back the lease kept for it.
+struct Waiter {
+    manager: Arc<Manager>,
+    id: u64,
+    view: watch::Receiver<View>,
+    done: bool,
+}
+
+impl Waiter {
+    async fn wait(
+        mut self,
+        progress: Option<&(dyn Fn(ConnectStage) + Send + Sync)>,
+    ) -> Result<TunnelLease, SshError> {
+        let mut reported = 0;
+        loop {
+            let (stages, outcome) = {
+                let view = self.view.borrow_and_update();
+                (
+                    view.stages.get(reported..).unwrap_or_default().to_vec(),
+                    view.outcome.clone(),
+                )
+            };
+            reported += stages.len();
+            if let Some(progress) = progress {
+                for hop in stages {
+                    progress(ConnectStage::Ssh(hop));
+                }
+            }
+            if let Some(outcome) = outcome {
+                self.done = true;
+                // A success holds a lease kept for each waiter.
+                return outcome.map(TunnelLease::counted);
+            }
+            if self.view.changed().await.is_err() {
+                // The flight was stopped (shutdown).
+                self.done = true;
+                return Err(SshError::Lost {
+                    message: tr(Msg::SshTunnelClosed).to_string(),
+                });
+            }
+        }
+    }
+}
+
+impl Drop for Waiter {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        let mut slots = lock(&self.manager.slots);
+        // Read under the slots' lock, like the flight's completion writes
+        // it: either it is done (and counted this waiter) or it is not.
+        let outcome = self.view.borrow().outcome.clone();
+        match outcome {
+            Some(Ok(tunnel)) => {
+                drop(slots);
+                tunnel.release();
+            }
+            Some(Err(_)) => {}
+            None => {
+                let Some(i) = slots.iter().position(|s| s.id == self.id) else {
+                    return;
+                };
+                if let SlotState::Flight { waiters, .. } = &mut slots[i].state {
+                    *waiters -= 1;
+                    if *waiters == 0 {
+                        // Nobody waits any more: stop it. Dropping its
+                        // future drops the question, the connections, the
+                        // socket directory and any ProxyCommand.
+                        let slot = slots.remove(i);
+                        if let Some(task) = slot.task {
+                            task.abort();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Manager {
+    /// Ends flight `id`: a live tunnel taking the place of the flight,
+    /// with a lease kept for each waiter, or the error for them all.
+    /// `None` when the flight was abandoned meanwhile (or failed).
+    fn complete(
+        &self,
+        id: u64,
+        tx: &watch::Sender<View>,
+        result: Result<(PathBuf, PathBuf, TunnelSummary), SshError>,
+    ) -> Option<Arc<Shared>> {
+        let mut slots = lock(&self.slots);
+        let i = slots.iter().position(|s| s.id == id)?;
+        let SlotState::Flight { waiters, .. } = slots[i].state else {
+            return None;
+        };
+        match result {
+            Ok((endpoint, dir, summary)) => {
+                let tunnel = Arc::new(Shared {
+                    endpoint,
+                    dir,
+                    summary,
+                    lost: Mutex::new(None),
+                    life: Mutex::new(Life {
+                        leases: waiters,
+                        idle_since: Instant::now(),
+                        closed: false,
+                        close_now: false,
+                    }),
+                    changed: Notify::new(),
+                });
+                slots[i].state = SlotState::Live(tunnel.clone());
+                tx.send_modify(|v| v.outcome = Some(Ok(tunnel.clone())));
+                Some(tunnel)
+            }
+            Err(e) => {
+                // The task ends right after; its handle is not needed.
+                slots.remove(i);
+                tx.send_modify(|v| v.outcome = Some(Err(e)));
+                None
+            }
+        }
+    }
+
+    /// Forgets tunnel `id` (closing).
+    fn remove(&self, id: u64) {
+        lock(&self.slots).retain(|s| s.id != id);
+    }
+}
+
+/// The task of one tunnel: establishes it, then serves it.
+async fn run(manager: Weak<Manager>, id: u64, tx: watch::Sender<View>, job: Job) {
+    let result = establish(&job, |hop| {
+        tx.send_modify(|v| v.stages.push(hop.clone()));
+    })
+    .await;
+    let Some(m) = manager.upgrade() else {
+        // Nobody can lease it any more; dropping it closes it.
+        return;
+    };
+    let idle = m.idle;
+    match result {
+        Ok(est) => {
+            let parts = (
+                est.endpoint.clone(),
+                est.dir.path().to_path_buf(),
+                est.summary.clone(),
+            );
+            let tunnel = m.complete(id, &tx, Ok(parts));
+            drop(m);
+            if let Some(tunnel) = tunnel {
+                let served = serve::Served {
+                    manager,
+                    id,
+                    tunnel,
+                    idle,
+                    db_host: job.db_host,
+                    db_port: job.db_port,
+                };
+                serve::serve(served, est).await;
+            }
+        }
+        Err(e) => {
+            m.complete(id, &tx, Err(e));
+        }
+    }
+}
+
+/// Logs in through every hop, checks the last one reaches the database,
+/// and opens the socket. `on_hop` is told before each hop.
+async fn establish(job: &Job, on_hop: impl FnMut(&HopLabel)) -> Result<Established, SshError> {
+    let env = job.ctx.env.clone();
+    let root = blocking(move || socket_root(&env))
+        .await
+        .map_err(|message| SshError::LocalSocket {
+            path: PathBuf::new(),
+            message,
+        })??;
+    let (host, ov, env) = (job.host.clone(), job.overrides.clone(), job.ctx.env.clone());
+    let hops = blocking(move || chain::plan(&host, &ov, &env))
+        .await
+        .map_err(|message| SshError::Config {
+            file: job.ctx.env.user_config.clone(),
+            line: None,
+            message,
+        })??;
+    let mut warnings = config_warnings(&hops);
+    let ctx = &job.ctx;
+    let logins = chain::establish(&hops, ctx, on_hop, |_, last, login| {
+        keep_secrets(ctx, last, login.take_secrets());
+    })
+    .await?;
+    for login in &logins {
+        for w in login.warnings() {
+            if !warnings.contains(w) {
+                warnings.push(w.clone());
+            }
+        }
+    }
+    let labels = chain::labels(&hops);
+    let (Some(last), Some(last_hop), Some(last_label)) =
+        (logins.last(), hops.last(), labels.last())
+    else {
+        // Invariant of `chain::plan`: at least the target itself.
+        return Err(SshError::Unsupported("an empty chain of hops"));
+    };
+    probe(
+        last,
+        &last_hop.host,
+        last_label,
+        ctx,
+        &job.db_host,
+        job.db_port,
+    )
+    .await?;
+    let host_key_algorithm = last.host_key_algorithm().to_owned();
+    let dir = TunnelDir::create(&root)?;
+    let (endpoint, listener) = dir.listen(job.db_port)?;
+    Ok(Established {
+        logins,
+        listener,
+        dir,
+        endpoint,
+        summary: TunnelSummary {
+            hops: labels,
+            host_key_algorithm,
+            warnings,
+        },
+    })
+}
+
+/// Every hop's `ssh_config` warnings, as `SSH: file:line: message`, each
+/// once.
+fn config_warnings(hops: &[PlannedHop]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for w in hops.iter().flat_map(|h| &h.host.warnings) {
+        let text = if w.line == 0 {
+            format!("SSH: {}: {}", w.file.display(), w.message)
+        } else {
+            format!("SSH: {}:{}: {}", w.file.display(), w.line, w.message)
+        };
+        if !out.contains(&text) {
+            out.push(text);
+        }
+    }
+    out
+}
+
+/// Where the verified secrets of a hop go (design §6.9): the last hop's to
+/// the keyring when the connection keeps its secrets there; the others,
+/// and every one of an `ask` connection or whose owner cannot be written,
+/// to memory only; none with `secrets = none`. The keyring write runs in
+/// the background (the secret is in memory at once).
+fn keep_secrets(ctx: &EstablishCtx, last: bool, secrets: Vec<(SshSecretKind, String, Secret)>) {
+    for (kind, owner, secret) in secrets {
+        match ctx.mode {
+            PasswordMode::None => {}
+            PasswordMode::Keyring if last && !owner.contains('\n') => {
+                let write = ctx.secrets.ssh_store(&ctx.conn_id, kind, &owner, secret);
+                tokio::spawn(async move {
+                    // A failure switches the keyring off; the secret stays
+                    // in memory.
+                    let _ = write.await;
+                });
+            }
+            PasswordMode::Keyring | PasswordMode::Ask => {
+                ctx.secrets.ssh_remember(&ctx.conn_id, kind, &owner, secret);
+            }
+        }
+    }
+}
+
+/// Opens and closes a channel from the last hop to the database, so "the
+/// bastion cannot reach the database" is a clear error now, not a vague
+/// one from the driver later.
+async fn probe(
+    last: &Login,
+    r: &ResolvedHost,
+    hop: &HopLabel,
+    ctx: &EstablishCtx,
+    db_host: &str,
+    db_port: u16,
+) -> Result<(), SshError> {
+    let limit = step_limit(r, ctx);
+    match Deadline::new(limit)
+        .run(last.open_direct(db_host, db_port))
+        .await
+    {
+        Ok(Ok(channel)) => {
+            let _ = channel.close().await;
+            Ok(())
+        }
+        Ok(Err(russh::Error::ChannelOpenFailure(failure))) => Err(SshError::ForwardRefused {
+            db_host: db_host.to_owned(),
+            db_port,
+            reason: failure.description().to_owned(),
+        }),
+        Ok(Err(e)) => Err(SshError::Connect {
+            hop: hop.clone(),
+            message: e.to_string(),
+        }),
+        Err(Elapsed) => Err(timed_out(hop, limit)),
+    }
+}
+
+/// The tunnel key of `cfg`.
+fn key_of(cfg: &ConnectionConfig) -> Result<TunnelKey, SshError> {
+    match &cfg.params {
+        ConnectionParams::Network {
+            host,
+            port,
+            ssh: Some(ssh),
+            ..
+        } => Ok(TunnelKey {
+            conn_id: cfg.id.clone(),
+            ssh: ssh.clone(),
+            db_host: host.clone(),
+            db_port: *port,
+        }),
+        _ => Err(SshError::Unsupported("a connection without an SSH tunnel")),
+    }
+}
+
+/// A process-wide number for flights.
+fn next_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn new_removes_leftovers_of_dead_processes() {
+        let d = socket::tests::short_tempdir();
+        let env = SshEnv::isolated(d.path());
+        std::fs::create_dir(env.runtime_dir.as_ref().unwrap()).unwrap();
+        let root = socket_root(&env).unwrap();
+        let dead = root.join("t999999-1");
+        std::fs::create_dir(&dead).unwrap();
+        let _tunnels = Tunnels::new(env);
+        assert!(!dead.exists());
+    }
+
+    #[test]
+    fn idle_close_is_sixty_seconds() {
+        assert_eq!(IDLE_CLOSE, Duration::from_secs(60));
+    }
+}

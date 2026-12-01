@@ -138,6 +138,7 @@ pub struct TestSshServer {
     addr: SocketAddr,
     host_key: PublicKey,
     logins: Arc<AtomicUsize>,
+    open: Arc<AtomicUsize>,
     sessions: Arc<Mutex<Vec<server::Handle>>>,
     give_up: Arc<Mutex<Option<Duration>>>,
     accept: JoinHandle<()>,
@@ -164,10 +165,12 @@ impl TestSshServer {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let logins = Arc::new(AtomicUsize::new(0));
+        let open = Arc::new(AtomicUsize::new(0));
         let sessions = Arc::new(Mutex::new(Vec::new()));
         let give_up = Arc::new(Mutex::new(None));
         let accept = {
             let logins = logins.clone();
+            let open = open.clone();
             let sessions = sessions.clone();
             let give_up = give_up.clone();
             tokio::spawn(async move {
@@ -183,12 +186,15 @@ impl TestSshServer {
                     };
                     let config = config.clone();
                     let sessions = sessions.clone();
+                    let open = open.clone();
+                    open.fetch_add(1, Ordering::SeqCst);
                     tokio::spawn(async move {
                         if let Ok(running) = server::run_stream(config, stream, handler).await {
                             *own_handle.lock().unwrap() = Some(running.handle());
                             sessions.lock().unwrap().push(running.handle());
                             let _ = running.await;
                         }
+                        open.fetch_sub(1, Ordering::SeqCst);
                     });
                 }
             })
@@ -197,6 +203,7 @@ impl TestSshServer {
             addr,
             host_key,
             logins,
+            open,
             sessions,
             give_up,
             accept,
@@ -221,6 +228,24 @@ impl TestSshServer {
     /// Successful logins so far.
     pub fn logins(&self) -> usize {
         self.logins.load(Ordering::SeqCst)
+    }
+
+    /// Connections accepted that have not ended yet.
+    pub fn connections(&self) -> usize {
+        self.open.load(Ordering::SeqCst)
+    }
+
+    /// Waits until no connection is open, for at most `limit`; whether
+    /// none is.
+    pub async fn wait_closed(&self, limit: Duration) -> bool {
+        let start = tokio::time::Instant::now();
+        while self.connections() > 0 {
+            if start.elapsed() > limit {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        true
     }
 
     /// From now on, closes each connection `after` sending it a

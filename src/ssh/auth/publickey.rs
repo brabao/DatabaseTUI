@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use russh::keys::agent::client::{AgentClient, AgentStream};
+use russh::keys::agent::client::AgentClient;
 use russh::keys::agent::AgentIdentity;
 use russh::keys::{Algorithm, HashAlg, PrivateKeyWithHashAlg, PublicKey};
 
@@ -19,9 +19,18 @@ use crate::ssh::hop::{timed_out, HopConn};
 use crate::ssh::keys::{load_certificate, unlock, unusable};
 use crate::ssh::{HopLabel, Method, SshEnv, SshError};
 
+/// The agent's socket. A concrete type (not russh's boxed `dyn
+/// AgentStream`, which is not `Sync`), so a login can run in a task of its
+/// own.
+#[cfg(unix)]
+type AgentSocket = tokio::net::UnixStream;
+
+#[cfg(not(unix))]
+type AgentSocket = tokio::io::DuplexStream;
+
 /// A connection to the SSH agent, with the identities it holds.
 pub(crate) struct Agent {
-    client: AgentClient<Box<dyn AgentStream + Send + Unpin>>,
+    client: AgentClient<AgentSocket>,
     identities: Vec<AgentIdentity>,
 }
 
@@ -87,16 +96,12 @@ pub(crate) async fn connect_agent(
 }
 
 #[cfg(unix)]
-async fn agent_client(
-    socket: &Path,
-) -> Result<AgentClient<Box<dyn AgentStream + Send + Unpin>>, russh::keys::Error> {
-    Ok(AgentClient::connect_uds(socket).await?.dynamic())
+async fn agent_client(socket: &Path) -> Result<AgentClient<AgentSocket>, russh::keys::Error> {
+    AgentClient::connect_uds(socket).await
 }
 
 #[cfg(not(unix))]
-async fn agent_client(
-    _socket: &Path,
-) -> Result<AgentClient<Box<dyn AgentStream + Send + Unpin>>, russh::keys::Error> {
+async fn agent_client(_socket: &Path) -> Result<AgentClient<AgentSocket>, russh::keys::Error> {
     Err(std::io::Error::from(std::io::ErrorKind::Unsupported).into())
 }
 

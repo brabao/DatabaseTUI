@@ -745,6 +745,28 @@ pub enum Msg {
     /// SSH warning: a key or certificate file cannot be used (`{path}`,
     /// `{msg}`).
     SshKeyUnusable,
+    /// SSH: a `ProxyJump` cycle (`{path}`).
+    SshJumpCycle,
+    /// SSH: a chain of more hops than allowed (`{max}`).
+    SshTooManyHops,
+    /// SSH: why a tunnel went down, the server closed it (`{msg}`).
+    SshClosedByServer,
+    /// SSH: why a tunnel went down, the connection broke (`{msg}`).
+    SshConnectionClosed,
+    /// SSH: why a tunnel went down, keepalives went unanswered.
+    SshKeepaliveTimeout,
+    /// SSH: the tunnel's SSH connection was closed (a reason without
+    /// details).
+    SshTunnelClosed,
+    /// SSH: the private socket directory is not a directory.
+    SshSocketNotDir,
+    /// SSH: the private socket directory belongs to another user
+    /// (`{uid}`).
+    SshSocketOwner,
+    /// SSH: the private socket directory is open to others (`{mode}`).
+    SshSocketMode,
+    /// SSH: the socket path is too long (`{len}`, `{max}`).
+    SshSocketTooLong,
     /// `ssh_config`: the file is not UTF-8.
     SshConfigNotUtf8,
     /// `ssh_config`: the file could not be read (`{msg}`).
@@ -1542,6 +1564,26 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SshIdentityMissing) => "o arquivo de identidade {path} não existe",
         (Locale::En, Msg::SshKeyUnusable) => "cannot use {path}: {msg}",
         (Locale::PtBr, Msg::SshKeyUnusable) => "não foi possível usar {path}: {msg}",
+        (Locale::En, Msg::SshJumpCycle) => "ProxyJump cycle: {path}",
+        (Locale::PtBr, Msg::SshJumpCycle) => "ProxyJump em ciclo: {path}",
+        (Locale::En, Msg::SshTooManyHops) => "more than {max} hops (ProxyJump)",
+        (Locale::PtBr, Msg::SshTooManyHops) => "mais de {max} saltos (ProxyJump)",
+        (Locale::En, Msg::SshClosedByServer) => "the server closed the connection: {msg}",
+        (Locale::PtBr, Msg::SshClosedByServer) => "o servidor fechou a conexão: {msg}",
+        (Locale::En, Msg::SshConnectionClosed) => "the connection closed ({msg})",
+        (Locale::PtBr, Msg::SshConnectionClosed) => "a conexão fechou ({msg})",
+        (Locale::En, Msg::SshKeepaliveTimeout) => "the server stopped answering keepalives",
+        (Locale::PtBr, Msg::SshKeepaliveTimeout) => "o servidor parou de responder aos keepalives",
+        (Locale::En, Msg::SshTunnelClosed) => "the SSH connection was closed",
+        (Locale::PtBr, Msg::SshTunnelClosed) => "a conexão SSH foi fechada",
+        (Locale::En, Msg::SshSocketNotDir) => "not a directory",
+        (Locale::PtBr, Msg::SshSocketNotDir) => "não é um diretório",
+        (Locale::En, Msg::SshSocketOwner) => "belongs to another user (uid {uid})",
+        (Locale::PtBr, Msg::SshSocketOwner) => "pertence a outro usuário (uid {uid})",
+        (Locale::En, Msg::SshSocketMode) => "has permissions {mode}; it must be 0700",
+        (Locale::PtBr, Msg::SshSocketMode) => "tem permissões {mode}; precisa ser 0700",
+        (Locale::En, Msg::SshSocketTooLong) => "the path has {len} bytes; a Unix socket path must stay under {max}",
+        (Locale::PtBr, Msg::SshSocketTooLong) => "o caminho tem {len} bytes; o de um socket Unix precisa ficar abaixo de {max}",
         (Locale::En, Msg::SshConfigNotUtf8) => "not valid UTF-8",
         (Locale::PtBr, Msg::SshConfigNotUtf8) => "não é UTF-8 válido",
         (Locale::En, Msg::SshConfigReadFailed) => "cannot read the file: {msg}",

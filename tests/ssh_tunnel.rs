@@ -1,7 +1,9 @@
 //! The SSH login of one hop against an in-process `russh` server: host key
 //! checks, prompts, the pausable time limit, public key authentication
 //! (agent, key files, passphrases and certificates), passwords,
-//! keyboard-interactive rounds and several factors.
+//! keyboard-interactive rounds and several factors; and the tunnels
+//! (`Tunnels`): sharing, single flight, forwarding, idle close, loss,
+//! `ProxyJump`, `ProxyCommand`, where secrets go and cancellation.
 
 mod common;
 
@@ -9,18 +11,29 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use databasetui::config::connections::PasswordMode;
+use async_trait::async_trait;
+use databasetui::config::connections::{
+    ConnectionConfig, ConnectionParams, PasswordMode, SshParams, TlsMode, TxDefault,
+};
+use databasetui::db::types::DriverKind;
 use databasetui::i18n::{self, tr, trf, Locale, Msg};
 use databasetui::secrets::{MemorySecretStore, Secret, SecretStore, Secrets, SshSecretKind};
 use databasetui::ssh::config::{resolve, Overrides, ResolvedHost};
 use databasetui::ssh::hop::{login, EstablishCtx, Login};
 use databasetui::ssh::known_hosts;
 use databasetui::ssh::prompt::ScriptedPrompter;
-use databasetui::ssh::{HopLabel, Method, PromptAnswer, PromptRequest, SshEnv, SshError};
+use databasetui::ssh::tunnel::{LeaseRequest, TunnelLease, Tunnels};
+use databasetui::ssh::{
+    ConnectStage, HopLabel, Method, PromptAnswer, PromptRequest, Prompter, SshEnv, SshError,
+};
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+use tokio::sync::{mpsc, oneshot};
 
 use common::ssh_server::{
-    ed25519, user_certificate, write_key, KbdRound, ServerOpts, TestAgent, TestSshServer,
+    echo_server, ed25519, user_certificate, write_key, ForwardPolicy, KbdRound, ServerOpts,
+    TestAgent, TestSshServer,
 };
 
 const CONN: &str = "c";
@@ -38,6 +51,43 @@ impl Home {
         std::fs::create_dir_all(dir.path().join(".ssh")).unwrap();
         let env = SshEnv::isolated(dir.path());
         Home { dir, env }
+    }
+
+    /// A home for tunnels: under `/tmp`, so the socket paths stay short on
+    /// macOS too, with its runtime directory (`run`) made.
+    fn short() -> Home {
+        let dir = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        std::fs::create_dir_all(dir.path().join(".ssh")).unwrap();
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(dir.path().join("run"))
+                .unwrap();
+        }
+        let env = SshEnv::isolated(dir.path());
+        Home { dir, env }
+    }
+
+    /// The private socket directory of this home's tunnels.
+    fn socket_root(&self) -> PathBuf {
+        self.path("run/databasetui")
+    }
+
+    /// The tunnel directories (`t<pid>-<n>`) left in the socket root.
+    fn tunnel_dirs(&self) -> Vec<String> {
+        match std::fs::read_dir(self.socket_root()) {
+            Ok(entries) => entries
+                .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                .filter(|n| n.starts_with('t'))
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Writes the `ssh_config`.
+    fn config(&self, text: &str) {
+        std::fs::write(self.path(".ssh/config"), text).unwrap();
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -1318,4 +1368,744 @@ async fn no_password_prompts_skips_keyboard_interactive() {
     let login = try_login(&r, &home.ctx(&s, &p)).await.unwrap();
     assert_eq!(login.method(), Some(&Method::KeyboardInteractive));
     assert!(p.requests().is_empty());
+}
+
+// ---------------------------------------------------------------------
+// Tunnels
+// ---------------------------------------------------------------------
+
+/// `Host {name}` pointing at `server`, logging in with the key `key`.
+fn host_block(name: &str, server: &TestSshServer, key: &Path, extra: &str) -> String {
+    format!(
+        "Host {name}\n  HostName 127.0.0.1\n  Port {}\n  User dbtui\n{}{extra}",
+        server.port(),
+        identity(key)
+    )
+}
+
+/// A PostgreSQL connection to `db` through the SSH host `ssh_host`.
+fn tunnel_config(ssh_host: &str, db: std::net::SocketAddr, mode: PasswordMode) -> ConnectionConfig {
+    ConnectionConfig {
+        id: CONN.into(),
+        name: "tunnelled".into(),
+        kind: DriverKind::Postgres,
+        production: false,
+        transactions: TxDefault::Default,
+        params: ConnectionParams::Network {
+            host: db.ip().to_string(),
+            port: db.port(),
+            user: "app".into(),
+            database: None,
+            password: PasswordMode::None,
+            tls: TlsMode::Disable,
+            tls_ca: None,
+            ssh: Some(SshParams {
+                host: ssh_host.into(),
+                user: None,
+                port: None,
+                identity_file: None,
+                secrets: mode,
+            }),
+        },
+    }
+}
+
+async fn take_lease(
+    tunnels: &Tunnels,
+    cfg: &ConnectionConfig,
+    secrets: &Secrets,
+    prompter: Arc<dyn Prompter>,
+) -> Result<TunnelLease, SshError> {
+    let req = LeaseRequest {
+        secrets,
+        prompter,
+        timeout: Duration::from_secs(5),
+        progress: None,
+    };
+    tokio::time::timeout(Duration::from_secs(20), tunnels.lease(cfg, req))
+        .await
+        .expect("lease hung")
+}
+
+/// Sends `ping` through the lease's socket and reads it back.
+async fn ping(lease: &TunnelLease) {
+    let mut sock = UnixStream::connect(lease.endpoint()).await.unwrap();
+    sock.write_all(b"ping").await.unwrap();
+    let mut buf = [0u8; 4];
+    tokio::time::timeout(Duration::from_secs(5), sock.read_exact(&mut buf))
+        .await
+        .expect("echo hung")
+        .unwrap();
+    assert_eq!(&buf, b"ping");
+}
+
+/// A server that accepts the key of seed 1, that key in `home`, and a
+/// `Host test` for it.
+async fn tunnel_server(home: &Home, opts: ServerOpts) -> (TestSshServer, PathBuf) {
+    let key = ed25519(1);
+    let server = TestSshServer::start(ServerOpts {
+        authorized: vec![key.public_key().clone()],
+        ..opts
+    })
+    .await;
+    let path = home.path(".ssh/id_test");
+    write_key(&path, &key, None);
+    home.config(&host_block("test", &server, &path, ""));
+    (server, path)
+}
+
+/// Polls `f` until it holds, for at most 5 s.
+async fn eventually(mut f: impl FnMut() -> bool) -> bool {
+    for _ in 0..250 {
+        if f() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    f()
+}
+
+#[tokio::test]
+async fn lease_forwards_to_echo() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::short();
+    let (server, _key) = tunnel_server(&home, ServerOpts::default()).await;
+    home.trust(&server);
+    let echo = echo_server().await;
+    let tunnels = Tunnels::new(home.env.clone());
+    let s = secrets();
+    let cfg = tunnel_config("test", echo, PasswordMode::Keyring);
+    let stages = std::sync::Mutex::new(Vec::new());
+    let progress = |stage: ConnectStage| stages.lock().unwrap().push(stage);
+    let lease = tunnels
+        .lease(
+            &cfg,
+            LeaseRequest {
+                secrets: &s,
+                prompter: prompter(vec![]),
+                timeout: Duration::from_secs(5),
+                progress: Some(&progress),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        *stages.lock().unwrap(),
+        vec![ConnectStage::Ssh(hop(&server))]
+    );
+    ping(&lease).await;
+    ping(&lease).await;
+
+    let endpoint = lease.endpoint().to_path_buf();
+    assert_eq!(
+        endpoint.file_name().unwrap().to_str().unwrap(),
+        format!(".s.PGSQL.{}", echo.port())
+    );
+    assert_eq!(endpoint.parent(), Some(lease.socket_dir()));
+    assert!(lease.socket_dir().starts_with(home.socket_root()));
+    assert!(endpoint.as_os_str().len() < 100);
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&endpoint), 0o600);
+    assert_eq!(mode(lease.socket_dir()), 0o700);
+    assert_eq!(mode(&home.socket_root()), 0o700);
+
+    assert_eq!(lease.summary().hops, vec![hop(&server)]);
+    assert_eq!(lease.summary().host_key_algorithm, "ssh-ed25519");
+    assert_eq!(lease.lost_reason(), None);
+    assert_eq!(server.logins(), 1);
+
+    tunnels.shutdown().await;
+    assert!(!lease.socket_dir().exists());
+    assert!(server.wait_closed(Duration::from_secs(5)).await);
+}
+
+#[tokio::test]
+async fn shared_tunnel_one_login() {
+    let home = Home::short();
+    let (server, _key) = tunnel_server(&home, ServerOpts::default()).await;
+    home.trust(&server);
+    let echo = echo_server().await;
+    let tunnels = Tunnels::new(home.env.clone());
+    let s = secrets();
+    let cfg = tunnel_config("test", echo, PasswordMode::Keyring);
+    let (a, b) = tokio::join!(
+        take_lease(&tunnels, &cfg, &s, prompter(vec![])),
+        take_lease(&tunnels, &cfg, &s, prompter(vec![])),
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!(a.endpoint(), b.endpoint());
+    ping(&a).await;
+    ping(&b).await;
+    // A later lease reuses it too.
+    let c = take_lease(&tunnels, &cfg, &s, prompter(vec![]))
+        .await
+        .unwrap();
+    assert_eq!(c.endpoint(), a.endpoint());
+    assert_eq!(server.logins(), 1);
+    assert_eq!(server.connections(), 1);
+
+    // Another destination is another tunnel.
+    let other = tunnel_config("test", echo_server().await, PasswordMode::Keyring);
+    let d = take_lease(&tunnels, &other, &s, prompter(vec![]))
+        .await
+        .unwrap();
+    assert_ne!(d.endpoint(), a.endpoint());
+    assert_eq!(server.logins(), 2);
+    tunnels.shutdown().await;
+}
+
+#[tokio::test]
+async fn single_flight_one_prompt() {
+    for (answer, works) in [(PromptAnswer::Trust, true), (PromptAnswer::Declined, false)] {
+        let home = Home::short();
+        let (server, _key) = tunnel_server(&home, ServerOpts::default()).await;
+        let echo = echo_server().await;
+        let tunnels = Tunnels::new(home.env.clone());
+        let s = secrets();
+        let cfg = tunnel_config("test", echo, PasswordMode::Keyring);
+        let p = prompter(vec![answer]);
+        let (a, b, c) = tokio::join!(
+            take_lease(&tunnels, &cfg, &s, p.clone()),
+            take_lease(&tunnels, &cfg, &s, p.clone()),
+            take_lease(&tunnels, &cfg, &s, p.clone()),
+        );
+        assert_eq!(p.requests().len(), 1, "one question for the three");
+        if works {
+            let (a, b, c) = (a.unwrap(), b.unwrap(), c.unwrap());
+            assert_eq!(a.endpoint(), b.endpoint());
+            assert_eq!(a.endpoint(), c.endpoint());
+            assert_eq!(server.logins(), 1);
+            ping(&c).await;
+        } else {
+            for r in [a, b, c] {
+                assert_eq!(
+                    r.err(),
+                    Some(SshError::HostKeyRejected { hop: hop(&server) })
+                );
+            }
+            assert_eq!(server.logins(), 0);
+            assert!(home.tunnel_dirs().is_empty());
+        }
+        tunnels.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn forward_refused_is_ssh_error() {
+    let home = Home::short();
+    let (server, _key) = tunnel_server(
+        &home,
+        ServerOpts {
+            forward: ForwardPolicy::Refuse,
+            ..Default::default()
+        },
+    )
+    .await;
+    home.trust(&server);
+    let echo = echo_server().await;
+    let tunnels = Tunnels::new(home.env.clone());
+    let cfg = tunnel_config("test", echo, PasswordMode::Keyring);
+    let err = take_lease(&tunnels, &cfg, &secrets(), prompter(vec![]))
+        .await
+        .err()
+        .unwrap();
+    match err {
+        SshError::ForwardRefused {
+            db_host,
+            db_port,
+            reason,
+        } => {
+            assert_eq!(db_host, "127.0.0.1");
+            assert_eq!(db_port, echo.port());
+            assert!(!reason.is_empty());
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(home.tunnel_dirs().is_empty());
+    assert!(server.wait_closed(Duration::from_secs(5)).await);
+}
+
+#[tokio::test]
+async fn idle_tunnel_closes() {
+    let home = Home::short();
+    let (server, _key) = tunnel_server(&home, ServerOpts::default()).await;
+    home.trust(&server);
+    let echo = echo_server().await;
+    let idle = Duration::from_millis(600);
+    let tunnels = Tunnels::with_idle(home.env.clone(), idle);
+    let s = secrets();
+    let cfg = tunnel_config("test", echo, PasswordMode::Keyring);
+
+    let lease = take_lease(&tunnels, &cfg, &s, prompter(vec![]))
+        .await
+        .unwrap();
+    let copy = lease.clone();
+    let dir = lease.socket_dir().to_path_buf();
+    drop(lease);
+    // A clone still holds it.
+    tokio::time::sleep(idle * 2).await;
+    assert_eq!(server.connections(), 1);
+    drop(copy);
+    // A new lease within the idle time reuses it.
+    tokio::time::sleep(idle / 4).await;
+    let again = take_lease(&tunnels, &cfg, &s, prompter(vec![]))
+        .await
+        .unwrap();
+    assert_eq!(server.logins(), 1);
+    ping(&again).await;
+    drop(again);
+
+    assert!(server.wait_closed(Duration::from_secs(5)).await);
+    assert!(eventually(|| !dir.exists()).await);
+    assert_eq!(server.logins(), 1);
+    // The next lease logs in again.
+    let fresh = take_lease(&tunnels, &cfg, &s, prompter(vec![]))
+        .await
+        .unwrap();
+    ping(&fresh).await;
+    assert_eq!(server.logins(), 2);
+    tunnels.shutdown().await;
+}
+
+#[test]
+fn idle_time_is_sixty_seconds() {
+    assert_eq!(
+        databasetui::ssh::tunnel::IDLE_CLOSE,
+        Duration::from_secs(60)
+    );
+}
+
+#[tokio::test]
+async fn lost_tunnel_reports_reason_and_reconnects() {
+    let home = Home::short();
+    let (server, _key) = tunnel_server(&home, ServerOpts::default()).await;
+    home.trust(&server);
+    let echo = echo_server().await;
+    let tunnels = Tunnels::new(home.env.clone());
+    let s = secrets();
+    let cfg = tunnel_config("test", echo, PasswordMode::Keyring);
+    let lease = take_lease(&tunnels, &cfg, &s, prompter(vec![]))
+        .await
+        .unwrap();
+    let mut sock = UnixStream::connect(lease.endpoint()).await.unwrap();
+    sock.write_all(b"ping").await.unwrap();
+    let mut buf = [0u8; 4];
+    sock.read_exact(&mut buf).await.unwrap();
+
+    server.kill_connections().await;
+    let n = tokio::time::timeout(Duration::from_secs(5), sock.read(&mut buf))
+        .await
+        .expect("the stream stays open")
+        .unwrap_or(0);
+    assert_eq!(n, 0, "EOF");
+    assert!(eventually(|| lease.lost_reason().is_some()).await);
+    let reason = lease.lost_reason().unwrap();
+    assert!(reason.contains("killed"), "{reason}");
+    assert!(eventually(|| !lease.socket_dir().exists()).await);
+
+    let again = take_lease(&tunnels, &cfg, &s, prompter(vec![]))
+        .await
+        .unwrap();
+    assert_eq!(server.logins(), 2);
+    assert_eq!(again.lost_reason(), None);
+    ping(&again).await;
+    tunnels.shutdown().await;
+}
+
+#[tokio::test]
+async fn proxyjump_two_servers() {
+    let home = Home::short();
+    let key = ed25519(1);
+    let path = home.path(".ssh/id_test");
+    write_key(&path, &key, None);
+    let opts = || ServerOpts {
+        authorized: vec![key.public_key().clone()],
+        ..Default::default()
+    };
+    let a = TestSshServer::start(opts()).await;
+    let b = TestSshServer::start(opts()).await;
+    home.config(&format!(
+        "{}{}",
+        host_block("a", &a, &path, "  ControlMaster auto\n"),
+        host_block("b", &b, &path, "  ProxyJump a\n")
+    ));
+    let echo = echo_server().await;
+    let tunnels = Tunnels::new(home.env.clone());
+    let s = secrets();
+    let cfg = tunnel_config("b", echo, PasswordMode::Keyring);
+    let p = prompter(vec![PromptAnswer::Trust, PromptAnswer::Trust]);
+    let stages = std::sync::Mutex::new(Vec::new());
+    let progress = |stage: ConnectStage| stages.lock().unwrap().push(stage);
+    let lease = tunnels
+        .lease(
+            &cfg,
+            LeaseRequest {
+                secrets: &s,
+                prompter: p.clone(),
+                timeout: Duration::from_secs(5),
+                progress: Some(&progress),
+            },
+        )
+        .await
+        .unwrap();
+    ping(&lease).await;
+    let hop_b = HopLabel {
+        via: Some("a".into()),
+        ..hop(&b)
+    };
+    assert_eq!(lease.summary().hops, vec![hop(&a), hop_b.clone()]);
+    assert_eq!(
+        *stages.lock().unwrap(),
+        vec![ConnectStage::Ssh(hop(&a)), ConnectStage::Ssh(hop_b)]
+    );
+    assert_eq!(p.requests().len(), 2);
+    // The jump host's config warning reaches the summary.
+    let warnings = &lease.summary().warnings;
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("ControlMaster"), "{warnings:?}");
+    assert_eq!((a.logins(), b.logins()), (1, 1));
+    let saved = std::fs::read_to_string(home.known_hosts()).unwrap();
+    assert_eq!(saved.lines().count(), 2, "{saved}");
+    assert!(saved.contains(&format!("[127.0.0.1]:{} ", a.port())));
+    assert!(saved.contains(&format!("[127.0.0.1]:{} ", b.port())));
+
+    tunnels.shutdown().await;
+    assert!(a.wait_closed(Duration::from_secs(5)).await);
+    assert!(b.wait_closed(Duration::from_secs(5)).await);
+}
+
+#[tokio::test]
+async fn proxyjump_cycle_and_limit() {
+    let home = Home::short();
+    let echo = echo_server().await;
+    let tunnels = Tunnels::new(home.env.clone());
+    home.config("Host a\n  ProxyJump b\nHost b\n  ProxyJump a\n");
+    let cfg = tunnel_config("a", echo, PasswordMode::Keyring);
+    let err = take_lease(&tunnels, &cfg, &secrets(), prompter(vec![]))
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(err, SshError::Config { .. }), "{err:?}");
+
+    let config: String = (1..=9)
+        .map(|i| format!("Host h{i}\n  ProxyJump h{}\n", i + 1))
+        .collect();
+    home.config(&config);
+    let cfg = tunnel_config("h1", echo, PasswordMode::Keyring);
+    let err = take_lease(&tunnels, &cfg, &secrets(), prompter(vec![]))
+        .await
+        .err()
+        .unwrap();
+    match err {
+        SshError::Config { message, .. } => {
+            assert_eq!(message, trf(Msg::SshTooManyHops, &[("max", &8)]))
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Whether `nc` is on the `PATH`.
+fn has_nc() -> bool {
+    std::process::Command::new("sh")
+        .args(["-c", "command -v nc"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+#[tokio::test]
+async fn proxycommand_bridges() {
+    let home = Home::short();
+    let (server, key) = tunnel_server(&home, ServerOpts::default()).await;
+    home.trust(&server);
+    let echo = echo_server().await;
+    let tunnels = Tunnels::new(home.env.clone());
+    let s = secrets();
+
+    home.config(&host_block(
+        "bad",
+        &server,
+        &key,
+        "  ProxyCommand sh -c 'echo nope >&2; exit 3'\n",
+    ));
+    let cfg = tunnel_config("bad", echo, PasswordMode::Keyring);
+    match take_lease(&tunnels, &cfg, &s, prompter(vec![])).await {
+        Err(SshError::ProxyCommand { status, stderr, .. }) => {
+            assert_eq!(status, Some(3));
+            assert!(stderr.contains("nope"), "{stderr}");
+        }
+        other => panic!("{:?}", other.err()),
+    }
+
+    if !has_nc() {
+        println!("skipped: nc is not on the PATH (ProxyCommand bridge)");
+        return;
+    }
+    home.config(&host_block(
+        "test",
+        &server,
+        &key,
+        "  ProxyCommand nc %h %p\n",
+    ));
+    let cfg = tunnel_config("test", echo, PasswordMode::Keyring);
+    let lease = take_lease(&tunnels, &cfg, &s, prompter(vec![]))
+        .await
+        .unwrap();
+    ping(&lease).await;
+    assert_eq!(server.logins(), 1);
+    tunnels.shutdown().await;
+    assert!(server.wait_closed(Duration::from_secs(5)).await);
+}
+
+#[tokio::test]
+async fn keyring_only_final_hop() {
+    for mode in [PasswordMode::Keyring, PasswordMode::Ask] {
+        let home = Home::short();
+        let server = |pw: &str| {
+            TestSshServer::start(ServerOpts {
+                password: Some(pw.into()),
+                ..Default::default()
+            })
+        };
+        let (a, b) = (server("pa").await, server("pb").await);
+        home.trust(&a);
+        home.trust(&b);
+        home.config(&format!(
+            "Host a\n  HostName 127.0.0.1\n  Port {}\n  User dbtui\n\
+             Host b\n  HostName 127.0.0.1\n  Port {}\n  User dbtui\n  ProxyJump a\n",
+            a.port(),
+            b.port()
+        ));
+        let echo = echo_server().await;
+        let tunnels = Tunnels::new(home.env.clone());
+        let store = Arc::new(MemorySecretStore::new());
+        let s = Secrets::new(store.clone());
+        let cfg = tunnel_config("b", echo, mode);
+        let p = prompter(vec![secret("pa"), secret("pb")]);
+        let lease = take_lease(&tunnels, &cfg, &s, p.clone()).await.unwrap();
+        ping(&lease).await;
+        assert_eq!(p.requests().len(), 2);
+
+        let (owner_a, owner_b) = (password_owner(&a), password_owner(&b));
+        let keyring = || store.get(&format!("{CONN}:ssh-password")).unwrap();
+        if mode == PasswordMode::Keyring {
+            assert!(eventually(|| keyring().is_some()).await);
+            assert_eq!(
+                keyring().unwrap().expose(),
+                format!("dbtui-ssh-v1\n{owner_b}\npb")
+            );
+        } else {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(keyring().is_none());
+        }
+        assert!(store
+            .get(&format!("{CONN}:ssh-passphrase"))
+            .unwrap()
+            .is_none());
+        assert!(store.get(CONN).unwrap().is_none());
+        let kept = s
+            .ssh_recall(CONN, SshSecretKind::Password, &owner_a)
+            .unwrap();
+        assert_eq!(kept.expose(), "pa");
+        let found = s
+            .ssh_find(CONN, SshSecretKind::Password, &owner_a)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!found.in_keyring);
+        tunnels.shutdown().await;
+
+        // The next tunnel asks nothing: both passwords are known.
+        let tunnels = Tunnels::new(home.env.clone());
+        let p = prompter(vec![]);
+        let lease = take_lease(&tunnels, &cfg, &s, p.clone()).await.unwrap();
+        ping(&lease).await;
+        assert!(p.requests().is_empty());
+        tunnels.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn intermediate_hop_password_never_reaches_the_keyring() {
+    // Only the first hop wants a password; the last one takes a key.
+    let home = Home::short();
+    let a = TestSshServer::start(ServerOpts {
+        password: Some("pa".into()),
+        ..Default::default()
+    })
+    .await;
+    home.trust(&a);
+    let key = ed25519(1);
+    let b = TestSshServer::start(ServerOpts {
+        authorized: vec![key.public_key().clone()],
+        ..Default::default()
+    })
+    .await;
+    home.trust(&b);
+    let path = home.path(".ssh/id_test");
+    write_key(&path, &key, None);
+    home.config(&format!(
+        "Host a\n  HostName 127.0.0.1\n  Port {}\n  User dbtui\n{}",
+        a.port(),
+        host_block("b", &b, &path, "  ProxyJump a\n")
+    ));
+    let echo = echo_server().await;
+    let tunnels = Tunnels::new(home.env.clone());
+    let store = Arc::new(MemorySecretStore::new());
+    let s = Secrets::new(store.clone());
+    let cfg = tunnel_config("b", echo, PasswordMode::Keyring);
+    let lease = take_lease(&tunnels, &cfg, &s, prompter(vec![secret("pa")]))
+        .await
+        .unwrap();
+    ping(&lease).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(store
+        .get(&format!("{CONN}:ssh-password"))
+        .unwrap()
+        .is_none());
+    let kept = s
+        .ssh_recall(CONN, SshSecretKind::Password, &password_owner(&a))
+        .unwrap();
+    assert_eq!(kept.expose(), "pa");
+    tunnels.shutdown().await;
+}
+
+/// Hands each question to the test, which answers it (or not) through
+/// the `oneshot`.
+struct ChannelPrompter {
+    questions: mpsc::UnboundedSender<(PromptRequest, oneshot::Sender<PromptAnswer>)>,
+}
+
+#[async_trait]
+impl Prompter for ChannelPrompter {
+    async fn ask(&self, req: PromptRequest) -> PromptAnswer {
+        let (reply, answer) = oneshot::channel();
+        if self.questions.send((req, reply)).is_err() {
+            return PromptAnswer::Declined;
+        }
+        answer.await.unwrap_or(PromptAnswer::Declined)
+    }
+}
+
+type Questions = mpsc::UnboundedReceiver<(PromptRequest, oneshot::Sender<PromptAnswer>)>;
+
+fn channel_prompter() -> (Arc<dyn Prompter>, Questions) {
+    let (questions, rx) = mpsc::unbounded_channel();
+    (Arc::new(ChannelPrompter { questions }), rx)
+}
+
+#[tokio::test]
+async fn cancel_while_prompting_stops() {
+    let home = Home::short();
+    let (server, _key) = tunnel_server(&home, ServerOpts::default()).await;
+    let echo = echo_server().await;
+    let tunnels = Tunnels::new(home.env.clone());
+    let s = secrets();
+    let cfg = tunnel_config("test", echo, PasswordMode::Keyring);
+    let (p, mut questions) = channel_prompter();
+    // Boxed, so dropping it drops the future.
+    let mut lease = Box::pin(take_lease(&tunnels, &cfg, &s, p));
+    let (req, mut reply) = tokio::select! {
+        r = &mut lease => panic!("finished without the answer: {:?}", r.err()),
+        q = questions.recv() => q.unwrap(),
+    };
+    assert!(matches!(req, PromptRequest::HostKey { .. }));
+    // The user has not answered yet; the caller gives up.
+    drop(lease);
+    tokio::time::timeout(Duration::from_secs(5), reply.closed())
+        .await
+        .expect("the question stays open");
+    assert!(server.wait_closed(Duration::from_secs(5)).await);
+    assert!(home.tunnel_dirs().is_empty());
+    assert_eq!(server.logins(), 0);
+
+    // Nothing was left behind: the next lease asks again and works.
+    let p = prompter(vec![PromptAnswer::Trust]);
+    let lease = take_lease(&tunnels, &cfg, &s, p.clone()).await.unwrap();
+    assert_eq!(p.requests().len(), 1);
+    ping(&lease).await;
+    tunnels.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelled_first_waiter_leaves_the_others_waiting() {
+    let home = Home::short();
+    let (server, _key) = tunnel_server(&home, ServerOpts::default()).await;
+    let echo = echo_server().await;
+    let tunnels = Tunnels::new(home.env.clone());
+    let s = secrets();
+    let cfg = tunnel_config("test", echo, PasswordMode::Keyring);
+    let (p, mut questions) = channel_prompter();
+    // Boxed, so dropping it drops the future.
+    let mut first = Box::pin(take_lease(&tunnels, &cfg, &s, p.clone()));
+    let (_req, reply) = tokio::select! {
+        r = &mut first => panic!("finished without the answer: {:?}", r.err()),
+        q = questions.recv() => q.unwrap(),
+    };
+    let second = take_lease(&tunnels, &cfg, &s, p);
+    tokio::pin!(second);
+    // The second joins the same flight (no second question).
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut second)
+            .await
+            .is_err()
+    );
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!reply.is_closed(), "the question is still wanted");
+    let _ = reply.send(PromptAnswer::Trust);
+    let lease = second.await.unwrap();
+    ping(&lease).await;
+    assert!(questions.try_recv().is_err());
+    assert_eq!(server.logins(), 1);
+    tunnels.shutdown().await;
+}
+
+#[tokio::test]
+async fn scratch_tunnels_are_not_shared_and_close_with_their_lease() {
+    let home = Home::short();
+    let (server, _key) = tunnel_server(&home, ServerOpts::default()).await;
+    home.trust(&server);
+    let echo = echo_server().await;
+    let tunnels = Tunnels::new(home.env.clone());
+    let s = secrets();
+    let cfg = tunnel_config("test", echo, PasswordMode::Keyring);
+    let shared = take_lease(&tunnels, &cfg, &s, prompter(vec![]))
+        .await
+        .unwrap();
+    let scratch = tunnels.scratch();
+    let tested = take_lease(&scratch, &cfg, &s, prompter(vec![]))
+        .await
+        .unwrap();
+    assert_ne!(tested.endpoint(), shared.endpoint());
+    assert_eq!(server.logins(), 2);
+    ping(&tested).await;
+    let dir = tested.socket_dir().to_path_buf();
+    drop(tested);
+    assert!(eventually(|| server.connections() == 1).await);
+    assert!(eventually(|| !dir.exists()).await);
+    ping(&shared).await;
+    tunnels.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_stops_waiting_leases() {
+    let home = Home::short();
+    let (server, _key) = tunnel_server(&home, ServerOpts::default()).await;
+    let echo = echo_server().await;
+    let tunnels = Tunnels::new(home.env.clone());
+    let s = secrets();
+    let cfg = tunnel_config("test", echo, PasswordMode::Keyring);
+    let (p, mut questions) = channel_prompter();
+    let mut lease = Box::pin(take_lease(&tunnels, &cfg, &s, p));
+    let (_req, mut reply) = tokio::select! {
+        r = &mut lease => panic!("finished without the answer: {:?}", r.err()),
+        q = questions.recv() => q.unwrap(),
+    };
+    tunnels.shutdown().await;
+    assert!(matches!(lease.await, Err(SshError::Lost { .. })));
+    tokio::time::timeout(Duration::from_secs(5), reply.closed())
+        .await
+        .expect("the question stays open");
+    assert!(server.wait_closed(Duration::from_secs(5)).await);
+    assert!(home.tunnel_dirs().is_empty());
 }

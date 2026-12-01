@@ -1,5 +1,12 @@
-//! The login to one SSH server (one hop): the transport, the handshake with
-//! the host key check (design §6.7) and the authentication ([`super::auth`]).
+//! The login to one SSH server (one hop): the transport (TCP, a channel of
+//! the hop before it, or a `ProxyCommand`), the handshake with the host key
+//! check (design §6.7) and the authentication ([`super::auth`]); and the
+//! chain of hops `ProxyJump` and `ProxyCommand` make (`chain`, design
+//! §6.5).
+
+mod abandon;
+pub(crate) mod chain;
+mod proxy_command;
 
 use std::borrow::Cow;
 use std::fmt;
@@ -11,8 +18,13 @@ use std::time::Duration;
 
 use russh::client;
 use russh::keys::{Algorithm, PublicKey, PublicKeyOrCertificate};
-use russh::Preferred;
+use russh::{Channel, ChannelStream, Disconnect, Preferred};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
+use tokio::sync::watch;
+
+use abandon::{Cut, Handshake};
+use proxy_command::ProxyCommand;
 
 use super::auth::{self, AuthCtx};
 use super::config::{ResolvedHost, StrictMode};
@@ -21,7 +33,7 @@ use super::known_hosts::{self, HostKeyStatus};
 use super::prompt::{PromptAnswer, PromptRequest, Prompter};
 use super::{HopLabel, HostKeyChange, Method, SshEnv, SshError};
 use crate::config::connections::PasswordMode;
-use crate::i18n::{trf, Msg};
+use crate::i18n::{tr, trf, Msg};
 use crate::secrets::{Secret, Secrets, SshSecretKind};
 
 /// Host keys trusted until the process exits: keys the user trusted (or
@@ -145,19 +157,70 @@ impl Login {
     pub fn is_closed(&self) -> bool {
         self.conn.handle.is_closed()
     }
+
+    /// Opens a `direct-tcpip` channel from this hop to `host:port`.
+    pub(crate) async fn open_direct(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<Channel<client::Msg>, russh::Error> {
+        self.conn
+            .handle
+            .channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0)
+            .await
+    }
+
+    /// Says goodbye to the server; the connection ends once nothing uses
+    /// it any more.
+    pub(crate) async fn disconnect(&self) {
+        let _ = self
+            .conn
+            .handle
+            .disconnect(Disconnect::ByApplication, "", "en")
+            .await;
+    }
+
+    /// Becomes `true` when the connection has ended.
+    pub(crate) fn ended(&self) -> watch::Receiver<bool> {
+        self.conn.state.closed.subscribe()
+    }
+
+    /// Why the connection ended, localized, when it ended on its own (the
+    /// server closed it, keepalives went unanswered, the transport broke).
+    pub(crate) fn end_reason(&self) -> Option<String> {
+        self.conn.state.lock().ended.clone()
+    }
 }
 
 /// Connects straight over TCP to the host `r` describes and logs in:
-/// host key check, then authentication. Each network step gets `r`'s
+/// host key check, then authentication. `r.proxy` is not followed (the
+/// tunnel follows it, `chain`). Each network step gets `r`'s
 /// `ConnectTimeout` (else `ctx.timeout`); time spent waiting for the user
 /// does not count. An agent that cannot be reached is a warning.
 pub async fn login(r: &ResolvedHost, ctx: &EstablishCtx) -> Result<Login, SshError> {
-    let hop = HopLabel {
+    login_over(Transport::Tcp, r, &label(r, None), ctx).await
+}
+
+/// The label of the hop `r` describes, with the first hop in front of it.
+pub(crate) fn label(r: &ResolvedHost, via: Option<String>) -> HopLabel {
+    HopLabel {
         user: r.user.clone(),
         host: r.hostname.clone(),
         port: r.port,
-        via: None,
-    };
+        via,
+    }
+}
+
+/// Logs in to the hop `r` describes over `transport`: agent, handshake
+/// with the host key check, then authentication. The one login step of
+/// every hop, alone ([`login`]) or in a chain (`chain::establish`).
+pub(crate) async fn login_over(
+    transport: Transport,
+    r: &ResolvedHost,
+    hop: &HopLabel,
+    ctx: &EstablishCtx,
+) -> Result<Login, SshError> {
+    let hop = hop.clone();
     let limit = step_limit(r, ctx);
     let mut warnings = Vec::new();
     let mut agent = match auth::connect_agent(r, &ctx.env, limit).await {
@@ -167,7 +230,7 @@ pub async fn login(r: &ResolvedHost, ctx: &EstablishCtx) -> Result<Login, SshErr
             None
         }
     };
-    let mut conn = connect_hop(Transport::Tcp, r, &hop, ctx).await?;
+    let mut conn = connect_hop(transport, r, &hop, ctx).await?;
     let deadline = Deadline::new(limit);
     let mut actx = AuthCtx {
         secrets: &ctx.secrets,
@@ -193,7 +256,18 @@ pub async fn login(r: &ResolvedHost, ctx: &EstablishCtx) -> Result<Login, SshErr
 pub(crate) enum Transport {
     /// A TCP connection to the hop's host and port.
     Tcp,
+    /// A `direct-tcpip` channel the hop before this one opened to it
+    /// (`ProxyJump`).
+    Stream(ChannelStream<client::Msg>),
+    /// The stdin and stdout of this command, run with `sh -c`
+    /// (`ProxyCommand`, tokens already expanded).
+    Command(String),
 }
+
+/// A byte stream an SSH session can run over.
+trait Duplex: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Duplex for T {}
 
 /// A hop's SSH connection, before or after authentication.
 pub(crate) struct HopConn {
@@ -201,13 +275,27 @@ pub(crate) struct HopConn {
     pub(crate) handle: client::Handle<HopHandler>,
     /// What the session's handler learned.
     pub(crate) state: Arc<HopState>,
+    /// The `ProxyCommand` carrying the connection, killed when the
+    /// connection is dropped.
+    _proxy: Option<ProxyCommand>,
 }
 
 /// What a [`HopHandler`] records while the session runs (it lives in
 /// `russh`'s session task).
-#[derive(Default)]
 pub(crate) struct HopState {
     inner: Mutex<Shared>,
+    /// Becomes `true` when the session has ended (its handler is dropped
+    /// with it).
+    closed: watch::Sender<bool>,
+}
+
+impl Default for HopState {
+    fn default() -> HopState {
+        HopState {
+            inner: Mutex::default(),
+            closed: watch::Sender::new(false),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -218,6 +306,8 @@ struct Shared {
     prompted: bool,
     /// The server's message when it closed the connection.
     disconnect: Option<String>,
+    /// Why the session ended, localized, once it has.
+    ended: Option<String>,
 }
 
 impl HopState {
@@ -272,6 +362,8 @@ pub(crate) struct HopHandler {
     deadline: Deadline,
     trusted: TrustedKeys,
     state: Arc<HopState>,
+    /// Whether the caller abandoned the handshake (`abandon`).
+    abandon: watch::Receiver<Option<bool>>,
 }
 
 impl client::Handler for HopHandler {
@@ -287,7 +379,15 @@ impl client::Handler for HopHandler {
                 PublicKey::new(cert.public_key().clone(), "")
             }
         };
-        self.verify(&key).await.map_err(HopError::Ssh)?;
+        // A caller that went away takes its question with it.
+        tokio::select! {
+            verified = self.verify(&key) => verified.map_err(HopError::Ssh)?,
+            () = abandon::abandoned(self.abandon.clone()) => {
+                return Err(HopError::Ssh(SshError::HostKeyRejected {
+                    hop: self.hop.clone(),
+                }))
+            }
+        }
         self.state.lock().host_key_algorithm = key.algorithm().as_str().to_owned();
         Ok(true)
     }
@@ -298,11 +398,31 @@ impl client::Handler for HopHandler {
     ) -> Result<(), HopError> {
         match reason {
             client::DisconnectReason::ReceivedDisconnect(info) => {
-                self.state.lock().disconnect = Some(info.message);
+                let mut shared = self.state.lock();
+                shared.ended = Some(trf(Msg::SshClosedByServer, &[("msg", &info.message)]));
+                shared.disconnect = Some(info.message);
                 Ok(())
             }
-            client::DisconnectReason::Error(e) => Err(e),
+            client::DisconnectReason::Error(e) => {
+                let reason = match &e {
+                    HopError::Russh(russh::Error::KeepaliveTimeout) => {
+                        tr(Msg::SshKeepaliveTimeout).to_string()
+                    }
+                    HopError::Russh(e) => trf(Msg::SshConnectionClosed, &[("msg", e)]),
+                    HopError::Ssh(e) => e.localized(),
+                };
+                self.state.lock().ended = Some(reason);
+                Err(e)
+            }
         }
+    }
+}
+
+impl Drop for HopHandler {
+    /// The handler lives in `russh`'s session task: it is dropped when the
+    /// session ends, however it ends.
+    fn drop(&mut self) {
+        self.state.closed.send_replace(true);
     }
 }
 
@@ -407,8 +527,13 @@ pub(crate) async fn connect_hop(
     ctx: &EstablishCtx,
 ) -> Result<HopConn, SshError> {
     let limit = step_limit(r, ctx);
-    let stream = match transport {
-        Transport::Tcp => tcp(r, hop, limit).await?,
+    let (stream, mut proxy): (Box<dyn Duplex>, Option<ProxyCommand>) = match transport {
+        Transport::Tcp => (Box::new(tcp(r, hop, limit).await?), None),
+        Transport::Stream(stream) => (Box::new(stream), None),
+        Transport::Command(command) => {
+            let (process, stream) = ProxyCommand::spawn(&command, hop)?;
+            (Box::new(stream), Some(process))
+        }
     };
     let name = known_hosts::lookup_name(r);
     let files: Vec<PathBuf> = r
@@ -426,6 +551,8 @@ pub(crate) async fn connect_hop(
     };
     let deadline = Deadline::new(limit);
     let state = Arc::new(HopState::default());
+    let (handshake, abandon) = Handshake::start();
+    let stream = Cut::new(stream, abandon.clone());
     let handler = HopHandler {
         hop: hop.clone(),
         name,
@@ -437,13 +564,31 @@ pub(crate) async fn connect_hop(
         deadline: deadline.clone(),
         trusted: ctx.trusted.clone(),
         state: state.clone(),
+        abandon,
     };
     let config = Arc::new(client_config(r, &known));
-    match deadline
+    let result = deadline
         .run(client::connect_stream(config, stream, handler))
-        .await
-    {
-        Ok(Ok(handle)) => Ok(HopConn { handle, state }),
+        .await;
+    if result.as_ref().is_ok_and(|r| r.is_err()) {
+        // A `ProxyCommand` that exited explains the failure better than
+        // the broken pipe the handshake saw.
+        if let Some(e) = match proxy.as_mut() {
+            Some(p) => p.exit_error(hop).await,
+            None => None,
+        } {
+            return Err(e);
+        }
+    }
+    match result {
+        Ok(Ok(handle)) => {
+            handshake.finished();
+            Ok(HopConn {
+                handle,
+                state,
+                _proxy: proxy,
+            })
+        }
         Ok(Err(HopError::Ssh(e))) => Err(e),
         Ok(Err(HopError::Russh(_))) if state.lock().prompted => {
             Err(SshError::ServerGaveUp { hop: hop.clone() })
@@ -537,7 +682,7 @@ async fn tcp(r: &ResolvedHost, hop: &HopLabel, limit: Duration) -> Result<TcpStr
 }
 
 /// The limit of each network step of the hop.
-fn step_limit(r: &ResolvedHost, ctx: &EstablishCtx) -> Duration {
+pub(crate) fn step_limit(r: &ResolvedHost, ctx: &EstablishCtx) -> Duration {
     r.connect_timeout.unwrap_or(ctx.timeout)
 }
 
