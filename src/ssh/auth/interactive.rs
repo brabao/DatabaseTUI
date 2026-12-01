@@ -7,7 +7,7 @@
 //! [`is_password_prompt`] is answered like the password method, and any
 //! other round (one-time codes) is asked every time and never kept.
 
-use russh::client::KeyboardInteractiveAuthResponse as Reply;
+use russh::client::{AuthResult, KeyboardInteractiveAuthResponse as Reply};
 
 use super::{gave_up, method_names, settle, AuthCtx, Run, Step};
 use crate::secrets::{Secret, SshSecretKind};
@@ -161,17 +161,26 @@ pub(super) async fn password_attempt(
             .run(conn.handle.authenticate_password(r.user.clone(), text))
             .await;
         let reply = settle(conn, hop, ctx.deadline, run, password.typed, reply)?;
+        // `russh` turns a connection that closed before the server replied
+        // into a failure listing no methods: the answer was never judged.
+        let unanswered = matches!(
+            &reply,
+            AuthResult::Failure { remaining_methods, partial_success: false }
+                if remaining_methods.is_empty()
+        );
         match Step::of(reply) {
-            Step::Failed => {
-                run.password_refused = true;
-                if conn.handle.is_closed() {
-                    return if password.typed {
-                        Err(gave_up(conn, hop, run))
-                    } else {
-                        Ok(Step::Failed)
-                    };
-                }
+            Step::Failed if conn.handle.is_closed() => {
+                // A real refusal before the hang-up is a failed login
+                // (the loop reports it); only a typed answer the server
+                // never replied to means it gave up waiting.
+                return if unanswered && password.typed {
+                    Err(gave_up(conn, hop, run))
+                } else {
+                    run.password_refused |= !unanswered;
+                    Ok(Step::Failed)
+                };
             }
+            Step::Failed => run.password_refused = true,
             step => {
                 let store = accepted(hop, ctx, password);
                 return Ok(run.record(step, Method::Password, store));
@@ -180,10 +189,14 @@ pub(super) async fn password_attempt(
     }
 }
 
-/// The `keyboard-interactive` method: each round goes to the user (or,
-/// for a password round, to the stored password). A failed exchange
+/// The `keyboard-interactive` method: each round goes to the user; the
+/// first password round of an exchange is the password (stored, or asked
+/// as [`PromptRequest::Password`]), and later ones (PAM's "New password:")
+/// are asked with the server's text and never kept. A failed exchange
 /// starts over while the user has questions left
 /// (`NumberOfPasswordPrompts`) or a stored password was just refused.
+/// With `NumberOfPasswordPrompts 0`, like OpenSSH, the method is only
+/// tried when a stored password could answer.
 pub(super) async fn kbd_attempt(
     conn: &mut HopConn,
     hop: &HopLabel,
@@ -192,13 +205,13 @@ pub(super) async fn kbd_attempt(
     run: &mut Run,
 ) -> Result<Step, SshError> {
     let may_ask = ctx.may_ask(r);
-    if !may_ask {
+    if !may_ask || r.password_prompts == 0 {
         // Only a stored password could answer: do not start without one.
         let owner = password_owner(hop);
         let stored =
             !run.password_refused && ctx.stored(SshSecretKind::Password, &owner).await.is_some();
         if !stored {
-            run.barred = true;
+            run.barred |= !may_ask;
             return Ok(Step::Failed);
         }
     }
@@ -209,6 +222,9 @@ pub(super) async fn kbd_attempt(
         // Whether the user answered a question in this exchange.
         let mut asked = false;
         let mut password: Option<Candidate> = None;
+        // The exchange's first password round was seen: later ones are
+        // ordinary rounds.
+        let mut password_round = false;
         // A round could not be answered: the exchange is ended with empty
         // answers, and the method given up.
         let mut abandoned = false;
@@ -240,7 +256,8 @@ pub(super) async fn kbd_attempt(
             let count = prompts.len();
             let answers = if prompts.is_empty() {
                 Some(Vec::new())
-            } else if is_password_prompt(&prompts) {
+            } else if !password_round && is_password_prompt(&prompts) {
+                password_round = true;
                 match next_password(hop, r, ctx, run, &mut typed_passwords).await {
                     Some(candidate) => {
                         asked |= candidate.typed;
@@ -292,11 +309,10 @@ pub(super) async fn kbd_attempt(
             run.password_refused = true;
         }
         if conn.handle.is_closed() {
-            return if asked && !abandoned {
-                Err(gave_up(conn, hop, run))
-            } else {
-                Ok(Step::Failed)
-            };
+            // The server refused, then hung up: a failed login (the loop
+            // reports it). Hanging up before replying is caught by
+            // `settle`, as `russh` reports it as an error.
+            return Ok(Step::Failed);
         }
         if asked {
             asked_exchanges += 1;
