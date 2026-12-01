@@ -273,10 +273,14 @@ pub struct EditorTab {
     pub use_pending: Option<String>,
     /// The run (current or superseded) whose pending result the session is
     /// reading to its end without cancelling it (`Draining`), until that
-    /// statement ends, a later run starts or a transaction command answers.
+    /// statement ends, a later run starts or a transaction command answers
+    /// (a run only sent waits behind the drain).
     pub draining: Option<u64>,
     /// The tab's worker, spawned on first execution.
     pub session: Option<SessionHandle>,
+    /// Whether the session is still connecting (spawned, neither
+    /// `Connected` nor `ConnectFailed` yet).
+    pub connecting: bool,
     /// Result tabs of the last (or current) run.
     pub results: ResultTabs,
     /// Id of the run whose events update `results`.
@@ -339,6 +343,7 @@ impl EditorTab {
             use_pending: None,
             draining: None,
             session: None,
+            connecting: false,
             results: ResultTabs::default(),
             running: None,
             pending: None,
@@ -408,7 +413,9 @@ impl EditorTab {
     /// Moves the current run to the superseded list, keeping it bounded.
     /// A run evicted from the list will never be heard of again: its
     /// statement in flight is returned as a cancelled history entry (see
-    /// [`PendingRun::interrupted`]) for the caller to record.
+    /// [`PendingRun::interrupted`]) for the caller to record. A drain goes
+    /// on ([`EditorTab::draining`]): the session keeps reading the result
+    /// whatever run comes next.
     #[must_use = "the returned entries must be recorded in the history"]
     pub fn supersede(&mut self) -> Vec<NewEntry> {
         let mut entries = Vec::new();
@@ -421,7 +428,6 @@ impl EditorTab {
         }
         self.running = None;
         self.fetching = false;
-        self.draining = None;
         entries
     }
 
@@ -447,6 +453,7 @@ impl EditorTab {
     /// (closed, lost or dead); the next run starts a new one.
     pub fn forget_session_state(&mut self) {
         self.session = None;
+        self.connecting = false;
         self.running = None;
         self.pending = None;
         self.stale.clear();
@@ -882,6 +889,19 @@ mod tests {
         }
         assert!(tab.running.is_none() && tab.pending.is_none());
         assert_eq!(tab.stale.len(), MAX_STALE);
+        // A drain goes on whatever run comes next.
+        tab.draining = Some(19);
+        tab.pending = Some(PendingRun::new(
+            20,
+            "t1".into(),
+            "c".into(),
+            "c".into(),
+            Dialect::Sqlite,
+            &[("select 1".into(), 0)],
+        ));
+        tab.running = Some(20);
+        let _ = tab.supersede();
+        assert_eq!(tab.draining, Some(19));
         assert!(tab.run_mut(19).is_some());
         assert!(tab.run_mut(0).is_none());
     }

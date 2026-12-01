@@ -272,9 +272,16 @@ impl App {
             }
         }
 
+        let connecting;
+        let hint = if self.tabs.active().connecting {
+            connecting = format!("{}  {}", super::keys::connecting_hint(), self.hint);
+            connecting.as_str()
+        } else {
+            self.hint.as_str()
+        };
         f.render_widget(
             StatusBar {
-                hint: &self.hint,
+                hint,
                 mode: vim.as_ref().map(|(l, k)| (*l, k.as_str())),
                 message: self.status.as_ref().map(|(m, l)| (m.as_str(), *l)),
                 theme,

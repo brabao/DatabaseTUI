@@ -12,7 +12,7 @@ use crate::db::types::{Column, Value};
 use crate::db::worker::SessionCommand;
 use crate::export::job::{
     is_rerunnable, spawn_file_export, spawn_query_export, ConnectSpec, ExportEvent, ExportHandle,
-    ExportRequest, ExportScope,
+    ExportRequest, ExportScope, QuerySource,
 };
 use crate::export::{guess_table, CappedWriter, ExportOptions, Exporter, Format};
 use crate::fuzzy::fold;
@@ -33,7 +33,8 @@ pub(super) struct RunningExport {
     pub(super) tab: u64,
     /// Controls the job.
     pub(super) handle: ExportHandle,
-    /// What it writes: the export started again after a password prompt.
+    /// What it writes (with the result an "all rows" export runs again):
+    /// the export started again after a password prompt.
     pub(super) request: ExportRequest,
     /// The connection an "all rows" export connects to.
     pub(super) conn: Option<String>,
@@ -261,58 +262,61 @@ impl App {
     /// Starts an export job for the result tab shown: its loaded rows are
     /// written by a blocking task, or its statement runs again on a new
     /// connection to the connection that produced it, in the database it
-    /// ran in (an error when that connection was deleted). While that
-    /// connection opens, the export dialog shows it connecting and `Esc`
-    /// there cancels the export.
-    pub(super) fn start_export(&mut self, req: ExportRequest) {
+    /// ran in (an error when that connection was deleted). What runs again
+    /// is kept in the request ([`ExportRequest::source`]): starting it again
+    /// after a password prompt writes that result, whatever the tab shows
+    /// by then. While that connection opens, the export dialog shows it
+    /// connecting and `Esc` there cancels the export.
+    pub(super) fn start_export(&mut self, mut req: ExportRequest) {
         let tab_id = self.tabs.active().id;
         let id = self.next_export + 1;
-        let (handle, conn) = {
-            let Some(tab) = self.exportable() else {
-                self.set_status(tr(Msg::NothingToExport), MessageLevel::Warning);
-                return;
-            };
-            match req.scope {
-                ExportScope::Loaded => (
-                    spawn_file_export(
-                        &self.rt,
-                        id,
-                        req.clone(),
-                        tab.rs.columns().to_vec(),
-                        tab.rs.rows().to_vec(),
-                        self.events.clone(),
-                    ),
-                    None,
-                ),
-                ExportScope::All => {
+        let (handle, conn) = match req.scope {
+            ExportScope::Loaded => {
+                let Some(tab) = self.exportable() else {
+                    self.set_status(tr(Msg::NothingToExport), MessageLevel::Warning);
+                    return;
+                };
+                let handle = spawn_file_export(
+                    &self.rt,
+                    id,
+                    req.clone(),
+                    tab.rs.columns().to_vec(),
+                    tab.rs.rows().to_vec(),
+                    self.events.clone(),
+                );
+                (handle, None)
+            }
+            ExportScope::All => {
+                let source = match req.source.take() {
+                    Some(source) => Some(source),
                     // The connection that produced the result, even when
                     // the editor tab moved to another one since.
-                    let cfg = tab
-                        .connection_id
-                        .as_deref()
-                        .and_then(|c| self.store.get(c))
-                        .cloned();
-                    let Some(cfg) = cfg else {
-                        self.set_status(tr(Msg::UnknownConnection), MessageLevel::Error);
-                        return;
-                    };
-                    let conn = cfg.id.clone();
-                    let spec = ConnectSpec {
-                        config: cfg,
+                    None => self.exportable().map(|tab| QuerySource {
+                        connection_id: tab.connection_id.clone().unwrap_or_default(),
                         database: tab.database.clone(),
-                        secrets: self.secrets.clone(),
-                        timeout: self.connect_timeout,
-                    };
-                    let handle = spawn_query_export(
-                        &self.rt,
-                        id,
-                        spec,
-                        tab.sql.clone(),
-                        req.clone(),
-                        self.events.clone(),
-                    );
-                    (handle, Some(conn))
-                }
+                        sql: tab.sql.clone(),
+                    }),
+                };
+                let Some(source) = source else {
+                    self.set_status(tr(Msg::NothingToExport), MessageLevel::Warning);
+                    return;
+                };
+                let Some(cfg) = self.store.get(&source.connection_id).cloned() else {
+                    self.set_status(tr(Msg::UnknownConnection), MessageLevel::Error);
+                    return;
+                };
+                let conn = cfg.id.clone();
+                let spec = ConnectSpec {
+                    config: cfg,
+                    database: source.database.clone(),
+                    secrets: self.secrets.clone(),
+                    timeout: self.connect_timeout,
+                };
+                let sql = source.sql.clone();
+                req.source = Some(source);
+                let handle =
+                    spawn_query_export(&self.rt, id, spec, sql, req.clone(), self.events.clone());
+                (handle, Some(conn))
             }
         };
         self.next_export = id;
@@ -350,10 +354,23 @@ impl App {
 
     /// `F9`: cancels the active tab's statement while one executes;
     /// otherwise the tab's exports, if any; otherwise stops a paged result
-    /// (or says nothing is running).
+    /// (or says nothing is running). While the session drains a result, a
+    /// run waiting behind the drain is cancelled at once (it never reaches
+    /// the server; the worker reports it cancelled) and cancelling the
+    /// drain itself is asked, both by the same `F9`.
     pub(super) fn cancel(&mut self) {
-        let tab = self.tabs.active();
+        let tab = self.tabs.active_mut();
         if tab.is_draining() {
+            if tab.running.is_some() && tab.running != tab.draining {
+                if let Some(s) = &tab.session {
+                    s.send(SessionCommand::Cancel);
+                }
+                // Dropped, or cancelled if it already started: either way
+                // the run ends after what it reports next.
+                if let Some(run) = tab.pending.as_mut() {
+                    run.cancel_requested = true;
+                }
+            }
             // Cancelling the result being drained aborts the transaction.
             self.modal = Some(Modal::Confirm {
                 title: tr(Msg::TxCloseTitle).to_string(),
@@ -362,6 +379,7 @@ impl App {
             });
             return;
         }
+        let tab = self.tabs.active();
         if !tab.is_busy() {
             let tab_id = tab.id;
             let mut cancelled = false;
@@ -379,7 +397,9 @@ impl App {
     }
 
     /// The user agreed to cancel the result tab `id` is draining, aborting
-    /// its open transaction.
+    /// its open transaction. The run ends there when it is the one being
+    /// drained (a run behind the drain was cancelled by the `F9` that
+    /// asked).
     pub(super) fn abort_tx(&mut self, id: u64) {
         let Some(tab) = self.tabs.get_mut(id) else {
             return;
@@ -387,8 +407,10 @@ impl App {
         if let Some(s) = &tab.session {
             s.send(SessionCommand::ConfirmAbortTx);
         }
-        if let Some(run) = tab.pending.as_mut() {
-            run.cancel_requested = true;
+        if tab.running.is_some() && tab.running == tab.draining {
+            if let Some(run) = tab.pending.as_mut() {
+                run.cancel_requested = true;
+            }
         }
     }
 

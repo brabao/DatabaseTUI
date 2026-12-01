@@ -1161,6 +1161,7 @@ impl ExportFormState {
                 table: table.to_string(),
                 dialect: self.dialect,
             },
+            source: None,
         })
     }
 
@@ -1655,11 +1656,13 @@ impl ModalView<'_> {
         let (dx, dy) = match self.modal {
             Modal::Prompt { input, .. } => (text_cols(input), 0),
             Modal::Palette(p) => (2 + text_cols(&p.query), 0),
-            Modal::Password { input, .. } => (
-                text_cols(&password_label())
-                    .saturating_add(u16::try_from(input.char_count()).unwrap_or(u16::MAX)),
-                0,
-            ),
+            Modal::Password { input, .. } => {
+                let shown = password_shown(input, usize::from(r.width.saturating_sub(4)));
+                (
+                    text_cols(&password_label()).saturating_add(text_cols(&shown)),
+                    0,
+                )
+            }
             Modal::ConnectionForm(f) => {
                 let room =
                     usize::from(r.width.saturating_sub(4)).saturating_sub(form_label_width() + 2);
@@ -1927,10 +1930,8 @@ impl Widget for ModalView<'_> {
             Modal::Export(st) => export_lines(st, t, usize::from(inner.width)),
             Modal::Palette(p) => palette_lines(p, t, inner.width as usize),
             Modal::Password { error, input, .. } => {
-                let mut out = vec![Line::styled(
-                    format!("{}{}", password_label(), "•".repeat(input.char_count())),
-                    text,
-                )];
+                let shown = password_shown(input, usize::from(inner.width));
+                let mut out = vec![Line::styled(format!("{}{shown}", password_label()), text)];
                 if let Some(e) = error {
                     out.push(Line::default());
                     out.push(Line::styled(e.clone(), Style::default().fg(t.error)));
@@ -1984,6 +1985,14 @@ const PASSWORD_WIDTH: u16 = 60;
 /// The label before the password dialog's masked field.
 fn password_label() -> String {
     format!("{}: ", tr(Msg::FormPassword))
+}
+
+/// The password dialog's mask as shown after its label in a line `width`
+/// columns wide: its end, behind a `…`, once it no longer fits with a
+/// column left for the cursor (see [`field_view`]).
+fn password_shown(input: &PasswordInput, width: usize) -> String {
+    let room = width.saturating_sub(usize::from(text_cols(&password_label())));
+    field_view(&"•".repeat(input.char_count()), room)
 }
 
 /// Most commands the palette lists at once.
@@ -2988,6 +2997,30 @@ mod tests {
         assert!(text.contains(tr(Msg::FormUserRequired)), "{text}");
         assert!(text.contains(tr(Msg::FormHint)), "{text}");
         insta::assert_snapshot!("network_form_80x24", term.backend());
+    }
+
+    #[test]
+    fn password_input_scrolls_past_width() {
+        init(Locale::PtBr);
+        let mut m = password_modal(None);
+        type_in(&mut m, &"x".repeat(80));
+        let term = render_term(&m, 80, 12);
+        let area = Rect::new(0, 0, 80, 12);
+        let theme = Theme::default();
+        let v = ModalView {
+            modal: &m,
+            connections: &[],
+            theme: &theme,
+        };
+        let r = v.rect(area);
+        // The field holds 56 columns between the borders and the padding.
+        assert_eq!(r.width - 4, 56);
+        let (x, y) = v.cursor(area).expect("cursor");
+        assert!(x < r.x + r.width - 2, "cursor {x} past the field of {r:?}");
+        let buf = term.backend().buffer();
+        assert_eq!(buf[(x - 1, y)].symbol(), "•");
+        assert_eq!(buf[(x, y)].symbol(), " ");
+        insta::assert_snapshot!("password_input_scrolled", term.backend());
     }
 
     #[test]

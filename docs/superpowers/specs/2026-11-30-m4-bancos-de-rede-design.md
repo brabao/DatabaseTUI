@@ -194,8 +194,10 @@ diferenças por `ServerVersion`), mais `db/net.rs` com o que é comum (opções 
 timeout, filtro de segredo, conversão de texto em `Value`).
 
 - **Conectar**: timeout de **10 s** (`connect_timeout_secs` no `config.toml`).
-  Conectar é cancelável: `Esc`/`F9` numa aba "conectando…" abandona a tentativa;
-  o mesmo vale para a conexão extra do "exportar tudo" (pendência do M2).
+  Conectar é cancelável: `F9` numa aba "conectando…" abandona a tentativa; o
+  `Esc` mantém o sentido de edição, e a dica de status da aba diz `F9 cancela`.
+  A conexão extra do "exportar tudo" também é cancelável (pendência do M2): ali
+  o `Esc` do diálogo do export cancela.
 - **Versão**: `ServerVersion` traz produto (PostgreSQL, MySQL, MariaDB) e versão
   numérica. O MariaDB é reconhecido pela string de versão mesmo quando o usuário
   escolheu `mysql` (e vice-versa): o driver segue o servidor real e o app avisa a
