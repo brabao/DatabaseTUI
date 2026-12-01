@@ -12,13 +12,12 @@ use std::path::{Path, PathBuf};
 use russh::keys::{Certificate, PrivateKey, PublicKey};
 use zeroize::Zeroizing;
 
-use super::auth::AuthCtx;
+use super::auth::{Asked, AuthCtx};
 use super::config::ResolvedHost;
 use super::deadline::Deadline;
 use super::hop::{blocking, warning};
 use super::prompt::{PromptAnswer, PromptRequest};
 use super::HopLabel;
-use crate::config::connections::PasswordMode;
 use crate::i18n::{trf, Msg};
 use crate::secrets::{Secret, SshSecretKind};
 
@@ -49,39 +48,41 @@ pub(crate) async fn load_certificate(path: &Path) -> Result<Certificate, String>
 }
 
 /// Reads and, when encrypted, decrypts the key in `path`. Returns the key,
-/// plus the passphrase (with its owner) when the user typed it, so the
-/// caller can store it; a stored passphrase that worked as it was is not
-/// handed back. `None` when the key cannot be used: unreadable or in a
-/// format or cipher we cannot decrypt (one warning, no question), or no
-/// passphrase that works (none stored, the user declined, `secrets =
-/// none`, `BatchMode`, or [`PASSPHRASE_TRIES`] wrong ones). The `bool`
-/// tells whether the user was asked. Decryption is local work (bcrypt is
-/// slow by design), so the deadline is paused while it runs.
+/// plus the passphrase (with its owner) when it has to be stored: the user
+/// typed it, or it was only kept in memory for a `keyring` connection
+/// ([`AuthCtx::stored`]); a stored passphrase that worked as the keyring
+/// holds it is not handed back. `None` when the key cannot be used:
+/// unreadable or in a format or cipher we cannot decrypt (one warning, no
+/// question), or no passphrase that works (none stored, the user declined,
+/// `secrets = none`, `BatchMode`, or [`PASSPHRASE_TRIES`] wrong ones). The
+/// [`Asked`] tells whether the user was asked, or would have been but may
+/// not be. Decryption is local work (bcrypt is slow by design), so the
+/// deadline is paused while it runs.
 pub(crate) async fn unlock(
     hop: &HopLabel,
     path: &Path,
     r: &ResolvedHost,
     ctx: &AuthCtx<'_>,
     warnings: &mut Vec<String>,
-) -> (Option<(PrivateKey, Option<(String, Secret)>)>, bool) {
+) -> (Option<(PrivateKey, Option<(String, Secret)>)>, Asked) {
     let p = path.to_path_buf();
     let text = match blocking(move || std::fs::read_to_string(p).map(Zeroizing::new)).await {
         Ok(Ok(text)) => text,
         Ok(Err(e)) => {
             warnings.push(unusable(hop, path, &e.to_string()));
-            return (None, false);
+            return (None, Asked::No);
         }
         Err(message) => {
             warnings.push(unusable(hop, path, &message));
-            return (None, false);
+            return (None, Asked::No);
         }
     };
     match decode_in_background(&text, None, ctx.deadline).await {
-        Ok(key) => return (Some((key, None)), false),
+        Ok(key) => return (Some((key, None)), Asked::No),
         Err(Decode::Encrypted | Decode::Wrong) => {}
         Err(Decode::Bad(message)) => {
             warnings.push(unusable(hop, path, &message));
-            return (None, false);
+            return (None, Asked::No);
         }
     }
 
@@ -94,24 +95,16 @@ pub(crate) async fn unlock(
             .to_string()
     };
     let kind = SshSecretKind::Passphrase;
-    let mut stored = match ctx.mode {
-        PasswordMode::Keyring => ctx
-            .secrets
-            .ssh_lookup(ctx.conn_id, kind, &owner)
-            .await
-            .ok()
-            .flatten(),
-        PasswordMode::Ask => ctx.secrets.ssh_recall(ctx.conn_id, kind, &owner),
-        PasswordMode::None => None,
-    };
-    let may_ask = ctx.mode != PasswordMode::None && !r.batch_mode;
+    let mut stored = ctx.stored(kind, &owner).await;
+    let may_ask = ctx.may_ask(r);
     let mut typed = 0;
     let mut retry = false;
+    let asked = |typed: usize| if typed > 0 { Asked::Yes } else { Asked::No };
     loop {
-        let from_storage = stored.is_some();
-        let passphrase = match stored.take() {
-            Some(s) => s,
-            None if may_ask && typed < PASSPHRASE_TRIES => {
+        let (passphrase, settled) = match stored.take() {
+            Some(found) => found,
+            None if !may_ask => return (None, Asked::Barred),
+            None if typed < PASSPHRASE_TRIES => {
                 typed += 1;
                 let req = PromptRequest::Passphrase {
                     hop: hop.clone(),
@@ -123,11 +116,11 @@ pub(crate) async fn unlock(
                     ctx.prompter.ask(req).await
                 };
                 match answer {
-                    PromptAnswer::Secret(s) => s,
-                    _ => return (None, true),
+                    PromptAnswer::Secret(s) => (s, false),
+                    _ => return (None, Asked::Yes),
                 }
             }
-            None => return (None, typed > 0),
+            None => return (None, asked(typed)),
         };
         match decode_in_background(&text, Some(&passphrase), ctx.deadline).await {
             Ok(key) => {
@@ -135,13 +128,13 @@ pub(crate) async fn unlock(
                 // server gives up does not ask again.
                 let copy = Secret::new(passphrase.expose().to_owned());
                 ctx.secrets.ssh_remember(ctx.conn_id, kind, &owner, copy);
-                let typed_now = (!from_storage).then_some((owner, passphrase));
-                return (Some((key, typed_now)), typed > 0);
+                let to_store = (!settled).then_some((owner, passphrase));
+                return (Some((key, to_store)), asked(typed));
             }
             Err(Decode::Encrypted | Decode::Wrong) => retry = true,
             Err(Decode::Bad(message)) => {
                 warnings.push(unusable(hop, path, &message));
-                return (None, typed > 0);
+                return (None, asked(typed));
             }
         }
     }
@@ -322,6 +315,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::config::connections::PasswordMode;
     use crate::secrets::{MemorySecretStore, Secrets};
     use crate::ssh::config::{resolve, Overrides};
     use crate::ssh::prompt::ScriptedPrompter;
@@ -507,12 +501,14 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let (path, owner) = encrypted_key(d.path(), "certa");
         let s = secrets();
-        s.ssh_remember(
+        s.ssh_store(
             "c",
             SshSecretKind::Passphrase,
             &owner,
             Secret::new("certa".into()),
-        );
+        )
+        .await
+        .unwrap();
         let p = ScriptedPrompter::new(vec![]);
         // Unlocked, with nothing new to store.
         assert_eq!(
@@ -520,6 +516,40 @@ mod tests {
             Some(None)
         );
         assert!(p.requests().is_empty());
+        // `ask` keeps secrets in memory: one found there is where it
+        // belongs.
+        let s = secrets();
+        s.ssh_remember(
+            "c",
+            SshSecretKind::Passphrase,
+            &owner,
+            Secret::new("certa".into()),
+        );
+        assert_eq!(
+            try_unlock(&path, &s, PasswordMode::Ask, &p).await,
+            Some(None)
+        );
+    }
+
+    #[tokio::test]
+    async fn passphrase_only_in_memory_is_handed_back_for_the_keyring() {
+        // Typed in an earlier login that did not finish (the server gave
+        // up): in memory, never written to the keyring.
+        let d = tempfile::tempdir().unwrap();
+        let (path, owner) = encrypted_key(d.path(), "certa");
+        let s = secrets();
+        s.ssh_remember(
+            "c",
+            SshSecretKind::Passphrase,
+            &owner,
+            Secret::new("certa".into()),
+        );
+        let p = ScriptedPrompter::new(vec![]);
+        assert_eq!(
+            try_unlock(&path, &s, PasswordMode::Keyring, &p).await,
+            Some(Some((owner, "certa".to_owned())))
+        );
+        assert!(p.requests().is_empty(), "not asked again");
     }
 
     #[tokio::test]
