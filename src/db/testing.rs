@@ -15,12 +15,14 @@
 //! What a fake can do (all optional, see the builder methods):
 //! - require a password ([`FakeBehaviour::password`]): no password or a
 //!   different one fails with [`DbError::AuthFailed`];
-//! - fail, hang or panic while connecting ([`FakeBehaviour::connect`]);
+//! - fail, hang or panic while connecting ([`FakeBehaviour::connect`]),
+//!   or wait for the test before answering ([`FakeBehaviour::hold`]);
 //! - report a server version and whether it has a database level;
 //! - answer `list_databases`, `list_schemas` and `list_tables`;
 //! - answer statements by their text ([`FakeBehaviour::respond`]): rows, a
-//!   row count, an error (e.g. [`DbError::ConnectionLost`]), a panic, or
-//!   running until cancelled, optionally setting the transaction state.
+//!   row count, an error (e.g. [`DbError::ConnectionLost`]), a panic,
+//!   running until cancelled (after some rows, or none), or waiting for
+//!   the test, optionally setting the transaction state.
 //!   Statements without an answer return one row: the statement itself,
 //!   in a column named `sql`;
 //! - track transactions roughly like a server (`begin`/`commit`/`rollback`,
@@ -29,8 +31,8 @@
 //! - answer [`Session::release_policy`] ([`FakeBehaviour::release`]).
 //!
 //! [`register_fake`] returns a [`FakeServer`] to observe the server:
-//! connection attempts, sessions opened, statements run, commits and
-//! rollbacks.
+//! connection attempts, sessions opened (and still open), statements run,
+//! commits and rollbacks.
 //!
 //! [`open_session`]: super::open_session
 //! [`driver_for_config`]: super::driver_for_config
@@ -84,6 +86,19 @@ pub enum FakeExec {
     Panic,
     /// Runs until cancelled, then fails with [`DbError::Cancelled`].
     UntilCancelled,
+    /// Streams a result set like [`FakeExec::Rows`], then runs until
+    /// cancelled (the rest of the result never comes), then fails with
+    /// [`DbError::Cancelled`]. Draining it lasts until a cancel.
+    RowsUntilCancelled {
+        /// Column names.
+        columns: Vec<String>,
+        /// The rows streamed first.
+        rows: Vec<Vec<Value>>,
+    },
+    /// Waits until the test signals this `Notify` (`notify_one`, which
+    /// also lets through a statement that starts later), then answers
+    /// like a statement without an answer.
+    Gated(Arc<Notify>),
 }
 
 /// A scripted answer to one statement text.
@@ -100,6 +115,7 @@ pub struct FakeBehaviour {
     host: String,
     password: Option<String>,
     connect: FakeConnect,
+    hold: Option<Arc<Notify>>,
     version: Option<ServerVersion>,
     has_database_level: Option<bool>,
     databases: Vec<String>,
@@ -119,6 +135,7 @@ impl FakeBehaviour {
             host: host.to_owned(),
             password: None,
             connect: FakeConnect::Accept,
+            hold: None,
             version: None,
             has_database_level: None,
             databases: vec!["app".into()],
@@ -139,6 +156,14 @@ impl FakeBehaviour {
     /// How connecting ends (after the password check).
     pub fn connect(mut self, connect: FakeConnect) -> Self {
         self.connect = connect;
+        self
+    }
+
+    /// Every connection attempt waits until the test signals `hold`
+    /// (`notify_one`: one attempt goes on per signal, even one that starts
+    /// after it), then ends as [`FakeBehaviour::connect`] says.
+    pub fn hold(mut self, hold: Arc<Notify>) -> Self {
+        self.hold = Some(hold);
         self
     }
 
@@ -222,6 +247,7 @@ impl FakeBehaviour {
 struct Stats {
     attempts: AtomicUsize,
     connections: AtomicUsize,
+    open: AtomicUsize,
     commits: AtomicUsize,
     rollbacks: AtomicUsize,
     executed: Mutex<Vec<String>>,
@@ -253,6 +279,11 @@ impl FakeServer {
     /// connection's default), in order.
     pub fn connected_to(&self) -> Vec<Option<String>> {
         lock(&self.0.connected_to).clone()
+    }
+
+    /// Sessions opened and not closed yet (dropped by their worker).
+    pub fn open_sessions(&self) -> usize {
+        self.0.open.load(Ordering::SeqCst)
     }
 
     /// Successful commits.
@@ -338,6 +369,9 @@ impl Driver for FakeDriver {
                 None => return Err(DbError::AuthFailed("no password supplied".into())),
             }
         }
+        if let Some(hold) = &b.hold {
+            hold.notified().await;
+        }
         match &b.connect {
             FakeConnect::Accept => {}
             FakeConnect::Hang => std::future::pending::<()>().await,
@@ -345,6 +379,7 @@ impl Driver for FakeDriver {
             FakeConnect::Panic => panic!("fake server panicked while connecting"),
         }
         self.server.0.connections.fetch_add(1, Ordering::SeqCst);
+        self.server.0.open.fetch_add(1, Ordering::SeqCst);
         lock(&self.server.0.connected_to).push(target.database.clone());
         let version = b.version.clone().unwrap_or_else(|| {
             let v = match self.kind {
@@ -390,6 +425,12 @@ struct FakeSession {
     tx: TxState,
     mode: TxMode,
     cancel: Arc<Cancel>,
+}
+
+impl Drop for FakeSession {
+    fn drop(&mut self) {
+        self.server.0.open.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl FakeSession {
@@ -476,6 +517,16 @@ impl Session for FakeSession {
             Some(FakeExec::UntilCancelled) => {
                 self.until_cancelled().await;
                 Err(DbError::Cancelled)
+            }
+            Some(FakeExec::RowsUntilCancelled { columns, rows }) => {
+                Self::stream(columns, rows, &sink).await;
+                self.until_cancelled().await;
+                Err(DbError::Cancelled)
+            }
+            Some(FakeExec::Gated(gate)) => {
+                gate.notified().await;
+                Self::stream(&["sql".into()], &[vec![Value::Text(text.clone())]], &sink).await;
+                Ok(Self::summary(StatementKind::Select, None))
             }
         };
         if let Some(tx) = step.and_then(|s| s.tx_after) {

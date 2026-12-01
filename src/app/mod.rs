@@ -146,6 +146,10 @@ pub struct App {
     /// Requests sent to each metadata worker and not answered yet (redone
     /// after a password prompt when the worker could not connect).
     meta_unanswered: HashMap<MetaKey, Vec<crate::db::worker::MetadataRequest>>,
+    /// The metadata worker the picker's database step started to list
+    /// databases, while nothing else uses it: closed once the list came
+    /// and the step no longer waits for it.
+    picker_meta: Option<MetaKey>,
     workspace: Workspace,
     files: FilesPanelState,
     output: OutputPanelState,
@@ -326,6 +330,7 @@ impl App {
             cache: MetadataCache::default(),
             meta: HashMap::new(),
             meta_unanswered: HashMap::new(),
+            picker_meta: None,
             workspace,
             files,
             output: OutputPanelState::default(),

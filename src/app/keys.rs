@@ -680,6 +680,14 @@ const HINT_ACTIONS: &[Action] = &[
     Action::NewConsole,
 ];
 
+/// The status-bar hint while the active tab connects, put before
+/// [`status_hint`]: says so, with the key that gives up (`F9`; `Esc` keeps
+/// its editing meaning).
+pub fn connecting_hint() -> String {
+    let key = keys_label(Action::Cancel).unwrap_or_default();
+    crate::i18n::trf(Msg::ConnectingHint, &[("key", &key)])
+}
+
 /// Builds the status-bar hint: Help, Quit, Run, Choose connection and New
 /// console, with their keys (Help and Quit first, so they survive
 /// truncation).
@@ -980,6 +988,15 @@ mod tests {
             Some(FilesNewFile)
         );
         assert_eq!(action_for(&ev(KeyCode::F(5), n), vim(ed)), Some(Run));
+    }
+
+    #[test]
+    fn connecting_hint_names_f9() {
+        init(Locale::PtBr);
+        assert_eq!(
+            connecting_hint(),
+            crate::i18n::trf(Msg::ConnectingHint, &[("key", &"F9")])
+        );
     }
 
     #[test]

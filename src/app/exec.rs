@@ -180,6 +180,7 @@ impl App {
                 mode,
             };
             tab.session = Some(spawn_session(&self.rt, id, spec, self.session_tx.clone()));
+            tab.connecting = true;
         }
         // A pending page is discarded quietly by the worker: its entry gets
         // the rows loaded so far now.
@@ -194,7 +195,7 @@ impl App {
             s.send(SessionCommand::Execute { run_id, statements });
         }
         tab.running = Some(run_id);
-        tab.draining = None;
+        // A drain goes on: the new run waits behind it.
         tab.confirmed_run = confirmed;
         tab.fetching = false;
         // The new run's results replace every result tab.
@@ -456,9 +457,27 @@ impl App {
             return Control::Continue; // the tab was closed
         };
         let tab_id = tab.id;
-        if let SessionEvent::Connected { database, .. } = &ev {
-            tab.session_database.clone_from(database);
+        let mut picked = None;
+        match &ev {
+            SessionEvent::Connected { database, .. } => {
+                tab.connecting = false;
+                tab.session_database.clone_from(database);
+            }
+            // A database picked while connecting (a `UseDatabase` the
+            // session never answered) is not lost: the next session opens
+            // there.
+            SessionEvent::ConnectFailed(_) => picked = tab.use_pending.take(),
+            _ => {}
         }
+        if let Some(db) = picked {
+            tab.database = Some(db.clone());
+            if let (Some(path), Some(conn)) = (tab.path.clone(), tab.connection_id.clone()) {
+                self.remember_file_connection(&path, &conn, Some(db));
+            }
+        }
+        let Some(tab) = self.tabs.get_mut(tab_id) else {
+            return Control::Continue;
+        };
         if let (Some(v), Some(conn)) = (&version, tab.connection_id.clone()) {
             self.password_verified(&conn);
             self.server_warnings(&conn, v);
@@ -778,6 +797,8 @@ fn connect_failed(tab: &mut EditorTab, e: &DbError) -> (Vec<NewEntry>, Status) {
         })
         .collect();
     tab.session = None;
+    tab.connecting = false;
+    tab.use_pending = None;
     tab.running = None;
     tab.fetching = false;
     tab.results.clear();
@@ -786,6 +807,31 @@ fn connect_failed(tab: &mut EditorTab, e: &DbError) -> (Vec<NewEntry>, Status) {
     }
     tab.results.fail(0, &sql, msg.clone(), None);
     (entries, Some((msg, MessageLevel::Error)))
+}
+
+/// The superseded runs of the tab older than `run_id` that never started:
+/// the worker, now starting (or failing) `run_id`, will never run them (it
+/// keeps only the latest run sent while it connects or stops a statement).
+/// Each is recorded as cancelled, on its first statement, and forgotten.
+fn replaced_runs(tab: &mut EditorTab, run_id: u64) -> Vec<NewEntry> {
+    let (replaced, kept) = std::mem::take(&mut tab.stale)
+        .into_iter()
+        .partition(|r| r.run_id < run_id && r.current.is_none());
+    tab.stale = kept;
+    replaced
+        .into_iter()
+        .filter_map(|mut run: PendingRun| {
+            let o = Outcome {
+                kind: run.kind(0),
+                status: RunStatus::Cancelled,
+                rows: None,
+                partial: false,
+                elapsed: Duration::ZERO,
+                error: None,
+            };
+            run.record(0, o)
+        })
+        .collect()
 }
 
 /// Applies a statement event (anything but `ConnectFailed`) to its tab.
@@ -820,6 +866,7 @@ fn statement_event(
             if tab.draining.is_some_and(|d| d != run_id) {
                 tab.draining = None;
             }
+            let replaced = replaced_runs(tab, run_id);
             let mut conn = None;
             if let Some(run) = tab.run_mut(run_id) {
                 conn = Some(run.connection_id.clone());
@@ -840,7 +887,11 @@ fn statement_event(
                 }
                 tab.fetching = false;
             }
-            (Vec::new(), None)
+            let cmds = replaced
+                .into_iter()
+                .map(|entry| HistoryCommand::Append { key: None, entry })
+                .collect();
+            (cmds, None)
         }
         SessionEvent::Columns { run_id, columns } => {
             if current(tab, run_id) {
@@ -981,6 +1032,9 @@ fn statement_event(
             error,
             elapsed,
         } => {
+            // A run the worker dropped before it started (`F9` behind a
+            // drain) reports this alone: older runs never start either.
+            let replaced = replaced_runs(tab, run_id);
             let cancelled = error == DbError::Cancelled;
             let position = match &error {
                 DbError::Query { position, .. } => *position,
@@ -1040,7 +1094,12 @@ fn statement_event(
             }
             // A failure always ends the run: nothing is superseded.
             let _ = finish_statement(tab, run_id, index, true);
-            (e.into_iter().collect(), status)
+            let cmds = replaced
+                .into_iter()
+                .map(|entry| HistoryCommand::Append { key: None, entry })
+                .chain(e)
+                .collect();
+            (cmds, status)
         }
     }
 }
@@ -1287,6 +1346,46 @@ mod tests {
         };
         on_tab_event(tab, ev, &mut k);
         assert_eq!(tab.draining, None);
+    }
+
+    #[test]
+    fn runs_that_never_start_are_recorded_cancelled() {
+        let mut tabs = Tabs::new();
+        tabs.open_console();
+        let tab = tabs.active_mut();
+        let mut k = 0;
+        // Runs 1 and 2 replaced before the worker ran anything.
+        for id in 1..=3 {
+            tab.pending = Some(run(id, &format!("select {id}")));
+            tab.running = Some(id);
+            if id < 3 {
+                assert!(tab.supersede().is_empty());
+            }
+        }
+        // Run 3, dropped by a `Cancel` before it started (no `Started`).
+        let ev = SessionEvent::Failed {
+            run_id: 3,
+            index: 0,
+            error: DbError::Cancelled,
+            elapsed: Duration::ZERO,
+        };
+        let (cmds, _) = on_tab_event(tab, ev, &mut k);
+        let recorded: Vec<(&str, RunStatus)> = cmds
+            .iter()
+            .map(|c| match c {
+                HistoryCommand::Append { key: None, entry } => (entry.sql.as_str(), entry.status),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            recorded,
+            [
+                ("select 1", RunStatus::Cancelled),
+                ("select 2", RunStatus::Cancelled),
+                ("select 3", RunStatus::Cancelled),
+            ]
+        );
+        assert!(tab.stale.is_empty() && tab.running.is_none());
     }
 
     #[test]

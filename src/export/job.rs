@@ -91,6 +91,18 @@ pub enum ExportScope {
     All,
 }
 
+/// The result an "all rows" export runs again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuerySource {
+    /// Id of the saved connection that produced the result.
+    pub connection_id: String,
+    /// The database the statement ran in (`None`: the connection's
+    /// default).
+    pub database: Option<String>,
+    /// The statement.
+    pub sql: String,
+}
+
 /// Everything an export needs besides the data.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportRequest {
@@ -102,6 +114,10 @@ pub struct ExportRequest {
     pub path: PathBuf,
     /// Format options.
     pub options: ExportOptions,
+    /// For [`ExportScope::All`], the result to run again, captured when the
+    /// export first starts (`None` before), so that starting it again
+    /// (after a password prompt) writes that same result.
+    pub source: Option<QuerySource>,
 }
 
 /// Progress and outcome of an export job.
@@ -695,6 +711,7 @@ mod tests {
             scope,
             path,
             options: opts(),
+            source: None,
         }
     }
 

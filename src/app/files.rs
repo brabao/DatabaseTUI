@@ -121,6 +121,9 @@ impl App {
 
     /// Gives tab `id` the connection remembered for `path`, when that
     /// connection still exists (otherwise the binding is kept untouched).
+    /// A tab already on that connection without a database (restored from
+    /// a session written before tabs kept their database) takes the
+    /// binding's database.
     pub(super) fn apply_file_connection(&mut self, id: u64, path: &Path) {
         let Some(key) = workspace_key(self.workspace.root(), path) else {
             return;
@@ -134,6 +137,10 @@ impl App {
         if let Some(t) = self.tabs.get_mut(id) {
             if t.connection_id.is_none() {
                 t.connection_id = Some(b.connection);
+                t.database = b.database;
+            } else if t.connection_id.as_deref() == Some(b.connection.as_str())
+                && t.database.is_none()
+            {
                 t.database = b.database;
             }
         }

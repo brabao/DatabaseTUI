@@ -4558,3 +4558,324 @@ fn rerun_inside_sqlite_transaction_asks() {
         a.tabs().active().running.is_none()
     });
 }
+
+// --- Connecting: replaced runs, drains, picker workers, sessions, exports ---
+
+/// The text of the connecting tab's status hint.
+fn connecting_hint() -> String {
+    trf(Msg::ConnectingHint, &[("key", &"F9")])
+}
+
+#[test]
+fn runs_replaced_while_connecting_are_recorded() {
+    let name = "runs_replaced_while_connecting_are_recorded";
+    let (mut t, _) = fake_pg_app(name, |b| b);
+    pick_fake_database(&mut t, 0);
+    // From now on a connection waits for the test.
+    let hold = Arc::new(tokio::sync::Notify::new());
+    let server = register_fake(
+        DriverKind::Postgres,
+        FakeBehaviour::new(&format!("fake://{name}")).hold(hold.clone()),
+    );
+    t.type_str("select 1");
+    for _ in 0..3 {
+        t.plain(KeyCode::F(5));
+    }
+    t.pump_until("the attempt", TIMEOUT, |_| server.attempts() == 1);
+    assert_eq!(t.app.tabs().active().stale.len(), 2);
+    hold.notify_one();
+    let cancelled = |a: &App| {
+        a.output()
+            .entries
+            .iter()
+            .filter(|e| e.sql == "select 1" && e.status == RunStatus::Cancelled)
+            .count()
+    };
+    t.pump_until("one line per run", TIMEOUT, |a| {
+        ok_entries(a, "select 1") == 1 && cancelled(a) == 2
+    });
+    assert!(t.app.tabs().active().stale.is_empty());
+    assert_eq!(server.executed(), ["select 1"]);
+    t.pump_for(Duration::from_millis(50));
+    assert_eq!(t.app.output().entries.len(), 3);
+}
+
+#[test]
+fn esc_on_a_connecting_tab_keeps_editing() {
+    use databasetui::db::testing::FakeConnect;
+    let name = "esc_on_a_connecting_tab_keeps_editing";
+    let (mut t, _) = fake_pg_app(name, |b| b);
+    pick_fake_database(&mut t, 0);
+    let server = register_fake(
+        DriverKind::Postgres,
+        FakeBehaviour::new(&format!("fake://{name}")).connect(FakeConnect::Hang),
+    );
+    assert!(!t.screen().contains(&connecting_hint()));
+    t.type_str("select 1");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the attempt", TIMEOUT, |_| server.attempts() == 1);
+    // The status hint says how to give up.
+    assert!(t.screen().contains(&connecting_hint()), "{}", t.screen());
+    // `Esc` keeps its editing meaning: the attempt goes on.
+    t.plain(KeyCode::Esc);
+    t.pump_for(Duration::from_millis(50));
+    assert!(t.app.tabs().active().running.is_some());
+    assert!(t.app.tabs().active().session.is_some());
+    assert!(!status_is(&t.app, tr(Msg::ConnectAborted)));
+    // `F9` gives up.
+    t.plain(KeyCode::F(9));
+    t.pump_until("the tab to be free", TIMEOUT, |a| {
+        a.tabs().active().running.is_none()
+    });
+    assert!(status_is(&t.app, tr(Msg::ConnectAborted)));
+    assert!(!t.screen().contains(&connecting_hint()));
+}
+
+#[test]
+fn f9_during_drain_cancels_queued_run_once() {
+    let host = "fake://f9_during_drain_cancels_queued_run_once";
+    let rows: Vec<Vec<Value>> = (0..600).map(|i| vec![Value::Int(i)]).collect();
+    let server = register_fake(
+        DriverKind::Postgres,
+        FakeBehaviour::new(host)
+            .release(databasetui::db::Release::DrainOnly)
+            .respond(
+                "select big",
+                FakeExec::RowsUntilCancelled {
+                    columns: vec!["x".into()],
+                    rows,
+                },
+            ),
+    );
+    let toml = format!("{}transactions = \"manual\"\n", fake_toml(host, "none"));
+    let mut t = TestApp::with_connections_toml(&toml);
+    pick_fake_database(&mut t, 0);
+    t.type_str("select 1;\n");
+    t.key(KeyCode::Up, KeyModifiers::NONE);
+    t.plain(KeyCode::F(5));
+    t.pump_until("the transaction", TIMEOUT, |a| {
+        a.tabs().active().tx == TxState::Open && a.tabs().active().running.is_none()
+    });
+    t.key(KeyCode::Down, KeyModifiers::NONE);
+    t.type_str("select big");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the first page", TIMEOUT, |a| {
+        a.tabs().active().page_pending()
+    });
+    // Another query: it waits behind the drain of the pending page, which
+    // never ends by itself.
+    t.type_str(";\nselect 2");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the drain", TIMEOUT, |a| a.tabs().active().is_draining());
+    // One F9: the queued run is cancelled, and the drain's cancel asked.
+    t.plain(KeyCode::F(9));
+    match t.app.modal() {
+        Some(Modal::Confirm { message, .. }) => {
+            assert_eq!(message, tr(Msg::AbortTxConfirm));
+        }
+        other => panic!("expected a confirmation, got {other:?}"),
+    }
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none());
+    let cancelled = |a: &App| {
+        a.output()
+            .entries
+            .iter()
+            .any(|e| e.sql == "select 2" && e.status == RunStatus::Cancelled)
+    };
+    t.pump_until("both runs over", TIMEOUT, |a| {
+        let tab = a.tabs().active();
+        cancelled(a) && tab.running.is_none() && tab.stale.is_empty()
+    });
+    t.pump_for(Duration::from_millis(100));
+    assert_eq!(t.app.tabs().active().draining, None);
+    assert!(
+        !server.executed().iter().any(|s| s == "select 2"),
+        "{:?}",
+        server.executed()
+    );
+    // Nothing left to cancel.
+    t.plain(KeyCode::F(9));
+    assert!(t.app.modal().is_none());
+    assert!(status_is(&t.app, tr(Msg::NothingRunning)));
+
+    // The drain started by F9 on the pending page: a run sent after it
+    // waits too, and one F9 cancels it and asks about the drain.
+    t.key(KeyCode::Up, KeyModifiers::NONE);
+    t.plain(KeyCode::F(5));
+    t.pump_until("the first page again", TIMEOUT, |a| {
+        a.tabs().active().page_pending()
+    });
+    t.plain(KeyCode::F(9));
+    t.pump_until("the drain again", TIMEOUT, |a| {
+        a.tabs().active().is_draining()
+    });
+    t.key(KeyCode::Down, KeyModifiers::NONE);
+    t.plain(KeyCode::End);
+    t.type_str(";\nselect 3");
+    t.plain(KeyCode::F(5));
+    assert!(t.app.tabs().active().is_draining());
+    t.plain(KeyCode::F(9));
+    assert!(matches!(t.app.modal(), Some(Modal::Confirm { .. })));
+    t.plain(KeyCode::Enter);
+    t.pump_until("both runs over again", TIMEOUT, |a| {
+        let tab = a.tabs().active();
+        let dropped = a
+            .output()
+            .entries
+            .iter()
+            .any(|e| e.sql == "select 3" && e.status == RunStatus::Cancelled);
+        dropped && tab.running.is_none() && tab.stale.is_empty()
+    });
+    t.pump_for(Duration::from_millis(100));
+    assert!(!server.executed().iter().any(|s| s == "select 3"));
+}
+
+#[test]
+fn connect_failure_resets_use_pending() {
+    use databasetui::db::testing::FakeConnect;
+    let host = "fake://connect_failure_resets_use_pending";
+    let dbs = ["app", "other"];
+    register_fake(DriverKind::Mysql, FakeBehaviour::new(host).databases(&dbs));
+    let mut t = TestApp::with_connections_toml(&fake_mysql_toml(host));
+    pick_fake_database(&mut t, 0);
+    // The next connection waits for the test, then fails.
+    let hold = Arc::new(tokio::sync::Notify::new());
+    let server = register_fake(
+        DriverKind::Mysql,
+        FakeBehaviour::new(host)
+            .databases(&dbs)
+            .hold(hold.clone())
+            .connect(FakeConnect::Fail(DbError::Connect("refused".into()))),
+    );
+    t.type_str("select 1");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the attempt", TIMEOUT, |_| server.attempts() == 1);
+    // `other` while connecting: a `USE` waits for the session.
+    pick_fake_database(&mut t, 1);
+    assert_eq!(t.app.tabs().active().use_pending.as_deref(), Some("other"));
+    hold.notify_one();
+    t.pump_until("the failure", TIMEOUT, |a| {
+        a.tabs().active().session.is_none()
+    });
+    let tab = t.app.tabs().active();
+    assert_eq!(tab.use_pending, None);
+    // The database picked is not lost: the next session opens there.
+    assert_eq!(tab.database.as_deref(), Some("other"));
+    let server = register_fake(DriverKind::Mysql, FakeBehaviour::new(host).databases(&dbs));
+    t.plain(KeyCode::F(5));
+    t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 1") == 1);
+    assert_eq!(server.connected_to(), [Some("other".to_string())]);
+    assert!(t.screen().contains("[my/other]"));
+}
+
+#[test]
+fn picker_closes_unused_home_metadata_worker() {
+    let (mut t, server) = fake_pg_app("picker_closes_unused_home_metadata_worker", |b| {
+        b.databases(&["app", "other"])
+    });
+    // The picker's database step starts the home worker to list them.
+    pick_fake_database(&mut t, 1);
+    assert_eq!(meta_session(&t.app, "app"), None);
+    t.type_str("select 1");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 1") == 1);
+    // Only the tab's session stays open.
+    t.pump_until("the home worker to close", TIMEOUT, |_| {
+        server.open_sessions() == 1
+    });
+    assert_eq!(server.connections(), 2);
+    // A worker the picker did not start stays.
+    t.plain(KeyCode::F(2));
+    t.plain(KeyCode::Enter);
+    expand_default_database_public(&mut t);
+    let tree_worker = meta_session(&t.app, "app").expect("the tree's worker");
+    pick_fake_database(&mut t, 0);
+    assert_eq!(meta_session(&t.app, "app"), Some(tree_worker));
+}
+
+/// With the fake connection expanded, expands its default database `app`
+/// and waits for its `public` schema.
+fn expand_default_database_public(t: &mut TestApp) {
+    screen_until(t, "app *");
+    t.plain(KeyCode::Down);
+    t.plain(KeyCode::Enter);
+    screen_until(t, "public");
+}
+
+#[test]
+fn old_session_keeps_file_binding_database() {
+    let name = "old_session_keeps_file_binding_database";
+    let host = format!("fake://{name}");
+    register_fake(
+        DriverKind::Postgres,
+        FakeBehaviour::new(&host).databases(&["app", "other"]),
+    );
+    let t = TestApp::with_connections_toml(&fake_toml(&host, "none"));
+    // A session written before tabs kept their database: the file's
+    // binding has it.
+    let t = t.restart(|p| {
+        std::fs::write(
+            p.data_dir.join("file-connections.toml"),
+            "[files.\"a.sql\"]\nconnection = \"f1\"\ndatabase = \"other\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.data_dir.join("session.toml"),
+            "version = 1\nactive = 0\n\
+             [[tabs]]\nkey = \"tk1\"\nfile = \"a.sql\"\ntitle = \"a.sql\"\nconnection = \"f1\"\n",
+        )
+        .unwrap();
+    });
+    let tab = t.app.tabs().active();
+    assert_eq!(tab.title, "a.sql");
+    assert_eq!(tab.connection_id.as_deref(), Some("f1"));
+    assert_eq!(tab.database.as_deref(), Some("other"));
+}
+
+#[test]
+fn export_after_password_uses_captured_result() {
+    let name = "export_after_password_uses_captured_result";
+    let host = format!("fake://{name}");
+    let gate = Arc::new(tokio::sync::Notify::new());
+    register_fake(
+        DriverKind::Postgres,
+        big_behaviour(&host).respond("select gate", FakeExec::Gated(gate.clone())),
+    );
+    let mut t = TestApp::with_connections_toml(&fake_toml(&host, "ask"));
+    // Result A (a cut first page), then a statement that waits, then B.
+    run_until_prompt(&mut t, &format!("{BIG_SQL};\nselect gate;\nselect b;"));
+    t.type_str("ok");
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none());
+    // `run_until_prompt` ran the statement under the cursor; run all three.
+    t.pump_until("the first run", TIMEOUT, |a| {
+        a.tabs().active().running.is_none()
+    });
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::F(5));
+    t.pump_until("the gate", TIMEOUT, |a| {
+        a.tabs().active().results.len() == 2
+    });
+    t.key(KeyCode::Down, KeyModifiers::ALT);
+    t.plain(KeyCode::Char('['));
+    assert_eq!(TestApp::result(&t.app).map(|r| r.row_count()), Some(500));
+    t.secrets.forget_in_memory("f1");
+    let out = t.tmp.path().join("a.csv");
+    fill_export(&mut t, &out, true);
+    t.plain(KeyCode::Enter);
+    t.pump_until("password dialog", TIMEOUT, |a| password_modal(a).is_some());
+    // Meanwhile the run goes on: B is shown now.
+    gate.notify_one();
+    t.pump_until("result B", TIMEOUT, |a| {
+        let tab = a.tabs().active();
+        tab.running.is_none() && tab.results.active_index() == 2
+    });
+    t.type_str("ok");
+    t.plain(KeyCode::Enter);
+    let done = trf(Msg::Exported, &[("n", &1200), ("path", &out.display())]);
+    t.pump_until("export done", TIMEOUT, |a| status_is(a, &done));
+    let text = std::fs::read_to_string(&out).unwrap();
+    assert_eq!(text.lines().count(), 1201);
+    assert!(text.starts_with("x\n1\n2\n"), "{text}");
+}

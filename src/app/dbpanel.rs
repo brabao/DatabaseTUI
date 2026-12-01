@@ -71,10 +71,30 @@ impl App {
             // Not tracked as the tree's: when the picker is gone before
             // the answer, nobody waits for it.
             let key = MetaKey::home(cfg);
+            let started = !self.meta.contains_key(&key);
             if let Some(h) = self.meta_worker(&key) {
                 h.send(SessionCommand::LoadMetadata(MetadataRequest::Databases));
+                if started {
+                    self.picker_meta = Some(key);
+                }
             }
         }
+    }
+
+    /// Closes the metadata worker the picker started, when nothing else
+    /// came to use it, once nothing waits for it: its list of databases
+    /// came (it stays cached) or, with `failed`, will not, and the
+    /// picker's database step does not wait for it.
+    fn release_picker_worker(&mut self, failed: bool) {
+        let Some(key) = self.picker_meta.clone() else {
+            return;
+        };
+        let listed = failed || self.cache.databases(&key.conn).is_some();
+        if !listed || self.picker_waits_on(&key) {
+            return;
+        }
+        self.picker_meta = None;
+        self.close_meta_workers(|k| *k == key);
     }
 
     /// Index in `list` to highlight first: the active tab's database when
@@ -103,6 +123,7 @@ impl App {
         let Some(Modal::DatabasePicker { conn_id, .. }) = self.modal.take() else {
             return;
         };
+        self.release_picker_worker(false);
         let tab = self.tabs.active();
         let database = match database {
             Some(db) => Some(db),
@@ -117,6 +138,7 @@ impl App {
         let Some(Modal::DatabasePicker { conn_id, .. }) = self.modal.take() else {
             return;
         };
+        self.release_picker_worker(false);
         let selected = self
             .store
             .connections
@@ -351,6 +373,10 @@ impl App {
     /// Sends `request` to the metadata worker of `key`, starting it (on
     /// `key`'s database) if needed; the tree waits for its answer.
     pub(super) fn request_metadata(&mut self, key: &MetaKey, request: MetadataRequest) {
+        if self.picker_meta.as_ref() == Some(key) {
+            // The tree uses it too now.
+            self.picker_meta = None;
+        }
         if let Some(h) = self.meta_worker(key) {
             h.send(SessionCommand::LoadMetadata(request.clone()));
             self.meta_unanswered
@@ -363,6 +389,9 @@ impl App {
     /// Stops tracking the metadata worker of `key` (it stopped, or is
     /// being closed); returns the requests it never answered.
     fn forget_meta_worker(&mut self, key: &MetaKey) -> Vec<MetadataRequest> {
+        if self.picker_meta.as_ref() == Some(key) {
+            self.picker_meta = None;
+        }
         self.meta.remove(key);
         self.meta_unanswered.remove(key).unwrap_or_default()
     }
@@ -403,6 +432,9 @@ impl App {
                         Err(e) => {
                             self.fail_database_picker(key, &e.localized());
                         }
+                    }
+                    if self.picker_meta.as_ref() == Some(key) {
+                        self.release_picker_worker(result.is_err());
                     }
                 }
                 if tracked {

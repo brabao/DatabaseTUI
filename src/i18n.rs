@@ -599,6 +599,9 @@ pub enum Msg {
     /// The password dialog was dismissed: the action that needed the
     /// connection is dropped.
     ConnectAborted,
+    /// Status-bar hint while the active tab's session connects (`{key}`:
+    /// the key that gives up).
+    ConnectingHint,
     /// Boolean yes.
     Yes,
     /// Boolean no.
@@ -1318,6 +1321,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::PasswordHint) => "Enter conectar · Esc cancelar",
         (Locale::En, Msg::ConnectAborted) => "Connection cancelled",
         (Locale::PtBr, Msg::ConnectAborted) => "Conexão cancelada",
+        (Locale::En, Msg::ConnectingHint) => "Connecting… {key} cancels",
+        (Locale::PtBr, Msg::ConnectingHint) => "Conectando… {key} cancela",
         (Locale::En, Msg::Yes) => "yes",
         (Locale::PtBr, Msg::Yes) => "sim",
         (Locale::En, Msg::No) => "no",
