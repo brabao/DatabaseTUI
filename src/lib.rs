@@ -16,5 +16,6 @@ pub mod result;
 pub mod secrets;
 pub mod session;
 pub mod sql;
+pub mod ssh;
 pub mod ui;
 pub mod workspace;
