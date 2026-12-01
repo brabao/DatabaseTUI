@@ -382,12 +382,22 @@ fn paging_and_cancel() {
     }
 }
 
+/// A result far too large to read to the end in a test: reading it all
+/// would take minutes, so finishing within [`DISCARD_BOUND`] proves the
+/// statement was cancelled on the server rather than drained.
+const HUGE_SERIES: &str = "select generate_series(1, 1000000000)";
+
+/// How long discarding a pending page of [`HUGE_SERIES`] may take: the
+/// rows already in flight are still read, which is slow on a loaded CI
+/// runner, but far below what draining the whole result would take.
+const DISCARD_BOUND: Duration = Duration::from_secs(15);
+
 #[test]
 fn discard_pending_page_is_fast() {
     let rt = Runtime::new().unwrap();
     for t in targets() {
         let (h, rx, _) = start(&rt, &t);
-        exec(&h, 1, "select generate_series(1, 5000000)");
+        exec(&h, 1, HUGE_SERIES);
         collect_rows(&rx, 500);
         let at = Instant::now();
         exec(&h, 2, "select 1");
@@ -396,7 +406,7 @@ fn discard_pending_page_is_fast() {
             matches!(evs.last(), Some(SessionEvent::Done { .. })),
             "{evs:?}"
         );
-        assert!(at.elapsed() < Duration::from_secs(3), "{:?}", at.elapsed());
+        assert!(at.elapsed() < DISCARD_BOUND, "{:?}", at.elapsed());
     }
 }
 
@@ -424,7 +434,7 @@ fn manual_mode_pending_query_is_cancelled_not_drained() {
             ),
             "{evs:?}"
         );
-        exec(&h, 1, "select generate_series(1, 5000000)");
+        exec(&h, 1, HUGE_SERIES);
         collect_rows(&rx, 500);
         let at = Instant::now();
         exec(&h, 2, "select 1");
@@ -447,7 +457,7 @@ fn manual_mode_pending_query_is_cancelled_not_drained() {
             matches!(evs.last(), Some(SessionEvent::Done { .. })),
             "{evs:?}"
         );
-        assert!(at.elapsed() < Duration::from_secs(3), "{:?}", at.elapsed());
+        assert!(at.elapsed() < DISCARD_BOUND, "{:?}", at.elapsed());
         // `select 1` runs in a new transaction of its own; rolling it back
         // ends Idle.
         let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CONNECT);
