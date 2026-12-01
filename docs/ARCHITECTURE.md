@@ -13,15 +13,16 @@ section numbers below refer to it.
 | `editor` | Rope buffer, cursor, selection, undo/redo with undo groups, the standard keymap (`editor::keymap`), the vim keymap (`editor::vim`), the highlighted view, find/replace (`editor::search`, regex-based; `editor::find`, the find bar state) and `.editorconfig` rules (`editor::editorconfig`) |
 | `fuzzy` | Fuzzy matching and accent/case folding (`fuzzy::fold`), used by the command palette, the Output search, the tree filters and the grid search |
 | `clipboard` | Internal clipboard, OSC 52 sequences (1,000,000 base64 byte cap) and the `arboard` system clipboard on its own thread |
-| `sql` | Tolerant lexer (highlighting), statement splitting, "statement under the cursor", classification |
-| `db` | `Driver`/`Session` traits, neutral types, the per-tab session worker (`db::worker`), one file per driver |
+| `sql` | Tolerant lexer (highlighting, per dialect), statement splitting, "statement under the cursor", classification, and the safety rules (`sql::safety`: destructive statements, PostgreSQL statements that cannot run in a transaction, MySQL implicit commits) |
+| `db` | `Driver`/`Session` traits, neutral types, the per-tab session worker (`db::worker`), one file per driver (`sqlite`, `postgres`, `mysql` for MySQL and MariaDB), what the network drivers share (`db::net`) and the transaction tracker (`db::tx`) |
+| `secrets` | Connection passwords: the `Secret` type, the process memory layer and the OS keyring behind `SecretStore` |
 | `metadata` | Client-side metadata cache per connection and database (`MetaKey`: databases, schemas, tables, columns, keys) |
 | `result` | Paged result set, the result tabs of a run and grid cursor state |
 | `export` | Result serializers (CSV, TSV, JSON, JSON Lines, Markdown, SQL INSERT, HTML, aligned text) and background file exports (`export::job`) |
 | `output` | Execution history: the `history.sqlite` store and the Output panel state |
 | `session` | Shape of `session.toml` (open tabs, connections, cursors, panels), loading and serializing it |
 | `workspace` | Sandboxed SQL folder: listing and file I/O |
-| `config` | Saved connections, `config.toml` settings (`config::settings`, including `keymap`) and the file-to-connection index (`config::file_connections`) |
+| `config` | Saved connections (network fields, password mode, TLS, transaction mode; never a password), `config.toml` settings (`config::settings`, including `keymap` and `connect_timeout_secs`) and the file-to-connection index (`config::file_connections`, connection and database) |
 | `paths` | Config, data and workspace directories (`DATABASETUI_HOME` override), user-typed paths |
 | `i18n` | Locales (`en`, `pt-BR`) and message lookup |
 
@@ -216,3 +217,107 @@ password (`secrets`) and bounds connecting by the connect timeout.
 
 Values arrive as a neutral `Value` type; unmapped database types become text and never
 make a query fail.
+
+## Network drivers (M4)
+
+`db::postgres` and `db::mysql` (MySQL and MariaDB, told apart by the server's version
+string, with differences keyed on `ServerVersion`) are built on `sqlx`.
+
+- **Text protocol for user statements.** `Session::execute` runs what the user typed with
+  `sqlx::raw_sql` (PostgreSQL's simple query protocol, MySQL's `COM_QUERY`), never as a
+  prepared statement: every column arrives as text, so unknown types (extensions, enums,
+  arrays, geometry) become `Value::Other` instead of failing, session statements
+  (`SET`, `USE`, `BEGIN`) behave as in the official clients, and no prepared-statement
+  cache grows with every query typed. The column type (OID, MySQL `ColumnType`) picks the
+  `Value` variant and the text is converted; text that does not convert stays
+  `Value::Other`. One exception: on MySQL a zero-row `SELECT` is prepared to get the
+  grid's column headers. Metadata and internal queries are prepared statements with
+  bound parameters, never concatenated identifiers.
+- **`db::net`** holds what both drivers share: the text to `Value` conversion, the filter
+  that removes the password from server messages, connection-loss detection
+  (`DbError::ConnectionLost`) and the short side connections used for cancelling.
+- **Sessions like the official client.** MySQL and MariaDB keep the server's `sql_mode`
+  and time zone (sqlx's `PIPES_AS_CONCAT` and `+00:00` are turned off). PostgreSQL
+  options are built field by field without `.pgpass`, and `main` removes the `PG*`
+  variables from the environment, so a connection depends only on what is saved. sqlx
+  forces `TimeZone = UTC` on PostgreSQL (a documented limitation).
+- **Connecting** is bounded by `connect_timeout_secs` and the version is checked against
+  `Product::minimum`; a MariaDB behind a `mysql` connection (or the other way round) is
+  driven as the server it is, and the app warns once.
+
+### Passwords (`secrets`)
+
+`ConnectionConfig` never holds a password. `Secrets` answers from the process memory
+first, then from the OS keyring (`keyring-core` with the pure-Rust Secret Service store on
+Linux and the Keychain on macOS; service `databasetui`, user = connection id). Every
+keyring call runs in `spawn_blocking` with a 5 s timeout, off the UI thread; the first
+failure switches the keyring off for the process and the app warns once. A password
+travels as a `Secret`, whose `Debug`/`Display` print `***` and which zeroes its bytes
+when dropped (best effort: sqlx's connect options keep ordinary `String` copies, so they
+are never formatted with `Debug`). When no password is known, or the server rejects it,
+the connection fails with `DbError::PasswordRequired` / an auth error; the app keeps the
+action that needed it as a `PendingConnect` (run, metadata, export, test, database list),
+opens the password dialog and replays the action. In `keyring` mode a prompted password
+is stored only after it worked.
+
+### Cancelling and releasing a session
+
+A `CancelHandle` belongs to one statement generation, so a cancel that arrives after its
+statement ended does nothing. PostgreSQL cancels with `pg_cancel_backend(pid)` and MySQL
+and MariaDB with `KILL QUERY id`, each on a short side connection (the pid / connection
+id is read at connect); SQLite keeps `sqlite3_interrupt`, repeated every 50 ms while the
+generation lives (`Session::cancel_retry`). Because the server applies the cancel to
+whatever runs when it arrives, the worker awaits it (5 s) before starting anything else
+on the session; if it does not answer, the worker closes the connection and reports
+`Disconnected { error: CancelTimeout, .. }`.
+
+A session that still has a result pending (a new run, Commit, Rollback, `UseDatabase`, or
+the first-page cut of a non-last `SELECT`) is released by `Session::release_policy`:
+`CancelThenDrain` with no transaction open, on MySQL and MariaDB (where `KILL QUERY`
+undoes only the statement) and before a Rollback; `DrainOnly` for a PostgreSQL
+transaction, where a cancel would abort it. The worker emits `Draining` while it reads
+the rest, and `SessionCommand::ConfirmAbortTx` lets the user cancel anyway.
+
+### Transaction state
+
+`TxState` is `Idle`, `Open`, `Failed` (PostgreSQL: an error inside a transaction) or
+`Unknown`, and `TxMode` is `Auto` or `Manual`. SQLite reads its real state
+(`sqlite3_get_autocommit`). The network sessions own a `db::tx::Tracker`, a pure state
+machine fed with every statement (`before` decides whether to send the manual-mode
+`BEGIN` first or to refuse a statement that cannot run inside the open transaction;
+`after` applies its outcome). Rules live in `db::tx` and `sql::safety` and are tested as
+tables: `BEGIN`/`COMMIT`/`ROLLBACK`, PostgreSQL's `Failed` on error, MySQL implicit
+commits, manual mode on MySQL through `SET autocommit = 0`, and `CALL`/`DO`, which are
+deterministic on PostgreSQL. When the tracker cannot predict the outcome (MySQL and
+MariaDB after `CALL`, `SET … autocommit`, `USE`), `Session::sync_after` asks the worker
+to run `Session::sync_state` (`SELECT @@autocommit, DATABASE()`, plus `@@in_transaction`
+on MariaDB) before reporting; a changed autocommit flag becomes the tab's mode and a
+changed database the tab's database. Without `@@in_transaction`, MySQL reports
+`Unknown` after a `CALL`. A driver's own manual-mode `BEGIN` before a statement that
+fails is rolled back, so the state stays `Idle`.
+
+The worker reports `TxState` whenever the state or mode changes. The app shows it on the
+tab (`app::tx`) and, before closing a tab, switching its connection or database, editing
+or deleting its connection, switching its mode or quitting, opens `Modal::TxClose` and
+continues (`AfterTx`) only after `Commit`/`Rollback` answered (10 s at most). While a
+manual-mode statement runs or holds a page, the app treats the state as `Unknown`.
+
+### Databases, tabs and metadata keys
+
+Each tab has a `connection_id` and a `database: Option<String>`; the label is
+`[connection/database]`. On PostgreSQL (`Session::has_database_level`) changing the
+database opens a new session; on MySQL and MariaDB the worker runs
+`SessionCommand::UseDatabase`. Metadata requests, the cache and the tree nodes are keyed
+by `MetaKey` (connection, database), and the Databases tree runs one metadata worker per
+key.
+
+### Production checks and error positions
+
+Before a run on a production connection, the app classifies every statement with
+`sql::safety::destructive` (on tokens; `DELETE`/`UPDATE` without a `WHERE` at their own
+depth, `DROP`, `TRUNCATE`, through CTEs and `EXPLAIN ANALYZE`) and opens
+`Modal::ConfirmDestructive` when one matches. Each statement of a run carries its byte
+offset in the buffer (`Started`), and `Failed` carries the error position relative to the
+statement: PostgreSQL's `position`, MySQL's `at line N`, SQLite's `sqlite3_error_offset`
+(best effort). The history stores both (with the database), and "go to the error" maps
+them back to the buffer, or searches for the statement when the text moved.

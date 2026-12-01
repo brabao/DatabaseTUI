@@ -60,8 +60,39 @@ quoting in URLs, shells and SQL (`tests/common/net.rs` has it as `PASSWORD`).
 PostgreSQL runs with TLS on, using the Debian "snakeoil" self-signed certificate that
 ships in the image: enough for `tls = "require"`, which does not verify the
 certificate. MySQL and MariaDB 11.4 make their own self-signed certificates, and
-MariaDB 10.6 gets one generated when its container starts. The CI job `integration` runs `scripts/it.sh --down` on every pull
-request and on `main`.
+MariaDB 10.6 gets one generated when its container starts. The CI job `integration` runs
+`scripts/it.sh --down` on every pull request and on `main`.
+
+Run the integration tests whenever you change `src/db/` (and before a pull request that
+touches a network driver). A single test runs the usual way once the servers are up:
+
+```sh
+docker compose up -d --wait pg18
+DBTUI_IT=1 DBTUI_IT_SERVICES=pg18 cargo test --test net_pg cancel
+```
+
+### Adding a server to the matrix
+
+1. Add a service to `compose.yaml` from the `x-postgres`, `x-mysql` or `x-mariadb`
+   anchor, with the image tag and a host port that follows the pattern (`543NN` for
+   PostgreSQL, `33NNN` for MySQL and MariaDB).
+2. Add a `Target` with the same name, engine and port to `PG` or `MY` in
+   `tests/common/net.rs` (and grow the array's length).
+3. Add a row to the table above, and run `scripts/it.sh <service>`. Tests that depend on
+   the version (features, error texts) branch on the server version they read, not on
+   the service name.
+
+The matrix keeps the oldest supported and the newest version of each engine; when the
+minimum version changes, change `Product::minimum` in `src/db/types.rs`, the oldest
+service and the READMEs together.
+
+### Testing the keyring by hand
+
+Unit and app tests never touch the real keyring (they use `MemorySecretStore`). To check
+the real one, start dbtui with a Secret Service running (a desktop session with GNOME
+Keyring or KWallet) or on macOS, save a `keyring` connection with a password, quit and
+start again: running a query must not ask for the password. Without a Secret Service,
+dbtui must warn once that the keyring is unavailable and ask for the password.
 
 ## Code conventions
 
@@ -86,11 +117,21 @@ We use [Conventional Commits](https://www.conventionalcommits.org/): `feat:`,
 Drivers live in `src/db/` and implement the `Driver` and `Session` traits
 described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-1. Add `src/db/<name>.rs` implementing `Driver` and `Session`.
+1. Add `src/db/<name>.rs` implementing `Driver` and `Session`. A network driver uses
+   `db::net` for value conversion, the password filter, connection-loss detection and
+   its cancel side connection.
 2. Map native values to the neutral `Value` type; unmapped types become text and
-   must never make a query fail.
-3. Register the driver kind in `src/db/mod.rs`.
-4. Add integration tests, and document the minimum supported server version.
+   must never make a query fail. Run user statements through the text protocol and
+   metadata through prepared queries with bound parameters.
+3. Follow the session rules in `src/db/worker.rs` and `src/db/mod.rs`: one cancel per
+   statement generation, `release_policy` for a pending result, `tx_state` kept by a
+   `db::tx::Tracker` (or read from the engine), `sync_after`/`sync_state` when the
+   state cannot be predicted, and errors mapped to `DbError` (`ConnectionLost`, auth
+   failures, error positions relative to the statement).
+4. Register the driver kind in `src/db/mod.rs`, and give the server a minimum version
+   in `Product::minimum`.
+5. Add integration tests (`tests/net_<name>.rs`) and a service to the matrix (see above),
+   and document the minimum supported server version.
 
 ## Adding or changing UI text
 

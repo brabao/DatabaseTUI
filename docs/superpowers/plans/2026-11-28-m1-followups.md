@@ -15,19 +15,19 @@ These items came out of the M1 task reviews and the final whole-branch review. N
 - **Buffer.** Add an undo-group/transaction API (needed for `.` and visual-block insert) and restore the selection on undo. Also: PageUp/PageDown edge behaviour, `LineStart` on a whitespace-only line, and tests for `extend_selection_to` and `set_tab_width`. **Resolved in M3:** nestable undo groups (`Buffer::begin_group`/`end_group`, kept as one step across a save), undo restores the selection, the PageUp/PageDown and `LineStart` edges are fixed, and both tests exist.
 
 ## M4 (Postgres / MySQL / MariaDB)
-- **Statement classification.** A data-modifying CTE under a SELECT (`WITH x AS (DELETE … RETURNING *) SELECT …`) classifies as Select. Fix this before the production confirmations and before the R16 first-page cut run against Postgres.
-- **Cancellation per driver.** Retrying every 50 ms is right for `sqlite3_interrupt`. It is wrong for MySQL `KILL QUERY` (which opens a new connection) and for the Postgres cancel request. Tie each cancel to a statement generation.
-- **Metadata keys.** Key `MetadataRequest` and `MetadataCache` by (connection, database).
-- **Error positions.** Store each statement's byte offset in `PendingStatement` so database error positions can move the editor cursor.
-- **Transactions on exit.** Closing a tab or quitting must be transaction-aware (spec §7.16).
-- **Lexer.** Postgres `E''` strings, nested comments, and the cost of scanning dollar-quote tags.
+- **Statement classification.** A data-modifying CTE under a SELECT (`WITH x AS (DELETE … RETURNING *) SELECT …`) classifies as Select. Fix this before the production confirmations and before the R16 first-page cut run against Postgres. **Resolved in M4:** `classify` looks at the main statement after `WITH`, and a data-modifying CTE counts as a write (history, R16 cut, production checks).
+- **Cancellation per driver.** Retrying every 50 ms is right for `sqlite3_interrupt`. It is wrong for MySQL `KILL QUERY` (which opens a new connection) and for the Postgres cancel request. Tie each cancel to a statement generation. **Resolved in M4:** a `CancelHandle` belongs to one statement generation; network drivers send one `pg_cancel_backend` / `KILL QUERY` per request on a side connection, the worker awaits it before the next statement, and only SQLite keeps the 50 ms retry.
+- **Metadata keys.** Key `MetadataRequest` and `MetadataCache` by (connection, database). **Resolved in M4** (`MetaKey`, also used by the tree nodes and the metadata workers).
+- **Error positions.** Store each statement's byte offset in `PendingStatement` so database error positions can move the editor cursor. **Resolved in M4:** `Started` carries the offset, `Failed` the error position, the history stores both and the Output's "go to the error" moves the cursor.
+- **Transactions on exit.** Closing a tab or quitting must be transaction-aware (spec §7.16). **Resolved in M4:** closing, quitting, switching connection or database, editing or deleting the connection and switching the mode ask to commit or roll back (`Modal::TxClose`); `:q!` rolls back.
+- **Lexer.** Postgres `E''` strings, nested comments, and the cost of scanning dollar-quote tags. **Resolved in M4** (dollar-quote tags scanned in linear time).
 - **Driver gaps.**
-  - When an empty result set is re-prepared, errors are swallowed.
-  - Hidden and generated columns are missing from the metadata (use `table_xinfo`).
-  - The `schema` argument is ignored.
-  - A closed sink is reported as `Cancelled`.
-  - A committed `INSERT … RETURNING` that is cancelled during row delivery is reported as `Cancelled`.
-- **Worker panics.** The worker's `JoinHandle` is discarded, so a panic leaves the tab `running` forever. Surface it to the UI.
+  - When an empty result set is re-prepared, errors are swallowed. **Resolved in M4.**
+  - Hidden and generated columns are missing from the metadata (use `table_xinfo`). **Resolved in M4.**
+  - The `schema` argument is ignored. **Resolved in M4** (attached databases are schemas).
+  - A closed sink is reported as `Cancelled`. **Resolved in M4:** the statement stops and the worker reports what really happened.
+  - A committed `INSERT … RETURNING` that is cancelled during row delivery is reported as `Cancelled`. **Resolved in M4:** it is reported as `Done`.
+- **Worker panics.** The worker's `JoinHandle` is discarded, so a panic leaves the tab `running` forever. Surface it to the UI. **Resolved in M4:** a watcher task reports `WorkerDied`; the tab stops running, the Output records the error and the next run starts a new session.
 
 ## M6 (autocomplete)
 - **Stale metadata.** Add a generation counter to `MetadataCache` so replies that arrive after a reload are dropped.

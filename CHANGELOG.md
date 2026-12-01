@@ -76,6 +76,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     tables of all of them are checked against the code.
   - Documentation of the vim mode in the READMEs, `docs/ARCHITECTURE.md` and
     `CONTRIBUTING.md`.
+- Milestone M4, PostgreSQL, MySQL and MariaDB:
+  - PostgreSQL (13+), MySQL (8.0+) and MariaDB (10.6+) drivers on `sqlx`: user statements
+    run through the text protocol (unknown types show as text), metadata through
+    prepared catalog queries (`pg_catalog`, `information_schema`), with schemas, tables,
+    views, columns, indexes and foreign keys. MySQL and MariaDB sessions keep the
+    server's `sql_mode` and time zone.
+  - Network connection fields in `connections.toml` and the form: host, port, user,
+    database, password mode (`keyring`, `ask`, `none`), TLS (`disable`, `prefer`,
+    `require`, `verify-ca`, `verify-full`, with an optional CA file) and the
+    transaction mode (`default`, `auto`, `manual`). Older files read unchanged.
+  - "Test connection" (`Ctrl+T` in the connection form), in the background and
+    cancellable with `Esc`.
+  - Passwords in the system keyring (Secret Service on Linux, in pure Rust; Keychain on
+    macOS) with a memory-only fallback and a one-time warning when there is no keyring,
+    a password dialog that retries the action that needed the connection, and a
+    `Secret` type that never prints and wipes its memory on drop. `PG*` environment
+    variables and `.pgpass` are ignored.
+  - `connect_timeout_secs` in `config.toml` (10 seconds by default); the keyring, the
+    cancel connection and commit/rollback on close have their own time limits.
+  - The PostgreSQL databases in the Databases tree, each with its own metadata
+    connection; metadata keyed by connection and database.
+  - A connection and a database per tab (`F6` picks both), shown as
+    `[connection/database]` on the tab, remembered by files and the session; `USE`
+    follows on MySQL and MariaDB.
+  - Warnings for servers older than the minimum versions and for a MariaDB saved as
+    MySQL (or the other way round).
+  - Native cancellation tied to the running statement (`pg_cancel_backend`,
+    `KILL QUERY`) and awaited before the next statement; results still being paged are
+    released by cancelling, or by draining inside a PostgreSQL transaction.
+  - Transactions: autocommit and manual mode per tab ("Toggle autocommit/manual" in the
+    palette), `F7` commit and `F8` rollback, the `TX`, `TX!`, `TX?` and `MANUAL`
+    indicators, a transaction tracker for network servers (`db::tx::Tracker`) with a
+    server sync on MySQL and MariaDB, and the refusal of PostgreSQL statements that
+    cannot run inside an open transaction.
+  - Closing a tab, `:q`, switching its connection or database, editing or deleting its
+    connection, switching its mode and quitting ask to commit or roll back an open
+    transaction; `:q!` rolls back.
+  - Production connections: a red `●` on the tree and the tabs, manual mode by default,
+    and a confirmation before destructive statements (`DELETE`/`UPDATE` without a
+    top-level `WHERE`, `DROP`, `TRUNCATE`, also inside CTEs and `EXPLAIN ANALYZE`).
+  - Error positions: the status bar shows `Line L, column C`, the history keeps the
+    statement offset and the error position, and `Enter` on an Output error goes to it
+    (`o` opens the SQL in a new console).
+  - A lost connection frees the tab, says whether an open transaction was lost, and the
+    next run reconnects.
+  - `compose.yaml` with PostgreSQL 13 and 18, MySQL 8.0 and 8.4 and MariaDB 10.6 and
+    11.4, `scripts/it.sh` and the network integration tests (`tests/net_*.rs`, run with
+    `DBTUI_IT=1`), also in a CI job.
+  - Documentation of the network databases, transactions, production connections and
+    error positions in the READMEs, `docs/ARCHITECTURE.md` and `CONTRIBUTING.md`.
 
 ### Changed
 
@@ -103,6 +153,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The help groups related actions by their shared title instead of by the `Alt+` prefix
   of their keys.
 - pt-BR delete titles read "Excluir", like the dialogs.
+- `Enter` on an Output entry goes to the error of a failed statement; opening the SQL
+  in a new console moved to `o` (`Enter` still does it on other entries).
+- Cancelling is per statement: a cancel that arrives late never reaches the next
+  statement, and the network drivers send one cancel per request instead of one every
+  50 ms.
+- Statement classification looks past `WITH`: a data-modifying CTE counts as a write
+  (history, the first-page cut of non-last queries, production checks).
+- The connection picker (`F6`) has a second step for the database.
+- "Export all" connects through the same path as the tabs (password and timeout), shows
+  `Connecting…` and can be cancelled with `Esc`.
 
 ### Fixed
 
@@ -138,6 +198,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   option keeps the current match when it still matches.
 - `Y` in the grid without a result says there is nothing to copy instead of opening the
   dialog, and a new result drops the old selection anchor.
+- The lexer handles PostgreSQL `E'…'` strings and nested `/* */` comments, and on MySQL
+  `--` starts a comment only before a space or the end of the line; dollar-quote tags
+  are scanned in linear time.
+- SQLite: errors are no longer swallowed when an empty result is prepared again; hidden
+  and generated columns appear in the metadata (`table_xinfo`); attached databases are
+  listed as schemas; a closed result sink stops the statement instead of reporting it
+  as cancelled; a committed `INSERT … RETURNING` cancelled during row delivery is
+  reported as done.
+- A panicking session worker no longer leaves the tab running: the Output records the
+  error and the next run starts a new session.
+- A panicking export task is reported as an error instead of as cancelled.
 
 ### Known limitations
 
@@ -153,3 +224,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   named registers; the palette's keymap switch is not saved.
 - The Databases filter only sees loaded nodes, and the grid search only loaded rows (a
   search over a very large result pauses and `n` / `N` continue it).
+- No `DELIMITER` command; a MySQL/MariaDB `CALL` shows only its first result set, and
+  MySQL shows `TX?` after a `CALL`.
+- Manual-mode tabs show `TX?` and ask on close while a statement runs or holds a page.
+- The production check is lexical: `PREPARE`, trigger, function and `DO` bodies are not
+  inspected, nor `ALTER … DROP COLUMN` or an always-true `WHERE`.
+- PostgreSQL sessions use `TimeZone = UTC`; MariaDB `JSON` shows as text; on MySQL and
+  MariaDB an empty `SELECT`/`RETURNING` result and the sync query after `CALL`,
+  `SET autocommit` or `USE` reset `SHOW WARNINGS`.
+- Wiping passwords from memory and SQLite error positions are best effort.
+- A tab that is connecting cannot be cancelled; it waits for the connect timeout.
+- `COPY` to or from the client is not supported. No SSH tunnel until M5 (use `ssh -L`).
