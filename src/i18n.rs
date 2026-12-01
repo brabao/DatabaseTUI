@@ -424,6 +424,10 @@ pub enum Msg {
     ExportTitle,
     /// Hint of the export dialog.
     ExportHint,
+    /// The export dialog while the export's connection opens.
+    ExportConnecting,
+    /// Hint of the export dialog while it connects.
+    ExportConnectingHint,
     /// Label of the scope row in the export dialog.
     ExportScopeLabel,
     /// Scope choice: the rows already loaded.
@@ -1100,6 +1104,10 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::NothingToExport) => "Nada para exportar",
         (Locale::En, Msg::ExportTitle) => "Export result",
         (Locale::PtBr, Msg::ExportTitle) => "Exportar resultado",
+        (Locale::En, Msg::ExportConnecting) => "Connecting…",
+        (Locale::PtBr, Msg::ExportConnecting) => "Conectando…",
+        (Locale::En, Msg::ExportConnectingHint) => "Esc cancel",
+        (Locale::PtBr, Msg::ExportConnectingHint) => "Esc cancelar",
         (Locale::En, Msg::ExportHint) => {
             "Tab field · ←→ change · Space header · Enter export · Esc cancel"
         }

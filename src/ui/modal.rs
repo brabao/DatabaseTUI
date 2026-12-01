@@ -1014,9 +1014,31 @@ pub struct ExportFormState {
     pub error: Option<Msg>,
     /// Dialect used to quote SQL INSERT output.
     pub dialect: Dialect,
+    /// The export job (its id) this dialog shows connecting: the fields
+    /// are read-only, the dialog says `Connecting…` and `Esc` cancels the
+    /// export. `None` while the form is being filled.
+    pub connecting: Option<u64>,
 }
 
 impl ExportFormState {
+    /// The dialog showing export job `id` (started from `req`) while its
+    /// connection opens.
+    pub fn connecting(req: &ExportRequest, id: u64) -> Self {
+        ExportFormState {
+            format: req.format,
+            scope: req.scope,
+            can_export_all: req.scope == ExportScope::All,
+            path: req.path.display().to_string(),
+            path_edited: true,
+            table: req.options.table.clone(),
+            headers: req.options.headers,
+            field: ExportField::Format,
+            error: None,
+            dialect: req.options.dialect,
+            connecting: Some(id),
+        }
+    }
+
     /// A dialog on the format field, exporting the loaded rows to
     /// `~/{stem}.{extension}`.
     pub fn new(
@@ -1038,6 +1060,7 @@ impl ExportFormState {
             field: ExportField::Format,
             error: None,
             dialect,
+            connecting: None,
         }
     }
 
@@ -1058,6 +1081,9 @@ impl ExportFormState {
 
     /// Inserts pasted text into the focused text field.
     pub fn paste(&mut self, text: &str) {
+        if self.connecting.is_some() {
+            return;
+        }
         let field = self.field;
         if let Some(f) = self.text_field() {
             f.extend(text.chars().filter(|c| !c.is_control()));
@@ -1139,6 +1165,10 @@ impl ExportFormState {
     }
 
     fn key(&mut self, key: KeyEvent) -> ModalOutcome {
+        if self.connecting.is_some() {
+            // Only `Esc` (handled by the modal) acts while connecting.
+            return ModalOutcome::Stay;
+        }
         match key.code {
             KeyCode::Tab | KeyCode::Down => self.step_field(true),
             KeyCode::BackTab | KeyCode::Up => self.step_field(false),
@@ -1580,8 +1610,15 @@ impl ModalView<'_> {
             ),
             Modal::Export(st) => (
                 text_cols(tr(Msg::ExportHint)).saturating_add(6).max(70),
-                // Fields, borders, and a blank line plus the error.
-                st.fields().len() as u16 + 2 + if st.error.is_some() { 2 } else { 0 },
+                // Fields, borders, and a blank line plus the error or the
+                // connecting line.
+                st.fields().len() as u16
+                    + 2
+                    + if st.error.is_some() || st.connecting.is_some() {
+                        2
+                    } else {
+                        0
+                    },
             ),
             Modal::Help { vim, .. } => (HELP_WIDTH, help_len(*vim).saturating_add(2)),
             Modal::TextView(st) => {
@@ -1644,6 +1681,7 @@ impl ModalView<'_> {
                     u16::try_from(row).unwrap_or(0),
                 )
             }
+            Modal::Export(st) if st.connecting.is_some() => return None,
             Modal::Export(st) => {
                 let text = match st.field {
                     ExportField::Path => &st.path,
@@ -1768,6 +1806,7 @@ impl Widget for ModalView<'_> {
             Modal::Help { .. } => tr(Msg::HelpHint),
             Modal::Palette(_) => tr(Msg::PaletteHint),
             Modal::CopyAs(_) => tr(Msg::CopyAsHint),
+            Modal::Export(st) if st.connecting.is_some() => tr(Msg::ExportConnectingHint),
             Modal::Export(_) => tr(Msg::ExportHint),
             Modal::TextView(_) => tr(Msg::TextViewHint),
             Modal::Password { .. } => tr(Msg::PasswordHint),
@@ -2074,6 +2113,12 @@ fn export_lines(st: &ExportFormState, t: &Theme) -> Vec<Line<'static>> {
     if let Some(e) = st.error {
         out.push(Line::raw(""));
         out.push(Line::styled(tr(e), Style::default().fg(t.error)));
+    } else if st.connecting.is_some() {
+        out.push(Line::raw(""));
+        out.push(Line::styled(
+            tr(Msg::ExportConnecting),
+            Style::default().fg(t.accent),
+        ));
     }
     out
 }

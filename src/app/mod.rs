@@ -50,7 +50,6 @@ use crate::config::settings::{Keymap, Settings};
 use crate::db::worker::{SessionEvent, SessionHandle, SessionId};
 use crate::editor::vim::VimShared;
 use crate::editor::{self, FindOutcome, FindState, KeyOutcome};
-use crate::export::job::ExportHandle;
 use crate::export::Format;
 use crate::i18n::{tr, trf, Msg};
 use crate::metadata::{MetaKey, MetadataCache};
@@ -127,8 +126,8 @@ pub struct App {
     /// Format and header choice of the last export (the dialog's defaults).
     export_format: Format,
     export_headers: bool,
-    /// Running export jobs: job id -> (editor tab id, handle).
-    exports: HashMap<u64, (u64, ExportHandle)>,
+    /// Running export jobs, by job id.
+    exports: HashMap<u64, results::RunningExport>,
     next_export: u64,
     /// Where background jobs (exports) report.
     events: Sender<AppEvent>,
@@ -471,8 +470,8 @@ impl App {
     pub fn shutdown(mut self) -> Vec<JoinHandle<()>> {
         self.autosave_now();
         self.close_sessions(|_| true);
-        for (_, h) in self.exports.values() {
-            h.cancel();
+        for job in self.exports.values() {
+            job.handle.cancel();
         }
         for h in self.meta.values() {
             h.send(crate::db::worker::SessionCommand::Close);
@@ -972,6 +971,10 @@ impl App {
             ModalOutcome::Stay => {}
             ModalOutcome::Close if matches!(self.modal, Some(Modal::Password { .. })) => {
                 self.cancel_password();
+            }
+            ModalOutcome::Close if matches!(&self.modal, Some(Modal::Export(st)) if st.connecting.is_some()) =>
+            {
+                self.cancel_connecting_export();
             }
             ModalOutcome::Close if matches!(self.modal, Some(Modal::DatabasePicker { .. })) => {
                 self.database_picker_back();
