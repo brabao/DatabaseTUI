@@ -175,9 +175,11 @@ pub trait Session: Send {
     /// into `sink`. Awaiting `sink.send` provides backpressure. `rows_affected`
     /// is `None` for queries and `Some` only for data-modifying statements.
     ///
-    /// In [`TxMode::Manual`], with no transaction open, the session itself
-    /// opens one (`BEGIN`) before a statement that is not transaction
-    /// control.
+    /// In [`TxMode::Manual`], with no transaction open, a statement that is
+    /// not transaction control runs inside a transaction: PostgreSQL and
+    /// SQLite sessions send `BEGIN` before it themselves, and MySQL and
+    /// MariaDB sessions run with `autocommit = 0` (set by
+    /// [`Session::set_tx_mode`]), where the server opens one.
     ///
     /// When the receiver of `sink` is dropped (the worker releasing a
     /// pending result), the session stops sending but keeps reading and
