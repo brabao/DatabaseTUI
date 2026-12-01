@@ -27,7 +27,9 @@ use databasetui::output::HistoryStore;
 use databasetui::output::{summary_text, RunStatus};
 use databasetui::paths::AppPaths;
 use databasetui::secrets::{Secret, SecretError, SecretStore};
+use databasetui::sql::safety::DestructiveReason;
 use databasetui::ui::modal::{ConnectionFormState, FormField, Modal, TestState};
+use databasetui::ui::statusbar::MessageLevel;
 
 use common::app::{keyring_password, test_secrets, wait_all, TestApp, CONN_NAME, TIMEOUT};
 use databasetui::db::testing::{register_fake, FakeBehaviour, FakeExec, FakeServer};
@@ -3947,4 +3949,193 @@ fn commit_waits_for_the_running_statement() {
         Some(Modal::Confirm { message, .. }) => assert!(message.contains("console-1")),
         other => panic!("expected the discard question, got {other:?}"),
     }
+}
+
+// --- Production connections: confirming destructive statements ---
+
+/// The destructive statements the open [`Modal::ConfirmDestructive`] lists.
+fn destructive_items(app: &App) -> Option<&[(String, DestructiveReason)]> {
+    match app.modal() {
+        Some(Modal::ConfirmDestructive { items, .. }) => Some(items),
+        _ => None,
+    }
+}
+
+fn customer_count(t: &TestApp) -> i64 {
+    t.fixture_scalar("select count(*) from customers")
+}
+
+#[test]
+fn production_delete_without_where_asks() {
+    let mut t = sqlite_app_with("production = true\ntransactions = \"auto\"\n");
+    t.pick_connection();
+    t.type_str("delete from customers;");
+    t.plain(KeyCode::F(5));
+    let items = destructive_items(&t.app).expect("the confirmation");
+    assert_eq!(
+        items,
+        [(
+            "delete from customers".to_string(),
+            DestructiveReason::DeleteWithoutWhere
+        )]
+    );
+    assert_eq!(items[0].1.msg(), Msg::DestructiveDeleteNoWhere);
+    let screen = t.screen();
+    assert!(screen.contains(tr(Msg::ProductionTitle)), "{screen}");
+    assert!(
+        screen.contains(tr(Msg::DestructiveDeleteNoWhere)),
+        "{screen}"
+    );
+    assert!(screen.contains("delete from customers"), "{screen}");
+    // Esc: nothing runs.
+    t.plain(KeyCode::Esc);
+    assert!(t.app.modal().is_none());
+    assert_eq!(
+        t.app.status_message(),
+        Some((tr(Msg::RunCancelledByUser), MessageLevel::Warning))
+    );
+    let tab = t.app.tabs().active();
+    assert!(tab.running.is_none());
+    assert!(tab.session.is_none());
+    t.pump_for(Duration::from_millis(100));
+    assert_eq!(customer_count(&t), 2);
+    assert!(t.app.output().entries.is_empty());
+    // Again, and Enter: the run goes as it was.
+    t.plain(KeyCode::F(5));
+    assert!(destructive_items(&t.app).is_some());
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none());
+    t.pump_until("the delete", TIMEOUT, |a| {
+        ok_entries(a, "delete from customers") == 1
+    });
+    assert_eq!(customer_count(&t), 0);
+}
+
+#[test]
+fn production_safe_statement_runs() {
+    let mut t = sqlite_app_with("production = true\ntransactions = \"auto\"\n");
+    t.pick_connection();
+    t.type_str("delete from customers where id = 1");
+    t.plain(KeyCode::F(5));
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    t.pump_until("the delete", TIMEOUT, |a| {
+        ok_entries(a, "delete from customers where id = 1") == 1
+    });
+    assert_eq!(customer_count(&t), 1);
+}
+
+#[test]
+fn non_production_never_asks() {
+    let mut t = TestApp::new();
+    t.pick_connection();
+    t.type_str("drop table five");
+    t.plain(KeyCode::F(5));
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    t.pump_until("the drop", TIMEOUT, |a| {
+        ok_entries(a, "drop table five") == 1
+    });
+    assert_eq!(
+        t.fixture_scalar("select count(*) from sqlite_master where name = 'five'"),
+        0
+    );
+}
+
+#[test]
+fn production_selection_lists_every_destructive_statement() {
+    let mut t = sqlite_app_with("production = true\n");
+    t.pick_connection();
+    let mut sql = String::from("select 1;\n");
+    for i in 0..12 {
+        sql.push_str(&format!("drop table t{i};\n"));
+    }
+    sql.push_str("update customers\n    set name = 'x';\n");
+    t.send(AppEvent::Input(Event::Paste(sql)));
+    // Ctrl+A, Ctrl+Enter: the whole selection.
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.key(KeyCode::Enter, KeyModifiers::CONTROL);
+    let items = destructive_items(&t.app).expect("the confirmation");
+    assert_eq!(items.len(), 13);
+    assert_eq!(
+        items[0],
+        ("drop table t0".to_string(), DestructiveReason::Drop)
+    );
+    // One line, whitespace collapsed.
+    assert_eq!(
+        items[12],
+        (
+            "update customers set name = 'x'".to_string(),
+            DestructiveReason::UpdateWithoutWhere
+        )
+    );
+    // Ten items, then how many more.
+    let screen = t.screen();
+    assert!(screen.contains("drop table t9 "), "{screen}");
+    assert!(!screen.contains("drop table t10 "), "{screen}");
+    assert!(
+        screen.contains(&trf(Msg::DestructiveMore, &[("n", &3)])),
+        "{screen}"
+    );
+    t.plain(KeyCode::Esc);
+    assert!(t.app.tabs().active().session.is_none());
+}
+
+#[test]
+fn production_confirmed_run_survives_password() {
+    let (host, server) = fake_server("production_confirmed_run_survives_password");
+    let toml = format!("{}production = true\n", fake_toml(&host, "keyring"));
+    let mut t = TestApp::with_connections_toml(&toml);
+    t.plain(KeyCode::F(6));
+    t.plain(KeyCode::Enter);
+    t.plain(KeyCode::Enter);
+    t.type_str("drop table x");
+    t.plain(KeyCode::F(5));
+    assert!(destructive_items(&t.app).is_some(), "{:?}", t.app.modal());
+    t.plain(KeyCode::Enter);
+    t.pump_until("password dialog", TIMEOUT, |a| password_modal(a).is_some());
+    t.type_str("ok");
+    t.plain(KeyCode::Enter);
+    // The confirmed run goes on: no second confirmation.
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "drop table x") == 1);
+    assert_eq!(server.executed(), ["drop table x"]);
+}
+
+#[test]
+fn production_confirmation_then_rerun_confirmation() {
+    let host = "fake://production_confirmation_then_rerun_confirmation";
+    let server = register_fake(
+        DriverKind::Postgres,
+        FakeBehaviour::new(host).respond("select slow", FakeExec::UntilCancelled),
+    );
+    let toml = format!("{}production = true\n", fake_toml(host, "none"));
+    let mut t = TestApp::with_connections_toml(&toml);
+    pick_fake_database(&mut t, 0);
+    t.type_str("begin;");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the transaction", TIMEOUT, |a| {
+        a.tabs().active().tx == TxState::Open && a.tabs().active().running.is_none()
+    });
+    t.type_str("\nselect slow");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the statement", TIMEOUT, |a| {
+        !a.tabs().active().results.is_empty()
+    });
+    let run = t.app.tabs().active().running;
+    assert!(run.is_some());
+    t.type_str(";\ndrop table x");
+    t.plain(KeyCode::F(5));
+    // First the production confirmation, then the one about the
+    // transaction; each asked once.
+    assert!(destructive_items(&t.app).is_some(), "{:?}", t.app.modal());
+    t.plain(KeyCode::Enter);
+    match t.app.modal() {
+        Some(Modal::Confirm { message, .. }) => assert_eq!(message, tr(Msg::RerunAbortsTx)),
+        other => panic!("expected the transaction confirmation, got {other:?}"),
+    }
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    assert_ne!(t.app.tabs().active().running, run);
+    t.pump_until("the drop", TIMEOUT, |_| {
+        server.executed().iter().any(|s| s == "drop table x")
+    });
 }

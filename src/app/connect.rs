@@ -387,7 +387,13 @@ impl App {
                 let index = self.tabs.iter().position(|t| t.id == tab);
                 if let Some(i) = index {
                     self.tabs.set_active(i);
-                    self.execute();
+                    // The run was sent once: a production confirmation it
+                    // had still holds (for the same statements).
+                    let confirmed = self.tabs.active().confirmed_run.clone();
+                    self.run_active(super::exec::RunConsent {
+                        destructive: confirmed,
+                        aborting_tx: false,
+                    });
                 }
             }
             PendingConnect::Metadata {

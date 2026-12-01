@@ -656,6 +656,14 @@ pub enum Msg {
     DestructiveDrop,
     /// Production confirmation: a `TRUNCATE` statement.
     DestructiveTruncate,
+    /// Title of the production confirmation (destructive statements on a
+    /// production connection).
+    ProductionTitle,
+    /// The production confirmation's last line when it lists only part of
+    /// the destructive statements; arg `n` (how many more).
+    DestructiveMore,
+    /// Status: the production confirmation was refused; nothing ran.
+    RunCancelledByUser,
 }
 
 /// Returns the text for `msg` in the current locale.
@@ -1348,6 +1356,12 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::DestructiveUpdateNoWhere) => "UPDATE sem WHERE",
         (Locale::En | Locale::PtBr, Msg::DestructiveDrop) => "DROP",
         (Locale::En | Locale::PtBr, Msg::DestructiveTruncate) => "TRUNCATE",
+        (Locale::En, Msg::ProductionTitle) => "Production connection",
+        (Locale::PtBr, Msg::ProductionTitle) => "Conexão de produção",
+        (Locale::En, Msg::DestructiveMore) => "… and {n} more",
+        (Locale::PtBr, Msg::DestructiveMore) => "… e mais {n}",
+        (Locale::En, Msg::RunCancelledByUser) => "Run cancelled",
+        (Locale::PtBr, Msg::RunCancelledByUser) => "Execução cancelada",
     }
 }
 

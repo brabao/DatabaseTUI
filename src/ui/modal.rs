@@ -24,6 +24,7 @@ use crate::export::job::{ExportRequest, ExportScope};
 use crate::export::{ExportOptions, Format};
 use crate::i18n::{tr, Msg};
 use crate::secrets::Secret;
+use crate::sql::safety::DestructiveReason;
 use crate::sql::Dialect;
 use crate::ui::theme::Theme;
 
@@ -43,9 +44,18 @@ pub enum ModalAction {
     /// Cancel the result tab `u64` is draining, aborting its open
     /// transaction (`ConfirmAbortTx`).
     AbortTx(u64),
-    /// Run tab `u64` again, cancelling its running statement and aborting
+    /// Run tab `tab` again, cancelling its running statement and aborting
     /// its open transaction.
-    RunAbortingTx(u64),
+    RunAbortingTx {
+        /// Id of the tab.
+        tab: u64,
+        /// The statements the production confirmation already accepted
+        /// for this run (the run asks no second time for exactly these).
+        confirmed: Option<Vec<String>>,
+    },
+    /// Run tab `u64` although it holds destructive statements (the
+    /// [`Modal::ConfirmDestructive`] accepted).
+    RunDestructive(u64),
 }
 
 /// What a text prompt does with its input.
@@ -627,6 +637,65 @@ pub enum Modal {
         /// What waits for the transaction to end.
         then: AfterTx,
     },
+    /// The run of tab `tab`, on a production connection, holds destructive
+    /// statements (plan decision 9): `Enter` runs the whole run, `Esc`
+    /// runs nothing.
+    ConfirmDestructive {
+        /// Id of the tab.
+        tab: u64,
+        /// Each destructive statement: its start (see
+        /// [`statement_start`]) and why it is destructive. All of them;
+        /// the dialog shows the first [`DESTRUCTIVE_SHOWN`].
+        items: Vec<(String, DestructiveReason)>,
+    },
+}
+
+/// How many destructive statements the [`Modal::ConfirmDestructive`]
+/// lists; a last line says how many more there are.
+pub const DESTRUCTIVE_SHOWN: usize = 10;
+
+/// Characters of a statement the [`Modal::ConfirmDestructive`] shows.
+const STATEMENT_START_CHARS: usize = 60;
+
+/// Width of the [`Modal::ConfirmDestructive`] (the minimum terminal width).
+const DESTRUCTIVE_WIDTH: u16 = 80;
+
+/// The start of `sql` as the [`Modal::ConfirmDestructive`] shows it: on one
+/// line (each run of whitespace, line breaks included, becomes one space),
+/// cut to its first 60 characters, with `…` when cut.
+pub fn statement_start(sql: &str) -> String {
+    let line = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = line.chars();
+    let mut out: String = chars.by_ref().take(STATEMENT_START_CHARS).collect();
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
+}
+
+/// The lines of the [`Modal::ConfirmDestructive`] listing `items`.
+fn destructive_lines(items: &[(String, DestructiveReason)], t: &Theme) -> Vec<Line<'static>> {
+    let mut out: Vec<Line> = items
+        .iter()
+        .take(DESTRUCTIVE_SHOWN)
+        .map(|(start, reason)| {
+            Line::from(vec![
+                Span::styled(start.clone(), Style::default().fg(t.text)),
+                Span::styled(" — ", Style::default().fg(t.dim)),
+                Span::styled(tr(reason.msg()), Style::default().fg(t.warning)),
+            ])
+        })
+        .collect();
+    if items.len() > DESTRUCTIVE_SHOWN {
+        out.push(Line::styled(
+            crate::i18n::trf(
+                Msg::DestructiveMore,
+                &[("n", &(items.len() - DESTRUCTIVE_SHOWN))],
+            ),
+            Style::default().fg(t.dim),
+        ));
+    }
+    out
 }
 
 /// The masked text of the password dialog. `Debug` prints `***`, and the
@@ -1269,6 +1338,10 @@ impl Modal {
                 KeyCode::Enter => ModalOutcome::Confirmed(on_yes.clone()),
                 _ => ModalOutcome::Stay,
             },
+            Modal::ConfirmDestructive { tab, .. } => match key.code {
+                KeyCode::Enter => ModalOutcome::Confirmed(ModalAction::RunDestructive(*tab)),
+                _ => ModalOutcome::Stay,
+            },
             Modal::TxClose { .. } => match key.code {
                 KeyCode::Char('c' | 'C') => ModalOutcome::TxCommit,
                 KeyCode::Char('r' | 'R') => ModalOutcome::TxRollback,
@@ -1468,6 +1541,18 @@ impl ModalView<'_> {
                     .clamp(1, 12);
                 (60, lines + 3)
             }
+            Modal::ConfirmDestructive { items, .. } => {
+                let inner = DESTRUCTIVE_WIDTH.min(area.width).saturating_sub(4).max(1);
+                // Each line as it wraps; one blank row below.
+                let rows: u16 = destructive_lines(items, self.theme)
+                    .iter()
+                    .map(|l| {
+                        let cols = u16::try_from(l.width()).unwrap_or(u16::MAX);
+                        cols.div_ceil(inner).max(1)
+                    })
+                    .fold(0, u16::saturating_add);
+                (DESTRUCTIVE_WIDTH, rows.saturating_add(3))
+            }
             Modal::Prompt { .. } => (60, 5),
             Modal::ConnectionForm(f) => (FORM_WIDTH, form_height(f)),
             Modal::ConnectionPicker { .. } => (50, (self.connections.len() as u16).max(1) + 3),
@@ -1662,6 +1747,7 @@ impl Widget for ModalView<'_> {
                 crate::i18n::trf(Msg::PasswordTitle, &[("name", conn_name)])
             }
             Modal::TxClose { .. } => tr(Msg::TxCloseTitle).into(),
+            Modal::ConfirmDestructive { .. } => tr(Msg::ProductionTitle).into(),
         };
         let hint = match self.modal {
             Modal::Confirm { .. } => tr(Msg::ConfirmHint),
@@ -1676,6 +1762,7 @@ impl Widget for ModalView<'_> {
             Modal::TextView(_) => tr(Msg::TextViewHint),
             Modal::Password { .. } => tr(Msg::PasswordHint),
             Modal::TxClose { .. } => tr(Msg::TxCloseHint),
+            Modal::ConfirmDestructive { .. } => tr(Msg::ConfirmHint),
         };
         Clear.render(rect, buf);
         let block = Block::default()
@@ -1699,6 +1786,7 @@ impl Widget for ModalView<'_> {
             Modal::TxClose { tab_title, .. } => {
                 vec![Line::styled(tx_close_message(tab_title), text)]
             }
+            Modal::ConfirmDestructive { items, .. } => destructive_lines(items, t),
             Modal::Prompt { input, .. } => vec![Line::styled(input.clone(), text)],
             Modal::ConnectionForm(f) => form_lines(f, t),
             Modal::ConnectionPicker { selected } => {
@@ -2952,6 +3040,61 @@ mod tests {
             theme: &theme,
         };
         assert!(v.cursor(area).is_none());
+    }
+
+    #[test]
+    fn statement_start_is_one_line_and_char_safe() {
+        assert_eq!(
+            statement_start("delete\n  from\tcustomers\r\n"),
+            "delete from customers"
+        );
+        let long = format!("update t set name = '{}'", "ç".repeat(80));
+        let start = statement_start(&long);
+        assert_eq!(start.chars().count(), 61);
+        assert!(start.starts_with("update t set name = 'ççç"));
+        assert!(start.ends_with("ç…"));
+        let exact = "a".repeat(60);
+        assert_eq!(statement_start(&exact), exact);
+    }
+
+    #[test]
+    fn confirm_destructive_lists_ten_and_counts_the_rest() {
+        init(Locale::PtBr);
+        let items: Vec<(String, DestructiveReason)> = (0..13)
+            .map(|i| (format!("drop table t{i}"), DestructiveReason::Drop))
+            .chain([(
+                "delete from customers".to_string(),
+                DestructiveReason::DeleteWithoutWhere,
+            )])
+            .collect();
+        let mut m = Modal::ConfirmDestructive { tab: 7, items };
+        let text = render(&m, &[]);
+        assert!(text.contains(tr(Msg::ProductionTitle)), "{text}");
+        assert!(text.contains(tr(Msg::ConfirmHint)), "{text}");
+        assert!(text.contains("drop table t9 — DROP"), "{text}");
+        assert!(!text.contains("drop table t10"), "{text}");
+        assert!(!text.contains("delete from customers"), "{text}");
+        assert!(
+            text.contains(&crate::i18n::trf(Msg::DestructiveMore, &[("n", &4)])),
+            "{text}"
+        );
+        // Fits the minimum terminal.
+        let theme = Theme::default();
+        let v = ModalView {
+            modal: &m,
+            connections: &[],
+            theme: &theme,
+        };
+        let area = Rect::new(0, 0, 80, 24);
+        let r = v.rect(area);
+        assert!(r.width <= 80 && r.height <= 24, "{r:?}");
+        assert_eq!(r.height, 10 + 1 + 3);
+        assert_eq!(m.handle_key(key(KeyCode::Char('y')), 0), ModalOutcome::Stay);
+        assert_eq!(
+            m.handle_key(key(KeyCode::Enter), 0),
+            ModalOutcome::Confirmed(ModalAction::RunDestructive(7))
+        );
+        assert_eq!(m.handle_key(key(KeyCode::Esc), 0), ModalOutcome::Close);
     }
 
     #[test]

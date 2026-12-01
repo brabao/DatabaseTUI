@@ -42,7 +42,8 @@ fn words(sql: &str, dialect: Dialect) -> Vec<Word> {
         .collect()
 }
 
-/// Statements of `sql` as lists of significant tokens, split on `;`.
+/// Statements of `sql` as lists of significant tokens, split on `;`;
+/// never an empty one.
 fn statements(sql: &str, dialect: Dialect) -> Vec<Vec<Word>> {
     let mut out = vec![Vec::new()];
     for w in words(sql, dialect) {
@@ -67,42 +68,109 @@ fn is(w: Option<&Word>, text: &str) -> bool {
 /// `DELETE`/`UPDATE` count when no `WHERE` appears at their own parenthesis
 /// depth (inside a CTE, the depth of the CTE). `DROP` and `TRUNCATE` count at
 /// the start of a statement. Text inside strings and comments is ignored.
+///
+/// `EXPLAIN ANALYZE` runs the statement it explains, so that statement is
+/// what counts: PostgreSQL's `EXPLAIN ANALYZE …` and `EXPLAIN (ANALYZE[,
+/// …]) …` (not `ANALYZE false`/`off`/`0`), MySQL's `EXPLAIN ANALYZE …`
+/// (`DESCRIBE`/`DESC` too) and MariaDB's `ANALYZE …`. A plain `EXPLAIN` runs
+/// nothing and never counts.
+///
+/// Known limitations (not detected): `ALTER … DROP COLUMN`; a `WHERE` that
+/// is always true; statements that run code they hold as text or define
+/// for later — `PREPARE … AS DELETE …` / `PREPARE … FROM '…'` and the
+/// `EXECUTE` that runs them, the bodies of `CREATE TRIGGER`, `CREATE
+/// FUNCTION`/`PROCEDURE` (and the `CALL` that runs them) and `DO $$ … $$`
+/// blocks.
 pub fn destructive(sql: &str, dialect: Dialect) -> Option<DestructiveReason> {
-    let ws = words(sql, dialect);
-    let mut depth = 0usize;
-    for (i, (kind, text)) in ws.iter().enumerate() {
-        match (*kind, text.as_str()) {
-            (TokenKind::Punct, "(") => depth += 1,
-            (TokenKind::Punct, ")") => depth = depth.saturating_sub(1),
-            (TokenKind::Keyword, word @ ("DELETE" | "UPDATE" | "DROP" | "TRUNCATE")) => {
-                let prev = i.checked_sub(1).map(|p| &ws[p]);
-                let starts = match prev {
-                    None => true,
-                    Some((TokenKind::Semicolon, _)) => true,
-                    Some((TokenKind::Punct, p)) => p == "(" || p == ")",
-                    Some(_) => false,
-                };
-                if !starts {
-                    continue;
-                }
-                match word {
-                    "DROP" => return Some(DestructiveReason::Drop),
-                    "TRUNCATE" => return Some(DestructiveReason::Truncate),
-                    _ => {
-                        if !has_where(&ws[i + 1..]) {
-                            return Some(if word == "DELETE" {
-                                DestructiveReason::DeleteWithoutWhere
-                            } else {
-                                DestructiveReason::UpdateWithoutWhere
-                            });
-                        }
-                    }
-                }
-            }
-            _ => {}
+    statements(sql, dialect).iter().find_map(|s| {
+        let start = executed_start(s)?;
+        statement_destructive(s, start)
+    })
+}
+
+/// The first destructive operation of the statement `s`, looking from its
+/// token `start` (where the statement that runs begins).
+fn statement_destructive(s: &[Word], start: usize) -> Option<DestructiveReason> {
+    for (i, (kind, text)) in s.iter().enumerate().skip(start) {
+        let word @ ("DELETE" | "UPDATE" | "DROP" | "TRUNCATE") = text.as_str() else {
+            continue;
+        };
+        if *kind != TokenKind::Keyword {
+            continue;
+        }
+        // At the start of the statement, of a CTE body (`(`) or of the
+        // main statement after the CTE list (`)`).
+        let starts =
+            i == start || matches!(&s[i - 1], (TokenKind::Punct, p) if p == "(" || p == ")");
+        if !starts {
+            continue;
+        }
+        match word {
+            "DROP" => return Some(DestructiveReason::Drop),
+            "TRUNCATE" => return Some(DestructiveReason::Truncate),
+            _ if has_where(&s[i + 1..]) => {}
+            "DELETE" => return Some(DestructiveReason::DeleteWithoutWhere),
+            _ => return Some(DestructiveReason::UpdateWithoutWhere),
         }
     }
     None
+}
+
+/// Where the statement that actually runs begins in the statement `s`:
+/// past an `EXPLAIN ANALYZE` (or MariaDB `ANALYZE`) prefix, which runs the
+/// statement it explains. `None` for a plain `EXPLAIN`, which runs nothing.
+fn executed_start(s: &[Word]) -> Option<usize> {
+    let w = |i: usize| s.get(i);
+    let first = w(0);
+    if is(first, "ANALYZE") || is(first, "ANALYSE") {
+        // MariaDB: `ANALYZE [FORMAT=JSON] statement`. `ANALYZE TABLE t`
+        // (and PostgreSQL's `ANALYZE t`) hold nothing destructive.
+        return Some(skip_format(s, 1));
+    }
+    if !(is(first, "EXPLAIN") || is(first, "DESCRIBE") || is(first, "DESC")) {
+        return Some(0);
+    }
+    let mut analyze = false;
+    let mut i = 1;
+    if is(w(1), "(") {
+        // PostgreSQL: `EXPLAIN (option [value], …) statement`; the option
+        // list holds no parentheses.
+        let close = s
+            .iter()
+            .position(|(k, t)| *k == TokenKind::Punct && t == ")")?;
+        for opt in s[2..close].split(|(k, t)| *k == TokenKind::Punct && t == ",") {
+            if is(opt.first(), "ANALYZE") || is(opt.first(), "ANALYSE") {
+                let value = opt.get(1);
+                analyze = !(is(value, "FALSE") || is(value, "OFF") || is(value, "0"));
+            }
+        }
+        i = close + 1;
+    } else {
+        // `EXPLAIN [ANALYZE] [VERBOSE] …` (PostgreSQL), `EXPLAIN [FORMAT =
+        // x] [ANALYZE] [FORMAT = x] …` (MySQL), in any order.
+        loop {
+            match w(i).map(|(_, t)| t.as_str()) {
+                Some("ANALYZE" | "ANALYSE") => {
+                    analyze = true;
+                    i += 1;
+                }
+                Some("VERBOSE" | "EXTENDED" | "PARTITIONS") => i += 1,
+                Some("FORMAT") => i = skip_format(s, i),
+                _ => break,
+            }
+        }
+    }
+    analyze.then_some(i)
+}
+
+/// Skips a `FORMAT [=] name` option at token `i` of `s`; returns the index
+/// after it (`i` when there is none).
+fn skip_format(s: &[Word], i: usize) -> usize {
+    if !is(s.get(i), "FORMAT") {
+        return i;
+    }
+    let value = if is(s.get(i + 1), "=") { i + 2 } else { i + 1 };
+    value + 1
 }
 
 /// Whether a `WHERE` appears in `rest` at relative depth 0, before the
@@ -133,6 +201,7 @@ pub fn runs_outside_transaction(sql: &str) -> bool {
     statements(sql, Dialect::Postgres).iter().any(|s| {
         let w = |i: usize| s.get(i);
         let has = |t: &str| s.iter().any(|(_, x)| x == t);
+        // `statements` drops empty statements: `s[0]` exists.
         match s[0].1.as_str() {
             "VACUUM" => true,
             "CREATE" | "DROP" => {
@@ -158,6 +227,7 @@ pub fn runs_outside_transaction(sql: &str) -> bool {
 pub fn implicit_commit(sql: &str) -> bool {
     statements(sql, Dialect::Mysql).iter().any(|s| {
         let w = |i: usize| s.get(i);
+        // `statements` drops empty statements: `s[0]` exists.
         match s[0].1.as_str() {
             "CREATE" | "DROP" => !is(w(1), "TEMPORARY"),
             "ALTER" | "RENAME" | "TRUNCATE" | "GRANT" | "REVOKE" | "FLUSH" | "RESET" | "BEGIN" => {
@@ -195,7 +265,7 @@ mod tests {
 
     #[test]
     fn destructive_cases() {
-        let cases: [(&str, Dialect, Option<DestructiveReason>); 12] = [
+        let cases: &[(&str, Dialect, Option<DestructiveReason>)] = &[
             ("delete from t", Dialect::Postgres, Some(DeleteWithoutWhere)),
             ("delete from t where id = 1", Dialect::Postgres, None),
             (
@@ -228,8 +298,67 @@ mod tests {
                 Dialect::Postgres,
                 None,
             ),
+            ("select 1; drop table t", Dialect::Postgres, Some(Drop)),
+            ("select 1;\ndelete from t", Dialect::Mysql, Some(DeleteWithoutWhere)),
+            // EXPLAIN ANALYZE runs the statement it explains.
+            (
+                "explain analyze delete from t",
+                Dialect::Postgres,
+                Some(DeleteWithoutWhere),
+            ),
+            (
+                "EXPLAIN ANALYSE VERBOSE UPDATE t SET a = 1",
+                Dialect::Postgres,
+                Some(UpdateWithoutWhere),
+            ),
+            (
+                "explain (analyze) delete from t",
+                Dialect::Postgres,
+                Some(DeleteWithoutWhere),
+            ),
+            (
+                "explain (format json, analyze true, buffers) update t set a = 1",
+                Dialect::Postgres,
+                Some(UpdateWithoutWhere),
+            ),
+            (
+                "explain (analyze, costs off) with d as (delete from t returning *) select * from d",
+                Dialect::Postgres,
+                Some(DeleteWithoutWhere),
+            ),
+            ("explain analyze delete from t where id = 1", Dialect::Postgres, None),
+            ("explain (analyze off) delete from t", Dialect::Postgres, None),
+            ("explain (analyze false) delete from t", Dialect::Postgres, None),
+            ("explain (costs off) delete from t", Dialect::Postgres, None),
+            ("explain delete from t", Dialect::Postgres, None),
+            ("explain update t set a = 1", Dialect::Mysql, None),
+            (
+                "EXPLAIN ANALYZE DELETE t1 FROM t1 JOIN t2 ON t1.id = t2.id",
+                Dialect::Mysql,
+                Some(DeleteWithoutWhere),
+            ),
+            (
+                "explain analyze format = tree update t set a = 1",
+                Dialect::Mysql,
+                Some(UpdateWithoutWhere),
+            ),
+            (
+                "describe analyze delete from t",
+                Dialect::Mysql,
+                Some(DeleteWithoutWhere),
+            ),
+            // MariaDB's ANALYZE statement.
+            ("analyze delete from t", Dialect::Mysql, Some(DeleteWithoutWhere)),
+            (
+                "ANALYZE FORMAT=JSON UPDATE t SET a = 1",
+                Dialect::Mysql,
+                Some(UpdateWithoutWhere),
+            ),
+            ("analyze table t", Dialect::Mysql, None),
+            ("analyze update t set a = 1 where id = 1", Dialect::Mysql, None),
+            ("analyze t", Dialect::Postgres, None),
         ];
-        for (sql, d, want) in cases {
+        for &(sql, d, want) in cases {
             assert_eq!(destructive(sql, d), want, "{sql}");
         }
     }

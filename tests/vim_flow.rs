@@ -8,6 +8,8 @@ use databasetui::config::settings::Keymap;
 use databasetui::db::types::TxState;
 use databasetui::editor::vim::{CursorShape, Mode};
 use databasetui::i18n::{tr, trf, Msg};
+use databasetui::output::RunStatus;
+use databasetui::sql::safety::DestructiveReason;
 use databasetui::ui::modal::Modal;
 
 use common::app::{TestApp, TIMEOUT};
@@ -926,4 +928,50 @@ fn force_quit_rolls_back() {
     assert_eq!(t.app.tabs().len(), 1);
     t.wait_write_lock_free();
     assert_eq!(t.customers_named("Cid"), 0);
+}
+
+#[test]
+fn leader_r_asks_in_production() {
+    let mut t = TestApp::vim_with("production = true\n");
+    t.pick_connection();
+    t.keys("itruncate x<Esc>");
+    let confirmation = |t: &TestApp| match t.app.modal() {
+        Some(Modal::ConfirmDestructive { items, .. }) => Some(items.clone()),
+        _ => None,
+    };
+    // Visual mode asks too; Esc runs nothing.
+    t.keys("V<Space>r");
+    assert_eq!(
+        confirmation(&t),
+        Some(vec![(
+            "truncate x".to_string(),
+            DestructiveReason::Truncate
+        )])
+    );
+    t.plain(KeyCode::Esc);
+    assert!(t.app.modal().is_none());
+    assert_eq!(
+        t.app.status_message().map(|(m, _)| m),
+        Some(tr(Msg::RunCancelledByUser))
+    );
+    assert!(t.app.tabs().active().session.is_none());
+    // The leader in normal mode; Enter runs it (SQLite has no TRUNCATE:
+    // the database's error goes to Output).
+    t.keys("<Esc><Space>r");
+    assert_eq!(mode(&t), Mode::Normal);
+    assert_eq!(
+        confirmation(&t),
+        Some(vec![(
+            "truncate x".to_string(),
+            DestructiveReason::Truncate
+        )])
+    );
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none());
+    t.pump_until("the error", TIMEOUT, |a| {
+        a.output()
+            .entries
+            .iter()
+            .any(|e| e.sql == "truncate x" && e.status == RunStatus::Error)
+    });
 }

@@ -245,6 +245,10 @@ pub struct EditorTab {
     /// The mode the user chose (palette) for the next session on this
     /// connection id, before one exists. Ignored on another connection.
     pub chosen_mode: Option<(String, TxMode)>,
+    /// The statements of the last run sent, when the user confirmed them
+    /// as destructive on a production connection: the run redone after a
+    /// password prompt does not ask again for exactly these.
+    pub confirmed_run: Option<Vec<String>>,
     /// The database the session reported it is in (`Connected`,
     /// `DatabaseChanged`), which `database` may leave unnamed (`None`).
     pub session_database: Option<String>,
@@ -313,6 +317,7 @@ impl EditorTab {
             tx: TxState::Idle,
             tx_mode: TxMode::Auto,
             chosen_mode: None,
+            confirmed_run: None,
             session_database: None,
             use_pending: None,
             draining: false,
