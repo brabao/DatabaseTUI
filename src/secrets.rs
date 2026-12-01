@@ -114,6 +114,35 @@ struct SshKey {
     owner: String,
 }
 
+/// An SSH secret kept in memory.
+struct SshEntry {
+    secret: Secret,
+    /// The keyring record of its kind holds this very value (read from
+    /// there, or handed to [`Secrets::ssh_store`]).
+    in_keyring: bool,
+}
+
+impl SshEntry {
+    fn found(&self) -> SshFound {
+        SshFound {
+            secret: self.secret.duplicate(),
+            in_keyring: self.in_keyring,
+        }
+    }
+}
+
+/// A stored SSH secret, as [`Secrets::ssh_find`] returns it.
+#[derive(Debug)]
+pub struct SshFound {
+    /// The secret.
+    pub secret: Secret,
+    /// Whether the keyring holds it (read from there, or stored there by
+    /// [`Secrets::ssh_store`]); `false` for a secret only remembered in
+    /// memory ([`Secrets::ssh_remember`]), which a caller that keeps
+    /// secrets in the keyring still has to store.
+    pub in_keyring: bool,
+}
+
 /// A password. `Debug` and `Display` print `***`, and the text is wiped
 /// from memory on drop. There is deliberately no `Clone`: a copy is made
 /// explicitly with `Secret::new(s.expose().to_owned())`.
@@ -424,7 +453,7 @@ struct Inner {
     memory: MemorySecretStore,
     /// SSH secrets kept in memory, by connection, kind and owner (the
     /// intermediate hops of a `ProxyJump` are only ever here).
-    ssh_memory: Mutex<HashMap<SshKey, Secret>>,
+    ssh_memory: Mutex<HashMap<SshKey, SshEntry>>,
     /// Bumped by every forget of a connection id (of any of its secrets,
     /// database or SSH). A lookup or store that started before a forget
     /// sees a newer generation and does not bring the secret back (in
@@ -546,13 +575,27 @@ impl Secrets {
         kind: SshSecretKind,
         owner: &str,
     ) -> Result<Option<Secret>, SecretError> {
+        Ok(self
+            .ssh_find(conn_id, kind, owner)
+            .await?
+            .map(|found| found.secret))
+    }
+
+    /// Like [`Secrets::ssh_lookup`], telling also whether the keyring
+    /// holds the secret ([`SshFound::in_keyring`]).
+    pub async fn ssh_find(
+        &self,
+        conn_id: &str,
+        kind: SshSecretKind,
+        owner: &str,
+    ) -> Result<Option<SshFound>, SecretError> {
         let key = SshKey {
             conn_id: conn_id.to_owned(),
             kind,
             owner: owner.to_owned(),
         };
-        if let Some(s) = self.ssh_memory().get(&key).map(Secret::duplicate) {
-            return Ok(Some(s));
+        if let Some(found) = self.ssh_memory().get(&key).map(SshEntry::found) {
+            return Ok(Some(found));
         }
         if self.keyring_unavailable() {
             return Ok(None);
@@ -568,7 +611,14 @@ impl Secrets {
             return Ok(None);
         }
         // A secret stored or remembered meanwhile is newer: keep it.
-        let kept = self.ssh_memory().entry(key).or_insert(secret).duplicate();
+        let kept = self
+            .ssh_memory()
+            .entry(key)
+            .or_insert(SshEntry {
+                secret,
+                in_keyring: true,
+            })
+            .found();
         Ok(Some(kept))
     }
 
@@ -580,20 +630,29 @@ impl Secrets {
             kind,
             owner: owner.to_owned(),
         };
-        self.ssh_memory().get(&key).map(Secret::duplicate)
+        self.ssh_memory().get(&key).map(|e| e.secret.duplicate())
     }
 
     /// Keeps the SSH secret `kind` of `conn_id` for `owner` in memory only
     /// (an `ask` secret, an intermediate hop, or one not verified yet).
-    /// Never blocks.
+    /// Remembering the value the keyring already holds keeps it marked as
+    /// such ([`SshFound::in_keyring`]). Never blocks.
     pub fn ssh_remember(&self, conn_id: &str, kind: SshSecretKind, owner: &str, s: Secret) {
-        self.ssh_memory().insert(
-            SshKey {
-                conn_id: conn_id.to_owned(),
-                kind,
-                owner: owner.to_owned(),
+        let key = SshKey {
+            conn_id: conn_id.to_owned(),
+            kind,
+            owner: owner.to_owned(),
+        };
+        let mut memory = self.ssh_memory();
+        let in_keyring = memory
+            .get(&key)
+            .is_some_and(|e| e.in_keyring && e.secret.expose() == s.expose());
+        memory.insert(
+            key,
+            SshEntry {
+                secret: s,
+                in_keyring,
             },
-            s,
         );
     }
 
@@ -613,7 +672,25 @@ impl Secrets {
         let value = (!owner.contains('\n')).then(|| ssh_value(owner, &s));
         let generation = {
             let gens = self.generations();
-            self.ssh_remember(conn_id, kind, owner, s);
+            let mut memory = self.ssh_memory();
+            // The keyring keeps one record per kind: the other owners'
+            // secrets are no longer there.
+            for (k, e) in memory.iter_mut() {
+                if k.conn_id == conn_id && k.kind == kind {
+                    e.in_keyring = false;
+                }
+            }
+            memory.insert(
+                SshKey {
+                    conn_id: conn_id.to_owned(),
+                    kind,
+                    owner: owner.to_owned(),
+                },
+                SshEntry {
+                    secret: s,
+                    in_keyring: value.is_some() && !self.keyring_unavailable(),
+                },
+            );
             gens.get(conn_id).copied().unwrap_or(0)
         };
         let write =
@@ -746,7 +823,7 @@ impl Secrets {
         }
     }
 
-    fn ssh_memory(&self) -> MutexGuard<'_, HashMap<SshKey, Secret>> {
+    fn ssh_memory(&self) -> MutexGuard<'_, HashMap<SshKey, SshEntry>> {
         // The map is valid after any panic (each operation is one call).
         self.inner
             .ssh_memory
@@ -1408,6 +1485,74 @@ mod tests {
             Some("z")
         );
         assert!(secrets.ssh_recall("f", Password, "u@g:22").is_none());
+    }
+
+    #[tokio::test]
+    async fn ssh_find_tells_whether_the_keyring_has_it() {
+        use SshSecretKind::{Passphrase, Password};
+        let found = |f: Result<Option<SshFound>, SecretError>| {
+            f.unwrap()
+                .map(|f| (f.secret.expose().to_owned(), f.in_keyring))
+        };
+        let fake = Arc::new(FakeKeyring::default());
+        let secrets = Secrets::new(fake.clone());
+
+        // Remembered only: memory, not the keyring.
+        secrets.ssh_remember("c", Password, "u@h:22", Secret::new("a".into()));
+        assert_eq!(
+            found(secrets.ssh_find("c", Password, "u@h:22").await),
+            Some(("a".into(), false))
+        );
+        // Stored: on its way to the keyring.
+        secrets
+            .ssh_store("c", Password, "u@h:22", Secret::new("b".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            found(secrets.ssh_find("c", Password, "u@h:22").await),
+            Some(("b".into(), true))
+        );
+        // Remembering the same value again keeps it marked; a new value
+        // is memory only.
+        secrets.ssh_remember("c", Password, "u@h:22", Secret::new("b".into()));
+        assert_eq!(
+            found(secrets.ssh_find("c", Password, "u@h:22").await),
+            Some(("b".into(), true))
+        );
+        secrets.ssh_remember("c", Password, "u@h:22", Secret::new("c".into()));
+        assert_eq!(
+            found(secrets.ssh_find("c", Password, "u@h:22").await),
+            Some(("c".into(), false))
+        );
+        // Read from the keyring by a new process.
+        secrets
+            .ssh_store("d", Passphrase, "/k/id", Secret::new("p".into()))
+            .await
+            .unwrap();
+        let fresh = Secrets::new(fake.clone());
+        assert_eq!(
+            found(fresh.ssh_find("d", Passphrase, "/k/id").await),
+            Some(("p".into(), true))
+        );
+        // The keyring keeps one owner per kind: storing another owner's
+        // secret unmarks the first.
+        secrets
+            .ssh_store("d", Passphrase, "/k/other", Secret::new("q".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            found(secrets.ssh_find("d", Passphrase, "/k/id").await),
+            Some(("p".into(), false))
+        );
+        // An owner with a new line is never written.
+        secrets
+            .ssh_store("e", Password, "u@a\n:22", Secret::new("y".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            found(secrets.ssh_find("e", Password, "u@a\n:22").await),
+            Some(("y".into(), false))
+        );
     }
 
     #[tokio::test]

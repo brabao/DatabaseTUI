@@ -134,6 +134,7 @@ pub struct TestSshServer {
     host_key: PublicKey,
     logins: Arc<AtomicUsize>,
     sessions: Arc<Mutex<Vec<server::Handle>>>,
+    give_up: Arc<Mutex<Option<Duration>>>,
     accept: JoinHandle<()>,
 }
 
@@ -159,21 +160,27 @@ impl TestSshServer {
         let addr = listener.local_addr().unwrap();
         let logins = Arc::new(AtomicUsize::new(0));
         let sessions = Arc::new(Mutex::new(Vec::new()));
+        let give_up = Arc::new(Mutex::new(None));
         let accept = {
             let logins = logins.clone();
             let sessions = sessions.clone();
+            let give_up = give_up.clone();
             tokio::spawn(async move {
                 while let Ok((stream, _)) = listener.accept().await {
+                    let own_handle = Arc::new(Mutex::new(None));
                     let handler = Conn {
                         opts: opts.clone(),
                         logins: logins.clone(),
                         done: Vec::new(),
                         round: 0,
+                        give_up: give_up.clone(),
+                        handle: own_handle.clone(),
                     };
                     let config = config.clone();
                     let sessions = sessions.clone();
                     tokio::spawn(async move {
                         if let Ok(running) = server::run_stream(config, stream, handler).await {
+                            *own_handle.lock().unwrap() = Some(running.handle());
                             sessions.lock().unwrap().push(running.handle());
                             let _ = running.await;
                         }
@@ -186,6 +193,7 @@ impl TestSshServer {
             host_key,
             logins,
             sessions,
+            give_up,
             accept,
         }
     }
@@ -208,6 +216,13 @@ impl TestSshServer {
     /// Successful logins so far.
     pub fn logins(&self) -> usize {
         self.logins.load(Ordering::SeqCst)
+    }
+
+    /// From now on, closes each connection `after` sending it a
+    /// keyboard-interactive round (sshd's `LoginGraceTime` running out
+    /// while the user answers); `None` stops it.
+    pub fn give_up_after_round(&self, after: Option<Duration>) {
+        *self.give_up.lock().unwrap() = after;
     }
 
     /// Drops every open connection.
@@ -278,6 +293,10 @@ struct Conn {
     done: Vec<&'static str>,
     /// The keyboard-interactive round being answered.
     round: usize,
+    /// See [`TestSshServer::give_up_after_round`].
+    give_up: Arc<Mutex<Option<Duration>>>,
+    /// This connection's session, once running.
+    handle: Arc<Mutex<Option<server::Handle>>>,
 }
 
 impl Conn {
@@ -314,6 +333,22 @@ impl Conn {
     }
 
     fn round_prompt(&self) -> Auth {
+        if let Some(after) = *self.give_up.lock().unwrap() {
+            let handle = self.handle.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(after).await;
+                let handle = handle.lock().unwrap().clone();
+                if let Some(h) = handle {
+                    let _ = h
+                        .disconnect(
+                            russh::Disconnect::ByApplication,
+                            "Timeout before authentication".into(),
+                            String::new(),
+                        )
+                        .await;
+                }
+            });
+        }
         let r = &self.opts.kbd_rounds[self.round];
         Auth::Partial {
             name: r.name.clone().into(),

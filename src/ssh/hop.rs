@@ -62,7 +62,8 @@ pub struct EstablishCtx {
     pub conn_id: String,
     /// How the connection keeps SSH secrets (`keyring`, `ask` or `none`).
     pub mode: PasswordMode,
-    /// Asks the user (host keys, passphrases).
+    /// Asks the user (host keys, passphrases, passwords and
+    /// keyboard-interactive rounds).
     pub prompter: Arc<dyn Prompter>,
     /// The limit of each network step when the config sets no
     /// `ConnectTimeout` (the app's `connect_timeout`).
@@ -132,9 +133,10 @@ impl Login {
         &self.warnings
     }
 
-    /// The secrets the user typed that worked (`kind`, owner, secret), to
-    /// be stored by the caller; a stored secret that worked unchanged is
-    /// not among them. Taken once.
+    /// The secrets that worked and have to be stored (`kind`, owner,
+    /// secret): typed by the user, or so far only in memory; a secret that
+    /// worked as the keyring holds it is not among them, and one-time codes
+    /// never are. Taken once.
     pub fn take_secrets(&mut self) -> Vec<(SshSecretKind, String, Secret)> {
         std::mem::take(&mut self.to_store)
     }

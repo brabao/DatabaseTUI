@@ -732,6 +732,9 @@ pub enum Msg {
     /// SSH: added to a failed authentication when the server closed the
     /// login after too many attempts.
     SshAuthTooMany,
+    /// SSH: added to a failed authentication when a passphrase, password
+    /// or keyboard-interactive round was needed but may not be asked.
+    SshAuthNonInteractive,
     /// SSH: a network step took longer than its limit (`{secs}`).
     SshTimedOut,
     /// SSH warning: a trusted host key could not be saved (`{file}`,
@@ -1528,6 +1531,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::En, Msg::SshServerGaveUp) => "the server ended the login while waiting for your answer; try again",
         (Locale::PtBr, Msg::SshServerGaveUp) => "o servidor encerrou o login enquanto esperava sua resposta; tente de novo",
         (Locale::En, Msg::SshAuthTooMany) => "the server closed the login after too many attempts; set IdentitiesOnly yes in ~/.ssh/config or choose the key in the SSH key field",
+        (Locale::En, Msg::SshAuthNonInteractive) => "non-interactive authentication: BatchMode yes or SSH secrets = none keeps it from asking for a password, passphrase or code",
+        (Locale::PtBr, Msg::SshAuthNonInteractive) => "autenticação não interativa: BatchMode yes ou Segredos SSH = nenhum impedem perguntar senha, passphrase ou código",
         (Locale::PtBr, Msg::SshAuthTooMany) => "o servidor encerrou o login depois de tentativas demais; use IdentitiesOnly yes no ~/.ssh/config ou escolha a chave no campo SSH chave",
         (Locale::En, Msg::SshTimedOut) => "timed out after {secs} s",
         (Locale::PtBr, Msg::SshTimedOut) => "tempo esgotado depois de {secs} s",

@@ -138,7 +138,11 @@ pub enum SshError {
         hop: HopLabel,
     },
     /// Every authentication method failed.
-    #[error("{hop}: authentication failed (tried {tried:?}{})", if *too_many { "; too many attempts" } else { "" })]
+    #[error(
+        "{hop}: authentication failed (tried {tried:?}{}{})",
+        if *too_many { "; too many attempts" } else { "" },
+        if *non_interactive { "; questions not allowed" } else { "" }
+    )]
     AuthFailed {
         /// The hop.
         hop: HopLabel,
@@ -147,6 +151,10 @@ pub enum SshError {
         /// The server closed the login after too many attempts (the text
         /// suggests `IdentitiesOnly`).
         too_many: bool,
+        /// A passphrase, password or keyboard-interactive round was needed
+        /// but `BatchMode yes` or `secrets = none` forbids asking (the text
+        /// says so).
+        non_interactive: bool,
     },
     /// The SSH agent could not be used (a warning: login goes on without
     /// it).
@@ -248,6 +256,7 @@ impl SshError {
                 hop,
                 tried,
                 too_many,
+                non_interactive,
             } => {
                 let mut text = if tried.is_empty() {
                     tr(Msg::SshAuthNothingTried).to_string()
@@ -257,6 +266,10 @@ impl SshError {
                 if *too_many {
                     text.push_str("; ");
                     text.push_str(tr(Msg::SshAuthTooMany));
+                }
+                if *non_interactive {
+                    text.push_str("; ");
+                    text.push_str(tr(Msg::SshAuthNonInteractive));
                 }
                 hopped(hop, &text)
             }
@@ -410,6 +423,7 @@ mod tests {
                 Method::Password,
             ],
             too_many: false,
+            non_interactive: false,
         };
         let tried = format!(
             "{}, /h/.ssh/id_ed25519, {}",
@@ -427,6 +441,7 @@ mod tests {
             hop: hop("h", None),
             tried: vec![],
             too_many: false,
+            non_interactive: false,
         };
         assert_eq!(
             e.localized(),
@@ -436,6 +451,7 @@ mod tests {
             hop: hop("h", None),
             tried: vec![Method::Agent],
             too_many: true,
+            non_interactive: false,
         };
         assert_eq!(
             e.localized(),
@@ -443,6 +459,20 @@ mod tests {
                 "SSH srvmgf@h:22222: {}; {}",
                 trf(Msg::SshAuthFailed, &[("tried", &tr(Msg::SshMethodAgent))]),
                 tr(Msg::SshAuthTooMany)
+            )
+        );
+        let e = SshError::AuthFailed {
+            hop: hop("h", None),
+            tried: vec![],
+            too_many: false,
+            non_interactive: true,
+        };
+        assert_eq!(
+            e.localized(),
+            format!(
+                "SSH srvmgf@h:22222: {}; {}",
+                tr(Msg::SshAuthNothingTried),
+                tr(Msg::SshAuthNonInteractive)
             )
         );
     }
