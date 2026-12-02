@@ -1,5 +1,6 @@
 ---
 source: src/ui/modal.rs
+assertion_line: 2632
 expression: term.backend()
 ---
 "                                                                                "
@@ -18,11 +19,11 @@ expression: term.backend()
 "     │ CA             /etc/ca.pem                                         │     "
 "     │ Produção       [x] sim                                             │     "
 "     │ Transações     padrão  auto  manual                                │     "
+"     │ Túnel SSH      não  sim                                            │     "
 "     │                                                                    │     "
 "     │ connection refused (os error 111)                                  │     "
 "     │ Informe o usuário                                                  │     "
 "     ╰ Enter salvar · Ctrl+T testar · Esc cancelar ───────────────────────╯     "
-"                                                                                "
 "                                                                                "
 "                                                                                "
 "                                                                                "

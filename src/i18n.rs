@@ -572,6 +572,47 @@ pub enum Msg {
     FormTesting,
     /// The connection test succeeded (`{product}`, `{version}`).
     FormTestOk,
+    /// The connection test succeeded through an SSH tunnel (`{hop}`,
+    /// `{algorithm}`: its host key's, `{product}`, `{version}`).
+    FormTestSshOk,
+    /// Connection form field: SSH tunnel on or off.
+    FormSsh,
+    /// Connection form field: the SSH host (an `ssh_config` alias or a
+    /// host name).
+    FormSshHost,
+    /// Connection form field: the SSH user.
+    FormSshUser,
+    /// Connection form field: the SSH port.
+    FormSshPort,
+    /// Connection form field: the SSH private key.
+    FormSshKey,
+    /// Connection form field: where SSH passwords and passphrases are kept.
+    FormSshSecrets,
+    /// SSH secrets setting `none`.
+    SshSecretsNone,
+    /// After the database host while the SSH tunnel is on.
+    FormHostViaSsh,
+    /// Validation: the SSH tunnel is on and its host is empty.
+    FormSshHostRequired,
+    /// Status: the database host and port came from the alias's
+    /// `LocalForward` (`{host}`, `{port}`).
+    FormFilledFromLocalForward,
+    /// An empty SSH field shows what `ssh_config` gives (`{value}`).
+    FormSshFromConfig,
+    /// An empty SSH field shows the default it takes (`{value}`).
+    FormSshDefault,
+    /// The empty SSH key field when only the default keys apply.
+    FormSshDefaultKey,
+    /// SSH resolution line: the agent is used.
+    FormSshAgent,
+    /// SSH resolution line: this key is used (`{key}`).
+    FormSshKeyNamed,
+    /// SSH resolution line: the default keys are used.
+    FormSshDefaultKeys,
+    /// SSH resolution: the jump hosts (`{hops}`).
+    FormSshVia,
+    /// SSH resolution: the proxy command (`{command}`).
+    FormSshViaCommand,
     /// Password mode `keyring`.
     PasswordModeKeyring,
     /// Password mode `ask`.
@@ -1449,6 +1490,45 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::En, Msg::FormTesting) => "Testing…",
         (Locale::PtBr, Msg::FormTesting) => "Testando…",
         (Locale::En | Locale::PtBr, Msg::FormTestOk) => "OK — {product} {version}",
+        (Locale::En | Locale::PtBr, Msg::FormTestSshOk) => {
+            "SSH ok: {hop} ({algorithm}) · {product} {version}"
+        }
+        (Locale::En, Msg::FormSsh) => "SSH tunnel",
+        (Locale::PtBr, Msg::FormSsh) => "Túnel SSH",
+        (Locale::En | Locale::PtBr, Msg::FormSshHost) => "SSH host",
+        (Locale::En, Msg::FormSshUser) => "SSH user",
+        (Locale::PtBr, Msg::FormSshUser) => "SSH usuário",
+        (Locale::En, Msg::FormSshPort) => "SSH port",
+        (Locale::PtBr, Msg::FormSshPort) => "SSH porta",
+        (Locale::En, Msg::FormSshKey) => "SSH key",
+        (Locale::PtBr, Msg::FormSshKey) => "SSH chave",
+        (Locale::En, Msg::FormSshSecrets) => "SSH secrets",
+        (Locale::PtBr, Msg::FormSshSecrets) => "Segredos SSH",
+        (Locale::En, Msg::SshSecretsNone) => "none",
+        (Locale::PtBr, Msg::SshSecretsNone) => "nenhum",
+        (Locale::En, Msg::FormHostViaSsh) => "(as seen from SSH)",
+        (Locale::PtBr, Msg::FormHostViaSsh) => "(visto a partir do SSH)",
+        (Locale::En, Msg::FormSshHostRequired) => "Enter the SSH host",
+        (Locale::PtBr, Msg::FormSshHostRequired) => "Informe o SSH host",
+        (Locale::En, Msg::FormFilledFromLocalForward) => {
+            "Host and port filled from the alias's LocalForward ({host}:{port})"
+        }
+        (Locale::PtBr, Msg::FormFilledFromLocalForward) => {
+            "Host e porta preenchidos a partir do LocalForward do alias ({host}:{port})"
+        }
+        (Locale::En, Msg::FormSshFromConfig) => "(from ~/.ssh/config: {value})",
+        (Locale::PtBr, Msg::FormSshFromConfig) => "(do ~/.ssh/config: {value})",
+        (Locale::En, Msg::FormSshDefault) => "(default: {value})",
+        (Locale::PtBr, Msg::FormSshDefault) => "(padrão: {value})",
+        (Locale::En, Msg::FormSshDefaultKey) => "(default)",
+        (Locale::PtBr, Msg::FormSshDefaultKey) => "(padrão)",
+        (Locale::En | Locale::PtBr, Msg::FormSshAgent) => "agent",
+        (Locale::En, Msg::FormSshKeyNamed) => "key {key}",
+        (Locale::PtBr, Msg::FormSshKeyNamed) => "chave {key}",
+        (Locale::En, Msg::FormSshDefaultKeys) => "default keys",
+        (Locale::PtBr, Msg::FormSshDefaultKeys) => "chaves padrão",
+        (Locale::En | Locale::PtBr, Msg::FormSshVia) => "via {hops}",
+        (Locale::En | Locale::PtBr, Msg::FormSshViaCommand) => "via ProxyCommand {command}",
         (Locale::En | Locale::PtBr, Msg::PasswordModeKeyring) => "keyring",
         (Locale::En, Msg::PasswordModeAsk) => "ask",
         (Locale::PtBr, Msg::PasswordModeAsk) => "perguntar",

@@ -4,13 +4,18 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use std::cell::Cell;
+use std::path::PathBuf;
+
+use super::form_ssh::{placeholder, preview_rows, SshPreview};
 use super::{field_view, ModalOutcome};
 use crate::config::connections::{
     ConnectionConfig, ConnectionParams, PasswordMode, SshParams, TlsMode, TxDefault,
 };
 use crate::db::types::DriverKind;
 use crate::i18n::{tr, Msg};
-use crate::secrets::Secret;
+use crate::secrets::{Secret, SshKept, SshSecretKind};
+use crate::ssh::config::Overrides;
 use crate::ui::theme::Theme;
 
 /// A field of the connection form.
@@ -42,6 +47,19 @@ pub enum FormField {
     Production,
     /// Transaction mode new tabs start in.
     Transactions,
+    /// SSH tunnel on or off (network engines).
+    Ssh,
+    /// SSH host: an `ssh_config` alias or a host name (tunnel on).
+    SshHost,
+    /// SSH user; empty leaves it to `ssh_config` (tunnel on).
+    SshUser,
+    /// SSH port; empty leaves it to `ssh_config` (tunnel on).
+    SshPort,
+    /// SSH private key, tried first; empty leaves it to `ssh_config`
+    /// (tunnel on).
+    SshKey,
+    /// Where SSH passwords and passphrases are kept (tunnel on).
+    SshSecrets,
 }
 
 impl FormField {
@@ -54,6 +72,16 @@ impl FormField {
                 | FormField::Tls
                 | FormField::Production
                 | FormField::Transactions
+                | FormField::Ssh
+                | FormField::SshSecrets
+        )
+    }
+
+    /// The SSH fields whose text the resolution line depends on.
+    fn is_ssh_text(self) -> bool {
+        matches!(
+            self,
+            FormField::SshHost | FormField::SshUser | FormField::SshPort | FormField::SshKey
         )
     }
 }
@@ -160,9 +188,35 @@ pub struct ConnectionFormState {
     pub error: Option<Msg>,
     /// "Test connection" progress, shown under the fields.
     pub test: TestState,
-    /// SSH tunnel of a network connection, kept as saved: the form has no
-    /// SSH fields yet, and saving writes it back unchanged.
-    pub ssh: Option<SshParams>,
+    /// SSH tunnel field (network engines).
+    pub ssh_on: bool,
+    /// SSH host field.
+    pub ssh_host: String,
+    /// SSH user field (empty: from `ssh_config`).
+    pub ssh_user: String,
+    /// SSH port field, as typed (empty: from `ssh_config`).
+    pub ssh_port: String,
+    /// SSH key field (empty: from `ssh_config`), kept as typed (`~` is
+    /// expanded by the tunnel).
+    pub ssh_key: String,
+    /// SSH secrets field.
+    pub ssh_secrets: PasswordMode,
+    /// The SSH password typed (or first used) during "Test connection",
+    /// with its owner; saving the form hands it to the app's secrets.
+    /// Dropped when the SSH host, user, port or key change.
+    pub ssh_password: Option<SshKept>,
+    /// Like [`ConnectionFormState::ssh_password`], for a key's passphrase.
+    pub ssh_passphrase: Option<SshKept>,
+    /// What `ssh_config` resolves for the SSH fields (or the config
+    /// error), shown under the `SSH host`; it stays until a newer one
+    /// replaces it.
+    pub ssh_preview: Option<Result<SshPreview, String>>,
+    /// The SSH fields ([`ConnectionFormState::ssh_preview_text`]) the
+    /// resolution shown is for; empty when none is.
+    pub ssh_preview_for: String,
+    /// First row of the fields shown when they do not all fit (kept
+    /// between frames so the window only moves to follow the focus).
+    pub(super) scroll: Cell<usize>,
 }
 
 impl Clone for ConnectionFormState {
@@ -191,7 +245,17 @@ impl Clone for ConnectionFormState {
             field: self.field,
             error: self.error,
             test: self.test.clone(),
-            ssh: self.ssh.clone(),
+            ssh_on: self.ssh_on,
+            ssh_host: self.ssh_host.clone(),
+            ssh_user: self.ssh_user.clone(),
+            ssh_port: self.ssh_port.clone(),
+            ssh_key: self.ssh_key.clone(),
+            ssh_secrets: self.ssh_secrets,
+            ssh_password: self.ssh_password.clone(),
+            ssh_passphrase: self.ssh_passphrase.clone(),
+            ssh_preview: self.ssh_preview.clone(),
+            ssh_preview_for: self.ssh_preview_for.clone(),
+            scroll: self.scroll.clone(),
         }
     }
 }
@@ -218,7 +282,17 @@ impl PartialEq for ConnectionFormState {
             && self.field == other.field
             && self.error == other.error
             && self.test == other.test
-            && self.ssh == other.ssh
+            && self.ssh_on == other.ssh_on
+            && self.ssh_host == other.ssh_host
+            && self.ssh_user == other.ssh_user
+            && self.ssh_port == other.ssh_port
+            && self.ssh_key == other.ssh_key
+            && self.ssh_secrets == other.ssh_secrets
+            && self.ssh_password == other.ssh_password
+            && self.ssh_passphrase == other.ssh_passphrase
+            && self.ssh_preview == other.ssh_preview
+            && self.ssh_preview_for == other.ssh_preview_for
+        // `scroll` is where the window was drawn, not what was typed.
     }
 }
 
@@ -246,7 +320,17 @@ impl Default for ConnectionFormState {
             field: FormField::Name,
             error: None,
             test: TestState::Idle,
-            ssh: None,
+            ssh_on: false,
+            ssh_host: String::new(),
+            ssh_user: String::new(),
+            ssh_port: String::new(),
+            ssh_key: String::new(),
+            ssh_secrets: PasswordMode::Keyring,
+            ssh_password: None,
+            ssh_passphrase: None,
+            ssh_preview: None,
+            ssh_preview_for: String::new(),
+            scroll: Cell::new(0),
         }
     }
 }
@@ -288,7 +372,18 @@ impl ConnectionFormState {
                     .as_ref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_default();
-                f.ssh = ssh.clone();
+                if let Some(ssh) = ssh {
+                    f.ssh_on = true;
+                    f.ssh_host = ssh.host.clone();
+                    f.ssh_user = ssh.user.clone().unwrap_or_default();
+                    f.ssh_port = ssh.port.map(|p| p.to_string()).unwrap_or_default();
+                    f.ssh_key = ssh
+                        .identity_file
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default();
+                    f.ssh_secrets = ssh.secrets;
+                }
             }
         }
         f
@@ -314,8 +409,92 @@ impl ConnectionFormState {
         if matches!(self.tls, TlsMode::VerifyCa | TlsMode::VerifyFull) {
             out.push(F::TlsCa);
         }
-        out.extend([F::Production, F::Transactions]);
+        out.extend([F::Production, F::Transactions, F::Ssh]);
+        if self.ssh_on {
+            out.extend([F::SshHost, F::SshUser, F::SshPort, F::SshKey, F::SshSecrets]);
+        }
         out
+    }
+
+    /// The SSH fields the resolution line depends on, as one text (to tell
+    /// whether a resolution is still current); `None` while the tunnel is
+    /// off or its host is empty.
+    pub fn ssh_preview_text(&self) -> Option<String> {
+        let host = self.ssh_host.trim();
+        if !self.ssh_on || host.is_empty() || self.kind == DriverKind::Sqlite {
+            return None;
+        }
+        Some(
+            [
+                host,
+                self.ssh_user.trim(),
+                self.ssh_port.trim(),
+                self.ssh_key.trim(),
+            ]
+            .join("\n"),
+        )
+    }
+
+    /// The SSH host and the overrides the SSH fields give `ssh_config`
+    /// (an unusable port is left out).
+    pub fn ssh_overrides(&self) -> (String, Overrides) {
+        let user = self.ssh_user.trim();
+        let key = self.ssh_key.trim();
+        (
+            self.ssh_host.trim().to_string(),
+            Overrides {
+                user: (!user.is_empty()).then(|| user.to_string()),
+                port: self.ssh_port.trim().parse::<u16>().ok().filter(|p| *p > 0),
+                identity_file: (!key.is_empty()).then(|| PathBuf::from(key)),
+            },
+        )
+    }
+
+    /// Fills the database host and port with the alias's `LocalForward`
+    /// destination, when the host is empty, `127.0.0.1` or `localhost`
+    /// (never over a host the user typed); returns whether it did.
+    pub fn apply_local_forward(&mut self, host: &str, port: u16) -> bool {
+        let current = self.host.trim();
+        if !matches!(current, "" | "127.0.0.1" | "localhost") {
+            return false;
+        }
+        self.host = host.to_string();
+        self.port = port.to_string();
+        self.port_edited = true;
+        if self.test != TestState::Running {
+            self.test = TestState::Idle;
+        }
+        true
+    }
+
+    /// Copies of the SSH secrets typed (or first used) during "Test
+    /// connection", when the tunnel is on.
+    pub fn tested_ssh_secrets(&self) -> Vec<SshKept> {
+        if !self.ssh_on {
+            return Vec::new();
+        }
+        self.ssh_password
+            .iter()
+            .chain(self.ssh_passphrase.iter())
+            .cloned()
+            .collect()
+    }
+
+    /// Takes the SSH secrets a "Test connection" kept: for each kind, the
+    /// one verified on the last hop (see [`SshKept::in_keyring`]), else the
+    /// first. A kind the test kept none of keeps what the form had.
+    pub fn take_tested_ssh_secrets(&mut self, kept: Vec<SshKept>) {
+        let pick = |kind: SshSecretKind| {
+            let mut of_kind: Vec<&SshKept> = kept.iter().filter(|k| k.kind == kind).collect();
+            of_kind.sort_by_key(|k| !k.in_keyring);
+            of_kind.first().map(|k| (*k).clone())
+        };
+        if let Some(p) = pick(SshSecretKind::Password) {
+            self.ssh_password = Some(p);
+        }
+        if let Some(p) = pick(SshSecretKind::Passphrase) {
+            self.ssh_passphrase = Some(p);
+        }
     }
 
     /// Whether the empty password field keeps a saved password (editing,
@@ -380,7 +559,7 @@ impl ConnectionFormState {
                 password: self.password_mode,
                 tls: self.tls,
                 tls_ca: (!ca.is_empty()).then(|| crate::paths::resolve_user_path(ca)),
-                ssh: self.ssh.clone(),
+                ssh: self.ssh_params()?,
             }
         };
         let config = ConnectionConfig {
@@ -394,6 +573,32 @@ impl ConnectionFormState {
         Ok((config, self.typed_password()))
     }
 
+    /// The tunnel the SSH fields describe (`None` while it is off).
+    fn ssh_params(&self) -> Result<Option<SshParams>, Msg> {
+        if !self.ssh_on {
+            return Ok(None);
+        }
+        let host = self.ssh_host.trim();
+        if host.is_empty() {
+            return Err(Msg::FormSshHostRequired);
+        }
+        let port = match self.ssh_port.trim() {
+            "" => None,
+            p => match p.parse::<u16>() {
+                Ok(p) if p > 0 => Some(p),
+                _ => return Err(Msg::FormPortInvalid),
+            },
+        };
+        let (_, ov) = self.ssh_overrides();
+        Ok(Some(SshParams {
+            host: host.to_string(),
+            user: ov.user,
+            port,
+            identity_file: ov.identity_file,
+            secrets: self.ssh_secrets,
+        }))
+    }
+
     fn text_field(&mut self) -> Option<&mut String> {
         match self.field {
             FormField::Name => Some(&mut self.name),
@@ -403,12 +608,18 @@ impl ConnectionFormState {
             FormField::User => Some(&mut self.user),
             FormField::Database => Some(&mut self.database),
             FormField::TlsCa => Some(&mut self.tls_ca),
+            FormField::SshHost => Some(&mut self.ssh_host),
+            FormField::SshUser => Some(&mut self.ssh_user),
+            FormField::SshPort => Some(&mut self.ssh_port),
+            FormField::SshKey => Some(&mut self.ssh_key),
             FormField::Password
             | FormField::Kind
             | FormField::PasswordMode
             | FormField::Tls
             | FormField::Production
-            | FormField::Transactions => None,
+            | FormField::Transactions
+            | FormField::Ssh
+            | FormField::SshSecrets => None,
         }
     }
 
@@ -422,6 +633,11 @@ impl ConnectionFormState {
         if self.field == FormField::Port {
             // An emptied port is no choice: the engine's default comes back.
             self.port_edited = !self.port.trim().is_empty();
+        }
+        if self.field.is_ssh_text() {
+            // Their owner may no longer be the tunnel's.
+            self.ssh_password = None;
+            self.ssh_passphrase = None;
         }
     }
 
@@ -482,6 +698,10 @@ impl ConnectionFormState {
             FormField::Production => self.production = !self.production,
             FormField::Transactions => {
                 self.transactions = cycle(&TX_DEFAULTS, self.transactions, forward);
+            }
+            FormField::Ssh => self.ssh_on = !self.ssh_on,
+            FormField::SshSecrets => {
+                self.ssh_secrets = cycle(&PASSWORD_MODES, self.ssh_secrets, forward);
             }
             _ => return,
         }
@@ -551,25 +771,8 @@ pub(super) fn form_key(form: &mut ConnectionFormState, key: KeyEvent) -> ModalOu
 /// Width of the connection form.
 pub(super) const FORM_WIDTH: u16 = 70;
 
-/// Rows of the connection form: its fields, then a blank line and the
-/// test result and validation error when there are any, plus the borders.
-pub(super) fn form_height(f: &ConnectionFormState) -> u16 {
-    let inner = usize::from(FORM_WIDTH - 4);
-    let mut rows = f.fields().len();
-    let test = f.test_line();
-    if test.is_some() || f.error.is_some() {
-        rows += 1;
-    }
-    if let Some(line) = test {
-        rows += unicode_width::UnicodeWidthStr::width(line.as_str())
-            .div_ceil(inner)
-            .clamp(1, 4);
-    }
-    if f.error.is_some() {
-        rows += 1;
-    }
-    u16::try_from(rows + 2).unwrap_or(u16::MAX)
-}
+/// Most rows the test result takes.
+const TEST_ROWS: usize = 6;
 
 pub(super) fn form_label_width() -> usize {
     [
@@ -586,6 +789,12 @@ pub(super) fn form_label_width() -> usize {
         Msg::FormTlsCa,
         Msg::FormProduction,
         Msg::FormTransactions,
+        Msg::FormSsh,
+        Msg::FormSshHost,
+        Msg::FormSshUser,
+        Msg::FormSshPort,
+        Msg::FormSshKey,
+        Msg::FormSshSecrets,
     ]
     .iter()
     .map(|m| unicode_width::UnicodeWidthStr::width(tr(*m)))
@@ -593,7 +802,85 @@ pub(super) fn form_label_width() -> usize {
     .unwrap_or(0)
 }
 
-pub(super) fn form_lines(f: &ConnectionFormState, t: &Theme, width: usize) -> Vec<Line<'static>> {
+/// The test result as rows `width` columns wide: each of its lines
+/// hard-wrapped (so the rows are known before drawing), at most
+/// [`TEST_ROWS`].
+fn test_rows(f: &ConnectionFormState, width: usize) -> Vec<String> {
+    use unicode_width::UnicodeWidthChar;
+    let Some(text) = f.test_line() else {
+        return Vec::new();
+    };
+    let width = width.max(1);
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let mut row = String::new();
+        let mut used = 0;
+        for c in line.chars() {
+            let w = c.width().unwrap_or(0);
+            if used + w > width {
+                rows.push(std::mem::take(&mut row));
+                used = 0;
+            }
+            row.push(c);
+            used += w;
+        }
+        rows.push(row);
+    }
+    if rows.len() > TEST_ROWS {
+        rows.truncate(TEST_ROWS);
+        if let Some(last) = rows.last_mut() {
+            last.pop();
+            last.push('…');
+        }
+    }
+    rows
+}
+
+/// The rows under the fields, which never scroll: a blank line, the test
+/// result and the validation error, when there are any.
+fn footer_lines(f: &ConnectionFormState, t: &Theme, width: usize) -> Vec<Line<'static>> {
+    let test = test_rows(f, width);
+    let mut out = Vec::new();
+    if !test.is_empty() || f.error.is_some() {
+        out.push(Line::raw(""));
+    }
+    let color = match f.test {
+        TestState::Ok(_) => t.ok,
+        TestState::Failed(_) => t.error,
+        _ => t.dim,
+    };
+    out.extend(
+        test.into_iter()
+            .map(|row| Line::styled(row, Style::default().fg(color))),
+    );
+    if let Some(e) = f.error {
+        out.push(Line::styled(tr(e), Style::default().fg(t.error)));
+    }
+    out
+}
+
+/// The columns a text field's value may take in a row with `room` columns
+/// after the label: the database host leaves room for its hint while the
+/// tunnel is on.
+fn value_room(f: &ConnectionFormState, field: FormField, room: usize) -> usize {
+    if field == FormField::Host && f.ssh_on {
+        let hint = unicode_width::UnicodeWidthStr::width(tr(Msg::FormHostViaSsh));
+        let rest = room.saturating_sub(hint + 2);
+        // A narrow form drops the hint rather than the value.
+        if rest >= room / 2 {
+            return rest;
+        }
+    }
+    room
+}
+
+/// The form's scrolling part: one row per field and, under the `SSH host`,
+/// the rows of its resolution (tagged `None`).
+fn body_rows(
+    f: &ConnectionFormState,
+    t: &Theme,
+    width: usize,
+) -> Vec<(Option<FormField>, Line<'static>)> {
     let lw = form_label_width();
     let room = width.saturating_sub(lw + 2);
     let value = Style::default().fg(t.text);
@@ -614,107 +901,258 @@ pub(super) fn form_lines(f: &ConnectionFormState, t: &Theme, width: usize) -> Ve
             })
             .collect()
     };
-    let mut out: Vec<Line> = f
-        .fields()
-        .into_iter()
-        .map(|field| {
-            let (label, rest): (Msg, Vec<Span>) = match field {
-                FormField::Name => (Msg::FormName, text_field(&f.name)),
-                FormField::Kind => (
-                    Msg::FormKind,
-                    choices(
-                        KINDS
-                            .iter()
-                            .map(|(k, name)| (name.to_string(), *k == f.kind))
-                            .collect(),
-                    ),
+    // An SSH field left to `ssh_config` shows what it gives (dim).
+    let ssh_text = |field: FormField, s: &str| match placeholder(f, field) {
+        Some(hint) => vec![Span::styled(super::cut(&hint, room), dim)],
+        None => text_field(s),
+    };
+    let mut out = Vec::new();
+    for field in f.fields() {
+        let (label, rest): (Msg, Vec<Span>) = match field {
+            FormField::Name => (Msg::FormName, text_field(&f.name)),
+            FormField::Kind => (
+                Msg::FormKind,
+                choices(
+                    KINDS
+                        .iter()
+                        .map(|(k, name)| (name.to_string(), *k == f.kind))
+                        .collect(),
                 ),
-                FormField::Path => (Msg::FormPath, text_field(&f.path)),
-                FormField::Host => (Msg::FormHost, text_field(&f.host)),
-                FormField::Port => (Msg::FormPort, text_field(&f.port)),
-                FormField::User => (Msg::FormUser, text_field(&f.user)),
-                FormField::Password => {
-                    let span = match &f.password {
-                        Some(s) if !s.is_empty() => {
-                            Span::styled(field_view(&"•".repeat(s.char_count()), room), value)
-                        }
-                        _ if f.keeps_saved_password() => {
-                            Span::styled(tr(Msg::FormPasswordKeep), dim)
-                        }
-                        _ => Span::raw(""),
-                    };
-                    (Msg::FormPassword, vec![span])
+            ),
+            FormField::Path => (Msg::FormPath, text_field(&f.path)),
+            FormField::Host => {
+                let shown = value_room(f, field, room);
+                let mut spans = vec![Span::styled(field_view(&f.host, shown), value)];
+                if shown < room {
+                    let used =
+                        unicode_width::UnicodeWidthStr::width(field_view(&f.host, shown).as_str());
+                    spans.push(Span::raw(" ".repeat(shown - used + 2)));
+                    spans.push(Span::styled(tr(Msg::FormHostViaSsh), dim));
                 }
-                FormField::PasswordMode => (
-                    Msg::FormPasswordMode,
-                    choices(
-                        PASSWORD_MODES
-                            .iter()
-                            .map(|m| (tr(password_mode_msg(*m)).to_string(), *m == f.password_mode))
-                            .collect(),
-                    ),
+                (Msg::FormHost, spans)
+            }
+            FormField::Port => (Msg::FormPort, text_field(&f.port)),
+            FormField::User => (Msg::FormUser, text_field(&f.user)),
+            FormField::Password => {
+                let span = match &f.password {
+                    Some(s) if !s.is_empty() => {
+                        Span::styled(field_view(&"•".repeat(s.char_count()), room), value)
+                    }
+                    _ if f.keeps_saved_password() => Span::styled(tr(Msg::FormPasswordKeep), dim),
+                    _ => Span::raw(""),
+                };
+                (Msg::FormPassword, vec![span])
+            }
+            FormField::PasswordMode => (
+                Msg::FormPasswordMode,
+                choices(
+                    PASSWORD_MODES
+                        .iter()
+                        .map(|m| (tr(password_mode_msg(*m)).to_string(), *m == f.password_mode))
+                        .collect(),
                 ),
-                FormField::Database => (Msg::FormDatabase, text_field(&f.database)),
-                FormField::Tls => (
-                    Msg::FormTls,
-                    choices(
-                        TLS_MODES
-                            .iter()
-                            .map(|(m, name)| (name.to_string(), *m == f.tls))
-                            .collect(),
-                    ),
+            ),
+            FormField::Database => (Msg::FormDatabase, text_field(&f.database)),
+            FormField::Tls => (
+                Msg::FormTls,
+                choices(
+                    TLS_MODES
+                        .iter()
+                        .map(|(m, name)| (name.to_string(), *m == f.tls))
+                        .collect(),
                 ),
-                FormField::TlsCa => (Msg::FormTlsCa, text_field(&f.tls_ca)),
-                FormField::Production => {
-                    let prod = if f.production {
-                        tr(Msg::Yes)
-                    } else {
-                        tr(Msg::No)
-                    };
-                    (
-                        Msg::FormProduction,
-                        vec![Span::styled(
-                            format!("[{}] {prod}", if f.production { "x" } else { " " }),
-                            Style::default().fg(if f.production { t.production } else { t.text }),
-                        )],
-                    )
-                }
-                FormField::Transactions => (
-                    Msg::FormTransactions,
-                    choices(
-                        TX_DEFAULTS
-                            .iter()
-                            .map(|d| (tr(tx_default_msg(*d)).to_string(), *d == f.transactions))
-                            .collect(),
-                    ),
+            ),
+            FormField::TlsCa => (Msg::FormTlsCa, text_field(&f.tls_ca)),
+            FormField::Production => {
+                let prod = if f.production {
+                    tr(Msg::Yes)
+                } else {
+                    tr(Msg::No)
+                };
+                (
+                    Msg::FormProduction,
+                    vec![Span::styled(
+                        format!("[{}] {prod}", if f.production { "x" } else { " " }),
+                        Style::default().fg(if f.production { t.production } else { t.text }),
+                    )],
+                )
+            }
+            FormField::Transactions => (
+                Msg::FormTransactions,
+                choices(
+                    TX_DEFAULTS
+                        .iter()
+                        .map(|d| (tr(tx_default_msg(*d)).to_string(), *d == f.transactions))
+                        .collect(),
                 ),
-            };
-            let style = if f.field == field {
-                Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
-            } else {
-                dim
-            };
-            let mut spans = vec![Span::styled(format!("{:<lw$}  ", tr(label)), style)];
-            spans.extend(rest);
-            Line::from(spans)
-        })
-        .collect();
-    let test = f.test_line();
-    if test.is_some() || f.error.is_some() {
-        out.push(Line::raw(""));
-    }
-    if let Some(line) = test {
-        let color = match f.test {
-            TestState::Ok(_) => t.ok,
-            TestState::Failed(_) => t.error,
-            _ => t.dim,
+            ),
+            FormField::Ssh => (
+                Msg::FormSsh,
+                choices(vec![
+                    (tr(Msg::No).to_string(), !f.ssh_on),
+                    (tr(Msg::Yes).to_string(), f.ssh_on),
+                ]),
+            ),
+            FormField::SshHost => (Msg::FormSshHost, text_field(&f.ssh_host)),
+            FormField::SshUser => (Msg::FormSshUser, ssh_text(field, &f.ssh_user)),
+            FormField::SshPort => (Msg::FormSshPort, ssh_text(field, &f.ssh_port)),
+            FormField::SshKey => (Msg::FormSshKey, ssh_text(field, &f.ssh_key)),
+            FormField::SshSecrets => (
+                Msg::FormSshSecrets,
+                choices(
+                    PASSWORD_MODES
+                        .iter()
+                        .map(|m| (tr(ssh_secrets_msg(*m)).to_string(), *m == f.ssh_secrets))
+                        .collect(),
+                ),
+            ),
         };
-        out.push(Line::styled(line, Style::default().fg(color)));
-    }
-    if let Some(e) = f.error {
-        out.push(Line::styled(tr(e), Style::default().fg(t.error)));
+        let style = if f.field == field {
+            Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
+        } else {
+            dim
+        };
+        let mut spans = vec![Span::styled(format!("{:<lw$}  ", tr(label)), style)];
+        spans.extend(rest);
+        out.push((Some(field), Line::from(spans)));
+        if field == FormField::SshHost {
+            out.extend(
+                preview_rows(f, t, lw + 2, width)
+                    .into_iter()
+                    .map(|l| (None, l)),
+            );
+        }
     }
     out
+}
+
+/// Rows of the connection form when nothing scrolls: its fields (with the
+/// SSH resolution), then a blank line and the test result and validation
+/// error when there are any, plus the borders.
+pub(super) fn form_height(f: &ConnectionFormState) -> u16 {
+    let width = usize::from(FORM_WIDTH - 4);
+    let t = Theme::default();
+    let rows = body_rows(f, &t, width).len() + footer_lines(f, &t, width).len();
+    u16::try_from(rows + 2).unwrap_or(u16::MAX)
+}
+
+/// The first row of a window `height` rows tall over `total` rows that
+/// keeps rows `focus.0..=focus.1` in view, moving the window drawn last
+/// (from `prev`) as little as possible.
+fn window_start(prev: usize, focus: (usize, usize), total: usize, height: usize) -> usize {
+    if total <= height {
+        return 0;
+    }
+    let mut first = prev.min(total - height);
+    if focus.1 >= first + height {
+        first = focus.1 + 1 - height;
+    }
+    if focus.0 < first {
+        first = focus.0;
+    }
+    first
+}
+
+/// Where the body's window starts in an inside `height` rows tall with
+/// `footer` rows under the fields, and how tall it is.
+fn body_window(
+    f: &ConnectionFormState,
+    rows: &[(Option<FormField>, Line<'static>)],
+    footer: usize,
+    height: usize,
+) -> (usize, usize) {
+    let window = height.saturating_sub(footer).max(1);
+    let at = rows
+        .iter()
+        .position(|(field, _)| *field == Some(f.field))
+        .unwrap_or(0);
+    // The focused field with the rows that belong to it (its resolution).
+    let end = at
+        + rows[at.saturating_add(1).min(rows.len())..]
+            .iter()
+            .take_while(|(field, _)| field.is_none())
+            .count();
+    (
+        window_start(f.scroll.get(), (at, end), rows.len(), window),
+        window,
+    )
+}
+
+/// What the form draws in an inside `width` x `height`.
+pub(super) struct FormView {
+    /// The rows: the window over the fields, then the footer.
+    pub(super) lines: Vec<Line<'static>>,
+    /// Fields above the window are hidden (`▲` on the top border).
+    pub(super) up: bool,
+    /// Fields below the window are hidden (`▼` on the bottom border).
+    pub(super) down: bool,
+}
+
+/// The form as drawn in an inside `width` x `height`: the fields scroll so
+/// the focused one shows, and the test result and the error stay below
+/// them. Remembers where the window is for the next frame.
+pub(super) fn form_view(
+    f: &ConnectionFormState,
+    t: &Theme,
+    width: usize,
+    height: usize,
+) -> FormView {
+    let rows = body_rows(f, t, width);
+    let footer = footer_lines(f, t, width);
+    let (first, window) = body_window(f, &rows, footer.len(), height);
+    f.scroll.set(first);
+    let total = rows.len();
+    let mut lines: Vec<Line<'static>> = rows
+        .into_iter()
+        .skip(first)
+        .take(window)
+        .map(|(_, l)| l)
+        .collect();
+    lines.extend(footer);
+    FormView {
+        lines,
+        up: first > 0,
+        down: first + window < total,
+    }
+}
+
+/// The cursor of the focused text field in an inside `width` x `height`,
+/// as (column, row) from the inside's corner; `None` for choice fields or
+/// when the field is out of view.
+pub(super) fn form_cursor(
+    f: &ConnectionFormState,
+    width: usize,
+    height: usize,
+) -> Option<(usize, usize)> {
+    let room = width.saturating_sub(form_label_width() + 2);
+    let shown = |s: &str| {
+        unicode_width::UnicodeWidthStr::width(field_view(s, value_room(f, f.field, room)).as_str())
+    };
+    let cols = match f.field {
+        FormField::Name => shown(&f.name),
+        FormField::Path => shown(&f.path),
+        FormField::Host => shown(&f.host),
+        FormField::Port => shown(&f.port),
+        FormField::User => shown(&f.user),
+        FormField::Database => shown(&f.database),
+        FormField::TlsCa => shown(&f.tls_ca),
+        FormField::SshHost => shown(&f.ssh_host),
+        FormField::SshUser => shown(&f.ssh_user),
+        FormField::SshPort => shown(&f.ssh_port),
+        FormField::SshKey => shown(&f.ssh_key),
+        FormField::Password => f
+            .password
+            .as_ref()
+            .map_or(0, |s| shown(&"•".repeat(s.char_count()))),
+        _ => return None,
+    };
+    let t = Theme::default();
+    let rows = body_rows(f, &t, width);
+    let footer = footer_lines(f, &t, width).len();
+    let (first, window) = body_window(f, &rows, footer, height);
+    let at = rows.iter().position(|(field, _)| *field == Some(f.field))?;
+    let row = at.checked_sub(first).filter(|r| *r < window)?;
+    Some((form_label_width() + 2 + cols, row))
 }
 
 fn password_mode_msg(m: PasswordMode) -> Msg {
@@ -722,6 +1160,13 @@ fn password_mode_msg(m: PasswordMode) -> Msg {
         PasswordMode::Keyring => Msg::PasswordModeKeyring,
         PasswordMode::Ask => Msg::PasswordModeAsk,
         PasswordMode::None => Msg::PasswordModeNone,
+    }
+}
+
+fn ssh_secrets_msg(m: PasswordMode) -> Msg {
+    match m {
+        PasswordMode::None => Msg::SshSecretsNone,
+        m => password_mode_msg(m),
     }
 }
 

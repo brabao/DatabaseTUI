@@ -2590,6 +2590,8 @@ fn test_connection_esc_aborts_and_keeps_form() {
     t.send(AppEvent::ConnectTest {
         form_id: 999,
         result: Ok(version.clone()),
+        tunnel: None,
+        ssh_secrets: Vec::new(),
     });
     assert_eq!(conn_form(&t.app).test, TestState::Running);
 
@@ -2614,6 +2616,8 @@ fn test_connection_esc_aborts_and_keeps_form() {
         t.send(AppEvent::ConnectTest {
             form_id,
             result: Ok(version.clone()),
+            tunnel: None,
+            ssh_secrets: Vec::new(),
         });
     }
     t.pump_for(Duration::from_millis(200));
@@ -2676,8 +2680,7 @@ fn delete_connection_forgets_ssh_secrets() {
 }
 
 /// Editing a connection without touching its tunnel keeps the `ssh` block
-/// and the SSH secrets. (Changing the tunnel forgets them: the rules are in
-/// `app::connect`'s unit tests until the form has SSH fields.)
+/// and the SSH secrets.
 #[test]
 fn rename_keeps_ssh_and_its_secrets() {
     let mut t = TestApp::with_connections_toml(&ssh_toml("pg1", "keyring"));
@@ -2696,6 +2699,34 @@ fn rename_keeps_ssh_and_its_secrets() {
     for user in ["pg1", "pg1:ssh-password", "pg1:ssh-passphrase"] {
         assert!(keyring_password(&t.keyring, user).is_some(), "{user}");
     }
+}
+
+/// Another SSH host through the form forgets the SSH secrets (they belong
+/// to the old tunnel) and keeps the database password.
+#[test]
+fn editing_the_ssh_host_forgets_ssh_secrets() {
+    let mut t = TestApp::with_connections_toml(&ssh_toml("pg1", "keyring"));
+    keyring_with_ssh(&t, "pg1");
+    t.plain(KeyCode::F(2));
+    t.plain(KeyCode::Char('e'));
+    assert!(conn_form(&t.app).ssh_on);
+    form_focus(&mut t, FormField::SshHost);
+    for _ in 0.."bastion".len() {
+        t.plain(KeyCode::Backspace);
+    }
+    t.type_str("other");
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none());
+    assert_eq!(
+        saved_connections(&t)[0].ssh().map(|s| s.host.as_str()),
+        Some("other")
+    );
+    wait_until("keyring delete", || {
+        ["pg1:ssh-password", "pg1:ssh-passphrase"]
+            .iter()
+            .all(|u| keyring_password(&t.keyring, u).is_none())
+    });
+    assert!(keyring_password(&t.keyring, "pg1").is_some());
 }
 
 #[test]
@@ -5063,6 +5094,16 @@ fn host_key_request(ssh: &str) -> PromptRequest {
 /// (registered as `fake`), with `tabs` restored consoles on `f1` (tab `i`
 /// holds `select {i}`, the first one active).
 fn ssh_app(name: &str, fake: FakeSsh, tabs: usize) -> (TestApp, FakeServer, FakeSshServer) {
+    ssh_app_with(name, fake, tabs, "ask")
+}
+
+/// Like [`ssh_app`], with the tunnel's secrets mode `mode`.
+fn ssh_app_with(
+    name: &str,
+    fake: FakeSsh,
+    tabs: usize,
+    mode: &str,
+) -> (TestApp, FakeServer, FakeSshServer) {
     let host = format!("fake://{name}");
     let server = register_fake(
         DriverKind::Postgres,
@@ -5071,7 +5112,7 @@ fn ssh_app(name: &str, fake: FakeSsh, tabs: usize) -> (TestApp, FakeServer, Fake
     let ssh = ssh_host(name);
     let tunnel = register_fake_ssh(&ssh, fake);
     let toml = format!(
-        "{}\n[connection.ssh]\nhost = \"{ssh}\"\nsecrets = \"ask\"\n",
+        "{}\n[connection.ssh]\nhost = \"{ssh}\"\nsecrets = \"{mode}\"\n",
         fake_toml(&host, "none")
     );
     let mut session = String::from(
@@ -5744,4 +5785,224 @@ fn a_question_given_up_brings_back_the_put_aside_dialog() {
     let screen = t.screen();
     assert!(!screen.contains(tr(Msg::SshHostKeyTitle)), "{screen}");
     assert!(palette_with(&t.app, "abc"), "{:?}", t.app.modal());
+}
+
+// --- The connection form's SSH section ---
+
+/// The `ssh_config` block of the design's example alias.
+const DESIGN_ALIAS: &str = "Host tunel-7lagoas-db
+  HostName 177.128.224.191
+  Port 22222
+  User srvmgf
+  LocalForward 33306 db:3306
+";
+
+/// Writes `config` as the user's `ssh_config` of the app's SSH environment.
+fn write_ssh_config(t: &TestApp, config: &str) {
+    let dir = t.tmp.path().join("ssh-home").join(".ssh");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config"), config).unwrap();
+}
+
+/// A new Postgres connection form named `name`, with `host` typed in the
+/// database's Host (unless empty), the tunnel on and `alias` typed in the
+/// SSH host.
+fn form_with_alias(t: &mut TestApp, name: &str, host: &str, alias: &str) {
+    if !matches!(t.app.modal(), Some(Modal::ConnectionForm(_))) {
+        open_new_form(t);
+    }
+    t.type_str(name);
+    form_focus(t, FormField::Kind);
+    t.plain(KeyCode::Right);
+    form_focus(t, FormField::Host);
+    t.type_str(host);
+    form_focus(t, FormField::Ssh);
+    t.plain(KeyCode::Right);
+    assert!(conn_form(&t.app).ssh_on);
+    form_focus(t, FormField::SshHost);
+    t.type_str(alias);
+}
+
+/// Waits until the form shows the resolution of what its SSH fields hold.
+fn wait_preview(t: &mut TestApp) {
+    t.pump_until("the SSH resolution", TIMEOUT, |a| {
+        let f = conn_form(a);
+        f.ssh_preview.is_some() && f.ssh_preview_text().as_deref() == Some(&f.ssh_preview_for)
+    });
+}
+
+#[test]
+fn ssh_preview_shows_resolution() {
+    let mut t = TestApp::new();
+    write_ssh_config(&t, DESIGN_ALIAS);
+    form_with_alias(&mut t, "lagoas", "db", "tunel-7lagoas-db");
+    // Nothing is resolved while typing (300 ms after the last key).
+    assert!(conn_form(&t.app).ssh_preview.is_none());
+    wait_preview(&mut t);
+    let preview = conn_form(&t.app).ssh_preview.clone().unwrap().unwrap();
+    assert!(
+        preview.line.contains("srvmgf@177.128.224.191:22222"),
+        "{}",
+        preview.line
+    );
+    let screen = t.screen();
+    assert!(screen.contains("srvmgf@177.128.224.191:22222"), "{screen}");
+    // The empty SSH user shows the config's.
+    let from_config = trf(Msg::FormSshFromConfig, &[("value", &"srvmgf")]);
+    assert!(screen.contains(&from_config), "{screen}");
+    // A config error shows instead of the line.
+    write_ssh_config(&t, "Host *\n  Port nope\n");
+    form_focus(&mut t, FormField::SshUser);
+    t.type_str("x");
+    wait_preview(&mut t);
+    assert!(matches!(conn_form(&t.app).ssh_preview, Some(Err(_))));
+    // Turning the tunnel off drops it.
+    form_focus(&mut t, FormField::Ssh);
+    t.plain(KeyCode::Left);
+    assert!(conn_form(&t.app).ssh_preview.is_none());
+}
+
+#[test]
+fn local_forward_fills_db_host() {
+    let mut t = TestApp::new();
+    let filled = trf(
+        Msg::FormFilledFromLocalForward,
+        &[("host", &"db"), ("port", &3306)],
+    );
+    write_ssh_config(&t, DESIGN_ALIAS);
+    form_with_alias(&mut t, "lagoas", "", "tunel-7lagoas-db");
+    wait_preview(&mut t);
+    let f = conn_form(&t.app);
+    assert_eq!((f.host.as_str(), f.port.as_str()), ("db", "3306"));
+    assert!(status_is(&t.app, &filled), "{:?}", t.app.status_message());
+    // `localhost` is no choice either.
+    t.plain(KeyCode::Esc);
+    t.plain(KeyCode::Char('a'));
+    form_with_alias(&mut t, "lagoas", "localhost", "tunel-7lagoas-db");
+    wait_preview(&mut t);
+    assert_eq!(conn_form(&t.app).host, "db");
+    // A host the user typed stays.
+    t.plain(KeyCode::Esc);
+    t.plain(KeyCode::Char('a'));
+    form_with_alias(&mut t, "lagoas", "meu-db", "tunel-7lagoas-db");
+    wait_preview(&mut t);
+    let f = conn_form(&t.app);
+    assert_eq!((f.host.as_str(), f.port.as_str()), ("meu-db", "5432"));
+    assert!(!status_is(&t.app, &filled));
+}
+
+/// A passphrase question about the fake SSH server `ssh`'s key.
+fn passphrase_request(ssh: &str) -> PromptRequest {
+    PromptRequest::Passphrase {
+        hop: fake_hop(ssh),
+        key_path: PathBuf::from("/k/id_ed25519"),
+        retry: false,
+    }
+}
+
+/// Opens the form of the fake connection, tests it (`Ctrl+T`) and types
+/// `passphrase` in the question; returns the test's result line.
+fn test_with_passphrase(t: &mut TestApp, passphrase: &str) -> String {
+    t.plain(KeyCode::F(2));
+    t.plain(KeyCode::Char('e'));
+    t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    t.pump_until("the passphrase question", TIMEOUT, |a| {
+        ssh_prompt_modal(a).is_some()
+    });
+    t.type_str(passphrase);
+    t.plain(KeyCode::Enter);
+    // The form is back, still testing.
+    assert_eq!(conn_form(&t.app).test, TestState::Running);
+    t.pump_until("the test result", TIMEOUT, |a| {
+        conn_form(a).test != TestState::Running
+    });
+    match &conn_form(&t.app).test {
+        TestState::Ok(text) => text.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn test_connection_with_ssh() {
+    use databasetui::secrets::SshSecretKind::Passphrase;
+    let name = "test_connection_with_ssh";
+    let ssh = ssh_host(name);
+    let fake = FakeSsh {
+        prompts: vec![passphrase_request(&ssh)],
+        ..FakeSsh::default()
+    };
+    let (mut t, _, tunnel) = ssh_app(name, fake, 1);
+    let text = test_with_passphrase(&mut t, "segredo-ssh");
+    let ok = tr(Msg::FormTestSshOk);
+    assert!(text.starts_with(ok.split('{').next().unwrap()), "{text}");
+    assert!(text.contains(&fake_hop(&ssh).to_string()), "{text}");
+    assert!(text.contains("ssh-ed25519"), "{text}");
+    assert_eq!(tunnel.establishments(), 1);
+    // The passphrase waits in the form, not in the app's secrets.
+    let f = conn_form(&t.app);
+    let kept = f.ssh_passphrase.as_ref().expect("kept in the form");
+    assert_eq!(kept.secret.expose(), "segredo-ssh");
+    assert_eq!(kept.owner, "/k/id_ed25519");
+    assert!(t
+        .secrets
+        .ssh_recall("f1", Passphrase, "/k/id_ed25519")
+        .is_none());
+    assert!(!t.screen().contains("segredo-ssh"));
+    // Saving hands it over (memory only: the tunnel's secrets are `ask`).
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    assert_eq!(
+        t.secrets
+            .ssh_recall("f1", Passphrase, "/k/id_ed25519")
+            .as_ref()
+            .map(Secret::expose),
+        Some("segredo-ssh")
+    );
+    t.pump_for(Duration::from_millis(100));
+    assert!(keyring_password(&t.keyring, "f1:ssh-passphrase").is_none());
+}
+
+#[test]
+fn test_connection_ssh_secret_reaches_the_keyring_on_save() {
+    let name = "test_connection_ssh_secret_reaches_the_keyring_on_save";
+    let fake = FakeSsh {
+        prompts: vec![passphrase_request(&ssh_host(name))],
+        ..FakeSsh::default()
+    };
+    let (mut t, _, _) = ssh_app_with(name, fake, 1, "keyring");
+    test_with_passphrase(&mut t, "pp");
+    t.pump_for(Duration::from_millis(100));
+    assert!(keyring_password(&t.keyring, "f1:ssh-passphrase").is_none());
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    wait_until("keyring write", || {
+        keyring_password(&t.keyring, "f1:ssh-passphrase").as_deref()
+            == Some("dbtui-ssh-v1\n/k/id_ed25519\npp")
+    });
+}
+
+#[test]
+fn test_connection_ssh_error_names_stage() {
+    let name = "test_connection_ssh_error_names_stage";
+    let refused = SshError::ForwardRefused {
+        db_host: "db".into(),
+        db_port: 5432,
+        reason: "connect failed".into(),
+    };
+    let fake = FakeSsh {
+        outcome: Err(refused.clone()),
+        ..FakeSsh::default()
+    };
+    let (mut t, server, _) = ssh_app(name, fake, 1);
+    t.plain(KeyCode::F(2));
+    t.plain(KeyCode::Char('e'));
+    t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    t.pump_until("the test result", TIMEOUT, |a| {
+        conn_form(a).test != TestState::Running
+    });
+    assert_eq!(
+        conn_form(&t.app).test,
+        TestState::Failed(DbError::Ssh(Box::new(refused)).localized())
+    );
+    assert_eq!(server.attempts(), 0);
 }

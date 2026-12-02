@@ -29,6 +29,7 @@ pub mod nav;
 mod persist;
 mod results;
 pub mod ssh;
+mod ssh_preview;
 pub mod tabs;
 pub mod tx;
 mod vim;
@@ -232,6 +233,12 @@ pub struct App {
     /// The statements the open [`Modal::ConfirmDestructive`] asks about:
     /// its `Enter` runs the tab again with these accepted.
     destructive_run: Option<Vec<String>>,
+    /// The resolution of the connection form's SSH fields being made: its
+    /// id, the fields it is for and its task (see
+    /// [`App::sync_ssh_preview`]).
+    ssh_preview: Option<(u64, String, tokio::task::AbortHandle)>,
+    /// Id of the last resolution asked for.
+    next_ssh_preview: u64,
     /// The SSH questions waiting; the first one is shown (plan decision 6).
     ssh_prompts: ssh::PromptQueue,
     /// The dialog an SSH question put aside, with its state: it comes back
@@ -384,6 +391,8 @@ impl App {
             tx_resume: None,
             tx_form: None,
             destructive_run: None,
+            ssh_preview: None,
+            next_ssh_preview: 0,
             ssh_prompts: ssh::PromptQueue::new(),
             stashed_modal: None,
         };
@@ -420,6 +429,7 @@ impl App {
         }
         self.sync_idle_tx_modes();
         self.drop_stale_connect_test();
+        self.sync_ssh_preview();
         self.close_vim_cmdline_if_left(before);
         self.stop_unfocused_inputs();
         if (self.focus, self.vis.bottom) != panel {
@@ -477,7 +487,17 @@ impl App {
                 }
             }
             AppEvent::Export(e) => self.on_export(e),
-            AppEvent::ConnectTest { form_id, result } => self.on_connect_test(form_id, result),
+            AppEvent::ConnectTest {
+                form_id,
+                result,
+                tunnel,
+                ssh_secrets,
+            } => self.on_connect_test(form_id, result, tunnel, ssh_secrets),
+            AppEvent::SshPreview {
+                form_id,
+                text_for,
+                result,
+            } => self.on_ssh_preview(form_id, &text_for, result),
             AppEvent::KeyringStoreFailed(e) => self.on_keyring_store_failed(&e),
             AppEvent::SshPrompt { id, request, reply } => self.on_ssh_prompt(id, request, reply),
             AppEvent::PersistError(msg) => {
@@ -1114,7 +1134,7 @@ impl App {
                     return Control::Continue;
                 }
                 let form = match self.modal.take() {
-                    Some(Modal::ConnectionForm(f)) => Some(f),
+                    Some(Modal::ConnectionForm(f)) => Some(*f),
                     _ => None,
                 };
                 // Saving an edit reconnects the tabs using the connection:
@@ -1126,7 +1146,7 @@ impl App {
                     .any(|t| t.has_open_tx() && t.connection_id.as_deref() == Some(c.id.as_str()));
                 if editing && in_tx && (self.tx_busy() || self.tx_form.is_some()) {
                     // Another edit already waits: keep this form open.
-                    self.modal = form.map(Modal::ConnectionForm);
+                    self.modal = form.map(|f| Modal::ConnectionForm(Box::new(f)));
                     self.refuse_while_busy();
                     return Control::Continue;
                 }
@@ -1135,8 +1155,11 @@ impl App {
                     let origin = self.tabs.active().id;
                     return self.after_tx(origin, tx::AfterTx::EditConnection(Box::new(c)));
                 }
-                let password = form.and_then(|f| f.typed_password());
-                self.save_edited_connection(c, password);
+                let typed = form
+                    .as_ref()
+                    .map(connect::FormSecrets::of)
+                    .unwrap_or_default();
+                self.save_edited_connection(c, typed);
             }
             ModalOutcome::TestConnection(c) => self.test_connection(c),
             ModalOutcome::Picked(i) => {
@@ -1161,7 +1184,7 @@ impl App {
             }
             ModalOutcome::NewConnection => {
                 // `run_after_pick` survives: saving the form runs the query.
-                self.modal = Some(Modal::ConnectionForm(Default::default()));
+                self.modal = Some(Modal::ConnectionForm(Box::default()));
             }
         }
         Control::Continue
@@ -1173,11 +1196,11 @@ impl App {
     fn save_edited_connection(
         &mut self,
         c: crate::config::connections::ConnectionConfig,
-        password: Option<crate::secrets::Secret>,
+        typed: connect::FormSecrets,
     ) {
         let id = c.id.clone();
         let run = std::mem::take(&mut self.run_after_pick);
-        if self.save_connection(c, password) && run {
+        if self.save_connection(c, typed) && run {
             if let Some(i) = self.store.connections.iter().position(|c| c.id == id) {
                 self.run_after_pick = true;
                 self.pick_connection(i);

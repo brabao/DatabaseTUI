@@ -69,7 +69,9 @@ pub const FAKE_SSH_PREFIX: &str = "fake-ssh://";
 /// hop (`{ssh.user or the local user}@{ssh.host}:{ssh.port or 22}`), waits
 /// for `hold`, asks `prompts` in order, then ends with `outcome`. A
 /// declined question ends it at once: [`SshError::HostKeyRejected`] for a
-/// host key, [`SshError::Declined`] for the others.
+/// host key, [`SshError::Declined`] for the others. A tunnel that comes up
+/// keeps the passphrases (owner: the key path as asked) and passwords
+/// (owner: `user@host:port`) typed, as a real login keeps its last hop's.
 #[derive(Debug, Clone)]
 pub struct FakeSsh {
     /// The questions asked, in order (any answer but `Declined` goes on).

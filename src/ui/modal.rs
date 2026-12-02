@@ -28,10 +28,12 @@ use crate::ssh::HopLabel;
 use crate::ui::theme::Theme;
 
 mod connection_form;
+mod form_ssh;
 mod ssh;
 
-use connection_form::{form_height, form_key, form_label_width, form_lines, FORM_WIDTH};
+use connection_form::{form_cursor, form_height, form_key, form_view, FORM_WIDTH};
 pub use connection_form::{ConnectionFormState, FormField, TestState};
+pub use form_ssh::SshPreview;
 use ssh::{
     host_key_lines, ssh_field_shown, ssh_label_width, ssh_prompt_layout, ssh_prompt_lines,
     HostKeyView, SSH_WIDTH,
@@ -102,7 +104,7 @@ pub enum Modal {
         on_submit: PromptAction,
     },
     /// New or edit connection form.
-    ConnectionForm(ConnectionFormState),
+    ConnectionForm(Box<ConnectionFormState>),
     /// Chooses the active tab's connection.
     ConnectionPicker {
         /// Highlighted connection index.
@@ -1208,7 +1210,6 @@ impl ModalView<'_> {
         let r = self.rect(area);
         // Border plus one column of padding.
         let (x0, y0) = (r.x.saturating_add(2), r.y.saturating_add(1));
-        let label_w = u16::try_from(form_label_width() + 2).unwrap_or(u16::MAX);
         let (dx, dy) = match self.modal {
             Modal::Prompt { input, .. } => (text_cols(input), 0),
             Modal::Palette(p) => (2 + text_cols(&p.query), 0),
@@ -1220,27 +1221,14 @@ impl ModalView<'_> {
                 )
             }
             Modal::ConnectionForm(f) => {
-                let room =
-                    usize::from(r.width.saturating_sub(4)).saturating_sub(form_label_width() + 2);
-                let shown = |s: &str| text_cols(&field_view(s, room));
-                let cols = match f.field {
-                    FormField::Name => shown(&f.name),
-                    FormField::Path => shown(&f.path),
-                    FormField::Host => shown(&f.host),
-                    FormField::Port => shown(&f.port),
-                    FormField::User => shown(&f.user),
-                    FormField::Database => shown(&f.database),
-                    FormField::TlsCa => shown(&f.tls_ca),
-                    FormField::Password => f
-                        .password
-                        .as_ref()
-                        .map_or(0, |s| shown(&"•".repeat(s.char_count()))),
-                    _ => return None,
-                };
-                let row = f.fields().iter().position(|x| *x == f.field).unwrap_or(0);
+                let (col, row) = form_cursor(
+                    f,
+                    usize::from(r.width.saturating_sub(4)),
+                    usize::from(r.height.saturating_sub(2)),
+                )?;
                 (
-                    label_w.saturating_add(cols),
-                    u16::try_from(row).unwrap_or(0),
+                    u16::try_from(col).unwrap_or(u16::MAX),
+                    u16::try_from(row).unwrap_or(u16::MAX),
                 )
             }
             Modal::SshPrompt {
@@ -1406,7 +1394,21 @@ impl Widget for ModalView<'_> {
             }
             Modal::ConfirmDestructive { items, .. } => destructive_lines(items, t),
             Modal::Prompt { input, .. } => vec![Line::styled(input.clone(), text)],
-            Modal::ConnectionForm(f) => form_lines(f, t, usize::from(inner.width)),
+            Modal::ConnectionForm(f) => {
+                let view = form_view(f, t, usize::from(inner.width), usize::from(inner.height));
+                // The marks sit on the borders, near the right corners.
+                let x = rect.right().saturating_sub(3);
+                let mark = Style::default().fg(t.accent);
+                if view.up {
+                    buf[(x, rect.y)].set_symbol("▲").set_style(mark);
+                }
+                if view.down {
+                    buf[(x, rect.bottom().saturating_sub(1))]
+                        .set_symbol("▼")
+                        .set_style(mark);
+                }
+                view.lines
+            }
             Modal::ConnectionPicker { selected } => {
                 if self.connections.is_empty() {
                     vec![Line::styled(
@@ -2045,7 +2047,7 @@ mod tests {
     #[test]
     fn form_tabs_validates_and_saves() {
         init(Locale::PtBr);
-        let mut m = Modal::ConnectionForm(ConnectionFormState::default());
+        let mut m = Modal::ConnectionForm(Box::default());
         assert_eq!(m.handle_key(key(KeyCode::Enter), 0), ModalOutcome::Stay);
         let Modal::ConnectionForm(f) = &m else {
             unreachable!()
@@ -2151,7 +2153,7 @@ mod tests {
     fn edit_only_the_name_keeps_every_other_field() {
         for tx in [TxDefault::Manual, TxDefault::Auto, TxDefault::Default] {
             let c = net_conn(tx);
-            let mut m = Modal::ConnectionForm(ConnectionFormState::edit(&c));
+            let mut m = Modal::ConnectionForm(Box::new(ConnectionFormState::edit(&c)));
             m.handle_key(key(KeyCode::Char('2')), 0);
             let (saved, password) = form_of(&m).validate(|| "new".into()).unwrap();
             assert_eq!(saved.name, "app2");
@@ -2165,18 +2167,10 @@ mod tests {
             );
             assert!(password.is_none(), "an empty field keeps the saved one");
         }
-        // The SSH tunnel is kept as saved (the form has no SSH fields yet).
-        let mut tunnel = net_conn(TxDefault::Default);
-        if let ConnectionParams::Network { ssh, .. } = &mut tunnel.params {
-            *ssh = Some(crate::config::connections::SshParams {
-                host: "bastion".into(),
-                user: Some("srvmgf".into()),
-                port: Some(22222),
-                identity_file: Some("/k/id_ed25519".into()),
-                secrets: PasswordMode::Ask,
-            });
-        }
-        let mut m = Modal::ConnectionForm(ConnectionFormState::edit(&tunnel));
+        // A full SSH tunnel goes through its fields unchanged.
+        let tunnel = tunnel_conn();
+        let mut m = Modal::ConnectionForm(Box::new(ConnectionFormState::edit(&tunnel)));
+        assert!(form_of(&m).ssh_on);
         m.handle_key(key(KeyCode::Char('2')), 0);
         let (saved, _) = form_of(&m).validate(|| "new".into()).unwrap();
         assert_eq!(
@@ -2204,6 +2198,208 @@ mod tests {
         );
     }
 
+    /// `net_conn` through an SSH tunnel with every field set.
+    fn tunnel_conn() -> ConnectionConfig {
+        let mut c = net_conn(TxDefault::Default);
+        if let ConnectionParams::Network { ssh, .. } = &mut c.params {
+            *ssh = Some(crate::config::connections::SshParams {
+                host: "bastion".into(),
+                user: Some("srvmgf".into()),
+                port: Some(22222),
+                identity_file: Some("/k/id_ed25519".into()),
+                secrets: PasswordMode::Ask,
+            });
+        }
+        c
+    }
+
+    fn ssh_params(f: &ConnectionFormState) -> Option<crate::config::connections::SshParams> {
+        f.validate(|| "new".into()).unwrap().0.ssh().cloned()
+    }
+
+    #[test]
+    fn ssh_host_required() {
+        init(Locale::PtBr);
+        let mut f = ConnectionFormState::edit(&net_conn(TxDefault::Default));
+        assert!(!f.ssh_on);
+        assert_eq!(ssh_params(&f), None);
+        f.ssh_on = true;
+        assert_eq!(
+            f.validate(|| "new".into()).unwrap_err(),
+            Msg::FormSshHostRequired
+        );
+        f.ssh_host = "  ".into();
+        assert_eq!(
+            f.validate(|| "new".into()).unwrap_err(),
+            Msg::FormSshHostRequired
+        );
+        f.ssh_host = " tunel ".into();
+        for bad in ["x", "0", "70000"] {
+            f.ssh_port = bad.into();
+            assert_eq!(
+                f.validate(|| "new".into()).unwrap_err(),
+                Msg::FormPortInvalid,
+                "{bad}"
+            );
+        }
+        // Empty fields are left to `ssh_config`.
+        f.ssh_port = String::new();
+        f.ssh_user = " ".into();
+        assert_eq!(
+            ssh_params(&f),
+            Some(crate::config::connections::SshParams {
+                host: "tunel".into(),
+                user: None,
+                port: None,
+                identity_file: None,
+                secrets: PasswordMode::Keyring,
+            })
+        );
+        f.ssh_port = "2222".into();
+        f.ssh_user = "root".into();
+        f.ssh_key = "~/.ssh/id_x".into();
+        f.ssh_secrets = PasswordMode::None;
+        assert_eq!(
+            ssh_params(&f),
+            Some(crate::config::connections::SshParams {
+                host: "tunel".into(),
+                user: Some("root".into()),
+                port: Some(2222),
+                identity_file: Some("~/.ssh/id_x".into()),
+                secrets: PasswordMode::None,
+            })
+        );
+        // Off again: no tunnel, whatever the fields hold.
+        f.ssh_on = false;
+        assert_eq!(ssh_params(&f), None);
+    }
+
+    #[test]
+    fn tested_ssh_secrets_follow_the_ssh_fields() {
+        use crate::secrets::{SshKept, SshSecretKind};
+        let kept = |kind, owner: &str, secret: &str, in_keyring| SshKept {
+            kind,
+            owner: owner.into(),
+            secret: Secret::new(secret.into()),
+            in_keyring,
+        };
+        let mut m = Modal::ConnectionForm(Box::new(ConnectionFormState::edit(&tunnel_conn())));
+        if let Modal::ConnectionForm(f) = &mut m {
+            // The last hop's (stored in the keyring) wins over another hop's.
+            f.take_tested_ssh_secrets(vec![
+                kept(SshSecretKind::Password, "a@jump:22", "j", false),
+                kept(SshSecretKind::Password, "u@bastion:22", "b", true),
+                kept(SshSecretKind::Passphrase, "/k/id", "p", false),
+            ]);
+            // A test that kept no password keeps the one the form had.
+            f.take_tested_ssh_secrets(Vec::new());
+        }
+        let f = form_of(&m);
+        assert_eq!(
+            f.ssh_password.as_ref().map(|k| k.owner.as_str()),
+            Some("u@bastion:22")
+        );
+        assert_eq!(f.tested_ssh_secrets().len(), 2);
+        assert!(!format!("{m:?}").contains("\"b\""), "Debug hides them");
+        // Another SSH host: they belonged to the old one.
+        focus(&mut m, FormField::SshHost);
+        type_in(&mut m, "2");
+        assert!(form_of(&m).ssh_password.is_none());
+        assert!(form_of(&m).tested_ssh_secrets().is_empty());
+    }
+
+    /// A resolution of the design's alias, through a jump host and with a
+    /// warning.
+    fn design_preview() -> SshPreview {
+        SshPreview {
+            line: "→ srvmgf@177.128.224.191:22222 · agent".into(),
+            via: Some("via bastion1 → bastion2".into()),
+            user: "srvmgf".into(),
+            user_from_config: true,
+            port: 22222,
+            port_from_config: true,
+            key: None,
+            warnings: vec!["~/.ssh/config:7: ControlMaster is not supported".into()],
+            local_forward: Some(("db".into(), 3306)),
+        }
+    }
+
+    #[test]
+    fn ssh_fields_visibility_and_scroll() {
+        init(Locale::PtBr);
+        let ssh_fields = [
+            FormField::Ssh,
+            FormField::SshHost,
+            FormField::SshUser,
+            FormField::SshPort,
+            FormField::SshKey,
+            FormField::SshSecrets,
+        ];
+        let shown = |m: &Modal| {
+            form_of(m)
+                .fields()
+                .into_iter()
+                .filter(|f| ssh_fields.contains(f))
+                .count()
+        };
+        let mut m = Modal::ConnectionForm(Box::new(ConnectionFormState::edit(&net_conn(
+            TxDefault::Manual,
+        ))));
+        // Off: only the switch.
+        assert_eq!(shown(&m), 1);
+        focus(&mut m, FormField::Ssh);
+        m.handle_key(key(KeyCode::Right), 0);
+        assert!(form_of(&m).ssh_on);
+        assert_eq!(shown(&m), 6);
+        focus(&mut m, FormField::SshHost);
+        type_in(&mut m, "tunel-7lagoas-db");
+        if let Modal::ConnectionForm(f) = &mut m {
+            f.ssh_preview = Some(Ok(design_preview()));
+            f.ssh_preview_for = f.ssh_preview_text().unwrap_or_default();
+            f.test = TestState::Failed("connection refused (os error 111)".into());
+            f.error = Some(Msg::FormUserRequired);
+        }
+        focus(&mut m, FormField::SshSecrets);
+        let term = render_term(&m, 80, 24);
+        let text = screen_text(&term);
+        // The focused field is in view, with the test result and the error
+        // below; the fields above scrolled out.
+        assert!(text.contains(tr(Msg::FormSshSecrets)), "{text}");
+        assert!(
+            text.contains(tr(Msg::FormSshFromConfig).split('{').next().unwrap()),
+            "{text}"
+        );
+        assert!(text.contains("srvmgf@177.128.224.191:22222"), "{text}");
+        assert!(text.contains("connection refused"), "{text}");
+        assert!(text.contains(tr(Msg::FormUserRequired)), "{text}");
+        assert!(text.contains(tr(Msg::FormHint)), "{text}");
+        assert!(text.contains('▲'), "{text}");
+        assert!(!text.contains('▼'), "{text}");
+        assert!(!text.contains(tr(Msg::FormName)), "{text}");
+        insta::assert_snapshot!("ssh_form_scrolled_80x24", term.backend());
+        // Back at the top: the end is out of view.
+        focus(&mut m, FormField::Name);
+        let text = screen_text(&render_term(&m, 80, 24));
+        assert!(text.contains(tr(Msg::FormName)), "{text}");
+        assert!(text.contains('▼'), "{text}");
+        assert!(!text.contains('▲'), "{text}");
+        // The cursor follows a field in a scrolled window.
+        focus(&mut m, FormField::SshKey);
+        type_in(&mut m, "~/.ssh/k");
+        let term = render_term(&m, 80, 24);
+        let theme = Theme::default();
+        let v = ModalView {
+            modal: &m,
+            connections: &[],
+            theme: &theme,
+        };
+        let (x, y) = v.cursor(Rect::new(0, 0, 80, 24)).expect("cursor");
+        let buf = term.backend().buffer();
+        assert_eq!(buf[(x - 1, y)].symbol(), "k");
+        let row: String = (0..80).map(|c| buf[(c, y)].symbol()).collect();
+        assert!(row.contains(tr(Msg::FormSshKey)), "{row}");
+    }
+
     /// Focuses `field` with Tab presses.
     fn focus(m: &mut Modal, field: FormField) {
         for _ in 0..20 {
@@ -2224,7 +2420,7 @@ mod tests {
     #[test]
     fn network_form_validates() {
         init(Locale::PtBr);
-        let mut m = Modal::ConnectionForm(ConnectionFormState::default());
+        let mut m = Modal::ConnectionForm(Box::default());
         type_in(&mut m, "pg");
         focus(&mut m, FormField::Kind);
         m.handle_key(key(KeyCode::Right), 0);
@@ -2300,7 +2496,7 @@ mod tests {
 
     #[test]
     fn kind_switch_sets_default_port() {
-        let mut m = Modal::ConnectionForm(ConnectionFormState::default());
+        let mut m = Modal::ConnectionForm(Box::default());
         focus(&mut m, FormField::Kind);
         m.handle_key(key(KeyCode::Right), 0);
         assert_eq!(form_of(&m).kind, DriverKind::Postgres);
@@ -2337,7 +2533,7 @@ mod tests {
 
     #[test]
     fn emptied_port_takes_the_engine_default_again() {
-        let mut m = Modal::ConnectionForm(ConnectionFormState::default());
+        let mut m = Modal::ConnectionForm(Box::default());
         focus(&mut m, FormField::Kind);
         m.handle_key(key(KeyCode::Right), 0);
         focus(&mut m, FormField::Port);
@@ -2418,7 +2614,9 @@ mod tests {
     #[test]
     fn password_masked_in_render() {
         init(Locale::PtBr);
-        let mut m = Modal::ConnectionForm(ConnectionFormState::edit(&net_conn(TxDefault::Manual)));
+        let mut m = Modal::ConnectionForm(Box::new(ConnectionFormState::edit(&net_conn(
+            TxDefault::Manual,
+        ))));
         let text = render(&m, &[]);
         assert!(text.contains(tr(Msg::FormPasswordKeep)), "{text}");
         focus(&mut m, FormField::Password);
@@ -2457,8 +2655,8 @@ mod tests {
         f.field = FormField::Host;
         f.test = TestState::Failed("connection refused (os error 111)".into());
         f.error = Some(Msg::FormUserRequired);
-        assert_eq!(f.fields().len(), 12);
-        let m = Modal::ConnectionForm(f);
+        assert_eq!(f.fields().len(), 13);
+        let mut m = Modal::ConnectionForm(Box::new(f));
         let term = render_term(&m, 80, 24);
         let text: String = term
             .backend()
@@ -2468,9 +2666,27 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(text.contains(tr(Msg::FormTransactions)), "{text}");
+        assert!(text.contains(tr(Msg::FormSsh)), "{text}");
         assert!(text.contains(tr(Msg::FormUserRequired)), "{text}");
         assert!(text.contains(tr(Msg::FormHint)), "{text}");
+        assert!(!text.contains('▲') && !text.contains('▼'), "{text}");
         insta::assert_snapshot!("network_form_80x24", term.backend());
+
+        // With the tunnel on, the form scrolls and the focused field shows.
+        if let Modal::ConnectionForm(f) = &mut m {
+            f.ssh_on = true;
+            f.ssh_host = "tunel-7lagoas-db".into();
+            f.ssh_preview = Some(Ok(design_preview()));
+            f.ssh_preview_for = f.ssh_preview_text().unwrap_or_default();
+        }
+        let term = render_term(&m, 80, 24);
+        let text = screen_text(&term);
+        assert!(text.contains(tr(Msg::FormHostViaSsh)), "{text}");
+        assert!(text.contains("db.example.com"), "{text}");
+        assert!(text.contains(tr(Msg::FormUserRequired)), "{text}");
+        assert!(text.contains(tr(Msg::FormHint)), "{text}");
+        assert!(text.contains('▼'), "{text}");
+        insta::assert_snapshot!("network_form_tunnel_80x24", term.backend());
     }
 
     #[test]
@@ -2524,7 +2740,7 @@ mod tests {
             ..Default::default()
         };
         f.test = TestState::Running;
-        let m = Modal::ConnectionForm(f);
+        let m = Modal::ConnectionForm(Box::new(f));
         let screen = render(&m, &[]);
         assert!(screen.contains(tr(Msg::FormTesting)));
         assert!(screen.contains("fixture.db"));
@@ -2561,11 +2777,13 @@ mod tests {
     fn ctrl_t_tests_and_esc_stops_the_test() {
         init(Locale::PtBr);
         let ctrl_t = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL);
-        let mut m = Modal::ConnectionForm(ConnectionFormState::default());
+        let mut m = Modal::ConnectionForm(Box::default());
         assert_eq!(m.handle_key(ctrl_t, 0), ModalOutcome::Stay);
         assert_eq!(form_of(&m).error, Some(Msg::FormNameRequired));
         assert_eq!(form_of(&m).test, TestState::Idle);
-        let mut m = Modal::ConnectionForm(ConnectionFormState::edit(&net_conn(TxDefault::Default)));
+        let mut m = Modal::ConnectionForm(Box::new(ConnectionFormState::edit(&net_conn(
+            TxDefault::Default,
+        ))));
         match m.handle_key(ctrl_t, 0) {
             ModalOutcome::TestConnection(c) => assert_eq!(c, net_conn(TxDefault::Default)),
             other => panic!("{other:?}"),
@@ -2582,7 +2800,7 @@ mod tests {
         // Editing a field clears an old result.
         let mut f = ConnectionFormState::edit(&net_conn(TxDefault::Default));
         f.test = TestState::Ok("OK".into());
-        let mut m = Modal::ConnectionForm(f);
+        let mut m = Modal::ConnectionForm(Box::new(f));
         type_in(&mut m, "x");
         assert_eq!(form_of(&m).test, TestState::Idle);
     }
@@ -2686,12 +2904,12 @@ mod tests {
             path: "/p/x".into(),
             ..Default::default()
         };
-        check(&Modal::ConnectionForm(f.clone()), "m");
+        check(&Modal::ConnectionForm(Box::new(f.clone())), "m");
         f.field = FormField::Path;
-        check(&Modal::ConnectionForm(f.clone()), "x");
+        check(&Modal::ConnectionForm(Box::new(f.clone())), "x");
         f.field = FormField::Production;
         let v = ModalView {
-            modal: &Modal::ConnectionForm(f),
+            modal: &Modal::ConnectionForm(Box::new(f)),
             connections: &[],
             theme: &theme,
         };
