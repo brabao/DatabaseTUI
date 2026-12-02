@@ -27,6 +27,7 @@ mod socket;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -58,6 +59,9 @@ pub enum ConnectStage {
     Ssh(HopLabel),
     /// Connecting to the database.
     Database,
+    /// The tunnel was just established and these (localized) warnings came
+    /// with it; sent once per tunnel, to the first connection through it.
+    Warnings(Vec<String>),
 }
 
 /// What [`Tunnels::lease`] needs from the caller.
@@ -120,6 +124,22 @@ impl TunnelLease {
     /// The directory holding the socket (PostgreSQL's `host`).
     pub fn socket_dir(&self) -> &Path {
         &self.hold.tunnel.dir
+    }
+
+    /// The warnings of a tunnel just established, to the first caller
+    /// only: later leases (a second tab on the same tunnel) get none, so
+    /// the user sees them once.
+    pub fn take_new_warnings(&self) -> Vec<String> {
+        if self
+            .hold
+            .tunnel
+            .warnings_pending
+            .swap(false, Ordering::SeqCst)
+        {
+            self.hold.tunnel.summary.warnings.clone()
+        } else {
+            Vec::new()
+        }
     }
 
     /// The hops, the host key algorithm and the warnings.
@@ -239,6 +259,9 @@ struct Shared {
     /// for a reason ([`TunnelLease::lost_reason_within`]).
     lost: watch::Sender<Lost>,
     life: Mutex<Life>,
+    /// The summary's warnings were not handed out yet
+    /// ([`TunnelLease::take_new_warnings`]).
+    warnings_pending: AtomicBool,
     /// Wakes the tunnel's task: a lease came or went, or close was asked.
     changed: Notify,
     /// Becomes `true` when the last hop's connection has ended (any hop
@@ -651,6 +674,7 @@ impl Manager {
                         close_now: false,
                     }),
                     changed: Notify::new(),
+                    warnings_pending: AtomicBool::new(true),
                 });
                 slots[i].state = SlotState::Live(tunnel.clone());
                 tx.send_modify(|v| v.outcome = Some(Ok(tunnel.clone())));
@@ -904,6 +928,7 @@ pub(crate) fn paths_only_lease(dir: &Path, db_port: u16) -> TunnelLease {
             close_now: false,
         }),
         changed: Notify::new(),
+        warnings_pending: AtomicBool::new(true),
         last_ended: watch::channel(false).1,
     });
     TunnelLease::counted(tunnel)
@@ -967,6 +992,7 @@ mod tests {
                 close_now: false,
             }),
             changed: Notify::new(),
+            warnings_pending: AtomicBool::new(true),
             last_ended,
         })
     }

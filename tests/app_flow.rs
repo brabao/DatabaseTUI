@@ -5213,6 +5213,38 @@ fn ssh_dialog_ignores_input_right_after_it_shows() {
     t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 1") == 1);
 }
 
+fn status_has(app: &App, needle: &str) -> bool {
+    app.status_message()
+        .is_some_and(|(m, _)| m.contains(needle))
+}
+
+#[test]
+fn tunnel_warnings_show_once_per_new_tunnel() {
+    let name = "tunnel_warnings_show_once_per_new_tunnel";
+    let fake = FakeSsh {
+        warnings: vec!["known_hosts is read-only; trusted for this run only".into()],
+        ..FakeSsh::default()
+    };
+    let (mut t, _, tunnel) = ssh_app(name, fake, 2);
+    let warning = "known_hosts is read-only";
+    t.plain(KeyCode::F(5));
+    t.pump_until("the first run", TIMEOUT, |a| ok_entries(a, "select 1") == 1);
+    assert!(status_has(&t.app, warning), "{:?}", t.app.status_message());
+    assert!(
+        status_has(&t.app, &ssh_host(name)),
+        "prefixed with the host"
+    );
+    // A second tab on the same tunnel does not repeat it.
+    t.key(KeyCode::PageDown, KeyModifiers::CONTROL);
+    t.plain(KeyCode::F(5));
+    t.pump_until("the second run", TIMEOUT, |a| {
+        ok_entries(a, "select 2") == 1
+    });
+    t.pump_for(Duration::from_millis(100));
+    assert!(!status_has(&t.app, warning), "{:?}", t.app.status_message());
+    assert_eq!(tunnel.establishments(), 1);
+}
+
 #[test]
 fn ssh_host_key_modal_decline_aborts() {
     let name = "ssh_host_key_modal_decline_aborts";

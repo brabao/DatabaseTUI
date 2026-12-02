@@ -445,6 +445,13 @@ impl App {
     /// it. The answer to a Commit/Rollback may end the app (a quit that
     /// waited for it).
     pub(super) fn on_session(&mut self, id: SessionId, ev: SessionEvent) -> Control {
+        if let SessionEvent::Connecting {
+            stage: ConnectStage::Warnings(warnings),
+        } = &ev
+        {
+            self.tunnel_warnings(id, warnings);
+            return Control::Continue;
+        }
         let version = match &ev {
             SessionEvent::Connected { version, .. } => Some(version.clone()),
             _ => None,
@@ -507,7 +514,7 @@ impl App {
                             .map(|ssh| ssh.host.clone());
                         (alias, Some(hop))
                     }
-                    ConnectStage::Database => (None, None),
+                    ConnectStage::Database | ConnectStage::Warnings(_) => (None, None),
                 };
                 if let Some(tab) = self.tabs.get_mut(tab_id) {
                     tab.connecting_via = via;
@@ -554,6 +561,31 @@ impl App {
         if let (Some(path), Some(conn)) = (tab.path.clone(), tab.connection_id.clone()) {
             self.remember_file_connection(&path, &conn, database);
         }
+    }
+
+    /// Shows the warnings of a tunnel just established (every login's and
+    /// `ssh_config`'s), prefixed with its host, for the connection of
+    /// session `id`; the tunnel hands them out once.
+    fn tunnel_warnings(&mut self, id: SessionId, warnings: &[String]) {
+        let conn = match self.meta_key(id) {
+            Some(key) => Some(key.conn),
+            None => self
+                .tabs
+                .by_session(id)
+                .and_then(|t| t.connection_id.clone()),
+        };
+        let host = conn
+            .as_deref()
+            .and_then(|c| self.store.get(c))
+            .and_then(|c| c.ssh())
+            .map(|ssh| ssh.host.clone())
+            .unwrap_or_default();
+        let text = warnings
+            .iter()
+            .map(|w| format!("ssh {host}: {w}"))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        self.append_status(text, MessageLevel::Warning);
     }
 
     /// Warns, once per connection per process, that the server reached by

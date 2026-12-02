@@ -550,10 +550,7 @@ impl Resolver<'_> {
                 Ok(None) => true,
                 Err(()) => false,
             },
-            "controlmaster"
-            | "controlpath"
-            | "proxyusefdpass"
-            | "canonicalizehostname" => {
+            "controlmaster" | "controlpath" | "proxyusefdpass" | "canonicalizehostname" => {
                 self.unsupported(kw, keyword, a0, loc);
                 true
             }
