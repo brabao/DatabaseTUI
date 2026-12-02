@@ -67,7 +67,7 @@ pub(super) async fn run(
                 summary: TunnelSummary {
                     hops: vec![hop],
                     host_key_algorithm: "ssh-ed25519".to_owned(),
-                    warnings: Vec::new(),
+                    warnings: fake.warnings.clone(),
                 },
                 last_ended,
             };

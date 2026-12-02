@@ -81,6 +81,8 @@ pub struct FakeSsh {
     /// When set, the establishment waits until the test signals it
     /// (`notify_one`) before asking anything.
     pub hold: Option<Arc<Notify>>,
+    /// The (localized) warnings the established tunnel carries.
+    pub warnings: Vec<String>,
 }
 
 impl Default for FakeSsh {
@@ -90,6 +92,7 @@ impl Default for FakeSsh {
             prompts: Vec::new(),
             outcome: Ok(()),
             hold: None,
+            warnings: Vec::new(),
         }
     }
 }

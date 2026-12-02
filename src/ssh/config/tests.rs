@@ -688,7 +688,10 @@ fn revoked_host_keys_and_known_hosts_command_are_refused() {
         match err {
             SshError::Config { line, message, .. } => {
                 assert_eq!(line, Some(1));
-                assert!(message.contains(body.split(' ').next().unwrap()), "{message}");
+                assert!(
+                    message.contains(body.split(' ').next().unwrap()),
+                    "{message}"
+                );
             }
             other => panic!("{other:?}"),
         }

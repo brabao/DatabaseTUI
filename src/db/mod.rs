@@ -403,6 +403,10 @@ async fn connect_with(
                 .await
                 .map_err(|e| DbError::Ssh(Box::new(e)))?;
             if let Some(progress) = &ctx.progress {
+                let warnings = lease.take_new_warnings();
+                if !warnings.is_empty() {
+                    progress(ConnectStage::Warnings(warnings));
+                }
                 progress(ConnectStage::Database);
             }
             Some(lease)
