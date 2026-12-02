@@ -34,8 +34,8 @@ use super::net::{self, TextType};
 use super::tx::{Before, Tracker};
 use super::types::{
     Column, ColumnInfo, DriverKind, ExecSummary, ForeignKey, IndexInfo, Product, RowSink,
-    SchemaInfo, ServerVersion, SinkMsg, StatementKind, SyncedState, TableDetail, TableInfo,
-    TableType, TxMode, TxState, Value,
+    SchemaInfo, ServerVersion, SinkMsg, StatementKind, SyncedState, TableColumns, TableDetail,
+    TableInfo, TableType, TxMode, TxState, Value,
 };
 use super::{CancelHandle, ConnectTarget, DbError, Driver, Release, Session};
 use crate::config::connections::{ConnectionParams, TlsMode};
@@ -411,10 +411,12 @@ const SCHEMAS_SQL: &str = "SELECT nspname::text FROM pg_catalog.pg_namespace \
      ORDER BY nspname";
 
 /// Tables (plain, partitioned and foreign) and views (plain and
-/// materialized) of schema `$1`.
-const TABLES_SQL: &str = "SELECT c.relname::text, c.relkind::text \
+/// materialized) of schema `$1`, each partition with its parent.
+const TABLES_SQL: &str = "SELECT c.relname::text, c.relkind::text, parent.relname::text \
      FROM pg_catalog.pg_class c \
      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+     LEFT JOIN pg_catalog.pg_inherits inh ON inh.inhrelid = c.oid AND c.relispartition \
+     LEFT JOIN pg_catalog.pg_class parent ON parent.oid = inh.inhparent \
      WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'f', 'v', 'm') \
      ORDER BY c.relname";
 
@@ -433,6 +435,24 @@ const COLUMNS_SQL: &str = "SELECT a.attname::text, \
      LEFT JOIN pg_catalog.pg_index pk ON pk.indrelid = a.attrelid AND pk.indisprimary \
      WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped \
      ORDER BY a.attnum";
+
+/// The columns of every table and view of schema `$1` that is not a
+/// partition, as [`COLUMNS_SQL`] reports them, with the relation's name
+/// first.
+const SCHEMA_COLUMNS_SQL: &str = "SELECT c.relname::text, a.attname::text, \
+     pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnotnull, \
+     COALESCE(a.attnum = ANY (pk.indkey::int2[]), false), a.attgenerated <> '' \
+     FROM pg_catalog.pg_class c \
+     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+     JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid \
+     LEFT JOIN pg_catalog.pg_index pk ON pk.indrelid = c.oid AND pk.indisprimary \
+     WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'f', 'v', 'm') \
+     AND NOT c.relispartition AND a.attnum > 0 AND NOT a.attisdropped \
+     ORDER BY c.relname, a.attnum";
+
+/// The schemas `search_path` resolves unqualified names against, in
+/// order (the implicit `pg_catalog` left out).
+const SEARCH_PATH_SQL: &str = "SELECT unnest(current_schemas(false))::text";
 
 /// Indexes of table `$1` (an OID) with their key columns in order (an
 /// expression key shows as its text; `INCLUDE` columns are left out).
@@ -506,18 +526,52 @@ async fn query_tables(
     conn: &mut PgConnection,
     schema: &str,
 ) -> Result<Vec<TableInfo>, sqlx::Error> {
-    let rows: Vec<(String, String)> = sqlx::query_as(TABLES_SQL)
+    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(TABLES_SQL)
         .bind(schema)
         .fetch_all(conn)
         .await?;
     Ok(rows
         .into_iter()
-        .map(|(name, relkind)| TableInfo {
+        .map(|(name, relkind, partition_of)| TableInfo {
             schema: schema.to_string(),
             name,
             kind: table_type(&relkind),
+            partition_of,
         })
         .collect())
+}
+
+async fn query_search_path(conn: &mut PgConnection) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(SEARCH_PATH_SQL).fetch_all(conn).await
+}
+
+async fn query_schema_columns(
+    conn: &mut PgConnection,
+    schema: &str,
+) -> Result<Vec<TableColumns>, sqlx::Error> {
+    let rows: Vec<(String, String, String, bool, bool, bool)> = sqlx::query_as(SCHEMA_COLUMNS_SQL)
+        .bind(schema)
+        .fetch_all(conn)
+        .await?;
+    let mut out: Vec<TableColumns> = Vec::new();
+    for (table, name, type_name, not_null, primary_key, generated) in rows {
+        if out.last().is_none_or(|t| t.table != table) {
+            out.push(TableColumns {
+                table,
+                columns: Vec::new(),
+            });
+        }
+        if let Some(t) = out.last_mut() {
+            t.columns.push(ColumnInfo {
+                name,
+                type_name,
+                nullable: !not_null,
+                primary_key,
+                generated,
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// A row of [`fk_sql`]: name, from schema, table and columns, to schema,
@@ -578,6 +632,7 @@ async fn query_table(
             schema: schema.to_string(),
             name: table.to_string(),
             kind: table_type(&relkind),
+            partition_of: None,
         },
         columns: columns
             .into_iter()
@@ -882,6 +937,18 @@ impl Session for PgSession {
     async fn foreign_keys(&mut self, schema: &str) -> Result<Vec<ForeignKey>, DbError> {
         let guarded = self.meta_begin().await?;
         let res = query_fks(&mut self.conn, SCHEMA_FKS_SQL, schema.to_owned()).await;
+        self.meta_end(guarded, res).await
+    }
+
+    async fn search_path(&mut self) -> Result<Vec<String>, DbError> {
+        let guarded = self.meta_begin().await?;
+        let res = query_search_path(&mut self.conn).await;
+        self.meta_end(guarded, res).await
+    }
+
+    async fn schema_columns(&mut self, schema: &str) -> Result<Vec<TableColumns>, DbError> {
+        let guarded = self.meta_begin().await?;
+        let res = query_schema_columns(&mut self.conn, schema).await;
         self.meta_end(guarded, res).await
     }
 }

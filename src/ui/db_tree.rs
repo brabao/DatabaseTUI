@@ -268,7 +268,10 @@ impl DbTree {
                 schema: schema.clone(),
                 table: table.clone(),
             },
-            MetadataRequest::Databases | MetadataRequest::ForeignKeys { .. } => return None,
+            MetadataRequest::Databases
+            | MetadataRequest::ForeignKeys { .. }
+            | MetadataRequest::SearchPath
+            | MetadataRequest::Columns { .. } => return None,
         })
     }
 
@@ -981,6 +984,7 @@ mod tests {
             schema: "main".into(),
             name: name.into(),
             kind,
+            partition_of: None,
         }
     }
 

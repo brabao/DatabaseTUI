@@ -228,6 +228,8 @@ pub struct TableInfo {
     pub name: String,
     /// Table or view.
     pub kind: TableType,
+    /// The partitioned table this one is a partition of (PostgreSQL only).
+    pub partition_of: Option<String>,
 }
 
 /// A table column.
@@ -243,6 +245,15 @@ pub struct ColumnInfo {
     pub primary_key: bool,
     /// Whether the column is generated (computed from other columns).
     pub generated: bool,
+}
+
+/// The columns of one table or view, as a whole-schema lookup returns them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableColumns {
+    /// Table or view name.
+    pub table: String,
+    /// Its columns, in order.
+    pub columns: Vec<ColumnInfo>,
 }
 
 /// An index.

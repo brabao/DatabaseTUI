@@ -60,8 +60,8 @@ use super::net::{self, TextType};
 use super::tx::{Before, Tracker};
 use super::types::{
     Column, ColumnInfo, DriverKind, ExecSummary, ForeignKey, IndexInfo, Product, RowSink,
-    SchemaInfo, ServerVersion, SinkMsg, StatementKind, SyncedState, TableDetail, TableInfo,
-    TableType, TxMode, TxState, Value,
+    SchemaInfo, ServerVersion, SinkMsg, StatementKind, SyncedState, TableColumns, TableDetail,
+    TableInfo, TableType, TxMode, TxState, Value,
 };
 use super::{CancelHandle, ConnectTarget, DbError, Driver, Release, Session};
 use crate::config::connections::{ConnectionParams, TlsMode};
@@ -664,6 +664,14 @@ const COLUMNS_SQL: &str = "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, EXTRA \
      FROM information_schema.COLUMNS \
      WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION";
 
+/// Columns of every table and view of schema `?`, in order, with the
+/// table's name first: name, full type, nullability, whether the column
+/// is in the primary key, and whether it is generated.
+const SCHEMA_COLUMNS_SQL: &str = "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, \
+     CAST(COLUMN_KEY = 'PRI' AS SIGNED), CAST(EXTRA LIKE '%GENERATED%' AS SIGNED) \
+     FROM information_schema.COLUMNS \
+     WHERE TABLE_SCHEMA = ? ORDER BY CAST(TABLE_NAME AS BINARY), ORDINAL_POSITION";
+
 /// Index key parts of table `?` in schema `?` (bound schema first), each
 /// index's parts in order. A functional key part (MySQL 8.0.13+) has no
 /// column: it shows as its expression.
@@ -799,8 +807,47 @@ async fn query_tables(
             schema: schema.to_string(),
             name,
             kind: table_type(&kind),
+            partition_of: None,
         })
         .collect())
+}
+
+/// The session's current database, as the search path: empty when there is
+/// none.
+async fn query_search_path(conn: &mut MySqlConnection) -> Result<Vec<String>, sqlx::Error> {
+    let db: Option<String> = sqlx::query_scalar("SELECT DATABASE()")
+        .fetch_one(conn)
+        .await?;
+    Ok(db.into_iter().collect())
+}
+
+async fn query_schema_columns(
+    conn: &mut MySqlConnection,
+    schema: &str,
+) -> Result<Vec<TableColumns>, sqlx::Error> {
+    let rows: Vec<(String, String, String, String, i64, i64)> = sqlx::query_as(SCHEMA_COLUMNS_SQL)
+        .bind(schema)
+        .fetch_all(conn)
+        .await?;
+    let mut out: Vec<TableColumns> = Vec::new();
+    for (table, name, type_name, nullable, primary_key, generated) in rows {
+        if out.last().is_none_or(|t| t.table != table) {
+            out.push(TableColumns {
+                table,
+                columns: Vec::new(),
+            });
+        }
+        if let Some(t) = out.last_mut() {
+            t.columns.push(ColumnInfo {
+                name,
+                type_name,
+                nullable: nullable == "YES",
+                primary_key: primary_key != 0,
+                generated: generated != 0,
+            });
+        }
+    }
+    Ok(out)
 }
 
 async fn query_schema_fks(
@@ -874,6 +921,7 @@ async fn query_table(
             schema: schema.to_string(),
             name: table.to_string(),
             kind: table_type(&kind),
+            partition_of: None,
         },
         columns,
         indexes,
@@ -1153,6 +1201,18 @@ impl Session for MySqlSession {
     async fn foreign_keys(&mut self, schema: &str) -> Result<Vec<ForeignKey>, DbError> {
         self.meta_begin();
         let res = query_schema_fks(&mut self.conn, schema).await;
+        self.meta_end(res).await
+    }
+
+    async fn search_path(&mut self) -> Result<Vec<String>, DbError> {
+        self.meta_begin();
+        let res = query_search_path(&mut self.conn).await;
+        self.meta_end(res).await
+    }
+
+    async fn schema_columns(&mut self, schema: &str) -> Result<Vec<TableColumns>, DbError> {
+        self.meta_begin();
+        let res = query_schema_columns(&mut self.conn, schema).await;
         self.meta_end(res).await
     }
 }

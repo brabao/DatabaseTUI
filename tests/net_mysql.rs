@@ -784,6 +784,7 @@ fn metadata_lists() {
                 schema: "it_meta".into(),
                 name: name.into(),
                 kind,
+                partition_of: None,
             };
             assert_eq!(
                 tables,
@@ -1298,6 +1299,117 @@ fn failed_end_keeps_the_transaction() {
             s.commit().await.unwrap();
             assert_eq!(s.tx_state(), TxState::Idle);
             assert_eq!(count(&t, "it_end_tx").await, 1, "{}", t.name);
+        }
+    });
+}
+
+/// The `(table, column, primary_key, generated)` of a whole-schema lookup,
+/// flattened.
+fn flat_columns(v: &[TableColumns]) -> Vec<(String, String, bool, bool)> {
+    v.iter()
+        .flat_map(|t| {
+            t.columns
+                .iter()
+                .map(|c| (t.table.clone(), c.name.clone(), c.primary_key, c.generated))
+        })
+        .collect()
+}
+
+#[test]
+fn schema_columns_and_database() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            fresh_database(&t, "it_cols").await;
+            setup(
+                &t,
+                &[
+                    "create table it_cols.zed(k int primary key, v varchar(20) not null, \
+                     g int generated always as (k*2) stored)",
+                    "create table it_cols.alpha(x int, y text)",
+                    "create view it_cols.vw as select k, v from it_cols.zed",
+                ],
+            )
+            .await;
+            let mut s = open(&t).await;
+            let got = s.schema_columns("it_cols").await.unwrap();
+            let name = |c: &(&str, &str, bool, bool)| (c.0.to_string(), c.1.to_string(), c.2, c.3);
+            let want: Vec<_> = [
+                ("alpha", "x", false, false),
+                ("alpha", "y", false, false),
+                ("vw", "k", false, false),
+                ("vw", "v", false, false),
+                ("zed", "k", true, false),
+                ("zed", "v", false, false),
+                ("zed", "g", false, true),
+            ]
+            .iter()
+            .map(name)
+            .collect();
+            assert_eq!(flat_columns(&got), want, "{}", t.name);
+            let zed = &got[2].columns;
+            assert_eq!(zed[1].type_name, "varchar(20)", "{}", t.name);
+            assert!(!zed[1].nullable && zed[2].nullable, "{}", t.name);
+            assert!(s.schema_columns("it_nope").await.unwrap().is_empty());
+
+            // The search path is the session's database.
+            assert_eq!(s.search_path().await.unwrap(), ["dbtui"]);
+            s.use_database("it_cols").await.unwrap();
+            assert_eq!(s.search_path().await.unwrap(), ["it_cols"]);
+            // With no database there is none.
+            let mut cfg = config(&t);
+            if let ConnectionParams::Network { database, .. } = &mut cfg.params {
+                *database = None;
+            }
+            let mut bare = open_session(&cfg, None, &ctx(), CONNECT)
+                .await
+                .unwrap_or_else(|e| panic!("{}: {e}", t.name));
+            assert_eq!(bare.search_path().await.unwrap(), Vec::<String>::new());
+        }
+    });
+}
+
+/// A metadata lookup fails in manual mode while the tracker is in
+/// [`TxState::Unknown`] (after a `CALL`): the error is reported and the
+/// user's transaction is left alone (no `ROLLBACK` to close what the
+/// lookup may have started, as when the state is known to be idle).
+#[test]
+fn metadata_unknown_branch() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            setup(
+                &t,
+                &[
+                    "drop table if exists it_unknown",
+                    "create table it_unknown(id int)",
+                    "drop procedure if exists it_unknown_open",
+                    "create procedure it_unknown_open() insert into it_unknown values (1)",
+                ],
+            )
+            .await;
+            let mut s = open(&t).await;
+            s.set_tx_mode(TxMode::Manual).await.unwrap();
+            // Makes every lookup fail (`ER_TOO_BIG_SELECT`), as it fails
+            // for no other reason on a healthy server.
+            query(&mut s, "set session max_join_size = 1")
+                .await
+                .unwrap();
+            query(&mut s, "call it_unknown_open()").await.unwrap();
+            assert_eq!(s.tx_state(), TxState::Unknown, "{}", t.name);
+
+            let err = s.schema_columns("dbtui").await;
+            assert!(
+                matches!(err, Err(DbError::Query { .. })),
+                "{}: {err:?}",
+                t.name
+            );
+            assert_eq!(s.tx_state(), TxState::Unknown, "{}", t.name);
+            // The procedure's row is still part of the open transaction.
+            assert_eq!(count(&t, "it_unknown").await, 0);
+            s.commit().await.unwrap();
+            assert_eq!(s.tx_state(), TxState::Idle);
+            assert_eq!(count(&t, "it_unknown").await, 1, "{}", t.name);
         }
     });
 }

@@ -342,4 +342,12 @@ impl Session for FakeSession {
     async fn foreign_keys(&mut self, _: &str) -> Result<Vec<ForeignKey>, DbError> {
         Err(DbError::Unsupported("fake"))
     }
+
+    async fn search_path(&mut self) -> Result<Vec<String>, DbError> {
+        Err(DbError::Unsupported("fake"))
+    }
+
+    async fn schema_columns(&mut self, _: &str) -> Result<Vec<TableColumns>, DbError> {
+        Err(DbError::Unsupported("fake"))
+    }
 }

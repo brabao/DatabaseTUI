@@ -1763,3 +1763,133 @@ fn commands_sent_while_connecting_run_once_connected() {
         ["set_mode:Auto", "use:other", "execute:select 2", "commit"]
     );
 }
+
+/// A worker on the fake server at `host` (kind `kind`, no tunnel).
+fn start_fake_server(rt: &Runtime, kind: DriverKind, host: &str) -> (SessionHandle, Events) {
+    let cfg = ConnectionConfig {
+        id: host.into(),
+        name: host.into(),
+        kind,
+        production: false,
+        transactions: TxDefault::Default,
+        params: ConnectionParams::Network {
+            host: host.into(),
+            port: 5432,
+            user: "u".into(),
+            database: Some("app".into()),
+            password: PasswordMode::None,
+            tls: TlsMode::Prefer,
+            tls_ca: None,
+            ssh: None,
+        },
+    };
+    let (tx, rx) = mpsc::channel();
+    let h = spawn(rt, cfg, tx);
+    collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), TIMEOUT);
+    (h, rx)
+}
+
+fn next_metadata(rx: &Events) -> (MetadataRequest, Result<MetadataResponse, DbError>) {
+    let evs = collect_until(rx, |e| matches!(e, SessionEvent::Metadata { .. }), TIMEOUT);
+    match evs.into_iter().last() {
+        Some(SessionEvent::Metadata { request, result }) => (request, result),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn columns_and_search_path_requests() {
+    let rt = Runtime::new().unwrap();
+    let host = "fake://worker-columns-search-path";
+    let server = register_fake(
+        DriverKind::Postgres,
+        FakeBehaviour::new(host)
+            .columns("public", "users", &[("id", "integer"), ("name", "text")])
+            .columns("public", "accounts", &[("id", "uuid")])
+            .search_path(&["app", "public"]),
+    );
+    let (h, rx) = start_fake_server(&rt, DriverKind::Postgres, host);
+
+    h.send(SessionCommand::LoadMetadata(MetadataRequest::SearchPath));
+    let (request, result) = next_metadata(&rx);
+    assert_eq!(request, MetadataRequest::SearchPath);
+    assert_eq!(
+        result,
+        Ok(MetadataResponse::SearchPath(vec![
+            "app".into(),
+            "public".into()
+        ]))
+    );
+
+    let ask = MetadataRequest::Columns {
+        schema: "public".into(),
+    };
+    h.send(SessionCommand::LoadMetadata(ask.clone()));
+    let (request, result) = next_metadata(&rx);
+    assert_eq!(request, ask);
+    let Ok(MetadataResponse::Columns { schema, columns }) = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(schema, "public");
+    let shape: Vec<_> = columns
+        .iter()
+        .map(|t| {
+            (
+                t.table.as_str(),
+                t.columns
+                    .iter()
+                    .map(|c| c.name.as_str())
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    // Ordered by table name, whatever the order they were declared in.
+    assert_eq!(
+        shape,
+        [("accounts", vec!["id"]), ("users", vec!["id", "name"])]
+    );
+    assert_eq!(columns[1].columns[1].type_name, "text");
+    assert_eq!(
+        server.metadata_requests(),
+        [MetadataRequest::SearchPath, ask]
+    );
+}
+
+#[test]
+fn fake_server_defaults_and_hold() {
+    let rt = Runtime::new().unwrap();
+    for (kind, host, want) in [
+        (
+            DriverKind::Postgres,
+            "fake://worker-default-path-pg",
+            vec!["public"],
+        ),
+        (DriverKind::Mysql, "fake://worker-default-path-my", vec![]),
+    ] {
+        register_fake(kind, FakeBehaviour::new(host));
+        let (h, rx) = start_fake_server(&rt, kind, host);
+        h.send(SessionCommand::LoadMetadata(MetadataRequest::SearchPath));
+        let (_, result) = next_metadata(&rx);
+        assert_eq!(
+            result,
+            Ok(MetadataResponse::SearchPath(
+                want.iter().map(|s| s.to_string()).collect()
+            ))
+        );
+    }
+
+    // `meta_hold` keeps every answer back until one signal per answer.
+    let host = "fake://worker-meta-hold";
+    let hold = Arc::new(tokio::sync::Notify::new());
+    let server = register_fake(
+        DriverKind::Postgres,
+        FakeBehaviour::new(host).meta_hold(hold.clone()),
+    );
+    let (h, rx) = start_fake_server(&rt, DriverKind::Postgres, host);
+    h.send(SessionCommand::LoadMetadata(MetadataRequest::Schemas));
+    assert_quiet(&rx);
+    assert_eq!(server.metadata_requests(), [MetadataRequest::Schemas]);
+    hold.notify_one();
+    let (request, _) = next_metadata(&rx);
+    assert_eq!(request, MetadataRequest::Schemas);
+}

@@ -101,6 +101,8 @@ impl MetadataCache {
             MetadataResponse::ForeignKeys { schema, fks } => {
                 meta.foreign_keys.insert(schema, fks);
             }
+            // The autocomplete answers have no slot in the cache yet.
+            MetadataResponse::SearchPath(_) | MetadataResponse::Columns { .. } => {}
         }
     }
 
@@ -173,6 +175,7 @@ mod tests {
             schema: "main".into(),
             name: "t".into(),
             kind: TableType::Table,
+            partition_of: None,
         };
         c.apply(
             &x,
@@ -208,6 +211,7 @@ mod tests {
                 schema: "public".into(),
                 name: name.into(),
                 kind: TableType::Table,
+                partition_of: None,
             }],
         };
         let mut c = MetadataCache::default();
