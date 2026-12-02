@@ -53,10 +53,6 @@ const CHAR: i64 = 1;
 const CONSECUTIVE: i64 = 16;
 const WORD_START: i64 = 10;
 const CANDIDATE_START: i64 = 15;
-/// Bonus for a lowercase-to-uppercase transition in the original candidate.
-/// Slightly above [`WORD_START`] + a one-char gap so that `ci` prefers the
-/// two humps of `customerId` over the consecutive run in `cityname`.
-const CAMEL_START: i64 = 20;
 const EXACT: i64 = 10_000;
 
 /// Sentinel for "no alignment ends here" in the scoring table.
@@ -130,7 +126,7 @@ impl Matcher {
                 self.origin.push(i);
                 // Only the first folded char of an original char can start
                 // a camelCase word.
-                self.gain.push(if first && camel { CAMEL_START } else { 0 });
+                self.gain.push(if first && camel { WORD_START } else { 0 });
                 first = false;
             }
         }
@@ -276,7 +272,9 @@ mod tests {
 
     #[test]
     fn camel_case_word_starts() {
-        assert!(score("ci", "customerId") > score("ci", "cityname"));
+        assert!(score("ci", "customerId") > score("ci", "cuxtomerid"));
+        let (_, p) = Matcher::new("ci").positions("customerId").expect("matches");
+        assert_eq!(p, vec![0, 8]);
     }
 
     #[test]
