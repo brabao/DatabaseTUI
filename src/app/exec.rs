@@ -421,14 +421,18 @@ impl App {
     /// Output: open the selected entry's SQL in a new console, on its
     /// connection when that still exists.
     pub(super) fn output_reopen(&mut self) {
-        let Some((sql, conn)) = self
+        let Some((sql, conn, status)) = self
             .output
             .visible()
             .get(self.output.selected)
-            .map(|e| (e.sql.clone(), e.connection_id.clone()))
+            .map(|e| (e.sql.clone(), e.connection_id.clone(), e.status))
         else {
             return;
         };
+        // A warning's text is not SQL.
+        if status == RunStatus::Warning {
+            return;
+        }
         self.tabs.open_console_with(&sql);
         let conn = Some(conn).filter(|c| self.store.get(c).is_some());
         self.tabs.active_mut().connection_id = conn;

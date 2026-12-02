@@ -5303,8 +5303,39 @@ fn old_server_warning_in_output() {
     t.pump_until("the notice", TIMEOUT, |a| {
         warning_entries(a).iter().any(|e| e.sql == warning)
     });
+    assert!(status_has(&t.app, &warning), "{:?}", t.app.status_message());
     t.plain(KeyCode::Char('x'));
     assert_eq!(warning_entries(&t.app).len(), 1);
+}
+
+#[test]
+fn warning_entry_does_not_reopen_or_go_to_error() {
+    let (mut t, _server) = fake_pg_app("warning_entry_does_not_reopen_or_go_to_error", |b| {
+        b.version(Product::Postgres, "12.0")
+    });
+    t.plain(KeyCode::F(6));
+    t.plain(KeyCode::Enter);
+    t.pump_until("the notice", TIMEOUT, |a| !warning_entries(a).is_empty());
+    while t.app.modal().is_some() {
+        t.plain(KeyCode::Esc);
+    }
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    t.plain(KeyCode::F(4));
+    t.key(KeyCode::Down, KeyModifiers::ALT);
+    assert_eq!(t.app.focus(), Focus::Bottom);
+    let tabs = t.app.tabs().len();
+    let buffer = t.app.tabs().active().buffer.text();
+    let sql = warning_entries(&t.app)[0].sql.clone();
+    assert!(t
+        .app
+        .output()
+        .visible()
+        .get(t.app.output().selected)
+        .is_some_and(|e| e.sql == sql));
+    t.plain(KeyCode::Enter);
+    t.plain(KeyCode::Char('o'));
+    assert_eq!(t.app.tabs().len(), tabs);
+    assert_eq!(t.app.tabs().active().buffer.text(), buffer);
 }
 
 #[test]
