@@ -1,7 +1,7 @@
 # M5 — Túnel SSH — Design
 
 Data: 2026-12-01
-Status: revisado (verificação do construtor feita), aguardando aprovação
+Status: implementado (ver "Emendas da implementação" no fim)
 Spec geral: `docs/superpowers/specs/2026-11-28-databasetui-design.md` (§7.5, 7.6, 8)
 Roteiro: `docs/superpowers/plans/2026-11-28-roadmap.md` (linha M5)
 Pendências incluídas: itens de `2026-12-01-m4-followups.md` (mapa na seção 7). Os
@@ -401,9 +401,9 @@ pub enum PromptAnswer { Trust, Secret(Secret), Answers(Vec<Secret>), Declined }
 
 ### 6.7 Chave do host (`ssh::known_hosts`, módulo nosso)
 
-- **Nome procurado**: `HostKeyAlias`, se houver; senão o `HostName` resolvido.
-  Com porta diferente de 22, procura `[nome]:porta`. Cada salto usa o próprio
-  nome.
+- **Nome procurado**: `HostKeyAlias`, se houver (usado como está, sem
+  `[..]:porta`, como o OpenSSH); senão o `HostName` resolvido, e com porta
+  diferente de 22, `[nome]:porta`. Cada salto usa o próprio nome.
 - **Arquivos**: os `UserKnownHostsFile` (padrão `~/.ssh/known_hosts` e
   `~/.ssh/known_hosts2`) e os `GlobalKnownHostsFile` (padrão
   `/etc/ssh/ssh_known_hosts` e `ssh_known_hosts2`).
@@ -596,6 +596,8 @@ etapa. Variantes de `SshError`:
 | `LocalSocket { path, message }` | diretório do socket inválido | |
 | `Unsupported(&'static str)` | `ProxyUseFdpass` etc. | |
 | `Lost { message }` | túnel caiu (vira `ConnectionLost`) | `Túnel SSH caiu: …` |
+| `Declined { hop }` | o usuário recusou uma pergunta nesta execução (senha, passphrase, host) | cancelado, sem erro vermelho |
+| `ServerGaveUp { hop }` | o servidor desligou depois de uma pergunta nossa | |
 
 `needs_password` do M4 não muda: os erros SSH nunca abrem o modal de senha do
 banco.
@@ -725,3 +727,19 @@ checagem no `cargo deny` (advisories do `rsa`), o caminho
 exato do socket e o nome dos diretórios, os textos pt-BR/en, a imagem e o
 `Dockerfile` do `sshd`, como o servidor em processo é montado, a ordem e a
 divisão das tasks.
+
+## Emendas da implementação
+
+O que a implementação mudou em relação ao texto acima:
+
+- **§6.7**: `HostKeyAlias` vale como está (ver acima). Uma linha que casa o nome
+  mas cuja chave não dá para usar (`ssh-dss`, `sk-*`) conta como chave conhecida
+  e diferente, ou seja, `Changed` (mais estrito que "ignorar").
+- **§6.11**: além das variantes da tabela existem `Declined { hop }` e
+  `ServerGaveUp { hop }`. O formato exato de `HostKeyChanged` (campos, `Box`) é
+  detalhe de implementação; `DbError::Ssh` guarda um `Box<SshError>`.
+- **§6.10**: `SessionEvent::Connecting` só é emitido para conexões SSH.
+- **§6.3**: `Match final` e `Match canonical` valem como verdadeiros (só há uma
+  passada, que é a final), e `GSSAPIAuthentication yes` não gera aviso.
+- **Testar conexão**: o `Tunnels` descartável tem a própria confiança de host
+  (sessão) e fecha assim que o teste termina.

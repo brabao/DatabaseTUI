@@ -15,7 +15,8 @@ section numbers below refer to it.
 | `clipboard` | Internal clipboard, OSC 52 sequences (1,000,000 base64 byte cap) and the `arboard` system clipboard on its own thread |
 | `sql` | Tolerant lexer (highlighting, per dialect), statement splitting, "statement under the cursor", classification, and the safety rules (`sql::safety`: destructive statements, PostgreSQL statements that cannot run in a transaction, MySQL implicit commits) |
 | `db` | `Driver`/`Session` traits, neutral types, the per-tab session worker (`db::worker`), one file per driver (`sqlite`, `postgres`, `mysql` for MySQL and MariaDB), what the network drivers share (`db::net`) and the transaction tracker (`db::tx`) |
-| `secrets` | Connection passwords: the `Secret` type, the process memory layer and the OS keyring behind `SecretStore` |
+| `secrets` | Database and SSH secrets: the `Secret` type, the process memory layer and the OS keyring behind `SecretStore` |
+| `ssh` | SSH tunnels: `ssh::config` (`ssh_config` resolver), `ssh::known_hosts`, `ssh::auth`, `ssh::keys`, `ssh::hop` (login to a hop, chain, `ProxyCommand`), `ssh::tunnel` (shared tunnels and private sockets), `ssh::prompt` (live questions), `ssh::deadline`, `ssh::env` (`SshEnv`) |
 | `metadata` | Client-side metadata cache per connection and database (`MetaKey`: databases, schemas, tables, columns, keys) |
 | `result` | Paged result set, the result tabs of a run and grid cursor state |
 | `export` | Result serializers (CSV, TSV, JSON, JSON Lines, Markdown, SQL INSERT, HTML, aligned text) and background file exports (`export::job`) |
@@ -324,3 +325,53 @@ offset in the buffer (`Started`), and `Failed` carries the error position relati
 statement: PostgreSQL's `position`, MySQL's `at line N`, SQLite's `sqlite3_error_offset`
 (best effort). The history stores both (with the database), and "go to the error" maps
 them back to the buffer, or searches for the statement when the text moved.
+
+## SSH tunnels (M5)
+
+A connection with an `ssh` block reaches its database through an SSH tunnel that dbtui
+opens itself, on `russh` (no `ssh` binary, except to run a `ProxyCommand`). Everything
+lives under `src/ssh/`.
+
+- **`Tunnels` and `TunnelLease`.** The app owns one `Tunnels`. `Tunnels::lease` returns a
+  `TunnelLease` for a key made of the connection id, its `ssh` block and the database host
+  and port; the lease gives the path of a private Unix socket. The driver connects to that
+  socket as if it were the server (for PostgreSQL the file is named `.s.PGSQL.<port>`; MySQL
+  takes a socket path), and every connection to it is forwarded over its own `direct-tcpip`
+  channel to the database host and port. A tunnel closes a minute after its last lease is
+  dropped, at once on shutdown, and when its SSH connection ends (the lease then says why,
+  and the session reports `ConnectionLost` with `SSH tunnel dropped: …`, so the next run
+  reconnects).
+- **Private socket.** The sockets live in `$XDG_RUNTIME_DIR/databasetui/` (else
+  `<tmp>/databasetui-<uid>/`, or `/tmp/…` when the path would be too long), a directory
+  `0700` that must belong to the user, one `0700` subdirectory per tunnel and process, the
+  socket `0600`. Directories of processes that no longer run are removed at startup, and
+  the tunnel's own directory when it closes.
+- **Single flight.** Concurrent leases for one key wait for the same establishment, which
+  runs in a task of its own: one login, each question asked once, the same error for all.
+  When every waiter gives up, the establishment stops and leaves nothing behind.
+- **Hops.** `ssh::hop::chain` plans the chain from the resolved host (`ProxyJump`, or a
+  `ProxyCommand` whose stdin and stdout carry the SSH stream, started with `sh -c`) and logs
+  in hop by hop over the previous hop's channel; a `Deadline` bounds each network stage and
+  stops counting while a question waits for the user.
+- **Live questions.** Passphrases, passwords, keyboard-interactive answers and unknown host
+  keys go through the `Prompter` trait. The app's `UiPrompter` turns each into a modal and
+  waits for the answer in the task, never on the UI thread; a refusal is a `Declined` error
+  (not a failure) and a wrong answer asks again. Test connection has its own scratch
+  `Tunnels` with its own session-only trust that closes at once.
+- **`SshEnv`.** The home directory, user, config paths, `SSH_AUTH_SOCK` and runtime
+  directory are read once in `main` and injected; no library code reads `HOME`,
+  `SSH_AUTH_SOCK` or `~/.ssh`, so tests use temporary directories (or a fake `HOME`).
+- **Why `config` and `known_hosts` are ours.** No crate resolves `ssh_config` the way
+  OpenSSH does (`Host`/`Match`, `Include`, tokens, precedence) or reads `known_hosts` with
+  hashed names and `@revoked`, and a changed key must be reported with the file and line.
+  `ssh::config::resolve` is a pure function `(alias, overrides, &SshEnv) -> ResolvedHost`
+  with warnings; `ssh::known_hosts` answers `Trusted`, `Unknown`, `Changed` or `Revoked`
+  and appends new keys with one `O_APPEND` write.
+- **`ConnectContext`.** `db::open_session` takes a `ConnectContext` (secrets, tunnels,
+  prompter, progress callback) instead of loose arguments. It leases the tunnel (reporting
+  `ConnectStage::Ssh` per hop, then `Database`), points the driver at the socket and wraps
+  a connect failure through a live tunnel in `DbError::Ssh`. The worker, exports and Test
+  connection all connect through it.
+- **Secrets.** SSH passwords and passphrases follow the connection's `ssh.secrets` mode;
+  only last-hop secrets reach the keyring, those of intermediate hops stay in memory, and
+  keyboard-interactive answers are never kept (see [SECURITY](../SECURITY.md)).
