@@ -872,6 +872,8 @@ pub enum Msg {
     /// `ssh_config`: a keyword that is not supported and would change the
     /// connection (`{keyword}`).
     SshConfigUnsupported,
+    /// A keyword that would change host key checking and is not supported: the connection is refused.
+    SshConfigRefused,
     /// `ssh_config`: an unknown `%` token (`{token}`, `{value}`).
     SshConfigUnknownToken,
     /// `ssh_config`: an environment variable that is not set (`{name}`,
@@ -1758,6 +1760,12 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SshConfigMatchUnsupported) => "Match {criterion} não é suportado; este bloco foi ignorado",
         (Locale::En, Msg::SshConfigUnsupported) => "{keyword} is not supported and is ignored",
         (Locale::PtBr, Msg::SshConfigUnsupported) => "{keyword} não é suportado e foi ignorado",
+        (Locale::En, Msg::SshConfigRefused) => {
+            "{keyword} is not supported yet; the connection is refused (set it to none to proceed)"
+        }
+        (Locale::PtBr, Msg::SshConfigRefused) => {
+            "{keyword} ainda não é suportado; a conexão foi recusada (use none para prosseguir)"
+        }
         (Locale::En, Msg::SshConfigUnknownToken) => "unknown token {token} in {value}",
         (Locale::PtBr, Msg::SshConfigUnknownToken) => "token desconhecido {token} em {value}",
         (Locale::En, Msg::SshConfigUnsetVariable) => "environment variable {name} is not set ({value})",
