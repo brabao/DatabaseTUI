@@ -1710,6 +1710,52 @@ async fn lost_tunnel_reports_reason_and_reconnects() {
     assert_eq!(again.lost_reason(), None);
     ping(&again).await;
     tunnels.shutdown().await;
+    assert!(home.tunnel_dirs().is_empty());
+}
+
+#[tokio::test]
+async fn refused_forward_reason_clears_after_one_that_opens() {
+    let home = Home::short();
+    let (server, _key) = tunnel_server(&home, ServerOpts::default()).await;
+    home.trust(&server);
+    // A database that goes away after the probe, then comes back.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let db = listener.local_addr().unwrap();
+    let serve_db = |listener: tokio::net::TcpListener| {
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (mut r, mut w) = s.split();
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                });
+            }
+        })
+    };
+    let up = serve_db(listener);
+    let tunnels = Tunnels::new(home.env.clone());
+    let cfg = tunnel_config("test", db, PasswordMode::Keyring);
+    let lease = take_lease(&tunnels, &cfg, &secrets(), prompter(vec![]))
+        .await
+        .unwrap();
+    up.abort();
+    let _ = up.await;
+
+    let mut sock = UnixStream::connect(lease.endpoint()).await.unwrap();
+    let mut buf = [0u8; 1];
+    let n = tokio::time::timeout(Duration::from_secs(5), sock.read(&mut buf))
+        .await
+        .expect("the refused connection stays open")
+        .unwrap_or(0);
+    assert_eq!(n, 0);
+    assert!(eventually(|| lease.lost_reason().is_some()).await);
+    let reason = lease.lost_reason().unwrap();
+    assert!(reason.contains(&db.port().to_string()), "{reason}");
+
+    let _up = serve_db(tokio::net::TcpListener::bind(db).await.unwrap());
+    ping(&lease).await;
+    assert_eq!(lease.lost_reason(), None);
+    assert_eq!(server.logins(), 1);
+    tunnels.shutdown().await;
 }
 
 #[tokio::test]
@@ -1854,6 +1900,54 @@ async fn proxycommand_bridges() {
     assert_eq!(server.logins(), 1);
     tunnels.shutdown().await;
     assert!(server.wait_closed(Duration::from_secs(5)).await);
+}
+
+/// Whether `bash` is on the `PATH` (its `/dev/tcp` makes a bridge).
+fn has_bash() -> bool {
+    std::process::Command::new("sh")
+        .args(["-c", "command -v bash"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+#[tokio::test]
+async fn our_host_key_errors_win_over_a_proxycommand_exit() {
+    if !has_bash() {
+        println!("skipped: bash is not on the PATH (ProxyCommand bridge)");
+        return;
+    }
+    let home = Home::short();
+    let (server, key) = tunnel_server(&home, ServerOpts::default()).await;
+    let echo = echo_server().await;
+    let tunnels = Tunnels::new(home.env.clone());
+    let s = secrets();
+    // A bridge that exits with 1 as soon as its stdin closes, like
+    // `ssh -W` does once the session above it ends.
+    let bridge =
+        "  ProxyCommand bash -c 'exec 3<>/dev/tcp/%h/%p; cat <&3 & cat >&3; kill $!; exit 1'\n";
+    home.config(&host_block("test", &server, &key, bridge));
+    let cfg = tunnel_config("test", echo, PasswordMode::Keyring);
+
+    let err = take_lease(&tunnels, &cfg, &s, prompter(vec![PromptAnswer::Declined]))
+        .await
+        .err();
+    assert_eq!(err, Some(SshError::HostKeyRejected { hop: hop(&server) }));
+
+    // The bridge itself works.
+    let lease = take_lease(&tunnels, &cfg, &s, prompter(vec![PromptAnswer::Trust]))
+        .await
+        .unwrap();
+    ping(&lease).await;
+    drop(lease);
+    tunnels.shutdown().await;
+
+    let name = format!("[127.0.0.1]:{}", server.port());
+    std::fs::remove_file(home.known_hosts()).unwrap();
+    known_hosts::append(&home.known_hosts(), &name, ed25519(99).public_key(), false).unwrap();
+    match take_lease(&tunnels, &cfg, &s, prompter(vec![])).await {
+        Err(SshError::HostKeyChanged { hop: h, .. }) => assert_eq!(h, hop(&server)),
+        other => panic!("{:?}", other.err()),
+    }
 }
 
 #[tokio::test]
@@ -2015,7 +2109,6 @@ async fn cancel_while_prompting_stops() {
         .await
         .expect("the question stays open");
     assert!(server.wait_closed(Duration::from_secs(5)).await);
-    assert!(home.tunnel_dirs().is_empty());
     assert_eq!(server.logins(), 0);
 
     // Nothing was left behind: the next lease asks again and works.

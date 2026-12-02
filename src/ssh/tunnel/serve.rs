@@ -11,8 +11,8 @@ use tokio::task::JoinSet;
 use super::socket::Stream;
 use super::{lock, Established, Manager, Shared};
 use crate::i18n::{tr, trf, Msg};
-use crate::ssh::hop::Login;
-use crate::ssh::SshError;
+use crate::ssh::hop::{timed_out, Login};
+use crate::ssh::{HopLabel, SshError};
 
 /// How long closing waits for each server to take its goodbye.
 const GOODBYE: Duration = Duration::from_secs(1);
@@ -40,22 +40,33 @@ enum End {
     Lost,
 }
 
-/// Serves the tunnel until it closes, then closes it: no new lease, its
-/// slot forgotten, every forwarded connection dropped, goodbye to the
-/// servers (unless they are gone), the socket directory removed.
+/// Serves the tunnel until it closes, then closes it: no new lease, every
+/// forwarded connection dropped, goodbye to the servers (unless they are
+/// gone), the socket directory removed, and only then its slot forgotten.
 pub(super) async fn serve(s: Served, est: Established) {
     let Established {
         logins,
         listener,
         dir,
         summary,
+        limit,
         ..
     } = est;
     let logins: Vec<Arc<Login>> = logins.into_iter().map(Arc::new).collect();
-    let Some(last) = logins.last().cloned() else {
+    let (Some(last), Some(last_hop)) = (logins.last().cloned(), summary.hops.last().cloned())
+    else {
         // Invariant: a chain has at least one hop.
         return;
     };
+    let target = Target {
+        last,
+        hop: last_hop,
+        limit,
+        db_host: s.db_host.clone(),
+        db_port: s.db_port,
+        tunnel: s.tunnel.clone(),
+    };
+    let target = Arc::new(target);
     let mut ended = JoinSet::new();
     for login in &logins {
         let mut rx = login.ended();
@@ -76,13 +87,7 @@ pub(super) async fn serve(s: Served, est: Established) {
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
-                    forwards.spawn(forward(
-                        last.clone(),
-                        stream,
-                        s.db_host.clone(),
-                        s.db_port,
-                        s.tunnel.clone(),
-                    ));
+                    forwards.spawn(forward(target.clone(), stream));
                 }
                 // Out of descriptors and the like: try again shortly.
                 Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
@@ -99,12 +104,11 @@ pub(super) async fn serve(s: Served, est: Established) {
             }
         }
     };
+    // No new lease from here on; a caller finding the slot closed starts
+    // another tunnel (and keeps this task for shutdown to wait for).
     lock(&s.tunnel.life).closed = true;
-    if let Some(m) = s.manager.upgrade() {
-        m.remove(s.id);
-    }
     if let End::Lost = end {
-        s.tunnel.set_lost(lost_reason(&logins, &summary.hops));
+        s.tunnel.set_dead(lost_reason(&logins, &summary.hops));
     }
     drop(listener);
     forwards.abort_all();
@@ -114,9 +118,13 @@ pub(super) async fn serve(s: Served, est: Established) {
             let _ = tokio::time::timeout(GOODBYE, login.disconnect()).await;
         }
     }
-    drop(last);
+    drop(target);
     drop(logins);
     drop(dir);
+    // Forgotten last, once clean: until then shutdown can wait for it.
+    if let Some(m) = s.manager.upgrade() {
+        m.remove(s.id);
+    }
 }
 
 /// Sleeps until `at`; never wakes without one.
@@ -129,7 +137,7 @@ async fn sleep_until(at: Option<tokio::time::Instant>) {
 
 /// Why the tunnel went down: the first hop (closest to us) that ended
 /// with a reason, `{hop}: {reason}`.
-fn lost_reason(logins: &[Arc<Login>], hops: &[crate::ssh::HopLabel]) -> String {
+fn lost_reason(logins: &[Arc<Login>], hops: &[HopLabel]) -> String {
     let first = logins
         .iter()
         .zip(hops)
@@ -141,29 +149,43 @@ fn lost_reason(logins: &[Arc<Login>], hops: &[crate::ssh::HopLabel]) -> String {
     }
 }
 
-/// Forwards one connection to the database over a new channel of the last
-/// hop. A refused channel closes the connection and is kept as the reason
-/// the driver will show.
-async fn forward(
+/// Where forwarded connections go, and through what.
+struct Target {
+    /// The last hop.
     last: Arc<Login>,
-    mut stream: Stream,
+    hop: HopLabel,
+    /// The limit for opening a channel (the hop's step limit).
+    limit: Duration,
     db_host: String,
     db_port: u16,
     tunnel: Arc<Shared>,
-) {
-    match last.open_direct(&db_host, db_port).await {
-        Ok(channel) => {
+}
+
+/// Forwards one connection to the database over a new channel of the last
+/// hop, opened within the hop's step limit. A channel that cannot be
+/// opened closes the connection and is kept as the reason the driver will
+/// show, until a later one opens.
+async fn forward(t: Arc<Target>, mut stream: Stream) {
+    let opened = tokio::time::timeout(t.limit, t.last.open_direct(&t.db_host, t.db_port)).await;
+    match opened {
+        Ok(Ok(channel)) => {
+            t.tunnel.forward_opened();
             let mut channel = channel.into_stream();
             let _ = tokio::io::copy_bidirectional(&mut stream, &mut channel).await;
         }
-        Err(russh::Error::ChannelOpenFailure(failure)) => tunnel.set_lost(
+        Ok(Err(russh::Error::ChannelOpenFailure(failure))) => t.tunnel.set_forward_failed(
             SshError::ForwardRefused {
-                db_host,
-                db_port,
+                db_host: t.db_host.clone(),
+                db_port: t.db_port,
                 reason: failure.description().to_owned(),
             }
             .localized(),
         ),
-        Err(e) => tunnel.set_lost(trf(Msg::SshConnectionClosed, &[("msg", &e)])),
+        Ok(Err(e)) => t
+            .tunnel
+            .set_forward_failed(trf(Msg::SshConnectionClosed, &[("msg", &e)])),
+        Err(_) => t
+            .tunnel
+            .set_forward_failed(timed_out(&t.hop, t.limit).localized()),
     }
 }

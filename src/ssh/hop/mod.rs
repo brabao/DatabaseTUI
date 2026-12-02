@@ -570,9 +570,13 @@ pub(crate) async fn connect_hop(
     let result = deadline
         .run(client::connect_stream(config, stream, handler))
         .await;
-    if result.as_ref().is_ok_and(|r| r.is_err()) {
-        // A `ProxyCommand` that exited explains the failure better than
-        // the broken pipe the handshake saw.
+    // A `ProxyCommand` that failed explains a broken transport better
+    // than the broken pipe the handshake saw. Only then: our own errors
+    // (a changed host key, a declined one, a server that gave up while the
+    // user was asked) always win, and a command ending once its stdin
+    // closed is their consequence, not their cause.
+    let transport_broke = matches!(&result, Ok(Err(HopError::Russh(_))) if !state.lock().prompted);
+    if transport_broke {
         if let Some(e) = match proxy.as_mut() {
             Some(p) => p.exit_error(hop).await,
             None => None,

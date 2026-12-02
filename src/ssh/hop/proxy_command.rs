@@ -19,6 +19,9 @@ use crate::ssh::{HopLabel, SshError};
 /// Constraints).
 const STDERR_LINES: usize = 20;
 
+/// The bytes kept of each stderr line.
+const STDERR_LINE_BYTES: usize = 4096;
+
 /// How long a failed handshake waits for the command to exit and for its
 /// last stderr lines: a command that exits is usually already gone.
 const EXIT_WAIT: Duration = Duration::from_millis(500);
@@ -77,13 +80,18 @@ impl ProxyCommand {
         ))
     }
 
-    /// The [`SshError::ProxyCommand`] for a command that has exited (it
-    /// may take [`EXIT_WAIT`] to do so); `None` while it still runs.
+    /// The [`SshError::ProxyCommand`] for a command that has failed: exited
+    /// with a code other than 0 or without one (a signal). It may take
+    /// [`EXIT_WAIT`] to exit; `None` while it still runs or when it exited
+    /// with 0.
     pub(super) async fn exit_error(&mut self, hop: &HopLabel) -> Option<SshError> {
         let status = match tokio::time::timeout(EXIT_WAIT, self.child.wait()).await {
             Ok(Ok(status)) => status,
             Ok(Err(_)) | Err(_) => return None,
         };
+        if status.success() {
+            return None;
+        }
         // Its last words: stderr closes with the process (unless a child
         // of it keeps it open).
         let _ = tokio::time::timeout(EXIT_WAIT, &mut self.reader).await;
@@ -107,24 +115,44 @@ impl Drop for ProxyCommand {
 }
 
 /// Reads `err` line by line until it closes, keeping the last
-/// [`STDERR_LINES`] lines (not UTF-8 is replaced).
+/// [`STDERR_LINES`] lines, each cut to [`STDERR_LINE_BYTES`] (not UTF-8 is
+/// replaced). Memory stays bounded however long a line is.
 async fn keep_last_lines(err: ChildStderr, lines: Arc<Mutex<VecDeque<String>>>) {
     let mut reader = BufReader::new(err);
-    let mut buf = Vec::new();
+    let mut line: Vec<u8> = Vec::new();
     loop {
-        buf.clear();
-        match reader.read_until(b'\n', &mut buf).await {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {
-                let line = String::from_utf8_lossy(&buf);
-                let mut kept = lock(&lines);
-                if kept.len() == STDERR_LINES {
-                    kept.pop_front();
+        let chunk = match reader.fill_buf().await {
+            Ok([]) | Err(_) => {
+                if !line.is_empty() {
+                    keep(&lines, &line);
                 }
-                kept.push_back(line.trim_end_matches(['\n', '\r']).to_owned());
+                return;
             }
+            Ok(chunk) => chunk,
+        };
+        let (part, end) = match chunk.iter().position(|&b| b == b'\n') {
+            Some(i) => (&chunk[..i], Some(i + 1)),
+            None => (chunk, None),
+        };
+        let room = STDERR_LINE_BYTES.saturating_sub(line.len());
+        line.extend_from_slice(&part[..part.len().min(room)]);
+        let used = end.unwrap_or(chunk.len());
+        reader.consume(used);
+        if end.is_some() {
+            keep(&lines, &line);
+            line.clear();
         }
     }
+}
+
+/// Keeps `line` as the newest of the last [`STDERR_LINES`].
+fn keep(lines: &Mutex<VecDeque<String>>, line: &[u8]) {
+    let text = String::from_utf8_lossy(line);
+    let mut kept = lock(lines);
+    if kept.len() == STDERR_LINES {
+        kept.pop_front();
+    }
+    kept.push_back(text.trim_end_matches('\r').to_owned());
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -171,6 +199,28 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn long_lines_are_cut_and_success_is_no_error() {
+        let (mut p, _s) = ProxyCommand::spawn(
+            "head -c 100000 /dev/zero | tr '\\0' x >&2; echo >&2; echo tail >&2; exit 2",
+            &hop(),
+        )
+        .unwrap();
+        match p.exit_error(&hop()).await {
+            Some(SshError::ProxyCommand { status, stderr, .. }) => {
+                assert_eq!(status, Some(2));
+                let lines: Vec<&str> = stderr.lines().collect();
+                assert_eq!(lines.len(), 2);
+                assert_eq!(lines[0].len(), STDERR_LINE_BYTES);
+                assert!(lines[0].bytes().all(|b| b == b'x'));
+                assert_eq!(lines[1], "tail");
+            }
+            other => panic!("{other:?}"),
+        }
+        let (mut p, _s) = ProxyCommand::spawn("echo bye >&2; exit 0", &hop()).unwrap();
+        assert_eq!(p.exit_error(&hop()).await, None);
     }
 
     #[tokio::test]

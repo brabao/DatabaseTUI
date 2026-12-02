@@ -133,6 +133,11 @@ fn tunnel_pid(name: &str) -> Option<u32> {
 /// Whether process `pid` runs: `/proc/<pid>` where `/proc` exists (Linux),
 /// else `kill -0` (macOS). When that cannot be told, it is taken as
 /// running (nothing is removed).
+///
+/// Caveat: pids are those of this process's PID namespace. A process of
+/// the same user in another namespace (a container) that shares the socket
+/// root looks dead from here, and its tunnel directory would be removed;
+/// a pid reused by an unrelated process keeps a leftover (harmless).
 fn alive(pid: u32) -> bool {
     let proc = Path::new("/proc");
     if proc.join("self").exists() {
@@ -163,11 +168,21 @@ pub(super) struct TunnelDir {
 
 impl TunnelDir {
     /// Makes a new tunnel directory (`0700`) under `root`.
+    /// A name already taken (left by an earlier process with the same
+    /// pid) is skipped.
     pub(super) fn create(root: &Path) -> Result<TunnelDir, SshError> {
-        let n = NEXT_TUNNEL.fetch_add(1, Ordering::Relaxed);
-        let path = root.join(format!("t{}-{n}", std::process::id()));
-        make_dir(&path)?;
-        Ok(TunnelDir { path })
+        let mut tries = 0;
+        loop {
+            let n = NEXT_TUNNEL.fetch_add(1, Ordering::Relaxed);
+            let path = root.join(format!("t{}-{n}", std::process::id()));
+            match make_dir(&path) {
+                Ok(()) => return Ok(TunnelDir { path }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 100 => {
+                    tries += 1;
+                }
+                Err(e) => return Err(local(&path, e.to_string())),
+            }
+        }
     }
 
     /// The directory.
@@ -213,17 +228,14 @@ impl Drop for TunnelDir {
 }
 
 #[cfg(unix)]
-fn make_dir(path: &Path) -> Result<(), SshError> {
+fn make_dir(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(path)
-        .map_err(|e| local(path, e.to_string()))
+    std::fs::DirBuilder::new().mode(0o700).create(path)
 }
 
 #[cfg(not(unix))]
-fn make_dir(_path: &Path) -> Result<(), SshError> {
-    Err(SshError::Unsupported("SSH tunnels need Unix sockets"))
+fn make_dir(_path: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 
 /// Stand-ins where there are no Unix sockets: [`TunnelDir::listen`]
@@ -250,6 +262,21 @@ pub(super) use stub::{Listener, Stream};
 pub(super) mod tests {
     use super::*;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    /// A pid no process has: above `pid_max` where it can be read, else
+    /// one of a child that was spawned and reaped.
+    pub(crate) fn dead_pid() -> u32 {
+        if let Some(max) = std::fs::read_to_string("/proc/sys/kernel/pid_max")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+        {
+            return max + 1;
+        }
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    }
 
     /// A temporary directory under `/tmp`, so the paths stay short on
     /// macOS too (its `TMPDIR` alone takes about 50 bytes).
@@ -332,14 +359,14 @@ pub(super) mod tests {
     fn leftovers_of_dead_processes_are_removed() {
         let d = tempfile::tempdir().unwrap();
         let root = d.path();
-        let dead = root.join("t999999-1");
+        let dead = root.join(format!("t{}-1", dead_pid()));
         std::fs::create_dir(&dead).unwrap();
         std::fs::write(dead.join(".s.PGSQL.5432"), "").unwrap();
         let mine = root.join(format!("t{}-7", std::process::id()));
         std::fs::create_dir(&mine).unwrap();
         let other = root.join("notes");
         std::fs::create_dir(&other).unwrap();
-        let file = root.join("t999998-2");
+        let file = root.join(format!("t{}-2", dead_pid()));
         std::fs::write(&file, "").unwrap();
         remove_leftovers(root);
         assert!(!dead.exists());
@@ -362,6 +389,21 @@ pub(super) mod tests {
         assert_eq!(mode(&path), 0o700);
         drop(dir);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn tunnel_dir_skips_names_already_taken() {
+        let d = tempfile::tempdir().unwrap();
+        let next = NEXT_TUNNEL.load(Ordering::Relaxed);
+        let taken: Vec<PathBuf> = (next..next + 3)
+            .map(|n| d.path().join(format!("t{}-{n}", std::process::id())))
+            .collect();
+        for t in &taken {
+            std::fs::create_dir(t).unwrap();
+        }
+        let dir = TunnelDir::create(d.path()).unwrap();
+        assert!(!taken.contains(&dir.path().to_path_buf()));
+        assert!(dir.path().is_dir());
     }
 
     #[test]
