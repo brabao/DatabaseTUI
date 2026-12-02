@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs the network integration tests (tests/net_*.rs) against the database
-# and SSH servers of compose.yaml (images built by the first `up`).
+# and SSH servers of compose.yaml.
 #
 #   scripts/it.sh [--down] [service...]
 #
@@ -9,10 +9,15 @@
 # services named here (DBTUI_IT_SERVICES). The containers keep running for
 # the next run unless --down is given (which also removes their volumes).
 # Exits with the status of `cargo test`. Runs on bash 3.2 (macOS).
+#
+# `up --build` rebuilds the test images (the sshd one) on every run, so
+# changes to tests/docker/sshd are picked up; unchanged layers come from the
+# cache. The first time needs network access, to pull the base images and
+# to install packages in the sshd image.
 set -euo pipefail
 
 usage() {
-  sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 down=0
@@ -41,7 +46,7 @@ if [ ${#services[@]} -eq 0 ]; then
   services=($(docker compose config --services))
 fi
 
-if ! docker compose up -d --wait "${services[@]}"; then
+if ! docker compose up -d --wait --build "${services[@]}"; then
   echo "it.sh: services did not become healthy; their logs follow" >&2
   docker compose logs --no-color --tail 100 "${services[@]}" >&2 || true
   exit 1
