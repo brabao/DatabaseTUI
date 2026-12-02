@@ -53,7 +53,163 @@ const CHAR: i64 = 1;
 const CONSECUTIVE: i64 = 16;
 const WORD_START: i64 = 10;
 const CANDIDATE_START: i64 = 15;
+/// Bonus for a lowercase-to-uppercase transition in the original candidate.
+/// Slightly above [`WORD_START`] + a one-char gap so that `ci` prefers the
+/// two humps of `customerId` over the consecutive run in `cityname`.
+const CAMEL_START: i64 = 20;
 const EXACT: i64 = 10_000;
+
+/// Sentinel for "no alignment ends here" in the scoring table.
+const NONE: i64 = i64::MIN;
+
+/// Reusable fuzzy matcher: folds the query once and keeps its working
+/// buffers between candidates, so scoring a long list allocates nothing per
+/// candidate.
+///
+/// Besides the bonuses of [`score`], a lowercase-to-uppercase transition in
+/// the original candidate (`customerId`) counts as a word start.
+#[derive(Debug, Clone)]
+pub struct Matcher {
+    query: Vec<char>,
+    /// Folded candidate.
+    cand: Vec<char>,
+    /// For each folded candidate char, the char index in the original.
+    origin: Vec<usize>,
+    /// Word-start bonus (plus the base gain) per folded candidate char.
+    gain: Vec<i64>,
+    /// Scoring table, `query.len() * cand.len()`, row-major.
+    table: Vec<i64>,
+    /// Predecessor column for each table cell.
+    back: Vec<u32>,
+}
+
+impl Matcher {
+    /// Builds a matcher for `query` (folded; may be empty).
+    pub fn new(query: &str) -> Matcher {
+        Matcher {
+            query: fold(query).chars().collect(),
+            cand: Vec::new(),
+            origin: Vec::new(),
+            gain: Vec::new(),
+            table: Vec::new(),
+            back: Vec::new(),
+        }
+    }
+
+    /// Whether the query is empty (and so matches every candidate).
+    pub fn is_empty(&self) -> bool {
+        self.query.is_empty()
+    }
+
+    /// Scores the candidate; see [`score`].
+    pub fn score(&mut self, candidate: &str) -> Option<u32> {
+        self.run(candidate, false).map(|(s, _)| s)
+    }
+
+    /// Like [`Matcher::score`], plus the char indices (in the original
+    /// `candidate`) of the best alignment, ascending.
+    pub fn positions(&mut self, candidate: &str) -> Option<(u32, Vec<usize>)> {
+        self.run(candidate, true)
+    }
+
+    fn run(&mut self, candidate: &str, want_positions: bool) -> Option<(u32, Vec<usize>)> {
+        let n = self.query.len();
+        if n == 0 {
+            return Some((0, Vec::new()));
+        }
+        self.cand.clear();
+        self.origin.clear();
+        self.gain.clear();
+        let mut prev_lower = false;
+        for (i, ch) in candidate.chars().enumerate() {
+            let camel = prev_lower && ch.is_uppercase();
+            prev_lower = ch.is_lowercase();
+            let mut first = true;
+            for lc in ch.to_lowercase() {
+                self.cand.push(base(lc));
+                self.origin.push(i);
+                // Only the first folded char of an original char can start
+                // a camelCase word.
+                self.gain.push(if first && camel { CAMEL_START } else { 0 });
+                first = false;
+            }
+        }
+        let m = self.cand.len();
+        if n > m {
+            return None;
+        }
+        for j in 0..m {
+            let mut g = CHAR + self.gain[j];
+            if j == 0 {
+                g += CANDIDATE_START + WORD_START;
+            } else if !self.cand[j - 1].is_alphanumeric() {
+                g += WORD_START;
+            }
+            self.gain[j] = g;
+        }
+        self.table.clear();
+        self.table.resize(n * m, NONE);
+        self.back.clear();
+        self.back.resize(n * m, 0);
+        for j in 0..m {
+            if self.cand[j] == self.query[0] {
+                self.table[j] = self.gain[j];
+            }
+        }
+        for qi in 1..n {
+            let (done, rest) = self.table.split_at_mut(qi * m);
+            let prev = &done[(qi - 1) * m..];
+            let row = &mut rest[..m];
+            // Best of `prev[..j - 1]` so far, as (score, column).
+            let mut top: (i64, u32) = (NONE, 0);
+            for j in 1..m {
+                if j >= 2 && prev[j - 2] > top.0 {
+                    top = (prev[j - 2], (j - 2) as u32);
+                }
+                if self.cand[j] != self.query[qi] {
+                    continue;
+                }
+                let mut pick = top;
+                if prev[j - 1] != NONE && prev[j - 1] + CONSECUTIVE > pick.0 {
+                    pick = (prev[j - 1] + CONSECUTIVE, (j - 1) as u32);
+                }
+                if pick.0 != NONE {
+                    row[j] = pick.0 + self.gain[j];
+                    self.back[qi * m + j] = pick.1;
+                }
+            }
+        }
+        let last = &self.table[(n - 1) * m..];
+        let mut end = 0;
+        let mut best = NONE;
+        for (j, &v) in last.iter().enumerate() {
+            if v > best {
+                best = v;
+                end = j;
+            }
+        }
+        if best == NONE {
+            return None;
+        }
+        if self.query == self.cand {
+            best += EXACT;
+        }
+        // Prefer shorter candidates among equals.
+        best -= (m - n).min(200) as i64 / 4;
+        let score = u32::try_from(best.max(0)).unwrap_or(u32::MAX);
+        let mut positions = Vec::new();
+        if want_positions {
+            let mut j = end;
+            for qi in (0..n).rev() {
+                positions.push(self.origin[j]);
+                j = self.back[qi * m + j] as usize;
+            }
+            positions.reverse();
+            positions.dedup();
+        }
+        Some((score, positions))
+    }
+}
 
 /// Scores `query` against `candidate`: `Some` when the folded query is a
 /// subsequence of the folded candidate (an empty query always matches with
@@ -61,52 +217,7 @@ const EXACT: i64 = 10_000;
 /// start of the candidate or of a word and matching consecutive characters
 /// earn bonuses, and an exact (folded) match outscores everything else.
 pub fn score(query: &str, candidate: &str) -> Option<u32> {
-    let q: Vec<char> = fold(query).chars().collect();
-    if q.is_empty() {
-        return Some(0);
-    }
-    let c: Vec<char> = fold(candidate).chars().collect();
-    if q.len() > c.len() {
-        return None;
-    }
-    let gain = |j: usize| {
-        let mut g = CHAR;
-        if j == 0 {
-            g += CANDIDATE_START + WORD_START;
-        } else if !c[j - 1].is_alphanumeric() {
-            g += WORD_START;
-        }
-        g
-    };
-    // best[j]: best score with the current query char matched at candidate
-    // position j.
-    let mut best: Vec<Option<i64>> = (0..c.len())
-        .map(|j| (c[j] == q[0]).then(|| gain(j)))
-        .collect();
-    for &qc in &q[1..] {
-        let mut next = vec![None; c.len()];
-        for j in 1..c.len() {
-            if c[j] != qc {
-                continue;
-            }
-            let mut top: Option<i64> = None;
-            for (k, prev) in best.iter().enumerate().take(j) {
-                if let Some(p) = prev {
-                    let s = p + if k + 1 == j { CONSECUTIVE } else { 0 };
-                    top = Some(top.map_or(s, |t| t.max(s)));
-                }
-            }
-            next[j] = top.map(|t| t + gain(j));
-        }
-        best = next;
-    }
-    let mut s = best.into_iter().flatten().max()?;
-    if q == c {
-        s += EXACT;
-    }
-    // Prefer shorter candidates among equals.
-    s -= (c.len() - q.len()).min(200) as i64 / 4;
-    Some(u32::try_from(s.max(0)).unwrap_or(u32::MAX))
+    Matcher::new(query).score(candidate)
 }
 
 /// Indices of the `items` that match `query`, best score first; ties keep
@@ -155,6 +266,53 @@ mod tests {
             vec![1]
         );
         assert_eq!(rank("", ["a", "b"]), vec![0, 1]);
+    }
+
+    #[test]
+    fn custid_matches_customer_id() {
+        let a = score("custid", "customer_id").expect("matches");
+        assert!(Some(a) > score("custid", "custodian_kind_id"));
+    }
+
+    #[test]
+    fn camel_case_word_starts() {
+        assert!(score("ci", "customerId") > score("ci", "cityname"));
+    }
+
+    #[test]
+    fn positions_are_char_indices() {
+        let (s, p) = Matcher::new("nm").positions("nome_ção_m").expect("matches");
+        assert_eq!(p, vec![0, 9]);
+        assert_eq!(Some(s), score("nm", "nome_ção_m"));
+        let (_, p) = Matcher::new("cm").positions("ção_m").expect("matches");
+        assert_eq!(p, vec![0, 4]);
+        assert_eq!(Matcher::new("").positions("x"), Some((0, vec![])));
+        assert!(Matcher::new("").is_empty());
+    }
+
+    #[test]
+    fn matcher_equals_free_score() {
+        let pairs = [
+            ("rs", "Run statement"),
+            ("xyz", "Run"),
+            ("", "x"),
+            ("conexao", "Escolher conexão"),
+            ("con", "Choose connection"),
+            ("con", "Second option"),
+            ("save", "Save"),
+            ("save", "Save as"),
+            ("new", "New console"),
+        ];
+        let mut m;
+        for (q, c) in pairs {
+            m = Matcher::new(q);
+            assert_eq!(m.score(c), score(q, c), "{q} / {c}");
+        }
+        // One matcher reused across candidates gives the same answers.
+        let mut m = Matcher::new("con");
+        for (_, c) in pairs {
+            assert_eq!(m.score(c), score("con", c), "{c}");
+        }
     }
 
     #[test]
