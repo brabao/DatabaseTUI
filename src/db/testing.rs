@@ -620,6 +620,13 @@ impl Session for FakeSession {
         result
     }
 
+    /// A cancel that reaches the session before `execute` started is wiped
+    /// by `execute` (a statement begins uncancelled), like an interrupt
+    /// that comes too early: the worker repeats it.
+    fn cancel_retry(&self) -> Option<std::time::Duration> {
+        Some(std::time::Duration::from_millis(20))
+    }
+
     fn cancel_handle(&self) -> CancelHandle {
         let cancel = self.cancel.clone();
         CancelHandle::new(move || {
