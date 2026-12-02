@@ -78,6 +78,31 @@ docker compose up -d --wait pg18
 DBTUI_IT=1 DBTUI_IT_SERVICES=pg18 cargo test --test net_pg cancel
 ```
 
+### SSH tests
+
+- **Services.** `ssh-bastion` (published on `127.0.0.1:2222`) and `ssh-inner` (not
+  published) are OpenSSH on Alpine (`tests/docker/sshd`), user `dbtui`, password or key.
+  The keys in `tests/fixtures/ssh` are **test-only**: they are public, protect nothing and
+  must never be used anywhere else. Their host key is fixed so a restarted server keeps it.
+- **In-process server.** `tests/common/ssh_server.rs` is a small `russh` server for the
+  cases a real `sshd` cannot give on demand: a refused forward, a hang-up, keyboard-
+  interactive rounds, a changed host key. `tests/ssh_tunnel.rs` runs the tunnel against it
+  without Docker; `tests/net_ssh.rs` runs against the compose servers.
+- **A real alias without touching `~/.ssh`.** Use a fake `HOME`:
+
+  ```sh
+  H=$(mktemp -d); mkdir -m 700 $H/.ssh
+  cp tests/fixtures/ssh/id_ed25519 $H/.ssh/id && chmod 600 $H/.ssh/id
+  : > $H/.ssh/known_hosts
+  printf 'Host bast\n  HostName 127.0.0.1\n  Port 2222\n  User dbtui\n  IdentityFile %s/.ssh/id\n  UserKnownHostsFile %s/.ssh/known_hosts\n  LocalForward 33306 mysql84:3306\n' $H $H > $H/.ssh/config
+  docker compose up -d --wait ssh-bastion mysql84
+  HOME=$H DATABASETUI_HOME=$(mktemp -d) SSH_AUTH_SOCK= cargo run --release
+  ```
+
+  Then create a MySQL connection with the tunnel on and `bast` as SSH host: the form fills
+  Host and Port from the `LocalForward`, `Ctrl+T` asks about the unknown host key (`y`), and
+  `docker compose restart ssh-bastion` makes the next run say `SSH tunnel dropped`.
+
 ### Adding a server to the matrix
 
 1. Add a service to `compose.yaml` from the `x-postgres`, `x-mysql` or `x-mariadb`

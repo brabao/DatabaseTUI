@@ -3,9 +3,9 @@
 A fast terminal database client with a DataGrip-like workflow, written in Rust with
 [ratatui](https://ratatui.rs). The binary is called `dbtui`.
 
-> **Status: early development — milestone M4 (PostgreSQL, MySQL and MariaDB).**
-> Network databases, transactions and production safeguards on top of the SQLite
-> foundation (M1), the productivity features (M2) and the vim keymap (M3).
+> **Status: early development — milestone M5 (SSH tunnel).**
+> SSH tunnels on top of the network databases, transactions and production safeguards
+> (M4), the SQLite foundation (M1), the productivity features (M2) and the vim keymap (M3).
 
 Available now:
 
@@ -36,8 +36,11 @@ Available now:
 - **Safety (M4):** production connections marked with a red `●` that confirm
   destructive statements before running them, and database errors with their line and
   column ("go to the error" from the Output).
+- **SSH tunnel (M5):** reach a database through a bastion (or a chain of them) using your
+  `~/.ssh/config`, ssh-agent or key files, with host-key confirmation and passwords asked
+  in the app. See [SSH tunnels](#ssh-tunnels).
 
-Upcoming: SSH tunnels, autocomplete and snippets, EXPLAIN and SQL formatting. See the
+Upcoming: autocomplete and snippets, EXPLAIN and SQL formatting. See the
 roadmap below.
 
 Also available in: [Português (Brasil)](docs/README.pt-BR.md).
@@ -222,6 +225,9 @@ and `d` deletes it. In the form, `Tab` / `↓` and `Shift+Tab` / `↑` move betw
 | Database | The database to open (PostgreSQL) or the default schema (MySQL, MariaDB); empty means the server's default |
 | TLS | `disable`; `prefer` (default: TLS when the server offers it, plain otherwise); `require` (TLS, the certificate is not checked); `verify-ca` (the certificate must be signed by a trusted CA); `verify-full` (also the host name) |
 | CA | Only with `verify-ca` / `verify-full`: a PEM file trusted in addition to the system's roots |
+| SSH tunnel | Network engines: `off` (default) or `on`; see [SSH tunnels](#ssh-tunnels) |
+| SSH host, SSH user, SSH port, SSH key | With the tunnel on: an `ssh_config` alias or a host name, and optional overrides of what `~/.ssh/config` says |
+| SSH secrets | `keyring` (default), `ask` or `none`: where SSH passwords and key passphrases are kept |
 | Production | Marks the connection as production (see [Production connections](#production-connections)) |
 | Transactions | `default` (manual on production connections, autocommit otherwise), `auto` or `manual` |
 
@@ -289,9 +295,101 @@ transaction back.
 If the connection drops (the server restarted, the network failed), the tab is free
 again, the message says when an open transaction was lost, and the next run reconnects.
 
-**SSH tunnels** arrive in M5. Until then, open one with `ssh` and point the connection at
-it, for example `ssh -N -L 15432:db.internal:5432 me@bastion` and then host `127.0.0.1`,
-port `15432`.
+### SSH tunnels
+
+Turn on **SSH tunnel** in the connection form (PostgreSQL, MySQL and MariaDB; SQLite is a
+local file) to reach a database that only a bastion host can see. dbtui opens the SSH
+connection itself, in the background (no `ssh` binary is needed, except for a
+`ProxyCommand`), and the database driver talks to a private Unix socket that the tunnel
+forwards to the database host and port of the form. The tunnel is shared by every tab and
+session of the same saved connection and closes after about a minute without use.
+
+In `connections.toml` the tunnel is a sub-table of the connection:
+
+```toml
+[[connection]]
+id = "orders"
+name = "orders"
+kind = "postgres"
+host = "db.internal"        # the database host, as seen from the bastion
+port = 5432
+user = "app"
+
+[connection.ssh]
+host = "bastion-prod"       # an alias of ~/.ssh/config, or a host name / IP
+# user = "me"               # optional: overrides ~/.ssh/config
+# port = 22022
+# identity_file = "~/.ssh/id_ed25519"
+secrets = "keyring"         # keyring | ask | none (SSH passwords and passphrases)
+```
+
+**Precedence**, as in `ssh -l user -p port -i key alias`: a field filled in the form, then
+`~/.ssh/config`, then `/etc/ssh/ssh_config`, then OpenSSH's defaults (port 22, your local
+user, `~/.ssh/id_{rsa,ecdsa,ecdsa_sk,ed25519,ed25519_sk}`). A key given in the form is
+tried before the `IdentityFile` lines. The form shows what `~/.ssh/config` gives for each
+empty field, and the jump hosts, while you type. The config is read again for every new
+tunnel, so editing it needs no restart.
+
+**LocalForward.** If the alias has a `LocalForward 33306 db.internal:3306`, the form
+offers its target as Host and Port of the database (once, until you change them), because
+that is the address the bastion sees. The forward itself is never opened.
+
+**What is read from `~/.ssh/config`.** `Host` patterns (`*`, `?`, `!`), `Match` with
+`all`, `host`, `originalhost`, `user` and `localuser` (`final` and `canonical` count as
+true), `Include` (globs, up to 16 levels) and the tokens `%%`, `%h`, `%p`, `%r`, `%u`,
+`%n`, `%d`, `%l`, `%L`, `%i`, `%k` and `%j` where OpenSSH accepts them, plus `~` and
+`${VAR}`. The first value wins; `IdentityFile` and `CertificateFile` accumulate.
+
+| Group | Keywords |
+|---|---|
+| Destination | `HostName`, `Port`, `User`, `HostKeyAlias` |
+| Keys | `IdentityFile`, `CertificateFile`, `IdentitiesOnly`, `IdentityAgent`, `AddKeysToAgent` (ignored: dbtui never adds keys to the agent) |
+| Methods | `PubkeyAuthentication`, `KbdInteractiveAuthentication`, `PasswordAuthentication`, `PreferredAuthentications`, `BatchMode`, `NumberOfPasswordPrompts` |
+| Jumps | `ProxyJump` (a chain, `user@host:port`, or `none`), `ProxyCommand` (run with `sh -c`; `none` turns it off) |
+| Host keys | `UserKnownHostsFile`, `GlobalKnownHostsFile`, `StrictHostKeyChecking`, `HashKnownHosts` |
+| Timing | `ConnectTimeout`, `ServerAliveInterval`, `ServerAliveCountMax` |
+| Form | `LocalForward` (only to suggest the database host and port) |
+
+Other keywords are ignored. Keywords that would change the behaviour and are not
+supported (`ControlMaster`, `ControlPath`, `ProxyUseFdpass`, `CanonicalizeHostname`, an
+unsupported `Match` criterion) show up as warnings under the fields and in the result of
+Test connection.
+
+**Authentication.** Methods are tried in the order OpenSSH would, honouring
+`PreferredAuthentications`: your **ssh-agent** (`SSH_AUTH_SOCK`, or `IdentityAgent`), then
+**key files** (ed25519, ECDSA and RSA; OpenSSH and PKCS#8 formats; with
+certificates), then **password**, then **keyboard-interactive**. A key protected by a
+passphrase and not in the agent asks for it in a dialog; a password, a passphrase or a
+keyboard-interactive question (a one-time code, for example) is asked the same way, with
+the server's own text, and a wrong answer asks again (`The previous answer was refused`).
+Several factors in a row (key, then a code) work.
+
+**Host keys.** dbtui reads the same `known_hosts` files as OpenSSH (`UserKnownHostsFile`
+and `GlobalKnownHostsFile`; hashed names and `@revoked` are understood; `@cert-authority`
+lines are not). An unknown host opens a dialog with the host, the algorithm and the
+fingerprint, and the file the key would go to: `y` trusts the key and writes it to the
+first `UserKnownHostsFile`, `n` or `Esc` refuses; `Enter` does nothing on purpose. With
+`StrictHostKeyChecking yes` an unknown host is an error, and with `accept-new` or `no` it
+is written without asking. **A host key that changed is always an error** (with the
+OpenSSH-style warning and the file and line to fix), in every mode and with no question.
+If the key cannot be written, it is trusted for this run only, and the message says why.
+
+**Secrets.** Like database passwords, SSH passwords and key passphrases follow the
+**SSH secrets** setting: `keyring` saves what you typed once it worked (in the system
+keyring, under the service `databasetui`, only for the last hop of the chain), `ask` keeps
+it in memory until you quit, and `none` never keeps it. Keyboard-interactive answers
+(one-time codes) are never stored. Nothing is written to `connections.toml`.
+
+**Test connection** (`Ctrl+T`) opens a separate tunnel, checks that the bastion can open
+the database host and port, connects to the database and reports
+`SSH ok: <host> (<algorithm>) · <product> <version>`, so a failure says which step failed.
+If the tunnel drops while connected, the tab says `SSH tunnel dropped` and the next run
+reconnects it.
+
+**Not supported:** Windows; Kerberos/GSSAPI; `@cert-authority` in `known_hosts`; FIDO
+(`sk-*`) keys outside the agent and DSA keys; reusing OpenSSH's `ControlMaster`; agent
+forwarding, `RemoteForward`, `DynamicForward`; `Match exec`, `localnetwork` and `tagged`,
+and host name canonicalization; pasting an `ssh …` command or an `ssh://` URL.
 
 ### Transactions
 
@@ -660,8 +758,8 @@ settings as a single undo step.
 - SQLite's error position is best effort; some errors come without one.
 - `COPY … FROM STDIN` / `TO STDOUT` is not supported (use a file on the server or
   `\copy` in `psql`), and neither is MySQL's `LOAD DATA LOCAL`.
-- No SSH tunnel until M5: use `ssh -L` and point the connection at `127.0.0.1` (see
-  [Connecting](#connecting-to-postgresql-mysql-and-mariadb)).
+- SSH tunnels are not available on Windows, and a warning from `~/.ssh/config` only
+  shows in the form and in Test connection (see [SSH tunnels](#ssh-tunnels)).
 - When a selection runs several statements, a `SELECT` that is not the last one stops
   after its first page of 500 rows (recorded as `500+ rows`) so the statements after
   it are not held up; run it on its own to page through all of its rows. Writes with
@@ -728,7 +826,7 @@ Details in [docs/superpowers/plans/2026-11-28-roadmap.md](docs/superpowers/plans
 | M2 (done) | Editor and result productivity: copy/export, search/replace, command palette, session restore |
 | M3 (done) | Vim mode |
 | M4 (done) | PostgreSQL, MySQL and MariaDB |
-| M5 | SSH tunnel |
+| M5 (done) | SSH tunnel |
 | M6 | Autocomplete and snippets |
 | M7 | EXPLAIN and SQL formatting |
 | M8 | Polish: mouse, themes, remappable keys, packaging |

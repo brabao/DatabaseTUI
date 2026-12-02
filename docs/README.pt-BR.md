@@ -3,9 +3,9 @@
 Um cliente de banco de dados rápido para o terminal, com fluxo de trabalho parecido com
 o DataGrip, escrito em Rust com [ratatui](https://ratatui.rs). O binário se chama `dbtui`.
 
-> **Status: em desenvolvimento inicial — marco M4 (PostgreSQL, MySQL e MariaDB).**
-> Bancos de rede, transações e proteções para produção sobre a fundação com SQLite (M1),
-> a produtividade (M2) e o teclado vim (M3).
+> **Status: em desenvolvimento inicial — marco M5 (túnel SSH).**
+> Túnel SSH sobre os bancos de rede, as transações e as proteções para produção (M4), a
+> fundação com SQLite (M1), a produtividade (M2) e o teclado vim (M3).
 
 Disponível agora:
 
@@ -37,8 +37,11 @@ Disponível agora:
 - **Segurança (M4):** conexões de produção marcadas com um `●` vermelho que confirmam
   statements destrutivos antes de executá-los, e erros do banco com linha e coluna ("ir
   para o erro" pela Saída).
+- **Túnel SSH (M5):** alcance um banco por um bastion (ou uma cadeia deles) usando o seu
+  `~/.ssh/config`, o ssh-agent ou arquivos de chave, com confirmação da chave do host e
+  senhas pedidas dentro do app. Veja [Túneis SSH](#túneis-ssh).
 
-Em breve: túnel SSH, autocomplete e snippets, EXPLAIN e formatação de SQL. Veja o roteiro
+Em breve: autocomplete e snippets, EXPLAIN e formatação de SQL. Veja o roteiro
 abaixo.
 
 Também disponível em: [English](../README.md).
@@ -224,6 +227,9 @@ formulário.
 | Database | A database a abrir (PostgreSQL) ou o schema padrão (MySQL, MariaDB); vazio usa o padrão do servidor |
 | TLS | `disable`; `prefer` (padrão: TLS quando o servidor oferece, sem TLS se não); `require` (TLS, sem conferir o certificado); `verify-ca` (o certificado precisa ser assinado por uma CA confiável); `verify-full` (confere também o nome do host) |
 | CA | Só com `verify-ca` / `verify-full`: um arquivo PEM confiável além das raízes do sistema |
+| Túnel SSH | Bancos de rede: `não` (padrão) ou `sim`; veja [Túneis SSH](#túneis-ssh) |
+| SSH host, SSH usuário, SSH porta, SSH chave | Com o túnel ligado: um alias do `ssh_config` ou um nome de host, e substituições opcionais do que o `~/.ssh/config` diz |
+| Segredos SSH | `keyring` (padrão), `ask` ou `none`: onde ficam senhas SSH e passphrases de chave |
 | Produção | Marca a conexão como de produção (veja [Conexões de produção](#conexões-de-produção)) |
 | Transações | `padrão` (manual em conexões de produção, autocommit nas outras), `auto` ou `manual` |
 
@@ -292,9 +298,101 @@ escrita desfaz a transação inteira.
 Se a conexão cair (o servidor reiniciou, a rede falhou), a aba fica livre, a mensagem diz
 quando uma transação aberta foi perdida e a próxima execução reconecta.
 
-**Túnel SSH** chega no M5. Até lá, abra um com o `ssh` e aponte a conexão para ele, por
-exemplo `ssh -N -L 15432:db.interno:5432 eu@bastion` e depois host `127.0.0.1`, porta
-`15432`.
+### Túneis SSH
+
+Ligue **Túnel SSH** no formulário da conexão (PostgreSQL, MySQL e MariaDB; SQLite é um
+arquivo local) para alcançar um banco que só um bastion enxerga. O dbtui abre a conexão
+SSH sozinho, em segundo plano (não precisa do binário `ssh`, exceto para um
+`ProxyCommand`), e o driver do banco fala com um socket Unix privado que o túnel encaminha
+para o host e a porta do banco do formulário. O túnel é compartilhado por todas as abas e
+sessões da mesma conexão salva e fecha cerca de um minuto depois do último uso.
+
+No `connections.toml` o túnel é uma subtabela da conexão:
+
+```toml
+[[connection]]
+id = "pedidos"
+name = "pedidos"
+kind = "postgres"
+host = "db.interno"         # o host do banco, como o bastion o enxerga
+port = 5432
+user = "app"
+
+[connection.ssh]
+host = "bastion-prod"       # um alias do ~/.ssh/config, ou um nome de host / IP
+# user = "eu"               # opcional: sobrepõe o ~/.ssh/config
+# port = 22022
+# identity_file = "~/.ssh/id_ed25519"
+secrets = "keyring"         # keyring | ask | none (senhas SSH e passphrases)
+```
+
+**Precedência**, como em `ssh -l usuario -p porta -i chave alias`: um campo preenchido no
+formulário, depois o `~/.ssh/config`, depois o `/etc/ssh/ssh_config`, depois os padrões do
+OpenSSH (porta 22, o seu usuário local, `~/.ssh/id_{rsa,ecdsa,ecdsa_sk,ed25519,ed25519_sk}`).
+Uma chave dada no formulário é tentada antes das linhas `IdentityFile`. O formulário mostra,
+enquanto você digita, o que o `~/.ssh/config` dá para cada campo vazio e os saltos. O config
+é relido a cada túnel novo, então editá-lo não pede reinício.
+
+**LocalForward.** Se o alias tem um `LocalForward 33306 db.interno:3306`, o formulário
+oferece o destino como Host e Porta do banco (uma vez, até você mudá-los), porque esse é o
+endereço que o bastion enxerga. O encaminhamento em si nunca é aberto.
+
+**O que é lido do `~/.ssh/config`.** Padrões de `Host` (`*`, `?`, `!`), `Match` com `all`,
+`host`, `originalhost`, `user` e `localuser` (`final` e `canonical` valem como verdadeiros),
+`Include` (globs, até 16 níveis) e os tokens `%%`, `%h`, `%p`, `%r`, `%u`, `%n`, `%d`, `%l`,
+`%L`, `%i`, `%k` e `%j` onde o OpenSSH os aceita, além de `~` e `${VAR}`. O primeiro valor
+vence; `IdentityFile` e `CertificateFile` acumulam.
+
+| Grupo | Palavras-chave |
+|---|---|
+| Destino | `HostName`, `Port`, `User`, `HostKeyAlias` |
+| Chaves | `IdentityFile`, `CertificateFile`, `IdentitiesOnly`, `IdentityAgent`, `AddKeysToAgent` (ignorada: o dbtui nunca coloca chaves no agent) |
+| Métodos | `PubkeyAuthentication`, `KbdInteractiveAuthentication`, `PasswordAuthentication`, `PreferredAuthentications`, `BatchMode`, `NumberOfPasswordPrompts` |
+| Saltos | `ProxyJump` (uma cadeia, `user@host:porta`, ou `none`), `ProxyCommand` (executado com `sh -c`; `none` desliga) |
+| Chaves de host | `UserKnownHostsFile`, `GlobalKnownHostsFile`, `StrictHostKeyChecking`, `HashKnownHosts` |
+| Tempo | `ConnectTimeout`, `ServerAliveInterval`, `ServerAliveCountMax` |
+| Formulário | `LocalForward` (só para sugerir host e porta do banco) |
+
+As outras palavras-chave são ignoradas. As que mudariam o comportamento e não são
+suportadas (`ControlMaster`, `ControlPath`, `ProxyUseFdpass`, `CanonicalizeHostname`, um
+critério de `Match` não suportado) aparecem como avisos sob os campos e no resultado do
+Testar conexão.
+
+**Autenticação.** Os métodos são tentados na ordem do OpenSSH, respeitando
+`PreferredAuthentications`: o seu **ssh-agent** (`SSH_AUTH_SOCK`, ou `IdentityAgent`),
+depois **arquivos de chave** (ed25519, ECDSA e RSA; formatos OpenSSH e PKCS#8; com
+certificados), depois **senha**, depois **keyboard-interactive**. Uma chave com passphrase
+que não está no agent pede a passphrase num diálogo; uma senha, uma passphrase ou uma
+pergunta keyboard-interactive (um código de uso único, por exemplo) é pedida do mesmo jeito,
+com o texto do próprio servidor, e uma resposta errada pergunta de novo (`A resposta
+anterior foi recusada`). Vários fatores em sequência (chave e depois um código) funcionam.
+
+**Chaves de host.** O dbtui lê os mesmos arquivos `known_hosts` do OpenSSH
+(`UserKnownHostsFile` e `GlobalKnownHostsFile`; nomes com hash e `@revoked` são entendidos;
+linhas `@cert-authority` não). Um host desconhecido abre um diálogo com o host, o algoritmo,
+o fingerprint e o arquivo onde a chave seria gravada: `y` confia na chave e a grava no
+primeiro `UserKnownHostsFile`, `n` ou `Esc` recusa; `Enter` não faz nada, de propósito. Com
+`StrictHostKeyChecking yes` um host desconhecido é erro, e com `accept-new` ou `no` ele é
+gravado sem perguntar. **Uma chave de host que mudou é sempre erro** (com o aviso no estilo
+do OpenSSH e o arquivo e a linha a corrigir), em qualquer modo e sem pergunta. Se a chave não
+puder ser gravada, ela vale só para esta execução, e a mensagem diz por quê.
+
+**Segredos.** Como as senhas do banco, senhas SSH e passphrases de chave seguem a opção
+**Segredos SSH**: `keyring` guarda o que você digitou depois que funcionou (no keyring do
+sistema, sob o serviço `databasetui`, só para o último salto da cadeia), `ask` mantém na
+memória até você sair e `none` nunca guarda. Respostas keyboard-interactive (códigos de uso
+único) nunca são guardadas. Nada é gravado no `connections.toml`.
+
+**Testar conexão** (`Ctrl+T`) abre um túnel separado, confere que o bastion consegue abrir o
+host e a porta do banco, conecta ao banco e mostra
+`SSH ok: <host> (<algoritmo>) · <produto> <versão>`, então uma falha diz em que etapa
+ocorreu. Se o túnel cair com a conexão aberta, a aba diz `Túnel SSH caiu` e a próxima
+execução o reconecta.
+
+**Não suportado:** Windows; Kerberos/GSSAPI; `@cert-authority` no `known_hosts`; chaves FIDO
+(`sk-*`) fora do agent e chaves DSA; reaproveitar o `ControlMaster` do OpenSSH; agent
+forwarding, `RemoteForward`, `DynamicForward`; `Match exec`, `localnetwork` e `tagged`, e a
+canonização de nomes de host; colar um comando `ssh …` ou uma URL `ssh://`.
 
 ### Transações
 
@@ -676,8 +774,8 @@ passo de undo.
 - A posição de erro do SQLite é de melhor esforço; alguns erros vêm sem ela.
 - `COPY … FROM STDIN` / `TO STDOUT` não é suportado (use um arquivo no servidor ou o
   `\copy` do `psql`), nem o `LOAD DATA LOCAL` do MySQL.
-- Sem túnel SSH até o M5: use `ssh -L` e aponte a conexão para `127.0.0.1` (veja
-  [Conectar](#conectar-ao-postgresql-mysql-e-mariadb)).
+- Túneis SSH não existem no Windows, e um aviso do `~/.ssh/config` só aparece no formulário
+  e no Testar conexão (veja [Túneis SSH](#túneis-ssh)).
 - Quando uma seleção executa vários statements, um `SELECT` que não é o último para na
   primeira página de 500 linhas (registrado como `500+ linhas`) para não segurar os
   seguintes; execute-o sozinho para percorrer todas as linhas. Escritas com `RETURNING`
@@ -744,7 +842,7 @@ Detalhes em [docs/superpowers/plans/2026-11-28-roadmap.md](superpowers/plans/202
 | M2 (concluído) | Produtividade de editor e resultado: copiar/exportar, buscar/substituir, paleta de comandos, restaurar sessão |
 | M3 (concluído) | Modo vim |
 | M4 (concluído) | PostgreSQL, MySQL e MariaDB |
-| M5 | Túnel SSH |
+| M5 (concluído) | Túnel SSH |
 | M6 | Autocomplete e snippets |
 | M7 | EXPLAIN e formatação de SQL |
 | M8 | Polimento: mouse, temas, atalhos remapeáveis, empacotamento |

@@ -127,6 +127,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Documentation of the network databases, transactions, production connections and
     error positions in the READMEs, `docs/ARCHITECTURE.md` and `CONTRIBUTING.md`.
 
+- Milestone M5, SSH tunnel:
+  - SSH tunnels for PostgreSQL, MySQL and MariaDB connections (`[connection.ssh]`): the
+    SSH connection is opened in-process (`russh`) and the driver talks to a private Unix
+    socket; one shared tunnel per connection, closed after a minute without use.
+  - An OpenSSH-compatible `~/.ssh/config` resolver (`Host`, `Match`, `Include`, tokens,
+    `ProxyJump`, `ProxyCommand`, `IdentityFile`, `known_hosts` options and more), with
+    warnings for what is not supported; `LocalForward` suggests the database host and port.
+  - Authentication by ssh-agent, key files (with passphrase and certificates), password and
+    keyboard-interactive, with live questions in dialogs.
+  - `known_hosts` support with an unknown-host dialog (`y` trusts, `Enter` never does); a
+    changed host key is always an error.
+  - SSH fields in the connection form (tunnel, host, user, port, key, secrets) with a
+    preview of what `ssh_config` gives, and `SSH ok …` in Test connection.
+  - SSH passwords and passphrases in the keyring, in memory or not kept, per connection.
+  - `ssh-bastion` and `ssh-inner` services in `compose.yaml`, an in-process SSH server
+    for tests and `tests/net_ssh.rs`; documentation in the READMEs, `docs/ARCHITECTURE.md`,
+    `CONTRIBUTING.md` and `SECURITY.md`.
 ### Changed
 
 - Dates and times use `jiff` instead of the unmaintained `chrono` (RUSTSEC-2026-0543).
@@ -163,7 +180,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The connection picker (`F6`) has a second step for the database.
 - "Export all" connects through the same path as the tabs (password and timeout), shows
   `Connecting…` and can be cancelled with `Esc`.
-
+- `db::open_session` takes a `ConnectContext` (secrets, tunnels, prompter, progress); the
+  network drivers share `connect_error`, `end_tx`, the cancel closure and `meta_err`
+  through `db::net`.
+- A tab connecting through an SSH tunnel shows its progress (`SSH …` per hop, then the
+  database) and `F9` abandons it; `Esc` keeps its editing meaning.
+- A known_hosts line that names the host with a key dbtui cannot use (`ssh-dss`, FIDO) counts
+  as a different key, so the host key is reported as changed.
+- The connection form grows the SSH fields and the Result title shows a running state.
 ### Fixed
 
 - A multi-statement run no longer stalls behind a paged `SELECT` that is not its last
@@ -209,6 +233,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A panicking session worker no longer leaves the tab running: the Output records the
   error and the next run starts a new session.
 - A panicking export task is reported as an error instead of as cancelled.
+- M4 follow-ups: a statement that fails after an early break is no longer reported as done
+  (SQLite `reset()`); runs replaced while a tab connects get a history entry; `F9` during a
+  drain does not mark the queued run cancelled; a failed connect resets a pending database
+  switch; the password dialog keeps its cursor visible and an export restart uses the
+  result captured when it started; the database picker releases the home metadata worker
+  and an old session keeps a file's database; a failed `connections.toml` write no longer
+  forgets the password, and a late keyring write no longer survives a forget (a write that
+  times out and lands after a later forget is still open); the Output keeps room for the SQL
+  next to long errors.
 
 ### Known limitations
 
@@ -234,4 +267,4 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SET autocommit` or `USE` reset `SHOW WARNINGS`.
 - Wiping passwords from memory and SQLite error positions are best effort.
 - A tab that is connecting cannot be cancelled; it waits for the connect timeout.
-- `COPY` to or from the client is not supported. No SSH tunnel until M5 (use `ssh -L`).
+- `COPY` to or from the client is not supported. SSH tunnels need Unix sockets (Linux and macOS).
