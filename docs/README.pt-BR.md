@@ -354,9 +354,14 @@ vence; `IdentityFile` e `CertificateFile` acumulam.
 | Formulário | `LocalForward` (só para sugerir host e porta do banco) |
 
 As outras palavras-chave são ignoradas. As que mudariam o comportamento e não são
-suportadas (`ControlMaster`, `ControlPath`, `ProxyUseFdpass`, `CanonicalizeHostname`, um
-critério de `Match` não suportado) aparecem como avisos sob os campos e no resultado do
-Testar conexão.
+suportadas (`ControlMaster`, `ControlPath`, `ProxyUseFdpass`, `CanonicalizeHostname`)
+aparecem como avisos sob os campos e no resultado do Testar conexão. `RevokedHostKeys` e
+`KnownHostsCommand` decidem se uma chave de host é confiável; com qualquer valor diferente
+de `none` a conexão é recusada (ainda não são suportados). Um bloco `Match` com critério não
+suportado (`exec`, `localnetwork`, `tagged`) é ignorado, o que pode descartar um
+`ProxyJump`; um aviso informa. Os avisos de um túnel recém-estabelecido (estes e os do
+login: agente inacessível, arquivo de chave ausente, `known_hosts` não gravável) também
+aparecem uma vez na barra de status ao conectar.
 
 **Autenticação.** Os métodos são tentados na ordem do OpenSSH, respeitando
 `PreferredAuthentications`: o seu **ssh-agent** (`SSH_AUTH_SOCK`, ou `IdentityAgent`),

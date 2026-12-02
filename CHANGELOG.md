@@ -141,6 +141,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - SSH fields in the connection form (tunnel, host, user, port, key, secrets) with a
     preview of what `ssh_config` gives, and `SSH ok …` in Test connection.
   - SSH passwords and passphrases in the keyring, in memory or not kept, per connection.
+  - `RevokedHostKeys` and `KnownHostsCommand` (any value but `none`) refuse the connection
+    instead of being ignored; the warnings of a tunnel just established (logins and
+    `ssh_config`) show once in the status bar; SSH dialogs ignore input for 300 ms after
+    they appear.
   - `ssh-bastion` and `ssh-inner` services in `compose.yaml`, an in-process SSH server
     for tests and `tests/net_ssh.rs`; documentation in the READMEs, `docs/ARCHITECTURE.md`,
     `CONTRIBUTING.md` and `SECURITY.md`.
