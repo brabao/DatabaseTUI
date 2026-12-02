@@ -149,13 +149,14 @@ impl App {
     }
 
     /// Aborts the running test once its form no longer waits for it
-    /// (`Esc` during the test, the form saved or closed).
+    /// (`Esc` during the test, the form saved or closed). A form put aside
+    /// by an SSH question (the test's own, often) still waits.
     pub(super) fn drop_stale_connect_test(&mut self) {
         if self.connect_test.is_none() {
             return;
         }
         let waiting = matches!(
-            &self.modal,
+            self.base_modal(),
             Some(Modal::ConnectionForm(f)) if f.test == TestState::Running
         );
         if !waiting {

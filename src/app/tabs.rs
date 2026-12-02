@@ -281,6 +281,10 @@ pub struct EditorTab {
     /// Whether the session is still connecting (spawned, neither
     /// `Connected` nor `ConnectFailed` yet).
     pub connecting: bool,
+    /// While connecting: the SSH host (the connection's `ssh.host`) whose
+    /// tunnel is being set up (plan decision 8); `None` once the database
+    /// itself is being connected to, or without a tunnel.
+    pub connecting_via: Option<String>,
     /// Result tabs of the last (or current) run.
     pub results: ResultTabs,
     /// Id of the run whose events update `results`.
@@ -344,6 +348,7 @@ impl EditorTab {
             draining: None,
             session: None,
             connecting: false,
+            connecting_via: None,
             results: ResultTabs::default(),
             running: None,
             pending: None,
@@ -454,6 +459,7 @@ impl EditorTab {
     pub fn forget_session_state(&mut self) {
         self.session = None;
         self.connecting = false;
+        self.connecting_via = None;
         self.running = None;
         self.pending = None;
         self.stale.clear();

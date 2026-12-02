@@ -1,0 +1,28 @@
+---
+source: src/ui/modal.rs
+expression: term.backend()
+---
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"     ╭ Host SSH desconhecido ─────────────────────────────────────────────╮     "
+"     │ Host        [177.128.224.191]:22222                                │     "
+"     │             via bastion1                                           │     "
+"     │ Algoritmo   ssh-ed25519                                            │     "
+"     │ Fingerprint SHA256:uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s     │     "
+"     │ Gravar em   /home/srvmgf/.ssh/known_hosts                          │     "
+"     │                                                                    │     "
+"     │ Confiar nesta chave e conectar?                                    │     "
+"     ╰ y confia · n/Esc recusa ───────────────────────────────────────────╯     "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "

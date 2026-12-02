@@ -52,6 +52,16 @@ pub enum AppEvent {
         /// The server reached, or why connecting failed.
         result: Result<ServerVersion, DbError>,
     },
+    /// An SSH tunnel asks the user something (sent by the
+    /// [`UiPrompter`](super::ssh::UiPrompter)); the answer goes to `reply`.
+    SshPrompt {
+        /// Tells this question from the others.
+        id: u64,
+        /// The question.
+        request: crate::ssh::PromptRequest,
+        /// Where the answer goes (closed once the asker gave up).
+        reply: super::ssh::PromptReply,
+    },
     /// Saving a password in the keyring failed (why); it is kept in memory.
     KeyringStoreFailed(crate::secrets::SecretError),
     /// Periodic wake-up when nothing else happened.

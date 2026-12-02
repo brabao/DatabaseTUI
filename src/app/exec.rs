@@ -20,6 +20,7 @@ use crate::output::{EntryUpdate, NewEntry, RunStatus};
 use crate::result::{GridOutcome, ResultSet};
 use crate::sql::safety::{destructive, DestructiveReason};
 use crate::sql::{split_statements, statement_at, Dialect};
+use crate::ssh::ConnectStage;
 use crate::ui::modal::statement_start;
 use crate::ui::result_panel::page_height;
 use crate::ui::statusbar::MessageLevel;
@@ -182,6 +183,7 @@ impl App {
             };
             tab.session = Some(spawn_session(&self.rt, id, spec, self.session_tx.clone()));
             tab.connecting = true;
+            tab.connecting_via = None;
         }
         // A pending page is discarded quietly by the worker: its entry gets
         // the rows loaded so far now.
@@ -462,6 +464,7 @@ impl App {
         match &ev {
             SessionEvent::Connected { database, .. } => {
                 tab.connecting = false;
+                tab.connecting_via = None;
                 tab.session_database.clone_from(database);
             }
             // A database picked while connecting (a `UseDatabase` the
@@ -490,6 +493,20 @@ impl App {
         let ev = match ev {
             SessionEvent::DatabaseChanged { database } => {
                 self.database_changed(tab_id, database);
+                return Control::Continue;
+            }
+            SessionEvent::Connecting { stage } => {
+                let via = match stage {
+                    ConnectStage::Ssh(_) => conn
+                        .as_deref()
+                        .and_then(|c| self.store.get(c))
+                        .and_then(|c| c.ssh())
+                        .map(|ssh| ssh.host.clone()),
+                    ConnectStage::Database => None,
+                };
+                if let Some(tab) = self.tabs.get_mut(tab_id) {
+                    tab.connecting_via = via;
+                }
                 return Control::Continue;
             }
             SessionEvent::ConnectFailed(e) if super::connect::needs_password(&e) => {
@@ -803,6 +820,7 @@ fn connect_failed(tab: &mut EditorTab, e: &DbError) -> (Vec<NewEntry>, Status) {
         .collect();
     tab.session = None;
     tab.connecting = false;
+    tab.connecting_via = None;
     tab.use_pending = None;
     tab.running = None;
     tab.fetching = false;
@@ -855,7 +873,7 @@ fn statement_event(
         // Handled by `on_tab_event` and `session_event` (and
         // `DatabaseChanged` by the app, which also updates the file's
         // binding).
-        // Not shown yet (the tab only says it is connecting).
+        // The app shows the stage (`App::on_session`).
         SessionEvent::Connecting { .. }
         | SessionEvent::Connected { .. }
         | SessionEvent::Metadata { .. }

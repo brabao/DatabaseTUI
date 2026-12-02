@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use databasetui::app::event::AppEvent;
+use databasetui::app::ssh::UiPrompter;
 use databasetui::app::{App, Control};
 use databasetui::clipboard::ClipboardMode;
 use databasetui::config::settings::{Keymap, Settings};
@@ -17,7 +18,6 @@ use databasetui::i18n::{self, Locale};
 use databasetui::paths::AppPaths;
 use databasetui::result::ResultSet;
 use databasetui::secrets::{MemorySecretStore, SecretStore, Secrets};
-use databasetui::ssh::prompt::DenyPrompter;
 use databasetui::ssh::{SshEnv, Tunnels};
 use databasetui::ui::modal::Modal;
 use ratatui::backend::TestBackend;
@@ -158,7 +158,7 @@ impl TestApp {
             settings,
             secrets.clone(),
             tunnels(tmp.path()),
-            Arc::new(DenyPrompter),
+            Arc::new(UiPrompter::new(tx.clone())),
             rt.handle().clone(),
             tx,
         )
@@ -199,7 +199,7 @@ impl TestApp {
             settings,
             secrets.clone(),
             tunnels(tmp.path()),
-            Arc::new(DenyPrompter),
+            Arc::new(UiPrompter::new(tx.clone())),
             _rt.handle().clone(),
             tx,
         )

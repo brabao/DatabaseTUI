@@ -604,6 +604,43 @@ pub enum Msg {
     /// Status-bar hint while the active tab's session connects (`{key}`:
     /// the key that gives up).
     ConnectingHint,
+    /// Status-bar hint while the active tab's session logs in to its SSH
+    /// tunnel (`{alias}`: the connection's SSH host, `{key}`: the key that
+    /// gives up).
+    ConnectingViaHint,
+    /// Title of the unknown SSH host key dialog.
+    SshHostKeyTitle,
+    /// Unknown SSH host key dialog: label of the name the key is filed under.
+    SshHostKeyHost,
+    /// Unknown SSH host key dialog: label of the key's algorithm.
+    SshHostKeyAlgorithm,
+    /// Unknown SSH host key dialog: label of the key's fingerprint.
+    SshHostKeyFingerprint,
+    /// Unknown SSH host key dialog: label of the `known_hosts` file the key
+    /// goes to.
+    SshHostKeySaveTo,
+    /// Unknown SSH host key dialog: the key will not be written anywhere
+    /// (`UserKnownHostsFile none`).
+    SshHostKeyNoFile,
+    /// Unknown SSH host key dialog: the question.
+    SshHostKeyQuestion,
+    /// Key hint of the unknown SSH host key dialog.
+    SshHostKeyHint,
+    /// Title of the SSH key passphrase dialog (`{path}`: the key file).
+    SshPassphraseTitle,
+    /// Label of the SSH key passphrase field.
+    SshPassphraseLabel,
+    /// Title of the SSH password dialog (`{hop}`: the SSH server).
+    SshPasswordTitle,
+    /// Title of a keyboard-interactive round the server gave no name
+    /// (`{hop}`: the SSH server).
+    SshLoginTitle,
+    /// SSH question dialog: the previous answer was refused.
+    SshAnswerRefused,
+    /// Key hint of the SSH question dialog.
+    SshPromptHint,
+    /// Key hint of the SSH question dialog with several fields.
+    SshPromptFieldsHint,
     /// Boolean yes.
     Yes,
     /// Boolean no.
@@ -1442,6 +1479,35 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::ConnectAborted) => "Conexão cancelada",
         (Locale::En, Msg::ConnectingHint) => "Connecting… {key} cancels",
         (Locale::PtBr, Msg::ConnectingHint) => "Conectando… {key} cancela",
+        (Locale::En, Msg::ConnectingViaHint) => "Connecting via {alias}… {key} cancels",
+        (Locale::PtBr, Msg::ConnectingViaHint) => "Conectando via {alias}… {key} cancela",
+        (Locale::En, Msg::SshHostKeyTitle) => "Unknown SSH host",
+        (Locale::PtBr, Msg::SshHostKeyTitle) => "Host SSH desconhecido",
+        (Locale::En | Locale::PtBr, Msg::SshHostKeyHost) => "Host",
+        (Locale::En, Msg::SshHostKeyAlgorithm) => "Algorithm",
+        (Locale::PtBr, Msg::SshHostKeyAlgorithm) => "Algoritmo",
+        (Locale::En | Locale::PtBr, Msg::SshHostKeyFingerprint) => "Fingerprint",
+        (Locale::En, Msg::SshHostKeySaveTo) => "Saved to",
+        (Locale::PtBr, Msg::SshHostKeySaveTo) => "Gravar em",
+        (Locale::En, Msg::SshHostKeyNoFile) => "(will not be saved)",
+        (Locale::PtBr, Msg::SshHostKeyNoFile) => "(não será gravado)",
+        (Locale::En, Msg::SshHostKeyQuestion) => "Trust this host key and connect?",
+        (Locale::PtBr, Msg::SshHostKeyQuestion) => "Confiar nesta chave e conectar?",
+        (Locale::En, Msg::SshHostKeyHint) => "y trust · n/Esc refuse",
+        (Locale::PtBr, Msg::SshHostKeyHint) => "y confia · n/Esc recusa",
+        (Locale::En, Msg::SshPassphraseTitle) => "Passphrase for {path}",
+        (Locale::PtBr, Msg::SshPassphraseTitle) => "Passphrase de {path}",
+        (Locale::En | Locale::PtBr, Msg::SshPassphraseLabel) => "Passphrase",
+        (Locale::En, Msg::SshPasswordTitle) => "SSH password for {hop}",
+        (Locale::PtBr, Msg::SshPasswordTitle) => "Senha SSH de {hop}",
+        (Locale::En, Msg::SshLoginTitle) => "SSH login to {hop}",
+        (Locale::PtBr, Msg::SshLoginTitle) => "Login SSH em {hop}",
+        (Locale::En, Msg::SshAnswerRefused) => "The previous answer was refused",
+        (Locale::PtBr, Msg::SshAnswerRefused) => "A resposta anterior foi recusada",
+        (Locale::En, Msg::SshPromptHint) => "Enter send · Esc cancel",
+        (Locale::PtBr, Msg::SshPromptHint) => "Enter envia · Esc desiste",
+        (Locale::En, Msg::SshPromptFieldsHint) => "Enter send · Tab next field · Esc cancel",
+        (Locale::PtBr, Msg::SshPromptFieldsHint) => "Enter envia · Tab muda de campo · Esc desiste",
         (Locale::En, Msg::Yes) => "yes",
         (Locale::PtBr, Msg::Yes) => "sim",
         (Locale::En, Msg::No) => "no",

@@ -12,8 +12,9 @@
 //! dialog that redoes the action that needed one), `history` (the history
 //! writer task), `persist` (restoring the session and the task that saves
 //! it), `results` (copying and exporting results), `tx` (Commit/Rollback,
-//! the transaction mode and closing with a transaction open), `vim` (the
-//! glue between the vim engine and the app) and `draw` (rendering).
+//! the transaction mode and closing with a transaction open), `ssh` (the
+//! questions SSH tunnels ask the user), `vim` (the glue between the vim
+//! engine and the app) and `draw` (rendering).
 
 mod connect;
 mod dbpanel;
@@ -27,6 +28,7 @@ pub mod layout;
 pub mod nav;
 mod persist;
 mod results;
+pub mod ssh;
 pub mod tabs;
 pub mod tx;
 mod vim;
@@ -230,6 +232,14 @@ pub struct App {
     /// The statements the open [`Modal::ConfirmDestructive`] asks about:
     /// its `Enter` runs the tab again with these accepted.
     destructive_run: Option<Vec<String>>,
+    /// The SSH questions waiting; the first one is shown (plan decision 6).
+    ssh_prompts: ssh::PromptQueue,
+    /// The dialog an SSH question put aside, with its state: it comes back
+    /// once no question is left.
+    stashed_modal: Option<Modal>,
+    /// Hops whose last question the user declined: their failure is a
+    /// cancelled connection, not an error.
+    ssh_declined: Vec<crate::ssh::HopLabel>,
 }
 
 impl App {
@@ -377,6 +387,9 @@ impl App {
             tx_resume: None,
             tx_form: None,
             destructive_run: None,
+            ssh_prompts: ssh::PromptQueue::new(),
+            stashed_modal: None,
+            ssh_declined: Vec::new(),
         };
         for (msg, level) in startup {
             app.append_status(msg, level);
@@ -393,10 +406,17 @@ impl App {
 
     /// Handles one event and says whether to keep running. Saves the
     /// session when its countdown is over (see [`App::autosave_now`]).
+    /// While an SSH question is shown, the events of the app's own flows
+    /// (all but keys and new questions) see the dialog it put aside, and
+    /// whatever dialog they open waits behind the question.
     pub fn handle(&mut self, ev: AppEvent) -> Control {
         let before = (self.tabs.active().id, self.focus);
         let panel = (self.focus, self.vis.bottom);
-        let mut control = self.on_event(ev);
+        let ev = self.declined_as_cancelled(ev);
+        let mut control = match ev {
+            AppEvent::Input(_) | AppEvent::SshPrompt { .. } => self.on_event(ev),
+            ev => self.with_base_modal(|app| app.on_event(ev)),
+        };
         if control == Control::Continue {
             control = self.tx_after_event();
         }
@@ -407,6 +427,7 @@ impl App {
         if (self.focus, self.vis.bottom) != panel {
             self.nav_keys.reset();
         }
+        self.sync_ssh_prompts();
         self.autosave_if_due();
         control
     }
@@ -460,6 +481,7 @@ impl App {
             AppEvent::Export(e) => self.on_export(e),
             AppEvent::ConnectTest { form_id, result } => self.on_connect_test(form_id, result),
             AppEvent::KeyringStoreFailed(e) => self.on_keyring_store_failed(&e),
+            AppEvent::SshPrompt { id, request, reply } => self.on_ssh_prompt(id, request, reply),
             AppEvent::PersistError(msg) => {
                 self.persist_failed = true;
                 self.last_session.clear();
@@ -641,6 +663,21 @@ impl App {
     }
 
     fn on_key(&mut self, k: KeyEvent) -> Control {
+        // `F9` while an SSH question is shown gives up the active tab's
+        // connection (its question then closes, unless another connection
+        // still waits for it).
+        if self.ssh_dialog_shown() {
+            let cx = keys::KeyContext {
+                focus: self.focus,
+                bottom: self.vis.bottom,
+                vim: self.keymap == Keymap::Vim,
+            };
+            if keys::action_for(&k, cx) == Some(Action::Cancel) {
+                self.nav_keys.reset();
+                self.with_base_modal(App::cancel);
+                return Control::Continue;
+            }
+        }
         if let Some(m) = self.modal.as_mut() {
             self.nav_keys.reset();
             let outcome = m.handle_key(k, self.store.connections.len());
@@ -1030,6 +1067,9 @@ impl App {
                 self.run_after_pick = false;
             }
             ModalOutcome::SubmitPassword => self.submit_password(),
+            ModalOutcome::SshTrust => self.answer_ssh_prompt(ssh::SshChoice::Trust),
+            ModalOutcome::SshSubmit => self.answer_ssh_prompt(ssh::SshChoice::Submit),
+            ModalOutcome::SshDecline => self.answer_ssh_prompt(ssh::SshChoice::Decline),
             ModalOutcome::Confirmed(action) => {
                 self.modal = None;
                 match action {

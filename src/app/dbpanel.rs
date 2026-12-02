@@ -476,6 +476,18 @@ impl App {
                     self.set_status(msg, MessageLevel::Error);
                 }
             }
+            // Given up (an SSH question declined): no error; expanding
+            // again starts a new worker, which asks again.
+            SessionEvent::ConnectFailed(DbError::Cancelled) => {
+                let unanswered = self.forget_meta_worker(key);
+                for r in &unanswered {
+                    self.tree.abandon(key, r);
+                }
+                let picker = self.fail_database_picker(key, tr(Msg::ConnectAborted));
+                if picker || !unanswered.is_empty() {
+                    self.set_status(tr(Msg::ConnectAborted), MessageLevel::Warning);
+                }
+            }
             // The worker stopped; expanding again starts a new one.
             SessionEvent::ConnectFailed(e) => {
                 self.drop_unverified_password(&key.conn, &e);

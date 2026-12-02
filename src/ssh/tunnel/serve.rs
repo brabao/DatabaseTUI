@@ -173,19 +173,20 @@ async fn forward(t: Arc<Target>, mut stream: Stream) {
             let mut channel = channel.into_stream();
             let _ = tokio::io::copy_bidirectional(&mut stream, &mut channel).await;
         }
-        Ok(Err(russh::Error::ChannelOpenFailure(failure))) => t.tunnel.set_forward_failed(
-            SshError::ForwardRefused {
+        Ok(Err(russh::Error::ChannelOpenFailure(failure))) => {
+            t.tunnel.set_forward_failed(SshError::ForwardRefused {
                 db_host: t.db_host.clone(),
                 db_port: t.db_port,
                 reason: failure.description().to_owned(),
-            }
-            .localized(),
-        ),
-        Ok(Err(e)) => t
-            .tunnel
-            .set_forward_failed(trf(Msg::SshConnectionClosed, &[("msg", &e)])),
-        Err(_) => t
-            .tunnel
-            .set_forward_failed(timed_out(&t.hop, t.limit).localized()),
+            });
+        }
+        // The channel could not be asked for: the database's address was
+        // not opened either.
+        Ok(Err(e)) => t.tunnel.set_forward_failed(SshError::ForwardRefused {
+            db_host: t.db_host.clone(),
+            db_port: t.db_port,
+            reason: trf(Msg::SshConnectionClosed, &[("msg", &e)]),
+        }),
+        Err(_) => t.tunnel.set_forward_failed(timed_out(&t.hop, t.limit)),
     }
 }

@@ -17,13 +17,13 @@ use crossterm::terminal::{
 };
 use crossterm::{cursor, execute};
 use databasetui::app::event::{spawn_input_thread, AppEvent};
+use databasetui::app::ssh::UiPrompter;
 use databasetui::app::{App, Control};
 use databasetui::config::settings::Settings;
 use databasetui::editor::vim::CursorShape;
 use databasetui::i18n;
 use databasetui::paths::AppPaths;
 use databasetui::secrets::{KeyringStore, Secrets};
-use databasetui::ssh::prompt::DenyPrompter;
 use databasetui::ssh::{SshEnv, Tunnels};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
@@ -88,7 +88,7 @@ fn main() -> anyhow::Result<()> {
         settings,
         secrets,
         tunnels,
-        Arc::new(DenyPrompter),
+        Arc::new(UiPrompter::new(tx.clone())),
         rt.handle().clone(),
         tx.clone(),
     )?;

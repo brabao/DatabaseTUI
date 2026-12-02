@@ -1,4 +1,5 @@
-//! Modal dialogs: confirmation, text prompt, connection form and picker, help.
+//! Modal dialogs: confirmation, text prompt, connection form and picker,
+//! help, and the questions of SSH logins.
 //!
 //! A modal only edits its own state and reports what the user decided through
 //! [`ModalOutcome`]; the app performs the action.
@@ -26,6 +27,7 @@ use crate::i18n::{tr, Msg};
 use crate::secrets::Secret;
 use crate::sql::safety::DestructiveReason;
 use crate::sql::Dialect;
+use crate::ssh::HopLabel;
 use crate::ui::theme::Theme;
 
 /// What a confirmation does when accepted.
@@ -656,6 +658,41 @@ pub enum Modal {
         /// [`statement_start`]) and why it is destructive. All of them;
         /// the dialog shows the first [`DESTRUCTIVE_SHOWN`].
         items: Vec<(String, DestructiveReason)>,
+    },
+    /// An SSH hop's host key is not in `known_hosts` (design §6.10): `y`
+    /// trusts it, `n` or `Esc` refuses; `Enter` does nothing, so a reflex
+    /// `Enter` never trusts a host.
+    SshHostKey {
+        /// The SSH question this dialog answers.
+        prompt_id: u64,
+        /// The hop.
+        hop: HopLabel,
+        /// The name the key is filed under (`[host]:port`).
+        name: String,
+        /// The key's algorithm.
+        algorithm: String,
+        /// The key's fingerprint (`SHA256:…`).
+        fingerprint: String,
+        /// The `known_hosts` file the key goes to (empty: none).
+        save_to: PathBuf,
+    },
+    /// A passphrase, password or keyboard-interactive round of an SSH
+    /// login: one line per question, hidden answers drawn as `•`. `Tab`
+    /// moves between the fields, `Enter` sends, `Esc` gives up.
+    SshPrompt {
+        /// The SSH question this dialog answers.
+        prompt_id: u64,
+        /// Dialog title.
+        title: String,
+        /// Shown above the fields (from the server; may be empty).
+        instruction: String,
+        /// Each question: its label, whether the answer may be shown
+        /// (`echo`) and the answer typed so far.
+        fields: Vec<(String, bool, PasswordInput)>,
+        /// Index of the field being typed in.
+        focus: usize,
+        /// The previous answer was refused (the dialog says so).
+        retry: bool,
     },
 }
 
@@ -1347,6 +1384,14 @@ pub enum ModalOutcome {
     /// Roll back the transaction of the [`Modal::TxClose`] (as
     /// [`ModalOutcome::TxCommit`]).
     TxRollback,
+    /// Trust the host key of the [`Modal::SshHostKey`] (the app answers
+    /// its question and closes it).
+    SshTrust,
+    /// Send the answers typed in the [`Modal::SshPrompt`] (the app takes
+    /// them from the dialog).
+    SshSubmit,
+    /// Decline the question of the SSH dialog.
+    SshDecline,
 }
 
 fn edit_text(s: &mut String, key: &KeyEvent) -> bool {
@@ -1372,6 +1417,9 @@ impl Modal {
     pub fn handle_key(&mut self, key: KeyEvent, conn_count: usize) -> ModalOutcome {
         if key.kind == KeyEventKind::Release {
             return ModalOutcome::Stay;
+        }
+        if let Some(outcome) = self.ssh_key(&key) {
+            return outcome;
         }
         if key.code == KeyCode::Esc {
             // Esc during a test stops the test and keeps the form.
@@ -1491,7 +1539,47 @@ impl Modal {
                 };
                 ModalOutcome::Stay
             }
+            // Handled by `ssh_key`.
+            Modal::SshHostKey { .. } | Modal::SshPrompt { .. } => ModalOutcome::Stay,
         }
+    }
+
+    /// The keys of the SSH dialogs; `None` for other dialogs.
+    fn ssh_key(&mut self, key: &KeyEvent) -> Option<ModalOutcome> {
+        let typing = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let outcome = match self {
+            Modal::SshHostKey { .. } => match key.code {
+                KeyCode::Char('y' | 'Y') if typing => ModalOutcome::SshTrust,
+                KeyCode::Char('n' | 'N') if typing => ModalOutcome::SshDecline,
+                KeyCode::Esc => ModalOutcome::SshDecline,
+                _ => ModalOutcome::Stay,
+            },
+            Modal::SshPrompt { fields, focus, .. } => {
+                let n = fields.len().max(1);
+                match key.code {
+                    KeyCode::Esc => return Some(ModalOutcome::SshDecline),
+                    KeyCode::Enter => return Some(ModalOutcome::SshSubmit),
+                    KeyCode::Tab => *focus = (*focus + 1) % n,
+                    KeyCode::BackTab => *focus = (*focus + n - 1) % n,
+                    KeyCode::Backspace => {
+                        if let Some((_, _, input)) = fields.get_mut(*focus) {
+                            input.pop();
+                        }
+                    }
+                    KeyCode::Char(c) if typing => {
+                        if let Some((_, _, input)) = fields.get_mut(*focus) {
+                            input.push(c);
+                        }
+                    }
+                    _ => {}
+                }
+                ModalOutcome::Stay
+            }
+            _ => return None,
+        };
+        Some(outcome)
     }
 
     /// Inserts pasted text into the modal's text input, if it has one.
@@ -1509,6 +1597,13 @@ impl Modal {
             Modal::Password { input, .. } => {
                 for c in text.chars().filter(|c| !c.is_control()) {
                     input.push(c);
+                }
+            }
+            Modal::SshPrompt { fields, focus, .. } => {
+                if let Some((_, _, input)) = fields.get_mut(*focus) {
+                    for c in text.chars().filter(|c| !c.is_control()) {
+                        input.push(c);
+                    }
                 }
             }
             _ => {}
@@ -1652,6 +1747,24 @@ impl ModalView<'_> {
                 });
                 (PASSWORD_WIDTH, 3 + error_rows)
             }
+            Modal::SshHostKey { hop, .. } => (
+                SSH_WIDTH,
+                // Host, (via), algorithm, fingerprint, file, a blank line,
+                // the question; borders.
+                if hop.via.is_some() { 9 } else { 8 },
+            ),
+            Modal::SshPrompt {
+                instruction,
+                fields,
+                retry,
+                ..
+            } => {
+                let rows = ssh_prompt_layout(instruction, fields.len(), *retry).rows;
+                (
+                    SSH_WIDTH,
+                    u16::try_from(rows).unwrap_or(u16::MAX).saturating_add(2),
+                )
+            }
         };
         centered(area, w, h)
     }
@@ -1694,6 +1807,25 @@ impl ModalView<'_> {
                 (
                     label_w.saturating_add(cols),
                     u16::try_from(row).unwrap_or(0),
+                )
+            }
+            Modal::SshPrompt {
+                instruction,
+                fields,
+                focus,
+                retry,
+                ..
+            } => {
+                let (_, echo, input) = fields.get(*focus)?;
+                let width = usize::from(r.width.saturating_sub(4));
+                let label_w = ssh_label_width(fields);
+                let shown = ssh_field_shown(input, *echo, width.saturating_sub(label_w + 1));
+                let row = ssh_prompt_layout(instruction, fields.len(), *retry).first_field + focus;
+                (
+                    u16::try_from(label_w + 1)
+                        .unwrap_or(u16::MAX)
+                        .saturating_add(text_cols(&shown)),
+                    u16::try_from(row).unwrap_or(u16::MAX),
                 )
             }
             Modal::Export(st) if st.connecting.is_some() => return None,
@@ -1839,6 +1971,8 @@ impl Widget for ModalView<'_> {
             }
             Modal::TxClose { .. } => tr(Msg::TxCloseTitle).into(),
             Modal::ConfirmDestructive { .. } => tr(Msg::ProductionTitle).into(),
+            Modal::SshHostKey { .. } => tr(Msg::SshHostKeyTitle).into(),
+            Modal::SshPrompt { title, .. } => title.clone(),
         };
         let hint = match self.modal {
             Modal::Confirm { .. } => tr(Msg::ConfirmHint),
@@ -1855,6 +1989,9 @@ impl Widget for ModalView<'_> {
             Modal::Password { .. } => tr(Msg::PasswordHint),
             Modal::TxClose { .. } => tr(Msg::TxCloseHint),
             Modal::ConfirmDestructive { .. } => tr(Msg::ConfirmHint),
+            Modal::SshHostKey { .. } => tr(Msg::SshHostKeyHint),
+            Modal::SshPrompt { fields, .. } if fields.len() > 1 => tr(Msg::SshPromptFieldsHint),
+            Modal::SshPrompt { .. } => tr(Msg::SshPromptHint),
         };
         Clear.render(rect, buf);
         let block = Block::default()
@@ -1947,6 +2084,38 @@ impl Widget for ModalView<'_> {
                 }
                 out
             }
+            Modal::SshHostKey {
+                hop,
+                name,
+                algorithm,
+                fingerprint,
+                save_to,
+                ..
+            } => host_key_lines(
+                HostKeyView {
+                    hop,
+                    name,
+                    algorithm,
+                    fingerprint,
+                    save_to,
+                },
+                t,
+                usize::from(inner.width),
+            ),
+            Modal::SshPrompt {
+                instruction,
+                fields,
+                focus,
+                retry,
+                ..
+            } => ssh_prompt_lines(
+                instruction,
+                fields,
+                *focus,
+                *retry,
+                t,
+                usize::from(inner.width),
+            ),
             Modal::CopyAs(st) => {
                 let check = if st.headers { "[x]" } else { "[ ]" };
                 vec![
@@ -2002,6 +2171,209 @@ fn password_label() -> String {
 fn password_shown(input: &PasswordInput, width: usize) -> String {
     let room = width.saturating_sub(usize::from(text_cols(&password_label())));
     field_view(&"•".repeat(input.char_count()), room)
+}
+
+/// Width of the SSH dialogs.
+const SSH_WIDTH: u16 = 70;
+
+/// Most rows an SSH question's instruction takes.
+const SSH_INSTRUCTION_ROWS: usize = 6;
+
+/// Where the parts of a [`Modal::SshPrompt`] go, in rows of its inside.
+struct SshPromptLayout {
+    /// The first field's row.
+    first_field: usize,
+    /// All the rows.
+    rows: usize,
+}
+
+/// The rows of an SSH question's instruction, cut at [`SSH_WIDTH`] (hard
+/// wraps, so the rows are known before drawing) and at
+/// [`SSH_INSTRUCTION_ROWS`].
+fn instruction_rows(instruction: &str) -> Vec<String> {
+    use unicode_width::UnicodeWidthChar;
+    let width = usize::from(SSH_WIDTH - 4);
+    let mut rows = Vec::new();
+    for line in instruction.lines() {
+        let mut row = String::new();
+        let mut used = 0;
+        for c in line.chars() {
+            let w = c.width().unwrap_or(0);
+            if used + w > width {
+                rows.push(std::mem::take(&mut row));
+                used = 0;
+            }
+            row.push(c);
+            used += w;
+        }
+        rows.push(row);
+    }
+    if rows.len() > SSH_INSTRUCTION_ROWS {
+        rows.truncate(SSH_INSTRUCTION_ROWS);
+        if let Some(last) = rows.last_mut() {
+            last.push('…');
+        }
+    }
+    rows
+}
+
+/// The layout of a [`Modal::SshPrompt`]: the instruction and a blank line
+/// (when there is one), the fields, then a blank line and the refused
+/// answer's notice (`retry`).
+fn ssh_prompt_layout(instruction: &str, fields: usize, retry: bool) -> SshPromptLayout {
+    let instruction = instruction_rows(instruction).len();
+    let first_field = if instruction == 0 { 0 } else { instruction + 1 };
+    SshPromptLayout {
+        first_field,
+        rows: first_field + fields.max(1) + if retry { 2 } else { 0 },
+    }
+}
+
+/// The width of the widest label of an SSH question's fields (at most
+/// half the dialog).
+fn ssh_label_width(fields: &[(String, bool, PasswordInput)]) -> usize {
+    fields
+        .iter()
+        .map(|(label, _, _)| unicode_width::UnicodeWidthStr::width(label.as_str()))
+        .max()
+        .unwrap_or(0)
+        .min(usize::from(SSH_WIDTH / 2))
+}
+
+/// The answer of an SSH question's field as shown in `room` columns: the
+/// text when it may be shown (`echo`), else one `•` per character.
+fn ssh_field_shown(input: &PasswordInput, echo: bool, room: usize) -> String {
+    if echo {
+        field_view(input.0.expose(), room)
+    } else {
+        field_view(&"•".repeat(input.char_count()), room)
+    }
+}
+
+/// `text` cut to `width` columns, `…` at the end when cut.
+fn cut(text: &str, width: usize) -> String {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    if text.width() <= width {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for c in text.chars() {
+        let w = c.width().unwrap_or(0);
+        if used + w + 1 > width {
+            break;
+        }
+        used += w;
+        out.push(c);
+    }
+    out.push('…');
+    out
+}
+
+/// The lines of a [`Modal::SshPrompt`] `width` columns wide.
+fn ssh_prompt_lines(
+    instruction: &str,
+    fields: &[(String, bool, PasswordInput)],
+    focus: usize,
+    retry: bool,
+    t: &Theme,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let text = Style::default().fg(t.text);
+    let mut out: Vec<Line> = instruction_rows(instruction)
+        .into_iter()
+        .map(|row| Line::styled(row, text))
+        .collect();
+    if !out.is_empty() {
+        out.push(Line::default());
+    }
+    let label_w = ssh_label_width(fields);
+    let room = width.saturating_sub(label_w + 1);
+    for (i, (label, echo, input)) in fields.iter().enumerate() {
+        let label_style = if i == focus && fields.len() > 1 {
+            Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
+        } else {
+            text
+        };
+        let label = cut(label, label_w);
+        let pad = label_w.saturating_sub(unicode_width::UnicodeWidthStr::width(label.as_str()));
+        out.push(Line::from(vec![
+            Span::styled(format!("{label}{} ", " ".repeat(pad)), label_style),
+            Span::styled(ssh_field_shown(input, *echo, room), text),
+        ]));
+    }
+    if retry {
+        out.push(Line::default());
+        out.push(Line::styled(
+            tr(Msg::SshAnswerRefused),
+            Style::default().fg(t.warning),
+        ));
+    }
+    out
+}
+
+/// What the [`Modal::SshHostKey`] shows.
+struct HostKeyView<'a> {
+    hop: &'a HopLabel,
+    name: &'a str,
+    algorithm: &'a str,
+    fingerprint: &'a str,
+    save_to: &'a std::path::Path,
+}
+
+/// The lines of a [`Modal::SshHostKey`] `width` columns wide: one per
+/// detail (values cut to fit; a path keeps its end), a blank line and the
+/// question.
+fn host_key_lines(v: HostKeyView<'_>, t: &Theme, width: usize) -> Vec<Line<'static>> {
+    let labels = [
+        Msg::SshHostKeyHost,
+        Msg::SshHostKeyAlgorithm,
+        Msg::SshHostKeyFingerprint,
+        Msg::SshHostKeySaveTo,
+    ];
+    let label_w = labels
+        .iter()
+        .map(|m| unicode_width::UnicodeWidthStr::width(tr(*m)))
+        .max()
+        .unwrap_or(0);
+    let room = width.saturating_sub(label_w + 1);
+    let row = |label: &str, value: String, style: Style| {
+        let pad = label_w.saturating_sub(unicode_width::UnicodeWidthStr::width(label));
+        Line::from(vec![
+            Span::styled(
+                format!("{label}{} ", " ".repeat(pad)),
+                Style::default().fg(t.dim),
+            ),
+            Span::styled(value, style),
+        ])
+    };
+    let text = Style::default().fg(t.text);
+    let mut out = vec![row(tr(Msg::SshHostKeyHost), cut(v.name, room), text)];
+    if let Some(via) = &v.hop.via {
+        out.push(row("", cut(&format!("via {via}"), room), text));
+    }
+    out.push(row(
+        tr(Msg::SshHostKeyAlgorithm),
+        cut(v.algorithm, room),
+        text,
+    ));
+    out.push(row(
+        tr(Msg::SshHostKeyFingerprint),
+        cut(v.fingerprint, room),
+        Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+    ));
+    let file = if v.save_to.as_os_str().is_empty() {
+        cut(tr(Msg::SshHostKeyNoFile), room)
+    } else {
+        field_view(&v.save_to.display().to_string(), room + 1)
+    };
+    out.push(row(tr(Msg::SshHostKeySaveTo), file, text));
+    out.push(Line::default());
+    out.push(Line::styled(
+        tr(Msg::SshHostKeyQuestion),
+        Style::default().fg(t.warning).add_modifier(Modifier::BOLD),
+    ));
+    out
 }
 
 /// Most commands the palette lists at once.
@@ -3634,5 +4006,183 @@ mod tests {
         assert!(drawn.contains("xTAIL"));
         let Modal::TextView(st) = &m else { panic!() };
         assert!(st.hscroll > usize::from(u16::MAX));
+    }
+
+    fn hop(via: Option<&str>) -> HopLabel {
+        HopLabel {
+            user: "srvmgf".into(),
+            host: "177.128.224.191".into(),
+            port: 22222,
+            via: via.map(str::to_owned),
+        }
+    }
+
+    fn host_key_modal(via: Option<&str>, save_to: &str) -> Modal {
+        Modal::SshHostKey {
+            prompt_id: 1,
+            hop: hop(via),
+            name: "[177.128.224.191]:22222".into(),
+            algorithm: "ssh-ed25519".into(),
+            fingerprint: "SHA256:uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s".into(),
+            save_to: PathBuf::from(save_to),
+        }
+    }
+
+    fn screen_text(term: &ratatui::Terminal<ratatui::backend::TestBackend>) -> String {
+        term.backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn ssh_host_key_only_y_trusts() {
+        init(Locale::PtBr);
+        let mut m = host_key_modal(None, "/h/.ssh/known_hosts");
+        assert_eq!(m.handle_key(key(KeyCode::Enter), 0), ModalOutcome::Stay);
+        assert_eq!(
+            m.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL), 0),
+            ModalOutcome::Stay
+        );
+        assert_eq!(m.handle_key(key(KeyCode::Char('x')), 0), ModalOutcome::Stay);
+        assert_eq!(
+            m.handle_key(key(KeyCode::Char('y')), 0),
+            ModalOutcome::SshTrust
+        );
+        assert_eq!(
+            m.handle_key(key(KeyCode::Char('n')), 0),
+            ModalOutcome::SshDecline
+        );
+        assert_eq!(m.handle_key(key(KeyCode::Esc), 0), ModalOutcome::SshDecline);
+    }
+
+    #[test]
+    fn ssh_host_key_dialog_80x24() {
+        init(Locale::PtBr);
+        let m = host_key_modal(Some("bastion1"), "/home/srvmgf/.ssh/known_hosts");
+        let term = render_term(&m, 80, 24);
+        let text = screen_text(&term);
+        assert!(text.contains(tr(Msg::SshHostKeyTitle)), "{text}");
+        assert!(text.contains("via bastion1"), "{text}");
+        assert!(text.contains(tr(Msg::SshHostKeyHint)), "{text}");
+        insta::assert_snapshot!("ssh_host_key_80x24", term.backend());
+        // `UserKnownHostsFile none`: says the key will not be written.
+        let m = host_key_modal(None, "");
+        let text = screen_text(&render_term(&m, 80, 24));
+        assert!(text.contains(tr(Msg::SshHostKeyNoFile)), "{text}");
+        assert!(!text.contains("via "), "{text}");
+        // A long path keeps its end.
+        let long = format!("/{}/known_hosts", "d".repeat(100));
+        let text = screen_text(&render_term(&host_key_modal(None, &long), 80, 24));
+        assert!(text.contains("…dddd"), "{text}");
+        assert!(text.contains("d/known_hosts │"), "{text}");
+    }
+
+    fn kbd_modal() -> Modal {
+        Modal::SshPrompt {
+            prompt_id: 2,
+            title: "Two-factor login".into(),
+            instruction: "Answer both questions.".into(),
+            fields: vec![
+                ("Login:".into(), true, PasswordInput::default()),
+                ("Verification code:".into(), false, PasswordInput::default()),
+            ],
+            focus: 0,
+            retry: true,
+        }
+    }
+
+    fn ssh_fields(m: &Modal) -> Vec<String> {
+        let Modal::SshPrompt { fields, .. } = m else {
+            panic!("{m:?}")
+        };
+        fields
+            .iter()
+            .map(|(_, _, input)| input.0.expose().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn ssh_prompt_keys_and_paste() {
+        init(Locale::PtBr);
+        let mut m = kbd_modal();
+        type_in(&mut m, "ana");
+        assert_eq!(m.handle_key(key(KeyCode::Tab), 0), ModalOutcome::Stay);
+        type_in(&mut m, "1234");
+        m.handle_key(key(KeyCode::Backspace), 0);
+        m.paste("9\n");
+        assert_eq!(ssh_fields(&m), ["ana", "1239"]);
+        // Tab wraps around, BackTab goes back.
+        m.handle_key(key(KeyCode::Tab), 0);
+        type_in(&mut m, "!");
+        m.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), 0);
+        type_in(&mut m, "0");
+        assert_eq!(ssh_fields(&m), ["ana!", "12390"]);
+        assert!(!format!("{m:?}").contains("12390"), "Debug never shows it");
+        assert_eq!(
+            m.handle_key(key(KeyCode::Enter), 0),
+            ModalOutcome::SshSubmit
+        );
+        assert_eq!(m.handle_key(key(KeyCode::Esc), 0), ModalOutcome::SshDecline);
+    }
+
+    #[test]
+    fn ssh_prompt_dialog_80x24() {
+        init(Locale::PtBr);
+        let mut m = kbd_modal();
+        type_in(&mut m, "ana");
+        m.handle_key(key(KeyCode::Tab), 0);
+        type_in(&mut m, "123456");
+        let term = render_term(&m, 80, 24);
+        let text = screen_text(&term);
+        assert!(text.contains("Login:             ana"), "{text}");
+        assert!(text.contains("Verification code: ••••••"), "{text}");
+        assert!(!text.contains("123456"), "{text}");
+        assert!(text.contains(tr(Msg::SshAnswerRefused)), "{text}");
+        assert!(text.contains(tr(Msg::SshPromptFieldsHint)), "{text}");
+        // The cursor sits after the focused field's dots.
+        let area = Rect::new(0, 0, 80, 24);
+        let theme = Theme::default();
+        let v = ModalView {
+            modal: &m,
+            connections: &[],
+            theme: &theme,
+        };
+        let (x, y) = v.cursor(area).expect("cursor");
+        let buf = term.backend().buffer();
+        assert_eq!(buf[(x - 1, y)].symbol(), "•");
+        assert_eq!(buf[(x, y)].symbol(), " ");
+        insta::assert_snapshot!("ssh_prompt_80x24", term.backend());
+    }
+
+    #[test]
+    fn ssh_passphrase_scrolls_past_width() {
+        init(Locale::PtBr);
+        let mut m = Modal::SshPrompt {
+            prompt_id: 3,
+            title: "Passphrase de /k/id".into(),
+            instruction: String::new(),
+            fields: vec![("Passphrase:".into(), false, PasswordInput::default())],
+            focus: 0,
+            retry: false,
+        };
+        type_in(&mut m, &"x".repeat(100));
+        let term = render_term(&m, 80, 24);
+        let text = screen_text(&term);
+        assert!(text.contains("Passphrase: …••"), "{text}");
+        assert!(text.contains(tr(Msg::SshPromptHint)), "{text}");
+        let area = Rect::new(0, 0, 80, 24);
+        let theme = Theme::default();
+        let v = ModalView {
+            modal: &m,
+            connections: &[],
+            theme: &theme,
+        };
+        let r = v.rect(area);
+        let (x, y) = v.cursor(area).expect("cursor");
+        assert!(x < r.x + r.width - 2, "cursor {x} past the field of {r:?}");
+        assert_eq!(term.backend().buffer()[(x - 1, y)].symbol(), "•");
     }
 }
