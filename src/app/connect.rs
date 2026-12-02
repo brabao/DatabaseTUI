@@ -94,6 +94,7 @@ impl App {
         let typed = form.typed_password();
         let use_saved = form.keeps_saved_password();
         let tested = form.tested_ssh_secrets();
+        let ssh_at_start = form.ssh_preview_text();
         if let Some((_, task)) = self.connect_test.take() {
             task.abort();
         }
@@ -117,6 +118,7 @@ impl App {
             });
         });
         self.connect_test = Some((form_id, task.abort_handle()));
+        self.connect_test_ssh = ssh_at_start;
     }
 
     /// Shows a test result in the form that asked for it; answers for a
@@ -137,8 +139,12 @@ impl App {
             return;
         }
         self.connect_test = None;
+        let ssh_at_start = self.connect_test_ssh.take();
         if let Some(Modal::ConnectionForm(f)) = &mut self.modal {
-            f.take_tested_ssh_secrets(ssh_secrets);
+            // Secrets tied to SSH fields that changed meanwhile are stale.
+            if f.ssh_preview_text() == ssh_at_start {
+                f.take_tested_ssh_secrets(ssh_secrets);
+            }
         }
         if result == Err(DbError::Cancelled) {
             // An SSH question declined: like `Esc` on the password dialog,

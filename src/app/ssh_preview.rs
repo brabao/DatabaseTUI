@@ -2,7 +2,8 @@
 //! is resolved off the UI thread, 300 ms after the last change to the SSH
 //! fields, and an answer only counts while the fields still hold what it
 //! was asked for. A fresh resolution with a `LocalForward` suggests the
-//! database's host and port.
+//! database's host and port (for a saved connection, only after the SSH
+//! fields were edited).
 
 use std::time::Duration;
 
@@ -100,7 +101,11 @@ impl App {
         if form.ssh_preview_text().as_deref() != Some(text_for) {
             return;
         }
-        let forward = result.as_ref().ok().and_then(|p| p.local_forward.clone());
+        let forward = result
+            .as_ref()
+            .ok()
+            .and_then(|p| p.local_forward.clone())
+            .filter(|_| form.ssh_suggestion_allowed());
         form.ssh_preview = Some(result);
         form.ssh_preview_for = text_for.to_string();
         if let Some((host, port)) = forward {

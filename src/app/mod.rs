@@ -195,6 +195,8 @@ pub struct App {
     run_after_pick: bool,
     /// The connection form's running test: its id and its task.
     connect_test: Option<(u64, tokio::task::AbortHandle)>,
+    /// The form's SSH fields when the running test started.
+    connect_test_ssh: Option<String>,
     /// Id of the last connection test started.
     next_connect_test: u64,
     /// Connections whose server was reported older than supported (the
@@ -377,6 +379,7 @@ impl App {
             _instance_lock: instance_lock,
             run_after_pick: false,
             connect_test: None,
+            connect_test_ssh: None,
             next_connect_test: 0,
             version_warned: HashSet::new(),
             kind_warned: HashSet::new(),

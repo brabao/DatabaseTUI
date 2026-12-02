@@ -214,6 +214,12 @@ pub struct ConnectionFormState {
     /// The SSH fields ([`ConnectionFormState::ssh_preview_text`]) the
     /// resolution shown is for; empty when none is.
     pub ssh_preview_for: String,
+    /// For a form opened to edit a connection: the SSH fields
+    /// ([`ConnectionFormState::ssh_preview_text`], empty when none) it was
+    /// opened with. A `LocalForward` suggestion only applies once they
+    /// differ (the saved host counts as typed by the user); `None` for a
+    /// new connection.
+    pub ssh_opened: Option<String>,
     /// First row of the fields shown when they do not all fit (kept
     /// between frames so the window only moves to follow the focus).
     pub(super) scroll: Cell<usize>,
@@ -255,6 +261,7 @@ impl Clone for ConnectionFormState {
             ssh_passphrase: self.ssh_passphrase.clone(),
             ssh_preview: self.ssh_preview.clone(),
             ssh_preview_for: self.ssh_preview_for.clone(),
+            ssh_opened: self.ssh_opened.clone(),
             scroll: self.scroll.clone(),
         }
     }
@@ -292,6 +299,7 @@ impl PartialEq for ConnectionFormState {
             && self.ssh_passphrase == other.ssh_passphrase
             && self.ssh_preview == other.ssh_preview
             && self.ssh_preview_for == other.ssh_preview_for
+            && self.ssh_opened == other.ssh_opened
         // `scroll` is where the window was drawn, not what was typed.
     }
 }
@@ -330,6 +338,7 @@ impl Default for ConnectionFormState {
             ssh_passphrase: None,
             ssh_preview: None,
             ssh_preview_for: String::new(),
+            ssh_opened: None,
             scroll: Cell::new(0),
         }
     }
@@ -386,7 +395,18 @@ impl ConnectionFormState {
                 }
             }
         }
+        f.ssh_opened = Some(f.ssh_preview_text().unwrap_or_default());
         f
+    }
+
+    /// Whether a `LocalForward` suggestion may fill the database's host:
+    /// always for a new connection, and for an edited one only after the
+    /// SSH fields changed from what was saved.
+    pub fn ssh_suggestion_allowed(&self) -> bool {
+        match &self.ssh_opened {
+            None => true,
+            Some(opened) => self.ssh_preview_text().as_deref() != Some(opened.as_str()),
+        }
     }
 
     /// The fields shown for the chosen engine, in order.

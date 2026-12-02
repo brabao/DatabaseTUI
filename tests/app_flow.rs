@@ -5963,6 +5963,63 @@ fn test_connection_with_ssh() {
 }
 
 #[test]
+fn test_connection_drops_ssh_secrets_when_fields_changed_meanwhile() {
+    let name = "test_connection_drops_ssh_secrets_when_fields_changed_meanwhile";
+    let hold = Arc::new(tokio::sync::Notify::new());
+    let fake = FakeSsh {
+        prompts: vec![passphrase_request(&ssh_host(name))],
+        hold: Some(hold.clone()),
+        ..FakeSsh::default()
+    };
+    let (mut t, _, _) = ssh_app(name, fake, 1);
+    t.plain(KeyCode::F(2));
+    t.plain(KeyCode::Char('e'));
+    t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    assert_eq!(conn_form(&t.app).test, TestState::Running);
+    // The SSH user changes while the test waits.
+    form_focus(&mut t, FormField::SshUser);
+    t.type_str("outro");
+    hold.notify_one();
+    t.pump_until("the passphrase question", TIMEOUT, |a| {
+        ssh_prompt_modal(a).is_some()
+    });
+    t.type_str("segredo-ssh");
+    t.plain(KeyCode::Enter);
+    t.pump_until("the test result", TIMEOUT, |a| {
+        conn_form(a).test != TestState::Running
+    });
+    let f = conn_form(&t.app);
+    assert!(f.ssh_passphrase.is_none(), "{:?}", f.ssh_passphrase);
+    assert!(f.ssh_password.is_none());
+}
+
+#[test]
+fn local_forward_on_an_edited_connection_waits_for_an_ssh_edit() {
+    let toml = "[[connection]]\nid = \"f1\"\nname = \"saved\"\nkind = \"postgres\"\n\
+                host = \"localhost\"\nport = 5432\nuser = \"u\"\ndatabase = \"app\"\n\
+                password = \"none\"\n[connection.ssh]\nhost = \"tunel-7lagoas-db\"\n";
+    let mut t = TestApp::with_connections_toml(toml);
+    let other = "Host outro\n  HostName 10.0.0.9\n  LocalForward 33306 db:3306\n";
+    write_ssh_config(&t, &format!("{DESIGN_ALIAS}{other}"));
+    t.plain(KeyCode::F(2));
+    t.plain(KeyCode::Char('e'));
+    wait_preview(&mut t);
+    // Opening resolves the line but does not rewrite the saved host.
+    let f = conn_form(&t.app);
+    assert!(f.ssh_preview.as_ref().is_some_and(|p| p.is_ok()));
+    assert_eq!((f.host.as_str(), f.port.as_str()), ("localhost", "5432"));
+    // Editing the SSH host does.
+    form_focus(&mut t, FormField::SshHost);
+    for _ in 0.."tunel-7lagoas-db".len() {
+        t.plain(KeyCode::Backspace);
+    }
+    t.type_str("outro");
+    wait_preview(&mut t);
+    let f = conn_form(&t.app);
+    assert_eq!((f.host.as_str(), f.port.as_str()), ("db", "3306"));
+}
+
+#[test]
 fn test_connection_ssh_secret_reaches_the_keyring_on_save() {
     let name = "test_connection_ssh_secret_reaches_the_keyring_on_save";
     let fake = FakeSsh {
