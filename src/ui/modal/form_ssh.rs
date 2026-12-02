@@ -116,7 +116,7 @@ impl SshPreview {
             line,
             via,
             user: r.user.clone(),
-            user_from_config: r.user != env.local_user,
+            user_from_config: r.user != env.local_user(),
             port: r.port,
             port_from_config: r.port != 22,
             key,

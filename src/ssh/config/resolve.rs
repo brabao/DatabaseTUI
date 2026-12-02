@@ -288,10 +288,10 @@ impl Resolver<'_> {
                         "host" => pattern_list_matches(&self.current_host(), list, true),
                         "originalhost" => pattern_list_matches(self.alias, list, true),
                         "user" => {
-                            let user = self.s.user.as_deref().unwrap_or(&self.env.local_user);
+                            let user = self.s.user.as_deref().unwrap_or(self.env.local_user());
                             pattern_list_matches(user, list, false)
                         }
-                        _ => pattern_list_matches(&self.env.local_user, list, false),
+                        _ => pattern_list_matches(self.env.local_user(), list, false),
                     }
                 }
                 "exec" | "localnetwork" | "tagged" => {
@@ -610,7 +610,10 @@ impl Resolver<'_> {
             None => self.alias.to_string(),
         };
         let port = s.port.unwrap_or(22);
-        let user = s.user.clone().unwrap_or_else(|| env.local_user.clone());
+        let user = s
+            .user
+            .clone()
+            .unwrap_or_else(|| env.local_user().to_string());
         let short_host = env
             .local_host
             .split('.')
@@ -619,7 +622,7 @@ impl Resolver<'_> {
             .to_string();
         let port_text = port.to_string();
         let home = env.home.display().to_string();
-        let uid = env.uid.to_string();
+        let uid = env.uid().to_string();
         let key_alias = s.host_key_alias.as_deref().unwrap_or(&hostname);
         let jump = match &s.proxy_jump {
             Some(j) if j.value != "none" => j.value.as_str(),
@@ -629,7 +632,7 @@ impl Resolver<'_> {
             ('h', &hostname),
             ('p', &port_text),
             ('r', &user),
-            ('u', &env.local_user),
+            ('u', env.local_user()),
             ('n', self.alias),
             ('d', &home),
             ('l', &env.local_host),

@@ -39,18 +39,40 @@ pub fn socket_root(env: &SshEnv) -> Result<PathBuf, SshError> {
 
 /// [`socket_root`], with `fallback` standing for `/tmp` (tests).
 pub(super) fn socket_root_in(env: &SshEnv, fallback: &Path) -> Result<PathBuf, SshError> {
-    let name = format!("databasetui-{}", env.uid);
+    let root = root_path_in(env, fallback);
+    private_dir(&root, env.uid())?;
+    Ok(root)
+}
+
+/// Where [`socket_root_in`] puts the directory, without touching it.
+fn root_path_in(env: &SshEnv, fallback: &Path) -> PathBuf {
+    let name = format!("databasetui-{}", env.uid());
     let preferred = match &env.runtime_dir {
         Some(run) if run.is_dir() => run.join("databasetui"),
         _ => env.temp_dir.join(&name),
     };
-    let root = if fits(&preferred) {
+    if fits(&preferred) {
         preferred
     } else {
         fallback.join(&name)
-    };
-    private_dir(&root, env.uid)?;
-    Ok(root)
+    }
+}
+
+/// [`remove_leftovers`] in the socket directory of `env`, when it already
+/// exists and is ours; never creates it.
+pub(super) fn remove_leftovers_of(env: &SshEnv) {
+    remove_leftovers_in(env, Path::new("/tmp"));
+}
+
+/// [`remove_leftovers_of`], with `fallback` standing for `/tmp`.
+pub(super) fn remove_leftovers_in(env: &SshEnv, fallback: &Path) {
+    let root = root_path_in(env, fallback);
+    if root.symlink_metadata().is_ok() {
+        // Checks it is a private directory of ours first.
+        if let Ok(root) = socket_root_in(env, fallback) {
+            remove_leftovers(&root);
+        }
+    }
 }
 
 /// Whether every socket under `root` stays under [`MAX_SOCKET_PATH`].
@@ -297,7 +319,10 @@ pub(super) mod tests {
         let fallback = d.path().join("fallback");
         std::fs::create_dir(&fallback).unwrap();
         let root = socket_root_in(&env, &fallback).unwrap();
-        assert_eq!(root, env.temp_dir.join(format!("databasetui-{}", env.uid)));
+        assert_eq!(
+            root,
+            env.temp_dir.join(format!("databasetui-{}", env.uid()))
+        );
         assert_eq!(mode(&root), 0o700);
         // Again: the directory is reused.
         assert_eq!(socket_root_in(&env, &fallback).unwrap(), root);
@@ -319,8 +344,7 @@ pub(super) mod tests {
 
         // A directory of another user is an error.
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut other = env.clone();
-        other.uid = env.uid.wrapping_add(1);
+        let other = env.clone().with_uid(env.uid().wrapping_add(1));
         assert!(matches!(
             socket_root_in(&other, &fallback),
             Err(SshError::LocalSocket { .. })
@@ -351,7 +375,7 @@ pub(super) mod tests {
         assert_eq!(env3.temp_dir.as_os_str().len(), 120);
         std::fs::create_dir(&env3.temp_dir).unwrap();
         let root = socket_root_in(&env3, &fallback).unwrap();
-        assert_eq!(root, fallback.join(format!("databasetui-{}", env3.uid)));
+        assert_eq!(root, fallback.join(format!("databasetui-{}", env3.uid())));
         assert_eq!(mode(&root), 0o700);
     }
 
