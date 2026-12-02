@@ -5190,6 +5190,30 @@ fn ssh_host_key_modal_trust() {
 }
 
 #[test]
+fn ssh_dialog_ignores_input_right_after_it_shows() {
+    let name = "ssh_dialog_ignores_input_right_after_it_shows";
+    let fake = FakeSsh {
+        prompts: vec![host_key_request(&ssh_host(name))],
+        ..FakeSsh::default()
+    };
+    let (mut t, server, _) = ssh_app(name, fake, 1);
+    // A long guard, so the first `y` is surely inside it.
+    t.app.set_ssh_input_guard(Duration::from_secs(3600));
+    t.plain(KeyCode::F(5));
+    t.pump_until("the host key question", TIMEOUT, host_key_modal);
+    t.plain(KeyCode::Char('y'));
+    t.send(AppEvent::Input(Event::Paste("y".into())));
+    t.pump_for(Duration::from_millis(100));
+    assert!(host_key_modal(&t.app), "a typed y trusted the host");
+    assert_eq!(server.attempts(), 0);
+    // After the window the same key answers.
+    t.app.expire_ssh_input_guard();
+    t.plain(KeyCode::Char('y'));
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 1") == 1);
+}
+
+#[test]
 fn ssh_host_key_modal_decline_aborts() {
     let name = "ssh_host_key_modal_decline_aborts";
     let fake = FakeSsh {

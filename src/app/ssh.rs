@@ -14,6 +14,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use tokio::sync::oneshot;
@@ -98,6 +99,11 @@ impl Prompter for UiPrompter {
         rx.await.unwrap_or(PromptAnswer::Declined)
     }
 }
+
+/// How long a dialog that just popped up ignores input: keys typed for
+/// whatever the user was doing must not trust a host or answer a
+/// password field.
+pub(super) const INPUT_GUARD: Duration = Duration::from_millis(300);
 
 /// A question waiting in the app's queue.
 pub(super) struct PendingPrompt {
@@ -303,6 +309,7 @@ impl App {
                     }
                 }
                 self.modal = Some(dialog);
+                self.ssh_input_from = Instant::now() + self.ssh_input_guard;
             }
         }
     }

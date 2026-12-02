@@ -246,6 +246,12 @@ pub struct App {
     /// The dialog an SSH question put aside, with its state: it comes back
     /// once no question is left.
     stashed_modal: Option<Modal>,
+    /// How long an SSH dialog ignores input after it becomes visible
+    /// ([`ssh::INPUT_GUARD`] unless a test changed it).
+    ssh_input_guard: Duration,
+    /// Until when the SSH dialog shown ignores keys and pastes (typing
+    /// meant for the editor must not answer a question that popped up).
+    ssh_input_from: Instant,
 }
 
 impl App {
@@ -398,6 +404,8 @@ impl App {
             next_ssh_preview: 0,
             ssh_prompts: ssh::PromptQueue::new(),
             stashed_modal: None,
+            ssh_input_guard: ssh::INPUT_GUARD,
+            ssh_input_from: Instant::now(),
         };
         for (msg, level) in startup {
             app.append_status(msg, level);
@@ -652,7 +660,25 @@ impl App {
         self.next_session
     }
 
+    /// Sets how long an SSH dialog ignores input once shown (tests).
+    #[doc(hidden)]
+    pub fn set_ssh_input_guard(&mut self, guard: Duration) {
+        self.ssh_input_guard = guard;
+    }
+
+    /// Ends the input guard of the SSH dialog shown now (tests).
+    #[doc(hidden)]
+    pub fn expire_ssh_input_guard(&mut self) {
+        self.ssh_input_from = Instant::now();
+    }
+
     fn on_input(&mut self, e: Event) -> Control {
+        if matches!(e, Event::Key(_) | Event::Paste(_))
+            && self.ssh_dialog_shown()
+            && Instant::now() < self.ssh_input_from
+        {
+            return Control::Continue;
+        }
         match e {
             Event::Key(k) if k.kind == KeyEventKind::Release => Control::Continue,
             Event::Key(k) => {
