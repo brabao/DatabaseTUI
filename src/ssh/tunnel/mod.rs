@@ -391,6 +391,11 @@ impl Tunnels {
         }
     }
 
+    /// The SSH environment the tunnels resolve `ssh_config` in.
+    pub fn env(&self) -> &SshEnv {
+        &self.inner.env
+    }
+
     /// Tunnels shared with nobody, with their own run-only host key trust,
     /// for "Test connection": each closes as soon as its last lease is
     /// dropped.

@@ -5,7 +5,6 @@
 //! in a tokio task; the UI thread only touches the in-memory password
 //! layer.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use super::event::AppEvent;
@@ -17,7 +16,8 @@ use crate::db::{open_session, ConnectContext, DbError};
 use crate::export::job::ExportRequest;
 use crate::i18n::{tr, trf, Msg};
 use crate::metadata::MetaKey;
-use crate::secrets::{MemorySecretStore, Secret, SecretError, Secrets};
+use crate::secrets::{Secret, SecretError, SshKept};
+use crate::ssh::tunnel::{LeaseRequest, TunnelSummary};
 use crate::ui::modal::{ConnectionFormState, Modal, PasswordInput, TestState};
 use crate::ui::statusbar::MessageLevel;
 
@@ -84,7 +84,8 @@ fn ssh_secrets_invalidated(previous: Option<&SshParams>, current: Option<&SshPar
 impl App {
     /// Starts testing `cfg` (from the open connection form) in the
     /// background, with the password typed in the form or, when editing
-    /// with the field empty, the saved one. The answer arrives as
+    /// with the field empty, the saved one, and the SSH secrets the form
+    /// kept from an earlier test. The answer arrives as
     /// [`AppEvent::ConnectTest`].
     pub(super) fn test_connection(&mut self, cfg: ConnectionConfig) {
         let Some(Modal::ConnectionForm(form)) = &self.modal else {
@@ -92,6 +93,7 @@ impl App {
         };
         let typed = form.typed_password();
         let use_saved = form.keeps_saved_password();
+        let tested = form.tested_ssh_secrets();
         if let Some((_, task)) = self.connect_test.take() {
             task.abort();
         }
@@ -101,8 +103,18 @@ impl App {
         let events = self.events.clone();
         let timeout = self.connect_timeout;
         let task = self.rt.spawn(async move {
-            let result = run_test(cfg, typed, use_saved, ctx, timeout).await;
-            let _ = events.send(AppEvent::ConnectTest { form_id, result });
+            let trial = Trial {
+                typed,
+                use_saved,
+                tested,
+            };
+            let outcome = run_test(cfg, trial, ctx, timeout).await;
+            let _ = events.send(AppEvent::ConnectTest {
+                form_id,
+                result: outcome.result,
+                tunnel: outcome.tunnel,
+                ssh_secrets: outcome.ssh_secrets,
+            });
         });
         self.connect_test = Some((form_id, task.abort_handle()));
     }
@@ -111,12 +123,23 @@ impl App {
     /// test that was cancelled or replaced, or whose form closed, are
     /// dropped. A missing or rejected password opens the password dialog
     /// instead (for a connection that uses one), which tests again; a
-    /// declined SSH question puts the form back without a result.
-    pub(super) fn on_connect_test(&mut self, form_id: u64, result: Result<ServerVersion, DbError>) {
+    /// declined SSH question puts the form back without a result. The SSH
+    /// secrets the test typed go to the form, which keeps them until it is
+    /// saved.
+    pub(super) fn on_connect_test(
+        &mut self,
+        form_id: u64,
+        result: Result<ServerVersion, DbError>,
+        tunnel: Option<TunnelSummary>,
+        ssh_secrets: Vec<SshKept>,
+    ) {
         if self.connect_test.as_ref().map(|(id, _)| *id) != Some(form_id) {
             return;
         }
         self.connect_test = None;
+        if let Some(Modal::ConnectionForm(f)) = &mut self.modal {
+            f.take_tested_ssh_secrets(ssh_secrets);
+        }
         if result == Err(DbError::Cancelled) {
             // An SSH question declined: like `Esc` on the password dialog,
             // the form is back as it was, with no result.
@@ -138,7 +161,7 @@ impl App {
                         form.test = TestState::Idle;
                         let id = form.editing.clone().unwrap_or_default();
                         let name = form.name.trim().to_string();
-                        self.ask_password(&id, &name, e, PendingConnect::Test(Box::new(form)));
+                        self.ask_password(&id, &name, e, PendingConnect::Test(form));
                         return;
                     }
                     other => self.modal = other,
@@ -148,10 +171,7 @@ impl App {
         if let Some(Modal::ConnectionForm(f)) = &mut self.modal {
             if f.test == TestState::Running {
                 f.test = match result {
-                    Ok(v) => TestState::Ok(trf(
-                        Msg::FormTestOk,
-                        &[("product", &v.product.name()), ("version", &v.version)],
-                    )),
+                    Ok(v) => TestState::Ok(test_ok_text(&v, tunnel.as_ref())),
                     Err(e) => TestState::Failed(e.localized()),
                 };
             }
@@ -185,14 +205,16 @@ impl App {
     /// file still describes the old connection. A typed password goes to
     /// the keyring (`keyring` mode, in the background, falling back to
     /// memory with a warning) or to memory only (`ask`, or when the
-    /// connection could not be written to disk).
+    /// connection could not be written to disk). The SSH secrets a "Test
+    /// connection" typed (`typed.ssh`) follow [`App::keep_tested_ssh`].
     pub(super) fn update_saved_password(
         &mut self,
         previous: Option<&ConnectionConfig>,
         c: &ConnectionConfig,
-        password: Option<Secret>,
+        typed: FormSecrets,
         persisted: bool,
     ) {
+        let FormSecrets { password, ssh } = typed;
         let mode = password_mode(c);
         let old_mode = previous.and_then(password_mode);
         let invalidate = persisted
@@ -201,17 +223,21 @@ impl App {
                     || matches!(mode, Some(PasswordMode::None))
                     || (old_mode == Some(PasswordMode::Keyring) && mode != old_mode)
             });
-        if persisted && ssh_secrets_invalidated(previous.and_then(|p| p.ssh()), c.ssh()) {
-            let old_ssh = previous.and_then(|p| p.ssh()).map(|s| s.secrets);
-            if let Some(forget) = self.forget_ssh_secrets(&c.id, old_ssh) {
-                self.rt.spawn(forget);
-            }
-        }
+        let ssh_forget =
+            if persisted && ssh_secrets_invalidated(previous.and_then(|p| p.ssh()), c.ssh()) {
+                let old_ssh = previous.and_then(|p| p.ssh()).map(|s| s.secrets);
+                self.forget_ssh_secrets(&c.id, old_ssh)
+            } else {
+                None
+            };
         let forget = if invalidate {
             self.forget_password(&c.id, old_mode)
         } else {
             None
         };
+        // After every forget: a forget of the connection (database password
+        // included) makes the SSH writes started before it write nothing.
+        self.keep_tested_ssh(c, ssh, persisted, ssh_forget);
         match (mode, password) {
             (Some(PasswordMode::Keyring), Some(p))
                 if persisted && !self.secrets.keyring_unavailable() =>
@@ -238,6 +264,51 @@ impl App {
         if let Some(forget) = forget {
             self.rt.spawn(forget);
         }
+    }
+
+    /// Hands the SSH secrets a "Test connection" of `c`'s form typed to the
+    /// app's secrets, as the tunnel would have (design §6.9): those it
+    /// verified on the last hop go to the keyring when the tunnel keeps
+    /// its secrets there (and `c` was written to disk), the others to
+    /// memory; none with `secrets = none` or without a tunnel. The keyring
+    /// writes run in one task after `forget` (the old tunnel's secrets),
+    /// so that delete never removes them.
+    fn keep_tested_ssh(
+        &mut self,
+        c: &ConnectionConfig,
+        tested: Vec<SshKept>,
+        persisted: bool,
+        forget: Option<impl std::future::Future<Output = ()> + Send + 'static>,
+    ) {
+        let mode = c.ssh().map(|s| s.secrets);
+        let mut writes = Vec::new();
+        for s in tested {
+            match mode {
+                Some(PasswordMode::Keyring)
+                    if s.in_keyring && persisted && !self.secrets.keyring_unavailable() =>
+                {
+                    writes.push(self.secrets.ssh_store(&c.id, s.kind, &s.owner, s.secret));
+                }
+                Some(PasswordMode::Keyring | PasswordMode::Ask) => {
+                    self.secrets.ssh_remember(&c.id, s.kind, &s.owner, s.secret);
+                }
+                _ => {}
+            }
+        }
+        if forget.is_none() && writes.is_empty() {
+            return;
+        }
+        let events = self.events.clone();
+        self.rt.spawn(async move {
+            if let Some(forget) = forget {
+                forget.await;
+            }
+            for write in writes {
+                if let Err(e) = write.await {
+                    let _ = events.send(AppEvent::KeyringStoreFailed(e));
+                }
+            }
+        });
     }
 
     /// Drops the password of connection `id` from memory at once and
@@ -365,12 +436,12 @@ impl App {
                 Ok((cfg, _)) => {
                     form.error = None;
                     form.test = TestState::Running;
-                    self.modal = Some(Modal::ConnectionForm(*form));
+                    self.modal = Some(Modal::ConnectionForm(form));
                     self.test_connection(cfg);
                 }
                 Err(m) => {
                     form.error = Some(m);
-                    self.modal = Some(Modal::ConnectionForm(*form));
+                    self.modal = Some(Modal::ConnectionForm(form));
                 }
             }
             return;
@@ -416,7 +487,7 @@ impl App {
                 .abandon(&MetaKey::new(&conn, database.as_deref()), &request),
             PendingConnect::Test(form) => {
                 if self.modal.is_none() {
-                    self.modal = Some(Modal::ConnectionForm(*form));
+                    self.modal = Some(Modal::ConnectionForm(form));
                 }
             }
             // A run that was waiting is dropped: say so.
@@ -518,40 +589,142 @@ fn keyring_off_text(e: &SecretError) -> String {
     format!("{} ({})", tr(Msg::KeyringUnavailable), e.localized())
 }
 
+/// The secrets a "Test connection" starts with.
+struct Trial {
+    /// The password typed in the form.
+    typed: Option<Secret>,
+    /// Use the saved password when none was typed.
+    use_saved: bool,
+    /// SSH secrets the form kept from an earlier test.
+    tested: Vec<SshKept>,
+}
+
+/// What a "Test connection" found.
+struct TestOutcome {
+    /// The server reached, or why connecting failed.
+    result: Result<ServerVersion, DbError>,
+    /// What the tunnel went through, when it came up.
+    tunnel: Option<TunnelSummary>,
+    /// The SSH secrets typed or first used (see
+    /// [`Secrets::ssh_kept`](crate::secrets::Secrets::ssh_kept)).
+    ssh_secrets: Vec<SshKept>,
+}
+
 /// Connects once with `cfg` and reports the server reached. The password
 /// is the typed one, else (when `use_saved`) the saved one: from memory or
 /// the keyring in `keyring` mode, from memory only in `ask` mode. A tunnel
 /// is a scratch one of `ctx`'s (shared with nobody, closed after the
-/// test).
+/// test); its login reads the SSH secrets saved for the connection, and
+/// those the form kept, through a scratch store that only the test writes
+/// to (design §6.10): what it typed comes back in the outcome.
 async fn run_test(
     cfg: ConnectionConfig,
-    typed: Option<Secret>,
-    use_saved: bool,
+    trial: Trial,
     ctx: ConnectContext,
     timeout: Duration,
-) -> Result<ServerVersion, DbError> {
+) -> TestOutcome {
     let secrets = &ctx.secrets;
-    let password = match (typed, password_mode(&cfg)) {
+    let password = match (trial.typed, password_mode(&cfg)) {
         (Some(p), _) => Some(p),
-        (None, Some(PasswordMode::Keyring)) if use_saved => {
+        (None, Some(PasswordMode::Keyring)) if trial.use_saved => {
             secrets.lookup(&cfg.id).await.ok().flatten()
         }
-        (None, Some(PasswordMode::Ask)) if use_saved => secrets.recall(&cfg.id),
+        (None, Some(PasswordMode::Ask)) if trial.use_saved => secrets.recall(&cfg.id),
         _ => None,
     };
     // A scratch store holding just this password: the test never changes
-    // what is saved, and never asks the keyring again.
-    let scratch = Secrets::new(Arc::new(MemorySecretStore::new()));
+    // what is saved, and never asks the keyring again for it.
+    let scratch = secrets.scratch();
     if let Some(p) = password {
         scratch.remember(&cfg.id, p);
     }
+    for s in trial.tested {
+        scratch.ssh_remember(&cfg.id, s.kind, &s.owner, s.secret);
+    }
+    let tunnels = ctx.tunnels.scratch();
     let ctx = ConnectContext {
-        secrets: scratch,
-        tunnels: ctx.tunnels.scratch(),
+        secrets: scratch.clone(),
+        tunnels: tunnels.clone(),
         ..ctx
     };
-    let session = open_session(&cfg, None, &ctx, timeout).await?;
-    Ok(session.server_version().clone())
+    let mut tunnel = None;
+    let result = async {
+        // The tunnel first, for its summary; the session then joins it.
+        let lease = match cfg.ssh() {
+            Some(_) => {
+                let req = LeaseRequest {
+                    secrets: &scratch,
+                    prompter: ctx.prompter.clone(),
+                    timeout,
+                    progress: None,
+                };
+                let lease = tunnels
+                    .lease(&cfg, req)
+                    .await
+                    .map_err(|e| DbError::Ssh(Box::new(e)))?;
+                tunnel = Some(lease.summary().clone());
+                Some(lease)
+            }
+            None => None,
+        };
+        let session = open_session(&cfg, None, &ctx, timeout).await?;
+        drop(lease);
+        Ok(session.server_version().clone())
+    }
+    .await;
+    TestOutcome {
+        result,
+        tunnel,
+        ssh_secrets: scratch.ssh_kept(&cfg.id),
+    }
+}
+
+/// The line of a test that reached `v`: through the tunnel `tunnel`, its
+/// last hop and host key algorithm too, with its warnings below.
+fn test_ok_text(v: &ServerVersion, tunnel: Option<&TunnelSummary>) -> String {
+    let product = v.product.name();
+    let Some(t) = tunnel else {
+        return trf(
+            Msg::FormTestOk,
+            &[("product", &product), ("version", &v.version)],
+        );
+    };
+    let hop = t.hops.last().map(ToString::to_string).unwrap_or_default();
+    let mut text = trf(
+        Msg::FormTestSshOk,
+        &[
+            ("hop", &hop),
+            ("algorithm", &t.host_key_algorithm),
+            ("product", &product),
+            ("version", &v.version),
+        ],
+    );
+    for w in &t.warnings {
+        text.push('\n');
+        text.push_str(w);
+    }
+    text
+}
+
+/// What a saved form typed: the database password and the SSH secrets a
+/// "Test connection" kept.
+#[derive(Default)]
+pub(super) struct FormSecrets {
+    /// The password typed in the form (see
+    /// [`ConnectionFormState::typed_password`]).
+    pub(super) password: Option<Secret>,
+    /// See [`ConnectionFormState::tested_ssh_secrets`].
+    pub(super) ssh: Vec<SshKept>,
+}
+
+impl FormSecrets {
+    /// What `form` typed.
+    pub(super) fn of(form: &ConnectionFormState) -> FormSecrets {
+        FormSecrets {
+            password: form.typed_password(),
+            ssh: form.tested_ssh_secrets(),
+        }
+    }
 }
 
 #[cfg(test)]

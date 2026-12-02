@@ -4,6 +4,7 @@
 //! for engines with a database level (opened when that database is
 //! expanded).
 
+use super::connect::FormSecrets;
 use super::keys::Action;
 use super::layout::Focus;
 use super::tx::AfterTx;
@@ -17,7 +18,6 @@ use crate::db::worker::{
 use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
 use crate::metadata::{default_database, MetaKey};
-use crate::secrets::Secret;
 use crate::ui::db_tree::{DbTreeAction, NodeKey};
 use crate::ui::modal::{ConnectionFormState, Modal, ModalAction};
 use crate::ui::statusbar::MessageLevel;
@@ -290,11 +290,13 @@ impl App {
             DbTreeAction::None => {}
             DbTreeAction::Request { key, request } => self.request_metadata(&key, request),
             DbTreeAction::NewConnection => {
-                self.modal = Some(Modal::ConnectionForm(ConnectionFormState::default()));
+                self.modal = Some(Modal::ConnectionForm(Box::default()));
             }
             DbTreeAction::Edit(id) => {
                 if let Some(c) = self.store.get(&id) {
-                    self.modal = Some(Modal::ConnectionForm(ConnectionFormState::edit(c)));
+                    self.modal = Some(Modal::ConnectionForm(Box::new(ConnectionFormState::edit(
+                        c,
+                    ))));
                 }
             }
             DbTreeAction::Delete(id) => {
@@ -560,14 +562,10 @@ impl App {
         true
     }
 
-    /// Saves a new or edited connection with the password typed in its
+    /// Saves a new or edited connection with the secrets typed in its
     /// form (see [`App::update_saved_password`]); returns whether it is in
     /// the store.
-    pub(super) fn save_connection(
-        &mut self,
-        c: ConnectionConfig,
-        password: Option<Secret>,
-    ) -> bool {
+    pub(super) fn save_connection(&mut self, c: ConnectionConfig, typed: FormSecrets) -> bool {
         if self.store_readonly {
             self.set_status(tr(Msg::ConnectionsReadOnly), MessageLevel::Error);
             return false;
@@ -587,7 +585,7 @@ impl App {
                 MessageLevel::Info,
             );
         }
-        self.update_saved_password(previous.as_ref(), &c, password, persisted);
+        self.update_saved_password(previous.as_ref(), &c, typed, persisted);
         true
     }
 

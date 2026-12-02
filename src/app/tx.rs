@@ -271,7 +271,7 @@ impl App {
         // An edit's form still held when nothing waits: the save was given
         // up; the form comes back as it was typed.
         if let Some(f) = self.tx_form.take() {
-            self.modal = Some(Modal::ConnectionForm(f));
+            self.modal = Some(Modal::ConnectionForm(Box::new(f)));
         }
         Control::Continue
     }
@@ -386,8 +386,13 @@ impl App {
                 }
             }
             AfterTx::EditConnection(c) => {
-                let password = self.tx_form.take().and_then(|f| f.typed_password());
-                self.save_edited_connection(*c, password);
+                let typed = self
+                    .tx_form
+                    .take()
+                    .as_ref()
+                    .map(super::connect::FormSecrets::of)
+                    .unwrap_or_default();
+                self.save_edited_connection(*c, typed);
             }
             AfterTx::DeleteConnection(id) => self.delete_connection(&id),
             AfterTx::ToggleMode => {

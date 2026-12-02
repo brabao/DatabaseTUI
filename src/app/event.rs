@@ -51,6 +51,25 @@ pub enum AppEvent {
         form_id: u64,
         /// The server reached, or why connecting failed.
         result: Result<ServerVersion, DbError>,
+        /// What the SSH tunnel went through, when the connection has one
+        /// and it came up.
+        tunnel: Option<crate::ssh::tunnel::TunnelSummary>,
+        /// The SSH passwords and passphrases the test typed (or first
+        /// used), for the form to keep until it is saved.
+        ssh_secrets: Vec<crate::secrets::SshKept>,
+    },
+    /// What `ssh_config` resolves for the connection form's SSH fields
+    /// (asked 300 ms after the last change to them).
+    SshPreview {
+        /// The resolution this answers; an answer for an older one, or
+        /// for a form that closed, is dropped.
+        form_id: u64,
+        /// The SSH fields it was asked for
+        /// ([`ConnectionFormState::ssh_preview_text`](crate::ui::modal::ConnectionFormState::ssh_preview_text));
+        /// dropped when they changed since.
+        text_for: String,
+        /// The resolution, or the localized config error.
+        result: Result<crate::ui::modal::SshPreview, String>,
     },
     /// An SSH tunnel asks the user something (sent by the
     /// [`UiPrompter`](super::ssh::UiPrompter)); the answer goes to `reply`.

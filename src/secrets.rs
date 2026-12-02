@@ -143,6 +143,55 @@ pub struct SshFound {
     pub in_keyring: bool,
 }
 
+/// An SSH secret a scratch store kept for itself (see
+/// [`Secrets::scratch`] and [`Secrets::ssh_kept`]): typed during a trial
+/// run, or first used then. `Debug` never shows the secret.
+pub struct SshKept {
+    /// Which secret.
+    pub kind: SshSecretKind,
+    /// Its owner (`user@host:port`, or the key's canonical path).
+    pub owner: String,
+    /// The secret.
+    pub secret: Secret,
+    /// Whether it went to the scratch store's keyring: the trial verified
+    /// it on the last hop of a connection that keeps its SSH secrets in
+    /// the keyring, where the real store keeps it too.
+    pub in_keyring: bool,
+}
+
+impl Clone for SshKept {
+    fn clone(&self) -> Self {
+        SshKept {
+            kind: self.kind,
+            owner: self.owner.clone(),
+            // An explicit copy: `Secret` has no `Clone` on purpose.
+            secret: self.secret.duplicate(),
+            in_keyring: self.in_keyring,
+        }
+    }
+}
+
+impl PartialEq for SshKept {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.owner == other.owner
+            && self.secret.expose() == other.secret.expose()
+            && self.in_keyring == other.in_keyring
+    }
+}
+
+impl Eq for SshKept {}
+
+impl fmt::Debug for SshKept {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SshKept")
+            .field("kind", &self.kind)
+            .field("owner", &self.owner)
+            .field("in_keyring", &self.in_keyring)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A password. `Debug` and `Display` print `***`, and the text is wiped
 /// from memory on drop. There is deliberately no `Clone`: a copy is made
 /// explicitly with `Secret::new(s.expose().to_owned())`.
@@ -450,6 +499,9 @@ pub struct Secrets {
 }
 
 struct Inner {
+    /// The store a scratch one reads SSH secrets from (see
+    /// [`Secrets::scratch`]); never written through it.
+    parent: Option<Secrets>,
     memory: MemorySecretStore,
     /// SSH secrets kept in memory, by connection, kind and owner (the
     /// intermediate hops of a `ProxyJump` are only ever here).
@@ -488,8 +540,22 @@ impl Secrets {
     /// A handle over `keyring` ([`KeyringStore`] in the app, a
     /// [`MemorySecretStore`] or a fake in tests).
     pub fn new(keyring: Arc<dyn SecretStore>) -> Secrets {
+        Secrets::with_parent(keyring, None)
+    }
+
+    /// A store for a trial run ("Test connection"): it writes only to
+    /// itself (memory, and a keyring stand-in in memory), and when it has
+    /// no SSH secret of its own for a lookup it reads this store's (memory,
+    /// then the keyring, as [`Secrets::ssh_find`] does). Database passwords
+    /// are never read through: the trial puts the one it uses in.
+    pub fn scratch(&self) -> Secrets {
+        Secrets::with_parent(Arc::new(MemorySecretStore::new()), Some(self.clone()))
+    }
+
+    fn with_parent(keyring: Arc<dyn SecretStore>, parent: Option<Secrets>) -> Secrets {
         Secrets {
             inner: Arc::new(Inner {
+                parent,
                 memory: MemorySecretStore::new(),
                 ssh_memory: Mutex::new(HashMap::new()),
                 generations: Mutex::new(HashMap::new()),
@@ -582,7 +648,9 @@ impl Secrets {
     }
 
     /// Like [`Secrets::ssh_lookup`], telling also whether the keyring
-    /// holds the secret ([`SshFound::in_keyring`]).
+    /// holds the secret ([`SshFound::in_keyring`]). A scratch store
+    /// ([`Secrets::scratch`]) looks in its own memory, then in the store it
+    /// reads from, then in its own keyring stand-in.
     pub async fn ssh_find(
         &self,
         conn_id: &str,
@@ -596,6 +664,13 @@ impl Secrets {
         };
         if let Some(found) = self.ssh_memory().get(&key).map(SshEntry::found) {
             return Ok(Some(found));
+        }
+        if let Some(parent) = &self.inner.parent {
+            // Boxed: the parent is a `Secrets` too.
+            let found = Box::pin(parent.ssh_find(conn_id, kind, owner)).await?;
+            if found.is_some() {
+                return Ok(found);
+            }
         }
         if self.keyring_unavailable() {
             return Ok(None);
@@ -622,15 +697,57 @@ impl Secrets {
         Ok(Some(kept))
     }
 
-    /// The SSH secret `kind` of `conn_id` for `owner` from memory only;
-    /// never asks the keyring (for `ask` connections). Never blocks.
+    /// The SSH secret `kind` of `conn_id` for `owner` from memory only
+    /// (for a scratch store, its own, else the one it reads from); never
+    /// asks the keyring (for `ask` connections). Never blocks.
     pub fn ssh_recall(&self, conn_id: &str, kind: SshSecretKind, owner: &str) -> Option<Secret> {
         let key = SshKey {
             conn_id: conn_id.to_owned(),
             kind,
             owner: owner.to_owned(),
         };
-        self.ssh_memory().get(&key).map(|e| e.secret.duplicate())
+        let own = self.ssh_memory().get(&key).map(|e| e.secret.duplicate());
+        own.or_else(|| {
+            self.inner
+                .parent
+                .as_ref()
+                .and_then(|p| p.ssh_recall(conn_id, kind, owner))
+        })
+    }
+
+    /// The SSH secrets of `conn_id` this store holds itself, sorted by kind
+    /// and owner: for a scratch store ([`Secrets::scratch`]), those its
+    /// trial run typed or first used. A secret the store it reads from
+    /// already holds in memory with the same value is left out.
+    pub fn ssh_kept(&self, conn_id: &str) -> Vec<SshKept> {
+        let own: Vec<SshKept> = self
+            .ssh_memory()
+            .iter()
+            .filter(|(k, _)| k.conn_id == conn_id)
+            .map(|(k, e)| SshKept {
+                kind: k.kind,
+                owner: k.owner.clone(),
+                secret: e.secret.duplicate(),
+                in_keyring: e.in_keyring,
+            })
+            .collect();
+        let mut kept: Vec<SshKept> = own
+            .into_iter()
+            .filter(|s| {
+                let known = self.inner.parent.as_ref().and_then(|p| {
+                    p.ssh_memory()
+                        .get(&SshKey {
+                            conn_id: conn_id.to_owned(),
+                            kind: s.kind,
+                            owner: s.owner.clone(),
+                        })
+                        .map(|e| e.secret.expose() == s.secret.expose())
+                });
+                known != Some(true)
+            })
+            .collect();
+        kept.sort_by(|a, b| (a.kind as u8, &a.owner).cmp(&(b.kind as u8, &b.owner)));
+        kept
     }
 
     /// Keeps the SSH secret `kind` of `conn_id` for `owner` in memory only
@@ -1485,6 +1602,63 @@ mod tests {
             Some("z")
         );
         assert!(secrets.ssh_recall("f", Password, "u@g:22").is_none());
+    }
+
+    #[tokio::test]
+    async fn scratch_reads_ssh_secrets_through_and_writes_only_itself() {
+        use SshSecretKind::{Passphrase, Password};
+        let fake = Arc::new(FakeKeyring::default());
+        let real = Secrets::new(fake.clone());
+        // In the real keyring only, and in its memory only.
+        real.ssh_store("c", Password, "u@h:22", Secret::new("kp".into()))
+            .await
+            .unwrap();
+        let reopened = Secrets::new(fake.clone());
+        reopened.ssh_remember("c", Passphrase, "/k/id", Secret::new("mp".into()));
+        reopened.remember("c", Secret::new("db".into()));
+        let scratch = reopened.scratch();
+        // Read through: the keyring's password, the remembered passphrase.
+        let found = scratch.ssh_find("c", Password, "u@h:22").await.unwrap();
+        let found = found.expect("read through");
+        assert_eq!(found.secret.expose(), "kp");
+        assert!(found.in_keyring);
+        assert_eq!(
+            scratch
+                .ssh_recall("c", Passphrase, "/k/id")
+                .as_ref()
+                .map(Secret::expose),
+            Some("mp")
+        );
+        // Database passwords are not read through.
+        assert!(scratch.recall("c").is_none());
+        // Nothing of its own yet: what was read stays out.
+        assert!(scratch.ssh_kept("c").is_empty());
+        // Writes stay in the scratch store.
+        let calls = fake.calls();
+        scratch.ssh_remember("c", Passphrase, "/k/id", Secret::new("mp".into()));
+        scratch.ssh_remember("c", Passphrase, "/k/other", Secret::new("np".into()));
+        scratch
+            .ssh_store("c", Password, "v@g:22", Secret::new("typed".into()))
+            .await
+            .unwrap();
+        assert_eq!(fake.calls(), calls, "the real keyring is never written");
+        assert!(reopened.ssh_recall("c", Password, "v@g:22").is_none());
+        assert!(reopened.ssh_recall("c", Passphrase, "/k/other").is_none());
+        // Its own secrets, sorted, without the one the real store holds.
+        let kept = scratch.ssh_kept("c");
+        let summary: Vec<(SshSecretKind, &str, &str, bool)> = kept
+            .iter()
+            .map(|k| (k.kind, k.owner.as_str(), k.secret.expose(), k.in_keyring))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (Password, "v@g:22", "typed", true),
+                (Passphrase, "/k/other", "np", false),
+            ]
+        );
+        assert!(scratch.ssh_kept("other").is_empty());
+        assert!(!format!("{kept:?}").contains("typed"), "Debug hides it");
     }
 
     #[tokio::test]

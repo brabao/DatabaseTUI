@@ -1,0 +1,29 @@
+---
+source: src/ui/modal.rs
+assertion_line: 2648
+expression: term.backend()
+---
+"     ╭ Editar conexão ────────────────────────────────────────────────────╮     "
+"     │ Nome           app                                                 │     "
+"     │ Tipo           sqlite  postgres  mysql  mariadb                    │     "
+"     │ Host           db.example.com              (visto a partir do SSH) │     "
+"     │ Porta          5433                                                │     "
+"     │ Usuário        app                                                 │     "
+"     │ Senha          •••                                                 │     "
+"     │ Modo da senha  keyring  perguntar  nenhuma                         │     "
+"     │ Database       appdb                                               │     "
+"     │ TLS            disable  prefer  require  verify-ca  verify-full    │     "
+"     │ CA             /etc/ca.pem                                         │     "
+"     │ Produção       [x] sim                                             │     "
+"     │ Transações     padrão  auto  manual                                │     "
+"     │ Túnel SSH      não  sim                                            │     "
+"     │ SSH host       tunel-7lagoas-db                                    │     "
+"     │                → srvmgf@177.128.224.191:22222 · agent              │     "
+"     │                via bastion1 → bastion2                             │     "
+"     │                ~/.ssh/config:7: ControlMaster is not supported     │     "
+"     │ SSH usuário    (do ~/.ssh/config: srvmgf)                          │     "
+"     │ SSH porta      (do ~/.ssh/config: 22222)                           │     "
+"     │                                                                    │     "
+"     │ connection refused (os error 111)                                  │     "
+"     │ Informe o usuário                                                  │     "
+"     ╰ Enter salvar · Ctrl+T testar · Esc cancelar ─────────────────────▼─╯     "

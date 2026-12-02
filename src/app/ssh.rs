@@ -358,9 +358,13 @@ impl App {
             AppEvent::ConnectTest {
                 form_id,
                 result: Err(e),
+                tunnel,
+                ssh_secrets,
             } if declined(&e) => AppEvent::ConnectTest {
                 form_id,
                 result: Err(DbError::Cancelled),
+                tunnel,
+                ssh_secrets,
             },
             AppEvent::Export(ExportEvent::ConnectFailed { id, error }) if declined(&error) => {
                 AppEvent::Export(ExportEvent::ConnectFailed {

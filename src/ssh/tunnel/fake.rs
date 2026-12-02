@@ -4,7 +4,8 @@
 //! of logging in, inside the same single flight (the tunnel key and the
 //! sharing hold for fakes too). It reports one hop, waits for the fake's
 //! `hold`, asks the fake's questions in order through the real prompter,
-//! and ends as the fake says. A tunnel that comes up has no socket (the
+//! and ends as the fake says, keeping the passphrases and passwords typed
+//! when it comes up (as a real login keeps its last hop's). A tunnel that comes up has no socket (the
 //! fake driver ignores it) and lives like a real one until it is idle,
 //! shut down, or forgotten.
 
@@ -17,6 +18,7 @@ use tokio::sync::watch;
 use super::serve::sleep_until;
 use super::{lock, Job, Manager, Ready, Shared, TunnelSummary, View};
 use crate::db::testing::{FakeSsh, FakeSshServer};
+use crate::secrets::{Secret, SshSecretKind};
 use crate::ssh::{HopLabel, PromptAnswer, PromptRequest, SshError};
 
 /// The fake tunnel's task: establishes it as `fake` says, then keeps it
@@ -45,7 +47,10 @@ pub(super) async fn run(
         hold.notified().await;
     }
     let result = match ask(&fake.prompts, &job).await {
-        Ok(()) => fake.outcome.clone(),
+        Ok(typed) => fake.outcome.clone().map(|()| {
+            // Kept as a real login keeps what worked on its last hop.
+            super::keep_secrets(&job.ctx, true, typed);
+        }),
         Err(e) => Err(e),
     };
     let Some(m) = manager.upgrade() else {
@@ -81,12 +86,33 @@ pub(super) async fn run(
     }
 }
 
-/// Asks `prompts` in order; a declined one fails the login as a real one
-/// would: an unknown host key not trusted, any other question as a
+/// Asks `prompts` in order and returns the passphrases and passwords typed
+/// (kind, owner, secret); a declined question fails the login as a real
+/// one would: an unknown host key not trusted, any other question as a
 /// declined login.
-async fn ask(prompts: &[PromptRequest], job: &Job) -> Result<(), SshError> {
+async fn ask(
+    prompts: &[PromptRequest],
+    job: &Job,
+) -> Result<Vec<(SshSecretKind, String, Secret)>, SshError> {
+    let mut typed = Vec::new();
     for req in prompts {
         let answer = job.ctx.prompter.ask(req.clone()).await;
+        if let PromptAnswer::Secret(secret) = answer {
+            match req {
+                PromptRequest::Passphrase { key_path, .. } => typed.push((
+                    SshSecretKind::Passphrase,
+                    key_path.display().to_string(),
+                    secret,
+                )),
+                PromptRequest::Password { hop, .. } => typed.push((
+                    SshSecretKind::Password,
+                    format!("{}@{}:{}", hop.user, hop.host, hop.port),
+                    secret,
+                )),
+                _ => {}
+            }
+            continue;
+        }
         if matches!(answer, PromptAnswer::Declined) {
             return Err(match req {
                 PromptRequest::HostKey { hop, .. } => {
@@ -100,7 +126,7 @@ async fn ask(prompts: &[PromptRequest], job: &Job) -> Result<(), SshError> {
             });
         }
     }
-    Ok(())
+    Ok(typed)
 }
 
 /// Keeps the tunnel open until it has had no lease for `idle`, or
