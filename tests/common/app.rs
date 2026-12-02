@@ -163,6 +163,9 @@ impl TestApp {
             tx,
         )
         .unwrap();
+        let mut app = app;
+        // Tests answer a dialog the moment it shows.
+        app.set_ssh_input_guard(Duration::ZERO);
         TestApp {
             app,
             rx,
@@ -204,6 +207,9 @@ impl TestApp {
             tx,
         )
         .unwrap();
+        let mut app = app;
+        // Tests answer a dialog the moment it shows.
+        app.set_ssh_input_guard(Duration::ZERO);
         TestApp {
             app,
             rx: new_rx,
