@@ -681,11 +681,17 @@ const HINT_ACTIONS: &[Action] = &[
 ];
 
 /// The status-bar hint while the active tab connects, put before
-/// [`status_hint`]: says so, with the key that gives up (`F9`; `Esc` keeps
+/// [`status_hint`]: says so, through which SSH host (`via`) while its
+/// tunnel is being set up, with the key that gives up (`F9`; `Esc` keeps
 /// its editing meaning).
-pub fn connecting_hint() -> String {
+pub fn connecting_hint(via: Option<&str>) -> String {
     let key = keys_label(Action::Cancel).unwrap_or_default();
-    crate::i18n::trf(Msg::ConnectingHint, &[("key", &key)])
+    match via {
+        Some(alias) => {
+            crate::i18n::trf(Msg::ConnectingViaHint, &[("alias", &alias), ("key", &key)])
+        }
+        None => crate::i18n::trf(Msg::ConnectingHint, &[("key", &key)]),
+    }
 }
 
 /// Builds the status-bar hint: Help, Quit, Run, Choose connection and New
@@ -994,8 +1000,15 @@ mod tests {
     fn connecting_hint_names_f9() {
         init(Locale::PtBr);
         assert_eq!(
-            connecting_hint(),
+            connecting_hint(None),
             crate::i18n::trf(Msg::ConnectingHint, &[("key", &"F9")])
+        );
+        assert_eq!(
+            connecting_hint(Some("bastion")),
+            crate::i18n::trf(
+                Msg::ConnectingViaHint,
+                &[("alias", &"bastion"), ("key", &"F9")]
+            )
         );
     }
 

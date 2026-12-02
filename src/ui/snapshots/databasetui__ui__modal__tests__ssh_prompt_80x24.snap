@@ -1,0 +1,28 @@
+---
+source: src/ui/modal.rs
+expression: term.backend()
+---
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"     ╭ Two-factor login ──────────────────────────────────────────────────╮     "
+"     │ Answer both questions.                                             │     "
+"     │                                                                    │     "
+"     │ Login:             ana                                             │     "
+"     │ Verification code: ••••••                                          │     "
+"     │                                                                    │     "
+"     │ A resposta anterior foi recusada                                   │     "
+"     ╰ Enter envia · Tab muda de campo · Esc desiste ─────────────────────╯     "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "

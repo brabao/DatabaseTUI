@@ -299,13 +299,14 @@ const LOST_GRACE: Duration = Duration::from_millis(300);
 
 /// A failed connect through the tunnel of `lease`: when the tunnel could
 /// not carry the connection (the last hop refused the channel to the
-/// database, or the tunnel went down), a [`DbError::Connect`] with that
-/// reason instead of the driver's own (usually a bare end of file). The
-/// reason is set before the driver sees its connection end, so no wait.
+/// database, or the tunnel went down), that [`DbError::Ssh`] instead of the
+/// driver's own error (usually a bare end of file), so it reads as an SSH
+/// failure (`SSH …`). What the database itself answered stays. The reason
+/// is set before the driver sees its connection end, so no wait.
 pub fn connect_failed_through(e: DbError, lease: &TunnelLease) -> DbError {
-    match (&e, lease.lost_reason()) {
-        (DbError::Connect(_) | DbError::ConnectionLost(_), Some(reason)) => {
-            DbError::Connect(reason)
+    match (&e, lease.lost_error()) {
+        (DbError::Connect(_) | DbError::ConnectionLost(_), Some(ssh)) => {
+            DbError::Ssh(Box::new(ssh))
         }
         _ => e,
     }
@@ -467,11 +468,28 @@ mod tests {
         let lease = crate::ssh::tunnel::paths_only_lease(std::path::Path::new("/nowhere"), 5432);
         let eof = DbError::Connect("unexpected eof".into());
         assert_eq!(connect_failed_through(eof.clone(), &lease), eof);
-        lease.kill_for_tests("bastion: closed");
+        // The last hop refused the channel: the SSH error, as such (the
+        // Output shows it with its own `SSH …` prefix).
+        let refused = SshError::ForwardRefused {
+            db_host: "db".into(),
+            db_port: 5432,
+            reason: "Connection refused".into(),
+        };
+        lease.forward_failed_for_tests(refused.clone());
         assert_eq!(
-            connect_failed_through(eof, &lease),
-            DbError::Connect("bastion: closed".into())
+            connect_failed_through(eof.clone(), &lease),
+            DbError::Ssh(Box::new(refused))
         );
+        lease.kill_for_tests("bastion: closed");
+        let lost = DbError::ConnectionLost("eof".into());
+        for e in [eof, lost] {
+            assert_eq!(
+                connect_failed_through(e, &lease),
+                DbError::Ssh(Box::new(SshError::Lost {
+                    message: "bastion: closed".into()
+                }))
+            );
+        }
         // What the database said stays.
         let auth = DbError::AuthFailed("bad password".into());
         assert_eq!(connect_failed_through(auth.clone(), &lease), auth);

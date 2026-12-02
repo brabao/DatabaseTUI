@@ -10,6 +10,7 @@ use crate::clipboard::CopyResult;
 use crate::clipboard::OSC52_MAX;
 use crate::db::types::{Column, Value};
 use crate::db::worker::SessionCommand;
+use crate::db::DbError;
 use crate::export::job::{
     is_rerunnable, spawn_file_export, spawn_query_export, ConnectSpec, ExportEvent, ExportHandle,
     ExportRequest, ExportScope, QuerySource,
@@ -438,8 +439,9 @@ impl App {
                 if let Some(conn) = &job.conn {
                     self.drop_unverified_password(conn, &error);
                 }
-                if job.handle.is_cancelled() {
-                    // Cancelled while the attempt was failing anyway.
+                // Cancelled while the attempt was failing anyway, or given
+                // up at an SSH question.
+                if job.handle.is_cancelled() || error == DbError::Cancelled {
                     self.set_status(tr(Msg::ExportCancelled), MessageLevel::Warning);
                     return;
                 }

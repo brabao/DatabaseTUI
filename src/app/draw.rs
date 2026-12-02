@@ -61,6 +61,8 @@ impl App {
 
     /// Draws the UI (or only the "terminal too small" warning).
     pub fn draw(&mut self, f: &mut Frame) {
+        // A question whose asker gave up is never drawn.
+        self.sync_ssh_prompts();
         let area = f.area();
         self.area = area;
         let r = compute(area, &self.vis);
@@ -273,8 +275,10 @@ impl App {
         }
 
         let connecting;
-        let hint = if self.tabs.active().connecting {
-            connecting = format!("{}  {}", super::keys::connecting_hint(), self.hint);
+        let active = self.tabs.active();
+        let hint = if active.connecting {
+            let via = active.connecting_via.as_deref();
+            connecting = format!("{}  {}", super::keys::connecting_hint(via), self.hint);
             connecting.as_str()
         } else {
             self.hint.as_str()

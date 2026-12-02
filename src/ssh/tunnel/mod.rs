@@ -131,7 +131,14 @@ impl TunnelLease {
     /// through it could not be opened (the last hop refused the channel to
     /// the database); `None` while all is well.
     pub fn lost_reason(&self) -> Option<String> {
-        self.hold.tunnel.lost.borrow().reason.clone()
+        self.hold.tunnel.lost.borrow().reason()
+    }
+
+    /// [`TunnelLease::lost_reason`] as the error itself: an
+    /// [`SshError::Lost`] once the tunnel went down, else what kept the
+    /// last connection through it from opening.
+    pub fn lost_error(&self) -> Option<SshError> {
+        self.hold.tunnel.lost.borrow().error.clone()
     }
 
     /// [`TunnelLease::lost_reason`], waiting up to `limit` for one: a
@@ -139,9 +146,9 @@ impl TunnelLease {
     /// tunnel has noticed why.
     pub async fn lost_reason_within(&self, limit: Duration) -> Option<String> {
         let mut rx = self.hold.tunnel.lost.subscribe();
-        let found = tokio::time::timeout(limit, rx.wait_for(|l| l.reason.is_some())).await;
+        let found = tokio::time::timeout(limit, rx.wait_for(|l| l.error.is_some())).await;
         match found {
-            Ok(Ok(lost)) => lost.reason.clone(),
+            Ok(Ok(lost)) => lost.reason(),
             // Timed out (or, impossibly, the sender is gone: it lives in
             // the tunnel this lease holds).
             _ => self.lost_reason(),
@@ -242,10 +249,23 @@ struct Shared {
 /// Why connections through the tunnel fail.
 #[derive(Default)]
 struct Lost {
-    /// The text [`TunnelLease::lost_reason`] gives.
-    reason: Option<String>,
+    /// What [`TunnelLease::lost_error`] gives: an [`SshError::Lost`] once
+    /// the tunnel went down.
+    error: Option<SshError>,
     /// The tunnel went down: the reason is final.
     dead: bool,
+}
+
+impl Lost {
+    /// The text [`TunnelLease::lost_reason`] gives: the bare reason the
+    /// tunnel went down, or the localized error that kept a connection
+    /// from opening.
+    fn reason(&self) -> Option<String> {
+        self.error.as_ref().map(|e| match e {
+            SshError::Lost { message } => message.clone(),
+            e => e.localized(),
+        })
+    }
 }
 
 struct Life {
@@ -286,18 +306,18 @@ impl Shared {
     /// The tunnel went down because of `reason`.
     fn set_dead(&self, reason: String) {
         self.lost.send_modify(|lost| {
-            lost.reason = Some(reason);
+            lost.error = Some(SshError::Lost { message: reason });
             lost.dead = true;
         });
     }
 
-    /// A connection through the tunnel could not be opened (the tunnel
-    /// itself is up); kept until one opens again.
-    fn set_forward_failed(&self, reason: String) {
+    /// A connection through the tunnel could not be opened because of `e`
+    /// (the tunnel itself is up); kept until one opens again.
+    fn set_forward_failed(&self, e: SshError) {
         self.lost.send_if_modified(|lost| {
             let change = !lost.dead;
             if change {
-                lost.reason = Some(reason);
+                lost.error = Some(e);
             }
             change
         });
@@ -307,9 +327,9 @@ impl Shared {
     /// one no longer explains anything.
     fn forward_opened(&self) {
         self.lost.send_if_modified(|lost| {
-            let change = !lost.dead && lost.reason.is_some();
+            let change = !lost.dead && lost.error.is_some();
             if change {
-                lost.reason = None;
+                lost.error = None;
             }
             change
         });
@@ -890,6 +910,12 @@ impl TunnelLease {
     pub(crate) fn kill_for_tests(&self, reason: &str) {
         self.hold.tunnel.set_dead(reason.to_owned());
     }
+
+    /// Marks the last connection through the tunnel as not opened because
+    /// of `e` (tests).
+    pub(crate) fn forward_failed_for_tests(&self, e: SshError) {
+        self.hold.tunnel.set_forward_failed(e);
+    }
 }
 
 /// A process-wide number for flights.
@@ -960,14 +986,27 @@ mod tests {
         let (_ended, rx) = watch::channel(false);
         let tunnel = shared(rx);
         let lease = tunnel.acquire().unwrap();
-        tunnel.set_forward_failed("refused".into());
-        assert_eq!(lease.lost_reason().as_deref(), Some("refused"));
+        let refused = SshError::ForwardRefused {
+            db_host: "db".into(),
+            db_port: 5432,
+            reason: "refused".into(),
+        };
+        tunnel.set_forward_failed(refused.clone());
+        assert_eq!(lease.lost_reason(), Some(refused.localized()));
+        assert_eq!(lease.lost_error(), Some(refused.clone()));
         tunnel.forward_opened();
         assert_eq!(lease.lost_reason(), None);
+        assert_eq!(lease.lost_error(), None);
         tunnel.set_dead("gone".into());
-        tunnel.set_forward_failed("refused".into());
+        tunnel.set_forward_failed(refused);
         tunnel.forward_opened();
         assert_eq!(lease.lost_reason().as_deref(), Some("gone"));
+        assert_eq!(
+            lease.lost_error(),
+            Some(SshError::Lost {
+                message: "gone".into()
+            })
+        );
     }
 
     #[tokio::test(start_paused = true)]

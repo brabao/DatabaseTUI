@@ -32,8 +32,11 @@ use databasetui::ui::modal::{ConnectionFormState, FormField, Modal, TestState};
 use databasetui::ui::statusbar::MessageLevel;
 
 use common::app::{keyring_password, test_secrets, tunnels, wait_all, TestApp, CONN_NAME, TIMEOUT};
-use databasetui::db::testing::{register_fake, FakeBehaviour, FakeExec, FakeServer};
+use databasetui::db::testing::{
+    register_fake, register_fake_ssh, FakeBehaviour, FakeExec, FakeServer, FakeSsh, FakeSshServer,
+};
 use databasetui::ssh::prompt::DenyPrompter;
+use databasetui::ssh::{HopLabel, PromptRequest, SshError};
 
 /// Runs for minutes unless interrupted; bounded so a lost interrupt cannot
 /// hang the suite forever.
@@ -5024,4 +5027,546 @@ fn export_after_password_uses_captured_result() {
     let text = std::fs::read_to_string(&out).unwrap();
     assert_eq!(text.lines().count(), 1201);
     assert!(text.starts_with("x\n1\n2\n"), "{text}");
+}
+
+// --- SSH tunnel: questions, progress and errors ---
+
+/// The fake SSH server of test `name`.
+fn ssh_host(name: &str) -> String {
+    format!("{}{name}", databasetui::db::testing::FAKE_SSH_PREFIX)
+}
+
+/// The hop the fake SSH server `ssh` reports (the isolated environment's
+/// local user, port 22).
+fn fake_hop(ssh: &str) -> HopLabel {
+    HopLabel {
+        user: "dbtui".into(),
+        host: ssh.into(),
+        port: 22,
+        via: None,
+    }
+}
+
+/// An unknown host key question about the fake SSH server `ssh`.
+fn host_key_request(ssh: &str) -> PromptRequest {
+    PromptRequest::HostKey {
+        hop: fake_hop(ssh),
+        host_key_name: "[10.0.0.1]:2222".into(),
+        algorithm: "ssh-ed25519".into(),
+        fingerprint_sha256: "SHA256:Qm9ndXNmaW5nZXJwcmludA".into(),
+        save_to: PathBuf::from("/h/.ssh/known_hosts"),
+    }
+}
+
+/// An app whose connection `f1` reaches the fake Postgres server
+/// `fake://{name}` through the fake SSH server `fake-ssh://{name}`
+/// (registered as `fake`), with `tabs` restored consoles on `f1` (tab `i`
+/// holds `select {i}`, the first one active).
+fn ssh_app(name: &str, fake: FakeSsh, tabs: usize) -> (TestApp, FakeServer, FakeSshServer) {
+    let host = format!("fake://{name}");
+    let server = register_fake(
+        DriverKind::Postgres,
+        FakeBehaviour::new(&host).schemas(&["sales_schema"]),
+    );
+    let ssh = ssh_host(name);
+    let tunnel = register_fake_ssh(&ssh, fake);
+    let toml = format!(
+        "{}\n[connection.ssh]\nhost = \"{ssh}\"\nsecrets = \"ask\"\n",
+        fake_toml(&host, "none")
+    );
+    let mut session = String::from(
+        "version = 1\nactive = 0\n\
+         [panels]\nfiles = false\ndatabases = false\nbottom = \"output\"\nfullscreen = false\n",
+    );
+    for i in 1..=tabs {
+        session.push_str(&format!(
+            "[[tabs]]\nkey = \"s{i}\"\ntitle = \"console-{i}\"\nconnection = \"f1\"\n\
+             database = \"app\"\ntext = \"select {i}\"\n"
+        ));
+    }
+    let t = TestApp::with_connections_toml(&toml).restart(|p| {
+        std::fs::write(p.data_dir.join("session.toml"), session).unwrap();
+    });
+    assert_eq!(t.app.tabs().len(), tabs);
+    (t, server, tunnel)
+}
+
+fn host_key_modal(app: &App) -> bool {
+    matches!(app.modal(), Some(Modal::SshHostKey { .. }))
+}
+
+fn ssh_prompt_modal(app: &App) -> Option<&str> {
+    match app.modal() {
+        Some(Modal::SshPrompt { title, .. }) => Some(title),
+        _ => None,
+    }
+}
+
+/// Sends `Tick`s (the main loop's idle wake-up) and whatever arrives until
+/// `pred` holds.
+fn tick_until(t: &mut TestApp, what: &str, pred: impl Fn(&App) -> bool) {
+    let deadline = Instant::now() + TIMEOUT;
+    while !pred(&t.app) {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        t.pump_for(Duration::from_millis(20));
+        t.send(AppEvent::Tick);
+    }
+}
+
+fn error_entries(app: &App) -> usize {
+    app.output()
+        .entries
+        .iter()
+        .filter(|e| e.status == RunStatus::Error)
+        .count()
+}
+
+#[test]
+fn ssh_host_key_modal_trust() {
+    let name = "ssh_host_key_modal_trust";
+    let fake = FakeSsh {
+        prompts: vec![host_key_request(&ssh_host(name))],
+        ..FakeSsh::default()
+    };
+    let (mut t, server, tunnel) = ssh_app(name, fake, 1);
+    t.plain(KeyCode::F(5));
+    t.pump_until("the host key question", TIMEOUT, host_key_modal);
+    let screen = t.screen();
+    assert!(screen.contains(tr(Msg::SshHostKeyTitle)), "{screen}");
+    assert!(screen.contains("SHA256:Qm9ndXNmaW5nZXJwcmludA"), "{screen}");
+    assert!(screen.contains("[10.0.0.1]:2222"), "{screen}");
+    assert!(screen.contains("/h/.ssh/known_hosts"), "{screen}");
+    // A reflex `Enter` never trusts a host.
+    t.plain(KeyCode::Enter);
+    t.pump_for(Duration::from_millis(100));
+    assert!(host_key_modal(&t.app));
+    assert_eq!(server.attempts(), 0);
+    t.plain(KeyCode::Char('y'));
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 1") == 1);
+    assert_eq!(tunnel.establishments(), 1);
+    assert_eq!(server.connections(), 1);
+}
+
+#[test]
+fn ssh_host_key_modal_decline_aborts() {
+    let name = "ssh_host_key_modal_decline_aborts";
+    let fake = FakeSsh {
+        prompts: vec![host_key_request(&ssh_host(name))],
+        ..FakeSsh::default()
+    };
+    let (mut t, server, _) = ssh_app(name, fake, 1);
+    t.plain(KeyCode::F(5));
+    t.pump_until("the host key question", TIMEOUT, host_key_modal);
+    t.plain(KeyCode::Esc);
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    t.pump_until("the tab to be free", TIMEOUT, |a| {
+        a.tabs().active().running.is_none()
+    });
+    let tab = t.app.tabs().active();
+    assert!(!tab.connecting);
+    assert!(tab.session.is_none());
+    assert!(status_is(&t.app, tr(Msg::ConnectAborted)));
+    t.pump_for(Duration::from_millis(100));
+    assert_eq!(error_entries(&t.app), 0, "{:?}", t.app.output().entries);
+    assert_eq!(server.attempts(), 0);
+}
+
+#[test]
+fn ssh_prompt_preempts_and_restores_modal() {
+    let name = "ssh_prompt_preempts_and_restores_modal";
+    let hold = Arc::new(tokio::sync::Notify::new());
+    let fake = FakeSsh {
+        prompts: vec![host_key_request(&ssh_host(name))],
+        hold: Some(hold.clone()),
+        ..FakeSsh::default()
+    };
+    let (mut t, _, tunnel) = ssh_app(name, fake, 1);
+    t.plain(KeyCode::F(5));
+    t.pump_until("the tunnel", TIMEOUT, |_| tunnel.establishments() == 1);
+    t.key(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    t.type_str("abc");
+    assert!(matches!(t.app.modal(), Some(Modal::Palette(p)) if p.query == "abc"));
+    hold.notify_one();
+    t.pump_until("the host key question", TIMEOUT, host_key_modal);
+    // The keys go to the question, not to the palette put aside.
+    t.plain(KeyCode::Char('x'));
+    assert!(host_key_modal(&t.app));
+    t.plain(KeyCode::Char('y'));
+    assert!(
+        matches!(t.app.modal(), Some(Modal::Palette(p)) if p.query == "abc"),
+        "{:?}",
+        t.app.modal()
+    );
+    t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 1") == 1);
+    assert!(matches!(t.app.modal(), Some(Modal::Palette(p)) if p.query == "abc"));
+}
+
+#[test]
+fn ssh_prompt_closes_when_connect_abandoned() {
+    let name = "ssh_prompt_closes_when_connect_abandoned";
+    let fake = FakeSsh {
+        prompts: vec![host_key_request(&ssh_host(name))],
+        ..FakeSsh::default()
+    };
+    let (mut t, server, _) = ssh_app(name, fake, 1);
+    t.plain(KeyCode::F(5));
+    t.pump_until("the host key question", TIMEOUT, host_key_modal);
+    t.plain(KeyCode::F(9));
+    tick_until(
+        &mut t,
+        "the question to close and the tab to be free",
+        |a| a.modal().is_none() && a.tabs().active().running.is_none(),
+    );
+    assert!(t.app.tabs().active().session.is_none());
+    assert!(status_is(&t.app, tr(Msg::ConnectAborted)));
+    assert!(!t.screen().contains(tr(Msg::SshHostKeyTitle)));
+    assert_eq!(server.attempts(), 0);
+    assert_eq!(error_entries(&t.app), 0);
+}
+
+#[test]
+fn restored_tabs_share_one_host_key_prompt() {
+    let name = "restored_tabs_share_one_host_key_prompt";
+    let hold = Arc::new(tokio::sync::Notify::new());
+    let fake = FakeSsh {
+        prompts: vec![host_key_request(&ssh_host(name))],
+        hold: Some(hold.clone()),
+        ..FakeSsh::default()
+    };
+    let (mut t, server, tunnel) = ssh_app(name, fake, 3);
+    for _ in 0..3 {
+        t.plain(KeyCode::F(5));
+        t.key(KeyCode::PageDown, KeyModifiers::CONTROL);
+    }
+    assert!(t.app.tabs().iter().all(|tab| tab.connecting));
+    t.pump_until("the tunnel", TIMEOUT, |_| tunnel.establishments() == 1);
+    t.pump_for(Duration::from_millis(100));
+    hold.notify_one();
+    t.pump_until("the host key question", TIMEOUT, host_key_modal);
+    t.plain(KeyCode::Char('y'));
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    t.pump_until("the three runs", TIMEOUT, |a| {
+        (1..=3).all(|i| ok_entries(a, &format!("select {i}")) == 1)
+    });
+    t.pump_for(Duration::from_millis(100));
+    assert!(t.app.modal().is_none(), "one question only");
+    assert_eq!(tunnel.establishments(), 1);
+    assert_eq!(server.connections(), 3);
+}
+
+#[test]
+fn kbd_interactive_two_fields() {
+    use databasetui::app::ssh::PromptReply;
+    use databasetui::ssh::PromptAnswer;
+    let mut t = TestApp::new();
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    let hop = fake_hop("bastion");
+    t.send(AppEvent::SshPrompt {
+        id: 7,
+        request: PromptRequest::KeyboardInteractive {
+            hop: hop.clone(),
+            name: String::new(),
+            instruction: "Two factors".into(),
+            prompts: vec![("Login:".into(), true), ("Code:".into(), false)],
+        },
+        reply: PromptReply::new(tx),
+    });
+    assert_eq!(
+        ssh_prompt_modal(&t.app),
+        Some(trf(Msg::SshLoginTitle, &[("hop", &hop)]).as_str())
+    );
+    t.type_str("ana");
+    t.plain(KeyCode::Tab);
+    t.type_str("424242");
+    let screen = t.screen();
+    assert!(screen.contains("Two factors"), "{screen}");
+    assert!(screen.contains("Login: ana"), "{screen}");
+    assert!(screen.contains("Code:  ••••••"), "{screen}");
+    assert!(!screen.contains("424242"), "{screen}");
+    assert!(screen.contains(tr(Msg::SshPromptFieldsHint)), "{screen}");
+    // Back to the first field, and on.
+    t.key(KeyCode::BackTab, KeyModifiers::SHIFT);
+    t.type_str("!");
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none());
+    match rx.try_recv() {
+        Ok(PromptAnswer::Answers(a)) => {
+            let a: Vec<&str> = a.iter().map(|s| s.expose()).collect();
+            assert_eq!(a, ["ana!", "424242"]);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn ssh_error_in_output_with_prefix() {
+    let name = "ssh_error_in_output_with_prefix";
+    let ssh = ssh_host(name);
+    let fake = FakeSsh {
+        outcome: Err(SshError::AuthFailed {
+            hop: fake_hop(&ssh),
+            tried: vec![databasetui::ssh::Method::Password],
+            too_many: false,
+            non_interactive: false,
+        }),
+        ..FakeSsh::default()
+    };
+    let (mut t, server, _) = ssh_app(name, fake, 1);
+    t.plain(KeyCode::F(5));
+    t.pump_until("the failed run", TIMEOUT, |a| error_entries(a) == 1);
+    let e = &t.app.output().entries[0];
+    let error = e.error.as_deref().unwrap();
+    assert!(error.starts_with("SSH dbtui@"), "{error}");
+    assert!(
+        error.contains(&trf(
+            Msg::SshAuthFailed,
+            &[("tried", &tr(Msg::SshMethodPassword))]
+        )),
+        "{error}"
+    );
+    assert!(t.app.status_message().unwrap().0.starts_with("SSH dbtui@"));
+    // SSH errors never open the database's password dialog.
+    assert!(t.app.modal().is_none());
+    assert_eq!(server.attempts(), 0);
+}
+
+#[test]
+fn ssh_secrets_never_rendered() {
+    const SECRET: &str = "segredo-ssh";
+    let name = "ssh_secrets_never_rendered";
+    let ssh = ssh_host(name);
+    let fake = FakeSsh {
+        prompts: vec![
+            PromptRequest::Passphrase {
+                hop: fake_hop(&ssh),
+                key_path: PathBuf::from("/k/id_ed25519"),
+                retry: true,
+            },
+            PromptRequest::KeyboardInteractive {
+                hop: fake_hop(&ssh),
+                name: "2FA".into(),
+                instruction: String::new(),
+                prompts: vec![("Verification code:".into(), false)],
+            },
+        ],
+        ..FakeSsh::default()
+    };
+    let (mut t, _, _) = ssh_app(name, fake, 1);
+    let mut frames = Vec::new();
+    t.plain(KeyCode::F(5));
+    t.pump_until("the passphrase question", TIMEOUT, |a| {
+        ssh_prompt_modal(a).is_some()
+    });
+    assert_eq!(
+        ssh_prompt_modal(&t.app),
+        Some(trf(Msg::SshPassphraseTitle, &[("path", &"/k/id_ed25519")]).as_str())
+    );
+    let screen = t.screen();
+    assert!(screen.contains(tr(Msg::SshAnswerRefused)), "{screen}");
+    for c in SECRET.chars() {
+        t.plain(KeyCode::Char(c));
+        frames.push(t.screen());
+        frames.push(format!("{:?}", t.app.modal()));
+    }
+    t.plain(KeyCode::Enter);
+    t.pump_until("the 2FA question", TIMEOUT, |a| {
+        ssh_prompt_modal(a) == Some("2FA")
+    });
+    for c in SECRET.chars() {
+        t.plain(KeyCode::Char(c));
+        frames.push(t.screen());
+        frames.push(format!("{:?}", t.app.modal()));
+    }
+    t.plain(KeyCode::Enter);
+    t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 1") == 1);
+    frames.push(t.screen());
+    assert!(frames.iter().all(|f| !f.contains("segredo")));
+    assert!(!format!("{:?}", t.app.output().entries).contains("segredo"));
+    // Nor in the history file.
+    let TestApp {
+        app,
+        rx,
+        _rt: rt,
+        tmp,
+        ..
+    } = t;
+    wait_all(&rt, app.shutdown());
+    drop(rx);
+    let path = tmp.path().join("data").join("history.sqlite");
+    let entries = rt.block_on(async {
+        let mut store = HistoryStore::open(&path, 10).await.unwrap();
+        store.recent(10).await.unwrap()
+    });
+    assert_eq!(entries.len(), 1);
+    assert!(!format!("{entries:?}").contains("segredo"));
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(!bytes.windows(7).any(|w| w == b"segredo"));
+}
+
+#[test]
+fn connecting_via_alias_status() {
+    let name = "connecting_via_alias_status";
+    let hold = Arc::new(tokio::sync::Notify::new());
+    let fake = FakeSsh {
+        hold: Some(hold.clone()),
+        ..FakeSsh::default()
+    };
+    let (mut t, _, _) = ssh_app(name, fake, 1);
+    t.plain(KeyCode::F(5));
+    let via = trf(
+        Msg::ConnectingViaHint,
+        &[("alias", &ssh_host(name)), ("key", &"F9")],
+    );
+    screen_until(&mut t, &via);
+    hold.notify_one();
+    t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 1") == 1);
+    let screen = t.screen();
+    assert!(!screen.contains(&via), "{screen}");
+    assert!(!screen.contains(&connecting_hint()), "{screen}");
+}
+
+#[test]
+fn ssh_prompt_keeps_the_tested_form() {
+    let name = "ssh_prompt_keeps_the_tested_form";
+    let fake = FakeSsh {
+        prompts: vec![host_key_request(&ssh_host(name))],
+        ..FakeSsh::default()
+    };
+    let (mut t, _, _) = ssh_app(name, fake, 1);
+    t.plain(KeyCode::F(2));
+    t.plain(KeyCode::Char('e'));
+    t.type_str("2");
+    t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    t.pump_until("the host key question", TIMEOUT, host_key_modal);
+    // The test goes on behind the question.
+    t.pump_for(Duration::from_millis(100));
+    assert!(host_key_modal(&t.app));
+    t.plain(KeyCode::Char('y'));
+    assert_eq!(conn_form(&t.app).name, "fake2");
+    t.pump_until("the test result", TIMEOUT, |a| {
+        matches!(&conn_form(a).test, TestState::Ok(_))
+    });
+}
+
+#[test]
+fn ssh_decline_in_the_tree_stops_loading() {
+    let name = "ssh_decline_in_the_tree_stops_loading";
+    let fake = FakeSsh {
+        prompts: vec![host_key_request(&ssh_host(name))],
+        ..FakeSsh::default()
+    };
+    let (mut t, server, _) = ssh_app(name, fake, 1);
+    t.plain(KeyCode::F(2));
+    t.plain(KeyCode::Enter);
+    t.pump_until("the host key question", TIMEOUT, host_key_modal);
+    t.plain(KeyCode::Char('n'));
+    t.pump_until("the cancelled connection", TIMEOUT, |a| {
+        status_is(a, tr(Msg::ConnectAborted))
+    });
+    assert_eq!(
+        t.app.status_message().map(|(_, l)| l),
+        Some(MessageLevel::Warning)
+    );
+    assert!(!t.screen().contains(tr(Msg::DbTreeLoading)));
+    assert!(!t.screen().contains(tr(Msg::RunCancelled)));
+    // Expanding again asks again.
+    t.plain(KeyCode::Enter);
+    t.pump_until("the host key question", TIMEOUT, host_key_modal);
+    t.plain(KeyCode::Char('y'));
+    expand_default_database(&mut t);
+    assert_eq!(server.connections(), 1);
+}
+
+#[test]
+fn dialogs_opened_behind_an_ssh_question_wait_for_it() {
+    let name = "dialogs_opened_behind_an_ssh_question_wait_for_it";
+    let ssh = ssh_host(name);
+    register_fake_ssh(
+        &ssh,
+        FakeSsh {
+            prompts: vec![host_key_request(&ssh)],
+            ..FakeSsh::default()
+        },
+    );
+    let host = format!("fake://{name}");
+    register_fake(DriverKind::Postgres, FakeBehaviour::new(&host));
+    // `f2`, without a tunnel, waits for the test and refuses its password.
+    let plain = format!("fake://{name}-plain");
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let plain_server = register_fake(
+        DriverKind::Postgres,
+        FakeBehaviour::new(&plain).hold(gate.clone()).connect(
+            databasetui::db::testing::FakeConnect::Fail(DbError::AuthFailed("refused".into())),
+        ),
+    );
+    let toml = format!(
+        "{}\n[connection.ssh]\nhost = \"{ssh}\"\nsecrets = \"ask\"\n\n{}",
+        fake_toml(&host, "none"),
+        fake_toml(&plain, "keyring")
+            .replace("id = \"f1\"", "id = \"f2\"")
+            .replace("name = \"fake\"", "name = \"plain\""),
+    );
+    let session = "version = 1\nactive = 0\n\
+         [panels]\nfiles = false\ndatabases = false\nbottom = \"output\"\nfullscreen = false\n\
+         [[tabs]]\nkey = \"s1\"\ntitle = \"console-1\"\nconnection = \"f1\"\ntext = \"select 1\"\n\
+         [[tabs]]\nkey = \"s2\"\ntitle = \"console-2\"\nconnection = \"f2\"\ntext = \"select 2\"\n";
+    let mut t = TestApp::with_connections_toml(&toml).restart(|p| {
+        std::fs::write(p.data_dir.join("session.toml"), session).unwrap();
+    });
+    t.keyring.set("f2", &Secret::new("bad".into())).unwrap();
+    // `f2` connects (held), then `f1` asks about its host key.
+    t.key(KeyCode::PageDown, KeyModifiers::CONTROL);
+    t.plain(KeyCode::F(5));
+    t.pump_until("the attempt", TIMEOUT, |_| plain_server.attempts() == 1);
+    t.key(KeyCode::PageUp, KeyModifiers::CONTROL);
+    t.plain(KeyCode::F(5));
+    t.pump_until("the host key question", TIMEOUT, host_key_modal);
+    // `f2`'s password is refused meanwhile: its dialog waits behind the
+    // question.
+    gate.notify_one();
+    t.pump_for(Duration::from_millis(200));
+    assert!(host_key_modal(&t.app), "{:?}", t.app.modal());
+    t.plain(KeyCode::Char('y'));
+    assert_eq!(password_modal(&t.app).map(|(id, _)| id), Some("f2"));
+    t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 1") == 1);
+    register_fake(
+        DriverKind::Postgres,
+        FakeBehaviour::new(&plain).password("ok"),
+    );
+    t.type_str("ok");
+    t.plain(KeyCode::Enter);
+    t.pump_until("the other run", TIMEOUT, |a| ok_entries(a, "select 2") == 1);
+}
+
+#[test]
+fn restored_tabs_declining_the_host_key_cancels_all() {
+    let name = "restored_tabs_declining_the_host_key_cancels_all";
+    let hold = Arc::new(tokio::sync::Notify::new());
+    let fake = FakeSsh {
+        prompts: vec![host_key_request(&ssh_host(name))],
+        hold: Some(hold.clone()),
+        ..FakeSsh::default()
+    };
+    let (mut t, server, tunnel) = ssh_app(name, fake, 3);
+    for _ in 0..3 {
+        t.plain(KeyCode::F(5));
+        t.key(KeyCode::PageDown, KeyModifiers::CONTROL);
+    }
+    t.pump_until("the tunnel", TIMEOUT, |_| tunnel.establishments() == 1);
+    t.pump_for(Duration::from_millis(100));
+    hold.notify_one();
+    t.pump_until("the host key question", TIMEOUT, host_key_modal);
+    t.plain(KeyCode::Esc);
+    t.pump_until("every tab free", TIMEOUT, |a| {
+        a.tabs()
+            .iter()
+            .all(|tab| tab.running.is_none() && !tab.connecting)
+    });
+    t.pump_for(Duration::from_millis(100));
+    assert!(t.app.modal().is_none(), "no other question");
+    assert_eq!(error_entries(&t.app), 0, "{:?}", t.app.output().entries);
+    assert!(status_is(&t.app, tr(Msg::ConnectAborted)));
+    assert_eq!(tunnel.establishments(), 1);
+    assert_eq!(server.attempts(), 0);
 }
