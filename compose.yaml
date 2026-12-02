@@ -6,7 +6,8 @@
 # In a single-quoted YAML scalar a `'` is written twice and `\` is literal,
 # so the value is exactly: p@ss:w/ord ção"'\
 #
-# The SSH servers (`tests/net_ssh.rs`) are built from tests/docker/sshd and
+# The SSH servers (`tests/net_ssh.rs`) run the image built from
+# tests/docker/sshd by `ssh-bastion` (`ssh-inner` reuses it) and
 # have user `dbtui` with the same password and the test-only key of
 # tests/fixtures/ssh. `ssh-bastion` is published on port 2222 and reaches
 # every other service by name; `ssh-inner` is not published at all, so only
@@ -74,7 +75,6 @@ x-mariadb: &mariadb
     retries: 180
 
 x-sshd: &sshd
-  build: tests/docker/sshd
   image: dbtui-test-sshd
   volumes:
     - ./tests/fixtures/ssh:/fixtures:ro
@@ -88,8 +88,11 @@ x-sshd: &sshd
     retries: 60
 
 services:
+  # The only service that builds the image; `ssh-inner` reuses it, so the
+  # same image is never built twice in parallel.
   ssh-bastion:
     <<: *sshd
+    build: tests/docker/sshd
     ports: ["2222:22"]
   ssh-inner:
     <<: *sshd
