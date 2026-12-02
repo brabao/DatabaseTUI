@@ -23,7 +23,7 @@ use crate::ssh::tunnel::LeaseRequest;
 use crate::ssh::{ConnectStage, Prompter, SshError, TunnelLease, Tunnels};
 use types::{
     DriverKind, ExecSummary, ForeignKey, RowSink, SchemaInfo, ServerVersion, SyncedState,
-    TableDetail, TableInfo, TxMode, TxState,
+    TableColumns, TableDetail, TableInfo, TxMode, TxState,
 };
 
 /// Errors produced by drivers.
@@ -332,6 +332,12 @@ pub trait Session: Send {
     async fn describe_table(&mut self, schema: &str, table: &str) -> Result<TableDetail, DbError>;
     /// Lists all foreign keys of a schema.
     async fn foreign_keys(&mut self, schema: &str) -> Result<Vec<ForeignKey>, DbError>;
+    /// The schemas (databases, for MySQL) unqualified names resolve
+    /// against, in order.
+    async fn search_path(&mut self) -> Result<Vec<String>, DbError>;
+    /// The columns of every table and view of a schema, ordered by table
+    /// name, in one round trip. PostgreSQL leaves partitions out.
+    async fn schema_columns(&mut self, schema: &str) -> Result<Vec<TableColumns>, DbError>;
 }
 
 /// Returns the driver for an engine. MySQL and MariaDB share one, which

@@ -168,7 +168,7 @@ use tokio::time::MissedTickBehavior;
 
 use super::types::{
     Column, ExecSummary, ForeignKey, Product, SchemaInfo, ServerVersion, SinkMsg, StatementKind,
-    TableDetail, TableInfo, TxMode, TxState, Value,
+    TableColumns, TableDetail, TableInfo, TxMode, TxState, Value,
 };
 use super::{open_session, CancelHandle, ConnectContext, DbError, Release, Session};
 use crate::config::connections::ConnectionConfig;
@@ -210,6 +210,13 @@ pub enum MetadataRequest {
         /// Schema to inspect.
         schema: String,
     },
+    /// The schemas unqualified names resolve against.
+    SearchPath,
+    /// The columns of every table and view of a schema.
+    Columns {
+        /// Schema to read.
+        schema: String,
+    },
 }
 
 /// The answer to a [`MetadataRequest`].
@@ -234,6 +241,15 @@ pub enum MetadataResponse {
         schema: String,
         /// Its foreign keys.
         fks: Vec<ForeignKey>,
+    },
+    /// Answer to [`MetadataRequest::SearchPath`].
+    SearchPath(Vec<String>),
+    /// Answer to [`MetadataRequest::Columns`].
+    Columns {
+        /// The requested schema.
+        schema: String,
+        /// The columns of its tables and views, by table name.
+        columns: Vec<TableColumns>,
     },
 }
 
@@ -974,6 +990,14 @@ async fn answer_metadata(
             .foreign_keys(&schema)
             .await
             .map(|fks| MetadataResponse::ForeignKeys { schema, fks }),
+        MetadataRequest::SearchPath => session
+            .search_path()
+            .await
+            .map(MetadataResponse::SearchPath),
+        MetadataRequest::Columns { schema } => session
+            .schema_columns(&schema)
+            .await
+            .map(|columns| MetadataResponse::Columns { schema, columns }),
     }
 }
 
@@ -1742,6 +1766,12 @@ mod tests {
             Err(DbError::Unsupported("fake"))
         }
         async fn foreign_keys(&mut self, _: &str) -> Result<Vec<ForeignKey>, DbError> {
+            Err(DbError::Unsupported("fake"))
+        }
+        async fn search_path(&mut self) -> Result<Vec<String>, DbError> {
+            Err(DbError::Unsupported("fake"))
+        }
+        async fn schema_columns(&mut self, _: &str) -> Result<Vec<TableColumns>, DbError> {
             Err(DbError::Unsupported("fake"))
         }
     }

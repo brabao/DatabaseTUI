@@ -13,8 +13,8 @@ use async_trait::async_trait;
 
 use super::tx::Tracker;
 use super::types::{
-    ExecSummary, ForeignKey, RowSink, SchemaInfo, ServerVersion, SyncedState, TableDetail,
-    TableInfo, TxMode, TxState, Value,
+    ExecSummary, ForeignKey, RowSink, SchemaInfo, ServerVersion, SyncedState, TableColumns,
+    TableDetail, TableInfo, TxMode, TxState, Value,
 };
 use super::{CancelHandle, ConnectTarget, DbError, Release, Session};
 use crate::secrets::Secret;
@@ -418,6 +418,14 @@ impl Session for Tunneled {
     }
     async fn foreign_keys(&mut self, schema: &str) -> Result<Vec<ForeignKey>, DbError> {
         let res = self.inner.foreign_keys(schema).await;
+        lost_through(res, &self.lease).await
+    }
+    async fn search_path(&mut self) -> Result<Vec<String>, DbError> {
+        let res = self.inner.search_path().await;
+        lost_through(res, &self.lease).await
+    }
+    async fn schema_columns(&mut self, schema: &str) -> Result<Vec<TableColumns>, DbError> {
+        let res = self.inner.schema_columns(schema).await;
         lost_through(res, &self.lease).await
     }
 }

@@ -28,11 +28,15 @@
 //! - track transactions roughly like a server (`begin`/`commit`/`rollback`,
 //!   the manual mode opening one before other statements) and fail
 //!   commits ([`FakeBehaviour::commit_error`]);
-//! - answer [`Session::release_policy`] ([`FakeBehaviour::release`]).
+//! - answer [`Session::release_policy`] ([`FakeBehaviour::release`]);
+//! - describe columns ([`FakeBehaviour::columns`]), foreign keys
+//!   ([`FakeBehaviour::foreign_key`]) and the search path
+//!   ([`FakeBehaviour::search_path`]), and hold every metadata answer until
+//!   the test lets it go ([`FakeBehaviour::meta_hold`]).
 //!
 //! [`register_fake`] returns a [`FakeServer`] to observe the server:
 //! connection attempts, sessions opened (and still open), statements run,
-//! commits and rollbacks.
+//! metadata requests, commits and rollbacks.
 //!
 //! SSH tunnels have fakes too ([`register_fake_ssh`], keyed by the `ssh`
 //! block's host, by convention `fake-ssh://<test-name>`): the real
@@ -52,9 +56,11 @@ use async_trait::async_trait;
 use tokio::sync::Notify;
 
 use super::types::{
-    Column, DriverKind, ExecSummary, ForeignKey, Product, RowSink, SchemaInfo, ServerVersion,
-    SinkMsg, StatementKind, TableDetail, TableInfo, TableType, TxMode, TxState, Value,
+    Column, ColumnInfo, DriverKind, ExecSummary, ForeignKey, Product, RowSink, SchemaInfo,
+    ServerVersion, SinkMsg, StatementKind, TableColumns, TableDetail, TableInfo, TableType, TxMode,
+    TxState, Value,
 };
+use super::worker::MetadataRequest;
 use super::{CancelHandle, ConnectTarget, DbError, Driver, Release, Session};
 use crate::config::connections::{ConnectionConfig, ConnectionParams};
 use crate::ssh::{PromptRequest, SshError};
@@ -206,6 +212,11 @@ pub struct FakeBehaviour {
     databases: Vec<String>,
     schemas: Option<Vec<String>>,
     tables: HashMap<String, Vec<String>>,
+    /// Columns per schema, per table (in the order declared).
+    columns: HashMap<String, Vec<(String, Vec<ColumnInfo>)>>,
+    foreign_keys: Vec<ForeignKey>,
+    search_path: Option<Vec<String>>,
+    meta_hold: Option<Arc<Notify>>,
     responses: HashMap<String, FakeStep>,
     release: Release,
     commit_error: Option<DbError>,
@@ -226,6 +237,10 @@ impl FakeBehaviour {
             databases: vec!["app".into()],
             schemas: None,
             tables: HashMap::new(),
+            columns: HashMap::new(),
+            foreign_keys: Vec::new(),
+            search_path: None,
+            meta_hold: None,
             responses: HashMap::new(),
             release: Release::CancelThenDrain,
             commit_error: None,
@@ -289,6 +304,54 @@ impl FakeBehaviour {
         self
     }
 
+    /// The columns of `schema`.`table`, as `(name, type_name)` pairs, all
+    /// nullable and neither key nor generated. The table also shows in
+    /// `list_tables` when it is not there yet.
+    pub fn columns(mut self, schema: &str, table: &str, columns: &[(&str, &str)]) -> Self {
+        let list = self.tables.entry(schema.to_owned()).or_default();
+        if !list.iter().any(|t| t == table) {
+            list.push(table.to_owned());
+        }
+        let infos = columns
+            .iter()
+            .map(|(name, type_name)| ColumnInfo {
+                name: (*name).to_owned(),
+                type_name: (*type_name).to_owned(),
+                nullable: true,
+                primary_key: false,
+                generated: false,
+            })
+            .collect();
+        let tables = self.columns.entry(schema.to_owned()).or_default();
+        match tables.iter_mut().find(|(t, _)| t == table) {
+            Some((_, existing)) => *existing = infos,
+            None => tables.push((table.to_owned(), infos)),
+        }
+        self
+    }
+
+    /// A foreign key `foreign_keys(schema)` answers for its `from_schema`
+    /// (and `describe_table` for its `from_table`).
+    pub fn foreign_key(mut self, fk: ForeignKey) -> Self {
+        self.foreign_keys.push(fk);
+        self
+    }
+
+    /// The answer to `search_path` (default: `public` on PostgreSQL, none
+    /// on MySQL and MariaDB, `main` on SQLite).
+    pub fn search_path(mut self, names: &[&str]) -> Self {
+        self.search_path = Some(names.iter().map(|s| (*s).to_owned()).collect());
+        self
+    }
+
+    /// Every metadata answer waits until the test signals `hold`
+    /// (`notify_one`: one answer goes on per signal, even one that comes
+    /// after it). The request is recorded when it arrives, before the wait.
+    pub fn meta_hold(mut self, hold: Arc<Notify>) -> Self {
+        self.meta_hold = Some(hold);
+        self
+    }
+
     /// What the statement `sql` does (matched after trimming spaces and a
     /// trailing `;`).
     pub fn respond(mut self, sql: &str, exec: FakeExec) -> Self {
@@ -337,6 +400,7 @@ struct Stats {
     rollbacks: AtomicUsize,
     executed: Mutex<Vec<String>>,
     connected_to: Mutex<Vec<Option<String>>>,
+    metadata: Mutex<Vec<MetadataRequest>>,
 }
 
 /// Observes a registered fake server. Cheap to clone.
@@ -364,6 +428,11 @@ impl FakeServer {
     /// connection's default), in order.
     pub fn connected_to(&self) -> Vec<Option<String>> {
         lock(&self.0.connected_to).clone()
+    }
+
+    /// Metadata requests the sessions received, in the order they arrived.
+    pub fn metadata_requests(&self) -> Vec<MetadataRequest> {
+        lock(&self.0.metadata).clone()
     }
 
     /// Sessions opened and not closed yet (dropped by their worker).
@@ -519,6 +588,15 @@ impl Drop for FakeSession {
 }
 
 impl FakeSession {
+    /// Records a metadata request and waits for the test when the fake
+    /// holds its answers.
+    async fn meta(&self, request: MetadataRequest) {
+        lock(&self.server.0.metadata).push(request);
+        if let Some(hold) = &self.behaviour.meta_hold {
+            hold.notified().await;
+        }
+    }
+
     fn summary(kind: StatementKind, rows_affected: Option<u64>) -> ExecSummary {
         ExecSummary {
             kind,
@@ -690,10 +768,12 @@ impl Session for FakeSession {
     }
 
     async fn list_databases(&mut self) -> Result<Vec<String>, DbError> {
+        self.meta(MetadataRequest::Databases).await;
         Ok(self.behaviour.databases.clone())
     }
 
     async fn list_schemas(&mut self) -> Result<Vec<SchemaInfo>, DbError> {
+        self.meta(MetadataRequest::Schemas).await;
         let names = match &self.behaviour.schemas {
             Some(s) => s.clone(),
             None if self.version.product == Product::Postgres => vec!["public".into()],
@@ -703,6 +783,10 @@ impl Session for FakeSession {
     }
 
     async fn list_tables(&mut self, schema: &str) -> Result<Vec<TableInfo>, DbError> {
+        self.meta(MetadataRequest::Tables {
+            schema: schema.to_owned(),
+        })
+        .await;
         let names = self
             .behaviour
             .tables
@@ -715,25 +799,91 @@ impl Session for FakeSession {
                 schema: schema.to_owned(),
                 name,
                 kind: TableType::Table,
+                partition_of: None,
             })
             .collect())
     }
 
     async fn describe_table(&mut self, schema: &str, table: &str) -> Result<TableDetail, DbError> {
+        self.meta(MetadataRequest::Table {
+            schema: schema.to_owned(),
+            table: table.to_owned(),
+        })
+        .await;
+        let columns = self
+            .behaviour
+            .columns
+            .get(schema)
+            .and_then(|tables| tables.iter().find(|(t, _)| t == table))
+            .map(|(_, columns)| columns.clone())
+            .unwrap_or_default();
+        let foreign_keys = self
+            .behaviour
+            .foreign_keys
+            .iter()
+            .filter(|fk| fk.from_schema == schema && fk.from_table == table)
+            .cloned()
+            .collect();
         Ok(TableDetail {
             table: TableInfo {
                 schema: schema.to_owned(),
                 name: table.to_owned(),
                 kind: TableType::Table,
+                partition_of: None,
             },
-            columns: Vec::new(),
+            columns,
             indexes: Vec::new(),
-            foreign_keys: Vec::new(),
+            foreign_keys,
         })
     }
 
-    async fn foreign_keys(&mut self, _schema: &str) -> Result<Vec<ForeignKey>, DbError> {
-        Ok(Vec::new())
+    async fn foreign_keys(&mut self, schema: &str) -> Result<Vec<ForeignKey>, DbError> {
+        self.meta(MetadataRequest::ForeignKeys {
+            schema: schema.to_owned(),
+        })
+        .await;
+        Ok(self
+            .behaviour
+            .foreign_keys
+            .iter()
+            .filter(|fk| fk.from_schema == schema)
+            .cloned()
+            .collect())
+    }
+
+    async fn search_path(&mut self) -> Result<Vec<String>, DbError> {
+        self.meta(MetadataRequest::SearchPath).await;
+        Ok(match &self.behaviour.search_path {
+            Some(path) => path.clone(),
+            None => match self.version.product {
+                Product::Postgres => vec!["public".into()],
+                Product::Sqlite => vec!["main".into()],
+                _ => Vec::new(),
+            },
+        })
+    }
+
+    async fn schema_columns(&mut self, schema: &str) -> Result<Vec<TableColumns>, DbError> {
+        self.meta(MetadataRequest::Columns {
+            schema: schema.to_owned(),
+        })
+        .await;
+        let mut tables: Vec<TableColumns> = self
+            .behaviour
+            .columns
+            .get(schema)
+            .map(|tables| {
+                tables
+                    .iter()
+                    .map(|(table, columns)| TableColumns {
+                        table: table.clone(),
+                        columns: columns.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        tables.sort_by(|a, b| a.table.cmp(&b.table));
+        Ok(tables)
     }
 }
 

@@ -669,3 +669,156 @@ async fn returning_write_completed_still_done() {
         .unwrap();
     assert_eq!(summary.rows_affected, Some(1));
 }
+
+/// Attaches an empty database file as `aux` and returns the file's raw
+/// connection to build it with.
+async fn attach_aux(dir: &TempDir, s: &mut Box<dyn Session>, setup: &[&'static str]) {
+    let other = dir.path().join("aux.db");
+    let mut c = SqliteConnectOptions::new()
+        .filename(&other)
+        .create_if_missing(true)
+        .connect()
+        .await
+        .unwrap();
+    for sql in setup {
+        sqlx::query(*sql).execute(&mut c).await.unwrap();
+    }
+    c.close().await.unwrap();
+    let quoted = other.display().to_string().replace('\'', "''");
+    run(s, &format!("attach '{quoted}' as aux")).await.unwrap();
+}
+
+/// `(column, primary_key, generated)` of each column of a table.
+type Cols<'a> = Vec<(&'a str, bool, bool)>;
+
+/// `(table, columns)` of a whole-schema lookup.
+fn shape(v: &[TableColumns]) -> Vec<(&str, Cols<'_>)> {
+    v.iter()
+        .map(|t| {
+            (
+                t.table.as_str(),
+                t.columns
+                    .iter()
+                    .map(|c| (c.name.as_str(), c.primary_key, c.generated))
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn schema_columns_lists_every_table_in_order() {
+    let (dir, mut s) = fixture().await;
+    sqlx::query(
+        "CREATE TABLE g(a int, b int generated always as (a*2), c int generated always as (a+1) stored)",
+    )
+    .execute(&mut raw_conn(&dir).await)
+    .await
+    .unwrap();
+    let got = s.schema_columns("main").await.unwrap();
+    assert_eq!(
+        shape(&got),
+        [
+            (
+                "customers",
+                vec![("id", true, false), ("name", false, false)]
+            ),
+            (
+                "g",
+                vec![("a", false, false), ("b", false, true), ("c", false, true)]
+            ),
+            (
+                "orders",
+                vec![
+                    ("id", true, false),
+                    ("customer_id", false, false),
+                    ("total", false, false),
+                    ("note", false, false)
+                ]
+            ),
+            (
+                "v_totals",
+                vec![("customer_id", false, false), ("t", false, false)]
+            ),
+        ]
+    );
+    let orders = &got[2].columns;
+    assert_eq!(orders[2].type_name, "REAL");
+    assert!(!got[0].columns[1].nullable, "name is NOT NULL");
+    assert!(orders[3].nullable);
+
+    attach_aux(
+        &dir,
+        &mut s,
+        &[
+            "CREATE TABLE zed(k INTEGER PRIMARY KEY, v TEXT)",
+            "CREATE TABLE alpha(x int)",
+            "CREATE VIEW vw AS SELECT k FROM zed",
+        ],
+    )
+    .await;
+    let aux = s.schema_columns("aux").await.unwrap();
+    assert_eq!(
+        shape(&aux),
+        [
+            ("alpha", vec![("x", false, false)]),
+            ("vw", vec![("k", false, false)]),
+            ("zed", vec![("k", true, false), ("v", false, false)]),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn fk_to_implicit_primary_key() {
+    let (dir, mut s) = fixture().await;
+    let mut c = raw_conn(&dir).await;
+    for sql in [
+        "create table p(a, b, primary key(b DESC, a))",
+        "create table c(x, y, foreign key(x, y) references p)",
+        "create table np(a, b)",
+        "create table c2(x, foreign key(x) references np)",
+    ] {
+        sqlx::query(sql).execute(&mut c).await.unwrap();
+    }
+    let fk = |table: &str, fks: Vec<ForeignKey>| {
+        let mut found: Vec<_> = fks.into_iter().filter(|f| f.from_table == table).collect();
+        assert_eq!(found.len(), 1, "{table}");
+        found.remove(0)
+    };
+    // The key's own order (b, then a), not the table's column order.
+    let all = s.foreign_keys("main").await.unwrap();
+    let c_fk = fk("c", all.clone());
+    assert_eq!(c_fk.from_columns, ["x", "y"]);
+    assert_eq!(c_fk.to_table, "p");
+    assert_eq!(c_fk.to_columns, ["b", "a"]);
+    assert_eq!(fk("c2", all).to_columns, ["rowid"]);
+    let d = s.describe_table("main", "c").await.unwrap();
+    assert_eq!(d.foreign_keys[0].to_columns, ["b", "a"]);
+    // An explicit target is left alone.
+    let explicit = s.describe_table("main", "orders").await.unwrap();
+    assert_eq!(explicit.foreign_keys[0].to_columns, ["id"]);
+
+    // The same in an attached database.
+    attach_aux(
+        &dir,
+        &mut s,
+        &[
+            "create table p(a, b, primary key(a, b))",
+            "create table c(x, y, foreign key(x, y) references p)",
+        ],
+    )
+    .await;
+    let d = s.describe_table("aux", "c").await.unwrap();
+    assert_eq!(d.foreign_keys[0].to_columns, ["a", "b"]);
+}
+
+#[tokio::test]
+async fn search_path_main_and_attached() {
+    let (dir, mut s) = fixture().await;
+    assert_eq!(s.search_path().await.unwrap(), ["main"]);
+    attach_aux(&dir, &mut s, &["CREATE TABLE t(a)"]).await;
+    assert_eq!(s.search_path().await.unwrap(), ["main", "aux"]);
+    // `temp` joins, in SQLite's order, once it holds objects.
+    run(&mut s, "create temp table tt(a int)").await.unwrap();
+    assert_eq!(s.search_path().await.unwrap(), ["main", "temp", "aux"]);
+}

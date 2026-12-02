@@ -12,8 +12,8 @@ use sqlx::{Column as _, ConnectOptions, Either, Executor, Row, Statement, TypeIn
 
 use super::types::{
     Column, ColumnInfo, DriverKind, ExecSummary, ForeignKey, IndexInfo, Product, RowSink,
-    SchemaInfo, ServerVersion, SinkMsg, StatementKind, TableDetail, TableInfo, TableType, TxMode,
-    TxState, Value,
+    SchemaInfo, ServerVersion, SinkMsg, StatementKind, TableColumns, TableDetail, TableInfo,
+    TableType, TxMode, TxState, Value,
 };
 use super::{CancelHandle, ConnectTarget, DbError, Driver, Session};
 use crate::config::connections::ConnectionParams;
@@ -487,6 +487,7 @@ impl Session for SqliteSession {
                 } else {
                     TableType::Table
                 },
+                partition_of: None,
             })
             .collect())
     }
@@ -560,6 +561,7 @@ impl Session for SqliteSession {
                 schema: schema.to_string(),
                 name: table.to_string(),
                 kind,
+                partition_of: None,
             },
             columns,
             indexes,
@@ -574,6 +576,52 @@ impl Session for SqliteSession {
             all.extend(self.table_fks(schema, &t.name).await?);
         }
         Ok(all)
+    }
+
+    async fn search_path(&mut self) -> Result<Vec<String>, DbError> {
+        // The databases SQLite looks a bare name up in, in its order.
+        Ok(self
+            .list_schemas()
+            .await?
+            .into_iter()
+            .map(|s| s.name)
+            .collect())
+    }
+
+    async fn schema_columns(&mut self, schema: &str) -> Result<Vec<TableColumns>, DbError> {
+        // Same filter as `list_tables`; `hidden` 2 and 3 are generated.
+        let sql = format!(
+            "SELECT m.name AS tbl, p.name, p.type, p.\"notnull\" AS not_null, p.pk, p.hidden \
+             FROM {}.sqlite_schema m JOIN pragma_table_xinfo(m.name, ?1) p \
+             WHERE m.type IN ('table','view') AND m.name NOT LIKE 'sqlite\\_%' ESCAPE '\\' \
+             ORDER BY m.name, p.cid",
+            quote_ident(schema)
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(schema)
+            .fetch_all(&mut self.conn)
+            .await
+            .map_err(map_err)?;
+        let mut out: Vec<TableColumns> = Vec::new();
+        for r in &rows {
+            let table: String = r.get("tbl");
+            if out.last().is_none_or(|t| t.table != table) {
+                out.push(TableColumns {
+                    table,
+                    columns: Vec::new(),
+                });
+            }
+            if let Some(t) = out.last_mut() {
+                t.columns.push(ColumnInfo {
+                    name: r.get("name"),
+                    type_name: r.get("type"),
+                    nullable: r.get::<i64, _>("not_null") == 0,
+                    primary_key: r.get::<i64, _>("pk") > 0,
+                    generated: matches!(r.get::<i64, _>("hidden"), 2 | 3),
+                });
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -643,15 +691,17 @@ impl SqliteSession {
         .fetch_all(&mut self.conn)
         .await
         .map_err(map_err)?;
-        let mut out: Vec<(i64, ForeignKey)> = Vec::new();
+        // The key's parent columns; `None` entries when it names none.
+        let mut out: Vec<(i64, ForeignKey, bool)> = Vec::new();
         for r in &rows {
             let id: i64 = r.get("id");
             let from: String = r.get("from_col");
             // `to` is NULL when the key references the parent's primary key.
             let to: Option<String> = r.get("to_col");
+            let implicit = to.is_none();
             let to = to.unwrap_or_default();
             match out.last_mut() {
-                Some((last, fk)) if *last == id => {
+                Some((last, fk, _)) if *last == id => {
                     fk.from_columns.push(from);
                     fk.to_columns.push(to);
                 }
@@ -666,9 +716,41 @@ impl SqliteSession {
                         to_table: r.get("ref_table"),
                         to_columns: vec![to],
                     },
+                    implicit,
                 )),
             }
         }
-        Ok(out.into_iter().map(|(_, fk)| fk).collect())
+        let mut fks = Vec::with_capacity(out.len());
+        for (_, mut fk, implicit) in out {
+            if implicit {
+                fk.to_columns = self.primary_key_columns(schema, &fk.to_table).await?;
+            }
+            fks.push(fk);
+        }
+        Ok(fks)
+    }
+
+    /// The primary key columns of `table` in key order, or `rowid` when it
+    /// declares none: what a foreign key without parent columns refers to.
+    async fn primary_key_columns(
+        &mut self,
+        schema: &str,
+        table: &str,
+    ) -> Result<Vec<String>, DbError> {
+        let cols: Vec<String> =
+            sqlx::query("SELECT name FROM pragma_table_info(?1, ?2) WHERE pk > 0 ORDER BY pk")
+                .bind(table)
+                .bind(schema)
+                .fetch_all(&mut self.conn)
+                .await
+                .map_err(map_err)?
+                .iter()
+                .map(|r| r.get("name"))
+                .collect();
+        Ok(if cols.is_empty() {
+            vec!["rowid".to_string()]
+        } else {
+            cols
+        })
     }
 }

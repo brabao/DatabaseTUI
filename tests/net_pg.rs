@@ -8,7 +8,7 @@ mod common;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use databasetui::config::connections::TlsMode;
+use databasetui::config::connections::{ConnectionParams, TlsMode};
 use databasetui::db::types::*;
 use databasetui::db::worker::*;
 use databasetui::db::{open_session, DbError, Session};
@@ -673,6 +673,7 @@ fn metadata_lists() {
                 schema: "s".into(),
                 name: name.into(),
                 kind,
+                partition_of: None,
             };
             assert_eq!(
                 tables,
@@ -1037,6 +1038,175 @@ fn metadata_orders_key_columns() {
             // Names that need quoting are not a problem.
             let odd = s.describe_table("s2", "Odd \"x\" T").await.unwrap();
             assert_eq!(odd.columns[0].name, "id");
+        }
+    });
+}
+
+/// `(table, [(column, type, nullable, primary_key, generated)])` of a
+/// whole-schema lookup.
+type ColumnShape = Vec<(String, Vec<(String, String, bool, bool, bool)>)>;
+
+fn column_shape(v: &[TableColumns]) -> ColumnShape {
+    v.iter()
+        .map(|t| {
+            let cols = t
+                .columns
+                .iter()
+                .map(|c| {
+                    (
+                        c.name.clone(),
+                        c.type_name.clone(),
+                        c.nullable,
+                        c.primary_key,
+                        c.generated,
+                    )
+                })
+                .collect();
+            (t.table.clone(), cols)
+        })
+        .collect()
+}
+
+fn col(
+    name: &str,
+    ty: &str,
+    nullable: bool,
+    pk: bool,
+    generated: bool,
+) -> (String, String, bool, bool, bool) {
+    (name.into(), ty.into(), nullable, pk, generated)
+}
+
+#[test]
+fn schema_columns_and_search_path() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            // A role of its own: the servers are shared by parallel tests,
+            // so the search path of the test role is not ours to change.
+            let role = format!("it_sp_{}", std::process::id());
+            setup(
+                &t,
+                &[
+                    "drop schema if exists app cascade",
+                    "create schema app",
+                    "create table app.ev(id int, at timestamptz, note text) partition by range (id)",
+                    "create table app.ev_2026_01 partition of app.ev for values from (1) to (100)",
+                    "create table app.ev_2026_02 partition of app.ev for values from (100) to (200)",
+                    "create table app.plain(a int primary key, g int generated always as (a*2) stored)",
+                    "create view app.v as select a from app.plain",
+                    &format!("drop role if exists {role}"),
+                    &format!("create role {role} login password 'it-pw'"),
+                    &format!("alter role {role} set search_path = app, public"),
+                    &format!("grant usage on schema app to {role}"),
+                ],
+            )
+            .await;
+            let mut s = open(&t).await;
+
+            let got = s.schema_columns("app").await.unwrap();
+            assert_eq!(
+                column_shape(&got),
+                [
+                    (
+                        "ev".to_string(),
+                        vec![
+                            col("id", "integer", true, false, false),
+                            col("at", "timestamp with time zone", true, false, false),
+                            col("note", "text", true, false, false),
+                        ]
+                    ),
+                    (
+                        "plain".to_string(),
+                        vec![
+                            col("a", "integer", false, true, false),
+                            col("g", "integer", true, false, true),
+                        ]
+                    ),
+                    (
+                        "v".to_string(),
+                        vec![col("a", "integer", true, false, false)]
+                    ),
+                ],
+                "{}",
+                t.name
+            );
+            assert!(s.schema_columns("it_nope").await.unwrap().is_empty());
+
+            // The partitions are tables, each with its parent.
+            let tables: Vec<_> = s
+                .list_tables("app")
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|x| (x.name, x.partition_of))
+                .collect();
+            let parent = Some("ev".to_string());
+            assert_eq!(
+                tables,
+                [
+                    ("ev".to_string(), None),
+                    ("ev_2026_01".to_string(), parent.clone()),
+                    ("ev_2026_02".to_string(), parent),
+                    ("plain".to_string(), None),
+                    ("v".to_string(), None),
+                ],
+                "{}",
+                t.name
+            );
+
+            // The test role's own search path has no `app`.
+            assert_eq!(s.search_path().await.unwrap(), ["public"]);
+            let mut cfg = config(&t);
+            if let ConnectionParams::Network { user, .. } = &mut cfg.params {
+                *user = role.clone();
+            }
+            let mut r = open_session(&cfg, None, &ctx_with("it-pw"), CONNECT)
+                .await
+                .unwrap_or_else(|e| panic!("{}: {e}", t.name));
+            let path = r.search_path().await;
+            drop(r);
+            setup(
+                &t,
+                &[
+                    "drop schema if exists app cascade",
+                    &format!("drop owned by {role}"),
+                    &format!("drop role {role}"),
+                ],
+            )
+            .await;
+            assert_eq!(path.unwrap(), ["app", "public"], "{}", t.name);
+        }
+    });
+}
+
+/// A metadata lookup that fails after the tracker believes a transaction
+/// is open, though the server has none: the lookup's `SAVEPOINT` is
+/// refused (`25P01`), so it runs on its own, and its error is reported
+/// without touching anything else. (PostgreSQL never leaves a tracker in
+/// [`TxState::Unknown`], so this is the way to the savepoint's "no
+/// transaction after all" branch; the open-transaction branch is covered
+/// by `metadata_keeps_the_transaction`.)
+#[test]
+fn metadata_unknown_branch() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            let mut s = open(&t).await;
+            query(&mut s, "begin").await.unwrap();
+            // The first statement is a SELECT, so the tracker misses the
+            // COMMIT that follows it.
+            query(&mut s, "select 1; commit").await.unwrap();
+            assert_eq!(s.tx_state(), TxState::Open, "{}", t.name);
+
+            let err = s.describe_table("public", "it_nope").await;
+            assert!(matches!(err, Err(DbError::Query { .. })), "{err:?}");
+            // The error left the state as it was, and the session works.
+            assert_eq!(s.tx_state(), TxState::Open, "{}", t.name);
+            assert!(!s.list_schemas().await.unwrap().is_empty());
+            assert_eq!(one_row(&mut s, "select 1").await, [Value::Int(1)]);
+            s.rollback().await.unwrap();
+            assert_eq!(s.tx_state(), TxState::Idle);
         }
     });
 }
