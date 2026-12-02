@@ -658,12 +658,11 @@ fn unsupported_keywords_warn_by_first_value() {
     f.user(
         "Host x\n ControlMaster no\n ControlPath none\n GSSAPIAuthentication no\n\
          CanonicalizeHostname no\nHost *\n ControlMaster auto\n ControlPath ~/.ssh/cm-%r\n\
-         GSSAPIAuthentication yes\n ProxyUseFdpass yes\n CanonicalizeHostname yes\n\
-         RevokedHostKeys ~/.ssh/revoked\n KnownHostsCommand /bin/kh %H\n",
+         GSSAPIAuthentication yes\n ProxyUseFdpass yes\n CanonicalizeHostname yes\n",
     );
     let r = f.resolve("x");
     let lines: Vec<usize> = r.warnings.iter().map(|w| w.line).collect();
-    assert_eq!(lines, vec![10, 12, 13]);
+    assert_eq!(lines, vec![10]);
     assert_eq!(
         r.warnings[0].message,
         trf(Msg::SshConfigUnsupported, &[("keyword", &"ProxyUseFdpass")])
@@ -671,10 +670,33 @@ fn unsupported_keywords_warn_by_first_value() {
     let r = f.resolve("y");
     let lines: Vec<usize> = r.warnings.iter().map(|w| w.line).collect();
     // GSSAPIAuthentication (line 9) is ignored without a warning.
-    assert_eq!(lines, vec![7, 8, 10, 11, 12, 13]);
+    assert_eq!(lines, vec![7, 8, 10, 11]);
     let mut f = fx();
     f.user("RevokedHostKeys none\nKnownHostsCommand none\n");
     assert!(f.resolve("x").warnings.is_empty());
+}
+
+#[test]
+fn revoked_host_keys_and_known_hosts_command_are_refused() {
+    for body in [
+        "RevokedHostKeys ~/.ssh/revoked\n",
+        "KnownHostsCommand /bin/kh %H\n",
+    ] {
+        let mut f = fx();
+        f.user(body);
+        let err = f.try_resolve("x", &Overrides::default()).expect_err(body);
+        match err {
+            SshError::Config { line, message, .. } => {
+                assert_eq!(line, Some(1));
+                assert!(message.contains(body.split(' ').next().unwrap()), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    // A block that does not apply is not looked at.
+    let mut f = fx();
+    f.user("Host other\n RevokedHostKeys /x\n");
+    assert!(f.try_resolve("x", &Overrides::default()).is_ok());
 }
 
 #[test]

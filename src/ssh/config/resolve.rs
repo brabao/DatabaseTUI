@@ -553,10 +553,18 @@ impl Resolver<'_> {
             "controlmaster"
             | "controlpath"
             | "proxyusefdpass"
-            | "canonicalizehostname"
-            | "revokedhostkeys"
-            | "knownhostscommand" => {
+            | "canonicalizehostname" => {
                 self.unsupported(kw, keyword, a0, loc);
+                true
+            }
+            // They decide whether a host key is trusted, and nothing here
+            // consults them: fail closed instead of trusting a revoked key
+            // or prompting for a key the command would pin.
+            "revokedhostkeys" | "knownhostscommand" => {
+                if !a0.eq_ignore_ascii_case("none") {
+                    let message = trf(Msg::SshConfigRefused, &[("keyword", &keyword)]);
+                    return Err(config_error(loc, message));
+                }
                 true
             }
             // AddKeysToAgent is ignored on purpose (keys are never added),
@@ -583,7 +591,7 @@ impl Resolver<'_> {
         let changes = match kw {
             "controlmaster" => !matches!(v.as_str(), "no" | "false"),
             "canonicalizehostname" => matches!(v.as_str(), "yes" | "always" | "true"),
-            "controlpath" | "revokedhostkeys" | "knownhostscommand" => v != "none",
+            "controlpath" => v != "none",
             _ => flag(&v) == Some(true),
         };
         if changes {

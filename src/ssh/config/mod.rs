@@ -29,8 +29,9 @@
 //!   supported yet;
 //! - keywords this crate does not support but that would change the
 //!   connection (`ControlMaster`, `ControlPath`, `ProxyUseFdpass`,
-//!   `CanonicalizeHostname`, `RevokedHostKeys`, `KnownHostsCommand`) give
-//!   warnings; other keywords (`GSSAPIAuthentication` among them) are
+//!   `CanonicalizeHostname`) give warnings; `RevokedHostKeys` and
+//!   `KnownHostsCommand` (anything but `none`) are errors, since they decide
+//!   host key trust and nothing here consults them; other keywords (`GSSAPIAuthentication` among them) are
 //!   ignored.
 //!
 //! Lines OpenSSH would reject never fall back to something weaker. A
