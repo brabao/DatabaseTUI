@@ -276,7 +276,13 @@ pub enum SessionCommand {
     /// transaction. Ignored otherwise.
     ConfirmAbortTx,
     /// Loads metadata; queued while a run is in progress.
-    LoadMetadata(MetadataRequest),
+    LoadMetadata {
+        /// Caller-chosen cache generation, echoed in the answer so that
+        /// answers to requests sent before a reload can be told apart.
+        generation: u64,
+        /// What to load.
+        request: MetadataRequest,
+    },
     /// Commits the open transaction; queued while a run is in progress.
     Commit,
     /// Rolls back the open transaction; queued while a run is in progress.
@@ -376,6 +382,8 @@ pub enum SessionEvent {
     },
     /// The answer to a [`SessionCommand::LoadMetadata`].
     Metadata {
+        /// The generation the request was sent with.
+        generation: u64,
         /// The request being answered.
         request: MetadataRequest,
         /// Its outcome.
@@ -680,7 +688,10 @@ enum TxCommand {
 /// pending result).
 #[derive(Debug)]
 enum Queued {
-    Meta(MetadataRequest),
+    Meta {
+        generation: u64,
+        request: MetadataRequest,
+    },
     Tx(TxCommand),
 }
 
@@ -697,7 +708,13 @@ impl Queued {
 /// `Ok` for the commands served between runs; the command itself otherwise.
 fn queueable(cmd: SessionCommand) -> Result<Queued, SessionCommand> {
     Ok(match cmd {
-        SessionCommand::LoadMetadata(req) => Queued::Meta(req),
+        SessionCommand::LoadMetadata {
+            generation,
+            request,
+        } => Queued::Meta {
+            generation,
+            request,
+        },
         SessionCommand::Commit => Queued::Tx(TxCommand::Commit),
         SessionCommand::Rollback => Queued::Tx(TxCommand::Rollback),
         SessionCommand::SetTxMode(m) => Queued::Tx(TxCommand::SetMode(m)),
@@ -800,11 +817,15 @@ impl<'a> Worker<'a> {
     /// Serves one queued command; `Err` when the connection was lost.
     async fn serve_queued(&mut self, session: &mut dyn Session, q: Queued) -> Result<(), DbError> {
         let cmd = match q {
-            Queued::Meta(req) => {
-                let result = answer_metadata(session, req.clone()).await;
+            Queued::Meta {
+                generation,
+                request,
+            } => {
+                let result = answer_metadata(session, request.clone()).await;
                 let lost = lost(&result);
                 self.out.emit(SessionEvent::Metadata {
-                    request: req,
+                    generation,
+                    request,
                     result,
                 });
                 return lost.map_or(Ok(()), Err);

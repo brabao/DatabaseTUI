@@ -506,6 +506,11 @@ impl DbTree {
                 let Some(detail) = cache.table(key, &s.name, &t.name).filter(|_| open) else {
                     continue;
                 };
+                // The schema's columns, when loaded, are as fresh as the
+                // table's description or fresher.
+                let columns = cache
+                    .columns(key, &s.name, &t.name)
+                    .unwrap_or(&detail.columns);
                 for folder in [FolderKind::Columns, FolderKind::Keys, FolderKind::Indexes] {
                     let fkey = NodeKey::Folder {
                         conn: key.conn.clone(),
@@ -524,7 +529,7 @@ impl DbTree {
                     if !open {
                         continue;
                     }
-                    for (label, icon) in folder_leaves(folder, detail) {
+                    for (label, icon) in folder_leaves(folder, detail, columns) {
                         push(Self::leaf(depth + 3, label, icon));
                     }
                 }
@@ -870,13 +875,15 @@ fn databases_in_order<'a>(dbs: &'a [String], default: Option<&str>) -> Vec<(&'a 
         .collect()
 }
 
+/// The rows of a table folder: `columns` are the table's (from its
+/// description `d` or its schema's columns), the rest comes from `d`.
 fn folder_leaves(
     folder: FolderKind,
     d: &crate::db::types::TableDetail,
+    columns: &[crate::db::types::ColumnInfo],
 ) -> Vec<(String, &'static str)> {
     match folder {
-        FolderKind::Columns => d
-            .columns
+        FolderKind::Columns => columns
             .iter()
             .map(|c| {
                 (
@@ -886,8 +893,7 @@ fn folder_leaves(
             })
             .collect(),
         FolderKind::Keys => {
-            let pk: Vec<&str> = d
-                .columns
+            let pk: Vec<&str> = columns
                 .iter()
                 .filter(|c| c.primary_key)
                 .map(|c| c.name.as_str())
@@ -1025,7 +1031,7 @@ mod tests {
     }
 
     fn feed(tree: &mut DbTree, cache: &mut MetadataCache, resp: MetadataResponse) {
-        cache.apply(&mk(), resp.clone());
+        cache.apply(&mk(), 0, resp.clone());
         let req = match &resp {
             MetadataResponse::Schemas(_) => MetadataRequest::Schemas,
             MetadataResponse::Tables { schema, .. } => MetadataRequest::Tables {
@@ -1080,18 +1086,20 @@ mod tests {
         tree.set_connections(&[conn()]);
         cache.apply(
             &mk(),
+            0,
             MetadataResponse::Schemas(vec![SchemaInfo {
                 name: "main".into(),
             }]),
         );
         cache.apply(
             &mk(),
+            0,
             MetadataResponse::Tables {
                 schema: "main".into(),
                 tables: vec![info("orders", TableType::Table), info("v", TableType::View)],
             },
         );
-        cache.apply(&mk(), MetadataResponse::Table(orders()));
+        cache.apply(&mk(), 0, MetadataResponse::Table(orders()));
         for k in [
             ckey(),
             skey(),
@@ -1122,18 +1130,71 @@ mod tests {
     }
 
     #[test]
+    fn tree_columns_come_from_schema_columns() {
+        i18n::init(Locale::PtBr);
+        let mut tree = DbTree::default();
+        let mut cache = MetadataCache::default();
+        tree.set_connections(&[conn()]);
+        let schemas = MetadataResponse::Schemas(vec![SchemaInfo {
+            name: "main".into(),
+        }]);
+        cache.apply(&mk(), 0, schemas);
+        let tables = MetadataResponse::Tables {
+            schema: "main".into(),
+            tables: vec![info("orders", TableType::Table)],
+        };
+        cache.apply(&mk(), 0, tables);
+        cache.apply(&mk(), 0, MetadataResponse::Table(orders()));
+        for k in [
+            ckey(),
+            skey(),
+            tkey(),
+            fkey(FolderKind::Columns),
+            fkey(FolderKind::Keys),
+        ] {
+            assert_eq!(tree.toggle(&k, &cache), None);
+        }
+        let before = labels(&tree, &cache);
+        // The same columns from `Columns`: the tree does not change.
+        let columns = |extra: &[ColumnInfo]| MetadataResponse::Columns {
+            schema: "main".into(),
+            columns: vec![TableColumns {
+                table: "orders".into(),
+                columns: orders().columns.into_iter().chain(extra.to_vec()).collect(),
+            }],
+        };
+        cache.apply(&mk(), 0, columns(&[]));
+        assert_eq!(labels(&tree, &cache), before);
+        // A newer list of columns wins over the table's description.
+        let note = ColumnInfo {
+            name: "note".into(),
+            type_name: "TEXT".into(),
+            nullable: true,
+            primary_key: false,
+            generated: false,
+        };
+        cache.apply(&mk(), 0, columns(&[note]));
+        let l = labels(&tree, &cache);
+        assert!(l.contains(&"note  TEXT".to_string()), "{l:?}");
+        assert!(l.contains(&"PK (id)".to_string()), "{l:?}");
+        assert_eq!(l.len(), before.len() + 1, "{l:?}");
+    }
+
+    #[test]
     fn tree_expanding_table_without_detail_requests_it() {
         let mut tree = DbTree::default();
         let mut cache = MetadataCache::default();
         tree.set_connections(&[conn()]);
         cache.apply(
             &mk(),
+            0,
             MetadataResponse::Schemas(vec![SchemaInfo {
                 name: "main".into(),
             }]),
         );
         cache.apply(
             &mk(),
+            0,
             MetadataResponse::Tables {
                 schema: "main".into(),
                 tables: vec![info("orders", TableType::Table)],
@@ -1224,12 +1285,14 @@ mod tests {
         tree.set_connections(&[conn()]);
         cache.apply(
             &mk(),
+            0,
             MetadataResponse::Schemas(vec![SchemaInfo {
                 name: "main".into(),
             }]),
         );
         cache.apply(
             &mk(),
+            0,
             MetadataResponse::Tables {
                 schema: "main".into(),
                 tables: vec![info("orders", TableType::Table), info("v", TableType::View)],
@@ -1313,6 +1376,7 @@ mod tests {
         tree.set_connections(&[conn()]);
         cache.apply(
             &mk(),
+            0,
             MetadataResponse::Schemas(vec![SchemaInfo {
                 name: "main".into(),
             }]),
@@ -1321,6 +1385,7 @@ mod tests {
         tree.toggle(&skey(), &cache); // Tables{main} loading
         cache.apply(
             &mk(),
+            0,
             MetadataResponse::Tables {
                 schema: "main".into(),
                 tables: vec![info("orders", TableType::Table)],
@@ -1385,7 +1450,7 @@ mod tests {
         let resp = MetadataResponse::Schemas(vec![SchemaInfo {
             name: "main".into(),
         }]);
-        cache.apply(&MetaKey::new("a", None), resp.clone());
+        cache.apply(&MetaKey::new("a", None), 0, resp.clone());
         tree.on_metadata(
             &MetaKey::new("a", None),
             &MetadataRequest::Schemas,
@@ -1415,12 +1480,14 @@ mod tests {
         tree.set_connections(&[conn()]);
         cache.apply(
             &mk(),
+            0,
             MetadataResponse::Schemas(vec![SchemaInfo {
                 name: "main".into(),
             }]),
         );
         cache.apply(
             &mk(),
+            0,
             MetadataResponse::Tables {
                 schema: "main".into(),
                 tables: vec![
@@ -1486,7 +1553,7 @@ mod tests {
             Some((app.clone(), MetadataRequest::Databases))
         );
         let dbs = MetadataResponse::Databases(vec!["other".into(), "app".into()]);
-        cache.apply(&app, dbs.clone());
+        cache.apply(&app, 0, dbs.clone());
         tree.on_metadata(&app, &MetadataRequest::Databases, &Ok(dbs));
         // The default database comes first, marked.
         assert_eq!(labels(&tree, &cache), ["PG", "app *", "other"]);
@@ -1511,7 +1578,7 @@ mod tests {
         let schemas = MetadataResponse::Schemas(vec![SchemaInfo {
             name: "public".into(),
         }]);
-        cache.apply(&other, schemas.clone());
+        cache.apply(&other, 0, schemas.clone());
         tree.on_metadata(&other, &MetadataRequest::Schemas, &Ok(schemas));
         assert_eq!(labels(&tree, &cache), ["PG", "app *", "other", "public"]);
         let public = NodeKey::Schema {
@@ -1533,6 +1600,7 @@ mod tests {
         // The same schema in the default database is another node.
         cache.apply(
             &app,
+            0,
             MetadataResponse::Schemas(vec![SchemaInfo {
                 name: "public".into(),
             }]),
@@ -1584,13 +1652,14 @@ mod tests {
         let other = MetaKey::new("pg", Some("other"));
         cache.apply(
             &app,
+            0,
             MetadataResponse::Databases(vec!["app".into(), "other".into()]),
         );
         let public = MetadataResponse::Schemas(vec![SchemaInfo {
             name: "public".into(),
         }]);
-        cache.apply(&app, public.clone());
-        cache.apply(&other, public);
+        cache.apply(&app, 0, public.clone());
+        cache.apply(&other, 0, public);
         tree.toggle(&NodeKey::Conn("pg".into()), &cache);
         for db in ["app", "other"] {
             tree.toggle(
@@ -1627,18 +1696,20 @@ mod tests {
         tree.set_connections(&[conn(), prod]);
         cache.apply(
             &mk(),
+            0,
             MetadataResponse::Schemas(vec![SchemaInfo {
                 name: "main".into(),
             }]),
         );
         cache.apply(
             &mk(),
+            0,
             MetadataResponse::Tables {
                 schema: "main".into(),
                 tables: vec![info("orders", TableType::Table), info("v", TableType::View)],
             },
         );
-        cache.apply(&mk(), MetadataResponse::Table(orders()));
+        cache.apply(&mk(), 0, MetadataResponse::Table(orders()));
         for k in [
             ckey(),
             skey(),

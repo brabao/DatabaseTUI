@@ -73,7 +73,10 @@ impl App {
             let key = MetaKey::home(cfg);
             let started = !self.meta.contains_key(&key);
             if let Some(h) = self.meta_worker(&key) {
-                h.send(SessionCommand::LoadMetadata(MetadataRequest::Databases));
+                h.send(SessionCommand::LoadMetadata {
+                    generation: self.cache.generation(&key),
+                    request: MetadataRequest::Databases,
+                });
                 if started {
                     self.picker_meta = Some(key);
                 }
@@ -380,11 +383,15 @@ impl App {
             self.picker_meta = None;
         }
         if let Some(h) = self.meta_worker(key) {
-            h.send(SessionCommand::LoadMetadata(request.clone()));
+            let generation = self.cache.generation(key);
+            h.send(SessionCommand::LoadMetadata {
+                generation,
+                request: request.clone(),
+            });
             self.meta_unanswered
                 .entry(key.clone())
                 .or_default()
-                .push(request);
+                .push((generation, request));
         }
     }
 
@@ -395,7 +402,8 @@ impl App {
             self.picker_meta = None;
         }
         self.meta.remove(key);
-        self.meta_unanswered.remove(key).unwrap_or_default()
+        let sent = self.meta_unanswered.remove(key).unwrap_or_default();
+        sent.into_iter().map(|(_, request)| request).collect()
     }
 
     /// Key of the metadata worker with this session id.
@@ -413,17 +421,28 @@ impl App {
 
     pub(super) fn on_meta_event(&mut self, key: &MetaKey, ev: SessionEvent) {
         match ev {
-            SessionEvent::Metadata { request, result } => {
+            SessionEvent::Metadata {
+                generation,
+                request,
+                result,
+            } => {
                 // Answers nobody tracked were asked by the picker.
                 let mut tracked = false;
                 if let Some(sent) = self.meta_unanswered.get_mut(key) {
-                    if let Some(i) = sent.iter().position(|r| *r == request) {
+                    let asked = |(g, r): &(u64, MetadataRequest)| *g == generation && *r == request;
+                    if let Some(i) = sent.iter().position(asked) {
                         sent.remove(i);
                         tracked = true;
                     }
                 }
-                if let Ok(resp) = &result {
-                    self.cache.apply(key, resp.clone());
+                // An answer to a request sent before the cache of `key`
+                // was cleared or refreshed is dropped, unseen.
+                let current = match &result {
+                    Ok(resp) => self.cache.apply(key, generation, resp.clone()),
+                    Err(_) => generation >= self.cache.generation(key),
+                };
+                if !current {
+                    return;
                 }
                 if request == MetadataRequest::Databases {
                     match &result {
