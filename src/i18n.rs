@@ -622,6 +622,9 @@ pub enum Msg {
     /// Unknown SSH host key dialog: the key will not be written anywhere
     /// (`UserKnownHostsFile none`).
     SshHostKeyNoFile,
+    /// Unknown SSH host key dialog: the first hop in front of the one
+    /// asked about (`{via}`).
+    SshHostKeyVia,
     /// Unknown SSH host key dialog: the question.
     SshHostKeyQuestion,
     /// Key hint of the unknown SSH host key dialog.
@@ -766,6 +769,8 @@ pub enum Msg {
     SshLost,
     /// SSH: the server closed the login while a question waited.
     SshServerGaveUp,
+    /// SSH: the user declined a question of the login.
+    SshDeclined,
     /// SSH: added to a failed authentication when the server closed the
     /// login after too many attempts.
     SshAuthTooMany,
@@ -1489,6 +1494,7 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::En | Locale::PtBr, Msg::SshHostKeyFingerprint) => "Fingerprint",
         (Locale::En, Msg::SshHostKeySaveTo) => "Saved to",
         (Locale::PtBr, Msg::SshHostKeySaveTo) => "Gravar em",
+        (Locale::En | Locale::PtBr, Msg::SshHostKeyVia) => "via {via}",
         (Locale::En, Msg::SshHostKeyNoFile) => "(will not be saved)",
         (Locale::PtBr, Msg::SshHostKeyNoFile) => "(não será gravado)",
         (Locale::En, Msg::SshHostKeyQuestion) => "Trust this host key and connect?",
@@ -1618,6 +1624,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SshLost) => "Túnel SSH caiu: {msg}",
         (Locale::En, Msg::SshServerGaveUp) => "the server ended the login while waiting for your answer; try again",
         (Locale::PtBr, Msg::SshServerGaveUp) => "o servidor encerrou o login enquanto esperava sua resposta; tente de novo",
+        (Locale::En, Msg::SshDeclined) => "login given up: a question was declined",
+        (Locale::PtBr, Msg::SshDeclined) => "login abandonado: uma pergunta foi recusada",
         (Locale::En, Msg::SshAuthTooMany) => "the server closed the login after too many attempts; set IdentitiesOnly yes in ~/.ssh/config or choose the key in the SSH key field",
         (Locale::PtBr, Msg::SshAuthTooMany) => "o servidor encerrou o login depois de tentativas demais; use IdentitiesOnly yes no ~/.ssh/config ou escolha a chave no campo SSH chave",
         (Locale::En, Msg::SshAuthNonInteractive) => "non-interactive authentication: BatchMode yes or SSH secrets = none keeps it from asking for a password, passphrase or code",

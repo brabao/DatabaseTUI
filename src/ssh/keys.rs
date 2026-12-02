@@ -117,7 +117,7 @@ pub(crate) async fn unlock(
                 };
                 match answer {
                     PromptAnswer::Secret(s) => (s, false),
-                    _ => return (None, Asked::Yes),
+                    _ => return (None, Asked::Declined),
                 }
             }
             None => return (None, asked(typed)),

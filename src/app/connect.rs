@@ -110,12 +110,22 @@ impl App {
     /// Shows a test result in the form that asked for it; answers for a
     /// test that was cancelled or replaced, or whose form closed, are
     /// dropped. A missing or rejected password opens the password dialog
-    /// instead (for a connection that uses one), which tests again.
+    /// instead (for a connection that uses one), which tests again; a
+    /// declined SSH question puts the form back without a result.
     pub(super) fn on_connect_test(&mut self, form_id: u64, result: Result<ServerVersion, DbError>) {
         if self.connect_test.as_ref().map(|(id, _)| *id) != Some(form_id) {
             return;
         }
         self.connect_test = None;
+        if result == Err(DbError::Cancelled) {
+            // An SSH question declined: like `Esc` on the password dialog,
+            // the form is back as it was, with no result.
+            if let Some(Modal::ConnectionForm(f)) = &mut self.modal {
+                f.test = TestState::Idle;
+            }
+            self.set_status(tr(Msg::ConnectAborted), MessageLevel::Warning);
+            return;
+        }
         if let Err(e) = &result {
             if needs_password(e) {
                 let asks = |f: &ConnectionFormState| {

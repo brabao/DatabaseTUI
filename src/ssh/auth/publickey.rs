@@ -204,8 +204,11 @@ pub(super) async fn file_attempt(
 ) -> Result<Step, SshError> {
     let (unlocked, asked) = unlock(hop, path, r, ctx, &mut run.warnings).await;
     match asked {
-        Asked::Yes if conn.handle.is_closed() => return Err(gave_up(conn, hop, run)),
+        Asked::Yes | Asked::Declined if conn.handle.is_closed() => {
+            return Err(gave_up(conn, hop, run))
+        }
         Asked::Barred => run.barred = true,
+        Asked::Declined => run.declined = true,
         _ => {}
     }
     let Some((key, passphrase)) = unlocked else {

@@ -285,6 +285,9 @@ pub struct EditorTab {
     /// tunnel is being set up (plan decision 8); `None` once the database
     /// itself is being connected to, or without a tunnel.
     pub connecting_via: Option<String>,
+    /// While connecting: the SSH hop being logged in to (the last
+    /// [`ConnectStage::Ssh`](crate::ssh::ConnectStage::Ssh) reported).
+    pub connecting_hop: Option<crate::ssh::HopLabel>,
     /// Result tabs of the last (or current) run.
     pub results: ResultTabs,
     /// Id of the run whose events update `results`.
@@ -349,6 +352,7 @@ impl EditorTab {
             session: None,
             connecting: false,
             connecting_via: None,
+            connecting_hop: None,
             results: ResultTabs::default(),
             running: None,
             pending: None,
@@ -460,6 +464,7 @@ impl EditorTab {
         self.session = None;
         self.connecting = false;
         self.connecting_via = None;
+        self.connecting_hop = None;
         self.running = None;
         self.pending = None;
         self.stale.clear();

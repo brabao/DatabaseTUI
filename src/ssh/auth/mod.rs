@@ -89,6 +89,8 @@ pub(crate) enum Asked {
     /// A question was needed but may not be asked (`BatchMode yes`,
     /// `secrets = none`).
     Barred,
+    /// The user was asked and declined.
+    Declined,
 }
 
 /// A successful authentication.
@@ -154,6 +156,9 @@ pub(super) struct Run {
     /// A password (stored or typed) was refused: the stored one is not
     /// offered again, and the next question says the last one failed.
     pub(super) password_refused: bool,
+    /// The user declined a question: a failed login is then
+    /// [`SshError::Declined`].
+    pub(super) declined: bool,
 }
 
 impl Run {
@@ -178,7 +183,8 @@ impl Run {
 /// When one passes a factor (`partial_success`), the loop plans again with
 /// the methods the server still lists, minus the ones that passed and the
 /// attempts already made, until the server lets the user in. Fails with
-/// [`SshError::AuthFailed`] (what was tried), with
+/// [`SshError::AuthFailed`] (what was tried), with [`SshError::Declined`]
+/// when the user declined a question of this login, with
 /// [`SshError::ServerGaveUp`] when the server closed the connection while
 /// a question waited, or with [`SshError::Connect`] when a step ran out of
 /// time.
@@ -264,12 +270,22 @@ pub(crate) async fn authenticate(
         }
         break;
     }
-    Err(SshError::AuthFailed {
+    Err(failed(hop, &run, false))
+}
+
+/// The login failed (`too_many`: the server said the attempts were too
+/// many): [`SshError::Declined`] when the user declined a question of it,
+/// else [`SshError::AuthFailed`].
+fn failed(hop: &HopLabel, run: &Run, too_many: bool) -> SshError {
+    if run.declined {
+        return SshError::Declined { hop: hop.clone() };
+    }
+    SshError::AuthFailed {
         hop: hop.clone(),
-        tried: run.tried,
-        too_many: false,
+        tried: run.tried.clone(),
+        too_many,
         non_interactive: run.barred,
-    })
+    }
 }
 
 /// The server said "too many authentication failures/attempts" (OpenSSH
@@ -283,12 +299,7 @@ fn too_many(conn: &HopConn) -> bool {
 
 /// The server closed the connection during authentication.
 fn closed(conn: &HopConn, hop: &HopLabel, run: &Run) -> SshError {
-    SshError::AuthFailed {
-        hop: hop.clone(),
-        tried: run.tried.clone(),
-        too_many: too_many(conn),
-        non_interactive: run.barred,
-    }
+    failed(hop, run, too_many(conn))
 }
 
 /// The server closed the connection while the user answered a question,

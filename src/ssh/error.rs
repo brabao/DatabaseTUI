@@ -197,6 +197,14 @@ pub enum SshError {
         /// The hop.
         hop: HopLabel,
     },
+    /// The user declined a question of the hop's login (a passphrase, a
+    /// password, a keyboard-interactive round), and the login then failed:
+    /// the connection was given up, not refused.
+    #[error("{hop}: a login question was declined")]
+    Declined {
+        /// The hop.
+        hop: HopLabel,
+    },
 }
 
 impl SshError {
@@ -289,6 +297,7 @@ impl SshError {
             SshError::Unsupported(what) => plain(&trf(Msg::SshUnsupported, &[("what", what)])),
             SshError::Lost { message } => trf(Msg::SshLost, &[("msg", message)]),
             SshError::ServerGaveUp { hop } => hopped(hop, tr(Msg::SshServerGaveUp)),
+            SshError::Declined { hop } => hopped(hop, tr(Msg::SshDeclined)),
         }
     }
 }
@@ -380,13 +389,18 @@ mod tests {
                 trf(Msg::SshConnectFailed, &[("msg", &"refused")])
             )
         );
-        let e = SshError::ServerGaveUp { hop: h };
+        let e = SshError::ServerGaveUp { hop: h.clone() };
         assert_eq!(
             e.localized(),
             format!(
                 "SSH srvmgf@10.0.0.1:22222 via a: {}",
                 tr(Msg::SshServerGaveUp)
             )
+        );
+        let e = SshError::Declined { hop: h };
+        assert_eq!(
+            e.localized(),
+            format!("SSH srvmgf@10.0.0.1:22222 via a: {}", tr(Msg::SshDeclined))
         );
     }
 

@@ -5211,7 +5211,10 @@ fn ssh_prompt_closes_when_connect_abandoned() {
     };
     let (mut t, server, _) = ssh_app(name, fake, 1);
     t.plain(KeyCode::F(5));
-    t.pump_until("the host key question", TIMEOUT, host_key_modal);
+    // The question and the tab's stage come by different ways.
+    t.pump_until("the host key question of this tab", TIMEOUT, |a| {
+        host_key_modal(a) && a.tabs().active().connecting_hop.is_some()
+    });
     t.plain(KeyCode::F(9));
     tick_until(
         &mut t,
@@ -5569,4 +5572,176 @@ fn restored_tabs_declining_the_host_key_cancels_all() {
     assert!(status_is(&t.app, tr(Msg::ConnectAborted)));
     assert_eq!(tunnel.establishments(), 1);
     assert_eq!(server.attempts(), 0);
+}
+
+/// Sends an SSH question about `hop` straight to the app, as the
+/// `UiPrompter` would; returns where its answer arrives.
+fn inject_question(
+    t: &mut TestApp,
+    id: u64,
+    request: PromptRequest,
+) -> tokio::sync::oneshot::Receiver<databasetui::ssh::PromptAnswer> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    t.send(AppEvent::SshPrompt {
+        id,
+        request,
+        reply: databasetui::app::ssh::PromptReply::new(tx),
+    });
+    rx
+}
+
+fn palette_with(app: &App, query: &str) -> bool {
+    matches!(app.modal(), Some(Modal::Palette(p)) if p.query == query)
+}
+
+#[test]
+fn a_declined_login_never_hides_a_later_real_failure() {
+    let name = "a_declined_login_never_hides_a_later_real_failure";
+    let ssh = ssh_host(name);
+    let fake = FakeSsh {
+        prompts: vec![PromptRequest::Password {
+            hop: fake_hop(&ssh),
+            retry: false,
+        }],
+        ..FakeSsh::default()
+    };
+    let (mut t, _, _) = ssh_app(name, fake, 1);
+    t.plain(KeyCode::F(5));
+    t.pump_until("the password question", TIMEOUT, |a| {
+        ssh_prompt_modal(a).is_some()
+    });
+    t.plain(KeyCode::Esc);
+    t.pump_until("the cancelled run", TIMEOUT, |a| {
+        a.tabs().active().running.is_none()
+    });
+    assert!(status_is(&t.app, tr(Msg::ConnectAborted)));
+    assert_eq!(error_entries(&t.app), 0);
+    // The same hop now fails for real, asking nothing.
+    register_fake_ssh(
+        &ssh,
+        FakeSsh {
+            outcome: Err(SshError::AuthFailed {
+                hop: fake_hop(&ssh),
+                tried: Vec::new(),
+                too_many: false,
+                non_interactive: true,
+            }),
+            ..FakeSsh::default()
+        },
+    );
+    t.plain(KeyCode::F(5));
+    t.pump_until("the failed run", TIMEOUT, |a| error_entries(a) == 1);
+    let error = t.app.output().entries[0].error.clone().unwrap();
+    assert!(error.starts_with("SSH dbtui@"), "{error}");
+    assert!(error.contains(tr(Msg::SshAuthNonInteractive)), "{error}");
+}
+
+#[test]
+fn declining_during_test_connection_puts_the_form_back() {
+    let name = "declining_during_test_connection_puts_the_form_back";
+    let fake = FakeSsh {
+        prompts: vec![host_key_request(&ssh_host(name))],
+        ..FakeSsh::default()
+    };
+    let (mut t, _, _) = ssh_app(name, fake, 1);
+    t.plain(KeyCode::F(2));
+    t.plain(KeyCode::Char('e'));
+    t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    t.pump_until("the host key question", TIMEOUT, host_key_modal);
+    t.plain(KeyCode::Esc);
+    assert_eq!(conn_form(&t.app).test, TestState::Running);
+    t.pump_until(
+        "the form without a result",
+        TIMEOUT,
+        |a| matches!(a.modal(), Some(Modal::ConnectionForm(f)) if f.test == TestState::Idle),
+    );
+    assert!(status_is(&t.app, tr(Msg::ConnectAborted)));
+    assert!(!t.screen().contains(tr(Msg::RunCancelled)));
+}
+
+#[test]
+fn f9_ignores_a_question_of_another_connection() {
+    let name = "f9_ignores_a_question_of_another_connection";
+    let hold = Arc::new(tokio::sync::Notify::new());
+    let fake = FakeSsh {
+        hold: Some(hold.clone()),
+        ..FakeSsh::default()
+    };
+    let (mut t, _, _) = ssh_app(name, fake, 1);
+    // The active tab logs in to its own tunnel (held)...
+    t.plain(KeyCode::F(5));
+    t.pump_until("the tab's tunnel stage", TIMEOUT, |a| {
+        a.tabs().active().connecting_hop.is_some()
+    });
+    // ...while another tunnel asks.
+    let mut rx = inject_question(&mut t, 1, host_key_request("elsewhere"));
+    assert!(host_key_modal(&t.app));
+    t.plain(KeyCode::F(9));
+    t.pump_for(Duration::from_millis(100));
+    t.send(AppEvent::Tick);
+    assert!(host_key_modal(&t.app));
+    assert!(rx.try_recv().is_err(), "not answered");
+    let tab = t.app.tabs().active();
+    assert!(tab.connecting && tab.running.is_some(), "the tab goes on");
+    t.plain(KeyCode::Esc);
+    assert!(t.app.modal().is_none());
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(databasetui::ssh::PromptAnswer::Declined)
+    ));
+    hold.notify_one();
+    t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 1") == 1);
+}
+
+#[test]
+fn questions_queue_in_order_and_the_put_aside_dialog_survives_both() {
+    use databasetui::ssh::PromptAnswer;
+    let mut t = TestApp::new();
+    t.key(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    t.type_str("abc");
+    let mut first = inject_question(&mut t, 1, host_key_request("tunnel-a"));
+    let mut second = inject_question(
+        &mut t,
+        2,
+        PromptRequest::Password {
+            hop: fake_hop("tunnel-b"),
+            retry: false,
+        },
+    );
+    assert!(host_key_modal(&t.app), "the first one first");
+    t.plain(KeyCode::Char('y'));
+    assert!(matches!(first.try_recv(), Ok(PromptAnswer::Trust)));
+    assert_eq!(
+        ssh_prompt_modal(&t.app),
+        Some(trf(Msg::SshPasswordTitle, &[("hop", &fake_hop("tunnel-b"))]).as_str())
+    );
+    t.type_str("pw");
+    t.plain(KeyCode::Enter);
+    assert!(matches!(second.try_recv(), Ok(PromptAnswer::Secret(s)) if s.expose() == "pw"));
+    assert!(palette_with(&t.app, "abc"), "{:?}", t.app.modal());
+}
+
+#[test]
+fn a_question_given_up_brings_back_the_put_aside_dialog() {
+    let mut t = TestApp::new();
+    t.key(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    t.type_str("abc");
+    let first = inject_question(&mut t, 1, host_key_request("tunnel-a"));
+    let second = inject_question(&mut t, 2, host_key_request("tunnel-b"));
+    assert!(matches!(
+        t.app.modal(),
+        Some(Modal::SshHostKey { prompt_id: 1, .. })
+    ));
+    // The first asker gives up: the next question shows.
+    drop(first);
+    t.send(AppEvent::Tick);
+    assert!(matches!(
+        t.app.modal(),
+        Some(Modal::SshHostKey { prompt_id: 2, .. })
+    ));
+    // The second one too, noticed before drawing: the palette is back.
+    drop(second);
+    let screen = t.screen();
+    assert!(!screen.contains(tr(Msg::SshHostKeyTitle)), "{screen}");
+    assert!(palette_with(&t.app, "abc"), "{:?}", t.app.modal());
 }

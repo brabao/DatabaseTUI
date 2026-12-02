@@ -237,9 +237,6 @@ pub struct App {
     /// The dialog an SSH question put aside, with its state: it comes back
     /// once no question is left.
     stashed_modal: Option<Modal>,
-    /// Hops whose last question the user declined: their failure is a
-    /// cancelled connection, not an error.
-    ssh_declined: Vec<crate::ssh::HopLabel>,
 }
 
 impl App {
@@ -389,7 +386,6 @@ impl App {
             destructive_run: None,
             ssh_prompts: ssh::PromptQueue::new(),
             stashed_modal: None,
-            ssh_declined: Vec::new(),
         };
         for (msg, level) in startup {
             app.append_status(msg, level);
@@ -412,7 +408,9 @@ impl App {
     pub fn handle(&mut self, ev: AppEvent) -> Control {
         let before = (self.tabs.active().id, self.focus);
         let panel = (self.focus, self.vis.bottom);
-        let ev = self.declined_as_cancelled(ev);
+        let ev = App::declined_as_cancelled(ev);
+        // Deferred Commit/Rollback actions (`tx_done`) may run while a
+        // question is shown; any dialog they open queues behind it.
         let mut control = match ev {
             AppEvent::Input(_) | AppEvent::SshPrompt { .. } => self.on_event(ev),
             ev => self.with_base_modal(|app| app.on_event(ev)),
@@ -663,10 +661,11 @@ impl App {
     }
 
     fn on_key(&mut self, k: KeyEvent) -> Control {
-        // `F9` while an SSH question is shown gives up the active tab's
-        // connection (its question then closes, unless another connection
-        // still waits for it).
-        if self.ssh_dialog_shown() {
+        // `F9` while an SSH question of the active tab's connection is
+        // shown gives that connection up (the question then closes, unless
+        // another connection still waits for it). Any other question
+        // ignores it (`Esc` declines).
+        if self.ssh_question_of_active_tab() {
             let cx = keys::KeyContext {
                 focus: self.focus,
                 bottom: self.vis.bottom,

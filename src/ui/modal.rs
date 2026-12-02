@@ -2350,7 +2350,8 @@ fn host_key_lines(v: HostKeyView<'_>, t: &Theme, width: usize) -> Vec<Line<'stat
     let text = Style::default().fg(t.text);
     let mut out = vec![row(tr(Msg::SshHostKeyHost), cut(v.name, room), text)];
     if let Some(via) = &v.hop.via {
-        out.push(row("", cut(&format!("via {via}"), room), text));
+        let via = crate::i18n::trf(Msg::SshHostKeyVia, &[("via", via)]);
+        out.push(row("", cut(&via, room), text));
     }
     out.push(row(
         tr(Msg::SshHostKeyAlgorithm),

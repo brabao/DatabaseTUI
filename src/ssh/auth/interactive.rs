@@ -116,7 +116,10 @@ async fn next_password(
             typed: true,
             store: true,
         }),
-        _ => None,
+        _ => {
+            run.declined = true;
+            None
+        }
     }
 }
 
@@ -279,7 +282,9 @@ pub(super) async fn kbd_attempt(
                     let _asking = ctx.deadline.pause();
                     ctx.prompter.ask(req).await
                 };
-                round_answers(answer, count)
+                let answers = round_answers(answer, count);
+                run.declined |= answers.is_none();
+                answers
             } else {
                 run.barred = true;
                 None
