@@ -130,7 +130,7 @@ impl TunnelLease {
     /// through it could not be opened (the last hop refused the channel to
     /// the database); `None` while all is well.
     pub fn lost_reason(&self) -> Option<String> {
-        lock(&self.hold.tunnel.lost).clone()
+        lock(&self.hold.tunnel.lost).reason.clone()
     }
 }
 
@@ -166,6 +166,8 @@ struct Manager {
     idle: Duration,
     /// Establishing and live tunnels.
     slots: Mutex<Vec<Slot>>,
+    /// Tasks of tunnels still cleaning up after leaving `slots`.
+    closing: Mutex<Vec<JoinHandle<()>>>,
 }
 
 /// What makes two leases share a tunnel (design §6.4).
@@ -212,10 +214,22 @@ struct Shared {
     dir: PathBuf,
     summary: TunnelSummary,
     /// See [`TunnelLease::lost_reason`].
-    lost: Mutex<Option<String>>,
+    lost: Mutex<Lost>,
     life: Mutex<Life>,
     /// Wakes the tunnel's task: a lease came or went, or close was asked.
     changed: Notify,
+    /// Becomes `true` when the last hop's connection has ended (any hop
+    /// ending ends it too).
+    last_ended: watch::Receiver<bool>,
+}
+
+/// Why connections through the tunnel fail.
+#[derive(Default)]
+struct Lost {
+    /// The text [`TunnelLease::lost_reason`] gives.
+    reason: Option<String>,
+    /// The tunnel went down: the reason is final.
+    dead: bool,
 }
 
 struct Life {
@@ -229,10 +243,11 @@ struct Life {
 }
 
 impl Shared {
-    /// A new lease, unless the tunnel is closing.
+    /// A new lease, unless the tunnel is closing or its connection has
+    /// already ended (its task has not noticed yet).
     fn acquire(self: &Arc<Shared>) -> Option<TunnelLease> {
         let mut life = lock(&self.life);
-        if life.closed {
+        if life.closed || *self.last_ended.borrow() {
             return None;
         }
         life.leases += 1;
@@ -252,8 +267,29 @@ impl Shared {
         self.changed.notify_one();
     }
 
-    fn set_lost(&self, reason: String) {
-        *lock(&self.lost) = Some(reason);
+    /// The tunnel went down because of `reason`.
+    fn set_dead(&self, reason: String) {
+        let mut lost = lock(&self.lost);
+        lost.reason = Some(reason);
+        lost.dead = true;
+    }
+
+    /// A connection through the tunnel could not be opened (the tunnel
+    /// itself is up); kept until one opens again.
+    fn set_forward_failed(&self, reason: String) {
+        let mut lost = lock(&self.lost);
+        if !lost.dead {
+            lost.reason = Some(reason);
+        }
+    }
+
+    /// A connection through the tunnel opened: an earlier failure to open
+    /// one no longer explains anything.
+    fn forward_opened(&self) {
+        let mut lost = lock(&self.lost);
+        if !lost.dead {
+            lost.reason = None;
+        }
     }
 }
 
@@ -274,6 +310,16 @@ pub(super) struct Established {
     dir: TunnelDir,
     endpoint: PathBuf,
     summary: TunnelSummary,
+    /// The last hop's step limit (opening a forwarding channel).
+    limit: Duration,
+}
+
+/// What the leases of a new tunnel see of it.
+struct Ready {
+    endpoint: PathBuf,
+    dir: PathBuf,
+    summary: TunnelSummary,
+    last_ended: watch::Receiver<bool>,
 }
 
 impl Tunnels {
@@ -297,6 +343,7 @@ impl Tunnels {
                 trusted: TrustedKeys::default(),
                 idle,
                 slots: Mutex::new(Vec::new()),
+                closing: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -311,14 +358,20 @@ impl Tunnels {
                 trusted: TrustedKeys::default(),
                 idle: Duration::ZERO,
                 slots: Mutex::new(Vec::new()),
+                closing: Mutex::new(Vec::new()),
             }),
         }
     }
 
     /// A lease on the tunnel of `cfg`: the live one, the one being
-    /// established, or a new one. Questions go to `req.prompter`; dropping
-    /// the returned future gives up waiting (see the module docs). `cfg`
-    /// must be a network connection with an `ssh` block.
+    /// established, or a new one. Dropping the returned future gives up
+    /// waiting (see the module docs). `cfg` must be a network connection
+    /// with an `ssh` block.
+    ///
+    /// A shared establishment runs with the prompter, secrets and timeout
+    /// of the call that started it: later callers only wait for it (their
+    /// `progress` still hears every hop). Callers must therefore pass the
+    /// app-wide prompter, not one of their own.
     pub async fn lease(
         &self,
         cfg: &ConnectionConfig,
@@ -335,7 +388,7 @@ impl Tunnels {
     /// Closes every tunnel now and stops the establishments; returns once
     /// they are closed (sockets removed, connections ended).
     pub async fn shutdown(&self) {
-        let tasks: Vec<JoinHandle<()>> = {
+        let mut tasks: Vec<JoinHandle<()>> = {
             let mut slots = lock(&self.inner.slots);
             slots
                 .drain(..)
@@ -355,6 +408,7 @@ impl Tunnels {
                 })
                 .collect()
         };
+        tasks.append(&mut lock(&self.inner.closing));
         for task in tasks {
             let _ = task.await;
         }
@@ -369,10 +423,12 @@ impl Tunnels {
             match &mut slots[i].state {
                 SlotState::Live(tunnel) => match tunnel.acquire() {
                     Some(lease) => return Joined::Lease(lease),
-                    // Closing: its task removes it; a new one takes its
-                    // place now.
+                    // Closing (or its connection ended): a new one takes
+                    // its place now; shutdown still waits for the old
+                    // one's cleanup.
                     None => {
-                        slots.remove(i);
+                        let old = slots.remove(i);
+                        self.inner.closing(old.task);
                     }
                 },
                 SlotState::Flight { view, waiters } => {
@@ -505,9 +561,11 @@ impl Drop for Waiter {
                         // future drops the question, the connections, the
                         // socket directory and any ProxyCommand.
                         let slot = slots.remove(i);
-                        if let Some(task) = slot.task {
+                        if let Some(task) = &slot.task {
                             task.abort();
                         }
+                        drop(slots);
+                        self.manager.closing(slot.task);
                     }
                 }
             }
@@ -523,7 +581,7 @@ impl Manager {
         &self,
         id: u64,
         tx: &watch::Sender<View>,
-        result: Result<(PathBuf, PathBuf, TunnelSummary), SshError>,
+        result: Result<Ready, SshError>,
     ) -> Option<Arc<Shared>> {
         let mut slots = lock(&self.slots);
         let i = slots.iter().position(|s| s.id == id)?;
@@ -531,12 +589,13 @@ impl Manager {
             return None;
         };
         match result {
-            Ok((endpoint, dir, summary)) => {
+            Ok(ready) => {
                 let tunnel = Arc::new(Shared {
-                    endpoint,
-                    dir,
-                    summary,
-                    lost: Mutex::new(None),
+                    endpoint: ready.endpoint,
+                    dir: ready.dir,
+                    summary: ready.summary,
+                    last_ended: ready.last_ended,
+                    lost: Mutex::new(Lost::default()),
                     life: Mutex::new(Life {
                         leases: waiters,
                         idle_since: Instant::now(),
@@ -558,9 +617,17 @@ impl Manager {
         }
     }
 
-    /// Forgets tunnel `id` (closing).
+    /// Forgets tunnel `id` (it has closed).
     fn remove(&self, id: u64) {
         lock(&self.slots).retain(|s| s.id != id);
+    }
+
+    /// Keeps the task of a tunnel that is closing (or a flight that was
+    /// stopped) for [`Tunnels::shutdown`] to wait for.
+    fn closing(&self, task: Option<JoinHandle<()>>) {
+        let mut closing = lock(&self.closing);
+        closing.retain(|t| !t.is_finished());
+        closing.extend(task);
     }
 }
 
@@ -577,12 +644,17 @@ async fn run(manager: Weak<Manager>, id: u64, tx: watch::Sender<View>, job: Job)
     let idle = m.idle;
     match result {
         Ok(est) => {
-            let parts = (
-                est.endpoint.clone(),
-                est.dir.path().to_path_buf(),
-                est.summary.clone(),
-            );
-            let tunnel = m.complete(id, &tx, Ok(parts));
+            let ready = Ready {
+                endpoint: est.endpoint.clone(),
+                dir: est.dir.path().to_path_buf(),
+                summary: est.summary.clone(),
+                last_ended: est.logins.last().map_or_else(
+                    // Invariant: a chain has at least one hop.
+                    || watch::channel(true).1,
+                    Login::ended,
+                ),
+            };
+            let tunnel = m.complete(id, &tx, Ok(ready));
             drop(m);
             if let Some(tunnel) = tunnel {
                 let served = serve::Served {
@@ -650,6 +722,7 @@ async fn establish(job: &Job, on_hop: impl FnMut(&HopLabel)) -> Result<Establish
     )
     .await?;
     let host_key_algorithm = last.host_key_algorithm().to_owned();
+    let limit = step_limit(&last_hop.host, ctx);
     let dir = TunnelDir::create(&root)?;
     let (endpoint, listener) = dir.listen(job.db_port)?;
     Ok(Established {
@@ -657,6 +730,7 @@ async fn establish(job: &Job, on_hop: impl FnMut(&HopLabel)) -> Result<Establish
         listener,
         dir,
         endpoint,
+        limit,
         summary: TunnelSummary {
             hops: labels,
             host_key_algorithm,
@@ -778,10 +852,61 @@ mod tests {
         let env = SshEnv::isolated(d.path());
         std::fs::create_dir(env.runtime_dir.as_ref().unwrap()).unwrap();
         let root = socket_root(&env).unwrap();
-        let dead = root.join("t999999-1");
+        let dead = root.join(format!("t{}-1", socket::tests::dead_pid()));
         std::fs::create_dir(&dead).unwrap();
         let _tunnels = Tunnels::new(env);
         assert!(!dead.exists());
+    }
+
+    fn shared(last_ended: watch::Receiver<bool>) -> Arc<Shared> {
+        Arc::new(Shared {
+            endpoint: PathBuf::from("/nowhere/.s.PGSQL.5432"),
+            dir: PathBuf::from("/nowhere"),
+            summary: TunnelSummary {
+                hops: Vec::new(),
+                host_key_algorithm: String::new(),
+                warnings: Vec::new(),
+            },
+            lost: Mutex::new(Lost::default()),
+            life: Mutex::new(Life {
+                leases: 0,
+                idle_since: Instant::now(),
+                closed: false,
+                close_now: false,
+            }),
+            changed: Notify::new(),
+            last_ended,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_whose_connection_ended_gives_no_lease() {
+        let (ended, rx) = watch::channel(false);
+        let tunnel = shared(rx);
+        let lease = tunnel.acquire().expect("live");
+        assert_eq!(lock(&tunnel.life).leases, 1);
+        drop(lease);
+        assert_eq!(lock(&tunnel.life).leases, 0);
+        // Its task has not noticed yet (not closed), but the connection is
+        // gone.
+        ended.send_replace(true);
+        assert!(tunnel.acquire().is_none());
+        assert_eq!(lock(&tunnel.life).leases, 0);
+    }
+
+    #[tokio::test]
+    async fn forward_failures_clear_but_a_death_stays() {
+        let (_ended, rx) = watch::channel(false);
+        let tunnel = shared(rx);
+        let lease = tunnel.acquire().unwrap();
+        tunnel.set_forward_failed("refused".into());
+        assert_eq!(lease.lost_reason().as_deref(), Some("refused"));
+        tunnel.forward_opened();
+        assert_eq!(lease.lost_reason(), None);
+        tunnel.set_dead("gone".into());
+        tunnel.set_forward_failed("refused".into());
+        tunnel.forward_opened();
+        assert_eq!(lease.lost_reason().as_deref(), Some("gone"));
     }
 
     #[test]
