@@ -113,10 +113,13 @@ também foi delegada, com o pedido de pensar em quem mais vai usar.
 | B) Uma tabela por vez, quando a query a cita | transfere pouco | cada `alias.` espera uma ida ao servidor (lenta via túnel); nada antes do `FROM` | descartada |
 | C) A + cache em disco | abre instantâneo | invalidação, nomes de schema em disco, mais código | depois do M6 (§3) |
 
-**Busca aproximada**: `nucleo-matcher` (o mesmo do editor Helix; MPL-2.0,
-aceita pelo `deny.toml`) em vez de um algoritmo nosso: maduro, rápido,
-Unicode, devolve as posições encontradas para o destaque e dá bônus a início
-de palavra (`_` e camelCase). A ordem final é nossa (§6.4).
+**Busca aproximada**: o módulo `crate::fuzzy` que o projeto já tem (paleta,
+filtros da árvore e dos arquivos, busca do Output), estendido, em vez de uma
+crate nova (`nucleo-matcher` foi considerado). Uma busca só no app inteiro
+mantém o comportamento igual em todo lugar e não traz dependência. O módulo
+ganha as posições encontradas (para o destaque), bônus de início de palavra
+também em camelCase, e uma variante sem alocação por candidato para o laço
+quente do autocomplete. A ordem final é nossa (§6.4).
 
 **Teclas no insert do vim**: estilo DataGrip/IdeaVim (`Enter` aceita, o
 primeiro `Esc` fecha a lista) em vez do estilo nativo do vim (`Ctrl+N`
@@ -134,7 +137,7 @@ do DataGrip e delegou; as teclas nativas do vim também funcionam (§6.6).
                          │            complete::candidates(ctx, MetadataView, snippets)
                          │                       │  Vec<Item> já ordenada
                          ▼                       ▼
-                   Popup (ui) ◄──────── matcher fuzzy (nucleo) + ranking
+                   Popup (ui) ◄──────── crate::fuzzy + ranking   
                          │
        Enter/Tab ───────►┴──► Edit { range, text, cursor | SnippetSession }
 
@@ -215,11 +218,22 @@ e no SQLite o search path do worker é o que vale; um `SET search_path` ou um
 | A sessão da aba conectou (`Connected`) | não precisa: a senha já está na memória/keyring |
 | Aba restaurada ao abrir o app, aba ativada, primeira tecla no editor | **não** |
 
-Uma carga implícita usa um `ConnectContext` silencioso: a senha do banco vem
-da memória ou do keyring e, se faltar, a carga para com o estado
-`NeedsLogin`; o túnel usa um `Prompter` que recusa tudo com um erro próprio
-(`SshError::Declined` com motivo "não interativo"), e a carga também para em
-`NeedsLogin`. O próximo gatilho que pode perguntar (ou a sessão da aba
+Uma carga implícita usa um `ConnectContext` silencioso
+(`interactive: false`):
+
+- a senha do banco vem da memória ou do keyring e, se faltar, a carga para
+  com o estado `NeedsLogin` em vez de abrir o diálogo de senha;
+- numa conexão com túnel, ela **só usa um túnel já estabelecido**
+  (`Tunnels::lease_existing`); sem túnel pronto, para em `NeedsLogin` sem
+  começar um. Isso é obrigatório, não só educado: o túnel em
+  estabelecimento pergunta pelo `Prompter` de quem o começou, então uma carga
+  silenciosa que começasse o túnel faria as perguntas da aba que chegasse
+  depois serem recusadas;
+- um pedido interativo (a árvore, o seletor, `Ctrl+Space`) nunca vai para um
+  worker silencioso que ainda está conectando: o app fecha o silencioso e abre
+  um interativo, reenviando o que estava pendente.
+
+ O próximo gatilho que pode perguntar (ou a sessão da aba
 conectar) recomeça a carga. Com `NeedsLogin`, a lista mostra uma linha
 `metadados: Ctrl+Space para conectar` no rodapé.
 
@@ -324,7 +338,7 @@ descrição do snippet, etc.
   `SELECT`, vazio → maiúsculas), configurável por `keyword_case`;
 - snippets: expandem (§6.7).
 
-**Busca e ordem.** O `nucleo-matcher` filtra os candidatos pelo prefixo
+**Busca e ordem.** O `crate::fuzzy` filtra os candidatos pelo prefixo
 (vazio = todos do contexto) e dá uma pontuação. A ordem final é por:
 
 1. faixa de contexto: JOIN/condição de FK → alias e colunas das tabelas do
@@ -573,7 +587,8 @@ re-tokenização de arquivos grandes (M8), histórico e Output não relacionados
 - Partições escondidas no autocomplete do PG.
 - Cargas implícitas nunca perguntam (senha, passphrase, fingerprint, 2FA).
 - Recarga automática depois de DDL (e de `Commit` de transação com DDL).
-- `nucleo-matcher` para a busca aproximada; ordem por faixas nossa.
+- `crate::fuzzy` (já do projeto, estendido) para a busca aproximada; ordem
+  por faixas nossa.
 - Teclas no estilo DataGrip/IdeaVim, com `Ctrl+N`/`Ctrl+P`/`Ctrl+Y`/`Ctrl+E`
   também; `Esc` fecha só a lista.
 - Abertura automática com 60 ms de atraso; colunas de todas as tabelas antes
@@ -590,7 +605,7 @@ re-tokenização de arquivos grandes (M8), histórico e Output não relacionados
 
 Os nomes exatos de tipos e funções, as consultas SQL de `Columns` e
 `SearchPath` em cada banco, a lista de palavras-chave e funções embutidas por
-dialeto, o texto exato dos snippets embutidos, a versão do `nucleo-matcher`,
+dialeto, o texto exato dos snippets embutidos,
 como a sessão de snippet acompanha as edições do `Buffer` (marcas no próprio
 buffer ou ajuste pelas edições que ele registra), como o vim registra a
 inserção de um item para o `.`, a migração do histórico para entradas de
