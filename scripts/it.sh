@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs the network integration tests (tests/net_*.rs) against the database
-# servers of compose.yaml.
+# and SSH servers of compose.yaml (images built by the first `up`).
 #
 #   scripts/it.sh [--down] [service...]
 #

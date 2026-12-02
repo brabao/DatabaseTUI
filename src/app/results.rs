@@ -309,7 +309,7 @@ impl App {
                 let spec = ConnectSpec {
                     config: cfg,
                     database: source.database.clone(),
-                    secrets: self.secrets.clone(),
+                    ctx: self.connect_ctx(),
                     timeout: self.connect_timeout,
                 };
                 let sql = source.sql.clone();

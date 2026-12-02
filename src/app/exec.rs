@@ -170,12 +170,13 @@ impl App {
         let new_session = tab.session.is_none().then(|| self.next_session_id());
         self.next_run += 1;
         let run_id = self.next_run;
+        let ctx = self.connect_ctx();
         let tab = self.tabs.active_mut();
         if let Some(id) = new_session {
             let spec = SessionSpec {
                 config: cfg.clone(),
                 database: tab.database.clone(),
-                secrets: self.secrets.clone(),
+                ctx,
                 timeout: self.connect_timeout,
                 mode,
             };
@@ -854,7 +855,9 @@ fn statement_event(
         // Handled by `on_tab_event` and `session_event` (and
         // `DatabaseChanged` by the app, which also updates the file's
         // binding).
-        SessionEvent::Connected { .. }
+        // Not shown yet (the tab only says it is connecting).
+        SessionEvent::Connecting { .. }
+        | SessionEvent::Connected { .. }
         | SessionEvent::Metadata { .. }
         | SessionEvent::ConnectFailed(_)
         | SessionEvent::Disconnected { .. }

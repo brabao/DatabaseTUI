@@ -34,6 +34,13 @@
 //! connection attempts, sessions opened (and still open), statements run,
 //! commits and rollbacks.
 //!
+//! SSH tunnels have fakes too ([`register_fake_ssh`], keyed by the `ssh`
+//! block's host, by convention `fake-ssh://<test-name>`): the real
+//! [`Tunnels`](crate::ssh::Tunnels) runs a [`FakeSsh`] in place of logging
+//! in, inside its single flight, asking the fake's questions through the
+//! real prompter. The lease it gives has no socket; pair it with a fake
+//! database server, which ignores it.
+//!
 //! [`open_session`]: super::open_session
 //! [`driver_for_config`]: super::driver_for_config
 
@@ -50,9 +57,82 @@ use super::types::{
 };
 use super::{CancelHandle, ConnectTarget, DbError, Driver, Release, Session};
 use crate::config::connections::{ConnectionConfig, ConnectionParams};
+use crate::ssh::{PromptRequest, SshError};
 
 /// The host prefix that marks a fake server.
 pub const FAKE_HOST_PREFIX: &str = "fake://";
+
+/// The `ssh.host` prefix that marks a fake SSH server.
+pub const FAKE_SSH_PREFIX: &str = "fake-ssh://";
+
+/// A fake SSH tunnel (see the module docs). Establishing it reports one
+/// hop (`{ssh.user or the local user}@{ssh.host}:{ssh.port or 22}`), waits
+/// for `hold`, asks `prompts` in order, then ends with `outcome`. A
+/// declined question ends it at once: [`SshError::HostKeyRejected`] for a
+/// host key, [`SshError::AuthFailed`] for the others.
+#[derive(Debug, Clone)]
+pub struct FakeSsh {
+    /// The questions asked, in order (any answer but `Declined` goes on).
+    pub prompts: Vec<PromptRequest>,
+    /// How the establishment ends after the questions.
+    pub outcome: Result<(), SshError>,
+    /// When set, the establishment waits until the test signals it
+    /// (`notify_one`) before asking anything.
+    pub hold: Option<Arc<Notify>>,
+}
+
+impl Default for FakeSsh {
+    /// A tunnel that comes up at once, asking nothing.
+    fn default() -> FakeSsh {
+        FakeSsh {
+            prompts: Vec::new(),
+            outcome: Ok(()),
+            hold: None,
+        }
+    }
+}
+
+/// Observes a registered fake SSH server. Cheap to clone.
+#[derive(Debug, Clone, Default)]
+pub struct FakeSshServer(Arc<AtomicUsize>);
+
+impl FakeSshServer {
+    /// Tunnel establishments started (one per single flight, however many
+    /// callers wait for it).
+    pub fn establishments(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    /// Counts an establishment.
+    pub(crate) fn attempted(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+type SshRegistry = HashMap<String, (FakeSsh, FakeSshServer)>;
+
+fn ssh_registry() -> &'static Mutex<SshRegistry> {
+    static REGISTRY: OnceLock<Mutex<SshRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(Default::default)
+}
+
+/// Makes tunnels whose `ssh.host` is `host` (use `fake-ssh://<test-name>`)
+/// run `fake` instead of logging in (process-global, like
+/// [`register_fake`]; registering a host again replaces its fake). Returns
+/// its observer.
+pub fn register_fake_ssh(host: &str, fake: FakeSsh) -> FakeSshServer {
+    let server = FakeSshServer::default();
+    lock(ssh_registry()).insert(host.to_owned(), (fake, server.clone()));
+    server
+}
+
+/// The fake SSH server registered for `host`, if any.
+pub(crate) fn fake_ssh(host: &str) -> Option<(FakeSsh, FakeSshServer)> {
+    if !host.starts_with(FAKE_SSH_PREFIX) {
+        return None;
+    }
+    lock(ssh_registry()).get(host).cloned()
+}
 
 /// How a fake server answers a connection attempt (after the password
 /// check, when it requires one).
@@ -649,8 +729,9 @@ impl Session for FakeSession {
 mod tests {
     use super::*;
     use crate::config::connections::{PasswordMode, TlsMode, TxDefault};
-    use crate::db::open_session;
+    use crate::db::{open_session, ConnectContext};
     use crate::secrets::{MemorySecretStore, Secret, Secrets};
+    use crate::ssh::{SshEnv, Tunnels};
     use std::time::Duration;
 
     fn conn(host: &str, mode: PasswordMode) -> ConnectionConfig {
@@ -687,19 +768,21 @@ mod tests {
                 ),
         );
         let secrets = Secrets::new(Arc::new(MemorySecretStore::new()));
+        let env = SshEnv::isolated(std::path::Path::new("/nonexistent/dbtui-tests"));
+        let ctx = ConnectContext::headless(secrets.clone(), Tunnels::new(env));
         let t = Duration::from_secs(5);
         let cfg = conn(host, PasswordMode::Ask);
         assert!(matches!(
-            open_session(&cfg, None, &secrets, t).await,
+            open_session(&cfg, None, &ctx, t).await,
             Err(DbError::PasswordRequired)
         ));
         secrets.remember(host, Secret::new("no".into()));
         assert!(matches!(
-            open_session(&cfg, None, &secrets, t).await,
+            open_session(&cfg, None, &ctx, t).await,
             Err(DbError::AuthFailed(_))
         ));
         secrets.remember(host, Secret::new("ok".into()));
-        let mut s = open_session(&cfg, None, &secrets, t).await.unwrap();
+        let mut s = open_session(&cfg, None, &ctx, t).await.unwrap();
         assert_eq!(server.attempts(), 2);
         assert_eq!(server.connections(), 1);
         assert!(s.has_database_level());

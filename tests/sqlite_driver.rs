@@ -6,8 +6,11 @@ use std::time::{Duration, Instant};
 
 use databasetui::config::connections::{ConnectionConfig, ConnectionParams, TxDefault};
 use databasetui::db::types::*;
-use databasetui::db::{driver_for, open_session, CancelHandle, ConnectTarget, DbError, Session};
+use databasetui::db::{
+    driver_for, open_session, CancelHandle, ConnectContext, ConnectTarget, DbError, Session,
+};
 use databasetui::secrets::{MemorySecretStore, Secrets};
+use databasetui::ssh::{SshEnv, Tunnels};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, Connection};
 use tempfile::TempDir;
@@ -30,6 +33,7 @@ async fn open(path: PathBuf) -> Result<Box<dyn Session>, DbError> {
         database: None,
         password: None,
         timeout: Duration::from_secs(10),
+        via: None,
     };
     driver_for(DriverKind::Sqlite)
         .unwrap()
@@ -511,7 +515,9 @@ async fn open_session_password_modes_ignored() {
         .await
         .unwrap();
     let secrets = Secrets::new(Arc::new(MemorySecretStore::new()));
-    let mut s = open_session(&cfg(path), None, &secrets, Duration::from_secs(10))
+    let env = SshEnv::isolated(std::path::Path::new("/nonexistent/dbtui-tests"));
+    let ctx = ConnectContext::headless(secrets, Tunnels::new(env));
+    let mut s = open_session(&cfg(path), None, &ctx, Duration::from_secs(10))
         .await
         .unwrap();
     assert_eq!(s.server_version().product, Product::Sqlite);

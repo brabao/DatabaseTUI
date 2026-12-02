@@ -360,7 +360,7 @@ impl App {
             let spec = SessionSpec {
                 config: cfg,
                 database: key.database.clone(),
-                secrets: self.secrets.clone(),
+                ctx: self.connect_ctx(),
                 timeout: self.connect_timeout,
                 mode: TxMode::Auto,
             };

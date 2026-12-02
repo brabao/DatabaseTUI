@@ -1,20 +1,25 @@
 //! What the network drivers (PostgreSQL, MySQL/MariaDB) share: text values
 //! into [`Value`], the password filter for messages, connection-loss
 //! detection, short side connections and the cancel handle built on them,
-//! the connect error classification and the commit/rollback step.
+//! the connect error classification, the commit/rollback step, and the
+//! session of a connection through an SSH tunnel ([`Tunneled`]).
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 
 use super::tx::Tracker;
-use super::types::TxState;
-use super::types::Value;
-use super::{CancelHandle, ConnectTarget, DbError};
+use super::types::{
+    ExecSummary, ForeignKey, RowSink, SchemaInfo, ServerVersion, SyncedState, TableDetail,
+    TableInfo, TxMode, TxState, Value,
+};
+use super::{CancelHandle, ConnectTarget, DbError, Release, Session};
 use crate::secrets::Secret;
 use crate::sql::{tokenize, Dialect, TokenKind};
+use crate::ssh::{SshError, TunnelLease};
 
 /// What a column's text holds, decided by the driver from the column type;
 /// [`text_value`] converts the text accordingly.
@@ -280,9 +285,140 @@ pub fn cancel_failed(e: DbError) -> DbError {
         | DbError::ConnectionLost(m)
         | DbError::CancelFailed(m) => m,
         DbError::Query { message, .. } => message,
+        // Already worded for the user, `SSH …` prefix included.
+        DbError::Ssh(e) => e.localized(),
         other => other.localized(),
     };
     DbError::CancelFailed(why)
+}
+
+/// How long a session through a tunnel that lost its connection waits for
+/// the tunnel to say why: the connection can see its end a moment before
+/// the tunnel notices that its SSH connection is gone.
+const LOST_GRACE: Duration = Duration::from_millis(300);
+
+/// A failed connect through the tunnel of `lease`: when the tunnel could
+/// not carry the connection (the last hop refused the channel to the
+/// database, or the tunnel went down), a [`DbError::Connect`] with that
+/// reason instead of the driver's own (usually a bare end of file). The
+/// reason is set before the driver sees its connection end, so no wait.
+pub fn connect_failed_through(e: DbError, lease: &TunnelLease) -> DbError {
+    match (&e, lease.lost_reason()) {
+        (DbError::Connect(_) | DbError::ConnectionLost(_), Some(reason)) => {
+            DbError::Connect(reason)
+        }
+        _ => e,
+    }
+}
+
+/// `res`, with a [`DbError::ConnectionLost`] saying that the tunnel of
+/// `lease` went down and why, when it did.
+async fn lost_through<T>(res: Result<T, DbError>, lease: &TunnelLease) -> Result<T, DbError> {
+    match res {
+        Err(DbError::ConnectionLost(own)) => {
+            let message = match lease.lost_reason_within(LOST_GRACE).await {
+                Some(reason) => SshError::Lost { message: reason }.localized(),
+                None => own,
+            };
+            Err(DbError::ConnectionLost(message))
+        }
+        other => other,
+    }
+}
+
+/// A session through an SSH tunnel: holds the tunnel's lease for as long
+/// as it lives, and reports a lost connection with the tunnel's reason
+/// when the tunnel went down (`Túnel SSH caiu: …`). Every other call goes
+/// to the driver's session unchanged.
+///
+/// It forwards every [`Session`] method, the provided ones included (the
+/// driver's own versions must win): a method added to the trait must be
+/// added here too.
+pub struct Tunneled {
+    inner: Box<dyn Session>,
+    lease: TunnelLease,
+}
+
+impl Tunneled {
+    /// `inner`, connected through the tunnel of `lease`.
+    pub fn new(inner: Box<dyn Session>, lease: TunnelLease) -> Tunneled {
+        Tunneled { inner, lease }
+    }
+}
+
+#[async_trait]
+impl Session for Tunneled {
+    async fn execute(&mut self, sql: &str, sink: RowSink) -> Result<ExecSummary, DbError> {
+        let res = self.inner.execute(sql, sink).await;
+        lost_through(res, &self.lease).await
+    }
+    fn cancel_handle(&self) -> CancelHandle {
+        self.inner.cancel_handle()
+    }
+    fn cancel_retry(&self) -> Option<Duration> {
+        self.inner.cancel_retry()
+    }
+    fn writes_done_before_rows(&self) -> bool {
+        self.inner.writes_done_before_rows()
+    }
+    fn server_version(&self) -> &ServerVersion {
+        self.inner.server_version()
+    }
+    fn has_database_level(&self) -> bool {
+        self.inner.has_database_level()
+    }
+    fn tx_state(&self) -> TxState {
+        self.inner.tx_state()
+    }
+    async fn set_tx_mode(&mut self, mode: TxMode) -> Result<(), DbError> {
+        let res = self.inner.set_tx_mode(mode).await;
+        lost_through(res, &self.lease).await
+    }
+    async fn commit(&mut self) -> Result<(), DbError> {
+        let res = self.inner.commit().await;
+        lost_through(res, &self.lease).await
+    }
+    async fn rollback(&mut self) -> Result<(), DbError> {
+        let res = self.inner.rollback().await;
+        lost_through(res, &self.lease).await
+    }
+    async fn use_database(&mut self, db: &str) -> Result<(), DbError> {
+        let res = self.inner.use_database(db).await;
+        lost_through(res, &self.lease).await
+    }
+    fn current_database(&self) -> Option<&str> {
+        self.inner.current_database()
+    }
+    fn sync_after(&self) -> bool {
+        self.inner.sync_after()
+    }
+    async fn sync_state(&mut self) -> Result<SyncedState, DbError> {
+        let res = self.inner.sync_state().await;
+        lost_through(res, &self.lease).await
+    }
+    fn release_policy(&self, sql: &str) -> Release {
+        self.inner.release_policy(sql)
+    }
+    async fn list_databases(&mut self) -> Result<Vec<String>, DbError> {
+        let res = self.inner.list_databases().await;
+        lost_through(res, &self.lease).await
+    }
+    async fn list_schemas(&mut self) -> Result<Vec<SchemaInfo>, DbError> {
+        let res = self.inner.list_schemas().await;
+        lost_through(res, &self.lease).await
+    }
+    async fn list_tables(&mut self, schema: &str) -> Result<Vec<TableInfo>, DbError> {
+        let res = self.inner.list_tables(schema).await;
+        lost_through(res, &self.lease).await
+    }
+    async fn describe_table(&mut self, schema: &str, table: &str) -> Result<TableDetail, DbError> {
+        let res = self.inner.describe_table(schema, table).await;
+        lost_through(res, &self.lease).await
+    }
+    async fn foreign_keys(&mut self, schema: &str) -> Result<Vec<ForeignKey>, DbError> {
+        let res = self.inner.foreign_keys(schema).await;
+        lost_through(res, &self.lease).await
+    }
 }
 
 #[cfg(test)]
@@ -310,10 +446,98 @@ mod tests {
                 DbError::Timeout,
                 crate::i18n::tr(crate::i18n::Msg::ConnectTimeout).to_string(),
             ),
+            // The tunnel's own wording, not wrapped twice.
+            (
+                DbError::Ssh(Box::new(SshError::Lost {
+                    message: "eof".into(),
+                })),
+                SshError::Lost {
+                    message: "eof".into(),
+                }
+                .localized(),
+            ),
         ];
         for (e, why) in cases {
             assert_eq!(cancel_failed(e), DbError::CancelFailed(why));
         }
+    }
+
+    #[test]
+    fn connect_failures_through_a_dead_tunnel_say_why() {
+        let lease = crate::ssh::tunnel::paths_only_lease(std::path::Path::new("/nowhere"), 5432);
+        let eof = DbError::Connect("unexpected eof".into());
+        assert_eq!(connect_failed_through(eof.clone(), &lease), eof);
+        lease.kill_for_tests("bastion: closed");
+        assert_eq!(
+            connect_failed_through(eof, &lease),
+            DbError::Connect("bastion: closed".into())
+        );
+        // What the database said stays.
+        let auth = DbError::AuthFailed("bad password".into());
+        assert_eq!(connect_failed_through(auth.clone(), &lease), auth);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_through_a_dead_tunnel_says_so() {
+        use crate::config::connections::{
+            ConnectionConfig, ConnectionParams, PasswordMode, TlsMode, TxDefault,
+        };
+        use crate::db::testing::{fake_driver, register_fake, FakeBehaviour, FakeExec};
+        use crate::db::types::DriverKind;
+        crate::i18n::init(crate::i18n::Locale::PtBr);
+        let host = "fake://net-dead-tunnel";
+        register_fake(
+            DriverKind::Postgres,
+            FakeBehaviour::new(host).respond(
+                "lost",
+                FakeExec::Fail(DbError::ConnectionLost("eof".into())),
+            ),
+        );
+        let target = ConnectTarget {
+            config: ConnectionConfig {
+                id: "t".into(),
+                name: "t".into(),
+                kind: DriverKind::Postgres,
+                production: false,
+                transactions: TxDefault::Default,
+                params: ConnectionParams::Network {
+                    host: host.into(),
+                    port: 5432,
+                    user: "u".into(),
+                    database: None,
+                    password: PasswordMode::None,
+                    tls: TlsMode::Prefer,
+                    tls_ca: None,
+                    ssh: None,
+                },
+            },
+            database: None,
+            password: None,
+            timeout: Duration::from_secs(5),
+            via: None,
+        };
+        let driver = fake_driver(&target.config).unwrap();
+        let lease = crate::ssh::tunnel::paths_only_lease(std::path::Path::new("/nowhere"), 5432);
+        let mut s = Tunneled::new(driver.connect(&target).await.unwrap(), lease.clone());
+        // The tunnel is fine: the session's own words, after a short wait.
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let started = tokio::time::Instant::now();
+        let res = s.execute("lost", tx).await;
+        assert_eq!(res, Err(DbError::ConnectionLost("eof".into())));
+        assert!(started.elapsed() >= LOST_GRACE);
+        // The tunnel went down: its reason.
+        lease.kill_for_tests("bastion: closed");
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let res = s.execute("lost", tx).await;
+        let want = SshError::Lost {
+            message: "bastion: closed".into(),
+        }
+        .localized();
+        assert_eq!(res, Err(DbError::ConnectionLost(want)));
+        // Everything else goes through untouched.
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        assert!(s.execute("select 1", tx).await.is_ok());
+        assert!(s.has_database_level());
     }
 
     #[test]

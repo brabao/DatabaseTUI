@@ -7,7 +7,9 @@ use databasetui::config::connections::{
     ConnectionConfig, ConnectionParams, PasswordMode, TlsMode, TxDefault,
 };
 use databasetui::db::types::DriverKind;
+use databasetui::db::ConnectContext;
 use databasetui::secrets::{MemorySecretStore, Secret, Secrets};
+use databasetui::ssh::{SshEnv, Tunnels};
 
 /// One server of the matrix.
 #[derive(Debug, Clone, Copy)]
@@ -85,6 +87,14 @@ pub fn running(list: &[Target]) -> Vec<Target> {
         .collect()
 }
 
+/// Whether compose service `name` is running: named in
+/// `DBTUI_IT_SERVICES`, or every service when it is unset.
+pub fn service_running(name: &str) -> bool {
+    std::env::var("DBTUI_IT_SERVICES")
+        .ok()
+        .is_none_or(|s| s.split_whitespace().any(|n| n == name))
+}
+
 /// A saved connection to `t` as user `dbtui`, database `dbtui`, password
 /// from the keyring (see [`secrets`]).
 pub fn config(t: &Target) -> ConnectionConfig {
@@ -128,4 +138,15 @@ pub fn secrets_with(password: &str) -> Secrets {
         s.remember(t.name, Secret::new(password.to_owned()));
     }
     s
+}
+
+/// A headless context on [`secrets`] (tunnels that are never used).
+pub fn ctx() -> ConnectContext {
+    ctx_with(PASSWORD)
+}
+
+/// A headless context on [`secrets_with`]`(password)`.
+pub fn ctx_with(password: &str) -> ConnectContext {
+    let env = SshEnv::isolated(std::path::Path::new("/nonexistent/dbtui-tests"));
+    ConnectContext::headless(secrets_with(password), Tunnels::new(env))
 }

@@ -20,9 +20,7 @@ use databasetui::db::{open_session, DbError, Session};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc as tmpsc;
 
-use common::net::{
-    config, config_tls, enabled, running, secrets, secrets_with, Target, MY, PASSWORD,
-};
+use common::net::{config, config_tls, ctx, ctx_with, enabled, running, Target, MY, PASSWORD};
 
 const CONNECT: Duration = Duration::from_secs(10);
 const ID: SessionId = 1;
@@ -56,7 +54,7 @@ fn major_minor(t: &Target) -> (u32, u32) {
 }
 
 async fn open(t: &Target) -> Box<dyn Session> {
-    open_session(&config(t), None, &secrets(), CONNECT)
+    open_session(&config(t), None, &ctx(), CONNECT)
         .await
         .unwrap_or_else(|e| panic!("{}: {e}", t.name))
 }
@@ -126,7 +124,7 @@ fn start_with(rt: &Runtime, cfg: ConnectionConfig) -> (SessionHandle, Events, Se
     let spec = SessionSpec {
         config: cfg,
         database: None,
-        secrets: secrets(),
+        ctx: ctx(),
         timeout: CONNECT,
         mode: TxMode::Auto,
     };
@@ -621,7 +619,7 @@ fn wrong_password_is_auth_failed() {
     let rt = Runtime::new().unwrap();
     rt.block_on(async {
         for t in targets() {
-            let res = open_session(&config(&t), None, &secrets_with("wrong-pw"), CONNECT).await;
+            let res = open_session(&config(&t), None, &ctx_with("wrong-pw"), CONNECT).await;
             match res {
                 Err(DbError::AuthFailed(m)) => {
                     assert!(m.contains("Access denied"), "{m}");
@@ -641,7 +639,7 @@ fn tls_require_connects() {
         for t in targets() {
             let cipher = "show session status like 'Ssl_cipher'";
             for (mode, tls) in [(TlsMode::Require, true), (TlsMode::Disable, false)] {
-                let mut s = open_session(&config_tls(&t, mode), None, &secrets(), CONNECT)
+                let mut s = open_session(&config_tls(&t, mode), None, &ctx(), CONNECT)
                     .await
                     .unwrap_or_else(|e| panic!("{} {mode:?}: {e}", t.name));
                 let row = one_row(&mut s, cipher).await;
@@ -666,7 +664,7 @@ async fn admin(t: &Target) -> Box<dyn Session> {
         Product::Mysql => "dbtui-root",
         _ => PASSWORD,
     };
-    open_session(&cfg, None, &secrets_with(password), CONNECT)
+    open_session(&cfg, None, &ctx_with(password), CONNECT)
         .await
         .unwrap_or_else(|e| panic!("{}: {e}", t.name))
 }

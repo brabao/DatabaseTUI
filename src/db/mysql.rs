@@ -194,6 +194,12 @@ fn options(target: &ConnectTarget) -> Result<MySqlConnectOptions, DbError> {
     if let Some(ca) = tls_ca {
         opts = opts.ssl_ca(ca);
     }
+    // Through a tunnel: its socket. TLS still runs over it, end to end,
+    // with the database's host as the certificate's name (sqlx falls back
+    // to `host` too; said explicitly).
+    if let Some(via) = &target.via {
+        opts = opts.socket(via.endpoint()).tls_sni_servername(host);
+    }
     Ok(opts)
 }
 
@@ -1219,6 +1225,7 @@ mod tests {
             database: database.map(str::to_owned),
             password: None,
             timeout: std::time::Duration::from_secs(10),
+            via: None,
         }
     }
 
@@ -1246,6 +1253,29 @@ mod tests {
                 std::mem::discriminant(&want)
             );
         }
+    }
+
+    #[test]
+    fn options_through_a_tunnel() {
+        let dir = std::path::Path::new("/run/databasetui/t1-1");
+        let mut t = target(None, TlsMode::VerifyFull);
+        t.via = Some(crate::ssh::tunnel::paths_only_lease(dir, 3307));
+        let o = options(&t).unwrap();
+        assert_eq!(
+            o.get_socket(),
+            Some(&dir.join(".s.PGSQL.3307")),
+            "the tunnel's socket"
+        );
+        // The certificate's name stays the database's host (sqlx has no
+        // getter for the SNI name, set to the same).
+        assert_eq!(o.get_host(), "db.example");
+        assert!(matches!(o.get_ssl_mode(), MySqlSslMode::VerifyIdentity));
+        assert_eq!(
+            options(&target(None, TlsMode::Prefer))
+                .unwrap()
+                .get_socket(),
+            None
+        );
     }
 
     #[test]

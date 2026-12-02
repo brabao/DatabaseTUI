@@ -135,6 +135,12 @@ fn options(target: &ConnectTarget) -> Result<PgConnectOptions, DbError> {
     if let Some(ca) = tls_ca {
         opts = opts.ssl_root_cert(ca);
     }
+    // Through a tunnel: its socket directory, where sqlx opens
+    // `.s.PGSQL.<port>` (so `port` stays the database's). TLS still runs
+    // over it, end to end, with `host` as the certificate's name.
+    if let Some(via) = &target.via {
+        opts = opts.socket(via.socket_dir());
+    }
     Ok(opts)
 }
 
@@ -919,6 +925,7 @@ mod tests {
             database: database.map(str::to_owned),
             password: None,
             timeout: std::time::Duration::from_secs(10),
+            via: None,
         }
     }
 
@@ -935,6 +942,26 @@ mod tests {
         let o = options(&target(Some("other"), TlsMode::Disable)).unwrap();
         assert_eq!(o.get_database(), Some("other"));
         assert!(matches!(o.get_ssl_mode(), PgSslMode::Disable));
+    }
+
+    #[test]
+    fn options_through_a_tunnel() {
+        let dir = std::path::Path::new("/run/databasetui/t1-1");
+        let mut t = target(None, TlsMode::VerifyFull);
+        t.via = Some(crate::ssh::tunnel::paths_only_lease(dir, 6543));
+        let o = options(&t).unwrap();
+        // sqlx opens `{socket}/.s.PGSQL.{port}`: the tunnel's socket.
+        assert_eq!(o.get_socket(), Some(&dir.to_path_buf()));
+        assert_eq!(o.get_port(), 6543);
+        // The certificate's name stays the database's host.
+        assert_eq!(o.get_host(), "db.example");
+        assert!(matches!(o.get_ssl_mode(), PgSslMode::VerifyFull));
+        assert_eq!(
+            options(&target(None, TlsMode::Prefer))
+                .unwrap()
+                .get_socket(),
+            None
+        );
     }
 
     #[test]

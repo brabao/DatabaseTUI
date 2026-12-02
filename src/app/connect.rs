@@ -13,7 +13,7 @@ use super::App;
 use crate::config::connections::{ConnectionConfig, ConnectionParams, PasswordMode, SshParams};
 use crate::db::types::ServerVersion;
 use crate::db::worker::MetadataRequest;
-use crate::db::{open_session, DbError};
+use crate::db::{open_session, ConnectContext, DbError};
 use crate::export::job::ExportRequest;
 use crate::i18n::{tr, trf, Msg};
 use crate::metadata::MetaKey;
@@ -97,11 +97,11 @@ impl App {
         }
         self.next_connect_test += 1;
         let form_id = self.next_connect_test;
-        let secrets = self.secrets.clone();
+        let ctx = self.connect_ctx();
         let events = self.events.clone();
         let timeout = self.connect_timeout;
         let task = self.rt.spawn(async move {
-            let result = run_test(cfg, typed, use_saved, secrets, timeout).await;
+            let result = run_test(cfg, typed, use_saved, ctx, timeout).await;
             let _ = events.send(AppEvent::ConnectTest { form_id, result });
         });
         self.connect_test = Some((form_id, task.abort_handle()));
@@ -509,14 +509,17 @@ fn keyring_off_text(e: &SecretError) -> String {
 
 /// Connects once with `cfg` and reports the server reached. The password
 /// is the typed one, else (when `use_saved`) the saved one: from memory or
-/// the keyring in `keyring` mode, from memory only in `ask` mode.
+/// the keyring in `keyring` mode, from memory only in `ask` mode. A tunnel
+/// is a scratch one of `ctx`'s (shared with nobody, closed after the
+/// test).
 async fn run_test(
     cfg: ConnectionConfig,
     typed: Option<Secret>,
     use_saved: bool,
-    secrets: Secrets,
+    ctx: ConnectContext,
     timeout: Duration,
 ) -> Result<ServerVersion, DbError> {
+    let secrets = &ctx.secrets;
     let password = match (typed, password_mode(&cfg)) {
         (Some(p), _) => Some(p),
         (None, Some(PasswordMode::Keyring)) if use_saved => {
@@ -531,7 +534,12 @@ async fn run_test(
     if let Some(p) = password {
         scratch.remember(&cfg.id, p);
     }
-    let session = open_session(&cfg, None, &scratch, timeout).await?;
+    let ctx = ConnectContext {
+        secrets: scratch,
+        tunnels: ctx.tunnels.scratch(),
+        ..ctx
+    };
+    let session = open_session(&cfg, None, &ctx, timeout).await?;
     Ok(session.server_version().clone())
 }
 

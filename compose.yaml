@@ -6,6 +6,12 @@
 # In a single-quoted YAML scalar a `'` is written twice and `\` is literal,
 # so the value is exactly: p@ss:w/ord ção"'\
 #
+# The SSH servers (`tests/net_ssh.rs`) are built from tests/docker/sshd and
+# have user `dbtui` with the same password and the test-only key of
+# tests/fixtures/ssh. `ssh-bastion` is published on port 2222 and reaches
+# every other service by name; `ssh-inner` is not published at all, so only
+# a ProxyJump through `ssh-bastion` reaches it.
+#
 # PostgreSQL also has a second database, `other`, and TLS on with the Debian
 # "snakeoil" self-signed certificate shipped in the image (enough for
 # `tls = require`, which does not verify the certificate). MySQL and MariaDB
@@ -67,7 +73,26 @@ x-mariadb: &mariadb
     timeout: 5s
     retries: 180
 
+x-sshd: &sshd
+  build: tests/docker/sshd
+  image: dbtui-test-sshd
+  volumes:
+    - ./tests/fixtures/ssh:/fixtures:ro
+  configs:
+    - source: ssh-password
+      target: /run/dbtui-password
+  healthcheck:
+    test: ["CMD", "nc", "-z", "127.0.0.1", "22"]
+    interval: 1s
+    timeout: 5s
+    retries: 60
+
 services:
+  ssh-bastion:
+    <<: *sshd
+    ports: ["2222:22"]
+  ssh-inner:
+    <<: *sshd
   pg13:
     <<: *postgres
     image: postgres:13
@@ -106,6 +131,9 @@ services:
     ports: ["33114:3306"]
 
 configs:
+  # The exact password, without a newline (see tests/docker/sshd).
+  ssh-password:
+    content: *password
   pg-other-database:
     content: |
       CREATE DATABASE other;

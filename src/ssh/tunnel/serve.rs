@@ -128,7 +128,7 @@ pub(super) async fn serve(s: Served, est: Established) {
 }
 
 /// Sleeps until `at`; never wakes without one.
-async fn sleep_until(at: Option<tokio::time::Instant>) {
+pub(super) async fn sleep_until(at: Option<tokio::time::Instant>) {
     match at {
         Some(at) => tokio::time::sleep_until(at).await,
         None => std::future::pending().await,

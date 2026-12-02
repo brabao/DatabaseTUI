@@ -33,9 +33,8 @@ use crate::app::event::AppEvent;
 use crate::config::connections::ConnectionConfig;
 use crate::db::types::{Column, SinkMsg, StatementKind, Value};
 use crate::db::worker::panic_message;
-use crate::db::{open_session, DbError, Session};
+use crate::db::{open_session, ConnectContext, DbError, Session};
 use crate::i18n::{tr, trf, Msg};
-use crate::secrets::Secrets;
 use crate::sql::{classify, tokenize, Dialect, TokenKind};
 
 use super::{ExportOptions, Exporter, Format};
@@ -179,8 +178,8 @@ pub struct ConnectSpec {
     pub config: ConnectionConfig,
     /// The database to use (`None`: the connection's default).
     pub database: Option<String>,
-    /// Where the password comes from.
-    pub secrets: Secrets,
+    /// Where the password comes from, the tunnels and the SSH prompter.
+    pub ctx: ConnectContext,
     /// Connect timeout.
     pub timeout: Duration,
 }
@@ -562,7 +561,7 @@ async fn query_job(
     let connect = open_session(
         &spec.config,
         spec.database.as_deref(),
-        &spec.secrets,
+        &spec.ctx,
         spec.timeout,
     );
     // Dropping the connect future abandons the attempt.
@@ -625,8 +624,12 @@ mod tests {
 
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-    fn secrets() -> Secrets {
-        Secrets::new(Arc::new(crate::secrets::MemorySecretStore::new()))
+    /// Passwords in memory only; tunnels that are never used.
+    fn ctx() -> ConnectContext {
+        let secrets =
+            crate::secrets::Secrets::new(Arc::new(crate::secrets::MemorySecretStore::new()));
+        let env = crate::ssh::SshEnv::isolated(Path::new("/nonexistent/dbtui-tests"));
+        ConnectContext::headless(secrets, crate::ssh::Tunnels::new(env))
     }
 
     /// Connects with `cfg` in its default database.
@@ -634,7 +637,7 @@ mod tests {
         ConnectSpec {
             config: cfg,
             database: None,
-            secrets: secrets(),
+            ctx: ctx(),
             timeout: CONNECT_TIMEOUT,
         }
     }
