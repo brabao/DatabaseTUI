@@ -82,6 +82,10 @@ pub struct EstablishCtx {
     pub timeout: Duration,
     /// Host keys trusted for this run only.
     pub trusted: TrustedKeys,
+    /// The connection's secrets generation when the login started: secrets
+    /// obtained after a forget (an edit to `secrets = none`, say) are
+    /// dropped, never stored.
+    pub generation: u64,
 }
 
 impl EstablishCtx {
@@ -95,6 +99,7 @@ impl EstablishCtx {
         timeout: Duration,
     ) -> EstablishCtx {
         EstablishCtx {
+            generation: secrets.generation(conn_id),
             env,
             secrets,
             conn_id: conn_id.to_owned(),

@@ -6095,6 +6095,36 @@ fn test_connection_ssh_secret_reaches_the_keyring_on_save() {
 }
 
 #[test]
+fn ssh_secret_typed_after_a_forget_is_not_kept() {
+    let name = "ssh_secret_typed_after_a_forget_is_not_kept";
+    let fake = FakeSsh {
+        prompts: vec![passphrase_request(&ssh_host(name))],
+        ..FakeSsh::default()
+    };
+    let (mut t, _, _) = ssh_app_with(name, fake, 1, "keyring");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the passphrase question", TIMEOUT, |a| {
+        ssh_prompt_modal(a).is_some()
+    });
+    // The connection's secrets are forgotten while the login waits (the
+    // form saved `secrets = none`, say).
+    t.secrets.forget_ssh_in_memory("f1");
+    t.type_str("pp");
+    t.plain(KeyCode::Enter);
+    t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 1") == 1);
+    t.pump_for(Duration::from_millis(200));
+    assert!(keyring_password(&t.keyring, "f1:ssh-passphrase").is_none());
+    assert!(t
+        .secrets
+        .ssh_recall(
+            "f1",
+            databasetui::secrets::SshSecretKind::Passphrase,
+            "/k/id_ed25519"
+        )
+        .is_none());
+}
+
+#[test]
 fn test_connection_ssh_error_names_stage() {
     let name = "test_connection_ssh_error_names_stage";
     let refused = SshError::ForwardRefused {

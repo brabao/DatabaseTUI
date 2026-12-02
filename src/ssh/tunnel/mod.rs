@@ -843,7 +843,13 @@ fn keep_secrets(ctx: &EstablishCtx, last: bool, secrets: Vec<(SshSecretKind, Str
         match ctx.mode {
             PasswordMode::None => {}
             PasswordMode::Keyring if last && !owner.contains('\n') => {
-                let write = ctx.secrets.ssh_store(&ctx.conn_id, kind, &owner, secret);
+                let write = ctx.secrets.ssh_store_at(
+                    &ctx.conn_id,
+                    kind,
+                    &owner,
+                    secret,
+                    Some(ctx.generation),
+                );
                 tokio::spawn(async move {
                     // A failure switches the keyring off; the secret stays
                     // in memory.
@@ -851,6 +857,9 @@ fn keep_secrets(ctx: &EstablishCtx, last: bool, secrets: Vec<(SshSecretKind, Str
                 });
             }
             PasswordMode::Keyring | PasswordMode::Ask => {
+                if ctx.secrets.generation(&ctx.conn_id) != ctx.generation {
+                    continue;
+                }
                 ctx.secrets.ssh_remember(&ctx.conn_id, kind, &owner, secret);
             }
         }

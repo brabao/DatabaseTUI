@@ -786,32 +786,52 @@ impl Secrets {
         owner: &str,
         s: Secret,
     ) -> impl Future<Output = Result<(), SecretError>> + Send + 'static {
+        self.ssh_store_at(conn_id, kind, owner, s, None)
+    }
+
+    /// [`Secrets::ssh_store`] for a secret obtained while the connection
+    /// was at `generation` ([`Secrets::generation`], read when the work
+    /// started): when the connection's secrets were forgotten since, the
+    /// secret is dropped (in memory and in the keyring alike). `None`
+    /// takes the generation now.
+    pub fn ssh_store_at(
+        &self,
+        conn_id: &str,
+        kind: SshSecretKind,
+        owner: &str,
+        s: Secret,
+        started_at: Option<u64>,
+    ) -> impl Future<Output = Result<(), SecretError>> + Send + 'static {
         let value = (!owner.contains('\n')).then(|| ssh_value(owner, &s));
-        let generation = {
+        let write = {
             let gens = self.generations();
-            let mut memory = self.ssh_memory();
-            // The keyring keeps one record per kind: the other owners'
-            // secrets are no longer there.
-            for (k, e) in memory.iter_mut() {
-                if k.conn_id == conn_id && k.kind == kind {
-                    e.in_keyring = false;
+            let current = gens.get(conn_id).copied().unwrap_or(0);
+            if started_at.is_some_and(|g| g != current) {
+                // Forgotten since the work started: nothing is kept.
+                None
+            } else {
+                let mut memory = self.ssh_memory();
+                // The keyring keeps one record per kind: the other owners'
+                // secrets are no longer there.
+                for (k, e) in memory.iter_mut() {
+                    if k.conn_id == conn_id && k.kind == kind {
+                        e.in_keyring = false;
+                    }
                 }
+                memory.insert(
+                    SshKey {
+                        conn_id: conn_id.to_owned(),
+                        kind,
+                        owner: owner.to_owned(),
+                    },
+                    SshEntry {
+                        secret: s,
+                        in_keyring: value.is_some() && !self.keyring_unavailable(),
+                    },
+                );
+                value.map(|v| self.write_keyring(conn_id, kind.keyring_user(conn_id), v, current))
             }
-            memory.insert(
-                SshKey {
-                    conn_id: conn_id.to_owned(),
-                    kind,
-                    owner: owner.to_owned(),
-                },
-                SshEntry {
-                    secret: s,
-                    in_keyring: value.is_some() && !self.keyring_unavailable(),
-                },
-            );
-            gens.get(conn_id).copied().unwrap_or(0)
         };
-        let write =
-            value.map(|v| self.write_keyring(conn_id, kind.keyring_user(conn_id), v, generation));
         async move {
             match write {
                 Some(write) => write.await,
