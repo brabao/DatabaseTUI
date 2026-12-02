@@ -17,6 +17,8 @@ use databasetui::i18n::{self, Locale};
 use databasetui::paths::AppPaths;
 use databasetui::result::ResultSet;
 use databasetui::secrets::{MemorySecretStore, SecretStore, Secrets};
+use databasetui::ssh::prompt::DenyPrompter;
+use databasetui::ssh::{SshEnv, Tunnels};
 use databasetui::ui::modal::Modal;
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
@@ -46,6 +48,14 @@ pub struct TestApp {
     pub keyring: Arc<MemorySecretStore>,
     /// A handle on the app's passwords (shares its memory layer).
     pub secrets: Secrets,
+}
+
+/// The app's tunnels, in an SSH environment of their own under `home`
+/// (never the real `~/.ssh` or agent).
+pub fn tunnels(home: &std::path::Path) -> Tunnels {
+    let dir = home.join("ssh-home");
+    std::fs::create_dir_all(&dir).unwrap();
+    Tunnels::new(SshEnv::isolated(&dir))
 }
 
 /// Creates the fixture database: `customers` (Ana, Bia), `n(x)` = 1..=1200
@@ -143,7 +153,16 @@ impl TestApp {
         };
         let keyring = Arc::new(MemorySecretStore::new());
         let secrets = Secrets::new(other_keyring.unwrap_or_else(|| keyring.clone()));
-        let app = App::new(paths, settings, secrets.clone(), rt.handle().clone(), tx).unwrap();
+        let app = App::new(
+            paths,
+            settings,
+            secrets.clone(),
+            tunnels(tmp.path()),
+            Arc::new(DenyPrompter),
+            rt.handle().clone(),
+            tx,
+        )
+        .unwrap();
         TestApp {
             app,
             rx,
@@ -175,7 +194,16 @@ impl TestApp {
         let (tx, new_rx) = mpsc::channel();
         drop(rx);
         let secrets = Secrets::new(keyring.clone());
-        let app = App::new(paths, settings, secrets.clone(), _rt.handle().clone(), tx).unwrap();
+        let app = App::new(
+            paths,
+            settings,
+            secrets.clone(),
+            tunnels(tmp.path()),
+            Arc::new(DenyPrompter),
+            _rt.handle().clone(),
+            tx,
+        )
+        .unwrap();
         TestApp {
             app,
             rx: new_rx,

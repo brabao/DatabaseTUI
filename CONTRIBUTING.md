@@ -53,6 +53,8 @@ transaction that is rolled back, or under names no other test uses.
 | `mysql84` | `mysql:8.4` | 33084 |
 | `mariadb106` | `mariadb:10.6` | 33106 |
 | `mariadb114` | `mariadb:11.4` | 33114 |
+| `ssh-bastion` | built from `tests/docker/sshd` | 2222 |
+| `ssh-inner` | built from `tests/docker/sshd` | none |
 
 Every server has user `dbtui` and database `dbtui`; PostgreSQL also has a database
 `other`. The password, `p@ss:w/ord ção"'\`, mixes the characters that break naive
@@ -60,7 +62,12 @@ quoting in URLs, shells and SQL (`tests/common/net.rs` has it as `PASSWORD`).
 PostgreSQL runs with TLS on, using the Debian "snakeoil" self-signed certificate that
 ships in the image: enough for `tls = "require"`, which does not verify the
 certificate. MySQL and MariaDB 11.4 make their own self-signed certificates, and
-MariaDB 10.6 gets one generated when its container starts. The CI job `integration` runs
+MariaDB 10.6 gets one generated when its container starts. The two SSH servers
+(`tests/net_ssh.rs`) are OpenSSH on Alpine, built by Compose the first time they start:
+user `dbtui` with the same password and the test-only key of `tests/fixtures/ssh`.
+`ssh-bastion` reaches every other service by name; `ssh-inner` is not published, so
+only a ProxyJump through `ssh-bastion` reaches it. One test restarts `ssh-bastion`
+(`docker compose restart`). The CI job `integration` runs
 `scripts/it.sh --down` on every pull request and on `main`.
 
 Run the integration tests whenever you change `src/db/` (and before a pull request that

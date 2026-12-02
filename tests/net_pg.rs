@@ -16,7 +16,7 @@ use databasetui::i18n::Msg;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc as tmpsc;
 
-use common::net::{config, config_tls, enabled, running, secrets, secrets_with, Target, PG};
+use common::net::{config, config_tls, ctx, ctx_with, enabled, running, Target, PG};
 
 const CONNECT: Duration = Duration::from_secs(10);
 const ID: SessionId = 1;
@@ -38,7 +38,7 @@ fn major(t: &Target) -> u32 {
 }
 
 async fn open(t: &Target) -> Box<dyn Session> {
-    open_session(&config(t), None, &secrets(), CONNECT)
+    open_session(&config(t), None, &ctx(), CONNECT)
         .await
         .unwrap_or_else(|e| panic!("{}: {e}", t.name))
 }
@@ -98,7 +98,7 @@ fn start(rt: &Runtime, t: &Target) -> (SessionHandle, Events, ServerVersion) {
     let spec = SessionSpec {
         config: config(t),
         database: None,
-        secrets: secrets(),
+        ctx: ctx(),
         timeout: CONNECT,
         mode: TxMode::Auto,
     };
@@ -191,7 +191,7 @@ fn tls_require_connects() {
         for t in targets() {
             let ssl = "select ssl from pg_stat_ssl where pid = pg_backend_pid()";
             for (mode, want) in [(TlsMode::Require, true), (TlsMode::Disable, false)] {
-                let mut s = open_session(&config_tls(&t, mode), None, &secrets(), CONNECT)
+                let mut s = open_session(&config_tls(&t, mode), None, &ctx(), CONNECT)
                     .await
                     .unwrap_or_else(|e| panic!("{} {mode:?}: {e}", t.name));
                 assert_eq!(one_row(&mut s, ssl).await, [Value::Bool(want)], "{mode:?}");
@@ -205,7 +205,7 @@ fn wrong_password_is_auth_failed() {
     let rt = Runtime::new().unwrap();
     rt.block_on(async {
         for t in targets() {
-            let res = open_session(&config(&t), None, &secrets_with("wrong-pw"), CONNECT).await;
+            let res = open_session(&config(&t), None, &ctx_with("wrong-pw"), CONNECT).await;
             match res {
                 Err(DbError::AuthFailed(m)) => {
                     assert!(m.contains("authentication failed"), "{m}");
@@ -418,7 +418,7 @@ fn manual_mode_pending_query_is_cancelled_not_drained() {
         let spec = SessionSpec {
             config: config(&t),
             database: None,
-            secrets: secrets(),
+            ctx: ctx(),
             timeout: CONNECT,
             mode: TxMode::Manual,
         };
@@ -580,7 +580,7 @@ fn start_mode(rt: &Runtime, t: &Target, mode: TxMode) -> (SessionHandle, Events)
     let spec = SessionSpec {
         config: config(t),
         database: None,
-        secrets: secrets(),
+        ctx: ctx(),
         timeout: CONNECT,
         mode,
     };
@@ -971,7 +971,7 @@ fn second_database_session() {
     let rt = Runtime::new().unwrap();
     rt.block_on(async {
         for t in targets() {
-            let mut s = open_session(&config(&t), Some("other"), &secrets(), CONNECT)
+            let mut s = open_session(&config(&t), Some("other"), &ctx(), CONNECT)
                 .await
                 .unwrap_or_else(|e| panic!("{}: {e}", t.name));
             assert_eq!(s.current_database(), Some("other"));

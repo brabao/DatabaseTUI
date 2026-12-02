@@ -8,13 +8,17 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use databasetui::config::connections::{ConnectionConfig, ConnectionParams, TxDefault};
+use databasetui::config::connections::{
+    ConnectionConfig, ConnectionParams, PasswordMode, SshParams, TlsMode, TxDefault,
+};
+use databasetui::db::testing::{register_fake, register_fake_ssh, FakeBehaviour, FakeSsh};
 use databasetui::db::tx::Tracker;
 use databasetui::db::types::*;
 use databasetui::db::worker::*;
-use databasetui::db::{DbError, Release, Session};
+use databasetui::db::{ConnectContext, DbError, Release, Session};
 use databasetui::i18n::Msg;
 use databasetui::secrets::{MemorySecretStore, Secrets};
+use databasetui::ssh::{ConnectStage, HopLabel, SshEnv, Tunnels};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, Connection};
 use tempfile::TempDir;
@@ -102,15 +106,85 @@ fn spawn(
     cfg: ConnectionConfig,
     tx: mpsc::Sender<(SessionId, SessionEvent)>,
 ) -> SessionHandle {
-    let secrets = Secrets::new(Arc::new(MemorySecretStore::new()));
     let spec = SessionSpec {
         config: cfg,
         database: None,
-        secrets,
+        ctx: ctx(Path::new("/nonexistent/dbtui-tests")),
         timeout: Duration::from_secs(10),
         mode: TxMode::Auto,
     };
     spawn_session(rt.handle(), ID, spec, tx)
+}
+
+/// Passwords in memory only; tunnels in an SSH environment under `home`.
+fn ctx(home: &Path) -> ConnectContext {
+    let secrets = Secrets::new(Arc::new(MemorySecretStore::new()));
+    ConnectContext::headless(secrets, Tunnels::new(SshEnv::isolated(home)))
+}
+
+/// Through an SSH tunnel, the worker reports each stage before
+/// `Connected`: the hop's login, then the database.
+#[test]
+fn tunnel_stages_come_before_connected() {
+    let rt = Runtime::new().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    register_fake(
+        DriverKind::Postgres,
+        FakeBehaviour::new("fake://worker-tunnel-stages"),
+    );
+    register_fake_ssh("fake-ssh://worker-tunnel-stages", FakeSsh::default());
+    let cfg = ConnectionConfig {
+        id: "tunneled".into(),
+        name: "tunneled".into(),
+        kind: DriverKind::Postgres,
+        production: false,
+        transactions: TxDefault::Default,
+        params: ConnectionParams::Network {
+            host: "fake://worker-tunnel-stages".into(),
+            port: 5432,
+            user: "u".into(),
+            database: None,
+            password: PasswordMode::None,
+            tls: TlsMode::Prefer,
+            tls_ca: None,
+            ssh: Some(SshParams {
+                host: "fake-ssh://worker-tunnel-stages".into(),
+                user: Some("dbtui".into()),
+                port: None,
+                identity_file: None,
+                secrets: PasswordMode::Ask,
+            }),
+        },
+    };
+    let (tx, rx) = mpsc::channel();
+    let spec = SessionSpec {
+        config: cfg,
+        database: None,
+        ctx: ctx(home.path()),
+        timeout: Duration::from_secs(10),
+        mode: TxMode::Auto,
+    };
+    let _h = spawn_session(rt.handle(), ID, spec, tx);
+    let ev = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), TIMEOUT);
+    let hop = HopLabel {
+        user: "dbtui".into(),
+        host: "fake-ssh://worker-tunnel-stages".into(),
+        port: 22,
+        via: None,
+    };
+    assert_eq!(
+        ev[..2],
+        [
+            SessionEvent::Connecting {
+                stage: ConnectStage::Ssh(hop)
+            },
+            SessionEvent::Connecting {
+                stage: ConnectStage::Database
+            },
+        ]
+    );
+    assert!(matches!(ev[2], SessionEvent::Connected { .. }), "{ev:?}");
+    assert_eq!(ev.len(), 4, "{ev:?}");
 }
 
 /// Spawns a worker on `path` and waits for `Connected` and the first

@@ -10,7 +10,9 @@
 //!
 //! On start the worker connects, applies the tab's [`TxMode`], and emits
 //! [`SessionEvent::Connected`] followed by one [`SessionEvent::TxState`], or
-//! [`SessionEvent::ConnectFailed`] (after which it stops).
+//! [`SessionEvent::ConnectFailed`] (after which it stops). A connection
+//! through an SSH tunnel first reports its stages
+//! ([`SessionEvent::Connecting`]: each hop's login, then the database).
 //!
 //! Connecting can be given up: a `Cancel` or `Close` received meanwhile (or
 //! every handle dropped) abandons the attempt at once and reports
@@ -155,6 +157,7 @@
 
 use std::collections::VecDeque;
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
@@ -167,11 +170,11 @@ use super::types::{
     Column, ExecSummary, ForeignKey, Product, SchemaInfo, ServerVersion, SinkMsg, StatementKind,
     TableDetail, TableInfo, TxMode, TxState, Value,
 };
-use super::{open_session, CancelHandle, DbError, Release, Session};
+use super::{open_session, CancelHandle, ConnectContext, DbError, Release, Session};
 use crate::config::connections::ConnectionConfig;
 use crate::i18n::Msg;
-use crate::secrets::Secrets;
 use crate::sql::{classify, Dialect};
+use crate::ssh::ConnectStage;
 
 /// Rows delivered per page before the worker waits for [`SessionCommand::FetchMore`].
 pub const PAGE_SIZE: usize = 500;
@@ -289,6 +292,12 @@ pub enum TxOp {
 /// An event reported by a session worker.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionEvent {
+    /// Opening the connection reached `stage` (connections through an SSH
+    /// tunnel only: a hop's login, then the database).
+    Connecting {
+        /// What the connection attempt is doing now.
+        stage: ConnectStage,
+    },
     /// The connection is open.
     Connected {
         /// Server product and version.
@@ -431,8 +440,10 @@ pub struct SessionSpec {
     pub config: ConnectionConfig,
     /// The database to open; `None` uses the connection's default.
     pub database: Option<String>,
-    /// Where passwords come from.
-    pub secrets: Secrets,
+    /// Where passwords come from, the tunnels and the SSH prompter. The
+    /// worker reports the progress itself ([`SessionEvent::Connecting`]),
+    /// after telling the context's own `progress`, if any.
+    pub ctx: ConnectContext,
     /// The connect timeout.
     pub timeout: Duration,
     /// The transaction mode the session starts in.
@@ -453,12 +464,23 @@ pub fn spawn_session(
     let SessionSpec {
         config,
         database,
-        secrets,
+        mut ctx,
         timeout,
         mode,
     } = spec;
+    let progress = Emitter {
+        id,
+        tx: events.clone(),
+    };
+    let outer = ctx.progress.take();
+    ctx.progress = Some(Arc::new(move |stage: ConnectStage| {
+        if let Some(outer) = &outer {
+            outer(stage.clone());
+        }
+        progress.emit(SessionEvent::Connecting { stage });
+    }));
     let open = move || -> OpenFuture {
-        Box::pin(async move { open_session(&config, database.as_deref(), &secrets, timeout).await })
+        Box::pin(async move { open_session(&config, database.as_deref(), &ctx, timeout).await })
     };
     spawn_session_with(rt, id, open, mode, events)
 }

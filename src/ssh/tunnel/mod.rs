@@ -21,6 +21,7 @@
 //!   dropped, at once on [`Tunnels::shutdown`], and when an SSH connection
 //!   of it ends ([`TunnelLease::lost_reason`] then says why).
 
+mod fake;
 mod serve;
 mod socket;
 
@@ -130,7 +131,21 @@ impl TunnelLease {
     /// through it could not be opened (the last hop refused the channel to
     /// the database); `None` while all is well.
     pub fn lost_reason(&self) -> Option<String> {
-        lock(&self.hold.tunnel.lost).reason.clone()
+        self.hold.tunnel.lost.borrow().reason.clone()
+    }
+
+    /// [`TunnelLease::lost_reason`], waiting up to `limit` for one: a
+    /// connection through the tunnel can see its end a moment before the
+    /// tunnel has noticed why.
+    pub async fn lost_reason_within(&self, limit: Duration) -> Option<String> {
+        let mut rx = self.hold.tunnel.lost.subscribe();
+        let found = tokio::time::timeout(limit, rx.wait_for(|l| l.reason.is_some())).await;
+        match found {
+            Ok(Ok(lost)) => lost.reason.clone(),
+            // Timed out (or, impossibly, the sender is gone: it lives in
+            // the tunnel this lease holds).
+            _ => self.lost_reason(),
+        }
     }
 }
 
@@ -213,8 +228,9 @@ struct Shared {
     endpoint: PathBuf,
     dir: PathBuf,
     summary: TunnelSummary,
-    /// See [`TunnelLease::lost_reason`].
-    lost: Mutex<Lost>,
+    /// See [`TunnelLease::lost_reason`]; a watch, so a lease can wait
+    /// for a reason ([`TunnelLease::lost_reason_within`]).
+    lost: watch::Sender<Lost>,
     life: Mutex<Life>,
     /// Wakes the tunnel's task: a lease came or went, or close was asked.
     changed: Notify,
@@ -269,27 +285,34 @@ impl Shared {
 
     /// The tunnel went down because of `reason`.
     fn set_dead(&self, reason: String) {
-        let mut lost = lock(&self.lost);
-        lost.reason = Some(reason);
-        lost.dead = true;
+        self.lost.send_modify(|lost| {
+            lost.reason = Some(reason);
+            lost.dead = true;
+        });
     }
 
     /// A connection through the tunnel could not be opened (the tunnel
     /// itself is up); kept until one opens again.
     fn set_forward_failed(&self, reason: String) {
-        let mut lost = lock(&self.lost);
-        if !lost.dead {
-            lost.reason = Some(reason);
-        }
+        self.lost.send_if_modified(|lost| {
+            let change = !lost.dead;
+            if change {
+                lost.reason = Some(reason);
+            }
+            change
+        });
     }
 
     /// A connection through the tunnel opened: an earlier failure to open
     /// one no longer explains anything.
     fn forward_opened(&self) {
-        let mut lost = lock(&self.lost);
-        if !lost.dead {
-            lost.reason = None;
-        }
+        self.lost.send_if_modified(|lost| {
+            let change = !lost.dead && lost.reason.is_some();
+            if change {
+                lost.reason = None;
+            }
+            change
+        });
     }
 }
 
@@ -595,7 +618,7 @@ impl Manager {
                     dir: ready.dir,
                     summary: ready.summary,
                     last_ended: ready.last_ended,
-                    lost: Mutex::new(Lost::default()),
+                    lost: watch::Sender::new(Lost::default()),
                     life: Mutex::new(Life {
                         leases: waiters,
                         idle_since: Instant::now(),
@@ -631,8 +654,13 @@ impl Manager {
     }
 }
 
-/// The task of one tunnel: establishes it, then serves it.
+/// The task of one tunnel: establishes it, then serves it. A fake
+/// registered by a test for the SSH host (`db::testing::register_fake_ssh`)
+/// takes the place of both, before any I/O.
 async fn run(manager: Weak<Manager>, id: u64, tx: watch::Sender<View>, job: Job) {
+    if let Some((fake, server)) = crate::db::testing::fake_ssh(&job.host) {
+        return fake::run(manager, id, tx, job, fake, server).await;
+    }
     let result = establish(&job, |hop| {
         tx.send_modify(|v| v.stages.push(hop.clone()));
     })
@@ -831,6 +859,39 @@ fn key_of(cfg: &ConnectionConfig) -> Result<TunnelKey, SshError> {
     }
 }
 
+/// A lease on a tunnel that is only its paths (`dir/.s.PGSQL.<db_port>`):
+/// nothing listens there. For the drivers' option tests.
+#[cfg(test)]
+pub(crate) fn paths_only_lease(dir: &Path, db_port: u16) -> TunnelLease {
+    let tunnel = Arc::new(Shared {
+        endpoint: dir.join(format!(".s.PGSQL.{db_port}")),
+        dir: dir.to_path_buf(),
+        summary: TunnelSummary {
+            hops: Vec::new(),
+            host_key_algorithm: String::new(),
+            warnings: Vec::new(),
+        },
+        lost: watch::Sender::new(Lost::default()),
+        life: Mutex::new(Life {
+            leases: 1,
+            idle_since: Instant::now(),
+            closed: false,
+            close_now: false,
+        }),
+        changed: Notify::new(),
+        last_ended: watch::channel(false).1,
+    });
+    TunnelLease::counted(tunnel)
+}
+
+#[cfg(test)]
+impl TunnelLease {
+    /// Marks the tunnel as gone for `reason` (tests).
+    pub(crate) fn kill_for_tests(&self, reason: &str) {
+        self.hold.tunnel.set_dead(reason.to_owned());
+    }
+}
+
 /// A process-wide number for flights.
 fn next_id() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -867,7 +928,7 @@ mod tests {
                 host_key_algorithm: String::new(),
                 warnings: Vec::new(),
             },
-            lost: Mutex::new(Lost::default()),
+            lost: watch::Sender::new(Lost::default()),
             life: Mutex::new(Life {
                 leases: 0,
                 idle_since: Instant::now(),
@@ -907,6 +968,33 @@ mod tests {
         tunnel.set_forward_failed("refused".into());
         tunnel.forward_opened();
         assert_eq!(lease.lost_reason().as_deref(), Some("gone"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lease_waits_a_moment_for_the_reason() {
+        let (_ended, rx) = watch::channel(false);
+        let tunnel = shared(rx);
+        let lease = tunnel.acquire().unwrap();
+        let limit = Duration::from_millis(300);
+        let started = Instant::now();
+        assert_eq!(lease.lost_reason_within(limit).await, None);
+        assert!(started.elapsed() >= limit);
+        let dying = tunnel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            dying.set_dead("gone".into());
+        });
+        let started = Instant::now();
+        assert_eq!(
+            lease.lost_reason_within(limit).await.as_deref(),
+            Some("gone")
+        );
+        assert!(started.elapsed() < limit);
+        // Known already: no wait.
+        assert_eq!(
+            lease.lost_reason_within(Duration::ZERO).await.as_deref(),
+            Some("gone")
+        );
     }
 
     #[test]

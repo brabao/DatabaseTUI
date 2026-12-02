@@ -23,6 +23,8 @@ use databasetui::editor::vim::CursorShape;
 use databasetui::i18n;
 use databasetui::paths::AppPaths;
 use databasetui::secrets::{KeyringStore, Secrets};
+use databasetui::ssh::prompt::DenyPrompter;
+use databasetui::ssh::{SshEnv, Tunnels};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
@@ -77,7 +79,19 @@ fn main() -> anyhow::Result<()> {
     let rt = tokio::runtime::Runtime::new().context("starting the async runtime")?;
     let (tx, rx) = mpsc::channel();
     let secrets = Secrets::new(Arc::new(KeyringStore::new()));
-    let mut app = App::new(paths, settings, secrets, rt.handle().clone(), tx.clone())?;
+    // Read once, here: the rest of the code never looks at `HOME`,
+    // `SSH_AUTH_SOCK` and the like. Also removes the socket directories of
+    // dead processes (before the UI runs).
+    let tunnels = Tunnels::new(SshEnv::from_process());
+    let mut app = App::new(
+        paths,
+        settings,
+        secrets,
+        tunnels,
+        Arc::new(DenyPrompter),
+        rt.handle().clone(),
+        tx.clone(),
+    )?;
     if let Some(msg) = settings_error {
         app.warn(Settings::warning(&msg));
     }

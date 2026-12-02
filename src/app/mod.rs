@@ -35,6 +35,7 @@ pub use connect::PendingConnect;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -48,6 +49,7 @@ use crate::config::connections::ConnectionStore;
 use crate::config::file_connections::FileConnections;
 use crate::config::settings::{Keymap, Settings};
 use crate::db::worker::{SessionEvent, SessionHandle, SessionId};
+use crate::db::ConnectContext;
 use crate::editor::vim::VimShared;
 use crate::editor::{self, FindOutcome, FindState, KeyOutcome};
 use crate::export::Format;
@@ -56,6 +58,7 @@ use crate::metadata::{MetaKey, MetadataCache};
 use crate::output::OutputPanelState;
 use crate::paths::AppPaths;
 use crate::secrets::Secrets;
+use crate::ssh::{Prompter, Tunnels};
 use crate::ui::db_tree::DbTree;
 use crate::ui::files_panel::FilesPanelState;
 use crate::ui::modal::{ConnectionFormState, Modal, ModalAction, ModalOutcome, PaletteState};
@@ -105,6 +108,11 @@ pub struct App {
     rt: tokio::runtime::Handle,
     /// Connection passwords (memory, then the OS keyring).
     secrets: Secrets,
+    /// The SSH tunnels of every connection the app opens.
+    tunnels: Tunnels,
+    /// Answers SSH questions; one for the whole app (a shared tunnel asks
+    /// through the prompter of whoever started it).
+    prompter: Arc<dyn Prompter>,
     /// How long opening a connection may take (`connect_timeout_secs`).
     connect_timeout: Duration,
     /// Cloned into every worker; the forwarder thread wraps its events.
@@ -228,7 +236,9 @@ impl App {
     /// Creates the app: loads connections and the workspace, starts the
     /// history writer and the persistence task on `rt` and restores the
     /// last session (or opens an empty console without connection).
-    /// Connections take their passwords from `secrets`.
+    /// Connections take their passwords from `secrets`, go through
+    /// `tunnels` when they have an `ssh` block, and ask the SSH questions
+    /// through `prompter`.
     ///
     /// Problems with the history, the session or `connections.toml` are
     /// reported in the status bar instead of failing; only an unusable
@@ -239,6 +249,8 @@ impl App {
         paths: AppPaths,
         settings: Settings,
         secrets: Secrets,
+        tunnels: Tunnels,
+        prompter: Arc<dyn Prompter>,
         rt: tokio::runtime::Handle,
         events: Sender<AppEvent>,
     ) -> anyhow::Result<App> {
@@ -303,6 +315,8 @@ impl App {
         let mut app = App {
             rt,
             secrets,
+            tunnels,
+            prompter,
             connect_timeout: settings.connect_timeout,
             session_tx,
             next_session: 0,
@@ -468,10 +482,11 @@ impl App {
 
     /// Sends the final session to the persistence task, stops every worker
     /// (recording the statements they interrupt), cancels every export
-    /// (their temporary files are removed) and stops the history writer and
-    /// the persistence task. Returns those two tasks: they end once
-    /// everything queued is written, so the caller should await them (with
-    /// a bounded wait) before dropping the runtime.
+    /// (their temporary files are removed), stops the history writer and
+    /// the persistence task, and closes the SSH tunnels. Returns those
+    /// tasks: they end once everything queued is written and every tunnel
+    /// is closed, so the caller should await them (with a bounded wait)
+    /// before dropping the runtime.
     pub fn shutdown(mut self) -> Vec<JoinHandle<()>> {
         self.autosave_now();
         self.close_sessions(|_| true);
@@ -489,11 +504,27 @@ impl App {
                 let _ = tx.send(persist::PersistCommand::ClearDrafts);
             }
         }
+        // Every tunnel closes now (goodbye to the servers, sockets
+        // removed); the sessions over them are being closed above.
+        let tunnels = self.tunnels.clone();
+        let tunnels = self.rt.spawn(async move { tunnels.shutdown().await });
         self.history_task
             .take()
             .into_iter()
             .chain(self.persist_task.take())
+            .chain(Some(tunnels))
             .collect()
+    }
+
+    /// What a new connection needs: the passwords, the tunnels and the
+    /// app's prompter.
+    fn connect_ctx(&self) -> ConnectContext {
+        ConnectContext {
+            secrets: self.secrets.clone(),
+            tunnels: self.tunnels.clone(),
+            prompter: self.prompter.clone(),
+            progress: None,
+        }
     }
 
     /// OSC 52 sequences queued by copies since the last call. The main loop

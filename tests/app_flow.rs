@@ -31,8 +31,9 @@ use databasetui::sql::safety::DestructiveReason;
 use databasetui::ui::modal::{ConnectionFormState, FormField, Modal, TestState};
 use databasetui::ui::statusbar::MessageLevel;
 
-use common::app::{keyring_password, test_secrets, wait_all, TestApp, CONN_NAME, TIMEOUT};
+use common::app::{keyring_password, test_secrets, tunnels, wait_all, TestApp, CONN_NAME, TIMEOUT};
 use databasetui::db::testing::{register_fake, FakeBehaviour, FakeExec, FakeServer};
+use databasetui::ssh::prompt::DenyPrompter;
 
 /// Runs for minutes unless interrupted; bounded so a lost interrupt cannot
 /// hang the suite forever.
@@ -607,7 +608,7 @@ fn quit_mid_run_writes_cancelled_to_history_file() {
         ..
     } = t;
     let tasks = app.shutdown();
-    assert_eq!(tasks.len(), 2, "history and persistence tasks");
+    assert_eq!(tasks.len(), 3, "history, persistence and tunnel tasks");
     rt.block_on(async {
         for task in tasks {
             tokio::time::timeout(Duration::from_secs(1), task)
@@ -1820,7 +1821,16 @@ impl TestApp {
         };
         let (tx, new_rx) = mpsc::channel();
         let secrets = test_secrets();
-        let app = App::new(paths, settings, secrets.clone(), _rt.handle().clone(), tx).unwrap();
+        let app = App::new(
+            paths,
+            settings,
+            secrets.clone(),
+            tunnels(tmp.path()),
+            Arc::new(DenyPrompter),
+            _rt.handle().clone(),
+            tx,
+        )
+        .unwrap();
         TestApp {
             app,
             rx: new_rx,
@@ -1982,6 +1992,8 @@ fn input_closed_keeps_drafts() {
             AppPaths::under(tmp.path()).unwrap(),
             Settings::default(),
             secrets.clone(),
+            tunnels(tmp.path()),
+            Arc::new(DenyPrompter),
             _rt.handle().clone(),
             mpsc::channel().0,
         )
@@ -2029,6 +2041,8 @@ impl TestApp {
             paths,
             settings,
             test_secrets(),
+            tunnels(self.tmp.path()),
+            Arc::new(DenyPrompter),
             self._rt.handle().clone(),
             tx,
         )

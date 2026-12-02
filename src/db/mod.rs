@@ -18,6 +18,9 @@ use futures_util::future::BoxFuture;
 
 use crate::config::connections::{ConnectionConfig, ConnectionParams, PasswordMode};
 use crate::secrets::{Secret, Secrets};
+use crate::ssh::prompt::DenyPrompter;
+use crate::ssh::tunnel::LeaseRequest;
+use crate::ssh::{ConnectStage, Prompter, SshError, TunnelLease, Tunnels};
 use types::{
     DriverKind, ExecSummary, ForeignKey, RowSink, SchemaInfo, ServerVersion, SyncedState,
     TableDetail, TableInfo, TxMode, TxState,
@@ -67,6 +70,10 @@ pub enum DbError {
     /// current transaction state); holds the reason.
     #[error("refused: {0:?}")]
     Refused(crate::i18n::Msg),
+    /// The SSH tunnel could not be set up (boxed: it would make every
+    /// `DbError` several times larger).
+    #[error("ssh: {0}")]
+    Ssh(Box<SshError>),
 }
 
 impl DbError {
@@ -86,6 +93,7 @@ impl DbError {
             DbError::Refused(m) => tr(*m).to_string(),
             DbError::CancelFailed(m) => trf(Msg::CancelFailed, &[("msg", m)]),
             DbError::CancelTimeout => tr(Msg::CancelTimeout).to_string(),
+            DbError::Ssh(e) => e.localized(),
         }
     }
 }
@@ -144,6 +152,11 @@ pub struct ConnectTarget {
     /// How long connecting may take. [`open_session`] enforces it; drivers
     /// may also hand it to the client library.
     pub timeout: Duration,
+    /// The SSH tunnel to connect through, when the connection has one:
+    /// drivers connect to its socket ([`TunnelLease::endpoint`]) and keep
+    /// using the database's host as the TLS name. Holding it keeps the
+    /// tunnel open, so side connections carry a copy.
+    pub via: Option<TunnelLease>,
 }
 
 impl ConnectTarget {
@@ -159,7 +172,53 @@ impl ConnectTarget {
                 .as_ref()
                 .map(|s| Secret::new(s.expose().to_owned())),
             timeout: self.timeout,
+            via: self.via.clone(),
         }
+    }
+}
+
+/// Told each stage of opening a connection (for the tab's status).
+pub type ProgressFn = Arc<dyn Fn(ConnectStage) + Send + Sync>;
+
+/// What opening a connection needs besides the connection itself: where
+/// passwords come from, the app's tunnels, who answers SSH questions and
+/// who hears the progress. Clones share all of it.
+#[derive(Clone)]
+pub struct ConnectContext {
+    /// Database and SSH passwords (memory, then the OS keyring).
+    pub secrets: Secrets,
+    /// The tunnels connections with an `ssh` block go through.
+    pub tunnels: Tunnels,
+    /// Answers the questions of SSH logins. A tunnel being set up for
+    /// several callers asks through the prompter of the first one, so the
+    /// app passes its one prompter everywhere.
+    pub prompter: Arc<dyn Prompter>,
+    /// Told [`ConnectStage::Ssh`] before each hop's login and
+    /// [`ConnectStage::Database`] before the driver connects through the
+    /// tunnel; a connection without a tunnel reports nothing.
+    pub progress: Option<ProgressFn>,
+}
+
+impl ConnectContext {
+    /// A context for callers without a UI: every SSH question is declined
+    /// ([`DenyPrompter`]; an unknown host key is still recorded where
+    /// `StrictHostKeyChecking` is `accept-new`), and no progress.
+    pub fn headless(secrets: Secrets, tunnels: Tunnels) -> ConnectContext {
+        ConnectContext {
+            secrets,
+            tunnels,
+            prompter: Arc::new(DenyPrompter),
+            progress: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for ConnectContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectContext")
+            .field("tunnels", &self.tunnels)
+            .field("progress", &self.progress.is_some())
+            .finish_non_exhaustive()
     }
 }
 
@@ -297,18 +356,28 @@ pub fn driver_for_config(cfg: &ConnectionConfig) -> Result<Box<dyn Driver>, DbEr
 /// Opens a session on `cfg` (in `database`, or the connection's default
 /// when `None`): the single entry point for every connection the app makes.
 ///
-/// The password comes from `secrets`: memory then keyring in the `keyring`
-/// mode, memory only in the `ask` mode ([`DbError::PasswordRequired`] when
-/// there is none, or the keyring fails); `none` and SQLite send no
-/// password. Connecting is bounded by `timeout` ([`DbError::Timeout`]).
+/// 1. The password comes from `ctx.secrets`: memory then keyring in the
+///    `keyring` mode, memory only in the `ask` mode
+///    ([`DbError::PasswordRequired`] when there is none, or the keyring
+///    fails); `none` and SQLite send no password.
+/// 2. A connection with an `ssh` block takes a lease on its tunnel from
+///    `ctx.tunnels` (live, being set up, or new), asking `ctx.prompter`
+///    what the login needs; a failure is [`DbError::Ssh`]. The time the
+///    user takes to answer never counts: each network step of the login
+///    has its own limit (`ConnectTimeout`, else `timeout`).
+/// 3. The driver connects (through the tunnel's socket), bounded by
+///    `timeout` ([`DbError::Timeout`]). Through a tunnel, a connection
+///    that cannot be opened because of the tunnel says why, and a session
+///    that loses its connection when the tunnel goes down reports
+///    [`DbError::ConnectionLost`] with the tunnel's reason.
 pub async fn open_session(
     cfg: &ConnectionConfig,
     database: Option<&str>,
-    secrets: &Secrets,
+    ctx: &ConnectContext,
     timeout: Duration,
 ) -> Result<Box<dyn Session>, DbError> {
     let driver = driver_for_config(cfg)?;
-    connect_with(driver.as_ref(), cfg, database, secrets, timeout).await
+    connect_with(driver.as_ref(), cfg, database, ctx, timeout).await
 }
 
 /// [`open_session`] with a given driver.
@@ -316,10 +385,55 @@ async fn connect_with(
     driver: &dyn Driver,
     cfg: &ConnectionConfig,
     database: Option<&str>,
-    secrets: &Secrets,
+    ctx: &ConnectContext,
     timeout: Duration,
 ) -> Result<Box<dyn Session>, DbError> {
-    let password = match &cfg.params {
+    let password = password_for(cfg, &ctx.secrets).await?;
+    let via = match &cfg.params {
+        ConnectionParams::Network { ssh: Some(_), .. } => {
+            let req = LeaseRequest {
+                secrets: &ctx.secrets,
+                prompter: ctx.prompter.clone(),
+                timeout,
+                progress: ctx.progress.as_deref(),
+            };
+            let lease = ctx
+                .tunnels
+                .lease(cfg, req)
+                .await
+                .map_err(|e| DbError::Ssh(Box::new(e)))?;
+            if let Some(progress) = &ctx.progress {
+                progress(ConnectStage::Database);
+            }
+            Some(lease)
+        }
+        _ => None,
+    };
+    let target = ConnectTarget {
+        config: cfg.clone(),
+        database: database.map(str::to_owned),
+        password,
+        timeout,
+        via: via.clone(),
+    };
+    let connected = tokio::time::timeout(timeout, driver.connect(&target))
+        .await
+        .unwrap_or(Err(DbError::Timeout));
+    match via {
+        None => connected,
+        Some(lease) => match connected {
+            Ok(session) => Ok(Box::new(net::Tunneled::new(session, lease))),
+            Err(e) => Err(net::connect_failed_through(e, &lease)),
+        },
+    }
+}
+
+/// The database password of `cfg` (see [`open_session`]).
+async fn password_for(
+    cfg: &ConnectionConfig,
+    secrets: &Secrets,
+) -> Result<Option<Secret>, DbError> {
+    Ok(match &cfg.params {
         ConnectionParams::Sqlite { .. }
         | ConnectionParams::Network {
             password: PasswordMode::None,
@@ -342,16 +456,7 @@ async fn connect_with(
             Some(s) => Some(s),
             None => return Err(DbError::PasswordRequired),
         },
-    };
-    let target = ConnectTarget {
-        config: cfg.clone(),
-        database: database.map(str::to_owned),
-        password,
-        timeout,
-    };
-    tokio::time::timeout(timeout, driver.connect(&target))
-        .await
-        .unwrap_or(Err(DbError::Timeout))
+    })
 }
 
 #[cfg(test)]
@@ -359,6 +464,7 @@ mod tests {
     use super::*;
     use crate::config::connections::{ConnectionParams, PasswordMode, TlsMode, TxDefault};
     use crate::secrets::{MemorySecretStore, Secret};
+    use crate::ssh::SshEnv;
     use types::{Product, ServerVersion};
 
     fn version(product: Product, v: &str) -> ServerVersion {
@@ -372,6 +478,7 @@ mod tests {
             database: Some("d".into()),
             password: Some(Secret::new("s3cret".into())),
             timeout: Duration::from_secs(3),
+            via: None,
         };
         let d = t.duplicate();
         assert_eq!(d.password.as_ref().map(Secret::expose), Some("s3cret"));
@@ -441,6 +548,12 @@ mod tests {
         Secrets::new(Arc::new(MemorySecretStore::new()))
     }
 
+    /// A headless context on `s`, with tunnels that are never used.
+    fn headless(s: &Secrets) -> ConnectContext {
+        let env = SshEnv::isolated(std::path::Path::new("/nonexistent/dbtui-tests"));
+        ConnectContext::headless(s.clone(), Tunnels::new(env))
+    }
+
     #[tokio::test(start_paused = true)]
     async fn open_session_timeout() {
         let hang = Hang(Default::default());
@@ -448,7 +561,7 @@ mod tests {
             &hang,
             &network(PasswordMode::None),
             None,
-            &secrets(),
+            &headless(&secrets()),
             Duration::from_secs(10),
         )
         .await;
@@ -479,14 +592,14 @@ mod tests {
         let timeout = Duration::from_secs(10);
         for mode in [PasswordMode::Keyring, PasswordMode::Ask] {
             let rec = Record(Default::default());
-            let res = connect_with(&rec, &network(mode), None, &s, timeout).await;
+            let res = connect_with(&rec, &network(mode), None, &headless(&s), timeout).await;
             assert!(matches!(res, Err(DbError::PasswordRequired)), "{mode:?}");
             assert_eq!(*rec.0.lock().unwrap(), None, "never connected");
         }
         s.remember("pg", Secret::new("hunter2".into()));
         for mode in [PasswordMode::Keyring, PasswordMode::Ask] {
             let rec = Record(Default::default());
-            let res = connect_with(&rec, &network(mode), None, &s, timeout).await;
+            let res = connect_with(&rec, &network(mode), None, &headless(&s), timeout).await;
             assert!(matches!(res, Err(DbError::AuthFailed(_))));
             assert_eq!(*rec.0.lock().unwrap(), Some(Some("hunter2".into())));
         }
@@ -500,13 +613,27 @@ mod tests {
         let s = Secrets::new(keyring);
         let timeout = Duration::from_secs(10);
         let rec = Record(Default::default());
-        let res = connect_with(&rec, &network(PasswordMode::Ask), None, &s, timeout).await;
+        let res = connect_with(
+            &rec,
+            &network(PasswordMode::Ask),
+            None,
+            &headless(&s),
+            timeout,
+        )
+        .await;
         assert!(matches!(res, Err(DbError::PasswordRequired)));
         assert_eq!(*rec.0.lock().unwrap(), None, "never connected");
         assert!(s.recall("pg").is_none(), "nothing read from the keyring");
         // The keyring mode does find it.
         let rec = Record(Default::default());
-        let _ = connect_with(&rec, &network(PasswordMode::Keyring), None, &s, timeout).await;
+        let _ = connect_with(
+            &rec,
+            &network(PasswordMode::Keyring),
+            None,
+            &headless(&s),
+            timeout,
+        )
+        .await;
         assert_eq!(*rec.0.lock().unwrap(), Some(Some("kept".into())));
     }
 
@@ -536,6 +663,206 @@ mod tests {
             DbError::Refused(Msg::TxBlocksStatement).localized(),
             tr(Msg::TxBlocksStatement)
         );
+    }
+
+    /// A Postgres connection to the fake server `db` through the fake SSH
+    /// server `ssh`.
+    fn tunneled(db: &str, ssh: &str) -> ConnectionConfig {
+        let mut cfg = network(PasswordMode::None);
+        cfg.id = db.into();
+        if let ConnectionParams::Network {
+            host, ssh: tunnel, ..
+        } = &mut cfg.params
+        {
+            *host = db.into();
+            *tunnel = Some(crate::config::connections::SshParams {
+                host: ssh.into(),
+                user: Some("dbtui".into()),
+                port: Some(2222),
+                identity_file: None,
+                secrets: PasswordMode::Ask,
+            });
+        }
+        cfg
+    }
+
+    /// A context with `prompter` that records the stages it is told.
+    fn context(
+        dir: &std::path::Path,
+        prompter: Arc<dyn Prompter>,
+    ) -> (ConnectContext, Arc<std::sync::Mutex<Vec<ConnectStage>>>) {
+        let stages = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = stages.clone();
+        let ctx = ConnectContext {
+            prompter,
+            progress: Some(Arc::new(move |s| seen.lock().unwrap().push(s))),
+            ..ConnectContext::headless(secrets(), Tunnels::new(SshEnv::isolated(dir)))
+        };
+        (ctx, stages)
+    }
+
+    #[tokio::test]
+    async fn open_session_ssh_failure_is_ssh_error() {
+        use testing::{register_fake, register_fake_ssh, FakeBehaviour, FakeSsh};
+        let db = register_fake(
+            DriverKind::Postgres,
+            FakeBehaviour::new("fake://db-ssh-failure"),
+        );
+        let refused = SshError::ForwardRefused {
+            db_host: "fake://db-ssh-failure".into(),
+            db_port: 5432,
+            reason: "Connection refused".into(),
+        };
+        let ssh = register_fake_ssh(
+            "fake-ssh://db-ssh-failure",
+            FakeSsh {
+                outcome: Err(refused.clone()),
+                ..FakeSsh::default()
+            },
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, stages) = context(dir.path(), Arc::new(DenyPrompter));
+        let cfg = tunneled("fake://db-ssh-failure", "fake-ssh://db-ssh-failure");
+        match open_session(&cfg, None, &ctx, Duration::from_secs(10)).await {
+            Err(e) => assert_eq!(e, DbError::Ssh(Box::new(refused))),
+            Ok(_) => panic!("connected through a refused tunnel"),
+        }
+        assert_eq!(db.attempts(), 0, "the driver never ran");
+        assert_eq!(ssh.establishments(), 1);
+        // The hop was reported; the database stage never came.
+        let stages = stages.lock().unwrap().clone();
+        assert!(
+            matches!(stages.as_slice(), [ConnectStage::Ssh(hop)] if hop.host == "fake-ssh://db-ssh-failure"),
+            "{stages:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn open_session_timeout_excludes_ssh_prompts() {
+        use crate::ssh::prompt::ScriptedPrompter;
+        use crate::ssh::{HopLabel, PromptAnswer, PromptRequest};
+        use testing::{register_fake, register_fake_ssh, FakeBehaviour, FakeSsh};
+        let timeout = Duration::from_secs(10);
+        let db = register_fake(
+            DriverKind::Postgres,
+            FakeBehaviour::new("fake://db-ssh-slow-answer"),
+        );
+        let hop = HopLabel {
+            user: "dbtui".into(),
+            host: "fake-ssh://db-ssh-slow-answer".into(),
+            port: 2222,
+            via: None,
+        };
+        let question = PromptRequest::HostKey {
+            hop: hop.clone(),
+            host_key_name: "[bastion]:2222".into(),
+            algorithm: "ssh-ed25519".into(),
+            fingerprint_sha256: "SHA256:x".into(),
+            save_to: "/nowhere/known_hosts".into(),
+        };
+        register_fake_ssh(
+            "fake-ssh://db-ssh-slow-answer",
+            FakeSsh {
+                prompts: vec![question.clone()],
+                ..FakeSsh::default()
+            },
+        );
+        // The user thinks it over for twice the connect timeout.
+        let prompter =
+            Arc::new(ScriptedPrompter::new(vec![PromptAnswer::Trust]).with_delay(timeout * 2));
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, stages) = context(dir.path(), prompter.clone());
+        let cfg = tunneled("fake://db-ssh-slow-answer", "fake-ssh://db-ssh-slow-answer");
+        let started = tokio::time::Instant::now();
+        let session = open_session(&cfg, None, &ctx, timeout).await;
+        assert!(session.is_ok(), "{:?}", session.err());
+        assert!(started.elapsed() >= timeout * 2);
+        assert_eq!(prompter.requests(), vec![question]);
+        assert_eq!(db.connections(), 1);
+        assert_eq!(
+            *stages.lock().unwrap(),
+            vec![ConnectStage::Ssh(hop), ConnectStage::Database]
+        );
+    }
+
+    #[tokio::test]
+    async fn fake_tunnels_share_one_flight_and_decline_like_real_ones() {
+        use crate::ssh::{HopLabel, PromptRequest};
+        use testing::{register_fake, register_fake_ssh, FakeBehaviour, FakeSsh};
+        let db = register_fake(
+            DriverKind::Postgres,
+            FakeBehaviour::new("fake://db-ssh-shared"),
+        );
+        let hop = HopLabel {
+            user: "dbtui".into(),
+            host: "fake-ssh://db-ssh-shared".into(),
+            port: 2222,
+            via: None,
+        };
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let ssh = register_fake_ssh(
+            "fake-ssh://db-ssh-shared",
+            FakeSsh {
+                prompts: vec![PromptRequest::Password {
+                    hop: hop.clone(),
+                    retry: false,
+                }],
+                hold: Some(hold.clone()),
+                ..FakeSsh::default()
+            },
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _) = context(dir.path(), Arc::new(DenyPrompter));
+        let cfg = tunneled("fake://db-ssh-shared", "fake-ssh://db-ssh-shared");
+        let t = Duration::from_secs(5);
+        let both = futures_util::future::join(
+            open_session(&cfg, None, &ctx, t),
+            open_session(&cfg, None, &ctx, t),
+        );
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            hold.notify_one();
+        };
+        let ((a, b), ()) = futures_util::future::join(both, release).await;
+        // One establishment, one question (declined): the same error for
+        // both callers, and no database connection.
+        let rejected = DbError::Ssh(Box::new(SshError::AuthFailed {
+            hop,
+            tried: Vec::new(),
+            too_many: false,
+            non_interactive: false,
+        }));
+        assert_eq!(a.err(), Some(rejected.clone()));
+        assert_eq!(b.err(), Some(rejected));
+        assert_eq!(ssh.establishments(), 1);
+        assert_eq!(db.attempts(), 0);
+    }
+
+    #[tokio::test]
+    async fn open_session_without_ssh_reports_no_stage() {
+        use testing::{register_fake, FakeBehaviour};
+        register_fake(
+            DriverKind::Postgres,
+            FakeBehaviour::new("fake://db-no-ssh-stage"),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, stages) = context(dir.path(), Arc::new(DenyPrompter));
+        let mut cfg = network(PasswordMode::None);
+        if let ConnectionParams::Network { host, .. } = &mut cfg.params {
+            *host = "fake://db-no-ssh-stage".into();
+        }
+        let session = open_session(&cfg, None, &ctx, Duration::from_secs(5)).await;
+        assert!(session.is_ok());
+        assert!(stages.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ssh_errors_are_localized_by_the_tunnel() {
+        crate::i18n::init(crate::i18n::Locale::PtBr);
+        let e = SshError::Lost {
+            message: "eof".into(),
+        };
+        assert_eq!(DbError::Ssh(Box::new(e.clone())).localized(), e.localized());
     }
 
     #[tokio::test]
