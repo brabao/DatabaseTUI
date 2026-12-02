@@ -37,7 +37,7 @@ pub(super) async fn run(
             .overrides
             .user
             .clone()
-            .unwrap_or_else(|| job.ctx.env.local_user.clone()),
+            .unwrap_or_else(|| job.ctx.env.local_user().to_string()),
         host: job.host.clone(),
         port: job.overrides.port.unwrap_or(22),
         via: None,

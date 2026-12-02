@@ -80,8 +80,8 @@ fn main() -> anyhow::Result<()> {
     let (tx, rx) = mpsc::channel();
     let secrets = Secrets::new(Arc::new(KeyringStore::new()));
     // Read once, here: the rest of the code never looks at `HOME`,
-    // `SSH_AUTH_SOCK` and the like. Also removes the socket directories of
-    // dead processes (before the UI runs).
+    // `SSH_AUTH_SOCK` and the like. Touches no disk: the socket directories
+    // of dead processes are removed by the first tunnel.
     let tunnels = Tunnels::new(SshEnv::from_process());
     let mut app = App::new(
         paths,

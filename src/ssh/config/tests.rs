@@ -360,7 +360,7 @@ fn tokens_and_tilde() {
         r.identity_files[1].path,
         f.home().join(format!(
             "k/%tunel-7lagoas-db-22222-dbtui-{home}-box.example-box-{}",
-            f.env.uid
+            f.env.uid()
         ))
     );
     assert_eq!(r.proxy, Proxy::Command("nc 177.128.224.191 22222".into()));
@@ -535,7 +535,7 @@ fn defaults() {
     let r = f.resolve("db.example");
     assert_eq!(r.hostname, "db.example");
     assert_eq!(r.port, 22);
-    assert_eq!(r.user, f.env.local_user);
+    assert_eq!(r.user, f.env.local_user());
     let ids: Vec<IdentityFile> = [
         "id_rsa",
         "id_ecdsa",

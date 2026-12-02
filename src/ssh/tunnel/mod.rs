@@ -210,6 +210,9 @@ struct Manager {
     slots: Mutex<Vec<Slot>>,
     /// Tasks of tunnels still cleaning up after leaving `slots`.
     closing: Mutex<Vec<JoinHandle<()>>>,
+    /// Set once the leftovers of dead processes were removed (at the first
+    /// lease; shared with [`Tunnels::scratch`]).
+    leftovers: Arc<tokio::sync::OnceCell<()>>,
 }
 
 /// What makes two leases share a tunnel (design §6.4).
@@ -389,10 +392,9 @@ struct Ready {
 }
 
 impl Tunnels {
-    /// The tunnels of this process, with the environment `env`. Removes
-    /// the socket directories left by processes that no longer run
-    /// (blocking file work, and `kill -0` where there is no `/proc`: call
-    /// it in `main`, before the UI runs).
+    /// The tunnels of this process, with the environment `env`. Touches
+    /// nothing on disk: the socket directories left by processes that no
+    /// longer run are removed by the first [`Tunnels::lease`].
     pub fn new(env: SshEnv) -> Tunnels {
         Tunnels::with_idle(env, IDLE_CLOSE)
     }
@@ -400,9 +402,6 @@ impl Tunnels {
     /// Like [`Tunnels::new`], closing tunnels `idle` after their last
     /// lease instead of [`IDLE_CLOSE`] (tests).
     pub fn with_idle(env: SshEnv, idle: Duration) -> Tunnels {
-        if let Ok(root) = socket_root(&env) {
-            socket::remove_leftovers(&root);
-        }
         Tunnels {
             inner: Arc::new(Manager {
                 env,
@@ -410,6 +409,7 @@ impl Tunnels {
                 idle,
                 slots: Mutex::new(Vec::new()),
                 closing: Mutex::new(Vec::new()),
+                leftovers: Arc::default(),
             }),
         }
     }
@@ -430,6 +430,7 @@ impl Tunnels {
                 idle: Duration::ZERO,
                 slots: Mutex::new(Vec::new()),
                 closing: Mutex::new(Vec::new()),
+                leftovers: self.inner.leftovers.clone(),
             }),
         }
     }
@@ -449,11 +450,25 @@ impl Tunnels {
         req: LeaseRequest<'_>,
     ) -> Result<TunnelLease, SshError> {
         let key = key_of(cfg)?;
+        self.remove_leftovers_once().await;
         let waiter = match self.join(key, &req) {
             Joined::Lease(lease) => return Ok(lease),
             Joined::Waiter(waiter) => waiter,
         };
         waiter.wait(req.progress).await
+    }
+
+    /// Removes the socket directories of processes that no longer run, once
+    /// per process (blocking file work, and `kill -0` where there is no
+    /// `/proc`), before the first tunnel creates its own.
+    async fn remove_leftovers_once(&self) {
+        let env = self.inner.env.clone();
+        self.inner
+            .leftovers
+            .get_or_init(|| async move {
+                let _ = blocking(move || socket::remove_leftovers_of(&env)).await;
+            })
+            .await;
     }
 
     /// Closes every tunnel now and stops the establishments; returns once
@@ -972,16 +987,76 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use super::*;
 
+    /// A connection through the fake SSH server `host`.
+    fn fake_tunneled(host: &str) -> ConnectionConfig {
+        use crate::config::connections::{PasswordMode, TlsMode, TxDefault};
+        use crate::db::types::DriverKind;
+        ConnectionConfig {
+            id: host.into(),
+            name: host.into(),
+            kind: DriverKind::Postgres,
+            production: false,
+            transactions: TxDefault::Default,
+            params: ConnectionParams::Network {
+                host: "fake://db".into(),
+                port: 5432,
+                user: "u".into(),
+                database: None,
+                password: PasswordMode::None,
+                tls: TlsMode::Prefer,
+                tls_ca: None,
+                ssh: Some(SshParams {
+                    host: host.into(),
+                    user: Some("dbtui".into()),
+                    port: Some(2222),
+                    identity_file: None,
+                    secrets: PasswordMode::Ask,
+                }),
+            },
+        }
+    }
+
     #[tokio::test]
-    async fn new_removes_leftovers_of_dead_processes() {
+    async fn new_touches_no_disk() {
+        use crate::db::testing::{register_fake_ssh, FakeSsh};
+        use crate::secrets::{MemorySecretStore, Secrets};
+        use crate::ssh::prompt::DenyPrompter;
         let d = socket::tests::short_tempdir();
         let env = SshEnv::isolated(d.path());
         std::fs::create_dir(env.runtime_dir.as_ref().unwrap()).unwrap();
-        let root = socket_root(&env).unwrap();
+        let root = env.runtime_dir.as_ref().unwrap().join("databasetui");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
         let dead = root.join(format!("t{}-1", socket::tests::dead_pid()));
         std::fs::create_dir(&dead).unwrap();
-        let _tunnels = Tunnels::new(env);
-        assert!(!dead.exists());
+        let listing = || {
+            let mut names: Vec<_> = std::fs::read_dir(d.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let before = listing();
+
+        let tunnels = Tunnels::with_idle(env, Duration::from_secs(60));
+        assert!(dead.exists(), "left alone until the first lease");
+        assert_eq!(listing(), before);
+
+        register_fake_ssh("fake-ssh://new-touches-no-disk", FakeSsh::default());
+        let secrets = Secrets::new(Arc::new(MemorySecretStore::new()));
+        let req = LeaseRequest {
+            secrets: &secrets,
+            prompter: Arc::new(DenyPrompter),
+            timeout: Duration::from_secs(10),
+            progress: None,
+        };
+        let cfg = fake_tunneled("fake-ssh://new-touches-no-disk");
+        let lease = tunnels.lease(&cfg, req).await.expect("fake tunnel");
+        assert!(!dead.exists(), "the first lease removes the leftovers");
+        drop(lease);
+        tunnels.shutdown().await;
     }
 
     fn shared(last_ended: watch::Receiver<bool>) -> Arc<Shared> {
