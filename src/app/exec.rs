@@ -184,6 +184,7 @@ impl App {
             tab.session = Some(spawn_session(&self.rt, id, spec, self.session_tx.clone()));
             tab.connecting = true;
             tab.connecting_via = None;
+            tab.connecting_hop = None;
         }
         // A pending page is discarded quietly by the worker: its entry gets
         // the rows loaded so far now.
@@ -465,6 +466,7 @@ impl App {
             SessionEvent::Connected { database, .. } => {
                 tab.connecting = false;
                 tab.connecting_via = None;
+                tab.connecting_hop = None;
                 tab.session_database.clone_from(database);
             }
             // A database picked while connecting (a `UseDatabase` the
@@ -496,16 +498,20 @@ impl App {
                 return Control::Continue;
             }
             SessionEvent::Connecting { stage } => {
-                let via = match stage {
-                    ConnectStage::Ssh(_) => conn
-                        .as_deref()
-                        .and_then(|c| self.store.get(c))
-                        .and_then(|c| c.ssh())
-                        .map(|ssh| ssh.host.clone()),
-                    ConnectStage::Database => None,
+                let (via, hop) = match stage {
+                    ConnectStage::Ssh(hop) => {
+                        let alias = conn
+                            .as_deref()
+                            .and_then(|c| self.store.get(c))
+                            .and_then(|c| c.ssh())
+                            .map(|ssh| ssh.host.clone());
+                        (alias, Some(hop))
+                    }
+                    ConnectStage::Database => (None, None),
                 };
                 if let Some(tab) = self.tabs.get_mut(tab_id) {
                     tab.connecting_via = via;
+                    tab.connecting_hop = hop;
                 }
                 return Control::Continue;
             }
@@ -821,6 +827,7 @@ fn connect_failed(tab: &mut EditorTab, e: &DbError) -> (Vec<NewEntry>, Status) {
     tab.session = None;
     tab.connecting = false;
     tab.connecting_via = None;
+    tab.connecting_hop = None;
     tab.use_pending = None;
     tab.running = None;
     tab.fetching = false;

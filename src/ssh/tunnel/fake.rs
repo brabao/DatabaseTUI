@@ -82,8 +82,8 @@ pub(super) async fn run(
 }
 
 /// Asks `prompts` in order; a declined one fails the login as a real one
-/// would: an unknown host key not trusted, any other question as an
-/// authentication failure.
+/// would: an unknown host key not trusted, any other question as a
+/// declined login.
 async fn ask(prompts: &[PromptRequest], job: &Job) -> Result<(), SshError> {
     for req in prompts {
         let answer = job.ctx.prompter.ask(req.clone()).await;
@@ -94,12 +94,9 @@ async fn ask(prompts: &[PromptRequest], job: &Job) -> Result<(), SshError> {
                 }
                 PromptRequest::Passphrase { hop, .. }
                 | PromptRequest::Password { hop, .. }
-                | PromptRequest::KeyboardInteractive { hop, .. } => SshError::AuthFailed {
-                    hop: hop.clone(),
-                    tried: Vec::new(),
-                    too_many: false,
-                    non_interactive: false,
-                },
+                | PromptRequest::KeyboardInteractive { hop, .. } => {
+                    SshError::Declined { hop: hop.clone() }
+                }
             });
         }
     }

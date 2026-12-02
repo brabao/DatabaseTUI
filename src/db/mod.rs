@@ -826,12 +826,7 @@ mod tests {
         let ((a, b), ()) = futures_util::future::join(both, release).await;
         // One establishment, one question (declined): the same error for
         // both callers, and no database connection.
-        let rejected = DbError::Ssh(Box::new(SshError::AuthFailed {
-            hop,
-            tried: Vec::new(),
-            too_many: false,
-            non_interactive: false,
-        }));
+        let rejected = DbError::Ssh(Box::new(SshError::Declined { hop }));
         assert_eq!(a.err(), Some(rejected.clone()));
         assert_eq!(b.err(), Some(rejected));
         assert_eq!(ssh.establishments(), 1);

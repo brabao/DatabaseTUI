@@ -318,33 +318,37 @@ impl App {
         };
         let at = self.ssh_prompts.iter().position(|p| p.id == id);
         if let Some(p) = at.and_then(|i| self.ssh_prompts.remove(i)) {
-            let answer = answer_from(&mut dialog, &p.request, choice);
-            let hop = hop_of(&p.request);
-            if matches!(answer, PromptAnswer::Declined) {
-                if !self.ssh_declined.contains(hop) {
-                    self.ssh_declined.push(hop.clone());
-                }
-            } else {
-                self.ssh_declined.retain(|h| h != hop);
-            }
-            p.reply.send(answer);
+            p.reply.send(answer_from(&mut dialog, &p.request, choice));
         }
         self.sync_ssh_prompts();
     }
 
+    /// Whether the SSH question shown is about the hop the active tab's
+    /// connection is logging in to (`F9` then gives that connection up).
+    pub(super) fn ssh_question_of_active_tab(&self) -> bool {
+        let Some(id) = shown_prompt(self.modal.as_ref()) else {
+            return false;
+        };
+        let Some(p) = self.ssh_prompts.iter().find(|p| p.id == id) else {
+            return false;
+        };
+        let tab = self.tabs.active();
+        tab.connecting && tab.connecting_hop.as_ref() == Some(hop_of(&p.request))
+    }
+
     /// `ev`, with a connection failure that follows the user declining an
     /// SSH question as a cancelled connection (like `Esc` on the
-    /// database's password dialog): the tunnel reports it as an unknown
-    /// host key not trusted or a failed authentication of the hop whose
-    /// last question the user declined.
-    pub(super) fn declined_as_cancelled(&self, ev: AppEvent) -> AppEvent {
+    /// database's password dialog). The tunnel says so itself: a login
+    /// given up at a question ([`SshError::Declined`]), or an unknown host
+    /// key not trusted ([`SshError::HostKeyRejected`], only ever the answer
+    /// to its question). Both belong to the login that asked, so another
+    /// connection's real failure is never hidden.
+    pub(super) fn declined_as_cancelled(ev: AppEvent) -> AppEvent {
         let declined = |e: &DbError| match e {
-            DbError::Ssh(e) => match &**e {
-                SshError::HostKeyRejected { hop } | SshError::AuthFailed { hop, .. } => {
-                    self.ssh_declined.contains(hop)
-                }
-                _ => false,
-            },
+            DbError::Ssh(e) => matches!(
+                **e,
+                SshError::HostKeyRejected { .. } | SshError::Declined { .. }
+            ),
             _ => false,
         };
         match ev {

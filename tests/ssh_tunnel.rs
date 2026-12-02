@@ -494,7 +494,7 @@ async fn wrong_stored_passphrase_then_declined_fails_without_looping() {
     let r = home.resolve(&server, &identity(&path));
     let p = prompter(vec![PromptAnswer::Declined]);
     let err = try_login(&r, &home.ctx(&s, &p)).await.err().unwrap();
-    assert!(matches!(err, SshError::AuthFailed { .. }), "{err:?}");
+    assert_eq!(err, SshError::Declined { hop: hop(&server) });
     assert_eq!(
         p.requests(),
         vec![PromptRequest::Passphrase {
@@ -1267,7 +1267,8 @@ async fn stored_password_of_another_owner_is_not_offered() {
     let r = home.resolve(&server, "");
     let p = prompter(vec![]);
     let err = try_login(&r, &home.ctx(&s, &p)).await.err().unwrap();
-    assert!(matches!(err, SshError::AuthFailed { .. }), "{err:?}");
+    // The question nobody answered is a declined login.
+    assert_eq!(err, SshError::Declined { hop: hop(&server) });
     assert_eq!(
         p.requests(),
         vec![PromptRequest::Password {
@@ -1276,6 +1277,72 @@ async fn stored_password_of_another_owner_is_not_offered() {
         }]
     );
     assert_eq!(server.logins(), 0);
+}
+
+#[tokio::test]
+async fn declined_questions_are_their_own_error() {
+    // A passphrase, a password or a 2FA round declined: the login fails
+    // as declined (the app shows a cancelled connection), not as an
+    // authentication failure.
+    let key = ed25519(1);
+    let home = Home::new();
+    let server = TestSshServer::start(ServerOpts {
+        authorized: vec![key.public_key().clone()],
+        ..Default::default()
+    })
+    .await;
+    home.trust(&server);
+    let path = home.path(".ssh/id_test");
+    write_key(&path, &key, Some("certa"));
+    let r = home.resolve(&server, &identity(&path));
+    let p = prompter(vec![PromptAnswer::Declined]);
+    let err = try_login(&r, &home.ctx(&secrets(), &p))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err, SshError::Declined { hop: hop(&server) });
+    assert!(matches!(
+        p.requests().as_slice(),
+        [PromptRequest::Passphrase { .. }]
+    ));
+
+    let home = Home::new();
+    let server = password_server(&home).await;
+    let r = home.resolve(&server, "");
+    let p = prompter(vec![PromptAnswer::Declined]);
+    let err = try_login(&r, &home.ctx(&secrets(), &p))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err, SshError::Declined { hop: hop(&server) });
+    assert_eq!(p.requests().len(), 1, "one question, no loop");
+
+    let home = Home::new();
+    let server = TestSshServer::start(ServerOpts {
+        kbd_rounds: vec![round("Verification code: ", "123456")],
+        ..Default::default()
+    })
+    .await;
+    home.trust(&server);
+    let r = home.resolve(&server, "");
+    let p = prompter(vec![PromptAnswer::Declined]);
+    let err = try_login(&r, &home.ctx(&secrets(), &p))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err, SshError::Declined { hop: hop(&server) });
+    assert_eq!(p.requests(), vec![otp_request(&server)]);
+    assert_eq!(server.logins(), 0);
+
+    // A wrong answer (and no question left) is still an authentication
+    // failure.
+    let r = home.resolve(&server, "  NumberOfPasswordPrompts 1\n");
+    let p = prompter(vec![otp("000000")]);
+    let err = try_login(&r, &home.ctx(&secrets(), &p))
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(err, SshError::AuthFailed { .. }), "{err:?}");
 }
 
 #[tokio::test]
