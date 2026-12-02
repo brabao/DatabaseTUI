@@ -17,6 +17,7 @@ use databasetui::config::connections::{
     ConnectionConfig, ConnectionParams, ConnectionStore, PasswordMode, TlsMode, TxDefault,
 };
 use databasetui::config::settings::Settings;
+use databasetui::db::types::StatementKind;
 use databasetui::db::types::Value;
 use databasetui::db::types::{DriverKind, Product, ServerVersion, TxMode, TxState};
 use databasetui::db::worker::SessionEvent;
@@ -24,7 +25,7 @@ use databasetui::db::DbError;
 use databasetui::i18n::{tr, trf, Msg};
 use databasetui::metadata::MetaKey;
 use databasetui::output::HistoryStore;
-use databasetui::output::{summary_text, RunStatus};
+use databasetui::output::{summary_text, HistoryEntry, RunStatus};
 use databasetui::paths::AppPaths;
 use databasetui::secrets::{Secret, SecretError, SecretStore};
 use databasetui::sql::safety::DestructiveReason;
@@ -5243,6 +5244,67 @@ fn tunnel_warnings_show_once_per_new_tunnel() {
     t.pump_for(Duration::from_millis(100));
     assert!(!status_has(&t.app, warning), "{:?}", t.app.status_message());
     assert_eq!(tunnel.establishments(), 1);
+}
+
+fn warning_entries(app: &App) -> Vec<HistoryEntry> {
+    app.output()
+        .entries
+        .iter()
+        .filter(|e| e.status == RunStatus::Warning)
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn tunnel_warnings_persist_in_output() {
+    let name = "tunnel_warnings_persist_in_output";
+    let fake = FakeSsh {
+        warnings: vec!["known_hosts is read-only".into(), "key file ignored".into()],
+        ..FakeSsh::default()
+    };
+    let (mut t, _, _) = ssh_app(name, fake, 1);
+    t.plain(KeyCode::F(5));
+    t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 1") == 1);
+    t.pump_until("the notices", TIMEOUT, |a| warning_entries(a).len() == 2);
+    // Any key clears the status bar; the Output keeps the notices.
+    t.plain(KeyCode::Char('x'));
+    assert!(
+        !status_has(&t.app, "known_hosts"),
+        "{:?}",
+        t.app.status_message()
+    );
+    let notices = warning_entries(&t.app);
+    assert_eq!(notices.len(), 2, "{notices:?}");
+    for (e, text) in notices.iter().rev().zip(["known_hosts", "key file"]) {
+        assert!(e.sql.contains(text), "{e:?}");
+        assert!(e.sql.starts_with(&format!("ssh {}: ", ssh_host(name))));
+        assert_eq!(e.kind, StatementKind::Other);
+        assert!(e.tab_key.is_none() && e.rows.is_none() && e.error.is_none());
+        assert_eq!(e.duration_ms, 0);
+        assert_eq!(e.connection_name, "fake");
+    }
+}
+
+#[test]
+fn old_server_warning_in_output() {
+    let (mut t, _server) = fake_pg_app("old_server_warning_in_output", |b| {
+        b.version(Product::Postgres, "12.0")
+    });
+    let warning = trf(
+        Msg::ServerTooOld,
+        &[
+            ("product", &"PostgreSQL"),
+            ("version", &"12.0"),
+            ("min", &"13"),
+        ],
+    );
+    t.plain(KeyCode::F(6));
+    t.plain(KeyCode::Enter);
+    t.pump_until("the notice", TIMEOUT, |a| {
+        warning_entries(a).iter().any(|e| e.sql == warning)
+    });
+    t.plain(KeyCode::Char('x'));
+    assert_eq!(warning_entries(&t.app).len(), 1);
 }
 
 #[test]
