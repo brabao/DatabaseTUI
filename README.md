@@ -351,9 +351,14 @@ true), `Include` (globs, up to 16 levels) and the tokens `%%`, `%h`, `%p`, `%r`,
 | Form | `LocalForward` (only to suggest the database host and port) |
 
 Other keywords are ignored. Keywords that would change the behaviour and are not
-supported (`ControlMaster`, `ControlPath`, `ProxyUseFdpass`, `CanonicalizeHostname`, an
-unsupported `Match` criterion) show up as warnings under the fields and in the result of
-Test connection.
+supported (`ControlMaster`, `ControlPath`, `ProxyUseFdpass`, `CanonicalizeHostname`) show
+up as warnings under the fields and in the result of Test connection. `RevokedHostKeys` and
+`KnownHostsCommand` decide whether a host key is trusted, so with any value but `none` the
+connection is refused (they are not supported yet). A `Match` block with an unsupported
+criterion (`exec`, `localnetwork`, `tagged`) is skipped, which can drop a `ProxyJump`; a
+warning says so. Warnings of a tunnel that was just established (these, and the logins':
+agent unreachable, key file missing, `known_hosts` not writable) also show once in the
+status bar when you connect.
 
 **Authentication.** Methods are tried in the order OpenSSH would, honouring
 `PreferredAuthentications`: your **ssh-agent** (`SSH_AUTH_SOCK`, or `IdentityAgent`), then
