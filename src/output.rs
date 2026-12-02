@@ -56,6 +56,8 @@ pub enum RunStatus {
     Error,
     /// Cancelled by the user.
     Cancelled,
+    /// A notice (a connection warning), not an execution.
+    Warning,
 }
 
 impl RunStatus {
@@ -64,6 +66,7 @@ impl RunStatus {
             RunStatus::Ok => "ok",
             RunStatus::Error => "error",
             RunStatus::Cancelled => "cancelled",
+            RunStatus::Warning => "warning",
         }
     }
 
@@ -71,6 +74,7 @@ impl RunStatus {
         match s {
             "error" => RunStatus::Error,
             "cancelled" => RunStatus::Cancelled,
+            "warning" => RunStatus::Warning,
             _ => RunStatus::Ok,
         }
     }
@@ -271,6 +275,8 @@ async fn has_column(conn: &mut SqliteConnection, name: &str) -> Result<bool> {
 pub fn summary_text(e: &HistoryEntry) -> String {
     match e.status {
         RunStatus::Cancelled => tr(Msg::OutputCancelled).to_string(),
+        // A notice has no outcome: its text is the entry.
+        RunStatus::Warning => String::new(),
         RunStatus::Error => {
             let first = e
                 .error
@@ -731,6 +737,24 @@ mod tests {
         assert_eq!(r[0].rows, None);
         assert_eq!(r[0].error.as_deref(), Some("boom\nmore"));
         assert_eq!(r[0].at.as_millisecond(), saved.at.as_millisecond());
+    }
+
+    #[tokio::test]
+    async fn warning_status_round_trips() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("h.sqlite");
+        let mut s = HistoryStore::open(&p, 10).await.unwrap();
+        let mut n = new_entry("c1", "ssh host: be careful");
+        n.status = RunStatus::Warning;
+        n.kind = StatementKind::Other;
+        n.rows = None;
+        n.duration_ms = 0;
+        assert_eq!(s.append(n).await.unwrap().status, RunStatus::Warning);
+        drop(s);
+        let mut s = HistoryStore::open(&p, 10).await.unwrap();
+        let r = s.recent(10).await.unwrap();
+        assert_eq!(r[0].status, RunStatus::Warning);
+        assert_eq!(RunStatus::parse("bogus"), RunStatus::Ok);
     }
 
     #[tokio::test]

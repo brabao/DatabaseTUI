@@ -54,9 +54,22 @@ pub(crate) fn time_label(at: Timestamp, now: Timestamp, tz: &TimeZone) -> String
 /// Minimum columns the SQL text keeps in an Output row.
 const MIN_SQL_WIDTH: usize = 20;
 
+/// Marker that starts the text of a notice entry.
+const WARNING_MARK: char = '⚠';
+
 fn row_text(e: &HistoryEntry, width: u16, now: Timestamp, tz: &TimeZone) -> String {
     let time = time_label(e.at, now, tz);
     let conn = clean(&e.connection_name);
+    if e.status == RunStatus::Warning {
+        // A notice: the marker and its text, no duration or row count.
+        let head = time.len() + 2 + crate::result::text_width(&conn) + 2;
+        let text_w = (width as usize).saturating_sub(head).max(1);
+        let text = fit(
+            &format!("{WARNING_MARK} {}", one_line(&e.sql)),
+            text_w.min(u16::MAX as usize) as u16,
+        );
+        return format!("{time}  {conn}  {}", text.trim_end());
+    }
     let tail = format!("{} ms  {}", e.duration_ms, clean(&summary_text(e)));
     let tail_w = crate::result::text_width(&tail);
     let width = width as usize;
@@ -152,7 +165,7 @@ impl Widget for OutputPanel<'_> {
         for (row, (i, e)) in rows.iter().enumerate().skip(offset).take(h).enumerate() {
             let fg = match e.status {
                 RunStatus::Error => t.error,
-                RunStatus::Cancelled => t.warning,
+                RunStatus::Cancelled | RunStatus::Warning => t.warning,
                 RunStatus::Ok => t.text,
             };
             let mut style = Style::default().fg(fg);
@@ -252,6 +265,35 @@ mod tests {
         assert!(line.contains("select * from"), "{line}");
         assert!(line.ends_with('…'), "{line}");
         assert!(crate::result::text_width(&line) <= 80, "{line}");
+    }
+
+    #[test]
+    fn warning_entry() {
+        init(Locale::PtBr);
+        let mut st = OutputPanelState::new(10);
+        let mut e = entry("db", "ssh bastion: known_hosts is read-only");
+        e.kind = StatementKind::Other;
+        e.status = RunStatus::Warning;
+        e.rows = None;
+        e.duration_ms = 0;
+        st.push_front(e);
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 80, 4);
+        let mut buf = Buffer::empty(area);
+        OutputPanel {
+            state: &st,
+            focused: false,
+            theme: &theme,
+        }
+        .render(area, &mut buf);
+        let line: String = (1..79).map(|x| buf[(x, 1)].symbol().to_string()).collect();
+        assert!(line.contains("⚠ ssh bastion: known_hosts"), "{line}");
+        assert!(!line.contains(" ms"), "{line}");
+        assert!(!line.contains("ok"), "{line}");
+        assert_eq!(buf[(1, 1)].fg, theme.warning);
+        let mark = line.find('⚠').unwrap();
+        let col = 1 + line[..mark].chars().count() as u16;
+        assert_eq!(buf[(col, 1)].fg, theme.warning);
     }
 
     #[test]

@@ -278,6 +278,31 @@ impl App {
         });
     }
 
+    /// Records a notice about connection `conn_id` as a [`RunStatus::Warning`]
+    /// Output entry, through the same path as executions.
+    pub(super) fn record_notice(&mut self, conn_id: &str, text: String) {
+        let connection_name = self
+            .store
+            .get(conn_id)
+            .map_or_else(|| conn_id.to_string(), |c| c.name.clone());
+        self.record(NewEntry {
+            at: jiff::Timestamp::now(),
+            connection_id: conn_id.to_string(),
+            connection_name,
+            sql: text,
+            kind: StatementKind::Other,
+            status: RunStatus::Warning,
+            rows: None,
+            partial: false,
+            duration_ms: 0,
+            error: None,
+            tab_key: None,
+            stmt_offset: None,
+            error_pos: None,
+            database: None,
+        });
+    }
+
     /// Sends a command to the history writer task.
     fn send_history(&mut self, cmd: HistoryCommand) {
         if let Some(tx) = &self.history {
@@ -362,6 +387,9 @@ impl App {
         else {
             return;
         };
+        if e.status == RunStatus::Warning {
+            return;
+        }
         if e.status != RunStatus::Error {
             self.output_reopen();
             return;
@@ -580,11 +608,16 @@ impl App {
             .and_then(|c| c.ssh())
             .map(|ssh| ssh.host.clone())
             .unwrap_or_default();
-        let text = warnings
+        let lines: Vec<String> = warnings
             .iter()
             .map(|w| format!("ssh {host}: {w}"))
-            .collect::<Vec<_>>()
-            .join(" · ");
+            .collect();
+        if let Some(conn) = &conn {
+            for line in &lines {
+                self.record_notice(conn, line.clone());
+            }
+        }
+        let text = lines.join(" · ");
         self.append_status(text, MessageLevel::Warning);
     }
 
@@ -616,6 +649,9 @@ impl App {
             ));
         }
         if !warnings.is_empty() {
+            for w in &warnings {
+                self.record_notice(conn_id, w.clone());
+            }
             self.set_status(warnings.join(" · "), MessageLevel::Warning);
         }
     }
