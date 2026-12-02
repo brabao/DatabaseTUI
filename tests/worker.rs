@@ -783,12 +783,16 @@ fn metadata_is_served_when_idle() {
     let rt = Runtime::new().unwrap();
     let (_d, path) = make_db(&rt);
     let (h, rx) = start(&rt, &path);
-    h.send(SessionCommand::LoadMetadata(MetadataRequest::Tables {
-        schema: "main".into(),
-    }));
+    h.send(SessionCommand::LoadMetadata {
+        generation: 0,
+        request: MetadataRequest::Tables {
+            schema: "main".into(),
+        },
+    });
     let evs = collect_until(&rx, |e| matches!(e, SessionEvent::Metadata { .. }), TIMEOUT);
     match evs.last().unwrap() {
         SessionEvent::Metadata {
+            generation: 0,
             request: MetadataRequest::Tables { .. },
             result: Ok(MetadataResponse::Tables { schema, tables }),
         } => {
@@ -798,13 +802,16 @@ fn metadata_is_served_when_idle() {
         }
         other => panic!("{other:?}"),
     }
-    h.send(SessionCommand::LoadMetadata(MetadataRequest::Table {
-        schema: "main".into(),
-        table: "n".into(),
-    }));
+    h.send(SessionCommand::LoadMetadata {
+        generation: 0,
+        request: MetadataRequest::Table {
+            schema: "main".into(),
+            table: "n".into(),
+        },
+    });
     let evs = collect_until(&rx, |e| matches!(e, SessionEvent::Metadata { .. }), TIMEOUT);
     assert!(
-        matches!(evs.last().unwrap(), SessionEvent::Metadata { request: MetadataRequest::Table { .. }, result: Ok(MetadataResponse::Table(d)) } if d.columns.len() == 1),
+        matches!(evs.last().unwrap(), SessionEvent::Metadata { generation: 0, request: MetadataRequest::Table { .. }, result: Ok(MetadataResponse::Table(d)) } if d.columns.len() == 1),
         "{evs:?}"
     );
 }
@@ -816,14 +823,17 @@ fn metadata_is_queued_while_page_pending() {
     let (h, rx) = start(&rt, &path);
     exec(&h, 1, &["SELECT x FROM n ORDER BY x"]);
     collect_rows(&rx, 1, PAGE_SIZE);
-    h.send(SessionCommand::LoadMetadata(MetadataRequest::Schemas));
+    h.send(SessionCommand::LoadMetadata {
+        generation: 0,
+        request: MetadataRequest::Schemas,
+    });
     assert_quiet(&rx);
 
     // Discarding the pending run releases the queued request before the new run starts.
     exec(&h, 2, &["SELECT 42"]);
     let evs = collect_until(&rx, |e| is_end(e, 2), TIMEOUT);
     assert!(
-        matches!(&evs[0], SessionEvent::Metadata { request: MetadataRequest::Schemas, result: Ok(MetadataResponse::Schemas(s)) } if s[0].name == "main"),
+        matches!(&evs[0], SessionEvent::Metadata { generation: 0, request: MetadataRequest::Schemas, result: Ok(MetadataResponse::Schemas(s)) } if s[0].name == "main"),
         "{evs:?}"
     );
     assert!(is_done(evs.last().unwrap(), 2), "{evs:?}");
@@ -1792,7 +1802,9 @@ fn start_fake_server(rt: &Runtime, kind: DriverKind, host: &str) -> (SessionHand
 fn next_metadata(rx: &Events) -> (MetadataRequest, Result<MetadataResponse, DbError>) {
     let evs = collect_until(rx, |e| matches!(e, SessionEvent::Metadata { .. }), TIMEOUT);
     match evs.into_iter().last() {
-        Some(SessionEvent::Metadata { request, result }) => (request, result),
+        Some(SessionEvent::Metadata {
+            request, result, ..
+        }) => (request, result),
         other => panic!("{other:?}"),
     }
 }
@@ -1810,7 +1822,10 @@ fn columns_and_search_path_requests() {
     );
     let (h, rx) = start_fake_server(&rt, DriverKind::Postgres, host);
 
-    h.send(SessionCommand::LoadMetadata(MetadataRequest::SearchPath));
+    h.send(SessionCommand::LoadMetadata {
+        generation: 0,
+        request: MetadataRequest::SearchPath,
+    });
     let (request, result) = next_metadata(&rx);
     assert_eq!(request, MetadataRequest::SearchPath);
     assert_eq!(
@@ -1824,7 +1839,10 @@ fn columns_and_search_path_requests() {
     let ask = MetadataRequest::Columns {
         schema: "public".into(),
     };
-    h.send(SessionCommand::LoadMetadata(ask.clone()));
+    h.send(SessionCommand::LoadMetadata {
+        generation: 0,
+        request: ask.clone(),
+    });
     let (request, result) = next_metadata(&rx);
     assert_eq!(request, ask);
     let Ok(MetadataResponse::Columns { schema, columns }) = result else {
@@ -1868,7 +1886,10 @@ fn fake_server_defaults_and_hold() {
     ] {
         register_fake(kind, FakeBehaviour::new(host));
         let (h, rx) = start_fake_server(&rt, kind, host);
-        h.send(SessionCommand::LoadMetadata(MetadataRequest::SearchPath));
+        h.send(SessionCommand::LoadMetadata {
+            generation: 0,
+            request: MetadataRequest::SearchPath,
+        });
         let (_, result) = next_metadata(&rx);
         assert_eq!(
             result,
@@ -1886,10 +1907,59 @@ fn fake_server_defaults_and_hold() {
         FakeBehaviour::new(host).meta_hold(hold.clone()),
     );
     let (h, rx) = start_fake_server(&rt, DriverKind::Postgres, host);
-    h.send(SessionCommand::LoadMetadata(MetadataRequest::Schemas));
+    h.send(SessionCommand::LoadMetadata {
+        generation: 0,
+        request: MetadataRequest::Schemas,
+    });
     assert_quiet(&rx);
     assert_eq!(server.metadata_requests(), [MetadataRequest::Schemas]);
     hold.notify_one();
     let (request, _) = next_metadata(&rx);
     assert_eq!(request, MetadataRequest::Schemas);
+}
+
+#[test]
+fn metadata_echoes_generation() {
+    let rt = Runtime::new().unwrap();
+    let host = "fake://worker-meta-generation";
+    let hold = Arc::new(tokio::sync::Notify::new());
+    register_fake(
+        DriverKind::Postgres,
+        FakeBehaviour::new(host)
+            .search_path(&["public"])
+            .meta_hold(hold.clone()),
+    );
+    let (h, rx) = start_fake_server(&rt, DriverKind::Postgres, host);
+    // Queued answers keep their own generation, in order.
+    h.send(SessionCommand::LoadMetadata {
+        generation: 7,
+        request: MetadataRequest::Schemas,
+    });
+    h.send(SessionCommand::LoadMetadata {
+        generation: 3,
+        request: MetadataRequest::SearchPath,
+    });
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        hold.notify_one();
+        let evs = collect_until(&rx, |e| matches!(e, SessionEvent::Metadata { .. }), TIMEOUT);
+        match evs.into_iter().last() {
+            Some(SessionEvent::Metadata {
+                generation,
+                request,
+                result,
+            }) => {
+                assert!(result.is_ok(), "{result:?}");
+                seen.push((generation, request));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(
+        seen,
+        [
+            (7, MetadataRequest::Schemas),
+            (3, MetadataRequest::SearchPath)
+        ]
+    );
 }

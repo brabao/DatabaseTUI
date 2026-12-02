@@ -154,9 +154,10 @@ pub struct App {
     /// Metadata worker per connection, or per database of a connection
     /// with a database level (separate from the tabs' workers).
     meta: HashMap<MetaKey, SessionHandle>,
-    /// Requests sent to each metadata worker and not answered yet (redone
-    /// after a password prompt when the worker could not connect).
-    meta_unanswered: HashMap<MetaKey, Vec<crate::db::worker::MetadataRequest>>,
+    /// Requests sent to each metadata worker, with the cache generation
+    /// they were sent at, and not answered yet (redone after a password
+    /// prompt when the worker could not connect).
+    meta_unanswered: HashMap<MetaKey, Vec<(u64, crate::db::worker::MetadataRequest)>>,
     /// The metadata worker the picker's database step started to list
     /// databases, while nothing else uses it: closed once the list came
     /// and the step no longer waits for it.

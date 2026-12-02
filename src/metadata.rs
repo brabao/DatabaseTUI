@@ -6,7 +6,9 @@
 use std::collections::HashMap;
 
 use crate::config::connections::{ConnectionConfig, ConnectionParams};
-use crate::db::types::{DriverKind, ForeignKey, SchemaInfo, TableDetail, TableInfo};
+use crate::db::types::{
+    ColumnInfo, DriverKind, ForeignKey, SchemaInfo, TableColumns, TableDetail, TableInfo,
+};
 use crate::db::worker::MetadataResponse;
 
 /// What a metadata worker (and its cached answers) is about: a connection
@@ -62,48 +64,248 @@ pub fn default_database(cfg: &ConnectionConfig) -> Option<String> {
     }
 }
 
+/// How far the metadata of one schema has loaded, for autocomplete (the
+/// Databases tree ignores it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadState {
+    /// Asked for (or never asked): not complete yet.
+    Pending,
+    /// Its tables, columns and foreign keys all arrived.
+    Loaded,
+    /// Loading failed; the message says why.
+    Failed(String),
+    /// Loading needs a password or an SSH tunnel that only an explicit
+    /// action may ask for.
+    NeedsLogin,
+}
+
+/// Which of the answers that make a schema [`LoadState::Loaded`] arrived
+/// since the last refresh.
+#[derive(Debug, Default, Clone, Copy)]
+struct Arrived {
+    tables: bool,
+    columns: bool,
+    fks: bool,
+}
+
+impl Arrived {
+    fn all(self) -> bool {
+        self.tables && self.columns && self.fks
+    }
+}
+
+/// What is cached about one schema, with the lookup indexes built from it
+/// (rebuilt whenever an answer replaces the data, never on read).
+#[derive(Debug, Default)]
+struct SchemaMeta {
+    tables: Option<Vec<TableInfo>>,
+    columns: Option<Vec<TableColumns>>,
+    fks: Option<Vec<ForeignKey>>,
+    state: Option<LoadState>,
+    arrived: Arrived,
+    /// Lowercased table name -> positions in `tables`, in list order.
+    tables_by_folded: HashMap<String, Vec<usize>>,
+    /// Table name -> position in `columns`.
+    columns_by_table: HashMap<String, usize>,
+    /// (position in `tables`, position in `columns`) of each table that is
+    /// not a partition and has columns, in table order.
+    table_columns: Vec<(usize, usize)>,
+    /// Referencing table -> positions in `fks`.
+    fks_by_from: HashMap<String, Vec<usize>>,
+}
+
+impl SchemaMeta {
+    fn set_tables(&mut self, tables: Vec<TableInfo>) {
+        self.tables_by_folded.clear();
+        for (i, t) in tables.iter().enumerate() {
+            self.tables_by_folded
+                .entry(t.name.to_lowercase())
+                .or_default()
+                .push(i);
+        }
+        self.tables = Some(tables);
+        self.arrived.tables = true;
+        self.pair_columns();
+    }
+
+    fn set_columns(&mut self, columns: Vec<TableColumns>) {
+        self.columns_by_table = columns
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.table.clone(), i))
+            .collect();
+        self.columns = Some(columns);
+        self.arrived.columns = true;
+        self.pair_columns();
+    }
+
+    fn set_fks(&mut self, fks: Vec<ForeignKey>) {
+        self.fks_by_from.clear();
+        for (i, fk) in fks.iter().enumerate() {
+            self.fks_by_from
+                .entry(fk.from_table.clone())
+                .or_default()
+                .push(i);
+        }
+        self.fks = Some(fks);
+        self.arrived.fks = true;
+    }
+
+    /// Rebuilds [`table_columns`](Self::table_columns).
+    fn pair_columns(&mut self) {
+        let tables = self.tables.as_deref().unwrap_or_default();
+        self.table_columns = tables
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.partition_of.is_none())
+            .filter_map(|(i, t)| Some((i, *self.columns_by_table.get(&t.name)?)))
+            .collect();
+    }
+
+    fn columns_of(&self, table: &str) -> Option<&[ColumnInfo]> {
+        let i = *self.columns_by_table.get(table)?;
+        Some(&self.columns.as_deref()?[i].columns)
+    }
+
+    /// The table called `name` exactly, or else (with `fold`) whatever its
+    /// case; `folded` is `name` lowercased.
+    fn find_table(&self, name: &str, folded: &str, fold: bool) -> Option<&TableInfo> {
+        let tables = self.tables.as_deref()?;
+        let mut found = self
+            .tables_by_folded
+            .get(folded)?
+            .iter()
+            .map(|&i| &tables[i]);
+        if fold {
+            found.next()
+        } else {
+            found.find(|t| t.name == name)
+        }
+    }
+}
+
+/// Where foreign keys point: referenced schema -> referenced table ->
+/// (referencing schema, position in its foreign keys).
+type FksTo = HashMap<String, HashMap<String, Vec<(String, usize)>>>;
+
 #[derive(Debug, Default)]
 struct ConnMeta {
+    generation: u64,
     databases: Option<Vec<String>>,
     schemas: Option<Vec<SchemaInfo>>,
-    tables: HashMap<String, Vec<TableInfo>>,
+    search_path: Option<Vec<String>>,
+    by_schema: HashMap<String, SchemaMeta>,
     details: HashMap<(String, String), TableDetail>,
-    foreign_keys: HashMap<String, Vec<ForeignKey>>,
+    /// Foreign keys of every schema of the key, by what they reference.
+    fks_to: FksTo,
+}
+
+impl ConnMeta {
+    /// Rebuilds [`fks_to`](Self::fks_to) from every schema's foreign keys.
+    fn index_fks_to(&mut self) {
+        let mut to = FksTo::new();
+        for (schema, meta) in &self.by_schema {
+            for (i, fk) in meta.fks.iter().flatten().enumerate() {
+                to.entry(fk.to_schema.clone())
+                    .or_default()
+                    .entry(fk.to_table.clone())
+                    .or_default()
+                    .push((schema.clone(), i));
+            }
+        }
+        self.fks_to = to;
+    }
+
+    /// Makes `schema` [`LoadState::Loaded`] once its tables, columns and
+    /// foreign keys all arrived since the last refresh.
+    fn update_state(&mut self, schema: &str) {
+        if let Some(meta) = self.by_schema.get_mut(schema) {
+            if meta.arrived.all() {
+                meta.state = Some(LoadState::Loaded);
+            }
+        }
+    }
 }
 
 /// Metadata answers received so far, per connection and database.
+///
+/// Each [`MetaKey`] has a generation: requests are sent with the current
+/// one, and [`apply`](Self::apply) drops answers to requests sent before a
+/// [`clear`](Self::clear) or [`refresh`](Self::refresh).
 #[derive(Debug, Default)]
 pub struct MetadataCache {
     entries: HashMap<MetaKey, ConnMeta>,
+    /// The lowest generation of every key of a connection, raised by
+    /// [`clear_conn`](Self::clear_conn) (it covers keys with nothing
+    /// cached yet).
+    conn_floor: HashMap<String, u64>,
 }
 
 impl MetadataCache {
-    /// Stores a metadata answer from the worker of `key`, replacing older
-    /// data it covers. The list of databases belongs to the connection
-    /// (see [`databases`](Self::databases)), whichever database's worker
-    /// answered it.
-    pub fn apply(&mut self, key: &MetaKey, resp: MetadataResponse) {
-        let owner = match resp {
-            MetadataResponse::Databases(_) => MetaKey::new(&key.conn, None),
-            _ => key.clone(),
-        };
-        let meta = self.entries.entry(owner).or_default();
+    /// The current generation of `key`; 0 until it is first cleared or
+    /// refreshed.
+    pub fn generation(&self, key: &MetaKey) -> u64 {
+        let own = self.entries.get(key).map_or(0, |m| m.generation);
+        let floor = self.conn_floor.get(&key.conn).copied().unwrap_or(0);
+        own.max(floor)
+    }
+
+    /// The entry of `key`, created (at its current generation) if needed.
+    fn entry(&mut self, key: &MetaKey) -> &mut ConnMeta {
+        let generation = self.generation(key);
+        self.entries.entry(key.clone()).or_insert_with(|| ConnMeta {
+            generation,
+            ..ConnMeta::default()
+        })
+    }
+
+    /// Stores a metadata answer from the worker of `key`, to a request
+    /// sent at `generation`, replacing older data it covers. Returns
+    /// `false`, changing nothing, when the request was sent before the
+    /// key's last clear or refresh. The list of databases belongs to the
+    /// connection (see [`databases`](Self::databases)), whichever
+    /// database's worker answered it.
+    pub fn apply(&mut self, key: &MetaKey, generation: u64, resp: MetadataResponse) -> bool {
+        if generation < self.generation(key) {
+            return false;
+        }
+        if let MetadataResponse::Databases(dbs) = resp {
+            self.entry(&MetaKey::new(&key.conn, None)).databases = Some(dbs);
+            return true;
+        }
+        let meta = self.entry(key);
         match resp {
-            MetadataResponse::Databases(dbs) => meta.databases = Some(dbs),
+            MetadataResponse::Databases(_) => {}
             MetadataResponse::Schemas(schemas) => meta.schemas = Some(schemas),
-            MetadataResponse::Tables { schema, tables } => {
-                meta.tables.insert(schema, tables);
-            }
+            MetadataResponse::SearchPath(path) => meta.search_path = Some(path),
             MetadataResponse::Table(detail) => {
                 let key = (detail.table.schema.clone(), detail.table.name.clone());
                 meta.details.insert(key, detail);
             }
-            MetadataResponse::ForeignKeys { schema, fks } => {
-                meta.foreign_keys.insert(schema, fks);
+            MetadataResponse::Tables { schema, tables } => {
+                meta.by_schema
+                    .entry(schema.clone())
+                    .or_default()
+                    .set_tables(tables);
+                meta.update_state(&schema);
             }
-            // The autocomplete answers have no slot in the cache yet.
-            MetadataResponse::SearchPath(_) | MetadataResponse::Columns { .. } => {}
+            MetadataResponse::Columns { schema, columns } => {
+                meta.by_schema
+                    .entry(schema.clone())
+                    .or_default()
+                    .set_columns(columns);
+                meta.update_state(&schema);
+            }
+            MetadataResponse::ForeignKeys { schema, fks } => {
+                meta.by_schema
+                    .entry(schema.clone())
+                    .or_default()
+                    .set_fks(fks);
+                meta.index_fks_to();
+                meta.update_state(&schema);
+            }
         }
+        true
     }
 
     /// Cached database names of connection `conn_id`, if loaded.
@@ -119,18 +321,29 @@ impl MetadataCache {
         self.entries.get(key)?.schemas.as_deref()
     }
 
+    /// Cached search path of the worker of `key`, if loaded.
+    pub fn search_path(&self, key: &MetaKey) -> Option<&[String]> {
+        self.entries.get(key)?.search_path.as_deref()
+    }
+
+    fn schema(&self, key: &MetaKey, schema: &str) -> Option<&SchemaMeta> {
+        self.entries.get(key)?.by_schema.get(schema)
+    }
+
     /// Cached tables and views of a schema, if loaded.
     pub fn tables(&self, key: &MetaKey, schema: &str) -> Option<&[TableInfo]> {
-        self.entries.get(key)?.tables.get(schema).map(Vec::as_slice)
+        self.schema(key, schema)?.tables.as_deref()
+    }
+
+    /// Cached columns of a table, from the columns of its whole schema
+    /// ([`MetadataResponse::Columns`]), if loaded.
+    pub fn columns(&self, key: &MetaKey, schema: &str, table: &str) -> Option<&[ColumnInfo]> {
+        self.schema(key, schema)?.columns_of(table)
     }
 
     /// Cached foreign keys of a schema, if loaded.
     pub fn foreign_keys(&self, key: &MetaKey, schema: &str) -> Option<&[ForeignKey]> {
-        self.entries
-            .get(key)?
-            .foreign_keys
-            .get(schema)
-            .map(Vec::as_slice)
+        self.schema(key, schema)?.fks.as_deref()
     }
 
     /// Cached description of a table, if loaded.
@@ -141,24 +354,270 @@ impl MetadataCache {
             .get(&(schema.to_string(), table.to_string()))
     }
 
+    /// How far `schema` has loaded, if anything set or loaded it.
+    pub fn schema_state(&self, key: &MetaKey, schema: &str) -> Option<&LoadState> {
+        self.schema(key, schema)?.state.as_ref()
+    }
+
+    /// Sets how far `schema` has loaded (the app marks what it asks for
+    /// and what failed; [`apply`](Self::apply) marks what loaded).
+    pub fn set_schema_state(&mut self, key: &MetaKey, schema: &str, state: LoadState) {
+        self.entry(key)
+            .by_schema
+            .entry(schema.to_string())
+            .or_default()
+            .state = Some(state);
+    }
+
+    /// Starts a new generation of `key` keeping its data, which answers
+    /// until newer answers replace it: loaded schemas become
+    /// [`LoadState::Pending`] until their tables, columns and foreign keys
+    /// all arrive again. Returns the new generation.
+    pub fn refresh(&mut self, key: &MetaKey) -> u64 {
+        let generation = self.generation(key) + 1;
+        let meta = self.entry(key);
+        meta.generation = generation;
+        for schema in meta.by_schema.values_mut() {
+            schema.arrived = Arrived::default();
+            if schema.state == Some(LoadState::Loaded) {
+                schema.state = Some(LoadState::Pending);
+            }
+        }
+        generation
+    }
+
     /// Drops everything cached for `key` (for a database, the
-    /// connection's list of databases stays).
+    /// connection's list of databases stays) and starts a new generation.
     pub fn clear(&mut self, key: &MetaKey) {
-        self.entries.remove(key);
+        let generation = self.generation(key) + 1;
+        self.entries.insert(
+            key.clone(),
+            ConnMeta {
+                generation,
+                ..ConnMeta::default()
+            },
+        );
     }
 
     /// Drops everything cached for connection `conn_id`, every database
-    /// included.
+    /// included, and starts a new generation for each of its keys.
     pub fn clear_conn(&mut self, conn_id: &str) {
+        let newest = self
+            .entries
+            .iter()
+            .filter(|(k, _)| k.conn == conn_id)
+            .map(|(_, m)| m.generation)
+            .chain(self.conn_floor.get(conn_id).copied())
+            .max()
+            .unwrap_or(0);
         self.entries.retain(|k, _| k.conn != conn_id);
+        self.conn_floor.insert(conn_id.to_string(), newest + 1);
+    }
+}
+
+/// A read-only view of the metadata of one [`MetaKey`] for autocomplete,
+/// with the search path that resolves unqualified names. Every lookup
+/// goes through indexes built when the answers arrived.
+#[derive(Debug, Clone, Copy)]
+pub struct Catalog<'a> {
+    meta: Option<&'a ConnMeta>,
+    search_path: &'a [String],
+}
+
+impl<'a> Catalog<'a> {
+    /// The view of `key` in `cache`, resolving unqualified names through
+    /// `search_path` or, with `None`, the one the worker reported.
+    pub fn new(
+        cache: &'a MetadataCache,
+        key: &'a MetaKey,
+        search_path: Option<&'a [String]>,
+    ) -> Self {
+        let meta = cache.entries.get(key);
+        let search_path = search_path
+            .or_else(|| meta.and_then(|m| m.search_path.as_deref()))
+            .unwrap_or_default();
+        Catalog { meta, search_path }
+    }
+
+    fn schema(&self, schema: &str) -> Option<&'a SchemaMeta> {
+        self.meta?.by_schema.get(schema)
+    }
+
+    /// The schemas unqualified names resolve against, in order.
+    pub fn search_path(&self) -> &'a [String] {
+        self.search_path
+    }
+
+    /// Every schema (empty until loaded).
+    pub fn schemas(&self) -> &'a [SchemaInfo] {
+        self.meta
+            .and_then(|m| m.schemas.as_deref())
+            .unwrap_or_default()
+    }
+
+    /// The tables and views of `schema`, partitions included (empty until
+    /// loaded).
+    pub fn tables(&self, schema: &str) -> &'a [TableInfo] {
+        self.schema(schema)
+            .and_then(|s| s.tables.as_deref())
+            .unwrap_or_default()
+    }
+
+    /// The table or view `name` of `schema` or, without one, of the first
+    /// schema of the search path that has it. A name with the same case
+    /// wins (anywhere on the search path) over one that differs only in
+    /// case.
+    pub fn resolve_table(&self, schema: Option<&str>, name: &str) -> Option<&'a TableInfo> {
+        let folded = name.to_lowercase();
+        let find = |fold: bool| match schema {
+            Some(s) => self.schema(s)?.find_table(name, &folded, fold),
+            None => self
+                .search_path
+                .iter()
+                .find_map(|s| self.schema(s)?.find_table(name, &folded, fold)),
+        };
+        find(false).or_else(|| find(true))
+    }
+
+    /// The columns of `table` in `schema` (empty until loaded).
+    pub fn columns(&self, schema: &str, table: &str) -> &'a [ColumnInfo] {
+        self.schema(schema)
+            .and_then(|s| s.columns_of(table))
+            .unwrap_or_default()
+    }
+
+    /// The foreign keys of `table` in `schema`.
+    pub fn fks_from(&self, schema: &str, table: &str) -> impl Iterator<Item = &'a ForeignKey> {
+        let meta = self.schema(schema);
+        let fks = meta.and_then(|m| m.fks.as_deref()).unwrap_or_default();
+        meta.and_then(|m| m.fks_by_from.get(table))
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .map(move |&i| &fks[i])
+    }
+
+    /// The foreign keys that reference `table` in `schema`, from every
+    /// loaded schema.
+    pub fn fks_to(&self, schema: &str, table: &str) -> impl Iterator<Item = &'a ForeignKey> {
+        let meta = self.meta;
+        meta.and_then(|m| m.fks_to.get(schema)?.get(table))
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .filter_map(move |(from, i)| meta?.by_schema.get(from)?.fks.as_deref()?.get(*i))
+    }
+
+    /// How far `schema` has loaded ([`LoadState::Pending`] when never
+    /// asked).
+    pub fn state(&self, schema: &str) -> LoadState {
+        self.schema(schema)
+            .and_then(|s| s.state.clone())
+            .unwrap_or(LoadState::Pending)
+    }
+
+    /// Every column of every table and view of the search path (not of
+    /// partitions), with its table, schema by schema in search path order.
+    pub fn all_columns(&self) -> impl Iterator<Item = (&'a TableInfo, &'a ColumnInfo)> {
+        let this = *self;
+        self.search_path
+            .iter()
+            .filter_map(move |s| this.schema(s))
+            .flat_map(|s| {
+                let tables = s.tables.as_deref().unwrap_or_default();
+                let columns = s.columns.as_deref().unwrap_or_default();
+                s.table_columns.iter().flat_map(move |&(t, c)| {
+                    let table = &tables[t];
+                    columns[c].columns.iter().map(move |col| (table, col))
+                })
+            })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::types::{SchemaInfo, TableInfo, TableType};
+    use crate::db::types::{ColumnInfo, SchemaInfo, TableColumns, TableInfo, TableType};
     use crate::db::worker::MetadataResponse;
+
+    fn table(schema: &str, name: &str) -> TableInfo {
+        TableInfo {
+            schema: schema.into(),
+            name: name.into(),
+            kind: TableType::Table,
+            partition_of: None,
+        }
+    }
+
+    fn tables(schema: &str, names: &[&str]) -> MetadataResponse {
+        MetadataResponse::Tables {
+            schema: schema.into(),
+            tables: names.iter().map(|n| table(schema, n)).collect(),
+        }
+    }
+
+    fn col(name: &str) -> ColumnInfo {
+        ColumnInfo {
+            name: name.into(),
+            type_name: "int".into(),
+            nullable: true,
+            primary_key: false,
+            generated: false,
+        }
+    }
+
+    fn columns(schema: &str, of: &[(&str, &[&str])]) -> MetadataResponse {
+        MetadataResponse::Columns {
+            schema: schema.into(),
+            columns: of
+                .iter()
+                .map(|(t, cols)| TableColumns {
+                    table: (*t).into(),
+                    columns: cols.iter().map(|c| col(c)).collect(),
+                })
+                .collect(),
+        }
+    }
+
+    fn fk(from: (&str, &str), to: (&str, &str)) -> ForeignKey {
+        ForeignKey {
+            name: Some(format!("{}_{}_fk", from.1, to.1)),
+            from_schema: from.0.into(),
+            from_table: from.1.into(),
+            from_columns: vec![format!("{}_id", to.1)],
+            to_schema: to.0.into(),
+            to_table: to.1.into(),
+            to_columns: vec!["id".into()],
+        }
+    }
+
+    fn fks(schema: &str, fks: Vec<ForeignKey>) -> MetadataResponse {
+        MetadataResponse::ForeignKeys {
+            schema: schema.into(),
+            fks,
+        }
+    }
+
+    fn names(tables: Option<&[TableInfo]>) -> Vec<&str> {
+        tables
+            .unwrap_or_default()
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect()
+    }
+
+    fn column_names(cols: &[ColumnInfo]) -> Vec<&str> {
+        cols.iter().map(|c| c.name.as_str()).collect()
+    }
+
+    fn fk_names<'a>(fks: impl Iterator<Item = &'a ForeignKey>) -> Vec<&'a str> {
+        fks.filter_map(|f| f.name.as_deref()).collect()
+    }
+
+    /// `Tables`, `Columns` and `ForeignKeys` of `schema` at `generation`.
+    fn load_schema(c: &mut MetadataCache, k: &MetaKey, generation: u64, schema: &str) {
+        assert!(c.apply(k, generation, tables(schema, &["t"])));
+        assert!(c.apply(k, generation, columns(schema, &[("t", &["a"])])));
+        assert!(c.apply(k, generation, fks(schema, Vec::new())));
+    }
 
     #[test]
     fn cache_apply_and_clear() {
@@ -167,6 +626,7 @@ mod tests {
         assert!(c.schemas(&x).is_none());
         c.apply(
             &x,
+            0,
             MetadataResponse::Schemas(vec![SchemaInfo {
                 name: "main".into(),
             }]),
@@ -179,6 +639,7 @@ mod tests {
         };
         c.apply(
             &x,
+            0,
             MetadataResponse::Tables {
                 schema: "main".into(),
                 tables: vec![t.clone()],
@@ -190,6 +651,7 @@ mod tests {
         assert!(c.foreign_keys(&x, "main").is_none());
         c.apply(
             &x,
+            0,
             MetadataResponse::ForeignKeys {
                 schema: "main".into(),
                 fks: Vec::new(),
@@ -215,15 +677,16 @@ mod tests {
             }],
         };
         let mut c = MetadataCache::default();
-        c.apply(&a, tables("in_a"));
-        c.apply(&b, tables("in_b"));
-        c.apply(&other, tables("in_d"));
+        c.apply(&a, 0, tables("in_a"));
+        c.apply(&b, 0, tables("in_b"));
+        c.apply(&other, 0, tables("in_d"));
         assert_eq!(c.tables(&a, "public").unwrap()[0].name, "in_a");
         assert_eq!(c.tables(&b, "public").unwrap()[0].name, "in_b");
         // The list of databases belongs to the connection, whichever
         // database's worker answered it.
         c.apply(
             &a,
+            0,
             MetadataResponse::Databases(vec!["a".into(), "b".into()]),
         );
         assert_eq!(c.databases("c").unwrap(), ["a", "b"]);
@@ -232,11 +695,294 @@ mod tests {
         assert!(c.tables(&a, "public").is_none());
         assert!(c.tables(&b, "public").is_some());
         assert!(c.databases("c").is_some());
-        c.apply(&a, tables("in_a"));
+        c.apply(&a, c.generation(&a), tables("in_a"));
         c.clear_conn("c");
         assert!(c.tables(&a, "public").is_none());
         assert!(c.tables(&b, "public").is_none());
         assert!(c.databases("c").is_none());
         assert!(c.tables(&other, "public").is_some());
+    }
+
+    #[test]
+    fn stale_generation_is_dropped() {
+        let k = MetaKey::new("c", None);
+        let mut c = MetadataCache::default();
+        assert_eq!(c.generation(&k), 0);
+        assert!(c.apply(&k, 0, tables("public", &["a"])));
+        assert_eq!(c.refresh(&k), 1);
+        assert_eq!(c.generation(&k), 1);
+        // An answer to a request sent before the refresh changes nothing.
+        assert!(!c.apply(&k, 0, tables("public", &["late"])));
+        assert_eq!(names(c.tables(&k, "public")), ["a"]);
+        let cat = Catalog::new(&c, &k, None);
+        assert!(cat.resolve_table(Some("public"), "late").is_none());
+        assert!(c.apply(&k, 1, tables("public", &["b"])));
+        assert_eq!(names(c.tables(&k, "public")), ["b"]);
+        let cat = Catalog::new(&c, &k, None);
+        assert!(cat.resolve_table(Some("public"), "b").is_some());
+        assert!(cat.resolve_table(Some("public"), "a").is_none());
+        // Other keys keep their own generation.
+        assert_eq!(c.generation(&MetaKey::new("c", Some("db"))), 0);
+    }
+
+    #[test]
+    fn refresh_keeps_data_until_replaced() {
+        let k = MetaKey::new("c", None);
+        let mut c = MetadataCache::default();
+        c.set_schema_state(&k, "public", LoadState::Pending);
+        load_schema(&mut c, &k, 0, "public");
+        c.set_schema_state(&k, "broken", LoadState::Failed("boom".into()));
+        assert_eq!(c.schema_state(&k, "public"), Some(&LoadState::Loaded));
+
+        let g = c.refresh(&k);
+        assert_eq!(g, 1);
+        // The old data still answers while the new one loads.
+        assert_eq!(names(c.tables(&k, "public")), ["t"]);
+        assert_eq!(column_names(c.columns(&k, "public", "t").unwrap()), ["a"]);
+        assert_eq!(c.schema_state(&k, "public"), Some(&LoadState::Pending));
+        // Only loaded schemas go back to pending.
+        assert_eq!(
+            c.schema_state(&k, "broken"),
+            Some(&LoadState::Failed("boom".into()))
+        );
+
+        assert!(c.apply(&k, g, tables("public", &["t", "u"])));
+        assert_eq!(c.schema_state(&k, "public"), Some(&LoadState::Pending));
+        assert!(c.apply(&k, g, columns("public", &[("t", &["a", "b"])])));
+        assert_eq!(c.schema_state(&k, "public"), Some(&LoadState::Pending));
+        assert_eq!(names(c.tables(&k, "public")), ["t", "u"]);
+        assert_eq!(
+            column_names(c.columns(&k, "public", "t").unwrap()),
+            ["a", "b"]
+        );
+        assert!(c.apply(&k, g, fks("public", Vec::new())));
+        assert_eq!(c.schema_state(&k, "public"), Some(&LoadState::Loaded));
+    }
+
+    #[test]
+    fn clear_bumps_generation() {
+        let k = MetaKey::new("c", None);
+        let mut c = MetadataCache::default();
+        load_schema(&mut c, &k, 0, "public");
+        c.clear(&k);
+        assert!(c.tables(&k, "public").is_none());
+        assert!(c.columns(&k, "public", "t").is_none());
+        assert!(c.schema_state(&k, "public").is_none());
+        assert_eq!(c.generation(&k), 1);
+        assert!(!c.apply(&k, 0, tables("public", &["late"])));
+        assert!(c.tables(&k, "public").is_none());
+        assert!(c.apply(&k, 1, tables("public", &["t"])));
+
+        // Every key of a connection moves on, even one with nothing
+        // cached yet whose answer is still on its way.
+        let a = MetaKey::new("c", Some("a"));
+        let never = MetaKey::new("c", Some("never"));
+        assert!(c.apply(&a, 0, tables("public", &["t"])));
+        c.clear_conn("c");
+        assert!(c.tables(&k, "public").is_none());
+        assert!(c.tables(&a, "public").is_none());
+        assert!(c.generation(&k) > 1);
+        assert!(c.generation(&a) > 0);
+        assert!(c.generation(&never) > 0);
+        assert!(!c.apply(&a, 0, tables("public", &["late"])));
+        assert!(!c.apply(&never, 0, tables("public", &["late"])));
+        assert!(c.tables(&never, "public").is_none());
+        let g = c.generation(&a);
+        assert!(c.apply(&a, g, tables("public", &["t"])));
+        // `clear` after `clear_conn` still moves on.
+        c.clear(&a);
+        assert_eq!(c.generation(&a), g + 1);
+    }
+
+    #[test]
+    fn catalog_resolves_through_search_path() {
+        let k = MetaKey::new("c", None);
+        let mut c = MetadataCache::default();
+        c.apply(
+            &k,
+            0,
+            MetadataResponse::SearchPath(vec!["app".into(), "public".into()]),
+        );
+        c.apply(&k, 0, tables("public", &["users", "Orders", "items"]));
+        c.apply(&k, 0, tables("app", &["users", "ITEMS"]));
+        assert_eq!(c.search_path(&k).unwrap(), ["app", "public"]);
+        let cat = Catalog::new(&c, &k, None);
+        assert_eq!(cat.search_path(), ["app", "public"]);
+        let found = |schema: Option<&str>, name: &str| {
+            cat.resolve_table(schema, name)
+                .map(|t| format!("{}.{}", t.schema, t.name))
+        };
+        assert_eq!(found(None, "users").as_deref(), Some("app.users"));
+        assert_eq!(found(None, "USERS").as_deref(), Some("app.users"));
+        assert_eq!(
+            found(Some("public"), "users").as_deref(),
+            Some("public.users")
+        );
+        assert_eq!(
+            found(Some("public"), "USERS").as_deref(),
+            Some("public.users")
+        );
+        assert_eq!(found(None, "orders").as_deref(), Some("public.Orders"));
+        // An exact name anywhere on the path wins over a different case.
+        assert_eq!(found(None, "items").as_deref(), Some("public.items"));
+        assert_eq!(found(None, "Items").as_deref(), Some("app.ITEMS"));
+        assert_eq!(found(None, "missing"), None);
+        assert_eq!(found(Some("nowhere"), "users"), None);
+
+        // The app's search path (MySQL) replaces the worker's.
+        let path = ["public".to_string()];
+        let cat = Catalog::new(&c, &k, Some(&path));
+        assert_eq!(cat.search_path(), ["public"]);
+        let t = cat.resolve_table(None, "users").unwrap();
+        assert_eq!(t.schema, "public");
+        // Without a search path, unqualified names resolve nowhere.
+        let empty = MetaKey::new("e", None);
+        let cat = Catalog::new(&c, &empty, None);
+        assert!(cat.search_path().is_empty());
+        assert!(cat.resolve_table(None, "users").is_none());
+        assert!(cat.schemas().is_empty());
+    }
+
+    #[test]
+    fn fks_to_crosses_schemas() {
+        let k = MetaKey::new("c", None);
+        let mut c = MetadataCache::default();
+        let to_customers = fk(("sales", "orders"), ("public", "customers"));
+        c.apply(&k, 0, fks("sales", vec![to_customers]));
+        c.apply(
+            &k,
+            0,
+            fks(
+                "public",
+                vec![
+                    fk(("public", "addresses"), ("public", "customers")),
+                    fk(("public", "addresses"), ("public", "countries")),
+                ],
+            ),
+        );
+        let cat = Catalog::new(&c, &k, None);
+        let mut to = fk_names(cat.fks_to("public", "customers"));
+        to.sort_unstable();
+        assert_eq!(to, ["addresses_customers_fk", "orders_customers_fk"]);
+        assert_eq!(
+            fk_names(cat.fks_from("sales", "orders")),
+            ["orders_customers_fk"]
+        );
+        assert_eq!(
+            fk_names(cat.fks_from("public", "addresses")),
+            ["addresses_customers_fk", "addresses_countries_fk"]
+        );
+        assert_eq!(fk_names(cat.fks_from("public", "customers")).len(), 0);
+        assert_eq!(fk_names(cat.fks_to("public", "nobody")).len(), 0);
+        assert_eq!(fk_names(cat.fks_to("nowhere", "customers")).len(), 0);
+
+        // A new answer replaces the schema's keys in both directions.
+        c.apply(&k, 0, fks("sales", Vec::new()));
+        let cat = Catalog::new(&c, &k, None);
+        assert_eq!(
+            fk_names(cat.fks_to("public", "customers")),
+            ["addresses_customers_fk"]
+        );
+        assert_eq!(fk_names(cat.fks_from("sales", "orders")).len(), 0);
+    }
+
+    #[test]
+    fn state_loaded_after_three_answers() {
+        let k = MetaKey::new("c", None);
+        let mut c = MetadataCache::default();
+        // Never asked: pending for the catalog, unknown for the cache.
+        assert_eq!(c.schema_state(&k, "public"), None);
+        assert_eq!(
+            Catalog::new(&c, &k, None).state("public"),
+            LoadState::Pending
+        );
+        c.set_schema_state(&k, "public", LoadState::Pending);
+        // Any order; each answer alone leaves it pending.
+        assert!(c.apply(&k, 0, columns("public", &[("t", &["a"])])));
+        assert_eq!(c.schema_state(&k, "public"), Some(&LoadState::Pending));
+        assert!(c.apply(&k, 0, fks("public", Vec::new())));
+        assert_eq!(c.schema_state(&k, "public"), Some(&LoadState::Pending));
+        assert!(c.apply(&k, 0, tables("public", &["t"])));
+        assert_eq!(c.schema_state(&k, "public"), Some(&LoadState::Loaded));
+        assert_eq!(
+            Catalog::new(&c, &k, None).state("public"),
+            LoadState::Loaded
+        );
+        // Other answers do not count.
+        c.set_schema_state(&k, "app", LoadState::Pending);
+        c.apply(&k, 0, tables("app", &["t"]));
+        c.apply(
+            &k,
+            0,
+            MetadataResponse::Schemas(vec![SchemaInfo { name: "app".into() }]),
+        );
+        c.apply(&k, 0, columns("other", &[("t", &["a"])]));
+        assert_eq!(c.schema_state(&k, "app"), Some(&LoadState::Pending));
+        // Failures and missing logins are the app's to set.
+        c.set_schema_state(&k, "app", LoadState::Failed("boom".into()));
+        c.set_schema_state(&k, "x", LoadState::NeedsLogin);
+        let cat = Catalog::new(&c, &k, None);
+        assert_eq!(cat.state("app"), LoadState::Failed("boom".into()));
+        assert_eq!(cat.state("x"), LoadState::NeedsLogin);
+    }
+
+    #[test]
+    fn catalog_columns_and_all_columns() {
+        let k = MetaKey::new("c", None);
+        let mut c = MetadataCache::default();
+        c.apply(&k, 0, MetadataResponse::SearchPath(vec!["public".into()]));
+        c.apply(
+            &k,
+            0,
+            MetadataResponse::Schemas(vec![
+                SchemaInfo {
+                    name: "public".into(),
+                },
+                SchemaInfo { name: "app".into() },
+            ]),
+        );
+        let mut part = table("public", "events_2024");
+        part.partition_of = Some("events".into());
+        c.apply(
+            &k,
+            0,
+            MetadataResponse::Tables {
+                schema: "public".into(),
+                tables: vec![table("public", "users"), table("public", "events"), part],
+            },
+        );
+        c.apply(
+            &k,
+            0,
+            columns(
+                "public",
+                &[
+                    ("events", &["ts"]),
+                    ("events_2024", &["ts"]),
+                    ("users", &["id", "name"]),
+                ],
+            ),
+        );
+        c.apply(&k, 0, tables("app", &["secrets"]));
+        c.apply(&k, 0, columns("app", &[("secrets", &["key"])]));
+
+        let cat = Catalog::new(&c, &k, None);
+        assert_eq!(cat.schemas().len(), 2);
+        assert_eq!(cat.tables("public").len(), 3);
+        assert!(cat.tables("nowhere").is_empty());
+        assert_eq!(column_names(cat.columns("public", "users")), ["id", "name"]);
+        assert!(cat.columns("public", "nobody").is_empty());
+        assert!(cat.columns("nowhere", "users").is_empty());
+        // Tables of the search path, in table order, without partitions.
+        let all: Vec<_> = cat
+            .all_columns()
+            .map(|(t, c)| format!("{}.{}", t.name, c.name))
+            .collect();
+        assert_eq!(all, ["users.id", "users.name", "events.ts"]);
+        assert_eq!(
+            column_names(c.columns(&k, "app", "secrets").unwrap()),
+            ["key"]
+        );
+        assert!(c.columns(&k, "app", "nobody").is_none());
     }
 }

@@ -727,7 +727,10 @@ fn exec_run(h: &SessionHandle, rx: &Events, run_id: u64, statements: &[&str]) ->
         run_id,
         statements: statements.iter().map(|s| s.to_string()).collect(),
     });
-    h.send(SessionCommand::LoadMetadata(MetadataRequest::Schemas));
+    h.send(SessionCommand::LoadMetadata {
+        generation: 0,
+        request: MetadataRequest::Schemas,
+    });
     let evs = collect_until(rx, |e| matches!(e, SessionEvent::Metadata { .. }), CONNECT);
     assert!(evs.iter().any(|e| is_end(e, run_id)), "{evs:?}");
     evs
