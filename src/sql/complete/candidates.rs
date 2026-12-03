@@ -103,6 +103,13 @@ pub struct Item {
     /// scope also has (`o.id`), or the schema of a table that a table of the
     /// same name earlier on the search path hides. `None` for the others.
     pub qualifier: Option<String>,
+    /// Whether [`Item::qualifier`] is the statement's own text (an alias or
+    /// table name as written, quotes included), inserted as it is; else it
+    /// is a catalog name, quoted for the dialect.
+    pub qualifier_written: bool,
+    /// For an alias or table of the statement: how the statement writes
+    /// it, quotes included, inserted as it is when no quote was opened.
+    pub written: Option<String>,
 }
 
 /// How far the metadata the context needs has loaded.
@@ -234,7 +241,10 @@ pub fn complete(req: &Request) -> Completion {
 ///
 /// - names (schemas, tables, views, columns, aliases) are spelled with
 ///   [`quote_ident`] for `d`, after their [`Item::qualifier`] and a dot when
-///   they have one (`o.id`, `"Pedido".id`); when the user opened a quote
+///   they have one (`o.id`, `"Pedido".id`); an alias or table of the
+///   statement, and a qualifier that is one, are written as the statement
+///   writes them ([`Item::written`], [`Item::qualifier_written`]: `O.id`
+///   after `FROM orders O`); when the user opened a quote
 ///   ([`Prefix::quote`](super::Prefix::quote)), the name is between that
 ///   quote, doubled inside, still after its qualifier (`"Ped|` →
 ///   `"Pedido"`, `"i|` → `o."id"`): the replaced bytes start at the quote;
@@ -274,11 +284,13 @@ pub fn render_insertion(item: &Item, ctx: &Context, d: Dialect, case: KeywordCas
         | ItemKind::View
         | ItemKind::Column
         | ItemKind::Alias => {
-            let name = match ctx.prefix.quote {
-                Some(q) => Cow::Owned(quote_with(&item.label, q)),
-                None => quote_ident(&item.label, d),
+            let name = match (ctx.prefix.quote, &item.written) {
+                (Some(q), _) => Cow::Owned(quote_with(&item.label, q)),
+                (None, Some(w)) => Cow::Borrowed(w.as_str()),
+                (None, None) => quote_ident(&item.label, d),
             };
             match &item.qualifier {
+                Some(qualifier) if item.qualifier_written => format!("{qualifier}.{name}"),
                 Some(qualifier) => format!("{}.{name}", quote_ident(qualifier, d)),
                 None => name.into_owned(),
             }
@@ -355,7 +367,13 @@ fn status(ctx: &Context, cat: &Catalog) -> MetaStatus {
         }
     }
     let mut status = MetaStatus::Ready;
-    for s in schemas {
+    // A schema the catalog does not list (once it lists them) never loads.
+    let known = |s: &str| {
+        !cat.schemas_listed()
+            || cat.search_path().iter().any(|p| p == s)
+            || cat.schemas().iter().any(|x| x.name == s)
+    };
+    for s in schemas.into_iter().filter(|s| known(s)) {
         let this = match cat.state(s) {
             LoadState::Loaded => MetaStatus::Ready,
             LoadState::Pending => MetaStatus::Loading,
@@ -413,9 +431,20 @@ enum Qualify<'s> {
     No,
     /// Always this name.
     By(&'s str),
+    /// A reference of the statement, written as it is there.
+    Written(&'s str),
     /// The table's schema when an earlier schema of the search path has a
     /// table of the same name.
     IfShadowed(&'s TableInfo),
+}
+
+/// The text a candidate carries for its insertion.
+#[derive(Clone, Copy)]
+enum Text<'s> {
+    /// What a JOIN item inserts.
+    Join(&'s str),
+    /// How the statement writes an alias or table it cites.
+    Written(&'s str),
 }
 
 /// A candidate that matched the prefix: borrowed, cheap to make by the
@@ -426,8 +455,9 @@ struct Cand<'s> {
     label: &'s str,
     detail: Detail<'s>,
     qualify: Qualify<'s>,
-    /// The text a JOIN item inserts.
-    text: Option<&'s str>,
+    /// The text a JOIN item inserts, or how the statement writes a
+    /// reference.
+    text: Option<Text<'s>>,
     /// Order of arrival, the last tie-break.
     seq: usize,
     /// A prefix of the label without case or, for [`Cand::word`], of the
@@ -504,7 +534,7 @@ impl<'s> Found<'s> {
         label: &'s str,
         detail: Detail<'s>,
         qualify: Qualify<'s>,
-        text: Option<&'s str>,
+        text: Option<Text<'s>>,
     ) {
         let Some(score) = self.matcher.score(label) else {
             return;
@@ -555,7 +585,7 @@ fn gather<'s>(req: &Request<'s>, joins: &'s [JoinSuggestion], f: &mut Found<'s>)
             &j.label,
             Detail::Text(&j.detail),
             Qualify::No,
-            Some(&j.text),
+            Some(Text::Join(&j.text)),
         );
     }
     match &ctx.kind {
@@ -781,6 +811,9 @@ fn in_scope<'s>(ctx: &'s Context, cat: Option<&Catalog<'s>>, f: &mut Found<'s>) 
     }
     for (i, t) in tables.iter().enumerate() {
         let name = reference(t);
+        // The reference as the statement writes it.
+        let written = (!t.written.is_empty()).then_some(t.written.as_str());
+        let as_written = written.map(Text::Written);
         match (&t.alias, &t.source) {
             (Some(alias), source) => {
                 let of = match source {
@@ -788,14 +821,37 @@ fn in_scope<'s>(ctx: &'s Context, cat: Option<&Catalog<'s>>, f: &mut Found<'s>) 
                     Source::Cte(name) => name,
                     Source::Subquery(_) => "",
                 };
-                f.add(Band::Scope, ItemKind::Alias, alias, Detail::Text(of));
+                let detail = Detail::Text(of);
+                f.add_full(
+                    Band::Scope,
+                    ItemKind::Alias,
+                    alias,
+                    detail,
+                    Qualify::No,
+                    as_written,
+                );
             }
             (None, Source::Table(r)) => {
-                let schema = r.schema.as_deref().unwrap_or_default();
-                f.add(Band::Scope, ItemKind::Table, &r.name, Detail::Text(schema));
+                let detail = Detail::Text(r.schema.as_deref().unwrap_or_default());
+                f.add_full(
+                    Band::Scope,
+                    ItemKind::Table,
+                    &r.name,
+                    detail,
+                    Qualify::No,
+                    as_written,
+                );
             }
             (None, Source::Cte(cte_name)) => {
-                f.add(Band::Scope, ItemKind::Table, cte_name, Detail::Text(CTE));
+                let detail = Detail::Text(CTE);
+                f.add_full(
+                    Band::Scope,
+                    ItemKind::Table,
+                    cte_name,
+                    detail,
+                    Qualify::No,
+                    as_written,
+                );
             }
             (None, Source::Subquery(_)) => {}
         }
@@ -808,10 +864,10 @@ fn in_scope<'s>(ctx: &'s Context, cat: Option<&Catalog<'s>>, f: &mut Found<'s>) 
                 .is_some_and(|of| of.iter().filter(|&&(_, l)| l <= t.level).nth(1).is_some())
         };
         for (col, detail) in own.each() {
-            let qualify = if !name.is_empty() && shared(col) {
-                Qualify::By(name)
-            } else {
-                Qualify::No
+            let qualify = match written {
+                _ if name.is_empty() || !shared(col) => Qualify::No,
+                Some(w) => Qualify::Written(w),
+                None => Qualify::By(name),
             };
             f.add_full(Band::Scope, ItemKind::Column, col, detail, qualify, None);
         }
@@ -919,12 +975,17 @@ fn item(c: Cand<'_>, req: &Request, matcher: &mut Matcher, folded: &str) -> Item
     };
     let qualifier = match c.qualify {
         Qualify::No => None,
-        Qualify::By(name) => Some(name.to_string()),
+        Qualify::By(name) | Qualify::Written(name) => Some(name.to_string()),
         Qualify::IfShadowed(t) => req
             .catalog
             .and_then(|cat| cat.resolve_table(None, &t.name))
             .is_some_and(|r| r.schema != t.schema || r.name != t.name)
             .then(|| t.schema.clone()),
+    };
+    let (text, written) = match c.text {
+        Some(Text::Join(t)) => (Some(t), None),
+        Some(Text::Written(w)) => (None, Some(w.to_string())),
+        None => (None, None),
     };
     let mut item = Item {
         label: c.label.to_string(),
@@ -936,8 +997,10 @@ fn item(c: Cand<'_>, req: &Request, matcher: &mut Matcher, folded: &str) -> Item
         },
         positions,
         qualifier,
+        qualifier_written: matches!(c.qualify, Qualify::Written(_)),
+        written,
     };
-    item.insertion = match c.text {
+    item.insertion = match text {
         Some(text) => Insertion::Text {
             text: text.to_string(),
             cursor: text.chars().count(),

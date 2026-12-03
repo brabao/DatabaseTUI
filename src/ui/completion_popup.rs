@@ -283,6 +283,8 @@ mod tests {
             },
             positions: positions.to_vec(),
             qualifier: None,
+            qualifier_written: false,
+            written: None,
         }
     }
 

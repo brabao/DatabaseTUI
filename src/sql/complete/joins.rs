@@ -29,7 +29,7 @@ pub struct JoinSuggestion {
 /// JOIN clauses for the foreign keys between the tables cited at the
 /// cursor's query level and any other table, in both directions and for
 /// self-references: `X x ON x.c1 = a.c1 AND …`, where `a` is the cited
-/// table's alias (or its name).
+/// table's alias (or its name), inserted as the statement writes it.
 ///
 /// The last cited table comes first; for each table, its own foreign keys
 /// ("from T to X") come before those that reference it ("from X to T"),
@@ -44,14 +44,14 @@ pub fn join_clauses(ctx: &Context, cat: &Catalog, d: Dialect) -> Vec<JoinSuggest
         let Some(t) = c.table else { continue };
         for fk in cat.fks_from(&t.schema, &t.name) {
             let x = End::to(fk);
-            out.extend(b.clause(&x, c.reference, &fk.from_columns, fk));
+            out.extend(b.clause(&x, &c.reference, &fk.from_columns, fk));
         }
         let mut to: Vec<&ForeignKey> = cat.fks_to(&t.schema, &t.name).collect();
         // The index of referencing schemas has no order of its own.
         to.sort_by(|a, b| a.from_schema.cmp(&b.from_schema));
         for fk in to {
             let x = End::from(fk);
-            out.extend(b.clause(&x, c.reference, &fk.to_columns, fk));
+            out.extend(b.clause(&x, &c.reference, &fk.to_columns, fk));
         }
     }
     out
@@ -84,9 +84,9 @@ pub fn on_conditions(ctx: &Context, cat: &Catalog, d: Dialect) -> Vec<JoinSugges
             .map(|fk| (fk, &fk.from_columns, &fk.to_columns));
         for (fk, left, right) in to_joined.chain(from_joined) {
             out.extend(on_condition(
-                joined.reference,
+                &joined.reference,
                 left,
-                c.reference,
+                &c.reference,
                 right,
                 fk,
                 d,
@@ -96,11 +96,39 @@ pub fn on_conditions(ctx: &Context, cat: &Catalog, d: Dialect) -> Vec<JoinSugges
     out
 }
 
+/// A name in a JOIN clause or `ON` condition: as it is, and how the
+/// statement writes it when it comes from the statement (inserted as it
+/// is), else quoted for the dialect.
+#[derive(Clone, Copy)]
+struct Name<'s> {
+    name: &'s str,
+    written: Option<&'s str>,
+}
+
+impl<'s> Name<'s> {
+    /// A name the clause makes up (an alias) or takes from the catalog.
+    fn new(name: &'s str) -> Self {
+        Name {
+            name,
+            written: None,
+        }
+    }
+
+    /// `self` for `d` (see [`spelled`]), as the statement writes it if
+    /// it does.
+    fn spelled(&self, d: Option<Dialect>) -> Cow<'s, str> {
+        match (d, self.written) {
+            (Some(_), Some(w)) => Cow::Borrowed(w),
+            _ => spelled(self.name, d),
+        }
+    }
+}
+
 /// A table cited at the cursor's query level.
 struct Cited<'c, 'a> {
-    /// What qualifies its columns: its alias or, without one, its name as
-    /// written.
-    reference: &'c str,
+    /// What qualifies its columns: its alias or, without one, its name,
+    /// with how the statement writes it.
+    reference: Name<'c>,
     /// The catalog's table it names; `None` for CTEs, subqueries and names
     /// the catalog does not know.
     table: Option<&'a TableInfo>,
@@ -119,7 +147,10 @@ fn cited<'c, 'a>(ctx: &'c Context, cat: &Catalog<'a>) -> Vec<Cited<'c, 'a>> {
     tables
         .into_iter()
         .map(|t| Cited {
-            reference: t.alias.as_deref().unwrap_or_else(|| source_name(&t.source)),
+            reference: Name {
+                name: t.alias.as_deref().unwrap_or_else(|| source_name(&t.source)),
+                written: (!t.written.is_empty()).then_some(t.written.as_str()),
+            },
             table: resolve(t, cat),
         })
         .collect()
@@ -207,7 +238,7 @@ impl<'c, 'a> Builder<'c, 'a> {
     fn clause(
         &self,
         x: &End,
-        reference: &str,
+        reference: &Name,
         columns: &[String],
         fk: &ForeignKey,
     ) -> Option<JoinSuggestion> {
@@ -221,7 +252,7 @@ impl<'c, 'a> Builder<'c, 'a> {
             .resolve_table(None, x.table)
             .is_none_or(|t| !x.is(t));
         let spell = |d: Option<Dialect>| {
-            let cond = condition(&alias, x.columns, reference, columns, d)?;
+            let cond = condition(&Name::new(&alias), x.columns, reference, columns, d)?;
             let table = spelled(x.table, d);
             let alias = spelled(&alias, d);
             Some(if qualify {
@@ -242,9 +273,9 @@ impl<'c, 'a> Builder<'c, 'a> {
 /// The `ON` condition of `fk` between `left` and `right` (see
 /// [`condition`]) as a suggestion.
 fn on_condition(
-    left: &str,
+    left: &Name,
     left_columns: &[String],
-    right: &str,
+    right: &Name,
     right_columns: &[String],
     fk: &ForeignKey,
     d: Dialect,
@@ -260,16 +291,16 @@ fn on_condition(
 /// with `None`); `None` when there are no columns or the two sides have
 /// different numbers of them (a malformed foreign key).
 fn condition(
-    left: &str,
+    left: &Name,
     left_columns: &[String],
-    right: &str,
+    right: &Name,
     right_columns: &[String],
     d: Option<Dialect>,
 ) -> Option<String> {
     if left_columns.len() != right_columns.len() {
         return None;
     }
-    let (left, right) = (spelled(left, d), spelled(right, d));
+    let (left, right) = (left.spelled(d), right.spelled(d));
     let terms: Vec<String> = left_columns
         .iter()
         .zip(right_columns)

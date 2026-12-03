@@ -135,6 +135,8 @@ mod tests {
             },
             positions: Vec::new(),
             qualifier: None,
+            qualifier_written: false,
+            written: None,
         }
     }
 
