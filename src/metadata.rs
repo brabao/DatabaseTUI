@@ -110,6 +110,12 @@ struct SchemaMeta {
     /// (position in `tables`, position in `columns`) of each table that is
     /// not a partition and has columns, in table order.
     table_columns: Vec<(usize, usize)>,
+    /// Each column name of the tables of `table_columns`, in order of first
+    /// appearance, with the (position in `table_columns`, position in that
+    /// table's columns) of every column so named, in table order. Column
+    /// names repeat across tables (`id`, `name`): completion scores each
+    /// name once.
+    column_names: Vec<(String, Vec<(usize, usize)>)>,
     /// Referencing table -> positions in `fks`.
     fks_by_from: HashMap<String, Vec<usize>>,
 }
@@ -151,7 +157,8 @@ impl SchemaMeta {
         self.arrived.fks = true;
     }
 
-    /// Rebuilds [`table_columns`](Self::table_columns).
+    /// Rebuilds [`table_columns`](Self::table_columns) and
+    /// [`column_names`](Self::column_names).
     fn pair_columns(&mut self) {
         let tables = self.tables.as_deref().unwrap_or_default();
         self.table_columns = tables
@@ -160,6 +167,19 @@ impl SchemaMeta {
             .filter(|(_, t)| t.partition_of.is_none())
             .filter_map(|(i, t)| Some((i, *self.columns_by_table.get(&t.name)?)))
             .collect();
+        let columns = self.columns.as_deref().unwrap_or_default();
+        let mut names: Vec<(String, Vec<(usize, usize)>)> = Vec::new();
+        let mut by_name: HashMap<&str, usize> = HashMap::new();
+        for (j, &(_, c)) in self.table_columns.iter().enumerate() {
+            for (k, col) in columns[c].columns.iter().enumerate() {
+                let n = *by_name.entry(&col.name).or_insert_with(|| {
+                    names.push((col.name.clone(), Vec::new()));
+                    names.len() - 1
+                });
+                names[n].1.push((j, k));
+            }
+        }
+        self.column_names = names;
     }
 
     fn columns_of(&self, table: &str) -> Option<&[ColumnInfo]> {
@@ -529,6 +549,50 @@ impl<'a> Catalog<'a> {
                     columns[c].columns.iter().map(move |col| (table, col))
                 })
             })
+    }
+
+    /// The same columns as [`all_columns`](Self::all_columns) grouped by
+    /// name: schema by schema in search path order, each column name of the
+    /// schema once (in order of first appearance) with every column so
+    /// named and its table, in table order. Built when the answers arrive,
+    /// so that a name shared by many tables is matched once.
+    pub fn column_names(&self) -> impl Iterator<Item = ColumnName<'a>> {
+        let this = *self;
+        self.search_path
+            .iter()
+            .filter_map(move |s| this.schema(s))
+            .flat_map(|s| {
+                s.column_names.iter().map(move |(name, at)| ColumnName {
+                    name,
+                    at,
+                    schema: s,
+                })
+            })
+    }
+}
+
+/// A column name of one schema and the columns so named (see
+/// [`Catalog::column_names`]).
+#[derive(Debug, Clone, Copy)]
+pub struct ColumnName<'a> {
+    /// The column name.
+    pub name: &'a str,
+    at: &'a [(usize, usize)],
+    schema: &'a SchemaMeta,
+}
+
+impl<'a> ColumnName<'a> {
+    /// The columns so named, with their tables, in table order.
+    pub fn columns(&self) -> impl Iterator<Item = (&'a TableInfo, &'a ColumnInfo)> {
+        let s = self.schema;
+        let tables = s.tables.as_deref().unwrap_or_default();
+        let columns = s.columns.as_deref().unwrap_or_default();
+        self.at.iter().map(move |&(j, k)| {
+            // Built from these lists by `pair_columns`, which runs whenever
+            // either changes: the positions are in range.
+            let (t, c) = s.table_columns[j];
+            (&tables[t], &columns[c].columns[k])
+        })
     }
 }
 
@@ -979,6 +1043,35 @@ mod tests {
             .map(|(t, c)| format!("{}.{}", t.name, c.name))
             .collect();
         assert_eq!(all, ["users.id", "users.name", "events.ts"]);
+        // The same, grouped by name.
+        c.apply(
+            &k,
+            0,
+            columns(
+                "public",
+                &[
+                    ("events", &["id", "ts"]),
+                    ("events_2024", &["id", "ts"]),
+                    ("users", &["id", "name"]),
+                ],
+            ),
+        );
+        let cat = Catalog::new(&c, &k, None);
+        let grouped: Vec<(&str, Vec<String>)> = cat
+            .column_names()
+            .map(|n| {
+                let at = n.columns().map(|(t, c)| format!("{}.{}", t.name, c.name));
+                (n.name, at.collect())
+            })
+            .collect();
+        assert_eq!(
+            grouped,
+            [
+                ("id", vec!["users.id".to_string(), "events.id".to_string()]),
+                ("name", vec!["users.name".to_string()]),
+                ("ts", vec!["events.ts".to_string()]),
+            ]
+        );
         assert_eq!(
             column_names(c.columns(&k, "app", "secrets").unwrap()),
             ["key"]

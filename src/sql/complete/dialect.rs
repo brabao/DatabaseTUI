@@ -1,13 +1,67 @@
-//! Dialect-specific spelling of names: when an identifier needs quotes and
-//! how to quote it.
+//! Dialect-specific rules: when an identifier needs quotes and how to
+//! quote it, the reserved words, and the keywords and built-in functions
+//! offered by completion.
 
 use std::borrow::Cow;
 
-use crate::sql::{is_keyword, Dialect};
+use crate::sql::Dialect;
+
+mod words;
+
+use self::words::{
+    GENERIC_FUNCTIONS, GENERIC_KEYWORDS, MYSQL_FUNCTIONS, MYSQL_KEYWORDS, MYSQL_RESERVED,
+    PG_FUNCTIONS, PG_KEYWORDS, PG_RESERVED, SQLITE_FUNCTIONS, SQLITE_KEYWORDS, SQLITE_RESERVED,
+};
+
+/// Longer than any reserved word.
+const MAX_RESERVED_LEN: usize = 32;
+
+/// Whether `word` is reserved in dialect `d`, without case: PostgreSQL's
+/// reserved key words, MySQL's (and MariaDB's) reserved words, SQLite's
+/// keywords; for [`Dialect::Generic`], those of PostgreSQL or MySQL. A
+/// reserved word needs quotes to be read as a name.
+pub fn is_reserved(word: &str, d: Dialect) -> bool {
+    // Not reserved: skip the allocation.
+    if word.len() > MAX_RESERVED_LEN {
+        return false;
+    }
+    let upper = word.to_ascii_uppercase();
+    let found = |list: &[&str]| list.binary_search(&upper.as_str()).is_ok();
+    match d {
+        Dialect::Postgres => found(PG_RESERVED),
+        Dialect::Mysql => found(MYSQL_RESERVED),
+        Dialect::Sqlite => found(SQLITE_RESERVED),
+        Dialect::Generic => found(PG_RESERVED) || found(MYSQL_RESERVED),
+    }
+}
+
+/// The keywords completion offers in dialect `d`, uppercase, some of
+/// several words (`GROUP BY`, `LEFT JOIN`): the clauses the analyzer knows,
+/// operators and the most used statements.
+pub fn keywords(d: Dialect) -> &'static [&'static str] {
+    match d {
+        Dialect::Generic => GENERIC_KEYWORDS,
+        Dialect::Postgres => PG_KEYWORDS,
+        Dialect::Mysql => MYSQL_KEYWORDS,
+        Dialect::Sqlite => SQLITE_KEYWORDS,
+    }
+}
+
+/// The built-in functions completion offers in dialect `d`, as (name,
+/// arguments): aggregates, text, date, JSON, conditionals and window
+/// functions.
+pub fn functions(d: Dialect) -> &'static [(&'static str, &'static str)] {
+    match d {
+        Dialect::Generic => GENERIC_FUNCTIONS,
+        Dialect::Postgres => PG_FUNCTIONS,
+        Dialect::Mysql => MYSQL_FUNCTIONS,
+        Dialect::Sqlite => SQLITE_FUNCTIONS,
+    }
+}
 
 /// Whether `name` needs quotes in dialect `d` to be read back as itself:
-/// when it is empty, starts with a digit, is a reserved word of the lexer or
-/// has a character outside `[a-z0-9_]`. Uppercase letters need quotes in
+/// when it is empty, starts with a digit, is reserved in `d` (see
+/// [`is_reserved`]) or has a character outside `[a-z0-9_]`. Uppercase letters need quotes in
 /// [`Dialect::Postgres`] and [`Dialect::Generic`] (which fold unquoted
 /// names), not in [`Dialect::Mysql`] nor [`Dialect::Sqlite`].
 pub fn needs_quotes(name: &str, d: Dialect) -> bool {
@@ -21,7 +75,7 @@ pub fn needs_quotes(name: &str, d: Dialect) -> bool {
     match name.as_bytes().first() {
         None => true,
         Some(b) if b.is_ascii_digit() => true,
-        _ => !name.bytes().all(plain) || is_keyword(name),
+        _ => !name.bytes().all(plain) || is_reserved(name, d),
     }
 }
 
@@ -37,6 +91,12 @@ pub fn quote_ident(name: &str, d: Dialect) -> Cow<'_, str> {
         Dialect::Mysql => '`',
         Dialect::Postgres | Dialect::Sqlite | Dialect::Generic => '"',
     };
+    Cow::Owned(quote_with(name, quote))
+}
+
+/// `name` between `quote`, with `quote` doubled inside, whether or not it
+/// needs quotes.
+pub fn quote_with(name: &str, quote: char) -> String {
     let mut s = String::with_capacity(name.len() + 2);
     s.push(quote);
     for c in name.chars() {
@@ -46,7 +106,7 @@ pub fn quote_ident(name: &str, d: Dialect) -> Cow<'_, str> {
         s.push(c);
     }
     s.push(quote);
-    Cow::Owned(s)
+    s
 }
 
 #[cfg(test)]
@@ -98,5 +158,134 @@ mod tests {
         assert!(needs_quotes("Pedido", Dialect::Generic));
         assert!(!needs_quotes("Pedido", Dialect::Mysql));
         assert!(!needs_quotes("Pedido", Dialect::Sqlite));
+    }
+
+    const ALL: [Dialect; 4] = [
+        Dialect::Generic,
+        Dialect::Postgres,
+        Dialect::Mysql,
+        Dialect::Sqlite,
+    ];
+
+    #[test]
+    fn reserved_words_per_dialect() {
+        // PostgreSQL reserves `user`; MySQL does not.
+        assert_eq!(quote_ident("user", Dialect::Postgres), "\"user\"");
+        assert_eq!(quote_ident("USER", Dialect::Mysql), "USER");
+        assert_eq!(quote_ident("user", Dialect::Mysql), "user");
+        // MySQL reserves `rank`; PostgreSQL does not.
+        assert_eq!(quote_ident("rank", Dialect::Mysql), "`rank`");
+        assert_eq!(quote_ident("rank", Dialect::Postgres), "rank");
+        // Generic is the union of both.
+        assert_eq!(quote_ident("user", Dialect::Generic), "\"user\"");
+        assert_eq!(quote_ident("rank", Dialect::Generic), "\"rank\"");
+        // SQLite reserves its own keywords (`glob`, `pragma`).
+        assert_eq!(quote_ident("glob", Dialect::Sqlite), "\"glob\"");
+        assert_eq!(quote_ident("glob", Dialect::Postgres), "glob");
+        // The lexer's keywords that no dialect reserves need no quotes.
+        assert_eq!(quote_ident("truncate", Dialect::Postgres), "truncate");
+        assert_eq!(quote_ident("key", Dialect::Postgres), "key");
+        assert_eq!(quote_ident("key", Dialect::Mysql), "`key`");
+        for w in [
+            "analyse",
+            "lateral",
+            "only",
+            "both",
+            "current_user",
+            "limit",
+        ] {
+            assert!(is_reserved(w, Dialect::Postgres), "{w}");
+        }
+        for w in [
+            "groups",
+            "lock",
+            "read",
+            "condition",
+            "usage",
+            "use",
+            "xor",
+            "div",
+            "mod",
+            "index",
+        ] {
+            assert!(is_reserved(w, Dialect::Mysql), "{w}");
+        }
+        for d in ALL {
+            assert!(is_reserved("Order", d), "{d:?}");
+            assert!(!is_reserved("customers", d), "{d:?}");
+        }
+    }
+
+    #[test]
+    fn reserved_lists_are_sorted_uppercase() {
+        for list in [PG_RESERVED, MYSQL_RESERVED, SQLITE_RESERVED] {
+            assert!(list.windows(2).all(|w| w[0] < w[1]), "{:?}", list);
+            assert!(list.iter().all(|w| *w == w.to_ascii_uppercase()));
+            assert!(list.iter().all(|w| w.len() <= MAX_RESERVED_LEN));
+        }
+    }
+
+    #[test]
+    fn keyword_and_function_lists() {
+        for d in ALL {
+            let kw = keywords(d);
+            for clause in [
+                "SELECT",
+                "FROM",
+                "WHERE",
+                "GROUP BY",
+                "ORDER BY",
+                "HAVING",
+                "JOIN",
+                "LEFT JOIN",
+                "ON",
+                "INSERT INTO",
+                "VALUES",
+                "UPDATE",
+                "SET",
+                "DELETE FROM",
+                "WITH",
+                "UNION",
+                "LIMIT",
+                "CASE",
+                "WHEN",
+                "THEN",
+                "ELSE",
+                "END",
+                "AND",
+                "OR",
+                "NOT",
+                "NULL",
+            ] {
+                assert!(kw.contains(&clause), "{clause} ({d:?})");
+            }
+            let mut sorted = kw.to_vec();
+            sorted.sort_unstable();
+            sorted.dedup();
+            assert_eq!(sorted.len(), kw.len(), "duplicate keyword ({d:?})");
+
+            let f = functions(d);
+            assert!(f.len() >= 40, "{} functions ({d:?})", f.len());
+            for name in [
+                "count", "sum", "avg", "min", "max", "coalesce", "lower", "upper",
+            ] {
+                assert!(f.iter().any(|(n, _)| *n == name), "{name} ({d:?})");
+            }
+            let mut names: Vec<&str> = f.iter().map(|(n, _)| *n).collect();
+            names.sort_unstable();
+            names.dedup();
+            assert_eq!(names.len(), f.len(), "duplicate function ({d:?})");
+            assert!(f.iter().all(|(n, d)| !n.is_empty() && !d.is_empty()));
+        }
+        assert!(keywords(Dialect::Postgres).contains(&"ILIKE"));
+        assert!(functions(Dialect::Postgres)
+            .iter()
+            .any(|(n, _)| *n == "jsonb_build_object"));
+        assert!(functions(Dialect::Mysql)
+            .iter()
+            .any(|(n, _)| *n == "group_concat"));
+        assert!(functions(Dialect::Sqlite)
+            .iter()
+            .any(|(n, _)| *n == "strftime"));
     }
 }
