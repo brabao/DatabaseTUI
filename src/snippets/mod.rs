@@ -24,7 +24,7 @@ pub struct Placeholder {
     /// placeholders may share an index (mirrors).
     pub index: u32,
     /// The placeholder's span in **chars** of the expanded text; empty when it
-    /// has no default.
+    /// has no default. A mirror's span covers the copy of the primary's text.
     pub range: Range<usize>,
 }
 
@@ -58,7 +58,8 @@ impl std::error::Error for SnippetError {}
 impl SnippetBody {
     /// Prepares the body for insertion at a line indented by `indent`: every
     /// line after the first is prefixed with `indent` and each `\t` becomes
-    /// `unit`. The placeholder ranges are recomputed.
+    /// `unit`. Blank lines get no indent. The placeholder ranges are
+    /// recomputed.
     pub fn instantiate(&self, indent: &str, unit: &str) -> SnippetBody {
         let chars: Vec<char> = self.text.chars().collect();
         let mut text = String::new();
@@ -67,7 +68,7 @@ impl SnippetBody {
         let mut map = Vec::with_capacity(chars.len() + 1);
         let mut line_start = false;
         for &c in &chars {
-            if line_start {
+            if line_start && c != '\n' {
                 text.push_str(indent);
                 len += indent.chars().count();
             }
@@ -132,7 +133,7 @@ mod tests {
         let out = cte.body.instantiate("  ", "    ");
         assert_eq!(
             out.text,
-            "WITH name AS (\n      SELECT 1\n  )\n  SELECT *\n  FROM ;"
+            "WITH name AS (\n      SELECT 1\n  )\n  SELECT *\n  FROM name;"
         );
         let word = |p: &Placeholder| -> String {
             out.text
@@ -147,12 +148,18 @@ mod tests {
         assert_eq!(word(all(1)[0]), "name");
         assert_eq!(word(all(2)[0]), "SELECT 1");
         assert_eq!(word(all(3)[0]), "*");
-        // The mirror of `$1` is empty, right after `FROM `; `$0` is last.
-        let mirror = all(1)[1];
-        assert_eq!(mirror.range.len(), 0);
+        // The mirror of `$1` copies `name`, right after `FROM `; `$0` is last.
         let end = out.text.chars().count();
-        assert_eq!(mirror.range.start, end - 1);
+        assert_eq!(word(all(1)[1]), "name");
+        assert_eq!(all(1)[1].range, end - 5..end - 1);
         assert_eq!(all(0)[0].range, end - 1..end - 1);
+    }
+
+    #[test]
+    fn instantiate_does_not_indent_blank_lines() {
+        let body = parse_body("a\n\nb\n").unwrap();
+        let out = body.instantiate("  ", "    ");
+        assert_eq!(out.text, "a\n\n  b\n");
     }
 
     #[test]
