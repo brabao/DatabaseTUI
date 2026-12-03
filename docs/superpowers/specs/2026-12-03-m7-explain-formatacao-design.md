@@ -1,7 +1,7 @@
 # M7 — EXPLAIN e formatação — Design
 
 Data: 2026-12-03
-Status: rascunho para aprovação
+Status: aprovado (2026-12-03)
 Spec geral: `docs/superpowers/specs/2026-11-28-databasetui-design.md` (§7.14, 7.15, 8)
 Roteiro: `docs/superpowers/plans/2026-11-28-roadmap.md` (linha M7)
 Pendências incluídas: itens de `2026-11-28-m1-followups.md`,
