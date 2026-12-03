@@ -7,6 +7,9 @@
 //! description = "optional"
 //! dialects = ["postgres"]   # optional: postgres, mysql, sqlite
 //! ```
+//!
+//! A user snippet replaces the built-in with the same prefix only for the
+//! dialects it applies to; later user snippets win over earlier ones.
 
 use std::path::Path;
 
@@ -91,8 +94,6 @@ fn parse_file(text: &str) -> Result<Vec<Snippet>, Problem> {
             })?;
             dialects.push(parsed);
         }
-        // The last definition of a prefix wins.
-        out.retain(|s| s.prefix != entry.prefix);
         out.push(Snippet {
             prefix: entry.prefix,
             description: entry.description,
@@ -134,20 +135,24 @@ impl SnippetStore {
     }
 
     fn merged(user: Vec<Snippet>) -> SnippetStore {
-        let mut snippets: Vec<Snippet> = builtins()
-            .into_iter()
-            .filter(|b| !user.iter().any(|u| u.prefix == b.prefix))
-            .collect();
+        let mut snippets = builtins();
         snippets.extend(user);
         SnippetStore { snippets }
     }
 
-    /// The snippets offered for dialect `d`, built-ins first.
+    /// The snippets offered for dialect `d`, built-ins first. Per prefix, the
+    /// last user snippet that applies to `d` wins; the built-in is used only
+    /// when no user snippet applies.
     pub fn for_dialect(&self, d: Dialect) -> impl Iterator<Item = &Snippet> {
-        self.snippets.iter().filter(move |s| s.applies_to(d))
+        self.snippets.iter().enumerate().filter_map(move |(i, s)| {
+            let overridden = self.snippets[i + 1..]
+                .iter()
+                .any(|o| !o.builtin && o.prefix == s.prefix && o.applies_to(d));
+            (s.applies_to(d) && !overridden).then_some(s)
+        })
     }
 
-    /// The snippet with exactly this `prefix` that applies to `d`.
+    /// The snippet with exactly this `prefix` offered for `d`.
     pub fn get(&self, prefix: &str, d: Dialect) -> Option<&Snippet> {
         self.for_dialect(d).find(|s| s.prefix == prefix)
     }
@@ -225,7 +230,59 @@ dialects = ["postgres", "sqlite"]
         assert!(s.get("pg", Dialect::Generic).is_some());
         // Other built-ins remain.
         assert!(s.get("ins", Dialect::Mysql).unwrap().builtin);
-        assert_eq!(s.snippets.len(), builtins().len() + 1);
+        assert_eq!(s.snippets.len(), builtins().len() + 3);
+    }
+
+    #[test]
+    fn user_snippet_overrides_per_dialect() {
+        let (s, warn) = load(
+            r#"
+[[snippet]]
+prefix = "sel"
+body = "SELECT mine"
+dialects = ["postgres"]
+"#,
+        );
+        assert!(warn.is_none(), "{warn:?}");
+        // Postgres gets the user's `sel`, once.
+        let pg: Vec<_> = s
+            .for_dialect(Dialect::Postgres)
+            .filter(|x| x.prefix == "sel")
+            .collect();
+        assert_eq!(pg.len(), 1);
+        assert!(!pg[0].builtin);
+        assert_eq!(
+            s.get("sel", Dialect::Postgres).unwrap().body.text,
+            "SELECT mine"
+        );
+        // MySQL still gets the built-in.
+        let my: Vec<_> = s
+            .for_dialect(Dialect::Mysql)
+            .filter(|x| x.prefix == "sel")
+            .collect();
+        assert_eq!(my.len(), 1);
+        assert!(my[0].builtin);
+        assert!(s.get("sel", Dialect::Mysql).unwrap().builtin);
+    }
+
+    #[test]
+    fn last_applicable_user_snippet_wins() {
+        let (s, _) = load(
+            r#"
+[[snippet]]
+prefix = "x"
+body = "one"
+dialects = ["postgres"]
+
+[[snippet]]
+prefix = "x"
+body = "two"
+dialects = ["mysql"]
+"#,
+        );
+        assert_eq!(s.get("x", Dialect::Postgres).unwrap().body.text, "one");
+        assert_eq!(s.get("x", Dialect::Mysql).unwrap().body.text, "two");
+        assert!(s.get("x", Dialect::Sqlite).is_none());
     }
 
     #[test]

@@ -4,23 +4,39 @@
 //! placeholders) and `$0`; `\$`, `\}` and `\\` are escapes. A `$` followed by
 //! anything else is literal.
 
+use std::collections::HashMap;
+use std::ops::Range;
+
 use super::{Placeholder, SnippetBody, SnippetError};
 use crate::i18n::{tr, Msg};
 
 /// Parses a snippet body into its expanded text and placeholders.
 ///
-/// A mirror (a number used again without a default) starts empty. When the
-/// body has no `$0`, one is appended at the end of the text.
+/// A mirror (a bare `$N` or `${N}` of an index that has a default somewhere)
+/// expands to the plain text of the first occurrence with a default, which
+/// may come later in the body; it holds no tab stops of its own. A mirror
+/// inside its own default, and an index with no default at all, stay empty.
+/// When the body has no `$0`, one is appended at the end of the text.
 pub fn parse_body(src: &str) -> Result<SnippetBody, SnippetError> {
-    let mut p = Parser {
-        chars: src.chars().collect(),
-        pos: 0,
-        line: 1,
-        len: 0,
-        text: String::new(),
-        placeholders: Vec::new(),
-    };
-    p.sequence(None)?;
+    // Pass 1 (mirrors empty) finds each index's primary text; pass 2 uses it.
+    let first = run(src, HashMap::new())?;
+    let mut primaries: HashMap<u32, Range<usize>> = HashMap::new();
+    for (index, range) in &first.defaulted {
+        let best = primaries.entry(*index).or_insert_with(|| range.clone());
+        if (range.start, std::cmp::Reverse(range.end)) < (best.start, std::cmp::Reverse(best.end)) {
+            *best = range.clone();
+        }
+    }
+    let primaries = primaries
+        .into_iter()
+        .map(|(index, r)| {
+            (
+                index,
+                first.text.chars().skip(r.start).take(r.len()).collect(),
+            )
+        })
+        .collect();
+    let p = run(src, primaries)?;
     let mut placeholders = p.placeholders;
     // Stable: equal starts keep the enclosing placeholder (the longer) first.
     placeholders.sort_by(|a, b| {
@@ -41,6 +57,21 @@ pub fn parse_body(src: &str) -> Result<SnippetBody, SnippetError> {
     })
 }
 
+fn run(src: &str, primaries: HashMap<u32, String>) -> Result<Parser, SnippetError> {
+    let mut p = Parser {
+        chars: src.chars().collect(),
+        pos: 0,
+        line: 1,
+        len: 0,
+        text: String::new(),
+        placeholders: Vec::new(),
+        defaulted: Vec::new(),
+        primaries,
+    };
+    p.sequence(None)?;
+    Ok(p)
+}
+
 struct Parser {
     chars: Vec<char>,
     pos: usize,
@@ -49,6 +80,10 @@ struct Parser {
     len: usize,
     text: String,
     placeholders: Vec<Placeholder>,
+    /// Every placeholder written with a `:default`, in the order they close.
+    defaulted: Vec<(u32, Range<usize>)>,
+    /// Plain text of each index's primary occurrence, for mirrors.
+    primaries: HashMap<u32, String>,
 }
 
 impl Parser {
@@ -68,6 +103,18 @@ impl Parser {
     fn emit(&mut self, c: char) {
         self.text.push(c);
         self.len += 1;
+    }
+
+    /// A bare `$N` / `${N}`: a placeholder holding the primary's text, if any.
+    fn mirror(&mut self, index: u32) {
+        let at = self.len;
+        if let Some(text) = self.primaries.get(&index).cloned() {
+            text.chars().for_each(|c| self.emit(c));
+        }
+        self.placeholders.push(Placeholder {
+            index,
+            range: at..self.len,
+        });
     }
 
     fn error(&self, line: usize, msg: Msg) -> SnippetError {
@@ -103,14 +150,10 @@ impl Parser {
                 }
                 '$' if self.peek(1).is_some_and(|d| d.is_ascii_digit()) => {
                     self.bump();
-                    let at = self.len;
                     let index = self
                         .number()
                         .ok_or_else(|| self.error(self.line, Msg::SnippetBadPlaceholder))?;
-                    self.placeholders.push(Placeholder {
-                        index,
-                        range: at..at,
-                    });
+                    self.mirror(index);
                 }
                 '$' if self.peek(1) == Some('{') => self.braced()?,
                 _ => {
@@ -145,15 +188,13 @@ impl Parser {
             .ok_or_else(|| self.error(line, Msg::SnippetBadPlaceholder))?;
         match self.bump() {
             Some('}') => {
-                self.placeholders.push(Placeholder {
-                    index,
-                    range: self.len..self.len,
-                });
+                self.mirror(index);
                 Ok(())
             }
             Some(':') => {
                 let start = self.len;
                 self.sequence(Some(line))?;
+                self.defaulted.push((index, start..self.len));
                 self.placeholders.push(Placeholder {
                     index,
                     range: start..self.len,
@@ -195,12 +236,26 @@ mod tests {
     #[test]
     fn nested_and_mirrors() {
         let b = parse_body("${1:a ${2:b}} $1").unwrap();
-        // A mirror has no default of its own: it starts empty.
-        assert_eq!(b.text, "a b ");
+        // The mirror copies the primary's plain text and holds no tab stops.
+        assert_eq!(b.text, "a b a b");
         assert_eq!(
             b.placeholders,
-            vec![ph(1, 0..3), ph(2, 2..3), ph(1, 4..4), ph(0, 4..4)]
+            vec![ph(1, 0..3), ph(2, 2..3), ph(1, 4..7), ph(0, 7..7)]
         );
+    }
+
+    #[test]
+    fn mirror_before_primary() {
+        let b = parse_body("$1 ${1:x}").unwrap();
+        assert_eq!(b.text, "x x");
+        assert_eq!(b.placeholders, vec![ph(1, 0..1), ph(1, 2..3), ph(0, 3..3)]);
+    }
+
+    #[test]
+    fn mirror_copies_by_chars() {
+        let b = parse_body("${1:wörld} $1").unwrap();
+        assert_eq!(b.text, "wörld wörld");
+        assert_eq!(b.placeholders[1], ph(1, 6..11));
     }
 
     #[test]

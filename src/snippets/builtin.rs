@@ -76,17 +76,13 @@ pub(super) const SOURCES: &[(&str, &str, Msg)] = &[
 pub fn builtins() -> Vec<Snippet> {
     SOURCES
         .iter()
-        .filter_map(|(prefix, body, desc)| {
-            // The bodies are constants checked by `all_builtins_parse`; one
-            // that failed to parse would simply be missing.
-            let body = parse_body(body).ok()?;
-            Some(Snippet {
-                prefix: (*prefix).to_string(),
-                description: tr(*desc).to_string(),
-                body,
-                dialects: Vec::new(),
-                builtin: true,
-            })
+        .map(|(prefix, body, desc)| Snippet {
+            prefix: (*prefix).to_string(),
+            description: tr(*desc).to_string(),
+            // The bodies are checked constants, covered by `all_builtins_parse`.
+            body: parse_body(body).expect("built-in snippet body must parse"),
+            dialects: Vec::new(),
+            builtin: true,
         })
         .collect()
 }
@@ -113,7 +109,7 @@ mod tests {
             assert_eq!(parse_body(&source(&s.prefix)).as_ref(), Ok(&s.body));
         }
         for l in [Locale::En, Locale::PtBr] {
-            for (_, msg) in SOURCES.iter().map(|(p, _, m)| (p, m)) {
+            for (_, _, msg) in SOURCES {
                 assert!(!text(l, *msg).is_empty());
             }
         }
