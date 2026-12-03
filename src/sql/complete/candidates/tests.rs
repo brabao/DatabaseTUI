@@ -287,16 +287,14 @@ fn text(i: &Item) -> &str {
 }
 
 /// `src` (with `|` at the cursor) after accepting `insertion` as the editor
-/// does: replacing `prefix.start..cursor` (`Enter`) or
-/// `prefix.start..prefix.word_end` (`Tab`).
+/// does: replacing [`replace_range`].
 fn accept(src: &str, d: Dialect, insertion: &Insertion, tab: bool) -> String {
     let (sql, cursor) = split(src);
-    let p = analyze(&sql, cursor, d).prefix;
-    let end = if tab { p.word_end } else { cursor };
+    let range = replace_range(&analyze(&sql, cursor, d), tab);
     let Insertion::Text { text, .. } = insertion else {
         panic!("not a text insertion: {insertion:?}");
     };
-    format!("{}{}{}", &sql[..p.start], text, &sql[end..])
+    format!("{}{}{}", &sql[..range.start], text, &sql[range.end..])
 }
 
 #[test]
@@ -490,6 +488,72 @@ fn all_columns_need_two_chars() {
     // With a table in scope, only its columns.
     let c = e.run("SELECT na| FROM orders", PG);
     assert!(!of_kind(&c, ItemKind::Column).contains(&"name"));
+}
+
+#[test]
+fn all_columns_match_by_word_start() {
+    let e = Env::new(
+        &[
+            tbl(
+                "public.a",
+                &[
+                    ("account_customer", "int4"),
+                    ("customer_id", "int4"),
+                    ("cxu", "int4"),
+                    ("Customer Name", "text"),
+                ],
+            ),
+            tbl("public.b", &[("cust", "int4"), ("customerId", "int4")]),
+            tbl(
+                "public.c",
+                &[("customer_id", "int8"), ("AçãoCurta", "text")],
+            ),
+        ],
+        &[],
+    );
+    let c = e.run("SELECT cu|", PG);
+    let cols: Vec<(&str, &str)> = c
+        .items
+        .iter()
+        .filter(|i| i.kind == ItemKind::Column)
+        .map(|i| (i.label.as_str(), i.detail.as_str()))
+        .collect();
+    // The whole name first, then shorter, then alphabetical; no fuzzy match
+    // (`cxu`).
+    assert_eq!(
+        cols,
+        [
+            ("cust", "int4 · b"),
+            ("customerId", "int4 · b"),
+            ("customer_id", "int4 · a"),
+            ("customer_id", "int8 · c"),
+            ("Customer Name", "text · a"),
+            ("AçãoCurta", "text · c"),
+            ("account_customer", "int4 · a"),
+        ]
+    );
+    let positions = |label: &str| find(&c, label, ItemKind::Column).positions.clone();
+    assert_eq!(positions("account_customer"), [8, 9]);
+    assert_eq!(positions("customer_id"), [0, 1]);
+    assert_eq!(positions("AçãoCurta"), [4, 5]);
+    // Folded: case and accents.
+    let c = e.run("SELECT ACAO|", PG);
+    assert_eq!(of_kind(&c, ItemKind::Column), ["AçãoCurta"]);
+    let c = e.run("SELECT name|", PG);
+    assert_eq!(of_kind(&c, ItemKind::Column), ["Customer Name"]);
+    let c = e.run("SELECT id|", PG);
+    assert_eq!(
+        of_kind(&c, ItemKind::Column),
+        ["customerId", "customer_id", "customer_id"]
+    );
+    assert_eq!(
+        c.items
+            .iter()
+            .find(|i| i.label == "customerId")
+            .unwrap()
+            .positions,
+        [8, 9]
+    );
 }
 
 #[test]
@@ -702,6 +766,31 @@ fn status_reflects_schema_state() {
     let c = e.run("SELECT * FROM other.|", PG);
     assert_eq!(c.status, MetaStatus::Loading);
     assert!(c.items.is_empty());
+    // The schema of a scope table cited by alias, and of an INSERT's target.
+    e.cache
+        .set_schema_state(&e.key, "public", LoadState::Loaded);
+    e.cache
+        .set_schema_state(&e.key, "billing", LoadState::Pending);
+    assert_eq!(
+        e.run("SELECT o.| FROM orders o", PG).status,
+        MetaStatus::Ready
+    );
+    let c = e.run("SELECT b.| FROM billing.invoices b", PG);
+    assert_eq!(c.status, MetaStatus::Loading);
+    assert!(labels(&c).contains(&"amount"));
+    let c = e.run("SELECT billing.invoices.| FROM billing.invoices", PG);
+    assert_eq!(c.status, MetaStatus::Loading);
+    let c = e.run("INSERT INTO billing.invoices (|", PG);
+    assert_eq!(c.status, MetaStatus::Loading);
+    assert!(labels(&c).contains(&"amount"));
+    let c = e.run("INSERT INTO customers (|", PG);
+    assert_eq!(c.status, MetaStatus::Ready);
+    e.cache
+        .set_schema_state(&e.key, "public", LoadState::Pending);
+    assert_eq!(
+        e.run("INSERT INTO customers (|", PG).status,
+        MetaStatus::Loading
+    );
 
     // Without a catalog: keywords, functions and snippets.
     let c = run_without_catalog("SELECT cou|", PG);
@@ -777,4 +866,103 @@ fn shadowed_tables_are_qualified() {
     );
     let c = e.run("SELECT * FROM pay|", PG);
     assert_eq!(text(find(&c, "payments", ItemKind::Table)), "payments");
+
+    // Inside an opened quote the qualifier stays, before the quoted name.
+    let src = "SELECT * FROM \"inv|";
+    let c = e.run(src, PG);
+    let texts: Vec<&str> = c
+        .items
+        .iter()
+        .filter(|i| i.label == "invoices")
+        .map(text)
+        .collect();
+    assert_eq!(texts, ["\"invoices\"", "billing.\"invoices\""]);
+    let billing = c
+        .items
+        .iter()
+        .find(|i| i.qualifier.as_deref() == Some("billing"))
+        .expect("billing.invoices");
+    assert_eq!(
+        accept(src, PG, &billing.insertion, false),
+        "SELECT * FROM billing.\"invoices\""
+    );
+}
+
+#[test]
+fn quoted_prefix_keeps_qualifier() {
+    let e = Env::fixture();
+    let src = "SELECT \"i| FROM orders o, customers c";
+    let c = e.run(src, PG);
+    let ids: Vec<&str> = c
+        .items
+        .iter()
+        .filter(|i| i.label == "id")
+        .map(text)
+        .collect();
+    assert_eq!(ids, ["o.\"id\"", "c.\"id\""]);
+    let o = c.items.iter().find(|i| i.label == "id").expect("o.id");
+    assert_eq!(
+        accept(src, PG, &o.insertion, false),
+        "SELECT o.\"id\" FROM orders o, customers c"
+    );
+    // A qualifier that needs quotes is quoted for the dialect.
+    let c = e.run("SELECT * FROM orders, `order` WHERE `i|", MY);
+    let ids: Vec<&str> = c
+        .items
+        .iter()
+        .filter(|i| i.label == "id")
+        .map(text)
+        .collect();
+    assert_eq!(ids, ["orders.`id`", "`order`.`id`"]);
+}
+
+#[test]
+fn enter_inside_closed_quote_replaces_the_name() {
+    let e = Env::fixture();
+    for (src, want) in [
+        ("SELECT * FROM \"Ped|\"", "SELECT * FROM \"Pedido\""),
+        ("SELECT * FROM \"Ped|ido\" p", "SELECT * FROM \"Pedido\" p"),
+        ("SELECT * FROM \"Pedido\"|", "SELECT * FROM \"Pedido\""),
+    ] {
+        let c = e.run(src, PG);
+        let p = find(&c, "Pedido", ItemKind::Table);
+        for tab in [false, true] {
+            assert_eq!(accept(src, PG, &p.insertion, tab), want, "{src} tab={tab}");
+        }
+    }
+    // An open quote: `Enter` replaces up to the cursor, `Tab` to the end
+    // of the name.
+    let src = "SELECT * FROM \"Ped|ido";
+    let c = e.run(src, PG);
+    let p = find(&c, "Pedido", ItemKind::Table);
+    assert_eq!(
+        accept(src, PG, &p.insertion, false),
+        "SELECT * FROM \"Pedido\"ido"
+    );
+    assert_eq!(
+        accept(src, PG, &p.insertion, true),
+        "SELECT * FROM \"Pedido\""
+    );
+}
+
+#[test]
+fn replace_ranges() {
+    // (source, Enter range, Tab range) in bytes of the source without `|`.
+    for (src, enter, tab) in [
+        ("SELECT * FROM ord|", 14..17, 14..17),
+        ("SELECT cust|omer_id FROM t", 7..11, 7..18),
+        ("SELECT |", 7..7, 7..7),
+        ("SELECT \"Ped|", 7..11, 7..11),
+        ("SELECT \"Ped|ido", 7..11, 7..14),
+        ("SELECT \"Ped|ido\" FROM t", 7..15, 7..15),
+        ("SELECT \"Ped|\"", 7..12, 7..12),
+        ("SELECT \"Pedido\"|", 7..15, 7..15),
+        ("SELECT \"a\"\"b|", 7..12, 7..12),
+        ("SELECT \"a\"\"|b", 7..11, 7..12),
+        ("SELECT o.\"Ped|", 9..13, 9..13),
+    ] {
+        let c = ctx(src, PG);
+        assert_eq!(replace_range(&c, false), enter, "Enter in {src}");
+        assert_eq!(replace_range(&c, true), tab, "Tab in {src}");
+    }
 }

@@ -95,7 +95,7 @@ impl Arrived {
 }
 
 /// What is cached about one schema, with the lookup indexes built from it
-/// (rebuilt whenever an answer replaces the data, never on read).
+/// (rebuilt whenever an answer changes the data, never on read).
 #[derive(Debug, Default)]
 struct SchemaMeta {
     tables: Option<Vec<TableInfo>>,
@@ -110,18 +110,130 @@ struct SchemaMeta {
     /// (position in `tables`, position in `columns`) of each table that is
     /// not a partition and has columns, in table order.
     table_columns: Vec<(usize, usize)>,
-    /// Each column name of the tables of `table_columns`, in order of first
-    /// appearance, with the (position in `table_columns`, position in that
-    /// table's columns) of every column so named, in table order. Column
-    /// names repeat across tables (`id`, `name`): completion scores each
-    /// name once.
-    column_names: Vec<(String, Vec<(usize, usize)>)>,
+    /// The distinct column names of `columns`.
+    names: NameIndex,
+    /// The names that a table of `table_columns` has, in order of first
+    /// appearance. Column names repeat across tables (`id`, `name`):
+    /// completion matches each name once.
+    name_order: Vec<u32>,
+    /// Where each name's columns start in `occ`, plus the end.
+    occ_at: Vec<u32>,
+    /// The columns of the tables of `table_columns` grouped by name, each
+    /// group in table order, as (position in `table_columns`, position in
+    /// that table's columns).
+    occ: Vec<(u32, u32)>,
     /// Referencing table -> positions in `fks`.
     fks_by_from: HashMap<String, Vec<usize>>,
+    /// How many times the column-name index was built (for tests).
+    index_builds: u32,
 }
 
+/// The distinct column names of a schema's columns, folded for completion
+/// (see [`Catalog::column_names_by_word`]). Built when the columns change,
+/// never on read.
+#[derive(Debug, Default)]
+struct NameIndex {
+    /// Each name's first column: (position in the schema's columns,
+    /// position in that table's columns).
+    first: Vec<(u32, u32)>,
+    /// Where the names of each table's columns start in `ids`, plus the
+    /// end.
+    ids_at: Vec<u32>,
+    /// The name of every column, table by table.
+    ids: Vec<u32>,
+    /// The names, [`fold`](crate::fuzzy::fold)ed, one after another: name
+    /// `i` is `folded[spans[i]..spans[i + 1]]`.
+    folded: String,
+    spans: Vec<u32>,
+    /// (name, byte of `folded`) of each word start of each name (see
+    /// [`fold_words`](crate::fuzzy::fold_words)), by name then byte.
+    words: Vec<(u32, u32)>,
+}
+
+/// A position in a metadata list as stored in the indexes (they hold far
+/// fewer than `u32::MAX` items).
+fn at(i: usize) -> u32 {
+    u32::try_from(i).unwrap_or(u32::MAX)
+}
+
+impl NameIndex {
+    fn new(columns: &[TableColumns]) -> NameIndex {
+        let total = columns.iter().map(|t| t.columns.len()).sum();
+        let mut ix = NameIndex {
+            ids_at: Vec::with_capacity(columns.len() + 1),
+            ids: Vec::with_capacity(total),
+            ..NameIndex::default()
+        };
+        let mut by_name: HashMap<&str, u32, NameHasher> =
+            HashMap::with_capacity_and_hasher(total.min(1 << 20), NameHasher::default());
+        for (c, t) in columns.iter().enumerate() {
+            ix.ids_at.push(at(ix.ids.len()));
+            for (k, col) in t.columns.iter().enumerate() {
+                let id = *by_name.entry(&col.name).or_insert_with(|| {
+                    let id = at(ix.first.len());
+                    ix.first.push((at(c), at(k)));
+                    ix.spans.push(at(ix.folded.len()));
+                    let words = &mut ix.words;
+                    crate::fuzzy::fold_words(&col.name, &mut ix.folded, |b| {
+                        words.push((id, at(b)));
+                    });
+                    id
+                });
+                ix.ids.push(id);
+            }
+        }
+        ix.ids_at.push(at(ix.ids.len()));
+        ix.spans.push(at(ix.folded.len()));
+        ix
+    }
+
+    /// The names of the columns of table `c` of the schema's columns.
+    fn ids_of(&self, c: usize) -> &[u32] {
+        match (self.ids_at.get(c), self.ids_at.get(c + 1)) {
+            (Some(&a), Some(&b)) => &self.ids[a as usize..b as usize],
+            _ => &[],
+        }
+    }
+}
+
+/// FxHash (rustc's): hashing the column names of a large schema with the
+/// default SipHash costs more than the rest of the index. Names come from
+/// the database, not from an attacker.
+#[derive(Default, Clone, Copy)]
+struct FxHasher(u64);
+
+impl std::hash::Hasher for FxHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0xf135_7aea_2e62_a9c5;
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            let w = u64::from_le_bytes(c.try_into().unwrap_or_default());
+            self.0 = (self.0 ^ w).wrapping_mul(K);
+        }
+        for &b in chunks.remainder() {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(K);
+        }
+    }
+
+    fn write_u8(&mut self, b: u8) {
+        self.write(&[b]);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0.rotate_left(26)
+    }
+}
+
+type NameHasher = std::hash::BuildHasherDefault<FxHasher>;
+
 impl SchemaMeta {
+    /// Stores the schema's tables; an answer equal to the cached one
+    /// changes nothing.
     fn set_tables(&mut self, tables: Vec<TableInfo>) {
+        self.arrived.tables = true;
+        if self.tables.as_ref() == Some(&tables) {
+            return;
+        }
         self.tables_by_folded.clear();
         for (i, t) in tables.iter().enumerate() {
             self.tables_by_folded
@@ -130,18 +242,24 @@ impl SchemaMeta {
                 .push(i);
         }
         self.tables = Some(tables);
-        self.arrived.tables = true;
         self.pair_columns();
     }
 
+    /// Stores the schema's columns and indexes their names; an answer
+    /// equal to the cached one changes nothing.
     fn set_columns(&mut self, columns: Vec<TableColumns>) {
+        self.arrived.columns = true;
+        if self.columns.as_ref() == Some(&columns) {
+            return;
+        }
         self.columns_by_table = columns
             .iter()
             .enumerate()
             .map(|(i, t)| (t.table.clone(), i))
             .collect();
+        self.names = NameIndex::new(&columns);
+        self.index_builds += 1;
         self.columns = Some(columns);
-        self.arrived.columns = true;
         self.pair_columns();
     }
 
@@ -157,8 +275,11 @@ impl SchemaMeta {
         self.arrived.fks = true;
     }
 
-    /// Rebuilds [`table_columns`](Self::table_columns) and
-    /// [`column_names`](Self::column_names).
+    /// Rebuilds [`table_columns`](Self::table_columns) and the grouping of
+    /// their columns by name ([`name_order`](Self::name_order),
+    /// [`occ`](Self::occ)) from the tables and the name index, whenever
+    /// either changes. Linear in the columns, no string hashed: the names
+    /// themselves are indexed only when the columns change.
     fn pair_columns(&mut self) {
         let tables = self.tables.as_deref().unwrap_or_default();
         self.table_columns = tables
@@ -167,19 +288,54 @@ impl SchemaMeta {
             .filter(|(_, t)| t.partition_of.is_none())
             .filter_map(|(i, t)| Some((i, *self.columns_by_table.get(&t.name)?)))
             .collect();
-        let columns = self.columns.as_deref().unwrap_or_default();
-        let mut names: Vec<(String, Vec<(usize, usize)>)> = Vec::new();
-        let mut by_name: HashMap<&str, usize> = HashMap::new();
-        for (j, &(_, c)) in self.table_columns.iter().enumerate() {
-            for (k, col) in columns[c].columns.iter().enumerate() {
-                let n = *by_name.entry(&col.name).or_insert_with(|| {
-                    names.push((col.name.clone(), Vec::new()));
-                    names.len() - 1
-                });
-                names[n].1.push((j, k));
+        let names = &self.names;
+        let mut count = vec![0u32; names.first.len()];
+        self.name_order.clear();
+        for &(_, c) in &self.table_columns {
+            for &id in names.ids_of(c) {
+                let n = &mut count[id as usize];
+                if *n == 0 {
+                    self.name_order.push(id);
+                }
+                *n += 1;
             }
         }
-        self.column_names = names;
+        self.occ_at.clear();
+        self.occ_at.reserve(count.len() + 1);
+        let mut total = 0;
+        for n in &mut count {
+            self.occ_at.push(total);
+            // From here on, where the name's next column goes.
+            let len = *n;
+            *n = total;
+            total += len;
+        }
+        self.occ_at.push(total);
+        self.occ.clear();
+        self.occ.resize(total as usize, (0, 0));
+        for (j, &(_, c)) in self.table_columns.iter().enumerate() {
+            for (k, &id) in names.ids_of(c).iter().enumerate() {
+                let next = &mut count[id as usize];
+                self.occ[*next as usize] = (at(j), at(k));
+                *next += 1;
+            }
+        }
+    }
+
+    /// The columns named `id` of the tables of `table_columns`.
+    fn occ_of(&self, id: u32) -> &[(u32, u32)] {
+        let id = id as usize;
+        match (self.occ_at.get(id), self.occ_at.get(id + 1)) {
+            (Some(&a), Some(&b)) => &self.occ[a as usize..b as usize],
+            _ => &[],
+        }
+    }
+
+    /// The name `id` of the name index.
+    fn name(&self, id: u32) -> &str {
+        let (c, k) = self.names.first[id as usize];
+        let columns = self.columns.as_deref().unwrap_or_default();
+        &columns[c as usize].columns[k as usize].name
     }
 
     fn columns_of(&self, table: &str) -> Option<&[ColumnInfo]> {
@@ -557,17 +713,59 @@ impl<'a> Catalog<'a> {
     /// named and its table, in table order. Built when the answers arrive,
     /// so that a name shared by many tables is matched once.
     pub fn column_names(&self) -> impl Iterator<Item = ColumnName<'a>> {
-        let this = *self;
-        self.search_path
-            .iter()
-            .filter_map(move |s| this.schema(s))
-            .flat_map(|s| {
-                s.column_names.iter().map(move |(name, at)| ColumnName {
-                    name,
+        self.schemas_on_path().flat_map(|s| {
+            s.name_order.iter().map(move |&id| ColumnName {
+                name: s.name(id),
+                at: s.occ_of(id),
+                schema: s,
+            })
+        })
+    }
+
+    /// The [`column_names`](Self::column_names) that `prefix`, already
+    /// [`fold`](crate::fuzzy::fold)ed, starts by word (see
+    /// [`fuzzy::word_prefix`](crate::fuzzy::word_prefix)): the whole folded
+    /// name or one of its words. Each comes with whether `prefix` starts the
+    /// whole name. A scan of folded names stored when the columns arrived,
+    /// schema by schema in search path order, each schema's names in the
+    /// order they first appear in its columns.
+    pub fn column_names_by_word<'p>(
+        &self,
+        prefix: &'p str,
+    ) -> impl Iterator<Item = (ColumnName<'a>, bool)> + 'p
+    where
+        'a: 'p,
+    {
+        let p = prefix.as_bytes();
+        self.schemas_on_path().flat_map(move |s| {
+            let ix = &s.names;
+            let folded = ix.folded.as_bytes();
+            let mut last = None;
+            ix.words.iter().filter_map(move |&(id, b)| {
+                let (b, end) = (b as usize, ix.spans[id as usize + 1] as usize);
+                if last == Some(id) || !folded[b..end].starts_with(p) {
+                    return None;
+                }
+                last = Some(id);
+                let at = s.occ_of(id);
+                if at.is_empty() {
+                    return None;
+                }
+                let whole = b == ix.spans[id as usize] as usize;
+                let name = ColumnName {
+                    name: s.name(id),
                     at,
                     schema: s,
-                })
+                };
+                Some((name, whole))
             })
+        })
+    }
+
+    /// The loaded schemas of the search path, in order.
+    fn schemas_on_path(&self) -> impl Iterator<Item = &'a SchemaMeta> {
+        let this = *self;
+        self.search_path.iter().filter_map(move |s| this.schema(s))
     }
 }
 
@@ -577,7 +775,7 @@ impl<'a> Catalog<'a> {
 pub struct ColumnName<'a> {
     /// The column name.
     pub name: &'a str,
-    at: &'a [(usize, usize)],
+    at: &'a [(u32, u32)],
     schema: &'a SchemaMeta,
 }
 
@@ -590,8 +788,8 @@ impl<'a> ColumnName<'a> {
         self.at.iter().map(move |&(j, k)| {
             // Built from these lists by `pair_columns`, which runs whenever
             // either changes: the positions are in range.
-            let (t, c) = s.table_columns[j];
-            (&tables[t], &columns[c].columns[k])
+            let (t, c) = s.table_columns[j as usize];
+            (&tables[t], &columns[c].columns[k as usize])
         })
     }
 }
@@ -988,6 +1186,84 @@ mod tests {
         let cat = Catalog::new(&c, &k, None);
         assert_eq!(cat.state("app"), LoadState::Failed("boom".into()));
         assert_eq!(cat.state("x"), LoadState::NeedsLogin);
+    }
+
+    /// The column names of the search path's schemas, each with its
+    /// `table.column` occurrences.
+    fn grouped(c: &MetadataCache, k: &MetaKey) -> Vec<(String, Vec<String>)> {
+        Catalog::new(c, k, None)
+            .column_names()
+            .map(|n| {
+                let at = n.columns().map(|(t, c)| format!("{}.{}", t.name, c.name));
+                (n.name.to_string(), at.collect())
+            })
+            .collect()
+    }
+
+    fn builds(c: &MetadataCache, k: &MetaKey, schema: &str) -> u32 {
+        c.schema(k, schema).map_or(0, |s| s.index_builds)
+    }
+
+    #[test]
+    fn column_index_built_once_per_load() {
+        let k = MetaKey::new("c", None);
+        let mut c = MetadataCache::default();
+        c.apply(&k, 0, MetadataResponse::SearchPath(vec!["public".into()]));
+        let two = [("t", &["a", "id"][..]), ("u", &["b", "id"][..])];
+        let load = |c: &mut MetadataCache, g: u64, names: &[&str], cols: &[(&str, &[&str])]| {
+            assert!(c.apply(&k, g, tables("public", names)));
+            assert!(c.apply(&k, g, columns("public", cols)));
+            assert!(c.apply(&k, g, fks("public", Vec::new())));
+        };
+        load(&mut c, 0, &["t", "u"], &two);
+        assert_eq!(builds(&c, &k, "public"), 1);
+        let ab = |a: &str, b: &[&str]| (a.to_string(), b.iter().map(|s| s.to_string()).collect());
+        assert_eq!(
+            grouped(&c, &k),
+            [
+                ab("a", &["t.a"]),
+                ab("id", &["t.id", "u.id"]),
+                ab("b", &["u.b"])
+            ]
+        );
+        // Columns before tables: still once.
+        let k2 = MetaKey::new("c2", None);
+        c.apply(&k2, 0, MetadataResponse::SearchPath(vec!["public".into()]));
+        assert!(c.apply(&k2, 0, columns("public", &two)));
+        assert!(c.apply(&k2, 0, tables("public", &["t", "u"])));
+        assert_eq!(builds(&c, &k2, "public"), 1);
+        assert_eq!(grouped(&c, &k2), grouped(&c, &k));
+
+        // A refresh with the same answers builds nothing.
+        let g = c.refresh(&k);
+        load(&mut c, g, &["t", "u"], &two);
+        assert_eq!(builds(&c, &k, "public"), 1);
+        // New tables only: the names follow them at once, without a
+        // rebuild of the names.
+        let g = c.refresh(&k);
+        assert!(c.apply(&k, g, tables("public", &["u"])));
+        assert_eq!(grouped(&c, &k), [ab("b", &["u.b"]), ab("id", &["u.id"])]);
+        assert!(c.apply(&k, g, columns("public", &two)));
+        assert_eq!(builds(&c, &k, "public"), 1);
+        // New columns: one rebuild.
+        let g = c.refresh(&k);
+        load(
+            &mut c,
+            g,
+            &["t", "u"],
+            &[("t", &["x"][..]), ("u", &["x"][..])],
+        );
+        assert_eq!(builds(&c, &k, "public"), 2);
+        assert_eq!(grouped(&c, &k), [ab("x", &["t.x", "u.x"])]);
+        // Clearing drops the index with the data.
+        c.clear(&k);
+        assert!(grouped(&c, &k).is_empty());
+        let g = c.generation(&k);
+        load(&mut c, g, &["t"], &[("t", &["y"][..])]);
+        c.apply(&k, g, MetadataResponse::SearchPath(vec!["public".into()]));
+        assert_eq!(grouped(&c, &k), [ab("y", &["t.y"])]);
+        c.clear_conn("c");
+        assert!(grouped(&c, &k).is_empty());
     }
 
     #[test]

@@ -15,6 +15,76 @@ pub fn fold_into(chars: impl Iterator<Item = char>, out: &mut String) {
     out.extend(chars.flat_map(char::to_lowercase).map(base));
 }
 
+/// Appends the [`fold`]ed form of `name` to `out`, calling `word` with the
+/// byte of `out` where each word of `name` starts: its first char, and each
+/// char that is not `_` nor a space and follows one, or is an uppercase
+/// letter after a lowercase one (`customerId`).
+pub fn fold_words(name: &str, out: &mut String, mut word: impl FnMut(usize)) {
+    if name.is_ascii() {
+        // Most names: fold the bytes in place, no char decoding.
+        let start = out.len();
+        let b = name.as_bytes();
+        for (i, &c) in b.iter().enumerate() {
+            let starts = i == 0
+                || !is_separator_byte(c)
+                    && (is_separator_byte(b[i - 1])
+                        || b[i - 1].is_ascii_lowercase() && c.is_ascii_uppercase());
+            if starts {
+                word(start + i);
+            }
+        }
+        out.push_str(name);
+        out[start..].make_ascii_lowercase();
+        return;
+    }
+    let mut prev: Option<char> = None;
+    for ch in name.chars() {
+        let starts = match prev {
+            None => true,
+            Some(p) => {
+                !is_separator(ch) && (is_separator(p) || p.is_lowercase() && ch.is_uppercase())
+            }
+        };
+        if starts {
+            word(out.len());
+        }
+        out.extend(ch.to_lowercase().map(base));
+        prev = Some(ch);
+    }
+}
+
+/// Whether `c` separates the words of a name (see [`fold_words`]).
+fn is_separator(c: char) -> bool {
+    c == '_' || c == ' '
+}
+
+fn is_separator_byte(b: u8) -> bool {
+    b == b'_' || b == b' '
+}
+
+/// Matches `name` against `prefix`, already [`fold`]ed, by word-start
+/// prefix: the folded `prefix` must start the folded whole `name` or one of
+/// its words (see [`fold_words`]). Gives whether it starts the whole name,
+/// and the char indices of `name` it covers at the first word it starts,
+/// ascending.
+pub fn word_prefix(prefix: &str, name: &str) -> Option<(bool, Vec<usize>)> {
+    let mut folded = String::with_capacity(name.len());
+    let mut starts = Vec::new();
+    fold_words(name, &mut folded, |b| starts.push(b));
+    let at = starts
+        .into_iter()
+        .find(|&b| folded[b..].starts_with(prefix))?;
+    // The char of `name` each folded byte comes from.
+    let mut origin = Vec::with_capacity(folded.len());
+    for (i, ch) in name.chars().enumerate() {
+        let len: usize = ch.to_lowercase().map(|c| base(c).len_utf8()).sum();
+        origin.extend(std::iter::repeat_n(i, len));
+    }
+    let mut positions: Vec<usize> = origin[at..at + prefix.len()].to_vec();
+    positions.dedup();
+    Some((at == 0, positions))
+}
+
 /// Marks the rows to show when filtering a tree given in display order:
 /// every `matched` row plus the nearest shallower row before it, and so on
 /// up to the top (`depths[i]` is row `i`'s nesting level).
@@ -353,6 +423,54 @@ mod tests {
         assert!(is_subsequence(&['a', 'c'], &['a', 'b', 'c']));
         assert!(!is_subsequence(&['c', 'a'], &['a', 'b', 'c']));
         assert!(is_subsequence(&[], &[]));
+    }
+
+    #[test]
+    fn word_starts() {
+        let words = |name: &str| {
+            let mut out = String::new();
+            let mut at = Vec::new();
+            fold_words(name, &mut out, |b| at.push(b));
+            let words: Vec<String> = at.iter().map(|&b| out[b..].to_string()).collect();
+            (out, words)
+        };
+        let (folded, w) = words("customer_id");
+        assert_eq!(folded, "customer_id");
+        assert_eq!(w, ["customer_id", "id"]);
+        assert_eq!(words("customerId").1, ["customerid", "id"]);
+        assert_eq!(words("_tmp__x y").1, ["_tmp__x y", "tmp__x y", "x y", "y"]);
+        assert_eq!(words("NomeDaAção").1, ["nomedaacao", "daacao", "acao"]);
+        assert_eq!(words("URLPath").1, ["urlpath"]);
+        assert_eq!(fold("NomeDaAção"), words("NomeDaAção").0);
+        // The ASCII path agrees with the general one.
+        for name in [
+            "customer_id",
+            "customerId",
+            "_tmp__x y",
+            "URLPath",
+            "aB_c D",
+        ] {
+            let (folded, w) = words(name);
+            let (general, gw) = words(&format!("{name}ø"));
+            assert_eq!(format!("{folded}ø"), general, "{name}");
+            assert_eq!(w.len(), gw.len(), "{name}");
+        }
+    }
+
+    #[test]
+    fn word_prefix_matches() {
+        assert_eq!(word_prefix("cu", "customer_id"), Some((true, vec![0, 1])));
+        assert_eq!(word_prefix("id", "customer_id"), Some((false, vec![9, 10])));
+        assert_eq!(word_prefix("ci", "customer_id"), None);
+        assert_eq!(word_prefix("tom", "customer_id"), None);
+        assert_eq!(word_prefix("id", "customerId"), Some((false, vec![8, 9])));
+        assert_eq!(
+            word_prefix("acao", "Nome_Ação"),
+            Some((false, vec![5, 6, 7, 8]))
+        );
+        // A dotted capital I folds to two chars, both from one char.
+        assert_eq!(word_prefix("i\u{307}d", "İd"), Some((true, vec![0, 1])));
+        assert_eq!(word_prefix("", "x"), Some((true, vec![])));
     }
 
     #[test]

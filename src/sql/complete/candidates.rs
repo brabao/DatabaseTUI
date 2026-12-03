@@ -1,8 +1,10 @@
 //! The completion list: candidates for the analyzed context, filtered by
 //! the typed prefix, ranked and capped, each with its insertion text.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use serde::Deserialize;
 
@@ -61,13 +63,14 @@ impl ItemKind {
 
 /// What accepting an item does.
 ///
-/// A [`Insertion::Text`] replaces the typed prefix: the bytes
-/// [`Prefix::start`](super::Prefix::start)`..cursor` on `Enter`, or
-/// `Prefix::start..`[`Prefix::word_end`](super::Prefix::word_end) on `Tab`.
-/// `start` includes the opening quote the user typed and `word_end` the
-/// closing one, so a text that replaces a quoted prefix starts with the
-/// opening quote and ends with the closing one (`"Ped|` → `"Pedido"`); see
-/// [`render_insertion`].
+/// A [`Insertion::Text`] replaces the bytes [`replace_range`] gives: from
+/// [`Prefix::start`](super::Prefix::start) (the opening quote the user
+/// typed included) to the cursor on `Enter`, or to
+/// [`Prefix::word_end`](super::Prefix::word_end) (the closing quote
+/// included) on `Tab` and, inside a quoted name closed after the cursor,
+/// on `Enter` too. So a text that replaces a quoted prefix starts with the
+/// opening quote and ends with the closing one (`"Ped|` and `"Ped|"` →
+/// `"Pedido"`); see [`render_insertion`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Insertion {
     /// Replaces the prefix with `text` and puts the cursor `cursor` chars
@@ -180,7 +183,12 @@ pub struct Completion {
 /// tables → snippets → functions → keywords → the rest), then exact prefix
 /// (without case) before fuzzy matches, then the matcher's score, then the
 /// shorter label, then alphabetically; with an empty prefix, by band and
-/// alphabetically. JOIN items keep the order of [`super::joins`]. At most
+/// alphabetically. JOIN items keep the order of [`super::joins`]. The
+/// columns of every table match by word-start prefix instead, without
+/// fuzzy matching: the folded prefix (see [`crate::fuzzy::fold`]) must
+/// start the folded name or one of its words (split at `_`, a space or a
+/// camelCase hump, see [`crate::fuzzy::word_prefix`]); they rank the whole
+/// name's prefix first, then the shorter, then alphabetically. At most
 /// [`MAX_ITEMS`] are kept.
 pub fn complete(req: &Request) -> Completion {
     let ctx = req.context;
@@ -200,12 +208,15 @@ pub fn complete(req: &Request) -> Completion {
     let mut found = Found::new(&ctx.prefix.text);
     gather(req, &joins, &mut found);
     let Found {
-        mut matcher, cands, ..
+        mut matcher,
+        folded,
+        cands,
+        ..
     } = found;
     let ranked = rank(cands, ctx.prefix.text.is_empty());
     let items = ranked
         .into_iter()
-        .map(|c| item(c, req, &mut matcher))
+        .map(|c| item(c, req, &mut matcher, &folded))
         .collect();
     Completion { items, status }
 }
@@ -213,17 +224,20 @@ pub fn complete(req: &Request) -> Completion {
 /// What accepting `item` inserts in context `ctx`, for dialect `d`, with
 /// keywords in `case`. [`complete`] fills [`Item::insertion`] with it.
 ///
-/// The editor replaces the prefix with the text: from
-/// [`Prefix::start`](super::Prefix::start) (which includes the opening
+/// The editor replaces the bytes [`replace_range`] gives with the text:
+/// from [`Prefix::start`](super::Prefix::start) (which includes the opening
 /// quote the user typed, if any) to the cursor on `Enter`, or to
 /// [`Prefix::word_end`](super::Prefix::word_end) (which includes the
-/// closing quote, if any) on `Tab`. So:
+/// closing quote, if any) on `Tab` and, inside a quoted name closed after
+/// the cursor ([`Prefix::closed`](super::Prefix::closed)), on `Enter` too.
+/// So:
 ///
 /// - names (schemas, tables, views, columns, aliases) are spelled with
 ///   [`quote_ident`] for `d`, after their [`Item::qualifier`] and a dot when
 ///   they have one (`o.id`, `"Pedido".id`); when the user opened a quote
-///   ([`Prefix::quote`](super::Prefix::quote)), the text is the name between
-///   that quote, doubled inside (`"Ped|` → `"Pedido"`), without qualifier;
+///   ([`Prefix::quote`](super::Prefix::quote)), the name is between that
+///   quote, doubled inside, still after its qualifier (`"Ped|` →
+///   `"Pedido"`, `"i|` → `o."id"`): the replaced bytes start at the quote;
 /// - functions are `name()` with the cursor between the parentheses;
 /// - keywords follow `case`: with [`KeywordCase::Preserve`], uppercase
 ///   unless the prefix starts with a lowercase letter;
@@ -259,20 +273,45 @@ pub fn render_insertion(item: &Item, ctx: &Context, d: Dialect, case: KeywordCas
         | ItemKind::Table
         | ItemKind::View
         | ItemKind::Column
-        | ItemKind::Alias => match (ctx.prefix.quote, &item.qualifier) {
-            (Some(q), _) => quote_with(&item.label, q),
-            (None, Some(qualifier)) => {
-                format!(
-                    "{}.{}",
-                    quote_ident(qualifier, d),
-                    quote_ident(&item.label, d)
-                )
+        | ItemKind::Alias => {
+            let name = match ctx.prefix.quote {
+                Some(q) => Cow::Owned(quote_with(&item.label, q)),
+                None => quote_ident(&item.label, d),
+            };
+            match &item.qualifier {
+                Some(qualifier) => format!("{}.{name}", quote_ident(qualifier, d)),
+                None => name.into_owned(),
             }
-            (None, None) => quote_ident(&item.label, d).into_owned(),
-        },
+        }
     };
     let cursor = text.chars().count();
     Insertion::Text { text, cursor }
+}
+
+/// The bytes of the statement that accepting an item replaces with its
+/// [`Insertion::Text`], `tab` for `Tab` and else for `Enter`, where `p` is
+/// the context's [`Prefix`](super::Prefix):
+///
+/// - from [`p.start`](super::Prefix::start), which includes the opening
+///   quote the user typed, if any;
+/// - on `Tab`, to [`p.word_end`](super::Prefix::word_end): through the rest
+///   of the name after the cursor and its closing quote, if any;
+/// - on `Enter`, to the cursor, except inside a quoted name closed after the
+///   cursor ([`p.closed`](super::Prefix::closed)), where it is `word_end` too:
+///   the text brings its own closing quote, so `"Ped|"` and `"Ped|ido"`
+///   both give `"Pedido"`.
+pub fn replace_range(ctx: &Context, tab: bool) -> Range<usize> {
+    let p = &ctx.prefix;
+    if tab || p.closed {
+        return p.start..p.word_end;
+    }
+    // The cursor: the prefix is the source up to it, unquoted, or after the
+    // opening quote with each quote inside doubled.
+    let typed = match p.quote {
+        None => p.text.len(),
+        Some(q) => q.len_utf8() + p.text.len() + p.text.matches(q).count() * q.len_utf8(),
+    };
+    p.start..p.start + typed
 }
 
 /// How the metadata of the schemas `ctx` needs has loaded: those of its
@@ -296,8 +335,17 @@ fn status(ctx: &Context, cat: &Catalog) -> MetaStatus {
                 if cat.schemas().iter().any(|s| s.name == *name) {
                     schemas.push(name);
                 }
+                // The schema of the scope table it cites (`b.` of
+                // `billing.invoices b`).
+                if let Some(Source::Table(r)) = scope_table(ctx, name).map(|t| &t.source) {
+                    schemas.extend(r.schema.as_deref());
+                }
             }
         }
+        ContextKind::InsertColumns { table } => match &table.schema {
+            Some(s) => schemas.push(s),
+            None => schemas.extend(cat.search_path().iter().map(String::as_str)),
+        },
         _ => {
             schemas.extend(cat.search_path().iter().map(String::as_str));
             schemas.extend(ctx.scope.tables.iter().filter_map(|t| match &t.source {
@@ -382,9 +430,14 @@ struct Cand<'s> {
     text: Option<&'s str>,
     /// Order of arrival, the last tie-break.
     seq: usize,
+    /// A prefix of the label without case or, for [`Cand::word`], of the
+    /// whole folded label.
     exact: bool,
+    /// The matcher's score; 0 for [`Cand::word`].
     score: u32,
     len: usize,
+    /// Matched by word-start prefix ([`Found::add_by_word`]), not fuzzy.
+    word: bool,
 }
 
 /// The candidates that match the prefix, as they are found.
@@ -392,6 +445,8 @@ struct Found<'s> {
     matcher: Matcher,
     /// The prefix, lowercased, for the exact-prefix test.
     prefix: Vec<char>,
+    /// The prefix [`fold`](crate::fuzzy::fold)ed, for word-start matches.
+    folded: String,
     prefix_len: usize,
     cands: Vec<Cand<'s>>,
 }
@@ -403,6 +458,7 @@ impl<'s> Found<'s> {
             matcher: Matcher::new(prefix),
             prefix_len: prefix.chars().count(),
             prefix: lower,
+            folded: crate::fuzzy::fold(prefix),
             cands: Vec::new(),
         }
     }
@@ -412,27 +468,19 @@ impl<'s> Found<'s> {
         self.add_full(band, kind, label, detail, Qualify::No, None);
     }
 
-    /// Keeps one candidate per detail of `details` if `label` matches the
-    /// prefix, matching it once. Candidates with the same label rank in
-    /// order of arrival, so only the first [`MAX_ITEMS`] can be kept.
-    fn add_each(
+    /// One candidate per detail of `details` (at most [`MAX_ITEMS`]) for a
+    /// label that the prefix starts by word, `whole` when it starts the
+    /// whole label: no fuzzy match, ranked by `whole`, length and name.
+    fn add_by_word(
         &mut self,
         band: Band,
         kind: ItemKind,
         label: &'s str,
+        whole: bool,
         details: impl Iterator<Item = Detail<'s>>,
     ) {
-        let mut details = details.take(MAX_ITEMS);
-        let Some(detail) = details.next() else {
-            return;
-        };
-        let before = self.cands.len();
-        self.add_full(band, kind, label, detail, Qualify::No, None);
-        let Some(model) = self.cands.get(before) else {
-            return;
-        };
-        let (score, exact, len) = (model.score, model.exact, model.len);
-        for detail in details {
+        let len = label.chars().count();
+        for detail in details.take(MAX_ITEMS) {
             self.cands.push(Cand {
                 band,
                 kind,
@@ -441,9 +489,10 @@ impl<'s> Found<'s> {
                 qualify: Qualify::No,
                 text: None,
                 seq: self.cands.len(),
-                exact,
-                score,
+                exact: whole,
+                score: 0,
                 len,
+                word: true,
             });
         }
     }
@@ -473,6 +522,7 @@ impl<'s> Found<'s> {
             exact,
             score,
             len: label.chars().count(),
+            word: false,
         });
     }
 
@@ -559,13 +609,15 @@ fn gather<'s>(req: &Request<'s>, joins: &'s [JoinSuggestion], f: &mut Found<'s>)
                 ALL_COLUMNS_MIN_PREFIX
             };
             if let Some(cat) = cat.filter(|_| ctx.scope.tables.is_empty() && f.prefix_len >= min) {
-                for name in cat.column_names() {
+                let folded = std::mem::take(&mut f.folded);
+                for (name, whole) in cat.column_names_by_word(&folded) {
                     let details = name.columns().map(|(t, c)| Detail::Column {
                         type_name: &c.type_name,
                         table: &t.name,
                     });
-                    f.add_each(Band::Rest, ItemKind::Column, name.name, details);
+                    f.add_by_word(Band::Rest, ItemKind::Column, name.name, whole, details);
                 }
+                f.folded = folded;
             }
         }
         ContextKind::InsertColumns { table } => {
@@ -634,6 +686,15 @@ fn reference(t: &ScopeTable) -> &str {
     })
 }
 
+/// The scope table aliased (or named) `name`, innermost level first: the
+/// scope is sorted by level.
+fn scope_table<'s>(ctx: &'s Context, name: &str) -> Option<&'s ScopeTable> {
+    ctx.scope
+        .tables
+        .iter()
+        .find(|t| reference(t).eq_ignore_ascii_case(name))
+}
+
 /// The scope's CTE called `name`.
 fn cte<'s>(ctx: &'s Context, name: &str) -> Option<&'s Cte> {
     ctx.scope
@@ -696,10 +757,6 @@ impl<'s> Columns<'s> {
         });
         catalog.chain(derived)
     }
-
-    fn has(self, name: &str) -> bool {
-        self.each().any(|(n, _)| n == name)
-    }
 }
 
 /// The aliases and columns of the tables in scope and the `SELECT` list's
@@ -709,6 +766,19 @@ fn in_scope<'s>(ctx: &'s Context, cat: Option<&Catalog<'s>>, f: &mut Found<'s>) 
     let tables = &ctx.scope.tables;
     let columns: Vec<Option<Columns<'s>>> =
         tables.iter().map(|t| Columns::of(t, ctx, cat)).collect();
+    // Each column name of the tables in scope -> (position, level) of the
+    // tables that have it, once per table: built once, not per column.
+    let mut levels: HashMap<&str, Vec<(usize, usize)>> = HashMap::new();
+    for (i, (t, cols)) in tables.iter().zip(&columns).enumerate() {
+        for (col, _) in cols.iter().flat_map(|c| c.each()) {
+            let of = levels.entry(col).or_default();
+            // A name twice in one table counts once (the tables arrive in
+            // order, so the table's own entry is the last).
+            if of.last().is_none_or(|&(j, _)| j != i) {
+                of.push((i, t.level));
+            }
+        }
+    }
     for (i, t) in tables.iter().enumerate() {
         let name = reference(t);
         match (&t.alias, &t.source) {
@@ -731,13 +801,12 @@ fn in_scope<'s>(ctx: &'s Context, cat: Option<&Catalog<'s>>, f: &mut Found<'s>) 
         }
         let Some(own) = columns[i] else { continue };
         // Another table of this level, or of an inner one (which hides
-        // it), with the same column.
-        let shared =
-            |col: &str| {
-                tables.iter().zip(&columns).enumerate().any(|(j, (u, c))| {
-                    j != i && u.level <= t.level && c.is_some_and(|c| c.has(col))
-                })
-            };
+        // it), with the same column: the table's own entry is one of them.
+        let shared = |col: &str| {
+            levels
+                .get(col)
+                .is_some_and(|of| of.iter().filter(|&&(_, l)| l <= t.level).nth(1).is_some())
+        };
         for (col, detail) in own.each() {
             let qualify = if !name.is_empty() && shared(col) {
                 Qualify::By(name)
@@ -764,13 +833,7 @@ fn column_of<'s>(
     match qualifier {
         [] => {}
         [q] => {
-            // Innermost level first: the scope is sorted by level.
-            let scoped = ctx
-                .scope
-                .tables
-                .iter()
-                .find(|t| reference(t).eq_ignore_ascii_case(q));
-            if let Some(t) = scoped {
+            if let Some(t) = scope_table(ctx, q) {
                 if let Some(cols) = Columns::of(t, ctx, cat) {
                     f.columns(cols);
                 }
@@ -842,11 +905,13 @@ fn alphabetical(a: &str, b: &str) -> Ordering {
 }
 
 /// The item of a kept candidate, with its match positions and insertion.
-fn item(c: Cand<'_>, req: &Request, matcher: &mut Matcher) -> Item {
-    let positions = matcher
-        .positions(c.label)
-        .map(|(_, p)| p)
-        .unwrap_or_default();
+fn item(c: Cand<'_>, req: &Request, matcher: &mut Matcher, folded: &str) -> Item {
+    let positions = if c.word {
+        crate::fuzzy::word_prefix(folded, c.label).map(|(_, p)| p)
+    } else {
+        matcher.positions(c.label).map(|(_, p)| p)
+    }
+    .unwrap_or_default();
     let detail = match c.detail {
         Detail::None => String::new(),
         Detail::Text(t) => t.to_string(),
