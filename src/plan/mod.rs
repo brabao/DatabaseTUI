@@ -7,8 +7,12 @@
 //! it into a [`Plan`]. Parsing never fails: an unreadable plan keeps its raw
 //! text and carries [`PlanNote::Unreadable`].
 
+mod mariadb;
 mod mysql;
 mod postgres;
+mod sqlite;
+
+pub use sqlite::sqlite_tree_text;
 
 /// The text form a driver received a plan in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,8 +133,8 @@ pub fn parse(raw: RawPlan) -> Plan {
         PlanFormat::PostgresJson => postgres::convert(&raw.text),
         PlanFormat::MysqlTree => mysql::convert(&raw.text),
         PlanFormat::MysqlJson => return text_only(raw, PlanNote::NoTree),
-        // Converted by later tasks; until then only the raw text is shown.
-        PlanFormat::MariadbJson | PlanFormat::SqliteRows => None,
+        PlanFormat::MariadbJson => mariadb::convert(&raw.text),
+        PlanFormat::SqliteRows => sqlite::convert(&raw.text),
     };
     match converted {
         Some(c) => Plan {
@@ -167,6 +171,33 @@ fn any_node(nodes: &[PlanNode], pred: &dyn Fn(&PlanNode) -> bool) -> bool {
     nodes.iter().any(|n| pred(n) || any_node(&n.children, pred))
 }
 
+/// Total measured time of `nodes`. A node without one (a wrapper the
+/// database does not time) counts as the sum of its children, recursively;
+/// a timed node already includes its children. `None` when no node in the
+/// trees has a time.
+fn subtree_ms(nodes: &[PlanNode]) -> Option<f64> {
+    subtree(nodes, &|n| n.actual.and_then(|a| a.total_ms))
+}
+
+/// The sum of `value` over `nodes`, a node without one counting as its
+/// children (recursively). `None` when no node in the trees has one.
+fn subtree(nodes: &[PlanNode], value: &dyn Fn(&PlanNode) -> Option<f64>) -> Option<f64> {
+    nodes
+        .iter()
+        .filter_map(|n| value(n).or_else(|| subtree(&n.children, value)))
+        .reduce(|a, b| a + b)
+}
+
+/// A loop count: an integer, or a whole float some versions may print.
+fn json_count(value: &serde_json::Value) -> Option<u64> {
+    value.as_u64().or_else(|| {
+        value
+            .as_f64()
+            .filter(|f| f.is_finite() && *f >= 0.0)
+            .map(|f| f.round() as u64)
+    })
+}
+
 /// A JSON value as the text shown in [`PlanNode::props`]: strings without
 /// quotes, numbers and booleans as written, arrays and objects as compact JSON.
 fn json_text(value: &serde_json::Value) -> String {
@@ -178,27 +209,22 @@ fn json_text(value: &serde_json::Value) -> String {
 
 impl PlanNode {
     /// Time spent in this node alone: its total time minus its children's,
-    /// never below 0 (databases round). `None` without a measured time.
+    /// never below 0 (databases round). A child without a measured time (a
+    /// wrapper the database does not time) counts as its own children,
+    /// recursively. `None` without a measured time.
     pub fn self_ms(&self) -> Option<f64> {
         let total = self.actual?.total_ms?;
-        let children: f64 = self
-            .children
-            .iter()
-            .filter_map(|c| c.actual.and_then(|a| a.total_ms))
-            .sum();
-        Some((total - children).max(0.0))
+        Some((total - subtree_ms(&self.children).unwrap_or(0.0)).max(0.0))
     }
 
     /// Cost of this node alone: its total cost minus its children's, never
-    /// below 0. `None` without a cost.
+    /// below 0. A child without a cost counts as its own children. `None`
+    /// without a cost.
     pub fn self_cost(&self) -> Option<f64> {
         let total = self.cost?.total;
-        let children: f64 = self
-            .children
-            .iter()
-            .filter_map(|c| c.cost.map(|c| c.total))
-            .sum();
-        Some((total - children).max(0.0))
+        Some(
+            (total - subtree(&self.children, &|n| n.cost.map(|c| c.total)).unwrap_or(0.0)).max(0.0),
+        )
     }
 
     /// Whether estimated and actual rows per loop differ by 10× or more (the
@@ -315,6 +341,13 @@ mod tests {
             actual: None,
             props: Vec::new(),
             children: Vec::new(),
+        }
+    }
+
+    fn leaf_with(op: &str, children: Vec<PlanNode>) -> PlanNode {
+        PlanNode {
+            children,
+            ..leaf(op)
         }
     }
 
@@ -533,17 +566,57 @@ mod tests {
     }
 
     #[test]
-    fn formats_without_converter_are_unreadable() {
-        for format in [PlanFormat::MariadbJson, PlanFormat::SqliteRows] {
+    fn garbage_is_unreadable_in_every_format() {
+        for format in [
+            PlanFormat::PostgresJson,
+            PlanFormat::MysqlTree,
+            PlanFormat::MariadbJson,
+            PlanFormat::SqliteRows,
+        ] {
             let plan = parse(RawPlan {
                 format,
                 text: "whatever".into(),
                 analyzed: false,
                 notes: Vec::new(),
             });
-            assert!(plan.roots.is_empty());
-            assert_eq!(plan.notes, vec![PlanNote::Unreadable]);
-            assert_eq!(plan.raw.text, "whatever");
+            assert!(plan.roots.is_empty(), "{format:?}");
+            assert_eq!(plan.notes, vec![PlanNote::Unreadable], "{format:?}");
+            assert_eq!(plan.raw.text, "whatever", "{format:?}");
         }
+    }
+
+    #[test]
+    fn nodes_without_numbers_are_transparent() {
+        // A wrapper without a time counts as its children: the parent's own
+        // time subtracts the timed nodes below the wrapper.
+        let node = timed(
+            "parent",
+            10.0,
+            vec![
+                leaf_with("wrapper", vec![timed("a", 3.0, vec![])]),
+                timed("b", 4.0, vec![]),
+            ],
+        );
+        assert_eq!(node.self_ms(), Some(3.0));
+        assert_eq!(node.children[0].self_ms(), None);
+        let node = costed(
+            "parent",
+            10.0,
+            vec![leaf_with("wrapper", vec![costed("a", 3.0, vec![])])],
+        );
+        assert_eq!(node.self_cost(), Some(7.0));
+        // A timed node stops the descent: its own children are inside it.
+        let node = timed(
+            "parent",
+            10.0,
+            vec![leaf_with(
+                "wrapper",
+                vec![timed("a", 6.0, vec![timed("a1", 5.0, vec![])])],
+            )],
+        );
+        assert_eq!(node.self_ms(), Some(4.0));
+        let plan = plan_of(vec![node]);
+        assert_eq!(plan.hottest(), Some(vec![0, 0, 0, 0]));
+        assert_eq!(plan.share(&plan.roots[0].children[0]), None);
     }
 }

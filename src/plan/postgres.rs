@@ -12,7 +12,7 @@ use serde::de::{Deserializer, MapAccess, Visitor};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{json_text, Actual, Converted, Cost, PlanNode};
+use super::{json_count, json_text, Actual, Converted, Cost, PlanNode};
 
 /// One element of the top-level array.
 #[derive(Deserialize)]
@@ -141,7 +141,7 @@ fn node(raw: RawNode) -> Option<PlanNode> {
         total,
     });
     let est_rows = number("Plan Rows");
-    let loops = get("Actual Loops").and_then(count);
+    let loops = get("Actual Loops").and_then(json_count);
     let actual = (loops.is_some() || get("Actual Rows").is_some()).then(|| {
         let loops = loops.unwrap_or(1);
         Actual {
@@ -171,16 +171,6 @@ fn node(raw: RawNode) -> Option<PlanNode> {
         actual,
         props,
         children,
-    })
-}
-
-/// A loop count: an integer, or a whole float some versions may print.
-fn count(value: &Value) -> Option<u64> {
-    value.as_u64().or_else(|| {
-        value
-            .as_f64()
-            .filter(|f| f.is_finite() && *f >= 0.0)
-            .map(|f| f.round() as u64)
     })
 }
 
