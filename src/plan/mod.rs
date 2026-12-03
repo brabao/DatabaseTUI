@@ -196,11 +196,16 @@ impl PlanNode {
     }
 
     /// Whether estimated and actual rows per loop differ by 10× or more (the
-    /// smaller side counts as at least 1). Always `false` without ANALYZE.
+    /// smaller side counts as at least 1). `false` without ANALYZE, and `false`
+    /// for a node that never executed (zero loops): its estimate has nothing
+    /// to be checked against.
     pub fn misestimated(&self) -> bool {
         let (Some(est), Some(actual)) = (self.est_rows, self.actual) else {
             return false;
         };
+        if actual.loops == 0 {
+            return false;
+        }
         let (low, high) = if est < actual.rows {
             (est, actual.rows)
         } else {
@@ -446,6 +451,22 @@ mod tests {
             ..leaf("n")
         };
         assert!(!estimate_only.misestimated());
+    }
+
+    #[test]
+    fn never_executed_is_not_misestimated() {
+        // A node that never ran has actual rows 0 and loops 0: its estimate
+        // is never checked against a measurement.
+        let never_run = PlanNode {
+            est_rows: Some(100.0),
+            actual: Some(Actual {
+                rows: 0.0,
+                loops: 0,
+                total_ms: Some(0.0),
+            }),
+            ..leaf("n")
+        };
+        assert!(!never_run.misestimated());
     }
 
     #[test]
