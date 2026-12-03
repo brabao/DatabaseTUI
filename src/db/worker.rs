@@ -1661,6 +1661,14 @@ mod tests {
 
     #[async_trait]
     impl Session for Fake {
+        async fn explain(
+            &mut self,
+            _sql: &str,
+            _analyze: bool,
+        ) -> Result<crate::plan::RawPlan, DbError> {
+            Err(DbError::Unsupported("explain in this fake"))
+        }
+
         async fn execute(&mut self, sql: &str, sink: RowSink) -> Result<ExecSummary, DbError> {
             let _ = self.entered.send(());
             match sql {

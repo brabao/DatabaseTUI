@@ -17,6 +17,7 @@ use super::types::{
     TableDetail, TableInfo, TxMode, TxState, Value,
 };
 use super::{CancelHandle, ConnectTarget, DbError, Release, Session};
+use crate::plan::RawPlan;
 use crate::secrets::Secret;
 use crate::sql::{tokenize, Dialect, TokenKind};
 use crate::ssh::{SshError, TunnelLease};
@@ -274,6 +275,114 @@ pub async fn end_tx<S: TxControl>(session: &mut S, sql: &'static str) -> Result<
     res
 }
 
+/// The savepoint an EXPLAIN runs under inside an open transaction.
+pub const EXPLAIN_SAVEPOINT: &str = "SAVEPOINT dbtui_explain";
+/// Undoes what ran since [`EXPLAIN_SAVEPOINT`], keeping the savepoint.
+pub const EXPLAIN_ROLLBACK_TO: &str = "ROLLBACK TO SAVEPOINT dbtui_explain";
+/// Drops [`EXPLAIN_SAVEPOINT`].
+pub const EXPLAIN_RELEASE: &str = "RELEASE SAVEPOINT dbtui_explain";
+
+/// How the statements an EXPLAIN ran are undone (design §6.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExplainUndo {
+    /// It ran in a transaction opened for it (`BEGIN`, `START
+    /// TRANSACTION`): `ROLLBACK`.
+    Transaction,
+    /// It ran under [`EXPLAIN_SAVEPOINT`] in the user's transaction: back
+    /// to the savepoint, then release it. The transaction stays as it was.
+    Savepoint,
+    /// [`ExplainUndo::Savepoint`], then `ROLLBACK`: MySQL/MariaDB in manual
+    /// mode with no transaction of the user's open, where the savepoint
+    /// started one on the server (with a snapshot and metadata locks, as a
+    /// metadata lookup there does) that nothing else would end.
+    SavepointThenRollback,
+}
+
+impl ExplainUndo {
+    /// The statements that undo, in order.
+    pub fn steps(self) -> &'static [&'static str] {
+        match self {
+            ExplainUndo::Transaction => &["ROLLBACK"],
+            ExplainUndo::Savepoint => &[EXPLAIN_ROLLBACK_TO, EXPLAIN_RELEASE],
+            ExplainUndo::SavepointThenRollback => {
+                &[EXPLAIN_ROLLBACK_TO, EXPLAIN_RELEASE, "ROLLBACK"]
+            }
+        }
+    }
+}
+
+/// A session that runs the internal statements wrapping an EXPLAIN.
+#[async_trait]
+pub trait ExplainControl: Send {
+    /// Runs internal statement `sql` on the session's connection, mapping
+    /// its errors as the session does (a cancel the user asked for is
+    /// [`DbError::Cancelled`]), without telling the transaction tracker:
+    /// the state it tracks is the user's, and the EXPLAIN leaves it as it
+    /// was.
+    async fn internal(&mut self, sql: &str) -> Result<(), DbError>;
+}
+
+/// Undoes an EXPLAIN that ended with `res`, on every exit: runs the
+/// statements of `undo` in order, and only then hands `res` back
+/// (`Ok(res)`). A step that fails as [`DbError::Cancelled`] (a cancel that
+/// reached the server after the EXPLAIN ended) is tried once more. When a
+/// step fails, the undo stops and its error comes back (`Err`): the caller
+/// then reports that error, not `res`, and records that the transaction
+/// may still hold the EXPLAIN's work.
+///
+/// Nothing runs when `res` is [`DbError::ConnectionLost`]: the server
+/// undoes the transaction of a client it lost.
+pub async fn undo_explain<S: ExplainControl, T>(
+    session: &mut S,
+    undo: ExplainUndo,
+    res: Result<T, DbError>,
+) -> Result<Result<T, DbError>, DbError> {
+    if matches!(res, Err(DbError::ConnectionLost(_))) {
+        return Ok(res);
+    }
+    for step in undo.steps() {
+        match session.internal(step).await {
+            Ok(()) => {}
+            Err(DbError::Cancelled) => session.internal(step).await?,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(res)
+}
+
+/// Whether `sql` holds more than one statement: anything but whitespace
+/// and comments after a `;` (strings and comments are no boundary). An
+/// EXPLAIN takes exactly one: a second statement would run outside it, and
+/// a `COMMIT` there would end the transaction that undoes it.
+pub fn several_statements(sql: &str, dialect: Dialect) -> bool {
+    let mut after_semicolon = false;
+    for t in tokenize(sql, dialect) {
+        match t.kind {
+            TokenKind::Whitespace | TokenKind::Comment => {}
+            TokenKind::Semicolon => after_semicolon = true,
+            _ if after_semicolon => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// What [`DbError::Unsupported`] says when [`several_statements`] holds.
+pub const SEVERAL_STATEMENTS: &str = "explaining several statements at once";
+
+/// `e` with its position moved from the statement the driver sent (`sql`
+/// after a prefix of `prefix_len` bytes) to the user's `sql`: a position
+/// inside the prefix becomes `None`.
+pub fn unprefix_position(e: DbError, prefix_len: usize) -> DbError {
+    match e {
+        DbError::Query { message, position } => DbError::Query {
+            message,
+            position: position.and_then(|p| p.checked_sub(prefix_len)),
+        },
+        other => other,
+    }
+}
+
 /// A failed cancel request (on the side connection) as
 /// [`DbError::CancelFailed`]. It keeps the server's or driver's own message
 /// rather than the error's English `Display`, since the UI words the rest;
@@ -351,6 +460,10 @@ impl Tunneled {
 impl Session for Tunneled {
     async fn execute(&mut self, sql: &str, sink: RowSink) -> Result<ExecSummary, DbError> {
         let res = self.inner.execute(sql, sink).await;
+        lost_through(res, &self.lease).await
+    }
+    async fn explain(&mut self, sql: &str, analyze: bool) -> Result<RawPlan, DbError> {
+        let res = self.inner.explain(sql, analyze).await;
         lost_through(res, &self.lease).await
     }
     fn cancel_handle(&self) -> CancelHandle {

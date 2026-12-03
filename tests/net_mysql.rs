@@ -17,6 +17,7 @@ use databasetui::config::connections::{ConnectionConfig, ConnectionParams, TlsMo
 use databasetui::db::types::*;
 use databasetui::db::worker::*;
 use databasetui::db::{open_session, DbError, Session};
+use databasetui::plan::PlanFormat;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc as tmpsc;
 
@@ -1413,6 +1414,371 @@ fn metadata_unknown_branch() {
             s.commit().await.unwrap();
             assert_eq!(s.tx_state(), TxState::Idle);
             assert_eq!(count(&t, "it_unknown").await, 1, "{}", t.name);
+        }
+    });
+}
+
+/// The `id` and `v` values of `table` in `id` order, read through `s`.
+async fn values(s: &mut Box<dyn Session>, table: &str) -> Vec<Vec<Value>> {
+    let sql = format!("select id, v from {table} order by id");
+    query(s, &sql)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        .1
+}
+
+/// `(1, 'a'), (2, 'b')` as [`values`] returns them, plus `(3, 'c')` when
+/// `with_c`.
+fn ab(with_c: bool) -> Vec<Vec<Value>> {
+    let mut v = vec![
+        vec![Value::Int(1), Value::Text("a".into())],
+        vec![Value::Int(2), Value::Text("b".into())],
+    ];
+    if with_c {
+        v.push(vec![Value::Int(3), Value::Text("c".into())]);
+    }
+    v
+}
+
+/// Creates `table(id, v, n)` holding `(1, 'a', 1)` and `(2, 'b', 2)`, an
+/// empty `{table}_log`, and (as `root`, since binary logging keeps `dbtui`
+/// from creating functions on MySQL) the functions `{table}_touch()`,
+/// which inserts into the log and returns 1, and `{table}_fail()`, which
+/// inserts into the log and then fails with `boom`. A query calling them
+/// writes even under MySQL's `EXPLAIN ANALYZE`, which runs no update of its
+/// own.
+async fn explain_table(t: &Target, table: &str) {
+    setup(
+        t,
+        &[
+            &format!("drop table if exists {table}, {table}_log"),
+            &format!("create table {table}(id int primary key, v varchar(10), n int)"),
+            &format!("insert into {table} values (1, 'a', 1), (2, 'b', 2)"),
+            &format!("create table {table}_log(id int)"),
+        ],
+    )
+    .await;
+    run_all(
+        t,
+        &mut admin(t).await,
+        &[
+            &format!("drop function if exists dbtui.{table}_touch"),
+            &format!(
+                "create function dbtui.{table}_touch() returns int deterministic modifies sql data \
+                 begin insert into dbtui.{table}_log values (1); return 1; end"
+            ),
+            &format!("drop function if exists dbtui.{table}_fail"),
+            &format!(
+                "create function dbtui.{table}_fail() returns int deterministic modifies sql data \
+                 begin insert into dbtui.{table}_log values (2); \
+                 signal sqlstate '45000' set message_text = 'boom'; return 1; end"
+            ),
+        ],
+    )
+    .await;
+}
+
+/// The rows of `{table}_log` seen through `s`.
+async fn log_rows(s: &mut Box<dyn Session>, table: &str) -> i64 {
+    match one_row(s, &format!("select count(*) from {table}_log")).await[..] {
+        [Value::Int(n)] => n,
+        ref other => panic!("{other:?}"),
+    }
+}
+
+/// Waits until a statement containing `needle` is running on `t`.
+async fn wait_running(t: &Target, needle: &str) {
+    let mut s = open(t).await;
+    // Split so this query never matches itself.
+    let (head, tail) = needle.split_at(1);
+    let sql = format!(
+        "select id from information_schema.processlist \
+         where info like concat('%', '{head}', '{tail}%') and id <> connection_id()"
+    );
+    let deadline = Instant::now() + CONNECT;
+    while query(&mut s, &sql).await.unwrap().1.is_empty() {
+        assert!(Instant::now() < deadline, "{needle} never showed up");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[test]
+fn explain_estimate_and_analyze() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            explain_table(&t, "it_explain_forms").await;
+            let mut s = open(&t).await;
+            for analyze in [false, true] {
+                let raw = s
+                    .explain("select * from it_explain_forms where id = 1", analyze)
+                    .await
+                    .unwrap_or_else(|e| panic!("{}: {e}", t.name));
+                assert_eq!(raw.analyzed, analyze, "{}", t.name);
+                assert!(raw.notes.is_empty(), "{:?}", raw.notes);
+                let plan = databasetui::plan::parse(raw);
+                assert!(!plan.roots.is_empty(), "{}: {plan:?}", t.name);
+                assert_eq!(plan.analyzed, analyze, "{}", t.name);
+                assert_eq!(s.tx_state(), TxState::Idle);
+            }
+        }
+    });
+}
+
+#[test]
+fn format_by_version() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            let mut s = open(&t).await;
+            let want = match product(&t) {
+                Product::Mariadb => PlanFormat::MariadbJson,
+                _ => PlanFormat::MysqlTree,
+            };
+            for analyze in [false, true] {
+                let raw = s.explain("select 1", analyze).await.unwrap();
+                assert_eq!(raw.format, want, "{}", t.name);
+            }
+        }
+    });
+}
+
+#[test]
+fn analyze_write_is_undone() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            explain_table(&t, "it_explain_write").await;
+            let mut s = open(&t).await;
+            for sql in [
+                // MariaDB runs the update; MySQL measures it without writing.
+                "update it_explain_write set v = 'x'",
+                "select * from it_explain_write where it_explain_write_touch() = 1",
+            ] {
+                let raw = s
+                    .explain(sql, true)
+                    .await
+                    .unwrap_or_else(|e| panic!("{}: {sql}: {e}", t.name));
+                assert!(raw.analyzed);
+                assert_eq!(s.tx_state(), TxState::Idle, "{}", t.name);
+                assert_eq!(values(&mut s, "it_explain_write").await, ab(false));
+                assert_eq!(log_rows(&mut s, "it_explain_write").await, 0, "{}", t.name);
+                assert_eq!(log_rows(&mut open(&t).await, "it_explain_write").await, 0);
+            }
+            // Several statements are refused: the second would run outside
+            // the EXPLAIN (and a COMMIT among them would end the undo).
+            assert!(matches!(
+                s.explain("select 1; delete from it_explain_write", true)
+                    .await,
+                Err(DbError::Unsupported(_))
+            ));
+            assert_eq!(count(&t, "it_explain_write").await, 2);
+            // Still in autocommit: the next write commits on its own.
+            assert_eq!(
+                one_row(&mut s, "select @@autocommit").await,
+                [Value::Int(1)]
+            );
+            query(&mut s, "insert into it_explain_write_log values (9)")
+                .await
+                .unwrap();
+            assert_eq!(log_rows(&mut open(&t).await, "it_explain_write").await, 1);
+        }
+    });
+}
+
+#[test]
+fn analyze_write_inside_open_tx_keeps_user_write() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            explain_table(&t, "it_explain_tx").await;
+            let mut s = open(&t).await;
+            s.set_tx_mode(TxMode::Manual).await.unwrap();
+            query(&mut s, "insert into it_explain_tx values (3, 'c', 3)")
+                .await
+                .unwrap();
+            assert_eq!(s.tx_state(), TxState::Open);
+            for sql in [
+                "delete from it_explain_tx",
+                "select * from it_explain_tx where it_explain_tx_touch() = 1",
+            ] {
+                s.explain(sql, true)
+                    .await
+                    .unwrap_or_else(|e| panic!("{}: {sql}: {e}", t.name));
+                assert_eq!(s.tx_state(), TxState::Open);
+                // The user's insert is still in the (uncommitted)
+                // transaction; the EXPLAIN's writes are not.
+                assert_eq!(values(&mut s, "it_explain_tx").await, ab(true));
+                assert_eq!(log_rows(&mut s, "it_explain_tx").await, 0);
+                assert_eq!(count(&t, "it_explain_tx").await, 2, "{}", t.name);
+            }
+            s.rollback().await.unwrap();
+            assert_eq!(s.tx_state(), TxState::Idle);
+            assert_eq!(values(&mut s, "it_explain_tx").await, ab(false));
+        }
+    });
+}
+
+#[test]
+fn analyze_error_is_undone() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            explain_table(&t, "it_explain_err").await;
+            let mut failing = vec![(
+                "select * from it_explain_err where it_explain_err_fail() = 1",
+                "boom",
+            )];
+            if product(&t) == Product::Mariadb {
+                // Row 1 is updated before row 2 divides by zero.
+                failing.push((
+                    "update it_explain_err set n = 10 / (id - 2)",
+                    "Division by 0",
+                ));
+            }
+            let mut s = open(&t).await;
+            for (sql, error) in &failing {
+                match s.explain(sql, true).await {
+                    Err(DbError::Query { message, .. }) => {
+                        assert!(message.contains(error), "{}: {message}", t.name)
+                    }
+                    other => panic!("{}: {sql}: {other:?}", t.name),
+                }
+                assert_eq!(s.tx_state(), TxState::Idle);
+                assert_eq!(
+                    one_row(&mut s, "select n from it_explain_err where id = 1").await,
+                    [Value::Int(1)]
+                );
+                assert_eq!(log_rows(&mut s, "it_explain_err").await, 0);
+            }
+
+            // Inside an open transaction: it stays open and usable, with
+            // the user's work.
+            query(&mut s, "start transaction").await.unwrap();
+            query(&mut s, "insert into it_explain_err values (3, 'c', 3)")
+                .await
+                .unwrap();
+            for (sql, _) in &failing {
+                assert!(s.explain(sql, true).await.is_err());
+                assert_eq!(s.tx_state(), TxState::Open);
+                assert_eq!(values(&mut s, "it_explain_err").await, ab(true));
+                assert_eq!(
+                    one_row(&mut s, "select n from it_explain_err where id = 1").await,
+                    [Value::Int(1)]
+                );
+                assert_eq!(log_rows(&mut s, "it_explain_err").await, 0);
+                assert_eq!(count(&t, "it_explain_err").await, 2);
+            }
+            s.commit().await.unwrap();
+            assert_eq!(count(&t, "it_explain_err").await, 3);
+        }
+    });
+}
+
+#[test]
+fn analyze_cancelled_is_undone() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            explain_table(&t, "it_explain_cancel").await;
+            // MariaDB updates row 1, then sleeps on row 2 (a killed SLEEP
+            // fails the statement there). MySQL's EXPLAIN ANALYZE runs no
+            // update, and a killed SLEEP is no error on it: a long
+            // recursive CTE is.
+            let (slow, needle) = match product(&t) {
+                Product::Mariadb => (
+                    "update it_explain_cancel set v = 'x' where id = 1 or sleep(5) = 0",
+                    "it_explain_cancel set v",
+                ),
+                _ => (
+                    "with recursive it_explain_cte(n) as (select 1 union all select n + 1 \
+                     from it_explain_cte where n < 900) \
+                     select count(*) from it_explain_cte a, it_explain_cte b, it_explain_cte c",
+                    "it_explain_cte(n)",
+                ),
+            };
+            let mut s = open(&t).await;
+            for manual in [false, true] {
+                if manual {
+                    s.set_tx_mode(TxMode::Manual).await.unwrap();
+                    query(&mut s, "insert into it_explain_cancel values (3, 'c', 3)")
+                        .await
+                        .unwrap();
+                }
+                let before = s.tx_state();
+                let cancel = s.cancel_handle();
+                let at = Instant::now();
+                let canceller = async {
+                    wait_running(&t, needle).await;
+                    cancel.cancel().await.unwrap();
+                };
+                let (res, ()) = tokio::join!(s.explain(slow, true), canceller);
+                assert!(
+                    matches!(res, Err(DbError::Cancelled)),
+                    "{}: {res:?}",
+                    t.name
+                );
+                assert!(at.elapsed() < Duration::from_secs(5), "{:?}", at.elapsed());
+                assert_eq!(s.tx_state(), before);
+                assert_eq!(values(&mut s, "it_explain_cancel").await, ab(manual));
+                assert_eq!(count(&t, "it_explain_cancel").await, 2);
+            }
+            s.rollback().await.unwrap();
+            assert_eq!(values(&mut s, "it_explain_cancel").await, ab(false));
+        }
+    });
+}
+
+#[test]
+fn analyze_never_commits_an_untracked_transaction() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            explain_table(&t, "it_explain_call").await;
+            setup(
+                &t,
+                &[
+                    "drop procedure if exists it_explain_open",
+                    "create procedure it_explain_open() \
+                     begin start transaction; insert into it_explain_call values (3, 'c', 3); end",
+                ],
+            )
+            .await;
+            let mut s = open(&t).await;
+            // Without a sync the session cannot know the procedure left a
+            // transaction open (MariaDB's tracker even says Idle).
+            query(&mut s, "call it_explain_open()").await.unwrap();
+            let before = s.tx_state();
+            s.explain("select * from it_explain_call", true)
+                .await
+                .unwrap_or_else(|e| panic!("{}: {e}", t.name));
+            assert_eq!(s.tx_state(), before);
+            // A START TRANSACTION would have committed the insert.
+            assert_eq!(count(&t, "it_explain_call").await, 2, "{}", t.name);
+            query(&mut s, "rollback").await.unwrap();
+            assert_eq!(values(&mut s, "it_explain_call").await, ab(false));
+        }
+    });
+}
+
+#[test]
+fn explain_error_position_is_relative_to_sql() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            explain_table(&t, "it_explain_pos").await;
+            let mut s = open(&t).await;
+            let sql = "select 1 from it_explain_pos\nwhere wher x";
+            for analyze in [false, true] {
+                match s.explain(sql, analyze).await {
+                    Err(DbError::Query {
+                        position: Some(p), ..
+                    }) => assert!(sql[p..].starts_with("where"), "{}: {p}", t.name),
+                    other => panic!("{}: {other:?}", t.name),
+                }
+                assert_eq!(s.tx_state(), TxState::Idle);
+            }
+            assert_eq!(one_row(&mut s, "select 1").await, [Value::Int(1)]);
         }
     });
 }

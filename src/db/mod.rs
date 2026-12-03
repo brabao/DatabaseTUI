@@ -17,6 +17,7 @@ use async_trait::async_trait;
 use futures_util::future::BoxFuture;
 
 use crate::config::connections::{ConnectionConfig, ConnectionParams, PasswordMode};
+use crate::plan::RawPlan;
 use crate::secrets::{Secret, Secrets};
 use crate::ssh::prompt::DenyPrompter;
 use crate::ssh::tunnel::LeaseRequest;
@@ -271,6 +272,38 @@ pub trait Session: Send {
     /// open transaction; cancelling is the worker's decision, through the
     /// [`CancelHandle`]) and never leaves unread results for the next call.
     async fn execute(&mut self, sql: &str, sink: RowSink) -> Result<ExecSummary, DbError>;
+    /// The plan of `sql` (exactly ONE statement) in the richest form the
+    /// database has (design §6.3), as the server sent it. The driver picks
+    /// the form from the server version and puts what it could not do in
+    /// [`RawPlan::notes`] (an ANALYZE the database cannot run is answered
+    /// with the estimate and [`PlanNote::NoAnalyze`]).
+    ///
+    /// The EXPLAIN runs in a transaction opened for it, or under the
+    /// `dbtui_explain` savepoint when one is open, and that is always undone
+    /// before this returns, on every exit (success, server error,
+    /// cancellation): with `analyze`, which executes `sql`, no write
+    /// survives, and neither does one a server makes while only planning it
+    /// (MariaDB evaluates constant functions then). Those internal
+    /// statements bypass the transaction tracking, so [`Session::tx_state`]
+    /// afterwards is the state before. An error inside an open transaction
+    /// leaves it open and usable; PostgreSQL refuses to explain in a failed
+    /// one, as it refuses any statement. If the undo fails, its error is
+    /// returned and the tracked state says what the transaction may still
+    /// hold; if the connection drops, the server undoes it. SQLite runs
+    /// nothing (`EXPLAIN QUERY PLAN`), so it has nothing to undo.
+    ///
+    /// Cancelled like [`Session::execute`], through
+    /// [`Session::cancel_handle`]: the undo runs before
+    /// [`DbError::Cancelled`] is returned, also when the server ended the
+    /// statement early without an error (MySQL returns the partial plan of
+    /// a killed `EXPLAIN ANALYZE`). An error position is a byte
+    /// offset in `sql` (one inside the text the driver added is dropped).
+    /// Text holding several statements is refused
+    /// ([`DbError::Unsupported`]). Dropping the future midway leaves the
+    /// wrapper open: a caller that does so must close the session.
+    ///
+    /// [`PlanNote::NoAnalyze`]: crate::plan::PlanNote::NoAnalyze
+    async fn explain(&mut self, sql: &str, analyze: bool) -> Result<RawPlan, DbError>;
     /// A handle that can cancel a statement running on this session.
     fn cancel_handle(&self) -> CancelHandle;
     /// How often a cancellation must be repeated until the statement

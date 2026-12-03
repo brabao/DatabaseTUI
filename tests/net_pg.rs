@@ -13,6 +13,7 @@ use databasetui::db::types::*;
 use databasetui::db::worker::*;
 use databasetui::db::{open_session, DbError, Session};
 use databasetui::i18n::Msg;
+use databasetui::plan::PlanFormat;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc as tmpsc;
 
@@ -1207,6 +1208,262 @@ fn metadata_unknown_branch() {
             assert_eq!(one_row(&mut s, "select 1").await, [Value::Int(1)]);
             s.rollback().await.unwrap();
             assert_eq!(s.tx_state(), TxState::Idle);
+        }
+    });
+}
+
+/// The `v` values of `table` in `id` order, read through `s`.
+async fn values(s: &mut Box<dyn Session>, table: &str) -> Vec<Vec<Value>> {
+    let sql = format!("select id, v from {table} order by id");
+    query(s, &sql)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        .1
+}
+
+/// `(1, 'a'), (2, 'b')` as [`values`] returns them.
+fn ab() -> Vec<Vec<Value>> {
+    vec![
+        vec![Value::Int(1), Value::Text("a".into())],
+        vec![Value::Int(2), Value::Text("b".into())],
+    ]
+}
+
+/// Creates `table(id int primary key, v text, n int)` holding `(1, 'a')`
+/// and `(2, 'b')`.
+async fn explain_table(t: &Target, table: &str) {
+    setup(
+        t,
+        &[
+            &format!("drop table if exists {table}"),
+            &format!("create table {table}(id int primary key, v text, n int)"),
+            &format!("insert into {table} values (1, 'a', 1), (2, 'b', 2)"),
+        ],
+    )
+    .await;
+}
+
+/// Waits until a statement containing `needle` is running on `t`.
+async fn wait_running(t: &Target, needle: &str) {
+    let mut s = open(t).await;
+    // Split so this query never matches itself.
+    let (head, tail) = needle.split_at(1);
+    let sql = format!(
+        "select pid::int8 from pg_stat_activity where state = 'active' \
+         and query like '%' || '{head}' || '{tail}%' and pid <> pg_backend_pid()"
+    );
+    let deadline = Instant::now() + CONNECT;
+    while query(&mut s, &sql).await.unwrap().1.is_empty() {
+        assert!(Instant::now() < deadline, "{needle} never showed up");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[test]
+fn explain_estimate_and_analyze() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            explain_table(&t, "it_explain_forms").await;
+            let mut s = open(&t).await;
+            for analyze in [false, true] {
+                let raw = s
+                    .explain("select * from it_explain_forms where id = 1", analyze)
+                    .await
+                    .unwrap_or_else(|e| panic!("{}: {e}", t.name));
+                assert_eq!(raw.format, PlanFormat::PostgresJson, "{}", t.name);
+                assert_eq!(raw.analyzed, analyze, "{}", t.name);
+                assert!(raw.notes.is_empty(), "{:?}", raw.notes);
+                let plan = databasetui::plan::parse(raw);
+                assert_eq!(plan.roots.len(), 1, "{}: {plan:?}", t.name);
+                assert_eq!(plan.analyzed, analyze, "{}", t.name);
+                assert_eq!(s.tx_state(), TxState::Idle);
+            }
+        }
+    });
+}
+
+#[test]
+fn analyze_write_is_undone() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            explain_table(&t, "it_explain_write").await;
+            let mut s = open(&t).await;
+            let raw = s
+                .explain("update it_explain_write set v = 'x'", true)
+                .await
+                .unwrap_or_else(|e| panic!("{}: {e}", t.name));
+            assert!(raw.analyzed);
+            // The plan measured the update: it ran.
+            assert!(raw.text.contains("\"Actual Rows\""), "{}", raw.text);
+            assert_eq!(s.tx_state(), TxState::Idle);
+            assert_eq!(values(&mut s, "it_explain_write").await, ab());
+            assert_eq!(values(&mut open(&t).await, "it_explain_write").await, ab());
+            // Several statements are refused: the second would run outside
+            // the EXPLAIN (and a COMMIT among them would end the undo).
+            assert!(matches!(
+                s.explain("select 1; delete from it_explain_write", true)
+                    .await,
+                Err(DbError::Unsupported(_))
+            ));
+            // A delete, estimated or analyzed, deletes nothing.
+            for analyze in [false, true] {
+                s.explain("delete from it_explain_write", analyze)
+                    .await
+                    .unwrap();
+                assert_eq!(count(&t, "it_explain_write").await, 2);
+                assert_eq!(s.tx_state(), TxState::Idle);
+            }
+        }
+    });
+}
+
+#[test]
+fn analyze_write_inside_open_tx_keeps_user_write() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            explain_table(&t, "it_explain_tx").await;
+            let mut s = open(&t).await;
+            s.set_tx_mode(TxMode::Manual).await.unwrap();
+            query(&mut s, "insert into it_explain_tx values (3, 'c', 3)")
+                .await
+                .unwrap();
+            assert_eq!(s.tx_state(), TxState::Open);
+            s.explain("delete from it_explain_tx", true)
+                .await
+                .unwrap_or_else(|e| panic!("{}: {e}", t.name));
+            assert_eq!(s.tx_state(), TxState::Open);
+            // The user's insert is still in the transaction; the delete is not.
+            let mut want = ab();
+            want.push(vec![Value::Int(3), Value::Text("c".into())]);
+            assert_eq!(values(&mut s, "it_explain_tx").await, want);
+            assert_eq!(count(&t, "it_explain_tx").await, 2);
+            s.rollback().await.unwrap();
+            assert_eq!(s.tx_state(), TxState::Idle);
+            assert_eq!(values(&mut s, "it_explain_tx").await, ab());
+        }
+    });
+}
+
+#[test]
+fn analyze_error_is_undone() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            explain_table(&t, "it_explain_err").await;
+            // Row 1 is updated before row 2 divides by zero.
+            let failing = "update it_explain_err set n = 10 / (id - 2)";
+            let mut s = open(&t).await;
+            match s.explain(failing, true).await {
+                Err(DbError::Query { message, .. }) => {
+                    assert!(message.contains("division by zero"), "{message}")
+                }
+                other => panic!("{}: {other:?}", t.name),
+            }
+            assert_eq!(s.tx_state(), TxState::Idle);
+            assert_eq!(
+                one_row(&mut s, "select sum(n) from it_explain_err").await,
+                [Value::Int(3)]
+            );
+
+            // Inside an open transaction: it stays open and usable, with
+            // the user's work.
+            query(&mut s, "begin").await.unwrap();
+            query(&mut s, "insert into it_explain_err values (3, 'c', 3)")
+                .await
+                .unwrap();
+            assert!(s.explain(failing, true).await.is_err());
+            assert_eq!(s.tx_state(), TxState::Open);
+            assert_eq!(
+                one_row(&mut s, "select sum(n) from it_explain_err").await,
+                [Value::Int(6)]
+            );
+            s.commit().await.unwrap();
+            assert_eq!(count(&t, "it_explain_err").await, 3);
+
+            // A transaction the server already aborted stays failed: the
+            // savepoint is refused, as any statement would be.
+            query(&mut s, "begin").await.unwrap();
+            assert!(query(&mut s, "select 1/0").await.is_err());
+            assert_eq!(s.tx_state(), TxState::Failed);
+            match s.explain("select 1", true).await {
+                Err(DbError::Query { message, .. }) => {
+                    assert!(message.contains("aborted"), "{message}")
+                }
+                other => panic!("{}: {other:?}", t.name),
+            }
+            assert_eq!(s.tx_state(), TxState::Failed);
+            s.rollback().await.unwrap();
+            assert_eq!(s.tx_state(), TxState::Idle);
+        }
+    });
+}
+
+#[test]
+fn analyze_cancelled_is_undone() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            explain_table(&t, "it_explain_cancel").await;
+            // The update writes every row before the first sleep.
+            let slow = "with w as (update it_explain_cancel set v = 'x' returning id) \
+                        select pg_sleep(5) from w";
+            let mut s = open(&t).await;
+            for manual in [false, true] {
+                if manual {
+                    s.set_tx_mode(TxMode::Manual).await.unwrap();
+                    query(&mut s, "insert into it_explain_cancel values (3, 'c', 3)")
+                        .await
+                        .unwrap();
+                }
+                let before = s.tx_state();
+                let cancel = s.cancel_handle();
+                let at = Instant::now();
+                let canceller = async {
+                    wait_running(&t, "it_explain_cancel set v").await;
+                    cancel.cancel().await.unwrap();
+                };
+                let (res, ()) = tokio::join!(s.explain(slow, true), canceller);
+                assert!(
+                    matches!(res, Err(DbError::Cancelled)),
+                    "{}: {res:?}",
+                    t.name
+                );
+                assert!(at.elapsed() < Duration::from_secs(5), "{:?}", at.elapsed());
+                assert_eq!(s.tx_state(), before);
+                let mut want = ab();
+                if manual {
+                    want.push(vec![Value::Int(3), Value::Text("c".into())]);
+                }
+                assert_eq!(values(&mut s, "it_explain_cancel").await, want);
+                assert_eq!(count(&t, "it_explain_cancel").await, 2);
+            }
+            s.rollback().await.unwrap();
+            assert_eq!(values(&mut s, "it_explain_cancel").await, ab());
+        }
+    });
+}
+
+#[test]
+fn explain_error_position_is_relative_to_sql() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            explain_table(&t, "it_explain_pos").await;
+            let mut s = open(&t).await;
+            let sql = "select nope from it_explain_pos";
+            for analyze in [false, true] {
+                match s.explain(sql, analyze).await {
+                    Err(DbError::Query {
+                        position: Some(p), ..
+                    }) => assert!(sql[p..].starts_with("nope"), "{}: {p}", t.name),
+                    other => panic!("{}: {other:?}", t.name),
+                }
+                assert_eq!(s.tx_state(), TxState::Idle);
+            }
+            assert_eq!(one_row(&mut s, "select 1").await, [Value::Int(1)]);
         }
     });
 }

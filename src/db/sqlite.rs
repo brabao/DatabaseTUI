@@ -15,8 +15,9 @@ use super::types::{
     SchemaInfo, ServerVersion, SinkMsg, StatementKind, TableColumns, TableDetail, TableInfo,
     TableType, TxMode, TxState, Value,
 };
-use super::{CancelHandle, ConnectTarget, DbError, Driver, Session};
+use super::{net, CancelHandle, ConnectTarget, DbError, Driver, Session};
 use crate::config::connections::ConnectionParams;
+use crate::plan::{PlanFormat, PlanNote, RawPlan};
 use crate::sql::{tokenize, Dialect, TokenKind};
 
 /// Rows per [`SinkMsg::Rows`] batch.
@@ -27,6 +28,8 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 const SQLITE_INTERRUPT: &str = "9";
 /// SQLite's message for a statement that ends too early.
 const INCOMPLETE_INPUT: &str = "incomplete input";
+/// What an EXPLAIN puts before the statement.
+const EXPLAIN_PREFIX: &str = "EXPLAIN QUERY PLAN ";
 /// How often an interrupt is repeated until the statement returns: an
 /// interrupt sent before SQLite starts the statement is lost.
 const CANCEL_RETRY: Duration = Duration::from_millis(50);
@@ -394,6 +397,52 @@ impl Session for SqliteSession {
             let _ = send(&sink, msg).await;
         }
         Ok(summary)
+    }
+
+    /// `EXPLAIN QUERY PLAN`, one `id|parent|detail` line per row. SQLite
+    /// cannot measure a plan: with `analyze` the estimate comes back with
+    /// [`PlanNote::NoAnalyze`]. Nothing runs, so nothing is undone, and the
+    /// transaction state does not change.
+    async fn explain(&mut self, sql: &str, analyze: bool) -> Result<RawPlan, DbError> {
+        if net::several_statements(sql, Dialect::Sqlite) {
+            return Err(DbError::Unsupported(net::SEVERAL_STATEMENTS));
+        }
+        let wrapped = format!("{EXPLAIN_PREFIX}{sql}");
+        let rows = match sqlx::raw_sql(sqlx::AssertSqlSafe(wrapped.clone()))
+            .fetch_all(&mut self.conn)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                let engine = matches!(e, sqlx::Error::Database(_));
+                let mut err = map_err(e);
+                if let DbError::Query { message, position } = &mut err {
+                    if engine {
+                        *position = self.error_position(&wrapped, message).await;
+                    }
+                }
+                return Err(net::unprefix_position(err, EXPLAIN_PREFIX.len()));
+            }
+        };
+        let lines: Vec<String> = rows
+            .iter()
+            .map(|r| {
+                let id: i64 = r.try_get("id").unwrap_or_default();
+                let parent: i64 = r.try_get("parent").unwrap_or_default();
+                let detail: String = r.try_get("detail").unwrap_or_default();
+                format!("{id}|{parent}|{detail}")
+            })
+            .collect();
+        Ok(RawPlan {
+            format: PlanFormat::SqliteRows,
+            text: lines.join("\n"),
+            analyzed: false,
+            notes: if analyze {
+                vec![PlanNote::NoAnalyze]
+            } else {
+                Vec::new()
+            },
+        })
     }
 
     fn cancel_retry(&self) -> Option<Duration> {

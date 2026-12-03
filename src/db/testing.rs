@@ -67,6 +67,7 @@ use super::types::{
 use super::worker::MetadataRequest;
 use super::{CancelHandle, ConnectTarget, DbError, Driver, Release, Session};
 use crate::config::connections::{ConnectionConfig, ConnectionParams};
+use crate::plan::{PlanFormat, PlanNote, RawPlan};
 use crate::ssh::{PromptRequest, SshError};
 
 /// The host prefix that marks a fake server.
@@ -711,6 +712,21 @@ impl Session for FakeSession {
             self.tx = tx;
         }
         result
+    }
+
+    /// A fixed one-node SQLite plan (an ANALYZE gets the estimate and
+    /// [`PlanNote::NoAnalyze`]); nothing runs and nothing is recorded.
+    async fn explain(&mut self, _sql: &str, analyze: bool) -> Result<RawPlan, DbError> {
+        Ok(RawPlan {
+            format: PlanFormat::SqliteRows,
+            text: "2|0|SCAN fake".into(),
+            analyzed: false,
+            notes: if analyze {
+                vec![PlanNote::NoAnalyze]
+            } else {
+                Vec::new()
+            },
+        })
     }
 
     /// A cancel that reaches the session before `execute` started is wiped

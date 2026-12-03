@@ -40,6 +40,7 @@ use super::types::{
 use super::{CancelHandle, ConnectTarget, DbError, Driver, Release, Session};
 use crate::config::connections::{ConnectionParams, TlsMode};
 use crate::i18n::Msg;
+use crate::plan::{PlanFormat, RawPlan};
 use crate::secrets::Secret;
 use crate::sql::{classify, Dialect};
 
@@ -379,7 +380,7 @@ fn may_return_rows(sql: &str, kind: StatementKind) -> bool {
         StatementKind::Insert | StatementKind::Update | StatementKind::Delete => {
             words(sql).iter().any(|w| w == "RETURNING")
         }
-        StatementKind::Ddl | StatementKind::Transaction => false,
+        StatementKind::Ddl | StatementKind::Transaction | StatementKind::Explain => false,
     }
 }
 
@@ -398,6 +399,31 @@ fn byte_position(sql: &str, chars: usize) -> Option<usize> {
         .map(|(b, _)| b)
         .chain(std::iter::once(sql.len()))
         .nth(index)
+}
+
+/// The prefix of an EXPLAIN of `sql`: the estimate, or the measured plan.
+fn explain_prefix(analyze: bool) -> &'static str {
+    if analyze {
+        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "
+    } else {
+        "EXPLAIN (FORMAT JSON) "
+    }
+}
+
+/// Runs EXPLAIN statement `sql` and returns its output: the text of each
+/// row's single cell, joined with line breaks (one JSON document).
+async fn plan_text(conn: &mut PgConnection, sql: &str) -> Result<String, sqlx::Error> {
+    let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
+        .fetch_all(&mut *conn)
+        .await?;
+    let lines: Vec<String> = rows
+        .iter()
+        .map(|row| match row.try_get_raw(0) {
+            Ok(raw) if !raw.is_null() => raw.as_str().unwrap_or_default().to_owned(),
+            _ => String::new(),
+        })
+        .collect();
+    Ok(lines.join("\n"))
 }
 
 /// Databases a session can open: no templates, none closed to connections.
@@ -731,6 +757,88 @@ impl PgSession {
             .map_err(|e| self.map_err(e, sql))
     }
 
+    /// Opens the wrapper of an EXPLAIN (design §6.3) and says how to undo
+    /// it: `BEGIN` with no transaction open, [`net::EXPLAIN_SAVEPOINT`]
+    /// inside one. In a failed transaction the savepoint is refused, as any
+    /// statement is. When the state is unknown, a savepoint the server
+    /// refuses for lack of a transaction (`25P01`) means none is open.
+    ///
+    /// On failure nothing is left to undo, and the tracked state says what
+    /// the server holds: a lost connection ends the transaction, and a
+    /// failed savepoint aborts the open one.
+    async fn explain_begin(&mut self) -> Result<net::ExplainUndo, DbError> {
+        use net::ExplainControl as _;
+        let state = self.tracker.state();
+        let res = match state {
+            TxState::Idle => self
+                .internal("BEGIN")
+                .await
+                .map(|()| net::ExplainUndo::Transaction),
+            TxState::Open | TxState::Failed => self
+                .internal(net::EXPLAIN_SAVEPOINT)
+                .await
+                .map(|()| net::ExplainUndo::Savepoint),
+            TxState::Unknown => match sqlx::raw_sql(net::EXPLAIN_SAVEPOINT)
+                .execute(&mut self.conn)
+                .await
+            {
+                Ok(_) => Ok(net::ExplainUndo::Savepoint),
+                Err(sqlx::Error::Database(db))
+                    if db.code().as_deref() == Some(NO_ACTIVE_TRANSACTION) =>
+                {
+                    self.internal("BEGIN")
+                        .await
+                        .map(|()| net::ExplainUndo::Transaction)
+                }
+                Err(e) => Err(self.meta_err(e)),
+            },
+        };
+        match &res {
+            Err(DbError::ConnectionLost(_)) => {
+                self.tracker.after("", false, true);
+            }
+            Err(_) if state == TxState::Idle => {
+                // A BEGIN that failed opened nothing; a ROLLBACK makes sure
+                // (none open: only a warning).
+                let _ = self.internal("ROLLBACK").await;
+            }
+            Err(_) if state == TxState::Open => self.tracker.apply_sync(&SyncedState {
+                tx: Some(TxState::Failed),
+                ..SyncedState::default()
+            }),
+            _ => {}
+        }
+        res
+    }
+
+    /// Ends an EXPLAIN that returned `res`: undoes it (see
+    /// [`net::undo_explain`]) and returns `res`, or the undo's error. The
+    /// tracked state stays the user's, unless the connection was lost (no
+    /// transaction then) or the undo failed (the transaction, now failed,
+    /// may still hold the EXPLAIN's work: the user rolls it back).
+    async fn explain_end<T>(
+        &mut self,
+        undo: net::ExplainUndo,
+        res: Result<T, DbError>,
+    ) -> Result<T, DbError> {
+        let res = match net::undo_explain(self, undo, res).await {
+            Ok(res) => res,
+            Err(e) => {
+                if !matches!(e, DbError::ConnectionLost(_)) {
+                    self.tracker.apply_sync(&SyncedState {
+                        tx: Some(TxState::Failed),
+                        ..SyncedState::default()
+                    });
+                }
+                Err(e)
+            }
+        };
+        if matches!(res, Err(DbError::ConnectionLost(_))) {
+            self.tracker.after("", false, true);
+        }
+        res
+    }
+
     /// Maps an error of an internal (metadata) query.
     fn meta_err(&self, e: sqlx::Error) -> DbError {
         net::meta_err(self.map_err(e, ""))
@@ -799,6 +907,17 @@ impl PgSession {
 }
 
 #[async_trait]
+impl net::ExplainControl for PgSession {
+    async fn internal(&mut self, sql: &str) -> Result<(), DbError> {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
+            .execute(&mut self.conn)
+            .await
+            .map(|_| ())
+            .map_err(|e| self.meta_err(e))
+    }
+}
+
+#[async_trait]
 impl Session for PgSession {
     async fn execute(&mut self, sql: &str, sink: RowSink) -> Result<ExecSummary, DbError> {
         if client_copy(sql) {
@@ -843,6 +962,35 @@ impl Session for PgSession {
         }
         self.tracker.after(sql, res.is_ok(), lost);
         res
+    }
+
+    /// `EXPLAIN (FORMAT JSON)`, or `EXPLAIN (ANALYZE, BUFFERS, FORMAT
+    /// JSON)`, inside `BEGIN` ... `ROLLBACK`, or under the `dbtui_explain`
+    /// savepoint in an open transaction.
+    async fn explain(&mut self, sql: &str, analyze: bool) -> Result<RawPlan, DbError> {
+        if net::several_statements(sql, Dialect::Postgres) {
+            return Err(DbError::Unsupported(net::SEVERAL_STATEMENTS));
+        }
+        self.cancel_requested.store(false, Ordering::SeqCst);
+        let prefix = explain_prefix(analyze);
+        let undo = self.explain_begin().await?;
+        let wrapped = format!("{prefix}{sql}");
+        let res = plan_text(&mut self.conn, &wrapped)
+            .await
+            .map_err(|e| net::unprefix_position(self.map_err(e, &wrapped), prefix.len()));
+        let text = self.explain_end(undo, res).await?;
+        // A cancel the server answered without an error (MySQL ends a
+        // killed EXPLAIN ANALYZE early and returns the partial plan) is
+        // still the user's cancel.
+        if self.cancel_requested.load(Ordering::SeqCst) {
+            return Err(DbError::Cancelled);
+        }
+        Ok(RawPlan {
+            format: PlanFormat::PostgresJson,
+            text,
+            analyzed: analyze,
+            notes: Vec::new(),
+        })
     }
 
     fn cancel_handle(&self) -> CancelHandle {
