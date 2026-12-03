@@ -7,6 +7,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::widgets::StatefulWidget;
+use unicode_width::UnicodeWidthChar;
 
 use crate::i18n::{tr, trf, Msg};
 use crate::plan::{PlanNode, PlanNote};
@@ -116,26 +117,39 @@ pub fn details_view(node: &PlanNode) -> TextViewState {
     TextViewState::new(title, details_text(node))
 }
 
-/// One column of the table: its header, a cell per visible row and its width.
+/// Which value a table column shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Object,
+    Cost,
+    Rows,
+    Loops,
+    Time,
+    Share,
+}
+
+/// One column of the table: what it shows, its header and its width.
 struct Column {
+    kind: Kind,
     header: String,
-    cells: Vec<String>,
     right: bool,
     width: usize,
 }
 
 impl Column {
-    fn new(header: &str, cells: Vec<String>, right: bool, cap: usize) -> Self {
+    /// A column of `kind`, as wide as the widest of its header and its
+    /// cell in every one of `cells`, up to `cap`.
+    fn new(header: &str, kind: Kind, cells: &[Cells], right: bool, cap: usize) -> Self {
         let width = cells
             .iter()
-            .map(|c| text_width(c))
+            .map(|c| text_width(c.text(kind)))
             .chain([text_width(header)])
             .max()
             .unwrap_or(0)
             .min(cap);
         Column {
+            kind,
             header: header.to_string(),
-            cells,
             right,
             width,
         }
@@ -152,6 +166,35 @@ struct Cells {
     time: String,
     share: String,
     misestimated: bool,
+}
+
+impl Cells {
+    /// The text of the cell of column `kind`.
+    fn text(&self, kind: Kind) -> &str {
+        match kind {
+            Kind::Object => &self.object,
+            Kind::Cost => &self.cost,
+            Kind::Rows => &self.rows,
+            Kind::Loops => &self.loops,
+            Kind::Time => &self.time,
+            Kind::Share => &self.share,
+        }
+    }
+}
+
+/// The cells of every node of the plan, collapsed or not, in tree order:
+/// the columns and their widths come from all of them, so the table does not
+/// reflow while the tree scrolls or folds.
+fn all_cells(tab: &PlanTab) -> Vec<Cells> {
+    fn walk(tab: &PlanTab, nodes: &[PlanNode], depth: usize, out: &mut Vec<Cells>) {
+        for node in nodes {
+            out.push(cells_of(tab, node, depth, !node.children.is_empty(), false));
+            walk(tab, &node.children, depth + 1, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(tab, &tab.plan.roots, 0, &mut out);
+    out
 }
 
 fn cells_of(
@@ -195,57 +238,38 @@ fn cells_of(
     }
 }
 
-/// The columns drawn in `width` columns for `cells`, and the width of the
-/// operation (the rest). When they do not fit, columns go in this order:
-/// loops, object, cost; the operation always stays.
+/// The columns drawn in `width` columns for `cells` (those of every node of
+/// the plan, see [`all_cells`]), and the width of the operation (the rest).
+/// When they do not fit, columns go in this order: loops, object, cost; the
+/// operation always stays.
 fn columns(tab: &PlanTab, cells: &[Cells], width: usize) -> (Vec<Column>, usize) {
-    let any = |f: &dyn Fn(&Cells) -> bool| cells.iter().any(f);
-    let col = |header: Msg, f: &dyn Fn(&Cells) -> &String, right: bool, cap: usize| {
-        Column::new(
-            tr(header),
-            cells.iter().map(|c| f(c).clone()).collect(),
-            right,
-            cap,
-        )
-    };
     let analyzed = tab.plan.roots.iter().any(has_actual);
     let rows_header = if analyzed {
         Msg::PlanColRowsActual
     } else {
         Msg::PlanColRows
     };
+    let wanted = |kind: Kind| match kind {
+        // Only worth a column when some node ran more than once.
+        Kind::Loops => cells
+            .iter()
+            .any(|c| c.loops.parse::<u64>().is_ok_and(|n| n > 1)),
+        _ => cells.iter().any(|c| !c.text(kind).is_empty()),
+    };
     // Display order; a column without any value is not there at all.
-    let mut shown: Vec<(&str, Option<Column>)> = vec![
-        (
-            "object",
-            any(&|c| !c.object.is_empty())
-                .then(|| col(Msg::PlanColObject, &|c| &c.object, false, OBJECT_MAX)),
-        ),
-        (
-            "cost",
-            any(&|c| !c.cost.is_empty())
-                .then(|| col(Msg::PlanColCost, &|c| &c.cost, true, usize::MAX)),
-        ),
-        (
-            "rows",
-            any(&|c| !c.rows.is_empty()).then(|| col(rows_header, &|c| &c.rows, true, usize::MAX)),
-        ),
-        (
-            "loops",
-            any(&|c| c.loops.parse::<u64>().is_ok_and(|n| n > 1))
-                .then(|| col(Msg::PlanColLoops, &|c| &c.loops, true, usize::MAX)),
-        ),
-        (
-            "time",
-            any(&|c| !c.time.is_empty())
-                .then(|| col(Msg::PlanColTime, &|c| &c.time, true, usize::MAX)),
-        ),
-        (
-            "share",
-            any(&|c| !c.share.is_empty())
-                .then(|| col(Msg::PlanColShare, &|c| &c.share, true, usize::MAX)),
-        ),
-    ];
+    let mut shown: Vec<Option<Column>> = [
+        (Kind::Object, Msg::PlanColObject, false, OBJECT_MAX),
+        (Kind::Cost, Msg::PlanColCost, true, usize::MAX),
+        (Kind::Rows, rows_header, true, usize::MAX),
+        (Kind::Loops, Msg::PlanColLoops, true, usize::MAX),
+        (Kind::Time, Msg::PlanColTime, true, usize::MAX),
+        (Kind::Share, Msg::PlanColShare, true, usize::MAX),
+    ]
+    .into_iter()
+    .map(|(kind, header, right, cap)| {
+        wanted(kind).then(|| Column::new(tr(header), kind, cells, right, cap))
+    })
+    .collect();
     let operation_width = cells
         .iter()
         .map(|c| text_width(&c.operation))
@@ -253,23 +277,21 @@ fn columns(tab: &PlanTab, cells: &[Cells], width: usize) -> (Vec<Column>, usize)
         .max()
         .unwrap_or(0);
     let need = operation_width.clamp(1, OPERATION_MIN);
-    let used = |shown: &[(&str, Option<Column>)]| -> usize {
-        shown
-            .iter()
-            .filter_map(|(_, c)| c.as_ref())
-            .map(|c| GAP + c.width)
-            .sum()
-    };
-    for name in ["loops", "object", "cost"] {
+    let used =
+        |shown: &[Option<Column>]| -> usize { shown.iter().flatten().map(|c| GAP + c.width).sum() };
+    for drop in [Kind::Loops, Kind::Object, Kind::Cost] {
         if need + used(&shown) <= width {
             break;
         }
-        if let Some(slot) = shown.iter_mut().find(|(n, _)| *n == name) {
-            slot.1 = None;
+        if let Some(slot) = shown
+            .iter_mut()
+            .find(|c| c.as_ref().is_some_and(|c| c.kind == drop))
+        {
+            *slot = None;
         }
     }
     let used = used(&shown);
-    let columns: Vec<Column> = shown.into_iter().filter_map(|(_, c)| c).collect();
+    let columns: Vec<Column> = shown.into_iter().flatten().collect();
     (columns, width.saturating_sub(used).max(1))
 }
 
@@ -319,7 +341,11 @@ impl StatefulWidget for PlanView<'_> {
             buf.set_stringn(
                 area.x,
                 end - 1,
-                tr(Msg::PlanFooter),
+                tr(if tab.plan.roots.is_empty() {
+                    Msg::PlanFooterRaw
+                } else {
+                    Msg::PlanFooter
+                }),
                 width,
                 Style::default().fg(t.dim),
             );
@@ -339,7 +365,6 @@ impl StatefulWidget for PlanView<'_> {
 
 /// The raw text, from `raw_scroll`.
 fn draw_raw(tab: &mut PlanTab, body: Rect, buf: &mut Buffer, t: &Theme) {
-    let text = tab.raw_text();
     if tab.plan.raw.text.trim().is_empty() {
         buf.set_stringn(
             body.x,
@@ -350,18 +375,41 @@ fn draw_raw(tab: &mut PlanTab, body: Rect, buf: &mut Buffer, t: &Theme) {
         );
         return;
     }
-    let lines: Vec<&str> = text.lines().collect();
+    let lines: Vec<&str> = tab.raw_text().lines().collect();
     let height = usize::from(body.height);
-    tab.raw_scroll = tab.raw_scroll.min(lines.len().saturating_sub(height));
-    for (i, line) in lines.iter().skip(tab.raw_scroll).take(height).enumerate() {
+    let width = usize::from(body.width);
+    let scroll = tab.raw_scroll.min(lines.len().saturating_sub(height));
+    // The last column of the longest line can be the last one shown.
+    let longest = lines.iter().map(|l| text_width(l)).max().unwrap_or(0);
+    let hscroll = tab.raw_hscroll.min(longest.saturating_sub(width));
+    for (i, line) in lines.iter().skip(scroll).take(height).enumerate() {
         buf.set_stringn(
             body.x,
             body.y + i as u16,
-            line.replace('\t', "  "),
-            usize::from(body.width),
+            skip_columns(line, hscroll),
+            width,
             Style::default().fg(t.text),
         );
     }
+    tab.raw_scroll = scroll;
+    tab.raw_hscroll = hscroll;
+}
+
+/// `line` without its first `skip` display columns (tabs as two spaces). A
+/// wide character cut by the edge leaves a blank in its place.
+fn skip_columns(line: &str, skip: usize) -> String {
+    let mut out = String::new();
+    let mut at = 0;
+    for c in line.replace('\t', "  ").chars() {
+        let w = c.width().unwrap_or(0);
+        if at >= skip {
+            out.push(c);
+        } else if at + w > skip {
+            out.extend(std::iter::repeat_n(' ', at + w - skip));
+        }
+        at += w;
+    }
+    out
 }
 
 /// The header and the visible rows of the tree.
@@ -393,9 +441,9 @@ fn draw_tree(tab: &mut PlanTab, body: Rect, buf: &mut Buffer, t: &Theme) {
             Some(cells_of(tab, node, r.depth, r.has_children, r.collapsed))
         })
         .collect();
-    // Widths from the visible rows only: the table never changes width
-    // while scrolling much, and a long plan costs nothing extra.
-    let (columns, operation_width) = columns(tab, &cells, usize::from(body.width));
+    // Widths and columns from every node of the plan, not only those in
+    // view: the table does not reflow while scrolling or folding.
+    let (columns, operation_width) = columns(tab, &all_cells(tab), usize::from(body.width));
     let draw_line = |buf: &mut Buffer,
                      y: u16,
                      style: Style,
@@ -429,13 +477,11 @@ fn draw_tree(tab: &mut PlanTab, body: Rect, buf: &mut Buffer, t: &Theme) {
                 style.bg(t.cursor_line_bg).add_modifier(Modifier::BOLD)
             };
         }
-        let rows_column = columns
-            .iter()
-            .position(|c| c.header.starts_with(tr(Msg::PlanColRows)));
         draw_line(buf, y, style, &cell.operation, &|i| {
-            let text = columns[i].cells.get(n).cloned().unwrap_or_default();
+            let kind = columns[i].kind;
+            let text = cell.text(kind).to_string();
             // A misestimated node: its row counts are the warning.
-            if cell.misestimated && Some(i) == rows_column {
+            if cell.misestimated && kind == Kind::Rows {
                 (text, style.fg(t.warning))
             } else {
                 (text, style)
@@ -683,19 +729,7 @@ mod tests {
             .unwrap()
             .loops = 3;
         let tab = PlanTab::new(plan);
-        let cells: Vec<Cells> = tab
-            .rows()
-            .iter()
-            .map(|r| {
-                cells_of(
-                    &tab,
-                    tab.plan.node(&r.path).unwrap(),
-                    r.depth,
-                    r.has_children,
-                    r.collapsed,
-                )
-            })
-            .collect();
+        let cells = all_cells(&tab);
         let names = |w: usize| -> Vec<String> {
             columns(&tab, &cells, w)
                 .0
@@ -794,5 +828,111 @@ mod tests {
             "{}",
             line(&term, 1)
         );
+    }
+
+    #[test]
+    fn analyzed_60_drops_columns() {
+        init(Locale::PtBr);
+        let mut plan = analyzed_plan();
+        plan.roots[0].children[0].children[1]
+            .actual
+            .as_mut()
+            .unwrap()
+            .loops = 3;
+        let mut tab = PlanTab::new(plan);
+        let term = draw(&mut tab, 60, 9);
+        let header = line(&term, 1);
+        assert!(!header.contains(tr(Msg::PlanColLoops)), "{header}");
+        assert!(!header.contains(tr(Msg::PlanColObject)), "{header}");
+        assert!(header.contains(tr(Msg::PlanColTime)), "{header}");
+        insta::assert_snapshot!(term.backend());
+    }
+
+    #[test]
+    fn estimated_tree_with_a_no_analyze_note() {
+        init(Locale::PtBr);
+        let mut p = estimated_plan();
+        p.notes = vec![PlanNote::NoAnalyze];
+        let mut tab = PlanTab::new(p);
+        let term = draw(&mut tab, 80, 8);
+        assert!(line(&term, 1).contains(tr(Msg::PlanNoteNoAnalyze)));
+        assert!(line(&term, 2).contains(tr(Msg::PlanColOperation)));
+        assert!(line(&term, 3).contains("Nested Loop"));
+        insta::assert_snapshot!(term.backend());
+    }
+
+    #[test]
+    fn columns_do_not_reflow_while_scrolling_or_folding() {
+        init(Locale::PtBr);
+        // Only the last node has loops and a wide object.
+        let mut plan = analyzed_plan();
+        let hash = &mut plan.roots[0].children[0].children[1];
+        hash.actual.as_mut().unwrap().loops = 3;
+        hash.object = Some("a_rather_long_table_name".into());
+        let header = |tab: &mut PlanTab| {
+            let term = draw(tab, 120, 5);
+            line(&term, 1)
+        };
+        let mut tab = PlanTab::new(plan);
+        let first = header(&mut tab);
+        assert!(first.contains(tr(Msg::PlanColLoops)), "{first}");
+        // Scrolled to the last node, or with its branch folded: same table.
+        tab.cursor = 3;
+        assert_eq!(header(&mut tab), first);
+        tab.cursor = 1;
+        tab.collapsed.insert(vec![0, 0]);
+        assert_eq!(header(&mut tab), first);
+    }
+
+    #[test]
+    fn a_long_raw_line_is_readable_by_scrolling_sideways() {
+        init(Locale::PtBr);
+        // 'é' is narrow, '界' takes two columns; the line is 60 columns.
+        let text = format!("head\n{}界{}END", "é".repeat(30), "z".repeat(25));
+        let mut p = plan(Vec::new(), false);
+        p.raw.text = text;
+        let mut tab = PlanTab::new(p);
+        assert!(tab.raw);
+        let width = 30;
+        let row = |tab: &mut PlanTab| {
+            let term = draw(tab, width + 2, 5);
+            line(&term, 2).trim_matches('│').trim_end().to_string()
+        };
+        // Cut at the panel's edge at first.
+        assert!(!row(&mut tab).contains("END"));
+        let mut seen = vec![row(&mut tab)];
+        for _ in 0..30 {
+            tab.expand();
+            seen.push(row(&mut tab));
+        }
+        // The end of the line is reached, and it is the clamp: more presses
+        // change nothing.
+        let last = seen.last().unwrap().clone();
+        assert!(last.ends_with("END"), "{last}");
+        assert_eq!(tab.raw_hscroll, 60 - usize::from(width));
+        tab.expand();
+        assert_eq!(row(&mut tab), last);
+        // The wide character is never split: it shows whole or not at all,
+        // and every column of the line is seen at some point.
+        let all = seen.concat();
+        assert!(all.contains('界'));
+        assert!(!all.contains('\u{fffd}'));
+        // Back to the left edge.
+        for _ in 0..30 {
+            tab.collapse();
+            let _ = row(&mut tab);
+        }
+        assert_eq!(tab.raw_hscroll, 0);
+        assert!(row(&mut tab).starts_with('é'));
+    }
+
+    #[test]
+    fn skip_columns_blanks_a_cut_wide_character() {
+        assert_eq!(skip_columns("ab界cd", 0), "ab界cd");
+        assert_eq!(skip_columns("ab界cd", 2), "界cd");
+        assert_eq!(skip_columns("ab界cd", 3), " cd");
+        assert_eq!(skip_columns("ab界cd", 4), "cd");
+        assert_eq!(skip_columns("ab", 9), "");
+        assert_eq!(skip_columns("a\tb", 1), "  b");
     }
 }

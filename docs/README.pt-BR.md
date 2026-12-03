@@ -163,8 +163,8 @@ seleciona tudo o que já foi carregado.
 | `[` | Resultado anterior |
 | `]` | Próximo resultado |
 | `Enter` | Expandir / recolher nó do plano |
-| `←` / `h` | Recolher nó do plano / ir ao pai |
-| `→` / `l` | Expandir nó do plano |
+| `←` / `h` | Recolher nó / ir ao pai (bruto: rolar ←) |
+| `→` / `l` | Expandir nó do plano (bruto: rolar →) |
 | `v` | Detalhes do nó do plano |
 | `r` | Plano: árvore / texto bruto |
 | `y` | Copiar texto do plano |

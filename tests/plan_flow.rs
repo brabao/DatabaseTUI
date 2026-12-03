@@ -533,7 +533,7 @@ fn plan_keys() {
     assert!(!plan_tab(&t).raw);
     assert_eq!(plan_tab(&t).cursor, 1, "the cursor is kept");
     // `y` copies the raw text.
-    let raw = plan_tab(&t).raw_text();
+    let raw = plan_tab(&t).raw_text().to_string();
     t.app.take_terminal_output();
     t.plain(KeyCode::Char('y'));
     let out = t.app.take_terminal_output();
@@ -607,10 +607,13 @@ fn plan_keys_switch_result_tabs() {
     assert_eq!(active(&t), 0);
     t.plain(KeyCode::Char(']'));
     assert_eq!(active(&t), 1);
-    // The palette reaches the plan actions too, without a panic, from
-    // anywhere.
-    t.plain(KeyCode::F(1));
-    assert!(plan_tab(&t).cursor == 0);
+    // The palette lists and runs the plan actions.
+    assert!(!plan_tab(&t).raw);
+    t.key(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    t.type_str(tr(Msg::KeyPlanRaw));
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    assert!(plan_tab(&t).raw, "the palette ran the plan action");
 }
 
 #[test]
