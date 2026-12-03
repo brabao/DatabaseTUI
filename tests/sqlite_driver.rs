@@ -884,3 +884,57 @@ async fn capture_sqlite_plans() {
         std::fs::write(out.join(format!("{name}.estimate.txt")), lines.join("\n")).unwrap();
     }
 }
+
+#[tokio::test]
+async fn explain_query_plan() {
+    let (_d, mut s) = fixture().await;
+    let raw = s
+        .explain(
+            "SELECT * FROM orders o JOIN customers c ON c.id = o.customer_id WHERE c.id = 1",
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(raw.format, databasetui::plan::PlanFormat::SqliteRows);
+    assert!(!raw.analyzed);
+    assert!(raw.notes.is_empty());
+    // One `id|parent|detail` line per node.
+    let lines: Vec<&str> = raw.text.lines().collect();
+    assert!(lines.len() >= 2, "{}", raw.text);
+    for line in &lines {
+        let parts: Vec<&str> = line.splitn(3, '|').collect();
+        assert_eq!(parts.len(), 3, "{line}");
+        assert!(
+            parts[0].parse::<i64>().is_ok() && parts[1].parse::<i64>().is_ok(),
+            "{line}"
+        );
+    }
+    assert!(!raw.text.ends_with('\n'));
+    let plan = databasetui::plan::parse(raw);
+    assert!(!plan.roots.is_empty(), "{plan:?}");
+
+    // SQLite cannot measure a plan: ANALYZE gives the estimate, with a note,
+    // and runs nothing.
+    let raw = s.explain("DELETE FROM orders", true).await.unwrap();
+    assert!(!raw.analyzed);
+    assert_eq!(raw.notes, [databasetui::plan::PlanNote::NoAnalyze]);
+    let (msgs, _) = run(&mut s, "SELECT count(*) FROM orders").await.unwrap();
+    assert_eq!(rows(&msgs), vec![vec![Value::Int(3)]]);
+    assert_eq!(s.tx_state(), TxState::Idle);
+
+    // An error points into the statement, not into the EXPLAIN prefix.
+    let sql = "SELECT nope FROM orders";
+    match s.explain(sql, false).await {
+        Err(DbError::Query {
+            position: Some(p), ..
+        }) => assert!(sql[p..].starts_with("nope"), "{p}"),
+        other => panic!("{other:?}"),
+    }
+    // Several statements are refused: the second one would run for real.
+    assert!(matches!(
+        s.explain("SELECT 1; DELETE FROM orders", false).await,
+        Err(DbError::Unsupported(_))
+    ));
+    let (msgs, _) = run(&mut s, "SELECT count(*) FROM orders").await.unwrap();
+    assert_eq!(rows(&msgs), vec![vec![Value::Int(3)]]);
+}

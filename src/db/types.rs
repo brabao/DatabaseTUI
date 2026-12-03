@@ -175,6 +175,10 @@ pub enum StatementKind {
     Ddl,
     /// BEGIN, COMMIT, ROLLBACK, SAVEPOINT, ...
     Transaction,
+    /// A plan asked for with [`crate::db::Session::explain`]. Only the
+    /// worker produces it, never [`crate::sql::classify`]; it returns no
+    /// rows.
+    Explain,
     /// Anything else.
     Other,
 }

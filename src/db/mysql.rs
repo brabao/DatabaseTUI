@@ -66,6 +66,7 @@ use super::types::{
 use super::{CancelHandle, ConnectTarget, DbError, Driver, Release, Session};
 use crate::config::connections::{ConnectionParams, TlsMode};
 use crate::i18n::Msg;
+use crate::plan::{PlanFormat, PlanNote, RawPlan};
 use crate::secrets::Secret;
 use crate::sql::{classify, Dialect};
 
@@ -85,6 +86,9 @@ const CONNECTION_LOST: [u16; 3] = [2006, 2013, 1053];
 /// connection was closed. On MariaDB 4031 is
 /// `ER_REFERENCED_TRG_DOES_NOT_EXIST`, a plain statement error.
 const MYSQL_IDLE_TIMEOUT: u16 = 4031;
+/// `ER_SP_DOES_NOT_EXIST` (1305) for a savepoint: none survived its own
+/// statement, so no transaction is open (autocommit on).
+const NO_SUCH_SAVEPOINT: u16 = 1305;
 /// MariaDB's `ER_CONNECTION_KILLED` (1927): a `KILL` of the connection.
 /// MySQL has no such server error.
 const MARIADB_CONNECTION_KILLED: u16 = 1927;
@@ -585,8 +589,62 @@ fn may_return_rows(sql: &str, kind: StatementKind) -> bool {
         StatementKind::Insert | StatementKind::Update | StatementKind::Delete => {
             words(sql).iter().any(|w| w == "RETURNING")
         }
-        StatementKind::Ddl | StatementKind::Transaction => false,
+        StatementKind::Ddl | StatementKind::Transaction | StatementKind::Explain => false,
     }
+}
+
+/// How to explain a statement on server `version` (design §6.3): the
+/// prefix put before it, the format of what comes back, and what the plan
+/// lacks.
+///
+/// MySQL 8.0.18 and later: `EXPLAIN FORMAT=TREE`, and `EXPLAIN ANALYZE`.
+/// 8.0.16 and 8.0.17 have the tree but no ANALYZE: the estimate, with
+/// [`PlanNote::NoAnalyze`]. Older servers (or a version that cannot be
+/// read) only have `EXPLAIN FORMAT=JSON`, shown as text
+/// ([`PlanNote::NoTree`]). MariaDB: `EXPLAIN FORMAT=JSON`, and `ANALYZE
+/// FORMAT=JSON`.
+pub fn explain_form(version: &ServerVersion, analyze: bool) -> (String, PlanFormat, Vec<PlanNote>) {
+    let no_analyze = || {
+        if analyze {
+            vec![PlanNote::NoAnalyze]
+        } else {
+            Vec::new()
+        }
+    };
+    let (prefix, format, notes) = match (version.product, version.numeric) {
+        (Product::Mariadb, _) if analyze => {
+            ("ANALYZE FORMAT=JSON ", PlanFormat::MariadbJson, Vec::new())
+        }
+        (Product::Mariadb, _) => ("EXPLAIN FORMAT=JSON ", PlanFormat::MariadbJson, Vec::new()),
+        (_, Some(v)) if v >= (8, 0, 18) && analyze => {
+            ("EXPLAIN ANALYZE ", PlanFormat::MysqlTree, Vec::new())
+        }
+        (_, Some(v)) if v >= (8, 0, 16) => {
+            ("EXPLAIN FORMAT=TREE ", PlanFormat::MysqlTree, no_analyze())
+        }
+        _ => {
+            let mut notes = no_analyze();
+            notes.push(PlanNote::NoTree);
+            ("EXPLAIN FORMAT=JSON ", PlanFormat::MysqlJson, notes)
+        }
+    };
+    (prefix.to_string(), format, notes)
+}
+
+/// Runs EXPLAIN statement `sql` and returns its output: the text of each
+/// row's first cell, joined with line breaks (one row on every server).
+async fn plan_text(conn: &mut MySqlConnection, sql: &str) -> Result<String, sqlx::Error> {
+    let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
+        .fetch_all(&mut *conn)
+        .await?;
+    let lines: Vec<String> = rows
+        .iter()
+        .map(|row| match row.try_get_unchecked::<Option<&[u8]>, _>(0) {
+            Ok(Some(bytes)) => String::from_utf8_lossy(bytes).into_owned(),
+            _ => String::new(),
+        })
+        .collect();
+    Ok(lines.join("\n"))
 }
 
 /// The byte offset in `sql` of the line a MySQL error `message` points at:
@@ -993,6 +1051,85 @@ impl MySqlSession {
         res
     }
 
+    /// Opens the wrapper of an EXPLAIN (design §6.3) and says how to undo
+    /// it. The server decides, not the tracker: a [`net::EXPLAIN_SAVEPOINT`]
+    /// that a `ROLLBACK TO` still finds means a transaction is open (or
+    /// autocommit is off, where the savepoint started one), and the
+    /// EXPLAIN runs under it. Otherwise (`1305`) none is open with
+    /// autocommit on, the only case where `START TRANSACTION` is safe: with
+    /// a transaction open it would commit it. This also covers what the
+    /// tracker cannot know, such as a transaction a `CALL` left open.
+    ///
+    /// On failure nothing is left to undo (a MySQL error does not end the
+    /// transaction), unless the connection was lost.
+    async fn explain_begin(&mut self) -> Result<net::ExplainUndo, DbError> {
+        use net::ExplainControl as _;
+        let res = async {
+            self.internal(net::EXPLAIN_SAVEPOINT).await?;
+            match sqlx::raw_sql(net::EXPLAIN_ROLLBACK_TO)
+                .execute(&mut self.conn)
+                .await
+            {
+                // The savepoint lives: in manual mode with no transaction
+                // of the user's, the one it started is ended afterwards.
+                Ok(_)
+                    if self.tracker.mode() == TxMode::Manual
+                        && self.tracker.state() == TxState::Idle =>
+                {
+                    Ok(net::ExplainUndo::SavepointThenRollback)
+                }
+                Ok(_) => Ok(net::ExplainUndo::Savepoint),
+                Err(e) if error_number(&e) == Some(NO_SUCH_SAVEPOINT) => {
+                    if let Err(e) = self.internal("START TRANSACTION").await {
+                        // Make sure nothing stays open (none was before).
+                        if !matches!(e, DbError::ConnectionLost(_)) {
+                            let _ = self.internal("ROLLBACK").await;
+                        }
+                        return Err(e);
+                    }
+                    Ok(net::ExplainUndo::Transaction)
+                }
+                Err(e) => Err(self.meta_err(e)),
+            }
+        }
+        .await;
+        if matches!(res, Err(DbError::ConnectionLost(_))) {
+            self.tracker.after("", false, true);
+        }
+        res
+    }
+
+    /// Ends an EXPLAIN that returned `res`: undoes it (see
+    /// [`net::undo_explain`]) and returns `res`, or the undo's error. The
+    /// tracked state stays the user's, unless the connection was lost (no
+    /// transaction then) or the undo failed: the transaction may then
+    /// still hold the EXPLAIN's work, so its state becomes
+    /// [`TxState::Unknown`] and a sync is asked for (MariaDB reports it).
+    async fn explain_end<T>(
+        &mut self,
+        undo: net::ExplainUndo,
+        res: Result<T, DbError>,
+    ) -> Result<T, DbError> {
+        let res = match net::undo_explain(self, undo, res).await {
+            Ok(res) => res,
+            Err(e) => {
+                if !matches!(e, DbError::ConnectionLost(_)) {
+                    self.tracker.apply_sync(&SyncedState {
+                        tx: Some(TxState::Unknown),
+                        ..SyncedState::default()
+                    });
+                    self.sync_pending = true;
+                    self.tx_uncertain = true;
+                }
+                Err(e)
+            }
+        };
+        if matches!(res, Err(DbError::ConnectionLost(_))) {
+            self.tracker.after("", false, true);
+        }
+        res
+    }
+
     /// Prepares a metadata lookup.
     fn meta_begin(&mut self) {
         self.cancel_requested.store(false, Ordering::SeqCst);
@@ -1016,6 +1153,19 @@ impl MySqlSession {
 }
 
 #[async_trait]
+impl net::ExplainControl for MySqlSession {
+    /// Unlike [`MySqlSession::command`], keeps the cancel flag: a late
+    /// `KILL QUERY` that hits the undo is then known as the user's.
+    async fn internal(&mut self, sql: &str) -> Result<(), DbError> {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
+            .execute(&mut self.conn)
+            .await
+            .map(|_| ())
+            .map_err(|e| self.meta_err(e))
+    }
+}
+
+#[async_trait]
 impl Session for MySqlSession {
     /// Manual mode is the server's `autocommit = 0`, so the tracker never
     /// asks for a `BEGIN` here (and the session never sends one).
@@ -1034,6 +1184,42 @@ impl Session for MySqlSession {
         let lost = matches!(res, Err(DbError::ConnectionLost(_)));
         self.tracker.after(sql, res.is_ok(), lost);
         res
+    }
+
+    /// The form [`explain_form`] picks, inside `START TRANSACTION` ...
+    /// `ROLLBACK` only with autocommit on and no transaction open, under
+    /// the `dbtui_explain` savepoint otherwise. Non-transactional tables
+    /// (MyISAM, MEMORY) are not undone.
+    ///
+    /// The prefix holds no line break, so the `at line N` of an error is
+    /// line `N` of `sql`.
+    async fn explain(&mut self, sql: &str, analyze: bool) -> Result<RawPlan, DbError> {
+        if net::several_statements(sql, Dialect::Mysql) {
+            return Err(DbError::Unsupported(net::SEVERAL_STATEMENTS));
+        }
+        self.cancel_requested.store(false, Ordering::SeqCst);
+        self.sync_pending = false;
+        self.tx_uncertain = false;
+        let (prefix, format, notes) = explain_form(&self.version, analyze);
+        let analyzed = analyze && !notes.contains(&PlanNote::NoAnalyze);
+        let undo = self.explain_begin().await?;
+        let wrapped = format!("{prefix}{sql}");
+        let res = plan_text(&mut self.conn, &wrapped)
+            .await
+            .map_err(|e| self.map_err(e, sql));
+        let text = self.explain_end(undo, res).await?;
+        // A cancel the server answered without an error (MySQL ends a
+        // killed EXPLAIN ANALYZE early and returns the partial plan) is
+        // still the user's cancel.
+        if self.cancel_requested.load(Ordering::SeqCst) {
+            return Err(DbError::Cancelled);
+        }
+        Ok(RawPlan {
+            format,
+            text,
+            analyzed,
+            notes,
+        })
     }
 
     fn cancel_handle(&self) -> CancelHandle {
@@ -1220,6 +1406,65 @@ impl Session for MySqlSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explain_form_by_version() {
+        use PlanFormat::{MariadbJson, MysqlJson, MysqlTree};
+        use PlanNote::{NoAnalyze, NoTree};
+        let mysql = |v: &str| ServerVersion::new(Product::Mysql, v.into());
+        let form = |v: &ServerVersion, analyze| {
+            let (prefix, format, notes) = explain_form(v, analyze);
+            (prefix, format, notes)
+        };
+        let s = |p: &str| p.to_string();
+        // 8.0.18 and later: TREE, and EXPLAIN ANALYZE.
+        for v in ["8.0.18", "8.4.3", "9.1.0"] {
+            assert_eq!(
+                form(&mysql(v), false),
+                (s("EXPLAIN FORMAT=TREE "), MysqlTree, vec![])
+            );
+            assert_eq!(
+                form(&mysql(v), true),
+                (s("EXPLAIN ANALYZE "), MysqlTree, vec![])
+            );
+        }
+        // 8.0.16 and 8.0.17: TREE, no ANALYZE.
+        for v in ["8.0.16", "8.0.17"] {
+            assert_eq!(
+                form(&mysql(v), false),
+                (s("EXPLAIN FORMAT=TREE "), MysqlTree, vec![])
+            );
+            assert_eq!(
+                form(&mysql(v), true),
+                (s("EXPLAIN FORMAT=TREE "), MysqlTree, vec![NoAnalyze])
+            );
+        }
+        // Before 8.0.16: JSON, no tree; also for a version it cannot read.
+        for v in ["8.0.15", "5.7.44", "unknown"] {
+            assert_eq!(
+                form(&mysql(v), false),
+                (s("EXPLAIN FORMAT=JSON "), MysqlJson, vec![NoTree])
+            );
+            assert_eq!(
+                form(&mysql(v), true),
+                (
+                    s("EXPLAIN FORMAT=JSON "),
+                    MysqlJson,
+                    vec![NoAnalyze, NoTree]
+                )
+            );
+        }
+        // MariaDB: JSON, and ANALYZE FORMAT=JSON.
+        let maria = ServerVersion::new(Product::Mariadb, "10.6.12-MariaDB-1".into());
+        assert_eq!(
+            form(&maria, false),
+            (s("EXPLAIN FORMAT=JSON "), MariadbJson, vec![])
+        );
+        assert_eq!(
+            form(&maria, true),
+            (s("ANALYZE FORMAT=JSON "), MariadbJson, vec![])
+        );
+    }
 
     #[test]
     fn error_line_to_byte_finds_the_line_start() {

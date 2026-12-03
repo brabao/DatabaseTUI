@@ -88,6 +88,7 @@ fn kind_str(k: StatementKind) -> &'static str {
         StatementKind::Delete => "delete",
         StatementKind::Ddl => "ddl",
         StatementKind::Transaction => "transaction",
+        StatementKind::Explain => "explain",
         StatementKind::Other => "other",
     }
 }
@@ -100,6 +101,8 @@ fn parse_kind(s: &str) -> StatementKind {
         "delete" => StatementKind::Delete,
         "ddl" => StatementKind::Ddl,
         "transaction" => StatementKind::Transaction,
+        "explain" => StatementKind::Explain,
+        // Unknown kinds (from a newer binary) read as `other`.
         _ => StatementKind::Other,
     }
 }
@@ -641,6 +644,26 @@ mod tests {
     use crate::i18n::{init, tr, trf, Locale, Msg};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn explain_kind_round_trips() {
+        assert_eq!(kind_str(StatementKind::Explain), "explain");
+        assert_eq!(parse_kind("explain"), StatementKind::Explain);
+        // Every kind reads back as itself; an unknown one is `other`.
+        for k in [
+            StatementKind::Select,
+            StatementKind::Insert,
+            StatementKind::Update,
+            StatementKind::Delete,
+            StatementKind::Ddl,
+            StatementKind::Transaction,
+            StatementKind::Explain,
+            StatementKind::Other,
+        ] {
+            assert_eq!(parse_kind(kind_str(k)), k);
+        }
+        assert_eq!(parse_kind("plan"), StatementKind::Other);
+    }
 
     fn new_entry(conn: &str, sql: &str) -> NewEntry {
         NewEntry {

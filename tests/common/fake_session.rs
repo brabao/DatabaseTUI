@@ -15,7 +15,8 @@
 //!
 //! The log holds `execute:{sql}`, `refused:{sql}`, `cancel` (when a
 //! cancellation starts), `commit`, `rollback`, `set_mode:{mode:?}`,
-//! `use:{db}` and `sync`.
+//! `use:{db}`, `sync` and `explain:{sql}` (an EXPLAIN gives a fixed
+//! one-node SQLite plan).
 
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +28,7 @@ use databasetui::db::tx::{Before, Tracker};
 use databasetui::db::types::*;
 use databasetui::db::{CancelHandle, DbError, Release, Session};
 use databasetui::i18n::Msg;
+use databasetui::plan::{PlanFormat, PlanNote, RawPlan};
 use tokio::sync::Notify;
 
 /// How the fake's cancellation future behaves once started.
@@ -231,6 +233,20 @@ impl Session for FakeSession {
             t.after(sql, res.is_ok(), lost);
         }
         res
+    }
+
+    async fn explain(&mut self, sql: &str, analyze: bool) -> Result<RawPlan, DbError> {
+        self.probe.push(format!("explain:{sql}"));
+        Ok(RawPlan {
+            format: PlanFormat::SqliteRows,
+            text: "2|0|SCAN fake".into(),
+            analyzed: false,
+            notes: if analyze {
+                vec![PlanNote::NoAnalyze]
+            } else {
+                Vec::new()
+            },
+        })
     }
 
     fn cancel_handle(&self) -> CancelHandle {
