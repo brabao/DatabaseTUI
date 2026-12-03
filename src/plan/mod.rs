@@ -7,6 +7,7 @@
 //! it into a [`Plan`]. Parsing never fails: an unreadable plan keeps its raw
 //! text and carries [`PlanNote::Unreadable`].
 
+mod mysql;
 mod postgres;
 
 /// The text form a driver received a plan in.
@@ -116,43 +117,48 @@ struct Converted {
 const MISESTIMATE_FACTOR: f64 = 10.0;
 
 /// Converts a raw plan into a tree. Never fails: an unreadable plan gives no
-/// roots, keeps the raw text and adds [`PlanNote::Unreadable`].
+/// roots, keeps the raw text and adds [`PlanNote::Unreadable`]. MySQL's JSON
+/// form ([`PlanFormat::MysqlJson`]) is never converted: it gives no roots and
+/// [`PlanNote::NoTree`].
 ///
-/// `analyzed` is true when the tree carries measured numbers; for an
-/// unreadable plan it falls back to [`RawPlan::analyzed`], since the raw text
+/// `analyzed` is true when the tree carries measured numbers; for a plan
+/// without a tree it falls back to [`RawPlan::analyzed`], since the raw text
 /// then holds them.
 pub fn parse(raw: RawPlan) -> Plan {
     let converted = match raw.format {
         PlanFormat::PostgresJson => postgres::convert(&raw.text),
+        PlanFormat::MysqlTree => mysql::convert(&raw.text),
+        PlanFormat::MysqlJson => return text_only(raw, PlanNote::NoTree),
         // Converted by later tasks; until then only the raw text is shown.
-        PlanFormat::MysqlTree
-        | PlanFormat::MysqlJson
-        | PlanFormat::MariadbJson
-        | PlanFormat::SqliteRows => None,
+        PlanFormat::MariadbJson | PlanFormat::SqliteRows => None,
     };
-    let mut notes = raw.notes.clone();
     match converted {
         Some(c) => Plan {
             analyzed: any_node(&c.roots, &|n| n.actual.is_some()),
             roots: c.roots,
             planning_ms: c.planning_ms,
             execution_ms: c.execution_ms,
+            notes: raw.notes.clone(),
             raw,
-            notes,
         },
-        None => {
-            if !notes.contains(&PlanNote::Unreadable) {
-                notes.push(PlanNote::Unreadable);
-            }
-            Plan {
-                roots: Vec::new(),
-                analyzed: raw.analyzed,
-                planning_ms: None,
-                execution_ms: None,
-                raw,
-                notes,
-            }
-        }
+        None => text_only(raw, PlanNote::Unreadable),
+    }
+}
+
+/// A plan without a tree: only the raw text, with `note` added to the
+/// driver's notes (once).
+fn text_only(raw: RawPlan, note: PlanNote) -> Plan {
+    let mut notes = raw.notes.clone();
+    if !notes.contains(&note) {
+        notes.push(note);
+    }
+    Plan {
+        roots: Vec::new(),
+        analyzed: raw.analyzed,
+        planning_ms: None,
+        execution_ms: None,
+        raw,
+        notes,
     }
 }
 
@@ -528,12 +534,7 @@ mod tests {
 
     #[test]
     fn formats_without_converter_are_unreadable() {
-        for format in [
-            PlanFormat::MysqlTree,
-            PlanFormat::MysqlJson,
-            PlanFormat::MariadbJson,
-            PlanFormat::SqliteRows,
-        ] {
+        for format in [PlanFormat::MariadbJson, PlanFormat::SqliteRows] {
             let plan = parse(RawPlan {
                 format,
                 text: "whatever".into(),
