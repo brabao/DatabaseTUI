@@ -7,7 +7,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Widget};
+use ratatui::widgets::{Block, BorderType, Borders, StatefulWidget, Widget};
 
 use crate::db::types::Value;
 use crate::fuzzy::fold;
@@ -16,6 +16,7 @@ use crate::result::{
     cell_matches, cell_text_prefix, fit, text_width, GridState, ResultSet, ResultTab, ResultTabs,
     CELL_READ_LIMIT,
 };
+use crate::ui::plan_view::{self, PlanView};
 use crate::ui::tabs_bar::visible_range;
 use crate::ui::theme::Theme;
 
@@ -115,7 +116,9 @@ fn draw_strip(results: &ResultTabs, area: Rect, buf: &mut Buffer, t: &Theme) {
 /// [`title`] of its result.
 fn tab_title(tab: Option<&ResultTab>) -> String {
     match tab {
-        Some(t) if t.plan.is_some() => tr(Msg::PlanTitle).to_string(),
+        Some(ResultTab {
+            plan: Some(plan), ..
+        }) => plan_view::title(plan),
         t => title(t.map(|t| &t.rs)),
     }
 }
@@ -205,8 +208,9 @@ impl Widget for ResultPanel<'_> {
             }
         }
         if let Some(tab) = self.results.active_mut() {
-            if tab.plan.is_some() {
-                // The plan takes the grid's place; its view draws it.
+            if let Some(plan) = tab.plan.as_deref_mut() {
+                // The plan takes the grid's place.
+                PlanView { theme: t }.render(inner, buf, plan);
                 return;
             }
             let search = tab.search.as_ref().filter(|s| !s.text.is_empty());
@@ -525,12 +529,18 @@ mod tests {
         results.start(0, "select 1".into());
         assert_eq!(tab_title(results.active()), tr(Msg::ResultRunning));
         results.show_plan(0, "select 1", plan);
-        assert_eq!(tab_title(results.active()), tr(Msg::PlanTitle));
+        assert_eq!(
+            tab_title(results.active()),
+            format!("{} · {}", tr(Msg::PlanTitle), tr(Msg::PlanEstimated))
+        );
         let term = draw_tabs(&mut results, 40, 6);
         let top: String = (0..40)
             .map(|x| term.backend().buffer()[(x, 0)].symbol().to_string())
             .collect();
-        assert!(top.contains(&format!(" {} ", tr(Msg::PlanTitle))), "{top}");
+        assert!(
+            top.contains(&format!(" {} · ", tr(Msg::PlanTitle))),
+            "{top}"
+        );
     }
 
     #[test]

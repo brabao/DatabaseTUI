@@ -156,6 +156,22 @@ ocultam o painel quando ele já está em foco. Resultado e Saída dividem o pain
 `Shift` com uma tecla de movimento estende a seleção para um intervalo; `Ctrl+A`
 seleciona tudo o que já foi carregado.
 
+**Plano** (painel em foco, numa aba de resultado que mostra um plano)
+
+| Tecla | Ação |
+|---|---|
+| `[` | Resultado anterior |
+| `]` | Próximo resultado |
+| `Enter` | Expandir / recolher nó do plano |
+| `←` / `h` | Recolher nó do plano / ir ao pai |
+| `→` / `l` | Expandir nó do plano |
+| `v` | Detalhes do nó do plano |
+| `r` | Plano: árvore / texto bruto |
+| `y` | Copiar texto do plano |
+
+A árvore, o texto bruto e a lista de nós andam com as teclas de navegação abaixo (`↑`
+`↓`, `PgUp` `PgDn`, `Home` `End` e, com vim, `j` `k` `gg` `G`).
+
 **Saída** (painel em foco)
 
 | Tecla | Ação |

@@ -101,6 +101,18 @@ pub enum Action {
     ResultNextMatch,
     /// Result: go to the previous match of the search.
     ResultPrevMatch,
+    /// Plan: expand or collapse the selected node.
+    PlanToggle,
+    /// Plan: collapse the selected node, or go to its parent.
+    PlanCollapse,
+    /// Plan: expand the selected node.
+    PlanExpand,
+    /// Plan: show every attribute of the selected node.
+    PlanDetails,
+    /// Plan: switch between the tree and the raw text.
+    PlanRaw,
+    /// Plan: copy the raw text of the plan.
+    PlanCopyRaw,
     /// Files: open the selected file, or expand/collapse the folder.
     FilesOpen,
     /// Files: create a file next to the selection.
@@ -186,6 +198,12 @@ impl Action {
         Action::ResultSearch,
         Action::ResultNextMatch,
         Action::ResultPrevMatch,
+        Action::PlanToggle,
+        Action::PlanCollapse,
+        Action::PlanExpand,
+        Action::PlanDetails,
+        Action::PlanRaw,
+        Action::PlanCopyRaw,
         Action::FilesOpen,
         Action::FilesNewFile,
         Action::FilesNewFolder,
@@ -271,6 +289,12 @@ impl Action {
             Action::ResultSearch => Msg::KeyResultSearch,
             Action::ResultNextMatch => Msg::KeyNextMatch,
             Action::ResultPrevMatch => Msg::KeyPrevMatch,
+            Action::PlanToggle => Msg::KeyPlanToggle,
+            Action::PlanCollapse => Msg::KeyPlanCollapse,
+            Action::PlanExpand => Msg::KeyPlanExpand,
+            Action::PlanDetails => Msg::KeyPlanDetails,
+            Action::PlanRaw => Msg::KeyPlanRaw,
+            Action::PlanCopyRaw => Msg::KeyPlanCopyRaw,
             Action::FilesOpen => Msg::KeyOpenExpand,
             Action::FilesNewFile => Msg::KeyNewFile,
             Action::FilesNewFolder => Msg::KeyNewFolder,
@@ -361,6 +385,8 @@ pub enum PanelScope {
     Databases,
     /// The Result grid.
     Result,
+    /// A Result tab that shows a plan (instead of the grid).
+    Plan,
     /// The Output history.
     Output,
 }
@@ -430,6 +456,7 @@ const fn standard_only(b: Binding) -> Binding {
 const FILES: Scope = Scope::Panel(PanelScope::Files);
 const DATABASES: Scope = Scope::Panel(PanelScope::Databases);
 const RESULT: Scope = Scope::Panel(PanelScope::Result);
+const PLAN: Scope = Scope::Panel(PanelScope::Plan);
 
 /// The vim keymap's keys in the help and the README: `(keys, description)`.
 /// Keys separated by `" / "` are separate README tokens. Shown only with
@@ -644,6 +671,23 @@ pub const BINDINGS: &[Binding] = &[
     bind(Action::ResultSearch, &[key(KeyCode::Char('/'))], RESULT),
     bind(Action::ResultNextMatch, &[key(KeyCode::Char('n'))], RESULT),
     bind(Action::ResultPrevMatch, &[key(KeyCode::Char('N'))], RESULT),
+    // A plan tab has no grid: its own keys, plus the tab switches.
+    bind(Action::PrevResultTab, &[key(KeyCode::Char('['))], PLAN),
+    bind(Action::NextResultTab, &[key(KeyCode::Char(']'))], PLAN),
+    bind(Action::PlanToggle, &[key(KeyCode::Enter)], PLAN),
+    bind(
+        Action::PlanCollapse,
+        &[key(KeyCode::Left), key(KeyCode::Char('h'))],
+        PLAN,
+    ),
+    bind(
+        Action::PlanExpand,
+        &[key(KeyCode::Right), key(KeyCode::Char('l'))],
+        PLAN,
+    ),
+    bind(Action::PlanDetails, &[key(KeyCode::Char('v'))], PLAN),
+    bind(Action::PlanRaw, &[key(KeyCode::Char('r'))], PLAN),
+    bind(Action::PlanCopyRaw, &[key(KeyCode::Char('y'))], PLAN),
 ];
 
 /// What decides which scopes are active for a key press.
@@ -655,6 +699,9 @@ pub struct KeyContext {
     pub bottom: Option<BottomTab>,
     /// Whether the vim keymap is on.
     pub vim: bool,
+    /// Whether the result tab shown holds a plan (its keys replace the
+    /// grid's).
+    pub plan: bool,
 }
 
 impl Scope {
@@ -665,7 +712,10 @@ impl Scope {
             Scope::Panel(PanelScope::Files) => cx.focus == Focus::Files,
             Scope::Panel(PanelScope::Databases) => cx.focus == Focus::Databases,
             Scope::Panel(PanelScope::Result) => {
-                cx.focus == Focus::Bottom && cx.bottom == Some(BottomTab::Result)
+                cx.focus == Focus::Bottom && cx.bottom == Some(BottomTab::Result) && !cx.plan
+            }
+            Scope::Panel(PanelScope::Plan) => {
+                cx.focus == Focus::Bottom && cx.bottom == Some(BottomTab::Result) && cx.plan
             }
             Scope::Panel(PanelScope::Output) => {
                 cx.focus == Focus::Bottom && cx.bottom == Some(BottomTab::Output)
@@ -757,6 +807,7 @@ mod tests {
             focus,
             bottom,
             vim: false,
+            plan: false,
         }
     }
 
@@ -806,6 +857,12 @@ mod tests {
             | Action::ResultSearch
             | Action::ResultNextMatch
             | Action::ResultPrevMatch
+            | Action::PlanToggle
+            | Action::PlanCollapse
+            | Action::PlanExpand
+            | Action::PlanDetails
+            | Action::PlanRaw
+            | Action::PlanCopyRaw
             | Action::FilesOpen
             | Action::FilesNewFile
             | Action::FilesNewFolder

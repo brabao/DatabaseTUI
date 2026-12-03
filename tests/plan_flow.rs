@@ -8,14 +8,17 @@ use std::time::Duration;
 
 use common::app::{TestApp, TIMEOUT};
 use crossterm::event::{KeyCode, KeyModifiers};
+use databasetui::app::event::AppEvent;
 use databasetui::app::layout::Focus;
 use databasetui::app::App;
 use databasetui::db::testing::{register_fake, FakeBehaviour, FakeExec, FakePlan, FakeServer};
 use databasetui::db::types::{DriverKind, StatementKind, TxState};
+use databasetui::db::worker::SessionEvent;
 use databasetui::db::DbError;
 use databasetui::editor::Pos;
 use databasetui::i18n::{tr, trf, Msg};
 use databasetui::output::{summary_text, HistoryEntry, RunStatus};
+use databasetui::plan::{parse, PlanFormat, PlanNote, RawPlan};
 use databasetui::ui::modal::Modal;
 use databasetui::ui::statusbar::MessageLevel;
 
@@ -460,4 +463,249 @@ fn explain_over_a_running_statement_in_a_transaction_asks() {
     t.pump_until("the explain", TIMEOUT, |_| !server.explained().is_empty());
     assert_eq!(server.explained(), [("select 2".to_string(), false)]);
     assert_eq!(server.executed(), ["begin", "select slow"]);
+}
+
+/// A PostgreSQL plan with a root and a child, as the server sends it.
+const PG_JSON: &str = r#"[{"Plan":{"Node Type":"Sort","Startup Cost":1.0,"Total Cost":45.2,"Plan Rows":120,"Plan Width":4,"Sort Key":["o.id"],"Plans":[{"Node Type":"Seq Scan","Relation Name":"orders","Alias":"o","Startup Cost":0.0,"Total Cost":20.0,"Plan Rows":1000,"Plan Width":4,"Filter":"(status = 'paid'::text)"}]}}]"#;
+
+fn pg_plan() -> RawPlan {
+    RawPlan {
+        format: PlanFormat::PostgresJson,
+        text: PG_JSON.into(),
+        analyzed: false,
+        notes: Vec::new(),
+    }
+}
+
+/// A picked fake whose `select 1` and `select 2` give [`pg_plan`], with
+/// the plan of `select 1` shown and the Result panel focused.
+fn plan_focused(name: &str) -> TestApp {
+    let (mut t, _server) = picked(name, "", |b| {
+        b.plan("select 1", FakePlan::Plan(pg_plan()))
+            .plan("select 2", FakePlan::Plan(pg_plan()))
+    });
+    t.type_str("select 1");
+    ctrl_e(&mut t);
+    wait_run(&mut t);
+    t.plain(KeyCode::F(3));
+    assert_eq!(t.app.focus(), Focus::Bottom);
+    t
+}
+
+fn plan_tab(t: &TestApp) -> &databasetui::result::PlanTab {
+    t.app
+        .tabs()
+        .active()
+        .results
+        .active()
+        .and_then(|r| r.plan.as_deref())
+        .expect("a plan tab")
+}
+
+#[test]
+fn plan_keys() {
+    let mut t = plan_focused("plan_keys");
+    // The tree: Sort with its Seq Scan.
+    let screen = t.screen();
+    for text in ["Sort", "Seq Scan", "orders o", tr(Msg::PlanFooter)] {
+        assert!(screen.contains(text), "{text}: {screen}");
+    }
+    // `v` opens the details of the node under the cursor: every prop.
+    t.plain(KeyCode::Down);
+    t.plain(KeyCode::Char('v'));
+    let Some(Modal::TextView(view)) = t.app.modal() else {
+        panic!("details: {:?}", t.app.modal());
+    };
+    assert!(view.title.contains("Seq Scan"), "{}", view.title);
+    assert!(
+        view.text.contains("Filter: (status = 'paid'::text)"),
+        "{}",
+        view.text
+    );
+    t.plain(KeyCode::Esc);
+    assert!(t.app.modal().is_none());
+    // `r` shows the raw text, indented, and back.
+    t.plain(KeyCode::Char('r'));
+    assert!(plan_tab(&t).raw);
+    let screen = t.screen();
+    assert!(screen.contains("\"Node Type\": \"Sort\""), "{screen}");
+    t.plain(KeyCode::Char('r'));
+    assert!(!plan_tab(&t).raw);
+    assert_eq!(plan_tab(&t).cursor, 1, "the cursor is kept");
+    // `y` copies the raw text.
+    let raw = plan_tab(&t).raw_text();
+    t.app.take_terminal_output();
+    t.plain(KeyCode::Char('y'));
+    let out = t.app.take_terminal_output();
+    assert!(
+        out.contains(&databasetui::clipboard::osc52_sequence(&raw).unwrap()),
+        "{out:?}"
+    );
+    assert_eq!(
+        t.app.status_message(),
+        Some((tr(Msg::CopiedPlan), MessageLevel::Info))
+    );
+    // Tree keys: Left on a leaf goes to the parent, Enter collapses it,
+    // Right expands again.
+    t.plain(KeyCode::Left);
+    assert_eq!(plan_tab(&t).cursor, 0);
+    t.plain(KeyCode::Enter);
+    assert_eq!(plan_tab(&t).rows().len(), 1);
+    t.plain(KeyCode::Right);
+    assert_eq!(plan_tab(&t).rows().len(), 2);
+    t.plain(KeyCode::End);
+    assert_eq!(plan_tab(&t).cursor, 1);
+    // The grid's keys do nothing: no export dialog, no search.
+    t.plain(KeyCode::Char('e'));
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    t.plain(KeyCode::Char('/'));
+    assert!(t.app.modal().is_none());
+    assert!(t
+        .app
+        .tabs()
+        .active()
+        .results
+        .active()
+        .unwrap()
+        .search
+        .is_none());
+    t.type_str("abc");
+    assert!(t
+        .app
+        .tabs()
+        .active()
+        .results
+        .active()
+        .unwrap()
+        .search
+        .is_none());
+    assert!(t
+        .app
+        .tabs()
+        .active()
+        .results
+        .active()
+        .unwrap()
+        .plan
+        .is_some());
+}
+
+#[test]
+fn plan_keys_switch_result_tabs() {
+    let (mut t, _server) = picked("plan_keys_switch_result_tabs", "", |b| {
+        b.plan("select 1", FakePlan::Plan(pg_plan()))
+            .plan("select 2", FakePlan::Plan(pg_plan()))
+    });
+    t.type_str("select 1;\nselect 2;");
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    ctrl_e(&mut t);
+    wait_run(&mut t);
+    t.plain(KeyCode::F(3));
+    let active = |t: &TestApp| t.app.tabs().active().results.active_index();
+    assert_eq!(active(&t), 1);
+    t.plain(KeyCode::Char('['));
+    assert_eq!(active(&t), 0);
+    t.plain(KeyCode::Char(']'));
+    assert_eq!(active(&t), 1);
+    // The palette reaches the plan actions too, without a panic, from
+    // anywhere.
+    t.plain(KeyCode::F(1));
+    assert!(plan_tab(&t).cursor == 0);
+}
+
+#[test]
+fn analyze_on_sqlite_skips_the_confirmation() {
+    let mut t = TestApp::new();
+    t.pick_connection();
+    t.type_str("delete from customers");
+    alt_e(&mut t);
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    wait_run(&mut t);
+    let plan = plan_tab(&t);
+    assert!(
+        plan.plan.notes.contains(&PlanNote::NoAnalyze),
+        "{:?}",
+        plan.plan.notes
+    );
+    // Nothing was deleted: SQLite ran no ANALYZE.
+    assert!(t.fixture_scalar("select count(*) from customers") > 0);
+}
+
+#[test]
+fn stale_plan_event_is_ignored() {
+    let mut t = plan_focused("stale_plan_event_is_ignored");
+    let before = plan_tab(&t).clone();
+    let session = t
+        .app
+        .tabs()
+        .active()
+        .session
+        .as_ref()
+        .expect("a session")
+        .id;
+    let stale = parse(RawPlan {
+        format: PlanFormat::SqliteRows,
+        text: "2|0|SCAN stale".into(),
+        analyzed: false,
+        notes: Vec::new(),
+    });
+    t.send(AppEvent::Session(
+        session,
+        SessionEvent::Plan {
+            run_id: 9999,
+            index: 0,
+            plan: Box::new(stale.clone()),
+        },
+    ));
+    assert_eq!(t.app.tabs().active().results.len(), 1);
+    assert_eq!(plan_tab(&t), &before);
+    // A new index of the same stale run adds no tab either.
+    t.send(AppEvent::Session(
+        session,
+        SessionEvent::Plan {
+            run_id: 9999,
+            index: 1,
+            plan: Box::new(stale),
+        },
+    ));
+    assert_eq!(t.app.tabs().active().results.len(), 1);
+}
+
+#[test]
+fn explain_without_a_statement_says_so() {
+    let (mut t, server) = picked("explain_without_a_statement_says_so", "", |b| b);
+    ctrl_e(&mut t);
+    assert_eq!(
+        t.app.status_message(),
+        Some((tr(Msg::NoStatement), MessageLevel::Warning))
+    );
+    assert!(t.app.modal().is_none());
+    assert!(t.app.tabs().active().running.is_none());
+    t.pump_for(Duration::from_millis(100));
+    assert!(server.explained().is_empty());
+    assert!(server.executed().is_empty());
+}
+
+#[test]
+fn analyze_confirmation_does_not_carry_over_to_f5() {
+    let (mut t, server) = picked(
+        "analyze_confirmation_does_not_carry_over_to_f5",
+        "production = true\n",
+        |b| b,
+    );
+    t.type_str("delete from t");
+    alt_e(&mut t);
+    assert!(analyze_dialog(&t.app).is_some());
+    t.plain(KeyCode::Enter);
+    wait_run(&mut t);
+    assert_eq!(server.explained(), [("delete from t".to_string(), true)]);
+    // F5 on the same statement still asks the production confirmation.
+    t.plain(KeyCode::F(5));
+    assert!(
+        matches!(t.app.modal(), Some(Modal::ConfirmDestructive { .. })),
+        "{:?}",
+        t.app.modal()
+    );
+    t.pump_for(Duration::from_millis(100));
+    assert!(server.executed().is_empty(), "{:?}", server.executed());
 }

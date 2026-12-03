@@ -64,6 +64,7 @@ use crate::i18n::{tr, trf, Msg};
 use crate::metadata::{MetaKey, MetadataCache};
 use crate::output::OutputPanelState;
 use crate::paths::AppPaths;
+use crate::result::PlanTab;
 use crate::secrets::Secrets;
 use crate::snippets::SnippetStore;
 use crate::ssh::{Prompter, Tunnels};
@@ -798,17 +799,23 @@ impl App {
         control
     }
 
+    /// What decides which bindings are active for the next key.
+    fn key_context(&self) -> keys::KeyContext {
+        keys::KeyContext {
+            focus: self.focus,
+            bottom: self.vis.bottom,
+            vim: self.keymap == Keymap::Vim,
+            plan: self.shows_plan(),
+        }
+    }
+
     fn route_key(&mut self, k: KeyEvent) -> Control {
         // `F9` while an SSH question of the active tab's connection is
         // shown gives that connection up (the question then closes, unless
         // another connection still waits for it). Any other question
         // ignores it (`Esc` declines).
         if self.ssh_question_of_active_tab() {
-            let cx = keys::KeyContext {
-                focus: self.focus,
-                bottom: self.vis.bottom,
-                vim: self.keymap == Keymap::Vim,
-            };
+            let cx = self.key_context();
             if keys::action_for(&k, cx) == Some(Action::Cancel) {
                 self.nav_keys.reset();
                 self.with_base_modal(App::cancel);
@@ -849,11 +856,7 @@ impl App {
         }
         // Then the action table: every global shortcut works in any vim
         // mode or pending state, insert included.
-        let cx = keys::KeyContext {
-            focus: self.focus,
-            bottom: self.vis.bottom,
-            vim: self.keymap == Keymap::Vim,
-        };
+        let cx = self.key_context();
         if let Some(a) = keys::action_for(&k, cx) {
             self.nav_keys.reset();
             return self.dispatch(a);
@@ -1027,6 +1030,12 @@ impl App {
             Action::ResultSearch => self.grid_search_begin(),
             Action::ResultNextMatch => self.grid_find(true),
             Action::ResultPrevMatch => self.grid_find(false),
+            Action::PlanToggle => self.plan_edit(PlanTab::toggle),
+            Action::PlanCollapse => self.plan_edit(PlanTab::collapse),
+            Action::PlanExpand => self.plan_edit(PlanTab::expand),
+            Action::PlanDetails => self.plan_details(),
+            Action::PlanRaw => self.plan_edit(PlanTab::toggle_raw),
+            Action::PlanCopyRaw => self.plan_copy_raw(),
             Action::FilesOpen
             | Action::FilesNewFile
             | Action::FilesNewFolder

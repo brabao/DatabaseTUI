@@ -177,7 +177,7 @@ pub enum Modal {
         tab: u64,
         /// Each destructive statement: its start (see
         /// [`statement_start`]) and why it is destructive. All of them;
-        /// the dialog shows the first [`DESTRUCTIVE_SHOWN`].
+        /// the dialog shows the first [`CONFIRM_SHOWN`].
         items: Vec<(String, DestructiveReason)>,
     },
     /// The EXPLAIN ANALYZE of tab `tab` holds statements that write
@@ -188,7 +188,7 @@ pub enum Modal {
         tab: u64,
         /// The start (see [`statement_start`]) of each statement that
         /// writes. All of them; the dialog shows the first
-        /// [`DESTRUCTIVE_SHOWN`].
+        /// [`CONFIRM_SHOWN`].
         items: Vec<String>,
         /// The connection is a production one (the dialog says so).
         production: bool,
@@ -236,14 +236,14 @@ pub enum Modal {
 /// How many statements the [`Modal::ConfirmDestructive`] and the
 /// [`Modal::ConfirmAnalyze`] list; a last line says how many more there
 /// are.
-pub const DESTRUCTIVE_SHOWN: usize = 10;
+pub const CONFIRM_SHOWN: usize = 10;
 
 /// Characters of a statement the [`Modal::ConfirmDestructive`] shows.
 const STATEMENT_START_CHARS: usize = 60;
 
 /// Width of the [`Modal::ConfirmDestructive`] and the
 /// [`Modal::ConfirmAnalyze`] (the minimum terminal width).
-const DESTRUCTIVE_WIDTH: u16 = 80;
+const CONFIRM_WIDTH: u16 = 80;
 
 /// The start of `sql` as the [`Modal::ConfirmDestructive`] shows it: past
 /// the comments before the statement (lexed with `dialect`), on one line
@@ -272,7 +272,7 @@ pub fn statement_start(sql: &str, dialect: Dialect) -> String {
 fn destructive_lines(items: &[(String, DestructiveReason)], t: &Theme) -> Vec<Line<'static>> {
     let mut out: Vec<Line> = items
         .iter()
-        .take(DESTRUCTIVE_SHOWN)
+        .take(CONFIRM_SHOWN)
         .map(|(start, reason)| {
             Line::from(vec![
                 Span::styled(start.clone(), Style::default().fg(t.text)),
@@ -286,11 +286,11 @@ fn destructive_lines(items: &[(String, DestructiveReason)], t: &Theme) -> Vec<Li
 }
 
 /// The last line of a list of `n` statements of which only the first
-/// [`DESTRUCTIVE_SHOWN`] are shown: how many more there are.
+/// [`CONFIRM_SHOWN`] are shown: how many more there are.
 fn more_line(n: usize, t: &Theme) -> Option<Line<'static>> {
-    (n > DESTRUCTIVE_SHOWN).then(|| {
+    (n > CONFIRM_SHOWN).then(|| {
         Line::styled(
-            crate::i18n::trf(Msg::DestructiveMore, &[("n", &(n - DESTRUCTIVE_SHOWN))]),
+            crate::i18n::trf(Msg::DestructiveMore, &[("n", &(n - CONFIRM_SHOWN))]),
             Style::default().fg(t.dim),
         )
     })
@@ -316,7 +316,7 @@ fn analyze_lines(items: &[String], production: bool, mysql: bool, t: &Theme) -> 
     out.extend(
         items
             .iter()
-            .take(DESTRUCTIVE_SHOWN)
+            .take(CONFIRM_SHOWN)
             .map(|start| Line::styled(format!("  {start}"), Style::default().fg(t.text))),
     );
     out.extend(more_line(items.len(), t));
@@ -1201,10 +1201,10 @@ impl ModalView<'_> {
                 (60, lines + 3)
             }
             Modal::ConfirmDestructive { items, .. } => {
-                let inner = DESTRUCTIVE_WIDTH.min(area.width).saturating_sub(4);
+                let inner = CONFIRM_WIDTH.min(area.width).saturating_sub(4);
                 // Each line as it wraps; one blank row below.
                 let rows = wrapped_rows(&destructive_lines(items, self.theme), inner);
-                (DESTRUCTIVE_WIDTH, rows.saturating_add(3))
+                (CONFIRM_WIDTH, rows.saturating_add(3))
             }
             Modal::ConfirmAnalyze {
                 items,
@@ -1212,12 +1212,9 @@ impl ModalView<'_> {
                 mysql,
                 ..
             } => {
-                let inner = DESTRUCTIVE_WIDTH.min(area.width).saturating_sub(4);
+                let inner = CONFIRM_WIDTH.min(area.width).saturating_sub(4);
                 let lines = analyze_lines(items, *production, *mysql, self.theme);
-                (
-                    DESTRUCTIVE_WIDTH,
-                    wrapped_rows(&lines, inner).saturating_add(3),
-                )
+                (CONFIRM_WIDTH, wrapped_rows(&lines, inner).saturating_add(3))
             }
             Modal::Prompt { .. } => (60, 5),
             Modal::ConnectionForm(f) => (FORM_WIDTH, form_height(f)),
@@ -1743,6 +1740,7 @@ fn help_lines(t: &Theme, vim: bool) -> Vec<Line<'static>> {
         (Msg::FilesTitle, PanelScope::Files),
         (Msg::DbTreeTitle, PanelScope::Databases),
         (Msg::ResultTitleEmpty, PanelScope::Result),
+        (Msg::PlanTitle, PanelScope::Plan),
         (Msg::OutputTitle, PanelScope::Output),
     ] {
         out.push(Line::raw(""));
@@ -3332,7 +3330,7 @@ mod tests {
         assert!(draw(&m).contains(tr(Msg::HelpGlobal)));
         assert_eq!(m.handle_key(key(KeyCode::Enter), 0), ModalOutcome::Close);
         // A tall frame shows everything: nothing to scroll.
-        assert_eq!(help_max_scroll(Rect::new(0, 0, 100, 90), false), 0);
+        assert_eq!(help_max_scroll(Rect::new(0, 0, 100, 120), false), 0);
     }
 
     #[test]

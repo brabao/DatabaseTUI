@@ -496,6 +496,9 @@ impl App {
     /// previous one, as the Output search does).
     pub(super) fn grid_search_begin(&mut self) {
         self.focus_result();
+        if self.shows_plan() {
+            return;
+        }
         if let Some(t) = self.tabs.active_mut().results.active_mut() {
             t.search.get_or_insert_with(LineInput::default).editing = true;
         }
@@ -560,6 +563,9 @@ impl App {
     /// grid search, wrapping around the loaded rows.
     pub(super) fn grid_find(&mut self, forward: bool) {
         self.focus_result();
+        if self.shows_plan() {
+            return;
+        }
         let Some(t) = self.tabs.active_mut().results.active_mut() else {
             return;
         };
