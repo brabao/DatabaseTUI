@@ -452,6 +452,8 @@ pub const COMPLETION_HELP: &[(&str, Msg)] = &[
     ("Tab", Msg::CompletionHelpReplace),
     ("↑ / ↓ / Ctrl+N / Ctrl+P", Msg::CompletionHelpMove),
     ("Esc / Ctrl+E", Msg::CompletionHelpClose),
+    ("prefix+Tab", Msg::CompletionHelpSnippetExpand),
+    ("Tab / Shift+Tab", Msg::CompletionHelpSnippetFields),
 ];
 
 /// Every binding, in the order the help lists them. The first match wins.

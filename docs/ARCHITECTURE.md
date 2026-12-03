@@ -158,8 +158,6 @@ that step.
 - State files are mode 0600 and the drafts directory 0700; an unreadable or corrupt state
   file never stops the app and is never overwritten without keeping a copy.
 
-Further modules (`format`, `plan`, `completion`, `ssh`) arrive in later milestones.
-
 ## Concurrency model (spec §7.3)
 
 - The main thread runs the UI loop: it drains one `std::sync::mpsc` channel of

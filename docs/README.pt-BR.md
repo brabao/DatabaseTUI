@@ -195,6 +195,8 @@ funcionam.
 | `Tab` | Aceitar e substituir o resto da palavra |
 | `↑ / ↓ / Ctrl+N / Ctrl+P` | Mover na lista |
 | `Esc / Ctrl+E` | Fechar só a lista |
+| `prefix+Tab` | Expandir o prefixo de snippet |
+| `Tab / Shift+Tab` | Campo seguinte / anterior do snippet |
 
 `Ctrl+P` é a paleta de comandos enquanto a lista está fechada; com a lista aberta ele
 sobe. Com o teclado vim, `Ctrl+N` / `Ctrl+P` no modo inserção abrem a lista, como no
@@ -586,9 +588,11 @@ MariaDB), e digitar `"Ped` completa `"Pedido"`. `keyword_case` (abaixo) define a
 das palavras-chave.
 
 **Abrir e fechar.** A lista abre sozinha 60 ms depois da última tecla quando há algo a
-oferecer (`auto_open_delay_ms`; `auto_open = false` desliga). Colar, desfazer e mover o
-cursor nunca a abrem. `Ctrl+Space` (`Ctrl+@` é a mesma tecla em muitos terminais) abre na
-hora e mostra `nenhuma sugestão` por um instante quando nada serve. As teclas estão na
+oferecer, ou quando o schema que você digitou carrega (`auto_open_delay_ms`;
+`auto_open = false` desliga). Colar, desfazer e mover o cursor nunca a abrem.
+`Ctrl+Space` (`Ctrl+@` é a mesma tecla em muitos terminais) abre na hora e mostra
+`nenhuma sugestão` por um instante quando nada serve (enquanto os metadados carregam ela
+fica, com `carregando…`). As teclas estão na
 tabela de [Atalhos de teclado](#atalhos-de-teclado). `Enter` ou `Ctrl+Y` substituem o que
 você digitou do nome; `Tab` substitui também o resto da palavra sob o cursor. `Esc` ou
 `Ctrl+E` só fecham a lista (no vim você continua no modo inserção; o próximo `Esc` sai
@@ -668,7 +672,8 @@ plano numa conexão própria, então digitar nunca espera pela rede. O que vale 
   Commit, inclusive um `COMMIT` ou `END` digitado.
 - No PostgreSQL e no SQLite os schemas pesquisados são o `search_path` do servidor
   (SQLite: `main` e os bancos anexados). No MySQL e no MariaDB é a database da aba (o
-  rótulo `[conexão/database]`); uma aba sem database sugere as databases.
+  rótulo `[conexão/database]`), ou a database padrão da conexão antes de a aba escolher
+  ou usar uma; sem nenhuma das duas, as databases são sugeridas.
 - Uma conexão usada só pelo autocomplete é fechada quando nenhuma aba aberta a usa.
 
 **Configuração.** No `config.toml`:
@@ -972,9 +977,9 @@ passo de undo.
   afins).
 - Modo vim: sem macros, registradores nomeados, marcas além de `'<` / `'>`, `>` / `<`,
   `gu` / `gU`, modo de substituição, `Ctrl+a` / `Ctrl+x`, `H M L` nem `zz`.
-- Autocomplete: `SET search_path`, `ATTACH` e `USE` digitados numa aba não mudam as
-  sugestões (PostgreSQL e SQLite usam o search path da conexão como foi carregado; MySQL
-  e MariaDB usam a database da aba, que um `USE` seu atualiza).
+- Autocomplete: `SET search_path` e `ATTACH` digitados numa aba não mudam as sugestões
+  (PostgreSQL e SQLite usam o search path da conexão como foi carregado); no MySQL e no
+  MariaDB um `USE` muda.
 - Autocomplete: uma conexão com senha ou túnel SSH só carrega os metadados sozinha
   depois que você conectou a ela uma vez nesta execução (ou se a senha está no keyring e
   o túnel está aberto); antes disso, `Ctrl+Space` pede o que falta.

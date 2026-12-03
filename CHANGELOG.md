@@ -330,8 +330,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Wiping passwords from memory and SQLite error positions are best effort.
 - A tab that is connecting cannot be cancelled; it waits for the connect timeout.
 - `COPY` to or from the client is not supported. SSH tunnels need Unix sockets (Linux and macOS).
-- Autocomplete: `SET search_path`, `ATTACH` and `USE` typed in a tab do not change the
-  suggestions; a connection with a password or a tunnel loads its metadata by itself only
+- Autocomplete: `SET search_path` and `ATTACH` typed in a tab do not change the
+  suggestions; on MySQL/MariaDB a `USE` does; a connection with a password or a tunnel loads its metadata by itself only
   after you connected to it once in this run; a quiet load may read the OS keyring at
   startup (a locked keyring can show the system's unlock prompt); the analyzer reads
   tokens and does not understand every dialect extension.
