@@ -67,6 +67,9 @@ const NONE: i64 = i64::MIN;
 #[derive(Debug, Clone)]
 pub struct Matcher {
     query: Vec<char>,
+    /// Whether the folded query is ASCII, so that an ASCII candidate can be
+    /// ruled out on its bytes before folding.
+    ascii: bool,
     /// Folded candidate.
     cand: Vec<char>,
     /// For each folded candidate char, the char index in the original.
@@ -82,8 +85,10 @@ pub struct Matcher {
 impl Matcher {
     /// Builds a matcher for `query` (folded; may be empty).
     pub fn new(query: &str) -> Matcher {
+        let query: Vec<char> = fold(query).chars().collect();
         Matcher {
-            query: fold(query).chars().collect(),
+            ascii: query.iter().all(char::is_ascii),
+            query,
             cand: Vec::new(),
             origin: Vec::new(),
             gain: Vec::new(),
@@ -113,6 +118,16 @@ impl Matcher {
         if n == 0 {
             return Some((0, Vec::new()));
         }
+        // An ASCII candidate folds to its lowercase bytes: rule out a miss
+        // without folding it.
+        if self.ascii && candidate.is_ascii() {
+            let mut rest = candidate
+                .bytes()
+                .map(|b| char::from(b.to_ascii_lowercase()));
+            if !self.query.iter().all(|q| rest.any(|c| c == *q)) {
+                return None;
+            }
+        }
         self.cand.clear();
         self.origin.clear();
         self.gain.clear();
@@ -131,7 +146,9 @@ impl Matcher {
             }
         }
         let m = self.cand.len();
-        if n > m {
+        // Most candidates of a long list do not match: rule them out in one
+        // pass before filling the n × m table.
+        if n > m || !is_subsequence(&self.query, &self.cand) {
             return None;
         }
         for j in 0..m {
@@ -207,6 +224,13 @@ impl Matcher {
     }
 }
 
+/// Whether `needle` appears in `haystack` in order, not necessarily
+/// adjacent.
+fn is_subsequence(needle: &[char], haystack: &[char]) -> bool {
+    let mut rest = haystack.iter();
+    needle.iter().all(|c| rest.any(|h| h == c))
+}
+
 /// Scores `query` against `candidate`: `Some` when the folded query is a
 /// subsequence of the folded candidate (an empty query always matches with
 /// `Some(0)`), higher is better. The best alignment wins; matching at the
@@ -219,10 +243,11 @@ pub fn score(query: &str, candidate: &str) -> Option<u32> {
 /// Indices of the `items` that match `query`, best score first; ties keep
 /// the original order.
 pub fn rank<'a>(query: &str, items: impl IntoIterator<Item = &'a str>) -> Vec<usize> {
+    let mut matcher = Matcher::new(query);
     let mut hits: Vec<(usize, u32)> = items
         .into_iter()
         .enumerate()
-        .filter_map(|(i, s)| score(query, s).map(|sc| (i, sc)))
+        .filter_map(|(i, s)| matcher.score(s).map(|sc| (i, sc)))
         .collect();
     hits.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     hits.into_iter().map(|(i, _)| i).collect()
@@ -311,6 +336,23 @@ mod tests {
         for (_, c) in pairs {
             assert_eq!(m.score(c), score("con", c), "{c}");
         }
+    }
+
+    #[test]
+    fn misses_are_ruled_out_before_scoring() {
+        let mut m = Matcher::new("cid");
+        assert_eq!(m.score("dic"), None);
+        assert_eq!(m.positions("customer"), None);
+        assert!(m.score("customer_id").is_some());
+        assert!(m.score("CUSTOMER_ID").is_some());
+        // Non-ASCII candidates fold before the check.
+        assert!(m.score("Çidade").is_some());
+        assert_eq!(m.score("Çadê"), None);
+        let mut m = Matcher::new("ção");
+        assert!(m.score("acao").is_some());
+        assert!(is_subsequence(&['a', 'c'], &['a', 'b', 'c']));
+        assert!(!is_subsequence(&['c', 'a'], &['a', 'b', 'c']));
+        assert!(is_subsequence(&[], &[]));
     }
 
     #[test]

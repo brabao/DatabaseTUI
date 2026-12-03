@@ -212,9 +212,9 @@ impl<'c, 'a> Builder<'c, 'a> {
         fk: &ForeignKey,
     ) -> Option<JoinSuggestion> {
         let alias = if self.named.iter().any(|t| x.is(t)) {
-            alias::generate_numbered(x.table, &self.taken)
+            alias::generate_numbered(x.table, &self.taken, self.d)
         } else {
-            alias::generate(x.table, &self.taken)
+            alias::generate(x.table, &self.taken, self.d)
         };
         let qualify = self
             .cat
@@ -257,7 +257,8 @@ fn on_condition(
 }
 
 /// `left.l1 = right.r1 AND left.l2 = right.r2 …`, spelled for `d` (as is
-/// with `None`); `None` when there are no columns.
+/// with `None`); `None` when there are no columns or the two sides have
+/// different numbers of them (a malformed foreign key).
 fn condition(
     left: &str,
     left_columns: &[String],
@@ -265,6 +266,9 @@ fn condition(
     right_columns: &[String],
     d: Option<Dialect>,
 ) -> Option<String> {
+    if left_columns.len() != right_columns.len() {
+        return None;
+    }
     let (left, right) = (spelled(left, d), spelled(right, d));
     let terms: Vec<String> = left_columns
         .iter()
@@ -610,5 +614,36 @@ mod tests {
         );
         let s = conditions("SELECT * FROM employees e JOIN employees m ON |", &c, &k);
         assert_eq!(texts(&s), ["m.id = e.manager_id", "m.manager_id = e.id"]);
+    }
+
+    #[test]
+    fn malformed_foreign_keys_are_skipped() {
+        // Two referencing columns for one referenced column: no suggestion
+        // rather than a condition cut to the first pair.
+        let (c, k) = cache(
+            &["public.orders", "public.customers"],
+            &[
+                fk(
+                    None,
+                    "public.orders",
+                    &["customer_id", "region"],
+                    "public.customers",
+                    &["id"],
+                ),
+                fk(
+                    Some("ok"),
+                    "public.orders",
+                    &["customer_id"],
+                    "public.customers",
+                    &["id"],
+                ),
+            ],
+        );
+        let s = clauses("SELECT * FROM orders o JOIN |", &c, &k, PUBLIC);
+        assert_eq!(texts(&s), ["customers c ON c.id = o.customer_id"]);
+        let s = clauses("SELECT * FROM customers c JOIN |", &c, &k, PUBLIC);
+        assert_eq!(texts(&s), ["orders o ON o.customer_id = c.id"]);
+        let s = conditions("SELECT * FROM orders o JOIN customers c ON |", &c, &k);
+        assert_eq!(texts(&s), ["c.id = o.customer_id"]);
     }
 }
