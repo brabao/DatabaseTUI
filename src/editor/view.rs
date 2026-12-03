@@ -72,6 +72,13 @@ fn gutter_width(buf: &Buffer) -> usize {
 }
 
 impl EditorView<'_> {
+    /// The screen column where the text starts in `area`, after the
+    /// line-number gutter (at most `area`'s right edge).
+    pub fn text_left(&self, area: Rect) -> u16 {
+        let gutter = u16::try_from(gutter_width(self.buf)).unwrap_or(u16::MAX);
+        area.x.saturating_add(gutter).min(area.right())
+    }
+
     /// Screen position of the cursor within `area`, or `None` when it is
     /// outside the visible region. Uses display width, so wide chars count
     /// for two columns.

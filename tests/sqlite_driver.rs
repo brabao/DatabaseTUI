@@ -777,6 +777,7 @@ async fn fk_to_implicit_primary_key() {
         "create table c(x, y, foreign key(x, y) references p)",
         "create table np(a, b)",
         "create table c2(x, foreign key(x) references np)",
+        "create table c3(x, foreign key(x) references nosuch)",
     ] {
         sqlx::query(sql).execute(&mut c).await.unwrap();
     }
@@ -791,7 +792,9 @@ async fn fk_to_implicit_primary_key() {
     assert_eq!(c_fk.from_columns, ["x", "y"]);
     assert_eq!(c_fk.to_table, "p");
     assert_eq!(c_fk.to_columns, ["b", "a"]);
-    assert_eq!(fk("c2", all).to_columns, ["rowid"]);
+    assert_eq!(fk("c2", all.clone()).to_columns, ["rowid"]);
+    // A missing parent has no columns to refer to (not `rowid`).
+    assert!(fk("c3", all).to_columns.is_empty());
     let d = s.describe_table("main", "c").await.unwrap();
     assert_eq!(d.foreign_keys[0].to_columns, ["b", "a"]);
     // An explicit target is left alone.

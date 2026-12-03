@@ -272,10 +272,13 @@ impl App {
                         } else {
                             typed.width()
                         };
+                        // Never over the line numbers when the text
+                        // scrolled sideways.
                         let x = usize::from(pos.0)
                             .saturating_sub(back)
-                            .max(usize::from(text_area.x));
-                        // `x` is at most `pos.0`, a `u16`.
+                            .max(usize::from(view.text_left(text_area)));
+                        // `x` is at most `pos.0` (the cursor is in the
+                        // text), a `u16`.
                         let x = u16::try_from(x).unwrap_or(pos.0);
                         let rect = popup_rect((x, pos.1), text_area, rows, width);
                         f.render_widget(popup, rect);
