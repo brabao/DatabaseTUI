@@ -116,7 +116,9 @@ pub enum Action {
     DbEditConnection,
     /// Databases: delete the selected connection.
     DbDeleteConnection,
-    /// Databases: reload the selected connection's metadata.
+    /// Reload metadata: in the Databases panel, the selected connection's
+    /// or database's (`R`); elsewhere (the palette), the active tab's,
+    /// without touching the tree.
     DbReload,
     /// Open the command palette.
     CommandPalette,
@@ -130,9 +132,6 @@ pub enum Action {
     /// Switch the active tab between autocommit and manual transactions
     /// (palette only).
     ToggleTxMode,
-    /// Reload the completion metadata of the active tab's connection
-    /// (palette only).
-    ReloadMetadata,
     /// Read `snippets.toml` again (palette only).
     ReloadSnippets,
 }
@@ -196,7 +195,6 @@ impl Action {
         Action::Replace,
         Action::ToggleKeymap,
         Action::ToggleTxMode,
-        Action::ReloadMetadata,
         Action::ReloadSnippets,
     ];
 
@@ -204,7 +202,6 @@ impl Action {
     pub const PALETTE_ONLY: &'static [Action] = &[
         Action::ToggleKeymap,
         Action::ToggleTxMode,
-        Action::ReloadMetadata,
         Action::ReloadSnippets,
     ];
 
@@ -281,7 +278,6 @@ impl Action {
             Action::Replace => Msg::KeyReplace,
             Action::ToggleKeymap => Msg::KeyToggleKeymap,
             Action::ToggleTxMode => Msg::KeyToggleTxMode,
-            Action::ReloadMetadata => Msg::KeyReloadEditorMetadata,
             Action::ReloadSnippets => Msg::KeyReloadSnippets,
         }
     }
@@ -796,7 +792,6 @@ mod tests {
             | Action::Replace
             | Action::ToggleKeymap
             | Action::ToggleTxMode
-            | Action::ReloadMetadata
             | Action::ReloadSnippets => assert!(Action::ALL.contains(&a), "{a:?}"),
         }
     }

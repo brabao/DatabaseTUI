@@ -930,8 +930,9 @@ pub enum Msg {
     /// Output notice: completion metadata of a schema failed to load
     /// (`{schema}`, `{msg}`).
     CompletionMetaNotice,
-    /// Palette: reload the completion metadata of the active tab.
-    KeyReloadEditorMetadata,
+    /// Output notice: an explicit completion load could not reach the
+    /// connection (`{conn}`, `{msg}`).
+    CompletionConnNotice,
     /// Palette: read `snippets.toml` again.
     KeyReloadSnippets,
     /// Status: `snippets.toml` was read again.
@@ -1875,8 +1876,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::CompletionNoSuggestions) => "nenhuma sugestão",
         (Locale::En, Msg::CompletionMetaNotice) => "metadata of {schema}: {msg}",
         (Locale::PtBr, Msg::CompletionMetaNotice) => "metadados de {schema}: {msg}",
-        (Locale::En, Msg::KeyReloadEditorMetadata) => "Reload editor metadata",
-        (Locale::PtBr, Msg::KeyReloadEditorMetadata) => "Recarregar metadados do editor",
+        (Locale::En, Msg::CompletionConnNotice) => "metadata of {conn}: {msg}",
+        (Locale::PtBr, Msg::CompletionConnNotice) => "metadados de {conn}: {msg}",
         (Locale::En, Msg::KeyReloadSnippets) => "Reload snippets",
         (Locale::PtBr, Msg::KeyReloadSnippets) => "Recarregar snippets",
         (Locale::En, Msg::SnippetsReloaded) => "snippets reloaded",

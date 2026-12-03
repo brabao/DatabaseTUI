@@ -476,6 +476,19 @@ impl Tunnels {
             .ok_or(SshError::NotEstablished)
     }
 
+    /// The leases held now on the open tunnels of this process (for
+    /// diagnostics and tests: a tunnel closes once idle without leases).
+    pub fn leases(&self) -> usize {
+        let slots = lock(&self.inner.slots);
+        slots
+            .iter()
+            .map(|s| match &s.state {
+                SlotState::Live(tunnel) => lock(&tunnel.life).leases,
+                SlotState::Flight { .. } => 0,
+            })
+            .sum()
+    }
+
     /// Removes the socket directories of processes that no longer run, once
     /// per process (blocking file work, and `kill -0` where there is no
     /// `/proc`), before the first tunnel creates its own.

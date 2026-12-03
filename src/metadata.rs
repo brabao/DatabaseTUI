@@ -545,6 +545,19 @@ impl MetadataCache {
             .state = Some(state);
     }
 
+    /// Forgets how far `schema` has loaded, as if never asked (its
+    /// request will not be answered): the next load asks for it again.
+    pub fn forget_state(&mut self, key: &MetaKey, schema: &str) {
+        if let Some(m) = self
+            .entries
+            .get_mut(key)
+            .and_then(|m| m.by_schema.get_mut(schema))
+        {
+            m.state = None;
+            m.arrived = Arrived::default();
+        }
+    }
+
     /// Starts a new generation of `key` keeping its data, which answers
     /// until newer answers replace it: loaded schemas become
     /// [`LoadState::Pending`] until their tables, columns and foreign keys

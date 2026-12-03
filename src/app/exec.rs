@@ -569,6 +569,11 @@ impl App {
         };
         let ddl =
             matches!(&ev, SessionEvent::Done { summary, .. } if summary.kind == StatementKind::Ddl);
+        // A COMMIT or ROLLBACK typed as SQL counts as the command.
+        let typed_tx = match &ev {
+            SessionEvent::Done { run_id, index, .. } => self.typed_tx_end(tab_id, *run_id, *index),
+            _ => None,
+        };
         let connected = matches!(&ev, SessionEvent::Connected { .. });
         let Some(tab) = self.tabs.get_mut(tab_id) else {
             return Control::Continue;
@@ -588,6 +593,9 @@ impl App {
         }
         if let Some((op, result)) = &done {
             self.completion_tx_done(tab_id, *op, result.is_ok());
+        }
+        if let Some(op) = typed_tx {
+            self.completion_tx_done(tab_id, op, true);
         }
         match done {
             Some((op, result)) => self.tx_done(tab_id, op, &result),
