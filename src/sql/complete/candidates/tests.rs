@@ -620,6 +620,8 @@ fn insertion_quotes_by_dialect() {
         insertion: Insertion::Snippet(String::new()),
         positions: Vec::new(),
         qualifier: None,
+        qualifier_written: false,
+        written: None,
     };
     let quoted = ctx("SELECT \"a|", PG);
     assert_eq!(
@@ -762,9 +764,9 @@ fn status_reflects_schema_state() {
     }
     // Keywords and snippets need no metadata.
     assert_eq!(e.run("sel|", PG).status, MetaStatus::Ready);
-    // A schema never loaded.
+    // A schema the loaded list does not have never loads.
     let c = e.run("SELECT * FROM other.|", PG);
-    assert_eq!(c.status, MetaStatus::Loading);
+    assert_eq!(c.status, MetaStatus::Ready);
     assert!(c.items.is_empty());
     // The schema of a scope table cited by alias, and of an INSERT's target.
     e.cache
@@ -965,4 +967,63 @@ fn replace_ranges() {
         assert_eq!(replace_range(&c, false), enter, "Enter in {src}");
         assert_eq!(replace_range(&c, true), tab, "Tab in {src}");
     }
+}
+
+#[test]
+fn references_are_inserted_as_written() {
+    let e = Env::fixture();
+    // An unquoted mixed-case alias stays as the user wrote it.
+    let c = e.run("SELECT * FROM orders O JOIN |", PG);
+    assert_eq!(text(&c.items[0]), "customers c ON c.id = O.customer_id");
+    let c = e.run("SELECT * FROM orders O JOIN customers C ON |", PG);
+    assert_eq!(text(&c.items[0]), "C.id = O.customer_id");
+    let c = e.run("SELECT i| FROM orders O, customers C", PG);
+    let ids: Vec<&str> = c
+        .items
+        .iter()
+        .filter(|i| i.label == "id")
+        .map(text)
+        .collect();
+    assert_eq!(ids, ["O.id", "C.id"]);
+    let c = e.run("SELECT * FROM orders O WHERE |", PG);
+    assert_eq!(text(find(&c, "O", ItemKind::Alias)), "O");
+    // A quoted alias stays quoted.
+    let c = e.run("SELECT * FROM orders \"O\" WHERE |", PG);
+    assert_eq!(text(find(&c, "O", ItemKind::Alias)), "\"O\"");
+    let c = e.run("SELECT i| FROM orders \"O\", customers", PG);
+    assert!(c.items.iter().any(|i| text(i) == "\"O\".id"));
+    // An unquoted mixed-case table name too.
+    let c = e.run("SELECT * FROM Orders JOIN |", PG);
+    assert_eq!(
+        text(&c.items[0]),
+        "customers c ON c.id = Orders.customer_id"
+    );
+    // A quote the user opened is kept.
+    let src = "SELECT * FROM orders O WHERE \"|";
+    let c = e.run(src, PG);
+    assert_eq!(text(find(&c, "O", ItemKind::Alias)), "\"O\"");
+    // Catalog schemas are still quoted for the dialect.
+    let mut e2 = Env::new(
+        &[
+            tbl("public.t", &[("id", "int4")]),
+            tbl("Other.t", &[("id", "int4")]),
+        ],
+        &[],
+    );
+    e2.path = vec!["public".into(), "Other".into()];
+    let c = e2.run("SELECT * FROM |", PG);
+    assert!(
+        c.items.iter().any(|i| text(i) == "\"Other\".t"),
+        "{:?}",
+        c.items.iter().map(text).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn unknown_schema_is_not_loading() {
+    let e = Env::fixture();
+    let c = e.run("SELECT * FROM nosuch.t WHERE |", PG);
+    assert_eq!(c.status, MetaStatus::Ready);
+    let c = e.run("SELECT * FROM nosuch.|", PG);
+    assert_eq!(c.status, MetaStatus::Ready);
 }

@@ -152,6 +152,11 @@ pub struct ScopeTable {
     pub level: usize,
     /// Byte of the reference in the statement.
     pub offset: usize,
+    /// What qualifies its columns as the statement writes it, quotes
+    /// included: the alias token or, without one, the table name's (the
+    /// last part, `O` of `FROM orders O`, `Orders` of `FROM app.Orders`).
+    /// Empty for a subquery without alias.
+    pub written: String,
 }
 
 /// A CTE visible at the cursor.
@@ -259,6 +264,7 @@ const TABLE_END_WORDS: &[&str] = &[
     "DO",
     "DROP",
     "EXCEPT",
+    "ESCAPE",
     "EXISTS",
     "FOR",
     "FROM",
@@ -278,6 +284,7 @@ const TABLE_END_WORDS: &[&str] = &[
     "LIMIT",
     "NATURAL",
     "NOT",
+    "OF",
     "OFFSET",
     "ON",
     "OR",
@@ -356,6 +363,8 @@ enum Tref {
         offset: usize,
         dot: bool,
         excluded: bool,
+        /// The last part's source text.
+        written: String,
     },
     /// After a complete reference (`table` indexes the level's tables).
     After { table: Option<usize>, aliased: bool },
@@ -411,6 +420,8 @@ struct RawTable {
     source: Source,
     alias: Option<String>,
     offset: usize,
+    /// See [`ScopeTable::written`].
+    written: String,
     /// The target of an `INSERT`, visible only where its columns are
     /// written (see [`Level::target_shown`]).
     target: bool,
@@ -937,6 +948,7 @@ impl<'a> Analyzer<'a> {
         let excluded = self.is_prefix(i);
         let offset = self.toks[i].start;
         let bare = self.toks[i].kind == TokenKind::Identifier;
+        let written = self.text(i);
         let Mode::Tables(tref) = &mut self.levels[cur].mode else {
             return;
         };
@@ -950,6 +962,7 @@ impl<'a> Analyzer<'a> {
                         offset,
                         dot: false,
                         excluded,
+                        written: written.to_string(),
                     };
                 }
                 return;
@@ -958,11 +971,13 @@ impl<'a> Analyzer<'a> {
                 parts,
                 dot,
                 excluded: ex,
+                written: w,
                 ..
             } if *dot => {
                 parts.push(name);
                 *dot = false;
                 *ex |= excluded;
+                *w = written.to_string();
                 return;
             }
             Tref::Name { .. } => self.finish_name(cur),
@@ -976,6 +991,7 @@ impl<'a> Analyzer<'a> {
         if !excluded {
             if let Some(t) = alias_of.and_then(|t| self.levels[cur].tables.get_mut(t)) {
                 t.alias = Some(name);
+                t.written = written.to_string();
             }
         }
         self.levels[cur].mode = Mode::Tables(Tref::After {
@@ -999,6 +1015,7 @@ impl<'a> Analyzer<'a> {
             offset,
             dot,
             excluded,
+            written,
         }) = std::mem::replace(&mut self.levels[lvl].mode, after)
         else {
             return None;
@@ -1024,7 +1041,7 @@ impl<'a> Analyzer<'a> {
         } else {
             Source::Table(target)
         };
-        let table = self.push_table(lvl, source, offset);
+        let table = self.push_table(lvl, source, offset, written);
         if let Some(t) = table.and_then(|t| self.levels[lvl].tables.get_mut(t)) {
             t.target = is_target;
         }
@@ -1035,7 +1052,13 @@ impl<'a> Analyzer<'a> {
         table
     }
 
-    fn push_table(&mut self, lvl: usize, source: Source, offset: usize) -> Option<usize> {
+    fn push_table(
+        &mut self,
+        lvl: usize,
+        source: Source,
+        offset: usize,
+        written: String,
+    ) -> Option<usize> {
         let l = &mut self.levels[lvl];
         if l.frozen {
             return None;
@@ -1044,6 +1067,7 @@ impl<'a> Analyzer<'a> {
             source,
             alias: None,
             offset,
+            written,
             target: false,
         });
         Some(l.tables.len() - 1)
@@ -1165,7 +1189,12 @@ impl<'a> Analyzer<'a> {
                 }) = old
                 {
                     if self.levels[cur].from_list {
-                        let table = self.push_table(cur, Source::Subquery(Vec::new()), offset);
+                        let table = self.push_table(
+                            cur,
+                            Source::Subquery(Vec::new()),
+                            offset,
+                            String::new(),
+                        );
                         self.levels[cur].mode = Mode::Tables(Tref::After {
                             table,
                             aliased: false,
@@ -1258,7 +1287,7 @@ impl<'a> Analyzer<'a> {
                 let table = match p.level {
                     Some(_) => {
                         let cols = child_cols(self);
-                        self.push_table(cur, Source::Subquery(cols), p.start)
+                        self.push_table(cur, Source::Subquery(cols), p.start, String::new())
                     }
                     None => None,
                 };
@@ -1583,6 +1612,7 @@ impl<'a> Analyzer<'a> {
                         alias: t.alias.clone(),
                         level,
                         offset: t.offset,
+                        written: t.written.clone(),
                     }),
             );
             if !lv.sees_outer {

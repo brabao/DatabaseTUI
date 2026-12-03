@@ -38,12 +38,19 @@ fn named(cols: &[&str]) -> Vec<DerivedColumn> {
         .collect()
 }
 
+/// A scope table whose reference is written as it is named (no quotes).
 fn st(source: Source, alias: Option<&str>, level: usize, offset: usize) -> ScopeTable {
+    let written = alias.map(str::to_string).unwrap_or_else(|| match &source {
+        Source::Table(r) => r.name.clone(),
+        Source::Cte(name) => name.clone(),
+        Source::Subquery(_) => String::new(),
+    });
     ScopeTable {
         source,
         alias: alias.map(str::to_string),
         level,
         offset,
+        written,
     }
 }
 
@@ -991,4 +998,52 @@ fn every_offset_of_corpus_never_panics() {
             }
         }
     }
+}
+
+#[test]
+fn of_and_escape_end_a_table_name() {
+    for d in ALL {
+        let c = ctx("SELECT * FROM t FOR UPDATE OF |", d);
+        assert_eq!(levels(&c), vec![(table(None, "t"), 0)], "{d:?}");
+        // `UPDATE` reads a table name: `OF` is not one.
+        let c = ctx("CREATE TRIGGER g BEFORE UPDATE OF |", d);
+        assert!(c.scope.tables.is_empty(), "{d:?}: {:?}", c.scope);
+        let c = ctx("CREATE TRIGGER g BEFORE UPDATE OF c ON t FOR EACH ROW |", d);
+        assert!(c.scope.tables.is_empty(), "{d:?}: {:?}", c.scope);
+    }
+}
+
+#[test]
+fn closed_quote_with_a_doubled_quote() {
+    let src = "SELECT \"a\"\"b|\" FROM t";
+    let c = ctx(src, Dialect::Postgres);
+    assert_eq!(c.prefix.text, "a\"b");
+    assert!(c.prefix.closed);
+    assert_eq!(c.prefix.quote, Some('"'));
+    let (start, word_end) = (c.prefix.start, c.prefix.word_end);
+    assert_eq!((start, word_end), (7, 13));
+    assert_eq!(
+        crate::sql::complete::replace_range(&c, false),
+        start..word_end
+    );
+}
+
+#[test]
+fn written_reference_keeps_the_source_text() {
+    let d = Dialect::Postgres;
+    let written = |src: &str| -> Vec<String> {
+        ctx(src, d)
+            .scope
+            .tables
+            .iter()
+            .map(|t| t.written.clone())
+            .collect()
+    };
+    assert_eq!(written("SELECT | FROM orders O"), ["O"]);
+    assert_eq!(written("SELECT | FROM orders \"O\""), ["\"O\""]);
+    assert_eq!(written("SELECT | FROM orders AS O"), ["O"]);
+    assert_eq!(written("SELECT | FROM app.Orders"), ["Orders"]);
+    assert_eq!(written("SELECT | FROM \"App\".\"Orders\""), ["\"Orders\""]);
+    assert_eq!(written("SELECT | FROM (SELECT 1) s"), ["s"]);
+    assert_eq!(written("SELECT | FROM (SELECT 1)"), [""]);
 }

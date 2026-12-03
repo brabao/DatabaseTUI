@@ -637,6 +637,11 @@ impl<'a> Catalog<'a> {
         self.search_path
     }
 
+    /// Whether the list of schemas loaded.
+    pub fn schemas_listed(&self) -> bool {
+        self.meta.is_some_and(|m| m.schemas.is_some())
+    }
+
     /// Every schema (empty until loaded).
     pub fn schemas(&self) -> &'a [SchemaInfo] {
         self.meta
