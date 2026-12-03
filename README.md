@@ -160,8 +160,8 @@ everything loaded so far.
 | `[` | Previous result |
 | `]` | Next result |
 | `Enter` | Expand / collapse plan node |
-| `←` / `h` | Collapse plan node / go to parent |
-| `→` / `l` | Expand plan node |
+| `←` / `h` | Collapse plan node / parent (raw: scroll left) |
+| `→` / `l` | Expand plan node (raw: scroll right) |
 | `v` | Plan node details |
 | `r` | Plan: tree / raw text |
 | `y` | Copy plan text |

@@ -121,7 +121,7 @@ impl App {
 
     /// Plan: copies the raw text of the plan shown.
     pub(super) fn plan_copy_raw(&mut self) {
-        let Some(text) = self.shown_plan().map(|p| p.raw_text()) else {
+        let Some(text) = self.shown_plan().map(|p| p.raw_text().to_string()) else {
             return;
         };
         if self.clipboard.copy(text) == CopyResult::TooLargeForTerminal {

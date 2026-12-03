@@ -149,6 +149,10 @@ pub struct PlanTab {
     pub scroll: usize,
     /// First visible line of the raw text.
     pub raw_scroll: usize,
+    /// Columns of the raw text scrolled out to the left.
+    pub raw_hscroll: usize,
+    /// The raw text, computed once (the plan never changes).
+    raw_cache: String,
 }
 
 /// One visible row of a plan tree: a node whose ancestors are all expanded.
@@ -170,11 +174,13 @@ impl PlanTab {
     pub fn new(plan: Plan) -> Self {
         PlanTab {
             raw: plan.roots.is_empty(),
+            raw_cache: raw_text_of(&plan),
             plan,
             cursor: 0,
             collapsed: HashSet::new(),
             scroll: 0,
             raw_scroll: 0,
+            raw_hscroll: 0,
         }
     }
 
@@ -215,7 +221,7 @@ impl PlanTab {
 
     /// Number of lines of the raw text.
     fn raw_lines(&self) -> usize {
-        self.raw_text().lines().count().max(1)
+        self.raw_cache.lines().count().max(1)
     }
 
     /// Moves the cursor (or, in the raw text, the scroll) by `d` rows,
@@ -258,8 +264,10 @@ impl PlanTab {
 
     /// Collapses the node under the cursor; on a node that has nothing to
     /// collapse (a leaf, or already collapsed) goes to its parent instead.
+    /// In the raw text, scrolls it one step to the left instead.
     pub fn collapse(&mut self) {
         if self.raw {
+            self.scroll_raw(-RAW_HSTEP);
             return;
         }
         let rows = self.rows();
@@ -277,14 +285,26 @@ impl PlanTab {
     }
 
     /// Expands the node under the cursor.
+    /// In the raw text, scrolls it one step to the right instead.
     pub fn expand(&mut self) {
         if self.raw {
+            self.scroll_raw(RAW_HSTEP);
             return;
         }
         let rows = self.rows();
         if let Some(row) = rows.get(self.cursor) {
             self.collapsed.remove(&row.path);
         }
+    }
+
+    /// Scrolls the raw text sideways by `d` columns, staying within its
+    /// longest line (the view clamps it again to the panel's width).
+    fn scroll_raw(&mut self, d: isize) {
+        let longest = self.raw_cache.lines().map(text_width).max().unwrap_or(0);
+        self.raw_hscroll = self
+            .raw_hscroll
+            .saturating_add_signed(d)
+            .min(longest.saturating_sub(1));
     }
 
     /// Collapses the node under the cursor, or expands it when collapsed.
@@ -306,21 +326,30 @@ impl PlanTab {
     /// plan without a tree stays on its raw text.
     pub fn toggle_raw(&mut self) {
         self.raw = !self.raw || self.plan.roots.is_empty();
+        self.raw_hscroll = 0;
     }
 
     /// What the database returned, for reading and copying: the JSON
     /// formats indented (keys in the server's order), MySQL's tree text as
     /// it is and SQLite's rows as the `sqlite3` shell draws them.
-    pub fn raw_text(&self) -> String {
-        use crate::plan::PlanFormat;
-        let raw = &self.plan.raw;
-        match raw.format {
-            PlanFormat::PostgresJson | PlanFormat::MysqlJson | PlanFormat::MariadbJson => {
-                pretty_json(&raw.text).unwrap_or_else(|| raw.text.clone())
-            }
-            PlanFormat::MysqlTree => raw.text.clone(),
-            PlanFormat::SqliteRows => crate::plan::sqlite_tree_text(&raw.text),
+    pub fn raw_text(&self) -> &str {
+        &self.raw_cache
+    }
+}
+
+/// Columns the raw text moves per press of `←`/`→`.
+const RAW_HSTEP: isize = 4;
+
+/// See [`PlanTab::raw_text`].
+fn raw_text_of(plan: &Plan) -> String {
+    use crate::plan::PlanFormat;
+    let raw = &plan.raw;
+    match raw.format {
+        PlanFormat::PostgresJson | PlanFormat::MysqlJson | PlanFormat::MariadbJson => {
+            pretty_json(&raw.text).unwrap_or_else(|| raw.text.clone())
         }
+        PlanFormat::MysqlTree => raw.text.clone(),
+        PlanFormat::SqliteRows => crate::plan::sqlite_tree_text(&raw.text),
     }
 }
 
@@ -1621,13 +1650,43 @@ mod tests {
     }
 
     #[test]
+    fn plan_tab_raw_scrolls_sideways_within_the_longest_line() {
+        let mut plan = plan_of(vec![pnode("a", vec![])]);
+        plan.raw.text = format!("short\n-> {}\nx", "y".repeat(17));
+        let mut t = PlanTab::new(plan);
+        // The tree's keys do not touch the raw offset.
+        t.expand();
+        assert_eq!(t.raw_hscroll, 0);
+        t.toggle_raw();
+        // Left of the start stays at the start.
+        t.collapse();
+        assert_eq!(t.raw_hscroll, 0);
+        t.expand();
+        assert_eq!(t.raw_hscroll, 4);
+        t.collapse();
+        assert_eq!(t.raw_hscroll, 0);
+        // Right stops inside the longest line (20 columns).
+        for _ in 0..20 {
+            t.expand();
+        }
+        assert_eq!(t.raw_hscroll, 19);
+        // The vertical keys leave it alone, and the toggles reset it.
+        t.end();
+        assert_eq!(t.raw_hscroll, 19);
+        t.toggle_raw();
+        assert_eq!(t.raw_hscroll, 0);
+        // The text is computed once.
+        assert!(std::ptr::eq(t.raw_text(), t.raw_text()));
+    }
+
+    #[test]
     fn raw_text_per_format() {
         use crate::plan::PlanFormat::*;
         let with = |format, text: &str| {
             let mut plan = plan_of(vec![pnode("a", vec![])]);
             plan.raw.format = format;
             plan.raw.text = text.into();
-            PlanTab::new(plan).raw_text()
+            PlanTab::new(plan).raw_text().to_string()
         };
         // PostgreSQL: indented JSON, in the server's key order.
         assert_eq!(

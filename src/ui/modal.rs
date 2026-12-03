@@ -3330,7 +3330,9 @@ mod tests {
         assert!(draw(&m).contains(tr(Msg::HelpGlobal)));
         assert_eq!(m.handle_key(key(KeyCode::Enter), 0), ModalOutcome::Close);
         // A tall frame shows everything: nothing to scroll.
-        assert_eq!(help_max_scroll(Rect::new(0, 0, 100, 120), false), 0);
+        let tall = help_len(false) + 2;
+        assert_eq!(help_max_scroll(Rect::new(0, 0, 100, tall), false), 0);
+        assert!(help_max_scroll(Rect::new(0, 0, 100, tall - 1), false) > 0);
     }
 
     #[test]

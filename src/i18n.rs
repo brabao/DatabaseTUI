@@ -1002,6 +1002,8 @@ pub enum Msg {
     PlanColShare,
     /// Plan tab: the keys under the tree.
     PlanFooter,
+    /// Plan tab: the keys under a plan that has no tree.
+    PlanFooterRaw,
     /// Plan note: the database does not measure the plan.
     PlanNoteNoAnalyze,
     /// Plan note: only the raw text is available.
@@ -2045,6 +2047,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::En, Msg::PlanColTime) => "Time",
         (Locale::PtBr, Msg::PlanColTime) => "Tempo",
         (Locale::En | Locale::PtBr, Msg::PlanColShare) => "%",
+        (Locale::En, Msg::PlanFooterRaw) => "[y] copy",
+        (Locale::PtBr, Msg::PlanFooterRaw) => "[y] copiar",
         (Locale::En, Msg::PlanFooter) => "[r] text  [v] details  [y] copy",
         (Locale::PtBr, Msg::PlanFooter) => "[r] texto  [v] detalhes  [y] copiar",
         (Locale::En, Msg::PlanNoteNoAnalyze) => "the database does not measure the plan (no ANALYZE)",
@@ -2063,10 +2067,10 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::CopiedPlan) => "texto do plano copiado",
         (Locale::En, Msg::KeyPlanToggle) => "Expand / collapse plan node",
         (Locale::PtBr, Msg::KeyPlanToggle) => "Expandir / recolher nó do plano",
-        (Locale::En, Msg::KeyPlanCollapse) => "Collapse plan node / go to parent",
-        (Locale::PtBr, Msg::KeyPlanCollapse) => "Recolher nó do plano / ir ao pai",
-        (Locale::En, Msg::KeyPlanExpand) => "Expand plan node",
-        (Locale::PtBr, Msg::KeyPlanExpand) => "Expandir nó do plano",
+        (Locale::En, Msg::KeyPlanCollapse) => "Collapse plan node / parent (raw: scroll left)",
+        (Locale::PtBr, Msg::KeyPlanCollapse) => "Recolher nó / ir ao pai (bruto: rolar ←)",
+        (Locale::En, Msg::KeyPlanExpand) => "Expand plan node (raw: scroll right)",
+        (Locale::PtBr, Msg::KeyPlanExpand) => "Expandir nó do plano (bruto: rolar →)",
         (Locale::En, Msg::KeyPlanDetails) => "Plan node details",
         (Locale::PtBr, Msg::KeyPlanDetails) => "Detalhes do nó do plano",
         (Locale::En, Msg::KeyPlanRaw) => "Plan: tree / raw text",
