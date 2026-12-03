@@ -883,6 +883,40 @@ pub enum Msg {
     SshConfigBadVariable,
     /// `ssh_config`: a `%` token not supported yet (`{token}`, `{value}`).
     SshConfigTokenUnsupported,
+    /// `snippets.toml` is invalid; args `line` and `msg`.
+    SnippetsInvalid,
+    /// A snippet body has a `${` without its closing brace.
+    SnippetUnclosed,
+    /// A snippet body has a malformed `${...}` placeholder.
+    SnippetBadPlaceholder,
+    /// A snippet lists an unknown dialect; arg `value`.
+    SnippetUnknownDialect,
+    /// Description of the built-in `sel` snippet.
+    SnippetDescSel,
+    /// Description of the built-in `selw` snippet.
+    SnippetDescSelw,
+    /// Description of the built-in `selc` snippet.
+    SnippetDescSelc,
+    /// Description of the built-in `cnt` snippet.
+    SnippetDescCnt,
+    /// Description of the built-in `ins` snippet.
+    SnippetDescIns,
+    /// Description of the built-in `upd` snippet.
+    SnippetDescUpd,
+    /// Description of the built-in `del` snippet.
+    SnippetDescDel,
+    /// Description of the built-in `cte` snippet.
+    SnippetDescCte,
+    /// Description of the built-in `join` snippet.
+    SnippetDescJoin,
+    /// Description of the built-in `ljoin` snippet.
+    SnippetDescLjoin,
+    /// Description of the built-in `grp` snippet.
+    SnippetDescGrp,
+    /// Description of the built-in `ord` snippet.
+    SnippetDescOrd,
+    /// Description of the built-in `case` snippet.
+    SnippetDescCase,
 }
 
 /// Returns the text for `msg` in the current locale.
@@ -1774,6 +1808,40 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SshConfigBadVariable) => "${ sem a chave de fechamento em {value}",
         (Locale::En, Msg::SshConfigTokenUnsupported) => "token {token} is not supported yet ({value})",
         (Locale::PtBr, Msg::SshConfigTokenUnsupported) => "o token {token} ainda não é suportado ({value})",
+        (Locale::En, Msg::SnippetsInvalid) => "snippets.toml line {line}: {msg}",
+        (Locale::PtBr, Msg::SnippetsInvalid) => "snippets.toml linha {line}: {msg}",
+        (Locale::En, Msg::SnippetUnclosed) => "`${` without its closing `}`",
+        (Locale::PtBr, Msg::SnippetUnclosed) => "`${` sem o `}` de fechamento",
+        (Locale::En, Msg::SnippetBadPlaceholder) => "malformed placeholder",
+        (Locale::PtBr, Msg::SnippetBadPlaceholder) => "placeholder malformado",
+        (Locale::En, Msg::SnippetUnknownDialect) => "unknown dialect \"{value}\" (use postgres, mysql or sqlite)",
+        (Locale::PtBr, Msg::SnippetUnknownDialect) => "dialeto desconhecido \"{value}\" (use postgres, mysql ou sqlite)",
+        (Locale::En, Msg::SnippetDescSel) => "select all rows of a table",
+        (Locale::PtBr, Msg::SnippetDescSel) => "selecionar todas as linhas de uma tabela",
+        (Locale::En, Msg::SnippetDescSelw) => "select with a WHERE filter",
+        (Locale::PtBr, Msg::SnippetDescSelw) => "selecionar com filtro WHERE",
+        (Locale::En, Msg::SnippetDescSelc) => "count the rows of a table",
+        (Locale::PtBr, Msg::SnippetDescSelc) => "contar as linhas de uma tabela",
+        (Locale::En, Msg::SnippetDescCnt) => "count the rows that match a condition",
+        (Locale::PtBr, Msg::SnippetDescCnt) => "contar as linhas que atendem a uma condição",
+        (Locale::En, Msg::SnippetDescIns) => "insert a row",
+        (Locale::PtBr, Msg::SnippetDescIns) => "inserir uma linha",
+        (Locale::En, Msg::SnippetDescUpd) => "update rows",
+        (Locale::PtBr, Msg::SnippetDescUpd) => "atualizar linhas",
+        (Locale::En, Msg::SnippetDescDel) => "delete rows",
+        (Locale::PtBr, Msg::SnippetDescDel) => "apagar linhas",
+        (Locale::En, Msg::SnippetDescCte) => "common table expression (WITH)",
+        (Locale::PtBr, Msg::SnippetDescCte) => "expressão de tabela comum (WITH)",
+        (Locale::En, Msg::SnippetDescJoin) => "inner join",
+        (Locale::PtBr, Msg::SnippetDescJoin) => "junção interna (JOIN)",
+        (Locale::En, Msg::SnippetDescLjoin) => "left join",
+        (Locale::PtBr, Msg::SnippetDescLjoin) => "junção à esquerda (LEFT JOIN)",
+        (Locale::En, Msg::SnippetDescGrp) => "group rows and count them",
+        (Locale::PtBr, Msg::SnippetDescGrp) => "agrupar linhas e contá-las",
+        (Locale::En, Msg::SnippetDescOrd) => "order the results",
+        (Locale::PtBr, Msg::SnippetDescOrd) => "ordenar o resultado",
+        (Locale::En, Msg::SnippetDescCase) => "CASE expression",
+        (Locale::PtBr, Msg::SnippetDescCase) => "expressão CASE",
     }
 }
 
