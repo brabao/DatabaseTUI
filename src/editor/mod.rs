@@ -3,6 +3,7 @@
 //! find/replace.
 
 pub mod buffer;
+pub mod completion;
 pub mod editorconfig;
 pub mod find;
 pub mod keymap;

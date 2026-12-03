@@ -37,6 +37,8 @@ pub struct Theme {
     pub search_bg: Color,
     /// Background of the current find match.
     pub search_current_bg: Color,
+    /// Background of snippet placeholders.
+    pub placeholder_bg: Color,
     /// Error messages.
     pub error: Color,
     /// Warnings.
@@ -66,6 +68,7 @@ impl Default for Theme {
             cursor_line_bg: Color::Indexed(236),
             search_bg: Color::Indexed(58),
             search_current_bg: Color::Indexed(130),
+            placeholder_bg: Color::Indexed(238),
             error: Color::Indexed(196),
             warning: Color::Indexed(214),
             ok: Color::Indexed(114),

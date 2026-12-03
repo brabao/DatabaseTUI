@@ -1,0 +1,6 @@
+---
+source: src/editor/view.rs
+expression: term.backend()
+---
+"1 select a, b           "
+"2 from t                "

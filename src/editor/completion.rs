@@ -1,0 +1,170 @@
+//! The state of the open completion list: items, selection, scroll and
+//! the status of the metadata behind them.
+
+use std::time::Instant;
+
+use crate::sql::complete::{Item, MetaStatus};
+
+/// Rows the list shows at once.
+pub const VISIBLE_ROWS: usize = 10;
+
+/// Items a page move skips.
+const PAGE: isize = 10;
+
+/// The open completion list.
+#[derive(Debug, Clone)]
+pub struct CompletionState {
+    /// The items, best first.
+    pub items: Vec<Item>,
+    /// Index of the selected item.
+    pub selected: usize,
+    /// Index of the first visible item.
+    pub scroll: usize,
+    /// Char offset in the buffer where the typed prefix starts.
+    pub replace_start: usize,
+    /// How far the metadata behind the items has loaded.
+    pub status: MetaStatus,
+    /// Whether the user asked for the list (`Ctrl+Space`).
+    pub manual: bool,
+    /// While set and in the future, an empty list shows the "no
+    /// suggestions" line instead of closing.
+    pub empty_until: Option<Instant>,
+}
+
+impl Default for CompletionState {
+    fn default() -> Self {
+        CompletionState {
+            items: Vec::new(),
+            selected: 0,
+            scroll: 0,
+            replace_start: 0,
+            status: MetaStatus::Ready,
+            manual: false,
+            empty_until: None,
+        }
+    }
+}
+
+impl CompletionState {
+    /// Moves the selection by `delta` items, wrapping around the ends.
+    pub fn move_by(&mut self, delta: isize) {
+        let n = self.items.len();
+        if n == 0 {
+            return;
+        }
+        // `n` is at most a few hundred, so the casts cannot overflow.
+        self.selected = (self.selected as isize + delta).rem_euclid(n as isize) as usize;
+        self.keep_visible();
+    }
+
+    /// Moves the selection by `delta` pages of 10 items (`1` is page down),
+    /// stopping at the ends.
+    pub fn page(&mut self, delta: isize) {
+        if self.items.is_empty() {
+            return;
+        }
+        let last = self.items.len() - 1;
+        let target = self.selected as isize + delta.saturating_mul(PAGE);
+        self.selected = target.clamp(0, last as isize) as usize;
+        self.keep_visible();
+    }
+
+    /// The selected item, if there are any.
+    pub fn selected_item(&self) -> Option<&Item> {
+        self.items.get(self.selected)
+    }
+
+    /// Replaces the items, keeping selected the item with the same label if
+    /// it is still there (else the first).
+    pub fn replace_items(&mut self, items: Vec<Item>, status: MetaStatus) {
+        let keep = self.selected_item().map(|i| i.label.as_str());
+        let selected = keep
+            .and_then(|l| items.iter().position(|i| i.label == l))
+            .unwrap_or(0);
+        self.items = items;
+        self.status = status;
+        self.selected = selected;
+        // Start from the top so the selection's window is the minimal move.
+        self.scroll = 0;
+        self.keep_visible();
+    }
+
+    fn keep_visible(&mut self) {
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        } else if self.selected >= self.scroll + VISIBLE_ROWS {
+            self.scroll = self.selected + 1 - VISIBLE_ROWS;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sql::complete::{Insertion, Item, ItemKind, MetaStatus};
+
+    fn item(label: &str) -> Item {
+        Item {
+            label: label.into(),
+            kind: ItemKind::Column,
+            detail: String::new(),
+            insertion: Insertion::Text {
+                text: label.into(),
+                cursor: label.chars().count(),
+            },
+            positions: Vec::new(),
+            qualifier: None,
+        }
+    }
+
+    fn state(n: usize) -> CompletionState {
+        let mut s = CompletionState::default();
+        s.replace_items(
+            (0..n).map(|i| item(&format!("c{i}"))).collect(),
+            MetaStatus::Ready,
+        );
+        s
+    }
+
+    #[test]
+    fn move_wraps_and_page_clamps() {
+        let mut s = state(25);
+        s.move_by(-1);
+        assert_eq!(s.selected, 24);
+        assert_eq!(s.scroll, 15);
+        s.move_by(1);
+        assert_eq!((s.selected, s.scroll), (0, 0));
+        s.move_by(9);
+        assert_eq!((s.selected, s.scroll), (9, 0));
+        s.move_by(1);
+        assert_eq!((s.selected, s.scroll), (10, 1));
+        s.page(1);
+        assert_eq!(s.selected, 20);
+        s.page(1);
+        assert_eq!(s.selected, 24, "page down stops at the last item");
+        s.page(-1);
+        s.page(-1);
+        s.page(-1);
+        assert_eq!((s.selected, s.scroll), (0, 0), "page up stops at the first");
+        assert_eq!(s.selected_item().map(|i| i.label.as_str()), Some("c0"));
+        let mut empty = state(0);
+        empty.move_by(1);
+        empty.page(-1);
+        assert_eq!((empty.selected, empty.scroll), (0, 0));
+        assert!(empty.selected_item().is_none());
+    }
+
+    #[test]
+    fn replace_items_keeps_selection() {
+        let mut s = state(25);
+        s.move_by(15);
+        assert_eq!(s.selected_item().unwrap().label, "c15");
+        let items = vec![item("x"), item("c15"), item("y")];
+        s.replace_items(items, MetaStatus::Loading);
+        assert_eq!(s.selected, 1);
+        assert_eq!(s.scroll, 0);
+        assert_eq!(s.status, MetaStatus::Loading);
+        s.replace_items(vec![item("p"), item("q")], MetaStatus::Ready);
+        assert_eq!(s.selected, 0, "falls back to the first");
+    }
+}

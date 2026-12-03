@@ -917,6 +917,14 @@ pub enum Msg {
     SnippetDescOrd,
     /// Description of the built-in `case` snippet.
     SnippetDescCase,
+    /// Completion list footer: metadata still loading.
+    CompletionLoading,
+    /// Completion list footer: metadata needs an explicit connection.
+    CompletionNeedsLogin,
+    /// Completion list footer: metadata failed to load.
+    CompletionMetaFailed,
+    /// Completion list body when nothing matches.
+    CompletionNoSuggestions,
 }
 
 /// Returns the text for `msg` in the current locale.
@@ -1842,6 +1850,14 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SnippetDescOrd) => "ordenar o resultado",
         (Locale::En, Msg::SnippetDescCase) => "CASE expression",
         (Locale::PtBr, Msg::SnippetDescCase) => "expressão CASE",
+        (Locale::En, Msg::CompletionLoading) => "loading…",
+        (Locale::PtBr, Msg::CompletionLoading) => "carregando…",
+        (Locale::En, Msg::CompletionNeedsLogin) => "metadata: Ctrl+Space to connect",
+        (Locale::PtBr, Msg::CompletionNeedsLogin) => "metadados: Ctrl+Space para conectar",
+        (Locale::En, Msg::CompletionMetaFailed) => "metadata: error",
+        (Locale::PtBr, Msg::CompletionMetaFailed) => "metadados: erro",
+        (Locale::En, Msg::CompletionNoSuggestions) => "no suggestions",
+        (Locale::PtBr, Msg::CompletionNoSuggestions) => "nenhuma sugestão",
     }
 }
 
