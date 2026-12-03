@@ -13,10 +13,15 @@
 //! - anything else: succeeds without a result set, unless the [`Tracker`]
 //!   (when the fake has one) refuses it.
 //!
+//! An EXPLAIN behaves the same way by its text: `long`, `hang`,
+//! `sleep {ms}` and `lost` as above, and `bad` fails with a query error at
+//! position 0; anything else answers [`fake_plan`].
+//!
 //! The log holds `execute:{sql}`, `refused:{sql}`, `cancel` (when a
 //! cancellation starts), `commit`, `rollback`, `set_mode:{mode:?}`,
-//! `use:{db}`, `sync` and `explain:{sql}` (an EXPLAIN gives a fixed
-//! one-node SQLite plan).
+//! `use:{db}`, `sync`, `explain:{sql}` or `explain analyze:{sql}` (when an
+//! EXPLAIN starts), `explained:{sql}` (when it returns, whatever its
+//! outcome) and `drop` (when the worker lets the session go).
 
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -186,6 +191,27 @@ impl FakeSession {
     }
 }
 
+impl Drop for FakeSession {
+    fn drop(&mut self) {
+        self.probe.push("drop".into());
+    }
+}
+
+/// The plan the fake answers for `sql`: one SQLite node, `SCAN {sql}` (an
+/// ANALYZE gets the estimate and [`PlanNote::NoAnalyze`]).
+pub fn fake_plan(sql: &str, analyze: bool) -> RawPlan {
+    RawPlan {
+        format: PlanFormat::SqliteRows,
+        text: format!("2|0|SCAN {sql}"),
+        analyzed: false,
+        notes: if analyze {
+            vec![PlanNote::NoAnalyze]
+        } else {
+            Vec::new()
+        },
+    }
+}
+
 /// `n` in `"{prefix} {n}"`.
 fn arg<T: FromStr>(sql: &str, prefix: &str) -> Option<T> {
     sql.strip_prefix(prefix)?
@@ -236,17 +262,33 @@ impl Session for FakeSession {
     }
 
     async fn explain(&mut self, sql: &str, analyze: bool) -> Result<RawPlan, DbError> {
-        self.probe.push(format!("explain:{sql}"));
-        Ok(RawPlan {
-            format: PlanFormat::SqliteRows,
-            text: "2|0|SCAN fake".into(),
-            analyzed: false,
-            notes: if analyze {
-                vec![PlanNote::NoAnalyze]
-            } else {
-                Vec::new()
-            },
-        })
+        self.cancel_requested.store(false, Ordering::SeqCst);
+        let what = if analyze {
+            "explain analyze"
+        } else {
+            "explain"
+        };
+        self.probe.push(format!("{what}:{sql}"));
+        let res = if sql == "long" {
+            self.cancelled.notified().await;
+            Err(DbError::Cancelled)
+        } else if sql == "hang" {
+            std::future::pending().await
+        } else if sql == "lost" {
+            Err(DbError::ConnectionLost("eof".into()))
+        } else if sql == "bad" {
+            Err(DbError::Query {
+                message: "syntax error".into(),
+                position: Some(0),
+            })
+        } else {
+            if let Some(ms) = arg::<u64>(sql, "sleep ") {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
+            Ok(fake_plan(sql, analyze))
+        };
+        self.probe.push(format!("explained:{sql}"));
+        res
     }
 
     fn cancel_handle(&self) -> CancelHandle {

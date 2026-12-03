@@ -18,9 +18,9 @@
 //! every handle dropped) abandons the attempt at once and reports
 //! `ConnectFailed(Cancelled)`. The other commands received meanwhile wait
 //! for the session and are then served in the order they came, as if they
-//! had just arrived, except that only the latest `Execute` is kept (the
-//! earlier runs report nothing) and `FetchMore` and `ConfirmAbortTx`,
-//! which have nothing to act on yet, are dropped.
+//! had just arrived, except that only the latest run (`Execute` or
+//! `Explain`) is kept (the earlier runs report nothing) and `FetchMore`
+//! and `ConfirmAbortTx`, which have nothing to act on yet, are dropped.
 //!
 //! For each statement of an [`SessionCommand::Execute`], in order:
 //!
@@ -57,6 +57,37 @@
 //! - any other statement (e.g. `UPDATE ... RETURNING`) runs to completion,
 //!   since stopping it would undo the write; rows beyond the first page are
 //!   dropped, then `Rows { complete: true }` and `Done` follow as usual.
+//!
+//! # EXPLAIN runs
+//!
+//! For each statement of an [`SessionCommand::Explain`], in order:
+//!
+//! 1. `Started { index, sql }`.
+//! 2. One [`Session::explain`] call. Its plan is converted on the worker
+//!    ([`plan::parse`], which never fails) and sent as `Plan`, followed by
+//!    `Done` with `summary` [`StatementKind::Explain`] (no
+//!    `rows_affected`, no extra results) and `rows_fetched` 0. A failure is
+//!    a `Failed` (with the error position the driver made relative to
+//!    `sql`), which skips the remaining statements.
+//! 3. `TxState` and `DatabaseChanged` as for a query.
+//!
+//! An EXPLAIN has no result set: no `Columns` or `Rows`, and `FetchMore`
+//! and `ConfirmAbortTx` are ignored. It is a run like any other: it
+//! replaces the previous run (an `Execute` or `Explain`) and is replaced,
+//! cancelled and closed as below, and the commands served between runs
+//! wait for it.
+//!
+//! **The driver's call is never abandoned midway**: [`Session::explain`]
+//! undoes its wrapper (the transaction or savepoint it ran in) only when it
+//! runs to the end. A `Cancel`, a new run or `Close` cancels the call
+//! through the session's [`CancelHandle`] and keeps waiting for it. Then the
+//! statement reports what came back (`Plan` and `Done` when the plan
+//! arrived anyway, `Failed` otherwise; nothing when closing) and the run
+//! ends. Only a cancellation that does not complete within
+//! [`CANCEL_TIMEOUT`] gives up on the call, as for a query: `Failed { error:
+//! Cancelled }` (nothing when closing), then `Disconnected { error:
+//! CancelTimeout, .. }`, and the worker stops and drops the session,
+//! closing the connection so that the server undoes the wrapper.
 //!
 //! # Interruptions
 //!
@@ -96,12 +127,13 @@
 //! `Cancelled` always means the user's cancel took effect; a consumer that
 //! merely went away is not one.
 //!
-//! A new `Execute` while a statement is running cancels the old run the same
-//! way (it gets its `Done`/`Failed`), then starts the new run. Only a pending
-//! paginated result (columns sent, page full, waiting for `FetchMore`) is
-//! discarded quietly: no further events are emitted for the old `run_id`.
+//! A new `Execute` or `Explain` while a statement is running cancels the
+//! old run the same way (it gets its `Done`/`Failed`), then starts the new
+//! run. Only a pending paginated result (columns sent, page full, waiting
+//! for `FetchMore`) is discarded quietly: no further events are emitted for
+//! the old `run_id`.
 //! A `Cancel` that arrives while the old run is still being stopped (or its
-//! pending result drained) for a new `Execute` cancels the new run instead:
+//! pending result drained) for a new run cancels the new run instead:
 //! it never starts and reports `Failed { index: 0, error: Cancelled }` at
 //! once, without a `Started`; the old run then reports its outcome as if
 //! the `Cancel` had come alone.
@@ -111,7 +143,7 @@
 //! # Releasing a session with a pending result
 //!
 //! A pending result is released (its remaining rows read and dropped by the
-//! driver) by a new `Execute`, a `Cancel`, a transaction command (`Commit`,
+//! driver) by a new run, a `Cancel`, a transaction command (`Commit`,
 //! `Rollback`, `SetTxMode`, `UseDatabase`) and the first-page cut above. How
 //! depends on [`Session::release_policy`], read when the statement started:
 //!
@@ -173,6 +205,7 @@ use super::types::{
 use super::{open_session, CancelHandle, ConnectContext, DbError, Release, Session};
 use crate::config::connections::ConnectionConfig;
 use crate::i18n::Msg;
+use crate::plan::{self, Plan};
 use crate::sql::{classify, Dialect};
 use crate::ssh::ConnectStage;
 
@@ -265,6 +298,19 @@ pub enum SessionCommand {
         /// Statements, already split.
         statements: Vec<String>,
     },
+    /// Explains `statements` in order, one [`Session::explain`] call each,
+    /// reporting each plan as [`SessionEvent::Plan`]. A run like
+    /// [`SessionCommand::Execute`]: it replaces the previous run the same
+    /// way, and is replaced and cancelled like one.
+    Explain {
+        /// Caller-chosen id echoed in the run's events.
+        run_id: u64,
+        /// Statements, already split.
+        statements: Vec<String>,
+        /// Runs each statement (`EXPLAIN ANALYZE`), undone before the
+        /// session moves on.
+        analyze: bool,
+    },
     /// Delivers one more page of up to [`PAGE_SIZE`] rows. Ignored unless the
     /// current page is full and the statement is the last of its run.
     FetchMore,
@@ -296,6 +342,18 @@ pub enum SessionCommand {
     /// Stops the worker and closes the connection (also implied by dropping
     /// every [`SessionHandle`]).
     Close,
+}
+
+/// What a run does with its statements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunKind {
+    /// Runs them ([`SessionCommand::Execute`]).
+    Query,
+    /// Explains them ([`SessionCommand::Explain`]).
+    Explain {
+        /// Runs each statement (`EXPLAIN ANALYZE`), undone afterwards.
+        analyze: bool,
+    },
 }
 
 /// A transaction command, as reported by [`SessionEvent::TxDone`].
@@ -355,6 +413,16 @@ pub enum SessionEvent {
         rows: Vec<Vec<Value>>,
         /// True on the last batch of the result set.
         complete: bool,
+    },
+    /// The plan of the current statement of an [`SessionCommand::Explain`]
+    /// run, converted by the worker; sent once, before its `Done`.
+    Plan {
+        /// Run the statement belongs to.
+        run_id: u64,
+        /// Position of the statement in the run.
+        index: usize,
+        /// The converted plan.
+        plan: Box<Plan>,
     },
     /// A statement finished successfully.
     Done {
@@ -612,7 +680,8 @@ async fn run_worker(
 /// (see the module docs): `Cancel`, `Close` or every handle dropped gives
 /// up the attempt (`Err(Cancelled)`); the others are kept in `early`, in
 /// order, for the connected worker, except that only the latest `Execute`
-/// is kept and `FetchMore`/`ConfirmAbortTx` (nothing to act on) are dropped.
+/// or `Explain` is kept and `FetchMore`/`ConfirmAbortTx` (nothing to act
+/// on) are dropped.
 async fn connecting(
     connect: impl std::future::Future<Output = Result<Box<dyn Session>, DbError>>,
     cmds: &mut UnboundedReceiver<SessionCommand>,
@@ -628,8 +697,8 @@ async fn connecting(
                     return Err(DbError::Cancelled);
                 }
                 Some(SessionCommand::FetchMore | SessionCommand::ConfirmAbortTx) => {}
-                Some(cmd @ SessionCommand::Execute { .. }) => {
-                    early.retain(|c| !matches!(c, SessionCommand::Execute { .. }));
+                Some(cmd) if is_run(&cmd) => {
+                    early.retain(|c| !is_run(c));
                     early.push_back(cmd);
                 }
                 Some(cmd) => early.push_back(cmd),
@@ -705,6 +774,42 @@ impl Queued {
     }
 }
 
+/// A run to start: the statements of an `Execute` or an `Explain`.
+struct RunRequest {
+    run_id: u64,
+    statements: Vec<String>,
+    kind: RunKind,
+}
+
+/// Whether `cmd` starts a run.
+fn is_run(cmd: &SessionCommand) -> bool {
+    matches!(
+        cmd,
+        SessionCommand::Execute { .. } | SessionCommand::Explain { .. }
+    )
+}
+
+/// The run `cmd` asks for; the command itself otherwise.
+fn run_request(cmd: SessionCommand) -> Result<RunRequest, SessionCommand> {
+    match cmd {
+        SessionCommand::Execute { run_id, statements } => Ok(RunRequest {
+            run_id,
+            statements,
+            kind: RunKind::Query,
+        }),
+        SessionCommand::Explain {
+            run_id,
+            statements,
+            analyze,
+        } => Ok(RunRequest {
+            run_id,
+            statements,
+            kind: RunKind::Explain { analyze },
+        }),
+        other => Err(other),
+    }
+}
+
 /// `Ok` for the commands served between runs; the command itself otherwise.
 fn queueable(cmd: SessionCommand) -> Result<Queued, SessionCommand> {
     Ok(match cmd {
@@ -727,11 +832,8 @@ fn queueable(cmd: SessionCommand) -> Result<Queued, SessionCommand> {
 enum RunEnd {
     /// All statements ran, or one failed.
     Finished,
-    /// A new `Execute` arrived; run it next.
-    Superseded {
-        run_id: u64,
-        statements: Vec<String>,
-    },
+    /// A new `Execute` or `Explain` arrived; run it next.
+    Superseded(RunRequest),
     /// `Close` arrived or every handle was dropped.
     Close,
     /// The session is unusable (connection lost, or closed after a cancel
@@ -774,7 +876,7 @@ impl<'a> Worker<'a> {
 
     /// Serves commands until the worker should stop.
     async fn serve(mut self, session: &mut dyn Session) {
-        let mut next: Option<(u64, Vec<String>)> = None;
+        let mut next: Option<RunRequest> = None;
         loop {
             // What waited for the session, in order, before anything new.
             while let Some(q) = self.queue.pop_front() {
@@ -782,12 +884,10 @@ impl<'a> Worker<'a> {
                     return self.lose(session, e);
                 }
             }
-            if let Some((run_id, statements)) = next.take() {
-                match self.run(session, run_id, statements).await {
+            if let Some(req) = next.take() {
+                match self.run(session, req).await {
                     RunEnd::Finished => {}
-                    RunEnd::Superseded { run_id, statements } => {
-                        next = Some((run_id, statements));
-                    }
+                    RunEnd::Superseded(req) => next = Some(req),
                     RunEnd::Close => return,
                     RunEnd::Lost(e) => return self.lose(session, e),
                 }
@@ -796,11 +896,15 @@ impl<'a> Worker<'a> {
             let Some(cmd) = self.cmds.recv().await else {
                 return;
             };
+            let cmd = match run_request(cmd) {
+                Ok(req) => {
+                    next = Some(req);
+                    continue;
+                }
+                Err(cmd) => cmd,
+            };
             match queueable(cmd) {
                 Ok(q) => self.queue.push_back(q),
-                Err(SessionCommand::Execute { run_id, statements }) => {
-                    next = Some((run_id, statements));
-                }
                 Err(SessionCommand::Close) => return,
                 // FetchMore, Cancel and ConfirmAbortTx: nothing to act on.
                 Err(_) => {}
@@ -922,12 +1026,12 @@ impl<'a> Worker<'a> {
         queued
     }
 
-    async fn run(
-        &mut self,
-        session: &mut dyn Session,
-        run_id: u64,
-        statements: Vec<String>,
-    ) -> RunEnd {
+    async fn run(&mut self, session: &mut dyn Session, req: RunRequest) -> RunEnd {
+        let RunRequest {
+            run_id,
+            statements,
+            kind,
+        } = req;
         let last = statements.len().saturating_sub(1);
         for (index, sql) in statements.into_iter().enumerate() {
             self.out.emit(SessionEvent::Started {
@@ -935,34 +1039,37 @@ impl<'a> Worker<'a> {
                 index,
                 sql: sql.clone(),
             });
-            let kind = classify(&sql, self.dialect);
-            let stmt = Statement {
-                run_id,
-                index,
-                out: self.out,
-                paging: if index < last {
-                    Paging::FirstPage(kind)
-                } else {
-                    Paging::OnDemand
-                },
-                kind,
-                writes_done_before_rows: session.writes_done_before_rows(),
-                policy: session.release_policy(&sql),
-            };
-            // A Cancel/Execute/Close already waiting: do not start the
-            // statement. (Interrupting a statement the engine has not
+            // A Cancel/Execute/Explain/Close already waiting: do not start
+            // the statement. (Interrupting a statement the engine has not
             // started yet is a no-op.)
             if let Some(abort) = self.queued_abort() {
-                return match stmt.aborted(abort, false, Err(DbError::Cancelled), Duration::ZERO, 0)
-                {
-                    StmtEnd::Stop(end) => end,
-                    StmtEnd::Next => RunEnd::Finished,
-                };
+                return self.not_started(run_id, index, abort);
             }
             let mut cancels = Cancels::new(session.cancel_handle(), session.cancel_retry());
-            let end = stmt
-                .run(session, &sql, &mut self.cmds, &mut self.queue, &mut cancels)
-                .await;
+            let end = match kind {
+                RunKind::Query => {
+                    let kind = classify(&sql, self.dialect);
+                    let stmt = Statement {
+                        run_id,
+                        index,
+                        out: self.out,
+                        paging: if index < last {
+                            Paging::FirstPage(kind)
+                        } else {
+                            Paging::OnDemand
+                        },
+                        kind,
+                        writes_done_before_rows: session.writes_done_before_rows(),
+                        policy: session.release_policy(&sql),
+                    };
+                    stmt.run(session, &sql, &mut self.cmds, &mut self.queue, &mut cancels)
+                        .await
+                }
+                RunKind::Explain { analyze } => {
+                    self.explain(session, run_id, index, &sql, analyze, &mut cancels)
+                        .await
+                }
+            };
             if let StmtEnd::Stop(end @ (RunEnd::Close | RunEnd::Lost(_))) = end {
                 return end;
             }
@@ -978,6 +1085,130 @@ impl<'a> Worker<'a> {
             }
         }
         RunEnd::Finished
+    }
+
+    /// Ends a run whose statement `index` did not start because of `abort`
+    /// (queued before it): `Failed { error: Cancelled }`, unless closing.
+    fn not_started(&self, run_id: u64, index: usize, abort: Abort) -> RunEnd {
+        if !matches!(abort, Abort::Close) {
+            self.out.emit(SessionEvent::Failed {
+                run_id,
+                index,
+                error: DbError::Cancelled,
+                elapsed: Duration::ZERO,
+            });
+        }
+        abort.run_end()
+    }
+
+    /// Explains one statement (see the module docs). The driver's call is
+    /// never dropped midway, which would leave its wrapper open: every
+    /// interruption cancels it and keeps waiting for it to return, unless
+    /// the cancellation times out, which closes the session.
+    async fn explain(
+        &mut self,
+        session: &mut dyn Session,
+        run_id: u64,
+        index: usize,
+        sql: &str,
+        analyze: bool,
+        cancels: &mut Cancels,
+    ) -> StmtEnd {
+        let started = Instant::now();
+        let mut call = session.explain(sql, analyze);
+        let mut abort: Option<Abort> = None;
+        let mut retry = cancels.retry.map(|period| {
+            let mut i = tokio::time::interval(period);
+            i.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            i
+        });
+        let res = loop {
+            let closing = matches!(abort, Some(Abort::Close));
+            let interrupting = cancels.requested && abort.is_some();
+            let deadline = cancels.deadline;
+            tokio::select! {
+                biased;
+                // Before the commands, as for a query: a `Cancel` that came
+                // with the end of the previous one sends a new one.
+                res = cancels.next(), if cancels.busy() => {
+                    if let Err(error) = res {
+                        if !closing {
+                            self.out.emit(SessionEvent::CancelFailed { error });
+                        }
+                    }
+                }
+                // Disabled once closing: a closed channel would be ready forever.
+                cmd = self.cmds.recv(), if !closing => {
+                    // FetchMore and ConfirmAbortTx have nothing to act on;
+                    // the commands served between runs are queued.
+                    if let MidCommand::Abort(next) = mid_command(cmd, &mut self.queue) {
+                        abort = Some(merge_abort(self.out, abort.take(), next));
+                        cancels.send();
+                    }
+                }
+                res = &mut call => break res,
+                // The cancellation took too long: give up on the session.
+                // Dropping `call` leaves its wrapper open, so the worker
+                // stops and the connection is closed (the server undoes it).
+                _ = sleep_until(deadline), if deadline.is_some() => {
+                    if closing {
+                        return StmtEnd::Stop(RunEnd::Close);
+                    }
+                    self.out.emit(SessionEvent::Failed {
+                        run_id,
+                        index,
+                        error: DbError::Cancelled,
+                        elapsed: started.elapsed(),
+                    });
+                    return StmtEnd::Stop(RunEnd::Lost(DbError::CancelTimeout));
+                }
+                // An interrupt sent before the engine started the statement is
+                // lost: repeat it until the driver returns.
+                _ = retry_tick(&mut retry), if interrupting => cancels.send(),
+            }
+        };
+        let elapsed = started.elapsed();
+        if matches!(abort, Some(Abort::Close)) {
+            return StmtEnd::Stop(RunEnd::Close);
+        }
+        // What actually happened: a plan that came back despite the
+        // interruption is reported, and the run still ends.
+        let next = abort.map_or(StmtEnd::Next, |a| StmtEnd::Stop(a.run_end()));
+        match res {
+            Ok(raw) => {
+                self.out.emit(SessionEvent::Plan {
+                    run_id,
+                    index,
+                    plan: Box::new(plan::parse(raw)),
+                });
+                self.out.emit(SessionEvent::Done {
+                    run_id,
+                    index,
+                    summary: ExecSummary {
+                        kind: StatementKind::Explain,
+                        rows_affected: None,
+                        extra_results: 0,
+                    },
+                    elapsed,
+                    rows_fetched: 0,
+                });
+                next
+            }
+            Err(error) => {
+                let lost = lost::<()>(&Err(error.clone()));
+                self.out.emit(SessionEvent::Failed {
+                    run_id,
+                    index,
+                    error,
+                    elapsed,
+                });
+                match (lost, next) {
+                    (Some(e), _) => StmtEnd::Stop(RunEnd::Lost(e)),
+                    (None, StmtEnd::Next) => StmtEnd::Stop(RunEnd::Finished),
+                    (None, stop) => stop,
+                }
+            }
+        }
     }
 }
 
@@ -1038,10 +1269,7 @@ enum Abort {
     Cancel,
     /// A new run replaces this one: report the outcome (unless it was a
     /// pending page), then start the new run.
-    Supersede {
-        run_id: u64,
-        statements: Vec<String>,
-    },
+    Supersede(RunRequest),
     /// The worker is closing: end without reporting.
     Close,
 }
@@ -1052,22 +1280,31 @@ impl Abort {
             Abort::Cut => 0,
             Abort::Release { .. } => 1,
             Abort::Cancel => 2,
-            Abort::Supersede { .. } => 3,
+            Abort::Supersede(_) => 3,
             Abort::Close => 4,
+        }
+    }
+
+    /// How the run ends once the statement it stopped is over.
+    fn run_end(self) -> RunEnd {
+        match self {
+            Abort::Cut | Abort::Release { .. } | Abort::Cancel => RunEnd::Finished,
+            Abort::Supersede(req) => RunEnd::Superseded(req),
+            Abort::Close => RunEnd::Close,
         }
     }
 }
 
 /// Combines a new abort reason with an earlier one: the stronger wins, a
-/// newer `Execute` beats an older one and nothing beats `Close`. A `Cancel`
-/// after an `Execute` cancels that run, which has not started: it is
-/// reported to `out` as `Failed { index: 0, error: Cancelled }` and the
-/// abort becomes the `Cancel`.
+/// newer run beats an older one and nothing beats `Close`. A `Cancel`
+/// after an `Execute` or `Explain` cancels that run, which has not
+/// started: it is reported to `out` as `Failed { index: 0, error:
+/// Cancelled }` and the abort becomes the `Cancel`.
 fn merge_abort(out: &Emitter, prev: Option<Abort>, next: Abort) -> Abort {
     match (prev, next) {
-        (Some(Abort::Supersede { run_id, .. }), Abort::Cancel) => {
+        (Some(Abort::Supersede(req)), Abort::Cancel) => {
             out.emit(SessionEvent::Failed {
-                run_id,
+                run_id: req.run_id,
                 index: 0,
                 error: DbError::Cancelled,
                 elapsed: Duration::ZERO,
@@ -1102,6 +1339,10 @@ fn mid_command(cmd: Option<SessionCommand>, queue: &mut VecDeque<Queued>) -> Mid
     let Some(cmd) = cmd else {
         return MidCommand::Abort(Abort::Close);
     };
+    let cmd = match run_request(cmd) {
+        Ok(req) => return MidCommand::Abort(Abort::Supersede(req)),
+        Err(cmd) => cmd,
+    };
     match queueable(cmd) {
         Ok(q) => {
             let tx = q.is_tx().then(|| q.is_rollback());
@@ -1112,9 +1353,6 @@ fn mid_command(cmd: Option<SessionCommand>, queue: &mut VecDeque<Queued>) -> Mid
             }
         }
         Err(SessionCommand::FetchMore) => MidCommand::FetchMore,
-        Err(SessionCommand::Execute { run_id, statements }) => {
-            MidCommand::Abort(Abort::Supersede { run_id, statements })
-        }
         Err(SessionCommand::Cancel) => MidCommand::Abort(Abort::Cancel),
         Err(SessionCommand::ConfirmAbortTx) => MidCommand::Confirm,
         Err(_) => MidCommand::Abort(Abort::Close),
@@ -1294,10 +1532,10 @@ impl Statement<'_> {
         if first {
             p.quiet = pending
                 && self.kind == StatementKind::Select
-                && matches!(next, Abort::Supersede { .. });
+                && matches!(next, Abort::Supersede(_));
         }
         let user_cancel = matches!(next, Abort::Cancel);
-        if user_cancel && matches!(p.abort, Some(Abort::Supersede { .. })) {
+        if user_cancel && matches!(p.abort, Some(Abort::Supersede(_))) {
             // The new run is dropped: this statement's outcome is the
             // cancelled run's again, reported even for a pending page.
             p.quiet = false;
@@ -1573,10 +1811,7 @@ impl Statement<'_> {
             Abort::Cut => (StmtEnd::Next, true),
             Abort::Release { .. } => (StmtEnd::Stop(RunEnd::Finished), true),
             Abort::Cancel => (StmtEnd::Stop(RunEnd::Finished), false),
-            Abort::Supersede { run_id, statements } => (
-                StmtEnd::Stop(RunEnd::Superseded { run_id, statements }),
-                false,
-            ),
+            Abort::Supersede(req) => (StmtEnd::Stop(RunEnd::Superseded(req)), false),
         };
         if let Some(e) = lost(&res) {
             if quiet {

@@ -993,6 +993,8 @@ fn statement_event(
         | SessionEvent::Draining { .. }
         | SessionEvent::CancelFailed { .. }
         | SessionEvent::DatabaseChanged { .. } => (Vec::new(), None),
+        // The app sends no `Explain` yet.
+        SessionEvent::Plan { .. } => (Vec::new(), None),
         SessionEvent::Started { run_id, index, sql } => {
             // The worker drains one statement at a time: any drain is over.
             if tab.draining.is_some_and(|d| d != run_id) {
