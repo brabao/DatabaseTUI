@@ -178,22 +178,9 @@ fn connect_failure_goes_to_output_and_status() {
     assert!(tab.running.is_none() && tab.session.is_none());
     t.pump_for(Duration::from_millis(200));
     assert_eq!(errors(&t.app).len(), 1);
-    // The picker's completion load (explicit) could not connect either:
-    // noted once, as a warning.
-    let notice = trf(
-        Msg::CompletionConnNotice,
-        &[("conn", &CONN_NAME), ("msg", &"")],
-    );
-    let warnings: Vec<_> = t
-        .app
-        .output()
-        .entries
-        .iter()
-        .filter(|e| e.status == RunStatus::Warning)
-        .collect();
-    assert_eq!(warnings.len(), 1, "{warnings:?}");
-    assert!(warnings[0].sql.starts_with(&notice), "{:?}", warnings[0]);
-    assert_eq!(t.app.output().entries.len(), 2);
+    // The picker's completion load fails too, but the run's own error is the
+    // only Output entry for it: no metadata warning.
+    assert_eq!(t.app.output().entries.len(), 1);
 }
 
 #[test]
