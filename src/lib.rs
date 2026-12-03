@@ -15,6 +15,7 @@ pub mod paths;
 pub mod result;
 pub mod secrets;
 pub mod session;
+pub mod snippets;
 pub mod sql;
 pub mod ssh;
 pub mod ui;
