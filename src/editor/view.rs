@@ -796,4 +796,76 @@ mod tests {
             vec![vec![1, 2, 3], vec![1], vec![]]
         );
     }
+
+    fn placeholder_frame(
+        text: &str,
+        ranges: &[(Range<usize>, bool)],
+        st: &mut EditorViewState,
+        w: u16,
+        h: u16,
+    ) -> Frame {
+        let b = Buffer::from_text(text);
+        let theme = Theme::default();
+        let mut frame = Frame::empty(Rect::new(0, 0, w, h));
+        let view = EditorView {
+            buf: &b,
+            dialect: Dialect::Generic,
+            theme: &theme,
+            focused: true,
+            search: None,
+            visual: None,
+            snippet_ranges: ranges,
+        };
+        view.render(frame.area, &mut frame, st);
+        frame
+    }
+
+    #[test]
+    fn placeholder_on_second_line() {
+        // "select a\nfrom t": line 1 starts at char 9; `t` is char 14.
+        let theme = Theme::default();
+        let mut st = EditorViewState::default();
+        let frame = placeholder_frame("select a\nfrom t", &[(14..15, true)], &mut st, 24, 2);
+        // Gutter "2 " is 2 cells; `t` is column 5 -> x = 7.
+        let t = &frame[(7, 1)];
+        assert_eq!(t.symbol(), "t");
+        assert_eq!(t.bg, theme.placeholder_bg);
+        assert!(t.modifier.contains(Modifier::UNDERLINED));
+        // Nothing on line 0 is highlighted, nor the rest of line 1.
+        assert!((0..24u16).all(|x| frame[(x, 0)].bg != theme.placeholder_bg));
+        assert_ne!(frame[(6, 1)].bg, theme.placeholder_bg);
+    }
+
+    #[test]
+    fn placeholder_in_horizontally_scrolled_view() {
+        let theme = Theme::default();
+        // Placeholder on chars 5..8 ("fgh") of "abcdefghij".
+        let mut st = EditorViewState {
+            left_col: 4,
+            ..EditorViewState::default()
+        };
+        let mut b = Buffer::from_text("abcdefghij");
+        b.set_cursor(Pos { line: 0, col: 5 });
+        let ranges = [(5..8, false)];
+        let mut frame = Frame::empty(Rect::new(0, 0, 8, 1));
+        let view = EditorView {
+            buf: &b,
+            dialect: Dialect::Generic,
+            theme: &theme,
+            focused: true,
+            search: None,
+            visual: None,
+            snippet_ranges: &ranges,
+        };
+        view.render(frame.area, &mut frame, &mut st);
+        assert_eq!(st.left_col, 4, "scroll must not have moved");
+        // Gutter is 2 cells; column 4 (`e`) at x = 2, so `f` at 3.
+        assert_eq!(frame[(2, 0)].symbol(), "e");
+        assert_ne!(frame[(2, 0)].bg, theme.placeholder_bg);
+        for (x, s) in [(3, "f"), (4, "g"), (5, "h")] {
+            assert_eq!(frame[(x, 0)].symbol(), s);
+            assert_eq!(frame[(x, 0)].bg, theme.placeholder_bg, "x={x}");
+        }
+        assert_ne!(frame[(6, 0)].bg, theme.placeholder_bg);
+    }
 }

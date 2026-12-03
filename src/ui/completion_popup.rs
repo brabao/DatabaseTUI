@@ -35,6 +35,7 @@ pub fn popup_rect(cursor: (u16, u16), area: Rect, rows: u16, width: u16) -> Rect
         // Fits neither side: take the end of the area that has more room.
         area.bottom().saturating_sub(h)
     }
+    .min(area.bottom().saturating_sub(h))
     .max(area.y);
     let x = cursor.0.min(area.right().saturating_sub(w)).max(area.x);
     Rect::new(x, y, w, h)
@@ -162,15 +163,34 @@ impl CompletionPopup<'_> {
             Span::styled(" ", base),
         ];
         let hit = bg(Style::default().fg(t.accent).add_modifier(Modifier::BOLD));
+        // The `…` added by truncation is never highlighted.
+        let kept = if label.len() != item.label.len() && label.ends_with('…') {
+            label.chars().count() - 1
+        } else {
+            label.chars().count()
+        };
         let mut used = 0;
+        let mut run = String::new();
+        let mut run_style = base;
         for (i, ch) in label.chars().enumerate() {
-            let st = if item.positions.contains(&i) {
+            let cw = ch.width().unwrap_or(0);
+            used += cw;
+            // A combining mark takes the style of its base char.
+            let st = if cw == 0 && !run.is_empty() {
+                run_style
+            } else if i < kept && item.positions.contains(&i) {
                 hit
             } else {
                 base
             };
-            spans.push(Span::styled(ch.to_string(), st));
-            used += ch.width().unwrap_or(0);
+            if st != run_style && !run.is_empty() {
+                spans.push(Span::styled(std::mem::take(&mut run), run_style));
+            }
+            run_style = st;
+            run.push(ch);
+        }
+        if !run.is_empty() {
+            spans.push(Span::styled(run, run_style));
         }
         let dw = detail.width();
         let pad = avail.saturating_sub(used + dw);
@@ -210,7 +230,15 @@ impl Widget for CompletionPopup<'_> {
         }
         let s = self.state;
         let rows = usize::from(inner.height);
-        for (row, idx) in (s.scroll..s.items.len()).take(rows).enumerate() {
+        // The state's window assumes `VISIBLE_ROWS`; with a shorter popup,
+        // slide the drawn window so the selected row is always in it.
+        let mut scroll = s.scroll;
+        if s.selected < scroll {
+            scroll = s.selected;
+        } else if s.selected >= scroll + rows {
+            scroll = s.selected + 1 - rows;
+        }
+        for (row, idx) in (scroll..s.items.len()).take(rows).enumerate() {
             let line = self.item_line(&s.items[idx], w, idx == s.selected);
             // `row` < `inner.height`, which fits in u16.
             frame.set_line(inner.x, inner.y + row as u16, &line, inner.width);
@@ -345,5 +373,83 @@ mod tests {
         s.empty_until = None;
         let term = draw(&s, (4, 4));
         assert!(!format!("{}", term.backend()).contains(tr(Msg::CompletionNoSuggestions)));
+    }
+
+    fn render_at(state: &CompletionState, area: Rect) -> ratatui::buffer::Buffer {
+        i18n::init(Locale::PtBr);
+        let theme = Theme::default();
+        let mut frame = ratatui::buffer::Buffer::empty(area);
+        CompletionPopup {
+            state,
+            theme: &theme,
+        }
+        .render(area, &mut frame);
+        frame
+    }
+
+    fn state_of(items: Vec<Item>) -> CompletionState {
+        let mut s = CompletionState::default();
+        s.replace_items(items, MetaStatus::Ready);
+        s
+    }
+
+    #[test]
+    fn combining_mark_is_kept() {
+        let s = state_of(vec![item("e\u{301}x", ItemKind::Column, "", &[0])]);
+        let frame = render_at(&s, Rect::new(0, 0, 40, 3));
+        let found = frame.content().iter().any(|c| c.symbol() == "e\u{301}");
+        assert!(found, "the decomposed grapheme must be rendered whole");
+    }
+
+    #[test]
+    fn rect_stays_inside_area_for_outside_cursor() {
+        let area = Rect::new(0, 0, 80, 24);
+        for cursor in [(10, 100), (200, 5), (200, 100)] {
+            let r = popup_rect(cursor, area, 5, 30);
+            assert!(
+                r.x >= area.x && r.right() <= area.right(),
+                "{cursor:?} {r:?}"
+            );
+            assert!(
+                r.y >= area.y && r.bottom() <= area.bottom(),
+                "{cursor:?} {r:?}"
+            );
+        }
+        let r = popup_rect((10, 100), area, 5, 30);
+        assert_eq!(r.y, 17);
+        // More rows than the area is tall.
+        let small = Rect::new(2, 3, 40, 6);
+        let r = popup_rect((5, 4), small, 20, 30);
+        assert_eq!((r.y, r.height), (3, 6));
+        assert!(r.bottom() <= small.bottom());
+    }
+
+    #[test]
+    fn ellipsis_is_not_highlighted() {
+        let label = "abcdefghijklmnopqrstuvwxyz";
+        let pos: Vec<usize> = (0..label.len()).collect();
+        let s = state_of(vec![item(label, ItemKind::Column, "", &pos)]);
+        let frame = render_at(&s, Rect::new(0, 0, 14, 3));
+        let theme = Theme::default();
+        let cell = frame.content().iter().find(|c| c.symbol() == "…").unwrap();
+        assert_ne!(cell.fg, theme.accent);
+        assert!(!cell.modifier.contains(Modifier::BOLD));
+        let a = frame.content().iter().find(|c| c.symbol() == "a").unwrap();
+        assert!(a.modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn selected_row_drawn_in_tiny_area() {
+        let mut s = sample(MetaStatus::Ready, 12);
+        s.selected = 9;
+        s.scroll = 0;
+        let frame = render_at(&s, Rect::new(0, 0, 40, 8));
+        let theme = Theme::default();
+        let row = (0..8u16)
+            .find(|&y| (0..40u16).any(|x| frame[(x, y)].bg == theme.selection_bg))
+            .expect("the selected row must be drawn");
+        let text: String = (0..40u16).map(|x| frame[(x, row)].symbol()).collect();
+        assert!(text.contains("sales"), "{text}");
+        assert_eq!(s.scroll, 0, "render must not touch the state");
     }
 }
