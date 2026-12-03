@@ -733,6 +733,10 @@ impl App {
                 self.drop_unverified_password(&key.conn, &e);
                 let unanswered = tree_requests(&self.forget_meta_worker(key));
                 let msg = e.localized();
+                if !unanswered.is_empty() {
+                    // The tree reports it: not again in the Output.
+                    self.completion_quiet_failure(key);
+                }
                 self.completion_worker_failed(key, &LoadState::Failed(msg.clone()));
                 self.fail_database_picker(key, &msg);
                 if !unanswered.is_empty() {
@@ -754,7 +758,11 @@ impl App {
     /// The metadata worker of `key` lost its connection or died. A quiet
     /// one served only completion, which notes the failure in the Output.
     fn meta_worker_ended(&mut self, key: &MetaKey, msg: String, quiet: bool) {
-        self.forget_meta_worker(key);
+        let tree = !tree_requests(&self.forget_meta_worker(key)).is_empty();
+        if tree && !quiet {
+            // The tree reports it: not again in the Output.
+            self.completion_quiet_failure(key);
+        }
         self.completion_worker_failed(key, &LoadState::Failed(msg.clone()));
         self.fail_database_picker(key, &msg);
         if quiet {

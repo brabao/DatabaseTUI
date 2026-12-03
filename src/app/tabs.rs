@@ -262,6 +262,11 @@ pub struct EditorTab {
     /// typed and no other key came since (see `[completion]
     /// auto_open_delay_ms`).
     pub completion_due: Option<Instant>,
+    /// The list's auto-open waits for metadata: it found nothing yet while
+    /// a schema loads, at this buffer version and cursor (chars). The list
+    /// opens when the metadata arrives, if the buffer and cursor are still
+    /// there; any key, or closing the list, drops it.
+    pub completion_await: Option<(u64, usize)>,
     /// The snippet being filled in. One per tab: its session is always
     /// ended ([`SnippetSession::end`]) before it is replaced or dropped.
     pub snippet: Option<ActiveSnippet>,
@@ -366,6 +371,7 @@ impl EditorTab {
             find: None,
             completion: None,
             completion_due: None,
+            completion_await: None,
             snippet: None,
             vim: Vim::default(),
             settings: EditorSettings::default(),

@@ -205,6 +205,7 @@ impl App {
     /// snippet's `Tab` and `Shift+Tab`, a prefix's `Tab`) drops the
     /// auto-open a key typed before it asked for.
     pub(in crate::app) fn completion_key(&mut self, k: &KeyEvent) -> bool {
+        self.tabs.active_mut().completion_await = None;
         let used = self.completion_key_used(k);
         let tab = self.tabs.active_mut();
         if used && tab.completion.is_none() {
@@ -350,7 +351,7 @@ impl App {
         let empty = tab
             .completion
             .as_ref()
-            .filter(|l| l.items.is_empty())
+            .filter(|l| l.items.is_empty() && l.status != MetaStatus::Loading)
             .and_then(|l| l.empty_until);
         tab.completion_due.into_iter().chain(empty).min()
     }
@@ -361,10 +362,11 @@ impl App {
     /// with every tick; tests pass the instant.
     pub fn poll_timers(&mut self, now: Instant) {
         let tab = self.tabs.active_mut();
-        let empty_over = tab
-            .completion
-            .as_ref()
-            .is_some_and(|l| l.items.is_empty() && l.empty_until.is_none_or(|t| t <= now));
+        let empty_over = tab.completion.as_ref().is_some_and(|l| {
+            l.items.is_empty()
+                && l.status != MetaStatus::Loading
+                && l.empty_until.is_none_or(|t| t <= now)
+        });
         if empty_over {
             tab.completion = None;
         }
@@ -418,7 +420,28 @@ impl App {
         if let Some(tab) = self.tabs.get_mut(tab_id) {
             tab.completion = None;
             tab.completion_due = None;
+            tab.completion_await = None;
         }
+    }
+
+    /// Metadata arrived: the open list takes it, or the auto-open that
+    /// found nothing while it loaded opens the list now, if the buffer and
+    /// the cursor did not change since.
+    pub(in crate::app) fn completion_metadata_arrived(&mut self) {
+        let tab = self.tabs.active();
+        if tab.completion.is_some() {
+            self.refresh_list(false);
+            return;
+        }
+        let here = (
+            tab.buffer.version(),
+            tab.buffer.char_index(tab.buffer.cursor()),
+        );
+        if tab.completion_await != Some(here) || !self.completion_keys_active() {
+            return;
+        }
+        self.tabs.active_mut().completion_await = None;
+        self.open_list(false);
     }
 
     /// Ends the snippet being filled in on tab `tab_id`, if any. With the
@@ -611,11 +634,24 @@ impl App {
             let nothing_to_add =
                 matches!(items.as_slice(), [only] if only.label.eq_ignore_ascii_case(typed));
             if !fits || items.is_empty() || nothing_to_add {
+                // Nothing yet while a schema loads: the list opens when it
+                // arrives (see `App::completion_metadata_arrived`).
+                if fits && items.is_empty() && c.completion.status == MetaStatus::Loading {
+                    if let Some(tab) = self.tabs.get_mut(tab_id) {
+                        let at = (tab.buffer.version(), c.analyzed.cursor);
+                        tab.completion_await = Some(at);
+                    }
+                }
                 return;
             }
         }
         let status = c.completion.status;
-        if manual && matches!(status, MetaStatus::NeedsLogin | MetaStatus::Failed) {
+        let never_asked = c
+            .key
+            .as_ref()
+            .is_some_and(|k| self.completion_search_path_state(k).is_none());
+        if manual && (never_asked || matches!(status, MetaStatus::NeedsLogin | MetaStatus::Failed))
+        {
             self.ensure_completion_metadata(tab_id, Trigger::Explicit);
         }
         let empty = c.completion.items.is_empty();
@@ -670,6 +706,7 @@ impl App {
             return;
         };
         let empty = c.completion.items.is_empty();
+        let was_loading = list.status == MetaStatus::Loading;
         if typed {
             list.items = Vec::new();
             list.selected = 0;
@@ -680,7 +717,7 @@ impl App {
         list.replace_start = c.analyzed.enter.start;
         if !empty {
             list.empty_until = None;
-        } else if typed || list.empty_until.is_none() {
+        } else if typed || was_loading || list.empty_until.is_none() {
             list.empty_until = Some(Instant::now() + EMPTY_FOR);
         }
     }

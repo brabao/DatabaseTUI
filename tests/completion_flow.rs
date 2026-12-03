@@ -1857,3 +1857,198 @@ fn vim_counted_insert_with_an_item_inserts_once() {
     t.keys("j$.");
     assert_eq!(text(&t), "SELECT count(x)\nSELECT count(x)\nx");
 }
+
+// ---- Final review fixes ----
+
+/// The session file of one restored console on `f1` with no database.
+fn restored_without_database(toml: &str) -> TestApp {
+    let session = one_restored_tab().replace("database = \"app\"\n", "");
+    let t = TestApp::with_connections_toml(toml).restart(|p| {
+        std::fs::write(p.data_dir.join("session.toml"), session).unwrap();
+    });
+    assert_eq!(t.app.tabs().active().database, None);
+    t
+}
+
+#[test]
+fn mysql_tab_without_database_ctrl_space_asks_for_password() {
+    let host = "fake://mysql_tab_without_database_ctrl_space_asks_for_password";
+    register_fake(
+        DriverKind::Mysql,
+        FakeBehaviour::new(host)
+            .password("ok")
+            .databases(&["shop", "other"])
+            .schemas(&["shop", "other"]),
+    );
+    let toml = fake_toml("mysql", host, "keyring", "").replace("database = \"app\"\n", "");
+    let mut t = restored_without_database(&toml);
+    let key = MetaKey::new("f1", None);
+    t.pump_until("the quiet load to give up", TIMEOUT, |a| {
+        a.completion_search_path_state(&key) == Some(&LoadState::NeedsLogin)
+    });
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    t.key(KeyCode::End, KeyModifiers::CONTROL);
+    t.type_str(";");
+    t.plain(KeyCode::Enter);
+    t.type_str("select * from ");
+    ctrl_space(&mut t);
+    assert_eq!(list(&t).map(|l| l.status), Some(MetaStatus::NeedsLogin));
+    let screen = t.screen();
+    assert!(screen.contains(tr(Msg::CompletionNeedsLogin)), "{screen}");
+    t.pump_until("the password dialog", TIMEOUT, |a| {
+        matches!(a.modal(), Some(Modal::Password { .. }))
+    });
+    t.type_str("ok");
+    t.plain(KeyCode::Enter);
+    t.pump_until("the schemas", TIMEOUT, |a| {
+        a.metadata().schemas(&key).is_some()
+            && a.completion_search_path_state(&key) == Some(&LoadState::Loaded)
+    });
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    ctrl_space(&mut t);
+    assert_eq!(list(&t).map(|l| l.status), Some(MetaStatus::Ready));
+    let offered = labels(&t);
+    assert!(
+        offered.contains(&"shop".to_string()) && offered.contains(&"other".to_string()),
+        "{offered:?}"
+    );
+}
+
+#[test]
+fn mysql_tab_uses_the_connections_default_database() {
+    let host = "fake://mysql_tab_uses_the_connections_default_database";
+    register_fake(
+        DriverKind::Mysql,
+        FakeBehaviour::new(host)
+            .databases(&["app", "other"])
+            .columns("app", "orders", &[("id", "int")]),
+    );
+    let mut t = restored_without_database(&fake_toml("mysql", host, "none", ""));
+    let key = MetaKey::new("f1", None);
+    let tab = t.app.tabs().active().id;
+    assert_eq!(
+        t.app.completion_catalog(tab),
+        Some((key.clone(), Some(vec!["app".to_string()])))
+    );
+    t.pump_until("the database", TIMEOUT, |a| loaded(a, &key, "app"));
+    t.key(KeyCode::End, KeyModifiers::CONTROL);
+    t.type_str(";\nselect * from o");
+    ctrl_space(&mut t);
+    assert!(
+        labels(&t).contains(&"orders".to_string()),
+        "{:?}",
+        labels(&t)
+    );
+}
+
+/// A held Postgres fake with `public.users` and `billing.invoices`, on a
+/// restored tab whose `public` and list of schemas loaded; the hold is
+/// returned to let the next answers through.
+fn billing(name: &str) -> (TestApp, Arc<Notify>) {
+    let host = format!("fake://{name}");
+    let hold = Arc::new(Notify::new());
+    register_fake(
+        DriverKind::Postgres,
+        FakeBehaviour::new(&host)
+            .meta_hold(hold.clone())
+            .schemas(&["public", "billing"])
+            .columns("public", "users", &[("id", "int")])
+            .columns("billing", "invoices", &[("id", "int")]),
+    );
+    let mut t = restored(&fake_toml("postgres", &host, "none", ""));
+    let key = pg_key();
+    release_until(&mut t, &hold, |a| {
+        loaded(a, &key, "public") && a.metadata().schemas(&key).is_some()
+    });
+    t.key(KeyCode::End, KeyModifiers::CONTROL);
+    t.type_str(";\n");
+    (t, hold)
+}
+
+/// Lets held answers through, one per signal, until `pred` holds.
+fn release_until(t: &mut TestApp, hold: &Notify, pred: impl Fn(&App) -> bool) {
+    let deadline = Instant::now() + TIMEOUT;
+    while !pred(&t.app) {
+        assert!(Instant::now() < deadline, "timed out loading");
+        hold.notify_one();
+        t.pump_for(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn typing_a_schema_opens_the_list_when_it_loads() {
+    let (mut t, hold) = billing("typing_a_schema_opens_the_list_when_it_loads");
+    let key = pg_key();
+    t.type_str("select * from billing.");
+    t.app.poll_timers(later());
+    assert!(list(&t).is_none(), "nothing to show yet");
+    release_until(&mut t, &hold, |a| loaded(a, &key, "billing"));
+    assert_eq!(labels(&t), vec!["invoices".to_string()]);
+    assert!(!list(&t).unwrap().manual);
+}
+
+#[test]
+fn typing_a_schema_does_not_open_once_the_cursor_moved() {
+    for leave in [KeyCode::Left, KeyCode::Esc] {
+        let (mut t, hold) = billing(&format!(
+            "typing_a_schema_does_not_open_once_the_cursor_moved_{leave:?}"
+        ));
+        let key = pg_key();
+        t.type_str("select * from billing.");
+        t.app.poll_timers(later());
+        assert!(list(&t).is_none());
+        t.plain(leave);
+        release_until(&mut t, &hold, |a| loaded(a, &key, "billing"));
+        t.pump_for(Duration::from_millis(50));
+        assert!(list(&t).is_none(), "{leave:?}: {:?}", labels(&t));
+    }
+}
+
+#[test]
+fn ctrl_space_empty_list_waits_while_loading() {
+    let (mut t, hold) = billing("ctrl_space_empty_list_waits_while_loading");
+    let key = pg_key();
+    t.type_str("select * from billing.");
+    ctrl_space(&mut t);
+    assert_eq!(list(&t).map(|l| l.status), Some(MetaStatus::Loading));
+    assert!(labels(&t).is_empty());
+    // Still loading: the empty list waits instead of going away.
+    t.app.poll_timers(later());
+    assert!(list(&t).is_some(), "the empty list stays while loading");
+    assert!(
+        t.app.next_wakeup().is_none_or(|w| w > Instant::now()),
+        "no busy wakeup"
+    );
+    release_until(&mut t, &hold, |a| loaded(a, &key, "billing"));
+    assert_eq!(labels(&t), vec!["invoices".to_string()]);
+}
+
+#[test]
+fn tree_reload_reports_a_connection_failure_once() {
+    let host = "fake://tree_reload_reports_a_connection_failure_once";
+    register_fake(
+        DriverKind::Postgres,
+        FakeBehaviour::new(host).columns("public", "users", &[("id", "int")]),
+    );
+    let mut t = TestApp::with_connections_toml(&fake_toml("postgres", host, "none", ""));
+    pick_first(&mut t);
+    let key = pg_key();
+    wait_loaded(&mut t, &key);
+    // The tree expands the connection (on the active tab's key).
+    t.key(KeyCode::Char('2'), KeyModifiers::ALT);
+    t.plain(KeyCode::Enter);
+    t.pump_until("the databases", TIMEOUT, |a| {
+        a.metadata().databases("f1").is_some()
+    });
+    down(host);
+    t.key(KeyCode::Char('R'), KeyModifiers::SHIFT);
+    t.pump_until("the tree's error", TIMEOUT, |a| {
+        a.status_message()
+            .is_some_and(|(_, level)| level == MessageLevel::Error)
+    });
+    t.pump_for(Duration::from_millis(200));
+    assert_eq!(warnings_about(&t.app, &conn_notice()), 0, "only the tree");
+    let msg = DbError::Connect("down".into()).localized();
+    let (status, _) = t.app.status_message().unwrap();
+    assert!(status.contains(&msg), "{status}");
+}
