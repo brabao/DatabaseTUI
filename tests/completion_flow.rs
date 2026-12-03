@@ -2052,3 +2052,37 @@ fn tree_reload_reports_a_connection_failure_once() {
     let (status, _) = t.app.status_message().unwrap();
     assert!(status.contains(&msg), "{status}");
 }
+
+#[test]
+fn popup_stays_right_of_the_gutter_when_scrolled() {
+    let mut t = TestApp::new();
+    t.type_str(&format!("SELECT {}", "x".repeat(200)));
+    ctrl_space(&mut t);
+    assert!(list(&t).is_some());
+    let screen = t.screen();
+    assert!(t.app.tabs().active().view.left_col > 0);
+    let rows: Vec<Vec<char>> = screen.lines().map(|l| l.chars().collect()).collect();
+    let msg: Vec<char> = tr(Msg::CompletionNoSuggestions).chars().collect();
+    let (row, col) = rows
+        .iter()
+        .enumerate()
+        .find_map(|(r, l)| {
+            l.windows(msg.len())
+                .position(|w| w == msg.as_slice())
+                .map(|c| (r, c))
+        })
+        .unwrap_or_else(|| panic!("no popup: {screen}"));
+    // The popup's left border, and where the text starts on the line
+    // above it (after the line number and its space).
+    let left = col - 2;
+    let line = &rows[row - 2];
+    let digit = line
+        .windows(3)
+        .position(|w| w == ['1', ' ', 'x'])
+        .unwrap_or_else(|| panic!("no line 1: {screen}"));
+    assert!(
+        left >= digit + 2,
+        "popup at {left}, text at {}: {screen}",
+        digit + 2
+    );
+}

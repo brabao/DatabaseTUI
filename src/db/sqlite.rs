@@ -732,21 +732,26 @@ impl SqliteSession {
 
     /// The primary key columns of `table` in key order, or `rowid` when it
     /// declares none: what a foreign key without parent columns refers to.
+    /// None when the table does not exist.
     async fn primary_key_columns(
         &mut self,
         schema: &str,
         table: &str,
     ) -> Result<Vec<String>, DbError> {
-        let cols: Vec<String> =
-            sqlx::query("SELECT name FROM pragma_table_info(?1, ?2) WHERE pk > 0 ORDER BY pk")
-                .bind(table)
-                .bind(schema)
-                .fetch_all(&mut self.conn)
-                .await
-                .map_err(map_err)?
-                .iter()
-                .map(|r| r.get("name"))
-                .collect();
+        let rows = sqlx::query("SELECT name, pk FROM pragma_table_info(?1, ?2) ORDER BY pk")
+            .bind(table)
+            .bind(schema)
+            .fetch_all(&mut self.conn)
+            .await
+            .map_err(map_err)?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cols: Vec<String> = rows
+            .iter()
+            .filter(|r| r.get::<i64, _>("pk") > 0)
+            .map(|r| r.get("name"))
+            .collect();
         Ok(if cols.is_empty() {
             vec!["rowid".to_string()]
         } else {
