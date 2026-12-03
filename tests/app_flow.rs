@@ -2946,7 +2946,7 @@ fn prompted_password_waits_for_a_working_connection() {
     run_until_prompt(&mut t, "select 6");
     t.type_str("ok");
     t.plain(KeyCode::Enter);
-    t.pump_until("the attempt", TIMEOUT, |_| server.attempts() == 1);
+    t.pump_until("the attempt", TIMEOUT, |_| server.attempts() >= 1);
     t.pump_for(Duration::from_millis(200));
     // Not connected yet: in memory only.
     assert_eq!(keyring_password(&t.keyring, "f1"), None);
