@@ -1,0 +1,34 @@
+{
+  "query_block": {
+    "select_id": 1,
+    "table": {
+      "update": 1,
+      "table_name": "orders",
+      "access_type": "index",
+      "possible_keys": ["orders_status_idx"],
+      "key": "PRIMARY",
+      "key_length": "",
+      "used_key_parts": ["id"],
+      "rows": 600,
+      "attached_condition": "<in_optimizer>(orders.customer_id,<exists>(subquery#2)) and orders.`status` = 'open'"
+    },
+    "subqueries": [
+      {
+        "query_block": {
+          "select_id": 2,
+          "table": {
+            "table_name": "customers",
+            "access_type": "unique_subquery",
+            "possible_keys": ["PRIMARY"],
+            "key": "PRIMARY",
+            "key_length": "4",
+            "used_key_parts": ["id"],
+            "ref": ["func"],
+            "rows": 1,
+            "filtered": 100
+          }
+        }
+      }
+    ]
+  }
+}

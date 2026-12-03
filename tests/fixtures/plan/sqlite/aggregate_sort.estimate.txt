@@ -1,0 +1,4 @@
+9|0|SCAN c
+11|0|SEARCH o USING INDEX orders_customer_idx (customer_id=?)
+18|0|USE TEMP B-TREE FOR GROUP BY
+59|0|USE TEMP B-TREE FOR ORDER BY

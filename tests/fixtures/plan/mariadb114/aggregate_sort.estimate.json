@@ -1,0 +1,39 @@
+{
+  "query_block": {
+    "select_id": 1,
+    "cost": 0.6478476,
+    "filesort": {
+      "sort_key": "sum(o.total) desc",
+      "temporary_table": {
+        "nested_loop": [
+          {
+            "table": {
+              "table_name": "o",
+              "access_type": "ALL",
+              "possible_keys": ["orders_customer_idx"],
+              "loops": 1,
+              "rows": 600,
+              "cost": 0.1103644,
+              "filtered": 100
+            }
+          },
+          {
+            "table": {
+              "table_name": "c",
+              "access_type": "eq_ref",
+              "possible_keys": ["PRIMARY"],
+              "key": "PRIMARY",
+              "key_length": "4",
+              "used_key_parts": ["id"],
+              "ref": ["dbtui.o.customer_id"],
+              "loops": 600,
+              "rows": 1,
+              "cost": 0.5374832,
+              "filtered": 100
+            }
+          }
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "query_block": {
+    "select_id": 1,
+    "filesort": {
+      "sort_key": "sum(o.total) desc",
+      "temporary_table": {
+        "table": {
+          "table_name": "c",
+          "access_type": "ALL",
+          "possible_keys": ["PRIMARY"],
+          "rows": 200,
+          "filtered": 100
+        },
+        "table": {
+          "table_name": "o",
+          "access_type": "ref",
+          "possible_keys": ["orders_customer_idx"],
+          "key": "orders_customer_idx",
+          "key_length": "4",
+          "used_key_parts": ["customer_id"],
+          "ref": ["dbtui.c.id"],
+          "rows": 1,
+          "filtered": 100
+        }
+      }
+    }
+  }
+}

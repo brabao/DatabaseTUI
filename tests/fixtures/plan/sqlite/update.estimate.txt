@@ -1,0 +1,3 @@
+5|0|SEARCH orders USING INDEX orders_customer_idx (customer_id=?)
+9|0|LIST SUBQUERY 1
+11|9|SCAN customers

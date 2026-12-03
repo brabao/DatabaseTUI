@@ -1,0 +1,5 @@
+-> Filter: ((select #2) > 1000)  (cost=20.2 rows=200)
+    -> Table scan on c  (cost=20.2 rows=200)
+    -> Select #2 (subquery in condition; dependent)
+        -> Aggregate: sum(o.total)  (cost=1.35 rows=1)
+            -> Index lookup on o using orders_customer_idx (customer_id=c.id)  (cost=1.05 rows=3)

@@ -1,0 +1,79 @@
+[
+  {
+    "Plan": {
+      "Node Type": "ModifyTable",
+      "Operation": "Update",
+      "Parallel Aware": false,
+      "Relation Name": "orders",
+      "Alias": "orders",
+      "Startup Cost": 10.21,
+      "Total Cost": 16.03,
+      "Plan Rows": 30,
+      "Plan Width": 65,
+      "Plans": [
+        {
+          "Node Type": "Hash Join",
+          "Parent Relationship": "Member",
+          "Parallel Aware": false,
+          "Join Type": "Inner",
+          "Startup Cost": 10.21,
+          "Total Cost": 16.03,
+          "Plan Rows": 30,
+          "Plan Width": 65,
+          "Inner Unique": true,
+          "Hash Cond": "(orders.customer_id = customers.id)",
+          "Plans": [
+            {
+              "Node Type": "Bitmap Heap Scan",
+              "Parent Relationship": "Outer",
+              "Parallel Aware": false,
+              "Relation Name": "orders",
+              "Alias": "orders",
+              "Startup Cost": 5.08,
+              "Total Cost": 10.58,
+              "Plan Rows": 120,
+              "Plan Width": 21,
+              "Recheck Cond": "((status)::text = 'open'::text)",
+              "Plans": [
+                {
+                  "Node Type": "Bitmap Index Scan",
+                  "Parent Relationship": "Outer",
+                  "Parallel Aware": false,
+                  "Index Name": "orders_status_idx",
+                  "Startup Cost": 0.00,
+                  "Total Cost": 5.05,
+                  "Plan Rows": 120,
+                  "Plan Width": 0,
+                  "Index Cond": "((status)::text = 'open'::text)"
+                }
+              ]
+            },
+            {
+              "Node Type": "Hash",
+              "Parent Relationship": "Inner",
+              "Parallel Aware": false,
+              "Startup Cost": 4.50,
+              "Total Cost": 4.50,
+              "Plan Rows": 50,
+              "Plan Width": 10,
+              "Plans": [
+                {
+                  "Node Type": "Seq Scan",
+                  "Parent Relationship": "Outer",
+                  "Parallel Aware": false,
+                  "Relation Name": "customers",
+                  "Alias": "customers",
+                  "Startup Cost": 0.00,
+                  "Total Cost": 4.50,
+                  "Plan Rows": 50,
+                  "Plan Width": 10,
+                  "Filter": "((country)::text = 'BR'::text)"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+]

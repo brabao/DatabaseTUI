@@ -1,0 +1,43 @@
+{
+  "query_block": {
+    "select_id": 1,
+    "r_loops": 1,
+    "r_total_time_ms": 0.193,
+    "table": {
+      "table_name": "o",
+      "access_type": "ALL",
+      "possible_keys": ["orders_customer_idx", "orders_status_idx"],
+      "r_loops": 1,
+      "rows": 600,
+      "r_rows": 600,
+      "r_table_time_ms": 0.068,
+      "r_other_time_ms": 0.048,
+      "r_engine_stats": {
+        "pages_accessed": 3
+      },
+      "filtered": 20,
+      "r_filtered": 20,
+      "attached_condition": "o.`status` = 'open'"
+    },
+    "table": {
+      "table_name": "c",
+      "access_type": "eq_ref",
+      "possible_keys": ["PRIMARY"],
+      "key": "PRIMARY",
+      "key_length": "4",
+      "used_key_parts": ["id"],
+      "ref": ["dbtui.o.customer_id"],
+      "r_loops": 120,
+      "rows": 1,
+      "r_rows": 1,
+      "r_table_time_ms": 0.06,
+      "r_other_time_ms": 0.012,
+      "r_engine_stats": {
+        "pages_accessed": 120
+      },
+      "filtered": 100,
+      "r_filtered": 25,
+      "attached_condition": "c.country = 'BR'"
+    }
+  }
+}

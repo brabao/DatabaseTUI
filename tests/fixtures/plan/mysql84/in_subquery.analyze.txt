@@ -1,0 +1,4 @@
+-> Nested loop inner join  (cost=41.3 rows=60) (actual time=0.0526..0.281 rows=150 loops=1)
+    -> Filter: (customers.country = 'BR')  (cost=20.2 rows=20) (actual time=0.0283..0.0786 rows=50 loops=1)
+        -> Table scan on customers  (cost=20.2 rows=200) (actual time=0.0248..0.0618 rows=200 loops=1)
+    -> Index lookup on orders using orders_customer_idx (customer_id=customers.id)  (cost=0.765 rows=3) (actual time=0.00328..0.00367 rows=3 loops=50)

@@ -1,0 +1,42 @@
+{
+  "query_block": {
+    "select_id": 1,
+    "r_loops": 1,
+    "r_total_time_ms": 0.198,
+    "table": {
+      "table_name": "customers",
+      "access_type": "ALL",
+      "possible_keys": ["PRIMARY"],
+      "r_loops": 1,
+      "rows": 200,
+      "r_rows": 200,
+      "r_table_time_ms": 0.035,
+      "r_other_time_ms": 0.019,
+      "r_engine_stats": {
+        "pages_accessed": 1
+      },
+      "filtered": 100,
+      "r_filtered": 25,
+      "attached_condition": "customers.country = 'BR'"
+    },
+    "table": {
+      "table_name": "orders",
+      "access_type": "ref",
+      "possible_keys": ["orders_customer_idx"],
+      "key": "orders_customer_idx",
+      "key_length": "4",
+      "used_key_parts": ["customer_id"],
+      "ref": ["dbtui.customers.id"],
+      "r_loops": 50,
+      "rows": 1,
+      "r_rows": 3,
+      "r_table_time_ms": 0.128,
+      "r_other_time_ms": 0.009,
+      "r_engine_stats": {
+        "pages_accessed": 350
+      },
+      "filtered": 100,
+      "r_filtered": 100
+    }
+  }
+}

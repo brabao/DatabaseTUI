@@ -1,0 +1,46 @@
+{
+  "query_block": {
+    "select_id": 1,
+    "read_sorted_file": {
+      "filesort": {
+        "sort_key": "big.s desc",
+        "table": {
+          "table_name": "<derived2>",
+          "access_type": "ALL",
+          "rows": 600,
+          "filtered": 100,
+          "attached_condition": "big.s > 500",
+          "materialized": {
+            "query_block": {
+              "select_id": 2,
+              "having_condition": "s > 500",
+              "filesort": {
+                "sort_key": "orders.customer_id",
+                "temporary_table": {
+                  "table": {
+                    "table_name": "orders",
+                    "access_type": "ALL",
+                    "possible_keys": ["orders_customer_idx"],
+                    "rows": 600,
+                    "filtered": 100
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "table": {
+      "table_name": "c",
+      "access_type": "eq_ref",
+      "possible_keys": ["PRIMARY"],
+      "key": "PRIMARY",
+      "key_length": "4",
+      "used_key_parts": ["id"],
+      "ref": ["big.customer_id"],
+      "rows": 1,
+      "filtered": 100
+    }
+  }
+}

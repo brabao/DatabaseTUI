@@ -1,0 +1,47 @@
+{
+  "query_block": {
+    "select_id": 1,
+    "cost": 0.0434548,
+    "nested_loop": [
+      {
+        "table": {
+          "table_name": "c",
+          "access_type": "ALL",
+          "loops": 1,
+          "rows": 200,
+          "cost": 0.0434548,
+          "filtered": 100,
+          "attached_condition": "(subquery#2) > 1000"
+        }
+      }
+    ],
+    "subqueries": [
+      {
+        "subquery_cache": {
+          "state": "uninitialized",
+          "query_block": {
+            "select_id": 2,
+            "cost": 0.00708384,
+            "nested_loop": [
+              {
+                "table": {
+                  "table_name": "o",
+                  "access_type": "ref",
+                  "possible_keys": ["orders_customer_idx"],
+                  "key": "orders_customer_idx",
+                  "key_length": "4",
+                  "used_key_parts": ["customer_id"],
+                  "ref": ["dbtui.c.id"],
+                  "loops": 1,
+                  "rows": 3,
+                  "cost": 0.00708384,
+                  "filtered": 100
+                }
+              }
+            ]
+          }
+        }
+      }
+    ]
+  }
+}

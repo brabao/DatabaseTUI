@@ -1,0 +1,55 @@
+{
+  "query_block": {
+    "select_id": 1,
+    "r_loops": 1,
+    "r_total_time_ms": 0.978,
+    "table": {
+      "table_name": "c",
+      "access_type": "ALL",
+      "r_loops": 1,
+      "rows": 200,
+      "r_rows": 200,
+      "r_table_time_ms": 0.047,
+      "r_other_time_ms": 0.106,
+      "r_engine_stats": {
+        "pages_accessed": 1
+      },
+      "filtered": 100,
+      "r_filtered": 92,
+      "attached_condition": "(subquery#2) > 1000"
+    },
+    "subqueries": [
+      {
+        "expression_cache": {
+          "state": "disabled",
+          "r_loops": 200,
+          "r_hit_ratio": 0,
+          "query_block": {
+            "select_id": 2,
+            "r_loops": 200,
+            "r_total_time_ms": 0.742,
+            "table": {
+              "table_name": "o",
+              "access_type": "ref",
+              "possible_keys": ["orders_customer_idx"],
+              "key": "orders_customer_idx",
+              "key_length": "4",
+              "used_key_parts": ["customer_id"],
+              "ref": ["dbtui.c.id"],
+              "r_loops": 200,
+              "rows": 1,
+              "r_rows": 3,
+              "r_table_time_ms": 0.55,
+              "r_other_time_ms": 0.08,
+              "r_engine_stats": {
+                "pages_accessed": 1400
+              },
+              "filtered": 100,
+              "r_filtered": 100
+            }
+          }
+        }
+      }
+    ]
+  }
+}

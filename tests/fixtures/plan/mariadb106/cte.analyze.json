@@ -1,0 +1,84 @@
+{
+  "query_block": {
+    "select_id": 1,
+    "r_loops": 1,
+    "r_total_time_ms": 0.442,
+    "read_sorted_file": {
+      "r_rows": 200,
+      "filesort": {
+        "sort_key": "big.s desc",
+        "r_loops": 1,
+        "r_total_time_ms": 0.035,
+        "r_used_priority_queue": false,
+        "r_output_rows": 200,
+        "r_buffer_size": "6Kb",
+        "r_sort_mode": "sort_key,rowid",
+        "table": {
+          "table_name": "<derived2>",
+          "access_type": "ALL",
+          "r_loops": 1,
+          "rows": 600,
+          "r_rows": 200,
+          "r_table_time_ms": 0.018,
+          "r_other_time_ms": 0.06,
+          "filtered": 100,
+          "r_filtered": 100,
+          "attached_condition": "big.s > 500",
+          "materialized": {
+            "query_block": {
+              "select_id": 2,
+              "r_loops": 1,
+              "r_total_time_ms": 0.275,
+              "having_condition": "s > 500",
+              "filesort": {
+                "sort_key": "orders.customer_id",
+                "r_loops": 1,
+                "r_total_time_ms": 0.035,
+                "r_used_priority_queue": false,
+                "r_output_rows": 200,
+                "r_buffer_size": "4Kb",
+                "r_sort_mode": "sort_key,rowid",
+                "temporary_table": {
+                  "table": {
+                    "table_name": "orders",
+                    "access_type": "ALL",
+                    "possible_keys": ["orders_customer_idx"],
+                    "r_loops": 1,
+                    "rows": 600,
+                    "r_rows": 600,
+                    "r_table_time_ms": 0.086,
+                    "r_other_time_ms": 0.118,
+                    "r_engine_stats": {
+                      "pages_accessed": 3
+                    },
+                    "filtered": 100,
+                    "r_filtered": 100
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "table": {
+      "table_name": "c",
+      "access_type": "eq_ref",
+      "possible_keys": ["PRIMARY"],
+      "key": "PRIMARY",
+      "key_length": "4",
+      "used_key_parts": ["id"],
+      "ref": ["big.customer_id"],
+      "r_loops": 200,
+      "rows": 1,
+      "r_rows": 1,
+      "r_table_time_ms": 0.095,
+      "r_other_time_ms": 0.012,
+      "r_engine_stats": {
+        "pages_accessed": 200
+      },
+      "filtered": 100,
+      "r_filtered": 100
+    }
+  }
+}

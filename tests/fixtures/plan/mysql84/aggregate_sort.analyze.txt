@@ -1,0 +1,6 @@
+-> Sort: s DESC  (actual time=0.825..0.826 rows=4 loops=1)
+    -> Table scan on <temporary>  (actual time=0.808..0.808 rows=4 loops=1)
+        -> Aggregate using temporary table  (actual time=0.807..0.807 rows=4 loops=1)
+            -> Nested loop inner join  (cost=230 rows=600) (actual time=0.0375..0.621 rows=600 loops=1)
+                -> Table scan on c  (cost=20.2 rows=200) (actual time=0.0201..0.0507 rows=200 loops=1)
+                -> Index lookup on o using orders_customer_idx (customer_id=c.id)  (cost=0.752 rows=3) (actual time=0.00224..0.00257 rows=3 loops=200)

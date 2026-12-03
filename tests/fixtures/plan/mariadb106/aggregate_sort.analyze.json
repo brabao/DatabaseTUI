@@ -1,0 +1,52 @@
+{
+  "query_block": {
+    "select_id": 1,
+    "r_loops": 1,
+    "r_total_time_ms": 0.985,
+    "filesort": {
+      "sort_key": "sum(o.total) desc",
+      "r_loops": 1,
+      "r_total_time_ms": 0.012,
+      "r_used_priority_queue": false,
+      "r_output_rows": 4,
+      "r_buffer_size": "480",
+      "r_sort_mode": "sort_key,rowid",
+      "temporary_table": {
+        "table": {
+          "table_name": "c",
+          "access_type": "ALL",
+          "possible_keys": ["PRIMARY"],
+          "r_loops": 1,
+          "rows": 200,
+          "r_rows": 200,
+          "r_table_time_ms": 0.045,
+          "r_other_time_ms": 0.028,
+          "r_engine_stats": {
+            "pages_accessed": 1
+          },
+          "filtered": 100,
+          "r_filtered": 100
+        },
+        "table": {
+          "table_name": "o",
+          "access_type": "ref",
+          "possible_keys": ["orders_customer_idx"],
+          "key": "orders_customer_idx",
+          "key_length": "4",
+          "used_key_parts": ["customer_id"],
+          "ref": ["dbtui.c.id"],
+          "r_loops": 200,
+          "rows": 1,
+          "r_rows": 3,
+          "r_table_time_ms": 0.65,
+          "r_other_time_ms": 0.228,
+          "r_engine_stats": {
+            "pages_accessed": 1400
+          },
+          "filtered": 100,
+          "r_filtered": 100
+        }
+      }
+    }
+  }
+}
