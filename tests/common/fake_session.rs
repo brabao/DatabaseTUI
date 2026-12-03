@@ -14,8 +14,9 @@
 //!   (when the fake has one) refuses it.
 //!
 //! An EXPLAIN behaves the same way by its text: `long`, `hang`,
-//! `sleep {ms}` and `lost` as above, and `bad` fails with a query error at
-//! position 0; anything else answers [`fake_plan`].
+//! `sleep {ms}` and `lost` as above, `bad` fails with a query error at
+//! position 0, and `gated` ignores cancels until [`Probe::open_gate`], then
+//! answers its plan; anything else answers [`fake_plan`].
 //!
 //! The log holds `execute:{sql}`, `refused:{sql}`, `cancel` (when a
 //! cancellation starts), `commit`, `rollback`, `set_mode:{mode:?}`,
@@ -54,6 +55,7 @@ pub enum CancelMode {
 pub struct Probe {
     log: Arc<Mutex<Vec<String>>>,
     cancel_done: Arc<Mutex<Option<Instant>>>,
+    gate: Arc<Notify>,
 }
 
 impl Probe {
@@ -70,6 +72,11 @@ impl Probe {
     /// When the last cancellation future completed.
     pub fn cancel_done(&self) -> Option<Instant> {
         *self.cancel_done.lock().unwrap()
+    }
+
+    /// Lets a `gated` EXPLAIN (running or not started yet) return.
+    pub fn open_gate(&self) {
+        self.gate.notify_one();
     }
 
     fn push(&self, line: String) {
@@ -270,12 +277,19 @@ impl Session for FakeSession {
         };
         self.probe.push(format!("{what}:{sql}"));
         let res = if sql == "long" {
-            self.cancelled.notified().await;
+            // Woken by the cancel, unless it already came: the flag does
+            // not depend on this call waiting before the cancel's wakeup.
+            if !self.cancel_requested.load(Ordering::SeqCst) {
+                self.cancelled.notified().await;
+            }
             Err(DbError::Cancelled)
         } else if sql == "hang" {
             std::future::pending().await
         } else if sql == "lost" {
             Err(DbError::ConnectionLost("eof".into()))
+        } else if sql == "gated" {
+            self.probe.gate.notified().await;
+            Ok(fake_plan(sql, analyze))
         } else if sql == "bad" {
             Err(DbError::Query {
                 message: "syntax error".into(),

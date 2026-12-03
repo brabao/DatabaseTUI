@@ -81,8 +81,10 @@
 //! undoes its wrapper (the transaction or savepoint it ran in) only when it
 //! runs to the end. A `Cancel`, a new run or `Close` cancels the call
 //! through the session's [`CancelHandle`] and keeps waiting for it. Then the
-//! statement reports what came back (`Plan` and `Done` when the plan
-//! arrived anyway, `Failed` otherwise; nothing when closing) and the run
+//! statement reports, like an interrupted query, `Failed { error:
+//! Cancelled }`, even when the plan arrived anyway (an EXPLAIN has no
+//! lasting effects, and ANALYZE is always undone), or the real error that
+//! raced the cancel; nothing when closing. No `Plan` is sent, and the run
 //! ends. Only a cancellation that does not complete within
 //! [`CANCEL_TIMEOUT`] gives up on the call, as for a query: `Failed { error:
 //! Cancelled }` (nothing when closing), then `Disconnected { error:
@@ -112,7 +114,7 @@
 //! happened:
 //!
 //! - `Done` if the driver returned success before the abort took effect and
-//!   the statement was not a query (a write, DDL, ...).
+//!   the statement was not a query or an EXPLAIN (a write, DDL, ...).
 //! - `Failed` with the real error if one raced the cancel.
 //! - `Failed { error: Cancelled }` otherwise, including a query that finished
 //!   but whose remaining rows are dropped.
@@ -849,6 +851,93 @@ enum StmtEnd {
     Stop(RunEnd),
 }
 
+impl StmtEnd {
+    /// How the run ends after the statement failed: a failure ends the
+    /// run, even one that would have gone on.
+    fn after_failure(self) -> StmtEnd {
+        match self {
+            StmtEnd::Next => StmtEnd::Stop(RunEnd::Finished),
+            stop => stop,
+        }
+    }
+}
+
+/// Reports the outcome of statement `index` of run `run_id`. Shared by
+/// queries and EXPLAINs, so that both end the same way when they fail, are
+/// interrupted or their cancellation goes wrong.
+#[derive(Clone, Copy)]
+struct Report<'a> {
+    out: &'a Emitter,
+    run_id: u64,
+    index: usize,
+}
+
+impl Report<'_> {
+    fn emit_failed(&self, error: DbError, elapsed: Duration) {
+        self.out.emit(SessionEvent::Failed {
+            run_id: self.run_id,
+            index: self.index,
+            error,
+            elapsed,
+        });
+    }
+
+    /// Reports a failure, which ends the run (and the worker, when the
+    /// connection was lost).
+    fn failed(&self, error: DbError, elapsed: Duration) -> StmtEnd {
+        let end = match &error {
+            DbError::ConnectionLost(_) => RunEnd::Lost(error.clone()),
+            _ => RunEnd::Finished,
+        };
+        self.emit_failed(error, elapsed);
+        StmtEnd::Stop(end)
+    }
+
+    /// Reports a statement an abort interrupted that has nothing else to
+    /// show: the real error if one raced the cancel (a lost connection
+    /// stops the worker), `Cancelled` otherwise, even when the driver
+    /// returned success. The run ends with `next` (see
+    /// [`StmtEnd::after_failure`]).
+    fn interrupted<T>(&self, res: Result<T, DbError>, elapsed: Duration, next: StmtEnd) -> StmtEnd {
+        match res {
+            Err(error @ DbError::ConnectionLost(_)) => self.failed(error, elapsed),
+            Err(error) if error != DbError::Cancelled => {
+                self.emit_failed(error, elapsed);
+                next.after_failure()
+            }
+            _ => {
+                self.emit_failed(DbError::Cancelled, elapsed);
+                next.after_failure()
+            }
+        }
+    }
+
+    /// A cancellation request completed with `res`: one that failed is
+    /// reported, unless `quiet` (closing, or nothing is left to cancel);
+    /// the statement goes on either way.
+    fn cancel_completed(&self, res: Result<(), DbError>, quiet: bool) {
+        if let Err(error) = res {
+            if !quiet {
+                self.out.emit(SessionEvent::CancelFailed { error });
+            }
+        }
+    }
+
+    /// A cancellation did not complete within [`CANCEL_TIMEOUT`]: the
+    /// worker gives up on the session (dropping it closes the connection).
+    /// The statement reports `Failed { error: Cancelled }` first, unless it
+    /// is closing or `quiet` (a pending page discarded for a new run).
+    fn cancel_timed_out(&self, closing: bool, quiet: bool, elapsed: Duration) -> StmtEnd {
+        if closing {
+            return StmtEnd::Stop(RunEnd::Close);
+        }
+        if !quiet {
+            self.emit_failed(DbError::Cancelled, elapsed);
+        }
+        StmtEnd::Stop(RunEnd::Lost(DbError::CancelTimeout))
+    }
+}
+
 /// The command loop of a connected worker.
 struct Worker<'a> {
     out: &'a Emitter,
@@ -1066,7 +1155,12 @@ impl<'a> Worker<'a> {
                         .await
                 }
                 RunKind::Explain { analyze } => {
-                    self.explain(session, run_id, index, &sql, analyze, &mut cancels)
+                    let report = Report {
+                        out: self.out,
+                        run_id,
+                        index,
+                    };
+                    self.explain(session, report, &sql, analyze, &mut cancels)
                         .await
                 }
             };
@@ -1091,12 +1185,12 @@ impl<'a> Worker<'a> {
     /// (queued before it): `Failed { error: Cancelled }`, unless closing.
     fn not_started(&self, run_id: u64, index: usize, abort: Abort) -> RunEnd {
         if !matches!(abort, Abort::Close) {
-            self.out.emit(SessionEvent::Failed {
+            let report = Report {
+                out: self.out,
                 run_id,
                 index,
-                error: DbError::Cancelled,
-                elapsed: Duration::ZERO,
-            });
+            };
+            report.emit_failed(DbError::Cancelled, Duration::ZERO);
         }
         abort.run_end()
     }
@@ -1108,8 +1202,7 @@ impl<'a> Worker<'a> {
     async fn explain(
         &mut self,
         session: &mut dyn Session,
-        run_id: u64,
-        index: usize,
+        report: Report<'_>,
         sql: &str,
         analyze: bool,
         cancels: &mut Cancels,
@@ -1117,25 +1210,18 @@ impl<'a> Worker<'a> {
         let started = Instant::now();
         let mut call = session.explain(sql, analyze);
         let mut abort: Option<Abort> = None;
-        let mut retry = cancels.retry.map(|period| {
-            let mut i = tokio::time::interval(period);
-            i.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            i
-        });
+        // The arms shared with `Statement::run` (cancellations completing,
+        // the deadline, retries) keep the same order and helpers.
         let res = loop {
             let closing = matches!(abort, Some(Abort::Close));
-            let interrupting = cancels.requested && abort.is_some();
-            let deadline = cancels.deadline;
+            let interrupting = cancels.requested() && abort.is_some();
+            let deadline = cancels.deadline();
             tokio::select! {
                 biased;
                 // Before the commands, as for a query: a `Cancel` that came
                 // with the end of the previous one sends a new one.
-                res = cancels.next(), if cancels.busy() => {
-                    if let Err(error) = res {
-                        if !closing {
-                            self.out.emit(SessionEvent::CancelFailed { error });
-                        }
-                    }
+                res = cancels.sent.next(), if cancels.busy() => {
+                    report.cancel_completed(res, closing);
                 }
                 // Disabled once closing: a closed channel would be ready forever.
                 cmd = self.cmds.recv(), if !closing => {
@@ -1151,39 +1237,29 @@ impl<'a> Worker<'a> {
                 // Dropping `call` leaves its wrapper open, so the worker
                 // stops and the connection is closed (the server undoes it).
                 _ = sleep_until(deadline), if deadline.is_some() => {
-                    if closing {
-                        return StmtEnd::Stop(RunEnd::Close);
-                    }
-                    self.out.emit(SessionEvent::Failed {
-                        run_id,
-                        index,
-                        error: DbError::Cancelled,
-                        elapsed: started.elapsed(),
-                    });
-                    return StmtEnd::Stop(RunEnd::Lost(DbError::CancelTimeout));
+                    return report.cancel_timed_out(closing, false, started.elapsed());
                 }
                 // An interrupt sent before the engine started the statement is
                 // lost: repeat it until the driver returns.
-                _ = retry_tick(&mut retry), if interrupting => cancels.send(),
+                _ = cancels.retry.tick(), if interrupting => cancels.send(),
             }
         };
         let elapsed = started.elapsed();
-        if matches!(abort, Some(Abort::Close)) {
-            return StmtEnd::Stop(RunEnd::Close);
-        }
-        // What actually happened: a plan that came back despite the
-        // interruption is reported, and the run still ends.
-        let next = abort.map_or(StmtEnd::Next, |a| StmtEnd::Stop(a.run_end()));
-        match res {
-            Ok(raw) => {
+        match (abort, res) {
+            (Some(Abort::Close), _) => StmtEnd::Stop(RunEnd::Close),
+            // Interrupted (a `Cancel` or a new run): like a read-only query,
+            // the statement is cancelled even when the plan came back anyway
+            // (an EXPLAIN has no lasting effects; ANALYZE is always undone).
+            (Some(abort), res) => report.interrupted(res, elapsed, StmtEnd::Stop(abort.run_end())),
+            (None, Ok(raw)) => {
                 self.out.emit(SessionEvent::Plan {
-                    run_id,
-                    index,
+                    run_id: report.run_id,
+                    index: report.index,
                     plan: Box::new(plan::parse(raw)),
                 });
                 self.out.emit(SessionEvent::Done {
-                    run_id,
-                    index,
+                    run_id: report.run_id,
+                    index: report.index,
                     summary: ExecSummary {
                         kind: StatementKind::Explain,
                         rows_affected: None,
@@ -1192,22 +1268,9 @@ impl<'a> Worker<'a> {
                     elapsed,
                     rows_fetched: 0,
                 });
-                next
+                StmtEnd::Next
             }
-            Err(error) => {
-                let lost = lost::<()>(&Err(error.clone()));
-                self.out.emit(SessionEvent::Failed {
-                    run_id,
-                    index,
-                    error,
-                    elapsed,
-                });
-                match (lost, next) {
-                    (Some(e), _) => StmtEnd::Stop(RunEnd::Lost(e)),
-                    (None, StmtEnd::Next) => StmtEnd::Stop(RunEnd::Finished),
-                    (None, stop) => stop,
-                }
-            }
+            (None, Err(error)) => report.failed(error, elapsed),
         }
     }
 }
@@ -1369,17 +1432,16 @@ enum Paging {
     FirstPage(StatementKind),
 }
 
-/// The cancellations sent for one statement.
+/// The cancellations sent for one statement (a query or an EXPLAIN).
+///
+/// The requests and the retry timer are separate fields so that a
+/// statement's `select!` can await `cancels.sent.next()` and
+/// `cancels.retry.tick()` side by side.
 struct Cancels {
-    handle: CancelHandle,
-    /// [`Session::cancel_retry`] of the session.
-    retry: Option<Duration>,
-    /// Requests not completed yet; each runs on its own task.
-    inflight: JoinSet<Result<(), DbError>>,
-    /// When the oldest request in flight times out.
-    deadline: Option<tokio::time::Instant>,
-    /// Whether any cancellation was asked for.
-    requested: bool,
+    /// The requests sent and not completed yet.
+    sent: Requests,
+    /// Repeats the interrupt while the statement is being interrupted.
+    retry: Retry,
 }
 
 /// Sleeps until `deadline`, or forever without one.
@@ -1391,21 +1453,72 @@ async fn sleep_until(deadline: Option<tokio::time::Instant>) {
 }
 
 impl Cancels {
+    /// `retry` is [`Session::cancel_retry`] of the session.
     fn new(handle: CancelHandle, retry: Option<Duration>) -> Self {
         Cancels {
-            handle,
-            retry,
-            inflight: JoinSet::new(),
-            deadline: None,
-            requested: false,
+            sent: Requests {
+                handle,
+                retries: retry.is_some(),
+                inflight: JoinSet::new(),
+                deadline: None,
+                requested: false,
+            },
+            retry: Retry::every(retry),
         }
     }
 
     /// Sends a cancellation: its immediate part runs now, the rest on its
     /// own task. Without retries, only one is in flight at a time.
     fn send(&mut self) {
+        self.sent.send();
+    }
+
+    /// Whether a request is in flight.
+    fn busy(&self) -> bool {
+        self.sent.busy()
+    }
+
+    /// Whether any cancellation was asked for.
+    fn requested(&self) -> bool {
+        self.sent.requested
+    }
+
+    /// When the oldest request in flight times out.
+    fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.sent.deadline
+    }
+
+    /// Waits for every request in flight; `Err(CancelTimeout)` when one is still
+    /// running at its deadline.
+    async fn settle(&mut self) -> Result<(), DbError> {
+        while self.busy() {
+            let deadline = self.deadline();
+            tokio::select! {
+                _ = self.sent.next() => {}
+                _ = sleep_until(deadline) => return Err(DbError::CancelTimeout),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The cancellation requests of one statement.
+struct Requests {
+    handle: CancelHandle,
+    /// The session repeats lost interrupts ([`Session::cancel_retry`]).
+    retries: bool,
+    /// Requests not completed yet; each runs on its own task.
+    inflight: JoinSet<Result<(), DbError>>,
+    /// When the oldest request in flight times out.
+    deadline: Option<tokio::time::Instant>,
+    /// Whether any cancellation was asked for.
+    requested: bool,
+}
+
+impl Requests {
+    fn send(&mut self) {
         self.requested = true;
-        if self.retry.is_none() && !self.inflight.is_empty() {
+        if !self.retries && !self.inflight.is_empty() {
             return;
         }
         if self.inflight.is_empty() {
@@ -1438,28 +1551,30 @@ impl Cancels {
             Err(DbError::CancelFailed(why))
         })
     }
-
-    /// Waits for every request in flight; `Err(CancelTimeout)` when one is still
-    /// running at its deadline.
-    async fn settle(&mut self) -> Result<(), DbError> {
-        while self.busy() {
-            let deadline = self.deadline;
-            tokio::select! {
-                _ = self.next() => {}
-                _ = sleep_until(deadline) => return Err(DbError::CancelTimeout),
-            }
-        }
-        Ok(())
-    }
 }
 
-/// Waits for the next retry tick, or forever without retries.
-async fn retry_tick(retry: &mut Option<tokio::time::Interval>) {
-    match retry {
-        Some(i) => {
-            i.tick().await;
+/// Repeats an interrupt every [`Session::cancel_retry`]: an interrupt sent
+/// before the engine started the statement is lost (SQLite).
+struct Retry(Option<tokio::time::Interval>);
+
+impl Retry {
+    fn every(period: Option<Duration>) -> Self {
+        Retry(period.map(|period| {
+            let mut i = tokio::time::interval(period);
+            i.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            i
+        }))
+    }
+
+    /// Waits for the next tick (the first one is immediate), or forever
+    /// without retries.
+    async fn tick(&mut self) {
+        match &mut self.0 {
+            Some(i) => {
+                i.tick().await;
+            }
+            None => std::future::pending().await,
         }
-        None => std::future::pending().await,
     }
 }
 
@@ -1607,11 +1722,7 @@ impl Statement<'_> {
             quiet: false,
             draining: false,
         };
-        let mut retry = cancels.retry.map(|period| {
-            let mut i = tokio::time::interval(period);
-            i.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            i
-        });
+        let report = self.report();
 
         loop {
             let elapsed = || started.elapsed().saturating_sub(paused_for);
@@ -1621,7 +1732,7 @@ impl Statement<'_> {
                     return self.aborted(abort, p.quiet, res, elapsed(), p.rows_fetched);
                 }
                 if let Err(error) = res {
-                    return self.failed(error, elapsed());
+                    return report.failed(error, elapsed());
                 }
                 p.result = Some(res);
             }
@@ -1683,23 +1794,19 @@ impl Statement<'_> {
             }
 
             let closing = matches!(p.abort, Some(Abort::Close));
-            let interrupting = cancels.requested
+            let interrupting = cancels.requested()
                 && p.abort.is_some()
                 && p.result.is_none()
                 && !p.draining
                 && !self.write_applied(&p);
-            let deadline = cancels.deadline;
+            let deadline = cancels.deadline();
             tokio::select! {
                 biased;
                 // Before the commands: a cancel that completed is no longer
                 // in flight, so a `Cancel` that arrived with its end sends a
                 // new one instead of being dropped.
-                res = cancels.next(), if cancels.busy() => {
-                    if let Err(error) = res {
-                        if p.result.is_none() && !closing {
-                            self.out.emit(SessionEvent::CancelFailed { error });
-                        }
-                    }
+                res = cancels.sent.next(), if cancels.busy() => {
+                    report.cancel_completed(res, p.result.is_some() || closing);
                 }
                 // Disabled once closing: a closed channel would be ready forever.
                 cmd = cmds.recv(), if !closing => match mid_command(cmd, queue) {
@@ -1737,22 +1844,11 @@ impl Statement<'_> {
                 // The cancellation took too long: close the connection rather
                 // than risk it reaching the next statement.
                 _ = sleep_until(deadline), if deadline.is_some() => {
-                    if closing {
-                        return StmtEnd::Stop(RunEnd::Close);
-                    }
-                    if !p.quiet {
-                        self.out.emit(SessionEvent::Failed {
-                            run_id: self.run_id,
-                            index: self.index,
-                            error: DbError::Cancelled,
-                            elapsed: elapsed(),
-                        });
-                    }
-                    return StmtEnd::Stop(RunEnd::Lost(DbError::CancelTimeout));
+                    return report.cancel_timed_out(closing, p.quiet, elapsed());
                 }
                 // An interrupt sent before the engine started the statement is
                 // lost: repeat it until the driver returns.
-                _ = retry_tick(&mut retry), if interrupting => cancels.send(),
+                _ = cancels.retry.tick(), if interrupting => cancels.send(),
                 // With a full first page, keep reading to learn whether more
                 // rows exist (and to drain a write that must finish).
                 msg = recv_sink(&mut p.rx), if p.carry.is_empty()
@@ -1779,21 +1875,12 @@ impl Statement<'_> {
         }
     }
 
-    fn emit_failed(&self, error: DbError, elapsed: Duration) {
-        self.out.emit(SessionEvent::Failed {
+    fn report(&self) -> Report<'_> {
+        Report {
+            out: self.out,
             run_id: self.run_id,
             index: self.index,
-            error,
-            elapsed,
-        });
-    }
-
-    /// Reports a failure, which ends the run (and the worker, when the
-    /// connection was lost).
-    fn failed(&self, error: DbError, elapsed: Duration) -> StmtEnd {
-        let lost = lost::<()>(&Err(error.clone()));
-        self.emit_failed(error, elapsed);
-        StmtEnd::Stop(lost.map_or(RunEnd::Finished, RunEnd::Lost))
+        }
     }
 
     /// Ends a statement whose results were abandoned, reporting its outcome
@@ -1817,16 +1904,11 @@ impl Statement<'_> {
             if quiet {
                 return StmtEnd::Stop(RunEnd::Lost(e));
             }
-            return self.failed(e, elapsed);
+            return self.report().failed(e, elapsed);
         }
         if quiet {
             return next;
         }
-        // A failure ends the run, even one that would have gone on.
-        let after_failure = |next| match next {
-            StmtEnd::Next => StmtEnd::Stop(RunEnd::Finished),
-            stop => stop,
-        };
         let done = |summary| {
             self.out.emit(SessionEvent::Done {
                 run_id: self.run_id,
@@ -1839,23 +1921,18 @@ impl Statement<'_> {
         match res {
             // It completed anyway and had effects (write, DDL, ...): say so.
             Ok(summary) if summary.kind != StatementKind::Select => done(summary),
-            // A genuine error that raced the cancel.
-            Err(error) if error != DbError::Cancelled => {
-                self.emit_failed(error, elapsed);
-                return after_failure(next);
-            }
             // A released query: the rows delivered are its result.
             Ok(summary) if released => done(summary),
-            Err(_) if released && self.kind == StatementKind::Select => done(ExecSummary {
-                kind: StatementKind::Select,
-                rows_affected: None,
-                extra_results: 0,
-            }),
-            // Interrupted, or a query whose remaining rows are dropped.
-            _ => {
-                self.emit_failed(DbError::Cancelled, elapsed);
-                return after_failure(next);
+            Err(DbError::Cancelled) if released && self.kind == StatementKind::Select => {
+                done(ExecSummary {
+                    kind: StatementKind::Select,
+                    rows_affected: None,
+                    extra_results: 0,
+                })
             }
+            // A genuine error that raced the cancel; otherwise interrupted,
+            // or a query whose remaining rows are dropped.
+            res => return self.report().interrupted(res, elapsed, next),
         }
         next
     }
