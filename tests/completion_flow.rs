@@ -9,20 +9,24 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::app::{TestApp, TIMEOUT};
-use crossterm::event::{KeyCode, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyModifiers};
 use databasetui::app::completion::Trigger;
+use databasetui::app::event::AppEvent;
 use databasetui::app::layout::Focus;
 use databasetui::app::App;
 use databasetui::db::testing::{
     register_fake, register_fake_ssh, FakeBehaviour, FakeConnect, FakeExec, FakeServer, FakeSsh,
     FAKE_SSH_PREFIX,
 };
-use databasetui::db::types::DriverKind;
+use databasetui::db::types::{DriverKind, ForeignKey};
 use databasetui::db::worker::MetadataRequest;
 use databasetui::db::DbError;
+use databasetui::editor::completion::CompletionState;
+use databasetui::editor::vim::Mode;
 use databasetui::i18n::{tr, trf, Msg};
 use databasetui::metadata::{LoadState, MetaKey};
 use databasetui::output::RunStatus;
+use databasetui::sql::complete::{ItemKind, MetaStatus};
 use databasetui::sql::Dialect;
 use databasetui::ssh::{HopLabel, PromptRequest};
 use databasetui::ui::modal::Modal;
@@ -1079,4 +1083,596 @@ fn palette_reload_asks_again_what_the_tree_shows() {
     assert_eq!(count(&server, &MetadataRequest::Databases), databases);
     assert_eq!(count(&server, &tables("public")), 2, "one for both");
     assert_eq!(t.screen(), screen);
+}
+
+// ---- Keys, auto-open, accepting and snippets in the editor (design §6.6, §6.7) ----
+
+/// Far enough in the future for any pending auto-open.
+fn later() -> Instant {
+    Instant::now() + Duration::from_secs(10)
+}
+
+/// A fake PostgreSQL server with `orders(id, customer_id, total)` and
+/// `customers(id, name)` in `public`, `orders.customer_id` referencing
+/// `customers.id`.
+fn shop_server(name: &str) -> String {
+    let host = format!("fake://{name}");
+    register_fake(
+        DriverKind::Postgres,
+        FakeBehaviour::new(&host)
+            .columns(
+                "public",
+                "orders",
+                &[("id", "int"), ("customer_id", "int"), ("total", "numeric")],
+            )
+            .columns("public", "customers", &[("id", "int"), ("name", "text")])
+            .foreign_key(ForeignKey {
+                name: Some("orders_customer_fk".into()),
+                from_schema: "public".into(),
+                from_table: "orders".into(),
+                from_columns: vec!["customer_id".into()],
+                to_schema: "public".into(),
+                to_table: "customers".into(),
+                to_columns: vec!["id".into()],
+            }),
+    );
+    host
+}
+
+/// An app whose empty console is on [`shop_server`] `name`, with its
+/// completion metadata loaded.
+fn shop(name: &str) -> TestApp {
+    let host = shop_server(name);
+    let mut t = TestApp::with_connections_toml(&fake_toml("postgres", &host, "none", ""));
+    pick_first(&mut t);
+    wait_loaded(&mut t, &pg_key());
+    assert_eq!(t.app.tabs().active().buffer.text(), "");
+    t
+}
+
+fn text(t: &TestApp) -> String {
+    t.app.tabs().active().buffer.text()
+}
+
+fn list(t: &TestApp) -> Option<&CompletionState> {
+    t.app.tabs().active().completion.as_ref()
+}
+
+fn labels(t: &TestApp) -> Vec<String> {
+    list(t)
+        .map(|l| l.items.iter().map(|i| i.label.clone()).collect())
+        .unwrap_or_default()
+}
+
+fn selected_label(t: &TestApp) -> Option<String> {
+    list(t)
+        .and_then(|l| l.selected_item())
+        .map(|i| i.label.clone())
+}
+
+fn ctrl(t: &mut TestApp, c: char) {
+    t.key(KeyCode::Char(c), KeyModifiers::CONTROL);
+}
+
+fn ctrl_space(t: &mut TestApp) {
+    ctrl(t, ' ');
+}
+
+/// The active tab's snippet placeholders as `(text, active)`.
+fn placeholders(t: &TestApp) -> Vec<(String, bool)> {
+    let tab = t.app.tabs().active();
+    tab.snippet
+        .as_ref()
+        .map(|s| {
+            s.ranges(&tab.buffer)
+                .into_iter()
+                .map(|(r, active)| (tab.buffer.slice_chars(r.start, r.end), active))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn auto_opens_after_delay() {
+    let mut t = shop("auto_opens_after_delay");
+    t.type_str("SELECT * FROM c");
+    let before = Instant::now();
+    t.plain(KeyCode::Char('u'));
+    let after = Instant::now();
+    let due = t
+        .app
+        .tabs()
+        .active()
+        .completion_due
+        .expect("an auto-open due");
+    let delay = Duration::from_millis(60);
+    assert!(due >= before + delay && due <= after + delay, "{due:?}");
+    assert_eq!(t.app.next_wakeup(), Some(due));
+    // The moment the key was typed.
+    let now = due - delay;
+    t.app.poll_timers(now + Duration::from_millis(59));
+    assert!(list(&t).is_none(), "not before the delay");
+    t.app.poll_timers(now + Duration::from_millis(61));
+    assert_eq!(labels(&t).first().map(String::as_str), Some("customers"));
+    assert!(t.app.tabs().active().completion_due.is_none());
+    // Typing with the list open filters it at once.
+    t.plain(KeyCode::Char('s'));
+    assert_eq!(labels(&t).first().map(String::as_str), Some("customers"));
+    assert!(t.app.tabs().active().completion_due.is_none());
+    // A char that is not part of a name closes it and is typed.
+    t.plain(KeyCode::Char(' '));
+    assert!(list(&t).is_none());
+    assert_eq!(text(&t), "SELECT * FROM cus ");
+    // `.` opens it too (after the delay), with the columns.
+    t.type_str(";\nSELECT * FROM orders o WHERE o.");
+    t.app.poll_timers(later());
+    assert!(
+        labels(&t).contains(&"customer_id".to_string()),
+        "{:?}",
+        labels(&t)
+    );
+}
+
+#[test]
+fn paste_and_undo_do_not_open() {
+    let mut t = shop("paste_and_undo_do_not_open");
+    t.send(AppEvent::Input(Event::Paste("SELECT * FROM cu".into())));
+    assert!(t.app.tabs().active().completion_due.is_none());
+    t.app.poll_timers(later());
+    assert!(list(&t).is_none(), "a paste does not open");
+    // Undo, redo and moves cancel what typing asked for.
+    for (code, mods) in [
+        (KeyCode::Char('z'), KeyModifiers::CONTROL),
+        (KeyCode::Char('y'), KeyModifiers::CONTROL),
+        (KeyCode::Left, KeyModifiers::NONE),
+        (KeyCode::Backspace, KeyModifiers::NONE),
+    ] {
+        t.plain(KeyCode::Char('s'));
+        assert!(t.app.tabs().active().completion_due.is_some());
+        t.key(code, mods);
+        assert!(
+            t.app.tabs().active().completion_due.is_none(),
+            "{code:?} {mods:?}"
+        );
+        t.app.poll_timers(later());
+        assert!(list(&t).is_none(), "{code:?} {mods:?}");
+    }
+    assert_eq!(t.app.next_wakeup(), None);
+}
+
+#[test]
+fn enter_accepts_tab_replaces_word() {
+    let mut t = shop("enter_accepts_tab_replaces_word");
+    t.type_str("SELECT customer FROM orders");
+    t.plain(KeyCode::Home);
+    for _ in 0.."SELECT cust".len() {
+        t.plain(KeyCode::Right);
+    }
+    ctrl_space(&mut t);
+    assert_eq!(selected_label(&t).as_deref(), Some("customer_id"));
+    t.plain(KeyCode::Tab);
+    assert_eq!(text(&t), "SELECT customer_id FROM orders");
+    assert!(list(&t).is_none());
+    // `Enter` replaces the prefix only.
+    t.key(KeyCode::End, KeyModifiers::CONTROL);
+    t.type_str(" WHERE cu");
+    ctrl_space(&mut t);
+    assert_eq!(selected_label(&t).as_deref(), Some("customer_id"));
+    t.plain(KeyCode::Enter);
+    assert_eq!(text(&t), "SELECT customer_id FROM orders WHERE customer_id");
+    assert!(list(&t).is_none());
+    assert!(t.app.tabs().active().completion_due.is_none());
+    // Accepting is an undo step of its own.
+    ctrl(&mut t, 'z');
+    assert_eq!(text(&t), "SELECT customer_id FROM orders WHERE cu");
+    ctrl(&mut t, 'y');
+    // With the list closed, `Enter` breaks the line.
+    t.plain(KeyCode::Enter);
+    assert_eq!(
+        text(&t),
+        "SELECT customer_id FROM orders WHERE customer_id\n"
+    );
+    assert!(list(&t).is_none());
+}
+
+#[test]
+fn esc_closes_list_only() {
+    let mut t = shop("esc_closes_list_only");
+    t.type_str("SELECT * FROM cu");
+    t.app.poll_timers(later());
+    assert!(list(&t).is_some());
+    t.plain(KeyCode::Esc);
+    assert!(list(&t).is_none());
+    assert_eq!(text(&t), "SELECT * FROM cu");
+    assert_eq!(t.app.focus(), Focus::Editor);
+    assert!(t.app.modal().is_none());
+    // Moving closes it too, and moves.
+    ctrl_space(&mut t);
+    assert!(list(&t).is_some());
+    t.plain(KeyCode::Left);
+    assert!(list(&t).is_none());
+    assert_eq!(t.app.tabs().active().buffer.cursor().col, 15);
+}
+
+#[test]
+fn ctrl_p_is_palette_when_closed() {
+    let mut t = shop("ctrl_p_is_palette_when_closed");
+    t.type_str("SELECT * FROM ");
+    ctrl_space(&mut t);
+    let n = labels(&t).len();
+    assert!(n > 1, "{:?}", labels(&t));
+    assert_eq!(list(&t).unwrap().selected, 0);
+    // Open: Ctrl+P and Ctrl+N walk the list (wrapping), as the arrows do.
+    ctrl(&mut t, 'p');
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    assert_eq!(list(&t).unwrap().selected, n - 1);
+    ctrl(&mut t, 'n');
+    assert_eq!(list(&t).unwrap().selected, 0);
+    t.plain(KeyCode::Down);
+    assert_eq!(list(&t).unwrap().selected, 1);
+    t.plain(KeyCode::Up);
+    assert_eq!(list(&t).unwrap().selected, 0);
+    // Ctrl+E closes it; closed, Ctrl+P is the palette again.
+    ctrl(&mut t, 'e');
+    assert!(list(&t).is_none());
+    ctrl(&mut t, 'p');
+    assert!(matches!(t.app.modal(), Some(Modal::Palette(_))));
+}
+
+#[test]
+fn join_clause_accepted() {
+    let mut t = shop("join_clause_accepted");
+    t.type_str("SELECT * FROM orders o JOIN ");
+    ctrl_space(&mut t);
+    let first = list(&t)
+        .and_then(|l| l.items.first())
+        .cloned()
+        .expect("items");
+    assert_eq!(first.kind, ItemKind::Join, "{:?}", labels(&t));
+    t.plain(KeyCode::Enter);
+    assert_eq!(
+        text(&t),
+        "SELECT * FROM orders o JOIN customers c ON c.id = o.customer_id"
+    );
+}
+
+#[test]
+fn snippet_prefix_tab_expands_and_navigates() {
+    let mut t = TestApp::new();
+    t.type_str("sel");
+    t.plain(KeyCode::Tab);
+    assert_eq!(text(&t), "SELECT *\nFROM table;");
+    let buf = &t.app.tabs().active().buffer;
+    assert_eq!(buf.selected_text().as_deref(), Some("table"));
+    assert_eq!(
+        placeholders(&t),
+        vec![("*".to_string(), false), ("table".to_string(), true)]
+    );
+    t.type_str("users");
+    assert_eq!(text(&t), "SELECT *\nFROM users;");
+    t.plain(KeyCode::Tab);
+    assert_eq!(
+        t.app.tabs().active().buffer.selected_text().as_deref(),
+        Some("*")
+    );
+    // Shift+Tab goes back, Tab forth again.
+    t.key(KeyCode::BackTab, KeyModifiers::SHIFT);
+    assert_eq!(
+        t.app.tabs().active().buffer.selected_text().as_deref(),
+        Some("users")
+    );
+    t.plain(KeyCode::Tab);
+    t.type_str("id");
+    t.plain(KeyCode::Tab);
+    assert_eq!(text(&t), "SELECT id\nFROM users;");
+    assert!(t.app.tabs().active().snippet.is_none(), "the session ended");
+    // The cursor is at `$0`, before the `;`.
+    assert_eq!(t.app.tabs().active().buffer.cursor().col, 10);
+    // A Tab after a word that is no prefix indents, as before.
+    t.key(KeyCode::End, KeyModifiers::CONTROL);
+    t.type_str("\nfoo");
+    t.plain(KeyCode::Tab);
+    assert_eq!(text(&t), "SELECT id\nFROM users;\nfoo ");
+}
+
+#[test]
+fn snippet_session_ends_on_esc_and_tab_switch() {
+    let mut t = TestApp::new();
+    t.type_str("sel");
+    t.plain(KeyCode::Tab);
+    assert!(t.app.tabs().active().snippet.is_some());
+    t.plain(KeyCode::Esc);
+    assert!(t.app.tabs().active().snippet.is_none());
+    assert_eq!(text(&t), "SELECT *\nFROM table;");
+    // The expansion is one undo step.
+    ctrl(&mut t, 'z');
+    assert_eq!(text(&t), "sel");
+    t.plain(KeyCode::Tab);
+    assert!(t.app.tabs().active().snippet.is_some());
+    let first = t.app.tabs().active().id;
+    ctrl(&mut t, 't');
+    assert_ne!(t.app.tabs().active().id, first);
+    let old = t.app.tabs().iter().find(|tab| tab.id == first).unwrap();
+    assert!(old.snippet.is_none(), "switching tabs ends it");
+    assert_eq!(old.buffer.text(), "SELECT *\nFROM table;");
+    assert!(!old.buffer.in_group(), "its undo group is closed");
+    // The cursor leaving the snippet ends it too.
+    t.type_str("\nsel");
+    t.plain(KeyCode::Tab);
+    t.key(KeyCode::Home, KeyModifiers::CONTROL);
+    assert!(t.app.tabs().active().snippet.is_none());
+}
+
+#[test]
+fn list_tab_inside_snippet_accepts_item() {
+    let mut t = shop("list_tab_inside_snippet_accepts_item");
+    t.type_str("sel");
+    t.plain(KeyCode::Tab);
+    t.type_str("cu");
+    t.app.poll_timers(later());
+    assert_eq!(selected_label(&t).as_deref(), Some("customers"));
+    // Esc closes only the list: the session goes on.
+    t.plain(KeyCode::Esc);
+    assert!(list(&t).is_none());
+    assert!(t.app.tabs().active().snippet.is_some());
+    ctrl_space(&mut t);
+    t.plain(KeyCode::Tab);
+    assert_eq!(text(&t), "SELECT *\nFROM customers;");
+    assert!(list(&t).is_none());
+    assert_eq!(
+        placeholders(&t),
+        vec![("*".to_string(), false), ("customers".to_string(), true)]
+    );
+    t.plain(KeyCode::Tab);
+    assert_eq!(
+        t.app.tabs().active().buffer.selected_text().as_deref(),
+        Some("*")
+    );
+    assert!(t.app.tabs().active().snippet.is_some());
+}
+
+#[test]
+fn list_closes_on_tab_switch_and_focus() {
+    let mut t = shop("list_closes_on_tab_switch_and_focus");
+    t.type_str("SELECT * FROM cu");
+    t.app.poll_timers(later());
+    assert!(list(&t).is_some());
+    let first = t.app.tabs().active().id;
+    ctrl(&mut t, 't');
+    let old = t.app.tabs().iter().find(|tab| tab.id == first).unwrap();
+    assert!(old.completion.is_none());
+    t.key(KeyCode::PageUp, KeyModifiers::CONTROL);
+    assert_eq!(t.app.tabs().active().id, first);
+    assert!(list(&t).is_none(), "coming back does not reopen it");
+    // The focus leaving the editor.
+    ctrl_space(&mut t);
+    assert!(list(&t).is_some());
+    t.key(KeyCode::Char('2'), KeyModifiers::ALT);
+    assert_eq!(t.app.focus(), Focus::Databases);
+    assert!(list(&t).is_none());
+    t.key(KeyCode::Right, KeyModifiers::ALT);
+    assert_eq!(t.app.focus(), Focus::Editor);
+    // A modal.
+    ctrl_space(&mut t);
+    assert!(list(&t).is_some());
+    t.plain(KeyCode::F(12));
+    assert!(matches!(t.app.modal(), Some(Modal::Help { .. })));
+    assert!(list(&t).is_none());
+    // A pending auto-open of a tab left behind never fires.
+    t.plain(KeyCode::Esc);
+    t.plain(KeyCode::Char('s'));
+    ctrl(&mut t, 't');
+    t.key(KeyCode::PageUp, KeyModifiers::CONTROL);
+    t.app.poll_timers(later());
+    assert!(list(&t).is_none());
+}
+
+#[test]
+fn needs_login_footer_and_ctrl_space_asks() {
+    let host = "fake://needs_login_footer_and_ctrl_space_asks";
+    let server = register_fake(
+        DriverKind::Postgres,
+        FakeBehaviour::new(host)
+            .password("ok")
+            .columns("public", "users", &[("id", "int")]),
+    );
+    let mut t = restored(&fake_toml("postgres", host, "keyring", ""));
+    let key = pg_key();
+    t.pump_until("the quiet load to give up", TIMEOUT, |a| {
+        a.completion_search_path_state(&key) == Some(&LoadState::NeedsLogin)
+    });
+    t.key(KeyCode::End, KeyModifiers::CONTROL);
+    t.type_str(";");
+    t.plain(KeyCode::Enter);
+    t.type_str("select co");
+    t.app.poll_timers(later());
+    let state = list(&t).expect("the list opened");
+    assert_eq!(state.status, MetaStatus::NeedsLogin);
+    let screen = t.screen();
+    assert!(screen.contains(tr(Msg::CompletionNeedsLogin)), "{screen}");
+    assert!(t.app.modal().is_none());
+    // The real key: Ctrl+Space asks for the password.
+    ctrl_space(&mut t);
+    t.pump_until("the password dialog", TIMEOUT, |a| {
+        matches!(a.modal(), Some(Modal::Password { .. }))
+    });
+    assert!(list(&t).is_none(), "a modal closes the list");
+    t.type_str("ok");
+    t.plain(KeyCode::Enter);
+    t.pump_until("the schema", TIMEOUT, |a| loaded(a, &key, "public"));
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    assert_eq!(text(&t), "select 1;\nselect co");
+    assert!(server.connections() >= 1);
+    // Now the columns are there.
+    t.plain(KeyCode::Backspace);
+    t.plain(KeyCode::Backspace);
+    t.type_str("* from users where i");
+    ctrl_space(&mut t);
+    assert_eq!(list(&t).map(|l| l.status), Some(MetaStatus::Ready));
+    assert_eq!(selected_label(&t).as_deref(), Some("id"));
+}
+
+#[test]
+fn list_refreshes_when_metadata_arrives() {
+    let host = "fake://list_refreshes_when_metadata_arrives";
+    let hold = Arc::new(Notify::new());
+    let server = register_fake(
+        DriverKind::Postgres,
+        FakeBehaviour::new(host).meta_hold(hold.clone()).columns(
+            "public",
+            "users",
+            &[("id", "int")],
+        ),
+    );
+    let mut t = restored(&fake_toml("postgres", host, "none", ""));
+    let key = pg_key();
+    t.pump_until("the search path asked", TIMEOUT, |_| {
+        server
+            .metadata_requests()
+            .contains(&MetadataRequest::SearchPath)
+    });
+    t.key(KeyCode::End, KeyModifiers::CONTROL);
+    t.type_str(";\nselect * from users where i");
+    ctrl_space(&mut t);
+    assert_eq!(list(&t).map(|l| l.status), Some(MetaStatus::Loading));
+    assert!(!labels(&t).contains(&"id".to_string()));
+    let selected = selected_label(&t);
+    assert!(selected.is_some());
+    let deadline = Instant::now() + TIMEOUT;
+    while !loaded(&t.app, &key, "public") {
+        assert!(Instant::now() < deadline, "timed out loading");
+        hold.notify_one();
+        t.pump_for(Duration::from_millis(20));
+    }
+    // The open list took the new items, without a key, keeping the item
+    // selected.
+    assert_eq!(list(&t).map(|l| l.status), Some(MetaStatus::Ready));
+    assert_eq!(labels(&t).first().map(String::as_str), Some("id"));
+    assert_eq!(selected_label(&t), selected);
+    // Typing selects the best item again.
+    t.plain(KeyCode::Char('d'));
+    assert_eq!(selected_label(&t).as_deref(), Some("id"));
+}
+
+#[test]
+fn ctrl_space_without_suggestions_shows_it_briefly() {
+    let mut t = shop("ctrl_space_without_suggestions_shows_it_briefly");
+    t.type_str("SELECT 'zzz");
+    t.app.poll_timers(later());
+    assert!(list(&t).is_none(), "nothing opens inside a string");
+    ctrl_space(&mut t);
+    let until = list(&t)
+        .and_then(|l| l.empty_until)
+        .expect("no suggestions");
+    assert!(labels(&t).is_empty());
+    assert!(t.screen().contains(tr(Msg::CompletionNoSuggestions)));
+    assert_eq!(t.app.next_wakeup(), Some(until));
+    t.app.poll_timers(until + Duration::from_millis(1));
+    assert!(list(&t).is_none());
+}
+
+#[test]
+fn completion_popup_in_editor() {
+    let mut t = shop("completion_popup_in_editor");
+    t.type_str("SELECT * FROM orders o WHERE o.");
+    ctrl_space(&mut t);
+    assert!(list(&t).is_some());
+    let screen = t.screen_sized(100, 30);
+    insta::assert_snapshot!(screen);
+}
+
+// ---- vim (design §6.6; Review Focus 5) ----
+
+/// A vim app on the SQLite fixture (`customers`, `five`, `n`), its
+/// completion metadata loaded.
+fn vim_fixture() -> TestApp {
+    let mut t = TestApp::vim();
+    t.pick_connection();
+    wait_loaded(&mut t, &MetaKey::new("c1", None));
+    t
+}
+
+fn vim_mode(t: &TestApp) -> Mode {
+    t.app.tabs().active().vim.mode()
+}
+
+#[test]
+fn vim_keys_follow_design() {
+    let mut t = vim_fixture();
+    t.keys("iSELECT * FROM cu");
+    t.app.poll_timers(later());
+    assert_eq!(selected_label(&t).as_deref(), Some("customers"));
+    // The first Esc closes only the list; the second leaves insert.
+    t.keys("<Esc>");
+    assert!(list(&t).is_none());
+    assert_eq!(vim_mode(&t), Mode::Insert);
+    t.keys("<Esc>");
+    assert_eq!(vim_mode(&t), Mode::Normal);
+    assert_eq!(text(&t), "SELECT * FROM cu");
+    // Ctrl+N with the list closed opens it; Ctrl+N/Ctrl+P walk it.
+    t.keys("A<BS><BS><C-n>");
+    let n = labels(&t).len();
+    assert!(n > 2, "{:?}", labels(&t));
+    assert_eq!(list(&t).unwrap().selected, 0);
+    t.keys("<C-n>");
+    assert_eq!(list(&t).unwrap().selected, 1);
+    t.keys("<C-p><C-p>");
+    assert_eq!(list(&t).unwrap().selected, n - 1);
+    // Ctrl+E closes it and stays in insert.
+    t.keys("<C-e>");
+    assert!(list(&t).is_none());
+    assert_eq!(vim_mode(&t), Mode::Insert);
+    assert!(t.app.modal().is_none());
+    // Ctrl+P with the list closed opens it too; Ctrl+Y accepts.
+    t.keys("<C-p>");
+    assert!(t.app.modal().is_none());
+    assert_eq!(selected_label(&t).as_deref(), Some("customers"));
+    t.keys("<C-y>");
+    assert_eq!(text(&t), "SELECT * FROM customers");
+    assert!(list(&t).is_none());
+    assert_eq!(vim_mode(&t), Mode::Insert);
+    // With the list closed, Enter breaks the line.
+    t.keys("<CR>");
+    assert_eq!(text(&t), "SELECT * FROM customers\n");
+    // Ctrl+Space opens it in insert.
+    t.keys("WHERE na<C-Space>");
+    assert_eq!(selected_label(&t).as_deref(), Some("name"));
+    t.keys("<Esc><Esc>");
+    assert_eq!(vim_mode(&t), Mode::Normal);
+    // Normal mode: Ctrl+P is the palette.
+    t.keys("<C-p>");
+    assert!(matches!(t.app.modal(), Some(Modal::Palette(_))));
+}
+
+#[test]
+fn vim_dot_repeats_accepted_item_and_snippet() {
+    let mut t = vim_fixture();
+    t.keys("iselect * from foo, bar<Esc>");
+    let original = text(&t);
+    t.keys("/foo<CR>ciwcu");
+    t.app.poll_timers(later());
+    assert_eq!(selected_label(&t).as_deref(), Some("customers"));
+    t.keys("<CR><Esc>");
+    assert_eq!(text(&t), "select * from customers, bar");
+    t.keys("/bar<CR>.");
+    assert_eq!(text(&t), "select * from customers, customers");
+    // `u` undoes the `.`, then the whole first insert, item included.
+    t.keys("u");
+    assert_eq!(text(&t), "select * from customers, bar");
+    t.keys("u");
+    assert_eq!(text(&t), original);
+    // A snippet: its final text is what `.` puts in again.
+    t.keys("osel<Tab>users<Tab><Esc>");
+    assert_eq!(text(&t), format!("{original}\nSELECT *\nFROM users;"));
+    assert!(t.app.tabs().active().snippet.is_none());
+    assert_eq!(vim_mode(&t), Mode::Normal);
+    t.keys("G.");
+    assert_eq!(
+        text(&t),
+        format!("{original}\nSELECT *\nFROM users;\nSELECT *\nFROM users;")
+    );
+    t.keys("u");
+    assert_eq!(text(&t), format!("{original}\nSELECT *\nFROM users;"));
+    t.keys("u");
+    assert_eq!(text(&t), original);
 }

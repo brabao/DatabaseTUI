@@ -21,9 +21,20 @@ impl App {
     }
 
     /// Switches the key scheme for this run (`config.toml` is never
-    /// written). Every tab goes back to normal mode: an insert in progress
-    /// ends as one undo step and selections (visual ones too) are dropped.
+    /// written). Every tab goes back to normal mode: a snippet being filled
+    /// in ends, an insert in progress ends as one undo step and selections
+    /// (visual ones too) are dropped.
     pub fn set_keymap(&mut self, k: Keymap) {
+        // A snippet being filled in ends first (with vim, recorded in its
+        // insert), and lists close.
+        let ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        for id in ids {
+            self.end_snippet(id);
+            if let Some(tab) = self.tabs.get_mut(id) {
+                tab.completion = None;
+                tab.completion_due = None;
+            }
+        }
         for tab in self.tabs.iter_mut() {
             tab.vim.reset(&mut self.vim, &mut tab.buffer);
         }

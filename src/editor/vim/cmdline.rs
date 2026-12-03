@@ -6,7 +6,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use super::{is_escape, Vim, VimContext, VimOutcome, VimShared};
+use super::{is_escape, RecKey, Vim, VimContext, VimOutcome, VimShared};
 use crate::editor::buffer::Buffer;
 
 /// The state of the command line being typed: `:`, `/` or `?`, and its
@@ -113,7 +113,7 @@ impl Vim {
         for c in text.chars().filter(|c| !matches!(c, '\n' | '\r')) {
             line.text.push(c);
             if let Some(r) = self.rec.as_mut() {
-                r.keys.push(KeyEvent::from(KeyCode::Char(c)));
+                r.keys.push(RecKey::Key(KeyEvent::from(KeyCode::Char(c))));
             }
         }
     }

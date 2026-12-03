@@ -33,6 +33,17 @@ fn palette(t: &mut TestApp, title: Msg) {
     assert!(t.app.modal().is_none());
 }
 
+/// Switches the keymap as the palette's "Toggle standard/vim keymap"
+/// does, for a test in vim's insert mode, where `Ctrl+P` opens the
+/// completion list instead of the palette (design §6.6 of M6).
+fn toggle_in_insert(t: &mut TestApp) {
+    let next = match t.app.keymap() {
+        Keymap::Standard => Keymap::Vim,
+        Keymap::Vim => Keymap::Standard,
+    };
+    t.app.set_keymap(next);
+}
+
 #[test]
 fn config_vim_starts_in_normal() {
     let mut t = TestApp::vim();
@@ -137,7 +148,7 @@ fn toggle_mid_insert_closes_group() {
     let mut t = TestApp::vim();
     t.keys("iab");
     assert_eq!(mode(&t), Mode::Insert);
-    palette(&mut t, Msg::KeyToggleKeymap);
+    toggle_in_insert(&mut t);
     assert_eq!(t.app.keymap(), Keymap::Standard);
     assert!(!t.app.tabs().active().buffer.in_group());
     // Typing in the standard keymap is a step of its own.
@@ -153,7 +164,7 @@ fn toggle_puts_every_tab_in_normal() {
     let mut t = TestApp::vim();
     t.keys("ia<C-t>ib");
     assert_eq!(t.app.tabs().len(), 2);
-    palette(&mut t, Msg::KeyToggleKeymap);
+    toggle_in_insert(&mut t);
     palette(&mut t, Msg::KeyToggleKeymap);
     assert_eq!(t.app.keymap(), Keymap::Vim);
     for tab in t.app.tabs().iter() {
@@ -357,7 +368,7 @@ fn keymap_toggle_in_block_mode() {
     t.keys("ia<CR>b<Esc>gg<C-v>jI");
     assert_eq!(mode(&t), Mode::Insert);
     t.keys("-");
-    palette(&mut t, Msg::KeyToggleKeymap);
+    toggle_in_insert(&mut t);
     assert_eq!(t.app.keymap(), Keymap::Standard);
     // The insert ends as `Esc` would, without replicating half-way.
     assert_eq!(text(&t), "-a\nb");

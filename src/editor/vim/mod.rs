@@ -213,13 +213,36 @@ pub struct VimShared {
     hlsearch: bool,
 }
 
+/// One step of a recorded change: a key, or an edit the app made in an
+/// insert on its own (an accepted completion item, a filled-in snippet),
+/// which `.` makes again as it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecKey {
+    /// A key, replayed through the engine.
+    Key(KeyEvent),
+    /// An edit at the cursor: on replay, `before` chars before the cursor
+    /// and `after` chars after it are replaced with `text`, and the cursor
+    /// goes `cursor` chars into `text`.
+    Edit {
+        /// Chars removed before the cursor.
+        before: usize,
+        /// Chars removed after the cursor.
+        after: usize,
+        /// The text put in their place.
+        text: String,
+        /// The cursor's offset in `text`, in chars.
+        cursor: usize,
+    },
+}
+
 /// A change `.` repeats: the keys of the command (and of the insert it
-/// opened, up to its `Esc`) without the count, and the count apart, so that
-/// `{n}.` can replace it. A change made in visual mode keeps the keys from
-/// its operator on, and the shape of the selection it acted on.
+/// opened, up to its `Esc`, with the edits the app recorded in it) without
+/// the count, and the count apart, so that `{n}.` can replace it. A change
+/// made in visual mode keeps the keys from its operator on, and the shape
+/// of the selection it acted on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Change {
-    keys: Vec<KeyEvent>,
+    keys: Vec<RecKey>,
     count: Option<usize>,
     visual: Option<VisualShape>,
 }
@@ -237,8 +260,9 @@ impl From<Recording> for Change {
 /// The command being recorded as a possible [`Change`].
 #[derive(Debug, Clone)]
 struct Recording {
-    /// The keys typed since the command started, its count digits left out.
-    keys: Vec<KeyEvent>,
+    /// The keys typed since the command started, its count digits left out,
+    /// and the edits recorded in its insert.
+    keys: Vec<RecKey>,
     /// The count the command took.
     count: Option<usize>,
     /// The buffer's version when the command started.
@@ -286,6 +310,8 @@ pub struct Vim {
     group_open: bool,
     /// The command being typed, recorded for `.`.
     rec: Option<Recording>,
+    /// Keys and edits are not recorded (see [`Vim::set_recording_paused`]).
+    rec_paused: bool,
     /// `.` is replaying the last change: keys are not recorded, and `p`/`P`
     /// read the register at once.
     replaying: bool,
@@ -532,10 +558,12 @@ impl Vim {
             buf.insert_str(text);
             // `.` types it again (a line break as a char: no indentation
             // added, as in the paste).
-            if let Some(r) = self.rec.as_mut() {
+            if let Some(r) = self.rec.as_mut().filter(|_| !self.rec_paused) {
                 let text = text.replace("\r\n", "\n").replace('\r', "\n");
-                r.keys
-                    .extend(text.chars().map(|c| KeyEvent::from(KeyCode::Char(c))));
+                r.keys.extend(
+                    text.chars()
+                        .map(|c| RecKey::Key(KeyEvent::from(KeyCode::Char(c)))),
+                );
             }
             return;
         }
@@ -548,6 +576,36 @@ impl Vim {
         self.change(buf, |buf| {
             ops::put(buf, text, RegisterKind::Char, true, 1);
         });
+    }
+
+    /// Records, in the insert being typed, an edit the app made at the
+    /// cursor itself (an accepted completion item, a snippet once filled
+    /// in): `before` chars before the cursor and `after` chars after it
+    /// were replaced with `text`, the cursor left `cursor` chars into it.
+    /// `.` makes the same edit again at its cursor (see [`RecKey::Edit`]).
+    /// Nothing is recorded outside an insert, while `.` replays, or while
+    /// recording is paused.
+    pub fn record_edit(&mut self, before: usize, after: usize, text: &str, cursor: usize) {
+        if self.replaying || self.rec_paused || self.mode != Mode::Insert {
+            return;
+        }
+        if let Some(r) = self.rec.as_mut() {
+            r.keys.push(RecKey::Edit {
+                before,
+                after,
+                text: text.to_string(),
+                cursor,
+            });
+        }
+    }
+
+    /// Pauses (or resumes) the recording of the insert being typed: while
+    /// paused, its keys and edits are not part of the change `.` repeats.
+    /// The app pauses it while a snippet is filled in, then records the
+    /// snippet's final text as one [`Vim::record_edit`]. The next command
+    /// typed in normal mode records again in any case.
+    pub fn set_recording_paused(&mut self, paused: bool) {
+        self.rec_paused = paused;
     }
 
     /// Applies `key` to `buf`. `sh` is the state shared with the other
@@ -569,6 +627,8 @@ impl Vim {
         // In visual mode only the command typed on the selection is kept
         // (never `v` or the motions), with the selection's shape.
         if self.mode != Mode::Insert && self.idle() {
+            // A pause belongs to the insert it was asked in.
+            self.rec_paused = false;
             self.rec = Some(Recording {
                 keys: Vec::new(),
                 count: None,
@@ -577,12 +637,16 @@ impl Vim {
                 visual: self.visual_shape(buf),
             });
         }
-        if let Some(r) = self.rec.as_mut() {
-            r.keys.push(key);
-        }
+        let pushed = match self.rec.as_mut().filter(|_| !self.rec_paused) {
+            Some(r) => {
+                r.keys.push(RecKey::Key(key));
+                true
+            }
+            None => false,
+        };
         let out = self.dispatch(sh, buf, key, cx);
         // A key left to the app (by the command line) is no part of it.
-        if out == VimOutcome::NotHandled {
+        if out == VimOutcome::NotHandled && pushed {
             if let Some(r) = self.rec.as_mut() {
                 r.keys.pop();
             }
@@ -670,8 +734,19 @@ impl Vim {
         }
         self.count = change.count;
         let mut out = VimOutcome::Handled;
-        for (i, &key) in change.keys.iter().enumerate() {
-            let o = self.handle_key(sh, buf, key, cx);
+        for (i, step) in change.keys.iter().enumerate() {
+            let o = match step {
+                RecKey::Key(key) => self.handle_key(sh, buf, *key, cx),
+                RecKey::Edit {
+                    before,
+                    after,
+                    text,
+                    cursor,
+                } => {
+                    replay_edit(buf, *before, *after, text, *cursor);
+                    VimOutcome::Handled
+                }
+            };
             // The clipboard must follow the register; other outcomes are
             // messages, the last one shown.
             if !matches!(o, VimOutcome::Handled | VimOutcome::NotHandled)
@@ -829,7 +904,7 @@ impl Vim {
                     self.count = Some(n);
                 }
                 // The count is kept apart from the keys `.` replays.
-                if let Some(r) = self.rec.as_mut() {
+                if let Some(r) = self.rec.as_mut().filter(|_| !self.rec_paused) {
                     r.keys.pop();
                 }
                 self.pending.push(key);
@@ -1529,6 +1604,22 @@ fn motion_for(key: &KeyEvent) -> Option<M> {
         KeyCode::Char('#') if plain => M::Hash,
         _ => return None,
     })
+}
+
+/// Makes a recorded [`RecKey::Edit`] again at the cursor: `before` chars
+/// before it and `after` chars after it (as many as there are) become
+/// `text`, and the cursor goes `cursor` chars into it.
+fn replay_edit(buf: &mut Buffer, before: usize, after: usize, text: &str, cursor: usize) {
+    buf.clear_selection();
+    let at = buf.char_index(buf.cursor());
+    let start = at.saturating_sub(before);
+    let end = at.saturating_add(after).min(buf.len_chars());
+    let cursor = start + cursor.min(text.chars().count());
+    if start == end && text.is_empty() {
+        buf.set_cursor(buf.pos_at_char(cursor));
+        return;
+    }
+    buf.replace_chars(start, end, text, cursor);
 }
 
 /// At the end of a counted insert: puts the text typed `count - 1` more

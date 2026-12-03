@@ -1083,7 +1083,7 @@ fn dot_repeat_recording() {
     // Counts are not part of the keys: `.` takes the count apart.
     feed(&mut vim, &mut sh, &mut buf, "2d1l");
     let change = sh.last_change.clone().map(|c| (c.keys, c.count));
-    assert_eq!(change, Some((keys("dl"), Some(2))));
+    assert_eq!(change, Some((rec(keys("dl")), Some(2))));
     // An insert is recorded up to its Esc, a terminal paste in it too.
     feed(&mut vim, &mut sh, &mut buf, "ix");
     vim.paste_text(&mut buf, "y\r\nz");
@@ -1093,7 +1093,7 @@ fn dot_repeat_recording() {
     want.extend(keys("y").into_iter().chain(keys("z")));
     want.insert(3, KeyEvent::from(KeyCode::Char('\n')));
     want.extend(keys("<Esc>"));
-    assert_eq!(change, Some((want, None)));
+    assert_eq!(change, Some((rec(want), None)));
     // A command left half typed and `reset` record nothing; an insert
     // ended by `reset` is the last change, as any insert left in vim.
     feed(&mut vim, &mut sh, &mut buf, "d");
@@ -1101,10 +1101,16 @@ fn dot_repeat_recording() {
     assert_eq!(sh.last_change.as_ref().map(|c| c.keys.len()), Some(6));
     feed(&mut vim, &mut sh, &mut buf, "ixx");
     vim.reset(&mut sh, &mut buf);
-    assert_eq!(sh.last_change.clone().map(|c| c.keys), Some(keys("ixx")));
+    assert_eq!(
+        sh.last_change.clone().map(|c| c.keys),
+        Some(rec(keys("ixx")))
+    );
     // `.` itself, `u` and `Ctrl+r` never become the last change.
     feed(&mut vim, &mut sh, &mut buf, ".u<C-r>");
-    assert_eq!(sh.last_change.clone().map(|c| c.keys), Some(keys("ixx")));
+    assert_eq!(
+        sh.last_change.clone().map(|c| c.keys),
+        Some(rec(keys("ixx")))
+    );
 }
 
 #[test]
@@ -1496,7 +1502,7 @@ fn visual_dot_records_from_the_operator() {
     // shape of the region taken before it.
     feed(&mut vim, &mut sh, &mut buf, "vlld");
     let change = sh.last_change.clone().expect("change");
-    assert_eq!(change.keys, keys("d"));
+    assert_eq!(change.keys, rec(keys("d")));
     assert_eq!(
         change.visual,
         Some(VisualShape {
@@ -1508,7 +1514,7 @@ fn visual_dot_records_from_the_operator() {
     feed(&mut vim, &mut sh, &mut buf, "Vc");
     feed(&mut vim, &mut sh, &mut buf, "xy<Esc>");
     let change = sh.last_change.clone().expect("change");
-    assert_eq!(change.keys, keys("cxy<Esc>"));
+    assert_eq!(change.keys, rec(keys("cxy<Esc>")));
     assert_eq!(
         change.visual,
         Some(VisualShape {
@@ -1522,7 +1528,7 @@ fn visual_dot_records_from_the_operator() {
     feed(&mut vim, &mut sh, &mut buf, "vl<Esc>");
     assert_eq!(
         sh.last_change.clone().map(|c| c.keys),
-        Some(keys("cxy<Esc>"))
+        Some(rec(keys("cxy<Esc>")))
     );
     // Multi-line charwise: the end column; `$`: to the end of the line.
     let (_, _, _) = run_with(&mut sh, "|ab\ncd\nef", "vjjld");
@@ -1558,7 +1564,10 @@ fn reset_commits_an_insert_for_dot() {
     let mut vim = Vim::default();
     feed(&mut vim, &mut sh, &mut buf, "ix");
     vim.reset(&mut sh, &mut buf);
-    assert_eq!(sh.last_change.clone().map(|c| c.keys), Some(keys("ix")));
+    assert_eq!(
+        sh.last_change.clone().map(|c| c.keys),
+        Some(rec(keys("ix")))
+    );
     feed(&mut vim, &mut sh, &mut buf, "l.");
     assert_eq!(marked(&buf), "x|xa");
     // A reset in visual mode leaves it, keeping the selection for `gv`.
@@ -2205,7 +2214,7 @@ fn block_dot_records_the_shape() {
     let mut sh = VimShared::default();
     run_with(&mut sh, "|abc\nabc\nabc", "<C-v>jjlIx<Esc>");
     let change = sh.last_change.clone().expect("change");
-    assert_eq!(change.keys, keys("Ix<Esc>"));
+    assert_eq!(change.keys, rec(keys("Ix<Esc>")));
     assert_eq!(
         change.visual,
         Some(VisualShape {
@@ -2773,4 +2782,74 @@ fn ex_substitute_is_one_undo_step_and_sets_the_search() {
     feed(&mut vim, &mut sh, &mut buf, ":s/z/y/<CR>");
     assert_eq!(buf.version(), v);
     assert!(!buf.in_group());
+}
+
+#[test]
+fn rec_key_edit_replays() {
+    let mut buf = buffer("|foo bar");
+    let mut sh = VimShared::default();
+    let mut vim = Vim::default();
+    // An item accepted in an insert (`cu` → `customers`): the app edits the
+    // buffer and records the edit.
+    feed(&mut vim, &mut sh, &mut buf, "ciwcu");
+    buf.replace_chars(0, 2, "customers", 9);
+    vim.record_edit(2, 0, "customers", 9);
+    feed(&mut vim, &mut sh, &mut buf, "<Esc>");
+    assert_eq!(marked(&buf), "customer|s bar");
+    let mut want = rec(keys("ciwcu"));
+    want.push(RecKey::Edit {
+        before: 2,
+        after: 0,
+        text: "customers".into(),
+        cursor: 9,
+    });
+    want.extend(rec(keys("<Esc>")));
+    assert_eq!(sh.last_change.clone().map(|c| c.keys), Some(want));
+    feed(&mut vim, &mut sh, &mut buf, "w.");
+    assert_eq!(marked(&buf), "customers customer|s");
+    // One undo step for the replay, one for the insert.
+    feed(&mut vim, &mut sh, &mut buf, "u");
+    assert_eq!(buf.text(), "customers bar");
+    feed(&mut vim, &mut sh, &mut buf, "u");
+    assert_eq!(buf.text(), "foo bar");
+
+    // Chars after the cursor go too, and the cursor lands inside the text.
+    let mut buf = buffer("|ab\ncd");
+    feed(&mut vim, &mut sh, &mut buf, "i");
+    buf.replace_chars(0, 1, "f()", 2);
+    vim.record_edit(0, 1, "f()", 2);
+    feed(&mut vim, &mut sh, &mut buf, "x<Esc>");
+    assert_eq!(marked(&buf), "f(|x)b\ncd");
+    feed(&mut vim, &mut sh, &mut buf, "j0.");
+    assert_eq!(marked(&buf), "f(x)b\nf(|x)d");
+
+    // While paused, neither keys nor edits are recorded.
+    let mut buf = buffer("|");
+    feed(&mut vim, &mut sh, &mut buf, "isel");
+    vim.set_recording_paused(true);
+    feed(&mut vim, &mut sh, &mut buf, "abc");
+    vim.record_edit(1, 0, "zz", 2);
+    vim.set_recording_paused(false);
+    vim.record_edit(3, 0, "SELECT", 6);
+    feed(&mut vim, &mut sh, &mut buf, "<Esc>");
+    let mut want = rec(keys("isel"));
+    want.push(RecKey::Edit {
+        before: 3,
+        after: 0,
+        text: "SELECT".into(),
+        cursor: 6,
+    });
+    want.extend(rec(keys("<Esc>")));
+    assert_eq!(sh.last_change.clone().map(|c| c.keys), Some(want));
+    // A command started in normal mode records again even when an insert
+    // was left paused.
+    feed(&mut vim, &mut sh, &mut buf, "a");
+    vim.set_recording_paused(true);
+    feed(&mut vim, &mut sh, &mut buf, "<Esc>x");
+    assert_eq!(sh.last_change.clone().map(|c| c.keys), Some(rec(keys("x"))));
+}
+
+/// `keys` as recorded keys.
+fn rec(keys: Vec<KeyEvent>) -> Vec<RecKey> {
+    keys.into_iter().map(RecKey::Key).collect()
 }

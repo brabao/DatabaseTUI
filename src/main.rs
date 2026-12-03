@@ -4,7 +4,7 @@ use std::io::{self, Stdout, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use crossterm::event::{
@@ -174,7 +174,12 @@ fn run(
             }
             let _ = out.flush();
         }
-        let first = match rx.recv_timeout(POLL) {
+        // No longer than the app's next timer (the completion list's
+        // auto-open) needs.
+        let wait = app.next_wakeup().map_or(POLL, |at| {
+            at.saturating_duration_since(Instant::now()).min(POLL)
+        });
+        let first = match rx.recv_timeout(wait) {
             Ok(ev) => ev,
             Err(RecvTimeoutError::Timeout) => AppEvent::Tick,
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
@@ -186,6 +191,12 @@ fn run(
             if app.handle(ev) == Control::Quit {
                 return Ok(());
             }
+        }
+        // A steady flow of events must not hold a timer back.
+        if app.next_wakeup().is_some_and(|at| at <= Instant::now())
+            && app.handle(AppEvent::Tick) == Control::Quit
+        {
+            return Ok(());
         }
     }
 }
