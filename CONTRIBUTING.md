@@ -165,6 +165,40 @@ described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 5. Add integration tests (`tests/net_<name>.rs`) and a service to the matrix (see above),
    and document the minimum supported server version.
 
+## Autocomplete: the bench, keywords, functions and snippets
+
+The completion core (`src/sql/complete`) is pure and has a time budget: one list must
+take 5 ms or less on a catalog of 10,000 tables with 20 columns each. The ignored test
+`tests/complete_bench.rs` measures it in a release build (it also prints the cost of the
+index rebuild and of several typical requests):
+
+```sh
+cargo test --release --test complete_bench -- --ignored --nocapture
+```
+
+Run it when you change `sql::complete`, `metadata::Catalog` or `fuzzy`. See
+"Completion (M6)" in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the pieces fit.
+
+**Keywords and functions.** The lists live in `src/sql/complete/dialect/words.rs`:
+
+- `GENERIC_KEYWORDS` and `GENERIC_FUNCTIONS` apply to every dialect; `PG_*`, `MYSQL_*`
+  and `SQLITE_*` add to them. Add a word to the narrowest list that is right. A keyword
+  is written in uppercase and may be several words (`"GROUP BY"`); a function is
+  `(name, signature)` with the name lowercase, and the signature is shown as the detail
+  (`"(* | expr)"`).
+- The `*_RESERVED` lists decide which names are quoted on insertion. They are uppercase and
+  sorted, taken from the vendor's documentation (on MySQL the list is the union of MySQL
+  8.4 and MariaDB, so one quoting rule is safe for both).
+- `src/sql/complete/dialect.rs` has tests that keep the lists sorted, uppercase and
+  free of duplicates; run `cargo test -p databasetui dialect` after editing them.
+
+**Built-in snippets.** Add a row to `SOURCES` in `src/snippets/builtin.rs`: the prefix, the
+body (`$N`, `${N:default}`, `$0`; see the README) and a `Msg` for its description. Add the
+`Msg` with both translations (see below), add the prefix to the expected list in
+`all_builtins_parse` and a row to the README's table of built-in snippets (both languages).
+Prefer a short prefix nobody types as a word on its own, since a prefix followed by `Tab`
+expands wherever snippets are offered.
+
 ## Adding or changing UI text
 
 All visible text goes through `src/i18n.rs`; never put string literals in UI code.
@@ -202,7 +236,8 @@ standard and the vim keys, shown in the help's Navigation section and checked ag
 the README), and handling in every panel's `nav`. The vim editor commands listed in the
 help come from `VIM_HELP` in `src/app/keys.rs`; a new vim command belongs in
 `src/editor/vim/` with a table test in `src/editor/vim/tests.rs`, and in `VIM_HELP` (and
-the README's Vim table) when it is worth listing.
+the README's Vim table) when it is worth listing. The completion list's keys are
+`COMPLETION_HELP` in the same file, which the help and the README tables follow too.
 
 ## License
 

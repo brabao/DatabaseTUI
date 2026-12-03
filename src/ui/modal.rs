@@ -14,7 +14,9 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Widget, Wrap};
 
-use crate::app::keys::{keys_label, Action, Chord, Keymaps, PanelScope, Scope, BINDINGS, VIM_HELP};
+use crate::app::keys::{
+    keys_label, Action, Chord, Keymaps, PanelScope, Scope, BINDINGS, COMPLETION_HELP, VIM_HELP,
+};
 use crate::app::nav::NAV_HELP;
 use crate::app::tx::AfterTx;
 use crate::config::connections::ConnectionConfig;
@@ -1662,7 +1664,13 @@ fn help_lines(t: &Theme, vim: bool) -> Vec<Line<'static>> {
     out.extend(NAV_HELP.iter().map(|(nav, standard, vim_keys)| {
         entry(if vim { vim_keys } else { standard }, nav.title())
     }));
+    out.push(Line::raw(""));
+    out.push(heading(Msg::HelpCompletion));
+    out.extend(COMPLETION_HELP.iter().map(|(k, m)| entry(k, *m)));
+    let note = |m: Msg| Line::styled(format!("  {}", tr(m)), Style::default().fg(t.dim));
+    out.push(note(Msg::CompletionHelpPaletteNote));
     if vim {
+        out.push(note(Msg::CompletionHelpVimNote));
         out.push(Line::raw(""));
         out.push(heading(Msg::HelpVim));
         out.extend(VIM_HELP.iter().map(|(k, m)| entry(k, *m)));

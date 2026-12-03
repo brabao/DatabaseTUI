@@ -1,7 +1,7 @@
 # M6 — Autocomplete e snippets — Design
 
 Data: 2026-12-02
-Status: rascunho para aprovação
+Status: implementado (M6 concluído em 2026-12-03). As emendas feitas durante a implementação estão na seção 10; onde o texto acima diz outra coisa, vale a seção 10.
 Spec geral: `docs/superpowers/specs/2026-11-28-databasetui-design.md` (§7.8, 7.9, 8)
 Roteiro: `docs/superpowers/plans/2026-11-28-roadmap.md` (linha M6)
 Pendências incluídas: itens de `2026-11-28-m1-followups.md` (seção M6),
@@ -610,3 +610,76 @@ como a sessão de snippet acompanha as edições do `Buffer` (marcas no próprio
 buffer ou ajuste pelas edições que ele registra), como o vim registra a
 inserção de um item para o `.`, a migração do histórico para entradas de
 aviso, os textos pt-BR/en e a ordem e a divisão das tasks.
+
+## 10. Emendas da implementação
+
+O que mudou em relação ao desenho acima, na ordem em que apareceu. O código e o
+README valem sobre o texto das seções anteriores.
+
+**Teclas e edição**
+
+- `Ctrl+P` com a lista fechada abre a paleta no esquema padrão e no modo normal do
+  vim. No insert do vim, `Ctrl+N`/`Ctrl+P` abrem e andam na lista (como no vim), então
+  a paleta é `Esc` e depois `Ctrl+P`. A ajuda (`F12`) e as tabelas do README dizem isso
+  (`COMPLETION_HELP` em `app::keys`, checado pelos testes `readme_shortcuts*`).
+- Prefixo de snippet + `Tab` só expande onde snippets são oferecidos: início de
+  statement e posições de palavra-chave, não dentro de nome de coluna ou tabela.
+- Um snippet do usuário com `dialects = [...]` substitui o embutido de mesmo prefixo só
+  nesses dialetos. Espelhos (`$1` usado duas vezes) copiam o texto do primeiro `$1` com
+  padrão, mesmo que ele venha depois no corpo.
+- A sessão de snippet segura um grupo de desfazer nos dois esquemas; uma área que termina
+  à esquerda encerra a sessão quando se digita além do fim do snippet.
+- Vim: a gravação do `.` passou de `Vec<KeyEvent>` para `Vec<RecKey>` (`Key` ou
+  `Edit { before, after, text, cursor }`). Durante uma sessão de snippet as teclas não
+  são gravadas; no fim um `Edit` grava o texto final.
+
+**Busca e ordem (seção 6.4)**
+
+- A busca usa `crate::fuzzy` estendido (`Matcher` que reaproveita buffers, posições
+  encontradas, camelCase como início de palavra), não `nucleo-matcher`.
+- Ordem final: 1 JOINs por FK; 2 aliases e colunas das tabelas da consulta; 3 tabelas do
+  search path; 4 snippets; 5 funções; 6 palavras-chave; 7 outras colunas. As colunas de
+  todas as tabelas exigem 2 caracteres (1 com `Ctrl+Space`) e casam por início de palavra
+  sobre nomes já normalizados, para caber nos 5 ms num catálogo grande.
+- Coluna ambígua entre tabelas da consulta entra como `alias.coluna`. Nomes que precisam de
+  aspas são citados por dialeto, com palavras reservadas por dialeto (`dialect::reserved`);
+  no MySQL a lista é a união do MySQL 8.4 com a do MariaDB.
+
+**Metadados (seção 6.2)**
+
+- Em vez de um trait, o núcleo recebe `metadata::Catalog<'a>` (cache, chave e search path
+  efetivo, com índices montados na chegada das respostas).
+- A geração viaja em `SessionCommand::LoadMetadata { generation, request }` e em
+  `SessionEvent::Metadata { generation, request, result }`; o worker só ecoa o número.
+- Carga silenciosa: `ConnectContext` ganha `interactive`. Com `false`, uma conexão com `ssh`
+  usa `Tunnels::lease_existing` (erro `SshError::NotEstablished`, sem abrir túnel), e
+  senha ausente vira `NeedsLogin`. A carga silenciosa pode ler o keyring do sistema ao
+  abrir o app, então um keyring bloqueado pode mostrar o pedido de desbloqueio do SO.
+- `Ctrl+Space` e a ação da paleta carregam de forma interativa e registram a falha de
+  conexão no Output uma vez por geração. A carga disparada pelo seletor de conexão não
+  registra: a sessão da aba já mostra o erro.
+- Há uma só ação "Recarregar metadados": do editor recarrega a aba ativa sem tocar na
+  árvore; da árvore, o nó selecionado.
+- Depois de um DDL com sucesso os metadados recarregam: depois do Commit no modo manual
+  (inclusive `COMMIT`/`END` digitado) e na hora no MySQL/MariaDB, onde o DDL confirma
+  sozinho.
+- Conexões de fundo só do autocomplete fecham quando nenhuma aba aberta usa a chave.
+- No MySQL o search path é a database da aba (`session_database`, senão a escolhida); uma
+  aba sem database lista as databases.
+
+**Avisos e textos**
+
+- `RunStatus::Warning` (gravado como `"warning"`; um binário antigo lê como `ok`), entrada
+  `kind = Other`, `tab_key = None`: aparece no Output com o filtro "todas". Carrega os
+  avisos do `snippets.toml`, das cargas de metadados e do login de um túnel novo.
+- As descrições dos snippets são traduzidas ao abrir o app; o idioma não muda em execução.
+- Textos novos: rodapé da lista (`carregando…`, `metadados: Ctrl+Space para conectar`,
+  `metadados: erro`, `nenhuma sugestão`), ações da paleta (`Recarregar metadados`,
+  `Recarregar snippets`), avisos (`snippets.toml linha {line}: {msg}`, `metadados de
+  {schema}: {msg}`) e o erro SSH `o túnel SSH não está aberto`, além das linhas da seção
+  Autocomplete da ajuda.
+
+**Resolvido deste marco nas pendências antigas (seção 7):** o contador de geração do
+`MetadataCache`; a FK para a chave primária implícita do SQLite; os avisos de login de
+túnel no Output; a pasta de sockets SSH criada de forma preguiçosa. O que ficou para
+depois está em `docs/superpowers/plans/2026-12-03-m6-followups.md`.
