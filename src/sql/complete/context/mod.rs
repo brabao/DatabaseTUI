@@ -6,6 +6,9 @@
 
 use std::collections::HashSet;
 
+mod prefix;
+
+use self::prefix::{ident_text, locate, tokenize_split, Located};
 use super::super::{tokenize, Dialect, Token, TokenKind};
 
 /// Maximum nesting of subquery levels; deeper `( SELECT` parentheses are
@@ -119,7 +122,8 @@ pub enum Source {
     Table(TableRef),
     /// A CTE of the statement, by name (its columns are in [`Scope::ctes`]).
     Cte(String),
-    /// A subquery in `FROM`, with its derived columns.
+    /// A subquery, table function or `VALUES` list in `FROM`, with its
+    /// derived columns (those of its alias column list, when it has one).
     Subquery(Vec<DerivedColumn>),
 }
 
@@ -162,7 +166,8 @@ pub struct Scope {
     pub tables: Vec<ScopeTable>,
     /// CTEs visible at the cursor, innermost query level first.
     pub ctes: Vec<Cte>,
-    /// Aliases of the `SELECT` list, filled in `ORDER BY`.
+    /// Aliases of the `SELECT` list, filled in `ORDER BY` and `GROUP BY`,
+    /// and in `HAVING` for [`Dialect::Mysql`].
     pub select_aliases: Vec<String>,
 }
 
@@ -187,7 +192,7 @@ pub fn analyze(stmt: &str, cursor: usize, dialect: Dialect) -> Context {
             locate(stmt, &toks, cursor, dialect).unwrap_or_else(|_| Located::nothing(cursor))
         }
     };
-    let mut a = Analyzer::new(stmt, &toks, &located);
+    let mut a = Analyzer::new(stmt, &toks, &located, dialect);
     for (i, t) in toks.iter().enumerate() {
         if matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment) {
             continue;
@@ -232,243 +237,72 @@ const OPERATOR_WORDS: &[&str] = &[
     "ANY", "ARRAY", "DIV", "ILIKE", "INTERVAL", "MOD", "RLIKE", "SIMILAR", "SOME", "XOR",
 ];
 
+/// Keywords that end a table reference, start a clause or a join, so they
+/// are never read as a table name or alias. Any other keyword in a table
+/// position (`key`, `index`, `view`, …) is a name.
+const TABLE_END_WORDS: &[&str] = &[
+    "ADD",
+    "ALTER",
+    "AS",
+    "ATTACH",
+    "BY",
+    "CASCADE",
+    "CROSS",
+    "DEFAULT",
+    "DELETE",
+    "DETACH",
+    "DO",
+    "DROP",
+    "EXCEPT",
+    "EXISTS",
+    "FOR",
+    "FROM",
+    "FULL",
+    "GROUP",
+    "HAVING",
+    "IF",
+    "IGNORE",
+    "IN",
+    "INDEXED",
+    "INNER",
+    "INSERT",
+    "INTERSECT",
+    "INTO",
+    "JOIN",
+    "LEFT",
+    "LIMIT",
+    "NATURAL",
+    "NOT",
+    "OFFSET",
+    "ON",
+    "OR",
+    "ORDER",
+    "OUTER",
+    "PARTITION",
+    "RENAME",
+    "RESTRICT",
+    "RETURNING",
+    "RIGHT",
+    "SELECT",
+    "SET",
+    "TABLE",
+    "TO",
+    "UNION",
+    "UPDATE",
+    "USING",
+    "VALUES",
+    "WHERE",
+    "WINDOW",
+    "WITH",
+    "WITHOUT",
+];
+
+/// Keywords that start a join after a complete table reference or an `ON`
+/// condition.
+const JOIN_MODIFIERS: &[&str] = &["CROSS", "FULL", "INNER", "LEFT", "NATURAL", "RIGHT"];
+
 fn is_one_of(word: &str, list: &[&str]) -> bool {
     list.iter().any(|w| word.eq_ignore_ascii_case(w))
-}
-
-/// Where the cursor is, before any structure is known.
-struct Located {
-    /// The cursor is inside a string, comment, number or operator.
-    inside: bool,
-    prefix: Prefix,
-    /// Start byte of the identifier token being typed.
-    prefix_tok: Option<usize>,
-    /// Start of the prefix including its qualifier: the structure seen
-    /// before this byte decides the context.
-    anchor: usize,
-}
-
-impl Located {
-    fn nothing(cursor: usize) -> Located {
-        Located {
-            inside: true,
-            prefix: empty_prefix(cursor),
-            prefix_tok: None,
-            anchor: cursor,
-        }
-    }
-}
-
-fn empty_prefix(cursor: usize) -> Prefix {
-    Prefix {
-        text: String::new(),
-        quote: None,
-        start: cursor,
-        word_end: cursor,
-        qualifier: Vec::new(),
-    }
-}
-
-/// Finds the prefix and its qualifier at `cursor`. `Err(split)` asks for the
-/// statement to be lexed again with a break at `split`, where the name typed
-/// in an open quote ends.
-fn locate(src: &str, toks: &[Token], cursor: usize, d: Dialect) -> Result<Located, usize> {
-    let mut prefix = empty_prefix(cursor);
-    let mut prefix_tok = None;
-    // The token holding the cursor or ending at it.
-    let idx = toks.partition_point(|t| t.end < cursor);
-    let before = match toks.get(idx).filter(|t| t.start < cursor) {
-        None => None,
-        Some(t) => {
-            let text = &src[t.start..t.end];
-            match t.kind {
-                TokenKind::Identifier | TokenKind::Keyword => {
-                    prefix.text = src[t.start..cursor].to_string();
-                    prefix.start = t.start;
-                    prefix.word_end = t.end;
-                    prefix_tok = Some(t.start);
-                    idx.checked_sub(1)
-                }
-                TokenKind::QuotedIdentifier => {
-                    let closed = quoted_closed(text);
-                    if !closed {
-                        let end = ident_end(src, cursor);
-                        if end < t.end {
-                            return Err(end);
-                        }
-                    }
-                    // The opening quote is an ASCII `"` or `` ` ``.
-                    let quote = char::from(src.as_bytes()[t.start]);
-                    let body_end = if closed && cursor == t.end {
-                        t.end - 1
-                    } else {
-                        cursor
-                    };
-                    prefix.text = unescape(&src[t.start + 1..body_end], quote);
-                    prefix.quote = Some(quote);
-                    prefix.start = t.start;
-                    prefix.word_end = t.end;
-                    prefix_tok = Some(t.start);
-                    idx.checked_sub(1)
-                }
-                TokenKind::Whitespace => None,
-                TokenKind::String if cursor == t.end && string_closed(text, d) => Some(idx),
-                TokenKind::Comment if cursor == t.end && block_comment_closed(text, d) => Some(idx),
-                TokenKind::String | TokenKind::Comment | TokenKind::Number => {
-                    return Ok(Located::nothing(cursor));
-                }
-                _ if cursor < t.end => return Ok(Located::nothing(cursor)),
-                _ => Some(idx),
-            }
-        }
-    };
-    // The qualifier: `name.` pairs right before the prefix.
-    let mut anchor = prefix.start;
-    let mut k = before;
-    while let Some(dot) = k {
-        let t = toks[dot];
-        if dot == 0 || t.kind != TokenKind::Punct || &src[t.start..t.end] != "." {
-            break;
-        }
-        let name = toks[dot - 1];
-        if !matches!(
-            name.kind,
-            TokenKind::Identifier | TokenKind::QuotedIdentifier | TokenKind::Keyword
-        ) {
-            break;
-        }
-        prefix.qualifier.push(ident_text(src, name));
-        anchor = name.start;
-        k = (dot - 1).checked_sub(1);
-    }
-    prefix.qualifier.reverse();
-    Ok(Located {
-        inside: false,
-        prefix,
-        prefix_tok,
-        anchor,
-    })
-}
-
-fn tokenize_split(src: &str, split: usize, d: Dialect) -> Vec<Token> {
-    let mut toks = tokenize(&src[..split], d);
-    toks.extend(tokenize(&src[split..], d).into_iter().map(|t| Token {
-        start: t.start + split,
-        end: t.end + split,
-        ..t
-    }));
-    toks
-}
-
-/// End of the identifier characters starting at `from` (always a char
-/// boundary: it stops at an ASCII byte or the end).
-fn ident_end(src: &str, from: usize) -> usize {
-    let b = src.as_bytes();
-    let mut i = from;
-    while i < b.len()
-        && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$' || b[i] >= 0x80)
-    {
-        i += 1;
-    }
-    i
-}
-
-/// The text of an identifier token, without quotes.
-fn ident_text(src: &str, t: Token) -> String {
-    let text = &src[t.start..t.end];
-    if t.kind != TokenKind::QuotedIdentifier {
-        return text.to_string();
-    }
-    let quote = char::from(src.as_bytes()[t.start]);
-    let body = if quoted_closed(text) {
-        &text[1..text.len() - 1]
-    } else {
-        &text[1..]
-    };
-    unescape(body, quote)
-}
-
-/// Turns doubled quotes into one.
-fn unescape(body: &str, quote: char) -> String {
-    let mut doubled = String::with_capacity(2);
-    doubled.push(quote);
-    doubled.push(quote);
-    body.replace(&doubled, &quote.to_string())
-}
-
-/// Whether the quoted run opening at `b[open]` closes exactly at the end of
-/// `b` (the lexer's rules: a doubled quote escapes it; with `backslash`,
-/// `\x` too).
-fn quoted_run_closed(b: &[u8], open: usize, backslash: bool) -> bool {
-    let Some(&q) = b.get(open) else {
-        return false;
-    };
-    let mut i = open + 1;
-    while i < b.len() {
-        if backslash && b[i] == b'\\' {
-            i += 2;
-        } else if b[i] == q {
-            if b.get(i + 1) == Some(&q) {
-                i += 2;
-            } else {
-                return i + 1 == b.len();
-            }
-        } else {
-            i += 1;
-        }
-    }
-    false
-}
-
-fn quoted_closed(text: &str) -> bool {
-    quoted_run_closed(text.as_bytes(), 0, false)
-}
-
-/// Whether a string token (as the lexer produced it) has its closing quote.
-fn string_closed(text: &str, d: Dialect) -> bool {
-    let b = text.as_bytes();
-    match b.first() {
-        Some(b'$') => {
-            let Some(p) = text[1..].find('$') else {
-                return false;
-            };
-            let tag = &text[..p + 2];
-            text.len() >= 2 * tag.len() && text.ends_with(tag)
-        }
-        Some(b'e' | b'E') => quoted_run_closed(b, 1, true),
-        _ => quoted_run_closed(b, 0, d == Dialect::Mysql),
-    }
-}
-
-/// Whether a comment token is a block comment with its closing `*/`. Line
-/// comments run to the end of the line, so the cursor at their end is in
-/// them.
-fn block_comment_closed(text: &str, d: Dialect) -> bool {
-    let b = text.as_bytes();
-    if !text.starts_with("/*") {
-        return false;
-    }
-    if d != Dialect::Postgres {
-        return b.len() >= 4 && text.ends_with("*/");
-    }
-    // PostgreSQL block comments nest.
-    let mut depth = 0usize;
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
-            depth += 1;
-            i += 2;
-        } else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
-            depth = depth.saturating_sub(1);
-            i += 2;
-            if depth == 0 {
-                return i == b.len();
-            }
-        } else {
-            i += 1;
-        }
-    }
-    false
 }
 
 /// What the statement of a query level is, where it matters.
@@ -524,6 +358,8 @@ enum Tref {
     Alias { table: Option<usize> },
     /// After `LEFT`, `OUTER`, `NATURAL`…, waiting for `JOIN`.
     Modifier,
+    /// After a join's `USING`: its column list, then the next reference.
+    Using,
 }
 
 /// Progress through a `WITH` list; the payload indexes the level's CTEs.
@@ -570,6 +406,9 @@ struct RawTable {
     source: Source,
     alias: Option<String>,
     offset: usize,
+    /// The target of an `INSERT`, visible only where its columns are
+    /// written (see [`Level::target_shown`]).
+    target: bool,
 }
 
 #[derive(Debug)]
@@ -634,6 +473,18 @@ struct Level {
     awaiting_insert_target: bool,
     insert_target: Option<TableRef>,
     insert_paren_done: bool,
+    /// The `INSERT` target is in scope here: `VALUES`, `RETURNING`,
+    /// `ON CONFLICT … DO UPDATE SET` and `ON DUPLICATE KEY UPDATE`.
+    target_shown: bool,
+    /// The table list is a `FROM` (or `JOIN`, `USING`) list, where `name(`
+    /// is a table function.
+    from_list: bool,
+    /// The table reference being read follows a `JOIN`.
+    after_join: bool,
+    /// For a `LATERAL` subquery: the byte where it starts. The enclosing
+    /// level's references at or after it (itself and later siblings) are
+    /// not visible from it.
+    cutoff: Option<usize>,
 }
 
 impl Level {
@@ -656,6 +507,10 @@ impl Level {
             awaiting_insert_target: false,
             insert_target: None,
             insert_paren_done: false,
+            target_shown: false,
+            from_list: false,
+            after_join: false,
+            cutoff: None,
         }
     }
 }
@@ -664,6 +519,8 @@ impl Level {
 struct Snap {
     level: usize,
     kind: ContextKind,
+    /// Levels on the cursor's path whose `INSERT` target is in scope.
+    targets_shown: Vec<usize>,
 }
 
 const KEYWORD: ContextKind = ContextKind::Keyword {
@@ -680,13 +537,15 @@ struct Analyzer<'a> {
     cur: usize,
     prev: Option<usize>,
     prev2: Option<usize>,
+    prev3: Option<usize>,
+    dialect: Dialect,
     /// The last token was `(`: a `SELECT`/`WITH` now makes it a subquery.
     pending: bool,
     snap: Option<Snap>,
 }
 
 impl<'a> Analyzer<'a> {
-    fn new(src: &'a str, toks: &'a [Token], loc: &'a Located) -> Analyzer<'a> {
+    fn new(src: &'a str, toks: &'a [Token], loc: &'a Located, dialect: Dialect) -> Analyzer<'a> {
         Analyzer {
             src,
             toks,
@@ -696,6 +555,8 @@ impl<'a> Analyzer<'a> {
             cur: 0,
             prev: None,
             prev2: None,
+            prev3: None,
+            dialect,
             pending: false,
             snap: None,
         }
@@ -726,7 +587,13 @@ impl<'a> Analyzer<'a> {
 
     fn step(&mut self, i: usize) {
         if std::mem::take(&mut self.pending)
-            && (self.is_kw(Some(i), "SELECT") || self.is_kw(Some(i), "WITH"))
+            && (self.is_kw(Some(i), "SELECT")
+                || self.is_kw(Some(i), "WITH")
+                || (self.is_kw(Some(i), "VALUES")
+                    && self
+                        .parens
+                        .last()
+                        .is_some_and(|p| matches!(p.role, Role::Derived { .. }))))
         {
             self.open_level();
         }
@@ -751,6 +618,7 @@ impl<'a> Analyzer<'a> {
                 _ => self.record(i),
             }
         }
+        self.prev3 = self.prev2;
         self.prev2 = self.prev;
         self.prev = Some(i);
     }
@@ -764,11 +632,30 @@ impl<'a> Analyzer<'a> {
         self.levels[cur].mode = mode;
     }
 
-    fn expect_table(&mut self, join: bool) {
+    /// A table reference comes next; `from` when the list is a `FROM`
+    /// list.
+    fn expect_table(&mut self, join: bool, from: bool) {
         self.set_mode(Mode::Tables(Tref::Expect {
             join,
             lateral: false,
         }));
+        let l = &mut self.levels[self.cur];
+        l.after_join = join;
+        l.from_list = from;
+    }
+
+    /// Whether the current table reference can take a name now: a table,
+    /// a qualified part or an alias.
+    fn takes_name(&self) -> bool {
+        matches!(
+            self.levels[self.cur].mode,
+            Mode::Tables(
+                Tref::Expect { .. }
+                    | Tref::Name { .. }
+                    | Tref::After { aliased: false, .. }
+                    | Tref::Alias { .. }
+            )
+        )
     }
 
     /// Handles a keyword at the top of the current level. Returns false when
@@ -816,11 +703,27 @@ impl<'a> Analyzer<'a> {
                 {
                     return true;
                 }
+                // `FROM key k`: a keyword that ends no reference is a name.
+                _ if !is_one_of(up, TABLE_END_WORDS) && self.takes_name() => {
+                    self.table_name(i);
+                    return true;
+                }
                 _ => {}
             }
         }
-        let at_start = matches!(self.levels[cur].mode, Mode::Start);
         let prev = self.prev;
+        if matches!(self.levels[cur].mode, Mode::Expr(Clause::On))
+            && is_one_of(up, JOIN_MODIFIERS)
+            && prev.is_some_and(|p| self.ends_operand(p))
+        {
+            // `ON a.id = b.id LEFT JOIN …`: the next join starts.
+            self.set_mode(Mode::Tables(Tref::Modifier));
+            return true;
+        }
+        let at_start = matches!(self.levels[cur].mode, Mode::Start);
+        // Where a statement starts, after its `WITH` list too.
+        let stmt_start = at_start || matches!(self.levels[cur].mode, Mode::With(WithSt::AfterBody));
+        let insert = self.levels[cur].kind == StmtKind::Insert;
         match up {
             "SELECT" => {
                 self.set_mode(Mode::Expr(Clause::Select));
@@ -829,8 +732,16 @@ impl<'a> Analyzer<'a> {
                     l.select = SelState::Collecting;
                 }
             }
-            "FROM" => self.expect_table(false),
-            "JOIN" => self.expect_table(true),
+            // `x IS [NOT] DISTINCT FROM y`: an operator.
+            "FROM"
+                if self.is_kw(prev, "DISTINCT")
+                    && (self.is_kw(self.prev2, "IS")
+                        || (self.is_kw(self.prev2, "NOT") && self.is_kw(self.prev3, "IS"))) =>
+            {
+                return false;
+            }
+            "FROM" => self.expect_table(false, true),
+            "JOIN" => self.expect_table(true, true),
             "ON" => {
                 if in_tables {
                     self.set_mode(Mode::Expr(Clause::On));
@@ -843,8 +754,11 @@ impl<'a> Analyzer<'a> {
                     self.set_mode(Mode::Expr(Clause::Other));
                 }
             }
+            "USING" if in_tables && self.levels[cur].after_join => {
+                self.set_mode(Mode::Tables(Tref::Using));
+            }
             "USING" if in_tables && self.levels[cur].kind == StmtKind::Delete => {
-                self.expect_table(false);
+                self.expect_table(false, true);
             }
             "USING" | "LIMIT" | "OFFSET" | "WINDOW" => self.set_mode(Mode::Expr(Clause::Other)),
             "WHERE" => self.set_mode(Mode::Expr(Clause::Where)),
@@ -857,9 +771,18 @@ impl<'a> Analyzer<'a> {
                 _ => return false,
             },
             "UNION" | "INTERSECT" | "EXCEPT" => self.set_operation(),
-            "SET" => self.set_mode(Mode::Expr(Clause::Set)),
-            "RETURNING" => self.set_mode(Mode::Expr(Clause::Returning)),
-            "VALUES" => self.set_mode(Mode::Expr(Clause::Values)),
+            "SET" | "RETURNING" | "VALUES" => {
+                let clause = match up {
+                    "SET" => Clause::Set,
+                    "RETURNING" => Clause::Returning,
+                    _ => Clause::Values,
+                };
+                self.set_mode(Mode::Expr(clause));
+                if insert {
+                    // The target's columns are written or returned here.
+                    self.levels[cur].target_shown = true;
+                }
+            }
             "INSERT" => {
                 self.levels[cur].kind = StmtKind::Insert;
                 self.set_mode(Mode::KeywordOnly);
@@ -869,7 +792,7 @@ impl<'a> Analyzer<'a> {
                 self.set_mode(Mode::KeywordOnly);
             }
             "INTO" => {
-                self.expect_table(false);
+                self.expect_table(false, false);
                 let l = &mut self.levels[cur];
                 l.awaiting_insert_target = l.kind == StmtKind::Insert && l.insert_target.is_none();
             }
@@ -880,27 +803,33 @@ impl<'a> Analyzer<'a> {
                 if self.is_kw(prev, "KEY") && duplicate {
                     // MySQL `ON DUPLICATE KEY UPDATE a = …`.
                     self.set_mode(Mode::Expr(Clause::Set));
+                    self.levels[cur].target_shown |= insert;
                 } else if self.is_kw(prev, "DO")
                     || self.is_kw(prev, "FOR")
                     || self.is_kw(prev, "KEY")
                 {
                     // `DO UPDATE SET`, `FOR [NO KEY] UPDATE`.
                     self.set_mode(Mode::KeywordOnly);
+                    self.levels[cur].target_shown |= insert && self.is_kw(prev, "DO");
                 } else {
-                    if at_start {
+                    if stmt_start {
                         self.levels[cur].kind = StmtKind::Update;
                     }
-                    self.expect_table(false);
+                    self.expect_table(false, false);
                 }
             }
+            // `EXPLAIN [ANALYZE] [QUERY PLAN]`: the statement starts after.
+            "EXPLAIN" if at_start => {}
+            "ANALYZE" | "QUERY"
+                if at_start && (self.is_kw(prev, "EXPLAIN") || self.is_kw(prev, "ANALYZE")) => {}
             "DELETE" => {
-                if at_start {
+                if stmt_start {
                     self.levels[cur].kind = StmtKind::Delete;
                 }
                 self.set_mode(Mode::KeywordOnly);
             }
-            "TABLE" | "TRUNCATE" => self.expect_table(false),
-            "DESC" if prev.is_none() && cur == 0 => self.expect_table(false),
+            "TABLE" | "TRUNCATE" => self.expect_table(false, false),
+            "DESC" if prev.is_none() && cur == 0 => self.expect_table(false, false),
             "WITH" if at_start => self.set_mode(Mode::With(WithSt::Name)),
             _ => match self.levels[cur].mode {
                 Mode::Start | Mode::Tables(_) | Mode::PendingBy(_) => {
@@ -938,6 +867,19 @@ impl<'a> Analyzer<'a> {
 
     fn name_token(&mut self, i: usize) {
         let cur = self.cur;
+        let bare = self.toks[i].kind == TokenKind::Identifier;
+        if bare && self.text(i).eq_ignore_ascii_case("STRAIGHT_JOIN") {
+            let joins = match self.levels[cur].mode {
+                Mode::Tables(_) => true,
+                Mode::Expr(Clause::On) => self.prev.is_some_and(|p| self.ends_operand(p)),
+                _ => false,
+            };
+            if joins {
+                // MySQL `STRAIGHT_JOIN` is a `JOIN`.
+                self.expect_table(true, true);
+                return;
+            }
+        }
         match self.levels[cur].mode {
             Mode::Tables(_) => self.table_name(i),
             Mode::With(WithSt::Name) => {
@@ -957,6 +899,14 @@ impl<'a> Analyzer<'a> {
                 });
                 l.mode = Mode::With(WithSt::AfterName(l.ctes.len() - 1));
             }
+            Mode::Start
+                if bare
+                    && (self.is_kw(self.prev, "EXPLAIN")
+                        || self.is_kw(self.prev, "ANALYZE")
+                        || self.is_kw(self.prev, "QUERY"))
+                    && ["PLAN", "VERBOSE"]
+                        .iter()
+                        .any(|w| self.text(i).eq_ignore_ascii_case(w)) => {}
             Mode::Start => {
                 let describe = self.prev.is_none()
                     && cur == 0
@@ -1016,7 +966,7 @@ impl<'a> Analyzer<'a> {
                 aliased: false,
             }
             | Tref::Alias { table } => *table,
-            Tref::After { aliased: true, .. } | Tref::Modifier => return,
+            Tref::After { aliased: true, .. } | Tref::Modifier | Tref::Using => return,
         };
         if !excluded {
             if let Some(t) = alias_of.and_then(|t| self.levels[cur].tables.get_mut(t)) {
@@ -1057,8 +1007,8 @@ impl<'a> Analyzer<'a> {
             name,
         };
         let l = &mut self.levels[lvl];
-        if l.awaiting_insert_target {
-            l.awaiting_insert_target = false;
+        let is_target = std::mem::take(&mut l.awaiting_insert_target);
+        if is_target {
             l.insert_target = Some(target.clone());
         }
         if excluded {
@@ -1070,6 +1020,9 @@ impl<'a> Analyzer<'a> {
             Source::Table(target)
         };
         let table = self.push_table(lvl, source, offset);
+        if let Some(t) = table.and_then(|t| self.levels[lvl].tables.get_mut(t)) {
+            t.target = is_target;
+        }
         self.levels[lvl].mode = Mode::Tables(Tref::After {
             table,
             aliased: false,
@@ -1086,6 +1039,7 @@ impl<'a> Analyzer<'a> {
             source,
             alias: None,
             offset,
+            target: false,
         });
         Some(l.tables.len() - 1)
     }
@@ -1113,7 +1067,10 @@ impl<'a> Analyzer<'a> {
                 }
             }
             // `FROM a JOIN b ON …, c`: back to the table list.
-            Mode::Tables(_) | Mode::Expr(Clause::On) => self.expect_table(false),
+            Mode::Tables(_) | Mode::Expr(Clause::On) => {
+                let from = self.levels[cur].from_list;
+                self.expect_table(false, from);
+            }
             Mode::With(WithSt::AfterBody) => self.levels[cur].mode = Mode::With(WithSt::Name),
             _ => {}
         }
@@ -1189,11 +1146,27 @@ impl<'a> Analyzer<'a> {
                     self.finish_name(cur);
                     return self.insert_columns_role(cur).unwrap_or(Role::Group);
                 }
-                // `name(`: a table function, not a table.
-                self.levels[cur].mode = Mode::Tables(Tref::After {
+                // `name(`: a table function, not a table. In a `FROM` list
+                // it is a source, named by its alias.
+                let after = Mode::Tables(Tref::After {
                     table: None,
                     aliased: false,
                 });
+                let old = std::mem::replace(&mut self.levels[cur].mode, after);
+                if let Mode::Tables(Tref::Name {
+                    offset,
+                    excluded: false,
+                    ..
+                }) = old
+                {
+                    if self.levels[cur].from_list {
+                        let table = self.push_table(cur, Source::Subquery(Vec::new()), offset);
+                        self.levels[cur].mode = Mode::Tables(Tref::After {
+                            table,
+                            aliased: false,
+                        });
+                    }
+                }
                 Role::TableFunction
             }
             Mode::Tables(Tref::After { table, aliased }) => {
@@ -1227,7 +1200,7 @@ impl<'a> Analyzer<'a> {
     /// The first parenthesis after `INSERT INTO t`.
     fn insert_columns_role(&mut self, lvl: usize) -> Option<Role> {
         let l = &mut self.levels[lvl];
-        if l.kind != StmtKind::Insert || l.insert_paren_done {
+        if l.kind != StmtKind::Insert || l.insert_paren_done || l.from_list {
             return None;
         }
         let table = l.insert_target.clone()?;
@@ -1246,11 +1219,14 @@ impl<'a> Analyzer<'a> {
             return;
         };
         let sees_outer = !matches!(p.role, Role::CteBody(_) | Role::Derived { lateral: false });
+        let cutoff = matches!(p.role, Role::Derived { lateral: true }).then_some(p.start);
         let idx = self.levels.len();
         p.level = Some(idx);
         let l = &mut self.levels[cur];
         l.groups = l.groups.saturating_sub(1);
-        self.levels.push(Level::new(Some(cur), sees_outer, depth));
+        let mut level = Level::new(Some(cur), sees_outer, depth);
+        level.cutoff = cutoff;
+        self.levels.push(level);
         self.cur = idx;
     }
 
@@ -1454,9 +1430,18 @@ impl<'a> Analyzer<'a> {
         } else {
             self.decide()
         };
+        let mut targets_shown = Vec::new();
+        let mut l = Some(self.cur);
+        while let Some(x) = l {
+            if self.levels[x].target_shown {
+                targets_shown.push(x);
+            }
+            l = self.levels[x].parent;
+        }
         self.snap = Some(Snap {
             level: self.cur,
             kind,
+            targets_shown,
         });
     }
 
@@ -1464,10 +1449,18 @@ impl<'a> Analyzer<'a> {
     fn decide(&self) -> ContextKind {
         let qualifier = &self.loc.prefix.qualifier;
         let prev = self.prev;
+        let l = &self.levels[self.cur];
+        if l.groups == 0 && matches!(l.mode, Mode::With(WithSt::AfterAs(_))) {
+            // `WITH x AS |`: `(`, `MATERIALIZED` or `NOT` follow.
+            return if qualifier.is_empty() {
+                KEYWORD
+            } else {
+                ContextKind::None
+            };
+        }
         if self.is_kw(prev, "AS") {
             return ContextKind::None;
         }
-        let l = &self.levels[self.cur];
         if l.groups > 0 {
             let inner = self
                 .parens
@@ -1544,7 +1537,8 @@ impl<'a> Analyzer<'a> {
                 qualifier: qualifier.clone(),
             };
         }
-        if self.prev.is_some_and(|p| self.ends_operand(p)) {
+        // `NULLS |` takes `FIRST` or `LAST`.
+        if self.prev.is_some_and(|p| self.ends_operand(p)) || self.is_kw(self.prev, "NULLS") {
             return KEYWORD;
         }
         ContextKind::Expression {
@@ -1569,17 +1563,27 @@ impl<'a> Analyzer<'a> {
         let mut tables = Vec::new();
         let mut level = 0;
         let mut l = Some(snap.level);
+        // A `LATERAL` subquery hides its own entry and later siblings.
+        let mut cutoff: Option<usize> = None;
         while let Some(x) = l {
             let lv = &self.levels[x];
-            tables.extend(lv.tables.iter().map(|t| ScopeTable {
-                source: t.source.clone(),
-                alias: t.alias.clone(),
-                level,
-                offset: t.offset,
-            }));
+            let target_shown = snap.targets_shown.contains(&x);
+            tables.extend(
+                lv.tables
+                    .iter()
+                    .filter(|t| target_shown || !t.target)
+                    .filter(|t| cutoff.is_none_or(|c| t.offset < c))
+                    .map(|t| ScopeTable {
+                        source: t.source.clone(),
+                        alias: t.alias.clone(),
+                        level,
+                        offset: t.offset,
+                    }),
+            );
             if !lv.sees_outer {
                 break;
             }
+            cutoff = lv.cutoff;
             l = lv.parent;
             level += 1;
         }
@@ -1599,11 +1603,16 @@ impl<'a> Analyzer<'a> {
             );
             l = lv.parent;
         }
+        // MySQL resolves `SELECT` aliases in `HAVING` too.
         let select_aliases = match snap.kind {
             ContextKind::Expression {
-                clause: Clause::OrderBy,
+                clause: Clause::OrderBy | Clause::GroupBy,
                 ..
             } => self.levels[snap.level].aliases.clone(),
+            ContextKind::Expression {
+                clause: Clause::Having,
+                ..
+            } if self.dialect == Dialect::Mysql => self.levels[snap.level].aliases.clone(),
             _ => Vec::new(),
         };
         (
@@ -1618,612 +1627,4 @@ impl<'a> Analyzer<'a> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const ALL: [Dialect; 4] = [
-        Dialect::Generic,
-        Dialect::Postgres,
-        Dialect::Mysql,
-        Dialect::Sqlite,
-    ];
-
-    /// Analyzes `src`, where `|` marks the cursor.
-    fn ctx(src: &str, d: Dialect) -> Context {
-        let (sql, cursor) = strip(src);
-        analyze(&sql, cursor, d)
-    }
-
-    fn strip(src: &str) -> (String, usize) {
-        let cursor = src.find('|').expect("test SQL marks the cursor with |");
-        (format!("{}{}", &src[..cursor], &src[cursor + 1..]), cursor)
-    }
-
-    /// Byte offset of `needle` in `src` without the cursor mark.
-    fn at(src: &str, needle: &str) -> usize {
-        strip(src).0.find(needle).expect("needle in test SQL")
-    }
-
-    fn table(schema: Option<&str>, name: &str) -> Source {
-        Source::Table(TableRef {
-            schema: schema.map(str::to_string),
-            name: name.to_string(),
-        })
-    }
-
-    fn named(cols: &[&str]) -> Vec<DerivedColumn> {
-        cols.iter()
-            .map(|c| DerivedColumn::Named(c.to_string()))
-            .collect()
-    }
-
-    fn st(source: Source, alias: Option<&str>, level: usize, offset: usize) -> ScopeTable {
-        ScopeTable {
-            source,
-            alias: alias.map(str::to_string),
-            level,
-            offset,
-        }
-    }
-
-    fn tname(schema: Option<&str>, after_join: bool) -> ContextKind {
-        ContextKind::TableName {
-            schema: schema.map(str::to_string),
-            after_join,
-        }
-    }
-
-    fn expr(clause: Clause) -> ContextKind {
-        ContextKind::Expression {
-            after_on: false,
-            clause,
-        }
-    }
-
-    const KEYWORD: ContextKind = ContextKind::Keyword {
-        statement_start: false,
-    };
-
-    /// Sources of the scope's tables with their levels.
-    fn levels(c: &Context) -> Vec<(Source, usize)> {
-        c.scope
-            .tables
-            .iter()
-            .map(|t| (t.source.clone(), t.level))
-            .collect()
-    }
-
-    #[test]
-    fn table_positions() {
-        for d in ALL {
-            for src in [
-                "SELECT * FROM |",
-                "UPDATE |",
-                "INSERT INTO |",
-                "SELECT * FROM a, |",
-                "SELECT * FROM a JOIN b ON a.id = b.id, |",
-                "TRUNCATE TABLE |",
-                "TRUNCATE |",
-                "DESCRIBE |",
-                "DESC |",
-                "TABLE |",
-                "DELETE FROM |",
-                "DROP TABLE IF EXISTS |",
-            ] {
-                assert_eq!(ctx(src, d).kind, tname(None, false), "{src} ({d:?})");
-            }
-            assert_eq!(ctx("SELECT * FROM a JOIN |", d).kind, tname(None, true));
-            assert_eq!(
-                ctx("SELECT * FROM a CROSS JOIN |", d).kind,
-                tname(None, true)
-            );
-            let c = ctx("SELECT * FROM a LEFT OUTER JOIN app.|", d);
-            assert_eq!(c.kind, tname(Some("app"), true));
-            assert_eq!(c.prefix.qualifier, vec!["app".to_string()]);
-
-            let c = ctx("SELECT * FROM ord|", d);
-            assert_eq!(c.kind, tname(None, false));
-            assert_eq!(c.prefix.text, "ord");
-            assert_eq!((c.prefix.start, c.prefix.word_end), (14, 17));
-            // The name being typed is not a reference yet.
-            assert!(c.scope.tables.is_empty(), "{:?}", c.scope);
-        }
-    }
-
-    #[test]
-    fn column_of_alias() {
-        for d in ALL {
-            let src = "SELECT o.| FROM orders o";
-            let c = ctx(src, d);
-            assert_eq!(
-                c.kind,
-                ContextKind::ColumnOf {
-                    qualifier: vec!["o".into()]
-                }
-            );
-            assert_eq!(
-                c.prefix,
-                Prefix {
-                    text: String::new(),
-                    quote: None,
-                    start: 9,
-                    word_end: 9,
-                    qualifier: vec!["o".into()],
-                }
-            );
-            assert_eq!(
-                c.scope.tables,
-                vec![st(table(None, "orders"), Some("o"), 0, at(src, "orders"))]
-            );
-
-            let c = ctx("SELECT o.na|me FROM orders o", d);
-            assert_eq!(c.prefix.text, "na");
-            assert_eq!((c.prefix.start, c.prefix.word_end), (9, 13));
-            assert_eq!(c.prefix.qualifier, vec!["o".to_string()]);
-
-            let src = "SELECT app.orders.| FROM app.orders";
-            let c = ctx(src, d);
-            assert_eq!(
-                c.kind,
-                ContextKind::ColumnOf {
-                    qualifier: vec!["app".into(), "orders".into()]
-                }
-            );
-            assert_eq!(
-                c.scope.tables,
-                vec![st(
-                    table(Some("app"), "orders"),
-                    None,
-                    0,
-                    at(src, "FROM app") + 5
-                )]
-            );
-        }
-        let c = ctx("SELECT \"O\".| FROM orders AS \"O\"", Dialect::Postgres);
-        assert_eq!(
-            c.kind,
-            ContextKind::ColumnOf {
-                qualifier: vec!["O".into()]
-            }
-        );
-        assert_eq!(c.scope.tables[0].alias.as_deref(), Some("O"));
-    }
-
-    #[test]
-    fn from_after_cursor_is_in_scope() {
-        for d in ALL {
-            let src =
-                "SELECT | FROM orders o JOIN customers AS c ON c.id = o.customer_id WHERE 1 = 1";
-            let c = ctx(src, d);
-            assert_eq!(c.kind, expr(Clause::Select));
-            assert_eq!(
-                c.scope.tables,
-                vec![
-                    st(table(None, "orders"), Some("o"), 0, at(src, "orders")),
-                    st(table(None, "customers"), Some("c"), 0, at(src, "customers")),
-                ]
-            );
-        }
-    }
-
-    #[test]
-    fn subquery_levels() {
-        for d in ALL {
-            let c = ctx("SELECT * FROM a WHERE x IN (SELECT | FROM b)", d);
-            assert_eq!(c.kind, expr(Clause::Select));
-            assert_eq!(
-                levels(&c),
-                vec![(table(None, "b"), 0), (table(None, "a"), 1)]
-            );
-
-            let src = "SELECT s.| FROM (SELECT id, name AS n, b.* FROM b) AS s JOIN c ON true";
-            let c = ctx(src, d);
-            assert_eq!(
-                c.scope.tables,
-                vec![
-                    st(
-                        Source::Subquery(vec![
-                            DerivedColumn::Named("id".into()),
-                            DerivedColumn::Named("n".into()),
-                            DerivedColumn::Star(Some("b".into())),
-                        ]),
-                        Some("s"),
-                        0,
-                        at(src, "(SELECT"),
-                    ),
-                    st(table(None, "c"), None, 0, at(src, "c ON")),
-                ]
-            );
-
-            // A subquery's alias column list wins over its SELECT list.
-            let c = ctx("SELECT | FROM (SELECT 1, 2) s(a, b)", d);
-            assert_eq!(
-                c.scope.tables[0].source,
-                Source::Subquery(named(&["a", "b"]))
-            );
-
-            // Correlated subqueries see the enclosing levels.
-            let c = ctx(
-                "SELECT * FROM a WHERE x IN (SELECT y FROM b WHERE z IN (SELECT | FROM c))",
-                d,
-            );
-            assert_eq!(
-                levels(&c),
-                vec![
-                    (table(None, "c"), 0),
-                    (table(None, "b"), 1),
-                    (table(None, "a"), 2)
-                ]
-            );
-            let c = ctx(
-                "SELECT * FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.x = |)",
-                d,
-            );
-            assert_eq!(c.kind, expr(Clause::Where));
-            assert_eq!(
-                levels(&c),
-                vec![(table(None, "b"), 0), (table(None, "a"), 1)]
-            );
-
-            // A derived table does not see its siblings; a LATERAL one does.
-            let c = ctx("SELECT * FROM a, (SELECT | FROM b) s", d);
-            assert_eq!(levels(&c), vec![(table(None, "b"), 0)]);
-            let c = ctx("SELECT * FROM a, LATERAL (SELECT | FROM b) s", d);
-            assert!(levels(&c).contains(&(table(None, "a"), 1)), "{:?}", c.scope);
-
-            // Function and list parentheses do not open a level.
-            let c = ctx("SELECT count(|) FROM t WHERE x IN (1, 2)", d);
-            assert_eq!(c.kind, expr(Clause::FunctionArgs));
-            assert_eq!(levels(&c), vec![(table(None, "t"), 0)]);
-            let c = ctx("SELECT * FROM t WHERE x IN (1, |)", d);
-            assert_eq!(c.kind, expr(Clause::Where));
-            assert_eq!(levels(&c), vec![(table(None, "t"), 0)]);
-        }
-    }
-
-    #[test]
-    fn union_branches_have_their_own_tables() {
-        for d in ALL {
-            let c = ctx("SELECT a FROM t1 UNION ALL SELECT | FROM t2", d);
-            assert_eq!(levels(&c), vec![(table(None, "t2"), 0)]);
-            let c = ctx("SELECT | FROM t1 UNION SELECT b FROM t2", d);
-            assert_eq!(levels(&c), vec![(table(None, "t1"), 0)]);
-        }
-    }
-
-    #[test]
-    fn cte_columns() {
-        for d in ALL {
-            let c = ctx(
-                "WITH x AS (SELECT o.id, total AS t, count(*) FROM o) SELECT x.| FROM x",
-                d,
-            );
-            assert_eq!(
-                c.kind,
-                ContextKind::ColumnOf {
-                    qualifier: vec!["x".into()]
-                }
-            );
-            assert_eq!(
-                c.scope.ctes,
-                vec![Cte {
-                    name: "x".into(),
-                    columns: named(&["id", "t"]),
-                }]
-            );
-            assert_eq!(levels(&c), vec![(Source::Cte("x".into()), 0)]);
-
-            // An explicit column list wins.
-            let c = ctx("WITH RECURSIVE x(a, b) AS (SELECT 1, 2) SELECT | FROM x", d);
-            assert_eq!(c.scope.ctes[0].columns, named(&["a", "b"]));
-
-            // A CTE citing an earlier CTE.
-            let c = ctx(
-                "WITH a AS (SELECT id FROM o), b AS MATERIALIZED (SELECT a.id, a.* FROM a) \
-                 SELECT | FROM b",
-                d,
-            );
-            assert_eq!(
-                c.scope.ctes,
-                vec![
-                    Cte {
-                        name: "a".into(),
-                        columns: named(&["id"]),
-                    },
-                    Cte {
-                        name: "b".into(),
-                        columns: vec![
-                            DerivedColumn::Named("id".into()),
-                            DerivedColumn::Star(Some("a".into())),
-                        ],
-                    },
-                ]
-            );
-            assert_eq!(levels(&c), vec![(Source::Cte("b".into()), 0)]);
-
-            // Inside a CTE body: the earlier CTE resolves, the main query's
-            // tables are not visible, and later CTEs are not either.
-            let c = ctx(
-                "WITH a AS (SELECT id FROM o), b AS (SELECT | FROM a), z AS (SELECT 1) \
-                 SELECT * FROM b, t",
-                d,
-            );
-            assert_eq!(levels(&c), vec![(Source::Cte("a".into()), 0)]);
-            let names: Vec<&str> = c.scope.ctes.iter().map(|c| c.name.as_str()).collect();
-            assert_eq!(names, ["a", "b"]);
-
-            // The CTE name being typed is not a CTE yet.
-            assert_eq!(ctx("WITH ab|", d).kind, ContextKind::None);
-            assert!(ctx("WITH ab|", d).scope.ctes.is_empty());
-        }
-    }
-
-    #[test]
-    fn insert_columns() {
-        for d in ALL {
-            let c = ctx("INSERT INTO app.t (a, |", d);
-            assert_eq!(
-                c.kind,
-                ContextKind::InsertColumns {
-                    table: TableRef {
-                        schema: Some("app".into()),
-                        name: "t".into(),
-                    }
-                }
-            );
-            let c = ctx("INSERT INTO t (|) VALUES (1)", d);
-            assert_eq!(
-                c.kind,
-                ContextKind::InsertColumns {
-                    table: TableRef {
-                        schema: None,
-                        name: "t".into(),
-                    }
-                }
-            );
-            assert_eq!(
-                ctx("INSERT INTO t (a, b) VALUES (|", d).kind,
-                expr(Clause::Values)
-            );
-            assert_eq!(ctx("INSERT INTO t |", d).kind, KEYWORD);
-            assert_eq!(ctx("INSERT INTO t (a |", d).kind, ContextKind::None);
-        }
-    }
-
-    #[test]
-    fn on_and_clauses() {
-        for d in ALL {
-            assert_eq!(
-                ctx("SELECT * FROM a JOIN b ON |", d).kind,
-                ContextKind::Expression {
-                    after_on: true,
-                    clause: Clause::On,
-                }
-            );
-            assert_eq!(
-                ctx("SELECT * FROM a JOIN b ON a.id = |", d).kind,
-                expr(Clause::On)
-            );
-            assert_eq!(ctx("SELECT * FROM t WHERE |", d).kind, expr(Clause::Where));
-            assert_eq!(
-                ctx("SELECT * FROM t WHERE a = 1 AND |", d).kind,
-                expr(Clause::Where)
-            );
-            assert_eq!(
-                ctx("SELECT * FROM t GROUP BY |", d).kind,
-                expr(Clause::GroupBy)
-            );
-            assert_eq!(
-                ctx("SELECT a FROM t GROUP BY a HAVING count(*) > |", d).kind,
-                expr(Clause::Having)
-            );
-            assert_eq!(ctx("UPDATE t SET |", d).kind, expr(Clause::Set));
-            assert_eq!(ctx("UPDATE t SET a = 1, |", d).kind, expr(Clause::Set));
-            assert_eq!(
-                ctx("DELETE FROM t RETURNING |", d).kind,
-                expr(Clause::Returning)
-            );
-            assert_eq!(ctx("SELECT * FROM t LIMIT |", d).kind, expr(Clause::Other));
-
-            let c = ctx("SELECT a AS x, b y, c, count(*) AS n FROM t ORDER BY |", d);
-            assert_eq!(c.kind, expr(Clause::OrderBy));
-            assert_eq!(c.scope.select_aliases, ["x", "y", "n"]);
-            let c = ctx("SELECT a AS x FROM t WHERE |", d);
-            assert!(c.scope.select_aliases.is_empty());
-
-            let c = ctx("UPDATE t SET a = | WHERE id = 1", d);
-            assert_eq!(levels(&c), vec![(table(None, "t"), 0)]);
-        }
-    }
-
-    #[test]
-    fn keyword_positions() {
-        for d in ALL {
-            let start = ContextKind::Keyword {
-                statement_start: true,
-            };
-            assert_eq!(ctx("|", d).kind, start);
-            assert_eq!(ctx("  /* c */ |", d).kind, start);
-            let c = ctx("sel|", d);
-            assert_eq!(c.kind, start);
-            assert_eq!(c.prefix.text, "sel");
-
-            for src in [
-                "SELECT * FROM t |",
-                "SELECT * FROM t x |",
-                "SELECT * FROM t AS x |",
-                "SELECT * FROM t wh|",
-                "SELECT * FROM a LEFT |",
-                "SELECT * FROM t WHERE a = 1 |",
-                "SELECT * FROM t GROUP |",
-                "SELECT a, b |",
-                "SELECT * |",
-                "SELECT 1 UNION |",
-                "SELECT * FROM t WHERE a IN (1, 2) |",
-                "UPDATE t |",
-                "DELETE |",
-                "SELECT * FROM (|",
-            ] {
-                assert_eq!(ctx(src, d).kind, KEYWORD, "{src} ({d:?})");
-            }
-        }
-    }
-
-    #[test]
-    fn nothing_in_strings_comments_numbers() {
-        for d in ALL {
-            for src in [
-                "SELECT 'abc|'",
-                "SELECT 'abc|",
-                "SELECT 1 -- x|",
-                "SELECT /* | */ 1",
-                "SELECT /* x|",
-                "SELECT 12|",
-                "SELECT 1.5|",
-                "SELECT a AS |",
-                "SELECT * FROM t AS |",
-                "SELECT CAST(a AS |",
-                "WITH |",
-                "WITH x(|",
-            ] {
-                assert_eq!(ctx(src, d).kind, ContextKind::None, "{src} ({d:?})");
-            }
-            // After a closed string or comment the context resumes.
-            assert_eq!(ctx("SELECT 'abc'|", d).kind, KEYWORD);
-            assert_eq!(ctx("SELECT /* c */|", d).kind, expr(Clause::Select));
-        }
-        for src in [
-            "SELECT $$ a| $$",
-            "SELECT $$ a|",
-            "SELECT $t$ a|$t$",
-            "SELECT E'a\\'|'",
-        ] {
-            assert_eq!(ctx(src, Dialect::Postgres).kind, ContextKind::None, "{src}");
-        }
-        assert_eq!(ctx("SELECT 1 # x|", Dialect::Mysql).kind, ContextKind::None);
-        assert_eq!(
-            ctx("SELECT 'a\\'|'", Dialect::Mysql).kind,
-            ContextKind::None
-        );
-        assert_eq!(
-            ctx("SELECT /* a /* b */ |", Dialect::Postgres).kind,
-            ContextKind::None
-        );
-    }
-
-    #[test]
-    fn quoted_prefix() {
-        let c = ctx("SELECT \"Ped|", Dialect::Postgres);
-        assert_eq!(c.kind, expr(Clause::Select));
-        assert_eq!(
-            c.prefix,
-            Prefix {
-                text: "Ped".into(),
-                quote: Some('"'),
-                start: 7,
-                word_end: 11,
-                qualifier: Vec::new(),
-            }
-        );
-        let c = ctx("SELECT * FROM `ord|", Dialect::Mysql);
-        assert_eq!(c.kind, tname(None, false));
-        assert_eq!(c.prefix.quote, Some('`'));
-        assert_eq!(c.prefix.text, "ord");
-
-        let c = ctx("SELECT cust|omer_id FROM t", Dialect::Postgres);
-        assert_eq!(c.prefix.text, "cust");
-        assert_eq!((c.prefix.start, c.prefix.word_end), (7, 18));
-
-        // An open quote does not swallow the rest of the statement.
-        let c = ctx("SELECT \"Ped| FROM t", Dialect::Postgres);
-        assert_eq!(c.prefix.word_end, 11);
-        assert_eq!(levels(&c), vec![(table(None, "t"), 0)]);
-
-        // Inside a closed quoted name, `Tab` replaces through the quote.
-        let c = ctx("SELECT \"Ped|ido\" FROM t", Dialect::Postgres);
-        assert_eq!(c.prefix.text, "Ped");
-        assert_eq!(c.prefix.word_end, 15);
-
-        let c = ctx("SELECT \"a\"\"b|", Dialect::Postgres);
-        assert_eq!(c.prefix.text, "a\"b");
-        let c = ctx("SELECT \"App\".\"Ped|", Dialect::Postgres);
-        assert_eq!(c.prefix.qualifier, vec!["App".to_string()]);
-        assert_eq!(c.prefix.start, 13);
-    }
-
-    #[test]
-    fn deep_nesting_is_bounded() {
-        let src = format!("{}|", "SELECT * FROM t WHERE x IN (".repeat(300));
-        let c = ctx(&src, Dialect::Postgres);
-        assert_eq!(c.kind, expr(Clause::Where));
-        assert!(c.scope.tables.iter().all(|t| t.level < MAX_LEVELS));
-        assert!(!c.scope.tables.is_empty());
-    }
-
-    #[test]
-    fn large_statement_is_linear() {
-        let mut sql = String::from("WITH ");
-        for i in 0..2_000usize {
-            sql += &format!("c{i} AS (SELECT a{i}, b FROM c{}), ", i.saturating_sub(1));
-        }
-        sql += "z AS (SELECT 1) SELECT ";
-        for i in 0..20_000 {
-            sql += &format!("f(t.x{i}, (1 + 2)) AS y{i}, ");
-        }
-        sql += "1 FROM c1999 t ";
-        for i in 0..2_000 {
-            sql += &format!("JOIN c{i} ON c{i}.a = (SELECT 1 FROM u WHERE u.b = t.b) ");
-        }
-        sql += "ORDER BY ";
-        let start = std::time::Instant::now();
-        let c = analyze(&sql, sql.len(), Dialect::Postgres);
-        // Generous for a debug build in a busy parallel suite; quadratic work
-        // over these ~400,000 tokens would take far longer.
-        assert!(start.elapsed() < std::time::Duration::from_secs(2));
-        assert_eq!(c.kind, expr(Clause::OrderBy));
-        assert_eq!(c.scope.select_aliases.len(), 20_000);
-        assert_eq!(c.scope.tables.len(), 2_001);
-        assert_eq!(c.scope.ctes.len(), 2_001);
-    }
-
-    #[test]
-    fn every_offset_of_corpus_never_panics() {
-        let nested = "SELECT * FROM a WHERE x IN (SELECT y FROM b WHERE y IN (SELECT z FROM c \
-                      WHERE z IN (SELECT w FROM d WHERE w IN (SELECT v FROM e WHERE v IN \
-                      (SELECT u FROM f)))))";
-        let corpus = [
-            "",
-            "SELECT",
-            "SELECT 'unterminated FROM t WHERE",
-            "SELECT $$ never closed FROM t",
-            "SELECT $tag$ a $tag FROM t",
-            "SELECT (((( FROM t",
-            "SELECT ))))) FROM t ((",
-            "SELECT 'a;b' ; SELECT \"c;d\" FROM t; ",
-            nested,
-            "SELECT ação, \"Pedido\", `ordem` FROM tabela_çã t WHERE t.ñ = 'é' -- ☃",
-            "WITH x(a, b AS (SELECT FROM , ) SELECT x. FROM x,, JOIN ON ON",
-            "INSERT INTO app.t (a, b VALUES ((1, 2), (",
-            "UPDATE t SET a = (SELECT max(b) FROM u WHERE u.id = t.id), b = DEFAULT RETURNING *",
-            "DELETE FROM a USING b WHERE a.id = b.id AND",
-            "SELECT * FROM a NATURAL FULL OUTER JOIN b USING (id) ORDER BY 1 DESC NULLS LAST",
-            "/* open comment SELECT * FROM t",
-            "SELECT e'\\' FROM t # x\n FROM `a``b` . \"c\"\"d\" .",
-            "SELECT DISTINCT ON (a) a, b FROM t UNION SELECT * FROM (VALUES (1)) v(x) LATERAL",
-            "WITH RECURSIVE r AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT * FROM r AS",
-            "SELECT a.b.c.d.* FROM \"x\".\"y\" AS z (q, r) CROSS JOIN LATERAL f(z.q) g",
-            "INSERT INTO t SELECT * FROM u ON CONFLICT (a) DO UPDATE SET b = excluded.b",
-            "\u{0}\u{7}\t\u{b} SELECT ?, @x, :y, $1 FROM [t] {u}",
-        ];
-        for d in ALL {
-            for src in corpus {
-                for cursor in 0..=src.len() + 2 {
-                    let c = analyze(src, cursor, d);
-                    let len = src.len();
-                    assert!(c.prefix.start <= c.prefix.word_end && c.prefix.word_end <= len);
-                    assert!(c.scope.tables.iter().all(|t| t.offset <= len));
-                }
-            }
-        }
-    }
-}
+mod tests;
