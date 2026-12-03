@@ -458,6 +458,24 @@ impl Tunnels {
         waiter.wait(req.progress).await
     }
 
+    /// A lease on the tunnel of `cfg` only if it is open now: live, not
+    /// closing, and not gone down. Never starts or joins an establishment
+    /// and does no I/O, so it never asks anything: for loads that may not
+    /// prompt (design §6.2). [`SshError::NotEstablished`] when there is no
+    /// such tunnel. `cfg` must be a network connection with an `ssh` block.
+    pub fn lease_existing(&self, cfg: &ConnectionConfig) -> Result<TunnelLease, SshError> {
+        let key = key_of(cfg)?;
+        let slots = lock(&self.inner.slots);
+        let live = slots.iter().find_map(|s| match &s.state {
+            SlotState::Live(tunnel) if s.key == key => Some(tunnel.clone()),
+            _ => None,
+        });
+        drop(slots);
+        live.filter(|t| !t.lost.borrow().dead)
+            .and_then(|t| t.acquire())
+            .ok_or(SshError::NotEstablished)
+    }
+
     /// Removes the socket directories of processes that no longer run, once
     /// per process (blocking file work, and `kill -0` where there is no
     /// `/proc`), before the first tunnel creates its own.
@@ -1149,6 +1167,78 @@ mod tests {
             lease.lost_reason_within(Duration::ZERO).await.as_deref(),
             Some("gone")
         );
+    }
+
+    #[tokio::test]
+    async fn lease_existing_needs_ready_tunnel() {
+        use crate::db::testing::{register_fake_ssh, FakeSsh};
+        use crate::secrets::{MemorySecretStore, Secrets};
+        use crate::ssh::prompt::DenyPrompter;
+        let d = socket::tests::short_tempdir();
+        let tunnels = Tunnels::with_idle(SshEnv::isolated(d.path()), Duration::from_secs(60));
+        let host = "fake-ssh://lease-existing-needs-ready-tunnel";
+        let hold = Arc::new(Notify::new());
+        let server = register_fake_ssh(
+            host,
+            FakeSsh {
+                hold: Some(hold.clone()),
+                ..FakeSsh::default()
+            },
+        );
+        let cfg = fake_tunneled(host);
+        // Nothing open: refused, and nothing is started.
+        assert_eq!(
+            tunnels.lease_existing(&cfg).err(),
+            Some(SshError::NotEstablished)
+        );
+        assert_eq!(server.establishments(), 0);
+
+        // Being established: still refused (it would wait for questions).
+        let secrets = Secrets::new(Arc::new(MemorySecretStore::new()));
+        let flight = {
+            let tunnels = tunnels.clone();
+            let cfg = cfg.clone();
+            tokio::spawn(async move {
+                let req = LeaseRequest {
+                    secrets: &secrets,
+                    prompter: Arc::new(DenyPrompter),
+                    timeout: Duration::from_secs(10),
+                    progress: None,
+                };
+                tunnels.lease(&cfg, req).await
+            })
+        };
+        while server.establishments() == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            tunnels.lease_existing(&cfg).err(),
+            Some(SshError::NotEstablished)
+        );
+        hold.notify_one();
+        let first = flight.await.unwrap().expect("fake tunnel");
+
+        // Live: a lease on the same tunnel, without another login.
+        let second = tunnels.lease_existing(&cfg).expect("live tunnel");
+        assert_eq!(second.endpoint(), first.endpoint());
+        assert_eq!(server.establishments(), 1);
+        drop(second);
+
+        // Gone down: refused.
+        first.hold.tunnel.set_dead("gone".into());
+        assert_eq!(
+            tunnels.lease_existing(&cfg).err(),
+            Some(SshError::NotEstablished)
+        );
+        // Another connection's tunnel never serves this one.
+        let mut other = cfg.clone();
+        other.id = "other".into();
+        assert_eq!(
+            tunnels.lease_existing(&other).err(),
+            Some(SshError::NotEstablished)
+        );
+        drop(first);
+        tunnels.shutdown().await;
     }
 
     #[test]

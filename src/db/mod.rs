@@ -197,6 +197,11 @@ pub struct ConnectContext {
     /// [`ConnectStage::Database`] before the driver connects through the
     /// tunnel; a connection without a tunnel reports nothing.
     pub progress: Option<ProgressFn>,
+    /// Whether the connection may ask anything. `false` (the app's
+    /// background loads, design §6.2) uses only a tunnel that is already
+    /// open ([`Tunnels::lease_existing`]): it never starts one, so it never
+    /// asks an SSH question.
+    pub interactive: bool,
 }
 
 impl ConnectContext {
@@ -209,6 +214,7 @@ impl ConnectContext {
             tunnels,
             prompter: Arc::new(DenyPrompter),
             progress: None,
+            interactive: true,
         }
     }
 }
@@ -218,6 +224,7 @@ impl std::fmt::Debug for ConnectContext {
         f.debug_struct("ConnectContext")
             .field("tunnels", &self.tunnels)
             .field("progress", &self.progress.is_some())
+            .field("interactive", &self.interactive)
             .finish_non_exhaustive()
     }
 }
@@ -368,8 +375,10 @@ pub fn driver_for_config(cfg: &ConnectionConfig) -> Result<Box<dyn Driver>, DbEr
 ///    fails); `none` and SQLite send no password.
 /// 2. A connection with an `ssh` block takes a lease on its tunnel from
 ///    `ctx.tunnels` (live, being set up, or new), asking `ctx.prompter`
-///    what the login needs; a failure is [`DbError::Ssh`]. The time the
-///    user takes to answer never counts: each network step of the login
+///    what the login needs; a failure is [`DbError::Ssh`]. A context that
+///    is not `interactive` only takes a tunnel that is open now
+///    ([`SshError::NotEstablished`] otherwise), so it asks nothing. The
+///    time the user takes to answer never counts: each network step of the login
 ///    has its own limit (`ConnectTimeout`, else `timeout`).
 /// 3. The driver connects (through the tunnel's socket), bounded by
 ///    `timeout` ([`DbError::Timeout`]). Through a tunnel, a connection
@@ -403,11 +412,12 @@ async fn connect_with(
                 timeout,
                 progress: ctx.progress.as_deref(),
             };
-            let lease = ctx
-                .tunnels
-                .lease(cfg, req)
-                .await
-                .map_err(|e| DbError::Ssh(Box::new(e)))?;
+            let lease = if ctx.interactive {
+                ctx.tunnels.lease(cfg, req).await
+            } else {
+                ctx.tunnels.lease_existing(cfg)
+            }
+            .map_err(|e| DbError::Ssh(Box::new(e)))?;
             if let Some(progress) = &ctx.progress {
                 let warnings = lease.take_new_warnings();
                 if !warnings.is_empty() {

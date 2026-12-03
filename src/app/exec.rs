@@ -534,6 +534,7 @@ impl App {
         let ev = match ev {
             SessionEvent::DatabaseChanged { database } => {
                 self.database_changed(tab_id, database);
+                self.completion_tab_moved(tab_id);
                 return Control::Continue;
             }
             SessionEvent::Connecting { stage } => {
@@ -566,6 +567,9 @@ impl App {
             SessionEvent::TxDone { op, result } => Some((*op, result.clone())),
             _ => None,
         };
+        let ddl =
+            matches!(&ev, SessionEvent::Done { summary, .. } if summary.kind == StatementKind::Ddl);
+        let connected = matches!(&ev, SessionEvent::Connected { .. });
         let Some(tab) = self.tabs.get_mut(tab_id) else {
             return Control::Continue;
         };
@@ -575,6 +579,15 @@ impl App {
         }
         if let Some((msg, level)) = status {
             self.set_status(msg, level);
+        }
+        if connected {
+            self.completion_tab_connected(tab_id);
+        }
+        if ddl {
+            self.after_ddl(tab_id);
+        }
+        if let Some((op, result)) = &done {
+            self.completion_tx_done(tab_id, *op, result.is_ok());
         }
         match done {
             Some((op, result)) => self.tx_done(tab_id, op, &result),

@@ -43,7 +43,11 @@
 //! [`Tunnels`](crate::ssh::Tunnels) runs a [`FakeSsh`] in place of logging
 //! in, inside its single flight, asking the fake's questions through the
 //! real prompter. The lease it gives has no socket; pair it with a fake
-//! database server, which ignores it.
+//! database server, which ignores it. A fake tunnel is a real tunnel slot,
+//! so [`Tunnels::lease_existing`](crate::ssh::Tunnels::lease_existing)
+//! (the background loads that may not ask anything) leases it only once
+//! it is up, and never starts one: [`FakeSshServer::establishments`]
+//! counts only the tunnels an interactive connection started.
 //!
 //! [`open_session`]: super::open_session
 //! [`driver_for_config`]: super::driver_for_config
@@ -171,6 +175,8 @@ pub enum FakeExec {
     },
     /// A data change of this many rows, without a result set.
     Affected(u64),
+    /// A schema change ([`StatementKind::Ddl`]), without a result set.
+    Ddl,
     /// Fails with this error.
     Fail(DbError),
     /// Panics (the worker running it dies).
@@ -675,6 +681,7 @@ impl Session for FakeSession {
                 Ok(Self::summary(StatementKind::Select, None))
             }
             Some(FakeExec::Affected(n)) => Ok(Self::summary(StatementKind::Other, Some(*n))),
+            Some(FakeExec::Ddl) => Ok(Self::summary(StatementKind::Ddl, None)),
             Some(FakeExec::Fail(e)) => Err(e.clone()),
             Some(FakeExec::Panic) => panic!("fake server panicked running {text}"),
             Some(FakeExec::UntilCancelled) => {

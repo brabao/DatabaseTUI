@@ -16,6 +16,7 @@
 //! questions SSH tunnels ask the user), `vim` (the glue between the vim
 //! engine and the app) and `draw` (rendering).
 
+pub mod completion;
 mod connect;
 mod dbpanel;
 mod draw;
@@ -37,6 +38,7 @@ mod vim;
 pub use connect::PendingConnect;
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -50,8 +52,8 @@ use tokio::task::JoinHandle;
 use crate::clipboard::{Clipboard, ClipboardMode, CopyResult, PasteTarget};
 use crate::config::connections::ConnectionStore;
 use crate::config::file_connections::FileConnections;
-use crate::config::settings::{Keymap, Settings};
-use crate::db::worker::{SessionEvent, SessionHandle, SessionId};
+use crate::config::settings::{CompletionSettings, Keymap, Settings};
+use crate::db::worker::{SessionEvent, SessionId};
 use crate::db::ConnectContext;
 use crate::editor::vim::VimShared;
 use crate::editor::{self, FindOutcome, FindState, KeyOutcome};
@@ -61,6 +63,7 @@ use crate::metadata::{MetaKey, MetadataCache};
 use crate::output::OutputPanelState;
 use crate::paths::AppPaths;
 use crate::secrets::Secrets;
+use crate::snippets::SnippetStore;
 use crate::ssh::{Prompter, Tunnels};
 use crate::ui::db_tree::DbTree;
 use crate::ui::files_panel::FilesPanelState;
@@ -153,11 +156,19 @@ pub struct App {
     cache: MetadataCache,
     /// Metadata worker per connection, or per database of a connection
     /// with a database level (separate from the tabs' workers).
-    meta: HashMap<MetaKey, SessionHandle>,
+    meta: HashMap<MetaKey, dbpanel::MetaWorker>,
     /// Requests sent to each metadata worker, with the cache generation
-    /// they were sent at, and not answered yet (redone after a password
-    /// prompt when the worker could not connect).
-    meta_unanswered: HashMap<MetaKey, Vec<(u64, crate::db::worker::MetadataRequest)>>,
+    /// they were sent at and who asked, and not answered yet (redone
+    /// after a password prompt, or by a worker that replaced a quiet one).
+    meta_unanswered: HashMap<MetaKey, Vec<dbpanel::Asked>>,
+    /// What completion loads for each key: its search path and schemas.
+    completion_loads: HashMap<MetaKey, completion::KeyLoad>,
+    /// The snippets offered by completion (built-ins and `snippets.toml`).
+    snippets: SnippetStore,
+    /// `<config_dir>/snippets.toml`.
+    snippets_path: PathBuf,
+    /// The `[completion]` settings.
+    completion_settings: CompletionSettings,
     /// The metadata worker the picker's database step started to list
     /// databases, while nothing else uses it: closed once the list came
     /// and the step no longer waits for it.
@@ -334,6 +345,12 @@ impl App {
             crate::session::load(&session_path)
         };
 
+        let snippets_path = paths.config_dir.join("snippets.toml");
+        let (snippets, snippets_warning) = SnippetStore::load(&snippets_path);
+        if let Some(w) = &snippets_warning {
+            startup.push((w.clone(), MessageLevel::Warning));
+        }
+
         let tabs = Tabs::with_defaults(settings.editor.clone());
         let mut app = App {
             rt,
@@ -367,6 +384,10 @@ impl App {
             cache: MetadataCache::default(),
             meta: HashMap::new(),
             meta_unanswered: HashMap::new(),
+            completion_loads: HashMap::new(),
+            snippets,
+            snippets_path,
+            completion_settings: settings.completion.clone(),
             picker_meta: None,
             workspace,
             files,
@@ -411,8 +432,13 @@ impl App {
         for (msg, level) in startup {
             app.append_status(msg, level);
         }
+        if let Some(w) = snippets_warning {
+            app.record_notice("", w);
+        }
         app.restore_session(loaded, &session_path);
         app.sync_idle_tx_modes();
+        let active = app.tabs.active().id;
+        app.ensure_completion_metadata(active, completion::Trigger::Implicit);
         if shared {
             app.warn(tr(Msg::InstanceLocked).to_string());
         } else {
@@ -448,6 +474,12 @@ impl App {
             self.nav_keys.reset();
         }
         self.sync_ssh_prompts();
+        // The picker's database step may have closed (`Esc`).
+        self.release_picker_worker(false);
+        if self.tabs.active().id != before.0 {
+            let active = self.tabs.active().id;
+            self.ensure_completion_metadata(active, completion::Trigger::Implicit);
+        }
         self.autosave_if_due();
         control
     }
@@ -545,8 +577,8 @@ impl App {
         for job in self.exports.values() {
             job.handle.cancel();
         }
-        for h in self.meta.values() {
-            h.send(crate::db::worker::SessionCommand::Close);
+        for w in self.meta.values() {
+            w.handle.send(crate::db::worker::SessionCommand::Close);
         }
         self.history = None;
         if let Some(tx) = self.persist.take() {
@@ -576,7 +608,33 @@ impl App {
             tunnels: self.tunnels.clone(),
             prompter: self.prompter.clone(),
             progress: None,
+            interactive: true,
         }
+    }
+
+    /// What a load nobody asked for needs: like [`App::connect_ctx`], but
+    /// it never asks for a password or an SSH answer and never opens a
+    /// tunnel (see [`ConnectContext::interactive`]).
+    fn quiet_ctx(&self) -> ConnectContext {
+        ConnectContext {
+            interactive: false,
+            ..self.connect_ctx()
+        }
+    }
+
+    /// The completion metadata loaded so far, for every connection.
+    pub fn metadata(&self) -> &MetadataCache {
+        &self.cache
+    }
+
+    /// The snippets completion offers.
+    pub fn snippets(&self) -> &SnippetStore {
+        &self.snippets
+    }
+
+    /// The `[completion]` settings.
+    pub fn completion_settings(&self) -> &CompletionSettings {
+        &self.completion_settings
     }
 
     /// OSC 52 sequences queued by copies since the last call. The main loop
@@ -953,6 +1011,8 @@ impl App {
             Action::Replace => self.open_find(true),
             Action::ToggleKeymap => self.toggle_keymap(),
             Action::ToggleTxMode => self.toggle_tx_mode(),
+            Action::ReloadMetadata => self.reload_editor_metadata(),
+            Action::ReloadSnippets => self.reload_snippets(),
         }
         Control::Continue
     }

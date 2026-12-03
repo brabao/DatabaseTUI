@@ -23,7 +23,7 @@ use databasetui::db::types::{DriverKind, Product, ServerVersion, TxMode, TxState
 use databasetui::db::worker::SessionEvent;
 use databasetui::db::DbError;
 use databasetui::i18n::{tr, trf, Msg};
-use databasetui::metadata::MetaKey;
+use databasetui::metadata::{LoadState, MetaKey};
 use databasetui::output::HistoryStore;
 use databasetui::output::{summary_text, HistoryEntry, RunStatus};
 use databasetui::paths::AppPaths;
@@ -2828,6 +2828,24 @@ fn fake_toml(host: &str, mode: &str) -> String {
     )
 }
 
+/// The metadata key of `f1`'s database `app`.
+fn app_key() -> MetaKey {
+    MetaKey::new("f1", Some("app"))
+}
+
+/// Waits for completion's metadata of `key` (its search path and every
+/// schema in it): its worker connected and answered.
+fn completion_loaded(t: &mut TestApp, key: &MetaKey) {
+    t.pump_until("completion's metadata", TIMEOUT, |a| {
+        let cache = a.metadata();
+        a.completion_search_path_state(key) == Some(&LoadState::Loaded)
+            && cache.search_path(key).is_some_and(|path| {
+                path.iter()
+                    .all(|s| cache.schema_state(key, s) == Some(&LoadState::Loaded))
+            })
+    });
+}
+
 /// A fake Postgres server at `fake://{name}` that only accepts `ok`.
 fn fake_server(name: &str) -> (String, FakeServer) {
     let host = format!("fake://{name}");
@@ -2887,7 +2905,9 @@ fn missing_password_prompts_then_runs() {
     t.plain(KeyCode::Enter);
     assert!(t.app.modal().is_none());
     t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 1") == 1);
-    assert_eq!(server.connections(), 1);
+    // Completion's worker loads once the run brought the password.
+    completion_loaded(&mut t, &app_key());
+    assert_eq!(server.connections(), 2);
     assert_eq!(server.executed(), ["select 1"]);
     // Asking for the password is not an error of the run.
     assert!(t
@@ -2954,7 +2974,9 @@ fn typed_password_not_saved_after_another_failure() {
     );
     t.plain(KeyCode::F(5));
     t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 9") == 1);
-    assert_eq!(server.connections(), 1);
+    // The run's session, then completion's worker with the same password.
+    completion_loaded(&mut t, &app_key());
+    assert_eq!(server.connections(), 2);
     t.pump_for(Duration::from_millis(200));
     assert_eq!(keyring_password(&t.keyring, "f1"), None);
 }
@@ -3319,6 +3341,7 @@ fn picker_database_opens_the_session_there() {
         b.databases(&["app", "other"])
     });
     pick_fake_database(&mut t, 1);
+    completion_loaded(&mut t, &MetaKey::new("f1", Some("other")));
     t.type_str("select 1");
     t.plain(KeyCode::F(5));
     t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 1") == 1);
@@ -3331,8 +3354,10 @@ fn picker_database_opens_the_session_there() {
     t.plain(KeyCode::F(5));
     t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 1") == 2);
     assert_ne!(tab_session(&t.app), Some(first));
-    // The picker's worker and the tab's two sessions.
-    assert_eq!(server.connections(), 3);
+    completion_loaded(&mut t, &app_key());
+    // The picker's worker, completion's two (one per database) and the
+    // tab's two sessions.
+    assert_eq!(server.connections(), 5);
 }
 
 #[test]
@@ -4477,6 +4502,8 @@ fn fake_big_result(name: &str) -> (TestApp, String, FakeServer) {
     t.type_str("ok");
     t.plain(KeyCode::Enter);
     t.pump_until("first page", TIMEOUT, |a| TestApp::result_rows(a) >= 500);
+    // Completion's worker connects once the run brought the password.
+    completion_loaded(&mut t, &app_key());
     t.key(KeyCode::Down, KeyModifiers::ALT);
     assert_eq!(t.app.focus(), Focus::Bottom);
     (t, host, server)
@@ -4521,8 +4548,9 @@ fn export_all_prompts_password() {
     let text = std::fs::read_to_string(&out).unwrap();
     assert_eq!(text.lines().count(), 1201);
     assert!(text.starts_with("x\n1\n2\n"));
-    // The tab's session, then the export's (in the result's database).
-    assert_eq!(server.connections(), 2);
+    // The tab's session, completion's worker, then the export's (in the
+    // result's database).
+    assert_eq!(server.connections(), 3);
     let database = t
         .app
         .tabs()
@@ -4961,11 +4989,13 @@ fn picker_closes_unused_home_metadata_worker() {
     t.type_str("select 1");
     t.plain(KeyCode::F(5));
     t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 1") == 1);
-    // Only the tab's session stays open.
+    completion_loaded(&mut t, &MetaKey::new("f1", Some("other")));
+    // Only the tab's session and completion's worker on `other` stay
+    // open.
     t.pump_until("the home worker to close", TIMEOUT, |_| {
-        server.open_sessions() == 1
+        server.open_sessions() == 2
     });
-    assert_eq!(server.connections(), 2);
+    assert_eq!(server.connections(), 3);
     // A worker the picker did not start stays.
     t.plain(KeyCode::F(2));
     t.plain(KeyCode::Enter);
@@ -5186,8 +5216,10 @@ fn ssh_host_key_modal_trust() {
     t.plain(KeyCode::Char('y'));
     assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
     t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 1") == 1);
+    // Completion's worker goes through the tunnel the run opened.
+    completion_loaded(&mut t, &app_key());
     assert_eq!(tunnel.establishments(), 1);
-    assert_eq!(server.connections(), 1);
+    assert_eq!(server.connections(), 2);
 }
 
 #[test]
@@ -5442,10 +5474,12 @@ fn restored_tabs_share_one_host_key_prompt() {
     t.pump_until("the three runs", TIMEOUT, |a| {
         (1..=3).all(|i| ok_entries(a, &format!("select {i}")) == 1)
     });
+    completion_loaded(&mut t, &app_key());
     t.pump_for(Duration::from_millis(100));
     assert!(t.app.modal().is_none(), "one question only");
     assert_eq!(tunnel.establishments(), 1);
-    assert_eq!(server.connections(), 3);
+    // The three tabs' sessions and completion's worker.
+    assert_eq!(server.connections(), 4);
 }
 
 #[test]
@@ -5708,16 +5742,17 @@ fn dialogs_opened_behind_an_ssh_question_wait_for_it() {
         std::fs::write(p.data_dir.join("session.toml"), session).unwrap();
     });
     t.keyring.set("f2", &Secret::new("bad".into())).unwrap();
-    // `f2` connects (held), then `f1` asks about its host key.
+    // `f2` connects (held), then `f1` asks about its host key. Activating
+    // `f2` also starts completion's quiet worker there (held too).
     t.key(KeyCode::PageDown, KeyModifiers::CONTROL);
     t.plain(KeyCode::F(5));
-    t.pump_until("the attempt", TIMEOUT, |_| plain_server.attempts() == 1);
+    t.pump_until("the attempts", TIMEOUT, |_| plain_server.attempts() == 2);
     t.key(KeyCode::PageUp, KeyModifiers::CONTROL);
     t.plain(KeyCode::F(5));
     t.pump_until("the host key question", TIMEOUT, host_key_modal);
     // `f2`'s password is refused meanwhile: its dialog waits behind the
-    // question.
-    gate.notify_one();
+    // question (completion's quiet worker gives up silently).
+    gate.notify_waiters();
     t.pump_for(Duration::from_millis(200));
     assert!(host_key_modal(&t.app), "{:?}", t.app.modal());
     t.plain(KeyCode::Char('y'));

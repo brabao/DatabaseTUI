@@ -271,6 +271,10 @@ pub struct EditorTab {
     /// The database of a `UseDatabase` sent and not answered yet: the tab
     /// takes it when the session confirms (`TxDone`).
     pub use_pending: Option<String>,
+    /// A DDL statement ran inside the open manual transaction: the
+    /// completion metadata is refreshed once it commits (a rollback
+    /// clears the mark).
+    pub ddl_pending: bool,
     /// The run (current or superseded) whose pending result the session is
     /// reading to its end without cancelling it (`Draining`), until that
     /// statement ends, a later run starts or a transaction command answers
@@ -348,6 +352,7 @@ impl EditorTab {
             confirmed_run: None,
             session_database: None,
             use_pending: None,
+            ddl_pending: false,
             draining: None,
             session: None,
             connecting: false,
@@ -473,6 +478,7 @@ impl EditorTab {
         self.tx = TxState::Idle;
         self.session_database = None;
         self.use_pending = None;
+        self.ddl_pending = false;
         // The next session starts in the connection's initial mode, which
         // the app puts in `tx_mode` (it knows the connection).
         self.chosen_mode = None;

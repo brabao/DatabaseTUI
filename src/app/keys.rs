@@ -130,6 +130,11 @@ pub enum Action {
     /// Switch the active tab between autocommit and manual transactions
     /// (palette only).
     ToggleTxMode,
+    /// Reload the completion metadata of the active tab's connection
+    /// (palette only).
+    ReloadMetadata,
+    /// Read `snippets.toml` again (palette only).
+    ReloadSnippets,
 }
 
 impl Action {
@@ -191,10 +196,17 @@ impl Action {
         Action::Replace,
         Action::ToggleKeymap,
         Action::ToggleTxMode,
+        Action::ReloadMetadata,
+        Action::ReloadSnippets,
     ];
 
     /// Actions with no shortcut, reached from the command palette only.
-    pub const PALETTE_ONLY: &'static [Action] = &[Action::ToggleKeymap, Action::ToggleTxMode];
+    pub const PALETTE_ONLY: &'static [Action] = &[
+        Action::ToggleKeymap,
+        Action::ToggleTxMode,
+        Action::ReloadMetadata,
+        Action::ReloadSnippets,
+    ];
 
     /// Description in the help and the README, where related actions share
     /// one row: the focus cycle (`Tab / Shift+Tab`) and the focus moves
@@ -269,6 +281,8 @@ impl Action {
             Action::Replace => Msg::KeyReplace,
             Action::ToggleKeymap => Msg::KeyToggleKeymap,
             Action::ToggleTxMode => Msg::KeyToggleTxMode,
+            Action::ReloadMetadata => Msg::KeyReloadEditorMetadata,
+            Action::ReloadSnippets => Msg::KeyReloadSnippets,
         }
     }
 }
@@ -781,7 +795,9 @@ mod tests {
             | Action::Find
             | Action::Replace
             | Action::ToggleKeymap
-            | Action::ToggleTxMode => assert!(Action::ALL.contains(&a), "{a:?}"),
+            | Action::ToggleTxMode
+            | Action::ReloadMetadata
+            | Action::ReloadSnippets => assert!(Action::ALL.contains(&a), "{a:?}"),
         }
     }
 
