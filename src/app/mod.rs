@@ -11,10 +11,11 @@
 //! the UI: the connection form's test, saved passwords and the password
 //! dialog that redoes the action that needed one), `history` (the history
 //! writer task), `persist` (restoring the session and the task that saves
-//! it), `results` (copying and exporting results), `tx` (Commit/Rollback,
-//! the transaction mode and closing with a transaction open), `ssh` (the
-//! questions SSH tunnels ask the user), `vim` (the glue between the vim
-//! engine and the app) and `draw` (rendering).
+//! it), `plan` (EXPLAIN and its confirmation), `results` (copying and
+//! exporting results), `tx` (Commit/Rollback, the transaction mode and
+//! closing with a transaction open), `ssh` (the questions SSH tunnels ask
+//! the user), `vim` (the glue between the vim engine and the app) and
+//! `draw` (rendering).
 
 pub mod completion;
 mod connect;
@@ -28,6 +29,7 @@ pub mod keys;
 pub mod layout;
 pub mod nav;
 mod persist;
+mod plan;
 mod results;
 pub mod ssh;
 mod ssh_preview;
@@ -53,7 +55,7 @@ use crate::clipboard::{Clipboard, ClipboardMode, CopyResult, PasteTarget};
 use crate::config::connections::ConnectionStore;
 use crate::config::file_connections::FileConnections;
 use crate::config::settings::{CompletionSettings, Keymap, Settings};
-use crate::db::worker::{SessionEvent, SessionId};
+use crate::db::worker::{RunKind, SessionEvent, SessionId};
 use crate::db::ConnectContext;
 use crate::editor::vim::VimShared;
 use crate::editor::{self, FindOutcome, FindState, KeyOutcome};
@@ -203,8 +205,9 @@ pub struct App {
     /// app's lifetime (`None` when another instance has it, or no lock
     /// could be taken).
     _instance_lock: Option<std::fs::File>,
-    /// Run the active tab once the connection picker closes with a choice.
-    run_after_pick: bool,
+    /// Run the active tab this way once the connection picker closes with
+    /// a choice.
+    run_after_pick: Option<RunKind>,
     /// The connection form's running test: its id and its task.
     connect_test: Option<(u64, tokio::task::AbortHandle)>,
     /// The form's SSH fields when the running test started.
@@ -244,9 +247,10 @@ pub struct App {
     /// The connection form whose save waits for a transaction to end
     /// (`AfterTx::EditConnection`): it comes back if the save is given up.
     tx_form: Option<ConnectionFormState>,
-    /// The statements the open [`Modal::ConfirmDestructive`] asks about:
-    /// its `Enter` runs the tab again with these accepted.
-    destructive_run: Option<Vec<String>>,
+    /// The statements the open [`Modal::ConfirmDestructive`] or
+    /// [`Modal::ConfirmAnalyze`] asks about: its `Enter` runs the tab
+    /// again with these accepted.
+    confirming_run: Option<Vec<String>>,
     /// The resolution of the connection form's SSH fields being made: its
     /// id, the fields it is for and its task (see
     /// [`App::sync_ssh_preview`]).
@@ -405,7 +409,7 @@ impl App {
             persist_failed: shared,
             clean_quit: false,
             _instance_lock: instance_lock,
-            run_after_pick: false,
+            run_after_pick: None,
             connect_test: None,
             connect_test_ssh: None,
             next_connect_test: 0,
@@ -421,7 +425,7 @@ impl App {
             tx_wait: None,
             tx_resume: None,
             tx_form: None,
-            destructive_run: None,
+            confirming_run: None,
             ssh_preview: None,
             next_ssh_preview: 0,
             ssh_prompts: ssh::PromptQueue::new(),
@@ -974,10 +978,12 @@ impl App {
     fn dispatch(&mut self, a: Action) -> Control {
         match a {
             Action::Run => self.execute(),
+            Action::Explain => self.explain(false),
+            Action::ExplainAnalyze => self.explain(true),
             Action::Cancel => self.cancel(),
             Action::Commit => self.tx_command(true),
             Action::Rollback => self.tx_command(false),
-            Action::ChooseConnection => self.open_picker(false),
+            Action::ChooseConnection => self.open_picker(None),
             Action::NewConsole => {
                 self.tabs.open_console();
                 self.focus = Focus::Editor;
@@ -1197,16 +1203,21 @@ impl App {
             ModalOutcome::Close if matches!(self.modal, Some(Modal::TxClose { .. })) => {
                 self.tx_close_cancelled();
             }
-            ModalOutcome::Close if matches!(self.modal, Some(Modal::ConfirmDestructive { .. })) => {
+            ModalOutcome::Close
+                if matches!(
+                    self.modal,
+                    Some(Modal::ConfirmDestructive { .. } | Modal::ConfirmAnalyze { .. })
+                ) =>
+            {
                 self.modal = None;
-                self.destructive_run = None;
+                self.confirming_run = None;
                 self.set_status(tr(Msg::RunCancelledByUser), MessageLevel::Warning);
             }
             ModalOutcome::TxCommit => return self.tx_close_chosen(true),
             ModalOutcome::TxRollback => return self.tx_close_chosen(false),
             ModalOutcome::Close => {
                 self.modal = None;
-                self.run_after_pick = false;
+                self.run_after_pick = None;
             }
             ModalOutcome::SubmitPassword => self.submit_password(),
             ModalOutcome::SshTrust => self.answer_ssh_prompt(ssh::SshChoice::Trust),
@@ -1227,22 +1238,21 @@ impl App {
                     }
                     ModalAction::Export(req) => self.start_export(req),
                     ModalAction::AbortTx(id) => self.abort_tx(id),
-                    ModalAction::RunAbortingTx { tab, confirmed } => {
+                    ModalAction::RunAbortingTx {
+                        tab,
+                        kind,
+                        confirmed,
+                    } => {
                         if self.tabs.active().id == tab {
-                            self.run_active(exec::RunConsent {
-                                destructive: confirmed,
-                                aborting_tx: true,
-                            });
+                            self.run_active(
+                                exec::RunConsent::accepted(kind, confirmed, true),
+                                kind,
+                            );
                         }
                     }
-                    ModalAction::RunDestructive(tab) => {
-                        let confirmed = self.destructive_run.take();
-                        if self.tabs.active().id == tab {
-                            self.run_active(exec::RunConsent {
-                                destructive: confirmed,
-                                aborting_tx: false,
-                            });
-                        }
+                    ModalAction::RunDestructive(tab) => self.run_confirmed(tab, RunKind::Query),
+                    ModalAction::RunAnalyze(tab) => {
+                        self.run_confirmed(tab, RunKind::Explain { analyze: true })
                     }
                 }
             }
@@ -1322,12 +1332,22 @@ impl App {
         typed: connect::FormSecrets,
     ) {
         let id = c.id.clone();
-        let run = std::mem::take(&mut self.run_after_pick);
-        if self.save_connection(c, typed) && run {
+        let run = self.run_after_pick.take();
+        if self.save_connection(c, typed) && run.is_some() {
             if let Some(i) = self.store.connections.iter().position(|c| c.id == id) {
-                self.run_after_pick = true;
+                self.run_after_pick = run;
                 self.pick_connection(i);
             }
+        }
+    }
+
+    /// Runs tab `tab` as `kind` with the statements its confirmation
+    /// ([`Modal::ConfirmDestructive`], [`Modal::ConfirmAnalyze`]) accepted,
+    /// unless another tab is active by now.
+    fn run_confirmed(&mut self, tab: u64, kind: RunKind) {
+        let confirmed = self.confirming_run.take();
+        if self.tabs.active().id == tab {
+            self.run_active(exec::RunConsent::accepted(kind, confirmed, false), kind);
         }
     }
 

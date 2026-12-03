@@ -162,7 +162,7 @@ impl App {
             None => {
                 let Some(conn) = tab.connection_id.clone() else {
                     // Nothing to remember it for: the picker comes first.
-                    self.open_picker(false);
+                    self.open_picker(None);
                     return;
                 };
                 tab.chosen_mode = Some((conn, next));
@@ -362,7 +362,7 @@ impl App {
     /// connection's form stays in `tx_form` and comes back as it was typed
     /// once no modal is open ([`App::tx_after_event`]).
     fn tx_given_up(&mut self) {
-        self.run_after_pick = false;
+        self.run_after_pick = None;
     }
 
     /// Does `then`, asked from tab `origin`, now that no transaction is in
@@ -375,7 +375,7 @@ impl App {
                 let index = self.store.connections.iter().position(|c| c.id == id);
                 match index {
                     Some(i) if self.activate(origin) => self.pick_connection(i),
-                    _ => self.run_after_pick = false,
+                    _ => self.run_after_pick = None,
                 }
             }
             AfterTx::SwitchDatabase(db) => {
@@ -413,7 +413,7 @@ impl App {
                 true
             }
             None => {
-                self.run_after_pick = false;
+                self.run_after_pick = None;
                 false
             }
         }

@@ -9,9 +9,10 @@ use super::layout::{compute, BottomTab};
 use super::nav::NavInput;
 use super::tabs::{EditorTab, Outcome, PendingRun};
 use super::{App, Control, PendingConnect};
+use crate::config::connections::ConnectionConfig;
 use crate::db::types::{DriverKind, Product, ServerVersion, StatementKind, TxState};
 use crate::db::worker::{
-    spawn_session, SessionCommand, SessionEvent, SessionId, SessionSpec, TxOp, PAGE_SIZE,
+    spawn_session, RunKind, SessionCommand, SessionEvent, SessionId, SessionSpec, TxOp, PAGE_SIZE,
 };
 use crate::db::DbError;
 use crate::editor::{Buffer, Pos};
@@ -19,7 +20,7 @@ use crate::i18n::{tr, trf, Msg};
 use crate::output::{EntryUpdate, NewEntry, RunStatus};
 use crate::result::{GridOutcome, ResultSet};
 use crate::sql::safety::{destructive, DestructiveReason};
-use crate::sql::{split_statements, statement_at, Dialect};
+use crate::sql::{is_explain, split_statements, statement_at, Dialect};
 use crate::ssh::ConnectStage;
 use crate::ui::modal::statement_start;
 use crate::ui::result_panel::page_height;
@@ -78,10 +79,49 @@ pub(super) struct RunConsent {
     /// ([`Modal::ConfirmDestructive`](crate::ui::modal::Modal::ConfirmDestructive)):
     /// a run of exactly these does not ask; any other run does.
     pub destructive: Option<Vec<String>>,
+    /// The statements accepted on the EXPLAIN ANALYZE confirmation
+    /// ([`Modal::ConfirmAnalyze`](crate::ui::modal::Modal::ConfirmAnalyze)),
+    /// likewise.
+    pub analyze: Option<Vec<String>>,
     /// Cancelling the statement running inside an open transaction, which
     /// may abort it (every engine but MySQL and MariaDB, see
     /// [`App::run_active`]).
     pub aborting_tx: bool,
+}
+
+impl RunConsent {
+    /// The consent of a run of `kind` whose confirmation (the one `kind`
+    /// asks, if any) accepted the statements `confirmed`.
+    pub(super) fn accepted(
+        kind: RunKind,
+        confirmed: Option<Vec<String>>,
+        aborting_tx: bool,
+    ) -> RunConsent {
+        match kind {
+            RunKind::Query => RunConsent {
+                destructive: confirmed,
+                analyze: None,
+                aborting_tx,
+            },
+            RunKind::Explain { .. } => RunConsent {
+                destructive: None,
+                analyze: confirmed,
+                aborting_tx,
+            },
+        }
+    }
+
+    /// The statements already accepted by the confirmation a run of `kind`
+    /// asks, if they are exactly `statements`.
+    fn confirmed(self, kind: RunKind, statements: &[String]) -> Option<Vec<String>> {
+        match kind {
+            RunKind::Query => self.destructive,
+            RunKind::Explain { analyze: true } => self.analyze,
+            // A plain EXPLAIN runs nothing: it never asks.
+            RunKind::Explain { analyze: false } => None,
+        }
+        .filter(|c| c == statements)
+    }
 }
 
 /// The destructive statements of `statements` (under `dialect`), as the
@@ -97,29 +137,35 @@ fn destructive_items(statements: &[String], dialect: Dialect) -> Vec<(String, De
 impl App {
     /// Runs the selection or the statement under the cursor on the active tab.
     pub(super) fn execute(&mut self) {
-        self.run_active(RunConsent::default());
+        self.run_active(RunConsent::default(), RunKind::Query);
     }
 
-    /// [`App::execute`], with what the user already agreed to. The checks,
-    /// in order: a Commit/Rollback awaited refuses the run; on a production
-    /// connection, destructive statements ask first
-    /// ([`Modal::ConfirmDestructive`](crate::ui::modal::Modal::ConfirmDestructive));
-    /// a new run that would cancel a statement running inside an open
-    /// transaction asks next: that aborts it on PostgreSQL, and on SQLite
-    /// interrupting a write rolls the whole transaction back (MySQL and
-    /// MariaDB undo only the statement, so they do not ask). The production
-    /// question comes first: it is about what the run does, and the
-    /// other one about the state of the session when it starts, which may
-    /// change while the first dialog is open (it is looked at afresh after
-    /// it).
-    pub(super) fn run_active(&mut self, consent: RunConsent) {
+    /// Runs (`kind` [`RunKind::Query`]) or explains the selection or the
+    /// statement under the cursor on the active tab, with what the user
+    /// already agreed to. The checks, in order: a Commit/Rollback awaited
+    /// refuses the run; a statement that is already an EXPLAIN is not
+    /// explained; what the run does may ask first: on a production
+    /// connection, destructive statements to run
+    /// ([`Modal::ConfirmDestructive`](crate::ui::modal::Modal::ConfirmDestructive)),
+    /// and on any connection, statements that write to explain with
+    /// ANALYZE ([`Modal::ConfirmAnalyze`](crate::ui::modal::Modal::ConfirmAnalyze),
+    /// which takes the production one's place); a new run that would
+    /// cancel a statement running inside an open transaction asks next:
+    /// that aborts it on PostgreSQL, and on SQLite interrupting a write
+    /// rolls the whole transaction back (MySQL and MariaDB undo only the
+    /// statement, so they do not ask). The question about what the run
+    /// does comes first: the other one is about the state of the session
+    /// when it starts, which may change while the first dialog is open
+    /// (it is looked at afresh after it). Without a connection, the
+    /// picker opens and the run follows the choice.
+    pub(super) fn run_active(&mut self, consent: RunConsent, kind: RunKind) {
         if self.tx_waits_on(self.tabs.active().id) {
             // Its Commit/Rollback is queued: a run would come first.
             self.refuse_while_busy();
             return;
         }
         let Some(conn_id) = self.tabs.active().connection_id.clone() else {
-            self.open_picker(true);
+            self.open_picker(Some(kind));
             return;
         };
         let Some(cfg) = self.store.get(&conn_id).cloned() else {
@@ -135,20 +181,26 @@ impl App {
             self.set_status(tr(Msg::NoStatement), MessageLevel::Warning);
             return;
         }
-        // The production confirmation holds only for the statements it
-        // listed (the editor may have changed since, e.g. a late paste).
-        let confirmed = consent.destructive.filter(|c| *c == statements);
-        if cfg.production && confirmed.is_none() {
-            let items = destructive_items(&statements, dialect);
-            if !items.is_empty() {
-                let tab = self.tabs.active().id;
-                self.destructive_run = Some(statements);
-                self.modal = Some(super::Modal::ConfirmDestructive { tab, items });
+        if kind != RunKind::Query && statements.iter().any(|s| is_explain(s, dialect)) {
+            self.set_status(tr(Msg::AlreadyExplain), MessageLevel::Warning);
+            return;
+        }
+        // A confirmation holds only for the statements it listed (the
+        // editor may have changed since, e.g. a late paste).
+        let aborting_tx = consent.aborting_tx;
+        let confirmed = consent.confirmed(kind, &statements);
+        if confirmed.is_none() {
+            let asked = match kind {
+                RunKind::Query => self.ask_destructive(&cfg, dialect, &statements),
+                RunKind::Explain { analyze: true } => self.ask_analyze(&cfg, dialect, &statements),
+                RunKind::Explain { analyze: false } => false,
+            };
+            if asked {
                 return;
             }
         }
         let tab = self.tabs.active();
-        if !consent.aborting_tx
+        if !aborting_tx
             && !matches!(cfg.kind, DriverKind::Mysql | DriverKind::Mariadb)
             && tab.session.is_some()
             && tab.tx == TxState::Open
@@ -162,6 +214,7 @@ impl App {
                 message: tr(Msg::RerunAbortsTx).to_string(),
                 on_yes: crate::ui::modal::ModalAction::RunAbortingTx {
                     tab: tab.id,
+                    kind,
                     confirmed,
                 },
             });
@@ -196,7 +249,14 @@ impl App {
             Vec::new()
         };
         if let Some(s) = &tab.session {
-            s.send(SessionCommand::Execute { run_id, statements });
+            s.send(match kind {
+                RunKind::Query => SessionCommand::Execute { run_id, statements },
+                RunKind::Explain { analyze } => SessionCommand::Explain {
+                    run_id,
+                    statements,
+                    analyze,
+                },
+            });
         }
         tab.running = Some(run_id);
         // A drain goes on: the new run waits behind it.
@@ -213,6 +273,7 @@ impl App {
             &located,
         );
         run.buffer_version = tab.buffer.version();
+        run.kind = kind;
         run.database = tab
             .session_database
             .clone()
@@ -227,6 +288,29 @@ impl App {
         if self.vis.bottom.is_none() {
             self.vis.bottom = Some(BottomTab::Result);
         }
+    }
+
+    /// On a production connection (`cfg`), asks before running the
+    /// destructive ones among `statements` (lexed with `dialect`), if any
+    /// ([`Modal::ConfirmDestructive`](crate::ui::modal::Modal::ConfirmDestructive));
+    /// true when it asks.
+    fn ask_destructive(
+        &mut self,
+        cfg: &ConnectionConfig,
+        dialect: Dialect,
+        statements: &[String],
+    ) -> bool {
+        if !cfg.production {
+            return false;
+        }
+        let items = destructive_items(statements, dialect);
+        if items.is_empty() {
+            return false;
+        }
+        let tab = self.tabs.active().id;
+        self.confirming_run = Some(statements.to_vec());
+        self.modal = Some(super::Modal::ConfirmDestructive { tab, items });
+        true
     }
 
     /// Cancels the active tab's run. When rows are already on screen this
@@ -715,11 +799,17 @@ impl App {
         let Some(cfg) = conn.and_then(|c| self.store.get(&c).cloned()) else {
             return false;
         };
+        // The run is redone as it was sent: a query or an EXPLAIN.
+        let kind = self
+            .tabs
+            .get(tab_id)
+            .and_then(|t| t.pending.as_ref())
+            .map_or(RunKind::Query, |run| run.kind);
         if !self.ask_password(
             &cfg.id,
             &cfg.name,
             e,
-            PendingConnect::Execute { tab: tab_id },
+            PendingConnect::Execute { tab: tab_id, kind },
         ) {
             return false;
         }
@@ -993,8 +1083,16 @@ fn statement_event(
         | SessionEvent::Draining { .. }
         | SessionEvent::CancelFailed { .. }
         | SessionEvent::DatabaseChanged { .. } => (Vec::new(), None),
-        // The app sends no `Explain` yet.
-        SessionEvent::Plan { .. } => (Vec::new(), None),
+        SessionEvent::Plan {
+            run_id,
+            index,
+            plan,
+        } => {
+            if current(tab, run_id) {
+                super::plan::show_plan(tab, index, *plan);
+            }
+            (Vec::new(), None)
+        }
         SessionEvent::Started { run_id, index, sql } => {
             // The worker drains one statement at a time: any drain is over.
             if tab.draining.is_some_and(|d| d != run_id) {
@@ -1135,6 +1233,8 @@ fn statement_event(
                     .as_ref()
                     .is_none_or(|run| index + 1 >= run.statements.len());
                 let mut without_rows = false;
+                // A plan stays: it is the statement's result.
+                let planned = tab.results.current().is_some_and(|t| t.plan.is_some());
                 if let Some(rs) = tab.results.current_mut().map(|t| &mut t.rs) {
                     rs.summary = Some(summary);
                     rs.elapsed = Some(elapsed);
@@ -1148,7 +1248,7 @@ fn statement_event(
                         rs.stopped = true;
                     }
                 }
-                if without_rows {
+                if without_rows && !planned {
                     tab.results.finish_without_rows(index, is_last);
                 }
             }

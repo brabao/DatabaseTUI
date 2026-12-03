@@ -296,6 +296,7 @@ pub fn summary_text(e: &HistoryEntry) -> String {
                 StatementKind::Insert => trf(Msg::OutputInserted, &[("n", &n)]),
                 StatementKind::Update => trf(Msg::OutputUpdated, &[("n", &n)]),
                 StatementKind::Delete => trf(Msg::OutputDeleted, &[("n", &n)]),
+                StatementKind::Explain => tr(Msg::OutputPlan).to_string(),
                 _ => tr(Msg::OutputOk).to_string(),
             }
         }
@@ -1039,6 +1040,7 @@ mod tests {
             (StatementKind::Delete, trf(Msg::OutputDeleted, &[("n", &3)])),
             (StatementKind::Ddl, tr(Msg::OutputOk).to_string()),
             (StatementKind::Other, tr(Msg::OutputOk).to_string()),
+            (StatementKind::Explain, tr(Msg::OutputPlan).to_string()),
         ];
         for (k, want) in cases {
             e.kind = k;

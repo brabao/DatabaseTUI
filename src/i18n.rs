@@ -959,6 +959,23 @@ pub enum Msg {
     SnippetsReloaded,
     /// Status: an action needs the active tab to have a connection.
     TabWithoutConnection,
+    /// Key help and palette: explain the statement (`Ctrl+E`).
+    KeyExplain,
+    /// Key help and palette: explain and analyze the statement (`Alt+E`).
+    KeyExplainAnalyze,
+    /// Title of a result tab showing a plan.
+    PlanTitle,
+    /// Output summary of an explained statement.
+    OutputPlan,
+    /// Status: the statement to explain is already an EXPLAIN.
+    AlreadyExplain,
+    /// Title of the EXPLAIN ANALYZE confirmation.
+    AnalyzeTitle,
+    /// The EXPLAIN ANALYZE confirmation, above the statements that write.
+    AnalyzeConfirm,
+    /// The EXPLAIN ANALYZE confirmation on MySQL and MariaDB: what the
+    /// rollback cannot undo.
+    AnalyzeNonTransactional,
 }
 
 /// Returns the text for `msg` in the current locale.
@@ -1936,6 +1953,26 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SnippetsReloaded) => "snippets recarregados",
         (Locale::En, Msg::TabWithoutConnection) => "the tab has no connection",
         (Locale::PtBr, Msg::TabWithoutConnection) => "a aba não tem conexão",
+        (Locale::En | Locale::PtBr, Msg::KeyExplain) => "Explain",
+        (Locale::En | Locale::PtBr, Msg::KeyExplainAnalyze) => "Explain analyze",
+        (Locale::En | Locale::PtBr, Msg::PlanTitle) => "Plan",
+        (Locale::En, Msg::OutputPlan) => "plan",
+        (Locale::PtBr, Msg::OutputPlan) => "plano",
+        (Locale::En, Msg::AlreadyExplain) => "the statement is already an EXPLAIN; run it with F5",
+        (Locale::PtBr, Msg::AlreadyExplain) => "o statement já é um EXPLAIN; rode com F5",
+        (Locale::En | Locale::PtBr, Msg::AnalyzeTitle) => "EXPLAIN ANALYZE",
+        (Locale::En, Msg::AnalyzeConfirm) => {
+            "These statements will really run and be undone at the end:"
+        }
+        (Locale::PtBr, Msg::AnalyzeConfirm) => {
+            "Estes statements vão rodar de verdade e ser desfeitos no fim:"
+        }
+        (Locale::En, Msg::AnalyzeNonTransactional) => {
+            "Non-transactional tables (MyISAM, MEMORY) are not undone."
+        }
+        (Locale::PtBr, Msg::AnalyzeNonTransactional) => {
+            "Tabelas não transacionais (MyISAM, MEMORY) não são desfeitas."
+        }
     }
 }
 

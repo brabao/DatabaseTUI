@@ -17,6 +17,11 @@ use crate::i18n::Msg;
 pub enum Action {
     /// Run the statement under the cursor (or the selection).
     Run,
+    /// Explain the statement under the cursor (or the selection).
+    Explain,
+    /// Explain and analyze the statement under the cursor (or the
+    /// selection): it runs, and is undone afterwards.
+    ExplainAnalyze,
     /// Cancel the running statement.
     Cancel,
     /// Commit the active tab's transaction.
@@ -140,6 +145,8 @@ impl Action {
     /// Every action, in the order the help lists them.
     pub const ALL: &'static [Action] = &[
         Action::Run,
+        Action::Explain,
+        Action::ExplainAnalyze,
         Action::Cancel,
         Action::Commit,
         Action::Rollback,
@@ -223,6 +230,8 @@ impl Action {
     pub fn title(self) -> Msg {
         match self {
             Action::Run => Msg::KeyRun,
+            Action::Explain => Msg::KeyExplain,
+            Action::ExplainAnalyze => Msg::KeyExplainAnalyze,
             Action::Cancel => Msg::KeyCancel,
             Action::Commit => Msg::KeyCommit,
             Action::Rollback => Msg::KeyRollback,
@@ -461,6 +470,12 @@ pub const BINDINGS: &[Binding] = &[
     bind(
         Action::Run,
         &[key(KeyCode::F(5)), ctrl(KeyCode::Enter)],
+        Scope::Global,
+    ),
+    bind(Action::Explain, &[ctrl(KeyCode::Char('E'))], Scope::Global),
+    bind(
+        Action::ExplainAnalyze,
+        &[alt(KeyCode::Char('E'))],
         Scope::Global,
     ),
     bind(Action::Cancel, &[key(KeyCode::F(9))], Scope::Global),
@@ -750,6 +765,8 @@ mod tests {
     fn check_listed(a: Action) {
         match a {
             Action::Run
+            | Action::Explain
+            | Action::ExplainAnalyze
             | Action::Cancel
             | Action::Commit
             | Action::Rollback
@@ -936,6 +953,12 @@ mod tests {
             // CONTROL and ALT must match exactly; SHIFT is ignored.
             (KeyCode::F(5), ctrl, ed, None),
             (KeyCode::F(5), shift, ed, Some(Run)),
+            (KeyCode::Char('e'), ctrl, ed, Some(Explain)),
+            (KeyCode::Char('E'), ctrl | shift, res, Some(Explain)),
+            (KeyCode::Char('e'), ctrl, out, Some(Explain)),
+            (KeyCode::Char('e'), alt, ed, Some(ExplainAnalyze)),
+            (KeyCode::Char('E'), alt | shift, files, Some(ExplainAnalyze)),
+            (KeyCode::Char('e'), ctrl | alt, ed, None),
         ];
         for (code, mods, c, want) in cases {
             assert_eq!(action_for(&ev(code, mods), c), want, "{code:?} {mods:?}");
@@ -963,6 +986,8 @@ mod tests {
     #[test]
     fn labels() {
         assert_eq!(keys_label(Action::Run), Some("F5 / Ctrl+Enter".into()));
+        assert_eq!(keys_label(Action::Explain), Some("Ctrl+E".into()));
+        assert_eq!(keys_label(Action::ExplainAnalyze), Some("Alt+E".into()));
         assert_eq!(keys_label(Action::FocusLeft), Some("Alt+←".into()));
         assert_eq!(keys_label(Action::Help), Some("F12 / ?".into()));
         let l = |c, m| Chord::new(c, m).label();
@@ -1018,6 +1043,12 @@ mod tests {
             Some(FilesNewFile)
         );
         assert_eq!(action_for(&ev(KeyCode::F(5), n), vim(ed)), Some(Run));
+        // Both keymaps, in any mode: the completion list takes `Ctrl+E`
+        // first while open.
+        assert_eq!(
+            action_for(&ev(KeyCode::Char('e'), ctrl), vim(ed)),
+            Some(Explain)
+        );
     }
 
     #[test]

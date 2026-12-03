@@ -11,7 +11,7 @@ use super::event::AppEvent;
 use super::App;
 use crate::config::connections::{ConnectionConfig, ConnectionParams, PasswordMode, SshParams};
 use crate::db::types::ServerVersion;
-use crate::db::worker::MetadataRequest;
+use crate::db::worker::{MetadataRequest, RunKind};
 use crate::db::{open_session, ConnectContext, DbError};
 use crate::export::job::ExportRequest;
 use crate::i18n::{tr, trf, Msg};
@@ -25,10 +25,13 @@ use crate::ui::statusbar::MessageLevel;
 /// dialog is open, to be done again with the password typed there.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PendingConnect {
-    /// Run the statements of this editor tab again (`F5` on it).
+    /// Run the statements of this editor tab again (`F5` on it), or
+    /// explain them again.
     Execute {
         /// Id of the editor tab.
         tab: u64,
+        /// What the run does.
+        kind: RunKind,
     },
     /// Send this metadata request again (expanding the Databases tree).
     Metadata {
@@ -507,7 +510,7 @@ impl App {
                 self.set_status(tr(Msg::ConnectAborted), MessageLevel::Warning);
             }
             // The picker that was waiting is gone: no run after it.
-            PendingConnect::Databases { .. } => self.run_after_pick = false,
+            PendingConnect::Databases { .. } => self.run_after_pick = None,
             // Completion keeps the schemas as needing a login.
             PendingConnect::Export(_) | PendingConnect::Completion { .. } => {}
         }
@@ -542,17 +545,15 @@ impl App {
     /// now).
     fn resume(&mut self, p: PendingConnect, cfg: &ConnectionConfig) {
         match p {
-            PendingConnect::Execute { tab } => {
+            PendingConnect::Execute { tab, kind } => {
                 let index = self.tabs.iter().position(|t| t.id == tab);
                 if let Some(i) = index {
                     self.tabs.set_active(i);
-                    // The run was sent once: a production confirmation it
-                    // had still holds (for the same statements).
+                    // The run was sent once: a confirmation it had still
+                    // holds (for the same statements).
                     let confirmed = self.tabs.active().confirmed_run.clone();
-                    self.run_active(super::exec::RunConsent {
-                        destructive: confirmed,
-                        aborting_tx: false,
-                    });
+                    let consent = super::exec::RunConsent::accepted(kind, confirmed, false);
+                    self.run_active(consent, kind);
                 }
             }
             PendingConnect::Metadata {
@@ -569,7 +570,7 @@ impl App {
                         self.tabs.set_active(i);
                         self.open_database_picker(cfg);
                     }
-                    None => self.run_after_pick = false,
+                    None => self.run_after_pick = None,
                 }
             }
             PendingConnect::Completion { key } => {

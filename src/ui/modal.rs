@@ -20,6 +20,7 @@ use crate::app::keys::{
 use crate::app::nav::NAV_HELP;
 use crate::app::tx::AfterTx;
 use crate::config::connections::ConnectionConfig;
+use crate::db::worker::RunKind;
 use crate::export::job::{ExportRequest, ExportScope};
 use crate::export::{ExportOptions, Format};
 use crate::i18n::{tr, Msg};
@@ -62,13 +63,19 @@ pub enum ModalAction {
     RunAbortingTx {
         /// Id of the tab.
         tab: u64,
-        /// The statements the production confirmation already accepted
-        /// for this run (the run asks no second time for exactly these).
+        /// What the run does.
+        kind: RunKind,
+        /// The statements the production or the ANALYZE confirmation
+        /// already accepted for this run (the run asks no second time for
+        /// exactly these).
         confirmed: Option<Vec<String>>,
     },
     /// Run tab `u64` although it holds destructive statements (the
     /// [`Modal::ConfirmDestructive`] accepted).
     RunDestructive(u64),
+    /// Explain and analyze tab `u64` although it holds statements that
+    /// write (the [`Modal::ConfirmAnalyze`] accepted).
+    RunAnalyze(u64),
 }
 
 /// What a text prompt does with its input.
@@ -173,6 +180,22 @@ pub enum Modal {
         /// the dialog shows the first [`DESTRUCTIVE_SHOWN`].
         items: Vec<(String, DestructiveReason)>,
     },
+    /// The EXPLAIN ANALYZE of tab `tab` holds statements that write
+    /// (design §6.4): they really run and are undone afterwards. `Enter`
+    /// explains the whole run, `Esc` sends nothing.
+    ConfirmAnalyze {
+        /// Id of the tab.
+        tab: u64,
+        /// The start (see [`statement_start`]) of each statement that
+        /// writes. All of them; the dialog shows the first
+        /// [`DESTRUCTIVE_SHOWN`].
+        items: Vec<String>,
+        /// The connection is a production one (the dialog says so).
+        production: bool,
+        /// The connection is MySQL or MariaDB, where the rollback does not
+        /// undo non-transactional tables (the dialog says so).
+        mysql: bool,
+    },
     /// An SSH hop's host key is not in `known_hosts` (design §6.10): `y`
     /// trusts it, `n` or `Esc` refuses; `Enter` does nothing, so a reflex
     /// `Enter` never trusts a host.
@@ -210,14 +233,16 @@ pub enum Modal {
     },
 }
 
-/// How many destructive statements the [`Modal::ConfirmDestructive`]
-/// lists; a last line says how many more there are.
+/// How many statements the [`Modal::ConfirmDestructive`] and the
+/// [`Modal::ConfirmAnalyze`] list; a last line says how many more there
+/// are.
 pub const DESTRUCTIVE_SHOWN: usize = 10;
 
 /// Characters of a statement the [`Modal::ConfirmDestructive`] shows.
 const STATEMENT_START_CHARS: usize = 60;
 
-/// Width of the [`Modal::ConfirmDestructive`] (the minimum terminal width).
+/// Width of the [`Modal::ConfirmDestructive`] and the
+/// [`Modal::ConfirmAnalyze`] (the minimum terminal width).
 const DESTRUCTIVE_WIDTH: u16 = 80;
 
 /// The start of `sql` as the [`Modal::ConfirmDestructive`] shows it: past
@@ -256,16 +281,63 @@ fn destructive_lines(items: &[(String, DestructiveReason)], t: &Theme) -> Vec<Li
             ])
         })
         .collect();
-    if items.len() > DESTRUCTIVE_SHOWN {
-        out.push(Line::styled(
-            crate::i18n::trf(
-                Msg::DestructiveMore,
-                &[("n", &(items.len() - DESTRUCTIVE_SHOWN))],
-            ),
+    out.extend(more_line(items.len(), t));
+    out
+}
+
+/// The last line of a list of `n` statements of which only the first
+/// [`DESTRUCTIVE_SHOWN`] are shown: how many more there are.
+fn more_line(n: usize, t: &Theme) -> Option<Line<'static>> {
+    (n > DESTRUCTIVE_SHOWN).then(|| {
+        Line::styled(
+            crate::i18n::trf(Msg::DestructiveMore, &[("n", &(n - DESTRUCTIVE_SHOWN))]),
             Style::default().fg(t.dim),
+        )
+    })
+}
+
+/// The lines of the [`Modal::ConfirmAnalyze`]: the production mark, what
+/// happens, the statements that write and, on MySQL and MariaDB, what the
+/// rollback does not undo.
+fn analyze_lines(items: &[String], production: bool, mysql: bool, t: &Theme) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    if production {
+        out.push(Line::styled(
+            format!("● {}", tr(Msg::ProductionTitle)),
+            Style::default()
+                .fg(t.production)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    out.push(Line::styled(
+        tr(Msg::AnalyzeConfirm),
+        Style::default().fg(t.text),
+    ));
+    out.extend(
+        items
+            .iter()
+            .take(DESTRUCTIVE_SHOWN)
+            .map(|start| Line::styled(format!("  {start}"), Style::default().fg(t.text))),
+    );
+    out.extend(more_line(items.len(), t));
+    if mysql {
+        out.push(Line::styled(
+            tr(Msg::AnalyzeNonTransactional),
+            Style::default().fg(t.warning),
         ));
     }
     out
+}
+
+/// Rows `lines` take once wrapped at `width` columns.
+fn wrapped_rows(lines: &[Line], width: u16) -> u16 {
+    lines
+        .iter()
+        .map(|l| {
+            let cols = u16::try_from(l.width()).unwrap_or(u16::MAX);
+            cols.div_ceil(width.max(1)).max(1)
+        })
+        .fold(0, u16::saturating_add)
 }
 
 /// The masked text of the password dialog. `Debug` prints `***`, and the
@@ -954,6 +1026,10 @@ impl Modal {
                 KeyCode::Enter => ModalOutcome::Confirmed(ModalAction::RunDestructive(*tab)),
                 _ => ModalOutcome::Stay,
             },
+            Modal::ConfirmAnalyze { tab, .. } => match key.code {
+                KeyCode::Enter => ModalOutcome::Confirmed(ModalAction::RunAnalyze(*tab)),
+                _ => ModalOutcome::Stay,
+            },
             Modal::TxClose { .. } => match key.code {
                 KeyCode::Char('c' | 'C') => ModalOutcome::TxCommit,
                 KeyCode::Char('r' | 'R') => ModalOutcome::TxRollback,
@@ -1125,16 +1201,23 @@ impl ModalView<'_> {
                 (60, lines + 3)
             }
             Modal::ConfirmDestructive { items, .. } => {
-                let inner = DESTRUCTIVE_WIDTH.min(area.width).saturating_sub(4).max(1);
+                let inner = DESTRUCTIVE_WIDTH.min(area.width).saturating_sub(4);
                 // Each line as it wraps; one blank row below.
-                let rows: u16 = destructive_lines(items, self.theme)
-                    .iter()
-                    .map(|l| {
-                        let cols = u16::try_from(l.width()).unwrap_or(u16::MAX);
-                        cols.div_ceil(inner).max(1)
-                    })
-                    .fold(0, u16::saturating_add);
+                let rows = wrapped_rows(&destructive_lines(items, self.theme), inner);
                 (DESTRUCTIVE_WIDTH, rows.saturating_add(3))
+            }
+            Modal::ConfirmAnalyze {
+                items,
+                production,
+                mysql,
+                ..
+            } => {
+                let inner = DESTRUCTIVE_WIDTH.min(area.width).saturating_sub(4);
+                let lines = analyze_lines(items, *production, *mysql, self.theme);
+                (
+                    DESTRUCTIVE_WIDTH,
+                    wrapped_rows(&lines, inner).saturating_add(3),
+                )
             }
             Modal::Prompt { .. } => (60, 5),
             Modal::ConnectionForm(f) => (FORM_WIDTH, form_height(f)),
@@ -1350,6 +1433,7 @@ impl Widget for ModalView<'_> {
             }
             Modal::TxClose { .. } => tr(Msg::TxCloseTitle).into(),
             Modal::ConfirmDestructive { .. } => tr(Msg::ProductionTitle).into(),
+            Modal::ConfirmAnalyze { .. } => tr(Msg::AnalyzeTitle).into(),
             Modal::SshHostKey { .. } => tr(Msg::SshHostKeyTitle).into(),
             Modal::SshPrompt { title, .. } => title.clone(),
         };
@@ -1367,7 +1451,7 @@ impl Widget for ModalView<'_> {
             Modal::TextView(_) => tr(Msg::TextViewHint),
             Modal::Password { .. } => tr(Msg::PasswordHint),
             Modal::TxClose { .. } => tr(Msg::TxCloseHint),
-            Modal::ConfirmDestructive { .. } => tr(Msg::ConfirmHint),
+            Modal::ConfirmDestructive { .. } | Modal::ConfirmAnalyze { .. } => tr(Msg::ConfirmHint),
             Modal::SshHostKey { .. } => tr(Msg::SshHostKeyHint),
             Modal::SshPrompt { fields, .. } if fields.len() > 1 => tr(Msg::SshPromptFieldsHint),
             Modal::SshPrompt { .. } => tr(Msg::SshPromptHint),
@@ -1395,6 +1479,12 @@ impl Widget for ModalView<'_> {
                 vec![Line::styled(tx_close_message(tab_title), text)]
             }
             Modal::ConfirmDestructive { items, .. } => destructive_lines(items, t),
+            Modal::ConfirmAnalyze {
+                items,
+                production,
+                mysql,
+                ..
+            } => analyze_lines(items, *production, *mysql, t),
             Modal::Prompt { input, .. } => vec![Line::styled(input.clone(), text)],
             Modal::ConnectionForm(f) => {
                 let view = form_view(f, t, usize::from(inner.width), usize::from(inner.height));
@@ -2990,6 +3080,63 @@ mod tests {
             ModalOutcome::Confirmed(ModalAction::RunDestructive(7))
         );
         assert_eq!(m.handle_key(key(KeyCode::Esc), 0), ModalOutcome::Close);
+    }
+
+    #[test]
+    fn confirm_analyze_says_what_happens() {
+        init(Locale::PtBr);
+        let theme = Theme::default();
+        let rows = |m: &Modal| {
+            ModalView {
+                modal: m,
+                connections: &[],
+                theme: &theme,
+            }
+            .rect(Rect::new(0, 0, 80, 24))
+            .height
+        };
+        let mut m = Modal::ConfirmAnalyze {
+            tab: 3,
+            items: vec!["delete from t".into()],
+            production: false,
+            mysql: false,
+        };
+        let text = render(&m, &[]);
+        for s in [
+            tr(Msg::AnalyzeTitle),
+            tr(Msg::AnalyzeConfirm),
+            "  delete from t",
+            tr(Msg::ConfirmHint),
+        ] {
+            assert!(text.contains(s), "{s}: {text}");
+        }
+        assert!(!text.contains(tr(Msg::ProductionTitle)), "{text}");
+        assert!(!text.contains("MyISAM"), "{text}");
+        assert_eq!(rows(&m), 2 + 3);
+        assert_eq!(m.handle_key(key(KeyCode::Char('y')), 0), ModalOutcome::Stay);
+        assert_eq!(
+            m.handle_key(key(KeyCode::Enter), 0),
+            ModalOutcome::Confirmed(ModalAction::RunAnalyze(3))
+        );
+        assert_eq!(m.handle_key(key(KeyCode::Esc), 0), ModalOutcome::Close);
+        // Production and MySQL: both said; ten statements, then the rest.
+        let m = Modal::ConfirmAnalyze {
+            tab: 3,
+            items: (0..12).map(|i| format!("update t{i} set x = 1")).collect(),
+            production: true,
+            mysql: true,
+        };
+        let text = render(&m, &[]);
+        for s in [
+            format!("● {}", tr(Msg::ProductionTitle)),
+            tr(Msg::AnalyzeNonTransactional).to_string(),
+            "update t9 set x = 1".to_string(),
+            crate::i18n::trf(Msg::DestructiveMore, &[("n", &2)]),
+        ] {
+            assert!(text.contains(&s), "{s}: {text}");
+        }
+        assert!(!text.contains("update t10"), "{text}");
+        assert_eq!(rows(&m), 1 + 1 + 10 + 1 + 1 + 3);
     }
 
     #[test]

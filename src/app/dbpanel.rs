@@ -15,8 +15,8 @@ use super::{App, PendingConnect};
 use crate::config::connections::{ConnectionConfig, ConnectionParams};
 use crate::db::types::{DriverKind, TxMode};
 use crate::db::worker::{
-    spawn_session, MetadataRequest, MetadataResponse, SessionCommand, SessionEvent, SessionHandle,
-    SessionId, SessionSpec,
+    spawn_session, MetadataRequest, MetadataResponse, RunKind, SessionCommand, SessionEvent,
+    SessionHandle, SessionId, SessionSpec,
 };
 use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
@@ -71,8 +71,9 @@ fn tree_requests(asked: &[Asked]) -> Vec<MetadataRequest> {
 }
 
 impl App {
-    /// Opens the connection picker; `run_after` executes once one is chosen.
-    pub(super) fn open_picker(&mut self, run_after: bool) {
+    /// Opens the connection picker; `run_after` runs (or explains) once one
+    /// is chosen.
+    pub(super) fn open_picker(&mut self, run_after: Option<RunKind>) {
         let current = self.tabs.active().connection_id.as_deref();
         let selected = current
             .and_then(|id| self.store.connections.iter().position(|c| c.id == id))
@@ -246,15 +247,15 @@ impl App {
         // A pick that runs the tab leaves the dialogs to the run: the
         // completion load stays quiet and completes once the tab's session
         // connected (with the password or tunnel the run got).
-        if self.run_after_pick {
+        if self.run_after_pick.is_some() {
             self.ensure_completion_metadata(active, super::completion::Trigger::Implicit);
         } else {
             self.completion_after_pick(active);
         }
         // The worker of the key the tab left, if only completion used it.
         self.release_completion_workers();
-        if std::mem::take(&mut self.run_after_pick) {
-            self.execute();
+        if let Some(kind) = self.run_after_pick.take() {
+            self.run_active(super::exec::RunConsent::default(), kind);
         }
     }
 

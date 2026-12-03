@@ -8,7 +8,7 @@ use crate::app::dbpanel::Asker;
 use crate::app::App;
 use crate::config::connections::ConnectionParams;
 use crate::db::types::{DriverKind, StatementKind, TxMode};
-use crate::db::worker::{MetadataRequest, MetadataResponse, TxOp};
+use crate::db::worker::{MetadataRequest, MetadataResponse, RunKind, TxOp};
 use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
 use crate::metadata::{default_database, has_database_level, LoadState, MetaKey};
@@ -652,6 +652,10 @@ impl App {
             .iter()
             .chain(tab.stale.iter())
             .find(|r| r.run_id == run_id)?;
+        // Explaining a COMMIT does not commit.
+        if run.kind != RunKind::Query {
+            return None;
+        }
         let sql = &run.statements.get(index)?.sql;
         if classify(sql, dialect) != StatementKind::Transaction {
             return None;

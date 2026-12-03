@@ -18,7 +18,7 @@ use databasetui::db::testing::{
     register_fake, register_fake_ssh, FakeBehaviour, FakeConnect, FakeExec, FakeServer, FakeSsh,
     FAKE_SSH_PREFIX,
 };
-use databasetui::db::types::{DriverKind, ForeignKey};
+use databasetui::db::types::{DriverKind, ForeignKey, StatementKind};
 use databasetui::db::worker::MetadataRequest;
 use databasetui::db::DbError;
 use databasetui::editor::completion::CompletionState;
@@ -1644,6 +1644,41 @@ fn vim_keys_follow_design() {
     // Normal mode: Ctrl+P is the palette.
     t.keys("<C-p>");
     assert!(matches!(t.app.modal(), Some(Modal::Palette(_))));
+}
+
+#[test]
+fn ctrl_e_closes_list_else_explains() {
+    let mut t = vim_fixture();
+    t.keys("iSELECT * FROM cu");
+    t.app.poll_timers(later());
+    assert!(list(&t).is_some());
+    // Open: Ctrl+E only closes the list.
+    t.keys("<C-e>");
+    assert!(list(&t).is_none());
+    assert_eq!(vim_mode(&t), Mode::Insert);
+    assert!(t.app.tabs().active().running.is_none());
+    assert!(t.app.output().entries.is_empty());
+    // Closed: Ctrl+E explains the statement, still in insert.
+    // Typing does not open it again until its timer runs.
+    t.keys("stomers");
+    assert!(list(&t).is_none());
+    t.keys("<C-e>");
+    assert_eq!(vim_mode(&t), Mode::Insert);
+    assert!(t.app.tabs().active().running.is_some());
+    t.pump_until("the plan", TIMEOUT, |a| {
+        a.tabs().active().running.is_none()
+            && a.output()
+                .entries
+                .iter()
+                .any(|e| e.kind == StatementKind::Explain && e.status == RunStatus::Ok)
+    });
+    assert!(t
+        .app
+        .tabs()
+        .active()
+        .results
+        .active()
+        .is_some_and(|r| r.plan.is_some()));
 }
 
 #[test]
