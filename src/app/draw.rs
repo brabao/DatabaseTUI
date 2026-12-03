@@ -210,7 +210,7 @@ impl App {
         let snippet_ranges = tab
             .snippet
             .as_ref()
-            .map(|s| s.ranges(&tab.buffer))
+            .map(|s| s.session.ranges(&tab.buffer))
             .unwrap_or_default();
         f.render_stateful_widget(
             EditorView {

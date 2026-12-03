@@ -1015,3 +1015,14 @@ fn go_to_error_from_a_visual_run() {
     assert_eq!(at.line, 1);
     assert!(at.col == 7 || at.col == 0, "{at:?}");
 }
+
+#[test]
+fn esc_then_ctrl_p_from_insert_opens_the_palette() {
+    let mut t = TestApp::vim();
+    t.keys("iselect 1");
+    assert_eq!(mode(&t), Mode::Insert);
+    t.keys("<Esc><C-p>");
+    assert_eq!(mode(&t), Mode::Normal);
+    assert!(matches!(t.app.modal(), Some(Modal::Palette(_))));
+    assert!(t.app.tabs().active().completion.is_none());
+}

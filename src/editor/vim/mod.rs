@@ -368,8 +368,9 @@ struct InsertRepeat {
     /// Char index where the typing started.
     start: usize,
     /// Whether the typing stayed one run of text ending at the cursor (no
-    /// cursor keys, no `Delete`, no `Backspace` past its start); otherwise
-    /// the count is dropped.
+    /// cursor keys, no `Delete`, no `Backspace` past its start, no edit of
+    /// the app leaving the cursor inside its text or reaching before the
+    /// start); otherwise the count is dropped.
     contiguous: bool,
 }
 
@@ -581,14 +582,27 @@ impl Vim {
     /// Records, in the insert being typed, an edit the app made at the
     /// cursor itself (an accepted completion item, a snippet once filled
     /// in): `before` chars before the cursor and `after` chars after it
-    /// were replaced with `text`, the cursor left `cursor` chars into it.
-    /// `.` makes the same edit again at its cursor (see [`RecKey::Edit`]).
-    /// Nothing is recorded outside an insert, while `.` replays, or while
-    /// recording is paused.
-    pub fn record_edit(&mut self, before: usize, after: usize, text: &str, cursor: usize) {
+    /// were replaced with `text`, which starts at char `start` of the
+    /// buffer, the cursor left `cursor` chars into it. `.` makes the same
+    /// edit again at its cursor (see [`RecKey::Edit`]). Nothing is recorded
+    /// outside an insert, while `.` replays, or while recording is paused.
+    ///
+    /// A counted insert (`3a`) keeps its count only while what was typed
+    /// stays one run of text ending at the cursor: an edit that leaves the
+    /// cursor inside its text, or replaces chars from before where the
+    /// insert started, drops it, as a cursor key does.
+    pub fn record_edit(
+        &mut self,
+        start: usize,
+        before: usize,
+        after: usize,
+        text: &str,
+        cursor: usize,
+    ) {
         if self.replaying || self.rec_paused || self.mode != Mode::Insert {
             return;
         }
+        self.edit_in_insert(start, text, cursor);
         if let Some(r) = self.rec.as_mut() {
             r.keys.push(RecKey::Edit {
                 before,
@@ -599,11 +613,38 @@ impl Vim {
         }
     }
 
+    /// Records `key` in the insert being typed as if it had been typed
+    /// while recording: the app lets the key that ended a snippet through
+    /// while recording was paused, and records it after the snippet's edit
+    /// (see [`Vim::record_edit`]). Nothing is recorded outside an insert,
+    /// while `.` replays, or while recording is paused.
+    pub fn record_key(&mut self, key: KeyEvent) {
+        if self.replaying || self.rec_paused || self.mode != Mode::Insert {
+            return;
+        }
+        if let Some(r) = self.rec.as_mut() {
+            r.keys.push(RecKey::Key(key));
+        }
+    }
+
+    /// An edit of the app (or its replay) in the insert: the text put in
+    /// at char `start`, the cursor `cursor` chars into it. A counted insert
+    /// drops its count unless the cursor is at the end of the text and the
+    /// text starts no earlier than the insert did.
+    fn edit_in_insert(&mut self, start: usize, text: &str, cursor: usize) {
+        if let Some(r) = self.insert_repeat.as_mut() {
+            if cursor != text.chars().count() || start < r.start {
+                r.contiguous = false;
+            }
+        }
+    }
+
     /// Pauses (or resumes) the recording of the insert being typed: while
     /// paused, its keys and edits are not part of the change `.` repeats.
     /// The app pauses it while a snippet is filled in, then records the
-    /// snippet's final text as one [`Vim::record_edit`]. The next command
-    /// typed in normal mode records again in any case.
+    /// snippet's final text as one [`Vim::record_edit`] (and the key that
+    /// took the cursor out of it, if one did, with [`Vim::record_key`]).
+    /// The next command typed in normal mode records again in any case.
     pub fn set_recording_paused(&mut self, paused: bool) {
         self.rec_paused = paused;
     }
@@ -743,6 +784,8 @@ impl Vim {
                     text,
                     cursor,
                 } => {
+                    let at = buf.char_index(buf.cursor());
+                    self.edit_in_insert(at.saturating_sub(*before), text, *cursor);
                     replay_edit(buf, *before, *after, text, *cursor);
                     VimOutcome::Handled
                 }

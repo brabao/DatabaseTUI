@@ -1164,7 +1164,8 @@ fn placeholders(t: &TestApp) -> Vec<(String, bool)> {
     tab.snippet
         .as_ref()
         .map(|s| {
-            s.ranges(&tab.buffer)
+            s.session
+                .ranges(&tab.buffer)
                 .into_iter()
                 .map(|(r, active)| (tab.buffer.slice_chars(r.start, r.end), active))
                 .collect()
@@ -1544,11 +1545,12 @@ fn list_refreshes_when_metadata_arrives() {
         hold.notify_one();
         t.pump_for(Duration::from_millis(20));
     }
-    // The open list took the new items, without a key, keeping the item
-    // selected.
+    // The open list took the new items, without a key; the selection
+    // was never moved, so the new best item is selected.
     assert_eq!(list(&t).map(|l| l.status), Some(MetaStatus::Ready));
     assert_eq!(labels(&t).first().map(String::as_str), Some("id"));
-    assert_eq!(selected_label(&t), selected);
+    assert_ne!(selected_label(&t), selected);
+    assert_eq!(selected_label(&t).as_deref(), Some("id"));
     // Typing selects the best item again.
     t.plain(KeyCode::Char('d'));
     assert_eq!(selected_label(&t).as_deref(), Some("id"));
@@ -1675,4 +1677,183 @@ fn vim_dot_repeats_accepted_item_and_snippet() {
     assert_eq!(text(&t), format!("{original}\nSELECT *\nFROM users;"));
     t.keys("u");
     assert_eq!(text(&t), original);
+}
+
+// ---- Review fixes: timers, chords, selection, named schemas, vim repeat ----
+
+#[test]
+fn snippet_keys_cancel_the_auto_open() {
+    let mut t = TestApp::new();
+    // Tab expanding the prefix just typed.
+    t.type_str("sel");
+    t.plain(KeyCode::Tab);
+    assert!(t.app.tabs().active().completion_due.is_none());
+    t.app.poll_timers(later());
+    assert!(list(&t).is_none(), "nothing opens over the placeholder");
+    // Tab to the next placeholder right after typing.
+    t.type_str("users");
+    t.plain(KeyCode::Tab);
+    assert!(t.app.tabs().active().completion_due.is_none());
+    t.app.poll_timers(later());
+    assert!(
+        list(&t).is_none(),
+        "nothing opens over the next placeholder"
+    );
+    assert_eq!(
+        t.app.tabs().active().buffer.selected_text().as_deref(),
+        Some("*")
+    );
+    assert_eq!(
+        placeholders(&t),
+        vec![("*".to_string(), true), ("users".to_string(), false)]
+    );
+    // The next Tab ends the snippet (no list took it).
+    t.plain(KeyCode::Tab);
+    assert_eq!(text(&t), "SELECT *\nFROM users;");
+    assert!(t.app.tabs().active().snippet.is_none(), "the session ended");
+    // Shift+Tab right after typing does not leave one either.
+    t.key(KeyCode::End, KeyModifiers::CONTROL);
+    t.type_str("\nsel");
+    t.plain(KeyCode::Tab);
+    t.type_str("users");
+    t.key(KeyCode::BackTab, KeyModifiers::SHIFT);
+    assert!(t.app.tabs().active().completion_due.is_none());
+    t.app.poll_timers(later());
+    assert!(list(&t).is_none());
+    assert!(t.app.tabs().active().snippet.is_some());
+}
+
+#[test]
+fn ctrl_shift_chords_are_not_the_lists() {
+    let mut t = shop("ctrl_shift_chords_are_not_the_lists");
+    t.type_str("SELECT * FROM ");
+    let shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+    for code in [KeyCode::Char('N'), KeyCode::Char('n')] {
+        ctrl_space(&mut t);
+        assert_eq!(list(&t).map(|l| l.selected), Some(0));
+        t.key(code, shift);
+        assert_ne!(
+            list(&t).map(|l| l.selected),
+            Some(1),
+            "{code:?} walked the list"
+        );
+        t.plain(KeyCode::Esc);
+    }
+    for c in ['Y', 'y'] {
+        ctrl_space(&mut t);
+        t.key(KeyCode::Char(c), shift);
+        assert_eq!(text(&t), "SELECT * FROM ", "Ctrl+Shift+{c} accepted");
+        t.plain(KeyCode::Esc);
+    }
+    // Ctrl+Shift+P is the palette's, not the list's.
+    ctrl_space(&mut t);
+    t.key(KeyCode::Char('P'), shift);
+    assert!(list(&t).is_none());
+    assert!(matches!(t.app.modal(), Some(Modal::Palette(_))));
+}
+
+#[test]
+fn typing_a_schema_loads_it_quietly() {
+    let host = "fake://typing_a_schema_loads_it_quietly";
+    let server = register_fake(
+        DriverKind::Postgres,
+        FakeBehaviour::new(host)
+            .schemas(&["public", "other"])
+            .columns("public", "users", &[("id", "int")])
+            .columns("other", "things", &[("y", "int")]),
+    );
+    let mut t = TestApp::with_connections_toml(&fake_toml("postgres", host, "none", ""));
+    pick_first(&mut t);
+    let key = pg_key();
+    wait_loaded(&mut t, &key);
+    t.pump_until("the schemas listed", TIMEOUT, |a| {
+        a.metadata().schemas(&key).is_some()
+    });
+    assert_eq!(count(&server, &tables("other")), 0);
+    t.type_str("SELECT * FROM other.");
+    t.app.poll_timers(later());
+    assert!(
+        !t.app.completion_asks_password(&key),
+        "a quiet load never asks"
+    );
+    t.pump_until("the schema named", TIMEOUT, |a| loaded(a, &key, "other"));
+    let requests = server.metadata_requests();
+    let loads: Vec<_> = schema_requests(&requests)
+        .into_iter()
+        .filter(|(_, s)| s == "other")
+        .collect();
+    assert_eq!(
+        loads,
+        vec![
+            ("tables", "other".to_string()),
+            ("columns", "other".to_string()),
+            ("fks", "other".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn ctrl_space_loads_a_named_schema_explicitly() {
+    let host = "fake://ctrl_space_loads_a_named_schema_explicitly";
+    let server = register_fake(
+        DriverKind::Postgres,
+        FakeBehaviour::new(host)
+            .schemas(&["public", "other"])
+            .columns("public", "users", &[("id", "int")])
+            .columns("other", "things", &[("y", "int")]),
+    );
+    let mut t = TestApp::with_connections_toml(&fake_toml("postgres", host, "none", ""));
+    pick_first(&mut t);
+    let key = pg_key();
+    wait_loaded(&mut t, &key);
+    t.pump_until("the schemas listed", TIMEOUT, |a| {
+        a.metadata().schemas(&key).is_some()
+    });
+    t.type_str("SELECT * FROM other.");
+    ctrl_space(&mut t);
+    assert!(
+        t.app.completion_asks_password(&key),
+        "an explicit load may ask"
+    );
+    t.pump_until("the schema named", TIMEOUT, |a| loaded(a, &key, "other"));
+    assert_eq!(count(&server, &tables("other")), 1);
+    assert_eq!(
+        count(
+            &server,
+            &MetadataRequest::Columns {
+                schema: "other".into()
+            }
+        ),
+        1
+    );
+    // The open list took the schema's tables once they came.
+    assert_eq!(labels(&t), vec!["things".to_string()]);
+}
+
+#[test]
+fn vim_dot_after_a_key_that_ends_the_snippet() {
+    let mut t = TestApp::vim();
+    t.keys("ia<CR>b<Esc>gg");
+    assert_eq!(text(&t), "a\nb");
+    t.keys("osel<Tab>users<Up><Up>Z<Esc>");
+    assert_eq!(text(&t), "aZ\nSELECT *\nFROM users;\nb");
+    assert!(t.app.tabs().active().snippet.is_none());
+    t.keys("G.");
+    assert_eq!(
+        text(&t),
+        "aZ\nSELECT *\nFROM users;\nbZ\nSELECT *\nFROM users;"
+    );
+}
+
+#[test]
+fn vim_counted_insert_with_an_item_inserts_once() {
+    let mut t = vim_fixture();
+    t.keys("iSELECT <CR>SELECT <CR>x<Esc>gg$");
+    t.keys("3acoun<C-Space>");
+    assert_eq!(selected_label(&t).as_deref(), Some("count"));
+    t.keys("<CR>x<Esc>");
+    assert_eq!(text(&t), "SELECT count(x)\nSELECT \nx");
+    // `.` drops the count the same way.
+    t.keys("j$.");
+    assert_eq!(text(&t), "SELECT count(x)\nSELECT count(x)\nx");
 }
