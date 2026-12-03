@@ -7,10 +7,12 @@ pub mod editorconfig;
 pub mod find;
 pub mod keymap;
 pub mod search;
+pub mod snippet;
 pub mod view;
 pub mod vim;
 
-pub use buffer::{Buffer, Motion, Pos};
+pub use buffer::{Buffer, Gravity, MarkId, Motion, Pos};
 pub use find::{FindField, FindOutcome, FindState};
 pub use keymap::{handle_key, paste, KeyOutcome};
+pub use snippet::{SessionStep, SnippetSession};
 pub use view::{EditorView, EditorViewState};

@@ -5,6 +5,9 @@
 //! which records an `Edit` in a `Step` on the undo stack. Columns are counted in
 //! Unicode scalar values (chars), never bytes or display cells. The buffer
 //! only ever contains `\n` line endings: inserted text is normalized.
+//!
+//! Marks ([`Buffer::add_mark`]) are char positions that follow every change
+//! of the text, undo and redo included, without being part of the history.
 
 use std::borrow::Cow;
 
@@ -66,6 +69,53 @@ struct Step {
     cursor_before: Pos,
     cursor_after: Pos,
     anchor_before: Option<Pos>,
+}
+
+/// Identifies a mark made by [`Buffer::add_mark`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MarkId(u64);
+
+/// Which side of text inserted exactly at a mark the mark ends up on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gravity {
+    /// The mark stays before the inserted text.
+    Left,
+    /// The mark moves past the inserted text.
+    Right,
+}
+
+/// A position that follows the text; see [`Buffer::add_mark`].
+#[derive(Debug, Clone)]
+struct Mark {
+    id: MarkId,
+    at: usize,
+    gravity: Gravity,
+}
+
+impl Mark {
+    /// Follows the replacement of `removed` chars at `at` by `inserted`
+    /// chars.
+    fn shift(&mut self, at: usize, removed: usize, inserted: usize) {
+        let end = at + removed;
+        self.at = if self.at < at {
+            self.at
+        } else if self.at > end {
+            self.at - removed + inserted
+        } else if removed > 0 && self.at == at {
+            // The text before the mark is untouched: it stays with it.
+            at
+        } else if removed > 0 && self.at == end {
+            // The text after the mark is untouched: it stays with it.
+            at + inserted
+        } else {
+            // A pure insertion at the mark, or a mark inside the removed text
+            // (removed, then inserted at the removal's start).
+            match self.gravity {
+                Gravity::Left => at,
+                Gravity::Right => at + inserted,
+            }
+        };
+    }
 }
 
 /// Where an undone or redone step starts.
@@ -133,6 +183,10 @@ pub struct Buffer {
     indent_tabs: bool,
     /// Width of the spaces `insert_tab` inserts; the tab width when `None`.
     indent_size: Option<usize>,
+    /// Live marks, in creation order.
+    marks: Vec<Mark>,
+    /// Id of the next mark.
+    next_mark: u64,
 }
 
 impl Default for Buffer {
@@ -171,6 +225,8 @@ impl Buffer {
             tab_width: 4,
             indent_tabs: false,
             indent_size: None,
+            marks: Vec::new(),
+            next_mark: 0,
         }
     }
 
@@ -322,6 +378,45 @@ impl Buffer {
         self.indent_size = Some(size.max(1));
     }
 
+    // ---- marks ----
+
+    /// Adds a mark at char index `char_idx` (clamped to the text).
+    ///
+    /// The mark follows every later change of the text, undo and redo
+    /// included: text inserted exactly at it goes after a [`Gravity::Left`]
+    /// mark and before a [`Gravity::Right`] one; a removal covering it takes
+    /// it to the removal's start. When a replacement starts or ends exactly
+    /// at the mark, the mark stays with the untouched text on its other side.
+    /// Marks are not part of the undo history.
+    pub fn add_mark(&mut self, char_idx: usize, g: Gravity) -> MarkId {
+        let id = MarkId(self.next_mark);
+        self.next_mark += 1;
+        self.marks.push(Mark {
+            id,
+            at: char_idx.min(self.rope.len_chars()),
+            gravity: g,
+        });
+        id
+    }
+
+    /// The char index of mark `id`; `None` if it was removed.
+    pub fn mark(&self, id: MarkId) -> Option<usize> {
+        self.marks.iter().find(|m| m.id == id).map(|m| m.at)
+    }
+
+    /// Removes mark `id` (no-op if it is gone already).
+    pub fn remove_mark(&mut self, id: MarkId) {
+        self.marks.retain(|m| m.id != id);
+    }
+
+    /// Moves the marks along with the replacement of `removed` chars at `at`
+    /// by `inserted` chars.
+    fn shift_marks(&mut self, at: usize, removed: usize, inserted: usize) {
+        for m in &mut self.marks {
+            m.shift(at, removed, inserted);
+        }
+    }
+
     // ---- edit primitive ----
 
     /// Replaces `remove_len` chars at `at` with `insert`, placing the cursor at
@@ -343,6 +438,7 @@ impl Buffer {
         if !insert.is_empty() {
             self.rope.insert(at, insert);
         }
+        self.shift_marks(at, remove_len, insert.chars().count());
         self.version += 1;
         let cursor_after = self.pos_at_char(cursor_idx);
         self.cursor = cursor_after;
@@ -679,6 +775,7 @@ impl Buffer {
         if !insert.is_empty() {
             self.rope.insert(e.at, insert);
         }
+        self.shift_marks(e.at, n, insert.chars().count());
         self.version += 1;
     }
 
@@ -1317,6 +1414,93 @@ mod tests {
         let mut b = at_end("東");
         b.insert_tab();
         assert_eq!(b.text(), "東  ");
+    }
+
+    #[test]
+    fn marks_follow_edits() {
+        let mut b = Buffer::from_text("abcdef");
+        let left = b.add_mark(2, Gravity::Left);
+        let right = b.add_mark(2, Gravity::Right);
+        let before = b.add_mark(1, Gravity::Right);
+        let after = b.add_mark(4, Gravity::Left);
+        // An insertion exactly at the marks splits them by gravity.
+        b.replace_chars(2, 2, "XY", 4);
+        assert_eq!(b.text(), "abXYcdef");
+        assert_eq!(
+            [left, right, before, after].map(|m| b.mark(m)),
+            [Some(2), Some(4), Some(1), Some(6)]
+        );
+        // A removal covering marks takes them to its start.
+        b.replace_chars(1, 5, "", 1);
+        assert_eq!(b.text(), "adef");
+        assert_eq!(
+            [left, right, before, after].map(|m| b.mark(m)),
+            [Some(1), Some(1), Some(1), Some(2)]
+        );
+        // A replacement keeps a mark at its start and moves one at its end
+        // past the new text; marks strictly inside go by gravity.
+        let (s, e) = (b.add_mark(1, Gravity::Right), b.add_mark(3, Gravity::Left));
+        let (il, ir) = (b.add_mark(2, Gravity::Left), b.add_mark(2, Gravity::Right));
+        b.replace_chars(1, 3, "1234", 5);
+        assert_eq!(b.text(), "a1234f");
+        assert_eq!(
+            [s, e, il, ir].map(|m| b.mark(m)),
+            [Some(1), Some(5), Some(1), Some(5)]
+        );
+        // Marks clamp on creation, vanish when removed, and are no history.
+        let end = b.add_mark(99, Gravity::Left);
+        assert_eq!(b.mark(end), Some(6));
+        b.remove_mark(end);
+        assert_eq!(b.mark(end), None);
+        b.remove_mark(end);
+        let mut fresh = Buffer::from_text("x");
+        fresh.add_mark(0, Gravity::Left);
+        assert!(!fresh.is_dirty());
+        assert!(!fresh.undo());
+    }
+
+    #[test]
+    fn marks_follow_undo_redo() {
+        let mut b = Buffer::from_text("hello world");
+        b.set_cursor(p(0, 6));
+        b.insert_str("big ");
+        let start = b.add_mark(6, Gravity::Left);
+        let end = b.add_mark(10, Gravity::Right);
+        let tail = b.add_mark(15, Gravity::Left);
+        assert_eq!(b.slice_chars(6, 10), "big ");
+        // Undo removes the text the marks were around: both collapse onto
+        // its start, and the tail moves back with the text after it.
+        assert!(b.undo());
+        assert_eq!(b.text(), "hello world");
+        assert_eq!(
+            [start, end, tail].map(|m| b.mark(m)),
+            [Some(6), Some(6), Some(11)]
+        );
+        // Redo inserts at the collapsed marks: gravity splits them again.
+        assert!(b.redo());
+        assert_eq!(
+            [start, end, tail].map(|m| b.mark(m)),
+            [Some(6), Some(10), Some(15)]
+        );
+        // A replacement undone and redone keeps the marks at its edges.
+        b.set_cursor(p(0, 6));
+        b.extend_selection_to(p(0, 9));
+        b.insert_str("small");
+        assert_eq!(b.text(), "hello small world");
+        assert_eq!(
+            [start, end, tail].map(|m| b.mark(m)),
+            [Some(6), Some(12), Some(17)]
+        );
+        assert!(b.undo());
+        assert_eq!(
+            [start, end, tail].map(|m| b.mark(m)),
+            [Some(6), Some(10), Some(15)]
+        );
+        assert!(b.redo());
+        assert_eq!(
+            [start, end, tail].map(|m| b.mark(m)),
+            [Some(6), Some(12), Some(17)]
+        );
     }
 
     #[test]
