@@ -74,18 +74,28 @@ impl CompletionState {
         self.items.get(self.selected)
     }
 
-    /// Replaces the items, keeping selected the item with the same label if
-    /// it is still there (else the first).
+    /// Replaces the items, keeping selected the item with the same label,
+    /// kind and detail if it is still there, else the one with the same
+    /// label, else the first. The scroll is kept, moved only as needed.
     pub fn replace_items(&mut self, items: Vec<Item>, status: MetaStatus) {
-        let keep = self.selected_item().map(|i| i.label.as_str());
-        let selected = keep
-            .and_then(|l| items.iter().position(|i| i.label == l))
+        let selected = self
+            .selected_item()
+            .and_then(|old| {
+                items
+                    .iter()
+                    .position(|i| {
+                        i.label == old.label && i.kind == old.kind && i.detail == old.detail
+                    })
+                    .or_else(|| items.iter().position(|i| i.label == old.label))
+            })
             .unwrap_or(0);
         self.items = items;
         self.status = status;
         self.selected = selected;
-        // Start from the top so the selection's window is the minimal move.
-        self.scroll = 0;
+        // The window may now be past the end of a shorter list.
+        self.scroll = self
+            .scroll
+            .min(self.items.len().saturating_sub(VISIBLE_ROWS));
         self.keep_visible();
     }
 
@@ -166,5 +176,56 @@ mod tests {
         assert_eq!(s.status, MetaStatus::Loading);
         s.replace_items(vec![item("p"), item("q")], MetaStatus::Ready);
         assert_eq!(s.selected, 0, "falls back to the first");
+    }
+
+    fn full(label: &str, kind: ItemKind, detail: &str) -> Item {
+        Item {
+            kind,
+            detail: detail.into(),
+            ..item(label)
+        }
+    }
+
+    #[test]
+    fn replace_items_keeps_scroll() {
+        let mut s = state(25);
+        s.move_by(12);
+        // Still in view, though not the minimal window.
+        s.scroll = 5;
+        let items: Vec<Item> = (0..25).map(|i| item(&format!("c{i}"))).collect();
+        s.replace_items(items, MetaStatus::Ready);
+        assert_eq!((s.selected, s.scroll), (12, 5), "scroll is not reset");
+    }
+
+    #[test]
+    fn replace_items_matches_label_kind_detail_first() {
+        let mut s = CompletionState::default();
+        s.replace_items(
+            vec![
+                full("id", ItemKind::Column, "a"),
+                full("id", ItemKind::Column, "b"),
+                full("id", ItemKind::Column, "c"),
+            ],
+            MetaStatus::Ready,
+        );
+        s.move_by(2);
+        s.replace_items(
+            vec![
+                full("id", ItemKind::Column, "a"),
+                full("id", ItemKind::Column, "b"),
+                full("id", ItemKind::Column, "c"),
+            ],
+            MetaStatus::Ready,
+        );
+        assert_eq!(s.selected, 2);
+        // Falls back to the label when the detail is gone.
+        s.replace_items(
+            vec![
+                full("x", ItemKind::Column, ""),
+                full("id", ItemKind::Table, "z"),
+            ],
+            MetaStatus::Ready,
+        );
+        assert_eq!(s.selected, 1);
     }
 }
