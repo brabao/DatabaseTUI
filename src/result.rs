@@ -1,6 +1,7 @@
 //! Paged query results (fetched in pages of [`crate::db::worker::PAGE_SIZE`]
 //! rows) and the cursor state of the result grid.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -8,6 +9,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::app::nav::{half, Nav, NavInput};
 use crate::db::types::{Column, ExecSummary, Value};
 use crate::fuzzy::fold_into;
+use crate::plan::Plan;
 use crate::ui::input_line::LineInput;
 
 /// Characters read from a cell when drawing and when searching, so what is
@@ -127,6 +129,40 @@ pub struct ResultTab {
     /// Where a search press that ran out of budget stopped; the next press
     /// in the same direction, with the cursor where it was, goes on from it.
     pub search_resume: Option<SearchResume>,
+    /// The plan of an explained statement, shown in place of the grid.
+    pub plan: Option<Box<PlanTab>>,
+}
+
+/// A plan shown in a result tab, with where the user is in it. The tree
+/// opens fully expanded, on its first node.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanTab {
+    /// The plan.
+    pub plan: Plan,
+    /// Index of the selected row among the visible nodes.
+    pub cursor: usize,
+    /// The paths (child indices from the roots) of the collapsed nodes.
+    pub collapsed: HashSet<Vec<usize>>,
+    /// Whether the raw text is shown instead of the tree.
+    pub raw: bool,
+    /// First visible row of the tree.
+    pub scroll: usize,
+    /// First visible line of the raw text.
+    pub raw_scroll: usize,
+}
+
+impl PlanTab {
+    /// `plan`, fully expanded, on its first node.
+    pub fn new(plan: Plan) -> Self {
+        PlanTab {
+            plan,
+            cursor: 0,
+            collapsed: HashSet::new(),
+            raw: false,
+            scroll: 0,
+            raw_scroll: 0,
+        }
+    }
 }
 
 /// Where an unfinished grid search goes on (see [`ResultTab::search_resume`]).
@@ -194,7 +230,7 @@ impl ResultTabs {
     }
 
     /// Statement `index` failed: its tab (the current one, added when it has
-    /// none yet) shows `error` and becomes active.
+    /// none yet) shows `error`, not a plan, and becomes active.
     pub fn fail(&mut self, index: usize, sql: &str, error: String, elapsed: Option<Duration>) {
         if self.current().is_none_or(|t| t.index != index) {
             self.start(index, sql.to_string());
@@ -202,8 +238,20 @@ impl ResultTabs {
         if let Some(t) = self.tabs.last_mut() {
             t.rs = ResultSet::failed(error, elapsed);
             t.grid = GridState::default();
+            t.plan = None;
         }
         self.active = self.tabs.len().saturating_sub(1);
+    }
+
+    /// Statement `index` was explained: its tab (the current one, added
+    /// and activated when it has none yet) shows `plan`.
+    pub fn show_plan(&mut self, index: usize, sql: &str, plan: Plan) {
+        if self.current().is_none_or(|t| t.index != index) {
+            self.start(index, sql.to_string());
+        }
+        if let Some(t) = self.tabs.last_mut() {
+            t.plan = Some(Box::new(PlanTab::new(plan)));
+        }
     }
 
     /// The tab shown.
@@ -1239,6 +1287,34 @@ mod tests {
         assert_eq!(tabs.len(), 3);
         assert_eq!(tabs.active().unwrap().index, 2);
         assert_eq!(tabs.active().unwrap().sql, "select 2");
+    }
+
+    #[test]
+    fn tabs_show_plan_fills_or_adds_the_tab() {
+        use crate::plan::{parse, PlanFormat, RawPlan};
+        let plan = parse(RawPlan {
+            format: PlanFormat::SqliteRows,
+            text: "2|0|SCAN t".into(),
+            analyzed: false,
+            notes: Vec::new(),
+        });
+        let mut tabs = ResultTabs::default();
+        tabs.start(0, "select 1".into());
+        tabs.show_plan(0, "select 1", plan.clone());
+        assert_eq!(tabs.len(), 1);
+        let shown = tabs.active().unwrap().plan.as_deref().unwrap();
+        assert_eq!(shown, &PlanTab::new(plan.clone()));
+        assert_eq!((shown.cursor, shown.raw), (0, false));
+        assert!(shown.collapsed.is_empty());
+        // Without a tab of its own: one is added and shown.
+        tabs.prev();
+        tabs.show_plan(1, "select 2", plan.clone());
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs.active_index(), 1);
+        assert_eq!(tabs.active().unwrap().sql, "select 2");
+        // A failure replaces the plan.
+        tabs.fail(1, "select 2", "boom".into(), None);
+        assert!(tabs.active().unwrap().plan.is_none());
     }
 
     #[test]

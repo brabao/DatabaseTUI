@@ -8,7 +8,7 @@ mod statement;
 
 pub(crate) use lexer::is_keyword;
 pub use lexer::{tokenize, Token, TokenKind};
-pub use statement::{classify, split_statements, statement_at};
+pub use statement::{classify, is_explain, split_statements, statement_at};
 
 use crate::db::types::DriverKind;
 

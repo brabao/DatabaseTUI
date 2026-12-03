@@ -8,7 +8,7 @@ use jiff::Timestamp;
 
 use crate::config::settings::EditorDefaults;
 use crate::db::types::{StatementKind, TxMode, TxState};
-use crate::db::worker::{SessionCommand, SessionHandle, SessionId, PAGE_SIZE};
+use crate::db::worker::{RunKind, SessionCommand, SessionHandle, SessionId, PAGE_SIZE};
 use crate::editor::completion::CompletionState;
 use crate::editor::editorconfig::EditorSettings;
 use crate::editor::vim::{Vim, VisualSpan};
@@ -85,12 +85,15 @@ pub struct PendingRun {
     pub buffer_version: u64,
     /// Database the run uses, when known (recorded with its entries).
     pub database: Option<String>,
+    /// What the run does with its statements.
+    pub kind: RunKind,
 }
 
 impl PendingRun {
     /// Creates a pending run for `statements`, each with its byte offset
     /// in the tab's buffer. [`PendingRun::buffer_version`] and
-    /// [`PendingRun::database`] start unset (0 and `None`).
+    /// [`PendingRun::database`] start unset (0 and `None`), and
+    /// [`PendingRun::kind`] as [`RunKind::Query`].
     pub fn new(
         run_id: u64,
         tab_key: String,
@@ -122,6 +125,7 @@ impl PendingRun {
             cancel_requested: false,
             buffer_version: 0,
             database: None,
+            kind: RunKind::Query,
         }
     }
 
@@ -164,8 +168,12 @@ impl PendingRun {
             .map_or(Duration::ZERO, |t| t.elapsed())
     }
 
-    /// Classification of statement `index`.
+    /// Classification of statement `index`: [`StatementKind::Explain`]
+    /// in an EXPLAIN run.
     pub fn kind(&self, index: usize) -> StatementKind {
+        if let RunKind::Explain { .. } = self.kind {
+            return StatementKind::Explain;
+        }
         self.statements
             .get(index)
             .map_or(StatementKind::Other, |s| classify(&s.sql, self.dialect))
@@ -289,8 +297,9 @@ pub struct EditorTab {
     /// connection id, before one exists. Ignored on another connection.
     pub chosen_mode: Option<(String, TxMode)>,
     /// The statements of the last run sent, when the user confirmed them
-    /// as destructive on a production connection: the run redone after a
-    /// password prompt does not ask again for exactly these.
+    /// (as destructive on a production connection, or as writes an EXPLAIN
+    /// ANALYZE runs): the run redone after a password prompt does not ask
+    /// again for exactly these.
     pub confirmed_run: Option<Vec<String>>,
     /// The database the session reported it is in (`Connected`,
     /// `DatabaseChanged`), which `database` may leave unnamed (`None`).

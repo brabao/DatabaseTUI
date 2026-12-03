@@ -88,6 +88,8 @@ batem com a tabela de atalhos em `src/app/keys.rs`.
 | Tecla | Ação |
 |---|---|
 | `F5 / Ctrl+Enter` | Executar |
+| `Ctrl+E` | Explain |
+| `Alt+E` | Explain analyze |
 | `F9` | Cancelar execução |
 | `F7` | Commit |
 | `F8` | Rollback |

@@ -94,6 +94,27 @@ pub fn classify(sql: &str, dialect: Dialect) -> StatementKind {
     }
 }
 
+/// Whether `sql` (lexed with the rules of `dialect`) is already an EXPLAIN:
+/// its first keyword outside comments is `EXPLAIN`, `DESCRIBE` or `DESC`,
+/// or, under MySQL rules, `ANALYZE` (MariaDB's `ANALYZE <statement>`),
+/// unless it is the statistics command (`ANALYZE [NO_WRITE_TO_BINLOG |
+/// LOCAL] TABLE`). PostgreSQL's and SQLite's `ANALYZE` only gathers
+/// statistics.
+pub fn is_explain(sql: &str, dialect: Dialect) -> bool {
+    let mut words = tokenize(sql, dialect)
+        .into_iter()
+        .filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment))
+        .map(|t| sql[t.start..t.end].to_ascii_uppercase());
+    match words.next().as_deref() {
+        Some("EXPLAIN" | "DESCRIBE" | "DESC") => true,
+        Some("ANALYZE") if dialect == Dialect::Mysql => !matches!(
+            words.next().as_deref(),
+            Some("TABLE" | "NO_WRITE_TO_BINLOG" | "LOCAL")
+        ),
+        _ => false,
+    }
+}
+
 /// Classifies a `WITH` query (`rest` holds the significant tokens after
 /// `WITH`): the strongest (`Delete` > `Update` > `Insert` > `Select`) of the
 /// data-modifying statements at the start of any CTE body, at any nesting
@@ -496,6 +517,31 @@ mod tests {
             ("WITH i AS (INSERT INTO l VALUES (1) RETURNING *) INSERT INTO m SELECT 1", Insert),
         ] {
             assert_eq!(classify(sql, Dialect::Postgres), want, "{sql}");
+        }
+    }
+
+    #[test]
+    fn is_explain_cases() {
+        for (sql, dialect, want) in [
+            ("explain select 1", Dialect::Postgres, true),
+            ("  -- c\nEXPLAIN ANALYZE select 1", Dialect::Postgres, true),
+            ("DESCRIBE t", Dialect::Mysql, true),
+            ("desc select 1", Dialect::Mysql, true),
+            // MariaDB's ANALYZE statement explains and runs.
+            ("analyze select 1", Dialect::Mysql, true),
+            ("/* x */ ANALYZE format=json select 1", Dialect::Mysql, true),
+            // MySQL's statistics command is not an EXPLAIN.
+            ("analyze table t", Dialect::Mysql, false),
+            ("analyze no_write_to_binlog table t", Dialect::Mysql, false),
+            ("analyze local table t", Dialect::Mysql, false),
+            // PostgreSQL's ANALYZE gathers statistics.
+            ("analyze t", Dialect::Postgres, false),
+            ("analyze select 1", Dialect::Postgres, false),
+            ("select 1", Dialect::Postgres, false),
+            ("select explain from t", Dialect::Mysql, false),
+            ("", Dialect::Sqlite, false),
+        ] {
+            assert_eq!(is_explain(sql, dialect), want, "{sql:?} {dialect:?}");
         }
     }
 }

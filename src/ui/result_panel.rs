@@ -13,7 +13,7 @@ use crate::db::types::Value;
 use crate::fuzzy::fold;
 use crate::i18n::{tr, trf, Msg};
 use crate::result::{
-    cell_matches, cell_text_prefix, fit, text_width, GridState, ResultSet, ResultTabs,
+    cell_matches, cell_text_prefix, fit, text_width, GridState, ResultSet, ResultTab, ResultTabs,
     CELL_READ_LIMIT,
 };
 use crate::ui::tabs_bar::visible_range;
@@ -111,6 +111,15 @@ fn draw_strip(results: &ResultTabs, area: Rect, buf: &mut Buffer, t: &Theme) {
     }
 }
 
+/// The panel's title for result tab `tab`: `Plan` for a plan, else
+/// [`title`] of its result.
+fn tab_title(tab: Option<&ResultTab>) -> String {
+    match tab {
+        Some(t) if t.plan.is_some() => tr(Msg::PlanTitle).to_string(),
+        t => title(t.map(|t| &t.rs)),
+    }
+}
+
 fn title(rs: Option<&ResultSet>) -> String {
     let Some(rs) = rs else {
         return tr(Msg::ResultTitleEmpty).to_string();
@@ -169,7 +178,7 @@ impl Widget for ResultPanel<'_> {
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(border))
             .title(Span::styled(
-                format!(" {} ", title(self.results.active().map(|r| &r.rs))),
+                format!(" {} ", tab_title(self.results.active())),
                 Style::default().fg(t.accent),
             ));
         let mut inner = block.inner(area);
@@ -196,6 +205,10 @@ impl Widget for ResultPanel<'_> {
             }
         }
         if let Some(tab) = self.results.active_mut() {
+            if tab.plan.is_some() {
+                // The plan takes the grid's place; its view draws it.
+                return;
+            }
             let search = tab.search.as_ref().filter(|s| !s.text.is_empty());
             let needle = search.map(|s| fold(&s.text));
             // While editing, the last line is the search input.
@@ -496,6 +509,28 @@ mod tests {
             title(Some(&done)),
             timed(tr(Msg::ResultDone).to_string(), 2)
         );
+    }
+
+    #[test]
+    fn plan_tab_title() {
+        init(Locale::PtBr);
+        let plan = crate::plan::parse(crate::plan::RawPlan {
+            format: crate::plan::PlanFormat::SqliteRows,
+            text: "2|0|SCAN t".into(),
+            analyzed: false,
+            notes: Vec::new(),
+        });
+        let mut results = ResultTabs::default();
+        assert_eq!(tab_title(results.active()), tr(Msg::ResultTitleEmpty));
+        results.start(0, "select 1".into());
+        assert_eq!(tab_title(results.active()), tr(Msg::ResultRunning));
+        results.show_plan(0, "select 1", plan);
+        assert_eq!(tab_title(results.active()), tr(Msg::PlanTitle));
+        let term = draw_tabs(&mut results, 40, 6);
+        let top: String = (0..40)
+            .map(|x| term.backend().buffer()[(x, 0)].symbol().to_string())
+            .collect();
+        assert!(top.contains(&format!(" {} ", tr(Msg::PlanTitle))), "{top}");
     }
 
     #[test]

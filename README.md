@@ -85,6 +85,8 @@ the binding table in `src/app/keys.rs`.
 | Key | Action |
 |---|---|
 | `F5 / Ctrl+Enter` | Run statement |
+| `Ctrl+E` | Explain |
+| `Alt+E` | Explain analyze |
 | `F9` | Cancel run |
 | `F7` | Commit |
 | `F8` | Rollback |
