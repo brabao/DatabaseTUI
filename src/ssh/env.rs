@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 /// [`SshEnv::from_process`] is the only code that reads them; the rest of
 /// the library takes an `SshEnv`, so tests use [`SshEnv::isolated`] and
 /// never touch the real `~/.ssh` or agent.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct SshEnv {
     /// The user's home directory (`~`, `%d`).
     pub home: PathBuf,
@@ -44,7 +44,7 @@ impl fmt::Debug for SshEnv {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SshEnv")
             .field("home", &self.home)
-            .field("local_user", &self.local_user())
+            .field("local_user", &self.local_user.get())
             .field("local_host", &self.local_host)
             .field("user_config", &self.user_config)
             .field("system_config", &self.system_config)

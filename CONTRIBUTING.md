@@ -54,7 +54,7 @@ transaction that is rolled back, or under names no other test uses.
 | `mariadb106` | `mariadb:10.6` | 33106 |
 | `mariadb114` | `mariadb:11.4` | 33114 |
 | `ssh-bastion` | built from `tests/docker/sshd` | 2222 |
-| `ssh-inner` | built from `tests/docker/sshd` | none |
+| `ssh-inner` | the `ssh-bastion` image (built once) | none |
 
 Every server has user `dbtui` and database `dbtui`; PostgreSQL also has a database
 `other`. The password, `p@ss:w/ord ção"'\`, mixes the characters that break naive
