@@ -470,6 +470,7 @@ impl App {
         self.sync_ssh_preview();
         self.close_vim_cmdline_if_left(before);
         self.stop_unfocused_inputs();
+        self.sync_completion();
         if (self.focus, self.vis.bottom) != panel {
             self.nav_keys.reset();
         }
@@ -522,7 +523,10 @@ impl App {
                     self.vim_paste(tab_id, &text, &req);
                 } else if let Some(tab) = self.tabs.get_mut(tab_id) {
                     match (target, tab.find.as_mut()) {
-                        (PasteTarget::Editor, _) => editor::paste(&mut tab.buffer, &text),
+                        (PasteTarget::Editor, _) => {
+                            editor::paste(&mut tab.buffer, &text);
+                            self.completion_after_paste(tab_id);
+                        }
                         (PasteTarget::FindBar, Some(f)) => f.paste(&text, &mut tab.buffer),
                         // Meant for a bar closed meanwhile: never the text.
                         (PasteTarget::FindBar, None) => {}
@@ -559,7 +563,7 @@ impl App {
             }
             AppEvent::InputClosed(_) => return Control::Quit,
             // `App::handle` checks the awaited Commit/Rollback after every event.
-            AppEvent::Tick => {}
+            AppEvent::Tick => self.poll_timers(Instant::now()),
         }
         Control::Continue
     }
@@ -755,6 +759,7 @@ impl App {
                     m.paste(&text);
                 } else if self.focus == Focus::Editor {
                     let tab = self.tabs.active_mut();
+                    let tab_id = tab.id;
                     match tab.find.as_mut() {
                         Some(f) => f.paste(&text, &mut tab.buffer),
                         None if self.keymap == Keymap::Vim => {
@@ -762,6 +767,7 @@ impl App {
                         }
                         None => editor::paste(&mut tab.buffer, &text),
                     }
+                    self.completion_after_paste(tab_id);
                 }
                 Control::Continue
             }
@@ -773,7 +779,22 @@ impl App {
         }
     }
 
+    /// A key: the completion list and the snippet session take it first
+    /// (see the `completion` module), then the dialogs, the panels' inputs,
+    /// the action table and the focused panel or editor.
     fn on_key(&mut self, k: KeyEvent) -> Control {
+        let watch = self.completion_watch();
+        if watch.is_some() && self.completion_key(&k) {
+            return Control::Continue;
+        }
+        let control = self.route_key(k);
+        if let Some(w) = watch {
+            self.completion_after_key(&k, w);
+        }
+        control
+    }
+
+    fn route_key(&mut self, k: KeyEvent) -> Control {
         // `F9` while an SSH question of the active tab's connection is
         // shown gives that connection up (the question then closes, unless
         // another connection still waits for it). Any other question

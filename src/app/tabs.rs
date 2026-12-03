@@ -9,9 +9,10 @@ use jiff::Timestamp;
 use crate::config::settings::EditorDefaults;
 use crate::db::types::{StatementKind, TxMode, TxState};
 use crate::db::worker::{SessionCommand, SessionHandle, SessionId, PAGE_SIZE};
+use crate::editor::completion::CompletionState;
 use crate::editor::editorconfig::EditorSettings;
 use crate::editor::vim::{Vim, VisualSpan};
-use crate::editor::{Buffer, EditorViewState, FindState, Pos};
+use crate::editor::{Buffer, EditorViewState, FindState, Pos, SnippetSession};
 use crate::output::{NewEntry, RunStatus};
 use crate::result::ResultTabs;
 use crate::sql::{classify, Dialect};
@@ -243,6 +244,20 @@ pub struct EditorTab {
     pub view: EditorViewState,
     /// The find/replace bar, while open.
     pub find: Option<FindState>,
+    /// The completion list, while open.
+    pub completion: Option<CompletionState>,
+    /// When the completion list opens by itself: a name char or `.` was
+    /// typed and no other key came since (see `[completion]
+    /// auto_open_delay_ms`).
+    pub completion_due: Option<Instant>,
+    /// The snippet being filled in. One per tab: a session is always ended
+    /// ([`SnippetSession::end`]) before it is replaced or dropped.
+    pub snippet: Option<SnippetSession>,
+    /// With the vim keymap, the chars before and after the cursor that
+    /// [`EditorTab::snippet`] replaced when it was expanded: the edit `.`
+    /// repeats once it is filled in (see
+    /// [`Vim::record_edit`](crate::editor::vim::Vim::record_edit)).
+    pub snippet_replaced: (usize, usize),
     /// The tab's vim state (its mode), used with the vim keymap.
     pub vim: Vim,
     /// Indentation and save-time rules of the tab (from `.editorconfig`).
@@ -342,6 +357,10 @@ impl EditorTab {
             draft_on_disk: false,
             view: EditorViewState::default(),
             find: None,
+            completion: None,
+            completion_due: None,
+            snippet: None,
+            snippet_replaced: (0, 0),
             vim: Vim::default(),
             settings: EditorSettings::default(),
             connection_id: None,

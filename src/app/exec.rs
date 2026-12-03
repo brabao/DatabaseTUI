@@ -404,6 +404,11 @@ impl App {
         };
         self.tabs.set_active(i);
         let vim = self.keymap == crate::config::settings::Keymap::Vim;
+        if vim {
+            // Before the insert it was filled in ends.
+            let id = self.tabs.active().id;
+            self.end_snippet(id);
+        }
         let tab = self.tabs.active_mut();
         match error_cursor(&tab.buffer, &e.sql, e.stmt_offset, e.error_pos, true) {
             Some(at) => {
@@ -494,6 +499,8 @@ impl App {
                 self.server_warnings(&key.conn, v);
             }
             self.on_meta_event(&key, ev);
+            // An open list takes what arrived.
+            self.refresh_list(false);
             return Control::Continue;
         }
         let Some(tab) = self.tabs.by_session(id) else {

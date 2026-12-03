@@ -5,6 +5,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders};
 use ratatui::Frame;
+use unicode_width::UnicodeWidthStr;
 
 use super::layout::{compute, render_too_small, BottomTab, Focus};
 use super::App;
@@ -13,6 +14,7 @@ use crate::editor::view::scrolled_top;
 use crate::editor::EditorView;
 use crate::sql::Dialect;
 use crate::ui::cmdline::CmdLine;
+use crate::ui::completion_popup::{popup_rect, CompletionPopup};
 use crate::ui::db_tree::DbTreePanel;
 use crate::ui::files_panel::FilesPanel;
 use crate::ui::find_bar::FindBar;
@@ -205,6 +207,11 @@ impl App {
             }
             None => None,
         };
+        let snippet_ranges = tab
+            .snippet
+            .as_ref()
+            .map(|s| s.ranges(&tab.buffer))
+            .unwrap_or_default();
         f.render_stateful_widget(
             EditorView {
                 buf: &tab.buffer,
@@ -213,7 +220,7 @@ impl App {
                 focused: editor_focused,
                 search,
                 visual,
-                snippet_ranges: &[],
+                snippet_ranges: &snippet_ranges,
             },
             text_area,
             &mut tab.view,
@@ -251,6 +258,29 @@ impl App {
             };
             if let Some(pos) = view.cursor_screen_pos(text_area, &tab.view) {
                 f.set_cursor_position(pos);
+                // The completion list, under the name being typed, within
+                // the editor's text (its border stays whole).
+                if let Some(state) = tab.completion.as_ref() {
+                    let popup = CompletionPopup { state, theme };
+                    let (width, rows) = popup.size();
+                    if width > 0 {
+                        let buf = &tab.buffer;
+                        let cursor = buf.char_index(buf.cursor());
+                        let typed = buf.slice_chars(state.replace_start.min(cursor), cursor);
+                        let back = if typed.contains('\n') {
+                            0
+                        } else {
+                            typed.width()
+                        };
+                        let x = usize::from(pos.0)
+                            .saturating_sub(back)
+                            .max(usize::from(text_area.x));
+                        // `x` is at most `pos.0`, a `u16`.
+                        let x = u16::try_from(x).unwrap_or(pos.0);
+                        let rect = popup_rect((x, pos.1), text_area, rows, width);
+                        f.render_widget(popup, rect);
+                    }
+                }
             }
         }
 
