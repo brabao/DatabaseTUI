@@ -1826,15 +1826,54 @@ fn explain_cancel() {
     assert_eq!(probe.count("explain analyze:select 2"), 0);
 }
 
+/// An EXPLAIN that ignores the `Cancel` and returns its plan anyway is
+/// still cancelled, like a query: the worker waits for the driver, then
+/// reports `Failed { Cancelled }` and no `Plan`.
+#[test]
+fn explain_cancel_ignored_reports_cancelled() {
+    let rt = Runtime::new().unwrap();
+    let (fake, probe) = FakeSession::new();
+    let (h, rx) = start_fake(&rt, fake, TxMode::Auto);
+    explain(&h, 1, &["gated", "select 2"], true);
+    wait_logged(&probe, "explain analyze:gated");
+    h.send(SessionCommand::Cancel);
+    wait_logged(&probe, "cancel");
+    let evs = collect_until(&rx, |e| matches!(e, SessionEvent::Started { .. }), TIMEOUT);
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    // Nothing is reported while the driver's call runs.
+    assert_quiet(&rx);
+    probe.open_gate();
+    let evs = collect_until(&rx, |e| is_end(e, 1), TIMEOUT);
+    // The call had returned (undoing its wrapper) when the outcome came.
+    assert_eq!(probe.count("explained:gated"), 1, "{:?}", probe.log());
+    assert!(
+        matches!(
+            &evs[..],
+            [SessionEvent::Failed {
+                run_id: 1,
+                index: 0,
+                error: DbError::Cancelled,
+                ..
+            }]
+        ),
+        "{evs:?}"
+    );
+    assert_quiet(&rx);
+    assert_eq!(probe.count("explain analyze:select 2"), 0);
+}
+
 #[test]
 fn execute_supersedes_explain() {
     let rt = Runtime::new().unwrap();
     let (fake, probe) = FakeSession::new();
     let (h, rx) = start_fake(&rt, fake, TxMode::Auto);
-    // An EXPLAIN that ignores the cancel: the worker waits for it.
-    explain(&h, 1, &["sleep 200", "select 2"], true);
-    wait_logged(&probe, "explain analyze:sleep 200");
+    // An EXPLAIN that ignores the cancel and returns its plan anyway: the
+    // worker waits for it, and it is cancelled all the same.
+    explain(&h, 1, &["gated", "select 2"], true);
+    wait_logged(&probe, "explain analyze:gated");
     exec(&h, 2, &["select 3"]);
+    wait_logged(&probe, "cancel");
+    probe.open_gate();
     let evs = collect_until(&rx, |e| is_end(e, 2), TIMEOUT);
     assert!(
         matches!(
@@ -1845,14 +1884,10 @@ fn execute_supersedes_explain() {
                     index: 0,
                     ..
                 },
-                SessionEvent::Plan {
+                SessionEvent::Failed {
                     run_id: 1,
                     index: 0,
-                    ..
-                },
-                SessionEvent::Done {
-                    run_id: 1,
-                    index: 0,
+                    error: DbError::Cancelled,
                     ..
                 },
                 SessionEvent::Started {
@@ -1869,8 +1904,8 @@ fn execute_supersedes_explain() {
         ),
         "{evs:?}"
     );
-    assert_logged_before(&probe, "cancel", "explained:sleep 200");
-    assert_logged_before(&probe, "explained:sleep 200", "execute:select 3");
+    assert_logged_before(&probe, "cancel", "explained:gated");
+    assert_logged_before(&probe, "explained:gated", "execute:select 3");
     assert_eq!(probe.count("explain analyze:select 2"), 0);
     // One the cancel reaches fails, and the new run follows.
     explain(&h, 3, &["long"], false);
@@ -1957,8 +1992,8 @@ fn explain_queues_metadata_and_tx() {
     let rt = Runtime::new().unwrap();
     let (fake, probe) = FakeSession::new();
     let (h, rx) = start_fake(&rt, fake, TxMode::Auto);
-    explain(&h, 1, &["sleep 200"], false);
-    wait_logged(&probe, "explain:sleep 200");
+    explain(&h, 1, &["gated"], false);
+    wait_logged(&probe, "explain:gated");
     h.send(SessionCommand::LoadMetadata {
         generation: 4,
         request: MetadataRequest::Schemas,
@@ -1966,6 +2001,8 @@ fn explain_queues_metadata_and_tx() {
     h.send(SessionCommand::Commit);
     h.send(SessionCommand::FetchMore);
     h.send(SessionCommand::ConfirmAbortTx);
+    // The commands are waiting before the EXPLAIN can return.
+    probe.open_gate();
     let evs = collect_until(&rx, is_tx_done, TIMEOUT);
     assert!(
         matches!(
@@ -1983,7 +2020,7 @@ fn explain_queues_metadata_and_tx() {
         ),
         "{evs:?}"
     );
-    assert_logged_before(&probe, "explained:sleep 200", "commit");
+    assert_logged_before(&probe, "explained:gated", "commit");
     assert_eq!(probe.count("cancel"), 0, "{:?}", probe.log());
 }
 
@@ -1993,9 +2030,11 @@ fn close_during_explain_waits_for_driver() {
     let (fake, probe) = FakeSession::new();
     let (h, rx) = start_fake(&rt, fake, TxMode::Auto);
     // Ignores the cancel: the session is let go only once it returned.
-    explain(&h, 1, &["sleep 300", "select 2"], true);
-    wait_logged(&probe, "explain analyze:sleep 300");
+    explain(&h, 1, &["gated", "select 2"], true);
+    wait_logged(&probe, "explain analyze:gated");
     h.send(SessionCommand::Close);
+    wait_logged(&probe, "cancel");
+    probe.open_gate();
     // Nothing is reported after the statement started.
     assert!(
         matches!(
@@ -2009,8 +2048,8 @@ fn close_during_explain_waits_for_driver() {
         "{:?}",
         probe.log()
     );
-    assert_logged_before(&probe, "cancel", "explained:sleep 300");
-    assert_logged_before(&probe, "explained:sleep 300", "drop");
+    assert_logged_before(&probe, "cancel", "explained:gated");
+    assert_logged_before(&probe, "explained:gated", "drop");
     assert_eq!(probe.count("explain analyze:select 2"), 0);
 }
 
