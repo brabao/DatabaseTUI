@@ -351,13 +351,23 @@ pub async fn undo_explain<S: ExplainControl, T>(
 }
 
 /// Whether `sql` holds more than one statement: anything but whitespace
-/// and comments after a `;` (strings and comments are no boundary). An
+/// and comments after a `;` (strings and comments are no boundary), or a
+/// MySQL executable comment, whose body the server runs. An
 /// EXPLAIN takes exactly one: a second statement would run outside it, and
 /// a `COMMIT` there would end the transaction that undoes it.
 pub fn several_statements(sql: &str, dialect: Dialect) -> bool {
     let mut after_semicolon = false;
     for t in tokenize(sql, dialect) {
         match t.kind {
+            // MySQL/MariaDB run the body of `/*! ... */` and `/*M! ... */`,
+            // which the lexer sees as a comment: it may hide a `;`.
+            TokenKind::Comment
+                if dialect == Dialect::Mysql
+                    && (sql[t.start..t.end].starts_with("/*!")
+                        || sql[t.start..t.end].starts_with("/*M!")) =>
+            {
+                return true;
+            }
             TokenKind::Whitespace | TokenKind::Comment => {}
             TokenKind::Semicolon => after_semicolon = true,
             _ if after_semicolon => return true,
@@ -546,6 +556,29 @@ impl Session for Tunneled {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn several_statements_rules() {
+        for d in [Dialect::Postgres, Dialect::Mysql, Dialect::Sqlite] {
+            assert!(!several_statements("select 1", d));
+            assert!(!several_statements("select 1; -- x\n /* y */ ", d));
+            assert!(!several_statements("select ';' /* ; */", d));
+            assert!(several_statements("select 1; select 2", d));
+        }
+        // Executable comments run on the server, hiding a `;` from the lexer.
+        let hidden = "select 1 /*! ; commit; delete from t; */";
+        assert!(several_statements(hidden, Dialect::Mysql));
+        assert!(several_statements(
+            "select 1 /*M! ; commit */",
+            Dialect::Mysql
+        ));
+        assert!(several_statements("select /*!50000 1 */", Dialect::Mysql));
+        assert!(!several_statements(hidden, Dialect::Postgres));
+        assert!(!several_statements(
+            "select 1 /* ordinary */",
+            Dialect::Mysql
+        ));
+    }
 
     #[test]
     fn cancel_failed_keeps_the_inner_message() {

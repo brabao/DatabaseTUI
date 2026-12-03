@@ -1093,10 +1093,29 @@ impl MySqlSession {
             }
         }
         .await;
+        let res = match res {
+            Err(e) if !matches!(e, DbError::ConnectionLost(_)) => {
+                self.explain_probe_cleanup().await;
+                Err(e)
+            }
+            res => res,
+        };
         if matches!(res, Err(DbError::ConnectionLost(_))) {
             self.tracker.after("", false, true);
         }
         res
+    }
+
+    /// After a probe of [`Self::explain_begin`] failed (a cancel can land
+    /// on it): best effort, releases the savepoint if it exists and, in
+    /// manual mode with no transaction of the user's, ends the one the
+    /// savepoint may have started. The probe's error is the one reported.
+    async fn explain_probe_cleanup(&mut self) {
+        use net::ExplainControl as _;
+        let _ = self.internal(net::EXPLAIN_RELEASE).await;
+        if self.tracker.mode() == TxMode::Manual && self.tracker.state() == TxState::Idle {
+            let _ = self.internal("ROLLBACK").await;
+        }
     }
 
     /// Ends an EXPLAIN that returned `res`: undoes it (see

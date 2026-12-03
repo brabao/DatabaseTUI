@@ -1730,6 +1730,64 @@ fn analyze_cancelled_is_undone() {
 }
 
 #[test]
+fn analyze_write_in_manual_idle() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            explain_table(&t, "it_explain_manual").await;
+            let mut s = open(&t).await;
+            let id = match one_row(&mut s, "select connection_id()").await[..] {
+                [Value::Int(n)] => n,
+                ref other => panic!("{other:?}"),
+            };
+            s.set_tx_mode(TxMode::Manual).await.unwrap();
+            assert_eq!(s.tx_state(), TxState::Idle);
+            for sql in [
+                "select * from it_explain_manual where it_explain_manual_touch() = 1",
+                "update it_explain_manual set v = 'x'",
+            ] {
+                let raw = s
+                    .explain(sql, true)
+                    .await
+                    .unwrap_or_else(|e| panic!("{}: {sql}: {e}", t.name));
+                assert!(raw.analyzed);
+                assert_eq!(s.tx_state(), TxState::Idle, "{}", t.name);
+                // The server transaction the savepoint started is ended too
+                // (rolling back to a savepoint frees its locks, so only the
+                // server's own transaction flag shows it). Read before any
+                // statement of the session starts a new one.
+                match product(&t) {
+                    Product::Mariadb => assert_eq!(
+                        one_row(&mut s, "select @@in_transaction").await,
+                        [Value::Int(0)],
+                        "{}: {sql}",
+                        t.name
+                    ),
+                    _ => {
+                        let q = format!(
+                            "select count(*) from performance_schema.events_transactions_current \
+                             where state = 'ACTIVE' and thread_id = (select thread_id from \
+                             performance_schema.threads where processlist_id = {id})"
+                        );
+                        assert_eq!(
+                            one_row(&mut admin(&t).await, &q).await,
+                            [Value::Int(0)],
+                            "{}: {sql}",
+                            t.name
+                        );
+                    }
+                }
+                assert_eq!(values(&mut s, "it_explain_manual").await, ab(false));
+                assert_eq!(log_rows(&mut s, "it_explain_manual").await, 0, "{}", t.name);
+                s.rollback().await.unwrap();
+            }
+            assert_eq!(log_rows(&mut open(&t).await, "it_explain_manual").await, 0);
+            assert_eq!(count(&t, "it_explain_manual").await, 2);
+        }
+    });
+}
+
+#[test]
 fn analyze_never_commits_an_untracked_transaction() {
     let rt = Runtime::new().unwrap();
     rt.block_on(async {
