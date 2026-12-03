@@ -90,6 +90,17 @@ pub enum NodeKey {
 }
 
 impl NodeKey {
+    /// How deep the node sits (0 for a connection).
+    fn depth(&self) -> usize {
+        match self {
+            NodeKey::Conn(_) => 0,
+            NodeKey::Database { .. } => 1,
+            NodeKey::Schema { .. } => 2,
+            NodeKey::Table { .. } => 3,
+            NodeKey::Folder { .. } => 4,
+        }
+    }
+
     fn conn(&self) -> &str {
         match self {
             NodeKey::Conn(c)
@@ -549,7 +560,24 @@ impl DbTree {
             return None;
         }
         self.expanded.insert(key.clone());
-        let (meta, request) = match key {
+        let (meta, request) = self.node_load(key, cache)?;
+        let request = request?;
+        if !self.loading.insert(key.clone()) {
+            return None; // already requested
+        }
+        self.errors.remove(key);
+        Some((meta, request))
+    }
+
+    /// The worker that loads what node `key` shows (connection and
+    /// database) and the request to send it when `cache` lacks it; `None`
+    /// for a folder (its data comes with its table).
+    fn node_load(
+        &self,
+        key: &NodeKey,
+        cache: &MetadataCache,
+    ) -> Option<(MetaKey, Option<MetadataRequest>)> {
+        Some(match key {
             NodeKey::Conn(c) => match self.config(c) {
                 Some(cfg) if has_database_level(cfg) => (
                     MetaKey::home(cfg),
@@ -596,13 +624,40 @@ impl DbTree {
                 (meta, missing.then_some(request))
             }
             NodeKey::Folder { .. } => return None,
-        };
-        let request = request?;
-        if !self.loading.insert(key.clone()) {
-            return None; // already requested
+        })
+    }
+
+    /// Whether the tree uses the metadata worker of `key`: a node it
+    /// serves (a table folder: its table's) is expanded or loading.
+    pub fn uses(&self, key: &MetaKey, cache: &MetadataCache) -> bool {
+        self.expanded
+            .iter()
+            .chain(self.loading.iter())
+            .any(|n| match self.node_load(n, cache) {
+                Some((meta, _)) => meta == *key,
+                None => n.in_scope(key),
+            })
+    }
+
+    /// The cache of `key` was dropped without touching the tree: the
+    /// expanded nodes the worker of `key` serves load again (marked as
+    /// loading); returns the requests to send it. Nothing is expanded or
+    /// collapsed.
+    pub fn reask(&mut self, key: &MetaKey, cache: &MetadataCache) -> Vec<MetadataRequest> {
+        let mut nodes: Vec<NodeKey> = self.expanded.iter().cloned().collect();
+        nodes.sort_by_key(|n| n.depth());
+        let mut requests = Vec::new();
+        for node in nodes {
+            let Some((meta, Some(request))) = self.node_load(&node, cache) else {
+                continue;
+            };
+            if meta != *key || !self.loading.insert(node.clone()) {
+                continue;
+            }
+            self.errors.remove(&node);
+            requests.push(request);
         }
-        self.errors.remove(key);
-        Some((meta, request))
+        requests
     }
 
     /// Records the outcome of a metadata request to the worker of `key`.

@@ -4,7 +4,8 @@
 //! for engines with a database level (opened when that database is
 //! expanded). The same workers load the autocompletion's metadata
 //! (`completion`); a worker started for a load nobody asked for is quiet
-//! (it may not ask anything) until an interactive request needs it.
+//! (it may not ask anything) until an interactive request needs it, and a
+//! worker only completion uses closes once no open tab is on its key.
 
 use super::connect::FormSecrets;
 use super::keys::Action;
@@ -23,6 +24,7 @@ use crate::metadata::{default_database, LoadState, MetaKey};
 use crate::ui::db_tree::{DbTreeAction, NodeKey};
 use crate::ui::modal::{ConnectionFormState, Modal, ModalAction};
 use crate::ui::statusbar::MessageLevel;
+use std::collections::HashSet;
 
 /// A metadata worker and how it may connect.
 #[derive(Debug)]
@@ -249,6 +251,8 @@ impl App {
         } else {
             self.completion_after_pick(active);
         }
+        // The worker of the key the tab left, if only completion used it.
+        self.release_completion_workers();
         if std::mem::take(&mut self.run_after_pick) {
             self.execute();
         }
@@ -373,9 +377,11 @@ impl App {
 
     /// Drops the cached metadata of `key` and loads it again from a new
     /// worker: for a connection (`database: None`) every worker of it
-    /// is closed, for a database only that database's. The active tab's
-    /// completion metadata loads again too when it was dropped (an
-    /// explicit load); other tabs load theirs when activated.
+    /// is closed, for a database only that database's. The tree collapses
+    /// what it showed there and expands the reloaded node again. The
+    /// active tab's completion metadata loads again too when it was
+    /// dropped (an explicit load, with every schema completion had asked
+    /// for); other tabs load theirs when activated.
     pub(super) fn reload_metadata(&mut self, key: MetaKey) {
         let scope = key.clone();
         let affected = move |k: &MetaKey| match &scope.database {
@@ -399,16 +405,21 @@ impl App {
                 }
             }
         };
+        let active = self.tabs.active().id;
+        let reloaded = self
+            .completion_catalog(active)
+            .map(|(k, _)| k)
+            .filter(|k| affected(k))
+            .map(|k| {
+                let asked = self.completion_schemas(&k);
+                (k, asked)
+            });
         self.completion_loads.retain(|k, _| !affected(k));
         if let Some((key, request)) = self.tree.toggle(&node, &self.cache) {
             self.request_metadata(&key, request);
         }
-        let active = self.tabs.active().id;
-        if self
-            .completion_catalog(active)
-            .is_some_and(|(k, _)| affected(&k))
-        {
-            self.ensure_completion_metadata(active, super::completion::Trigger::Explicit);
+        if let Some((key, asked)) = reloaded {
+            self.completion_reloaded(active, &key, asked);
         }
     }
 
@@ -416,7 +427,7 @@ impl App {
     /// still loading stops loading in the tree. Callers drop the cache of
     /// those keys (what completion waited for is asked again by its next
     /// load).
-    fn close_meta_workers(&mut self, matches: impl Fn(&MetaKey) -> bool) {
+    pub(super) fn close_meta_workers(&mut self, matches: impl Fn(&MetaKey) -> bool) {
         let keys: Vec<MetaKey> = self.meta.keys().filter(|k| matches(k)).cloned().collect();
         for key in keys {
             if let Some(w) = self.meta.get(&key) {
@@ -425,6 +436,39 @@ impl App {
             for r in tree_requests(&self.forget_meta_worker(&key)) {
                 self.tree.abandon(&key, &r);
             }
+        }
+    }
+
+    /// Closes the metadata workers only completion uses whose key no open
+    /// tab is on any more (a tab closed, or moved to another connection
+    /// or database): no request of the tree or the picker waits on them,
+    /// no node of the tree they serve is expanded or loading, and the
+    /// picker did not start them. Their tunnel leases go with them, so an
+    /// idle tunnel can close. A worker the tree uses stays (as in M5); the
+    /// tree opens a new one when it needs it again.
+    pub(super) fn release_completion_workers(&mut self) {
+        let in_tabs: HashSet<MetaKey> = self
+            .tabs
+            .iter()
+            .filter_map(|t| self.completion_catalog(t.id).map(|(k, _)| k))
+            .collect();
+        let unused: Vec<MetaKey> = self
+            .meta
+            .keys()
+            .filter(|k| {
+                !in_tabs.contains(*k)
+                    && self.picker_meta.as_ref() != Some(*k)
+                    && !self.tree.uses(k, &self.cache)
+                    && !self
+                        .meta_unanswered
+                        .get(*k)
+                        .is_some_and(|asked| asked.iter().any(|a| a.by != Asker::Completion))
+            })
+            .cloned()
+            .collect();
+        for key in unused {
+            self.close_meta_workers(|k| *k == key);
+            self.completion_worker_released(&key);
         }
     }
 
@@ -623,7 +667,8 @@ impl App {
             SessionEvent::ConnectFailed(e) if super::connect::needs_password(&e) => {
                 let asked = self.forget_meta_worker(key);
                 let unanswered = tree_requests(&asked);
-                let completion = asked.iter().any(|a| a.by == Asker::Completion);
+                let completion = asked.iter().any(|a| a.by == Asker::Completion)
+                    && self.completion_asks_password(key);
                 self.completion_worker_failed(key, &LoadState::NeedsLogin);
                 if self.database_picker_password(key, &e) {
                     // The dialog brings the picker back; the tree asks
@@ -640,11 +685,11 @@ impl App {
                     // (a run, say), which it never replaces: once that
                     // one connects, what needs a login loads. Otherwise
                     // asked by a picker that is gone.
-                    let free = self.modal.is_none()
-                        && self.pending_connect.is_none()
-                        && self.completion_asks_password(key);
+                    let free = self.modal.is_none() && self.pending_connect.is_none();
                     if let (true, true, Some(name)) = (completion, free, name) {
                         let action = PendingConnect::Completion { key: key.clone() };
+                        // Asked once: `completion_worker_failed` reset the
+                        // flag, until the next explicit load.
                         self.ask_password(&key.conn, &name, &e, action);
                     }
                     return;

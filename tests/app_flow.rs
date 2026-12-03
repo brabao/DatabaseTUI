@@ -156,7 +156,15 @@ fn connect_failure_goes_to_output_and_status() {
             .iter()
             .any(|e| e.status == RunStatus::Error)
     });
-    let e = &t.app.output().entries[0];
+    let errors = |a: &App| {
+        a.output()
+            .entries
+            .iter()
+            .filter(|e| e.status == RunStatus::Error)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let e = errors(&t.app).remove(0);
     assert_eq!(e.sql, "select 1");
     assert_eq!(e.connection_name, CONN_NAME);
     let msg = e.error.clone().unwrap_or_default();
@@ -169,7 +177,23 @@ fn connect_failure_goes_to_output_and_status() {
     let tab = t.app.tabs().active();
     assert!(tab.running.is_none() && tab.session.is_none());
     t.pump_for(Duration::from_millis(200));
-    assert_eq!(t.app.output().entries.len(), 1);
+    assert_eq!(errors(&t.app).len(), 1);
+    // The picker's completion load (explicit) could not connect either:
+    // noted once, as a warning.
+    let notice = trf(
+        Msg::CompletionConnNotice,
+        &[("conn", &CONN_NAME), ("msg", &"")],
+    );
+    let warnings: Vec<_> = t
+        .app
+        .output()
+        .entries
+        .iter()
+        .filter(|e| e.status == RunStatus::Warning)
+        .collect();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].sql.starts_with(&notice), "{:?}", warnings[0]);
+    assert_eq!(t.app.output().entries.len(), 2);
 }
 
 #[test]
@@ -3358,6 +3382,14 @@ fn picker_database_opens_the_session_there() {
     // The picker's worker, completion's two (one per database) and the
     // tab's two sessions.
     assert_eq!(server.connections(), 5);
+    // Only the workers in use stay open: no tab is on `other` any more,
+    // so completion's worker there closed; the tab's session and
+    // completion's worker on `app` remain.
+    let other = MetaKey::new("f1", Some("other"));
+    t.pump_until("the unused worker to close", TIMEOUT, |a| {
+        a.metadata_session(&other).is_none() && server.open_sessions() == 2
+    });
+    assert!(t.app.metadata_session(&app_key()).is_some());
 }
 
 #[test]
@@ -5751,8 +5783,11 @@ fn dialogs_opened_behind_an_ssh_question_wait_for_it() {
     t.plain(KeyCode::F(5));
     t.pump_until("the host key question", TIMEOUT, host_key_modal);
     // `f2`'s password is refused meanwhile: its dialog waits behind the
-    // question (completion's quiet worker gives up silently).
-    gate.notify_waiters();
+    // question (completion's quiet worker gives up silently). One permit
+    // per waiter: `notify_one` keeps it for a waiter not there yet.
+    gate.notify_one();
+    t.pump_for(Duration::from_millis(100));
+    gate.notify_one();
     t.pump_for(Duration::from_millis(200));
     assert!(host_key_modal(&t.app), "{:?}", t.app.modal());
     t.plain(KeyCode::Char('y'));

@@ -8,19 +8,24 @@
 //! reach stays [`LoadState::NeedsLogin`] until an explicit load
 //! ([`Trigger::Explicit`]: a connection or database picked, `Ctrl+Space`
 //! without metadata, the palette's reload) goes through the usual dialogs.
-//! A failure is noted in the Output once per schema and generation, never
-//! in the status bar.
+//! A failed request is noted in the Output once per schema and generation,
+//! never in the status bar. A worker that cannot connect (or loses its
+//! connection) is noted only for an explicit load, once per generation: a
+//! quiet load leaves the reporting to the tab's own session, and loads
+//! again when that session connects. A worker only completion uses closes
+//! once no open tab is on its key (`dbpanel`).
 
 use std::collections::{BTreeSet, HashSet};
 
 use super::dbpanel::Asker;
 use super::App;
-use crate::db::types::{DriverKind, TxMode};
+use crate::db::types::{DriverKind, StatementKind, TxMode};
 use crate::db::worker::{MetadataRequest, MetadataResponse, TxOp};
 use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
 use crate::metadata::{default_database, has_database_level, LoadState, MetaKey};
 use crate::snippets::SnippetStore;
+use crate::sql::{classify, tokenize, Dialect, TokenKind};
 use crate::ssh::SshError;
 use crate::ui::statusbar::MessageLevel;
 
@@ -48,17 +53,25 @@ pub fn needs_login(e: &DbError) -> bool {
 pub(super) enum Retry {
     /// None of them.
     None,
-    /// Those that needed a login (a password or tunnel may be there now).
+    /// Those that needed a login (a password or tunnel may be there now)
+    /// and those that stopped because the worker could not connect or
+    /// lost its connection (the server may be back).
     Login,
     /// Those that needed a login and those that failed.
     All,
 }
 
 impl Retry {
-    fn allows(self, state: &LoadState) -> bool {
+    /// Whether a load in `state` starts again; `conn_failed`: it stopped
+    /// for want of a connection, not because its request failed.
+    fn allows(self, state: &LoadState, conn_failed: bool) -> bool {
         match self {
             Retry::None => false,
-            Retry::Login => *state == LoadState::NeedsLogin,
+            Retry::Login => match state {
+                LoadState::NeedsLogin => true,
+                LoadState::Failed(_) => conn_failed,
+                _ => false,
+            },
             Retry::All => matches!(state, LoadState::NeedsLogin | LoadState::Failed(_)),
         }
     }
@@ -74,13 +87,41 @@ pub(super) struct KeyLoad {
     schemas: BTreeSet<String>,
     /// Whether the last explicit load came from completion itself
     /// (`Ctrl+Space`, the palette's reload), so that a missing password
-    /// opens the dialog. A load after the picker leaves the dialog to the
-    /// picker's list and to the run, and loads once one of them connects.
+    /// opens the dialog, once: it is reset when that dialog opened, the
+    /// worker connected or failed, or nothing was left to load. A load after the picker leaves the
+    /// dialog to the picker's list and to the run, and loads once one of
+    /// them connects.
     ask_password: bool,
-    /// The generation `noted` belongs to.
+    /// Whether an explicit load waits for its worker: if it cannot
+    /// connect, that is noted in the Output. Reset when the worker
+    /// connected or failed, or nothing was left to load.
+    explicit: bool,
+    /// The schemas that stopped loading because the worker could not
+    /// connect or lost its connection (not because their request failed):
+    /// the tab's next `Connected` loads them again.
+    conn_failed: HashSet<String>,
+    /// Likewise for the search path.
+    path_conn_failed: bool,
+    /// Whether the list of schemas is asked again by the next load: its
+    /// worker closed before answering.
+    list_again: bool,
+    /// The generation `noted` and `conn_noted` belong to.
     noted_generation: u64,
     /// The schemas whose failure was noted in this generation.
     noted: HashSet<String>,
+    /// Whether a connection failure was noted in this generation.
+    conn_noted: bool,
+}
+
+impl KeyLoad {
+    /// Forgets the notes of an older generation than `generation`.
+    fn notes_at(&mut self, generation: u64) {
+        if self.noted_generation != generation {
+            self.noted_generation = generation;
+            self.noted.clear();
+            self.conn_noted = false;
+        }
+    }
 }
 
 impl App {
@@ -93,6 +134,7 @@ impl App {
         match trigger {
             Trigger::Explicit => {
                 self.allow_password_dialog(tab_id);
+                self.mark_explicit(tab_id);
                 self.load_tab(tab_id, true, Retry::All);
             }
             Trigger::Implicit => self.load_tab(tab_id, false, Retry::None),
@@ -106,7 +148,16 @@ impl App {
         if let Some((key, _)) = self.completion_catalog(tab_id) {
             self.completion_loads.entry(key).or_default().ask_password = false;
         }
+        self.mark_explicit(tab_id);
         self.load_tab(tab_id, true, Retry::All);
+    }
+
+    /// Marks the load of tab `tab_id`'s key as explicit (see
+    /// [`KeyLoad::explicit`]).
+    fn mark_explicit(&mut self, tab_id: u64) {
+        if let Some((key, _)) = self.completion_catalog(tab_id) {
+            self.completion_loads.entry(key).or_default().explicit = true;
+        }
     }
 
     /// Lets the next missing password of tab `tab_id`'s key open the
@@ -118,8 +169,9 @@ impl App {
     }
 
     /// Whether a missing password for `key` may open the dialog for
-    /// completion.
-    pub(super) fn completion_asks_password(&self, key: &MetaKey) -> bool {
+    /// completion: only for an explicit load from completion itself, until
+    /// that dialog opened or the load connected or failed.
+    pub fn completion_asks_password(&self, key: &MetaKey) -> bool {
         self.completion_loads
             .get(key)
             .is_some_and(|l| l.ask_password)
@@ -136,10 +188,11 @@ impl App {
         let load = self.completion_loads.entry(key.clone()).or_default();
         if trigger == Trigger::Explicit {
             load.ask_password = true;
+            load.explicit = true;
         }
         match self.cache.schema_state(key, schema).cloned() {
             None => self.ask_schema(key, schema, interactive),
-            Some(state) if retry.allows(&state) => {
+            Some(state) if retry.allows(&state, false) => {
                 self.restart(key, interactive, retry);
                 if self.cache.schema_state(key, schema) != Some(&LoadState::Pending) {
                     self.ask_schema(key, schema, interactive);
@@ -204,6 +257,11 @@ impl App {
             return;
         };
         let from_tab = matches!(cfg.kind, DriverKind::Mysql | DriverKind::Mariadb);
+        let load = self.completion_loads.entry(key.clone()).or_default();
+        let fresh = load.path.is_none() && load.schemas.is_empty();
+        // A new generation takes an interactive worker itself, sending
+        // it what was not answered once (at the new generation).
+        let restarted = self.restart(key, interactive, retry);
         if interactive
             && self
                 .meta
@@ -212,9 +270,6 @@ impl App {
         {
             self.meta_worker(key, true);
         }
-        let load = self.completion_loads.entry(key.clone()).or_default();
-        let fresh = load.path.is_none() && load.schemas.is_empty();
-        let restarted = self.restart(key, interactive, retry);
         if from_tab {
             if tab_path.is_some() {
                 self.set_path_state(key, LoadState::Loaded);
@@ -232,7 +287,11 @@ impl App {
                 interactive,
             );
         }
-        if (fresh || restarted) && self.cache.schemas(key).is_none() {
+        let list_again = self
+            .completion_loads
+            .get_mut(key)
+            .is_some_and(|l| std::mem::take(&mut l.list_again));
+        if (fresh || restarted || list_again) && self.cache.schemas(key).is_none() {
             self.send_meta(
                 key,
                 MetadataRequest::Schemas,
@@ -253,6 +312,17 @@ impl App {
         if path_loaded {
             self.ask_new_schemas(key, &path, interactive);
         }
+        // Nothing to load (all there): the explicit load is complete.
+        let waiting = self
+            .meta_unanswered
+            .get(key)
+            .is_some_and(|asked| asked.iter().any(|a| a.by == Asker::Completion));
+        if !waiting {
+            if let Some(load) = self.completion_loads.get_mut(key) {
+                load.ask_password = false;
+                load.explicit = false;
+            }
+        }
     }
 
     /// Starts again, in a new generation, the loads of `key` that `retry`
@@ -262,23 +332,30 @@ impl App {
         let Some(load) = self.completion_loads.get(key) else {
             return false;
         };
-        let path = load.path.as_ref().is_some_and(|s| retry.allows(s));
+        let path = load
+            .path
+            .as_ref()
+            .is_some_and(|s| retry.allows(s, load.path_conn_failed));
         let retried: Vec<String> = load
             .schemas
             .iter()
             .filter(|s| {
                 self.cache
                     .schema_state(key, s)
-                    .is_some_and(|st| retry.allows(st))
+                    .is_some_and(|st| retry.allows(st, load.conn_failed.contains(*s)))
             })
             .cloned()
             .collect();
         if !path && retried.is_empty() {
             return false;
         }
-        if path {
-            if let Some(load) = self.completion_loads.get_mut(key) {
+        if let Some(load) = self.completion_loads.get_mut(key) {
+            if path {
                 load.path = None;
+                load.path_conn_failed = false;
+            }
+            for s in &retried {
+                load.conn_failed.remove(s);
             }
         }
         for s in &retried {
@@ -296,13 +373,22 @@ impl App {
     /// [`MetadataCache::refresh`]: crate::metadata::MetadataCache::refresh
     fn new_generation(&mut self, key: &MetaKey, interactive: bool) {
         let generation = self.cache.refresh(key);
+        let mut stale = Vec::new();
+        for a in self.meta_unanswered.entry(key.clone()).or_default() {
+            if a.generation < generation {
+                a.generation = generation;
+                stale.push(a.request.clone());
+            }
+        }
+        // A worker that takes the place of a quiet one is sent every
+        // request not answered, already at the new generation.
+        let before = self.metadata_session(key);
         if let Some(h) = self.meta_worker(key, interactive) {
-            for a in self.meta_unanswered.entry(key.clone()).or_default() {
-                if a.generation < generation {
-                    a.generation = generation;
+            if before == Some(h.id) {
+                for request in stale {
                     h.send(crate::db::worker::SessionCommand::LoadMetadata {
                         generation,
-                        request: a.request.clone(),
+                        request,
                     });
                 }
             }
@@ -414,8 +500,44 @@ impl App {
         let Some(load) = self.completion_loads.get_mut(key) else {
             return;
         };
-        if load.path == Some(LoadState::Pending) {
+        load.ask_password = false;
+        let explicit = std::mem::take(&mut load.explicit);
+        let path = load.path == Some(LoadState::Pending);
+        if path {
             load.path = Some(state.clone());
+            load.path_conn_failed = true;
+        }
+        let waiting: Vec<String> = load
+            .schemas
+            .iter()
+            .filter(|s| self.cache.schema_state(key, s) == Some(&LoadState::Pending))
+            .cloned()
+            .collect();
+        load.conn_failed.extend(waiting.iter().cloned());
+        for s in &waiting {
+            self.cache.set_schema_state(key, s, state.clone());
+        }
+        // An explicit load reports why it stopped.
+        if let (true, true, LoadState::Failed(msg)) = (explicit, path || !waiting.is_empty(), state)
+        {
+            self.note_connection(key, msg);
+        }
+    }
+
+    /// What completion waited for from the worker of `key`, closed
+    /// because only completion used it and no open tab is on `key` any
+    /// more, is forgotten: the next load of `key` asks for it again.
+    /// Whatever loaded stays cached.
+    pub(super) fn completion_worker_released(&mut self, key: &MetaKey) {
+        let listed = self.cache.schemas(key).is_some();
+        let Some(load) = self.completion_loads.get_mut(key) else {
+            return;
+        };
+        if load.path == Some(LoadState::Pending) {
+            load.path = None;
+        }
+        if !listed {
+            load.list_again = true;
         }
         let waiting: Vec<String> = load
             .schemas
@@ -424,14 +546,16 @@ impl App {
             .cloned()
             .collect();
         for s in &waiting {
-            self.cache.set_schema_state(key, s, state.clone());
+            self.cache.forget_state(key, s);
         }
     }
 
     /// The metadata worker of `key` connected: what needed a login loads
     /// now (a password or tunnel came meanwhile).
     pub(super) fn completion_worker_connected(&mut self, key: &MetaKey) {
-        if self.completion_loads.contains_key(key) {
+        if let Some(load) = self.completion_loads.get_mut(key) {
+            load.ask_password = false;
+            load.explicit = false;
             self.completion_reload_after_login(key);
         }
     }
@@ -455,16 +579,17 @@ impl App {
             Some((k, path)) if k == *key => path,
             _ => None,
         };
-        self.completion_loads
-            .entry(key.clone())
-            .or_default()
-            .ask_password = true;
+        let load = self.completion_loads.entry(key.clone()).or_default();
+        load.ask_password = true;
+        load.explicit = true;
         self.load_key(key, path, true, Retry::All);
     }
 
     /// The session of tab `tab_id` connected: its metadata loads quietly,
     /// including what needed a login (its password or tunnel is there
-    /// now).
+    /// now) and what stopped for want of a connection (the server is
+    /// reachable now). Once per `Connected`: a quiet worker that fails
+    /// again waits for the next one.
     pub(super) fn completion_tab_connected(&mut self, tab_id: u64) {
         self.load_tab(tab_id, false, Retry::Login);
     }
@@ -476,20 +601,58 @@ impl App {
     }
 
     /// A DDL statement of tab `tab_id` succeeded: the metadata refreshes
-    /// now, or in manual mode once the transaction commits.
+    /// now, or in manual mode once the transaction commits. MySQL and
+    /// MariaDB commit DDL implicitly: there it refreshes now in any mode.
     pub(super) fn after_ddl(&mut self, tab_id: u64) {
+        let implicit_commit = self.tab_dialect(tab_id) == Some(Dialect::Mysql);
         let Some(tab) = self.tabs.get_mut(tab_id) else {
             return;
         };
-        if tab.tx_mode == TxMode::Manual {
+        if tab.tx_mode == TxMode::Manual && !implicit_commit {
             tab.ddl_pending = true;
             return;
         }
         self.refresh_completion(tab_id);
     }
 
-    /// A Commit or Rollback of tab `tab_id` answered: a committed DDL
-    /// refreshes the metadata; a rollback forgets it.
+    /// The SQL dialect of tab `tab_id`'s connection.
+    fn tab_dialect(&self, tab_id: u64) -> Option<Dialect> {
+        let conn = self.tabs.get(tab_id)?.connection_id.as_deref()?;
+        Some(Dialect::for_kind(self.store.get(conn)?.kind))
+    }
+
+    /// Whether statement `index` of run `run_id` of tab `tab_id` ends the
+    /// transaction, typed as SQL: `COMMIT` (or PostgreSQL's `END`) as a
+    /// Commit, `ROLLBACK` (not `ROLLBACK TO` a savepoint) as a Rollback.
+    pub(super) fn typed_tx_end(&self, tab_id: u64, run_id: u64, index: usize) -> Option<TxOp> {
+        let dialect = self.tab_dialect(tab_id)?;
+        let tab = self.tabs.get(tab_id)?;
+        let run = tab
+            .pending
+            .iter()
+            .chain(tab.stale.iter())
+            .find(|r| r.run_id == run_id)?;
+        let sql = &run.statements.get(index)?.sql;
+        if classify(sql, dialect) != StatementKind::Transaction {
+            return None;
+        }
+        let words: Vec<String> = tokenize(sql, dialect)
+            .into_iter()
+            .filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment))
+            .take(4)
+            .map(|t| sql[t.start..t.end].to_ascii_uppercase())
+            .collect();
+        match words.first().map(String::as_str) {
+            Some("COMMIT" | "END") => Some(TxOp::Commit),
+            Some("ROLLBACK") if !words.iter().any(|w| w == "TO") => Some(TxOp::Rollback),
+            _ => None,
+        }
+    }
+
+    /// A Commit or Rollback of tab `tab_id` answered (from the transaction
+    /// commands, or typed as SQL): a committed DDL refreshes the metadata;
+    /// a rollback forgets it (MySQL and MariaDB never wait: see
+    /// [`App::after_ddl`]).
     pub(super) fn completion_tx_done(&mut self, tab_id: u64, op: TxOp, ok: bool) {
         let Some(tab) = self.tabs.get_mut(tab_id) else {
             return;
@@ -543,10 +706,7 @@ impl App {
         let Some(load) = self.completion_loads.get_mut(key) else {
             return;
         };
-        if load.noted_generation != generation {
-            load.noted_generation = generation;
-            load.noted.clear();
-        }
+        load.notes_at(generation);
         if !load.noted.insert(schema.to_string()) {
             return;
         }
@@ -554,6 +714,25 @@ impl App {
             Msg::CompletionMetaNotice,
             &[("schema", &schema), ("msg", &msg)],
         );
+        self.record_notice(&key.conn, text);
+    }
+
+    /// Notes in the Output that an explicit load of `key` could not reach
+    /// its connection, once per generation.
+    fn note_connection(&mut self, key: &MetaKey, msg: &str) {
+        let generation = self.cache.generation(key);
+        let name = self
+            .store
+            .get(&key.conn)
+            .map_or_else(|| key.conn.clone(), |c| c.name.clone());
+        let Some(load) = self.completion_loads.get_mut(key) else {
+            return;
+        };
+        load.notes_at(generation);
+        if std::mem::replace(&mut load.conn_noted, true) {
+            return;
+        }
+        let text = trf(Msg::CompletionConnNotice, &[("conn", &name), ("msg", &msg)]);
         self.record_notice(&key.conn, text);
     }
 
@@ -567,13 +746,45 @@ impl App {
         })
     }
 
-    /// The palette's "Reload editor metadata": drops and loads again the
-    /// metadata of the active tab's connection (and database).
+    /// "Reload metadata" outside the Databases panel (the palette, from
+    /// the editor): the active tab's key closes its worker, drops its
+    /// cache once and loads again explicitly, with every schema completion
+    /// had asked for. The tree is left as it is: nothing expands or
+    /// collapses, and only its expanded nodes on that key are asked for
+    /// again.
     pub(super) fn reload_editor_metadata(&mut self) {
         let active = self.tabs.active().id;
-        match self.completion_catalog(active) {
-            Some((key, _)) => self.reload_metadata(key),
-            None => self.set_status(tr(Msg::TabWithoutConnection), MessageLevel::Warning),
+        let Some((key, _)) = self.completion_catalog(active) else {
+            self.set_status(tr(Msg::TabWithoutConnection), MessageLevel::Warning);
+            return;
+        };
+        let asked = self.completion_schemas(&key);
+        self.close_meta_workers(|k| *k == key);
+        self.cache.clear(&key);
+        self.completion_loads.remove(&key);
+        for request in self.tree.reask(&key, &self.cache) {
+            self.request_metadata(&key, request);
+        }
+        self.completion_reloaded(active, &key, asked);
+    }
+
+    /// The schemas completion asked for on `key`.
+    pub(super) fn completion_schemas(&self, key: &MetaKey) -> Vec<String> {
+        self.completion_loads
+            .get(key)
+            .map(|l| l.schemas.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// The metadata of `key`, tab `tab_id`'s, was dropped by a reload: it
+    /// loads again explicitly, with the schemas completion had `asked`
+    /// for (in the generation the reload started: no other refresh).
+    pub(super) fn completion_reloaded(&mut self, tab_id: u64, key: &MetaKey, asked: Vec<String>) {
+        self.ensure_completion_metadata(tab_id, Trigger::Explicit);
+        for schema in asked {
+            if self.cache.schema_state(key, &schema).is_none() {
+                self.ask_schema(key, &schema, true);
+            }
         }
     }
 

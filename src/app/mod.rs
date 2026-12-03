@@ -665,6 +665,11 @@ impl App {
         self.clipboard.set_mode(mode);
     }
 
+    /// The SSH tunnels the app's sessions lease.
+    pub fn tunnels(&self) -> &Tunnels {
+        &self.tunnels
+    }
+
     /// The open tabs.
     pub fn tabs(&self) -> &Tabs {
         &self.tabs
@@ -1001,6 +1006,14 @@ impl App {
             | Action::FilesRename
             | Action::FilesDelete => self.files_command(a),
             Action::TreeFilter => self.tree_filter(),
+            // From the editor (the palette), the active tab's metadata,
+            // without touching the tree; in the tree, the selected node's.
+            Action::DbReload
+                if self.focus != Focus::Databases
+                    && self.completion_catalog(self.tabs.active().id).is_some() =>
+            {
+                self.reload_editor_metadata()
+            }
             Action::DbToggle
             | Action::DbNewConnection
             | Action::DbEditConnection
@@ -1011,7 +1024,6 @@ impl App {
             Action::Replace => self.open_find(true),
             Action::ToggleKeymap => self.toggle_keymap(),
             Action::ToggleTxMode => self.toggle_tx_mode(),
-            Action::ReloadMetadata => self.reload_editor_metadata(),
             Action::ReloadSnippets => self.reload_snippets(),
         }
         Control::Continue
@@ -1330,6 +1342,8 @@ impl App {
         if self.tabs.is_empty() {
             self.tabs.open_console();
         }
+        // Completion's worker of a key no other tab is on.
+        self.release_completion_workers();
     }
 
     /// `Ctrl+Q`, `:q` on the last tab: quits once every transaction ended
