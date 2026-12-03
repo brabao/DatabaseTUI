@@ -148,6 +148,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `ssh-bastion` and `ssh-inner` services in `compose.yaml`, an in-process SSH server
     for tests and `tests/net_ssh.rs`; documentation in the READMEs, `docs/ARCHITECTURE.md`,
     `CONTRIBUTING.md` and `SECURITY.md`.
+- Milestone M6, autocomplete and snippets:
+  - A suggestion list in the editor, with the standard keymap and in vim's insert mode:
+    keywords, functions, schemas, tables, views, columns, aliases and whole `JOIN … ON`
+    clauses built from foreign keys. It opens by itself 60 ms after the last key
+    (`[completion] auto_open`, `auto_open_delay_ms`) or with `Ctrl+Space` / `Ctrl+@`;
+    `Enter` / `Ctrl+Y` accept, `Tab` accepts and replaces the rest of the word,
+    `↑` `↓` `Ctrl+N` `Ctrl+P` move, `Esc` / `Ctrl+E` close only the list.
+  - A token-based analyzer (`sql::complete`) that follows subqueries, CTEs, derived tables
+    and aliases and works on incomplete statements, with ranking (FK joins, query columns
+    and aliases, search-path tables, snippets, functions, keywords, other columns), fuzzy
+    matching with camelCase word starts, `alias.column` for ambiguous columns and quoting
+    per dialect with per-dialect reserved words (on MySQL the union of MySQL 8.4 and
+    MariaDB). `[completion] keyword_case` = `preserve`, `upper` or `lower`.
+  - Snippets with placeholders, mirrors and a live session (`Tab` / `Shift+Tab`), expanded
+    from the list or by prefix + `Tab` where snippets are offered; 13 built-ins (`sel`,
+    `selw`, `selc`, `cnt`, `ins`, `upd`, `del`, `cte`, `join`, `ljoin`, `grp`, `ord`,
+    `case`) and a user `snippets.toml` in the config folder (optionally per dialect),
+    reloaded with "Reload snippets" in the command palette.
+  - Background metadata for completion that never prompts: a quiet load uses an SSH tunnel
+    only if one is open and shows `metadata: Ctrl+Space to connect` when a password is
+    missing; `Ctrl+Space` and "Reload metadata" ask, and report a connection failure once in
+    the Output. The metadata reloads after a successful DDL (after the Commit in manual
+    mode, and at once on MySQL and MariaDB).
+  - The Output keeps warnings (`warning` status): the snippets file, completion metadata
+    that failed, and the logins and `ssh_config` warnings of a new SSH tunnel.
+  - The help (`F12`) and the READMEs list the completion keys, and the Autocomplete and
+    snippets section documents triggers, ranking, snippets, `[completion]` and the
+    metadata rules; `docs/ARCHITECTURE.md` has a Completion (M6) section.
+  - `tests/complete_bench.rs` (ignored): a list on 10,000 tables of 20 columns must take
+    5 ms or less; `CONTRIBUTING.md` says how to run it and how to add keywords,
+    functions and snippets.
+
 ### Changed
 
 - Dates and times use `jiff` instead of the unmaintained `chrono` (RUSTSEC-2026-0543).
@@ -192,6 +224,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A known_hosts line that names the host with a key dbtui cannot use (`ssh-dss`, FIDO) counts
   as a different key, so the host key is reported as changed.
 - The connection form grows the SSH fields and the Result title shows a running state.
+- Metadata: the cache has a generation per connection and database (a reply that arrives
+  after a reload is dropped) and a load state per schema; the worker returns whole-schema
+  columns, the search path and, for PostgreSQL, the parent of a partition.
+  `ConnectContext` has `interactive`; a quiet connection only uses a tunnel that is
+  already open (`Tunnels::lease_existing`).
+- "Reload metadata" is a single palette action: from the editor it reloads the active
+  tab's metadata without touching the tree, from the Databases panel (`R`) the selected
+  node.
+- `Ctrl+P` opens the palette with the list closed; with the list open it moves in it, and
+  in vim's insert mode `Ctrl+N` / `Ctrl+P` open the list (as in vim), so the palette is
+  `Esc` then `Ctrl+P` there. The help and the README say so.
+- Fuzzy matching (`crate::fuzzy`) reuses buffers, reports match positions and counts
+  camelCase humps as word starts, so the order of palette and tree-filter results can differ
+  slightly in names with camelCase.
+- Vim's `.` records `RecKey`s (a key or an edit the app made), so it repeats an accepted
+  item or a filled-in snippet; the snippet session is one undo group.
+- The SSH socket folder and the user id are found when the first tunnel needs them, not at
+  startup, and `SshEnv`'s `Debug` no longer does any I/O.
+- `scripts/it.sh` rebuilds the test images (`--build`); `ssh-inner` reuses the
+  `ssh-bastion` image; `sha2` is bumped from the yanked 0.11.2.
+
 ### Fixed
 
 - A multi-statement run no longer stalls behind a paged `SELECT` that is not its last
@@ -246,6 +299,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   forgets the password, and a late keyring write no longer survives a forget (a write that
   times out and lands after a later forget is still open); the Output keeps room for the SQL
   next to long errors.
+- M6: SQLite foreign keys that name only the parent table (`REFERENCES t`) resolve to the
+  parent's primary key instead of an empty column; stale metadata replies no longer
+  overwrite a newer load; the warnings of a new SSH tunnel persist in the Output instead of
+  only showing in the status bar; the SSH socket folder is no longer created for users
+  who never use SSH; a warning entry in the Output never reopens as a console.
 
 ### Known limitations
 
@@ -272,3 +330,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Wiping passwords from memory and SQLite error positions are best effort.
 - A tab that is connecting cannot be cancelled; it waits for the connect timeout.
 - `COPY` to or from the client is not supported. SSH tunnels need Unix sockets (Linux and macOS).
+- Autocomplete: `SET search_path`, `ATTACH` and `USE` typed in a tab do not change the
+  suggestions; a connection with a password or a tunnel loads its metadata by itself only
+  after you connected to it once in this run; a quiet load may read the OS keyring at
+  startup (a locked keyring can show the system's unlock prompt); the analyzer reads
+  tokens and does not understand every dialect extension.

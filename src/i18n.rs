@@ -258,6 +258,22 @@ pub enum Msg {
     HelpNavigation,
     /// Help section: the vim keymap's keys.
     HelpVim,
+    /// Help section: the completion list's keys.
+    HelpCompletion,
+    /// Completion help: `Ctrl+Space / Ctrl+@`.
+    CompletionHelpOpen,
+    /// Completion help: `Enter / Ctrl+Y`.
+    CompletionHelpAccept,
+    /// Completion help: `Tab`.
+    CompletionHelpReplace,
+    /// Completion help: `↑ / ↓ / Ctrl+N / Ctrl+P`.
+    CompletionHelpMove,
+    /// Completion help: `Esc / Ctrl+E`.
+    CompletionHelpClose,
+    /// Completion help note: `Ctrl+P` is the palette while the list is closed.
+    CompletionHelpPaletteNote,
+    /// Completion help note (vim only): the keys in insert mode.
+    CompletionHelpVimNote,
     /// Vim help: `i a I A o O`.
     VimHelpInsert,
     /// Vim help: `v V Ctrl+v`.
@@ -1155,6 +1171,30 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::En, Msg::NavRow) => "Go to row n",
         (Locale::PtBr, Msg::NavRow) => "Ir à linha n",
         (Locale::PtBr, Msg::NavBottom) => "Última linha (grade: última célula carregada)",
+        (Locale::En, Msg::HelpCompletion) => "Completion",
+        (Locale::PtBr, Msg::HelpCompletion) => "Autocomplete",
+        (Locale::En, Msg::CompletionHelpOpen) => "Open the list now",
+        (Locale::PtBr, Msg::CompletionHelpOpen) => "Abrir a lista agora",
+        (Locale::En, Msg::CompletionHelpAccept) => "Accept the suggestion",
+        (Locale::PtBr, Msg::CompletionHelpAccept) => "Aceitar a sugestão",
+        (Locale::En, Msg::CompletionHelpReplace) => "Accept and replace the rest of the word",
+        (Locale::PtBr, Msg::CompletionHelpReplace) => "Aceitar e substituir o resto da palavra",
+        (Locale::En, Msg::CompletionHelpMove) => "Move in the list",
+        (Locale::PtBr, Msg::CompletionHelpMove) => "Mover na lista",
+        (Locale::En, Msg::CompletionHelpClose) => "Close the list only",
+        (Locale::PtBr, Msg::CompletionHelpClose) => "Fechar só a lista",
+        (Locale::En, Msg::CompletionHelpPaletteNote) => {
+            "Ctrl+P opens the palette while the list is closed."
+        }
+        (Locale::PtBr, Msg::CompletionHelpPaletteNote) => {
+            "Ctrl+P abre a paleta enquanto a lista está fechada."
+        }
+        (Locale::En, Msg::CompletionHelpVimNote) => {
+            "Vim insert: Ctrl+N / Ctrl+P open the list (palette: Esc, Ctrl+P)."
+        }
+        (Locale::PtBr, Msg::CompletionHelpVimNote) => {
+            "Vim, inserção: Ctrl+N/Ctrl+P abrem a lista (paleta: Esc, Ctrl+P)."
+        }
         (Locale::En, Msg::HelpVim) => "Vim",
         (Locale::PtBr, Msg::HelpVim) => "Vim",
         (Locale::En, Msg::VimHelpInsert) => "Enter insert mode",

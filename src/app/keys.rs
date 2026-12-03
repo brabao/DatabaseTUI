@@ -443,6 +443,17 @@ pub const VIM_HELP: &[(&str, Msg)] = &[
     (":noh", Msg::VimHelpNoHl),
 ];
 
+/// The completion list's keys in the help and the README:
+/// `(keys, description)`. Keys separated by `" / "` are separate README
+/// tokens. They work in both keymaps (in vim, in insert mode).
+pub const COMPLETION_HELP: &[(&str, Msg)] = &[
+    ("Ctrl+Space / Ctrl+@", Msg::CompletionHelpOpen),
+    ("Enter / Ctrl+Y", Msg::CompletionHelpAccept),
+    ("Tab", Msg::CompletionHelpReplace),
+    ("↑ / ↓ / Ctrl+N / Ctrl+P", Msg::CompletionHelpMove),
+    ("Esc / Ctrl+E", Msg::CompletionHelpClose),
+];
+
 /// Every binding, in the order the help lists them. The first match wins.
 pub const BINDINGS: &[Binding] = &[
     bind(

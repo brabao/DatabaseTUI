@@ -3,9 +3,10 @@
 Um cliente de banco de dados rápido para o terminal, com fluxo de trabalho parecido com
 o DataGrip, escrito em Rust com [ratatui](https://ratatui.rs). O binário se chama `dbtui`.
 
-> **Status: em desenvolvimento inicial — marco M5 (túnel SSH).**
-> Túnel SSH sobre os bancos de rede, as transações e as proteções para produção (M4), a
-> fundação com SQLite (M1), a produtividade (M2) e o teclado vim (M3).
+> **Status: em desenvolvimento inicial — marco M6 (autocomplete e snippets).**
+> Autocomplete e snippets sobre o túnel SSH (M5), os bancos de rede, as transações e as
+> proteções para produção (M4), a fundação com SQLite (M1), a produtividade (M2) e o
+> teclado vim (M3).
 
 Disponível agora:
 
@@ -41,8 +42,13 @@ Disponível agora:
   `~/.ssh/config`, o ssh-agent ou arquivos de chave, com confirmação da chave do host e
   senhas pedidas dentro do app. Veja [Túneis SSH](#túneis-ssh).
 
-Em breve: autocomplete e snippets, EXPLAIN e formatação de SQL. Veja o roteiro
-abaixo.
+- **Autocomplete e snippets (M6):** uma lista de sugestões no estilo do DataGrip, com
+  palavras-chave, funções, schemas, tabelas, colunas, aliases e cláusulas `JOIN … ON`
+  montadas a partir das chaves estrangeiras, e snippets com placeholders. Funciona nos
+  dois teclados e nunca atrapalha a digitação. Veja
+  [Autocomplete e snippets](#autocomplete-e-snippets).
+
+Em breve: EXPLAIN e formatação de SQL. Veja o roteiro abaixo.
 
 Também disponível em: [English](../README.md).
 
@@ -179,6 +185,21 @@ Com o teclado vim, cada tecla aparece também com o equivalente vim (`^` também
 99999); `gg` e `G` mantêm a coluna na grade de resultado, e `{n}G` além das linhas
 carregadas vai à última linha carregada enquanto busca mais linhas. As setas sempre
 funcionam.
+
+**Autocomplete** (editor, nos dois teclados; no vim, no modo inserção)
+
+| Tecla | Ação |
+|---|---|
+| `Ctrl+Space / Ctrl+@` | Abrir a lista agora |
+| `Enter / Ctrl+Y` | Aceitar a sugestão |
+| `Tab` | Aceitar e substituir o resto da palavra |
+| `↑ / ↓ / Ctrl+N / Ctrl+P` | Mover na lista |
+| `Esc / Ctrl+E` | Fechar só a lista |
+
+`Ctrl+P` é a paleta de comandos enquanto a lista está fechada; com a lista aberta ele
+sobe. Com o teclado vim, `Ctrl+N` / `Ctrl+P` no modo inserção abrem a lista, como no
+próprio vim, então a paleta se alcança com `Esc` e depois `Ctrl+P`. Veja
+[Autocomplete e snippets](#autocomplete-e-snippets).
 
 **Vim** (teclado vim)
 
@@ -522,7 +543,142 @@ ocorrências são destacadas.
 ### Paleta de comandos
 
 `Ctrl+P` abre uma lista com busca aproximada de todas as ações; `Enter` executa. Digitar
-`exp` acha "Exportar…", por exemplo.
+`exp` acha "Exportar…", por exemplo. Com a [lista do autocomplete](#autocomplete-e-snippets)
+aberta, `Ctrl+P` anda nela, e no modo inserção do vim ele abre a lista: aperte `Esc`
+antes para chegar à paleta. "Recarregar metadados" e "Recarregar snippets" também estão
+na paleta.
+
+### Autocomplete e snippets
+
+A lista de sugestões aparece sozinha enquanto você digita, abaixo do cursor, e funciona
+igual nos teclados padrão e vim (no modo inserção). Cada linha mostra uma letra do tipo
+(`k` palavra-chave, `f` função, `s` schema, `t` tabela, `v` view, `c` coluna, `a` alias,
+`j` cláusula JOIN, `+` snippet), o nome com as letras encontradas em destaque e, à
+direita, o detalhe (tipo e tabela de uma coluna, schema de uma tabela, argumentos de uma
+função). O rodapé mostra a posição (`1/3`) e, quando há o que dizer, o estado dos
+metadados (`carregando…`, `metadados: Ctrl+Space para conectar`, `metadados: erro`).
+Aparecem no máximo 10 linhas por vez, e 200 são mantidas.
+
+**O que sugere.** O analisador lê o statement em volta do cursor token a token, então
+acompanha subconsultas, CTEs e aliases e continua funcionando com o statement incompleto:
+
+- depois de `FROM`, `JOIN`, `UPDATE`, `INSERT INTO` e semelhantes: schemas e tabelas
+  (views incluídas; as partições de uma tabela particionada do PostgreSQL ficam de
+  fora);
+- depois de `JOIN`: primeiro a cláusula inteira montada com as chaves estrangeiras entre
+  as tabelas que já estão na consulta (`customers c ON c.id = o.customer_id`), depois as
+  tabelas;
+- depois de `alias.` ou `tabela.`: as colunas da tabela, com o tipo;
+- depois de `schema.`: as tabelas do schema (ele carrega quando você digita o ponto);
+- em `SELECT`, `WHERE`, `ON`, `GROUP BY` e afins: as colunas das tabelas da consulta,
+  aliases, funções e palavras-chave;
+- no início de um statement: snippets e palavras-chave.
+
+A ordem é: cláusulas `JOIN` por chave estrangeira, aliases e colunas das tabelas da
+consulta, tabelas do search path, snippets, funções, palavras-chave e, por último,
+colunas de outras tabelas. Essas colunas só aparecem a partir de 2 caracteres digitados
+(1 depois de `Ctrl+Space`) e casam no início de uma palavra. A busca é aproximada,
+ignora maiúsculas e acentos e trata as corcovas do camelCase como início de palavra. Uma
+coluna que existe em várias tabelas da consulta é inserida como `alias.coluna`. Um nome
+que precisa de aspas (maiúsculas e minúsculas misturadas, espaço, palavra reservada) é
+citado conforme o dialeto (`"…"` no PostgreSQL e no SQLite, crases no MySQL e no
+MariaDB), e digitar `"Ped` completa `"Pedido"`. `keyword_case` (abaixo) define a caixa
+das palavras-chave.
+
+**Abrir e fechar.** A lista abre sozinha 60 ms depois da última tecla quando há algo a
+oferecer (`auto_open_delay_ms`; `auto_open = false` desliga). Colar, desfazer e mover o
+cursor nunca a abrem. `Ctrl+Space` (`Ctrl+@` é a mesma tecla em muitos terminais) abre na
+hora e mostra `nenhuma sugestão` por um instante quando nada serve. As teclas estão na
+tabela de [Atalhos de teclado](#atalhos-de-teclado). `Enter` ou `Ctrl+Y` substituem o que
+você digitou do nome; `Tab` substitui também o resto da palavra sob o cursor. `Esc` ou
+`Ctrl+E` só fecham a lista (no vim você continua no modo inserção; o próximo `Esc` sai
+dele). Digitar um caractere que não faz parte de um nome fecha a lista e o digita. Com o
+teclado vim, aceitar um item faz parte do insert: `.` repete o texto inserido e `u`
+desfaz o insert inteiro.
+
+**Snippets.** Um snippet é uma abreviação que expande para SQL com campos a preencher.
+Escolha um na lista (`Tab` ou `Enter`) ou digite o prefixo e aperte `Tab` com a lista
+fechada (como os live templates do DataGrip). Isso só vale onde snippets são oferecidos,
+no início de um statement e em posições de palavra-chave, nunca dentro do nome de uma
+coluna ou tabela, onde `Tab` continua indentando. Depois da expansão o primeiro campo
+fica selecionado: digite para substituí-lo, `Tab` vai ao próximo campo, `Shift+Tab` ao
+anterior, e o último `Tab` (ou `Esc`) encerra a sessão com o cursor em `$0`. Um campo que
+aparece duas vezes (`$1` usado em dois lugares) é um espelho: copia o que você digita no
+primeiro. Com o teclado vim, `u` e `.` tratam o snippet inteiro, com o que foi digitado
+nele, como uma edição só. Os snippets embutidos:
+
+| Prefixo | Expande para |
+|---|---|
+| `sel` | `SELECT * FROM tabela` |
+| `selw` | `SELECT … FROM tabela WHERE condição` |
+| `selc` | `SELECT count(*) FROM tabela` |
+| `cnt` | `SELECT count(*) FROM tabela WHERE condição` |
+| `ins` | `INSERT INTO tabela (colunas) VALUES (valores)` |
+| `upd` | `UPDATE tabela SET coluna = valor WHERE condição` |
+| `del` | `DELETE FROM tabela WHERE condição` |
+| `cte` | `WITH nome AS (…) SELECT … FROM nome` |
+| `join` | `JOIN tabela t ON t.id = outra` |
+| `ljoin` | `LEFT JOIN tabela t ON t.id = outra` |
+| `grp` | `SELECT coluna, count(*) FROM tabela GROUP BY coluna` |
+| `ord` | `ORDER BY coluna DESC` |
+| `case` | `CASE WHEN … THEN … ELSE … END` |
+
+Os seus snippets ficam em `snippets.toml` na pasta de configuração, ao lado do
+`config.toml` (`~/.config/databasetui/snippets.toml`):
+
+```toml
+[[snippet]]
+prefix = "selw"                  # o que você digita antes do Tab
+description = "SELECT … WHERE"   # opcional, aparece na lista
+body = """
+SELECT ${2:*}
+FROM ${1:table}
+WHERE $0;"""
+dialects = ["postgres", "mysql"] # opcional: postgres, mysql, sqlite (o mariadb usa mysql)
+```
+
+Num corpo, `$N`, `${N}` e `${N:padrão}` são campos (o padrão pode conter outros campos),
+`$0` é onde o cursor termina (o fim do snippet quando falta), `\$`, `\}` e `\\` são
+escapes, e um tab no corpo vira a indentação da aba. Numa string TOML `"""` a barra
+invertida precisa ser dobrada (`\\$`; uma string `'''` a mantém como está). As linhas
+depois da primeira mantêm a indentação da linha onde o snippet expande. Um snippet com o
+mesmo prefixo de um embutido o substitui, só nos dialetos que ele lista (em todos, sem
+`dialects`). O arquivo é lido quando o dbtui abre e por "Recarregar snippets" na paleta
+de comandos. Um erro de sintaxe ou de TOML ignora o arquivo inteiro, mantém os
+embutidos e escreve um aviso com a linha na Saída (`f` mostra entre "todas" as
+entradas). As descrições dos embutidos são traduzidas quando o dbtui abre; o idioma não
+muda enquanto ele roda.
+
+**Metadados.** As sugestões vêm do mesmo cache do painel Bancos, carregado em segundo
+plano numa conexão própria, então digitar nunca espera pela rede. O que vale saber:
+
+- O carregamento para o autocomplete nunca pergunta nada. Ele só usa um túnel SSH que já
+  esteja aberto, e quando uma conexão precisa de uma senha que não está no keyring (ou
+  ainda não foi digitada) o rodapé da lista diz `metadados: Ctrl+Space para conectar`.
+  Ler o keyring ao abrir o app faz parte de um carregamento silencioso, então um keyring
+  bloqueado pode mostrar o pedido de desbloqueio do seu sistema.
+- `Ctrl+Space` e "Recarregar metadados" na paleta de comandos são explícitos: podem
+  pedir a senha, a passphrase ou a chave do host, e uma falha de conexão é escrita uma
+  vez na Saída como aviso.
+- "Recarregar metadados" é uma só ação da paleta. Pelo editor, recarrega os metadados da
+  aba ativa sem mexer na árvore; pelo painel Bancos (`R` também), recarrega o nó
+  selecionado.
+- Depois que um DDL tem sucesso os metadados recarregam sozinhos: na hora no MySQL e no
+  MariaDB (o DDL confirma implicitamente lá) e, no modo de transação manual, depois do
+  Commit, inclusive um `COMMIT` ou `END` digitado.
+- No PostgreSQL e no SQLite os schemas pesquisados são o `search_path` do servidor
+  (SQLite: `main` e os bancos anexados). No MySQL e no MariaDB é a database da aba (o
+  rótulo `[conexão/database]`); uma aba sem database sugere as databases.
+- Uma conexão usada só pelo autocomplete é fechada quando nenhuma aba aberta a usa.
+
+**Configuração.** No `config.toml`:
+
+```toml
+[completion]
+auto_open = true            # abre sozinha enquanto digita
+auto_open_delay_ms = 60     # de 0 a 1000
+keyword_case = "preserve"   # "preserve" (como digitado), "upper" ou "lower"
+```
 
 ### Filtrar as árvores e buscar na grade
 
@@ -547,7 +703,9 @@ Ative com `keymap = "vim"` no `config.toml` (o padrão é `"standard"`), ou só 
 execução atual com "Alternar teclado padrão/vim" na paleta de comandos (`Ctrl+P`; não há
 atalho). A troca pela paleta não é gravada: o dbtui nunca escreve o `config.toml`.
 Trocar de teclado põe todas as abas no modo normal (ou de volta no editor padrão), fecha
-um insert em andamento como um passo de undo e descarta as seleções visuais.
+um insert em andamento como um passo de undo e descarta as seleções visuais. No modo
+inserção `Ctrl+N` e `Ctrl+P` abrem e andam na lista do autocomplete, como no próprio vim,
+então a paleta é `Esc` e depois `Ctrl+P` (no modo normal `Ctrl+P` a abre direto).
 
 **Modos.** Normal, inserção, visual, visual de linha e visual de bloco. O modo aparece à
 esquerda da barra de status, seguido das teclas digitadas até então em notação vim
@@ -739,6 +897,11 @@ clipboard = "auto"     # "auto", "osc52" ou "system"
 keymap = "standard"    # ou "vim"
 connect_timeout_secs = 10  # de 1 a 120: quanto tempo conectar pode levar
 
+[completion]           # veja Autocomplete e snippets
+auto_open = true
+auto_open_delay_ms = 60 # de 0 a 1000
+keyword_case = "preserve" # ou "upper" / "lower"
+
 [editor]               # padrões para consoles e para arquivos sem .editorconfig
 indent_style = "space" # ou "tab"
 indent_size = 4
@@ -809,6 +972,18 @@ passo de undo.
   afins).
 - Modo vim: sem macros, registradores nomeados, marcas além de `'<` / `'>`, `>` / `<`,
   `gu` / `gU`, modo de substituição, `Ctrl+a` / `Ctrl+x`, `H M L` nem `zz`.
+- Autocomplete: `SET search_path`, `ATTACH` e `USE` digitados numa aba não mudam as
+  sugestões (PostgreSQL e SQLite usam o search path da conexão como foi carregado; MySQL
+  e MariaDB usam a database da aba, que um `USE` seu atualiza).
+- Autocomplete: uma conexão com senha ou túnel SSH só carrega os metadados sozinha
+  depois que você conectou a ela uma vez nesta execução (ou se a senha está no keyring e
+  o túnel está aberto); antes disso, `Ctrl+Space` pede o que falta.
+- Autocomplete: o analisador lê tokens, não uma gramática SQL completa, então sintaxe
+  incomum (extensões de fornecedor, corpos procedurais longos) pode ficar sem sugestões
+  ou com sugestões erradas; ele nunca trava a digitação. Numa tabela com partições só a
+  tabela-mãe é sugerida.
+- Autocomplete: o idioma das descrições dos snippets embutidos é fixado quando o dbtui
+  abre.
 - A troca de teclado pela paleta de comandos vale até você sair; defina `keymap` no
   `config.toml` para mantê-la.
 - O filtro de Bancos só vê os nós já carregados (expanda antes uma conexão ou schema).
@@ -826,7 +1001,8 @@ e qualquer outro valor, inglês.
 
 | Caminho | Conteúdo |
 |---|---|
-| `~/.config/databasetui/config.toml` | configurações (`language`, `clipboard`, `keymap`, `connect_timeout_secs`, `[editor]`) |
+| `~/.config/databasetui/config.toml` | configurações (`language`, `clipboard`, `keymap`, `connect_timeout_secs`, `[editor]`, `[completion]`) |
+| `~/.config/databasetui/snippets.toml` | seus snippets (opcional; veja [Autocomplete e snippets](#autocomplete-e-snippets)) |
 | `~/.config/databasetui/connections.toml` | conexões salvas (nunca contém senhas; elas vão para o keyring do sistema) |
 | `~/.local/share/databasetui/workspace/` | seus arquivos SQL (e seus `.editorconfig`) |
 | `~/.local/share/databasetui/history.sqlite` | histórico de execução, com a database e a posição do erro de cada entrada (modo 0600, últimas 5.000 entradas) |
@@ -848,7 +1024,7 @@ Detalhes em [docs/superpowers/plans/2026-11-28-roadmap.md](superpowers/plans/202
 | M3 (concluído) | Modo vim |
 | M4 (concluído) | PostgreSQL, MySQL e MariaDB |
 | M5 (concluído) | Túnel SSH |
-| M6 | Autocomplete e snippets |
+| M6 (concluído) | Autocomplete e snippets |
 | M7 | EXPLAIN e formatação de SQL |
 | M8 | Polimento: mouse, temas, atalhos remapeáveis, empacotamento |
 

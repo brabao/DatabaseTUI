@@ -10,14 +10,15 @@ section numbers below refer to it.
 |---|---|
 | `app` | The `App` state machine: tabs, layout and focus, the action table (`app::keys`, the source of dispatch, help, palette and status bar), the panel navigation layer (`app::nav`), the glue to the vim engine (`app::vim`), running statements, result tabs (`app::results`), the history writer task, session restore and the persistence task (`app::persist`), drawing |
 | `ui` | Panel widgets and their navigation (Files, Databases tree, Result grid, Output, tabs bar, status bar, find bar, the vim command line `ui::cmdline`, the panel input line `ui::input_line`), modals (including the command palette, the copy/export dialogs and the text viewer), theme |
-| `editor` | Rope buffer, cursor, selection, undo/redo with undo groups, the standard keymap (`editor::keymap`), the vim keymap (`editor::vim`), the highlighted view, find/replace (`editor::search`, regex-based; `editor::find`, the find bar state) and `.editorconfig` rules (`editor::editorconfig`) |
-| `fuzzy` | Fuzzy matching and accent/case folding (`fuzzy::fold`), used by the command palette, the Output search, the tree filters and the grid search |
+| `editor` | Rope buffer, cursor, selection, undo/redo with undo groups, the standard keymap (`editor::keymap`), the vim keymap (`editor::vim`), the highlighted view, find/replace (`editor::search`, regex-based; `editor::find`, the find bar state), `.editorconfig` rules (`editor::editorconfig`), buffer marks, the live snippet session (`editor::snippet`) and the state of the completion list (`editor::completion`) |
+| `fuzzy` | Fuzzy matching and accent/case folding (`fuzzy::fold`), used by the command palette, the Output search, the tree filters, the grid search and autocomplete; `fuzzy::Matcher` reuses its buffers and reports the matched positions |
 | `clipboard` | Internal clipboard, OSC 52 sequences (1,000,000 base64 byte cap) and the `arboard` system clipboard on its own thread |
-| `sql` | Tolerant lexer (highlighting, per dialect), statement splitting, "statement under the cursor", classification, and the safety rules (`sql::safety`: destructive statements, PostgreSQL statements that cannot run in a transaction, MySQL implicit commits) |
+| `sql` | Tolerant lexer (highlighting, per dialect), statement splitting, "statement under the cursor", classification, the safety rules (`sql::safety`: destructive statements, PostgreSQL statements that cannot run in a transaction, MySQL implicit commits) and the autocompletion core (`sql::complete`, see [Completion (M6)](#completion-m6)) |
 | `db` | `Driver`/`Session` traits, neutral types, the per-tab session worker (`db::worker`), one file per driver (`sqlite`, `postgres`, `mysql` for MySQL and MariaDB), what the network drivers share (`db::net`) and the transaction tracker (`db::tx`) |
 | `secrets` | Database and SSH secrets: the `Secret` type, the process memory layer and the OS keyring behind `SecretStore` |
 | `ssh` | SSH tunnels: `ssh::config` (`ssh_config` resolver), `ssh::known_hosts`, `ssh::auth`, `ssh::keys`, `ssh::hop` (login to a hop, chain, `ProxyCommand`), `ssh::tunnel` (shared tunnels and private sockets), `ssh::prompt` (live questions), `ssh::deadline`, `ssh::env` (`SshEnv`) |
-| `metadata` | Client-side metadata cache per connection and database (`MetaKey`: databases, schemas, tables, columns, keys) |
+| `metadata` | Client-side metadata cache per connection and database (`MetaKey`: databases, schemas, tables, columns, keys), with generations and per-schema load state, and the indexed read-only `Catalog` view autocomplete queries |
+| `snippets` | Snippet bodies (`snippets::parse_body`), the built-ins and the `snippets.toml` store (`SnippetStore`) |
 | `result` | Paged result set, the result tabs of a run and grid cursor state |
 | `export` | Result serializers (CSV, TSV, JSON, JSON Lines, Markdown, SQL INSERT, HTML, aligned text) and background file exports (`export::job`) |
 | `output` | Execution history: the `history.sqlite` store and the Output panel state |
@@ -40,7 +41,7 @@ only with `Ctrl`/`Alt`) and the `CONTROL` and `ALT` bits are equal; `SHIFT` is i
 command palette read the same table (`Action::title`, `keys_label`). A panel action run
 from the palette shows and focuses its panel and acts on its selection.
 
-Actions without a shortcut (today only `ToggleKeymap`) are listed in
+Actions without a shortcut (`ToggleKeymap`, `ToggleTxMode`, `ReloadSnippets`) are listed in
 `Action::PALETTE_ONLY`: the palette shows them, and the table must not bind them.
 
 ### Key routing
@@ -57,7 +58,9 @@ Actions without a shortcut (today only `ToggleKeymap`) are listed in
 5. the vim command line (`:`, `/`, `?`) while it is open; it hands back F keys and the
    `Ctrl`/`Alt` chords it does not use (`NotHandled`), so they reach the table;
 6. the action table (`action_for`);
-7. with the editor focused, the vim engine (vim keymap) or `editor::keymap` (standard);
+7. with the editor focused, the completion keys (the open list, the snippet session,
+   `Ctrl+Space`, `Tab` after a snippet prefix; see [Completion (M6)](#completion-m6)),
+   then the vim engine (vim keymap) or `editor::keymap` (standard);
    with a panel focused, the navigation layer.
 
 The table comes before the vim engine on purpose: every global shortcut has `Ctrl`, `Alt`
@@ -79,8 +82,13 @@ changes. Leaving a panel ends the editing of its input line and keeps the text.
 
 To add a shortcut: add an `Action` variant (and to `Action::ALL` and `Action::title`), add
 a `Binding`, handle it in `dispatch`, and update the README tables
-(`tests/readme_shortcuts*.rs` fail when they drift from the table, `NAV_HELP` and
-`VIM_HELP`).
+(`tests/readme_shortcuts*.rs` fail when they drift from the table, `NAV_HELP`,
+`COMPLETION_HELP` and `VIM_HELP`).
+
+`Ctrl+P` is in the table (the palette), but the editor offers it to the completion list
+first: with the list open it moves up, and in vim's insert mode it opens the list (vim's
+own completion key), so the palette is reached with `Esc` then `Ctrl+P` there. With the
+list closed, in the standard keymap and in vim's normal mode, it is the palette.
 
 ## Vim mode (spec §7.7)
 
@@ -325,6 +333,122 @@ offset in the buffer (`Started`), and `Failed` carries the error position relati
 statement: PostgreSQL's `position`, MySQL's `at line N`, SQLite's `sqlite3_error_offset`
 (best effort). The history stores both (with the database), and "go to the error" maps
 them back to the buffer, or searches for the statement when the text moved.
+
+## Completion (M6)
+
+Autocomplete is split so that the hard part is a pure function and everything with I/O
+or timing lives in the app. The design is in
+[`docs/superpowers/specs/2026-12-02-m6-autocomplete-snippets-design.md`](superpowers/specs/2026-12-02-m6-autocomplete-snippets-design.md).
+
+### `sql::complete`: the core
+
+No UI, no I/O, no async. The flow for one list:
+
+1. `app::completion` copies the statement under the cursor (`statement_at`) and calls
+   `analyze(text, cursor, dialect)`, which makes one linear pass over the lexer's tokens
+   and returns a `Context`: the `ContextKind` (a table, a column, a column of one
+   qualifier, a join target, an `ON` condition, a keyword position, …), the typed
+   `Prefix` (with its quote and the bytes it replaces) and the `Scope`: the tables,
+   CTEs, derived tables and aliases visible at the cursor, per subquery level.
+2. `complete(&Request)` takes that context, a `metadata::Catalog`, the `SnippetStore`,
+   the dialect, the keyword case and whether the user asked (`Ctrl+Space`), and returns
+   a `Completion`: at most `MAX_ITEMS` (200) ranked `Item`s plus a `MetaStatus` (ready,
+   loading, needs login, failed).
+3. Candidates are gathered per `ContextKind`, matched with `fuzzy::Matcher` and ranked in
+   bands: foreign-key `JOIN` clauses (`sql::complete::joins`, which also generates
+   aliases through `sql::complete::alias`), aliases and columns of the tables in the
+   query, search-path tables, snippets, functions, keywords, then columns of other
+   tables (word-start prefix match on pre-folded names, so it stays fast on a huge
+   catalog). `sql::complete::dialect` holds the per-dialect keyword, function and
+   reserved-word lists and the quoting rules (`needs_quotes`, `quote_ident`). On MySQL
+   the reserved list is the union of MySQL 8.4 and MariaDB.
+4. Accepting an item calls `replace_range` (what `Enter` and `Tab` replace) and
+   `render_insertion` (the text to write: quoted if needed, `alias.col` when the column
+   is ambiguous, a whole `JOIN` clause, a snippet body).
+
+*Why our own analyzer and not a SQL parser.* The statement being completed is almost
+always invalid (that is why you want completion), and the three dialects differ. A real
+parser either rejects it or needs error recovery tuned per dialect. The analyzer only has
+to answer "what kind of name fits here, and which tables are in scope", reading tokens
+with a handful of keyword rules, so it never fails, never panics, is linear, and a
+construct it does not know yields no suggestions instead of an error. The price is that
+exotic syntax is simply not understood (see the README's known limitations).
+
+A budget test, `tests/complete_bench.rs` (`#[ignore]`), keeps one list at 5 ms or less on
+a catalog of 10,000 tables with 20 columns each (release build).
+
+### Metadata: `Catalog`, generations and quiet loads
+
+`metadata::MetadataCache` is shared with the Databases tree. Each `MetaKey` has a
+generation: `SessionCommand::LoadMetadata { generation, request }` carries it to the
+worker, which only echoes it in `SessionEvent::Metadata`, and `MetadataCache::apply`
+drops an answer older than the key's generation (a reload that overtook it). `refresh`
+starts a new generation while keeping the data until the new answers replace it.
+Per-schema `LoadState` (`Pending`, `Loaded`, `NeedsLogin`, `Failed`) is what the list
+footer shows. `metadata::Catalog` is a cheap, copyable, read-only view of one key plus
+the effective search path; indexes (tables by name, foreign keys by source table,
+distinct column names folded for matching) are built when an answer arrives, not when
+the list is computed. On MySQL and MariaDB the app supplies the search path from the tab
+(`session_database`, else the picked database).
+
+`app::completion::meta` drives the loads. A `Trigger` says who asked:
+
+- `Implicit` (a tab activated or restored, its session connected): a *quiet*
+  load. `ConnectContext` has `interactive: bool`; with `false` a connection with an SSH
+  block uses `Tunnels::lease_existing`, which returns `SshError::NotEstablished` instead
+  of opening a tunnel or asking anything, and a password that is not at hand stops the
+  load as `LoadState::NeedsLogin`. Nothing is shown, except the list footer. Reading the
+  OS keyring at startup is allowed, so a locked keyring may raise the system's own
+  unlock prompt.
+- `Explicit` (`Ctrl+Space` on metadata that needs a login or failed, a connection or
+  database picked, the palette's "Reload metadata"): the usual password, passphrase and
+  host-key dialogs may open, and a connection failure is written once per generation to
+  the Output as a warning (`RunStatus::Warning`).
+
+Completion-only background workers are released when no open tab is on their key. A
+successful DDL (`StatementKind::Ddl`, `App::after_ddl`) reloads the metadata:
+at once on MySQL and MariaDB, where DDL commits implicitly, and in manual transaction
+mode after the Commit, including a typed `COMMIT` or `END`).
+
+### The editor side: list, marks and snippet sessions
+
+- `editor::completion::CompletionState` is the open list: items, selection, scroll, and
+  the metadata status. `ui::completion_popup` draws it below (or above) the cursor,
+  30 to 60 columns wide, 10 rows visible.
+- Typing arms a timer: `App::next_wakeup()` tells the main loop when to wake and
+  `App::poll_timers(now)` opens the list once `auto_open_delay_ms` passed without
+  another key. Tests call `poll_timers` with a future instant, so no test sleeps.
+- `Buffer` has marks (`add_mark`, `mark`, `remove_mark`) with a gravity at each end; they
+  follow edits at the only two places that touch the rope (`edit` and `apply_swap`).
+- `editor::snippet::SnippetSession` holds each placeholder as a pair of marks, walks them
+  with `Tab`/`Shift+Tab`, copies what is typed in the active placeholder into its mirrors
+  (`$1` used twice copies the first occurrence's text) and holds one undo group from the
+  expansion to the end, so `u` / `Ctrl+Z` undo the snippet with what was typed in it. A
+  tab has at most one session (`ActiveSnippet`); it ends on `Esc`, when the cursor leaves
+  its area, on undo past the expansion or on a tab switch.
+- `snippets` parses bodies (`$N`, `${N:default}`, `$0`, nested defaults, escapes),
+  instantiates them with the line's indentation and keeps `SnippetStore`: the built-ins
+  plus the user's `snippets.toml`. A user snippet with the same prefix replaces the
+  built-in only in the dialects it lists. A bad file keeps the built-ins and records a
+  warning in the Output. Descriptions are localized when the store is built, at startup.
+
+### Vim and `RecKey`
+
+Vim's `.` replays what the last change recorded. That used to be a `Vec<KeyEvent>`; an
+accepted completion item or a snippet filled in is not a key, so the record is a
+`Vec<RecKey>`: `RecKey::Key(KeyEvent)` is replayed through the engine, and
+`RecKey::Edit { before, after, text, cursor }` replaces `before` chars before the cursor
+and `after` after it with `text`. Accepting an item records one `Edit`. During a snippet
+session the keys are not recorded, and at its end one `Edit` records the final text; the
+key that took the cursor out of the snippet is recorded after it, so `.` does both in the
+order they happened.
+
+### Keys
+
+`app::completion::keys` gives keys to the open list first, then to the snippet session,
+then to the opening keys (`Ctrl+Space`/`Ctrl+@`, and `Ctrl+N`/`Ctrl+P` in vim's insert
+mode), then to `Tab` after a snippet prefix, and only then to the keymap. This works in
+the standard keymap and in vim's insert mode, never in normal or visual mode.
 
 ## SSH tunnels (M5)
 

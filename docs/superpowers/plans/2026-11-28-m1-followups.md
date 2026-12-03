@@ -30,8 +30,8 @@ These items came out of the M1 task reviews and the final whole-branch review. N
 - **Worker panics.** The worker's `JoinHandle` is discarded, so a panic leaves the tab `running` forever. Surface it to the UI. **Resolved in M4:** a watcher task reports `WorkerDied`; the tab stops running, the Output records the error and the next run starts a new session.
 
 ## M6 (autocomplete)
-- **Stale metadata.** Add a generation counter to `MetadataCache` so replies that arrive after a reload are dropped.
-- **Foreign keys to an implicit primary key** (SQLite `REFERENCES t`) show an empty target column. Resolve the parent table's primary key.
+~~- **Stale metadata.** Add a generation counter to `MetadataCache` so replies that arrive after a reload are dropped.~~ **Resolved in M6:** every `MetaKey` has a generation that travels in `LoadMetadata` and `Metadata`; `MetadataCache::apply` drops an older answer.
+~~- **Foreign keys to an implicit primary key** (SQLite `REFERENCES t`) show an empty target column. Resolve the parent table's primary key.~~ **Resolved in M6:** the SQLite driver resolves the parent table's primary key (a parent without one gives `rowid`).
 
 ## M8 (polish)
 - **Actions.** Introduce an `Action` enum and a single binding table. Today `GLOBAL_KEYS` (labels) and `App::global_key` (dispatch) are two sources of truth. Do this before the command palette (M2) and key remapping. **Resolved in M2:** `Action` enum and `BINDINGS` table in `app::keys` (the Files and Databases panels still keep their keys in the widgets, listed in `PANEL_KEYS`; that migration is planned for M3). **Resolved in M3:** the Files and Databases keys are actions in `BINDINGS` and `PANEL_KEYS` is gone.

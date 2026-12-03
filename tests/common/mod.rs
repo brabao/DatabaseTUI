@@ -9,7 +9,7 @@ pub mod fake_session;
 pub mod net;
 pub mod ssh_server;
 
-use databasetui::app::keys::{Chord, BINDINGS, VIM_HELP};
+use databasetui::app::keys::{Chord, BINDINGS, COMPLETION_HELP, VIM_HELP};
 use databasetui::app::nav::NAV_HELP;
 use databasetui::i18n::tr;
 
@@ -60,7 +60,7 @@ pub fn check(readme: &str) {
     for (nav, standard, vim) in NAV_HELP {
         find(tr(nav.title()), &[standard.to_string(), vim.to_string()]);
     }
-    for (keys, msg) in VIM_HELP {
+    for (keys, msg) in COMPLETION_HELP.iter().chain(VIM_HELP) {
         let labels: Vec<String> = keys.split(" / ").map(str::to_string).collect();
         find(tr(*msg), &labels);
     }

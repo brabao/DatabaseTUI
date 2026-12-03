@@ -36,6 +36,6 @@ These items came out of the M4 task reviews and the manual verification against 
 ~~- **Output with long errors.** A long error message squeezes the SQL column of an Output entry down to `…` (for example a lost connection). Give the SQL a minimum width or truncate the error first.~~ **Resolved in M5**: the SQL column keeps a minimum width and long errors are truncated.
 
 ## Tests to add
-- Network drivers: the failed manual-mode auto-ROLLBACK branch (PostgreSQL) and the `Unknown` metadata branch.
+- Network drivers: the failed manual-mode auto-ROLLBACK branch (PostgreSQL). ~~The `Unknown` metadata branch.~~ **Resolved in M6:** `metadata_unknown_branch` tests cover the edges that can be reached (the PostgreSQL tracker is never `Unknown`, and MySQL's metadata end has no `Unknown` arm).
 - App: "editor changed while the production dialog was open → asks again".
 - `tests/common/fake_session.rs`: the `Notify` stray-permit case (tests only).
