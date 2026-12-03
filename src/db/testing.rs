@@ -267,7 +267,8 @@ impl FakeBehaviour {
 
     /// Every connection attempt waits until the test signals `hold`
     /// (`notify_one`: one attempt goes on per signal, even one that starts
-    /// after it), then ends as [`FakeBehaviour::connect`] says.
+    /// after it), then ends as [`FakeBehaviour::connect`] says. An attempt
+    /// waits from before [`FakeServer::attempts`] counts it.
     pub fn hold(mut self, hold: Arc<Notify>) -> Self {
         self.hold = Some(hold);
         self
@@ -513,6 +514,13 @@ impl Driver for FakeDriver {
 
     async fn connect(&self, target: &ConnectTarget) -> Result<Box<dyn Session>, DbError> {
         let b = &self.behaviour;
+        // Waits on `hold` from before the attempt counts: once the test
+        // sees `attempts() == n`, n waiters are registered and none of its
+        // notifications is lost.
+        let mut held = b.hold.as_ref().map(|h| Box::pin(h.notified()));
+        if let Some(n) = held.as_mut() {
+            n.as_mut().enable();
+        }
         self.server.0.attempts.fetch_add(1, Ordering::SeqCst);
         if let Some(want) = &b.password {
             let user = match &target.config.params {
@@ -529,8 +537,8 @@ impl Driver for FakeDriver {
                 None => return Err(DbError::AuthFailed("no password supplied".into())),
             }
         }
-        if let Some(hold) = &b.hold {
-            hold.notified().await;
+        if let Some(n) = held {
+            n.await;
         }
         match &b.connect {
             FakeConnect::Accept => {}

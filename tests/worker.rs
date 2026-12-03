@@ -1046,8 +1046,8 @@ fn single_cancel_without_retry_is_awaited() {
 
     // A request while one is in flight sends nothing more; one after it
     // completed sends another.
-    exec(&h, 2, &["sleep 1000"]);
-    wait_logged(&probe, "execute:sleep 1000");
+    exec(&h, 2, &["sleep 3000"]);
+    wait_logged(&probe, "execute:sleep 3000");
     let before = probe.cancel_done();
     h.send(SessionCommand::Cancel);
     h.send(SessionCommand::Cancel);
@@ -1058,7 +1058,8 @@ fn single_cancel_without_retry_is_awaited() {
     }
     assert_eq!(probe.count("cancel"), 2, "{:?}", probe.log());
     h.send(SessionCommand::Cancel);
-    collect_until(&rx, |e| is_end(e, 2), TIMEOUT);
+    // The statement ignores the cancels: it ends after its 3 s.
+    collect_until(&rx, |e| is_end(e, 2), TIMEOUT + Duration::from_secs(3));
     assert_eq!(probe.count("cancel"), 3, "{:?}", probe.log());
 }
 

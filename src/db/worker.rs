@@ -1453,6 +1453,16 @@ impl Statement<'_> {
             let deadline = cancels.deadline;
             tokio::select! {
                 biased;
+                // Before the commands: a cancel that completed is no longer
+                // in flight, so a `Cancel` that arrived with its end sends a
+                // new one instead of being dropped.
+                res = cancels.next(), if cancels.busy() => {
+                    if let Err(error) = res {
+                        if p.result.is_none() && !closing {
+                            self.out.emit(SessionEvent::CancelFailed { error });
+                        }
+                    }
+                }
                 // Disabled once closing: a closed channel would be ready forever.
                 cmd = cmds.recv(), if !closing => match mid_command(cmd, queue) {
                     // Only the last statement pages on demand (R16): a
@@ -1501,13 +1511,6 @@ impl Statement<'_> {
                         });
                     }
                     return StmtEnd::Stop(RunEnd::Lost(DbError::CancelTimeout));
-                }
-                res = cancels.next(), if cancels.busy() => {
-                    if let Err(error) = res {
-                        if p.result.is_none() && !closing {
-                            self.out.emit(SessionEvent::CancelFailed { error });
-                        }
-                    }
                 }
                 // An interrupt sent before the engine started the statement is
                 // lost: repeat it until the driver returns.
