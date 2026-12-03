@@ -92,8 +92,9 @@ pub(super) struct KeyLoad {
     /// dialog to the picker's list and to the run, and loads once one of
     /// them connects.
     ask_password: bool,
-    /// Whether an explicit load waits for its worker: if it cannot
-    /// connect, that is noted in the Output. Reset when the worker
+    /// Whether a direct metadata request (`Ctrl+Space`, the palette's
+    /// reload) waits for its worker: if it cannot connect, that is noted
+    /// in the Output. Never set by the picker's load. Reset when the worker
     /// connected or failed, or nothing was left to load.
     explicit: bool,
     /// The schemas that stopped loading because the worker could not
@@ -142,17 +143,18 @@ impl App {
     }
 
     /// The load after the picker chose a connection or database for tab
-    /// `tab_id`: explicit, but a missing password only leaves the schemas
-    /// as [`LoadState::NeedsLogin`] (see [`KeyLoad::ask_password`]).
+    /// `tab_id`: interactive, but a missing password only leaves the
+    /// schemas as [`LoadState::NeedsLogin`] (see [`KeyLoad::ask_password`])
+    /// and a connection failure is not noted (see [`KeyLoad::explicit`]):
+    /// the tab's own session reports it.
     pub(super) fn completion_after_pick(&mut self, tab_id: u64) {
         if let Some((key, _)) = self.completion_catalog(tab_id) {
             self.completion_loads.entry(key).or_default().ask_password = false;
         }
-        self.mark_explicit(tab_id);
         self.load_tab(tab_id, true, Retry::All);
     }
 
-    /// Marks the load of tab `tab_id`'s key as explicit (see
+    /// Marks the load of tab `tab_id`'s key as a direct request (see
     /// [`KeyLoad::explicit`]).
     fn mark_explicit(&mut self, tab_id: u64) {
         if let Some((key, _)) = self.completion_catalog(tab_id) {
