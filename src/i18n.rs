@@ -270,6 +270,10 @@ pub enum Msg {
     CompletionHelpMove,
     /// Completion help: `Esc / Ctrl+E`.
     CompletionHelpClose,
+    /// Completion help: `prefix+Tab`.
+    CompletionHelpSnippetExpand,
+    /// Completion help: `Tab / Shift+Tab` in a snippet.
+    CompletionHelpSnippetFields,
     /// Completion help note: `Ctrl+P` is the palette while the list is closed.
     CompletionHelpPaletteNote,
     /// Completion help note (vim only): the keys in insert mode.
@@ -1183,6 +1187,14 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::CompletionHelpMove) => "Mover na lista",
         (Locale::En, Msg::CompletionHelpClose) => "Close the list only",
         (Locale::PtBr, Msg::CompletionHelpClose) => "Fechar só a lista",
+        (Locale::En, Msg::CompletionHelpSnippetExpand) => {
+            "Expand the typed snippet prefix"
+        }
+        (Locale::PtBr, Msg::CompletionHelpSnippetExpand) => {
+            "Expandir o prefixo de snippet"
+        }
+        (Locale::En, Msg::CompletionHelpSnippetFields) => "Next / previous snippet field",
+        (Locale::PtBr, Msg::CompletionHelpSnippetFields) => "Campo seguinte / anterior do snippet",
         (Locale::En, Msg::CompletionHelpPaletteNote) => {
             "Ctrl+P opens the palette while the list is closed."
         }

@@ -191,6 +191,8 @@ the last loaded row while more rows are fetched. The arrows always work.
 | `Tab` | Accept and replace the rest of the word |
 | `↑ / ↓ / Ctrl+N / Ctrl+P` | Move in the list |
 | `Esc / Ctrl+E` | Close the list only |
+| `prefix+Tab` | Expand the typed snippet prefix |
+| `Tab / Shift+Tab` | Next / previous snippet field |
 
 `Ctrl+P` is the command palette while the list is closed; with the list open it moves
 up. With the vim keymap, `Ctrl+N` / `Ctrl+P` in insert mode open the list, as in vim
@@ -575,10 +577,11 @@ SQLite, backticks on MySQL and MariaDB), and typing `"Ped` completes `"Pedido"`.
 `keyword_case` (below) decides the case of keywords.
 
 **Opening and closing.** The list opens by itself 60 ms after the last key when there
-is something to offer (`auto_open_delay_ms`; `auto_open = false` turns it off).
-Pasting, undoing and moving the cursor never open it. `Ctrl+Space` (`Ctrl+@` is the
-same key in many terminals) opens it right away, and shows `no suggestions` for a
-moment when nothing fits. The keys are in the table under
+is something to offer, or once the schema you typed loads (`auto_open_delay_ms`;
+`auto_open = false` turns it off). Pasting, undoing and moving the cursor never open it.
+`Ctrl+Space` (`Ctrl+@` is the same key in many terminals) opens it right away, and
+shows `no suggestions` for a moment when nothing fits (while the metadata still loads it
+stays, with `loading…`). The keys are in the table under
 [Keyboard shortcuts](#keyboard-shortcuts). `Enter` or `Ctrl+Y` replace what you typed
 of the name; `Tab` also replaces the rest of the word under the cursor. `Esc` or
 `Ctrl+E` only close the list (with vim you stay in insert mode; the next `Esc` leaves
@@ -660,8 +663,8 @@ network. Rules worth knowing:
   the Commit, including a typed `COMMIT` or `END`.
 - On PostgreSQL and SQLite the schemas searched are the server's `search_path`
   (SQLite: `main` and the attached databases). On MySQL and MariaDB it is the tab's
-  database (the tab's `[connection/database]` label); a tab without a database
-  suggests the databases.
+  database (the tab's `[connection/database]` label), or the connection's default
+  database before the tab picks or uses one; with neither, the databases are suggested.
 - A connection that was only used for completion is closed when no open tab uses it.
 
 **Configuration.** In `config.toml`:
@@ -956,9 +959,9 @@ settings as a single undo step.
   and `\C`), not vim's own regex dialect (`\v`, `\(…\)`, `\{n}` and the like).
 - Vim mode: no macros, named registers, marks other than `'<` / `'>`, `>` / `<`,
   `gu` / `gU`, replace mode, `Ctrl+a` / `Ctrl+x`, `H M L` or `zz`.
-- Autocomplete: `SET search_path`, `ATTACH` and `USE` typed in a tab do not change the
-  suggestions (PostgreSQL and SQLite use the connection's own search path as loaded;
-  MySQL and MariaDB use the tab's database, which a `USE` of yours does update).
+- Autocomplete: `SET search_path` and `ATTACH` typed in a tab do not change the
+  suggestions (PostgreSQL and SQLite use the connection's own search path as loaded); on
+  MySQL and MariaDB a `USE` does.
 - Autocomplete: a connection that needs a password or an SSH tunnel loads its metadata
   by itself only after you connected to it once in this run (or the password is in the
   keyring and the tunnel is open); before that, `Ctrl+Space` asks for it.
