@@ -217,6 +217,18 @@ pub fn new_tab_key() -> String {
     format!("t{millis:x}-{n:x}")
 }
 
+/// A snippet being filled in on a tab, with what its expansion replaced.
+#[derive(Debug)]
+pub struct ActiveSnippet {
+    /// The session.
+    pub session: SnippetSession,
+    /// The chars before and after the cursor the expansion replaced: with
+    /// the vim keymap, part of the edit `.` repeats once the snippet is
+    /// filled in (see
+    /// [`Vim::record_edit`](crate::editor::vim::Vim::record_edit)).
+    pub replaced: (usize, usize),
+}
+
 /// An editor tab.
 #[derive(Debug)]
 pub struct EditorTab {
@@ -250,14 +262,9 @@ pub struct EditorTab {
     /// typed and no other key came since (see `[completion]
     /// auto_open_delay_ms`).
     pub completion_due: Option<Instant>,
-    /// The snippet being filled in. One per tab: a session is always ended
-    /// ([`SnippetSession::end`]) before it is replaced or dropped.
-    pub snippet: Option<SnippetSession>,
-    /// With the vim keymap, the chars before and after the cursor that
-    /// [`EditorTab::snippet`] replaced when it was expanded: the edit `.`
-    /// repeats once it is filled in (see
-    /// [`Vim::record_edit`](crate::editor::vim::Vim::record_edit)).
-    pub snippet_replaced: (usize, usize),
+    /// The snippet being filled in. One per tab: its session is always
+    /// ended ([`SnippetSession::end`]) before it is replaced or dropped.
+    pub snippet: Option<ActiveSnippet>,
     /// The tab's vim state (its mode), used with the vim keymap.
     pub vim: Vim,
     /// Indentation and save-time rules of the tab (from `.editorconfig`).
@@ -360,7 +367,6 @@ impl EditorTab {
             completion: None,
             completion_due: None,
             snippet: None,
-            snippet_replaced: (0, 0),
             vim: Vim::default(),
             settings: EditorSettings::default(),
             connection_id: None,

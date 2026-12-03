@@ -248,6 +248,11 @@ impl SnippetSession {
             .collect()
     }
 
+    /// Where the snippet's text starts in the buffer, in chars.
+    pub fn text_start(&self, buf: &Buffer) -> usize {
+        self.area(buf).start
+    }
+
     /// The snippet's current text and the cursor's char offset in it
     /// (clamped to it), for vim's `.` once the session is over.
     pub fn final_text(&self, buf: &Buffer) -> (String, usize) {

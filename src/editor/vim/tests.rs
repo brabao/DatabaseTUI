@@ -2793,7 +2793,7 @@ fn rec_key_edit_replays() {
     // buffer and records the edit.
     feed(&mut vim, &mut sh, &mut buf, "ciwcu");
     buf.replace_chars(0, 2, "customers", 9);
-    vim.record_edit(2, 0, "customers", 9);
+    vim.record_edit(0, 2, 0, "customers", 9);
     feed(&mut vim, &mut sh, &mut buf, "<Esc>");
     assert_eq!(marked(&buf), "customer|s bar");
     let mut want = rec(keys("ciwcu"));
@@ -2817,7 +2817,7 @@ fn rec_key_edit_replays() {
     let mut buf = buffer("|ab\ncd");
     feed(&mut vim, &mut sh, &mut buf, "i");
     buf.replace_chars(0, 1, "f()", 2);
-    vim.record_edit(0, 1, "f()", 2);
+    vim.record_edit(0, 0, 1, "f()", 2);
     feed(&mut vim, &mut sh, &mut buf, "x<Esc>");
     assert_eq!(marked(&buf), "f(|x)b\ncd");
     feed(&mut vim, &mut sh, &mut buf, "j0.");
@@ -2828,9 +2828,9 @@ fn rec_key_edit_replays() {
     feed(&mut vim, &mut sh, &mut buf, "isel");
     vim.set_recording_paused(true);
     feed(&mut vim, &mut sh, &mut buf, "abc");
-    vim.record_edit(1, 0, "zz", 2);
+    vim.record_edit(2, 1, 0, "zz", 2);
     vim.set_recording_paused(false);
-    vim.record_edit(3, 0, "SELECT", 6);
+    vim.record_edit(0, 3, 0, "SELECT", 6);
     feed(&mut vim, &mut sh, &mut buf, "<Esc>");
     let mut want = rec(keys("isel"));
     want.push(RecKey::Edit {
@@ -2847,6 +2847,52 @@ fn rec_key_edit_replays() {
     vim.set_recording_paused(true);
     feed(&mut vim, &mut sh, &mut buf, "<Esc>x");
     assert_eq!(sh.last_change.clone().map(|c| c.keys), Some(rec(keys("x"))));
+}
+
+#[test]
+fn rec_key_edit_drops_the_count_when_not_contiguous() {
+    let mut sh = VimShared::default();
+    let mut vim = Vim::default();
+    // An item whose cursor ends inside it (`count()`): the count is
+    // dropped, as for a cursor key.
+    let mut buf = buffer("|x\ny");
+    feed(&mut vim, &mut sh, &mut buf, "3a");
+    buf.replace_chars(1, 1, "f()", 3);
+    vim.record_edit(1, 0, 0, "f()", 2);
+    feed(&mut vim, &mut sh, &mut buf, "z<Esc>");
+    assert_eq!(buf.text(), "xf(z)\ny");
+    // Replayed (with its count, or another one), the same.
+    feed(&mut vim, &mut sh, &mut buf, "j.");
+    assert_eq!(buf.text(), "xf(z)\nyf(z)");
+    // `3.` of an uncounted insert holding such an item.
+    let mut buf = buffer("|a\nb");
+    feed(&mut vim, &mut sh, &mut buf, "a");
+    buf.replace_chars(1, 1, "f()", 3);
+    vim.record_edit(1, 0, 0, "f()", 2);
+    feed(&mut vim, &mut sh, &mut buf, "z<Esc>");
+    assert_eq!(buf.text(), "af(z)\nb");
+    feed(&mut vim, &mut sh, &mut buf, "j3.");
+    assert_eq!(buf.text(), "af(z)\nbf(z)");
+
+    // An item replacing chars typed before the insert started (`cu` at the
+    // end of the line, then `A`): the count is dropped too.
+    let mut buf = buffer("|cu\ncu");
+    feed(&mut vim, &mut sh, &mut buf, "3A");
+    buf.replace_chars(0, 2, "customers", 9);
+    vim.record_edit(0, 2, 0, "customers", 9);
+    feed(&mut vim, &mut sh, &mut buf, "<Esc>");
+    assert_eq!(buf.text(), "customers\ncu");
+    // `.` at the end of another line.
+    feed(&mut vim, &mut sh, &mut buf, "j.");
+    assert_eq!(buf.text(), "customers\ncustomers");
+
+    // A contiguous item at the end of what was typed keeps the count.
+    let mut buf = buffer("|");
+    feed(&mut vim, &mut sh, &mut buf, "3icu");
+    buf.replace_chars(0, 2, "customers", 9);
+    vim.record_edit(0, 2, 0, "customers", 9);
+    feed(&mut vim, &mut sh, &mut buf, " <Esc>");
+    assert_eq!(buf.text(), "customers customers customers ");
 }
 
 /// `keys` as recorded keys.

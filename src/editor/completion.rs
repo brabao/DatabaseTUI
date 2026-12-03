@@ -18,6 +18,11 @@ pub struct CompletionState {
     pub items: Vec<Item>,
     /// Index of the selected item.
     pub selected: usize,
+    /// Whether the user moved the selection ([`CompletionState::move_by`],
+    /// [`CompletionState::page`]) since the items were last computed for
+    /// a key typed: only then does [`CompletionState::replace_items`] keep
+    /// the selected item.
+    pub moved: bool,
     /// Index of the first visible item.
     pub scroll: usize,
     /// Char offset in the buffer where the typed prefix starts.
@@ -36,6 +41,7 @@ impl Default for CompletionState {
         CompletionState {
             items: Vec::new(),
             selected: 0,
+            moved: false,
             scroll: 0,
             replace_start: 0,
             status: MetaStatus::Ready,
@@ -54,6 +60,7 @@ impl CompletionState {
         }
         // `n` is at most a few hundred, so the casts cannot overflow.
         self.selected = (self.selected as isize + delta).rem_euclid(n as isize) as usize;
+        self.moved = true;
         self.keep_visible();
     }
 
@@ -66,6 +73,7 @@ impl CompletionState {
         let last = self.items.len() - 1;
         let target = self.selected as isize + delta.saturating_mul(PAGE);
         self.selected = target.clamp(0, last as isize) as usize;
+        self.moved = true;
         self.keep_visible();
     }
 
@@ -74,12 +82,15 @@ impl CompletionState {
         self.items.get(self.selected)
     }
 
-    /// Replaces the items, keeping selected the item with the same label,
-    /// kind and detail if it is still there, else the one with the same
-    /// label, else the first. The scroll is kept, moved only as needed.
+    /// Replaces the items. When the user moved the selection
+    /// ([`CompletionState::moved`]), the item with the same label, kind and
+    /// detail stays selected if it is still there, else the one with the
+    /// same label, else the first; otherwise the first (the best) is
+    /// selected. The scroll is kept, moved only as needed.
     pub fn replace_items(&mut self, items: Vec<Item>, status: MetaStatus) {
         let selected = self
             .selected_item()
+            .filter(|_| self.moved)
             .and_then(|old| {
                 items
                     .iter()
@@ -165,7 +176,7 @@ mod tests {
     }
 
     #[test]
-    fn replace_items_keeps_selection() {
+    fn replace_items_keeps_a_moved_selection() {
         let mut s = state(25);
         s.move_by(15);
         assert_eq!(s.selected_item().unwrap().label, "c15");
@@ -184,6 +195,30 @@ mod tests {
             detail: detail.into(),
             ..item(label)
         }
+    }
+
+    #[test]
+    fn replace_items_selects_first_unless_moved() {
+        let mut s = CompletionState::default();
+        s.replace_items(vec![item("b"), item("c")], MetaStatus::Loading);
+        assert!(!s.moved);
+        // Better items arrive: the selection was never moved, so the new
+        // first item is selected, not the old label.
+        s.replace_items(vec![item("a"), item("b"), item("c")], MetaStatus::Ready);
+        assert_eq!(s.selected_item().unwrap().label, "a");
+        // Once the user moved it, the label is kept.
+        s.move_by(1);
+        assert!(s.moved);
+        s.replace_items(vec![item("z"), item("a"), item("b")], MetaStatus::Ready);
+        assert_eq!(s.selected_item().unwrap().label, "b");
+        // A page move counts too.
+        let mut s = state(25);
+        s.page(1);
+        s.replace_items(
+            (0..25).rev().map(|i| item(&format!("c{i}"))).collect(),
+            MetaStatus::Ready,
+        );
+        assert_eq!(s.selected_item().unwrap().label, "c10");
     }
 
     #[test]

@@ -8,11 +8,12 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::Trigger;
 use crate::app::layout::Focus;
+use crate::app::tabs::ActiveSnippet;
 use crate::app::App;
 use crate::config::settings::Keymap;
 use crate::editor::completion::CompletionState;
 use crate::editor::vim::Mode;
-use crate::editor::{SessionStep, SnippetSession};
+use crate::editor::{Buffer, SessionStep, SnippetSession};
 use crate::i18n::{tr, Msg};
 use crate::metadata::{Catalog, LoadState, MetaKey};
 use crate::snippets::SnippetStore;
@@ -22,6 +23,26 @@ use crate::sql::complete::{
 };
 use crate::sql::{statement_at, tokenize, Dialect, TokenKind};
 use crate::ui::statusbar::MessageLevel;
+
+/// A snippet being filled in, as vim's `.` records it: its text, where it
+/// starts in the buffer and the cursor's offset in it (chars).
+#[derive(Debug, Clone)]
+pub(in crate::app) struct SnippetEdit {
+    start: usize,
+    text: String,
+    cursor: usize,
+}
+
+impl SnippetEdit {
+    fn of(session: &SnippetSession, buf: &Buffer) -> SnippetEdit {
+        let (text, cursor) = session.final_text(buf);
+        SnippetEdit {
+            start: session.text_start(buf),
+            text,
+            cursor,
+        }
+    }
+}
 
 /// How long `Ctrl+Space` shows "no suggestions" when nothing fits.
 const EMPTY_FOR: Duration = Duration::from_millis(1500);
@@ -180,8 +201,20 @@ impl App {
     /// completion shortcuts, in the order of the module docs; `true` when
     /// one of them used it. A key they leave may still close the list (a
     /// move, any key that does not type a name) or end the snippet (`Esc`)
-    /// before it goes on.
+    /// before it goes on. A key used that leaves the list closed (the
+    /// snippet's `Tab` and `Shift+Tab`, a prefix's `Tab`) drops the
+    /// auto-open a key typed before it asked for.
     pub(in crate::app) fn completion_key(&mut self, k: &KeyEvent) -> bool {
+        let used = self.completion_key_used(k);
+        let tab = self.tabs.active_mut();
+        if used && tab.completion.is_none() {
+            tab.completion_due = None;
+        }
+        used
+    }
+
+    /// What [`App::completion_key`] does with `k`, the auto-open aside.
+    fn completion_key_used(&mut self, k: &KeyEvent) -> bool {
         if k.kind == KeyEventKind::Release || !self.completion_keys_active() {
             return false;
         }
@@ -189,12 +222,16 @@ impl App {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let alt = k.modifiers.contains(KeyModifiers::ALT);
         let plain = !ctrl && !alt;
-        let chord = |c: char| {
+        // Exactly Ctrl and the lowercase letter: Ctrl+Shift+N and the like
+        // are not the list's.
+        let chord = |c: char| k.modifiers == KeyModifiers::CONTROL && k.code == KeyCode::Char(c);
+        // Ctrl with the char in any case, and any other modifier but Alt.
+        let loose = |c: char| {
             ctrl && !alt && matches!(k.code, KeyCode::Char(x) if x.eq_ignore_ascii_case(&c))
         };
-        // Vim's insert mode leaves on `Ctrl+C` too.
-        let escape = (k.code == KeyCode::Esc && plain) || (vim && chord('c'));
-        let open_keys = chord(' ') || chord('@');
+        // Vim's insert mode leaves on `Ctrl+C` too (read as vim reads it).
+        let escape = (k.code == KeyCode::Esc && plain) || (vim && loose('c'));
+        let open_keys = loose(' ') || loose('@');
         let tab_id = self.tabs.active().id;
         if self.tabs.active().completion.is_some() {
             let walk = |app: &mut App, f: &dyn Fn(&mut CompletionState)| {
@@ -236,7 +273,7 @@ impl App {
                 KeyCode::Tab if plain => {
                     let tab = self.tabs.active_mut();
                     let step = match tab.snippet.as_mut() {
-                        Some(s) => s.next(&mut tab.buffer),
+                        Some(s) => s.session.next(&mut tab.buffer),
                         None => SessionStep::Finished,
                     };
                     if step == SessionStep::Finished {
@@ -247,7 +284,7 @@ impl App {
                 KeyCode::BackTab if !ctrl && !alt => {
                     let tab = self.tabs.active_mut();
                     let step = match tab.snippet.as_mut() {
-                        Some(s) => s.prev(&mut tab.buffer),
+                        Some(s) => s.session.prev(&mut tab.buffer),
                         None => SessionStep::Finished,
                     };
                     if step == SessionStep::Finished {
@@ -368,7 +405,7 @@ impl App {
             self.keymap == Keymap::Vim && self.tabs.active().vim.mode() != Mode::Insert;
         let tab = self.tabs.active_mut();
         let over = match tab.snippet.as_mut() {
-            Some(s) => out_of_insert || !s.after_edit(&mut tab.buffer),
+            Some(s) => out_of_insert || !s.session.after_edit(&mut tab.buffer),
             None => false,
         };
         if over {
@@ -388,20 +425,71 @@ impl App {
     /// vim keymap, the insert's recording resumes and records the snippet's
     /// final text as the edit `.` repeats.
     pub(in crate::app) fn end_snippet(&mut self, tab_id: u64) {
+        self.finish_snippet(tab_id, None);
+    }
+
+    /// The snippet being filled in on the active tab in vim's insert mode,
+    /// as `.` would record it now; taken before each key vim gets, for
+    /// [`App::snippet_after_vim_key`].
+    pub(in crate::app) fn snippet_before_vim_key(&self) -> Option<SnippetEdit> {
+        let tab = self.tabs.active();
+        if self.keymap != Keymap::Vim || tab.vim.mode() != Mode::Insert {
+            return None;
+        }
+        let s = tab.snippet.as_ref()?;
+        Some(SnippetEdit::of(&s.session, &tab.buffer))
+    }
+
+    /// After vim took `key` on tab `tab_id`, its snippet being filled in
+    /// as `edit` before it: when the key took the cursor out of the
+    /// snippet (an arrow, `Backspace`…), the snippet ends, and `.` records
+    /// the snippet as it was, then the key, as they happened (the key was
+    /// typed while recording was paused).
+    pub(in crate::app) fn snippet_after_vim_key(
+        &mut self,
+        tab_id: u64,
+        key: KeyEvent,
+        edit: SnippetEdit,
+    ) {
+        let Some(tab) = self.tabs.get_mut(tab_id) else {
+            return;
+        };
+        let insert = tab.vim.mode() == Mode::Insert;
+        let over = match tab.snippet.as_mut() {
+            Some(s) => !insert || !s.session.after_edit(&mut tab.buffer),
+            None => return,
+        };
+        if over {
+            self.finish_snippet(tab_id, Some((edit, key)));
+        }
+    }
+
+    /// Ends the snippet of tab `tab_id`, if any. With the vim keymap, the
+    /// insert's recording resumes and records the snippet as the edit `.`
+    /// repeats: as it is now, or as `before_key` gives it, followed by
+    /// that key.
+    fn finish_snippet(&mut self, tab_id: u64, before_key: Option<(SnippetEdit, KeyEvent)>) {
         let vim = self.keymap == Keymap::Vim;
         let Some(tab) = self.tabs.get_mut(tab_id) else {
             return;
         };
-        let Some(session) = tab.snippet.take() else {
+        let Some(active) = tab.snippet.take() else {
             return;
         };
-        let (before, after) = std::mem::take(&mut tab.snippet_replaced);
         if vim {
-            let (text, cursor) = session.final_text(&tab.buffer);
+            let (edit, key) = match before_key {
+                Some((edit, key)) => (edit, Some(key)),
+                None => (SnippetEdit::of(&active.session, &tab.buffer), None),
+            };
+            let (before, after) = active.replaced;
             tab.vim.set_recording_paused(false);
-            tab.vim.record_edit(before, after, &text, cursor);
+            tab.vim
+                .record_edit(edit.start, before, after, &edit.text, edit.cursor);
+            if let Some(key) = key {
+                tab.vim.record_key(key);
+            }
         }
-        session.end(&mut tab.buffer);
+        active.session.end(&mut tab.buffer);
     }
 
     /// The context at the cursor of tab `tab_id`, as if the selection (a
@@ -505,13 +593,17 @@ impl App {
     /// (only with something to offer, and never when the one item is what
     /// was typed), or asked for (`manual`), when an empty list shows "no
     /// suggestions" for a moment and metadata that needed a login or
-    /// failed is loaded again, explicitly (dialogs may come up).
+    /// failed is loaded again, explicitly (dialogs may come up). Either
+    /// way, the schemas the text names that did not load are asked for
+    /// (quietly, unless `manual`), even when nothing opens.
     fn open_list(&mut self, manual: bool) {
         let tab_id = self.tabs.active().id;
         self.close_list(tab_id);
         let Some(c) = self.compute_completion(tab_id, manual) else {
             return;
         };
+        // A schema the text names loads even when nothing shows yet.
+        self.ensure_named_schemas(&c, manual);
         let items = &c.completion.items;
         if !manual {
             let fits = c.analyzed.context.kind != ContextKind::None;
@@ -522,7 +614,6 @@ impl App {
                 return;
             }
         }
-        self.ensure_named_schemas(&c, manual);
         let status = c.completion.status;
         if manual && matches!(status, MetaStatus::NeedsLogin | MetaStatus::Failed) {
             self.ensure_completion_metadata(tab_id, Trigger::Explicit);
@@ -544,8 +635,9 @@ impl App {
     /// Computes the active tab's open list again: after a key typed in it
     /// (`typed`: the best item is selected again, and the list closes once
     /// the cursor went back past where the name started or, unless asked
-    /// for, nothing is left), or once metadata arrived (the selected item
-    /// stays selected; an empty list asked for keeps its "no suggestions").
+    /// for, nothing is left), or once metadata arrived (an item the user
+    /// moved to stays selected, else the best one is; an empty list asked
+    /// for keeps its "no suggestions").
     pub(in crate::app) fn refresh_list(&mut self, typed: bool) {
         let tab_id = self.tabs.active().id;
         let Some((manual, start)) = self
@@ -581,6 +673,7 @@ impl App {
         if typed {
             list.items = Vec::new();
             list.selected = 0;
+            list.moved = false;
             list.scroll = 0;
         }
         list.replace_items(c.completion.items, c.completion.status);
@@ -623,7 +716,7 @@ impl App {
                 if vim {
                     let before = a.cursor.saturating_sub(range.start);
                     let after = range.end.saturating_sub(a.cursor);
-                    t.vim.record_edit(before, after, &text, cursor);
+                    t.vim.record_edit(range.start, before, after, &text, cursor);
                 }
             }
             Insertion::Snippet(prefix) => {
@@ -701,13 +794,13 @@ impl App {
             " ".repeat(tab.settings.indent_size.max(1))
         };
         let body = body.instantiate(&indent, &unit);
-        tab.snippet_replaced = (
+        let replaced = (
             cursor.saturating_sub(range.start),
             range.end.saturating_sub(cursor),
         );
         let session = SnippetSession::start(&mut tab.buffer, range, &body);
         let finished = session.finished();
-        tab.snippet = Some(session);
+        tab.snippet = Some(ActiveSnippet { session, replaced });
         if vim {
             tab.vim.set_recording_paused(true);
         }

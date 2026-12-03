@@ -33,7 +33,9 @@
 //! [`App::poll_timers`](super::App::poll_timers)); while it is open, typing
 //! filters it at once. Vim's `.` repeats an accepted item, and a snippet
 //! once filled in, as [`RecKey::Edit`](crate::editor::vim::RecKey::Edit)s
-//! of the insert (the keys typed in a snippet are not recorded).
+//! of the insert: the keys typed in a snippet are not recorded, except the
+//! one that takes the cursor out of it, recorded after the snippet's text
+//! so that `.` makes both again in the order they happened.
 //!
 //! `meta` holds the metadata half (loads, workers, `ensure_*`); `keys` the
 //! key, accept, snippet and timer half.

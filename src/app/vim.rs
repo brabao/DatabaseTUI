@@ -99,11 +99,15 @@ impl App {
         let cx = VimContext {
             page: self.editor_page(),
         };
+        let snippet = self.snippet_before_vim_key();
         let tab = self.tabs.active_mut();
         let tab_id = tab.id;
         let outcome = tab.vim.handle_key(&mut self.vim, &mut tab.buffer, k, &cx);
         if outcome == VimOutcome::NotHandled {
             return None;
+        }
+        if let Some(edit) = snippet {
+            self.snippet_after_vim_key(tab_id, k, edit);
         }
         Some(self.vim_outcome(tab_id, outcome))
     }
