@@ -205,12 +205,12 @@ struct FxHasher(u64);
 impl std::hash::Hasher for FxHasher {
     fn write(&mut self, bytes: &[u8]) {
         const K: u64 = 0xf135_7aea_2e62_a9c5;
-        let mut chunks = bytes.chunks_exact(8);
-        for c in &mut chunks {
-            let w = u64::from_le_bytes(c.try_into().unwrap_or_default());
+        let (chunks, rest) = bytes.as_chunks::<8>();
+        for c in chunks {
+            let w = u64::from_le_bytes(*c);
             self.0 = (self.0 ^ w).wrapping_mul(K);
         }
-        for &b in chunks.remainder() {
+        for &b in rest {
             self.0 = (self.0 ^ u64::from(b)).wrapping_mul(K);
         }
     }
