@@ -33,13 +33,21 @@ struct Stop {
     end: MarkId,
     /// A mirror inside its own primary's default, which is never written.
     nested: bool,
+    /// The stops whose default holds this one (proper containers).
+    enclosing: Vec<usize>,
 }
 
 /// A snippet being filled in: its placeholders, the active one and the undo
 /// group that holds the expansion.
+///
+/// Every session must be ended with [`SnippetSession::end`] (or have reached
+/// [`SessionStep::Finished`] and then be ended) before it is dropped or
+/// replaced; otherwise its undo group stays open.
+#[must_use = "a snippet session must be ended with `end`, or its undo group stays open"]
 #[derive(Debug)]
 pub struct SnippetSession {
-    /// The whole snippet's text, start (left) to end (right gravity).
+    /// The whole snippet's text. Both marks have left gravity: the area grows
+    /// only at its start, and text typed right after it is outside.
     area: (MarkId, MarkId),
     /// Every placeholder, mirrors and `$0` included, in text order.
     stops: Vec<Stop>,
@@ -64,6 +72,11 @@ impl SnippetSession {
     /// once (see [`SnippetSession::finished`]).
     ///
     /// `body` is inserted as is: [`SnippetBody::instantiate`] it first.
+    ///
+    /// The session must be ended with [`SnippetSession::end`] (or reach
+    /// [`SessionStep::Finished`] and then be ended) before it is dropped or
+    /// replaced, or the undo group stays open.
+    #[must_use = "a snippet session must be ended with `end`, or its undo group stays open"]
     pub fn start(buf: &mut Buffer, replace: Range<usize>, body: &SnippetBody) -> SnippetSession {
         buf.begin_group();
         let len = buf.len_chars();
@@ -73,7 +86,7 @@ impl SnippetSession {
         buf.replace_chars(a, b, &body.text, a + body_len);
         let area = (
             buf.add_mark(a, Gravity::Left),
-            buf.add_mark(a + body_len, Gravity::Right),
+            buf.add_mark(a + body_len, Gravity::Left),
         );
         let at = |i: usize| a + i.min(body_len);
         let first_of = |index: u32| body.placeholders.iter().position(|p| p.index == index);
@@ -98,7 +111,14 @@ impl SnippetSession {
                             && primary.start <= ph.range.start
                             && ph.range.end <= primary.end
                     });
+                let enclosing = (0..i)
+                    .filter(|&j| {
+                        let r = &body.placeholders[j].range;
+                        r.start <= ph.range.start && ph.range.end <= r.end && !r.is_empty()
+                    })
+                    .collect();
                 Stop {
+                    enclosing,
                     index: ph.index,
                     start: buf.add_mark(s, Gravity::Right),
                     end: buf.add_mark(e, end_gravity),
@@ -148,7 +168,7 @@ impl SnippetSession {
     /// cursor at `$0`, closes the undo group and returns
     /// [`SessionStep::Finished`].
     pub fn next(&mut self, buf: &mut Buffer) -> SessionStep {
-        if self.finished {
+        if self.finished || self.group_lost(buf) {
             return SessionStep::Finished;
         }
         if self.active + 1 < self.order.len() {
@@ -163,7 +183,7 @@ impl SnippetSession {
     /// `Shift+Tab`: selects the previous placeholder (the first one stays
     /// selected).
     pub fn prev(&mut self, buf: &mut Buffer) -> SessionStep {
-        if self.finished {
+        if self.finished || self.group_lost(buf) {
             return SessionStep::Finished;
         }
         self.activate(buf, self.active.saturating_sub(1));
@@ -180,19 +200,17 @@ impl SnippetSession {
         if self.finished {
             return false;
         }
-        if !buf.in_group() {
-            // Undo or redo closed every group, the session's included.
-            self.group_open = false;
-            self.finished = true;
+        if self.group_lost(buf) {
             return false;
         }
+        self.cover_active(buf);
         let (start, end) = self.area_marks(buf);
         if start >= end && !self.empty_body {
             self.close_group(buf);
             self.finished = true;
             return false;
         }
-        self.sync_mirrors(buf);
+        self.sync_all(buf);
         let area = self.area(buf);
         let cursor = buf.char_index(buf.cursor());
         if cursor < area.start || cursor > area.end {
@@ -204,7 +222,7 @@ impl SnippetSession {
     }
 
     /// Ends the session: closes its undo group if still open and removes its
-    /// marks.
+    /// marks. Every session must be ended, or its undo group stays open.
     pub fn end(mut self, buf: &mut Buffer) {
         self.close_group(buf);
         buf.remove_mark(self.area.0);
@@ -239,6 +257,51 @@ impl SnippetSession {
     }
 
     // ---- internals ----
+
+    /// Whether the session's undo group is gone (undo or redo closes every
+    /// group); if so the session is over, and its group is not closed again.
+    fn group_lost(&mut self, buf: &Buffer) -> bool {
+        if buf.in_group() {
+            return false;
+        }
+        self.group_open = false;
+        self.finished = true;
+        true
+    }
+
+    /// Makes the area reach at least the end of stop `i`.
+    fn cover(&mut self, buf: &mut Buffer, i: usize) {
+        let end = self.span(buf, i).end;
+        if buf.mark(self.area.1).is_some_and(|e| e < end) {
+            buf.remove_mark(self.area.1);
+            self.area.1 = buf.add_mark(end, Gravity::Left);
+        }
+    }
+
+    /// Makes the area include the active placeholder, which may have grown
+    /// past its end.
+    ///
+    /// The stops around it grow with it: an inactive stop does not take text
+    /// typed at its end, but one whose default holds the active stop does.
+    fn cover_active(&mut self, buf: &mut Buffer) {
+        let Some(&p) = self.order.get(self.active) else {
+            return;
+        };
+        let (start, end) = {
+            let r = self.span(buf, p);
+            (r.start, r.end)
+        };
+        for j in self.stops[p].enclosing.clone() {
+            let r = self.span(buf, j);
+            if r.end < end && r.end > start {
+                if let Some(stop) = self.stops.get_mut(j) {
+                    buf.remove_mark(stop.end);
+                    stop.end = buf.add_mark(end, Gravity::Left);
+                }
+            }
+        }
+        self.cover(buf, p);
+    }
 
     /// The area's raw mark positions (start may pass end).
     fn area_marks(&self, buf: &Buffer) -> (usize, usize) {
@@ -296,6 +359,7 @@ impl SnippetSession {
 
     /// Makes `order[k]` the active stop and selects it.
     fn activate(&mut self, buf: &mut Buffer, k: usize) {
+        self.sync_all(buf);
         if let Some(&old) = self.order.get(self.active) {
             self.set_growing(buf, old, false);
         }
@@ -308,6 +372,7 @@ impl SnippetSession {
 
     /// Goes to `$0` (or the snippet's end) and closes the group.
     fn finish(&mut self, buf: &mut Buffer) {
+        self.sync_all(buf);
         if let Some(&old) = self.order.get(self.active) {
             self.set_growing(buf, old, false);
         }
@@ -317,6 +382,10 @@ impl SnippetSession {
                 let end = self.area(buf).end;
                 buf.set_cursor(buf.pos_at_char(end));
             }
+        }
+        // `$0` may sit just past the area's end (at the end of the snippet).
+        if let Some(last) = self.last {
+            self.cover(buf, last);
         }
         self.close_group(buf);
         self.finished = true;
@@ -328,12 +397,26 @@ impl SnippetSession {
         }
     }
 
-    /// Writes the active stop's text into each of its mirrors that differs,
-    /// keeping the cursor where it was relative to the text around it.
-    fn sync_mirrors(&mut self, buf: &mut Buffer) {
-        let Some(&p) = self.order.get(self.active) else {
+    /// Brings the mirrors of every index (not just the active one) up to
+    /// date with their primaries, in one pass, outer primaries before inner
+    /// ones (text order), without recursion.
+    fn sync_all(&mut self, buf: &mut Buffer) {
+        if !self.group_open {
             return;
-        };
+        }
+        self.cover_active(buf);
+        let mut primaries = self.order.clone();
+        primaries.sort_unstable();
+        for p in primaries {
+            self.sync_mirrors(buf, p);
+        }
+        self.cover_active(buf);
+    }
+
+    /// Writes stop `p`'s text into each of its mirrors that differs, keeping
+    /// the cursor where it was relative to the text around it.
+    fn sync_mirrors(&mut self, buf: &mut Buffer, p: usize) {
+        let grows = self.order.get(self.active) == Some(&p);
         let index = self.stops[p].index;
         let r = self.span(buf, p);
         let text = buf.slice_chars(r.start, r.end);
@@ -349,11 +432,11 @@ impl SnippetSession {
         }
         let n = text.chars().count();
         let cursor = buf.char_index(buf.cursor());
-        // Inside the active stop the cursor keeps its offset in it.
+        // Inside the stop the cursor keeps its offset in it.
         let offset = (r.start <= cursor && cursor <= r.end).then(|| cursor - r.start);
         let mut cursor = cursor;
-        // While mirrors are written the active stop must not swallow one
-        // written next to it, and each mirror must take all of its new text.
+        // While mirrors are written the stop must not swallow one written
+        // next to it, and each mirror must take all of its new text.
         self.set_growing(buf, p, false);
         for m in mirrors {
             self.set_growing(buf, m, true);
@@ -372,8 +455,9 @@ impl SnippetSession {
             };
             buf.replace_chars(mr.start, mr.end, &text, cursor);
             self.set_growing(buf, m, false);
+            self.cover(buf, m);
         }
-        self.set_growing(buf, p, true);
+        self.set_growing(buf, p, grows);
     }
 }
 
@@ -692,5 +776,144 @@ mod tests {
         s.end(&mut buf);
         assert!(buf.undo());
         assert_eq!(buf.text(), "x");
+    }
+
+    #[test]
+    fn crlf_body_selects_right_text() {
+        let body = parse_body("a\r\nb ${1:cd} e").unwrap();
+        let (buf, s) = expand("", 0, &body);
+        assert_eq!(buf.text(), "a\nb cd e");
+        assert_eq!(selected(&buf).as_deref(), Some("cd"));
+        let mut buf = buf;
+        s.end(&mut buf);
+    }
+
+    #[test]
+    fn nested_mirror_follows_inner_edit() {
+        let body = parse_body("${2:a ${1:b}} $2").unwrap();
+        let (mut buf, mut s) = expand("", 0, &body);
+        assert_eq!(buf.text(), "a b a b");
+        assert_eq!(selected(&buf).as_deref(), Some("b"));
+        buf.insert_str("z");
+        assert!(s.after_edit(&mut buf));
+        assert_eq!(buf.text(), "a z a z");
+        assert_eq!(buf.cursor(), p(0, 3));
+        // Moving on syncs as well.
+        buf.insert_str("w");
+        assert_eq!(s.next(&mut buf), SessionStep::Moved);
+        assert_eq!(buf.text(), "a zw a zw");
+        s.end(&mut buf);
+    }
+
+    #[test]
+    fn typing_after_snippet_end_leaves_session() {
+        let body = parse_body("f(${1:a})").unwrap();
+        let (mut buf, mut s) = expand("", 0, &body);
+        buf.move_cursor(Motion::DocEnd, false);
+        assert!(s.after_edit(&mut buf));
+        buf.insert_str("; sel");
+        assert!(!s.after_edit(&mut buf));
+        assert_eq!(s.final_text(&buf).0, "f(a)");
+        s.end(&mut buf);
+        assert!(!buf.in_group());
+    }
+
+    #[test]
+    fn placeholder_at_body_end_still_grows() {
+        let body = parse_body("f(${1:a}, ${2:b})").unwrap();
+        let (mut buf, mut s) = expand("", 0, &body);
+        assert_eq!(s.next(&mut buf), SessionStep::Moved);
+        // Placeholder 2 is not last; use one that is.
+        s.end(&mut buf);
+        let body = parse_body("x ${1:a}").unwrap();
+        let (mut buf, mut s) = expand("", 0, &body);
+        buf.move_cursor(Motion::DocEnd, false);
+        buf.insert_str("bc");
+        assert!(s.after_edit(&mut buf));
+        assert_eq!(buf.text(), "x abc");
+        assert_eq!(s.ranges(&buf), vec![(2..5, true)]);
+        assert_eq!(s.final_text(&buf).0, "x abc");
+        s.end(&mut buf);
+    }
+
+    #[test]
+    fn area_covers_grown_active_placeholder() {
+        // Replacing the selected last placeholder and growing it keeps it
+        // inside the area.
+        let body = parse_body("x ${1:a}").unwrap();
+        let (mut buf, mut s) = expand("", 0, &body);
+        buf.insert_str("hello");
+        assert!(s.after_edit(&mut buf));
+        assert_eq!(s.final_text(&buf).0, "x hello");
+        // An empty placeholder at the very end, then typed into.
+        s.end(&mut buf);
+        let body = parse_body("x $1").unwrap();
+        let (mut buf, mut s) = expand("", 0, &body);
+        buf.insert_str("hi");
+        assert!(s.after_edit(&mut buf));
+        assert_eq!(s.final_text(&buf).0, "x hi");
+        s.end(&mut buf);
+    }
+
+    #[test]
+    fn next_and_prev_after_undo_finish_without_closing_a_group() {
+        for forward in [true, false] {
+            let (mut buf, mut s) = expand("sel", 3, &builtin("sel"));
+            assert!(buf.undo());
+            assert!(!buf.in_group());
+            let step = if forward {
+                s.next(&mut buf)
+            } else {
+                s.prev(&mut buf)
+            };
+            assert_eq!(step, SessionStep::Finished);
+            assert!(s.finished());
+            assert_eq!(buf.text(), "sel");
+            // A group opened since is not the session's: `end` leaves it.
+            buf.begin_group();
+            s.end(&mut buf);
+            assert!(buf.in_group());
+        }
+    }
+
+    #[test]
+    fn unicode_session() {
+        let body = parse_body("東 ${1:ção} é $1 ${2:日本}").unwrap();
+        let (mut buf, mut s) = expand("ação ", 0, &body);
+        assert_eq!(buf.text(), "ação 東 ção é ção 日本");
+        assert_eq!(selected(&buf).as_deref(), Some("ção"));
+        buf.insert_str("ü日");
+        assert!(s.after_edit(&mut buf));
+        assert_eq!(buf.text(), "ação 東 ü日 é ü日 日本");
+        assert_eq!(s.next(&mut buf), SessionStep::Moved);
+        assert_eq!(selected(&buf).as_deref(), Some("日本"));
+        assert_eq!(s.next(&mut buf), SessionStep::Finished);
+        let (text, cursor) = s.final_text(&buf);
+        assert_eq!(text, "東 ü日 é ü日 日本");
+        assert_eq!(cursor, 12);
+        s.end(&mut buf);
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "ação ");
+    }
+
+    #[test]
+    fn session_inside_outer_group() {
+        let mut buf = Buffer::from_text("a sel");
+        buf.move_cursor(Motion::DocEnd, false);
+        buf.begin_group();
+        buf.insert_str("!");
+        let end = buf.len_chars();
+        let mut s = SnippetSession::start(&mut buf, end - 4..end, &builtin("sel"));
+        buf.insert_str("t");
+        assert!(s.after_edit(&mut buf));
+        assert_eq!(s.next(&mut buf), SessionStep::Moved);
+        assert_eq!(s.next(&mut buf), SessionStep::Finished);
+        s.end(&mut buf);
+        // The outer group is still open, and one undo step undoes it all.
+        assert!(buf.in_group());
+        buf.end_group();
+        assert!(!buf.in_group());
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "a sel");
     }
 }

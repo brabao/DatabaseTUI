@@ -94,7 +94,7 @@ impl Parser {
     fn bump(&mut self) -> Option<char> {
         let c = self.chars.get(self.pos).copied()?;
         self.pos += 1;
-        if c == '\n' {
+        if c == '\n' || (c == '\r' && self.peek(0) != Some('\n')) {
             self.line += 1;
         }
         Some(c)
@@ -156,6 +156,15 @@ impl Parser {
                     self.mirror(index);
                 }
                 '$' if self.peek(1) == Some('{') => self.braced()?,
+                '\r' => {
+                    // `\r\n` and a lone `\r` are one `\n`, so that ranges
+                    // match the text the editor will hold.
+                    self.bump();
+                    if self.peek(0) == Some('\n') {
+                        self.bump();
+                    }
+                    self.emit('\n');
+                }
                 _ => {
                     self.bump();
                     self.emit(c);
@@ -287,5 +296,14 @@ mod tests {
         assert_eq!(b.placeholders, vec![ph(1, 6..11), ph(0, 11..11)]);
         let b = parse_body("").unwrap();
         assert_eq!(b.placeholders, vec![ph(0, 0..0)]);
+    }
+
+    #[test]
+    fn carriage_returns_normalise_to_newlines() {
+        let b = parse_body("a\r\nb ${1:cd} e\rf").unwrap();
+        assert_eq!(b.text, "a\nb cd e\nf");
+        assert_eq!(b.placeholders, vec![ph(1, 4..6), ph(0, 10..10)]);
+        let e = parse_body("a\r\nb\r${1:x").unwrap_err();
+        assert_eq!(e.line, 3);
     }
 }
