@@ -11,12 +11,15 @@ use std::time::{Duration, Instant};
 use databasetui::config::connections::{
     ConnectionConfig, ConnectionParams, PasswordMode, SshParams, TlsMode, TxDefault,
 };
-use databasetui::db::testing::{register_fake, register_fake_ssh, FakeBehaviour, FakeSsh};
+use databasetui::db::testing::{
+    register_fake, register_fake_ssh, FakeBehaviour, FakePlan, FakeSsh,
+};
 use databasetui::db::tx::Tracker;
 use databasetui::db::types::*;
 use databasetui::db::worker::*;
 use databasetui::db::{ConnectContext, DbError, Release, Session};
 use databasetui::i18n::Msg;
+use databasetui::plan::{self, Plan, RawPlan};
 use databasetui::secrets::{MemorySecretStore, Secrets};
 use databasetui::ssh::{ConnectStage, HopLabel, SshEnv, Tunnels};
 use sqlx::sqlite::SqliteConnectOptions;
@@ -24,7 +27,7 @@ use sqlx::{ConnectOptions, Connection};
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 
-use common::fake_session::{CancelMode, FakeSession, Probe};
+use common::fake_session::{fake_plan, CancelMode, FakeSession, Probe};
 
 const ID: SessionId = 7;
 const TIMEOUT: Duration = Duration::from_secs(2);
@@ -1665,6 +1668,425 @@ fn panicking_cancel_is_a_failed_request() {
 }
 
 // ---------------------------------------------------------------------------
+// EXPLAIN runs (scripted sessions).
+
+fn explain(h: &SessionHandle, run_id: u64, stmts: &[&str], analyze: bool) {
+    h.send(SessionCommand::Explain {
+        run_id,
+        statements: stmts.iter().map(|s| s.to_string()).collect(),
+        analyze,
+    });
+}
+
+/// The plan the worker reports for the fake's answer to `sql`.
+fn parsed(sql: &str, analyze: bool) -> Box<Plan> {
+    Box::new(plan::parse(fake_plan(sql, analyze)))
+}
+
+/// `Done` of an EXPLAIN: no rows, kind `Explain`.
+fn is_explain_done(e: &SessionEvent, run: u64, i: usize) -> bool {
+    matches!(
+        e,
+        SessionEvent::Done {
+            run_id,
+            index,
+            summary: ExecSummary {
+                kind: StatementKind::Explain,
+                rows_affected: None,
+                extra_results: 0,
+            },
+            rows_fetched: 0,
+            ..
+        } if *run_id == run && *index == i
+    )
+}
+
+/// Asserts `line` was logged before `later`.
+fn assert_logged_before(probe: &Probe, line: &str, later: &str) {
+    let log = probe.log();
+    let at = |l: &str| log.iter().position(|x| x == l);
+    match (at(line), at(later)) {
+        (Some(a), Some(b)) => assert!(a < b, "{line} after {later}: {log:?}"),
+        _ => panic!("{line} or {later} never logged: {log:?}"),
+    }
+}
+
+#[test]
+fn explain_emits_started_plan_done() {
+    let rt = Runtime::new().unwrap();
+    let (fake, probe) = FakeSession::new();
+    let (h, rx) = start_fake(&rt, fake, TxMode::Auto);
+    explain(&h, 1, &["select 1", "select 2"], false);
+    let evs = collect_until(
+        &rx,
+        |e| is_explain_done(e, 1, 1) || matches!(e, SessionEvent::Failed { .. }),
+        TIMEOUT,
+    );
+    assert_eq!(evs.len(), 6, "{evs:?}");
+    for (i, sql) in ["select 1", "select 2"].into_iter().enumerate() {
+        let evs = &evs[i * 3..];
+        assert_eq!(
+            evs[0],
+            SessionEvent::Started {
+                run_id: 1,
+                index: i,
+                sql: sql.into()
+            }
+        );
+        assert_eq!(
+            evs[1],
+            SessionEvent::Plan {
+                run_id: 1,
+                index: i,
+                plan: parsed(sql, false)
+            }
+        );
+        assert!(is_explain_done(&evs[2], 1, i), "{evs:?}");
+    }
+    assert_quiet(&rx);
+    // ANALYZE reaches the session; nothing is ever executed.
+    explain(&h, 2, &["select 3"], true);
+    let evs = collect_until(&rx, |e| is_end(e, 2), TIMEOUT);
+    assert!(
+        evs.contains(&SessionEvent::Plan {
+            run_id: 2,
+            index: 0,
+            plan: parsed("select 3", true)
+        }),
+        "{evs:?}"
+    );
+    assert!(is_explain_done(evs.last().unwrap(), 2, 0), "{evs:?}");
+    assert_eq!(
+        probe.log(),
+        [
+            "set_mode:Auto",
+            "explain:select 1",
+            "explained:select 1",
+            "explain:select 2",
+            "explained:select 2",
+            "explain analyze:select 3",
+            "explained:select 3",
+        ]
+    );
+}
+
+#[test]
+fn explain_failure_skips_rest() {
+    let rt = Runtime::new().unwrap();
+    let (fake, probe) = FakeSession::new();
+    let (h, rx) = start_fake(&rt, fake, TxMode::Auto);
+    explain(&h, 1, &["bad", "select 2"], false);
+    let evs = collect_until(&rx, |e| is_end(e, 1), TIMEOUT);
+    assert!(
+        matches!(
+            &evs[..],
+            [
+                SessionEvent::Started { index: 0, .. },
+                SessionEvent::Failed {
+                    run_id: 1,
+                    index: 0,
+                    error: DbError::Query {
+                        position: Some(0),
+                        ..
+                    },
+                    ..
+                },
+            ]
+        ),
+        "{evs:?}"
+    );
+    assert_quiet(&rx);
+    assert_eq!(probe.count("explain:select 2"), 0, "{:?}", probe.log());
+}
+
+#[test]
+fn explain_cancel() {
+    let rt = Runtime::new().unwrap();
+    let (fake, probe) = FakeSession::new();
+    let (h, rx) = start_fake(&rt, fake, TxMode::Auto);
+    explain(&h, 1, &["long", "select 2"], true);
+    wait_logged(&probe, "explain analyze:long");
+    h.send(SessionCommand::Cancel);
+    let evs = collect_until(&rx, |e| is_end(e, 1), TIMEOUT);
+    // The driver returned (undoing its wrapper) before the outcome came.
+    assert_logged_before(&probe, "cancel", "explained:long");
+    assert!(
+        matches!(
+            evs.last().unwrap(),
+            SessionEvent::Failed {
+                run_id: 1,
+                index: 0,
+                error: DbError::Cancelled,
+                ..
+            }
+        ),
+        "{evs:?}"
+    );
+    assert_quiet(&rx);
+    assert_eq!(probe.count("explain analyze:select 2"), 0);
+}
+
+#[test]
+fn execute_supersedes_explain() {
+    let rt = Runtime::new().unwrap();
+    let (fake, probe) = FakeSession::new();
+    let (h, rx) = start_fake(&rt, fake, TxMode::Auto);
+    // An EXPLAIN that ignores the cancel: the worker waits for it.
+    explain(&h, 1, &["sleep 200", "select 2"], true);
+    wait_logged(&probe, "explain analyze:sleep 200");
+    exec(&h, 2, &["select 3"]);
+    let evs = collect_until(&rx, |e| is_end(e, 2), TIMEOUT);
+    assert!(
+        matches!(
+            &evs[..],
+            [
+                SessionEvent::Started {
+                    run_id: 1,
+                    index: 0,
+                    ..
+                },
+                SessionEvent::Plan {
+                    run_id: 1,
+                    index: 0,
+                    ..
+                },
+                SessionEvent::Done {
+                    run_id: 1,
+                    index: 0,
+                    ..
+                },
+                SessionEvent::Started {
+                    run_id: 2,
+                    index: 0,
+                    ..
+                },
+                SessionEvent::Done {
+                    run_id: 2,
+                    index: 0,
+                    ..
+                },
+            ]
+        ),
+        "{evs:?}"
+    );
+    assert_logged_before(&probe, "cancel", "explained:sleep 200");
+    assert_logged_before(&probe, "explained:sleep 200", "execute:select 3");
+    assert_eq!(probe.count("explain analyze:select 2"), 0);
+    // One the cancel reaches fails, and the new run follows.
+    explain(&h, 3, &["long"], false);
+    wait_logged(&probe, "explain:long");
+    exec(&h, 4, &["select 4"]);
+    let evs = collect_until(&rx, |e| is_end(e, 4), TIMEOUT);
+    assert!(
+        matches!(
+            &evs[..],
+            [
+                SessionEvent::Started { run_id: 3, .. },
+                SessionEvent::Failed {
+                    run_id: 3,
+                    error: DbError::Cancelled,
+                    ..
+                },
+                SessionEvent::Started { run_id: 4, .. },
+                SessionEvent::Done { run_id: 4, .. },
+            ]
+        ),
+        "{evs:?}"
+    );
+    assert_logged_before(&probe, "explained:long", "execute:select 4");
+}
+
+#[test]
+fn explain_supersedes_explain() {
+    let rt = Runtime::new().unwrap();
+    let (fake, probe) = FakeSession::new();
+    let (h, rx) = start_fake(&rt, fake, TxMode::Auto);
+    explain(&h, 1, &["long"], false);
+    wait_logged(&probe, "explain:long");
+    explain(&h, 2, &["select 2"], true);
+    let evs = collect_until(&rx, |e| is_end(e, 2), TIMEOUT);
+    assert!(
+        matches!(
+            &evs[..],
+            [
+                SessionEvent::Started { run_id: 1, .. },
+                SessionEvent::Failed {
+                    run_id: 1,
+                    error: DbError::Cancelled,
+                    ..
+                },
+                SessionEvent::Started { run_id: 2, .. },
+                SessionEvent::Plan { run_id: 2, .. },
+                SessionEvent::Done { run_id: 2, .. },
+            ]
+        ),
+        "{evs:?}"
+    );
+    assert_logged_before(&probe, "explained:long", "explain analyze:select 2");
+}
+
+/// On SQLite, so that the pending page is a real `SELECT`'s.
+#[test]
+fn explain_supersedes_pending_page() {
+    let rt = Runtime::new().unwrap();
+    let (_d, path) = make_db(&rt);
+    let (h, rx) = start(&rt, &path);
+    exec(&h, 1, &["SELECT x FROM n ORDER BY x"]);
+    let page = collect_rows(&rx, 1, PAGE_SIZE);
+    assert_eq!(row_count(&page, 1), PAGE_SIZE);
+    explain(&h, 2, &["SELECT x FROM n WHERE x > 5"], false);
+    let evs = collect_until(&rx, |e| is_end(e, 2), TIMEOUT);
+    // The pending page is discarded quietly: nothing more for run 1.
+    match &evs[..] {
+        [SessionEvent::Started { run_id: 2, .. }, SessionEvent::Plan {
+            run_id: 2,
+            index: 0,
+            plan,
+        }, done] => {
+            assert_eq!(plan.raw.format, plan::PlanFormat::SqliteRows);
+            assert_eq!(plan.roots.len(), 1, "{plan:?}");
+            assert!(is_explain_done(done, 2, 0), "{done:?}");
+        }
+        _ => panic!("{evs:?}"),
+    }
+    assert_quiet(&rx);
+}
+
+#[test]
+fn explain_queues_metadata_and_tx() {
+    let rt = Runtime::new().unwrap();
+    let (fake, probe) = FakeSession::new();
+    let (h, rx) = start_fake(&rt, fake, TxMode::Auto);
+    explain(&h, 1, &["sleep 200"], false);
+    wait_logged(&probe, "explain:sleep 200");
+    h.send(SessionCommand::LoadMetadata {
+        generation: 4,
+        request: MetadataRequest::Schemas,
+    });
+    h.send(SessionCommand::Commit);
+    h.send(SessionCommand::FetchMore);
+    h.send(SessionCommand::ConfirmAbortTx);
+    let evs = collect_until(&rx, is_tx_done, TIMEOUT);
+    assert!(
+        matches!(
+            &evs[..],
+            [
+                SessionEvent::Started { run_id: 1, .. },
+                SessionEvent::Plan { run_id: 1, .. },
+                SessionEvent::Done { run_id: 1, .. },
+                SessionEvent::Metadata { generation: 4, .. },
+                SessionEvent::TxDone {
+                    op: TxOp::Commit,
+                    result: Ok(())
+                },
+            ]
+        ),
+        "{evs:?}"
+    );
+    assert_logged_before(&probe, "explained:sleep 200", "commit");
+    assert_eq!(probe.count("cancel"), 0, "{:?}", probe.log());
+}
+
+#[test]
+fn close_during_explain_waits_for_driver() {
+    let rt = Runtime::new().unwrap();
+    let (fake, probe) = FakeSession::new();
+    let (h, rx) = start_fake(&rt, fake, TxMode::Auto);
+    // Ignores the cancel: the session is let go only once it returned.
+    explain(&h, 1, &["sleep 300", "select 2"], true);
+    wait_logged(&probe, "explain analyze:sleep 300");
+    h.send(SessionCommand::Close);
+    // Nothing is reported after the statement started.
+    assert!(
+        matches!(
+            &wait_stopped(&rx)[..],
+            [SessionEvent::Started {
+                run_id: 1,
+                index: 0,
+                ..
+            }]
+        ),
+        "{:?}",
+        probe.log()
+    );
+    assert_logged_before(&probe, "cancel", "explained:sleep 300");
+    assert_logged_before(&probe, "explained:sleep 300", "drop");
+    assert_eq!(probe.count("explain analyze:select 2"), 0);
+}
+
+/// An EXPLAIN that never returns, with a cancel that never completes: the
+/// worker gives up and drops the session (closing the connection, so the
+/// server undoes what the EXPLAIN wrapped).
+#[tokio::test(start_paused = true)]
+async fn hung_explain_cancel_closes_connection() {
+    let (fake, probe) = FakeSession::new();
+    let fake = fake.cancel(CancelMode::Hang);
+    let (h, rx) = spawn_fake(&tokio::runtime::Handle::current(), fake, TxMode::Auto);
+    until_paused(&rx, |e| matches!(e, SessionEvent::TxState { .. })).await;
+    explain(&h, 1, &["hang", "select 2"], true);
+    logged_paused(&probe, "explain analyze:hang").await;
+    let t0 = tokio::time::Instant::now();
+    h.send(SessionCommand::Cancel);
+    let (evs, at) = until_paused(&rx, |e| matches!(e, SessionEvent::Disconnected { .. })).await;
+    let waited = at - t0;
+    assert!(
+        waited >= CANCEL_TIMEOUT && waited < CANCEL_TIMEOUT + Duration::from_millis(200),
+        "{waited:?}"
+    );
+    assert!(
+        matches!(
+            &evs[..],
+            [
+                SessionEvent::Started { index: 0, .. },
+                SessionEvent::Failed {
+                    error: DbError::Cancelled,
+                    ..
+                },
+                SessionEvent::Disconnected {
+                    error: DbError::CancelTimeout,
+                    tx_lost: false
+                },
+            ]
+        ),
+        "{evs:?}"
+    );
+    logged_paused(&probe, "drop").await;
+    assert_eq!(probe.count("explain analyze:select 2"), 0);
+}
+
+#[test]
+fn latest_run_sent_while_connecting_wins_whatever_its_kind() {
+    let rt = Runtime::new().unwrap();
+    let (fake, probe) = FakeSession::new();
+    let (h, rx, release) = spawn_connecting(&rt, fake);
+    exec(&h, 1, &["select 1"]);
+    explain(&h, 2, &["select 2"], false);
+    assert_quiet(&rx);
+    release.send(()).unwrap();
+    let evs = collect_until(&rx, |e| is_end(e, 2), TIMEOUT);
+    assert!(
+        matches!(evs.last().unwrap(), SessionEvent::Done { run_id: 2, .. }),
+        "{evs:?}"
+    );
+    assert_eq!(
+        probe.log(),
+        ["set_mode:Auto", "explain:select 2", "explained:select 2"]
+    );
+    let (fake, probe) = FakeSession::new();
+    let (h, rx, release) = spawn_connecting(&rt, fake);
+    explain(&h, 1, &["select 1"], false);
+    exec(&h, 2, &["select 2"]);
+    assert_quiet(&rx);
+    release.send(()).unwrap();
+    let evs = collect_until(&rx, |e| is_end(e, 2), TIMEOUT);
+    assert!(
+        matches!(evs.last().unwrap(), SessionEvent::Done { run_id: 2, .. }),
+        "{evs:?}"
+    );
+    assert_eq!(probe.log(), ["set_mode:Auto", "execute:select 2"]);
+}
+
+// ---------------------------------------------------------------------------
 // Commands sent while the session is connecting.
 
 /// Spawns a worker whose connect hangs until `release` fires (or forever,
@@ -1963,4 +2385,91 @@ fn metadata_echoes_generation() {
             (3, MetadataRequest::SearchPath)
         ]
     );
+}
+
+/// The `db::testing` fake answers EXPLAINs as scripted, records them, and
+/// runs one until the worker's cancel reaches it.
+#[test]
+fn fake_server_explains_as_scripted() {
+    let rt = Runtime::new().unwrap();
+    let host = "fake://worker-explain";
+    let raw = RawPlan {
+        format: plan::PlanFormat::SqliteRows,
+        text: "2|0|SCAN t\n3|0|SEARCH u".into(),
+        analyzed: false,
+        notes: Vec::new(),
+    };
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let server = register_fake(
+        DriverKind::Postgres,
+        FakeBehaviour::new(host)
+            .plan("select t", FakePlan::Plan(raw.clone()))
+            .plan(
+                "select nope",
+                FakePlan::Fail(DbError::Query {
+                    message: "no such column".into(),
+                    position: Some(7),
+                }),
+            )
+            .plan("select slow", FakePlan::UntilCancelled)
+            .plan("select gated", FakePlan::Gated(gate.clone())),
+    );
+    let (h, rx) = start_fake_server(&rt, DriverKind::Postgres, host);
+    explain(&h, 1, &["select t;", "select 2"], true);
+    let evs = collect_until(&rx, |e| is_explain_done(e, 1, 1), TIMEOUT);
+    assert!(
+        evs.contains(&SessionEvent::Plan {
+            run_id: 1,
+            index: 0,
+            plan: Box::new(plan::parse(raw)),
+        }),
+        "{evs:?}"
+    );
+    explain(&h, 2, &["select nope"], false);
+    let evs = collect_until(&rx, |e| is_end(e, 2), TIMEOUT);
+    assert!(
+        matches!(
+            evs.last().unwrap(),
+            SessionEvent::Failed {
+                error: DbError::Query {
+                    position: Some(7),
+                    ..
+                },
+                ..
+            }
+        ),
+        "{evs:?}"
+    );
+    explain(&h, 3, &["select slow"], true);
+    collect_until(&rx, |e| matches!(e, SessionEvent::Started { .. }), TIMEOUT);
+    assert_quiet(&rx);
+    h.send(SessionCommand::Cancel);
+    let evs = collect_until(&rx, |e| is_end(e, 3), TIMEOUT);
+    assert!(
+        matches!(
+            evs.last().unwrap(),
+            SessionEvent::Failed {
+                error: DbError::Cancelled,
+                ..
+            }
+        ),
+        "{evs:?}"
+    );
+    explain(&h, 4, &["select gated"], false);
+    collect_until(&rx, |e| matches!(e, SessionEvent::Started { .. }), TIMEOUT);
+    assert_quiet(&rx);
+    gate.notify_one();
+    let evs = collect_until(&rx, |e| is_end(e, 4), TIMEOUT);
+    assert!(is_explain_done(evs.last().unwrap(), 4, 0), "{evs:?}");
+    assert_eq!(
+        server.explained(),
+        [
+            ("select t".to_string(), true),
+            ("select 2".to_string(), true),
+            ("select nope".to_string(), false),
+            ("select slow".to_string(), true),
+            ("select gated".to_string(), false),
+        ]
+    );
+    assert!(server.executed().is_empty(), "{:?}", server.executed());
 }

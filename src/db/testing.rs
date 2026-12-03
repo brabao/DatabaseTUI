@@ -25,6 +25,9 @@
 //!   the test, optionally setting the transaction state.
 //!   Statements without an answer return one row: the statement itself,
 //!   in a column named `sql`;
+//! - answer EXPLAINs by their text ([`FakeBehaviour::plan`]): a plan, an
+//!   error, running until cancelled, or waiting for the test. Statements
+//!   without an answer get a fixed one-node SQLite plan;
 //! - track transactions roughly like a server (`begin`/`commit`/`rollback`,
 //!   the manual mode opening one before other statements) and fail
 //!   commits ([`FakeBehaviour::commit_error`]);
@@ -36,7 +39,7 @@
 //!
 //! [`register_fake`] returns a [`FakeServer`] to observe the server:
 //! connection attempts, sessions opened (and still open), statements run,
-//! metadata requests, commits and rollbacks.
+//! statements explained, metadata requests, commits and rollbacks.
 //!
 //! SSH tunnels have fakes too ([`register_fake_ssh`], keyed by the `ssh`
 //! block's host, by convention `fake-ssh://<test-name>`): the real
@@ -199,6 +202,20 @@ pub enum FakeExec {
     Gated(Arc<Notify>),
 }
 
+/// What an EXPLAIN does on a fake server.
+#[derive(Debug, Clone)]
+pub enum FakePlan {
+    /// Answers this plan.
+    Plan(RawPlan),
+    /// Fails with this error.
+    Fail(DbError),
+    /// Runs until cancelled, then fails with [`DbError::Cancelled`].
+    UntilCancelled,
+    /// Waits until the test signals this `Notify` (`notify_one`), then
+    /// answers like a statement without an answer.
+    Gated(Arc<Notify>),
+}
+
 /// A scripted answer to one statement text.
 #[derive(Debug, Clone)]
 struct FakeStep {
@@ -225,6 +242,7 @@ pub struct FakeBehaviour {
     search_path: Option<Vec<String>>,
     meta_hold: Option<Arc<Notify>>,
     responses: HashMap<String, FakeStep>,
+    plans: HashMap<String, FakePlan>,
     release: Release,
     commit_error: Option<DbError>,
 }
@@ -249,6 +267,7 @@ impl FakeBehaviour {
             search_path: None,
             meta_hold: None,
             responses: HashMap::new(),
+            plans: HashMap::new(),
             release: Release::CancelThenDrain,
             commit_error: None,
         }
@@ -385,6 +404,13 @@ impl FakeBehaviour {
         self
     }
 
+    /// What an EXPLAIN of `sql` does, with or without ANALYZE (matched
+    /// like [`FakeBehaviour::respond`]).
+    pub fn plan(mut self, sql: &str, plan: FakePlan) -> Self {
+        self.plans.insert(normalize(sql), plan);
+        self
+    }
+
     /// What [`Session::release_policy`] answers.
     pub fn release(mut self, release: Release) -> Self {
         self.release = release;
@@ -407,6 +433,7 @@ struct Stats {
     commits: AtomicUsize,
     rollbacks: AtomicUsize,
     executed: Mutex<Vec<String>>,
+    explained: Mutex<Vec<(String, bool)>>,
     connected_to: Mutex<Vec<Option<String>>>,
     metadata: Mutex<Vec<MetadataRequest>>,
 }
@@ -430,6 +457,12 @@ impl FakeServer {
     /// Statements run, in order.
     pub fn executed(&self) -> Vec<String> {
         lock(&self.0.executed).clone()
+    }
+
+    /// Statements explained, in order, each with whether it was an
+    /// ANALYZE.
+    pub fn explained(&self) -> Vec<(String, bool)> {
+        lock(&self.0.explained).clone()
     }
 
     /// The database each session opened asked for (`None`: the
@@ -714,10 +747,15 @@ impl Session for FakeSession {
         result
     }
 
-    /// A fixed one-node SQLite plan (an ANALYZE gets the estimate and
-    /// [`PlanNote::NoAnalyze`]); nothing runs and nothing is recorded.
-    async fn explain(&mut self, _sql: &str, analyze: bool) -> Result<RawPlan, DbError> {
-        Ok(RawPlan {
+    /// Answers as [`FakeBehaviour::plan`] says; without an answer, a fixed
+    /// one-node SQLite plan (an ANALYZE gets the estimate and
+    /// [`PlanNote::NoAnalyze`]). Nothing runs, and the transaction state
+    /// never changes.
+    async fn explain(&mut self, sql: &str, analyze: bool) -> Result<RawPlan, DbError> {
+        self.cancel.requested.store(false, Ordering::SeqCst);
+        let text = normalize(sql);
+        lock(&self.server.0.explained).push((text.clone(), analyze));
+        let fixed = || RawPlan {
             format: PlanFormat::SqliteRows,
             text: "2|0|SCAN fake".into(),
             analyzed: false,
@@ -726,11 +764,24 @@ impl Session for FakeSession {
             } else {
                 Vec::new()
             },
-        })
+        };
+        match self.behaviour.plans.get(&text) {
+            None => Ok(fixed()),
+            Some(FakePlan::Plan(raw)) => Ok(raw.clone()),
+            Some(FakePlan::Fail(e)) => Err(e.clone()),
+            Some(FakePlan::UntilCancelled) => {
+                self.until_cancelled().await;
+                Err(DbError::Cancelled)
+            }
+            Some(FakePlan::Gated(gate)) => {
+                gate.notified().await;
+                Ok(fixed())
+            }
+        }
     }
 
-    /// A cancel that reaches the session before `execute` started is wiped
-    /// by `execute` (a statement begins uncancelled), like an interrupt
+    /// A cancel that reaches the session before `execute` (or `explain`)
+    /// started is wiped by it (a statement begins uncancelled), like an interrupt
     /// that comes too early: the worker repeats it.
     fn cancel_retry(&self) -> Option<std::time::Duration> {
         Some(std::time::Duration::from_millis(20))
