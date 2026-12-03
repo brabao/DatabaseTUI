@@ -213,6 +213,7 @@ impl App {
                 focused: editor_focused,
                 search,
                 visual,
+                snippet_ranges: &[],
             },
             text_area,
             &mut tab.view,
@@ -246,6 +247,7 @@ impl App {
                 focused: true,
                 search: None,
                 visual: None,
+                snippet_ranges: &[],
             };
             if let Some(pos) = view.cursor_screen_pos(text_area, &tab.view) {
                 f.set_cursor_position(pos);

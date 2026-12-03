@@ -7,7 +7,7 @@ use std::ops::Range;
 use ratatui::{
     buffer::Buffer as Frame,
     layout::Rect,
-    style::{Color, Style},
+    style::{Color, Modifier, Style},
     widgets::StatefulWidget,
 };
 
@@ -60,6 +60,10 @@ pub struct EditorView<'a> {
     /// Vim's visual selection, drawn as the selection (in place of the
     /// buffer's own).
     pub visual: Option<VisualSpan>,
+    /// Snippet placeholder ranges in buffer chars, each with whether it is
+    /// the active one (see [`SnippetSession::ranges`](crate::editor::SnippetSession::ranges)):
+    /// drawn with a subtle background, the active one underlined.
+    pub snippet_ranges: &'a [(Range<usize>, bool)],
 }
 
 /// Width of the gutter: line-number digits plus one space.
@@ -174,6 +178,7 @@ impl EditorView<'_> {
         let line = self.buf.line(ln);
         let line_start = self.buf.byte_offset(Pos { line: ln, col: 0 });
         let line_chars = line.chars().count();
+        let line_char0 = self.buf.char_index(Pos { line: ln, col: 0 });
         let sel = self.selected_cols(ln, line_chars);
         let left = state.left_col;
         let right = left + text_w;
@@ -191,11 +196,23 @@ impl EditorView<'_> {
                 Some(_) => Some(self.theme.search_bg),
                 None => line_bg,
             };
-            let st = Style::default().fg(fg);
-            match bg {
-                Some(bg) => st.bg(bg),
-                None => st,
+            let placeholder = self
+                .snippet_ranges
+                .iter()
+                .find(|(r, _)| r.contains(&(line_char0 + col)));
+            let bg = match (bg, placeholder) {
+                (Some(bg), _) if hit.is_some() || selected => Some(bg),
+                (_, Some(_)) => Some(self.theme.placeholder_bg),
+                (bg, None) => bg,
+            };
+            let mut st = Style::default().fg(fg);
+            if let Some(bg) = bg {
+                st = st.bg(bg);
             }
+            if placeholder.is_some_and(|(_, active)| *active) {
+                st = st.add_modifier(Modifier::UNDERLINED);
+            }
+            st
         };
         for (col, ch) in line.chars().enumerate() {
             let len = ch.len_utf8();
@@ -362,11 +379,55 @@ mod tests {
                 focused: true,
                 search,
                 visual: None,
+                snippet_ranges: &[],
             };
             f.render_stateful_widget(view, f.area(), state);
         })
         .unwrap();
         term
+    }
+
+    #[test]
+    fn snippet_placeholders_highlighted() {
+        let b = Buffer::from_text("select a, b\nfrom t");
+        let theme = Theme::default();
+        let ranges = [(7..8, true), (10..11, false)];
+        let mut frame = Frame::empty(Rect::new(0, 0, 24, 2));
+        let view = EditorView {
+            buf: &b,
+            dialect: Dialect::Generic,
+            theme: &theme,
+            focused: true,
+            search: None,
+            visual: None,
+            snippet_ranges: &ranges,
+        };
+        view.render(frame.area, &mut frame, &mut EditorViewState::default());
+        // Gutter is "1 " (2 cells): char 7 is `a` at x = 9, char 10 is `b`.
+        let active = &frame[(9, 0)];
+        assert_eq!(active.symbol(), "a");
+        assert_eq!(active.bg, theme.placeholder_bg);
+        assert!(active.modifier.contains(Modifier::UNDERLINED));
+        let other = &frame[(12, 0)];
+        assert_eq!(other.symbol(), "b");
+        assert_eq!(other.bg, theme.placeholder_bg);
+        assert!(!other.modifier.contains(Modifier::UNDERLINED));
+        assert_ne!(frame[(10, 0)].bg, theme.placeholder_bg);
+        let mut term = Terminal::new(TestBackend::new(24, 2)).unwrap();
+        term.draw(|f| {
+            let view = EditorView {
+                buf: &b,
+                dialect: Dialect::Generic,
+                theme: &theme,
+                focused: true,
+                search: None,
+                visual: None,
+                snippet_ranges: &ranges,
+            };
+            f.render_stateful_widget(view, f.area(), &mut EditorViewState::default());
+        })
+        .unwrap();
+        insta::assert_snapshot!(term.backend());
     }
 
     #[test]
@@ -487,6 +548,7 @@ mod tests {
             focused: true,
             search: None,
             visual: None,
+            snippet_ranges: &[],
         };
         let (x, y) = view
             .cursor_screen_pos(Rect::new(0, 0, 20, 3), &st)
@@ -522,6 +584,7 @@ mod tests {
             focused: true,
             search: None,
             visual: None,
+            snippet_ranges: &[],
         };
         let st = EditorViewState::default();
         let area = Rect::new(3, 2, 30, 5);
@@ -546,6 +609,7 @@ mod tests {
             focused: true,
             search: None,
             visual: None,
+            snippet_ranges: &[],
         };
         assert_eq!(
             view.cursor_screen_pos(Rect::new(0, 0, 20, 3), &st),
@@ -590,6 +654,7 @@ mod tests {
             focused: true,
             search: None,
             visual: None,
+            snippet_ranges: &[],
         };
         for left in 0..12 {
             for text_w in 1..8 {
@@ -652,6 +717,7 @@ mod tests {
             focused: true,
             search: None,
             visual: None,
+            snippet_ranges: &[],
         };
         view.render(buf.area, &mut buf, &mut st);
         assert_eq!(buf[(2, 0)].symbol(), "東");
@@ -680,6 +746,7 @@ mod tests {
                 focused: true,
                 search: None,
                 visual: Some(span),
+                snippet_ranges: &[],
             };
             view.render(frame.area, &mut frame, &mut EditorViewState::default());
             (0..3)
