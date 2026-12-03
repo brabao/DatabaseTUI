@@ -1,0 +1,8 @@
+-> Nested loop inner join  (cost=489 rows=200) (actual time=0.626..0.758 rows=200 loops=1)
+    -> Sort: big.s DESC  (cost=319..319 rows=200) (actual time=0.619..0.627 rows=200 loops=1)
+        -> Table scan on big  (cost=141..146 rows=200) (actual time=0.552..0.568 rows=200 loops=1)
+            -> Materialize CTE big  (cost=141..141 rows=200) (actual time=0.55..0.55 rows=200 loops=1)
+                -> Filter: (sum(orders.total) > 500)  (cost=121 rows=200) (actual time=0.106..0.519 rows=200 loops=1)
+                    -> Group aggregate: sum(orders.total)  (cost=121 rows=200) (actual time=0.104..0.502 rows=200 loops=1)
+                        -> Index scan on orders using orders_customer_idx  (cost=60.8 rows=600) (actual time=0.0969..0.444 rows=600 loops=1)
+    -> Single-row index lookup on c using PRIMARY (id=big.customer_id)  (cost=0.25 rows=1) (actual time=488e-6..513e-6 rows=1 loops=200)

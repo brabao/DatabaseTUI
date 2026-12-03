@@ -1,0 +1,63 @@
+{
+  "query_block": {
+    "union_result": {
+      "table_name": "<union1,2>",
+      "access_type": "ALL",
+      "r_loops": 1,
+      "r_rows": 170,
+      "query_specifications": [
+        {
+          "query_block": {
+            "select_id": 1,
+            "r_loops": 1,
+            "r_total_time_ms": 0.067,
+            "table": {
+              "table_name": "customers",
+              "access_type": "ALL",
+              "r_loops": 1,
+              "rows": 200,
+              "r_rows": 200,
+              "r_table_time_ms": 0.034,
+              "r_other_time_ms": 0.029,
+              "r_engine_stats": {
+                "pages_accessed": 1
+              },
+              "filtered": 100,
+              "r_filtered": 25,
+              "attached_condition": "customers.country = 'BR'"
+            }
+          }
+        },
+        {
+          "query_block": {
+            "select_id": 2,
+            "operation": "UNION",
+            "r_loops": 1,
+            "r_total_time_ms": 0.043,
+            "table": {
+              "table_name": "orders",
+              "access_type": "ref",
+              "possible_keys": ["orders_status_idx"],
+              "key": "orders_status_idx",
+              "key_length": "42",
+              "used_key_parts": ["status"],
+              "ref": ["const"],
+              "r_loops": 1,
+              "rows": 120,
+              "r_rows": 120,
+              "r_table_time_ms": 0.023,
+              "r_other_time_ms": 0.019,
+              "r_engine_stats": {
+                "pages_accessed": 1
+              },
+              "filtered": 100,
+              "r_filtered": 100,
+              "attached_condition": "orders.`status` = 'open'",
+              "using_index": true
+            }
+          }
+        }
+      ]
+    }
+  }
+}

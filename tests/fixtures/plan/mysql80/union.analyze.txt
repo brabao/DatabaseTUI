@@ -1,0 +1,5 @@
+-> Table scan on <union temporary>  (cost=46.7..50.9 rows=140) (actual time=0.12..0.135 rows=170 loops=1)
+    -> Union materialize with deduplication  (cost=46.7..46.7 rows=140) (actual time=0.119..0.119 rows=170 loops=1)
+        -> Filter: (customers.country = 'BR')  (cost=20.2 rows=20) (actual time=0.0268..0.0628 rows=50 loops=1)
+            -> Table scan on customers  (cost=20.2 rows=200) (actual time=0.0228..0.0495 rows=200 loops=1)
+        -> Covering index lookup on orders using orders_status_idx (status='open')  (cost=12.4 rows=120) (actual time=0.0149..0.0252 rows=120 loops=1)

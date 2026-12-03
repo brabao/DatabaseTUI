@@ -1,0 +1,2 @@
+4|0|SCAN c
+8|0|SEARCH o USING INDEX orders_customer_idx (customer_id=?)

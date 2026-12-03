@@ -1,0 +1,56 @@
+{
+  "query_optimization": {
+    "r_total_time_ms": 0.150855036
+  },
+  "query_block": {
+    "select_id": 1,
+    "cost": 0.6478476,
+    "r_loops": 1,
+    "r_total_time_ms": 0.511887121,
+    "nested_loop": [
+      {
+        "table": {
+          "table_name": "orders",
+          "access_type": "ALL",
+          "possible_keys": ["orders_customer_idx"],
+          "loops": 1,
+          "r_loops": 1,
+          "rows": 600,
+          "r_rows": 600,
+          "cost": 0.1103644,
+          "r_table_time_ms": 0.090998927,
+          "r_other_time_ms": 0.12058556,
+          "r_engine_stats": {
+            "pages_accessed": 3
+          },
+          "filtered": 100,
+          "r_filtered": 100
+        }
+      },
+      {
+        "table": {
+          "table_name": "customers",
+          "access_type": "eq_ref",
+          "possible_keys": ["PRIMARY"],
+          "key": "PRIMARY",
+          "key_length": "4",
+          "used_key_parts": ["id"],
+          "ref": ["dbtui.orders.customer_id"],
+          "loops": 600,
+          "r_loops": 600,
+          "rows": 1,
+          "r_rows": 1,
+          "cost": 0.5374832,
+          "r_table_time_ms": 0.240169039,
+          "r_other_time_ms": 0.039808388,
+          "r_engine_stats": {
+            "pages_accessed": 600
+          },
+          "filtered": 100,
+          "r_filtered": 25,
+          "attached_condition": "customers.country = 'BR'"
+        }
+      }
+    ]
+  }
+}

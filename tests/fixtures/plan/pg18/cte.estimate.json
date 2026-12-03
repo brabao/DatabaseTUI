@@ -1,0 +1,104 @@
+[
+  {
+    "Plan": {
+      "Node Type": "Sort",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Startup Cost": 24.08,
+      "Total Cost": 24.24,
+      "Plan Rows": 67,
+      "Plan Width": 44,
+      "Disabled": false,
+      "Sort Key": ["big.s DESC"],
+      "Plans": [
+        {
+          "Node Type": "Hash Join",
+          "Parent Relationship": "Outer",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Join Type": "Inner",
+          "Startup Cost": 17.51,
+          "Total Cost": 22.04,
+          "Plan Rows": 67,
+          "Plan Width": 44,
+          "Disabled": false,
+          "Inner Unique": true,
+          "Hash Cond": "(c.id = big.customer_id)",
+          "Plans": [
+            {
+              "Node Type": "Seq Scan",
+              "Parent Relationship": "Outer",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Relation Name": "customers",
+              "Alias": "c",
+              "Startup Cost": 0.00,
+              "Total Cost": 4.00,
+              "Plan Rows": 200,
+              "Plan Width": 16,
+              "Disabled": false
+            },
+            {
+              "Node Type": "Hash",
+              "Parent Relationship": "Inner",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Startup Cost": 16.67,
+              "Total Cost": 16.67,
+              "Plan Rows": 67,
+              "Plan Width": 36,
+              "Disabled": false,
+              "Plans": [
+                {
+                  "Node Type": "Subquery Scan",
+                  "Parent Relationship": "Outer",
+                  "Parallel Aware": false,
+                  "Async Capable": false,
+                  "Alias": "big",
+                  "Startup Cost": 13.00,
+                  "Total Cost": 16.67,
+                  "Plan Rows": 67,
+                  "Plan Width": 36,
+                  "Disabled": false,
+                  "Plans": [
+                    {
+                      "Node Type": "Aggregate",
+                      "Strategy": "Hashed",
+                      "Partial Mode": "Simple",
+                      "Parent Relationship": "Subquery",
+                      "Parallel Aware": false,
+                      "Async Capable": false,
+                      "Startup Cost": 13.00,
+                      "Total Cost": 16.00,
+                      "Plan Rows": 67,
+                      "Plan Width": 36,
+                      "Disabled": false,
+                      "Group Key": ["orders.customer_id"],
+                      "Filter": "(sum(orders.total) > '500'::numeric)",
+                      "Planned Partitions": 0,
+                      "Plans": [
+                        {
+                          "Node Type": "Seq Scan",
+                          "Parent Relationship": "Outer",
+                          "Parallel Aware": false,
+                          "Async Capable": false,
+                          "Relation Name": "orders",
+                          "Alias": "orders",
+                          "Startup Cost": 0.00,
+                          "Total Cost": 10.00,
+                          "Plan Rows": 600,
+                          "Plan Width": 11,
+                          "Disabled": false
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+]

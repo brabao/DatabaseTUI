@@ -1,0 +1,64 @@
+{
+  "query_block": {
+    "select_id": 1,
+    "cost": 1.066755858,
+    "nested_loop": [
+      {
+        "read_sorted_file": {
+          "filesort": {
+            "sort_key": "big.s desc",
+            "table": {
+              "table_name": "<derived2>",
+              "access_type": "ALL",
+              "loops": 1,
+              "rows": 200,
+              "cost": 0.757413651,
+              "filtered": 100,
+              "attached_condition": "big.s > 500",
+              "materialized": {
+                "query_block": {
+                  "select_id": 2,
+                  "cost": 0.008982514,
+                  "having_condition": "s > 500",
+                  "filesort": {
+                    "sort_key": "orders.customer_id",
+                    "temporary_table": {
+                      "nested_loop": [
+                        {
+                          "table": {
+                            "table_name": "orders",
+                            "access_type": "ALL",
+                            "possible_keys": ["orders_customer_idx"],
+                            "loops": 1,
+                            "rows": 600,
+                            "cost": 0.1103644,
+                            "filtered": 100
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      {
+        "table": {
+          "table_name": "c",
+          "access_type": "eq_ref",
+          "possible_keys": ["PRIMARY"],
+          "key": "PRIMARY",
+          "key_length": "4",
+          "used_key_parts": ["id"],
+          "ref": ["big.customer_id"],
+          "loops": 200,
+          "rows": 1,
+          "cost": 0.1797072,
+          "filtered": 100
+        }
+      }
+    ]
+  }
+}

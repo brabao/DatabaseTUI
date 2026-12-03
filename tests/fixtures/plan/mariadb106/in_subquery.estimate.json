@@ -1,0 +1,24 @@
+{
+  "query_block": {
+    "select_id": 1,
+    "table": {
+      "table_name": "customers",
+      "access_type": "ALL",
+      "possible_keys": ["PRIMARY"],
+      "rows": 200,
+      "filtered": 100,
+      "attached_condition": "customers.country = 'BR'"
+    },
+    "table": {
+      "table_name": "orders",
+      "access_type": "ref",
+      "possible_keys": ["orders_customer_idx"],
+      "key": "orders_customer_idx",
+      "key_length": "4",
+      "used_key_parts": ["customer_id"],
+      "ref": ["dbtui.customers.id"],
+      "rows": 1,
+      "filtered": 100
+    }
+  }
+}

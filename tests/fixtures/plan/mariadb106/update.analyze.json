@@ -1,0 +1,50 @@
+{
+  "query_block": {
+    "select_id": 1,
+    "r_total_time_ms": 0.688,
+    "table": {
+      "update": 1,
+      "table_name": "orders",
+      "access_type": "index",
+      "possible_keys": ["orders_status_idx"],
+      "key": "PRIMARY",
+      "key_length": "",
+      "used_key_parts": ["id"],
+      "rows": 600,
+      "r_rows": 600,
+      "r_filtered": 5,
+      "r_total_time_ms": 0.295,
+      "r_engine_stats": {
+        "pages_accessed": 196,
+        "pages_updated": 123
+      },
+      "attached_condition": "<in_optimizer>(orders.customer_id,<exists>(subquery#2)) and orders.`status` = 'open'"
+    },
+    "subqueries": [
+      {
+        "query_block": {
+          "select_id": 2,
+          "table": {
+            "table_name": "customers",
+            "access_type": "unique_subquery",
+            "possible_keys": ["PRIMARY"],
+            "key": "PRIMARY",
+            "key_length": "4",
+            "used_key_parts": ["id"],
+            "ref": ["func"],
+            "r_loops": 0,
+            "rows": 1,
+            "r_rows": null,
+            "r_table_time_ms": 0.262,
+            "r_other_time_ms": 0.053,
+            "r_engine_stats": {
+              "pages_accessed": 600
+            },
+            "filtered": 100,
+            "r_filtered": null
+          }
+        }
+      }
+    ]
+  }
+}

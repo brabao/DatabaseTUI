@@ -1,0 +1,6 @@
+-> Update orders (buffered)
+    -> Nested loop inner join  (cost=41.3 rows=12)
+        -> Filter: (customers.country = 'BR')  (cost=20.2 rows=20)
+            -> Table scan on customers  (cost=20.2 rows=200)
+        -> Filter: (orders.`status` = 'open')  (cost=0.753 rows=0.6)
+            -> Index lookup on orders using orders_customer_idx (customer_id=customers.id)  (cost=0.753 rows=3)

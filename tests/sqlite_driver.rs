@@ -825,3 +825,62 @@ async fn search_path_main_and_attached() {
     run(&mut s, "create temp table tt(a int)").await.unwrap();
     assert_eq!(s.search_path().await.unwrap(), ["main", "temp", "aux"]);
 }
+
+/// Captures the `EXPLAIN QUERY PLAN` fixtures of `tests/fixtures/plan/sqlite/`.
+///
+/// Not a test: run it with `scripts/capture-plans.sh sqlite` (or
+/// `cargo test --test sqlite_driver capture_sqlite_plans -- --ignored`).
+/// It loads the shared schema and data into a temporary file, then writes
+/// each query's plan rows as `id|parent|detail` lines. SQLite has no ANALYZE
+/// form, so only `.estimate.txt` files are written.
+#[tokio::test]
+#[ignore = "regenerates tests/fixtures/plan/sqlite; run through scripts/capture-plans.sh"]
+async fn capture_sqlite_plans() {
+    use sqlx::Row;
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/plan");
+    let dir = TempDir::new().unwrap();
+    let mut conn = SqliteConnectOptions::new()
+        .filename(dir.path().join("plans.db"))
+        .create_if_missing(true)
+        .connect()
+        .await
+        .unwrap();
+    for file in ["schema.sql", "data.sqlite.sql"] {
+        let sql = std::fs::read_to_string(root.join(file)).unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    let out = root.join("sqlite");
+    std::fs::create_dir_all(&out).unwrap();
+    for name in [
+        "join",
+        "aggregate_sort",
+        "subquery",
+        "cte",
+        "union",
+        "in_subquery",
+        "update",
+    ] {
+        let sql =
+            std::fs::read_to_string(root.join("queries").join(format!("{name}.sql"))).unwrap();
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+        let lines: Vec<String> = rows
+            .iter()
+            .map(|r| {
+                format!(
+                    "{}|{}|{}",
+                    r.get::<i64, _>("id"),
+                    r.get::<i64, _>("parent"),
+                    r.get::<String, _>("detail")
+                )
+            })
+            .collect();
+        std::fs::write(out.join(format!("{name}.estimate.txt")), lines.join("\n")).unwrap();
+    }
+}

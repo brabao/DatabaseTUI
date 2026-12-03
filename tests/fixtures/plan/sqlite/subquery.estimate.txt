@@ -1,0 +1,3 @@
+2|0|SCAN c
+5|0|CORRELATED SCALAR SUBQUERY 1
+11|5|SEARCH o USING INDEX orders_customer_idx (customer_id=?)

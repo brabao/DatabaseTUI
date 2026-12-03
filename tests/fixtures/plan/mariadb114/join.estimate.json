@@ -1,0 +1,36 @@
+{
+  "query_block": {
+    "select_id": 1,
+    "cost": 0.2185164,
+    "nested_loop": [
+      {
+        "table": {
+          "table_name": "o",
+          "access_type": "ALL",
+          "possible_keys": ["orders_customer_idx", "orders_status_idx"],
+          "loops": 1,
+          "rows": 600,
+          "cost": 0.1103644,
+          "filtered": 20,
+          "attached_condition": "o.`status` = 'open'"
+        }
+      },
+      {
+        "table": {
+          "table_name": "c",
+          "access_type": "eq_ref",
+          "possible_keys": ["PRIMARY"],
+          "key": "PRIMARY",
+          "key_length": "4",
+          "used_key_parts": ["id"],
+          "ref": ["dbtui.o.customer_id"],
+          "loops": 120,
+          "rows": 1,
+          "cost": 0.108152,
+          "filtered": 100,
+          "attached_condition": "c.country = 'BR'"
+        }
+      }
+    ]
+  }
+}

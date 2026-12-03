@@ -1,0 +1,5 @@
+2|0|CO-ROUTINE big
+9|2|SCAN orders USING INDEX orders_customer_idx
+44|0|SCAN big
+49|0|SEARCH c USING INDEX sqlite_autoindex_customers_1 (id=?)
+61|0|USE TEMP B-TREE FOR ORDER BY
