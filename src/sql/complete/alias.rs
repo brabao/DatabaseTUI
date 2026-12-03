@@ -1,0 +1,168 @@
+//! Aliases generated for the tables of suggested JOIN clauses.
+//!
+//! An alias is made of the initials of the table name's words, in
+//! lowercase ASCII, so it never needs quotes: `order_items` → `oi`,
+//! `customerAddress` → `ca`.
+
+use crate::sql::is_keyword;
+
+/// The alias of a name without any word that starts with an ASCII letter
+/// (`2020`, `ação`): `t`, for "table".
+const FALLBACK: &str = "t";
+
+/// An alias for `table`: the initials of its words, lowercased.
+///
+/// Words are separated by `_`, spaces (any character other than a letter or
+/// digit) and camelCase transitions (`HTTPRequest` is `HTTP` and
+/// `Request`); words that do not start with an ASCII letter give no initial.
+/// While the alias collides, without case, with a name in `taken` or with a
+/// reserved word of the lexer, the next letters of the last word are
+/// appended one by one (`customers` with `c` taken → `cu`, then `cus`, …);
+/// once they run out, a number from 2 follows the initials (`t` → `t2`).
+pub fn generate(table: &str, taken: &[&str]) -> String {
+    let words = words(table);
+    let base = initials(&words);
+    let mut alias = base.clone();
+    if is_free(&alias, taken) {
+        return alias;
+    }
+    // Every word starts with an ASCII letter (see `words`): byte 1 is the
+    // second character.
+    let rest = words.last().map_or("", |w| &w[1..]);
+    for c in rest.chars().filter(char::is_ascii_alphabetic) {
+        alias.push(c.to_ascii_lowercase());
+        if is_free(&alias, taken) {
+            return alias;
+        }
+    }
+    numbered(&base, taken)
+}
+
+/// An alias for one more reference to `table`, which the statement already
+/// names (a self-join): the initials, else the initials with a number from
+/// 2 (`employees` with `e` taken → `e2`), as two references to one table
+/// read best.
+///
+/// The initials are those of [`generate`] with nothing taken, so they are
+/// never a reserved word.
+pub fn generate_numbered(table: &str, taken: &[&str]) -> String {
+    let base = generate(table, &[]);
+    if is_free(&base, taken) {
+        return base;
+    }
+    numbered(&base, taken)
+}
+
+/// `base` followed by the first number from 2 that makes it free.
+fn numbered(base: &str, taken: &[&str]) -> String {
+    let mut n: u64 = 2;
+    loop {
+        let alias = format!("{base}{n}");
+        // Terminates: `taken` is finite and each number is a new alias.
+        if is_free(&alias, taken) {
+            return alias;
+        }
+        n += 1;
+    }
+}
+
+/// Whether `alias` is neither a reserved word nor, without case, in
+/// `taken`.
+fn is_free(alias: &str, taken: &[&str]) -> bool {
+    !is_keyword(alias) && !taken.iter().any(|t| t.eq_ignore_ascii_case(alias))
+}
+
+/// The initials of `words`, lowercased, or [`FALLBACK`] when there are none.
+fn initials(words: &[&str]) -> String {
+    let s: String = words
+        .iter()
+        .filter_map(|w| w.chars().next())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if s.is_empty() {
+        FALLBACK.to_string()
+    } else {
+        s
+    }
+}
+
+/// The words of `name` that start with an ASCII letter, split at characters
+/// other than letters and digits and at camelCase transitions.
+fn words(name: &str) -> Vec<&str> {
+    let chars: Vec<(usize, char)> = name.char_indices().collect();
+    let mut words = Vec::new();
+    let mut start: Option<usize> = None;
+    for (i, &(at, c)) in chars.iter().enumerate() {
+        if !c.is_alphanumeric() {
+            if let Some(s) = start.take() {
+                words.push(&name[s..at]);
+            }
+            continue;
+        }
+        let prev = i.checked_sub(1).map(|p| chars[p].1);
+        let next = chars.get(i + 1).map(|&(_, n)| n);
+        let camel = c.is_uppercase()
+            && match prev {
+                Some(p) if p.is_lowercase() || p.is_numeric() => true,
+                Some(p) if p.is_uppercase() => next.is_some_and(char::is_lowercase),
+                _ => false,
+            };
+        match start {
+            Some(s) if camel => {
+                words.push(&name[s..at]);
+                start = Some(at);
+            }
+            Some(_) => {}
+            None => start = Some(at),
+        }
+    }
+    if let Some(s) = start {
+        words.push(&name[s..]);
+    }
+    words.retain(|w| w.starts_with(|c: char| c.is_ascii_alphabetic()));
+    words
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initials_and_collisions() {
+        assert_eq!(generate("order_items", &[]), "oi");
+        assert_eq!(generate("customerAddress", &[]), "ca");
+        assert_eq!(generate("Customer", &[]), "c");
+        assert_eq!(generate("customers", &["c"]), "cu");
+        // Taken aliases are compared without case.
+        assert_eq!(generate("customers", &["C", "CU"]), "cus");
+        assert_eq!(generate("t", &["t"]), "t2");
+        assert_eq!(generate("t", &["t", "T2"]), "t3");
+        let a = generate("on_hold", &["oh"]);
+        assert_ne!(a, "oh");
+        assert_ne!(a, "on");
+        assert_eq!(a, "oho");
+        // Reserved words are never generated: `is`, `as`, `on`.
+        assert_eq!(generate("in_stock", &[]), "ist");
+        assert_eq!(generate("app_settings", &[]), "ase");
+        assert_eq!(generate("on", &[]), "o");
+    }
+
+    #[test]
+    fn word_boundaries() {
+        assert_eq!(generate("order items", &[]), "oi");
+        assert_eq!(generate("HTTPRequest_log", &[]), "hrl");
+        assert_eq!(generate("ORDERS", &[]), "o");
+        // Words that do not start with an ASCII letter give no initial.
+        assert_eq!(generate("sales_2020", &[]), "s");
+        assert_eq!(generate("2020", &[]), "t");
+        assert_eq!(generate("", &[]), "t");
+    }
+
+    #[test]
+    fn numbered_for_repeated_tables() {
+        assert_eq!(generate_numbered("employees", &["e", "employees"]), "e2");
+        assert_eq!(generate_numbered("employees", &["e", "e2"]), "e3");
+        assert_eq!(generate_numbered("employees", &["emp"]), "e");
+        assert_eq!(generate_numbered("in_stock", &["ist"]), "ist2");
+    }
+}
