@@ -1,6 +1,7 @@
 //! Tolerant SQL lexing and statement boundaries for highlighting and
 //! "run statement under cursor".
 
+pub mod complete;
 mod lexer;
 pub mod safety;
 mod statement;
