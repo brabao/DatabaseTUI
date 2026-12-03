@@ -1,0 +1,527 @@
+//! Query plans: a neutral tree built from each database's `EXPLAIN` output,
+//! plus the metrics the Plan tab shows (own time and cost, share, the hottest
+//! node and misestimated row counts).
+//!
+//! The module is pure: no UI, no I/O and no i18n. A driver returns a
+//! [`RawPlan`] (the text the server sent and its format), and [`parse`] turns
+//! it into a [`Plan`]. Parsing never fails: an unreadable plan keeps its raw
+//! text and carries [`PlanNote::Unreadable`].
+
+mod postgres;
+
+/// The text form a driver received a plan in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanFormat {
+    /// PostgreSQL `EXPLAIN (FORMAT JSON)`.
+    PostgresJson,
+    /// MySQL `EXPLAIN FORMAT=TREE` / `EXPLAIN ANALYZE` text.
+    MysqlTree,
+    /// MySQL `EXPLAIN FORMAT=JSON` (servers without `FORMAT=TREE`): text only.
+    MysqlJson,
+    /// MariaDB `EXPLAIN FORMAT=JSON` / `ANALYZE FORMAT=JSON`.
+    MariadbJson,
+    /// SQLite `EXPLAIN QUERY PLAN` rows, one `id|parent|detail` per line.
+    SqliteRows,
+}
+
+/// A remark about a plan. The UI translates it; this module knows no text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanNote {
+    /// ANALYZE was asked for, but the database cannot measure this plan.
+    NoAnalyze,
+    /// The server has no tree form of the plan: only the raw text is shown.
+    NoTree,
+    /// The converter could not read the plan: only the raw text is shown.
+    Unreadable,
+}
+
+/// A plan exactly as the database returned it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawPlan {
+    /// How `text` is encoded.
+    pub format: PlanFormat,
+    /// The server's output, shown as the raw text of the plan.
+    pub text: String,
+    /// Whether the plan was produced by an ANALYZE run.
+    pub analyzed: bool,
+    /// Remarks the driver already knows about (for example [`PlanNote::NoAnalyze`]).
+    pub notes: Vec<PlanNote>,
+}
+
+/// A converted plan: a tree of [`PlanNode`]s plus its totals and raw text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Plan {
+    /// The top-level nodes; usually one.
+    pub roots: Vec<PlanNode>,
+    /// Whether measured numbers are present.
+    pub analyzed: bool,
+    /// Planning time in milliseconds, when the database reports it.
+    pub planning_ms: Option<f64>,
+    /// Execution time in milliseconds, when the database reports it.
+    pub execution_ms: Option<f64>,
+    /// What the database returned, for the raw text view.
+    pub raw: RawPlan,
+    /// Remarks about the plan: the driver's ones plus the converter's.
+    pub notes: Vec<PlanNote>,
+}
+
+/// One operation of a plan.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanNode {
+    /// What the node does, for example `"Hash Join (Inner)"`.
+    pub operation: String,
+    /// The table or index it reads, with its alias, for example `"orders o"`.
+    pub object: Option<String>,
+    /// The planner's cost, in the database's own unit.
+    pub cost: Option<Cost>,
+    /// Estimated rows per loop.
+    pub est_rows: Option<f64>,
+    /// Measured numbers; only after ANALYZE.
+    pub actual: Option<Actual>,
+    /// Every other attribute, in the database's order, values as text.
+    pub props: Vec<(String, String)>,
+    /// Child operations.
+    pub children: Vec<PlanNode>,
+}
+
+/// A planner cost, in the database's own unit (never converted).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cost {
+    /// Cost before the first row, when the database reports it.
+    pub startup: Option<f64>,
+    /// Cost of the whole node, children included.
+    pub total: f64,
+}
+
+/// Numbers measured by ANALYZE.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Actual {
+    /// Rows per loop, as the databases report them.
+    pub rows: f64,
+    /// How many times the node ran.
+    pub loops: u64,
+    /// Total time of the node in milliseconds, across all loops.
+    pub total_ms: Option<f64>,
+}
+
+/// A converter's result, before [`parse`] wraps it into a [`Plan`].
+struct Converted {
+    roots: Vec<PlanNode>,
+    planning_ms: Option<f64>,
+    execution_ms: Option<f64>,
+}
+
+/// From this ratio between estimated and actual rows on, a node is
+/// misestimated.
+const MISESTIMATE_FACTOR: f64 = 10.0;
+
+/// Converts a raw plan into a tree. Never fails: an unreadable plan gives no
+/// roots, keeps the raw text and adds [`PlanNote::Unreadable`].
+///
+/// `analyzed` is true when the tree carries measured numbers; for an
+/// unreadable plan it falls back to [`RawPlan::analyzed`], since the raw text
+/// then holds them.
+pub fn parse(raw: RawPlan) -> Plan {
+    let converted = match raw.format {
+        PlanFormat::PostgresJson => postgres::convert(&raw.text),
+        // Converted by later tasks; until then only the raw text is shown.
+        PlanFormat::MysqlTree
+        | PlanFormat::MysqlJson
+        | PlanFormat::MariadbJson
+        | PlanFormat::SqliteRows => None,
+    };
+    let mut notes = raw.notes.clone();
+    match converted {
+        Some(c) => Plan {
+            analyzed: any_node(&c.roots, &|n| n.actual.is_some()),
+            roots: c.roots,
+            planning_ms: c.planning_ms,
+            execution_ms: c.execution_ms,
+            raw,
+            notes,
+        },
+        None => {
+            if !notes.contains(&PlanNote::Unreadable) {
+                notes.push(PlanNote::Unreadable);
+            }
+            Plan {
+                roots: Vec::new(),
+                analyzed: raw.analyzed,
+                planning_ms: None,
+                execution_ms: None,
+                raw,
+                notes,
+            }
+        }
+    }
+}
+
+/// Whether `pred` holds for any node of the trees under `nodes`.
+fn any_node(nodes: &[PlanNode], pred: &dyn Fn(&PlanNode) -> bool) -> bool {
+    nodes.iter().any(|n| pred(n) || any_node(&n.children, pred))
+}
+
+/// A JSON value as the text shown in [`PlanNode::props`]: strings without
+/// quotes, numbers and booleans as written, arrays and objects as compact JSON.
+fn json_text(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+impl PlanNode {
+    /// Time spent in this node alone: its total time minus its children's,
+    /// never below 0 (databases round). `None` without a measured time.
+    pub fn self_ms(&self) -> Option<f64> {
+        let total = self.actual?.total_ms?;
+        let children: f64 = self
+            .children
+            .iter()
+            .filter_map(|c| c.actual.and_then(|a| a.total_ms))
+            .sum();
+        Some((total - children).max(0.0))
+    }
+
+    /// Cost of this node alone: its total cost minus its children's, never
+    /// below 0. `None` without a cost.
+    pub fn self_cost(&self) -> Option<f64> {
+        let total = self.cost?.total;
+        let children: f64 = self
+            .children
+            .iter()
+            .filter_map(|c| c.cost.map(|c| c.total))
+            .sum();
+        Some((total - children).max(0.0))
+    }
+
+    /// Whether estimated and actual rows per loop differ by 10× or more (the
+    /// smaller side counts as at least 1). Always `false` without ANALYZE.
+    pub fn misestimated(&self) -> bool {
+        let (Some(est), Some(actual)) = (self.est_rows, self.actual) else {
+            return false;
+        };
+        let (low, high) = if est < actual.rows {
+            (est, actual.rows)
+        } else {
+            (actual.rows, est)
+        };
+        high / low.max(1.0) >= MISESTIMATE_FACTOR
+    }
+}
+
+/// Which own number ranks the nodes of a plan.
+#[derive(Clone, Copy)]
+enum Metric {
+    /// [`PlanNode::self_ms`]: the plan has measured times.
+    Time,
+    /// [`PlanNode::self_cost`]: estimates only.
+    Cost,
+}
+
+impl Metric {
+    fn of(self, node: &PlanNode) -> Option<f64> {
+        match self {
+            Metric::Time => node.self_ms(),
+            Metric::Cost => node.self_cost(),
+        }
+    }
+}
+
+impl Plan {
+    /// Index path from [`Plan::roots`] to the node with the largest own time
+    /// (with measured times) or own cost (without). On a tie the first node in
+    /// tree order wins. `None` when no node has either number.
+    pub fn hottest(&self) -> Option<Vec<usize>> {
+        fn walk(
+            nodes: &[PlanNode],
+            metric: Metric,
+            path: &mut Vec<usize>,
+            best: &mut Option<(f64, Vec<usize>)>,
+        ) {
+            for (i, node) in nodes.iter().enumerate() {
+                path.push(i);
+                if let Some(value) = metric.of(node) {
+                    if best.as_ref().is_none_or(|(top, _)| value > *top) {
+                        *best = Some((value, path.clone()));
+                    }
+                }
+                walk(&node.children, metric, path, best);
+                path.pop();
+            }
+        }
+        let metric = self.metric()?;
+        let mut best = None;
+        walk(&self.roots, metric, &mut Vec::new(), &mut best);
+        best.map(|(_, path)| path)
+    }
+
+    /// The fraction (0 to 1) of the plan's own time (or own cost, without
+    /// measured times) that `node` accounts for. `None` when the node has no
+    /// such number or the plan's total is 0.
+    pub fn share(&self, node: &PlanNode) -> Option<f64> {
+        fn sum(nodes: &[PlanNode], metric: Metric) -> f64 {
+            nodes
+                .iter()
+                .map(|n| metric.of(n).unwrap_or(0.0) + sum(&n.children, metric))
+                .sum()
+        }
+        let metric = self.metric()?;
+        let own = metric.of(node)?;
+        let total = sum(&self.roots, metric);
+        (total > 0.0).then(|| own / total)
+    }
+
+    /// The node at `path` (indices from [`Plan::roots`] down).
+    pub fn node(&self, path: &[usize]) -> Option<&PlanNode> {
+        let (first, rest) = path.split_first()?;
+        rest.iter()
+            .try_fold(self.roots.get(*first)?, |node, &i| node.children.get(i))
+    }
+
+    /// Measured time when any node has it, else cost, else nothing.
+    fn metric(&self) -> Option<Metric> {
+        if any_node(&self.roots, &|n| n.self_ms().is_some()) {
+            Some(Metric::Time)
+        } else if any_node(&self.roots, &|n| n.self_cost().is_some()) {
+            Some(Metric::Cost)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn leaf(op: &str) -> PlanNode {
+        PlanNode {
+            operation: op.into(),
+            object: None,
+            cost: None,
+            est_rows: None,
+            actual: None,
+            props: Vec::new(),
+            children: Vec::new(),
+        }
+    }
+
+    fn timed(op: &str, ms: f64, children: Vec<PlanNode>) -> PlanNode {
+        PlanNode {
+            actual: Some(Actual {
+                rows: 1.0,
+                loops: 1,
+                total_ms: Some(ms),
+            }),
+            children,
+            ..leaf(op)
+        }
+    }
+
+    fn costed(op: &str, total: f64, children: Vec<PlanNode>) -> PlanNode {
+        PlanNode {
+            cost: Some(Cost {
+                startup: None,
+                total,
+            }),
+            children,
+            ..leaf(op)
+        }
+    }
+
+    fn plan_of(roots: Vec<PlanNode>) -> Plan {
+        Plan {
+            roots,
+            analyzed: false,
+            planning_ms: None,
+            execution_ms: None,
+            raw: RawPlan {
+                format: PlanFormat::PostgresJson,
+                text: String::new(),
+                analyzed: false,
+                notes: Vec::new(),
+            },
+            notes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn self_metrics() {
+        let node = timed(
+            "parent",
+            10.0,
+            vec![timed("a", 3.0, vec![]), timed("b", 4.0, vec![])],
+        );
+        assert_eq!(node.self_ms(), Some(3.0));
+        assert_eq!(node.children[0].self_ms(), Some(3.0));
+        // A child larger than its parent (rounding) floors at 0.
+        let rounded = timed("parent", 1.0, vec![timed("a", 1.5, vec![])]);
+        assert_eq!(rounded.self_ms(), Some(0.0));
+        assert_eq!(leaf("x").self_ms(), None);
+
+        let node = costed(
+            "parent",
+            10.0,
+            vec![costed("a", 3.0, vec![]), costed("b", 4.0, vec![])],
+        );
+        assert_eq!(node.self_cost(), Some(3.0));
+        let rounded = costed("parent", 1.0, vec![costed("a", 1.5, vec![])]);
+        assert_eq!(rounded.self_cost(), Some(0.0));
+        assert_eq!(leaf("x").self_cost(), None);
+        // Cost alone gives no time.
+        assert_eq!(node.self_ms(), None);
+    }
+
+    #[test]
+    fn hottest_prefers_time_then_cost() {
+        // With measured times, the largest own time wins even when another
+        // node has a larger own cost.
+        let mut slow = timed("slow", 8.0, vec![]);
+        slow.cost = Some(Cost {
+            startup: None,
+            total: 1.0,
+        });
+        let mut pricey = timed("pricey", 1.0, vec![]);
+        pricey.cost = Some(Cost {
+            startup: None,
+            total: 100.0,
+        });
+        let mut root = timed("root", 10.0, vec![pricey, slow]);
+        root.cost = Some(Cost {
+            startup: None,
+            total: 101.0,
+        });
+        let plan = plan_of(vec![root]);
+        assert_eq!(plan.hottest(), Some(vec![0, 1]));
+        assert_eq!(
+            plan.node(&[0, 1]).map(|n| n.operation.as_str()),
+            Some("slow")
+        );
+
+        // Without measured times, the largest own cost wins.
+        let plan = plan_of(vec![costed(
+            "root",
+            12.0,
+            vec![costed("cheap", 2.0, vec![]), costed("dear", 9.0, vec![])],
+        )]);
+        assert_eq!(plan.hottest(), Some(vec![0, 1]));
+
+        // On a tie the first node in tree order wins.
+        let plan = plan_of(vec![timed(
+            "root",
+            9.0,
+            vec![timed("a", 3.0, vec![]), timed("b", 3.0, vec![])],
+        )]);
+        assert_eq!(plan.hottest(), Some(vec![0]));
+        let plan = plan_of(vec![
+            costed("first", 5.0, vec![]),
+            costed("second", 5.0, vec![]),
+        ]);
+        assert_eq!(plan.hottest(), Some(vec![0]));
+
+        // No numbers at all.
+        assert_eq!(plan_of(vec![leaf("x")]).hottest(), None);
+        assert_eq!(plan_of(vec![]).hottest(), None);
+    }
+
+    #[test]
+    fn misestimated_at_tenfold() {
+        let node = |est: f64, real: f64| PlanNode {
+            est_rows: Some(est),
+            actual: Some(Actual {
+                rows: real,
+                loops: 1,
+                total_ms: None,
+            }),
+            ..leaf("n")
+        };
+        assert!(node(10.0, 100.0).misestimated());
+        assert!(!node(10.0, 99.0).misestimated());
+        assert!(node(100.0, 10.0).misestimated());
+        assert!(node(0.0, 10.0).misestimated());
+        assert!(!node(0.0, 9.0).misestimated());
+        let estimate_only = PlanNode {
+            est_rows: Some(10.0),
+            ..leaf("n")
+        };
+        assert!(!estimate_only.misestimated());
+    }
+
+    #[test]
+    fn share_sums_to_one() {
+        fn all<'a>(nodes: &'a [PlanNode], out: &mut Vec<&'a PlanNode>) {
+            for n in nodes {
+                out.push(n);
+                all(&n.children, out);
+            }
+        }
+        let timed_plan = plan_of(vec![timed(
+            "root",
+            10.0,
+            vec![
+                timed("a", 3.0, vec![timed("a1", 1.0, vec![])]),
+                timed("b", 4.0, vec![]),
+            ],
+        )]);
+        let costed_plan = plan_of(vec![
+            costed("r1", 7.0, vec![costed("c", 2.5, vec![])]),
+            costed("r2", 3.0, vec![]),
+        ]);
+        for plan in [timed_plan, costed_plan] {
+            let mut nodes = Vec::new();
+            all(&plan.roots, &mut nodes);
+            let sum: f64 = nodes.iter().map(|n| plan.share(n).unwrap_or(0.0)).sum();
+            assert!((sum - 1.0).abs() < 1e-9, "sum = {sum}");
+        }
+        assert_eq!(plan_of(vec![leaf("x")]).share(&leaf("x")), None);
+    }
+
+    #[test]
+    fn unreadable_falls_back_to_raw() {
+        let raw = RawPlan {
+            format: PlanFormat::PostgresJson,
+            text: "oops".into(),
+            analyzed: false,
+            notes: Vec::new(),
+        };
+        let plan = parse(raw.clone());
+        assert!(plan.roots.is_empty());
+        assert_eq!(plan.notes, vec![PlanNote::Unreadable]);
+        assert_eq!(plan.raw, raw);
+        assert_eq!(plan.raw.text, "oops");
+    }
+
+    #[test]
+    fn driver_notes_are_kept() {
+        let raw = RawPlan {
+            format: PlanFormat::PostgresJson,
+            text: r#"[{"Plan": {"Node Type": "Result"}}]"#.into(),
+            analyzed: false,
+            notes: vec![PlanNote::NoAnalyze],
+        };
+        let plan = parse(raw);
+        assert_eq!(plan.roots.len(), 1);
+        assert_eq!(plan.notes, vec![PlanNote::NoAnalyze]);
+    }
+
+    #[test]
+    fn formats_without_converter_are_unreadable() {
+        for format in [
+            PlanFormat::MysqlTree,
+            PlanFormat::MysqlJson,
+            PlanFormat::MariadbJson,
+            PlanFormat::SqliteRows,
+        ] {
+            let plan = parse(RawPlan {
+                format,
+                text: "whatever".into(),
+                analyzed: false,
+                notes: Vec::new(),
+            });
+            assert!(plan.roots.is_empty());
+            assert_eq!(plan.notes, vec![PlanNote::Unreadable]);
+            assert_eq!(plan.raw.text, "whatever");
+        }
+    }
+}
