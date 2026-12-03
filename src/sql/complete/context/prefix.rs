@@ -33,6 +33,7 @@ fn empty_prefix(cursor: usize) -> Prefix {
         quote: None,
         start: cursor,
         word_end: cursor,
+        closed: false,
         qualifier: Vec::new(),
     }
 }
@@ -81,6 +82,7 @@ pub(super) fn locate(
                     prefix.quote = Some(quote);
                     prefix.start = t.start;
                     prefix.word_end = t.end;
+                    prefix.closed = closed;
                     prefix_tok = Some(t.start);
                     idx.checked_sub(1)
                 }

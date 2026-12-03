@@ -14,8 +14,8 @@ pub mod dialect;
 pub mod joins;
 
 pub use candidates::{
-    complete, render_insertion, Completion, Insertion, Item, ItemKind, KeywordCase, MetaStatus,
-    Request, MAX_ITEMS,
+    complete, render_insertion, replace_range, Completion, Insertion, Item, ItemKind, KeywordCase,
+    MetaStatus, Request, MAX_ITEMS,
 };
 pub use context::{
     analyze, Clause, Context, ContextKind, Cte, DerivedColumn, Prefix, Scope, ScopeTable, Source,

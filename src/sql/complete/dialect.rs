@@ -179,9 +179,55 @@ mod tests {
         // Generic is the union of both.
         assert_eq!(quote_ident("user", Dialect::Generic), "\"user\"");
         assert_eq!(quote_ident("rank", Dialect::Generic), "\"rank\"");
-        // SQLite reserves its own keywords (`glob`, `pragma`).
-        assert_eq!(quote_ident("glob", Dialect::Sqlite), "\"glob\"");
-        assert_eq!(quote_ident("glob", Dialect::Postgres), "glob");
+        // SQLite reserves its own keywords (`autoincrement`, `notnull`)…
+        let lite = Dialect::Sqlite;
+        assert_eq!(quote_ident("autoincrement", lite), "\"autoincrement\"");
+        assert_eq!(
+            quote_ident("autoincrement", Dialect::Postgres),
+            "autoincrement"
+        );
+        assert_eq!(quote_ident("order", lite), "\"order\"");
+        for w in [
+            "select", "from", "where", "table", "group", "notnull", "join", "cast",
+        ] {
+            assert!(is_reserved(w, lite), "{w}");
+        }
+        // … but not those its grammar reads as names (`%fallback ID`).
+        assert_eq!(quote_ident("key", lite), "key");
+        assert_eq!(quote_ident("action", lite), "action");
+        for w in [
+            "key",
+            "action",
+            "first",
+            "last",
+            "query",
+            "plan",
+            "temp",
+            "temporary",
+            "view",
+            "current",
+            "match",
+            "replace",
+            "end",
+            "row",
+            "rows",
+            "range",
+            "offset",
+            "asc",
+            "desc",
+            "do",
+            "no",
+            "glob",
+            "pragma",
+            "if",
+            "with",
+            "column",
+            "materialized",
+        ] {
+            assert!(!is_reserved(w, lite), "{w}");
+        }
+        // MariaDB 10.6+ reserves `offset`: MySQL quotes it too.
+        assert_eq!(quote_ident("offset", Dialect::Mysql), "`offset`");
         // The lexer's keywords that no dialect reserves need no quotes.
         assert_eq!(quote_ident("truncate", Dialect::Postgres), "truncate");
         assert_eq!(quote_ident("key", Dialect::Postgres), "key");

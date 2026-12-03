@@ -35,8 +35,13 @@ pub struct Prefix {
     pub quote: Option<char>,
     /// Byte where the identifier starts, including its opening quote.
     pub start: usize,
-    /// Byte where the identifier ends after the cursor (what `Tab` replaces).
+    /// Byte where the identifier ends after the cursor, including the
+    /// closing quote of a quoted one (see
+    /// [`replace_range`](super::replace_range)).
     pub word_end: usize,
+    /// Whether the quoted identifier has its closing quote after the
+    /// cursor (`"Ped|ido"`, `"Ped|"`, `"Pedido"|`); `false` when unquoted.
+    pub closed: bool,
     /// The qualifier path before the identifier: `a.b.` gives `["a", "b"]`,
     /// without quotes.
     pub qualifier: Vec<String>,

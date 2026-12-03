@@ -1,5 +1,7 @@
 //! The completion list's time budget: at most 5 ms per call on a catalog of
-//! 10 000 tables × 20 columns, in release.
+//! 10 000 tables × 20 columns, in release, whether the column names are
+//! mostly distinct (a number suffix, 3 000 tables per name, plus `id` and
+//! `created_at` everywhere) or all 200 000 distinct.
 //!
 //! Ignored by default; run it with
 //! `cargo test --release --test complete_bench -- --ignored --nocapture`.
@@ -51,8 +53,13 @@ const WORDS: [&str; 10] = [
 ];
 const RUNS: u32 = 50;
 const BUDGET: Duration = Duration::from_millis(5);
+/// Columns of each of the [`WIDE`] wide tables (PostgreSQL's maximum).
+const WIDE_COLUMNS: usize = 1_600;
+/// Wide tables the statement `SELECT | FROM wide0 a, … wide3 d` puts in
+/// scope together.
+const WIDE: usize = 4;
 
-/// Table `i`: `t0001` for 1 (the statement below names it), else a word
+/// Table `i`: `t0001` for 1 (the statements below name it), else a word
 /// and the number, so that prefixes match many tables.
 fn table_name(i: usize) -> String {
     if i == 1 {
@@ -62,14 +69,43 @@ fn table_name(i: usize) -> String {
     }
 }
 
-/// `public` with [`TABLES`] tables of [`COLUMNS`], loaded like the
-/// worker's answers.
-fn catalog() -> (MetadataCache, MetaKey) {
-    let key = MetaKey::new("bench", Some("db"));
-    let mut cache = MetadataCache::default();
+/// How the column names of the catalog repeat.
+#[derive(Debug, Clone, Copy)]
+enum Names {
+    /// `name_17`: each name in about 3 tables, `id` and `created_at` in all.
+    Mostly,
+    /// `name_1234`: every column name distinct.
+    Unique,
+}
+
+/// Column `c` of table `i`.
+fn column_name(names: Names, i: usize, c: usize) -> String {
+    let base = COLUMNS[c];
+    match names {
+        Names::Mostly if matches!(base, "id" | "created_at") => base.to_string(),
+        Names::Mostly => format!("{base}_{}", i % 3000),
+        Names::Unique => format!("{base}_{i}"),
+    }
+}
+
+fn column(name: String, primary_key: bool) -> ColumnInfo {
+    ColumnInfo {
+        name,
+        type_name: "text".to_string(),
+        nullable: true,
+        primary_key,
+        generated: false,
+    }
+}
+
+/// The answers that load `public`: [`TABLES`] tables of 20 columns named
+/// per `names`, and [`WIDE`] tables of [`WIDE_COLUMNS`] columns of their
+/// own.
+fn answers(names: Names) -> Vec<MetadataResponse> {
     let schema = "public".to_string();
-    let names: Vec<String> = (0..TABLES).map(table_name).collect();
-    let tables = names
+    let mut tables: Vec<String> = (0..TABLES).map(table_name).collect();
+    tables.extend((0..WIDE).map(|w| format!("wide{w}")));
+    let infos = tables
         .iter()
         .map(|n| TableInfo {
             schema: schema.clone(),
@@ -78,29 +114,29 @@ fn catalog() -> (MetadataCache, MetaKey) {
             partition_of: None,
         })
         .collect();
-    let columns = names
-        .iter()
-        .map(|n| TableColumns {
-            table: n.clone(),
-            columns: COLUMNS
-                .iter()
-                .map(|c| ColumnInfo {
-                    name: c.to_string(),
-                    type_name: "text".to_string(),
-                    nullable: true,
-                    primary_key: *c == "id",
-                    generated: false,
-                })
+    let mut columns: Vec<TableColumns> = (0..TABLES)
+        .map(|i| TableColumns {
+            table: tables[i].clone(),
+            columns: (0..COLUMNS.len())
+                .map(|c| column(column_name(names, i, c), c == 0))
                 .collect(),
         })
         .collect();
-    let answers = [
+    columns.extend((0..WIDE).map(|w| {
+        TableColumns {
+            table: format!("wide{w}"),
+            columns: (0..WIDE_COLUMNS)
+                .map(|c| column(format!("w{w}_col_{c:04}"), false))
+                .collect(),
+        }
+    }));
+    vec![
         MetadataResponse::Schemas(vec![SchemaInfo {
             name: schema.clone(),
         }]),
         MetadataResponse::Tables {
             schema: schema.clone(),
-            tables,
+            tables: infos,
         },
         MetadataResponse::Columns {
             schema: schema.clone(),
@@ -110,45 +146,94 @@ fn catalog() -> (MetadataCache, MetaKey) {
             schema,
             fks: Vec::new(),
         },
-    ];
+    ]
+}
+
+/// `public` loaded like the worker's answers, and the time the cache took
+/// to store them (its indexes included).
+fn catalog(names: Names) -> (MetadataCache, MetaKey, Duration) {
+    let key = MetaKey::new("bench", Some("db"));
+    let mut cache = MetadataCache::default();
+    let answers = answers(names);
+    let start = Instant::now();
     for answer in answers {
         assert!(cache.apply(&key, 0, answer));
     }
-    (cache, key)
+    (cache, key, start.elapsed())
 }
+
+/// The statements timed; `|` marks the cursor.
+const CONTEXTS: [&str; 6] = [
+    "SELECT * FROM cu|",
+    "SELECT na|",
+    "SELECT cu|",
+    "SELECT xq|",
+    "SELECT o.| FROM t0001 o",
+    "SELECT | FROM wide0 a, wide1 b, wide2 c, wide3 d",
+];
 
 #[test]
 #[ignore = "time budget; run in release with --ignored"]
 fn ten_thousand_tables_under_budget() {
-    let start = Instant::now();
-    let (cache, key) = catalog();
-    eprintln!("catalog built and loaded in {:.3?}", start.elapsed());
-    let path = vec!["public".to_string()];
-    let cat = Catalog::new(&cache, &key, Some(&path));
-    let snippets = SnippetStore::builtin_only();
-    for src in ["SELECT * FROM cu|", "SELECT na|", "SELECT o.| FROM t0001 o"] {
-        let cursor = src.find('|').expect("cursor marked with |");
-        let sql = format!("{}{}", &src[..cursor], &src[cursor + 1..]);
-        let ctx = analyze(&sql, cursor, Dialect::Postgres);
-        let req = Request {
-            context: &ctx,
-            catalog: Some(&cat),
-            snippets: &snippets,
-            dialect: Dialect::Postgres,
-            keyword_case: KeywordCase::Preserve,
-            manual: false,
-        };
-        let items = complete(&req).items.len();
-        assert!(items > 0, "{src}: no items");
-        let start = Instant::now();
-        for _ in 0..RUNS {
-            black_box(complete(black_box(&req)));
+    let mut over = Vec::new();
+    for names in [Names::Mostly, Names::Unique] {
+        let (cache, key, load) = catalog(names);
+        eprintln!("{names:?}: answers stored (indexes built) in {load:.3?}");
+        // A refresh whose answers carry new columns rebuilds the index.
+        let mut fresh = MetadataCache::default();
+        let mut answers = answers(names);
+        let columns = answers.remove(2);
+        for answer in answers {
+            assert!(fresh.apply(&key, 0, answer));
         }
-        let mean = start.elapsed() / RUNS;
-        eprintln!("{src:<26} {mean:>10.3?} per call, {items} items");
-        assert!(
-            mean < BUDGET,
-            "{src}: {mean:?} per call (budget {BUDGET:?})"
+        let start = Instant::now();
+        assert!(fresh.apply(&key, 0, columns));
+        eprintln!(
+            "{names:?}: column answer (index rebuild) in {:.3?}",
+            start.elapsed()
         );
+        // A refresh whose answers are the same rebuilds nothing.
+        let generation = fresh.refresh(&key);
+        let same = self::answers(names);
+        let start = Instant::now();
+        for answer in same {
+            assert!(fresh.apply(&key, generation, answer));
+        }
+        eprintln!(
+            "{names:?}: same answers after a refresh in {:.3?}",
+            start.elapsed()
+        );
+        drop(fresh);
+
+        let path = vec!["public".to_string()];
+        let cat = Catalog::new(&cache, &key, Some(&path));
+        let snippets = SnippetStore::builtin_only();
+        for src in CONTEXTS {
+            let cursor = src.find('|').expect("cursor marked with |");
+            let sql = format!("{}{}", &src[..cursor], &src[cursor + 1..]);
+            let ctx = analyze(&sql, cursor, Dialect::Postgres);
+            let req = Request {
+                context: &ctx,
+                catalog: Some(&cat),
+                snippets: &snippets,
+                dialect: Dialect::Postgres,
+                keyword_case: KeywordCase::Preserve,
+                manual: false,
+            };
+            let items = complete(&req).items.len();
+            if !src.contains("xq") {
+                assert!(items > 0, "{src}: no items");
+            }
+            let start = Instant::now();
+            for _ in 0..RUNS {
+                black_box(complete(black_box(&req)));
+            }
+            let mean = start.elapsed() / RUNS;
+            eprintln!("{names:?} {src:<40} {mean:>10.3?} per call, {items} items");
+            if mean >= BUDGET {
+                over.push(format!("{names:?} {src}: {mean:?}"));
+            }
+        }
     }
+    assert!(over.is_empty(), "over the {BUDGET:?} budget: {over:#?}");
 }

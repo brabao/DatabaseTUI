@@ -125,6 +125,7 @@ fn column_of_alias() {
                 quote: None,
                 start: 9,
                 word_end: 9,
+                closed: false,
                 qualifier: vec!["o".into()],
             }
         );
@@ -498,6 +499,7 @@ fn quoted_prefix() {
             quote: Some('"'),
             start: 7,
             word_end: 11,
+            closed: false,
             qualifier: Vec::new(),
         }
     );
@@ -519,6 +521,9 @@ fn quoted_prefix() {
     let c = ctx("SELECT \"Ped|ido\" FROM t", Dialect::Postgres);
     assert_eq!(c.prefix.text, "Ped");
     assert_eq!(c.prefix.word_end, 15);
+    assert!(c.prefix.closed);
+    assert!(ctx("SELECT \"Pedido\"|", Dialect::Postgres).prefix.closed);
+    assert!(!ctx("SELECT \"Ped|ido", Dialect::Postgres).prefix.closed);
 
     let c = ctx("SELECT \"a\"\"b|", Dialect::Postgres);
     assert_eq!(c.prefix.text, "a\"b");
