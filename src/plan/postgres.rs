@@ -114,7 +114,16 @@ fn node(raw: RawNode) -> Option<PlanNode> {
     let text = |key: &str| get(key).and_then(Value::as_str);
     let number = |key: &str| get(key).and_then(Value::as_f64);
 
-    let mut operation = text("Node Type")?.to_owned();
+    let node_type = text("Node Type")?;
+    // A ModifyTable is named by its operation (Update, Insert, ...), which
+    // the server also reports under `Operation`.
+    let modify_operation = if node_type == "ModifyTable" {
+        text("Operation")
+    } else {
+        None
+    };
+    let modify = modify_operation.is_some();
+    let mut operation = modify_operation.unwrap_or(node_type).to_owned();
     if let Some(join) = text("Join Type") {
         operation.push_str(&format!(" ({join})"));
     }
@@ -143,8 +152,11 @@ fn node(raw: RawNode) -> Option<PlanNode> {
         }
     });
 
-    let consumed =
-        |key: &str| CONSUMED.contains(&key) || (key == "Parent Relationship" && subplan.is_some());
+    let consumed = |key: &str| {
+        CONSUMED.contains(&key)
+            || (key == "Parent Relationship" && subplan.is_some())
+            || (key == "Operation" && modify)
+    };
     let props = fields
         .iter()
         .filter(|(k, _)| !consumed(k))
@@ -304,14 +316,14 @@ mod tests {
             both_modes!("pg13", "cte", "Sort"),
             both_modes!("pg13", "union", "Aggregate (Hashed)"),
             both_modes!("pg13", "in_subquery", "Hash Join (Inner)"),
-            both_modes!("pg13", "update", "ModifyTable"),
+            both_modes!("pg13", "update", "Update"),
             both_modes!("pg18", "join", "Hash Join (Inner)"),
             both_modes!("pg18", "aggregate_sort", "Sort"),
             both_modes!("pg18", "subquery", "Seq Scan"),
             both_modes!("pg18", "cte", "Sort"),
             both_modes!("pg18", "union", "Aggregate (Hashed)"),
             both_modes!("pg18", "in_subquery", "Hash Join (Inner)"),
-            both_modes!("pg18", "update", "ModifyTable"),
+            both_modes!("pg18", "update", "Update"),
         ];
         for ((name, text, analyzed), op) in cases.into_iter().flatten() {
             let plan = parse_pg(text, analyzed);
@@ -337,6 +349,21 @@ mod tests {
             check_against_json(name, &plan.roots[0], &top["Plan"], analyzed);
             assert!(plan.hottest().is_some(), "{name}");
         }
+    }
+
+    #[test]
+    fn modify_table_uses_operation() {
+        let (_, text, _) = fixture!("pg13", "update", "estimate");
+        let plan = parse_pg(text, false);
+        let root = &plan.roots[0];
+        // The operation replaces "ModifyTable", as text EXPLAIN shows it.
+        assert_eq!(root.operation, "Update");
+        assert_eq!(root.object.as_deref(), Some("orders"));
+        assert_eq!(prop(root, "Operation"), None);
+        assert_eq!(prop(root, "Node Type"), None);
+        assert_eq!(prop(root, "Parallel Aware"), Some("false"));
+        // Other nodes keep their own names.
+        assert_eq!(root.children[0].operation, "Hash Join (Inner)");
     }
 
     #[test]
