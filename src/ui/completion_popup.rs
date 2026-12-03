@@ -80,8 +80,17 @@ fn truncate(s: &str, max: usize) -> String {
 }
 
 impl CompletionPopup<'_> {
+    /// Whether an empty list shows its message: for a moment, or while
+    /// its metadata loads.
     fn showing_empty(&self, now: Instant) -> bool {
-        self.state.items.is_empty() && self.state.empty_until.is_some_and(|t| t > now)
+        let s = self.state;
+        s.items.is_empty()
+            && (s.status == MetaStatus::Loading || s.empty_until.is_some_and(|t| t > now))
+    }
+
+    /// The footer of an empty list: why nothing came, if known.
+    fn empty_footer(&self) -> Option<String> {
+        status_text(self.state.status).map(|t| format!(" {t} "))
     }
 
     fn footer(&self) -> String {
@@ -102,7 +111,10 @@ impl CompletionPopup<'_> {
         let s = self.state;
         if s.items.is_empty() {
             if self.showing_empty(Instant::now()) {
-                let w = (tr(Msg::CompletionNoSuggestions).width() + 4).clamp(MIN_WIDTH, MAX_WIDTH);
+                let footer = self.empty_footer().map_or(0, |f| f.width() + 2);
+                let w = (tr(Msg::CompletionNoSuggestions).width() + 4)
+                    .max(footer)
+                    .clamp(MIN_WIDTH, MAX_WIDTH);
                 return (w as u16, 1);
             }
             return (0, 0);
@@ -215,9 +227,14 @@ impl Widget for CompletionPopup<'_> {
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(t.border_focused));
-        if !self.state.items.is_empty() {
+        let footer = if self.state.items.is_empty() {
+            self.empty_footer()
+        } else {
+            Some(self.footer())
+        };
+        if let Some(footer) = footer {
             let inner_w = usize::from(area.width) - 2;
-            let footer = truncate(&self.footer(), inner_w);
+            let footer = truncate(&footer, inner_w);
             block = block.title_bottom(Line::styled(footer, Style::default().fg(t.dim)));
         }
         let inner = block.inner(area);
@@ -373,6 +390,28 @@ mod tests {
         s.empty_until = None;
         let term = draw(&s, (4, 4));
         assert!(!format!("{}", term.backend()).contains(tr(Msg::CompletionNoSuggestions)));
+    }
+
+    #[test]
+    fn empty_list_shows_why() {
+        let s = CompletionState {
+            status: MetaStatus::NeedsLogin,
+            empty_until: Some(Instant::now() + Duration::from_secs(1)),
+            ..CompletionState::default()
+        };
+        let screen = format!("{}", draw(&s, (4, 4)).backend());
+        assert!(
+            screen.contains(tr(Msg::CompletionNoSuggestions)),
+            "{screen}"
+        );
+        assert!(screen.contains(tr(Msg::CompletionNeedsLogin)), "{screen}");
+        // While loading, it stays without a timer.
+        let s = CompletionState {
+            status: MetaStatus::Loading,
+            ..CompletionState::default()
+        };
+        let screen = format!("{}", draw(&s, (4, 4)).backend());
+        assert!(screen.contains(tr(Msg::CompletionLoading)), "{screen}");
     }
 
     fn render_at(state: &CompletionState, area: Rect) -> ratatui::buffer::Buffer {

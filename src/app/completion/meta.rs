@@ -6,6 +6,7 @@ use std::collections::{BTreeSet, HashSet};
 use super::Trigger;
 use crate::app::dbpanel::Asker;
 use crate::app::App;
+use crate::config::connections::ConnectionParams;
 use crate::db::types::{DriverKind, StatementKind, TxMode};
 use crate::db::worker::{MetadataRequest, MetadataResponse, TxOp};
 use crate::db::DbError;
@@ -46,8 +47,9 @@ impl Retry {
 /// What completion loads for one [`MetaKey`].
 #[derive(Debug, Default)]
 pub(in crate::app) struct KeyLoad {
-    /// How far the search path has loaded (always loaded on MySQL and
-    /// MariaDB, where it is the tab's database); `None` until asked.
+    /// How far the search path has loaded: on MySQL and MariaDB, where
+    /// it is the tab's database, loaded at once, or with the list of
+    /// databases when the tab has none; `None` until asked.
     path: Option<LoadState>,
     /// The schemas completion asked for.
     schemas: BTreeSet<String>,
@@ -172,17 +174,27 @@ impl App {
 
     /// The metadata key completion uses for tab `tab_id`, and its search
     /// path when the tab gives it: on MySQL and MariaDB, the tab's
-    /// database (the session's, else the one picked); elsewhere `None`
+    /// database (the session's, else the one picked, else the
+    /// connection's default); elsewhere `None`
     /// (the server's search path is loaded). `None` without a connection.
     pub fn completion_catalog(&self, tab_id: u64) -> Option<(MetaKey, Option<Vec<String>>)> {
         let tab = self.tabs.get(tab_id)?;
         let cfg = self.store.get(tab.connection_id.as_deref()?)?;
         if matches!(cfg.kind, DriverKind::Mysql | DriverKind::Mariadb) {
+            // The connection's default database until the tab picks or
+            // uses one, as the driver connects to it.
+            let default = match &cfg.params {
+                ConnectionParams::Network { database, .. } => {
+                    database.clone().filter(|d| !d.is_empty())
+                }
+                ConnectionParams::Sqlite { .. } => None,
+            };
             let database = tab
                 .use_pending
                 .clone()
                 .or_else(|| tab.session_database.clone())
-                .or_else(|| tab.database.clone());
+                .or_else(|| tab.database.clone())
+                .or(default);
             let key = MetaKey::new(&cfg.id, None);
             return Some((key, Some(database.into_iter().collect())));
         }
@@ -238,9 +250,26 @@ impl App {
         {
             self.meta_worker(key, true);
         }
+        // On MySQL and MariaDB a tab with no database searches the list
+        // of databases itself: its path loads with that list.
+        let mut list_is_path = false;
         if from_tab {
-            if tab_path.is_some() {
-                self.set_path_state(key, LoadState::Loaded);
+            match &tab_path {
+                Some(p) if p.is_empty() => {
+                    if self.cache.schemas(key).is_some() {
+                        self.set_path_state(key, LoadState::Loaded);
+                    } else {
+                        list_is_path = self
+                            .completion_loads
+                            .get(key)
+                            .is_some_and(|l| matches!(l.path, None | Some(LoadState::Pending)));
+                        if list_is_path {
+                            self.set_path_state(key, LoadState::Pending);
+                        }
+                    }
+                }
+                Some(_) => self.set_path_state(key, LoadState::Loaded),
+                None => {}
             }
         } else if self
             .completion_loads
@@ -259,7 +288,7 @@ impl App {
             .completion_loads
             .get_mut(key)
             .is_some_and(|l| std::mem::take(&mut l.list_again));
-        if (fresh || restarted || list_again) && self.cache.schemas(key).is_none() {
+        if (fresh || restarted || list_again || list_is_path) && self.cache.schemas(key).is_none() {
             self.send_meta(
                 key,
                 MetadataRequest::Schemas,
@@ -436,6 +465,15 @@ impl App {
                 let path = path.clone();
                 self.ask_new_schemas(key, &path, interactive);
             }
+            (MetadataRequest::Schemas, Ok(_)) if from_tab && path_pending => {
+                self.set_path_state(key, LoadState::Loaded);
+            }
+            (MetadataRequest::Schemas, Err(e)) if from_tab && path_pending => {
+                let msg = e.localized();
+                self.set_path_state(key, LoadState::Failed(msg.clone()));
+                let label = self.key_label(key);
+                self.note(key, &label, &msg);
+            }
             (MetadataRequest::SearchPath, Err(e)) if path_pending => {
                 let msg = e.localized();
                 self.set_path_state(key, LoadState::Failed(msg.clone()));
@@ -489,6 +527,15 @@ impl App {
         if let (true, true, LoadState::Failed(msg)) = (explicit, path || !waiting.is_empty(), state)
         {
             self.note_connection(key, msg);
+        }
+    }
+
+    /// The worker of `key` stopped while the tree waited on it too: the
+    /// tree reports the failure, so completion's explicit load does not
+    /// note it again in the Output.
+    pub(in crate::app) fn completion_quiet_failure(&mut self, key: &MetaKey) {
+        if let Some(load) = self.completion_loads.get_mut(key) {
+            load.explicit = false;
         }
     }
 

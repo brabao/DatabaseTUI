@@ -499,8 +499,8 @@ impl App {
                 self.server_warnings(&key.conn, v);
             }
             self.on_meta_event(&key, ev);
-            // An open list takes what arrived.
-            self.refresh_list(false);
+            // An open list takes what arrived, or one waiting for it opens.
+            self.completion_metadata_arrived();
             return Control::Continue;
         }
         let Some(tab) = self.tabs.by_session(id) else {
