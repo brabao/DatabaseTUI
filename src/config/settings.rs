@@ -1,6 +1,6 @@
 //! User settings from `<config_dir>/config.toml`: language, clipboard mode,
-//! keymap, connect timeout and editor defaults. The file is only ever read,
-//! never written.
+//! keymap, connect timeout, editor defaults and autocompletion. The file is
+//! only ever read, never written.
 
 use std::path::Path;
 use std::time::Duration;
@@ -9,6 +9,7 @@ use serde::{Deserialize, Deserializer};
 
 use crate::clipboard::ClipboardMode;
 use crate::i18n::{trf, Msg};
+use crate::sql::complete::KeywordCase;
 
 /// How the editor indents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -61,6 +62,51 @@ impl Default for EditorDefaults {
     }
 }
 
+/// Default of [`CompletionSettings::auto_open_delay`].
+pub const DEFAULT_AUTO_OPEN_DELAY: Duration = Duration::from_millis(60);
+
+/// Accepted range of `auto_open_delay_ms`, in milliseconds.
+const AUTO_OPEN_DELAY_MS: std::ops::RangeInclusive<u64> = 0..=1000;
+
+/// The `[completion]` table: how the autocompletion list behaves.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct CompletionSettings {
+    /// Whether the list opens by itself while typing.
+    pub auto_open: bool,
+    /// How long after the last key the list opens by itself
+    /// (`auto_open_delay_ms`, 0 to 1000 milliseconds).
+    #[serde(rename = "auto_open_delay_ms", deserialize_with = "auto_open_delay")]
+    pub auto_open_delay: Duration,
+    /// The case keywords are inserted in.
+    pub keyword_case: KeywordCase,
+}
+
+impl Default for CompletionSettings {
+    fn default() -> Self {
+        CompletionSettings {
+            auto_open: true,
+            auto_open_delay: DEFAULT_AUTO_OPEN_DELAY,
+            keyword_case: KeywordCase::Preserve,
+        }
+    }
+}
+
+/// Reads `auto_open_delay_ms`; a value out of range is an error, so the
+/// file falls back to the defaults with a warning like any other bad value.
+fn auto_open_delay<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+    let ms = u64::deserialize(d)?;
+    if AUTO_OPEN_DELAY_MS.contains(&ms) {
+        Ok(Duration::from_millis(ms))
+    } else {
+        Err(serde::de::Error::custom(format!(
+            "auto_open_delay_ms must be between {} and {}, got {ms}",
+            AUTO_OPEN_DELAY_MS.start(),
+            AUTO_OPEN_DELAY_MS.end()
+        )))
+    }
+}
+
 /// Default of [`Settings::connect_timeout`].
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -83,6 +129,8 @@ pub struct Settings {
     /// (`connect_timeout_secs`, 1 to 120 seconds).
     #[serde(rename = "connect_timeout_secs", deserialize_with = "connect_timeout")]
     pub connect_timeout: Duration,
+    /// Autocompletion (`[completion]`).
+    pub completion: CompletionSettings,
 }
 
 impl Default for Settings {
@@ -93,6 +141,7 @@ impl Default for Settings {
             keymap: Keymap::default(),
             editor: EditorDefaults::default(),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            completion: CompletionSettings::default(),
         }
     }
 }
@@ -213,6 +262,58 @@ mod tests {
             let (s, warn) = Settings::load(&path);
             assert_eq!(warn, None);
             assert_eq!(s.connect_timeout, Duration::from_secs(want));
+        }
+    }
+
+    #[test]
+    fn completion_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let defaults = CompletionSettings {
+            auto_open: true,
+            auto_open_delay: Duration::from_millis(60),
+            keyword_case: KeywordCase::Preserve,
+        };
+        assert_eq!(Settings::default().completion, defaults);
+        std::fs::write(&path, "language = \"en\"\n").unwrap();
+        let (s, warn) = Settings::load(&path);
+        assert_eq!((s.completion, warn), (defaults.clone(), None));
+
+        std::fs::write(
+            &path,
+            "[completion]\nauto_open = false\nauto_open_delay_ms = 250\n\
+             keyword_case = \"upper\"\n",
+        )
+        .unwrap();
+        let (s, warn) = Settings::load(&path);
+        assert_eq!(warn, None);
+        assert_eq!(
+            s.completion,
+            CompletionSettings {
+                auto_open: false,
+                auto_open_delay: Duration::from_millis(250),
+                keyword_case: KeywordCase::Upper,
+            }
+        );
+        for (ms, want) in [(0, 0), (1000, 1000)] {
+            std::fs::write(&path, format!("[completion]\nauto_open_delay_ms = {ms}\n")).unwrap();
+            let (s, warn) = Settings::load(&path);
+            assert_eq!(warn, None);
+            assert_eq!(s.completion.auto_open_delay, Duration::from_millis(want));
+            assert!(s.completion.auto_open);
+        }
+        // Out of range or of the wrong kind: everything back to the
+        // defaults, with a warning (the `config.toml` rule).
+        for bad in [
+            "auto_open_delay_ms = 5000",
+            "auto_open_delay_ms = -1",
+            "keyword_case = \"title\"",
+            "auto_open = \"yes\"",
+        ] {
+            std::fs::write(&path, format!("keymap = \"vim\"\n[completion]\n{bad}\n")).unwrap();
+            let (s, warn) = Settings::load(&path);
+            assert_eq!(s, Settings::default(), "{bad}");
+            assert!(warn.is_some(), "{bad}");
         }
     }
 

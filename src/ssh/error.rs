@@ -205,6 +205,11 @@ pub enum SshError {
         /// The hop.
         hop: HopLabel,
     },
+    /// A connection that may not ask anything (a background load) found
+    /// no tunnel ready for it, and does not start one
+    /// ([`Tunnels::lease_existing`](super::Tunnels::lease_existing)).
+    #[error("the SSH tunnel is not open")]
+    NotEstablished,
 }
 
 impl SshError {
@@ -298,6 +303,7 @@ impl SshError {
             SshError::Lost { message } => trf(Msg::SshLost, &[("msg", message)]),
             SshError::ServerGaveUp { hop } => hopped(hop, tr(Msg::SshServerGaveUp)),
             SshError::Declined { hop } => hopped(hop, tr(Msg::SshDeclined)),
+            SshError::NotEstablished => tr(Msg::SshNotEstablished).to_string(),
         }
     }
 }

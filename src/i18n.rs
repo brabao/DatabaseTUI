@@ -808,6 +808,8 @@ pub enum Msg {
     SshUnsupported,
     /// SSH: the tunnel went down (`{msg}`).
     SshLost,
+    /// SSH: a load that may not ask anything found no tunnel open.
+    SshNotEstablished,
     /// SSH: the server closed the login while a question waited.
     SshServerGaveUp,
     /// SSH: the user declined a question of the login.
@@ -925,6 +927,17 @@ pub enum Msg {
     CompletionMetaFailed,
     /// Completion list body when nothing matches.
     CompletionNoSuggestions,
+    /// Output notice: completion metadata of a schema failed to load
+    /// (`{schema}`, `{msg}`).
+    CompletionMetaNotice,
+    /// Palette: reload the completion metadata of the active tab.
+    KeyReloadEditorMetadata,
+    /// Palette: read `snippets.toml` again.
+    KeyReloadSnippets,
+    /// Status: `snippets.toml` was read again.
+    SnippetsReloaded,
+    /// Status: an action needs the active tab to have a connection.
+    TabWithoutConnection,
 }
 
 /// Returns the text for `msg` in the current locale.
@@ -1746,6 +1759,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SshUnsupported) => "não suportado: {what}",
         (Locale::En, Msg::SshLost) => "SSH tunnel dropped: {msg}",
         (Locale::PtBr, Msg::SshLost) => "Túnel SSH caiu: {msg}",
+        (Locale::En, Msg::SshNotEstablished) => "the SSH tunnel is not open",
+        (Locale::PtBr, Msg::SshNotEstablished) => "o túnel SSH não está aberto",
         (Locale::En, Msg::SshServerGaveUp) => "the server ended the login while waiting for your answer; try again",
         (Locale::PtBr, Msg::SshServerGaveUp) => "o servidor encerrou o login enquanto esperava sua resposta; tente de novo",
         (Locale::En, Msg::SshDeclined) => "login given up: a question was declined",
@@ -1858,6 +1873,16 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::CompletionMetaFailed) => "metadados: erro",
         (Locale::En, Msg::CompletionNoSuggestions) => "no suggestions",
         (Locale::PtBr, Msg::CompletionNoSuggestions) => "nenhuma sugestão",
+        (Locale::En, Msg::CompletionMetaNotice) => "metadata of {schema}: {msg}",
+        (Locale::PtBr, Msg::CompletionMetaNotice) => "metadados de {schema}: {msg}",
+        (Locale::En, Msg::KeyReloadEditorMetadata) => "Reload editor metadata",
+        (Locale::PtBr, Msg::KeyReloadEditorMetadata) => "Recarregar metadados do editor",
+        (Locale::En, Msg::KeyReloadSnippets) => "Reload snippets",
+        (Locale::PtBr, Msg::KeyReloadSnippets) => "Recarregar snippets",
+        (Locale::En, Msg::SnippetsReloaded) => "snippets reloaded",
+        (Locale::PtBr, Msg::SnippetsReloaded) => "snippets recarregados",
+        (Locale::En, Msg::TabWithoutConnection) => "the tab has no connection",
+        (Locale::PtBr, Msg::TabWithoutConnection) => "a aba não tem conexão",
     }
 }
 

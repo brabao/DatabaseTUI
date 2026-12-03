@@ -49,6 +49,12 @@ pub enum PendingConnect {
         /// Id of the editor tab.
         tab: u64,
     },
+    /// Load the completion metadata of this key again (asked for
+    /// explicitly, so the dialog came up).
+    Completion {
+        /// The connection and database the metadata is about.
+        key: MetaKey,
+    },
 }
 
 /// Whether `e` means "ask the user for the password".
@@ -502,7 +508,8 @@ impl App {
             }
             // The picker that was waiting is gone: no run after it.
             PendingConnect::Databases { .. } => self.run_after_pick = false,
-            PendingConnect::Export(_) => {}
+            // Completion keeps the schemas as needing a login.
+            PendingConnect::Export(_) | PendingConnect::Completion { .. } => {}
         }
     }
 
@@ -564,6 +571,9 @@ impl App {
                     }
                     None => self.run_after_pick = false,
                 }
+            }
+            PendingConnect::Completion { key } => {
+                self.completion_resume(&key);
             }
             // Handled by `submit_password` (it needs the password).
             PendingConnect::Test(_) => {}

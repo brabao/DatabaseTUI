@@ -2,7 +2,9 @@
 //! database for the network engines) and the Databases tree with its
 //! metadata workers: one per connection, or per database of a connection
 //! for engines with a database level (opened when that database is
-//! expanded).
+//! expanded). The same workers load the autocompletion's metadata
+//! (`completion`); a worker started for a load nobody asked for is quiet
+//! (it may not ask anything) until an interactive request needs it.
 
 use super::connect::FormSecrets;
 use super::keys::Action;
@@ -17,10 +19,54 @@ use crate::db::worker::{
 };
 use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
-use crate::metadata::{default_database, MetaKey};
+use crate::metadata::{default_database, LoadState, MetaKey};
 use crate::ui::db_tree::{DbTreeAction, NodeKey};
 use crate::ui::modal::{ConnectionFormState, Modal, ModalAction};
 use crate::ui::statusbar::MessageLevel;
+
+/// A metadata worker and how it may connect.
+#[derive(Debug)]
+pub(super) struct MetaWorker {
+    /// Commands to it.
+    pub(super) handle: SessionHandle,
+    /// Whether it may ask the user (the password dialog, SSH questions):
+    /// started for an interactive request, or serving one once connected.
+    /// A quiet worker connects with [`App::quiet_ctx`].
+    pub(super) interactive: bool,
+    /// Whether it reported `Connected`.
+    pub(super) connected: bool,
+}
+
+/// Who waits for the answer to a metadata request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Asker {
+    /// The Databases tree (a node loading).
+    Tree,
+    /// The picker's database step (the list of databases).
+    Picker,
+    /// The autocompletion (`completion`).
+    Completion,
+}
+
+/// A request sent to a metadata worker and not answered yet.
+#[derive(Debug, Clone)]
+pub(super) struct Asked {
+    /// The cache generation it was sent at.
+    pub(super) generation: u64,
+    /// The request.
+    pub(super) request: MetadataRequest,
+    /// Who waits for it.
+    pub(super) by: Asker,
+}
+
+/// The tree's requests among `asked`.
+fn tree_requests(asked: &[Asked]) -> Vec<MetadataRequest> {
+    asked
+        .iter()
+        .filter(|a| a.by == Asker::Tree)
+        .map(|a| a.request.clone())
+        .collect()
+}
 
 impl App {
     /// Opens the connection picker; `run_after` executes once one is chosen.
@@ -72,14 +118,8 @@ impl App {
             // the answer, nobody waits for it.
             let key = MetaKey::home(cfg);
             let started = !self.meta.contains_key(&key);
-            if let Some(h) = self.meta_worker(&key) {
-                h.send(SessionCommand::LoadMetadata {
-                    generation: self.cache.generation(&key),
-                    request: MetadataRequest::Databases,
-                });
-                if started {
-                    self.picker_meta = Some(key);
-                }
+            if self.send_meta(&key, MetadataRequest::Databases, Asker::Picker, true) && started {
+                self.picker_meta = Some(key);
             }
         }
     }
@@ -87,13 +127,18 @@ impl App {
     /// Closes the metadata worker the picker started, when nothing else
     /// came to use it, once nothing waits for it: its list of databases
     /// came (it stays cached) or, with `failed`, will not, and the
-    /// picker's database step does not wait for it.
-    fn release_picker_worker(&mut self, failed: bool) {
+    /// picker's database step is gone. While the step is shown it stays:
+    /// picking the database it is on lets completion load through it.
+    pub(super) fn release_picker_worker(&mut self, failed: bool) {
         let Some(key) = self.picker_meta.clone() else {
             return;
         };
         let listed = failed || self.cache.databases(&key.conn).is_some();
-        if !listed || self.picker_waits_on(&key) {
+        let shown = matches!(
+            &self.modal,
+            Some(Modal::DatabasePicker { conn_id, .. }) if *conn_id == key.conn
+        );
+        if !listed || shown {
             return;
         }
         self.picker_meta = None;
@@ -126,7 +171,6 @@ impl App {
         let Some(Modal::DatabasePicker { conn_id, .. }) = self.modal.take() else {
             return;
         };
-        self.release_picker_worker(false);
         let tab = self.tabs.active();
         let database = match database {
             Some(db) => Some(db),
@@ -134,6 +178,9 @@ impl App {
             None => None,
         };
         self.use_connection(&conn_id, database);
+        // After the tab's completion load took the worker, if it is the
+        // one it needs.
+        self.release_picker_worker(false);
     }
 
     /// The database step's `Esc`: back to step 1, on its connection.
@@ -189,9 +236,18 @@ impl App {
             self.tabs.active_mut().database = database;
         }
         let tab = self.tabs.active();
+        let active = tab.id;
         if let Some(path) = tab.path.clone() {
             let database = tab.database.clone();
             self.remember_file_connection(&path, conn, database);
+        }
+        // A pick that runs the tab leaves the dialogs to the run: the
+        // completion load stays quiet and completes once the tab's session
+        // connected (with the password or tunnel the run got).
+        if self.run_after_pick {
+            self.ensure_completion_metadata(active, super::completion::Trigger::Implicit);
+        } else {
+            self.completion_after_pick(active);
         }
         if std::mem::take(&mut self.run_after_pick) {
             self.execute();
@@ -317,8 +373,15 @@ impl App {
 
     /// Drops the cached metadata of `key` and loads it again from a new
     /// worker: for a connection (`database: None`) every worker of it
-    /// is closed, for a database only that database's.
-    fn reload_metadata(&mut self, key: MetaKey) {
+    /// is closed, for a database only that database's. The active tab's
+    /// completion metadata loads again too when it was dropped (an
+    /// explicit load); other tabs load theirs when activated.
+    pub(super) fn reload_metadata(&mut self, key: MetaKey) {
+        let scope = key.clone();
+        let affected = move |k: &MetaKey| match &scope.database {
+            None => k.conn == scope.conn,
+            Some(_) => *k == scope,
+        };
         let node = match &key.database {
             None => {
                 self.close_meta_workers(|k| k.conn == key.conn);
@@ -336,103 +399,185 @@ impl App {
                 }
             }
         };
+        self.completion_loads.retain(|k, _| !affected(k));
         if let Some((key, request)) = self.tree.toggle(&node, &self.cache) {
             self.request_metadata(&key, request);
+        }
+        let active = self.tabs.active().id;
+        if self
+            .completion_catalog(active)
+            .is_some_and(|(k, _)| affected(&k))
+        {
+            self.ensure_completion_metadata(active, super::completion::Trigger::Explicit);
         }
     }
 
     /// Closes the metadata workers whose key matches; what they were
-    /// still loading stops loading in the tree.
+    /// still loading stops loading in the tree. Callers drop the cache of
+    /// those keys (what completion waited for is asked again by its next
+    /// load).
     fn close_meta_workers(&mut self, matches: impl Fn(&MetaKey) -> bool) {
         let keys: Vec<MetaKey> = self.meta.keys().filter(|k| matches(k)).cloned().collect();
         for key in keys {
-            if let Some(h) = self.meta.get(&key) {
-                h.send(SessionCommand::Close);
+            if let Some(w) = self.meta.get(&key) {
+                w.handle.send(SessionCommand::Close);
             }
-            for r in self.forget_meta_worker(&key) {
+            for r in tree_requests(&self.forget_meta_worker(&key)) {
                 self.tree.abandon(&key, &r);
             }
         }
     }
 
     /// The metadata worker of `key`, started (on `key`'s database) if
-    /// needed; `None` when its connection is gone.
-    fn meta_worker(&mut self, key: &MetaKey) -> Option<SessionHandle> {
-        if !self.meta.contains_key(key) {
-            let cfg = self.store.get(&key.conn).cloned()?;
-            let id = self.next_session_id();
-            // Metadata never runs in a transaction of its own.
-            let spec = SessionSpec {
-                config: cfg,
-                database: key.database.clone(),
-                ctx: self.connect_ctx(),
-                timeout: self.connect_timeout,
-                mode: TxMode::Auto,
-            };
-            let handle = spawn_session(&self.rt, id, spec, self.session_tx.clone());
-            self.meta.insert(key.clone(), handle);
+    /// needed; `None` when its connection is gone. An `interactive`
+    /// request never goes to a quiet worker still connecting (it may not
+    /// ask for the password or the SSH tunnel it waits for): that worker
+    /// is closed and an interactive one takes its place, with the requests
+    /// it had not answered. A quiet worker already connected serves it,
+    /// as an interactive one from then on.
+    pub(super) fn meta_worker(
+        &mut self,
+        key: &MetaKey,
+        interactive: bool,
+    ) -> Option<SessionHandle> {
+        match self.meta.get_mut(key) {
+            Some(w) if w.interactive || !interactive => return Some(w.handle.clone()),
+            Some(w) if w.connected => {
+                w.interactive = true;
+                return Some(w.handle.clone());
+            }
+            _ => {}
         }
-        self.meta.get(key).cloned()
+        let cfg = self.store.get(&key.conn).cloned()?;
+        let replaced = self.meta.remove(key);
+        if let Some(old) = &replaced {
+            old.handle.send(SessionCommand::Close);
+        }
+        let id = self.next_session_id();
+        // Metadata never runs in a transaction of its own.
+        let spec = SessionSpec {
+            config: cfg,
+            database: key.database.clone(),
+            ctx: if interactive {
+                self.connect_ctx()
+            } else {
+                self.quiet_ctx()
+            },
+            timeout: self.connect_timeout,
+            mode: TxMode::Auto,
+        };
+        let handle = spawn_session(&self.rt, id, spec, self.session_tx.clone());
+        if replaced.is_some() {
+            for a in self.meta_unanswered.get(key).into_iter().flatten() {
+                handle.send(SessionCommand::LoadMetadata {
+                    generation: a.generation,
+                    request: a.request.clone(),
+                });
+            }
+        }
+        self.meta.insert(
+            key.clone(),
+            MetaWorker {
+                handle: handle.clone(),
+                interactive,
+                connected: false,
+            },
+        );
+        Some(handle)
     }
 
     /// Sends `request` to the metadata worker of `key`, starting it (on
     /// `key`'s database) if needed; the tree waits for its answer.
     pub(super) fn request_metadata(&mut self, key: &MetaKey, request: MetadataRequest) {
-        if self.picker_meta.as_ref() == Some(key) {
-            // The tree uses it too now.
+        self.send_meta(key, request, Asker::Tree, true);
+    }
+
+    /// Sends `request` for `by` to the metadata worker of `key` (see
+    /// [`App::meta_worker`]) at the cache's current generation, and tracks
+    /// it until answered. The picker and completion do not ask what is
+    /// already being loaded at that generation (the answer serves them
+    /// all); the tree always asks, as it always did. Returns whether a
+    /// worker took it (or the request it joined).
+    pub(super) fn send_meta(
+        &mut self,
+        key: &MetaKey,
+        request: MetadataRequest,
+        by: Asker,
+        interactive: bool,
+    ) -> bool {
+        if by != Asker::Picker && self.picker_meta.as_ref() == Some(key) {
+            // Something else uses it too now.
             self.picker_meta = None;
         }
-        if let Some(h) = self.meta_worker(key) {
-            let generation = self.cache.generation(key);
-            h.send(SessionCommand::LoadMetadata {
-                generation,
-                request: request.clone(),
-            });
-            self.meta_unanswered
-                .entry(key.clone())
-                .or_default()
-                .push((generation, request));
+        let Some(h) = self.meta_worker(key, interactive) else {
+            return false;
+        };
+        let generation = self.cache.generation(key);
+        let sent = self.meta_unanswered.entry(key.clone()).or_default();
+        let asked = sent
+            .iter()
+            .any(|a| a.generation == generation && a.request == request);
+        if by != Asker::Tree && asked {
+            return true;
         }
+        h.send(SessionCommand::LoadMetadata {
+            generation,
+            request: request.clone(),
+        });
+        sent.push(Asked {
+            generation,
+            request,
+            by,
+        });
+        true
     }
 
     /// Stops tracking the metadata worker of `key` (it stopped, or is
     /// being closed); returns the requests it never answered.
-    fn forget_meta_worker(&mut self, key: &MetaKey) -> Vec<MetadataRequest> {
+    fn forget_meta_worker(&mut self, key: &MetaKey) -> Vec<Asked> {
         if self.picker_meta.as_ref() == Some(key) {
             self.picker_meta = None;
         }
         self.meta.remove(key);
-        let sent = self.meta_unanswered.remove(key).unwrap_or_default();
-        sent.into_iter().map(|(_, request)| request).collect()
+        self.meta_unanswered.remove(key).unwrap_or_default()
     }
 
     /// Key of the metadata worker with this session id.
     pub(super) fn meta_key(&self, id: SessionId) -> Option<MetaKey> {
         self.meta
             .iter()
-            .find(|(_, h)| h.id == id)
+            .find(|(_, w)| w.handle.id == id)
             .map(|(k, _)| k.clone())
     }
 
     /// Session id of the metadata worker of `key`, if one is running.
     pub fn metadata_session(&self, key: &MetaKey) -> Option<SessionId> {
-        self.meta.get(key).map(|h| h.id)
+        self.meta.get(key).map(|w| w.handle.id)
     }
 
+    /// An event of the metadata worker of `key`. A quiet worker that
+    /// cannot connect leaves what completion waited for as
+    /// [`LoadState::NeedsLogin`] (no password, or no tunnel open) or
+    /// [`LoadState::Failed`], and never asks or reports anything else.
     pub(super) fn on_meta_event(&mut self, key: &MetaKey, ev: SessionEvent) {
+        let quiet = self.meta.get(key).is_some_and(|w| !w.interactive);
         match ev {
+            SessionEvent::Connected { .. } => {
+                if let Some(w) = self.meta.get_mut(key) {
+                    w.connected = true;
+                }
+                self.completion_worker_connected(key);
+            }
             SessionEvent::Metadata {
                 generation,
                 request,
                 result,
             } => {
-                // Answers nobody tracked were asked by the picker.
-                let mut tracked = false;
+                let mut by = None;
                 if let Some(sent) = self.meta_unanswered.get_mut(key) {
-                    let asked = |(g, r): &(u64, MetadataRequest)| *g == generation && *r == request;
+                    let asked = |a: &Asked| a.generation == generation && a.request == request;
                     if let Some(i) = sent.iter().position(asked) {
-                        sent.remove(i);
-                        tracked = true;
+                        by = Some(sent.remove(i).by);
                     }
                 }
                 // An answer to a request sent before the cache of `key`
@@ -458,12 +603,28 @@ impl App {
                         self.release_picker_worker(result.is_err());
                     }
                 }
-                if tracked {
+                if by == Some(Asker::Tree) {
                     self.tree.on_metadata(key, &request, &result);
                 }
+                self.completion_answer(key, &request, &result);
+            }
+            // Nobody asked for this load: nothing is asked, nothing shown.
+            SessionEvent::ConnectFailed(e) if quiet => {
+                for r in tree_requests(&self.forget_meta_worker(key)) {
+                    self.tree.abandon(key, &r);
+                }
+                let state = if super::completion::needs_login(&e) {
+                    LoadState::NeedsLogin
+                } else {
+                    LoadState::Failed(e.localized())
+                };
+                self.completion_worker_failed(key, &state);
             }
             SessionEvent::ConnectFailed(e) if super::connect::needs_password(&e) => {
-                let unanswered = self.forget_meta_worker(key);
+                let asked = self.forget_meta_worker(key);
+                let unanswered = tree_requests(&asked);
+                let completion = asked.iter().any(|a| a.by == Asker::Completion);
+                self.completion_worker_failed(key, &LoadState::NeedsLogin);
                 if self.database_picker_password(key, &e) {
                     // The dialog brings the picker back; the tree asks
                     // again when its nodes are expanded again.
@@ -472,10 +633,22 @@ impl App {
                     }
                     return;
                 }
-                if unanswered.is_empty() {
-                    return; // asked by a picker that is gone
-                }
                 let name = self.store.get(&key.conn).map(|c| c.name.clone());
+                if unanswered.is_empty() {
+                    // An explicit completion load: the dialog loads it
+                    // again, unless another action waits for a password
+                    // (a run, say), which it never replaces: once that
+                    // one connects, what needs a login loads. Otherwise
+                    // asked by a picker that is gone.
+                    let free = self.modal.is_none()
+                        && self.pending_connect.is_none()
+                        && self.completion_asks_password(key);
+                    if let (true, true, Some(name)) = (completion, free, name) {
+                        let action = PendingConnect::Completion { key: key.clone() };
+                        self.ask_password(&key.conn, &name, &e, action);
+                    }
+                    return;
+                }
                 let mut asked = false;
                 if let (Some(name), Some(request)) = (name, unanswered.first()) {
                     let action = PendingConnect::Metadata {
@@ -500,10 +673,11 @@ impl App {
             // Given up (an SSH question declined): no error; expanding
             // again starts a new worker, which asks again.
             SessionEvent::ConnectFailed(DbError::Cancelled) => {
-                let unanswered = self.forget_meta_worker(key);
+                let unanswered = tree_requests(&self.forget_meta_worker(key));
                 for r in &unanswered {
                     self.tree.abandon(key, r);
                 }
+                self.completion_worker_failed(key, &LoadState::NeedsLogin);
                 let picker = self.fail_database_picker(key, tr(Msg::ConnectAborted));
                 if picker || !unanswered.is_empty() {
                     self.set_status(tr(Msg::ConnectAborted), MessageLevel::Warning);
@@ -512,8 +686,9 @@ impl App {
             // The worker stopped; expanding again starts a new one.
             SessionEvent::ConnectFailed(e) => {
                 self.drop_unverified_password(&key.conn, &e);
-                let unanswered = self.forget_meta_worker(key);
+                let unanswered = tree_requests(&self.forget_meta_worker(key));
                 let msg = e.localized();
+                self.completion_worker_failed(key, &LoadState::Failed(msg.clone()));
                 self.fail_database_picker(key, &msg);
                 if !unanswered.is_empty() {
                     self.tree.set_meta_error(key, msg.clone());
@@ -521,19 +696,25 @@ impl App {
                 }
             }
             SessionEvent::Disconnected { error, .. } => {
-                self.meta_worker_ended(key, error.localized());
+                self.meta_worker_ended(key, error.localized(), quiet);
             }
             SessionEvent::WorkerDied { message } => {
-                self.meta_worker_ended(key, trf(Msg::WorkerDied, &[("message", &message)]));
+                let msg = trf(Msg::WorkerDied, &[("message", &message)]);
+                self.meta_worker_ended(key, msg, quiet);
             }
             _ => {}
         }
     }
 
-    /// The metadata worker of `key` lost its connection or died.
-    fn meta_worker_ended(&mut self, key: &MetaKey, msg: String) {
+    /// The metadata worker of `key` lost its connection or died. A quiet
+    /// one served only completion, which notes the failure in the Output.
+    fn meta_worker_ended(&mut self, key: &MetaKey, msg: String, quiet: bool) {
         self.forget_meta_worker(key);
+        self.completion_worker_failed(key, &LoadState::Failed(msg.clone()));
         self.fail_database_picker(key, &msg);
+        if quiet {
+            return;
+        }
         self.tree.set_meta_error(key, msg.clone());
         self.set_status(msg, MessageLevel::Error);
     }
@@ -564,6 +745,7 @@ impl App {
     fn drop_connection_state(&mut self, conn: &str) {
         self.close_meta_workers(|k| k.conn == conn);
         self.cache.clear_conn(conn);
+        self.completion_loads.retain(|k, _| k.conn != conn);
         self.tree.reset_conn(conn);
         self.close_sessions(|t| t.connection_id.as_deref() == Some(conn));
     }
