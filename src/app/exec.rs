@@ -422,6 +422,9 @@ impl App {
 
     /// Result: moves the cursor of the result tab shown.
     pub(super) fn grid_nav(&mut self, n: NavInput) {
+        if self.shows_plan() {
+            return self.plan_nav(n);
+        }
         let area = compute(self.area, &self.vis).bottom.unwrap_or_default();
         let tab = self.tabs.active_mut();
         let h = page_height(area, &tab.results);

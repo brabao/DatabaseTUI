@@ -976,6 +976,58 @@ pub enum Msg {
     /// The EXPLAIN ANALYZE confirmation on MySQL and MariaDB: what the
     /// rollback cannot undo.
     AnalyzeNonTransactional,
+    /// Plan title: the numbers are the planner's estimates.
+    PlanEstimated,
+    /// Plan title: the statement ran and was undone.
+    PlanAnalyzed,
+    /// Plan title: the database's planning time.
+    PlanPlanningMs,
+    /// Plan title: the database's execution time.
+    PlanExecMs,
+    /// Plan column: the operation.
+    PlanColOperation,
+    /// Plan column: the table or index.
+    PlanColObject,
+    /// Plan column: the planner's cost.
+    PlanColCost,
+    /// Plan column: estimated rows.
+    PlanColRows,
+    /// Plan column: estimated and actual rows.
+    PlanColRowsActual,
+    /// Plan column: how many times the node ran.
+    PlanColLoops,
+    /// Plan column: total time of the node.
+    PlanColTime,
+    /// Plan column: the node's own share of the plan.
+    PlanColShare,
+    /// Plan tab: the keys under the tree.
+    PlanFooter,
+    /// Plan note: the database does not measure the plan.
+    PlanNoteNoAnalyze,
+    /// Plan note: only the raw text is available.
+    PlanNoteNoTree,
+    /// Plan note: the plan could not be converted.
+    PlanNoteUnreadable,
+    /// Plan tab: the database sent no plan.
+    PlanEmpty,
+    /// Status: no plan node to show.
+    PlanNoNode,
+    /// Plan details: a node without other attributes.
+    PlanNoProps,
+    /// Status: the raw text of the plan was copied.
+    CopiedPlan,
+    /// Key help and palette: expand or collapse a plan node.
+    KeyPlanToggle,
+    /// Key help and palette: collapse a plan node or go to its parent.
+    KeyPlanCollapse,
+    /// Key help and palette: expand a plan node.
+    KeyPlanExpand,
+    /// Key help and palette: the details of a plan node.
+    KeyPlanDetails,
+    /// Key help and palette: switch between the plan tree and its raw text.
+    KeyPlanRaw,
+    /// Key help and palette: copy the raw text of the plan.
+    KeyPlanCopyRaw,
 }
 
 /// Returns the text for `msg` in the current locale.
@@ -1973,6 +2025,54 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::AnalyzeNonTransactional) => {
             "Tabelas não transacionais (MyISAM, MEMORY) não são desfeitas."
         }
+        (Locale::En, Msg::PlanEstimated) => "estimated",
+        (Locale::PtBr, Msg::PlanEstimated) => "estimado",
+        (Locale::En, Msg::PlanAnalyzed) => "ANALYZE undone",
+        (Locale::PtBr, Msg::PlanAnalyzed) => "ANALYZE desfeito",
+        (Locale::En | Locale::PtBr, Msg::PlanPlanningMs) => "plan {ms} ms",
+        (Locale::En | Locale::PtBr, Msg::PlanExecMs) => "exec {ms} ms",
+        (Locale::En, Msg::PlanColOperation) => "Operation",
+        (Locale::PtBr, Msg::PlanColOperation) => "Operação",
+        (Locale::En, Msg::PlanColObject) => "Object",
+        (Locale::PtBr, Msg::PlanColObject) => "Objeto",
+        (Locale::En, Msg::PlanColCost) => "Cost",
+        (Locale::PtBr, Msg::PlanColCost) => "Custo",
+        (Locale::En, Msg::PlanColRows) => "Rows",
+        (Locale::PtBr, Msg::PlanColRows) => "Linhas",
+        (Locale::En, Msg::PlanColRowsActual) => "Rows est/real",
+        (Locale::PtBr, Msg::PlanColRowsActual) => "Linhas est/real",
+        (Locale::En | Locale::PtBr, Msg::PlanColLoops) => "Loops",
+        (Locale::En, Msg::PlanColTime) => "Time",
+        (Locale::PtBr, Msg::PlanColTime) => "Tempo",
+        (Locale::En | Locale::PtBr, Msg::PlanColShare) => "%",
+        (Locale::En, Msg::PlanFooter) => "[r] text  [v] details  [y] copy",
+        (Locale::PtBr, Msg::PlanFooter) => "[r] texto  [v] detalhes  [y] copiar",
+        (Locale::En, Msg::PlanNoteNoAnalyze) => "the database does not measure the plan (no ANALYZE)",
+        (Locale::PtBr, Msg::PlanNoteNoAnalyze) => "o banco não mede o plano (sem ANALYZE)",
+        (Locale::En, Msg::PlanNoteNoTree) => "version without FORMAT=TREE: text only",
+        (Locale::PtBr, Msg::PlanNoteNoTree) => "versão sem FORMAT=TREE: só o texto",
+        (Locale::En, Msg::PlanNoteUnreadable) => "could not read this plan",
+        (Locale::PtBr, Msg::PlanNoteUnreadable) => "não consegui ler este plano",
+        (Locale::En, Msg::PlanEmpty) => "the database returned no plan",
+        (Locale::PtBr, Msg::PlanEmpty) => "o banco não devolveu plano",
+        (Locale::En, Msg::PlanNoNode) => "no plan node selected",
+        (Locale::PtBr, Msg::PlanNoNode) => "nenhum nó do plano selecionado",
+        (Locale::En, Msg::PlanNoProps) => "(no other attributes)",
+        (Locale::PtBr, Msg::PlanNoProps) => "(sem outros atributos)",
+        (Locale::En, Msg::CopiedPlan) => "plan text copied",
+        (Locale::PtBr, Msg::CopiedPlan) => "texto do plano copiado",
+        (Locale::En, Msg::KeyPlanToggle) => "Expand / collapse plan node",
+        (Locale::PtBr, Msg::KeyPlanToggle) => "Expandir / recolher nó do plano",
+        (Locale::En, Msg::KeyPlanCollapse) => "Collapse plan node / go to parent",
+        (Locale::PtBr, Msg::KeyPlanCollapse) => "Recolher nó do plano / ir ao pai",
+        (Locale::En, Msg::KeyPlanExpand) => "Expand plan node",
+        (Locale::PtBr, Msg::KeyPlanExpand) => "Expandir nó do plano",
+        (Locale::En, Msg::KeyPlanDetails) => "Plan node details",
+        (Locale::PtBr, Msg::KeyPlanDetails) => "Detalhes do nó do plano",
+        (Locale::En, Msg::KeyPlanRaw) => "Plan: tree / raw text",
+        (Locale::PtBr, Msg::KeyPlanRaw) => "Plano: árvore / texto bruto",
+        (Locale::En, Msg::KeyPlanCopyRaw) => "Copy plan text",
+        (Locale::PtBr, Msg::KeyPlanCopyRaw) => "Copiar texto do plano",
     }
 }
 

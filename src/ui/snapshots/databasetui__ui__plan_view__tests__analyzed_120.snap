@@ -1,0 +1,13 @@
+---
+source: src/ui/plan_view.rs
+expression: term.backend()
+---
+"┌ Plan · ANALYZE desfeito · plan 0.4 ms · exec 12.4 ms ────────────────────────────────────────────────────────────────┐"
+"│Operação                                                         Objeto    Custo  Linhas est/real  Loops    Tempo    %│"
+"│▾ Sort                                                                      45.2        120 / 118      1  12.4 ms   3%│"
+"│  ▾ Hash Join (Inner)                                                       40.1        120 / 118      1    12 ms  23%│"
+"│      Seq Scan                                                   orders o     20       800 / 9871      1   9.1 ms  73%│"
+"│      Hash                                                                    12          50 / 50      3   0.1 ms   1%│"
+"│                                                                                                                      │"
+"│[r] texto  [v] detalhes  [y] copiar                                                                                   │"
+"└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘"

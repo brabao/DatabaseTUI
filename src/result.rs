@@ -9,7 +9,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::app::nav::{half, Nav, NavInput};
 use crate::db::types::{Column, ExecSummary, Value};
 use crate::fuzzy::fold_into;
-use crate::plan::Plan;
+use crate::plan::{Plan, PlanNode};
 use crate::ui::input_line::LineInput;
 
 /// Characters read from a cell when drawing and when searching, so what is
@@ -151,16 +151,175 @@ pub struct PlanTab {
     pub raw_scroll: usize,
 }
 
+/// One visible row of a plan tree: a node whose ancestors are all expanded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanRow {
+    /// Child indices from [`Plan::roots`] down to the node.
+    pub path: Vec<usize>,
+    /// Nesting level; roots are 0.
+    pub depth: usize,
+    /// Whether the node has children (so it can be collapsed).
+    pub has_children: bool,
+    /// Whether its children are hidden.
+    pub collapsed: bool,
+}
+
 impl PlanTab {
-    /// `plan`, fully expanded, on its first node.
+    /// `plan`, fully expanded, on its first node. A plan without a tree
+    /// opens on its raw text.
     pub fn new(plan: Plan) -> Self {
         PlanTab {
+            raw: plan.roots.is_empty(),
             plan,
             cursor: 0,
             collapsed: HashSet::new(),
-            raw: false,
             scroll: 0,
             raw_scroll: 0,
+        }
+    }
+
+    /// The visible nodes in tree order, with their paths and depths.
+    pub fn rows(&self) -> Vec<PlanRow> {
+        fn walk(
+            nodes: &[PlanNode],
+            collapsed: &HashSet<Vec<usize>>,
+            path: &mut Vec<usize>,
+            out: &mut Vec<PlanRow>,
+        ) {
+            for (i, node) in nodes.iter().enumerate() {
+                path.push(i);
+                let is_collapsed = !node.children.is_empty() && collapsed.contains(path.as_slice());
+                out.push(PlanRow {
+                    path: path.clone(),
+                    depth: path.len() - 1,
+                    has_children: !node.children.is_empty(),
+                    collapsed: is_collapsed,
+                });
+                if !is_collapsed {
+                    walk(&node.children, collapsed, path, out);
+                }
+                path.pop();
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.plan.roots, &self.collapsed, &mut Vec::new(), &mut out);
+        out
+    }
+
+    /// The node under the cursor.
+    pub fn selected(&self) -> Option<&PlanNode> {
+        let rows = self.rows();
+        let row = rows.get(self.cursor.min(rows.len().saturating_sub(1)))?;
+        self.plan.node(&row.path)
+    }
+
+    /// Number of lines of the raw text.
+    fn raw_lines(&self) -> usize {
+        self.raw_text().lines().count().max(1)
+    }
+
+    /// Moves the cursor (or, in the raw text, the scroll) by `d` rows,
+    /// staying inside the list.
+    pub fn move_by(&mut self, d: isize) {
+        let last = if self.raw {
+            self.raw_lines() - 1
+        } else {
+            self.rows().len().saturating_sub(1)
+        };
+        let at = if self.raw {
+            &mut self.raw_scroll
+        } else {
+            &mut self.cursor
+        };
+        *at = at.saturating_add_signed(d).min(last);
+    }
+
+    /// Moves `pages` pages of `height` rows (negative: up).
+    pub fn page(&mut self, pages: isize, height: usize) {
+        let rows = isize::try_from(height.max(1)).unwrap_or(isize::MAX);
+        self.move_by(pages.saturating_mul(rows));
+    }
+
+    /// Goes to the first row (or line of the raw text).
+    pub fn home(&mut self) {
+        self.move_by(isize::MIN);
+    }
+
+    /// Goes to the last row (or line of the raw text).
+    pub fn end(&mut self) {
+        self.move_by(isize::MAX);
+    }
+
+    /// Goes to row `n` (from 0), or the last one.
+    pub fn go_to(&mut self, n: usize) {
+        self.home();
+        self.move_by(isize::try_from(n).unwrap_or(isize::MAX));
+    }
+
+    /// Collapses the node under the cursor; on a node that has nothing to
+    /// collapse (a leaf, or already collapsed) goes to its parent instead.
+    pub fn collapse(&mut self) {
+        if self.raw {
+            return;
+        }
+        let rows = self.rows();
+        let Some(row) = rows.get(self.cursor) else {
+            return;
+        };
+        if row.has_children && !row.collapsed {
+            self.collapsed.insert(row.path.clone());
+        } else if row.path.len() > 1 {
+            let parent = &row.path[..row.path.len() - 1];
+            if let Some(i) = rows.iter().position(|r| r.path == parent) {
+                self.cursor = i;
+            }
+        }
+    }
+
+    /// Expands the node under the cursor.
+    pub fn expand(&mut self) {
+        if self.raw {
+            return;
+        }
+        let rows = self.rows();
+        if let Some(row) = rows.get(self.cursor) {
+            self.collapsed.remove(&row.path);
+        }
+    }
+
+    /// Collapses the node under the cursor, or expands it when collapsed.
+    pub fn toggle(&mut self) {
+        if self.raw {
+            return;
+        }
+        let rows = self.rows();
+        if let Some(row) = rows.get(self.cursor) {
+            if row.collapsed {
+                self.collapsed.remove(&row.path);
+            } else if row.has_children {
+                self.collapsed.insert(row.path.clone());
+            }
+        }
+    }
+
+    /// Switches between the tree and the raw text, keeping the cursor. A
+    /// plan without a tree stays on its raw text.
+    pub fn toggle_raw(&mut self) {
+        self.raw = !self.raw || self.plan.roots.is_empty();
+    }
+
+    /// What the database returned, for reading and copying: the JSON
+    /// formats indented (keys in the server's order), MySQL's tree text as
+    /// it is and SQLite's rows as the `sqlite3` shell draws them.
+    pub fn raw_text(&self) -> String {
+        use crate::plan::PlanFormat;
+        let raw = &self.plan.raw;
+        match raw.format {
+            PlanFormat::PostgresJson | PlanFormat::MysqlJson | PlanFormat::MariadbJson => {
+                pretty_json(&raw.text).unwrap_or_else(|| raw.text.clone())
+            }
+            PlanFormat::MysqlTree => raw.text.clone(),
+            PlanFormat::SqliteRows => crate::plan::sqlite_tree_text(&raw.text),
         }
     }
 }
@@ -1315,6 +1474,182 @@ mod tests {
         // A failure replaces the plan.
         tabs.fail(1, "select 2", "boom".into(), None);
         assert!(tabs.active().unwrap().plan.is_none());
+    }
+
+    /// A plan of the given tree shape, as `(operation, children)`.
+    fn plan_of(roots: Vec<crate::plan::PlanNode>) -> Plan {
+        use crate::plan::{PlanFormat, RawPlan};
+        Plan {
+            roots,
+            analyzed: false,
+            planning_ms: None,
+            execution_ms: None,
+            raw: RawPlan {
+                format: PlanFormat::MysqlTree,
+                text: "-> raw".into(),
+                analyzed: false,
+                notes: Vec::new(),
+            },
+            notes: Vec::new(),
+        }
+    }
+
+    fn pnode(op: &str, children: Vec<crate::plan::PlanNode>) -> crate::plan::PlanNode {
+        crate::plan::PlanNode {
+            operation: op.into(),
+            object: None,
+            cost: None,
+            est_rows: None,
+            actual: None,
+            props: Vec::new(),
+            children,
+        }
+    }
+
+    /// a( b( c, d ), e )
+    fn sample_tab() -> PlanTab {
+        PlanTab::new(plan_of(vec![pnode(
+            "a",
+            vec![
+                pnode("b", vec![pnode("c", vec![]), pnode("d", vec![])]),
+                pnode("e", vec![]),
+            ],
+        )]))
+    }
+
+    fn ops(t: &PlanTab) -> Vec<String> {
+        t.rows()
+            .iter()
+            .map(|r| t.plan.node(&r.path).unwrap().operation.clone())
+            .collect()
+    }
+
+    #[test]
+    fn plan_tab_navigation() {
+        let mut t = sample_tab();
+        assert_eq!(ops(&t), ["a", "b", "c", "d", "e"]);
+        let depths: Vec<usize> = t.rows().iter().map(|r| r.depth).collect();
+        assert_eq!(depths, [0, 1, 2, 2, 1]);
+        // Collapsing hides the children.
+        t.move_by(1);
+        assert_eq!(t.cursor, 1);
+        t.collapse();
+        assert_eq!(ops(&t), ["a", "b", "e"]);
+        assert!(t.rows()[1].collapsed && t.rows()[1].has_children);
+        // On an already collapsed node, `collapse` goes to the parent.
+        t.collapse();
+        assert_eq!(t.cursor, 0);
+        // On a root with children that is open, it collapses; the cursor
+        // stays on it, and a root without a parent stays put when collapsed.
+        t.collapse();
+        assert_eq!(ops(&t), ["a"]);
+        t.collapse();
+        assert_eq!(t.cursor, 0);
+        t.expand();
+        assert_eq!(ops(&t), ["a", "b", "e"], "b stays collapsed");
+        t.move_by(1);
+        t.expand();
+        assert_eq!(ops(&t), ["a", "b", "c", "d", "e"]);
+        // A leaf: `collapse` goes to the parent, `expand` does nothing.
+        t.move_by(1);
+        t.expand();
+        assert_eq!((t.cursor, t.rows().len()), (2, 5));
+        t.collapse();
+        assert_eq!(t.cursor, 1);
+        // toggle
+        t.toggle();
+        assert_eq!(ops(&t), ["a", "b", "e"]);
+        t.toggle();
+        assert_eq!(t.rows().len(), 5);
+        // The cursor never leaves the list.
+        t.move_by(100);
+        assert_eq!(t.cursor, 4);
+        t.move_by(-100);
+        assert_eq!(t.cursor, 0);
+        t.end();
+        assert_eq!(t.cursor, 4);
+        t.home();
+        assert_eq!(t.cursor, 0);
+        t.page(1, 3);
+        assert_eq!(t.cursor, 3);
+        t.page(-1, 2);
+        assert_eq!(t.cursor, 1);
+        // Collapsing an ancestor of the cursor's row cannot strand it.
+        t.end();
+        t.cursor = 3;
+        t.collapsed.insert(vec![0]);
+        t.move_by(0);
+        assert_eq!(t.cursor, 0);
+        // The raw text keeps the cursor and scrolls on its own.
+        t.collapsed.clear();
+        t.cursor = 2;
+        t.toggle_raw();
+        assert!(t.raw);
+        assert_eq!(t.cursor, 2);
+        t.move_by(3);
+        assert_eq!((t.cursor, t.raw_scroll), (2, 0), "one line of raw text");
+        t.toggle_raw();
+        assert!(!t.raw);
+        assert_eq!(t.cursor, 2);
+    }
+
+    #[test]
+    fn plan_tab_raw_scrolls_and_unreadable_opens_raw() {
+        let mut plan = plan_of(vec![pnode("a", vec![])]);
+        plan.raw.text = "1\n2\n3\n4".into();
+        let mut t = PlanTab::new(plan);
+        t.toggle_raw();
+        t.move_by(2);
+        assert_eq!(t.raw_scroll, 2);
+        t.move_by(100);
+        assert_eq!(t.raw_scroll, 3);
+        t.move_by(-100);
+        assert_eq!(t.raw_scroll, 0);
+        t.end();
+        assert_eq!(t.raw_scroll, 3);
+        t.home();
+        assert_eq!(t.raw_scroll, 0);
+        // Without nodes there is nothing but the raw text.
+        let t = PlanTab::new(plan_of(Vec::new()));
+        assert!(t.raw);
+        let mut t = t;
+        t.toggle_raw();
+        assert!(t.raw, "no tree to go back to");
+        assert!(t.rows().is_empty());
+        t.move_by(1);
+        assert_eq!(t.cursor, 0);
+    }
+
+    #[test]
+    fn raw_text_per_format() {
+        use crate::plan::PlanFormat::*;
+        let with = |format, text: &str| {
+            let mut plan = plan_of(vec![pnode("a", vec![])]);
+            plan.raw.format = format;
+            plan.raw.text = text.into();
+            PlanTab::new(plan).raw_text()
+        };
+        // PostgreSQL: indented JSON, in the server's key order.
+        assert_eq!(
+            with(PostgresJson, r#"[{"Plan":{"Node Type":"Seq Scan","Alias":"t"}}]"#),
+            "[\n  {\n    \"Plan\": {\n      \"Node Type\": \"Seq Scan\",\n      \"Alias\": \"t\"\n    }\n  }\n]"
+        );
+        assert!(
+            with(MariadbJson, r#"{"query_block":{"select_id":1}}"#).contains("\n  \"query_block\"")
+        );
+        assert!(with(MysqlJson, r#"{"a":1}"#).contains("\n  \"a\": 1"));
+        // Text that is not JSON comes back as it is.
+        assert_eq!(with(PostgresJson, "not json"), "not json");
+        // MySQL TREE: as it is.
+        assert_eq!(
+            with(MysqlTree, "-> Table scan on t\n"),
+            "-> Table scan on t\n"
+        );
+        // SQLite: the CLI's tree.
+        assert_eq!(
+            with(SqliteRows, "2|0|SCAN t\n3|0|SCAN u"),
+            "QUERY PLAN\n|--SCAN t\n`--SCAN u"
+        );
     }
 
     #[test]

@@ -1,0 +1,12 @@
+---
+source: src/ui/plan_view.rs
+expression: term.backend()
+---
+"┌ Plan · estimado ─────────────────────────────────────────────────────────────┐"
+"│Operação                                     Objeto         Custo  Linhas    %│"
+"│▾ Nested Loop                                             1535.25     120   0%│"
+"│    Seq Scan                                 orders o      1520.5    2.4M  99%│"
+"│    Index Scan                               customers c     8.27  15.23k   1%│"
+"│                                                                              │"
+"│[r] texto  [v] detalhes  [y] copiar                                           │"
+"└──────────────────────────────────────────────────────────────────────────────┘"

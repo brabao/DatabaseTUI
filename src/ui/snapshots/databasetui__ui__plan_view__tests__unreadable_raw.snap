@@ -1,0 +1,13 @@
+---
+source: src/ui/plan_view.rs
+expression: term.backend()
+---
+"┌ Plan · estimado ─────────────────────────────────────────────────────────────┐"
+"│não consegui ler este plano                                                   │"
+"│{                                                                             │"
+"│  "weird": [                                                                  │"
+"│    1,                                                                        │"
+"│    2                                                                         │"
+"│  ]                                                                           │"
+"│[r] texto  [v] detalhes  [y] copiar                                           │"
+"└──────────────────────────────────────────────────────────────────────────────┘"

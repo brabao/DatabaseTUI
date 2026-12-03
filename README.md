@@ -153,6 +153,22 @@ hide the panel when it already has focus. Result and Output share the bottom doc
 `Shift` plus a movement key extends the selection to a range; `Ctrl+A` selects
 everything loaded so far.
 
+**Plan** (panel focused, on a result tab that shows a plan)
+
+| Key | Action |
+|---|---|
+| `[` | Previous result |
+| `]` | Next result |
+| `Enter` | Expand / collapse plan node |
+| `←` / `h` | Collapse plan node / go to parent |
+| `→` / `l` | Expand plan node |
+| `v` | Plan node details |
+| `r` | Plan: tree / raw text |
+| `y` | Copy plan text |
+
+The tree, the raw text and the node list move with the navigation keys below (`↑` `↓`,
+`PgUp` `PgDn`, `Home` `End`, and with vim `j` `k` `gg` `G`).
+
 **Output** (panel focused)
 
 | Key | Action |

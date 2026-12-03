@@ -8,6 +8,7 @@ pub mod find_bar;
 pub mod input_line;
 pub mod modal;
 pub mod output_panel;
+pub mod plan_view;
 pub mod result_panel;
 pub mod statusbar;
 pub mod tabs_bar;
