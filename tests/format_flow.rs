@@ -278,3 +278,62 @@ fn explicit_lines_are_formatted_exactly() {
     // A range of a single line leaves the other lines alone.
     assert_eq!(status(&t), tr(Msg::Formatted));
 }
+
+/// Lines 1..=3 sit inside the literal that opens on line 0 (line 2 is
+/// blank, so `ip` stops there).
+const IN_LITERAL: &str =
+    "select 'first line\nselect a,b from t where x=1\n\nselect c,d from u where y=2\nend' as s;";
+
+#[test]
+fn selection_starting_inside_a_literal_is_refused() {
+    let mut t = TestApp::new();
+    t.type_str(IN_LITERAL);
+    // Select line 1 (inside the literal).
+    t.key(KeyCode::Home, KeyModifiers::CONTROL);
+    t.plain(KeyCode::Down);
+    t.plain(KeyCode::Home);
+    t.key(KeyCode::Down, KeyModifiers::SHIFT);
+    format_key(&mut t);
+    assert_eq!(text(&t), IN_LITERAL);
+    assert_eq!(status(&t), tr(Msg::FormatStartsInsideToken));
+    // Explicit lines too.
+    let mut t = TestApp::new();
+    t.type_str(IN_LITERAL);
+    t.app.format_active(Some(3..4));
+    assert_eq!(text(&t), IN_LITERAL);
+    assert_eq!(status(&t), tr(Msg::FormatStartsInsideToken));
+    // A range that starts outside it keeps the literal whole (one
+    // token); the whole file formats as usual.
+    let mut t = TestApp::new();
+    t.type_str(IN_LITERAL);
+    t.app.format_active(Some(0..2));
+    assert_ne!(status(&t), tr(Msg::FormatStartsInsideToken));
+    assert!(text(&t).contains("'first line\nselect a,b from t where x=1\n\nselect c,d"));
+    let mut t = TestApp::new();
+    t.type_str(IN_LITERAL);
+    format_key(&mut t);
+    assert_eq!(status(&t), tr(Msg::Formatted));
+    assert_eq!(text(&t), default_format(IN_LITERAL));
+}
+
+#[test]
+fn vim_format_inside_a_literal_is_refused() {
+    use databasetui::editor::vim::Mode;
+    for keys in ["j==", "jjj=ip", "jVj="] {
+        let mut t = TestApp::vim();
+        t.keys("i");
+        t.type_str(IN_LITERAL);
+        t.keys("<Esc>gg0");
+        t.keys(keys);
+        assert_eq!(text(&t), IN_LITERAL, "{keys}");
+        assert_eq!(status(&t), tr(Msg::FormatStartsInsideToken), "{keys}");
+        assert_eq!(vim_mode(&t), Mode::Normal, "{keys}");
+        assert!(!t.app.tabs().active().buffer.in_group(), "{keys}");
+        // `.` refuses again.
+        t.keys(".");
+        assert_eq!(text(&t), IN_LITERAL, "{keys}");
+        // No empty undo step: the first `u` undoes the typed text.
+        t.keys("u");
+        assert_eq!(text(&t), "", "{keys}");
+    }
+}

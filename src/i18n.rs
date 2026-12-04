@@ -981,6 +981,9 @@ pub enum Msg {
     AlreadyFormatted,
     /// Status: nothing to format, as every statement is unsupported.
     NothingToFormat,
+    /// Status: the lines to format start inside a string or comment, so
+    /// nothing was formatted.
+    FormatStartsInsideToken,
     /// Title of a result tab showing a plan.
     PlanTitle,
     /// Output summary of an explained statement.
@@ -2049,6 +2052,12 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::AlreadyFormatted) => "já está formatado",
         (Locale::En, Msg::NothingToFormat) => "nothing to format: unsupported statements",
         (Locale::PtBr, Msg::NothingToFormat) => "nada a formatar: statements não suportados",
+        (Locale::En, Msg::FormatStartsInsideToken) => {
+            "the selection starts inside a string or comment: nothing was formatted"
+        }
+        (Locale::PtBr, Msg::FormatStartsInsideToken) => {
+            "a seleção começa dentro de uma string ou comentário: nada foi formatado"
+        }
         (Locale::En | Locale::PtBr, Msg::PlanTitle) => "Plan",
         (Locale::En, Msg::OutputPlan) => "plan",
         (Locale::PtBr, Msg::OutputPlan) => "plano",

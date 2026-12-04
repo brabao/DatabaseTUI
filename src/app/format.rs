@@ -9,6 +9,7 @@ use crate::config::settings::Keymap;
 use crate::editor::buffer::Pos;
 use crate::format::{format, FormatOptions, Indent};
 use crate::i18n::{tr, trf, Msg};
+use crate::sql::LexState;
 use crate::ui::statusbar::MessageLevel;
 
 impl App {
@@ -23,7 +24,10 @@ impl App {
     /// The text is replaced only between the first and the last character
     /// that differ, as one undo step; the cursor stays on the same token
     /// (see [`crate::format::map_offset`]). A tab without a connection
-    /// formats with the generic dialect. In the vim keymap the tab first
+    /// formats with the generic dialect. Lines whose first one starts inside
+    /// a string, quoted identifier, comment or dollar body are refused:
+    /// nothing changes (no undo step) and the status bar says why; the
+    /// whole file is never refused. In the vim keymap the tab first
     /// goes back to normal mode (ending an insert, a visual selection and any
     /// snippet session). Sets the status message.
     pub fn format_active(&mut self, lines: Option<Range<usize>>) {
@@ -51,6 +55,21 @@ impl App {
             return;
         }
         let (first, last) = (range.start, range.end.min(count) - 1);
+        if !whole {
+            // Lexed from its first line, a range that starts inside a
+            // string, quoted identifier, comment or dollar body would read
+            // that token's text as SQL and rewrite it: refused. A range
+            // that ends inside one keeps it whole (one verbatim token).
+            tab.sync_tokens(dialect);
+            if tab
+                .tokens
+                .line_start_state(first)
+                .is_some_and(|s| *s != LexState::Normal)
+            {
+                self.set_status(tr(Msg::FormatStartsInsideToken), MessageLevel::Warning);
+                return;
+            }
+        }
         let s = &tab.settings;
         let mut opts = FormatOptions {
             indent: Indent {
