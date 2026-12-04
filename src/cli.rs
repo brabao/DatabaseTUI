@@ -16,14 +16,21 @@ pub enum Cli {
 
 /// Parses the arguments after the program name. Any argument other than
 /// `--version`/`-V` and `--help`/`-h` is an error carrying the message to
-/// print. The first recognised flag wins.
+/// print. Exactly one option, or none, is accepted.
 pub fn parse<I, S>(args: I) -> Result<Cli, String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
     let mut args = args.into_iter();
-    match args.next().as_ref().map(AsRef::as_ref) {
+    let first = args.next();
+    if let Some(extra) = args.next() {
+        return Err(format!(
+            "databasetui: unexpected argument '{}'\nTry 'databasetui --help'.",
+            extra.as_ref()
+        ));
+    }
+    match first.as_ref().map(AsRef::as_ref) {
         None => Ok(Cli::Run),
         Some("--version" | "-V") => Ok(Cli::Version),
         Some("--help" | "-h") => Ok(Cli::Help),
@@ -78,5 +85,7 @@ mod tests {
         assert!(e.contains("unknown option '--x'"), "{e}");
         let e = parse(["a"]).unwrap_err();
         assert!(e.contains("unexpected argument 'a'"), "{e}");
+        let e = parse(["--version", "extra"]).unwrap_err();
+        assert!(e.contains("unexpected argument 'extra'"), "{e}");
     }
 }
