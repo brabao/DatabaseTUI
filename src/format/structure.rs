@@ -17,7 +17,9 @@
 //! - **inside a clause** ([`Node`]): comma lists, parenthesis groups (a
 //!   subquery, a call's arguments, a plain list or a bracket), conditions
 //!   split at their top-level `AND`/`OR`, `CASE` expressions, the `ON` of a
-//!   `JOIN` (a nested [`Clause`]) and single tokens.
+//!   `JOIN` (a nested [`Clause`]), the clauses inside a window or an ordered
+//!   aggregate (`PARTITION BY`, `ORDER BY`, a frame, `SEPARATOR`, also
+//!   nested [`Clause`]s) and single tokens.
 //!
 //! # Shape
 //!
@@ -38,10 +40,14 @@
 //! Node::Condition(parts)    every part but the first starts with its AND/OR
 //! Node::Paren { kind, open, body, close }    close is None when unbalanced
 //!                           (the body then runs to the end of its range);
-//!                           a Subquery's body is Node::Clause items
+//!                           a Subquery's body is Node::Clause items, and
+//!                           so is a Call's or List's that holds window or
+//!                           aggregate clauses (the arguments before them
+//!                           are an Other clause)
 //! Node::Case { case, operand, arms, end }    each arm starts with its
 //!                           WHEN (… THEN …) or ELSE token
-//! Node::Clause(Clause)      the ON of a JOIN, as the last node of its body
+//! Node::Clause(Clause)      the ON of a JOIN, as the last node of its body;
+//!                           a subquery's, window's or aggregate's clause
 //! ```
 //!
 //! A layout gives each [`Node`] a flat form (its tokens joined by the
@@ -49,7 +55,8 @@
 //! condition a line before each `AND`/`OR`, a paren group its body indented
 //! on its own lines (a subquery's clauses each on a line), a `CASE` one arm
 //! per line with `END` back at the `CASE`'s level, the `ON` of a join on the
-//! next line. A [`Tok::break_before`] token always starts a line, so a group
+//! next line, a window's or aggregate's clauses each on a line (their commas
+//! a list of their own, not arguments). A [`Tok::break_before`] token always starts a line, so a group
 //! holding one is always broken. The compact layout (`layout.rs`) is that
 //! reading of the tree.
 
@@ -129,7 +136,7 @@ pub enum ClauseKind {
     Having,
     /// `WINDOW`.
     Window,
-    /// `ORDER BY`.
+    /// `ORDER BY`, of a query, a window or an aggregate.
     OrderBy,
     /// `LIMIT`.
     Limit,
@@ -164,7 +171,14 @@ pub enum ClauseKind {
     Create,
     /// `TABLE` (the PostgreSQL statement).
     Table,
-    /// Tokens before any recognized head; its head is empty.
+    /// `PARTITION BY` of a window.
+    PartitionBy,
+    /// The frame of a window: `ROWS`, `RANGE` or `GROUPS`, then its bounds.
+    Frame,
+    /// `SEPARATOR` of MySQL's `GROUP_CONCAT`.
+    Separator,
+    /// Tokens before any recognized head (in a window or an aggregate:
+    /// the window name or the arguments); its head is empty.
     Other,
 }
 
@@ -202,7 +216,11 @@ pub struct Paren {
     pub kind: ParenKind,
     /// The `(` or `[` token.
     pub open: usize,
-    /// What is inside: [`Node::Clause`] items for a subquery.
+    /// What is inside: [`Node::Clause`] items for a subquery, and for a
+    /// call or list holding window or aggregate clauses
+    /// ([`ClauseKind::PartitionBy`], [`ClauseKind::OrderBy`],
+    /// [`ClauseKind::Frame`], [`ClauseKind::Separator`]; the arguments
+    /// before them are a [`ClauseKind::Other`] clause).
     pub body: Vec<Node>,
     /// The matching `)` or `]`, or `None` when it is missing.
     pub close: Option<usize>,
@@ -226,7 +244,8 @@ pub struct Case {
 pub enum Node {
     /// One token, which never breaks inside.
     Token(usize),
-    /// A nested clause (the `ON` of a `JOIN`, a subquery's clauses).
+    /// A nested clause (the `ON` of a `JOIN`, a subquery's clauses, a
+    /// window's or an ordered aggregate's clauses).
     Clause(Clause),
     /// Items separated by top-level commas; every item but the last ends
     /// with its `,` token.
@@ -323,6 +342,7 @@ const PAREN_KEYWORDS: &[&str] = &[
     "ROW",
     "SELECT",
     "SET",
+    "SETS",
     "THEN",
     "UNION",
     "UNIQUE",
@@ -835,7 +855,8 @@ impl Parser<'_> {
         let (xa, xb) = (self.text(a), self.text(b));
         let punct = |t: &Tok, x: &str, set: &[&str]| t.kind == K::Punct && set.contains(&x);
         if tb.kind == K::Comment {
-            return !punct(ta, xa, &["(", "["]);
+            // `f( -- c`: a line comment is set apart even after an opener.
+            return tb.line_comment || !punct(ta, xa, &["(", "["]);
         }
         if ta.kind == K::Comment {
             return !(tb.kind == K::Semicolon || punct(tb, xb, &[",", ")", "]"]));
@@ -1134,6 +1155,14 @@ impl Parser<'_> {
                 None => i = self.step(i, hi),
             }
         }
+        self.assemble(lo, hi, &heads)
+    }
+
+    /// The clauses of `lo..hi` given their `heads` (each head's first
+    /// token, kind and end, in order; at least one). Own-line comments
+    /// right before a head go with its clause, and the tokens before the
+    /// first head (comments aside) are a [`ClauseKind::Other`] clause.
+    fn assemble(&self, lo: usize, hi: usize, heads: &[(usize, ClauseKind, usize)]) -> Vec<Clause> {
         let mut out = Vec::new();
         let mut boundary = lo;
         for (k, &(h, kind, end)) in heads.iter().enumerate() {
@@ -1287,19 +1316,66 @@ impl Parser<'_> {
         } else {
             ParenKind::List
         };
-        let body = if kind == ParenKind::Subquery {
-            self.clauses(open + 1, end, Shape::Query)
-                .into_iter()
-                .map(Node::Clause)
-                .collect()
-        } else {
-            self.seq(open + 1, end)
+        let clauses = match kind {
+            ParenKind::Subquery => Some(self.clauses(open + 1, end, Shape::Query)),
+            ParenKind::Call | ParenKind::List => self.inner_clauses(open + 1, end),
+            ParenKind::Bracket => None,
+        };
+        let body = match clauses {
+            Some(clauses) => clauses.into_iter().map(Node::Clause).collect(),
+            None => self.seq(open + 1, end),
         };
         Paren {
             kind,
             open,
             body,
             close,
+        }
+    }
+
+    /// The clauses of an aggregate's or a window's parentheses over
+    /// `lo..hi`, when they hold one at the top level: `PARTITION BY`,
+    /// `ORDER BY`, a frame (`ROWS`/`RANGE`/`GROUPS`) or MySQL's
+    /// `SEPARATOR`. The arguments or window name before the first one are a
+    /// [`ClauseKind::Other`] clause. `None` for a plain argument list.
+    fn inner_clauses(&self, lo: usize, hi: usize) -> Option<Vec<Clause>> {
+        let heads: Vec<(usize, ClauseKind, usize)> = self
+            .top(lo, hi)
+            .into_iter()
+            .filter_map(|i| {
+                let (kind, end) = self.inner_head_at(i)?;
+                Some((i, kind, end.min(hi)))
+            })
+            .collect();
+        (!heads.is_empty()).then(|| self.assemble(lo, hi, &heads))
+    }
+
+    /// The head of a window or aggregate clause starting at code token `i`,
+    /// if any: its kind and end.
+    fn inner_head_at(&self, i: usize) -> Option<(ClauseKind, usize)> {
+        use ClauseKind as C;
+        let next = self.next_code[i];
+        let keyword = self.toks[i].kind == TokenKind::Keyword;
+        match self.word(i) {
+            "PARTITION" if keyword => Some((C::PartitionBy, self.absorb_one(i, "BY")?)),
+            "ORDER" if keyword => Some((C::OrderBy, self.absorb_one(i, "BY")?)),
+            // `ROWS BETWEEN …`, `RANGE UNBOUNDED PRECEDING`,
+            // `GROUPS CURRENT ROW`, `ROWS 2 PRECEDING`: not a column named
+            // `range`.
+            "ROWS" | "RANGE" | "GROUPS" => {
+                let bound = matches!(self.word_at(next), "BETWEEN" | "UNBOUNDED" | "CURRENT")
+                    || matches!(
+                        self.word_at(next.and_then(|n| self.next_code[n])),
+                        "PRECEDING" | "FOLLOWING"
+                    );
+                bound.then_some((C::Frame, i + 1))
+            }
+            "SEPARATOR"
+                if keyword && next.is_some_and(|n| self.toks[n].kind == TokenKind::String) =>
+            {
+                Some((C::Separator, i + 1))
+            }
+            _ => None,
         }
     }
 
@@ -1488,6 +1564,86 @@ mod tests {
         };
         assert_eq!(case.arms.len(), 1);
         assert!(case.operand.is_empty());
+    }
+
+    /// The clause kinds of a parenthesis group's body, when it holds
+    /// clauses; `None` when it is a plain argument list.
+    fn paren_clauses(body: &[Node]) -> Option<Vec<ClauseKind>> {
+        body.iter()
+            .map(|n| match n {
+                Node::Clause(c) => Some(c.kind),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The first parenthesis group of `nodes`, searched depth first.
+    fn first_paren(nodes: &[Node]) -> Option<&Paren> {
+        nodes.iter().find_map(|n| match n {
+            Node::Paren(p) => Some(p),
+            Node::List(items) | Node::Condition(items) => items.iter().find_map(|i| first_paren(i)),
+            Node::Clause(c) => first_paren(&c.body),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn window_and_aggregate_clauses() {
+        use ClauseKind as C;
+        let src_of = |s: &str| format!("select {s} from t");
+        for (expr, want) in [
+            (
+                "sum(x) over (partition by a, b order by c rows between unbounded preceding \
+                 and current row)",
+                vec![C::PartitionBy, C::OrderBy, C::Frame],
+            ),
+            (
+                "string_agg(x, ',' order by a, b)",
+                vec![C::Other, C::OrderBy],
+            ),
+            (
+                "group_concat(distinct x order by y separator ',')",
+                vec![C::Other, C::OrderBy, C::Separator],
+            ),
+            ("array_agg(x order by y)", vec![C::Other, C::OrderBy]),
+            (
+                "percentile_cont(0.5) within group (order by x)",
+                vec![C::OrderBy],
+            ),
+            (
+                "count(*) over (w order by x range 2 preceding)",
+                vec![C::Other, C::OrderBy, C::Frame],
+            ),
+        ] {
+            let src = src_of(expr);
+            let s = parse(&src).expect("supported");
+            assert_eq!(s.flatten(), (0..s.tail.start).collect::<Vec<_>>(), "{src}");
+            // The last paren of the select item holds the clauses.
+            let paren = s.clauses[0].body.iter().rev().find_map(|n| match n {
+                Node::Paren(p) => Some(p),
+                _ => None,
+            });
+            let paren = paren.expect("a paren");
+            assert_eq!(paren_clauses(&paren.body), Some(want), "{src}");
+        }
+        // The named window of a WINDOW clause.
+        let src = "select sum(x) over w from t window w as (partition by a order by b)";
+        let s = parse(src).expect("supported");
+        let paren = first_paren(&s.clauses[2].body).expect("a paren");
+        assert_eq!(
+            paren_clauses(&paren.body),
+            Some(vec![C::PartitionBy, C::OrderBy])
+        );
+        // Words that are only names or arguments here split nothing.
+        for src in [
+            "select f(rows, range, groups) from t",
+            "select f(a, b) from t",
+            "select coalesce(separator, 'x') from t",
+        ] {
+            let s = parse(src).expect("supported");
+            let paren = first_paren(&s.clauses[0].body).expect("a paren");
+            assert_eq!(paren_clauses(&paren.body), None, "{src}");
+        }
     }
 
     #[test]

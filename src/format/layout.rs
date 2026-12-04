@@ -25,12 +25,19 @@
 //!   in;
 //! - **parenthesis** (subquery, call, list): the body on its own lines, one
 //!   level in, and the `)` back at the level of the line that opened it; a
-//!   subquery's clauses each on a line, a list one item per line. One token
-//!   inside (`(id)`, `count(*)`) is not a group: breaking it gains nothing;
+//!   subquery's clauses each on a line, a list one item per line. A window
+//!   or an ordered aggregate puts its arguments (a list of their own) and
+//!   each of its clauses (`PARTITION BY`, `ORDER BY`, the frame,
+//!   `SEPARATOR`) on a line, and a clause's list breaks like a top-level
+//!   clause's, only when it does not fit. One token inside (`(id)`,
+//!   `count(*)`) is not a group: breaking it gains nothing;
 //! - **`CASE`**: each `WHEN`/`ELSE` on a line, one level in, `END` back.
 //!
 //! Levels are relative to the line a group starts on, so a group that opens
-//! on a line closes at that line's level. Width counts the base indentation,
+//! on a line closes at that line's level. A line comment at the end of a
+//! line does not count toward the width (it cannot move), and a comment
+//! alone on its line that ends a list item or a clause before a `)` stays at
+//! that item's level. Width counts the base indentation,
 //! tabs by `tab_width` (to the next tab stop) and wide characters as two
 //! columns. A token is never split: a line with nowhere to break stays long.
 //!
@@ -39,7 +46,7 @@
 
 use unicode_width::UnicodeWidthChar;
 
-use super::structure::{Case, Clause, Node, Paren, ParenKind, Statement, Tok};
+use super::structure::{Case, Clause, Node, Paren, Statement, Tok};
 use super::{FormatOptions, KeywordCase};
 use crate::sql::TokenKind;
 
@@ -233,14 +240,28 @@ impl<'a> Builder<'a> {
 
     /// Nodes one after the other, a space between them (`lead`: and before
     /// the first). A nested clause (the `ON` of a `JOIN`) brings its own
-    /// line.
+    /// line. Comments alone on their lines that end the nodes (before a
+    /// `)`, say) stay at the level of what they end, not one level in.
     fn seq(&mut self, nodes: &[Node], lead: bool) {
         for (k, n) in nodes.iter().enumerate() {
             if (k > 0 || lead) && !matches!(n, Node::Clause(_)) {
-                self.sep(Brk::Space);
+                let brk = if self.trailing_own_line(&nodes[k..]) {
+                    Brk::Same
+                } else {
+                    Brk::Space
+                };
+                self.sep(brk);
             }
             self.node(n);
         }
+    }
+
+    /// `nodes` are comments only, the first one alone on its line.
+    fn trailing_own_line(&self, nodes: &[Node]) -> bool {
+        let comment =
+            |n: &Node| matches!(n, Node::Token(i) if self.toks[*i].kind == TokenKind::Comment);
+        matches!(nodes.first(), Some(Node::Token(i)) if self.toks[*i].own_line)
+            && nodes.iter().all(comment)
     }
 
     fn node(&mut self, n: &Node) {
@@ -323,7 +344,11 @@ impl<'a> Builder<'a> {
         self.token(p.open);
         self.level += 1;
         match (p.kind, p.body.as_slice()) {
-            (ParenKind::Subquery, body) => {
+            // A subquery's clauses, or a window's or an aggregate's
+            // (`PARTITION BY`, `ORDER BY`, a frame, `SEPARATOR`, after the
+            // arguments): each on a line, so a list inside one is that
+            // clause's, never the call's arguments.
+            (_, body @ [Node::Clause(_), ..]) => {
                 for n in body {
                     self.sep(Brk::Line);
                     match n {
@@ -490,7 +515,8 @@ impl<'a> Printer<'a> {
     /// Whether the group opened at `open` (closed at `close`) fits flat:
     /// it and the text after it up to the next place a line may break stay
     /// within the width, on each line they span (a token may hold line
-    /// breaks; the lines inside it are its own).
+    /// breaks; the lines inside it are its own). A line comment does not
+    /// count: it ends the line wherever it starts.
     fn fits(&self, cmds: &[Cmd], open: usize, close: usize) -> bool {
         let Some(max) = self.opts.max_line_length else {
             return true;
@@ -498,6 +524,9 @@ impl<'a> Printer<'a> {
         let mut col = self.col;
         for (j, cmd) in cmds.iter().enumerate().skip(open + 1) {
             match *cmd {
+                // A line comment ends the line and may run past the width
+                // (it cannot move): what came before it fits.
+                Cmd::Text(i) if self.toks[i].line_comment => return true,
                 Cmd::Text(i) => match self.widths[i] {
                     Some(w) => col += w,
                     None => {
@@ -592,10 +621,15 @@ mod tests {
     /// Formats PostgreSQL `src`, checking that the guard accepts the result
     /// and that formatting it again changes nothing.
     fn fmt(src: &str, o: &FormatOptions) -> String {
-        let out = format(src, Dialect::Postgres, o);
+        fmt_in(Dialect::Postgres, src, o)
+    }
+
+    /// [`fmt`] in `dialect`.
+    fn fmt_in(dialect: Dialect, src: &str, o: &FormatOptions) -> String {
+        let out = format(src, dialect, o);
         assert_eq!(out.skipped, 0, "refused or unsupported: {src:?}");
-        assert!(guard::verify(src, &out.text, Dialect::Postgres), "{src:?}");
-        let again = format(&out.text, Dialect::Postgres, o);
+        assert!(guard::verify(src, &out.text, dialect), "{src:?}");
+        let again = format(&out.text, dialect, o);
         assert_eq!(again.text, out.text, "not idempotent: {src:?}");
         out.text
     }
@@ -615,7 +649,16 @@ mod tests {
     /// The table check: `src` at `width` gives `want` with four spaces per
     /// level, and the same lines with tabs (a tab as wide as four spaces).
     fn check(src: &str, width: Option<usize>, want: &str) {
-        assert_eq!(fmt(src, &opts(width)), want, "spaces, width {width:?}");
+        check_in(Dialect::Postgres, src, width, want);
+    }
+
+    /// [`check`] in `dialect`.
+    fn check_in(dialect: Dialect, src: &str, width: Option<usize>, want: &str) {
+        assert_eq!(
+            fmt_in(dialect, src, &opts(width)),
+            want,
+            "spaces, width {width:?}"
+        );
         let tabs = FormatOptions {
             indent: Indent {
                 tabs: true,
@@ -624,7 +667,11 @@ mod tests {
             },
             ..opts(width)
         };
-        assert_eq!(fmt(src, &tabs), tabbed(want), "tabs, width {width:?}");
+        assert_eq!(
+            fmt_in(dialect, src, &tabs),
+            tabbed(want),
+            "tabs, width {width:?}"
+        );
     }
 
     /// The example of design §6.6.1, at the default width and narrower.
@@ -1029,6 +1076,213 @@ mod tests {
              FROM orders o\n\
              JOIN customers c ON c.id = o.customer_id AND c.region = o.region\n\
              WHERE o.status IN (SELECT status FROM statuses WHERE kind = 'open') AND o.total > 100",
+        );
+    }
+
+    #[test]
+    fn window_and_aggregate_clauses() {
+        // A window that fits stays whole; one that does not puts each of
+        // its clauses on a line, and their commas are not arguments.
+        let src = "select sum(x) over (partition by a, b order by c) from t";
+        for width in [120, 80] {
+            check(
+                src,
+                Some(width),
+                "SELECT sum(x) OVER (PARTITION BY a, b ORDER BY c)\nFROM t",
+            );
+        }
+        check(
+            src,
+            Some(40),
+            "SELECT sum(x) OVER (\n    PARTITION BY a, b\n    ORDER BY c\n)\nFROM t",
+        );
+        let src = "select sum(amount) over (partition by customer_id, region order by paid_at \
+                   rows between unbounded preceding and current row) as running_total_for_customer \
+                   from payments";
+        for width in [120, 80, 40] {
+            check(
+                src,
+                Some(width),
+                "SELECT sum(amount) OVER (\n    PARTITION BY customer_id, region\n    \
+                 ORDER BY paid_at\n    ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW\n\
+                 ) AS running_total_for_customer\nFROM payments",
+            );
+        }
+        // An ordered aggregate: the arguments stay a list, the ORDER BY is
+        // a clause with its own list.
+        let src = "select customer_id, string_agg(product_name, ', ' order by purchased_at desc, \
+                   product_name) as products from purchases group by customer_id";
+        check(
+            src,
+            Some(120),
+            "SELECT customer_id, string_agg(product_name, ', ' ORDER BY purchased_at DESC, \
+             product_name) AS products\nFROM purchases\nGROUP BY customer_id",
+        );
+        check(
+            src,
+            Some(80),
+            "SELECT\n    customer_id,\n    string_agg(\n        product_name, ', '\n        \
+             ORDER BY purchased_at DESC, product_name\n    ) AS products\nFROM purchases\n\
+             GROUP BY customer_id",
+        );
+        check(
+            src,
+            Some(40),
+            "SELECT\n    customer_id,\n    string_agg(\n        product_name, ', '\n        \
+             ORDER BY\n            purchased_at DESC,\n            product_name\n    \
+             ) AS products\nFROM purchases\nGROUP BY customer_id",
+        );
+        let src = "select string_agg(x, ',' order by a, b) from t";
+        for width in [120, 80, 40] {
+            check(
+                src,
+                Some(width),
+                "SELECT string_agg(x, ',' ORDER BY a, b)\nFROM t",
+            );
+        }
+        check(
+            src,
+            Some(30),
+            "SELECT string_agg(\n    x, ','\n    ORDER BY a, b\n)\nFROM t",
+        );
+        let src = "select array_agg(name order by created_at desc) as names from t";
+        for width in [120, 80] {
+            check(
+                src,
+                Some(width),
+                "SELECT array_agg(name ORDER BY created_at DESC) AS names\nFROM t",
+            );
+        }
+        check(
+            src,
+            Some(40),
+            "SELECT array_agg(\n    name\n    ORDER BY created_at DESC\n) AS names\nFROM t",
+        );
+        // MySQL's GROUP_CONCAT, with its SEPARATOR.
+        let src = "select customer_id, group_concat(distinct product_name order by product_name \
+                   separator ', ') as products from purchases group by customer_id";
+        check_in(
+            Dialect::Mysql,
+            src,
+            Some(120),
+            "SELECT customer_id, group_concat(DISTINCT product_name ORDER BY product_name \
+             SEPARATOR ', ') AS products\nFROM purchases\nGROUP BY customer_id",
+        );
+        for width in [80, 40] {
+            check_in(
+                Dialect::Mysql,
+                src,
+                Some(width),
+                "SELECT\n    customer_id,\n    group_concat(\n        DISTINCT product_name\n        \
+                 ORDER BY product_name\n        SEPARATOR ', '\n    ) AS products\n\
+                 FROM purchases\nGROUP BY customer_id",
+            );
+        }
+        check_in(
+            Dialect::Mysql,
+            "select group_concat(x order by y separator ',') from t",
+            Some(50),
+            "SELECT group_concat(x ORDER BY y SEPARATOR ',')\nFROM t",
+        );
+        // A named window.
+        let src = "select sum(x) over w from t window running as (partition by customer_id \
+                   order by paid_at)";
+        for width in [120, 80] {
+            check(
+                src,
+                Some(width),
+                "SELECT sum(x) OVER w\nFROM t\n\
+                 WINDOW running AS (PARTITION BY customer_id ORDER BY paid_at)",
+            );
+        }
+        check(
+            src,
+            Some(40),
+            "SELECT sum(x) OVER w\nFROM t\nWINDOW running AS (\n    PARTITION BY customer_id\n    \
+             ORDER BY paid_at\n)",
+        );
+        check(
+            "select sum(x) over w from t window w as (partition by a order by b)",
+            Some(40),
+            "SELECT sum(x) OVER w\nFROM t\nWINDOW w AS (PARTITION BY a ORDER BY b)",
+        );
+    }
+
+    #[test]
+    fn trailing_comment_does_not_count_for_width() {
+        // The IN list fits; only the comment after it runs over.
+        check(
+            "select a from t where c.国 in ('日本', '中国', '韓国') -- コメント\n and d = 1",
+            Some(40),
+            "SELECT a\nFROM t\nWHERE c.国 IN ('日本', '中国', '韓国') -- コメント\n    AND d = 1",
+        );
+        check(
+            "select a from t where aaaa = 1 and bbbb = 2 -- a long comment that runs well past \
+             the width limit of eighty columns\n",
+            Some(80),
+            "SELECT a\nFROM t\nWHERE aaaa = 1 AND bbbb = 2 -- a long comment that runs well past \
+             the width limit of eighty columns\n",
+        );
+        check(
+            "select first_column, second_column -- a long comment past the width\nfrom t",
+            Some(40),
+            "SELECT first_column, second_column -- a long comment past the width\nFROM t",
+        );
+    }
+
+    #[test]
+    fn comment_before_closer_at_item_level() {
+        check(
+            "select f(a, b\n-- c\n) from t",
+            Some(120),
+            "SELECT f(\n    a,\n    b\n    -- c\n)\nFROM t",
+        );
+        check(
+            "select a from t where x in (select 1 from u\n-- inner\n)",
+            Some(120),
+            "SELECT a\nFROM t\nWHERE x IN (\n    SELECT 1\n    FROM u\n    -- inner\n)",
+        );
+        // Inside an expression, a continuation line is still one level in.
+        check(
+            "select a +\n-- c\nb from t",
+            Some(120),
+            "SELECT a +\n    -- c\n    b\nFROM t",
+        );
+    }
+
+    #[test]
+    fn comment_after_opener_takes_a_space() {
+        check(
+            "select f(-- c\na, b) from t",
+            Some(120),
+            "SELECT f( -- c\n    a,\n    b\n)\nFROM t",
+        );
+        // A block comment stays glued.
+        check(
+            "select f(/* c */ a, b) from t",
+            Some(120),
+            "SELECT f(/* c */ a, b)\nFROM t",
+        );
+    }
+
+    #[test]
+    fn grouping_and_frame_words_are_keywords() {
+        check_in(
+            Dialect::Mysql,
+            "select a, count(*) from t group by a with rollup",
+            Some(120),
+            "SELECT a, count(*)\nFROM t\nGROUP BY a WITH ROLLUP",
+        );
+        check(
+            "select a, b from t group by grouping sets ((a), (b)), cube (a, b), rollup (a)",
+            Some(120),
+            "SELECT a, b\nFROM t\nGROUP BY GROUPING SETS ((a), (b)), cube(a, b), rollup(a)",
+        );
+        check(
+            "select sum(x) over (order by y rows between current row and unbounded following) from t",
+            Some(120),
+            "SELECT sum(x) OVER (ORDER BY y ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)\n\
+             FROM t",
         );
     }
 }
