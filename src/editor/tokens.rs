@@ -121,6 +121,14 @@ impl TokenCache {
         self.lines.splice(head..stop, fresh);
     }
 
+    /// The lexer's state at the start of line `line` (as of the last
+    /// sync): [`LexState::Normal`] between tokens, another state when the
+    /// line starts inside a string, quoted identifier, comment or dollar
+    /// body. `None` past the last line.
+    pub fn line_start_state(&self, line: usize) -> Option<&LexState> {
+        self.lines.get(line).map(|l| &l.start)
+    }
+
     /// The tokens of lines `lines` of `buf` (as of the last sync), in byte
     /// offsets of the whole text: the tokens of [`tokenize`](crate::sql::tokenize)
     /// on the whole text that overlap those lines, cut at their edges. A
@@ -605,6 +613,31 @@ mod tests {
                 check(&cache, &buf, d, &mut rng, &format!("{d:?} edit {edits}"));
             }
         }
+    }
+
+    #[test]
+    fn line_start_state_reports_open_tokens() {
+        let text = "select 'a\nb\n\nc' as x, /* d\ne */ 1\nfrom t";
+        let buf = Buffer::from_text(text);
+        let cache = synced(&buf, Dialect::Generic);
+        let quoted = |s: &LexState| matches!(s, LexState::Quoted { quote: b'\'', .. });
+        assert_eq!(cache.line_start_state(0), Some(&LexState::Normal));
+        assert!(cache.line_start_state(1).is_some_and(quoted));
+        assert!(cache.line_start_state(2).is_some_and(quoted));
+        assert!(cache.line_start_state(3).is_some_and(quoted));
+        assert!(matches!(
+            cache.line_start_state(4),
+            Some(LexState::BlockComment { .. })
+        ));
+        assert_eq!(cache.line_start_state(5), Some(&LexState::Normal));
+        assert_eq!(cache.line_start_state(6), None, "past the end");
+        // A dollar body (PostgreSQL) too.
+        let buf = Buffer::from_text("select $$a\nb$$");
+        let cache = synced(&buf, Dialect::Postgres);
+        assert!(matches!(
+            cache.line_start_state(1),
+            Some(LexState::Dollar { .. })
+        ));
     }
 
     #[test]
