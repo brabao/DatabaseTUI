@@ -22,6 +22,9 @@ pub enum Action {
     /// Explain and analyze the statement under the cursor (or the
     /// selection): it runs, and is undone afterwards.
     ExplainAnalyze,
+    /// Format the SQL of the active tab (the selection's lines, or the
+    /// whole file). Global like [`Action::Run`]: it acts on the active tab.
+    Format,
     /// Cancel the running statement.
     Cancel,
     /// Commit the active tab's transaction.
@@ -159,6 +162,7 @@ impl Action {
         Action::Run,
         Action::Explain,
         Action::ExplainAnalyze,
+        Action::Format,
         Action::Cancel,
         Action::Commit,
         Action::Rollback,
@@ -250,6 +254,7 @@ impl Action {
             Action::Run => Msg::KeyRun,
             Action::Explain => Msg::KeyExplain,
             Action::ExplainAnalyze => Msg::KeyExplainAnalyze,
+            Action::Format => Msg::KeyFormat,
             Action::Cancel => Msg::KeyCancel,
             Action::Commit => Msg::KeyCommit,
             Action::Rollback => Msg::KeyRollback,
@@ -340,6 +345,13 @@ impl Chord {
     pub fn matches(&self, k: &KeyEvent) -> bool {
         let mask = KeyModifiers::CONTROL | KeyModifiers::ALT;
         let code_ok = match (self.code, k.code) {
+            // `Alt+Shift+F` is not `Alt+f`: a chord with `SHIFT` needs the
+            // uppercase character or the `SHIFT` bit on the event.
+            (KeyCode::Char(a), KeyCode::Char(b))
+                if self.mods.intersects(mask) && self.mods.contains(SHIFT) =>
+            {
+                a == b || (k.modifiers.contains(SHIFT) && a.eq_ignore_ascii_case(&b))
+            }
             (KeyCode::Char(a), KeyCode::Char(b)) if self.mods.intersects(mask) => {
                 a.eq_ignore_ascii_case(&b)
             }
@@ -356,6 +368,9 @@ impl Chord {
         }
         if self.mods.contains(KeyModifiers::ALT) {
             out.push_str("Alt+");
+        }
+        if self.mods.contains(KeyModifiers::SHIFT) {
+            out.push_str("Shift+");
         }
         match self.code {
             KeyCode::Char(c) => out.push(c),
@@ -429,6 +444,7 @@ pub struct Binding {
 const NONE: KeyModifiers = KeyModifiers::NONE;
 const CTRL: KeyModifiers = KeyModifiers::CONTROL;
 const ALT: KeyModifiers = KeyModifiers::ALT;
+const SHIFT: KeyModifiers = KeyModifiers::SHIFT;
 
 const fn key(code: KeyCode) -> Chord {
     Chord::new(code, NONE)
@@ -503,6 +519,17 @@ pub const BINDINGS: &[Binding] = &[
     bind(
         Action::ExplainAnalyze,
         &[alt(KeyCode::Char('E'))],
+        Scope::Global,
+    ),
+    // `Alt+Shift+F` exists because many Linux desktops (KDE, Xfce, Cinnamon)
+    // lock the screen on `Ctrl+Alt+L`. Terminals send `Ctrl+Alt+L` as `Esc`
+    // followed by `Ctrl+L`, which crossterm reads as `Ctrl+Alt+L`.
+    bind(
+        Action::Format,
+        &[
+            Chord::new(KeyCode::Char('L'), CTRL.union(ALT)),
+            Chord::new(KeyCode::Char('F'), ALT.union(SHIFT)),
+        ],
         Scope::Global,
     ),
     bind(Action::Cancel, &[key(KeyCode::F(9))], Scope::Global),
@@ -818,6 +845,7 @@ mod tests {
             Action::Run
             | Action::Explain
             | Action::ExplainAnalyze
+            | Action::Format
             | Action::Cancel
             | Action::Commit
             | Action::Rollback
@@ -1016,6 +1044,13 @@ mod tests {
             (KeyCode::Char('e'), alt, ed, Some(ExplainAnalyze)),
             (KeyCode::Char('E'), alt | shift, files, Some(ExplainAnalyze)),
             (KeyCode::Char('e'), ctrl | alt, ed, None),
+            (KeyCode::Char('l'), ctrl | alt, ed, Some(Format)),
+            (KeyCode::Char('L'), ctrl | alt | shift, ed, Some(Format)),
+            (KeyCode::Char('F'), alt | shift, ed, Some(Format)),
+            (KeyCode::Char('F'), alt, ed, Some(Format)),
+            // Plain `Alt+f` is not the format key.
+            (KeyCode::Char('f'), alt, ed, None),
+            (KeyCode::Char('l'), ctrl, ed, None),
         ];
         for (code, mods, c, want) in cases {
             assert_eq!(action_for(&ev(code, mods), c), want, "{code:?} {mods:?}");
@@ -1045,6 +1080,10 @@ mod tests {
         assert_eq!(keys_label(Action::Run), Some("F5 / Ctrl+Enter".into()));
         assert_eq!(keys_label(Action::Explain), Some("Ctrl+E".into()));
         assert_eq!(keys_label(Action::ExplainAnalyze), Some("Alt+E".into()));
+        assert_eq!(
+            keys_label(Action::Format),
+            Some("Ctrl+Alt+L / Alt+Shift+F".into())
+        );
         assert_eq!(keys_label(Action::FocusLeft), Some("Alt+←".into()));
         assert_eq!(keys_label(Action::Help), Some("F12 / ?".into()));
         let l = |c, m| Chord::new(c, m).label();

@@ -12,7 +12,6 @@ use super::App;
 use crate::config::settings::Keymap;
 use crate::editor::view::scrolled_top;
 use crate::editor::EditorView;
-use crate::sql::Dialect;
 use crate::ui::cmdline::CmdLine;
 use crate::ui::completion_popup::{popup_rect, CompletionPopup};
 use crate::ui::db_tree::DbTreePanel;
@@ -145,13 +144,7 @@ impl App {
         }
         let inner = block.inner(r.editor);
         f.render_widget(block, r.editor);
-        let dialect = self
-            .tabs
-            .active()
-            .connection_id
-            .as_deref()
-            .and_then(|id| self.store.get(id))
-            .map_or(Dialect::Generic, |c| Dialect::for_kind(c.kind));
+        let dialect = self.dialect_of(self.tabs.active().id);
         let vim_on = self.keymap == Keymap::Vim;
         let vim_shared = &self.vim;
         let tab = self.tabs.active_mut();

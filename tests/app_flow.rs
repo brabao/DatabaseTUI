@@ -6299,3 +6299,45 @@ fn test_connection_ssh_error_names_stage() {
     );
     assert_eq!(server.attempts(), 0);
 }
+
+#[test]
+fn format_is_one_undo_step() {
+    let mut t = TestApp::new();
+    let src = "select a,b from t where x = 1";
+    t.type_str(src);
+    t.key(KeyCode::Home, KeyModifiers::NONE);
+    for _ in 0..10 {
+        t.plain(KeyCode::Right);
+    }
+    let before = t.app.tabs().active().buffer.cursor();
+    t.key(
+        KeyCode::Char('l'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    );
+    assert_ne!(t.app.tabs().active().buffer.text(), src);
+    t.key(KeyCode::Char('z'), KeyModifiers::CONTROL);
+    let tab = t.app.tabs().active();
+    assert_eq!(tab.buffer.text(), src);
+    assert_eq!(tab.buffer.cursor(), before);
+}
+
+#[test]
+fn save_as_resolves_editorconfig_again() {
+    let mut t = TestApp::new();
+    std::fs::write(
+        t.workspace().join(".editorconfig"),
+        "root = true\n[*.sql]\nindent_style = tab\nmax_line_length = 60\n",
+    )
+    .unwrap();
+    // A console starts with the `[editor]` defaults ...
+    let s = &t.app.tabs().active().settings;
+    assert!(!s.indent_tabs && !s.max_line_length_set);
+    t.type_str("select 1");
+    t.key(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    t.type_str("b.sql");
+    t.plain(KeyCode::Enter);
+    // ... and the new name brings the workspace's rules.
+    let s = &t.app.tabs().active().settings;
+    assert!(s.indent_tabs);
+    assert_eq!(s.line_limit(120), Some(60));
+}

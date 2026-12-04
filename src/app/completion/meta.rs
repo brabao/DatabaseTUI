@@ -636,6 +636,14 @@ impl App {
         Some(Dialect::for_kind(self.store.get(conn)?.kind))
     }
 
+    /// The dialect the tab's text is lexed and formatted with: its
+    /// connection's, or [`Dialect::Generic`] without one. Every consumer
+    /// of the tab's token cache goes through this, so they never disagree
+    /// (a disagreement would re-lex the whole file on every key).
+    pub(in crate::app) fn dialect_of(&self, tab_id: u64) -> Dialect {
+        self.tab_dialect(tab_id).unwrap_or(Dialect::Generic)
+    }
+
     /// Whether statement `index` of run `run_id` of tab `tab_id` ends the
     /// transaction, typed as SQL: `COMMIT` (or PostgreSQL's `END`) as a
     /// Commit, `ROLLBACK` (not `ROLLBACK TO` a savepoint) as a Rollback.

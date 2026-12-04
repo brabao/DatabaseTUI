@@ -87,6 +87,7 @@ the binding table in `src/app/keys.rs`.
 | `F5 / Ctrl+Enter` | Run statement |
 | `Ctrl+E` | Explain |
 | `Alt+E` | Explain analyze |
+| `Ctrl+Alt+L / Alt+Shift+F` | Format SQL |
 | `F9` | Cancel run |
 | `F7` | Commit |
 | `F8` | Rollback |
@@ -112,6 +113,10 @@ the binding table in `src/app/keys.rs`.
 
 `F1`–`F4` (or `Alt+1`–`Alt+4`) show and focus a hidden panel, focus a visible one, and
 hide the panel when it already has focus. Result and Output share the bottom dock.
+
+`Ctrl+Alt+L` locks the screen on several Linux desktops (KDE, Xfce, Cinnamon), which is why
+`Alt+Shift+F` formats too. Formatting works on the selected lines, or on the whole file, and
+changes only whitespace and keyword case, as a single undo step (see Configuration).
 
 **Files** (panel focused)
 
@@ -915,12 +920,18 @@ indent_size = 4
 # tab_width = 4        # defaults to indent_size
 insert_final_newline = false
 trim_trailing_whitespace = false
+
+[format]               # Ctrl+Alt+L / Alt+Shift+F
+keyword_case = "upper" # or "lower" / "preserve"
+lines_between_statements = 1 # 0 to 2
+max_line_length = 120  # 40 to 1000; used when .editorconfig has none
 ```
 
 For files in the workspace, `.editorconfig` files inside the workspace folder apply
 (those in folders above its root are ignored): `indent_style`, `indent_size`,
-`tab_width`, `insert_final_newline` and `trim_trailing_whitespace`. Saving applies the
-settings as a single undo step.
+`tab_width`, `max_line_length` (the formatter's width; `off` means no limit),
+`insert_final_newline` and `trim_trailing_whitespace`. Saving applies the
+settings as a single undo step. The rules are read again when "Save as" gives a console a name.
 
 ### Known limitations
 
@@ -1006,7 +1017,7 @@ starting with `pt` selects Portuguese, anything else English.
 
 | Path | Contents |
 |---|---|
-| `~/.config/databasetui/config.toml` | settings (`language`, `clipboard`, `keymap`, `connect_timeout_secs`, `[editor]`, `[completion]`) |
+| `~/.config/databasetui/config.toml` | settings (`language`, `clipboard`, `keymap`, `connect_timeout_secs`, `[editor]`, `[completion]`, `[format]`) |
 | `~/.config/databasetui/snippets.toml` | your snippets (optional; see [Autocomplete and snippets](#autocomplete-and-snippets)) |
 | `~/.config/databasetui/connections.toml` | saved connections (never contains passwords; those go to the system keyring) |
 | `~/.local/share/databasetui/workspace/` | your SQL files (and their `.editorconfig`) |

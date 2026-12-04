@@ -4,7 +4,9 @@
 use std::borrow::Cow;
 use std::path::Path;
 
-use ec4rs::property::{FinalNewline, IndentSize, IndentStyle, TabWidth, TrimTrailingWs};
+use ec4rs::property::{
+    FinalNewline, IndentSize, IndentStyle, MaxLineLen, TabWidth, TrimTrailingWs,
+};
 use ec4rs::{ConfigFiles, Properties, PropertiesSource};
 
 use crate::config::settings::{EditorDefaults, IndentStyle as DefaultStyle};
@@ -22,9 +24,30 @@ pub struct EditorSettings {
     pub insert_final_newline: bool,
     /// Strip trailing spaces and tabs when saving.
     pub trim_trailing_whitespace: bool,
+    /// The `max_line_length` of `.editorconfig`: `Some(n)` for a limit,
+    /// `None` for `off` (no limit). Only meaningful when
+    /// [`EditorSettings::max_line_length_set`] is true.
+    pub max_line_length: Option<usize>,
+    /// Whether `.editorconfig` said anything valid about `max_line_length`.
+    /// When false, the formatter uses the `[format]` table of `config.toml`
+    /// (see [`EditorSettings::line_limit`]). A flag rather than an
+    /// `Option<Option<usize>>` so the three cases (unset, off, limit) read
+    /// clearly at the call sites.
+    pub max_line_length_set: bool,
 }
 
 impl EditorSettings {
+    /// The width the formatter wraps at: the `.editorconfig` value when it
+    /// gave one (`None` for `off`), else `fallback` (the `[format]`
+    /// `max_line_length`).
+    pub fn line_limit(&self, fallback: usize) -> Option<usize> {
+        if self.max_line_length_set {
+            self.max_line_length
+        } else {
+            Some(fallback)
+        }
+    }
+
     /// The settings given by the `[editor]` defaults alone.
     pub fn from_defaults(d: &EditorDefaults) -> Self {
         let indent_size = d.indent_size.max(1);
@@ -34,6 +57,8 @@ impl EditorSettings {
             tab_width: d.tab_width.unwrap_or(indent_size).max(1),
             insert_final_newline: d.insert_final_newline,
             trim_trailing_whitespace: d.trim_trailing_whitespace,
+            max_line_length: None,
+            max_line_length_set: false,
         }
     }
 }
@@ -105,6 +130,17 @@ pub fn resolve(file: &Path, workspace_root: &Path, defaults: &EditorDefaults) ->
     }
     if let Ok(TrimTrailingWs::Value(b)) = props.get::<TrimTrailingWs>() {
         s.trim_trailing_whitespace = b;
+    }
+    match props.get::<MaxLineLen>() {
+        Ok(MaxLineLen::Value(n)) if n > 0 => {
+            s.max_line_length = Some(n);
+            s.max_line_length_set = true;
+        }
+        Ok(MaxLineLen::Off) => {
+            s.max_line_length = None;
+            s.max_line_length_set = true;
+        }
+        _ => {}
     }
     s
 }
@@ -219,5 +255,30 @@ mod tests {
             apply_on_save("a  \nb\t", &off),
             Cow::Borrowed("a  \nb\t")
         ));
+    }
+
+    #[test]
+    fn max_line_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().canonicalize().unwrap();
+        std::fs::write(
+            ws.join(".editorconfig"),
+            "root = true\n[*.sql]\nmax_line_length = 80\n[*.txt]\nmax_line_length = off\n\
+             [*.md]\nmax_line_length = bogus\n",
+        )
+        .unwrap();
+        let d = EditorDefaults::default();
+        let a = resolve(&ws.join("a.sql"), &ws, &d);
+        assert_eq!((a.max_line_length, a.max_line_length_set), (Some(80), true));
+        assert_eq!(a.line_limit(120), Some(80));
+        let t = resolve(&ws.join("a.txt"), &ws, &d);
+        assert_eq!((t.max_line_length, t.max_line_length_set), (None, true));
+        assert_eq!(t.line_limit(120), None);
+        // Absent or invalid: the `config.toml` value decides.
+        for f in ["a.rs", "a.md"] {
+            let u = resolve(&ws.join(f), &ws, &d);
+            assert!(!u.max_line_length_set, "{f}");
+            assert_eq!(u.line_limit(120), Some(120));
+        }
     }
 }

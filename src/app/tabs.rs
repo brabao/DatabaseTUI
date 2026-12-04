@@ -1,5 +1,6 @@
 //! Editor tabs: consoles and workspace files, each with its own session.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -449,6 +450,30 @@ impl EditorTab {
         }
         let (start, _) = buf.selection()?;
         Some((buf.selected_text()?, buf.byte_offset(start)))
+    }
+
+    /// The lines the selection touches, as a range (end exclusive): the
+    /// vim visual selection while in a visual mode, else the editor's. A
+    /// selection that ends at column 0 of a later line does not touch that
+    /// line. `None` without a selection.
+    pub fn selected_lines(&self) -> Option<Range<usize>> {
+        let buf = &self.buffer;
+        if let Some(span) = self.vim.visual_span(buf) {
+            let (first, last) = match span {
+                VisualSpan::Chars { start, end } => (start.line, end.line),
+                VisualSpan::Lines { first, last } | VisualSpan::Block { first, last, .. } => {
+                    (first, last)
+                }
+            };
+            return Some(first..last + 1);
+        }
+        let (start, end) = buf.selection()?;
+        let last = if end.col == 0 && end.line > start.line {
+            end.line - 1
+        } else {
+            end.line
+        };
+        Some(start.line..last + 1)
     }
 
     /// Whether the current statement's result has a full page loaded and the

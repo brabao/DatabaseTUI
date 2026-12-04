@@ -24,6 +24,7 @@ mod draw;
 pub mod event;
 mod exec;
 mod files;
+mod format;
 mod history;
 pub mod keys;
 pub mod layout;
@@ -54,7 +55,7 @@ use tokio::task::JoinHandle;
 use crate::clipboard::{Clipboard, ClipboardMode, CopyResult, PasteTarget};
 use crate::config::connections::ConnectionStore;
 use crate::config::file_connections::FileConnections;
-use crate::config::settings::{CompletionSettings, Keymap, Settings};
+use crate::config::settings::{CompletionSettings, FormatSettings, Keymap, Settings};
 use crate::db::worker::{RunKind, SessionEvent, SessionId};
 use crate::db::ConnectContext;
 use crate::editor::vim::VimShared;
@@ -172,6 +173,8 @@ pub struct App {
     snippets_path: PathBuf,
     /// The `[completion]` settings.
     completion_settings: CompletionSettings,
+    /// The `[format]` settings.
+    format_settings: FormatSettings,
     /// The metadata worker the picker's database step started to list
     /// databases, while nothing else uses it: closed once the list came
     /// and the step no longer waits for it.
@@ -393,6 +396,7 @@ impl App {
             snippets,
             snippets_path,
             completion_settings: settings.completion.clone(),
+            format_settings: settings.format.clone(),
             picker_meta: None,
             workspace,
             files,
@@ -983,6 +987,7 @@ impl App {
             Action::Run => self.execute(),
             Action::Explain => self.explain(false),
             Action::ExplainAnalyze => self.explain(true),
+            Action::Format => self.format_active(None),
             Action::Cancel => self.cancel(),
             Action::Commit => self.tx_command(true),
             Action::Rollback => self.tx_command(false),

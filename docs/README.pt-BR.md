@@ -90,6 +90,7 @@ batem com a tabela de atalhos em `src/app/keys.rs`.
 | `F5 / Ctrl+Enter` | Executar |
 | `Ctrl+E` | Explain |
 | `Alt+E` | Explain analyze |
+| `Ctrl+Alt+L / Alt+Shift+F` | Formatar SQL |
 | `F9` | Cancelar execução |
 | `F7` | Commit |
 | `F8` | Rollback |
@@ -115,6 +116,11 @@ batem com a tabela de atalhos em `src/app/keys.rs`.
 
 `F1`–`F4` (ou `Alt+1`–`Alt+4`) mostram e focam um painel oculto, focam um painel visível e
 ocultam o painel quando ele já está em foco. Resultado e Saída dividem o painel inferior.
+
+`Ctrl+Alt+L` bloqueia a tela em vários desktops Linux (KDE, Xfce, Cinnamon); por isso
+`Alt+Shift+F` também formata. A formatação vale para as linhas selecionadas ou para o
+arquivo inteiro, só muda espaços e a caixa das palavras-chave, num único passo de undo
+(veja Configuração).
 
 **Arquivos** (painel em foco)
 
@@ -931,12 +937,18 @@ indent_size = 4
 # tab_width = 4        # padrão: indent_size
 insert_final_newline = false
 trim_trailing_whitespace = false
+
+[format]               # Ctrl+Alt+L / Alt+Shift+F
+keyword_case = "upper" # ou "lower" / "preserve"
+lines_between_statements = 1 # 0 a 2
+max_line_length = 120  # 40 a 1000; vale quando o .editorconfig não tem
 ```
 
 Para arquivos do workspace valem os `.editorconfig` dentro da pasta do workspace (os de
 pastas acima da raiz são ignorados): `indent_style`, `indent_size`, `tab_width`,
-`insert_final_newline` e `trim_trailing_whitespace`. Ao salvar, os ajustes viram um único
-passo de undo.
+`max_line_length` (a largura do formatador; `off` é sem limite), `insert_final_newline` e
+`trim_trailing_whitespace`. Ao salvar, os ajustes viram um único passo de undo. As regras são
+lidas de novo quando o "Salvar como" dá nome a um console.
 
 ### Limitações conhecidas
 
@@ -1024,7 +1036,7 @@ e qualquer outro valor, inglês.
 
 | Caminho | Conteúdo |
 |---|---|
-| `~/.config/databasetui/config.toml` | configurações (`language`, `clipboard`, `keymap`, `connect_timeout_secs`, `[editor]`, `[completion]`) |
+| `~/.config/databasetui/config.toml` | configurações (`language`, `clipboard`, `keymap`, `connect_timeout_secs`, `[editor]`, `[completion]`, `[format]`) |
 | `~/.config/databasetui/snippets.toml` | seus snippets (opcional; veja [Autocomplete e snippets](#autocomplete-e-snippets)) |
 | `~/.config/databasetui/connections.toml` | conexões salvas (nunca contém senhas; elas vão para o keyring do sistema) |
 | `~/.local/share/databasetui/workspace/` | seus arquivos SQL (e seus `.editorconfig`) |
