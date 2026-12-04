@@ -6331,7 +6331,9 @@ fn save_as_resolves_editorconfig_again() {
     .unwrap();
     // A console starts with the `[editor]` defaults ...
     let s = &t.app.tabs().active().settings;
-    assert!(!s.indent_tabs && !s.max_line_length_set);
+    assert!(
+        !s.indent_tabs && s.max_line_length == databasetui::editor::editorconfig::LineLimit::Unset
+    );
     t.type_str("select 1");
     t.key(KeyCode::Char('s'), KeyModifiers::CONTROL);
     t.type_str("b.sql");
