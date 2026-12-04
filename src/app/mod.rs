@@ -359,6 +359,11 @@ impl App {
             startup.push((w.clone(), MessageLevel::Warning));
         }
 
+        let (theme, theme_warnings) = Theme::resolve(settings.theme.as_ref(), settings.color_mode);
+        for w in theme_warnings {
+            startup.push((w, MessageLevel::Warning));
+        }
+
         let tabs = Tabs::with_defaults(settings.editor.clone());
         let mut app = App {
             rt,
@@ -369,7 +374,7 @@ impl App {
             session_tx,
             next_session: 0,
             next_run: 0,
-            theme: Theme::default(),
+            theme,
             hint: keys::status_hint(),
             tabs,
             vis: Visibility::default(),

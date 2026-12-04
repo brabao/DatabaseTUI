@@ -1037,6 +1037,11 @@ trim_trailing_whitespace = false
 keyword_case = "upper" # or "lower" / "preserve"
 lines_between_statements = 1 # 0 to 2
 max_line_length = 120  # 40 to 1000; used when .editorconfig has none
+
+[theme]                # see Theme below
+name = "dark"          # or "light"
+colors = "auto"        # "auto", "truecolor" or "256"
+# keyword = "#7aa2f7"  # any color name below, as "#rrggbb" or 0 to 255
 ```
 
 For files in the workspace, `.editorconfig` files inside the workspace folder apply
@@ -1044,6 +1049,28 @@ For files in the workspace, `.editorconfig` files inside the workspace folder ap
 `tab_width`, `max_line_length` (the formatter's width; `off` means no limit),
 `insert_final_newline` and `trim_trailing_whitespace`. Saving applies the
 settings as a single undo step. The rules are read again when "Save as" gives a console a name.
+
+### Theme
+
+`[theme]` in `config.toml` picks a built-in palette (`name = "dark"`, the default, or
+`"light"` for light terminal backgrounds) and can override single colors.
+
+- **Color mode.** With `colors = "auto"`, databasetui uses truecolor when `COLORTERM` is
+  `truecolor` or `24bit`, or `TERM` ends in `-direct`; otherwise the 256-color palette. It
+  only reads the environment once at startup and never queries the terminal. Over SSH
+  `COLORTERM` usually does not arrive, and in tmux it depends on your configuration
+  (`set -g default-terminal "tmux-256color"` plus `set -as terminal-features ",*:RGB"`);
+  in those cases set `colors = "truecolor"` if your terminal supports it, or `"256"` to
+  force the fallback.
+- **Overrides.** Any of these names can be set to `"#rrggbb"` or to a number from 0 to
+  255 (a palette index, used as is in both modes): `accent`, `on_accent`, `border`,
+  `border_focused`, `text`, `dim`, `keyword`, `string`, `number`, `comment`, `identifier`,
+  `null`, `selection_bg`, `cursor_line_bg`, `search_bg`, `search_current_bg`,
+  `placeholder_bg`, `error`, `warning`, `ok`, `production`. In 256-color mode a hex color
+  becomes the nearest index of the 6x6x6 cube or the gray ramp (16 to 255).
+- **Mistakes.** An unknown theme name, a bad `colors`, a misspelled color or an unknown
+  key shows a warning in the status bar and that field keeps its default; the rest of the
+  file still applies.
 
 ### Known limitations
 
@@ -1148,7 +1175,7 @@ starting with `pt` selects Portuguese, anything else English.
 
 | Path | Contents |
 |---|---|
-| `~/.config/databasetui/config.toml` | settings (`language`, `clipboard`, `keymap`, `connect_timeout_secs`, `[editor]`, `[completion]`, `[format]`) |
+| `~/.config/databasetui/config.toml` | settings (`language`, `clipboard`, `keymap`, `connect_timeout_secs`, `[editor]`, `[completion]`, `[format]`, `[theme]`) |
 | `~/.config/databasetui/snippets.toml` | your snippets (optional; see [Autocomplete and snippets](#autocomplete-and-snippets)) |
 | `~/.config/databasetui/connections.toml` | saved connections (never contains passwords; those go to the system keyring) |
 | `~/.local/share/databasetui/workspace/` | your SQL files (and their `.editorconfig`) |

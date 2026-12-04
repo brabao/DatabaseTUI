@@ -87,10 +87,16 @@ fn main() -> anyhow::Result<()> {
     }
     let paths = AppPaths::resolve()?;
     // The warning text needs the locale, so it is built after `i18n::init`.
-    let (settings, settings_error) = match Settings::read(&paths.config_dir.join("config.toml")) {
+    let (mut settings, settings_error) = match Settings::read(&paths.config_dir.join("config.toml"))
+    {
         Ok(s) => (s, None),
         Err(msg) => (Settings::default(), Some(msg)),
     };
+    // The environment is read once, here (design 6.3); no terminal query.
+    settings.color_mode = databasetui::ui::theme::detect_modes(
+        std::env::var("COLORTERM").ok().as_deref(),
+        std::env::var("TERM").ok().as_deref(),
+    );
     i18n::init(i18n::detect(
         settings.language.as_deref(),
         env_language().as_deref(),

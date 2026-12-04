@@ -406,6 +406,16 @@ pub enum Msg {
     HistoryUnavailable,
     /// `config.toml` could not be read; arg `msg`.
     ConfigInvalid,
+    /// `[theme]` is not a table; arg `value`.
+    ThemeNotATable,
+    /// Unknown `[theme] name`; args `value`, `names`.
+    ThemeBadName,
+    /// Invalid `[theme] colors`; args `value`, `modes`.
+    ThemeBadColors,
+    /// Unknown key in `[theme]`; arg `key`.
+    ThemeUnknownKey,
+    /// Invalid color in `[theme]`; args `key`, `value`.
+    ThemeBadColor,
     /// A copy was too big for OSC 52 and no system clipboard is in use.
     ClipboardTooLarge,
     /// Key help (Result): copy the selection.
@@ -1470,6 +1480,30 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::HistoryUnavailable) => "Histórico indisponível: {msg}",
         (Locale::En, Msg::ConfigInvalid) => "Invalid config.toml ({msg}); using the defaults",
         (Locale::PtBr, Msg::ConfigInvalid) => "config.toml inválido ({msg}); usando os padrões",
+        (Locale::En, Msg::ThemeNotATable) => "[theme] must be a table, got {value}; using the defaults",
+        (Locale::PtBr, Msg::ThemeNotATable) => {
+            "[theme] deve ser uma tabela, veio {value}; usando os padrões"
+        }
+        (Locale::En, Msg::ThemeBadName) => {
+            "[theme] name {value} is unknown (use {names}); using dark"
+        }
+        (Locale::PtBr, Msg::ThemeBadName) => {
+            "[theme] name {value} desconhecido (use {names}); usando dark"
+        }
+        (Locale::En, Msg::ThemeBadColors) => {
+            "[theme] colors {value} is invalid (use {modes}); using auto"
+        }
+        (Locale::PtBr, Msg::ThemeBadColors) => {
+            "[theme] colors {value} inválido (use {modes}); usando auto"
+        }
+        (Locale::En, Msg::ThemeUnknownKey) => "[theme] has an unknown key: {key}",
+        (Locale::PtBr, Msg::ThemeUnknownKey) => "[theme] tem uma chave desconhecida: {key}",
+        (Locale::En, Msg::ThemeBadColor) => {
+            "[theme] {key} = {value} is not a color (use \"#rrggbb\" or 0 to 255); using the default"
+        }
+        (Locale::PtBr, Msg::ThemeBadColor) => {
+            "[theme] {key} = {value} não é uma cor (use \"#rrggbb\" ou 0 a 255); usando o padrão"
+        }
         (Locale::En, Msg::ClipboardTooLarge) => {
             "Too large for the terminal clipboard (OSC 52); use export"
         }
