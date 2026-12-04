@@ -103,8 +103,11 @@ list closed, in the standard keymap and in vim's normal mode, it is the palette.
 - `Vim::handle_key(&mut VimShared, &mut Buffer, KeyEvent, &VimContext) -> VimOutcome`
   applies one key. Whatever needs the app comes back as a `VimOutcome`: `Copied` (to the
   clipboard), `Paste(PasteRequest)` (read the clipboard, then `Vim::apply_paste`; the
-  request carries the buffer version, and a stale paste is dropped), `Run`, `Ex` (`:w`,
-  `:q`, `:wq`, `:x`, `:e`), `Info` / `Error` (status bar). `app::vim` carries them out.
+  request carries the buffer version, and a stale paste is dropped), `Run`,
+  `Explain { analyze }` (`<Space>e` / `<Space>E`), `Format { lines }` (`=` with a motion,
+  `==`, `=` in visual and `<Space>f`; `None` is the whole file, and the app formats),
+  `Ex` (`:w`, `:q`, `:wq`, `:x`, `:e`), `Info` / `Error` (status bar). `app::vim` carries
+  them out.
 - Submodules: `motion` (motions and their exclusive/inclusive/linewise kind), `ops`
   (operators, the register, put), `textobj`, `visual`, `block` (visual block geometry
   and the replicated insert), `search` (vim patterns to `SearchQuery`, windowed search,

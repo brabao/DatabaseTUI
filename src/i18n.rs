@@ -292,6 +292,14 @@ pub enum Msg {
     VimHelpSearch,
     /// Vim help: `<Space>r`.
     VimHelpRun,
+    /// Vim help: `<Space>e`.
+    VimHelpExplain,
+    /// Vim help: `<Space>E`.
+    VimHelpExplainAnalyze,
+    /// Vim help: `<Space>f`.
+    VimHelpFormat,
+    /// Vim help: `={motion} / == / =`.
+    VimHelpFormatLines,
     /// Vim help: `:w`.
     VimHelpWrite,
     /// Vim help: `:q`.
@@ -1304,6 +1312,14 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::VimHelpSearch) => "Buscar no texto",
         (Locale::En, Msg::VimHelpRun) => "Run the query",
         (Locale::PtBr, Msg::VimHelpRun) => "Executar a consulta",
+        (Locale::En, Msg::VimHelpExplain) => "Explain the query",
+        (Locale::PtBr, Msg::VimHelpExplain) => "EXPLAIN da consulta",
+        (Locale::En, Msg::VimHelpExplainAnalyze) => "Explain analyze the query",
+        (Locale::PtBr, Msg::VimHelpExplainAnalyze) => "EXPLAIN ANALYZE da consulta",
+        (Locale::En, Msg::VimHelpFormat) => "Format SQL (the file or the selection)",
+        (Locale::PtBr, Msg::VimHelpFormat) => "Formatar SQL (o arquivo ou a seleção)",
+        (Locale::En, Msg::VimHelpFormatLines) => "Format lines (motion, line, selection)",
+        (Locale::PtBr, Msg::VimHelpFormatLines) => "Formatar linhas (movimento, linha, seleção)",
         (Locale::En, Msg::VimHelpWrite) => "Save the file",
         (Locale::PtBr, Msg::VimHelpWrite) => "Salvar o arquivo",
         (Locale::En, Msg::VimHelpQuit) => "Close the tab (or quit)",

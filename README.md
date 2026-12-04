@@ -233,6 +233,10 @@ itself, so the palette is reached with `Esc` and then `Ctrl+P`. See
 | `gv` | Select the last selection again |
 | `/ ? n N * #` | Search the text |
 | `<Space>r` | Run the query |
+| `<Space>e` | Explain the query |
+| `<Space>E` | Explain analyze the query |
+| `<Space>f` | Format SQL (the file or the selection) |
+| `={motion} / == / =` | Format lines (motion, line, selection) |
 | `:w` | Save the file |
 | `:q` | Close the tab (or quit) |
 | `:q!` | Close discarding changes |
@@ -739,16 +743,16 @@ pending keys.
   the editor's height; a count is ignored), `n N * #`, `/` and `?`; the arrows, `Home`,
   `End`, `PgUp` and `PgDn` too. Counts go up to 99999 (`3w`, `5j`, `12G`, `12gg`);
   further digits are ignored.
-- Operators `d c y` with a motion or a text object (`d2w`, `2dw`, `ci(`, `d/from<CR>`);
-  `dd cc yy D C x X s S Y J r ~ p P o O i a I A`; `u`, `Ctrl+r` and `.`; `gv`;
-  `v V Ctrl+v`; `:`; `<Space>r`.
+- Operators `d c y =` with a motion or a text object (`d2w`, `2dw`, `ci(`, `d/from<CR>`,
+  `=ip`); `dd cc yy == D C x X s S Y J r ~ p P o O i a I A`; `u`, `Ctrl+r` and `.`; `gv`;
+  `v V Ctrl+v`; `:`; `<Space>r`, `<Space>e`, `<Space>E` and `<Space>f`.
 - Text objects: ``iw aw iW aW i" a" i' a' i` a` i( a( ib ab i) a) i[ a[ i] a] i{ a{ iB
   aB ip ap`` (a count on a text object is ignored). Quote objects take the pair on the
   cursor's line, or the first one ahead on it; a doubled quote inside (`'it''s'`) is an
   escape, as in SQL, and a backslash is not special. Brackets span lines.
-- In visual modes: motions, text objects, `d x c s y p P r ~ u U J o O $ :`, `<Space>r`
-  and `F5`; `I` and `A` in visual block only (there `O` goes to the other corner on the
-  same line).
+- In visual modes: motions, text objects, `d x c s y p P r ~ u U J o O $ : =`,
+  `<Space>r`, `<Space>e`, `<Space>E`, `<Space>f` and `F5`; `I` and `A` in visual block
+  only (there `O` goes to the other corner on the same line).
 - Not supported: macros, named registers, marks other than `'<` and `'>`, `>` and `<`,
   `gu` / `gU`, replace mode (`R`), `Ctrl+a` / `Ctrl+x`, `H M L`, `zz`.
 
@@ -854,8 +858,16 @@ one. `G$x` then drops the last comma.
 
 **Running.** `<Space>r`, `F5` and `Ctrl+Enter` run the statement under the cursor; in
 visual mode they run the selected text (in a block, the text `y` would copy) and the
-selection stays. The leader is `Space`, with no timeout; the leader followed by any key
-other than `r` does nothing.
+selection stays. `<Space>e` and `<Space>E` explain the same text, as `Ctrl+E` and `Alt+E`
+do (EXPLAIN and EXPLAIN ANALYZE). The leader is `Space`, with no timeout; the leader
+followed by any key other than `r`, `e`, `E` or `f` does nothing.
+
+**Formatting.** `=` is an operator, as `d` and `y` are, and always works on whole lines:
+`=ip` formats the paragraph (usually the statement), `==` the cursor's line (`3==` three
+lines), `=G` down to the end and `=gg` up to the top; in visual modes `=` formats the
+lines the selection touches (in a block, the block's lines). `.` repeats it and `u` undoes
+it in one step. `<Space>f` formats the whole file, or the selected lines in visual mode,
+as `Ctrl+Alt+L` does, and is not repeated by `.`. The cursor stays on the same token.
 
 **Panels.** In Files, Databases, Result and Output the vim keymap adds `h j k l`, `gg`,
 `G`, `{n}G`, `{n}gg`, `0`, `^`, `$`, `Ctrl+d` / `Ctrl+u` and counts to the arrows (see

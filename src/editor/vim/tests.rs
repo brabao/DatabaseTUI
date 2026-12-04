@@ -2899,3 +2899,144 @@ fn rec_key_edit_drops_the_count_when_not_contiguous() {
 fn rec(keys: Vec<KeyEvent>) -> Vec<RecKey> {
     keys.into_iter().map(RecKey::Key).collect()
 }
+
+/// The `Format` outcome for `lines`.
+fn fmt(lines: std::ops::Range<usize>) -> VimOutcome {
+    VimOutcome::Format { lines: Some(lines) }
+}
+
+#[test]
+fn format_operator_ranges() {
+    let text4 = "a\nb\nc\nd";
+    let para = "x\n\na\n|b\nc\n\ny";
+    for (start, notation, want, mode) in [
+        // `==`: the cursor's line; with a count, that many lines.
+        ("a\n|b\nc", "==", fmt(1..2), Mode::Normal),
+        ("|a\nb\nc\nd", "3==", fmt(0..3), Mode::Normal),
+        ("|a\nb\nc\nd", "2=2=", fmt(0..4), Mode::Normal),
+        // A count past the last line stops there.
+        ("a\n|b\nc", "9==", fmt(1..3), Mode::Normal),
+        // `=` with a motion: the lines the motion covers, always whole.
+        (para, "=ip", fmt(2..5), Mode::Normal),
+        (para, "=ap", fmt(2..6), Mode::Normal),
+        ("a\n|b\nc\nd", "=G", fmt(1..4), Mode::Normal),
+        ("a\nb\n|c\nd", "=gg", fmt(0..3), Mode::Normal),
+        ("a\n|b\nc\nd", "=j", fmt(1..3), Mode::Normal),
+        ("a\n|b\nc\nd", "=k", fmt(0..2), Mode::Normal),
+        ("a|bc\nd", "=l", fmt(0..1), Mode::Normal),
+        ("a b|c\nd", "=iw", fmt(0..1), Mode::Normal),
+        // An exclusive motion ending at column 0 of a later line stops on
+        // the line before (`:h exclusive`), as `=}` does in vim.
+        ("|a\nb\n\nc", "=}", fmt(0..2), Mode::Normal),
+        // A search motion (to column 0 of a later line: the line before).
+        ("|a\nb\nxc\nd", "=/c<CR>", fmt(0..3), Mode::Normal),
+        ("|a\nb\nc\nd", "=/c<CR>", fmt(0..2), Mode::Normal),
+        // In visual modes: the lines the selection touches.
+        ("a\n|b\nc\nd", "Vj=", fmt(1..3), Mode::Normal),
+        ("a\n|b\nc\nd", "vjl=", fmt(1..3), Mode::Normal),
+        ("ab\n|cd\nef\ngh", "<C-v>jjl=", fmt(1..4), Mode::Normal),
+        ("ab\ncd\nef\n|gh", "<C-v>kk$=", fmt(1..4), Mode::Normal),
+        // The leader: the whole file, or the selection's lines.
+        (
+            text4,
+            "<Space>f",
+            VimOutcome::Format { lines: None },
+            Mode::Normal,
+        ),
+        ("a\n|b\nc\nd", "Vj<Space>f", fmt(1..3), Mode::Normal),
+        ("a\n|b\nc\nd", "<C-v>j<Space>f", fmt(1..3), Mode::Normal),
+        // EXPLAIN and EXPLAIN ANALYZE, in normal and visual (which stays,
+        // as for `<Space>r`).
+        (
+            text4,
+            "<Space>e",
+            VimOutcome::Explain { analyze: false },
+            Mode::Normal,
+        ),
+        (
+            text4,
+            "<Space>E",
+            VimOutcome::Explain { analyze: true },
+            Mode::Normal,
+        ),
+        (
+            text4,
+            "vl<Space>e",
+            VimOutcome::Explain { analyze: false },
+            Mode::Visual,
+        ),
+        (
+            text4,
+            "Vj<Space>E",
+            VimOutcome::Explain { analyze: true },
+            Mode::VisualLine,
+        ),
+        // `<Space>r` still runs.
+        (text4, "<Space>r", VimOutcome::Run, Mode::Normal),
+    ] {
+        let (got, got_mode, out) = run(start, notation);
+        let what = format!("{start:?} + {notation:?}");
+        assert_eq!(out.last(), Some(&want), "{what}");
+        assert_eq!(got_mode, mode, "{what}");
+        // The engine never edits: the app formats.
+        let plain = start.replace('|', "");
+        assert_eq!(got.replace('|', ""), plain, "{what}");
+    }
+    // The cursor stays where it was (the app keeps it on its token).
+    let (got, _, _) = run("a\n|b\nc\nd", "=G");
+    assert_eq!(got, "a\n|b\nc\nd");
+    let (got, _, _) = run("a\nb\n|c\nd", "=gg");
+    assert_eq!(got, "a\nb\n|c\nd");
+    // Only the leader's `f`, `e`, `E` and `r` mean something; a cancelled
+    // or failed `=` asks for nothing.
+    for (start, notation) in [
+        (text4, "<Space>x"),
+        (text4, "=<Esc>"),
+        (text4, "=x"),
+        ("a\nb\nc\n|d", "3=="),
+        ("a\nb\nc\n|d", "=j"),
+    ] {
+        let (_, mode, out) = run(start, notation);
+        assert_eq!(mode, Mode::Normal, "{start:?} + {notation:?}");
+        assert!(
+            out.iter().all(|o| *o == VimOutcome::Handled),
+            "{start:?} + {notation:?}: {out:?}"
+        );
+    }
+    // `=` waits for its motion with an underline and shows as pending.
+    let mut buf = buffer(text4);
+    let mut vim = Vim::default();
+    let mut sh = VimShared::default();
+    feed(&mut vim, &mut sh, &mut buf, "2=");
+    assert_eq!(vim.pending_keys(), "2=");
+    assert_eq!(vim.cursor_shape(), CursorShape::Underline);
+}
+
+#[test]
+fn format_dot_repeat() {
+    let para = "|a\nb\n\nc\nd\ne\n\nf";
+    // `.` repeats `=ip` on the paragraph under the cursor, `==` with its
+    // count, a visual `=` on a selection of the same shape.
+    for (start, notation, want) in [
+        (para, "=ipjjj.", fmt(3..6)),
+        ("|a\nb\nc\nd\ne", "2==jj.", fmt(2..4)),
+        ("|a\nb\nc\nd\ne", "2==jj3.", fmt(2..5)),
+        // The cursor stays where the selection left it.
+        ("|a\nb\nc\nd\ne", "Vj=j.", fmt(2..4)),
+        ("|ab\ncd\nef\ngh", "<C-v>jl=j.", fmt(2..4)),
+    ] {
+        let (_, mode, out) = run(start, notation);
+        assert_eq!(out.last(), Some(&want), "{start:?} + {notation:?}");
+        assert_eq!(mode, Mode::Normal, "{start:?} + {notation:?}");
+    }
+    // The leader's format is no change for `.`: the change before stays.
+    let (got, _, out) = run("|a b c d", "dw<Space>f.");
+    assert_eq!(got, "|c d");
+    assert_eq!(out.last(), Some(&VimOutcome::Copied("b ".into())));
+    // Nor are EXPLAIN and a run.
+    let (got, _, _) = run("|a b c d", "dw<Space>e<Space>r.");
+    assert_eq!(got, "|c d");
+    // A cancelled `=` keeps the change before.
+    let (got, _, _) = run("|a b c d", "dw=<Esc>.");
+    assert_eq!(got, "|c d");
+}

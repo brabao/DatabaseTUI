@@ -1,7 +1,7 @@
 //! Glue between the vim engine (`editor::vim`) and the app: keys reach the
 //! active tab's [`Vim`](crate::editor::vim::Vim), and its
-//! [`VimOutcome`]s turn into clipboard copies, runs, status messages and
-//! the `:` commands that save, close and open files.
+//! [`VimOutcome`]s turn into clipboard copies, runs, EXPLAINs, formatting,
+//! status messages and the `:` commands that save, close and open files.
 //! Also the keymap switch and the cursor shape the main loop applies.
 
 use crossterm::event::KeyEvent;
@@ -148,6 +148,8 @@ impl App {
                 }
             }
             VimOutcome::Run => self.execute(),
+            VimOutcome::Explain { analyze } => self.explain(analyze),
+            VimOutcome::Format { lines } => self.format_active(lines),
             VimOutcome::Info(msg) => self.set_status(msg, MessageLevel::Info),
             VimOutcome::Error(msg) => self.set_status(msg, MessageLevel::Error),
             VimOutcome::Ex(cmd) => return self.ex_command(cmd),
