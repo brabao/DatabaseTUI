@@ -1027,7 +1027,8 @@ pub enum Msg {
     PlanFooterRaw,
     /// Plan note: the database does not measure the plan.
     PlanNoteNoAnalyze,
-    /// Plan note: only the raw text is available.
+    /// Plan note: the server has no tree of this plan (an old MySQL, or a
+    /// statement its tree cannot show): only the raw text is available.
     PlanNoteNoTree,
     /// Plan note: the plan could not be converted.
     PlanNoteUnreadable,
@@ -2102,8 +2103,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::PlanFooter) => "[r] texto  [v] detalhes  [y] copiar",
         (Locale::En, Msg::PlanNoteNoAnalyze) => "the database does not measure the plan (no ANALYZE)",
         (Locale::PtBr, Msg::PlanNoteNoAnalyze) => "o banco não mede o plano (sem ANALYZE)",
-        (Locale::En, Msg::PlanNoteNoTree) => "version without FORMAT=TREE: text only",
-        (Locale::PtBr, Msg::PlanNoteNoTree) => "versão sem FORMAT=TREE: só o texto",
+        (Locale::En, Msg::PlanNoteNoTree) => "no tree for this statement: text only",
+        (Locale::PtBr, Msg::PlanNoteNoTree) => "sem árvore para este statement: só o texto",
         (Locale::En, Msg::PlanNoteUnreadable) => "could not read this plan",
         (Locale::PtBr, Msg::PlanNoteUnreadable) => "não consegui ler este plano",
         (Locale::En, Msg::PlanEmpty) => "the database returned no plan",
