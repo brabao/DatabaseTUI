@@ -50,7 +50,8 @@
 //! on its own lines (a subquery's clauses each on a line), a `CASE` one arm
 //! per line with `END` back at the `CASE`'s level, the `ON` of a join on the
 //! next line. A [`Tok::break_before`] token always starts a line, so a group
-//! holding one is always broken.
+//! holding one is always broken. The compact layout (`layout.rs`) is that
+//! reading of the tree.
 
 use std::ops::Range;
 
