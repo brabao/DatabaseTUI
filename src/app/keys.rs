@@ -326,7 +326,8 @@ impl Action {
 pub struct Chord {
     /// The key.
     pub code: KeyCode,
-    /// Required `CONTROL`/`ALT` bits (`SHIFT` is never required).
+    /// Required `CONTROL`/`ALT` bits. `SHIFT` is required only together
+    /// with one of them (`Alt+Shift+F`), see [`Chord::matches`].
     pub mods: KeyModifiers,
 }
 
@@ -340,8 +341,10 @@ impl Chord {
     /// `CONTROL` and `ALT` bits equal the chord's. Letters ignore case only
     /// when the chord has `CONTROL` or `ALT` (`Ctrl+T` and `Ctrl+Shift+T`
     /// both match); a plain-letter chord needs the exact character (`f` does
-    /// not match `F`). `SHIFT` itself is ignored: `?` arrives with it, and
-    /// `Shift+Tab` is `BackTab`.
+    /// not match `F`). `SHIFT` is ignored for chords without it (`?` arrives
+    /// with it, and `Shift+Tab` is `BackTab`); a chord that has `SHIFT` and
+    /// `CONTROL`/`ALT` (`Alt+Shift+F`) needs the uppercase character or the
+    /// `SHIFT` bit on the event, so `Alt+f` does not match it.
     pub fn matches(&self, k: &KeyEvent) -> bool {
         let mask = KeyModifiers::CONTROL | KeyModifiers::ALT;
         let code_ok = match (self.code, k.code) {

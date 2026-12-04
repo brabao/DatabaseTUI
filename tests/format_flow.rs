@@ -180,3 +180,103 @@ fn formatting_with_a_cursor_after_the_text_keeps_it_at_the_end() {
     assert_eq!(tab.buffer.cursor(), end);
     assert_ne!(end, Pos::default());
 }
+
+fn vim_mode(t: &TestApp) -> databasetui::editor::vim::Mode {
+    t.app.tabs().active().vim.mode()
+}
+
+fn cursor(t: &TestApp) -> Pos {
+    t.app.tabs().active().buffer.cursor()
+}
+
+#[test]
+fn vim_visual_lines_format_only_those_and_leave_visual() {
+    use databasetui::editor::vim::Mode;
+    let mut t = TestApp::vim();
+    let src = "select 1 from t;\nselect a,b from u;\nselect 3 from v;\nselect 4 from w;";
+    t.keys("i");
+    t.type_str(src);
+    t.keys("<Esc>ggjVj");
+    assert_eq!(vim_mode(&t), Mode::VisualLine);
+    format_key(&mut t);
+    let out = text(&t);
+    assert_eq!(vim_mode(&t), Mode::Normal);
+    assert!(out.starts_with("select 1 from t;\n"), "{out}");
+    assert!(out.ends_with("\nselect 4 from w;"), "{out}");
+    assert!(
+        out.contains("SELECT") && !out.contains("select a,b"),
+        "{out}"
+    );
+    assert!(t.app.tabs().active().selected_lines().is_none());
+    // The next motion moves the cursor, it does not grow a selection.
+    t.keys("j");
+    assert_eq!(vim_mode(&t), Mode::Normal);
+    assert!(t.app.tabs().active().selected_lines().is_none());
+    assert!(!t.app.tabs().active().buffer.in_group());
+    // One undo step restores text and cursor.
+    t.keys("u");
+    assert_eq!(text(&t), src);
+}
+
+#[test]
+fn vim_visual_format_undo_restores_cursor() {
+    let mut t = TestApp::vim();
+    t.keys("iselect a,b from t;\nselect 2<Esc>gg");
+    let before = cursor(&t);
+    t.keys("Vj");
+    format_key(&mut t);
+    t.keys("u");
+    assert_eq!(text(&t), "select a,b from t;\nselect 2");
+    assert_eq!(cursor(&t).line, before.line);
+}
+
+#[test]
+fn vim_insert_format_leaves_insert_with_one_undo_step() {
+    use databasetui::editor::vim::Mode;
+    let mut t = TestApp::vim();
+    t.keys("iselect a,b from t");
+    assert_eq!(vim_mode(&t), Mode::Insert);
+    format_key(&mut t);
+    assert_eq!(vim_mode(&t), Mode::Normal);
+    assert!(!t.app.tabs().active().buffer.in_group());
+    assert!(text(&t).contains("SELECT"));
+    // Typed text and format are two steps: first undo drops the format.
+    t.keys("u");
+    assert_eq!(text(&t), "select a,b from t");
+    t.keys("u");
+    assert_eq!(text(&t), "");
+}
+
+#[test]
+fn vim_insert_format_ends_snippet() {
+    let mut t = TestApp::vim();
+    t.keys("isel");
+    t.plain(KeyCode::Tab);
+    if t.app.tabs().active().snippet.is_none() {
+        // The prefix did not expand to a multi-stop snippet here.
+        return;
+    }
+    format_key(&mut t);
+    assert!(t.app.tabs().active().snippet.is_none());
+    assert!(!t.app.tabs().active().buffer.in_group());
+}
+
+#[test]
+fn explicit_lines_are_formatted_exactly() {
+    let mut t = TestApp::new();
+    t.type_str("select 1 from t;\n  select a,b from u; select c from v;\nselect 4 from w;");
+    t.app.format_active(Some(1..2));
+    let out = text(&t);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "select 1 from t;");
+    assert_eq!(*lines.last().unwrap(), "select 4 from w;");
+    // Base indent of the first formatted line, both statements formatted.
+    assert!(lines[1].starts_with("  SELECT"), "{out}");
+    assert_eq!(out.matches("SELECT").count(), 2, "{out}");
+    assert!(
+        !out.contains("select a,b") && !out.contains("select c"),
+        "{out}"
+    );
+    // A range of a single line leaves the other lines alone.
+    assert_eq!(status(&t), tr(Msg::Formatted));
+}

@@ -5,6 +5,7 @@
 use std::ops::Range;
 
 use super::App;
+use crate::config::settings::Keymap;
 use crate::editor::buffer::Pos;
 use crate::format::{format, FormatOptions, Indent};
 use crate::i18n::{tr, trf, Msg};
@@ -22,18 +23,28 @@ impl App {
     /// The text is replaced only between the first and the last character
     /// that differ, as one undo step; the cursor stays on the same token
     /// (see [`crate::format::map_offset`]). A tab without a connection
-    /// formats with the generic dialect. Sets the status message.
+    /// formats with the generic dialect. In the vim keymap the tab first
+    /// goes back to normal mode (ending an insert, a visual selection and any
+    /// snippet session). Sets the status message.
     pub fn format_active(&mut self, lines: Option<Range<usize>>) {
         let id = self.tabs.active().id;
         let dialect = self.dialect_of(id);
         let fs = self.format_settings.clone();
-        let tab = self.tabs.active_mut();
-        let count = tab.buffer.line_count();
         let selected = if lines.is_none() {
-            tab.selected_lines()
+            self.tabs.active().selected_lines()
         } else {
             None
         };
+        if self.keymap == Keymap::Vim {
+            // Out of a visual selection or an insert, and out of a snippet
+            // session, before the text moves under them (the selection was
+            // read above: leaving visual drops it).
+            self.end_snippet(id);
+            let tab = self.tabs.active_mut();
+            tab.vim.reset(&mut self.vim, &mut tab.buffer);
+        }
+        let tab = self.tabs.active_mut();
+        let count = tab.buffer.line_count();
         let whole = lines.is_none() && selected.is_none();
         let range = lines.or(selected).unwrap_or(0..count);
         if range.start >= count || range.end <= range.start {
