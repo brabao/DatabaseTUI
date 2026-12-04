@@ -9,12 +9,15 @@
 //! [`map_offset`] carries a cursor from the original text to the formatted
 //! one.
 //!
-//! Layout here is flat: each top-level clause (design §6.6.1) starts a line
-//! and everything else stays on it, broken only where a comment or a string
-//! continuation forces a line. [`structure`] holds the tree that a
-//! width-aware layout builds on.
+//! Layout is compact (design §6.6.1): each top-level clause starts a line,
+//! and everything else stays on its line unless it does not fit in
+//! [`FormatOptions::max_line_length`], in which case only what does not fit
+//! breaks (a list one item per line, a condition before its `AND`/`OR`, a
+//! parenthesis or `CASE` into a block). [`structure`] holds the tree of each
+//! statement; the layout engine builds a Wadler/Oppen document from it.
 
 mod guard;
+mod layout;
 pub mod structure;
 
 use std::ops::Range;
@@ -61,8 +64,9 @@ impl Indent {
 pub struct FormatOptions {
     /// One level of indentation.
     pub indent: Indent,
-    /// The width lines should fit in; `None` for no limit. Used by the
-    /// width-aware layout; the flat layout never breaks for width.
+    /// The width lines should fit in, in display columns (tabs by
+    /// [`Indent::tab_width`], wide characters as two). `None` for no limit:
+    /// then only comments break a group, and clauses still start lines.
     pub max_line_length: Option<usize>,
     /// The case of keywords in keyword position. [`KeywordCase::Preserve`]
     /// leaves them as written.
@@ -108,7 +112,7 @@ pub struct FormatOutcome {
 /// Never changes a token: if the whole result fails the final check, `src`
 /// comes back unchanged with every statement counted as skipped.
 pub fn format(src: &str, dialect: Dialect, opts: &FormatOptions) -> FormatOutcome {
-    format_with(src, dialect, opts, render_flat)
+    format_with(src, dialect, opts, layout::render)
 }
 
 /// [`format()`] with the renderer of one supported statement as a parameter
@@ -408,46 +412,6 @@ fn separator(prev: &Piece, next: &Piece, lines: usize) -> usize {
     }
 }
 
-/// Lays a statement out flat: each top-level clause on its own line (with
-/// the own-line comments right before it), at the base indentation; lines
-/// a comment or string forces inside a clause, one level in.
-fn render_flat(stmt: &Statement, src: &str, opts: &FormatOptions) -> String {
-    let n = stmt.tokens.len();
-    let mut starts = vec![false; n];
-    let mut outer = vec![false; n];
-    for c in &stmt.clauses {
-        starts[c.start] = true;
-        outer[c.start..c.head.end.max(c.start)].fill(true);
-    }
-    outer[stmt.tail.clone()].fill(true);
-    let unit = opts.indent.unit();
-    let len = match (stmt.tokens.first(), stmt.tokens.last()) {
-        (Some(a), Some(b)) => b.end - a.start,
-        _ => 0,
-    };
-    let mut out = String::with_capacity(len + len / 4);
-    for (i, t) in stmt.tokens.iter().enumerate() {
-        if i > 0 {
-            if starts[i] || t.break_before {
-                out.push('\n');
-                out.push_str(&opts.base_indent);
-                if !outer[i] {
-                    out.push_str(&unit);
-                }
-            } else if t.space {
-                out.push(' ');
-            }
-        }
-        let text = &src[t.start..t.end];
-        match (t.recase, opts.keyword_case) {
-            (true, KeywordCase::Upper) => out.extend(text.chars().map(|c| c.to_ascii_uppercase())),
-            (true, KeywordCase::Lower) => out.extend(text.chars().map(|c| c.to_ascii_lowercase())),
-            _ => out.push_str(text),
-        }
-    }
-    out
-}
-
 /// Carries a cursor at byte `offset` of `src` to `out`, a formatting of
 /// `src` (both lexed with the rules of `dialect`).
 ///
@@ -488,6 +452,7 @@ pub fn map_offset(src: &str, out: &str, dialect: Dialect, offset: usize) -> usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sql::split_statements;
 
     fn opts() -> FormatOptions {
         FormatOptions {
@@ -965,7 +930,7 @@ mod tests {
         // by the guard, and that statement goes back to its text.
         let src = "select a from t;\nselect b from u";
         let out = format_with(src, Dialect::Postgres, &opts(), |s, text, o| {
-            let mut t = render_flat(s, text, o);
+            let mut t = layout::render(s, text, o);
             if t.contains('b') {
                 t = t.replace('b', "B");
             }
@@ -979,17 +944,19 @@ mod tests {
     fn comments_kept() {
         assert_eq!(
             fmt("select a, -- first\n b /* mid */ + 1\n-- the table\nfrom t -- end"),
-            "SELECT a, -- first\n    b /* mid */ + 1\n-- the table\nFROM t -- end"
+            "SELECT\n    a, -- first\n    b /* mid */ + 1\n-- the table\nFROM t -- end"
         );
         assert_eq!(
             fmt_with("select 1 # one\nfrom t", Dialect::Mysql, &opts()),
             "SELECT 1 # one\nFROM t"
         );
         // A comment alone on its line stays alone; a line comment before a
-        // comma keeps the comma after it.
+        // comma keeps the comma after it. The list holds forced breaks, so
+        // it breaks one item per line, and a line forced inside an item is
+        // a continuation, one level in.
         assert_eq!(
             fmt("select a\n  /* own */\n  , b -- x\n, c from t"),
-            "SELECT a\n    /* own */\n    , b -- x\n    , c\nFROM t"
+            "SELECT\n    a\n        /* own */\n        ,\n    b -- x\n        ,\n    c\nFROM t"
         );
         assert_eq!(fmt("-- lead\nselect 1"), "-- lead\nSELECT 1");
         assert_eq!(fmt("select 1 -- c\n;"), "SELECT 1 -- c\n;");
@@ -1193,6 +1160,299 @@ mod tests {
         }
     }
 
+    /// Thirty real statements per dialect, all of a supported kind.
+    const REAL_POSTGRES: [&str; 30] = [
+        "select o.id, o.customer_id, o.total, c.name, c.email from orders o join customers c \
+         on c.id = o.customer_id where o.status = 'paid' and o.created_at >= now() - interval \
+         '30 days' order by o.created_at desc limit 50",
+        "select date_trunc('month', paid_at) as month, sum(amount) as revenue, count(*) as \
+         payments from payments where paid_at >= date '2024-01-01' group by 1 order by 1",
+        "with recursive tree as (select id, parent_id, name, 1 as depth from categories where \
+         parent_id is null union all select c.id, c.parent_id, c.name, t.depth + 1 from \
+         categories c join tree t on c.parent_id = t.id) select * from tree order by depth, name",
+        "select customer_id, amount, sum(amount) over (partition by customer_id order by paid_at \
+         rows between unbounded preceding and current row) as running from payments",
+        "insert into audit_log (event, payload, created_at) values ('login', '{\"user\": 42}'::jsonb, \
+         now()) returning id",
+        "insert into products (sku, name, price) values ('A-1', 'Hammer', 9.90), ('A-2', 'Saw', \
+         19.90) on conflict (sku) do update set name = excluded.name, price = excluded.price",
+        "update products set price = price * 1.07, updated_at = now() where category_id in \
+         (select id from categories where name like 'tools%') and discontinued is not true \
+         returning id, price",
+        "delete from sessions where expires_at < now() - interval '30 days' and user_id = $1",
+        "select p.name, p.data->>'color' as color, p.data #> '{size,width}' as width from \
+         products p where p.data @> '{\"active\": true}' and p.tags && array['sale', 'new']",
+        "create table orders (id bigserial primary key, customer_id bigint not null references \
+         customers (id) on delete cascade, status text not null default 'open' check (status in \
+         ('open', 'paid', 'shipped')), total numeric(12, 2) not null default 0, created_at \
+         timestamptz not null default now())",
+        "create index concurrently if not exists orders_customer_created on orders (customer_id, \
+         created_at desc) where status <> 'cancelled'",
+        "create or replace view customer_totals as select c.id, c.name, coalesce(sum(o.total), 0) \
+         as total from customers c left join orders o on o.customer_id = c.id group by c.id, c.name",
+        "create materialized view monthly as select date_trunc('month', created_at) as m, \
+         count(*) from orders group by 1",
+        "select distinct on (customer_id) customer_id, id, created_at from orders order by \
+         customer_id, created_at desc",
+        "select c.name, (select count(*) from orders o where o.customer_id = c.id) as orders, \
+         exists (select 1 from refunds r where r.customer_id = c.id) as refunded from customers c",
+        "select id, case when total >= 1000 then 'large' when total >= 100 then 'medium' else \
+         'small' end as size from orders where created_at::date = current_date",
+        "select percentile_cont(0.5) within group (order by total) as median, count(*) filter \
+         (where status = 'paid') as paid from orders",
+        "select * from orders o cross join lateral (select * from items i where i.order_id = o.id \
+         order by i.price desc limit 3) top_items",
+        "select generate_series(1, 10) as n, random() * 100 as r",
+        "update orders o set status = 'shipped' from shipments s where s.order_id = o.id and \
+         s.shipped_at is not null and o.status = 'paid'",
+        "delete from orders o using customers c where c.id = o.customer_id and c.deleted_at is \
+         not null returning o.id",
+        "select a.id, b.id from a full outer join b on a.key = b.key and a.version = b.version \
+         where a.id is null or b.id is null",
+        "select array_agg(distinct tag order by tag) as tags, string_agg(name, ', ') as names \
+         from products group by category_id having count(*) > 5",
+        "select id from events where payload ? 'user' and created_at between '2024-01-01' and \
+         '2024-12-31' order by id fetch first 10 rows only",
+        "table customers",
+        "values (1, 'one'), (2, 'two'), (3, 'three')",
+        "select E'it\\'s', $$dollar ; quoted$$, $fn$ body $fn$ from t",
+        "select x.id, y.total from (select id from a where a.kind = 'x' union select id from b \
+         where b.kind = 'x') x join lateral (select sum(total) as total from orders where \
+         orders.customer_id = x.id) y on true",
+        "select * from orders where id = any($1::bigint[]) and status <> all(array['cancelled', \
+         'refunded']) for update skip locked",
+        "with moved as (delete from queue where id in (select id from queue order by priority \
+         desc limit 10 for update skip locked) returning *) insert into processing select * \
+         from moved",
+    ];
+
+    /// See [`REAL_POSTGRES`].
+    const REAL_MYSQL: [&str; 30] = [
+        "select `o`.`id`, `c`.`name` from `orders` `o` inner join `customers` `c` on `c`.`id` = \
+         `o`.`customer_id` where `o`.`status` = 'paid' limit 10, 20",
+        "select sql_calc_found_rows id, name from products where match(name, description) \
+         against ('hammer' in boolean mode) limit 20",
+        "insert into stats (day, hits) values (curdate(), 1) on duplicate key update hits = hits \
+         + values(hits)",
+        "insert ignore into tags (name) values ('a'), ('b'), ('c')",
+        "replace into settings (k, v) values ('theme', 'dark')",
+        "update products p join categories c on c.id = p.category_id set p.price = p.price * \
+         1.1, p.updated_at = now() where c.name = 'tools'",
+        "delete low_priority from logs where created_at < date_sub(now(), interval 90 day) limit 1000",
+        "delete o from orders o join customers c on c.id = o.customer_id where c.deleted = 1",
+        "create table if not exists `users` (`id` int unsigned not null auto_increment, `email` \
+         varchar(255) not null, `created_at` datetime not null default current_timestamp, \
+         primary key (`id`), unique key `email` (`email`)) engine=InnoDB default charset=utf8mb4",
+        "create index idx_orders_status on orders (status, created_at)",
+        "create or replace view active_users as select id, email from users where active = 1",
+        "select @rank := @rank + 1 as rank, name from players, (select @rank := 0) r order by \
+         score desc",
+        "select json_extract(data, '$.name') as name, data->>'$.email' as email from people \
+         where json_contains(tags, '\"vip\"')",
+        "select date_format(created_at, '%Y-%m') as month, count(*) as n from orders group by \
+         month with rollup",
+        "select * from orders where id in (select order_id from items where sku like 'A-%' \
+         escape '!') and total > 100 order by total desc",
+        "select a.id, b.id from a left join b using (id) where b.id is null",
+        "select if(total > 100, 'big', 'small') as size, ifnull(note, '') as note from orders",
+        "select group_concat(distinct name order by name separator ', ') from tags",
+        "select id from t where name regexp '^a' and x <=> null",
+        "with recursive seq (n) as (select 1 union all select n + 1 from seq where n < 10) \
+         select n from seq",
+        "select straight_join a.x, b.y from a straight_join b on a.id = b.id",
+        "select * from t1 where a = 1 # a comment\n and b = 2",
+        "select * from t where x-->0 and y = - -1",
+        "select case status when 'paid' then 1 when 'open' then 2 else 3 end as rank, count(*) \
+         from orders group by rank order by rank",
+        "update users set last_login = now(), login_count = login_count + 1 where id = ?",
+        "select sum(qty) over (partition by sku order by day) as running from stock",
+        "select * from orders where created_at >= '2024-01-01' and created_at < '2024-02-01' \
+         for update",
+        "select * from orders lock in share mode",
+        "insert into orders (customer_id, total) select id, 0 from customers where not exists \
+         (select 1 from orders where orders.customer_id = customers.id)",
+        "select cast(price as decimal(10, 2)), convert(name using utf8mb4), x'0A', b'101', \
+         _utf8mb4'texto' from products",
+    ];
+
+    /// See [`REAL_POSTGRES`].
+    const REAL_SQLITE: [&str; 30] = [
+        "select id, name from users where email like '%@example.com' order by name collate nocase",
+        "insert or replace into kv (key, value) values (?1, ?2)",
+        "insert into log (msg) values (:msg)",
+        "update kv set value = @v where key = $k",
+        "delete from kv where key in (select key from expired)",
+        "create table if not exists notes (id integer primary key autoincrement, title text not \
+         null, body text, created_at text default (datetime('now')), unique (title))",
+        "create unique index if not exists notes_title on notes (title collate nocase)",
+        "create temp view recent as select * from notes where created_at > datetime('now', \
+         '-7 days')",
+        "select json_extract(data, '$.a') as a, data ->> '$.b' as b from docs where json_valid(data)",
+        "select n.title, group_concat(t.name, ', ') as tags from notes n left join note_tags nt \
+         on nt.note_id = n.id left join tags t on t.id = nt.tag_id group by n.id",
+        "with recursive cnt(x) as (select 1 union all select x + 1 from cnt where x < 100) \
+         select x from cnt",
+        "select * from notes where rowid in (select rowid from notes_fts where notes_fts match \
+         'sqlite')",
+        "select title, row_number() over (order by created_at) as n from notes",
+        "select typeof(x), coalesce(x, 'none'), iif(x > 0, 'pos', 'neg') from t",
+        "insert into notes (title, body) values ('a', 'b') on conflict (title) do update set \
+         body = excluded.body",
+        "select * from t where a glob 'x*' and b is not null",
+        "update notes set body = replace(body, 'foo', 'bar') where body like '%foo%' returning id",
+        "select strftime('%Y', created_at) as year, count(*) from notes group by year having \
+         count(*) > 1",
+        "select * from a natural join b",
+        "select * from a cross join b where a.x = b.y limit 10 offset 5",
+        "select case when x is null then 0 else x end from t",
+        "select * from t where x between 1 and 10 and y not between 2 and 3",
+        "select a, b from t1 union select a, b from t2 except select a, b from t3",
+        "create table t (a integer check (a > 0), b text references u (id) on delete set null)",
+        "select * from (select a, count(*) as c from t group by a) where c > 1",
+        "insert into t default values",
+        "select \"quoted col\", [bracketed], `backtick` from \"my table\"",
+        "select x'00ff', 1e10, 0x1F, -1, +2 from t",
+        "delete from t where id = (select max(id) from t)",
+        "select a.*, b.name from a left outer join b on b.id = a.b_id where a.flag = 1 and \
+         (b.name is null or b.name <> '')",
+    ];
+
+    const DIALECTS: [Dialect; 4] = [
+        Dialect::Generic,
+        Dialect::Postgres,
+        Dialect::Mysql,
+        Dialect::Sqlite,
+    ];
+
+    /// The real statements, each in its own dialect and in the generic one.
+    fn real_statements() -> Vec<(Dialect, &'static str)> {
+        let mut out = Vec::new();
+        for (d, list) in [
+            (Dialect::Postgres, REAL_POSTGRES),
+            (Dialect::Mysql, REAL_MYSQL),
+            (Dialect::Sqlite, REAL_SQLITE),
+        ] {
+            for src in list {
+                out.push((d, src));
+                out.push((Dialect::Generic, src));
+            }
+        }
+        out
+    }
+
+    /// The property corpus (Review Focus 2): the lexer's test texts (with
+    /// the M6 completion corpus), the plan fixtures and their queries, in
+    /// every dialect; the real statements, each joined into one script per
+    /// dialect too.
+    fn property_corpus() -> Vec<(Dialect, String)> {
+        let mut texts: Vec<String> = crate::sql::lexer_corpus();
+        for fixture in [
+            include_str!("../../tests/fixtures/plan/schema.sql"),
+            include_str!("../../tests/fixtures/plan/data.pg.sql"),
+            include_str!("../../tests/fixtures/plan/data.mysql.sql"),
+            include_str!("../../tests/fixtures/plan/data.sqlite.sql"),
+            include_str!("../../tests/fixtures/plan/queries/aggregate_sort.sql"),
+            include_str!("../../tests/fixtures/plan/queries/cte.sql"),
+            include_str!("../../tests/fixtures/plan/queries/in_subquery.sql"),
+            include_str!("../../tests/fixtures/plan/queries/join.sql"),
+            include_str!("../../tests/fixtures/plan/queries/subquery.sql"),
+            include_str!("../../tests/fixtures/plan/queries/union.sql"),
+            include_str!("../../tests/fixtures/plan/queries/update.sql"),
+        ] {
+            texts.push(fixture.to_string());
+        }
+        let mut out: Vec<(Dialect, String)> = texts
+            .iter()
+            .flat_map(|t| DIALECTS.map(|d| (d, t.clone())))
+            .collect();
+        out.extend(
+            real_statements()
+                .into_iter()
+                .map(|(d, s)| (d, s.to_string())),
+        );
+        for (d, list) in [
+            (Dialect::Postgres, REAL_POSTGRES),
+            (Dialect::Mysql, REAL_MYSQL),
+            (Dialect::Sqlite, REAL_SQLITE),
+        ] {
+            out.push((d, list.join(";\n")));
+        }
+        out
+    }
+
+    /// The option sets the properties run with: several widths, no limit,
+    /// tabs, a base indentation and no blank lines between statements.
+    fn option_sets() -> Vec<FormatOptions> {
+        let mut sets: Vec<FormatOptions> = [Some(40), Some(80), Some(120), None]
+            .into_iter()
+            .map(|w| FormatOptions {
+                max_line_length: w,
+                ..opts()
+            })
+            .collect();
+        sets.push(FormatOptions {
+            indent: Indent {
+                tabs: true,
+                size: 8,
+                tab_width: 8,
+            },
+            max_line_length: Some(60),
+            ..opts()
+        });
+        sets.push(FormatOptions {
+            base_indent: "  ".into(),
+            max_line_length: Some(50),
+            lines_between_statements: 0,
+            keyword_case: KeywordCase::Lower,
+            ..opts()
+        });
+        sets
+    }
+
+    /// Review Focus 2: on the whole corpus, with every option set, the
+    /// output passes the guard and has as many statements as the input; the
+    /// real statements are all laid out (the guard refuses none).
+    #[test]
+    fn corpus_property() {
+        for o in option_sets() {
+            for (d, src) in property_corpus() {
+                let out = format(&src, d, &o);
+                assert!(
+                    guard::verify(&src, &out.text, d),
+                    "{d:?} {o:?}\n{src}\n→\n{}",
+                    out.text
+                );
+                assert_eq!(
+                    split_statements(&out.text, d).len(),
+                    split_statements(&src, d).len(),
+                    "{d:?} {src:?}"
+                );
+            }
+            for (d, src) in real_statements() {
+                let out = format(src, d, &o);
+                assert_eq!(
+                    (out.formatted, out.skipped),
+                    (1, 0),
+                    "{d:?} {o:?}\n{src}\n→\n{}",
+                    out.text
+                );
+            }
+        }
+    }
+
+    /// `format(format(x)) == format(x)` on the whole corpus, with every
+    /// option set.
+    #[test]
+    fn idempotent() {
+        for o in option_sets() {
+            for (d, src) in property_corpus() {
+                let once = format(&src, d, &o).text;
+                let twice = format(&once, d, &o).text;
+                assert_eq!(twice, once, "{d:?} {o:?} not idempotent:\n{src}");
+            }
+        }
+    }
+
     #[test]
     fn base_indent() {
         let o = FormatOptions {
@@ -1206,7 +1466,7 @@ mod tests {
                 d,
                 &o
             ),
-            "    SELECT a, 'x\ny'\n    FROM t;\n\n    SELECT /* multi\nline */ 1, -- c\n        2\n"
+            "    SELECT a, 'x\ny'\n    FROM t;\n\n    SELECT /* multi\nline */\n        1, -- c\n        2\n"
         );
         // Unsupported statements keep their inner lines.
         assert_eq!(
@@ -1227,7 +1487,7 @@ mod tests {
         };
         assert_eq!(
             fmt_with("select a, -- c\nb", Dialect::Postgres, &o),
-            "SELECT a, -- c\n\tb"
+            "SELECT\n\ta, -- c\n\tb"
         );
     }
 }

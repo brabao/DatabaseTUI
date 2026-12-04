@@ -628,7 +628,7 @@ pub fn tokenize_from(src: &str, dialect: Dialect, state: LexState) -> (Vec<Token
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn kinds(src: &str, d: Dialect) -> Vec<(TokenKind, &str)> {
@@ -694,7 +694,7 @@ mod tests {
 
     /// Texts lexed by the resume property: the sources of the tests above,
     /// the M6 completion corpus, the plan fixtures and multi-line tokens.
-    fn corpus() -> Vec<String> {
+    pub(crate) fn corpus() -> Vec<String> {
         let mut texts: Vec<String> = [
             // Sources of the lexer tests above.
             "select E'it\\'s' ; x",
