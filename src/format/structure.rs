@@ -111,7 +111,8 @@ pub enum Shape {
 pub enum ClauseKind {
     /// `WITH [RECURSIVE]`.
     With,
-    /// `SELECT [DISTINCT | ALL]`.
+    /// `SELECT [DISTINCT | ALL]` (and MySQL's modifiers, such as
+    /// `STRAIGHT_JOIN`).
     Select,
     /// `FROM`.
     From,
@@ -256,11 +257,34 @@ const BINARY: &[&str] = &[
     "=", "==", "<>", "!=", "<", ">", "<=", ">=", "<=>", "+", "-", "*", "/", "%", "||",
 ];
 
+/// The binary operators PostgreSQL splits a sign off: a run of operator
+/// characters holding one of `~ ! @ # % ^ & | ` ?` is one operator there
+/// (`%-`, `||-` and `!=-` are not `%` then `-`).
+const PG_SPLIT_BEFORE_SIGN: &[&str] = &["=", "<", ">", "<=", ">=", "<>", "+", "-", "*", "/"];
+
+/// Words a MySQL `SELECT` may take before its list (`STRAIGHT_JOIN` there
+/// is not a join), with `DISTINCT` and `ALL`.
+const SELECT_MODIFIERS: &[&str] = &[
+    "DISTINCT",
+    "ALL",
+    "DISTINCTROW",
+    "HIGH_PRIORITY",
+    "STRAIGHT_JOIN",
+    "SQL_SMALL_RESULT",
+    "SQL_BIG_RESULT",
+    "SQL_BUFFER_RESULT",
+    "SQL_CACHE",
+    "SQL_NO_CACHE",
+    "SQL_CALC_FOUND_ROWS",
+];
+
 /// Operators that may be unary and are then glued to their operand.
 const UNARY: &[&str] = &["-", "+", "~"];
 
 /// Keywords that stay keywords right before `(` (design §6.6.3, plus the
-/// clause and constraint words that are never function names).
+/// clause, constraint and subquery words that are never function names:
+/// `WITHIN GROUP (…)`, `AS MATERIALIZED (…)`). `LATERAL`, a name to the
+/// lexer, is handled in [`Parser::functions`].
 const PAREN_KEYWORDS: &[&str] = &[
     "ALL",
     "AND",
@@ -278,6 +302,7 @@ const PAREN_KEYWORDS: &[&str] = &[
     "EXISTS",
     "FILTER",
     "FROM",
+    "GROUP",
     "HAVING",
     "IN",
     "INDEX",
@@ -286,6 +311,7 @@ const PAREN_KEYWORDS: &[&str] = &[
     "JOIN",
     "KEY",
     "LIMIT",
+    "MATERIALIZED",
     "NOT",
     "OFFSET",
     "ON",
@@ -537,6 +563,15 @@ impl Parser<'_> {
     /// What kind of supported statement this is.
     fn shape(&self) -> Option<Shape> {
         let first = self.first_code()?;
+        // A query may open with parentheses: `(SELECT 1) UNION (SELECT 2)`.
+        let mut lead = Some(first);
+        while self.is_punct(lead, "(") {
+            lead = lead.and_then(|i| self.next_code[i]);
+        }
+        if lead != Some(first) {
+            return matches!(self.word_at(lead), "SELECT" | "WITH" | "VALUES")
+                .then_some(Shape::Query);
+        }
         // `name` is not computed yet: words are read without it.
         Some(match self.word(first) {
             "SELECT" | "WITH" | "VALUES" | "TABLE" => Shape::Query,
@@ -601,9 +636,10 @@ impl Parser<'_> {
         let (mut name, mut target) = (false, false);
         if let Some(list) = *table_next {
             let is_if = |p: Option<usize>| self.word_at(p) == "IF";
-            // `IF [NOT] EXISTS` and the `ON` of `CREATE INDEX ON t` come
-            // before the name.
+            // `IF [NOT] EXISTS`, the `ON` of `CREATE INDEX ON t` and
+            // `LATERAL` come before the name.
             let passes = (w == "IF" && matches!(self.word_at(next), "NOT" | "EXISTS"))
+                || w == "LATERAL"
                 || (w == "NOT" && is_if(prev))
                 || (w == "EXISTS"
                     && (is_if(prev)
@@ -693,14 +729,16 @@ impl Parser<'_> {
     }
 
     /// Marks function names: a name right before `(` that no column list
-    /// follows, and `CAST(`/`ROW(`.
+    /// follows, and `CAST(`/`ROW(`. `LATERAL (…)` is not a call: the lexer
+    /// reads `LATERAL` as a name (the completion analyzer relies on it).
     fn functions(&mut self) {
         for c in 0..self.toks.len() {
             if !self.is_punct(self.next_code[c], "(") {
                 continue;
             }
             self.func[c] = match self.toks[c].kind {
-                TokenKind::Identifier | TokenKind::QuotedIdentifier => !self.target[c],
+                TokenKind::Identifier => !self.target[c] && self.word(c) != "LATERAL",
+                TokenKind::QuotedIdentifier => !self.target[c],
                 TokenKind::Keyword => {
                     (self.name[c] && !self.target[c]) || matches!(self.word(c), "CAST" | "ROW")
                 }
@@ -714,9 +752,16 @@ impl Parser<'_> {
     /// operator followed by a sign, a MySQL `@variable` or a `?` parameter.
     /// Anything else stays glued, since PostgreSQL reads a run of operator
     /// characters as one operator (`<->`, `@>`, `?|`, `|/`) and the lexer
-    /// splits some of them.
+    /// splits some of them. In PostgreSQL only the runs it splits itself
+    /// are split ([`PG_SPLIT_BEFORE_SIGN`]): `5%-2` is an error there, and
+    /// `5 % -2` would not be.
     fn splittable(&self, a: &str, b: &str) -> bool {
-        BINARY.contains(&a)
+        let binary = if self.dialect == Dialect::Postgres {
+            PG_SPLIT_BEFORE_SIGN
+        } else {
+            BINARY
+        };
+        binary.contains(&a)
             && (matches!(b, "-" | "+")
                 || (b == "@" && self.dialect == Dialect::Mysql)
                 || (b == "?" && self.dialect != Dialect::Postgres))
@@ -807,8 +852,11 @@ impl Parser<'_> {
         if op(ta, xa, "::") || op(tb, xb, "::") {
             return false;
         }
+        // A unary operator is glued to its operand, but never glued to an
+        // operator the source kept apart: PostgreSQL would read `~ -1`
+        // glued as the one operator `~-`.
         if self.unary[a] {
-            return false;
+            return tb.kind == K::Operator && tb.ws_before;
         }
         if punct(tb, xb, &["("]) {
             return !self.func[a];
@@ -939,7 +987,7 @@ impl Parser<'_> {
                 (C::With, self.absorb(i, &["RECURSIVE"]))
             }
             "SELECT" => {
-                let mut end = self.absorb(i, &["DISTINCT", "ALL"]);
+                let mut end = self.absorb(i, SELECT_MODIFIERS);
                 // `DISTINCT ON (…)` belongs to the head too.
                 let on = self.next_code[end - 1];
                 let open = on.and_then(|o| self.next_code[o]);
@@ -1320,6 +1368,8 @@ mod tests {
             "create view v as select a from t where a in (select 1) or exists (select 2)",
             "select f(a, g(b, c)), x[1], (select 1), (1, 2) from t",
             "select a) from t where b]",
+            "((select 1) union (select 2)) order by 1",
+            "with x as materialized (select 1) select * from x, lateral (select 2) y",
         ] {
             let s = parse(src).expect("supported");
             assert_eq!(s.flatten(), (0..s.tail.start).collect::<Vec<_>>(), "{src}");
@@ -1459,6 +1509,8 @@ mod tests {
             "-- only a comment",
             "begin",
             "create or something view v as select 1",
+            "(1)",
+            "(alter table t)",
         ] {
             assert!(parse(src).is_none(), "{src}");
         }
@@ -1468,6 +1520,8 @@ mod tests {
             "create unique index i on t (a)",
             "table t",
             "replace into t values (1)",
+            "(select 1) union (select 2)",
+            "((with x as (select 1) select * from x))",
         ] {
             assert!(parse(src).is_some(), "{src}");
         }
