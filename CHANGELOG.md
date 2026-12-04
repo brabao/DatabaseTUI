@@ -179,6 +179,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `tests/complete_bench.rs` (ignored): a list on 10,000 tables of 20 columns must take
     5 ms or less; `CONTRIBUTING.md` says how to run it and how to add keywords,
     functions and snippets.
+- Milestone M7, EXPLAIN and SQL formatting:
+  - `Ctrl+E` (`<Space>e` in vim) explains the statement under the cursor or the selected
+    statements, and `Alt+E` (`<Space>E`) runs `EXPLAIN ANALYZE`. The result is a **Plan** tab
+    with a collapsible tree (operation, object, cost, rows estimated and real, loops, time
+    and share), the most expensive node highlighted, row counts off by 10x or more marked,
+    a details dialog (`v`), the raw text the database returned (`r`, scrollable) and a copy
+    key (`y`). The tab adapts to 80 columns. PostgreSQL 13+ (`FORMAT JSON`), MySQL
+    (`FORMAT=TREE`, `EXPLAIN ANALYZE`; raw JSON before 8.0.16), MariaDB 10.6+
+    (`FORMAT=JSON`, `ANALYZE FORMAT=JSON`) and SQLite (`EXPLAIN QUERY PLAN`, no ANALYZE).
+    The converters never fail: a plan they cannot read shows its raw text with a note.
+  - `EXPLAIN ANALYZE` always rolls back, on success, on an error and on `F9`: inside its own
+    transaction or, when the tab has one open, inside the `dbtui_explain` savepoint. It asks
+    before running anything that is not a read-only `SELECT` (and warns that MyISAM and
+    MEMORY tables are not undone). An explain is a run: `F9` cancels it, it replaces the
+    result tabs, and it is an entry in the Output (`plan`); error positions point into your
+    statement.
+  - Format SQL with `Ctrl+Alt+L` or `Alt+Shift+F` (the first is the screen lock of KDE, Xfce
+    and Cinnamon), the command palette, vim's `<Space>f` and the new `=` operator (`==`,
+    `=ip`, `=G`, visual `=`, repeated by `.`). A compact layout: clauses on their own lines
+    and lists broken only when they do not fit in `max_line_length`. It works on the file or
+    the selected lines, honors `.editorconfig` (`indent_style`, `indent_size`, `tab_width`,
+    `max_line_length`), is one undo step and keeps the cursor on its token. A token guard
+    checks every statement, so only whitespace and keyword case change; unsupported
+    statements and compound `BEGIN … END` bodies stay as they were. New `[format]` in
+    `config.toml`: `keyword_case` (`upper` by default), `lines_between_statements` and
+    `max_line_length` (120 by default).
+  - An incremental per-line token cache (`editor::tokens::TokenCache`) over a resumable
+    lexer (`tokenize_from`): highlighting, "statement under the cursor" and completion no
+    longer tokenize the whole buffer on every key. A key in a 10,000-line (1 MB) file takes
+    about 60 microseconds (median) to update the tokens and find the statement.
+  - New lexer keywords (`DUPLICATE`, `FETCH`, `LOCKED`, `NEXT`, `NOWAIT`, `ONLY`, `SHARE`,
+    `SKIP`, `WITHIN`, `ZONE`, `CUBE`, `CURRENT`, `GROUPING`, `ROLLUP`, `SEPARATOR`, `SETS`).
+  - The help, the READMEs and the palette list the new keys; `docs/ARCHITECTURE.md` has an
+    "EXPLAIN and formatting (M7)" section and `CONTRIBUTING.md` explains the plan fixtures
+    and the two benches (`tests/editor_bench.rs`, `tests/format_bench.rs`, ignored).
 
 ### Changed
 
@@ -328,6 +363,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   MariaDB an empty `SELECT`/`RETURNING` result and the sync query after `CALL`,
   `SET autocommit` or `USE` reset `SHOW WARNINGS`.
 - Wiping passwords from memory and SQLite error positions are best effort.
+- `EXPLAIN ANALYZE` on MySQL 8.0 does not run a single-table `INSERT`, `UPDATE` or `DELETE`
+  (the server's own limit); a plan the converters cannot read shows its raw text.
+- The formatter has no SQL parser: unsupported statements and `BEGIN … END` bodies stay as
+  they were, and at very narrow widths a short call can break early.
 - A tab that is connecting cannot be cancelled; it waits for the connect timeout.
 - `COPY` to or from the client is not supported. SSH tunnels need Unix sockets (Linux and macOS).
 - Autocomplete: `SET search_path` and `ATTACH` typed in a tab do not change the

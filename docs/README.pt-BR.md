@@ -3,8 +3,9 @@
 Um cliente de banco de dados rápido para o terminal, com fluxo de trabalho parecido com
 o DataGrip, escrito em Rust com [ratatui](https://ratatui.rs). O binário se chama `dbtui`.
 
-> **Status: em desenvolvimento inicial — marco M6 (autocomplete e snippets).**
-> Autocomplete e snippets sobre o túnel SSH (M5), os bancos de rede, as transações e as
+> **Status: em desenvolvimento inicial — marco M7 (EXPLAIN e formatação de SQL).**
+> Planos EXPLAIN e um formatador de SQL sobre o autocomplete e os snippets (M6), o túnel
+> SSH (M5), os bancos de rede, as transações e as
 > proteções para produção (M4), a fundação com SQLite (M1), a produtividade (M2) e o
 > teclado vim (M3).
 
@@ -48,7 +49,14 @@ Disponível agora:
   dois teclados e nunca atrapalha a digitação. Veja
   [Autocomplete e snippets](#autocomplete-e-snippets).
 
-Em breve: EXPLAIN e formatação de SQL. Veja o roteiro abaixo.
+- **EXPLAIN (M7):** `Ctrl+E` mostra o plano do statement sob o cursor como uma árvore numa
+  aba Plan, e `Alt+E` o executa com `EXPLAIN ANALYZE` e sempre desfaz. Veja
+  [EXPLAIN](#explain).
+- **Formatar SQL (M7):** `Ctrl+Alt+L` (ou `Alt+Shift+F`) reorganiza o arquivo ou as linhas
+  selecionadas, e o vim ganha o operador `=`. Só muda espaços e a caixa das
+  palavras-chave. Veja [Formatar SQL](#formatar-sql).
+
+Em breve: acabamento (mouse, temas, teclas remapeáveis, empacotamento). Veja o roteiro abaixo.
 
 Também disponível em: [English](../README.md).
 
@@ -713,6 +721,90 @@ auto_open_delay_ms = 60     # de 0 a 1000
 keyword_case = "preserve"   # "preserve" (como digitado), "upper" ou "lower"
 ```
 
+### EXPLAIN
+
+`Ctrl+E` (`<Space>e` no vim) mostra o plano do statement sob o cursor, ou dos statements
+selecionados, sem executá-lo. `Alt+E` (`<Space>E`) o executa com `EXPLAIN ANALYZE`, e o
+plano passa a mostrar também as linhas, os loops e os tempos reais. As duas ações também
+estão na paleta de comandos. Um statement que já começa com `EXPLAIN` (ou `DESCRIBE`, ou
+`ANALYZE` no MariaDB) não é explicado de novo: a barra de status manda rodá-lo com `F5`.
+
+Um explain é uma execução como as outras: substitui as abas de resultado da aba do editor
+(uma aba **Plan** por statement), o `F9` cancela, uma aba sem conexão pede uma, e cada
+statement vira uma entrada na Saída (o resultado diz `plano`). Um erro do banco aponta para o
+seu statement, não para o texto `EXPLAIN …` que o dbtui enviou.
+
+| Banco | Plano estimado | `Alt+E` |
+|---|---|---|
+| PostgreSQL 13+ | `EXPLAIN (FORMAT JSON)` | `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` |
+| MySQL 8.0.18+ | `EXPLAIN FORMAT=TREE` | `EXPLAIN ANALYZE` |
+| MySQL 8.0.16–8.0.17 | `EXPLAIN FORMAT=TREE` | o plano estimado, com uma nota |
+| MySQL antes do 8.0.16 | `EXPLAIN FORMAT=JSON`: só o texto bruto | o mesmo, com uma nota |
+| MariaDB 10.6+ | `EXPLAIN FORMAT=JSON` | `ANALYZE FORMAT=JSON` |
+| SQLite | `EXPLAIN QUERY PLAN` | o plano estimado, com uma nota (o SQLite não mede) |
+
+**O `EXPLAIN ANALYZE` sempre é desfeito.** Ele executa o statement de verdade, então o dbtui
+o envolve numa transação (ou, quando a aba tem uma transação aberta, num savepoint) que é
+desfeita em qualquer saída: sucesso, erro e `F9`. Isso vale também para um `SELECT` simples,
+porque um `SELECT` pode chamar funções que escrevem. Antes de um `Alt+E` em qualquer coisa
+que não seja um `SELECT` somente de leitura, um diálogo avisa que o statement vai rodar de
+verdade e será desfeito; numa conexão de produção é o diálogo de produção. O `Ctrl+E` simples
+nunca pergunta, porque não executa nada. A exceção são as **tabelas não transacionais do
+MySQL e do MariaDB (MyISAM, MEMORY)**: as escritas nelas não podem ser desfeitas, e o diálogo
+avisa. Uma transação aberta continua como estava; só o savepoint `dbtui_explain` vem e vai.
+
+**A aba Plan** mostra as operações como uma árvore, com o objeto, o custo, as linhas
+(estimadas, e reais com o `Alt+E`), os loops, o tempo e a parcela de cada nó. O título diz
+`estimado` ou `ANALYZE desfeito` e, quando o banco informa, os tempos de planejamento e de
+execução. O nó mais caro (pelo tempo próprio com ANALYZE, senão pelo custo próprio) fica
+destacado, e uma contagem de linhas errada por 10× ou mais é marcada. Em painéis estreitos
+somem primeiro as colunas de loops, objeto e custo. As teclas estão na tabela do Plano acima:
+`Enter`, `←`/`→` recolhem e expandem a árvore, `v` mostra todos os atributos de um nó
+(inclusive as condições de filtro e de índice), `r` alterna para o texto bruto que o banco
+devolveu (JSON indentado, o texto TREE ou a árvore do SQLite; role-o, inclusive de lado, com
+as teclas de navegação e `←`/`→` ou `h`/`l`) e `y` o copia. O texto bruto não tem busca:
+copie-o com `y` para procurar em outro lugar. Se o dbtui não consegue ler um plano (uma versão
+nova do servidor), a aba mostra o texto bruto com uma nota.
+
+### Formatar SQL
+
+`Ctrl+Alt+L` formata o arquivo inteiro, ou as linhas que uma seleção toca (a seleção é
+estendida a linhas inteiras). `Alt+Shift+F` faz o mesmo: o `Ctrl+Alt+L` é o atalho de
+bloqueio de tela de vários desktops Linux (KDE, Xfce, Cinnamon), que o capturam antes de o
+terminal ver. Também está na paleta de comandos. No vim, `<Space>f` formata o arquivo ou a
+seleção visual e `=` é um operador (`=ip`, `==`, `=G`, `=` no visual; veja Modo vim). A
+formatação inteira é um único passo de undo e o cursor fica sobre o mesmo token.
+
+O layout é compacto: cada cláusula (`SELECT`, `FROM`, `JOIN`, `WHERE`, `GROUP BY`, …) começa
+uma linha, o conteúdo fica nela quando cabe em `max_line_length` e, senão, uma lista quebra
+um item por linha e uma condição quebra antes de cada `AND` / `OR`. Subqueries, chamadas de
+função, `CASE` e `VALUES` seguem a mesma regra:
+
+```sql
+SELECT o.id, c.name, sum(i.total) AS total
+FROM orders o
+JOIN customers c ON c.id = o.customer_id
+WHERE o.status = 'paid' AND o.created_at > now() - interval '7 days'
+GROUP BY o.id, c.name
+ORDER BY total DESC;
+```
+
+O formatador só muda espaços e a caixa das palavras-chave; todo resultado é conferido contra
+a entrada (os mesmos tokens, na mesma ordem) e um statement que não passa fica como estava.
+Nomes (tabelas, colunas, funções, tipos) nunca mudam de caixa. Ele formata `SELECT`, `WITH`,
+`VALUES`, `TABLE`, `INSERT`, `REPLACE`, `UPDATE`, `DELETE`, `CREATE VIEW`, `CREATE TABLE` e
+`CREATE INDEX`; qualquer outro statement (`ALTER`, `CREATE FUNCTION`, o corpo de um
+`CREATE TRIGGER … BEGIN … END`, `DO`, `SET`, `GRANT`, …) fica exatamente como estava, e a
+barra de status os conta (`formatado; 2 statements não suportados ficaram como estavam`).
+
+Os ajustes ficam no `config.toml` (veja [Configuração](#configuração)): `keyword_case`
+(`upper`, o padrão, `lower` ou `preserve`), `lines_between_statements` (de 0 a 2, padrão 1) e
+`max_line_length` (de 40 a 1000, padrão 120). Num arquivo do workspace, o `.editorconfig`
+vence: `indent_style`, `indent_size` e `tab_width` definem a indentação (um tab conta
+`tab_width` colunas e um caractere largo conta dois) e `max_line_length` a largura (`off` é
+sem limite: as cláusulas continuam em linhas próprias, mas as listas nunca quebram). Consoles
+usam o `[editor]` e o `[format]` do `config.toml`.
+
 ### Filtrar as árvores e buscar na grade
 
 Valem nos dois teclados.
@@ -1006,6 +1098,25 @@ lidas de novo quando o "Salvar como" dá nome a um console.
   terminal; veja as notas sobre o clipboard acima.
 - O `trim_trailing_whitespace` do `.editorconfig` também apara dentro de literais de
   string SQL de várias linhas.
+- O `EXPLAIN ANALYZE` no MySQL 8.0 não executa um `INSERT`, `UPDATE` ou `DELETE` de uma
+  tabela só (o servidor responde `<not executable by iterator executor>`, mostrado como
+  texto bruto com uma nota); só o `SELECT` e o `UPDATE` / `DELETE` de várias tabelas. O
+  MariaDB os executa. O dbtui mostra o que o servidor devolve.
+- O plano TREE do MySQL é lido de texto: uma operação que o dbtui não conhece continua
+  sendo um nó, mas sem o objeto; o texto bruto sempre tem tudo. As linhas reais do MySQL
+  são médias por loop e podem aparecer com fração.
+- Planos: o SQLite não tem `ANALYZE` e o MySQL antes do 8.0.16 não tem árvore (só o JSON
+  bruto); a aba Plan avisa. Uma aba Plan não é salva na sessão, como qualquer aba de
+  resultado.
+- O formatador não tem parser de SQL: trabalha com os statements que reconhece pelas
+  primeiras palavras-chave e com uma estrutura rasa, e um statement que não conhece fica
+  intacto. Um `CREATE TRIGGER`/`PROCEDURE` com corpo `BEGIN … END` fica como está (uma
+  linha em branco entre o cabeçalho e o `BEGIN` ainda o divide). Palavras que o lexer não
+  lista como palavras-chave (`TIME`, `LOCK`, `MODE`, …) mantêm a caixa, então
+  `timestamp WITH time ZONE` é possível. Em larguras estreitas (`max_line_length` de 40) uma
+  chamada curta pode quebrar por causa do texto que vem depois dela, e a linha de um frame
+  de janela (`ROWS BETWEEN … AND …`) nunca quebra.
+- O `Ctrl+Alt+L` é do bloqueio de tela no KDE, no Xfce e no Cinnamon; use `Alt+Shift+F` lá.
 - Um `.part` deixado por uma queda impede exportar para aquele destino até você removê-lo.
 - O JSON reformatado no visualizador de valores serve só para leitura; copiar entrega o
   texto original.
@@ -1072,7 +1183,7 @@ Detalhes em [docs/superpowers/plans/2026-11-28-roadmap.md](superpowers/plans/202
 | M4 (concluído) | PostgreSQL, MySQL e MariaDB |
 | M5 (concluído) | Túnel SSH |
 | M6 (concluído) | Autocomplete e snippets |
-| M7 | EXPLAIN e formatação de SQL |
+| M7 (concluído) | EXPLAIN e formatação de SQL |
 | M8 | Polimento: mouse, temas, atalhos remapeáveis, empacotamento |
 
 ## Compilar e testar

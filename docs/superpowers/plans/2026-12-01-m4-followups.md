@@ -30,7 +30,7 @@ These items came out of the M4 task reviews and the manual verification against 
 ## Transactions and output
 - A paged query that fails after its first page loses its error position in the history.
 - Vim visual-block runs compute the statement offset of the first line only.
-- `failure_status` copies the buffer text to build the status line.
+- ~~`failure_status` copies the buffer text to build the status line.~~ **Resolved in M7:** `error_cursor` compares only the statement's own bytes (`Buffer::slice_bytes`); the whole text is copied only when the statement moved after an edit and has to be searched for.
 - The production confirmation estimates the dialog height without accounting for wide (CJK) text.
 ~~- **Result title while running.** A statement that has not sent its columns yet (for example `select pg_sleep(30)` on PostgreSQL, whose text protocol sends the row description with the result) shows the Result title `Done` with an empty body while it runs. Show a running state instead (`ui/result_panel.rs`, `title`). Found in the manual verification.~~ **Resolved in M5**: the Result title shows a running state until the columns arrive.
 ~~- **Output with long errors.** A long error message squeezes the SQL column of an Output entry down to `…` (for example a lost connection). Give the SQL a minimum width or truncate the error first.~~ **Resolved in M5**: the SQL column keeps a minimum width and long errors are truncated.

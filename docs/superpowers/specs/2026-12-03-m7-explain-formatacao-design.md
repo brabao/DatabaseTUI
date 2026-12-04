@@ -1,7 +1,7 @@
 # M7 — EXPLAIN e formatação — Design
 
 Data: 2026-12-03
-Status: aprovado (2026-12-03)
+Status: implementado (M7 concluído em 2026-12-04). As emendas feitas durante a implementação estão na seção 10; onde o texto acima diz outra coisa, vale a seção 10.
 Spec geral: `docs/superpowers/specs/2026-11-28-databasetui-design.md` (§7.14, 7.15, 8)
 Roteiro: `docs/superpowers/plans/2026-11-28-roadmap.md` (linha M7)
 Pendências incluídas: itens de `2026-11-28-m1-followups.md`,
@@ -734,3 +734,124 @@ como a posição de erro é ajustada pelo prefixo; a lista final de regras de
 espaçamento por operador; os textos pt-BR/en; a ordem e a divisão das tasks; e
 quais tasks usam o modelo mais forte (os conversores de plano, o formatador,
 o cache de tokens, o desfazer do ANALYZE e a revisão final).
+
+## 10. Emendas da implementação
+
+O que mudou em relação ao desenho acima, na ordem em que apareceu. O código e o
+README valem sobre o texto das seções anteriores.
+
+**Aba Plan (seção 6.5)**
+
+- O texto bruto alterna **dentro da aba** (`r`) e **não tem busca com `/`**: o
+  design dizia "rolável, com `/` para buscar, como o visualizador de texto". Quem
+  quer buscar copia o texto com `y`. As teclas da aba ficam no escopo novo
+  `PanelScope::Plan`, ativo quando a aba de resultado mostrada tem plano, com
+  precedência sobre `PanelScope::Result` (decisão 8 do plano).
+- Linhas do texto bruto mais largas que o painel rolam na horizontal com `←`/`→`
+  (`h`/`l` no vim), em vez de quebrar ou cortar (correção da revisão da Task 8). Na
+  árvore, `←`/`→` continuam recolhendo e expandindo.
+- As colunas não mudam de largura enquanto se rola, e a aba tem teste de snapshot
+  também em 60 colunas.
+- Em 80 colunas somem as colunas de objeto e de custo (e a de loops, quando
+  aparece), como o desenho previa; a operação, as linhas, o tempo e o `%` ficam.
+- O título mostra os tempos que o banco informa: `plan … ms` só no PostgreSQL (e no
+  MariaDB, quando o JSON os traz), `exec … ms` com ANALYZE.
+- No MySQL as linhas reais são médias por loop e podem ser frações (`1 / 0.98`).
+
+**Banco e worker (seções 6.3 e 6.4)**
+
+- `Session::explain` devolve `RawPlan { format, text, analyzed, notes }` com `PlanFormat`
+  e `PlanNote` como enums (o `plan` não conhece i18n; a UI traduz); `PlanFormat` ganhou
+  `MysqlJson`. `plan::parse` nunca falha.
+- `SessionCommand::Explain` e `Execute` viram um só pedido de execução
+  (`RunKind::{Query, Explain { analyze }}`, carregado por `Abort::Supersede`), então a
+  troca de execução, o `F9` e o cancelamento são os mesmos. Uma chamada ao driver nunca é
+  largada no meio: `Cancel`, uma execução nova e `Close` a cancelam pelo `CancelHandle` e
+  continuam aguardando; só um cancelamento que estoura o prazo derruba a sessão.
+- `StatementKind::Explain` é produzido só pelo worker (nunca por `classify`); o histórico
+  grava `explain` e um binário antigo lê `other`.
+- A posição de erro do servidor é ajustada pelo prefixo que o driver acrescentou; uma
+  posição dentro do prefixo vira `None`.
+- No MySQL/MariaDB o driver pergunta ao servidor se há transação aberta antes de decidir
+  entre `START TRANSACTION` e o savepoint, para nunca confirmar o trabalho do usuário (por
+  exemplo depois de um `CALL`, que o rastreador não acompanha). Comentários executáveis
+  (`/*! … */`) são recusados, e texto com vários statements é recusado (`Unsupported`).
+- O `EXPLAIN ANALYZE` do MySQL 8.0 não executa `INSERT`, `UPDATE` e `DELETE` de uma
+  tabela só (o servidor responde `<not executable by iterator executor>`): a aba mostra o
+  texto com a nota de plano ilegível (pendência no arquivo de follow-ups).
+
+**Lexer e cache de tokens (seção 6.8)**
+
+- O contrato do lexer retomável (`tokenize_from`, `LexState`) vale nos pontos em que
+  retomar é bem definido: começos de linha (o `\n` pertence ao trecho anterior), limites
+  de token, espaço em branco e o interior de strings, identificadores entre aspas e
+  comentários. Um corte no meio de uma palavra, de um número ou de um operador não pode
+  dar a mesma resposta por construção, e o cache só corta em começo de linha.
+- Além da decisão 10 do plano, o `Buffer` tem `unchanged_tail_since` (sem ele, duas
+  edições distantes entre duas sincronizações dão tokens errados) e `instance` (detecta
+  troca de buffer); o `TokenCache` tem `segments_around` para a janela do autocomplete.
+  `EditorView` deixou de ter `dialect`: recebe `&TokenCache`.
+- O dialeto que o cache usa vem de um só lugar (`App::dialect_of`); antes havia três
+  derivações, e uma divergência custaria uma re-tokenização inteira por tecla.
+- Com uma seleção, a janela do autocomplete pode diferir do texto inteiro quando a
+  seleção removida muda como o resto do texto é lido (metade de uma aspa ou de um
+  comentário); sem seleção (digitando) é exata.
+- Palavras-chave novas no lexer: `DUPLICATE`, `FETCH`, `LOCKED`, `NEXT`, `NOWAIT`,
+  `ONLY`, `SHARE`, `SKIP`, `WITHIN`, `ZONE`, `CUBE`, `CURRENT`, `GROUPING`, `ROLLUP`,
+  `SEPARATOR`, `SETS` (o `LATERAL` é tratado só no formatador). Mudam o destaque, e um nome
+  de coluna com essas palavras quebra a derivação do autocomplete como `first`, `key` e
+  `rows` já faziam.
+- Medidas (build de release, 10 mil linhas): uma tecla atualiza os tokens e acha o
+  statement em cerca de 60 µs (mediana), 0,3 ms no p99; formatar leva cerca de 50 ms
+  (mediana), nos três modos de largura.
+
+**Formatador (seção 6.6)**
+
+- A verificação (§6.6.4) manda sobre os exemplos do plano: `x=1and(y>2)` é lido pelo
+  lexer como um só token numérico (`1and`), então sai `x = 1and (y > 2)`; `x=1 and(y>2)`
+  sai `x = 1 AND (y > 2)`. Mudar isso seria mudar o lexer.
+- Corpos compostos (`CREATE … BEGIN … END`, com `CASE … END` e `END IF`/`LOOP`/`WHILE`/
+  `REPEAT` contados) ficam **exatamente como estavam** e contam como um statement não
+  suportado; um corpo que não fecha não junta nada. Uma linha em branco entre o
+  cabeçalho e o `BEGIN` ainda o divide.
+- Um operador unário nunca cola no operador seguinte (`- -x`, `NOT -x`), para não
+  formar um operador novo (por exemplo `@-` ou `!-` do PostgreSQL).
+- Cláusulas dentro de chamadas: `PARTITION BY`, `ORDER BY`, o frame (`ROWS`/`RANGE`/
+  `GROUPS`) de uma janela e `ORDER BY`/`SEPARATOR` de um agregado ordenado são
+  cláusulas do parêntese (uma por linha ao quebrar), e as vírgulas delas não quebram
+  como argumentos.
+- O `LATERAL`, `WITHIN GROUP` e as demais palavras novas são tratados no formatador; a
+  caixa de palavras que o lexer não lista (`TIME`, `LOCK`, `MODE`) fica como está.
+- Um comentário no fim da linha conta na largura do que cabe, e um comentário antes de
+  `)` mantém a indentação.
+- `format::format` recebe `FormatOptions { indent, max_line_length, keyword_case,
+  lines_between_statements, base_indent }` e `format::map_offset` leva o cursor; o
+  `KeywordCase` é o de `sql::complete`.
+
+**App, configuração e vim (seções 6.7 e 6.9)**
+
+- `Action::Format` tem escopo global, como `Run` e `Explain` (o desenho falava em escopo
+  do editor): age na aba ativa, e modais e campos de texto recebem a tecla antes.
+- `Chord::matches`: um acorde com `SHIFT` e `ALT`/`CTRL` (`Alt+Shift+F`) casa a letra
+  maiúscula ou o bit `SHIFT`; `Alt+f` sozinho não é a tecla de formatar. `Chord::label`
+  escreve `Shift+`.
+- O `max_line_length` do `.editorconfig` é um enum `LineLimit { Unset, Off, Limit(n) }`
+  (e não `Option<usize>`), para separar "ausente" de `off`; `line_limit(fallback)` aplica o
+  `[format]` do `config.toml`.
+- Formatar termina o modo visual e o modo inserção do vim e encerra uma sessão de
+  snippet antes de editar; o desfazer restaura o cursor. Uma seleção que termina na
+  coluna 0 de uma linha não toca essa linha. Se nenhum statement foi formatado, nada é
+  aplicado (a mensagem diz "nada a formatar" ou "já está formatado").
+- O cursor depois do `=` do vim **fica onde estava** (sobre o mesmo token, como na
+  formatação do app), em vez de ir para o começo do intervalo como no vim. `<leader>f`,
+  `<leader>e` e `<leader>E` não são mudanças para o `.`; só o `=` é. `3==` na última
+  linha falha como `3dd`.
+
+**Resolvido deste marco nas pendências antigas (seção 7):** a re-tokenização do buffer
+inteiro a cada tecla e o `statement_at` que varria o buffer (M1 "Large files"); o custo
+por tecla do autocomplete (M6); a cópia do buffer em `failure_status` (M4); os testes do
+editorconfig resolvido de novo no "Salvar como", dos padrões dos consoles e do destaque
+(M2, exceto o caminho de falha do backup da sessão e a combinação de tab e caractere
+largo com rolagem horizontal). O que ficou para depois está em
+`docs/superpowers/plans/2026-12-03-m7-followups.md`; as revisões das Tasks 1 a 8 não
+deixaram registro, então esse arquivo pode não ter tudo o que elas apontaram.

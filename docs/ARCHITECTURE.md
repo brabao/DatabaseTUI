@@ -10,7 +10,7 @@ section numbers below refer to it.
 |---|---|
 | `app` | The `App` state machine: tabs, layout and focus, the action table (`app::keys`, the source of dispatch, help, palette and status bar), the panel navigation layer (`app::nav`), the glue to the vim engine (`app::vim`), running statements, result tabs (`app::results`), the history writer task, session restore and the persistence task (`app::persist`), drawing |
 | `ui` | Panel widgets and their navigation (Files, Databases tree, Result grid, Output, tabs bar, status bar, find bar, the vim command line `ui::cmdline`, the panel input line `ui::input_line`), modals (including the command palette, the copy/export dialogs and the text viewer), theme |
-| `editor` | Rope buffer, cursor, selection, undo/redo with undo groups, the standard keymap (`editor::keymap`), the vim keymap (`editor::vim`), the highlighted view, find/replace (`editor::search`, regex-based; `editor::find`, the find bar state), `.editorconfig` rules (`editor::editorconfig`), buffer marks, the live snippet session (`editor::snippet`) and the state of the completion list (`editor::completion`) |
+| `editor` | Rope buffer, cursor, selection, undo/redo with undo groups, the standard keymap (`editor::keymap`), the vim keymap (`editor::vim`), the highlighted view, the per-line token cache (`editor::tokens::TokenCache`), find/replace (`editor::search`, regex-based; `editor::find`, the find bar state), `.editorconfig` rules (`editor::editorconfig`), buffer marks, the live snippet session (`editor::snippet`) and the state of the completion list (`editor::completion`) |
 | `fuzzy` | Fuzzy matching and accent/case folding (`fuzzy::fold`), used by the command palette, the Output search, the tree filters, the grid search and autocomplete; `fuzzy::Matcher` reuses its buffers and reports the matched positions |
 | `clipboard` | Internal clipboard, OSC 52 sequences (1,000,000 base64 byte cap) and the `arboard` system clipboard on its own thread |
 | `sql` | Tolerant lexer (highlighting, per dialect), statement splitting, "statement under the cursor", classification, the safety rules (`sql::safety`: destructive statements, PostgreSQL statements that cannot run in a transaction, MySQL implicit commits) and the autocompletion core (`sql::complete`, see [Completion (M6)](#completion-m6)) |
@@ -18,6 +18,8 @@ section numbers below refer to it.
 | `secrets` | Database and SSH secrets: the `Secret` type, the process memory layer and the OS keyring behind `SecretStore` |
 | `ssh` | SSH tunnels: `ssh::config` (`ssh_config` resolver), `ssh::known_hosts`, `ssh::auth`, `ssh::keys`, `ssh::hop` (login to a hop, chain, `ProxyCommand`), `ssh::tunnel` (shared tunnels and private sockets), `ssh::prompt` (live questions), `ssh::deadline`, `ssh::env` (`SshEnv`) |
 | `metadata` | Client-side metadata cache per connection and database (`MetaKey`: databases, schemas, tables, columns, keys), with generations and per-schema load state, and the indexed read-only `Catalog` view autocomplete queries |
+| `plan` | Query plans (M7): the neutral `Plan`/`PlanNode` tree, the converters from each database's `EXPLAIN` text (PostgreSQL JSON, MySQL TREE, MariaDB JSON, SQLite rows) and the derived metrics. Pure, no I/O |
+| `format` | The SQL formatter (M7): `structure` (a shallow statement tree), `layout` (the "fits or breaks" engine) and `guard` (the token check). Pure, no I/O |
 | `snippets` | Snippet bodies (`snippets::parse_body`), the built-ins and the `snippets.toml` store (`SnippetStore`) |
 | `result` | Paged result set, the result tabs of a run and grid cursor state |
 | `export` | Result serializers (CSV, TSV, JSON, JSON Lines, Markdown, SQL INSERT, HTML, aligned text) and background file exports (`export::job`) |
@@ -169,10 +171,10 @@ that step.
   I/O and never blocks on a worker.
 - Each session (an editor tab bound to a connection) is a tokio task, the session
   worker in `db::worker`, started by `spawn_session(SessionSpec)`. It receives
-  `SessionCommand`s (`Execute`, `FetchMore`, `Cancel`, `ConfirmAbortTx`,
+  `SessionCommand`s (`Execute`, `Explain`, `FetchMore`, `Cancel`, `ConfirmAbortTx`,
   `LoadMetadata`, `Commit`, `Rollback`, `SetTxMode`, `UseDatabase`, `Close`) and
   reports `SessionEvent`s (`Connected` / `ConnectFailed`, then per statement
-  `Started`, `Columns`, `Rows`, and `Done` or `Failed`; `Metadata` and `TxDone`
+  `Started`, `Columns`, `Rows`, and `Done` or `Failed` (an explain emits `Plan` instead of `Columns` and `Rows`); `Metadata` and `TxDone`
   answers; `TxState`, `DatabaseChanged` and `Draining` as the session changes;
   `Disconnected` when the connection is lost). A second task watches the worker and
   reports `WorkerDied` if it panics. The full event protocol (paging by 500 rows,
@@ -216,6 +218,7 @@ pub trait Session: Send {
     async fn execute(&mut self, sql: &str, sink: RowSink) -> Result<ExecSummary>;
     fn cancel_handle(&self) -> CancelHandle; // async `cancel()`
     fn tx_state(&self) -> TxState;
+    async fn explain(&mut self, sql: &str, analyze: bool) -> Result<RawPlan>;
     async fn commit(&mut self) -> Result<()>;
     async fn list_tables(&mut self, schema: &str) -> Result<Vec<TableInfo>>;
     // ... see `src/db/mod.rs` for the complete list
@@ -450,6 +453,92 @@ order they happened.
 then to the opening keys (`Ctrl+Space`/`Ctrl+@`, and `Ctrl+N`/`Ctrl+P` in vim's insert
 mode), then to `Tab` after a snippet prefix, and only then to the keymap. This works in
 the standard keymap and in vim's insert mode, never in normal or visual mode.
+
+## EXPLAIN and formatting (M7)
+
+The design is in
+[`docs/superpowers/specs/2026-12-03-m7-explain-formatacao-design.md`](superpowers/specs/2026-12-03-m7-explain-formatacao-design.md)
+(its section 10 lists what changed while implementing it). Both halves keep the hard part
+pure: `plan` and `format` take text and return values, and everything with I/O or timing
+sits in the driver, the worker and the app.
+
+### `Session::explain` and the worker's `Explain`
+
+`Session::explain(sql, analyze)` returns a `RawPlan { format, text, analyzed, notes }`:
+the form the database offers (PostgreSQL `FORMAT JSON`, MySQL `FORMAT=TREE`, MariaDB
+`FORMAT=JSON`, SQLite's `EXPLAIN QUERY PLAN` rows; the version picks the form, so the
+worker and the app know no versions) and notes as enums (`PlanNote::NoAnalyze`, `NoTree`,
+`Unreadable`; the UI translates them). With `analyze`, the driver runs the statement inside a
+transaction, or inside the `dbtui_explain` savepoint when the tab has a transaction open,
+and undoes it on every exit: success, a server error and cancellation. The driver's
+transaction tracker does not see these internal statements, so the state afterwards is the
+state before. The error position the server reports is shifted back by the prefix the
+driver added (`EXPLAIN (FORMAT JSON) `), and a position inside the prefix is dropped.
+MySQL and MariaDB cannot undo writes to non-transactional tables (MyISAM, MEMORY); the app
+says so before running.
+
+`SessionCommand::Explain { run_id, statements, analyze }` is a run like `Execute`: both
+become one run request (`RunKind::Query` or `RunKind::Explain { analyze }`, which
+`Abort::Supersede` carries), so superseding, `F9` and the cancel machinery are shared. For
+each statement the worker emits `Started`, `SessionEvent::Plan { run_id, index, plan }` and
+`Done` (an `ExecSummary` of kind `StatementKind::Explain`, which only the worker produces
+and the history stores as `explain`) or `Failed`. The text is converted by `plan::parse`
+in the worker task, never on the UI thread.
+
+### `plan`
+
+`plan::parse(RawPlan) -> Plan` never fails: an unreadable plan has no `roots`, keeps its raw
+text and carries `PlanNote::Unreadable`. A `PlanNode` has an operation, an object, the cost,
+estimated and real rows, loops, time and the other attributes (`props`) the database gave;
+`PlanNode::self_ms`/`self_cost`, `misestimated` (10x or more) and
+`Plan::hottest`/`share` are computed on demand, since plans are small. Each converter was
+written against real output captured from the server matrix (`scripts/capture-plans.sh`,
+`tests/fixtures/plan/`). MySQL's TREE text is parsed by indentation; the JSON formats
+(`MysqlJson`, for servers before 8.0.16) are shown as raw text only.
+
+The Plan tab is a `ResultTab` whose `plan: Option<Box<PlanTab>>` is set (the tree cursor,
+the collapsed nodes, the raw-text toggle and the scrolls); `ui::plan_view` draws it in place of
+the grid. Its keys belong to `PanelScope::Plan`, which takes precedence over
+`PanelScope::Result` while the shown tab has a plan.
+
+### `format`
+
+`format::format(src, dialect, &FormatOptions) -> FormatOutcome` goes in four steps:
+`sql::lexer` tokens; `split_statements`; for each supported statement `structure` builds a
+shallow tree (statements, clauses, comma lists, parenthesis groups, `AND`/`OR` conditions,
+`CASE`, and the window and ordered-aggregate clauses inside a call), and `layout` turns it
+into a Wadler/Oppen document that tries the one-line form of each group and breaks only
+what does not fit in `max_line_length`; finally `guard` lexes the output again and compares
+it with the input. Anything that is not recognized is a run of atoms that never breaks.
+
+The guard is the contract: the non-whitespace tokens must be identical in kind and text
+(keywords compared without case), and the statement count and each statement's tokens
+must match. A statement that fails stays as it was, and so do the statements the formatter
+does not support (including compound `CREATE … BEGIN … END` bodies, which `format` keeps
+verbatim); both count as skipped. `keyword_case` only touches `TokenKind::Keyword` tokens
+that are not in a name position. `format::map_offset` carries the cursor over to the same
+token. The app side (`app::format`) picks the lines (the whole file, or the lines a selection
+touches, or the lines a vim `=` gives), reads the settings (`.editorconfig`, then `[format]`
+of `config.toml`), formats on the UI thread (10,000 lines take about 50 ms in release;
+`tests/format_bench.rs`), replaces only the changed span as one undo group and resets the
+vim and snippet state. `Action::Format` has global scope like `Run` and `Explain`; in vim,
+`=` is `Operator::Format` and reports `VimOutcome::Format { lines }`, and the app applies it.
+
+### `TokenCache`
+
+The editor used to lex the whole buffer for every key. `editor::tokens::TokenCache`
+(a field of `EditorTab`, next to the buffer) keeps, for each line, the lexer's state at its
+start (`sql::LexState`, from `tokenize_from`) and the line's tokens. `Buffer::changed_since`
+(a ring of the lowest line touched by the last 64 versions, `Everything` outside it) and
+`Buffer::unchanged_tail_since` tell where an edit starts and where the old lines resume;
+`Buffer::instance` detects a swapped buffer. `sync` lexes again from the first changed line
+and stops at the first line past the edit that starts in the state it had before, so a
+key in a 10,000-line file lexes one line (opening a string or a comment lexes up to where
+it closes). The view's highlighting, "statement under the cursor" and the completion
+window (`TokenCache::segments_around`) all read it and none tokenizes the buffer itself; the
+app calls `EditorTab::sync_tokens` before drawing and before using it, with one dialect
+for everyone (`App::dialect_of`). The budget, a key in 10,000 lines in 1 ms, is checked by
+`tests/editor_bench.rs` (about 60 microseconds median in release).
 
 ## SSH tunnels (M5)
 
