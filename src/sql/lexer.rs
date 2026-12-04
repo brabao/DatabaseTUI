@@ -188,12 +188,12 @@ pub(crate) const KEYWORDS: &[&str] = &[
 ];
 
 pub(crate) fn is_keyword(word: &str) -> bool {
-    // Longer than any keyword: skip the allocation.
-    if word.len() > 20 {
-        return false;
-    }
-    let upper = word.to_ascii_uppercase();
-    KEYWORDS.binary_search(&upper.as_str()).is_ok()
+    // Compared without case and without allocating: this runs for every
+    // word the lexer reads.
+    let upper = || word.bytes().map(|b| b.to_ascii_uppercase());
+    KEYWORDS
+        .binary_search_by(|k| k.bytes().cmp(upper()))
+        .is_ok()
 }
 
 fn is_ident_start(b: u8) -> bool {
