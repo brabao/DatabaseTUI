@@ -1,6 +1,10 @@
 //! Operators over char and line ranges, the register they fill, and the
 //! other editing commands of normal mode (`J`, `r`, `~`); also their visual
-//! forms, over a [`VisualSpan`] (a block's through [`super::block`]).
+//! forms, over a [`VisualSpan`] (a block's through [`super::block`]). The
+//! format operator (`=`) only names its lines ([`operator_lines`],
+//! [`span_lines`]): the app formats them.
+
+use std::ops::Range;
 
 use super::block::{self, Block};
 use super::motion::{first_non_blank, is_blank, MotionKind, Target};
@@ -38,6 +42,9 @@ pub enum Operator {
     Change,
     /// `y`: copy the range.
     Yank,
+    /// `=`: format the lines of the range (always whole lines, as vim's
+    /// `=`). The engine edits nothing: it asks the app to format them.
+    Format,
 }
 
 impl Operator {
@@ -47,6 +54,7 @@ impl Operator {
             Operator::Delete => 'd',
             Operator::Change => 'c',
             Operator::Yank => 'y',
+            Operator::Format => '=',
         }
     }
 }
@@ -64,13 +72,18 @@ impl Operator {
 ///
 /// Returns the text taken, for the register; `None` when the range is
 /// empty (the buffer then only moves the cursor to the range start), or
-/// when a delete or change finds the buffer empty. A delete or change
+/// when a delete or change finds the buffer empty. [`Operator::Format`]
+/// takes and changes nothing (`None`): its lines come from
+/// [`operator_lines`]. A delete or change
 /// first puts the cursor at the start of the range (for whole lines: the
 /// first non-blank of a single line, else the earlier end of the motion),
 /// so the undo step starts where vim's does. The cursor
 /// ends at the start of the range (a delete: on the first non-blank for
 /// whole lines; a change: where the insert goes).
 pub fn apply_operator(buf: &mut Buffer, op: Operator, from: Pos, t: &Target) -> Option<Register> {
+    if op == Operator::Format {
+        return None;
+    }
     let last = buf.line_count() - 1;
     let clamp = |p: Pos| Pos {
         line: p.line.min(last),
@@ -113,7 +126,8 @@ pub fn apply_operator(buf: &mut Buffer, op: Operator, from: Pos, t: &Target) -> 
     }
     let text = buf.slice_chars(a, b);
     match op {
-        Operator::Yank => buf.set_cursor(buf.pos_at_char(a)),
+        // `Format` returned above.
+        Operator::Yank | Operator::Format => buf.set_cursor(buf.pos_at_char(a)),
         Operator::Delete | Operator::Change => {
             buf.set_cursor(start);
             buf.replace_chars(a, b, "", a);
@@ -165,14 +179,15 @@ fn lines(
     let end = line_end(buf, l1);
     let mut text = buf.slice_chars(start, end);
     text.push('\n');
-    if op != Operator::Yank {
+    if matches!(op, Operator::Delete | Operator::Change) {
         buf.set_cursor(undo_at);
         if buf.len_chars() == 0 {
             return None;
         }
     }
     match op {
-        Operator::Yank => buf.set_cursor(yank_at),
+        // `Format` never gets here (see `apply_operator`, `apply_visual`).
+        Operator::Yank | Operator::Format => buf.set_cursor(yank_at),
         Operator::Delete => {
             // Take the line break after the lines, or before them at the
             // end of the text.
@@ -209,6 +224,31 @@ fn lines(
         text,
         kind: RegisterKind::Line,
     })
+}
+
+/// The lines (end exclusive) `=` formats for a motion from `from` to the
+/// target `t`: every line the range touches, whole, with vim's rule for an
+/// exclusive motion that ends in column 0 of a later line (it stops on the
+/// line before, as `=}` and `=/pattern` do; `:h exclusive`).
+pub fn operator_lines(buf: &Buffer, from: Pos, t: &Target) -> Range<usize> {
+    let (start, end) = (from.min(t.pos), from.max(t.pos));
+    let mut last = end.line;
+    if t.kind == MotionKind::Exclusive && end.col == 0 && last > start.line {
+        last -= 1;
+    }
+    let max = buf.line_count() - 1;
+    start.line.min(max)..last.min(max) + 1
+}
+
+/// The lines (end exclusive) a visual selection touches: those of its
+/// chars, its lines, or its block's rows (what `=` formats on it).
+pub fn span_lines(span: VisualSpan) -> Range<usize> {
+    match span {
+        VisualSpan::Chars { start, end } => start.line..end.line + 1,
+        VisualSpan::Lines { first, last } | VisualSpan::Block { first, last, .. } => {
+            first..last + 1
+        }
+    }
 }
 
 /// The char range `[a, b)` of a charwise selection from `start` to `end`
@@ -272,8 +312,12 @@ pub fn visual_text(buf: &Buffer, span: VisualSpan) -> Register {
 /// (a yank, delete or change); lines: as `dd`/`cc`, a yank at column 0 of
 /// the first line, the undo step starting there; a block: the cursor at
 /// its top-left corner ([`block::delete`]). Returns the text taken, or
-/// `None` for an empty selection (an empty buffer).
+/// `None` for an empty selection (an empty buffer). [`Operator::Format`]
+/// takes and changes nothing (`None`): its lines come from [`span_lines`].
 pub fn apply_visual(buf: &mut Buffer, op: Operator, span: VisualSpan) -> Option<Register> {
+    if op == Operator::Format {
+        return None;
+    }
     let start = span_start(span);
     match span {
         VisualSpan::Chars { start, end } => {

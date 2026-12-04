@@ -1026,3 +1026,132 @@ fn esc_then_ctrl_p_from_insert_opens_the_palette() {
     assert!(matches!(t.app.modal(), Some(Modal::Palette(_))));
     assert!(t.app.tabs().active().completion.is_none());
 }
+
+// ---- Formatting and EXPLAIN from vim (M7 Task 14, design §6.6.5, §6.9) ----
+
+/// `src` formatted as the app does by default (4 spaces, 120 columns,
+/// upper case, the generic dialect of a tab without a connection).
+fn default_format(src: &str) -> String {
+    use databasetui::format::{format, FormatOptions};
+    format(
+        src,
+        databasetui::sql::Dialect::Generic,
+        &FormatOptions::default(),
+    )
+    .text
+}
+
+/// A vim app holding `src`, in normal mode, the cursor on the first line.
+fn vim_with_text(src: &str) -> TestApp {
+    let mut t = TestApp::vim();
+    t.keys("i");
+    t.type_str(src);
+    t.keys("<Esc>gg0");
+    assert_eq!(text(&t), src);
+    t
+}
+
+#[test]
+fn format_operator_variants() {
+    // `=ip` formats the statement; `.` repeats it on another paragraph;
+    // `u` undoes each in one step (Review Focus 5).
+    let p1 = "select a,b from t where x=1;";
+    let p2 = "select c,d from u where y=2;";
+    let src = format!("{p1}\n\n{p2}");
+    let (f1, f2) = (default_format(p1), default_format(p2));
+    assert_ne!(f1, p1);
+    let mut t = vim_with_text(&src);
+    t.keys("=ip");
+    assert_eq!(text(&t), format!("{f1}\n\n{p2}"));
+    assert_eq!(mode(&t), Mode::Normal);
+    assert_eq!(
+        t.app.status_message().map(|(m, _)| m),
+        Some(tr(Msg::Formatted))
+    );
+    assert!(!t.app.tabs().active().buffer.in_group());
+    t.keys("G.");
+    assert_eq!(text(&t), format!("{f1}\n\n{f2}"));
+    t.keys("u");
+    assert_eq!(text(&t), format!("{f1}\n\n{p2}"));
+    t.keys("u");
+    assert_eq!(text(&t), src);
+    // Redo brings the first one back, in one step too.
+    t.keys("<C-r>");
+    assert_eq!(text(&t), format!("{f1}\n\n{p2}"));
+
+    // `=` in visual block formats the block's lines; `u` undoes it all.
+    let src = "select a from t;\nselect b from u;\nselect c from v;";
+    let two = default_format("select a from t;\nselect b from u;");
+    let mut t = vim_with_text(src);
+    t.keys("l<C-v>jl");
+    assert_eq!(mode(&t), Mode::VisualBlock);
+    t.keys("=");
+    assert_eq!(mode(&t), Mode::Normal);
+    assert_eq!(text(&t), format!("{two}\nselect c from v;"));
+    assert!(t.app.tabs().active().selected_lines().is_none());
+    t.keys("u");
+    assert_eq!(text(&t), src);
+
+    // `==` formats the cursor's line only; `=G` from the top, everything.
+    t.keys("j==");
+    assert_eq!(
+        text(&t),
+        format!(
+            "select a from t;\n{}\nselect c from v;",
+            default_format("select b from u;")
+        )
+    );
+    t.keys("u");
+    assert_eq!(text(&t), src);
+    t.keys("gg=G");
+    assert_eq!(text(&t), default_format(src));
+    t.keys("u");
+    assert_eq!(text(&t), src);
+
+    // `<Space>f`: the whole file, or the visual selection's lines.
+    t.keys("<Space>f");
+    assert_eq!(text(&t), default_format(src));
+    t.keys("u");
+    t.keys("ggjVj<Space>f");
+    assert_eq!(mode(&t), Mode::Normal);
+    assert_eq!(
+        text(&t),
+        format!(
+            "select a from t;\n{}",
+            default_format("select b from u;\nselect c from v;")
+        )
+    );
+}
+
+#[test]
+fn leader_explain() {
+    use databasetui::db::testing::{register_fake, FakeBehaviour};
+    use databasetui::db::types::DriverKind;
+    let host = "fake://vim_leader_explain";
+    let server = register_fake(DriverKind::Postgres, FakeBehaviour::new(host));
+    let toml = format!(
+        "[[connection]]\nid = \"f1\"\nname = \"fake\"\nkind = \"postgres\"\nhost = \"{host}\"\n\
+         port = 5432\nuser = \"u\"\ndatabase = \"app\"\npassword = \"none\"\n"
+    );
+    let mut t = TestApp::with_connections_toml(&toml);
+    t.app.set_keymap(Keymap::Vim);
+    t.plain(KeyCode::F(6));
+    t.plain(KeyCode::Enter);
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    t.keys("iselect 1;\nselect 2;<Esc>gg");
+    let wait = |t: &mut TestApp, n: usize| {
+        t.pump_until("the explain", TIMEOUT, |a| {
+            server.explained().len() >= n && a.tabs().active().running.is_none()
+        });
+    };
+    t.keys("<Space>e");
+    wait(&mut t, 1);
+    assert_eq!(server.explained(), [("select 1".to_string(), false)]);
+    assert!(server.executed().is_empty(), "{:?}", server.executed());
+    // `<Space>E`: ANALYZE (a SELECT does not ask first).
+    t.keys("j<Space>E");
+    wait(&mut t, 2);
+    assert_eq!(server.explained()[1], ("select 2".to_string(), true));
+    assert_eq!(mode(&t), Mode::Normal);
+}

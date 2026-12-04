@@ -238,6 +238,10 @@ próprio vim, então a paleta se alcança com `Esc` e depois `Ctrl+P`. Veja
 | `gv` | Selecionar de novo |
 | `/ ? n N * #` | Buscar no texto |
 | `<Space>r` | Executar a consulta |
+| `<Space>e` | EXPLAIN da consulta |
+| `<Space>E` | EXPLAIN ANALYZE da consulta |
+| `<Space>f` | Formatar SQL (o arquivo ou a seleção) |
+| `={motion} / == / =` | Formatar linhas (movimento, linha, seleção) |
 | `:w` | Salvar o arquivo |
 | `:q` | Fechar a aba (ou sair) |
 | `:q!` | Fechar descartando mudanças |
@@ -751,17 +755,17 @@ bipe.
   (meia altura do editor; contador ignorado), `n N * #`, `/` e `?`; também as setas,
   `Home`, `End`, `PgUp` e `PgDn`. Contadores vão até 99999 (`3w`, `5j`, `12G`, `12gg`);
   dígitos além disso são ignorados.
-- Operadores `d c y` com movimento ou text object (`d2w`, `2dw`, `ci(`, `d/from<CR>`);
-  `dd cc yy D C x X s S Y J r ~ p P o O i a I A`; `u`, `Ctrl+r` e `.`; `gv`;
-  `v V Ctrl+v`; `:`; `<Space>r`.
+- Operadores `d c y =` com movimento ou text object (`d2w`, `2dw`, `ci(`, `d/from<CR>`,
+  `=ip`); `dd cc yy == D C x X s S Y J r ~ p P o O i a I A`; `u`, `Ctrl+r` e `.`; `gv`;
+  `v V Ctrl+v`; `:`; `<Space>r`, `<Space>e`, `<Space>E` e `<Space>f`.
 - Text objects: ``iw aw iW aW i" a" i' a' i` a` i( a( ib ab i) a) i[ a[ i] a] i{ a{ iB
   aB ip ap`` (contador em text object é ignorado). Os de aspas pegam o par na linha do
   cursor, ou o primeiro à frente nela; aspa dobrada dentro (`'it''s'`) é escape, como no
   SQL, e a barra invertida não é especial. Parênteses, colchetes e chaves atravessam
   linhas.
-- Nos modos visuais: movimentos, text objects, `d x c s y p P r ~ u U J o O $ :`,
-  `<Space>r` e `F5`; `I` e `A` só no visual de bloco (onde `O` vai ao outro canto na
-  mesma linha).
+- Nos modos visuais: movimentos, text objects, `d x c s y p P r ~ u U J o O $ : =`,
+  `<Space>r`, `<Space>e`, `<Space>E`, `<Space>f` e `F5`; `I` e `A` só no visual de bloco
+  (onde `O` vai ao outro canto na mesma linha).
 - Fora: macros, registradores nomeados, marcas além de `'<` e `'>`, `>` e `<`,
   `gu` / `gU`, modo de substituição (`R`), `Ctrl+a` / `Ctrl+x`, `H M L`, `zz`.
 
@@ -870,8 +874,16 @@ seleciona o bloco de novo, `$` o estende até o fim de cada linha e `A',<Esc>` a
 
 **Executar.** `<Space>r`, `F5` e `Ctrl+Enter` executam o statement sob o cursor; no
 visual executam o texto selecionado (no bloco, o texto que o `y` copiaria) e a seleção
-continua. O leader é o `Space`, sem tempo limite; o leader seguido de qualquer tecla que
-não seja `r` não faz nada.
+continua. `<Space>e` e `<Space>E` fazem o EXPLAIN e o EXPLAIN ANALYZE do mesmo texto, como
+`Ctrl+E` e `Alt+E`. O leader é o `Space`, sem tempo limite; o leader seguido de qualquer
+tecla que não seja `r`, `e`, `E` ou `f` não faz nada.
+
+**Formatar.** `=` é um operador, como `d` e `y`, e sempre age em linhas inteiras: `=ip`
+formata o parágrafo (que costuma ser o statement), `==` a linha do cursor (`3==`, três
+linhas), `=G` até o fim e `=gg` até o começo; nos modos visuais `=` formata as linhas que
+a seleção toca (no bloco, as linhas do bloco). O `.` repete e o `u` desfaz num passo só.
+`<Space>f` formata o arquivo inteiro, ou as linhas selecionadas no visual, como o
+`Ctrl+Alt+L`, e o `.` não o repete. O cursor fica sobre o mesmo token.
 
 **Painéis.** Em Arquivos, Bancos, Resultado e Saída o teclado vim acrescenta `h j k l`,
 `gg`, `G`, `{n}G`, `{n}gg`, `0`, `^`, `$`, `Ctrl+d` / `Ctrl+u` e contadores às setas

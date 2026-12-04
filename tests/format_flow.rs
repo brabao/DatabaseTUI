@@ -227,7 +227,7 @@ fn vim_visual_format_undo_restores_cursor() {
     format_key(&mut t);
     t.keys("u");
     assert_eq!(text(&t), "select a,b from t;\nselect 2");
-    assert_eq!(cursor(&t).line, before.line);
+    assert_eq!(cursor(&t), before);
 }
 
 #[test]
@@ -252,10 +252,8 @@ fn vim_insert_format_ends_snippet() {
     let mut t = TestApp::vim();
     t.keys("isel");
     t.plain(KeyCode::Tab);
-    if t.app.tabs().active().snippet.is_none() {
-        // The prefix did not expand to a multi-stop snippet here.
-        return;
-    }
+    // The built-in `sel` snippet opens a session with its fields.
+    assert!(t.app.tabs().active().snippet.is_some());
     format_key(&mut t);
     assert!(t.app.tabs().active().snippet.is_none());
     assert!(!t.app.tabs().active().buffer.in_group());

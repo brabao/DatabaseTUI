@@ -212,6 +212,18 @@ impl Vim {
             'd' | 'x' => return self.visual_operate(sh, buf, Operator::Delete),
             'c' | 's' => return self.visual_operate(sh, buf, Operator::Change),
             'y' => return self.visual_operate(sh, buf, Operator::Yank),
+            // The lines the selection touches (a block's rows too); the app
+            // formats them, the cursor left where it is.
+            '=' => {
+                let Some(span) = self.take_visual(buf) else {
+                    return VimOutcome::Handled;
+                };
+                self.curswant = None;
+                clamp_normal(buf);
+                return VimOutcome::Format {
+                    lines: Some(ops::span_lines(span)),
+                };
+            }
             'I' | 'A' if self.mode == Mode::VisualBlock => {
                 if let Some(span) = self.take_visual(buf) {
                     self.start_block_insert(buf, span, c == 'A', n);

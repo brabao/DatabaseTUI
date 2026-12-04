@@ -6,7 +6,8 @@
 //! `f`/`t`, the last search and whether its matches are highlighted).
 //! [`Vim::handle_key`] applies one key to the buffer and returns a
 //! [`VimOutcome`] for whatever the app has to do outside the buffer (the
-//! clipboard, running statements, the status bar).
+//! clipboard, running, explaining and formatting statements, the status
+//! bar).
 //!
 //! The layer depends only on [`Buffer`], `editor::search`, `i18n` and
 //! crossterm's key events. Columns are chars, as in the buffer. In normal
@@ -34,6 +35,8 @@ pub mod search;
 mod tests;
 pub mod textobj;
 mod visual;
+
+use std::ops::Range;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
@@ -189,6 +192,20 @@ pub enum VimOutcome {
     Paste(PasteRequest),
     /// Run the selection or the statement under the cursor.
     Run,
+    /// Explain the selection or the statement under the cursor
+    /// (`<leader>e`); with `analyze`, EXPLAIN ANALYZE (`<leader>E`).
+    Explain {
+        /// Whether to run it (EXPLAIN ANALYZE).
+        analyze: bool,
+    },
+    /// Format these lines (end exclusive, always whole lines): the lines
+    /// of `=` with a motion, `==` or `=` on a selection, or the visual
+    /// selection's for `<leader>f`. `None` (`<leader>f` outside visual
+    /// mode) is the whole file. The buffer is untouched: the app formats.
+    Format {
+        /// The lines to format; `None` for the whole file.
+        lines: Option<Range<usize>>,
+    },
     /// Show this message in the status bar.
     Info(String),
     /// Show this error in the status bar.
@@ -717,8 +734,9 @@ impl Vim {
 
     /// After a key: once the command being recorded is over (back in normal
     /// mode with nothing pending), it becomes the last change if it changed
-    /// the buffer, opened an insert or asked for a paste. A key that leaves
-    /// visual mode on and idle (a motion, `o`…) was no change.
+    /// the buffer, opened an insert, asked for a paste or asked to format
+    /// (`=`, which the app carries out). A key that leaves visual mode on
+    /// and idle (a motion, `o`…) was no change.
     fn end_recording(&mut self, sh: &mut VimShared, buf: &Buffer, out: &VimOutcome) {
         let Some(r) = self.rec.as_mut() else {
             return;
@@ -740,7 +758,10 @@ impl Vim {
         let Some(r) = self.rec.take() else {
             return;
         };
-        if r.insert || buf.version() != r.version || matches!(out, VimOutcome::Paste(_)) {
+        if r.insert
+            || buf.version() != r.version
+            || matches!(out, VimOutcome::Paste(_) | VimOutcome::Format { .. })
+        {
             sh.last_change = Some(r.into());
         }
     }
@@ -915,11 +936,15 @@ impl Vim {
             }
             return Some(VimOutcome::Handled);
         }
-        // The key after the leader: only `r` (run) means something.
+        // The key after the leader: `r` (run), `e`/`E` (explain, explain
+        // analyze) and `f` (format) mean something.
         if self.leader_pending {
             self.clear_pending();
             return Some(match key.code {
                 KeyCode::Char('r') if plain => VimOutcome::Run,
+                KeyCode::Char('e') if plain => VimOutcome::Explain { analyze: false },
+                KeyCode::Char('E') if plain => VimOutcome::Explain { analyze: true },
+                KeyCode::Char('f') if plain => self.leader_format(buf),
                 _ => VimOutcome::Handled,
             });
         }
@@ -1011,7 +1036,7 @@ impl Vim {
 
     /// Normal mode's operators: the key after a pending one (doubled, it
     /// acts on lines; `i`/`a` start an object; anything else cancels it),
-    /// or `d`/`c`/`y` starting one. `None` when `key` is neither.
+    /// or `d`/`c`/`y`/`=` starting one. `None` when `key` is neither.
     fn operator_key(
         &mut self,
         sh: &mut VimShared,
@@ -1040,6 +1065,7 @@ impl Vim {
             KeyCode::Char('d') if plain => Operator::Delete,
             KeyCode::Char('c') if plain => Operator::Change,
             KeyCode::Char('y') if plain => Operator::Yank,
+            KeyCode::Char('=') if plain => Operator::Format,
             _ => return None,
         };
         let count = self.count.take();
@@ -1145,6 +1171,17 @@ impl Vim {
             _ => {}
         }
         VimOutcome::Handled
+    }
+
+    /// `<leader>f`: asks the app to format the whole file, or in visual mode
+    /// the lines of the selection (which ends, the cursor left where it
+    /// is). Like `<leader>r`, it is no change for `.`: only `=` is.
+    fn leader_format(&mut self, buf: &mut Buffer) -> VimOutcome {
+        self.rec = None;
+        let lines = self.take_visual(buf).map(ops::span_lines);
+        self.curswant = None;
+        clamp_normal(buf);
+        VimOutcome::Format { lines }
     }
 
     /// `p`/`P` (over `visual`, a selection just left): asks the app for the
@@ -1289,7 +1326,9 @@ impl Vim {
 
     /// Applies `op` from `from` to `t` as one undo step (a change keeps it
     /// open for the insert it starts); the text taken goes to the register
-    /// and out to the clipboard.
+    /// and out to the clipboard. `=` edits nothing: it asks the app to
+    /// format the lines the range touches, the cursor left where it is
+    /// (formatting keeps it on its token, design §6.6.5).
     fn operate(
         &mut self,
         sh: &mut VimShared,
@@ -1299,6 +1338,12 @@ impl Vim {
         t: &Target,
     ) -> VimOutcome {
         buf.clear_selection();
+        if op == Operator::Format {
+            let lines = ops::operator_lines(buf, from, t);
+            self.curswant = None;
+            clamp_normal(buf);
+            return VimOutcome::Format { lines: Some(lines) };
+        }
         if op != Operator::Yank {
             self.open_group(buf);
         }
