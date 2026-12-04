@@ -7,7 +7,7 @@ pub mod safety;
 mod statement;
 
 pub(crate) use lexer::is_keyword;
-pub use lexer::{tokenize, Token, TokenKind};
+pub use lexer::{tokenize, tokenize_from, LexState, Token, TokenKind};
 pub use statement::{classify, is_explain, split_statements, statement_at};
 
 use crate::db::types::DriverKind;
