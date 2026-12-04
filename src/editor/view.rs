@@ -12,44 +12,27 @@ use ratatui::{
 };
 
 use super::buffer::{cell_width_at, display_col, Buffer, Pos};
+use super::tokens::TokenCache;
 use super::vim::VisualSpan;
-use crate::sql::{tokenize, Dialect, Token, TokenKind};
+use crate::sql::{Token, TokenKind};
 use crate::ui::Theme;
 
-/// Scroll position and cached tokens of an [`EditorView`].
-#[derive(Debug, Clone)]
+/// Scroll position of an [`EditorView`].
+#[derive(Debug, Clone, Default)]
 pub struct EditorViewState {
     /// First visible line.
     pub top_line: usize,
     /// First visible display column (not char column).
     pub left_col: usize,
-    /// Cached tokens of the whole buffer.
-    pub tokens: Vec<Token>,
-    /// Buffer version the tokens were computed for.
-    pub tokens_version: u64,
-    /// Dialect the tokens were computed with (`None` before the first render).
-    pub tokens_dialect: Option<Dialect>,
-}
-
-impl Default for EditorViewState {
-    fn default() -> Self {
-        EditorViewState {
-            top_line: 0,
-            left_col: 0,
-            tokens: Vec::new(),
-            // Never equal to a real version, so the first render tokenizes.
-            tokens_version: u64::MAX,
-            tokens_dialect: None,
-        }
-    }
 }
 
 /// The editor widget: draws a [`Buffer`] with SQL highlighting.
 pub struct EditorView<'a> {
     /// Buffer to draw.
     pub buf: &'a Buffer,
-    /// Dialect used for highlighting.
-    pub dialect: Dialect,
+    /// The buffer's tokens, synced with it (in the dialect to highlight)
+    /// before drawing: the view only reads the lines it shows.
+    pub tokens: &'a TokenCache,
     /// Colors.
     pub theme: &'a Theme,
     /// Whether the editor has focus.
@@ -173,13 +156,16 @@ impl EditorView<'_> {
         }
     }
 
+    /// Draws the display columns `cols` of line `ln` from screen cell
+    /// `(x0, y)`; `tokens` (sorted, in byte offsets of the text) cover at
+    /// least that line.
     fn draw_line(
         &self,
         frame: &mut Frame,
-        state: &EditorViewState,
+        tokens: &[Token],
         ln: usize,
         (x0, y): (u16, u16),
-        text_w: usize,
+        cols: Range<usize>,
         line_bg: Option<Color>,
     ) {
         let line = self.buf.line(ln);
@@ -187,9 +173,8 @@ impl EditorView<'_> {
         let line_chars = line.chars().count();
         let line_char0 = self.buf.char_index(Pos { line: ln, col: 0 });
         let sel = self.selected_cols(ln, line_chars);
-        let left = state.left_col;
-        let right = left + text_w;
-        let mut tix = state.tokens.partition_point(|t| t.end <= line_start);
+        let (left, right) = (cols.start, cols.end);
+        let mut tix = tokens.partition_point(|t| t.end <= line_start);
         let (matches, current) = self.search.unwrap_or((&[], None));
         let mut mix = matches.partition_point(|m| m.end <= line_start);
         let mut byte = line_start;
@@ -224,11 +209,10 @@ impl EditorView<'_> {
         for (col, ch) in line.chars().enumerate() {
             let len = ch.len_utf8();
             let w = cell_width_at(ch, dcol, self.buf.tab_width());
-            while tix < state.tokens.len() && state.tokens[tix].end <= byte {
+            while tix < tokens.len() && tokens[tix].end <= byte {
                 tix += 1;
             }
-            let fg = state
-                .tokens
+            let fg = tokens
                 .get(tix)
                 .filter(|t| t.start <= byte)
                 .map_or(self.theme.text, |t| self.color_for(t.kind));
@@ -288,16 +272,13 @@ impl StatefulWidget for EditorView<'_> {
         if area.width == 0 || area.height == 0 {
             return;
         }
-        if state.tokens_version != self.buf.version() || state.tokens_dialect != Some(self.dialect)
-        {
-            state.tokens = tokenize(&self.buf.text(), self.dialect);
-            state.tokens_version = self.buf.version();
-            state.tokens_dialect = Some(self.dialect);
-        }
         let gutter = gutter_width(self.buf);
         let text_w = (area.width as usize).saturating_sub(gutter);
         let rows = area.height as usize;
         self.scroll_to_cursor(state, rows, text_w);
+        let tokens = self
+            .tokens
+            .tokens_in_lines(self.buf, state.top_line..state.top_line + rows);
 
         let base = Style::default().fg(self.theme.text);
         for y in area.top()..area.bottom() {
@@ -335,7 +316,8 @@ impl StatefulWidget for EditorView<'_> {
             frame.set_stringn(area.x, y, &num, gutter.min(area.width as usize), gstyle);
             if text_w > 0 {
                 let x0 = area.x + gutter as u16;
-                self.draw_line(frame, state, ln, (x0, y), text_w, line_bg);
+                let cols = state.left_col..state.left_col + text_w;
+                self.draw_line(frame, &tokens, ln, (x0, y), cols, line_bg);
             }
         }
     }
@@ -365,6 +347,13 @@ mod tests {
 
     const SRC: &str = "select id -- c\nfrom t where n = 'x';";
 
+    /// A token cache synced with `buf`.
+    fn synced(buf: &Buffer, d: Dialect) -> TokenCache {
+        let mut c = TokenCache::new();
+        c.sync(buf, d);
+        c
+    }
+
     fn render(buf: &Buffer, w: u16, h: u16, state: &mut EditorViewState) -> Terminal<TestBackend> {
         render_with(buf, w, h, state, None)
     }
@@ -381,7 +370,7 @@ mod tests {
         term.draw(|f| {
             let view = EditorView {
                 buf,
-                dialect: Dialect::Generic,
+                tokens: &synced(buf, Dialect::Generic),
                 theme: &theme,
                 focused: true,
                 search,
@@ -402,7 +391,7 @@ mod tests {
         let mut frame = Frame::empty(Rect::new(0, 0, 24, 2));
         let view = EditorView {
             buf: &b,
-            dialect: Dialect::Generic,
+            tokens: &synced(&b, Dialect::Generic),
             theme: &theme,
             focused: true,
             search: None,
@@ -424,7 +413,7 @@ mod tests {
         term.draw(|f| {
             let view = EditorView {
                 buf: &b,
-                dialect: Dialect::Generic,
+                tokens: &synced(&b, Dialect::Generic),
                 theme: &theme,
                 focused: true,
                 search: None,
@@ -550,7 +539,7 @@ mod tests {
         assert!(st.left_col > 0);
         let view = EditorView {
             buf: &b,
-            dialect: Dialect::Generic,
+            tokens: &synced(&b, Dialect::Generic),
             theme: &Theme::default(),
             focused: true,
             search: None,
@@ -564,19 +553,66 @@ mod tests {
         drop(term);
     }
 
+    /// Each row of `frame` as its symbols, then a line with the class of
+    /// each cell's color: `K`eyword, `I`dentifier, `S`tring, `N`umber,
+    /// `C`omment, `.` plain text, `g` dim (the gutter), `?` anything else.
+    fn colors(frame: &Frame, theme: &Theme) -> String {
+        let area = frame.area;
+        let mut out = String::new();
+        for y in area.top()..area.bottom() {
+            let mut syms = String::new();
+            let mut classes = String::new();
+            for x in area.left()..area.right() {
+                let cell = &frame[(x, y)];
+                syms.push_str(cell.symbol());
+                let class = match cell.fg {
+                    c if c == theme.keyword => 'K',
+                    c if c == theme.identifier => 'I',
+                    c if c == theme.string => 'S',
+                    c if c == theme.number => 'N',
+                    c if c == theme.comment => 'C',
+                    c if c == theme.text => '.',
+                    c if c == theme.dim => 'g',
+                    _ => '?',
+                };
+                classes.push(class);
+            }
+            out.push_str(&format!("{syms}\n{classes}\n"));
+        }
+        out
+    }
+
     #[test]
-    fn view_retokenizes_only_on_version_change() {
-        let mut b = Buffer::from_text("select 1");
-        let mut st = EditorViewState::default();
-        render(&b, 20, 3, &mut st);
-        assert!(!st.tokens.is_empty());
-        assert_eq!(st.tokens_version, b.version());
-        st.tokens.clear();
-        render(&b, 20, 3, &mut st);
-        assert!(st.tokens.is_empty(), "same version must not re-tokenize");
-        b.insert_str("x");
-        render(&b, 20, 3, &mut st);
-        assert!(!st.tokens.is_empty());
+    fn uses_cache_tokens() {
+        // Tabs, wide chars, tokens across lines (a string, a comment, a
+        // whitespace run) and a view scrolled sideways, all together.
+        let text = "\tselect '東京', \"名前\" -- 東 c\n\
+                    from t\twhere x = 'multi\n\
+                    line東' and y = 1.5; /* a\n\
+                    \t b */ select 2\n\
+                    \n\
+                    \t\tsel東ect $1";
+        let mut b = Buffer::from_text(text);
+        b.set_tab_width(4);
+        b.set_cursor(Pos { line: 1, col: 22 });
+        let theme = Theme::default();
+        let mut frame = Frame::empty(Rect::new(0, 0, 14, 6));
+        let mut st = EditorViewState {
+            left_col: 9,
+            ..EditorViewState::default()
+        };
+        let view = EditorView {
+            buf: &b,
+            tokens: &synced(&b, Dialect::Postgres),
+            theme: &theme,
+            focused: true,
+            search: None,
+            visual: None,
+            snippet_ranges: &[],
+        };
+        view.render(frame.area, &mut frame, &mut st);
+        assert_eq!(st.left_col, 12, "scrolled to the cursor");
+        insta::assert_snapshot!(colors(&frame, &theme));
     }
 
     #[test]
@@ -586,7 +622,7 @@ mod tests {
         let theme = Theme::default();
         let view = EditorView {
             buf: &b,
-            dialect: Dialect::Generic,
+            tokens: &synced(&b, Dialect::Generic),
             theme: &theme,
             focused: true,
             search: None,
@@ -611,7 +647,7 @@ mod tests {
         assert_eq!(term.backend().buffer()[(2 + 1, 0)].symbol(), " ");
         let view = EditorView {
             buf: &b,
-            dialect: Dialect::Generic,
+            tokens: &synced(&b, Dialect::Generic),
             theme: &Theme::default(),
             focused: true,
             search: None,
@@ -656,7 +692,7 @@ mod tests {
         let theme = Theme::default();
         let view = EditorView {
             buf: &b,
-            dialect: Dialect::Generic,
+            tokens: &synced(&b, Dialect::Generic),
             theme: &theme,
             focused: true,
             search: None,
@@ -666,11 +702,8 @@ mod tests {
         for left in 0..12 {
             for text_w in 1..8 {
                 let mut frame = Frame::empty(Rect::new(0, 0, 20, 3));
-                let st = EditorViewState {
-                    left_col: left,
-                    ..EditorViewState::default()
-                };
-                view.draw_line(&mut frame, &st, 0, (2, 0), text_w, None);
+                let toks = view.tokens.tokens_in_lines(&b, 0..1);
+                view.draw_line(&mut frame, &toks, 0, (2, 0), left..left + text_w, None);
             }
         }
     }
@@ -719,7 +752,7 @@ mod tests {
         let mut buf = Frame::empty(Rect::new(0, 0, 10, 1));
         let view = EditorView {
             buf: &b,
-            dialect: Dialect::Generic,
+            tokens: &synced(&b, Dialect::Generic),
             theme: &theme,
             focused: true,
             search: None,
@@ -748,7 +781,7 @@ mod tests {
             let mut frame = Frame::empty(Rect::new(0, 0, 12, 4));
             let view = EditorView {
                 buf: &b,
-                dialect: Dialect::Generic,
+                tokens: &synced(&b, Dialect::Generic),
                 theme: &theme,
                 focused: true,
                 search: None,
@@ -816,7 +849,7 @@ mod tests {
         let mut frame = Frame::empty(Rect::new(0, 0, w, h));
         let view = EditorView {
             buf: &b,
-            dialect: Dialect::Generic,
+            tokens: &synced(&b, Dialect::Generic),
             theme: &theme,
             focused: true,
             search: None,
@@ -857,7 +890,7 @@ mod tests {
         let mut frame = Frame::empty(Rect::new(0, 0, 8, 1));
         let view = EditorView {
             buf: &b,
-            dialect: Dialect::Generic,
+            tokens: &synced(&b, Dialect::Generic),
             theme: &theme,
             focused: true,
             search: None,

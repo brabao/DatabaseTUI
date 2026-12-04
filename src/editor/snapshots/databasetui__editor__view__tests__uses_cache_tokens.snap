@@ -1,0 +1,16 @@
+---
+source: src/editor/view.rs
+expression: "colors(&frame, &theme)"
+---
+1 東 京 ', "名 前 
+ggS?S?S..II?I?
+2 e x = 'multi
+..K.I...SSSSSS
+3 y = 1.5; /* 
+ggI...NNN..CCC
+4 lect 2      
+ggKKKK.N......
+5             
+gg............
+6  ect $1     
+ggIIII.II.....

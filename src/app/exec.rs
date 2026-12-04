@@ -20,7 +20,7 @@ use crate::i18n::{tr, trf, Msg};
 use crate::output::{EntryUpdate, NewEntry, RunStatus};
 use crate::result::{GridOutcome, ResultSet};
 use crate::sql::safety::{destructive, DestructiveReason};
-use crate::sql::{is_explain, split_statements, statement_at, Dialect};
+use crate::sql::{is_explain, split_statements, Dialect};
 use crate::ssh::ConnectStage;
 use crate::ui::modal::statement_start;
 use crate::ui::result_panel::page_height;
@@ -28,20 +28,22 @@ use crate::ui::statusbar::MessageLevel;
 
 /// Statements to run for the active editor state: the selection (vim's
 /// visual one included, see [`EditorTab::run_selection`]) split into
-/// statements, or the statement under the cursor. Each comes with its byte
-/// offset in the buffer's text (for a selection, where the selection
-/// starts plus the statement's offset in it).
-fn statements_to_run(tab: &EditorTab, dialect: Dialect) -> Vec<(String, usize)> {
+/// statements, or the statement under the cursor (found with the tab's
+/// token cache, synced here). Each comes with its byte offset in the
+/// buffer's text (for a selection, where the selection starts plus the
+/// statement's offset in it).
+fn statements_to_run(tab: &mut EditorTab, dialect: Dialect) -> Vec<(String, usize)> {
     match tab.run_selection() {
         Some((sel, start)) => split_statements(&sel, dialect)
             .into_iter()
             .map(|r| (sel[r.clone()].to_string(), start + r.start))
             .collect(),
         None => {
+            tab.sync_tokens(dialect);
             let buf = &tab.buffer;
-            let text = buf.text();
-            statement_at(&text, buf.byte_offset(buf.cursor()), dialect)
-                .map(|r| vec![(text[r.clone()].to_string(), r.start)])
+            tab.tokens
+                .statement_at(buf, buf.byte_offset(buf.cursor()))
+                .map(|r| vec![(buf.slice_bytes(r.clone()), r.start)])
                 .unwrap_or_default()
         }
     }
@@ -60,11 +62,11 @@ pub(super) fn error_cursor(
     error_pos: Option<usize>,
     search: bool,
 ) -> Option<Pos> {
-    let text = buf.text();
-    let still_there = offset.filter(|&o| text.get(o..).is_some_and(|t| t.starts_with(sql)));
+    // Only the statement's own bytes, unless it has to be searched for.
+    let still_there = offset.filter(|&o| buf.slice_bytes(o..o.saturating_add(sql.len())) == sql);
     let start = match still_there {
         Some(o) => o,
-        None if search => text.find(sql)?,
+        None if search => buf.text().find(sql)?,
         None => return None,
     };
     let within = error_pos.unwrap_or(0).min(sql.len());
@@ -175,7 +177,7 @@ impl App {
             return;
         };
         let dialect = Dialect::for_kind(cfg.kind);
-        let located = statements_to_run(self.tabs.active(), dialect);
+        let located = statements_to_run(self.tabs.active_mut(), dialect);
         let statements: Vec<String> = located.iter().map(|(sql, _)| sql.clone()).collect();
         if statements.is_empty() {
             self.set_status(tr(Msg::NoStatement), MessageLevel::Warning);

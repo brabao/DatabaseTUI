@@ -155,6 +155,7 @@ impl App {
         let vim_on = self.keymap == Keymap::Vim;
         let vim_shared = &self.vim;
         let tab = self.tabs.active_mut();
+        tab.sync_tokens(dialect);
         // The vim command line takes the editor's last line while open,
         // the find bar the lines above it.
         let cmdline = tab
@@ -215,7 +216,7 @@ impl App {
         f.render_stateful_widget(
             EditorView {
                 buf: &tab.buffer,
-                dialect,
+                tokens: &tab.tokens,
                 theme,
                 focused: editor_focused,
                 search,
@@ -249,7 +250,7 @@ impl App {
         } else if editor_focused {
             let view = EditorView {
                 buf: &tab.buffer,
-                dialect,
+                tokens: &tab.tokens,
                 theme,
                 focused: true,
                 search: None,
