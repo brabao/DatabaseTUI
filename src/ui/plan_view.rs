@@ -54,8 +54,10 @@ pub fn fmt_num(v: f64) -> String {
 
 /// The result panel's title for a plan tab: the mode and the database's
 /// totals, e.g. `Plan · ANALYZE desfeito · plan 0.4 ms · exec 12.4 ms`.
+/// The mode says whether the statement ran: an ANALYZE whose tree has no
+/// measured numbers (MariaDB's `INSERT ... VALUES`) still ran.
 pub fn title(tab: &PlanTab) -> String {
-    let mode = if tab.plan.analyzed {
+    let mode = if tab.plan.analyzed || tab.plan.raw.analyzed {
         Msg::PlanAnalyzed
     } else {
         Msg::PlanEstimated
@@ -630,6 +632,13 @@ mod tests {
         );
         let tab = PlanTab::new(estimated_plan());
         assert_eq!(title(&tab), "Plan · estimado");
+        // The statement ran (ANALYZE) but the tree has no measured
+        // numbers, as MariaDB's ANALYZE of `INSERT ... VALUES`: the title
+        // still says it ran.
+        let mut plan = estimated_plan();
+        plan.raw.analyzed = true;
+        let tab = PlanTab::new(plan);
+        assert_eq!(title(&tab), "Plan · ANALYZE desfeito");
     }
 
     #[test]
