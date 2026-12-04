@@ -132,7 +132,7 @@ fn format_with(
     let mut laid_out: Vec<Option<String>> = pieces
         .iter()
         .map(|p| {
-            p.code
+            (p.code && !p.compound)
                 .then(|| Statement::parse(src, &tokens[p.tokens.clone()], dialect))
                 .flatten()
                 .map(|s| render(&s, src, opts))
@@ -191,6 +191,8 @@ fn assemble(
             .map(|p| separator(&pieces[p], piece, lines))
         {
             None => text.push_str(&opts.base_indent),
+            // A stray `;` on the line of the piece before is glued to it.
+            Some(0) if src[piece.bytes.clone()].starts_with(';') => {}
             Some(0) => text.push(' '),
             Some(n) => {
                 text.extend(std::iter::repeat_n('\n', n));
@@ -220,7 +222,7 @@ fn span_ok(src: &str, own: &[Token], text: &str, out: &[Token], span: &Range<usi
 }
 
 /// A statement, or a run of comments and stray `;` between statements.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Piece {
     /// Its tokens: indices into the text's tokens, from its first
     /// significant token to its last.
@@ -229,6 +231,10 @@ struct Piece {
     bytes: Range<usize>,
     /// Holds code (it is a statement), not only comments and `;`.
     code: bool,
+    /// A compound statement (`CREATE … BEGIN … END`) that the splitter cut
+    /// at its inner `;` and blank lines, joined back: unsupported, it keeps
+    /// its text, inner separators included.
+    compound: bool,
     /// Ends with `;` (then maybe comments on the same line).
     semicolon: bool,
     /// Line breaks between the previous piece and this one in the source.
@@ -237,10 +243,18 @@ struct Piece {
 
 /// Cuts `src` into pieces where [`split_statements`] cuts it: at `;` and
 /// at blank lines. Comments on the line of a `;`, after it, stay with that
-/// statement.
+/// statement. The pieces of a compound statement are then joined back
+/// ([`join_compound`]).
 ///
 /// [`split_statements`]: crate::sql::split_statements
 fn pieces(src: &str, tokens: &[Token]) -> Vec<Piece> {
+    join_compound(src, tokens, cut(src, tokens))
+}
+
+/// The pieces of `src` where [`split_statements`] cuts it.
+///
+/// [`split_statements`]: crate::sql::split_statements
+fn cut(src: &str, tokens: &[Token]) -> Vec<Piece> {
     let mut out = Vec::new();
     let mut cur: Option<Piece> = None;
     let mut after_semicolon = false;
@@ -263,6 +277,7 @@ fn pieces(src: &str, tokens: &[Token]) -> Vec<Piece> {
             tokens: k..k,
             bytes: t.start..t.start,
             code: false,
+            compound: false,
             semicolon: false,
             newlines_before: newlines,
         });
@@ -282,7 +297,100 @@ fn pieces(src: &str, tokens: &[Token]) -> Vec<Piece> {
     out
 }
 
-/// Line breaks between two pieces; 0 means a space.
+/// Joins back the pieces of each compound statement: a `CREATE` whose
+/// piece holds a `BEGIN` outside parentheses (a trigger, procedure or
+/// function body, a PostgreSQL `BEGIN ATOMIC`), up to the piece where its
+/// `BEGIN … END` blocks close (design §6.6.2: `BEGIN … END` stays as it
+/// was). Blocks are counted over code words: `BEGIN` and `CASE` open one,
+/// `END` closes one, except `END IF | LOOP | WHILE | REPEAT` (MySQL control
+/// flow, whose openers are not counted) and `END CASE`, which closes the
+/// `CASE` without its `CASE` opening another. A body that never closes
+/// joins nothing.
+fn join_compound(src: &str, tokens: &[Token], pieces: Vec<Piece>) -> Vec<Piece> {
+    let word = |i: usize, w: &str| {
+        let t = &tokens[i];
+        matches!(t.kind, TokenKind::Keyword | TokenKind::Identifier)
+            && src[t.start..t.end].eq_ignore_ascii_case(w)
+    };
+    let code = |i: usize| !matches!(tokens[i].kind, TokenKind::Whitespace | TokenKind::Comment);
+    // Whether piece `p` opens a compound statement.
+    let opens = |p: &Piece| {
+        let mut code_words = p.tokens.clone().filter(|&i| code(i));
+        if !code_words.next().is_some_and(|i| word(i, "CREATE")) {
+            return false;
+        }
+        let mut parens = 0usize;
+        p.tokens.clone().filter(|&i| code(i)).any(|i| {
+            match (tokens[i].kind, &src[tokens[i].start..tokens[i].end]) {
+                (TokenKind::Punct, "(") => parens += 1,
+                (TokenKind::Punct, ")") => parens = parens.saturating_sub(1),
+                _ => {}
+            }
+            parens == 0 && word(i, "BEGIN") && tokens[i].kind == TokenKind::Keyword
+        })
+    };
+    if !pieces.iter().any(|p| p.code && opens(p)) {
+        return pieces;
+    }
+    // How each piece changes the block depth.
+    let depth_change = |p: &Piece| -> i64 {
+        let mut change = 0;
+        let mut ends_case = false;
+        let mut words = p.tokens.clone().filter(|&i| code(i)).peekable();
+        while let Some(i) = words.next() {
+            if tokens[i].kind != TokenKind::Keyword {
+                continue;
+            }
+            let next = words.peek().copied();
+            if word(i, "BEGIN") || (word(i, "CASE") && !std::mem::take(&mut ends_case)) {
+                change += 1;
+            } else if word(i, "END") {
+                let flow = ["IF", "LOOP", "WHILE", "REPEAT"];
+                if !next.is_some_and(|n| flow.iter().any(|w| word(n, w))) {
+                    change -= 1;
+                    ends_case = next.is_some_and(|n| word(n, "CASE"));
+                }
+            }
+        }
+        change
+    };
+    let changes: Vec<i64> = pieces.iter().map(depth_change).collect();
+    let mut out = Vec::with_capacity(pieces.len());
+    let mut k = 0;
+    while k < pieces.len() {
+        let close = (pieces[k].code && opens(&pieces[k]) && changes[k] > 0)
+            .then(|| {
+                let mut depth = changes[k];
+                (k + 1..pieces.len()).find(|&j| {
+                    depth += changes[j];
+                    depth <= 0
+                })
+            })
+            .flatten();
+        match close {
+            Some(last) => {
+                let (first, end) = (&pieces[k], &pieces[last]);
+                out.push(Piece {
+                    tokens: first.tokens.start..end.tokens.end,
+                    bytes: first.bytes.start..end.bytes.end,
+                    code: true,
+                    compound: true,
+                    semicolon: end.semicolon,
+                    newlines_before: first.newlines_before,
+                });
+                k = last + 1;
+            }
+            None => {
+                out.push(pieces[k].clone());
+                k += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Line breaks between two pieces; 0 means a space (none before a stray
+/// `;`).
 ///
 /// Between statements: one, plus `lines` blank lines (at least one after a
 /// statement without `;`). Around comments and stray `;`, the source's
@@ -518,8 +626,7 @@ mod tests {
                 Dialect::Mysql,
                 &opts()
             ),
-            // `duplicate` is not a keyword to the lexer, so its case stays.
-            "INSERT INTO t (a)\nVALUES (1)\nON duplicate KEY UPDATE a = values(a)"
+            "INSERT INTO t (a)\nVALUES (1)\nON DUPLICATE KEY UPDATE a = values(a)"
         );
     }
 
@@ -649,10 +756,117 @@ mod tests {
         // Comment-only segments and a stray `;` are kept.
         assert_eq!(
             fmt_with("-- header\n\nselect 1;;\n-- tail", d, &with(1)),
-            "-- header\n\nSELECT 1; ;\n-- tail"
+            "-- header\n\nSELECT 1;;\n-- tail"
         );
         let out = format("select 1; select 2", d, &opts());
         assert_eq!((out.formatted, out.skipped), (2, 0));
+        // A stray `;` on the line of the statement before stays glued to it.
+        assert_eq!(fmt_with("select 1;;", d, &with(1)), "SELECT 1;;");
+        assert_eq!(fmt_with("select 1; ;", d, &with(1)), "SELECT 1;;");
+        assert_eq!(
+            fmt_with("select 1; /* c */ ;", d, &with(1)),
+            "SELECT 1; /* c */;"
+        );
+        assert_eq!(fmt_with("select 1;\n;", d, &with(1)), "SELECT 1;\n;");
+    }
+
+    #[test]
+    fn keyword_case_clause_words() {
+        let my = |s| fmt_with(s, Dialect::Mysql, &opts());
+        assert_eq!(
+            my("insert into t values (1) on duplicate key update a = 1"),
+            "INSERT INTO t\nVALUES (1)\nON DUPLICATE KEY UPDATE a = 1"
+        );
+        assert_eq!(
+            my("select a from t lock in share mode"),
+            "SELECT a\nFROM t lock IN SHARE mode"
+        );
+        assert_eq!(
+            fmt("select a from t offset 1 rows fetch next 3 rows only"),
+            "SELECT a\nFROM t\nOFFSET 1 ROWS\nFETCH NEXT 3 ROWS ONLY"
+        );
+        assert_eq!(
+            fmt("select a from t fetch first 3 rows only for update skip locked"),
+            "SELECT a\nFROM t\nFETCH FIRST 3 ROWS ONLY\nFOR UPDATE SKIP LOCKED"
+        );
+        assert_eq!(
+            fmt("select a from t for share nowait"),
+            "SELECT a\nFROM t\nFOR SHARE NOWAIT"
+        );
+        assert_eq!(
+            fmt("select a::timestamp with time zone"),
+            "SELECT a::timestamp WITH time ZONE"
+        );
+        // The same words as names keep their case.
+        assert_eq!(
+            fmt("select t.first, t.next, x as \"only\", y as next, z as skip from t"),
+            "SELECT t.first, t.next, x AS \"only\", y AS next, z AS skip\nFROM t"
+        );
+        assert_eq!(
+            fmt("select a from share s join next n on true"),
+            "SELECT a\nFROM share s\nJOIN next n ON true"
+        );
+    }
+
+    #[test]
+    fn keywords_before_parentheses() {
+        assert_eq!(
+            fmt("with x as materialized(select 1) select * from x"),
+            "WITH x AS MATERIALIZED (SELECT 1)\nSELECT *\nFROM x"
+        );
+        assert_eq!(
+            fmt("with x as not materialized(select 1) select * from x"),
+            "WITH x AS NOT MATERIALIZED (SELECT 1)\nSELECT *\nFROM x"
+        );
+        assert_eq!(
+            fmt("select * from t, lateral(select 1) s"),
+            "SELECT *\nFROM t, lateral (SELECT 1) s"
+        );
+        assert_eq!(
+            fmt("select * from t join lateral(select 1) s on true"),
+            "SELECT *\nFROM t\nJOIN lateral (SELECT 1) s ON true"
+        );
+        assert_eq!(
+            fmt("select * from lateral(select 1) s"),
+            "SELECT *\nFROM lateral (SELECT 1) s"
+        );
+        assert_eq!(
+            fmt("select percentile_cont(0.5) within group(order by a) from t"),
+            "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY a)\nFROM t"
+        );
+    }
+
+    #[test]
+    fn parenthesized_queries_and_select_modifiers() {
+        let out = format("(select 1) union (select 2)", Dialect::Postgres, &opts());
+        assert_eq!(out.text, "(SELECT 1)\nUNION (SELECT 2)");
+        assert_eq!((out.formatted, out.skipped), (1, 0));
+        assert_eq!(
+            fmt("((select a from t)) order by a"),
+            "((SELECT a FROM t))\nORDER BY a"
+        );
+        assert_eq!(
+            fmt_with(
+                "select straight_join a from t straight_join u",
+                Dialect::Mysql,
+                &opts()
+            ),
+            "SELECT straight_join a\nFROM t\nstraight_join u"
+        );
+        assert_eq!(
+            fmt_with(
+                "select distinct sql_no_cache a from t",
+                Dialect::Mysql,
+                &opts()
+            ),
+            "SELECT DISTINCT sql_no_cache a\nFROM t"
+        );
+        // A parenthesized expression is not a query.
+        let out = format("(1)", Dialect::Postgres, &opts());
+        assert_eq!(
+            (out.text.as_str(), out.formatted, out.skipped),
+            ("(1)", 0, 1)
+        );
     }
 
     #[test]
@@ -671,6 +885,78 @@ mod tests {
         let out = format(src, Dialect::Postgres, &opts());
         assert_eq!(out.text, src);
         assert_eq!((out.formatted, out.skipped), (0, 1));
+    }
+
+    /// A body the lexical splitter cuts at its inner `;` and blank lines
+    /// (`CREATE TRIGGER … BEGIN … END`, `BEGIN ATOMIC … END`, a MySQL
+    /// procedure) is one unsupported statement, kept byte for byte.
+    #[test]
+    fn compound_bodies_stay_verbatim() {
+        use Dialect::{Mysql, Postgres, Sqlite};
+        let mysql_trigger = "create trigger trg before insert on t for each row\n\
+            begin\n  set new.a = 1;\n  update u set n = n + 1 where id = new.id;\n\n\
+            \x20 if new.b > 0 then\n    insert into log values (new.id);\n  end if;\n\
+            \x20 case new.c when 1 then set new.d = 2; else set new.d = 3; end case;\n\
+            \x20 lbl: begin\n    select case when 1 then 2 end into @x;\n  end lbl;\n\
+            end;";
+        let mysql_procedure = "create procedure p()\nbegin\n  declare x int default 0;\n\
+            \x20 while x < 3 do\n    set x = x + 1;\n  end while;\n\
+            \x20 repeat set x = x - 1; until x = 0 end repeat;\n\
+            \x20 l: loop leave l; end loop l;\n  select x;\nend;";
+        let sqlite_trigger = "create trigger trg after update on t\nbegin\n\
+            \x20 update u set n = case when new.a then 1 else 0 end where id = new.id;\n\n\
+            \x20 insert into log values (new.id);\nend;";
+        let pg_atomic = "create function f(a int) returns int language sql\n\
+            begin atomic\n  select a + 1;\nend;";
+        let pg_procedure = "create procedure p() language sql\n\
+            begin atomic insert into t values (1); delete from t; end;";
+        for (d, body) in [
+            (Mysql, mysql_trigger),
+            (Mysql, mysql_procedure),
+            (Sqlite, sqlite_trigger),
+            (Postgres, pg_atomic),
+            (Postgres, pg_procedure),
+        ] {
+            for lines in [0, 1] {
+                let o = FormatOptions {
+                    lines_between_statements: lines,
+                    ..opts()
+                };
+                let src = format!("select  1;\n{body}\nselect  2;");
+                let out = format(&src, d, &o);
+                let sep = "\n".repeat(1 + lines);
+                assert_eq!(
+                    out.text,
+                    format!("SELECT 1;{sep}{body}{sep}SELECT 2;"),
+                    "{d:?} {lines}"
+                );
+                assert_eq!((out.formatted, out.skipped), (2, 1), "{d:?} {body}");
+                // Alone, too.
+                let out = format(body, d, &o);
+                assert_eq!(out.text, body, "{d:?}");
+                assert_eq!((out.formatted, out.skipped), (0, 1), "{d:?} {body}");
+            }
+        }
+        // A `BEGIN` that opens no body: a column name in parentheses.
+        let out = format(
+            "create table t (begin int, x int);\nselect 1;\nend;",
+            Postgres,
+            &opts(),
+        );
+        assert_eq!(
+            out.text,
+            "CREATE TABLE t (BEGIN int, x int);\n\nSELECT 1;\n\nend;"
+        );
+        assert_eq!((out.formatted, out.skipped), (2, 1));
+        // A body that never ends is not merged: what follows is still laid
+        // out.
+        let out = format(
+            "create trigger x begin select 1;\nselect  2;",
+            Sqlite,
+            &opts(),
+        );
+        assert_eq!(out.text, "create trigger x begin select 1;\n\nSELECT 2;");
+        assert_eq!((out.formatted, out.skipped), (1, 1));
     }
 
     #[test]
@@ -754,44 +1040,70 @@ mod tests {
     #[test]
     fn tricky_inputs_pass_guard_or_stay() {
         use Dialect::{Generic, Mysql, Postgres, Sqlite};
-        let cases: &[(Dialect, &str)] = &[
-            (Mysql, "select a - -1, x-->0, a--1 from t"),
-            (Postgres, "select a - -1, - -1, a - - 1 from t"),
-            (Postgres, "select $$a;b$$, $tag$ ; $tag$ from t"),
-            (Postgres, "select $1 from t where a = $2"),
-            (Mysql, "select 1 # c\nfrom t"),
-            (Postgres, "select a # b, a #> '{x}' from t"),
-            (Postgres, "select E'\\'' from t"),
-            (Postgres, "select a, -- c\n b from t"),
-            (Postgres, "select /* a /* b */ c */ 1"),
-            (Postgres, "select \"my col\" from \"my table\""),
-            (Generic, "select 名前, 'データ' from 表"),
+        // Each input with the (formatted, skipped) counts it must give: a
+        // guard that starts refusing one of them is caught here, not only a
+        // panic.
+        let cases: &[(Dialect, &str, (usize, usize))] = &[
+            (Mysql, "select a - -1, x-->0, a--1 from t", (1, 0)),
+            (Postgres, "select a - -1, - -1, a - - 1 from t", (1, 0)),
+            (Postgres, "select $$a;b$$, $tag$ ; $tag$ from t", (1, 0)),
+            (Postgres, "select $1 from t where a = $2", (1, 0)),
+            (Mysql, "select 1 # c\nfrom t", (1, 0)),
+            (Postgres, "select a # b, a #> '{x}' from t", (1, 0)),
+            (Postgres, "select E'\\'' from t", (1, 0)),
+            (Postgres, "select a, -- c\n b from t", (1, 0)),
+            (Postgres, "select /* a /* b */ c */ 1", (1, 0)),
+            (Postgres, "select \"my col\" from \"my table\"", (1, 0)),
+            (Generic, "select 名前, 'データ' from 表", (1, 0)),
             (
                 Postgres,
                 "select a <-> b, c @> d, e ?| f, g->>'x', h || '/', i |/ j from t",
+                (1, 0),
             ),
-            (Sqlite, "select :name, ?1, ?, @x, $y from t where a=?"),
-            (Mysql, "select @a:=1, @@session.x, a=@b, c=?"),
-            (Mysql, "select x'0A', N'abc', _utf8'x', b'1'"),
-            (Postgres, "select 'a'\n'b'"),
-            (Postgres, "select 'abc"),
-            (Postgres, "select /* open"),
-            (Postgres, "select 1.5e-3, .5, 1. from t"),
-            (Postgres, "select a/ *b, a* /b, a- -b, a/-b"),
-            (Postgres, "select a\n\n;select b"),
-            (Postgres, "select (((a)), [b]) from t where (c"),
-            (Postgres, "select a) from t"),
-            (Postgres, "select case when a then b"),
-            (Mysql, "select `a b`, `c` from `t`"),
-            (Generic, "select \\ from t; select {x}"),
+            (
+                Sqlite,
+                "select :name, ?1, ?, @x, $y from t where a=?",
+                (1, 0),
+            ),
+            (Mysql, "select @a:=1, @@session.x, a=@b, c=?", (1, 0)),
+            (Mysql, "select x'0A', N'abc', _utf8'x', b'1'", (1, 0)),
+            (Postgres, "select 'a'\n'b'", (1, 0)),
+            (Postgres, "select 'abc", (1, 0)),
+            (Postgres, "select /* open", (1, 0)),
+            (Postgres, "select 1.5e-3, .5, 1. from t", (1, 0)),
+            (Postgres, "select a/ *b, a* /b, a- -b, a/-b", (1, 0)),
+            (Postgres, "select a\n\n;select b", (2, 0)),
+            (Postgres, "select (((a)), [b]) from t where (c", (1, 0)),
+            (Postgres, "select a) from t", (1, 0)),
+            (Postgres, "select case when a then b", (1, 0)),
+            (Mysql, "select `a b`, `c` from `t`", (1, 0)),
+            (Generic, "select \\ from t; select {x}", (2, 0)),
+            // PostgreSQL reads a run of operator characters holding one of
+            // `~ ! @ # % ^ & | ` ?` as one operator.
+            (Postgres, "select ~ -1, - ~1, a = ~ -1, ~-1", (1, 0)),
+            (Postgres, "select 5%-2, a||-b, a!=-1, 5*-2", (1, 0)),
+            (Mysql, "select 5%-2, a||-b, a!=-1", (1, 0)),
+            // Unsupported: kept as they were.
+            (Postgres, "do $$ begin perform  1; end $$", (0, 1)),
+            (
+                Mysql,
+                "create trigger g before insert on t for each row begin set new.a = -1; end",
+                (0, 1),
+            ),
         ];
-        for &(d, src) in cases {
+        for &(d, src, counts) in cases {
             let out = format(src, d, &opts());
             assert!(
                 guard::verify(src, &out.text, d),
                 "{d:?} {src:?} → {:?}",
                 out.text
             );
+            assert_eq!((out.formatted, out.skipped), counts, "{d:?} {src:?}");
+            if counts.0 == 0 {
+                assert_eq!(out.text, src, "{d:?}");
+            } else {
+                assert_ne!(out.text, src, "{d:?}");
+            }
         }
         // Adjacent operators and prefixes keep their meaning.
         let f = |d, s| format(s, d, &opts()).text;
@@ -814,6 +1126,20 @@ mod tests {
         );
         assert_eq!(f(Postgres, "select 'a'\n'b'"), "SELECT 'a'\n    'b'");
         assert_eq!(f(Postgres, "select a/ *b"), "SELECT a / * b");
+        // An operator after a unary one keeps the source's adjacency.
+        assert_eq!(
+            f(Postgres, "select ~ -1, - ~1, a = ~ -1, ~-1"),
+            "SELECT ~ -1, - ~1, a = ~ -1, ~-1"
+        );
+        // PostgreSQL splits a sign only off `= < > <= >= <> + - * /`.
+        assert_eq!(
+            f(Postgres, "select 5%-2, a||-b, a!=-1, 5*-2, a<>-1, a<=+1"),
+            "SELECT 5%-2, a||-b, a!=-1, 5 * -2, a <> -1, a <= +1"
+        );
+        assert_eq!(
+            f(Mysql, "select 5%-2, a||-b, a!=-1"),
+            "SELECT 5 % -2, a || -b, a != -1"
+        );
     }
 
     /// Supported statements in every dialect: each one is laid out (the
@@ -843,6 +1169,9 @@ mod tests {
             "select a from t order by a nulls last limit 10 offset 20",
             "select t.*, u.\"Name\" from t natural join u",
             "select cast(a as int), -a, +b, ~c, not d, a || b from t",
+            "(select a from t) union all (select b from u) order by 1",
+            "select a from t order by a fetch next 3 rows only for update skip locked",
+            "select a from t where a = ~ -1",
         ];
         for d in [
             Dialect::Generic,
