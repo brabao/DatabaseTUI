@@ -474,6 +474,9 @@ and undoes it on every exit: success, a server error and cancellation. The drive
 transaction tracker does not see these internal statements, so the state afterwards is the
 state before. The error position the server reports is shifted back by the prefix the
 driver added (`EXPLAIN (FORMAT JSON) `), and a position inside the prefix is dropped.
+When MySQL has no tree for a statement (`<not executable by iterator executor>`, for a
+single-table `UPDATE` or `DELETE`), the driver asks for `EXPLAIN FORMAT=JSON` inside the
+same undo and returns that estimate (`MysqlJson`, never analyzed).
 MySQL and MariaDB cannot undo writes to non-transactional tables (MyISAM, MEMORY); the app
 says so before running.
 
@@ -518,7 +521,8 @@ does not support (including compound `CREATE … BEGIN … END` bodies, which `f
 verbatim); both count as skipped. `keyword_case` only touches `TokenKind::Keyword` tokens
 that are not in a name position. `format::map_offset` carries the cursor over to the same
 token. The app side (`app::format`) picks the lines (the whole file, or the lines a selection
-touches, or the lines a vim `=` gives), reads the settings (`.editorconfig`, then `[format]`
+touches, or the lines a vim `=` gives; a range whose first line starts inside a string or
+comment, per `TokenCache::line_start_state`, is refused), reads the settings (`.editorconfig`, then `[format]`
 of `config.toml`), formats on the UI thread (10,000 lines take about 50 ms in release;
 `tests/format_bench.rs`), replaces only the changed span as one undo group and resets the
 vim and snippet state. `Action::Format` has global scope like `Run` and `Explain`; in vim,

@@ -5,12 +5,11 @@ These items came out of the M7 task reviews (EXPLAIN and SQL formatting) and the
 **The review notes of Tasks 1–8 may be missing.** The controller's ledger for those tasks was lost when the working container was reset, and their per-task reports are gone; what is listed under "Plan, EXPLAIN and the worker" for Tasks 1–7 was rebuilt from the commit messages (`git log e198ce7..f930e5d`) only. Anything a review of Tasks 1–8 left as a deferred minor, besides what is listed here, was not carried over. The ledger and the reports of Tasks 9–14 were available.
 
 ## Found in the manual verification
-- **MySQL 8.0 `EXPLAIN ANALYZE` of a single-table `INSERT`, `UPDATE` or `DELETE`.** The server does not execute it and answers `<not executable by iterator executor>`, so the tab shows the note "could not read this plan" over that text. The server's own limit, and the write is not applied (nothing to undo), but the note blames the converter. Recognize the text and say so (a new `PlanNote`), or fall back to the estimated plan with `NoAnalyze`. Checked on 8.0; not on 8.4.
-- **MariaDB `ANALYZE` of an `INSERT` titles the tab "estimated".** The statement did run (and, on a MyISAM table, stayed: the documented exception), but the plan has no measured numbers, so `analyzed` is false and the title says `estimated`. Cosmetic; the confirmation dialog already warned.
 - **MySQL real rows can be fractions** (`1 / 0.98` for a lookup that found a row in 63 of 64 loops): it is the server's average per loop, shown as it comes. Round it, or show it with the loops.
 
 ## Plan, EXPLAIN and the worker
 - **Tasks 1–8 reviews.** See the note above: items may be missing.
+- **PostgreSQL: superseding a running ANALYZE inside an open transaction warns too much.** A new run while an `Alt+E` is running in a tab with an open transaction raises the `RerunAbortsTx` warning, but cancelling the ANALYZE only rolls back to the `dbtui_explain` savepoint: the user's transaction survives. The warning is overly cautious; it could skip explains.
 - Plan tab, raw text: `scroll_raw` clamps the horizontal scroll to the longest line minus one instead of the longest line minus the panel width (the draw clamps it again every frame, so nothing shows).
 - No end-to-end test sends `h` / `l` in raw mode (the unit tests and the dispatch tests cover it).
 - `<Space>E` on a statement that writes (the `ConfirmAnalyze` dialog through vim) has no test; `leader_explain` covers the read-only case.
