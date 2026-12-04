@@ -539,7 +539,7 @@ impl App {
     /// how the text after it lexes (it held half of a quote or comment),
     /// when the statement may be cut where the buffer's segment ends.
     fn analyze_at(&mut self, tab_id: u64) -> Option<Analyzed> {
-        let dialect = self.tab_dialect(tab_id).unwrap_or(Dialect::Generic);
+        let dialect = self.dialect_of(tab_id);
         let tab = self.tabs.get_mut(tab_id)?;
         tab.sync_tokens(dialect);
         let buf = &tab.buffer;
@@ -830,7 +830,7 @@ impl App {
         cursor: usize,
         prefix: &str,
     ) -> bool {
-        let dialect = self.tab_dialect(tab_id).unwrap_or(Dialect::Generic);
+        let dialect = self.dialect_of(tab_id);
         let Some(body) = self.snippets.get(prefix, dialect).map(|s| s.body.clone()) else {
             return false;
         };

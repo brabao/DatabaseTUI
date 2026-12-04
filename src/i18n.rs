@@ -963,6 +963,16 @@ pub enum Msg {
     KeyExplain,
     /// Key help and palette: explain and analyze the statement (`Alt+E`).
     KeyExplainAnalyze,
+    /// Key help and palette: format the SQL (`Ctrl+Alt+L`, `Alt+Shift+F`).
+    KeyFormat,
+    /// Status: the SQL was formatted.
+    Formatted,
+    /// Status: the SQL was formatted; `{n}` statements were left as they were.
+    FormattedSkipped,
+    /// Status: formatting changed nothing.
+    AlreadyFormatted,
+    /// Status: nothing to format, as every statement is unsupported.
+    NothingToFormat,
     /// Title of a result tab showing a plan.
     PlanTitle,
     /// Output summary of an explained statement.
@@ -2009,6 +2019,20 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::TabWithoutConnection) => "a aba não tem conexão",
         (Locale::En | Locale::PtBr, Msg::KeyExplain) => "Explain",
         (Locale::En | Locale::PtBr, Msg::KeyExplainAnalyze) => "Explain analyze",
+        (Locale::En, Msg::KeyFormat) => "Format SQL",
+        (Locale::PtBr, Msg::KeyFormat) => "Formatar SQL",
+        (Locale::En, Msg::Formatted) => "formatted",
+        (Locale::PtBr, Msg::Formatted) => "formatado",
+        (Locale::En, Msg::FormattedSkipped) => {
+            "formatted; {n} unsupported statements were left as they were"
+        }
+        (Locale::PtBr, Msg::FormattedSkipped) => {
+            "formatado; {n} statements não suportados ficaram como estavam"
+        }
+        (Locale::En, Msg::AlreadyFormatted) => "already formatted",
+        (Locale::PtBr, Msg::AlreadyFormatted) => "já está formatado",
+        (Locale::En, Msg::NothingToFormat) => "nothing to format: unsupported statements",
+        (Locale::PtBr, Msg::NothingToFormat) => "nada a formatar: statements não suportados",
         (Locale::En | Locale::PtBr, Msg::PlanTitle) => "Plan",
         (Locale::En, Msg::OutputPlan) => "plan",
         (Locale::PtBr, Msg::OutputPlan) => "plano",

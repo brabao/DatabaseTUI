@@ -120,6 +120,11 @@ impl TestApp {
         Self::build_with(None, Keymap::Vim, extra, None)
     }
 
+    /// Like [`TestApp::new`], with `tweak` applied to the settings first.
+    pub fn with_settings(tweak: impl FnOnce(&mut Settings)) -> TestApp {
+        Self::build_full(None, Keymap::Standard, "", None, tweak)
+    }
+
     fn build(custom_toml: Option<&str>, keymap: Keymap) -> TestApp {
         Self::build_with(custom_toml, keymap, "", None)
     }
@@ -129,6 +134,16 @@ impl TestApp {
         keymap: Keymap,
         extra: &str,
         other_keyring: Option<Arc<dyn SecretStore>>,
+    ) -> TestApp {
+        Self::build_full(custom_toml, keymap, extra, other_keyring, |_| {})
+    }
+
+    fn build_full(
+        custom_toml: Option<&str>,
+        keymap: Keymap,
+        extra: &str,
+        other_keyring: Option<Arc<dyn SecretStore>>,
+        tweak: impl FnOnce(&mut Settings),
     ) -> TestApp {
         i18n::init(Locale::PtBr);
         let tmp = tempfile::tempdir().unwrap();
@@ -146,11 +161,12 @@ impl TestApp {
         std::fs::write(paths.workspace_dir.join("a.sql"), "select 1;\n").unwrap();
         let (tx, rx) = mpsc::channel();
         // Hermetic: never touch the real system clipboard; paste is synchronous.
-        let settings = Settings {
+        let mut settings = Settings {
             clipboard: ClipboardMode::Osc52,
             keymap,
             ..Settings::default()
         };
+        tweak(&mut settings);
         let keyring = Arc::new(MemorySecretStore::new());
         let secrets = Secrets::new(other_keyring.unwrap_or_else(|| keyring.clone()));
         let app = App::new(

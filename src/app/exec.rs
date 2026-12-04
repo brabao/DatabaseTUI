@@ -176,7 +176,7 @@ impl App {
             self.set_status(tr(Msg::UnknownConnection), MessageLevel::Error);
             return;
         };
-        let dialect = Dialect::for_kind(cfg.kind);
+        let dialect = self.dialect_of(self.tabs.active().id);
         let located = statements_to_run(self.tabs.active_mut(), dialect);
         let statements: Vec<String> = located.iter().map(|(sql, _)| sql.clone()).collect();
         if statements.is_empty() {

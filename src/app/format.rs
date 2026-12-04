@@ -1,0 +1,126 @@
+//! Formatting the active tab's SQL (design §6.6.5): which lines, how the
+//! text is swapped in (one undo step, only where it changed), where the
+//! cursor goes and what the status bar says.
+
+use std::ops::Range;
+
+use super::App;
+use crate::editor::buffer::Pos;
+use crate::format::{format, FormatOptions, Indent};
+use crate::i18n::{tr, trf, Msg};
+use crate::ui::statusbar::MessageLevel;
+
+impl App {
+    /// Formats the active tab.
+    ///
+    /// `None` formats the selection (vim's visual one included), extended to
+    /// whole lines, or the whole file when nothing is selected. `Some(lines)`
+    /// formats exactly those lines (a range of line indexes, end exclusive),
+    /// as the vim `=` operator asks. The first formatted line's indentation
+    /// is the base of all of them, except when the whole file is formatted.
+    ///
+    /// The text is replaced only between the first and the last character
+    /// that differ, as one undo step; the cursor stays on the same token
+    /// (see [`crate::format::map_offset`]). A tab without a connection
+    /// formats with the generic dialect. Sets the status message.
+    pub fn format_active(&mut self, lines: Option<Range<usize>>) {
+        let id = self.tabs.active().id;
+        let dialect = self.dialect_of(id);
+        let fs = self.format_settings.clone();
+        let tab = self.tabs.active_mut();
+        let count = tab.buffer.line_count();
+        let selected = if lines.is_none() {
+            tab.selected_lines()
+        } else {
+            None
+        };
+        let whole = lines.is_none() && selected.is_none();
+        let range = lines.or(selected).unwrap_or(0..count);
+        if range.start >= count || range.end <= range.start {
+            return;
+        }
+        let (first, last) = (range.start, range.end.min(count) - 1);
+        let s = &tab.settings;
+        let mut opts = FormatOptions {
+            indent: Indent {
+                tabs: s.indent_tabs,
+                size: s.indent_size,
+                tab_width: s.tab_width,
+            },
+            max_line_length: s.line_limit(fs.max_line_length),
+            keyword_case: fs.keyword_case,
+            lines_between_statements: fs.lines_between_statements,
+            base_indent: String::new(),
+        };
+        let buf = &mut tab.buffer;
+        let a = buf.char_index(Pos {
+            line: first,
+            col: 0,
+        });
+        let b = buf.char_index(Pos {
+            line: last,
+            col: buf.line_len(last),
+        });
+        let src = buf.slice_chars(a, b);
+        if !whole {
+            opts.base_indent = buf
+                .line(first)
+                .chars()
+                .take_while(|c| matches!(c, ' ' | '\t'))
+                .collect();
+        }
+        let outcome = format(&src, dialect, &opts);
+        let (msg, level) = if outcome.formatted == 0 {
+            // Nothing supported (or no statement at all): leave the text.
+            let msg = if outcome.skipped > 0 {
+                tr(Msg::NothingToFormat).to_string()
+            } else {
+                tr(Msg::AlreadyFormatted).to_string()
+            };
+            (msg, MessageLevel::Info)
+        } else if outcome.text == src {
+            (tr(Msg::AlreadyFormatted).to_string(), MessageLevel::Info)
+        } else {
+            // The cursor: on the same token inside the formatted lines,
+            // shifted with the text after them, untouched before them.
+            let cursor = buf.char_index(buf.cursor());
+            let old: Vec<char> = src.chars().collect();
+            let new: Vec<char> = outcome.text.chars().collect();
+            let new_cursor = if cursor < a {
+                cursor
+            } else if cursor > b {
+                cursor - old.len() + new.len()
+            } else {
+                let at = src
+                    .char_indices()
+                    .nth(cursor - a)
+                    .map_or(src.len(), |(i, _)| i);
+                let mapped = crate::format::map_offset(&src, &outcome.text, dialect, at);
+                a + outcome.text[..mapped].chars().count()
+            };
+            // Only between the first and the last differing char.
+            let prefix = old.iter().zip(&new).take_while(|(x, y)| x == y).count();
+            let max_suffix = old.len().min(new.len()) - prefix;
+            let suffix = old
+                .iter()
+                .rev()
+                .zip(new.iter().rev())
+                .take(max_suffix)
+                .take_while(|(x, y)| x == y)
+                .count();
+            let replacement: String = new[prefix..new.len() - suffix].iter().collect();
+            buf.begin_group();
+            buf.replace_chars(a + prefix, a + old.len() - suffix, &replacement, new_cursor);
+            buf.end_group();
+            buf.clear_selection();
+            tab.completion = None;
+            let msg = if outcome.skipped > 0 {
+                trf(Msg::FormattedSkipped, &[("n", &outcome.skipped)])
+            } else {
+                tr(Msg::Formatted).to_string()
+            };
+            (msg, MessageLevel::Info)
+        };
+        self.set_status(msg, level);
+    }
+}

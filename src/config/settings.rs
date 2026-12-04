@@ -62,6 +62,68 @@ impl Default for EditorDefaults {
     }
 }
 
+/// Default of [`FormatSettings::max_line_length`].
+pub const DEFAULT_FORMAT_MAX_LINE_LENGTH: usize = 120;
+
+/// Accepted range of [`FormatSettings::max_line_length`].
+const FORMAT_MAX_LINE_LENGTH: std::ops::RangeInclusive<usize> = 40..=1000;
+
+/// Accepted range of [`FormatSettings::lines_between_statements`].
+const FORMAT_LINES_BETWEEN: std::ops::RangeInclusive<usize> = 0..=2;
+
+/// The `[format]` table: how the SQL formatter lays text out. The indent
+/// comes from `[editor]` / `.editorconfig`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct FormatSettings {
+    /// The case of keywords (`preserve` leaves them as written).
+    pub keyword_case: KeywordCase,
+    /// Blank lines between statements (0 to 2).
+    #[serde(deserialize_with = "lines_between_statements")]
+    pub lines_between_statements: usize,
+    /// The width lines wrap at (40 to 1000) when `.editorconfig` has no
+    /// `max_line_length`.
+    #[serde(deserialize_with = "format_max_line_length")]
+    pub max_line_length: usize,
+}
+
+impl Default for FormatSettings {
+    fn default() -> Self {
+        FormatSettings {
+            keyword_case: KeywordCase::Upper,
+            lines_between_statements: 1,
+            max_line_length: DEFAULT_FORMAT_MAX_LINE_LENGTH,
+        }
+    }
+}
+
+/// Reads a `usize` that must lie in `range`; out of range is an error, so
+/// the file falls back to the defaults with a warning.
+fn ranged<'de, D: Deserializer<'de>>(
+    d: D,
+    name: &str,
+    range: std::ops::RangeInclusive<usize>,
+) -> Result<usize, D::Error> {
+    let v = usize::deserialize(d)?;
+    if range.contains(&v) {
+        Ok(v)
+    } else {
+        Err(serde::de::Error::custom(format!(
+            "{name} must be between {} and {}, got {v}",
+            range.start(),
+            range.end()
+        )))
+    }
+}
+
+fn lines_between_statements<'de, D: Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
+    ranged(d, "lines_between_statements", FORMAT_LINES_BETWEEN)
+}
+
+fn format_max_line_length<'de, D: Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
+    ranged(d, "max_line_length", FORMAT_MAX_LINE_LENGTH)
+}
+
 /// Default of [`CompletionSettings::auto_open_delay`].
 pub const DEFAULT_AUTO_OPEN_DELAY: Duration = Duration::from_millis(60);
 
@@ -131,6 +193,8 @@ pub struct Settings {
     pub connect_timeout: Duration,
     /// Autocompletion (`[completion]`).
     pub completion: CompletionSettings,
+    /// The SQL formatter (`[format]`).
+    pub format: FormatSettings,
 }
 
 impl Default for Settings {
@@ -142,6 +206,7 @@ impl Default for Settings {
             editor: EditorDefaults::default(),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             completion: CompletionSettings::default(),
+            format: FormatSettings::default(),
         }
     }
 }
@@ -311,6 +376,54 @@ mod tests {
             "auto_open = \"yes\"",
         ] {
             std::fs::write(&path, format!("keymap = \"vim\"\n[completion]\n{bad}\n")).unwrap();
+            let (s, warn) = Settings::load(&path);
+            assert_eq!(s, Settings::default(), "{bad}");
+            assert!(warn.is_some(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn format_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let defaults = FormatSettings {
+            keyword_case: KeywordCase::Upper,
+            lines_between_statements: 1,
+            max_line_length: 120,
+        };
+        assert_eq!(Settings::default().format, defaults);
+        std::fs::write(&path, "language = \"en\"\n").unwrap();
+        let (s, warn) = Settings::load(&path);
+        assert_eq!((s.format, warn), (defaults, None));
+
+        std::fs::write(
+            &path,
+            "[format]\nkeyword_case = \"lower\"\nlines_between_statements = 2\n\
+             max_line_length = 80\n",
+        )
+        .unwrap();
+        let (s, warn) = Settings::load(&path);
+        assert_eq!(warn, None);
+        assert_eq!(
+            s.format,
+            FormatSettings {
+                keyword_case: KeywordCase::Lower,
+                lines_between_statements: 2,
+                max_line_length: 80,
+            }
+        );
+        for (k, v) in [("lines_between_statements", 0), ("max_line_length", 1000)] {
+            std::fs::write(&path, format!("[format]\n{k} = {v}\n")).unwrap();
+            assert_eq!(Settings::load(&path).1, None, "{k}={v}");
+        }
+        for bad in [
+            "max_line_length = 39",
+            "max_line_length = 1001",
+            "lines_between_statements = 3",
+            "lines_between_statements = -1",
+            "keyword_case = \"title\"",
+        ] {
+            std::fs::write(&path, format!("keymap = \"vim\"\n[format]\n{bad}\n")).unwrap();
             let (s, warn) = Settings::load(&path);
             assert_eq!(s, Settings::default(), "{bad}");
             assert!(warn.is_some(), "{bad}");
