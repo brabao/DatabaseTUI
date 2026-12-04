@@ -18,7 +18,7 @@ must never appear in reports.
 
 - **The local end is private.** A tunnel is a Unix socket in a `0700` directory owned by
   the user (`$XDG_RUNTIME_DIR/databasetui/` or `<tmp>/databasetui-<uid>/`), the socket
-  itself `0600`. dbtui refuses a directory that is not the user's or not `0700`. No TCP
+  itself `0600`. databasetui refuses a directory that is not the user's or not `0700`. No TCP
   port is opened on the machine, so no other user or local process can use the tunnel.
 - **A changed host key is never accepted.** If a name in `known_hosts` has only different
   keys, the connection fails with the file and line, in every `StrictHostKeyChecking`
@@ -31,7 +31,7 @@ must never appear in reports.
   a log, a message or an environment variable, and are wiped from memory on a best-effort
   basis. A keyboard-interactive answer, such as a one-time code or a second factor, is
   never stored.
-- **Keys and the agent.** dbtui reads private key files you point it to and talks to the
+- **Keys and the agent.** databasetui reads private key files you point it to and talks to the
   agent in `SSH_AUTH_SOCK` (or `IdentityAgent`); it never adds keys to the agent
   (`AddKeysToAgent` is ignored) and never forwards it.
 - **`ProxyCommand`** runs with `sh -c` the text of your own `~/.ssh/config`, as OpenSSH

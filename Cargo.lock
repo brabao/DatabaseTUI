@@ -823,6 +823,7 @@ dependencies = [
  "async-trait",
  "base64",
  "crossterm",
+ "databasetui",
  "directories",
  "ec4rs",
  "futures-util",

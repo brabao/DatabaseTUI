@@ -4,6 +4,7 @@ pub mod mysql;
 pub mod net;
 pub mod postgres;
 pub mod sqlite;
+#[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub mod testing;
 pub mod tx;
@@ -391,12 +392,13 @@ pub fn driver_for(kind: DriverKind) -> Result<Box<dyn Driver>, DbError> {
 }
 
 /// The driver for a saved connection: [`driver_for`] its kind, unless a
-/// test registered a fake server for its host (see [`testing`]).
+/// test registered a fake server for its host (the `testing` feature).
 pub fn driver_for_config(cfg: &ConnectionConfig) -> Result<Box<dyn Driver>, DbError> {
-    match testing::fake_driver(cfg) {
-        Some(fake) => Ok(fake),
-        None => driver_for(cfg.kind),
+    #[cfg(any(test, feature = "testing"))]
+    if let Some(fake) = testing::fake_driver(cfg) {
+        return Ok(fake);
     }
+    driver_for(cfg.kind)
 }
 
 /// Opens a session on `cfg` (in `database`, or the connection's default

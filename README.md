@@ -1,7 +1,7 @@
 # DatabaseTUI
 
 A fast terminal database client with a DataGrip-like workflow, written in Rust with
-[ratatui](https://ratatui.rs). The binary is called `dbtui`.
+[ratatui](https://ratatui.rs). The binary is called `databasetui` (it was `dbtui` during development; to keep typing the short name, `alias dbtui=databasetui`).
 
 > **Status: early development — milestone M7 (EXPLAIN and SQL formatting).**
 > EXPLAIN plans and a SQL formatter on top of autocomplete and snippets (M6), the SSH
@@ -61,8 +61,11 @@ Also available in: [Português (Brasil)](docs/README.pt-BR.md).
 
 ```sh
 cargo run --release
-# or: cargo build --release && ./target/release/dbtui
+# or: cargo build --release && ./target/release/databasetui
 ```
+
+`databasetui --version` and `databasetui --help` (usage and the folders it uses) are the
+only options.
 
 To try it with sample data, create a demo SQLite database (50 customers, 1200 orders)
 and add it from the Databases panel with `a` (the path may start with `~`; relative paths
@@ -260,7 +263,7 @@ panel only cancels a pending count, filter or search and keeps the focus; leave 
 with `F1`–`F4`, `Alt`+arrows or `Tab`.
 
 With the standard keymap, `Ctrl+V` pastes from the system clipboard when there is one
-(otherwise from dbtui's own clipboard); pasting through the terminal works as before.
+(otherwise from databasetui's own clipboard); pasting through the terminal works as before.
 With vim, `Ctrl+v` starts a visual block and `p` / `P` paste.
 
 ### Connecting to PostgreSQL, MySQL and MariaDB
@@ -293,13 +296,13 @@ and keeps the form. Connecting never blocks the interface and gives up after
 `connect_timeout_secs` (10 seconds by default, see [Configuration](#configuration));
 `F9` on a tab that is still connecting gives up at once.
 
-**Passwords.** dbtui never writes a password to a file, a log, the history or a
+**Passwords.** databasetui never writes a password to a file, a log, the history or a
 message. With `keyring`, the password is saved in the system keyring (the Secret
 Service on Linux, such as GNOME Keyring or KWallet; the Keychain on macOS) under the
 service `databasetui`: the one typed in the form when you save it, and one typed in the
 password dialog once it has worked. With `ask`, it is asked for the first
 time a connection needs it and kept in memory until you quit. With `none`, no password
-is sent (trust or peer authentication); dbtui ignores `PGPASSWORD`, `.pgpass` and the
+is sent (trust or peer authentication); databasetui ignores `PGPASSWORD`, `.pgpass` and the
 other `PG*` variables, so a connection only uses what is saved in it. When a password is
 missing or the server rejects it, a dialog asks for it (with the server's message) and
 the action that needed the connection (run, expand the tree, export, test) goes on;
@@ -307,7 +310,7 @@ the action that needed the connection (run, expand the tree, export, test) goes 
 the saved one (it belongs to another account).
 
 When there is no usable keyring (no Secret Service running, an error, or no answer within
-5 seconds, for example while it waits to be unlocked), dbtui says so once per run and
+5 seconds, for example while it waits to be unlocked), databasetui says so once per run and
 keeps passwords in memory only: they are asked for again the next time you start it.
 
 **Databases and tabs.** A PostgreSQL connection lists every database of the server that
@@ -320,7 +323,7 @@ on PostgreSQL and runs `USE` on MySQL and MariaDB; a `USE` you run yourself upda
 label too. Files and the session remember each tab's database.
 
 **Server versions.** Older servers than PostgreSQL 13, MySQL 8.0 and MariaDB 10.6 get a
-warning in the status bar once per connection and run, and dbtui still connects. A
+warning in the status bar once per connection and run, and databasetui still connects. A
 MariaDB server saved as `mysql` (or the other way round) is used as what it really is,
 with a warning.
 
@@ -328,13 +331,13 @@ with a warning.
 text and is shown by its type: integers, floats and decimals (an integer too large for 64
 bits, such as a big `BIGINT UNSIGNED`, becomes a decimal), booleans (PostgreSQL only;
 MySQL's `TINYINT(1)` stays a number, as the server says), bytes, JSON, UUIDs, dates and
-times as the server writes them. Types dbtui does not know (enums, arrays, geometry,
+times as the server writes them. Types databasetui does not know (enums, arrays, geometry,
 extensions) show as text and never make a query fail. MySQL and MariaDB sessions keep the
 server's `sql_mode` and time zone, as the official client does.
 
 **Cancelling.** `F9` sends the database's own cancel on a short extra connection
 (`pg_cancel_backend` on PostgreSQL, `KILL QUERY` on MySQL and MariaDB), once per press;
-if the statement has not stopped after 5 seconds, press it again. dbtui waits for a cancel
+if the statement has not stopped after 5 seconds, press it again. databasetui waits for a cancel
 to finish before it starts anything else on that connection, so a late cancel never hits
 the next statement; if the extra connection does not answer in 5 seconds, it closes the
 tab's connection instead (the next run reconnects). A failed cancel request is shown in
@@ -342,7 +345,7 @@ the status bar and the query goes on.
 
 A new run in a tab whose result still has rows to fetch first cancels that result on the
 server. Inside a PostgreSQL transaction, where a cancel would abort the whole
-transaction, dbtui reads and discards the remaining rows instead (`Discarding the
+transaction, databasetui reads and discards the remaining rows instead (`Discarding the
 result…`); `F9` then asks before cancelling anyway. A new run while a statement of an
 open transaction is still running asks too, except on MySQL and MariaDB: cancelling it
 aborts the transaction on PostgreSQL, and on SQLite interrupting a write rolls the whole
@@ -354,7 +357,7 @@ again, the message says when an open transaction was lost, and the next run reco
 ### SSH tunnels
 
 Turn on **SSH tunnel** in the connection form (PostgreSQL, MySQL and MariaDB; SQLite is a
-local file) to reach a database that only a bastion host can see. dbtui opens the SSH
+local file) to reach a database that only a bastion host can see. databasetui opens the SSH
 connection itself, in the background (no `ssh` binary is needed, except for a
 `ProxyCommand`), and the database driver talks to a private Unix socket that the tunnel
 forwards to the database host and port of the form. The tunnel is shared by every tab and
@@ -399,7 +402,7 @@ true), `Include` (globs, up to 16 levels) and the tokens `%%`, `%h`, `%p`, `%r`,
 | Group | Keywords |
 |---|---|
 | Destination | `HostName`, `Port`, `User`, `HostKeyAlias` |
-| Keys | `IdentityFile`, `CertificateFile`, `IdentitiesOnly`, `IdentityAgent`, `AddKeysToAgent` (ignored: dbtui never adds keys to the agent) |
+| Keys | `IdentityFile`, `CertificateFile`, `IdentitiesOnly`, `IdentityAgent`, `AddKeysToAgent` (ignored: databasetui never adds keys to the agent) |
 | Methods | `PubkeyAuthentication`, `KbdInteractiveAuthentication`, `PasswordAuthentication`, `PreferredAuthentications`, `BatchMode`, `NumberOfPasswordPrompts` |
 | Jumps | `ProxyJump` (a chain, `user@host:port`, or `none`), `ProxyCommand` (run with `sh -c`; `none` turns it off) |
 | Host keys | `UserKnownHostsFile`, `GlobalKnownHostsFile`, `StrictHostKeyChecking`, `HashKnownHosts` |
@@ -425,7 +428,7 @@ keyboard-interactive question (a one-time code, for example) is asked the same w
 the server's own text, and a wrong answer asks again (`The previous answer was refused`).
 Several factors in a row (key, then a code) work.
 
-**Host keys.** dbtui reads the same `known_hosts` files as OpenSSH (`UserKnownHostsFile`
+**Host keys.** databasetui reads the same `known_hosts` files as OpenSSH (`UserKnownHostsFile`
 and `GlobalKnownHostsFile`; hashed names and `@revoked` are understood; `@cert-authority`
 lines are not). An unknown host opens a dialog with the host, the algorithm and the
 fingerprint, and the file the key would go to: `y` trusts the key and writes it to the
@@ -471,13 +474,13 @@ transaction open asks to commit or roll it back first.
 - `F7` commits and `F8` rolls back the tab's transaction (both are in the palette too).
 - On PostgreSQL, statements that cannot run inside a transaction (`VACUUM`,
   `CREATE INDEX CONCURRENTLY`, `CREATE DATABASE`, `ALTER SYSTEM` and the like) run on
-  their own in manual mode when no transaction is open. With one open, dbtui refuses them
+  their own in manual mode when no transaction is open. With one open, databasetui refuses them
   before sending them, so a predictable error never aborts your work.
 - The tab label and the editor border show the state: `TX` (a transaction is open), `TX!`
   (it failed: on PostgreSQL an error inside a transaction leaves it accepting only a
   rollback, and `F7` then rolls back and says so), `TX?` (unknown, e.g. after a `CALL` on
   MySQL, whose procedure may commit) and `MANUAL` (manual mode, no transaction open).
-- SQLite reports its real state. For network databases dbtui follows the statements it
+- SQLite reports its real state. For network databases databasetui follows the statements it
   runs, and on MySQL and MariaDB it asks the server after `CALL`, `SET … autocommit` and
   `USE`.
 
@@ -491,7 +494,7 @@ terminal does not ask: the connection drops and the server rolls the transaction
 
 ### Production connections
 
-Mark a connection as Production in its form and dbtui:
+Mark a connection as Production in its form and databasetui:
 
 - shows a red `●` before its name in the tree and before the `[` of its tabs;
 - opens its tabs in manual mode (unless its Transactions field says `auto`);
@@ -549,7 +552,7 @@ editor tab; result tabs are not saved in the session.
   `Connecting…` and `Esc` cancels. `F9` cancels a running query; with nothing running it
   cancels the export in progress.
 
-**Clipboard.** Copying always fills dbtui's internal clipboard and sends an OSC 52
+**Clipboard.** Copying always fills databasetui's internal clipboard and sends an OSC 52
 sequence to the terminal (so it works over SSH). With a local desktop (macOS outside SSH;
 Linux with `DISPLAY` or `WAYLAND_DISPLAY` outside SSH) it also fills the system
 clipboard. Set `clipboard = "auto"` (default), `"osc52"` or `"system"` in `config.toml`.
@@ -672,10 +675,10 @@ TOML `"""` string a backslash has to be doubled (`\\$`; a `'''` string keeps it 
 is). Lines after the first keep the indentation of the line where the snippet
 expands. A snippet with the
 same prefix as a built-in replaces it, only for the dialects it lists (all of them
-without `dialects`). The file is read when dbtui starts and by "Reload snippets" in
+without `dialects`). The file is read when databasetui starts and by "Reload snippets" in
 the command palette. A syntax or TOML error ignores the whole file, keeps the
 built-ins and writes a warning with the line to the Output (`f` shows it under "all"
-entries). Descriptions of the built-ins are translated when dbtui starts; the language
+entries). Descriptions of the built-ins are translated when databasetui starts; the language
 cannot change while it runs.
 
 **Metadata.** The suggestions come from the same cache as the Databases panel,
@@ -722,7 +725,7 @@ command palette. A statement that already starts with `EXPLAIN` (or `DESCRIBE`, 
 An explain is a run like any other: it replaces the result tabs of the editor tab (one
 **Plan** tab per statement), `F9` cancels it, a tab without a connection asks for one, and
 each statement is an entry in the Output (its result reads `plan`). A database error
-points into your statement, not into the `EXPLAIN …` text dbtui sent.
+points into your statement, not into the `EXPLAIN …` text databasetui sent.
 
 | Database | Estimated plan | `Alt+E` |
 |---|---|---|
@@ -733,7 +736,7 @@ points into your statement, not into the `EXPLAIN …` text dbtui sent.
 | MariaDB 10.6+ | `EXPLAIN FORMAT=JSON` | `ANALYZE FORMAT=JSON` |
 | SQLite | `EXPLAIN QUERY PLAN` | the estimated plan, with a note (SQLite does not measure) |
 
-**`EXPLAIN ANALYZE` always rolls back.** It really runs the statement, so dbtui wraps it in
+**`EXPLAIN ANALYZE` always rolls back.** It really runs the statement, so databasetui wraps it in
 a transaction (or, when the tab has a transaction open, in a savepoint) that it undoes on
 every outcome: success, error and `F9`. That holds for a plain `SELECT` too, because a
 `SELECT` can call functions that write. Before an `Alt+E` on anything that is not a read-only
@@ -753,7 +756,7 @@ loops, object and cost columns go first. The keys are in the Plan table above: `
 included), `r` switches to the raw text the database returned (indented JSON, the TREE
 text, or SQLite's tree; scroll it, sideways too, with the navigation keys and `←`/`→` or
 `h`/`l`) and `y` copies it. The raw text has no search: copy it with `y` to look into it
-elsewhere. If dbtui cannot read a plan (a new server version), the tab shows the raw text
+elsewhere. If databasetui cannot read a plan (a new server version), the tab shows the raw text
 with a note.
 
 ### Format SQL
@@ -820,7 +823,7 @@ These work with both keymaps.
 
 Turn it on with `keymap = "vim"` in `config.toml` (the default is `"standard"`), or for
 the current run with "Toggle standard/vim keymap" in the command palette (`Ctrl+P`; it
-has no shortcut). The palette switch is not saved: dbtui never writes `config.toml`.
+has no shortcut). The palette switch is not saved: databasetui never writes `config.toml`.
 Switching puts every tab in normal mode (or back to the standard editor), ends an insert
 in progress as one undo step and drops visual selections. In insert mode `Ctrl+N` and
 `Ctrl+P` open and move in the completion list, as in vim itself, so the palette is
@@ -985,12 +988,12 @@ tab's connection; the tab filter also finds runs of earlier sessions of a restor
 
 ### Session and drafts
 
-dbtui saves `session.toml` every 5 seconds when something changed and on quit: open
+databasetui saves `session.toml` every 5 seconds when something changed and on quit: open
 tabs (files by their path in the workspace, consoles with their text), each tab's
 connection, cursors, the active tab and which panels are visible. Reopening restores
 them; a file that disappeared is dropped with a warning. Because consoles are saved
 with the session, quitting only asks for confirmation when a file tab has unsaved
-changes. A corrupt `session.toml` is renamed to `session.toml.bak` and dbtui starts with
+changes. A corrupt `session.toml` is renamed to `session.toml.bak` and databasetui starts with
 an empty console and a warning.
 
 Every 5 seconds each unsaved tab whose text changed is also written to
@@ -999,8 +1002,8 @@ quit. After a crash, a draft replaces the text of the restored tab with the same
 (one undo step, the tab stays unsaved); a draft with no tab opens as a console. A status
 message tells you when this happens.
 
-Only one dbtui saves the session and drafts of a data folder at a time (it locks
-`instance.lock` there). Another dbtui started over the same folder warns that its session
+Only one databasetui saves the session and drafts of a data folder at a time (it locks
+`instance.lock` there). Another databasetui started over the same folder warns that its session
 and drafts will not be saved: it opens with an empty console, never touches the first
 one's files, and asks before quitting with unsaved consoles.
 
@@ -1060,7 +1063,7 @@ settings as a single undo step. The rules are read again when "Save as" gives a 
 - PostgreSQL sessions run with `TimeZone = UTC` (the driver library sets it), so
   `timestamptz` values show with `+00` and `now()::date` is the UTC date.
 - MariaDB `JSON` columns show as text (the server sends them as `LONGTEXT`).
-- MySQL and MariaDB: an empty result of a `SELECT` or `RETURNING`, and the query dbtui
+- MySQL and MariaDB: an empty result of a `SELECT` or `RETURNING`, and the query databasetui
   runs after `CALL`, `SET … autocommit` and `USE` to follow the transaction state, reset
   `SHOW WARNINGS`, which then no longer describes your statement.
 - Passwords are wiped from memory on a best-effort basis: the database driver keeps its
@@ -1087,10 +1090,10 @@ settings as a single undo step. The rules are read again when "Save as" gives a 
   literals.
 - MySQL has no tree for a single-table `UPDATE` or `DELETE` (8.0 and 8.4) nor for an
   `INSERT … VALUES` (8.0): `EXPLAIN FORMAT=TREE` and `EXPLAIN ANALYZE` answer
-  `<not executable by iterator executor>` without running it. dbtui then asks for
+  `<not executable by iterator executor>` without running it. databasetui then asks for
   `EXPLAIN FORMAT=JSON` and shows that estimate as raw text, with a note (`Alt+E` adds that
   the database does not measure it). MariaDB runs them under `ANALYZE` (undone).
-- The MySQL TREE plan is read from text, so an operation dbtui does not know is still a
+- The MySQL TREE plan is read from text, so an operation databasetui does not know is still a
   node but without its object; the raw text always has everything. MySQL real row counts
   are averages per loop and can show fractions.
 - Plans: SQLite has no `ANALYZE`, and MySQL before 8.0.16 has no tree (the raw JSON only);
@@ -1125,7 +1128,7 @@ settings as a single undo step. The rules are read again when "Save as" gives a 
 - Autocomplete: the analyzer reads tokens, not a full SQL grammar, so unusual syntax
   (vendor extensions, long procedural bodies) can get no suggestions or the wrong ones;
   it never blocks typing. On a table with partitions only the parent is suggested.
-- Autocomplete: the language of the built-in snippet descriptions is fixed when dbtui
+- Autocomplete: the language of the built-in snippet descriptions is fixed when databasetui
   starts.
 - Switching the keymap from the command palette lasts until you quit; set `keymap` in
   `config.toml` to keep it.
@@ -1153,7 +1156,7 @@ starting with `pt` selects Portuguese, anything else English.
 | `~/.local/share/databasetui/session.toml` | open tabs, connections and databases, cursors and panels (mode 0600) |
 | `~/.local/share/databasetui/file-connections.toml` | the connection and database each workspace file remembers |
 | `~/.local/share/databasetui/drafts/` | unsaved-tab drafts, deleted on a normal quit (directory 0700, files 0600) |
-| `~/.local/share/databasetui/instance.lock` | locked by the dbtui that owns the session and drafts (mode 0600) |
+| `~/.local/share/databasetui/instance.lock` | locked by the databasetui that owns the session and drafts (mode 0600) |
 
 Set `DATABASETUI_HOME=<dir>` to use `<dir>/config` and `<dir>/data` instead.
 

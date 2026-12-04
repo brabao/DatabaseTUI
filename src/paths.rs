@@ -24,33 +24,48 @@ impl AppPaths {
     /// Honours `DATABASETUI_HOME`; otherwise uses the platform's standard
     /// config and data locations for `databasetui`.
     pub fn resolve() -> anyhow::Result<AppPaths> {
+        let paths = Self::locate()?;
+        paths.create()?;
+        Ok(paths)
+    }
+
+    /// Resolves the directories like [`AppPaths::resolve`] but touches the
+    /// disk nowhere (`--help` prints these).
+    pub fn locate() -> anyhow::Result<AppPaths> {
         if let Some(home) = std::env::var_os(HOME_ENV).filter(|v| !v.is_empty()) {
-            return Self::under(Path::new(&home));
+            let root = Path::new(&home);
+            return Ok(Self::from_dirs(root.join("config"), root.join("data")));
         }
         let dirs = directories::ProjectDirs::from("", "", "databasetui")
             .ok_or_else(|| anyhow!("could not determine the user's home directory"))?;
-        Self::from_dirs(
+        Ok(Self::from_dirs(
             dirs.config_dir().to_path_buf(),
             dirs.data_dir().to_path_buf(),
-        )
+        ))
     }
 
     /// Builds the layout under `root` (`root/config`, `root/data`) and creates it.
     pub fn under(root: &Path) -> anyhow::Result<AppPaths> {
-        Self::from_dirs(root.join("config"), root.join("data"))
+        let paths = Self::from_dirs(root.join("config"), root.join("data"));
+        paths.create()?;
+        Ok(paths)
     }
 
-    fn from_dirs(config_dir: PathBuf, data_dir: PathBuf) -> anyhow::Result<AppPaths> {
+    fn from_dirs(config_dir: PathBuf, data_dir: PathBuf) -> AppPaths {
         let workspace_dir = data_dir.join("workspace");
-        for dir in [&config_dir, &data_dir, &workspace_dir] {
-            std::fs::create_dir_all(dir)
-                .with_context(|| format!("creating directory {}", dir.display()))?;
-        }
-        Ok(AppPaths {
+        AppPaths {
             config_dir,
             data_dir,
             workspace_dir,
-        })
+        }
+    }
+
+    fn create(&self) -> anyhow::Result<()> {
+        for dir in [&self.config_dir, &self.data_dir, &self.workspace_dir] {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("creating directory {}", dir.display()))?;
+        }
+        Ok(())
     }
 }
 

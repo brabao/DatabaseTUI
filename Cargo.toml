@@ -16,8 +16,18 @@ name = "databasetui"
 path = "src/lib.rs"
 
 [[bin]]
-name = "dbtui"
+name = "databasetui"
 path = "src/main.rs"
+
+[features]
+# The in-memory fake driver (`db::testing`) used by tests and examples. Off in
+# release builds; the dev-dependency on this crate turns it on for them.
+testing = []
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
 
 [dependencies]
 ratatui = "0.30"
@@ -92,3 +102,5 @@ insta = "1"
 # Paused clock for timeout tests (`#[tokio::test(start_paused = true)]`).
 tokio = { version = "1", features = ["test-util"] }
 tempfile = "3"
+# Turns on the `testing` feature (the fake driver) for tests and examples.
+databasetui = { path = ".", features = ["testing"] }

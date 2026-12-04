@@ -47,7 +47,7 @@ use crate::sql::{classify, Dialect};
 /// Rows per [`SinkMsg::Rows`] batch.
 const BATCH_SIZE: usize = 100;
 /// `application_name` of every connection.
-const APPLICATION_NAME: &str = "dbtui";
+const APPLICATION_NAME: &str = "databasetui";
 /// SQLSTATE of a statement cancelled by `pg_cancel_backend` (or by
 /// `statement_timeout`).
 const QUERY_CANCELED: &str = "57014";
@@ -87,7 +87,7 @@ struct Side {
 /// `.pgpass`, and no `PG*` environment variable for anything that can be
 /// set here, the password included (design §6.3). sqlx offers no way to
 /// clear `PGHOSTADDR`, `PGSSLCERT`, `PGSSLKEY`, `PGOPTIONS`, nor
-/// `PGSSLROOTCERT` when the connection has no `tls_ca`; the `dbtui` binary
+/// `PGSSLROOTCERT` when the connection has no `tls_ca`; the `databasetui` binary
 /// removes the libpq variables at startup for that reason.
 ///
 /// Never format the result with `Debug`: it holds the password.
@@ -1152,7 +1152,7 @@ mod tests {
         assert_eq!(o.get_username(), "app");
         assert_eq!(o.get_database(), Some("main"));
         assert!(matches!(o.get_ssl_mode(), PgSslMode::VerifyFull));
-        assert_eq!(o.get_application_name(), Some("dbtui"));
+        assert_eq!(o.get_application_name(), Some("databasetui"));
         // The tab's database wins over the connection's.
         let o = options(&target(Some("other"), TlsMode::Disable)).unwrap();
         assert_eq!(o.get_database(), Some("other"));
