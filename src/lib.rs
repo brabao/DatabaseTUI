@@ -7,6 +7,7 @@ pub mod config;
 pub mod db;
 pub mod editor;
 pub mod export;
+pub mod format;
 pub mod fuzzy;
 pub mod i18n;
 pub mod metadata;

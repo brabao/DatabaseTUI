@@ -1,0 +1,1475 @@
+//! The shallow structure of a statement and the role of each token in it
+//! (design §6.6.2, step 2).
+//!
+//! This is not a parser. [`Statement::parse`] recognizes only what layout
+//! needs and leaves everything else as plain tokens ("atoms") that never
+//! break:
+//!
+//! - **per token** ([`Tok`]): whether a space separates it from the token
+//!   before it on a line ([`Tok::space`]), whether it must start a line
+//!   ([`Tok::break_before`]: after a line comment, around a comment that
+//!   was alone on its line, a string continued on the next line), and
+//!   whether keyword case applies to it ([`Tok::recase`]: a keyword that is
+//!   not in a name position, design §6.6.3);
+//! - **per statement** ([`Statement`]): its top-level clauses
+//!   ([`Statement::clauses`]) and the `;` with the comments after it
+//!   ([`Statement::tail`]);
+//! - **inside a clause** ([`Node`]): comma lists, parenthesis groups (a
+//!   subquery, a call's arguments, a plain list or a bracket), conditions
+//!   split at their top-level `AND`/`OR`, `CASE` expressions, the `ON` of a
+//!   `JOIN` (a nested [`Clause`]) and single tokens.
+//!
+//! # Shape
+//!
+//! Every node names its tokens by index into [`Statement::tokens`] (the
+//! significant tokens, comments included, whitespace dropped). Walking the
+//! tree in order, a [`Node::Token`] at a time, the head before the body and
+//! the delimiters where they sit, visits every token of
+//! `0..tail.start` exactly once, in order (see `Statement::flatten`, used by
+//! the tests), so a layout engine can build its document from the tree
+//! alone and never lose or reorder a token:
+//!
+//! ```text
+//! Statement { tokens, shape, clauses: [Clause], tail: `;` and its comments }
+//! Clause    { kind, start, head: start of the head..end, body: [Node] }
+//!             tokens start..head.start are own-line comments before the head
+//! Node::Token(i)
+//! Node::List(items)         every item but the last ends with its `,` token
+//! Node::Condition(parts)    every part but the first starts with its AND/OR
+//! Node::Paren { kind, open, body, close }    close is None when unbalanced
+//!                           (the body then runs to the end of its range);
+//!                           a Subquery's body is Node::Clause items
+//! Node::Case { case, operand, arms, end }    each arm starts with its
+//!                           WHEN (… THEN …) or ELSE token
+//! Node::Clause(Clause)      the ON of a JOIN, as the last node of its body
+//! ```
+//!
+//! A layout gives each [`Node`] a flat form (its tokens joined by the
+//! [`Tok::space`] rule) and a broken form: a list one item per line, a
+//! condition a line before each `AND`/`OR`, a paren group its body indented
+//! on its own lines (a subquery's clauses each on a line), a `CASE` one arm
+//! per line with `END` back at the `CASE`'s level, the `ON` of a join on the
+//! next line. A [`Tok::break_before`] token always starts a line, so a group
+//! holding one is always broken.
+
+use std::ops::Range;
+
+use crate::sql::{tokenize, Dialect, Token, TokenKind};
+
+/// A significant token of a statement (whitespace dropped, comments kept),
+/// with what layout needs to know about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tok {
+    /// Lexical category.
+    pub kind: TokenKind,
+    /// Start byte offset in the source (inclusive).
+    pub start: usize,
+    /// End byte offset in the source (exclusive).
+    pub end: usize,
+    /// The source had a line break between this token and the one before
+    /// it (true for the statement's first token).
+    pub newline_before: bool,
+    /// The source had whitespace between this token and the one before it.
+    pub ws_before: bool,
+    /// On a line, a single space separates this token from the token before
+    /// it (otherwise they touch). Only meaningful when both share a line.
+    pub space: bool,
+    /// This token must start a new line.
+    pub break_before: bool,
+    /// A keyword in keyword position: the keyword case option applies.
+    /// Names (identifiers, functions, keywords used as names) keep their
+    /// case.
+    pub recase: bool,
+    /// A `--` or `#` comment, which always ends its line.
+    pub line_comment: bool,
+    /// A comment that was alone on its line, and stays so.
+    pub own_line: bool,
+}
+
+/// The statements the formatter lays out (design §6.6.2); the others are
+/// left exactly as they were.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shape {
+    /// `SELECT`, `WITH`, `VALUES` or `TABLE`.
+    Query,
+    /// `INSERT` or `REPLACE`.
+    Insert,
+    /// `UPDATE`.
+    Update,
+    /// `DELETE`.
+    Delete,
+    /// `CREATE [OR REPLACE] [MATERIALIZED] VIEW`.
+    CreateView,
+    /// `CREATE [TEMP] TABLE`.
+    CreateTable,
+    /// `CREATE [UNIQUE] INDEX`.
+    CreateIndex,
+}
+
+/// What a clause is, by its head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClauseKind {
+    /// `WITH [RECURSIVE]`.
+    With,
+    /// `SELECT [DISTINCT | ALL]`.
+    Select,
+    /// `FROM`.
+    From,
+    /// Any `JOIN`: `[NATURAL] [LEFT | RIGHT | FULL] [OUTER] | INNER | CROSS`.
+    Join,
+    /// The `ON` of a `JOIN`, nested as the last node of the join's body.
+    On,
+    /// `WHERE`.
+    Where,
+    /// `GROUP BY`.
+    GroupBy,
+    /// `HAVING`.
+    Having,
+    /// `WINDOW`.
+    Window,
+    /// `ORDER BY`.
+    OrderBy,
+    /// `LIMIT`.
+    Limit,
+    /// `OFFSET`.
+    Offset,
+    /// `FETCH FIRST | NEXT`.
+    Fetch,
+    /// `UNION`, `INTERSECT` or `EXCEPT`, with `ALL` or `DISTINCT`.
+    SetOperation,
+    /// `INSERT [modifiers] [INTO]` or `REPLACE [INTO]`.
+    Insert,
+    /// `VALUES`.
+    Values,
+    /// `UPDATE`.
+    Update,
+    /// `SET`.
+    Set,
+    /// `DELETE [FROM]`.
+    Delete,
+    /// `USING` of a `DELETE`.
+    Using,
+    /// `RETURNING`.
+    Returning,
+    /// `ON CONFLICT`.
+    OnConflict,
+    /// `ON DUPLICATE KEY UPDATE`.
+    OnDuplicateKeyUpdate,
+    /// `FOR UPDATE`, `FOR SHARE`, `FOR [NO] KEY …`.
+    Locking,
+    /// `CREATE … VIEW | TABLE | INDEX`, whose body runs up to the query of
+    /// a `… AS SELECT`.
+    Create,
+    /// `TABLE` (the PostgreSQL statement).
+    Table,
+    /// Tokens before any recognized head; its head is empty.
+    Other,
+}
+
+/// A clause: its head keywords, then its body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Clause {
+    /// What the head says.
+    pub kind: ClauseKind,
+    /// The clause's first token: the head, or an own-line comment right
+    /// before it, which belongs with the clause.
+    pub start: usize,
+    /// The head's tokens (empty for [`ClauseKind::Other`]).
+    pub head: Range<usize>,
+    /// The rest of the clause.
+    pub body: Vec<Node>,
+}
+
+/// What a parenthesis group holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParenKind {
+    /// A query: the first token inside is `SELECT`, `WITH` or `VALUES`.
+    Subquery,
+    /// The arguments of a function call (or a type's parameters).
+    Call,
+    /// Any other `( … )`: a value list, column list or grouping.
+    List,
+    /// `[ … ]`.
+    Bracket,
+}
+
+/// A parenthesis group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Paren {
+    /// What it holds.
+    pub kind: ParenKind,
+    /// The `(` or `[` token.
+    pub open: usize,
+    /// What is inside: [`Node::Clause`] items for a subquery.
+    pub body: Vec<Node>,
+    /// The matching `)` or `]`, or `None` when it is missing.
+    pub close: Option<usize>,
+}
+
+/// A `CASE … END` expression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Case {
+    /// The `CASE` token.
+    pub case: usize,
+    /// The operand of a simple `CASE x WHEN …` (empty for a searched one).
+    pub operand: Vec<Node>,
+    /// Each `WHEN … THEN …` and the `ELSE …`, starting with that token.
+    pub arms: Vec<Vec<Node>>,
+    /// The `END` token.
+    pub end: usize,
+}
+
+/// A piece of a statement's structure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Node {
+    /// One token, which never breaks inside.
+    Token(usize),
+    /// A nested clause (the `ON` of a `JOIN`, a subquery's clauses).
+    Clause(Clause),
+    /// Items separated by top-level commas; every item but the last ends
+    /// with its `,` token.
+    List(Vec<Vec<Node>>),
+    /// A parenthesis group.
+    Paren(Paren),
+    /// Operands separated by top-level `AND`/`OR` (not the `AND` of a
+    /// `BETWEEN`); every part but the first starts with its `AND`/`OR`.
+    Condition(Vec<Vec<Node>>),
+    /// A `CASE` expression.
+    Case(Case),
+}
+
+/// A statement the formatter supports, with its tokens and structure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Statement {
+    /// Significant tokens (comments included), in source order.
+    pub tokens: Vec<Tok>,
+    /// What kind of statement it is.
+    pub shape: Shape,
+    /// Its top-level clauses, covering the tokens before [`Self::tail`].
+    pub clauses: Vec<Clause>,
+    /// The `;` and the comments after it on its line (empty without `;`).
+    pub tail: Range<usize>,
+}
+
+/// Comparison operators and arithmetic that take a space on each side.
+const BINARY: &[&str] = &[
+    "=", "==", "<>", "!=", "<", ">", "<=", ">=", "<=>", "+", "-", "*", "/", "%", "||",
+];
+
+/// Operators that may be unary and are then glued to their operand.
+const UNARY: &[&str] = &["-", "+", "~"];
+
+/// Keywords that stay keywords right before `(` (design §6.6.3, plus the
+/// clause and constraint words that are never function names).
+const PAREN_KEYWORDS: &[&str] = &[
+    "ALL",
+    "AND",
+    "AS",
+    "BETWEEN",
+    "BY",
+    "CASE",
+    "CAST",
+    "CHECK",
+    "CONFLICT",
+    "DEFAULT",
+    "DISTINCT",
+    "ELSE",
+    "EXCEPT",
+    "EXISTS",
+    "FILTER",
+    "FROM",
+    "HAVING",
+    "IN",
+    "INDEX",
+    "INTERSECT",
+    "IS",
+    "JOIN",
+    "KEY",
+    "LIMIT",
+    "NOT",
+    "OFFSET",
+    "ON",
+    "OR",
+    "OVER",
+    "PARTITION",
+    "RETURNING",
+    "ROW",
+    "SELECT",
+    "SET",
+    "THEN",
+    "UNION",
+    "UNIQUE",
+    "USING",
+    "VALUES",
+    "WHEN",
+    "WHERE",
+    "WINDOW",
+    "WITH",
+];
+
+/// Keywords after `AS` that are not names.
+const AFTER_AS: &[&str] = &["SELECT", "WITH", "VALUES", "TABLE", "NOT", "MATERIALIZED"];
+
+/// Keywords that end an operand (so a `-` after them is binary).
+const VALUE_KEYWORDS: &[&str] = &[
+    "NULL",
+    "END",
+    "CURRENT_DATE",
+    "CURRENT_TIME",
+    "CURRENT_TIMESTAMP",
+];
+
+/// Words before `UPDATE` that make it part of another clause, not a table
+/// position (`FOR UPDATE`, `DO UPDATE`, `ON UPDATE`…).
+const NOT_UPDATE_STATEMENT: &[&str] = &["FOR", "DO", "KEY", "NO", "ON", "OF"];
+
+/// Words between `INSERT` and `INTO`.
+const INSERT_MODIFIERS: &[&str] = &[
+    "OR",
+    "REPLACE",
+    "IGNORE",
+    "ABORT",
+    "FAIL",
+    "ROLLBACK",
+    "LOW_PRIORITY",
+    "DELAYED",
+    "HIGH_PRIORITY",
+];
+
+/// Words between `DELETE` and `FROM`.
+const DELETE_MODIFIERS: &[&str] = &["LOW_PRIORITY", "QUICK", "IGNORE"];
+
+/// Words that may come before `JOIN`.
+const JOIN_WORDS: &[&str] = &[
+    "NATURAL", "LEFT", "RIGHT", "FULL", "INNER", "CROSS", "OUTER",
+];
+
+impl Statement {
+    /// Reads a statement from `tokens`, all the tokens of one statement as
+    /// [`tokenize`] gives them for `src` (whitespace included, offsets into
+    /// `src`), from its first significant token to its last (the `;` and
+    /// the comments after it included).
+    ///
+    /// Returns `None` when the statement is not one the formatter supports
+    /// ([`Shape`]), or has no code.
+    pub fn parse(src: &str, tokens: &[Token], dialect: Dialect) -> Option<Statement> {
+        let toks = significant(src, tokens);
+        let lo = toks.first()?.start;
+        let hi = toks.last()?.end;
+        let mut p = Parser {
+            src,
+            dialect,
+            upper: src[lo..hi].to_ascii_uppercase(),
+            lo,
+            prev_code: vec![None; toks.len()],
+            next_code: vec![None; toks.len()],
+            close: vec![None; toks.len()],
+            name: vec![false; toks.len()],
+            target: vec![false; toks.len()],
+            func: vec![false; toks.len()],
+            unary: vec![false; toks.len()],
+            binary: vec![false; toks.len()],
+            toks,
+        };
+        let semi = p.toks.iter().position(|t| t.kind == TokenKind::Semicolon);
+        let tail = semi.map_or(p.toks.len()..p.toks.len(), |s| s..p.toks.len());
+        p.link_code();
+        let shape = p.shape()?;
+        p.names();
+        p.match_groups(tail.start);
+        p.functions();
+        p.operators();
+        p.spacing();
+        let clauses = p.clauses(0, tail.start, shape);
+        Some(Statement {
+            tokens: p.toks,
+            shape,
+            clauses,
+            tail,
+        })
+    }
+
+    /// The token indices in tree order (tests check it is `0..tail.start`).
+    #[cfg(test)]
+    pub(crate) fn flatten(&self) -> Vec<usize> {
+        fn node(n: &Node, out: &mut Vec<usize>) {
+            match n {
+                Node::Token(i) => out.push(*i),
+                Node::Clause(c) => clause(c, out),
+                Node::List(items) | Node::Condition(items) => {
+                    items.iter().flatten().for_each(|n| node(n, out))
+                }
+                Node::Paren(p) => {
+                    out.push(p.open);
+                    p.body.iter().for_each(|n| node(n, out));
+                    out.extend(p.close);
+                }
+                Node::Case(c) => {
+                    out.push(c.case);
+                    c.operand.iter().for_each(|n| node(n, out));
+                    c.arms.iter().flatten().for_each(|n| node(n, out));
+                    out.push(c.end);
+                }
+            }
+        }
+        fn clause(c: &Clause, out: &mut Vec<usize>) {
+            out.extend(c.start..c.head.end.max(c.start));
+            c.body.iter().for_each(|n| node(n, out));
+        }
+        let mut out = Vec::new();
+        self.clauses.iter().for_each(|c| clause(c, &mut out));
+        out
+    }
+}
+
+/// The significant tokens of `tokens`, with what the whitespace before each
+/// one held.
+fn significant(src: &str, tokens: &[Token]) -> Vec<Tok> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let (mut ws, mut nl) = (false, true);
+    for t in tokens {
+        if t.kind == TokenKind::Whitespace {
+            ws = true;
+            nl |= src[t.start..t.end].contains('\n');
+            continue;
+        }
+        let text = &src[t.start..t.end];
+        out.push(Tok {
+            kind: t.kind,
+            start: t.start,
+            end: t.end,
+            newline_before: nl,
+            ws_before: ws && !out.is_empty(),
+            space: false,
+            break_before: false,
+            recase: false,
+            line_comment: t.kind == TokenKind::Comment && !text.starts_with("/*"),
+            own_line: false,
+        });
+        (ws, nl) = (false, false);
+    }
+    out
+}
+
+/// The working state of [`Statement::parse`]. Per-token vectors are indexed
+/// like `toks`.
+struct Parser<'a> {
+    src: &'a str,
+    dialect: Dialect,
+    toks: Vec<Tok>,
+    /// The statement's text, ASCII-uppercased, starting at byte `lo`.
+    upper: String,
+    lo: usize,
+    /// The previous and next tokens that are not comments.
+    prev_code: Vec<Option<usize>>,
+    next_code: Vec<Option<usize>>,
+    /// The matching `)`/`]` of a `(`/`[`, and the `END` of a `CASE`.
+    close: Vec<Option<usize>>,
+    /// A keyword in a name position (its case is kept).
+    name: Vec<bool>,
+    /// A name a column list may follow (`INSERT INTO t (a)`), so the `(`
+    /// after it is not a call.
+    target: Vec<bool>,
+    /// A function name: the `(` after it is glued to it.
+    func: Vec<bool>,
+    /// A unary operator, glued to its operand.
+    unary: Vec<bool>,
+    /// A binary operator that takes a space on each side.
+    binary: Vec<bool>,
+}
+
+impl Parser<'_> {
+    fn text(&self, i: usize) -> &str {
+        let t = &self.toks[i];
+        &self.src[t.start..t.end]
+    }
+
+    /// The uppercased text of a keyword or identifier; `""` for any other
+    /// token, and for a keyword in a name position.
+    fn word(&self, i: usize) -> &str {
+        let t = &self.toks[i];
+        match t.kind {
+            TokenKind::Keyword if !self.name[i] => &self.upper[t.start - self.lo..t.end - self.lo],
+            TokenKind::Identifier => &self.upper[t.start - self.lo..t.end - self.lo],
+            _ => "",
+        }
+    }
+
+    fn word_at(&self, i: Option<usize>) -> &str {
+        i.map_or("", |i| self.word(i))
+    }
+
+    fn is_punct(&self, i: Option<usize>, p: &str) -> bool {
+        i.is_some_and(|i| self.toks[i].kind == TokenKind::Punct && self.text(i) == p)
+    }
+
+    fn is_code(&self, i: usize) -> bool {
+        self.toks[i].kind != TokenKind::Comment
+    }
+
+    fn link_code(&mut self) {
+        let mut prev = None;
+        for i in 0..self.toks.len() {
+            self.prev_code[i] = prev;
+            if self.is_code(i) {
+                prev = Some(i);
+            }
+        }
+        let mut next = None;
+        for i in (0..self.toks.len()).rev() {
+            self.next_code[i] = next;
+            if self.is_code(i) {
+                next = Some(i);
+            }
+        }
+    }
+
+    /// The first code token.
+    fn first_code(&self) -> Option<usize> {
+        (0..self.toks.len()).find(|&i| self.is_code(i))
+    }
+
+    /// The code tokens after `i`, by uppercased word.
+    fn words_after(&self, i: usize) -> impl Iterator<Item = (usize, &str)> {
+        std::iter::successors(self.next_code[i], |&j| self.next_code[j]).map(|j| (j, self.word(j)))
+    }
+
+    /// What kind of supported statement this is.
+    fn shape(&self) -> Option<Shape> {
+        let first = self.first_code()?;
+        // `name` is not computed yet: words are read without it.
+        Some(match self.word(first) {
+            "SELECT" | "WITH" | "VALUES" | "TABLE" => Shape::Query,
+            "INSERT" | "REPLACE" => Shape::Insert,
+            "UPDATE" => Shape::Update,
+            "DELETE" => Shape::Delete,
+            "CREATE" => {
+                let mut words = self.words_after(first).map(|(_, w)| w).peekable();
+                if words.peek() == Some(&"OR") {
+                    words.next();
+                    if words.next() != Some("REPLACE") {
+                        return None;
+                    }
+                }
+                let what =
+                    words.find(|w| !matches!(*w, "TEMP" | "TEMPORARY" | "MATERIALIZED" | "UNIQUE"));
+                match what {
+                    Some("VIEW") => Shape::CreateView,
+                    Some("TABLE") => Shape::CreateTable,
+                    Some("INDEX") => Shape::CreateIndex,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        })
+    }
+
+    /// Marks keywords in name positions (design §6.6.3) and the names a
+    /// column list may follow.
+    fn names(&mut self) {
+        // After a table trigger: whether a column list may follow the name.
+        let mut table_next: Option<bool> = None;
+        let mut index_on = false;
+        for c in 0..self.toks.len() {
+            if self.is_code(c) {
+                let (name, target) = self.name_at(c, &mut table_next, &mut index_on);
+                self.name[c] = name;
+                self.target[c] = target;
+            }
+        }
+    }
+
+    /// Whether code token `c` is a keyword in a name position and a name a
+    /// column list may follow, given what the tokens before it set up:
+    /// `table_next` (a table name comes next; `Some(true)` when a column
+    /// list may follow it) and `index_on` (in `CREATE INDEX`, before `ON`).
+    /// Updates both for the next token.
+    fn name_at(
+        &self,
+        c: usize,
+        table_next: &mut Option<bool>,
+        index_on: &mut bool,
+    ) -> (bool, bool) {
+        let kind = self.toks[c].kind;
+        let word_like = matches!(
+            kind,
+            TokenKind::Keyword | TokenKind::Identifier | TokenKind::QuotedIdentifier
+        );
+        let (prev, next) = (self.prev_code[c], self.next_code[c]);
+        // `name[c]` is not set yet, so this is the plain word.
+        let w = self.word(c);
+        let (mut name, mut target) = (false, false);
+        if let Some(list) = *table_next {
+            let is_if = |p: Option<usize>| self.word_at(p) == "IF";
+            // `IF [NOT] EXISTS` and the `ON` of `CREATE INDEX ON t` come
+            // before the name.
+            let passes = (w == "IF" && matches!(self.word_at(next), "NOT" | "EXISTS"))
+                || (w == "NOT" && is_if(prev))
+                || (w == "EXISTS"
+                    && (is_if(prev)
+                        || (self.word_at(prev) == "NOT"
+                            && is_if(prev.and_then(|p| self.prev_code[p])))))
+                || (w == "ON" && *index_on);
+            if !passes {
+                *table_next = None;
+                name = word_like;
+                target = word_like && list;
+            }
+        }
+        if self.is_punct(prev, ".") || self.is_punct(next, ".") {
+            name = true;
+            let before_dot = prev.and_then(|p| self.prev_code[p]);
+            target |= self.is_punct(prev, ".") && before_dot.is_some_and(|b| self.target[b]);
+        }
+        if kind == TokenKind::Keyword {
+            if self.word_at(prev) == "AS" && !AFTER_AS.contains(&w) {
+                name = true;
+            }
+            if self.is_punct(next, "(") {
+                if w == "VALUES" {
+                    name |= prev.is_some_and(|p| self.toks[p].kind == TokenKind::Operator);
+                } else if !PAREN_KEYWORDS.contains(&w) {
+                    name = true;
+                }
+            }
+        }
+        if kind == TokenKind::Keyword && !name {
+            match w {
+                "FROM" if self.word_at(prev) != "DISTINCT" => *table_next = Some(false),
+                "JOIN" => *table_next = Some(false),
+                "UPDATE" if !NOT_UPDATE_STATEMENT.contains(&self.word_at(prev)) => {
+                    *table_next = Some(false)
+                }
+                "INTO" | "TABLE" | "REFERENCES" | "VIEW" => *table_next = Some(true),
+                "INDEX" => {
+                    *table_next = Some(true);
+                    *index_on = true;
+                }
+                "ON" if *index_on => {
+                    *table_next = Some(true);
+                    *index_on = false;
+                }
+                _ => {}
+            }
+        }
+        (name && kind == TokenKind::Keyword, target)
+    }
+
+    /// Links each `(`/`[` to its closer and each `CASE` to its `END`, for
+    /// the tokens before `end`. Unmatched ones stay `None`.
+    fn match_groups(&mut self, end: usize) {
+        let mut stack: Vec<usize> = Vec::new();
+        for i in 0..end {
+            if !self.is_code(i) {
+                continue;
+            }
+            let is_punct = self.toks[i].kind == TokenKind::Punct;
+            match (is_punct, self.text(i)) {
+                (true, "(" | "[") => stack.push(i),
+                (true, ")" | "]") => {
+                    let opener = if self.text(i) == ")" { "(" } else { "[" };
+                    let found = stack.iter().rposition(|&o| {
+                        self.toks[o].kind == TokenKind::Punct && self.text(o) == opener
+                    });
+                    if let Some(at) = found {
+                        self.close[stack[at]] = Some(i);
+                        stack.truncate(at);
+                    }
+                }
+                _ => match self.word(i) {
+                    "CASE" if self.toks[i].kind == TokenKind::Keyword => stack.push(i),
+                    "END" if self.toks[i].kind == TokenKind::Keyword => {
+                        if let Some(&top) = stack.last() {
+                            if self.word(top) == "CASE" {
+                                self.close[top] = Some(i);
+                                stack.pop();
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+            }
+        }
+    }
+
+    /// Marks function names: a name right before `(` that no column list
+    /// follows, and `CAST(`/`ROW(`.
+    fn functions(&mut self) {
+        for c in 0..self.toks.len() {
+            if !self.is_punct(self.next_code[c], "(") {
+                continue;
+            }
+            self.func[c] = match self.toks[c].kind {
+                TokenKind::Identifier | TokenKind::QuotedIdentifier => !self.target[c],
+                TokenKind::Keyword => {
+                    (self.name[c] && !self.target[c]) || matches!(self.word(c), "CAST" | "ROW")
+                }
+                _ => false,
+            };
+        }
+    }
+
+    /// Whether an operator `b` right after operator `a` (no space between)
+    /// is a separate operator, so a space may go between them: a binary
+    /// operator followed by a sign, a MySQL `@variable` or a `?` parameter.
+    /// Anything else stays glued, since PostgreSQL reads a run of operator
+    /// characters as one operator (`<->`, `@>`, `?|`, `|/`) and the lexer
+    /// splits some of them.
+    fn splittable(&self, a: &str, b: &str) -> bool {
+        BINARY.contains(&a)
+            && (matches!(b, "-" | "+")
+                || (b == "@" && self.dialect == Dialect::Mysql)
+                || (b == "?" && self.dialect != Dialect::Postgres))
+    }
+
+    /// Marks unary and spaced binary operators.
+    fn operators(&mut self) {
+        let n = self.toks.len();
+        let is_op = |s: &Self, i: usize| s.toks[i].kind == TokenKind::Operator;
+        // Operators glued to an operator before them that must stay glued.
+        let glued: Vec<bool> = (0..n)
+            .map(|i| {
+                i > 0
+                    && is_op(self, i)
+                    && is_op(self, i - 1)
+                    && !self.toks[i].ws_before
+                    && !self.splittable(self.text(i - 1), self.text(i))
+            })
+            .collect();
+        for i in 0..n {
+            if !is_op(self, i) || glued[i] || glued.get(i + 1).copied().unwrap_or(false) {
+                continue;
+            }
+            let text = self.text(i);
+            let prev = self.prev_code[i];
+            let after_operand = prev.is_some_and(|p| {
+                let t = &self.toks[p];
+                match t.kind {
+                    TokenKind::Operator | TokenKind::Semicolon => false,
+                    TokenKind::Punct => matches!(self.text(p), ")" | "]"),
+                    TokenKind::Keyword => self.name[p] || VALUE_KEYWORDS.contains(&self.word(p)),
+                    _ => true,
+                }
+            });
+            if UNARY.contains(&text) && !after_operand {
+                self.unary[i] = true;
+            } else if BINARY.contains(&text) {
+                self.binary[i] = true;
+            }
+        }
+    }
+
+    /// Fills [`Tok::space`], [`Tok::break_before`], [`Tok::own_line`] and
+    /// [`Tok::recase`].
+    fn spacing(&mut self) {
+        let n = self.toks.len();
+        for i in 0..n {
+            let t = self.toks[i];
+            let alone_after = i + 1 == n || self.toks[i + 1].newline_before;
+            self.toks[i].own_line =
+                t.kind == TokenKind::Comment && t.newline_before && (t.line_comment || alone_after);
+            self.toks[i].recase = t.kind == TokenKind::Keyword && !self.name[i];
+        }
+        for i in 1..n {
+            let (a, b) = (self.toks[i - 1], self.toks[i]);
+            let space = self.space_between(i - 1, i);
+            self.toks[i].space = space || !self.glue_safe(i - 1, i);
+            self.toks[i].break_before = a.line_comment
+                || a.own_line
+                || b.own_line
+                || (a.kind == TokenKind::String && b.kind == TokenKind::String && b.newline_before);
+        }
+    }
+
+    /// Whether a space goes between adjacent tokens `a` and `b = a + 1` on
+    /// a line (design §6.6.1).
+    fn space_between(&self, a: usize, b: usize) -> bool {
+        use TokenKind as K;
+        let (ta, tb) = (&self.toks[a], &self.toks[b]);
+        let (xa, xb) = (self.text(a), self.text(b));
+        let punct = |t: &Tok, x: &str, set: &[&str]| t.kind == K::Punct && set.contains(&x);
+        if tb.kind == K::Comment {
+            return !punct(ta, xa, &["(", "["]);
+        }
+        if ta.kind == K::Comment {
+            return !(tb.kind == K::Semicolon || punct(tb, xb, &[",", ")", "]"]));
+        }
+        if tb.kind == K::Semicolon || punct(tb, xb, &[","]) {
+            return false;
+        }
+        if punct(ta, xa, &["(", "["]) || punct(tb, xb, &[")", "]"]) {
+            return false;
+        }
+        if punct(ta, xa, &["."]) || punct(tb, xb, &["."]) {
+            return false;
+        }
+        let op = |t: &Tok, x: &str, s: &str| t.kind == K::Operator && x == s;
+        if op(ta, xa, "::") || op(tb, xb, "::") {
+            return false;
+        }
+        if self.unary[a] {
+            return false;
+        }
+        if punct(tb, xb, &["("]) {
+            return !self.func[a];
+        }
+        if punct(tb, xb, &["["]) {
+            let indexable = matches!(ta.kind, K::Identifier | K::QuotedIdentifier)
+                || punct(ta, xa, &["]", ")"])
+                || (ta.kind == K::Keyword && self.name[a]);
+            return !indexable;
+        }
+        if punct(ta, xa, &[","]) {
+            return true;
+        }
+        let odd = |t: &Tok, x: &str| t.kind == K::Unknown || punct(t, x, &["{", "}"]);
+        if odd(ta, xa) || odd(tb, xb) {
+            return tb.ws_before;
+        }
+        if ta.kind == K::Operator {
+            return self.binary[a] || tb.ws_before;
+        }
+        if tb.kind == K::Operator {
+            return self.binary[b] || self.unary[b] || tb.ws_before;
+        }
+        // A prefix such as `N'…'`, `x'…'` or `_utf8'…'` is part of the
+        // literal.
+        if ta.kind == K::Identifier && tb.kind == K::String {
+            return tb.ws_before;
+        }
+        true
+    }
+
+    /// Whether tokens `a` and `b = a + 1` can touch and still lex as the
+    /// same two tokens (`-` `-` would become a comment, `1` `.5` one
+    /// number, `a` `$1` one name).
+    fn glue_safe(&self, a: usize, b: usize) -> bool {
+        use TokenKind as K;
+        let (ta, tb) = (&self.toks[a], &self.toks[b]);
+        let (xa, xb) = (self.text(a), self.text(b));
+        let word = |k: K| matches!(k, K::Identifier | K::Keyword | K::QuotedIdentifier);
+        // Single-byte punctuation never continues a token nor starts one
+        // with the next byte. A token before `b` is complete (only the last
+        // token of a text can be unterminated).
+        let closed_punct = |t: &Tok, x: &str| {
+            t.kind == K::Semicolon
+                || (t.kind == K::Punct && matches!(x, "(" | ")" | "[" | "]" | ","))
+        };
+        if closed_punct(ta, xa) || closed_punct(tb, xb) {
+            return true;
+        }
+        if ta.kind == K::Punct && xa == "." && !xb.starts_with(|c: char| c.is_ascii_digit()) {
+            return true;
+        }
+        if tb.kind == K::Punct && xb == "." && word(ta.kind) {
+            return true;
+        }
+        if xa == "::" && word(tb.kind) {
+            return true;
+        }
+        if xb == "::" && (word(ta.kind) || matches!(ta.kind, K::Number | K::String)) {
+            return true;
+        }
+        let joined = format!("{xa}{xb}");
+        let lexed = tokenize(&joined, self.dialect);
+        matches!(
+            lexed.as_slice(),
+            [x, y] if x.kind == ta.kind && x.end == xa.len() && y.kind == tb.kind
+        )
+    }
+
+    /// The index after `i` at the same nesting level: past a matched group
+    /// that `i` opens, if it closes before `hi`; `hi` for a `(`/`[` that does
+    /// not (its group runs to `hi`).
+    fn step(&self, i: usize, hi: usize) -> usize {
+        match self.close[i] {
+            Some(c) if c < hi => c + 1,
+            _ if self.opens_group(i) => hi,
+            _ => i + 1,
+        }
+    }
+
+    /// A `(` or `[`, matched or not.
+    fn opens_group(&self, i: usize) -> bool {
+        self.toks[i].kind == TokenKind::Punct && matches!(self.text(i), "(" | "[")
+    }
+
+    /// The top-level code tokens of `lo..hi`.
+    fn top(&self, lo: usize, hi: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut i = lo;
+        while i < hi {
+            if self.is_code(i) {
+                out.push(i);
+            }
+            i = self.step(i, hi);
+        }
+        out
+    }
+
+    /// The end of a head starting at `i` that continues with `words` (any
+    /// of them, any number of times): the index after its last word.
+    fn absorb(&self, i: usize, words: &[&str]) -> usize {
+        let mut end = i + 1;
+        for (j, w) in self.words_after(i) {
+            if !words.contains(&w) {
+                break;
+            }
+            end = j + 1;
+        }
+        end
+    }
+
+    /// The end of a head starting at `i` if the next code word is `w`.
+    fn absorb_one(&self, i: usize, w: &str) -> Option<usize> {
+        let n = self.next_code[i]?;
+        (self.word(n) == w).then_some(n + 1)
+    }
+
+    /// The clause head starting at `i`, if any: its kind and end.
+    /// `first` is the first code token of the clause sequence.
+    fn head_at(&self, i: usize, first: usize, after_delete: bool) -> Option<(ClauseKind, usize)> {
+        use ClauseKind as C;
+        let w = self.word(i);
+        let prev = self.word_at(self.prev_code[i]);
+        let next = self.word_at(self.next_code[i]);
+        let one = i + 1;
+        Some(match w {
+            "WITH" if i == first || prev == "AS" || self.cte_follows(i) => {
+                (C::With, self.absorb(i, &["RECURSIVE"]))
+            }
+            "SELECT" => {
+                let mut end = self.absorb(i, &["DISTINCT", "ALL"]);
+                // `DISTINCT ON (…)` belongs to the head too.
+                let on = self.next_code[end - 1];
+                let open = on.and_then(|o| self.next_code[o]);
+                if self.word(end - 1) == "DISTINCT"
+                    && self.word_at(on) == "ON"
+                    && self.is_punct(open, "(")
+                {
+                    if let Some(c) = open.and_then(|o| self.close[o]) {
+                        end = c + 1;
+                    }
+                }
+                (C::Select, end)
+            }
+            "FROM" if prev != "DISTINCT" => (C::From, one),
+            "WHERE" => (C::Where, one),
+            "GROUP" => (C::GroupBy, self.absorb_one(i, "BY")?),
+            "ORDER" => (C::OrderBy, self.absorb_one(i, "BY")?),
+            "HAVING" => (C::Having, one),
+            "WINDOW" => (C::Window, one),
+            "LIMIT" => (C::Limit, one),
+            "OFFSET" => (C::Offset, one),
+            "FETCH" if matches!(next, "FIRST" | "NEXT") => {
+                (C::Fetch, self.absorb(i, &["FIRST", "NEXT"]))
+            }
+            "UNION" | "INTERSECT" | "EXCEPT" => {
+                (C::SetOperation, self.absorb(i, &["ALL", "DISTINCT"]))
+            }
+            "INSERT" => {
+                let end = self.absorb(i, INSERT_MODIFIERS);
+                (C::Insert, self.absorb_one(end - 1, "INTO").unwrap_or(end))
+            }
+            "REPLACE" if next == "INTO" || i == first => {
+                (C::Insert, self.absorb_one(i, "INTO").unwrap_or(one))
+            }
+            "VALUES"
+                if prev != "DEFAULT"
+                    && !self.prev_code[i]
+                        .is_some_and(|p| self.toks[p].kind == TokenKind::Operator) =>
+            {
+                (C::Values, one)
+            }
+            "UPDATE" if !NOT_UPDATE_STATEMENT.contains(&prev) => (C::Update, one),
+            "SET" => (C::Set, one),
+            "DELETE" if prev != "ON" => {
+                let end = self.absorb(i, DELETE_MODIFIERS);
+                (C::Delete, self.absorb_one(end - 1, "FROM").unwrap_or(end))
+            }
+            "USING" if after_delete => (C::Using, one),
+            "RETURNING" => (C::Returning, one),
+            "ON" if next == "CONFLICT" => (C::OnConflict, self.absorb_one(i, "CONFLICT")?),
+            "ON" if next == "DUPLICATE" => {
+                let mut words = self.words_after(i).skip(1);
+                match (words.next(), words.next()) {
+                    (Some((_, "KEY")), Some((u, "UPDATE"))) => (C::OnDuplicateKeyUpdate, u + 1),
+                    _ => return None,
+                }
+            }
+            "FOR" if matches!(next, "UPDATE" | "SHARE" | "NO" | "KEY") => (
+                C::Locking,
+                self.absorb(i, &["NO", "KEY", "UPDATE", "SHARE"]),
+            ),
+            "TABLE" if i == first => (C::Table, one),
+            "JOIN" | "STRAIGHT_JOIN" => (C::Join, one),
+            _ if JOIN_WORDS.contains(&w) => {
+                let end = self.absorb(i, JOIN_WORDS);
+                (C::Join, self.absorb_one(end - 1, "JOIN")?)
+            }
+            _ => return None,
+        })
+    }
+
+    /// Whether the `WITH` at `i` introduces CTEs (`WITH RECURSIVE`, or
+    /// `WITH name [(columns)] AS`), as in `INSERT INTO t (a) WITH …`, and
+    /// is not `WITH ORDINALITY AS …`, `WITH TIME ZONE`, `WITH ROLLUP`,
+    /// `WITH (options)` and the like.
+    fn cte_follows(&self, i: usize) -> bool {
+        let Some(name) = self.next_code[i] else {
+            return false;
+        };
+        if self.word(name) == "RECURSIVE" {
+            return true;
+        }
+        let word_like = matches!(
+            self.toks[name].kind,
+            TokenKind::Identifier | TokenKind::QuotedIdentifier | TokenKind::Keyword
+        );
+        if !word_like || self.word(name) == "ORDINALITY" {
+            return false;
+        }
+        let mut after = self.next_code[name];
+        if self.is_punct(after, "(") {
+            after = after
+                .and_then(|p| self.close[p])
+                .and_then(|c| self.next_code[c]);
+        }
+        self.word_at(after) == "AS"
+    }
+
+    /// Whether `i` starts the query of a `CREATE … AS SELECT`.
+    fn starts_query(&self, i: usize) -> bool {
+        let w = self.word(i);
+        w == "SELECT"
+            || (matches!(w, "WITH" | "VALUES" | "TABLE") && self.word_at(self.prev_code[i]) == "AS")
+    }
+
+    /// The end of the `CREATE … VIEW | TABLE | INDEX` head at `i`.
+    fn create_head(&self, i: usize) -> usize {
+        self.words_after(i)
+            .find(|(_, w)| matches!(*w, "VIEW" | "TABLE" | "INDEX"))
+            .map_or(i + 1, |(j, _)| j + 1)
+    }
+
+    /// The clauses of `lo..hi`: a statement (with its `shape`) or the body
+    /// of a subquery (`Shape::Query`).
+    fn clauses(&self, lo: usize, hi: usize, shape: Shape) -> Vec<Clause> {
+        let Some(first) = (lo..hi).find(|&i| self.is_code(i)) else {
+            return vec![self.other(lo, hi)];
+        };
+        let mut create = matches!(
+            shape,
+            Shape::CreateView | Shape::CreateTable | Shape::CreateIndex
+        );
+        let mut heads: Vec<(usize, ClauseKind, usize)> = Vec::new();
+        let mut after_delete = false;
+        let mut i = lo;
+        while i < hi {
+            let found = if !self.is_code(i) {
+                None
+            } else if create && i == first {
+                Some((ClauseKind::Create, self.create_head(i)))
+            } else if create && !self.starts_query(i) {
+                None
+            } else {
+                create = false;
+                self.head_at(i, first, after_delete)
+            };
+            match found {
+                Some((kind, end)) => {
+                    after_delete |= kind == ClauseKind::Delete;
+                    heads.push((i, kind, end.min(hi)));
+                    i = end.min(hi);
+                }
+                None => i = self.step(i, hi),
+            }
+        }
+        let mut out = Vec::new();
+        let mut boundary = lo;
+        for (k, &(h, kind, end)) in heads.iter().enumerate() {
+            let mut start = self.leading_comments(boundary, h);
+            if k == 0 {
+                if (lo..start).any(|j| self.is_code(j)) {
+                    out.push(self.other(lo, start));
+                } else {
+                    start = lo;
+                }
+            } else if let Some(prev) = out.last_mut() {
+                let prev: &mut Clause = prev;
+                prev.body = self.body(prev.kind, boundary, start);
+            }
+            out.push(Clause {
+                kind,
+                start,
+                head: h..end,
+                body: Vec::new(),
+            });
+            boundary = end;
+        }
+        match out.last_mut() {
+            Some(last) => last.body = self.body(last.kind, boundary, hi),
+            None => out.push(self.other(lo, hi)),
+        }
+        out
+    }
+
+    /// A clause of tokens before any head.
+    fn other(&self, lo: usize, hi: usize) -> Clause {
+        Clause {
+            kind: ClauseKind::Other,
+            start: lo,
+            head: lo..lo,
+            body: self.seq(lo, hi),
+        }
+    }
+
+    /// The start of a clause whose head is at `h`: the own-line comments
+    /// right before it (not before `boundary`) go with it.
+    fn leading_comments(&self, boundary: usize, h: usize) -> usize {
+        let mut s = h;
+        while s > boundary && self.toks[s - 1].own_line {
+            s -= 1;
+        }
+        s
+    }
+
+    /// The body of a clause of `kind` over `lo..hi`.
+    fn body(&self, kind: ClauseKind, lo: usize, hi: usize) -> Vec<Node> {
+        if kind != ClauseKind::Join {
+            return self.seq(lo, hi);
+        }
+        let on = self
+            .top(lo, hi)
+            .into_iter()
+            .find(|&i| self.toks[i].kind == TokenKind::Keyword && self.word(i) == "ON");
+        let Some(on) = on else {
+            return self.seq(lo, hi);
+        };
+        let start = self.leading_comments(lo, on);
+        let mut nodes = self.seq(lo, start);
+        nodes.push(Node::Clause(Clause {
+            kind: ClauseKind::On,
+            start,
+            head: on..on + 1,
+            body: self.seq(on + 1, hi),
+        }));
+        nodes
+    }
+
+    /// A comma list of `lo..hi`, or a single item.
+    fn seq(&self, lo: usize, hi: usize) -> Vec<Node> {
+        let commas: Vec<usize> = self
+            .top(lo, hi)
+            .into_iter()
+            .filter(|&i| self.is_punct(Some(i), ","))
+            .collect();
+        if commas.is_empty() {
+            return self.item(lo, hi);
+        }
+        let mut items = Vec::with_capacity(commas.len() + 1);
+        let mut s = lo;
+        for c in commas {
+            let mut item = self.item(s, c);
+            item.push(Node::Token(c));
+            items.push(item);
+            s = c + 1;
+        }
+        if s < hi {
+            items.push(self.item(s, hi));
+        }
+        vec![Node::List(items)]
+    }
+
+    /// A condition of `lo..hi` split at its top-level `AND`/`OR`, or plain
+    /// atoms.
+    fn item(&self, lo: usize, hi: usize) -> Vec<Node> {
+        let mut ops = Vec::new();
+        let mut between = false;
+        for i in self.top(lo, hi) {
+            match self.word(i) {
+                "BETWEEN" => between = true,
+                "AND" if between => between = false,
+                "AND" | "OR" if self.toks[i].kind == TokenKind::Keyword => ops.push(i),
+                _ => {}
+            }
+        }
+        if ops.is_empty() {
+            return self.atoms(lo, hi);
+        }
+        let mut parts = Vec::with_capacity(ops.len() + 1);
+        let mut s = lo;
+        for op in ops {
+            parts.push(self.atoms(s, op));
+            s = op;
+        }
+        parts.push(self.atoms(s, hi));
+        vec![Node::Condition(parts)]
+    }
+
+    /// Tokens, parenthesis groups and `CASE` expressions of `lo..hi`.
+    fn atoms(&self, lo: usize, hi: usize) -> Vec<Node> {
+        let mut nodes = Vec::new();
+        let mut i = lo;
+        while i < hi {
+            let close = self.close[i].filter(|&c| c < hi);
+            if self.opens_group(i) {
+                nodes.push(Node::Paren(self.paren(i, close, hi)));
+            } else if let Some(end) = close {
+                nodes.push(Node::Case(self.case(i, end)));
+            } else {
+                nodes.push(Node::Token(i));
+            }
+            i = self.step(i, hi);
+        }
+        nodes
+    }
+
+    /// The group opened at `open`, closed at `close` or running to `hi`.
+    fn paren(&self, open: usize, close: Option<usize>, hi: usize) -> Paren {
+        let end = close.unwrap_or(hi);
+        let first = (open + 1..end).find(|&i| self.is_code(i));
+        let kind = if self.text(open) == "[" {
+            ParenKind::Bracket
+        } else if first.is_some_and(|f| matches!(self.word(f), "SELECT" | "WITH" | "VALUES")) {
+            ParenKind::Subquery
+        } else if self.prev_code[open].is_some_and(|p| self.func[p]) {
+            ParenKind::Call
+        } else {
+            ParenKind::List
+        };
+        let body = if kind == ParenKind::Subquery {
+            self.clauses(open + 1, end, Shape::Query)
+                .into_iter()
+                .map(Node::Clause)
+                .collect()
+        } else {
+            self.seq(open + 1, end)
+        };
+        Paren {
+            kind,
+            open,
+            body,
+            close,
+        }
+    }
+
+    /// The `CASE` at `case` ending at `end`.
+    fn case(&self, case: usize, end: usize) -> Case {
+        let arms: Vec<usize> = self
+            .top(case + 1, end)
+            .into_iter()
+            .filter(|&i| matches!(self.word(i), "WHEN" | "ELSE"))
+            .collect();
+        let operand = self.seq(case + 1, arms.first().copied().unwrap_or(end));
+        let bounds = arms
+            .iter()
+            .copied()
+            .zip(arms.iter().skip(1).copied().chain([end]));
+        let arms = bounds
+            .map(|(a, b)| {
+                let then = (self.word(a) == "WHEN")
+                    .then(|| {
+                        self.top(a + 1, b)
+                            .into_iter()
+                            .find(|&i| self.word(i) == "THEN")
+                    })
+                    .flatten();
+                let mut arm = vec![Node::Token(a)];
+                match then {
+                    Some(t) => {
+                        arm.extend(self.seq(a + 1, t));
+                        arm.push(Node::Token(t));
+                        arm.extend(self.seq(t + 1, b));
+                    }
+                    None => arm.extend(self.seq(a + 1, b)),
+                }
+                arm
+            })
+            .collect();
+        Case {
+            case,
+            operand,
+            arms,
+            end,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(src: &str) -> Option<Statement> {
+        Statement::parse(src, &tokenize(src, Dialect::Postgres), Dialect::Postgres)
+    }
+
+    fn texts<'a>(src: &'a str, s: &Statement, r: Range<usize>) -> Vec<&'a str> {
+        s.tokens[r].iter().map(|t| &src[t.start..t.end]).collect()
+    }
+
+    #[test]
+    fn tree_covers_every_token_in_order() {
+        for src in [
+            "select a, b from t where x = 1 and (y > 2 or z) order by a",
+            "with x as (select 1 from t), y(a) as (values (1)) select * from x \
+             join y on x.a = y.a and y.b between 1 and 2 union all select 2",
+            "select case when a then b when c then d else e end, case x when 1 then 2 end",
+            "-- lead\nselect a /* x */ -- y\n-- own\nfrom t;  -- after",
+            "insert into t (a) select a from (select a from u) s where (a",
+            "create view v as select a from t where a in (select 1) or exists (select 2)",
+            "select f(a, g(b, c)), x[1], (select 1), (1, 2) from t",
+            "select a) from t where b]",
+        ] {
+            let s = parse(src).expect("supported");
+            assert_eq!(s.flatten(), (0..s.tail.start).collect::<Vec<_>>(), "{src}");
+        }
+    }
+
+    #[test]
+    fn clauses_by_head() {
+        let src = "select distinct a from t left outer join u on u.id = t.id \
+                   where a group by a having b window w as () order by a limit 1 \
+                   offset 2 fetch first 1 rows only for update";
+        let s = parse(src).expect("supported");
+        let kinds: Vec<ClauseKind> = s.clauses.iter().map(|c| c.kind).collect();
+        use ClauseKind as C;
+        assert_eq!(
+            kinds,
+            [
+                C::Select,
+                C::From,
+                C::Join,
+                C::Where,
+                C::GroupBy,
+                C::Having,
+                C::Window,
+                C::OrderBy,
+                C::Limit,
+                C::Offset,
+                C::Fetch,
+                C::Locking
+            ]
+        );
+        assert_eq!(
+            texts(src, &s, s.clauses[0].head.clone()),
+            ["select", "distinct"]
+        );
+        assert_eq!(
+            texts(src, &s, s.clauses[2].head.clone()),
+            ["left", "outer", "join"]
+        );
+        // The ON is a nested clause at the end of the join's body.
+        let Some(Node::Clause(on)) = s.clauses[2].body.last() else {
+            panic!("no ON: {:?}", s.clauses[2].body);
+        };
+        assert_eq!(on.kind, C::On);
+
+        let src = "insert or replace into t values (1) on conflict (a) do update set b = 1 \
+                   returning *";
+        let s = parse(src).expect("supported");
+        let kinds: Vec<ClauseKind> = s.clauses.iter().map(|c| c.kind).collect();
+        assert_eq!(
+            kinds,
+            [C::Insert, C::Values, C::OnConflict, C::Set, C::Returning]
+        );
+        assert_eq!(
+            texts(src, &s, s.clauses[0].head.clone()),
+            ["insert", "or", "replace", "into"]
+        );
+
+        let src = "delete from t using u where a; ";
+        let s = parse(src).expect("supported");
+        let kinds: Vec<ClauseKind> = s.clauses.iter().map(|c| c.kind).collect();
+        assert_eq!(kinds, [C::Delete, C::Using, C::Where]);
+        assert_eq!(texts(src, &s, s.tail.clone()), [";"]);
+
+        // `CREATE … AS` then the query; nothing else is a head in a CREATE.
+        let src = "create table t (a int references u (id) on delete set null) as select 1";
+        let s = parse(src).expect("supported");
+        let kinds: Vec<ClauseKind> = s.clauses.iter().map(|c| c.kind).collect();
+        assert_eq!(kinds, [C::Create, C::Select]);
+    }
+
+    #[test]
+    fn not_heads() {
+        // FROM after DISTINCT, ORDER BY inside OVER, WITH not first, a name.
+        let src = "select a is distinct from b, sum(x) over (order by y), \
+                   t.from, timestamp(3) with time zone 'x' \
+                   from unnest(a) with ordinality as u(x, n) group by a with rollup";
+        let s = parse(src).expect("supported");
+        let kinds: Vec<ClauseKind> = s.clauses.iter().map(|c| c.kind).collect();
+        assert_eq!(
+            kinds,
+            [ClauseKind::Select, ClauseKind::From, ClauseKind::GroupBy]
+        );
+    }
+
+    #[test]
+    fn lists_conditions_parens_and_case() {
+        let src = "select f(a, b), (select 1), (1, 2), x[1] from t \
+                   where a between 1 and 2 and (b or c) and case when d and e then 1 end = 1";
+        let s = parse(src).expect("supported");
+        let Node::List(items) = &s.clauses[0].body[0] else {
+            panic!("select list: {:?}", s.clauses[0].body);
+        };
+        assert_eq!(items.len(), 4);
+        let kind_of = |item: &[Node]| match item.iter().find(|n| matches!(n, Node::Paren(_))) {
+            Some(Node::Paren(p)) => p.kind,
+            _ => panic!("no paren in {item:?}"),
+        };
+        assert_eq!(kind_of(&items[0]), ParenKind::Call);
+        assert_eq!(kind_of(&items[1]), ParenKind::Subquery);
+        assert_eq!(kind_of(&items[2]), ParenKind::List);
+        assert_eq!(kind_of(&items[3]), ParenKind::Bracket);
+        // Every item but the last ends with its comma.
+        assert!(items[..3].iter().all(
+            |i| matches!(i.last(), Some(Node::Token(c)) if texts(src, &s, *c..*c + 1) == [","])
+        ));
+        // WHERE: three parts (the BETWEEN's AND does not split, nor the
+        // AND inside the parens or the CASE).
+        let Node::Condition(parts) = &s.clauses[2].body[0] else {
+            panic!("condition: {:?}", s.clauses[2].body);
+        };
+        assert_eq!(parts.len(), 3);
+        let Some(Node::Case(case)) = parts[2].iter().find(|n| matches!(n, Node::Case(_))) else {
+            panic!("no case in {:?}", parts[2]);
+        };
+        assert_eq!(case.arms.len(), 1);
+        assert!(case.operand.is_empty());
+    }
+
+    #[test]
+    fn leading_comment_goes_with_the_clause() {
+        let src = "select a -- trailing\n-- own\nfrom t";
+        let s = parse(src).expect("supported");
+        let from = &s.clauses[1];
+        assert_eq!(
+            texts(src, &s, from.start..from.head.end),
+            ["-- own", "from"]
+        );
+    }
+
+    #[test]
+    fn unsupported_is_none() {
+        for src in [
+            "alter table t add x int",
+            "create function f() returns int",
+            "grant select on t to u",
+            "-- only a comment",
+            "begin",
+            "create or something view v as select 1",
+        ] {
+            assert!(parse(src).is_none(), "{src}");
+        }
+        for src in [
+            "create or replace materialized view v as select 1",
+            "create temporary table t (a int)",
+            "create unique index i on t (a)",
+            "table t",
+            "replace into t values (1)",
+        ] {
+            assert!(parse(src).is_some(), "{src}");
+        }
+    }
+}

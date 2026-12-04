@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use super::{tokenize, Dialect, TokenKind};
+use super::{tokenize, Dialect, Token, TokenKind};
 use crate::db::types::StatementKind;
 
 /// Splits `src` into statements.
@@ -15,11 +15,18 @@ use crate::db::types::StatementKind;
 /// `;` (e.g. `CREATE TRIGGER ... BEGIN ...; ...; END`) or a blank line is split
 /// into broken pieces. A real parser will handle these in a later milestone.
 pub fn split_statements(src: &str, dialect: Dialect) -> Vec<Range<usize>> {
+    split_tokens(src, &tokenize(src, dialect))
+}
+
+/// [`split_statements`] over tokens already lexed from `src` (all of them,
+/// or a run of whole statements; whitespace included, with offsets into
+/// `src`), so a caller holding the tokens does not lex the text again.
+pub(crate) fn split_tokens(src: &str, tokens: &[Token]) -> Vec<Range<usize>> {
     let mut out = Vec::new();
     // Start and end of the significant span of the current segment.
     let mut span: Option<(usize, usize)> = None;
     let mut has_code = false;
-    for t in tokenize(src, dialect) {
+    for &t in tokens {
         let blank_line = t.kind == TokenKind::Whitespace
             && src[t.start..t.end].bytes().filter(|&b| b == b'\n').count() >= 2;
         if t.kind == TokenKind::Semicolon || blank_line {
