@@ -17,7 +17,7 @@ use databasetui::config::connections::{ConnectionConfig, ConnectionParams, TlsMo
 use databasetui::db::types::*;
 use databasetui::db::worker::*;
 use databasetui::db::{open_session, DbError, Session};
-use databasetui::plan::PlanFormat;
+use databasetui::plan::{PlanFormat, PlanNote};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc as tmpsc;
 
@@ -1559,7 +1559,11 @@ fn analyze_write_is_undone() {
                     .explain(sql, true)
                     .await
                     .unwrap_or_else(|e| panic!("{}: {sql}: {e}", t.name));
-                assert!(raw.analyzed);
+                // MySQL has no tree for a single-table UPDATE: its JSON
+                // estimate comes back instead (see
+                // `single_table_dml_falls_back_to_json`).
+                let estimate_only = product(&t) == Product::Mysql && sql.starts_with("update");
+                assert_eq!(raw.analyzed, !estimate_only, "{}: {sql}", t.name);
                 assert_eq!(s.tx_state(), TxState::Idle, "{}", t.name);
                 assert_eq!(values(&mut s, "it_explain_write").await, ab(false));
                 assert_eq!(log_rows(&mut s, "it_explain_write").await, 0, "{}", t.name);
@@ -1582,6 +1586,52 @@ fn analyze_write_is_undone() {
                 .await
                 .unwrap();
             assert_eq!(log_rows(&mut open(&t).await, "it_explain_write").await, 1);
+        }
+    });
+}
+
+#[test]
+fn single_table_dml_falls_back_to_json() {
+    // MySQL's tree has no single-table UPDATE or DELETE (and on 8.0 no
+    // INSERT ... VALUES): it answers `<not executable by iterator
+    // executor>`, so the JSON estimate is asked for instead. MariaDB has
+    // its own JSON forms and keeps them.
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            explain_table(&t, "it_explain_dml").await;
+            let mut s = open(&t).await;
+            for sql in [
+                "update it_explain_dml set v = 'x' where id = 1",
+                "delete from it_explain_dml where id = 2",
+            ] {
+                for analyze in [false, true] {
+                    let raw = s
+                        .explain(sql, analyze)
+                        .await
+                        .unwrap_or_else(|e| panic!("{}: {sql}: {e}", t.name));
+                    assert_eq!(s.tx_state(), TxState::Idle, "{}", t.name);
+                    assert_eq!(values(&mut s, "it_explain_dml").await, ab(false));
+                    if product(&t) == Product::Mariadb {
+                        assert_eq!(raw.format, PlanFormat::MariadbJson, "{}", t.name);
+                        assert_eq!(raw.analyzed, analyze, "{}", t.name);
+                        continue;
+                    }
+                    assert_eq!(raw.format, PlanFormat::MysqlJson, "{}: {sql}", t.name);
+                    assert!(!raw.analyzed, "{}: {sql}", t.name);
+                    assert!(raw.text.contains("\"query_block\""), "{}", raw.text);
+                    let want = if analyze {
+                        vec![PlanNote::NoAnalyze]
+                    } else {
+                        Vec::new()
+                    };
+                    assert_eq!(raw.notes, want, "{}: {sql}", t.name);
+                    let plan = databasetui::plan::parse(raw);
+                    assert!(plan.notes.contains(&PlanNote::NoTree), "{plan:?}");
+                    assert!(!plan.analyzed);
+                }
+            }
+            assert_eq!(count(&t, "it_explain_dml").await, 2);
         }
     });
 }
@@ -1750,7 +1800,9 @@ fn analyze_write_in_manual_idle() {
                     .explain(sql, true)
                     .await
                     .unwrap_or_else(|e| panic!("{}: {sql}: {e}", t.name));
-                assert!(raw.analyzed);
+                // MySQL's single-table UPDATE gets the JSON estimate.
+                let estimate_only = product(&t) == Product::Mysql && sql.starts_with("update");
+                assert_eq!(raw.analyzed, !estimate_only, "{}: {sql}", t.name);
                 assert_eq!(s.tx_state(), TxState::Idle, "{}", t.name);
                 // The server transaction the savepoint started is ended too
                 // (rolling back to a savepoint frees its locks, so only the

@@ -602,7 +602,8 @@ fn may_return_rows(sql: &str, kind: StatementKind) -> bool {
 /// [`PlanNote::NoAnalyze`]. Older servers (or a version that cannot be
 /// read) only have `EXPLAIN FORMAT=JSON`, shown as text
 /// ([`PlanNote::NoTree`]). MariaDB: `EXPLAIN FORMAT=JSON`, and `ANALYZE
-/// FORMAT=JSON`.
+/// FORMAT=JSON`. A statement the MySQL tree cannot show gets the JSON form
+/// afterwards, in the session's `explain`.
 pub fn explain_form(version: &ServerVersion, analyze: bool) -> (String, PlanFormat, Vec<PlanNote>) {
     let no_analyze = || {
         if analyze {
@@ -615,7 +616,7 @@ pub fn explain_form(version: &ServerVersion, analyze: bool) -> (String, PlanForm
         (Product::Mariadb, _) if analyze => {
             ("ANALYZE FORMAT=JSON ", PlanFormat::MariadbJson, Vec::new())
         }
-        (Product::Mariadb, _) => ("EXPLAIN FORMAT=JSON ", PlanFormat::MariadbJson, Vec::new()),
+        (Product::Mariadb, _) => (JSON_PREFIX, PlanFormat::MariadbJson, Vec::new()),
         (_, Some(v)) if v >= (8, 0, 18) && analyze => {
             ("EXPLAIN ANALYZE ", PlanFormat::MysqlTree, Vec::new())
         }
@@ -625,10 +626,41 @@ pub fn explain_form(version: &ServerVersion, analyze: bool) -> (String, PlanForm
         _ => {
             let mut notes = no_analyze();
             notes.push(PlanNote::NoTree);
-            ("EXPLAIN FORMAT=JSON ", PlanFormat::MysqlJson, notes)
+            (JSON_PREFIX, PlanFormat::MysqlJson, notes)
         }
     };
     (prefix.to_string(), format, notes)
+}
+
+/// The prefix of MySQL's `EXPLAIN FORMAT=JSON`: on servers without the
+/// tree, and for statements the tree cannot show (see
+/// [`tree_unavailable`]). It holds no line break, as every prefix of
+/// [`explain_form`].
+const JSON_PREFIX: &str = "EXPLAIN FORMAT=JSON ";
+
+/// What MySQL answers, in place of a tree, to `EXPLAIN FORMAT=TREE` and
+/// `EXPLAIN ANALYZE` of a statement its iterator executor does not run
+/// (single-table `UPDATE` and `DELETE`, and on 8.0 `INSERT ... VALUES`).
+const NOT_EXECUTABLE: &str = "<not executable by iterator executor>";
+
+/// Whether tree text `text` is only [`NOT_EXECUTABLE`] (8.0), or that
+/// message as a node (`-> ` before it, 8.4): the server ran nothing and
+/// has no tree for the statement, but `EXPLAIN FORMAT=JSON` has its plan.
+fn tree_unavailable(text: &str) -> bool {
+    let text = text.trim();
+    text.strip_prefix("->").unwrap_or(text).trim() == NOT_EXECUTABLE
+}
+
+/// The notes of the JSON plan asked for when the tree was unavailable:
+/// `notes` of the tree form plus [`PlanNote::NoAnalyze`] when ANALYZE was
+/// asked for (the JSON form measures nothing). [`PlanNote::NoTree`] is
+/// added by [`crate::plan::parse`].
+fn json_fallback_notes(notes: &[PlanNote], analyze: bool) -> Vec<PlanNote> {
+    let mut notes = notes.to_vec();
+    if analyze && !notes.contains(&PlanNote::NoAnalyze) {
+        notes.push(PlanNote::NoAnalyze);
+    }
+    notes
 }
 
 /// Runs EXPLAIN statement `sql` and returns its output: the text of each
@@ -1210,7 +1242,12 @@ impl Session for MySqlSession {
     /// the `dbtui_explain` savepoint otherwise. Non-transactional tables
     /// (MyISAM, MEMORY) are not undone.
     ///
-    /// The prefix holds no line break, so the `at line N` of an error is
+    /// A tree the server cannot build for the statement
+    /// ([`tree_unavailable`]: it ran nothing) is replaced, inside the same
+    /// wrapper, by `EXPLAIN FORMAT=JSON`: the estimate, never measured
+    /// ([`PlanNote::NoAnalyze`] when ANALYZE was asked for).
+    ///
+    /// Every prefix holds no line break, so the `at line N` of an error is
     /// line `N` of `sql`.
     async fn explain(&mut self, sql: &str, analyze: bool) -> Result<RawPlan, DbError> {
         if net::several_statements(sql, Dialect::Mysql) {
@@ -1223,22 +1260,33 @@ impl Session for MySqlSession {
         let analyzed = analyze && !notes.contains(&PlanNote::NoAnalyze);
         let undo = self.explain_begin().await?;
         let wrapped = format!("{prefix}{sql}");
-        let res = plan_text(&mut self.conn, &wrapped)
-            .await
-            .map_err(|e| self.map_err(e, sql));
-        let text = self.explain_end(undo, res).await?;
+        let res = match plan_text(&mut self.conn, &wrapped).await {
+            Ok(text) if format == PlanFormat::MysqlTree && tree_unavailable(&text) => {
+                plan_text(&mut self.conn, &format!("{JSON_PREFIX}{sql}"))
+                    .await
+                    .map(|text| RawPlan {
+                        format: PlanFormat::MysqlJson,
+                        text,
+                        analyzed: false,
+                        notes: json_fallback_notes(&notes, analyze),
+                    })
+            }
+            res => res.map(|text| RawPlan {
+                format,
+                text,
+                analyzed,
+                notes,
+            }),
+        }
+        .map_err(|e| self.map_err(e, sql));
+        let plan = self.explain_end(undo, res).await?;
         // A cancel the server answered without an error (MySQL ends a
         // killed EXPLAIN ANALYZE early and returns the partial plan) is
         // still the user's cancel.
         if self.cancel_requested.load(Ordering::SeqCst) {
             return Err(DbError::Cancelled);
         }
-        Ok(RawPlan {
-            format,
-            text,
-            analyzed,
-            notes,
-        })
+        Ok(plan)
     }
 
     fn cancel_handle(&self) -> CancelHandle {
@@ -1483,6 +1531,39 @@ mod tests {
             form(&maria, true),
             (s("ANALYZE FORMAT=JSON "), MariadbJson, vec![])
         );
+    }
+
+    #[test]
+    fn tree_unavailable_detects_both_forms() {
+        // 8.0 answers without the arrow, 8.4 with it; both end in a
+        // line break.
+        assert!(tree_unavailable("<not executable by iterator executor>\n"));
+        assert!(tree_unavailable(
+            "-> <not executable by iterator executor>\n"
+        ));
+        assert!(tree_unavailable("  <not executable by iterator executor>"));
+        // A real tree, or the message inside a longer plan, is not it.
+        assert!(!tree_unavailable(
+            "-> Insert into t\n    -> Rows fetched before execution\n"
+        ));
+        assert!(!tree_unavailable(
+            "-> Filter: (t.v = '<not executable by iterator executor>')\n    -> Table scan on t"
+        ));
+        assert!(!tree_unavailable(""));
+        // The fallback's prefix keeps `at line N` on line `N` of the
+        // statement.
+        assert!(!JSON_PREFIX.contains('\n'));
+    }
+
+    #[test]
+    fn json_fallback_adds_no_analyze_once() {
+        use PlanNote::{NoAnalyze, NoTree};
+        assert_eq!(json_fallback_notes(&[], false), vec![]);
+        assert_eq!(json_fallback_notes(&[], true), vec![NoAnalyze]);
+        // Already there (8.0.16 and 8.0.17): not twice.
+        assert_eq!(json_fallback_notes(&[NoAnalyze], true), vec![NoAnalyze]);
+        // NoTree is added by `plan::parse`, not here.
+        assert!(!json_fallback_notes(&[], true).contains(&NoTree));
     }
 
     #[test]
