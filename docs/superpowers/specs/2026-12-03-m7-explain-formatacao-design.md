@@ -776,9 +776,18 @@ README valem sobre o texto das seções anteriores.
   entre `START TRANSACTION` e o savepoint, para nunca confirmar o trabalho do usuário (por
   exemplo depois de um `CALL`, que o rastreador não acompanha). Comentários executáveis
   (`/*! … */`) são recusados, e texto com vários statements é recusado (`Unsupported`).
-- O `EXPLAIN ANALYZE` do MySQL 8.0 não executa `INSERT`, `UPDATE` e `DELETE` de uma
-  tabela só (o servidor responde `<not executable by iterator executor>`): a aba mostra o
-  texto com a nota de plano ilegível (pendência no arquivo de follow-ups).
+- O MySQL não tem árvore para `UPDATE` e `DELETE` de uma tabela só (8.0 e 8.4) nem para
+  `INSERT … VALUES` (8.0): o `EXPLAIN FORMAT=TREE` e o `EXPLAIN ANALYZE` respondem
+  `<not executable by iterator executor>` (no 8.4 como um nó `-> …`) sem executar nada.
+  O driver reconhece esse texto e, dentro do mesmo invólucro desfeito, pede
+  `EXPLAIN FORMAT=JSON` do statement: devolve `MysqlJson`, `analyzed: false` e
+  `PlanNote::NoAnalyze` quando o ANALYZE foi pedido (o `parse` acrescenta `NoTree`). O
+  MariaDB tem o próprio caminho e não muda. A nota `NoTree` passou a dizer "sem árvore
+  para este statement: só o texto", verdade nos dois casos (versão antiga e statement sem
+  árvore). Mudança de comportamento da revisão final.
+- O título da aba Plan diz `ANALYZE desfeito` quando o statement rodou, mesmo que a
+  árvore não traga números medidos (`ANALYZE` do MariaDB e `EXPLAIN ANALYZE` do MySQL 8.4
+  de um `INSERT … VALUES`): vale `plan.analyzed || raw.analyzed`.
 
 **Lexer e cache de tokens (seção 6.8)**
 
@@ -842,6 +851,15 @@ README valem sobre o texto das seções anteriores.
   snippet antes de editar; o desfazer restaura o cursor. Uma seleção que termina na
   coluna 0 de uma linha não toca essa linha. Se nenhum statement foi formatado, nada é
   aplicado (a mensagem diz "nada a formatar" ou "já está formatado").
+- Formatar um trecho (seleção, `==`, `=ip`, `=j`, `<leader>f` no visual) cuja primeira
+  linha começa dentro de uma string, identificador entre aspas, comentário ou corpo `$$`
+  é **recusado**: nada muda, nenhum passo de undo é criado e a barra de status diz "a
+  seleção começa dentro de uma string ou comentário: nada foi formatado". Lido do zero a
+  partir dali, o interior do literal seria tomado por SQL e reescrito, o que fere a regra
+  de que formatar nunca muda tokens (§6.6.4); o trecho não é alargado. O estado vem do
+  cache de tokens (`TokenCache::line_start_state`). Só a primeira linha conta: um trecho
+  que termina dentro de um literal aberto o mantém como um token verbatim. O arquivo
+  inteiro não é afetado. Mudança de comportamento da revisão final.
 - O cursor depois do `=` do vim **fica onde estava** (sobre o mesmo token, como na
   formatação do app), em vez de ir para o começo do intervalo como no vim. `<leader>f`,
   `<leader>e` e `<leader>E` não são mudanças para o `.`; só o `=` é. `3==` na última

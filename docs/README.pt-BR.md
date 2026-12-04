@@ -773,7 +773,10 @@ estendida a linhas inteiras). `Alt+Shift+F` faz o mesmo: o `Ctrl+Alt+L` é o ata
 bloqueio de tela de vários desktops Linux (KDE, Xfce, Cinnamon), que o capturam antes de o
 terminal ver. Também está na paleta de comandos. No vim, `<Space>f` formata o arquivo ou a
 seleção visual e `=` é um operador (`=ip`, `==`, `=G`, `=` no visual; veja Modo vim). A
-formatação inteira é um único passo de undo e o cursor fica sobre o mesmo token.
+formatação inteira é um único passo de undo e o cursor fica sobre o mesmo token. Linhas cuja
+primeira começa dentro de uma string, nome entre aspas, comentário ou corpo `$$` não são
+formatadas (a barra de status avisa): lido dali, o interior desse literal seria tomado por
+SQL. Um trecho que termina dentro de um deles o mantém inteiro.
 
 O layout é compacto: cada cláusula (`SELECT`, `FROM`, `JOIN`, `WHERE`, `GROUP BY`, …) começa
 uma linha, o conteúdo fica nela quando cabe em `max_line_length` e, senão, uma lista quebra
@@ -791,7 +794,9 @@ ORDER BY total DESC;
 
 O formatador só muda espaços e a caixa das palavras-chave; todo resultado é conferido contra
 a entrada (os mesmos tokens, na mesma ordem) e um statement que não passa fica como estava.
-Nomes (tabelas, colunas, funções, tipos) nunca mudam de caixa. Ele formata `SELECT`, `WITH`,
+Nomes (tabelas, colunas, funções, tipos) mantêm a caixa onde são nomes; um nome sem aspas
+que também é palavra-chave (`ORDER BY current`, `SET skip = 1`) pode mudar de caixa, o que
+não muda seu sentido (nomes sem aspas ignoram a caixa). Ele formata `SELECT`, `WITH`,
 `VALUES`, `TABLE`, `INSERT`, `REPLACE`, `UPDATE`, `DELETE`, `CREATE VIEW`, `CREATE TABLE` e
 `CREATE INDEX`; qualquer outro statement (`ALTER`, `CREATE FUNCTION`, o corpo de um
 `CREATE TRIGGER … BEGIN … END`, `DO`, `SET`, `GRANT`, …) fica exatamente como estava, e a
@@ -1098,10 +1103,11 @@ lidas de novo quando o "Salvar como" dá nome a um console.
   terminal; veja as notas sobre o clipboard acima.
 - O `trim_trailing_whitespace` do `.editorconfig` também apara dentro de literais de
   string SQL de várias linhas.
-- O `EXPLAIN ANALYZE` no MySQL 8.0 não executa um `INSERT`, `UPDATE` ou `DELETE` de uma
-  tabela só (o servidor responde `<not executable by iterator executor>`, mostrado como
-  texto bruto com uma nota); só o `SELECT` e o `UPDATE` / `DELETE` de várias tabelas. O
-  MariaDB os executa. O dbtui mostra o que o servidor devolve.
+- O MySQL não tem árvore para um `UPDATE` ou `DELETE` de uma tabela só (8.0 e 8.4) nem
+  para um `INSERT … VALUES` (8.0): o `EXPLAIN FORMAT=TREE` e o `EXPLAIN ANALYZE` respondem
+  `<not executable by iterator executor>` sem executá-lo. O dbtui então pede o
+  `EXPLAIN FORMAT=JSON` e mostra essa estimativa como texto bruto, com uma nota (o `Alt+E`
+  acrescenta que o banco não mede). O MariaDB os executa sob `ANALYZE` (desfeito).
 - O plano TREE do MySQL é lido de texto: uma operação que o dbtui não conhece continua
   sendo um nó, mas sem o objeto; o texto bruto sempre tem tudo. As linhas reais do MySQL
   são médias por loop e podem aparecer com fração.

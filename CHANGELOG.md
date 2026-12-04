@@ -189,6 +189,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     (`FORMAT=TREE`, `EXPLAIN ANALYZE`; raw JSON before 8.0.16), MariaDB 10.6+
     (`FORMAT=JSON`, `ANALYZE FORMAT=JSON`) and SQLite (`EXPLAIN QUERY PLAN`, no ANALYZE).
     The converters never fail: a plan they cannot read shows its raw text with a note.
+    A MySQL statement the tree cannot show (a single-table `UPDATE` or `DELETE`, and on
+    8.0 an `INSERT … VALUES`, answered with `<not executable by iterator executor>`) gets
+    its `EXPLAIN FORMAT=JSON` estimate instead.
   - `EXPLAIN ANALYZE` always rolls back, on success, on an error and on `F9`: inside its own
     transaction or, when the tab has one open, inside the `dbtui_explain` savepoint. It asks
     before running anything that is not a read-only `SELECT` (and warns that MyISAM and
@@ -202,9 +205,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     the selected lines, honors `.editorconfig` (`indent_style`, `indent_size`, `tab_width`,
     `max_line_length`), is one undo step and keeps the cursor on its token. A token guard
     checks every statement, so only whitespace and keyword case change; unsupported
-    statements and compound `BEGIN … END` bodies stay as they were. New `[format]` in
-    `config.toml`: `keyword_case` (`upper` by default), `lines_between_statements` and
-    `max_line_length` (120 by default).
+    statements and compound `BEGIN … END` bodies stay as they were. Lines whose first one
+    starts inside a string or comment are not formatted (the status bar says so). New
+    `[format]` in `config.toml`: `keyword_case` (`upper` by default),
+    `lines_between_statements` and `max_line_length` (120 by default).
   - An incremental per-line token cache (`editor::tokens::TokenCache`) over a resumable
     lexer (`tokenize_from`): highlighting, "statement under the cursor" and completion no
     longer tokenize the whole buffer on every key. A key in a 10,000-line (1 MB) file takes

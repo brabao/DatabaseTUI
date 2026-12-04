@@ -763,7 +763,10 @@ extended to whole lines). `Alt+Shift+F` does the same: `Ctrl+Alt+L` is the scree
 shortcut of several Linux desktops (KDE, Xfce, Cinnamon), which swallow it before the
 terminal sees it. It is also in the command palette. With vim, `<Space>f` formats the file
 or the visual selection and `=` is an operator (`=ip`, `==`, `=G`, visual `=`; see Vim mode).
-The whole format is one undo step and the cursor stays on the same token.
+The whole format is one undo step and the cursor stays on the same token. Lines whose first
+one starts inside a string, quoted name, comment or `$$` body are not formatted (the status
+bar says so): read from there, the inside of that literal would be taken for SQL. A range
+that ends inside one keeps it whole.
 
 The layout is compact: each clause (`SELECT`, `FROM`, `JOIN`, `WHERE`, `GROUP BY`, …) starts
 a line, its content stays on that line when it fits in `max_line_length`, and otherwise a
@@ -781,7 +784,9 @@ ORDER BY total DESC;
 
 The formatter changes only whitespace and the case of keywords; every result is checked
 against the input (the same tokens, in the same order) and a statement that does not pass
-stays as it was. Names (tables, columns, functions, types) never change case. It formats
+stays as it was. Names (tables, columns, functions, types) keep their case where they are
+names; an unquoted name that is also a keyword (`ORDER BY current`, `SET skip = 1`) may be
+recased, which does not change its meaning (unquoted names ignore case). It formats
 `SELECT`, `WITH`, `VALUES`, `TABLE`, `INSERT`, `REPLACE`, `UPDATE`, `DELETE`, `CREATE VIEW`,
 `CREATE TABLE` and `CREATE INDEX`; any other statement (`ALTER`, `CREATE FUNCTION`, a
 `CREATE TRIGGER … BEGIN … END` body, `DO`, `SET`, `GRANT`, …) is left exactly as it was, and
@@ -1080,10 +1085,11 @@ settings as a single undo step. The rules are read again when "Save as" gives a 
   see the clipboard notes above.
 - `trim_trailing_whitespace` from `.editorconfig` also trims inside multi-line SQL string
   literals.
-- `EXPLAIN ANALYZE` on MySQL 8.0 does not run a single-table `INSERT`, `UPDATE` or
-  `DELETE` (the server answers `<not executable by iterator executor>`, shown as raw text
-  with a note), only `SELECT` and the multi-table `UPDATE` / `DELETE`. MariaDB runs them.
-  Neither is a plan dbtui can improve on: it shows what the server returns.
+- MySQL has no tree for a single-table `UPDATE` or `DELETE` (8.0 and 8.4) nor for an
+  `INSERT … VALUES` (8.0): `EXPLAIN FORMAT=TREE` and `EXPLAIN ANALYZE` answer
+  `<not executable by iterator executor>` without running it. dbtui then asks for
+  `EXPLAIN FORMAT=JSON` and shows that estimate as raw text, with a note (`Alt+E` adds that
+  the database does not measure it). MariaDB runs them under `ANALYZE` (undone).
 - The MySQL TREE plan is read from text, so an operation dbtui does not know is still a
   node but without its object; the raw text always has everything. MySQL real row counts
   are averages per loop and can show fractions.
