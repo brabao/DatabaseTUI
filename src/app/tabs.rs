@@ -11,6 +11,7 @@ use crate::db::types::{StatementKind, TxMode, TxState};
 use crate::db::worker::{RunKind, SessionCommand, SessionHandle, SessionId, PAGE_SIZE};
 use crate::editor::completion::CompletionState;
 use crate::editor::editorconfig::EditorSettings;
+use crate::editor::tokens::TokenCache;
 use crate::editor::vim::{Vim, VisualSpan};
 use crate::editor::{Buffer, EditorViewState, FindState, Pos, SnippetSession};
 use crate::output::{NewEntry, RunStatus};
@@ -260,8 +261,11 @@ pub struct EditorTab {
     /// which a write failure resets, so saving or closing the tab still
     /// deletes a draft written earlier.
     pub draft_on_disk: bool,
-    /// Scroll and highlighting cache of the editor view.
+    /// Scroll position of the editor view.
     pub view: EditorViewState,
+    /// The buffer's tokens, shared by the highlighting, the statement
+    /// under the cursor and the completion; see [`EditorTab::sync_tokens`].
+    pub tokens: TokenCache,
     /// The find/replace bar, while open.
     pub find: Option<FindState>,
     /// The completion list, while open.
@@ -377,6 +381,7 @@ impl EditorTab {
             draft_version: None,
             draft_on_disk: false,
             view: EditorViewState::default(),
+            tokens: TokenCache::new(),
             find: None,
             completion: None,
             completion_due: None,
@@ -404,6 +409,13 @@ impl EditorTab {
             stale: Vec::new(),
             fetching: false,
         }
+    }
+
+    /// Brings [`EditorTab::tokens`] up to date with the buffer, lexed
+    /// under `dialect` (the connection's): cheap when little changed. Call
+    /// it before drawing the editor and before reading the tokens.
+    pub fn sync_tokens(&mut self, dialect: Dialect) {
+        self.tokens.sync(&self.buffer, dialect);
     }
 
     /// The text F5 runs (before it is split into statements): the visual

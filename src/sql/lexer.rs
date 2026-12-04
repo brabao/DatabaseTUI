@@ -452,7 +452,9 @@ pub fn tokenize(src: &str, dialect: Dialect) -> Vec<Token> {
 /// before the cut, which is a comment only if the byte after it is blank),
 /// and inside whitespace and the bodies of strings, quoted identifiers and
 /// comments. It does not hold inside other tokens: their kind may depend on
-/// bytes after the cut (`sel` is an identifier, `select` a keyword).
+/// bytes after the cut (`sel` is an identifier, `select` a keyword). A
+/// line-start cut is right after the `\n`: the newline belongs to the
+/// earlier piece.
 pub fn tokenize_from(src: &str, dialect: Dialect, state: LexState) -> (Vec<Token>, LexState) {
     let b = src.as_bytes();
     let mysql = dialect == Dialect::Mysql;

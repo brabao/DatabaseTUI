@@ -12,6 +12,7 @@ use crate::app::tabs::ActiveSnippet;
 use crate::app::App;
 use crate::config::settings::Keymap;
 use crate::editor::completion::CompletionState;
+use crate::editor::tokens::TokenCache;
 use crate::editor::vim::Mode;
 use crate::editor::{Buffer, SessionStep, SnippetSession};
 use crate::i18n::{tr, Msg};
@@ -95,15 +96,26 @@ fn severity(s: MetaStatus) -> u8 {
 }
 
 /// The byte range of the statement the cursor at byte `cursor` of `text`
-/// is in. A cursor after the end of a statement, separated from it only
-/// by spaces and comments (no `;`, no blank line), continues it; anywhere
-/// else between statements it starts a new, empty one.
+/// (the statement segments around it, see [`App::analyze_at`]) is in. A
+/// cursor after the end of a statement, separated from it only by spaces
+/// and comments (no `;`, no blank line), continues it; anywhere else
+/// between statements it starts a new, empty one.
 fn statement_range(text: &str, cursor: usize, dialect: Dialect) -> Range<usize> {
     match statement_at(text, cursor, dialect) {
         Some(r) if r.start <= cursor && cursor <= r.end => r,
         Some(r) if r.end < cursor && continues(&text[r.end..cursor], dialect) => r.start..cursor,
         _ => cursor..cursor,
     }
+}
+
+/// The statement segments of `buf` around the byte range `selection`
+/// (see [`TokenCache::segments_around`]; `tokens` synced with `buf`), with
+/// the selection taken out, and the byte offset in `buf` where they start.
+fn statement_window(buf: &Buffer, tokens: &TokenCache, selection: Range<usize>) -> (String, usize) {
+    let window = tokens.segments_around(buf, selection.clone());
+    let mut text = buf.slice_bytes(window.start..selection.start);
+    text.push_str(&buf.slice_bytes(selection.end..window.end));
+    (text, window.start)
 }
 
 /// Whether `gap`, between a statement and the cursor, keeps the cursor in
@@ -519,25 +531,34 @@ impl App {
     /// snippet placeholder) were already typed over, and what `Enter` and
     /// `Tab` would replace, in chars of the buffer (the selection
     /// included).
-    fn analyze_at(&self, tab_id: u64) -> Option<Analyzed> {
-        let tab = self.tabs.get(tab_id)?;
+    ///
+    /// Only the statement segments around the cursor and the selection are
+    /// copied (found with the tab's token cache, synced here), never the
+    /// whole buffer: with the selection taken out they split into the same
+    /// statements as the whole text would, unless taking it out changes
+    /// how the text after it lexes (it held half of a quote or comment),
+    /// when the statement may be cut where the buffer's segment ends.
+    fn analyze_at(&mut self, tab_id: u64) -> Option<Analyzed> {
         let dialect = self.tab_dialect(tab_id).unwrap_or(Dialect::Generic);
+        let tab = self.tabs.get_mut(tab_id)?;
+        tab.sync_tokens(dialect);
         let buf = &tab.buffer;
         let cursor = buf.char_index(buf.cursor());
         let (sel_start, sel_end) = match buf.selection() {
             Some((a, b)) => (buf.char_index(a), buf.char_index(b)),
             None => (cursor, cursor),
         };
-        let cut = buf.byte_offset(buf.pos_at_char(sel_start));
+        let cut_at = buf.byte_offset(buf.pos_at_char(sel_start));
         let cut_end = buf.byte_offset(buf.pos_at_char(sel_end));
-        let mut text = buf.text();
-        text.replace_range(cut..cut_end, "");
+        let (text, start) = statement_window(buf, &tab.tokens, cut_at..cut_end);
+        // From here on, bytes are in `text`, which starts at `start`.
+        let cut = cut_at - start;
         let stmt = statement_range(&text, cut, dialect);
         let context = analyze(&text[stmt.clone()], cut - stmt.start, dialect);
         // Bytes of the statement → chars of the buffer: the same before the
         // selection, shifted past it after (an end at the cursor takes the
-        // selection in).
-        let stmt_char = buf.char_index(buf.pos_at_byte(stmt.start));
+        // selection in). The statement starts at or before the cut.
+        let stmt_char = buf.char_index(buf.pos_at_byte(start + stmt.start));
         let selected = sel_end - sel_start;
         let to_char = |b: usize, end: bool| {
             let b = (stmt.start + b).min(text.len());
@@ -563,7 +584,7 @@ impl App {
     /// for with `Ctrl+Space`), with the state of the metadata behind it:
     /// the worst of the schemas it needs and, for a context that needs
     /// names, of the search path they come from.
-    fn compute_completion(&self, tab_id: u64, manual: bool) -> Option<Computed> {
+    fn compute_completion(&mut self, tab_id: u64, manual: bool) -> Option<Computed> {
         let analyzed = self.analyze_at(tab_id)?;
         let catalog = self.completion_catalog(tab_id);
         let view = catalog
@@ -846,5 +867,79 @@ impl App {
             self.end_snippet(tab_id);
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The statement the old code found in the whole text with the
+    /// selection taken out, as text, and the cut's offset in it.
+    fn whole(text: &str, sel: Range<usize>, d: Dialect) -> (String, usize) {
+        let mut t = text.to_string();
+        t.replace_range(sel.clone(), "");
+        let r = statement_range(&t, sel.start, d);
+        (t[r.clone()].to_string(), sel.start - r.start)
+    }
+
+    fn windowed(
+        buf: &Buffer,
+        cache: &TokenCache,
+        sel: Range<usize>,
+        d: Dialect,
+    ) -> (String, usize) {
+        let (text, start) = statement_window(buf, cache, sel.clone());
+        let cut = sel.start - start;
+        let r = statement_range(&text, cut, d);
+        (text[r.clone()].to_string(), cut - r.start)
+    }
+
+    #[test]
+    fn statement_window_finds_the_whole_text_statement() {
+        let texts = [
+            "select 1;\nselect a, b\n  from t where x = 'y;z' -- c;\n\n\nselect 2",
+            "-- lead\nselect a\n\n  \nfrom t; /* x;\n\n */ select 'q\n\nr' ;; select",
+            "select 1\n\nselect 2\n\n\n\nupdate t set a = $1 where b = $$x;\n\n$$;",
+            "insert into t values (1, 'a''b', `c;`)\n# mysql comment;\nselect 1;\n",
+            "\n\n  select\n\n",
+            "",
+        ];
+        for d in [
+            Dialect::Generic,
+            Dialect::Postgres,
+            Dialect::Mysql,
+            Dialect::Sqlite,
+        ] {
+            for text in texts {
+                let buf = Buffer::from_text(text);
+                let mut cache = TokenCache::new();
+                cache.sync(&buf, d);
+                let cuts: Vec<usize> = (0..=text.len())
+                    .filter(|&i| text.is_char_boundary(i))
+                    .collect();
+                for &a in &cuts {
+                    let want = whole(text, a..a, d);
+                    assert_eq!(
+                        windowed(&buf, &cache, a..a, d),
+                        want,
+                        "{d:?} {text:?} at {a}"
+                    );
+                    // Selections that hold no half of a quote or comment.
+                    for &b in cuts.iter().filter(|&&b| b > a && b <= a + 12) {
+                        let sel = &text[a..b];
+                        if sel.contains(['\'', '"', '`', '$', '-', '#', '/', '*', '\\']) {
+                            continue;
+                        }
+                        let want = whole(text, a..b, d);
+                        assert_eq!(
+                            windowed(&buf, &cache, a..b, d),
+                            want,
+                            "{d:?} {text:?} at {a}..{b}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

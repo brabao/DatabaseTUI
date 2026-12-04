@@ -8,8 +8,15 @@
 //!
 //! Marks ([`Buffer::add_mark`]) are char positions that follow every change
 //! of the text, undo and redo included, without being part of the history.
+//!
+//! The buffer also remembers which lines the last [`CHANGE_RING`] versions
+//! touched ([`Buffer::changed_since`]), so a per-line cache such as the
+//! [`TokenCache`](super::tokens::TokenCache) redoes only those.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
+use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ropey::Rope;
 use unicode_width::UnicodeWidthChar;
@@ -137,6 +144,39 @@ impl StepStart {
     }
 }
 
+/// How many versions [`Buffer::changed_since`] can answer for.
+pub const CHANGE_RING: usize = 64;
+
+/// What changed in a [`Buffer`] since a version, by line; see
+/// [`Buffer::changed_since`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Changed {
+    /// The text is the same.
+    Nothing,
+    /// The lines before this one are the same (same index, same text,
+    /// line break included); this line and later ones may differ.
+    FromLine(usize),
+    /// Unknown: anything may differ.
+    Everything,
+}
+
+/// The lines one text change (one version) touched.
+#[derive(Debug, Clone, Copy)]
+struct Touched {
+    /// The first line the change touched: the lines before it are the same.
+    head: usize,
+    /// How many lines at the end of the text the change left as they were
+    /// (counted from the end, before and after it).
+    tail: usize,
+}
+
+/// Source of [`Buffer::instance`] ids.
+static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(0);
+
+fn new_instance() -> u64 {
+    NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Display width of `c` in cells; control chars count as one cell.
 fn cell_width(c: char) -> usize {
     c.width().unwrap_or(1)
@@ -161,8 +201,10 @@ pub(crate) fn display_col(line: &str, col: usize, tab: usize) -> usize {
 }
 
 /// An editable text buffer.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Buffer {
+    /// Unique among the buffers of the process (clones included).
+    instance: u64,
     rope: Rope,
     cursor: Pos,
     anchor: Option<Pos>,
@@ -187,6 +229,36 @@ pub struct Buffer {
     marks: Vec<Mark>,
     /// Id of the next mark.
     next_mark: u64,
+    /// The lines each of the last [`CHANGE_RING`] versions touched, oldest
+    /// first: the last entry is the change that made `version`.
+    changes: VecDeque<Touched>,
+}
+
+impl Clone for Buffer {
+    /// A copy with its own [`Buffer::instance`]: the two may change apart
+    /// from here, so a cache synced with one must not take the other for it.
+    fn clone(&self) -> Self {
+        Self {
+            instance: new_instance(),
+            rope: self.rope.clone(),
+            cursor: self.cursor,
+            anchor: self.anchor,
+            desired_col: self.desired_col,
+            undo: self.undo.clone(),
+            redo: self.redo.clone(),
+            saved: self.saved,
+            typing_open: self.typing_open,
+            group_depth: self.group_depth,
+            group_started: self.group_started,
+            version: self.version,
+            tab_width: self.tab_width,
+            indent_tabs: self.indent_tabs,
+            indent_size: self.indent_size,
+            marks: self.marks.clone(),
+            next_mark: self.next_mark,
+            changes: self.changes.clone(),
+        }
+    }
 }
 
 impl Default for Buffer {
@@ -211,6 +283,7 @@ impl Buffer {
     /// Creates a buffer holding `text` (cursor at the start, clean state).
     pub fn from_text(text: &str) -> Self {
         Self {
+            instance: new_instance(),
             rope: Rope::from_str(&normalize(text)),
             cursor: Pos::default(),
             anchor: None,
@@ -227,6 +300,7 @@ impl Buffer {
             indent_size: None,
             marks: Vec::new(),
             next_mark: 0,
+            changes: VecDeque::with_capacity(CHANGE_RING),
         }
     }
 
@@ -264,6 +338,42 @@ impl Buffer {
             }
             None => 0,
         }
+    }
+
+    /// Line `i` with its trailing `\n` (the last line has none); empty if
+    /// out of range.
+    pub fn line_with_break(&self, i: usize) -> Cow<'_, str> {
+        self.rope.get_line(i).map_or(Cow::Borrowed(""), Cow::from)
+    }
+
+    /// Byte offset where line `i` starts (clamped to the text).
+    pub fn line_start_byte(&self, i: usize) -> usize {
+        if i >= self.line_count() {
+            self.rope.len_bytes()
+        } else {
+            self.rope.line_to_byte(i)
+        }
+    }
+
+    /// The line holding byte offset `b` (clamped to the text).
+    pub fn line_of_byte(&self, b: usize) -> usize {
+        self.rope.byte_to_line(b.min(self.rope.len_bytes()))
+    }
+
+    /// Number of bytes in the text.
+    pub fn len_bytes(&self) -> usize {
+        self.rope.len_bytes()
+    }
+
+    /// The text of the byte range `r` (clamped to the text); empty when an
+    /// end is not on a char boundary.
+    pub fn slice_bytes(&self, r: Range<usize>) -> String {
+        let len = self.rope.len_bytes();
+        let (a, b) = (r.start.min(len), r.end.min(len));
+        self.rope
+            .get_byte_slice(a.min(b)..b)
+            .map(|s| s.to_string())
+            .unwrap_or_default()
     }
 
     /// Current cursor position.
@@ -438,8 +548,9 @@ impl Buffer {
         if !insert.is_empty() {
             self.rope.insert(at, insert);
         }
-        self.shift_marks(at, remove_len, insert.chars().count());
-        self.version += 1;
+        let inserted = insert.chars().count();
+        self.shift_marks(at, remove_len, inserted);
+        self.record_change(at, inserted);
         let cursor_after = self.pos_at_char(cursor_idx);
         self.cursor = cursor_after;
         self.anchor = None;
@@ -775,8 +886,36 @@ impl Buffer {
         if !insert.is_empty() {
             self.rope.insert(e.at, insert);
         }
-        self.shift_marks(e.at, n, insert.chars().count());
+        let inserted = insert.chars().count();
+        self.shift_marks(e.at, n, inserted);
+        self.record_change(e.at, inserted);
+    }
+
+    /// Counts a new version, made by replacing some chars at char index
+    /// `at` with `inserted` chars (the text already changed), and records
+    /// the lines it touched.
+    fn record_change(&mut self, at: usize, inserted: usize) {
         self.version += 1;
+        let last = self.line_count() - 1;
+        let len = self.rope.len_chars();
+        // The text before `at` and after the inserted chars is unchanged:
+        // so are the lines before `at`'s and after the inserted text's end.
+        let head = self.rope.char_to_line(at.min(len));
+        let end = self.rope.char_to_line((at + inserted).min(len));
+        if self.changes.len() == CHANGE_RING {
+            self.changes.pop_front();
+        }
+        self.changes.push_back(Touched {
+            head,
+            tail: last - end,
+        });
+    }
+
+    /// The changes since `version`, newest first; `None` when they are not
+    /// all known (too old, or a version this buffer has not reached).
+    fn changes_since(&self, version: u64) -> Option<impl Iterator<Item = &Touched>> {
+        let n = usize::try_from(self.version.checked_sub(version)?).ok()?;
+        (n <= self.changes.len()).then(|| self.changes.iter().rev().take(n))
     }
 
     /// Closes any open group and the typing run before undo/redo.
@@ -849,6 +988,48 @@ impl Buffer {
     /// Counter that increments on every text change (including undo/redo).
     pub fn version(&self) -> u64 {
         self.version
+    }
+
+    /// Which lines changed since `version` (an earlier
+    /// [`Buffer::version`] of this buffer): the lowest line any change
+    /// since touched, undo and redo included. Known for the last
+    /// [`CHANGE_RING`] versions; older ones (and versions this buffer has
+    /// not reached) give [`Changed::Everything`].
+    pub fn changed_since(&self, version: u64) -> Changed {
+        if version == self.version {
+            return Changed::Nothing;
+        }
+        match self
+            .changes_since(version)
+            .and_then(|c| c.map(|t| t.head).min())
+        {
+            Some(line) => Changed::FromLine(line),
+            None => Changed::Everything,
+        }
+    }
+
+    /// How many lines at the end of the text no change since `version`
+    /// touched: each is the same, line break included, as the line that
+    /// many from the end of the text at `version`. All of them when nothing
+    /// changed; 0 when [`Buffer::changed_since`] does not know.
+    ///
+    /// With [`Buffer::changed_since`] this bounds the lines that changed
+    /// from both ends, so a cache can tell which old line a later one is
+    /// (its index from the end).
+    pub fn unchanged_tail_since(&self, version: u64) -> usize {
+        if version == self.version {
+            return self.line_count();
+        }
+        self.changes_since(version)
+            .and_then(|c| c.map(|t| t.tail).min())
+            .unwrap_or(0)
+    }
+
+    /// Identifies this buffer among all the buffers of the process; a
+    /// clone gets its own. With [`Buffer::version`] it tells a cache
+    /// whether it was made for this text.
+    pub fn instance(&self) -> u64 {
+        self.instance
     }
 }
 
@@ -1030,6 +1211,54 @@ mod tests {
         let v2 = b.version();
         b.move_cursor(Motion::Right, false);
         assert_eq!(b.version(), v2);
+    }
+
+    #[test]
+    fn changed_since_reports_lowest_line() {
+        let text = (0..10).map(|i| format!("l{i}")).collect::<Vec<_>>();
+        let mut b = Buffer::from_text(&text.join("\n"));
+        let v = b.version();
+        assert_eq!(b.changed_since(v), Changed::Nothing);
+        b.set_cursor(p(5, 1));
+        b.insert_str("x");
+        assert_eq!(b.changed_since(v), Changed::FromLine(5));
+        b.set_cursor(p(2, 0));
+        b.newline();
+        assert_eq!(b.changed_since(v), Changed::FromLine(2));
+        // A later version only sees what changed after it.
+        let w = b.version();
+        assert_eq!(b.changed_since(w), Changed::Nothing);
+        // Undo and redo count as changes too.
+        assert!(b.undo());
+        assert_eq!(b.changed_since(w), Changed::FromLine(2));
+        let u = b.version();
+        assert!(b.undo());
+        assert_eq!(b.changed_since(u), Changed::FromLine(5));
+        let r = b.version();
+        assert!(b.redo());
+        assert_eq!(b.changed_since(r), Changed::FromLine(5));
+        // Lines at the end that no change touched, counted from the end.
+        assert_eq!(b.unchanged_tail_since(r), 4);
+        assert_eq!(b.unchanged_tail_since(b.version()), b.line_count());
+        // Past the last 64 versions, or a version from the future: unknown.
+        let old = b.version();
+        for _ in 0..64 {
+            b.set_cursor(p(9, 0));
+            b.insert_str("y");
+        }
+        assert_eq!(b.changed_since(old), Changed::FromLine(9));
+        b.insert_str("y");
+        assert_eq!(b.changed_since(old), Changed::Everything);
+        assert_eq!(b.unchanged_tail_since(old), 0);
+        assert_eq!(b.changed_since(b.version() + 1), Changed::Everything);
+    }
+
+    #[test]
+    fn clones_are_distinct_instances() {
+        let a = Buffer::from_text("x");
+        let b = a.clone();
+        assert_ne!(a.instance(), b.instance());
+        assert_ne!(a.instance(), Buffer::from_text("x").instance());
     }
 
     #[test]
