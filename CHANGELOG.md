@@ -221,6 +221,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The binary is now `databasetui` (was `dbtui`); it accepts `--version` and `--help`. The PostgreSQL
+  `application_name` is `databasetui`. Release builds use thin LTO and are stripped, and no longer
+  contain the fake test driver (`testing` feature).
 - Dates and times use `jiff` instead of the unmaintained `chrono` (RUSTSEC-2026-0543).
 - `F1`–`F4` / `Alt+1`–`Alt+4` show and focus a hidden panel, focus a visible one and hide
   it only when it already has focus.

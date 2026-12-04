@@ -546,7 +546,7 @@ for everyone (`App::dialect_of`). The budget, a key in 10,000 lines in 1 ms, is 
 
 ## SSH tunnels (M5)
 
-A connection with an `ssh` block reaches its database through an SSH tunnel that dbtui
+A connection with an `ssh` block reaches its database through an SSH tunnel that databasetui
 opens itself, on `russh` (no `ssh` binary, except to run a `ProxyCommand`). Everything
 lives under `src/ssh/`.
 

@@ -21,6 +21,7 @@
 //!   dropped, at once on [`Tunnels::shutdown`], and when an SSH connection
 //!   of it ends ([`TunnelLease::lost_reason`] then says why).
 
+#[cfg(any(test, feature = "testing"))]
 mod fake;
 mod serve;
 mod socket;
@@ -753,6 +754,7 @@ impl Manager {
 /// registered by a test for the SSH host (`db::testing::register_fake_ssh`)
 /// takes the place of both, before any I/O.
 async fn run(manager: Weak<Manager>, id: u64, tx: watch::Sender<View>, job: Job) {
+    #[cfg(any(test, feature = "testing"))]
     if let Some((fake, server)) = crate::db::testing::fake_ssh(&job.host) {
         return fake::run(manager, id, tx, job, fake, server).await;
     }

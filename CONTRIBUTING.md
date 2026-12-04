@@ -121,10 +121,10 @@ service and the READMEs together.
 ### Testing the keyring by hand
 
 Unit and app tests never touch the real keyring (they use `MemorySecretStore`). To check
-the real one, start dbtui with a Secret Service running (a desktop session with GNOME
+the real one, start databasetui with a Secret Service running (a desktop session with GNOME
 Keyring or KWallet) or on macOS, save a `keyring` connection with a password, quit and
 start again: running a query must not ask for the password. Without a Secret Service,
-dbtui must warn once that the keyring is unavailable and ask for the password.
+databasetui must warn once that the keyring is unavailable and ask for the password.
 
 ## Code conventions
 

@@ -1,4 +1,4 @@
-//! `dbtui` binary entry point: terminal setup, the main loop and teardown.
+//! `databasetui` binary entry point: terminal setup, the main loop and teardown.
 
 use std::io::{self, Stdout, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,6 +19,7 @@ use crossterm::{cursor, execute};
 use databasetui::app::event::{spawn_input_thread, AppEvent};
 use databasetui::app::ssh::UiPrompter;
 use databasetui::app::{App, Control};
+use databasetui::cli::Cli;
 use databasetui::config::settings::Settings;
 use databasetui::editor::vim::CursorShape;
 use databasetui::i18n;
@@ -59,6 +60,24 @@ const LIBPQ_ENV: [&str; 13] = [
 ];
 
 fn main() -> anyhow::Result<()> {
+    // Before anything touches the disk or the environment.
+    match databasetui::cli::parse(std::env::args().skip(1)) {
+        Ok(Cli::Run) => {}
+        Ok(Cli::Version) => {
+            println!("{}", databasetui::cli::version_text());
+            return Ok(());
+        }
+        Ok(Cli::Help) => {
+            // `--help` only reads the paths; it creates no folder.
+            let paths = AppPaths::locate().ok();
+            println!("{}", databasetui::cli::help_text(paths.as_ref()));
+            return Ok(());
+        }
+        Err(msg) => {
+            eprintln!("{msg}");
+            std::process::exit(2);
+        }
+    }
     // A connection depends only on the saved connection (design §6.3), but
     // sqlx's PostgreSQL options start from these variables and offer no way
     // to clear some of them (PGHOSTADDR, PGSSLCERT, ...). Remove them while

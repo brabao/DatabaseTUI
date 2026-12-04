@@ -1601,10 +1601,10 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
             "Erro ao restaurar a última sessão ({msg}) e ao guardar uma cópia; a sessão não será salva"
         }
         (Locale::En, Msg::InstanceLocked) => {
-            "Another dbtui instance is using this data folder; this window's session and drafts will not be saved"
+            "Another databasetui instance is using this data folder; this window's session and drafts will not be saved"
         }
         (Locale::PtBr, Msg::InstanceLocked) => {
-            "Outra instância do dbtui está usando esta pasta de dados; a sessão e os rascunhos desta janela não serão salvos"
+            "Outra instância do databasetui está usando esta pasta de dados; a sessão e os rascunhos desta janela não serão salvos"
         }
         (Locale::En, Msg::SessionSaveFailed) => "Could not save the session: {msg}",
         (Locale::PtBr, Msg::SessionSaveFailed) => "Erro ao salvar a sessão: {msg}",
@@ -1925,8 +1925,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SshAuthNonInteractive) => "autenticação não interativa: BatchMode yes ou Segredos SSH = nenhum impedem perguntar senha, passphrase ou código",
         (Locale::En, Msg::SshTimedOut) => "timed out after {secs} s",
         (Locale::PtBr, Msg::SshTimedOut) => "tempo esgotado depois de {secs} s",
-        (Locale::En, Msg::SshHostKeyNotSaved) => "the host key could not be saved to {file} ({msg}); it is trusted until dbtui exits",
-        (Locale::PtBr, Msg::SshHostKeyNotSaved) => "não foi possível gravar a chave do host em {file} ({msg}); ela fica confiada até o dbtui fechar",
+        (Locale::En, Msg::SshHostKeyNotSaved) => "the host key could not be saved to {file} ({msg}); it is trusted until databasetui exits",
+        (Locale::PtBr, Msg::SshHostKeyNotSaved) => "não foi possível gravar a chave do host em {file} ({msg}); ela fica confiada até o databasetui fechar",
         (Locale::En, Msg::SshIdentityMissing) => "the identity file {path} does not exist",
         (Locale::PtBr, Msg::SshIdentityMissing) => "o arquivo de identidade {path} não existe",
         (Locale::En, Msg::SshKeyUnusable) => "cannot use {path}: {msg}",
