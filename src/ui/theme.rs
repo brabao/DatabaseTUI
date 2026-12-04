@@ -158,7 +158,7 @@ const DARK: Colors = Colors {
     keyword: (0x7aa2f7, 111),
     string: (0x9ece6a, 114),
     number: (0xff9e64, 215),
-    comment: (0x6b7280, 243),
+    comment: (0x7c8493, 243),
     identifier: (0xb4d0f5, 153),
     null: (0xe06c9f, 168),
     selection_bg: (0x1f4a7a, 24),
@@ -176,7 +176,7 @@ const DARK: Colors = Colors {
 const LIGHT: Colors = Colors {
     accent: (0x0e7490, 30),
     on_accent: (0xffffff, 231),
-    border: (0xb0b7c0, 249),
+    border: (0x9aa3ae, 248),
     border_focused: (0x0e7490, 30),
     text: (0x24292f, 235),
     dim: (0x6e7781, 242),
