@@ -665,6 +665,21 @@ fn connection_form_keeps_values_when_store_is_read_only() {
 }
 
 #[test]
+fn theme_warnings_reach_the_status_bar() {
+    let t = TestApp::with_settings(|s| {
+        s.theme = Some(
+            "keyword = \"azul\"\nfoo = 1"
+                .parse::<toml::Table>()
+                .unwrap()
+                .into(),
+        );
+    });
+    let (msg, level) = t.app.status_message().expect("theme warnings");
+    assert!(msg.contains("keyword") && msg.contains("foo"), "{msg:?}");
+    assert_eq!(level, databasetui::ui::statusbar::MessageLevel::Warning);
+}
+
+#[test]
 fn startup_problems_are_all_shown() {
     let t = TestApp::with_connections_toml("this is [not valid toml");
     let t = t.restart(|p| {

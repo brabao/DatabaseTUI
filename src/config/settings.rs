@@ -10,6 +10,7 @@ use serde::{Deserialize, Deserializer};
 use crate::clipboard::ClipboardMode;
 use crate::i18n::{trf, Msg};
 use crate::sql::complete::KeywordCase;
+use crate::ui::theme::ColorMode;
 
 /// How the editor indents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -176,7 +177,7 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT_SECS: std::ops::RangeInclusive<u64> = 1..=120;
 
 /// Everything read from `config.toml`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// UI language (`pt-BR` or `en`); the environment decides when absent.
@@ -195,6 +196,14 @@ pub struct Settings {
     pub completion: CompletionSettings,
     /// The SQL formatter (`[format]`).
     pub format: FormatSettings,
+    /// The raw `[theme]` value, validated field by field by
+    /// [`crate::ui::theme::Theme::resolve`] so a bad color never discards
+    /// the rest of the file. `None` when the section is absent.
+    pub theme: Option<toml::Value>,
+    /// The color mode detected from the environment by `main`; never read
+    /// from the file (`[theme] colors` overrides it).
+    #[serde(skip)]
+    pub color_mode: ColorMode,
 }
 
 impl Default for Settings {
@@ -207,6 +216,8 @@ impl Default for Settings {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             completion: CompletionSettings::default(),
             format: FormatSettings::default(),
+            theme: None,
+            color_mode: ColorMode::default(),
         }
     }
 }
@@ -291,6 +302,35 @@ mod tests {
                 trim_trailing_whitespace: true,
             }
         );
+    }
+
+    #[test]
+    fn theme_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "language = \"en\"\n").unwrap();
+        let (s, warn) = Settings::load(&path);
+        assert_eq!((s.theme, warn), (None, None));
+
+        std::fs::write(
+            &path,
+            "keymap = \"vim\"\n[theme]\nname = \"light\"\nkeyword = \"#7aa2f7\"\nbad = [1]\n\
+             [editor]\nindent_size = 2\n",
+        )
+        .unwrap();
+        let (s, warn) = Settings::load(&path);
+        assert_eq!(warn, None);
+        let theme = s.theme.as_ref().unwrap();
+        assert_eq!(theme["name"].as_str(), Some("light"));
+        assert_eq!(s.keymap, Keymap::Vim);
+        assert_eq!(s.editor.indent_size, 2);
+
+        // A `[theme]` that is not even a table keeps the rest of the file.
+        std::fs::write(&path, "keymap = \"vim\"\ntheme = 3\n").unwrap();
+        let (s, warn) = Settings::load(&path);
+        assert_eq!(warn, None);
+        assert_eq!(s.keymap, Keymap::Vim);
+        assert_eq!(s.theme, Some(toml::Value::Integer(3)));
     }
 
     #[test]
