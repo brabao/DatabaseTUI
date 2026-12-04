@@ -23,7 +23,7 @@ These items came out of the M2 task reviews and the final whole-branch review. N
 - History: partial `Append` → `Rows([], complete)` → `Done`, and a cut-short non-final query, as deterministic unit tests.
 - Result tabs: `fail()` activation, the in-run R16 guard at the app level, and checking the tab index on `Done`/`Columns`/`Rows`.
 - Export formats: HTML escaping of `& < > '`, `NULL` in aligned text, right alignment of `Float`/`Decimal`, full-string assertions for MySQL/Postgres SQL.
-- Editor: tab rendering combined with wide characters, highlights and horizontal scroll; console defaults from `config.toml`; editorconfig re-resolved on Save As; the session backup-failed path.
+- Editor: ~~tab rendering combined with wide characters, highlights and horizontal scroll;~~ ~~console defaults from `config.toml`; editorconfig re-resolved on Save As;~~ the session backup-failed path. **Resolved in M7** except the backup-failed path: `view::uses_cache_tokens` covers the highlights (the part of the tab, wide character and horizontal scroll item that concerns them), `console_uses_config_defaults` the console defaults and `save_as_resolves_editorconfig_again` the Save As rules. Still open: the session backup-failed path, and the tab and wide-character rendering together with horizontal scroll.
 - Clipboard: the thread with a fake backend.
 - Smaller gaps: distinct `console-N` titles for two detached tabs; the help rows for `Tab`/`Shift+Tab`.
 

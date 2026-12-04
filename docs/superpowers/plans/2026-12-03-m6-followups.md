@@ -3,7 +3,7 @@
 These items came out of the M6 task reviews (autocomplete and snippets) and the manual verification. None of them blocks M6. Known limitations that users can see are documented in the README ("Known limitations") and are not repeated here. Line numbers are hints as of the end of M6.
 
 ## Performance
-- **Per-keystroke cost in the editor.** For every key that can open or refresh the list, the editor copies the whole buffer and re-tokenizes it to find the statement. Tokenize only a window around the cursor, or cache the statement split per buffer version. This is the M1 "Large files" item again, now with a visible cost.
+~~- **Per-keystroke cost in the editor.** For every key that can open or refresh the list, the editor copies the whole buffer and re-tokenizes it to find the statement. Tokenize only a window around the cursor, or cache the statement split per buffer version. This is the M1 "Large files" item again, now with a visible cost.~~ **Resolved in M7:** completion copies only the statement's window (`TokenCache::segments_around`) and the per-line cache relexes only what changed; see the M1 "Large files" item.
 - **Column-name index rebuild.** With 200,000 unique column names, building the `Catalog` column-name index takes 20–36 ms on the UI thread for every schema load (`tests/complete_bench.rs` prints it). Move it off the UI thread if it becomes noticeable.
 
 ## Completion

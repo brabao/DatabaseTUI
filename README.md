@@ -3,8 +3,9 @@
 A fast terminal database client with a DataGrip-like workflow, written in Rust with
 [ratatui](https://ratatui.rs). The binary is called `dbtui`.
 
-> **Status: early development — milestone M6 (autocomplete and snippets).**
-> Autocomplete and snippets on top of the SSH tunnels (M5), the network databases,
+> **Status: early development — milestone M7 (EXPLAIN and SQL formatting).**
+> EXPLAIN plans and a SQL formatter on top of autocomplete and snippets (M6), the SSH
+> tunnels (M5), the network databases,
 > transactions and production safeguards (M4), the SQLite foundation (M1), the
 > productivity features (M2) and the vim keymap (M3).
 
@@ -45,7 +46,14 @@ Available now:
   foreign keys, plus snippets with placeholders. It works in both keymaps and never
   gets in the way of typing. See [Autocomplete and snippets](#autocomplete-and-snippets).
 
-Upcoming: EXPLAIN and SQL formatting. See the roadmap below.
+- **EXPLAIN (M7):** `Ctrl+E` shows the plan of the statement under the cursor as a tree
+  in a Plan tab, `Alt+E` runs it with `EXPLAIN ANALYZE` and always rolls it back. See
+  [EXPLAIN](#explain).
+- **Format SQL (M7):** `Ctrl+Alt+L` (or `Alt+Shift+F`) lays out the file or the selected
+  lines, and vim has a `=` operator. It never changes anything but whitespace and keyword
+  case. See [Format SQL](#format-sql).
+
+Upcoming: polish (mouse, themes, remappable keys, packaging). See the roadmap below.
 
 Also available in: [Português (Brasil)](docs/README.pt-BR.md).
 
@@ -703,6 +711,90 @@ auto_open_delay_ms = 60     # 0 to 1000
 keyword_case = "preserve"   # "preserve" (as typed), "upper" or "lower"
 ```
 
+### EXPLAIN
+
+`Ctrl+E` (`<Space>e` in vim) shows the plan of the statement under the cursor, or of the
+selected statements, without running it. `Alt+E` (`<Space>E`) runs it with `EXPLAIN
+ANALYZE`, so the plan also shows the real rows, loops and times. Both are also in the
+command palette. A statement that already starts with `EXPLAIN` (or `DESCRIBE`, or
+`ANALYZE` on MariaDB) is not explained again: the status bar says to run it with `F5`.
+
+An explain is a run like any other: it replaces the result tabs of the editor tab (one
+**Plan** tab per statement), `F9` cancels it, a tab without a connection asks for one, and
+each statement is an entry in the Output (its result reads `plan`). A database error
+points into your statement, not into the `EXPLAIN …` text dbtui sent.
+
+| Database | Estimated plan | `Alt+E` |
+|---|---|---|
+| PostgreSQL 13+ | `EXPLAIN (FORMAT JSON)` | `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` |
+| MySQL 8.0.18+ | `EXPLAIN FORMAT=TREE` | `EXPLAIN ANALYZE` |
+| MySQL 8.0.16–8.0.17 | `EXPLAIN FORMAT=TREE` | the estimated plan, with a note |
+| MySQL before 8.0.16 | `EXPLAIN FORMAT=JSON`: the raw text only | the same, with a note |
+| MariaDB 10.6+ | `EXPLAIN FORMAT=JSON` | `ANALYZE FORMAT=JSON` |
+| SQLite | `EXPLAIN QUERY PLAN` | the estimated plan, with a note (SQLite does not measure) |
+
+**`EXPLAIN ANALYZE` always rolls back.** It really runs the statement, so dbtui wraps it in
+a transaction (or, when the tab has a transaction open, in a savepoint) that it undoes on
+every outcome: success, error and `F9`. That holds for a plain `SELECT` too, because a
+`SELECT` can call functions that write. Before an `Alt+E` on anything that is not a read-only
+`SELECT`, a dialog says the statement will really run and be undone; on a production
+connection it is the production dialog. A plain `Ctrl+E` never asks, because it runs
+nothing. The exception is **MySQL and MariaDB non-transactional tables (MyISAM, MEMORY)**:
+writes to them cannot be rolled back, and the dialog says so. Open transactions are left
+as they were; only the savepoint `dbtui_explain` comes and goes.
+
+**The Plan tab** shows the operations as a tree with the object, cost, rows (estimated, and
+real with `Alt+E`), loops, time and each node's share. The title tells `estimated` or
+`ANALYZE undone` and, when the database reports them, planning and execution times. The
+most expensive node (by its own time with ANALYZE, otherwise by its own cost) is
+highlighted, and a row count that is off by 10× or more is marked. On narrow panels the
+loops, object and cost columns go first. The keys are in the Plan table above: `Enter`,
+`←`/`→` fold the tree, `v` shows every attribute of a node (filter and index conditions
+included), `r` switches to the raw text the database returned (indented JSON, the TREE
+text, or SQLite's tree; scroll it, sideways too, with the navigation keys and `←`/`→` or
+`h`/`l`) and `y` copies it. The raw text has no search: copy it with `y` to look into it
+elsewhere. If dbtui cannot read a plan (a new server version), the tab shows the raw text
+with a note.
+
+### Format SQL
+
+`Ctrl+Alt+L` formats the whole file, or the lines a selection touches (a selection is
+extended to whole lines). `Alt+Shift+F` does the same: `Ctrl+Alt+L` is the screen-lock
+shortcut of several Linux desktops (KDE, Xfce, Cinnamon), which swallow it before the
+terminal sees it. It is also in the command palette. With vim, `<Space>f` formats the file
+or the visual selection and `=` is an operator (`=ip`, `==`, `=G`, visual `=`; see Vim mode).
+The whole format is one undo step and the cursor stays on the same token.
+
+The layout is compact: each clause (`SELECT`, `FROM`, `JOIN`, `WHERE`, `GROUP BY`, …) starts
+a line, its content stays on that line when it fits in `max_line_length`, and otherwise a
+list breaks one item per line and a condition before each `AND` / `OR`. Subqueries,
+function calls, `CASE` and `VALUES` follow the same rule:
+
+```sql
+SELECT o.id, c.name, sum(i.total) AS total
+FROM orders o
+JOIN customers c ON c.id = o.customer_id
+WHERE o.status = 'paid' AND o.created_at > now() - interval '7 days'
+GROUP BY o.id, c.name
+ORDER BY total DESC;
+```
+
+The formatter changes only whitespace and the case of keywords; every result is checked
+against the input (the same tokens, in the same order) and a statement that does not pass
+stays as it was. Names (tables, columns, functions, types) never change case. It formats
+`SELECT`, `WITH`, `VALUES`, `TABLE`, `INSERT`, `REPLACE`, `UPDATE`, `DELETE`, `CREATE VIEW`,
+`CREATE TABLE` and `CREATE INDEX`; any other statement (`ALTER`, `CREATE FUNCTION`, a
+`CREATE TRIGGER … BEGIN … END` body, `DO`, `SET`, `GRANT`, …) is left exactly as it was, and
+the status bar counts them (`formatted; 2 unsupported statements were left as they were`).
+
+Settings, in `config.toml` (see [Configuration](#configuration)): `keyword_case` (`upper`,
+the default, `lower` or `preserve`), `lines_between_statements` (0 to 2, default 1) and
+`max_line_length` (40 to 1000, default 120). In a workspace file, `.editorconfig` wins:
+`indent_style`, `indent_size` and `tab_width` set the indentation (tabs count as
+`tab_width` columns, wide characters as two) and `max_line_length` the width (`off` means
+no limit: clauses still take their own lines but lists never break). Consoles use `[editor]`
+and `[format]` of `config.toml`.
+
 ### Filtering the trees and searching the grid
 
 These work with both keymaps.
@@ -988,6 +1080,24 @@ settings as a single undo step. The rules are read again when "Save as" gives a 
   see the clipboard notes above.
 - `trim_trailing_whitespace` from `.editorconfig` also trims inside multi-line SQL string
   literals.
+- `EXPLAIN ANALYZE` on MySQL 8.0 does not run a single-table `INSERT`, `UPDATE` or
+  `DELETE` (the server answers `<not executable by iterator executor>`, shown as raw text
+  with a note), only `SELECT` and the multi-table `UPDATE` / `DELETE`. MariaDB runs them.
+  Neither is a plan dbtui can improve on: it shows what the server returns.
+- The MySQL TREE plan is read from text, so an operation dbtui does not know is still a
+  node but without its object; the raw text always has everything. MySQL real row counts
+  are averages per loop and can show fractions.
+- Plans: SQLite has no `ANALYZE`, and MySQL before 8.0.16 has no tree (the raw JSON only);
+  the Plan tab says so. A Plan tab is not saved in the session, like any result tab.
+- The formatter has no SQL parser: it works on statements it recognizes by their first
+  keywords and on a shallow structure, and a statement it does not know stays untouched.
+  A `CREATE TRIGGER`/`PROCEDURE` with a `BEGIN … END` body stays as it is (a blank line
+  between the header and `BEGIN` still splits it). Words the lexer does not list as
+  keywords (`TIME`, `LOCK`, `MODE`, …) keep their case, so `timestamp WITH time ZONE` is
+  possible. At narrow widths (`max_line_length` of 40) a short call can break because of
+  the text that follows it, and a window frame line (`ROWS BETWEEN … AND …`) never breaks.
+- `Ctrl+Alt+L` is taken by the screen lock on KDE, Xfce and Cinnamon; use `Alt+Shift+F`
+  there.
 - A `.part` file left behind by a crash blocks exporting to that destination until you
   remove it.
 - The pretty-printed JSON in the value viewer is for reading; copying gives the original
@@ -1053,7 +1163,7 @@ Details in [docs/superpowers/plans/2026-11-28-roadmap.md](docs/superpowers/plans
 | M4 (done) | PostgreSQL, MySQL and MariaDB |
 | M5 (done) | SSH tunnel |
 | M6 (done) | Autocomplete and snippets |
-| M7 | EXPLAIN and SQL formatting |
+| M7 (done) | EXPLAIN and SQL formatting |
 | M8 | Polish: mouse, themes, remappable keys, packaging |
 
 ## Build and test

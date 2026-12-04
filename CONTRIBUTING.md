@@ -165,6 +165,26 @@ described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 5. Add integration tests (`tests/net_<name>.rs`) and a service to the matrix (see above),
    and document the minimum supported server version.
 
+## EXPLAIN and the formatter: fixtures and benches
+
+The plan converters (`src/plan`) are written against real server output stored in
+`tests/fixtures/plan/`. `scripts/capture-plans.sh [service...]` runs the queries on the
+compose services and rewrites those files, so a new server version is a new capture and a
+new fixture, not a guess. A conversion that needs a change gets a fixture first.
+
+The formatter (`src/format`) must keep one property: the guard accepts what it produces
+and puts back what it refuses, so a change to the layout rules never changes a token. The
+property tests in `src/format` try to break it; add the input that broke yours. Two ignored
+benches hold the budgets in a release build, and you should run them when you touch the
+editor's token cache (`src/editor/tokens.rs`, `sql::lexer`) or the formatter:
+
+```sh
+cargo test --release --test editor_bench -- --ignored --nocapture  # a key in 10,000 lines: 1 ms
+cargo test --release --test format_bench -- --ignored --nocapture  # format 10,000 lines: 100 ms
+```
+
+See "EXPLAIN and formatting (M7)" in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
 ## Autocomplete: the bench, keywords, functions and snippets
 
 The completion core (`src/sql/complete`) is pure and has a time budget: one list must

@@ -36,7 +36,7 @@ These items came out of the M1 task reviews and the final whole-branch review. N
 ## M8 (polish)
 - **Actions.** Introduce an `Action` enum and a single binding table. Today `GLOBAL_KEYS` (labels) and `App::global_key` (dispatch) are two sources of truth. Do this before the command palette (M2) and key remapping. **Resolved in M2:** `Action` enum and `BINDINGS` table in `app::keys` (the Files and Databases panels still keep their keys in the widgets, listed in `PANEL_KEYS`; that migration is planned for M3). **Resolved in M3:** the Files and Databases keys are actions in `BINDINGS` and `PANEL_KEYS` is gone.
 - **Unicode.** Combining marks are dropped in the editor (this affects pt-BR text pasted in NFD form). Bidi and format characters are not sanitized. `fit` is wrong for ZWJ/VS16 emoji.
-- **Large files.** The editor re-tokenizes the whole text on every keystroke, and `statement_at` scans the whole buffer.
+~~- **Large files.** The editor re-tokenizes the whole text on every keystroke, and `statement_at` scans the whole buffer.~~ **Resolved in M7:** `editor::tokens::TokenCache` keeps the tokens per line and lexes again only from the first changed line; the highlighting, `statement_at` and the completion window read it. A key in a 10,000-line (1 MB) file takes about 60 microseconds (`tests/editor_bench.rs`).
 - **Smaller items.**
   - The tabs bar has no overflow indicator.
   - The `F12 / ?` label does not mention the editor caveat.
