@@ -151,6 +151,15 @@ pub struct PlanTab {
     pub raw_scroll: usize,
     /// Columns of the raw text scrolled out to the left.
     pub raw_hscroll: usize,
+    /// Whether the explained statement writes (anything but a query, a
+    /// data-modifying CTE included): an ANALYZE of it was undone, which
+    /// the title says. Decided by the app, with the rule of the ANALYZE
+    /// confirmation.
+    pub writes: bool,
+    /// Width of the panel the raw text was last drawn in (1 before the
+    /// first frame), so its sideways scroll stops where the end of the
+    /// longest line meets the right edge.
+    raw_width: usize,
     /// The raw text, computed once (the plan never changes).
     raw_cache: String,
 }
@@ -181,6 +190,8 @@ impl PlanTab {
             scroll: 0,
             raw_scroll: 0,
             raw_hscroll: 0,
+            writes: false,
+            raw_width: 1,
         }
     }
 
@@ -297,14 +308,21 @@ impl PlanTab {
         }
     }
 
-    /// Scrolls the raw text sideways by `d` columns, staying within its
-    /// longest line (the view clamps it again to the panel's width).
+    /// Scrolls the raw text sideways by `d` columns, stopping where the
+    /// end of its longest line meets the right edge of the panel it was
+    /// last drawn in (before the first frame, at the line's last column).
     fn scroll_raw(&mut self, d: isize) {
         let longest = self.raw_cache.lines().map(text_width).max().unwrap_or(0);
         self.raw_hscroll = self
             .raw_hscroll
             .saturating_add_signed(d)
-            .min(longest.saturating_sub(1));
+            .min(longest.saturating_sub(self.raw_width));
+    }
+
+    /// Records the width of the panel the raw text is drawn in, which
+    /// bounds its sideways scroll.
+    pub fn set_raw_width(&mut self, width: usize) {
+        self.raw_width = width.max(1);
     }
 
     /// Collapses the node under the cursor, or expands it when collapsed.
@@ -432,13 +450,16 @@ impl ResultTabs {
     }
 
     /// Statement `index` was explained: its tab (the current one, added
-    /// and activated when it has none yet) shows `plan`.
-    pub fn show_plan(&mut self, index: usize, sql: &str, plan: Plan) {
+    /// and activated when it has none yet) shows `plan`; `writes` says the
+    /// statement writes (see [`PlanTab::writes`]).
+    pub fn show_plan(&mut self, index: usize, sql: &str, plan: Plan, writes: bool) {
         if self.current().is_none_or(|t| t.index != index) {
             self.start(index, sql.to_string());
         }
         if let Some(t) = self.tabs.last_mut() {
-            t.plan = Some(Box::new(PlanTab::new(plan)));
+            let mut tab = PlanTab::new(plan);
+            tab.writes = writes;
+            t.plan = Some(Box::new(tab));
         }
     }
 
@@ -1508,7 +1529,7 @@ mod tests {
         });
         let mut tabs = ResultTabs::default();
         tabs.start(0, "select 1".into());
-        tabs.show_plan(0, "select 1", plan.clone());
+        tabs.show_plan(0, "select 1", plan.clone(), false);
         assert_eq!(tabs.len(), 1);
         let shown = tabs.active().unwrap().plan.as_deref().unwrap();
         assert_eq!(shown, &PlanTab::new(plan.clone()));
@@ -1516,10 +1537,11 @@ mod tests {
         assert!(shown.collapsed.is_empty());
         // Without a tab of its own: one is added and shown.
         tabs.prev();
-        tabs.show_plan(1, "select 2", plan.clone());
+        tabs.show_plan(1, "select 2", plan.clone(), true);
         assert_eq!(tabs.len(), 2);
         assert_eq!(tabs.active_index(), 1);
         assert_eq!(tabs.active().unwrap().sql, "select 2");
+        assert!(tabs.active().unwrap().plan.as_ref().unwrap().writes);
         // A failure replaces the plan.
         tabs.fail(1, "select 2", "boom".into(), None);
         assert!(tabs.active().unwrap().plan.is_none());

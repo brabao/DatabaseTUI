@@ -325,10 +325,13 @@ pub trait ExplainControl: Send {
 /// Undoes an EXPLAIN that ended with `res`, on every exit: runs the
 /// statements of `undo` in order, and only then hands `res` back
 /// (`Ok(res)`). A step that fails as [`DbError::Cancelled`] (a cancel that
-/// reached the server after the EXPLAIN ended) is tried once more. When a
-/// step fails, the undo stops and its error comes back (`Err`): the caller
-/// then reports that error, not `res`, and records that the transaction
-/// may still hold the EXPLAIN's work.
+/// reached the server after the EXPLAIN ended) is tried once more; a
+/// cancelled [`EXPLAIN_RELEASE`] goes back to [`EXPLAIN_ROLLBACK_TO`]
+/// first, since on PostgreSQL the cancel aborted the transaction (the
+/// savepoint is still there, and going back to it is the only statement
+/// that revives it). When a step fails, the undo stops and its error comes
+/// back (`Err`): the caller then reports that error, not `res`, and
+/// records that the transaction may still hold the EXPLAIN's work.
 ///
 /// Nothing runs when `res` is [`DbError::ConnectionLost`]: the server
 /// undoes the transaction of a client it lost.
@@ -340,10 +343,23 @@ pub async fn undo_explain<S: ExplainControl, T>(
     if matches!(res, Err(DbError::ConnectionLost(_))) {
         return Ok(res);
     }
-    for step in undo.steps() {
+    let steps = undo.steps();
+    let mut retried = vec![false; steps.len()];
+    let mut i = 0;
+    while let Some(&step) = steps.get(i) {
         match session.internal(step).await {
-            Ok(()) => {}
-            Err(DbError::Cancelled) => session.internal(step).await?,
+            Ok(()) => i += 1,
+            Err(DbError::Cancelled) if !retried[i] => {
+                retried[i] = true;
+                if step == EXPLAIN_RELEASE {
+                    // Every undo that releases went back to the savepoint
+                    // just before.
+                    i = steps
+                        .iter()
+                        .position(|s| *s == EXPLAIN_ROLLBACK_TO)
+                        .unwrap_or(i);
+                }
+            }
             Err(e) => return Err(e),
         }
     }
@@ -556,6 +572,93 @@ impl Session for Tunneled {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A session that answers the undo's statements as PostgreSQL would:
+    /// the calls numbered in `cancel` are cancelled, which aborts the
+    /// transaction; an aborted one takes only a `ROLLBACK` (to the
+    /// savepoint or of the whole transaction).
+    struct FakeUndo {
+        cancel: Vec<usize>,
+        calls: Vec<&'static str>,
+        aborted: bool,
+    }
+
+    impl FakeUndo {
+        fn new(cancel: &[usize]) -> Self {
+            FakeUndo {
+                cancel: cancel.to_vec(),
+                calls: Vec::new(),
+                aborted: false,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ExplainControl for FakeUndo {
+        async fn internal(&mut self, sql: &str) -> Result<(), DbError> {
+            let step = ExplainUndo::SavepointThenRollback
+                .steps()
+                .iter()
+                .find(|s| **s == sql)
+                .copied()
+                .unwrap_or("?");
+            self.calls.push(step);
+            if self.cancel.contains(&(self.calls.len() - 1)) {
+                self.aborted = true;
+                return Err(DbError::Cancelled);
+            }
+            if self.aborted && !sql.starts_with("ROLLBACK") {
+                return Err(DbError::Query {
+                    message: "current transaction is aborted".into(),
+                    position: None,
+                });
+            }
+            self.aborted = false;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn undo_survives_a_late_cancel_on_any_step() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let undo = |kind: ExplainUndo, cancel: &[usize]| {
+            let mut s = FakeUndo::new(cancel);
+            let res = rt.block_on(undo_explain(&mut s, kind, Ok::<_, DbError>(())));
+            (res.map(|r| r.is_ok()), s.calls, s.aborted)
+        };
+        const TO: &str = EXPLAIN_ROLLBACK_TO;
+        const REL: &str = EXPLAIN_RELEASE;
+        // Nothing cancelled.
+        assert_eq!(
+            undo(ExplainUndo::Savepoint, &[]),
+            (Ok(true), vec![TO, REL], false)
+        );
+        // The cancel lands on the ROLLBACK TO: tried once more.
+        assert_eq!(
+            undo(ExplainUndo::Savepoint, &[0]),
+            (Ok(true), vec![TO, TO, REL], false)
+        );
+        // On the RELEASE: the transaction is aborted, and a RELEASE again
+        // would be refused; back to the savepoint first.
+        assert_eq!(
+            undo(ExplainUndo::Savepoint, &[1]),
+            (Ok(true), vec![TO, REL, TO, REL], false)
+        );
+        assert_eq!(
+            undo(ExplainUndo::SavepointThenRollback, &[1]),
+            (Ok(true), vec![TO, REL, TO, REL, "ROLLBACK"], false)
+        );
+        assert_eq!(
+            undo(ExplainUndo::Transaction, &[0]),
+            (Ok(true), vec!["ROLLBACK", "ROLLBACK"], false)
+        );
+        // A step cancelled twice in a row gives up: the caller reports it.
+        let (res, calls, _) = undo(ExplainUndo::Savepoint, &[1, 3]);
+        assert!(matches!(res, Err(DbError::Cancelled)), "{res:?}");
+        assert_eq!(calls, [TO, REL, TO, REL]);
+    }
 
     #[test]
     fn several_statements_rules() {

@@ -1065,8 +1065,10 @@ pub enum Msg {
     AnalyzeNonTransactional,
     /// Plan title: the numbers are the planner's estimates.
     PlanEstimated,
-    /// Plan title: the statement ran and was undone.
+    /// Plan title: the statement, which writes, ran and was undone.
     PlanAnalyzed,
+    /// Plan title: the statement, a query, ran (nothing to undo).
+    PlanAnalyzedRead,
     /// Plan title: the database's planning time.
     PlanPlanningMs,
     /// Plan title: the database's execution time.
@@ -2257,6 +2259,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::PlanEstimated) => "estimado",
         (Locale::En, Msg::PlanAnalyzed) => "ANALYZE undone",
         (Locale::PtBr, Msg::PlanAnalyzed) => "ANALYZE desfeito",
+        (Locale::En, Msg::PlanAnalyzedRead) => "ANALYZE",
+        (Locale::PtBr, Msg::PlanAnalyzedRead) => "ANALYZE",
         (Locale::En | Locale::PtBr, Msg::PlanPlanningMs) => "plan {ms} ms",
         (Locale::En | Locale::PtBr, Msg::PlanExecMs) => "exec {ms} ms",
         (Locale::En, Msg::PlanColOperation) => "Operation",

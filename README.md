@@ -362,7 +362,8 @@ transaction, databasetui reads and discards the remaining rows instead (`Discard
 result…`); `F9` then asks before cancelling anyway. A new run while a statement of an
 open transaction is still running asks too, except on MySQL and MariaDB: cancelling it
 aborts the transaction on PostgreSQL, and on SQLite interrupting a write rolls the whole
-transaction back.
+transaction back. A running `Ctrl+E` or `Alt+E` does not ask: cancelling it goes back to
+its savepoint only (SQLite's plan writes nothing), and the transaction stays open.
 
 If the connection drops (the server restarted, the network failed), the tab is free
 again, the message says when an open transaction was lost, and the next run reconnects.
@@ -760,8 +761,9 @@ writes to them cannot be rolled back, and the dialog says so. Open transactions 
 as they were; only the savepoint `dbtui_explain` comes and goes.
 
 **The Plan tab** shows the operations as a tree with the object, cost, rows (estimated, and
-real with `Alt+E`), loops, time and each node's share. The title tells `estimated` or
-`ANALYZE undone` and, when the database reports them, planning and execution times. The
+real with `Alt+E`), loops, time and each node's share. The title tells `estimated`,
+`ANALYZE` (a query: nothing was written) or `ANALYZE undone` (a statement that writes) and,
+when the database reports them, planning and execution times. The
 most expensive node (by its own time with ANALYZE, otherwise by its own cost) is
 highlighted, and a row count that is off by 10× or more is marked. On narrow panels the
 loops, object and cost columns go first. The keys are in the Plan table above: `Enter`,

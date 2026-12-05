@@ -501,6 +501,17 @@ impl EditorTab {
         self.running.is_some() && !self.page_pending()
     }
 
+    /// Whether the tab's running run (see [`EditorTab::is_busy`]) is an
+    /// EXPLAIN, with or without ANALYZE: cancelling it leaves an open
+    /// transaction as it was.
+    pub fn runs_explain(&self) -> bool {
+        self.running.is_some_and(|id| {
+            self.pending
+                .as_ref()
+                .is_some_and(|p| p.run_id == id && matches!(p.kind, RunKind::Explain { .. }))
+        })
+    }
+
     /// Moves the current run to the superseded list, keeping it bounded.
     /// A run evicted from the list will never be heard of again: its
     /// statement in flight is returned as a cancelled history entry (see

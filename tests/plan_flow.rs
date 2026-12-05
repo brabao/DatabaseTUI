@@ -717,3 +717,131 @@ fn analyze_confirmation_does_not_carry_over_to_f5() {
     t.pump_for(Duration::from_millis(100));
     assert!(server.executed().is_empty(), "{:?}", server.executed());
 }
+
+#[test]
+fn rerun_during_explain_in_open_tx_skips_warning() {
+    let (mut t, server) = picked("rerun_during_explain_in_open_tx_skips_warning", "", |b| {
+        b.plan("select slow", FakePlan::UntilCancelled)
+            .respond("select busy", FakeExec::UntilCancelled)
+    });
+    t.type_str("begin;");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the transaction", TIMEOUT, |a| {
+        a.tabs().active().tx == TxState::Open && a.tabs().active().running.is_none()
+    });
+    // An EXPLAIN runs: cancelling it only goes back to its savepoint, so a
+    // new run supersedes it without asking.
+    t.type_str("\nselect slow;");
+    alt_e(&mut t);
+    t.pump_until("the explain", TIMEOUT, |_| !server.explained().is_empty());
+    t.type_str("\nselect 2;");
+    t.plain(KeyCode::F(5));
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    wait_run(&mut t);
+    assert_eq!(server.executed(), ["begin", "select 2"]);
+    assert_eq!(server.explained(), [("select slow".to_string(), true)]);
+    assert_eq!(t.app.tabs().active().tx, TxState::Open);
+    // A query runs: cancelling it aborts the transaction, so it still asks.
+    t.type_str("\nselect busy;");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the query", TIMEOUT, |_| server.executed().len() == 3);
+    t.type_str("\nselect 3");
+    t.plain(KeyCode::F(5));
+    match t.app.modal() {
+        Some(Modal::Confirm { message, .. }) => assert_eq!(message, tr(Msg::RerunAbortsTx)),
+        other => panic!("expected the transaction confirmation, got {other:?}"),
+    }
+}
+
+#[test]
+fn analyze_title_follows_the_statement() {
+    let analyzed = RawPlan {
+        analyzed: true,
+        ..pg_plan()
+    };
+    let (mut t, _server) = picked("analyze_title_follows_the_statement", "", |b| {
+        b.plan("select 1", FakePlan::Plan(analyzed.clone()))
+            .plan("update t set x = 1", FakePlan::Plan(analyzed.clone()))
+            .plan(
+                "with d as (delete from t returning *) select * from d",
+                FakePlan::Plan(analyzed),
+            )
+    });
+    let title = |t: &mut TestApp, sql: &str| {
+        t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        t.plain(KeyCode::Delete);
+        t.type_str(sql);
+        alt_e(t);
+        if t.app.modal().is_some() {
+            t.plain(KeyCode::Enter);
+        }
+        wait_run(t);
+        let tab = t
+            .app
+            .tabs()
+            .active()
+            .results
+            .active()
+            .expect("a result tab");
+        databasetui::ui::plan_view::title(tab.plan.as_deref().expect("a plan"))
+    };
+    let read = format!("{} · {}", tr(Msg::PlanTitle), tr(Msg::PlanAnalyzedRead));
+    let undone = format!("{} · {}", tr(Msg::PlanTitle), tr(Msg::PlanAnalyzed));
+    assert_eq!(title(&mut t, "select 1"), read);
+    assert_eq!(title(&mut t, "update t set x = 1"), undone);
+    assert_eq!(
+        title(
+            &mut t,
+            "with d as (delete from t returning *) select * from d"
+        ),
+        undone
+    );
+    let screen = t.screen();
+    assert!(screen.contains(&undone), "{screen}");
+}
+
+#[test]
+fn raw_h_and_l() {
+    // A long sort key: the root's attributes are near the top.
+    let long = format!("o.{}END", "z".repeat(300));
+    let json = PG_JSON.replace("o.id", &long);
+    let (mut t, _server) = picked("raw_h_and_l", "", |b| {
+        b.plan(
+            "select 1",
+            FakePlan::Plan(RawPlan {
+                text: json,
+                ..pg_plan()
+            }),
+        )
+    });
+    t.app.set_keymap(databasetui::config::settings::Keymap::Vim);
+    t.keys("iselect 1<Esc>");
+    ctrl_e(&mut t);
+    wait_run(&mut t);
+    t.plain(KeyCode::F(3));
+    assert_eq!(t.app.focus(), Focus::Bottom);
+    t.keys("r");
+    assert!(plan_tab(&t).raw);
+    let screen = t.screen();
+    assert!(!screen.contains("END"), "{screen}");
+    // `l` to the end of the longest line, with no frame in between: where
+    // it stops is where the end meets the panel's edge (a frame keeps it).
+    for _ in 0..100 {
+        t.keys("l");
+    }
+    let end = plan_tab(&t).raw_hscroll;
+    assert!(end > 0);
+    let screen = t.screen();
+    assert!(screen.contains("END\""), "{screen}");
+    assert_eq!(plan_tab(&t).raw_hscroll, end, "the frame clamped it again");
+    // One `h` is a visible step back.
+    t.keys("h");
+    assert!(plan_tab(&t).raw_hscroll < end);
+    // `h` back to the start.
+    for _ in 0..100 {
+        t.keys("h");
+    }
+    assert_eq!(plan_tab(&t).raw_hscroll, 0);
+    let screen = t.screen();
+    assert!(screen.contains("\"Node Type\": \"Sort\""), "{screen}");
+}
