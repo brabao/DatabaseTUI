@@ -89,7 +89,8 @@ docker compose up -d --wait pg18   # also: pg13, mysql80, mysql84, mariadb106, m
 ### Keyboard shortcuts
 
 The tables below list what the help dialog (`F12`) shows; a test checks that they match
-the binding table in `src/app/keys.rs`. These are the defaults: any of them can be changed
+the binding table in `src/app/keys.rs`. In the dialog, a typing key that works only outside
+the editor (such as the `?` of `F12 / ?`) is marked with `*`. These are the defaults: any of them can be changed
 in `config.toml` (see [Remapping keys](#remapping-keys)).
 
 **Global**
@@ -149,7 +150,7 @@ changes only whitespace and keyword case, as a single undo step (see Configurati
 | `Enter` | Open file / expand folder |
 | `a` | New file |
 | `A` | New folder |
-| `r` | Rename |
+| `r` | Rename (a change of case only, `a.sql` to `A.sql`, works on case-insensitive file systems too) |
 | `d` | Delete file (folders too) |
 | `/` | Filter the tree |
 
@@ -785,7 +786,8 @@ or the visual selection and `=` is an operator (`=ip`, `==`, `=G`, visual `=`; s
 The whole format is one undo step and the cursor stays on the same token. Lines whose first
 one starts inside a string, quoted name, comment or `$$` body are not formatted (the status
 bar says so): read from there, the inside of that literal would be taken for SQL. A range
-that ends inside one keeps it whole.
+that ends inside one keeps it whole. Asked from a panel (the keys are global), the status
+bar names the tab that was formatted: `formatted: console-1`.
 
 The layout is compact: each clause (`SELECT`, `FROM`, `JOIN`, `WHERE`, `GROUP BY`, …) starts
 a line, its content stays on that line when it fits in `max_line_length`, and otherwise a

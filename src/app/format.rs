@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use super::App;
+use super::{App, Focus};
 use crate::config::settings::Keymap;
 use crate::editor::buffer::Pos;
 use crate::format::{format, FormatOptions, Indent};
@@ -32,6 +32,7 @@ impl App {
     /// snippet session). Sets the status message.
     pub fn format_active(&mut self, lines: Option<Range<usize>>) {
         let id = self.tabs.active().id;
+        let name = self.tabs.active().title.clone();
         let dialect = self.dialect_of(id);
         let fs = self.format_settings.clone();
         let selected = if lines.is_none() {
@@ -146,8 +147,11 @@ impl App {
             tab.completion = None;
             let msg = if outcome.skipped > 0 {
                 trf(Msg::FormattedSkipped, &[("n", &outcome.skipped)])
-            } else {
+            } else if self.focus == Focus::Editor {
                 tr(Msg::Formatted).to_string()
+            } else {
+                // Asked from a panel: say which tab it was.
+                trf(Msg::FormattedTab, &[("name", &name)])
             };
             (msg, MessageLevel::Info)
         };

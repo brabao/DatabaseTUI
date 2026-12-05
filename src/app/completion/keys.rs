@@ -11,7 +11,7 @@ use crate::app::layout::Focus;
 use crate::app::tabs::ActiveSnippet;
 use crate::app::App;
 use crate::config::settings::Keymap;
-use crate::editor::completion::CompletionState;
+use crate::editor::completion::{CompletionState, VISIBLE_ROWS};
 use crate::editor::tokens::TokenCache;
 use crate::editor::vim::Mode;
 use crate::editor::{Buffer, SessionStep, SnippetSession};
@@ -448,7 +448,9 @@ impl App {
             return;
         };
         if let Some(top) = top {
-            list.scroll = top;
+            // Never past the last full window: a list that grows later
+            // would otherwise show a half empty one.
+            list.scroll = top.min(list.items.len().saturating_sub(VISIBLE_ROWS));
         }
         list.select(idx);
         if count == 2 {

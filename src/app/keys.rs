@@ -1466,6 +1466,15 @@ impl Bindings {
             .map(|b| b.action)
     }
 
+    /// Whether `k` is one of the keys of action `a`, in any scope (the
+    /// Help modal closes on the Help keys wherever they work).
+    pub fn is_bound(&self, a: Action, k: &KeyEvent) -> bool {
+        self.entries
+            .iter()
+            .filter(|b| b.action == a)
+            .any(|b| b.chords.iter().any(|c| c.matches(k)))
+    }
+
     /// The distinct chord labels of `a` joined by `" / "`, or `None` when
     /// unbound.
     pub fn keys_label(&self, a: Action) -> Option<String> {

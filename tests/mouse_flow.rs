@@ -1182,3 +1182,23 @@ fn completion_click_in_a_short_list_does_not_slide_it() {
     assert!(list(&t).is_none());
     assert!(editor_text(&t).contains("WHERE"), "{}", editor_text(&t));
 }
+
+#[test]
+fn completion_click_keeps_scroll_inside_the_list() {
+    use databasetui::editor::completion::VISIBLE_ROWS;
+    let mut t = app();
+    t.type_str("s");
+    t.key(KeyCode::Char(' '), CTRL);
+    let len = list(&t).unwrap().items.len();
+    assert!(len > VISIBLE_ROWS, "{len}");
+    for _ in 0..len {
+        t.plain(KeyCode::Down);
+    }
+    let last = selected_label(&t).unwrap();
+    // On 80x24 the popup shows fewer rows than VISIBLE_ROWS, so the window
+    // slid for them would end past `len - VISIBLE_ROWS`.
+    let (x, y) = find_small(&mut t, &format!("+ {last}"));
+    t.click(x + 2, y);
+    let l = list(&t).unwrap();
+    assert!(l.scroll <= len - VISIBLE_ROWS, "{} of {len}", l.scroll);
+}

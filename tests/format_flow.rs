@@ -355,3 +355,17 @@ fn phrases_and_keyword_named_columns() {
     );
     assert_eq!(status(&t), tr(Msg::Formatted));
 }
+
+#[test]
+fn format_from_files_panel_names_tab() {
+    use databasetui::app::layout::Focus;
+    let mut t = TestApp::new();
+    t.type_str("select a,b from t");
+    t.plain(KeyCode::F(1));
+    assert_eq!(t.app.focus(), Focus::Files);
+    format_key(&mut t);
+    assert_eq!(text(&t), default_format("select a,b from t"));
+    let title = t.app.tabs().active().title.clone();
+    assert_eq!(status(&t), trf(Msg::FormattedTab, &[("name", &title)]));
+    assert!(status(&t).contains(&title));
+}

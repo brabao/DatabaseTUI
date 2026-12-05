@@ -6474,3 +6474,28 @@ fn text_key_types_in_the_editor_and_runs_outside() {
     let s = t.screen_sized(120, 90);
     assert!(s.contains(tr(Msg::HelpTextKeysNote)), "{s}");
 }
+
+#[test]
+fn help_closes_on_the_remapped_help_key() {
+    let mut t = TestApp::with_settings(with_keys("[keys]\nhelp = \"F10\""));
+    t.plain(KeyCode::F(10));
+    assert!(t.screen().contains(tr(Msg::HelpGlobal)));
+    // The defaults are gone: `F12` and `?` leave it open.
+    t.plain(KeyCode::F(12));
+    assert!(t.screen().contains(tr(Msg::HelpGlobal)));
+    t.plain(KeyCode::Char('?'));
+    assert!(t.screen().contains(tr(Msg::HelpGlobal)));
+    t.plain(KeyCode::F(10));
+    assert!(!t.screen().contains(tr(Msg::HelpGlobal)));
+    // `Esc` closes it as always.
+    t.plain(KeyCode::F(10));
+    t.plain(KeyCode::Esc);
+    assert!(!t.screen().contains(tr(Msg::HelpGlobal)));
+    // A text key from `[keys]` closes it too (outside the editor).
+    let mut t = TestApp::with_settings(with_keys("[keys]\nhelp = \"~\""));
+    t.plain(KeyCode::F(1));
+    t.plain(KeyCode::Char('~'));
+    assert!(t.screen().contains(tr(Msg::HelpGlobal)));
+    t.plain(KeyCode::Char('~'));
+    assert!(!t.screen().contains(tr(Msg::HelpGlobal)));
+}

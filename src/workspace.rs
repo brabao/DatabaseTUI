@@ -27,6 +27,38 @@ pub enum WorkspaceError {
     Io(#[from] std::io::Error),
 }
 
+/// Whether `target`, which exists, is the very entry `from` (same device
+/// and inode on unix) and not another directory entry of the same file: on
+/// a case-insensitive file system the directory lists only the stored name,
+/// so a target name that is listed too is a different entry (a hard link).
+/// Without inodes (other platforms), the canonical paths decide.
+fn same_entry(from: &Path, target: &Path) -> bool {
+    let (Ok(a), Ok(b)) = (fs::symlink_metadata(from), fs::symlink_metadata(target)) else {
+        return false;
+    };
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt;
+        (a.dev(), a.ino()) == (b.dev(), b.ino())
+    };
+    #[cfg(not(unix))]
+    let same = {
+        let _ = (&a, &b);
+        matches!((fs::canonicalize(from), fs::canonicalize(target)),
+            (Ok(x), Ok(y)) if x.to_string_lossy().to_lowercase() == y.to_string_lossy().to_lowercase())
+    };
+    if !same {
+        return false;
+    }
+    let listed = target
+        .parent()
+        .zip(target.file_name())
+        .is_some_and(|(dir, name)| {
+            fs::read_dir(dir).is_ok_and(|rd| rd.flatten().any(|e| e.file_name() == name))
+        });
+    !listed
+}
+
 /// Result alias for workspace operations.
 pub type Result<T> = std::result::Result<T, WorkspaceError>;
 
@@ -115,16 +147,22 @@ impl Workspace {
     /// Validates `dir` (an existing directory inside the root) and `name`,
     /// returning the not-yet-existing target path.
     fn target_in(&self, dir: &Path, name: &str) -> Result<PathBuf> {
+        let target = self.target_path(dir, name)?;
+        if target.symlink_metadata().is_ok() {
+            return Err(WorkspaceError::AlreadyExists);
+        }
+        Ok(target)
+    }
+
+    /// Validates `dir` and `name` like [`target_in`](Self::target_in) but
+    /// accepts a target that exists.
+    fn target_path(&self, dir: &Path, name: &str) -> Result<PathBuf> {
         let name = Self::validate_name(name)?;
         let dir = self.check(dir)?;
         if !dir.is_dir() {
             return Err(WorkspaceError::InvalidName);
         }
-        let target = dir.join(name);
-        if target.symlink_metadata().is_ok() {
-            return Err(WorkspaceError::AlreadyExists);
-        }
-        Ok(target)
+        Ok(dir.join(name))
     }
 
     /// Lists the visible tree: directories first, then case-insensitive
@@ -242,12 +280,56 @@ impl Workspace {
     }
 
     /// Renames `path` (within its directory) to `new_name`.
+    ///
+    /// A target that only differs in case and is the same file (a
+    /// case-insensitive file system, as on macOS: `a.sql` to `A.sql`) is
+    /// reached through a temporary name.
     pub fn rename(&self, path: &Path, new_name: &str) -> Result<PathBuf> {
+        self.rename_with(path, new_name, same_entry)
+    }
+
+    /// [`rename`](Self::rename) with the "is the existing target the
+    /// source itself?" check given, so that the case-insensitive path can be
+    /// tested on a case-sensitive file system. The check gets the source and
+    /// the existing target.
+    fn rename_with(
+        &self,
+        path: &Path,
+        new_name: &str,
+        same_file: impl Fn(&Path, &Path) -> bool,
+    ) -> Result<PathBuf> {
         let from = self.check_entry(path)?;
         fs::symlink_metadata(&from)?;
         let parent = from.parent().ok_or(WorkspaceError::OutsideWorkspace)?;
-        let target = self.target_in(parent, new_name.trim())?;
-        fs::rename(&from, &target)?;
+        let target = self.target_path(parent, new_name.trim())?;
+        if target.symlink_metadata().is_err() {
+            fs::rename(&from, &target)?;
+            return Ok(target);
+        }
+        let case_only = target != from
+            && target
+                .file_name()
+                .map(|n| n.to_string_lossy().to_lowercase())
+                == from.file_name().map(|n| n.to_string_lossy().to_lowercase());
+        if !case_only || !same_file(&from, &target) {
+            return Err(WorkspaceError::AlreadyExists);
+        }
+        let mut tmp_name = from
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_default();
+        tmp_name.push(format!(".dbtui-rename-{}", std::process::id()));
+        let tmp = parent.join(tmp_name);
+        if tmp.symlink_metadata().is_ok() {
+            return Err(WorkspaceError::AlreadyExists);
+        }
+        fs::rename(&from, &tmp)?;
+        if let Err(e) = fs::rename(&tmp, &target) {
+            // Back to the original name; the error of the second step is
+            // the one reported.
+            let _ = fs::rename(&tmp, &from);
+            return Err(e.into());
+        }
         Ok(target)
     }
 
@@ -624,5 +706,80 @@ mod tests {
         std::fs::write(p.join("keep"), "").unwrap();
         assert!(ws.write(&p, "x", false).is_err());
         assert!(!d.path().join(".t.sql.tmp").exists());
+    }
+
+    #[test]
+    fn case_only_rename() {
+        let (_d, ws) = ws();
+        let root = ws.root().to_path_buf();
+        let a = ws.create_file(&root, "a.sql").unwrap();
+        // A distinct name works as always, and an existing other file is
+        // still refused.
+        let g = ws.create_file(&root, "g.sql").unwrap();
+        assert!(matches!(
+            ws.rename(&a, "g.sql"),
+            Err(WorkspaceError::AlreadyExists)
+        ));
+        assert!(g.exists());
+        let up = ws.rename(&a, "A.sql").unwrap();
+        assert_eq!(up.file_name().unwrap(), "A.sql");
+        assert!(up.exists());
+        let names: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.contains(&"A.sql".to_string()), "{names:?}");
+        assert!(!names.contains(&"a.sql".to_string()), "{names:?}");
+    }
+
+    #[test]
+    fn case_only_rename_on_a_case_insensitive_system_goes_through_a_temp_name() {
+        let (_d, ws) = ws();
+        let root = ws.root().to_path_buf();
+        let a = ws.create_file(&root, "a.sql").unwrap();
+        std::fs::write(&a, "body").unwrap();
+        // Another entry with the name (a copy, or a hard link: a second
+        // name of the file) is not the case-insensitive alias: refused.
+        std::fs::write(root.join("A.sql"), "other").unwrap();
+        assert!(matches!(
+            ws.rename(&a, "A.sql"),
+            Err(WorkspaceError::AlreadyExists)
+        ));
+        std::fs::remove_file(root.join("A.sql")).unwrap();
+        std::fs::hard_link(&a, root.join("A.sql")).unwrap();
+        assert!(matches!(
+            ws.rename(&a, "A.sql"),
+            Err(WorkspaceError::AlreadyExists)
+        ));
+        std::fs::remove_file(root.join("A.sql")).unwrap();
+        // Simulates the file system: `A.sql` "exists" and the check says it
+        // is the same file.
+        std::fs::write(root.join("A.sql"), "alias").unwrap();
+        let to = ws.rename_with(&a, "A.sql", |_, _| true).unwrap();
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "body");
+        assert!(!root
+            .join(format!("a.sql.dbtui-rename-{}", std::process::id()))
+            .exists());
+        // A different name is never "the same file".
+        ws.create_file(&root, "b.sql").unwrap();
+        let d = ws.create_file(&root, "d.sql").unwrap();
+        assert!(matches!(
+            ws.rename_with(&d, "b.sql", |_, _| true),
+            Err(WorkspaceError::AlreadyExists)
+        ));
+    }
+
+    #[test]
+    fn case_only_rename_second_step_failure_goes_back() {
+        let (_d, ws) = ws();
+        let root = ws.root().to_path_buf();
+        let a = ws.create_file(&root, "a.sql").unwrap();
+        // The target is a non-empty directory: the second step fails.
+        let t = root.join("A.sql");
+        std::fs::create_dir(&t).unwrap();
+        std::fs::write(t.join("keep"), "").unwrap();
+        assert!(ws.rename_with(&a, "A.sql", |_, _| true).is_err());
+        assert!(a.is_file());
+        assert!(t.join("keep").exists());
     }
 }
