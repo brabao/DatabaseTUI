@@ -289,7 +289,7 @@ const PG_SPLIT_BEFORE_SIGN: &[&str] = &["=", "<", ">", "<=", ">=", "<>", "+", "-
 
 /// Words a MySQL `SELECT` may take before its list (`STRAIGHT_JOIN` there
 /// is not a join), with `DISTINCT` and `ALL`.
-const SELECT_MODIFIERS: &[&str] = &[
+pub(super) const SELECT_MODIFIERS: &[&str] = &[
     "DISTINCT",
     "ALL",
     "DISTINCTROW",
@@ -362,7 +362,10 @@ const PAREN_KEYWORDS: &[&str] = &[
 /// Keywords after `AS` that are not names.
 const AFTER_AS: &[&str] = &["SELECT", "WITH", "VALUES", "TABLE", "NOT", "MATERIALIZED"];
 
-/// Keywords that end an operand (so a `-` after them is binary).
+/// Keywords that end an operand (so a `-` after them is binary), and that
+/// never name a column ([`Parser::name_keyword`]). The niladic values the
+/// lexer lists as keywords are all here; the others (`CURRENT_USER`,
+/// `LOCALTIME`, `USER`…) are names to the lexer and keep their case.
 const VALUE_KEYWORDS: &[&str] = &[
     "NULL",
     "END",
@@ -374,6 +377,34 @@ const VALUE_KEYWORDS: &[&str] = &[
 /// Words before `UPDATE` that make it part of another clause, not a table
 /// position (`FOR UPDATE`, `DO UPDATE`, `ON UPDATE`…).
 const NOT_UPDATE_STATEMENT: &[&str] = &["FOR", "DO", "KEY", "NO", "ON", "OF"];
+
+/// Keywords that may follow a table of a table list without being its
+/// alias (the reserved ones aside): `FOR UPDATE`, `WINDOW`, `FETCH`,
+/// MySQL's `PARTITION (p)` and `IGNORE INDEX`, SQLite's `INDEXED BY`.
+const TABLE_FOLLOWERS: &[&str] = &["FETCH", "FOR", "IGNORE", "INDEXED", "PARTITION", "WINDOW"];
+
+/// Words that end a table list (`FROM a, b WHERE …`): a `,` after them, at
+/// the list's depth, is not followed by a table.
+const TABLE_LIST_ENDS: &[&str] = &[
+    "DUPLICATE",
+    "EXCEPT",
+    "FETCH",
+    "FOR",
+    "GROUP",
+    "HAVING",
+    "INTERSECT",
+    "INTO",
+    "LIMIT",
+    "OFFSET",
+    "ORDER",
+    "RETURNING",
+    "SELECT",
+    "SET",
+    "UNION",
+    "VALUES",
+    "WHERE",
+    "WINDOW",
+];
 
 /// Words between `INSERT` and `INTO`.
 const INSERT_MODIFIERS: &[&str] = &[
@@ -522,6 +553,42 @@ fn significant(src: &str, tokens: &[Token]) -> Vec<Tok> {
     out
 }
 
+/// What the tokens before the one [`Parser::name_at`] looks at set up.
+#[derive(Default)]
+struct NameState {
+    /// A table name comes next; `Some(true)` when a column list may follow
+    /// it (`INSERT INTO t (a)`), `Some(false)` in a table list.
+    table_next: Option<bool>,
+    /// In `CREATE INDEX`, before `ON`.
+    index_on: bool,
+    /// The depths (open parentheses) of the open table lists, innermost
+    /// last: a `,` at the innermost one's depth is followed by a table.
+    lists: Vec<usize>,
+    /// For each open `(`/`[`: whether a table holds it (a join group, a
+    /// derived table, a table function's arguments), so that an alias may
+    /// follow its `)`.
+    opens: Vec<bool>,
+    /// The token before ended a table of a table list.
+    after_table: bool,
+    /// The statement is a `DELETE` (its `USING` lists tables).
+    delete: bool,
+}
+
+impl NameState {
+    /// A table list starts (or goes on) at `depth`: a table comes next.
+    fn tables_next(&mut self, depth: usize) {
+        self.table_next = Some(false);
+        self.open_list(depth);
+    }
+
+    /// Opens a table list at `depth`, unless one is open there.
+    fn open_list(&mut self, depth: usize) {
+        if self.lists.last() != Some(&depth) {
+            self.lists.push(depth);
+        }
+    }
+}
+
 /// The working state of [`Statement::parse`]. Per-token vectors are indexed
 /// like `toks`.
 struct Parser<'a> {
@@ -652,12 +719,10 @@ impl Parser<'_> {
     /// Marks keywords in name positions (design §6.6.3) and the names a
     /// column list may follow.
     fn names(&mut self) {
-        // After a table trigger: whether a column list may follow the name.
-        let mut table_next: Option<bool> = None;
-        let mut index_on = false;
+        let mut state = NameState::default();
         for c in 0..self.toks.len() {
             if self.is_code(c) {
-                let (name, target) = self.name_at(c, &mut table_next, &mut index_on);
+                let (name, target) = self.name_at(c, &mut state);
                 let kind = self.toks[c].kind;
                 self.name[c] = name && kind == TokenKind::Keyword;
                 // A name to the lexer is in a name position also after `AS`
@@ -694,7 +759,8 @@ impl Parser<'_> {
                     self.toks[i].kind,
                     TokenKind::Keyword | TokenKind::Identifier
                 );
-                (word && !self.name_pos[i]).then(|| self.text(i))
+                let comma = self.is_punct(Some(i), ",");
+                ((word && !self.name_pos[i]) || comma).then(|| self.text(i))
             })
             .collect();
         let marked = phrases::mark(&words);
@@ -704,16 +770,17 @@ impl Parser<'_> {
     }
 
     /// Whether code token `c` is in a name position and a name a column
-    /// list may follow, given what the tokens before it set up:
-    /// `table_next` (a table name comes next; `Some(true)` when a column
-    /// list may follow it) and `index_on` (in `CREATE INDEX`, before `ON`).
-    /// Updates both for the next token.
-    fn name_at(
-        &self,
-        c: usize,
-        table_next: &mut Option<bool>,
-        index_on: &mut bool,
-    ) -> (bool, bool) {
+    /// list may follow, given what the tokens before it set up in `state`
+    /// ([`NameState`]), which it updates for the next token.
+    ///
+    /// A table name comes after `FROM`, `JOIN`, `STRAIGHT_JOIN`, `UPDATE`,
+    /// MySQL's multi-table `DELETE`, `DELETE … USING`, and after a `,` of
+    /// such a table list (also inside a parenthesized join, `FROM (a, b)`);
+    /// a keyword right after a table of such a list that is neither
+    /// reserved nor one of [`TABLE_FOLLOWERS`] is its alias (`FROM t
+    /// nulls`). Table names and aliases can be case-sensitive (MySQL on
+    /// Linux), so they keep their case and no phrase holds them.
+    fn name_at(&self, c: usize, state: &mut NameState) -> (bool, bool) {
         let kind = self.toks[c].kind;
         let word_like = matches!(
             kind,
@@ -722,8 +789,14 @@ impl Parser<'_> {
         let (prev, next) = (self.prev_code[c], self.next_code[c]);
         // `name[c]` is not set yet, so this is the plain word.
         let w = self.word(c);
+        let depth = state.opens.len();
         let (mut name, mut target) = (false, false);
-        if let Some(list) = *table_next {
+        // Whether `c` ends a table of a table list, so an alias may follow.
+        let mut table_ends = false;
+        // Whether `c` is a `(` where a table goes (a join group or a
+        // derived table).
+        let mut table_paren = false;
+        if let Some(list) = state.table_next {
             let is_if = |p: Option<usize>| self.word_at(p) == "IF";
             // `IF [NOT] EXISTS`, the `ON` of `CREATE INDEX ON t` and
             // `LATERAL` come before the name.
@@ -734,17 +807,31 @@ impl Parser<'_> {
                     && (is_if(prev)
                         || (self.word_at(prev) == "NOT"
                             && is_if(prev.and_then(|p| self.prev_code[p])))))
-                || (w == "ON" && *index_on);
-            if !passes {
-                *table_next = None;
+                || (w == "ON" && state.index_on);
+            if !passes && !list && self.is_punct(Some(c), "(") {
+                table_paren = true;
+                // A join group, `FROM (a, b JOIN c)`, holds tables too; a
+                // derived table holds a query.
+                if matches!(self.word_at(next), "SELECT" | "WITH" | "VALUES" | "TABLE") {
+                    state.table_next = None;
+                } else {
+                    state.open_list(depth + 1);
+                }
+            } else if !passes {
+                state.table_next = None;
                 name = word_like;
                 target = word_like && list;
+                table_ends = word_like && !list;
             }
         }
         if self.is_punct(prev, ".") || self.is_punct(next, ".") {
             name = true;
             let before_dot = prev.and_then(|p| self.prev_code[p]);
             target |= self.is_punct(prev, ".") && before_dot.is_some_and(|b| self.target[b]);
+        }
+        // A qualified table name, `s.t`, ends at its last part.
+        if state.after_table && (self.is_punct(Some(c), ".") || self.is_punct(prev, ".")) {
+            table_ends = word_like || self.is_punct(Some(c), ".");
         }
         if kind == TokenKind::Keyword {
             if self.word_at(prev) == "AS" && !AFTER_AS.contains(&w) {
@@ -757,26 +844,74 @@ impl Parser<'_> {
                     name = true;
                 }
             }
+            // The alias of a table: `FROM t nulls`.
+            if state.after_table && !table_ends && !is_reserved(w) && !TABLE_FOLLOWERS.contains(&w)
+            {
+                name = true;
+            }
         }
         if kind == TokenKind::Keyword && !name {
             match w {
-                "FROM" if self.word_at(prev) != "DISTINCT" => *table_next = Some(false),
-                "JOIN" => *table_next = Some(false),
+                "FROM" if self.word_at(prev) != "DISTINCT" => state.tables_next(depth),
+                "JOIN" => state.tables_next(depth),
                 "UPDATE" if !NOT_UPDATE_STATEMENT.contains(&self.word_at(prev)) => {
-                    *table_next = Some(false)
+                    state.tables_next(depth)
                 }
-                "INTO" | "TABLE" | "REFERENCES" | "VIEW" => *table_next = Some(true),
+                "DELETE" if self.word_at(prev) != "ON" => {
+                    state.delete = true;
+                    // MySQL's multi-table `DELETE t1, t2 FROM …`.
+                    let target = self
+                        .words_after(c)
+                        .map(|(_, w)| w)
+                        .find(|w| !DELETE_MODIFIERS.contains(w));
+                    if target.is_some_and(|w| w != "FROM") {
+                        state.tables_next(depth);
+                    }
+                }
+                "USING" if state.delete && !self.is_punct(next, "(") => state.tables_next(depth),
+                "INTO" | "TABLE" | "REFERENCES" | "VIEW" => state.table_next = Some(true),
                 "INDEX" => {
-                    *table_next = Some(true);
-                    *index_on = true;
+                    state.table_next = Some(true);
+                    state.index_on = true;
                 }
-                "ON" if *index_on => {
-                    *table_next = Some(true);
-                    *index_on = false;
+                "ON" if state.index_on => {
+                    state.table_next = Some(true);
+                    state.index_on = false;
+                }
+                _ if TABLE_LIST_ENDS.contains(&w) && state.lists.last() == Some(&depth) => {
+                    state.lists.pop();
                 }
                 _ => {}
             }
         }
+        // `STRAIGHT_JOIN` (a name to the lexer) joins a table, unless it is a
+        // modifier of MySQL's `SELECT` list.
+        if kind == TokenKind::Identifier
+            && w == "STRAIGHT_JOIN"
+            && !name
+            && !(self.word_at(prev) == "SELECT" || SELECT_MODIFIERS.contains(&self.word_at(prev)))
+        {
+            state.tables_next(depth);
+        }
+        if kind == TokenKind::Punct {
+            match self.text(c) {
+                "," if state.lists.last() == Some(&depth) => state.table_next = Some(false),
+                "(" | "[" => {
+                    // The arguments of a table function: `FROM f(1) x`.
+                    state.opens.push(table_paren || state.after_table);
+                }
+                ")" | "]" => {
+                    let table = state.opens.pop().unwrap_or(false);
+                    let depth = state.opens.len();
+                    while state.lists.last().is_some_and(|&d| d > depth) {
+                        state.lists.pop();
+                    }
+                    table_ends = table && state.lists.last() == Some(&depth);
+                }
+                _ => {}
+            }
+        }
+        state.after_table = table_ends;
         (name && word_like, target)
     }
 
@@ -1708,6 +1843,30 @@ mod tests {
         ] {
             let s = parse(src).expect("supported");
             assert_eq!(s.flatten(), (0..s.tail.start).collect::<Vec<_>>(), "{src}");
+        }
+    }
+
+    /// Every niladic value the lexer lists as a keyword ends an operand and
+    /// names no column.
+    #[test]
+    fn niladic_keywords_are_values() {
+        for w in [
+            "CURRENT_CATALOG",
+            "CURRENT_DATE",
+            "CURRENT_ROLE",
+            "CURRENT_SCHEMA",
+            "CURRENT_TIME",
+            "CURRENT_TIMESTAMP",
+            "CURRENT_USER",
+            "LOCALTIME",
+            "LOCALTIMESTAMP",
+            "SESSION_USER",
+            "SYSTEM_USER",
+            "USER",
+        ] {
+            if crate::sql::is_keyword(w) {
+                assert!(VALUE_KEYWORDS.contains(&w), "{w}");
+            }
         }
     }
 

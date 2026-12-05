@@ -811,19 +811,22 @@ ORDER BY total DESC;
 
 O formatador só muda espaços e a caixa das palavras-chave; todo resultado é conferido contra
 a entrada (os mesmos tokens, na mesma ordem) e um statement que não passa fica como estava.
-Nomes (tabelas, colunas, funções, tipos) mantêm a caixa onde são nomes, assim como uma
-coluna com nome de palavra-chave numa lista de colunas, num item sozinho do `SELECT` ou do
-`ORDER BY` e no alvo de um `SET` (`SELECT key, next`, `CREATE TABLE t (key int)`); fora
-disso, um nome sem aspas que também é palavra-chave (`WHERE key = 1`) pode mudar de caixa, o
-que não muda seu sentido (nomes sem aspas ignoram a caixa). Algumas palavras-chave são
+Nomes (tabelas, aliases, colunas, funções, tipos) mantêm a caixa onde são nomes: no MySQL,
+nomes de tabela e aliases podem diferenciar maiúsculas de minúsculas (no Linux), então o
+formatador nunca muda a caixa de um nome. Uma tabela ou um alias com nome de palavra-chave
+também a mantém (`FROM t1, nulls first`), assim como uma coluna com nome de palavra-chave
+numa lista de colunas, num item sozinho do `SELECT` ou do `ORDER BY` e no alvo de um `SET`
+(`SELECT key, next`, `CREATE TABLE t (key int)`); fora disso, um nome de coluna que também é
+palavra-chave (`WHERE key = 1`) pode mudar de caixa, o que não muda seu sentido (nomes de
+coluna sem aspas ignoram a caixa em todos os bancos suportados). Algumas palavras-chave são
 frases cujas palavras o lexer em parte lê como nomes (`WITH TIME ZONE`, `AT TIME ZONE`,
 `LOCK IN SHARE MODE`, `CURRENT ROW`, `NULLS FIRST`, `TRUE`): suas palavras mudam de caixa
 juntas, e as mesmas palavras fora de uma dessas frases (`SELECT time, mode`) são nomes e
-mantêm a caixa. Ele formata `SELECT`, `WITH`,
-`VALUES`, `TABLE`, `INSERT`, `REPLACE`, `UPDATE`, `DELETE`, `CREATE VIEW`, `CREATE TABLE` e
-`CREATE INDEX`; qualquer outro statement (`ALTER`, `CREATE FUNCTION`, o corpo de um
-`CREATE TRIGGER … BEGIN … END`, `DO`, `SET`, `GRANT`, …) fica exatamente como estava, e a
-barra de status os conta (`formatado; 2 statements não suportados ficaram como estavam`).
+mantêm a caixa. Ele formata `SELECT`, `WITH`, `VALUES`, `TABLE`, `INSERT`, `REPLACE`,
+`UPDATE`, `DELETE`, `CREATE VIEW`, `CREATE TABLE` e `CREATE INDEX`; qualquer outro statement
+(`ALTER`, `CREATE FUNCTION`, o corpo de um `CREATE TRIGGER … BEGIN … END`, `DO`, `SET`,
+`GRANT`, …) fica exatamente como estava, e a barra de status os conta (`formatado; 2
+statements não suportados ficaram como estavam`).
 
 Os ajustes ficam no `config.toml` (veja [Configuração](#configuração)): `keyword_case`
 (`upper`, o padrão, `lower` ou `preserve`), `lines_between_statements` (de 0 a 2, padrão 1) e
@@ -1398,9 +1401,9 @@ Os nomes, por tabela (a ordem da lista decide entre duas teclas suas):
 - O formatador não tem parser de SQL: trabalha com os statements que reconhece pelas
   primeiras palavras-chave e com uma estrutura rasa, e um statement que não conhece fica
   intacto. Um `CREATE TRIGGER`/`PROCEDURE` com corpo `BEGIN … END` fica como está (uma
-  linha em branco entre o cabeçalho e o `BEGIN` ainda o divide). Em larguras estreitas (`max_line_length` de 40) uma
-  chamada curta pode quebrar por causa do texto que vem depois dela, e a linha de um frame
-  de janela (`ROWS BETWEEN … AND …`) nunca quebra.
+  linha em branco entre o cabeçalho e o `BEGIN` ainda o divide). Em larguras estreitas
+  (`max_line_length` de 40) uma chamada curta pode quebrar por causa do texto que vem
+  depois dela, e a linha de um frame de janela (`ROWS BETWEEN … AND …`) nunca quebra.
 - O `Ctrl+Alt+L` é do bloqueio de tela no KDE, no Xfce e no Cinnamon; use `Alt+Shift+F` lá.
 - Um `.part` deixado por uma queda impede exportar para aquele destino até você removê-lo.
 - O JSON reformatado no visualizador de valores serve só para leitura; copiar entrega o

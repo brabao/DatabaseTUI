@@ -545,16 +545,20 @@ does not support (including compound `CREATE … BEGIN … END` bodies, which `f
 verbatim); both count as skipped. `keyword_case` only touches `TokenKind::Keyword` tokens
 that are not in a name position, and the words of a phrase from `format::phrases` (a
 data table: `WITH TIME ZONE`, `LOCK IN SHARE MODE`, `TRUE`…), recognized by their token
-sequence outside name positions. A keyword that is not reserved (`sql::keywords`) keeps
-its case where the tree shows a column (a column list, a bare `SELECT`/`ORDER BY` item, a
-`SET` target); the completion analyzer reads such keywords as names too. `format::map_offset` carries the cursor over to the same
-token. The app side (`app::format`) picks the lines (the whole file, or the lines a selection
-touches, or the lines a vim `=` gives; a range whose first line starts inside a string or
-comment, per `TokenCache::line_start_state`, is refused), reads the settings
-(`.editorconfig`, then `[format]` of `config.toml`), formats on the UI thread (10,000 lines take about 50 ms in release;
-`tests/format_bench.rs`), replaces only the changed span as one undo group and resets the
-vim and snippet state. `Action::Format` has global scope like `Run` and `Explain`; in vim,
-`=` is `Operator::Format` and reports `VimOutcome::Format { lines }`, and the app applies it.
+sequence outside name positions (no phrase of more than one word starts right after a
+`,`). Table names and aliases are name positions, also after a `,` of a table list and
+after `STRAIGHT_JOIN` (MySQL's can be case-sensitive). A keyword that is not reserved
+(`sql::keywords`) keeps its case where the tree shows a column (a column list, a bare
+`SELECT`/`ORDER BY` item, a `SET` target); the completion analyzer reads such keywords as
+names too. `format::map_offset` carries the cursor over to the same token. The app side
+(`app::format`) picks the lines (the whole file, or the lines a selection touches, or the
+lines a vim `=` gives; a range whose first line starts inside a string or comment, per
+`TokenCache::line_start_state`, is refused), reads the settings (`.editorconfig`, then
+`[format]` of `config.toml`), formats on the UI thread (10,000 lines take about 50 ms in
+release; `tests/format_bench.rs`), replaces only the changed span as one undo group and
+resets the vim and snippet state. `Action::Format` has global scope like `Run` and
+`Explain`; in vim, `=` is `Operator::Format` and reports `VimOutcome::Format { lines }`,
+and the app applies it.
 
 ### `TokenCache`
 

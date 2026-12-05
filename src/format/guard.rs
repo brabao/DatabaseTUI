@@ -10,7 +10,11 @@
 //!    compared without ASCII case (so a name outside a phrase never changes
 //!    case, and a word that stops being a keyword is a change). A word next
 //!    to a `.`, a name before `(` and a name right after `AS`, `FROM`,
-//!    `JOIN`, `INTO`, `UPDATE` or `TABLE` is in no phrase here;
+//!    `JOIN`, `STRAIGHT_JOIN` (not a `SELECT` modifier), `INTO`, `UPDATE`
+//!    or `TABLE` is in no phrase here, and no phrase of more than one word
+//!    starts right after a `,` (a table of a `FROM t1, …` list). Any lexer
+//!    keyword still may change case anywhere: the formatter alone keeps a
+//!    table named like a keyword (`FROM t1, nulls`) as it was;
 //! 2. strings, comments and quoted names are therefore byte for byte the same;
 //! 3. [`split_statements`](crate::sql::split_statements) finds as many
 //!    statements in both, each with the same tokens other than comments.
@@ -23,6 +27,7 @@
 use std::ops::Range;
 
 use super::phrases;
+use super::structure::SELECT_MODIFIERS;
 use crate::sql::{split_tokens, Token, TokenKind};
 #[cfg(test)]
 use crate::sql::{tokenize, Dialect};
@@ -102,9 +107,16 @@ fn same_token(a_src: &str, a: &Token, b_src: &str, b: &Token) -> Same {
 }
 
 /// For each of `tokens` (none of them whitespace), whether a keyword phrase
-/// holds it. The name positions here are only those the formatter surely
-/// sees too (see the module's rule 1), so the guard accepts at least every
-/// phrase the formatter recases.
+/// holds it, outside the name positions of the module's rule 1.
+///
+/// Those name positions are meant to be among the formatter's, so that the
+/// guard accepts every phrase the formatter recases. They are not strictly
+/// so: the guard takes the word after `FROM`, `UPDATE`… for a name without
+/// asking whether that keyword is itself a name or part of another clause
+/// (`t.from at local`, `x AS from at local`, `FOR UPDATE`, where the
+/// formatter sees no table position). In such text
+/// a phrase the formatter recased is refused, and the statement is left as
+/// it was: a refusal, never a wrong result.
 fn phrase_words(src: &str, tokens: &[&Token]) -> Vec<bool> {
     let text = |t: &Token| &src[t.start..t.end];
     let code: Vec<usize> = (0..tokens.len())
@@ -113,27 +125,38 @@ fn phrase_words(src: &str, tokens: &[&Token]) -> Vec<bool> {
     let punct = |k: Option<&usize>, p: &str| {
         k.is_some_and(|&i| tokens[i].kind == TokenKind::Punct && text(tokens[i]) == p)
     };
-    let keyword = |k: Option<&usize>, set: &[&str]| {
+    let is_word = |k: Option<&usize>, kinds: &[TokenKind], set: &[&str]| {
         k.is_some_and(|&i| {
-            tokens[i].kind == TokenKind::Keyword
+            kinds.contains(&tokens[i].kind)
                 && set.iter().any(|w| text(tokens[i]).eq_ignore_ascii_case(w))
         })
     };
+    let keyword = |k: Option<&usize>, set: &[&str]| is_word(k, &[TokenKind::Keyword], set);
     let words: Vec<Option<&str>> = code
         .iter()
         .enumerate()
         .map(|(k, &i)| {
             let t = tokens[i];
+            if t.kind == TokenKind::Punct && text(t) == "," {
+                return Some(",");
+            }
             if !matches!(t.kind, TokenKind::Keyword | TokenKind::Identifier) {
                 return None;
             }
             let (prev, next) = (k.checked_sub(1).and_then(|p| code.get(p)), code.get(k + 1));
+            let before_prev = k.checked_sub(2).and_then(|p| code.get(p));
             let dotted = punct(prev, ".") || punct(next, ".");
+            // `STRAIGHT_JOIN` (a name to the lexer) joins a table, unless it
+            // is a modifier of MySQL's `SELECT` list.
+            let word_kinds = [TokenKind::Keyword, TokenKind::Identifier];
+            let straight_join = is_word(prev, &[TokenKind::Identifier], &["STRAIGHT_JOIN"])
+                && !is_word(before_prev, &word_kinds, &["SELECT"])
+                && !is_word(before_prev, &word_kinds, SELECT_MODIFIERS);
             let named = t.kind == TokenKind::Identifier
                 && (punct(next, "(")
                     || keyword(prev, &["AS", "JOIN", "INTO", "UPDATE", "TABLE"])
-                    || (keyword(prev, &["FROM"])
-                        && !keyword(k.checked_sub(2).and_then(|p| code.get(p)), &["DISTINCT"])));
+                    || (keyword(prev, &["FROM"]) && !keyword(before_prev, &["DISTINCT"]))
+                    || straight_join);
             (!dotted && !named).then(|| text(t))
         })
         .collect();
