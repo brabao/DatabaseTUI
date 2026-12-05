@@ -84,7 +84,7 @@ from 0 to 255 (a palette index). The defaults below are the truecolor values of 
 | `error` | color | `#f7768e` | `"#rrggbb"` or 0 to 255 | Error messages |
 | `warning` | color | `#e0af68` | `"#rrggbb"` or 0 to 255 | Warnings |
 | `ok` | color | `#9ece6a` | `"#rrggbb"` or 0 to 255 | Success messages |
-| `production` | color | `#d7263d` | `"#rrggbb"` or 0 to 255 | Marker for production connections (see [Production safety](../guides/production-safety.md)) |
+| `production` | color | `#d7263d` | `"#rrggbb"` or 0 to 255 | Marker for production connections (see [Production safety](../guides/production-safety.md#production-connections)) |
 
 ## `[keys]`
 

@@ -80,7 +80,7 @@ Algumas coisas se comportam de forma diferente sem um desktop por perto:
   Termux dá acesso a elas.
 - **Senhas.** Sem um keyring utilizável, o databasetui avisa uma vez por execução e guarda
   as senhas só na memória: elas são pedidas de novo na próxima vez que você o abrir. Veja
-  [Conexões](../guides/connections.md).
+  [Conexões](../guides/connections.md#senhas).
 - **Área de transferência.** Com `clipboard = "auto"`, uma cópia sempre preenche o clipboard
   interno do databasetui e envia uma sequência OSC 52 ao terminal; ela só preenche também o
   clipboard do sistema quando há um clipboard de desktop local. Veja a
