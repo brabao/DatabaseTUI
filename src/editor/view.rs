@@ -11,7 +11,8 @@ use ratatui::{
     widgets::StatefulWidget,
 };
 
-use super::buffer::{cell_width_at, display_col, Buffer, Pos};
+pub use super::buffer::is_invisible_format;
+use super::buffer::{cell_width_at, cursor_cell, Buffer, Pos};
 use super::tokens::TokenCache;
 use super::vim::VisualSpan;
 use crate::sql::{Token, TokenKind};
@@ -131,7 +132,7 @@ impl EditorView<'_> {
         if row >= area.height as usize {
             return None;
         }
-        let dcol = display_col(&self.buf.line(cur.line), cur.col, self.buf.tab_width());
+        let dcol = cursor_cell(&self.buf.line(cur.line), cur.col, self.buf.tab_width());
         let rel = dcol.checked_sub(state.left_col)?;
         if rel >= text_w {
             return None;
@@ -160,7 +161,7 @@ impl EditorView<'_> {
             return;
         }
         let line = self.buf.line(cur.line);
-        let dcol = display_col(&line, cur.col, self.buf.tab_width());
+        let dcol = cursor_cell(&line, cur.col, self.buf.tab_width());
         let cw = line
             .chars()
             .nth(cur.col)
@@ -235,6 +236,8 @@ impl EditorView<'_> {
         let mut mix = matches.partition_point(|m| m.end <= line_start);
         let mut byte = line_start;
         let mut dcol = 0usize;
+        // Screen x of the last char drawn whole, for combining marks.
+        let mut last_x: Option<u16> = None;
         // Precedence: current match, selection, other matches, line.
         let style_at = |col: usize, fg: Color, hit: Option<usize>| {
             let selected = sel.is_some_and(|(s, e)| col >= s && col < e);
@@ -278,18 +281,29 @@ impl EditorView<'_> {
             let hit = matches.get(mix).filter(|m| m.start <= byte).map(|_| mix);
             byte += len;
             if w == 0 {
+                // A combining mark joins the cell of the char before it.
+                if let Some(x) = last_x {
+                    let mut sym = frame[(x, y)].symbol().to_owned();
+                    sym.push(ch);
+                    frame[(x, y)].set_symbol(&sym);
+                }
                 continue;
             }
+            last_x = None;
             if dcol >= right {
                 return;
             }
             let end = dcol + w;
             if end > left {
                 let style = style_at(col, fg, hit);
-                if dcol >= left && end <= right && !ch.is_control() {
+                if dcol >= left && end <= right && is_invisible_format(ch) {
+                    let x = x0 + (dcol - left) as u16;
+                    frame.set_string(x, y, "·", style.fg(self.theme.dim));
+                } else if dcol >= left && end <= right && !ch.is_control() {
                     let mut tmp = [0u8; 4];
                     let x = x0 + (dcol - left) as u16;
                     frame.set_string(x, y, ch.encode_utf8(&mut tmp), style);
+                    last_x = Some(x);
                     if w == 2 {
                         // `set_string` resets the trailing cell; keep its bg.
                         if let Some(bg) = style.bg {
@@ -719,6 +733,101 @@ mod tests {
         assert_eq!(g.pos_at(12, 5, &long), Pos { line: 0, col: 0 });
         assert_eq!(g.pos_at(13, 5, &long), Pos { line: 0, col: 0 });
         assert_eq!(g.pos_at(14, 5, &long), Pos { line: 0, col: 1 });
+    }
+
+    fn view_of(b: &Buffer) -> EditorView<'_> {
+        // Leaked theme/tokens keep the helper short; tests only.
+        EditorView {
+            buf: b,
+            tokens: Box::leak(Box::new(synced(b, Dialect::Generic))),
+            theme: Box::leak(Box::new(Theme::default())),
+            focused: true,
+            search: None,
+            visual: None,
+            snippet_ranges: &[],
+        }
+    }
+
+    #[test]
+    fn combining_marks_share_the_letter_cell() {
+        let mut b = Buffer::from_text("e\u{301}xa\u{308}");
+        let mut st = EditorViewState::default();
+        let term = render(&b, 12, 2, &mut st);
+        let buf = term.backend().buffer();
+        // Gutter "1 " = 2 cells.
+        assert_eq!(buf[(2, 0)].symbol(), "e\u{301}");
+        assert_eq!(buf[(3, 0)].symbol(), "x");
+        assert_eq!(buf[(4, 0)].symbol(), "a\u{308}");
+        // The cursor on the accent, and after it.
+        let area = Rect::new(0, 0, 12, 2);
+        b.set_cursor(Pos { line: 0, col: 1 });
+        assert_eq!(view_of(&b).cursor_screen_pos(area, &st), Some((2, 0)));
+        b.set_cursor(Pos { line: 0, col: 2 });
+        assert_eq!(view_of(&b).cursor_screen_pos(area, &st), Some((3, 0)));
+        // Search highlight and selection cover the accented cell.
+        let matches = [0..2, 5..6];
+        b.set_cursor(Pos { line: 0, col: 3 });
+        let term = render_with(&b, 12, 2, &mut st, Some((&matches, None)));
+        assert_eq!(
+            term.backend().buffer()[(2, 0)].bg,
+            Theme::default().search_bg
+        );
+        b.set_cursor(Pos { line: 0, col: 0 });
+        b.extend_selection_to(Pos { line: 0, col: 2 });
+        let term = render(&b, 12, 2, &mut st);
+        let buf = term.backend().buffer();
+        assert_eq!(buf[(2, 0)].bg, Theme::default().selection_bg);
+        assert_ne!(buf[(3, 0)].bg, Theme::default().selection_bg);
+    }
+
+    #[test]
+    fn invisible_format_chars_draw_a_dim_mark() {
+        let b = Buffer::from_text("a\u{202E}b\u{200B}c");
+        let mut st = EditorViewState::default();
+        let term = render(&b, 12, 2, &mut st);
+        let buf = term.backend().buffer();
+        let theme = Theme::default();
+        let syms: String = (2..7).map(|x| buf[(x, 0)].symbol().to_owned()).collect();
+        assert_eq!(syms, "a\u{b7}b\u{b7}c");
+        assert_eq!(buf[(3, 0)].fg, theme.dim);
+        assert_eq!(buf[(5, 0)].fg, theme.dim);
+        assert!(is_invisible_format('\u{FEFF}') && !is_invisible_format('\u{301}'));
+    }
+
+    #[test]
+    fn pos_at_with_combining_marks_and_invisible_chars() {
+        // "e" + accent, then an invisible char, then "x".
+        let b = Buffer::from_text("e\u{301}\u{202E}x");
+        let st = EditorViewState::default();
+        let g = EditorGeometry::new(&b, Rect::new(0, 0, 20, 3), &st);
+        // Cells from x = 2: "e\u{301}", "\u{b7}", "x".
+        assert_eq!(g.pos_at(2, 0, &b), Pos { line: 0, col: 0 });
+        assert_eq!(g.pos_at(3, 0, &b), Pos { line: 0, col: 2 });
+        assert_eq!(g.pos_at(4, 0, &b), Pos { line: 0, col: 3 });
+        assert_eq!(g.pos_at(5, 0, &b), Pos { line: 0, col: 4 });
+    }
+
+    #[test]
+    fn tab_wide_char_and_horizontal_scroll_together() {
+        let mut b = Buffer::from_text("\t東京e\u{301}x");
+        b.set_tab_width(4);
+        b.set_cursor(Pos { line: 0, col: 3 });
+        let mut st = EditorViewState {
+            top_line: 0,
+            left_col: 5,
+        };
+        // Tab 0..4, 東 4..6, 京 6..8, e 8, x 9. Left edge cuts 東.
+        let term = render(&b, 10, 2, &mut st);
+        let buf = term.backend().buffer();
+        assert_eq!(buf[(2, 0)].symbol(), " ");
+        assert_eq!(buf[(3, 0)].symbol(), "京");
+        assert_eq!(buf[(5, 0)].symbol(), "e\u{301}");
+        assert_eq!(buf[(6, 0)].symbol(), "x");
+        let g = EditorGeometry::new(&b, Rect::new(0, 0, 10, 2), &st);
+        assert_eq!(g.pos_at(2, 0, &b), Pos { line: 0, col: 1 });
+        assert_eq!(g.pos_at(4, 0, &b), Pos { line: 0, col: 2 });
+        assert_eq!(g.pos_at(5, 0, &b), Pos { line: 0, col: 3 });
+        assert_eq!(g.pos_at(6, 0, &b), Pos { line: 0, col: 5 });
     }
 
     #[test]

@@ -177,9 +177,36 @@ fn new_instance() -> u64 {
     NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Display width of `c` in cells; control chars count as one cell.
+/// Whether `c` is an invisible direction or formatting character that the
+/// editor draws as a visible one-cell mark (`·`) instead of letting it
+/// reorder or hide SQL text ("Trojan Source"):
+///
+/// - `U+200B`–`U+200F`: zero-width space, (non-)joiners, LRM and RLM;
+/// - `U+202A`–`U+202E`: bidi embeddings, overrides and `PDF`;
+/// - `U+2060`–`U+2064`: word joiner and the invisible math operators;
+/// - `U+2066`–`U+2069`: bidi isolates;
+/// - `U+FEFF`: zero-width no-break space (BOM).
+///
+/// The text itself is never changed, only how it is drawn.
+pub fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Display width of `c` in cells. Control chars and invisible format chars
+/// (drawn as a mark) count as one cell; combining marks as zero.
 fn cell_width(c: char) -> usize {
-    c.width().unwrap_or(1)
+    if is_invisible_format(c) {
+        1
+    } else {
+        c.width().unwrap_or(1)
+    }
 }
 
 /// Cells `c` takes when it starts at display column `at`: a tab runs to the
@@ -198,6 +225,25 @@ pub(crate) fn display_col(line: &str, col: usize, tab: usize) -> usize {
     line.chars()
         .take(col)
         .fold(0, |at, c| at + cell_width_at(c, at, tab))
+}
+
+/// Display column of the cell char column `col` of `line` is drawn in: the
+/// same as [`display_col`], except that a zero-width char (a combining mark)
+/// shares the cell of the char it combines with.
+pub(crate) fn cursor_cell(line: &str, col: usize, tab: usize) -> usize {
+    let mut at = 0;
+    let mut base = 0;
+    for c in line.chars().take(col) {
+        let w = cell_width_at(c, at, tab);
+        if w > 0 {
+            base = at;
+        }
+        at += w;
+    }
+    match line.chars().nth(col) {
+        Some(c) if cell_width_at(c, at, tab) == 0 => base,
+        _ => at,
+    }
 }
 
 /// An editable text buffer.
@@ -1664,6 +1710,25 @@ mod tests {
         assert_eq!(b.cursor(), p(0, 0));
         b.move_cursor(Motion::LineStart, false);
         assert_eq!(b.cursor(), p(0, 0));
+    }
+
+    #[test]
+    fn display_col_counts_combining_marks_as_zero() {
+        assert_eq!(display_col("e\u{301}x", 2, 4), 1);
+        assert_eq!(display_col("a\u{308}\u{308}b", 3, 4), 1);
+        // Invisible format chars take one cell.
+        assert_eq!(display_col("a\u{202E}\u{200B}b", 3, 4), 3);
+        assert_eq!(cursor_cell("e\u{301}x", 1, 4), 0);
+        assert_eq!(cursor_cell("e\u{301}x", 2, 4), 1);
+        assert_eq!(cursor_cell("東\u{301}x", 1, 4), 0);
+    }
+
+    #[test]
+    fn copy_keeps_invisible_format_chars() {
+        let mut b = Buffer::from_text("a\u{202E}b");
+        b.set_cursor(Pos { line: 0, col: 0 });
+        b.extend_selection_to(Pos { line: 0, col: 3 });
+        assert_eq!(b.selected_text().as_deref(), Some("a\u{202E}b"));
     }
 
     #[test]
