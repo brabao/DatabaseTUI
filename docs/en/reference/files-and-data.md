@@ -7,9 +7,9 @@ description: Where databasetui keeps its settings, connections, workspace, histo
 |---|---|
 | `~/.config/databasetui/config.toml` | settings (`language`, `clipboard`, `keymap`, `connect_timeout_secs`, `[editor]`, `[completion]`, `[format]`, `[theme]`, `[keys]`, `mouse`) |
 | `~/.config/databasetui/snippets.toml` | your snippets (optional; see [Autocomplete and snippets](../guides/autocomplete-snippets.md)) |
-| `~/.config/databasetui/connections.toml` | saved connections (never contains passwords; those go to the system keyring) |
-| `~/.local/share/databasetui/workspace/` | your SQL files (and their `.editorconfig`) |
-| `~/.local/share/databasetui/history.sqlite` | execution history with the database and error position of each entry (mode 0600, last 5,000 entries) |
+| `~/.config/databasetui/connections.toml` | saved connections (see [Connections](../guides/connections.md); never contains passwords; those go to the system keyring) |
+| `~/.local/share/databasetui/workspace/` | your SQL files (see the [Editor](../guides/editor.md); and their `.editorconfig`) |
+| `~/.local/share/databasetui/history.sqlite` | execution history (see [Output and history](../guides/output-history.md)) with the database and error position of each entry (mode 0600, last 5,000 entries) |
 | `~/.local/share/databasetui/session.toml` | open tabs, connections and databases, cursors and panels (mode 0600) |
 | `~/.local/share/databasetui/file-connections.toml` | the connection and database each workspace file remembers |
 | `~/.local/share/databasetui/drafts/` | unsaved-tab drafts, deleted on a normal quit (directory 0700, files 0600) |

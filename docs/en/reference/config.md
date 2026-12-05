@@ -17,7 +17,7 @@ that entry keeps its default and the rest of the file still applies.
 | `language` | string | from the environment | `"en"`, `"pt-BR"` | Interface language; without it, `LANG`/`LC_ALL` starting with `pt` selects Portuguese and anything else English (see [Language](../customization/language.md)) |
 | `clipboard` | string | `"auto"` | `"auto"`, `"osc52"`, `"system"` | How copies reach the system clipboard: `auto` sends OSC 52 and also fills the system clipboard when a local one is available, `osc52` only sends OSC 52 (works over SSH), `system` only uses the system clipboard (falls back to OSC 52 when unavailable) |
 | `keymap` | string | `"standard"` | `"standard"`, `"vim"` | The editor's key scheme (see [Vim mode](../guides/vim-mode.md)) |
-| `mouse` | boolean | `true` | `true`, `false` | Whether the mouse acts in the app; `false` leaves it to the terminal (text selection) |
+| `mouse` | boolean | `true` | `true`, `false` | Whether the mouse acts in the app (see [Mouse](../guides/mouse.md)); `false` leaves it to the terminal (text selection) |
 | `connect_timeout_secs` | integer | `10` | 1 to 120 | How long opening a network connection may take, in seconds |
 
 ## `[editor]`
@@ -44,7 +44,7 @@ How the autocomplete list behaves (see [Autocomplete and snippets](../guides/aut
 
 ## `[format]`
 
-How the SQL formatter lays text out (`Ctrl+Alt+L` / `Alt+Shift+F`). The indent comes from
+How the SQL formatter lays text out (`Ctrl+Alt+L` / `Alt+Shift+F`; see [Format SQL](../guides/format-sql.md)). The indent comes from
 `[editor]` and `.editorconfig`.
 
 | Key | Type | Default | Values | Meaning |
@@ -84,7 +84,7 @@ from 0 to 255 (a palette index). The defaults below are the truecolor values of 
 | `error` | color | `#f7768e` | `"#rrggbb"` or 0 to 255 | Error messages |
 | `warning` | color | `#e0af68` | `"#rrggbb"` or 0 to 255 | Warnings |
 | `ok` | color | `#9ece6a` | `"#rrggbb"` or 0 to 255 | Success messages |
-| `production` | color | `#d7263d` | `"#rrggbb"` or 0 to 255 | Marker for production connections |
+| `production` | color | `#d7263d` | `"#rrggbb"` or 0 to 255 | Marker for production connections (see [Production safety](../guides/production-safety.md)) |
 
 ## `[keys]`
 
@@ -180,7 +180,7 @@ ignores the whole file, keeps the built-ins and writes a warning with the line t
 ## connections.toml
 
 Saved connections live in `connections.toml` in the configuration folder; it never contains
-passwords, which go to the system keyring. The SSH tunnel of a connection is a sub-table:
+passwords, which go to the system keyring. The SSH tunnel of a connection (see [SSH tunnels](../guides/ssh-tunnels.md)) is a sub-table; the connections themselves are described in [Connections](../guides/connections.md):
 
 ```toml
 [[connection]]
