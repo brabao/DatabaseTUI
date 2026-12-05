@@ -1,10 +1,11 @@
-//! Helpers shared by the integration tests: the README shortcut check, the
+//! Helpers shared by the integration tests: the docs shortcut check, the
 //! headless [`app::TestApp`], the scripted [`fake_session::FakeSession`], the
 //! integration servers ([`net`]) and the in-process SSH server
 //! ([`ssh_server`]). Each test crate uses only part of them.
 #![allow(dead_code)]
 
 pub mod app;
+pub mod docs;
 pub mod fake_session;
 pub mod heavy_home;
 pub mod net;
@@ -16,9 +17,8 @@ use databasetui::i18n::tr;
 
 /// `(key tokens, action cell)` of every two-column table row. The key cell is
 /// stripped of backticks and split on `" / "`.
-fn rows(readme: &str) -> Vec<(Vec<String>, String)> {
-    readme
-        .lines()
+fn rows(page: &str) -> Vec<(Vec<String>, String)> {
+    page.lines()
         .filter(|l| l.starts_with('|'))
         .filter_map(|l| {
             let cells: Vec<&str> = l.trim().trim_matches('|').split('|').collect();
@@ -37,12 +37,12 @@ fn rows(readme: &str) -> Vec<(Vec<String>, String)> {
 }
 
 /// Every binding (the panels' ones included) and every navigation key must
-/// have a README row whose action cell is its title (optionally followed by
+/// have a docs row whose action cell is its title (optionally followed by
 /// a parenthetical note) and whose key cell lists each of its chord labels
 /// as a whole token. Navigation rows list the standard and the vim keys;
 /// the vim section rows list the vim keys.
-pub fn check(readme: &str) {
-    let rows = rows(readme);
+pub fn check(page: &str) {
+    let rows = rows(page);
     let find = |title: &str, labels: &[String]| {
         let note = format!("{title} (");
         assert!(
@@ -50,12 +50,12 @@ pub fn check(readme: &str) {
                 (action == title || action.starts_with(&note))
                     && labels.iter().all(|l| tokens.contains(l))
             }),
-            "no README row for {title:?} with keys {labels:?}"
+            "no docs row for {title:?} with keys {labels:?}"
         );
     };
     for b in DEFAULT_BINDINGS {
         let labels: Vec<String> = b.chords.iter().map(Chord::label).collect();
-        // The README mirrors the help, where related actions share a row.
+        // The docs mirror the help, where related actions share a row.
         find(tr(b.action.help_title()), &labels);
     }
     for (nav, standard, vim) in NAV_HELP {
@@ -68,16 +68,15 @@ pub fn check(readme: &str) {
 }
 
 /// The `(table, name, action)` rows of the three-column tables in the
-/// README section headed `heading`, backticks stripped.
-fn name_rows(readme: &str, heading: &str) -> Vec<(String, String, String)> {
-    let start = readme
+/// docs section headed `heading`, backticks stripped.
+fn name_rows(page: &str, heading: &str) -> Vec<(String, String, String)> {
+    let start = page
         .lines()
         .position(|l| l == heading)
         .unwrap_or_else(|| panic!("no {heading:?} section"));
-    readme
-        .lines()
+    page.lines()
         .skip(start + 1)
-        .take_while(|l| !l.starts_with("## ") && !l.starts_with("### "))
+        .take_while(|l| !l.starts_with("## "))
         .filter(|l| l.starts_with('|') && !l.starts_with("|---"))
         .filter_map(|l| {
             let cells: Vec<String> = l
@@ -95,12 +94,12 @@ fn name_rows(readme: &str, heading: &str) -> Vec<(String, String, String)> {
         .collect()
 }
 
-/// The README's "Remapping keys" section lists every configurable name
+/// The remapping page's names section lists every configurable name
 /// with its table (and, for an action, its title), and nothing else.
-pub fn check_action_names(readme: &str, heading: &str) {
+pub fn check_action_names(page: &str, heading: &str) {
     use databasetui::app::keys::{Action, KeyTable, VIM_KEY_NAMES};
-    let rows = name_rows(readme, heading);
-    // Table-major, as the README lists them: the order decides between two
+    let rows = name_rows(page, heading);
+    // Table-major, as the docs list them: the order decides between two
     // user entries (`Bindings::build`).
     let mut want: Vec<(String, String)> = Vec::new();
     for t in KeyTable::ALL
@@ -129,14 +128,14 @@ pub fn check_action_names(readme: &str, heading: &str) {
         .map(|(t, n, _)| (t.clone(), n.clone()))
         .collect();
     for w in &want {
-        assert!(got.contains(w), "{w:?} missing from the README");
+        assert!(got.contains(w), "{w:?} missing from the docs");
     }
     for g in &got {
         assert!(
             want.contains(g),
-            "{g:?} in the README is not a configurable name"
+            "{g:?} in the docs is not a configurable name"
         );
     }
     assert_eq!(got.len(), want.len(), "a name is listed twice");
-    assert_eq!(got, want, "the README lists the names out of order");
+    assert_eq!(got, want, "the docs list the names out of order");
 }
