@@ -218,6 +218,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The help, the READMEs and the palette list the new keys; `docs/ARCHITECTURE.md` has an
     "EXPLAIN and formatting (M7)" section and `CONTRIBUTING.md` explains the plan fixtures
     and the two benches (`tests/editor_bench.rs`, `tests/format_bench.rs`, ignored).
+- Milestone M8, polish:
+  - The mouse (`mouse = true` by default; `false` leaves the terminal's own selection):
+    click, double click, drag and wheel in the panels, tabs, dividers and dialogs, the
+    same actions as the keys; in the editor, click, drag, word and line selection, with
+    Neovim's behaviour in vim mode (a click in insert ends the insert so far as one undo
+    step and `.`, `Shift`+click extends) and a clickable completion list.
+  - Resizable panels: `Alt+Shift`+arrows or dragging a divider (double click or "Reset
+    layout" in the palette restores the defaults), saved in `session.toml`; the tabs bar
+    shows `‹` and `›` when tabs are hidden.
+  - A truecolor theme with a hand-picked 256-color fallback (detected from `COLORTERM` and
+    `TERM`, or `[theme] colors`), a light theme (`[theme] name = "light"`) and per-color
+    overrides; a bad value warns and never resets the rest of `config.toml`.
+  - Remappable shortcuts: `[keys]`, `[keys.files|databases|result|plan|output]` and
+    `[keys.vim]` (leader and the keys after it), with warnings for unknown names,
+    conflicts and keys that hide navigation or vim keys; the help, palette, status bar
+    and messages show your keys.
+  - Unicode in the editor: combining marks are drawn with their letter and invisible
+    format characters (bidi controls, ZWJ, BOM, ...) as a dim `·`.
+  - Formatter and autocomplete: keyword phrases (`WITH TIME ZONE`, `AT TIME ZONE`, `LOCK IN
+    SHARE MODE`, `NULLS FIRST`, window frame bounds, `IS [NOT] DISTINCT FROM`) change case
+    as a unit and names keep theirs; columns named like non-reserved keywords (`next`,
+    `key`, `rows`, ...) still derive for completion.
+  - `docs/ARCHITECTURE.md` sections on the mouse, the theme, the panel sizes, the
+    `testing` feature and the release.
 - Releases and installation:
   - A release workflow (`.github/workflows/release.yml`) builds static Linux binaries
     (x86_64 and aarch64, musl) and macOS binaries (Apple silicon and Intel), packaged as
@@ -308,6 +332,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Rerunning while an `EXPLAIN` runs in an open PostgreSQL transaction no longer asks
+  (cancelling an `EXPLAIN` keeps the transaction), and no cancel is sent while the
+  savepoint of an `EXPLAIN` is being set up or undone; a read-only `ANALYZE` is titled
+  `ANALYZE` (`ANALYZE undone` only for a statement that writes).
+- The help marks the typing keys that work outside the editor only (`F12 / ?*`) and
+  closes on your Help keys; formatting from a panel says which tab it formatted; a
+  case-only rename works on case-insensitive file systems (macOS), and a failed way back
+  names the temporary file.
+- Lists scroll like a list: the first visible row stays put when you click or move inside
+  the window and is clamped when the list shrinks.
+- A statement with `;;` keeps the blank line before the next one.
 - A multi-statement run no longer stalls behind a paged `SELECT` that is not its last
   statement: that query stops at its first page and the following statements run.
   Scrolling to its end never asks for more rows, and the editor tab keeps showing the

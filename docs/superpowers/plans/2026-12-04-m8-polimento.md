@@ -745,7 +745,7 @@ tests/common/*, app_flow.rs, vim_flow.rs, plan_flow.rs, format_flow.rs, completi
   - POSIX `sh` com `set -eu`.
   - Opções: `--version vX.Y.Z`, `--to DIR`, `--help`; variáveis `DATABASETUI_INSTALL_DIR` e `DATABASETUI_INSTALL_BASE_URL`.
   - O padrão da base é `https://github.com/brabao/DatabaseTUI/releases/latest/download`, ou `…/releases/download/<versão>` com `--version`.
-  - Detecta a plataforma, baixa o tar.gz e o `SHA256SUMS` (`curl -fsSL --proto '=https' --tlsv1.2`, ou `wget`) e confere o hash da linha do arquivo.
+  - Detecta a plataforma, baixa o tar.gz e o `SHA256SUMS` (`curl -fsSL --proto '=https' --tlsv1.2`; só `curl`: o `wget --https-only` não impede um redirecionamento de HTTPS para HTTP) e confere o hash da linha do arquivo.
   - Extrai num `mktemp -d` com `trap` de limpeza e instala com `install -m 755` (ou `cp` + `chmod`).
   - Mensagens curtas.
   - A base `file://` é aceita só quando vem de `DATABASETUI_INSTALL_BASE_URL`, para os testes.

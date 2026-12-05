@@ -25,7 +25,7 @@ These items came out of the M4 task reviews and the manual verification against 
 - PostgreSQL: `text_value` turns non-hex or odd-length `bytea` text into literal bytes instead of `Value::Other`; the fixed savepoint name `dbtui_meta`; partition-inherited foreign keys are hidden; `ColumnInfo` has no column defaults; a `COPY` whose table is named `stdin` is refused (fails safe).
 ~~- **Deduplicate the network drivers.** `connect_error`, `end_tx`, the side-connection cancel closure and `meta_err` are nearly identical in `postgres.rs` and `mysql.rs`; move them into `net.rs`.~~ **Resolved in M5**: `connect_error`, `end_tx`, the side-connection cancel closure and `meta_err` now live in `net.rs`.
 - `ServerVersion.numeric` is a public field; MariaDB's `5.5.5-` handshake prefix handling has no test of its own.
-- `db::testing` (the fake driver for app tests) ships in the release binary; move it behind a cargo feature (M8).
+- ~~`db::testing` (the fake driver for app tests) ships in the release binary; move it behind a cargo feature (M8).~~ **Resolved in M8** (3bea062): it exists only under `cfg(any(test, feature = "testing"))`; the release binary is 18.7 MB instead of 30 MB.
 
 ## Transactions and output
 - A paged query that fails after its first page loses its error position in the history.

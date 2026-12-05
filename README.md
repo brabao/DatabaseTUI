@@ -3,11 +3,11 @@
 A fast terminal database client with a DataGrip-like workflow, written in Rust with
 [ratatui](https://ratatui.rs). The binary is called `databasetui` (it was `dbtui` during development; to keep typing the short name, `alias dbtui=databasetui`).
 
-> **Status: early development — milestone M7 (EXPLAIN and SQL formatting).**
-> EXPLAIN plans and a SQL formatter on top of autocomplete and snippets (M6), the SSH
-> tunnels (M5), the network databases,
-> transactions and production safeguards (M4), the SQLite foundation (M1), the
-> productivity features (M2) and the vim keymap (M3).
+> **Status: early development — milestone M8 (polish) is done.**
+> Mouse, themes, remappable keys and prebuilt binaries with an installer, on top of
+> EXPLAIN plans and a SQL formatter (M7), autocomplete and snippets (M6), the SSH
+> tunnels (M5), the network databases, transactions and production safeguards (M4), the
+> SQLite foundation (M1), the productivity features (M2) and the vim keymap (M3).
 
 Available now:
 
@@ -52,8 +52,14 @@ Available now:
 - **Format SQL (M7):** `Ctrl+Alt+L` (or `Alt+Shift+F`) lays out the file or the selected
   lines, and vim has a `=` operator. It never changes anything but whitespace and keyword
   case. See [Format SQL](#format-sql).
+- **Polish (M8):** the mouse in the panels and the editor (see [Mouse](#mouse)), a
+  truecolor theme with a 256-color fallback, a light theme and your own colors (see
+  [Theme](#theme)), remappable shortcuts (see [Remapping keys](#remapping-keys)),
+  resizable panels with `Alt+Shift`+arrows, and prebuilt binaries for Linux and macOS
+  with a one-line installer (see [Install](#install)).
 
-Upcoming: polish (mouse, themes, remappable keys, packaging). See the roadmap below.
+Next: the distribution channels listed in the follow-ups (crates.io, Homebrew, AUR,
+`.deb` and `.rpm`). See the roadmap below.
 
 Also available in: [Português (Brasil)](docs/README.pt-BR.md).
 
@@ -946,7 +952,15 @@ mode, insert included, and in the middle of a pending command: `Ctrl+W` closes t
 keymap. Vim only uses chords the table leaves free: `Ctrl+r`, `Ctrl+v`, `Ctrl+d`,
 `Ctrl+u` and `Ctrl+c` (which is `Esc`). The find bar (`Ctrl+F`, `Ctrl+H`) works as usual.
 The leader (`<Space>`) and the keys after it can be changed in `[keys.vim]` (see
-[Remapping keys](#remapping-keys)).
+[Remapping keys](#remapping-keys)). For example, with `,` as the leader and `x` to explain:
+
+```toml
+[keys.vim]
+leader = ","
+run = "r"        # ,r runs
+explain = "x"    # ,x explains
+explain_analyze = "X"
+```
 
 **Register and clipboard.** There is one register, the unnamed one. Every yank, delete
 and change fills it and also copies the text to the clipboard (OSC 52 and, when there is
@@ -1255,8 +1269,9 @@ format = "f"
   character, `F1`–`F12`, `Enter`, `Esc`, `Tab`, `Backspace`, `Delete`, `Insert`, `Home`,
   `End`, `PgUp`/`PageUp`, `PgDn`/`PageDown`, `Up`/`Down`/`Left`/`Right` (or `↑↓←→`) or
   `Space`. `Shift+Tab` is the back-tab key and `Shift+a` is `A`; with `Ctrl` or `Alt` the
-  case of a letter does not matter (the help shows it uppercase: `Ctrl+E`). On keys that are not characters `Shift` counts:
-  `Alt+Shift+←` is not `Alt+←`, and `Shift+F5` does not run.
+  case of a letter does not matter (the help shows it uppercase: `Ctrl+E`). On keys that
+  are not characters `Shift` counts: `Alt+Shift+←` is not `Alt+←`, and `Shift+F5` does
+  not run.
 - **Typing keys work outside the editor only.** In `[keys]`, a character without
   `Ctrl`/`Alt`, `Tab`, `Shift+Tab`, `Enter`, `Backspace`, `Delete`, `Esc`, the arrows,
   `Home`/`End` and `PgUp`/`PgDn` (alone or with `Shift`) work only while a panel has focus,
@@ -1498,6 +1513,11 @@ starting with `pt` selects Portuguese, anything else English.
 | `~/.local/share/databasetui/drafts/` | unsaved-tab drafts, deleted on a normal quit (directory 0700, files 0600) |
 | `~/.local/share/databasetui/instance.lock` | locked by the databasetui that owns the session and drafts (mode 0600) |
 
+The paths above are the Linux ones (`$XDG_CONFIG_HOME` and `$XDG_DATA_HOME` move them). On
+macOS both folders are `~/Library/Application Support/databasetui` (config files and data
+side by side); on Windows they are `%APPDATA%\databasetui\config` and `\data`. `databasetui --help` prints
+the folders in use.
+
 Set `DATABASETUI_HOME=<dir>` to use `<dir>/config` and `<dir>/data` instead.
 
 ## Roadmap
@@ -1513,7 +1533,7 @@ Details in [docs/superpowers/plans/2026-11-28-roadmap.md](docs/superpowers/plans
 | M5 (done) | SSH tunnel |
 | M6 (done) | Autocomplete and snippets |
 | M7 (done) | EXPLAIN and SQL formatting |
-| M8 | Polish: mouse, themes, remappable keys, packaging |
+| M8 (done) | Polish: mouse, themes, remappable keys, packaging |
 
 ## Build and test
 
