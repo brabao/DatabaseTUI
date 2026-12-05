@@ -132,10 +132,12 @@ pub fn anchors(md: &str) -> Vec<String> {
     seen
 }
 
-/// The destinations of `[..](x)` and `![..](x)`, outside code.
+/// The destinations of `[..](x)` and `![..](x)`, outside code and HTML
+/// comments (a commented-out image is not rendered, so it is not a link).
 pub fn links(md: &str) -> Vec<String> {
     let re = Regex::new(r#"\]\(<?([^)\s>]+)>?(?:\s+"[^"]*")?\)"#).unwrap();
-    re.captures_iter(&strip_code(md))
+    let comments = Regex::new(r"(?s)<!--.*?-->").unwrap();
+    re.captures_iter(&comments.replace_all(&strip_code(md), ""))
         .map(|c| c[1].to_string())
         .collect()
 }

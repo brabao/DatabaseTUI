@@ -106,3 +106,28 @@ fn pages_are_plain_markdown() {
         }
     }
 }
+
+#[test]
+fn public_texts_name_no_other_tool() {
+    let banned = [
+        "datagrip",
+        "most complete",
+        "mais completo",
+        "never seen",
+        "nunca visto",
+    ];
+    let mut texts: Vec<(String, String)> = public_markdown()
+        .into_iter()
+        .map(|f| {
+            let name = f.strip_prefix(repo()).unwrap().display().to_string();
+            (name, read(&f))
+        })
+        .collect();
+    texts.push(("Cargo.toml".into(), read(&repo().join("Cargo.toml"))));
+    for (name, text) in texts {
+        let lower = text.to_lowercase();
+        for word in banned {
+            assert!(!lower.contains(word), "{name}: mentions {word:?}");
+        }
+    }
+}

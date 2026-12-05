@@ -11,7 +11,8 @@ vim.
 O DatabaseTUI é um cliente de banco de dados para o terminal, escrito em Rust com
 [ratatui](https://ratatui.rs). Ele tem um painel de Arquivos, um painel de Bancos (a árvore de
 conexões), um painel de Saída (o histórico de execução) e uma grade de Resultado paginada em
-volta de um editor SQL com abas. O binário se chama `databasetui`.
+volta de um editor SQL com abas. O binário se chama `databasetui` (durante o desenvolvimento
+era `dbtui`; para continuar digitando o nome curto, `alias dbtui=databasetui`).
 
 ## O que ele faz
 
