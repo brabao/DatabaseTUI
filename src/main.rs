@@ -29,6 +29,13 @@ use databasetui::ssh::{SshEnv, Tunnels};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
+/// The static Linux release builds use mimalloc: with musl's own allocator,
+/// formatting a large file takes about twice as long (numbers in
+/// `docs/RELEASING.md`).
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// How long the loop waits for an event before redrawing anyway.
 const POLL: Duration = Duration::from_millis(250);
 /// How long to wait for pending history and session writes on exit.

@@ -141,8 +141,8 @@ We use [Conventional Commits](https://www.conventionalcommits.org/): `feat:`,
 1. Fork the repository and create a branch.
 2. Make focused commits with tests.
 3. Open a pull request and fill in the template.
-4. CI (fmt, clippy, tests on Linux and macOS, the integration tests, cargo-deny) must
-   pass.
+4. CI (fmt, clippy, tests on Linux and macOS, rustdoc, the integration tests,
+   cargo-deny, and the installer test with shellcheck) must pass.
 
 ## Adding a database driver
 
@@ -283,6 +283,27 @@ help come from `VIM_HELP` in `src/app/keys.rs`; a new vim command belongs in
 `src/editor/vim/` with a table test in `src/editor/vim/tests.rs`, and in `VIM_HELP` (and
 the README's Vim table) when it is worth listing. The completion list's keys are
 `COMPLETION_HELP` in the same file, which the help and the README tables follow too.
+
+## The installer and the release workflow
+
+`install.sh` is POSIX `sh` and must stay clean under [shellcheck](https://www.shellcheck.net),
+like every script in `scripts/`. `scripts/test-install.sh` builds a fake release in a
+temporary directory (one archive per target, packaged like the real ones, and a
+`SHA256SUMS`), runs the installer against it through `file://`, and checks the install
+and the binary's `--version`, every supported platform and unknown ones (a fake `uname`),
+a wrong or missing checksum (nothing installed), paths with spaces, a directory that
+cannot be written, and bad options. It needs no network and runs on Linux and macOS:
+
+```sh
+shellcheck install.sh scripts/*.sh
+scripts/test-install.sh            # SH=dash or SH=bash to pick the shell
+```
+
+The CI's `install-script` job runs both on Ubuntu and macOS. A change to
+`release.yml`, `install.sh`, `scripts/test-install.sh`, `scripts/release-notes.sh`,
+`Cargo.toml` or `Cargo.lock` also runs the release workflow as a dry run on the pull
+request: it builds and packages every target and keeps the archives as workflow
+artifacts, without creating a release. See [docs/RELEASING.md](docs/RELEASING.md).
 
 ## License
 

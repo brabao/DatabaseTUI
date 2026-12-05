@@ -1,0 +1,261 @@
+name: Release
+
+# A tag push (`v*`) builds every target, checks the tag against Cargo.toml and
+# creates a DRAFT release; a person reviews and publishes it (docs/RELEASING.md).
+# `workflow_dispatch` and pull requests that touch the release files run the
+# same build as a dry run: the archives, SHA256SUMS and notes are kept as
+# workflow artifacts and no release is created.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - install.sh
+      - scripts/test-install.sh
+      - scripts/release-notes.sh
+      - Cargo.toml
+      - Cargo.lock
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Values from the event (the tag name above all) reach scripts only through
+# `env`, never pasted into `run:`. No build cache: release binaries are built
+# from a clean state.
+jobs:
+  check-version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Read the version; on a tag push, the tag must be v<version>
+        id: version
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          version=$(awk -F'"' '/^\[/ { p = ($0 == "[package]") } p && /^version *=/ { print $2; exit }' Cargo.toml)
+          case "$version" in
+            [0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::error::cannot read the package version from Cargo.toml"; exit 1 ;;
+          esac
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Cargo.toml version: $version"
+          if [ "$EVENT" = push ] && [ "$REF_TYPE" = tag ]; then
+            if [ "$REF_NAME" != "v$version" ]; then
+              echo "::error::tag $REF_NAME does not match v$version from Cargo.toml"
+              exit 1
+            fi
+          fi
+      - name: Release notes from CHANGELOG.md
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir -p notes
+          if [ "$EVENT" = push ] && [ "$REF_TYPE" = tag ]; then
+            # A release needs its own section.
+            scripts/release-notes.sh "$VERSION" > notes/release-notes.md
+          elif ! scripts/release-notes.sh "$VERSION" > notes/release-notes.md; then
+            echo "Dry run: no [$VERSION] section yet; using [Unreleased]."
+            scripts/release-notes.sh Unreleased > notes/release-notes.md
+          fi
+          echo "--- $(wc -l < notes/release-notes.md) lines; first 20:"
+          head -n 20 notes/release-notes.md
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-notes
+          path: notes/release-notes.md
+          if-no-files-found: error
+
+  build:
+    needs: check-version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          # Cross-compiled on the Apple silicon runner by Xcode's toolchain.
+          - target: x86_64-apple-darwin
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.check-version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install musl-tools
+        if: contains(matrix.target, '-linux-musl')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          # C code (SQLite, ring, mimalloc) against musl's headers, not glibc's.
+          echo "CC_$(echo "$TARGET" | tr '-' '_')=musl-gcc" >> "$GITHUB_ENV"
+      - name: Build
+        run: cargo build --release --locked --target "$TARGET"
+      - name: Smoke test
+        run: |
+          bin="target/$TARGET/release/databasetui"
+          file "$bin"
+          expected="databasetui $VERSION"
+          case "$TARGET" in
+            x86_64-apple-darwin)
+              file "$bin" | grep -q 'x86_64'
+              if arch -x86_64 /usr/bin/true 2>/dev/null; then
+                out=$(arch -x86_64 "$bin" --version)
+              else
+                echo "No Rosetta on this runner: checked the architecture with file only."
+                out=$expected
+              fi
+              ;;
+            *)
+              out=$("$bin" --version)
+              ;;
+          esac
+          echo "$out"
+          if [ "$out" != "$expected" ]; then
+            echo "::error::--version printed '$out', expected '$expected'"
+            exit 1
+          fi
+      - name: Static binary (Linux)
+        if: contains(matrix.target, '-linux-musl')
+        run: |
+          bin="target/$TARGET/release/databasetui"
+          ldd "$bin" || true
+          if readelf -lW "$bin" | grep -q 'INTERP' || readelf -dW "$bin" | grep -q 'NEEDED'; then
+            echo "::error::$bin is dynamically linked"
+            readelf -dW "$bin"
+            exit 1
+          fi
+          echo "static: no program interpreter, no shared libraries"
+      - name: Libraries (macOS)
+        if: contains(matrix.target, '-apple-darwin')
+        run: otool -L "target/$TARGET/release/databasetui"
+      - name: Package
+        env:
+          # No AppleDouble (._*) entries from macOS's tar.
+          COPYFILE_DISABLE: 1
+        run: |
+          name="databasetui-$TARGET"
+          mkdir -p "dist/$name"
+          cp "target/$TARGET/release/databasetui" LICENSE-MIT LICENSE-APACHE README.md CHANGELOG.md "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          tar -tzvf "dist/$name.tar.gz"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: databasetui-${{ matrix.target }}
+          path: dist/databasetui-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  checksums:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: databasetui-*
+          path: dist
+          merge-multiple: true
+      - name: SHA256SUMS and install.sh
+        run: |
+          cp install.sh dist/
+          cd dist
+          set -- databasetui-*.tar.gz
+          if [ "$#" -ne 4 ]; then
+            echo "::error::expected 4 archives, found $#: $*"
+            ls -l
+            exit 1
+          fi
+          sha256sum databasetui-*.tar.gz install.sh > SHA256SUMS
+          cat SHA256SUMS
+      - name: Install from the archives with install.sh
+        run: |
+          DATABASETUI_INSTALL_BASE_URL="file://$PWD/dist" sh install.sh --to "$RUNNER_TEMP/bin dir"
+          "$RUNNER_TEMP/bin dir/databasetui" --version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: |
+            dist/databasetui-*.tar.gz
+            dist/SHA256SUMS
+            dist/install.sh
+          if-no-files-found: error
+
+  # Signed build provenance for each archive and the installer, checked with
+  # `gh attestation verify`. Not on pull requests (no OIDC token there).
+  attest:
+    needs: checksums
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+          path: dist
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            dist/databasetui-*.tar.gz
+            dist/install.sh
+
+  # Only on a tag push: a DRAFT release, published by a person after review.
+  release:
+    needs: [check-version, checksums, attest]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+          path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-notes
+          path: notes
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" --draft --verify-tag --title "$TAG" \
+            --notes-file notes/release-notes.md \
+            dist/databasetui-*.tar.gz dist/SHA256SUMS dist/install.sh

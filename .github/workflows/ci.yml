@@ -84,6 +84,23 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: scripts/it.sh --down
 
+  # install.sh against a fake release (scripts/test-install.sh), and shellcheck
+  # for every script. The release build itself is release.yml's dry run.
+  install-script:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install shellcheck
+        if: runner.os == 'macOS'
+        run: command -v shellcheck || brew install shellcheck
+      - run: shellcheck install.sh scripts/*.sh
+      - run: scripts/test-install.sh
+
   deny:
     runs-on: ubuntu-latest
     timeout-minutes: 10
