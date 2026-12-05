@@ -337,3 +337,21 @@ fn vim_format_inside_a_literal_is_refused() {
         assert_eq!(text(&t), "", "{keys}");
     }
 }
+
+/// Keyword phrases change case together through the app, names keep theirs,
+/// and a stray `;` stays glued.
+#[test]
+fn phrases_and_keyword_named_columns() {
+    let mut t = TestApp::new();
+    t.type_str(
+        "create table t (key int, at timestamp with time zone, ok bool default true);;\n\
+         select key, at at time zone 'UTC' from t lock in share mode",
+    );
+    format_key(&mut t);
+    assert_eq!(
+        text(&t),
+        "CREATE TABLE t (key int, at timestamp WITH TIME ZONE, ok bool DEFAULT TRUE);;\n\n\
+         SELECT key, at AT TIME ZONE 'UTC'\nFROM t LOCK IN SHARE MODE"
+    );
+    assert_eq!(status(&t), tr(Msg::Formatted));
+}

@@ -2121,3 +2121,18 @@ fn popup_stays_right_of_the_gutter_when_scrolled() {
         digit + 2
     );
 }
+
+/// Columns of a CTE named like non-reserved keywords are offered after
+/// the CTE's name and a `.`.
+#[test]
+fn keyword_named_column_in_cte() {
+    let mut t = shop("keyword_named_column_in_cte");
+    t.type_str(
+        "with c as (select next, skip, first, key, rows, zone, current from orders) select c.",
+    );
+    t.app.poll_timers(later());
+    let got = labels(&t);
+    for col in ["next", "skip", "first", "key", "rows", "zone", "current"] {
+        assert!(got.contains(&col.to_string()), "{col}: {got:?}");
+    }
+}

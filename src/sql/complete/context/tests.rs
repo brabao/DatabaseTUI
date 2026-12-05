@@ -1047,3 +1047,89 @@ fn written_reference_keeps_the_source_text() {
     assert_eq!(written("SELECT | FROM (SELECT 1) s"), ["s"]);
     assert_eq!(written("SELECT | FROM (SELECT 1)"), [""]);
 }
+
+/// Columns named like non-reserved keywords still derive from a CTE, an
+/// aliased subquery and an alias.
+#[test]
+fn keyword_named_columns_derive() {
+    let seven = named(&["next", "skip", "first", "key", "rows", "zone", "current"]);
+    for d in ALL {
+        let c = ctx(
+            "with c as (select next, skip, first, key, rows, zone, current from t) \
+             select c.| from c",
+            d,
+        );
+        assert_eq!(
+            c.kind,
+            ContextKind::ColumnOf {
+                qualifier: vec!["c".into()]
+            },
+            "{d:?}"
+        );
+        assert_eq!(c.scope.ctes.len(), 1, "{d:?}");
+        assert_eq!(c.scope.ctes[0].columns, seven, "{d:?}");
+
+        // Qualified, and in an aliased subquery.
+        let c = ctx(
+            "select s.| from (select t.next, t.skip, t.first, t.key, t.rows, t.zone, t.current \
+             from t) s",
+            d,
+        );
+        assert_eq!(
+            c.scope.tables[0].source,
+            Source::Subquery(seven.clone()),
+            "{d:?}"
+        );
+
+        // An alias named like a keyword.
+        let c = ctx("select s.| from (select x as next, y as key from t) s", d);
+        assert_eq!(
+            c.scope.tables[0].source,
+            Source::Subquery(named(&["next", "key"])),
+            "{d:?}"
+        );
+
+        // A CTE named like a keyword, with a column list of them.
+        let c = ctx(
+            "with next (key, rows) as (select 1, 2) select | from next",
+            d,
+        );
+        assert_eq!(
+            c.scope.ctes,
+            vec![Cte {
+                name: "next".into(),
+                columns: named(&["key", "rows"]),
+            }],
+            "{d:?}"
+        );
+        assert_eq!(levels(&c), vec![(Source::Cte("next".into()), 0)], "{d:?}");
+
+        // The completion around them is unchanged.
+        assert_eq!(ctx("select next, |", d).kind, expr(Clause::Select), "{d:?}");
+        assert_eq!(ctx("select next from t |", d).kind, KEYWORD, "{d:?}");
+        assert_eq!(
+            ctx("select next from |", d).kind,
+            tname(None, false),
+            "{d:?}"
+        );
+    }
+}
+
+/// A reserved word is never a column name.
+#[test]
+fn reserved_still_breaks() {
+    for d in ALL {
+        let c = ctx("with c as (select from from t) select c.| from c", d);
+        assert_eq!(c.scope.ctes.len(), 1, "{d:?}");
+        assert!(c.scope.ctes[0].columns.is_empty(), "{d:?}");
+        let c = ctx("select s.| from (select a, where from t) s", d);
+        assert_eq!(
+            c.scope.tables[0].source,
+            Source::Subquery(named(&["a"])),
+            "{d:?}"
+        );
+        // A keyword after a column is not one.
+        let c = ctx("select s.| from (select a next from t) s", d);
+        assert_eq!(c.scope.tables[0].source, Source::Subquery(vec![]), "{d:?}");
+    }
+}

@@ -4,9 +4,13 @@
 //! The formatter re-lexes what it wrote and compares it with what it read:
 //!
 //! 1. the tokens other than whitespace are the same, in the same order, of the
-//!    same kind and with the same text, except that a keyword's text is
-//!    compared without ASCII case (so a name never changes case, and a word
-//!    that stops being a keyword is a change);
+//!    same kind and with the same text, except that a keyword's text, and
+//!    that of a name inside a keyword phrase of the input
+//!    ([`phrases`] module: `TIME` of `WITH TIME ZONE`, `TRUE`), is
+//!    compared without ASCII case (so a name outside a phrase never changes
+//!    case, and a word that stops being a keyword is a change). A word next
+//!    to a `.`, a name before `(` and a name right after `AS`, `FROM`,
+//!    `JOIN`, `INTO`, `UPDATE` or `TABLE` is in no phrase here;
 //! 2. strings, comments and quoted names are therefore byte for byte the same;
 //! 3. [`split_statements`](crate::sql::split_statements) finds as many
 //!    statements in both, each with the same tokens other than comments.
@@ -18,6 +22,7 @@
 
 use std::ops::Range;
 
+use super::phrases;
 use crate::sql::{split_tokens, Token, TokenKind};
 #[cfg(test)]
 use crate::sql::{tokenize, Dialect};
@@ -46,28 +51,97 @@ pub(crate) fn verify_tokens(
     after: &[Token],
 ) -> bool {
     let significant = |t: &&Token| t.kind != TokenKind::Whitespace;
+    // Which tokens a phrase holds is only needed when a name changed case,
+    // which is rare: it is worked out then, once.
+    let mut phrase: Option<Vec<bool>> = None;
     let same_sequence = before.iter().filter(significant).count()
         == after.iter().filter(significant).count()
         && before
             .iter()
             .filter(significant)
             .zip(after.iter().filter(significant))
-            .all(|(a, b)| same_token(before_src, a, after_src, b));
+            .enumerate()
+            .all(
+                |(k, (a, b))| match same_token(before_src, a, after_src, b) {
+                    Same::Yes => true,
+                    Same::No => false,
+                    Same::NameCase => phrase.get_or_insert_with(|| {
+                        let code: Vec<&Token> = before.iter().filter(significant).collect();
+                        phrase_words(before_src, &code)
+                    })[k],
+                },
+            );
     // With the sequences equal, the n-th code token is the same token on
     // both sides, so statements are compared by which code tokens they
     // span.
     same_sequence && statement_spans(before_src, before) == statement_spans(after_src, after)
 }
 
-/// Whether two tokens are equal: same kind and text, keywords without case.
-fn same_token(a_src: &str, a: &Token, b_src: &str, b: &Token) -> bool {
+/// How two tokens compare.
+enum Same {
+    /// Same kind and text (a keyword's without case).
+    Yes,
+    /// An unquoted name whose case changed: equal only inside a phrase.
+    NameCase,
+    /// Different.
+    No,
+}
+
+/// Compares two tokens: same kind and text, keywords without case.
+fn same_token(a_src: &str, a: &Token, b_src: &str, b: &Token) -> Same {
     let (x, y) = (&a_src[a.start..a.end], &b_src[b.start..b.end]);
-    a.kind == b.kind
-        && if a.kind == TokenKind::Keyword {
-            x.eq_ignore_ascii_case(y)
-        } else {
-            x == y
-        }
+    if a.kind != b.kind {
+        Same::No
+    } else if x == y || (a.kind == TokenKind::Keyword && x.eq_ignore_ascii_case(y)) {
+        Same::Yes
+    } else if a.kind == TokenKind::Identifier && x.eq_ignore_ascii_case(y) {
+        Same::NameCase
+    } else {
+        Same::No
+    }
+}
+
+/// For each of `tokens` (none of them whitespace), whether a keyword phrase
+/// holds it. The name positions here are only those the formatter surely
+/// sees too (see the module's rule 1), so the guard accepts at least every
+/// phrase the formatter recases.
+fn phrase_words(src: &str, tokens: &[&Token]) -> Vec<bool> {
+    let text = |t: &Token| &src[t.start..t.end];
+    let code: Vec<usize> = (0..tokens.len())
+        .filter(|&i| tokens[i].kind != TokenKind::Comment)
+        .collect();
+    let punct = |k: Option<&usize>, p: &str| {
+        k.is_some_and(|&i| tokens[i].kind == TokenKind::Punct && text(tokens[i]) == p)
+    };
+    let keyword = |k: Option<&usize>, set: &[&str]| {
+        k.is_some_and(|&i| {
+            tokens[i].kind == TokenKind::Keyword
+                && set.iter().any(|w| text(tokens[i]).eq_ignore_ascii_case(w))
+        })
+    };
+    let words: Vec<Option<&str>> = code
+        .iter()
+        .enumerate()
+        .map(|(k, &i)| {
+            let t = tokens[i];
+            if !matches!(t.kind, TokenKind::Keyword | TokenKind::Identifier) {
+                return None;
+            }
+            let (prev, next) = (k.checked_sub(1).and_then(|p| code.get(p)), code.get(k + 1));
+            let dotted = punct(prev, ".") || punct(next, ".");
+            let named = t.kind == TokenKind::Identifier
+                && (punct(next, "(")
+                    || keyword(prev, &["AS", "JOIN", "INTO", "UPDATE", "TABLE"])
+                    || (keyword(prev, &["FROM"])
+                        && !keyword(k.checked_sub(2).and_then(|p| code.get(p)), &["DISTINCT"])));
+            (!dotted && !named).then(|| text(t))
+        })
+        .collect();
+    let mut out = vec![false; tokens.len()];
+    for (&i, m) in code.iter().zip(phrases::mark(&words)) {
+        out[i] = m;
+    }
+    out
 }
 
 /// The statements [`split_tokens`] finds, each as the ordinals of its first

@@ -19,7 +19,7 @@ section numbers below refer to it.
 | `ssh` | SSH tunnels: `ssh::config` (`ssh_config` resolver), `ssh::known_hosts`, `ssh::auth`, `ssh::keys`, `ssh::hop` (login to a hop, chain, `ProxyCommand`), `ssh::tunnel` (shared tunnels and private sockets), `ssh::prompt` (live questions), `ssh::deadline`, `ssh::env` (`SshEnv`) |
 | `metadata` | Client-side metadata cache per connection and database (`MetaKey`: databases, schemas, tables, columns, keys), with generations and per-schema load state, and the indexed read-only `Catalog` view autocomplete queries |
 | `plan` | Query plans (M7): the neutral `Plan`/`PlanNode` tree, the converters from each database's `EXPLAIN` text (PostgreSQL JSON, MySQL TREE, MariaDB JSON, SQLite rows) and the derived metrics. Pure, no I/O |
-| `format` | The SQL formatter (M7): `structure` (a shallow statement tree), `layout` (the "fits or breaks" engine) and `guard` (the token check). Pure, no I/O |
+| `format` | The SQL formatter (M7): `structure` (a shallow statement tree), `layout` (the "fits or breaks" engine), `phrases` (keyword phrases such as `WITH TIME ZONE`) and `guard` (the token check). Pure, no I/O |
 | `snippets` | Snippet bodies (`snippets::parse_body`), the built-ins and the `snippets.toml` store (`SnippetStore`) |
 | `result` | Paged result set, the result tabs of a run and grid cursor state |
 | `export` | Result serializers (CSV, TSV, JSON, JSON Lines, Markdown, SQL INSERT, HTML, aligned text) and background file exports (`export::job`) |
@@ -538,11 +538,16 @@ what does not fit in `max_line_length`; finally `guard` lexes the output again a
 it with the input. Anything that is not recognized is a run of atoms that never breaks.
 
 The guard is the contract: the non-whitespace tokens must be identical in kind and text
-(keywords compared without case), and the statement count and each statement's tokens
+(keywords compared without case, and so are the names inside a keyword phrase of the
+input, `TIME` of `WITH TIME ZONE`), and the statement count and each statement's tokens
 must match. A statement that fails stays as it was, and so do the statements the formatter
 does not support (including compound `CREATE … BEGIN … END` bodies, which `format` keeps
 verbatim); both count as skipped. `keyword_case` only touches `TokenKind::Keyword` tokens
-that are not in a name position. `format::map_offset` carries the cursor over to the same
+that are not in a name position, and the words of a phrase from `format::phrases` (a
+data table: `WITH TIME ZONE`, `LOCK IN SHARE MODE`, `TRUE`…), recognized by their token
+sequence outside name positions. A keyword that is not reserved (`sql::keywords`) keeps
+its case where the tree shows a column (a column list, a bare `SELECT`/`ORDER BY` item, a
+`SET` target); the completion analyzer reads such keywords as names too. `format::map_offset` carries the cursor over to the same
 token. The app side (`app::format`) picks the lines (the whole file, or the lines a selection
 touches, or the lines a vim `=` gives; a range whose first line starts inside a string or
 comment, per `TokenCache::line_start_state`, is refused), reads the settings
