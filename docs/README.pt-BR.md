@@ -1334,7 +1334,7 @@ Os nomes, por tabela (a ordem da lista decide entre duas teclas suas):
 - O editor move o cursor por caractere, não por grafema: uma letra com acento combinante
   pede duas teclas de seta (o cursor fica na célula da letra sobre o acento), e sequências
   de emoji ligadas por ZWJ são desenhadas como emojis separados. Caracteres invisíveis de
-  direção e formatação (como `U+202E` ou `U+200B`) aparecem como um `·` apagado; o texto
+  direção e formatação (como `U+202E` ou `U+200B`, e os preenchimentos Hangul em branco) aparecem como um `·` apagado; o texto
   nunca muda e copiar mantém os caracteres reais.
 - Os statements são separados por `;` e linhas em branco, sem um parser SQL completo;
   por isso o corpo de um `CREATE TRIGGER ... BEGIN ...; END` (ou qualquer statement com

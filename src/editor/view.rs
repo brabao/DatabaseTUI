@@ -162,10 +162,24 @@ impl EditorView<'_> {
         }
         let line = self.buf.line(cur.line);
         let dcol = cursor_cell(&line, cur.col, self.buf.tab_width());
-        let cw = line
-            .chars()
-            .nth(cur.col)
-            .map_or(1, |c| cell_width_at(c, dcol, self.buf.tab_width()).max(1));
+        let tab = self.buf.tab_width();
+        let cw = match line.chars().nth(cur.col) {
+            None => 1,
+            Some(c) => match cell_width_at(c, dcol, tab) {
+                // A combining mark sits in the cell of its base: use the
+                // base's width (2 after a wide char).
+                0 => line
+                    .chars()
+                    .take(cur.col)
+                    .fold((0, 0), |(at, last), b| {
+                        let w = cell_width_at(b, at, tab);
+                        (at + w, if w > 0 { w } else { last })
+                    })
+                    .1
+                    .max(1),
+                w => w,
+            },
+        };
         if dcol < state.left_col {
             state.left_col = dcol;
         } else if dcol + cw > state.left_col + text_w {
@@ -216,6 +230,12 @@ impl EditorView<'_> {
     /// Draws the display columns `cols` of line `ln` from screen cell
     /// `(x0, y)`; `tokens` (sorted, in byte offsets of the text) cover at
     /// least that line.
+    ///
+    /// A zero-width mark is appended to the first cell of the char drawn just
+    /// before it. When no base was drawn (line start, after a tab, control
+    /// char or `·`, or a base clipped by horizontal scroll) the mark is not
+    /// drawn. Invisible format characters are drawn as `·`, so only genuine
+    /// combining marks can be left without a base, which is harmless.
     fn draw_line(
         &self,
         frame: &mut Frame,
@@ -778,6 +798,46 @@ mod tests {
         let buf = term.backend().buffer();
         assert_eq!(buf[(2, 0)].bg, Theme::default().selection_bg);
         assert_ne!(buf[(3, 0)].bg, Theme::default().selection_bg);
+    }
+
+    #[test]
+    fn combining_mark_after_wide_char_joins_its_first_cell() {
+        let b = Buffer::from_text("東\u{301}x");
+        let mut st = EditorViewState::default();
+        let term = render(&b, 12, 2, &mut st);
+        let buf = term.backend().buffer();
+        assert_eq!(buf[(2, 0)].symbol(), "東\u{301}");
+        assert_eq!(buf[(4, 0)].symbol(), "x");
+    }
+
+    #[test]
+    fn scroll_uses_the_wide_base_width_for_an_accent() {
+        let mut b = Buffer::from_text("ab東\u{301}");
+        b.set_cursor(Pos { line: 0, col: 3 });
+        let mut st = EditorViewState::default();
+        // Gutter 2, text width 3: 東 is cells 2..4, so the right edge of the
+        // accent's cell (4) needs left_col 1 (it would be 0 with width 1).
+        render(&b, 5, 2, &mut st);
+        assert_eq!(st.left_col, 1);
+    }
+
+    #[test]
+    fn more_invisible_chars_draw_a_dim_mark() {
+        for c in ['\u{61C}', '\u{E0041}', '\u{AD}', '\u{2028}', '\u{FFA0}'] {
+            let b = Buffer::from_text(&format!("a{c}b"));
+            let mut st = EditorViewState::default();
+            let term = render(&b, 12, 2, &mut st);
+            let buf = term.backend().buffer();
+            assert_eq!(buf[(3, 0)].symbol(), "\u{b7}", "{c:?}");
+            assert_eq!(buf[(4, 0)].symbol(), "b", "{c:?}");
+        }
+        // Variation selectors are combining marks and stay attached.
+        let b = Buffer::from_text("a\u{FE0F}b");
+        let mut st = EditorViewState::default();
+        let term = render(&b, 12, 2, &mut st);
+        let buf = term.backend().buffer();
+        assert_eq!(buf[(2, 0)].symbol(), "a\u{FE0F}");
+        assert_eq!(buf[(3, 0)].symbol(), "b");
     }
 
     #[test]
