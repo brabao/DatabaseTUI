@@ -876,6 +876,120 @@ mod tests {
         });
         assert_eq!(out.text, src);
         assert_eq!((out.formatted, out.skipped), (0, 1));
+        // MySQL table names (case-sensitive on Linux) after a `,` of a
+        // table list or after `STRAIGHT_JOIN`: no phrase starts there, so a
+        // renderer that recases them is refused.
+        let my = Dialect::Mysql;
+        for (src, from, to) in [
+            (
+                "select * from t1, exclude ties",
+                "exclude ties",
+                "EXCLUDE TIES",
+            ),
+            (
+                "update t1, exclude ties set a = 1",
+                "exclude ties",
+                "EXCLUDE TIES",
+            ),
+            (
+                "select * from (t1, exclude ties)",
+                "exclude ties",
+                "EXCLUDE TIES",
+            ),
+            (
+                "delete from t1 using t1, exclude ties",
+                "exclude ties",
+                "EXCLUDE TIES",
+            ),
+            ("select * from t1, at local", "at local", "AT LOCAL"),
+            (
+                "select * from t1 straight_join exclude ties",
+                "exclude ties",
+                "EXCLUDE TIES",
+            ),
+            (
+                "select * from t1 straight_join at local",
+                "at local",
+                "AT LOCAL",
+            ),
+        ] {
+            assert!(!guard::verify(src, &src.replace(from, to), my), "{src}");
+            let out = format_with(src, my, &opts(), |s, text, o| {
+                layout::render(s, text, o).replace(from, to)
+            });
+            assert_eq!(out.text, src);
+            assert_eq!((out.formatted, out.skipped), (0, 1), "{src}");
+        }
+        // A one-word phrase may still follow a `,`.
+        assert!(guard::verify("select a, true", "select a, TRUE", my));
+    }
+
+    /// Table names and aliases in a table list keep their case (MySQL's are
+    /// case-sensitive on Linux), also after a `,` and `STRAIGHT_JOIN`.
+    #[test]
+    fn table_list_names_keep_case() {
+        let cases = [
+            (
+                "select * from t1, exclude ties",
+                "SELECT *\nFROM t1, exclude ties",
+            ),
+            (
+                "update t1, exclude ties set a = 1",
+                "UPDATE t1, exclude ties\nSET a = 1",
+            ),
+            (
+                "select * from (t1, exclude ties)",
+                "SELECT *\nFROM (t1, exclude ties)",
+            ),
+            (
+                "delete from t1 using t1, exclude ties",
+                "DELETE FROM t1\nUSING t1, exclude ties",
+            ),
+            (
+                "delete t1, nulls from t1 join nulls on true",
+                "DELETE t1, nulls\nFROM t1\nJOIN nulls ON TRUE",
+            ),
+            ("select * from t1, at local", "SELECT *\nFROM t1, at local"),
+            (
+                "select * from t1 straight_join exclude ties",
+                "SELECT *\nFROM t1\nstraight_join exclude ties",
+            ),
+            (
+                "select * from t1, nulls first",
+                "SELECT *\nFROM t1, nulls first",
+            ),
+            ("select * from t1 nulls, t2", "SELECT *\nFROM t1 nulls, t2"),
+            (
+                "select * from t1 join t2 next on true, rows",
+                "SELECT *\nFROM t1\nJOIN t2 next ON TRUE, rows",
+            ),
+            (
+                "select * from t1, (select a, b from t2) first, t3 last",
+                "SELECT *\nFROM t1, (SELECT a, b FROM t2) first, t3 last",
+            ),
+        ];
+        for (src, want) in cases {
+            let out = fmt_with(src, Dialect::Mysql, &opts());
+            assert_eq!(out, want, "{src}");
+        }
+        // What follows a table list is not a table name.
+        assert_eq!(
+            fmt_with(
+                "select a from t1, t2 where a = 1 group by a, b order by a nulls first, b \
+                 limit 1, 2",
+                Dialect::Mysql,
+                &opts()
+            ),
+            "SELECT a\nFROM t1, t2\nWHERE a = 1\nGROUP BY a, b\nORDER BY a NULLS FIRST, b\nLIMIT 1, 2"
+        );
+        assert_eq!(
+            fmt_with(
+                "select straight_join true, next from t for update",
+                Dialect::Mysql,
+                &opts()
+            ),
+            "SELECT straight_join TRUE, next\nFROM t\nFOR UPDATE"
+        );
     }
 
     #[test]
@@ -1264,6 +1378,16 @@ mod tests {
             (Postgres, "select ~ -1, - ~1, a = ~ -1, ~-1", (1, 0)),
             (Postgres, "select 5%-2, a||-b, a!=-1, 5*-2", (1, 0)),
             (Mysql, "select 5%-2, a||-b, a!=-1", (1, 0)),
+            // MySQL table names after a `,` or `STRAIGHT_JOIN` keep their
+            // case (`table_list_names_keep_case`).
+            (Mysql, "select * from t1, exclude ties", (1, 0)),
+            (Mysql, "update t1, exclude ties set a = 1", (1, 0)),
+            (Mysql, "select * from (t1, exclude ties)", (1, 0)),
+            (Mysql, "delete from t1 using t1, exclude ties", (1, 0)),
+            (Mysql, "select * from t1, at local", (1, 0)),
+            (Mysql, "select * from t1 straight_join exclude ties", (1, 0)),
+            (Mysql, "select * from t1, nulls first", (1, 0)),
+            (Mysql, "select * from t1 nulls, t2", (1, 0)),
             // Unsupported: kept as they were.
             (Postgres, "do $$ begin perform  1; end $$", (0, 1)),
             (

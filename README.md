@@ -800,15 +800,17 @@ ORDER BY total DESC;
 
 The formatter changes only whitespace and the case of keywords; every result is checked
 against the input (the same tokens, in the same order) and a statement that does not pass
-stays as it was. Names (tables, columns, functions, types) keep their case where they are
-names, and so does a column named like a keyword in a column list, a bare `SELECT` or
-`ORDER BY` item and a `SET` target (`SELECT key, next`, `CREATE TABLE t (key int)`);
-elsewhere an unquoted name that is also a keyword (`WHERE key = 1`) may be recased, which
-does not change its meaning (unquoted names ignore case). Some keywords are phrases whose
-words the lexer partly reads as names (`WITH TIME ZONE`, `AT TIME ZONE`,
-`LOCK IN SHARE MODE`, `CURRENT ROW`, `NULLS FIRST`, `TRUE`): their words change case
-together, and the same words outside such a phrase (`SELECT time, mode`) are names and keep
-their case. It formats
+stays as it was. Names (tables, aliases, columns, functions, types) keep their case where
+they are names: in MySQL, table names and aliases can be case-sensitive (on Linux), so the
+formatter never changes a name's case. A table or alias named like a keyword keeps it too
+(`FROM t1, nulls first`), and so does a column named like one in a column list, a bare
+`SELECT` or `ORDER BY` item and a `SET` target (`SELECT key, next`,
+`CREATE TABLE t (key int)`); elsewhere a column name that is also a keyword
+(`WHERE key = 1`) may be recased, which does not change its meaning (unquoted column names
+ignore case in every supported database). Some keywords are phrases whose words the lexer
+partly reads as names (`WITH TIME ZONE`, `AT TIME ZONE`, `LOCK IN SHARE MODE`,
+`CURRENT ROW`, `NULLS FIRST`, `TRUE`): their words change case together, and the same words
+outside such a phrase (`SELECT time, mode`) are names and keep their case. It formats
 `SELECT`, `WITH`, `VALUES`, `TABLE`, `INSERT`, `REPLACE`, `UPDATE`, `DELETE`, `CREATE VIEW`,
 `CREATE TABLE` and `CREATE INDEX`; any other statement (`ALTER`, `CREATE FUNCTION`, a
 `CREATE TRIGGER … BEGIN … END` body, `DO`, `SET`, `GRANT`, …) is left exactly as it was, and
@@ -1379,8 +1381,9 @@ The names, by table (the list order decides between two of your keys):
 - The formatter has no SQL parser: it works on statements it recognizes by their first
   keywords and on a shallow structure, and a statement it does not know stays untouched.
   A `CREATE TRIGGER`/`PROCEDURE` with a `BEGIN … END` body stays as it is (a blank line
-  between the header and `BEGIN` still splits it). At narrow widths (`max_line_length` of 40) a short call can break because of
-  the text that follows it, and a window frame line (`ROWS BETWEEN … AND …`) never breaks.
+  between the header and `BEGIN` still splits it). At narrow widths (`max_line_length` of
+  40) a short call can break because of the text that follows it, and a window frame line
+  (`ROWS BETWEEN … AND …`) never breaks.
 - `Ctrl+Alt+L` is taken by the screen lock on KDE, Xfce and Cinnamon; use `Alt+Shift+F`
   there.
 - A `.part` file left behind by a crash blocks exporting to that destination until you

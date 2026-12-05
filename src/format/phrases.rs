@@ -14,8 +14,11 @@
 //! comments between them do not count. A word in a name position (next to
 //! a `.`, a function name, a table…) breaks the phrase. Both the formatter
 //! ([`super::structure`]) and the guard ([`super::guard`]) use [`mark`],
-//! each with its own idea of a name position: the guard's is narrower, so
-//! every phrase the formatter recases is one the guard accepts.
+//! each with its own idea of a name position: the guard's is meant to be
+//! narrower, so that every phrase the formatter recases is one the guard
+//! accepts (where it is not, the guard refuses the statement, which then
+//! stays as it was; see `guard::phrase_words`). In both, no phrase of more
+//! than one word starts right after a comma.
 //!
 //! # Adding a phrase
 //!
@@ -85,18 +88,23 @@ pub(crate) fn may_hold(word: &str) -> bool {
 ///
 /// `words` holds the code tokens of a text in order (comments left out):
 /// `Some(text)` for a word that may be part of a phrase (a keyword or an
-/// unquoted name, not in a name position), `None` for any other token,
-/// which no phrase crosses. Returns, for each one, whether a phrase holds
-/// it. Every match counts, overlapping ones too, so a word that some phrase
-/// holds is marked whatever other phrases do around it.
+/// unquoted name, not in a name position), `Some(",")` for a comma and
+/// `None` for any other token. No phrase crosses a comma or a `None`, and
+/// no phrase of more than one word starts right after a comma: what follows
+/// a comma starts a list item, such as a table of a `FROM` list
+/// (`FROM t1, exclude ties` names a table `exclude`), never the middle of
+/// an expression a phrase belongs to. Returns, for each one, whether a
+/// phrase holds it. Every match counts, overlapping ones too, so a word
+/// that some phrase holds is marked whatever other phrases do around it.
 pub(crate) fn mark(words: &[Option<&str>]) -> Vec<bool> {
     let mut marked = vec![false; words.len()];
     for start in 0..words.len() {
         let Some(first) = words[start] else {
             continue;
         };
+        let after_comma = start > 0 && words[start - 1] == Some(",");
         for phrase in PHRASES {
-            if !phrase[0].eq_ignore_ascii_case(first) {
+            if !phrase[0].eq_ignore_ascii_case(first) || (after_comma && phrase.len() > 1) {
                 continue;
             }
             let matches = phrase.len() <= words.len() - start
@@ -159,6 +167,14 @@ mod tests {
         assert_eq!(
             mark(&w("is not distinct from true")),
             [true, true, true, true, true]
+        );
+        // No phrase of more than one word starts right after a comma; a
+        // one-word phrase does.
+        assert_eq!(mark(&w("t , exclude ties , at local")), [false; 7]);
+        assert_eq!(mark(&w("a , true")), [false, false, true]);
+        assert_eq!(
+            mark(&w("a nulls first , b")),
+            [false, true, true, false, false]
         );
         assert_eq!(mark(&w("")), [false]);
         assert!(mark(&[]).is_empty());
