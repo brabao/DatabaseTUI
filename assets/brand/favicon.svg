@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" role="img" aria-label="DatabaseTUI">
+  <title>DatabaseTUI</title>
+  <defs>
+    <linearGradient id="dtui-fav-g" x1="1" y1="1" x2="15" y2="15" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#56b6c2"/>
+      <stop offset="1" stop-color="#7aa2f7"/>
+    </linearGradient>
+  </defs>
+  <path d="M1 3A7 2 0 0 1 15 3V13A7 2 0 0 1 1 13Z" fill="#13151b"/>
+  <g fill="none" stroke="url(#dtui-fav-g)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <ellipse cx="8" cy="3" rx="7" ry="2"/>
+    <path d="M1 3V13A7 2 0 0 0 15 13V3"/>
+  </g>
+  <path d="M4.5 7.5L6.75 9.5L4.5 11.5" fill="none" stroke="#d0d4dc" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="8.5" y="11" width="4" height="2" rx="0.5" fill="#9ece6a"/>
+</svg>

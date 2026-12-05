@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="24.5 18.5 207 217" role="img" aria-label="DatabaseTUI">
+  <title>DatabaseTUI</title>
+  <defs>
+    <linearGradient id="dtui-mark-light-g" x1="40" y1="40" x2="216" y2="216" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#0e7490"/>
+      <stop offset="1" stop-color="#0550ae"/>
+    </linearGradient>
+    <linearGradient id="dtui-mark-light-lid" x1="128" y1="48" x2="128" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#0e7490" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#0550ae" stop-opacity="0.04"/>
+    </linearGradient>
+    <filter id="dtui-mark-light-glow" filterUnits="userSpaceOnUse" x="0" y="0" width="256" height="256" color-interpolation-filters="sRGB">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="6" result="w"/>
+      <feComponentTransfer in="w" result="wa"><feFuncA type="linear" slope="0.22"/></feComponentTransfer>
+      <feGaussianBlur in="SourceGraphic" stdDeviation="1.5" result="t"/>
+      <feComponentTransfer in="t" result="ta"><feFuncA type="linear" slope="0.25"/></feComponentTransfer>
+      <feMerge><feMergeNode in="wa"/><feMergeNode in="ta"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+  <g fill="none" stroke="url(#dtui-mark-light-g)" stroke-width="11" stroke-linecap="round" stroke-linejoin="round" filter="url(#dtui-mark-light-glow)">
+    <ellipse cx="128" cy="70" rx="74" ry="22" fill="url(#dtui-mark-light-lid)"/>
+    <path d="M54 70V184A74 22 0 0 0 202 184V70"/>
+  </g>
+  <path d="M57.62 63.2A74 22 0 0 1 93.26 50.58" fill="none" stroke="#ffffff" stroke-opacity="0.45" stroke-width="3.5" stroke-linecap="round"/>
+  <path d="M89 126L114 149L89 172" fill="none" stroke="#24292f" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="134" y="165" width="40" height="14" rx="3.5" fill="#1a7f37" filter="url(#dtui-mark-light-glow)"/>
+</svg>
