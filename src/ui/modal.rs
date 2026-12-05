@@ -14,7 +14,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Widget, Wrap};
 
-use crate::app::keys::{Action, Bindings, Chord, Keymaps, PanelScope, Scope, COMPLETION_HELP};
+use crate::app::keys::{Action, Bindings, Keymaps, PanelScope, Scope, COMPLETION_HELP};
 use crate::app::nav::NAV_HELP;
 use crate::app::tx::AfterTx;
 use crate::config::connections::ConnectionConfig;
@@ -1130,9 +1130,9 @@ impl Modal {
             },
             Modal::Help { scroll, .. } => {
                 *scroll = match key.code {
-                    KeyCode::Enter | KeyCode::F(12) | KeyCode::Char('?') => {
-                        return ModalOutcome::Close
-                    }
+                    // The Help keys close it too; the app checks them first
+                    // (they are remappable).
+                    KeyCode::Enter => return ModalOutcome::Close,
                     KeyCode::Up => scroll.saturating_sub(1),
                     KeyCode::Down => scroll.saturating_add(1),
                     KeyCode::PageUp => scroll.saturating_sub(HELP_PAGE),
@@ -1807,11 +1807,10 @@ fn help_lines(t: &Theme, vim: bool, bindings: &Bindings) -> Vec<Line<'static>> {
     out.extend(
         help_entries(bindings, |s| !matches!(s, Scope::Panel(_)), vim).map(|(k, m)| entry(&k, m)),
     );
-    // A typing key from `[keys]` works outside the editor only.
-    if bindings
-        .entries()
+    // A typing key (marked `*`) works outside the editor only.
+    if out
         .iter()
-        .any(|b| b.user && b.scope == Scope::OutsideEditor)
+        .any(|l| l.spans.iter().any(|s| s.content.contains('*')))
     {
         out.push(note(Msg::HelpTextKeysNote));
     }
@@ -1870,7 +1869,17 @@ fn help_entries(
             .entries()
             .iter()
             .filter(|b| b.action == *a && scope(b.scope) && (!vim || b.keymaps == Keymaps::Both))
-            .flat_map(|b| b.chords.iter().map(Chord::label))
+            .flat_map(|b| {
+                b.chords.iter().map(|c| {
+                    let mut l = c.label();
+                    // Typing keys in the OutsideEditor scope are not
+                    // active in the editor: marked, with a note.
+                    if b.scope == Scope::OutsideEditor && c.is_text_key() {
+                        l.push('*');
+                    }
+                    l
+                })
+            })
             .collect();
         if labels.is_empty() {
             continue;
@@ -3304,6 +3313,18 @@ mod tests {
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
             .collect()
+    }
+
+    #[test]
+    fn help_marks_the_typing_keys_that_work_outside_the_editor() {
+        let lines = help_text(false);
+        // One row for Help, the `?` marked, and the note.
+        let row = lines.iter().find(|l| l.contains(tr(Msg::KeyHelp))).unwrap();
+        assert!(row.contains("F12 / ?*"), "{row}");
+        assert!(lines.iter().any(|l| l.contains(tr(Msg::HelpTextKeysNote))));
+        // A key with Ctrl/Alt is not marked.
+        let row = lines.iter().find(|l| l.contains(tr(Msg::KeyQuit))).unwrap();
+        assert!(!row.contains('*'), "{row}");
     }
 
     #[test]

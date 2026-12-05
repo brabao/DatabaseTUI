@@ -470,7 +470,7 @@ pub enum Msg {
     /// Why a key after the leader cannot be used: it must be a plain
     /// character.
     KeyWhyLeaderChar,
-    /// Help note: `[keys]` keys without Ctrl/Alt work outside the editor.
+    /// Help note: the keys marked `*` (typing keys, without Ctrl/Alt) work outside the editor only.
     HelpTextKeysNote,
     /// A copy was too big for OSC 52 and no system clipboard is in use.
     ClipboardTooLarge,
@@ -1041,6 +1041,9 @@ pub enum Msg {
     KeyFormat,
     /// Status: the SQL was formatted.
     Formatted,
+    /// Status: the SQL of the tab `{name}` was formatted (formatting asked
+    /// with the focus outside the editor).
+    FormattedTab,
     /// Status: the SQL was formatted; `{n}` statements were left as they were.
     FormattedSkipped,
     /// Status: formatting changed nothing.
@@ -1643,10 +1646,10 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
             "a tecla depois da leader é um caractere sem Ctrl/Alt"
         }
         (Locale::En, Msg::HelpTextKeysNote) => {
-            "Your keys without Ctrl/Alt work only outside the editor."
+            "* Keys without Ctrl/Alt work only outside the editor."
         }
         (Locale::PtBr, Msg::HelpTextKeysNote) => {
-            "Suas teclas sem Ctrl/Alt valem só fora do editor."
+            "* Teclas sem Ctrl/Alt valem só fora do editor."
         }
         (Locale::En, Msg::ClipboardTooLarge) => {
             "Too large for the terminal clipboard (OSC 52); use export"
@@ -2221,6 +2224,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::KeyFormat) => "Formatar SQL",
         (Locale::En, Msg::Formatted) => "formatted",
         (Locale::PtBr, Msg::Formatted) => "formatado",
+        (Locale::En, Msg::FormattedTab) => "formatted: {name}",
+        (Locale::PtBr, Msg::FormattedTab) => "formatado: {name}",
         (Locale::En, Msg::FormattedSkipped) => {
             "formatted; {n} unsupported statements were left as they were"
         }

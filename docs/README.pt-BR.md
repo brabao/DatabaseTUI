@@ -92,7 +92,8 @@ docker compose up -d --wait pg18   # também: pg13, mysql80, mysql84, mariadb106
 ### Atalhos de teclado
 
 As tabelas abaixo reproduzem o que a ajuda (`F12`) mostra; um teste confere que elas
-batem com a tabela de atalhos em `src/app/keys.rs`. São as teclas padrão: qualquer uma
+batem com a tabela de atalhos em `src/app/keys.rs`. Na ajuda, uma tecla de digitação que só
+vale fora do editor (como o `?` de `F12 / ?`) leva um `*`. São as teclas padrão: qualquer uma
 pode ser trocada no `config.toml` (veja [Remapear teclas](#remapear-teclas)).
 
 **Globais**
@@ -154,7 +155,7 @@ arquivo inteiro, só muda espaços e a caixa das palavras-chave, num único pass
 | `Enter` | Abrir arquivo / expandir pasta |
 | `a` | Novo arquivo |
 | `A` | Nova pasta |
-| `r` | Renomear |
+| `r` | Renomear (só a caixa, `a.sql` para `A.sql`, funciona também em sistemas de arquivos sem distinção de caixa) |
 | `d` | Excluir arquivo (ou pasta) |
 | `/` | Filtrar árvore |
 
@@ -798,7 +799,8 @@ seleção visual e `=` é um operador (`=ip`, `==`, `=G`, `=` no visual; veja Mo
 formatação inteira é um único passo de undo e o cursor fica sobre o mesmo token. Linhas cuja
 primeira começa dentro de uma string, nome entre aspas, comentário ou corpo `$$` não são
 formatadas (a barra de status avisa): lido dali, o interior desse literal seria tomado por
-SQL. Um trecho que termina dentro de um deles o mantém inteiro.
+SQL. Um trecho que termina dentro de um deles o mantém inteiro. Pedida de um painel (as
+teclas são globais), a barra de status diz qual aba foi formatada: `formatado: console-1`.
 
 O layout é compacto: cada cláusula (`SELECT`, `FROM`, `JOIN`, `WHERE`, `GROUP BY`, …) começa
 uma linha, o conteúdo fica nela quando cabe em `max_line_length` e, senão, uma lista quebra

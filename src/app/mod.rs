@@ -895,6 +895,12 @@ impl App {
         }
         if let Some(m) = self.modal.as_mut() {
             self.nav_keys.reset();
+            if matches!(m, Modal::Help { .. })
+                && k.kind != KeyEventKind::Release
+                && self.bindings.is_bound(Action::Help, &k)
+            {
+                return self.on_modal_outcome(crate::ui::modal::ModalOutcome::Close);
+            }
             let outcome = m.handle_key(k, self.store.connections.len());
             if let Modal::Help { scroll, vim } = m {
                 *scroll = (*scroll).min(crate::ui::modal::help_max_scroll(
