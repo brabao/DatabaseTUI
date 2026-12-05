@@ -1,0 +1,25 @@
+---
+title: Arquivos e dados
+description: Onde o databasetui guarda configurações, conexões, workspace, histórico e sessão.
+---
+
+| Caminho | Conteúdo |
+|---|---|
+| `~/.config/databasetui/config.toml` | configurações (`language`, `clipboard`, `keymap`, `connect_timeout_secs`, `[editor]`, `[completion]`, `[format]`, `[theme]`, `[keys]`, `mouse`) |
+| `~/.config/databasetui/snippets.toml` | seus snippets (opcional; veja [Autocomplete e snippets](../guides/autocomplete-snippets.md)) |
+| `~/.config/databasetui/connections.toml` | conexões salvas (nunca contém senhas; elas vão para o keyring do sistema) |
+| `~/.local/share/databasetui/workspace/` | seus arquivos SQL (e seus `.editorconfig`) |
+| `~/.local/share/databasetui/history.sqlite` | histórico de execução, com a database e a posição do erro de cada entrada (modo 0600, últimas 5.000 entradas) |
+| `~/.local/share/databasetui/session.toml` | abas abertas, conexões e databases, cursores e painéis (modo 0600) |
+| `~/.local/share/databasetui/file-connections.toml` | a conexão e a database que cada arquivo do workspace lembra |
+| `~/.local/share/databasetui/drafts/` | rascunhos de abas sujas, apagados ao sair normalmente (pasta 0700, arquivos 0600) |
+| `~/.local/share/databasetui/instance.lock` | travado pelo databasetui dono da sessão e dos rascunhos (modo 0600) |
+
+Os caminhos acima são os do Linux (`$XDG_CONFIG_HOME` e `$XDG_DATA_HOME` os movem). No
+macOS as duas pastas são `~/Library/Application Support/databasetui` (configuração e dados
+lado a lado); no Windows são `%APPDATA%\databasetui\config` e `\data`. `databasetui --help`
+mostra as pastas em uso.
+
+Defina `DATABASETUI_HOME=<dir>` para usar `<dir>/config` e `<dir>/data`.
+
+Veja a [referência de configuração](config.md) para o conteúdo do `config.toml`.
