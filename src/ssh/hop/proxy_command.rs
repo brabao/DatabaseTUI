@@ -208,6 +208,11 @@ mod tests {
             &hop(),
         )
         .unwrap();
+        // This checks what is kept of stderr, not how fast the command ends:
+        // on a loaded machine the 100 KB pipeline can take longer than
+        // `EXIT_WAIT`, so wait for the exit first (`exit_error` then gets
+        // the same status again).
+        p.child.wait().await.unwrap();
         match p.exit_error(&hop()).await {
             Some(SshError::ProxyCommand { status, stderr, .. }) => {
                 assert_eq!(status, Some(2));
