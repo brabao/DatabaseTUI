@@ -756,29 +756,43 @@ mod tests {
         assert!(!names.contains(&"a.sql".to_string()), "{names:?}");
     }
 
+    /// Whether `dir` tells names apart by case. Linux file systems do;
+    /// macOS APFS (by default) does not, and there `A.sql` already names
+    /// `a.sql` — the situation the tests below simulate elsewhere.
+    fn case_sensitive(dir: &Path) -> bool {
+        let probe = dir.join("case-probe");
+        std::fs::write(&probe, "").unwrap();
+        let sensitive = !dir.join("CASE-PROBE").exists();
+        std::fs::remove_file(&probe).unwrap();
+        sensitive
+    }
+
     #[test]
     fn case_only_rename_on_a_case_insensitive_system_goes_through_a_temp_name() {
         let (_d, ws) = ws();
         let root = ws.root().to_path_buf();
         let a = ws.create_file(&root, "a.sql").unwrap();
         std::fs::write(&a, "body").unwrap();
-        // Another entry with the name (a copy, or a hard link: a second
-        // name of the file) is not the case-insensitive alias: refused.
-        std::fs::write(root.join("A.sql"), "other").unwrap();
-        assert!(matches!(
-            ws.rename(&a, "A.sql"),
-            Err(WorkspaceError::AlreadyExists)
-        ));
-        std::fs::remove_file(root.join("A.sql")).unwrap();
-        std::fs::hard_link(&a, root.join("A.sql")).unwrap();
-        assert!(matches!(
-            ws.rename(&a, "A.sql"),
-            Err(WorkspaceError::AlreadyExists)
-        ));
-        std::fs::remove_file(root.join("A.sql")).unwrap();
-        // Simulates the file system: `A.sql` "exists" and the check says it
-        // is the same file.
-        std::fs::write(root.join("A.sql"), "alias").unwrap();
+        if case_sensitive(&root) {
+            // Another entry with the name (a copy, or a hard link: a second
+            // name of the file) is not the case-insensitive alias: refused.
+            // (Neither can exist on a case-insensitive file system.)
+            std::fs::write(root.join("A.sql"), "other").unwrap();
+            assert!(matches!(
+                ws.rename(&a, "A.sql"),
+                Err(WorkspaceError::AlreadyExists)
+            ));
+            std::fs::remove_file(root.join("A.sql")).unwrap();
+            std::fs::hard_link(&a, root.join("A.sql")).unwrap();
+            assert!(matches!(
+                ws.rename(&a, "A.sql"),
+                Err(WorkspaceError::AlreadyExists)
+            ));
+            std::fs::remove_file(root.join("A.sql")).unwrap();
+            // Simulates the file system: `A.sql` "exists" and the check
+            // says it is the same file.
+            std::fs::write(root.join("A.sql"), "alias").unwrap();
+        }
         let to = ws
             .rename_with(&a, "A.sql", |_, _| true, |a, b| fs::rename(a, b))
             .unwrap();
@@ -800,15 +814,40 @@ mod tests {
         let (_d, ws) = ws();
         let root = ws.root().to_path_buf();
         let a = ws.create_file(&root, "a.sql").unwrap();
-        // The target is a non-empty directory: the second step fails.
+        std::fs::write(&a, "body").unwrap();
+        // The target is listed (on a case-insensitive file system it
+        // already is: it names `a.sql`). The second step fails; the first
+        // and the way back work.
         let t = root.join("A.sql");
-        std::fs::create_dir(&t).unwrap();
-        std::fs::write(t.join("keep"), "").unwrap();
+        let sensitive = case_sensitive(&root);
+        if sensitive {
+            std::fs::create_dir(&t).unwrap();
+            std::fs::write(t.join("keep"), "").unwrap();
+        }
+        let calls = std::cell::Cell::new(0);
         assert!(ws
-            .rename_with(&a, "A.sql", |_, _| true, |a, b| fs::rename(a, b))
+            .rename_with(
+                &a,
+                "A.sql",
+                |_, _| true,
+                |x, y| {
+                    calls.set(calls.get() + 1);
+                    if calls.get() == 2 {
+                        Err(std::io::Error::other("boom"))
+                    } else {
+                        fs::rename(x, y)
+                    }
+                },
+            )
             .is_err());
-        assert!(a.is_file());
-        assert!(t.join("keep").exists());
+        assert_eq!(calls.get(), 3);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "body");
+        assert!(!root
+            .join(format!("a.sql.dbtui-rename-{}", std::process::id()))
+            .exists());
+        if sensitive {
+            assert!(t.join("keep").exists());
+        }
     }
 
     #[test]
@@ -816,9 +855,12 @@ mod tests {
         let (_d, ws) = ws();
         let root = ws.root().to_path_buf();
         let a = ws.create_file(&root, "a.sql").unwrap();
-        // The target is listed (as on a case-insensitive file system); the
-        // first step works, the second and the way back fail.
-        std::fs::create_dir(root.join("A.sql")).unwrap();
+        // The target is listed (as on a case-insensitive file system, where
+        // it already is); the first step works, the second and the way back
+        // fail.
+        if case_sensitive(&root) {
+            std::fs::create_dir(root.join("A.sql")).unwrap();
+        }
         let calls = std::cell::Cell::new(0);
         let err = ws
             .rename_with(
