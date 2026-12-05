@@ -1,0 +1,171 @@
+# Releasing DatabaseTUI
+
+Releases are GitHub Releases built by `.github/workflows/release.yml`. Pushing a version
+tag builds every target, checks the tag against `Cargo.toml` and creates a **draft**
+release. Nothing is published until a maintainer reviews the draft and presses
+"Publish". The first release is `v0.1.0`.
+
+## What a release contains
+
+| Target | Runner | Notes |
+|---|---|---|
+| `x86_64-unknown-linux-musl` | `ubuntu-latest` | static, built with `musl-tools` |
+| `aarch64-unknown-linux-musl` | `ubuntu-24.04-arm` | static, native |
+| `aarch64-apple-darwin` | `macos-latest` | native |
+| `x86_64-apple-darwin` | `macos-latest` | cross-compiled by Xcode's toolchain |
+
+- `databasetui-<target>.tar.gz` for each target, holding `databasetui-<target>/` with the
+  binary, `LICENSE-MIT`, `LICENSE-APACHE`, `README.md` and `CHANGELOG.md`. The names carry
+  no version, so `releases/latest/download/<file>` always points at the newest release
+  (`install.sh` relies on this).
+- `SHA256SUMS`: the SHA-256 of every archive and of `install.sh`.
+- `install.sh`: the installer, a copy of the one in the repository at the tag.
+- A signed build provenance attestation (`actions/attest-build-provenance`) for every
+  archive and for `install.sh`, checked with `gh attestation verify` (see
+  [SECURITY.md](../SECURITY.md#verifying-a-release-binary)).
+
+Before packaging, each build runs `databasetui --version` and compares it with the
+`Cargo.toml` version (the Intel macOS build runs under Rosetta when the runner has it,
+otherwise `file` checks its architecture). The Linux builds must have no program
+interpreter and no shared libraries (`readelf`). A last job installs from the four
+archives with `install.sh` itself, so the archive names and the installer cannot drift
+apart.
+
+### The workflow's jobs
+
+1. `check-version`: reads the version from `Cargo.toml`; on a tag push the tag must be
+   `v<version>`. It also extracts the release notes (below).
+2. `build`: the matrix above, `cargo build --release --locked`, the smoke test, the
+   static check on Linux and the archive.
+3. `checksums`: collects the archives, adds `install.sh`, writes `SHA256SUMS` and runs
+   the installer against them.
+4. `attest`: the provenance attestations; skipped on pull requests.
+5. `release`: only on a tag push. Creates the draft release with the files and the notes.
+
+Every job has read-only access to the repository except two: `attest` (`id-token: write`
+and `attestations: write`, to sign through Sigstore) and `release` (`contents: write`, to
+create the draft). Values from the event, such as the tag name, reach scripts only
+through environment variables. Release builds use no cache.
+
+### Release notes
+
+`scripts/release-notes.sh <version>` prints the body of the `## [<version>]` section of
+`CHANGELOG.md` and fails if the section is missing or empty. On a tag push the section of
+that version is required. In a dry run it falls back to `## [Unreleased]`, so the step is
+exercised before the first real release:
+
+```sh
+scripts/release-notes.sh Unreleased | head
+```
+
+## Steps
+
+1. **Version.** Set `version` in `Cargo.toml` and run `cargo check` so `Cargo.lock`
+   follows.
+2. **Changelog.** In `CHANGELOG.md`, rename `## [Unreleased]` to `## [x.y.z] - YYYY-MM-DD`
+   and add a new, empty `## [Unreleased]` above it. Check the notes:
+   `scripts/release-notes.sh x.y.z`.
+3. **Pull request.** Open a PR with both changes. It runs the release workflow as a dry
+   run (it touches `Cargo.toml`); wait for CI and the dry run to be green, then merge.
+4. **Tag.** On the merged commit of `main`:
+
+   ```sh
+   git switch main && git pull
+   git tag vX.Y.Z
+   git push origin vX.Y.Z
+   ```
+
+   The tag must match `Cargo.toml` exactly, or `check-version` fails and nothing is
+   created. A wrong tag can be deleted (`git push origin :refs/tags/vX.Y.Z`) and pushed
+   again, as long as the draft was not published.
+5. **Review the draft.** In the repository's Releases page, open the draft: four archives,
+   `SHA256SUMS` and `install.sh`, and the notes. Optionally download one archive and run
+   `gh attestation verify <file> --repo brabao/DatabaseTUI`, and try the installer against
+   the draft's files (below).
+6. **Publish.** Press "Publish release". From then on
+   `releases/latest/download/install.sh` serves this version.
+
+## Dry run
+
+The same workflow runs without creating a release:
+
+- on every pull request that changes `.github/workflows/release.yml`, `install.sh`,
+  `scripts/test-install.sh`, `scripts/release-notes.sh`, `Cargo.toml` or `Cargo.lock`;
+- by hand, from the Actions tab: "Release" → "Run workflow" on a branch
+  (`workflow_dispatch`). A manual run also creates the provenance attestations of its
+  archives, which is harmless (they name the run's commit).
+
+The result is in the run's summary as workflow artifacts: one `databasetui-<target>`
+archive per build, `release` (the four archives, `SHA256SUMS` and `install.sh`) and
+`release-notes`.
+
+## Testing the installer
+
+Locally, without network, on Linux or macOS:
+
+```sh
+shellcheck install.sh scripts/*.sh
+scripts/test-install.sh            # SH=dash or SH=bash to pick the shell
+```
+
+It builds a fake release (one archive per target, packaged like the real ones, whose
+"binary" prints `databasetui 9.9.9 <target>`) and checks the install, every platform and
+unknown ones, a wrong or missing checksum, paths with spaces, a directory that cannot be
+written and bad options. The CI runs it on Ubuntu and macOS (`install-script` job).
+
+Against real files, such as a dry run's `release` artifact or a draft's assets downloaded
+into one directory:
+
+```sh
+DATABASETUI_INSTALL_BASE_URL="file://$PWD/release" sh install.sh --to /tmp/databasetui-test
+/tmp/databasetui-test/databasetui --version
+```
+
+`DATABASETUI_INSTALL_BASE_URL` accepts `https://` (a mirror) and, for tests, `file:///`
+absolute paths; every URL the installer builds itself is `https://`.
+
+## Allocator on Linux
+
+The musl builds use [mimalloc](https://github.com/microsoft/mimalloc) as the global
+allocator (`src/main.rs`, only for `target_env = "musl"`), because musl's allocator is
+slow under the formatter's and the editor's allocation patterns. Measured on the
+`x86_64-unknown-linux-musl` target, release profile, three runs each (medians):
+
+| Bench | musl allocator | mimalloc |
+|---|---|---|
+| `format_bench`, 10,000 lines, width 120 | 77–83 ms | 38–45 ms |
+| `format_bench`, width 40 | 75–82 ms | 41–44 ms |
+| `format_bench`, no limit | 70–75 ms | 38–39 ms |
+| `editor_bench`, per key | 42–49 µs | 39–40 µs |
+| `editor_bench`, first sync of the file | 12–14 ms | 6.1–6.2 ms |
+
+For reference, the glibc build on the same machine: 41–48 ms (width 120) and 42–49 µs
+per key, so mimalloc brings the static build back to the glibc numbers.
+
+To measure again, add the same `#[global_allocator]` lines to `tests/format_bench.rs` and
+`tests/editor_bench.rs` (the benches do not link `main.rs`) and run, with and without:
+
+```sh
+rustup target add x86_64-unknown-linux-musl      # and musl-tools (apt) for the C code
+cargo test --release --target x86_64-unknown-linux-musl \
+  --test format_bench --test editor_bench -- --ignored --nocapture
+```
+
+## Future channels
+
+Only GitHub Releases and `install.sh` exist today; `cargo install --locked --git
+https://github.com/brabao/DatabaseTUI` builds from source. Pending, in no particular
+order:
+
+- **crates.io**: `cargo publish` of the `databasetui` crate, so `cargo install databasetui`
+  and `cargo binstall` work.
+- **Homebrew**: a tap (`brabao/homebrew-tap`) with a formula pointing at the macOS and
+  Linux archives, updated per release.
+- **AUR**: a `databasetui-bin` package built from the Linux archives.
+- **`.deb` and `.rpm`** packages attached to the release (for example with `cargo-deb`
+  and `cargo-generate-rpm`).
+- **Package repositories**: an apt repository and a Fedora COPR, after the packages exist.
+
+The macOS binaries are not signed or notarized by Apple. Files downloaded with `curl` are
+not quarantined, so they open without a prompt; a file downloaded with a browser needs
+`xattr -d com.apple.quarantine databasetui` first.

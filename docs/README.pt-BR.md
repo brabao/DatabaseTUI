@@ -62,8 +62,56 @@ Também disponível em: [English](../README.md).
 
 ## Uso
 
+### Instalar
+
+Há binários prontos para Linux (x86_64 e aarch64, estáticos, para qualquer distribuição) e
+macOS (Apple silicon e Intel) na [página de releases](https://github.com/brabao/DatabaseTUI/releases).
+O instalador escolhe o da sua máquina, confere o SHA-256 e copia o `databasetui` para
+`~/.local/bin`:
+
 ```sh
-cargo run --release
+curl -fsSL https://github.com/brabao/DatabaseTUI/releases/latest/download/install.sh | sh
+# um release específico, outra pasta:
+curl -fsSL https://github.com/brabao/DatabaseTUI/releases/latest/download/install.sh | sh -s -- --version v0.1.0 --to ~/bin
+```
+
+- `--to PASTA` (ou `DATABASETUI_INSTALL_DIR=PASTA`) instala em outro lugar; a pasta é
+  criada se faltar. `--version vX.Y.Z` escolhe o release; `--help` mostra tudo.
+- Ele só baixa por HTTPS, nunca usa `sudo` e não escreve nada fora dessa pasta. Se a pasta
+  não estiver no `PATH`, ele mostra a linha para adicionar.
+- Para ler o script antes: baixe o `install.sh`, leia e rode `sh install.sh`.
+
+O checksum pega um download corrompido; ele não prova de onde o arquivo veio. Cada arquivo
+tem um atestado de procedência assinado que o liga ao workflow de release deste
+repositório. Para conferir, baixe o arquivo e verifique com o
+[GitHub CLI](https://cli.github.com):
+
+```sh
+gh attestation verify databasetui-x86_64-unknown-linux-musl.tar.gz --repo brabao/DatabaseTUI
+```
+
+Os arquivos se chamam `databasetui-<alvo>.tar.gz`, com `<alvo>` entre
+`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin` e
+`x86_64-apple-darwin`; cada um traz o binário, as licenças, o README e o changelog. Veja o
+[SECURITY.md](../SECURITY.md#verifying-a-release-binary) (em inglês) para conferir um
+binário à mão.
+
+Do código-fonte, com Rust 1.94 ou mais novo (o binário vai para `~/.cargo/bin`):
+
+```sh
+cargo install --locked --git https://github.com/brabao/DatabaseTUI
+```
+
+Para desinstalar, apague o binário (`rm ~/.local/bin/databasetui`, ou
+`cargo uninstall databasetui`). Suas configurações, conexões e arquivos SQL ficam nas
+pastas que o `databasetui --help` lista (veja [Arquivos e dados](#arquivos-e-dados));
+apague-as também para remover tudo.
+
+### Rodar
+
+```sh
+databasetui
+# de um clone: cargo run --release
 # ou: cargo build --release && ./target/release/databasetui
 ```
 

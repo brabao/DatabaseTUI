@@ -97,6 +97,11 @@ zbus-secret-service-keyring-store = { version = "1", features = ["rt-tokio-crypt
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "1", features = ["keychain"] }
 
+# The static Linux release builds (musl): musl's own allocator is slow under
+# the editor's and formatter's allocation patterns (numbers in docs/RELEASING.md).
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1.52", default-features = false }
+
 [dev-dependencies]
 insta = "1"
 # Paused clock for timeout tests (`#[tokio::test(start_paused = true)]`).
