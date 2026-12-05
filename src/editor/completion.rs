@@ -77,6 +77,42 @@ impl CompletionState {
         self.keep_visible();
     }
 
+    /// Selects item `idx` (a click on its row), as moving to it with the
+    /// keys would; nothing past the end.
+    pub fn select(&mut self, idx: usize) {
+        if idx < self.items.len() {
+            self.selected = idx;
+            self.moved = true;
+            self.keep_visible();
+        }
+    }
+
+    /// Moves the selection by `delta` items, stopping at the ends (the
+    /// wheel).
+    pub fn step(&mut self, delta: isize) {
+        if self.items.is_empty() {
+            return;
+        }
+        let last = self.items.len() - 1;
+        // At most a few hundred items, so the casts cannot overflow.
+        let target = (self.selected as isize).saturating_add(delta);
+        self.select(target.clamp(0, last as isize) as usize);
+    }
+
+    /// The first item a list `rows` rows tall shows: the window of
+    /// [`CompletionState::scroll`] (meant for [`VISIBLE_ROWS`]), slid just
+    /// enough to keep the selected item in a shorter one. The popup draws
+    /// these rows and the mouse finds its items on them.
+    pub fn window_top(&self, rows: usize) -> usize {
+        if self.selected < self.scroll {
+            self.selected
+        } else if rows > 0 && self.selected >= self.scroll + rows {
+            self.selected + 1 - rows
+        } else {
+            self.scroll
+        }
+    }
+
     /// The selected item, if there are any.
     pub fn selected_item(&self) -> Option<&Item> {
         self.items.get(self.selected)
@@ -221,6 +257,32 @@ mod tests {
             MetaStatus::Ready,
         );
         assert_eq!(s.selected_item().unwrap().label, "c10");
+    }
+
+    #[test]
+    fn select_step_and_window_top() {
+        let mut s = CompletionState::default();
+        s.replace_items(
+            (0..25).map(|i| item(&format!("c{i}"))).collect(),
+            MetaStatus::Ready,
+        );
+        s.select(14);
+        assert_eq!((s.selected, s.scroll, s.moved), (14, 5, true));
+        s.select(99);
+        assert_eq!(s.selected, 14, "past the end: nothing");
+        // The wheel stops at the ends.
+        s.step(30);
+        assert_eq!(s.selected, 24);
+        s.step(-3);
+        assert_eq!(s.selected, 21);
+        s.step(-100);
+        assert_eq!((s.selected, s.scroll), (0, 0));
+        // A shorter list slides its window to keep the selection in it.
+        s.select(9);
+        assert_eq!(s.window_top(10), 0);
+        assert_eq!(s.window_top(4), 6);
+        s.scroll = 12;
+        assert_eq!(s.window_top(4), 9);
     }
 
     #[test]

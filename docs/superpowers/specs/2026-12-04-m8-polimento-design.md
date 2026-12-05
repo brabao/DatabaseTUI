@@ -806,3 +806,16 @@ novas do M8.
 ## 10. Emendas da implementação
 
 (preenchida durante a implementação)
+
+- **Mouse no insert do vim (emenda a §6.5, "não entra no `.` nem no
+  desfazer").** Um clique ou um giro da roda que mova o cursor no insert
+  encerra o insert digitado até ali, como o `start_arrow` do Vim faz com as
+  setas: esse trecho vira um passo próprio do desfazer e a última mudança do
+  `.`, e o insert recomeça no novo lugar (gravado como `i` mais o que vier
+  depois, inclusive um item do autocomplete aceito, um snippet ou uma colagem).
+  O clique em si continua fora do `.` e do desfazer. Um insert com contagem
+  perde a contagem, e um insert em bloco para de copiar o texto para as outras
+  linhas. `Shift`+clique no vim estende a seleção, como o `mousemodel` padrão
+  do Neovim (`popup_setpos`). A lista do autocomplete tem alvos próprios
+  (`CompletionItem(i)` e a área inteira): clique seleciona, duplo clique
+  aceita, a roda move a seleção, e nada disso chega ao texto embaixo.

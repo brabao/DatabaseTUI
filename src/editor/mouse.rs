@@ -6,7 +6,7 @@
 //! [`Vim::mouse_click`](crate::editor::vim::Vim::mouse_click) and its
 //! siblings. Nothing here changes the text.
 
-use super::buffer::{Buffer, Pos};
+use super::buffer::{Buffer, Motion, Pos};
 use super::view::EditorGeometry;
 
 /// A click at `pos`: the cursor goes there and the selection goes away;
@@ -59,20 +59,37 @@ pub fn line(buf: &mut Buffer, pos: Pos) {
 }
 
 /// After the wheel scrolled the view to show lines `first..=last`: the
-/// cursor moves only when it is off them, to the nearest of them (same
-/// column, as far as the line goes), a selection following it.
+/// cursor moves only when it is off them, to the nearest of them, as `↑`/`↓`
+/// would (the column they aim for, as far as the line goes, kept for the
+/// next vertical move), a selection following it.
 pub fn scroll_clamp(buf: &mut Buffer, first: usize, last: usize) {
+    let Some(to) = scroll_target(buf, first, last) else {
+        return;
+    };
+    let cur = buf.cursor();
+    // The cursor moves to another line that exists, so neither end of the
+    // text stops these moves short.
+    let m = if to.line > cur.line {
+        Motion::PageDown(to.line - cur.line)
+    } else {
+        Motion::PageUp(cur.line - to.line)
+    };
+    buf.move_cursor(m, buf.selection().is_some());
+}
+
+/// Where [`scroll_clamp`] would put the cursor for the lines
+/// `first..=last`; `None` when it stays (it is on them).
+pub fn scroll_target(buf: &Buffer, first: usize, last: usize) -> Option<Pos> {
     let cur = buf.cursor();
     let line = cur.line.clamp(first, last.max(first));
-    if line == cur.line {
-        return;
+    if line == cur.line || line >= buf.line_count() {
+        return None;
     }
-    let to = Pos { line, col: cur.col };
-    if buf.selection().is_some() {
-        buf.extend_selection_to(to);
-    } else {
-        buf.set_cursor(to);
-    }
+    let want = buf.desired_col().unwrap_or(cur.col);
+    Some(Pos {
+        line,
+        col: want.min(buf.line_len(line)),
+    })
 }
 
 /// Where a drag at `(x, y)` points: the position under it, or, with the
@@ -194,6 +211,17 @@ mod tests {
         assert_eq!(b.cursor(), p(13, 3));
         scroll_clamp(&mut b, 2, 6);
         assert_eq!(b.cursor(), p(6, 3));
+        // The column survives short lines, as with `↑`/`↓`.
+        let mut c = Buffer::from_text("long line\nab\nlong line");
+        c.set_cursor(p(0, 7));
+        scroll_clamp(&mut c, 1, 1);
+        assert_eq!(c.cursor(), p(1, 2));
+        scroll_clamp(&mut c, 2, 2);
+        assert_eq!(c.cursor(), p(2, 7));
+        c.move_cursor(Motion::Up, false);
+        assert_eq!(c.cursor(), p(1, 2));
+        c.move_cursor(Motion::Up, false);
+        assert_eq!(c.cursor(), p(0, 7));
         // A selection follows the cursor.
         b.extend_selection_to(p(6, 5));
         scroll_clamp(&mut b, 8, 12);

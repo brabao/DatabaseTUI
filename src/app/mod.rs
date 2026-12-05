@@ -291,8 +291,9 @@ pub struct App {
     mouse_clock: Option<Instant>,
     /// First and last editor tab the tabs bar showed last frame.
     tabs_shown: Option<(usize, usize)>,
-    /// Where the last frame drew the editor's text, and for which tab.
-    editor_geom: Option<(u64, crate::editor::EditorGeometry)>,
+    /// Where the last frame drew the editor's text, and for which tab
+    /// (the gutter and the scroll are read at event time).
+    editor_area: Option<(u64, Rect)>,
 }
 
 impl App {
@@ -477,7 +478,7 @@ impl App {
             mouse: mouse::MouseState::default(),
             mouse_clock: None,
             tabs_shown: None,
-            editor_geom: None,
+            editor_area: None,
         };
         for (msg, level) in startup {
             app.append_status(msg, level);

@@ -1068,7 +1068,9 @@ Com um diálogo aberto, só o diálogo responde ao mouse.
 
 O mouse nunca muda o texto: ele move o cursor e seleciona. Um clique fecha a lista do
 autocomplete; enquanto um snippet é preenchido, um clique fora do placeholder atual o encerra
-(um clique dentro dele, não).
+(um clique dentro dele, não), assim como um giro da roda que tire o cursor dele. Sobre a
+própria lista do autocomplete, um clique seleciona um item, um duplo clique o aceita (como o
+`Enter`) e a roda move a seleção; o texto sob a lista nunca é tocado.
 
 No esquema padrão:
 
@@ -1088,6 +1090,7 @@ No esquema vim o mouse funciona como no Neovim com `mouse=a`:
 | Clique no normal | move o cursor, nunca além do último caractere da linha |
 | Clique no insert | move o cursor e continua no insert |
 | Clique no visual | sai do visual e move o cursor |
+| `Shift`+clique | estende a seleção até ali: no visual, move a ponta do cursor; fora dele, começa uma seleção visual por caractere a partir do cursor (a partir do insert, o insert termina como com `Esc`) |
 | Arrastar | seleção visual por caractere a partir de onde o botão foi apertado (de qualquer modo; a partir do insert, o insert termina como com `Esc`) |
 | Duplo clique | seleciona a palavra em visual (`viw`) |
 | Triplo clique | seleciona a linha (`V`) |
@@ -1096,8 +1099,8 @@ No esquema vim o mouse funciona como no Neovim com `mouse=a`:
 Um clique é um movimento: o `.` nunca o repete e o `u` nunca o desfaz, e ele cancela uma
 contagem ou um operador pendente (`3d`) como o `Esc`. No insert, ele encerra o texto digitado
 até ali, como as setas fazem no vim: o `.` repete o que foi digitado depois do último clique, e
-o `u` desfaz as duas partes uma de cada vez. O `gv` seleciona de novo a última seleção feita com
-o mouse.
+o `u` desfaz as duas partes uma de cada vez. Um giro da roda que mova o cursor no insert faz o
+mesmo. O `gv` seleciona de novo a última seleção feita com o mouse.
 
 O app pede ao terminal os cliques e os movimentos com um botão apertado; por isso o terminal
 deixa de selecionar texto sozinho. Para selecionar texto com o terminal mesmo assim, segure

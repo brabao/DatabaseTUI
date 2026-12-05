@@ -135,6 +135,30 @@ impl CompletionPopup<'_> {
         (w as u16, s.items.len().min(VISIBLE_ROWS) as u16)
     }
 
+    /// The rows of the items drawn in the list at `area` (as
+    /// [`popup_rect`] placed it), each with the index of its item: what a
+    /// click there selects. None when nothing is drawn or the list is
+    /// empty.
+    pub fn item_rows(&self, area: Rect) -> Vec<(Rect, usize)> {
+        let s = self.state;
+        if area.width < 3 || area.height < 3 || s.items.is_empty() {
+            return Vec::new();
+        }
+        let inner = Rect::new(area.x + 1, area.y + 1, area.width - 2, area.height - 2);
+        let rows = usize::from(inner.height);
+        (s.window_top(rows)..s.items.len())
+            .take(rows)
+            .enumerate()
+            // `row` < `inner.height`, which fits in u16.
+            .map(|(row, idx)| {
+                (
+                    Rect::new(inner.x, inner.y + row as u16, inner.width, 1),
+                    idx,
+                )
+            })
+            .collect()
+    }
+
     fn kind_color(&self, k: ItemKind) -> Color {
         let t = self.theme;
         match k {
@@ -247,14 +271,7 @@ impl Widget for CompletionPopup<'_> {
         }
         let s = self.state;
         let rows = usize::from(inner.height);
-        // The state's window assumes `VISIBLE_ROWS`; with a shorter popup,
-        // slide the drawn window so the selected row is always in it.
-        let mut scroll = s.scroll;
-        if s.selected < scroll {
-            scroll = s.selected;
-        } else if s.selected >= scroll + rows {
-            scroll = s.selected + 1 - rows;
-        }
+        let scroll = s.window_top(rows);
         for (row, idx) in (scroll..s.items.len()).take(rows).enumerate() {
             let line = self.item_line(&s.items[idx], w, idx == s.selected);
             // `row` < `inner.height`, which fits in u16.
@@ -432,6 +449,43 @@ mod tests {
         let mut s = CompletionState::default();
         s.replace_items(items, MetaStatus::Ready);
         s
+    }
+
+    #[test]
+    fn item_rows_are_the_rows_drawn() {
+        let theme = Theme::default();
+        // A popup shorter than the list's window: the selected item at
+        // its bottom row, as drawn.
+        let mut s = sample(MetaStatus::Ready, 12);
+        s.select(11);
+        let area = Rect::new(2, 1, 40, 5);
+        let popup = CompletionPopup {
+            state: &s,
+            theme: &theme,
+        };
+        let rows = popup.item_rows(area);
+        assert_eq!(
+            rows,
+            vec![
+                (Rect::new(3, 2, 38, 1), 9),
+                (Rect::new(3, 3, 38, 1), 10),
+                (Rect::new(3, 4, 38, 1), 11),
+            ]
+        );
+        let frame = render_at(&s, area);
+        for (r, idx) in rows {
+            let line: String = (r.x..r.right())
+                .map(|x| frame[(x, r.y)].symbol().to_string())
+                .collect();
+            assert!(line.contains(&s.items[idx].label), "{line:?}");
+        }
+        // Nothing drawn, no rows.
+        let empty = CompletionState::default();
+        let popup = CompletionPopup {
+            state: &empty,
+            theme: &theme,
+        };
+        assert!(popup.item_rows(area).is_empty());
     }
 
     #[test]

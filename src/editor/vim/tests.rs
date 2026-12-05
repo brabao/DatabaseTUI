@@ -3091,6 +3091,13 @@ enum Me {
     Double(usize, usize),
     /// A triple click.
     Triple(usize, usize),
+    /// A `Shift`+click.
+    Shift(usize, usize),
+    /// The app puts this text in at the cursor and records it as an edit
+    /// (an accepted completion item).
+    Accept(&'static str),
+    /// Text pasted by the terminal.
+    Paste(&'static str),
 }
 
 /// Plays `events` from `start`: the marked text, the mode, the selected
@@ -3119,6 +3126,16 @@ fn mouse_run(start: &str, events: &[Me]) -> (String, Mode, Option<String>, Vim) 
                 vim.mouse_word(&mut sh, &mut buf, p((l, c)));
                 vim.mouse_line(&mut sh, &mut buf, p((l, c)));
             }
+            Me::Shift(l, c) => {
+                vim.mouse_extend(&mut sh, &mut buf, p((l, c)));
+            }
+            Me::Accept(text) => {
+                let at = buf.char_index(buf.cursor());
+                let n = text.chars().count();
+                buf.replace_chars(at, at, text, at + n);
+                vim.record_edit(at, 0, 0, text, n);
+            }
+            Me::Paste(text) => vim.paste_text(&mut buf, text),
         }
     }
     let selected = vim.selected_text(&buf);
@@ -3299,6 +3316,36 @@ fn mouse_modes() {
             Normal,
             None,
         ),
+        // An edit of the app (a completion item) or a paste right after
+        // the click is the change `.` repeats once the next click ends it.
+        (
+            "|abc",
+            &[
+                K("ix"),
+                Click(0, 3),
+                Accept("ZZ"),
+                Click(0, 0),
+                K("<Esc>$."),
+            ],
+            "xabZZZ|Zc",
+            Normal,
+            None,
+        ),
+        (
+            "|abc",
+            &[K("ix"), Click(0, 3), Paste("P"), Click(0, 0), K("<Esc>$.")],
+            "xabP|Pc",
+            Normal,
+            None,
+        ),
+        // Outside insert the app's edit is no change: `.` stays the `x`.
+        (
+            "|abc",
+            &[K("x"), Accept("ZZ"), K("$.")],
+            "ZZ|b",
+            Normal,
+            None,
+        ),
         // A click where the cursor is changes nothing.
         (
             "|abc",
@@ -3322,6 +3369,75 @@ fn mouse_modes() {
             "|xxab",
             Normal,
             None,
+        ),
+        // `Shift`+click extends: from the cursor in charwise visual mode,
+        // or the cursor end of a selection (its kind kept).
+        (
+            "|abc def",
+            &[K("l"), Shift(0, 5)],
+            "abc d|ef",
+            Visual,
+            Some("bc de"),
+        ),
+        (
+            "|abc def",
+            &[K("l"), Shift(0, 5), Shift(0, 0)],
+            "|abc def",
+            Visual,
+            Some("ab"),
+        ),
+        (
+            "|abc def",
+            &[K("vl"), Shift(0, 5)],
+            "abc d|ef",
+            Visual,
+            Some("abc de"),
+        ),
+        (
+            "|ab\ncd\nef",
+            &[K("V"), Shift(2, 1)],
+            "ab\ncd\ne|f",
+            VisualLine,
+            Some("ab\ncd\nef\n"),
+        ),
+        (
+            "|ab\ncd",
+            &[K("<C-v>"), Shift(1, 1)],
+            "ab\nc|d",
+            VisualBlock,
+            Some("ab\ncd"),
+        ),
+        // Past the end of a line: its line break.
+        (
+            "|abc\nd",
+            &[K("l"), Shift(0, 9)],
+            "abc|\nd",
+            Visual,
+            Some("bc\n"),
+        ),
+        // From insert: the insert ends as with `Esc` (`.` is it), the
+        // selection from where `Esc` left the cursor.
+        (
+            "|abc def",
+            &[K("ixy"), Shift(0, 6)],
+            "xyabc |def",
+            Visual,
+            Some("yabc d"),
+        ),
+        (
+            "|abc def",
+            &[K("ixy"), Shift(0, 6), K("<Esc>0.")],
+            "x|yxyabc def",
+            Normal,
+            None,
+        ),
+        // A pending operator is dropped, not applied.
+        (
+            "|abc def",
+            &[K("d"), Shift(0, 2)],
+            "ab|c def",
+            Visual,
+            Some("abc"),
         ),
         // `gv` selects again what the mouse selected.
         (

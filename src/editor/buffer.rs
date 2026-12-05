@@ -414,6 +414,12 @@ impl Buffer {
         self.typing_open = false;
     }
 
+    /// The column vertical moves aim for, when one set it (`None`: the
+    /// cursor's own).
+    pub fn desired_col(&self) -> Option<usize> {
+        self.desired_col
+    }
+
     /// Moves the cursor to `p` (clamped), extending the selection (mouse drag).
     pub fn extend_selection_to(&mut self, p: Pos) {
         if self.anchor.is_none() {
