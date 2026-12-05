@@ -21,8 +21,9 @@ release. Nothing is published until a maintainer reviews the draft and presses
 - `SHA256SUMS`: the SHA-256 of every archive and of `install.sh`.
 - `install.sh`: the installer, a copy of the one in the repository at the tag.
 - A signed build provenance attestation (`actions/attest-build-provenance`) for every
-  archive and for `install.sh`, checked with `gh attestation verify` (see
-  [SECURITY.md](../SECURITY.md#verifying-a-release-binary)).
+  archive, `SHA256SUMS` and `install.sh`, checked with
+  `gh attestation verify <file> --repo brabao/DatabaseTUI --source-ref refs/tags/vX.Y.Z --signer-workflow brabao/DatabaseTUI/.github/workflows/release.yml`
+  (see [SECURITY.md](../SECURITY.md#verifying-a-release-binary)).
 
 Before packaging, each build runs `databasetui --version` and compares it with the
 `Cargo.toml` version (the Intel macOS build runs under Rosetta when the runner has it,
@@ -33,13 +34,14 @@ apart.
 
 ### The workflow's jobs
 
-1. `check-version`: reads the version from `Cargo.toml`; on a tag push the tag must be
-   `v<version>`. It also extracts the release notes (below).
+1. `check-version`: reads the version from `Cargo.toml`; on a tag (a push, or a manual
+   run on a tag) the tag must be `v<version>`. It also extracts the release notes (below).
 2. `build`: the matrix above, `cargo build --release --locked`, the smoke test, the
    static check on Linux and the archive.
 3. `checksums`: collects the archives, adds `install.sh`, writes `SHA256SUMS` and runs
    the installer against them.
-4. `attest`: the provenance attestations; skipped on pull requests.
+4. `attest`: the provenance attestations; only when the ref is a version tag
+   (`refs/tags/v*`), so pull requests and runs on a branch attest nothing.
 5. `release`: only on a tag push. Creates the draft release with the files and the notes.
 
 Every job has read-only access to the repository except two: `attest` (`id-token: write`
@@ -80,8 +82,8 @@ scripts/release-notes.sh Unreleased | head
    again, as long as the draft was not published.
 5. **Review the draft.** In the repository's Releases page, open the draft: four archives,
    `SHA256SUMS` and `install.sh`, and the notes. Optionally download one archive and run
-   `gh attestation verify <file> --repo brabao/DatabaseTUI`, and try the installer against
-   the draft's files (below).
+   `gh attestation verify <file> --repo brabao/DatabaseTUI --source-ref refs/tags/vX.Y.Z --signer-workflow brabao/DatabaseTUI/.github/workflows/release.yml`,
+   and try the installer against the draft's files (below).
 6. **Publish.** Press "Publish release". From then on
    `releases/latest/download/install.sh` serves this version.
 
@@ -92,8 +94,9 @@ The same workflow runs without creating a release:
 - on every pull request that changes `.github/workflows/release.yml`, `install.sh`,
   `scripts/test-install.sh`, `scripts/release-notes.sh`, `Cargo.toml` or `Cargo.lock`;
 - by hand, from the Actions tab: "Release" → "Run workflow" on a branch
-  (`workflow_dispatch`). A manual run also creates the provenance attestations of its
-  archives, which is harmless (they name the run's commit).
+  (`workflow_dispatch`). A run on a branch creates no attestations: only a version tag
+  is attested (a tag push, or a manual run on the tag, which must match `Cargo.toml`), so
+  every attestation names a `refs/tags/v*` ref that `--source-ref` can check.
 
 The result is in the run's summary as workflow artifacts: one `databasetui-<target>`
 archive per build, `release` (the four archives, `SHA256SUMS` and `install.sh`) and
@@ -110,8 +113,10 @@ scripts/test-install.sh            # SH=dash or SH=bash to pick the shell
 
 It builds a fake release (one archive per target, packaged like the real ones, whose
 "binary" prints `databasetui 9.9.9 <target>`) and checks the install, every platform and
-unknown ones, a wrong or missing checksum, paths with spaces, a directory that cannot be
-written and bad options. The CI runs it on Ubuntu and macOS (`install-script` job).
+unknown ones, a wrong, missing or duplicated checksum, binary-mode (`*`) lines and similar
+file names in `SHA256SUMS`, archives with unexpected members (extra files, links, `..`),
+the missing-`curl` error, a truncated copy of the script (runs nothing), paths with spaces,
+a directory that cannot be written, bad options, and that a fake `sudo` is never called. The CI runs it on Ubuntu and macOS (`install-script` job).
 
 Against real files, such as a dry run's `release` artifact or a draft's assets downloaded
 into one directory:

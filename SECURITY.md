@@ -18,29 +18,35 @@ must never appear in reports.
 
 Each release has, per platform, `databasetui-<target>.tar.gz`, plus `SHA256SUMS` and
 `install.sh`. They are built by `.github/workflows/release.yml` from the tagged commit,
-and every archive (and `install.sh`) has a signed build provenance attestation.
+and every archive (and `SHA256SUMS` and `install.sh`) has a signed build provenance
+attestation.
 
 - **Checksum: an intact download.** `SHA256SUMS` comes from the same release as the
   archive, so a matching hash shows the file was not corrupted or truncated on the way;
   it does not show who built it. `install.sh` does this check before installing and stops
-  on a mismatch. By hand:
+  on a mismatch. By hand, taking only the line for that exact file name:
 
   ```sh
-  grep ' databasetui-aarch64-apple-darwin.tar.gz$' SHA256SUMS | shasum -a 256 -c   # or sha256sum -c
+  awk '$2 == "databasetui-aarch64-apple-darwin.tar.gz"' SHA256SUMS | shasum -a 256 -c   # or sha256sum -c
   ```
 
 - **Provenance: where it came from.** The attestation is signed through Sigstore with the
-  identity of this repository's release workflow and records the commit it was built
-  from. Verify it with the [GitHub CLI](https://cli.github.com):
+  identity of this repository's release workflow and records the tag and commit it was
+  built from. Only version tags are attested, never branch builds. Verify it with the
+  [GitHub CLI](https://cli.github.com), naming the release you downloaded (`vX.Y.Z`):
 
   ```sh
-  gh attestation verify databasetui-aarch64-apple-darwin.tar.gz --repo brabao/DatabaseTUI
+  gh attestation verify databasetui-aarch64-apple-darwin.tar.gz --repo brabao/DatabaseTUI \
+    --source-ref refs/tags/vX.Y.Z \
+    --signer-workflow brabao/DatabaseTUI/.github/workflows/release.yml
   ```
 
-  A file that was not built by that workflow in this repository fails the check. The
-  same works for `install.sh`, if you download it before running it.
+  A file that was not built by that workflow, in this repository, from that tag fails the
+  check. The same works for `SHA256SUMS` and for `install.sh`, if you download it before
+  running it.
 
-The installer only downloads over HTTPS, never runs `sudo`, and writes only the binary
+The installer needs `curl` and only downloads over HTTPS (`--proto '=https'`, so a
+redirect to plain HTTP fails), never runs `sudo`, and writes only the binary
 into the directory you chose (`~/.local/bin` by default), through a temporary file that
 is renamed into place. The macOS binaries are not signed or notarized by Apple; a file
 downloaded with `curl` is not quarantined, so it opens without a Gatekeeper prompt.

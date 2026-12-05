@@ -291,8 +291,10 @@ like every script in `scripts/`. `scripts/test-install.sh` builds a fake release
 temporary directory (one archive per target, packaged like the real ones, and a
 `SHA256SUMS`), runs the installer against it through `file://`, and checks the install
 and the binary's `--version`, every supported platform and unknown ones (a fake `uname`),
-a wrong or missing checksum (nothing installed), paths with spaces, a directory that
-cannot be written, and bad options. It needs no network and runs on Linux and macOS:
+a wrong or missing checksum (nothing installed), exact-name matching in `SHA256SUMS`,
+archives with unexpected members, a missing `curl`, a truncated copy of the script (it
+must run nothing: everything is in `main`, called on the last line), paths with spaces, a
+directory that cannot be written, bad options, and that `sudo` is never called. It needs no network and runs on Linux and macOS:
 
 ```sh
 shellcheck install.sh scripts/*.sh

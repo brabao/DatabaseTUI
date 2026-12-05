@@ -222,12 +222,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A release workflow (`.github/workflows/release.yml`) builds static Linux binaries
     (x86_64 and aarch64, musl) and macOS binaries (Apple silicon and Intel), packaged as
     `databasetui-<target>.tar.gz` with a `SHA256SUMS` and signed build provenance
-    attestations (`gh attestation verify`). A version tag creates a draft release with the
+    attestations for version tags (`gh attestation verify --source-ref`). A version tag creates a draft release with the
     notes of its `CHANGELOG.md` section; pull requests that touch the release files run it
     as a dry run. The steps are in `docs/RELEASING.md`.
   - `install.sh`: `curl -fsSL …/releases/latest/download/install.sh | sh` installs the
-    binary for the machine into `~/.local/bin` (`--to DIR`, `--version vX.Y.Z`), over
-    HTTPS only, after checking its SHA-256, and without `sudo`. `scripts/test-install.sh`
+    binary for the machine into `~/.local/bin` (`--to DIR`, `--version vX.Y.Z`), with
+    `curl` over HTTPS only, after checking its SHA-256 and the archive's contents, and
+    without `sudo`; a truncated download runs nothing. `scripts/test-install.sh`
     tests it against a fake release in CI on Linux and macOS, with shellcheck.
   - The Linux builds use the mimalloc allocator: musl's own allocator made formatting a
     10,000-line file about twice as slow.
