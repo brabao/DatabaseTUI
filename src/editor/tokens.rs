@@ -100,6 +100,7 @@ impl TokenCache {
             .map_or(LexState::Normal, |l| l.start.clone());
         let mut fresh = Vec::new();
         let mut stop = old_n;
+        let mut text = buf.lines_with_breaks_from(head);
         for i in head..n {
             if i + tail >= n {
                 // Past every change: line `i` is old line `old` (as many
@@ -111,7 +112,8 @@ impl TokenCache {
                     break;
                 }
             }
-            let (tokens, end) = tokenize_from(&buf.line_with_break(i), dialect, state.clone());
+            let line = text.next().unwrap_or_default();
+            let (tokens, end) = tokenize_from(&line, dialect, state.clone());
             fresh.push(Line {
                 start: std::mem::replace(&mut state, end),
                 tokens,

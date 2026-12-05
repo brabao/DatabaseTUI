@@ -6,6 +6,7 @@
 
 pub mod app;
 pub mod fake_session;
+pub mod heavy_home;
 pub mod net;
 pub mod ssh_server;
 

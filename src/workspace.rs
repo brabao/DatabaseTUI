@@ -113,6 +113,12 @@ impl Workspace {
         &self.root
     }
 
+    /// Whether `path` is a file inside the root: what [`Workspace::read`]
+    /// checks before reading it.
+    pub fn is_file(&self, path: &Path) -> bool {
+        self.check(path).is_ok_and(|p| p.is_file())
+    }
+
     /// Canonicalizes an existing path and checks it is inside the root.
     fn check(&self, path: &Path) -> Result<PathBuf> {
         let canon = match path.canonicalize() {

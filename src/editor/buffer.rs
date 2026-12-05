@@ -416,6 +416,17 @@ impl Buffer {
         self.rope.get_line(i).map_or(Cow::Borrowed(""), Cow::from)
     }
 
+    /// The lines from `i` on, each as [`Buffer::line_with_break`] gives it,
+    /// walked in order instead of looked up one by one (much cheaper for
+    /// many lines).
+    pub fn lines_with_breaks_from(&self, i: usize) -> impl Iterator<Item = Cow<'_, str>> {
+        let n = self.rope.len_lines();
+        self.rope
+            .lines_at(i.min(n))
+            .take(n.saturating_sub(i))
+            .map(Cow::from)
+    }
+
     /// Byte offset where line `i` starts (clamped to the text).
     pub fn line_start_byte(&self, i: usize) -> usize {
         if i >= self.line_count() {
@@ -1137,6 +1148,24 @@ impl Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lines_from_match_line_by_line() {
+        for text in ["", "a", "a\n", "a\nbé\n\nc", "x\r\ny\n"] {
+            let b = Buffer::from_text(text);
+            let n = b.line_count();
+            for from in 0..=n + 1 {
+                let walked: Vec<String> = b
+                    .lines_with_breaks_from(from)
+                    .map(|l| l.into_owned())
+                    .collect();
+                let looked_up: Vec<String> = (from..n)
+                    .map(|i| b.line_with_break(i).into_owned())
+                    .collect();
+                assert_eq!(walked, looked_up, "{text:?} from {from}");
+            }
+        }
+    }
 
     fn at_end(text: &str) -> Buffer {
         let mut b = Buffer::from_text(text);

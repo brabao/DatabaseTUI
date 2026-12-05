@@ -412,6 +412,17 @@ impl EditorTab {
         }
     }
 
+    /// Replaces the buffer with `text`, a file's contents as read from
+    /// disk: a fresh buffer (no undo history, not dirty, cursor at the
+    /// start) under the tab's settings, as if the tab had been opened with
+    /// it. Fills a tab restored before its file was read (see
+    /// [`App::finish_startup`](crate::app::App::finish_startup)).
+    pub fn load_text(&mut self, text: &str, crlf: bool) {
+        self.buffer = Buffer::from_text(text);
+        self.crlf = crlf;
+        self.set_settings(self.settings.clone());
+    }
+
     /// Brings [`EditorTab::tokens`] up to date with the buffer, lexed
     /// under `dialect` (the connection's): cheap when little changed. Call
     /// it before drawing the editor and before reading the tokens.
