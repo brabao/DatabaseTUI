@@ -118,7 +118,7 @@ in `config.toml` (see [Remapping keys](#remapping-keys)).
 | `F2 / Alt+2` | Databases: show, focus, hide |
 | `F3 / Alt+3` | Result: show, focus, hide |
 | `F4 / Alt+4` | Output: show, focus, hide |
-| `F11 / Alt+m` | Editor fullscreen |
+| `F11 / Alt+M` | Editor fullscreen |
 | `Tab / Shift+Tab` | Cycle focus (outside editor) |
 | `Alt+← / Alt+→ / Alt+↑ / Alt+↓` | Move focus |
 | `Esc` | Back to editor (outside the editor; standard keymap only) |
@@ -1112,7 +1112,7 @@ format = "f"
   character, `F1`–`F12`, `Enter`, `Esc`, `Tab`, `Backspace`, `Delete`, `Insert`, `Home`,
   `End`, `PgUp`/`PageUp`, `PgDn`/`PageDown`, `Up`/`Down`/`Left`/`Right` (or `↑↓←→`) or
   `Space`. `Shift+Tab` is the back-tab key and `Shift+a` is `A`; with `Ctrl` or `Alt` the
-  case of a letter does not matter. On keys that are not characters `Shift` counts:
+  case of a letter does not matter (the help shows it uppercase: `Ctrl+E`). On keys that are not characters `Shift` counts:
   `Alt+Shift+←` is not `Alt+←`, and `Shift+F5` does not run.
 - **Typing keys work outside the editor only.** In `[keys]`, a character without
   `Ctrl`/`Alt`, `Tab`, `Shift+Tab`, `Enter`, `Backspace`, `Delete`, `Esc`, the arrows,
@@ -1124,9 +1124,20 @@ format = "f"
   panel) shows a warning at startup naming the key and both actions, and the app keeps the
   default. When your key is another action's default key, yours is ignored: remap the
   other action too (`format = "Ctrl+F"` needs `find = "Ctrl+G"` or similar). Between two
-  of your keys, the one further down the list below is ignored. An unknown table or
-  action, or a key that cannot be read, also warns and keeps that action's default keys;
-  the rest of the file still applies.
+  of your keys, the one further down the list below is ignored (conflicts with default
+  keys are settled first, and an entry ignored only because of another one that was
+  ignored too gets its keys back; the warnings describe the end result). An unknown table
+  or action, or a key that cannot be read, also warns and keeps that action's default
+  keys; the rest of the file still applies.
+- **Hidden keys warn too.** Your key wins, with an informative warning, when it hides a
+  key that would do something else there (your action's own default keys never warn):
+  - a key that works in a panel (any key of a panel table, and any key of `[keys]`) on
+    one of the panels' navigation keys: the arrows, `PgUp`/`PgDn` and `Home`/`End`, alone
+    or with `Shift`, and `Ctrl+Home`/`Ctrl+End`; with `keymap = "vim"` also `h`/`j`/`k`/`l`,
+    `0`–`9`, `g`, `G`, `^`, `$` and `Ctrl+D`/`Ctrl+U` (`focus_up = "Up"`, or
+    `[keys.result] copy = "j"` with vim);
+  - with the standard keymap, a global key on one of the editor's editing keys:
+    `Ctrl+Z`/`Y`/`X`/`C`/`V`/`A` and `Ctrl+Space`/`Ctrl+@` (the autocomplete).
 - **Vim.** With `keymap = "vim"`, a global key of yours on a `Ctrl` key vim uses
   (`Ctrl+D/U/R/V/O/I/A/X/N/P/E/Y/W/H/T/B/F`) shows an informative warning: your key wins
   over vim, as the default global keys do (see [Vim mode](#vim-mode)). `[keys.vim]` sets

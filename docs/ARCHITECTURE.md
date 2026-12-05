@@ -54,11 +54,17 @@ typing key (a plain character, `Tab`, `Enter`, the arrows, ...) becomes `Outside
 any other key `Global`. Every problem (unknown table or action, unreadable key, conflict)
 is a translated warning shown at startup, and the entry is dropped as a whole. Scopes
 overlap as follows: `Global` with everything, `OutsideEditor` with itself and the panels,
-a panel with itself. A user key against another action's default key drops the user's
-entry; between two user entries the later one in `Action::ALL` order goes; the search
-repeats until nothing conflicts, since a dropped entry gives its defaults back. With vim,
-a user's global `Ctrl` key vim uses gives an informative warning. `[keys.vim]` gives the
-leader keys (`LeaderKeys`), kept in `editor::vim::VimShared`.
+a panel with itself. `resolve` settles conflicts: first a user key against another
+action's default key drops the user's entry; then, between two user entries, the later one
+in table order (`KeyTable::ALL`, then `Action::ALL`, the README's order) goes; this repeats
+until nothing conflicts, since a dropped entry gives its defaults back. Then the dropped
+entries that fit again (dropped because of an entry that went later) come back, and the
+warnings are computed from the final table. Informative warnings (the key still wins): with
+vim, a user's global `Ctrl` key vim uses; with the standard keymap, a global key on an
+editor editing key (`Ctrl+Z/Y/X/C/V/A`, `Ctrl+Space`); and a key that works in a panel on
+one of the panels' navigation keys (`is_nav_key`, which asks `NavKeys::translate`).
+`[keys.vim]` gives the leader keys (`LeaderKeys`), kept in `editor::vim::VimShared`, and
+resolves its conflicts the same way.
 
 Actions without a shortcut (`ToggleKeymap`, `ToggleTxMode`, `ReloadSnippets`) are listed in
 `Action::PALETTE_ONLY`: the palette shows them, and the table must not bind them.

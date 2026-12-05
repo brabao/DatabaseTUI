@@ -121,7 +121,7 @@ pode ser trocada no `config.toml` (veja [Remapear teclas](#remapear-teclas)).
 | `F2 / Alt+2` | Bancos: mostrar, focar, ocultar |
 | `F3 / Alt+3` | Resultado: mostrar, focar, ocultar |
 | `F4 / Alt+4` | Saída: mostrar, focar, ocultar |
-| `F11 / Alt+m` | Editor em tela cheia |
+| `F11 / Alt+M` | Editor em tela cheia |
 | `Tab / Shift+Tab` | Mudar foco (fora do editor) |
 | `Alt+← / Alt+→ / Alt+↑ / Alt+↓` | Mover foco |
 | `Esc` | Voltar ao editor (fora do editor; só no teclado padrão) |
@@ -1128,7 +1128,7 @@ format = "f"
   caixa, e depois um caractere, `F1`–`F12`, `Enter`, `Esc`, `Tab`, `Backspace`, `Delete`,
   `Insert`, `Home`, `End`, `PgUp`/`PageUp`, `PgDn`/`PageDown`, `Up`/`Down`/`Left`/`Right`
   (ou `↑↓←→`) ou `Space`. `Shift+Tab` é a tecla de tab reverso e `Shift+a` é `A`; com
-  `Ctrl` ou `Alt`, a caixa da letra não importa. Nas teclas que não são caracteres o
+  `Ctrl` ou `Alt`, a caixa da letra não importa (a ajuda a mostra maiúscula: `Ctrl+E`). Nas teclas que não são caracteres o
   `Shift` conta: `Alt+Shift+←` não é `Alt+←`, e `Shift+F5` não executa.
 - **Teclas de digitação valem só fora do editor.** No `[keys]`, um caractere sem
   `Ctrl`/`Alt`, `Tab`, `Shift+Tab`, `Enter`, `Backspace`, `Delete`, `Esc`, as setas,
@@ -1140,9 +1140,21 @@ format = "f"
   mesmo painel) gera um aviso na inicialização com a tecla e as duas ações, e o app fica
   com o padrão. Quando a sua tecla é a padrão de outra ação, a sua é ignorada: remapeie a
   outra também (`format = "Ctrl+F"` precisa de `find = "Ctrl+G"` ou parecido). Entre duas
-  teclas suas, fica ignorada a que vem depois na lista abaixo. Tabela ou ação
-  desconhecida, ou tecla que não se lê, também gera aviso e deixa a ação com as teclas
-  padrão; o resto do arquivo continua valendo.
+  teclas suas, fica ignorada a que vem depois na lista abaixo (os conflitos com as teclas
+  padrão se resolvem primeiro, e uma entrada ignorada só por causa de outra que também
+  foi ignorada recupera as teclas dela; os avisos descrevem o resultado final). Tabela ou
+  ação desconhecida, ou tecla que não se lê, também gera aviso e deixa a ação com as
+  teclas padrão; o resto do arquivo continua valendo.
+- **Tecla escondida também avisa.** A sua tecla vence, com um aviso informativo, quando
+  esconde uma tecla que ali faria outra coisa (as teclas padrão da própria ação nunca
+  avisam):
+  - uma tecla que vale num painel (qualquer tecla de uma tabela de painel, e qualquer
+    tecla do `[keys]`) numa das teclas de navegação dos painéis: as setas, `PgUp`/`PgDn` e
+    `Home`/`End`, sozinhas ou com `Shift`, e `Ctrl+Home`/`Ctrl+End`; com `keymap = "vim"`
+    também `h`/`j`/`k`/`l`, `0`–`9`, `g`, `G`, `^`, `$` e `Ctrl+D`/`Ctrl+U`
+    (`focus_up = "Up"`, ou `[keys.result] copy = "j"` com o vim);
+  - no esquema padrão, uma tecla global numa das teclas de edição do editor:
+    `Ctrl+Z`/`Y`/`X`/`C`/`V`/`A` e `Ctrl+Space`/`Ctrl+@` (o autocomplete).
 - **Vim.** Com `keymap = "vim"`, uma tecla global sua num `Ctrl` que o vim usa
   (`Ctrl+D/U/R/V/O/I/A/X/N/P/E/Y/W/H/T/B/F`) gera um aviso informativo: a sua tecla vence
   o vim, como as globais padrão (veja [Modo vim](#modo-vim)). O `[keys.vim]` define a
