@@ -398,12 +398,15 @@ impl App {
         };
 
         let (theme, theme_warnings) = Theme::resolve(settings.theme.as_ref(), settings.color_mode);
+        let mut config_notices = Vec::new();
         for w in theme_warnings {
+            config_notices.push(w.clone());
             startup.push((w, MessageLevel::Warning));
         }
 
         let (bindings, key_warnings) = keys::Bindings::build(&settings.keys, settings.keymap);
         for w in key_warnings {
+            config_notices.push(w.clone());
             startup.push((w, MessageLevel::Warning));
         }
         let mut vim = VimShared::default();
@@ -501,6 +504,10 @@ impl App {
         };
         for (msg, level) in startup {
             app.append_status(msg, level);
+        }
+        // The status bar joins and truncates; Output keeps each one.
+        for w in config_notices {
+            app.record_notice("", w);
         }
         if let Some(loaded) = snippets_now {
             app.take_snippets(loaded);

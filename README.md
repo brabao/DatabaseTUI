@@ -1503,7 +1503,7 @@ starting with `pt` selects Portuguese, anything else English.
 
 | Path | Contents |
 |---|---|
-| `~/.config/databasetui/config.toml` | settings (`language`, `clipboard`, `keymap`, `connect_timeout_secs`, `[editor]`, `[completion]`, `[format]`, `[theme]`) |
+| `~/.config/databasetui/config.toml` | settings (`language`, `clipboard`, `keymap`, `connect_timeout_secs`, `[editor]`, `[completion]`, `[format]`, `[theme]`, `[keys]`, `mouse`) |
 | `~/.config/databasetui/snippets.toml` | your snippets (optional; see [Autocomplete and snippets](#autocomplete-and-snippets)) |
 | `~/.config/databasetui/connections.toml` | saved connections (never contains passwords; those go to the system keyring) |
 | `~/.local/share/databasetui/workspace/` | your SQL files (and their `.editorconfig`) |

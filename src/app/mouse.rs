@@ -244,7 +244,10 @@ impl App {
                 self.vis.bottom = Some(tab);
                 self.focus = Focus::Bottom;
             }
-            Target::ResultTab(i) => self.tabs.active_mut().results.set_active(i),
+            Target::ResultTab(i) => {
+                self.tabs.active_mut().results.set_active(i);
+                self.focus_panel(Focus::Bottom);
+            }
             // The marker acts once, even when it is pressed twice.
             Target::TreeMarker(f, _) if press.count == 1 => self.toggle_tree_row(f),
             Target::PlanMarker(_) if press.count == 1 => self.dispatch_plan_toggle(),
