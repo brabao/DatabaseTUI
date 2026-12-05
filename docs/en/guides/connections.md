@@ -3,4 +3,105 @@ title: Connections
 description: Connect to SQLite, PostgreSQL, MySQL and MariaDB.
 ---
 
-This page is under construction.
+Add, edit and test connections in the Databases panel, choose how passwords are kept, pick a database per tab, and see how values, versions and cancelling work on PostgreSQL, MySQL and MariaDB.
+
+In the Databases panel, `a` opens the connection form, `e` edits the selected connection
+and `d` deletes it. In the form, `Tab` / `↓` and `Shift+Tab` / `↑` move between fields,
+`Space` or `←` / `→` change a choice, `Enter` saves, `Ctrl+T` tests the connection and
+`Esc` closes the form.
+
+| Field | Meaning |
+|---|---|
+| Name | The name shown in the tree and on the tabs |
+| Type | `sqlite`, `postgres`, `mysql` or `mariadb`; changing it suggests the default port (5432 or 3306) unless you typed one |
+| Path | SQLite only: the database file |
+| Host, Port, User | Where and as whom to connect |
+| Password | Typed masked (`•`). When editing, leave it empty to keep the saved password |
+| Password mode | `keyring` (default), `ask` or `none`; see below |
+| Database | The database to open (PostgreSQL) or the default schema (MySQL, MariaDB); empty means the server's default |
+| TLS | `disable`; `prefer` (default: TLS when the server offers it, plain otherwise); `require` (TLS, the certificate is not checked); `verify-ca` (the certificate must be signed by a trusted CA); `verify-full` (also the host name) |
+| CA | Only with `verify-ca` / `verify-full`: a PEM file trusted in addition to the system's roots |
+| SSH tunnel | Network engines: `off` (default) or `on`; see [SSH tunnels](ssh-tunnels.md) |
+| SSH host, SSH user, SSH port, SSH key | With the tunnel on: an `ssh_config` alias or a host name, and optional overrides of what `~/.ssh/config` says |
+| SSH secrets | `keyring` (default), `ask` or `none`: where SSH passwords and key passphrases are kept |
+| Production | Marks the connection as production (see [Production connections](production-safety.md#production-connections)) |
+| Transactions | `default` (manual on production connections, autocommit otherwise), `auto` or `manual` |
+
+## Test connection
+
+Test connection (`Ctrl+T`) connects in the background without saving and shows
+`OK — {product} {version}` or the error under the fields; `Esc` stops a test in progress
+and keeps the form. Connecting never blocks the interface and gives up after
+`connect_timeout_secs` (10 seconds by default, see [Configuration](../reference/config.md));
+`F9` on a tab that is still connecting gives up at once.
+
+## Passwords
+
+databasetui never writes a password to a file, a log, the history or a
+message. With `keyring`, the password is saved in the system keyring (the Secret
+Service on Linux, such as GNOME Keyring or KWallet; the Keychain on macOS) under the
+service `databasetui`: the one typed in the form when you save it, and one typed in the
+password dialog once it has worked. With `ask`, it is asked for the first
+time a connection needs it and kept in memory until you quit. With `none`, no password
+is sent (trust or peer authentication); databasetui ignores `PGPASSWORD`, `.pgpass` and the
+other `PG*` variables, so a connection only uses what is saved in it. When a password is
+missing or the server rejects it, a dialog asks for it (with the server's message) and
+the action that needed the connection (run, expand the tree, export, test) goes on;
+`Esc` gives up. Deleting a connection deletes its password, and changing its Type drops
+the saved one (it belongs to another account).
+
+When there is no usable keyring (no Secret Service running, an error, or no answer within
+5 seconds, for example while it waits to be unlocked), databasetui says so once per run and
+keeps passwords in memory only: they are asked for again the next time you start it.
+
+## Databases and tabs
+
+A PostgreSQL connection lists every database of the server that
+accepts connections (templates are left out) under its node, the default one marked with
+`*`; each expanded database opens its own connection for the metadata. MySQL and MariaDB
+list their schemas directly, like SQLite. `F6` chooses the tab's connection and then its
+database (the list loads in the background, with the default database selected). The tab
+label reads `[connection/database] title`. Choosing another database opens a new session
+on PostgreSQL and runs `USE` on MySQL and MariaDB; a `USE` you run yourself updates the
+label too. Files and the session remember each tab's database.
+
+## Server versions
+
+Older servers than PostgreSQL 13, MySQL 8.0 and MariaDB 10.6 get a
+warning in the status bar once per connection and run, and databasetui still connects. A
+MariaDB server saved as `mysql` (or the other way round) is used as what it really is,
+with a warning.
+
+## Values
+
+Statements you type run through the text protocol, so every column arrives as
+text and is shown by its type: integers, floats and decimals (an integer too large for 64
+bits, such as a big `BIGINT UNSIGNED`, becomes a decimal), booleans (PostgreSQL only;
+MySQL's `TINYINT(1)` stays a number, as the server says), bytes, JSON, UUIDs, dates and
+times as the server writes them. Types databasetui does not know (enums, arrays, geometry,
+extensions) show as text and never make a query fail. MySQL and MariaDB sessions keep the
+server's `sql_mode` and time zone, as the official client does.
+
+## Cancelling
+
+`F9` sends the database's own cancel on a short extra connection
+(`pg_cancel_backend` on PostgreSQL, `KILL QUERY` on MySQL and MariaDB), once per press;
+if the statement has not stopped after 5 seconds, press it again. databasetui waits for a cancel
+to finish before it starts anything else on that connection, so a late cancel never hits
+the next statement; if the extra connection does not answer in 5 seconds, it closes the
+tab's connection instead (the next run reconnects). A failed cancel request is shown in
+the status bar and the query goes on.
+
+A new run in a tab whose result still has rows to fetch first cancels that result on the
+server. Inside a PostgreSQL transaction, where a cancel would abort the whole transaction,
+databasetui reads and discards the remaining rows instead (`Discarding the result…`); `F9`
+then asks before cancelling anyway. A new run while a statement of an open transaction is
+still running asks too, except on MySQL and MariaDB: cancelling it aborts the transaction on
+PostgreSQL, and on SQLite interrupting a write rolls the whole transaction back. A running
+`Ctrl+E` or `Alt+E` does not ask: cancelling it goes back to its savepoint only (SQLite's
+plan writes nothing), and the transaction stays open. If a cancel cannot reach the server
+within 5 seconds, the tab's connection is closed and an open transaction is lost, for a plan
+as for a query.
+
+If the connection drops (the server restarted, the network failed), the tab is free
+again, the message says when an open transaction was lost, and the next run reconnects.

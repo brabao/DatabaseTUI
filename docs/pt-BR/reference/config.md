@@ -84,7 +84,7 @@ seus); a paleta de 256 cores usa índices próprios.
 | `error` | cor | `#f7768e` | `"#rrggbb"` ou 0 a 255 | Mensagens de erro |
 | `warning` | cor | `#e0af68` | `"#rrggbb"` ou 0 a 255 | Avisos |
 | `ok` | cor | `#9ece6a` | `"#rrggbb"` ou 0 a 255 | Mensagens de sucesso |
-| `production` | cor | `#d7263d` | `"#rrggbb"` ou 0 a 255 | Marcador de conexões de produção (veja [Segurança em produção](../guides/production-safety.md)) |
+| `production` | cor | `#d7263d` | `"#rrggbb"` ou 0 a 255 | Marcador de conexões de produção (veja [Segurança em produção](../guides/production-safety.md#conexões-de-produção)) |
 
 ## `[keys]`
 

@@ -79,7 +79,7 @@ A few things behave differently without a desktop around:
   gives access to them.
 - **Passwords.** With no usable keyring, databasetui says so once per run and keeps passwords
   in memory only: they are asked for again the next time you start it. See
-  [Connections](../guides/connections.md).
+  [Connections](../guides/connections.md#passwords).
 - **Clipboard.** With `clipboard = "auto"`, a copy always fills databasetui's internal
   clipboard and sends an OSC 52 sequence to the terminal; it also fills the system clipboard
   only when a local desktop clipboard is available. See the

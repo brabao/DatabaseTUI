@@ -7,7 +7,7 @@ description: Onde o databasetui guarda configurações, conexões, workspace, hi
 |---|---|
 | `~/.config/databasetui/config.toml` | configurações (`language`, `clipboard`, `keymap`, `connect_timeout_secs`, `[editor]`, `[completion]`, `[format]`, `[theme]`, `[keys]`, `mouse`) |
 | `~/.config/databasetui/snippets.toml` | seus snippets (opcional; veja [Autocomplete e snippets](../guides/autocomplete-snippets.md)) |
-| `~/.config/databasetui/connections.toml` | conexões salvas (veja [Conexões](../guides/connections.md); nunca contém senhas; elas vão para o keyring do sistema) |
+| `~/.config/databasetui/connections.toml` | conexões salvas (veja [Conexões](../guides/connections.md#senhas); nunca contém senhas; elas vão para o keyring do sistema) |
 | `~/.local/share/databasetui/workspace/` | seus arquivos SQL (veja o [Editor](../guides/editor.md); e seus `.editorconfig`) |
 | `~/.local/share/databasetui/history.sqlite` | histórico de execução (veja [Saída e histórico](../guides/output-history.md)), com a database e a posição do erro de cada entrada (modo 0600, últimas 5.000 entradas) |
 | `~/.local/share/databasetui/session.toml` | abas abertas, conexões e databases, cursores e painéis (modo 0600) |

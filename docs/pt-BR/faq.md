@@ -10,7 +10,7 @@ Cada resposta é curta e aponta para a página que cobre o assunto por inteiro.
 O databasetui nunca grava uma senha em arquivo, log, histórico ou mensagem. Por padrão ele as
 guarda no keyring do sistema (o Secret Service no Linux, o Keychain no macOS); sem um keyring
 utilizável ele avisa uma vez e as mantém só na memória. As conexões salvas no
-`connections.toml` nunca contêm senhas. Veja [Conexões](guides/connections.md) e
+`connections.toml` nunca contêm senhas. Veja [Conexões](guides/connections.md#senhas) e
 [Arquivos e dados](reference/files-and-data.md).
 
 ## Por que as cores ficam erradas no tmux ou no SSH?

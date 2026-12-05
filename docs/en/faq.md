@@ -10,7 +10,7 @@ Each answer is short and points to the page that covers the subject in full.
 databasetui never writes a password to a file, a log, the history or a message. By default
 it saves them in the system keyring (the Secret Service on Linux, the Keychain on macOS);
 with no usable keyring it says so once and keeps them in memory only. Saved connections in
-`connections.toml` never contain passwords. See [Connections](guides/connections.md) and
+`connections.toml` never contain passwords. See [Connections](guides/connections.md#passwords) and
 [Files and data](reference/files-and-data.md).
 
 ## Why do the colors look wrong in tmux or over SSH?
