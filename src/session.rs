@@ -10,6 +10,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::app::layout::PanelSizes;
+
 /// Version of the session file format written by this build.
 pub const SESSION_VERSION: u32 = 1;
 
@@ -51,6 +53,10 @@ pub struct PanelState {
     /// Editor-only mode.
     #[serde(default)]
     pub fullscreen: bool,
+    /// Sizes of the resizable panels; `None` (and absent from the file)
+    /// for the defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sizes: Option<PanelSizes>,
 }
 
 impl Default for PanelState {
@@ -60,6 +66,7 @@ impl Default for PanelState {
             databases: true,
             bottom: Some("result".into()),
             fullscreen: false,
+            sizes: None,
         }
     }
 }
@@ -141,6 +148,11 @@ mod tests {
                 databases: true,
                 bottom: Some("output".into()),
                 fullscreen: false,
+                sizes: Some(PanelSizes {
+                    left_pct: 30,
+                    files_pct: 50,
+                    bottom_pct: 25,
+                }),
             },
             tabs: vec![
                 TabState {

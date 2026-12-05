@@ -3,6 +3,7 @@
 use ratatui::layout::Rect;
 use ratatui::widgets::{Clear, Paragraph, Wrap};
 use ratatui::Frame;
+use serde::{Deserialize, Serialize};
 
 use crate::i18n::{tr, Msg};
 
@@ -14,6 +15,21 @@ pub const MIN_HEIGHT: u16 = 24;
 const MIN_BOTTOM: u16 = 5;
 /// Smallest height always kept for the editor (excluding the tabs bar).
 const MIN_EDITOR: u16 = 3;
+
+/// Smallest width of the left column (Files and Databases) when the user
+/// resizes it.
+const MIN_LEFT: u16 = 16;
+/// Width always left to the editor column when the user widens the left one.
+const MIN_RIGHT: u16 = 40;
+/// Smallest height of Files and of Databases.
+const MIN_TREE: u16 = 3;
+/// Default percentages (left column, Files, bottom dock).
+const DEFAULT_LEFT_PCT: u16 = 22;
+const DEFAULT_FILES_PCT: u16 = 40;
+const DEFAULT_BOTTOM_PCT: u16 = 40;
+/// Bounds of the left column at the default percentage.
+const DEFAULT_LEFT_MIN: u16 = 24;
+const DEFAULT_LEFT_MAX: u16 = 40;
 
 /// Tab of the bottom dock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,6 +173,66 @@ pub fn panel_key(v: &mut Visibility, focus: Focus, panel: PanelKey) -> Focus {
     target
 }
 
+/// A divider between panels that can be moved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Divider {
+    /// The right border of the left column.
+    Left,
+    /// The border between Files and Databases.
+    Files,
+    /// The border above the bottom dock (its title row).
+    Bottom,
+}
+
+/// The sizes of the resizable panels, as percentages of the available
+/// space so they follow the terminal size. The stored value is never
+/// changed by the limits; only the drawn size is limited.
+///
+/// The left column keeps today's rule at the default percentage (24 to 40
+/// columns). Any other percentage is a user choice and may go from
+/// 16 columns up to leaving 40 columns for the editor, so a stored
+/// `left_pct` equal to the default always draws the default clamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PanelSizes {
+    /// Width of the left column, in percent of the terminal width.
+    pub left_pct: u16,
+    /// Height of Files (when Databases is shown too), in percent of the body.
+    pub files_pct: u16,
+    /// Height of the bottom dock, in percent of the body.
+    pub bottom_pct: u16,
+}
+
+impl Default for PanelSizes {
+    fn default() -> Self {
+        PanelSizes {
+            left_pct: DEFAULT_LEFT_PCT,
+            files_pct: DEFAULT_FILES_PCT,
+            bottom_pct: DEFAULT_BOTTOM_PCT,
+        }
+    }
+}
+
+/// The percentage (0 to 100) whose `pct(total, p)` is closest to `cells`,
+/// the smallest on a tie, skipping `skip`.
+fn pct_for(total: u16, cells: u16, skip: Option<u16>) -> u16 {
+    (0..=100u16)
+        .filter(|p| Some(*p) != skip)
+        .min_by_key(|p| (i32::from(pct(total, u32::from(*p))) - i32::from(cells)).abs())
+        .unwrap_or(0)
+}
+
+/// Where the dividers lie, as one-cell-thick strips for hit-testing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Dividers {
+    /// The column of the left column's right border.
+    pub left: Option<Rect>,
+    /// The last row of Files (its bottom border).
+    pub files: Option<Rect>,
+    /// The first row of the bottom dock (its title row).
+    pub bottom: Option<Rect>,
+}
+
 /// Screen regions computed from the terminal area and [`Visibility`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rects {
@@ -174,6 +250,8 @@ pub struct Rects {
     pub status: Rect,
     /// Terminal below the minimum size; only a warning should be drawn.
     pub too_small: bool,
+    /// The movable dividers that are on screen.
+    pub dividers: Dividers,
 }
 
 /// `value * percent / 100` without overflow.
@@ -182,8 +260,93 @@ fn pct(value: u16, percent: u32) -> u16 {
     u16::try_from(u32::from(value) * percent / 100).unwrap_or(u16::MAX)
 }
 
-/// Computes panel rectangles. Never panics; degenerate areas yield empty rects.
-pub fn compute(area: Rect, v: &Visibility) -> Rects {
+impl PanelSizes {
+    /// The default size of one divider.
+    pub fn reset(&mut self, d: Divider) {
+        let def = PanelSizes::default();
+        match d {
+            Divider::Left => self.left_pct = def.left_pct,
+            Divider::Files => self.files_pct = def.files_pct,
+            Divider::Bottom => self.bottom_pct = def.bottom_pct,
+        }
+    }
+
+    /// Moves `d` by `delta_cells` (positive: the left column wider, Files
+    /// taller, the bottom dock taller), from the size drawn now in `area`.
+    /// Does nothing when the divider is not on screen; stops at the limits.
+    pub fn nudge(&mut self, d: Divider, delta_cells: i32, area: Rect, v: &Visibility) {
+        let r = compute(area, v, self);
+        let current = match d {
+            Divider::Left => r.files.or(r.databases).map(|a| a.width),
+            Divider::Files => r.files.map(|a| a.height),
+            Divider::Bottom => r.bottom.map(|a| a.height),
+        };
+        let Some(current) = current else { return };
+        if self.divider_rect(d, &r).is_none() {
+            return;
+        }
+        let target = (i32::from(current) + delta_cells).clamp(0, i32::from(u16::MAX));
+        self.set_cells(d, u16::try_from(target).unwrap_or(0), area);
+    }
+
+    /// Moves `d` to the pointer at `x` (for [`Divider::Left`]) or `y`
+    /// (for the others), the coordinate of the divider's strip.
+    pub fn set_from_pointer(&mut self, d: Divider, x_or_y: u16, area: Rect, v: &Visibility) {
+        let r = compute(area, v, self);
+        if self.divider_rect(d, &r).is_none() {
+            return;
+        }
+        // First row below the body (the status line).
+        let body_end = area.y.saturating_add(area.height.saturating_sub(1));
+        let cells = match d {
+            Divider::Left => x_or_y.saturating_sub(area.x).saturating_add(1),
+            Divider::Files => x_or_y.saturating_sub(area.y).saturating_add(1),
+            Divider::Bottom => body_end.saturating_sub(x_or_y),
+        };
+        self.set_cells(d, cells, area);
+    }
+
+    fn divider_rect(&self, d: Divider, r: &Rects) -> Option<Rect> {
+        match d {
+            Divider::Left => r.dividers.left,
+            Divider::Files => r.dividers.files,
+            Divider::Bottom => r.dividers.bottom,
+        }
+    }
+
+    /// Stores the percentage that draws `cells` (limited) for `d`.
+    fn set_cells(&mut self, d: Divider, cells: u16, area: Rect) {
+        let body_h = area.height.saturating_sub(1);
+        match d {
+            Divider::Left => {
+                let cells =
+                    cells.clamp(MIN_LEFT, area.width.saturating_sub(MIN_RIGHT).max(MIN_LEFT));
+                let default_draws = left_default_width(area.width);
+                // The default percentage always draws the default clamp:
+                // another size must not land on it.
+                let skip = (cells != default_draws).then_some(DEFAULT_LEFT_PCT);
+                self.left_pct = pct_for(area.width, cells, skip);
+            }
+            Divider::Files => {
+                let cells = cells.clamp(MIN_TREE, body_h.saturating_sub(MIN_TREE).max(MIN_TREE));
+                self.files_pct = pct_for(body_h, cells, None);
+            }
+            Divider::Bottom => {
+                let max = body_h.saturating_sub(1 + MIN_EDITOR).max(MIN_BOTTOM);
+                self.bottom_pct = pct_for(body_h, cells.clamp(MIN_BOTTOM, max), None);
+            }
+        }
+    }
+}
+
+/// The width of the left column at the default percentage.
+fn left_default_width(width: u16) -> u16 {
+    pct(width, u32::from(DEFAULT_LEFT_PCT)).clamp(DEFAULT_LEFT_MIN, DEFAULT_LEFT_MAX)
+}
+
+/// Computes panel rectangles. Never panics; degenerate areas yield empty
+/// rects. `sizes` are limited as the design says; the stored value stays.
+pub fn compute(area: Rect, v: &Visibility, sizes: &PanelSizes) -> Rects {
     let too_small = area.width < MIN_WIDTH || area.height < MIN_HEIGHT;
     if too_small {
         let empty = Rect::new(area.x, area.y, 0, 0);
@@ -195,6 +358,7 @@ pub fn compute(area: Rect, v: &Visibility) -> Rects {
             bottom: None,
             status: empty,
             too_small,
+            dividers: Dividers::default(),
         };
     }
     let body_h = area.height - 1;
@@ -202,14 +366,20 @@ pub fn compute(area: Rect, v: &Visibility) -> Rects {
 
     let left_visible = !v.fullscreen && (v.files || v.databases);
     let left_w = if left_visible {
-        pct(area.width, 22).clamp(24, 40)
+        if sizes.left_pct == DEFAULT_LEFT_PCT {
+            left_default_width(area.width)
+        } else {
+            let width = pct(area.width, u32::from(sizes.left_pct.min(100)));
+            width.clamp(MIN_LEFT, area.width.saturating_sub(MIN_RIGHT).max(MIN_LEFT))
+        }
     } else {
         0
     };
     let (files, databases) = if left_visible {
         let (fh, dh) = match (v.files, v.databases) {
             (true, true) => {
-                let fh = pct(body_h, 40);
+                let fh = pct(body_h, u32::from(sizes.files_pct.min(100)))
+                    .clamp(MIN_TREE, body_h.saturating_sub(MIN_TREE).max(MIN_TREE));
                 (fh, body_h - fh)
             }
             (true, false) => (body_h, 0),
@@ -228,7 +398,7 @@ pub fn compute(area: Rect, v: &Visibility) -> Rects {
     let rw = area.width - left_w;
     let show_bottom = !v.fullscreen && v.bottom.is_some();
     let bottom_h = if show_bottom {
-        let want = pct(body_h, 40).max(MIN_BOTTOM);
+        let want = pct(body_h, u32::from(sizes.bottom_pct.min(100))).max(MIN_BOTTOM);
         want.min(body_h.saturating_sub(1 + MIN_EDITOR))
     } else {
         0
@@ -237,6 +407,14 @@ pub fn compute(area: Rect, v: &Visibility) -> Rects {
     let tabs_bar = Rect::new(rx, area.y, rw, 1);
     let editor = Rect::new(rx, area.y.saturating_add(1), rw, top_h.saturating_sub(1));
     let bottom = show_bottom.then(|| Rect::new(rx, area.y.saturating_add(top_h), rw, bottom_h));
+    let dividers = Dividers {
+        left: left_visible.then(|| Rect::new(area.x + left_w - 1, area.y, 1, body_h)),
+        files: match (files, databases) {
+            (Some(f), Some(_)) => Some(Rect::new(f.x, f.y + f.height - 1, f.width, 1)),
+            _ => None,
+        },
+        bottom: bottom.map(|b| Rect::new(b.x, b.y, b.width, 1)),
+    };
     Rects {
         files,
         databases,
@@ -245,6 +423,7 @@ pub fn compute(area: Rect, v: &Visibility) -> Rects {
         bottom,
         status,
         too_small,
+        dividers,
     }
 }
 
@@ -326,7 +505,11 @@ mod tests {
 
     #[test]
     fn default_layout_100x30() {
-        let r = compute(rect(100, 30), &Visibility::default());
+        let r = compute(
+            rect(100, 30),
+            &Visibility::default(),
+            &PanelSizes::default(),
+        );
         assert!(!r.too_small);
         let f = r.files.expect("files");
         let d = r.databases.expect("databases");
@@ -342,7 +525,11 @@ mod tests {
 
     #[test]
     fn wide_terminal_clamps_left_column_to_40() {
-        let r = compute(rect(300, 40), &Visibility::default());
+        let r = compute(
+            rect(300, 40),
+            &Visibility::default(),
+            &PanelSizes::default(),
+        );
         assert_eq!(r.files.expect("files").width, 40);
     }
 
@@ -350,7 +537,7 @@ mod tests {
     fn single_left_panel_takes_full_column_height() {
         let mut v = Visibility::default();
         v.toggle_databases();
-        let r = compute(rect(100, 30), &v);
+        let r = compute(rect(100, 30), &v, &PanelSizes::default());
         assert!(r.databases.is_none());
         assert_eq!(r.files.expect("files").height, 29);
     }
@@ -419,7 +606,7 @@ mod tests {
         let mut v = Visibility::default();
         v.toggle_files();
         v.toggle_databases();
-        let r = compute(rect(100, 30), &v);
+        let r = compute(rect(100, 30), &v, &PanelSizes::default());
         assert!(r.files.is_none() && r.databases.is_none());
         assert_eq!(r.editor.x, 0);
         assert_eq!(r.editor.width, 100);
@@ -429,7 +616,7 @@ mod tests {
     fn fullscreen_only_editor() {
         let mut v = Visibility::default();
         v.toggle_fullscreen();
-        let r = compute(rect(100, 30), &v);
+        let r = compute(rect(100, 30), &v, &PanelSizes::default());
         assert!(r.files.is_none() && r.databases.is_none() && r.bottom.is_none());
         assert_eq!(r.editor.height, 28);
         assert_eq!(r.editor.width, 100);
@@ -440,29 +627,246 @@ mod tests {
 
     #[test]
     fn bottom_is_40_percent_with_minimum_5() {
-        let r = compute(rect(100, 30), &Visibility::default());
+        let r = compute(
+            rect(100, 30),
+            &Visibility::default(),
+            &PanelSizes::default(),
+        );
         assert_eq!(r.bottom.expect("bottom").height, 11);
-        let r = compute(rect(100, 24), &Visibility::default());
+        let r = compute(
+            rect(100, 24),
+            &Visibility::default(),
+            &PanelSizes::default(),
+        );
         assert_eq!(r.bottom.expect("bottom").height, 9);
+    }
+
+    fn cells(r: &Rects) -> Vec<(u16, u16, u16, u16)> {
+        let f = |a: Option<Rect>| a.map(|a| (a.x, a.y, a.width, a.height));
+        [
+            f(r.files),
+            f(r.databases),
+            Some((
+                r.tabs_bar.x,
+                r.tabs_bar.y,
+                r.tabs_bar.width,
+                r.tabs_bar.height,
+            )),
+            Some((r.editor.x, r.editor.y, r.editor.width, r.editor.height)),
+            f(r.bottom),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    #[test]
+    fn default_sizes_match_today() {
+        // Captured from `compute` before the sizes existed.
+        type Cells = [(u16, u16, u16, u16); 5];
+        let want: [((u16, u16), Cells); 3] = [
+            (
+                (80, 24),
+                [
+                    (0, 0, 24, 9),
+                    (0, 9, 24, 14),
+                    (24, 0, 56, 1),
+                    (24, 1, 56, 13),
+                    (24, 14, 56, 9),
+                ],
+            ),
+            (
+                (120, 40),
+                [
+                    (0, 0, 26, 15),
+                    (0, 15, 26, 24),
+                    (26, 0, 94, 1),
+                    (26, 1, 94, 23),
+                    (26, 24, 94, 15),
+                ],
+            ),
+            (
+                (200, 60),
+                [
+                    (0, 0, 40, 23),
+                    (0, 23, 40, 36),
+                    (40, 0, 160, 1),
+                    (40, 1, 160, 35),
+                    (40, 36, 160, 23),
+                ],
+            ),
+        ];
+        for ((w, h), rects) in want {
+            let r = compute(rect(w, h), &Visibility::default(), &PanelSizes::default());
+            assert_eq!(cells(&r), rects.to_vec(), "{w}x{h}");
+            assert_eq!(r.status, Rect::new(0, h - 1, w, 1));
+        }
+    }
+
+    #[test]
+    fn sizes_are_clamped() {
+        let v = Visibility::default();
+        for pct in [0, 100] {
+            let sizes = PanelSizes {
+                left_pct: pct,
+                files_pct: pct,
+                bottom_pct: pct,
+            };
+            let r = compute(rect(80, 24), &v, &sizes);
+            let f = r.files.expect("files");
+            let d = r.databases.expect("databases");
+            assert!(
+                f.width >= MIN_LEFT && 80 - f.width >= MIN_RIGHT,
+                "{pct}: {f:?}"
+            );
+            assert!(
+                f.height >= MIN_TREE && d.height >= MIN_TREE,
+                "{pct}: {f:?} {d:?}"
+            );
+            let b = r.bottom.expect("bottom");
+            assert!(b.height >= MIN_BOTTOM, "{pct}: {b:?}");
+            assert!(r.editor.height >= MIN_EDITOR, "{pct}: {:?}", r.editor);
+            // The stored value is untouched.
+            assert_eq!(sizes.left_pct, pct);
+        }
+        // The extremes are reachable.
+        let lo = PanelSizes {
+            left_pct: 0,
+            ..PanelSizes::default()
+        };
+        assert_eq!(
+            compute(rect(80, 24), &v, &lo).files.expect("files").width,
+            16
+        );
+        let hi = PanelSizes {
+            left_pct: 100,
+            ..PanelSizes::default()
+        };
+        assert_eq!(
+            compute(rect(80, 24), &v, &hi).files.expect("files").width,
+            40
+        );
+        let wide = PanelSizes {
+            left_pct: 40,
+            ..PanelSizes::default()
+        };
+        assert_eq!(
+            compute(rect(200, 40), &v, &wide)
+                .files
+                .expect("files")
+                .width,
+            80
+        );
+    }
+
+    #[test]
+    fn dividers_rects() {
+        let v = Visibility::default();
+        let r = compute(rect(120, 40), &v, &PanelSizes::default());
+        assert_eq!(r.dividers.left, Some(Rect::new(25, 0, 1, 39)));
+        assert_eq!(r.dividers.files, Some(Rect::new(0, 14, 26, 1)));
+        assert_eq!(r.dividers.bottom, Some(Rect::new(26, 24, 94, 1)));
+        // Hidden panels have no divider.
+        let mut hidden = v;
+        hidden.toggle_databases();
+        let r = compute(rect(120, 40), &hidden, &PanelSizes::default());
+        assert!(r.dividers.files.is_none() && r.dividers.left.is_some());
+        let mut hidden = v;
+        hidden.toggle_files();
+        hidden.toggle_databases();
+        hidden.toggle_bottom(BottomTab::Result);
+        let r = compute(rect(120, 40), &hidden, &PanelSizes::default());
+        assert_eq!(r.dividers, Dividers::default());
+        let mut full = v;
+        full.toggle_fullscreen();
+        let r = compute(rect(120, 40), &full, &PanelSizes::default());
+        assert_eq!(r.dividers, Dividers::default());
+        let r = compute(rect(40, 10), &v, &PanelSizes::default());
+        assert_eq!(r.dividers, Dividers::default());
+    }
+
+    #[test]
+    fn nudge_steps() {
+        let v = Visibility::default();
+        let area = rect(120, 40);
+        let mut s = PanelSizes::default();
+        let width = |s: &PanelSizes| compute(area, &v, s).files.expect("files").width;
+        let height = |s: &PanelSizes| compute(area, &v, s).files.expect("files").height;
+        let bottom = |s: &PanelSizes| compute(area, &v, s).bottom.expect("bottom").height;
+        assert_eq!(width(&s), 26);
+        s.nudge(Divider::Left, 2, area, &v);
+        assert_eq!(width(&s), 28);
+        s.nudge(Divider::Left, -2, area, &v);
+        assert_eq!(width(&s), 26);
+        // Back at the default percentage, or at least drawing the same.
+        for _ in 0..30 {
+            s.nudge(Divider::Left, -2, area, &v);
+        }
+        assert_eq!(width(&s), MIN_LEFT);
+        for _ in 0..60 {
+            s.nudge(Divider::Left, 2, area, &v);
+        }
+        assert_eq!(width(&s), 120 - MIN_RIGHT);
+        // Wider than the default clamp on a wide terminal is reachable.
+        let wide = rect(300, 40);
+        let mut w = PanelSizes::default();
+        w.nudge(Divider::Left, 2, wide, &v);
+        assert_eq!(compute(wide, &v, &w).files.expect("files").width, 42);
+        // Rows.
+        let mut s = PanelSizes::default();
+        s.nudge(Divider::Files, 1, area, &v);
+        assert_eq!(height(&s), 16);
+        s.nudge(Divider::Files, -1, area, &v);
+        assert_eq!(height(&s), 15);
+        s.nudge(Divider::Bottom, 1, area, &v);
+        assert_eq!(bottom(&s), 16);
+        for _ in 0..80 {
+            s.nudge(Divider::Bottom, -1, area, &v);
+        }
+        assert_eq!(bottom(&s), MIN_BOTTOM);
+        for _ in 0..80 {
+            s.nudge(Divider::Files, 1, area, &v);
+        }
+        assert_eq!(height(&s), 39 - MIN_TREE);
+        // The pointer sets the border where it is.
+        let mut s = PanelSizes::default();
+        s.set_from_pointer(Divider::Left, 39, area, &v);
+        assert_eq!(width(&s), 40);
+        s.set_from_pointer(Divider::Bottom, 30, area, &v);
+        assert_eq!(bottom(&s), 9);
+        s.set_from_pointer(Divider::Files, 9, area, &v);
+        assert_eq!(height(&s), 10);
+        // A hidden divider does nothing.
+        let mut hid = v;
+        hid.toggle_files();
+        let mut s = PanelSizes::default();
+        s.nudge(Divider::Files, 1, area, &hid);
+        assert_eq!(s, PanelSizes::default());
+        s.reset(Divider::Left);
+        assert_eq!(s, PanelSizes::default());
     }
 
     #[test]
     fn too_small_flag() {
         let v = Visibility::default();
-        assert!(compute(rect(79, 24), &v).too_small);
-        assert!(compute(rect(80, 23), &v).too_small);
-        assert!(!compute(rect(80, 24), &v).too_small);
+        assert!(compute(rect(79, 24), &v, &PanelSizes::default()).too_small);
+        assert!(compute(rect(80, 23), &v, &PanelSizes::default()).too_small);
+        assert!(!compute(rect(80, 24), &v, &PanelSizes::default()).too_small);
     }
 
     #[test]
     fn compute_never_panics_on_odd_areas() {
         let mut v = Visibility::default();
         for (w, h) in [(0, 0), (1, 1), (0, 50), (500, 0), (80, 24), (65535, 65535)] {
-            let _ = compute(rect(w, h), &v);
+            let _ = compute(rect(w, h), &v, &PanelSizes::default());
         }
         v.toggle_fullscreen();
-        let _ = compute(rect(0, 0), &v);
-        let _ = compute(Rect::new(10, 10, 100, 30), &Visibility::default());
+        let _ = compute(rect(0, 0), &v, &PanelSizes::default());
+        let _ = compute(
+            Rect::new(10, 10, 100, 30),
+            &Visibility::default(),
+            &PanelSizes::default(),
+        );
     }
 
     #[test]
@@ -522,7 +926,7 @@ mod tests {
         i18n::init(Locale::PtBr);
         let mut term = Terminal::new(TestBackend::new(w, h)).expect("terminal");
         term.draw(|f| {
-            let r = compute(f.area(), v);
+            let r = compute(f.area(), v, &PanelSizes::default());
             if r.too_small {
                 render_too_small(f);
                 return;

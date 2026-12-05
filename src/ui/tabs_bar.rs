@@ -191,24 +191,144 @@ pub(crate) fn visible_range(widths: &[usize], active: usize, avail: usize) -> (u
     }
 }
 
+/// Marker at the left end of a bar with tabs hidden on that side.
+pub const MORE_LEFT: &str = "‹";
+/// Marker at the right end of a bar with tabs hidden on that side.
+pub const MORE_RIGHT: &str = "›";
+
+/// Where the tabs bar puts things (the same geometry the drawing uses), for
+/// hit-testing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TabsLayout {
+    /// `(tab index, area)` of each visible tab, the separators excluded.
+    pub tabs: Vec<(usize, Rect)>,
+    /// The `‹` cell, when tabs are hidden on the left.
+    pub prev: Option<Rect>,
+    /// The `›` cell, when tabs are hidden on the right.
+    pub next: Option<Rect>,
+}
+
+/// The tabs bar's geometry before drawing.
+struct Plan {
+    layout: TabsLayout,
+    active: usize,
+    fitted: TabLabel,
+    lo: usize,
+    hi: usize,
+    /// First column of the tabs (after the `‹` cell when there is overflow).
+    start: u16,
+    /// Column after the last one the tabs may use.
+    end: u16,
+}
+
+impl TabsBar<'_> {
+    /// Where each visible tab and the `‹`/`›` markers lie in `area`. The
+    /// markers take one cell at each end, only when the tabs do not all
+    /// fit; `prev`/`next` are set only on the side that hides tabs.
+    pub fn layout(&self, area: Rect) -> TabsLayout {
+        self.plan(area).layout
+    }
+
+    fn plan(&self, area: Rect) -> Plan {
+        let mut plan = Plan {
+            layout: TabsLayout::default(),
+            active: 0,
+            fitted: self.titles.first().cloned().unwrap_or_else(|| TabLabel {
+                conn_label: None,
+                database: None,
+                title: String::new(),
+                dirty: false,
+                production: false,
+                running: false,
+                tx: TxState::Idle,
+                tx_mode: TxMode::Auto,
+            }),
+            lo: 0,
+            hi: 0,
+            start: area.x,
+            end: area.x.saturating_add(area.width),
+        };
+        if area.width == 0 || area.height == 0 || self.titles.is_empty() {
+            return plan;
+        }
+        let active = self.active.min(self.titles.len() - 1);
+        plan.active = active;
+        let widths_for = |fitted: &TabLabel| -> Vec<usize> {
+            (0..self.titles.len())
+                .map(|i| {
+                    if i == active {
+                        fitted.width()
+                    } else {
+                        self.titles[i].width()
+                    }
+                })
+                .collect()
+        };
+        let mut avail = area.width as usize;
+        let mut fitted = self.titles[active].fit(avail);
+        let mut widths = widths_for(&fitted);
+        let (mut lo, mut hi) = visible_range(&widths, active, avail);
+        let overflow = lo > 0 || hi + 1 < self.titles.len();
+        if overflow {
+            // One cell at each end for the markers.
+            avail = avail.saturating_sub(2);
+            plan.start = area.x.saturating_add(1);
+            plan.end = plan.end.saturating_sub(1).max(plan.start);
+            fitted = self.titles[active].fit(avail);
+            widths = widths_for(&fitted);
+            (lo, hi) = visible_range(&widths, active, avail);
+            if lo > 0 {
+                plan.layout.prev = Some(Rect::new(area.x, area.y, 1, 1));
+            }
+            if hi + 1 < self.titles.len() {
+                plan.layout.next = Some(Rect::new(plan.end, area.y, 1, 1));
+            }
+        }
+        let mut x = plan.start;
+        for (i, w) in widths.iter().enumerate().take(hi + 1).skip(lo) {
+            if i > lo {
+                x = x.saturating_add(1);
+            }
+            if x >= plan.end {
+                break;
+            }
+            let w = u16::try_from(*w).unwrap_or(u16::MAX).min(plan.end - x);
+            plan.layout.tabs.push((i, Rect::new(x, area.y, w, 1)));
+            x = x.saturating_add(w);
+        }
+        plan.fitted = fitted;
+        plan.lo = lo;
+        plan.hi = hi;
+        plan
+    }
+}
+
 impl Widget for TabsBar<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         if area.width == 0 || area.height == 0 || self.titles.is_empty() {
             return;
         }
-        let active = self.active.min(self.titles.len() - 1);
-        let fitted = self.titles[active].fit(area.width as usize);
+        let plan = self.plan(area);
+        let (active, lo, hi) = (plan.active, plan.lo, plan.hi);
+        let fitted = &plan.fitted;
         let label = |i: usize| {
             if i == active {
-                &fitted
+                fitted
             } else {
                 &self.titles[i]
             }
         };
-        let widths: Vec<usize> = (0..self.titles.len()).map(|i| label(i).width()).collect();
-        let (lo, hi) = visible_range(&widths, active, area.width as usize);
-        let end = area.x.saturating_add(area.width);
-        let mut x = area.x;
+        let end = plan.end;
+        let mut x = plan.start;
+        let marker = Style::default()
+            .fg(self.theme.accent)
+            .add_modifier(Modifier::BOLD);
+        if plan.layout.prev.is_some() {
+            buf.set_string(area.x, area.y, MORE_LEFT, marker);
+        }
+        if let Some(n) = plan.layout.next {
+            buf.set_string(n.x, n.y, MORE_RIGHT, marker);
+        }
         let put = |buf: &mut Buffer, x: &mut u16, text: &str, style: Style| {
             if *x >= end {
                 return;
@@ -366,6 +486,62 @@ mod tests {
             let (_, s) = render(&titles, active, 40);
             assert!(s.contains(&format!("file{active}.sql")), "{active}: {s}");
         }
+    }
+
+    #[test]
+    fn overflow_markers() {
+        let titles: Vec<TabLabel> = (0..10)
+            .map(|i| tab(Some("db"), &format!("file{i}.sql")))
+            .collect();
+        // Everything fits: no markers.
+        let (_, s) = render(&titles[..2], 0, 60);
+        assert!(!s.contains('‹') && !s.contains('›'), "{s}");
+        // First tab active: only hidden tabs on the right.
+        let (_, s) = render(&titles, 0, 40);
+        assert!(!s.contains('‹') && s.ends_with('›'), "{s}");
+        // Last: only on the left.
+        let (_, s) = render(&titles, 9, 40);
+        assert!(s.starts_with('‹') && !s.contains('›'), "{s}");
+        // Middle: both, and the active tab is visible.
+        let (_, s) = render(&titles, 5, 40);
+        assert!(s.starts_with('‹') && s.ends_with('›'), "{s}");
+        assert!(s.contains("file5.sql"), "{s}");
+    }
+
+    #[test]
+    fn layout_matches_the_drawing() {
+        let theme = Theme::default();
+        let titles: Vec<TabLabel> = (0..10)
+            .map(|i| tab(Some("db"), &format!("file{i}.sql")))
+            .collect();
+        let area = Rect::new(3, 0, 40, 1);
+        let bar = TabsBar {
+            titles: &titles,
+            active: 5,
+            theme: &theme,
+        };
+        let l = bar.layout(area);
+        assert_eq!(l.prev, Some(Rect::new(3, 0, 1, 1)));
+        assert_eq!(l.next, Some(Rect::new(42, 0, 1, 1)));
+        assert!(l.tabs.iter().any(|(i, _)| *i == 5));
+        let mut buf = Buffer::empty(Rect::new(0, 0, 50, 1));
+        bar.render(area, &mut buf);
+        for (i, r) in &l.tabs {
+            assert!(r.x > 3 && r.right() <= 42, "{r:?}");
+            let text: String = (r.x..r.right()).map(|x| buf[(x, 0)].symbol()).collect();
+            assert!(text.contains(&format!("file{i}.sql")), "{i}: {text:?}");
+        }
+        assert_eq!(buf[(3, 0)].symbol(), "‹");
+        assert_eq!(buf[(42, 0)].symbol(), "›");
+        // No overflow: no markers, tabs start at the area.
+        let l = TabsBar {
+            titles: &titles[..2],
+            active: 0,
+            theme: &theme,
+        }
+        .layout(area);
+        assert!(l.prev.is_none() && l.next.is_none());
+        assert_eq!(l.tabs[0].1.x, 3);
     }
 
     #[test]

@@ -16,7 +16,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
 
 use super::event::AppEvent;
-use super::layout::{clamp_focus, BottomTab, Visibility};
+use super::layout::{clamp_focus, BottomTab, PanelSizes, Visibility};
 use super::tabs::file_title;
 use super::App;
 use crate::config::connections::write_private;
@@ -288,6 +288,7 @@ impl App {
                 databases: self.vis.databases,
                 bottom: self.vis.bottom.map(|b| bottom_name(b).to_string()),
                 fullscreen: self.vis.fullscreen,
+                sizes: (self.sizes != PanelSizes::default()).then_some(self.sizes),
             },
             tabs,
         }
@@ -540,6 +541,11 @@ impl App {
             },
             fullscreen: p.fullscreen,
         };
+        self.sizes = p.sizes.map_or_else(PanelSizes::default, |z| PanelSizes {
+            left_pct: z.left_pct.min(100),
+            files_pct: z.files_pct.min(100),
+            bottom_pct: z.bottom_pct.min(100),
+        });
         self.focus = clamp_focus(self.focus, &self.vis);
         if missing > 0 {
             self.warn(trf(Msg::SessionMissingFiles, &[("n", &missing)]));

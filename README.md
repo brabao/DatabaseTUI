@@ -121,10 +121,22 @@ in `config.toml` (see [Remapping keys](#remapping-keys)).
 | `F11 / Alt+M` | Editor fullscreen |
 | `Tab / Shift+Tab` | Cycle focus (outside editor) |
 | `Alt+← / Alt+→ / Alt+↑ / Alt+↓` | Move focus |
+| `Alt+Shift+←` | Move divider left |
+| `Alt+Shift+→` | Move divider right |
+| `Alt+Shift+↑` | Move divider up |
+| `Alt+Shift+↓` | Move divider down |
 | `Esc` | Back to editor (outside the editor; standard keymap only) |
 
 `F1`–`F4` (or `Alt+1`–`Alt+4`) show and focus a hidden panel, focus a visible one, and
 hide the panel when it already has focus. Result and Output share the bottom dock.
+
+**Resizing.** `Alt+Shift+←→↑↓` move the nearest divider (2 columns or 1 row per press):
+`←`/`→` move the left column's border; `↑`/`↓` move the border between Files and Databases
+when one of them has focus, and the border above the bottom dock when the editor or the
+bottom dock has. The sizes are percentages of the terminal, are kept in the session, and
+stop at the minimums (the left column from 16 columns, leaving 40 for the editor; Files and
+Databases 3 rows each). "Reset panel sizes" in the command palette restores the defaults
+(22% / 40% / 40%). When the tabs bar is full, `‹` and `›` mark the tabs hidden on each side.
 
 `Ctrl+Alt+L` locks the screen on several Linux desktops (KDE, Xfce, Cinnamon), which is why
 `Alt+Shift+F` formats too. Formatting works on the selected lines, or on the whole file, and
@@ -1178,6 +1190,11 @@ The names, by table (the list order decides between two of your keys):
 | `[keys]` | `focus_right` | Focus panel to the right |
 | `[keys]` | `focus_up` | Focus panel above |
 | `[keys]` | `focus_down` | Focus panel below |
+| `[keys]` | `resize_left` | Move divider left |
+| `[keys]` | `resize_right` | Move divider right |
+| `[keys]` | `resize_up` | Move divider up |
+| `[keys]` | `resize_down` | Move divider down |
+| `[keys]` | `reset_layout` | Reset panel sizes |
 | `[keys]` | `back_to_editor` | Back to editor |
 | `[keys]` | `command_palette` | Command palette |
 | `[keys]` | `find` | Find |

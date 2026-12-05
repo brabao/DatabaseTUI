@@ -78,8 +78,12 @@ use crate::workspace::{Workspace, WorkspaceError};
 use event::AppEvent;
 use keys::Action;
 use layout::{
-    clamp_focus, compute, next_focus, panel_key, BottomTab, Focus, FocusDir, PanelKey, Visibility,
+    clamp_focus, compute, next_focus, panel_key, BottomTab, Divider, Focus, FocusDir, PanelKey,
+    PanelSizes, Visibility,
 };
+
+/// Columns a divider moves per resize key press (a row for the others).
+const COLS_STEP: i32 = 2;
 use tabs::Tabs;
 
 /// A panel's one-line input ([`crate::ui::input_line::LineInput`]).
@@ -135,6 +139,7 @@ pub struct App {
     hint: String,
     tabs: Tabs,
     vis: Visibility,
+    sizes: PanelSizes,
     focus: Focus,
     modal: Option<Modal>,
     status: Option<(String, MessageLevel)>,
@@ -388,6 +393,7 @@ impl App {
             bindings,
             tabs,
             vis: Visibility::default(),
+            sizes: PanelSizes::default(),
             focus: Focus::Editor,
             modal: None,
             status: None,
@@ -743,6 +749,11 @@ impl App {
         self.focus
     }
 
+    /// The sizes of the resizable panels (saved in the session).
+    pub fn panel_sizes(&self) -> &PanelSizes {
+        &self.sizes
+    }
+
     /// Which panels are shown.
     pub fn visibility(&self) -> &Visibility {
         &self.vis
@@ -983,7 +994,7 @@ impl App {
 
     /// Applies `n` to the focused panel.
     fn panel_nav(&mut self, n: nav::NavInput) {
-        let rects = compute(self.area, &self.vis);
+        let rects = compute(self.area, &self.vis, &self.sizes);
         // Rows inside a panel's borders.
         let inner = |r: Option<Rect>| usize::from(r.unwrap_or_default().height.saturating_sub(2));
         match (self.focus, self.vis.bottom) {
@@ -1042,6 +1053,17 @@ impl App {
             Action::FocusRight => self.move_focus(FocusDir::Right),
             Action::FocusUp => self.move_focus(FocusDir::Up),
             Action::FocusDown => self.move_focus(FocusDir::Down),
+            Action::ResizeLeft => self.resize(Divider::Left, -COLS_STEP),
+            Action::ResizeRight => self.resize(Divider::Left, COLS_STEP),
+            Action::ResizeUp => match self.focus {
+                Focus::Files | Focus::Databases => self.resize(Divider::Files, -1),
+                Focus::Editor | Focus::Bottom => self.resize(Divider::Bottom, 1),
+            },
+            Action::ResizeDown => match self.focus {
+                Focus::Files | Focus::Databases => self.resize(Divider::Files, 1),
+                Focus::Editor | Focus::Bottom => self.resize(Divider::Bottom, -1),
+            },
+            Action::ResetLayout => self.sizes = PanelSizes::default(),
             Action::BackToEditor => self.focus = Focus::Editor,
             Action::OutputFilter => self.output_filter(),
             Action::OutputSearch => self.output.begin_search(),
@@ -1114,6 +1136,11 @@ impl App {
     fn toggle(&mut self, f: impl FnOnce(&mut Visibility)) {
         f(&mut self.vis);
         self.focus = clamp_focus(self.focus, &self.vis);
+    }
+
+    /// Moves a divider by `delta` cells (see [`PanelSizes::nudge`]).
+    fn resize(&mut self, d: Divider, delta: i32) {
+        self.sizes.nudge(d, delta, self.area, &self.vis);
     }
 
     fn move_focus(&mut self, dir: FocusDir) {
@@ -1197,7 +1224,7 @@ impl App {
             .map_or(0, crate::ui::find_bar::FindBar::height)
             + u16::from(self.vim_cmdline_open());
         usize::from(
-            compute(self.area, &self.vis)
+            compute(self.area, &self.vis, &self.sizes)
                 .editor
                 .height
                 .saturating_sub(2 + bar),

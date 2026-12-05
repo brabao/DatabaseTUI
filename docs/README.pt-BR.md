@@ -124,10 +124,23 @@ pode ser trocada no `config.toml` (veja [Remapear teclas](#remapear-teclas)).
 | `F11 / Alt+M` | Editor em tela cheia |
 | `Tab / Shift+Tab` | Mudar foco (fora do editor) |
 | `Alt+← / Alt+→ / Alt+↑ / Alt+↓` | Mover foco |
+| `Alt+Shift+←` | Mover divisória para a esquerda |
+| `Alt+Shift+→` | Mover divisória para a direita |
+| `Alt+Shift+↑` | Mover divisória para cima |
+| `Alt+Shift+↓` | Mover divisória para baixo |
 | `Esc` | Voltar ao editor (fora do editor; só no teclado padrão) |
 
 `F1`–`F4` (ou `Alt+1`–`Alt+4`) mostram e focam um painel oculto, focam um painel visível e
 ocultam o painel quando ele já está em foco. Resultado e Saída dividem o painel inferior.
+
+**Redimensionar.** `Alt+Shift+←→↑↓` movem a divisória mais próxima (2 colunas ou 1 linha por
+toque): `←`/`→` movem a borda da coluna esquerda; `↑`/`↓` movem a borda entre Arquivos e
+Bancos quando um deles está em foco, e a borda acima do painel inferior quando o foco está no
+editor ou embaixo. Os tamanhos são porcentagens do terminal, ficam na sessão e param nos
+mínimos (a coluna esquerda a partir de 16 colunas, deixando 40 para o editor; Arquivos e
+Bancos com 3 linhas cada). "Restaurar tamanhos dos painéis" na paleta volta aos padrões
+(22% / 40% / 40%). Quando a barra de abas não comporta todas, `‹` e `›` marcam as abas
+escondidas de cada lado.
 
 `Ctrl+Alt+L` bloqueia a tela em vários desktops Linux (KDE, Xfce, Cinnamon); por isso
 `Alt+Shift+F` também formata. A formatação vale para as linhas selecionadas ou para o
@@ -1195,6 +1208,11 @@ Os nomes, por tabela (a ordem da lista decide entre duas teclas suas):
 | `[keys]` | `focus_right` | Focar o painel à direita |
 | `[keys]` | `focus_up` | Focar o painel acima |
 | `[keys]` | `focus_down` | Focar o painel abaixo |
+| `[keys]` | `resize_left` | Mover divisória para a esquerda |
+| `[keys]` | `resize_right` | Mover divisória para a direita |
+| `[keys]` | `resize_up` | Mover divisória para cima |
+| `[keys]` | `resize_down` | Mover divisória para baixo |
+| `[keys]` | `reset_layout` | Restaurar tamanhos dos painéis |
 | `[keys]` | `back_to_editor` | Voltar ao editor |
 | `[keys]` | `command_palette` | Paleta de comandos |
 | `[keys]` | `find` | Buscar |
