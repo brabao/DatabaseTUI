@@ -165,7 +165,7 @@ impl Widget for OutputPanel<'_> {
         let now = Timestamp::now();
         let selected = s.selected.min(rows.len() - 1);
         let mut hits = self.hits;
-        let offset = follow(s.top.get(), selected, h);
+        let offset = follow(s.top.get(), selected, h, rows.len());
         s.top.set(offset);
         for (row, (i, e)) in rows.iter().enumerate().skip(offset).take(h).enumerate() {
             let fg = match e.status {

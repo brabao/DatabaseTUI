@@ -111,9 +111,12 @@ fn contains(r: Rect, x: u16, y: u16) -> bool {
 }
 
 /// The first row a list of `height` rows shows when it showed `top` and
-/// the row `selected` must stay in view: `top` moves just enough. Lists
-/// keep their own `top` so that clicking a row does not make them jump.
-pub fn follow(top: usize, selected: usize, height: usize) -> usize {
+/// the row `selected` must stay in view: `top` moves just enough, and
+/// never past the point where the `len` rows leave blank lines at the
+/// bottom (a list that shrank). Lists keep their own `top` so that clicking
+/// a row does not make them jump.
+pub fn follow(top: usize, selected: usize, height: usize, len: usize) -> usize {
+    let top = top.min(len.saturating_sub(height));
     if height == 0 || selected < top {
         selected
     } else if selected >= top + height {
@@ -151,11 +154,21 @@ mod tests {
 
     #[test]
     fn follow_keeps_the_row_in_view_without_jumping() {
-        assert_eq!(follow(0, 3, 10), 0);
-        assert_eq!(follow(0, 12, 10), 3);
-        assert_eq!(follow(5, 2, 10), 2);
+        assert_eq!(follow(0, 3, 10, 30), 0);
+        assert_eq!(follow(0, 12, 10, 30), 3);
+        assert_eq!(follow(5, 2, 10, 30), 2);
         // A row already in view does not move the list.
-        assert_eq!(follow(5, 9, 10), 5);
-        assert_eq!(follow(0, 0, 0), 0);
+        assert_eq!(follow(5, 9, 10, 30), 5);
+        assert_eq!(follow(0, 0, 0, 30), 0);
+    }
+
+    #[test]
+    fn follow_clamps_after_the_list_shrinks() {
+        // 25 rows, 10 visible, scrolled to 20: only 5 rows would show.
+        assert_eq!(follow(20, 24, 10, 25), 15);
+        assert_eq!(follow(20, 3, 10, 25), 3);
+        // Fewer rows than the height: no scroll at all.
+        assert_eq!(follow(7, 2, 10, 4), 0);
+        assert_eq!(follow(3, 0, 10, 0), 0);
     }
 }
