@@ -22,6 +22,15 @@ pub enum WorkspaceError {
     /// The file is not valid UTF-8.
     #[error("file is not valid UTF-8")]
     NotUtf8,
+    /// A case-only rename failed and so did the way back: the file is left
+    /// at `left_at`.
+    #[error("rename failed ({source}) and could not be undone; the file is at {}", left_at.display())]
+    RenameNotUndone {
+        /// Where the file was left (the temporary name).
+        left_at: PathBuf,
+        /// The error of the second step.
+        source: std::io::Error,
+    },
     /// Underlying I/O failure.
     #[error(transparent)]
     Io(#[from] std::io::Error),
@@ -285,18 +294,20 @@ impl Workspace {
     /// case-insensitive file system, as on macOS: `a.sql` to `A.sql`) is
     /// reached through a temporary name.
     pub fn rename(&self, path: &Path, new_name: &str) -> Result<PathBuf> {
-        self.rename_with(path, new_name, same_entry)
+        self.rename_with(path, new_name, same_entry, |a, b| fs::rename(a, b))
     }
 
     /// [`rename`](Self::rename) with the "is the existing target the
     /// source itself?" check given, so that the case-insensitive path can be
     /// tested on a case-sensitive file system. The check gets the source and
-    /// the existing target.
+    /// the existing target. `step` renames one entry (`fs::rename`), given
+    /// so that a failing step can be tested.
     fn rename_with(
         &self,
         path: &Path,
         new_name: &str,
         same_file: impl Fn(&Path, &Path) -> bool,
+        step: impl Fn(&Path, &Path) -> std::io::Result<()>,
     ) -> Result<PathBuf> {
         let from = self.check_entry(path)?;
         fs::symlink_metadata(&from)?;
@@ -306,6 +317,8 @@ impl Workspace {
             fs::rename(&from, &target)?;
             return Ok(target);
         }
+        // Only case is compared, not Unicode normalisation: a rename that
+        // only changes NFC to NFD (or back) is refused as already existing.
         let case_only = target != from
             && target
                 .file_name()
@@ -323,11 +336,16 @@ impl Workspace {
         if tmp.symlink_metadata().is_ok() {
             return Err(WorkspaceError::AlreadyExists);
         }
-        fs::rename(&from, &tmp)?;
-        if let Err(e) = fs::rename(&tmp, &target) {
+        step(&from, &tmp)?;
+        if let Err(e) = step(&tmp, &target) {
             // Back to the original name; the error of the second step is
-            // the one reported.
-            let _ = fs::rename(&tmp, &from);
+            // the one reported, unless the way back failed too.
+            if step(&tmp, &from).is_err() {
+                return Err(WorkspaceError::RenameNotUndone {
+                    left_at: tmp,
+                    source: e,
+                });
+            }
             return Err(e.into());
         }
         Ok(target)
@@ -755,7 +773,9 @@ mod tests {
         // Simulates the file system: `A.sql` "exists" and the check says it
         // is the same file.
         std::fs::write(root.join("A.sql"), "alias").unwrap();
-        let to = ws.rename_with(&a, "A.sql", |_, _| true).unwrap();
+        let to = ws
+            .rename_with(&a, "A.sql", |_, _| true, |a, b| fs::rename(a, b))
+            .unwrap();
         assert_eq!(std::fs::read_to_string(&to).unwrap(), "body");
         assert!(!root
             .join(format!("a.sql.dbtui-rename-{}", std::process::id()))
@@ -764,7 +784,7 @@ mod tests {
         ws.create_file(&root, "b.sql").unwrap();
         let d = ws.create_file(&root, "d.sql").unwrap();
         assert!(matches!(
-            ws.rename_with(&d, "b.sql", |_, _| true),
+            ws.rename_with(&d, "b.sql", |_, _| true, |a, b| fs::rename(a, b)),
             Err(WorkspaceError::AlreadyExists)
         ));
     }
@@ -778,8 +798,42 @@ mod tests {
         let t = root.join("A.sql");
         std::fs::create_dir(&t).unwrap();
         std::fs::write(t.join("keep"), "").unwrap();
-        assert!(ws.rename_with(&a, "A.sql", |_, _| true).is_err());
+        assert!(ws
+            .rename_with(&a, "A.sql", |_, _| true, |a, b| fs::rename(a, b))
+            .is_err());
         assert!(a.is_file());
         assert!(t.join("keep").exists());
+    }
+
+    #[test]
+    fn case_only_rename_reports_where_a_failed_rollback_left_the_file() {
+        let (_d, ws) = ws();
+        let root = ws.root().to_path_buf();
+        let a = ws.create_file(&root, "a.sql").unwrap();
+        // The target is listed (as on a case-insensitive file system); the
+        // first step works, the second and the way back fail.
+        std::fs::create_dir(root.join("A.sql")).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let err = ws
+            .rename_with(
+                &a,
+                "A.sql",
+                |_, _| true,
+                |x, y| {
+                    calls.set(calls.get() + 1);
+                    if calls.get() == 1 {
+                        fs::rename(x, y)
+                    } else {
+                        Err(std::io::Error::other("boom"))
+                    }
+                },
+            )
+            .unwrap_err();
+        let tmp = root.join(format!("a.sql.dbtui-rename-{}", std::process::id()));
+        assert!(tmp.is_file());
+        match err {
+            WorkspaceError::RenameNotUndone { left_at, .. } => assert_eq!(left_at, tmp),
+            e => panic!("{e}"),
+        }
     }
 }

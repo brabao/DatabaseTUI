@@ -1184,21 +1184,42 @@ fn completion_click_in_a_short_list_does_not_slide_it() {
 }
 
 #[test]
-fn completion_click_keeps_scroll_inside_the_list() {
+fn completion_double_click_in_a_clipped_popup_accepts_the_item_under_the_pointer() {
     use databasetui::editor::completion::VISIBLE_ROWS;
     let mut t = app();
+    // The cursor low in the editor leaves the popup fewer rows than
+    // VISIBLE_ROWS.
+    for _ in 0..8 {
+        t.plain(KeyCode::Enter);
+    }
     t.type_str("s");
     t.key(KeyCode::Char(' '), CTRL);
     let len = list(&t).unwrap().items.len();
     assert!(len > VISIBLE_ROWS, "{len}");
-    for _ in 0..len {
-        t.plain(KeyCode::Down);
-    }
+    // The last item is selected (the first Up wraps to it).
+    t.plain(KeyCode::Up);
     let last = selected_label(&t).unwrap();
-    // On 80x24 the popup shows fewer rows than VISIBLE_ROWS, so the window
-    // slid for them would end past `len - VISIBLE_ROWS`.
-    let (x, y) = find_small(&mut t, &format!("+ {last}"));
-    t.click(x + 2, y);
-    let l = list(&t).unwrap();
-    assert!(l.scroll <= len - VISIBLE_ROWS, "{} of {len}", l.scroll);
+    assert_eq!(list(&t).unwrap().selected, len - 1);
+    // On 80x24 the screen clips the popup to fewer rows than VISIBLE_ROWS.
+    let screen = t.screen_sized(80, 24);
+    let rows = screen.lines().filter(|l| l.contains("│k ")).count();
+    assert!(rows < VISIBLE_ROWS, "{rows}\n{screen}");
+    let (y, line) = screen
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.contains(&format!("k {last}")))
+        .unwrap_or_else(|| panic!("{last:?} not on\n{screen}"));
+    let x = line.find(&format!("k {last}")).unwrap();
+    let x = u16::try_from(line[..x].chars().count()).unwrap() + 2;
+    let y = u16::try_from(y).unwrap();
+    // Click a row above the selected one, then press again on it.
+    t.click(x, y - 1);
+    let above = selected_label(&t).unwrap();
+    assert_ne!(above, last);
+    t.screen_sized(80, 24);
+    t.double_click(x, y - 1);
+    assert!(list(&t).is_none());
+    // Keywords are inserted in the case typed (lower here).
+    let text = editor_text(&t).to_lowercase();
+    assert!(text.contains(&above.to_lowercase()), "{text}");
 }

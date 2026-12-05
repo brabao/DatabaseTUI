@@ -1546,6 +1546,10 @@ fn ws_error_text(e: &WorkspaceError) -> String {
         WorkspaceError::InvalidName => tr(Msg::WsInvalidName).to_string(),
         WorkspaceError::AlreadyExists => tr(Msg::WsExists).to_string(),
         WorkspaceError::NotUtf8 => tr(Msg::WsNotUtf8).to_string(),
+        WorkspaceError::RenameNotUndone { left_at, source } => trf(
+            Msg::WsRenameNotUndone,
+            &[("msg", source), ("path", &left_at.display())],
+        ),
         WorkspaceError::Io(io) => trf(Msg::WsIo, &[("msg", io)]),
     }
 }
