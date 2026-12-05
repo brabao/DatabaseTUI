@@ -1520,6 +1520,82 @@ fn rerun_cancels_explain_keeps_tx() {
     }
 }
 
+/// Cancels that land anywhere in an EXPLAIN inside an open transaction
+/// never cost the user's transaction: the cancel follows the EXPLAIN after
+/// a delay that sweeps across the statement and its undo. (A cancel cannot
+/// be timed onto the opening savepoint from here, since the side connection
+/// takes longer than its round trip; the driver's unit test
+/// `cancels_never_reach_the_explain_wrapper` covers it.)
+#[test]
+fn explain_cancel_anywhere_keeps_tx() {
+    const ROUNDS: u64 = 50;
+    let rt = Runtime::new().unwrap();
+    for t in targets() {
+        rt.block_on(explain_table(&t, "it_explain_cancel_sweep"));
+        let (h, rx) = start_mode(&rt, &t, TxMode::Auto);
+        exec(&h, 1, "begin");
+        collect_until(&rx, |e| tx_state_is(e, TxState::Open), CONNECT);
+        exec(
+            &h,
+            2,
+            "insert into it_explain_cancel_sweep values (3, 'c', 3)",
+        );
+        collect_until(&rx, |e| is_end(e, 2), CONNECT);
+        let mut cancelled = 0;
+        for i in 0..ROUNDS {
+            let run = 10 + i;
+            h.send(SessionCommand::Explain {
+                run_id: run,
+                statements: vec![
+                    "select pg_sleep(0.002) from it_explain_cancel_sweep where id = 1".into(),
+                ],
+                analyze: i % 2 == 1,
+            });
+            collect_until(
+                &rx,
+                |e| matches!(e, SessionEvent::Started { run_id, .. } if *run_id == run),
+                CONNECT,
+            );
+            std::thread::sleep(Duration::from_micros(i * 60));
+            h.send(SessionCommand::Cancel);
+            let evs = collect_until(&rx, |e| is_end(e, run), CONNECT);
+            assert!(
+                !evs.iter()
+                    .any(|e| matches!(e, SessionEvent::TxState { .. })),
+                "{} round {i}: the state stays Open: {evs:?}",
+                t.name
+            );
+            match evs.last() {
+                Some(SessionEvent::Failed {
+                    error: DbError::Cancelled,
+                    ..
+                }) => cancelled += 1,
+                Some(SessionEvent::Done { .. }) => {}
+                other => panic!("{} round {i}: {other:?} in {evs:?}", t.name),
+            }
+        }
+        // Some cancels took effect (the rest came after the plan).
+        assert!(cancelled > 0, "{}", t.name);
+        exec(
+            &h,
+            100,
+            "select count(*) from it_explain_cancel_sweep where id = 3",
+        );
+        let evs = collect_until(&rx, |e| is_end(e, 100), CONNECT);
+        assert!(
+            evs.iter().any(
+                |e| matches!(e, SessionEvent::Rows { rows, .. } if rows == &[vec![Value::Int(1)]])
+            ),
+            "{}: the insert is still there: {evs:?}",
+            t.name
+        );
+        exec(&h, 101, "commit");
+        let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CONNECT);
+        assert_eq!(last_tx_state(&evs), Some(TxState::Idle), "{}", t.name);
+        assert_eq!(rt.block_on(count(&t, "it_explain_cancel_sweep")), 3);
+    }
+}
+
 #[test]
 fn explain_error_position_is_relative_to_sql() {
     let rt = Runtime::new().unwrap();

@@ -74,6 +74,10 @@ pub struct PgSession {
     /// Set when a cancel was requested during the current statement, so a
     /// `57014` is the user's cancel rather than a `statement_timeout`.
     cancel_requested: Arc<AtomicBool>,
+    /// Held while the `dbtui_explain` savepoint is being set up or undone:
+    /// a cancel landing there would abort the user's transaction (see
+    /// [`gated_explain`]).
+    explain_gate: Arc<net::SendGate>,
 }
 
 /// What a cancel request needs; deliberately no reference to the session's
@@ -212,6 +216,7 @@ impl Driver for PostgresDriver {
             tracker: Tracker::new(Product::Postgres, TxMode::Auto),
             side: Arc::new(side),
             cancel_requested: Arc::new(AtomicBool::new(false)),
+            explain_gate: Arc::new(net::SendGate::default()),
         }))
     }
 }
@@ -906,6 +911,150 @@ impl PgSession {
     }
 }
 
+/// The cancel handle of the backend `side.pid`: `pg_cancel_backend` from a
+/// side connection, setting `requested` first. While `gate` is held the
+/// request sends nothing ([`net::gated_side_cancel`]); the gate is looked
+/// at again once the side connection is open, just before sending, with
+/// `requested` stored again first (the session clears it when a statement
+/// starts, which can come after the request was made), so the handshake of
+/// [`net::SendGate`] holds for that look as well.
+fn cancel_handle(
+    side: &Side,
+    requested: &Arc<AtomicBool>,
+    gate: &Arc<net::SendGate>,
+) -> CancelHandle {
+    let pid = side.pid;
+    let (again, gate_again) = (Arc::clone(requested), Arc::clone(gate));
+    net::gated_side_cancel(
+        Arc::clone(&side.target),
+        Arc::clone(requested),
+        Arc::clone(gate),
+        move |mut c: PgConnection| {
+            let (requested, gate) = (Arc::clone(&again), Arc::clone(&gate_again));
+            async move {
+                requested.store(true, Ordering::SeqCst);
+                if !gate.is_held() {
+                    sqlx::query("SELECT pg_cancel_backend($1)")
+                        .bind(pid)
+                        .execute(&mut c)
+                        .await?;
+                }
+                c.close().await
+            }
+        },
+    )
+}
+
+/// The steps of an EXPLAIN under its wrapper, for [`gated_explain`].
+#[async_trait]
+trait ExplainSteps: Send {
+    /// How to undo the wrapper.
+    type Undo: Send;
+    /// Opens the wrapper (`BEGIN` or the `dbtui_explain` savepoint).
+    async fn begin(&mut self) -> Result<Self::Undo, DbError>;
+    /// Runs the EXPLAIN statement; the plan's text.
+    async fn statement(&mut self) -> Result<String, DbError>;
+    /// Undoes the wrapper after the statement ended with `res`; `res`, or
+    /// the undo's error.
+    async fn end(
+        &mut self,
+        undo: Self::Undo,
+        res: Result<String, DbError>,
+    ) -> Result<String, DbError>;
+}
+
+/// An EXPLAIN on a [`PgSession`].
+struct PgExplain<'a> {
+    session: &'a mut PgSession,
+    sql: &'a str,
+    prefix: &'static str,
+}
+
+#[async_trait]
+impl ExplainSteps for PgExplain<'_> {
+    type Undo = net::ExplainUndo;
+
+    async fn begin(&mut self) -> Result<net::ExplainUndo, DbError> {
+        self.session.explain_begin().await
+    }
+
+    async fn statement(&mut self) -> Result<String, DbError> {
+        let wrapped = format!("{}{}", self.prefix, self.sql);
+        let res = plan_text(&mut self.session.conn, &wrapped).await;
+        res.map_err(|e| {
+            net::unprefix_position(self.session.map_err(e, &wrapped), self.prefix.len())
+        })
+    }
+
+    async fn end(
+        &mut self,
+        undo: net::ExplainUndo,
+        res: Result<String, DbError>,
+    ) -> Result<String, DbError> {
+        self.session.explain_end(undo, res).await
+    }
+}
+
+/// Holds a [`net::SendGate`] until dropped, so every way out of
+/// [`gated_explain`] (an error of the wrapper's `BEGIN` or savepoint
+/// included) releases it.
+struct GateHold<'a>(&'a net::SendGate);
+
+impl<'a> GateHold<'a> {
+    fn new(gate: &'a net::SendGate) -> Self {
+        gate.hold();
+        GateHold(gate)
+    }
+}
+
+impl Drop for GateHold<'_> {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+/// Runs an EXPLAIN so that no cancel reaches the statements of its wrapper
+/// (on PostgreSQL a cancel aborts the open transaction, and one landing on
+/// the opening `SAVEPOINT` leaves no savepoint to go back to): `gate` is
+/// held while the wrapper is opened and while it is undone.
+///
+/// Ordering (all `SeqCst`; see [`net::SendGate`]): a cancel stores
+/// `requested`, then reads the gate; here the gate is released after the
+/// wrapper is open, then `requested` is read. So either the cancel saw the
+/// gate released and sends, reaching the EXPLAIN statement (which the undo
+/// goes back from), or the request is seen here and the statement is
+/// skipped (`Cancelled`). A request that waited on the gate is not lost
+/// either, as one sent while the backend sat idle between the savepoint
+/// and the statement would be. A request held back while the wrapper is
+/// undone is seen by the last read: the statement's result is dropped for
+/// `Cancelled`, and the transaction is the user's either way. A signal
+/// already on its way when the gate is held again is what
+/// [`net::undo_explain`] retries for.
+async fn gated_explain<S: ExplainSteps>(
+    steps: &mut S,
+    gate: &net::SendGate,
+    requested: &AtomicBool,
+) -> Result<String, DbError> {
+    let hold = GateHold::new(gate);
+    let undo = steps.begin().await?;
+    gate.release();
+    let res = if requested.load(Ordering::SeqCst) {
+        Err(DbError::Cancelled)
+    } else {
+        steps.statement().await
+    };
+    gate.hold();
+    let res = steps.end(undo, res).await;
+    drop(hold);
+    let text = res?;
+    // A request held back during the undo, or one the server answered
+    // without an error, is still the user's cancel.
+    if requested.load(Ordering::SeqCst) {
+        return Err(DbError::Cancelled);
+    }
+    Ok(text)
+}
+
 #[async_trait]
 impl net::ExplainControl for PgSession {
     async fn internal(&mut self, sql: &str) -> Result<(), DbError> {
@@ -972,19 +1121,14 @@ impl Session for PgSession {
             return Err(DbError::Unsupported(net::SEVERAL_STATEMENTS));
         }
         self.cancel_requested.store(false, Ordering::SeqCst);
-        let prefix = explain_prefix(analyze);
-        let undo = self.explain_begin().await?;
-        let wrapped = format!("{prefix}{sql}");
-        let res = plan_text(&mut self.conn, &wrapped)
-            .await
-            .map_err(|e| net::unprefix_position(self.map_err(e, &wrapped), prefix.len()));
-        let text = self.explain_end(undo, res).await?;
-        // A cancel the server answered without an error (MySQL ends a
-        // killed EXPLAIN ANALYZE early and returns the partial plan) is
-        // still the user's cancel.
-        if self.cancel_requested.load(Ordering::SeqCst) {
-            return Err(DbError::Cancelled);
-        }
+        let requested = Arc::clone(&self.cancel_requested);
+        let gate = Arc::clone(&self.explain_gate);
+        let mut steps = PgExplain {
+            session: self,
+            sql,
+            prefix: explain_prefix(analyze),
+        };
+        let text = gated_explain(&mut steps, &gate, &requested).await?;
         Ok(RawPlan {
             format: PlanFormat::PostgresJson,
             text,
@@ -994,18 +1138,7 @@ impl Session for PgSession {
     }
 
     fn cancel_handle(&self) -> CancelHandle {
-        let pid = self.side.pid;
-        net::side_cancel(
-            Arc::clone(&self.side.target),
-            Arc::clone(&self.cancel_requested),
-            move |mut c: PgConnection| async move {
-                sqlx::query("SELECT pg_cancel_backend($1)")
-                    .bind(pid)
-                    .execute(&mut c)
-                    .await?;
-                c.close().await
-            },
-        )
+        cancel_handle(&self.side, &self.cancel_requested, &self.explain_gate)
     }
 
     fn server_version(&self) -> &ServerVersion {
@@ -1215,5 +1348,159 @@ mod tests {
         assert_eq!(version_numbers(180001), Some((18, 1, 0)));
         assert_eq!(version_numbers(130023), Some((13, 23, 0)));
         assert_eq!(version_numbers(90624), Some((9, 6, 24)));
+    }
+
+    /// A side of a backend on a port nothing listens on: connecting is
+    /// refused at once.
+    fn unreachable_side() -> Side {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut t = target(None, TlsMode::Disable);
+        if let ConnectionParams::Network { host, port: p, .. } = &mut t.config.params {
+            *host = "127.0.0.1".into();
+            *p = port;
+        }
+        Side {
+            target: Arc::new(t),
+            pid: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_held_cancel_sends_nothing() {
+        let side = unreachable_side();
+        let requested = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new(net::SendGate::default());
+        let handle = cancel_handle(&side, &requested, &gate);
+        gate.hold();
+        let mut held = tokio::spawn(handle.start());
+        // Waits for the gate (the worker's deadline keeps running) ...
+        let waited = tokio::time::timeout(std::time::Duration::from_millis(100), &mut held).await;
+        assert!(waited.is_err(), "{waited:?}");
+        assert!(requested.load(Ordering::SeqCst));
+        // ... and completes without connecting once it is released.
+        gate.release();
+        assert_eq!(held.await.unwrap(), Ok(()));
+        // Not held: the request connects (and fails here).
+        let res = handle.cancel().await;
+        assert!(matches!(res, Err(DbError::CancelFailed(_))), "{res:?}");
+    }
+
+    /// An EXPLAIN whose steps only record themselves; the cancel comes
+    /// during the step named `cancel_in`, from a real cancel handle to a
+    /// backend nobody listens for (so a request sent fails as
+    /// `CancelFailed`, and one held back completes `Ok`).
+    struct FakeSteps {
+        handle: CancelHandle,
+        gate: Arc<net::SendGate>,
+        cancel_in: &'static str,
+        begin_fails: bool,
+        calls: Vec<&'static str>,
+        /// Whether the gate was held at each step.
+        held: Vec<bool>,
+        ended_with: Option<Result<String, DbError>>,
+        cancel: Option<tokio::task::JoinHandle<Result<(), DbError>>>,
+    }
+
+    impl FakeSteps {
+        async fn step(&mut self, name: &'static str) {
+            self.calls.push(name);
+            self.held.push(self.gate.is_held());
+            if self.cancel_in == name {
+                self.cancel = Some(tokio::spawn(self.handle.start()));
+                // Lets the request look at the gate while the step runs.
+                for _ in 0..10 {
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ExplainSteps for FakeSteps {
+        type Undo = ();
+
+        async fn begin(&mut self) -> Result<(), DbError> {
+            self.step("begin").await;
+            if self.begin_fails {
+                return Err(DbError::Query {
+                    message: "refused".into(),
+                    position: None,
+                });
+            }
+            Ok(())
+        }
+
+        async fn statement(&mut self) -> Result<String, DbError> {
+            self.step("statement").await;
+            Ok("plan".into())
+        }
+
+        async fn end(&mut self, (): (), res: Result<String, DbError>) -> Result<String, DbError> {
+            self.step("end").await;
+            self.ended_with = Some(res.clone());
+            res
+        }
+    }
+
+    #[tokio::test]
+    async fn cancels_never_reach_the_explain_wrapper() {
+        let side = unreachable_side();
+        let run = |cancel_in: &'static str, begin_fails: bool| {
+            let requested = Arc::new(AtomicBool::new(false));
+            let gate = Arc::new(net::SendGate::default());
+            let mut steps = FakeSteps {
+                handle: cancel_handle(&side, &requested, &gate),
+                gate: Arc::clone(&gate),
+                cancel_in,
+                begin_fails,
+                calls: Vec::new(),
+                held: Vec::new(),
+                ended_with: None,
+                cancel: None,
+            };
+            async move {
+                let res = gated_explain(&mut steps, &gate, &requested).await;
+                let sent = match steps.cancel.take() {
+                    Some(c) => Some(matches!(c.await.unwrap(), Err(DbError::CancelFailed(_)))),
+                    None => None,
+                };
+                assert!(!gate.is_held(), "released on the way out");
+                (res, steps.calls, steps.held, steps.ended_with, sent)
+            }
+        };
+        let cancelled = || Err(DbError::Cancelled);
+        // No cancel: the plan.
+        let (res, calls, held, _, sent) = run("", false).await;
+        assert_eq!(res, Ok("plan".into()));
+        assert_eq!(calls, ["begin", "statement", "end"]);
+        assert_eq!(held, [true, false, true]);
+        assert_eq!(sent, None);
+        // During the savepoint: nothing is sent, and the statement is
+        // skipped (also what a cancel coming while the backend sits idle
+        // between the savepoint and the statement would have hit).
+        let (res, calls, _, ended, sent) = run("begin", false).await;
+        assert_eq!(res, cancelled());
+        assert_eq!(calls, ["begin", "end"]);
+        assert_eq!(ended, Some(cancelled()));
+        assert_eq!(sent, Some(false));
+        // During the statement: sent.
+        let (res, calls, _, ended, sent) = run("statement", false).await;
+        assert_eq!(res, cancelled());
+        assert_eq!(calls, ["begin", "statement", "end"]);
+        assert_eq!(ended, Some(Ok("plan".into())));
+        assert_eq!(sent, Some(true));
+        // During the undo: nothing is sent; the plan is dropped.
+        let (res, calls, _, _, sent) = run("end", false).await;
+        assert_eq!(res, cancelled());
+        assert_eq!(calls, ["begin", "statement", "end"]);
+        assert_eq!(sent, Some(false));
+        // The wrapper refused: its error, and the gate is released.
+        let (res, calls, _, _, _) = run("", true).await;
+        assert!(matches!(res, Err(DbError::Query { .. })), "{res:?}");
+        assert_eq!(calls, ["begin"]);
     }
 }

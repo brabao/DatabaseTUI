@@ -357,13 +357,15 @@ tab's connection instead (the next run reconnects). A failed cancel request is s
 the status bar and the query goes on.
 
 A new run in a tab whose result still has rows to fetch first cancels that result on the
-server. Inside a PostgreSQL transaction, where a cancel would abort the whole
-transaction, databasetui reads and discards the remaining rows instead (`Discarding the
-result…`); `F9` then asks before cancelling anyway. A new run while a statement of an
-open transaction is still running asks too, except on MySQL and MariaDB: cancelling it
-aborts the transaction on PostgreSQL, and on SQLite interrupting a write rolls the whole
-transaction back. A running `Ctrl+E` or `Alt+E` does not ask: cancelling it goes back to
-its savepoint only (SQLite's plan writes nothing), and the transaction stays open.
+server. Inside a PostgreSQL transaction, where a cancel would abort the whole transaction,
+databasetui reads and discards the remaining rows instead (`Discarding the result…`); `F9`
+then asks before cancelling anyway. A new run while a statement of an open transaction is
+still running asks too, except on MySQL and MariaDB: cancelling it aborts the transaction on
+PostgreSQL, and on SQLite interrupting a write rolls the whole transaction back. A running
+`Ctrl+E` or `Alt+E` does not ask: cancelling it goes back to its savepoint only (SQLite's
+plan writes nothing), and the transaction stays open. If a cancel cannot reach the server
+within 5 seconds, the tab's connection is closed and an open transaction is lost, for a plan
+as for a query.
 
 If the connection drops (the server restarted, the network failed), the tab is free
 again, the message says when an open transaction was lost, and the next run reconnects.
@@ -763,16 +765,15 @@ as they were; only the savepoint `dbtui_explain` comes and goes.
 **The Plan tab** shows the operations as a tree with the object, cost, rows (estimated, and
 real with `Alt+E`), loops, time and each node's share. The title tells `estimated`,
 `ANALYZE` (a query: nothing was written) or `ANALYZE undone` (a statement that writes) and,
-when the database reports them, planning and execution times. The
-most expensive node (by its own time with ANALYZE, otherwise by its own cost) is
-highlighted, and a row count that is off by 10× or more is marked. On narrow panels the
-loops, object and cost columns go first. The keys are in the Plan table above: `Enter`,
-`←`/`→` fold the tree, `v` shows every attribute of a node (filter and index conditions
-included), `r` switches to the raw text the database returned (indented JSON, the TREE
-text, or SQLite's tree; scroll it, sideways too, with the navigation keys and `←`/`→` or
-`h`/`l`) and `y` copies it. The raw text has no search: copy it with `y` to look into it
-elsewhere. If databasetui cannot read a plan (a new server version), the tab shows the raw text
-with a note.
+when the database reports them, planning and execution times. The most expensive node (by
+its own time with ANALYZE, otherwise by its own cost) is highlighted, and a row count that
+is off by 10× or more is marked. On narrow panels the loops, object and cost columns go
+first. The keys are in the Plan table above: `Enter`, `←`/`→` fold the tree, `v` shows every
+attribute of a node (filter and index conditions included), `r` switches to the raw text the
+database returned (indented JSON, the TREE text, or SQLite's tree; scroll it, sideways too,
+with the navigation keys and `←`/`→` or `h`/`l`) and `y` copies it. The raw text has no
+search: copy it with `y` to look into it elsewhere. If databasetui cannot read a plan (a new
+server version), the tab shows the raw text with a note.
 
 ### Format SQL
 
