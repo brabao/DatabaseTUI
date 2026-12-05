@@ -56,7 +56,7 @@ is a translated warning shown at startup, and the entry is dropped as a whole. S
 overlap as follows: `Global` with everything, `OutsideEditor` with itself and the panels,
 a panel with itself. `resolve` settles conflicts: first a user key against another
 action's default key drops the user's entry; then, between two user entries, the later one
-in table order (`KeyTable::ALL`, then `Action::ALL`, the README's order) goes; this repeats
+in table order (`KeyTable::ALL`, then `Action::ALL`, the order of the remapping-keys page) goes; this repeats
 until nothing conflicts, since a dropped entry gives its defaults back. Then the dropped
 entries that fit again (dropped because of an entry that went later) come back, and the
 warnings are computed from the final table. Informative warnings (the key still wins): with
@@ -100,15 +100,15 @@ block insert onto the other lines).
 `app::nav` turns keys into `Nav` moves (`NavKeys::translate`: arrows, `PgUp`/`PgDn`,
 `Home`/`End` and `Ctrl+Home`/`Ctrl+End` in both keymaps, plus `h j k l`, `gg`, `G`,
 `{n}G`, `0`, `^`, `$`, `Ctrl+d`/`Ctrl+u` and counts with vim), listed for the help and
-the README in `NAV_HELP`. Each panel applies them with its own `nav`
+the shortcuts reference in `NAV_HELP`. Each panel applies them with its own `nav`
 (`FilesPanelState`, `DbTree`, `GridState`, `OutputPanelState`). `NavKeys` keeps the
 pending count or `g` between keys and is reset whenever a key goes elsewhere or the focus
 changes. Leaving a panel ends the editing of its input line and keeps the text.
 
 To add a shortcut: add an `Action` variant (and to `Action::ALL` and `Action::title`), add
-a `Binding`, handle it in `dispatch`, and update the README tables
-(`tests/readme_shortcuts*.rs` fail when they drift from the table, `NAV_HELP`,
-`COMPLETION_HELP` and `VIM_HELP`).
+a `Binding`, handle it in `dispatch`, and update the tables of `reference/shortcuts.md` and
+`customization/remapping-keys.md` in `docs/en` and `docs/pt-BR` (`tests/docs_shortcuts*.rs`
+fail when they drift from the table, `NAV_HELP`, `COMPLETION_HELP` and `VIM_HELP`).
 
 `Ctrl+P` is in the table (the palette), but the editor offers it to the completion list
 first: with the list open it moves up, and in vim's insert mode it opens the list (vim's
@@ -490,7 +490,7 @@ parser either rejects it or needs error recovery tuned per dialect. The analyzer
 to answer "what kind of name fits here, and which tables are in scope", reading tokens
 with a handful of keyword rules, so it never fails, never panics, is linear, and a
 construct it does not know yields no suggestions instead of an error. The price is that
-exotic syntax is simply not understood (see the README's known limitations).
+exotic syntax is simply not understood (see [Known limitations](en/reference/limitations.md)).
 
 A budget test, `tests/complete_bench.rs` (`#[ignore]`), keeps one list at 5 ms or less on
 a catalog of 10,000 tables with 20 columns each (release build).

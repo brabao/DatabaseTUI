@@ -118,7 +118,8 @@ DBTUI_IT=1 DBTUI_IT_SERVICES=pg18 cargo test --test net_pg cancel
 
 The matrix keeps the oldest supported and the newest version of each engine; when the
 minimum version changes, change `Product::minimum` in `src/db/types.rs`, the oldest
-service and the READMEs together.
+service and the documentation together (`guides/connections.md`, `guides/explain.md` and
+`overview.md` in `docs/en` and `docs/pt-BR`, and the feature list of both READMEs).
 
 ### Testing the keyring by hand
 
@@ -237,9 +238,10 @@ Run it when you change `sql::complete`, `metadata::Catalog` or `fuzzy`. See
   free of duplicates; run `cargo test -p databasetui dialect` after editing them.
 
 **Built-in snippets.** Add a row to `SOURCES` in `src/snippets/builtin.rs`: the prefix, the
-body (`$N`, `${N:default}`, `$0`; see the README) and a `Msg` for its description. Add the
-`Msg` with both translations (see below), add the prefix to the expected list in
-`all_builtins_parse` and a row to the README's table of built-in snippets (both languages).
+body (`$N`, `${N:default}`, `$0`; see `docs/en/guides/autocomplete-snippets.md`) and a `Msg`
+for its description. Add the `Msg` with both translations (see below), add the prefix to the
+expected list in `all_builtins_parse` and a row to the table of built-in snippets in
+`docs/en/guides/autocomplete-snippets.md` and `docs/pt-BR/guides/autocomplete-snippets.md`.
 Prefer a short prefix nobody types as a word on its own, since a prefix followed by `Tab`
 expands wherever snippets are offered.
 
@@ -271,20 +273,23 @@ Shortcuts live in `src/app/keys.rs` (see "Actions and key bindings" in
    panel action shows and focuses its panel and acts on its selection.
 3. An action with no shortcut (reached from the palette only) goes in
    `Action::PALETTE_ONLY` instead of `DEFAULT_BINDINGS`.
-4. Update the shortcut tables in `README.md` and `docs/README.pt-BR.md` (the help and
-   the README group actions that share an `Action::help_title` in one row) and the
-   "Remapping keys" name tables; the `readme_shortcuts` tests fail when a binding or a
-   name is missing from them.
+4. Update the shortcut tables in `docs/en/reference/shortcuts.md` and
+   `docs/pt-BR/reference/shortcuts.md` (the help and the shortcuts reference group
+   actions that share an `Action::help_title` in one row) and the "Configurable names"
+   tables in `docs/en/customization/remapping-keys.md` and
+   `docs/pt-BR/customization/remapping-keys.md`; the `docs_shortcuts` tests fail when a
+   binding or a name is missing from them.
 
 Panel movement keys (arrows, `PgUp`/`PgDn`, `Home`/`End`, and `h j k l`, `gg`, `G` and
 counts with vim) are not actions: they go through `app::nav` (`NavKeys::translate`) and
 each panel's `nav` method. A new move needs a `Nav` variant, a row in `NAV_HELP` (the
 standard and the vim keys, shown in the help's Navigation section and checked against
-the README), and handling in every panel's `nav`. The vim editor commands listed in the
+the shortcuts reference), and handling in every panel's `nav`. The vim editor commands listed in the
 help come from `VIM_HELP` in `src/app/keys.rs`; a new vim command belongs in
 `src/editor/vim/` with a table test in `src/editor/vim/tests.rs`, and in `VIM_HELP` (and
-the README's Vim table) when it is worth listing. The completion list's keys are
-`COMPLETION_HELP` in the same file, which the help and the README tables follow too.
+the Vim table of the shortcuts reference) when it is worth listing. The completion list's
+keys are `COMPLETION_HELP` in the same file, which the help and the shortcuts reference
+follow too.
 
 ## The installer and the release workflow
 

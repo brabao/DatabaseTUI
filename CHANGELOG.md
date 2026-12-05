@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Documentation
+
+- A logo (mark and wordmark, dark and light), favicon and social preview in `assets/brand/`.
+- The documentation is split into one page per topic, in English (`docs/en/`) and Brazilian
+  Portuguese (`docs/pt-BR/`): overview, installation (with Android/Termux), first steps, FAQ,
+  guides, customization and reference, including every key of `config.toml`.
+- Short READMEs that link to every page, in both languages.
+- A documentation website at <https://brabao.github.io/DatabaseTUI/>, built from the same pages.
+
 ## [0.1.0] - 2026-12-05
 
 ### Added

@@ -11,7 +11,8 @@ mode.
 DatabaseTUI is a terminal database client written in Rust with [ratatui](https://ratatui.rs).
 It has a Files panel, a Databases panel (the connection tree), an Output panel (the execution
 history) and a paged Result grid around a SQL editor with tabs. The binary is called
-`databasetui`.
+`databasetui` (it was `dbtui` during development; to keep typing the short name,
+`alias dbtui=databasetui`).
 
 ## What it does
 

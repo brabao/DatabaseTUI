@@ -51,7 +51,8 @@ pub enum Nav {
 }
 
 impl Nav {
-    /// Description of the move in the help and the README.
+    /// Description of the move in the help and the shortcuts reference
+    /// (`docs/*/reference/shortcuts.md`).
     pub fn title(self) -> Msg {
         match self {
             Nav::Up => Msg::NavUp,
@@ -209,8 +210,9 @@ impl NavKeys {
     }
 }
 
-/// The navigation keys in the help and the README:
-/// `(move, standard keys, vim keys)`. The title is [`Nav::title`].
+/// The navigation keys in the help and the shortcuts reference
+/// (`docs/*/reference/shortcuts.md`): `(move, standard keys, vim keys)`.
+/// The title is [`Nav::title`].
 pub const NAV_HELP: &[(Nav, &str, &str)] = &[
     (Nav::Up, "↑", "k"),
     (Nav::Down, "↓", "j"),

@@ -260,8 +260,9 @@ impl Action {
         Action::ReloadSnippets,
     ];
 
-    /// Description in the help and the README, where related actions share
-    /// one row: the focus cycle (`Tab / Shift+Tab`) and the focus moves
+    /// Description in the help and the shortcuts reference
+    /// (`docs/*/reference/shortcuts.md`), where related actions share one
+    /// row: the focus cycle (`Tab / Shift+Tab`) and the focus moves
     /// (`Alt+←→↑↓`). Any other action uses its [`Action::title`].
     pub fn help_title(self) -> Msg {
         match self {
@@ -852,9 +853,10 @@ const DATABASES: Scope = Scope::Panel(PanelScope::Databases);
 const RESULT: Scope = Scope::Panel(PanelScope::Result);
 const PLAN: Scope = Scope::Panel(PanelScope::Plan);
 
-/// The vim keymap's keys in the help and the README: `(keys, description)`.
-/// Keys separated by `" / "` are separate README tokens. Shown only with
-/// the vim keymap on (the README always lists them).
+/// The vim keymap's keys in the help and the shortcuts reference
+/// (`docs/*/reference/shortcuts.md`): `(keys, description)`. Keys separated
+/// by `" / "` are separate tokens there. Shown only with the vim keymap on
+/// (the reference always lists them).
 pub const VIM_HELP: &[(&str, Msg)] = &[
     ("i a I A o O", Msg::VimHelpInsert),
     ("v / V / Ctrl+v", Msg::VimHelpVisual),
@@ -877,9 +879,10 @@ pub const VIM_HELP: &[(&str, Msg)] = &[
     (":noh", Msg::VimHelpNoHl),
 ];
 
-/// The completion list's keys in the help and the README:
-/// `(keys, description)`. Keys separated by `" / "` are separate README
-/// tokens. They work in both keymaps (in vim, in insert mode).
+/// The completion list's keys in the help and the shortcuts reference
+/// (`docs/*/reference/shortcuts.md`): `(keys, description)`. Keys separated
+/// by `" / "` are separate tokens there. They work in both keymaps (in vim,
+/// in insert mode).
 pub const COMPLETION_HELP: &[(&str, Msg)] = &[
     ("Ctrl+Space / Ctrl+@", Msg::CompletionHelpOpen),
     ("Enter / Ctrl+Y", Msg::CompletionHelpAccept),
@@ -1193,7 +1196,8 @@ pub enum KeyTable {
 }
 
 impl KeyTable {
-    /// Every table, in the order warnings and the README list them.
+    /// Every table, in the order warnings and the remapping-keys page
+    /// (`docs/*/customization/remapping-keys.md`) list them.
     pub const ALL: &'static [KeyTable] = &[
         KeyTable::Keys,
         KeyTable::Files,
@@ -1382,8 +1386,8 @@ impl Bindings {
                 }
             }
         }
-        // Table-major order (the README's): it decides between two user
-        // entries.
+        // Table-major order (the remapping-keys page's): it decides between
+        // two user entries.
         let mut users = Vec::new();
         for table in KeyTable::ALL.iter().copied() {
             for a in Action::ALL
@@ -2913,8 +2917,8 @@ mod tests {
 
     #[test]
     fn user_conflicts_are_table_major() {
-        // `[keys]` comes before `[keys.files]` (the README's order), though
-        // `new_file` comes before `find` in the action order.
+        // `[keys]` comes before `[keys.files]` (the remapping-keys page's
+        // order), though `new_file` comes before `find` in the action order.
         let (b, w) = build(
             "[keys]\nfind = \"m\"\n[keys.files]\nnew_file = \"m\"",
             Keymap::Standard,

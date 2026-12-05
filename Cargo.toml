@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 # Oldest supported Rust; bounded by sqlx 0.9 (checked by the `msrv` CI job).
 rust-version = "1.94"
-description = "A terminal database client with a DataGrip-like workflow"
+description = "A complete SQL IDE for your terminal"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/brabao/DatabaseTUI"
 readme = "README.md"
