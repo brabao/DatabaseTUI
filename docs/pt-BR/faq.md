@@ -28,8 +28,8 @@ de o terminal vê-lo. Use `Alt+Shift+F`, que também formata, ou a paleta de com
 
 ## Dá para usar só o teclado, ou só o mouse?
 
-Toda ação tem uma tecla, listada nos [atalhos](reference/shortcuts.md), e `F12` mostra a
-ajuda. O mouse funciona nos painéis, nas abas, nos divisores e nos diálogos, e
+Os atalhos estão listados em [Atalhos](reference/shortcuts.md), `F12` mostra a ajuda e
+`Ctrl+P` abre a paleta de comandos com todas as ações. O mouse funciona nos painéis, nas abas, nos divisores e nos diálogos, e
 `mouse = false` o deixa para o terminal. Veja [Mouse](guides/mouse.md) e
 [Remapear teclas](customization/remapping-keys.md).
 
