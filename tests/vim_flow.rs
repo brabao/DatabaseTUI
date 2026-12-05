@@ -1157,6 +1157,48 @@ fn leader_explain() {
 }
 
 #[test]
+fn leader_explain_analyze_write_confirms() {
+    use databasetui::db::testing::{register_fake, FakeBehaviour};
+    use databasetui::db::types::DriverKind;
+    use databasetui::ui::modal::Modal;
+    let host = "fake://vim_leader_explain_analyze_write_confirms";
+    let server = register_fake(DriverKind::Postgres, FakeBehaviour::new(host));
+    let toml = format!(
+        "[[connection]]\nid = \"f1\"\nname = \"fake\"\nkind = \"postgres\"\nhost = \"{host}\"\n\
+         port = 5432\nuser = \"u\"\ndatabase = \"app\"\npassword = \"none\"\n"
+    );
+    let mut t = TestApp::with_connections_toml(&toml);
+    t.app.set_keymap(Keymap::Vim);
+    t.plain(KeyCode::F(6));
+    t.plain(KeyCode::Enter);
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    t.keys("iupdate t set x = 1<Esc>");
+    // `<Space>E` on a write asks first, as `Alt+E` does.
+    t.keys("<Space>E");
+    match t.app.modal() {
+        Some(Modal::ConfirmAnalyze { items, .. }) => assert_eq!(items, &["update t set x = 1"]),
+        other => panic!("expected the ANALYZE confirmation, got {other:?}"),
+    }
+    t.pump_for(std::time::Duration::from_millis(50));
+    assert!(server.explained().is_empty());
+    // `y` does not answer it (only `Enter` does, as in every confirmation).
+    t.keys("y");
+    assert!(t.app.modal().is_some());
+    t.keys("<CR>");
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    t.pump_until("the explain", TIMEOUT, |a| {
+        !server.explained().is_empty() && a.tabs().active().running.is_none()
+    });
+    assert_eq!(
+        server.explained(),
+        [("update t set x = 1".to_string(), true)]
+    );
+    assert!(server.executed().is_empty(), "{:?}", server.executed());
+    assert_eq!(mode(&t), Mode::Normal);
+}
+
+#[test]
 fn custom_leader() {
     let mut t = TestApp::with_settings(|s| {
         s.keymap = Keymap::Vim;

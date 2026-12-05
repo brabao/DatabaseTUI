@@ -493,7 +493,9 @@ the form the database offers (PostgreSQL `FORMAT JSON`, MySQL `FORMAT=TREE`, Mar
 worker and the app know no versions) and notes as enums (`PlanNote::NoAnalyze`, `NoTree`,
 `Unreadable`; the UI translates them). With `analyze`, the driver runs the statement inside a
 transaction, or inside the `dbtui_explain` savepoint when the tab has a transaction open,
-and undoes it on every exit: success, a server error and cancellation. The driver's
+and undoes it on every exit: success, a server error and cancellation (a cancel that
+lands on the undo itself is retried, and a cancelled `RELEASE` goes back to the savepoint
+first, since on PostgreSQL the cancel aborted the transaction). The driver's
 transaction tracker does not see these internal statements, so the state afterwards is the
 state before. The error position the server reports is shifted back by the prefix the
 driver added (`EXPLAIN (FORMAT JSON) `), and a position inside the prefix is dropped.
@@ -509,7 +511,11 @@ become one run request (`RunKind::Query` or `RunKind::Explain { analyze }`, whic
 each statement the worker emits `Started`, `SessionEvent::Plan { run_id, index, plan }` and
 `Done` (an `ExecSummary` of kind `StatementKind::Explain`, which only the worker produces
 and the history stores as `explain`) or `Failed`. The text is converted by `plan::parse`
-in the worker task, never on the UI thread.
+in the worker task, never on the UI thread. Since cancelling an EXPLAIN leaves an open
+transaction as it was, a new run over a running EXPLAIN (`EditorTab::runs_explain`, from
+the pending run's `RunKind`) does not ask the `RerunAbortsTx` question. The app decides
+whether the explained statement writes (the rule of the ANALYZE confirmation) when it
+makes the Plan tab (`PlanTab::writes`), and the title says `ANALYZE undone` only then.
 
 ### `plan`
 

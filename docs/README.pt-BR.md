@@ -369,7 +369,9 @@ transação inteira, o databasetui lê e descarta as linhas restantes (`Descarta
 resultado…`); `F9` então pergunta antes de cancelar mesmo assim. Uma execução nova
 enquanto um statement de uma transação aberta ainda roda também pergunta, exceto no MySQL
 e no MariaDB: cancelá-lo aborta a transação no PostgreSQL, e no SQLite interromper uma
-escrita desfaz a transação inteira.
+escrita desfaz a transação inteira. Um `Ctrl+E` ou `Alt+E` em andamento não pergunta:
+cancelá-lo só volta até o seu savepoint (o plano do SQLite não escreve nada), e a transação
+continua aberta.
 
 Se a conexão cair (o servidor reiniciou, a rede falhou), a aba fica livre, a mensagem diz
 quando uma transação aberta foi perdida e a próxima execução reconecta.
@@ -772,8 +774,8 @@ avisa. Uma transação aberta continua como estava; só o savepoint `dbtui_expla
 
 **A aba Plan** mostra as operações como uma árvore, com o objeto, o custo, as linhas
 (estimadas, e reais com o `Alt+E`), os loops, o tempo e a parcela de cada nó. O título diz
-`estimado` ou `ANALYZE desfeito` e, quando o banco informa, os tempos de planejamento e de
-execução. O nó mais caro (pelo tempo próprio com ANALYZE, senão pelo custo próprio) fica
+`estimado`, `ANALYZE` (uma consulta: nada foi escrito) ou `ANALYZE desfeito` (um statement
+que escreve) e, quando o banco informa, os tempos de planejamento e de execução. O nó mais caro (pelo tempo próprio com ANALYZE, senão pelo custo próprio) fica
 destacado, e uma contagem de linhas errada por 10× ou mais é marcada. Em painéis estreitos
 somem primeiro as colunas de loops, objeto e custo. As teclas estão na tabela do Plano acima:
 `Enter`, `←`/`→` recolhem e expandem a árvore, `v` mostra todos os atributos de um nó

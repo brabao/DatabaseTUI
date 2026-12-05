@@ -1446,6 +1446,80 @@ fn analyze_cancelled_is_undone() {
     });
 }
 
+/// A new run while an EXPLAIN runs inside an open transaction (what the
+/// app no longer asks about): the worker cancels the EXPLAIN, which goes
+/// back to its savepoint only; the user's transaction stays open with its
+/// work, and the new run sees it.
+#[test]
+fn rerun_cancels_explain_keeps_tx() {
+    let rt = Runtime::new().unwrap();
+    for t in targets() {
+        rt.block_on(explain_table(&t, "it_rerun_explain"));
+        let (h, rx) = start_mode(&rt, &t, TxMode::Auto);
+        exec(&h, 1, "begin");
+        collect_until(&rx, |e| tx_state_is(e, TxState::Open), CONNECT);
+        exec(&h, 2, "insert into it_rerun_explain values (3, 'c', 3)");
+        collect_until(&rx, |e| is_end(e, 2), CONNECT);
+        for analyze in [false, true] {
+            let run = if analyze { 4 } else { 3 };
+            let slow = format!(
+                "select pg_sleep(5) from it_rerun_explain where id = {}",
+                run - 2
+            );
+            h.send(SessionCommand::Explain {
+                run_id: run,
+                statements: vec![slow],
+                analyze,
+            });
+            if analyze {
+                rt.block_on(wait_running(&t, "pg_sleep(5) from it_rerun_explain"));
+            } else {
+                // A plain EXPLAIN plans and ends at once: the new run
+                // follows it right away, wherever it is.
+                collect_until(
+                    &rx,
+                    |e| matches!(e, SessionEvent::Started { run_id, .. } if *run_id == run),
+                    CONNECT,
+                );
+            }
+            let at = Instant::now();
+            exec(&h, 10 + run, "select count(*) from it_rerun_explain");
+            let evs = collect_until(&rx, |e| is_end(e, 10 + run), CONNECT);
+            assert!(at.elapsed() < Duration::from_secs(4), "{:?}", at.elapsed());
+            if analyze {
+                assert!(
+                    evs.iter().any(|e| matches!(
+                        e,
+                        SessionEvent::Failed { run_id, error: DbError::Cancelled, .. } if *run_id == run
+                    )),
+                    "{}: {evs:?}",
+                    t.name
+                );
+            }
+            assert!(
+                evs.iter().any(|e| matches!(e, SessionEvent::Rows { rows, .. } if rows == &[vec![Value::Int(3)]])),
+                "{}: the insert is still there: {evs:?}",
+                t.name
+            );
+            assert!(
+                matches!(evs.last(), Some(SessionEvent::Done { .. })),
+                "{}: {evs:?}",
+                t.name
+            );
+            assert!(
+                !evs.iter()
+                    .any(|e| matches!(e, SessionEvent::TxState { .. })),
+                "{}: the state stays Open: {evs:?}",
+                t.name
+            );
+        }
+        exec(&h, 20, "commit");
+        let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CONNECT);
+        assert_eq!(last_tx_state(&evs), Some(TxState::Idle), "{}", t.name);
+        assert_eq!(rt.block_on(count(&t, "it_rerun_explain")), 3);
+    }
+}
+
 #[test]
 fn explain_error_position_is_relative_to_sql() {
     let rt = Runtime::new().unwrap();

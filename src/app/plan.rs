@@ -140,21 +140,30 @@ impl App {
 fn analyze_items(statements: &[String], dialect: Dialect) -> Vec<String> {
     statements
         .iter()
-        .filter(|s| classify(s, dialect) != StatementKind::Select)
+        .filter(|s| writes(s, dialect))
         .map(|s| statement_start(s, dialect))
         .collect()
 }
 
+/// Whether statement `sql` (under `dialect`) writes, data or schema:
+/// anything but a query, a data-modifying CTE included. An ANALYZE of it
+/// asks first, and its plan's title says it was undone.
+fn writes(sql: &str, dialect: Dialect) -> bool {
+    classify(sql, dialect) != StatementKind::Select
+}
+
 /// Statement `index` of the tab's current run was explained: its result
-/// tab shows `plan`.
+/// tab shows `plan`, marked as undone when the statement writes.
 pub(super) fn show_plan(tab: &mut EditorTab, index: usize, plan: Plan) {
-    let sql = tab
+    let (sql, writes) = tab
         .pending
         .as_ref()
-        .and_then(|run| run.statements.get(index))
-        .map(|st| st.sql.clone())
+        .and_then(|run| {
+            let sql = &run.statements.get(index)?.sql;
+            Some((sql.clone(), writes(sql, run.dialect)))
+        })
         .unwrap_or_default();
-    tab.results.show_plan(index, &sql, plan);
+    tab.results.show_plan(index, &sql, plan, writes);
 }
 
 #[cfg(test)]

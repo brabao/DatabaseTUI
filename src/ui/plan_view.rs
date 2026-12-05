@@ -61,12 +61,16 @@ pub fn fmt_num(v: f64) -> String {
 /// The result panel's title for a plan tab: the mode and the database's
 /// totals, e.g. `Plan · ANALYZE desfeito · plan 0.4 ms · exec 12.4 ms`.
 /// The mode says whether the statement ran: an ANALYZE whose tree has no
-/// measured numbers (MariaDB's `INSERT ... VALUES`) still ran.
+/// measured numbers (MariaDB's `INSERT ... VALUES`) still ran. An ANALYZE
+/// says it was undone only when the statement writes
+/// ([`PlanTab::writes`]): a query has nothing to undo.
 pub fn title(tab: &PlanTab) -> String {
-    let mode = if tab.plan.analyzed || tab.plan.raw.analyzed {
+    let mode = if !(tab.plan.analyzed || tab.plan.raw.analyzed) {
+        Msg::PlanEstimated
+    } else if tab.writes {
         Msg::PlanAnalyzed
     } else {
-        Msg::PlanEstimated
+        Msg::PlanAnalyzedRead
     };
     let mut out = format!("{} · {}", tr(Msg::PlanTitle), tr(mode));
     for (ms, msg) in [
@@ -404,9 +408,10 @@ fn draw_raw(tab: &mut PlanTab, body: Rect, buf: &mut Buffer, t: &Theme) {
         );
         return;
     }
-    let lines: Vec<&str> = tab.raw_text().lines().collect();
     let height = usize::from(body.height);
     let width = usize::from(body.width);
+    tab.set_raw_width(width);
+    let lines: Vec<&str> = tab.raw_text().lines().collect();
     let scroll = tab.raw_scroll.min(lines.len().saturating_sub(height));
     // The last column of the longest line can be the last one shown.
     let longest = lines.iter().map(|l| text_width(l)).max().unwrap_or(0);
@@ -674,10 +679,7 @@ mod tests {
     fn title_shows_mode_and_totals() {
         init(Locale::PtBr);
         let tab = PlanTab::new(analyzed_plan());
-        assert_eq!(
-            title(&tab),
-            "Plan · ANALYZE desfeito · plan 0.4 ms · exec 12.4 ms"
-        );
+        assert_eq!(title(&tab), "Plan · ANALYZE · plan 0.4 ms · exec 12.4 ms");
         let tab = PlanTab::new(estimated_plan());
         assert_eq!(title(&tab), "Plan · estimado");
         // The statement ran (ANALYZE) but the tree has no measured
@@ -685,8 +687,60 @@ mod tests {
         // still says it ran.
         let mut plan = estimated_plan();
         plan.raw.analyzed = true;
-        let tab = PlanTab::new(plan);
+        let mut tab = PlanTab::new(plan);
+        tab.writes = true;
         assert_eq!(title(&tab), "Plan · ANALYZE desfeito");
+    }
+
+    #[test]
+    fn analyze_title_by_write() {
+        init(Locale::PtBr);
+        let mode = |plan: Plan, writes: bool| {
+            let mut tab = PlanTab::new(plan);
+            tab.writes = writes;
+            title(&tab)
+        };
+        let totals = " · plan 0.4 ms · exec 12.4 ms";
+        // A query ran and nothing was written: plainly ANALYZE.
+        assert_eq!(
+            mode(analyzed_plan(), false),
+            format!("Plan · ANALYZE{totals}")
+        );
+        // A statement that writes ran and was undone.
+        assert_eq!(
+            mode(analyzed_plan(), true),
+            format!("Plan · ANALYZE desfeito{totals}")
+        );
+        // An estimate ran nothing, whatever the statement.
+        for writes in [false, true] {
+            assert_eq!(mode(estimated_plan(), writes), "Plan · estimado");
+        }
+    }
+
+    #[test]
+    fn raw_hscroll_clamp() {
+        init(Locale::PtBr);
+        let mut p = plan(Vec::new(), false);
+        p.raw.text = format!("head\n{}END", "z".repeat(57));
+        let mut tab = PlanTab::new(p);
+        let width = 30;
+        let _ = draw(&mut tab, width + 2, 5);
+        // Presses without a frame in between stop where the end of the
+        // longest line meets the panel's right edge.
+        for _ in 0..40 {
+            tab.expand();
+        }
+        assert_eq!(tab.raw_hscroll, 60 - usize::from(width));
+        // So one press back is a visible step.
+        tab.collapse();
+        assert_eq!(tab.raw_hscroll, 60 - usize::from(width) - 4);
+        // A line narrower than the panel never scrolls.
+        let mut p = plan(Vec::new(), false);
+        p.raw.text = "short".into();
+        let mut tab = PlanTab::new(p);
+        let _ = draw(&mut tab, width + 2, 5);
+        tab.expand();
+        assert_eq!(tab.raw_hscroll, 0);
     }
 
     #[test]

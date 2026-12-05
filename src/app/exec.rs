@@ -155,7 +155,8 @@ impl App {
     /// cancel a statement running inside an open transaction asks next:
     /// that aborts it on PostgreSQL, and on SQLite interrupting a write
     /// rolls the whole transaction back (MySQL and MariaDB undo only the
-    /// statement, so they do not ask). The question about what the run
+    /// statement, so they do not ask; nor does cancelling an EXPLAIN,
+    /// which leaves the transaction as it was). The question about what the run
     /// does comes first: the other one is about the state of the session
     /// when it starts, which may change while the first dialog is open
     /// (it is looked at afresh after it). Without a connection, the
@@ -211,10 +212,13 @@ impl App {
             && tab.session.is_some()
             && tab.tx == TxState::Open
             && tab.is_busy()
+            && !tab.runs_explain()
         {
             // The new run would cancel the running statement, which
             // aborts the transaction (PostgreSQL `TX!`; SQLite rolls it
-            // back when the statement is a write).
+            // back when the statement is a write). Not an EXPLAIN's: the
+            // network drivers run it under a savepoint that the cancel
+            // goes back to, and SQLite's EXPLAIN QUERY PLAN writes nothing.
             self.modal = Some(super::Modal::Confirm {
                 title: tr(Msg::TxCloseTitle).to_string(),
                 message: tr(Msg::RerunAbortsTx).to_string(),

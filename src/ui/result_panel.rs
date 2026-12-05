@@ -579,7 +579,7 @@ mod tests {
         assert_eq!(tab_title(results.active()), tr(Msg::ResultTitleEmpty));
         results.start(0, "select 1".into());
         assert_eq!(tab_title(results.active()), tr(Msg::ResultRunning));
-        results.show_plan(0, "select 1", plan);
+        results.show_plan(0, "select 1", plan, false);
         assert_eq!(
             tab_title(results.active()),
             format!("{} · {}", tr(Msg::PlanTitle), tr(Msg::PlanEstimated))
