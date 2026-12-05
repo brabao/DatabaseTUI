@@ -10,7 +10,8 @@
 //!   ([`Tok::break_before`]: after a line comment, around a comment that
 //!   was alone on its line, a string continued on the next line), and
 //!   whether keyword case applies to it ([`Tok::recase`]: a keyword that is
-//!   not in a name position, design §6.6.3);
+//!   not in a name position, design §6.6.3, or a word of a keyword phrase,
+//!   design M8 §6.9);
 //! - **per statement** ([`Statement`]): its top-level clauses
 //!   ([`Statement::clauses`]) and the `;` with the comments after it
 //!   ([`Statement::tail`]);
@@ -62,6 +63,8 @@
 
 use std::ops::Range;
 
+use super::phrases;
+use crate::sql::keywords::is_reserved;
 use crate::sql::{tokenize, Dialect, Token, TokenKind};
 
 /// A significant token of a statement (whitespace dropped, comments kept),
@@ -84,8 +87,10 @@ pub struct Tok {
     pub space: bool,
     /// This token must start a new line.
     pub break_before: bool,
-    /// A keyword in keyword position: the keyword case option applies.
-    /// Names (identifiers, functions, keywords used as names) keep their
+    /// A keyword in keyword position, or a word of a keyword phrase
+    /// (`TIME` of `WITH TIME ZONE`, see `format::phrases`): the keyword case
+    /// option applies. Names (identifiers, functions, keywords used as
+    /// names, such as a column named `key` in a column list) keep their
     /// case.
     pub recase: bool,
     /// A `--` or `#` comment, which always ends its line.
@@ -386,6 +391,21 @@ const INSERT_MODIFIERS: &[&str] = &[
 /// Words between `DELETE` and `FROM`.
 const DELETE_MODIFIERS: &[&str] = &["LOW_PRIORITY", "QUICK", "IGNORE"];
 
+/// Keywords that may follow a sort key in an `ORDER BY` item.
+const SORT_WORDS: &[&str] = &["ASC", "DESC", "NULLS", "FIRST", "LAST"];
+
+/// Keywords that open a constraint or an index in the list of a
+/// `CREATE TABLE`, not a column (`KEY` is told apart in
+/// [`Parser::column_name`]).
+const CONSTRAINT_WORDS: &[&str] = &[
+    "CONSTRAINT",
+    "PRIMARY",
+    "UNIQUE",
+    "FOREIGN",
+    "CHECK",
+    "INDEX",
+];
+
 /// Words that may come before `JOIN`.
 const JOIN_WORDS: &[&str] = &[
     "NATURAL", "LEFT", "RIGHT", "FULL", "INNER", "CROSS", "OUTER",
@@ -412,6 +432,8 @@ impl Statement {
             next_code: vec![None; toks.len()],
             close: vec![None; toks.len()],
             name: vec![false; toks.len()],
+            name_pos: vec![false; toks.len()],
+            phrase: vec![false; toks.len()],
             target: vec![false; toks.len()],
             func: vec![false; toks.len()],
             unary: vec![false; toks.len()],
@@ -423,11 +445,13 @@ impl Statement {
         p.link_code();
         let shape = p.shape()?;
         p.names();
+        p.phrases();
         p.match_groups(tail.start);
         p.functions();
         p.operators();
         p.spacing();
         let clauses = p.clauses(0, tail.start, shape);
+        p.keep_names(&clauses);
         Some(Statement {
             tokens: p.toks,
             shape,
@@ -514,6 +538,11 @@ struct Parser<'a> {
     close: Vec<Option<usize>>,
     /// A keyword in a name position (its case is kept).
     name: Vec<bool>,
+    /// A word (keyword or name) in a name position: no phrase holds it.
+    name_pos: Vec<bool>,
+    /// A word of a keyword phrase ([`phrases`]): its case changes with
+    /// the phrase's, even when it is a name to the lexer (`TIME`).
+    phrase: Vec<bool>,
     /// A name a column list may follow (`INSERT INTO t (a)`), so the `(`
     /// after it is not a call.
     target: Vec<bool>,
@@ -629,14 +658,53 @@ impl Parser<'_> {
         for c in 0..self.toks.len() {
             if self.is_code(c) {
                 let (name, target) = self.name_at(c, &mut table_next, &mut index_on);
-                self.name[c] = name;
+                let kind = self.toks[c].kind;
+                self.name[c] = name && kind == TokenKind::Keyword;
+                // A name to the lexer is in a name position also after `AS`
+                // and before `(` (an alias, a function or a column list).
+                let (prev, next) = (self.prev_code[c], self.next_code[c]);
+                self.name_pos[c] = name
+                    || (kind != TokenKind::Keyword
+                        && (self.word_at(prev) == "AS" || self.is_punct(next, "(")));
                 self.target[c] = target;
             }
         }
     }
 
-    /// Whether code token `c` is a keyword in a name position and a name a
-    /// column list may follow, given what the tokens before it set up:
+    /// Marks the words of keyword phrases ([`phrases::mark`]), outside name
+    /// positions.
+    ///
+    /// Only names to the lexer are affected (a keyword outside a name
+    /// position is recased anyway, and one inside is in no phrase), so a
+    /// statement holding no name that a phrase could hold skips the work.
+    fn phrases(&mut self) {
+        let candidate = (0..self.toks.len()).any(|i| {
+            self.toks[i].kind == TokenKind::Identifier
+                && !self.name_pos[i]
+                && phrases::may_hold(self.text(i))
+        });
+        if !candidate {
+            return;
+        }
+        let code: Vec<usize> = (0..self.toks.len()).filter(|&i| self.is_code(i)).collect();
+        let words: Vec<Option<&str>> = code
+            .iter()
+            .map(|&i| {
+                let word = matches!(
+                    self.toks[i].kind,
+                    TokenKind::Keyword | TokenKind::Identifier
+                );
+                (word && !self.name_pos[i]).then(|| self.text(i))
+            })
+            .collect();
+        let marked = phrases::mark(&words);
+        for (&i, m) in code.iter().zip(marked) {
+            self.phrase[i] = m;
+        }
+    }
+
+    /// Whether code token `c` is in a name position and a name a column
+    /// list may follow, given what the tokens before it set up:
     /// `table_next` (a table name comes next; `Some(true)` when a column
     /// list may follow it) and `index_on` (in `CREATE INDEX`, before `ON`).
     /// Updates both for the next token.
@@ -709,7 +777,7 @@ impl Parser<'_> {
                 _ => {}
             }
         }
-        (name && kind == TokenKind::Keyword, target)
+        (name && word_like, target)
     }
 
     /// Links each `(`/`[` to its closer and each `CASE` to its `END`, for
@@ -834,7 +902,7 @@ impl Parser<'_> {
             let alone_after = i + 1 == n || self.toks[i + 1].newline_before;
             self.toks[i].own_line =
                 t.kind == TokenKind::Comment && t.newline_before && (t.line_comment || alone_after);
-            self.toks[i].recase = t.kind == TokenKind::Keyword && !self.name[i];
+            self.toks[i].recase = (t.kind == TokenKind::Keyword && !self.name[i]) || self.phrase[i];
         }
         for i in 1..n {
             let (a, b) = (self.toks[i - 1], self.toks[i]);
@@ -1379,6 +1447,183 @@ impl Parser<'_> {
         }
     }
 
+    /// Keeps the case of keywords that name a column where the tree shows
+    /// one (design §6.9): a bare sort key or `SELECT` item (`SELECT key,
+    /// next`), the columns of a column list (`CREATE TABLE t (key int)`,
+    /// `INSERT INTO t (key)`, `WITH c (key) AS`, `ON CONFLICT (key)`) and the
+    /// target of a `SET` (`SET key = 1`). Only keywords that are not
+    /// reserved ([`is_reserved`]) count; the words of a column list keep
+    /// their case even when a phrase holds them (`(true int)`).
+    fn keep_names(&mut self, clauses: &[Clause]) {
+        let mut keep = Vec::new();
+        for c in clauses {
+            self.names_in_clause(c, &mut keep);
+        }
+        for i in keep {
+            self.toks[i].recase = false;
+        }
+    }
+
+    fn names_in_clause(&self, c: &Clause, keep: &mut Vec<usize>) {
+        use ClauseKind as C;
+        match c.kind {
+            C::Select | C::GroupBy | C::OrderBy | C::Returning | C::PartitionBy => {
+                keep.extend(items(&c.body).filter_map(|item| self.bare_key(item)));
+            }
+            C::Set | C::OnDuplicateKeyUpdate => {
+                keep.extend(items(&c.body).filter_map(|item| self.set_target(item)));
+            }
+            C::With => {
+                // `name (columns) AS (…)`.
+                for item in items(&c.body) {
+                    let mut code = item.iter().filter(|n| !self.comment_node(n));
+                    if let (Some(Node::Token(_)), Some(Node::Paren(p))) = (code.next(), code.next())
+                    {
+                        if p.kind != ParenKind::Subquery {
+                            self.column_list(p, keep);
+                        }
+                    }
+                }
+            }
+            C::OnConflict => {
+                if let Some(Node::Paren(p)) = c.body.iter().find(|n| !self.comment_node(n)) {
+                    self.column_list(p, keep);
+                }
+            }
+            _ => {}
+        }
+        self.names_in_nodes(&c.body, keep);
+    }
+
+    fn names_in_nodes(&self, nodes: &[Node], keep: &mut Vec<usize>) {
+        for n in nodes {
+            match n {
+                Node::Token(_) => {}
+                Node::Clause(c) => self.names_in_clause(c, keep),
+                Node::List(parts) | Node::Condition(parts) => {
+                    parts.iter().for_each(|p| self.names_in_nodes(p, keep))
+                }
+                Node::Paren(p) => {
+                    if self.prev_code[p.open].is_some_and(|q| self.target[q]) {
+                        self.column_list(p, keep);
+                    }
+                    self.names_in_nodes(&p.body, keep);
+                }
+                Node::Case(c) => {
+                    self.names_in_nodes(&c.operand, keep);
+                    c.arms.iter().for_each(|a| self.names_in_nodes(a, keep));
+                }
+            }
+        }
+    }
+
+    /// Whether `n` is a comment token.
+    fn comment_node(&self, n: &Node) -> bool {
+        matches!(n, Node::Token(i) if !self.is_code(*i))
+    }
+
+    /// Whether token `i` is a keyword that may name a column: not reserved
+    /// and not a value (`CURRENT_DATE`).
+    fn name_keyword(&self, i: usize) -> bool {
+        let t = &self.toks[i];
+        if t.kind != TokenKind::Keyword {
+            return false;
+        }
+        let w = &self.upper[t.start - self.lo..t.end - self.lo];
+        !is_reserved(w) && !VALUE_KEYWORDS.contains(&w)
+    }
+
+    /// The keyword of an item that is one keyword alone, maybe with a sort
+    /// direction (`key`, `next DESC NULLS LAST`).
+    fn bare_key(&self, item: &[Node]) -> Option<usize> {
+        let mut first = None;
+        for n in item {
+            let &Node::Token(i) = n else {
+                return None;
+            };
+            if !self.is_code(i) {
+                continue;
+            }
+            if first.is_none() {
+                if !self.name_keyword(i) {
+                    return None;
+                }
+                first = Some(i);
+            } else if !self.is_punct(Some(i), ",")
+                && !(self.toks[i].kind == TokenKind::Keyword && SORT_WORDS.contains(&self.word(i)))
+            {
+                return None;
+            }
+        }
+        first
+    }
+
+    /// The keyword assigned to in a `SET` item (`key = 1`).
+    fn set_target(&self, item: &[Node]) -> Option<usize> {
+        let first = item.iter().find(|n| !self.comment_node(n));
+        let Some(&Node::Token(k)) = first else {
+            return None;
+        };
+        let assigns = self.next_code[k]
+            .is_some_and(|n| self.toks[n].kind == TokenKind::Operator && self.text(n) == "=");
+        (assigns && self.name_keyword(k)).then_some(k)
+    }
+
+    /// Keeps the names of the column list `p`: the first word of each item,
+    /// when it names a column ([`Self::column_name`]).
+    fn column_list(&self, p: &Paren, keep: &mut Vec<usize>) {
+        if p.kind == ParenKind::Subquery {
+            return;
+        }
+        for item in items(&p.body) {
+            let first = item.iter().find(|n| !self.comment_node(n));
+            if let Some(&Node::Token(k)) = first {
+                if self.column_name(k) {
+                    keep.push(k);
+                }
+            }
+        }
+    }
+
+    /// Whether the word `k`, first in an item of a column list, names a
+    /// column: a name to the lexer, or a keyword that may name a column and
+    /// does not open a constraint or index. `KEY` opens MySQL's index
+    /// `KEY name (columns)` and `KEY (columns)`, and is a column otherwise
+    /// (`key int`, `key varchar(10)`).
+    fn column_name(&self, k: usize) -> bool {
+        match self.toks[k].kind {
+            TokenKind::Identifier | TokenKind::QuotedIdentifier => return true,
+            TokenKind::Keyword => {}
+            _ => return false,
+        }
+        let next = self.next_code[k];
+        if !self.name_keyword(k)
+            || self.is_punct(next, "(")
+            || CONSTRAINT_WORDS.contains(&self.word(k))
+        {
+            return false;
+        }
+        if self.word(k) != "KEY" {
+            return true;
+        }
+        // `KEY idx (a)` against `key varchar(10)` and `key enum('a')`.
+        let open = next
+            .filter(|&n| {
+                matches!(
+                    self.toks[n].kind,
+                    TokenKind::Identifier | TokenKind::QuotedIdentifier | TokenKind::Keyword
+                )
+            })
+            .and_then(|n| self.next_code[n])
+            .filter(|&o| self.is_punct(Some(o), "("));
+        let index = open.is_some_and(|o| {
+            let inner = self.next_code[o];
+            !inner
+                .is_some_and(|i| matches!(self.toks[i].kind, TokenKind::Number | TokenKind::String))
+        });
+        !index
+    }
+
     /// The `CASE` at `case` ending at `end`.
     fn case(&self, case: usize, end: usize) -> Case {
         let arms: Vec<usize> = self
@@ -1419,6 +1664,19 @@ impl Parser<'_> {
             end,
         }
     }
+}
+
+/// The items of a clause or group body: those of its comma list, or the
+/// body as one item.
+fn items(body: &[Node]) -> impl Iterator<Item = &[Node]> {
+    let list = match body {
+        [Node::List(items)] => Some(items),
+        _ => None,
+    };
+    let whole = list.is_none().then_some(body);
+    list.into_iter()
+        .flat_map(|items| items.iter().map(Vec::as_slice))
+        .chain(whole)
 }
 
 #[cfg(test)]

@@ -9,6 +9,7 @@ use std::collections::HashSet;
 mod prefix;
 
 use self::prefix::{ident_text, locate, tokenize_split, Located};
+use super::super::keywords::is_reserved;
 use super::super::{tokenize, Dialect, Token, TokenKind};
 
 /// Maximum nesting of subquery levels; deeper `( SELECT` parentheses are
@@ -597,6 +598,16 @@ impl<'a> Analyzer<'a> {
         i.is_some_and(|i| self.toks[i].kind == TokenKind::Punct && self.text(i) == p)
     }
 
+    /// Whether token `i` can be a name where a name goes: an identifier,
+    /// quoted or not, or a keyword that is not reserved (`next`, `key`).
+    fn is_name_like(&self, i: usize) -> bool {
+        match self.toks[i].kind {
+            TokenKind::Identifier | TokenKind::QuotedIdentifier => true,
+            TokenKind::Keyword => !is_reserved(self.text(i)),
+            _ => false,
+        }
+    }
+
     fn is_prefix(&self, i: usize) -> bool {
         self.loc.prefix_tok == Some(self.toks[i].start)
     }
@@ -683,6 +694,11 @@ impl<'a> Analyzer<'a> {
         if let Mode::With(w) = self.levels[cur].mode {
             match (w, up) {
                 (WithSt::Name, "RECURSIVE") | (WithSt::AfterAs(_), "NOT" | "MATERIALIZED") => {
+                    return true;
+                }
+                // `WITH next AS (…)`: a CTE named like a keyword.
+                (WithSt::Name, _) if !is_reserved(up) => {
+                    self.name_token(i);
                     return true;
                 }
                 (WithSt::AfterName(c) | WithSt::AfterCols(c), "AS") => {
@@ -1116,12 +1132,9 @@ impl<'a> Analyzer<'a> {
     }
 
     /// A token inside a parenthesis that is not a subquery: only the names
-    /// of a column list matter.
+    /// of a column list matter (a keyword that is not reserved is one).
     fn group_token(&mut self, i: usize) {
-        if !matches!(
-            self.toks[i].kind,
-            TokenKind::Identifier | TokenKind::QuotedIdentifier
-        ) {
+        if !self.is_name_like(i) {
             return;
         }
         let lists = self
@@ -1375,6 +1388,9 @@ impl<'a> Analyzer<'a> {
             (Chain::Start | Chain::Dot, TokenKind::Identifier | TokenKind::QuotedIdentifier, _) => {
                 Chain::Name
             }
+            // `SELECT next, t.key`: a keyword that is not reserved names a
+            // column where a name goes.
+            (Chain::Start | Chain::Dot, TokenKind::Keyword, w) if !is_reserved(w) => Chain::Name,
             (Chain::Start | Chain::Dot, TokenKind::Operator, "*") => Chain::Star,
             (Chain::Name, TokenKind::Punct, ".") => Chain::Dot,
             _ => Chain::Broken,

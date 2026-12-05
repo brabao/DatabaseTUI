@@ -18,6 +18,7 @@
 
 mod guard;
 mod layout;
+mod phrases;
 pub mod structure;
 
 use std::ops::Range;
@@ -189,19 +190,27 @@ fn assemble(
     let lines = opts.lines_between_statements.min(2);
     let mut text = String::with_capacity(src.len() + src.len() / 8);
     let mut spans = Vec::with_capacity(pieces.len());
+    // The piece the next separator is measured from: a stray `;` glued to
+    // a piece counts as part of it, so the statement after `SELECT 1;;` is
+    // separated as after `SELECT 1;`.
+    let mut before: Option<&Piece> = None;
     for (k, piece) in pieces.iter().enumerate() {
-        match k
-            .checked_sub(1)
-            .map(|p| separator(&pieces[p], piece, lines))
-        {
+        match before.map(|p| separator(p, piece, lines)) {
             None => text.push_str(&opts.base_indent),
             // A stray `;` on the line of the piece before is glued to it.
             Some(0) if src[piece.bytes.clone()].starts_with(';') => {}
-            Some(0) => text.push(' '),
+            Some(0) => {
+                text.push(' ');
+                before = Some(piece);
+            }
             Some(n) => {
                 text.extend(std::iter::repeat_n('\n', n));
                 text.push_str(&opts.base_indent);
+                before = Some(piece);
             }
+        }
+        if k == 0 {
+            before = Some(piece);
         }
         let start = text.len();
         text.push_str(laid_out[k].as_deref().unwrap_or(&src[piece.bytes.clone()]));
@@ -601,7 +610,7 @@ mod tests {
             fmt(
                 "select t.select, left(x, 1), count(*) as \"from\" from user u join view v on true"
             ),
-            "SELECT t.select, left(x, 1), count(*) AS \"from\"\nFROM user u\nJOIN view v ON true"
+            "SELECT t.select, left(x, 1), count(*) AS \"from\"\nFROM user u\nJOIN view v ON TRUE"
         );
     }
 
@@ -628,7 +637,7 @@ mod tests {
         assert_eq!(fmt("select a from key"), "SELECT a\nFROM key");
         assert_eq!(
             fmt("select a from t join key k on true"),
-            "SELECT a\nFROM t\nJOIN key k ON true"
+            "SELECT a\nFROM t\nJOIN key k ON TRUE"
         );
         assert_eq!(
             fmt("insert into key values (1)"),
@@ -683,6 +692,210 @@ mod tests {
             fmt_case("SELECT A FROM T WHERE B IS NULL", KeywordCase::Lower),
             "select A\nfrom T\nwhere B is null"
         );
+    }
+
+    /// The words of a keyword phrase change case together, even those the
+    /// lexer reads as names (`TIME`, `MODE`, `TRUE`).
+    #[test]
+    fn phrase_keyword_case() {
+        let cases: &[(Dialect, &str, &str)] = &[
+            (
+                Dialect::Postgres,
+                "create table t (a timestamp with time zone, b time without time zone)",
+                "CREATE TABLE t (a timestamp WITH TIME ZONE, b time WITHOUT TIME ZONE)",
+            ),
+            (
+                Dialect::Postgres,
+                "select a::timestamp with time zone, b::timestamptz at time zone 'UTC' from t",
+                "SELECT a::timestamp WITH TIME ZONE, b::timestamptz AT TIME ZONE 'UTC'\nFROM t",
+            ),
+            (
+                Dialect::Mysql,
+                "select a from t lock in share mode",
+                "SELECT a\nFROM t LOCK IN SHARE MODE",
+            ),
+            (
+                Dialect::Postgres,
+                "select sum(a) over (order by b rows between unbounded preceding and current row) \
+                 from t",
+                "SELECT sum(a) OVER (ORDER BY b ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)\n\
+                 FROM t",
+            ),
+            (
+                Dialect::Postgres,
+                "select sum(a) over (order by b range between current row and unbounded following) \
+                 from t",
+                "SELECT sum(a) OVER (ORDER BY b RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)\n\
+                 FROM t",
+            ),
+            (
+                Dialect::Postgres,
+                "select a from t order by a nulls first, b desc nulls last",
+                "SELECT a\nFROM t\nORDER BY a NULLS FIRST, b DESC NULLS LAST",
+            ),
+            (
+                Dialect::Postgres,
+                "select a from t where a is distinct from b or a is not distinct from c",
+                "SELECT a\nFROM t\nWHERE a IS DISTINCT FROM b OR a IS NOT DISTINCT FROM c",
+            ),
+            (
+                Dialect::Postgres,
+                "select true, a = false from t where b is true and c <> false",
+                "SELECT TRUE, a = FALSE\nFROM t\nWHERE b IS TRUE AND c <> FALSE",
+            ),
+        ];
+        for &(d, src, upper) in cases {
+            let with = |case| {
+                let o = FormatOptions {
+                    keyword_case: case,
+                    ..opts()
+                };
+                fmt_with(src, d, &o)
+            };
+            assert_eq!(with(KeywordCase::Upper), upper, "{src}");
+            // Lower, and preserve (the inputs are lowercase): the same text
+            // with the recased words lowered; only a string is uppercase.
+            let lower = upper.to_lowercase().replace("'utc'", "'UTC'");
+            assert_eq!(with(KeywordCase::Lower), lower, "{src}");
+            assert_eq!(with(KeywordCase::Preserve), lower, "{src}");
+        }
+        // Mixed case in, one case out, for every word of the phrase.
+        assert_eq!(
+            fmt("select a::timestamp With Time zone"),
+            "SELECT a::timestamp WITH TIME ZONE"
+        );
+    }
+
+    /// The words of the phrases, used as names, keep their case in every
+    /// keyword case.
+    #[test]
+    fn phrase_words_as_names_keep_case() {
+        let cases: &[(Dialect, &str, &str)] = &[
+            (
+                Dialect::Postgres,
+                "select time, mode, lock, row from t",
+                "SELECT time, mode, lock, row\nFROM t",
+            ),
+            (
+                Dialect::Postgres,
+                "create table t (time int, mode text, key int)",
+                "CREATE TABLE t (time int, mode text, key int)",
+            ),
+            (
+                Dialect::Sqlite,
+                "create table kv (key, value)",
+                "CREATE TABLE kv (key, value)",
+            ),
+            (
+                Dialect::Sqlite,
+                "insert or replace into kv (key, value) values (?1, ?2)",
+                "INSERT OR REPLACE INTO kv (key, value)\nVALUES (?1, ?2)",
+            ),
+            (
+                Dialect::Postgres,
+                "select t.zone, t.time, t.true, zone.x from zone",
+                "SELECT t.zone, t.time, t.true, zone.x\nFROM zone",
+            ),
+            (
+                Dialect::Postgres,
+                "with c (key, next) as (select 1, 2) select key, next from c order by key",
+                "WITH c(key, next) AS (SELECT 1, 2)\nSELECT key, next\nFROM c\nORDER BY key",
+            ),
+            (
+                Dialect::Postgres,
+                "update t set key = 1, current = true",
+                "UPDATE t\nSET key = 1, current = TRUE",
+            ),
+            (
+                Dialect::Mysql,
+                "create table t (id int, key text, key idx_id (id))",
+                "CREATE TABLE t (id int, key text, KEY idx_id(id))",
+            ),
+        ];
+        for &(d, src, upper) in cases {
+            for case in [
+                KeywordCase::Upper,
+                KeywordCase::Lower,
+                KeywordCase::Preserve,
+            ] {
+                let o = FormatOptions {
+                    keyword_case: case,
+                    ..opts()
+                };
+                let want = match case {
+                    KeywordCase::Upper => upper.to_string(),
+                    // Only keywords in keyword position are uppercase in
+                    // `upper`, and the inputs are lowercase.
+                    KeywordCase::Lower | KeywordCase::Preserve => upper.to_lowercase(),
+                };
+                assert_eq!(fmt_with(src, d, &o), want, "{case:?} {src}");
+            }
+        }
+        // A name in uppercase keeps it in `lower`.
+        assert_eq!(
+            fmt_case("SELECT TIME, ROW, T.ZONE FROM T", KeywordCase::Lower),
+            "select TIME, ROW, T.ZONE\nfrom T"
+        );
+    }
+
+    /// The guard compares the case of a name: only keywords and the words
+    /// of a phrase may change case.
+    #[test]
+    fn guard_refuses_name_case_outside_phrase() {
+        let d = Dialect::Postgres;
+        assert!(guard::verify(
+            "select a at time zone 'x'",
+            "SELECT a AT TIME ZONE 'x'",
+            d
+        ));
+        assert!(guard::verify("select true", "select TRUE", d));
+        // The same words outside a phrase are names.
+        assert!(!guard::verify(
+            "select time from t",
+            "select TIME from t",
+            d
+        ));
+        assert!(!guard::verify(
+            "select at, time from t",
+            "select AT, time from t",
+            d
+        ));
+        assert!(!guard::verify(
+            "select a time zone",
+            "select a TIME zone",
+            d
+        ));
+        // A phrase word next to a `.` or before `(` is a name.
+        assert!(!guard::verify("select t.true", "select t.TRUE", d));
+        assert!(!guard::verify("select true.a", "select TRUE.a", d));
+        assert!(!guard::verify("select true(1)", "select TRUE(1)", d));
+        // A broken renderer that uppercases a name is refused.
+        let src = "select time, mode from t";
+        let out = format_with(src, d, &opts(), |s, text, o| {
+            layout::render(s, text, o).replace("time", "TIME")
+        });
+        assert_eq!(out.text, src);
+        assert_eq!((out.formatted, out.skipped), (0, 1));
+    }
+
+    #[test]
+    fn stray_semicolon() {
+        let d = Dialect::Postgres;
+        for src in ["select 1;;", "select 1; ;", "select 1;;;"] {
+            let once = format(src, d, &opts());
+            assert!(guard::verify(src, &once.text, d), "{src}");
+            assert_eq!(
+                once.text,
+                "SELECT 1".to_string() + &src[8..].replace(' ', "")
+            );
+            assert_eq!(format(&once.text, d, &opts()).text, once.text, "{src}");
+        }
+        // The next statement is separated as after the statement itself.
+        let src = "select 1;;\nselect 2;; -- c\nselect 3";
+        let once = format(src, d, &opts());
+        assert!(guard::verify(src, &once.text, d));
+        assert_eq!(once.text, "SELECT 1;;\n\nSELECT 2;; -- c\n\nSELECT 3");
+        assert_eq!(format(&once.text, d, &opts()).text, once.text);
     }
 
     #[test]
@@ -744,7 +957,7 @@ mod tests {
         );
         assert_eq!(
             my("select a from t lock in share mode"),
-            "SELECT a\nFROM t lock IN SHARE mode"
+            "SELECT a\nFROM t LOCK IN SHARE MODE"
         );
         assert_eq!(
             fmt("select a from t offset 1 rows fetch next 3 rows only"),
@@ -760,7 +973,7 @@ mod tests {
         );
         assert_eq!(
             fmt("select a::timestamp with time zone"),
-            "SELECT a::timestamp WITH time ZONE"
+            "SELECT a::timestamp WITH TIME ZONE"
         );
         // The same words as names keep their case.
         assert_eq!(
@@ -769,7 +982,7 @@ mod tests {
         );
         assert_eq!(
             fmt("select a from share s join next n on true"),
-            "SELECT a\nFROM share s\nJOIN next n ON true"
+            "SELECT a\nFROM share s\nJOIN next n ON TRUE"
         );
     }
 
@@ -789,7 +1002,7 @@ mod tests {
         );
         assert_eq!(
             fmt("select * from t join lateral(select 1) s on true"),
-            "SELECT *\nFROM t\nJOIN lateral (SELECT 1) s ON true"
+            "SELECT *\nFROM t\nJOIN lateral (SELECT 1) s ON TRUE"
         );
         assert_eq!(
             fmt("select * from lateral(select 1) s"),
@@ -902,7 +1115,8 @@ mod tests {
                 assert_eq!((out.formatted, out.skipped), (0, 1), "{d:?} {body}");
             }
         }
-        // A `BEGIN` that opens no body: a column name in parentheses.
+        // A `BEGIN` that opens no body: a column name in parentheses (whose
+        // case is kept, like any column named like a keyword).
         let out = format(
             "create table t (begin int, x int);\nselect 1;\nend;",
             Postgres,
@@ -910,7 +1124,7 @@ mod tests {
         );
         assert_eq!(
             out.text,
-            "CREATE TABLE t (BEGIN int, x int);\n\nSELECT 1;\n\nend;"
+            "CREATE TABLE t (begin int, x int);\n\nSELECT 1;\n\nend;"
         );
         assert_eq!((out.formatted, out.skipped), (2, 1));
         // A body that never ends is not merged: what follows is still laid

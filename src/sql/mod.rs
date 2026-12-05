@@ -2,6 +2,7 @@
 //! "run statement under cursor".
 
 pub mod complete;
+pub(crate) mod keywords;
 mod lexer;
 pub mod safety;
 mod statement;
