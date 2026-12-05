@@ -177,25 +177,49 @@ fn new_instance() -> u64 {
     NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Whether `c` is an invisible direction or formatting character that the
-/// editor draws as a visible one-cell mark (`·`) instead of letting it
-/// reorder or hide SQL text ("Trojan Source"):
+/// Whether `c` is an invisible direction, formatting or blank character that
+/// the editor draws as a visible one-cell mark (`·`) instead of letting it
+/// reorder, hide or blank out SQL text ("Trojan Source", spoofing).
 ///
+/// The set is the Unicode general category Cf, minus the Cf characters that
+/// really draw (`U+0600`–`U+0605`, `U+06DD`, `U+070F`, `U+08E2`, `U+110BD`),
+/// plus the line and paragraph separators (the buffer does not split on them
+/// and terminals may break the line) and the blank Hangul fillers:
+///
+/// - `U+00AD` soft hyphen, `U+061C` Arabic letter mark, `U+180E` Mongolian
+///   vowel separator;
+/// - `U+115F`, `U+1160`, `U+3164`, `U+FFA0`: blank Hangul fillers;
 /// - `U+200B`–`U+200F`: zero-width space, (non-)joiners, LRM and RLM;
-/// - `U+202A`–`U+202E`: bidi embeddings, overrides and `PDF`;
-/// - `U+2060`–`U+2064`: word joiner and the invisible math operators;
-/// - `U+2066`–`U+2069`: bidi isolates;
-/// - `U+FEFF`: zero-width no-break space (BOM).
+/// - `U+2028`–`U+202E`: line and paragraph separators, bidi embeddings,
+///   overrides and `PDF`;
+/// - `U+2060`–`U+206F`: word joiner, invisible math operators, bidi isolates
+///   and the deprecated formatting characters;
+/// - `U+FEFF` (BOM), `U+FFF9`–`U+FFFB` (interlinear annotation);
+/// - `U+1D173`–`U+1D17A` (musical formatting), `U+E0001` and
+///   `U+E0020`–`U+E007F` (tags).
+///
+/// Variation selectors (`U+FE00`–`U+FE0F`, `U+E0100`–`U+E01EF`) are
+/// combining marks, not in this set: they stay attached to their base.
 ///
 /// The text itself is never changed, only how it is drawn.
 pub fn is_invisible_format(c: char) -> bool {
     matches!(
         c,
-        '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
             | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
     )
 }
 

@@ -649,11 +649,20 @@ refaz os avisos.
 - Um caractere de largura zero (marca combinante, `U+0300`–`U+036F` e afins) é
   desenhado na célula do caractere anterior. Hoje ele some. O cursor sobre uma
   marca combinante aparece na célula da letra.
-- Caracteres de direção e formatação invisíveis (`U+200B`–`U+200F`,
-  `U+202A`–`U+202E`, `U+2060`–`U+2064`, `U+2066`–`U+2069`, `U+FEFF`) aparecem
-  como um marcador visível (`·` com o estilo `dim`, uma célula). Assim não podem
-  reordenar nem esconder texto do SQL ("Trojan Source"). Os controles C0 e C1
-  seguem a regra de hoje.
+- Caracteres invisíveis aparecem como um marcador visível (`·` com o estilo
+  `dim`, uma célula). Assim não podem reordenar, esconder nem apagar texto do
+  SQL ("Trojan Source"). O conjunto é a categoria Unicode Cf, menos os Cf que
+  desenham de verdade (`U+0600`–`U+0605`, `U+06DD`, `U+070F`, `U+08E2`,
+  `U+110BD`), mais os separadores de linha e parágrafo (`U+2028`, `U+2029`) e
+  os preenchimentos Hangul em branco (`U+115F`, `U+1160`, `U+3164`, `U+FFA0`):
+  `U+00AD`, `U+061C`, `U+115F`, `U+1160`, `U+180E`, `U+200B`–`U+200F`,
+  `U+2028`–`U+202E`, `U+2060`–`U+206F`, `U+3164`, `U+FEFF`, `U+FFA0`,
+  `U+FFF9`–`U+FFFB`, `U+1D173`–`U+1D17A`, `U+E0001`, `U+E0020`–`U+E007F`.
+  Seletores de variação (`U+FE00`–`U+FE0F`, `U+E0100`–`U+E01EF`) são marcas
+  combinantes e ficam presos à base. Uma marca de largura zero sem base
+  desenhada (início da linha, depois de tab, controle ou `·`, ou base cortada
+  pela rolagem horizontal) não é desenhada. Os controles C0 e C1 seguem a
+  regra de hoje.
 - O texto nunca muda: é só desenho. O movimento do cursor continua por
   caractere (não-objetivo em §3). Copiar copia os caracteres reais.
 
