@@ -130,6 +130,8 @@ pub struct App {
     next_session: SessionId,
     next_run: u64,
     theme: Theme,
+    /// The effective key bindings (defaults plus `[keys]`).
+    bindings: keys::Bindings,
     hint: String,
     tabs: Tabs,
     vis: Visibility,
@@ -364,6 +366,13 @@ impl App {
             startup.push((w, MessageLevel::Warning));
         }
 
+        let (bindings, key_warnings) = keys::Bindings::build(&settings.keys, settings.keymap);
+        for w in key_warnings {
+            startup.push((w, MessageLevel::Warning));
+        }
+        let mut vim = VimShared::default();
+        vim.set_leader_keys(bindings.leader());
+
         let tabs = Tabs::with_defaults(settings.editor.clone());
         let mut app = App {
             rt,
@@ -375,7 +384,8 @@ impl App {
             next_session: 0,
             next_run: 0,
             theme,
-            hint: keys::status_hint(),
+            hint: bindings.status_hint(),
+            bindings,
             tabs,
             vis: Visibility::default(),
             focus: Focus::Editor,
@@ -429,7 +439,7 @@ impl App {
             verify_then_store: HashMap::new(),
             area: Rect::new(0, 0, layout::MIN_WIDTH, layout::MIN_HEIGHT),
             keymap: settings.keymap,
-            vim: VimShared::default(),
+            vim,
             nav_keys: nav::NavKeys::default(),
             search_budget: crate::result::SEARCH_BUDGET,
             tx_wait: None,
@@ -708,6 +718,11 @@ impl App {
         &self.output
     }
 
+    /// The effective key bindings (the defaults with `[keys]` applied).
+    pub fn bindings(&self) -> &keys::Bindings {
+        &self.bindings
+    }
+
     /// The status-bar message, if any.
     pub fn status_message(&self) -> Option<(&str, MessageLevel)> {
         self.status.as_ref().map(|(m, l)| (m.as_str(), *l))
@@ -825,7 +840,7 @@ impl App {
         // ignores it (`Esc` declines).
         if self.ssh_question_of_active_tab() {
             let cx = self.key_context();
-            if keys::action_for(&k, cx) == Some(Action::Cancel) {
+            if self.bindings.action_for(&k, cx) == Some(Action::Cancel) {
                 self.nav_keys.reset();
                 self.with_base_modal(App::cancel);
                 return Control::Continue;
@@ -835,7 +850,11 @@ impl App {
             self.nav_keys.reset();
             let outcome = m.handle_key(k, self.store.connections.len());
             if let Modal::Help { scroll, vim } = m {
-                *scroll = (*scroll).min(crate::ui::modal::help_max_scroll(self.area, *vim));
+                *scroll = (*scroll).min(crate::ui::modal::help_max_scroll(
+                    self.area,
+                    *vim,
+                    &self.bindings,
+                ));
             }
             return self.on_modal_outcome(outcome);
         }
@@ -866,7 +885,7 @@ impl App {
         // Then the action table: every global shortcut works in any vim
         // mode or pending state, insert included.
         let cx = self.key_context();
-        if let Some(a) = keys::action_for(&k, cx) {
+        if let Some(a) = self.bindings.action_for(&k, cx) {
             self.nav_keys.reset();
             return self.dispatch(a);
         }

@@ -9,6 +9,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, StatefulWidget, Widget};
 
+use crate::app::keys::{Action, Bindings};
 use crate::db::types::Value;
 use crate::fuzzy::fold;
 use crate::i18n::{tr, trf, Msg};
@@ -37,6 +38,8 @@ pub struct ResultPanel<'a> {
     pub theme: &'a Theme,
     /// Whether the panel has focus.
     pub focused: bool,
+    /// The key bindings (the hint and the plan's footer name keys).
+    pub bindings: &'a Bindings,
 }
 
 /// Number of data rows visible in a panel of `area` showing `results`
@@ -193,7 +196,10 @@ impl Widget for ResultPanel<'_> {
             buf.set_stringn(
                 inner.x,
                 inner.y,
-                tr(Msg::ResultHint),
+                trf(
+                    Msg::ResultHint,
+                    &[("key", &self.bindings.key_hint(Action::Run))],
+                ),
                 inner.width as usize,
                 Style::default().fg(t.dim),
             );
@@ -210,7 +216,11 @@ impl Widget for ResultPanel<'_> {
         if let Some(tab) = self.results.active_mut() {
             if let Some(plan) = tab.plan.as_deref_mut() {
                 // The plan takes the grid's place.
-                PlanView { theme: t }.render(inner, buf, plan);
+                PlanView {
+                    theme: t,
+                    bindings: self.bindings,
+                }
+                .render(inner, buf, plan);
                 return;
             }
             let search = tab.search.as_ref().filter(|s| !s.text.is_empty());
@@ -348,6 +358,7 @@ mod tests {
                     results,
                     theme: &theme,
                     focused: true,
+                    bindings: &Bindings::defaults(),
                 },
                 f.area(),
             )

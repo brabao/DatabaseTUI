@@ -3040,3 +3040,38 @@ fn format_dot_repeat() {
     let (got, _, _) = run("|a b c d", "dw=<Esc>.");
     assert_eq!(got, "|c d");
 }
+
+#[test]
+fn custom_leader_keys() {
+    let mut sh = VimShared::default();
+    sh.set_leader_keys(LeaderKeys {
+        leader: ',',
+        run: 'x',
+        explain: 'q',
+        ..LeaderKeys::default()
+    });
+    // `,x` runs, `,q` explains, `,E` and `,f` keep their defaults; the old
+    // keys after the leader do nothing.
+    let (_, _, out) = run_with(&mut sh, "|ab", ",x");
+    assert_eq!(out.last(), Some(&VimOutcome::Run));
+    let (_, _, out) = run_with(&mut sh, "|ab", "vl,q");
+    assert_eq!(out.last(), Some(&VimOutcome::Explain { analyze: false }));
+    let (_, _, out) = run_with(&mut sh, "|ab", ",E");
+    assert_eq!(out.last(), Some(&VimOutcome::Explain { analyze: true }));
+    let (got, _, out) = run_with(&mut sh, "|ab", ",r");
+    assert_eq!(
+        (got.as_str(), out.last()),
+        ("|ab", Some(&VimOutcome::Handled))
+    );
+    // The space is `l` now, also as an operator's motion; `,` no longer
+    // repeats a find.
+    let (got, _, _) = run_with(&mut sh, "|abc", "<Space>");
+    assert_eq!(got, "a|bc");
+    let (got, _, _) = run_with(&mut sh, "|abc", "d<Space>");
+    assert_eq!(got, "|bc");
+    let (got, _, _) = run_with(&mut sh, "|a.b.c", "f.,x");
+    assert_eq!(got, "a|.b.c");
+    // With an operator pending the leader char is the motion it always was.
+    let (got, _, _) = run_with(&mut sh, "a.b.|c", "F.;d,");
+    assert_eq!(got, "a|c");
+}

@@ -9,7 +9,7 @@ pub mod fake_session;
 pub mod net;
 pub mod ssh_server;
 
-use databasetui::app::keys::{Chord, BINDINGS, COMPLETION_HELP, VIM_HELP};
+use databasetui::app::keys::{Chord, COMPLETION_HELP, DEFAULT_BINDINGS, VIM_HELP};
 use databasetui::app::nav::NAV_HELP;
 use databasetui::i18n::tr;
 
@@ -52,7 +52,7 @@ pub fn check(readme: &str) {
             "no README row for {title:?} with keys {labels:?}"
         );
     };
-    for b in BINDINGS {
+    for b in DEFAULT_BINDINGS {
         let labels: Vec<String> = b.chords.iter().map(Chord::label).collect();
         // The README mirrors the help, where related actions share a row.
         find(tr(b.action.help_title()), &labels);
@@ -64,4 +64,68 @@ pub fn check(readme: &str) {
         let labels: Vec<String> = keys.split(" / ").map(str::to_string).collect();
         find(tr(*msg), &labels);
     }
+}
+
+/// The `(table, name, action)` rows of the three-column tables in the
+/// README section headed `heading`, backticks stripped.
+fn name_rows(readme: &str, heading: &str) -> Vec<(String, String, String)> {
+    let start = readme
+        .lines()
+        .position(|l| l == heading)
+        .unwrap_or_else(|| panic!("no {heading:?} section"));
+    readme
+        .lines()
+        .skip(start + 1)
+        .take_while(|l| !l.starts_with("## ") && !l.starts_with("### "))
+        .filter(|l| l.starts_with('|') && !l.starts_with("|---"))
+        .filter_map(|l| {
+            let cells: Vec<String> = l
+                .trim()
+                .trim_matches('|')
+                .split('|')
+                .map(|c| c.trim().replace('`', ""))
+                .collect();
+            let [table, name, action] = &cells[..] else {
+                return None;
+            };
+            Some((table.clone(), name.clone(), action.clone()))
+        })
+        .skip(1) // the header row
+        .collect()
+}
+
+/// The README's "Remapping keys" section lists every configurable name
+/// with its table (and, for an action, its title), and nothing else.
+pub fn check_action_names(readme: &str, heading: &str) {
+    use databasetui::app::keys::{Action, KeyTable, VIM_KEY_NAMES};
+    let rows = name_rows(readme, heading);
+    let mut want: Vec<(String, String)> = Vec::new();
+    for a in Action::ALL {
+        for t in a.config_tables() {
+            let table = format!("[{}]", t.name());
+            let row = rows
+                .iter()
+                .find(|(rt, rn, _)| *rt == table && rn == a.config_name())
+                .unwrap_or_else(|| panic!("no row for {table} {}", a.config_name()));
+            assert_eq!(row.2, tr(a.title()), "{table} {}", a.config_name());
+            want.push((table, a.config_name().to_string()));
+        }
+    }
+    for n in VIM_KEY_NAMES {
+        want.push((format!("[{}]", KeyTable::Vim.name()), n.to_string()));
+    }
+    let got: Vec<(String, String)> = rows
+        .iter()
+        .map(|(t, n, _)| (t.clone(), n.clone()))
+        .collect();
+    for w in &want {
+        assert!(got.contains(w), "{w:?} missing from the README");
+    }
+    for g in &got {
+        assert!(
+            want.contains(g),
+            "{g:?} in the README is not a configurable name"
+        );
+    }
+    assert_eq!(got.len(), want.len(), "a name is listed twice");
 }

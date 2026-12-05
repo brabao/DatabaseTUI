@@ -108,7 +108,7 @@ pub enum Msg {
     ResultTimed,
     /// Result panel title when nothing has run yet.
     ResultTitleEmpty,
-    /// Hint shown in the result panel before any query runs.
+    /// Hint shown in the result panel before any query runs; arg `key`.
     ResultHint,
     /// Prefix of an error message in the result panel.
     ResultErrorPrefix,
@@ -416,6 +416,41 @@ pub enum Msg {
     ThemeUnknownKey,
     /// Invalid color in `[theme]`; args `key`, `value`.
     ThemeBadColor,
+    /// A `[keys]` table that is not a table; arg `table`.
+    KeysNotATable,
+    /// An unknown table under `[keys]`; arg `table`.
+    KeysUnknownTable,
+    /// An unknown action in a `[keys]` table; args `name`, `table`.
+    KeysUnknownAction,
+    /// A key that cannot be used; args `key`, `table`, `name`, `why`.
+    KeysBadKey,
+    /// A user key already taken; args `key`, `other`, `table`, `name`.
+    KeysConflict,
+    /// A user key hides a vim command; args `key`, `table`, `name`.
+    KeysVimShadow,
+    /// Why a key cannot be read: nothing to read.
+    KeyWhyEmpty,
+    /// Why a key cannot be read: unknown modifier; arg `name`.
+    KeyWhyUnknownModifier,
+    /// Why a key cannot be read: repeated modifier; arg `name`.
+    KeyWhyRepeatedModifier,
+    /// Why a key cannot be read: unknown key name; arg `name`.
+    KeyWhyUnknownKey,
+    /// Why a key cannot be read: `Shift+` on a symbol.
+    KeyWhyShiftSymbol,
+    /// Why an entry cannot be used: the same key twice.
+    KeyWhyRepeated,
+    /// Why an entry cannot be used: neither a key nor a list of keys.
+    KeyWhyNotAKey,
+    /// Why an entry cannot be used: `[keys.vim]` takes one key.
+    KeyWhyOneKey,
+    /// Why a leader cannot be used: it must be a plain character.
+    KeyWhyLeaderPlain,
+    /// Why a key after the leader cannot be used: it must be a plain
+    /// character.
+    KeyWhyLeaderChar,
+    /// Help note: `[keys]` keys without Ctrl/Alt work outside the editor.
+    HelpTextKeysNote,
     /// A copy was too big for OSC 52 and no system clipboard is in use.
     ClipboardTooLarge,
     /// Key help (Result): copy the selection.
@@ -998,7 +1033,7 @@ pub enum Msg {
     PlanTitle,
     /// Output summary of an explained statement.
     OutputPlan,
-    /// Status: the statement to explain is already an EXPLAIN.
+    /// Status: the statement to explain is already an EXPLAIN; arg `key`.
     AlreadyExplain,
     /// Title of the EXPLAIN ANALYZE confirmation.
     AnalyzeTitle,
@@ -1031,9 +1066,9 @@ pub enum Msg {
     PlanColTime,
     /// Plan column: the node's own share of the plan.
     PlanColShare,
-    /// Plan tab: the keys under the tree.
+    /// Plan tab: the keys under the tree; args `raw`, `details`, `copy`.
     PlanFooter,
-    /// Plan tab: the keys under a plan that has no tree.
+    /// Plan tab: the keys under a plan that has no tree; arg `copy`.
     PlanFooterRaw,
     /// Plan note: the database does not measure the plan.
     PlanNoteNoAnalyze,
@@ -1104,8 +1139,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::ResultDone) => "Concluído",
         (Locale::En | Locale::PtBr, Msg::ResultTimed) => "{title} · {ms} ms",
         (Locale::En | Locale::PtBr, Msg::ResultTitleEmpty) => "Result",
-        (Locale::En, Msg::ResultHint) => "No result yet. Press F5 to run.",
-        (Locale::PtBr, Msg::ResultHint) => "Sem resultado. Tecle F5 para executar.",
+        (Locale::En, Msg::ResultHint) => "No result yet. Press {key} to run.",
+        (Locale::PtBr, Msg::ResultHint) => "Sem resultado. Tecle {key} para executar.",
         (Locale::En, Msg::OutputTitle) => "Output",
         (Locale::PtBr, Msg::OutputTitle) => "Saída",
         (Locale::En, Msg::OutputEmpty) => "No queries executed yet.",
@@ -1503,6 +1538,64 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         }
         (Locale::PtBr, Msg::ThemeBadColor) => {
             "[theme] {key} = {value} não é uma cor (use \"#rrggbb\" ou 0 a 255); usando o padrão"
+        }
+        (Locale::En, Msg::KeysNotATable) => "[keys]: [{table}] must be a table; ignored",
+        (Locale::PtBr, Msg::KeysNotATable) => "[keys]: [{table}] tem de ser uma tabela; ignorada",
+        (Locale::En, Msg::KeysUnknownTable) => "[keys]: unknown table [{table}]",
+        (Locale::PtBr, Msg::KeysUnknownTable) => "[keys]: tabela desconhecida [{table}]",
+        (Locale::En, Msg::KeysUnknownAction) => "[keys]: unknown action \"{name}\" in [{table}]",
+        (Locale::PtBr, Msg::KeysUnknownAction) => {
+            "[keys]: ação desconhecida \"{name}\" em [{table}]"
+        }
+        (Locale::En, Msg::KeysBadKey) => "[keys]: invalid key \"{key}\" in {table}.{name}: {why}",
+        (Locale::PtBr, Msg::KeysBadKey) => {
+            "[keys]: tecla inválida \"{key}\" em {table}.{name}: {why}"
+        }
+        (Locale::En, Msg::KeysConflict) => {
+            "[keys]: {key} is already {other}; {table}.{name} keeps its default (remap {other} too)"
+        }
+        (Locale::PtBr, Msg::KeysConflict) => {
+            "[keys]: {key} já é de {other}; {table}.{name} ficou com o padrão (remapeie {other} também)"
+        }
+        (Locale::En, Msg::KeysVimShadow) => {
+            "[keys]: {key} in {table}.{name} hides the vim command"
+        }
+        (Locale::PtBr, Msg::KeysVimShadow) => {
+            "[keys]: {key} em {table}.{name} esconde o comando do vim"
+        }
+        (Locale::En, Msg::KeyWhyEmpty) => "no key",
+        (Locale::PtBr, Msg::KeyWhyEmpty) => "falta a tecla",
+        (Locale::En, Msg::KeyWhyUnknownModifier) => "unknown modifier {name}",
+        (Locale::PtBr, Msg::KeyWhyUnknownModifier) => "modificador desconhecido {name}",
+        (Locale::En, Msg::KeyWhyRepeatedModifier) => "{name} repeated",
+        (Locale::PtBr, Msg::KeyWhyRepeatedModifier) => "{name} repetido",
+        (Locale::En, Msg::KeyWhyUnknownKey) => "unknown key {name}",
+        (Locale::PtBr, Msg::KeyWhyUnknownKey) => "tecla desconhecida {name}",
+        (Locale::En, Msg::KeyWhyShiftSymbol) => {
+            "Shift+ goes with letters and named keys; write the symbol itself"
+        }
+        (Locale::PtBr, Msg::KeyWhyShiftSymbol) => {
+            "Shift+ vale com letras e teclas com nome; escreva o próprio símbolo"
+        }
+        (Locale::En, Msg::KeyWhyRepeated) => "the same key twice",
+        (Locale::PtBr, Msg::KeyWhyRepeated) => "a mesma tecla duas vezes",
+        (Locale::En, Msg::KeyWhyNotAKey) => "not a key or a list of keys",
+        (Locale::PtBr, Msg::KeyWhyNotAKey) => "não é uma tecla nem uma lista de teclas",
+        (Locale::En, Msg::KeyWhyOneKey) => "takes exactly one key",
+        (Locale::PtBr, Msg::KeyWhyOneKey) => "leva exatamente uma tecla",
+        (Locale::En, Msg::KeyWhyLeaderPlain) => "the leader is one character without Ctrl/Alt",
+        (Locale::PtBr, Msg::KeyWhyLeaderPlain) => "a leader é um caractere sem Ctrl/Alt",
+        (Locale::En, Msg::KeyWhyLeaderChar) => {
+            "the key after the leader is one character without Ctrl/Alt"
+        }
+        (Locale::PtBr, Msg::KeyWhyLeaderChar) => {
+            "a tecla depois da leader é um caractere sem Ctrl/Alt"
+        }
+        (Locale::En, Msg::HelpTextKeysNote) => {
+            "Your keys without Ctrl/Alt work only outside the editor."
+        }
+        (Locale::PtBr, Msg::HelpTextKeysNote) => {
+            "Suas teclas sem Ctrl/Alt valem só fora do editor."
         }
         (Locale::En, Msg::ClipboardTooLarge) => {
             "Too large for the terminal clipboard (OSC 52); use export"
@@ -2096,8 +2189,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::En | Locale::PtBr, Msg::PlanTitle) => "Plan",
         (Locale::En, Msg::OutputPlan) => "plan",
         (Locale::PtBr, Msg::OutputPlan) => "plano",
-        (Locale::En, Msg::AlreadyExplain) => "the statement is already an EXPLAIN; run it with F5",
-        (Locale::PtBr, Msg::AlreadyExplain) => "o statement já é um EXPLAIN; rode com F5",
+        (Locale::En, Msg::AlreadyExplain) => "the statement is already an EXPLAIN; run it with {key}",
+        (Locale::PtBr, Msg::AlreadyExplain) => "o statement já é um EXPLAIN; rode com {key}",
         (Locale::En | Locale::PtBr, Msg::AnalyzeTitle) => "EXPLAIN ANALYZE",
         (Locale::En, Msg::AnalyzeConfirm) => {
             "These statements will really run and be undone at the end:"
@@ -2131,10 +2224,10 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::En, Msg::PlanColTime) => "Time",
         (Locale::PtBr, Msg::PlanColTime) => "Tempo",
         (Locale::En | Locale::PtBr, Msg::PlanColShare) => "%",
-        (Locale::En, Msg::PlanFooterRaw) => "[y] copy",
-        (Locale::PtBr, Msg::PlanFooterRaw) => "[y] copiar",
-        (Locale::En, Msg::PlanFooter) => "[r] text  [v] details  [y] copy",
-        (Locale::PtBr, Msg::PlanFooter) => "[r] texto  [v] detalhes  [y] copiar",
+        (Locale::En, Msg::PlanFooterRaw) => "{copy} copy",
+        (Locale::PtBr, Msg::PlanFooterRaw) => "{copy} copiar",
+        (Locale::En, Msg::PlanFooter) => "{raw} text  {details} details  {copy} copy",
+        (Locale::PtBr, Msg::PlanFooter) => "{raw} texto  {details} detalhes  {copy} copiar",
         (Locale::En, Msg::PlanNoteNoAnalyze) => "the database does not measure the plan (no ANALYZE)",
         (Locale::PtBr, Msg::PlanNoteNoAnalyze) => "o banco não mede o plano (sem ANALYZE)",
         (Locale::En, Msg::PlanNoteNoTree) => "no tree for this statement: text only",

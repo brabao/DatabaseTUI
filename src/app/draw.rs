@@ -289,6 +289,7 @@ impl App {
                         results: &mut tab.results,
                         theme,
                         focused: bottom_focused,
+                        bindings: &self.bindings,
                     },
                     a,
                 ),
@@ -307,7 +308,7 @@ impl App {
         let active = self.tabs.active();
         let hint = if active.connecting {
             let via = active.connecting_via.as_deref();
-            connecting = format!("{}  {}", super::keys::connecting_hint(via), self.hint);
+            connecting = format!("{}  {}", self.bindings.connecting_hint(via), self.hint);
             connecting.as_str()
         } else {
             self.hint.as_str()
@@ -327,6 +328,7 @@ impl App {
                 modal: m,
                 connections: &self.store.connections,
                 theme,
+                bindings: &self.bindings,
             };
             let cursor = view.cursor(area);
             f.render_widget(view, area);
