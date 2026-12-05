@@ -505,3 +505,169 @@ fn editor_click_focuses_and_wheel_scrolls_the_view() {
     assert_eq!(t.app.tabs().active().buffer.cursor().line, line);
     assert_eq!(t.app.focus(), Focus::Editor);
 }
+
+/// Sends `n` history entries, the last one with `last` as its SQL.
+fn fill_output(t: &mut TestApp, n: i64, last: &str) {
+    for i in 0..n - 1 {
+        t.send(AppEvent::History(history(i, &format!("select {i}"))));
+    }
+    t.send(AppEvent::History(history(n - 1, last)));
+}
+
+#[test]
+fn files_shrink_after_collapse_keeps_rows_visible() {
+    let mut t = TestApp::new().restart(|p| {
+        for (dir, n) in [("adir", 30), ("zdir", 3)] {
+            let d = p.workspace_dir.join(dir);
+            std::fs::create_dir(&d).unwrap();
+            for i in 0..n {
+                std::fs::write(d.join(format!("{dir}-{i:02}.sql")), "select 1;\n").unwrap();
+            }
+        }
+    });
+    t.screen();
+    // Expand zdir (the second folder), then adir above it.
+    let (mx, my) = t.find_on_screen("▸");
+    t.click(mx, my + 1);
+    t.screen();
+    t.click(mx, my);
+    t.screen();
+    // The last row selected: the list is scrolled to its end.
+    t.plain(KeyCode::End);
+    t.screen();
+    let files = rects(&t).files.unwrap();
+    let (zx, zy) = t.find_on_screen("zdir");
+    // A click on the `▾` of zdir collapses it while the list is scrolled.
+    t.click(zx - 2, zy);
+    let screen = t.screen();
+    let rows = (files.y + 1..files.y + files.height - 1)
+        .filter(|&y| {
+            line_text(&screen, y).contains(".sql") || line_text(&screen, y).contains("dir")
+        })
+        .count();
+    assert_eq!(rows, usize::from(files.height) - 2, "{screen}");
+}
+
+/// The first `select ...` entry the dock shows.
+fn first_visible(screen: &str, dock: Rect) -> String {
+    let l = screen.lines().nth(usize::from(dock.y) + 1).unwrap();
+    let at = l.find("select").unwrap();
+    l[at..]
+        .split_whitespace()
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The text of line `y` of `screen`.
+fn line_text(screen: &str, y: u16) -> String {
+    screen.lines().nth(usize::from(y)).unwrap().to_string()
+}
+
+#[test]
+fn keyboard_scrolling_is_sticky() {
+    let mut t = app();
+    fill_output(&mut t, 30, "select last");
+    t.plain(KeyCode::F(4));
+    t.click(60, 30);
+    t.screen();
+    let dock = rects(&t).bottom.unwrap();
+    let h = usize::from(dock.height) - 2;
+    // Down past the window scrolls it at the bottom edge only.
+    for _ in 0..h + 3 {
+        t.plain(KeyCode::Down);
+        t.screen();
+    }
+    let selected = t.app.output().selected;
+    assert_eq!(selected, h + 3);
+    let top = first_visible(&t.screen(), dock);
+    // Up moves the highlight inside the window: the rows stay put.
+    t.plain(KeyCode::Up);
+    t.plain(KeyCode::Up);
+    assert_eq!(t.app.output().selected, selected - 2);
+    assert_eq!(first_visible(&t.screen(), dock), top);
+    // At the top edge it scrolls.
+    for _ in 0..h {
+        t.plain(KeyCode::Up);
+        t.screen();
+    }
+    assert_ne!(first_visible(&t.screen(), dock), top);
+}
+
+#[test]
+fn click_in_a_scrolled_list_does_not_shift_it() {
+    let mut t = app();
+    fill_output(&mut t, 30, "select last");
+    t.plain(KeyCode::F(4));
+    t.screen();
+    for _ in 0..8 {
+        t.wheel(60, 30, false);
+        t.screen();
+    }
+    let dock = rects(&t).bottom.unwrap();
+    let screen = t.screen();
+    let top = first_visible(&screen, dock);
+    assert_ne!(top, "select last");
+    let y = dock.y + 3;
+    let clicked = line_text(&screen, y);
+    t.click(60, y);
+    let after = t.screen();
+    assert_eq!(first_visible(&after, dock), top);
+    let sql = t.app.output().visible()[t.app.output().selected]
+        .sql
+        .clone();
+    assert!(clicked.contains(&sql), "{clicked:?} / {sql}");
+}
+
+#[test]
+fn long_output_search_keeps_the_left_title() {
+    let mut t = TestApp::new();
+    t.screen_sized(120, 30);
+    t.plain(KeyCode::F(4));
+    fill_output(&mut t, 3, "select 1");
+    t.plain(KeyCode::Char('/'));
+    t.type_str("short");
+    let screen = t.screen_sized(120, 30);
+    // With room for both, the dock's tab titles are on the border.
+    assert!(screen.contains("Result │"), "{screen}");
+    let long =
+        "a-very-long-search-text-that-fills-the-whole-border-line-of-the-dock-panel-and-more";
+    t.type_str(long);
+    let screen = t.screen_sized(120, 30);
+    let top = screen
+        .lines()
+        .find(|l| l.contains("· /short"))
+        .unwrap_or_else(|| panic!("{screen}"));
+    // The title is cut by the border only, not overdrawn by the tab titles.
+    assert!(top.contains("· /shorta-very-long-search-text"), "{top:?}");
+    assert!(!top.contains("Result │"), "{top:?}");
+}
+
+#[test]
+fn middle_click_on_a_non_tab_and_right_click_do_nothing() {
+    let mut t = app();
+    t.screen();
+    let tabs = t.app.tabs().len();
+    let focus = t.app.focus();
+    let n = t.app.output().entries.len();
+    t.middle_click(60, 30);
+    t.middle_click(5, 20);
+    assert_eq!(t.app.tabs().len(), tabs);
+    assert_eq!(t.app.focus(), focus);
+    t.screen();
+    t.click_button(
+        crossterm::event::MouseButton::Right,
+        5,
+        20,
+        KeyModifiers::NONE,
+    );
+    t.click_button(
+        crossterm::event::MouseButton::Right,
+        60,
+        30,
+        KeyModifiers::NONE,
+    );
+    assert_eq!(t.app.focus(), focus);
+    assert_eq!(t.app.tabs().len(), tabs);
+    assert_eq!(t.app.output().entries.len(), n);
+}

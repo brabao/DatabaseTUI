@@ -415,7 +415,7 @@ impl Widget for FilesPanel<'_> {
         }
         let h = inner.height as usize;
         let mut hits = self.hits;
-        let offset = follow(s.top.get(), s.selected, h);
+        let offset = follow(s.top.get(), s.selected, h, s.entries.len());
         s.top.set(offset);
         for (row, (i, e)) in s
             .entries

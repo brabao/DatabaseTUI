@@ -877,7 +877,7 @@ impl Widget for DbTreePanel<'_> {
         let selected = s.selected_index(self.cache);
         let h = inner.height as usize;
         let mut hits = self.hits;
-        let offset = follow(s.top.get(), selected, h);
+        let offset = follow(s.top.get(), selected, h, rows.len());
         s.top.set(offset);
         for (y, (i, r)) in rows.iter().enumerate().skip(offset).take(h).enumerate() {
             let marker = match (r.expandable, r.expanded) {

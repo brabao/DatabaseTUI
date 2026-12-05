@@ -437,6 +437,15 @@ fn draw_bottom_titles(
     // One border cell is left after the titles (the corner).
     let mut x = dock.right().saturating_sub(total + 1);
     let y = dock.y;
+    // The panel drew its own title on the left; the titles are drawn only
+    // where they leave it whole (one border cell between them).
+    let left_end = (dock.x + 1..dock.right().saturating_sub(1))
+        .rev()
+        .find(|&cx| f.buffer_mut()[(cx, y)].symbol() != "─")
+        .map_or(dock.x + 1, |cx| cx + 1);
+    if left_end + 1 > x {
+        return;
+    }
     f.buffer_mut().set_string(x, y, " ", Style::default());
     x += 1;
     for (i, (tab, text)) in tabs.iter().enumerate() {
