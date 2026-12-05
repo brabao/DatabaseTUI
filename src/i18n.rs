@@ -586,6 +586,9 @@ pub enum Msg {
     WsExists,
     /// Workspace error: file is not UTF-8.
     WsNotUtf8,
+    /// Workspace error: a rename failed and could not be undone; args `msg`
+    /// and `path` (where the file was left).
+    WsRenameNotUndone,
     /// Workspace error: I/O failure; arg `msg`.
     WsIo,
     /// Key hint of a confirmation dialog.
@@ -1807,6 +1810,12 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::WsExists) => "Já existe",
         (Locale::En, Msg::WsNotUtf8) => "File is not valid UTF-8",
         (Locale::PtBr, Msg::WsNotUtf8) => "O arquivo não é UTF-8 válido",
+        (Locale::En, Msg::WsRenameNotUndone) => {
+            "Rename failed ({msg}) and could not be undone; the file is at {path}"
+        }
+        (Locale::PtBr, Msg::WsRenameNotUndone) => {
+            "A renomeação falhou ({msg}) e não pôde ser desfeita; o arquivo está em {path}"
+        }
         (Locale::En, Msg::WsIo) => "I/O error: {msg}",
         (Locale::PtBr, Msg::WsIo) => "Erro de E/S: {msg}",
         (Locale::En, Msg::ConfirmHint) => "Enter confirm · Esc cancel",
