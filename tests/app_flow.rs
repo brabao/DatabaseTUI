@@ -1866,6 +1866,29 @@ fn startup_recovers_the_draft_of_an_unread_file_tab() {
 }
 
 #[test]
+fn draft_recovery_keeps_the_active_tab_when_an_earlier_one_closes() {
+    let t = TestApp::new();
+    let t = t.restart_unfinished(|p| {
+        // `a.sql` is a file the session can open but not read (not UTF-8):
+        // its draft makes recovery read it, which closes its tab.
+        std::fs::write(p.workspace_dir.join("a.sql"), [0xff, 0xfe, 0x00]).unwrap();
+        std::fs::write(p.workspace_dir.join("b.sql"), "select 2;\n").unwrap();
+        std::fs::write(
+            p.data_dir.join("session.toml"),
+            "version = 1\nactive = 2\n\
+             [[tabs]]\nkey = \"tk1\"\nfile = \"a.sql\"\ntitle = \"a.sql\"\ncursor = [0, 0]\n\
+             [[tabs]]\nkey = \"tk2\"\nfile = \"b.sql\"\ntitle = \"b.sql\"\ncursor = [0, 0]\n\
+             [[tabs]]\nkey = \"tk3\"\ntitle = \"console-1\"\ntext = \"x\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(p.data_dir.join("drafts")).unwrap();
+        std::fs::write(p.data_dir.join("drafts/tk1.sql"), "select 'draft';\n").unwrap();
+    });
+    assert_eq!(t.app.tabs().active().key, "tk3");
+    assert_eq!(t.app.tabs().active().title, "console-1");
+}
+
+#[test]
 fn startup_closes_a_file_tab_gone_before_it_is_read() {
     let t = TestApp::new();
     let mut t = t.restart_unfinished(|p| {

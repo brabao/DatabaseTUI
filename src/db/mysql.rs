@@ -1209,7 +1209,7 @@ impl MySqlSession {
 
 #[async_trait]
 impl net::ExplainControl for MySqlSession {
-    /// Unlike [`MySqlSession::command`], keeps the cancel flag: a late
+    /// Unlike `MySqlSession::command`, keeps the cancel flag: a late
     /// `KILL QUERY` that hits the undo is then known as the user's.
     async fn internal(&mut self, sql: &str) -> Result<(), DbError> {
         sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
@@ -1246,7 +1246,7 @@ impl Session for MySqlSession {
     /// (MyISAM, MEMORY) are not undone.
     ///
     /// A tree the server cannot build for the statement
-    /// ([`tree_unavailable`]: it ran nothing) is replaced, inside the same
+    /// (`tree_unavailable`: it ran nothing) is replaced, inside the same
     /// wrapper, by `EXPLAIN FORMAT=JSON`: the estimate, never measured
     /// ([`PlanNote::NoAnalyze`] when ANALYZE was asked for).
     ///

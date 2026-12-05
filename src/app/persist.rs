@@ -425,7 +425,9 @@ impl App {
             })
             .collect();
         found.sort();
-        let active = self.tabs.active_index();
+        // Loading a deferred file can close an earlier tab (index shifts):
+        // remember the active tab by id.
+        let active = self.tabs.active().id;
         let mut recovered = 0usize;
         for (key, path) in found {
             let Ok(text) = std::fs::read_to_string(&path) else {
@@ -462,7 +464,10 @@ impl App {
             }
             recovered += 1;
         }
-        self.tabs.set_active(active);
+        let at = self.tabs.iter().position(|t| t.id == active);
+        if let Some(i) = at {
+            self.tabs.set_active(i);
+        }
         if recovered > 0 {
             self.warn(trf(Msg::DraftsRecovered, &[("n", &recovered)]));
         }

@@ -1,8 +1,8 @@
 //! Private key files: which identity files exist, their public keys and
-//! certificates ([`key_files`]), and reading a key, asking for its
-//! passphrase when it is encrypted ([`unlock`]).
+//! certificates (`key_files`), and reading a key, asking for its
+//! passphrase when it is encrypted (`unlock`).
 //!
-//! A passphrase comes from [`Secrets`] when one is stored for that very
+//! A passphrase comes from [`Secrets`](crate::secrets::Secrets) when one is stored for that very
 //! key (owner: its canonical path), else from the user, at most
 //! [`PASSPHRASE_TRIES`] times; a passphrase that decrypts the key is kept
 //! in memory at once.

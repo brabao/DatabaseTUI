@@ -203,7 +203,8 @@ with a heavy profile (`tests/startup_bench.rs`; see CONTRIBUTING). The rules:
   the input.
 - Work above about 1 ms in the heavy profile happens after the first frame, in
   `App::finish_startup` (called by `main` right after it, and by `App::handle` before any
-  event, so nothing ever sees the difference): restored file tabs other than the active one
+  event, so no event sees the unfinished state; only the missing-files and snippets
+  warnings arrive after the first frame): restored file tabs other than the active one
   are opened empty and their files read there, and `snippets.toml` is parsed on a thread
   of its own and taken there. A tab's tokens are lexed when the tab is first drawn, so
   inactive tabs are not lexed at startup; the active tab's are, since the first frame

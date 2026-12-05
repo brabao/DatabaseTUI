@@ -1347,7 +1347,7 @@ impl Bindings {
     /// entry is ignored as a whole, the action keeping its default keys:
     /// an unknown table or action, a key that cannot be read or is
     /// repeated, and a conflict (the same key on two actions whose scopes
-    /// can be active at once; plan decision 4), resolved by [`resolve`]:
+    /// can be active at once; plan decision 4), resolved by `resolve`:
     /// conflicts with another action's default key first (the user's entry
     /// goes), then between two user entries (the later one in table order,
     /// [`KeyTable::ALL`] then [`Action::ALL`], goes). The warnings describe
@@ -1355,7 +1355,7 @@ impl Bindings {
     /// `keymap` vim, a user's global `Ctrl` key the vim keymap also uses;
     /// with the standard keymap, a global key on one of the editor's
     /// editing keys (`Ctrl+Z/Y/X/C/V/A`, `Ctrl+Space`); and a key the
-    /// panels' navigation reads (see [`is_nav_key`]) that works in a panel.
+    /// panels' navigation reads (see `is_nav_key`) that works in a panel.
     pub fn build(keys: &KeySettings, keymap: Keymap) -> (Bindings, Vec<String>) {
         let mut warnings = Vec::new();
         for t in &keys.not_tables {
