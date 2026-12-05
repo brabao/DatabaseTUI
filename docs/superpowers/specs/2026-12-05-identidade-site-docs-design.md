@@ -1,7 +1,7 @@
 # Identidade visual, documentação e site — Design
 
 Data: 2026-12-05
-Status: em revisão.
+Status: aguardando aprovação.
 Base: v0.1.0 publicada; README.md (1553 linhas) e docs/README.pt-BR.md (1578 linhas).
 
 ## 1. Intenção
@@ -204,7 +204,7 @@ idioma pela mesma página). O título de cada página fica no idioma dela.
 
 | Arquivo | Conteúdo (seção do README atual) |
 |---|---|
-| `index.md` | visão geral: o que é, lista de funcionalidades com links |
+| `overview.md` | visão geral: o que é, lista de funcionalidades com links (não `index.md`: `/` e `/pt-BR/` são da página inicial) |
 | `getting-started/installation.md` | Install; Android/Termux (6.4); verificação da proveniência; desinstalar |
 | `getting-started/first-steps.md` | Run; banco de demonstração; primeira consulta; servidores do `compose.yaml` |
 | `guides/connections.md` | Connecting to PostgreSQL, MySQL and MariaDB (TLS, keyring, Test connection) |
@@ -291,7 +291,8 @@ Ordem: logo (wordmark) · frase · selos (CI, release, licença) · GIF principa
 "o que tem" (8–12 linhas, uma por funcionalidade, cada uma com link para a
 página) · instalação (a linha do `curl` e link para a página) · primeiros
 passos (3–5 linhas) · índice da documentação (todas as páginas, link relativo)
-· link para o site · contribuir · licença. Alvo: até ~130 linhas. O
+· link para o site · contribuir (aponta para `CONTRIBUTING.md`, que já tem
+"Build and test") · licença. Alvo: até ~130 linhas. O
 `docs/README.pt-BR.md` é o espelho em português, com links para `docs/pt-BR/`.
 Imagens e links do README são relativos (GitHub e IAs); o link do site é
 absoluto.
@@ -398,11 +399,26 @@ pode agrupar itens pequenos, sem deixar nenhum de fora.
 
 ## 9. Integração contínua e publicação
 
-- Novo workflow `.github/workflows/site.yml`: em PRs que tocam `docs/**`,
-  `site/**`, `assets/**`, `README.md` ou o próprio workflow, faz o build do
-  site (com validação de links). Em push para `main`, faz o build e publica no
-  Pages (`actions/upload-pages-artifact` + `actions/deploy-pages`), com as
-  permissões `pages: write` e `id-token: write` só no job de publicação.
+- **O site acompanha as versões lançadas, não o `main`** (decisão do
+  usuário): o comando de instalação baixa sempre a última versão lançada, e o
+  site descreve só o que dá para instalar.
+- Novo workflow `.github/workflows/site.yml`:
+  - em PRs que tocam `docs/**`, `site/**`, `assets/**`, `README.md` ou o
+    próprio workflow: build do site (com validação de links), sem publicar;
+  - quando uma versão é publicada (`release: published`): build a partir da
+    tag da versão e publicação no Pages (`actions/upload-pages-artifact` +
+    `actions/deploy-pages`), com `pages: write` e `id-token: write` só no job
+    de publicação;
+  - manual (`workflow_dispatch`): publica a referência escolhida na tela do
+    GitHub, para corrigir texto entre versões. `docs/RELEASING.md` explica
+    quando usar: só a partir de um `main` cujo `[Unreleased]` do
+    `CHANGELOG.md` não tenha funcionalidade nova (senão, esperar a próxima
+    versão).
+- A primeira publicação é manual, a partir do `main` logo após o merge deste
+  trabalho (o `main` então é a v0.1.0 + documentação, sem funcionalidade
+  nova).
+- `docs/RELEASING.md` ganha o passo "conferir a publicação do site" depois de
+  publicar a versão.
 - O `ci.yml` do Rust não muda; os novos testes de documentação rodam no
   `cargo test` que ele já executa.
 - `CHANGELOG.md`: entrada em `[Unreleased]` (seção de documentação).
@@ -410,10 +426,10 @@ pode agrupar itens pequenos, sem deixar nenhum de fora.
 **Ações externas (o usuário aprova cada uma antes):**
 
 1. Ativar o GitHub Pages com origem "GitHub Actions" (pela API ou nas
-   configurações). Deve acontecer antes do merge, senão o primeiro deploy em
-   `main` falha.
-2. Preencher o campo "Website" do repositório com a URL do site e, se o
-   usuário quiser, tópicos.
+   configurações) e rodar a primeira publicação manual depois do merge.
+2. Preencher o campo "Website" do repositório com a URL do site, trocar o
+   "About" pela frase principal (sem DataGrip) e, se o usuário quiser,
+   tópicos.
 3. Enviar `social-preview.png` em Settings → General → Social preview. Não há
    API para isso: o usuário faz pelo navegador, com instruções passo a passo.
 4. Merge do PR com rebase quando o CI estiver verde (já autorizado pelo
