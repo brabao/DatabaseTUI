@@ -424,6 +424,31 @@ impl Buffer {
         self.typing_open = false;
     }
 
+    /// The word around `p` (clamped) as `Ctrl+←/→` see words: the run of
+    /// chars of the same class (word chars, or all the others) that holds
+    /// the char at `p`, or the char before it when `p` is at the end of its
+    /// line, kept within that line. `(start, end)`, `end` exclusive; both
+    /// at `p` on an empty line.
+    pub fn word_at(&self, p: Pos) -> (Pos, Pos) {
+        let p = self.clamp(p);
+        let chars: Vec<char> = self.line(p.line).chars().collect();
+        let Some(last) = chars.len().checked_sub(1) else {
+            return (p, p);
+        };
+        let at = p.col.min(last);
+        let class = is_word(chars[at]);
+        let start = chars[..at]
+            .iter()
+            .rposition(|c| is_word(*c) != class)
+            .map_or(0, |i| i + 1);
+        let end = chars[at..]
+            .iter()
+            .position(|c| is_word(*c) != class)
+            .map_or(chars.len(), |i| at + i);
+        let line = p.line;
+        (Pos { line, col: start }, Pos { line, col: end })
+    }
+
     /// The selection as an ordered `(start, end)` pair, if non-empty.
     pub fn selection(&self) -> Option<(Pos, Pos)> {
         let a = self.anchor?;

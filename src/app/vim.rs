@@ -134,7 +134,7 @@ impl App {
     }
 
     /// Carries out what the engine asked of the app for tab `tab_id`.
-    fn vim_outcome(&mut self, tab_id: u64, outcome: VimOutcome) -> Control {
+    pub(super) fn vim_outcome(&mut self, tab_id: u64, outcome: VimOutcome) -> Control {
         match outcome {
             VimOutcome::Handled | VimOutcome::NotHandled => {}
             VimOutcome::Copied(text) => {

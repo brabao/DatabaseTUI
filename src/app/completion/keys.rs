@@ -428,7 +428,7 @@ impl App {
     }
 
     /// Closes tab `tab_id`'s list and drops its auto-open.
-    fn close_list(&mut self, tab_id: u64) {
+    pub(in crate::app) fn close_list(&mut self, tab_id: u64) {
         if let Some(tab) = self.tabs.get_mut(tab_id) {
             tab.completion = None;
             tab.completion_due = None;

@@ -298,6 +298,35 @@ impl TestApp {
         self.mouse_kind(MouseEventKind::Up(MouseButton::Left), x, y, n);
     }
 
+    /// Three left clicks 100 ms apart (the third press is the triple click).
+    pub fn triple_click(&mut self, x: u16, y: u16) {
+        self.double_click(x, y);
+        self.mouse_wait(100);
+        let n = KeyModifiers::NONE;
+        self.mouse_kind(MouseEventKind::Down(MouseButton::Left), x, y, n);
+        self.mouse_wait(20);
+        self.mouse_kind(MouseEventKind::Up(MouseButton::Left), x, y, n);
+    }
+
+    /// Presses at the first point, drags through the others in turn and
+    /// lets go at the last one.
+    pub fn drag_through(&mut self, points: &[(u16, u16)]) {
+        let n = KeyModifiers::NONE;
+        let Some((&first, rest)) = points.split_first() else {
+            return;
+        };
+        self.mouse_wait(1000);
+        self.mouse_kind(MouseEventKind::Down(MouseButton::Left), first.0, first.1, n);
+        let mut last = first;
+        for &p in rest {
+            self.mouse_wait(20);
+            self.mouse_kind(MouseEventKind::Drag(MouseButton::Left), p.0, p.1, n);
+            last = p;
+        }
+        self.mouse_wait(20);
+        self.mouse_kind(MouseEventKind::Up(MouseButton::Left), last.0, last.1, n);
+    }
+
     /// Presses at `from`, drags to `to` and lets go there.
     pub fn drag(&mut self, from: (u16, u16), to: (u16, u16)) {
         let n = KeyModifiers::NONE;

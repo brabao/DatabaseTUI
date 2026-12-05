@@ -489,8 +489,10 @@ fn editor_click_focuses_and_wheel_scrolls_the_view() {
     assert_eq!(t.app.tabs().active().buffer.cursor().line, 59);
     assert!(top > 0);
     // Up: the view scrolls three lines; the cursor goes only as far as the
-    // last line still on screen.
-    t.click(60, 10);
+    // last line still on screen. (A click on the cursor's line keeps it.)
+    let at = cell(&mut t, 59, 0);
+    t.click(at.0, at.1);
+    assert_eq!(t.app.tabs().active().buffer.cursor().line, 59);
     t.wheel(60, 10, true);
     assert_eq!(t.app.tabs().active().view.top_line, top - 3);
     let rows = rects(&t).editor.height as usize - 2;
@@ -670,4 +672,297 @@ fn middle_click_on_a_non_tab_and_right_click_do_nothing() {
     assert_eq!(t.app.focus(), focus);
     assert_eq!(t.app.tabs().len(), tabs);
     assert_eq!(t.app.output().entries.len(), n);
+}
+
+// ---- The editor (design §6.5: both keymaps) ----
+
+/// The screen cell of `(line, col)` in the active editor after drawing it
+/// (ASCII text: one cell per char).
+fn cell(t: &mut TestApp, line: usize, col: usize) -> (u16, u16) {
+    t.screen();
+    let r = rects(t).editor;
+    let tab = t.app.tabs().active();
+    let gutter = tab.buffer.line_count().to_string().len() + 1;
+    let x = usize::from(r.x) + 1 + gutter + col - tab.view.left_col;
+    let y = usize::from(r.y) + 1 + line - tab.view.top_line;
+    (u16::try_from(x).unwrap(), u16::try_from(y).unwrap())
+}
+
+fn cursor(t: &TestApp) -> (usize, usize) {
+    let c = t.app.tabs().active().buffer.cursor();
+    (c.line, c.col)
+}
+
+fn editor_text(t: &TestApp) -> String {
+    t.app.tabs().active().buffer.text()
+}
+
+fn vim_mode(t: &TestApp) -> databasetui::editor::vim::Mode {
+    t.app.tabs().active().vim.mode()
+}
+
+fn vim_selected(t: &TestApp) -> Option<String> {
+    let tab = t.app.tabs().active();
+    tab.vim.selected_text(&tab.buffer)
+}
+
+/// The status bar (the screen's last line).
+fn status_line(t: &mut TestApp) -> String {
+    t.screen().lines().last().unwrap().to_string()
+}
+
+#[test]
+fn editor_standard() {
+    let mut t = app();
+    t.type_str("select a_b, c\nfrom t\nwhere x");
+    // A click moves the cursor and drops the selection.
+    t.key(KeyCode::Home, KeyModifiers::SHIFT);
+    let at = cell(&mut t, 0, 3);
+    t.click(at.0, at.1);
+    assert_eq!(cursor(&t), (0, 3));
+    assert_eq!(t.app.tabs().active().buffer.selection(), None);
+    // After the end of a line: its end.
+    let at = cell(&mut t, 1, 30);
+    t.click(at.0, at.1);
+    assert_eq!(cursor(&t), (1, 6));
+    // `Shift`+click extends.
+    let at = cell(&mut t, 2, 2);
+    t.click_with(at.0, at.1, KeyModifiers::SHIFT);
+    let buf = &t.app.tabs().active().buffer;
+    assert_eq!(buf.selected_text().as_deref(), Some("\nwh"));
+    // Dragging selects from the press to the pointer.
+    let (from, to) = (cell(&mut t, 0, 7), cell(&mut t, 1, 4));
+    t.drag(from, to);
+    let buf = &t.app.tabs().active().buffer;
+    assert_eq!(buf.selected_text().as_deref(), Some("a_b, c\nfrom"));
+    // A double click selects the word, a triple the line.
+    let at = cell(&mut t, 0, 8);
+    t.double_click(at.0, at.1);
+    let buf = &t.app.tabs().active().buffer;
+    assert_eq!(buf.selected_text().as_deref(), Some("a_b"));
+    let at = cell(&mut t, 1, 1);
+    t.triple_click(at.0, at.1);
+    let buf = &t.app.tabs().active().buffer;
+    assert_eq!(buf.selected_text().as_deref(), Some("from t\n"));
+    // The mouse never changes the text.
+    assert_eq!(editor_text(&t), "select a_b, c\nfrom t\nwhere x");
+    assert_eq!(t.app.focus(), Focus::Editor);
+}
+
+#[test]
+fn editor_click_from_another_panel_focuses_and_moves() {
+    let mut t = app();
+    t.type_str("abc\ndef");
+    t.click(5, 20);
+    assert_eq!(t.app.focus(), Focus::Databases);
+    let at = cell(&mut t, 0, 1);
+    t.click(at.0, at.1);
+    assert_eq!(t.app.focus(), Focus::Editor);
+    assert_eq!(cursor(&t), (0, 1));
+}
+
+#[test]
+fn editor_drag_past_the_edge_scrolls_a_line_per_event() {
+    let mut t = app();
+    let text: Vec<String> = (0..80).map(|i| format!("line {i}")).collect();
+    t.send(AppEvent::Input(crossterm::event::Event::Paste(
+        text.join("\n"),
+    )));
+    let top = t.app.tabs().active().view.top_line;
+    t.screen();
+    let top = t.app.tabs().active().view.top_line.max(top);
+    assert!(top > 10);
+    let r = rects(&t).editor;
+    let from = cell(&mut t, top + 2, 2);
+    let above = (from.0, r.y);
+    // Three drag events above the text: three lines up.
+    t.drag_through(&[from, above, above, above]);
+    assert_eq!(t.app.tabs().active().view.top_line, top - 3);
+    assert_eq!(cursor(&t).0, top - 3);
+    let buf = &t.app.tabs().active().buffer;
+    let sel = buf.selection().unwrap();
+    assert_eq!((sel.1.line, sel.1.col), (top + 2, 2));
+    // The view stays there once drawn.
+    t.screen();
+    assert_eq!(t.app.tabs().active().view.top_line, top - 3);
+    // Below the text: one line down per event.
+    let top = top - 3;
+    let rows = usize::from(r.height) - 2;
+    let from = cell(&mut t, top + 1, 0);
+    let below = (from.0, r.bottom() - 1);
+    t.drag_through(&[from, below, below]);
+    assert_eq!(t.app.tabs().active().view.top_line, top + 2);
+    assert_eq!(cursor(&t).0, top + 2 + rows - 1);
+}
+
+#[test]
+fn vim_modes() {
+    use databasetui::editor::vim::Mode;
+    let mut t = TestApp::vim();
+    t.keys("iselect a_b, c<CR>from t<Esc>gg0");
+    t.screen();
+    // Normal: a click past the end goes to the last char.
+    let at = cell(&mut t, 1, 30);
+    t.click(at.0, at.1);
+    assert_eq!((cursor(&t), vim_mode(&t)), ((1, 5), Mode::Normal));
+    assert!(status_line(&mut t).contains(tr(Msg::VimNormal)));
+    // Insert stays insert, the cursor after the last char.
+    t.keys("i");
+    let at = cell(&mut t, 0, 30);
+    t.click(at.0, at.1);
+    assert_eq!((cursor(&t), vim_mode(&t)), ((0, 13), Mode::Insert));
+    assert!(status_line(&mut t).contains(tr(Msg::VimInsert)));
+    // Typing there, then dragging: visual, the text kept, and `.` types
+    // it again.
+    t.keys("!");
+    let (from, to) = (cell(&mut t, 0, 0), cell(&mut t, 0, 5));
+    t.drag(from, to);
+    assert_eq!(vim_mode(&t), Mode::Visual);
+    assert_eq!(vim_selected(&t).as_deref(), Some("select"));
+    assert!(status_line(&mut t).contains(tr(Msg::VimVisual)));
+    assert_eq!(editor_text(&t), "select a_b, c!\nfrom t");
+    t.keys("<Esc>j0.");
+    assert_eq!(editor_text(&t), "select a_b, c!\n!from t");
+    // Visual + click: normal.
+    t.keys("vl");
+    let at = cell(&mut t, 0, 2);
+    t.click(at.0, at.1);
+    assert_eq!((cursor(&t), vim_mode(&t)), ((0, 2), Mode::Normal));
+    // A double click selects the word, a triple the line.
+    let at = cell(&mut t, 0, 8);
+    t.double_click(at.0, at.1);
+    assert_eq!(vim_mode(&t), Mode::Visual);
+    assert_eq!(vim_selected(&t).as_deref(), Some("a_b"));
+    t.triple_click(at.0, at.1);
+    assert_eq!(vim_mode(&t), Mode::VisualLine);
+    assert!(status_line(&mut t).contains(tr(Msg::VimVisualLine)));
+    // `gv` after a click selects the line again.
+    let at = cell(&mut t, 1, 0);
+    t.click(at.0, at.1);
+    assert_eq!(vim_mode(&t), Mode::Normal);
+    t.keys("gv");
+    assert_eq!(vim_mode(&t), Mode::VisualLine);
+    assert_eq!(vim_selected(&t).as_deref(), Some("select a_b, c!\n"));
+    t.keys("<Esc>");
+    // `3d` pending + a click: cancelled.
+    t.keys("3d");
+    assert!(status_line(&mut t).contains("3d"));
+    let at = cell(&mut t, 0, 1);
+    t.click(at.0, at.1);
+    assert!(!status_line(&mut t).contains("3d"));
+    t.keys("x");
+    assert_eq!(editor_text(&t), "slect a_b, c!\n!from t");
+    // `.` repeats the `x`, not the click; `u` does not undo clicks.
+    let at = cell(&mut t, 1, 3);
+    t.click(at.0, at.1);
+    t.keys(".");
+    assert_eq!(editor_text(&t), "slect a_b, c!\n!frm t");
+    let at = cell(&mut t, 0, 8);
+    t.click(at.0, at.1);
+    t.keys("u");
+    assert_eq!(editor_text(&t), "slect a_b, c!\n!from t");
+    assert_eq!(cursor(&t), (1, 3));
+}
+
+#[test]
+fn wheel_moves_cursor_only_when_needed() {
+    for vim in [false, true] {
+        let mut t = if vim { TestApp::vim() } else { app() };
+        // Long and short lines in turn.
+        let text: Vec<&str> = (0..60)
+            .map(|i| if i % 2 == 0 { "long line text" } else { "ab" })
+            .collect();
+        t.send(AppEvent::Input(crossterm::event::Event::Paste(
+            text.join("\n"),
+        )));
+        if vim {
+            t.keys("gg10j6l");
+        } else {
+            t.key(KeyCode::Home, CTRL);
+            for _ in 0..10 {
+                t.plain(KeyCode::Down);
+            }
+            for _ in 0..6 {
+                t.plain(KeyCode::Right);
+            }
+        }
+        t.screen();
+        assert_eq!(t.app.tabs().active().view.top_line, 0, "vim {vim}");
+        assert_eq!(cursor(&t), (10, 6));
+        let (x, y) = cell(&mut t, 5, 0);
+        // The cursor in the middle stays.
+        t.wheel(x, y, false);
+        assert_eq!(t.app.tabs().active().view.top_line, 3);
+        assert_eq!(cursor(&t), (10, 6), "vim {vim}");
+        t.screen();
+        assert_eq!(t.app.tabs().active().view.top_line, 3);
+        // Scrolled past it: it goes to the first line on screen, a short
+        // one (vim's normal mode keeps it on the last char).
+        for _ in 0..3 {
+            t.wheel(x, y, false);
+        }
+        assert_eq!(t.app.tabs().active().view.top_line, 12);
+        let col = if vim { 1 } else { 2 };
+        assert_eq!(cursor(&t), (12, 6), "vim {vim}");
+        t.wheel(x, y, false);
+        assert_eq!(cursor(&t), (15, col), "vim {vim}");
+        t.screen();
+        assert_eq!(t.app.tabs().active().view.top_line, 15);
+        for _ in 0..5 {
+            t.wheel(x, y, false);
+        }
+        assert_eq!(cursor(&t).0, 30);
+        // Up: the last line on screen.
+        let rows = usize::from(rects(&t).editor.height) - 2;
+        assert!(rows < 27, "{rows}");
+        for _ in 0..(rows / 3 + 1) {
+            t.wheel(x, y, true);
+        }
+        let top = t.app.tabs().active().view.top_line;
+        assert_eq!(top, 30 - 3 * (rows / 3 + 1));
+        assert_eq!(cursor(&t).0, top + rows - 1, "vim {vim}");
+        if vim {
+            assert_eq!(vim_mode(&t), databasetui::editor::vim::Mode::Normal);
+        }
+        assert_eq!(t.app.focus(), Focus::Editor);
+    }
+}
+
+#[test]
+fn click_closes_completion_and_ends_snippet() {
+    for vim in [false, true] {
+        let mut t = if vim { TestApp::vim() } else { app() };
+        if vim {
+            t.keys("i");
+        }
+        t.type_str("sel");
+        t.key(KeyCode::Char(' '), CTRL);
+        assert!(t.app.tabs().active().completion.is_some(), "vim {vim}");
+        let at = cell(&mut t, 0, 1);
+        t.click(at.0, at.1);
+        assert!(t.app.tabs().active().completion.is_none(), "vim {vim}");
+        // A snippet: "SELECT *\nFROM table;", `table` the active placeholder.
+        let at = cell(&mut t, 0, 3);
+        t.click(at.0, at.1);
+        t.plain(KeyCode::Tab);
+        assert_eq!(editor_text(&t), "SELECT *\nFROM table;", "vim {vim}");
+        assert!(t.app.tabs().active().snippet.is_some());
+        // Inside the placeholder: the session goes on.
+        let at = cell(&mut t, 1, 7);
+        t.click(at.0, at.1);
+        assert_eq!(cursor(&t), (1, 7));
+        assert!(t.app.tabs().active().snippet.is_some(), "vim {vim}");
+        // Outside it (still in the snippet): it ends.
+        let at = cell(&mut t, 0, 7);
+        t.click(at.0, at.1);
+        assert!(t.app.tabs().active().snippet.is_none(), "vim {vim}");
+        assert_eq!(cursor(&t), (0, 7));
+        if !vim {
+            assert!(!t.app.tabs().active().buffer.in_group());
+        }
+        if vim {
+            assert_eq!(vim_mode(&t), databasetui::editor::vim::Mode::Insert);
+        }
+        assert_eq!(editor_text(&t), "SELECT *\nFROM table;");
+    }
 }

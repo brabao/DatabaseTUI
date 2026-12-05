@@ -11,7 +11,7 @@ use super::layout::{compute, render_too_small, BottomTab, Divider, Focus, Rects}
 use super::App;
 use crate::config::settings::Keymap;
 use crate::editor::view::scrolled_top;
-use crate::editor::EditorView;
+use crate::editor::{EditorGeometry, EditorView};
 use crate::i18n::{tr, Msg};
 use crate::ui::cmdline::CmdLine;
 use crate::ui::completion_popup::{popup_rect, CompletionPopup};
@@ -213,7 +213,6 @@ impl App {
             None => (inner, None),
         };
         hits.push(text_area, Target::EditorText);
-        self.editor_text = text_area;
         let visual = tab.vim.visual_span(&tab.buffer);
         // The find bar's matches while it is open, else vim's (only those
         // on the lines the view is about to show).
@@ -246,6 +245,10 @@ impl App {
             text_area,
             &mut tab.view,
         );
+        self.editor_geom = Some((
+            tab.id,
+            EditorGeometry::new(&tab.buffer, text_area, &tab.view),
+        ));
         let mut cmd_cursor = None;
         if let (Some((prefix, text)), Some(area)) = (&cmdline, cmd_area) {
             let line = CmdLine {

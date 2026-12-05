@@ -6,8 +6,12 @@
 //! `CloseTab` with its usual confirmations).
 //!
 //! The editor's text area is a target of its own ([`Target::EditorText`]):
-//! here a click only focuses it and the wheel scrolls the view; the cursor,
-//! selection and word/line clicks are the editor's (see `editor::mouse`).
+//! the pointer becomes a position of the buffer through the geometry of
+//! the last frame ([`EditorGeometry`]), and clicks, drags, double and
+//! triple clicks and the wheel go to `editor::mouse` (standard keymap) or
+//! to the tab's vim engine (`Vim::mouse_*`, as Neovim with `mouse=a`).
+//! A click there closes the completion list, and ends a snippet being
+//! filled in unless it falls inside the active placeholder.
 
 use std::time::{Duration, Instant};
 
@@ -18,6 +22,9 @@ use super::layout::{compute, BottomTab, Divider, Focus};
 use super::nav::{Nav, NavInput};
 use super::tx::AfterTx;
 use super::{App, Control};
+use crate::config::settings::Keymap;
+use crate::editor::vim::Mode;
+use crate::editor::{self, EditorGeometry, Pos};
 use crate::ui::db_tree::DbTreeAction;
 use crate::ui::hit::{Side, Target};
 
@@ -34,6 +41,8 @@ enum Drag {
     Divider { divider: Divider, grab: i32 },
     /// A range of grid cells, from the cell pressed.
     GridSelect { row: usize, col: usize },
+    /// A selection in the editor, from the position pressed.
+    EditorSelect { anchor: Pos },
 }
 
 /// A press waiting for its release: buttons act when the button is let go
@@ -118,8 +127,13 @@ impl App {
         let extend = ev.modifiers.contains(KeyModifiers::SHIFT);
         match target {
             Target::Panel(f) => self.focus_panel(f),
-            // The editor's own handling goes here.
-            Target::EditorText => self.focus_panel(Focus::Editor),
+            Target::EditorText => {
+                self.focus_panel(Focus::Editor);
+                if let Some(pos) = self.editor_pos_at(x, y) {
+                    self.mouse.drag = Some(Drag::EditorSelect { anchor: pos });
+                    self.editor_press(pos, count, extend);
+                }
+            }
             Target::EditorTab(_)
             | Target::TabsOverflow(_)
             | Target::BottomTab(_)
@@ -253,6 +267,7 @@ impl App {
                     .set_from_pointer(divider, at, self.area, &self.vis);
             }
             Some(Drag::GridSelect { row, col }) => self.drag_grid(ev, (row, col)),
+            Some(Drag::EditorSelect { anchor }) => self.drag_editor(ev, anchor),
             None => {}
         }
     }
@@ -351,10 +366,16 @@ impl App {
     }
 
     /// Scrolls the editor's view; the cursor only moves when it would
-    /// leave the screen.
+    /// leave the screen (to the nearest line on it, within the limits of
+    /// vim's mode), and the completion list closes if it does.
     fn wheel_editor(&mut self, down: bool) {
-        let rows = usize::from(self.editor_text.height);
+        let Some(geom) = self.editor_geometry() else {
+            return;
+        };
+        let rows = usize::from(geom.area.height);
+        let vim = self.keymap == Keymap::Vim;
         let tab = self.tabs.active_mut();
+        let tab_id = tab.id;
         let last = tab.buffer.line_count().saturating_sub(1);
         let top = tab.view.top_line.min(last);
         let top = if down {
@@ -366,16 +387,117 @@ impl App {
         if rows == 0 {
             return;
         }
-        let cur = tab.buffer.cursor();
-        let line = if cur.line < top {
-            top
-        } else if cur.line >= top + rows {
-            top + rows - 1
+        let before = tab.buffer.cursor();
+        let bottom = (top + rows - 1).min(last);
+        if vim {
+            tab.vim
+                .mouse_scroll_clamp(&mut self.vim, &mut tab.buffer, top, bottom);
         } else {
+            editor::mouse::scroll_clamp(&mut tab.buffer, top, bottom);
+        }
+        if tab.buffer.cursor() != before {
+            self.close_list(tab_id);
+        }
+    }
+
+    /// The geometry of the editor's text as the last frame drew it, with
+    /// the scroll as it is now (the wheel or a drag may have moved it
+    /// since); `None` before the active tab was drawn.
+    fn editor_geometry(&self) -> Option<EditorGeometry> {
+        let (id, mut geom) = self.editor_geom?;
+        let tab = self.tabs.active();
+        if tab.id != id {
+            return None;
+        }
+        geom.top_line = tab.view.top_line;
+        geom.left_col = tab.view.left_col;
+        Some(geom)
+    }
+
+    /// The position of the active buffer under the pointer at `(x, y)`.
+    fn editor_pos_at(&self, x: u16, y: u16) -> Option<Pos> {
+        let geom = self.editor_geometry()?;
+        Some(geom.pos_at(x, y, &self.tabs.active().buffer))
+    }
+
+    /// A press in the editor's text at `pos`, the `count`-th in a row:
+    /// a click (with `extend`, `Shift`+click in the standard keymap), a
+    /// double click (the word) or a triple click (the line). The list
+    /// closes first; a snippet ends when the press falls outside its
+    /// active placeholder, or (with vim) leaves insert mode.
+    fn editor_press(&mut self, pos: Pos, count: u8, extend: bool) {
+        let vim = self.keymap == Keymap::Vim;
+        let tab_id = self.tabs.active().id;
+        self.close_list(tab_id);
+        let leaves_insert = vim && count >= 2;
+        if leaves_insert || !self.in_active_placeholder(pos) {
+            self.end_snippet(tab_id);
+        }
+        let tab = self.tabs.active_mut();
+        let buf = &mut tab.buffer;
+        if !vim {
+            match count {
+                2 => editor::mouse::word(buf, pos),
+                3 => editor::mouse::line(buf, pos),
+                _ => editor::mouse::click(buf, pos, extend),
+            }
+            return;
+        }
+        let sh = &mut self.vim;
+        let out = match count {
+            2 => tab.vim.mouse_word(sh, buf, pos),
+            3 => tab.vim.mouse_line(sh, buf, pos),
+            _ => {
+                tab.vim.mouse_click(sh, buf, pos);
+                return;
+            }
+        };
+        // Ending an insert asks nothing that could end the app.
+        let _ = self.vim_outcome(tab_id, out);
+    }
+
+    /// Whether `pos` is inside (or at an edge of) the active placeholder of
+    /// the snippet being filled in on the active tab; `true` without one.
+    fn in_active_placeholder(&self, pos: Pos) -> bool {
+        let tab = self.tabs.active();
+        let Some(s) = tab.snippet.as_ref() else {
+            return true;
+        };
+        let at = tab.buffer.char_index(pos);
+        s.session
+            .ranges(&tab.buffer)
+            .into_iter()
+            .find(|(_, active)| *active)
+            .is_some_and(|(r, _)| r.start <= at && at <= r.end)
+    }
+
+    /// The pointer dragged in the editor, the button pressed at `anchor`:
+    /// the selection follows it (with vim, in visual mode); above or below
+    /// the text the view scrolls a line per event.
+    fn drag_editor(&mut self, ev: MouseEvent, anchor: Pos) {
+        let Some(mut geom) = self.editor_geometry() else {
             return;
         };
-        tab.buffer
-            .set_cursor(crate::editor::Pos { line, col: cur.col });
+        let vim = self.keymap == Keymap::Vim;
+        let tab_id = self.tabs.active().id;
+        self.close_list(tab_id);
+        let tab = self.tabs.active();
+        let pos = editor::mouse::drag_point(&mut geom, &tab.buffer, ev.column, ev.row);
+        // Leaving insert mode for visual mode ends the snippet first, so
+        // that `.` records it before the insert ends (as `Esc` does).
+        if vim && tab.vim.mode() == Mode::Insert && pos != anchor {
+            self.end_snippet(tab_id);
+        }
+        let tab = self.tabs.active_mut();
+        tab.view.top_line = geom.top_line;
+        if !vim {
+            editor::mouse::drag(&mut tab.buffer, pos);
+            return;
+        }
+        let out = tab
+            .vim
+            .mouse_drag(&mut self.vim, &mut tab.buffer, anchor, pos);
+        let _ = self.vim_outcome(tab_id, out);
     }
 
     /// Selects row `i` of the Files or Databases tree.
