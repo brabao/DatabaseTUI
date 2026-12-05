@@ -1,0 +1,45 @@
+---
+title: Overview
+description: What DatabaseTUI is, what it can do, which platforms it runs on and where to start.
+---
+
+**A complete SQL IDE for your terminal.**
+
+PostgreSQL, MySQL, MariaDB and SQLite — with autocomplete, EXPLAIN plans, SSH tunnels and vim
+mode.
+
+DatabaseTUI is a terminal database client written in Rust with [ratatui](https://ratatui.rs).
+It has a Files panel, a Databases panel (the connection tree), an Output panel (the execution
+history) and a paged Result grid around a SQL editor with tabs. The binary is called
+`databasetui`.
+
+## What it does
+
+- Panels and editor: run the statement under the cursor or a selection, with saved connections; see the [Editor](guides/editor.md).
+- Results: one result tab per statement, range selection, copy in eight formats and export; see [Results](guides/results.md).
+- Connections: SQLite, PostgreSQL 13+, MySQL 8.0+ and MariaDB 10.6+, with TLS and a real server-side cancel; see [Connections](guides/connections.md).
+- SSH tunnels: reach a database through a bastion or a chain of them; see [SSH tunnels](guides/ssh-tunnels.md).
+- Transactions: autocommit or manual mode per tab, with commit and rollback keys; see [Transactions](guides/transactions.md).
+- Production safety: production connections confirm destructive statements; see [Production safety](guides/production-safety.md).
+- Autocomplete and snippets: keywords, functions, schemas, tables, columns, aliases and `JOIN … ON` clauses; see [Autocomplete and snippets](guides/autocomplete-snippets.md).
+- EXPLAIN: the plan of a statement as a tree, with `EXPLAIN ANALYZE` that always rolls back; see [EXPLAIN](guides/explain.md).
+- Format SQL: lays out the file or the selected lines, changing only whitespace and keyword case; see [Format SQL](guides/format-sql.md).
+- Output and session: execution history, and tabs, connections and cursors that come back when you reopen the app; see [Output and history](guides/output-history.md).
+- Vim mode: an optional vim keymap for the editor and vim navigation in the panels; see [Vim mode](guides/vim-mode.md).
+- Mouse: clicks, double clicks, drags and the wheel in the panels and the editor; see [Mouse](guides/mouse.md).
+- Theme: a truecolor theme with a 256-color fallback, a light theme and your own colors; see [Theme](customization/theme.md).
+- Remappable keys: change any shortcut in `config.toml`; see [Remapping keys](customization/remapping-keys.md).
+- Languages: the interface is in English and Brazilian Portuguese; see [Language](customization/language.md).
+
+## Platforms
+
+Prebuilt binaries cover Linux (x86_64 and aarch64, static, any distribution) and macOS (Apple
+silicon and Intel). On Android it runs in Termux. See [Installation](getting-started/installation.md).
+
+## Start here
+
+- [Installation](getting-started/installation.md), including Android (Termux).
+- [First steps](getting-started/first-steps.md): run it, open a demo database and send a first query.
+- [Keyboard shortcuts](reference/shortcuts.md).
+- [Frequently asked questions](faq.md).
+- [Known limitations](reference/limitations.md).

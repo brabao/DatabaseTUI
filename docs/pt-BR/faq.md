@@ -1,0 +1,52 @@
+---
+title: Perguntas frequentes
+description: Respostas curtas sobre senhas, cores no tmux e no SSH, Ctrl+Alt+L no KDE, uso só do teclado ou só do mouse, desinstalação, idioma e onde ficam os arquivos.
+---
+
+Cada resposta é curta e aponta para a página que cobre o assunto por inteiro.
+
+## Onde ficam as minhas senhas?
+
+O databasetui nunca grava uma senha em arquivo, log, histórico ou mensagem. Por padrão ele as
+guarda no keyring do sistema (o Secret Service no Linux, o Keychain no macOS); sem um keyring
+utilizável ele avisa uma vez e as mantém só na memória. As conexões salvas no
+`connections.toml` nunca contêm senhas. Veja [Conexões](guides/connections.md) e
+[Arquivos e dados](reference/files-and-data.md).
+
+## Por que as cores ficam erradas no tmux ou no SSH?
+
+Com `colors = "auto"`, o `COLORTERM` e o `TERM` são lidos uma vez na partida, e no SSH o
+`COLORTERM` costuma não chegar. Se o seu terminal suporta truecolor, use
+`colors = "truecolor"` em `[theme]`; `"256"` força a paleta de reserva. Veja
+[Tema](customization/theme.md).
+
+## Por que o Ctrl+Alt+L não formata no KDE?
+
+`Ctrl+Alt+L` é o atalho de bloquear a tela do KDE, do Xfce e do Cinnamon, que o engolem antes
+de o terminal vê-lo. Use `Alt+Shift+F`, que também formata, ou a paleta de comandos. Veja
+[Formatar SQL](guides/format-sql.md) e os [atalhos](reference/shortcuts.md).
+
+## Dá para usar só o teclado, ou só o mouse?
+
+Toda ação tem uma tecla, listada nos [atalhos](reference/shortcuts.md), e `F12` mostra a
+ajuda. O mouse funciona nos painéis, nas abas, nos divisores e nos diálogos, e
+`mouse = false` o deixa para o terminal. Veja [Mouse](guides/mouse.md) e
+[Remapear teclas](customization/remapping-keys.md).
+
+## Como desinstalo?
+
+Apague o binário (`rm ~/.local/bin/databasetui`, ou `cargo uninstall databasetui`); suas
+configurações, conexões e arquivos SQL ficam nas pastas deles até você apagá-las também. Veja
+[Instalação](getting-started/installation.md#desinstalar).
+
+## Como mudo o idioma?
+
+Defina `language = "en"` ou `"pt-BR"` no `config.toml`; sem isso, `LANG` ou `LC_ALL`
+começando com `pt` escolhe português e qualquer outro valor, inglês. Veja
+[Idioma](customization/language.md).
+
+## Onde ficam os meus arquivos?
+
+Configurações e conexões ficam em `~/.config/databasetui/`, seus arquivos SQL em
+`~/.local/share/databasetui/workspace/`; o `databasetui --help` mostra as pastas em uso. Veja
+[Arquivos e dados](reference/files-and-data.md).

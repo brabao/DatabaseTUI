@@ -1,0 +1,50 @@
+---
+title: Frequently asked questions
+description: Short answers about passwords, colors in tmux and SSH, Ctrl+Alt+L on KDE, keyboard and mouse use, uninstalling, language and where files live.
+---
+
+Each answer is short and points to the page that covers the subject in full.
+
+## Where are my passwords kept?
+
+databasetui never writes a password to a file, a log, the history or a message. By default
+it saves them in the system keyring (the Secret Service on Linux, the Keychain on macOS);
+with no usable keyring it says so once and keeps them in memory only. Saved connections in
+`connections.toml` never contain passwords. See [Connections](guides/connections.md) and
+[Files and data](reference/files-and-data.md).
+
+## Why do the colors look wrong in tmux or over SSH?
+
+`colors = "auto"` reads `COLORTERM` and `TERM` once at startup, and over SSH `COLORTERM`
+usually does not arrive. If your terminal supports truecolor, set `colors = "truecolor"` in
+`[theme]`; otherwise `"256"` forces the fallback palette. See [Theme](customization/theme.md).
+
+## Why does Ctrl+Alt+L not format on KDE?
+
+`Ctrl+Alt+L` is the screen-lock shortcut of KDE, Xfce and Cinnamon, which swallow it before
+the terminal sees it. Use `Alt+Shift+F`, which formats too, or the command palette. See
+[Format SQL](guides/format-sql.md) and the [shortcuts](reference/shortcuts.md).
+
+## Can I use only the keyboard, or only the mouse?
+
+Every action has a key, listed in the [shortcuts](reference/shortcuts.md), and `F12` shows
+the help. The mouse works in the panels, the tabs, the dividers and the dialogs, and
+`mouse = false` leaves it to the terminal. See [Mouse](guides/mouse.md) and
+[Remapping keys](customization/remapping-keys.md).
+
+## How do I uninstall it?
+
+Delete the binary (`rm ~/.local/bin/databasetui`, or `cargo uninstall databasetui`); your
+settings, connections and SQL files stay in their folders until you delete them too. See
+[Installation](getting-started/installation.md#uninstall).
+
+## How do I change the language?
+
+Set `language = "en"` or `"pt-BR"` in `config.toml`; without it, `LANG` or `LC_ALL` starting
+with `pt` selects Portuguese and anything else English. See [Language](customization/language.md).
+
+## Where are my files?
+
+Settings and connections are in `~/.config/databasetui/`, your SQL files in
+`~/.local/share/databasetui/workspace/`; `databasetui --help` prints the folders in use. See
+[Files and data](reference/files-and-data.md).

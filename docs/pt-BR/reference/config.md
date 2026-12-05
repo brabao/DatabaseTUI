@@ -17,7 +17,7 @@ com o padrão e o resto do arquivo vale.
 | `language` | string | vem do ambiente | `"en"`, `"pt-BR"` | Idioma da interface; sem ela, `LANG`/`LC_ALL` começando com `pt` escolhe português e qualquer outro valor, inglês (veja [Idioma](../customization/language.md)) |
 | `clipboard` | string | `"auto"` | `"auto"`, `"osc52"`, `"system"` | Como as cópias chegam à área de transferência do sistema: `auto` envia OSC 52 e também preenche a área de transferência do sistema quando há uma local, `osc52` só envia OSC 52 (funciona por SSH), `system` só usa a área de transferência do sistema (volta para OSC 52 quando ela não está disponível) |
 | `keymap` | string | `"standard"` | `"standard"`, `"vim"` | O esquema de teclas do editor (veja [Modo vim](../guides/vim-mode.md)) |
-| `mouse` | booleano | `true` | `true`, `false` | Se o mouse age no app; `false` deixa o mouse com o terminal (seleção de texto) |
+| `mouse` | booleano | `true` | `true`, `false` | Se o mouse age no app (veja [Mouse](../guides/mouse.md)); `false` deixa o mouse com o terminal (seleção de texto) |
 | `connect_timeout_secs` | inteiro | `10` | de 1 a 120 | Quanto tempo abrir uma conexão de rede pode levar, em segundos |
 
 ## `[editor]`
@@ -44,7 +44,7 @@ Como a lista de autocomplete se comporta (veja [Autocomplete e snippets](../guid
 
 ## `[format]`
 
-Como o formatador de SQL organiza o texto (`Ctrl+Alt+L` / `Alt+Shift+F`). A indentação vem do
+Como o formatador de SQL organiza o texto (`Ctrl+Alt+L` / `Alt+Shift+F`; veja [Formatar SQL](../guides/format-sql.md)). A indentação vem do
 `[editor]` e do `.editorconfig`.
 
 | Chave | Tipo | Padrão | Valores | Significado |
@@ -84,7 +84,7 @@ seus); a paleta de 256 cores usa índices próprios.
 | `error` | cor | `#f7768e` | `"#rrggbb"` ou 0 a 255 | Mensagens de erro |
 | `warning` | cor | `#e0af68` | `"#rrggbb"` ou 0 a 255 | Avisos |
 | `ok` | cor | `#9ece6a` | `"#rrggbb"` ou 0 a 255 | Mensagens de sucesso |
-| `production` | cor | `#d7263d` | `"#rrggbb"` ou 0 a 255 | Marcador de conexões de produção |
+| `production` | cor | `#d7263d` | `"#rrggbb"` ou 0 a 255 | Marcador de conexões de produção (veja [Segurança em produção](../guides/production-safety.md)) |
 
 ## `[keys]`
 
@@ -180,7 +180,7 @@ mantém os embutidos e escreve um aviso com a linha na Saída.
 ## connections.toml
 
 As conexões salvas ficam em `connections.toml` na pasta de configuração; ele nunca contém senhas,
-que vão para o keyring do sistema. O túnel SSH de uma conexão é uma subtabela:
+que vão para o keyring do sistema. O túnel SSH de uma conexão (veja [Túneis SSH](../guides/ssh-tunnels.md)) é uma subtabela; as conexões em si estão descritas em [Conexões](../guides/connections.md):
 
 ```toml
 [[connection]]

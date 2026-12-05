@@ -1,0 +1,96 @@
+---
+title: Instalação
+description: Instale o databasetui com o instalador de uma linha, verifique um release, compile do código-fonte, use no Android com Termux ou desinstale.
+---
+
+Esta página cobre todas as formas de colocar o `databasetui` numa máquina: o instalador,
+conferir de onde veio um release, compilar do código-fonte, Android (Termux) e desinstalar.
+
+## Instalar
+
+Há binários prontos para Linux (x86_64 e aarch64, estáticos, para qualquer distribuição) e
+macOS (Apple silicon e Intel) na [página de releases](https://github.com/brabao/DatabaseTUI/releases).
+O instalador escolhe o da sua máquina, confere o SHA-256 e copia o `databasetui` para
+`~/.local/bin`:
+
+```sh
+curl -fsSL https://github.com/brabao/DatabaseTUI/releases/latest/download/install.sh | sh
+# um release específico, outra pasta:
+curl -fsSL https://github.com/brabao/DatabaseTUI/releases/latest/download/install.sh | sh -s -- --version v0.1.0 --to ~/bin
+```
+
+- `--to PASTA` (ou `DATABASETUI_INSTALL_DIR=PASTA`) instala em outro lugar; a pasta é
+  criada se faltar. `--version vX.Y.Z` escolhe o release; `--help` mostra tudo.
+- Ele precisa do `curl` e só baixa por HTTPS (um redirecionamento para HTTP simples é
+  recusado), nunca usa `sudo` e não escreve nada fora dessa pasta. Se a pasta não estiver
+  no `PATH`, ele mostra a linha para adicionar.
+- Para ler o script antes: baixe o `install.sh`, leia e rode `sh install.sh`.
+
+## Verificar um release
+
+O checksum pega um download corrompido; ele não prova de onde o arquivo veio. Cada arquivo
+tem um atestado de procedência assinado que o liga ao workflow de release deste
+repositório e à tag do release. Para conferir, baixe o arquivo e verifique com o
+[GitHub CLI](https://cli.github.com), indicando o release (aqui `v0.1.0`):
+
+```sh
+gh attestation verify databasetui-x86_64-unknown-linux-musl.tar.gz --repo brabao/DatabaseTUI \
+  --source-ref refs/tags/v0.1.0 \
+  --signer-workflow brabao/DatabaseTUI/.github/workflows/release.yml
+```
+
+Os arquivos se chamam `databasetui-<alvo>.tar.gz`, com `<alvo>` entre
+`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin` e
+`x86_64-apple-darwin`; cada um traz o binário, as licenças, o README e o changelog. Veja o
+[SECURITY.md](../../../SECURITY.md#verifying-a-release-binary) (em inglês) para conferir um
+binário à mão.
+
+## Do código-fonte
+
+Do código-fonte, com Rust 1.94 ou mais novo (o binário vai para `~/.cargo/bin`):
+
+```sh
+cargo install --locked --git https://github.com/brabao/DatabaseTUI
+```
+
+## Android (Termux)
+
+O databasetui roda no [Termux](https://termux.dev), no Android; foi instalado e usado num
+Galaxy Tab S7. Instale o `curl` e rode o mesmo instalador de uma linha; ele escolhe a build
+`aarch64-unknown-linux-musl`:
+
+```sh
+pkg install curl
+curl -fsSL https://github.com/brabao/DatabaseTUI/releases/latest/download/install.sh | sh
+```
+
+O binário vai para `~/.local/bin`. O Termux não coloca essa pasta no `PATH`; acrescente-a ao
+`~/.bashrc` e recarregue o arquivo:
+
+```sh
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
+source ~/.bashrc
+databasetui --version
+```
+
+Algumas coisas se comportam de forma diferente sem um desktop por perto:
+
+- **Teclas.** O editor e os painéis usam `F1` a `F12` e combinações com `Ctrl` (veja os
+  [atalhos](../reference/shortcuts.md)). Um teclado físico ou a barra de teclas extras do
+  Termux dá acesso a elas.
+- **Senhas.** Sem um keyring utilizável, o databasetui avisa uma vez por execução e guarda
+  as senhas só na memória: elas são pedidas de novo na próxima vez que você o abrir. Veja
+  [Conexões](../guides/connections.md).
+- **Área de transferência.** Com `clipboard = "auto"`, uma cópia sempre preenche o clipboard
+  interno do databasetui e envia uma sequência OSC 52 ao terminal; ela só preenche também o
+  clipboard do sistema quando há um clipboard de desktop local. Veja a
+  [referência de configuração](../reference/config.md).
+
+## Desinstalar
+
+Para desinstalar, apague o binário (`rm ~/.local/bin/databasetui`, ou
+`cargo uninstall databasetui`). Suas configurações, conexões e arquivos SQL ficam nas
+pastas que o `databasetui --help` lista (veja [Arquivos e dados](../reference/files-and-data.md));
+apague-as também para remover tudo.
+
+Em seguida: [Primeiros passos](first-steps.md).
