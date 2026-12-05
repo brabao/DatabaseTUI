@@ -495,7 +495,12 @@ worker and the app know no versions) and notes as enums (`PlanNote::NoAnalyze`, 
 transaction, or inside the `dbtui_explain` savepoint when the tab has a transaction open,
 and undoes it on every exit: success, a server error and cancellation (a cancel that
 lands on the undo itself is retried, and a cancelled `RELEASE` goes back to the savepoint
-first, since on PostgreSQL the cancel aborted the transaction). The driver's
+first, since on PostgreSQL the cancel aborted the transaction). On PostgreSQL a cancel
+never reaches the wrapper's own statements: the session holds a `net::SendGate` while it
+opens and undoes the wrapper, a cancel request made then sends nothing (it completes when
+the gate is released, so the worker's cancel deadline still applies), and the driver,
+having released the gate, skips the EXPLAIN statement when a request came in meanwhile
+(`gated_explain` documents the ordering). The driver's
 transaction tracker does not see these internal statements, so the state afterwards is the
 state before. The error position the server reports is shifted back by the prefix the
 driver added (`EXPLAIN (FORMAT JSON) `), and a position inside the prefix is dropped.

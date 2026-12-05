@@ -201,17 +201,87 @@ where
     A: Fn(C) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<(), sqlx::Error>> + Send + 'static,
 {
+    gated_side_cancel(target, requested, Arc::new(SendGate::default()), action)
+}
+
+/// [`side_cancel`] behind `gate`: a request made while the gate is held
+/// opens no side connection and sends nothing. It stays recorded in
+/// `requested` (set before the gate is looked at), and completes `Ok` once
+/// the gate is released, so the worker's cancel deadline still runs while
+/// the session holds the gate (a session stuck there is dropped as one
+/// stuck in a statement would be). The session reads `requested` after it
+/// releases the gate and acts on the request itself.
+pub fn gated_side_cancel<C, A, Fut>(
+    target: Arc<ConnectTarget>,
+    requested: Arc<AtomicBool>,
+    gate: Arc<SendGate>,
+    action: A,
+) -> CancelHandle
+where
+    C: SideConnect,
+    A: Fn(C) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<(), sqlx::Error>> + Send + 'static,
+{
     let action = Arc::new(action);
     CancelHandle::new(move || {
+        // Before the gate is looked at (see `SendGate`).
         requested.store(true, Ordering::SeqCst);
         let target = Arc::clone(&target);
         let action = Arc::clone(&action);
+        let gate = Arc::clone(&gate);
         Box::pin(async move {
+            if gate.is_held() {
+                gate.released().await;
+                return Ok(());
+            }
             on_side_connection(&target, |c: C| action(c))
                 .await
                 .map_err(cancel_failed)
         })
     })
+}
+
+/// Holds back a session's cancel requests while it runs statements a
+/// cancel must not reach (see [`gated_side_cancel`]).
+///
+/// The handshake, all `SeqCst`: a request stores its `requested` flag,
+/// then reads the gate; the session releases the gate, then reads
+/// `requested`. So either the request saw the gate released and sends
+/// (reaching what the session runs after the release), or the session
+/// sees the request and acts on it; never neither.
+#[derive(Debug, Default)]
+pub struct SendGate {
+    held: AtomicBool,
+    released: tokio::sync::Notify,
+}
+
+impl SendGate {
+    /// Holds the gate: requests from now on send nothing.
+    pub fn hold(&self) {
+        self.held.store(true, Ordering::SeqCst);
+    }
+
+    /// Releases the gate and wakes the requests waiting on it.
+    pub fn release(&self) {
+        self.held.store(false, Ordering::SeqCst);
+        self.released.notify_waiters();
+    }
+
+    /// Whether the gate is held.
+    pub fn is_held(&self) -> bool {
+        self.held.load(Ordering::SeqCst)
+    }
+
+    /// Completes at the next release (at once when the gate is not held).
+    pub async fn released(&self) {
+        let notified = self.released.notified();
+        tokio::pin!(notified);
+        // Registered before the check, so a release right after it wakes us.
+        notified.as_mut().enable();
+        if self.is_held() {
+            notified.await;
+        }
+    }
 }
 
 /// The error code of a server error, in the form a driver lists as
