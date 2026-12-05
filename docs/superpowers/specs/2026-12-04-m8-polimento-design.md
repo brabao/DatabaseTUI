@@ -1,7 +1,7 @@
 # M8 — Polimento — Design
 
 Data: 2026-12-04
-Status: aprovado para o plano.
+Status: implementado.
 Spec geral: `docs/superpowers/specs/2026-11-28-databasetui-design.md` (§4, 5, 7.6, 7.11)
 Roteiro: `docs/superpowers/plans/2026-11-28-roadmap.md` (linha M8)
 Pendências incluídas: itens de `2026-11-28-m1-followups.md`, `2026-11-29-m2-followups.md`,
@@ -572,7 +572,7 @@ refaz os avisos.
 
   - detecta `uname -s`/`uname -m` (Linux x86_64/aarch64/arm64, Darwin
     x86_64/arm64) e falha com mensagem clara em qualquer outro;
-  - baixa com `curl` (ou `wget`) só por HTTPS;
+  - baixa só com `curl`, só por HTTPS (sem `wget`: ver §10);
   - confere o SHA-256 contra o `SHA256SUMS` com `sha256sum` ou
     `shasum -a 256`, e falha se não houver nenhum dos dois;
   - extrai numa pasta temporária (removida na saída) e instala com modo 755 em
@@ -814,7 +814,8 @@ novas do M8.
 
 ## 10. Emendas da implementação
 
-(preenchida durante a implementação)
+Cada item abaixo muda ou detalha o que o desenho dizia; o commit que o fez está
+entre parênteses.
 
 - **Mouse no insert do vim (emenda a §6.5, "não entra no `.` nem no
   desfazer").** Um clique ou um giro da roda que mova o cursor no insert
@@ -828,3 +829,121 @@ novas do M8.
   do Neovim (`popup_setpos`). A lista do autocomplete tem alvos próprios
   (`CompletionItem(i)` e a área inteira): clique seleciona, duplo clique
   aceita, a roda move a seleção, e nada disso chega ao texto embaixo.
+
+- **Instalador só com `curl` (emenda a §6.8, "baixa com `curl` (ou `wget`)").**
+  O `wget --https-only` não impede um redirecionamento de HTTPS para HTTP fora
+  do modo recursivo; o `curl --proto '=https' --tlsv1.2` impede. Sem `curl`, o
+  instalador falha com uma mensagem que aponta o download manual e o
+  `SECURITY.md`. Também mudou, por revisão (d45bb3e): o corpo todo está em
+  `main()`, chamada na última linha, então um `curl | sh` cortado define funções
+  e não executa nada; o arquivo é validado antes de extrair (`tar -tzf` lista
+  exatamente os arquivos do pacote, sem caminhos absolutos, `..`, prefixo `./`
+  nem links simbólicos ou rígidos; só o binário é extraído); a linha do
+  `SHA256SUMS` é exatamente uma, para o nome exato (modo texto ou binário);
+  `--version 0.1.0` vira `v0.1.0` e, no macOS sob Rosetta, vale o build arm64.
+- **Atestado só em tags (emenda a §6.8).** O job `attest` roda só quando a
+  referência é uma tag `v*` (push da tag ou execução manual sobre uma tag); um
+  dry run em ramo ou PR não atesta nada. Ele atesta também o `SHA256SUMS` e o
+  `install.sh`. O `check-version` exige tag == `v<versão>` para qualquer
+  referência de tag, e as notas exigem a seção da versão no `CHANGELOG.md`; o dry
+  run usa `[Unreleased]` (novo `scripts/release-notes.sh`). Os comandos de
+  verificação da documentação levam `--source-ref refs/tags/vX.Y.Z` e
+  `--signer-workflow`. As ações de terceiros ficam em versões maiores, como no
+  `ci.yml`; fixar por SHA ficou como pendência (d45bb3e, 73b62bf).
+- **`mimalloc` mantido, com números (cumpre a decisão de §6.8).** No alvo
+  `x86_64-unknown-linux-musl`, em release, mediana de 3 execuções: o formatador
+  de 10 mil linhas caiu de cerca de 77-82 ms para 38-45 ms e o `editor_bench` de
+  cerca de 44 µs para 39 µs por tecla (a primeira sincronização, de 12-14 ms para
+  6 ms); a glibc fica em 41-48 ms e 42-49 µs. O ganho passa dos 10% do critério,
+  então ele fica, só com `target_env = "musl"` (73b62bf).
+- **A consulta de teclado depois do primeiro quadro (emenda a §6.7, "a consulta
+  do protocolo de teclado fica").** O primeiro quadro não espera nenhuma ida e
+  volta: a consulta `CSI ?u` + `CSI c` do crossterm roda depois dele e antes da
+  thread de entrada, e as teclas digitadas antes da resposta ficam na fila do
+  crossterm, em ordem (verificado num pty). Num terminal que não responde, o
+  primeiro quadro sai em 3-5 ms e o app fica de pé além dos 2 s do crossterm. O
+  `setup_terminal` escreve a tela alternativa, a colagem entre colchetes, os
+  modos do mouse e um `Clear(All)` simples (`write_setup`, testado para não
+  conter consulta). O lexing da aba ativa fica antes do primeiro quadro, porque
+  ele mostra o realce; as outras abas de arquivo abrem vazias e são lidas em
+  `App::finish_startup`, e o `snippets.toml` é lido numa thread própria
+  (c9cf07f, 567668c).
+- **Conjunto dos caracteres invisíveis (detalha §6.10).** Desenhados como um `·`
+  apagado de uma célula: a categoria Cf do Unicode menos os Cf que desenham de
+  verdade, mais U+2028/U+2029 e os preenchimentos Hangul em branco. Seletores de
+  variação continuam colados ao caractere anterior, e uma marca combinante órfã
+  não é desenhada. Os testes conferem células, não snapshots (6d42117, b73d3ca).
+- **Listas com rolagem própria e pegajosa (detalha §6.5).** Files, Databases,
+  Output, a grade e o plano guardam a sua primeira linha visível, que é
+  limitada a `len - altura` quando a lista encolhe; o teclado rola só na borda
+  (Up move o destaque dentro da janela e rola só no topo, Down na base), e a
+  roda move a seleção de 3 em 3 nas listas. Os títulos `Result | Output` do dock
+  entram na borda superior, e só quando cabem ao lado do título do próprio
+  painel. A faixa de uma divisória cobre as colunas `x` e `x+1`. Os modais
+  supõem linhas de uma célula (3419a5f, adeae0d).
+- **`left_pct` é `Option` (detalha §6.4).** `None` mantém a regra de hoje (22%
+  da largura, entre 24 e 40 colunas) e `Some(p)` é uma escolha, de 16 colunas até
+  deixar 40 para o editor; o ajuste fino e o ponteiro escolhem o percentual cujo
+  tamanho desenhado fica mais perto do alvo (grosso em terminais largos); cada
+  ação de redimensionar tem a sua linha na ajuda e no README; `sizes` só vai para
+  o `session.toml` quando difere do padrão (6401c6d, c1b71dc).
+- **Resolução dos conflitos de teclas (detalha §6.6).** Primeiro as teclas do
+  usuário contra as padrão (em todas as entradas ativas), depois as do usuário
+  entre si (a entrada seguinte na ordem da tabela sai); as entradas derrubadas
+  que voltam a caber são reativadas, e os avisos saem da tabela final. A ordem de
+  desempate é por tabela e depois por ação, a do README. Avisos informativos (a
+  tecla vale): uma tecla de painel sobre a navegação do painel e, no teclado
+  padrão, uma global sobre `Ctrl+Z/Y/X/C/V/A` e `Ctrl+Espaço`. `Shift+F5` deixou
+  de executar; teclas de edição com `Shift` contam como teclas de texto; sem a
+  leader no espaço, o espaço é o movimento `l`, e `d<Espaço>` apaga um caractere;
+  `Ctrl+e` aparece como `Ctrl+E`. `LeaderKeys` mora no `VimShared`, e um valor mal
+  tipado em `[keys]` vira aviso (`KeySpec::Invalid`) em vez de derrubar o arquivo.
+  A ajuda fecha com as teclas de Ajuda do usuário, não com `F12`/`?` fixos
+  (5ee87cd, ca2537f, b1a868c).
+- **Tema e modo de cor pelo `Settings` (detalha §6.3).** O `ColorMode` detectado
+  viaja em `Settings::color_mode` (`#[serde(skip)]`, `Indexed256` por padrão),
+  não como parâmetro de `App::new`; o `Settings` deriva só `PartialEq` porque
+  guarda o `[theme]` bruto (`Option<toml::Value>`), de modo que até `theme = 3`
+  só avisa e mantém o resto do arquivo. Os avisos saem na ordem das chaves, não
+  na do arquivo (b0b2e14, 7e8a0f7).
+- **EXPLAIN e o cancelamento no PostgreSQL (detalha §6.9).** A confirmação do
+  `ConfirmAnalyze` responde a `Enter`, como todas as confirmações, não a `y`. Uma
+  nova execução sobre um EXPLAIN em andamento não pergunta nada, no SQLite também
+  (o `EXPLAIN QUERY PLAN` não escreve); uma consulta em andamento ainda pergunta.
+  O título "ANALYZE desfeito" só aparece quando a instrução escreve
+  (`PlanTab::writes`). Para a transação do usuário não se perder, nenhum cancelamento
+  é enviado enquanto o savepoint do EXPLAIN é aberto ou desfeito
+  (`net::SendGate`: o pedido espera a liberação, para o prazo do cancelamento
+  continuar valendo), e um cancelamento tardio sobre o `RELEASE` volta ao
+  savepoint (714392d, 166933f, da1919f).
+- **Formatador e autocomplete (detalha §6.9).** As frases são uma tabela de
+  dados (`format::phrases`); qualquer palavra-chave não reservada em posição de
+  coluna mantém a caixa (não só `KEY`), e `ON true` passou a `ON TRUE`; uma
+  palavra depois de vírgula numa lista de tabelas é nome, e nenhuma frase de
+  mais de uma palavra começa depois de vírgula; um apelido implícito só vale para
+  identificador simples; `GROUPS BETWEEN` só é frase com o seu limite. No
+  autocomplete, `sql::keywords::is_reserved` é a lista conservadora e o analisador
+  lê uma palavra-chave não reservada como nome em itens de SELECT, nomes de CTE e
+  listas de colunas (5870b36, d8bf4c6).
+- **Mouse no editor (detalha §6.5).** No vim, o clique e a roda nunca saem do
+  insert nem entram no `.`/desfazer por si, mas o insert digitado até ali é
+  encerrado como um passo (ver a emenda acima); arrastar, duplo e triplo clique
+  saem do insert por um `Esc` de verdade e encerram antes o snippet. O duplo
+  clique do teclado padrão segue as classes de `Ctrl+←/→`. A roda que tira o
+  cursor do marcador do snippet encerra o snippet, como o clique. A geometria do
+  editor é refeita na hora do evento (19d220d, 4a77df9).
+- **Pequenas pendências (detalha §6.9).** A ajuda marca com `*` cada tecla de
+  digitação do escopo "fora do editor" e traz uma nota geral; `Ctrl+Alt+L` com o
+  foco num painel diz `formatted: <aba>`; a troca só de caixa de um nome de
+  arquivo passa por `<nome>.dbtui-rename-<pid>` (o mesmo arquivo é decidido por
+  dispositivo e inode, e o nome de destino não pode estar listado, para um
+  hard link no Linux não ser fundido), e uma volta que falha informa o caminho
+  temporário em que o arquivo ficou. Clicar num item da lista de completação
+  mantém a janela como foi desenhada (b1a868c, b32e4e3).
+- **`db::testing` atrás da feature `testing` (detalha §6.2).** O driver falso e
+  o túnel SSH falso existem só sob `cfg(any(test, feature = "testing"))`; testes e
+  exemplos recebem a feature por uma dev-dependency do próprio crate. O binário de
+  release foi de 30047672 para 18742776 bytes com o perfil novo (thin LTO, uma
+  unidade, `strip`) (3bea062).
+- **Linhas fracionárias do MySQL (fecha §6.9).** Ficam como o servidor as dá
+  (média por laço) e o README diz isso; não há arredondamento.

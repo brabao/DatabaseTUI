@@ -210,6 +210,73 @@ with a heavy profile (`tests/startup_bench.rs`; see CONTRIBUTING). The rules:
   inactive tabs are not lexed at startup; the active tab's are, since the first frame
   shows them.
 
+## Mouse (M8)
+
+Every frame registers what it drew in a `ui::hit::HitMap`: widgets push rectangles with a
+`Target` (a panel, the editor's text, a tab, a tree row or its marker, a grid cell or
+header, an Output or plan row, a divider strip, a dialog and its list rows, the
+completion list and its rows), back to front, and the map answers which target lies under
+a pointer (the last pushed wins). The map belongs to the frame, so a click always acts on
+what the user saw. `app::mouse` maps clicks, double clicks, drags and the wheel to the
+same actions the keys use (it does not have its own behaviour for focus, tree actions,
+tab switching or dialog answers); with a dialog open only the dialog answers. The editor's
+text area is turned into a buffer position by `EditorGeometry::pos_at`, rebuilt at event
+time from the tab's buffer and view and the last drawn area, so a gutter that gained a
+digit does not misplace a click; the standard keymap is in `editor::mouse`, vim's in
+`editor::vim::mouse` (a click is a count-less motion that never enters `.` or the undo
+history, except that a click in insert mode ends the insert typed so far, as the arrows
+do in Vim; see the design's section 10).
+
+Mouse capture (modes 1000, 1002 and 1006, never 1003) is written by `setup_terminal` after
+the alternate screen when `mouse = true`, and undone on exit and in the panic hook
+(`EnableMouse`/`DisableMouse`, unit-tested for the sequences). Lists that keep their own
+first visible row (Files, Databases, Output, the grid, the plan) clamp it to
+`len - height` when they shrink, so a click never makes a list jump.
+
+## Theme and color mode (M8)
+
+`ui::theme::Theme` holds the semantic colors; nothing outside it names a color (a test
+scans the sources for that). `main` reads `COLORTERM` and `TERM` once (`detect_modes`) and
+puts the resulting `ColorMode` (`Truecolor` or `Indexed256`) in `Settings::color_mode`, a
+`serde(skip)` field, so `App::new` keeps its signature and `TestApp` gets `Indexed256`.
+`Theme::resolve(table, mode)` builds the theme from the raw `[theme]` value of
+`config.toml`: the dark or light base palette (hand-picked in both `Rgb` and a 256-color
+form, never the 16 system colors), then the overrides (a name, `"#rrggbb"`, or a number
+from 0 to 255; hex values go through `nearest_256` in 256-color mode). Every problem is a
+translated warning for the startup messages and leaves that field alone; a bad `[theme]`
+never resets the rest of the file.
+
+## Panel sizes (M8)
+
+`app::layout::PanelSizes` (`left_pct: Option<u16>`, `files_pct`, `bottom_pct`) feeds
+`layout::compute`, which returns the panel rectangles and the divider strips the mouse
+drags. `left_pct = None` keeps the default rule (22% of the width, clamped to 24..40
+columns); `Some(p)` is a user choice, clamped to 16 columns up to leaving 40 for the
+editor. `Alt+Shift`+arrows (`nudge`) and a divider drag (`set_from_pointer`) store the
+percentage whose drawn size is closest to the target; `reset` (double click on a divider,
+or "Reset layout" in the palette) goes back to the defaults. The sizes are saved in
+`session.toml` only when they differ from the defaults, and old sessions without them
+still load.
+
+## The `testing` feature (M8)
+
+The in-memory fake driver (`db::testing`) and the fake SSH tunnel exist only under
+`cfg(any(test, feature = "testing"))`. Integration tests and examples get the feature from
+a self dev-dependency (`databasetui = { path = ".", features = ["testing"] }`); a release
+build cannot select a fake driver and does not contain one.
+
+## Release (M8)
+
+`.github/workflows/release.yml` builds `databasetui` for four targets (static musl on
+x86_64 and aarch64 Linux, native macOS on both architectures) with `--locked`, smoke-tests
+`--version`, packs `databasetui-<target>.tar.gz`, writes `SHA256SUMS`, attests provenance
+(only on a `v*` tag) and creates a draft GitHub Release. On the musl targets `mimalloc` is
+the global allocator (`#[cfg(target_env = "musl")]` in `main.rs`): musl's allocator made the
+formatter and the editor sync about twice as slow. `install.sh` (POSIX `sh`, curl only,
+SHA-256 checked, tested by `scripts/test-install.sh` against a fake release) installs the
+binary. Release profile: thin LTO, one codegen unit, `strip`. The steps, the dry run and the
+future channels are in [RELEASING.md](RELEASING.md).
+
 ## Concurrency model (spec §7.3)
 
 - The main thread runs the UI loop: it drains one `std::sync::mpsc` channel of

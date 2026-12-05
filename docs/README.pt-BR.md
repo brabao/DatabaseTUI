@@ -3,11 +3,11 @@
 Um cliente de banco de dados rápido para o terminal, com fluxo de trabalho parecido com
 o DataGrip, escrito em Rust com [ratatui](https://ratatui.rs). O binário se chama `databasetui` (durante o desenvolvimento era `dbtui`; para continuar digitando o nome curto, `alias dbtui=databasetui`).
 
-> **Status: em desenvolvimento inicial — marco M7 (EXPLAIN e formatação de SQL).**
-> Planos EXPLAIN e um formatador de SQL sobre o autocomplete e os snippets (M6), o túnel
-> SSH (M5), os bancos de rede, as transações e as
-> proteções para produção (M4), a fundação com SQLite (M1), a produtividade (M2) e o
-> teclado vim (M3).
+> **Status: em desenvolvimento inicial — o marco M8 (acabamento) está pronto.**
+> Mouse, temas, teclas remapeáveis e binários prontos com instalador, sobre os planos
+> EXPLAIN e o formatador de SQL (M7), o autocomplete e os snippets (M6), o túnel SSH
+> (M5), os bancos de rede, as transações e as proteções para produção (M4), a fundação
+> com SQLite (M1), a produtividade (M2) e o teclado vim (M3).
 
 Disponível agora:
 
@@ -56,7 +56,14 @@ Disponível agora:
   selecionadas, e o vim ganha o operador `=`. Só muda espaços e a caixa das
   palavras-chave. Veja [Formatar SQL](#formatar-sql).
 
-Em breve: acabamento (mouse, temas, teclas remapeáveis, empacotamento). Veja o roteiro abaixo.
+- **Acabamento (M8):** o mouse nos painéis e no editor (veja [Mouse](#mouse)), um tema
+  truecolor com alternativa de 256 cores, um tema claro e cores próprias (veja
+  [Tema](#tema)), atalhos remapeáveis (veja [Remapear teclas](#remapear-teclas)), painéis
+  redimensionáveis com `Alt+Shift`+setas e binários prontos para Linux e macOS com um
+  instalador de uma linha (veja [Instalar](#instalar)).
+
+Em seguida: os canais de distribuição listados nos follow-ups (crates.io, Homebrew, AUR,
+`.deb` e `.rpm`). Veja o roteiro abaixo.
 
 Também disponível em: [English](../README.md).
 
@@ -963,7 +970,16 @@ do vim, inclusive na inserção, e no meio de um comando pendente: `Ctrl+W` fech
 padrão. O vim só usa acordes que a tabela deixa livres: `Ctrl+r`, `Ctrl+v`, `Ctrl+d`,
 `Ctrl+u` e `Ctrl+c` (que é o `Esc`). A barra de busca (`Ctrl+F`, `Ctrl+H`) funciona como
 sempre. A leader (`<Space>`) e as teclas depois dela podem ser trocadas no `[keys.vim]`
-(veja [Remapear teclas](#remapear-teclas)).
+(veja [Remapear teclas](#remapear-teclas)). Por exemplo, com `,` de leader e `x` para o
+EXPLAIN:
+
+```toml
+[keys.vim]
+leader = ","
+run = "r"        # ,r executa
+explain = "x"    # ,x faz o EXPLAIN
+explain_analyze = "X"
+```
 
 **Registrador e clipboard.** Há um registrador só, o padrão. Todo yank, delete e change
 grava nele e também copia o texto para o clipboard (OSC 52 e, quando existe, o clipboard
@@ -1275,8 +1291,9 @@ format = "f"
   caixa, e depois um caractere, `F1`–`F12`, `Enter`, `Esc`, `Tab`, `Backspace`, `Delete`,
   `Insert`, `Home`, `End`, `PgUp`/`PageUp`, `PgDn`/`PageDown`, `Up`/`Down`/`Left`/`Right`
   (ou `↑↓←→`) ou `Space`. `Shift+Tab` é a tecla de tab reverso e `Shift+a` é `A`; com
-  `Ctrl` ou `Alt`, a caixa da letra não importa (a ajuda a mostra maiúscula: `Ctrl+E`). Nas teclas que não são caracteres o
-  `Shift` conta: `Alt+Shift+←` não é `Alt+←`, e `Shift+F5` não executa.
+  `Ctrl` ou `Alt`, a caixa da letra não importa (a ajuda a mostra maiúscula: `Ctrl+E`). Nas
+  teclas que não são caracteres o `Shift` conta: `Alt+Shift+←` não é `Alt+←`, e `Shift+F5`
+  não executa.
 - **Teclas de digitação valem só fora do editor.** No `[keys]`, um caractere sem
   `Ctrl`/`Alt`, `Tab`, `Shift+Tab`, `Enter`, `Backspace`, `Delete`, `Esc`, as setas,
   `Home`/`End` e `PgUp`/`PgDn` (sozinhas ou com `Shift`) valem só com o foco num painel,
@@ -1521,6 +1538,11 @@ e qualquer outro valor, inglês.
 | `~/.local/share/databasetui/drafts/` | rascunhos de abas sujas, apagados ao sair normalmente (pasta 0700, arquivos 0600) |
 | `~/.local/share/databasetui/instance.lock` | travado pelo databasetui dono da sessão e dos rascunhos (modo 0600) |
 
+Os caminhos acima são os do Linux (`$XDG_CONFIG_HOME` e `$XDG_DATA_HOME` os movem). No
+macOS as duas pastas são `~/Library/Application Support/databasetui` (configuração e dados
+lado a lado); no Windows são `%APPDATA%\databasetui\config` e `\data`. `databasetui --help`
+mostra as pastas em uso.
+
 Defina `DATABASETUI_HOME=<dir>` para usar `<dir>/config` e `<dir>/data`.
 
 ## Roteiro
@@ -1536,7 +1558,7 @@ Detalhes em [docs/superpowers/plans/2026-11-28-roadmap.md](superpowers/plans/202
 | M5 (concluído) | Túnel SSH |
 | M6 (concluído) | Autocomplete e snippets |
 | M7 (concluído) | EXPLAIN e formatação de SQL |
-| M8 | Polimento: mouse, temas, atalhos remapeáveis, empacotamento |
+| M8 (pronto) | Polimento: mouse, temas, atalhos remapeáveis, empacotamento |
 
 ## Compilar e testar
 

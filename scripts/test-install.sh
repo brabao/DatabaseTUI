@@ -401,6 +401,9 @@ cp "$work/pkg/databasetui-$native/databasetui" "$evil/databasetui-$native/"
 printf 'x\n' >"$evil/databasetui-$native/extra"
 printf 'x\n' >"$evil/other/databasetui"
 ln -s /etc "$evil/link"
+printf 'x\n' >"$evil/databasetui-$native/a b"
+# A hard link to the binary: tar stores the second name as a link entry.
+ln "$evil/databasetui-$native/databasetui" "$evil/databasetui-$native/hard"
 # The binary as a symlink: allowed by name, refused once extracted.
 evil_link="$work/evil link"
 mkdir -p "$evil_link/databasetui-$native"
@@ -434,6 +437,8 @@ archive_refused "a ./ prefix" "$evil" "./databasetui-$native/databasetui"
 archive_refused "no binary" "$evil" other/databasetui
 archive_refused "a symlink entry" "$evil" "databasetui-$native/databasetui" link
 archive_refused "the binary as a symlink" "$evil_link" "databasetui-$native/README.md" "databasetui-$native/databasetui"
+archive_refused "a member with a space in its name" "$evil" "databasetui-$native/databasetui" "databasetui-$native/a b"
+archive_refused "a hard-link member" "$evil" "databasetui-$native/databasetui" "databasetui-$native/hard"
 archive_refused "the binary twice" "$evil" "databasetui-$native/databasetui" "databasetui-$native/databasetui"
 # A `..` member: GNU tar and bsdtar spell the rename option differently.
 if tar --version 2>/dev/null | grep -q 'GNU tar'; then
