@@ -233,10 +233,12 @@ All visible text goes through `src/i18n.rs`; never put string literals in UI cod
 Shortcuts live in `src/app/keys.rs` (see "Actions and key bindings" in
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)).
 
-1. Add an `Action` variant, list it in `Action::ALL` and give it a title in
-   `Action::title` (a `Msg` with both translations). Titles must be distinct in every
-   locale, since the command palette lists them all.
-2. Add a `Binding` to `BINDINGS` with its scope, and handle the action in `App::dispatch`.
+1. Add an `Action` variant, list it in `Action::ALL`, give it a title in
+   `Action::title` (a `Msg` with both translations) and a `config_name` (its name in the
+   `[keys]` tables of `config.toml`, unique within its table). Titles must be distinct in
+   every locale, since the command palette lists them all.
+2. Add a `DefaultBinding` to `DEFAULT_BINDINGS` with its scope, and handle the action in
+   `App::dispatch`. Default bindings must not conflict (a test checks it).
    Scopes are `Global` (always; give it a `Ctrl`, `Alt` or F key so it never steals a
    key the vim engine types or uses), `OutsideEditor`, or `Panel(Files | Databases |
    Result | Output)` for a key that only acts with that panel focused (plain letters are
@@ -244,10 +246,11 @@ Shortcuts live in `src/app/keys.rs` (see "Actions and key bindings" in
    as `Esc` back to the editor does. An action run from the palette must work too: a
    panel action shows and focuses its panel and acts on its selection.
 3. An action with no shortcut (reached from the palette only) goes in
-   `Action::PALETTE_ONLY` instead of `BINDINGS`.
+   `Action::PALETTE_ONLY` instead of `DEFAULT_BINDINGS`.
 4. Update the shortcut tables in `README.md` and `docs/README.pt-BR.md` (the help and
-   the README group actions that share an `Action::help_title` in one row); the
-   `readme_shortcuts` tests fail when a binding is missing from them.
+   the README group actions that share an `Action::help_title` in one row) and the
+   "Remapping keys" name tables; the `readme_shortcuts` tests fail when a binding or a
+   name is missing from them.
 
 Panel movement keys (arrows, `PgUp`/`PgDn`, `Home`/`End`, and `h j k l`, `gg`, `G` and
 counts with vim) are not actions: they go through `app::nav` (`NavKeys::translate`) and

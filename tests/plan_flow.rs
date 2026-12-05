@@ -277,9 +277,10 @@ fn already_explain_is_refused() {
             ctrl_e(&mut t);
         }
         assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+        let msg = trf(Msg::AlreadyExplain, &[("key", &"F5")]);
         assert_eq!(
             t.app.status_message(),
-            Some((tr(Msg::AlreadyExplain), MessageLevel::Warning))
+            Some((msg.as_str(), MessageLevel::Warning))
         );
         assert!(t.app.tabs().active().running.is_none());
     }
@@ -507,7 +508,11 @@ fn plan_keys() {
     let mut t = plan_focused("plan_keys");
     // The tree: Sort with its Seq Scan.
     let screen = t.screen();
-    for text in ["Sort", "Seq Scan", "orders o", tr(Msg::PlanFooter)] {
+    let footer = trf(
+        Msg::PlanFooter,
+        &[("raw", &"[r]"), ("details", &"[v]"), ("copy", &"[y]")],
+    );
+    for text in ["Sort", "Seq Scan", "orders o", footer.as_str()] {
         assert!(screen.contains(text), "{text}: {screen}");
     }
     // `v` opens the details of the node under the cursor: every prop.

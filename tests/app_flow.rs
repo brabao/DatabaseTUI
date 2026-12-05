@@ -6358,3 +6358,119 @@ fn save_as_resolves_editorconfig_again() {
     assert!(s.indent_tabs);
     assert_eq!(s.line_limit(120), Some(60));
 }
+
+// --- Remappable keys (`[keys]`) ---
+
+/// Settings tweak that sets the `[keys]` section to `toml` (written as the
+/// section's body, with its sub-tables as `[keys.x]`).
+fn with_keys(toml: &str) -> impl FnOnce(&mut Settings) + '_ {
+    move |s: &mut Settings| {
+        let table: toml::Table = toml.parse().unwrap();
+        s.keys = databasetui::config::keys::KeySettings::from_value(&table["keys"]);
+    }
+}
+
+#[test]
+fn remapped_key_runs() {
+    let mut t = TestApp::with_settings(with_keys("[keys]\nrun = \"Ctrl+R\""));
+    // Before anything runs, the result panel names the new key.
+    let s = t.screen();
+    let hint = trf(Msg::ResultHint, &[("key", &"Ctrl+R")]);
+    assert!(s.contains(&hint), "{s}");
+    // So does the status bar.
+    assert!(s.contains(&format!("Ctrl+R {}", tr(Msg::KeyRun))), "{s}");
+    assert_eq!(
+        t.app
+            .bindings()
+            .keys_label(databasetui::app::keys::Action::Run),
+        Some("Ctrl+R".into())
+    );
+    t.pick_connection();
+    t.type_str("select name from customers;");
+    // F5 no longer runs.
+    t.plain(KeyCode::F(5));
+    assert!(t.app.tabs().active().running.is_none());
+    t.key(KeyCode::Char('r'), KeyModifiers::CONTROL);
+    t.pump_until("the statement ran", TIMEOUT, |a| {
+        let tab = a.tabs().active();
+        tab.running.is_none() && tab.results.len() == 1
+    });
+    assert_eq!(TestApp::result_rows(&t.app), 2);
+    // The help shows the new key in the Run row.
+    t.plain(KeyCode::F(12));
+    let s = t.screen_sized(120, 90);
+    let row = s
+        .lines()
+        .find(|l| l.contains(tr(Msg::KeyRun)))
+        .unwrap_or_else(|| panic!("{s}"));
+    assert!(row.contains("Ctrl+R") && !row.contains("F5"), "{row}");
+    t.plain(KeyCode::Esc);
+    // And so does the palette.
+    t.key(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    t.type_str(tr(Msg::KeyRun));
+    let s = t.screen();
+    let row = s
+        .lines()
+        .find(|l| l.contains(tr(Msg::KeyRun)) && !l.contains('>'))
+        .unwrap_or_else(|| panic!("{s}"));
+    assert!(row.contains("Ctrl+R"), "{row}");
+}
+
+#[test]
+fn remapped_explain_message_names_the_run_key() {
+    let mut t = TestApp::with_settings(with_keys("[keys]\nrun = \"Ctrl+R\""));
+    t.pick_connection();
+    t.type_str("explain select 1;");
+    t.key(KeyCode::Char('e'), KeyModifiers::CONTROL);
+    let (msg, _) = t.app.status_message().expect("a warning");
+    assert_eq!(msg, trf(Msg::AlreadyExplain, &[("key", &"Ctrl+R")]));
+}
+
+#[test]
+fn key_warnings_at_startup() {
+    let t = TestApp::with_settings(with_keys("[keys]\nfoo = \"F1\"\nformat = \"Ctrl+F\""));
+    let (msg, level) = t.app.status_message().expect("key warnings");
+    let unknown = trf(
+        Msg::KeysUnknownAction,
+        &[("name", &"foo"), ("table", &"keys")],
+    );
+    let conflict = trf(
+        Msg::KeysConflict,
+        &[
+            ("key", &"Ctrl+F"),
+            ("other", &"keys.find"),
+            ("table", &"keys"),
+            ("name", &"format"),
+        ],
+    );
+    assert!(msg.contains(&unknown), "{msg}");
+    assert!(msg.contains(&conflict), "{msg}");
+    assert_eq!(level, MessageLevel::Warning);
+}
+
+#[test]
+fn text_key_types_in_the_editor_and_runs_outside() {
+    let mut t = TestApp::with_settings(with_keys(
+        "[keys]\nrun = \"r\"\n[keys.files]\nrename = \"m\"\n[keys.plan]\nraw = \"t\"",
+    ));
+    assert_eq!(t.app.status_message(), None);
+    t.pick_connection();
+    t.type_str("select 1 from customers;");
+    assert_eq!(
+        t.app.tabs().active().buffer.text(),
+        "select 1 from customers;"
+    );
+    assert!(t.app.tabs().active().running.is_none());
+    // In the Files panel, `r` runs the active tab.
+    t.plain(KeyCode::F(1));
+    assert_eq!(t.app.focus(), Focus::Files);
+    t.plain(KeyCode::Char('r'));
+    t.pump_until("the statement ran", TIMEOUT, |a| {
+        let tab = a.tabs().active();
+        tab.running.is_none() && tab.results.len() == 1
+    });
+    // The help says such keys work outside the editor only.
+    t.plain(KeyCode::F(12));
+    let s = t.screen_sized(120, 90);
+    assert!(s.contains(tr(Msg::HelpTextKeysNote)), "{s}");
+}

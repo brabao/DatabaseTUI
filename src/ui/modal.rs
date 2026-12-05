@@ -14,9 +14,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Widget, Wrap};
 
-use crate::app::keys::{
-    keys_label, Action, Chord, Keymaps, PanelScope, Scope, BINDINGS, COMPLETION_HELP, VIM_HELP,
-};
+use crate::app::keys::{Action, Bindings, Chord, Keymaps, PanelScope, Scope, COMPLETION_HELP};
 use crate::app::nav::NAV_HELP;
 use crate::app::tx::AfterTx;
 use crate::config::connections::ConnectionConfig;
@@ -1171,6 +1169,8 @@ pub struct ModalView<'a> {
     pub connections: &'a [ConnectionConfig],
     /// Colors.
     pub theme: &'a Theme,
+    /// The key bindings (the help and the palette show their keys).
+    pub bindings: &'a Bindings,
 }
 
 /// A `w` x `h` rectangle centered in `area`, clamped to it.
@@ -1243,7 +1243,9 @@ impl ModalView<'_> {
                         0
                     },
             ),
-            Modal::Help { vim, .. } => (HELP_WIDTH, help_len(*vim).saturating_add(2)),
+            Modal::Help { vim, .. } => {
+                (HELP_WIDTH, help_len(*vim, self.bindings).saturating_add(2))
+            }
             Modal::TextView(st) => {
                 let w = (u32::from(area.width) * 9 / 10) as u16;
                 let cap = (u32::from(area.height) * 9 / 10) as u16;
@@ -1545,7 +1547,7 @@ impl Widget for ModalView<'_> {
                     })
                     .collect(),
             },
-            Modal::Help { vim, .. } => help_lines(t, *vim),
+            Modal::Help { vim, .. } => help_lines(t, *vim, self.bindings),
             Modal::TextView(st) => {
                 st.view.set((inner.width as usize, inner.height as usize));
                 st.window(inner.width as usize, inner.height as usize)
@@ -1554,7 +1556,7 @@ impl Widget for ModalView<'_> {
                     .collect()
             }
             Modal::Export(st) => export_lines(st, t, usize::from(inner.width)),
-            Modal::Palette(p) => palette_lines(p, t, inner.width as usize),
+            Modal::Palette(p) => palette_lines(p, t, inner.width as usize, self.bindings),
             Modal::Password { error, input, .. } => {
                 let shown = password_shown(input, usize::from(inner.width));
                 let mut out = vec![Line::styled(format!("{}{shown}", password_label()), text)];
@@ -1677,7 +1679,12 @@ fn cut(text: &str, width: usize) -> String {
 const PALETTE_ITEMS: usize = 12;
 
 /// The palette's query line and the visible window of matches.
-fn palette_lines(p: &PaletteState, t: &Theme, width: usize) -> Vec<Line<'static>> {
+fn palette_lines(
+    p: &PaletteState,
+    t: &Theme,
+    width: usize,
+    bindings: &Bindings,
+) -> Vec<Line<'static>> {
     use unicode_width::UnicodeWidthStr;
     let mut out = vec![Line::styled(
         format!("> {}", p.query),
@@ -1693,7 +1700,7 @@ fn palette_lines(p: &PaletteState, t: &Theme, width: usize) -> Vec<Line<'static>
     let first = (p.selected + 1).saturating_sub(PALETTE_ITEMS);
     for (i, a) in p.matches.iter().enumerate().skip(first).take(PALETTE_ITEMS) {
         let title = tr(a.title());
-        let keys = keys_label(*a).unwrap_or_default();
+        let keys = bindings.keys_label(*a).unwrap_or_default();
         let pad = width.saturating_sub(title.width() + keys.width()).max(1);
         let mut st = Style::default().fg(t.text);
         if i == p.selected {
@@ -1720,8 +1727,8 @@ const HELP_WIDTH: u16 = 72;
 const HELP_PAGE: usize = 10;
 
 /// The help text: global keys, a section per panel and the panels'
-/// navigation keys, all from [`BINDINGS`] and [`NAV_HELP`].
-fn help_lines(t: &Theme, vim: bool) -> Vec<Line<'static>> {
+/// navigation keys, all from the effective [`Bindings`] and [`NAV_HELP`].
+fn help_lines(t: &Theme, vim: bool, bindings: &Bindings) -> Vec<Line<'static>> {
     let heading = |m: Msg| {
         Line::styled(
             tr(m),
@@ -1734,8 +1741,19 @@ fn help_lines(t: &Theme, vim: bool) -> Vec<Line<'static>> {
             Span::styled(tr(m), Style::default().fg(t.text)),
         ])
     };
+    let note = |m: Msg| Line::styled(format!("  {}", tr(m)), Style::default().fg(t.dim));
     let mut out = vec![heading(Msg::HelpGlobal)];
-    out.extend(help_entries(|s| !matches!(s, Scope::Panel(_)), vim).map(|(k, m)| entry(&k, m)));
+    out.extend(
+        help_entries(bindings, |s| !matches!(s, Scope::Panel(_)), vim).map(|(k, m)| entry(&k, m)),
+    );
+    // A typing key from `[keys]` works outside the editor only.
+    if bindings
+        .entries()
+        .iter()
+        .any(|b| b.user && b.scope == Scope::OutsideEditor)
+    {
+        out.push(note(Msg::HelpTextKeysNote));
+    }
     for (title, panel) in [
         (Msg::FilesTitle, PanelScope::Files),
         (Msg::DbTreeTitle, PanelScope::Databases),
@@ -1745,7 +1763,9 @@ fn help_lines(t: &Theme, vim: bool) -> Vec<Line<'static>> {
     ] {
         out.push(Line::raw(""));
         out.push(heading(title));
-        out.extend(help_entries(|s| s == Scope::Panel(panel), vim).map(|(k, m)| entry(&k, m)));
+        out.extend(
+            help_entries(bindings, |s| s == Scope::Panel(panel), vim).map(|(k, m)| entry(&k, m)),
+        );
     }
     out.push(Line::raw(""));
     out.push(heading(Msg::HelpNavigation));
@@ -1755,13 +1775,12 @@ fn help_lines(t: &Theme, vim: bool) -> Vec<Line<'static>> {
     out.push(Line::raw(""));
     out.push(heading(Msg::HelpCompletion));
     out.extend(COMPLETION_HELP.iter().map(|(k, m)| entry(k, *m)));
-    let note = |m: Msg| Line::styled(format!("  {}", tr(m)), Style::default().fg(t.dim));
     out.push(note(Msg::CompletionHelpPaletteNote));
     if vim {
         out.push(note(Msg::CompletionHelpVimNote));
         out.push(Line::raw(""));
         out.push(heading(Msg::HelpVim));
-        out.extend(VIM_HELP.iter().map(|(k, m)| entry(k, *m)));
+        out.extend(bindings.vim_help().iter().map(|(k, m)| entry(k, *m)));
     }
     out
 }
@@ -1770,10 +1789,15 @@ fn help_lines(t: &Theme, vim: bool) -> Vec<Line<'static>> {
 /// accepted by `scope`. Actions sharing a [`Action::help_title`] (focus
 /// cycle, focus move) collapse into one row, their labels joined by
 /// `" / "`.
-fn help_entries(scope: impl Fn(Scope) -> bool, vim: bool) -> impl Iterator<Item = (String, Msg)> {
+fn help_entries(
+    bindings: &Bindings,
+    scope: impl Fn(Scope) -> bool,
+    vim: bool,
+) -> impl Iterator<Item = (String, Msg)> {
     let mut rows: Vec<(Vec<String>, Msg)> = Vec::new();
     for a in Action::ALL {
-        let labels: Vec<String> = BINDINGS
+        let labels: Vec<String> = bindings
+            .entries()
             .iter()
             .filter(|b| b.action == *a && scope(b.scope) && (!vim || b.keymaps == Keymaps::Both))
             .flat_map(|b| b.chords.iter().map(Chord::label))
@@ -1790,13 +1814,13 @@ fn help_entries(scope: impl Fn(Scope) -> bool, vim: bool) -> impl Iterator<Item 
 }
 
 /// Number of lines of the help text.
-fn help_len(vim: bool) -> u16 {
-    u16::try_from(help_lines(&Theme::default(), vim).len()).unwrap_or(u16::MAX)
+fn help_len(vim: bool, bindings: &Bindings) -> u16 {
+    u16::try_from(help_lines(&Theme::default(), vim, bindings).len()).unwrap_or(u16::MAX)
 }
 
 /// Largest useful [`Modal::Help`] scroll in a frame of `area`.
-pub fn help_max_scroll(area: Rect, vim: bool) -> usize {
-    let len = help_len(vim);
+pub fn help_max_scroll(area: Rect, vim: bool, bindings: &Bindings) -> usize {
+    let len = help_len(vim, bindings);
     let h = centered(area, HELP_WIDTH, len.saturating_add(2)).height;
     usize::from(len).saturating_sub(usize::from(h.saturating_sub(2)))
 }
@@ -1870,6 +1894,7 @@ mod tests {
             modal: m,
             connections: conns,
             theme: &theme,
+            bindings: &Bindings::defaults(),
         }
         .render(area, &mut buf);
         buf.content().iter().map(|c| c.symbol()).collect()
@@ -2037,6 +2062,7 @@ mod tests {
             modal: &m,
             connections: &[],
             theme: &theme,
+            bindings: &Bindings::defaults(),
         };
         let (x, y) = v.cursor(area).expect("cursor");
         let mut buf = Buffer::empty(area);
@@ -2114,6 +2140,7 @@ mod tests {
             modal: &m,
             connections: &[],
             theme: &theme,
+            bindings: &Bindings::defaults(),
         }
         .render(area, &mut buf);
         let text: String = buf.content().iter().map(|c| c.symbol()).collect();
@@ -2488,6 +2515,7 @@ mod tests {
             modal: &m,
             connections: &[],
             theme: &theme,
+            bindings: &Bindings::defaults(),
         };
         let (x, y) = v.cursor(Rect::new(0, 0, 80, 24)).expect("cursor");
         let buf = term.backend().buffer();
@@ -2699,6 +2727,7 @@ mod tests {
                     modal: m,
                     connections: &[],
                     theme: &theme,
+                    bindings: &Bindings::defaults(),
                 },
                 f.area(),
             )
@@ -2728,6 +2757,7 @@ mod tests {
             modal: &m,
             connections: &[],
             theme: &theme,
+            bindings: &Bindings::defaults(),
         };
         let area = Rect::new(0, 0, 100, 30);
         let (x, y) = v.cursor(area).expect("cursor");
@@ -2797,6 +2827,7 @@ mod tests {
             modal: &m,
             connections: &[],
             theme: &theme,
+            bindings: &Bindings::defaults(),
         };
         let r = v.rect(area);
         // The field holds 56 columns between the borders and the padding.
@@ -2846,6 +2877,7 @@ mod tests {
             modal: &m,
             connections: &[],
             theme: &Theme::default(),
+            bindings: &Bindings::defaults(),
         };
         let (x, _) = view.cursor(area).expect("cursor shown");
         assert!(x < view.rect(area).right().saturating_sub(1));
@@ -2921,6 +2953,7 @@ mod tests {
             modal: &m,
             connections: &conns,
             theme: &theme,
+            bindings: &Bindings::defaults(),
         }
         .render(area, &mut buf);
         let text: String = buf.content().iter().map(|c| c.symbol()).collect();
@@ -2980,6 +3013,7 @@ mod tests {
                 modal: m,
                 connections: &[],
                 theme: &theme,
+                bindings: &Bindings::defaults(),
             };
             let (x, y) = v.cursor(area).expect("cursor");
             let mut buf = Buffer::empty(area);
@@ -3008,6 +3042,7 @@ mod tests {
             modal: &Modal::ConnectionForm(Box::new(f)),
             connections: &[],
             theme: &theme,
+            bindings: &Bindings::defaults(),
         };
         assert!(v.cursor(area).is_none());
     }
@@ -3067,6 +3102,7 @@ mod tests {
             modal: &m,
             connections: &[],
             theme: &theme,
+            bindings: &Bindings::defaults(),
         };
         let area = Rect::new(0, 0, 80, 24);
         let r = v.rect(area);
@@ -3089,6 +3125,7 @@ mod tests {
                 modal: m,
                 connections: &[],
                 theme: &theme,
+                bindings: &Bindings::defaults(),
             }
             .rect(Rect::new(0, 0, 80, 24))
             .height
@@ -3149,6 +3186,7 @@ mod tests {
             modal: &m,
             connections: &[],
             theme: &theme,
+            bindings: &Bindings::defaults(),
         };
         assert!(v.rect(Rect::new(0, 0, 100, 30)).height >= 6);
     }
@@ -3167,6 +3205,7 @@ mod tests {
             modal: &help,
             connections: &[],
             theme: &theme,
+            bindings: &Bindings::defaults(),
         }
         .render(area, &mut buf);
         let text: String = buf.content().iter().map(|c| c.symbol()).collect();
@@ -3176,7 +3215,7 @@ mod tests {
             .filter(|a| !Action::PALETTE_ONLY.contains(a))
         {
             assert!(text.contains(tr(a.help_title())), "{a:?}");
-            let label = keys_label(*a).unwrap_or_default();
+            let label = Bindings::defaults().keys_label(*a).unwrap_or_default();
             assert!(text.contains(&label), "{a:?} {label}");
         }
         assert!(text.contains(tr(Msg::HelpGlobal)));
@@ -3185,12 +3224,13 @@ mod tests {
             modal: &help,
             connections: &[],
             theme: &theme,
+            bindings: &Bindings::defaults(),
         }
         .render(Rect::new(0, 0, 3, 2), &mut buf);
     }
 
     fn help_text(vim: bool) -> Vec<String> {
-        help_lines(&Theme::default(), vim)
+        help_lines(&Theme::default(), vim, &Bindings::defaults())
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
             .collect()
@@ -3205,7 +3245,7 @@ mod tests {
             let has = |lines: &[String], s: &str| lines.iter().any(|l| l.contains(s));
             assert!(on.iter().any(|l| l == tr(Msg::HelpVim)));
             assert!(!off.iter().any(|l| l == tr(Msg::HelpVim)));
-            for (keys, m) in VIM_HELP {
+            for (keys, m) in crate::app::keys::VIM_HELP {
                 assert!(has(&on, keys) && has(&on, tr(*m)), "{keys}");
                 assert!(!has(&off, tr(*m)), "{keys}");
             }
@@ -3236,7 +3276,7 @@ mod tests {
     #[test]
     fn help_has_panel_and_navigation_sections() {
         init(Locale::PtBr);
-        let lines: Vec<String> = help_lines(&Theme::default(), false)
+        let lines: Vec<String> = help_lines(&Theme::default(), false, &Bindings::defaults())
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
             .collect();
@@ -3298,6 +3338,7 @@ mod tests {
                 modal: m,
                 connections: &[],
                 theme: &theme,
+                bindings: &Bindings::defaults(),
             }
             .render(area, &mut buf);
             buf.content().iter().map(|c| c.symbol()).collect::<String>()
@@ -3308,7 +3349,7 @@ mod tests {
             vim: false,
         };
         assert!(!draw(&m).contains(last));
-        assert!(help_max_scroll(area, false) > 0);
+        assert!(help_max_scroll(area, false, &Bindings::defaults()) > 0);
         assert_eq!(m.handle_key(key(KeyCode::Down), 0), ModalOutcome::Stay);
         assert_eq!(
             m,
@@ -3330,9 +3371,12 @@ mod tests {
         assert!(draw(&m).contains(tr(Msg::HelpGlobal)));
         assert_eq!(m.handle_key(key(KeyCode::Enter), 0), ModalOutcome::Close);
         // A tall frame shows everything: nothing to scroll.
-        let tall = help_len(false) + 2;
-        assert_eq!(help_max_scroll(Rect::new(0, 0, 100, tall), false), 0);
-        assert!(help_max_scroll(Rect::new(0, 0, 100, tall - 1), false) > 0);
+        let tall = help_len(false, &Bindings::defaults()) + 2;
+        assert_eq!(
+            help_max_scroll(Rect::new(0, 0, 100, tall), false, &Bindings::defaults()),
+            0
+        );
+        assert!(help_max_scroll(Rect::new(0, 0, 100, tall - 1), false, &Bindings::defaults()) > 0);
     }
 
     #[test]
@@ -3592,6 +3636,7 @@ mod tests {
             modal: &m,
             connections: &[],
             theme: &theme,
+            bindings: &Bindings::defaults(),
         };
         let (x, y) = v.cursor(area).expect("cursor");
         let buf = term.backend().buffer();
@@ -3622,6 +3667,7 @@ mod tests {
             modal: &m,
             connections: &[],
             theme: &theme,
+            bindings: &Bindings::defaults(),
         };
         let r = v.rect(area);
         let (x, y) = v.cursor(area).expect("cursor");

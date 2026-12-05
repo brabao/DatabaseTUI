@@ -9,6 +9,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::widgets::StatefulWidget;
 use unicode_width::UnicodeWidthChar;
 
+use crate::app::keys::{Action, Bindings};
 use crate::i18n::{tr, trf, Msg};
 use crate::plan::{PlanNode, PlanNote};
 use crate::result::{fit, text_width, PlanTab};
@@ -27,6 +28,8 @@ const OPERATION_MIN: usize = 24;
 pub struct PlanView<'a> {
     /// Colors.
     pub theme: &'a Theme,
+    /// The key bindings (the footer names the plan's keys).
+    pub bindings: &'a Bindings,
 }
 
 /// A number as shown in the plan: at most 2 decimals, `k` or `M` above
@@ -321,6 +324,31 @@ fn put(buf: &mut Buffer, x: u16, y: u16, text: &str, width: usize, right: bool, 
     buf.set_stringn(x, y, shown, width, style);
 }
 
+impl PlanView<'_> {
+    /// The keys under the plan, with the effective bindings (`[r] text
+    /// [v] details [y] copy` by default; only the copy for a plan without
+    /// a tree).
+    fn footer(&self, raw_only: bool) -> String {
+        let key = |a: Action| match self.bindings.keys_label(a) {
+            Some(_) => format!("[{}]", self.bindings.key_hint(a)),
+            None => "[-]".to_string(),
+        };
+        let copy = key(Action::PlanCopyRaw);
+        if raw_only {
+            trf(Msg::PlanFooterRaw, &[("copy", &copy)])
+        } else {
+            trf(
+                Msg::PlanFooter,
+                &[
+                    ("raw", &key(Action::PlanRaw)),
+                    ("details", &key(Action::PlanDetails)),
+                    ("copy", &copy),
+                ],
+            )
+        }
+    }
+}
+
 impl StatefulWidget for PlanView<'_> {
     type State = PlanTab;
 
@@ -343,11 +371,7 @@ impl StatefulWidget for PlanView<'_> {
             buf.set_stringn(
                 area.x,
                 end - 1,
-                tr(if tab.plan.roots.is_empty() {
-                    Msg::PlanFooterRaw
-                } else {
-                    Msg::PlanFooter
-                }),
+                self.footer(tab.plan.roots.is_empty()),
                 width,
                 Style::default().fg(t.dim),
             );
@@ -589,7 +613,11 @@ mod tests {
                 .title(format!(" {} ", title(tab)));
             let inner = block.inner(f.area());
             block.render(f.area(), f.buffer_mut());
-            PlanView { theme: &theme }.render(inner, f.buffer_mut(), tab);
+            PlanView {
+                theme: &theme,
+                bindings: &Bindings::defaults(),
+            }
+            .render(inner, f.buffer_mut(), tab);
         })
         .unwrap();
         term
@@ -639,6 +667,41 @@ mod tests {
         plan.raw.analyzed = true;
         let tab = PlanTab::new(plan);
         assert_eq!(title(&tab), "Plan · ANALYZE desfeito");
+    }
+
+    #[test]
+    fn footer_names_the_effective_keys() {
+        let keys: toml::Table = "[keys.plan]\nraw = \"t\"\ncopy_raw = []".parse().unwrap();
+        let (bindings, w) = Bindings::build(
+            &crate::config::keys::KeySettings::from_value(&keys["keys"]),
+            crate::config::settings::Keymap::Standard,
+        );
+        assert!(w.is_empty(), "{w:?}");
+        let theme = Theme::default();
+        let view = PlanView {
+            theme: &theme,
+            bindings: &bindings,
+        };
+        assert_eq!(
+            view.footer(false),
+            trf(
+                Msg::PlanFooter,
+                &[("raw", &"[t]"), ("details", &"[v]"), ("copy", &"[-]")]
+            )
+        );
+        assert_eq!(
+            view.footer(true),
+            trf(Msg::PlanFooterRaw, &[("copy", &"[-]")])
+        );
+        let defaults = Bindings::defaults();
+        let view = PlanView {
+            theme: &theme,
+            bindings: &defaults,
+        };
+        assert_eq!(
+            view.footer(true),
+            trf(Msg::PlanFooterRaw, &[("copy", &"[y]")])
+        );
     }
 
     #[test]
@@ -704,6 +767,7 @@ mod tests {
                     modal: &modal,
                     connections: &[],
                     theme: &theme,
+                    bindings: &Bindings::defaults(),
                 },
                 f.area(),
             )

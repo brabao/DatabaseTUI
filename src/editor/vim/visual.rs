@@ -169,7 +169,6 @@ impl Vim {
         }
         match c {
             'r' => self.replace_pending = true,
-            ' ' => self.leader_pending = true,
             'i' | 'a' => self.obj_pending = Some(c == 'a'),
             _ => {}
         }

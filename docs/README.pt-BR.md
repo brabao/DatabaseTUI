@@ -92,7 +92,8 @@ docker compose up -d --wait pg18   # também: pg13, mysql80, mysql84, mariadb106
 ### Atalhos de teclado
 
 As tabelas abaixo reproduzem o que a ajuda (`F12`) mostra; um teste confere que elas
-batem com a tabela de atalhos em `src/app/keys.rs`.
+batem com a tabela de atalhos em `src/app/keys.rs`. São as teclas padrão: qualquer uma
+pode ser trocada no `config.toml` (veja [Remapear teclas](#remapear-teclas)).
 
 **Globais**
 
@@ -881,7 +882,8 @@ do vim, inclusive na inserção, e no meio de um comando pendente: `Ctrl+W` fech
 `Ctrl+H` abre o substituir, `Ctrl+F` a busca e `Ctrl+T` um console novo, como no teclado
 padrão. O vim só usa acordes que a tabela deixa livres: `Ctrl+r`, `Ctrl+v`, `Ctrl+d`,
 `Ctrl+u` e `Ctrl+c` (que é o `Esc`). A barra de busca (`Ctrl+F`, `Ctrl+H`) funciona como
-sempre.
+sempre. A leader (`<Space>`) e as teclas depois dela podem ser trocadas no `[keys.vim]`
+(veja [Remapear teclas](#remapear-teclas)).
 
 **Registrador e clipboard.** Há um registrador só, o padrão. Todo yank, delete e change
 grava nele e também copia o texto para o clipboard (OSC 52 e, quando existe, o clipboard
@@ -1059,6 +1061,9 @@ max_line_length = 120  # 40 a 1000; vale quando o .editorconfig não tem
 name = "dark"          # ou "light"
 colors = "auto"        # "auto", "truecolor" ou "256"
 # keyword = "#7aa2f7"  # qualquer cor da lista abaixo, em "#rrggbb" ou de 0 a 255
+
+[keys]                 # veja Remapear teclas abaixo (também [keys.files], [keys.vim], …)
+# run = ["F5", "Ctrl+Enter"]
 ```
 
 Para arquivos do workspace valem os `.editorconfig` dentro da pasta do workspace (os de
@@ -1088,6 +1093,144 @@ O `[theme]` do `config.toml` escolhe uma paleta embutida (`name = "dark"`, o pad
 - **Erros.** Um nome de tema desconhecido, um `colors` inválido, uma cor mal escrita ou uma
   chave desconhecida geram um aviso na barra de status e o campo fica com o padrão; o
   resto do arquivo vale.
+
+### Remapear teclas
+
+Toda ação das tabelas de atalhos pode ganhar outras teclas no `config.toml`, e também as
+ações que só estão na paleta de comandos:
+
+```toml
+[keys]                       # ações globais e de fora do editor
+run = ["F5", "Ctrl+Enter"]   # uma tecla ou uma lista; substitui as padrão
+format = "Alt+Shift+F"
+explain_analyze = []         # sem atalho (continua na paleta)
+toggle_keymap = "Ctrl+Alt+K" # ações só da paleta também aceitam tecla
+
+[keys.files]
+new_file = "n"
+
+[keys.result]
+copy = ["y", "Ctrl+C"]
+
+[keys.vim]
+leader = "Space"             # ou ",", "\\", …
+run = "r"                    # a tecla depois da leader
+explain = "e"
+explain_analyze = "E"
+format = "f"
+```
+
+- **Substituir.** Definir uma ação substitui todas as teclas padrão dela naquela tabela; as
+  ações que não aparecem ficam com as delas. `[]` deixa a ação sem tecla (a paleta continua
+  rodando-a). A ajuda (`F12`), a paleta, a barra de status e as mensagens que citam uma
+  tecla ("Tecle F5 para executar", o rodapé da aba Plan) mostram as suas teclas.
+- **Notação.** A mesma que a ajuda mostra: `Ctrl+`, `Alt+` e `Shift+`, sem diferença de
+  caixa, e depois um caractere, `F1`–`F12`, `Enter`, `Esc`, `Tab`, `Backspace`, `Delete`,
+  `Insert`, `Home`, `End`, `PgUp`/`PageUp`, `PgDn`/`PageDown`, `Up`/`Down`/`Left`/`Right`
+  (ou `↑↓←→`) ou `Space`. `Shift+Tab` é a tecla de tab reverso e `Shift+a` é `A`; com
+  `Ctrl` ou `Alt`, a caixa da letra não importa. Nas teclas que não são caracteres o
+  `Shift` conta: `Alt+Shift+←` não é `Alt+←`, e `Shift+F5` não executa.
+- **Teclas de digitação valem só fora do editor.** No `[keys]`, um caractere sem
+  `Ctrl`/`Alt`, `Tab`, `Shift+Tab`, `Enter`, `Backspace`, `Delete`, `Esc`, as setas,
+  `Home`/`End` e `PgUp`/`PgDn` (sozinhas ou com `Shift`) valem só com o foco num painel,
+  como o `?` da ajuda: com `run = "r"` o editor continua digitando `r`. As tabelas de
+  painel (`[keys.files]`, `[keys.result]`, …) valem no painel delas.
+- **Conflito nunca passa em silêncio.** A mesma tecla em duas ações que podem valer ao mesmo
+  tempo (uma global e qualquer outra; uma de fora do editor e a de qualquer painel; duas do
+  mesmo painel) gera um aviso na inicialização com a tecla e as duas ações, e o app fica
+  com o padrão. Quando a sua tecla é a padrão de outra ação, a sua é ignorada: remapeie a
+  outra também (`format = "Ctrl+F"` precisa de `find = "Ctrl+G"` ou parecido). Entre duas
+  teclas suas, fica ignorada a que vem depois na lista abaixo. Tabela ou ação
+  desconhecida, ou tecla que não se lê, também gera aviso e deixa a ação com as teclas
+  padrão; o resto do arquivo continua valendo.
+- **Vim.** Com `keymap = "vim"`, uma tecla global sua num `Ctrl` que o vim usa
+  (`Ctrl+D/U/R/V/O/I/A/X/N/P/E/Y/W/H/T/B/F`) gera um aviso informativo: a sua tecla vence
+  o vim, como as globais padrão (veja [Modo vim](#modo-vim)). O `[keys.vim]` define a
+  leader, um caractere sem `Ctrl`/`Alt` (quando não é o espaço, o espaço anda um caractere
+  para a direita, como no vim), e as teclas depois dela, caracteres distintos.
+- **Não são remapeáveis**, por serem as convenções de cada esquema: as teclas de edição no
+  editor (setas, `Ctrl+C`/`V`/`Z` do esquema padrão, movimentos e operadores do vim), as
+  teclas de navegação dos painéis, as da lista do autocomplete e as dos diálogos. Sequências
+  de teclas (`Ctrl+K Ctrl+C`) não existem, e uma mudança só vale depois de reiniciar.
+
+Os nomes, por tabela (a ordem da lista decide entre duas teclas suas):
+
+| Tabela | Nome | Ação |
+|---|---|---|
+| `[keys]` | `run` | Executar |
+| `[keys]` | `explain` | Explain |
+| `[keys]` | `explain_analyze` | Explain analyze |
+| `[keys]` | `format` | Formatar SQL |
+| `[keys]` | `cancel` | Cancelar execução |
+| `[keys]` | `commit` | Commit |
+| `[keys]` | `rollback` | Rollback |
+| `[keys]` | `choose_connection` | Escolher conexão |
+| `[keys]` | `new_console` | Novo console |
+| `[keys]` | `close_tab` | Fechar aba |
+| `[keys]` | `next_tab` | Próxima aba |
+| `[keys]` | `prev_tab` | Aba anterior |
+| `[keys]` | `save` | Salvar |
+| `[keys]` | `quit` | Sair |
+| `[keys]` | `help` | Ajuda |
+| `[keys]` | `toggle_files` | Arquivos: mostrar, focar, ocultar |
+| `[keys]` | `toggle_databases` | Bancos: mostrar, focar, ocultar |
+| `[keys]` | `toggle_result` | Resultado: mostrar, focar, ocultar |
+| `[keys]` | `toggle_output` | Saída: mostrar, focar, ocultar |
+| `[keys]` | `fullscreen` | Editor em tela cheia |
+| `[keys]` | `focus_next` | Focar o próximo painel |
+| `[keys]` | `focus_prev` | Focar o painel anterior |
+| `[keys]` | `focus_left` | Focar o painel à esquerda |
+| `[keys]` | `focus_right` | Focar o painel à direita |
+| `[keys]` | `focus_up` | Focar o painel acima |
+| `[keys]` | `focus_down` | Focar o painel abaixo |
+| `[keys]` | `back_to_editor` | Voltar ao editor |
+| `[keys]` | `command_palette` | Paleta de comandos |
+| `[keys]` | `find` | Buscar |
+| `[keys]` | `replace` | Substituir |
+| `[keys]` | `toggle_keymap` | Alternar teclado padrão/vim |
+| `[keys]` | `toggle_tx_mode` | Alternar autocommit/manual |
+| `[keys]` | `reload_snippets` | Recarregar snippets |
+| `[keys.files]` | `open` | Abrir arquivo / expandir pasta |
+| `[keys.files]` | `new_file` | Novo arquivo |
+| `[keys.files]` | `new_folder` | Nova pasta |
+| `[keys.files]` | `rename` | Renomear |
+| `[keys.files]` | `delete` | Excluir arquivo |
+| `[keys.files]` | `filter` | Filtrar árvore |
+| `[keys.databases]` | `filter` | Filtrar árvore |
+| `[keys.databases]` | `toggle` | Expandir / recolher nó |
+| `[keys.databases]` | `new_connection` | Nova conexão |
+| `[keys.databases]` | `edit_connection` | Editar conexão |
+| `[keys.databases]` | `delete_connection` | Excluir conexão |
+| `[keys.databases]` | `reload` | Recarregar metadados |
+| `[keys.result]` | `view_cell` | Ver valor |
+| `[keys.result]` | `prev_tab` | Resultado anterior |
+| `[keys.result]` | `next_tab` | Próximo resultado |
+| `[keys.result]` | `copy` | Copiar seleção |
+| `[keys.result]` | `copy_as` | Copiar como… |
+| `[keys.result]` | `export` | Exportar… |
+| `[keys.result]` | `select_all` | Selecionar tudo |
+| `[keys.result]` | `search` | Buscar na grade |
+| `[keys.result]` | `next_match` | Próxima ocorrência |
+| `[keys.result]` | `prev_match` | Ocorrência anterior |
+| `[keys.plan]` | `prev_tab` | Resultado anterior |
+| `[keys.plan]` | `next_tab` | Próximo resultado |
+| `[keys.plan]` | `toggle` | Expandir / recolher nó do plano |
+| `[keys.plan]` | `collapse` | Recolher nó / ir ao pai (bruto: rolar ←) |
+| `[keys.plan]` | `expand` | Expandir nó do plano (bruto: rolar →) |
+| `[keys.plan]` | `details` | Detalhes do nó do plano |
+| `[keys.plan]` | `raw` | Plano: árvore / texto bruto |
+| `[keys.plan]` | `copy_raw` | Copiar texto do plano |
+| `[keys.output]` | `filter` | Filtro: todas / aba / conexão da aba |
+| `[keys.output]` | `search` | Pesquisar no histórico |
+| `[keys.output]` | `go_to_error` | Ir para o erro |
+| `[keys.output]` | `reopen` | Abrir SQL em novo console |
+| `[keys.output]` | `view_sql` | Ver SQL completo |
+| `[keys.output]` | `copy_sql` | Copiar SQL |
+| `[keys.vim]` | `leader` | A leader (`Space` por padrão) |
+| `[keys.vim]` | `run` | Executar a consulta |
+| `[keys.vim]` | `explain` | EXPLAIN da consulta |
+| `[keys.vim]` | `explain_analyze` | EXPLAIN ANALYZE da consulta |
+| `[keys.vim]` | `format` | Formatar SQL (o arquivo ou a seleção) |
 
 ### Limitações conhecidas
 

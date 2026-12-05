@@ -1155,3 +1155,33 @@ fn leader_explain() {
     assert_eq!(server.explained()[1], ("select 2".to_string(), true));
     assert_eq!(mode(&t), Mode::Normal);
 }
+
+#[test]
+fn custom_leader() {
+    let mut t = TestApp::with_settings(|s| {
+        s.keymap = Keymap::Vim;
+        let table: toml::Table = "[keys.vim]\nleader = \",\"".parse().unwrap();
+        s.keys = databasetui::config::keys::KeySettings::from_value(&table["keys"]);
+    });
+    assert_eq!(t.app.status_message(), None);
+    t.pick_connection();
+    t.keys("iselect name from customers;<Esc>0");
+    // The space is a motion now: one character right, as `l`.
+    t.keys("<Space>");
+    assert_eq!(t.app.tabs().active().buffer.cursor().col, 1);
+    assert!(t.app.tabs().active().running.is_none());
+    // `,r` runs.
+    t.keys(",r");
+    t.pump_until("the statement ran", TIMEOUT, |a| {
+        let tab = a.tabs().active();
+        tab.running.is_none() && tab.results.len() == 1
+    });
+    // The vim help shows the new leader.
+    t.plain(KeyCode::F(12));
+    let s = t.screen_sized(120, 200);
+    let row = s
+        .lines()
+        .find(|l| l.contains(tr(Msg::VimHelpRun)))
+        .unwrap_or_else(|| panic!("{s}"));
+    assert!(row.contains(",r") && !row.contains("<Space>"), "{row}");
+}

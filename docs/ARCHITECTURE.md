@@ -32,16 +32,33 @@ section numbers below refer to it.
 
 ## Actions and key bindings
 
-`app::keys` holds one `Action` enum (everything a shortcut can do) and one `BINDINGS`
-table: `Binding { action, chords, scope, keymaps }` with scopes `Global`, `OutsideEditor`
-and `Panel(Files | Databases | Result | Output)`, and `keymaps` either `Both` or
-`StandardOnly` (`Esc` back to the editor is standard-only: with vim it cancels what is
-pending in the panel). A key matches when the key code matches (letters ignoring case
-only with `Ctrl`/`Alt`) and the `CONTROL` and `ALT` bits are equal; `SHIFT` is ignored.
-`action_for` resolves a key for the current focus and keymap (`KeyContext`),
-`App::dispatch` handles the action, and the help dialog, the status-bar hint and the
-command palette read the same table (`Action::title`, `keys_label`). A panel action run
-from the palette shows and focuses its panel and acts on its selection.
+`app::keys` holds one `Action` enum (everything a shortcut can do), the default table
+`DEFAULT_BINDINGS` (`DefaultBinding { action, chords, scope, keymaps }`) and the
+effective table `Bindings`, built once at startup by `Bindings::build` from the defaults
+and the `[keys]` section of `config.toml` (`config::keys::KeySettings`, read unvalidated).
+Scopes are `Global`, `OutsideEditor` and `Panel(Files | Databases | Result | Plan |
+Output)`, and `keymaps` either `Both` or `StandardOnly` (`Esc` back to the editor is
+standard-only: with vim it cancels what is pending in the panel). A key matches when the
+key code matches (letters ignoring case only with `Ctrl`/`Alt`) and the `CONTROL` and
+`ALT` bits are equal; on keys that are not characters `SHIFT` must match too (except on
+`BackTab`), on characters it is ignored. `Bindings::action_for` resolves a key for the
+current focus and keymap (`KeyContext`), `App::dispatch` handles the action, and the help
+dialog, the status-bar hint, the command palette and the messages that name a key read
+the same `Bindings` (`Action::title`, `Bindings::keys_label`, `Bindings::key_hint`). A
+panel action run from the palette shows and focuses its panel and acts on its selection.
+
+`Bindings::build` validates `[keys]`: each action has a `config_name` in the tables of its
+default scopes (`[keys]` for global and outside-the-editor actions, `[keys.files]` and so
+on for the panels); a user entry replaces the action's keys in that table. In `[keys]` a
+typing key (a plain character, `Tab`, `Enter`, the arrows, ...) becomes `OutsideEditor`,
+any other key `Global`. Every problem (unknown table or action, unreadable key, conflict)
+is a translated warning shown at startup, and the entry is dropped as a whole. Scopes
+overlap as follows: `Global` with everything, `OutsideEditor` with itself and the panels,
+a panel with itself. A user key against another action's default key drops the user's
+entry; between two user entries the later one in `Action::ALL` order goes; the search
+repeats until nothing conflicts, since a dropped entry gives its defaults back. With vim,
+a user's global `Ctrl` key vim uses gives an informative warning. `[keys.vim]` gives the
+leader keys (`LeaderKeys`), kept in `editor::vim::VimShared`.
 
 Actions without a shortcut (`ToggleKeymap`, `ToggleTxMode`, `ReloadSnippets`) are listed in
 `Action::PALETTE_ONLY`: the palette shows them, and the table must not bind them.
@@ -59,7 +76,7 @@ Actions without a shortcut (`ToggleKeymap`, `ToggleTxMode`, `ReloadSnippets`) ar
 4. the editor's find bar (`Ctrl+F` / `Ctrl+H` exist in both keymaps);
 5. the vim command line (`:`, `/`, `?`) while it is open; it hands back F keys and the
    `Ctrl`/`Alt` chords it does not use (`NotHandled`), so they reach the table;
-6. the action table (`action_for`);
+6. the action table (`Bindings::action_for`);
 7. with the editor focused, the completion keys (the open list, the snippet session,
    `Ctrl+Space`, `Tab` after a snippet prefix; see [Completion (M6)](#completion-m6)),
    then the vim engine (vim keymap) or `editor::keymap` (standard);

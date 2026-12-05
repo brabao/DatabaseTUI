@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Deserializer};
 
+use super::keys::KeySettings;
 use crate::clipboard::ClipboardMode;
 use crate::i18n::{trf, Msg};
 use crate::sql::complete::KeywordCase;
@@ -204,6 +205,10 @@ pub struct Settings {
     /// from the file (`[theme] colors` overrides it).
     #[serde(skip)]
     pub color_mode: ColorMode,
+    /// The `[keys]` section as written, validated by
+    /// [`crate::app::keys::Bindings::build`] so a bad entry never discards
+    /// the rest of the file.
+    pub keys: KeySettings,
 }
 
 impl Default for Settings {
@@ -218,6 +223,7 @@ impl Default for Settings {
             format: FormatSettings::default(),
             theme: None,
             color_mode: ColorMode::default(),
+            keys: KeySettings::default(),
         }
     }
 }
@@ -331,6 +337,29 @@ mod tests {
         assert_eq!(warn, None);
         assert_eq!(s.keymap, Keymap::Vim);
         assert_eq!(s.theme, Some(toml::Value::Integer(3)));
+    }
+
+    #[test]
+    fn keys_section_never_resets_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "keymap = \"vim\"\n[keys]\nrun = 5\nfind = \"Ctrl+G\"\n[keys.files]\nnew_file = [\"n\"]\n",
+        )
+        .unwrap();
+        let (s, warn) = Settings::load(&path);
+        assert_eq!(warn, None);
+        assert_eq!(s.keymap, Keymap::Vim);
+        assert_eq!(
+            s.keys.tables["keys"]["find"],
+            super::super::keys::KeySpec::One("Ctrl+G".into())
+        );
+        std::fs::write(&path, "keymap = \"vim\"\nkeys = 3\n").unwrap();
+        let (s, warn) = Settings::load(&path);
+        assert_eq!(warn, None);
+        assert_eq!(s.keymap, Keymap::Vim);
+        assert_eq!(s.keys.not_tables, vec!["keys".to_string()]);
     }
 
     #[test]

@@ -184,7 +184,11 @@ impl App {
             return;
         }
         if kind != RunKind::Query && statements.iter().any(|s| is_explain(s, dialect)) {
-            self.set_status(tr(Msg::AlreadyExplain), MessageLevel::Warning);
+            let key = self.bindings.key_hint(super::keys::Action::Run);
+            self.set_status(
+                trf(Msg::AlreadyExplain, &[("key", &key)]),
+                MessageLevel::Warning,
+            );
             return;
         }
         // A confirmation holds only for the statements it listed (the
