@@ -1,0 +1,465 @@
+//! The mouse: what a click, a double click, a drag and the wheel do in each
+//! place of the screen (design §6.5). The targets come from the
+//! [`HitMap`](crate::ui::hit::HitMap) of the last frame, and every action
+//! calls what the keys call (focus, `files_action`, `tree_action`, the grid
+//! selection, `ViewCell`, `OutputGoToError`, `PlanToggle`, switching tabs,
+//! `CloseTab` with its usual confirmations).
+//!
+//! The editor's text area is a target of its own ([`Target::EditorText`]):
+//! here a click only focuses it and the wheel scrolls the view; the cursor,
+//! selection and word/line clicks are the editor's (see `editor::mouse`).
+
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+use super::keys::Action;
+use super::layout::{compute, BottomTab, Divider, Focus};
+use super::nav::{Nav, NavInput};
+use super::tx::AfterTx;
+use super::{App, Control};
+use crate::ui::db_tree::DbTreeAction;
+use crate::ui::hit::{Side, Target};
+
+/// Longest time between two presses of a double (or triple) click.
+pub const MULTI_CLICK: Duration = Duration::from_millis(400);
+/// Lines (or rows) the wheel moves per notch.
+const WHEEL_LINES: usize = 3;
+
+/// What a held button is dragging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Drag {
+    /// A divider; `grab` is how far from the divider's own strip the
+    /// pointer was when it was pressed.
+    Divider { divider: Divider, grab: i32 },
+    /// A range of grid cells, from the cell pressed.
+    GridSelect { row: usize, col: usize },
+}
+
+/// A press waiting for its release: buttons act when the button is let go
+/// over the same target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Press {
+    target: Target,
+    /// How many presses in a row this one is (1 for a single click).
+    count: u8,
+}
+
+/// The mouse's state between events.
+#[derive(Debug, Clone, Default)]
+pub(super) struct MouseState {
+    /// The last press: when, where, and how many in a row.
+    last_down: Option<(Instant, u16, u16, u8)>,
+    /// What is being dragged while the left button is held.
+    drag: Option<Drag>,
+    /// The press whose release has not come yet.
+    press: Option<Press>,
+}
+
+impl App {
+    /// A mouse event (only with `mouse = true`). `Moved` does nothing.
+    pub(super) fn on_mouse(&mut self, ev: MouseEvent) -> Control {
+        if !self.mouse_enabled {
+            return Control::Continue;
+        }
+        let now = self.mouse_clock.unwrap_or_else(Instant::now);
+        if self.modal.is_some() {
+            self.mouse_in_modal(ev, now);
+            return Control::Continue;
+        }
+        match ev.kind {
+            MouseEventKind::Down(MouseButton::Left) => self.mouse_down(ev, now),
+            MouseEventKind::Down(MouseButton::Middle) => self.mouse_middle(ev),
+            MouseEventKind::Drag(MouseButton::Left) => self.mouse_drag(ev),
+            MouseEventKind::Up(MouseButton::Left) => self.mouse_up(ev),
+            MouseEventKind::ScrollUp => self.mouse_wheel(ev, false, false),
+            MouseEventKind::ScrollDown => self.mouse_wheel(ev, true, false),
+            MouseEventKind::ScrollLeft => self.mouse_wheel(ev, false, true),
+            MouseEventKind::ScrollRight => self.mouse_wheel(ev, true, true),
+            _ => {}
+        }
+        Control::Continue
+    }
+
+    /// How many presses in a row this one makes (1, 2 or 3, then 1 again):
+    /// those within [`MULTI_CLICK`] on the same cell.
+    fn click_count(&mut self, x: u16, y: u16, now: Instant) -> u8 {
+        let count = match self.mouse.last_down {
+            Some((at, lx, ly, n))
+                if (lx, ly) == (x, y) && now.saturating_duration_since(at) <= MULTI_CLICK =>
+            {
+                if n >= 3 {
+                    1
+                } else {
+                    n + 1
+                }
+            }
+            _ => 1,
+        };
+        self.mouse.last_down = Some((now, x, y, count));
+        count
+    }
+
+    /// Focuses `f` when it is on screen.
+    fn focus_panel(&mut self, f: Focus) {
+        if self.vis.is_visible(f) {
+            self.focus = f;
+        }
+    }
+
+    fn mouse_down(&mut self, ev: MouseEvent, now: Instant) {
+        let (x, y) = (ev.column, ev.row);
+        let count = self.click_count(x, y, now);
+        self.mouse.drag = None;
+        self.mouse.press = None;
+        let Some(target) = self.hits.at(x, y) else {
+            return;
+        };
+        let extend = ev.modifiers.contains(KeyModifiers::SHIFT);
+        match target {
+            Target::Panel(f) => self.focus_panel(f),
+            // The editor's own handling goes here.
+            Target::EditorText => self.focus_panel(Focus::Editor),
+            Target::EditorTab(_)
+            | Target::TabsOverflow(_)
+            | Target::BottomTab(_)
+            | Target::ResultTab(_) => self.mouse.press = Some(Press { target, count }),
+            Target::TreeRow(f, i) => {
+                self.focus_panel(f);
+                self.select_tree_row(f, i);
+                if count == 2 {
+                    self.dispatch(match f {
+                        Focus::Files => Action::FilesOpen,
+                        _ => Action::DbToggle,
+                    });
+                }
+            }
+            Target::TreeMarker(f, i) => {
+                self.focus_panel(f);
+                self.select_tree_row(f, i);
+                self.mouse.press = Some(Press { target, count });
+            }
+            Target::GridCell(row, col) => {
+                self.focus_panel(Focus::Bottom);
+                if let Some(t) = self.tabs.active_mut().results.active_mut() {
+                    t.grid.select(row, col, extend);
+                }
+                self.mouse.drag = Some(Drag::GridSelect { row, col });
+                if count == 2 && !extend {
+                    self.view_cell();
+                }
+            }
+            Target::GridHeader(col) => {
+                self.focus_panel(Focus::Bottom);
+                if let Some(t) = self.tabs.active_mut().results.active_mut() {
+                    let row = t.grid.row;
+                    t.grid.select(row, col, extend);
+                }
+            }
+            Target::OutputRow(i) => {
+                self.focus_panel(Focus::Bottom);
+                self.output.selected = i;
+                if count == 2 {
+                    self.output_go_to_error();
+                }
+            }
+            Target::PlanRow(i) => {
+                self.focus_panel(Focus::Bottom);
+                self.plan_edit_with(|p| p.go_to(i));
+                if count == 2 {
+                    self.dispatch(Action::PlanToggle);
+                }
+            }
+            Target::PlanMarker(i) => {
+                self.focus_panel(Focus::Bottom);
+                self.plan_edit_with(|p| p.go_to(i));
+                self.mouse.press = Some(Press { target, count });
+            }
+            Target::Divider(divider) => {
+                if count == 2 {
+                    self.sizes.reset(divider);
+                    return;
+                }
+                let r = compute(self.area, &self.vis, &self.sizes);
+                let strip = match divider {
+                    Divider::Left => r.dividers.left.map(|s| s.x),
+                    Divider::Files => r.dividers.files.map(|s| s.y),
+                    Divider::Bottom => r.dividers.bottom.map(|s| s.y),
+                };
+                let pointer = if divider == Divider::Left { x } else { y };
+                if let Some(strip) = strip {
+                    let grab = i32::from(pointer) - i32::from(strip);
+                    self.mouse.drag = Some(Drag::Divider { divider, grab });
+                }
+            }
+            // Only reachable with a dialog open.
+            Target::ModalItem(_) | Target::Modal => {}
+        }
+    }
+
+    fn mouse_up(&mut self, ev: MouseEvent) {
+        self.mouse.drag = None;
+        let Some(press) = self.mouse.press.take() else {
+            return;
+        };
+        // A click is a press and a release on the same target.
+        if self.hits.at(ev.column, ev.row) != Some(press.target) {
+            return;
+        }
+        match press.target {
+            Target::EditorTab(i) => self.tabs.set_active(i),
+            Target::TabsOverflow(side) => {
+                if let Some((lo, hi)) = self.tabs_shown {
+                    match side {
+                        Side::Prev => self.tabs.set_active(lo.saturating_sub(1)),
+                        Side::Next => self.tabs.set_active(hi + 1),
+                    }
+                }
+            }
+            Target::BottomTab(tab) => {
+                self.vis.bottom = Some(tab);
+                self.focus = Focus::Bottom;
+            }
+            Target::ResultTab(i) => self.tabs.active_mut().results.set_active(i),
+            // The marker acts once, even when it is pressed twice.
+            Target::TreeMarker(f, _) if press.count == 1 => self.toggle_tree_row(f),
+            Target::PlanMarker(_) if press.count == 1 => self.dispatch_plan_toggle(),
+            _ => {}
+        }
+    }
+
+    /// The middle button closes the tab under it (asking, and ending its
+    /// transaction, as `Ctrl+W` does).
+    fn mouse_middle(&mut self, ev: MouseEvent) {
+        if let Some(Target::EditorTab(i)) = self.hits.at(ev.column, ev.row) {
+            let id = self.tabs.iter().nth(i).map(|t| t.id);
+            if let Some(id) = id {
+                let _ = self.after_tx(id, AfterTx::CloseTab);
+            }
+        }
+    }
+
+    fn mouse_drag(&mut self, ev: MouseEvent) {
+        match self.mouse.drag {
+            Some(Drag::Divider { divider, grab }) => {
+                let pointer = if divider == Divider::Left {
+                    ev.column
+                } else {
+                    ev.row
+                };
+                let at = i32::from(pointer).saturating_sub(grab).max(0);
+                let at = u16::try_from(at).unwrap_or(u16::MAX);
+                self.sizes
+                    .set_from_pointer(divider, at, self.area, &self.vis);
+            }
+            Some(Drag::GridSelect { row, col }) => self.drag_grid(ev, (row, col)),
+            None => {}
+        }
+    }
+
+    /// Extends the grid selection from the cell pressed to the pointer; a
+    /// pointer above or below the grid moves one row per event.
+    fn drag_grid(&mut self, ev: MouseEvent, from: (usize, usize)) {
+        let cell = match self.hits.at(ev.column, ev.row) {
+            Some(Target::GridCell(r, c)) => Some((r, c)),
+            Some(Target::GridHeader(c)) => self.active_grid_row().map(|r| (r, c)),
+            _ => None,
+        };
+        if let Some((row, col)) = cell {
+            if let Some(t) = self.tabs.active_mut().results.active_mut() {
+                t.grid.anchor.get_or_insert(from);
+                t.grid.row = row;
+                t.grid.col = col;
+            }
+            return;
+        }
+        // Outside the cells: which side of the dock's grid is the pointer on?
+        let Some(dock) = compute(self.area, &self.vis, &self.sizes).bottom else {
+            return;
+        };
+        let nav = if ev.row <= dock.y.saturating_add(2) {
+            Nav::Up
+        } else if ev.row.saturating_add(1) >= dock.bottom() {
+            Nav::Down
+        } else {
+            return;
+        };
+        if let Some(t) = self.tabs.active_mut().results.active_mut() {
+            t.grid.anchor.get_or_insert(from);
+        }
+        self.grid_nav(NavInput {
+            nav,
+            count: 1,
+            extend: true,
+        });
+    }
+
+    fn active_grid_row(&self) -> Option<usize> {
+        self.tabs.active().results.active().map(|t| t.grid.row)
+    }
+
+    /// The wheel over the panel under the pointer, without changing the
+    /// focus. `horizontal` is a sideways wheel (or `Shift`+wheel in the
+    /// grid).
+    fn mouse_wheel(&mut self, ev: MouseEvent, down: bool, horizontal: bool) {
+        let (x, y) = (ev.column, ev.row);
+        let r = compute(self.area, &self.vis, &self.sizes);
+        if r.tabs_bar.contains((x, y).into()) {
+            self.dispatch(if down {
+                Action::NextTab
+            } else {
+                Action::PrevTab
+            });
+            return;
+        }
+        let Some(Target::Panel(panel)) = self.hits.find(x, y, |t| matches!(t, Target::Panel(_)))
+        else {
+            return;
+        };
+        let sideways = horizontal || ev.modifiers.contains(KeyModifiers::SHIFT);
+        let (up_nav, down_nav) = if sideways {
+            (Nav::Left, Nav::Right)
+        } else {
+            (Nav::Up, Nav::Down)
+        };
+        match panel {
+            Focus::Editor => {
+                if !sideways {
+                    self.wheel_editor(down);
+                }
+            }
+            _ => {
+                // The panel's own moves, as if it were focused for the
+                // length of the move.
+                let sideways_in_grid = sideways
+                    && panel == Focus::Bottom
+                    && self.vis.bottom == Some(BottomTab::Result)
+                    && !self.shows_plan();
+                if sideways && !sideways_in_grid {
+                    return;
+                }
+                let keep = self.focus;
+                self.focus = panel;
+                self.panel_nav(NavInput {
+                    nav: if down { down_nav } else { up_nav },
+                    count: if sideways { 1 } else { WHEEL_LINES },
+                    extend: false,
+                });
+                self.focus = keep;
+            }
+        }
+    }
+
+    /// Scrolls the editor's view; the cursor only moves when it would
+    /// leave the screen.
+    fn wheel_editor(&mut self, down: bool) {
+        let rows = usize::from(self.editor_text.height);
+        let tab = self.tabs.active_mut();
+        let last = tab.buffer.line_count().saturating_sub(1);
+        let top = tab.view.top_line.min(last);
+        let top = if down {
+            top.saturating_add(WHEEL_LINES).min(last)
+        } else {
+            top.saturating_sub(WHEEL_LINES)
+        };
+        tab.view.top_line = top;
+        if rows == 0 {
+            return;
+        }
+        let cur = tab.buffer.cursor();
+        let line = if cur.line < top {
+            top
+        } else if cur.line >= top + rows {
+            top + rows - 1
+        } else {
+            return;
+        };
+        tab.buffer
+            .set_cursor(crate::editor::Pos { line, col: cur.col });
+    }
+
+    /// Selects row `i` of the Files or Databases tree.
+    fn select_tree_row(&mut self, f: Focus, i: usize) {
+        let go = NavInput::once(Nav::Row(i + 1));
+        if f == Focus::Files {
+            let action = self.files.nav(go, 0);
+            self.files_action(action);
+        } else {
+            let action = self.tree.nav(go, &self.cache, 0);
+            self.tree_action(action);
+        }
+    }
+
+    /// Opens or closes the selected folder or node (the marker's click).
+    fn toggle_tree_row(&mut self, f: Focus) {
+        if f == Focus::Files {
+            let action = self.files.toggle_selected();
+            self.files_action(action);
+        } else {
+            let action: DbTreeAction = self.tree.toggle_selected(&self.cache);
+            self.tree_action(action);
+        }
+    }
+
+    fn dispatch_plan_toggle(&mut self) {
+        self.dispatch(Action::PlanToggle);
+    }
+
+    /// Applies `edit` to the plan shown, if there is one.
+    fn plan_edit_with(&mut self, edit: impl FnOnce(&mut crate::result::PlanTab)) {
+        if let Some(t) = self.tabs.active_mut().results.active_mut() {
+            if let Some(plan) = t.plan.as_deref_mut() {
+                edit(plan);
+            }
+        }
+    }
+
+    /// With a dialog open only the dialog's own rows and area count.
+    fn mouse_in_modal(&mut self, ev: MouseEvent, now: Instant) {
+        let (x, y) = (ev.column, ev.row);
+        let target = self
+            .hits
+            .at(x, y)
+            .filter(|t| matches!(t, Target::ModalItem(_) | Target::Modal));
+        match ev.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(Target::ModalItem(i)) = target {
+                    let count = self.click_count(x, y, now);
+                    let conns = self.store.connections.len();
+                    let chosen = self.modal.as_mut().is_some_and(|m| m.select_item(i, conns));
+                    if chosen && count == 2 {
+                        // As `Enter`.
+                        let _ = self.route_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                    }
+                }
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if target.is_some() => {
+                let scrolls = self.modal.as_ref().is_some_and(|m| {
+                    matches!(
+                        m,
+                        crate::ui::modal::Modal::Palette(_)
+                            | crate::ui::modal::Modal::ConnectionPicker { .. }
+                            | crate::ui::modal::Modal::DatabasePicker { .. }
+                            | crate::ui::modal::Modal::Help { .. }
+                            | crate::ui::modal::Modal::TextView(_)
+                    )
+                });
+                if !scrolls {
+                    return;
+                }
+                let code = if ev.kind == MouseEventKind::ScrollUp {
+                    KeyCode::Up
+                } else {
+                    KeyCode::Down
+                };
+                for _ in 0..WHEEL_LINES {
+                    if self.modal.is_none() {
+                        break;
+                    }
+                    let _ = self.route_key(KeyEvent::new(code, KeyModifiers::NONE));
+                }
+            }
+            _ => {}
+        }
+    }
+}

@@ -1,0 +1,507 @@
+//! The mouse in the app (design §6.5): focus, the wheel, tabs, the trees,
+//! the grid, Output and Plan, the dividers and the dialogs. Every flow draws
+//! first (`screen`) so the app knows where things are, and clicks at the
+//! coordinates it finds on that screen.
+
+mod common;
+
+use common::app::{TestApp, TIMEOUT};
+use crossterm::event::{KeyCode, KeyModifiers, MouseEvent, MouseEventKind};
+use databasetui::app::event::AppEvent;
+use databasetui::app::layout::{compute, BottomTab, Focus, PanelSizes};
+use databasetui::db::types::StatementKind;
+use databasetui::i18n::{tr, Msg};
+use databasetui::output::{HistoryEntry, RunStatus};
+use databasetui::ui::modal::Modal;
+use ratatui::layout::Rect;
+
+const CTRL: KeyModifiers = KeyModifiers::CONTROL;
+
+/// A test app that has drawn one 120x40 frame.
+fn app() -> TestApp {
+    let mut t = TestApp::new();
+    t.screen();
+    t
+}
+
+fn rects(t: &TestApp) -> databasetui::app::layout::Rects {
+    compute(
+        Rect::new(0, 0, 120, 40),
+        t.app.visibility(),
+        t.app.panel_sizes(),
+    )
+}
+
+/// The x of the last `needle` on screen line `y`.
+fn last_x(t: &mut TestApp, needle: &str, y: u16) -> u16 {
+    let screen = t.screen();
+    let line = screen.lines().nth(usize::from(y)).unwrap();
+    let byte = line
+        .rfind(needle)
+        .unwrap_or_else(|| panic!("{needle:?} not in {line:?}"));
+    u16::try_from(line[..byte].chars().count()).unwrap()
+}
+
+fn history(i: i64, sql: &str) -> HistoryEntry {
+    HistoryEntry {
+        id: i,
+        at: jiff::Timestamp::now(),
+        connection_id: "c1".into(),
+        connection_name: "fixture".into(),
+        sql: sql.into(),
+        kind: StatementKind::Select,
+        status: RunStatus::Ok,
+        rows: Some(1),
+        partial: false,
+        duration_ms: 3,
+        error: None,
+        tab_key: None,
+        stmt_offset: None,
+        error_pos: None,
+        database: None,
+    }
+}
+
+/// Runs `sql` on the picked fixture connection and waits for `rows` rows.
+fn run(t: &mut TestApp, sql: &str, rows: usize) {
+    t.pick_connection();
+    t.type_str(sql);
+    t.plain(KeyCode::F(5));
+    t.pump_until("the result", TIMEOUT, |a| {
+        a.tabs().active().running.is_none() && TestApp::result_rows(a) == rows
+    });
+}
+
+fn grid_state(t: &TestApp) -> databasetui::result::GridState {
+    t.app.tabs().active().results.active().unwrap().grid
+}
+
+#[test]
+fn click_focuses_panel() {
+    let mut t = app();
+    assert_eq!(t.app.focus(), Focus::Editor);
+    t.click(5, 20);
+    assert_eq!(t.app.focus(), Focus::Databases);
+    t.screen();
+    t.click(5, 8);
+    assert_eq!(t.app.focus(), Focus::Files);
+    t.screen();
+    t.click(60, 30);
+    assert_eq!(t.app.focus(), Focus::Bottom);
+    t.screen();
+    t.click(60, 10);
+    assert_eq!(t.app.focus(), Focus::Editor);
+}
+
+#[test]
+fn wheel_scrolls_panel_under_pointer() {
+    let mut t = app();
+    for i in 0..12 {
+        t.send(AppEvent::History(history(i, &format!("select {i}"))));
+    }
+    t.plain(KeyCode::F(4));
+    t.screen();
+    t.click(60, 10);
+    assert_eq!(t.app.focus(), Focus::Editor);
+    assert_eq!(t.app.output().selected, 0);
+    t.screen();
+    // Over the Output: it scrolls (3 rows) and the focus stays.
+    t.wheel(60, 30, false);
+    assert_eq!(t.app.output().selected, 3);
+    assert_eq!(t.app.focus(), Focus::Editor);
+    t.wheel(60, 30, true);
+    assert_eq!(t.app.output().selected, 0);
+    assert_eq!(t.app.focus(), Focus::Editor);
+}
+
+/// The indexes of the tabs `console-N` the first screen line shows.
+fn shown_tabs(t: &mut TestApp) -> Vec<usize> {
+    let screen = t.screen();
+    let line = screen.lines().next().unwrap().to_string();
+    (1..=40)
+        .filter(|n| {
+            line.contains(&format!("console-{n} ")) || line.ends_with(&format!("console-{n}"))
+        })
+        .map(|n| n - 1)
+        .collect()
+}
+
+#[test]
+fn tabs() {
+    let mut t = app();
+    t.key(KeyCode::Char('t'), CTRL);
+    assert_eq!(t.app.tabs().len(), 2);
+    assert_eq!(t.app.tabs().active_index(), 1);
+    // A click on the first tab activates it.
+    let (x, y) = t.find_on_screen("console-1");
+    t.click(x, y);
+    assert_eq!(t.app.tabs().active_index(), 0);
+    let (x, y) = t.find_on_screen("console-2");
+    t.click(x, y);
+    assert_eq!(t.app.tabs().active_index(), 1);
+    // The middle button on an unchanged tab closes it.
+    let (x, y) = t.find_on_screen("console-1");
+    t.middle_click(x, y);
+    assert_eq!(t.app.tabs().len(), 1);
+    assert!(t.app.modal().is_none());
+    // On a changed one it asks, as Ctrl+W does.
+    t.type_str("x");
+    t.screen();
+    let (x, y) = t.find_on_screen("console-2");
+    t.middle_click(x, y);
+    assert_eq!(t.app.tabs().len(), 1);
+    assert!(matches!(t.app.modal(), Some(Modal::Confirm { .. })));
+}
+
+#[test]
+fn tabs_overflow_markers() {
+    let mut t = app();
+    for _ in 0..13 {
+        t.key(KeyCode::Char('t'), CTRL);
+    }
+    assert_eq!(t.app.tabs().active_index(), 13);
+    let shown = shown_tabs(&mut t);
+    let (x, y) = t.find_on_screen("‹");
+    let lo = *shown.first().unwrap();
+    assert!(lo > 0, "{shown:?}");
+    t.click(x, y);
+    assert_eq!(t.app.tabs().active_index(), lo - 1);
+    // Back to the first tab: the hidden ones are on the right.
+    while t.app.tabs().active_index() != 0 {
+        t.key(KeyCode::PageDown, CTRL);
+    }
+    let shown = shown_tabs(&mut t);
+    let hi = *shown.last().unwrap();
+    assert!(hi < 13, "{shown:?}");
+    let (x, y) = t.find_on_screen("›");
+    t.click(x, y);
+    assert_eq!(t.app.tabs().active_index(), hi + 1);
+    // The wheel over the bar changes tab too.
+    t.screen();
+    t.wheel(60, 0, false);
+    assert_eq!(t.app.tabs().active_index(), hi + 2);
+}
+
+#[test]
+fn bottom_and_result_tabs() {
+    let mut t = app();
+    assert_eq!(t.app.visibility().bottom, Some(BottomTab::Result));
+    let x = last_x(&mut t, tr(Msg::OutputTitle), 24);
+    t.click(x, 24);
+    assert_eq!(t.app.visibility().bottom, Some(BottomTab::Output));
+    assert_eq!(t.app.focus(), Focus::Bottom);
+    t.screen();
+    let x = last_x(&mut t, tr(Msg::ResultTitleEmpty), 24);
+    t.click(x, 24);
+    assert_eq!(t.app.visibility().bottom, Some(BottomTab::Result));
+    // Two statements make two result tabs; a click on the second shows it.
+    t.screen();
+    t.click(60, 10);
+    t.pick_connection();
+    t.type_str("select 1; select 2;");
+    t.key(KeyCode::Char('a'), CTRL);
+    t.plain(KeyCode::F(5));
+    t.pump_until("both results", TIMEOUT, |a| {
+        a.tabs().active().running.is_none() && a.tabs().active().results.len() == 2
+    });
+    assert_eq!(t.app.tabs().active().results.active_index(), 1);
+    let (x, y) = t.find_on_screen("#1");
+    t.click(x, y);
+    assert_eq!(t.app.tabs().active().results.active_index(), 0);
+    let (x, y) = t.find_on_screen("#2");
+    t.click(x, y);
+    assert_eq!(t.app.tabs().active().results.active_index(), 1);
+}
+
+fn files_app() -> TestApp {
+    let mut t = TestApp::new().restart(|p| {
+        std::fs::create_dir(p.workspace_dir.join("zdir")).unwrap();
+        std::fs::write(p.workspace_dir.join("zdir").join("x.sql"), "select 2;\n").unwrap();
+    });
+    t.screen();
+    t
+}
+
+#[test]
+fn trees() {
+    let mut t = files_app();
+    // Files: a click selects.
+    let (x, y) = t.find_on_screen("a.sql");
+    t.click(x, y);
+    assert_eq!(t.app.focus(), Focus::Files);
+    let s = t.app.files().selected;
+    t.screen();
+    let (zx, zy) = t.find_on_screen("zdir");
+    t.click(zx, zy);
+    assert_ne!(t.app.files().selected, s);
+    // The `▸` opens the folder.
+    t.screen();
+    let (mx, my) = t.find_on_screen("▸");
+    assert_eq!(my, zy);
+    t.click(mx, my);
+    assert!(t.screen().contains("x.sql"));
+    // A double click on the file opens it in a tab.
+    let tabs = t.app.tabs().len();
+    let (fx, fy) = t.find_on_screen("x.sql");
+    t.double_click(fx, fy);
+    assert_eq!(t.app.tabs().len(), tabs + 1);
+    assert_eq!(t.app.tabs().active().title, "x.sql");
+    // Databases: a double click expands the connection.
+    t.screen();
+    let (dx, dy) = t.find_on_screen("fixture");
+    t.double_click(dx, dy);
+    assert_eq!(t.app.focus(), Focus::Databases);
+    assert!(t.screen().contains("▾ fixture"));
+}
+
+#[test]
+fn grid() {
+    let mut t = app();
+    run(&mut t, "select x, x * 2 as y from five limit 20;", 20);
+    t.screen();
+    // Header on y=25, rows from y=26; the columns start at x=27 and x=34.
+    t.click(27, 28);
+    assert_eq!(t.app.focus(), Focus::Bottom);
+    let g = grid_state(&t);
+    assert_eq!((g.row, g.col, g.anchor), (2, 0, None));
+    t.click_with(34, 30, KeyModifiers::SHIFT);
+    let g = grid_state(&t);
+    assert_eq!((g.row, g.col, g.anchor), (4, 1, Some((2, 0))));
+    // A drag selects the range, which `y` copies.
+    t.drag((27, 26), (34, 28));
+    let g = grid_state(&t);
+    assert_eq!((g.row, g.col, g.anchor), (2, 1, Some((0, 0))));
+    t.take_osc();
+    t.plain(KeyCode::Char('y'));
+    let copied = t.take_osc();
+    assert!(
+        copied
+            .contains(&databasetui::clipboard::osc52_sequence("x\ty\n1\t2\n2\t4\n3\t6\n").unwrap()),
+        "{copied:?}"
+    );
+    // A double click opens the value.
+    t.screen();
+    t.double_click(27, 27);
+    assert!(matches!(t.app.modal(), Some(Modal::TextView(_))));
+    t.plain(KeyCode::Esc);
+    // Shift+wheel walks the columns.
+    t.screen();
+    t.click(27, 27);
+    t.wheel_with(40, 30, false, KeyModifiers::SHIFT);
+    assert_eq!(grid_state(&t).col, 1);
+    t.wheel_with(40, 30, true, KeyModifiers::SHIFT);
+    assert_eq!(grid_state(&t).col, 0);
+    // The plain wheel walks the rows.
+    t.wheel(40, 30, false);
+    assert_eq!(grid_state(&t).row, 4);
+}
+
+#[test]
+fn output_and_plan() {
+    let mut t = app();
+    t.pick_connection();
+    t.type_str("select 1;");
+    t.plain(KeyCode::Enter);
+    t.type_str("select nope from customers;");
+    t.key(KeyCode::Char('a'), CTRL);
+    t.plain(KeyCode::F(5));
+    t.pump_until("the failure", TIMEOUT, |a| {
+        a.tabs().active().running.is_none()
+            && a.output()
+                .entries
+                .iter()
+                .any(|e| e.status == RunStatus::Error)
+    });
+    t.key(KeyCode::Char('t'), CTRL);
+    t.plain(KeyCode::F(4));
+    t.screen();
+    let (x, y) = t.find_on_screen("select nope");
+    // A click selects the entry; a double click goes to the error.
+    t.click(x, y);
+    assert_eq!(t.app.output().selected, 0);
+    t.screen();
+    t.double_click(x, y);
+    assert_eq!(t.app.focus(), Focus::Editor);
+    assert_eq!(t.app.tabs().active().buffer.cursor().line, 1);
+    assert_eq!(t.app.tabs().len(), 2);
+
+    // Plan: run EXPLAIN of a statement with a subquery (a node with a
+    // child) in the other tab, fold with a click on the marker, scroll the
+    // text.
+    t.key(KeyCode::PageDown, CTRL);
+    t.pick_connection();
+    t.type_str("select * from customers where id in (select x from n);");
+    t.plain(KeyCode::F(3));
+    t.key(KeyCode::Char('e'), CTRL);
+    t.pump_until("the plan", TIMEOUT, |a| {
+        a.tabs().active().running.is_none()
+            && a.tabs()
+                .active()
+                .results
+                .active()
+                .is_some_and(|r| r.plan.is_some())
+    });
+    t.screen();
+    let plan = |t: &TestApp| {
+        t.app
+            .tabs()
+            .active()
+            .results
+            .active()
+            .unwrap()
+            .plan
+            .as_deref()
+            .unwrap()
+            .clone()
+    };
+    assert!(plan(&t).collapsed.is_empty());
+    let (mx, my) = t.find_on_screen("▾");
+    t.click(mx, my);
+    assert_eq!(plan(&t).collapsed.len(), 1);
+    t.screen();
+    t.click(mx, my);
+    assert!(plan(&t).collapsed.is_empty());
+    // The raw text: the wheel scrolls it.
+    t.plain(KeyCode::Char('r'));
+    assert!(plan(&t).raw);
+    assert_eq!(plan(&t).raw_scroll, 0);
+    t.screen();
+    t.wheel(60, 30, false);
+    assert!(plan(&t).raw_scroll > 0);
+}
+
+#[test]
+fn dividers() {
+    let mut t = app();
+    assert_eq!(rects(&t).files.unwrap().width, 26);
+    // The left border (the editor's, at x=26): the column gets the width
+    // of the pointer.
+    t.drag((26, 5), (40, 5));
+    assert_eq!(rects(&t).files.unwrap().width, 40);
+    t.screen();
+    // The bottom dock's top border.
+    let h = rects(&t).bottom.unwrap().height;
+    t.drag((40, 24), (40, 14));
+    assert!(
+        rects(&t).bottom.unwrap().height >= h + 9,
+        "{:?}",
+        rects(&t).bottom
+    );
+    // Files' bottom border.
+    t.screen();
+    let files = rects(&t).files.unwrap();
+    let edge = files.y + files.height - 1;
+    t.drag((10, edge), (10, edge - 4));
+    assert!(rects(&t).files.unwrap().height < files.height);
+    // A double click on each goes back to the default.
+    t.screen();
+    let d = rects(&t).dividers;
+    let (left, bottom, files_edge) = (d.left.unwrap(), d.bottom.unwrap(), d.files.unwrap());
+    t.double_click(left.x, 5);
+    assert_eq!(t.app.panel_sizes().left_pct, None);
+    t.screen();
+    t.double_click(40, bottom.y);
+    assert_eq!(
+        t.app.panel_sizes().bottom_pct,
+        PanelSizes::default().bottom_pct
+    );
+    t.screen();
+    t.double_click(10, files_edge.y);
+    assert_eq!(*t.app.panel_sizes(), PanelSizes::default());
+}
+
+#[test]
+fn modal() {
+    let mut t = app();
+    t.key(KeyCode::Char('p'), CTRL);
+    let Some(Modal::Palette(p)) = t.app.modal() else {
+        panic!("{:?}", t.app.modal());
+    };
+    assert_eq!(p.selected, 0);
+    t.screen();
+    // The wheel scrolls the list.
+    let (qx, qy) = t.find_on_screen("> ");
+    t.wheel(qx + 5, qy + 2, false);
+    let Some(Modal::Palette(p)) = t.app.modal() else {
+        panic!()
+    };
+    assert_eq!(p.selected, 3);
+    t.screen();
+    // A click chooses without confirming.
+    t.click(qx + 5, qy + 3);
+    let Some(Modal::Palette(p)) = t.app.modal() else {
+        panic!("{:?}", t.app.modal());
+    };
+    assert_eq!(p.selected, 2);
+    // Outside the dialog nothing happens, nor underneath.
+    let focus = t.app.focus();
+    t.screen();
+    t.click(5, 20);
+    t.double_click(5, 20);
+    t.wheel(5, 20, false);
+    t.middle_click(60, 0);
+    assert!(matches!(t.app.modal(), Some(Modal::Palette(_))));
+    assert_eq!(t.app.focus(), focus);
+    // A double click confirms, as Enter: the console is new.
+    t.type_str(tr(Msg::KeyNewConsole));
+    t.screen();
+    let (qx, qy) = t.find_on_screen("> ");
+    assert_eq!(t.app.tabs().len(), 1);
+    t.double_click(qx + 5, qy + 1);
+    assert!(t.app.modal().is_none());
+    assert_eq!(t.app.tabs().len(), 2);
+}
+
+#[test]
+fn disabled() {
+    let mut t = TestApp::with_settings(|s| s.mouse = false);
+    t.screen();
+    t.click(5, 20);
+    t.double_click(5, 20);
+    t.drag((26, 5), (40, 5));
+    t.wheel(60, 30, false);
+    assert_eq!(t.app.focus(), Focus::Editor);
+    assert_eq!(*t.app.panel_sizes(), PanelSizes::default());
+}
+
+#[test]
+fn moved_is_ignored() {
+    let mut t = app();
+    let before = t.screen();
+    t.mouse(MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: 5,
+        row: 20,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(t.app.focus(), Focus::Editor);
+    assert_eq!(t.screen(), before);
+}
+
+#[test]
+fn editor_click_focuses_and_wheel_scrolls_the_view() {
+    let mut t = app();
+    for _ in 0..59 {
+        t.plain(KeyCode::Enter);
+    }
+    t.screen();
+    let top = t.app.tabs().active().view.top_line;
+    assert_eq!(t.app.tabs().active().buffer.cursor().line, 59);
+    assert!(top > 0);
+    // Up: the view scrolls three lines; the cursor goes only as far as the
+    // last line still on screen.
+    t.click(60, 10);
+    t.wheel(60, 10, true);
+    assert_eq!(t.app.tabs().active().view.top_line, top - 3);
+    let rows = rects(&t).editor.height as usize - 2;
+    assert_eq!(
+        t.app.tabs().active().buffer.cursor().line,
+        top - 3 + rows - 1
+    );
+    // Down: the cursor is in view, so it stays.
+    let line = t.app.tabs().active().buffer.cursor().line;
+    t.wheel(60, 10, false);
+    assert_eq!(t.app.tabs().active().view.top_line, top);
+    assert_eq!(t.app.tabs().active().buffer.cursor().line, line);
+    assert_eq!(t.app.focus(), Focus::Editor);
+}

@@ -477,6 +477,9 @@ pub struct OutputPanelState {
     /// Index of the selected row within [`visible`](Self::visible).
     pub selected: usize,
     cap: usize,
+    /// First row shown by the last frame (kept so a click does not make
+    /// the list jump).
+    pub(crate) top: std::cell::Cell<usize>,
 }
 
 impl Default for OutputPanelState {
@@ -494,6 +497,7 @@ impl OutputPanelState {
             search: None,
             selected: 0,
             cap,
+            top: std::cell::Cell::new(0),
         }
     }
 
@@ -1174,6 +1178,7 @@ mod tests {
                 state: st,
                 focused: true,
                 theme: &Theme::default(),
+                hits: None,
             }
             .render(area, &mut buf);
             buf.content().iter().map(|c| c.symbol()).collect::<String>()

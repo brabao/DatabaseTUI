@@ -5,6 +5,7 @@ pub mod completion_popup;
 pub mod db_tree;
 pub mod files_panel;
 pub mod find_bar;
+pub mod hit;
 pub mod input_line;
 pub mod modal;
 pub mod output_panel;

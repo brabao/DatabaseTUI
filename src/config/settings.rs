@@ -187,6 +187,9 @@ pub struct Settings {
     pub clipboard: ClipboardMode,
     /// Editor key scheme (`standard` or `vim`).
     pub keymap: Keymap,
+    /// Whether the mouse is captured (clicks, wheel and drag act in the
+    /// app); `false` leaves it to the terminal (text selection).
+    pub mouse: bool,
     /// Editor defaults.
     pub editor: EditorDefaults,
     /// How long opening a network connection may take
@@ -217,6 +220,7 @@ impl Default for Settings {
             language: None,
             clipboard: ClipboardMode::default(),
             keymap: Keymap::default(),
+            mouse: true,
             editor: EditorDefaults::default(),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             completion: CompletionSettings::default(),
@@ -360,6 +364,18 @@ mod tests {
         assert_eq!(warn, None);
         assert_eq!(s.keymap, Keymap::Vim);
         assert_eq!(s.keys.not_tables, vec!["keys".to_string()]);
+    }
+
+    #[test]
+    fn mouse_is_on_unless_the_file_says_otherwise() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert!(Settings::default().mouse);
+        std::fs::write(&path, "language = \"en\"\n").unwrap();
+        assert!(Settings::load(&path).0.mouse);
+        std::fs::write(&path, "mouse = false\n").unwrap();
+        let (s, warn) = Settings::load(&path);
+        assert_eq!((s.mouse, warn), (false, None));
     }
 
     #[test]

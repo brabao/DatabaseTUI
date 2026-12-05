@@ -28,6 +28,7 @@ mod format;
 mod history;
 pub mod keys;
 pub mod layout;
+mod mouse;
 pub mod nav;
 mod persist;
 mod plan;
@@ -279,6 +280,19 @@ pub struct App {
     /// Until when the SSH dialog shown ignores keys and pastes (typing
     /// meant for the editor must not answer a question that popped up).
     ssh_input_from: Instant,
+    /// Whether the mouse acts (`mouse` in `config.toml`).
+    mouse_enabled: bool,
+    /// What the last frame drew, for the mouse to find its target.
+    hits: crate::ui::hit::HitMap,
+    /// The mouse's state between events (the last press, the drag).
+    mouse: mouse::MouseState,
+    /// The time mouse events happen at, when a test sets one (otherwise
+    /// the clock decides what a double click is).
+    mouse_clock: Option<Instant>,
+    /// First and last editor tab the tabs bar showed last frame.
+    tabs_shown: Option<(usize, usize)>,
+    /// The editor's text area of the last frame.
+    editor_text: Rect,
 }
 
 impl App {
@@ -458,6 +472,12 @@ impl App {
             stashed_modal: None,
             ssh_input_guard: ssh::INPUT_GUARD,
             ssh_input_from: Instant::now(),
+            mouse_enabled: settings.mouse,
+            hits: crate::ui::hit::HitMap::default(),
+            mouse: mouse::MouseState::default(),
+            mouse_clock: None,
+            tabs_shown: None,
+            editor_text: Rect::default(),
         };
         for (msg, level) in startup {
             app.append_status(msg, level);
@@ -774,6 +794,20 @@ impl App {
         self.ssh_input_guard = guard;
     }
 
+    /// Makes mouse events happen at `at` instead of now, so tests decide
+    /// what a double click is without waiting; `None` goes back to the
+    /// clock.
+    #[doc(hidden)]
+    pub fn set_mouse_clock(&mut self, at: Option<Instant>) {
+        self.mouse_clock = at;
+    }
+
+    /// The time set by [`App::set_mouse_clock`] (tests).
+    #[doc(hidden)]
+    pub fn mouse_clock(&self) -> Option<Instant> {
+        self.mouse_clock
+    }
+
     /// Ends the input guard of the SSH dialog shown now (tests).
     #[doc(hidden)]
     pub fn expire_ssh_input_guard(&mut self) {
@@ -815,6 +849,7 @@ impl App {
                 self.area = Rect::new(0, 0, w, h);
                 Control::Continue
             }
+            Event::Mouse(m) => self.on_mouse(m),
             _ => Control::Continue,
         }
     }

@@ -13,6 +13,7 @@ use crate::app::keys::{Action, Bindings};
 use crate::i18n::{tr, trf, Msg};
 use crate::plan::{PlanNode, PlanNote};
 use crate::result::{fit, text_width, PlanTab};
+use crate::ui::hit::{HitMap, Target};
 use crate::ui::modal::TextViewState;
 use crate::ui::theme::Theme;
 
@@ -30,6 +31,8 @@ pub struct PlanView<'a> {
     pub theme: &'a Theme,
     /// The key bindings (the footer names the plan's keys).
     pub bindings: &'a Bindings,
+    /// Where the node rows register their mouse targets, when asked to.
+    pub hits: Option<&'a mut HitMap>,
 }
 
 /// A number as shown in the plan: at most 2 decimals, `k` or `M` above
@@ -384,7 +387,7 @@ impl StatefulWidget for PlanView<'_> {
         if tab.raw {
             draw_raw(tab, body, buf, t);
         } else {
-            draw_tree(tab, body, buf, t);
+            draw_tree(tab, body, buf, t, self.hits);
         }
     }
 }
@@ -439,7 +442,13 @@ fn skip_columns(line: &str, skip: usize) -> String {
 }
 
 /// The header and the visible rows of the tree.
-fn draw_tree(tab: &mut PlanTab, body: Rect, buf: &mut Buffer, t: &Theme) {
+fn draw_tree(
+    tab: &mut PlanTab,
+    body: Rect,
+    buf: &mut Buffer,
+    t: &Theme,
+    mut hits: Option<&mut HitMap>,
+) {
     let rows = tab.rows();
     tab.cursor = tab.cursor.min(rows.len().saturating_sub(1));
     // The header takes the first line; the rest shows nodes.
@@ -513,6 +522,16 @@ fn draw_tree(tab: &mut PlanTab, body: Rect, buf: &mut Buffer, t: &Theme) {
                 (text, style)
             }
         });
+        if let Some(hits) = hits.as_deref_mut() {
+            hits.push(Rect::new(body.x, y, body.width, 1), Target::PlanRow(*index));
+            if row.has_children {
+                let x = body
+                    .x
+                    .saturating_add(u16::try_from(row.depth * 2).unwrap_or(0));
+                let marker = Rect::new(x, y, 2, 1).intersection(body);
+                hits.push(marker, Target::PlanMarker(*index));
+            }
+        }
     }
 }
 
@@ -616,6 +635,7 @@ mod tests {
             PlanView {
                 theme: &theme,
                 bindings: &Bindings::defaults(),
+                hits: None,
             }
             .render(inner, f.buffer_mut(), tab);
         })
@@ -681,6 +701,7 @@ mod tests {
         let view = PlanView {
             theme: &theme,
             bindings: &bindings,
+            hits: None,
         };
         assert_eq!(
             view.footer(false),
@@ -697,6 +718,7 @@ mod tests {
         let view = PlanView {
             theme: &theme,
             bindings: &defaults,
+            hits: None,
         };
         assert_eq!(
             view.footer(true),

@@ -11,6 +11,7 @@
 //! worker, the default listed first and marked `*`), and each database has
 //! its own worker. MySQL, MariaDB and SQLite go connection -> schema.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use ratatui::buffer::Buffer;
@@ -21,6 +22,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Widget};
 
 use crossterm::event::KeyEvent;
 
+use crate::app::layout::Focus;
 use crate::app::nav::{half, Nav, NavInput};
 use crate::config::connections::ConnectionConfig;
 use crate::db::worker::{MetadataRequest, MetadataResponse};
@@ -28,6 +30,7 @@ use crate::db::DbError;
 use crate::fuzzy::{fold, with_ancestors};
 use crate::i18n::{tr, Msg};
 use crate::metadata::{default_database, has_database_level, MetaKey, MetadataCache};
+use crate::ui::hit::{follow, HitMap, Target};
 use crate::ui::input_line::{InputOutcome, LineInput};
 use crate::ui::theme::Theme;
 
@@ -220,6 +223,9 @@ pub struct DbTree {
     /// The filter input (`/`): only the loaded rows matching it and their
     /// ancestors are shown.
     pub filter: Option<LineInput>,
+    /// First row shown by the last frame (kept so a click does not make
+    /// the list jump).
+    top: Cell<usize>,
 }
 
 impl DbTree {
@@ -825,6 +831,8 @@ pub struct DbTreePanel<'a> {
     pub focused: bool,
     /// Color theme.
     pub theme: &'a Theme,
+    /// Where the rows register their mouse targets, when asked to.
+    pub hits: Option<&'a mut HitMap>,
 }
 
 impl Widget for DbTreePanel<'_> {
@@ -868,7 +876,9 @@ impl Widget for DbTreePanel<'_> {
         }
         let selected = s.selected_index(self.cache);
         let h = inner.height as usize;
-        let offset = (selected + 1).saturating_sub(h);
+        let mut hits = self.hits;
+        let offset = follow(s.top.get(), selected, h);
+        s.top.set(offset);
         for (y, (i, r)) in rows.iter().enumerate().skip(offset).take(h).enumerate() {
             let marker = match (r.expandable, r.expanded) {
                 (false, _) => "  ",
@@ -915,6 +925,16 @@ impl Widget for DbTreePanel<'_> {
                 line = line.style(Style::default().bg(t.selection_bg));
             }
             line.render(rect, buf);
+            if let Some(hits) = hits.as_deref_mut() {
+                hits.push(rect, Target::TreeRow(Focus::Databases, i));
+                if r.expandable {
+                    let x = inner
+                        .x
+                        .saturating_add(u16::try_from(r.depth * 2).unwrap_or(0));
+                    let marker = Rect::new(x, rect.y, 2, 1).intersection(rect);
+                    hits.push(marker, Target::TreeMarker(Focus::Databases, i));
+                }
+            }
         }
     }
 }
@@ -1414,6 +1434,7 @@ mod tests {
             cache: &cache,
             focused: true,
             theme: &theme,
+            hits: None,
         }
         .render(area, &mut buf);
         let text: String = (0..5)
@@ -1787,6 +1808,7 @@ mod tests {
             cache: &cache,
             focused: true,
             theme: &theme,
+            hits: None,
         }
         .render(area, &mut buf);
         let text: Vec<String> = (0..18)

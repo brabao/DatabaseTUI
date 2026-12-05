@@ -3,6 +3,7 @@
 //! Prompts and confirmations are the app's job; this module only reports
 //! what the user asked for through [`FilesAction`].
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -13,9 +14,11 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Widget};
 
+use crate::app::layout::Focus;
 use crate::app::nav::{half, Nav, NavInput};
 use crate::fuzzy::{fold, with_ancestors};
 use crate::i18n::{tr, Msg};
+use crate::ui::hit::{follow, HitMap, Target};
 use crate::ui::input_line::{InputOutcome, LineInput};
 use crate::ui::theme::Theme;
 use crate::workspace::{Entry, Workspace, WorkspaceError};
@@ -71,6 +74,9 @@ pub struct FilesPanelState {
     truncated: bool,
     ws: Workspace,
     last_error: Option<WorkspaceError>,
+    /// First entry shown by the last frame (kept so a click does not make
+    /// the list jump).
+    top: Cell<usize>,
 }
 
 impl FilesPanelState {
@@ -85,6 +91,7 @@ impl FilesPanelState {
             truncated: false,
             ws,
             last_error: None,
+            top: Cell::new(0),
         }
     }
 
@@ -364,6 +371,8 @@ pub struct FilesPanel<'a> {
     pub focused: bool,
     /// Color theme.
     pub theme: &'a Theme,
+    /// Where the rows register their mouse targets, when asked to.
+    pub hits: Option<&'a mut HitMap>,
 }
 
 impl Widget for FilesPanel<'_> {
@@ -405,7 +414,9 @@ impl Widget for FilesPanel<'_> {
             return;
         }
         let h = inner.height as usize;
-        let offset = (s.selected + 1).saturating_sub(h);
+        let mut hits = self.hits;
+        let offset = follow(s.top.get(), s.selected, h);
+        s.top.set(offset);
         for (row, (i, e)) in s
             .entries
             .iter()
@@ -433,6 +444,16 @@ impl Widget for FilesPanel<'_> {
                 style = style.bg(t.selection_bg);
             }
             Line::styled(text, style).render(rect, buf);
+            if let Some(hits) = hits.as_deref_mut() {
+                hits.push(rect, Target::TreeRow(Focus::Files, i));
+                if e.is_dir {
+                    let x = inner
+                        .x
+                        .saturating_add(u16::try_from(e.depth * 2).unwrap_or(0));
+                    let marker = Rect::new(x, rect.y, 2, 1).intersection(rect);
+                    hits.push(marker, Target::TreeMarker(Focus::Files, i));
+                }
+            }
         }
     }
 }
