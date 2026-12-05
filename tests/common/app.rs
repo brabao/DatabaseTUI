@@ -182,6 +182,7 @@ impl TestApp {
         )
         .unwrap();
         let mut app = app;
+        app.finish_startup();
         // Tests answer a dialog the moment it shows.
         app.set_ssh_input_guard(Duration::ZERO);
         TestApp {
@@ -195,8 +196,18 @@ impl TestApp {
     }
 
     /// Shuts the app down and starts a new one over the same directories;
-    /// `before` runs between the two (to prepare files).
+    /// `before` runs between the two (to prepare files). Like `main` after
+    /// the first frame, the new app then finishes its startup
+    /// ([`App::finish_startup`]).
     pub fn restart(self, before: impl FnOnce(&AppPaths)) -> TestApp {
+        let mut t = self.restart_unfinished(before);
+        t.app.finish_startup();
+        t
+    }
+
+    /// Like [`TestApp::restart`], but the app is left as `App::new` made
+    /// it: the state the first frame is drawn from.
+    pub fn restart_unfinished(self, before: impl FnOnce(&AppPaths)) -> TestApp {
         let TestApp {
             app,
             rx,

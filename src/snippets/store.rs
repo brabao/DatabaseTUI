@@ -73,18 +73,22 @@ fn parse_file(text: &str) -> Result<Vec<Snippet>, Problem> {
     let mut out: Vec<Snippet> = Vec::new();
     for entry in file.snippet {
         let span = entry.body.span();
-        let raw = text.get(span.clone()).unwrap_or_default();
-        let body_line = line_of(text, span.start);
-        let body = parse_body(entry.body.get_ref()).map_err(|e| Problem {
-            // Only a multi-line string spans real file lines; a newline
-            // written as `\n` stays on the line of the string.
-            line: if raw.contains('\n') {
-                let trimmed = raw.starts_with("\"\"\"\n") || raw.starts_with("'''\n");
-                body_line + usize::from(trimmed) + e.line - 1
-            } else {
-                body_line
-            },
-            msg: e.message,
+        let body = parse_body(entry.body.get_ref()).map_err(|e| {
+            // Counted only for an error: counting lines for every entry
+            // would read the file once per snippet.
+            let raw = text.get(span.clone()).unwrap_or_default();
+            let body_line = line_of(text, span.start);
+            Problem {
+                // Only a multi-line string spans real file lines; a newline
+                // written as `\n` stays on the line of the string.
+                line: if raw.contains('\n') {
+                    let trimmed = raw.starts_with("\"\"\"\n") || raw.starts_with("'''\n");
+                    body_line + usize::from(trimmed) + e.line - 1
+                } else {
+                    body_line
+                },
+                msg: e.message,
+            }
         })?;
         let mut dialects = Vec::new();
         for d in &entry.dialects {

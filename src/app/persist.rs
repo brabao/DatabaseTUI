@@ -24,6 +24,7 @@ use crate::config::file_connections::workspace_key;
 use crate::editor::Pos;
 use crate::i18n::{trf, Msg};
 use crate::session::{self, PanelState, SessionError, SessionState, TabState, SESSION_VERSION};
+use crate::snippets::SnippetStore;
 
 /// How often the session is saved (when it changed).
 pub const AUTOSAVE_EVERY: Duration = Duration::from_secs(5);
@@ -268,7 +269,9 @@ impl App {
             .map(|t| {
                 // A path outside the workspace cannot be reopened: keep the text.
                 let file = t.path.as_deref().and_then(|p| workspace_key(root, p));
-                let c = t.buffer.cursor();
+                let c = self
+                    .deferred_cursor(t.id)
+                    .unwrap_or_else(|| t.buffer.cursor());
                 TabState {
                     key: t.key.clone(),
                     text: file.is_none().then(|| t.buffer.text()),
@@ -343,6 +346,68 @@ impl App {
         }
     }
 
+    /// Does what startup left for after the first frame: takes the
+    /// snippets read on their own thread, and reads the files of the tabs
+    /// `App::apply_session` opened empty, in tab order, so their tabs are
+    /// as if restored with the rest. Called by `main` right after the first
+    /// frame, and by [`App::handle`] before any event (a no-op once done).
+    /// A file that can no longer be read closes its tab with the same
+    /// warning as a file missing from the start.
+    pub fn finish_startup(&mut self) {
+        if let Some(loading) = self.snippets_loading.take() {
+            // A thread that panicked: read them here instead.
+            let loaded = loading
+                .join()
+                .unwrap_or_else(|_| SnippetStore::load(&self.snippets_path));
+            self.take_snippets(loaded);
+        }
+        while let Some(&(id, _)) = self.deferred_files.first() {
+            self.load_deferred(id);
+        }
+        let missing = std::mem::take(&mut self.deferred_missing);
+        if missing > 0 {
+            if self.tabs.is_empty() {
+                self.tabs.open_console();
+            }
+            self.warn(trf(Msg::SessionMissingFiles, &[("n", &missing)]));
+        }
+    }
+
+    /// The session cursor of tab `id` while its file is not read yet.
+    fn deferred_cursor(&self, id: u64) -> Option<Pos> {
+        self.deferred_files
+            .iter()
+            .find(|(d, _)| *d == id)
+            .map(|(_, c)| *c)
+    }
+
+    /// Reads the file of tab `id` if it was deferred, and puts the tab's
+    /// session cursor back; a file that cannot be read closes the tab
+    /// (counted in `deferred_missing`).
+    fn load_deferred(&mut self, id: u64) {
+        let Some(i) = self.deferred_files.iter().position(|(d, _)| *d == id) else {
+            return;
+        };
+        let (_, cursor) = self.deferred_files.remove(i);
+        let file = self
+            .tabs
+            .get(id)
+            .and_then(|t| t.path.as_deref())
+            .and_then(|p| self.workspace.read(p).ok());
+        match file {
+            Some(file) => {
+                if let Some(tab) = self.tabs.get_mut(id) {
+                    tab.load_text(&file.text, file.crlf);
+                    tab.buffer.set_cursor(cursor);
+                }
+            }
+            None => {
+                self.tabs.close(id);
+                self.deferred_missing += 1;
+            }
+        }
+    }
+
     /// Reads `dir`'s drafts: those of an open tab (same key) replace its
     /// text (one undo step; the tab turns dirty), the others open as
     /// consoles. Used drafts are deleted, or kept and tracked when they
@@ -366,6 +431,11 @@ impl App {
             let Ok(text) = std::fs::read_to_string(&path) else {
                 continue; // unreadable: left alone
             };
+            // The draft is compared with the file: read it now.
+            let tab = self.tabs.iter().find(|t| t.key == key).map(|t| t.id);
+            if let Some(id) = tab {
+                self.load_deferred(id);
+            }
             if let Some(t) = self.tabs.iter_mut().find(|t| t.key == key) {
                 if t.buffer.text() == text {
                     let _ = std::fs::remove_file(&path);
@@ -471,7 +541,9 @@ impl App {
 
     /// Reopens the tabs of `s` (files that are gone are skipped, with a
     /// warning), their connections (unknown ones are dropped) and cursors,
-    /// the active tab and the panels.
+    /// the active tab and the panels. Only the active tab's file is read
+    /// here: the others are opened empty and read after the first frame
+    /// ([`App::finish_startup`]).
     fn apply_session(&mut self, s: SessionState) {
         let mut missing = 0usize;
         let mut active = None;
@@ -497,7 +569,12 @@ impl App {
                     if self.tabs.iter().any(|t| t.path.as_ref() == Some(&path)) {
                         continue; // listed twice
                     }
-                    let Some(id) = self.restore_file(key, &path) else {
+                    let restored = if i == s.active {
+                        self.restore_file(key, &path)
+                    } else {
+                        self.restore_deferred(key, &path, cursor)
+                    };
+                    let Some(id) = restored else {
                         missing += 1;
                         continue;
                     };
@@ -530,6 +607,15 @@ impl App {
             }
         }
         self.tabs.set_active(active.unwrap_or(self.tabs.len()));
+        // The active tab is read now, whichever it turned out to be.
+        while !self.tabs.is_empty() {
+            let id = self.tabs.active().id;
+            if self.deferred_cursor(id).is_none() {
+                break;
+            }
+            self.load_deferred(id);
+        }
+        missing += std::mem::take(&mut self.deferred_missing);
         let p = s.panels;
         self.vis = Visibility {
             files: p.files,
@@ -550,6 +636,34 @@ impl App {
         if missing > 0 {
             self.warn(trf(Msg::SessionMissingFiles, &[("n", &missing)]));
         }
+    }
+
+    /// Opens a tab for the workspace file `path` under `key` with its
+    /// `.editorconfig` settings, but empty: [`App::load_deferred`] reads
+    /// the file and moves the cursor to `cursor` later. `None` when it is
+    /// gone or outside the workspace.
+    fn restore_deferred(
+        &mut self,
+        key: String,
+        path: &Path,
+        cursor: (usize, usize),
+    ) -> Option<u64> {
+        if !self.workspace.is_file(path) {
+            return None;
+        }
+        let title = file_title(path);
+        let id = self
+            .tabs
+            .restore(key, title, Some(path.to_path_buf()), "", false);
+        self.apply_editorconfig(id, path);
+        self.deferred_files.push((
+            id,
+            Pos {
+                line: cursor.0,
+                col: cursor.1,
+            },
+        ));
+        Some(id)
     }
 
     /// Reopens the workspace file `path` under `key` with its

@@ -185,6 +185,28 @@ cargo test --release --test format_bench -- --ignored --nocapture  # format 10,0
 
 See "EXPLAIN and formatting (M7)" in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
+## Startup: the benchmark
+
+The first frame must be on screen in under 200 ms (median) with a heavy profile: 20
+restored tabs (five files of 10,000 lines), 5,000 history entries, 200 connections,
+2,000 workspace files, 300 snippets and a `config.toml` with 50 keys and a theme.
+`tests/startup_bench.rs` writes that profile (`tests/common/heavy_home.rs`, through the
+app's own types, so it follows format changes) into a temporary `DATABASETUI_HOME`, runs
+the release binary ten times in a pseudo-terminal that answers like a terminal, and prints
+the minimum, median and maximum time from launch to the first frame, for the heavy and
+an empty profile, with the terminal queries it saw. A second test checks that the app
+still opens, and stays up, when the terminal answers nothing. Unix only:
+
+```sh
+cargo test --release --test startup_bench -- --ignored --nocapture
+```
+
+Run it when you change what `main` or `App::new` do before the first frame. Nothing
+there may touch the network or the keyring, read in proportion to the history, or ask
+the terminal anything; work that takes more than about 1 ms with the heavy profile goes
+after the first frame (`App::finish_startup`) or to a thread. See "Startup" in
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
 ## Autocomplete: the bench, keywords, functions and snippets
 
 The completion core (`src/sql/complete`) is pure and has a time budget: one list must

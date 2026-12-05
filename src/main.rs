@@ -12,10 +12,10 @@ use crossterm::event::{
     PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, supports_keyboard_enhancement, EnterAlternateScreen,
-    LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode, supports_keyboard_enhancement, Clear, ClearType,
+    EnterAlternateScreen, LeaveAlternateScreen,
 };
-use crossterm::{cursor, execute};
+use crossterm::{cursor, execute, queue};
 use databasetui::app::event::{spawn_input_thread, AppEvent};
 use databasetui::app::ssh::UiPrompter;
 use databasetui::app::{App, Control};
@@ -169,6 +169,11 @@ fn main() -> anyhow::Result<()> {
 
     install_panic_hook();
     let result = setup_terminal(mouse).and_then(|mut terminal| {
+        // The first frame goes out before anything else: the rest of the
+        // startup work and the one question to the terminal come after it.
+        terminal.draw(|f| app.draw(f))?;
+        app.finish_startup();
+        enable_keyboard_enhancement()?;
         spawn_input_thread(tx);
         run(&mut terminal, &mut app, &rx)
     });
@@ -301,31 +306,54 @@ fn cursor_style(shape: CursorShape) -> cursor::SetCursorStyle {
     }
 }
 
-/// Enters raw mode and the alternate screen, enables bracketed paste and,
-/// when supported, the kitty keyboard protocol's escape disambiguation.
+/// Enters raw mode and the alternate screen, enables bracketed paste and the
+/// mouse, and clears the screen. Asks the terminal nothing, so it never
+/// waits for an answer (see [`write_setup`]).
 fn setup_terminal(mouse: bool) -> anyhow::Result<Terminal<CrosstermBackend<Stdout>>> {
     enable_raw_mode().context("enabling raw mode")?;
     TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
+    // Before the write: a write that fails halfway still gets undone.
+    MOUSE_ON.store(mouse, Ordering::SeqCst);
     let mut out = io::stdout();
-    execute!(out, EnterAlternateScreen, EnableBracketedPaste)
-        .context("entering the alternate screen")?;
+    write_setup(&mut out, mouse).context("entering the alternate screen")?;
+    Terminal::new(CrosstermBackend::new(out)).context("creating terminal")
+}
+
+/// Writes the commands that prepare the screen: the alternate screen,
+/// bracketed paste, the mouse when `mouse` (after the alternate screen, so
+/// the terminal's own selection comes back with the normal one) and a clear.
+///
+/// None of them is a query. ratatui's `Terminal::clear` is not used: it
+/// asks for the cursor position first (`CSI 6n`), a round trip to the
+/// terminal (over SSH, a network one) before the first frame, and an error
+/// after crossterm's 2 s wait on a terminal that never answers. The clear
+/// is still needed: the alternate screen may hold another program's
+/// output, and the first draw writes only the cells that are not blank.
+fn write_setup(out: &mut impl Write, mouse: bool) -> io::Result<()> {
+    queue!(out, EnterAlternateScreen, EnableBracketedPaste)?;
     if mouse {
-        // After the alternate screen, so the terminal's own selection comes
-        // back with the normal one.
-        MOUSE_ON.store(true, Ordering::SeqCst);
-        execute!(out, EnableMouse).context("enabling the mouse")?;
+        queue!(out, EnableMouse)?;
     }
+    queue!(out, Clear(ClearType::All))?;
+    out.flush()
+}
+
+/// Turns on the kitty keyboard protocol's escape disambiguation when the
+/// terminal supports it. Asking is the only question the app puts to the
+/// terminal (one round trip; up to crossterm's 2 s on a terminal that never
+/// answers, after which the protocol counts as unsupported), so it runs
+/// after the first frame. The answer arrives on the input: this must run
+/// before the input thread starts reading.
+fn enable_keyboard_enhancement() -> anyhow::Result<()> {
     if supports_keyboard_enhancement().unwrap_or(false) {
         execute!(
-            out,
+            io::stdout(),
             PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
         )
         .context("enabling keyboard enhancement")?;
         KEYBOARD_PUSHED.store(true, Ordering::SeqCst);
     }
-    let mut terminal = Terminal::new(CrosstermBackend::new(out)).context("creating terminal")?;
-    terminal.clear()?;
-    Ok(terminal)
+    Ok(())
 }
 
 /// Undoes [`setup_terminal`]; safe to call more than once and from the panic hook.
@@ -373,7 +401,7 @@ fn env_language() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_pointer_move, DisableMouse, EnableMouse, LIBPQ_ENV};
+    use super::{is_pointer_move, write_setup, DisableMouse, EnableMouse, LIBPQ_ENV};
     use crossterm::event::{Event, KeyModifiers, MouseEvent, MouseEventKind};
     use databasetui::app::event::AppEvent;
 
@@ -390,6 +418,28 @@ mod tests {
         let off = ansi(DisableMouse);
         assert_eq!(off, "\x1b[?1006l\x1b[?1002l\x1b[?1000l");
         assert!(!on.contains("1003") && !off.contains("1003"));
+    }
+
+    #[test]
+    fn terminal_setup_asks_nothing() {
+        for mouse in [true, false] {
+            let mut out = Vec::new();
+            write_setup(&mut out, mouse).unwrap();
+            let out = String::from_utf8(out).unwrap();
+            // No cursor position query, nor any other question.
+            for query in ["\x1b[6n", "\x1b[?6n", "\x1b[c", "\x1b[?u", "\x1b[>c"] {
+                assert!(!out.contains(query), "{query:?} in {out:?}");
+            }
+            // The alternate screen, then the mouse, then a clear.
+            let alt = out.find("\x1b[?1049h").unwrap();
+            let clear = out.find("\x1b[2J").unwrap();
+            assert!(alt < clear);
+            match out.find("\x1b[?1000h") {
+                Some(m) => assert!(mouse && alt < m && m < clear),
+                None => assert!(!mouse),
+            }
+            assert!(out.contains("\x1b[?2004h"));
+        }
     }
 
     #[test]

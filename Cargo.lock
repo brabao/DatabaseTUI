@@ -830,6 +830,7 @@ dependencies = [
  "insta",
  "jiff",
  "keyring-core",
+ "libc",
  "libsqlite3-sys",
  "ratatui",
  "regex",

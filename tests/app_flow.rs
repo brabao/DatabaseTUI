@@ -1784,6 +1784,104 @@ fn session_restores_hand_written_file() {
     assert_eq!(t.app.tabs().active().title, "console-8");
 }
 
+/// A session with `a.sql` (cursor 0:6) inactive and the active tab
+/// `active` (a TOML `[[tabs]]` body).
+fn two_tab_session(p: &AppPaths, active: &str) {
+    std::fs::write(
+        p.data_dir.join("session.toml"),
+        format!(
+            "version = 1\nactive = 1\n\
+             [[tabs]]\nkey = \"tk1\"\nfile = \"a.sql\"\ntitle = \"a.sql\"\ncursor = [0, 6]\n\
+             [[tabs]]\n{active}"
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn startup_reads_inactive_files_after_the_first_frame() {
+    use databasetui::editor::Pos;
+    let t = TestApp::new();
+    let mut t = t.restart_unfinished(|p| {
+        std::fs::write(p.workspace_dir.join("b.sql"), "select 2;\nselect 22;\n").unwrap();
+        std::fs::write(
+            p.workspace_dir.join(".editorconfig"),
+            "root = true\n[a.sql]\nindent_size = 2\n",
+        )
+        .unwrap();
+        two_tab_session(
+            p,
+            "key = \"tk2\"\nfile = \"b.sql\"\ntitle = \"b.sql\"\ncursor = [1, 3]\n",
+        );
+    });
+    // The first frame: every tab listed, the active one read and lexed.
+    let screen = t.screen();
+    assert!(
+        screen.contains("a.sql") && screen.contains("b.sql"),
+        "{screen}"
+    );
+    let active = t.app.tabs().active();
+    assert_eq!(active.buffer.text(), "select 2;\nselect 22;\n");
+    assert_eq!(active.buffer.cursor(), Pos { line: 1, col: 3 });
+    assert!(active.tokens.line_start_state(0).is_some());
+    // A session saved before the rest is read keeps the unread tab's cursor.
+    assert_eq!(t.app.session_state().tabs[0].cursor, (0, 6));
+    // Any event reads the rest first, as if restored with the active one.
+    t.send(AppEvent::Tick);
+    let a = t.app.tabs().iter().next().unwrap();
+    assert_eq!(a.buffer.text(), "select 1;\n");
+    assert_eq!(a.buffer.cursor(), Pos { line: 0, col: 6 });
+    assert!(!a.buffer.is_dirty());
+    assert_eq!(a.settings.indent_size, 2);
+    // An inactive tab is never lexed before it is shown.
+    assert!(a.tokens.line_start_state(0).is_none());
+    t.key(KeyCode::PageUp, KeyModifiers::CONTROL);
+    assert_eq!(t.app.tabs().active().title, "a.sql");
+    t.screen();
+    assert!(t.app.tabs().active().tokens.line_start_state(0).is_some());
+    // The buffer took the `.editorconfig` indentation too.
+    t.plain(KeyCode::Home);
+    t.plain(KeyCode::Tab);
+    assert_eq!(t.app.tabs().active().buffer.text(), "  select 1;\n");
+}
+
+#[test]
+fn startup_recovers_the_draft_of_an_unread_file_tab() {
+    let t = TestApp::new();
+    let mut t = t.restart_unfinished(|p| {
+        two_tab_session(p, "key = \"tk2\"\ntitle = \"console-1\"\ntext = \"x\"\n");
+        std::fs::create_dir_all(p.data_dir.join("drafts")).unwrap();
+        std::fs::write(p.data_dir.join("drafts/tk1.sql"), "select 'draft';\n").unwrap();
+    });
+    assert!(status_is(&t.app, &trf(Msg::DraftsRecovered, &[("n", &1)])));
+    // Reading the rest of the session never overwrites the draft.
+    t.send(AppEvent::Tick);
+    let a = t.app.tabs().iter().next().unwrap();
+    assert_eq!(a.buffer.text(), "select 'draft';\n");
+    assert!(a.buffer.is_dirty());
+    // The draft went over the file's text: undo brings the file back.
+    t.key(KeyCode::PageUp, KeyModifiers::CONTROL);
+    t.key(KeyCode::Char('z'), KeyModifiers::CONTROL);
+    assert_eq!(t.app.tabs().active().buffer.text(), "select 1;\n");
+}
+
+#[test]
+fn startup_closes_a_file_tab_gone_before_it_is_read() {
+    let t = TestApp::new();
+    let mut t = t.restart_unfinished(|p| {
+        two_tab_session(p, "key = \"tk2\"\ntitle = \"console-1\"\ntext = \"x\"\n");
+    });
+    assert_eq!(t.app.tabs().len(), 2);
+    std::fs::remove_file(t.workspace().join("a.sql")).unwrap();
+    t.send(AppEvent::Tick);
+    assert_eq!(t.app.tabs().len(), 1);
+    assert_eq!(t.app.tabs().active().title, "console-1");
+    assert!(status_is(
+        &t.app,
+        &trf(Msg::SessionMissingFiles, &[("n", &1)])
+    ));
+}
+
 #[test]
 fn autosave_writes_session_file() {
     let mut t = TestApp::new();

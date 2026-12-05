@@ -224,6 +224,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The binary is now `databasetui` (was `dbtui`); it accepts `--version` and `--help`. The PostgreSQL
   `application_name` is `databasetui`. Release builds use thin LTO and are stripped, and no longer
   contain the fake test driver (`testing` feature).
+- Startup draws the first screen without asking the terminal for the cursor position (a
+  round trip, and a failure after 2 s on a terminal that never answered); the keyboard
+  protocol check now runs after the first screen. Inactive file tabs and `snippets.toml`
+  are read right after it. A startup benchmark over a heavy profile keeps the first frame
+  under 200 ms.
 - Dates and times use `jiff` instead of the unmaintained `chrono` (RUSTSEC-2026-0543).
 - `F1`–`F4` / `Alt+1`–`Alt+4` show and focus a hidden panel, focus a visible one and hide
   it only when it already has focus.

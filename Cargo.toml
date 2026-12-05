@@ -102,5 +102,7 @@ insta = "1"
 # Paused clock for timeout tests (`#[tokio::test(start_paused = true)]`).
 tokio = { version = "1", features = ["test-util"] }
 tempfile = "3"
+# `openpty` for the startup benchmark's pseudo-terminal (already in the tree).
+libc = "0.2"
 # Turns on the `testing` feature (the fake driver) for tests and examples.
 databasetui = { path = ".", features = ["testing"] }

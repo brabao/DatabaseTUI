@@ -1364,6 +1364,12 @@ The names, by table (the list order decides between two of your keys):
   `RETURNING` always run to completion.
 - Many terminals send `Ctrl+Backspace` as `Ctrl+H` (byte `0x08`), so it opens find and
   replace instead of deleting a word.
+- At startup databasetui asks the terminal one question: whether it supports the kitty
+  keyboard protocol. It asks after drawing the first screen, so the screen never waits for
+  it, but keys typed before the answer arrives are handled only once it does: over SSH
+  that is one network round trip, and with a terminal that never answers, up to 2 seconds
+  (the protocol then counts as unsupported). Nothing else at startup waits for the
+  terminal.
 - "All rows" export re-runs only read-only statements (a `SELECT`, or a `WITH` without
   `INSERT`/`UPDATE`/`DELETE`/`REPLACE`/`MERGE`) on a new connection; for anything else
   only the loaded rows can be exported.

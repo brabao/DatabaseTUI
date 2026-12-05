@@ -179,6 +179,9 @@ pub struct App {
     snippets: SnippetStore,
     /// `<config_dir>/snippets.toml`.
     snippets_path: PathBuf,
+    /// `snippets.toml` being read on a thread of its own at startup, until
+    /// [`App::finish_startup`] takes it.
+    snippets_loading: Option<std::thread::JoinHandle<(SnippetStore, Option<String>)>>,
     /// The `[completion]` settings.
     completion_settings: CompletionSettings,
     /// The `[format]` settings.
@@ -294,6 +297,11 @@ pub struct App {
     /// Where the last frame drew the editor's text, and for which tab
     /// (the gutter and the scroll are read at event time).
     editor_area: Option<(u64, Rect)>,
+    /// Restored file tabs whose file is read only after the first frame
+    /// (see [`App::finish_startup`]): tab id and the session's cursor.
+    deferred_files: Vec<(u64, editor::Pos)>,
+    /// Deferred files that could no longer be read, not reported yet.
+    deferred_missing: usize,
 }
 
 impl App {
@@ -375,11 +383,19 @@ impl App {
             crate::session::load(&session_path)
         };
 
+        // Read while the rest starts: the first frame needs no snippet, and
+        // `finish_startup` takes them (and their warning) before any event.
         let snippets_path = paths.config_dir.join("snippets.toml");
-        let (snippets, snippets_warning) = SnippetStore::load(&snippets_path);
-        if let Some(w) = &snippets_warning {
-            startup.push((w.clone(), MessageLevel::Warning));
-        }
+        let snippets_loading = {
+            let path = snippets_path.clone();
+            std::thread::Builder::new()
+                .name("snippets".into())
+                .spawn(move || SnippetStore::load(&path))
+        };
+        let (snippets_loading, snippets_now) = match snippets_loading {
+            Ok(handle) => (Some(handle), None),
+            Err(_) => (None, Some(SnippetStore::load(&snippets_path))),
+        };
 
         let (theme, theme_warnings) = Theme::resolve(settings.theme.as_ref(), settings.color_mode);
         for w in theme_warnings {
@@ -429,8 +445,9 @@ impl App {
             meta: HashMap::new(),
             meta_unanswered: HashMap::new(),
             completion_loads: HashMap::new(),
-            snippets,
+            snippets: SnippetStore::builtin_only(),
             snippets_path,
+            snippets_loading,
             completion_settings: settings.completion.clone(),
             format_settings: settings.format.clone(),
             picker_meta: None,
@@ -479,12 +496,14 @@ impl App {
             mouse_clock: None,
             tabs_shown: None,
             editor_area: None,
+            deferred_files: Vec::new(),
+            deferred_missing: 0,
         };
         for (msg, level) in startup {
             app.append_status(msg, level);
         }
-        if let Some(w) = snippets_warning {
-            app.record_notice("", w);
+        if let Some(loaded) = snippets_now {
+            app.take_snippets(loaded);
         }
         app.restore_session(loaded, &session_path);
         app.sync_idle_tx_modes();
@@ -504,6 +523,9 @@ impl App {
     /// (all but keys and new questions) see the dialog it put aside, and
     /// whatever dialog they open waits behind the question.
     pub fn handle(&mut self, ev: AppEvent) -> Control {
+        // Every event sees the whole session (`main` does this right after
+        // the first frame; this covers any other caller).
+        self.finish_startup();
         let before = (self.tabs.active().id, self.focus);
         let panel = (self.focus, self.vis.bottom);
         let ev = App::declined_as_cancelled(ev);
@@ -696,6 +718,16 @@ impl App {
     /// writes them to the terminal after each draw.
     pub fn take_terminal_output(&mut self) -> Vec<String> {
         self.clipboard.take_terminal_output()
+    }
+
+    /// Puts the snippets read at startup in place; their warning, if any,
+    /// joins the startup messages and the Output panel.
+    fn take_snippets(&mut self, (store, warning): (SnippetStore, Option<String>)) {
+        self.snippets = store;
+        if let Some(w) = warning {
+            self.append_status(w.clone(), MessageLevel::Warning);
+            self.record_notice("", w);
+        }
     }
 
     /// Shows `msg` at `level`, keeping a message already shown (joined

@@ -186,6 +186,29 @@ that step.
 - State files are mode 0600 and the drafts directory 0700; an unreadable or corrupt state
   file never stops the app and is never overwritten without keeping a copy.
 
+## Startup
+
+`main` reads the settings and the environment, starts the runtime and builds the `App`,
+then draws the first frame before anything else. Budget: under 200 ms to the first frame
+with a heavy profile (`tests/startup_bench.rs`; see CONTRIBUTING). The rules:
+
+- Nothing before the first frame touches the network or the keyring, or reads in
+  proportion to the history (the history task loads it and reports it as an event).
+- The terminal is asked nothing before the first frame. `setup_terminal` writes the
+  alternate screen, bracketed paste, the mouse modes and a plain clear (`write_setup`,
+  unit-tested to contain no query); it does not use ratatui's `Terminal::clear`, which asks
+  for the cursor position. The one query, the kitty keyboard protocol check
+  (`supports_keyboard_enhancement`, one round trip or crossterm's 2 s timeout), runs after
+  the first frame and before the input thread starts reading, since its answer arrives on
+  the input.
+- Work above about 1 ms in the heavy profile happens after the first frame, in
+  `App::finish_startup` (called by `main` right after it, and by `App::handle` before any
+  event, so nothing ever sees the difference): restored file tabs other than the active one
+  are opened empty and their files read there, and `snippets.toml` is parsed on a thread
+  of its own and taken there. A tab's tokens are lexed when the tab is first drawn, so
+  inactive tabs are not lexed at startup; the active tab's are, since the first frame
+  shows them.
+
 ## Concurrency model (spec §7.3)
 
 - The main thread runs the UI loop: it drains one `std::sync::mpsc` channel of

@@ -1385,6 +1385,12 @@ Os nomes, por tabela (a ordem da lista decide entre duas teclas suas):
   sempre vão até o fim.
 - Muitos terminais mandam `Ctrl+Backspace` como `Ctrl+H` (byte `0x08`), então ele abre o
   substituir em vez de apagar uma palavra.
+- Ao abrir, o databasetui faz uma única pergunta ao terminal: se ele suporta o protocolo de
+  teclado do kitty. A pergunta vem depois de desenhar a primeira tela, então a tela nunca
+  espera por ela, mas as teclas digitadas antes da resposta só são tratadas quando ela
+  chega: por SSH, uma ida e volta pela rede; num terminal que nunca responde, até 2
+  segundos (e o protocolo conta como não suportado). Nada mais na inicialização espera o
+  terminal.
 - Exportar "todas as linhas" só re-executa statements somente de leitura (um `SELECT`, ou
   um `WITH` sem `INSERT`/`UPDATE`/`DELETE`/`REPLACE`/`MERGE`) numa conexão nova; para o
   resto só dá para exportar as linhas carregadas.
