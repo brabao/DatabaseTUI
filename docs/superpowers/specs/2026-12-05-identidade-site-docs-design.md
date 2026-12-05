@@ -1,7 +1,7 @@
 # Identidade visual, documentação e site — Design
 
 Data: 2026-12-05
-Status: aguardando aprovação.
+Status: aprovado (2026-12-05).
 Base: v0.1.0 publicada; README.md (1553 linhas) e docs/README.pt-BR.md (1578 linhas).
 
 ## 1. Intenção
