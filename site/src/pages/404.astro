@@ -1,0 +1,46 @@
+---
+// The site's 404 page (GitHub Pages serves it for any missing path), in both languages since
+// the language of a missing page is unknown. Replaces Starlight's, which needs a docs entry.
+import Landing from '../layouts/Landing.astro';
+import { docs } from '../i18n';
+---
+
+<Landing locale="en" title="Page not found — DatabaseTUI">
+  <section class="missing">
+    <p class="code">404</p>
+    <h1>Page not found</h1>
+    <p>
+      This page does not exist. Try the <a href={docs('en')}>documentation</a>.
+    </p>
+    <p lang="pt-BR">
+      Esta página não existe. Veja a <a href={docs('pt-br')}>documentação</a>.
+    </p>
+  </section>
+</Landing>
+
+<style>
+  .missing {
+    max-width: 40rem;
+    margin: 0 auto;
+    padding: clamp(3rem, 12vh, 8rem) 1.5rem;
+    text-align: center;
+  }
+  .code {
+    margin: 0;
+    font-family: var(--dtui-font-mono);
+    font-size: 4rem;
+    font-weight: 700;
+    background: var(--dtui-gradient);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  h1 {
+    margin: 0 0 1rem;
+    font-family: var(--dtui-font-mono);
+    color: #fff;
+  }
+  p {
+    color: var(--dtui-dim);
+  }
+</style>

@@ -3,6 +3,7 @@
 #   favicon.ico (16, 32, 48)  <- favicon.svg
 #   apple-touch-icon.png (180) <- logo.svg, full bleed (the OS rounds the corners)
 #   social-preview.png (1280x640) <- logo-wordmark.svg + the main phrase in Inter
+# and copies the files the site serves as they are (favicons, social preview) to site/public/.
 # Needs Node with Playwright (Chromium), ImageMagick, and the Inter font installed.
 # The output is deterministic: running it twice leaves the files unchanged.
 # Usage: scripts/brand.sh
@@ -92,3 +93,11 @@ JS
 
 convert "$tmp/favicon-16.png" "$tmp/favicon-32.png" "$tmp/favicon-48.png" -strip "$dir/favicon.ico"
 echo "brand.sh: wrote favicon.ico, apple-touch-icon.png and social-preview.png in assets/brand/"
+
+# The site serves these from site/public/ (site/scripts/brand-copies.test.mjs checks the copies).
+public="$PWD/site/public"
+mkdir -p "$public"
+for f in favicon.svg favicon.ico apple-touch-icon.png social-preview.png; do
+  cp "$dir/$f" "$public/$f"
+done
+echo "brand.sh: copied the favicons and social-preview.png to site/public/"

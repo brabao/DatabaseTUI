@@ -1,0 +1,77 @@
+---
+// Temporary landing page content (logo, phrase, link to the docs) until Task 10 builds the
+// full page.
+import logo from '../../../assets/brand/logo.svg';
+import Landing from '../layouts/Landing.astro';
+import { type Locale, docs, strings } from '../i18n';
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const t = strings[locale];
+---
+
+<Landing locale={locale}>
+  <section class="hero">
+    <img class="logo" src={logo.src} width="128" height="128" alt="" />
+    <h1>{t.tagline}</h1>
+    <p>{t.subtagline}</p>
+    <a class="cta" href={docs(locale)}>{t.readDocs} →</a>
+  </section>
+</Landing>
+
+<style>
+  .hero {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 1.25rem;
+    max-width: 48rem;
+    margin: 0 auto;
+    padding: clamp(3rem, 10vh, 7rem) 1.5rem;
+    text-align: center;
+  }
+  .hero::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    background: radial-gradient(ellipse 60% 45% at 50% 30%, rgb(86 182 194 / 0.14), transparent 70%);
+  }
+  .logo {
+    width: 8rem;
+    height: 8rem;
+    filter: drop-shadow(0 0 24px rgb(86 182 194 / 0.35));
+  }
+  h1 {
+    margin: 0;
+    font-family: var(--dtui-font-mono);
+    font-size: clamp(1.75rem, 5vw, 2.75rem);
+    line-height: 1.2;
+    letter-spacing: -0.02em;
+    color: #fff;
+  }
+  p {
+    margin: 0;
+    max-width: 38rem;
+    color: var(--dtui-dim);
+    font-size: 1.125rem;
+  }
+  .cta {
+    margin-top: 0.75rem;
+    padding: 0.75rem 1.5rem;
+    border-radius: 0.5rem;
+    background: var(--dtui-gradient);
+    color: var(--dtui-bg);
+    font-family: var(--dtui-font-mono);
+    font-weight: 600;
+    text-decoration: none;
+  }
+  .cta:hover,
+  .cta:focus-visible {
+    filter: brightness(1.1);
+  }
+</style>

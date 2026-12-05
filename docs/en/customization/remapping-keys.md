@@ -1,6 +1,6 @@
 ---
 title: Remapping keys
-description: Change any shortcut in config.toml: notation, conflicts and the list of configurable names.
+description: "Change any shortcut in config.toml: notation, conflicts and the list of configurable names."
 ---
 
 Every action of the shortcut tables can get other keys in `config.toml`, and so can the

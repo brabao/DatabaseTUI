@@ -1,0 +1,70 @@
+name: Site
+
+# The website and documentation (site/, built from docs/). Pull requests only build and check
+# it. The site follows released versions, not main: publishing a release deploys the site
+# from the release's tag, and a manual run deploys the chosen ref (see docs/RELEASING.md for
+# when that is allowed).
+on:
+  pull_request:
+    paths:
+      - docs/**
+      - site/**
+      - assets/**
+      - README.md
+      - .github/workflows/site.yml
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Deployments share one group and never cancel each other; pull requests get their own group
+# (so they cannot cancel a pending deployment) and a newer push cancels the older build.
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('site-{0}', github.ref) || 'pages' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  ASTRO_TELEMETRY_DISABLED: 1
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: site
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # The release's tag when a release is published; otherwise the event's ref.
+          ref: ${{ github.event.release.tag_name || '' }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      # Unit tests of the link plugin and checker, then every internal link of the build.
+      - run: npm run check
+      - if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site/dist
+
+  deploy:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

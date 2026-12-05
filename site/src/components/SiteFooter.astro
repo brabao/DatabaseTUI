@@ -1,0 +1,90 @@
+---
+// Footer of the pages outside the docs layout (the landing pages): license, links and the
+// language switch. Dark only, like SiteHeader.
+import mark from '../../../assets/brand/logo-mark.svg';
+import { type Locale, docs, home, other, repo, strings } from '../i18n';
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const t = strings[locale];
+const to = other[locale];
+---
+
+<footer class="site-footer">
+  <div class="inner">
+    <div class="about">
+      <img src={mark.src} width={mark.width} height={mark.height} alt="" />
+      <div>
+        <p class="name">DatabaseTUI</p>
+        <p>{t.tagline}</p>
+        <p class="license">{t.license}</p>
+      </div>
+    </div>
+    <ul>
+      <li><a href={docs(locale)}>{t.docs}</a></li>
+      <li><a href={repo}>{t.github}</a></li>
+      <li><a href={`${repo}/releases`}>{t.releases}</a></li>
+      <li>
+        <a href={home(to)} hreflang={to === 'en' ? 'en' : 'pt-BR'} lang={to === 'en' ? 'en' : 'pt-BR'}>
+          {t.switchTo}
+        </a>
+      </li>
+    </ul>
+  </div>
+</footer>
+
+<style>
+  .site-footer {
+    border-top: 1px solid #1d2029;
+    background: #0b0d12;
+    color: #8a8f9a;
+    font-size: 0.875rem;
+  }
+  .inner {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 1.5rem 3rem;
+    max-width: 72rem;
+    margin: 0 auto;
+    padding: 2rem clamp(1rem, 4vw, 2.5rem);
+  }
+  .about {
+    display: flex;
+    gap: 0.875rem;
+    align-items: flex-start;
+  }
+  .about img {
+    width: 2.25rem;
+    height: auto;
+  }
+  p {
+    margin: 0;
+    line-height: 1.6;
+  }
+  .name {
+    color: #d0d4dc;
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-weight: 600;
+  }
+  ul {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem 1.5rem;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+  }
+  a {
+    color: #d0d4dc;
+    text-decoration: none;
+  }
+  a:hover,
+  a:focus-visible {
+    color: #56b6c2;
+  }
+</style>
