@@ -138,8 +138,12 @@ pub struct MySqlSession {
     tx_uncertain: bool,
     /// Where a cancel goes: the session's own target and connection id.
     side: Arc<Side>,
-    /// Set when a cancel was requested during the current statement, so a
+    /// Set when a cancel was requested for the current statement, so a
     /// 1317 is the user's cancel rather than someone else's `KILL QUERY`.
+    /// Cleared when the statement's cancel handle is made, and between
+    /// statements by session commands, metadata lookups and the state sync
+    /// (see [`net::side_cancel`]); never by the statement itself, so a
+    /// request made before the driver's call starts still counts.
     cancel_requested: Arc<AtomicBool>,
 }
 
@@ -1221,7 +1225,6 @@ impl Session for MySqlSession {
     /// Manual mode is the server's `autocommit = 0`, so the tracker never
     /// asks for a `BEGIN` here (and the session never sends one).
     async fn execute(&mut self, sql: &str, sink: RowSink) -> Result<ExecSummary, DbError> {
-        self.cancel_requested.store(false, Ordering::SeqCst);
         self.sync_pending = false;
         self.tx_uncertain = false;
         if self.tracker.before(sql) == Before::Refuse {
@@ -1253,7 +1256,6 @@ impl Session for MySqlSession {
         if net::several_statements(sql, Dialect::Mysql) {
             return Err(DbError::Unsupported(net::SEVERAL_STATEMENTS));
         }
-        self.cancel_requested.store(false, Ordering::SeqCst);
         self.sync_pending = false;
         self.tx_uncertain = false;
         let (prefix, format, notes) = explain_form(&self.version, analyze);

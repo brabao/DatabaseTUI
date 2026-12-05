@@ -495,12 +495,17 @@ worker and the app know no versions) and notes as enums (`PlanNote::NoAnalyze`, 
 transaction, or inside the `dbtui_explain` savepoint when the tab has a transaction open,
 and undoes it on every exit: success, a server error and cancellation (a cancel that
 lands on the undo itself is retried, and a cancelled `RELEASE` goes back to the savepoint
-first, since on PostgreSQL the cancel aborted the transaction). On PostgreSQL a cancel
-never reaches the wrapper's own statements: the session holds a `net::SendGate` while it
-opens and undoes the wrapper, a cancel request made then sends nothing (it completes when
-the gate is released, so the worker's cancel deadline still applies), and the driver,
-having released the gate, skips the EXPLAIN statement when a request came in meanwhile
-(`gated_explain` documents the ordering). The driver's
+first, since on PostgreSQL the cancel aborted the transaction). On PostgreSQL the session
+holds a `net::SendGate` while it opens the wrapper and while it undoes it: a cancel request
+made then sends nothing (it completes when the gate is released, so the worker's cancel
+deadline still applies), and the driver, having released the gate, skips the EXPLAIN
+statement when a request came in meanwhile (`gated_explain` documents the ordering). So no
+cancel reaches the opening savepoint, and no new one is sent during the undo; a signal
+already in flight when the undo starts can still land on its `ROLLBACK TO`, `RELEASE` or
+`ROLLBACK`, which the undo retries once, as above. The session's cancel flag is cleared
+only when the worker makes the statement's cancel handle (after the previous statement's
+requests completed), never by the statement itself, so a request made before the driver's
+call first runs still counts (`net::side_cancel` documents the flag's lifecycle). The driver's
 transaction tracker does not see these internal statements, so the state afterwards is the
 state before. The error position the server reports is shifted back by the prefix the
 driver added (`EXPLAIN (FORMAT JSON) `), and a position inside the prefix is dropped.
