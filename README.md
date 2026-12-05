@@ -1045,8 +1045,41 @@ two presses within 400 ms on the same cell; the wheel moves 3 lines.
 | Dialogs with a list (palette, pickers, help) | chooses the item without confirming | confirms, as `Enter` | | scrolls the list |
 | Outside an open dialog | ignored | ignored | ignored | ignored |
 
-Clicking in the editor focuses it and the wheel scrolls its view. While a dialog is open
-only the dialog answers the mouse.
+While a dialog is open only the dialog answers the mouse.
+
+#### Mouse in the editor
+
+The mouse never changes the text: it moves the cursor and selects. Clicking closes the
+completion list; while a snippet is being filled in, a click outside its current
+placeholder ends it (a click inside it does not).
+
+With the standard keymap:
+
+| Action | Effect |
+|---|---|
+| Click | puts the cursor on the character under the pointer (or at the end of the line) and drops the selection |
+| `Shift`+click | extends the selection to there |
+| Drag | selects from where the button was pressed to the pointer; above or below the text the view scrolls one line per movement |
+| Double click | selects the word (the same words as `Ctrl+←` / `Ctrl+→`) |
+| Triple click | selects the whole line |
+| Wheel | scrolls the view; the cursor only moves when it would leave the screen |
+
+With the vim keymap the mouse works as in Neovim with `mouse=a`:
+
+| Action | Effect |
+|---|---|
+| Click in normal mode | moves the cursor, never past the last character of the line |
+| Click in insert mode | moves the cursor and stays in insert mode |
+| Click in visual mode | leaves visual mode and moves the cursor |
+| Drag | charwise visual selection from where the button was pressed (from any mode; from insert mode the insert ends as with `Esc`) |
+| Double click | selects the word in visual mode (`viw`) |
+| Triple click | selects the line (`V`) |
+| Wheel | scrolls as with the standard keymap, without changing the mode |
+
+A click is a motion: it is never repeated by `.` nor undone by `u`, and it cancels a pending
+count or operator (`3d`) as `Esc` does. In insert mode it ends the text typed so far, as the
+arrow keys do in vim: `.` repeats what was typed after the last click, and `u` undoes the
+two parts one at a time. `gv` selects again the last selection made with the mouse.
 
 The app asks the terminal for clicks and for movements with a button held, so the terminal
 no longer selects text by itself. To select text with the terminal anyway, hold `Shift`

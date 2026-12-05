@@ -54,6 +54,62 @@ fn gutter_width(buf: &Buffer) -> usize {
     buf.line_count().to_string().len() + 1
 }
 
+/// Where a frame drew the editor's text: its area (the line-number
+/// gutter included) and the scroll it was drawn with, to turn a screen
+/// cell back into a position of the buffer (the mouse).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EditorGeometry {
+    /// The area the view was drawn in.
+    pub area: Rect,
+    /// Width of the line-number gutter, in cells.
+    pub gutter: u16,
+    /// First line shown.
+    pub top_line: usize,
+    /// First display column shown.
+    pub left_col: usize,
+}
+
+impl EditorGeometry {
+    /// The geometry of a view of `buf` drawn in `area` scrolled as `state`.
+    pub fn new(buf: &Buffer, area: Rect, state: &EditorViewState) -> EditorGeometry {
+        EditorGeometry {
+            area,
+            gutter: u16::try_from(gutter_width(buf)).unwrap_or(u16::MAX),
+            top_line: state.top_line,
+            left_col: state.left_col,
+        }
+    }
+
+    /// The position of `buf` drawn at screen cell `(x, y)`: the char whose
+    /// cells hold it (the whole of a tab or a wide char), the end of the
+    /// line past its last char, column 0 on the line numbers. A row above
+    /// or below the area counts as its first or last row, and a row past
+    /// the end of the text as the last line.
+    pub fn pos_at(&self, x: u16, y: u16, buf: &Buffer) -> Pos {
+        let last_row = self.area.height.saturating_sub(1);
+        let row = y.saturating_sub(self.area.y).min(last_row);
+        let line = (self.top_line + usize::from(row)).min(buf.line_count() - 1);
+        let text_x = self.area.x.saturating_add(self.gutter);
+        if x < text_x {
+            return Pos { line, col: 0 };
+        }
+        let want = self.left_col + usize::from(x - text_x);
+        let tab = buf.tab_width();
+        let mut at = 0;
+        for (col, c) in buf.line(line).chars().enumerate() {
+            let w = cell_width_at(c, at, tab);
+            if w > 0 && want < at + w {
+                return Pos { line, col };
+            }
+            at += w;
+        }
+        Pos {
+            line,
+            col: buf.line_len(line),
+        }
+    }
+}
+
 impl EditorView<'_> {
     /// The screen column where the text starts in `area`, after the
     /// line-number gutter (at most `area`'s right edge).
@@ -613,6 +669,56 @@ mod tests {
         view.render(frame.area, &mut frame, &mut st);
         assert_eq!(st.left_col, 12, "scrolled to the cursor");
         insta::assert_snapshot!(colors(&frame, &theme));
+    }
+
+    #[test]
+    fn pos_at() {
+        let mut b = Buffer::from_text("abc\n東京x\n\tz\nlast");
+        b.set_tab_width(4);
+        // Text area at (10, 5), 20x4; gutter "1 " = 2 cells, so the text
+        // starts at x = 12.
+        let area = Rect::new(10, 5, 20, 4);
+        let st = EditorViewState::default();
+        let g = EditorGeometry::new(&b, area, &st);
+        let at = |g: &EditorGeometry, x, y| g.pos_at(x, y, &b);
+        assert_eq!(at(&g, 12, 5), Pos { line: 0, col: 0 });
+        assert_eq!(at(&g, 14, 5), Pos { line: 0, col: 2 });
+        // After the end of the line: the end.
+        assert_eq!(at(&g, 25, 5), Pos { line: 0, col: 3 });
+        // A wide char: both halves are that char.
+        assert_eq!(at(&g, 12, 6), Pos { line: 1, col: 0 });
+        assert_eq!(at(&g, 13, 6), Pos { line: 1, col: 0 });
+        assert_eq!(at(&g, 15, 6), Pos { line: 1, col: 1 });
+        assert_eq!(at(&g, 16, 6), Pos { line: 1, col: 2 });
+        // Inside a tab: the tab.
+        assert_eq!(at(&g, 12, 7), Pos { line: 2, col: 0 });
+        assert_eq!(at(&g, 15, 7), Pos { line: 2, col: 0 });
+        assert_eq!(at(&g, 16, 7), Pos { line: 2, col: 1 });
+        // On the line numbers: column 0.
+        assert_eq!(at(&g, 10, 6), Pos { line: 1, col: 0 });
+        assert_eq!(at(&g, 11, 8), Pos { line: 3, col: 0 });
+        // Below the last line: the last line.
+        let small = EditorGeometry::new(&b, Rect::new(10, 5, 20, 10), &st);
+        assert_eq!(at(&small, 13, 14), Pos { line: 3, col: 1 });
+        // Scrolled down one line and right two columns.
+        let st = EditorViewState {
+            top_line: 1,
+            left_col: 2,
+        };
+        let g = EditorGeometry::new(&b, area, &st);
+        assert_eq!(at(&g, 12, 5), Pos { line: 1, col: 1 });
+        assert_eq!(at(&g, 14, 5), Pos { line: 1, col: 2 });
+        assert_eq!(at(&g, 12, 6), Pos { line: 2, col: 0 });
+        assert_eq!(at(&g, 14, 6), Pos { line: 2, col: 1 });
+        // The gutter is still column 0, scrolled or not.
+        assert_eq!(at(&g, 10, 7), Pos { line: 3, col: 0 });
+        // A buffer of 10+ lines has a 3-cell gutter.
+        let long = Buffer::from_text(&"x\n".repeat(12));
+        let g = EditorGeometry::new(&long, area, &EditorViewState::default());
+        assert_eq!(g.gutter, 3);
+        assert_eq!(g.pos_at(12, 5, &long), Pos { line: 0, col: 0 });
+        assert_eq!(g.pos_at(13, 5, &long), Pos { line: 0, col: 0 });
+        assert_eq!(g.pos_at(14, 5, &long), Pos { line: 0, col: 1 });
     }
 
     #[test]

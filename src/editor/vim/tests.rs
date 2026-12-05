@@ -3075,3 +3075,333 @@ fn custom_leader_keys() {
     let (got, _, _) = run_with(&mut sh, "a.b.|c", "F.;d,");
     assert_eq!(got, "a|c");
 }
+
+/// A mouse event for [`mouse_modes`], as the app sends them: every press
+/// is a click first; a double click then selects the word, a triple click
+/// the line; a drag presses at its start and drags to its end.
+#[derive(Clone, Copy, Debug)]
+enum Me {
+    /// Keys, in vim notation.
+    K(&'static str),
+    /// A click at `(line, col)`.
+    Click(usize, usize),
+    /// A press at the first position, dragged to the second.
+    Drag((usize, usize), (usize, usize)),
+    /// A double click.
+    Double(usize, usize),
+    /// A triple click.
+    Triple(usize, usize),
+}
+
+/// Plays `events` from `start`: the marked text, the mode, the selected
+/// text (in visual mode) and the vim state.
+fn mouse_run(start: &str, events: &[Me]) -> (String, Mode, Option<String>, Vim) {
+    let mut sh = VimShared::default();
+    let mut buf = buffer(start);
+    let mut vim = Vim::default();
+    let p = |(line, col): (usize, usize)| Pos { line, col };
+    for ev in events {
+        match *ev {
+            Me::K(n) => {
+                feed(&mut vim, &mut sh, &mut buf, n);
+            }
+            Me::Click(l, c) => vim.mouse_click(&mut sh, &mut buf, p((l, c))),
+            Me::Drag(from, to) => {
+                vim.mouse_click(&mut sh, &mut buf, p(from));
+                vim.mouse_drag(&mut sh, &mut buf, p(from), p(to));
+            }
+            Me::Double(l, c) => {
+                vim.mouse_click(&mut sh, &mut buf, p((l, c)));
+                vim.mouse_word(&mut sh, &mut buf, p((l, c)));
+            }
+            Me::Triple(l, c) => {
+                vim.mouse_click(&mut sh, &mut buf, p((l, c)));
+                vim.mouse_word(&mut sh, &mut buf, p((l, c)));
+                vim.mouse_line(&mut sh, &mut buf, p((l, c)));
+            }
+        }
+    }
+    let selected = vim.selected_text(&buf);
+    (marked(&buf), vim.mode(), selected, vim)
+}
+
+/// A row of [`mouse_modes`]: start, events, then the marked text, the mode
+/// and the selected text expected.
+type MouseCase = (
+    &'static str,
+    &'static [Me],
+    &'static str,
+    Mode,
+    Option<&'static str>,
+);
+
+#[test]
+fn mouse_modes() {
+    use Me::*;
+    use Mode::*;
+    let cases: &[MouseCase] = &[
+        // Normal: the cursor never goes past the last char.
+        ("|abc\ndef", &[Click(1, 9)], "abc\nde|f", Normal, None),
+        ("|abc\ndef", &[Click(0, 1)], "a|bc\ndef", Normal, None),
+        // Insert stays insert, the cursor may rest after the last char.
+        (
+            "|abc\ndef",
+            &[K("i"), Click(1, 9)],
+            "abc\ndef|",
+            Insert,
+            None,
+        ),
+        // Visual (each kind) leaves for normal.
+        (
+            "|abc\ndef",
+            &[K("vl"), Click(1, 1)],
+            "abc\nd|ef",
+            Normal,
+            None,
+        ),
+        (
+            "|abc\ndef",
+            &[K("Vj"), Click(0, 2)],
+            "ab|c\ndef",
+            Normal,
+            None,
+        ),
+        (
+            "|abc\ndef",
+            &[K("<C-v>j"), Click(0, 2)],
+            "ab|c\ndef",
+            Normal,
+            None,
+        ),
+        // Dragging selects charwise from the press to the pointer.
+        (
+            "|abc\ndef",
+            &[Drag((0, 1), (1, 1))],
+            "abc\nd|ef",
+            Visual,
+            Some("bc\nde"),
+        ),
+        // Backwards too; past the end of a line it takes the line break.
+        (
+            "|abc\ndef",
+            &[Drag((1, 2), (0, 9))],
+            "abc|\ndef",
+            Visual,
+            Some("\ndef"),
+        ),
+        // From visual: a new selection from the press.
+        (
+            "|abc def",
+            &[K("vl"), Drag((0, 4), (0, 6))],
+            "abc de|f",
+            Visual,
+            Some("def"),
+        ),
+        // From insert: the text typed stays; visual from the press.
+        (
+            "|abc def",
+            &[K("ixy"), Drag((0, 2), (0, 4))],
+            "xyab|c def",
+            Visual,
+            Some("abc"),
+        ),
+        // ... and `.` is that insertion.
+        (
+            "|abc def",
+            &[K("ixy"), Drag((0, 2), (0, 4)), K("<Esc>0.")],
+            "x|yxyabc def",
+            Normal,
+            None,
+        ),
+        // Dragging within the char pressed is no selection yet.
+        ("|abc", &[Drag((0, 1), (0, 1))], "a|bc", Normal, None),
+        // A double click selects the word (`viw`), a triple the line (`V`).
+        (
+            "|select a_b, c",
+            &[Double(0, 8)],
+            "select a_|b, c",
+            Visual,
+            Some("a_b"),
+        ),
+        (
+            "ab\n|cd\nef",
+            &[Triple(1, 1)],
+            "ab\nc|d\nef",
+            VisualLine,
+            Some("cd\n"),
+        ),
+        // From insert too, the insertion kept for `.`.
+        (
+            "|abc def",
+            &[K("ix"), Double(0, 6), K("<Esc>0.")],
+            "|xxabc def",
+            Normal,
+            None,
+        ),
+        // A count and an operator pending are cancelled.
+        (
+            "|abc def ghi",
+            &[K("3d"), Click(0, 4), K("x")],
+            "abc |ef ghi",
+            Normal,
+            None,
+        ),
+        (
+            "|abcdef",
+            &[K("3"), Click(0, 1), K("x")],
+            "a|cdef",
+            Normal,
+            None,
+        ),
+        (
+            "|abc def ghi",
+            &[K("d"), Click(0, 4), K("w")],
+            "abc def |ghi",
+            Normal,
+            None,
+        ),
+        // `.` after a click repeats the last edit.
+        (
+            "|abc abc",
+            &[K("x"), Click(0, 3), K(".")],
+            "bc |bc",
+            Normal,
+            None,
+        ),
+        // `u` does not undo clicks.
+        (
+            "|abc def",
+            &[K("x"), Click(0, 4), K("u")],
+            "|abc def",
+            Normal,
+            None,
+        ),
+        // In insert, a click ends the change typed so far (`.` and `u`
+        // take it apart from what is typed after it), as arrows do in vim.
+        (
+            "|abc",
+            &[K("ix"), Click(0, 3), K("y<Esc>u")],
+            "xab|c",
+            Normal,
+            None,
+        ),
+        (
+            "|abc",
+            &[K("ix"), Click(0, 3), K("y<Esc>0.")],
+            "|yxabyc",
+            Normal,
+            None,
+        ),
+        (
+            "|abc",
+            &[K("ix"), Click(0, 3), K("<Esc>0.")],
+            "|xxabc",
+            Normal,
+            None,
+        ),
+        // A click where the cursor is changes nothing.
+        (
+            "|abc",
+            &[K("ix"), Click(0, 1), K("y<Esc>u")],
+            "|abc",
+            Normal,
+            None,
+        ),
+        // A counted insert is put in once (the count dropped), and `.`
+        // puts it in once.
+        (
+            "|ab",
+            &[K("3ix"), Click(0, 2), K("<Esc>")],
+            "x|ab",
+            Normal,
+            None,
+        ),
+        (
+            "|ab",
+            &[K("3ix"), Click(0, 2), K("<Esc>0.")],
+            "|xxab",
+            Normal,
+            None,
+        ),
+        // `gv` selects again what the mouse selected.
+        (
+            "|abc def",
+            &[Drag((0, 1), (0, 5)), K("<Esc>"), Click(0, 0), K("gv")],
+            "abc d|ef",
+            Visual,
+            Some("bc de"),
+        ),
+        (
+            "|abc def",
+            &[Drag((0, 1), (0, 5)), Click(0, 7), K("gv")],
+            "abc d|ef",
+            Visual,
+            Some("bc de"),
+        ),
+        (
+            "|abc def",
+            &[Double(0, 5), Click(0, 0), K("gv")],
+            "abc de|f",
+            Visual,
+            Some("def"),
+        ),
+    ];
+    for (start, events, want, mode, selected) in cases {
+        let (got, got_mode, got_sel, _) = mouse_run(start, events);
+        assert_eq!(
+            (got.as_str(), got_mode, got_sel.as_deref()),
+            (*want, *mode, *selected),
+            "{start:?} + {events:?}"
+        );
+    }
+}
+
+#[test]
+fn mouse_click_clears_pending_state() {
+    // The keys shown, the operator's cursor shape, the command line.
+    for keys in ["3", "d", "2d", "g", "f", "r", "di", "<Space>", ":", "/ab"] {
+        let (_, mode, _, vim) = mouse_run("|abc def", &[Me::K(keys), Me::Click(0, 2)]);
+        assert_eq!(mode, Mode::Normal, "{keys}");
+        assert_eq!(vim.pending_keys(), "", "{keys}");
+        assert!(vim.cmdline().is_none(), "{keys}");
+        assert_eq!(vim.cursor_shape(), CursorShape::Block, "{keys}");
+    }
+}
+
+#[test]
+fn mouse_scroll_clamp_keeps_the_mode() {
+    let text = "abcdef\nab\n\nabcdef\nabcdef";
+    let mut sh = VimShared::default();
+    // Normal: on screen nothing moves; off it, the nearest line, within
+    // its last char, the wanted column kept for the next `j`.
+    let mut buf = buffer(text);
+    let mut vim = Vim::default();
+    feed(&mut vim, &mut sh, &mut buf, "5l");
+    vim.mouse_scroll_clamp(&mut sh, &mut buf, 0, 2);
+    assert_eq!(buf.cursor(), Pos { line: 0, col: 5 });
+    vim.mouse_scroll_clamp(&mut sh, &mut buf, 1, 3);
+    assert_eq!(buf.cursor(), Pos { line: 1, col: 1 });
+    feed(&mut vim, &mut sh, &mut buf, "jj");
+    assert_eq!(buf.cursor(), Pos { line: 3, col: 5 });
+    // Insert: after the last char is fine; the mode stays.
+    let mut buf = buffer("abcdef\nab\nx");
+    let mut vim = Vim::default();
+    feed(&mut vim, &mut sh, &mut buf, "Ayz");
+    vim.mouse_scroll_clamp(&mut sh, &mut buf, 1, 2);
+    assert_eq!(
+        (buf.cursor(), vim.mode()),
+        (Pos { line: 1, col: 2 }, Mode::Insert)
+    );
+    // ... and what was typed before is the change `.` repeats.
+    feed(&mut vim, &mut sh, &mut buf, "<Esc>.");
+    assert_eq!(buf.line(1), "abyz");
+    // Visual: the selection grows with the cursor, on the line break if
+    // the column is past the end.
+    let mut buf = buffer(text);
+    let mut vim = Vim::default();
+    feed(&mut vim, &mut sh, &mut buf, "4lv");
+    vim.mouse_scroll_clamp(&mut sh, &mut buf, 1, 2);
+    assert_eq!(vim.mode(), Mode::Visual);
+    assert_eq!(buf.cursor(), Pos { line: 1, col: 2 });
+    assert_eq!(vim.selected_text(&buf).as_deref(), Some("ef\nab\n"));
+}

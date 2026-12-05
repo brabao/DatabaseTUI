@@ -28,6 +28,7 @@ pub mod block;
 mod cmdline;
 pub mod ex;
 pub mod motion;
+mod mouse;
 pub mod notation;
 pub mod ops;
 pub mod search;
@@ -326,6 +327,10 @@ struct Recording {
     insert: bool,
     /// The shape of the selection, for a command typed in visual mode.
     visual: Option<VisualShape>,
+    /// An insert taken up again where a click (or the wheel) put the
+    /// cursor, recorded as `i` and what is typed from there: it becomes a
+    /// change only once something is typed (see `Vim::break_insert`).
+    restarted: bool,
 }
 
 /// Per-tab vim state: the mode, the command being typed and the visual
@@ -732,6 +737,7 @@ impl Vim {
                 version: buf.version(),
                 insert: false,
                 visual: self.visual_shape(buf),
+                restarted: false,
             });
         }
         let pushed = match self.rec.as_mut().filter(|_| !self.rec_paused) {
@@ -782,7 +788,11 @@ impl Vim {
         };
         match self.mode {
             Mode::Insert => {
-                r.insert = true;
+                // An insert taken up again after a click is a change once
+                // it changed the text.
+                if !r.restarted || buf.version() != r.version {
+                    r.insert = true;
+                }
                 return;
             }
             Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
