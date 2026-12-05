@@ -542,7 +542,7 @@ impl App {
             fullscreen: p.fullscreen,
         };
         self.sizes = p.sizes.map_or_else(PanelSizes::default, |z| PanelSizes {
-            left_pct: z.left_pct.min(100),
+            left_pct: z.left_pct.map(|p| p.min(100)),
             files_pct: z.files_pct.min(100),
             bottom_pct: z.bottom_pct.min(100),
         });
