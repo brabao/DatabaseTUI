@@ -1314,6 +1314,11 @@ The names, by table (the list order decides between two of your keys):
 
 ### Known limitations
 
+- The editor moves the cursor per character, not per grapheme: a letter with a combining
+  accent takes two presses of an arrow key (the cursor sits on the letter's cell for the
+  accent), and emoji sequences joined with ZWJ are drawn as separate emoji. Invisible
+  direction and formatting characters (such as `U+202E` or `U+200B`) are drawn as a dim
+  `·`; the text itself is never changed and copying keeps the real characters.
 - Statements are split on `;` and blank lines without a full SQL parser, so a
   `CREATE TRIGGER ... BEGIN ...; END` body (or any statement containing `;` or a blank
   line) is split into broken pieces. The `DELIMITER` command of the `mysql` client is not
