@@ -3,4 +3,49 @@ title: EXPLAIN
 description: Query plans as a tree.
 ---
 
-This page is under construction.
+`Ctrl+E` shows the plan of a statement without running it, and `Alt+E` runs it with `EXPLAIN ANALYZE`, always rolled back. This page covers what each database runs, the rollback guarantee and the Plan tab.
+
+`Ctrl+E` (`<Space>e` in vim) shows the plan of the statement under the cursor, or of the
+selected statements, without running it. `Alt+E` (`<Space>E`) runs it with `EXPLAIN
+ANALYZE`, so the plan also shows the real rows, loops and times. Both are also in the
+command palette. A statement that already starts with `EXPLAIN` (or `DESCRIBE`, or
+`ANALYZE` on MariaDB) is not explained again: the status bar says to run it with `F5`.
+
+An explain is a run like any other: it replaces the result tabs of the editor tab (one
+**Plan** tab per statement), `F9` cancels it, a tab without a connection asks for one, and
+each statement is an entry in the Output (its result reads `plan`). A database error
+points into your statement, not into the `EXPLAIN …` text databasetui sent.
+
+| Database | Estimated plan | `Alt+E` |
+|---|---|---|
+| PostgreSQL 13+ | `EXPLAIN (FORMAT JSON)` | `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` |
+| MySQL 8.0.18+ | `EXPLAIN FORMAT=TREE` | `EXPLAIN ANALYZE` |
+| MySQL 8.0.16–8.0.17 | `EXPLAIN FORMAT=TREE` | the estimated plan, with a note |
+| MySQL before 8.0.16 | `EXPLAIN FORMAT=JSON`: the raw text only | the same, with a note |
+| MariaDB 10.6+ | `EXPLAIN FORMAT=JSON` | `ANALYZE FORMAT=JSON` |
+| SQLite | `EXPLAIN QUERY PLAN` | the estimated plan, with a note (SQLite does not measure) |
+
+## `EXPLAIN ANALYZE` always rolls back
+
+It really runs the statement, so databasetui wraps it in
+a transaction (or, when the tab has a transaction open, in a savepoint) that it undoes on
+every outcome: success, error and `F9`. That holds for a plain `SELECT` too, because a
+`SELECT` can call functions that write. Before an `Alt+E` on anything that is not a read-only
+`SELECT`, a dialog says the statement will really run and be undone; on a production
+connection it is the production dialog. A plain `Ctrl+E` never asks, because it runs
+nothing. The exception is **MySQL and MariaDB non-transactional tables (MyISAM, MEMORY)**:
+writes to them cannot be rolled back, and the dialog says so. Open transactions are left
+as they were; only the savepoint `dbtui_explain` comes and goes.
+
+**The Plan tab** shows the operations as a tree with the object, cost, rows (estimated, and
+real with `Alt+E`), loops, time and each node's share. The title tells `estimated`,
+`ANALYZE` (a query: nothing was written) or `ANALYZE undone` (a statement that writes) and,
+when the database reports them, planning and execution times. The most expensive node (by
+its own time with ANALYZE, otherwise by its own cost) is highlighted, and a row count that
+is off by 10× or more is marked. On narrow panels the loops, object and cost columns go
+first. The keys are in the Plan table of [Shortcuts](../reference/shortcuts.md#plan-panel-focused-on-a-result-tab-that-shows-a-plan): `Enter`, `←`/`→` fold the tree, `v` shows every
+attribute of a node (filter and index conditions included), `r` switches to the raw text the
+database returned (indented JSON, the TREE text, or SQLite's tree; scroll it, sideways too,
+with the navigation keys and `←`/`→` or `h`/`l`) and `y` copies it. The raw text has no
+search: copy it with `y` to look into it elsewhere. If databasetui cannot read a plan (a new
+server version), the tab shows the raw text with a note.

@@ -3,4 +3,134 @@ title: Known limitations
 description: Things databasetui does not do yet.
 ---
 
-This page is under construction.
+Things databasetui does not do, or does differently from what you might expect, grouped by area.
+
+## Editor
+
+- The editor moves the cursor per character, not per grapheme: a letter with a combining
+  accent takes two presses of an arrow key (the cursor sits on the letter's cell for the
+  accent), and emoji sequences joined with ZWJ are drawn as separate emoji. Invisible
+  direction and formatting characters (such as `U+202E` or `U+200B`, and the blank Hangul fillers) are drawn as a dim
+  `·`; the text itself is never changed and copying keeps the real characters.
+- `trim_trailing_whitespace` from `.editorconfig` also trims inside multi-line SQL string
+  literals.
+
+## SQL and execution
+
+- Statements are split on `;` and blank lines without a full SQL parser, so a
+  `CREATE TRIGGER ... BEGIN ...; END` body (or any statement containing `;` or a blank
+  line) is split into broken pieces. The `DELIMITER` command of the `mysql` client is not
+  SQL and does not exist here: a script that uses it fails with the server's message.
+- A tab in manual mode shows `TX?`, and asks before closing, while a statement is still
+  running or holds a page of rows, even when no transaction is open yet.
+- The production check reads the statement's tokens; it does not look inside code that
+  runs later or from text: `PREPARE` / `EXECUTE`, the bodies of triggers, functions and
+  procedures (or the `CALL` that runs them) and PostgreSQL `DO` blocks. `ALTER … DROP
+  COLUMN` and a `WHERE` that is always true are not detected either.
+- Passwords are wiped from memory on a best-effort basis: the database driver keeps its
+  own copies while a connection exists.
+- SQLite's error position is best effort; some errors come without one.
+- `COPY … FROM STDIN` / `TO STDOUT` is not supported (use a file on the server or
+  `\copy` in `psql`), and neither is MySQL's `LOAD DATA LOCAL`.
+- SSH tunnels are not available on Windows, and a warning from `~/.ssh/config` only
+  shows in the form and in Test connection (see [SSH tunnels](../guides/ssh-tunnels.md)).
+- When a selection runs several statements, a `SELECT` that is not the last one stops
+  after its first page of 500 rows (recorded as `500+ rows`) so the statements after
+  it are not held up; run it on its own to page through all of its rows. Writes with
+  `RETURNING` always run to completion.
+
+## PostgreSQL
+
+- PostgreSQL sessions run with `TimeZone = UTC` (the driver library sets it), so
+  `timestamptz` values show with `+00` and `now()::date` is the UTC date.
+
+## MySQL and MariaDB
+
+- A `CALL` shows only the first result set of the procedure (a message
+  says how many more it returned), and on MySQL the tab shows `TX?` after a `CALL`
+  because the procedure may have committed or opened a transaction (MariaDB reports it).
+- MariaDB `JSON` columns show as text (the server sends them as `LONGTEXT`).
+- An empty result of a `SELECT` or `RETURNING`, and the query databasetui
+  runs after `CALL`, `SET … autocommit` and `USE` to follow the transaction state, reset
+  `SHOW WARNINGS`, which then no longer describes your statement.
+
+## Autocomplete
+
+- `SET search_path` and `ATTACH` typed in a tab do not change the
+  suggestions (PostgreSQL and SQLite use the connection's own search path as loaded); on
+  MySQL and MariaDB a `USE` does.
+- A connection that needs a password or an SSH tunnel loads its metadata
+  by itself only after you connected to it once in this run (or the password is in the
+  keyring and the tunnel is open); before that, `Ctrl+Space` asks for it.
+- The analyzer reads tokens, not a full SQL grammar, so unusual syntax
+  (vendor extensions, long procedural bodies) can get no suggestions or the wrong ones;
+  it never blocks typing. On a table with partitions only the parent is suggested.
+- The language of the built-in snippet descriptions is fixed when databasetui
+  starts.
+
+## Formatter and plans
+
+- MySQL has no tree for a single-table `UPDATE` or `DELETE` (8.0 and 8.4) nor for an
+  `INSERT … VALUES` (8.0): `EXPLAIN FORMAT=TREE` and `EXPLAIN ANALYZE` answer
+  `<not executable by iterator executor>` without running it. databasetui then asks for
+  `EXPLAIN FORMAT=JSON` and shows that estimate as raw text, with a note (`Alt+E` adds that
+  the database does not measure it). MariaDB runs them under `ANALYZE` (undone).
+- The MySQL TREE plan is read from text, so an operation databasetui does not know is still a
+  node but without its object; the raw text always has everything. MySQL real row counts
+  are averages per loop and can show fractions.
+- Plans: SQLite has no `ANALYZE`, and MySQL before 8.0.16 has no tree (the raw JSON only);
+  the Plan tab says so. A Plan tab is not saved in the session, like any result tab.
+- The formatter has no SQL parser: it works on statements it recognizes by their first
+  keywords and on a shallow structure, and a statement it does not know stays untouched.
+  A `CREATE TRIGGER`/`PROCEDURE` with a `BEGIN … END` body stays as it is (a blank line
+  between the header and `BEGIN` still splits it). At narrow widths (`max_line_length` of
+  40) a short call can break because of the text that follows it, and a window frame line
+  (`ROWS BETWEEN … AND …`) never breaks.
+- `Ctrl+Alt+L` is taken by the screen lock on KDE, Xfce and Cinnamon; use `Alt+Shift+F`
+  there.
+
+## Vim
+
+- Global shortcuts win over vim in every mode, so in insert mode `Ctrl+W`
+  closes the tab instead of deleting a word (and `Ctrl+H` opens replace).
+- Visual block columns are chars, not screen columns, so with tabs or wide
+  characters a block can look ragged.
+- Search and `:s` patterns use the `regex` crate syntax (plus `\<`, `\>`, `\c`
+  and `\C`), not vim's own regex dialect (`\v`, `\(…\)`, `\{n}` and the like).
+- No macros, named registers, marks other than `'<` / `'>`, `>` / `<`,
+  `gu` / `gU`, replace mode, `Ctrl+a` / `Ctrl+x`, `H M L` or `zz`.
+- Switching the keymap from the command palette lasts until you quit; set `keymap` in
+  `config.toml` to keep it.
+
+## Terminal and clipboard
+
+- Many terminals send `Ctrl+Backspace` as `Ctrl+H` (byte `0x08`), so it opens find and
+  replace instead of deleting a word.
+- At startup databasetui asks the terminal one question: whether it supports the kitty
+  keyboard protocol. It asks after drawing the first screen, so the screen never waits for
+  it, but keys typed before the answer arrives are handled only once it does: over SSH
+  that is one network round trip, and with a terminal that never answers, up to 2 seconds
+  (the protocol then counts as unsupported). Nothing else at startup waits for the
+  terminal.
+- With the system clipboard in use, a very large copy is formatted on the UI thread and
+  can pause the interface for a moment.
+- A copy above the OSC 52 limit (1,000,000 base64 bytes) is not sent to the terminal;
+  see the [clipboard notes](../guides/results.md#clipboard).
+
+## Export
+
+- "All rows" export re-runs only read-only statements (a `SELECT`, or a `WITH` without
+  `INSERT`/`UPDATE`/`DELETE`/`REPLACE`/`MERGE`) on a new connection; for anything else
+  only the loaded rows can be exported.
+- A `.part` file left behind by a crash blocks exporting to that destination until you
+  remove it.
+- The pretty-printed JSON in the value viewer is for reading; copying gives the original
+  text.
+
+## Filters and search
+
+- The Databases filter only sees the nodes already loaded (expand a connection or schema
+  first).
+- The grid search only sees the loaded rows (scroll to the end, e.g. with `G` or
+  `Ctrl+End`, to load the rest); on a very large result it pauses after 250,000 cells and
+  `n` / `N` go on from there.

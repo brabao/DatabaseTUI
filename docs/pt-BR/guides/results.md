@@ -3,4 +3,63 @@ title: Resultados
 description: Abas de resultado, copiar e exportar.
 ---
 
-Esta página está em construção.
+Todo statement que devolve linhas ganha a própria aba de resultado. Esta página cobre as abas de resultado, copiar e exportar, o clipboard, e filtrar as árvores e buscar na grade.
+
+## Abas de resultado
+
+Cada statement que devolve linhas ganha a sua aba de resultado, e um statement que falha
+também (com o erro). Um statement sem linhas só mantém a aba (o resumo) se for o último e
+nenhuma outra aba sobrar. Uma execução nova substitui todas as abas de resultado da aba de
+editor; as abas de resultado não são salvas na sessão.
+
+## Copiar e exportar
+
+- `y` / `Ctrl+C` copia a seleção: uma célula copia o valor completo (`NULL` vira o texto
+  `NULL`); um intervalo copia no formato de cópia atual (TSV com cabeçalho, por padrão).
+  `Y` abre "Copiar como…" para trocar o formato e o cabeçalho, e a escolha vale para as
+  próximas cópias da execução.
+- `Enter` numa célula abre um visualizador com o valor completo (`w` quebra linhas, `y`
+  copia). Valores JSON aparecem reindentados, mas a cópia entrega o texto original.
+- `e` exporta o resultado para um arquivo. Formatos: CSV, TSV, JSON, JSON Lines,
+  Markdown, SQL INSERT, HTML e texto alinhado. Em CSV e TSV um `NULL` vira campo vazio, em
+  JSON e JSON Lines vira `null`, em SQL vira `NULL`, e em Markdown, HTML e texto alinhado
+  vira o texto `NULL`; bytes saem completos em hexadecimal (`0x…`).
+- O caminho padrão é `~/{nome da aba sem extensão}.{extensão}`; trocar o formato troca a
+  extensão até você editar o caminho. Um arquivo existente pede confirmação. A gravação usa
+  um temporário oculto `.{nome}.part` na mesma pasta e o renomeia no fim; falha ou
+  cancelamento o apagam.
+- Quando o resultado não está completo (há mais páginas), "todas as linhas" executa a
+  consulta da aba de novo numa conexão nova e grava todas as linhas em streaming. Por ser
+  outra conexão, ela não vê o que a aba mudou e ainda não confirmou (modo manual ou
+  transação aberta). Ela usa
+  a conexão que produziu o resultado, mesmo que a aba tenha trocado de conexão depois; se
+  essa conexão foi apagada, a exportação falha com um erro. Ela conecta com a mesma senha
+  e o mesmo limite de tempo da aba: enquanto conecta, o diálogo mostra `Conectando…` e
+  `Esc` cancela. `F9` cancela uma consulta em execução; sem execução, cancela a exportação
+  em andamento.
+
+### Clipboard
+
+Copiar sempre grava no clipboard interno do databasetui e envia uma sequência
+OSC 52 ao terminal (funciona por SSH). Com um desktop local (macOS fora de SSH; Linux com
+`DISPLAY` ou `WAYLAND_DISPLAY` e fora de SSH) também grava no clipboard do sistema.
+Use `clipboard = "auto"` (padrão), `"osc52"` ou `"system"` no `config.toml`. O OSC 52 é
+limitado a 1.000.000 bytes de base64; uma cópia maior não é enviada ao terminal e aparece
+um aviso. No tmux, habilite com `set -g set-clipboard on`.
+
+## Filtrar as árvores e buscar na grade
+
+Valem nos dois teclados.
+
+- `/` em Arquivos filtra o workspace inteiro (até 10.000 entradas; acima disso um aviso
+  diz que o filtro foi limitado) e em Bancos os nós já carregados. Um nome casa quando
+  contém o texto, sem diferenciar maiúsculas nem acentos; as pastas acima de uma
+  ocorrência continuam visíveis. O título do painel mostra `/{texto}`. `Enter` encerra a
+  digitação e mantém o filtro (outro `Enter` abre ou expande a seleção), `Esc` o apaga; a
+  entrada selecionada continua selecionada (em Arquivos, com as pastas dela expandidas).
+- `/` na grade de Resultado busca nas células carregadas do mesmo jeito; `Enter` vai à
+  primeira ocorrência a partir do cursor, `n` / `N` à próxima / anterior (voltando ao
+  início, com uma mensagem), e as células na tela que casam ficam destacadas. `Esc` apaga
+  a busca.
+- No teclado padrão, o primeiro `Esc` apaga um filtro ou busca aplicado e o seguinte
+  volta ao editor; no vim, `Esc` nunca sai do painel.
