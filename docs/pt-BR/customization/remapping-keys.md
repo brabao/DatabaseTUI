@@ -1,6 +1,6 @@
 ---
 title: Remapear teclas
-description: Troque qualquer atalho no config.toml: notação, conflitos e a lista de nomes configuráveis.
+description: "Troque qualquer atalho no config.toml: notação, conflitos e a lista de nomes configuráveis."
 ---
 
 Toda ação das tabelas de atalhos pode ganhar outras teclas no `config.toml`, e também as

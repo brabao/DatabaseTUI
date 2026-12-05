@@ -1,0 +1,54 @@
+/* Base styles of the pages outside the docs (dark only). Palette: src/ui/theme.rs. */
+:root {
+  --dtui-bg: #0b0d12;
+  --dtui-surface: #13151b;
+  --dtui-surface-2: #16181d;
+  --dtui-border: #2a2d36;
+  --dtui-text: #d0d4dc;
+  --dtui-dim: #8a8f9a;
+  --dtui-teal: #56b6c2;
+  --dtui-blue: #7aa2f7;
+  --dtui-green: #9ece6a;
+  --dtui-orange: #ff9e64;
+  --dtui-pink: #e06c9f;
+  --dtui-red: #f7768e;
+  --dtui-gradient: linear-gradient(90deg, var(--dtui-teal), var(--dtui-blue));
+  --dtui-font: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --dtui-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  color-scheme: dark;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  background: var(--dtui-bg);
+  color: var(--dtui-text);
+  font-family: var(--dtui-font);
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+}
+
+main {
+  flex: 1;
+}
+
+a {
+  color: var(--dtui-teal);
+}
+
+:focus-visible {
+  outline: 2px solid var(--dtui-teal);
+  outline-offset: 2px;
+}

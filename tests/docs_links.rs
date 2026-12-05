@@ -50,6 +50,30 @@ fn pages_have_title_and_description() {
     }
 }
 
+/// The site parses the frontmatter as YAML, where an unquoted value cannot hold `: ` or ` #`
+/// nor start with an indicator character; such values must be quoted.
+#[test]
+fn frontmatter_values_are_valid_yaml() {
+    for lang in ["en", "pt-BR"] {
+        for rel in pages(lang) {
+            let fm = frontmatter(&page(lang, &rel)).unwrap_or_default();
+            for (key, value) in fm {
+                let quoted = value.len() >= 2
+                    && ((value.starts_with('"') && value.ends_with('"'))
+                        || (value.starts_with('\'') && value.ends_with('\'')));
+                let plain_ok = !value.contains(": ")
+                    && !value.contains(" #")
+                    && !value.starts_with(|c| "-?:,[]{}#&*!|>'\"%@`".contains(c));
+                assert!(
+                    quoted || plain_ok,
+                    "docs/{lang}/{}: quote the {key:?} value, it is not valid unquoted YAML",
+                    rel.display()
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn relative_links_resolve() {
     for file in public_markdown() {

@@ -1,0 +1,13 @@
+/* Inter (text) and JetBrains Mono (brand, headings, code), served by the site itself
+   (@fontsource, OFL). Each file declares every subset with a unicode-range, so browsers only
+   download the Latin files for English and Portuguese pages. Shared by the docs (customCss)
+   and the landing pages. */
+@import '@fontsource/inter/400.css';
+@import '@fontsource/inter/400-italic.css';
+@import '@fontsource/inter/500.css';
+@import '@fontsource/inter/600.css';
+@import '@fontsource/inter/700.css';
+@import '@fontsource/jetbrains-mono/400.css';
+@import '@fontsource/jetbrains-mono/400-italic.css';
+@import '@fontsource/jetbrains-mono/600.css';
+@import '@fontsource/jetbrains-mono/700.css';

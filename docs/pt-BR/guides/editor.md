@@ -1,6 +1,6 @@
 ---
 title: Editor
-description: O editor SQL: abas, execução de statements, buscar e substituir, paleta de comandos.
+description: "O editor SQL: abas, execução de statements, buscar e substituir, paleta de comandos."
 ---
 
 O editor guarda seus arquivos SQL e consoles como abas. Esta página cobre abas e consoles, buscar e substituir, a paleta de comandos, como a sessão e os rascunhos são salvos e de onde vêm os ajustes de indentação.

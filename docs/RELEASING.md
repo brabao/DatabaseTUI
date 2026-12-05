@@ -86,6 +86,28 @@ scripts/release-notes.sh Unreleased | head
    and try the installer against the draft's files (below).
 6. **Publish.** Press "Publish release". From then on
    `releases/latest/download/install.sh` serves this version.
+7. **Site.** Publishing the release starts the "Site" workflow
+   (`.github/workflows/site.yml`), which builds the site from the release's tag and deploys
+   it to GitHub Pages. In the Actions tab, check that the run is green, then open
+   <https://brabao.github.io/DatabaseTUI/> and the documentation in both languages.
+
+## Site
+
+The website and its documentation live in `site/` (Astro + Starlight; how to run it is in
+`site/README.md`) and render the pages of `docs/en` and `docs/pt-BR`. The site describes
+what can be installed, so it follows released versions, not `main`:
+
+- every pull request that touches `docs/`, `site/`, `assets/`, `README.md` or the workflow
+  builds the site and checks its links, without deploying;
+- publishing a release deploys the site from the release's tag;
+- "Site" → "Run workflow" (`workflow_dispatch`) deploys the chosen ref, to fix the text
+  between versions. Run it only from a `main` whose `## [Unreleased]` section in
+  `CHANGELOG.md` has no new functionality; otherwise wait for the next release, or the site
+  would describe something the installer does not install yet.
+
+GitHub Pages must be set to "GitHub Actions" as its source (Settings → Pages). The
+`github-pages` environment (Settings → Environments) must allow `main` and the version tags
+(`v*`) to deploy, or the deployment of a release is refused by its protection rules.
 
 ## Dry run
 

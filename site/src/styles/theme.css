@@ -1,0 +1,121 @@
+/* Starlight theme for the DatabaseTUI docs: the app's palette (src/ui/theme.rs) and fonts.
+   Dark is the default; the light theme follows the app's light palette (accent #0e7490). */
+
+:root {
+  /* Fonts (src/styles/fonts.css) */
+  --sl-font: 'Inter', var(--sl-font-system);
+  --sl-font-mono: 'JetBrains Mono', var(--sl-font-system-mono);
+
+  /* Brand gradient (logo cylinder), used for thin accents */
+  --dtui-gradient: linear-gradient(90deg, #56b6c2, #7aa2f7);
+}
+
+/* Dark (default) */
+:root {
+  --sl-color-white: #ffffff;
+  --sl-color-gray-1: #e6e9ef;
+  --sl-color-gray-2: #d0d4dc; /* text */
+  --sl-color-gray-3: #8a8f9a; /* dim */
+  --sl-color-gray-4: #585b63; /* app border */
+  --sl-color-gray-5: #2a2d36;
+  --sl-color-gray-6: #13151b; /* surface */
+  --sl-color-black: #0b0d12; /* page */
+
+  --sl-color-accent-low: #12343b;
+  --sl-color-accent: #56b6c2;
+  --sl-color-accent-high: #8ad3dc;
+
+  --sl-color-bg-nav: #13151b;
+  --sl-color-bg-sidebar: #13151b;
+  --sl-color-bg-inline-code: #1d2029;
+  --sl-color-hairline: #1d2029;
+  --sl-color-hairline-light: #2a2d36;
+
+  --sl-color-green: #9ece6a;
+  --sl-color-green-low: #233019;
+  --sl-color-green-high: #c3e4a0;
+  --sl-color-orange: #ff9e64;
+  --sl-color-orange-low: #3a2618;
+  --sl-color-orange-high: #ffc8a6;
+  --sl-color-red: #f7768e;
+  --sl-color-red-low: #3b1c24;
+  --sl-color-red-high: #fbb3c0;
+  --sl-color-blue: #7aa2f7;
+  --sl-color-blue-low: #1c2640;
+  --sl-color-blue-high: #b4d0f5;
+  --sl-color-purple: #e06c9f;
+  --sl-color-purple-low: #371c2a;
+  --sl-color-purple-high: #f0b3cd;
+}
+
+/* Light */
+:root[data-theme='light'] {
+  --sl-color-white: #0b0d12;
+  --sl-color-gray-1: #1b1f24;
+  --sl-color-gray-2: #24292f; /* text */
+  --sl-color-gray-3: #57606a;
+  --sl-color-gray-4: #6e7781; /* dim */
+  --sl-color-gray-5: #d0d7de;
+  --sl-color-gray-6: #eef1f5;
+  --sl-color-gray-7: #f6f8fa;
+  --sl-color-black: #ffffff;
+
+  --sl-color-accent-low: #d3eef3;
+  --sl-color-accent: #0e7490;
+  --sl-color-accent-high: #0a5468;
+
+  --sl-color-bg-nav: #f6f8fa;
+  --sl-color-bg-sidebar: #f6f8fa;
+  --sl-color-bg-inline-code: #eef1f5;
+  --sl-color-hairline: #e3e7ec;
+  --sl-color-hairline-light: #e3e7ec;
+
+  --sl-color-green: #1a7f37;
+  --sl-color-green-low: #dcf3e2;
+  --sl-color-green-high: #116329;
+  --sl-color-orange: #b35900;
+  --sl-color-orange-low: #fdebd8;
+  --sl-color-orange-high: #7a3d00;
+  --sl-color-red: #cf222e;
+  --sl-color-red-low: #fde2e4;
+  --sl-color-red-high: #a40e26;
+  --sl-color-blue: #0550ae;
+  --sl-color-blue-low: #dbe9fb;
+  --sl-color-blue-high: #033d8b;
+  --sl-color-purple: #b3365f;
+  --sl-color-purple-low: #f8dfe8;
+  --sl-color-purple-high: #82203f;
+}
+
+/* Headings in JetBrains Mono: the terminal look of the brand. */
+h1#_top,
+.sl-markdown-content :is(h1, h2, h3, h4, h5, h6) {
+  font-family: var(--__sl-font-mono);
+  letter-spacing: -0.01em;
+}
+
+/* A thin teal-to-blue line under the header, like the logo's cylinder. */
+.page > header.header {
+  border-bottom-color: transparent;
+  box-shadow: 0 1px 0 0 var(--sl-color-hairline-light);
+}
+.page > header.header::after {
+  content: '';
+  position: absolute;
+  inset-inline: 0;
+  bottom: -1px;
+  height: 1px;
+  background: var(--dtui-gradient);
+  opacity: 0.55;
+}
+
+/* Room for "Português" in the language select (Starlight sizes it for 7em). */
+starlight-lang-select select {
+  width: calc(8em + 1rem);
+}
+
+/* Keys and values in tables ("pt-BR", Ctrl+Alt+L) do not break at a hyphen or a plus sign;
+   wide tables scroll sideways instead. */
+.sl-markdown-content :is(td, th) code {
+  white-space: nowrap;
+}
