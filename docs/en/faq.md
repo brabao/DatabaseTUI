@@ -23,13 +23,13 @@ usually does not arrive. If your terminal supports truecolor, set `colors = "tru
 
 `Ctrl+Alt+L` is the screen-lock shortcut of KDE, Xfce and Cinnamon, which swallow it before
 the terminal sees it. Use `Alt+Shift+F`, which formats too, or the command palette. See
-[Format SQL](guides/format-sql.md) and the [shortcuts](reference/shortcuts.md).
+[Format SQL](guides/format-sql.md#keys-and-scope) and the [shortcuts](reference/shortcuts.md).
 
 ## Can I use only the keyboard, or only the mouse?
 
 The shortcuts are listed in [Shortcuts](reference/shortcuts.md), `F12` shows the help and
 `Ctrl+P` opens the command palette with every action. The mouse works in the panels, the tabs, the dividers and the dialogs, and
-`mouse = false` leaves it to the terminal. See [Mouse](guides/mouse.md) and
+`mouse = false` leaves it to the terminal. See [Mouse](guides/mouse.md#selecting-text-with-the-terminal) and
 [Remapping keys](customization/remapping-keys.md).
 
 ## How do I uninstall it?
