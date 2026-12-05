@@ -274,9 +274,11 @@ pub enum Msg {
     CompletionHelpSnippetExpand,
     /// Completion help: `Tab / Shift+Tab` in a snippet.
     CompletionHelpSnippetFields,
-    /// Completion help note: `Ctrl+P` is the palette while the list is closed.
+    /// Completion help note: the palette key works while the list is
+    /// closed; arg `key` (the palette's key).
     CompletionHelpPaletteNote,
-    /// Completion help note (vim only): the keys in insert mode.
+    /// Completion help note (vim only): the keys in insert mode; arg `key`
+    /// (the palette's key).
     CompletionHelpVimNote,
     /// Vim help: `i a I A o O`.
     VimHelpInsert,
@@ -424,10 +426,19 @@ pub enum Msg {
     KeysUnknownAction,
     /// A key that cannot be used; args `key`, `table`, `name`, `why`.
     KeysBadKey,
-    /// A user key already taken; args `key`, `other`, `table`, `name`.
+    /// A user key already another action's default key; args `key`,
+    /// `other`, `table`, `name`.
     KeysConflict,
+    /// A user key already another user entry's; args `key`, `other`,
+    /// `table`, `name`.
+    KeysConflictUser,
     /// A user key hides a vim command; args `key`, `table`, `name`.
     KeysVimShadow,
+    /// A user key hides a panel navigation key; args `key`, `table`, `name`.
+    KeysNavShadow,
+    /// A user global key hides an editing key of the standard editor; args
+    /// `key`, `table`, `name`.
+    KeysEditorShadow,
     /// Why a key cannot be read: nothing to read.
     KeyWhyEmpty,
     /// Why a key cannot be read: unknown modifier; arg `name`.
@@ -1334,16 +1345,16 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::En, Msg::CompletionHelpSnippetFields) => "Next / previous snippet field",
         (Locale::PtBr, Msg::CompletionHelpSnippetFields) => "Campo seguinte / anterior do snippet",
         (Locale::En, Msg::CompletionHelpPaletteNote) => {
-            "Ctrl+P opens the palette while the list is closed."
+            "{key} opens the palette while the list is closed."
         }
         (Locale::PtBr, Msg::CompletionHelpPaletteNote) => {
-            "Ctrl+P abre a paleta enquanto a lista está fechada."
+            "{key} abre a paleta enquanto a lista está fechada."
         }
         (Locale::En, Msg::CompletionHelpVimNote) => {
-            "Vim insert: Ctrl+N / Ctrl+P open the list (palette: Esc, Ctrl+P)."
+            "Vim insert: Ctrl+N / Ctrl+P open the list (palette: Esc, {key})."
         }
         (Locale::PtBr, Msg::CompletionHelpVimNote) => {
-            "Vim, inserção: Ctrl+N/Ctrl+P abrem a lista (paleta: Esc, Ctrl+P)."
+            "Vim, inserção: Ctrl+N/Ctrl+P abrem a lista (paleta: Esc, {key})."
         }
         (Locale::En, Msg::HelpVim) => "Vim",
         (Locale::PtBr, Msg::HelpVim) => "Vim",
@@ -1557,11 +1568,29 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::KeysConflict) => {
             "[keys]: {key} já é de {other}; {table}.{name} ficou com o padrão (remapeie {other} também)"
         }
+        (Locale::En, Msg::KeysConflictUser) => {
+            "[keys]: {key} is already {other}; {table}.{name} keeps its default"
+        }
+        (Locale::PtBr, Msg::KeysConflictUser) => {
+            "[keys]: {key} já é de {other}; {table}.{name} ficou com o padrão"
+        }
         (Locale::En, Msg::KeysVimShadow) => {
             "[keys]: {key} in {table}.{name} hides the vim command"
         }
         (Locale::PtBr, Msg::KeysVimShadow) => {
             "[keys]: {key} em {table}.{name} esconde o comando do vim"
+        }
+        (Locale::En, Msg::KeysNavShadow) => {
+            "[keys]: {key} in {table}.{name} hides the panels' navigation key"
+        }
+        (Locale::PtBr, Msg::KeysNavShadow) => {
+            "[keys]: {key} em {table}.{name} esconde a tecla de navegação dos painéis"
+        }
+        (Locale::En, Msg::KeysEditorShadow) => {
+            "[keys]: {key} in {table}.{name} hides the editor's editing key"
+        }
+        (Locale::PtBr, Msg::KeysEditorShadow) => {
+            "[keys]: {key} em {table}.{name} esconde a tecla de edição do editor"
         }
         (Locale::En, Msg::KeyWhyEmpty) => "no key",
         (Locale::PtBr, Msg::KeyWhyEmpty) => "falta a tecla",

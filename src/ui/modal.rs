@@ -21,7 +21,7 @@ use crate::config::connections::ConnectionConfig;
 use crate::db::worker::RunKind;
 use crate::export::job::{ExportRequest, ExportScope};
 use crate::export::{ExportOptions, Format};
-use crate::i18n::{tr, Msg};
+use crate::i18n::{tr, trf, Msg};
 use crate::secrets::Secret;
 use crate::sql::safety::DestructiveReason;
 use crate::sql::Dialect;
@@ -1741,7 +1741,8 @@ fn help_lines(t: &Theme, vim: bool, bindings: &Bindings) -> Vec<Line<'static>> {
             Span::styled(tr(m), Style::default().fg(t.text)),
         ])
     };
-    let note = |m: Msg| Line::styled(format!("  {}", tr(m)), Style::default().fg(t.dim));
+    let note_text = |s: String| Line::styled(format!("  {s}"), Style::default().fg(t.dim));
+    let note = |m: Msg| note_text(tr(m).to_string());
     let mut out = vec![heading(Msg::HelpGlobal)];
     out.extend(
         help_entries(bindings, |s| !matches!(s, Scope::Panel(_)), vim).map(|(k, m)| entry(&k, m)),
@@ -1775,9 +1776,18 @@ fn help_lines(t: &Theme, vim: bool, bindings: &Bindings) -> Vec<Line<'static>> {
     out.push(Line::raw(""));
     out.push(heading(Msg::HelpCompletion));
     out.extend(COMPLETION_HELP.iter().map(|(k, m)| entry(k, *m)));
-    out.push(note(Msg::CompletionHelpPaletteNote));
+    // The notes name the palette's key; without one they have nothing to say.
+    let palette = Some(bindings.key_hint(Action::CommandPalette)).filter(|k| !k.is_empty());
+    if let Some(key) = &palette {
+        out.push(note_text(trf(
+            Msg::CompletionHelpPaletteNote,
+            &[("key", key)],
+        )));
+    }
     if vim {
-        out.push(note(Msg::CompletionHelpVimNote));
+        if let Some(key) = &palette {
+            out.push(note_text(trf(Msg::CompletionHelpVimNote, &[("key", key)])));
+        }
         out.push(Line::raw(""));
         out.push(heading(Msg::HelpVim));
         out.extend(bindings.vim_help().iter().map(|(k, m)| entry(k, *m)));
@@ -3271,6 +3281,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn completion_notes_name_the_palette_key() {
+        init(Locale::En);
+        let text = |b: &Bindings| -> Vec<String> {
+            help_lines(&Theme::default(), true, b)
+                .iter()
+                .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+                .collect()
+        };
+        let keys = |toml: &str| {
+            let t: toml::Table = toml.parse().unwrap();
+            crate::config::keys::KeySettings::from_value(&t["keys"])
+        };
+        let note = |m: Msg, key: &str| format!("  {}", trf(m, &[("key", &key)]));
+        let lines = text(&Bindings::defaults());
+        assert!(lines.contains(&note(Msg::CompletionHelpPaletteNote, "Ctrl+P")));
+        assert!(lines.contains(&note(Msg::CompletionHelpVimNote, "Ctrl+P")));
+        let (b, _) = Bindings::build(
+            &keys("[keys]\ncommand_palette = \"Ctrl+K\""),
+            crate::config::settings::Keymap::Vim,
+        );
+        let lines = text(&b);
+        assert!(lines.contains(&note(Msg::CompletionHelpPaletteNote, "Ctrl+K")));
+        assert!(lines.contains(&note(Msg::CompletionHelpVimNote, "Ctrl+K")));
+        // Without a palette key the notes have nothing to say.
+        let (b, _) = Bindings::build(
+            &keys("[keys]\ncommand_palette = []"),
+            crate::config::settings::Keymap::Vim,
+        );
+        let lines = text(&b);
+        let palette = tr(Msg::CompletionHelpPaletteNote).replace("{key}", "");
+        assert!(
+            !lines.iter().any(|l| l.contains(palette.trim())),
+            "{lines:?}"
+        );
     }
 
     #[test]

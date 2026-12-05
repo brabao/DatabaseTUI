@@ -99,9 +99,18 @@ fn name_rows(readme: &str, heading: &str) -> Vec<(String, String, String)> {
 pub fn check_action_names(readme: &str, heading: &str) {
     use databasetui::app::keys::{Action, KeyTable, VIM_KEY_NAMES};
     let rows = name_rows(readme, heading);
+    // Table-major, as the README lists them: the order decides between two
+    // user entries (`Bindings::build`).
     let mut want: Vec<(String, String)> = Vec::new();
-    for a in Action::ALL {
-        for t in a.config_tables() {
+    for t in KeyTable::ALL
+        .iter()
+        .copied()
+        .filter(|t| *t != KeyTable::Vim)
+    {
+        for a in Action::ALL
+            .iter()
+            .filter(|a| a.config_tables().contains(&t))
+        {
             let table = format!("[{}]", t.name());
             let row = rows
                 .iter()
@@ -128,4 +137,5 @@ pub fn check_action_names(readme: &str, heading: &str) {
         );
     }
     assert_eq!(got.len(), want.len(), "a name is listed twice");
+    assert_eq!(got, want, "the README lists the names out of order");
 }

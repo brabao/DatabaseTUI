@@ -15,6 +15,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::layout::{BottomTab, Focus};
+use super::nav::{NavKeys, NavStep};
 use crate::config::keys::{KeySettings, KeySpec};
 use crate::config::settings::Keymap;
 use crate::i18n::{tr, trf, Msg};
@@ -513,8 +514,9 @@ impl Chord {
     /// `Right` or `↑↓←→`, `Space`), names in any case. `Shift+Tab` is
     /// `BackTab`; `Shift+a` is `A`, and with `Ctrl`/`Alt` the letter keeps
     /// the `SHIFT` bit (`Alt+Shift+F`). A character keeps the case it is
-    /// written in (with `Ctrl`/`Alt` the case does not matter when
-    /// matching). `parse(c.label()) == c` for every default chord.
+    /// written in, except that with `Ctrl`/`Alt` a letter is kept uppercase
+    /// (`ctrl+e` is `Ctrl+E`; the case does not matter when matching).
+    /// `parse(c.label()) == c` for every default chord.
     pub fn parse(s: &str) -> Result<Chord, ChordError> {
         let mut rest = s;
         let (mut ctrl, mut alt, mut shift) = (false, false, false);
@@ -558,6 +560,11 @@ impl Chord {
             }
             KeyCode::Tab if shift => Chord::new(KeyCode::BackTab, mods),
             code if shift => Chord::new(code, mods | SHIFT),
+            // With Ctrl/Alt the case does not count: the letter is kept
+            // uppercase, as the defaults and the labels write it.
+            KeyCode::Char(c) if !mods.is_empty() => {
+                Chord::new(KeyCode::Char(c.to_ascii_uppercase()), mods)
+            }
             code => Chord::new(code, mods),
         })
     }
@@ -669,8 +676,9 @@ impl Chord {
         )
     }
 
-    /// The chord as shown to the user, e.g. `Ctrl+Enter` or `Alt+←`; read
-    /// back by [`Chord::parse`].
+    /// The chord as shown to the user, e.g. `Ctrl+Enter`, `Ctrl+E` (a
+    /// letter with `Ctrl`/`Alt` always uppercase) or `Alt+←`; read back by
+    /// [`Chord::parse`].
     pub fn label(&self) -> String {
         let mut out = String::new();
         if self.mods.contains(KeyModifiers::CONTROL) {
@@ -684,6 +692,9 @@ impl Chord {
         }
         match self.code {
             KeyCode::Char(' ') => out.push_str("Space"),
+            KeyCode::Char(c) if self.mods.intersects(CTRL | ALT) => {
+                out.push(c.to_ascii_uppercase())
+            }
             KeyCode::Char(c) => out.push(c),
             KeyCode::F(n) => out.push_str(&format!("F{n}")),
             KeyCode::Enter => out.push_str("Enter"),
@@ -929,7 +940,7 @@ pub const DEFAULT_BINDINGS: &[DefaultBinding] = &[
     ),
     bind(
         Action::Fullscreen,
-        &[key(KeyCode::F(11)), alt(KeyCode::Char('m'))],
+        &[key(KeyCode::F(11)), alt(KeyCode::Char('M'))],
         Scope::Global,
     ),
     bind(
@@ -1212,10 +1223,6 @@ struct UserEntry {
 }
 
 impl UserEntry {
-    fn full_name(&self) -> String {
-        format!("{}.{}", self.table.name(), self.action.config_name())
-    }
-
     /// The rows the entry adds: one per chord (a `[keys]` entry may mix
     /// global and outside-the-editor keys).
     fn rows(&self) -> impl Iterator<Item = Binding> + '_ {
@@ -1295,12 +1302,15 @@ impl Bindings {
     /// entry is ignored as a whole, the action keeping its default keys:
     /// an unknown table or action, a key that cannot be read or is
     /// repeated, and a conflict (the same key on two actions whose scopes
-    /// can be active at once; plan decision 4). In a conflict with another
-    /// action's default key the user's entry is dropped; between two user
-    /// entries, the later one in [`Action::ALL`] order. Dropping an entry
-    /// gives the action's default keys back, so the search repeats until no
-    /// conflict is left. With `keymap` vim, a user's global `Ctrl` key the
-    /// vim keymap also uses gives an informative warning (the key wins).
+    /// can be active at once; plan decision 4), resolved by [`resolve`]:
+    /// conflicts with another action's default key first (the user's entry
+    /// goes), then between two user entries (the later one in table order,
+    /// [`KeyTable::ALL`] then [`Action::ALL`], goes). The warnings describe
+    /// the final table. Informative warnings, the key still winning: with
+    /// `keymap` vim, a user's global `Ctrl` key the vim keymap also uses;
+    /// with the standard keymap, a global key on one of the editor's
+    /// editing keys (`Ctrl+Z/Y/X/C/V/A`, `Ctrl+Space`); and a key the
+    /// panels' navigation reads (see [`is_nav_key`]) that works in a panel.
     pub fn build(keys: &KeySettings, keymap: Keymap) -> (Bindings, Vec<String>) {
         let mut warnings = Vec::new();
         for t in &keys.not_tables {
@@ -1327,9 +1337,14 @@ impl Bindings {
                 }
             }
         }
+        // Table-major order (the README's): it decides between two user
+        // entries.
         let mut users = Vec::new();
-        for a in Action::ALL {
-            for table in a.config_tables() {
+        for table in KeyTable::ALL.iter().copied() {
+            for a in Action::ALL
+                .iter()
+                .filter(|a| a.config_tables().contains(&table))
+            {
                 let Some(spec) = keys
                     .tables
                     .get(table.name())
@@ -1355,17 +1370,25 @@ impl Bindings {
                 }
             }
         }
-        let (entries, active) = resolve_conflicts(&users, &mut warnings);
-        if keymap == Keymap::Vim {
-            for u in users
-                .iter()
-                .zip(&active)
-                .filter(|(_, on)| **on)
-                .map(|(u, _)| u)
-            {
-                for c in u.chords.iter().filter(|c| shadows_vim(u, c)) {
+        let (active, dropped) = resolve(users.len(), |on| clashes(&users, on));
+        for (i, clash) in dropped {
+            let u = &users[i];
+            warnings.push(clash.warning(u.table.name(), u.action.config_name()));
+        }
+        let entries = candidate(&users, &active)
+            .into_iter()
+            .map(|(b, _)| b)
+            .collect();
+        for u in users
+            .iter()
+            .zip(&active)
+            .filter(|(_, on)| **on)
+            .map(|(u, _)| u)
+        {
+            for c in &u.chords {
+                if let Some(m) = shadow(u, c, keymap) {
                     warnings.push(trf(
-                        Msg::KeysVimShadow,
+                        m,
                         &[
                             ("key", &c.label()),
                             ("table", &u.table.name()),
@@ -1423,14 +1446,23 @@ impl Bindings {
     }
 
     /// The key a message names for `a` (`Press {key} to run`): its first
-    /// one; with none, the command palette's (where every action is); with
+    /// one that works in the editor too (a global key), else its first one;
+    /// with none, the command palette's (where every action is); with
     /// neither, nothing.
     pub fn key_hint(&self, a: Action) -> String {
-        self.labels(a)
-            .into_iter()
-            .next()
-            .or_else(|| self.labels(Action::CommandPalette).into_iter().next())
+        self.first_key(a)
+            .or_else(|| self.first_key(Action::CommandPalette))
             .unwrap_or_default()
+    }
+
+    /// The label of `a`'s first global key, else of its first key.
+    fn first_key(&self, a: Action) -> Option<String> {
+        let rows = || self.entries.iter().filter(|b| b.action == a);
+        rows()
+            .filter(|b| b.scope == Scope::Global)
+            .chain(rows())
+            .find_map(|b| b.chords.first())
+            .map(Chord::label)
     }
 
     /// The status-bar hint while the active tab connects, put before
@@ -1438,7 +1470,7 @@ impl Bindings {
     /// while its tunnel is being set up, with the key that gives up (`F9`;
     /// `Esc` keeps its editing meaning).
     pub fn connecting_hint(&self, via: Option<&str>) -> String {
-        let key = self.keys_label(Action::Cancel).unwrap_or_default();
+        let key = self.key_hint(Action::Cancel);
         match via {
             Some(alias) => trf(Msg::ConnectingViaHint, &[("alias", &alias), ("key", &key)]),
             None => trf(Msg::ConnectingHint, &[("key", &key)]),
@@ -1485,20 +1517,80 @@ impl Bindings {
     }
 }
 
-/// Whether the global user key `c` of `u` hides a vim command: a `Ctrl`
-/// letter vim uses, other than one of the action's own default keys.
-fn shadows_vim(u: &UserEntry, c: &Chord) -> bool {
-    let KeyCode::Char(ch) = c.code else {
-        return false;
-    };
-    let is_default = DEFAULT_BINDINGS
+/// Whether `c` is one of the action's own default keys (writing it again
+/// is no news).
+fn is_own_default(action: Action, c: &Chord) -> bool {
+    DEFAULT_BINDINGS
         .iter()
-        .filter(|b| b.action == u.action)
-        .any(|b| b.chords.iter().any(|d| d.same_key(c)));
-    u.table.scope_for(c) == Some(Scope::Global)
-        && (c.mods & (CTRL | ALT)) == CTRL
-        && VIM_CTRL_LETTERS.contains(ch.to_ascii_uppercase())
-        && !is_default
+        .filter(|b| b.action == action)
+        .any(|b| b.chords.iter().any(|d| d.same_key(c)))
+}
+
+/// The editing keys of the standard editor a global key can hide: undo,
+/// redo, cut, copy, paste, select all and the completion list.
+const EDITOR_KEYS: &[Chord] = &[
+    ctrl(KeyCode::Char('Z')),
+    ctrl(KeyCode::Char('Y')),
+    ctrl(KeyCode::Char('X')),
+    ctrl(KeyCode::Char('C')),
+    ctrl(KeyCode::Char('V')),
+    ctrl(KeyCode::Char('A')),
+    ctrl(KeyCode::Char(' ')),
+    ctrl(KeyCode::Char('@')),
+];
+
+/// Whether `c` is one of the panels' navigation keys, as
+/// [`NavKeys::translate`] reads them: the arrows, `PgUp`/`PgDn` and
+/// `Home`/`End`, alone or with `Shift`, and `Ctrl+Home`/`Ctrl+End`; with
+/// `vim` also its vim column (`h j k l`, the counts `1`–`9`, `0`, `g`,
+/// `G`, `^`, `$`, `Ctrl+d`/`Ctrl+u`).
+fn is_nav_key(c: &Chord, vim: bool) -> bool {
+    // `translate` reads an arrow or a page key whatever its Ctrl/Alt bits
+    // (the action table sees those chords first); only `Ctrl+Home`/`End`
+    // are moves of their own.
+    let named_ctrl_ok = matches!(c.code, KeyCode::Home | KeyCode::End);
+    if !matches!(c.code, KeyCode::Char(_))
+        && (c.mods.contains(ALT) || (c.mods.contains(CTRL) && !named_ctrl_ok))
+    {
+        return false;
+    }
+    // A letter with Ctrl arrives lowercase (`Ctrl+d`).
+    let code = match c.code {
+        KeyCode::Char(ch) if c.mods.intersects(CTRL | ALT) && !c.mods.contains(SHIFT) => {
+            KeyCode::Char(ch.to_ascii_lowercase())
+        }
+        code => code,
+    };
+    matches!(
+        NavKeys::default().translate(&KeyEvent::new(code, c.mods), vim),
+        NavStep::Nav(_) | NavStep::Pending
+    )
+}
+
+/// The informative warning the user key `c` of `u` gives, if any (the key
+/// still wins; an action's own default keys never warn):
+/// - with vim, a global `Ctrl` letter vim uses ([`Msg::KeysVimShadow`]);
+/// - with the standard keymap, a global key on one of [`EDITOR_KEYS`]
+///   ([`Msg::KeysEditorShadow`]);
+/// - a key the panels' navigation reads ([`is_nav_key`]) that works in a
+///   panel: any key of a panel table or of `[keys]` ([`Msg::KeysNavShadow`]).
+fn shadow(u: &UserEntry, c: &Chord, keymap: Keymap) -> Option<Msg> {
+    if is_own_default(u.action, c) {
+        return None;
+    }
+    let vim = keymap == Keymap::Vim;
+    let global = u.table.scope_for(c) == Some(Scope::Global);
+    let vim_ctrl = matches!(c.code, KeyCode::Char(ch)
+        if (c.mods & (CTRL | ALT)) == CTRL && VIM_CTRL_LETTERS.contains(ch.to_ascii_uppercase()));
+    if vim && global && vim_ctrl {
+        Some(Msg::KeysVimShadow)
+    } else if !vim && global && EDITOR_KEYS.iter().any(|e| e.same_key(c)) {
+        Some(Msg::KeysEditorShadow)
+    } else if is_nav_key(c, vim) {
+        Some(Msg::KeysNavShadow)
+    } else {
+        None
+    }
 }
 
 /// The table with the user entries still `active` in place of their
@@ -1532,59 +1624,124 @@ fn candidate(users: &[UserEntry], active: &[bool]) -> Vec<(Binding, Option<usize
     out
 }
 
-/// The first conflict of a user entry, looking at the entries in order and
-/// at each one's keys in table order: the entry to drop, its key, and the
-/// action (full name) that keeps the key.
-fn first_conflict(
-    users: &[UserEntry],
-    active: &[bool],
-    rows: &[(Binding, Option<usize>)],
-) -> Option<(usize, Chord, String)> {
-    for ui in (0..users.len()).filter(|i| active[*i]) {
-        for (r, _) in rows.iter().filter(|(_, o)| *o == Some(ui)) {
-            for (o, owner) in rows.iter().filter(|(_, o)| *o != Some(ui)) {
-                if !r.scope.overlaps(o.scope) {
-                    continue;
-                }
-                for c in &r.chords {
-                    let Some(oc) = o.chords.iter().find(|x| x.same_key(c)) else {
-                        continue;
-                    };
-                    return Some(match owner {
-                        // The other entry comes later (an earlier one
-                        // would have been found first): it goes.
-                        Some(v) => (*v, *oc, users[ui].full_name()),
-                        None => (ui, *c, row_name(o)),
+/// A key a user entry cannot have, and who has it.
+#[derive(Debug, Clone)]
+struct Clash {
+    /// The entry's key that clashes (its label).
+    key: String,
+    /// The user entry that has the key, or `None` for a default key.
+    other: Option<usize>,
+    /// The full name (`keys.find`) of the action that has the key.
+    other_name: String,
+}
+
+impl Clash {
+    /// The warning for the entry `{table}.{name}` dropped for this clash:
+    /// against a default key it suggests remapping the other action too.
+    fn warning(&self, table: &str, name: &str) -> String {
+        let m = match self.other {
+            None => Msg::KeysConflict,
+            Some(_) => Msg::KeysConflictUser,
+        };
+        trf(
+            m,
+            &[
+                ("key", &self.key),
+                ("other", &self.other_name),
+                ("table", &table),
+                ("name", &name),
+            ],
+        )
+    }
+}
+
+/// Each user entry's first clash with a default key and its first clash
+/// with another user entry, for a set of active entries (meaningful for
+/// the active ones only).
+type Clashes = Vec<(Option<Clash>, Option<Clash>)>;
+
+/// The clashes of the active `users` in the table they make (keys in
+/// table order).
+fn clashes(users: &[UserEntry], active: &[bool]) -> Clashes {
+    let rows = candidate(users, active);
+    let mut out: Clashes = vec![(None, None); users.len()];
+    for (r, owner) in &rows {
+        let Some(i) = *owner else {
+            continue;
+        };
+        for (o, other) in rows.iter().filter(|(_, o)| *o != Some(i)) {
+            if !r.scope.overlaps(o.scope) {
+                continue;
+            }
+            for c in r
+                .chords
+                .iter()
+                .filter(|c| o.chords.iter().any(|x| x.same_key(c)))
+            {
+                let slot = match other {
+                    None => &mut out[i].0,
+                    Some(_) => &mut out[i].1,
+                };
+                if slot.is_none() {
+                    *slot = Some(Clash {
+                        key: c.label(),
+                        other: *other,
+                        other_name: row_name(o),
                     });
                 }
             }
         }
     }
-    None
+    out
 }
 
-/// Drops conflicting user entries until none is left (see
-/// [`Bindings::build`]), warning once per dropped entry. Returns the final
-/// table and which entries stayed.
-fn resolve_conflicts(users: &[UserEntry], warnings: &mut Vec<String>) -> (Vec<Binding>, Vec<bool>) {
-    let mut active = vec![true; users.len()];
+/// Decides which of `n` user entries (in table order) stay, given their
+/// [`Clashes`] for a set of active entries (design §6.6.3):
+/// 1. while an active entry clashes with a default key, the first such
+///    entry goes (its action's defaults come back, and may clash in turn);
+///    when none does, of the first two active entries that clash with each
+///    other the later goes; repeat until nothing clashes;
+/// 2. a dropped entry that fits in the result (it was dropped because of
+///    an entry that went later) comes back, in order, until none fits.
+///
+/// Returns which entries stay and, for each dropped one in order, its clash
+/// in the final table (so no warning is stale).
+fn resolve(n: usize, clashes: impl Fn(&[bool]) -> Clashes) -> (Vec<bool>, Vec<(usize, Clash)>) {
+    let mut active = vec![true; n];
     loop {
-        let rows = candidate(users, &active);
-        let Some((drop, key, other)) = first_conflict(users, &active, &rows) else {
-            return (rows.into_iter().map(|(b, _)| b).collect(), active);
-        };
-        active[drop] = false;
-        let u = &users[drop];
-        warnings.push(trf(
-            Msg::KeysConflict,
-            &[
-                ("key", &key.label()),
-                ("other", &other),
-                ("table", &u.table.name()),
-                ("name", &u.action.config_name()),
-            ],
-        ));
+        let c = clashes(&active);
+        let on: Vec<usize> = (0..n).filter(|i| active[*i]).collect();
+        let drop = on.iter().copied().find(|i| c[*i].0.is_some()).or_else(|| {
+            on.iter().find_map(|i| {
+                let other = c[*i].1.as_ref()?.other?;
+                Some(other.max(*i))
+            })
+        });
+        match drop {
+            Some(i) => active[i] = false,
+            None => break,
+        }
     }
+    // Bringing an entry back removes defaults and adds keys that clash with
+    // nothing, so the table stays clean and this ends.
+    while let Some(with) = (0..n).filter(|i| !active[*i]).find_map(|i| {
+        let mut with = active.clone();
+        with[i] = true;
+        let c = clashes(&with);
+        (c[i].0.is_none() && c[i].1.is_none()).then_some(with)
+    }) {
+        active = with;
+    }
+    let dropped = (0..n)
+        .filter(|i| !active[*i])
+        .filter_map(|i| {
+            let mut with = active.clone();
+            with[i] = true;
+            let (d, u) = clashes(&with).swap_remove(i);
+            d.or(u).map(|c| (i, c))
+        })
+        .collect();
+    (active, dropped)
 }
 
 /// The single plain character of a `[keys.vim]` entry; otherwise the text
@@ -1609,8 +1766,8 @@ fn leader_char(spec: &KeySpec, why_mods: Msg) -> Result<char, (String, String)> 
 /// The leader keys from `[keys.vim]` (design §6.6.3 item 4): the leader is
 /// a plain character, and the keys after it plain characters distinct from
 /// each other. Conflicts among the keys after the leader resolve like the
-/// other tables' (a user key against a default drops the user's; between
-/// two user keys, the later one goes).
+/// other tables' ([`resolve`]: a user key against a default drops the
+/// user's; between two user keys, the later one goes).
 fn build_leader(
     entries: Option<&std::collections::BTreeMap<String, KeySpec>>,
     warnings: &mut Vec<String>,
@@ -1647,7 +1804,7 @@ fn build_leader(
     }
     let names = &VIM_KEY_NAMES[1..];
     let defaults = [keys.run, keys.explain, keys.explain_analyze, keys.format];
-    let mut user: Vec<Option<char>> = names
+    let user: Vec<Option<char>> = names
         .iter()
         .map(|n| {
             let spec = entries.get(*n)?;
@@ -1656,37 +1813,54 @@ fn build_leader(
                 .ok()
         })
         .collect();
-    loop {
-        let eff: Vec<char> = (0..names.len())
-            .map(|i| user[i].unwrap_or(defaults[i]))
-            .collect();
-        let conflict = (0..names.len())
-            .filter(|i| user[*i].is_some())
-            .find_map(|i| {
-                (0..names.len())
-                    .find(|j| *j != i && eff[*j] == eff[i])
-                    .map(|j| (i, j))
-            });
-        let Some((i, j)) = conflict else {
-            keys.run = eff[0];
-            keys.explain = eff[1];
-            keys.explain_analyze = eff[2];
-            keys.format = eff[3];
-            return keys;
-        };
-        // A later user key goes; a user key against a default goes.
-        let (drop, other) = if user[j].is_some() { (j, i) } else { (i, j) };
-        user[drop] = None;
-        warnings.push(trf(
-            Msg::KeysConflict,
-            &[
-                ("key", &eff[drop].to_string()),
-                ("other", &format!("{table}.{}", names[other])),
-                ("table", &table),
-                ("name", &names[drop]),
-            ],
-        ));
+    // The user's keys, as entries for `resolve` (index into `names`).
+    let given: Vec<(usize, char)> = user
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| Some((i, (*c)?)))
+        .collect();
+    let label = |c: char| Chord::new(KeyCode::Char(c), NONE).label();
+    let effective = |on: &[bool]| -> Vec<(char, Option<usize>)> {
+        let mut eff: Vec<(char, Option<usize>)> = defaults.iter().map(|c| (*c, None)).collect();
+        for (e, (i, c)) in given.iter().enumerate().filter(|(e, _)| on[*e]) {
+            eff[*i] = (*c, Some(e));
+        }
+        eff
+    };
+    let clashes = |on: &[bool]| -> Clashes {
+        let eff = effective(on);
+        given
+            .iter()
+            .map(|(i, c)| {
+                let mut found = (None, None);
+                for (j, (oc, owner)) in eff.iter().enumerate() {
+                    if j == *i || oc != c {
+                        continue;
+                    }
+                    let clash = Clash {
+                        key: label(*c),
+                        other: *owner,
+                        other_name: format!("{table}.{}", names[j]),
+                    };
+                    match owner {
+                        None => found.0 = found.0.or(Some(clash)),
+                        Some(_) => found.1 = found.1.or(Some(clash)),
+                    }
+                }
+                found
+            })
+            .collect()
+    };
+    let (active, dropped) = resolve(given.len(), clashes);
+    for (e, clash) in dropped {
+        warnings.push(clash.warning(table, names[given[e].0]));
     }
+    let eff = effective(&active);
+    keys.run = eff[0].0;
+    keys.explain = eff[1].0;
+    keys.explain_analyze = eff[2].0;
+    keys.format = eff[3].0;
+    keys
 }
 
 /// Actions shown in the status-bar hint, in order. Help and Quit come first
@@ -1979,6 +2153,12 @@ mod tests {
         assert_eq!(l(KeyCode::BackTab, KeyModifiers::NONE), "Shift+Tab");
         assert_eq!(l(KeyCode::Esc, KeyModifiers::NONE), "Esc");
         assert_eq!(l(KeyCode::Char('1'), KeyModifiers::ALT), "Alt+1");
+        // A letter with Ctrl/Alt shows uppercase, and reads back the same.
+        let ce = Chord::new(KeyCode::Char('e'), KeyModifiers::CONTROL);
+        assert_eq!(ce.label(), "Ctrl+E");
+        assert!(Chord::parse(&ce.label()).unwrap().same_key(&ce));
+        assert_eq!(keys_label(Action::Fullscreen), Some("F11 / Alt+M".into()));
+        assert_eq!(l(KeyCode::Char('a'), KeyModifiers::NONE), "a");
     }
 
     #[test]
@@ -2094,6 +2274,22 @@ mod tests {
         )
     }
 
+    fn conflict_user(key: &str, other: &str, table: &str, name: &str) -> String {
+        trf(
+            Msg::KeysConflictUser,
+            &[
+                ("key", &key),
+                ("other", &other),
+                ("table", &table),
+                ("name", &name),
+            ],
+        )
+    }
+
+    fn shadow(m: Msg, key: &str, table: &str, name: &str) -> String {
+        trf(m, &[("key", &key), ("table", &table), ("name", &name)])
+    }
+
     fn chord(code: KeyCode, mods: KeyModifiers) -> Chord {
         Chord::new(code, mods)
     }
@@ -2105,7 +2301,9 @@ mod tests {
         let a = KeyModifiers::ALT;
         let s = KeyModifiers::SHIFT;
         let ok = [
-            ("ctrl+alt+l", chord(KeyCode::Char('l'), c | a)),
+            ("ctrl+alt+l", chord(KeyCode::Char('L'), c | a)),
+            ("ctrl+e", chord(KeyCode::Char('E'), c)),
+            ("alt+m", chord(KeyCode::Char('M'), a)),
             ("Ctrl+Alt+L", chord(KeyCode::Char('L'), c | a)),
             ("ALT+shift+f", chord(KeyCode::Char('F'), a | s)),
             ("Shift+Tab", chord(KeyCode::BackTab, n)),
@@ -2353,7 +2551,10 @@ mod tests {
         );
         // `save` comes first in the action order: `quit` goes back to its
         // default.
-        assert_eq!(w, vec![conflict("Ctrl+G", "keys.save", "keys", "quit")]);
+        assert_eq!(
+            w,
+            vec![conflict_user("Ctrl+G", "keys.save", "keys", "quit")]
+        );
         assert_eq!(
             b.action_for(&ev(KeyCode::Char('g'), c), ed),
             Some(Action::Save)
@@ -2371,8 +2572,8 @@ mod tests {
         assert_eq!(
             w,
             vec![
-                conflict("Ctrl+G", "keys.save", "keys", "quit"),
                 conflict("Ctrl+Q", "keys.quit", "keys", "close_tab"),
+                conflict_user("Ctrl+G", "keys.save", "keys", "quit"),
             ]
         );
         assert_eq!(b.keys_label(Action::Save), Some("Ctrl+G".into()));
@@ -2609,15 +2810,34 @@ mod tests {
             ]
         );
 
+        // `explain` loses `e` to `run` (the later goes), then `run` loses
+        // it to `explain`'s default; `explain`, dropped only because of
+        // `run`, comes back. Only `run` warns.
         let (b, w) = build("[keys.vim]\nrun = \"e\"\nexplain = \"e\"", Keymap::Vim);
         assert_eq!(b.leader(), LeaderKeys::default());
         assert_eq!(
             w,
-            vec![
-                conflict("e", "keys.vim.run", "keys.vim", "explain"),
-                conflict("e", "keys.vim.explain", "keys.vim", "run"),
-            ]
+            vec![conflict_user("e", "keys.vim.explain", "keys.vim", "run")]
         );
+        // Against a default key; the space shows as `Space`.
+        let (b, w) = build(
+            "[keys.vim]\nleader = \",\"\nrun = \"Space\"\nexplain = \"Space\"",
+            Keymap::Vim,
+        );
+        assert_eq!(b.leader().run, ' ');
+        assert_eq!(b.leader().explain, 'e');
+        assert_eq!(
+            w,
+            vec![conflict_user(
+                "Space",
+                "keys.vim.run",
+                "keys.vim",
+                "explain"
+            )]
+        );
+        let (b, w) = build("[keys.vim]\nformat = \"r\"", Keymap::Vim);
+        assert_eq!(b.leader(), LeaderKeys::default());
+        assert_eq!(w, vec![conflict("r", "keys.vim.run", "keys.vim", "format")]);
         // A key after the leader with a modifier, or two of them.
         let (b, w) = build(
             "[keys.vim]\nformat = \"Alt+f\"\nrun = [\"a\", \"b\"]",
@@ -2625,5 +2845,160 @@ mod tests {
         );
         assert_eq!(b.leader(), LeaderKeys::default());
         assert_eq!(w.len(), 2, "{w:?}");
+    }
+
+    #[test]
+    fn user_conflicts_are_table_major() {
+        // `[keys]` comes before `[keys.files]` (the README's order), though
+        // `new_file` comes before `find` in the action order.
+        let (b, w) = build(
+            "[keys]\nfind = \"m\"\n[keys.files]\nnew_file = \"m\"",
+            Keymap::Standard,
+        );
+        assert_eq!(
+            w,
+            vec![conflict_user("m", "keys.find", "keys.files", "new_file")]
+        );
+        let m = ev(KeyCode::Char('m'), KeyModifiers::NONE);
+        assert_eq!(b.action_for(&m, cx(Focus::Files, None)), Some(Action::Find));
+        assert_eq!(b.keys_label(Action::FilesNewFile), Some("a".into()));
+    }
+
+    #[test]
+    fn defaults_first_and_dropped_entries_come_back() {
+        let ed = cx(Focus::Editor, None);
+        let c = KeyModifiers::CONTROL;
+        // `format`'s Ctrl+F is `find`'s default: `format` goes first, so
+        // `quit` never loses Ctrl+G to it.
+        let (b, w) = build(
+            "[keys]\nformat = [\"Ctrl+G\", \"Ctrl+F\"]\nquit = \"Ctrl+G\"",
+            Keymap::Standard,
+        );
+        assert_eq!(w, vec![conflict("Ctrl+F", "keys.find", "keys", "format")]);
+        assert_eq!(
+            b.action_for(&ev(KeyCode::Char('g'), c), ed),
+            Some(Action::Quit)
+        );
+        assert_eq!(
+            b.keys_label(Action::Format),
+            Some("Ctrl+Alt+L / Alt+Shift+F".into())
+        );
+        // An entry dropped for another user entry comes back once that one
+        // goes: `quit` loses Ctrl+G to `save` (the later goes); with its
+        // default Ctrl+Q back, `save` loses Ctrl+Q to it and goes; then
+        // `quit` fits again and keeps Ctrl+G. The warning tells the end.
+        let (b, w) = build(
+            "[keys]\nsave = [\"Ctrl+G\", \"Ctrl+Q\"]\nquit = \"Ctrl+G\"",
+            Keymap::Standard,
+        );
+        assert_eq!(
+            w,
+            vec![conflict_user("Ctrl+G", "keys.quit", "keys", "save")]
+        );
+        assert_eq!(b.keys_label(Action::Quit), Some("Ctrl+G".into()));
+        assert_eq!(b.keys_label(Action::Save), Some("Ctrl+S".into()));
+    }
+
+    #[test]
+    fn nav_shadow_warns() {
+        let nav = |key: &str, table: &str, name: &str| shadow(Msg::KeysNavShadow, key, table, name);
+        let (b, w) = build("[keys]\nfocus_up = \"Up\"", Keymap::Standard);
+        assert_eq!(w, vec![nav("↑", "keys", "focus_up")]);
+        // The user key wins.
+        assert_eq!(
+            b.action_for(&ev(KeyCode::Up, KeyModifiers::NONE), cx(Focus::Files, None)),
+            Some(Action::FocusUp)
+        );
+        let (_, w) = build("[keys.result]\ncopy = \"j\"", Keymap::Vim);
+        assert_eq!(w, vec![nav("j", "keys.result", "copy")]);
+        // `j` is no navigation key with the standard keymap.
+        let (_, w) = build("[keys.result]\ncopy = \"j\"", Keymap::Standard);
+        assert!(w.is_empty(), "{w:?}");
+        let (_, w) = build(
+            "[keys.output]\nfilter = [\"Ctrl+End\", \"Shift+PgDn\"]\n[keys.files]\nopen = \"Home\"",
+            Keymap::Standard,
+        );
+        assert_eq!(
+            w,
+            vec![
+                nav("Home", "keys.files", "open"),
+                nav("Ctrl+End", "keys.output", "filter"),
+                nav("Shift+PgDn", "keys.output", "filter"),
+            ]
+        );
+        // The plan's own default arrows and letters are no news.
+        let (_, w) = build("[keys.plan]\ncollapse = [\"Left\", \"h\"]", Keymap::Vim);
+        assert!(w.is_empty(), "{w:?}");
+        for (text, vim, want) in [
+            ("Shift+Left", false, true),
+            ("Ctrl+Home", false, true),
+            ("Ctrl+Left", false, false),
+            ("Alt+Up", false, false),
+            ("Enter", false, false),
+            ("g", true, true),
+            ("G", true, true),
+            ("5", true, true),
+            ("0", true, true),
+            ("^", true, true),
+            ("$", true, true),
+            ("Ctrl+D", true, true),
+            ("Ctrl+u", true, true),
+            ("Ctrl+Shift+D", true, false),
+            ("x", true, false),
+            ("Esc", true, false),
+            ("g", false, false),
+        ] {
+            let c = Chord::parse(text).unwrap();
+            assert_eq!(is_nav_key(&c, vim), want, "{text} vim={vim}");
+        }
+    }
+
+    #[test]
+    fn editor_shadow_warns() {
+        let ed = shadow(Msg::KeysEditorShadow, "Ctrl+Z", "keys", "save");
+        let (b, w) = build("[keys]\nsave = \"Ctrl+Z\"", Keymap::Standard);
+        assert_eq!(w, vec![ed]);
+        assert_eq!(
+            b.action_for(
+                &ev(KeyCode::Char('z'), KeyModifiers::CONTROL),
+                cx(Focus::Editor, None)
+            ),
+            Some(Action::Save)
+        );
+        let (_, w) = build("[keys]\nsave = \"Ctrl+Space\"", Keymap::Standard);
+        assert_eq!(
+            w,
+            vec![shadow(Msg::KeysEditorShadow, "Ctrl+Space", "keys", "save")]
+        );
+        // With vim, the vim warning says it instead.
+        let (_, w) = build("[keys]\nsave = \"Ctrl+Z\"", Keymap::Vim);
+        assert!(w.is_empty(), "{w:?}");
+        let (_, w) = build("[keys]\nsave = \"Ctrl+V\"", Keymap::Vim);
+        assert_eq!(
+            w,
+            vec![shadow(Msg::KeysVimShadow, "Ctrl+V", "keys", "save")]
+        );
+    }
+
+    #[test]
+    fn key_hint_prefers_a_global_key() {
+        let (b, w) = build("[keys]\nrun = [\"x\", \"Ctrl+R\"]", Keymap::Standard);
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(b.keys_label(Action::Run), Some("x / Ctrl+R".into()));
+        assert_eq!(b.key_hint(Action::Run), "Ctrl+R");
+        assert_eq!(Bindings::defaults().key_hint(Action::Help), "F12");
+        let (b, _) = build("[keys]\nhelp = [\"?\"]", Keymap::Standard);
+        assert_eq!(b.key_hint(Action::Help), "?");
+    }
+
+    #[test]
+    fn connecting_hint_falls_back_to_the_palette() {
+        init(Locale::En);
+        let (b, w) = build("[keys]\ncancel = []", Keymap::Standard);
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(
+            b.connecting_hint(None),
+            trf(Msg::ConnectingHint, &[("key", &"Ctrl+P")])
+        );
     }
 }
