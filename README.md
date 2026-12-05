@@ -1025,6 +1025,35 @@ one's files, and asks before quitting with unsaved consoles.
 A file remembers the connection you chose for it (`file-connections.toml`, keyed by its
 path in the workspace); renaming or deleting it in Files updates that index.
 
+### Mouse
+
+With `mouse = true` (the default) the mouse works in the panels, the tabs, the dividers
+and the dialogs. A click is a press and a release on the same spot; a double click is
+two presses within 400 ms on the same cell; the wheel moves 3 lines.
+
+| Where | Click | Double click | Drag | Wheel |
+|---|---|---|---|---|
+| Any panel | focuses it and acts as below | | | scrolls the panel under the pointer, without changing the focus |
+| Editor tabs | activates (middle button closes, with the usual confirmations) | | | switches tab |
+| `‹` / `›` on the tabs bar | activates the neighbouring hidden tab | | | |
+| `Result` / `Output` titles and the result tabs | switches the tab | | | |
+| Files / Databases | selects; on the `▸` / `▾` it opens or closes | `Enter` (opens the file, expands) | | scrolls |
+| Result grid | selects the cell; `Shift`+click extends | opens the cell's value | selects the range | scrolls; `Shift`+wheel or a horizontal wheel walks the columns |
+| Output | selects the entry | `Enter` (goes to the error or reopens) | | scrolls |
+| Plan | selects the node; on the marker it folds or unfolds | folds or unfolds | | scrolls (tree and raw text) |
+| Dividers between panels | | back to the default size | resizes | |
+| Dialogs with a list (palette, pickers, help) | chooses the item without confirming | confirms, as `Enter` | | scrolls the list |
+| Outside an open dialog | ignored | ignored | ignored | ignored |
+
+Clicking in the editor focuses it and the wheel scrolls its view. While a dialog is open
+only the dialog answers the mouse.
+
+The app asks the terminal for clicks and for movements with a button held, so the terminal
+no longer selects text by itself. To select text with the terminal anyway, hold `Shift`
+while dragging (`Option` in most macOS terminals). Inside tmux, mouse events only arrive
+with `set -g mouse on`. To leave the mouse to the terminal altogether, set `mouse = false`
+in `config.toml`.
+
 ### Configuration
 
 `~/.config/databasetui/config.toml` (all keys optional; an invalid file means defaults
@@ -1034,6 +1063,7 @@ and a warning in the status bar):
 language = "en"        # or "pt-BR"; otherwise LANG/LC_ALL decides
 clipboard = "auto"     # "auto", "osc52" or "system"
 keymap = "standard"    # or "vim"
+mouse = true           # false leaves the mouse to the terminal (see Mouse)
 connect_timeout_secs = 10  # 1 to 120: how long connecting may take
 
 [completion]           # see Autocomplete and snippets

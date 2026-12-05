@@ -14,6 +14,7 @@ use jiff::Timestamp;
 use crate::i18n::{tr, Msg};
 use crate::output::{summary_text, HistoryEntry, OutputFilter, OutputPanelState, RunStatus};
 use crate::result::fit;
+use crate::ui::hit::{follow, HitMap, Target};
 use crate::ui::theme::Theme;
 
 /// Collapses whitespace runs and control characters into single spaces.
@@ -100,6 +101,8 @@ pub struct OutputPanel<'a> {
     pub focused: bool,
     /// Color theme.
     pub theme: &'a Theme,
+    /// Where the rows register their mouse targets, when asked to.
+    pub hits: Option<&'a mut HitMap>,
 }
 
 impl Widget for OutputPanel<'_> {
@@ -161,7 +164,9 @@ impl Widget for OutputPanel<'_> {
         let tz = TimeZone::system();
         let now = Timestamp::now();
         let selected = s.selected.min(rows.len() - 1);
-        let offset = (selected + 1).saturating_sub(h);
+        let mut hits = self.hits;
+        let offset = follow(s.top.get(), selected, h);
+        s.top.set(offset);
         for (row, (i, e)) in rows.iter().enumerate().skip(offset).take(h).enumerate() {
             let fg = match e.status {
                 RunStatus::Error => t.error,
@@ -175,6 +180,9 @@ impl Widget for OutputPanel<'_> {
                 style = style.bg(t.selection_bg);
             }
             Line::styled(row_text(e, inner.width, now, &tz), style).render(rect, buf);
+            if let Some(hits) = hits.as_deref_mut() {
+                hits.push(rect, Target::OutputRow(i));
+            }
         }
     }
 }
@@ -284,6 +292,7 @@ mod tests {
             state: &st,
             focused: false,
             theme: &theme,
+            hits: None,
         }
         .render(area, &mut buf);
         let line: String = (1..79).map(|x| buf[(x, 1)].symbol().to_string()).collect();
@@ -311,6 +320,7 @@ mod tests {
             state: &st,
             focused: true,
             theme: &theme,
+            hits: None,
         }
         .render(area, &mut buf);
         let line: String = (1..79).map(|x| buf[(x, 1)].symbol().to_string()).collect();

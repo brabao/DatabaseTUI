@@ -1,0 +1,161 @@
+//! The map of what is where on screen, rebuilt by every frame: widgets
+//! register the rectangles the mouse can act on, back to front, and the app
+//! asks which target lies under a pointer (see `app::mouse`).
+
+use ratatui::layout::Rect;
+
+use crate::app::layout::{BottomTab, Divider, Focus};
+
+/// Which side of the tabs bar a hidden-tabs marker is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    /// The `‹` marker: tabs hidden to the left.
+    Prev,
+    /// The `›` marker: tabs hidden to the right.
+    Next,
+}
+
+/// What a registered rectangle stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    /// A whole panel (the editor included).
+    Panel(Focus),
+    /// The editor's text area (below the tabs bar, find bar and command
+    /// line excluded): where clicks and drags put the cursor.
+    EditorText,
+    /// The editor tab at this index.
+    EditorTab(usize),
+    /// The `‹` / `›` marker of the tabs bar.
+    TabsOverflow(Side),
+    /// The title that shows this tab of the bottom dock.
+    BottomTab(BottomTab),
+    /// The result tab at this index (the strip over the grid).
+    ResultTab(usize),
+    /// A row of the Files or Databases tree (the panel says which), by its
+    /// index among the rows of the whole tree.
+    TreeRow(Focus, usize),
+    /// The `▸` / `▾` marker of that row.
+    TreeMarker(Focus, usize),
+    /// A grid cell: `(row, column)` of the loaded result.
+    GridCell(usize, usize),
+    /// A column header of the grid.
+    GridHeader(usize),
+    /// An Output entry, by its index among the visible ones.
+    OutputRow(usize),
+    /// A node row of the plan tree, by its index among the visible rows.
+    PlanRow(usize),
+    /// The `▸` / `▾` marker of a plan row.
+    PlanMarker(usize),
+    /// A movable divider between panels.
+    Divider(Divider),
+    /// A row of the list of the open dialog, by its index in that list.
+    ModalItem(usize),
+    /// The area of the open dialog.
+    Modal,
+}
+
+/// The rectangles of the last frame with their targets.
+#[derive(Debug, Clone, Default)]
+pub struct HitMap {
+    regions: Vec<(Rect, Target)>,
+}
+
+impl HitMap {
+    /// Forgets every region (the start of a frame).
+    pub fn clear(&mut self) {
+        self.regions.clear();
+    }
+
+    /// Registers `rect` as `target`. What is registered later lies in front
+    /// of what came before; empty rectangles are dropped.
+    pub fn push(&mut self, rect: Rect, target: Target) {
+        if rect.width > 0 && rect.height > 0 {
+            self.regions.push((rect, target));
+        }
+    }
+
+    /// The target in front at `(x, y)`: the last one registered whose
+    /// rectangle contains the point.
+    pub fn at(&self, x: u16, y: u16) -> Option<Target> {
+        self.find(x, y, |_| true)
+    }
+
+    /// Like [`HitMap::at`], looking only at the targets `pred` accepts (the
+    /// panel under the pointer, whatever lies in front of it).
+    pub fn find(&self, x: u16, y: u16, pred: impl Fn(&Target) -> bool) -> Option<Target> {
+        self.regions
+            .iter()
+            .rev()
+            .find(|(r, t)| contains(*r, x, y) && pred(t))
+            .map(|(_, t)| *t)
+    }
+
+    /// The rectangle registered for the last region of `target`.
+    pub fn rect_of(&self, target: Target) -> Option<Rect> {
+        self.regions
+            .iter()
+            .rev()
+            .find(|(_, t)| *t == target)
+            .map(|(r, _)| *r)
+    }
+
+    /// Whether any region is registered.
+    pub fn is_empty(&self) -> bool {
+        self.regions.is_empty()
+    }
+}
+
+/// Whether `r` contains the cell `(x, y)`.
+fn contains(r: Rect, x: u16, y: u16) -> bool {
+    x >= r.x && y >= r.y && x < r.right() && y < r.bottom()
+}
+
+/// The first row a list of `height` rows shows when it showed `top` and
+/// the row `selected` must stay in view: `top` moves just enough. Lists
+/// keep their own `top` so that clicking a row does not make them jump.
+pub fn follow(top: usize, selected: usize, height: usize) -> usize {
+    if height == 0 || selected < top {
+        selected
+    } else if selected >= top + height {
+        selected + 1 - height
+    } else {
+        top
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn innermost_wins() {
+        let mut map = HitMap::default();
+        map.push(Rect::new(0, 0, 20, 10), Target::Panel(Focus::Files));
+        map.push(Rect::new(2, 2, 5, 1), Target::TreeRow(Focus::Files, 3));
+        assert_eq!(map.at(3, 2), Some(Target::TreeRow(Focus::Files, 3)));
+        assert_eq!(map.at(8, 2), Some(Target::Panel(Focus::Files)));
+        assert_eq!(map.at(3, 3), Some(Target::Panel(Focus::Files)));
+        // Outside every rectangle, and on the far edges (exclusive).
+        assert_eq!(map.at(20, 0), None);
+        assert_eq!(map.at(0, 10), None);
+        assert_eq!(map.at(40, 40), None);
+        // `find` looks through what lies in front.
+        assert_eq!(
+            map.find(3, 2, |t| matches!(t, Target::Panel(_))),
+            Some(Target::Panel(Focus::Files))
+        );
+        map.clear();
+        assert_eq!(map.at(3, 2), None);
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn follow_keeps_the_row_in_view_without_jumping() {
+        assert_eq!(follow(0, 3, 10), 0);
+        assert_eq!(follow(0, 12, 10), 3);
+        assert_eq!(follow(5, 2, 10), 2);
+        // A row already in view does not move the list.
+        assert_eq!(follow(5, 9, 10), 5);
+        assert_eq!(follow(0, 0, 0), 0);
+    }
+}

@@ -7,7 +7,9 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use databasetui::app::event::AppEvent;
 use databasetui::app::ssh::UiPrompter;
 use databasetui::app::{App, Control};
@@ -238,6 +240,107 @@ impl TestApp {
 
     pub fn send(&mut self, ev: AppEvent) -> Control {
         self.app.handle(ev)
+    }
+
+    /// Sends a mouse event as it is. The first helper that waits starts
+    /// the mouse clock, so double clicks never depend on real time.
+    pub fn mouse(&mut self, ev: MouseEvent) -> Control {
+        self.send(AppEvent::Input(Event::Mouse(ev)))
+    }
+
+    fn mouse_kind(&mut self, kind: MouseEventKind, x: u16, y: u16, modifiers: KeyModifiers) {
+        self.mouse(MouseEvent {
+            kind,
+            column: x,
+            row: y,
+            modifiers,
+        });
+    }
+
+    /// Lets `ms` milliseconds pass for the mouse clock.
+    pub fn mouse_wait(&mut self, ms: u64) {
+        let now = self.app.mouse_clock().unwrap_or_else(Instant::now);
+        self.app
+            .set_mouse_clock(Some(now + Duration::from_millis(ms)));
+    }
+
+    /// A click (press and release) of `button`, a second after the last
+    /// mouse event, so it is never part of a double click.
+    pub fn click_button(&mut self, button: MouseButton, x: u16, y: u16, mods: KeyModifiers) {
+        self.mouse_wait(1000);
+        self.mouse_kind(MouseEventKind::Down(button), x, y, mods);
+        self.mouse_wait(20);
+        self.mouse_kind(MouseEventKind::Up(button), x, y, mods);
+    }
+
+    /// A left click at `(x, y)`.
+    pub fn click(&mut self, x: u16, y: u16) {
+        self.click_button(MouseButton::Left, x, y, KeyModifiers::NONE);
+    }
+
+    /// A left click with `mods` held.
+    pub fn click_with(&mut self, x: u16, y: u16, mods: KeyModifiers) {
+        self.click_button(MouseButton::Left, x, y, mods);
+    }
+
+    /// A middle click at `(x, y)`.
+    pub fn middle_click(&mut self, x: u16, y: u16) {
+        self.click_button(MouseButton::Middle, x, y, KeyModifiers::NONE);
+    }
+
+    /// Two left clicks 100 ms apart (the second press is the double click).
+    pub fn double_click(&mut self, x: u16, y: u16) {
+        self.click(x, y);
+        self.mouse_wait(100);
+        let n = KeyModifiers::NONE;
+        self.mouse_kind(MouseEventKind::Down(MouseButton::Left), x, y, n);
+        self.mouse_wait(20);
+        self.mouse_kind(MouseEventKind::Up(MouseButton::Left), x, y, n);
+    }
+
+    /// Presses at `from`, drags to `to` and lets go there.
+    pub fn drag(&mut self, from: (u16, u16), to: (u16, u16)) {
+        let n = KeyModifiers::NONE;
+        self.mouse_wait(1000);
+        self.mouse_kind(MouseEventKind::Down(MouseButton::Left), from.0, from.1, n);
+        self.mouse_wait(20);
+        self.mouse_kind(MouseEventKind::Drag(MouseButton::Left), to.0, to.1, n);
+        self.mouse_wait(20);
+        self.mouse_kind(MouseEventKind::Up(MouseButton::Left), to.0, to.1, n);
+    }
+
+    /// One wheel notch at `(x, y)`: up or down.
+    pub fn wheel(&mut self, x: u16, y: u16, up: bool) {
+        self.wheel_with(x, y, up, KeyModifiers::NONE);
+    }
+
+    /// A wheel notch with `mods` held.
+    pub fn wheel_with(&mut self, x: u16, y: u16, up: bool, mods: KeyModifiers) {
+        let kind = if up {
+            MouseEventKind::ScrollUp
+        } else {
+            MouseEventKind::ScrollDown
+        };
+        self.mouse_kind(kind, x, y, mods);
+    }
+
+    /// Where `needle` is on the 120x40 screen after drawing it: the cell of
+    /// its first character on the first line that holds it (columns count
+    /// characters, as the screen's cells do).
+    pub fn find_on_screen(&mut self, needle: &str) -> (u16, u16) {
+        let screen = self.screen();
+        for (y, line) in screen.lines().enumerate() {
+            if let Some(byte) = line.find(needle) {
+                let x = line[..byte].chars().count();
+                return (u16::try_from(x).unwrap(), u16::try_from(y).unwrap());
+            }
+        }
+        panic!("{needle:?} is not on the screen:\n{screen}");
+    }
+
+    /// The terminal output (OSC 52 copies) queued so far, joined.
+    pub fn take_osc(&mut self) -> String {
+        self.app.take_terminal_output().concat()
     }
 
     pub fn key(&mut self, code: KeyCode, mods: KeyModifiers) -> Control {

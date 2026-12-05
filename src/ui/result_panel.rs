@@ -17,6 +17,7 @@ use crate::result::{
     cell_matches, cell_text_prefix, fit, text_width, GridState, ResultSet, ResultTab, ResultTabs,
     CELL_READ_LIMIT,
 };
+use crate::ui::hit::{HitMap, Target};
 use crate::ui::plan_view::{self, PlanView};
 use crate::ui::tabs_bar::visible_range;
 use crate::ui::theme::Theme;
@@ -40,6 +41,9 @@ pub struct ResultPanel<'a> {
     pub focused: bool,
     /// The key bindings (the hint and the plan's footer name keys).
     pub bindings: &'a Bindings,
+    /// Where the strip, the grid and the plan register their mouse
+    /// targets, when asked to.
+    pub hits: Option<&'a mut HitMap>,
 }
 
 /// Number of data rows visible in a panel of `area` showing `results`
@@ -82,7 +86,13 @@ fn tab_label(n: usize, sql: &str) -> String {
 }
 
 /// Draws the tab strip on the line at `area`, keeping the active tab visible.
-fn draw_strip(results: &ResultTabs, area: Rect, buf: &mut Buffer, t: &Theme) {
+fn draw_strip(
+    results: &ResultTabs,
+    area: Rect,
+    buf: &mut Buffer,
+    t: &Theme,
+    mut hits: Option<&mut HitMap>,
+) {
     // Each label is drawn with a space on both sides; `visible_range`
     // accounts for one more column between labels.
     let labels: Vec<String> = results
@@ -111,6 +121,9 @@ fn draw_strip(results: &ResultTabs, area: Rect, buf: &mut Buffer, t: &Theme) {
             Style::default().fg(t.dim)
         };
         let (nx, _) = buf.set_stringn(x, area.y, label, (end - x) as usize, style);
+        if let Some(hits) = hits.as_deref_mut() {
+            hits.push(Rect::new(x, area.y, nx - x, 1), Target::ResultTab(i));
+        }
         x = nx;
     }
 }
@@ -205,8 +218,15 @@ impl Widget for ResultPanel<'_> {
             );
             return;
         }
+        let mut hits = self.hits;
         if strip_rows(self.results) > 0 {
-            draw_strip(self.results, Rect { height: 1, ..inner }, buf, t);
+            draw_strip(
+                self.results,
+                Rect { height: 1, ..inner },
+                buf,
+                t,
+                hits.as_deref_mut(),
+            );
             inner.y += 1;
             inner.height -= 1;
             if inner.height == 0 {
@@ -219,6 +239,7 @@ impl Widget for ResultPanel<'_> {
                 PlanView {
                     theme: t,
                     bindings: self.bindings,
+                    hits,
                 }
                 .render(inner, buf, plan);
                 return;
@@ -239,7 +260,15 @@ impl Widget for ResultPanel<'_> {
                     return;
                 }
             }
-            draw_result(&tab.rs, &mut tab.grid, needle.as_deref(), inner, buf, t);
+            draw_result(
+                &tab.rs,
+                &mut tab.grid,
+                needle.as_deref(),
+                inner,
+                buf,
+                t,
+                hits,
+            );
         }
     }
 }
@@ -252,6 +281,7 @@ fn draw_result(
     inner: Rect,
     buf: &mut Buffer,
     t: &Theme,
+    mut hits: Option<&mut HitMap>,
 ) {
     if let Some(err) = &rs.error {
         let first = err.lines().next().unwrap_or("");
@@ -283,29 +313,38 @@ fn draw_result(
     let sel = st.selection();
 
     let right = inner.x + inner.width;
-    let draw_row = |buf: &mut Buffer, y: u16, cell: &dyn Fn(usize) -> (String, Style)| {
-        let mut x = inner.x;
-        for (c, &cw) in widths.iter().enumerate().skip(st.left_col) {
-            if x >= right {
-                break;
+    // Where each cell lies: `None` for the header, else the row index.
+    let mut draw_row =
+        |buf: &mut Buffer, y: u16, row: Option<usize>, cell: &dyn Fn(usize) -> (String, Style)| {
+            let mut x = inner.x;
+            for (c, &cw) in widths.iter().enumerate().skip(st.left_col) {
+                if x >= right {
+                    break;
+                }
+                let w = cw.min(right - x);
+                let (text, style) = cell(c);
+                buf.set_string(x, y, fit(&text, w), style);
+                if let Some(hits) = hits.as_deref_mut() {
+                    // The separator after the cell belongs to it, so a click
+                    // on it still lands somewhere.
+                    let cell_w = (w + SEP_WIDTH as u16).min(right - x);
+                    let target = row.map_or(Target::GridHeader(c), |r| Target::GridCell(r, c));
+                    hits.push(Rect::new(x, y, cell_w, 1), target);
+                }
+                x = x.saturating_add(cw);
+                if c + 1 < widths.len() && x < right {
+                    buf.set_stringn(x, y, SEP, (right - x) as usize, Style::default().fg(t.dim));
+                    x = x.saturating_add(SEP_WIDTH as u16);
+                }
             }
-            let w = cw.min(right - x);
-            let (text, style) = cell(c);
-            buf.set_string(x, y, fit(&text, w), style);
-            x = x.saturating_add(cw);
-            if c + 1 < widths.len() && x < right {
-                buf.set_stringn(x, y, SEP, (right - x) as usize, Style::default().fg(t.dim));
-                x = x.saturating_add(SEP_WIDTH as u16);
-            }
-        }
-    };
+        };
     let scratch = std::cell::RefCell::new(String::new());
     let head = Style::default().fg(t.text).add_modifier(Modifier::BOLD);
-    draw_row(buf, inner.y, &|c| (columns[c].name.clone(), head));
+    draw_row(buf, inner.y, None, &|c| (columns[c].name.clone(), head));
     for (i, row) in rows.iter().enumerate().skip(st.top).take(data_h) {
         let y = inner.y + 1 + (i - st.top) as u16;
         let selected_row = i == st.row;
-        draw_row(buf, y, &|c| {
+        draw_row(buf, y, Some(i), &|c| {
             let v = row.get(c);
             let mut style = Style::default().fg(t.text);
             if matches!(v, Some(Value::Null)) {
@@ -359,6 +398,7 @@ mod tests {
                     theme: &theme,
                     focused: true,
                     bindings: &Bindings::defaults(),
+                    hits: None,
                 },
                 f.area(),
             )

@@ -469,6 +469,13 @@ impl ResultTabs {
         }
     }
 
+    /// Shows tab `i` (a click); nothing happens when there is no such tab.
+    pub fn set_active(&mut self, i: usize) {
+        if i < self.tabs.len() {
+            self.active = i;
+        }
+    }
+
     /// Shows the next tab (wrapping).
     pub fn next(&mut self) {
         if !self.tabs.is_empty() {
@@ -672,6 +679,19 @@ impl GridState {
             rows: ar.min(self.row)..=ar.max(self.row),
             cols: ac.min(self.col)..=ac.max(self.col),
         }
+    }
+
+    /// Puts the cursor on `(row, col)` (a click on a cell). With `extend`
+    /// the selection's anchor stays (or starts at the old cursor); without
+    /// it the selection is dropped.
+    pub fn select(&mut self, row: usize, col: usize, extend: bool) {
+        if extend {
+            self.anchor.get_or_insert((self.row, self.col));
+        } else {
+            self.anchor = None;
+        }
+        self.row = row;
+        self.col = col;
     }
 
     /// Moves the cursor by the given deltas, clamped to the loaded data.

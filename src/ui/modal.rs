@@ -997,6 +997,22 @@ fn edit_text(s: &mut String, key: &KeyEvent) -> bool {
 }
 
 impl Modal {
+    /// Highlights the list row `i` (a click); `false` when the dialog has
+    /// no such row.
+    pub fn select_item(&mut self, i: usize, conn_count: usize) -> bool {
+        match self {
+            Modal::ConnectionPicker { selected } if i < conn_count => *selected = i,
+            Modal::DatabasePicker {
+                items: Some(v),
+                selected,
+                ..
+            } if i < v.len() => *selected = i,
+            Modal::Palette(p) if i < p.matches.len() => p.selected = i,
+            _ => return false,
+        }
+        true
+    }
+
     /// Handles a key; `conn_count` is the number of saved connections.
     pub fn handle_key(&mut self, key: KeyEvent, conn_count: usize) -> ModalOutcome {
         if key.kind == KeyEventKind::Release {
@@ -1287,6 +1303,50 @@ impl ModalView<'_> {
             }
         };
         centered(area, w, h)
+    }
+
+    /// The rows of the dialog's list (the palette's matches, the pickers'
+    /// choices) that are on screen in `area`, as `(index in the list,
+    /// rectangle)`; empty for a dialog without a list.
+    pub fn items(&self, area: Rect) -> Vec<(usize, Rect)> {
+        let rect = self.rect(area);
+        if rect.width < 5 || rect.height < 3 {
+            return Vec::new();
+        }
+        // Border, padding and border.
+        let inner = Rect::new(rect.x + 2, rect.y + 1, rect.width - 4, rect.height - 2);
+        let h = usize::from(inner.height);
+        let (len, selected, skip, shown) = match self.modal {
+            Modal::ConnectionPicker { selected } => (self.connections.len(), *selected, 0, h),
+            Modal::DatabasePicker {
+                items: Some(v),
+                selected,
+                ..
+            } => (v.len(), *selected, 0, h),
+            // The first line is the query.
+            Modal::Palette(p) if !p.matches.is_empty() => (
+                p.matches.len(),
+                p.selected,
+                1,
+                PALETTE_ITEMS.min(h.saturating_sub(1)),
+            ),
+            _ => return Vec::new(),
+        };
+        // The same first row the drawing starts at.
+        let first = if skip == 0 {
+            let max = len.saturating_sub(h);
+            (selected + 1).saturating_sub(h).min(max)
+        } else {
+            (selected + 1).saturating_sub(PALETTE_ITEMS)
+        };
+        (first..len)
+            .take(shown)
+            .enumerate()
+            .map(|(row, i)| {
+                let y = inner.y + u16::try_from(skip + row).unwrap_or(0);
+                (i, Rect::new(inner.x, y, inner.width, 1))
+            })
+            .collect()
     }
 
     /// Screen position of the text cursor of the modal's input, if any.

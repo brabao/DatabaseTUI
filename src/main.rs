@@ -38,6 +38,51 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 static KEYBOARD_PUSHED: AtomicBool = AtomicBool::new(false);
 /// Whether the terminal is in raw mode / the alternate screen.
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Whether mouse capture was turned on (and must be turned off).
+static MOUSE_ON: AtomicBool = AtomicBool::new(false);
+
+/// Turns mouse reporting on: clicks (1000), drags with a button held
+/// (1002) and SGR coordinates (1006). Not 1003 (every movement): movements
+/// without a button never reach the app.
+struct EnableMouse;
+
+/// Turns the modes [`EnableMouse`] set off again.
+struct DisableMouse;
+
+impl crossterm::Command for EnableMouse {
+    fn write_ansi(&self, f: &mut impl std::fmt::Write) -> std::fmt::Result {
+        f.write_str("\x1b[?1000h\x1b[?1002h\x1b[?1006h")
+    }
+
+    #[cfg(windows)]
+    fn execute_winapi(&self) -> io::Result<()> {
+        // The console reports mouse events only after its input mode asks.
+        crossterm::Command::execute_winapi(&crossterm::event::EnableMouseCapture)
+    }
+
+    #[cfg(windows)]
+    fn is_ansi_code_supported(&self) -> bool {
+        // Input events come from console records, not from escape codes.
+        false
+    }
+}
+
+impl crossterm::Command for DisableMouse {
+    fn write_ansi(&self, f: &mut impl std::fmt::Write) -> std::fmt::Result {
+        f.write_str("\x1b[?1006l\x1b[?1002l\x1b[?1000l")
+    }
+
+    #[cfg(windows)]
+    fn execute_winapi(&self) -> io::Result<()> {
+        crossterm::Command::execute_winapi(&crossterm::event::DisableMouseCapture)
+    }
+
+    #[cfg(windows)]
+    fn is_ansi_code_supported(&self) -> bool {
+        // Input events come from console records, not from escape codes.
+        false
+    }
+}
 
 /// libpq environment variables that sqlx-postgres 0.9.1 reads, each in
 /// `src/options/mod.rs` (`PgConnectOptions::new_without_pgpass`) except
@@ -101,6 +146,7 @@ fn main() -> anyhow::Result<()> {
         settings.language.as_deref(),
         env_language().as_deref(),
     ));
+    let mouse = settings.mouse;
     let rt = tokio::runtime::Runtime::new().context("starting the async runtime")?;
     let (tx, rx) = mpsc::channel();
     let secrets = Secrets::new(Arc::new(KeyringStore::new()));
@@ -122,7 +168,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     install_panic_hook();
-    let result = setup_terminal().and_then(|mut terminal| {
+    let result = setup_terminal(mouse).and_then(|mut terminal| {
         spawn_input_thread(tx);
         run(&mut terminal, &mut app, &rx)
     });
@@ -180,8 +226,12 @@ fn run(
 ) -> anyhow::Result<()> {
     // The terminal starts with its own cursor shape.
     let mut shape = CursorShape::Default;
+    // A pointer movement changes nothing: no redraw for it alone.
+    let mut redraw = true;
     loop {
-        terminal.draw(|f| app.draw(f))?;
+        if redraw {
+            terminal.draw(|f| app.draw(f))?;
+        }
         let want = app.cursor_shape();
         if want != shape {
             // A failed write only leaves the previous shape on screen.
@@ -209,21 +259,36 @@ fn run(
             Err(RecvTimeoutError::Timeout) => AppEvent::Tick,
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
         };
+        redraw = false;
         for ev in std::iter::once(first).chain(rx.try_iter()) {
             if let AppEvent::InputClosed(Some(e)) = &ev {
                 anyhow::bail!("reading terminal input failed: {e}");
             }
+            if is_pointer_move(&ev) {
+                continue;
+            }
+            redraw = true;
             if app.handle(ev) == Control::Quit {
                 return Ok(());
             }
         }
         // A steady flow of events must not hold a timer back.
-        if app.next_wakeup().is_some_and(|at| at <= Instant::now())
-            && app.handle(AppEvent::Tick) == Control::Quit
-        {
-            return Ok(());
+        if app.next_wakeup().is_some_and(|at| at <= Instant::now()) {
+            redraw = true;
+            if app.handle(AppEvent::Tick) == Control::Quit {
+                return Ok(());
+            }
         }
     }
+}
+
+/// Whether `ev` is a mouse movement without a button (nothing to do).
+fn is_pointer_move(ev: &AppEvent) -> bool {
+    matches!(
+        ev,
+        AppEvent::Input(crossterm::event::Event::Mouse(m))
+            if m.kind == crossterm::event::MouseEventKind::Moved
+    )
 }
 
 /// The terminal command that sets `shape`.
@@ -238,12 +303,18 @@ fn cursor_style(shape: CursorShape) -> cursor::SetCursorStyle {
 
 /// Enters raw mode and the alternate screen, enables bracketed paste and,
 /// when supported, the kitty keyboard protocol's escape disambiguation.
-fn setup_terminal() -> anyhow::Result<Terminal<CrosstermBackend<Stdout>>> {
+fn setup_terminal(mouse: bool) -> anyhow::Result<Terminal<CrosstermBackend<Stdout>>> {
     enable_raw_mode().context("enabling raw mode")?;
     TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
     let mut out = io::stdout();
     execute!(out, EnterAlternateScreen, EnableBracketedPaste)
         .context("entering the alternate screen")?;
+    if mouse {
+        // After the alternate screen, so the terminal's own selection comes
+        // back with the normal one.
+        MOUSE_ON.store(true, Ordering::SeqCst);
+        execute!(out, EnableMouse).context("enabling the mouse")?;
+    }
     if supports_keyboard_enhancement().unwrap_or(false) {
         execute!(
             out,
@@ -263,6 +334,9 @@ fn restore_terminal() {
         return;
     }
     let mut out = io::stdout();
+    if MOUSE_ON.swap(false, Ordering::SeqCst) {
+        let _ = execute!(out, DisableMouse);
+    }
     if KEYBOARD_PUSHED.swap(false, Ordering::SeqCst) {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
     }
@@ -299,7 +373,39 @@ fn env_language() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::LIBPQ_ENV;
+    use super::{is_pointer_move, DisableMouse, EnableMouse, LIBPQ_ENV};
+    use crossterm::event::{Event, KeyModifiers, MouseEvent, MouseEventKind};
+    use databasetui::app::event::AppEvent;
+
+    fn ansi(cmd: impl crossterm::Command) -> String {
+        let mut out = String::new();
+        cmd.write_ansi(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn mouse_commands_write_modes_1000_1002_1006_and_never_1003() {
+        let on = ansi(EnableMouse);
+        assert_eq!(on, "\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+        let off = ansi(DisableMouse);
+        assert_eq!(off, "\x1b[?1006l\x1b[?1002l\x1b[?1000l");
+        assert!(!on.contains("1003") && !off.contains("1003"));
+    }
+
+    #[test]
+    fn only_a_move_without_button_is_a_pointer_move() {
+        let at = |kind| {
+            AppEvent::Input(Event::Mouse(MouseEvent {
+                kind,
+                column: 1,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            }))
+        };
+        assert!(is_pointer_move(&at(MouseEventKind::Moved)));
+        assert!(!is_pointer_move(&at(MouseEventKind::ScrollUp)));
+        assert!(!is_pointer_move(&AppEvent::Tick));
+    }
 
     #[test]
     fn libpq_env_matches_sqlx() {

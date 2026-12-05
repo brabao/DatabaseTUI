@@ -1042,6 +1042,35 @@ primeiro e pede confirmação ao sair com consoles não salvos.
 Um arquivo lembra a conexão escolhida para ele (`file-connections.toml`, indexado pelo
 caminho no workspace); renomear ou apagar no painel Arquivos atualiza esse índice.
 
+### Mouse
+
+Com `mouse = true` (o padrão) o mouse funciona nos painéis, nas abas, nas divisórias e nos
+diálogos. Um clique é apertar e soltar no mesmo lugar; um duplo clique são dois cliques em
+até 400 ms na mesma célula; a roda anda 3 linhas.
+
+| Onde | Clique | Duplo clique | Arrastar | Roda |
+|---|---|---|---|---|
+| Qualquer painel | foca e age como abaixo | | | rola o painel sob o ponteiro, sem mudar o foco |
+| Abas do editor | ativa (o botão do meio fecha, com as confirmações de sempre) | | | troca de aba |
+| `‹` / `›` da barra de abas | ativa a aba escondida vizinha | | | |
+| Títulos `Result` / `Saída` e abas de resultado | troca de aba | | | |
+| Arquivos / Bancos | seleciona; no `▸` / `▾` abre ou fecha | `Enter` (abre o arquivo, expande) | | rola |
+| Grade de resultado | seleciona a célula; `Shift`+clique estende | abre o valor da célula | seleciona o intervalo | rola; `Shift`+roda ou roda horizontal anda nas colunas |
+| Saída | seleciona a entrada | `Enter` (vai ao erro ou reabre) | | rola |
+| Plano | seleciona o nó; no marcador recolhe ou expande | recolhe ou expande | | rola (árvore e texto bruto) |
+| Divisórias entre painéis | | volta ao tamanho padrão | redimensiona | |
+| Diálogos com lista (paleta, seletores, ajuda) | escolhe o item sem confirmar | confirma, como `Enter` | | rola a lista |
+| Fora de um diálogo aberto | ignorado | ignorado | ignorado | ignorado |
+
+Clicar no editor o foca e a roda rola a vista. Com um diálogo aberto, só o diálogo responde ao
+mouse.
+
+O app pede ao terminal os cliques e os movimentos com um botão apertado; por isso o terminal
+deixa de selecionar texto sozinho. Para selecionar texto com o terminal mesmo assim, segure
+`Shift` ao arrastar (`Option` na maioria dos terminais do macOS). Dentro do tmux, os eventos do
+mouse só chegam com `set -g mouse on`. Para deixar o mouse com o terminal de vez, use
+`mouse = false` no `config.toml`.
+
 ### Configuração
 
 `~/.config/databasetui/config.toml` (todas as chaves são opcionais; um arquivo inválido
@@ -1051,6 +1080,7 @@ significa valores padrão e um aviso na barra de status):
 language = "pt-BR"     # ou "en"; senão LANG/LC_ALL decide
 clipboard = "auto"     # "auto", "osc52" ou "system"
 keymap = "standard"    # ou "vim"
+mouse = true           # false deixa o mouse com o terminal (veja Mouse)
 connect_timeout_secs = 10  # de 1 a 120: quanto tempo conectar pode levar
 
 [completion]           # veja Autocomplete e snippets

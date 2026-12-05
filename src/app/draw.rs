@@ -7,16 +7,18 @@ use ratatui::widgets::{Block, BorderType, Borders};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
-use super::layout::{compute, render_too_small, BottomTab, Focus};
+use super::layout::{compute, render_too_small, BottomTab, Divider, Focus, Rects};
 use super::App;
 use crate::config::settings::Keymap;
 use crate::editor::view::scrolled_top;
 use crate::editor::EditorView;
+use crate::i18n::{tr, Msg};
 use crate::ui::cmdline::CmdLine;
 use crate::ui::completion_popup::{popup_rect, CompletionPopup};
 use crate::ui::db_tree::DbTreePanel;
 use crate::ui::files_panel::FilesPanel;
 use crate::ui::find_bar::FindBar;
+use crate::ui::hit::{HitMap, Side, Target};
 use crate::ui::modal::ModalView;
 use crate::ui::output_panel::OutputPanel;
 use crate::ui::result_panel::ResultPanel;
@@ -24,6 +26,7 @@ use crate::ui::statusbar::StatusBar;
 use crate::ui::tabs_bar::{
     conn_db_text, tx_indicator, tx_indicator_style, TabLabel, TabsBar, PRODUCTION,
 };
+use crate::ui::theme::Theme;
 
 impl App {
     /// The editor's header (plan decisions 2 and 3): the active tab's
@@ -67,8 +70,12 @@ impl App {
         let area = f.area();
         self.area = area;
         let r = compute(area, &self.vis, &self.sizes);
+        // The mouse targets of this frame, back to front.
+        let mut hits = std::mem::take(&mut self.hits);
+        hits.clear();
         if r.too_small {
             render_too_small(f);
+            self.hits = hits;
             return;
         }
         let theme = &self.theme;
@@ -76,22 +83,26 @@ impl App {
         let focused = |p: Focus| self.focus == p && !modal_open;
 
         if let Some(a) = r.files {
+            hits.push(a, Target::Panel(Focus::Files));
             f.render_widget(
                 FilesPanel {
                     state: &self.files,
                     focused: focused(Focus::Files),
                     theme,
+                    hits: Some(&mut hits),
                 },
                 a,
             );
         }
         if let Some(a) = r.databases {
+            hits.push(a, Target::Panel(Focus::Databases));
             f.render_widget(
                 DbTreePanel {
                     state: &self.tree,
                     cache: &self.cache,
                     focused: focused(Focus::Databases),
                     theme,
+                    hits: Some(&mut hits),
                 },
                 a,
             );
@@ -114,14 +125,27 @@ impl App {
                 }
             })
             .collect();
-        f.render_widget(
-            TabsBar {
-                titles: &titles,
-                active: self.tabs.active_index(),
-                theme,
-            },
-            r.tabs_bar,
-        );
+        let bar = TabsBar {
+            titles: &titles,
+            active: self.tabs.active_index(),
+            theme,
+        };
+        let tabs_layout = bar.layout(r.tabs_bar);
+        for (i, rect) in &tabs_layout.tabs {
+            hits.push(*rect, Target::EditorTab(*i));
+        }
+        if let Some(rect) = tabs_layout.prev {
+            hits.push(rect, Target::TabsOverflow(Side::Prev));
+        }
+        if let Some(rect) = tabs_layout.next {
+            hits.push(rect, Target::TabsOverflow(Side::Next));
+        }
+        self.tabs_shown = tabs_layout
+            .tabs
+            .first()
+            .zip(tabs_layout.tabs.last())
+            .map(|(lo, hi)| (lo.0, hi.0));
+        f.render_widget(bar, r.tabs_bar);
 
         let editor_focused = focused(Focus::Editor);
         let vim = self.vim_status();
@@ -143,6 +167,7 @@ impl App {
             );
         }
         let inner = block.inner(r.editor);
+        hits.push(r.editor, Target::Panel(Focus::Editor));
         f.render_widget(block, r.editor);
         let dialect = self.dialect_of(self.tabs.active().id);
         let vim_on = self.keymap == Keymap::Vim;
@@ -187,6 +212,8 @@ impl App {
             }
             None => (inner, None),
         };
+        hits.push(text_area, Target::EditorText);
+        self.editor_text = text_area;
         let visual = tab.vim.visual_span(&tab.buffer);
         // The find bar's matches while it is open, else vim's (only those
         // on the lines the view is about to show).
@@ -283,6 +310,7 @@ impl App {
 
         if let (Some(a), Some(which)) = (r.bottom, self.vis.bottom) {
             let bottom_focused = self.focus == Focus::Bottom && !modal_open;
+            hits.push(a, Target::Panel(Focus::Bottom));
             match which {
                 BottomTab::Result => f.render_widget(
                     ResultPanel {
@@ -290,6 +318,7 @@ impl App {
                         theme,
                         focused: bottom_focused,
                         bindings: &self.bindings,
+                        hits: Some(&mut hits),
                     },
                     a,
                 ),
@@ -298,10 +327,17 @@ impl App {
                         state: &self.output,
                         focused: bottom_focused,
                         theme,
+                        hits: Some(&mut hits),
                     },
                     a,
                 ),
             }
+        }
+        // The dividers lie over the borders, in front of the panels; the
+        // dock's titles, on its top border, in front of the divider there.
+        push_dividers(&mut hits, &r);
+        if let (Some(a), Some(which)) = (r.bottom, self.vis.bottom) {
+            draw_bottom_titles(f, a, which, theme, &mut hits);
         }
 
         let connecting;
@@ -331,10 +367,95 @@ impl App {
                 bindings: &self.bindings,
             };
             let cursor = view.cursor(area);
+            hits.push(view.rect(area), Target::Modal);
+            for (i, rect) in view.items(area) {
+                hits.push(rect, Target::ModalItem(i));
+            }
             f.render_widget(view, area);
             if let Some(pos) = cursor {
                 f.set_cursor_position(pos);
             }
         }
+        self.hits = hits;
     }
+}
+
+/// Registers the movable dividers: the borders they lie on and, for the
+/// ones that are two borders side by side, the neighbour too.
+fn push_dividers(hits: &mut HitMap, r: &Rects) {
+    let d = r.dividers;
+    if let Some(left) = d.left {
+        hits.push(left, Target::Divider(Divider::Left));
+        // The editor's and the dock's left borders, right next to it.
+        let body_end = r.status.y;
+        let y = r.tabs_bar.y.saturating_add(1);
+        let rest = Rect::new(left.right(), y, 1, body_end.saturating_sub(y));
+        hits.push(rest, Target::Divider(Divider::Left));
+    }
+    if let Some(files) = d.files {
+        hits.push(files, Target::Divider(Divider::Files));
+        hits.push(
+            Rect::new(files.x, files.bottom(), files.width, 1),
+            Target::Divider(Divider::Files),
+        );
+    }
+    if let Some(bottom) = d.bottom {
+        hits.push(bottom, Target::Divider(Divider::Bottom));
+        if bottom.y > r.editor.y {
+            hits.push(
+                Rect::new(bottom.x, bottom.y - 1, bottom.width, 1),
+                Target::Divider(Divider::Bottom),
+            );
+        }
+    }
+}
+
+/// Narrowest dock that has room for its titles next to the panel's own.
+const BOTTOM_TITLES_MIN: u16 = 70;
+
+/// Draws the titles of the bottom dock's tabs (`Result │ Output`) on its
+/// top border, right-aligned, and registers them as mouse targets.
+fn draw_bottom_titles(
+    f: &mut Frame,
+    dock: Rect,
+    active: BottomTab,
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
+    if dock.width < BOTTOM_TITLES_MIN || dock.height == 0 {
+        return;
+    }
+    let tabs = [
+        (BottomTab::Result, tr(Msg::ResultTitleEmpty)),
+        (BottomTab::Output, tr(Msg::OutputTitle)),
+    ];
+    let sep = " │ ";
+    let total: usize = tabs.iter().map(|(_, t)| t.width()).sum::<usize>() + sep.width() + 2;
+    let Ok(total) = u16::try_from(total) else {
+        return;
+    };
+    // One border cell is left after the titles (the corner).
+    let mut x = dock.right().saturating_sub(total + 1);
+    let y = dock.y;
+    f.buffer_mut().set_string(x, y, " ", Style::default());
+    x += 1;
+    for (i, (tab, text)) in tabs.iter().enumerate() {
+        if i > 0 {
+            f.buffer_mut()
+                .set_string(x, y, sep, Style::default().fg(theme.dim));
+            x += sep.width() as u16;
+        }
+        let style = if *tab == active {
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.dim)
+        };
+        let w = text.width() as u16;
+        f.buffer_mut().set_string(x, y, text, style);
+        hits.push(Rect::new(x, y, w, 1), Target::BottomTab(*tab));
+        x += w;
+    }
+    f.buffer_mut().set_string(x, y, " ", Style::default());
 }
