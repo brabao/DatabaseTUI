@@ -71,8 +71,11 @@ pub struct PgSession {
     tracker: Tracker,
     /// Where a cancel goes: the session's own target and backend pid.
     side: Arc<Side>,
-    /// Set when a cancel was requested during the current statement, so a
+    /// Set when a cancel was requested for the current statement, so a
     /// `57014` is the user's cancel rather than a `statement_timeout`.
+    /// Cleared when the statement's cancel handle is made, and between
+    /// statements by metadata lookups (see [`net::side_cancel`]); never by
+    /// the statement itself.
     cancel_requested: Arc<AtomicBool>,
     /// Held while the `dbtui_explain` savepoint is being set up or undone:
     /// a cancel landing there would abort the user's transaction (see
@@ -857,6 +860,8 @@ impl PgSession {
     /// stays as it was. In an open one (or one that may be open), a
     /// savepoint keeps a failing lookup from aborting it.
     async fn meta_begin(&mut self) -> Result<bool, DbError> {
+        // Lookups run between statements, with no cancel handle live: only
+        // a stale request is dropped.
         self.cancel_requested.store(false, Ordering::SeqCst);
         match self.tracker.state() {
             TxState::Idle | TxState::Failed => Ok(false),
@@ -912,27 +917,29 @@ impl PgSession {
 }
 
 /// The cancel handle of the backend `side.pid`: `pg_cancel_backend` from a
-/// side connection, setting `requested` first. While `gate` is held the
+/// side connection, setting `requested` first. Making it clears
+/// `requested` (a new statement; see [`net::side_cancel`] for the flag's
+/// lifecycle): the session's statements only read it, so a request made
+/// before the driver's call starts still counts. While `gate` is held the
 /// request sends nothing ([`net::gated_side_cancel`]); the gate is looked
-/// at again once the side connection is open, just before sending, with
-/// `requested` stored again first (the session clears it when a statement
-/// starts, which can come after the request was made), so the handshake of
-/// [`net::SendGate`] holds for that look as well.
+/// at again once the side connection is open, just before sending (the
+/// gate may have been held again meanwhile, for the undo). `requested` was
+/// stored before either look and nothing clears it during the statement,
+/// so the handshake of [`net::SendGate`] holds for that look as well.
 fn cancel_handle(
     side: &Side,
     requested: &Arc<AtomicBool>,
     gate: &Arc<net::SendGate>,
 ) -> CancelHandle {
     let pid = side.pid;
-    let (again, gate_again) = (Arc::clone(requested), Arc::clone(gate));
+    let gate_again = Arc::clone(gate);
     net::gated_side_cancel(
         Arc::clone(&side.target),
         Arc::clone(requested),
         Arc::clone(gate),
         move |mut c: PgConnection| {
-            let (requested, gate) = (Arc::clone(&again), Arc::clone(&gate_again));
+            let gate = Arc::clone(&gate_again);
             async move {
-                requested.store(true, Ordering::SeqCst);
                 if !gate.is_held() {
                     sqlx::query("SELECT pg_cancel_backend($1)")
                         .bind(pid)
@@ -1072,7 +1079,6 @@ impl Session for PgSession {
         if client_copy(sql) {
             return Err(DbError::Refused(Msg::CopyClientUnsupported));
         }
-        self.cancel_requested.store(false, Ordering::SeqCst);
         let before = self.tracker.before(sql);
         match before {
             Before::Refuse => return Err(DbError::Refused(Msg::TxBlocksStatement)),
@@ -1120,7 +1126,8 @@ impl Session for PgSession {
         if net::several_statements(sql, Dialect::Postgres) {
             return Err(DbError::Unsupported(net::SEVERAL_STATEMENTS));
         }
-        self.cancel_requested.store(false, Ordering::SeqCst);
+        // `cancel_requested` is not cleared here: a request made before
+        // this call started is this statement's (see `cancel_handle`).
         let requested = Arc::clone(&self.cancel_requested);
         let gate = Arc::clone(&self.explain_gate);
         let mut steps = PgExplain {
@@ -1389,8 +1396,9 @@ mod tests {
         assert!(matches!(res, Err(DbError::CancelFailed(_))), "{res:?}");
     }
 
-    /// An EXPLAIN whose steps only record themselves; the cancel comes
-    /// during the step named `cancel_in`, from a real cancel handle to a
+    /// An EXPLAIN whose steps only record themselves (each yields, as a
+    /// round trip would); the cancel comes during the step named
+    /// `cancel_in` (see [`run_fake`]), from a real cancel handle to a
     /// backend nobody listens for (so a request sent fails as
     /// `CancelFailed`, and one held back completes `Ok`).
     struct FakeSteps {
@@ -1411,10 +1419,11 @@ mod tests {
             self.held.push(self.gate.is_held());
             if self.cancel_in == name {
                 self.cancel = Some(tokio::spawn(self.handle.start()));
-                // Lets the request look at the gate while the step runs.
-                for _ in 0..10 {
-                    tokio::task::yield_now().await;
-                }
+            }
+            // Lets a request look at the gate while the step runs, as a
+            // round trip to the server would.
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
             }
         }
     }
@@ -1446,61 +1455,150 @@ mod tests {
         }
     }
 
+    /// How a [`FakeSteps`] EXPLAIN went.
+    #[derive(Debug)]
+    struct Outcome {
+        res: Result<String, DbError>,
+        calls: Vec<&'static str>,
+        held: Vec<bool>,
+        ended_with: Option<Result<String, DbError>>,
+        /// Whether the request was sent (`None`: no request).
+        sent: Option<bool>,
+    }
+
+    /// Runs a [`FakeSteps`] EXPLAIN under a new cancel handle made from
+    /// `requested` and `gate`, as the worker does for each statement.
+    /// `cancel_in` names the step the cancel comes in, or `"before"`: the
+    /// request is started (its task spawned, not polled yet) before the
+    /// EXPLAIN is, as when it comes between the worker's last look at its
+    /// commands and the first poll of the driver's call.
+    async fn run_fake(
+        side: &Side,
+        requested: &Arc<AtomicBool>,
+        gate: &Arc<net::SendGate>,
+        cancel_in: &'static str,
+        begin_fails: bool,
+    ) -> Outcome {
+        let mut steps = FakeSteps {
+            handle: cancel_handle(side, requested, gate),
+            gate: Arc::clone(gate),
+            cancel_in,
+            begin_fails,
+            calls: Vec::new(),
+            held: Vec::new(),
+            ended_with: None,
+            cancel: None,
+        };
+        if cancel_in == "before" {
+            steps.cancel = Some(tokio::spawn(steps.handle.start()));
+        }
+        let res = gated_explain(&mut steps, gate, requested).await;
+        let sent = match steps.cancel.take() {
+            Some(c) => Some(matches!(c.await.unwrap(), Err(DbError::CancelFailed(_)))),
+            None => None,
+        };
+        assert!(!gate.is_held(), "released on the way out");
+        Outcome {
+            res,
+            calls: steps.calls,
+            held: steps.held,
+            ended_with: steps.ended_with,
+            sent,
+        }
+    }
+
+    /// [`run_fake`] with a new session's flag and gate.
+    async fn run_fresh(side: &Side, cancel_in: &'static str, begin_fails: bool) -> Outcome {
+        let requested = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new(net::SendGate::default());
+        run_fake(side, &requested, &gate, cancel_in, begin_fails).await
+    }
+
     #[tokio::test]
     async fn cancels_never_reach_the_explain_wrapper() {
         let side = unreachable_side();
-        let run = |cancel_in: &'static str, begin_fails: bool| {
-            let requested = Arc::new(AtomicBool::new(false));
-            let gate = Arc::new(net::SendGate::default());
-            let mut steps = FakeSteps {
-                handle: cancel_handle(&side, &requested, &gate),
-                gate: Arc::clone(&gate),
-                cancel_in,
-                begin_fails,
-                calls: Vec::new(),
-                held: Vec::new(),
-                ended_with: None,
-                cancel: None,
-            };
-            async move {
-                let res = gated_explain(&mut steps, &gate, &requested).await;
-                let sent = match steps.cancel.take() {
-                    Some(c) => Some(matches!(c.await.unwrap(), Err(DbError::CancelFailed(_)))),
-                    None => None,
-                };
-                assert!(!gate.is_held(), "released on the way out");
-                (res, steps.calls, steps.held, steps.ended_with, sent)
-            }
-        };
         let cancelled = || Err(DbError::Cancelled);
         // No cancel: the plan.
-        let (res, calls, held, _, sent) = run("", false).await;
-        assert_eq!(res, Ok("plan".into()));
-        assert_eq!(calls, ["begin", "statement", "end"]);
-        assert_eq!(held, [true, false, true]);
-        assert_eq!(sent, None);
+        let o = run_fresh(&side, "", false).await;
+        assert_eq!(o.res, Ok("plan".into()));
+        assert_eq!(o.calls, ["begin", "statement", "end"]);
+        assert_eq!(o.held, [true, false, true]);
+        assert_eq!(o.sent, None);
+        // Started before the EXPLAIN (its task first looks at the gate
+        // while the savepoint is set up): nothing is sent, the request is
+        // kept, and the statement is skipped.
+        let o = run_fresh(&side, "before", false).await;
+        assert_eq!(o.res, cancelled());
+        assert_eq!(o.calls, ["begin", "end"]);
+        assert_eq!(o.ended_with, Some(cancelled()));
+        assert_eq!(o.sent, Some(false));
         // During the savepoint: nothing is sent, and the statement is
         // skipped (also what a cancel coming while the backend sits idle
         // between the savepoint and the statement would have hit).
-        let (res, calls, _, ended, sent) = run("begin", false).await;
-        assert_eq!(res, cancelled());
-        assert_eq!(calls, ["begin", "end"]);
-        assert_eq!(ended, Some(cancelled()));
-        assert_eq!(sent, Some(false));
+        let o = run_fresh(&side, "begin", false).await;
+        assert_eq!(o.res, cancelled());
+        assert_eq!(o.calls, ["begin", "end"]);
+        assert_eq!(o.ended_with, Some(cancelled()));
+        assert_eq!(o.sent, Some(false));
         // During the statement: sent.
-        let (res, calls, _, ended, sent) = run("statement", false).await;
-        assert_eq!(res, cancelled());
-        assert_eq!(calls, ["begin", "statement", "end"]);
-        assert_eq!(ended, Some(Ok("plan".into())));
-        assert_eq!(sent, Some(true));
+        let o = run_fresh(&side, "statement", false).await;
+        assert_eq!(o.res, cancelled());
+        assert_eq!(o.calls, ["begin", "statement", "end"]);
+        assert_eq!(o.ended_with, Some(Ok("plan".into())));
+        assert_eq!(o.sent, Some(true));
         // During the undo: nothing is sent; the plan is dropped.
-        let (res, calls, _, _, sent) = run("end", false).await;
-        assert_eq!(res, cancelled());
-        assert_eq!(calls, ["begin", "statement", "end"]);
-        assert_eq!(sent, Some(false));
+        let o = run_fresh(&side, "end", false).await;
+        assert_eq!(o.res, cancelled());
+        assert_eq!(o.calls, ["begin", "statement", "end"]);
+        assert_eq!(o.sent, Some(false));
         // The wrapper refused: its error, and the gate is released.
-        let (res, calls, _, _, _) = run("", true).await;
-        assert!(matches!(res, Err(DbError::Query { .. })), "{res:?}");
-        assert_eq!(calls, ["begin"]);
+        let o = run_fresh(&side, "", true).await;
+        assert!(matches!(o.res, Err(DbError::Query { .. })), "{:?}", o.res);
+        assert_eq!(o.calls, ["begin"]);
+    }
+
+    /// A Cancel (or a rerun) that comes after the worker's last look at
+    /// its commands but before the driver's call is first polled: the
+    /// request's task is spawned, then the EXPLAIN starts and holds the
+    /// gate before the task first runs (one thread: the task runs only
+    /// when the savepoint yields). The request must not be lost: the
+    /// EXPLAIN statement (an ANALYZE, say) does not run, and nothing is
+    /// sent, so the user's transaction stays Open (the undo goes back to
+    /// the savepoint only).
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_cancel_made_before_the_explain_starts_is_kept() {
+        let side = unreachable_side();
+        let o = run_fresh(&side, "before", false).await;
+        assert_eq!(o.res, Err(DbError::Cancelled));
+        assert!(!o.calls.contains(&"statement"), "{:?}", o.calls);
+        assert_eq!(o.held, [true, true], "savepoint and undo under the gate");
+        // The undo was told of the cancel, and no signal left: nothing
+        // reached the server to abort the transaction.
+        assert_eq!(o.ended_with, Some(Err(DbError::Cancelled)));
+        assert_eq!(o.sent, Some(false));
+    }
+
+    /// A request of a statement that already finished (its task
+    /// completed, as the worker's settle waits for) does not cancel the
+    /// next statement: the next statement's handle starts afresh.
+    #[tokio::test]
+    async fn a_previous_statements_cancel_does_not_cancel_the_next() {
+        let side = unreachable_side();
+        let requested = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new(net::SendGate::default());
+        // The previous statement: cancelled (the request is sent, and
+        // fails here), then settled.
+        let previous = cancel_handle(&side, &requested, &gate);
+        let res = previous.cancel().await;
+        assert!(matches!(res, Err(DbError::CancelFailed(_))), "{res:?}");
+        assert!(requested.load(Ordering::SeqCst));
+        // The next one runs to its plan.
+        let o = run_fake(&side, &requested, &gate, "", false).await;
+        assert_eq!(o.res, Ok("plan".into()));
+        assert_eq!(o.calls, ["begin", "statement", "end"]);
+        // Its own request still counts.
+        let o = run_fake(&side, &requested, &gate, "before", false).await;
+        assert_eq!(o.res, Err(DbError::Cancelled));
+        assert_eq!(o.calls, ["begin", "end"]);
     }
 }

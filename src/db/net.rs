@@ -191,6 +191,23 @@ where
 /// session can tell its user's cancel from the server's own) and runs
 /// `action` on the side connection, which takes it and closes it. The
 /// handle puts no time limit on the request: the worker bounds it.
+///
+/// Making the handle clears `requested`; nothing else in a statement does.
+/// The lifecycle of the flag:
+/// - the worker makes one handle per statement, right before running it,
+///   and only after every request of the previous statement completed
+///   (`Cancels::settle`), so no request of an earlier statement can set
+///   the flag afterwards, and clearing it here drops only such stale
+///   requests;
+/// - a request through this handle sets it, possibly before the driver's
+///   call is first polled; the driver's statement (`execute`, `explain`)
+///   only reads it, so such a request is never lost;
+/// - session commands and metadata lookups the worker serves between
+///   statements may clear it as well (no handle is live then), so a stale
+///   request cannot turn their own interruption into a user's cancel.
+///
+/// A caller that keeps one handle across statements makes earlier
+/// requests count for later statements: make a new one per statement.
 pub fn side_cancel<C, A, Fut>(
     target: Arc<ConnectTarget>,
     requested: Arc<AtomicBool>,
@@ -204,7 +221,8 @@ where
     gated_side_cancel(target, requested, Arc::new(SendGate::default()), action)
 }
 
-/// [`side_cancel`] behind `gate`: a request made while the gate is held
+/// [`side_cancel`] (making it clears `requested` likewise) behind `gate`:
+/// a request made while the gate is held
 /// opens no side connection and sends nothing. It stays recorded in
 /// `requested` (set before the gate is looked at), and completes `Ok` once
 /// the gate is released, so the worker's cancel deadline still runs while
@@ -222,6 +240,9 @@ where
     A: Fn(C) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<(), sqlx::Error>> + Send + 'static,
 {
+    // A new statement: a request of an earlier one no longer counts (see
+    // `side_cancel`).
+    requested.store(false, Ordering::SeqCst);
     let action = Arc::new(action);
     CancelHandle::new(move || {
         // Before the gate is looked at (see `SendGate`).
