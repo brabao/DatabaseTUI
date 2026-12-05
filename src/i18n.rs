@@ -168,6 +168,16 @@ pub enum Msg {
     KeyFocusCycle,
     /// Key help: move focus.
     KeyFocusMove,
+    /// Key help: move the divider left.
+    KeyResizeLeft,
+    /// Key help: move the divider right.
+    KeyResizeRight,
+    /// Key help: move the divider up.
+    KeyResizeUp,
+    /// Key help: move the divider down.
+    KeyResizeDown,
+    /// Key help: reset the panel sizes.
+    KeyResetLayout,
     /// Palette: focus the next panel.
     KeyFocusNext,
     /// Palette: focus the previous panel.
@@ -1234,6 +1244,16 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::KeyFullscreen) => "Editor em tela cheia",
         (Locale::En, Msg::KeyFocusCycle) => "Cycle focus (outside editor)",
         (Locale::PtBr, Msg::KeyFocusCycle) => "Mudar foco (fora do editor)",
+        (Locale::En, Msg::KeyResizeLeft) => "Move divider left",
+        (Locale::PtBr, Msg::KeyResizeLeft) => "Mover divisória para a esquerda",
+        (Locale::En, Msg::KeyResizeRight) => "Move divider right",
+        (Locale::PtBr, Msg::KeyResizeRight) => "Mover divisória para a direita",
+        (Locale::En, Msg::KeyResizeUp) => "Move divider up",
+        (Locale::PtBr, Msg::KeyResizeUp) => "Mover divisória para cima",
+        (Locale::En, Msg::KeyResizeDown) => "Move divider down",
+        (Locale::PtBr, Msg::KeyResizeDown) => "Mover divisória para baixo",
+        (Locale::En, Msg::KeyResetLayout) => "Reset panel sizes",
+        (Locale::PtBr, Msg::KeyResetLayout) => "Restaurar tamanhos dos painéis",
         (Locale::En, Msg::KeyFocusMove) => "Move focus",
         (Locale::PtBr, Msg::KeyFocusMove) => "Mover foco",
         (Locale::En, Msg::KeyFocusNext) => "Focus next panel",

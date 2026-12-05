@@ -79,6 +79,16 @@ pub enum Action {
     FocusUp,
     /// Move focus to the panel below.
     FocusDown,
+    /// Move the left column's divider to the left.
+    ResizeLeft,
+    /// Move the left column's divider to the right.
+    ResizeRight,
+    /// Move the nearest horizontal divider up.
+    ResizeUp,
+    /// Move the nearest horizontal divider down.
+    ResizeDown,
+    /// Restore the default panel sizes (palette only).
+    ResetLayout,
     /// Give focus back to the editor.
     BackToEditor,
     /// Output: switch the history filter.
@@ -195,6 +205,11 @@ impl Action {
         Action::FocusRight,
         Action::FocusUp,
         Action::FocusDown,
+        Action::ResizeLeft,
+        Action::ResizeRight,
+        Action::ResizeUp,
+        Action::ResizeDown,
+        Action::ResetLayout,
         Action::BackToEditor,
         Action::OutputFilter,
         Action::OutputSearch,
@@ -239,6 +254,7 @@ impl Action {
 
     /// Actions with no shortcut, reached from the command palette only.
     pub const PALETTE_ONLY: &'static [Action] = &[
+        Action::ResetLayout,
         Action::ToggleKeymap,
         Action::ToggleTxMode,
         Action::ReloadSnippets,
@@ -287,6 +303,11 @@ impl Action {
             Action::FocusRight => Msg::KeyFocusRight,
             Action::FocusUp => Msg::KeyFocusUp,
             Action::FocusDown => Msg::KeyFocusDown,
+            Action::ResizeLeft => Msg::KeyResizeLeft,
+            Action::ResizeRight => Msg::KeyResizeRight,
+            Action::ResizeUp => Msg::KeyResizeUp,
+            Action::ResizeDown => Msg::KeyResizeDown,
+            Action::ResetLayout => Msg::KeyResetLayout,
             Action::BackToEditor => Msg::KeyBackToEditor,
             Action::OutputFilter => Msg::KeyOutputFilter,
             Action::OutputSearch => Msg::KeyOutputSearch,
@@ -360,6 +381,11 @@ impl Action {
             Action::FocusRight => "focus_right",
             Action::FocusUp => "focus_up",
             Action::FocusDown => "focus_down",
+            Action::ResizeLeft => "resize_left",
+            Action::ResizeRight => "resize_right",
+            Action::ResizeUp => "resize_up",
+            Action::ResizeDown => "resize_down",
+            Action::ResetLayout => "reset_layout",
             Action::BackToEditor => "back_to_editor",
             Action::OutputFilter => "filter",
             Action::OutputSearch => "search",
@@ -804,6 +830,9 @@ const fn ctrl(code: KeyCode) -> Chord {
 const fn alt(code: KeyCode) -> Chord {
     Chord::new(code, ALT)
 }
+const fn alt_shift(code: KeyCode) -> Chord {
+    Chord::new(code, ALT.union(KeyModifiers::SHIFT))
+}
 const fn bind(action: Action, chords: &'static [Chord], scope: Scope) -> DefaultBinding {
     DefaultBinding {
         action,
@@ -957,6 +986,22 @@ pub const DEFAULT_BINDINGS: &[DefaultBinding] = &[
     bind(Action::FocusRight, &[alt(KeyCode::Right)], Scope::Global),
     bind(Action::FocusUp, &[alt(KeyCode::Up)], Scope::Global),
     bind(Action::FocusDown, &[alt(KeyCode::Down)], Scope::Global),
+    bind(
+        Action::ResizeLeft,
+        &[alt_shift(KeyCode::Left)],
+        Scope::Global,
+    ),
+    bind(
+        Action::ResizeRight,
+        &[alt_shift(KeyCode::Right)],
+        Scope::Global,
+    ),
+    bind(Action::ResizeUp, &[alt_shift(KeyCode::Up)], Scope::Global),
+    bind(
+        Action::ResizeDown,
+        &[alt_shift(KeyCode::Down)],
+        Scope::Global,
+    ),
     // With vim, `Esc` in a panel cancels what is pending and keeps the
     // focus there.
     standard_only(bind(
@@ -1937,6 +1982,11 @@ mod tests {
             | Action::FocusRight
             | Action::FocusUp
             | Action::FocusDown
+            | Action::ResizeLeft
+            | Action::ResizeRight
+            | Action::ResizeUp
+            | Action::ResizeDown
+            | Action::ResetLayout
             | Action::BackToEditor
             | Action::OutputFilter
             | Action::OutputSearch
@@ -2720,7 +2770,12 @@ mod tests {
         assert!(!alt_left.matches(&ev(KeyCode::Left, alt | shift)));
         assert!(chord(KeyCode::Left, alt | shift).matches(&ev(KeyCode::Left, alt | shift)));
         assert!(!alt_left.same_key(&chord(KeyCode::Left, alt | shift)));
-        assert_eq!(action_for(&ev(KeyCode::Left, alt | shift), ed), None);
+        // `Alt+Shift+←` resizes; it is not the focus move.
+        assert_eq!(
+            action_for(&ev(KeyCode::Left, alt | shift), ed),
+            Some(Action::ResizeLeft)
+        );
+        assert_eq!(action_for(&ev(KeyCode::Left, shift), ed), None);
         assert_eq!(
             action_for(&ev(KeyCode::Left, alt), ed),
             Some(Action::FocusLeft)

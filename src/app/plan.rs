@@ -83,7 +83,9 @@ impl App {
 
     /// Plan: moves the cursor of the plan shown (or scrolls its raw text).
     pub(super) fn plan_nav(&mut self, n: NavInput) {
-        let area = compute(self.area, &self.vis).bottom.unwrap_or_default();
+        let area = compute(self.area, &self.vis, &self.sizes)
+            .bottom
+            .unwrap_or_default();
         let tab = self.tabs.active_mut();
         let strip = usize::from(tab.results.len() > 1);
         let inner = usize::from(area.height).saturating_sub(2 + strip);

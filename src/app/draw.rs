@@ -66,7 +66,7 @@ impl App {
         self.sync_ssh_prompts();
         let area = f.area();
         self.area = area;
-        let r = compute(area, &self.vis);
+        let r = compute(area, &self.vis, &self.sizes);
         if r.too_small {
             render_too_small(f);
             return;
