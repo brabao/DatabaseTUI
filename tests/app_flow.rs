@@ -680,6 +680,24 @@ fn theme_warnings_reach_the_status_bar() {
 }
 
 #[test]
+fn theme_and_keys_warnings_are_kept_in_output() {
+    let mut t = TestApp::with_settings(|s| {
+        s.theme = Some("keyword = \"azul\"".parse::<toml::Table>().unwrap().into());
+        let table: toml::Table = "[keys]\nrun = \"Ctrl+Nope\"".parse().unwrap();
+        s.keys = databasetui::config::keys::KeySettings::from_value(&table["keys"]);
+    });
+    let has = |a: &databasetui::app::App, what: &str| {
+        a.output()
+            .entries
+            .iter()
+            .any(|e| e.status == RunStatus::Warning && e.sql.contains(what))
+    };
+    t.pump_until("both warnings in Output", TIMEOUT, |a| {
+        has(a, "keyword") && has(a, "Nope")
+    });
+}
+
+#[test]
 fn startup_problems_are_all_shown() {
     let t = TestApp::with_connections_toml("this is [not valid toml");
     let t = t.restart(|p| {

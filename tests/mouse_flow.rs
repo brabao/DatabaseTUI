@@ -213,6 +213,27 @@ fn bottom_and_result_tabs() {
     assert_eq!(t.app.tabs().active().results.active_index(), 1);
 }
 
+#[test]
+fn result_tab_click_focuses_the_dock() {
+    let mut t = app();
+    t.click(60, 10);
+    t.pick_connection();
+    t.type_str("select 1; select 2;");
+    t.key(KeyCode::Char('a'), CTRL);
+    t.plain(KeyCode::F(5));
+    t.pump_until("both results", TIMEOUT, |a| {
+        a.tabs().active().running.is_none() && a.tabs().active().results.len() == 2
+    });
+    t.screen();
+    // Focus is elsewhere; a click on the first result tab shows it and
+    // moves focus to the dock.
+    assert_ne!(t.app.focus(), Focus::Bottom);
+    let (x, y) = t.find_on_screen("#1");
+    t.click(x, y);
+    assert_eq!(t.app.tabs().active().results.active_index(), 0);
+    assert_eq!(t.app.focus(), Focus::Bottom);
+}
+
 fn files_app() -> TestApp {
     let mut t = TestApp::new().restart(|p| {
         std::fs::create_dir(p.workspace_dir.join("zdir")).unwrap();

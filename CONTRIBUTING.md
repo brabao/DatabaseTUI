@@ -20,9 +20,11 @@ Thanks for your interest! This guide covers the basics.
 cargo fmt
 cargo clippy --all-targets -- -D warnings
 cargo test
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+cargo +1.94 check --all-targets --locked
 ```
 
-All three must be clean. Update `CHANGELOG.md` under `[Unreleased]`.
+All of them must be clean. Update `CHANGELOG.md` under `[Unreleased]`.
 
 ## Integration tests
 
@@ -141,8 +143,8 @@ We use [Conventional Commits](https://www.conventionalcommits.org/): `feat:`,
 1. Fork the repository and create a branch.
 2. Make focused commits with tests.
 3. Open a pull request and fill in the template.
-4. CI (fmt, clippy, tests on Linux and macOS, rustdoc, the integration tests,
-   cargo-deny, and the installer test with shellcheck) must pass.
+4. CI (fmt, clippy, tests on Linux and macOS, the MSRV 1.94 check, rustdoc, the
+   integration tests, cargo-deny, and the installer test with shellcheck) must pass.
 
 ## Adding a database driver
 

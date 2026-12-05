@@ -1528,7 +1528,7 @@ e qualquer outro valor, inglês.
 
 | Caminho | Conteúdo |
 |---|---|
-| `~/.config/databasetui/config.toml` | configurações (`language`, `clipboard`, `keymap`, `connect_timeout_secs`, `[editor]`, `[completion]`, `[format]`, `[theme]`) |
+| `~/.config/databasetui/config.toml` | configurações (`language`, `clipboard`, `keymap`, `connect_timeout_secs`, `[editor]`, `[completion]`, `[format]`, `[theme]`, `[keys]`, `mouse`) |
 | `~/.config/databasetui/snippets.toml` | seus snippets (opcional; veja [Autocomplete e snippets](#autocomplete-e-snippets)) |
 | `~/.config/databasetui/connections.toml` | conexões salvas (nunca contém senhas; elas vão para o keyring do sistema) |
 | `~/.local/share/databasetui/workspace/` | seus arquivos SQL (e seus `.editorconfig`) |

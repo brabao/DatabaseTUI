@@ -306,7 +306,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   through `db::net`.
 - A tab connecting through an SSH tunnel shows its progress (`SSH …` per hop, then the
   database) and `F9` abandons it; `Esc` keeps its editing meaning.
-- A known_hosts line that names the host with a key dbtui cannot use (`ssh-dss`, FIDO) counts
+- A known_hosts line that names the host with a key databasetui cannot use (`ssh-dss`, FIDO) counts
   as a different key, so the host key is reported as changed.
 - The connection form grows the SSH fields and the Result title shows a running state.
 - Metadata: the cache has a generation per connection and database (a reply that arrives
@@ -351,7 +351,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Result title reads `500+ rows` like the Output, keeps the `+` after `F9` stops a
   paged result, and no longer shows `0 ms` while the time is unknown.
 - SQLite paths in the connection form expand a leading `~` and are made absolute.
-- Saving a file deleted outside dbtui recreates it; saves keep the file's permissions
+- Saving a file deleted outside databasetui recreates it; saves keep the file's permissions
   and never write through a leftover temporary file.
 - Metadata errors in the Databases tree are localized.
 - A paged query recorded in the Output at its first page is updated with its final
