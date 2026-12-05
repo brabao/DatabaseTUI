@@ -121,3 +121,62 @@ fn sizes_survive_restart() {
     });
     assert_eq!(*t.app.panel_sizes(), PanelSizes::default());
 }
+
+/// The drawn rects of the app at 80x24.
+fn rects_80(t: &TestApp) -> databasetui::app::layout::Rects {
+    compute(
+        ratatui::layout::Rect::new(0, 0, 80, 24),
+        t.app.visibility(),
+        t.app.panel_sizes(),
+    )
+}
+
+#[test]
+fn resize_stops_at_the_limits_at_80x24() {
+    let mut t = TestApp::new();
+    t.screen_sized(80, 24);
+    // Editor focus: the column goes down to 16 and up to leave 40.
+    for _ in 0..40 {
+        resize(&mut t, KeyCode::Left);
+    }
+    assert_eq!(rects_80(&t).files.unwrap().width, 16);
+    for _ in 0..40 {
+        resize(&mut t, KeyCode::Right);
+    }
+    assert_eq!(rects_80(&t).files.unwrap().width, 80 - 40);
+    // Files focus: Up/Down stop at the minimum height of either tree.
+    t.plain(KeyCode::F(1));
+    for _ in 0..40 {
+        resize(&mut t, KeyCode::Up);
+    }
+    assert_eq!(rects_80(&t).files.unwrap().height, 3);
+    for _ in 0..40 {
+        resize(&mut t, KeyCode::Down);
+    }
+    assert_eq!(rects_80(&t).databases.unwrap().height, 3);
+    // Bottom focus: the dock stops at its minimum and at the editor's.
+    t.plain(KeyCode::F(3));
+    for _ in 0..40 {
+        resize(&mut t, KeyCode::Down);
+    }
+    assert_eq!(rects_80(&t).bottom.unwrap().height, 5);
+    for _ in 0..40 {
+        resize(&mut t, KeyCode::Up);
+    }
+    assert_eq!(rects_80(&t).editor.height, 3);
+}
+
+#[test]
+fn resize_up_down_with_databases_hidden_is_a_noop() {
+    let mut t = app();
+    // The first F2 focuses Databases, the second hides it.
+    t.plain(KeyCode::F(2));
+    t.plain(KeyCode::F(2));
+    assert!(rects(&t).databases.is_none());
+    t.plain(KeyCode::F(1));
+    assert_eq!(t.app.focus(), Focus::Files);
+    let before = *t.app.panel_sizes();
+    resize(&mut t, KeyCode::Up);
+    resize(&mut t, KeyCode::Down);
+    assert_eq!(*t.app.panel_sizes(), before);
+}

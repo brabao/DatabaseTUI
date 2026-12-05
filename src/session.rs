@@ -149,7 +149,7 @@ mod tests {
                 bottom: Some("output".into()),
                 fullscreen: false,
                 sizes: Some(PanelSizes {
-                    left_pct: 30,
+                    left_pct: Some(30),
                     files_pct: 50,
                     bottom_pct: 25,
                 }),
@@ -182,6 +182,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("session.toml");
         let s = sample();
+        std::fs::write(&path, to_toml(&s)).unwrap();
+        assert_eq!(load(&path).unwrap(), Some(s));
+    }
+
+    #[test]
+    fn left_pct_is_optional() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.toml");
+        // A hand-written 22 is a user choice, not the default rule.
+        std::fs::write(&path, "version = 1\n[panels]\nfiles = true\ndatabases = true\n[panels.sizes]\nleft_pct = 22\n").unwrap();
+        let s = load(&path).unwrap().unwrap();
+        assert_eq!(s.panels.sizes.unwrap().left_pct, Some(22));
+        // The default rule is not written.
+        let mut s = sample();
+        s.panels.sizes = Some(PanelSizes::default());
+        assert!(!to_toml(&s).contains("left_pct"));
         std::fs::write(&path, to_toml(&s)).unwrap();
         assert_eq!(load(&path).unwrap(), Some(s));
     }

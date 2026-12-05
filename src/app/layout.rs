@@ -188,15 +188,16 @@ pub enum Divider {
 /// space so they follow the terminal size. The stored value is never
 /// changed by the limits; only the drawn size is limited.
 ///
-/// The left column keeps today's rule at the default percentage (24 to 40
-/// columns). Any other percentage is a user choice and may go from
-/// 16 columns up to leaving 40 columns for the editor, so a stored
-/// `left_pct` equal to the default always draws the default clamp.
+/// The left column keeps today's rule while `left_pct` is `None` (22% of
+/// the width, clamped to 24 to 40 columns). `Some(p)` is a user choice and
+/// may go from 16 columns up to leaving 40 columns for the editor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PanelSizes {
-    /// Width of the left column, in percent of the terminal width.
-    pub left_pct: u16,
+    /// Width of the left column, in percent of the terminal width; `None`
+    /// is the default rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_pct: Option<u16>,
     /// Height of Files (when Databases is shown too), in percent of the body.
     pub files_pct: u16,
     /// Height of the bottom dock, in percent of the body.
@@ -206,7 +207,7 @@ pub struct PanelSizes {
 impl Default for PanelSizes {
     fn default() -> Self {
         PanelSizes {
-            left_pct: DEFAULT_LEFT_PCT,
+            left_pct: None,
             files_pct: DEFAULT_FILES_PCT,
             bottom_pct: DEFAULT_BOTTOM_PCT,
         }
@@ -214,10 +215,9 @@ impl Default for PanelSizes {
 }
 
 /// The percentage (0 to 100) whose `pct(total, p)` is closest to `cells`,
-/// the smallest on a tie, skipping `skip`.
-fn pct_for(total: u16, cells: u16, skip: Option<u16>) -> u16 {
+/// the smallest on a tie.
+fn pct_for(total: u16, cells: u16) -> u16 {
     (0..=100u16)
-        .filter(|p| Some(*p) != skip)
         .min_by_key(|p| (i32::from(pct(total, u32::from(*p))) - i32::from(cells)).abs())
         .unwrap_or(0)
 }
@@ -265,7 +265,7 @@ impl PanelSizes {
     pub fn reset(&mut self, d: Divider) {
         let def = PanelSizes::default();
         match d {
-            Divider::Left => self.left_pct = def.left_pct,
+            Divider::Left => self.left_pct = None,
             Divider::Files => self.files_pct = def.files_pct,
             Divider::Bottom => self.bottom_pct = def.bottom_pct,
         }
@@ -321,19 +321,15 @@ impl PanelSizes {
             Divider::Left => {
                 let cells =
                     cells.clamp(MIN_LEFT, area.width.saturating_sub(MIN_RIGHT).max(MIN_LEFT));
-                let default_draws = left_default_width(area.width);
-                // The default percentage always draws the default clamp:
-                // another size must not land on it.
-                let skip = (cells != default_draws).then_some(DEFAULT_LEFT_PCT);
-                self.left_pct = pct_for(area.width, cells, skip);
+                self.left_pct = Some(pct_for(area.width, cells));
             }
             Divider::Files => {
                 let cells = cells.clamp(MIN_TREE, body_h.saturating_sub(MIN_TREE).max(MIN_TREE));
-                self.files_pct = pct_for(body_h, cells, None);
+                self.files_pct = pct_for(body_h, cells);
             }
             Divider::Bottom => {
                 let max = body_h.saturating_sub(1 + MIN_EDITOR).max(MIN_BOTTOM);
-                self.bottom_pct = pct_for(body_h, cells.clamp(MIN_BOTTOM, max), None);
+                self.bottom_pct = pct_for(body_h, cells.clamp(MIN_BOTTOM, max));
             }
         }
     }
@@ -366,11 +362,10 @@ pub fn compute(area: Rect, v: &Visibility, sizes: &PanelSizes) -> Rects {
 
     let left_visible = !v.fullscreen && (v.files || v.databases);
     let left_w = if left_visible {
-        if sizes.left_pct == DEFAULT_LEFT_PCT {
-            left_default_width(area.width)
-        } else {
-            let width = pct(area.width, u32::from(sizes.left_pct.min(100)));
-            width.clamp(MIN_LEFT, area.width.saturating_sub(MIN_RIGHT).max(MIN_LEFT))
+        match sizes.left_pct {
+            None => left_default_width(area.width),
+            Some(p) => pct(area.width, u32::from(p.min(100)))
+                .clamp(MIN_LEFT, area.width.saturating_sub(MIN_RIGHT).max(MIN_LEFT)),
         }
     } else {
         0
@@ -708,7 +703,7 @@ mod tests {
         let v = Visibility::default();
         for pct in [0, 100] {
             let sizes = PanelSizes {
-                left_pct: pct,
+                left_pct: Some(pct),
                 files_pct: pct,
                 bottom_pct: pct,
             };
@@ -727,11 +722,11 @@ mod tests {
             assert!(b.height >= MIN_BOTTOM, "{pct}: {b:?}");
             assert!(r.editor.height >= MIN_EDITOR, "{pct}: {:?}", r.editor);
             // The stored value is untouched.
-            assert_eq!(sizes.left_pct, pct);
+            assert_eq!(sizes.left_pct, Some(pct));
         }
         // The extremes are reachable.
         let lo = PanelSizes {
-            left_pct: 0,
+            left_pct: Some(0),
             ..PanelSizes::default()
         };
         assert_eq!(
@@ -739,7 +734,7 @@ mod tests {
             16
         );
         let hi = PanelSizes {
-            left_pct: 100,
+            left_pct: Some(100),
             ..PanelSizes::default()
         };
         assert_eq!(
@@ -747,7 +742,7 @@ mod tests {
             40
         );
         let wide = PanelSizes {
-            left_pct: 40,
+            left_pct: Some(40),
             ..PanelSizes::default()
         };
         assert_eq!(
@@ -794,11 +789,14 @@ mod tests {
         let height = |s: &PanelSizes| compute(area, &v, s).files.expect("files").height;
         let bottom = |s: &PanelSizes| compute(area, &v, s).bottom.expect("bottom").height;
         assert_eq!(width(&s), 26);
+        assert_eq!(s.left_pct, None);
         s.nudge(Divider::Left, 2, area, &v);
         assert_eq!(width(&s), 28);
+        assert!(s.left_pct.is_some());
         s.nudge(Divider::Left, -2, area, &v);
         assert_eq!(width(&s), 26);
-        // Back at the default percentage, or at least drawing the same.
+        // A nudge is a user choice even when it draws the default width.
+        assert_eq!(s.left_pct, Some(22));
         for _ in 0..30 {
             s.nudge(Divider::Left, -2, area, &v);
         }
@@ -842,7 +840,10 @@ mod tests {
         let mut s = PanelSizes::default();
         s.nudge(Divider::Files, 1, area, &hid);
         assert_eq!(s, PanelSizes::default());
+        s.nudge(Divider::Left, 2, area, &v);
+        assert!(s.left_pct.is_some());
         s.reset(Divider::Left);
+        assert_eq!(s.left_pct, None);
         assert_eq!(s, PanelSizes::default());
     }
 
