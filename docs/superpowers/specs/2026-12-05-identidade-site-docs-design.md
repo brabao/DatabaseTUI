@@ -11,9 +11,11 @@ próprio, um site em `https://brabao.github.io/DatabaseTUI/` e uma documentaçã
 organizada por assunto. Hoje tudo está em um README enorme, que ninguém lê
 inteiro: nem pessoas nem IAs.
 
-**Público:** desenvolvedores. **Mensagem:** o cliente de banco de dados de
-terminal mais completo que existe ("o fluxo do DataGrip no seu terminal"). O
-site deve mostrar, com um visual extremamente moderno e futurista, cada
+**Público:** desenvolvedores. **Mensagem:** uma IDE SQL completa no terminal.
+Frase principal: **"A complete SQL IDE for your terminal."** (em português:
+"Uma IDE SQL completa no seu terminal."), seguida de "PostgreSQL, MySQL,
+MariaDB and SQLite — with autocomplete, EXPLAIN plans, SSH tunnels and vim
+mode." O site deve mostrar, com um visual extremamente moderno e futurista, cada
 funcionalidade em detalhe, com muitos prints, vídeos e GIFs.
 
 **README para IAs:** o README fica enxuto e aponta, por links relativos, para
@@ -49,8 +51,13 @@ Não-objetivos:
 
 Anti-objetivos (falha mesmo que funcione):
 
-- **Comparação com outras ferramentas.** Nenhuma ferramenta concorrente é
-  citada ou comparada, em lugar nenhum (decisão do usuário).
+- **Comparação com outras ferramentas.** Nenhuma outra ferramenta é citada ou
+  comparada em texto público (decisão do usuário), nem por superlativos que
+  não se provam ("o mais completo que existe"). O DataGrip foi a inspiração
+  inicial, não é concorrente: "DataGrip-like" e afins saem do site, dos
+  READMEs, da documentação e da `description` do `Cargo.toml` (a mensagem do
+  commit da v0.1.0 e o `CHANGELOG.md` ficam como estão). Comentários internos
+  do código que citam o DataGrip como referência de design ficam.
 - **Prometer o que o programa não faz.** Toda afirmação do site e da
   documentação vem do README atual ou do código. Nada de Windows como
   plataforma suportada (não há binário; SSH não existe lá). O que não foi
