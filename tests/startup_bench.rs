@@ -248,9 +248,34 @@ impl PtyChild {
         self.scanned = at;
     }
 
+    /// Writes to the terminal's input, retrying while the non-blocking
+    /// master is full.
     fn write(&mut self, bytes: &[u8]) {
         let mut f = std::fs::File::from(self.master.try_clone().unwrap());
-        f.write_all(bytes).unwrap();
+        let mut rest = bytes;
+        let give_up = Instant::now() + Duration::from_secs(5);
+        while !rest.is_empty() {
+            match f.write(rest) {
+                Ok(n) => rest = &rest[n..],
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    assert!(Instant::now() < give_up, "terminal input stayed full");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => panic!("writing to the terminal: {e}"),
+            }
+        }
+    }
+
+    /// Where `text` first appears in the output.
+    fn find(&self, text: &str) -> Option<usize> {
+        self.output
+            .windows(text.len())
+            .position(|w| w == text.as_bytes())
     }
 
     fn contains(&self, text: &str) -> bool {
@@ -397,18 +422,38 @@ fn first_frame_under_budget() {
 #[test]
 #[ignore = "startup benchmark: run in release with --ignored"]
 fn silent_terminal_still_opens() {
+    /// A terminal that never answers must not delay the first frame: the
+    /// keyboard query (and its 2 s wait) comes after it.
+    const SOON: Duration = Duration::from_millis(500);
     let empty = tempfile::tempdir().unwrap();
-    // Nothing answers: no reply to any query. The app must still be up
-    // after crossterm's 2 s wait for the keyboard query has run out.
-    let (frame, queries) = run_once(
-        empty.path(),
-        EMPTY_TITLE,
-        false,
-        Duration::from_millis(2_500),
-    );
+    let start = Instant::now();
+    // Nothing answers: no reply to any query.
+    let mut child = PtyChild::spawn(empty.path(), false);
+    let Some(frame) = child.first_frame(start, EMPTY_TITLE) else {
+        let tail = String::from_utf8_lossy(&child.output);
+        panic!(
+            "no first frame (queries: {}); output: {tail:?}",
+            child.queries()
+        );
+    };
     println!(
-        "silent terminal: first frame in {:.1} ms (queries: {queries})",
-        ms(frame)
+        "silent terminal: first frame in {:.1} ms (queries: {})",
+        ms(frame),
+        child.queries()
     );
-    assert!(frame < FIRST_FRAME_DEADLINE);
+    assert!(frame < SOON, "first frame after {frame:?}");
+    // The keyboard query is sent, and after the frame.
+    let until = Instant::now() + Duration::from_secs(1);
+    while child.find("\x1b[?u").is_none() && Instant::now() < until {
+        child.pump(Duration::from_millis(5));
+    }
+    let query = child.find("\x1b[?u").expect("the keyboard query was sent");
+    let drawn = child.find(STATUS_TEXT).expect("the frame was drawn");
+    assert!(drawn < query, "the query came before the first frame");
+    // Typed while crossterm still waits for the answer: must not be lost.
+    let status = child.quit();
+    assert!(
+        status.is_some_and(|s| s.success()),
+        "Ctrl+Q typed during the wait was lost: {status:?}"
+    );
 }
