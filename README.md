@@ -74,17 +74,20 @@ curl -fsSL https://github.com/brabao/DatabaseTUI/releases/latest/download/instal
 
 - `--to DIR` (or `DATABASETUI_INSTALL_DIR=DIR`) installs somewhere else; the directory is
   created if needed. `--version vX.Y.Z` picks a release; `--help` lists everything.
-- It downloads only over HTTPS, never uses `sudo` and writes nothing outside that
-  directory. If the directory is not in your `PATH`, it prints the line to add.
+- It needs `curl` and downloads only over HTTPS (a redirect to plain HTTP is refused),
+  never uses `sudo` and writes nothing outside that directory. If the directory is not in
+  your `PATH`, it prints the line to add.
 - To read the script first: download `install.sh`, read it, then run `sh install.sh`.
 
 The checksum catches a corrupted download; it does not prove where the file came from.
 Every archive has a signed build provenance attestation that ties it to this repository's
-release workflow. To check it, download the archive and verify it with the
-[GitHub CLI](https://cli.github.com):
+release workflow and the release's tag. To check it, download the archive and verify it
+with the [GitHub CLI](https://cli.github.com), naming the release (here `v0.1.0`):
 
 ```sh
-gh attestation verify databasetui-x86_64-unknown-linux-musl.tar.gz --repo brabao/DatabaseTUI
+gh attestation verify databasetui-x86_64-unknown-linux-musl.tar.gz --repo brabao/DatabaseTUI \
+  --source-ref refs/tags/v0.1.0 \
+  --signer-workflow brabao/DatabaseTUI/.github/workflows/release.yml
 ```
 
 The archive names are `databasetui-<target>.tar.gz`, with `<target>` one of

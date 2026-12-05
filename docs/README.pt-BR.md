@@ -77,17 +77,20 @@ curl -fsSL https://github.com/brabao/DatabaseTUI/releases/latest/download/instal
 
 - `--to PASTA` (ou `DATABASETUI_INSTALL_DIR=PASTA`) instala em outro lugar; a pasta é
   criada se faltar. `--version vX.Y.Z` escolhe o release; `--help` mostra tudo.
-- Ele só baixa por HTTPS, nunca usa `sudo` e não escreve nada fora dessa pasta. Se a pasta
-  não estiver no `PATH`, ele mostra a linha para adicionar.
+- Ele precisa do `curl` e só baixa por HTTPS (um redirecionamento para HTTP simples é
+  recusado), nunca usa `sudo` e não escreve nada fora dessa pasta. Se a pasta não estiver
+  no `PATH`, ele mostra a linha para adicionar.
 - Para ler o script antes: baixe o `install.sh`, leia e rode `sh install.sh`.
 
 O checksum pega um download corrompido; ele não prova de onde o arquivo veio. Cada arquivo
 tem um atestado de procedência assinado que o liga ao workflow de release deste
-repositório. Para conferir, baixe o arquivo e verifique com o
-[GitHub CLI](https://cli.github.com):
+repositório e à tag do release. Para conferir, baixe o arquivo e verifique com o
+[GitHub CLI](https://cli.github.com), indicando o release (aqui `v0.1.0`):
 
 ```sh
-gh attestation verify databasetui-x86_64-unknown-linux-musl.tar.gz --repo brabao/DatabaseTUI
+gh attestation verify databasetui-x86_64-unknown-linux-musl.tar.gz --repo brabao/DatabaseTUI \
+  --source-ref refs/tags/v0.1.0 \
+  --signer-workflow brabao/DatabaseTUI/.github/workflows/release.yml
 ```
 
 Os arquivos se chamam `databasetui-<alvo>.tar.gz`, com `<alvo>` entre

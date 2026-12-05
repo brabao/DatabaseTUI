@@ -41,10 +41,9 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - name: Read the version; on a tag push, the tag must be v<version>
+      - name: Read the version; on a tag, the tag must be v<version>
         id: version
         env:
-          EVENT: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
         run: |
@@ -55,7 +54,9 @@ jobs:
           esac
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "Cargo.toml version: $version"
-          if [ "$EVENT" = push ] && [ "$REF_TYPE" = tag ]; then
+          # Any tag ref (a push or a manual run on a tag) gets attested, so
+          # it must match.
+          if [ "$REF_TYPE" = tag ]; then
             if [ "$REF_NAME" != "v$version" ]; then
               echo "::error::tag $REF_NAME does not match v$version from Cargo.toml"
               exit 1
@@ -63,12 +64,11 @@ jobs:
           fi
       - name: Release notes from CHANGELOG.md
         env:
-          EVENT: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           mkdir -p notes
-          if [ "$EVENT" = push ] && [ "$REF_TYPE" = tag ]; then
+          if [ "$REF_TYPE" = tag ]; then
             # A release needs its own section.
             scripts/release-notes.sh "$VERSION" > notes/release-notes.md
           elif ! scripts/release-notes.sh "$VERSION" > notes/release-notes.md; then
@@ -130,7 +130,7 @@ jobs:
               if arch -x86_64 /usr/bin/true 2>/dev/null; then
                 out=$(arch -x86_64 "$bin" --version)
               else
-                echo "No Rosetta on this runner: checked the architecture with file only."
+                echo "::warning::No Rosetta on this runner: $TARGET --version was not run; only its architecture was checked (file)."
                 out=$expected
               fi
               ;;
@@ -211,11 +211,13 @@ jobs:
             dist/install.sh
           if-no-files-found: error
 
-  # Signed build provenance for each archive and the installer, checked with
-  # `gh attestation verify`. Not on pull requests (no OIDC token there).
+  # Signed build provenance for each archive, SHA256SUMS and the installer,
+  # checked with `gh attestation verify --source-ref refs/tags/vX.Y.Z`. Only
+  # for a version tag (a tag push, or a manual run on a tag): branch dry runs
+  # and pull requests attest nothing.
   attest:
     needs: checksums
-    if: github.event_name != 'pull_request'
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -231,6 +233,7 @@ jobs:
         with:
           subject-path: |
             dist/databasetui-*.tar.gz
+            dist/SHA256SUMS
             dist/install.sh
 
   # Only on a tag push: a DRAFT release, published by a person after review.
