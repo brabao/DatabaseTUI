@@ -966,3 +966,219 @@ fn click_closes_completion_and_ends_snippet() {
         assert_eq!(editor_text(&t), "SELECT *\nFROM table;");
     }
 }
+
+// ---- Review fixes: completion edits in `.`, the completion list, Shift+click ----
+
+fn list(t: &TestApp) -> Option<&databasetui::editor::completion::CompletionState> {
+    t.app.tabs().active().completion.as_ref()
+}
+
+fn selected_label(t: &TestApp) -> Option<String> {
+    list(t)
+        .and_then(|l| l.selected_item())
+        .map(|i| i.label.clone())
+}
+
+#[test]
+fn vim_dot_repeats_a_snippet_expanded_after_a_click() {
+    use databasetui::editor::vim::Mode;
+    let mut t = TestApp::vim();
+    t.keys("iz;<CR>sel y<Esc>ggI");
+    // Typed, then a click after the other `sel`: that insert ends there.
+    t.type_str("sel");
+    let at = cell(&mut t, 1, 3);
+    t.click(at.0, at.1);
+    // Tab expands the snippet there; the defaults kept, a click outside.
+    t.plain(KeyCode::Tab);
+    assert!(t.app.tabs().active().snippet.is_some());
+    assert_eq!(editor_text(&t), "selz;\nSELECT *\nFROM table; y");
+    let at = cell(&mut t, 0, 0);
+    t.click(at.0, at.1);
+    assert!(t.app.tabs().active().snippet.is_none());
+    assert_eq!(vim_mode(&t), Mode::Insert);
+    // `.` is the expansion, not the `sel` typed before the first click.
+    t.keys("<Esc>03l.");
+    assert_eq!(
+        editor_text(&t),
+        "SELECT *\nFROM table;z;\nSELECT *\nFROM table; y"
+    );
+}
+
+#[test]
+fn completion_list_takes_the_mouse() {
+    use databasetui::editor::vim::Mode;
+    for vim in [false, true] {
+        let mut t = if vim { TestApp::vim() } else { app() };
+        if vim {
+            t.keys("i");
+        }
+        t.type_str("select 1;\n\ns");
+        t.key(KeyCode::Char(' '), CTRL);
+        assert_eq!(selected_label(&t).as_deref(), Some("sel"), "vim {vim}");
+        let text = editor_text(&t);
+        let at = cursor(&t);
+        // A click on an item selects it, as the arrows would; the text,
+        // the cursor and the mode stay.
+        let (x, y) = t.find_on_screen("k SELECT");
+        t.click(x + 4, y);
+        assert_eq!(selected_label(&t).as_deref(), Some("SELECT"), "vim {vim}");
+        assert_eq!((editor_text(&t), cursor(&t)), (text.clone(), at));
+        // On its border: nothing.
+        let (bx, by) = t.find_on_screen("8/38");
+        t.click(bx - 2, by);
+        assert_eq!(selected_label(&t).as_deref(), Some("SELECT"), "vim {vim}");
+        assert_eq!((editor_text(&t), cursor(&t)), (text.clone(), at));
+        // The wheel moves the selection, not the text.
+        t.wheel(x + 4, y, false);
+        assert_eq!(list(&t).map(|l| l.selected), Some(10), "vim {vim}");
+        t.wheel(x + 4, y, true);
+        assert_eq!(list(&t).map(|l| l.selected), Some(7), "vim {vim}");
+        assert_eq!(t.app.tabs().active().view.top_line, 0);
+        // A double click accepts the item.
+        let (x, y) = t.find_on_screen("k SET");
+        t.double_click(x + 4, y);
+        assert!(list(&t).is_none(), "vim {vim}");
+        // The keyword in the case typed.
+        assert_eq!(editor_text(&t), "select 1;\n\nset", "vim {vim}");
+        if vim {
+            // Never a split of the insert: one undo step.
+            assert_eq!(vim_mode(&t), Mode::Insert);
+            t.keys("<Esc>u");
+            assert_eq!(editor_text(&t), "");
+        }
+    }
+}
+
+#[test]
+fn vim_shift_click_extends() {
+    use databasetui::editor::vim::Mode;
+    let mut t = TestApp::vim();
+    t.keys("iselect a_b, c<Esc>0l");
+    let at = cell(&mut t, 0, 8);
+    t.click_with(at.0, at.1, KeyModifiers::SHIFT);
+    assert_eq!(vim_mode(&t), Mode::Visual);
+    assert_eq!(vim_selected(&t).as_deref(), Some("elect a_"));
+    let at = cell(&mut t, 0, 0);
+    t.click_with(at.0, at.1, KeyModifiers::SHIFT);
+    assert_eq!(vim_selected(&t).as_deref(), Some("se"));
+    assert_eq!(cursor(&t), (0, 0));
+}
+
+#[test]
+fn vim_drag_on_the_char_pressed_keeps_the_snippet() {
+    use databasetui::editor::vim::Mode;
+    let mut t = TestApp::vim();
+    t.keys("i");
+    t.type_str("sel");
+    t.plain(KeyCode::Tab);
+    // `*` the active placeholder, at the end of its line.
+    t.plain(KeyCode::Tab);
+    assert_eq!(
+        t.app.tabs().active().buffer.selected_text().as_deref(),
+        Some("*")
+    );
+    // Pressed past the end (in the placeholder), dragged onto its char:
+    // no drag yet, so the snippet goes on.
+    let (from, to) = (cell(&mut t, 0, 30), cell(&mut t, 0, 7));
+    t.drag(from, to);
+    assert_eq!(vim_mode(&t), Mode::Insert);
+    assert!(t.app.tabs().active().snippet.is_some());
+}
+
+#[test]
+fn wheel_out_of_the_placeholder_ends_the_snippet() {
+    for vim in [false, true] {
+        let mut t = if vim { TestApp::vim() } else { app() };
+        let text: Vec<String> = (0..60).map(|i| format!("line {i}")).collect();
+        t.send(AppEvent::Input(crossterm::event::Event::Paste(
+            text.join("\n"),
+        )));
+        if vim {
+            t.keys("ggO");
+        } else {
+            t.key(KeyCode::Home, CTRL);
+            t.plain(KeyCode::Enter);
+            t.plain(KeyCode::Up);
+        }
+        t.type_str("sel");
+        t.plain(KeyCode::Tab);
+        assert!(t.app.tabs().active().snippet.is_some(), "vim {vim}");
+        let (x, y) = cell(&mut t, 5, 0);
+        t.wheel(x, y, false);
+        assert_eq!(cursor(&t).0, 3, "vim {vim}");
+        assert!(t.app.tabs().active().snippet.is_none(), "vim {vim}");
+        if vim {
+            // The insert so far ended with the snippet in it; `.` repeats
+            // what is typed after the wheel.
+            t.keys("Q<Esc>j0.");
+            assert_eq!(t.app.tabs().active().buffer.line(3), "line 1Q");
+            assert_eq!(t.app.tabs().active().buffer.line(4), "Qline 2");
+        }
+    }
+}
+
+#[test]
+fn click_after_the_gutter_grew_lands_on_the_char() {
+    for vim in [false, true] {
+        let mut t = if vim { TestApp::vim() } else { app() };
+        let text: Vec<String> = (0..9).map(|i| format!("line {i}")).collect();
+        t.send(AppEvent::Input(crossterm::event::Event::Paste(
+            text.join("\n"),
+        )));
+        t.screen();
+        // Ten lines, not drawn yet: the gutter takes one more cell.
+        t.send(AppEvent::Input(crossterm::event::Event::Paste(
+            "\nline 9".into(),
+        )));
+        assert_eq!(t.app.tabs().active().buffer.line_count(), 10);
+        let r = rects(&t).editor;
+        let (x, y) = (r.x + 1 + 3 + 2, r.y + 1 + 1);
+        t.click(x, y);
+        assert_eq!(cursor(&t), (1, 2), "vim {vim}");
+    }
+}
+
+/// The cell of the first `needle` on an 80x24 screen, drawn now.
+fn find_small(t: &mut TestApp, needle: &str) -> (u16, u16) {
+    let screen = t.screen_sized(80, 24);
+    for (y, line) in screen.lines().enumerate() {
+        if let Some(b) = line.find(needle) {
+            let x = line[..b].chars().count();
+            return (u16::try_from(x).unwrap(), u16::try_from(y).unwrap());
+        }
+    }
+    panic!("{needle:?} not on\n{screen}");
+}
+
+#[test]
+fn completion_click_in_a_short_list_does_not_slide_it() {
+    use crossterm::event::MouseButton;
+    let mut t = app();
+    t.type_str("s");
+    t.key(KeyCode::Char(' '), CTRL);
+    // On 80x24 the list shows 9 rows; the selection past them slides the
+    // rows drawn.
+    for _ in 0..10 {
+        t.plain(KeyCode::Down);
+    }
+    let (x, y) = find_small(&mut t, "+ selw");
+    t.click(x + 2, y);
+    assert_eq!(selected_label(&t).as_deref(), Some("selw"));
+    // Drawn again, the item clicked is still under the pointer, and the
+    // second press of a double click accepts it.
+    assert_eq!(find_small(&mut t, "+ selw"), (x, y));
+    t.mouse_wait(100);
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        t.mouse(MouseEvent {
+            kind,
+            column: x + 2,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+    assert!(list(&t).is_none());
+    assert!(editor_text(&t).contains("WHERE"), "{}", editor_text(&t));
+}

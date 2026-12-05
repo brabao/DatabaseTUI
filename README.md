@@ -1051,7 +1051,10 @@ While a dialog is open only the dialog answers the mouse.
 
 The mouse never changes the text: it moves the cursor and selects. Clicking closes the
 completion list; while a snippet is being filled in, a click outside its current
-placeholder ends it (a click inside it does not).
+placeholder ends it (a click inside it does not), and so does a turn of the wheel that
+moves the cursor out of it. Over the completion list itself, a click selects an item, a
+double click accepts it (as `Enter`) and the wheel moves the selection; the text under the
+list is never touched.
 
 With the standard keymap:
 
@@ -1071,6 +1074,7 @@ With the vim keymap the mouse works as in Neovim with `mouse=a`:
 | Click in normal mode | moves the cursor, never past the last character of the line |
 | Click in insert mode | moves the cursor and stays in insert mode |
 | Click in visual mode | leaves visual mode and moves the cursor |
+| `Shift`+click | extends the selection to there: in visual mode the cursor end moves; otherwise a charwise visual selection starts at the cursor (from insert mode the insert ends as with `Esc`) |
 | Drag | charwise visual selection from where the button was pressed (from any mode; from insert mode the insert ends as with `Esc`) |
 | Double click | selects the word in visual mode (`viw`) |
 | Triple click | selects the line (`V`) |
@@ -1079,7 +1083,8 @@ With the vim keymap the mouse works as in Neovim with `mouse=a`:
 A click is a motion: it is never repeated by `.` nor undone by `u`, and it cancels a pending
 count or operator (`3d`) as `Esc` does. In insert mode it ends the text typed so far, as the
 arrow keys do in vim: `.` repeats what was typed after the last click, and `u` undoes the
-two parts one at a time. `gv` selects again the last selection made with the mouse.
+two parts one at a time. A turn of the wheel that moves the cursor in insert mode does the
+same. `gv` selects again the last selection made with the mouse.
 
 The app asks the terminal for clicks and for movements with a button held, so the terminal
 no longer selects text by itself. To select text with the terminal anyway, hold `Shift`

@@ -329,7 +329,8 @@ struct Recording {
     visual: Option<VisualShape>,
     /// An insert taken up again where a click (or the wheel) put the
     /// cursor, recorded as `i` and what is typed from there: it becomes a
-    /// change only once something is typed (see `Vim::break_insert`).
+    /// change only once the text changes (a key typed, an edit the app
+    /// records, a paste; see `Vim::break_insert`).
     restarted: bool,
 }
 
@@ -621,6 +622,8 @@ impl Vim {
             // `.` types it again (a line break as a char: no indentation
             // added, as in the paste).
             if let Some(r) = self.rec.as_mut().filter(|_| !self.rec_paused) {
+                // A change, as an edit is (see `Vim::record_edit`).
+                r.insert = true;
                 let text = text.replace("\r\n", "\n").replace('\r', "\n");
                 r.keys.extend(
                     text.chars()
@@ -665,6 +668,9 @@ impl Vim {
         }
         self.edit_in_insert(start, text, cursor);
         if let Some(r) = self.rec.as_mut() {
+            // A change, even in an insert taken up again after a click
+            // (which becomes one only once the text changes).
+            r.insert = true;
             r.keys.push(RecKey::Edit {
                 before,
                 after,

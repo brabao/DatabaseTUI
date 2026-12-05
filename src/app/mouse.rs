@@ -11,7 +11,11 @@
 //! triple clicks and the wheel go to `editor::mouse` (standard keymap) or
 //! to the tab's vim engine (`Vim::mouse_*`, as Neovim with `mouse=a`).
 //! A click there closes the completion list, and ends a snippet being
-//! filled in unless it falls inside the active placeholder.
+//! filled in unless it falls inside the active placeholder; so does a turn
+//! of the wheel that takes the cursor out of it. The completion list is a
+//! target of its own, over the text: a click selects an item, a double
+//! click accepts it, the wheel moves the selection, and nothing there
+//! reaches the text under it.
 
 use std::time::{Duration, Instant};
 
@@ -23,7 +27,7 @@ use super::nav::{Nav, NavInput};
 use super::tx::AfterTx;
 use super::{App, Control};
 use crate::config::settings::Keymap;
-use crate::editor::vim::Mode;
+use crate::editor::vim::{Mode, Vim};
 use crate::editor::{self, EditorGeometry, Pos};
 use crate::ui::db_tree::DbTreeAction;
 use crate::ui::hit::{Side, Target};
@@ -127,6 +131,12 @@ impl App {
         let extend = ev.modifiers.contains(KeyModifiers::SHIFT);
         match target {
             Target::Panel(f) => self.focus_panel(f),
+            Target::CompletionItem(i) => {
+                let top = self.completion_top();
+                self.completion_click(i, top, count);
+            }
+            // Its border and footer: nothing, and never the text below.
+            Target::CompletionList => {}
             Target::EditorText => {
                 self.focus_panel(Focus::Editor);
                 if let Some(pos) = self.editor_pos_at(x, y) {
@@ -319,6 +329,12 @@ impl App {
     fn mouse_wheel(&mut self, ev: MouseEvent, down: bool, horizontal: bool) {
         let (x, y) = (ev.column, ev.row);
         let r = compute(self.area, &self.vis, &self.sizes);
+        if let Some(Target::CompletionItem(_) | Target::CompletionList) = self.hits.at(x, y) {
+            if !horizontal && !ev.modifiers.contains(KeyModifiers::SHIFT) {
+                self.completion_wheel(down, WHEEL_LINES);
+            }
+            return;
+        }
         if r.tabs_bar.contains((x, y).into()) {
             self.dispatch(if down {
                 Action::NextTab
@@ -367,7 +383,9 @@ impl App {
 
     /// Scrolls the editor's view; the cursor only moves when it would
     /// leave the screen (to the nearest line on it, within the limits of
-    /// vim's mode), and the completion list closes if it does.
+    /// vim's mode), and the completion list closes if it does; a snippet
+    /// ends first when the cursor leaves its active placeholder, as with a
+    /// click.
     fn wheel_editor(&mut self, down: bool) {
         let Some(geom) = self.editor_geometry() else {
             return;
@@ -387,8 +405,20 @@ impl App {
         if rows == 0 {
             return;
         }
-        let before = tab.buffer.cursor();
         let bottom = (top + rows - 1).min(last);
+        let target = if vim {
+            tab.vim.mouse_scroll_target(&tab.buffer, top, bottom)
+        } else {
+            editor::mouse::scroll_target(&tab.buffer, top, bottom)
+        };
+        let Some(target) = target else {
+            return;
+        };
+        if !self.in_active_placeholder(target) {
+            self.end_snippet(tab_id);
+        }
+        let tab = self.tabs.active_mut();
+        let before = tab.buffer.cursor();
         if vim {
             tab.vim
                 .mouse_scroll_clamp(&mut self.vim, &mut tab.buffer, top, bottom);
@@ -400,18 +430,17 @@ impl App {
         }
     }
 
-    /// The geometry of the editor's text as the last frame drew it, with
-    /// the scroll as it is now (the wheel or a drag may have moved it
-    /// since); `None` before the active tab was drawn.
+    /// The geometry of the editor's text in the area the last frame drew
+    /// it in, with the buffer and the scroll as they are now (the wheel or
+    /// a drag may have scrolled it since, and an edit may have widened the
+    /// gutter); `None` before the active tab was drawn.
     fn editor_geometry(&self) -> Option<EditorGeometry> {
-        let (id, mut geom) = self.editor_geom?;
+        let (id, area) = self.editor_area?;
         let tab = self.tabs.active();
         if tab.id != id {
             return None;
         }
-        geom.top_line = tab.view.top_line;
-        geom.left_col = tab.view.left_col;
-        Some(geom)
+        Some(EditorGeometry::new(&tab.buffer, area, &tab.view))
     }
 
     /// The position of the active buffer under the pointer at `(x, y)`.
@@ -421,15 +450,15 @@ impl App {
     }
 
     /// A press in the editor's text at `pos`, the `count`-th in a row:
-    /// a click (with `extend`, `Shift`+click in the standard keymap), a
-    /// double click (the word) or a triple click (the line). The list
-    /// closes first; a snippet ends when the press falls outside its
-    /// active placeholder, or (with vim) leaves insert mode.
+    /// a click (with `extend`, a `Shift`+click, which extends the
+    /// selection), a double click (the word) or a triple click (the line).
+    /// The list closes first; a snippet ends when the press falls outside
+    /// its active placeholder, or (with vim) leaves insert mode.
     fn editor_press(&mut self, pos: Pos, count: u8, extend: bool) {
         let vim = self.keymap == Keymap::Vim;
         let tab_id = self.tabs.active().id;
         self.close_list(tab_id);
-        let leaves_insert = vim && count >= 2;
+        let leaves_insert = vim && (count >= 2 || extend);
         if leaves_insert || !self.in_active_placeholder(pos) {
             self.end_snippet(tab_id);
         }
@@ -447,6 +476,7 @@ impl App {
         let out = match count {
             2 => tab.vim.mouse_word(sh, buf, pos),
             3 => tab.vim.mouse_line(sh, buf, pos),
+            _ if extend => tab.vim.mouse_extend(sh, buf, pos),
             _ => {
                 tab.vim.mouse_click(sh, buf, pos);
                 return;
@@ -454,6 +484,16 @@ impl App {
         };
         // Ending an insert asks nothing that could end the app.
         let _ = self.vim_outcome(tab_id, out);
+    }
+
+    /// The first item the completion list showed in the last frame (its
+    /// top row), if it was drawn.
+    fn completion_top(&self) -> Option<usize> {
+        let r = self.hits.rect_of(Target::CompletionList)?;
+        match self.hits.at(r.x.saturating_add(1), r.y.saturating_add(1)) {
+            Some(Target::CompletionItem(i)) => Some(i),
+            _ => None,
+        }
     }
 
     /// Whether `pos` is inside (or at an edge of) the active placeholder of
@@ -485,7 +525,7 @@ impl App {
         let pos = editor::mouse::drag_point(&mut geom, &tab.buffer, ev.column, ev.row);
         // Leaving insert mode for visual mode ends the snippet first, so
         // that `.` records it before the insert ends (as `Esc` does).
-        if vim && tab.vim.mode() == Mode::Insert && pos != anchor {
+        if vim && tab.vim.mode() == Mode::Insert && Vim::drag_selects(&tab.buffer, anchor, pos) {
             self.end_snippet(tab_id);
         }
         let tab = self.tabs.active_mut();

@@ -436,6 +436,40 @@ impl App {
         }
     }
 
+    /// A click on item `idx` of the active tab's open list, the `count`-th
+    /// press in a row, the list showing from item `top` (as last drawn):
+    /// the item is selected, as the arrows would select it, the rows
+    /// staying where they were drawn (so that a second press falls on the
+    /// same item even in a list shorter than its window); a double click
+    /// then accepts it, as `Enter` does.
+    pub(in crate::app) fn completion_click(&mut self, idx: usize, top: Option<usize>, count: u8) {
+        let tab = self.tabs.active_mut();
+        let Some(list) = tab.completion.as_mut() else {
+            return;
+        };
+        if let Some(top) = top {
+            list.scroll = top;
+        }
+        list.select(idx);
+        if count == 2 {
+            tab.completion_await = None;
+            self.accept_item(false);
+            let tab = self.tabs.active_mut();
+            if tab.completion.is_none() {
+                tab.completion_due = None;
+            }
+        }
+    }
+
+    /// The wheel over the active tab's open list: the selection moves
+    /// `lines` items down (or up), stopping at the ends.
+    pub(in crate::app) fn completion_wheel(&mut self, down: bool, lines: usize) {
+        if let Some(list) = self.tabs.active_mut().completion.as_mut() {
+            let n = isize::try_from(lines).unwrap_or(isize::MAX);
+            list.step(if down { n } else { -n });
+        }
+    }
+
     /// Metadata arrived: the open list takes it, or the auto-open that
     /// found nothing while it loaded opens the list now, if the buffer and
     /// the cursor did not change since.

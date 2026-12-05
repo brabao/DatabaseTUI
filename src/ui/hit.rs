@@ -23,6 +23,12 @@ pub enum Target {
     /// The editor's text area (below the tabs bar, find bar and command
     /// line excluded): where clicks and drags put the cursor.
     EditorText,
+    /// The completion list over the editor's text (its border and
+    /// footer included): it takes the clicks, which never reach the text
+    /// under it.
+    CompletionList,
+    /// A row of the completion list: the item at this index.
+    CompletionItem(usize),
     /// The editor tab at this index.
     EditorTab(usize),
     /// The `‹` / `›` marker of the tabs bar.

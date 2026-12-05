@@ -11,7 +11,7 @@ use super::layout::{compute, render_too_small, BottomTab, Divider, Focus, Rects}
 use super::App;
 use crate::config::settings::Keymap;
 use crate::editor::view::scrolled_top;
-use crate::editor::{EditorGeometry, EditorView};
+use crate::editor::EditorView;
 use crate::i18n::{tr, Msg};
 use crate::ui::cmdline::CmdLine;
 use crate::ui::completion_popup::{popup_rect, CompletionPopup};
@@ -245,10 +245,7 @@ impl App {
             text_area,
             &mut tab.view,
         );
-        self.editor_geom = Some((
-            tab.id,
-            EditorGeometry::new(&tab.buffer, text_area, &tab.view),
-        ));
+        self.editor_area = Some((tab.id, text_area));
         let mut cmd_cursor = None;
         if let (Some((prefix, text)), Some(area)) = (&cmdline, cmd_area) {
             let line = CmdLine {
@@ -305,6 +302,10 @@ impl App {
                         // text), a `u16`.
                         let x = u16::try_from(x).unwrap_or(pos.0);
                         let rect = popup_rect((x, pos.1), text_area, rows, width);
+                        hits.push(rect, Target::CompletionList);
+                        for (row, idx) in popup.item_rows(rect) {
+                            hits.push(row, Target::CompletionItem(idx));
+                        }
                         f.render_widget(popup, rect);
                     }
                 }
