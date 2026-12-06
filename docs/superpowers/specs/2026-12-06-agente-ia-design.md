@@ -1,7 +1,7 @@
 # Agente de IA — Design
 
 Data: 2026-12-06
-Status: rascunho, aguardando aprovação.
+Status: aprovado (2026-12-06).
 Base: v0.1.0 publicada; painel de baixo com as abas `Result` e `Output`.
 
 ## 1. Intenção
