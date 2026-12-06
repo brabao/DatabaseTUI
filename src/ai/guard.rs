@@ -38,6 +38,8 @@ pub enum Rejection {
     NotReadOnly,
     /// `INTO OUTFILE` / `INTO DUMPFILE` (writes a server file).
     IntoOutfile,
+    /// A MySQL/MariaDB executable comment (`/*! ... */`, `/*M! ... */`).
+    ExecutableComment,
     /// Transaction control, which only the user may do.
     TxControl,
     /// Cannot run inside the session's transaction (PostgreSQL).
@@ -56,6 +58,10 @@ impl Rejection {
                 "This session is read-only: only queries are allowed (SELECT, WITH, VALUES, \
                  TABLE, SHOW, DESCRIBE, EXPLAIN). Rewrite the statement as a query, or tell \
                  the user it needs the free mode."
+            }
+            Rejection::ExecutableComment => {
+                "MySQL executable comments (/*! ... */ and /*M! ... */) are not allowed, \
+                 because the server runs their content. Write the SQL plainly, without them."
             }
             Rejection::IntoOutfile => {
                 "INTO OUTFILE and INTO DUMPFILE write files on the database server and are \
@@ -85,6 +91,9 @@ pub fn check(
     mode: AgentMode,
     production: bool,
 ) -> Result<Verdict, Rejection> {
+    if dialect == Dialect::Mysql && has_executable_comment(sql) {
+        return Err(Rejection::ExecutableComment);
+    }
     let ranges = split_statements(sql, dialect);
     let stmt = match ranges.as_slice() {
         [] => return Err(Rejection::Empty),
@@ -145,6 +154,15 @@ fn is_word(w: Option<&Word>, text: &str) -> bool {
     })
 }
 
+/// Whether `sql` holds a MySQL/MariaDB executable comment, whose body the
+/// server runs.
+fn has_executable_comment(sql: &str) -> bool {
+    tokenize(sql, Dialect::Mysql).iter().any(|t| {
+        t.kind == TokenKind::Comment
+            && (sql[t.start..t.end].starts_with("/*!") || sql[t.start..t.end].starts_with("/*M!"))
+    })
+}
+
 /// `INTO OUTFILE` / `INTO DUMPFILE` outside strings and comments.
 fn has_into_file(words: &[Word]) -> bool {
     words.windows(2).any(|p| {
@@ -177,7 +195,8 @@ fn is_tx_control(stmt: &str, dialect: Dialect, words: &[Word]) -> bool {
         return true;
     }
     match first_word(words) {
-        Some("ABORT") => true,
+        Some("ABORT" | "XA") => true,
+        Some("PREPARE") => is_word(words.get(1), "TRANSACTION"),
         Some("SET") => {
             let mut rest = words.iter().skip(1).map(|(_, t)| t.as_str());
             match rest.next() {
@@ -278,6 +297,58 @@ mod tests {
                 ReadOnly,
                 false
             ),
+            Ok(Verdict::Run)
+        );
+    }
+
+    #[test]
+    fn executable_comments_are_rejected_in_mysql() {
+        for sql in [
+            "SELECT 1 /*! INTO OUTFILE '/tmp/x' */",
+            "/*! COMMIT */",
+            "/*!50000 ROLLBACK */",
+            "/*! DELETE FROM t */",
+            "SELECT 1 /*M! INTO DUMPFILE '/tmp/x' */",
+        ] {
+            for mode in [ReadOnly, Free] {
+                assert_eq!(
+                    check(sql, Dialect::Mysql, mode, true),
+                    Err(Rejection::ExecutableComment),
+                    "{sql}"
+                );
+            }
+        }
+        // Elsewhere it is an ordinary comment.
+        assert_eq!(
+            check("SELECT 1 /*! x */", Dialect::Postgres, ReadOnly, false),
+            Ok(Verdict::Run)
+        );
+        assert_eq!(
+            check("SELECT 1 /* x */", Dialect::Mysql, ReadOnly, false),
+            Ok(Verdict::Run)
+        );
+    }
+
+    #[test]
+    fn prepare_transaction_and_xa_are_tx_control() {
+        for sql in [
+            "PREPARE TRANSACTION 'x'",
+            "XA START 'a'",
+            "XA BEGIN 'a'",
+            "XA END 'a'",
+            "XA PREPARE 'a'",
+            "XA COMMIT 'a'",
+            "XA ROLLBACK 'a'",
+            "XA RECOVER",
+        ] {
+            assert_eq!(
+                check(sql, D, Free, false),
+                Err(Rejection::TxControl),
+                "{sql}"
+            );
+        }
+        assert_eq!(
+            check("PREPARE s AS SELECT 1", D, Free, false),
             Ok(Verdict::Run)
         );
     }
