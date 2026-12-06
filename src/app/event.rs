@@ -81,6 +81,11 @@ pub enum AppEvent {
         /// Where the answer goes (closed once the asker gave up).
         reply: super::ssh::PromptReply,
     },
+    /// An event of the AI agent task answering one question of a conversation.
+    Agent(
+        crate::ai::agent::ConversationId,
+        crate::ai::agent::AgentEvent,
+    ),
     /// Saving a password in the keyring failed (why); it is kept in memory.
     KeyringStoreFailed(crate::secrets::SecretError),
     /// Periodic wake-up when nothing else happened.
