@@ -436,6 +436,74 @@ pub enum Msg {
     AiErrorNetwork,
     /// The provider's reply was not understood; arg `msg`.
     AiErrorProtocol,
+    /// Title of the AI tab of the bottom dock.
+    AiTitle,
+    /// The AI tab of a tab without connection; arg `key` (the picker's).
+    AiNoConnection,
+    /// No API key for the AI provider.
+    AiNoKey,
+    /// Where the API key comes from (the environment).
+    AiKeyFromEnv,
+    /// `[ai] provider` names no provider entry; arg `name`.
+    AiConfigInvalid,
+    /// A question while the agent still answers; arg `key` (cancel).
+    AiBusy,
+    /// The AI tab before the first question.
+    AiEmpty,
+    /// The model declined to answer.
+    AiRefused,
+    /// The answer hit the output limit.
+    AiMaxTokens,
+    /// The question reached `max_steps` tool calls.
+    AiStepLimit,
+    /// Marks a reply cut by a failure or a cancel.
+    AiInterrupted,
+    /// Status: the question was sent.
+    AiStatusSending,
+    /// Status: the model is answering.
+    AiStatusThinking,
+    /// Status: a tool call runs.
+    AiStatusRunningSql,
+    /// Status: the question failed; arg `msg`.
+    AiStatusError,
+    /// Prefix of the user's questions in the transcript.
+    AiYou,
+    /// Prefix of the agent's text in the transcript.
+    AiAgent,
+    /// The collapsed reasoning in the transcript.
+    AiThought,
+    /// Label before the mode in the AI tab's header.
+    AiModeLabel,
+    /// Name of the Read-only mode.
+    AiModeReadOnly,
+    /// Name of the Free mode.
+    AiModeFree,
+    /// Tokens of the last question; args `input`, `output`, `cache`.
+    AiTokens,
+    /// Rows a call returned; arg `n`.
+    AiCallRows,
+    /// No call selected for a call action.
+    AiNoCallSelected,
+    /// The selected call is not SQL.
+    AiCallNotSql,
+    /// Status after copying a call's SQL.
+    AiCopiedSql,
+    /// Help/palette: show, focus or hide the AI tab.
+    KeyToggleAi,
+    /// Help/palette: send the question.
+    KeyAiSend,
+    /// Help/palette: start a new conversation.
+    KeyAiNewConversation,
+    /// Help/palette: switch the agent's mode.
+    KeyAiToggleMode,
+    /// Palette: set the AI API key.
+    KeyAiSetKey,
+    /// Help/palette: expand or collapse the selected call.
+    KeyAiExpandCall,
+    /// Help/palette: copy the selected call's SQL.
+    KeyAiCopySql,
+    /// Help/palette: open the selected call's SQL in a new console.
+    KeyAiOpenInConsole,
     /// `[theme]` is not a table; arg `value`.
     ThemeNotATable,
     /// Unknown `[theme] name`; args `value`, `names`.
@@ -1602,6 +1670,94 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::AiErrorNetwork) => "Erro de rede ao falar com o provedor: {msg}",
         (Locale::En, Msg::AiErrorProtocol) => "Unexpected reply from the provider: {msg}",
         (Locale::PtBr, Msg::AiErrorProtocol) => "Resposta inesperada do provedor: {msg}",
+        (Locale::En, Msg::AiTitle) => "AI",
+        (Locale::PtBr, Msg::AiTitle) => "IA",
+        (Locale::En, Msg::AiNoConnection) => {
+            "This tab has no connection: press {key} to choose one, then ask the agent"
+        }
+        (Locale::PtBr, Msg::AiNoConnection) => {
+            "Esta aba não tem conexão: tecle {key} para escolher uma e pergunte ao agente"
+        }
+        (Locale::En, Msg::AiNoKey) => {
+            "No API key for the AI: set the ANTHROPIC_API_KEY environment variable"
+        }
+        (Locale::PtBr, Msg::AiNoKey) => {
+            "Sem chave de API para a IA: defina a variável de ambiente ANTHROPIC_API_KEY"
+        }
+        (Locale::En, Msg::AiKeyFromEnv) => "The AI's API key comes from ANTHROPIC_API_KEY",
+        (Locale::PtBr, Msg::AiKeyFromEnv) => "A chave de API da IA vem de ANTHROPIC_API_KEY",
+        (Locale::En, Msg::AiConfigInvalid) => {
+            "[ai] provider = {name} names no [ai.providers] entry: fix config.toml"
+        }
+        (Locale::PtBr, Msg::AiConfigInvalid) => {
+            "[ai] provider = {name} não é uma entrada de [ai.providers]: corrija o config.toml"
+        }
+        (Locale::En, Msg::AiBusy) => "The agent is still answering: wait, or press {key} to cancel",
+        (Locale::PtBr, Msg::AiBusy) => {
+            "O agente ainda está respondendo: espere, ou tecle {key} para cancelar"
+        }
+        (Locale::En, Msg::AiEmpty) => "Ask the agent about this database; Enter sends",
+        (Locale::PtBr, Msg::AiEmpty) => "Pergunte ao agente sobre este banco; Enter envia",
+        (Locale::En, Msg::AiRefused) => "The model declined to answer",
+        (Locale::PtBr, Msg::AiRefused) => "O modelo se recusou a responder",
+        (Locale::En, Msg::AiMaxTokens) => "The answer hit the output limit and was cut",
+        (Locale::PtBr, Msg::AiMaxTokens) => "A resposta chegou ao limite de saída e foi cortada",
+        (Locale::En, Msg::AiStepLimit) => {
+            "Step limit reached ([ai.agent] max_steps); ask again to go on"
+        }
+        (Locale::PtBr, Msg::AiStepLimit) => {
+            "Limite de passos atingido ([ai.agent] max_steps); pergunte de novo para continuar"
+        }
+        (Locale::En, Msg::AiInterrupted) => "(interrupted)",
+        (Locale::PtBr, Msg::AiInterrupted) => "(interrompido)",
+        (Locale::En, Msg::AiStatusSending) => "sending…",
+        (Locale::PtBr, Msg::AiStatusSending) => "enviando…",
+        (Locale::En, Msg::AiStatusThinking) => "thinking…",
+        (Locale::PtBr, Msg::AiStatusThinking) => "pensando…",
+        (Locale::En, Msg::AiStatusRunningSql) => "running SQL…",
+        (Locale::PtBr, Msg::AiStatusRunningSql) => "executando SQL…",
+        (Locale::En, Msg::AiStatusError) => "error: {msg}",
+        (Locale::PtBr, Msg::AiStatusError) => "erro: {msg}",
+        (Locale::En, Msg::AiYou) => "you",
+        (Locale::PtBr, Msg::AiYou) => "você",
+        (Locale::En, Msg::AiAgent) => "agent",
+        (Locale::PtBr, Msg::AiAgent) => "agente",
+        (Locale::En, Msg::AiThought) => "thought",
+        (Locale::PtBr, Msg::AiThought) => "pensou",
+        (Locale::En, Msg::AiModeLabel) => "mode",
+        (Locale::PtBr, Msg::AiModeLabel) => "modo",
+        (Locale::En, Msg::AiModeReadOnly) => "Read-only",
+        (Locale::PtBr, Msg::AiModeReadOnly) => "Leitura",
+        (Locale::En, Msg::AiModeFree) => "Free",
+        (Locale::PtBr, Msg::AiModeFree) => "Livre",
+        (Locale::En, Msg::AiTokens) => "tokens {input} in · {output} out · {cache} cached",
+        (Locale::PtBr, Msg::AiTokens) => "tokens {input} entrada · {output} saída · {cache} cache",
+        (Locale::En, Msg::AiCallRows) => "{n} rows",
+        (Locale::PtBr, Msg::AiCallRows) => "{n} lin",
+        (Locale::En, Msg::AiNoCallSelected) => "Select a call first (↑ with the input empty)",
+        (Locale::PtBr, Msg::AiNoCallSelected) => {
+            "Selecione uma chamada primeiro (↑ com a entrada vazia)"
+        }
+        (Locale::En, Msg::AiCallNotSql) => "This call has no SQL",
+        (Locale::PtBr, Msg::AiCallNotSql) => "Esta chamada não tem SQL",
+        (Locale::En, Msg::AiCopiedSql) => "SQL copied",
+        (Locale::PtBr, Msg::AiCopiedSql) => "SQL copiado",
+        (Locale::En, Msg::KeyToggleAi) => "AI: show, focus, hide",
+        (Locale::PtBr, Msg::KeyToggleAi) => "IA: mostrar, focar, ocultar",
+        (Locale::En, Msg::KeyAiSend) => "AI: send the question",
+        (Locale::PtBr, Msg::KeyAiSend) => "IA: enviar a pergunta",
+        (Locale::En, Msg::KeyAiNewConversation) => "AI: new conversation",
+        (Locale::PtBr, Msg::KeyAiNewConversation) => "IA: nova conversa",
+        (Locale::En, Msg::KeyAiToggleMode) => "AI: switch Read-only / Free mode",
+        (Locale::PtBr, Msg::KeyAiToggleMode) => "IA: alternar modo Leitura / Livre",
+        (Locale::En, Msg::KeyAiSetKey) => "AI: set the API key",
+        (Locale::PtBr, Msg::KeyAiSetKey) => "IA: configurar a chave de API",
+        (Locale::En, Msg::KeyAiExpandCall) => "AI: expand / collapse the call",
+        (Locale::PtBr, Msg::KeyAiExpandCall) => "IA: expandir / recolher a chamada",
+        (Locale::En, Msg::KeyAiCopySql) => "AI: copy the call's SQL",
+        (Locale::PtBr, Msg::KeyAiCopySql) => "IA: copiar o SQL da chamada",
+        (Locale::En, Msg::KeyAiOpenInConsole) => "AI: open the call's SQL in a new console",
+        (Locale::PtBr, Msg::KeyAiOpenInConsole) => "IA: abrir o SQL da chamada num console novo",
         (Locale::En, Msg::ThemeNotATable) => "[theme] must be a table, got {value}; using the defaults",
         (Locale::PtBr, Msg::ThemeNotATable) => {
             "[theme] deve ser uma tabela, veio {value}; usando os padrões"
@@ -2375,6 +2531,11 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
 /// Like [`tr`], replacing each `{name}` placeholder with the matching argument.
 pub fn trf(msg: Msg, args: &[(&str, &dyn Display)]) -> String {
     format_template(tr(msg), args)
+}
+
+/// Like [`trf`], in locale `l` (for widgets drawn in a given locale).
+pub(crate) fn textf(l: Locale, msg: Msg, args: &[(&str, &dyn Display)]) -> String {
+    format_template(text(l, msg), args)
 }
 
 fn format_template(template: &str, args: &[(&str, &dyn Display)]) -> String {

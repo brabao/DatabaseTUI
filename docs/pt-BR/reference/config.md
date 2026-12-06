@@ -125,6 +125,7 @@ sem tecla.
 | Chave | Tipo | Padrão | Valores | Significado |
 |---|---|---|---|---|
 | `[keys]` | tabela | as teclas padrão | nome da ação = tecla ou lista de teclas | Ações globais e de fora do editor |
+| `[keys.ai]` | tabela | as teclas padrão | nome da ação = tecla ou lista de teclas | A aba IA |
 | `[keys.databases]` | tabela | as teclas padrão | nome da ação = tecla ou lista de teclas | O painel Bancos |
 | `[keys.files]` | tabela | as teclas padrão | nome da ação = tecla ou lista de teclas | O painel Arquivos |
 | `[keys.output]` | tabela | as teclas padrão | nome da ação = tecla ou lista de teclas | O painel Saída |

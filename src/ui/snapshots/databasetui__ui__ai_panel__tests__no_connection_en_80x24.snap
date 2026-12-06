@@ -1,0 +1,28 @@
+---
+source: src/ui/ai_panel.rs
+expression: "screen(panel(None, Some(no_conn), &theme, locale), w, h)"
+---
+╭ AI ──────────────────────────────────────────────────────────────────────────╮
+│claude-opus-5-5                                              mode: ● Read-only│
+│This tab has no connection: press F6 to choose one, then ask the agent        │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│──────────────────────────────────────────────────────────────────────────────│
+│> e em dezembro?▏                                                             │
+╰──────────────────────────────────────────────────────────────────────────────╯

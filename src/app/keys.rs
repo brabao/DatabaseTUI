@@ -174,6 +174,22 @@ pub enum Action {
     ToggleTxMode,
     /// Read `snippets.toml` again (palette only).
     ReloadSnippets,
+    /// Show, focus or hide the AI tab.
+    ToggleAi,
+    /// AI: send the question typed in the input line.
+    AiSend,
+    /// AI: drop the active tab's conversation and start a new one.
+    AiNewConversation,
+    /// AI: switch the agent between Read-only and Free mode.
+    AiToggleMode,
+    /// AI: set the provider's API key (palette only).
+    AiSetKey,
+    /// AI: expand or collapse the selected call.
+    AiExpandCall,
+    /// AI: copy the selected call's SQL.
+    AiCopySql,
+    /// AI: open the selected call's SQL in a new console.
+    AiOpenInConsole,
 }
 
 impl Action {
@@ -250,6 +266,14 @@ impl Action {
         Action::ToggleKeymap,
         Action::ToggleTxMode,
         Action::ReloadSnippets,
+        Action::ToggleAi,
+        Action::AiSend,
+        Action::AiNewConversation,
+        Action::AiToggleMode,
+        Action::AiSetKey,
+        Action::AiExpandCall,
+        Action::AiCopySql,
+        Action::AiOpenInConsole,
     ];
 
     /// Actions with no shortcut, reached from the command palette only.
@@ -258,6 +282,7 @@ impl Action {
         Action::ToggleKeymap,
         Action::ToggleTxMode,
         Action::ReloadSnippets,
+        Action::AiSetKey,
     ];
 
     /// Description in the help and the shortcuts reference
@@ -349,6 +374,14 @@ impl Action {
             Action::ToggleKeymap => Msg::KeyToggleKeymap,
             Action::ToggleTxMode => Msg::KeyToggleTxMode,
             Action::ReloadSnippets => Msg::KeyReloadSnippets,
+            Action::ToggleAi => Msg::KeyToggleAi,
+            Action::AiSend => Msg::KeyAiSend,
+            Action::AiNewConversation => Msg::KeyAiNewConversation,
+            Action::AiToggleMode => Msg::KeyAiToggleMode,
+            Action::AiSetKey => Msg::KeyAiSetKey,
+            Action::AiExpandCall => Msg::KeyAiExpandCall,
+            Action::AiCopySql => Msg::KeyAiCopySql,
+            Action::AiOpenInConsole => Msg::KeyAiOpenInConsole,
         }
     }
 
@@ -427,6 +460,14 @@ impl Action {
             Action::ToggleKeymap => "toggle_keymap",
             Action::ToggleTxMode => "toggle_tx_mode",
             Action::ReloadSnippets => "reload_snippets",
+            Action::ToggleAi => "toggle_ai",
+            Action::AiSend => "send",
+            Action::AiNewConversation => "new_conversation",
+            Action::AiToggleMode => "toggle_mode",
+            Action::AiSetKey => "set_ai_key",
+            Action::AiExpandCall => "expand_call",
+            Action::AiCopySql => "copy_sql",
+            Action::AiOpenInConsole => "open_in_console",
         }
     }
 
@@ -753,6 +794,8 @@ pub enum PanelScope {
     Plan,
     /// The Output history.
     Output,
+    /// The AI tab.
+    Ai,
 }
 
 /// Where a binding is active.
@@ -762,7 +805,7 @@ pub enum Scope {
     Global,
     /// Whenever the editor does not have focus.
     OutsideEditor,
-    /// Only with this panel focused (Result and Output: the bottom dock
+    /// Only with this panel focused (Result, Output and AI: the bottom dock
     /// focused and showing it).
     Panel(PanelScope),
 }
@@ -852,6 +895,7 @@ const FILES: Scope = Scope::Panel(PanelScope::Files);
 const DATABASES: Scope = Scope::Panel(PanelScope::Databases);
 const RESULT: Scope = Scope::Panel(PanelScope::Result);
 const PLAN: Scope = Scope::Panel(PanelScope::Plan);
+const AI: Scope = Scope::Panel(PanelScope::Ai);
 
 /// The vim keymap's keys in the help and the shortcuts reference
 /// (`docs/*/reference/shortcuts.md`): `(keys, description)`. Keys separated
@@ -970,6 +1014,7 @@ pub const DEFAULT_BINDINGS: &[DefaultBinding] = &[
         &[key(KeyCode::F(4)), alt(KeyCode::Char('4'))],
         Scope::Global,
     ),
+    bind(Action::ToggleAi, &[alt(KeyCode::Char('5'))], Scope::Global),
     bind(
         Action::Fullscreen,
         &[key(KeyCode::F(11)), alt(KeyCode::Char('M'))],
@@ -1117,6 +1162,14 @@ pub const DEFAULT_BINDINGS: &[DefaultBinding] = &[
     bind(Action::PlanDetails, &[key(KeyCode::Char('v'))], PLAN),
     bind(Action::PlanRaw, &[key(KeyCode::Char('r'))], PLAN),
     bind(Action::PlanCopyRaw, &[key(KeyCode::Char('y'))], PLAN),
+    // The AI tab's input line takes the typing keys first; `Space`, `y`
+    // and `o` act only on a selected call (`↑` with the input empty).
+    bind(Action::AiSend, &[key(KeyCode::Enter)], AI),
+    bind(Action::AiNewConversation, &[ctrl(KeyCode::Char('N'))], AI),
+    bind(Action::AiToggleMode, &[ctrl(KeyCode::Char('L'))], AI),
+    bind(Action::AiExpandCall, &[key(KeyCode::Char(' '))], AI),
+    bind(Action::AiCopySql, &[key(KeyCode::Char('y'))], AI),
+    bind(Action::AiOpenInConsole, &[key(KeyCode::Char('o'))], AI),
 ];
 
 /// What decides which scopes are active for a key press.
@@ -1148,6 +1201,9 @@ impl Scope {
             }
             Scope::Panel(PanelScope::Output) => {
                 cx.focus == Focus::Bottom && cx.bottom == Some(BottomTab::Output)
+            }
+            Scope::Panel(PanelScope::Ai) => {
+                cx.focus == Focus::Bottom && cx.bottom == Some(BottomTab::Ai)
             }
         }
     }
@@ -1191,6 +1247,8 @@ pub enum KeyTable {
     Plan,
     /// `[keys.output]`.
     Output,
+    /// `[keys.ai]`.
+    Ai,
     /// `[keys.vim]`: the leader and the keys after it.
     Vim,
 }
@@ -1205,6 +1263,7 @@ impl KeyTable {
         KeyTable::Result,
         KeyTable::Plan,
         KeyTable::Output,
+        KeyTable::Ai,
         KeyTable::Vim,
     ];
 
@@ -1217,6 +1276,7 @@ impl KeyTable {
             KeyTable::Result => "keys.result",
             KeyTable::Plan => "keys.plan",
             KeyTable::Output => "keys.output",
+            KeyTable::Ai => "keys.ai",
             KeyTable::Vim => "keys.vim",
         }
     }
@@ -1230,6 +1290,7 @@ impl KeyTable {
             Scope::Panel(PanelScope::Result) => KeyTable::Result,
             Scope::Panel(PanelScope::Plan) => KeyTable::Plan,
             Scope::Panel(PanelScope::Output) => KeyTable::Output,
+            Scope::Panel(PanelScope::Ai) => KeyTable::Ai,
         }
     }
 
@@ -1251,6 +1312,7 @@ impl KeyTable {
             KeyTable::Result => Scope::Panel(PanelScope::Result),
             KeyTable::Plan => Scope::Panel(PanelScope::Plan),
             KeyTable::Output => Scope::Panel(PanelScope::Output),
+            KeyTable::Ai => Scope::Panel(PanelScope::Ai),
             KeyTable::Vim => return None,
         })
     }
@@ -2039,7 +2101,15 @@ mod tests {
             | Action::Replace
             | Action::ToggleKeymap
             | Action::ToggleTxMode
-            | Action::ReloadSnippets => assert!(Action::ALL.contains(&a), "{a:?}"),
+            | Action::ReloadSnippets
+            | Action::ToggleAi
+            | Action::AiSend
+            | Action::AiNewConversation
+            | Action::AiToggleMode
+            | Action::AiSetKey
+            | Action::AiExpandCall
+            | Action::AiCopySql
+            | Action::AiOpenInConsole => assert!(Action::ALL.contains(&a), "{a:?}"),
         }
     }
 

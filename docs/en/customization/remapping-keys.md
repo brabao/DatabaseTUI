@@ -116,6 +116,8 @@ The names, by table (the list order decides between two of your keys):
 | `[keys]` | `toggle_keymap` | Toggle standard/vim keymap |
 | `[keys]` | `toggle_tx_mode` | Toggle autocommit/manual |
 | `[keys]` | `reload_snippets` | Reload snippets |
+| `[keys]` | `toggle_ai` | AI: show, focus, hide |
+| `[keys]` | `set_ai_key` | AI: set the API key |
 | `[keys.files]` | `open` | Open file / expand folder |
 | `[keys.files]` | `new_file` | New file |
 | `[keys.files]` | `new_folder` | New folder |
@@ -152,6 +154,12 @@ The names, by table (the list order decides between two of your keys):
 | `[keys.output]` | `reopen` | Open SQL in a new console |
 | `[keys.output]` | `view_sql` | View full SQL |
 | `[keys.output]` | `copy_sql` | Copy SQL |
+| `[keys.ai]` | `send` | AI: send the question |
+| `[keys.ai]` | `new_conversation` | AI: new conversation |
+| `[keys.ai]` | `toggle_mode` | AI: switch Read-only / Free mode |
+| `[keys.ai]` | `expand_call` | AI: expand / collapse the call |
+| `[keys.ai]` | `copy_sql` | AI: copy the call's SQL |
+| `[keys.ai]` | `open_in_console` | AI: open the call's SQL in a new console |
 | `[keys.vim]` | `leader` | The leader (`Space` by default) |
 | `[keys.vim]` | `run` | Run the query |
 | `[keys.vim]` | `explain` | Explain the query |

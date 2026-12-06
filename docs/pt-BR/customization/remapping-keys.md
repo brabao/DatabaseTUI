@@ -117,6 +117,8 @@ Os nomes, por tabela (a ordem da lista decide entre duas teclas suas):
 | `[keys]` | `toggle_keymap` | Alternar teclado padrão/vim |
 | `[keys]` | `toggle_tx_mode` | Alternar autocommit/manual |
 | `[keys]` | `reload_snippets` | Recarregar snippets |
+| `[keys]` | `toggle_ai` | IA: mostrar, focar, ocultar |
+| `[keys]` | `set_ai_key` | IA: configurar a chave de API |
 | `[keys.files]` | `open` | Abrir arquivo / expandir pasta |
 | `[keys.files]` | `new_file` | Novo arquivo |
 | `[keys.files]` | `new_folder` | Nova pasta |
@@ -153,6 +155,12 @@ Os nomes, por tabela (a ordem da lista decide entre duas teclas suas):
 | `[keys.output]` | `reopen` | Abrir SQL em novo console |
 | `[keys.output]` | `view_sql` | Ver SQL completo |
 | `[keys.output]` | `copy_sql` | Copiar SQL |
+| `[keys.ai]` | `send` | IA: enviar a pergunta |
+| `[keys.ai]` | `new_conversation` | IA: nova conversa |
+| `[keys.ai]` | `toggle_mode` | IA: alternar modo Leitura / Livre |
+| `[keys.ai]` | `expand_call` | IA: expandir / recolher a chamada |
+| `[keys.ai]` | `copy_sql` | IA: copiar o SQL da chamada |
+| `[keys.ai]` | `open_in_console` | IA: abrir o SQL da chamada num console novo |
 | `[keys.vim]` | `leader` | A leader (`Space` por padrão) |
 | `[keys.vim]` | `run` | Executar a consulta |
 | `[keys.vim]` | `explain` | EXPLAIN da consulta |

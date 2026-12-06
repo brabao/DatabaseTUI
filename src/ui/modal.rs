@@ -1820,6 +1820,7 @@ fn help_lines(t: &Theme, vim: bool, bindings: &Bindings) -> Vec<Line<'static>> {
         (Msg::ResultTitleEmpty, PanelScope::Result),
         (Msg::PlanTitle, PanelScope::Plan),
         (Msg::OutputTitle, PanelScope::Output),
+        (Msg::AiTitle, PanelScope::Ai),
     ] {
         out.push(Line::raw(""));
         out.push(heading(title));

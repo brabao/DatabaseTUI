@@ -1,0 +1,44 @@
+---
+source: src/ui/ai_panel.rs
+expression: "screen(panel(Some(&fail), None, &theme, locale), w, h)"
+---
+╭ AI ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│vendas_prod/loja · claude-opus-5-5                                                                   mode: ● Read-only│
+│you: quantos clientes?                                                                                                │
+│agent: Vou contar os                                                                                                  │
+│(interrupted)                                                                                                         │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│─ error: Erro de rede ao falar com o provedor: connection reset ──────────────────────────────────────────────────────│
+│> e em dezembro?▏                                                                                                     │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯

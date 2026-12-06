@@ -38,6 +38,8 @@ pub enum BottomTab {
     Result,
     /// Execution history.
     Output,
+    /// The AI agent's conversation of the active editor tab.
+    Ai,
 }
 
 /// A focusable panel.
@@ -49,7 +51,7 @@ pub enum Focus {
     Databases,
     /// SQL editor.
     Editor,
-    /// Bottom dock (Result/Output).
+    /// Bottom dock (Result/Output/AI).
     Bottom,
 }
 
@@ -131,15 +133,15 @@ impl Visibility {
     }
 }
 
-/// A panel addressed by `F1`–`F4` / `Alt+1`–`Alt+4`.
+/// A panel addressed by `F1`–`F4` / `Alt+1`–`Alt+5`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelKey {
     /// `F1` / `Alt+1`.
     Files,
     /// `F2` / `Alt+2`.
     Databases,
-    /// `F3` / `Alt+3` (Result) and `F4` / `Alt+4` (Output), which share the
-    /// bottom dock.
+    /// `F3` / `Alt+3` (Result), `F4` / `Alt+4` (Output) and `Alt+5` (AI),
+    /// which share the bottom dock.
     Bottom(BottomTab),
 }
 
@@ -949,6 +951,7 @@ mod tests {
                 let t = match tab {
                     BottomTab::Result => tr(Msg::ResultTitleEmpty),
                     BottomTab::Output => tr(Msg::OutputTitle),
+                    BottomTab::Ai => tr(Msg::AiTitle),
                 };
                 f.render_widget(panel(t), a);
             }

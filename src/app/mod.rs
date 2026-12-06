@@ -14,9 +14,11 @@
 //! it), `plan` (EXPLAIN and its confirmation), `results` (copying and
 //! exporting results), `tx` (Commit/Rollback, the transaction mode and
 //! closing with a transaction open), `ssh` (the questions SSH tunnels ask
-//! the user), `vim` (the glue between the vim engine and the app) and
-//! `draw` (rendering).
+//! the user), `vim` (the glue between the vim engine and the app),
+//! `ai` (the AI tab: its conversations and the agent tasks) and `draw`
+//! (rendering).
 
+mod ai;
 pub mod completion;
 mod connect;
 mod dbpanel;
@@ -98,6 +100,8 @@ enum PanelLine {
     DbFilter,
     /// The Result grid search.
     GridSearch,
+    /// The AI tab's question.
+    AiInput,
 }
 
 impl PanelLine {
@@ -106,6 +110,7 @@ impl PanelLine {
         PanelLine::FilesFilter,
         PanelLine::DbFilter,
         PanelLine::GridSearch,
+        PanelLine::AiInput,
     ];
 }
 
@@ -302,6 +307,8 @@ pub struct App {
     deferred_files: Vec<(u64, editor::Pos)>,
     /// Deferred files that could no longer be read, not reported yet.
     deferred_missing: usize,
+    /// The AI tab: conversations, agent tasks and the input line.
+    ai: ai::AiState,
 }
 
 impl App {
@@ -501,6 +508,7 @@ impl App {
             editor_area: None,
             deferred_files: Vec::new(),
             deferred_missing: 0,
+            ai: ai::AiState::new(settings.ai.clone()),
         };
         for (msg, level) in startup {
             app.append_status(msg, level);
@@ -546,6 +554,7 @@ impl App {
             control = self.tx_after_event();
         }
         self.sync_idle_tx_modes();
+        self.sync_ai();
         self.drop_stale_connect_test();
         self.sync_ssh_preview();
         self.close_vim_cmdline_if_left(before);
@@ -628,8 +637,7 @@ impl App {
             } => self.on_ssh_preview(form_id, &text_for, result),
             AppEvent::KeyringStoreFailed(e) => self.on_keyring_store_failed(&e),
             AppEvent::SshPrompt { id, request, reply } => self.on_ssh_prompt(id, request, reply),
-            // Wired to the conversation by a later task.
-            AppEvent::Agent(..) => {}
+            AppEvent::Agent(id, ev) => self.on_agent(id, ev),
             AppEvent::PersistError(msg) => {
                 self.persist_failed = true;
                 self.last_session.clear();
@@ -659,6 +667,7 @@ impl App {
     /// before dropping the runtime.
     pub fn shutdown(mut self) -> Vec<JoinHandle<()>> {
         self.autosave_now();
+        self.ai.shutdown();
         self.close_sessions(|_| true);
         for job in self.exports.values() {
             job.handle.cancel();
@@ -1001,6 +1010,7 @@ impl App {
         match (self.focus, self.vis.bottom) {
             (Focus::Bottom, Some(BottomTab::Output)) => Some(PanelLine::OutputSearch),
             (Focus::Bottom, Some(BottomTab::Result)) => Some(PanelLine::GridSearch),
+            (Focus::Bottom, Some(BottomTab::Ai)) => Some(PanelLine::AiInput),
             (Focus::Files, _) => Some(PanelLine::FilesFilter),
             (Focus::Databases, _) => Some(PanelLine::DbFilter),
             _ => None,
@@ -1030,6 +1040,7 @@ impl App {
             Some(PanelLine::FilesFilter) => self.files.filter_key(k),
             Some(PanelLine::DbFilter) => self.tree.filter_key(k, &self.cache),
             Some(PanelLine::GridSearch) => self.grid_search_key(k),
+            Some(PanelLine::AiInput) => self.ai_input_key(k),
             None => false,
         }
     }
@@ -1041,6 +1052,7 @@ impl App {
             Some(PanelLine::FilesFilter) => self.files.filtering(),
             Some(PanelLine::DbFilter) => self.tree.filtering(),
             Some(PanelLine::GridSearch) => self.grid_searching(),
+            Some(PanelLine::AiInput) => self.ai_typing(),
             None => false,
         }
     }
@@ -1062,6 +1074,8 @@ impl App {
                         tab.results.stop_search();
                     }
                 }
+                // Its text stays for when the tab is back.
+                PanelLine::AiInput => {}
             }
         }
     }
@@ -1095,6 +1109,24 @@ impl App {
                 let page = inner(rects.bottom).saturating_sub(search);
                 self.output.nav(n, page);
             }
+            (Focus::Bottom, Some(BottomTab::Ai)) => {
+                let page = inner(rects.bottom).saturating_sub(3).max(1);
+                match n.nav {
+                    nav::Nav::Up => self.ai_scroll(true, n.count),
+                    nav::Nav::Down => self.ai_scroll(false, n.count),
+                    nav::Nav::PageUp => self.ai_scroll(true, page),
+                    nav::Nav::PageDown => self.ai_scroll(false, page),
+                    nav::Nav::HalfPageUp => self.ai_scroll(true, page / 2),
+                    nav::Nav::HalfPageDown => self.ai_scroll(false, page / 2),
+                    nav::Nav::Home | nav::Nav::Top | nav::Nav::FirstRow => {
+                        self.ai_scroll(true, usize::MAX)
+                    }
+                    nav::Nav::End | nav::Nav::Bottom | nav::Nav::LastRow => {
+                        self.ai_scroll(false, usize::MAX)
+                    }
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }
@@ -1106,7 +1138,11 @@ impl App {
             Action::Explain => self.explain(false),
             Action::ExplainAnalyze => self.explain(true),
             Action::Format => self.format_active(None),
-            Action::Cancel => self.cancel(),
+            Action::Cancel => {
+                if !self.ai_cancel() {
+                    self.cancel();
+                }
+            }
             Action::Commit => self.tx_command(true),
             Action::Rollback => self.tx_command(false),
             Action::ChooseConnection => self.open_picker(None),
@@ -1129,6 +1165,7 @@ impl App {
             Action::ToggleDatabases => self.panel(PanelKey::Databases),
             Action::ToggleResult => self.panel(PanelKey::Bottom(BottomTab::Result)),
             Action::ToggleOutput => self.panel(PanelKey::Bottom(BottomTab::Output)),
+            Action::ToggleAi => self.panel(PanelKey::Bottom(BottomTab::Ai)),
             Action::Fullscreen => self.toggle(|v| v.toggle_fullscreen()),
             Action::FocusNext => self.move_focus(FocusDir::Next),
             Action::FocusPrev => self.move_focus(FocusDir::Prev),
@@ -1195,11 +1232,18 @@ impl App {
             Action::ToggleKeymap => self.toggle_keymap(),
             Action::ToggleTxMode => self.toggle_tx_mode(),
             Action::ReloadSnippets => self.reload_snippets(),
+            Action::AiSend => self.ai_send(),
+            Action::AiNewConversation => self.ai_new_conversation(),
+            Action::AiToggleMode => self.ai_toggle_mode(),
+            Action::AiSetKey => self.ai_set_key(),
+            Action::AiExpandCall => self.ai_expand_call(),
+            Action::AiCopySql => self.ai_copy_sql(),
+            Action::AiOpenInConsole => self.ai_open_in_console(),
         }
         Control::Continue
     }
 
-    /// `F1`–`F4` / `Alt+1`–`Alt+4`: show and focus, focus, or hide.
+    /// `F1`–`F4` / `Alt+1`–`Alt+5`: show and focus, focus, or hide.
     fn panel(&mut self, p: PanelKey) {
         self.focus = panel_key(&mut self.vis, self.focus, p);
     }
