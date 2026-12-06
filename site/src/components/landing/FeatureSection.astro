@@ -1,10 +1,12 @@
 ---
 // The section of one feature: number, title, short text, 3–5 points and the link to its docs
-// page, beside its demo in a terminal frame. `flip` puts the demo on the left.
+// page, beside its demo in a terminal frame (or, for an entry without a demo, its snippet).
+// `flip` puts the demo on the left.
 import { type Locale } from '../../i18n';
 import { inline, landing } from '../../i18n/landing';
 import { type Feature } from '../../data/features';
 import DemoVideo from './DemoVideo.astro';
+import Snippet from './Snippet.astro';
 
 interface Props {
   feature: Feature;
@@ -19,9 +21,10 @@ interface Props {
 const { feature, locale, index, count, docsUrl, flip = false } = Astro.props;
 const t = landing[locale];
 const title = feature.title[locale];
+const media = Boolean(feature.demo || feature.snippet);
 ---
 
-<section id={feature.id} class:list={['feature', { flip, 'no-demo': !feature.demo }]} aria-labelledby={`${feature.id}-title`}>
+<section id={feature.id} class:list={['feature', { flip, 'no-demo': !media }]} aria-labelledby={`${feature.id}-title`}>
   <div class="copy reveal">
     <p class="eyebrow">{t.sectionCount(index, count)}</p>
     <h2 id={`${feature.id}-title`}>{title}</h2>
@@ -39,9 +42,13 @@ const title = feature.title[locale];
     </a>
   </div>
   {
-    feature.demo && (
+    media && (
       <div class="media reveal">
-        <DemoVideo demo={feature.demo} label={`${t.recording} ${title}`} title={`databasetui — ${title}`} />
+        {feature.demo ? (
+          <DemoVideo demo={feature.demo} label={`${t.recording} ${title}`} title={`databasetui — ${title}`} />
+        ) : (
+          feature.snippet && <Snippet title={feature.snippet.title} code={feature.snippet.code[locale]} />
+        )}
       </div>
     )
   }

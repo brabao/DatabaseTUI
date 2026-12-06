@@ -47,7 +47,9 @@ jobs:
           cache-dependency-path: site/package-lock.json
       - run: npm ci
       - run: npm run build
-      # Unit tests of the link plugin and checker, then every internal link of the build.
+      # check-landing.mjs opens the landing pages in Chromium (Playwright, a devDependency).
+      - run: npx playwright install --with-deps chromium
+      # Unit tests, every internal link of the build, then the landing pages in a browser.
       - run: npm run check
       - if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v3

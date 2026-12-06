@@ -1,0 +1,112 @@
+---
+// A terminal window: window dots, a title and, optionally, a lit tag at the right of the title
+// bar, around its slot. DemoVideo puts a demo in it; FeatureSection a snippet; Install the
+// install commands.
+interface Props {
+  /** The text in the title bar. */
+  title: string;
+  /** A short tag at the right of the title bar, with a lit dot (the demo's name). */
+  tag?: string;
+}
+
+const { title, tag } = Astro.props;
+---
+
+<figure class="term">
+  <div class="bar" aria-hidden="true">
+    <span class="dots"><i></i><i></i><i></i></span>
+    <span class="title">{title}</span>
+    {tag && <span class="live"><i></i>{tag}</span>}
+  </div>
+  <slot />
+</figure>
+
+<style>
+  .term {
+    position: relative;
+    margin: 0;
+    overflow: hidden;
+    border-radius: 14px;
+    background: #0d0f14;
+    box-shadow:
+      0 0 0 1px rgb(86 182 194 / 0.22),
+      0 1px 0 0 rgb(255 255 255 / 0.06) inset,
+      0 24px 80px -24px rgb(0 0 0 / 0.9),
+      0 0 120px -30px rgb(86 182 194 / 0.35);
+  }
+  /* A lit top edge, in the logo's gradient. */
+  .term::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: 12%;
+    right: 12%;
+    z-index: 1;
+    height: 1px;
+    background: linear-gradient(90deg, transparent, #56b6c2 30%, #7aa2f7 70%, transparent);
+    box-shadow: 0 0 12px 1px rgb(86 182 194 / 0.45);
+  }
+  .bar {
+    display: flex;
+    align-items: center;
+    gap: 0.875rem;
+    height: 2.25rem;
+    padding: 0 0.875rem;
+    background: linear-gradient(180deg, #1a1d24, #14161c);
+    border-bottom: 1px solid #23262f;
+    font-family: var(--dtui-font-mono);
+    font-size: 0.75rem;
+    color: var(--dtui-dim);
+  }
+  .dots {
+    display: flex;
+    gap: 0.4rem;
+  }
+  .dots i {
+    width: 0.65rem;
+    height: 0.65rem;
+    border-radius: 50%;
+    background: #2c3039;
+  }
+  .dots i:first-child {
+    background: #f7768e;
+  }
+  .dots i:nth-child(2) {
+    background: #ff9e64;
+  }
+  .dots i:nth-child(3) {
+    background: #9ece6a;
+  }
+  .title {
+    flex: 1;
+    min-width: 0;
+    text-align: center;
+    color: #a9aeb8;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .live {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    color: var(--dtui-teal);
+  }
+  .live i {
+    width: 0.45rem;
+    height: 0.45rem;
+    border-radius: 50%;
+    background: var(--dtui-teal);
+    box-shadow: 0 0 8px var(--dtui-teal);
+  }
+  /* Without a tag, keep the title centred: a spacer as wide as the dots. */
+  .bar:not(:has(.live))::after {
+    content: '';
+    width: 2.75rem;
+  }
+  @media (max-width: 30rem) {
+    .live {
+      display: none;
+    }
+  }
+</style>

@@ -1,0 +1,177 @@
+---
+// The install section near the end: the one-line installer for Linux and macOS, the same in
+// Termux on Android, and from source, as copyable lines in a terminal frame, with a link to the
+// installation page. The commands are those of docs/<lang>/getting-started/installation.md.
+// (Its id is not `install`: that is the anchor of the install feature's section.)
+import { type Locale } from '../../i18n';
+import { installCommand, installDocs, landing, sourceCommand, termuxCommand } from '../../i18n/landing';
+import CopyCommand from './CopyCommand.astro';
+import Terminal from './Terminal.astro';
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const t = landing[locale];
+const c = t.installComments;
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+
+const blocks = [
+  { comment: c.unix, commands: [installCommand] },
+  { comment: c.termux, commands: [termuxCommand, installCommand], after: c.termuxPath },
+  { comment: c.source, commands: [sourceCommand] },
+];
+---
+
+<section id="quick-install" class="install" aria-labelledby="quick-install-title">
+  <header class="head reveal">
+    <p class="eyebrow">{t.installEyebrow}</p>
+    <h2 id="quick-install-title">{t.installTitle}</h2>
+    <p class="lead">{t.installLead}</p>
+  </header>
+
+  <div class="window reveal">
+    <Terminal title="sh">
+      <div class="session">
+        {
+          blocks.map((block) => (
+            <div class="block">
+              <p class="comment">{block.comment}</p>
+              {block.commands.map((command) => (
+                <CopyCommand command={command} locale={locale} label={t.copyCommandLabel} plain />
+              ))}
+              {block.after && <p class="comment">{block.after}</p>}
+            </div>
+          ))
+        }
+      </div>
+    </Terminal>
+  </div>
+
+  <p class="more reveal">
+    <a href={`${base}/${locale}/${installDocs}/`}>
+      {t.installGuide}
+      <span aria-hidden="true">→</span>
+    </a>
+  </p>
+</section>
+
+<style>
+  .install {
+    position: relative;
+    max-width: 80rem;
+    margin: 0 auto;
+    padding: clamp(4rem, 12vh, 8rem) clamp(1rem, 4vw, 2.5rem) clamp(4.5rem, 13vh, 8rem);
+    scroll-margin-top: 4.5rem;
+  }
+  .install::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: 50%;
+    width: min(60rem, 90%);
+    height: 1px;
+    transform: translateX(-50%);
+    background: linear-gradient(90deg, transparent, rgb(86 182 194 / 0.4), rgb(122 162 247 / 0.4), transparent);
+  }
+  /* The opening's glow again, behind the window. */
+  .install::after {
+    content: '';
+    position: absolute;
+    inset: 30% 15% 10%;
+    z-index: -1;
+    border-radius: 50%;
+    background:
+      radial-gradient(closest-side, rgb(86 182 194 / 0.18), transparent),
+      radial-gradient(closest-side at 70% 60%, rgb(122 162 247 / 0.14), transparent);
+    filter: blur(40px);
+    pointer-events: none;
+  }
+  .head {
+    max-width: 44rem;
+    margin: 0 auto clamp(2rem, 5vh, 3rem);
+    text-align: center;
+  }
+  .eyebrow {
+    margin: 0 0 0.75rem;
+    color: var(--dtui-teal);
+    font-family: var(--dtui-font-mono);
+    font-size: 0.875rem;
+    letter-spacing: 0.02em;
+  }
+  h2 {
+    margin: 0;
+    font-family: var(--dtui-font-mono);
+    font-size: clamp(1.75rem, 3.6vw, 2.75rem);
+    font-weight: 700;
+    line-height: 1.15;
+    letter-spacing: -0.035em;
+    color: #f4f6fa;
+    text-wrap: balance;
+  }
+  .lead {
+    margin: 1rem 0 0;
+    color: #a3a8b3;
+    font-size: 1.0625rem;
+    text-wrap: balance;
+  }
+
+  .window {
+    max-width: 56rem;
+    margin: 0 auto;
+  }
+  .session {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1.25rem;
+    padding: 1.4rem 1rem 1.5rem 1.4rem;
+    font-family: var(--dtui-font-mono);
+    font-size: 0.875rem;
+  }
+  .block {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.15rem;
+  }
+  .comment {
+    margin: 0;
+    color: var(--dtui-dim);
+    font-style: italic;
+    line-height: 1.9;
+    overflow-wrap: anywhere;
+  }
+
+  .more {
+    margin: 2rem 0 0;
+    text-align: center;
+  }
+  .more a {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    color: var(--dtui-teal);
+    font-family: var(--dtui-font-mono);
+    font-size: 0.9375rem;
+    font-weight: 600;
+    text-decoration: none;
+  }
+  .more span {
+    transition: transform 0.2s;
+  }
+  .more a:hover,
+  .more a:focus-visible {
+    color: #7fd4de;
+  }
+  .more a:hover span,
+  .more a:focus-visible span {
+    transform: translateX(4px);
+  }
+
+  @media (max-width: 30rem) {
+    .session {
+      padding: 1.1rem 0.6rem 1.2rem 1rem;
+      font-size: 0.8125rem;
+    }
+  }
+</style>

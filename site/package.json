@@ -14,7 +14,7 @@
     "build": "astro build",
     "preview": "astro preview",
     "test": "node --test \"plugins/*.test.mjs\" \"scripts/*.test.mjs\"",
-    "check": "npm test && node scripts/check-links.mjs dist"
+    "check": "npm test && node scripts/check-links.mjs dist && node scripts/check-landing.mjs"
   },
   "dependencies": {
     "@astrojs/markdown-remark": "^7.3.10",
@@ -24,5 +24,8 @@
     "astro": "^7.4.14",
     "starlight-llms-txt": "^0.12.0",
     "unist-util-visit": "^5.2.0"
+  },
+  "devDependencies": {
+    "playwright": "1.63.0"
   }
 }

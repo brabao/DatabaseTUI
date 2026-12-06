@@ -2,8 +2,9 @@
 // src/data/features.ts. Run with `npm test`.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { checkFeatures } from './check-features.mjs';
+import { checkFeatures, checkHeroDemo } from './check-features.mjs';
 import { features } from '../src/data/features.ts';
+import { heroDemo } from '../src/i18n/landing.ts';
 
 const text = (en, pt = en) => ({ en, 'pt-br': pt });
 
@@ -57,4 +58,21 @@ test('duplicate ids, bad ids, empty texts and uneven points are reported', () =>
 test('the features of the landing page pass', () => {
   assert.ok(features.length > 0);
   assert.deepEqual(checkFeatures(features), []);
+});
+
+test('a snippet needs a title and code in both languages', () => {
+  const fine = { ...valid(), id: 'g', snippet: { title: 'config.toml', code: text('a = 1', 'a = 1') } };
+  const broken = { ...valid(), id: 'h', snippet: { title: ' ', code: { en: 'a = 1' } } };
+  assert.deepEqual(checkFeatures([fine, broken]), ['h: snippet has no title', 'h: snippet has no pt-br code']);
+});
+
+test('the hero demo needs its videos and poster', () => {
+  assert.deepEqual(checkHeroDemo('overview'), []);
+  assert.deepEqual(checkHeroDemo('no-such-demo'), [
+    'hero demo "no-such-demo": missing site/public/media/no-such-demo.webm',
+    'hero demo "no-such-demo": missing site/public/media/no-such-demo.mp4',
+    'hero demo "no-such-demo": missing docs/media/no-such-demo.png',
+  ]);
+  assert.deepEqual(checkHeroDemo(''), ['hero: no demo']);
+  assert.deepEqual(checkHeroDemo(heroDemo), []);
 });
