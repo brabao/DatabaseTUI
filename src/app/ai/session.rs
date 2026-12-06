@@ -1,0 +1,692 @@
+//! The agent's own database session: opening it, `run_sql`, its events
+//! and its time limits.
+
+use std::time::{Duration, Instant};
+
+use jiff::Timestamp;
+
+use super::{AgentSession, Answer, Called, PendingCall, PendingKind, RunEnd, SqlRun};
+use crate::ai::agent::ToolReply;
+use crate::ai::guard::{self, AgentMode, Verdict};
+use crate::ai::tools::{self, Limits};
+use crate::app::App;
+use crate::config::connections::ConnectionConfig;
+use crate::db::types::{ExecSummary, StatementKind, TxMode, Value};
+use crate::db::worker::{
+    spawn_session, SessionCommand, SessionEvent, SessionHandle, SessionId, SessionSpec, PAGE_SIZE,
+};
+use crate::db::{ConnectContext, DbError};
+use crate::output::{NewEntry, RunSource, RunStatus};
+use crate::sql::{classify, Dialect};
+
+/// How long after cancelling a timed-out statement the agent waits for the
+/// database to give it up before dropping the session.
+const CANCEL_GRACE: Duration = Duration::from_secs(5);
+
+/// What `run_sql` answers for a statement that would need the user's
+/// confirmation (Free mode; the dialogs come with the Free mode's
+/// transaction).
+const NEEDS_CONFIRMATION: &str = "This statement needs the user's confirmation, which cannot \
+                                  be asked yet. Tell the user to run it themselves.";
+
+/// What the agent's session for `read_only` mode is opened with: the tab's
+/// connection and database, autocommit, read-only in Read-only mode.
+fn agent_spec(
+    config: ConnectionConfig,
+    database: Option<String>,
+    read_only: bool,
+    ctx: ConnectContext,
+    timeout: Duration,
+) -> SessionSpec {
+    SessionSpec {
+        config,
+        database,
+        ctx,
+        timeout,
+        mode: TxMode::Auto,
+        read_only,
+    }
+}
+
+impl App {
+    /// The agent session of tab `tab_id`'s conversation for its mode and
+    /// the tab's database, opened (or reopened, after the mode or the
+    /// database changed) if needed.
+    pub(super) fn ai_session(
+        &mut self,
+        tab_id: u64,
+        cfg: &ConnectionConfig,
+    ) -> Option<SessionHandle> {
+        let database = self.tabs.get(tab_id)?.database.clone();
+        let c = self.ai.convs.get_mut(&tab_id)?;
+        let read_only = c.conv.mode == AgentMode::ReadOnly;
+        if let Some(s) = &c.session {
+            if s.read_only == read_only && s.database == database {
+                return Some(s.handle.clone());
+            }
+        }
+        let old = c.session.take();
+        let conn_id = c.connection_id.clone();
+        if let Some(old) = old {
+            self.ai_close_session(&conn_id, old);
+        }
+        let id = self.next_session_id();
+        let spec = agent_spec(
+            cfg.clone(),
+            database.clone(),
+            read_only,
+            self.connect_ctx(),
+            self.connect_timeout,
+        );
+        let handle = spawn_session(&self.rt, id, spec, self.session_tx.clone());
+        let c = self.ai.convs.get_mut(&tab_id)?;
+        c.session = Some(AgentSession {
+            handle: handle.clone(),
+            read_only,
+            database,
+            connected_db: None,
+            pending: None,
+        });
+        Some(handle)
+    }
+
+    /// Closes an agent session of connection `conn_id`; a statement it was
+    /// running is recorded as cancelled.
+    pub(super) fn ai_close_session(&mut self, conn_id: &str, mut s: AgentSession) {
+        s.handle.send(SessionCommand::Close);
+        if let Some(PendingCall {
+            kind: PendingKind::Sql(run),
+            since,
+            ..
+        }) = s.pending.take()
+        {
+            let end = RunEnd {
+                status: RunStatus::Cancelled,
+                kind: StatementKind::Other,
+                rows: None,
+                partial: false,
+                duration: since.elapsed(),
+                error: None,
+            };
+            let entry = self.ai_entry(conn_id, &s, &run, end);
+            self.record(entry);
+        }
+    }
+
+    /// Stops waiting for a call the user cancelled: its statement is
+    /// cancelled and recorded as such.
+    pub(super) fn ai_abandon(&mut self, tab_id: u64, p: PendingCall) {
+        let PendingKind::Sql(run) = &p.kind else {
+            return;
+        };
+        let Some(c) = self.ai.convs.get(&tab_id) else {
+            return;
+        };
+        let Some(s) = &c.session else {
+            return;
+        };
+        s.handle.send(SessionCommand::Cancel);
+        let end = RunEnd {
+            status: RunStatus::Cancelled,
+            kind: StatementKind::Other,
+            rows: None,
+            partial: false,
+            duration: p.since.elapsed(),
+            error: None,
+        };
+        let entry = self.ai_entry(&c.connection_id, s, run, end);
+        self.record(entry);
+    }
+
+    /// The history entry of a statement the agent ran.
+    fn ai_entry(&self, conn_id: &str, s: &AgentSession, run: &SqlRun, end: RunEnd) -> NewEntry {
+        let cfg = self.store.get(conn_id);
+        let kind = match end.kind {
+            StatementKind::Other => cfg.map_or(StatementKind::Other, |c| {
+                classify(&run.sql, Dialect::for_kind(c.kind))
+            }),
+            k => k,
+        };
+        NewEntry {
+            at: run.at,
+            connection_id: conn_id.to_string(),
+            connection_name: cfg.map_or_else(|| conn_id.to_string(), |c| c.name.clone()),
+            sql: run.sql.clone(),
+            kind,
+            status: end.status,
+            rows: end.rows,
+            partial: end.partial,
+            duration_ms: u64::try_from(end.duration.as_millis()).unwrap_or(u64::MAX),
+            error: end.error,
+            tab_key: None,
+            stmt_offset: None,
+            error_pos: None,
+            database: s.connected_db.clone().or_else(|| s.database.clone()),
+            source: RunSource::Agent,
+        }
+    }
+
+    /// Makes `p` the call tab `tab_id`'s agent session waits for.
+    pub(super) fn ai_set_pending(&mut self, tab_id: u64, p: PendingCall) {
+        if let Some(s) = self
+            .ai
+            .convs
+            .get_mut(&tab_id)
+            .and_then(|c| c.session.as_mut())
+        {
+            s.pending = Some(p);
+        }
+    }
+
+    /// `run_sql`: checks the statement against the mode, then runs it on
+    /// the agent's session.
+    pub(super) fn ai_run_sql(
+        &mut self,
+        tab_id: u64,
+        item: usize,
+        call_id: String,
+        reply: ToolReply,
+        sql: String,
+    ) {
+        let since = Instant::now();
+        let call = Called {
+            item,
+            call_id,
+            reply,
+            since,
+        };
+        let mode = self.ai.convs.get(&tab_id).map(|c| c.conv.mode);
+        let (Some(cfg), Some(mode)) = (self.ai_connection(tab_id), mode) else {
+            return call.answer(
+                self,
+                tab_id,
+                Answer::failed("the editor tab has no connection"),
+            );
+        };
+        let dialect = Dialect::for_kind(cfg.kind);
+        match guard::check(&sql, dialect, mode, cfg.production) {
+            Err(r) => return call.answer(self, tab_id, Answer::refused(r.message())),
+            Ok(Verdict::Run) => {}
+            Ok(Verdict::ConfirmImplicitCommit | Verdict::ConfirmDestructive(_)) => {
+                return call.answer(self, tab_id, Answer::refused(NEEDS_CONFIRMATION));
+            }
+        }
+        let Some(handle) = self.ai_session(tab_id, &cfg) else {
+            return call.answer(self, tab_id, Answer::failed("no database session"));
+        };
+        self.next_run += 1;
+        let run_id = self.next_run;
+        handle.send(SessionCommand::Execute {
+            run_id,
+            statements: vec![sql.clone()],
+        });
+        let run = SqlRun {
+            run_id,
+            sql,
+            at: Timestamp::now(),
+            has_result: false,
+            columns: Vec::new(),
+            rows: Vec::new(),
+            page: 0,
+            timed_out: false,
+        };
+        self.ai_set_pending(tab_id, call.pending(PendingKind::Sql(run)));
+    }
+
+    /// The connection of the conversation whose agent session is `id`.
+    pub(in crate::app) fn ai_session_connection(&self, id: SessionId) -> Option<String> {
+        self.ai
+            .convs
+            .values()
+            .find(|c| c.session.as_ref().is_some_and(|s| s.handle.id == id))
+            .map(|c| c.connection_id.clone())
+    }
+
+    /// An event of agent session `id` (see [`App::ai_session_connection`]).
+    pub(in crate::app) fn on_ai_session(&mut self, id: SessionId, ev: SessionEvent) {
+        let Some(tab_id) = self
+            .ai
+            .convs
+            .iter()
+            .find(|(_, c)| c.session.as_ref().is_some_and(|s| s.handle.id == id))
+            .map(|(t, _)| *t)
+        else {
+            return;
+        };
+        match ev {
+            SessionEvent::Connected { database, .. } => {
+                if let Some(s) = self.ai_session_mut(tab_id) {
+                    s.connected_db = database;
+                }
+            }
+            SessionEvent::DatabaseChanged { database } => {
+                if let Some(s) = self.ai_session_mut(tab_id) {
+                    s.connected_db = database;
+                }
+            }
+            SessionEvent::ConnectFailed(e) => self.ai_session_lost(tab_id, e.localized()),
+            SessionEvent::Disconnected { error, .. } => {
+                self.ai_session_lost(tab_id, error.localized());
+            }
+            SessionEvent::WorkerDied { message } => self.ai_session_lost(tab_id, message),
+            SessionEvent::Columns { run_id, columns } => {
+                if let Some(run) = self.ai_run_mut(tab_id, run_id) {
+                    run.has_result = true;
+                    run.columns = columns;
+                }
+            }
+            SessionEvent::Rows {
+                run_id,
+                rows,
+                complete,
+            } => self.ai_rows(tab_id, run_id, rows, complete),
+            SessionEvent::Done {
+                run_id,
+                summary,
+                elapsed,
+                ..
+            } => self.ai_done(tab_id, run_id, &summary, elapsed),
+            SessionEvent::Failed {
+                run_id,
+                error,
+                elapsed,
+                ..
+            } => self.ai_failed(tab_id, run_id, error, elapsed),
+            SessionEvent::Metadata {
+                generation,
+                request,
+                result,
+            } => self.ai_metadata(tab_id, generation, request, result),
+            SessionEvent::CancelFailed { error } => {
+                let timed_out = self
+                    .ai_session_mut(tab_id)
+                    .and_then(|s| s.pending.as_ref())
+                    .is_some_and(|p| matches!(&p.kind, PendingKind::Sql(r) if r.timed_out));
+                if timed_out {
+                    let msg = format!("{} ({})", self.ai_timeout_text(), error.localized());
+                    self.ai_session_lost(tab_id, msg);
+                }
+            }
+            SessionEvent::Connecting { .. }
+            | SessionEvent::Started { .. }
+            | SessionEvent::Plan { .. }
+            | SessionEvent::TxState { .. }
+            | SessionEvent::TxDone { .. }
+            | SessionEvent::TxNotice(_)
+            | SessionEvent::Draining { .. } => {}
+        }
+    }
+
+    pub(super) fn ai_session_mut(&mut self, tab_id: u64) -> Option<&mut AgentSession> {
+        self.ai.convs.get_mut(&tab_id)?.session.as_mut()
+    }
+
+    /// The statement `run_id` the agent's session of tab `tab_id` runs,
+    /// if the agent still waits for it.
+    fn ai_run_mut(&mut self, tab_id: u64, run_id: u64) -> Option<&mut SqlRun> {
+        match &mut self.ai_session_mut(tab_id)?.pending.as_mut()?.kind {
+            PendingKind::Sql(run) if run.run_id == run_id => Some(run),
+            _ => None,
+        }
+    }
+
+    /// What a statement that ran past `query_timeout` answers.
+    fn ai_timeout_text(&self) -> String {
+        format!(
+            "query timed out after {} s",
+            self.ai.settings.agent.query_timeout.as_secs()
+        )
+    }
+
+    /// The agent's session of tab `tab_id` is gone (`msg` says why): the
+    /// call waiting for it fails, and the next one opens another.
+    fn ai_session_lost(&mut self, tab_id: u64, msg: String) {
+        let Some(c) = self.ai.convs.get_mut(&tab_id) else {
+            return;
+        };
+        let Some(mut s) = c.session.take() else {
+            return;
+        };
+        let conn_id = c.connection_id.clone();
+        s.handle.send(SessionCommand::Close);
+        let Some(p) = s.pending.take() else {
+            return;
+        };
+        if let PendingKind::Sql(run) = &p.kind {
+            let end = RunEnd {
+                status: RunStatus::Error,
+                kind: StatementKind::Other,
+                rows: None,
+                partial: false,
+                duration: p.since.elapsed(),
+                error: Some(msg.clone()),
+            };
+            let entry = self.ai_entry(&conn_id, &s, run, end);
+            self.record(entry);
+        }
+        self.ai_reply_pending(tab_id, p, Answer::failed(msg));
+    }
+
+    /// Takes the call tab `tab_id`'s agent session waits for, with the
+    /// session.
+    pub(super) fn ai_take_pending(&mut self, tab_id: u64) -> Option<PendingCall> {
+        self.ai_session_mut(tab_id)?.pending.take()
+    }
+
+    /// Rows of statement `run_id`: kept up to `max_rows` + 1; past that
+    /// the agent gets `max_rows` of them and is told more exist, and the
+    /// statement is stopped.
+    fn ai_rows(&mut self, tab_id: u64, run_id: u64, rows: Vec<Vec<Value>>, complete: bool) {
+        let max_rows = self.ai.settings.agent.max_rows;
+        let Some(c) = self.ai.convs.get_mut(&tab_id) else {
+            return;
+        };
+        let Some(s) = c.session.as_mut() else {
+            return;
+        };
+        let Some(PendingCall {
+            kind: PendingKind::Sql(run),
+            ..
+        }) = s.pending.as_mut()
+        else {
+            return;
+        };
+        if run.run_id != run_id {
+            return;
+        }
+        run.page += rows.len();
+        let room = (max_rows + 1).saturating_sub(run.rows.len());
+        run.rows.extend(rows.into_iter().take(room));
+        if run.rows.len() <= max_rows {
+            if !complete && run.page >= PAGE_SIZE {
+                run.page = 0;
+                s.handle.send(SessionCommand::FetchMore);
+            }
+            return;
+        }
+        // Enough: the rest is not read.
+        s.handle.send(SessionCommand::Cancel);
+        let Some(p) = s.pending.take() else {
+            return;
+        };
+        let PendingKind::Sql(mut run) = p.kind else {
+            return;
+        };
+        run.rows.truncate(max_rows);
+        let limits = Limits::from_settings(&self.ai.settings.agent);
+        let text = tools::format_rows(&run.columns, &run.rows, true, &limits);
+        let n = u64::try_from(run.rows.len()).ok();
+        let elapsed = p.since.elapsed();
+        let end = RunEnd {
+            status: RunStatus::Ok,
+            kind: StatementKind::Select,
+            rows: n,
+            partial: true,
+            duration: elapsed,
+            error: None,
+        };
+        self.ai_record_run(tab_id, &run, end);
+        self.ai_reply(
+            tab_id,
+            p.item,
+            p.call_id,
+            &p.reply,
+            Answer::ok(text, n, elapsed),
+        );
+    }
+
+    /// Statement `run_id` ended well.
+    fn ai_done(&mut self, tab_id: u64, run_id: u64, summary: &ExecSummary, elapsed: Duration) {
+        if self.ai_run_mut(tab_id, run_id).is_none() {
+            return;
+        }
+        let Some(p) = self.ai_take_pending(tab_id) else {
+            return;
+        };
+        let PendingKind::Sql(run) = &p.kind else {
+            return;
+        };
+        let (text, rows) = if run.has_result {
+            let limits = Limits::from_settings(&self.ai.settings.agent);
+            let text = tools::format_rows(&run.columns, &run.rows, false, &limits);
+            (text, u64::try_from(run.rows.len()).ok())
+        } else {
+            (tools::format_write(summary), summary.rows_affected)
+        };
+        let end = RunEnd {
+            status: RunStatus::Ok,
+            kind: summary.kind,
+            rows,
+            partial: false,
+            duration: elapsed,
+            error: None,
+        };
+        self.ai_record_run(tab_id, run, end);
+        self.ai_reply_pending(tab_id, p, Answer::ok(text, rows, elapsed));
+    }
+
+    /// Statement `run_id` failed (or was cancelled after its timeout).
+    fn ai_failed(&mut self, tab_id: u64, run_id: u64, error: DbError, elapsed: Duration) {
+        let Some(run) = self.ai_run_mut(tab_id, run_id) else {
+            return;
+        };
+        let timed_out = run.timed_out && error == DbError::Cancelled;
+        let msg = if timed_out {
+            self.ai_timeout_text()
+        } else {
+            error.localized()
+        };
+        if matches!(error, DbError::ConnectionLost(_)) {
+            // The worker stops: the next call opens another session.
+            return self.ai_session_lost(tab_id, msg);
+        }
+        let Some(p) = self.ai_take_pending(tab_id) else {
+            return;
+        };
+        if let PendingKind::Sql(run) = &p.kind {
+            let end = RunEnd {
+                status: RunStatus::Error,
+                kind: StatementKind::Other,
+                rows: None,
+                partial: false,
+                duration: elapsed,
+                error: Some(msg.clone()),
+            };
+            self.ai_record_run(tab_id, run, end);
+        }
+        self.ai_reply_pending(tab_id, p, Answer::failed(msg));
+    }
+
+    /// Records statement `run` of tab `tab_id`'s agent session.
+    fn ai_record_run(&mut self, tab_id: u64, run: &SqlRun, end: RunEnd) {
+        let Some(c) = self.ai.convs.get(&tab_id) else {
+            return;
+        };
+        let Some(s) = &c.session else {
+            return;
+        };
+        let entry = self.ai_entry(&c.connection_id, s, run, end);
+        self.record(entry);
+    }
+
+    /// When [`App::ai_poll_timers`] next has something to do: the end of
+    /// the time limit of a call some agent session waits for (or of the
+    /// grace after cancelling it).
+    pub(in crate::app) fn ai_next_wakeup(&self) -> Option<Instant> {
+        let timeout = self.ai.settings.agent.query_timeout;
+        self.ai
+            .convs
+            .values()
+            .filter_map(|c| c.session.as_ref()?.pending.as_ref())
+            .map(|p| match &p.kind {
+                PendingKind::Sql(run) if run.timed_out => p.since + timeout + CANCEL_GRACE,
+                _ => p.since + timeout,
+            })
+            .min()
+    }
+
+    /// With every tick: a statement of the agent past `query_timeout` is
+    /// cancelled (and the agent told once the database gave it up, or
+    /// [`CANCEL_GRACE`] later, dropping the session); a metadata load past
+    /// it fails, dropping the session.
+    pub(in crate::app) fn ai_poll_timers(&mut self, now: Instant) {
+        let timeout = self.ai.settings.agent.query_timeout;
+        let mut give_up = Vec::new();
+        for (tab_id, c) in &mut self.ai.convs {
+            let Some(s) = c.session.as_mut() else {
+                continue;
+            };
+            let Some(p) = s.pending.as_mut() else {
+                continue;
+            };
+            if now.saturating_duration_since(p.since) < timeout {
+                continue;
+            }
+            match &mut p.kind {
+                PendingKind::Sql(run) if !run.timed_out => {
+                    run.timed_out = true;
+                    s.handle.send(SessionCommand::Cancel);
+                }
+                PendingKind::Sql(_) => {
+                    if now.saturating_duration_since(p.since) >= timeout + CANCEL_GRACE {
+                        give_up.push((*tab_id, true));
+                    }
+                }
+                PendingKind::Metadata(_) => give_up.push((*tab_id, false)),
+            }
+        }
+        for (tab_id, sql) in give_up {
+            let msg = if sql {
+                self.ai_timeout_text()
+            } else {
+                format!(
+                    "loading the structure timed out after {} s",
+                    timeout.as_secs()
+                )
+            };
+            self.ai_session_lost(tab_id, msg);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::mpsc::{self, Receiver};
+    use std::sync::Arc;
+
+    use sqlx::sqlite::SqliteConnectOptions;
+    use sqlx::{ConnectOptions, Connection, Row};
+    use tokio::runtime::Runtime;
+
+    use super::*;
+    use crate::config::connections::{ConnectionParams, TxDefault};
+    use crate::db::types::DriverKind;
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    /// Passwords in memory only; tunnels that are never used.
+    fn ctx() -> ConnectContext {
+        let secrets =
+            crate::secrets::Secrets::new(Arc::new(crate::secrets::MemorySecretStore::new()));
+        let env = crate::ssh::SshEnv::isolated(Path::new("/nonexistent/dbtui-tests"));
+        ConnectContext::headless(secrets, crate::ssh::Tunnels::new(env))
+    }
+
+    fn sqlite_scalar(rt: &Runtime, path: &Path, sql: &str) -> i64 {
+        rt.block_on(async {
+            let mut c = SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(true)
+                .connect()
+                .await
+                .unwrap();
+            let v: i64 = sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
+                .fetch_one(&mut c)
+                .await
+                .unwrap()
+                .get(0);
+            c.close().await.unwrap();
+            v
+        })
+    }
+
+    /// The next event of run `run_id` that ends it.
+    fn run_end(rx: &Receiver<(SessionId, SessionEvent)>, run_id: u64) -> SessionEvent {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left).expect("the run's end") {
+                (_, ev @ SessionEvent::Done { run_id: r, .. })
+                | (_, ev @ SessionEvent::Failed { run_id: r, .. })
+                    if r == run_id =>
+                {
+                    return ev
+                }
+                (_, SessionEvent::ConnectFailed(e)) => panic!("{e:?}"),
+                _ => {}
+            }
+        }
+    }
+
+    /// The database refuses a write sent straight to the agent's
+    /// Read-only session, past the guard (design §5.2, second layer).
+    #[test]
+    fn read_only_holds_even_past_the_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let rt = Runtime::new().unwrap();
+        let before = sqlite_scalar(
+            &rt,
+            &path,
+            "CREATE TABLE pedidos(id INTEGER); INSERT INTO pedidos VALUES (1), (2); \
+             SELECT count(*) FROM pedidos",
+        );
+        assert_eq!(before, 2);
+        let cfg = ConnectionConfig {
+            id: "t".into(),
+            name: "t".into(),
+            kind: DriverKind::Sqlite,
+            production: false,
+            transactions: TxDefault::Default,
+            params: ConnectionParams::Sqlite { path: path.clone() },
+        };
+        let spec = agent_spec(cfg, None, true, ctx(), WAIT);
+        assert!(spec.read_only);
+        assert_eq!(spec.mode, TxMode::Auto);
+        let (tx, rx) = mpsc::channel();
+        let handle = spawn_session(rt.handle(), 1, spec, tx);
+        for (run_id, sql) in [
+            (1, "insert into pedidos values (3)"),
+            (2, "delete from pedidos"),
+            (3, "create table outra(x integer)"),
+        ] {
+            handle.send(SessionCommand::Execute {
+                run_id,
+                statements: vec![sql.into()],
+            });
+            match run_end(&rx, run_id) {
+                SessionEvent::Failed { error, .. } => {
+                    assert_ne!(error, DbError::Cancelled, "{sql}");
+                }
+                other => panic!("{sql} ran: {other:?}"),
+            }
+        }
+        // It still reads.
+        handle.send(SessionCommand::Execute {
+            run_id: 4,
+            statements: vec!["select count(*) from pedidos".into()],
+        });
+        assert!(matches!(run_end(&rx, 4), SessionEvent::Done { .. }));
+        handle.send(SessionCommand::Close);
+        assert_eq!(sqlite_scalar(&rt, &path, "select count(*) from pedidos"), 2);
+        assert_eq!(
+            sqlite_scalar(
+                &rt,
+                &path,
+                "select count(*) from sqlite_master where name = 'outra'"
+            ),
+            0
+        );
+    }
+}
