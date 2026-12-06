@@ -51,13 +51,14 @@ jobs:
       - run: npx playwright install --with-deps chromium
       # Unit tests, every internal link of the build, then the landing pages in a browser.
       - run: npm run check
-      - if: github.event_name != 'pull_request'
+      # Pre-releases never deploy: the installer follows the latest full release.
+      - if: github.event_name != 'pull_request' && !github.event.release.prerelease
         uses: actions/upload-pages-artifact@v3
         with:
           path: site/dist
 
   deploy:
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && !github.event.release.prerelease
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10

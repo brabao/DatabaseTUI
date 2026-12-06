@@ -81,3 +81,5 @@ Task 12: minor (deferred): 13 GIFs shipped as GIF bytes under .webp names (consi
 Task 13 step 1: cargo fmt/clippy clean; cargo test 1668/0 twice (an earlier run had 1-2 timeouts in app_flow under load — flaky, untouched code); site build+check green; grep clean (SVG path hits only)
 Task 13: final whole-branch review dispatched (opus, range 82e2a97..fe43d43)
 Session resume 2026-12-06: final whole-branch review re-dispatched (opus, range 82e2a97..224776c) after previous session ran out of tokens
+Task 13: final review Ready to merge: Yes (0 critical, 0 important). Fixed minors: site.yml skips pre-releases; no-other-tool test covers site/src/data/features.ts and site/src/i18n/landing.ts; og:locale en_US/pt_BR; demo_db comment.
+Task 13: minor (deferred): action majors (setup-node v4, upload-pages-artifact v3, deploy-pages v4, upload-artifact v4); DemoVideo has no pause while autoplaying (WCAG 2.2.2); README links docs/ relative, broken inside release tarball; vhs-action install-fonts unverified; 404 canonical → EN home
