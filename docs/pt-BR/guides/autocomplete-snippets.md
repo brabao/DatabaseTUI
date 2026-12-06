@@ -63,7 +63,7 @@ desfaz o insert inteiro.
 
 Um snippet é uma abreviação que expande para SQL com campos a preencher.
 Escolha um na lista (`Tab` ou `Enter`) ou digite o prefixo e aperte `Tab` com a lista
-fechada . Isso só vale onde snippets são oferecidos,
+fechada. Isso só vale onde snippets são oferecidos,
 no início de um statement e em posições de palavra-chave, nunca dentro do nome de uma
 coluna ou tabela, onde `Tab` continua indentando. Depois da expansão o primeiro campo
 fica selecionado: digite para substituí-lo, `Tab` vai ao próximo campo, `Shift+Tab` ao

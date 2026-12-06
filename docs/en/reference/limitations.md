@@ -1,6 +1,6 @@
 ---
 title: Known limitations
-description: Things databasetui does not do yet.
+description: Things databasetui does not do.
 ---
 
 Things databasetui does not do, or does differently from what you might expect, grouped by area.

@@ -1,6 +1,6 @@
 ---
 title: Limitações conhecidas
-description: O que o databasetui ainda não faz.
+description: O que o databasetui não faz.
 ---
 
 Coisas que o databasetui não faz, ou faz diferente do que você poderia esperar, agrupadas por área.

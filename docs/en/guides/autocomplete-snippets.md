@@ -62,7 +62,7 @@ inserted and `u` undoes the whole insert.
 
 A snippet is an abbreviation that expands into SQL with fields to fill
 in. Pick one from the list (`Tab` or `Enter`), or type its prefix and press `Tab` with
-the list closed . That works only where snippets are
+the list closed. That works only where snippets are
 offered, at the start of a statement and at keyword positions, never inside a column
 or table name, where `Tab` keeps indenting. After the expansion the first field is
 selected: type to replace it, `Tab` goes to the next field, `Shift+Tab` to the
