@@ -60,3 +60,4 @@ Task 8: complete (commits 8b9a43b..7828364, review clean)
 Task 8: minor (deferred): rel-md-links.test.mjs comment says `node --test plugins/`; add non-ASCII hash + deep-nesting plugin test case
 Task 9: dispatched (base 7828364, opus)
 Session pause 2026-12-06: Task 9 in progress (implementer running; demos/ untracked at pause). Resume: check git log for a 'feat(demos)' commit; if absent, re-dispatch Task 9 from brief.
+Task 9: implemented 58288dc (DONE_WITH_CONCERNS: ssh demo recorded with local Ubuntu stand-in bastion (Alpine CDN blocked); demos/keys.py pty wrapper; app quirks visible: 'existHINT' missing space, '1 rows' — report to user as app bugs, out of scope)
