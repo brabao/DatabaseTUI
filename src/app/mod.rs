@@ -628,6 +628,8 @@ impl App {
             } => self.on_ssh_preview(form_id, &text_for, result),
             AppEvent::KeyringStoreFailed(e) => self.on_keyring_store_failed(&e),
             AppEvent::SshPrompt { id, request, reply } => self.on_ssh_prompt(id, request, reply),
+            // Wired to the conversation by a later task.
+            AppEvent::Agent(..) => {}
             AppEvent::PersistError(msg) => {
                 self.persist_failed = true;
                 self.last_session.clear();

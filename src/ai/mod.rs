@@ -6,6 +6,7 @@
 //! itself is opened read-only (layer 2). Later modules of the feature
 //! (provider, tools, agent loop, conversation) build on top of these.
 
+pub mod agent;
 pub mod guard;
 pub mod prompt;
 pub mod provider;
