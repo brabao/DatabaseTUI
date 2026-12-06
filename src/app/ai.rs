@@ -22,10 +22,10 @@ use super::App;
 use crate::ai::agent::{spawn_turn, AgentEvent, ConversationId, TurnSpec};
 use crate::ai::conversation::{CallStatus, Conversation};
 use crate::ai::prompt::{system_prompt, PromptContext};
-use crate::ai::provider::{DefaultProviders, ProviderFactory};
+use crate::ai::provider::{DefaultProviders, Provider, ProviderFactory};
 use crate::ai::types::ToolOutput;
 use crate::clipboard::CopyResult;
-use crate::config::settings::AiSettings;
+use crate::config::settings::{AiSettings, ProviderSettings};
 use crate::i18n::{tr, trf, Msg};
 use crate::secrets::Secret;
 use crate::ui::ai_panel::{AiBlocker, AiPanel};
@@ -50,6 +50,20 @@ pub(super) struct AiState {
     env_key: Option<Secret>,
     /// The `[ai]` settings.
     settings: AiSettings,
+    /// The provider made for the last question, with the entry name and
+    /// settings it was made from; reused while they (and the factory and
+    /// the key, whose setters clear it) stay the same.
+    provider: Option<CachedProvider>,
+}
+
+/// A provider kept between questions (see [`AiState::provider`]).
+struct CachedProvider {
+    /// The `[ai.providers]` entry it was made from.
+    name: String,
+    /// That entry's settings.
+    cfg: ProviderSettings,
+    /// The provider.
+    provider: Arc<dyn Provider>,
 }
 
 /// One editor tab's conversation.
@@ -85,6 +99,7 @@ impl AiState {
             },
             env_key,
             settings,
+            provider: None,
         }
     }
 
@@ -103,12 +118,14 @@ impl App {
     /// scripted one).
     pub fn set_provider_factory(&mut self, f: Arc<dyn ProviderFactory>) {
         self.ai.factory = f;
+        self.ai.provider = None;
     }
 
     /// Sets the AI provider's API key (`None`: no key). At startup it
     /// comes from `ANTHROPIC_API_KEY`.
     pub fn set_ai_env_key(&mut self, key: Option<String>) {
         self.ai.env_key = key.filter(|k| !k.trim().is_empty()).map(Secret::new);
+        self.ai.provider = None;
     }
 
     /// The active editor tab's AI conversation, if it has one.
@@ -201,14 +218,9 @@ impl App {
             self.set_status(trf(Msg::AiBusy, &[("key", &key)]), MessageLevel::Warning);
             return;
         }
-        // `ai_blocker` checked the provider and the key.
-        let (Some((name, cfg)), Some(key)) = (self.ai.settings.active(), &self.ai.env_key) else {
+        let Some(provider) = self.ai_provider() else {
             return;
         };
-        let provider = self
-            .ai
-            .factory
-            .make(name, cfg, Secret::new(key.expose().to_string()));
         let system = system_prompt(&self.ai_prompt_context(tab_id));
         let max_steps = self.ai.settings.agent.max_steps;
         self.ai.next_conv += 1;
@@ -231,6 +243,30 @@ impl App {
         };
         entry.task = Some(spawn_turn(&self.rt, id, spec, self.events.clone()));
         self.ai.input.text.clear();
+    }
+
+    /// The provider for a question: the cached one while the active entry
+    /// is the same, else a new one from the factory (`None` without an
+    /// entry or a key, which `ai_blocker` reports). Making one is cheap
+    /// (the HTTP client is built by its first request, off this thread).
+    fn ai_provider(&mut self) -> Option<Arc<dyn Provider>> {
+        let ai = &mut self.ai;
+        let (name, cfg) = ai.settings.active()?;
+        let key = ai.env_key.as_ref()?;
+        if let Some(c) = &ai.provider {
+            if c.name == name && c.cfg == *cfg {
+                return Some(c.provider.clone());
+            }
+        }
+        let provider = ai
+            .factory
+            .make(name, cfg, Secret::new(key.expose().to_string()));
+        ai.provider = Some(CachedProvider {
+            name: name.to_string(),
+            cfg: cfg.clone(),
+            provider: provider.clone(),
+        });
+        Some(provider)
     }
 
     /// An event of the agent task of question `id`; ignored unless a
