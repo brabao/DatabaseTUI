@@ -5,6 +5,8 @@ description: Sugestões de autocomplete e snippets.
 
 A lista de sugestões abre sozinha enquanto você digita e acompanha subconsultas, CTEs e aliases. Esta página cobre o que ela sugere, como abrir e fechar, os snippets (embutidos e os seus), como os metadados são carregados e os ajustes.
 
+![Sugestões de autocompletar durante a digitação](../../media/autocomplete.gif)
+
 A lista de sugestões aparece sozinha enquanto você digita, abaixo do cursor, e funciona
 igual nos teclados padrão e vim (no modo inserção). Cada linha mostra uma letra do tipo
 (`k` palavra-chave, `f` função, `s` schema, `t` tabela, `v` view, `c` coluna, `a` alias,
@@ -69,6 +71,8 @@ anterior, e o último `Tab` (ou `Esc`) encerra a sessão com o cursor em `$0`. U
 aparece duas vezes (`$1` usado em dois lugares) é um espelho: copia o que você digita no
 primeiro. Com o teclado vim, `u` e `.` tratam o snippet inteiro, com o que foi digitado
 nele, como uma edição só. Os snippets embutidos:
+
+![Expandindo um snippet](../../media/snippets.gif)
 
 | Prefixo | Expande para |
 |---|---|

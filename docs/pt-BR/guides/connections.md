@@ -5,6 +5,8 @@ description: Conectar ao SQLite, PostgreSQL, MySQL e MariaDB.
 
 Adicione, edite e teste conexões no painel Databases, escolha como as senhas são guardadas, selecione uma database por aba e veja como valores, versões e cancelamento funcionam no PostgreSQL, MySQL e MariaDB.
 
+![Gerenciando conexões](../../media/connections.gif)
+
 No painel Bancos, `a` abre o formulário de conexão, `e` edita a conexão selecionada e `d`
 a exclui. No formulário, `Tab` / `↓` e `Shift+Tab` / `↑` andam entre os campos, `Espaço`
 ou `←` / `→` trocam uma opção, `Enter` salva, `Ctrl+T` testa a conexão e `Esc` fecha o

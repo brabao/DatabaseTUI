@@ -5,6 +5,8 @@ description: Connect to SQLite, PostgreSQL, MySQL and MariaDB.
 
 Add, edit and test connections in the Databases panel, choose how passwords are kept, pick a database per tab, and see how values, versions and cancelling work on PostgreSQL, MySQL and MariaDB.
 
+![Managing connections](../../media/connections.gif)
+
 In the Databases panel, `a` opens the connection form, `e` edits the selected connection
 and `d` deletes it. In the form, `Tab` / `↓` and `Shift+Tab` / `↑` move between fields,
 `Space` or `←` / `→` change a choice, `Enter` saves, `Ctrl+T` tests the connection and

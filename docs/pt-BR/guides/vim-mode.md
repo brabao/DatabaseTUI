@@ -5,6 +5,8 @@ description: O teclado vim e o que ele suporta.
 
 Um teclado vim opcional para o editor, mais navegação vim nos painéis. Esta página cobre como ligá-lo, os modos, comandos, busca, comandos `:`, visual de bloco e formatação; a tabela de teclas do vim está em [Atalhos](../reference/shortcuts.md#vim-teclado-vim).
 
+![Editando no modo Vim](../../media/vim.gif)
+
 Ative com `keymap = "vim"` no `config.toml` (o padrão é `"standard"`), ou só para a
 execução atual com "Alternar teclado padrão/vim" na paleta de comandos (`Ctrl+P`; não há
 atalho). A troca pela paleta não é gravada: o databasetui nunca escreve o `config.toml`.

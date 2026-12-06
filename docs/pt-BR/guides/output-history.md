@@ -5,6 +5,8 @@ description: O painel Saída registra cada execução, com contagem de linhas, f
 
 A Saída registra cada execução, inclusive consultas grandes cuja contagem final de linhas chega depois da primeira página. Esta página cobre como as entradas são atualizadas e como filtrá-las e buscá-las.
 
+![Navegando pelo histórico de saída](../../media/output.gif)
+
 A Saída registra um `SELECT` grande na primeira página como `500+ linhas` e atualiza a entrada quando a consulta termina: a contagem final depois de
 carregar todas as páginas (role até o fim, por exemplo com `Ctrl+End`), o erro se uma
 página posterior falhar, ou as linhas carregadas até então (ainda com `+`) quando você a

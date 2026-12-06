@@ -5,6 +5,8 @@ description: Modos autocommit e manual, commit, rollback e fechar com transaçã
 
 Cada aba roda em modo autocommit ou manual. Esta página explica como trocar de modo, fazer commit e rollback, ler o estado da transação no rótulo da aba e o que acontece ao fechar uma aba com transação aberta.
 
+![Executando comandos dentro de uma transação](../../media/transactions.gif)
+
 Cada aba roda em modo **autocommit** (o padrão) ou **manual**. O campo Transações da
 conexão define o modo inicial (`padrão` é manual em conexões de produção e autocommit nas
 outras), e "Alternar autocommit/manual" na paleta de comandos (`Ctrl+P`; não tem atalho)

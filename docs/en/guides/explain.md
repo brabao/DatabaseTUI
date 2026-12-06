@@ -5,6 +5,8 @@ description: Query plans as a tree.
 
 `Ctrl+E` shows the plan of a statement without running it, and `Alt+E` runs it with `EXPLAIN ANALYZE`, always rolled back. This page covers what each database runs, the rollback guarantee and the Plan tab.
 
+![Reading an EXPLAIN plan](../../media/explain.gif)
+
 `Ctrl+E` (`<Space>e` in vim) shows the plan of the statement under the cursor, or of the
 selected statements, without running it. `Alt+E` (`<Space>E`) runs it with `EXPLAIN
 ANALYZE`, so the plan also shows the real rows, loops and times. Both are also in the

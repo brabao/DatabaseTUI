@@ -5,6 +5,8 @@ description: Autocommit and manual transaction modes, commit, rollback and closi
 
 Each tab runs in autocommit or manual mode. This page explains how to switch modes, commit and roll back, read the transaction state in the tab label, and what happens when you close a tab with a transaction open.
 
+![Running statements inside a transaction](../../media/transactions.gif)
+
 Each tab runs in **autocommit** (the default) or **manual** mode. The connection's
 Transactions field sets the starting mode (`default` is manual on production connections
 and autocommit otherwise), and "Toggle autocommit/manual" in the command palette

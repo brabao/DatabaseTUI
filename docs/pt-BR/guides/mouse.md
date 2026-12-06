@@ -5,6 +5,8 @@ description: O que o mouse faz nos painéis e no editor.
 
 Cliques, cliques duplos, arrastos e a roda funcionam nos painéis, nas abas, nas divisórias, nos diálogos e no editor. Esta página os lista por lugar, para os dois teclados, e diz como deixar a seleção de texto com o terminal.
 
+![Usando o mouse](../../media/mouse.gif)
+
 ## Nos painéis, abas e diálogos
 
 Com `mouse = true` (o padrão) o mouse funciona nos painéis, nas abas, nas divisórias e nos

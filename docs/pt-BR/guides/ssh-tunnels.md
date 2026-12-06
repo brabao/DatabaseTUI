@@ -5,6 +5,8 @@ description: Alcançar um banco por um bastion com o cliente SSH embutido.
 
 Ligue um túnel SSH no formulário da conexão para alcançar um banco que só um bastion enxerga. Esta página cobre o suporte ao `~/.ssh/config`, a autenticação, as chaves de host, os segredos e o que não é suportado.
 
+![Abrindo um túnel SSH por um bastion](../../media/ssh-tunnel.gif)
+
 Ligue **Túnel SSH** no formulário da conexão (PostgreSQL, MySQL e MariaDB; SQLite é um
 arquivo local) para alcançar um banco que só um bastion enxerga. O databasetui abre a conexão
 SSH sozinho, em segundo plano (não precisa do binário `ssh`, exceto para um

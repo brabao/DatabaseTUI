@@ -5,6 +5,8 @@ description: "The SQL editor: tabs, running statements, find and replace, comman
 
 The editor holds your SQL files and consoles as tabs. This page covers tabs and consoles, find and replace, the command palette, how the session and drafts are saved, and where indentation settings come from.
 
+![Editing SQL in tabs](../../media/editor.gif)
+
 ## Tabs and consoles
 
 Each open file and each console is an editor tab. `Ctrl+T` opens a new console, `Ctrl+W` closes the tab (a tab with unsaved changes asks first), `Ctrl+PgDn` and `Ctrl+PgUp` switch tabs and `Ctrl+S` saves; on a console without a file `Ctrl+S` opens "Save as". Each tab has its own connection, chosen with `F6`; a file remembers the one you chose for it. All the keys are in [Shortcuts](../reference/shortcuts.md#global).
@@ -20,6 +22,8 @@ closes it. While the bar is open, `Ctrl+C` / `Ctrl+X` / `Ctrl+V` copy, cut and p
 active field and `Delete` does nothing, so they never edit the SQL behind the bar. At most
 10,000 matches are highlighted.
 
+![Find and replace in the editor](../../media/find-replace.gif)
+
 ## Command palette
 
 `Ctrl+P` opens a fuzzy-searchable list of every action; `Enter` runs it. Typing `exp`
@@ -27,6 +31,8 @@ finds "Export…", for example. While the [completion list](autocomplete-snippet
 open `Ctrl+P` moves in it instead, and in vim insert mode it opens the list: press
 `Esc` first to reach the palette. "Reload metadata" and "Reload snippets" are in the
 palette too.
+
+![Using the command palette](../../media/palette.gif)
 
 ## Session and drafts
 
@@ -37,6 +43,8 @@ them; a file that disappeared is dropped with a warning. Because consoles are sa
 with the session, quitting only asks for confirmation when a file tab has unsaved
 changes. A corrupt `session.toml` is renamed to `session.toml.bak` and databasetui starts with
 an empty console and a warning.
+
+![Restoring the session and drafts](../../media/session.gif)
 
 Every 5 seconds each unsaved tab whose text changed is also written to
 `drafts/<tab key>.sql`. Saving or closing the tab deletes its draft, and so does a normal

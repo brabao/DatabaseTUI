@@ -5,6 +5,8 @@ description: The Output panel records every run, with row counts, filters and se
 
 The Output records every run, including large queries whose final row count arrives after the first page. This page covers how entries are updated and how to filter and search them.
 
+![Browsing the output history](../../media/output.gif)
+
 The Output records a large `SELECT` at its first page as `500+ rows`
 and updates that entry when the query ends: the final count once all pages have been
 loaded (scroll to the end, e.g. with `Ctrl+End`), the error if a later page fails, or
