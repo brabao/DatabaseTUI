@@ -170,7 +170,7 @@ impl Writer {
 mod tests {
     use super::*;
     use crate::db::types::StatementKind;
-    use crate::output::{EntryUpdate, RunStatus};
+    use crate::output::{EntryUpdate, RunSource, RunStatus};
 
     fn entry(sql: &str) -> NewEntry {
         NewEntry {
@@ -188,6 +188,7 @@ mod tests {
             stmt_offset: None,
             error_pos: None,
             database: None,
+            source: RunSource::User,
         }
     }
 

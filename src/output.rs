@@ -36,14 +36,15 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS history (\
     tab_key TEXT, \
     stmt_offset INTEGER, \
     error_pos INTEGER, \
-    database TEXT)";
+    database TEXT, \
+    source TEXT NOT NULL DEFAULT 'user')";
 
 /// Columns selected when reading entries back (a macro, so that `concat!`
 /// keeps the queries static strings).
 macro_rules! entry_columns {
     () => {
         "id, at_ms, connection_id, connection_name, sql, kind, status, rows, duration_ms, \
-         error, partial, tab_key, stmt_offset, error_pos, database"
+         error, partial, tab_key, stmt_offset, error_pos, database, source"
     };
 }
 
@@ -107,6 +108,35 @@ fn parse_kind(s: &str) -> StatementKind {
     }
 }
 
+/// Who ran a statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RunSource {
+    /// The user, from the editor.
+    #[default]
+    User,
+    /// The AI agent.
+    Agent,
+}
+
+impl RunSource {
+    /// The value stored in the history file.
+    fn as_str(self) -> &'static str {
+        match self {
+            RunSource::User => "user",
+            RunSource::Agent => "agent",
+        }
+    }
+
+    /// Reads a stored value; unknown values (from a newer binary) read as
+    /// [`RunSource::User`].
+    fn parse(s: &str) -> Self {
+        match s {
+            "agent" => RunSource::Agent,
+            _ => RunSource::User,
+        }
+    }
+}
+
 /// An execution to record.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewEntry {
@@ -141,6 +171,8 @@ pub struct NewEntry {
     pub error_pos: Option<usize>,
     /// Database the statement ran in, when known.
     pub database: Option<String>,
+    /// Who ran it.
+    pub source: RunSource,
 }
 
 /// A stored history entry.
@@ -179,6 +211,8 @@ pub struct HistoryEntry {
     pub error_pos: Option<usize>,
     /// Database the statement ran in, when known.
     pub database: Option<String>,
+    /// Who ran it.
+    pub source: RunSource,
 }
 
 impl HistoryEntry {
@@ -200,6 +234,7 @@ impl HistoryEntry {
             stmt_offset: e.stmt_offset,
             error_pos: e.error_pos,
             database: e.database,
+            source: e.source,
         }
     }
 
@@ -255,6 +290,7 @@ fn entry_from_row(r: &sqlx::sqlite::SqliteRow) -> Result<HistoryEntry> {
         stmt_offset: offset("stmt_offset")?,
         error_pos: offset("error_pos")?,
         database: r.try_get("database")?,
+        source: RunSource::parse(&r.try_get::<String, _>("source")?),
     })
 }
 
@@ -370,6 +406,10 @@ impl HistoryStore {
                 "ALTER TABLE history ADD COLUMN error_pos INTEGER",
             ),
             ("database", "ALTER TABLE history ADD COLUMN database TEXT"),
+            (
+                "source",
+                "ALTER TABLE history ADD COLUMN source TEXT NOT NULL DEFAULT 'user'",
+            ),
         ] {
             if !has_column(&mut conn, name).await? {
                 sqlx::query(add).execute(&mut conn).await?;
@@ -383,8 +423,8 @@ impl HistoryStore {
         let res = sqlx::query(
             "INSERT INTO history \
              (at_ms, connection_id, connection_name, sql, kind, status, rows, duration_ms, error, \
-             partial, tab_key, stmt_offset, error_pos, database) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             partial, tab_key, stmt_offset, error_pos, database, source) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(e.at.as_millisecond())
         .bind(&e.connection_id)
@@ -400,6 +440,7 @@ impl HistoryStore {
         .bind(e.stmt_offset.map(to_i64))
         .bind(e.error_pos.map(to_i64))
         .bind(&e.database)
+        .bind(e.source.as_str())
         .execute(&mut self.conn)
         .await?;
         let id = res.last_insert_rowid();
@@ -686,6 +727,7 @@ mod tests {
             stmt_offset: None,
             error_pos: None,
             database: None,
+            source: RunSource::User,
         }
     }
 
@@ -707,7 +749,62 @@ mod tests {
             stmt_offset: n.stmt_offset,
             error_pos: n.error_pos,
             database: n.database,
+            source: n.source,
         }
+    }
+
+    #[tokio::test]
+    async fn history_keeps_the_source() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("history.sqlite");
+        let mut s = HistoryStore::open(&p, 10).await.unwrap();
+        let mut n = new_entry("c", "select 1");
+        n.source = RunSource::Agent;
+        assert_eq!(s.append(n).await.unwrap().source, RunSource::Agent);
+        s.append(new_entry("c", "select 2")).await.unwrap();
+        drop(s);
+        let mut s = HistoryStore::open(&p, 10).await.unwrap();
+        let r = s.recent(10).await.unwrap();
+        assert_eq!(
+            (r[0].source, r[1].source),
+            (RunSource::User, RunSource::Agent)
+        );
+    }
+
+    #[tokio::test]
+    async fn old_history_files_read_as_user() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("history.sqlite");
+        // The schema before `source` existed, with one row.
+        let mut c = SqliteConnectOptions::new()
+            .filename(&p)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE history (id INTEGER PRIMARY KEY AUTOINCREMENT, at_ms INTEGER NOT NULL, \
+             connection_id TEXT NOT NULL, connection_name TEXT NOT NULL, sql TEXT NOT NULL, \
+             kind TEXT NOT NULL, status TEXT NOT NULL, rows INTEGER, \
+             duration_ms INTEGER NOT NULL, error TEXT, partial INTEGER NOT NULL DEFAULT 0, \
+             tab_key TEXT, stmt_offset INTEGER, error_pos INTEGER, database TEXT)",
+        )
+        .execute(&mut c)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO history (at_ms, connection_id, connection_name, sql, kind, status, \
+             rows, duration_ms) VALUES (0, 'c', 'c', 'select 0', 'select', 'ok', 1, 1)",
+        )
+        .execute(&mut c)
+        .await
+        .unwrap();
+        c.close().await.unwrap();
+        let mut s = HistoryStore::open(&p, 10).await.unwrap();
+        let r = s.recent(10).await.unwrap();
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].source, RunSource::User);
+        assert_eq!(RunSource::parse("from-the-future"), RunSource::User);
     }
 
     #[tokio::test]

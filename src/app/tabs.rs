@@ -15,7 +15,7 @@ use crate::editor::editorconfig::EditorSettings;
 use crate::editor::tokens::TokenCache;
 use crate::editor::vim::{Vim, VisualSpan};
 use crate::editor::{Buffer, EditorViewState, FindState, Pos, SnippetSession};
-use crate::output::{NewEntry, RunStatus};
+use crate::output::{NewEntry, RunSource, RunStatus};
 use crate::result::ResultTabs;
 use crate::sql::{classify, Dialect};
 use crate::workspace::LoadedFile;
@@ -153,6 +153,7 @@ impl PendingRun {
             stmt_offset: Some(st.offset),
             error_pos: None,
             database: self.database.clone(),
+            source: RunSource::User,
         })
     }
 

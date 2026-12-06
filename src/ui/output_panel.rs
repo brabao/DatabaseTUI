@@ -12,7 +12,9 @@ use jiff::tz::TimeZone;
 use jiff::Timestamp;
 
 use crate::i18n::{tr, Msg};
-use crate::output::{summary_text, HistoryEntry, OutputFilter, OutputPanelState, RunStatus};
+use crate::output::{
+    summary_text, HistoryEntry, OutputFilter, OutputPanelState, RunSource, RunStatus,
+};
 use crate::result::fit;
 use crate::ui::hit::{follow, HitMap, Target};
 use crate::ui::theme::Theme;
@@ -81,7 +83,11 @@ fn row_text(e: &HistoryEntry, width: u16, now: Timestamp, tz: &TimeZone) -> Stri
         .saturating_sub(head + 2 + tail_w)
         .max(MIN_SQL_WIDTH.min(width.saturating_sub(head)))
         .max(1);
-    let sql = fit(&one_line(&e.sql), sql_w.min(u16::MAX as usize) as u16);
+    let sql_text = match e.source {
+        RunSource::User => one_line(&e.sql),
+        RunSource::Agent => format!("[{}] {}", tr(Msg::OutputAgentMark), one_line(&e.sql)),
+    };
+    let sql = fit(&sql_text, sql_w.min(u16::MAX as usize) as u16);
     let tail_budget = width.saturating_sub(head + sql_w + 2);
     let tail = if tail_w <= tail_budget {
         tail
@@ -211,6 +217,7 @@ mod tests {
             stmt_offset: None,
             error_pos: None,
             database: None,
+            source: RunSource::User,
         }
     }
 
@@ -273,6 +280,40 @@ mod tests {
         assert!(line.contains("select * from"), "{line}");
         assert!(line.ends_with('…'), "{line}");
         assert!(crate::result::text_width(&line) <= 80, "{line}");
+    }
+
+    #[test]
+    fn agent_entry_is_marked() {
+        init(Locale::PtBr);
+        let mut st = OutputPanelState::new(10);
+        st.push_front(entry("db", "select 1"));
+        let mut e = entry("db", "select count(*) from pedidos");
+        e.source = RunSource::Agent;
+        st.push_front(e);
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 80, 5);
+        let mut buf = Buffer::empty(area);
+        OutputPanel {
+            state: &st,
+            focused: false,
+            theme: &theme,
+            hits: None,
+        }
+        .render(area, &mut buf);
+        let screen: String = (0..area.height)
+            .map(|y| {
+                let row: String = (0..area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect();
+                // The clock changes between runs.
+                let row = row.trim_end().to_string();
+                match row.split_once("  db  ") {
+                    Some((_, rest)) => format!("<time>  db  {rest}\n"),
+                    None => format!("{row}\n"),
+                }
+            })
+            .collect();
+        insta::assert_snapshot!(screen);
     }
 
     #[test]

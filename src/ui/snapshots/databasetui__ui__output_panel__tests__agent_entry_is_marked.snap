@@ -1,0 +1,9 @@
+---
+source: src/ui/output_panel.rs
+expression: screen
+---
+╭ Saída ───────────────────────────────────────────────────────────────────────╮
+<time>  db  [IA] select count(*) from pedidos                 7 ms  2 linhas│
+<time>  db  select 1                                          7 ms  2 linhas│
+│                                                                              │
+╰──────────────────────────────────────────────────────────────────────────────╯
