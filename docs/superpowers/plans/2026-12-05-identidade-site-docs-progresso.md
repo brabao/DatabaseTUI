@@ -1,0 +1,62 @@
+# SDD ledger — plan: docs/superpowers/plans/2026-12-05-identidade-site-docs.md
+Spec: docs/superpowers/specs/2026-12-05-identidade-site-docs-design.md
+Branch: ccr-404fb1c2-u60a0h (not main; user-designated work branch)
+
+## Pre-flight scan
+| Tasks | Shared | Finding |
+|---|---|---|
+| T1↔T8 | scripts/brand.sh, assets/brand → site/public | T8 extends brand.sh to copy favicons; consistent |
+| T2↔T3–T6 | placeholder pages ("em construção") | T2/T4 may create placeholders, later tasks overwrite; T6 step 2 removes leftovers; consistent |
+| T2 | pages_are_plain_markdown | must ignore inline code (`<Enter>` style tokens) — Ruling below |
+| T2↔T7 | README.md links | T2 link test runs on OLD README too; old anchors must resolve — fix in T2 if not |
+| T7↔T12 | README GIF line | commented in T7, activated in T12; consistent |
+| T9↔T10/T12 | demo names | fixed list in T9 Interfaces; consistent |
+| T8↔T10/T11 | SiteHeader/SiteFooter, npm run check | consistent |
+| T1 | step 6 user approval mid-task | Ruling below |
+| T1..T13 self | each task's tests vs files | no contradictions found |
+
+Ruling: pages_are_plain_markdown ignores inline code spans and fenced blocks — table cells hold key tokens like `<Esc>` — cost if wrong: false failures, cheap to fix.
+Ruling: Task 1 implementer commits before user approval; revisions after user feedback are follow-up commits on the same task — cost if wrong: an extra commit.
+Ruling: user-approval checkpoints (T1 step 6, T10 step 5) are a stop-and-ask (product decision explicitly reserved by user in spec §10).
+Task 1: dispatched (base 26bf718, implementer opus)
+Task 1: implemented 47d0ac1, review Approved (minors noted: touch-icon regex, Inter check, magick, small ASCII crude); awaiting user approval (step 6)
+Task 1: complete (commits 26bf718..47d0ac1, review clean; user approved logo 2026-12-05)
+Ruling: small ASCII logo kept as delivered — user approved the sheet as a whole without asking for changes — cost if wrong: a later tweak.
+Task 2: dispatched (base 47d0ac1, implementer sonnet)
+Task 2: implemented 25d6c7d; review dispatched (sonnet)
+Task 2: complete (commits 47d0ac1..25d6c7d, review clean; minors: frontmatter colon-less lines, heading parity levels-only)
+Task 3: dispatched (base 25d6c7d, sonnet)
+Task 3: implemented 28ffe05; note: pages mention unwritten guides as plain text → Tasks 4-6 must link them (carry in dispatch)
+Task 3: complete (commits 25d6c7d..28ffe05, review clean)
+Carry→Task 6: snippets sentences '(f shows it under "all" entries)' and 'Descriptions of the built-ins are translated when databasetui starts…' must land in guides/autocomplete-snippets.md; completion keyword_case preserve semantics could be explained.
+Task 4: dispatched (base 28ffe05, sonnet)
+Task 4: implemented a733ecb (DONE_WITH_CONCERNS)
+Carry→Tasks 5-6: FAQ links to guides lack #anchors — add them when writing guides (both langs).
+Ruling: files-and-data Windows paths stay — plan Task 3 step 4 mandates it (where the program writes; nothing claims support) — cost if wrong: one sentence.
+Task 4: review Needs fixes (Important: FAQ "every action has a key" unsupported) → fix round 1 sent to implementer
+Task 4: minor (deferred): installation.md Termux "does not put that folder in PATH" claim unsupported by code — reword to "if not in PATH"
+Task 4: minor (deferred): FAQ "Where are my files?" gives Linux paths only — add "on Linux"
+Task 4: fix round 1/5 (1 addressed, 0 open — FAQ every-action claim; commits a733ecb..c5b8da9)
+Task 4: minor (deferred): FAQ fixed paragraph is one overlong line
+Task 4: complete (commits 28ffe05..c5b8da9, review clean after round 1)
+Task 5: dispatched (base c5b8da9, sonnet)
+Task 5: implemented 6bbc232
+Task 5: complete (commits c5b8da9..6bbc232, review clean)
+Task 5: minor (deferred): pt-BR connections.md summary says "painel Databases" vs body "painel Bancos"
+Task 6: dispatched (base 6bbc232, sonnet)
+Task 6: implemented 4b775a6 (DONE_WITH_CONCERNS: 37 limitation bullets, extra group, Neovim→vim, new short texts)
+Task 6: complete (commits 6bbc232..4b775a6, review clean)
+Task 6: minor (deferred): stray space before period in autocomplete-snippets.md:63 (en) / :64 (pt-BR)
+Task 6: minor (deferred): limitations.md description "does not do yet" — drop "yet"
+Task 7: dispatched (base 4b775a6, opus)
+Task 7: implemented 8b9a43b (DONE_WITH_CONCERNS: links() skips HTML comments; ARCHITECTURE.md repointed; alias sentence in overview)
+Task 7: complete (commits 4b775a6..8b9a43b, review clean)
+Task 7: minor (deferred): README First steps "In the Databases panel (F2)" — F2 toggles; reword "Focus … with F2"
+Task 7: minor (deferred): SECURITY.md still says "early development"
+Task 8: dispatched (base 8b9a43b, opus)
+Task 8: implemented 7828364 (DONE_WITH_CONCERNS)
+Carry→Task 13: github-pages environment needs a deployment tag rule v* (plus Pages source = GitHub Actions) — external action, ask user
+Task 8: complete (commits 8b9a43b..7828364, review clean)
+Task 8: minor (deferred): rel-md-links.test.mjs comment says `node --test plugins/`; add non-ASCII hash + deep-nesting plugin test case
+Task 9: dispatched (base 7828364, opus)
+Session pause 2026-12-06: Task 9 in progress (implementer running; demos/ untracked at pause). Resume: check git log for a 'feat(demos)' commit; if absent, re-dispatch Task 9 from brief.
