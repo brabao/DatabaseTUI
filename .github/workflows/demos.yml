@@ -35,7 +35,7 @@ jobs:
           NAMES: ${{ inputs.names }}
         # Word splitting of NAMES is wanted: one argument per demo name.
         run: scripts/demos.sh $NAMES
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: demos
           path: |
