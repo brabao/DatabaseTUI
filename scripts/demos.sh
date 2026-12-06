@@ -64,6 +64,8 @@ fi
 mkdir -p "$work/bin"
 {
   echo '#!/bin/sh'
+  # The wrapper expands $DATABASETUI_HOME when it runs, not here.
+  # shellcheck disable=SC2016
   echo 'export HOME="$DATABASETUI_HOME" USER=demo LOGNAME=demo LANG=C.UTF-8'
   echo 'unset SSH_AUTH_SOCK DBUS_SESSION_BUS_ADDRESS DISPLAY WAYLAND_DISPLAY LC_ALL'
   echo 'unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_RUNTIME_DIR'
