@@ -27,7 +27,7 @@ const MAX_BYTES: usize = 32 * 1024;
 /// Fixed cap on the size of one cell, in characters.
 const MAX_CELL: usize = 500;
 /// Room kept for the footer line when filling a result.
-const FOOTER_RESERVE: usize = 64;
+const FOOTER_RESERVE: usize = 128;
 
 /// The tools offered to the model. Every input schema is a closed object
 /// that requires all its fields.
@@ -207,6 +207,12 @@ fn line(cells: impl Iterator<Item = String>) -> String {
 /// that more rows exist.
 pub fn format_rows(columns: &[Column], rows: &[Vec<Value>], more: bool, limits: &Limits) -> String {
     let mut out = line(columns.iter().map(|c| cell_text_str(&c.name, limits)));
+    if out.len() + FOOTER_RESERVE > limits.max_bytes {
+        return format!(
+            "-- result too wide: {} columns do not fit the size limit; select fewer columns\n",
+            columns.len()
+        );
+    }
     let mut shown = 0usize;
     let mut truncated = more;
     for row in rows {
@@ -216,6 +222,14 @@ pub fn format_rows(columns: &[Column], rows: &[Vec<Value>], more: bool, limits: 
         }
         let l = line(row.iter().map(|v| cell_text(v, limits.max_cell)));
         if out.len() + l.len() + FOOTER_RESERVE > limits.max_bytes {
+            if shown == 0 {
+                let _ = writeln!(
+                    out,
+                    "-- row too wide: {} columns do not fit the size limit; select fewer columns",
+                    columns.len()
+                );
+                return out;
+            }
             truncated = true;
             break;
         }
@@ -490,6 +504,47 @@ mod tests {
             &LIMITS,
         );
         assert_eq!(out, "b\n<2048 bytes>\n-- 1 rows\n");
+    }
+
+    fn assert_too_wide(out: &str) {
+        assert!(out.len() <= LIMITS.max_bytes, "{}", out.len());
+        assert!(out.contains("too wide"), "{out}");
+        assert!(out.contains("select fewer columns"), "{out}");
+        assert!(out.contains("100 columns"), "{out}");
+    }
+
+    #[test]
+    fn one_row_wider_than_the_budget_says_so() {
+        let names: Vec<String> = (0..100).map(|i| format!("c{i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let big = "x".repeat(500);
+        let r: Vec<Value> = (0..100).map(|_| Value::Text(big.clone())).collect();
+        let out = format_rows(&cols(&names), &[r], false, &LIMITS);
+        assert_too_wide(&out);
+        assert!(!out.contains("0 rows shown"));
+    }
+
+    #[test]
+    fn header_wider_than_the_budget_says_so() {
+        let long = "n".repeat(500);
+        let names: Vec<String> = (0..100).map(|i| format!("{i}{long}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let out = format_rows(&cols(&names), &[], false, &LIMITS);
+        assert_too_wide(&out);
+    }
+
+    #[test]
+    fn multibyte_cells_near_the_boundary_keep_the_cap() {
+        for n in 20..40 {
+            let cell = "é".repeat(500);
+            let names: Vec<String> = (0..n).map(|i| format!("c{i}")).collect();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            let r: Vec<Value> = (0..n).map(|_| Value::Text(cell.clone())).collect();
+            let rows = vec![r.clone(), r.clone(), r];
+            let out = format_rows(&cols(&names), &rows, false, &LIMITS);
+            assert!(out.len() <= LIMITS.max_bytes, "n={n} len={}", out.len());
+            assert!(out.ends_with('\n'));
+        }
     }
 
     #[test]
