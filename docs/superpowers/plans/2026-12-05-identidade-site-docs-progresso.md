@@ -61,3 +61,7 @@ Task 8: minor (deferred): rel-md-links.test.mjs comment says `node --test plugin
 Task 9: dispatched (base 7828364, opus)
 Session pause 2026-12-06: Task 9 in progress (implementer running; demos/ untracked at pause). Resume: check git log for a 'feat(demos)' commit; if absent, re-dispatch Task 9 from brief.
 Task 9: implemented 58288dc (DONE_WITH_CONCERNS: ssh demo recorded with local Ubuntu stand-in bastion (Alpine CDN blocked); demos/keys.py pty wrapper; app quirks visible: 'existHINT' missing space, '1 rows' — report to user as app bugs, out of scope)
+Task 9: complete (commits 7828364..58288dc, review clean)
+Ruling: ssh-tunnel demo recorded against local stand-in bastion is accepted — script targets real compose ssh-bastion; Alpine CDN is blocked here; demos.yml can re-record on GitHub — cost if wrong: one re-recording.
+Task 9: minor (deferred): demos README note on seed dropping schema shop; compose --status floor; wall-clock visible in output/mouse demos
+Task 10: dispatched (base 58288dc, opus) — stops at mockup for user approval
