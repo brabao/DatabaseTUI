@@ -7,6 +7,7 @@
 //! (provider, tools, agent loop, conversation) build on top of these.
 
 pub mod agent;
+pub mod anthropic;
 pub mod guard;
 pub mod prompt;
 pub mod provider;
