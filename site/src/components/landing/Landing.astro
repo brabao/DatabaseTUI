@@ -1,0 +1,104 @@
+---
+// The landing page of a language, built from src/data/features.ts: the opening (Hero), the
+// wall with every feature and the feature sections, inside the layout of the pages outside
+// the docs (header, footer, fonts).
+//
+// Mockup stage: only the `ssh-tunnel` section is rendered; the wall's other tiles lead to the
+// docs pages until every feature has its section.
+import Layout from '../../layouts/Landing.astro';
+import { type Locale } from '../../i18n';
+import { type Feature, features } from '../../data/features';
+import FeatureSection from './FeatureSection.astro';
+import FeatureWall from './FeatureWall.astro';
+import Hero from './Hero.astro';
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const docsUrl = (feature: Feature) => `${base}/${locale}/${feature.docs}/`;
+
+const withSection = features.filter((feature) => feature.id === 'ssh-tunnel');
+const sections = new Set(withSection.map((feature) => feature.id));
+---
+
+<Layout locale={locale}>
+  <div class="landing">
+    <div class="backdrop" aria-hidden="true"></div>
+    <Hero locale={locale} />
+    <FeatureWall locale={locale} features={features} sections={sections} docsUrl={docsUrl} />
+    {
+      withSection.map((feature) => (
+        <FeatureSection
+          feature={feature}
+          locale={locale}
+          index={features.indexOf(feature) + 1}
+          count={features.length}
+          docsUrl={docsUrl(feature)}
+        />
+      ))
+    }
+  </div>
+</Layout>
+
+<script>
+  // Entrance: the `.reveal` elements fade and rise once as they come into view. Without
+  // JavaScript, or with reduced motion, they are simply there.
+  if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    const items = [...document.querySelectorAll('.reveal')];
+    document.documentElement.classList.add('reveal-ready');
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          entry.target.classList.add('shown');
+          observer.unobserve(entry.target);
+        }
+      },
+      { rootMargin: '0px 0px -8% 0px' },
+    );
+    for (const item of items) observer.observe(item);
+  }
+</script>
+
+<style>
+  .landing {
+    position: relative;
+    isolation: isolate;
+    overflow: hidden;
+  }
+  /* A faint terminal grid, brightest behind the opening, with the logo's teal and blue glow. */
+  .backdrop {
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    pointer-events: none;
+    background:
+      radial-gradient(60rem 32rem at 50% -6rem, rgb(86 182 194 / 0.2), transparent 70%),
+      radial-gradient(40rem 26rem at 85% 22rem, rgb(122 162 247 / 0.12), transparent 70%),
+      radial-gradient(36rem 24rem at 10% 30rem, rgb(86 182 194 / 0.08), transparent 70%);
+  }
+  .backdrop::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background:
+      linear-gradient(rgb(255 255 255 / 0.045) 1px, transparent 1px) 50% 0 / 56px 56px,
+      linear-gradient(90deg, rgb(255 255 255 / 0.045) 1px, transparent 1px) 50% 0 / 56px 56px;
+    mask-image: radial-gradient(70rem 48rem at 50% 0, #000 30%, transparent 100%);
+  }
+
+  :global(.reveal-ready .reveal) {
+    opacity: 0;
+    transform: translateY(18px);
+    transition:
+      opacity 0.7s ease,
+      transform 0.7s cubic-bezier(0.2, 0.7, 0.2, 1);
+  }
+  :global(.reveal-ready .reveal.shown) {
+    opacity: 1;
+    transform: none;
+  }
+</style>

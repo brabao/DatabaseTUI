@@ -2,6 +2,7 @@
 // Header of the pages outside the docs layout (the landing pages): logo, Docs, GitHub and the
 // language switch. Dark only, like the landing page. The docs use Starlight's own header,
 // themed in src/styles/theme.css with the same logo.
+import mark from '../../../assets/brand/logo-mark.svg';
 import wordmark from '../../../assets/brand/logo-wordmark.svg';
 import { type Locale, docs, home, other, repo, strings } from '../i18n';
 
@@ -16,7 +17,8 @@ const to = other[locale];
 
 <header class="site-header">
   <a class="brand" href={home(locale)}>
-    <img src={wordmark.src} width={wordmark.width} height={wordmark.height} alt="DatabaseTUI" />
+    <img class="wordmark" src={wordmark.src} width={wordmark.width} height={wordmark.height} alt="DatabaseTUI" />
+    <img class="mark" src={mark.src} width={mark.width} height={mark.height} alt="DatabaseTUI" />
   </a>
   <nav aria-label={t.nav}>
     <a href={docs(locale)}>{t.docs}</a>
@@ -64,6 +66,9 @@ const to = other[locale];
     height: 2.25rem;
     width: auto;
   }
+  .brand .mark {
+    display: none;
+  }
   nav {
     display: flex;
     align-items: center;
@@ -92,9 +97,14 @@ const to = other[locale];
   .lang:focus-visible {
     border-color: #56b6c2;
   }
+  /* Phones: the mark alone, so the links keep their room in both languages. */
   @media (max-width: 30rem) {
-    .brand img {
-      height: 1.75rem;
+    .brand .wordmark {
+      display: none;
+    }
+    .brand .mark {
+      display: block;
+      height: 2rem;
     }
     nav a span {
       display: none;

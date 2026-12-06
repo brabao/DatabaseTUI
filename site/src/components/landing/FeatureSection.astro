@@ -1,0 +1,215 @@
+---
+// The section of one feature: number, title, short text, 3–5 points and the link to its docs
+// page, beside its demo in a terminal frame. `flip` puts the demo on the left.
+import { type Locale } from '../../i18n';
+import { inline, landing } from '../../i18n/landing';
+import { type Feature } from '../../data/features';
+import DemoVideo from './DemoVideo.astro';
+
+interface Props {
+  feature: Feature;
+  locale: Locale;
+  /** The feature's position in the list, from 1, and the list's length. */
+  index: number;
+  count: number;
+  docsUrl: string;
+  flip?: boolean;
+}
+
+const { feature, locale, index, count, docsUrl, flip = false } = Astro.props;
+const t = landing[locale];
+const title = feature.title[locale];
+---
+
+<section id={feature.id} class:list={['feature', { flip, 'no-demo': !feature.demo }]} aria-labelledby={`${feature.id}-title`}>
+  <div class="copy reveal">
+    <p class="eyebrow">{t.sectionCount(index, count)}</p>
+    <h2 id={`${feature.id}-title`}>{title}</h2>
+    <p class="body">{inline(feature.body[locale]).map((part) => (part.code ? <code>{part.text}</code> : part.text))}</p>
+    <ul class="points">
+      {
+        feature.points[locale].map((point) => (
+          <li>{inline(point).map((part) => (part.code ? <code>{part.text}</code> : part.text))}</li>
+        ))
+      }
+    </ul>
+    <a class="docs" href={docsUrl}>
+      {t.docsLink}
+      <span aria-hidden="true">→</span>
+    </a>
+  </div>
+  {
+    feature.demo && (
+      <div class="media reveal">
+        <DemoVideo demo={feature.demo} label={`${t.recording} ${title}`} title={`databasetui — ${title}`} />
+      </div>
+    )
+  }
+</section>
+
+<style>
+  .feature {
+    position: relative;
+    display: grid;
+    grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+    align-items: center;
+    gap: clamp(2rem, 5vw, 4.5rem);
+    max-width: 80rem;
+    margin: 0 auto;
+    padding: clamp(3.5rem, 10vh, 7rem) clamp(1rem, 4vw, 2.5rem);
+    scroll-margin-top: 4.5rem;
+  }
+  /* A thin lit line between sections. */
+  .feature::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: 50%;
+    width: min(60rem, 90%);
+    height: 1px;
+    transform: translateX(-50%);
+    background: linear-gradient(90deg, transparent, rgb(86 182 194 / 0.4), rgb(122 162 247 / 0.4), transparent);
+  }
+  .feature.flip {
+    grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+  }
+  .feature.flip .copy {
+    order: 2;
+  }
+  .feature.no-demo {
+    grid-template-columns: minmax(0, 44rem);
+    justify-content: center;
+  }
+
+  .eyebrow {
+    margin: 0 0 0.9rem;
+    color: var(--dtui-teal);
+    font-family: var(--dtui-font-mono);
+    font-size: 0.875rem;
+  }
+  h2 {
+    margin: 0;
+    font-family: var(--dtui-font-mono);
+    font-size: clamp(1.75rem, 3.4vw, 2.6rem);
+    font-weight: 700;
+    line-height: 1.12;
+    letter-spacing: -0.035em;
+    background: linear-gradient(100deg, #f4f6fa 30%, #9fd6dd);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  .body {
+    margin: 1.1rem 0 0;
+    color: #b4b9c3;
+    font-size: 1.0625rem;
+    line-height: 1.65;
+  }
+  .points {
+    display: grid;
+    gap: 0.7rem;
+    margin: 1.6rem 0 0;
+    padding: 0;
+    list-style: none;
+  }
+  .points li {
+    position: relative;
+    padding-left: 1.6rem;
+    color: var(--dtui-text);
+    font-size: 0.9688rem;
+    line-height: 1.55;
+  }
+  .points li::before {
+    content: '›';
+    position: absolute;
+    left: 0.2rem;
+    top: -0.05rem;
+    color: var(--dtui-teal);
+    font-family: var(--dtui-font-mono);
+    font-weight: 700;
+    text-shadow: 0 0 10px rgb(86 182 194 / 0.6);
+  }
+  code {
+    padding: 0.05em 0.35em;
+    border-radius: 5px;
+    background: #171a21;
+    box-shadow: 0 0 0 1px #252934 inset;
+    color: #b8dfe4;
+    font-family: var(--dtui-font-mono);
+    font-size: 0.85em;
+    overflow-wrap: anywhere;
+  }
+  .docs {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin-top: 1.9rem;
+    color: var(--dtui-teal);
+    font-family: var(--dtui-font-mono);
+    font-size: 0.9375rem;
+    font-weight: 600;
+    text-decoration: none;
+  }
+  .docs span {
+    transition: transform 0.2s;
+  }
+  .docs:hover,
+  .docs:focus-visible {
+    color: #7fd4de;
+  }
+  .docs:hover span,
+  .docs:focus-visible span {
+    transform: translateX(4px);
+  }
+
+  .media {
+    position: relative;
+    perspective: 1400px;
+  }
+  /* The demo stands turned toward the text and faces the reader as it scrolls into view
+     (where the browser has scroll-driven animations). */
+  @supports (animation-timeline: view()) {
+    .media :global(.term) {
+      transform: rotateY(-9deg) rotateX(3deg);
+      transform-origin: 0 50%;
+      animation: face linear both;
+      animation-timeline: view();
+      animation-range: entry 0% cover 35%;
+    }
+    .flip .media :global(.term) {
+      transform: rotateY(9deg) rotateX(3deg);
+      transform-origin: 100% 50%;
+    }
+  }
+  @keyframes face {
+    to {
+      transform: none;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .media :global(.term) {
+      transform: none;
+      animation: none;
+    }
+  }
+  .media::before {
+    content: '';
+    position: absolute;
+    inset: -12% -8%;
+    z-index: -1;
+    background:
+      radial-gradient(closest-side at 40% 50%, rgb(86 182 194 / 0.2), transparent),
+      radial-gradient(closest-side at 70% 60%, rgb(122 162 247 / 0.16), transparent);
+    filter: blur(30px);
+  }
+
+  @media (max-width: 56rem) {
+    .feature,
+    .feature.flip {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .feature.flip .copy {
+      order: 0;
+    }
+  }
+</style>
