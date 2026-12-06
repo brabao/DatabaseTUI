@@ -22,13 +22,18 @@ directly.
 | | Dark | Light |
 |---|---|---|
 | Cylinder (gradient) | `#56b6c2` → `#7aa2f7` | `#0e7490` → `#0550ae` |
-| Prompt `>` / "Database" | `#d0d4dc` | `#24292f` |
+| Prompt `>` / "Database" | `#d0d4dc` | `#6e7781` |
 | Cursor `_` | `#9ece6a` | `#1a7f37` |
 | "TUI" | `#56b6c2` | `#0e7490` |
 
 The wordmark text is JetBrains Mono Bold converted to outlines, so the SVGs
 contain no `<text>` and need no font. Each SVG prefixes its element ids
 (`dtui-…`), so several can be inlined in the same page.
+
+The light text is a mid grey on purpose: the README picks the light files from
+the system's colour scheme, so they can end up on GitHub's dark background
+(for example, a device in light mode with GitHub set to dark). `#6e7781` reads
+on both (about 4.5:1 on white, 4.2:1 on `#0d1117`).
 
 ## Regenerating
 
