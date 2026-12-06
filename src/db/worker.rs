@@ -540,8 +540,12 @@ pub struct SessionSpec {
     pub ctx: ConnectContext,
     /// The connect timeout.
     pub timeout: Duration,
-    /// The transaction mode the session starts in.
+    /// The transaction mode the session starts in. A `read_only` session
+    /// only takes [`TxMode::Auto`] (manual fails the connect).
     pub mode: TxMode,
+    /// Whether the session may only read (see
+    /// [`ConnectTarget::read_only`](crate::db::ConnectTarget::read_only)).
+    pub read_only: bool,
 }
 
 /// A future that opens a session.
@@ -561,6 +565,7 @@ pub fn spawn_session(
         mut ctx,
         timeout,
         mode,
+        read_only,
     } = spec;
     let progress = Emitter {
         id,
@@ -574,7 +579,9 @@ pub fn spawn_session(
         progress.emit(SessionEvent::Connecting { stage });
     }));
     let open = move || -> OpenFuture {
-        Box::pin(async move { open_session(&config, database.as_deref(), &ctx, timeout).await })
+        Box::pin(async move {
+            open_session(&config, database.as_deref(), &ctx, timeout, read_only).await
+        })
     };
     spawn_session_with(rt, id, open, mode, events)
 }

@@ -27,6 +27,12 @@
 //! MariaDB. MySQL has no such variable: after a `CALL` its state stays
 //! [`TxState::Unknown`].
 //!
+//! A read-only session ([`ConnectTarget::read_only`]) wraps each statement
+//! in `START TRANSACTION READ ONLY` ... `ROLLBACK` instead, untracked. A
+//! statement that would end that transaction before writing (an implicit
+//! commit such as DDL, `CALL`, a `SET` of `autocommit`, a second statement)
+//! is refused before it runs.
+//!
 //! # Metadata
 //!
 //! Metadata comes from `information_schema`, through prepared statements
@@ -68,10 +74,16 @@ use crate::config::connections::{ConnectionParams, TlsMode};
 use crate::i18n::Msg;
 use crate::plan::{PlanFormat, PlanNote, RawPlan};
 use crate::secrets::Secret;
+use crate::sql::safety::implicit_commit;
 use crate::sql::{classify, Dialect};
 
 /// Rows per [`SinkMsg::Rows`] batch.
 const BATCH_SIZE: usize = 100;
+/// What [`DbError::Unsupported`] says when a read-only session is given a
+/// statement that would end its read-only transaction.
+const READ_ONLY_ENDS_TX: &str =
+    "statements that end the transaction (implicit commit, CALL, SET autocommit) \
+     in a read-only session";
 /// `ER_ACCESS_DENIED_ERROR`: rejected credentials.
 const ACCESS_DENIED_CODE: &str = "1045";
 /// What a statement stopped by `KILL QUERY` fails with:
@@ -145,6 +157,9 @@ pub struct MySqlSession {
     /// (see [`net::side_cancel`]); never by the statement itself, so a
     /// request made before the driver's call starts still counts.
     cancel_requested: Arc<AtomicBool>,
+    /// Every statement runs in a read-only transaction that is rolled back
+    /// ([`ConnectTarget::read_only`]).
+    read_only: bool,
 }
 
 /// What a cancel request needs; deliberately no reference to the session's
@@ -318,6 +333,7 @@ impl Driver for MySqlDriver {
             tx_uncertain: false,
             side: Arc::new(side),
             cancel_requested: Arc::new(AtomicBool::new(false)),
+            read_only: target.read_only,
         }))
     }
 }
@@ -1185,6 +1201,43 @@ impl MySqlSession {
         res
     }
 
+    /// [`Session::execute`] on a read-only session: `sql` between `START
+    /// TRANSACTION READ ONLY` and a `ROLLBACK` run on every exit (a
+    /// cancelled one is tried again, see [`net::undo_explain`]), neither told
+    /// to the tracker, which stays idle. Refused before anything runs:
+    /// several statements, and one that would end the read-only transaction
+    /// so that what follows runs outside it (an implicit commit, `CALL` of a
+    /// procedure that may `COMMIT`, a `SET` of `autocommit`). A `USE` still
+    /// asks for the sync.
+    async fn execute_read_only(
+        &mut self,
+        sql: &str,
+        sink: RowSink,
+    ) -> Result<ExecSummary, DbError> {
+        use net::ExplainControl as _;
+        if net::several_statements(sql, Dialect::Mysql) {
+            return Err(DbError::Unsupported(net::READ_ONLY_SEVERAL));
+        }
+        let is_use = words(sql).first().is_some_and(|w| w == "USE");
+        if implicit_commit(sql) || (self.tracker.needs_sync(sql) && !is_use) {
+            return Err(DbError::Unsupported(READ_ONLY_ENDS_TX));
+        }
+        if let Err(e) = self.internal("START TRANSACTION READ ONLY").await {
+            // Make sure nothing stays open.
+            if !matches!(e, DbError::ConnectionLost(_)) {
+                let _ = self.internal("ROLLBACK").await;
+            }
+            return Err(e);
+        }
+        let res = stream(&mut self.conn, sql, &sink)
+            .await
+            .map_err(|e| self.map_err(e, sql));
+        self.sync_pending = is_use;
+        net::undo_explain(self, net::ExplainUndo::Transaction, res)
+            .await
+            .and_then(|res| res)
+    }
+
     /// Prepares a metadata lookup.
     fn meta_begin(&mut self) {
         self.cancel_requested.store(false, Ordering::SeqCst);
@@ -1227,6 +1280,9 @@ impl Session for MySqlSession {
     async fn execute(&mut self, sql: &str, sink: RowSink) -> Result<ExecSummary, DbError> {
         self.sync_pending = false;
         self.tx_uncertain = false;
+        if self.read_only {
+            return self.execute_read_only(sql, sink).await;
+        }
         if self.tracker.before(sql) == Before::Refuse {
             return Err(DbError::Refused(Msg::TxBlocksStatement));
         }
@@ -1318,6 +1374,9 @@ impl Session for MySqlSession {
     }
 
     fn tx_state(&self) -> TxState {
+        if self.read_only {
+            return TxState::Idle;
+        }
         self.tracker.state()
     }
 
@@ -1325,6 +1384,9 @@ impl Session for MySqlSession {
     /// commits an open transaction (the server does): callers confirm
     /// that with the user first.
     async fn set_tx_mode(&mut self, mode: TxMode) -> Result<(), DbError> {
+        if self.read_only && mode == TxMode::Manual {
+            return Err(DbError::Unsupported(net::READ_ONLY_MANUAL));
+        }
         let sql = match mode {
             TxMode::Auto => "SET autocommit = 1",
             TxMode::Manual => "SET autocommit = 0",
@@ -1335,10 +1397,16 @@ impl Session for MySqlSession {
     }
 
     async fn commit(&mut self) -> Result<(), DbError> {
+        if self.read_only {
+            return Ok(());
+        }
         net::end_tx(self, "COMMIT").await
     }
 
     async fn rollback(&mut self) -> Result<(), DbError> {
+        if self.read_only {
+            return Ok(());
+        }
         net::end_tx(self, "ROLLBACK").await
     }
 
@@ -1633,6 +1701,7 @@ mod tests {
             password: None,
             timeout: std::time::Duration::from_secs(10),
             via: None,
+            read_only: false,
         }
     }
 

@@ -563,6 +563,7 @@ async fn query_job(
         spec.database.as_deref(),
         &spec.ctx,
         spec.timeout,
+        false,
     );
     // Dropping the connect future abandons the attempt.
     let session = tokio::select! {
