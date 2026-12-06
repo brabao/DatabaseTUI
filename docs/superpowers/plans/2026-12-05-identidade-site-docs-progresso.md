@@ -69,4 +69,14 @@ Task 10: implemented 4e1b8ba (DONE_WITH_CONCERNS: Node >=22.18; extras: Rust bad
 Task 10: review Approved; awaiting user approval of mockup (step 5)
 Task 10: minor (deferred → Task 11): DemoVideo should render controls until playback starts (play() rejected/no-JS); check overview hero webm/mp4 in check-features; Task 11 must remove the ssh-tunnel-only filter so tiles link to /#id
 Task 10: complete (commits c9875cd..4e1b8ba, review clean; user approved mockup as is, incl. extras)
-Task 11: dispatched (base 4e1b8ba, opus)
+Task 11: dispatched (base 720323f, opus)
+Ruling: Task 10 deferred minors (DemoVideo controls fallback, overview video check, filter removal) are carried into Task 11 — it owns those components — cost if wrong: small extra scope.
+Task 11: implemented 098804a (DONE_WITH_CONCERNS: snippet field; install topic 3x (kept — user approved mockup with install tile); playwright devDep 1.63.0 in CI)
+Task 11: complete (commits 720323f..098804a, review clean)
+Task 11: minor (deferred): check-landing autoplay assertion may flake in CI headless Chromium (codecs) — consider relaxing; install topic appears 3x (kept)
+Task 12: dispatched (base 098804a, sonnet)
+Task 12: implemented fe43d43 (note: some GIFs pass through as GIF bytes named .webp)
+Task 12: complete (commits 098804a..fe43d43, review clean)
+Task 12: minor (deferred): 13 GIFs shipped as GIF bytes under .webp names (consider passthrough image service for GIFs, but landing posters rely on PNG→WebP); site/README.md long line
+Task 13 step 1: cargo fmt/clippy clean; cargo test 1668/0 twice (an earlier run had 1-2 timeouts in app_flow under load — flaky, untouched code); site build+check green; grep clean (SVG path hits only)
+Task 13: final whole-branch review dispatched (opus, range 82e2a97..fe43d43)
