@@ -11,7 +11,7 @@ use databasetui::app::event::AppEvent;
 use databasetui::app::layout::{compute, BottomTab, Focus, PanelSizes};
 use databasetui::db::types::StatementKind;
 use databasetui::i18n::{tr, Msg};
-use databasetui::output::{HistoryEntry, RunStatus};
+use databasetui::output::{HistoryEntry, RunSource, RunStatus};
 use databasetui::ui::modal::Modal;
 use ratatui::layout::Rect;
 
@@ -59,6 +59,7 @@ fn history(i: i64, sql: &str) -> HistoryEntry {
         stmt_offset: None,
         error_pos: None,
         database: None,
+        source: RunSource::User,
     }
 }
 

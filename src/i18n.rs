@@ -53,6 +53,8 @@ pub enum Msg {
     OutputTitle,
     /// Hint shown when no query has been executed yet.
     OutputEmpty,
+    /// Marker on Output entries run by the AI agent.
+    OutputAgentMark,
     /// Hint shown when the filter or the search hides every execution.
     OutputNoMatch,
     /// Title suffix shown while the Output panel is filtered by connection.
@@ -1188,6 +1190,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::ResultHint) => "Sem resultado. Tecle {key} para executar.",
         (Locale::En, Msg::OutputTitle) => "Output",
         (Locale::PtBr, Msg::OutputTitle) => "Saída",
+        (Locale::En, Msg::OutputAgentMark) => "AI",
+        (Locale::PtBr, Msg::OutputAgentMark) => "IA",
         (Locale::En, Msg::OutputEmpty) => "No queries executed yet.",
         (Locale::PtBr, Msg::OutputEmpty) => "Nenhuma consulta executada.",
         (Locale::En, Msg::OutputNoMatch) => "No execution matches the filter",

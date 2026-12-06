@@ -17,7 +17,7 @@ use crate::db::worker::{
 use crate::db::DbError;
 use crate::editor::{Buffer, Pos};
 use crate::i18n::{tr, trf, Msg};
-use crate::output::{EntryUpdate, NewEntry, RunStatus};
+use crate::output::{EntryUpdate, NewEntry, RunSource, RunStatus};
 use crate::result::{GridOutcome, ResultSet};
 use crate::sql::safety::{destructive, DestructiveReason};
 use crate::sql::{is_explain, split_statements, Dialect};
@@ -395,6 +395,7 @@ impl App {
             stmt_offset: None,
             error_pos: None,
             database: None,
+            source: RunSource::User,
         });
     }
 
