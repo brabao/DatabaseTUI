@@ -77,10 +77,13 @@ pub struct PgSession {
     /// statements by metadata lookups (see [`net::side_cancel`]); never by
     /// the statement itself.
     cancel_requested: Arc<AtomicBool>,
-    /// Held while the `dbtui_explain` savepoint is being set up or undone:
-    /// a cancel landing there would abort the user's transaction (see
-    /// [`gated_explain`]).
+    /// Held while the wrapper of an EXPLAIN (or of a read-only
+    /// statement) is being set up or undone: a cancel landing there would
+    /// abort the user's transaction, or go unseen (see [`gated`]).
     explain_gate: Arc<net::SendGate>,
+    /// Every statement runs in a read-only transaction that is rolled back
+    /// ([`ConnectTarget::read_only`]).
+    read_only: bool,
 }
 
 /// What a cancel request needs; deliberately no reference to the session's
@@ -220,6 +223,7 @@ impl Driver for PostgresDriver {
             side: Arc::new(side),
             cancel_requested: Arc::new(AtomicBool::new(false)),
             explain_gate: Arc::new(net::SendGate::default()),
+            read_only: target.read_only,
         }))
     }
 }
@@ -852,6 +856,30 @@ impl PgSession {
         net::meta_err(self.map_err(e, ""))
     }
 
+    /// [`Session::execute`] on a read-only session: `sql`, exactly one
+    /// statement (several are refused: a `COMMIT` among them would end the
+    /// read-only transaction before the next), between `BEGIN READ ONLY`
+    /// and a `ROLLBACK` run on every exit, with cancels kept off both (see
+    /// [`gated`]). The tracker never hears of them: it stays idle.
+    async fn execute_read_only(
+        &mut self,
+        sql: &str,
+        sink: RowSink,
+    ) -> Result<ExecSummary, DbError> {
+        if net::several_statements(sql, Dialect::Postgres) {
+            return Err(DbError::Unsupported(net::READ_ONLY_SEVERAL));
+        }
+        // Not cleared here, as for an EXPLAIN (see `cancel_handle`).
+        let requested = Arc::clone(&self.cancel_requested);
+        let gate = Arc::clone(&self.explain_gate);
+        let mut steps = PgReadOnly {
+            session: self,
+            sql,
+            sink,
+        };
+        gated(&mut steps, &gate, &requested).await
+    }
+
     /// Prepares a metadata lookup; `true` when it runs under the
     /// `dbtui_meta` savepoint, which [`PgSession::meta_end`] then settles.
     ///
@@ -952,22 +980,26 @@ fn cancel_handle(
     )
 }
 
-/// The steps of an EXPLAIN under its wrapper, for [`gated_explain`].
+/// The steps of a statement under a wrapper that is always undone (an
+/// EXPLAIN, a statement of a read-only session), for [`gated`].
 #[async_trait]
-trait ExplainSteps: Send {
+trait WrappedSteps: Send {
     /// How to undo the wrapper.
     type Undo: Send;
-    /// Opens the wrapper (`BEGIN` or the `dbtui_explain` savepoint).
+    /// What the statement returns.
+    type Output: Send;
+    /// Opens the wrapper (`BEGIN`, `BEGIN READ ONLY` or the
+    /// `dbtui_explain` savepoint).
     async fn begin(&mut self) -> Result<Self::Undo, DbError>;
-    /// Runs the EXPLAIN statement; the plan's text.
-    async fn statement(&mut self) -> Result<String, DbError>;
+    /// Runs the statement.
+    async fn statement(&mut self) -> Result<Self::Output, DbError>;
     /// Undoes the wrapper after the statement ended with `res`; `res`, or
     /// the undo's error.
     async fn end(
         &mut self,
         undo: Self::Undo,
-        res: Result<String, DbError>,
-    ) -> Result<String, DbError>;
+        res: Result<Self::Output, DbError>,
+    ) -> Result<Self::Output, DbError>;
 }
 
 /// An EXPLAIN on a [`PgSession`].
@@ -978,8 +1010,9 @@ struct PgExplain<'a> {
 }
 
 #[async_trait]
-impl ExplainSteps for PgExplain<'_> {
+impl WrappedSteps for PgExplain<'_> {
     type Undo = net::ExplainUndo;
+    type Output = String;
 
     async fn begin(&mut self) -> Result<net::ExplainUndo, DbError> {
         self.session.explain_begin().await
@@ -1002,9 +1035,52 @@ impl ExplainSteps for PgExplain<'_> {
     }
 }
 
+/// A statement of a read-only session: `BEGIN READ ONLY` before it, and a
+/// `ROLLBACK` after it on every exit, neither told to the tracker.
+struct PgReadOnly<'a> {
+    session: &'a mut PgSession,
+    sql: &'a str,
+    sink: RowSink,
+}
+
+#[async_trait]
+impl WrappedSteps for PgReadOnly<'_> {
+    type Undo = ();
+    type Output = ExecSummary;
+
+    /// A `BEGIN READ ONLY` that failed opened nothing; a `ROLLBACK` makes
+    /// sure (none open: only a warning).
+    async fn begin(&mut self) -> Result<(), DbError> {
+        use net::ExplainControl as _;
+        let res = self.session.internal("BEGIN READ ONLY").await;
+        if matches!(&res, Err(e) if !matches!(e, DbError::ConnectionLost(_))) {
+            let _ = self.session.internal("ROLLBACK").await;
+        }
+        res
+    }
+
+    async fn statement(&mut self) -> Result<ExecSummary, DbError> {
+        let res = stream(&mut self.session.conn, self.sql, &self.sink).await;
+        res.map_err(|e| self.session.map_err(e, self.sql))
+    }
+
+    /// A failed `ROLLBACK` leaves the read-only transaction open: the
+    /// next `BEGIN READ ONLY` only warns, its statement runs in that
+    /// transaction (still read-only), and its `ROLLBACK` ends it.
+    async fn end(
+        &mut self,
+        (): (),
+        res: Result<ExecSummary, DbError>,
+    ) -> Result<ExecSummary, DbError> {
+        net::undo_explain(&mut *self.session, net::ExplainUndo::Transaction, res)
+            .await
+            .and_then(|res| res)
+    }
+}
+
 /// Holds a [`net::SendGate`] until dropped, so every way out of
-/// [`gated_explain`] (an error of the wrapper's `BEGIN` or savepoint
-/// included) releases it.
+/// [`gated`] (an error of the wrapper's `BEGIN` or savepoint included)
+/// releases it.
 struct GateHold<'a>(&'a net::SendGate);
 
 impl<'a> GateHold<'a> {
@@ -1020,10 +1096,12 @@ impl Drop for GateHold<'_> {
     }
 }
 
-/// Runs an EXPLAIN so that no cancel reaches the statements of its wrapper
-/// (on PostgreSQL a cancel aborts the open transaction, and one landing on
-/// the opening `SAVEPOINT` leaves no savepoint to go back to): `gate` is
-/// held while the wrapper is opened and while it is undone.
+/// Runs a wrapped statement (an EXPLAIN, a statement of a read-only
+/// session) so that no cancel reaches the statements of its wrapper (on
+/// PostgreSQL a cancel aborts the open transaction, one landing on the
+/// opening `SAVEPOINT` leaves no savepoint to go back to, and one sent while
+/// the backend sits idle after the opening `BEGIN` is lost): `gate` is held
+/// while the wrapper is opened and while it is undone.
 ///
 /// Ordering (all `SeqCst`; see [`net::SendGate`]): a cancel stores
 /// `requested`, then reads the gate; here the gate is released after the
@@ -1037,11 +1115,11 @@ impl Drop for GateHold<'_> {
 /// `Cancelled`, and the transaction is the user's either way. A signal
 /// already on its way when the gate is held again is what
 /// [`net::undo_explain`] retries for.
-async fn gated_explain<S: ExplainSteps>(
+async fn gated<S: WrappedSteps>(
     steps: &mut S,
     gate: &net::SendGate,
     requested: &AtomicBool,
-) -> Result<String, DbError> {
+) -> Result<S::Output, DbError> {
     let hold = GateHold::new(gate);
     let undo = steps.begin().await?;
     gate.release();
@@ -1053,13 +1131,13 @@ async fn gated_explain<S: ExplainSteps>(
     gate.hold();
     let res = steps.end(undo, res).await;
     drop(hold);
-    let text = res?;
+    let out = res?;
     // A request held back during the undo, or one the server answered
     // without an error, is still the user's cancel.
     if requested.load(Ordering::SeqCst) {
         return Err(DbError::Cancelled);
     }
-    Ok(text)
+    Ok(out)
 }
 
 #[async_trait]
@@ -1078,6 +1156,9 @@ impl Session for PgSession {
     async fn execute(&mut self, sql: &str, sink: RowSink) -> Result<ExecSummary, DbError> {
         if client_copy(sql) {
             return Err(DbError::Refused(Msg::CopyClientUnsupported));
+        }
+        if self.read_only {
+            return self.execute_read_only(sql, sink).await;
         }
         let before = self.tracker.before(sql);
         match before {
@@ -1135,7 +1216,7 @@ impl Session for PgSession {
             sql,
             prefix: explain_prefix(analyze),
         };
-        let text = gated_explain(&mut steps, &gate, &requested).await?;
+        let text = gated(&mut steps, &gate, &requested).await?;
         Ok(RawPlan {
             format: PlanFormat::PostgresJson,
             text,
@@ -1157,10 +1238,16 @@ impl Session for PgSession {
     }
 
     fn tx_state(&self) -> TxState {
+        if self.read_only {
+            return TxState::Idle;
+        }
         self.tracker.state()
     }
 
     async fn set_tx_mode(&mut self, mode: TxMode) -> Result<(), DbError> {
+        if self.read_only && mode == TxMode::Manual {
+            return Err(DbError::Unsupported(net::READ_ONLY_MANUAL));
+        }
         self.tracker.set_mode(mode);
         Ok(())
     }
@@ -1168,10 +1255,16 @@ impl Session for PgSession {
     /// A `COMMIT` of a failed transaction succeeds: PostgreSQL rolls it
     /// back instead.
     async fn commit(&mut self) -> Result<(), DbError> {
+        if self.read_only {
+            return Ok(());
+        }
         net::end_tx(self, "COMMIT").await
     }
 
     async fn rollback(&mut self) -> Result<(), DbError> {
+        if self.read_only {
+            return Ok(());
+        }
         net::end_tx(self, "ROLLBACK").await
     }
 
@@ -1281,6 +1374,7 @@ mod tests {
             password: None,
             timeout: std::time::Duration::from_secs(10),
             via: None,
+            read_only: false,
         }
     }
 
@@ -1429,8 +1523,9 @@ mod tests {
     }
 
     #[async_trait]
-    impl ExplainSteps for FakeSteps {
+    impl WrappedSteps for FakeSteps {
         type Undo = ();
+        type Output = String;
 
         async fn begin(&mut self) -> Result<(), DbError> {
             self.step("begin").await;
@@ -1492,7 +1587,7 @@ mod tests {
         if cancel_in == "before" {
             steps.cancel = Some(tokio::spawn(steps.handle.start()));
         }
-        let res = gated_explain(&mut steps, gate, requested).await;
+        let res = gated(&mut steps, gate, requested).await;
         let sent = match steps.cancel.take() {
             Some(c) => Some(matches!(c.await.unwrap(), Err(DbError::CancelFailed(_)))),
             None => None,

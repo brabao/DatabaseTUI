@@ -115,6 +115,7 @@ fn spawn(
         ctx: ctx(Path::new("/nonexistent/dbtui-tests")),
         timeout: Duration::from_secs(10),
         mode: TxMode::Auto,
+        read_only: false,
     };
     spawn_session(rt.handle(), ID, spec, tx)
 }
@@ -166,6 +167,7 @@ fn tunnel_stages_come_before_connected() {
         ctx: ctx(home.path()),
         timeout: Duration::from_secs(10),
         mode: TxMode::Auto,
+        read_only: false,
     };
     let _h = spawn_session(rt.handle(), ID, spec, tx);
     let ev = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), TIMEOUT);
@@ -2238,7 +2240,15 @@ fn commands_sent_while_connecting_run_once_connected() {
 
 /// A worker on the fake server at `host` (kind `kind`, no tunnel).
 fn start_fake_server(rt: &Runtime, kind: DriverKind, host: &str) -> (SessionHandle, Events) {
-    let cfg = ConnectionConfig {
+    let (tx, rx) = mpsc::channel();
+    let h = spawn(rt, fake_cfg(kind, host), tx);
+    collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), TIMEOUT);
+    (h, rx)
+}
+
+/// A connection of `kind` to the fake server at `host`.
+fn fake_cfg(kind: DriverKind, host: &str) -> ConnectionConfig {
+    ConnectionConfig {
         id: host.into(),
         name: host.into(),
         kind,
@@ -2254,11 +2264,56 @@ fn start_fake_server(rt: &Runtime, kind: DriverKind, host: &str) -> (SessionHand
             tls_ca: None,
             ssh: None,
         },
-    };
+    }
+}
+
+/// A `read_only` spec reaches the driver as the target's `read_only`; a
+/// normal spec does not.
+#[test]
+fn read_only_spec_reaches_the_driver() {
+    let rt = Runtime::new().unwrap();
+    for read_only in [true, false] {
+        let host = format!("fake://worker-read-only-{read_only}");
+        let server = register_fake(DriverKind::Postgres, FakeBehaviour::new(&host));
+        let (tx, rx) = mpsc::channel();
+        let spec = SessionSpec {
+            config: fake_cfg(DriverKind::Postgres, &host),
+            database: None,
+            ctx: ctx(Path::new("/nonexistent/dbtui-tests")),
+            timeout: Duration::from_secs(10),
+            mode: TxMode::Auto,
+            read_only,
+        };
+        let _h = spawn_session(rt.handle(), ID, spec, tx);
+        collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), TIMEOUT);
+        assert_eq!(server.connections(), 1);
+        assert_eq!(server.read_only_seen(), read_only);
+    }
+    // A read-only session takes no manual transactions.
+    let host = "fake://worker-read-only-manual";
+    register_fake(DriverKind::Postgres, FakeBehaviour::new(host));
     let (tx, rx) = mpsc::channel();
-    let h = spawn(rt, cfg, tx);
-    collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), TIMEOUT);
-    (h, rx)
+    let spec = SessionSpec {
+        config: fake_cfg(DriverKind::Postgres, host),
+        database: None,
+        ctx: ctx(Path::new("/nonexistent/dbtui-tests")),
+        timeout: Duration::from_secs(10),
+        mode: TxMode::Manual,
+        read_only: true,
+    };
+    let _h = spawn_session(rt.handle(), ID, spec, tx);
+    let evs = collect_until(
+        &rx,
+        |e| matches!(e, SessionEvent::ConnectFailed(_)),
+        TIMEOUT,
+    );
+    assert!(
+        matches!(
+            evs.last(),
+            Some(SessionEvent::ConnectFailed(DbError::Unsupported(_)))
+        ),
+        "{evs:?}"
+    );
 }
 
 fn next_metadata(rx: &Events) -> (MetadataRequest, Result<MetadataResponse, DbError>) {

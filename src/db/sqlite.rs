@@ -34,6 +34,10 @@ const EXPLAIN_PREFIX: &str = "EXPLAIN QUERY PLAN ";
 /// interrupt sent before SQLite starts the statement is lost.
 const CANCEL_RETRY: Duration = Duration::from_millis(50);
 
+/// What [`DbError::Unsupported`] says for a `VACUUM` in a read-only
+/// session.
+const READ_ONLY_VACUUM: &str = "VACUUM in a read-only session";
+
 /// Driver for local SQLite files.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SqliteDriver;
@@ -62,6 +66,8 @@ pub struct SqliteSession {
     /// Set while a statement runs: an `execute` future dropped midway
     /// leaves `tx` unconfirmed until the next refresh.
     tx_stale: bool,
+    /// The file was opened read-only ([`ConnectTarget::read_only`]).
+    read_only: bool,
 }
 
 impl Drop for SqliteSession {
@@ -101,8 +107,10 @@ impl Driver for SqliteDriver {
         DriverKind::Sqlite
     }
 
-    /// Opens the file (never creating it). The password, database and
-    /// timeout of `target` do not apply to SQLite.
+    /// Opens the file (never creating it), read-only when
+    /// `target.read_only`: SQLite's open mode, which no SQL can turn off
+    /// (`PRAGMA query_only` could be). The password, database and timeout
+    /// of `target` do not apply to SQLite.
     async fn connect(&self, target: &ConnectTarget) -> Result<Box<dyn Session>, DbError> {
         let ConnectionParams::Sqlite { path } = &target.config.params else {
             return Err(DbError::Connect("not a SQLite connection".into()));
@@ -110,6 +118,7 @@ impl Driver for SqliteDriver {
         let mut conn = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(false)
+            .read_only(target.read_only)
             .busy_timeout(BUSY_TIMEOUT)
             .connect()
             .await
@@ -131,6 +140,7 @@ impl Driver for SqliteDriver {
             mode: TxMode::Auto,
             tx: TxState::Idle,
             tx_stale: false,
+            read_only: target.read_only,
         }))
     }
 }
@@ -354,6 +364,19 @@ fn statement_offset(sql: &str, offset: std::ffi::c_int) -> Option<usize> {
 #[async_trait]
 impl Session for SqliteSession {
     async fn execute(&mut self, sql: &str, sink: RowSink) -> Result<ExecSummary, DbError> {
+        if self.read_only {
+            if net::several_statements(sql, Dialect::Sqlite) {
+                return Err(DbError::Unsupported(net::READ_ONLY_SEVERAL));
+            }
+            // `VACUUM INTO` writes a new file even from a read-only
+            // connection.
+            if net::words(sql, Dialect::Sqlite)
+                .first()
+                .is_some_and(|w| w == "VACUUM")
+            {
+                return Err(DbError::Unsupported(READ_ONLY_VACUUM));
+            }
+        }
         if self.tx_stale {
             self.refresh_tx().await?;
         }
@@ -390,6 +413,13 @@ impl Session for SqliteSession {
         };
         // A failed refresh leaves `tx_stale` set; the next call retries.
         let _ = self.refresh_tx().await;
+        if self.read_only && self.tx != TxState::Idle {
+            // A read-only session keeps no transaction (a `BEGIN` of the
+            // SQL's would hold a lock on the file): it wrote nothing, so
+            // undo it.
+            let _ = sqlx::raw_sql("ROLLBACK").execute(&mut self.conn).await;
+            let _ = self.refresh_tx().await;
+        }
         let (summary, last) = res?;
         if let Some(msg) = last {
             // A consumer that left needs no more; the statement's own result
@@ -455,19 +485,31 @@ impl Session for SqliteSession {
     }
 
     fn tx_state(&self) -> TxState {
+        if self.read_only {
+            return TxState::Idle;
+        }
         self.tx
     }
 
     async fn set_tx_mode(&mut self, mode: TxMode) -> Result<(), DbError> {
+        if self.read_only && mode == TxMode::Manual {
+            return Err(DbError::Unsupported(net::READ_ONLY_MANUAL));
+        }
         self.mode = mode;
         Ok(())
     }
 
     async fn commit(&mut self) -> Result<(), DbError> {
+        if self.read_only {
+            return Ok(());
+        }
         self.end_tx("COMMIT").await
     }
 
     async fn rollback(&mut self) -> Result<(), DbError> {
+        if self.read_only {
+            return Ok(());
+        }
         self.end_tx("ROLLBACK").await
     }
 

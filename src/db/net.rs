@@ -487,6 +487,15 @@ pub fn several_statements(sql: &str, dialect: Dialect) -> bool {
 /// What [`DbError::Unsupported`] says when [`several_statements`] holds.
 pub const SEVERAL_STATEMENTS: &str = "explaining several statements at once";
 
+/// What [`DbError::Unsupported`] says when a read-only session is asked
+/// for manual transactions.
+pub const READ_ONLY_MANUAL: &str = "manual transactions in a read-only session";
+
+/// What [`DbError::Unsupported`] says when a read-only session is given
+/// several statements at once (one could end the read-only transaction the
+/// next would rely on).
+pub const READ_ONLY_SEVERAL: &str = "several statements at once in a read-only session";
+
 /// `e` with its position moved from the statement the driver sent (`sql`
 /// after a prefix of `prefix_len` bytes) to the user's `sql`: a position
 /// inside the prefix becomes `None`.
@@ -881,6 +890,7 @@ mod tests {
             password: None,
             timeout: Duration::from_secs(5),
             via: None,
+            read_only: false,
         };
         let driver = fake_driver(&target.config).unwrap();
         let lease = crate::ssh::tunnel::paths_only_lease(std::path::Path::new("/nowhere"), 5432);

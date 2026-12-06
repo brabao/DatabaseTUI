@@ -155,7 +155,7 @@ fn with_host(mut cfg: ConnectionConfig, db_host: &str) -> ConnectionConfig {
 }
 
 async fn open(cfg: &ConnectionConfig, ctx: &ConnectContext) -> Box<dyn Session> {
-    open_session(cfg, None, ctx, CONNECT)
+    open_session(cfg, None, ctx, CONNECT, false)
         .await
         .unwrap_or_else(|e| panic!("{}: {e}", cfg.name))
 }
@@ -357,7 +357,7 @@ async fn forward_refused_wrong_db_host() {
     };
     let home = Home::new(true, "");
     let cfg = with_host(tunneled(&t, "bastion"), "nao-existe");
-    match open_session(&cfg, None, &home.ctx(), CONNECT).await {
+    match open_session(&cfg, None, &home.ctx(), CONNECT, false).await {
         Err(DbError::Ssh(e)) => assert!(
             matches!(
                 e.as_ref(),
@@ -442,7 +442,7 @@ async fn bastion_restart() {
     // A new session opens a new tunnel, once sshd is back (same host key).
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut s = loop {
-        match open_session(&cfg, None, &ctx, CONNECT).await {
+        match open_session(&cfg, None, &ctx, CONNECT, false).await {
             Ok(s) => break s,
             Err(e) if Instant::now() < deadline => {
                 println!("bastion not back yet: {e}");

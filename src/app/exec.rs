@@ -243,6 +243,7 @@ impl App {
                 ctx,
                 timeout: self.connect_timeout,
                 mode,
+                read_only: false,
             };
             tab.session = Some(spawn_session(&self.rt, id, spec, self.session_tx.clone()));
             tab.connecting = true;

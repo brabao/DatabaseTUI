@@ -28,12 +28,18 @@ fn cfg(path: PathBuf) -> ConnectionConfig {
 }
 
 async fn open(path: PathBuf) -> Result<Box<dyn Session>, DbError> {
+    open_as(path, false).await
+}
+
+/// Opens `path`, read-only when `read_only`.
+async fn open_as(path: PathBuf, read_only: bool) -> Result<Box<dyn Session>, DbError> {
     let target = ConnectTarget {
         config: cfg(path),
         database: None,
         password: None,
         timeout: Duration::from_secs(10),
         via: None,
+        read_only,
     };
     driver_for(DriverKind::Sqlite)
         .unwrap()
@@ -517,7 +523,7 @@ async fn open_session_password_modes_ignored() {
     let secrets = Secrets::new(Arc::new(MemorySecretStore::new()));
     let env = SshEnv::isolated(std::path::Path::new("/nonexistent/dbtui-tests"));
     let ctx = ConnectContext::headless(secrets, Tunnels::new(env));
-    let mut s = open_session(&cfg(path), None, &ctx, Duration::from_secs(10))
+    let mut s = open_session(&cfg(path), None, &ctx, Duration::from_secs(10), false)
         .await
         .unwrap();
     assert_eq!(s.server_version().product, Product::Sqlite);
@@ -937,4 +943,78 @@ async fn explain_query_plan() {
     ));
     let (msgs, _) = run(&mut s, "SELECT count(*) FROM orders").await.unwrap();
     assert_eq!(rows(&msgs), vec![vec![Value::Int(3)]]);
+}
+
+/// A read-only session (the AI agent's, design §5.2) opens the file
+/// read-only: no write gets through, not even after the SQL turns
+/// `query_only` off, and it never holds a transaction.
+#[tokio::test]
+async fn read_only_session_refuses_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ro.db");
+    let mut c = SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true)
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE t(x)")
+        .execute(&mut c)
+        .await
+        .unwrap();
+    c.close().await.unwrap();
+
+    let mut s = open_as(path.clone(), true).await.unwrap();
+    let refused = |res: Result<(Vec<SinkMsg>, ExecSummary), DbError>| {
+        assert!(matches!(res, Err(DbError::Query { .. })), "{res:?}");
+    };
+    refused(run(&mut s, "INSERT INTO t VALUES (1)").await);
+    refused(run(&mut s, "CREATE TABLE u(y)").await);
+    // Accepted or not, the PRAGMA cannot reopen the file for writing.
+    let _ = run(&mut s, "PRAGMA query_only = 0").await;
+    refused(run(&mut s, "INSERT INTO t VALUES (1)").await);
+    let (msgs, _) = run(&mut s, "SELECT count(*) FROM t").await.unwrap();
+    assert_eq!(rows(&msgs), vec![vec![Value::Int(0)]]);
+    // A database attached later opens read-only as well.
+    let other = dir.path().join("other.db");
+    let attach = format!("ATTACH '{}' AS o", other.display());
+    let _ = run(&mut s, &attach).await;
+    refused(run(&mut s, "CREATE TABLE o.z(y)").await);
+    let _ = run(&mut s, "DETACH o").await;
+    assert!(!other.exists() || std::fs::metadata(&other).unwrap().len() == 0);
+    // Refused before running: `VACUUM INTO` writes a new file even from a
+    // read-only connection, and several statements at once.
+    let copy = dir.path().join("copy.db");
+    let unsupported = |res: Result<(Vec<SinkMsg>, ExecSummary), DbError>| {
+        assert!(matches!(res, Err(DbError::Unsupported(_))), "{res:?}");
+    };
+    unsupported(run(&mut s, &format!("VACUUM INTO '{}'", copy.display())).await);
+    assert!(!copy.exists());
+    unsupported(run(&mut s, "SELECT 1; SELECT 2").await);
+
+    // No transaction: none can be asked for, and one the SQL opens is
+    // undone before `execute` returns.
+    assert!(matches!(
+        s.set_tx_mode(TxMode::Manual).await,
+        Err(DbError::Unsupported(_))
+    ));
+    s.set_tx_mode(TxMode::Auto).await.unwrap();
+    run(&mut s, "BEGIN").await.unwrap();
+    assert_eq!(s.tx_state(), TxState::Idle);
+    s.commit().await.unwrap();
+    s.rollback().await.unwrap();
+
+    // The file is unchanged for a normal session.
+    let mut w = open(path).await.unwrap();
+    let (msgs, _) = run(&mut w, "SELECT count(*) FROM t").await.unwrap();
+    assert_eq!(rows(&msgs), vec![vec![Value::Int(0)]]);
+    let (msgs, _) = run(
+        &mut w,
+        "SELECT count(*) FROM sqlite_master WHERE name = 'u'",
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows(&msgs), vec![vec![Value::Int(0)]]);
+    // And writable by it: the read-only session holds no lock.
+    run(&mut w, "INSERT INTO t VALUES (2)").await.unwrap();
 }

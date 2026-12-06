@@ -32,6 +32,11 @@
 //!   the manual mode opening one before other statements) and fail
 //!   commits ([`FakeBehaviour::commit_error`]);
 //! - answer [`Session::release_policy`] ([`FakeBehaviour::release`]);
+//! - open read-only sessions ([`ConnectTarget::read_only`]) that keep the
+//!   transaction contract of one: no manual mode, `commit`/`rollback`
+//!   are no-ops (not counted), and the state stays idle whatever the
+//!   statements or the script say ([`FakeServer::read_only_seen`] tells
+//!   the test one was opened);
 //! - describe columns ([`FakeBehaviour::columns`]), foreign keys
 //!   ([`FakeBehaviour::foreign_key`]) and the search path
 //!   ([`FakeBehaviour::search_path`]), and hold every metadata answer until
@@ -39,7 +44,8 @@
 //!
 //! [`register_fake`] returns a [`FakeServer`] to observe the server:
 //! connection attempts, sessions opened (and still open), statements run,
-//! statements explained, metadata requests, commits and rollbacks.
+//! statements explained, metadata requests, commits, rollbacks and
+//! whether a session was read-only.
 //!
 //! SSH tunnels have fakes too ([`register_fake_ssh`], keyed by the `ssh`
 //! block's host, by convention `fake-ssh://<test-name>`): the real
@@ -432,6 +438,7 @@ struct Stats {
     open: AtomicUsize,
     commits: AtomicUsize,
     rollbacks: AtomicUsize,
+    read_only_seen: AtomicBool,
     executed: Mutex<Vec<String>>,
     explained: Mutex<Vec<(String, bool)>>,
     connected_to: Mutex<Vec<Option<String>>>,
@@ -489,6 +496,12 @@ impl FakeServer {
     /// Rollbacks.
     pub fn rollbacks(&self) -> usize {
         self.0.rollbacks.load(Ordering::SeqCst)
+    }
+
+    /// Whether any session was opened read-only
+    /// ([`ConnectTarget::read_only`]).
+    pub fn read_only_seen(&self) -> bool {
+        self.0.read_only_seen.load(Ordering::SeqCst)
     }
 }
 
@@ -583,6 +596,9 @@ impl Driver for FakeDriver {
         self.server.0.connections.fetch_add(1, Ordering::SeqCst);
         self.server.0.open.fetch_add(1, Ordering::SeqCst);
         lock(&self.server.0.connected_to).push(target.database.clone());
+        if target.read_only {
+            self.server.0.read_only_seen.store(true, Ordering::SeqCst);
+        }
         let version = b.version.clone().unwrap_or_else(|| {
             let v = match self.kind {
                 DriverKind::Sqlite => "3.45.0",
@@ -608,6 +624,7 @@ impl Driver for FakeDriver {
             tx: TxState::Idle,
             mode: TxMode::Auto,
             cancel: Arc::default(),
+            read_only: target.read_only,
         }))
     }
 }
@@ -627,6 +644,7 @@ struct FakeSession {
     tx: TxState,
     mode: TxMode,
     cancel: Arc<Cancel>,
+    read_only: bool,
 }
 
 impl Drop for FakeSession {
@@ -744,6 +762,10 @@ impl Session for FakeSession {
         if let Some(tx) = step.and_then(|s| s.tx_after) {
             self.tx = tx;
         }
+        if self.read_only {
+            // Whatever ran was undone.
+            self.tx = TxState::Idle;
+        }
         result
     }
 
@@ -811,11 +833,17 @@ impl Session for FakeSession {
     }
 
     async fn set_tx_mode(&mut self, mode: TxMode) -> Result<(), DbError> {
+        if self.read_only && mode == TxMode::Manual {
+            return Err(DbError::Unsupported(super::net::READ_ONLY_MANUAL));
+        }
         self.mode = mode;
         Ok(())
     }
 
     async fn commit(&mut self) -> Result<(), DbError> {
+        if self.read_only {
+            return Ok(());
+        }
         if let Some(e) = &self.behaviour.commit_error {
             return Err(e.clone());
         }
@@ -825,6 +853,9 @@ impl Session for FakeSession {
     }
 
     async fn rollback(&mut self) -> Result<(), DbError> {
+        if self.read_only {
+            return Ok(());
+        }
         self.server.0.rollbacks.fetch_add(1, Ordering::SeqCst);
         self.tx = TxState::Idle;
         Ok(())
@@ -1017,16 +1048,16 @@ mod tests {
         let t = Duration::from_secs(5);
         let cfg = conn(host, PasswordMode::Ask);
         assert!(matches!(
-            open_session(&cfg, None, &ctx, t).await,
+            open_session(&cfg, None, &ctx, t, false).await,
             Err(DbError::PasswordRequired)
         ));
         secrets.remember(host, Secret::new("no".into()));
         assert!(matches!(
-            open_session(&cfg, None, &ctx, t).await,
+            open_session(&cfg, None, &ctx, t, false).await,
             Err(DbError::AuthFailed(_))
         ));
         secrets.remember(host, Secret::new("ok".into()));
-        let mut s = open_session(&cfg, None, &ctx, t).await.unwrap();
+        let mut s = open_session(&cfg, None, &ctx, t, false).await.unwrap();
         assert_eq!(server.attempts(), 2);
         assert_eq!(server.connections(), 1);
         assert!(s.has_database_level());

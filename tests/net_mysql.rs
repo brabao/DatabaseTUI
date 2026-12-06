@@ -55,7 +55,7 @@ fn major_minor(t: &Target) -> (u32, u32) {
 }
 
 async fn open(t: &Target) -> Box<dyn Session> {
-    open_session(&config(t), None, &ctx(), CONNECT)
+    open_session(&config(t), None, &ctx(), CONNECT, false)
         .await
         .unwrap_or_else(|e| panic!("{}: {e}", t.name))
 }
@@ -128,6 +128,7 @@ fn start_with(rt: &Runtime, cfg: ConnectionConfig) -> (SessionHandle, Events, Se
         ctx: ctx(),
         timeout: CONNECT,
         mode: TxMode::Auto,
+        read_only: false,
     };
     let h = spawn_session(rt.handle(), ID, spec, tx);
     let ev = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CONNECT);
@@ -620,7 +621,7 @@ fn wrong_password_is_auth_failed() {
     let rt = Runtime::new().unwrap();
     rt.block_on(async {
         for t in targets() {
-            let res = open_session(&config(&t), None, &ctx_with("wrong-pw"), CONNECT).await;
+            let res = open_session(&config(&t), None, &ctx_with("wrong-pw"), CONNECT, false).await;
             match res {
                 Err(DbError::AuthFailed(m)) => {
                     assert!(m.contains("Access denied"), "{m}");
@@ -640,7 +641,7 @@ fn tls_require_connects() {
         for t in targets() {
             let cipher = "show session status like 'Ssl_cipher'";
             for (mode, tls) in [(TlsMode::Require, true), (TlsMode::Disable, false)] {
-                let mut s = open_session(&config_tls(&t, mode), None, &ctx(), CONNECT)
+                let mut s = open_session(&config_tls(&t, mode), None, &ctx(), CONNECT, false)
                     .await
                     .unwrap_or_else(|e| panic!("{} {mode:?}: {e}", t.name));
                 let row = one_row(&mut s, cipher).await;
@@ -665,7 +666,7 @@ async fn admin(t: &Target) -> Box<dyn Session> {
         Product::Mysql => "dbtui-root",
         _ => PASSWORD,
     };
-    open_session(&cfg, None, &ctx_with(password), CONNECT)
+    open_session(&cfg, None, &ctx_with(password), CONNECT, false)
         .await
         .unwrap_or_else(|e| panic!("{}: {e}", t.name))
 }
@@ -1365,7 +1366,7 @@ fn schema_columns_and_database() {
             if let ConnectionParams::Network { database, .. } = &mut cfg.params {
                 *database = None;
             }
-            let mut bare = open_session(&cfg, None, &ctx(), CONNECT)
+            let mut bare = open_session(&cfg, None, &ctx(), CONNECT, false)
                 .await
                 .unwrap_or_else(|e| panic!("{}: {e}", t.name));
             assert_eq!(bare.search_path().await.unwrap(), Vec::<String>::new());
@@ -1889,6 +1890,88 @@ fn explain_error_position_is_relative_to_sql() {
                 assert_eq!(s.tx_state(), TxState::Idle);
             }
             assert_eq!(one_row(&mut s, "select 1").await, [Value::Int(1)]);
+        }
+    });
+}
+
+async fn open_read_only(t: &Target) -> Box<dyn Session> {
+    open_session(&config(t), None, &ctx(), CONNECT, true)
+        .await
+        .unwrap_or_else(|e| panic!("{}: {e}", t.name))
+}
+
+/// A read-only session (the AI agent's, design §5.2): the server refuses
+/// every write, a function's included, and none survives. What would end
+/// the read-only transaction (an implicit commit, `CALL`, a `SET` of
+/// `autocommit`, a second statement) is refused before it runs.
+#[test]
+fn read_only_session_never_writes() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            explain_table(&t, "it_read_only").await;
+            setup(&t, &["drop table if exists it_read_only_new"]).await;
+            let mut s = open_read_only(&t).await;
+            for sql in [
+                "insert into it_read_only values (3, 'c', 3)",
+                "update it_read_only set v = 'x' where id = 1",
+                "delete from it_read_only",
+                "select it_read_only_touch()",
+                "create temporary table it_read_only_tmp(x int)",
+            ] {
+                let res = query(&mut s, sql).await;
+                assert!(
+                    matches!(res, Err(DbError::Query { .. })),
+                    "{}: {sql}: {res:?}",
+                    t.name
+                );
+                assert_eq!(s.tx_state(), TxState::Idle, "{}: {sql}", t.name);
+            }
+            for sql in [
+                "create table it_read_only_new(x int)",
+                "set autocommit = 1",
+                "call it_read_only_nothing()",
+                "commit; insert into it_read_only values (4, 'd', 4)",
+                "/*! insert into it_read_only values (4, 'd', 4) */",
+            ] {
+                let res = query(&mut s, sql).await;
+                assert!(
+                    matches!(res, Err(DbError::Unsupported(_))),
+                    "{}: {sql}: {res:?}",
+                    t.name
+                );
+            }
+            // A statement ending the transaction leaves nothing open.
+            query(&mut s, "commit").await.unwrap();
+            assert_eq!(s.tx_state(), TxState::Idle);
+
+            // Nothing changed, as a normal session sees it.
+            let mut w = open(&t).await;
+            assert_eq!(values(&mut w, "it_read_only").await, ab(false));
+            assert_eq!(log_rows(&mut w, "it_read_only").await, 0);
+            assert_eq!(
+                one_row(
+                    &mut w,
+                    "select count(*) from information_schema.tables \
+                     where table_schema = database() and table_name = 'it_read_only_new'"
+                )
+                .await,
+                [Value::Int(0)]
+            );
+            assert_eq!(one_row(&mut s, "select 1").await, [Value::Int(1)]);
+
+            // No transaction can be opened or ended by the caller.
+            assert!(matches!(
+                s.set_tx_mode(TxMode::Manual).await,
+                Err(DbError::Unsupported(_))
+            ));
+            s.set_tx_mode(TxMode::Auto).await.unwrap();
+            s.commit().await.unwrap();
+            s.rollback().await.unwrap();
+            assert_eq!(s.tx_state(), TxState::Idle);
+            let res = query(&mut s, "insert into it_read_only values (3, 'c', 3)").await;
+            assert!(matches!(res, Err(DbError::Query { .. })), "{res:?}");
+            assert_eq!(count(&t, "it_read_only").await, 2);
         }
     });
 }

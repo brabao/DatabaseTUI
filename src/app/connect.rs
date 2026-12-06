@@ -684,7 +684,7 @@ async fn run_test(
             }
             None => None,
         };
-        let session = open_session(&cfg, None, &ctx, timeout).await?;
+        let session = open_session(&cfg, None, &ctx, timeout, false).await?;
         drop(lease);
         Ok(session.server_version().clone())
     }

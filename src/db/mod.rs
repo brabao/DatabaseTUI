@@ -159,6 +159,10 @@ pub struct ConnectTarget {
     /// using the database's host as the TLS name. Holding it keeps the
     /// tunnel open, so side connections carry a copy.
     pub via: Option<TunnelLease>,
+    /// Whether the session may only read: the database itself refuses
+    /// every write (see [`Session::execute`]). The AI agent's sessions in
+    /// its read-only mode (design §5.2).
+    pub read_only: bool,
 }
 
 impl ConnectTarget {
@@ -175,6 +179,7 @@ impl ConnectTarget {
                 .map(|s| Secret::new(s.expose().to_owned())),
             timeout: self.timeout,
             via: self.via.clone(),
+            read_only: self.read_only,
         }
     }
 }
@@ -272,6 +277,39 @@ pub trait Session: Send {
     /// cancels on its own (with [`Release::DrainOnly`] that would abort the
     /// open transaction; cancelling is the worker's decision, through the
     /// [`CancelHandle`]) and never leaves unread results for the next call.
+    ///
+    /// # Read-only sessions
+    ///
+    /// On a session opened with [`ConnectTarget::read_only`], **no write to
+    /// a table or a schema survives `execute`**, whatever `sql` is; the
+    /// database itself refuses it (design §5.2):
+    /// - SQLite opens the file read-only (`SQLITE_OPEN_READONLY`, which no
+    ///   SQL can undo, unlike `PRAGMA query_only`, and which databases
+    ///   attached later inherit); a transaction the SQL opens is rolled
+    ///   back before this returns, and `VACUUM` (whose `INTO` writes a new
+    ///   file even so) is refused ([`DbError::Unsupported`]).
+    /// - PostgreSQL runs `sql` between `BEGIN READ ONLY` and a `ROLLBACK`
+    ///   that always runs (success, error, cancellation), with cancels kept
+    ///   off both, as the wrapper of [`Session::explain`] does.
+    /// - MySQL and MariaDB do the same with `START TRANSACTION READ ONLY`
+    ///   ... `ROLLBACK`, and refuse ([`DbError::Unsupported`]) what would end
+    ///   that transaction before a write: an implicit commit (DDL, ...),
+    ///   `CALL`, a `SET` of `autocommit`.
+    ///
+    /// Text holding several statements is refused
+    /// ([`DbError::Unsupported`]). The wrapper's statements bypass the
+    /// transaction tracking: [`Session::tx_state`] is always
+    /// [`TxState::Idle`], [`Session::set_tx_mode`] refuses
+    /// [`TxMode::Manual`] ([`DbError::Unsupported`]), and
+    /// [`Session::commit`] and [`Session::rollback`] do nothing. As for an
+    /// EXPLAIN, a cancel requested through a handle made before this call
+    /// counts for it, so make one handle per statement (the worker does).
+    ///
+    /// Not covered (a database user that may only `SELECT` is the full
+    /// guarantee): what writes outside the transaction, such as
+    /// administrative functions (`pg_terminate_backend`), extensions that
+    /// open their own connection (`dblink`), or writing a file on the
+    /// server (`COPY ... TO` a file, for a user allowed to).
     async fn execute(&mut self, sql: &str, sink: RowSink) -> Result<ExecSummary, DbError>;
     /// The plan of `sql` (exactly ONE statement) in the richest form the
     /// database has (design §6.3), as the server sent it. The driver picks
@@ -402,7 +440,8 @@ pub fn driver_for_config(cfg: &ConnectionConfig) -> Result<Box<dyn Driver>, DbEr
 }
 
 /// Opens a session on `cfg` (in `database`, or the connection's default
-/// when `None`): the single entry point for every connection the app makes.
+/// when `None`), read-only when `read_only` (see [`ConnectTarget::read_only`]):
+/// the single entry point for every connection the app makes.
 ///
 /// 1. The password comes from `ctx.secrets`: memory then keyring in the
 ///    `keyring` mode, memory only in the `ask` mode
@@ -425,9 +464,10 @@ pub async fn open_session(
     database: Option<&str>,
     ctx: &ConnectContext,
     timeout: Duration,
+    read_only: bool,
 ) -> Result<Box<dyn Session>, DbError> {
     let driver = driver_for_config(cfg)?;
-    connect_with(driver.as_ref(), cfg, database, ctx, timeout).await
+    connect_with(driver.as_ref(), cfg, database, ctx, timeout, read_only).await
 }
 
 /// [`open_session`] with a given driver.
@@ -437,6 +477,7 @@ async fn connect_with(
     database: Option<&str>,
     ctx: &ConnectContext,
     timeout: Duration,
+    read_only: bool,
 ) -> Result<Box<dyn Session>, DbError> {
     let password = password_for(cfg, &ctx.secrets).await?;
     let via = match &cfg.params {
@@ -470,6 +511,7 @@ async fn connect_with(
         password,
         timeout,
         via: via.clone(),
+        read_only,
     };
     let connected = tokio::time::timeout(timeout, driver.connect(&target))
         .await
@@ -534,6 +576,7 @@ mod tests {
             password: Some(Secret::new("s3cret".into())),
             timeout: Duration::from_secs(3),
             via: None,
+            read_only: false,
         };
         let d = t.duplicate();
         assert_eq!(d.password.as_ref().map(Secret::expose), Some("s3cret"));
@@ -618,6 +661,7 @@ mod tests {
             None,
             &headless(&secrets()),
             Duration::from_secs(10),
+            false,
         )
         .await;
         assert!(matches!(res, Err(DbError::Timeout)));
@@ -647,14 +691,14 @@ mod tests {
         let timeout = Duration::from_secs(10);
         for mode in [PasswordMode::Keyring, PasswordMode::Ask] {
             let rec = Record(Default::default());
-            let res = connect_with(&rec, &network(mode), None, &headless(&s), timeout).await;
+            let res = connect_with(&rec, &network(mode), None, &headless(&s), timeout, false).await;
             assert!(matches!(res, Err(DbError::PasswordRequired)), "{mode:?}");
             assert_eq!(*rec.0.lock().unwrap(), None, "never connected");
         }
         s.remember("pg", Secret::new("hunter2".into()));
         for mode in [PasswordMode::Keyring, PasswordMode::Ask] {
             let rec = Record(Default::default());
-            let res = connect_with(&rec, &network(mode), None, &headless(&s), timeout).await;
+            let res = connect_with(&rec, &network(mode), None, &headless(&s), timeout, false).await;
             assert!(matches!(res, Err(DbError::AuthFailed(_))));
             assert_eq!(*rec.0.lock().unwrap(), Some(Some("hunter2".into())));
         }
@@ -674,6 +718,7 @@ mod tests {
             None,
             &headless(&s),
             timeout,
+            false,
         )
         .await;
         assert!(matches!(res, Err(DbError::PasswordRequired)));
@@ -687,6 +732,7 @@ mod tests {
             None,
             &headless(&s),
             timeout,
+            false,
         )
         .await;
         assert_eq!(*rec.0.lock().unwrap(), Some(Some("kept".into())));
@@ -778,7 +824,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (ctx, stages) = context(dir.path(), Arc::new(DenyPrompter));
         let cfg = tunneled("fake://db-ssh-failure", "fake-ssh://db-ssh-failure");
-        match open_session(&cfg, None, &ctx, Duration::from_secs(10)).await {
+        match open_session(&cfg, None, &ctx, Duration::from_secs(10), false).await {
             Err(e) => assert_eq!(e, DbError::Ssh(Box::new(refused))),
             Ok(_) => panic!("connected through a refused tunnel"),
         }
@@ -829,7 +875,7 @@ mod tests {
         let (ctx, stages) = context(dir.path(), prompter.clone());
         let cfg = tunneled("fake://db-ssh-slow-answer", "fake-ssh://db-ssh-slow-answer");
         let started = tokio::time::Instant::now();
-        let session = open_session(&cfg, None, &ctx, timeout).await;
+        let session = open_session(&cfg, None, &ctx, timeout, false).await;
         assert!(session.is_ok(), "{:?}", session.err());
         assert!(started.elapsed() >= timeout * 2);
         assert_eq!(prompter.requests(), vec![question]);
@@ -871,8 +917,8 @@ mod tests {
         let cfg = tunneled("fake://db-ssh-shared", "fake-ssh://db-ssh-shared");
         let t = Duration::from_secs(5);
         let both = futures_util::future::join(
-            open_session(&cfg, None, &ctx, t),
-            open_session(&cfg, None, &ctx, t),
+            open_session(&cfg, None, &ctx, t, false),
+            open_session(&cfg, None, &ctx, t, false),
         );
         let release = async {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -901,7 +947,7 @@ mod tests {
         if let ConnectionParams::Network { host, .. } = &mut cfg.params {
             *host = "fake://db-no-ssh-stage".into();
         }
-        let session = open_session(&cfg, None, &ctx, Duration::from_secs(5)).await;
+        let session = open_session(&cfg, None, &ctx, Duration::from_secs(5), false).await;
         assert!(session.is_ok());
         assert!(stages.lock().unwrap().is_empty());
     }

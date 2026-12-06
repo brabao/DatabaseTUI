@@ -39,7 +39,7 @@ fn major(t: &Target) -> u32 {
 }
 
 async fn open(t: &Target) -> Box<dyn Session> {
-    open_session(&config(t), None, &ctx(), CONNECT)
+    open_session(&config(t), None, &ctx(), CONNECT, false)
         .await
         .unwrap_or_else(|e| panic!("{}: {e}", t.name))
 }
@@ -102,6 +102,7 @@ fn start(rt: &Runtime, t: &Target) -> (SessionHandle, Events, ServerVersion) {
         ctx: ctx(),
         timeout: CONNECT,
         mode: TxMode::Auto,
+        read_only: false,
     };
     let h = spawn_session(rt.handle(), ID, spec, tx);
     let ev = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CONNECT);
@@ -192,7 +193,7 @@ fn tls_require_connects() {
         for t in targets() {
             let ssl = "select ssl from pg_stat_ssl where pid = pg_backend_pid()";
             for (mode, want) in [(TlsMode::Require, true), (TlsMode::Disable, false)] {
-                let mut s = open_session(&config_tls(&t, mode), None, &ctx(), CONNECT)
+                let mut s = open_session(&config_tls(&t, mode), None, &ctx(), CONNECT, false)
                     .await
                     .unwrap_or_else(|e| panic!("{} {mode:?}: {e}", t.name));
                 assert_eq!(one_row(&mut s, ssl).await, [Value::Bool(want)], "{mode:?}");
@@ -206,7 +207,7 @@ fn wrong_password_is_auth_failed() {
     let rt = Runtime::new().unwrap();
     rt.block_on(async {
         for t in targets() {
-            let res = open_session(&config(&t), None, &ctx_with("wrong-pw"), CONNECT).await;
+            let res = open_session(&config(&t), None, &ctx_with("wrong-pw"), CONNECT, false).await;
             match res {
                 Err(DbError::AuthFailed(m)) => {
                     assert!(m.contains("authentication failed"), "{m}");
@@ -422,6 +423,7 @@ fn manual_mode_pending_query_is_cancelled_not_drained() {
             ctx: ctx(),
             timeout: CONNECT,
             mode: TxMode::Manual,
+            read_only: false,
         };
         let h = spawn_session(rt.handle(), ID, spec, tx);
         let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CONNECT);
@@ -584,6 +586,7 @@ fn start_mode(rt: &Runtime, t: &Target, mode: TxMode) -> (SessionHandle, Events)
         ctx: ctx(),
         timeout: CONNECT,
         mode,
+        read_only: false,
     };
     let h = spawn_session(rt.handle(), ID, spec, tx);
     let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CONNECT);
@@ -973,7 +976,7 @@ fn second_database_session() {
     let rt = Runtime::new().unwrap();
     rt.block_on(async {
         for t in targets() {
-            let mut s = open_session(&config(&t), Some("other"), &ctx(), CONNECT)
+            let mut s = open_session(&config(&t), Some("other"), &ctx(), CONNECT, false)
                 .await
                 .unwrap_or_else(|e| panic!("{}: {e}", t.name));
             assert_eq!(s.current_database(), Some("other"));
@@ -1162,7 +1165,7 @@ fn schema_columns_and_search_path() {
             if let ConnectionParams::Network { user, .. } = &mut cfg.params {
                 *user = role.clone();
             }
-            let mut r = open_session(&cfg, None, &ctx_with("it-pw"), CONNECT)
+            let mut r = open_session(&cfg, None, &ctx_with("it-pw"), CONNECT, false)
                 .await
                 .unwrap_or_else(|e| panic!("{}: {e}", t.name));
             let path = r.search_path().await;
@@ -1616,4 +1619,198 @@ fn explain_error_position_is_relative_to_sql() {
             assert_eq!(one_row(&mut s, "select 1").await, [Value::Int(1)]);
         }
     });
+}
+
+async fn open_read_only(t: &Target) -> Box<dyn Session> {
+    open_session(&config(t), None, &ctx(), CONNECT, true)
+        .await
+        .unwrap_or_else(|e| panic!("{}: {e}", t.name))
+}
+
+/// A read-only session (the AI agent's, design §5.2): the server refuses
+/// every write, none survives, and the session stays usable (a cancel
+/// included) with no transaction of its own.
+#[test]
+fn read_only_session_never_writes() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            explain_table(&t, "it_read_only").await;
+            setup(
+                &t,
+                &[
+                    "drop table if exists it_read_only_new",
+                    "drop sequence if exists it_read_only_seq",
+                    "create sequence it_read_only_seq",
+                ],
+            )
+            .await;
+            let mut s = open_read_only(&t).await;
+            for sql in [
+                "insert into it_read_only values (3, 'c', 3)",
+                "update it_read_only set v = 'x' where id = 1",
+                "with d as (delete from it_read_only returning *) select * from d",
+                "create table it_read_only_new(x int)",
+                "select nextval('it_read_only_seq')",
+                // Read-write mode can only be set before the first query.
+                "do $$ begin set transaction read write; \
+                 insert into it_read_only values (3, 'c', 3); end $$",
+                "select set_config('transaction_read_only', 'off', false)",
+            ] {
+                let res = query(&mut s, sql).await;
+                assert!(
+                    matches!(res, Err(DbError::Query { .. })),
+                    "{}: {sql}: {res:?}",
+                    t.name
+                );
+                assert_eq!(s.tx_state(), TxState::Idle, "{}: {sql}", t.name);
+            }
+            // Several statements are refused: a COMMIT among them would
+            // end the read-only transaction before the next one.
+            let res = query(
+                &mut s,
+                "commit; insert into it_read_only values (4, 'd', 4)",
+            )
+            .await;
+            assert!(matches!(res, Err(DbError::Unsupported(_))), "{res:?}");
+            // A statement ending the transaction leaves nothing open.
+            query(&mut s, "commit").await.unwrap();
+            assert_eq!(s.tx_state(), TxState::Idle);
+            // An error still points into the statement.
+            let sql = "select nope from it_read_only";
+            match query(&mut s, sql).await {
+                Err(DbError::Query {
+                    position: Some(p), ..
+                }) => assert!(sql[p..].starts_with("nope"), "{}: {p}", t.name),
+                other => panic!("{}: {other:?}", t.name),
+            }
+
+            // Nothing changed, as a normal session sees it.
+            let mut w = open(&t).await;
+            assert_eq!(values(&mut w, "it_read_only").await, ab());
+            assert_eq!(
+                one_row(&mut w, "select to_regclass('it_read_only_new') is null").await,
+                [Value::Bool(true)]
+            );
+            assert_eq!(
+                one_row(&mut w, "select is_called from it_read_only_seq").await,
+                [Value::Bool(false)]
+            );
+            assert_eq!(one_row(&mut s, "select 1").await, [Value::Int(1)]);
+
+            // No transaction can be opened or ended by the caller.
+            assert!(matches!(
+                s.set_tx_mode(TxMode::Manual).await,
+                Err(DbError::Unsupported(_))
+            ));
+            s.set_tx_mode(TxMode::Auto).await.unwrap();
+            s.commit().await.unwrap();
+            s.rollback().await.unwrap();
+            assert_eq!(s.tx_state(), TxState::Idle);
+
+            // A cancel stops the statement; the session stays usable and
+            // read-only.
+            let slow = "select pg_sleep(5) -- it_read_only_sleep";
+            let cancel = s.cancel_handle();
+            let at = Instant::now();
+            let canceller = async {
+                wait_running(&t, "it_read_only_sleep").await;
+                cancel.cancel().await.unwrap();
+            };
+            let (res, ()) = tokio::join!(query(&mut s, slow), canceller);
+            assert!(
+                matches!(res, Err(DbError::Cancelled)),
+                "{}: {res:?}",
+                t.name
+            );
+            assert!(at.elapsed() < Duration::from_secs(5), "{:?}", at.elapsed());
+            assert_eq!(s.tx_state(), TxState::Idle);
+            // The next statement gets its own handle, as the worker makes
+            // one per statement (the old one's request would count).
+            let _ = s.cancel_handle();
+            assert_eq!(one_row(&mut s, "select 1").await, [Value::Int(1)]);
+            let res = query(&mut s, "insert into it_read_only values (3, 'c', 3)").await;
+            assert!(matches!(res, Err(DbError::Query { .. })), "{res:?}");
+            assert_eq!(count(&t, "it_read_only").await, 2);
+        }
+    });
+}
+
+/// Cancels landing anywhere in a read-only statement (on its `BEGIN READ
+/// ONLY`, the statement or its `ROLLBACK`) never report a transaction,
+/// and never let a write through.
+#[test]
+fn read_only_cancel_anywhere() {
+    const ROUNDS: u64 = 40;
+    let rt = Runtime::new().unwrap();
+    for t in targets() {
+        rt.block_on(explain_table(&t, "it_read_only_sweep"));
+        let (tx, rx) = mpsc::channel();
+        let spec = SessionSpec {
+            config: config(&t),
+            database: None,
+            ctx: ctx(),
+            timeout: CONNECT,
+            mode: TxMode::Auto,
+            read_only: true,
+        };
+        let h = spawn_session(rt.handle(), ID, spec, tx);
+        collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CONNECT);
+        let mut cancelled = 0;
+        for i in 0..ROUNDS {
+            let run = 10 + i;
+            exec(
+                &h,
+                run,
+                "select pg_sleep(0.002) from it_read_only_sweep where id = 1",
+            );
+            collect_until(
+                &rx,
+                |e| matches!(e, SessionEvent::Started { run_id, .. } if *run_id == run),
+                CONNECT,
+            );
+            std::thread::sleep(Duration::from_micros(i * 60));
+            h.send(SessionCommand::Cancel);
+            let evs = collect_until(&rx, |e| is_end(e, run), CONNECT);
+            assert!(
+                !evs.iter()
+                    .any(|e| matches!(e, SessionEvent::TxState { .. })),
+                "{} round {i}: the state stays Idle: {evs:?}",
+                t.name
+            );
+            match evs.last() {
+                Some(SessionEvent::Failed {
+                    error: DbError::Cancelled,
+                    ..
+                }) => cancelled += 1,
+                Some(SessionEvent::Done { .. }) => {}
+                other => panic!("{} round {i}: {other:?} in {evs:?}", t.name),
+            }
+        }
+        assert!(cancelled > 0, "{}", t.name);
+        // Still read-only, with no transaction left open: a write fails
+        // and a query runs.
+        exec(&h, 100, "insert into it_read_only_sweep values (3, 'c', 3)");
+        let evs = collect_until(&rx, |e| is_end(e, 100), CONNECT);
+        assert!(
+            matches!(
+                evs.last(),
+                Some(SessionEvent::Failed {
+                    error: DbError::Query { .. },
+                    ..
+                })
+            ),
+            "{}: {evs:?}",
+            t.name
+        );
+        exec(&h, 101, "select count(*) from it_read_only_sweep");
+        let evs = collect_until(&rx, |e| is_end(e, 101), CONNECT);
+        assert!(
+            evs.iter().any(
+                |e| matches!(e, SessionEvent::Rows { rows, .. } if rows == &[vec![Value::Int(2)]])
+            ),
+            "{}: {evs:?}",
+            t.name
+        );
+    }
 }
