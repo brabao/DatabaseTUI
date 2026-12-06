@@ -418,6 +418,10 @@ pub enum Msg {
     HistoryUnavailable,
     /// `config.toml` could not be read; arg `msg`.
     ConfigInvalid,
+    /// A `[ai]` setting is invalid and its default is used; args `key`, `value`.
+    AiSettingInvalid,
+    /// A provider `kind` that is recognized but not supported yet; args `key`, `kind`.
+    AiProviderUnsupported,
     /// `[theme]` is not a table; arg `value`.
     ThemeNotATable,
     /// Unknown `[theme] name`; args `value`, `names`.
@@ -1554,6 +1558,18 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::HistoryUnavailable) => "Histórico indisponível: {msg}",
         (Locale::En, Msg::ConfigInvalid) => "Invalid config.toml ({msg}); using the defaults",
         (Locale::PtBr, Msg::ConfigInvalid) => "config.toml inválido ({msg}); usando os padrões",
+        (Locale::En, Msg::AiSettingInvalid) => {
+            "Invalid config.toml setting {key} = {value}; using the default"
+        }
+        (Locale::PtBr, Msg::AiSettingInvalid) => {
+            "Configuração inválida em config.toml: {key} = {value}; usando o padrão"
+        }
+        (Locale::En, Msg::AiProviderUnsupported) => {
+            "{key} = {kind} is not supported yet; using the default kind"
+        }
+        (Locale::PtBr, Msg::AiProviderUnsupported) => {
+            "{key} = {kind} ainda não é suportado; usando o tipo padrão"
+        }
         (Locale::En, Msg::ThemeNotATable) => "[theme] must be a table, got {value}; using the defaults",
         (Locale::PtBr, Msg::ThemeNotATable) => {
             "[theme] deve ser uma tabela, veio {value}; usando os padrões"

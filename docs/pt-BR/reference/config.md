@@ -7,7 +7,7 @@ As configurações ficam no `config.toml` da pasta de configuração (`~/.config
 no Linux; veja [Arquivos e dados](files-and-data.md) para os outros sistemas). Todas as chaves são
 opcionais, e o arquivo é apenas lido, nunca escrito. Um arquivo inválido significa valores padrão e
 um aviso na barra de status; um valor fora da faixa conta como inválido, assim como um valor do tipo
-errado. As exceções são `[theme]` e `[keys]`, onde uma entrada ruim gera um aviso, essa entrada fica
+errado. As exceções são `[theme]`, `[keys]` e `[ai]`, onde uma entrada ruim gera um aviso, essa entrada fica
 com o padrão e o resto do arquivo vale.
 
 ## Nível superior
@@ -86,6 +86,34 @@ seus); a paleta de 256 cores usa índices próprios.
 | `ok` | cor | `#9ece6a` | `"#rrggbb"` ou 0 a 255 | Mensagens de sucesso |
 | `production` | cor | `#d7263d` | `"#rrggbb"` ou 0 a 255 | Marcador de conexões de produção (veja [Segurança em produção](../guides/production-safety.md#conexões-de-produção)) |
 
+## `[ai]`
+
+O provedor da aba IA e os limites do agente (veja o guia da IA). A chave de API nunca fica no
+arquivo: vem de `ANTHROPIC_API_KEY` ou do chaveiro do sistema. Um valor inválido gera um aviso e
+fica com o padrão.
+
+| Chave | Tipo | Padrão | Valores | Significado |
+|---|---|---|---|---|
+| `provider` | texto | `"anthropic"` | o nome de uma entrada `[ai.providers.<nome>]` | O provedor em uso; um nome sem entrada correspondente gera um aviso e a aba IA mostra a configuração como inválida |
+
+## `[ai.providers.<nome>]`
+
+Uma tabela por provedor; `anthropic` existe sem precisar ser escrito. Qualquer nome serve.
+
+| Chave | Tipo | Padrão | Valores | Significado |
+|---|---|---|---|---|
+| `kind` | texto | `"anthropic"` | `"anthropic"` (`"openai-compatible"` é reconhecido, mas ainda não é suportado) | Com qual API a entrada conversa |
+| `model` | texto | `"claude-opus-5-5"` | um id de modelo | O modelo |
+| `effort` | texto | `"high"` | `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"` | Quanto esforço de raciocínio o modelo gasta |
+
+## `[ai.agent]`
+
+| Chave | Tipo | Padrão | Valores | Significado |
+|---|---|---|---|---|
+| `max_rows` | inteiro | `200` | 1 a 5000 | Linhas de resultado enviadas ao modelo por consulta |
+| `max_steps` | inteiro | `30` | 1 a 200 | Chamadas de ferramenta por pergunta |
+| `query_timeout` | inteiro | `60` | 1 a 3600 | Segundos permitidos para cada comando que o agente executa |
+
 ## `[keys]`
 
 Outras teclas para qualquer ação das tabelas de atalhos e para as ações que só estão na paleta de
@@ -138,6 +166,19 @@ colors = "truecolor"
 accent = "#56b6c2"
 keyword = "#7aa2f7"
 string = 114
+
+[ai]
+provider = "anthropic"
+
+[ai.providers.anthropic]
+kind = "anthropic"
+model = "claude-sonnet-5-5"
+effort = "medium"
+
+[ai.agent]
+max_rows = 100
+max_steps = 20
+query_timeout = 90
 
 [keys]
 run = ["F5", "Ctrl+Enter"]

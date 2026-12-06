@@ -2,6 +2,7 @@
 //! keymap, connect timeout, editor defaults and autocompletion. The file is
 //! only ever read, never written.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -171,6 +172,257 @@ fn auto_open_delay<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error
     }
 }
 
+/// How much reasoning effort the model spends (`effort` of a provider).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
+    /// Least effort.
+    Low,
+    /// The model's own default.
+    Medium,
+    /// Default of this app.
+    High,
+    /// Extra high.
+    Xhigh,
+    /// Most effort.
+    Max,
+}
+
+impl Effort {
+    /// The value sent to the API and written in `config.toml`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Effort::Low => "low",
+            Effort::Medium => "medium",
+            Effort::High => "high",
+            Effort::Xhigh => "xhigh",
+            Effort::Max => "max",
+        }
+    }
+}
+
+/// The API a provider entry talks to (`kind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderKind {
+    /// The Anthropic Messages API.
+    Anthropic,
+}
+
+/// One `[ai.providers.<name>]` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderSettings {
+    /// Which API adapter to use.
+    pub kind: ProviderKind,
+    /// The model id.
+    pub model: String,
+    /// The reasoning effort.
+    pub effort: Effort,
+}
+
+impl Default for ProviderSettings {
+    fn default() -> Self {
+        ProviderSettings {
+            kind: ProviderKind::Anthropic,
+            model: DEFAULT_AI_MODEL.to_string(),
+            effort: Effort::High,
+        }
+    }
+}
+
+/// Default model of a provider.
+pub const DEFAULT_AI_MODEL: &str = "claude-opus-5-5";
+
+/// Name of the provider entry that exists without any configuration.
+pub const DEFAULT_AI_PROVIDER: &str = "anthropic";
+
+/// Accepted range of `[ai.agent] max_rows`.
+const AI_MAX_ROWS: std::ops::RangeInclusive<u64> = 1..=5000;
+
+/// Accepted range of `[ai.agent] max_steps`.
+const AI_MAX_STEPS: std::ops::RangeInclusive<u64> = 1..=200;
+
+/// Accepted range of `[ai.agent] query_timeout`, in seconds.
+const AI_QUERY_TIMEOUT_SECS: std::ops::RangeInclusive<u64> = 1..=3600;
+
+/// The `[ai.agent]` table: limits of one agent run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentSettings {
+    /// Result rows sent to the model per query (1 to 5000).
+    pub max_rows: usize,
+    /// Tool calls per question (1 to 200).
+    pub max_steps: usize,
+    /// Time allowed for one agent command (`query_timeout`, 1 to 3600
+    /// seconds in the file).
+    pub query_timeout: Duration,
+}
+
+impl Default for AgentSettings {
+    fn default() -> Self {
+        AgentSettings {
+            max_rows: 200,
+            max_steps: 30,
+            query_timeout: Duration::from_secs(60),
+        }
+    }
+}
+
+/// The `[ai]` section: which provider the AI tab uses and the agent limits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiSettings {
+    /// Name of the entry of `providers` in use.
+    pub provider: String,
+    /// The configured providers; always holds `anthropic` unless the file
+    /// overrides it.
+    pub providers: BTreeMap<String, ProviderSettings>,
+    /// Agent limits.
+    pub agent: AgentSettings,
+}
+
+impl Default for AiSettings {
+    fn default() -> Self {
+        AiSettings {
+            provider: DEFAULT_AI_PROVIDER.to_string(),
+            providers: BTreeMap::from([(
+                DEFAULT_AI_PROVIDER.to_string(),
+                ProviderSettings::default(),
+            )]),
+            agent: AgentSettings::default(),
+        }
+    }
+}
+
+impl AiSettings {
+    /// The provider in use, or `None` when `provider` names no entry.
+    pub fn active(&self) -> Option<(&str, &ProviderSettings)> {
+        self.providers
+            .get_key_value(&self.provider)
+            .map(|(name, p)| (name.as_str(), p))
+    }
+
+    /// Builds the settings from the raw `ai` value of the file. A bad entry
+    /// gives a translated warning and keeps its default; the rest applies.
+    pub fn from_toml(value: Option<&toml::Value>) -> (AiSettings, Vec<String>) {
+        let mut ai = AiSettings::default();
+        let mut warnings = Vec::new();
+        let Some(value) = value else {
+            return (ai, warnings);
+        };
+        let Some(table) = value.as_table() else {
+            warnings.push(ai_invalid("ai", value));
+            return (ai, warnings);
+        };
+        match table.get("provider") {
+            None => {}
+            Some(toml::Value::String(name)) => {
+                ai.provider = name.clone();
+            }
+            Some(other) => warnings.push(ai_invalid("ai.provider", other)),
+        }
+        match table.get("providers") {
+            None => {}
+            Some(toml::Value::Table(entries)) => {
+                for (name, entry) in entries {
+                    let base = ai.providers.get(name).cloned().unwrap_or_default();
+                    let parsed = parse_provider(name, entry, base, &mut warnings);
+                    ai.providers.insert(name.clone(), parsed);
+                }
+            }
+            Some(other) => warnings.push(ai_invalid("ai.providers", other)),
+        }
+        match table.get("agent") {
+            None => {}
+            Some(toml::Value::Table(agent)) => {
+                let d = AgentSettings::default();
+                ai.agent = AgentSettings {
+                    max_rows: ranged_int(agent, "max_rows", &AI_MAX_ROWS, &mut warnings)
+                        .map_or(d.max_rows, |v| v as usize),
+                    max_steps: ranged_int(agent, "max_steps", &AI_MAX_STEPS, &mut warnings)
+                        .map_or(d.max_steps, |v| v as usize),
+                    query_timeout: ranged_int(
+                        agent,
+                        "query_timeout",
+                        &AI_QUERY_TIMEOUT_SECS,
+                        &mut warnings,
+                    )
+                    .map_or(d.query_timeout, Duration::from_secs),
+                };
+            }
+            Some(other) => warnings.push(ai_invalid("ai.agent", other)),
+        }
+        if ai.active().is_none() {
+            warnings.push(ai_invalid(
+                "ai.provider",
+                &toml::Value::String(ai.provider.clone()),
+            ));
+        }
+        (ai, warnings)
+    }
+}
+
+/// The warning for an invalid `[ai]` value.
+fn ai_invalid(key: &str, value: &toml::Value) -> String {
+    trf(Msg::AiSettingInvalid, &[("key", &key), ("value", &value)])
+}
+
+/// Reads `[ai.agent] <key>` as an integer within `range`; a bad value adds a
+/// warning and gives `None` (the default).
+fn ranged_int(
+    table: &toml::Table,
+    key: &str,
+    range: &std::ops::RangeInclusive<u64>,
+    warnings: &mut Vec<String>,
+) -> Option<u64> {
+    let value = table.get(key)?;
+    match value.as_integer().and_then(|n| u64::try_from(n).ok()) {
+        Some(n) if range.contains(&n) => Some(n),
+        _ => {
+            warnings.push(ai_invalid(&format!("ai.agent.{key}"), value));
+            None
+        }
+    }
+}
+
+/// Reads one `[ai.providers.<name>]` entry over `base`.
+fn parse_provider(
+    name: &str,
+    entry: &toml::Value,
+    base: ProviderSettings,
+    warnings: &mut Vec<String>,
+) -> ProviderSettings {
+    let mut out = base;
+    let Some(table) = entry.as_table() else {
+        warnings.push(ai_invalid(&format!("ai.providers.{name}"), entry));
+        return out;
+    };
+    if let Some(v) = table.get("kind") {
+        let key = format!("ai.providers.{name}.kind");
+        match v.as_str() {
+            Some("anthropic") => out.kind = ProviderKind::Anthropic,
+            Some("openai-compatible") => {
+                warnings.push(trf(
+                    Msg::AiProviderUnsupported,
+                    &[("key", &key), ("kind", &v)],
+                ));
+            }
+            _ => warnings.push(ai_invalid(&key, v)),
+        }
+    }
+    if let Some(v) = table.get("model") {
+        match v.as_str() {
+            Some(m) if !m.trim().is_empty() => out.model = m.to_string(),
+            _ => warnings.push(ai_invalid(&format!("ai.providers.{name}.model"), v)),
+        }
+    }
+    if let Some(v) = table.get("effort") {
+        match v.clone().try_into::<Effort>() {
+            Ok(e) => out.effort = e,
+            Err(_) => warnings.push(ai_invalid(&format!("ai.providers.{name}.effort"), v)),
+        }
+    }
+    out
+}
+
 /// Default of [`Settings::connect_timeout`].
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -212,6 +464,10 @@ pub struct Settings {
     /// [`crate::app::keys::Bindings::build`] so a bad entry never discards
     /// the rest of the file.
     pub keys: KeySettings,
+    /// The `[ai]` section, read leniently by [`AiSettings::from_toml`] (a
+    /// bad value warns and keeps its default instead of discarding the file).
+    #[serde(skip)]
+    pub ai: AiSettings,
 }
 
 impl Default for Settings {
@@ -228,6 +484,7 @@ impl Default for Settings {
             theme: None,
             color_mode: ColorMode::default(),
             keys: KeySettings::default(),
+            ai: AiSettings::default(),
         }
     }
 }
@@ -251,19 +508,36 @@ impl Settings {
     /// Reads `path`; a missing file gives the defaults. Errors carry the
     /// bare reason (see [`Settings::warning`] for the status-bar text).
     pub fn read(path: &Path) -> Result<Settings, String> {
+        Settings::read_with_warnings(path).map(|(s, _)| s)
+    }
+
+    /// Like [`Settings::read`], also returning the translated warnings of
+    /// entries that were ignored without discarding the file (`[ai]`).
+    pub fn read_with_warnings(path: &Path) -> Result<(Settings, Vec<String>), String> {
         match std::fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text).map_err(|e| e.message().to_string()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
+            Ok(text) => {
+                let mut settings: Settings =
+                    toml::from_str(&text).map_err(|e| e.message().to_string())?;
+                let raw: toml::Table =
+                    toml::from_str(&text).map_err(|e| e.message().to_string())?;
+                let (ai, warnings) = AiSettings::from_toml(raw.get("ai"));
+                settings.ai = ai;
+                Ok((settings, warnings))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Ok((Settings::default(), Vec::new()))
+            }
             Err(e) => Err(e.to_string()),
         }
     }
 
     /// Reads `path`. A missing file gives the defaults silently; an unreadable
     /// or invalid one gives the defaults and a warning for the status bar.
+    /// Warnings about single ignored entries are joined with `"; "`.
     /// The file is never modified.
     pub fn load(path: &Path) -> (Settings, Option<String>) {
-        match Settings::read(path) {
-            Ok(s) => (s, None),
+        match Settings::read_with_warnings(path) {
+            Ok((s, warnings)) => (s, (!warnings.is_empty()).then(|| warnings.join("; "))),
             Err(msg) => (Settings::default(), Some(Settings::warning(&msg))),
         }
     }
@@ -513,6 +787,106 @@ mod tests {
             assert_eq!(s, Settings::default(), "{bad}");
             assert!(warn.is_some(), "{bad}");
         }
+    }
+
+    fn ai_load(toml_text: &str) -> (Settings, Option<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, toml_text).unwrap();
+        Settings::load(&path)
+    }
+
+    #[test]
+    fn ai_defaults() {
+        let s = Settings::default();
+        assert_eq!(s.ai.provider, "anthropic");
+        let (name, p) = s.ai.active().unwrap();
+        assert_eq!(
+            (name, p.kind, p.model.as_str(), p.effort),
+            (
+                "anthropic",
+                ProviderKind::Anthropic,
+                "claude-opus-5-5",
+                Effort::High
+            )
+        );
+        assert_eq!(s.ai.agent.max_rows, 200);
+        assert_eq!(s.ai.agent.max_steps, 30);
+        assert_eq!(s.ai.agent.query_timeout, Duration::from_secs(60));
+        assert_eq!(Effort::Xhigh.as_str(), "xhigh");
+    }
+
+    #[test]
+    fn ai_section_overrides_and_keeps_defaults() {
+        let (s, warn) = ai_load(
+            "keymap = \"vim\"\n[ai.providers.anthropic]\nmodel = \"claude-sonnet-5-5\"\n\
+             effort = \"medium\"\n[ai.agent]\nmax_rows = 50\n",
+        );
+        assert_eq!(warn, None);
+        assert_eq!(s.keymap, Keymap::Vim);
+        let (_, p) = s.ai.active().unwrap();
+        assert_eq!(p.model, "claude-sonnet-5-5");
+        assert_eq!(p.effort, Effort::Medium);
+        assert_eq!(p.kind, ProviderKind::Anthropic);
+        assert_eq!(s.ai.agent.max_rows, 50);
+        assert_eq!(s.ai.agent.max_steps, 30);
+        assert_eq!(s.ai.agent.query_timeout, Duration::from_secs(60));
+
+        // Extra providers coexist with the default one.
+        let (s, warn) = ai_load(
+            "[ai]\nprovider = \"work\"\n[ai.providers.work]\nkind = \"anthropic\"\n\
+             model = \"m\"\neffort = \"max\"\n[ai.agent]\nmax_rows = 5000\nmax_steps = 200\n\
+             query_timeout = 3600\n",
+        );
+        assert_eq!(warn, None);
+        assert_eq!(s.ai.providers.len(), 2);
+        let (name, p) = s.ai.active().unwrap();
+        assert_eq!(
+            (name, p.model.as_str(), p.effort),
+            ("work", "m", Effort::Max)
+        );
+        assert_eq!(s.ai.agent.query_timeout, Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn ai_bad_values_warn_and_fall_back() {
+        let (s, warn) = ai_load(
+            "keymap = \"vim\"\n[ai.providers.anthropic]\neffort = \"turbo\"\n\
+             [ai.agent]\nmax_rows = 0\nquery_timeout = 0\nmax_steps = 201\n",
+        );
+        let warn = warn.unwrap();
+        for needle in ["effort", "turbo", "max_rows", "query_timeout", "max_steps"] {
+            assert!(warn.contains(needle), "{needle} in {warn}");
+        }
+        assert_eq!(s.keymap, Keymap::Vim);
+        assert_eq!(s.ai, AiSettings::default());
+
+        let (s, warn) = ai_load("[ai]\nprovider = \"nope\"\n");
+        assert!(warn.unwrap().contains("nope"));
+        assert_eq!(s.ai.active(), None);
+
+        let (s, warn) =
+            ai_load("[ai.providers.anthropic]\nkind = \"openai-compatible\"\nmodel = \"x\"\n");
+        assert!(warn.unwrap().contains("openai-compatible"));
+        let (_, p) = s.ai.active().unwrap();
+        assert_eq!((p.kind, p.model.as_str()), (ProviderKind::Anthropic, "x"));
+
+        let (s, warn) = ai_load("[ai.providers.anthropic]\nkind = \"zzz\"\n");
+        assert!(warn.unwrap().contains("zzz"));
+        assert_eq!(s.ai, AiSettings::default());
+
+        let (s, warn) = ai_load("ai = 3\nkeymap = \"vim\"\n");
+        assert!(warn.is_some());
+        assert_eq!((s.ai, s.keymap), (AiSettings::default(), Keymap::Vim));
+    }
+
+    #[test]
+    fn ai_warnings_come_separately_from_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[ai.agent]\nmax_rows = 0\nmax_steps = 0\n").unwrap();
+        let (_, warnings) = Settings::read_with_warnings(&path).unwrap();
+        assert_eq!(warnings.len(), 2);
     }
 
     #[test]
