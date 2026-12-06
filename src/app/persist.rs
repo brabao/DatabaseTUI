@@ -254,6 +254,7 @@ fn bottom_name(b: BottomTab) -> &'static str {
     match b {
         BottomTab::Result => "result",
         BottomTab::Output => "output",
+        BottomTab::Ai => "ai",
     }
 }
 
@@ -628,6 +629,7 @@ impl App {
             bottom: match p.bottom.as_deref() {
                 Some("result") => Some(BottomTab::Result),
                 Some("output") => Some(BottomTab::Output),
+                Some("ai") => Some(BottomTab::Ai),
                 _ => None,
             },
             fullscreen: p.fullscreen,

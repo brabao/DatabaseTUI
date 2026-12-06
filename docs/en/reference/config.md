@@ -125,6 +125,7 @@ keys and `[]` leaves it without a key.
 | Key | Type | Default | Values | Meaning |
 |---|---|---|---|---|
 | `[keys]` | table | the default keys | action name = key or list of keys | Global and outside-the-editor actions |
+| `[keys.ai]` | table | the default keys | action name = key or list of keys | The AI tab |
 | `[keys.databases]` | table | the default keys | action name = key or list of keys | The Databases panel |
 | `[keys.files]` | table | the default keys | action name = key or list of keys | The Files panel |
 | `[keys.output]` | table | the default keys | action name = key or list of keys | The Output panel |

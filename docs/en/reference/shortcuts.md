@@ -34,6 +34,7 @@ in `config.toml` (see [Remapping keys](../customization/remapping-keys.md)).
 | `F2 / Alt+2` | Databases: show, focus, hide |
 | `F3 / Alt+3` | Result: show, focus, hide |
 | `F4 / Alt+4` | Output: show, focus, hide |
+| `Alt+5` | AI: show, focus, hide |
 | `F11 / Alt+M` | Editor fullscreen |
 | `Tab / Shift+Tab` | Cycle focus (outside editor) |
 | `Alt+← / Alt+→ / Alt+↑ / Alt+↓` | Move focus |
@@ -43,8 +44,8 @@ in `config.toml` (see [Remapping keys](../customization/remapping-keys.md)).
 | `Alt+Shift+↓` | Move divider down |
 | `Esc` | Back to editor (outside the editor; standard keymap only) |
 
-`F1`–`F4` (or `Alt+1`–`Alt+4`) show and focus a hidden panel, focus a visible one, and
-hide the panel when it already has focus. Result and Output share the bottom dock.
+`F1`–`F4` (or `Alt+1`–`Alt+5`) show and focus a hidden panel, focus a visible one, and
+hide the panel when it already has focus. Result, Output and AI share the bottom dock.
 
 **Resizing.** `Alt+Shift+←→↑↓` move the nearest divider (2 columns or 1 row per press):
 `←`/`→` move the left column's border; `↑`/`↓` move the border between Files and Databases
@@ -124,6 +125,23 @@ The tree, the raw text and the node list move with the navigation keys below (`�
 | `/` | Search the history |
 | `v` | View full SQL |
 | `y` | Copy SQL |
+
+## AI (panel focused)
+
+| Key | Action |
+|---|---|
+| `Enter` | AI: send the question |
+| `Ctrl+N` | AI: new conversation |
+| `Ctrl+L` | AI: switch Read-only / Free mode |
+| `Space` | AI: expand / collapse the call (call selected) |
+| `y` | AI: copy the call's SQL (call selected) |
+| `o` | AI: open the call's SQL in a new console (call selected) |
+
+Typing goes to the question line at the bottom of the tab, so `Space`, `y` and `o` type
+there. With the line empty, `↑` selects the last call the agent made and `↑`/`↓` move
+between calls; the keys marked "call selected" then act on it. `Esc`, or typing a
+character, goes back to the question line. `PgUp`/`PgDn` scroll the conversation. `F9`
+stops the agent's answer; "AI: set the API key" is in the command palette.
 
 ## Navigation (Files, Databases, Result and Output)
 

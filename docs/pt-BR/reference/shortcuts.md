@@ -34,6 +34,7 @@ pode ser trocada no `config.toml` (veja [Remapear teclas](../customization/remap
 | `F2 / Alt+2` | Bancos: mostrar, focar, ocultar |
 | `F3 / Alt+3` | Resultado: mostrar, focar, ocultar |
 | `F4 / Alt+4` | Saída: mostrar, focar, ocultar |
+| `Alt+5` | IA: mostrar, focar, ocultar |
 | `F11 / Alt+M` | Editor em tela cheia |
 | `Tab / Shift+Tab` | Mudar foco (fora do editor) |
 | `Alt+← / Alt+→ / Alt+↑ / Alt+↓` | Mover foco |
@@ -43,8 +44,8 @@ pode ser trocada no `config.toml` (veja [Remapear teclas](../customization/remap
 | `Alt+Shift+↓` | Mover divisória para baixo |
 | `Esc` | Voltar ao editor (fora do editor; só no teclado padrão) |
 
-`F1`–`F4` (ou `Alt+1`–`Alt+4`) mostram e focam um painel oculto, focam um painel visível e
-ocultam o painel quando ele já está em foco. Resultado e Saída dividem o painel inferior.
+`F1`–`F4` (ou `Alt+1`–`Alt+5`) mostram e focam um painel oculto, focam um painel visível e
+ocultam o painel quando ele já está em foco. Resultado, Saída e IA dividem o painel inferior.
 
 **Redimensionar.** `Alt+Shift+←→↑↓` movem a divisória mais próxima (2 colunas ou 1 linha por
 toque): `←`/`→` movem a borda da coluna esquerda; `↑`/`↓` movem a borda entre Arquivos e
@@ -126,6 +127,24 @@ A árvore, o texto bruto e a lista de nós andam com as teclas de navegação ab
 | `/` | Pesquisar no histórico |
 | `v` | Ver SQL completo |
 | `y` | Copiar SQL |
+
+## IA (painel em foco)
+
+| Tecla | Ação |
+|---|---|
+| `Enter` | IA: enviar a pergunta |
+| `Ctrl+N` | IA: nova conversa |
+| `Ctrl+L` | IA: alternar modo Leitura / Livre |
+| `Space` | IA: expandir / recolher a chamada (chamada selecionada) |
+| `y` | IA: copiar o SQL da chamada (chamada selecionada) |
+| `o` | IA: abrir o SQL da chamada num console novo (chamada selecionada) |
+
+A digitação vai para a linha de pergunta, embaixo da aba; por isso `Space`, `y` e `o`
+digitam ali. Com a linha vazia, `↑` seleciona a última chamada que o agente fez e `↑`/`↓`
+passam de uma chamada a outra; as teclas marcadas "chamada selecionada" agem sobre ela.
+`Esc`, ou digitar um caractere, volta para a linha de pergunta. `PgUp`/`PgDn` rolam a
+conversa. `F9` interrompe a resposta do agente; "IA: configurar a chave de API" fica na
+paleta de comandos.
 
 ## Navegação (Arquivos, Bancos, Resultado e Saída)
 

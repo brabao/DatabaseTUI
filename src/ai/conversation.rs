@@ -1,0 +1,560 @@
+//! The state of one AI conversation: what the AI tab shows (the
+//! transcript's [`Item`]s) and what the model is sent (the append-only
+//! [`Turn`]s), updated from the agent's events.
+//!
+//! The transcript and the history differ on purpose: a reply cut by a
+//! failure or a cancel stays in the transcript (marked
+//! [`Msg::AiInterrupted`]) but never enters the history.
+
+use crate::ai::guard::AgentMode;
+use crate::ai::prompt::mode_message;
+use crate::ai::types::{AssistantTurn, Delta, StopReason, ToolCall, ToolOutput, Turn, Usage};
+use crate::i18n::Msg;
+
+/// What a cancelled tool call answers the model.
+pub const CANCELLED_BY_USER: &str = "cancelled by the user";
+
+/// One entry of the transcript.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Item {
+    /// A question of the user.
+    User(String),
+    /// The model's (summarized) reasoning, shown collapsed.
+    Thinking(String),
+    /// Text of the model's answer.
+    Text(String),
+    /// A tool call of the model.
+    Call(CallItem),
+    /// A note of the app (a refusal, an interruption, ...).
+    Notice(Msg),
+}
+
+/// A tool call as the transcript shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallItem {
+    /// The SQL of a `run_sql` call, else the tool's name and arguments.
+    pub sql_or_name: String,
+    /// Whether [`CallItem::sql_or_name`] is SQL (it can be copied and
+    /// opened in a console).
+    pub is_sql: bool,
+    /// How the call went.
+    pub status: CallStatus,
+    /// The result sent to the model, shown when expanded.
+    pub preview: String,
+    /// Whether the transcript shows it whole.
+    pub expanded: bool,
+}
+
+/// How a tool call went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallStatus {
+    /// Still running.
+    Running,
+    /// Done.
+    Ok {
+        /// Rows returned, for a query.
+        rows: Option<u64>,
+        /// How long it took.
+        elapsed_ms: u64,
+    },
+    /// Failed, with the error.
+    Failed(String),
+    /// Not run (the mode or the guard refused it), with why.
+    Refused(String),
+}
+
+/// What the conversation is doing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Status {
+    /// Waiting for a question.
+    Idle,
+    /// The question was sent; nothing came back yet.
+    Sending,
+    /// The model is answering (reasoning or writing).
+    Thinking,
+    /// A tool call is running.
+    RunningSql,
+    /// The last question failed, with the localized error.
+    Failed(String),
+}
+
+/// One conversation (one per editor tab).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Conversation {
+    /// The transcript.
+    pub items: Vec<Item>,
+    /// The history sent to the model (append-only, see the module docs).
+    pub turns: Vec<Turn>,
+    /// What it is doing.
+    pub status: Status,
+    /// The agent's mode.
+    pub mode: AgentMode,
+    /// The mode changed since the model last heard of it: the next
+    /// question carries a [`mode_message`].
+    pub mode_changed: bool,
+    /// Tokens of the last question.
+    pub usage: Usage,
+    /// The selected transcript item (a call), if any.
+    pub selected: Option<usize>,
+    /// Lines scrolled up from the end of the transcript.
+    pub scroll: u16,
+    /// The text item the current reply streams into.
+    step_text: Option<usize>,
+    /// The thinking item the current reply streams into.
+    step_thinking: Option<usize>,
+}
+
+impl Default for Conversation {
+    fn default() -> Self {
+        Conversation::new()
+    }
+}
+
+impl Conversation {
+    /// An empty conversation in Read-only mode.
+    pub fn new() -> Conversation {
+        Conversation {
+            items: Vec::new(),
+            turns: Vec::new(),
+            status: Status::Idle,
+            mode: AgentMode::ReadOnly,
+            mode_changed: false,
+            usage: Usage::default(),
+            selected: None,
+            scroll: 0,
+            step_text: None,
+            step_thinking: None,
+        }
+    }
+
+    /// Starts a question: the transcript and the history get it (and the
+    /// mode note right after it, when the mode changed; the system prompt
+    /// already describes Read-only mode for a first question).
+    pub fn ask(&mut self, question: String) {
+        self.items.push(Item::User(question.clone()));
+        self.turns.push(Turn::User(question));
+        if self.mode_changed {
+            let first = !self.turns.iter().any(|t| matches!(t, Turn::Assistant(_)));
+            if !(first && self.mode == AgentMode::ReadOnly) {
+                self.turns.push(Turn::System(mode_message(self.mode)));
+            }
+            self.mode_changed = false;
+        }
+        self.status = Status::Sending;
+        self.usage = Usage::default();
+        self.selected = None;
+        self.scroll = 0;
+        self.end_step();
+    }
+
+    /// Switches between Read-only and Free mode; the model hears of it
+    /// with the next question.
+    pub fn toggle_mode(&mut self) {
+        self.mode = match self.mode {
+            AgentMode::ReadOnly => AgentMode::Free,
+            AgentMode::Free => AgentMode::ReadOnly,
+        };
+        self.mode_changed = true;
+    }
+
+    /// A streamed fragment of the reply.
+    pub fn on_delta(&mut self, d: Delta) {
+        self.status = Status::Thinking;
+        match d {
+            Delta::Text(t) => match self.step_text {
+                Some(i) => {
+                    if let Some(Item::Text(s)) = self.items.get_mut(i) {
+                        s.push_str(&t);
+                    }
+                }
+                None => {
+                    self.items.push(Item::Text(t));
+                    self.step_text = Some(self.items.len() - 1);
+                }
+            },
+            Delta::Thinking(t) => match self.step_thinking {
+                Some(i) => {
+                    if let Some(Item::Thinking(s)) = self.items.get_mut(i) {
+                        s.push_str(&t);
+                    }
+                }
+                None => {
+                    self.items.push(Item::Thinking(t));
+                    self.step_thinking = Some(self.items.len() - 1);
+                }
+            },
+        }
+    }
+
+    /// A complete assistant message: it enters the history, and its text
+    /// and reasoning replace what was streamed (or appear, if nothing was).
+    pub fn on_assistant(&mut self, turn: AssistantTurn) {
+        match self.step_thinking {
+            Some(i) => self.items[i] = Item::Thinking(turn.thinking.clone()),
+            None if !turn.thinking.is_empty() => {
+                self.items.push(Item::Thinking(turn.thinking.clone()))
+            }
+            None => {}
+        }
+        match self.step_text {
+            Some(i) => self.items[i] = Item::Text(turn.text.clone()),
+            None if !turn.text.is_empty() => self.items.push(Item::Text(turn.text.clone())),
+            None => {}
+        }
+        self.end_step();
+        self.status = Status::Thinking;
+        self.turns.push(Turn::Assistant(turn));
+    }
+
+    /// A tool call of the model: a new transcript item, whose index is
+    /// returned (to update it once the call is over).
+    pub fn on_call(&mut self, call: &ToolCall) -> usize {
+        let (sql_or_name, is_sql) = call_text(call);
+        self.items.push(Item::Call(CallItem {
+            sql_or_name,
+            is_sql,
+            status: CallStatus::Running,
+            preview: String::new(),
+            expanded: false,
+        }));
+        self.status = Status::RunningSql;
+        self.items.len() - 1
+    }
+
+    /// Sets how the call at transcript index `i` went.
+    pub fn finish_call(&mut self, i: usize, status: CallStatus, preview: String) {
+        if let Some(Item::Call(c)) = self.items.get_mut(i) {
+            c.status = status;
+            c.preview = preview;
+        }
+    }
+
+    /// The results of the last assistant message's calls: they enter the
+    /// history; the model is asked again.
+    pub fn on_results(&mut self, outputs: Vec<ToolOutput>) {
+        self.turns.push(Turn::ToolResults(outputs));
+        self.status = Status::Sending;
+    }
+
+    /// The question was answered.
+    pub fn on_finished(&mut self, stop: StopReason, usage: Usage) {
+        self.usage = usage;
+        self.status = Status::Idle;
+        match stop {
+            StopReason::Refusal => self.items.push(Item::Notice(Msg::AiRefused)),
+            StopReason::MaxTokens => self.items.push(Item::Notice(Msg::AiMaxTokens)),
+            _ => {}
+        }
+    }
+
+    /// The step limit stopped the question.
+    pub fn on_step_limit(&mut self, usage: Usage) {
+        self.usage = usage;
+        self.status = Status::Idle;
+        self.items.push(Item::Notice(Msg::AiStepLimit));
+    }
+
+    /// The provider failed (`error` is already localized): what was
+    /// streamed of the reply stays in the transcript, marked, and out of
+    /// the history.
+    pub fn on_failed(&mut self, error: String, usage: Usage) {
+        self.usage = usage;
+        self.interrupt();
+        self.status = Status::Failed(error);
+    }
+
+    /// The user cancelled the question: calls left without a result are
+    /// answered as cancelled, so the history stays valid.
+    pub fn cancel(&mut self) {
+        if let Some(Turn::Assistant(a)) = self.turns.last() {
+            if !a.calls.is_empty() {
+                let outputs = a
+                    .calls
+                    .iter()
+                    .map(|c| ToolOutput {
+                        call_id: c.id.clone(),
+                        content: CANCELLED_BY_USER.to_string(),
+                        is_error: true,
+                    })
+                    .collect();
+                self.turns.push(Turn::ToolResults(outputs));
+            }
+        }
+        for item in &mut self.items {
+            if let Item::Call(c) = item {
+                if c.status == CallStatus::Running {
+                    c.status = CallStatus::Failed(CANCELLED_BY_USER.to_string());
+                }
+            }
+        }
+        self.interrupt();
+        self.status = Status::Idle;
+    }
+
+    /// Ends a question that did not finish: a reply streamed in part is
+    /// marked, and a mode note the model never answered is taken back (a
+    /// note must follow a user turn and precede an assistant one, so it is
+    /// sent again after the next question).
+    fn interrupt(&mut self) {
+        if self.step_text.is_some() || self.step_thinking.is_some() {
+            self.items.push(Item::Notice(Msg::AiInterrupted));
+        }
+        if matches!(self.turns.last(), Some(Turn::System(_))) {
+            self.turns.pop();
+            self.mode_changed = true;
+        }
+        self.end_step();
+    }
+
+    fn end_step(&mut self) {
+        self.step_text = None;
+        self.step_thinking = None;
+    }
+
+    /// Whether a question is in flight.
+    pub fn busy(&self) -> bool {
+        !matches!(self.status, Status::Idle | Status::Failed(_))
+    }
+
+    /// Indexes of the items that can be selected (the calls).
+    pub fn selectable(&self) -> Vec<usize> {
+        self.items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| matches!(i, Item::Call(_)))
+            .map(|(n, _)| n)
+            .collect()
+    }
+
+    /// Moves the selection to the previous (`up`) or next call; from no
+    /// selection, `up` selects the last call. Moving down past the last
+    /// call leaves the selection. `false` when there is no call at all.
+    pub fn move_selection(&mut self, up: bool) -> bool {
+        let calls = self.selectable();
+        let Some(&last) = calls.last() else {
+            return false;
+        };
+        self.selected = match self.selected {
+            None if up => Some(last),
+            None => None,
+            Some(cur) if up => calls
+                .iter()
+                .rev()
+                .find(|&&i| i < cur)
+                .copied()
+                .or(Some(cur)),
+            Some(cur) => calls.iter().find(|&&i| i > cur).copied(),
+        };
+        true
+    }
+
+    /// The selected call, if any.
+    pub fn selected_call(&self) -> Option<&CallItem> {
+        match self.items.get(self.selected?) {
+            Some(Item::Call(c)) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Expands or collapses the selected call.
+    pub fn toggle_selected(&mut self) {
+        if let Some(Item::Call(c)) = self.selected.and_then(|i| self.items.get_mut(i)) {
+            c.expanded = !c.expanded;
+        }
+    }
+}
+
+/// The transcript text of a call: the SQL of `run_sql`, else the tool's
+/// name with its arguments.
+fn call_text(call: &ToolCall) -> (String, bool) {
+    if call.name == crate::ai::tools::RUN_SQL {
+        if let Some(sql) = call.input.get("sql").and_then(|v| v.as_str()) {
+            return (sql.to_string(), true);
+        }
+    }
+    let args = match call.input.as_object() {
+        Some(o) if o.is_empty() => String::new(),
+        Some(o) => o
+            .values()
+            .map(|v| match v.as_str() {
+                Some(s) => s.to_string(),
+                None => v.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        None => call.input.to_string(),
+    };
+    if args.is_empty() {
+        (call.name.clone(), false)
+    } else {
+        (format!("{}({args})", call.name), false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai::testing::{call, text};
+    use serde_json::json;
+
+    fn kinds(c: &Conversation) -> Vec<&'static str> {
+        c.turns
+            .iter()
+            .map(|t| match t {
+                Turn::User(_) => "user",
+                Turn::Assistant(_) => "assistant",
+                Turn::ToolResults(_) => "results",
+                Turn::System(_) => "system",
+            })
+            .collect()
+    }
+
+    #[test]
+    fn streamed_text_is_replaced_by_the_final_message() {
+        let mut c = Conversation::new();
+        c.ask("q".into());
+        assert_eq!(c.status, Status::Sending);
+        c.on_delta(Delta::Thinking("hm".into()));
+        c.on_delta(Delta::Text("O".into()));
+        c.on_delta(Delta::Text("i".into()));
+        assert_eq!(c.items[2], Item::Text("Oi".into()));
+        let mut t = text("Oi!").turn;
+        t.thinking = "hmm".into();
+        c.on_assistant(t);
+        assert_eq!(
+            c.items,
+            vec![
+                Item::User("q".into()),
+                Item::Thinking("hmm".into()),
+                Item::Text("Oi!".into())
+            ]
+        );
+        c.on_finished(StopReason::EndTurn, Usage::default());
+        assert_eq!(kinds(&c), ["user", "assistant"]);
+        assert!(!c.busy());
+    }
+
+    #[test]
+    fn a_reply_without_deltas_still_shows() {
+        let mut c = Conversation::new();
+        c.ask("q".into());
+        c.on_assistant(text("direto").turn);
+        assert_eq!(c.items[1], Item::Text("direto".into()));
+    }
+
+    #[test]
+    fn mode_note_follows_the_question_and_is_taken_back_on_failure() {
+        let mut c = Conversation::new();
+        c.toggle_mode();
+        c.ask("q1".into());
+        assert_eq!(kinds(&c), ["user", "system"]);
+        c.on_failed("x".into(), Usage::default());
+        assert_eq!(kinds(&c), ["user"]);
+        assert!(c.mode_changed);
+        c.ask("q2".into());
+        assert_eq!(kinds(&c), ["user", "user", "system"]);
+        c.on_assistant(text("ok").turn);
+        c.on_finished(StopReason::EndTurn, Usage::default());
+        assert_eq!(kinds(&c), ["user", "user", "system", "assistant"]);
+    }
+
+    #[test]
+    fn back_to_read_only_before_the_first_answer_needs_no_note() {
+        let mut c = Conversation::new();
+        c.toggle_mode();
+        c.toggle_mode();
+        c.ask("q".into());
+        assert_eq!(kinds(&c), ["user"]);
+    }
+
+    #[test]
+    fn cancel_answers_pending_calls_and_marks_partial_text() {
+        let mut c = Conversation::new();
+        c.ask("q".into());
+        c.on_assistant(call("c1", "run_sql", json!({"sql": "select 1"})).turn);
+        let i = c.on_call(&ToolCall {
+            id: "c1".into(),
+            name: "run_sql".into(),
+            input: json!({"sql": "select 1"}),
+        });
+        assert_eq!(c.status, Status::RunningSql);
+        c.cancel();
+        let Some(Turn::ToolResults(o)) = c.turns.last() else {
+            panic!("{:?}", c.turns);
+        };
+        assert_eq!(o[0].content, CANCELLED_BY_USER);
+        assert!(o[0].is_error);
+        assert!(
+            matches!(&c.items[i], Item::Call(x) if x.status == CallStatus::Failed(CANCELLED_BY_USER.into()))
+        );
+
+        let mut c = Conversation::new();
+        c.ask("q".into());
+        c.on_delta(Delta::Text("meio".into()));
+        c.cancel();
+        assert_eq!(kinds(&c), ["user"]);
+        assert_eq!(c.items.last(), Some(&Item::Notice(Msg::AiInterrupted)));
+    }
+
+    #[test]
+    fn calls_are_named_and_selected() {
+        let mut c = Conversation::new();
+        c.ask("q".into());
+        c.on_call(&ToolCall {
+            id: "a".into(),
+            name: "run_sql".into(),
+            input: json!({"sql": "select 1"}),
+        });
+        c.on_call(&ToolCall {
+            id: "b".into(),
+            name: "describe_table".into(),
+            input: json!({"table": "orders"}),
+        });
+        c.on_call(&ToolCall {
+            id: "c".into(),
+            name: "list_schemas".into(),
+            input: json!({}),
+        });
+        let names: Vec<_> = c
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Call(c) => Some((c.sql_or_name.as_str(), c.is_sql)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("select 1", true),
+                ("describe_table(orders)", false),
+                ("list_schemas", false)
+            ]
+        );
+        assert!(c.move_selection(true));
+        assert_eq!(c.selected, Some(3));
+        c.move_selection(true);
+        c.move_selection(true);
+        c.move_selection(true);
+        assert_eq!(c.selected, Some(1));
+        c.toggle_selected();
+        assert!(c.selected_call().unwrap().expanded);
+        c.move_selection(false);
+        c.move_selection(false);
+        assert_eq!(c.selected, Some(3));
+        c.move_selection(false);
+        assert_eq!(c.selected, None);
+        assert!(!Conversation::new().move_selection(true));
+    }
+
+    #[test]
+    fn refusal_and_step_limit_leave_a_notice() {
+        let mut c = Conversation::new();
+        c.ask("q".into());
+        c.on_finished(StopReason::Refusal, Usage::default());
+        assert_eq!(c.items.last(), Some(&Item::Notice(Msg::AiRefused)));
+        c.ask("q".into());
+        c.on_step_limit(Usage::default());
+        assert_eq!(c.items.last(), Some(&Item::Notice(Msg::AiStepLimit)));
+    }
+}

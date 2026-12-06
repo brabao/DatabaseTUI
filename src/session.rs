@@ -47,7 +47,7 @@ pub struct PanelState {
     pub files: bool,
     /// Databases panel shown.
     pub databases: bool,
-    /// Bottom dock tab shown (`"result"` or `"output"`), `None` when hidden.
+    /// Bottom dock tab shown (`"result"`, `"output"` or `"ai"`), `None` when hidden.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bottom: Option<String>,
     /// Editor-only mode.

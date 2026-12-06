@@ -78,6 +78,9 @@ impl App {
             self.hits = hits;
             return;
         }
+        if let (Some(a), Some(BottomTab::Ai)) = (r.bottom, self.vis.bottom) {
+            self.clamp_ai_scroll(a);
+        }
         let theme = &self.theme;
         let modal_open = self.modal.is_some();
         let focused = |p: Focus| self.focus == p && !modal_open;
@@ -335,6 +338,7 @@ impl App {
                     },
                     a,
                 ),
+                BottomTab::Ai => f.render_widget(self.ai_panel(bottom_focused, theme), a),
             }
         }
         // The dividers lie over the borders, in front of the panels; the
@@ -417,7 +421,7 @@ fn push_dividers(hits: &mut HitMap, r: &Rects) {
 /// Narrowest dock that has room for its titles next to the panel's own.
 const BOTTOM_TITLES_MIN: u16 = 70;
 
-/// Draws the titles of the bottom dock's tabs (`Result │ Output`) on its
+/// Draws the titles of the bottom dock's tabs (`Result │ Output │ AI`) on its
 /// top border, right-aligned, and registers them as mouse targets.
 fn draw_bottom_titles(
     f: &mut Frame,
@@ -432,9 +436,11 @@ fn draw_bottom_titles(
     let tabs = [
         (BottomTab::Result, tr(Msg::ResultTitleEmpty)),
         (BottomTab::Output, tr(Msg::OutputTitle)),
+        (BottomTab::Ai, tr(Msg::AiTitle)),
     ];
     let sep = " │ ";
-    let total: usize = tabs.iter().map(|(_, t)| t.width()).sum::<usize>() + sep.width() + 2;
+    let total: usize =
+        tabs.iter().map(|(_, t)| t.width()).sum::<usize>() + sep.width() * (tabs.len() - 1) + 2;
     let Ok(total) = u16::try_from(total) else {
         return;
     };
