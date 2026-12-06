@@ -7,7 +7,9 @@
 //   - every <video> has a poster and a WebM and an MP4 <source>, all served, and its
 //     controls in the markup (so it can be played without JavaScript or when autoplay is
 //     refused);
-//   - a demo on screen plays by itself and hides its controls while it plays;
+//   - a demo on screen plays by itself and hides its controls while it plays, showing a pause
+//     button instead; the button pauses it, brings the controls back, and the demo stays
+//     paused after it leaves the screen and comes back;
 //   - with prefers-reduced-motion: reduce, after scrolling the whole page, every video is
 //     still paused;
 //   - there is a section #<id> for each entry of src/data/features.ts, and the wall links
@@ -179,6 +181,22 @@ async function checkPage(browser, origin, { locale, path, lang, other }) {
       if (await page.$eval(target, (video) => video.controls)) say(`${target} keeps its controls while it plays`);
     } catch {
       say(`${target} does not play when it is on screen`);
+    }
+    // The pause button: it shows while the demo plays by itself, and pausing holds the demo.
+    const pause = page.locator(target).locator('xpath=..').locator('.demo-pause');
+    if (!(await pause.isVisible())) say(`${target} has no visible pause button while it plays`);
+    else {
+      await pause.click();
+      await page.waitForTimeout(300);
+      const state = await page.$eval(target, (video) => ({ paused: video.paused, controls: video.controls }));
+      if (!state.paused) say(`${target} still plays after its pause button`);
+      if (!state.controls) say(`${target} has no controls after its pause button`);
+      if (await pause.isVisible()) say(`${target} still shows its pause button when paused`);
+      await page.evaluate(() => window.scrollTo(0, 0));
+      await page.waitForTimeout(500);
+      await page.locator(target).scrollIntoViewIfNeeded();
+      await page.waitForTimeout(800);
+      if (!(await page.$eval(target, (video) => video.paused))) say(`${target} plays again by itself after the reader paused it`);
     }
     await context.close();
   }
