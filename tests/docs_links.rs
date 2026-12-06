@@ -147,7 +147,13 @@ fn public_texts_name_no_other_tool() {
             (name, read(&f))
         })
         .collect();
-    texts.push(("Cargo.toml".into(), read(&repo().join("Cargo.toml"))));
+    for file in [
+        "Cargo.toml",
+        "site/src/data/features.ts",
+        "site/src/i18n/landing.ts",
+    ] {
+        texts.push((file.into(), read(&repo().join(file))));
+    }
     for (name, text) in texts {
         let lower = text.to_lowercase();
         for word in banned {

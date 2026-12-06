@@ -1,4 +1,4 @@
-//! Creates the demo SQLite database used in the README (fallback for
+//! Creates the demo SQLite database used in the docs (fallback for
 //! `scripts/demo-db.sh` when the `sqlite3` CLI is not installed).
 //!
 //! Usage: `cargo run --example demo_db -- <path>`
