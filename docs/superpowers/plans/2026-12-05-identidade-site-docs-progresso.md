@@ -80,3 +80,4 @@ Task 12: complete (commits 098804a..fe43d43, review clean)
 Task 12: minor (deferred): 13 GIFs shipped as GIF bytes under .webp names (consider passthrough image service for GIFs, but landing posters rely on PNG→WebP); site/README.md long line
 Task 13 step 1: cargo fmt/clippy clean; cargo test 1668/0 twice (an earlier run had 1-2 timeouts in app_flow under load — flaky, untouched code); site build+check green; grep clean (SVG path hits only)
 Task 13: final whole-branch review dispatched (opus, range 82e2a97..fe43d43)
+Session resume 2026-12-06: final whole-branch review re-dispatched (opus, range 82e2a97..224776c) after previous session ran out of tokens
