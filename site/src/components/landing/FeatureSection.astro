@@ -45,7 +45,7 @@ const media = Boolean(feature.demo || feature.snippet);
     media && (
       <div class="media reveal">
         {feature.demo ? (
-          <DemoVideo demo={feature.demo} label={`${t.recording} ${title}`} title={`databasetui — ${title}`} />
+          <DemoVideo demo={feature.demo} locale={locale} label={`${t.recording} ${title}`} title={`databasetui — ${title}`} />
         ) : (
           feature.snippet && <Snippet title={feature.snippet.title} code={feature.snippet.code[locale]} />
         )}
