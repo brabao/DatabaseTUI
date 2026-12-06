@@ -139,11 +139,11 @@ fn main() -> anyhow::Result<()> {
     }
     let paths = AppPaths::resolve()?;
     // The warning text needs the locale, so it is built after `i18n::init`.
-    let (mut settings, settings_error) = match Settings::read(&paths.config_dir.join("config.toml"))
-    {
-        Ok(s) => (s, None),
-        Err(msg) => (Settings::default(), Some(msg)),
-    };
+    let (mut settings, settings_error, settings_warnings) =
+        match Settings::read_with_warnings(&paths.config_dir.join("config.toml")) {
+            Ok((s, warnings)) => (s, None, warnings),
+            Err(msg) => (Settings::default(), Some(msg), Vec::new()),
+        };
     // The environment is read once, here (design 6.3); no terminal query.
     settings.color_mode = databasetui::ui::theme::detect_modes(
         std::env::var("COLORTERM").ok().as_deref(),
@@ -172,6 +172,9 @@ fn main() -> anyhow::Result<()> {
     )?;
     if let Some(msg) = settings_error {
         app.warn(Settings::warning(&msg));
+    }
+    for warning in settings_warnings {
+        app.warn(warning);
     }
 
     install_panic_hook();

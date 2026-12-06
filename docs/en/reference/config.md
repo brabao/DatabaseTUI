@@ -7,7 +7,7 @@ Settings live in `config.toml` in the configuration folder (`~/.config/databaset
 on Linux; see [Files and data](files-and-data.md) for the other systems). All keys are
 optional, and the file is only ever read, never written. An invalid file means the defaults
 and a warning in the status bar; a value out of its range counts as invalid, like a value of
-the wrong type. The exceptions are `[theme]` and `[keys]`, where a bad entry shows a warning,
+the wrong type. The exceptions are `[theme]`, `[keys]` and `[ai]`, where a bad entry shows a warning,
 that entry keeps its default and the rest of the file still applies.
 
 ## Top level
@@ -86,6 +86,34 @@ from 0 to 255 (a palette index). The defaults below are the truecolor values of 
 | `ok` | color | `#9ece6a` | `"#rrggbb"` or 0 to 255 | Success messages |
 | `production` | color | `#d7263d` | `"#rrggbb"` or 0 to 255 | Marker for production connections (see [Production safety](../guides/production-safety.md#production-connections)) |
 
+## `[ai]`
+
+The AI tab's provider and the limits of the agent (see the AI guide). The API key is never in the
+file: it comes from `ANTHROPIC_API_KEY` or the system keyring. A bad value shows a warning and
+keeps its default.
+
+| Key | Type | Default | Values | Meaning |
+|---|---|---|---|---|
+| `provider` | string | `"anthropic"` | the name of an `[ai.providers.<name>]` entry | The provider in use; a name that matches no entry shows a warning and the AI tab reports the configuration as invalid |
+
+## `[ai.providers.<name>]`
+
+One table per provider; `anthropic` exists without being written. Any name works.
+
+| Key | Type | Default | Values | Meaning |
+|---|---|---|---|---|
+| `kind` | string | `"anthropic"` | `"anthropic"` (`"openai-compatible"` is recognized but not supported yet) | Which API the entry talks to |
+| `model` | string | `"claude-opus-5-5"` | a model id | The model |
+| `effort` | string | `"high"` | `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"` | How much reasoning effort the model spends |
+
+## `[ai.agent]`
+
+| Key | Type | Default | Values | Meaning |
+|---|---|---|---|---|
+| `max_rows` | integer | `200` | 1 to 5000 | Result rows sent to the model per query |
+| `max_steps` | integer | `30` | 1 to 200 | Tool calls per question |
+| `query_timeout` | integer | `60` | 1 to 3600 | Seconds allowed for each command the agent runs |
+
 ## `[keys]`
 
 Other keys for any action of the shortcut tables, and for the actions that are only in the
@@ -138,6 +166,19 @@ colors = "truecolor"
 accent = "#56b6c2"
 keyword = "#7aa2f7"
 string = 114
+
+[ai]
+provider = "anthropic"
+
+[ai.providers.anthropic]
+kind = "anthropic"
+model = "claude-sonnet-5-5"
+effort = "medium"
+
+[ai.agent]
+max_rows = 100
+max_steps = 20
+query_timeout = 90
 
 [keys]
 run = ["F5", "Ctrl+Enter"]

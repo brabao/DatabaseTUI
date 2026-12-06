@@ -5,7 +5,7 @@
 mod common;
 
 use common::docs::{headings, read, repo};
-use databasetui::config::settings::Settings;
+use databasetui::config::settings::{AiSettings, Settings};
 use databasetui::ui::theme::{ColorMode, Theme};
 
 /// `(section, key)` pairs; the section is `""` for the top level.
@@ -27,14 +27,25 @@ fn expected_keys() -> Keys {
                 section.clear();
                 if rest.ends_with('{') {
                     section = name.to_string();
-                } else if !["color_mode", "theme", "keys"].contains(&name) {
+                } else if !["color_mode", "theme", "keys", "ai"].contains(&name) {
                     keys.push((String::new(), rename(name)));
                 }
             }
-            8 if !section.is_empty() && section != "keys" => {
+            8 if !section.is_empty() && !["keys", "ai"].contains(&section.as_str()) => {
                 keys.push((section.clone(), rename(name)));
             }
             _ => {}
+        }
+    }
+    // `[ai]` is read leniently (not through serde), so its keys are listed
+    // here; `ai.providers.<name>` stands for any provider entry.
+    for (section, names) in [
+        ("ai", &["provider"][..]),
+        ("ai.providers.<name>", &["kind", "model", "effort"]),
+        ("ai.agent", &["max_rows", "max_steps", "query_timeout"]),
+    ] {
+        for k in names {
+            keys.push((section.into(), (*k).into()));
         }
     }
     for k in ["name", "colors"] {
@@ -65,7 +76,7 @@ fn section_of(heading: &str) -> Option<String> {
         return Some(String::new());
     }
     let inner = heading.strip_prefix("`[")?.strip_suffix("]`")?;
-    Some(inner.to_string())
+    Some(inner.replace("<nome>", "<name>"))
 }
 
 /// The keys documented in the page: first cell of each table row under a
@@ -164,6 +175,9 @@ fn complete_example_is_valid() {
             Settings::default(),
             "{lang}: the example is the defaults"
         );
+        let (ai, ai_warnings) = AiSettings::from_toml(value_of(&text).get("ai"));
+        assert_eq!(ai_warnings, Vec::<String>::new(), "{lang}: [ai] warnings");
+        assert_ne!(ai, AiSettings::default(), "{lang}: [ai] is the defaults");
         let warnings = Theme::resolve(settings.theme.as_ref(), ColorMode::TrueColor).1;
         assert!(warnings.is_empty(), "{lang}: theme warnings: {warnings:?}");
 
@@ -175,8 +189,12 @@ fn complete_example_is_valid() {
             }
             let table = if section.is_empty() {
                 Some(&value)
+            } else if section == "ai.providers.<name>" {
+                value["ai"]["providers"]
+                    .as_table()
+                    .and_then(|t| t.values().next())
             } else {
-                value.get(&section)
+                section.split('.').try_fold(&value, |v, part| v.get(part))
             };
             assert!(
                 table.and_then(|t| t.get(&key)).is_some(),
@@ -184,4 +202,8 @@ fn complete_example_is_valid() {
             );
         }
     }
+}
+
+fn value_of(text: &str) -> toml::Table {
+    toml::from_str(text).unwrap()
 }
