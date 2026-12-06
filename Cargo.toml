@@ -83,6 +83,17 @@ russh = { version = "0.65", default-features = false, features = ["ring", "rsa"]
 # HMAC-SHA1 of hashed `known_hosts` names and the salt of new ones. Already in
 # the tree through rustls and russh; same version.
 ring = "0.17"
+# AI provider HTTP client. Same TLS policy as the database drivers: rustls with
+# the ring provider (no aws-lc, no OpenSSL) and the system's root certificates,
+# loaded by hand into the `ClientConfig` given to `use_preconfigured_tls`.
+# No `http2` feature, so the connection speaks HTTP/1.1 only.
+reqwest = { version = "0.12", default-features = false, features = [
+  "stream",
+  "rustls-tls-manual-roots-no-provider",
+] }
+# Builds that `ClientConfig`; same version and provider as sqlx and russh use.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
 
 # OS keyring (`secrets::KeyringStore`): the keyring-core API plus one native
 # backend per platform. Other platforms keep passwords in memory only.
