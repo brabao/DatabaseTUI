@@ -1,6 +1,7 @@
 //! DatabaseTUI: a terminal database client with a DataGrip-like workflow.
 #![warn(missing_docs)]
 
+pub mod ai;
 pub mod app;
 pub mod cli;
 pub mod clipboard;
