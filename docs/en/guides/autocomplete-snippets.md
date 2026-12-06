@@ -5,6 +5,8 @@ description: Autocomplete suggestions and snippets.
 
 The suggestion list opens by itself while you type and follows subqueries, CTEs and aliases. This page covers what it suggests, how to open and close it, snippets (built-in and your own), how the metadata is loaded and the settings.
 
+![Autocomplete suggestions while typing](../../media/autocomplete.gif)
+
 The suggestion list appears by itself while you type, below the cursor, and works the
 same way with the standard and the vim keymap (in insert mode). Each row shows a letter
 for its kind (`k` keyword, `f` function, `s` schema, `t` table, `v` view, `c` column,
@@ -68,6 +70,8 @@ previous one, and the last `Tab` (or `Esc`) ends the session with the cursor at 
 A field that appears twice (`$1` used in two places) is a mirror: it copies what you
 type in the first one. With the vim keymap, `u` and `.` treat the whole snippet and
 what was typed in it as one edit. The built-in snippets:
+
+![Expanding a snippet](../../media/snippets.gif)
 
 | Prefix | Expands to |
 |---|---|

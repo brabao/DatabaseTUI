@@ -58,7 +58,9 @@ Pages link to each other with relative `.md` paths, as GitHub expects
 (`../reference/shortcuts.md#global`). `plugins/rel-md-links.mjs` rewrites them at build
 time to `/DatabaseTUI/en/reference/shortcuts/#global`; a `.md` outside `docs/` (such as
 `../../../SECURITY.md`) becomes its GitHub URL. Images such as `../../media/x.gif` are
-handled by Astro. After the build, `npm run check` resolves every internal `href` and `src`
+handled by Astro, which keeps them animated: it re-encodes a GIF as an animated WebP, or, when
+that would be larger, ships the original GIF bytes under a `.webp` name (browsers sniff the
+format, so both play). No extra configuration is needed. After the build, `npm run check` resolves every internal `href` and `src`
 against `dist/`, including `#anchors`, so a broken link fails the CI.
 
 ### Landing page features

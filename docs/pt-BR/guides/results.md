@@ -5,6 +5,8 @@ description: Abas de resultado, copiar e exportar.
 
 Todo statement que devolve linhas ganha a própria aba de resultado. Esta página cobre as abas de resultado, copiar e exportar, o clipboard, e filtrar as árvores e buscar na grade.
 
+![Navegando pelos resultados](../../media/results.gif)
+
 ## Abas de resultado
 
 Cada statement que devolve linhas ganha a sua aba de resultado, e um statement que falha
@@ -37,6 +39,8 @@ editor; as abas de resultado não são salvas na sessão.
   e o mesmo limite de tempo da aba: enquanto conecta, o diálogo mostra `Conectando…` e
   `Esc` cancela. `F9` cancela uma consulta em execução; sem execução, cancela a exportação
   em andamento.
+
+![Exportando resultados](../../media/export.gif)
 
 ### Clipboard
 

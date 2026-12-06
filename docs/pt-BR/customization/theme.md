@@ -7,6 +7,8 @@ O `[theme]` do `config.toml` escolhe uma paleta embutida (`name = "dark"`, o pad
 `"light"` para terminais de fundo claro) e pode trocar cores individuais. Todas as chaves estão
 na [referência de configuração](../reference/config.md).
 
+![Alternando temas](../../media/themes.gif)
+
 ```toml
 [theme]
 name = "dark"          # ou "light"

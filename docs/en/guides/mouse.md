@@ -5,6 +5,8 @@ description: What the mouse does in the panels and the editor.
 
 Clicks, double clicks, drags and the wheel work in the panels, the tabs, the dividers, the dialogs and the editor. This page lists them by place, for both keymaps, and says how to leave text selection to the terminal.
 
+![Using the mouse](../../media/mouse.gif)
+
 ## In the panels, tabs and dialogs
 
 With `mouse = true` (the default) the mouse works in the panels, the tabs, the dividers

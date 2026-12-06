@@ -7,6 +7,8 @@ description: Pick the dark or light palette, set the color mode and override sin
 `"light"` for light terminal backgrounds) and can override single colors. Every key is listed
 in the [configuration reference](../reference/config.md).
 
+![Switching themes](../../media/themes.gif)
+
 ```toml
 [theme]
 name = "dark"          # or "light"

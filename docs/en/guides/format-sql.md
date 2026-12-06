@@ -5,6 +5,8 @@ description: Lay out SQL without changing what it means.
 
 `Ctrl+Alt+L` or `Alt+Shift+F` formats the file or the selected lines, changing only whitespace and keyword case. This page covers the keys, the layout, what is and is not formatted, and the settings.
 
+![Formatting SQL](../../media/format.gif)
+
 ## Keys and scope
 
 `Ctrl+Alt+L` formats the whole file, or the lines a selection touches (a selection is

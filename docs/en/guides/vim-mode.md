@@ -5,6 +5,8 @@ description: The vim keymap and what it supports.
 
 An optional vim keymap for the editor, plus vim navigation in the panels. This page covers turning it on, the modes, commands, search, `:` commands, visual block and formatting; the table of vim keys is in [Shortcuts](../reference/shortcuts.md#vim-vim-keymap).
 
+![Editing in Vim mode](../../media/vim.gif)
+
 Turn it on with `keymap = "vim"` in `config.toml` (the default is `"standard"`), or for
 the current run with "Toggle standard/vim keymap" in the command palette (`Ctrl+P`; it
 has no shortcut). The palette switch is not saved: databasetui never writes `config.toml`.

@@ -5,6 +5,8 @@ description: Planos de consulta como árvore.
 
 `Ctrl+E` mostra o plano de um statement sem executá-lo, e `Alt+E` o executa com `EXPLAIN ANALYZE`, sempre desfeito. Esta página cobre o que cada banco executa, a garantia do rollback e a aba Plan.
 
+![Lendo um plano EXPLAIN](../../media/explain.gif)
+
 `Ctrl+E` (`<Space>e` no vim) mostra o plano do statement sob o cursor, ou dos statements
 selecionados, sem executá-lo. `Alt+E` (`<Space>E`) o executa com `EXPLAIN ANALYZE`, e o
 plano passa a mostrar também as linhas, os loops e os tempos reais. As duas ações também

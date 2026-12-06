@@ -18,7 +18,7 @@ mode.
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="License: MIT OR Apache-2.0"></a>
 </p>
 
-<!-- ![DatabaseTUI overview](docs/media/overview.gif) -->
+![DatabaseTUI overview](docs/media/overview.gif)
 
 DatabaseTUI is a terminal database client written in Rust with [ratatui](https://ratatui.rs):
 a SQL editor with tabs, surrounded by a Files panel, a Databases panel (the connection tree), an

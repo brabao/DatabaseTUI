@@ -5,6 +5,8 @@ description: Reach a database through a bastion host with the built-in SSH clien
 
 Turn on an SSH tunnel in the connection form to reach a database that only a bastion host can see. This page covers `~/.ssh/config` support, authentication, host keys, secrets and what is not supported.
 
+![Opening an SSH tunnel through a bastion](../../media/ssh-tunnel.gif)
+
 Turn on **SSH tunnel** in the connection form (PostgreSQL, MySQL and MariaDB; SQLite is a
 local file) to reach a database that only a bastion host can see. databasetui opens the SSH
 connection itself, in the background (no `ssh` binary is needed, except for a

@@ -5,6 +5,8 @@ description: Mark connections as production and see where errors happened.
 
 Production connections get a red marker, start in manual mode and ask before destructive statements run. This page also explains how failed statements report their line and column and how the Output takes you to them.
 
+![Production safety guard asking for confirmation](../../media/production.gif)
+
 ## Production connections
 
 Mark a connection as Production in its form and databasetui:

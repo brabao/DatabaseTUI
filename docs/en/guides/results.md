@@ -5,6 +5,8 @@ description: Result tabs, copy and export.
 
 Every statement that returns rows gets its own result tab. This page covers result tabs, copying and exporting, the clipboard, and filtering the trees and searching the grid.
 
+![Browsing query results](../../media/results.gif)
+
 ## Result tabs
 
 Every statement that returns rows gets its own result tab, and so does a statement that
@@ -37,6 +39,8 @@ editor tab; result tabs are not saved in the session.
   with the same password and timeout as the tab: while it connects the dialog shows
   `Connecting…` and `Esc` cancels. `F9` cancels a running query; with nothing running it
   cancels the export in progress.
+
+![Exporting results](../../media/export.gif)
 
 ### Clipboard
 

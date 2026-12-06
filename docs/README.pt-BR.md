@@ -18,7 +18,7 @@ vim.
   <a href="#licença"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="Licença: MIT ou Apache-2.0"></a>
 </p>
 
-<!-- ![Visão geral do DatabaseTUI](media/overview.gif) -->
+![Visão geral do DatabaseTUI](media/overview.gif)
 
 O DatabaseTUI é um cliente de banco de dados para o terminal, escrito em Rust com
 [ratatui](https://ratatui.rs): um editor SQL com abas, cercado por um painel de Arquivos, um

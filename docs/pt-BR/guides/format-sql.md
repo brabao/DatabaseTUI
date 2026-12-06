@@ -5,6 +5,8 @@ description: Reorganizar o SQL sem mudar o que ele significa.
 
 `Ctrl+Alt+L` ou `Alt+Shift+F` formata o arquivo ou as linhas selecionadas, mudando só espaços e a caixa das palavras-chave. Esta página cobre as teclas, o layout, o que é e o que não é formatado e os ajustes.
 
+![Formatando SQL](../../media/format.gif)
+
 ## Teclas e alcance
 
 `Ctrl+Alt+L` formata o arquivo inteiro, ou as linhas que uma seleção toca (a seleção é

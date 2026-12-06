@@ -5,6 +5,8 @@ description: Marcar conexões como de produção e ver onde os erros aconteceram
 
 Conexões de produção ganham um marcador vermelho, começam no modo manual e pedem confirmação antes de statements destrutivos. Esta página também explica como um statement que falha informa linha e coluna e como a Saída leva você até ele.
 
+![Proteção de produção pedindo confirmação](../../media/production.gif)
+
 ## Conexões de produção
 
 Marque Produção no formulário de uma conexão e o databasetui:

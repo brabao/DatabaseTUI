@@ -5,6 +5,8 @@ description: "O editor SQL: abas, execução de statements, buscar e substituir,
 
 O editor guarda seus arquivos SQL e consoles como abas. Esta página cobre abas e consoles, buscar e substituir, a paleta de comandos, como a sessão e os rascunhos são salvos e de onde vêm os ajustes de indentação.
 
+![Editando SQL em abas](../../media/editor.gif)
+
 ## Abas e consoles
 
 Cada arquivo aberto e cada console é uma aba do editor. `Ctrl+T` abre um novo console, `Ctrl+W` fecha a aba (uma aba com alterações não salvas pergunta antes), `Ctrl+PgDn` e `Ctrl+PgUp` trocam de aba e `Ctrl+S` salva; num console sem arquivo o `Ctrl+S` abre "Salvar como". Cada aba tem a própria conexão, escolhida com `F6`; um arquivo lembra a que você escolheu para ele. Todas as teclas estão em [Atalhos](../reference/shortcuts.md#globais).
@@ -20,6 +22,8 @@ fecha. Com a barra aberta, `Ctrl+C` / `Ctrl+X` / `Ctrl+V` copiam, recortam e col
 ativo e `Delete` não faz nada, para nunca editarem o SQL atrás da barra. No máximo 10.000
 ocorrências são destacadas.
 
+![Buscar e substituir no editor](../../media/find-replace.gif)
+
 ## Paleta de comandos
 
 `Ctrl+P` abre uma lista com busca aproximada de todas as ações; `Enter` executa. Digitar
@@ -27,6 +31,8 @@ ocorrências são destacadas.
 aberta, `Ctrl+P` anda nela, e no modo inserção do vim ele abre a lista: aperte `Esc`
 antes para chegar à paleta. "Recarregar metadados" e "Recarregar snippets" também estão
 na paleta.
+
+![Usando a paleta de comandos](../../media/palette.gif)
 
 ## Sessão e rascunhos
 
@@ -37,6 +43,8 @@ cursores, a aba ativa e os painéis visíveis. Ao reabrir, tudo volta; um arquiv
 confirmação quando uma aba de arquivo tem alterações não salvas. Um `session.toml`
 corrompido é renomeado para `session.toml.bak` e o databasetui abre com um console vazio e um
 aviso.
+
+![Restaurando a sessão e os rascunhos](../../media/session.gif)
 
 A cada 5 segundos, cada aba suja cujo texto mudou também é gravada em
 `drafts/<chave da aba>.sql`. Salvar ou fechar a aba apaga o rascunho, e sair normalmente
