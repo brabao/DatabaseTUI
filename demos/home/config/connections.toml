@@ -1,0 +1,33 @@
+# Connections of the demo recordings. scripts/demos.sh replaces @DEMO@ with
+# the temporary demo home. The PostgreSQL ones use the `pg18` service of
+# compose.yaml and the `demo` role of demos/seed/postgres.sql (password
+# `demo`, asked for once per run: there is no keyring in a recording).
+
+[[connection]]
+id = "local"
+name = "local"
+kind = "sqlite"
+path = "@DEMO@/shop.db"
+
+[[connection]]
+id = "shop"
+name = "shop"
+kind = "postgres"
+host = "localhost"
+port = 54318
+user = "demo"
+database = "dbtui"
+password = "ask"
+tls = "disable"
+
+[[connection]]
+id = "prod"
+name = "prod"
+kind = "postgres"
+production = true
+host = "localhost"
+port = 54318
+user = "demo"
+database = "dbtui"
+password = "ask"
+tls = "disable"

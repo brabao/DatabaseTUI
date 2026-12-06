@@ -1,0 +1,10 @@
+# The connection each workspace file of the demos opens with.
+[files."monthly.sql"]
+connection = "local"
+
+[files."revenue.sql"]
+connection = "shop"
+database = "dbtui"
+
+[files."top-customers.sql"]
+connection = "local"

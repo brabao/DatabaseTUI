@@ -1,0 +1,44 @@
+name: Demos
+
+# Records the VHS demos (demos/*.tape) with scripts/demos.sh and uploads the media as an
+# artifact, to re-record them without a local machine. Nothing is committed: download the
+# artifact and commit docs/media/ and site/public/media/ yourself (see demos/README.md).
+on:
+  workflow_dispatch:
+    inputs:
+      names:
+        description: Demos to record, separated by spaces (empty records all of them)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # VHS 0.12 (ttyd and Chrome), ttyd, ffmpeg and the JetBrains Mono font; the tape is run
+      # by the script, not by the action.
+      - uses: charmbracelet/vhs-action@v2
+        with:
+          version: v0.12.2
+      - name: Record
+        env:
+          NAMES: ${{ inputs.names }}
+        # Word splitting of NAMES is wanted: one argument per demo name.
+        run: scripts/demos.sh $NAMES
+      - uses: actions/upload-artifact@v4
+        with:
+          name: demos
+          path: |
+            docs/media/
+            site/public/media/
+          if-no-files-found: error
