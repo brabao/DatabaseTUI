@@ -15,7 +15,7 @@ cd site
 npm ci
 npm run dev        # http://localhost:4321/DatabaseTUI/, reloads on changes
 npm run build      # the static site in dist/ (checks src/data/features.ts first)
-npm run check      # unit tests, then every internal link of dist/ (run after build)
+npm run check      # unit tests, every internal link of dist/, the landing pages in a browser (after build)
 npm run preview    # serves dist/ as GitHub Pages would
 ```
 
@@ -35,8 +35,9 @@ anonymous telemetry; the CI sets the variable.
 | `src/route-data.ts` | The docs logo leads to the landing page of the page's language |
 | `src/pages/index.astro`, `src/pages/pt-br/index.astro` | Landing pages (dark only) |
 | `src/data/features.ts` | The features of the landing page, in page order, in both languages (below) |
-| `src/components/landing/` | The landing page: `Hero`, `FeatureWall`, `FeatureSection`, `DemoVideo`, `CopyCommand` |
-| `scripts/check-features.mjs` | Runs before `npm run build`: fails if an entry of `features.ts` is incomplete |
+| `src/components/landing/` | The landing page (`Landing`): `Hero`, `FeatureWall`, one `FeatureSection` per feature, `Platforms`, `Install`; with `DemoVideo`, `Snippet`, `Terminal` (the window frame) and `CopyCommand` |
+| `scripts/check-features.mjs` | Runs before `npm run build`: fails if an entry of `features.ts` is incomplete or the hero demo is missing |
+| `scripts/check-landing.mjs` | Part of `npm run check`: opens the built landing pages in Chromium (below) |
 | `src/layouts/Landing.astro`, `src/components/SiteHeader.astro`, `SiteFooter.astro` | Layout, header and footer of the pages outside the docs |
 | `src/i18n.ts`, `src/i18n/landing.ts` | Strings and links of those pages in both languages |
 | `src/content/i18n/pt-BR.json` | Adjustments to Starlight's Portuguese interface strings |
@@ -71,6 +72,20 @@ an entry and, if it has one, record its demo (`scripts/demos.sh <name>`). Before
 `scripts/check-features.mjs` fails if an id repeats, a demo lacks
 `public/media/<demo>.webm`, `.mp4` or its poster `../docs/media/<demo>.png` (served as WebP),
 a docs page is missing in one language, or a text is. The facts come from the docs pages.
+An entry without a demo can have a `snippet` (a short `config.toml` or shell excerpt from its
+docs page, in both languages), shown in a terminal frame beside its text. The demo of the
+opening is `heroDemo` in `src/i18n/landing.ts`; the other fixed texts of the page (platforms,
+numbers, install) are there too, and the numbers must match the docs.
+
+`scripts/check-landing.mjs` serves `dist/` with `astro preview` and opens `/DatabaseTUI/` and
+`/DatabaseTUI/pt-br/` with Playwright's Chromium. It fails if the page is wider than a
+390 px phone; if a `<video>` lacks its poster, its WebM or MP4 source or its `controls` (the
+markup keeps them, so a demo can be played without JavaScript or when autoplay is refused); if
+a demo on screen does not play, or with reduced motion one does; if a feature has no section
+`#<id>` or no wall link to it, or an id repeats; or if a page has the wrong `lang` or a text of
+the other language. Playwright is a pinned devDependency; the first time, install its browser
+with `npx playwright install chromium` (the CI runs `npx playwright install --with-deps
+chromium`).
 
 ### Brand files
 

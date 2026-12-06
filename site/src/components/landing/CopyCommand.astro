@@ -1,22 +1,27 @@
 ---
 // A shell command with a copy button. The command scrolls sideways on narrow screens; the
-// button copies it whole and says so for a moment (also to screen readers).
+// button copies it whole and says so for a moment (also to screen readers). `plain` drops the
+// box and the button's text, for a command line inside a terminal frame (Install).
 import { type Locale } from '../../i18n';
 import { landing } from '../../i18n/landing';
 
 interface Props {
   command: string;
   locale: Locale;
+  /** The button's accessible name (default: copy the install command). */
+  label?: string;
+  plain?: boolean;
 }
 
-const { command, locale } = Astro.props;
+const { command, locale, plain = false } = Astro.props;
 const t = landing[locale];
+const label = Astro.props.label ?? t.copyLabel;
 ---
 
-<div class="copy-command">
+<div class:list={['copy-command', { plain }]}>
   <span class="prompt" aria-hidden="true">$</span>
   <code tabindex="0">{command}</code>
-  <button type="button" data-command={command} data-copied={t.copied} aria-label={t.copyLabel}>
+  <button type="button" data-command={command} data-copied={t.copied} aria-label={label}>
     <svg class="icon-copy" aria-hidden="true" viewBox="0 0 24 24" width="16" height="16">
       <rect x="9" y="9" width="11" height="11" rx="2"></rect>
       <path d="M5 15V6a2 2 0 0 1 2-2h9"></path>
@@ -129,12 +134,48 @@ const t = landing[locale];
   button.done .icon-done {
     display: block;
   }
+  /* Inside a terminal frame: no box, an icon button. */
+  .plain {
+    padding: 0;
+    border-radius: 0;
+    background: none;
+    box-shadow: none;
+    backdrop-filter: none;
+    font-size: inherit;
+  }
+  .plain button {
+    padding: 0.35rem 0.5rem;
+    background: transparent;
+    color: var(--dtui-dim);
+  }
+  .plain button:hover,
+  .plain button:focus-visible {
+    background: #1f222b;
+    color: var(--dtui-text);
+  }
+  .plain button.done {
+    color: var(--dtui-green);
+  }
+  /* The text stays for screen readers (it announces "Copied") but is not shown. */
+  .plain .label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
   @media (max-width: 30rem) {
     .copy-command {
       font-size: 0.8125rem;
     }
     button .label {
-      display: none;
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
     }
   }
 </style>

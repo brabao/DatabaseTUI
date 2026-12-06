@@ -24,6 +24,11 @@ export interface Feature {
   body: Record<Lang, string>;
   /** Three to five items, as many in each language. */
   points: Record<Lang, string[]>;
+  /**
+   * For an entry without a demo: a short file or shell excerpt from its docs page, shown in a
+   * terminal frame beside the text. `title` goes in the frame's title bar.
+   */
+  snippet?: { title: string; code: Record<Lang, string> };
 }
 
 export const features: Feature[] = [
@@ -516,6 +521,35 @@ export const features: Feature[] = [
         '`F12` lista todas as teclas, inclusive as suas',
       ],
     },
+    snippet: {
+      title: '~/.config/databasetui/config.toml',
+      code: {
+        en: `[keys]                       # global and outside-the-editor actions
+run = ["F5", "Ctrl+Enter"]   # one key or a list; replaces the default keys
+format = "Alt+Shift+F"
+explain_analyze = []         # no key (still in the palette)
+toggle_keymap = "Ctrl+Alt+K" # palette-only actions take keys too
+
+[keys.result]
+copy = ["y", "Ctrl+C"]
+
+[keys.vim]
+leader = "Space"             # or ",", "\\\\", ...
+run = "r"                    # the key after the leader`,
+        'pt-br': `[keys]                       # ações globais e de fora do editor
+run = ["F5", "Ctrl+Enter"]   # uma tecla ou uma lista; substitui as padrão
+format = "Alt+Shift+F"
+explain_analyze = []         # sem atalho (continua na paleta)
+toggle_keymap = "Ctrl+Alt+K" # ações só da paleta também aceitam tecla
+
+[keys.result]
+copy = ["y", "Ctrl+C"]
+
+[keys.vim]
+leader = "Space"             # ou ",", "\\\\", …
+run = "r"                    # a tecla depois da leader`,
+      },
+    },
   },
   {
     id: 'language',
@@ -541,6 +575,19 @@ export const features: Feature[] = [
         'As descrições dos snippets prontos também são traduzidas',
         'A documentação e este site estão nos dois idiomas',
       ],
+    },
+    snippet: {
+      title: '~/.config/databasetui/config.toml',
+      code: {
+        en: `language = "en"   # or "pt-BR"
+
+# Not set: LANG or LC_ALL starting with "pt"
+# selects Portuguese, anything else English.`,
+        'pt-br': `language = "pt-BR"   # ou "en"
+
+# Sem isso: LANG ou LC_ALL começando com "pt"
+# escolhe português, qualquer outro valor, inglês.`,
+      },
     },
   },
   {
@@ -629,6 +676,25 @@ export const features: Feature[] = [
         'Uma atestação assinada de proveniência do build para cada arquivo da versão',
         'Ou a partir do código: `cargo install --locked --git https://github.com/brabao/DatabaseTUI`',
       ],
+    },
+    snippet: {
+      title: 'sh',
+      code: {
+        en: `# a given release, another directory:
+curl -fsSL https://github.com/brabao/DatabaseTUI/releases/latest/download/install.sh | sh -s -- --version v0.1.0 --to ~/bin
+
+# where an archive came from:
+gh attestation verify databasetui-x86_64-unknown-linux-musl.tar.gz --repo brabao/DatabaseTUI \\
+  --source-ref refs/tags/v0.1.0 \\
+  --signer-workflow brabao/DatabaseTUI/.github/workflows/release.yml`,
+        'pt-br': `# um release específico, outra pasta:
+curl -fsSL https://github.com/brabao/DatabaseTUI/releases/latest/download/install.sh | sh -s -- --version v0.1.0 --to ~/bin
+
+# de onde veio um arquivo:
+gh attestation verify databasetui-x86_64-unknown-linux-musl.tar.gz --repo brabao/DatabaseTUI \\
+  --source-ref refs/tags/v0.1.0 \\
+  --signer-workflow brabao/DatabaseTUI/.github/workflows/release.yml`,
+      },
     },
   },
 ];

@@ -1,16 +1,16 @@
 ---
 // The landing page of a language, built from src/data/features.ts: the opening (Hero), the
-// wall with every feature and the feature sections, inside the layout of the pages outside
-// the docs (header, footer, fonts).
-//
-// Mockup stage: only the `ssh-tunnel` section is rendered; the wall's other tiles lead to the
-// docs pages until every feature has its section.
+// wall with every feature, one section per feature (the demo alternating sides), the
+// platforms and the install section, inside the layout of the pages outside the docs (header,
+// footer, fonts).
 import Layout from '../../layouts/Landing.astro';
 import { type Locale } from '../../i18n';
 import { type Feature, features } from '../../data/features';
 import FeatureSection from './FeatureSection.astro';
 import FeatureWall from './FeatureWall.astro';
 import Hero from './Hero.astro';
+import Install from './Install.astro';
+import Platforms from './Platforms.astro';
 
 interface Props {
   locale: Locale;
@@ -19,27 +19,27 @@ interface Props {
 const { locale } = Astro.props;
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 const docsUrl = (feature: Feature) => `${base}/${locale}/${feature.docs}/`;
-
-const withSection = features.filter((feature) => feature.id === 'ssh-tunnel');
-const sections = new Set(withSection.map((feature) => feature.id));
 ---
 
 <Layout locale={locale}>
   <div class="landing">
     <div class="backdrop" aria-hidden="true"></div>
     <Hero locale={locale} />
-    <FeatureWall locale={locale} features={features} sections={sections} docsUrl={docsUrl} />
+    <FeatureWall locale={locale} features={features} />
     {
-      withSection.map((feature) => (
+      features.map((feature, i) => (
         <FeatureSection
           feature={feature}
           locale={locale}
-          index={features.indexOf(feature) + 1}
+          index={i + 1}
           count={features.length}
           docsUrl={docsUrl(feature)}
+          flip={i % 2 === 1}
         />
       ))
     }
+    <Platforms locale={locale} />
+    <Install locale={locale} />
   </div>
 </Layout>
 

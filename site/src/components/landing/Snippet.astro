@@ -1,0 +1,129 @@
+---
+// A short TOML or shell excerpt in a terminal frame, lightly coloured like the app's editor:
+// comments dim, strings green, [tables] blue, keys and commands teal. Shell lines get a `$`
+// prompt (continuation lines, indented, do not). Long lines wrap, indented under their start,
+// so a whole command stays readable at any width.
+import Terminal from './Terminal.astro';
+
+interface Props {
+  /** The title bar: a file name (`….toml` is TOML) or `sh`. */
+  title: string;
+  code: string;
+}
+
+const { title, code } = Astro.props;
+const toml = title.endsWith('.toml');
+
+type Token = { kind: string; text: string };
+
+/** Splits a line at its comment: the first `#` outside a string. */
+const splitComment = (line: string): [string, string] => {
+  let quoted = false;
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] === '"' && line[i - 1] !== '\\') quoted = !quoted;
+    else if (line[i] === '#' && !quoted && (i === 0 || /\s/.test(line[i - 1]))) return [line.slice(0, i), line.slice(i)];
+  }
+  return [line, ''];
+};
+
+const tokens = (code: string): Token[] => {
+  const out: Token[] = [];
+  const pattern = toml
+    ? /("(?:[^"\\]|\\.)*")|^(\s*\[[^\]]+\])|^(\s*[\w.]+)(?=\s*=)|([=[\],])/g
+    : /("(?:[^"\\]|\\.)*"|'[^']*')|^(\s*[\w.-]+)|((?<=\s)--?[\w-]+)|(\\$|\|)/g;
+  let last = 0;
+  for (const match of code.matchAll(pattern)) {
+    if (match.index > last) out.push({ kind: '', text: code.slice(last, match.index) });
+    const kind = match[1] ? 'str' : match[2] ? (toml ? 'table' : 'cmd') : match[3] ? (toml ? 'key' : 'flag') : 'punct';
+    out.push({ kind, text: match[0] });
+    last = match.index + match[0].length;
+  }
+  if (last < code.length) out.push({ kind: '', text: code.slice(last) });
+  return out;
+};
+
+// A comment after code keeps its alignment spaces apart (`pad`), so that narrow screens can
+// drop them and put the comment on a line of its own. Each line is a block, so only an empty
+// line needs its newline (to keep its height).
+const lines = code.split('\n').map((line) => {
+  const [code, comment] = splitComment(line);
+  const body = comment ? code.trimEnd() : code;
+  const pad = code.slice(body.length);
+  const prompt = !toml && body.trim() !== '' && !/^\s/.test(body);
+  const empty = line.trim() === '';
+  return { prompt, tokens: tokens(body), pad, comment, trailing: Boolean(comment && body.trim()), empty };
+});
+---
+
+<Terminal title={title}>
+  <pre class="snippet"><code>{
+    lines.map((line) => (
+      <span class="line">{line.prompt && <span class="prompt">$ </span>}{line.tokens.map((t) => (t.kind ? <span class={t.kind}>{t.text}</span> : t.text))}{line.pad && <span class="pad">{line.pad}</span>}{line.comment && <span class:list={['comment', { trailing: line.trailing }]}>{line.comment}</span>}{line.empty && '\n'}</span>
+    ))
+  }</code></pre>
+</Terminal>
+
+<style>
+  .snippet {
+    margin: 0;
+    padding: 1.25rem 1.4rem 1.4rem;
+    background:
+      radial-gradient(circle at 85% 0%, rgb(86 182 194 / 0.08), transparent 50%),
+      #0d0f14;
+    color: var(--dtui-text);
+    font-family: var(--dtui-font-mono);
+    font-size: 0.8125rem;
+    line-height: 1.75;
+    tab-size: 2;
+  }
+  .line {
+    display: block;
+    padding-left: 4ch;
+    text-indent: -4ch;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  code {
+    font: inherit;
+  }
+  .prompt {
+    color: var(--dtui-green);
+    user-select: none;
+  }
+  .comment {
+    color: var(--dtui-dim);
+    font-style: italic;
+  }
+  .str {
+    color: var(--dtui-green);
+  }
+  .table {
+    color: var(--dtui-blue);
+    font-weight: 600;
+  }
+  .key,
+  .cmd {
+    color: var(--dtui-teal);
+  }
+  .flag {
+    color: #9fb8f0;
+    white-space: nowrap;
+  }
+  .punct {
+    color: #a9aeb8;
+  }
+  @media (max-width: 30rem) {
+    .snippet {
+      padding: 1rem 1rem 1.1rem;
+      font-size: 0.75rem;
+    }
+    /* No room for aligned comments: each goes under its line. */
+    .pad {
+      display: none;
+    }
+    .comment.trailing {
+      display: block;
+      text-indent: 0;
+    }
+  }
+</style>

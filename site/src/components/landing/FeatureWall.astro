@@ -1,7 +1,7 @@
 ---
 // The wall: one tile per entry of src/data/features.ts, in its order, with a still of its
-// demo (or, without one, its points as terminal lines), its title and its one-line tagline. A tile leads to the feature's
-// section on this page (/#<id>) or, when the page has no section for it, to its docs page.
+// demo (or, without one, its points as terminal lines), its title and its one-line tagline. A
+// tile leads to the feature's section further down the page (#<id>).
 import { getImage } from 'astro:assets';
 import type { ImageMetadata } from 'astro';
 import { type Locale } from '../../i18n';
@@ -11,13 +11,9 @@ import { type Feature } from '../../data/features';
 interface Props {
   locale: Locale;
   features: Feature[];
-  /** The ids that have a section on this page. */
-  sections: Set<string>;
-  /** The docs URL of a feature. */
-  docsUrl: (feature: Feature) => string;
 }
 
-const { locale, features, sections, docsUrl } = Astro.props;
+const { locale, features } = Astro.props;
 const t = landing[locale];
 
 const stills = import.meta.glob<{ default: ImageMetadata }>('../../../../docs/media/*.png', { eager: true });
@@ -27,7 +23,7 @@ const tiles = await Promise.all(
     return {
       feature,
       number: String(i + 1).padStart(2, '0'),
-      href: sections.has(feature.id) ? `#${feature.id}` : docsUrl(feature),
+      href: `#${feature.id}`,
       thumb: still ? await getImage({ src: still.default, format: 'webp', width: 640, quality: 82 }) : undefined,
     };
   }),

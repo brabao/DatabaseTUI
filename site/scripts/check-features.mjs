@@ -4,7 +4,9 @@
 // Every entry needs a unique id usable as an anchor; its demo, when it has one, needs
 // site/public/media/<demo>.webm and .mp4 and the poster docs/media/<demo>.png (the image the
 // page serves); its docs page must exist in docs/en and docs/pt-BR; title, tagline, body and
-// points need text in both languages, with 3 to 5 points and as many in each language.
+// points need text in both languages, with 3 to 5 points and as many in each language; a
+// snippet, when there is one, needs a title and code in both languages. The demo of the opening
+// (`heroDemo` in src/i18n/landing.ts) needs the same three files as a feature's demo.
 // Prints the problems and exits with 1 if there is any.
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -13,6 +15,19 @@ const LANGS = ['en', 'pt-br'];
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const exists = (file) => fs.existsSync(repo + file);
 const filled = (value) => typeof value === 'string' && value.trim() !== '';
+
+/** The files a demo needs that are missing (repo-relative paths; empty when it has all). */
+export function missingDemoFiles(demo) {
+  return [`site/public/media/${demo}.webm`, `site/public/media/${demo}.mp4`, `docs/media/${demo}.png`].filter(
+    (file) => !exists(file),
+  );
+}
+
+/** Returns the problems of the opening's demo as lines of text (empty when it is fine). */
+export function checkHeroDemo(demo) {
+  if (!filled(demo)) return ['hero: no demo'];
+  return missingDemoFiles(demo).map((file) => `hero demo "${demo}": missing ${file}`);
+}
 
 /** Returns the problems of a feature list as lines of text (empty when it is fine). */
 export function checkFeatures(features) {
@@ -29,10 +44,9 @@ export function checkFeatures(features) {
     }
 
     if (demo !== undefined) {
-      for (const file of [`site/public/media/${demo}.webm`, `site/public/media/${demo}.mp4`]) {
-        if (!exists(file)) say(`demo "${demo}": missing ${file}`);
+      for (const file of missingDemoFiles(demo)) {
+        say(`demo "${demo}": missing ${file}${file.endsWith('.png') ? ' (the poster)' : ''}`);
       }
-      if (!exists(`docs/media/${demo}.png`)) say(`demo "${demo}": missing docs/media/${demo}.png (the poster)`);
     }
 
     if (!filled(docs)) {
@@ -47,6 +61,13 @@ export function checkFeatures(features) {
     for (const field of ['title', 'tagline', 'body']) {
       for (const lang of LANGS) {
         if (!filled(feature[field]?.[lang])) say(`${field} has no ${lang} text`);
+      }
+    }
+
+    if (feature.snippet !== undefined) {
+      if (!filled(feature.snippet.title)) say('snippet has no title');
+      for (const lang of LANGS) {
+        if (!filled(feature.snippet.code?.[lang])) say(`snippet has no ${lang} code`);
       }
     }
 
@@ -68,11 +89,12 @@ export function checkFeatures(features) {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const { features } = await import('../src/data/features.ts');
-  const problems = checkFeatures(features);
+  const { heroDemo } = await import('../src/i18n/landing.ts');
+  const problems = [...checkHeroDemo(heroDemo), ...checkFeatures(features)];
   if (problems.length) {
-    console.error(`check-features: ${problems.length} problem(s) in src/data/features.ts:`);
+    console.error(`check-features: ${problems.length} problem(s) in src/data/features.ts or src/i18n/landing.ts:`);
     for (const problem of problems) console.error(`  ${problem}`);
     process.exit(1);
   }
-  console.log(`check-features: ${features.length} features, all fine`);
+  console.log(`check-features: ${features.length} features and the hero demo, all fine`);
 }
