@@ -83,3 +83,4 @@ Task 13: final whole-branch review dispatched (opus, range 82e2a97..fe43d43)
 Session resume 2026-12-06: final whole-branch review re-dispatched (opus, range 82e2a97..224776c) after previous session ran out of tokens
 Task 13: final review Ready to merge: Yes (0 critical, 0 important). Fixed minors: site.yml skips pre-releases; no-other-tool test covers site/src/data/features.ts and site/src/i18n/landing.ts; og:locale en_US/pt_BR; demo_db comment.
 Task 13: minor (deferred): action majors (setup-node v4, upload-pages-artifact v3, deploy-pages v4, upload-artifact v4); DemoVideo has no pause while autoplaying (WCAG 2.2.2); README links docs/ relative, broken inside release tarball; vhs-action install-fonts unverified; 404 canonical → EN home
+Task 13: PR #9 opened (https://github.com/brabao/DatabaseTUI/pull/9); waiting for CI, then rebase merge; then external steps (ask user each)
