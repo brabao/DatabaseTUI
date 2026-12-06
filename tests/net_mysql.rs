@@ -1900,10 +1900,12 @@ async fn open_read_only(t: &Target) -> Box<dyn Session> {
         .unwrap_or_else(|e| panic!("{}: {e}", t.name))
 }
 
-/// A read-only session (the AI agent's, design §5.2): the server refuses
-/// every write, a function's included, and none survives. What would end
-/// the read-only transaction (an implicit commit, `CALL`, a `SET` of
-/// `autocommit`, a second statement) is refused before it runs.
+/// A read-only session (the AI agent's, design §5.2): only queries and
+/// `USE` run, the server refuses a write a query makes (through a
+/// function, or MySQL's `WITH ... DELETE`), and none survives. Everything
+/// else is refused before it runs, what would end the read-only
+/// transaction included (an implicit commit, `CALL`, `SET autocommit`,
+/// `PREPARE`/`EXECUTE`, a second statement).
 #[test]
 fn read_only_session_never_writes() {
     let rt = Runtime::new().unwrap();
@@ -1912,12 +1914,12 @@ fn read_only_session_never_writes() {
             explain_table(&t, "it_read_only").await;
             setup(&t, &["drop table if exists it_read_only_new"]).await;
             let mut s = open_read_only(&t).await;
+            // Writes that reach the server (a query's own first word): the
+            // read-only transaction refuses them.
             for sql in [
-                "insert into it_read_only values (3, 'c', 3)",
-                "update it_read_only set v = 'x' where id = 1",
-                "delete from it_read_only",
                 "select it_read_only_touch()",
-                "create temporary table it_read_only_tmp(x int)",
+                "with x as (select 1 as id) \
+                 delete it_read_only from it_read_only join x using (id)",
             ] {
                 let res = query(&mut s, sql).await;
                 assert!(
@@ -1927,10 +1929,28 @@ fn read_only_session_never_writes() {
                 );
                 assert_eq!(s.tx_state(), TxState::Idle, "{}: {sql}", t.name);
             }
+            // Only queries and USE run: many other statements end the
+            // read-only transaction before they write (an implicit commit,
+            // a procedure's COMMIT, SET autocommit, or the EXECUTE of a
+            // prepared one, which MySQL commits on even when PREPARE ran in
+            // a read-only transaction).
             for sql in [
+                "insert into it_read_only values (3, 'c', 3)",
+                "update it_read_only set v = 'x' where id = 1",
+                "delete from it_read_only",
                 "create table it_read_only_new(x int)",
+                "create temporary table it_read_only_tmp(x int)",
                 "set autocommit = 1",
+                "set session transaction read write",
+                "set @x = 1",
                 "call it_read_only_nothing()",
+                "prepare it_ro_stmt from 'create table it_read_only_new(x int)'",
+                "execute it_ro_stmt",
+                "execute immediate 'create table it_read_only_new(x int)'",
+                "do it_read_only_touch()",
+                "install plugin it_ro_nothing soname 'nothing.so'",
+                "begin not atomic insert into it_read_only values (4, 'd', 4); end",
+                "commit",
                 "commit; insert into it_read_only values (4, 'd', 4)",
                 "/*! insert into it_read_only values (4, 'd', 4) */",
             ] {
@@ -1941,8 +1961,24 @@ fn read_only_session_never_writes() {
                     t.name
                 );
             }
-            // A statement ending the transaction leaves nothing open.
-            query(&mut s, "commit").await.unwrap();
+            assert_eq!(s.tx_state(), TxState::Idle);
+            // Queries of every allowed kind run.
+            for sql in [
+                "with x as (select 1) select * from x",
+                "show tables",
+                "describe it_read_only",
+                "desc it_read_only",
+                "explain select * from it_read_only",
+                "  -- a comment first\n(select 1) union (select 2)",
+                "use dbtui",
+            ] {
+                query(&mut s, sql)
+                    .await
+                    .unwrap_or_else(|e| panic!("{}: {sql}: {e}", t.name));
+            }
+            assert!(s.sync_after(), "USE still asks for the sync");
+            s.sync_state().await.unwrap();
+            assert_eq!(s.current_database(), Some("dbtui"));
             assert_eq!(s.tx_state(), TxState::Idle);
 
             // Nothing changed, as a normal session sees it.
@@ -1969,7 +2005,7 @@ fn read_only_session_never_writes() {
             s.commit().await.unwrap();
             s.rollback().await.unwrap();
             assert_eq!(s.tx_state(), TxState::Idle);
-            let res = query(&mut s, "insert into it_read_only values (3, 'c', 3)").await;
+            let res = query(&mut s, "select it_read_only_touch()").await;
             assert!(matches!(res, Err(DbError::Query { .. })), "{res:?}");
             assert_eq!(count(&t, "it_read_only").await, 2);
         }

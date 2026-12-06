@@ -292,9 +292,12 @@ pub trait Session: Send {
     ///   that always runs (success, error, cancellation), with cancels kept
     ///   off both, as the wrapper of [`Session::explain`] does.
     /// - MySQL and MariaDB do the same with `START TRANSACTION READ ONLY`
-    ///   ... `ROLLBACK`, and refuse ([`DbError::Unsupported`]) what would end
-    ///   that transaction before a write: an implicit commit (DDL, ...),
-    ///   `CALL`, a `SET` of `autocommit`.
+    ///   ... `ROLLBACK`, and run only queries (`SELECT`, `WITH`, `VALUES`,
+    ///   `TABLE`, `SHOW`, `DESCRIBE`/`DESC`, `EXPLAIN`) and `USE`; anything
+    ///   else is refused ([`DbError::Unsupported`]), since many statements
+    ///   end that transaction before they write (an implicit commit such as
+    ///   DDL, `CALL`, `SET autocommit = 1`, the `EXECUTE` of a prepared
+    ///   one).
     ///
     /// Text holding several statements is refused
     /// ([`DbError::Unsupported`]). The wrapper's statements bypass the
@@ -309,7 +312,8 @@ pub trait Session: Send {
     /// guarantee): what writes outside the transaction, such as
     /// administrative functions (`pg_terminate_backend`), extensions that
     /// open their own connection (`dblink`), or writing a file on the
-    /// server (`COPY ... TO` a file, for a user allowed to).
+    /// server (`COPY ... TO` a file, `SELECT ... INTO OUTFILE`, for a user
+    /// allowed to).
     async fn execute(&mut self, sql: &str, sink: RowSink) -> Result<ExecSummary, DbError>;
     /// The plan of `sql` (exactly ONE statement) in the richest form the
     /// database has (design §6.3), as the server sent it. The driver picks

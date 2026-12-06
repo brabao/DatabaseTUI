@@ -28,10 +28,11 @@
 //! [`TxState::Unknown`].
 //!
 //! A read-only session ([`ConnectTarget::read_only`]) wraps each statement
-//! in `START TRANSACTION READ ONLY` ... `ROLLBACK` instead, untracked. A
-//! statement that would end that transaction before writing (an implicit
-//! commit such as DDL, `CALL`, a `SET` of `autocommit`, a second statement)
-//! is refused before it runs.
+//! in `START TRANSACTION READ ONLY` ... `ROLLBACK` instead, untracked, and
+//! runs only queries (`SELECT`, `WITH`, `VALUES`, `TABLE`, `SHOW`,
+//! `DESCRIBE`/`DESC`, `EXPLAIN`) and `USE`: many other statements end
+//! that transaction before they write (an implicit commit such as DDL,
+//! `CALL`, a `SET` of `autocommit`, the `EXECUTE` of a prepared one).
 //!
 //! # Metadata
 //!
@@ -74,16 +75,24 @@ use crate::config::connections::{ConnectionParams, TlsMode};
 use crate::i18n::Msg;
 use crate::plan::{PlanFormat, PlanNote, RawPlan};
 use crate::secrets::Secret;
-use crate::sql::safety::implicit_commit;
 use crate::sql::{classify, Dialect};
 
 /// Rows per [`SinkMsg::Rows`] batch.
 const BATCH_SIZE: usize = 100;
-/// What [`DbError::Unsupported`] says when a read-only session is given a
-/// statement that would end its read-only transaction.
-const READ_ONLY_ENDS_TX: &str =
-    "statements that end the transaction (implicit commit, CALL, SET autocommit) \
-     in a read-only session";
+/// The first words of the statements a read-only session runs: queries,
+/// and `USE`. Anything else is refused before it runs, since a denylist of
+/// what ends the read-only transaction cannot be complete: an implicit
+/// commit (DDL, `LOCK TABLES`, ...), `CALL` of a procedure that commits,
+/// `SET autocommit = 1`, and the `EXECUTE` (or MariaDB's `EXECUTE
+/// IMMEDIATE`) of any of these all end it, and what follows runs
+/// read-write. None of the words here ends a transaction.
+const READ_ONLY_FIRST_WORDS: [&str; 9] = [
+    "SELECT", "WITH", "VALUES", "TABLE", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "USE",
+];
+/// What [`DbError::Unsupported`] says for a statement a read-only session
+/// does not run.
+const READ_ONLY_STATEMENT: &str = "statements other than queries (SELECT, WITH, VALUES, \
+     TABLE, SHOW, DESCRIBE, EXPLAIN) and USE in a read-only session";
 /// `ER_ACCESS_DENIED_ERROR`: rejected credentials.
 const ACCESS_DENIED_CODE: &str = "1045";
 /// What a statement stopped by `KILL QUERY` fails with:
@@ -1205,10 +1214,10 @@ impl MySqlSession {
     /// TRANSACTION READ ONLY` and a `ROLLBACK` run on every exit (a
     /// cancelled one is tried again, see [`net::undo_explain`]), neither told
     /// to the tracker, which stays idle. Refused before anything runs:
-    /// several statements, and one that would end the read-only transaction
-    /// so that what follows runs outside it (an implicit commit, `CALL` of a
-    /// procedure that may `COMMIT`, a `SET` of `autocommit`). A `USE` still
-    /// asks for the sync.
+    /// several statements, and one whose first word is not in
+    /// [`READ_ONLY_FIRST_WORDS`] (others may end the read-only transaction
+    /// so that what follows runs outside it). A `USE` still asks for the
+    /// sync.
     async fn execute_read_only(
         &mut self,
         sql: &str,
@@ -1218,10 +1227,14 @@ impl MySqlSession {
         if net::several_statements(sql, Dialect::Mysql) {
             return Err(DbError::Unsupported(net::READ_ONLY_SEVERAL));
         }
-        let is_use = words(sql).first().is_some_and(|w| w == "USE");
-        if implicit_commit(sql) || (self.tracker.needs_sync(sql) && !is_use) {
-            return Err(DbError::Unsupported(READ_ONLY_ENDS_TX));
+        let first = words(sql).into_iter().next();
+        if !first
+            .as_deref()
+            .is_some_and(|w| READ_ONLY_FIRST_WORDS.contains(&w))
+        {
+            return Err(DbError::Unsupported(READ_ONLY_STATEMENT));
         }
+        let is_use = first.as_deref() == Some("USE");
         if let Err(e) = self.internal("START TRANSACTION READ ONLY").await {
             // Make sure nothing stays open.
             if !matches!(e, DbError::ConnectionLost(_)) {
