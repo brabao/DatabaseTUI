@@ -7,3 +7,7 @@
 //! (provider, tools, agent loop, conversation) build on top of these.
 
 pub mod guard;
+pub mod provider;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
+pub mod types;
