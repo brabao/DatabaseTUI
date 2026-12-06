@@ -8,13 +8,13 @@ the same on GitHub and on the site. Edit them there.
 
 ## Running
 
-Needs Node 22 or newer.
+Needs Node 22.18 or newer (it loads `src/data/features.ts` as it is).
 
 ```bash
 cd site
 npm ci
 npm run dev        # http://localhost:4321/DatabaseTUI/, reloads on changes
-npm run build      # the static site in dist/
+npm run build      # the static site in dist/ (checks src/data/features.ts first)
 npm run check      # unit tests, then every internal link of dist/ (run after build)
 npm run preview    # serves dist/ as GitHub Pages would
 ```
@@ -34,10 +34,13 @@ anonymous telemetry; the CI sets the variable.
 | `src/styles/fonts.css` | Inter and JetBrains Mono, served by the site (`@fontsource`) |
 | `src/route-data.ts` | The docs logo leads to the landing page of the page's language |
 | `src/pages/index.astro`, `src/pages/pt-br/index.astro` | Landing pages (dark only) |
+| `src/data/features.ts` | The features of the landing page, in page order, in both languages (below) |
+| `src/components/landing/` | The landing page: `Hero`, `FeatureWall`, `FeatureSection`, `DemoVideo`, `CopyCommand` |
+| `scripts/check-features.mjs` | Runs before `npm run build`: fails if an entry of `features.ts` is incomplete |
 | `src/layouts/Landing.astro`, `src/components/SiteHeader.astro`, `SiteFooter.astro` | Layout, header and footer of the pages outside the docs |
-| `src/i18n.ts` | Strings and links of those pages in both languages |
+| `src/i18n.ts`, `src/i18n/landing.ts` | Strings and links of those pages in both languages |
 | `src/content/i18n/pt-BR.json` | Adjustments to Starlight's Portuguese interface strings |
-| `public/` | Favicons and `social-preview.png`, copies of `../assets/brand` |
+| `public/` | Favicons and `social-preview.png`, copies of `../assets/brand`; `media/`, the demo videos |
 
 ### Languages and URLs
 
@@ -56,6 +59,18 @@ time to `/DatabaseTUI/en/reference/shortcuts/#global`; a `.md` outside `docs/` (
 `../../../SECURITY.md`) becomes its GitHub URL. Images such as `../../media/x.gif` are
 handled by Astro. After the build, `npm run check` resolves every internal `href` and `src`
 against `dist/`, including `#anchors`, so a broken link fails the CI.
+
+### Landing page features
+
+The wall and the feature sections of the landing page are generated from
+`src/data/features.ts`, one entry per feature, in page order: its anchor (`id`), the demo
+of [`../demos`](../demos) that shows it (optional), its docs page (`docs`, relative to
+`docs/<lang>/`, without `.md`), and its title, one-line tagline, short text and 3–5 points
+in English and Portuguese (text between backticks is shown as code). To add a feature, add
+an entry and, if it has one, record its demo (`scripts/demos.sh <name>`). Before every build,
+`scripts/check-features.mjs` fails if an id repeats, a demo lacks
+`public/media/<demo>.webm`, `.mp4` or its poster `../docs/media/<demo>.png` (served as WebP),
+a docs page is missing in one language, or a text is. The facts come from the docs pages.
 
 ### Brand files
 

@@ -1,0 +1,140 @@
+---
+// A shell command with a copy button. The command scrolls sideways on narrow screens; the
+// button copies it whole and says so for a moment (also to screen readers).
+import { type Locale } from '../../i18n';
+import { landing } from '../../i18n/landing';
+
+interface Props {
+  command: string;
+  locale: Locale;
+}
+
+const { command, locale } = Astro.props;
+const t = landing[locale];
+---
+
+<div class="copy-command">
+  <span class="prompt" aria-hidden="true">$</span>
+  <code tabindex="0">{command}</code>
+  <button type="button" data-command={command} data-copied={t.copied} aria-label={t.copyLabel}>
+    <svg class="icon-copy" aria-hidden="true" viewBox="0 0 24 24" width="16" height="16">
+      <rect x="9" y="9" width="11" height="11" rx="2"></rect>
+      <path d="M5 15V6a2 2 0 0 1 2-2h9"></path>
+    </svg>
+    <svg class="icon-done" aria-hidden="true" viewBox="0 0 24 24" width="16" height="16">
+      <path d="M5 12.5l4.5 4.5L19 7.5"></path>
+    </svg>
+    <span class="label" aria-live="polite">{t.copy}</span>
+  </button>
+</div>
+
+<script>
+  for (const button of document.querySelectorAll<HTMLButtonElement>('.copy-command button')) {
+    const label = button.querySelector('.label')!;
+    const idle = label.textContent;
+    let timer: number | undefined;
+    button.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(button.dataset.command!);
+      } catch {
+        // No clipboard access (an insecure context, say): select the text to copy by hand.
+        const code = button.parentElement!.querySelector('code')!;
+        getSelection()?.selectAllChildren(code);
+        return;
+      }
+      button.classList.add('done');
+      label.textContent = button.dataset.copied!;
+      clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        button.classList.remove('done');
+        label.textContent = idle;
+      }, 2000);
+    });
+  }
+</script>
+
+<style>
+  .copy-command {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    max-width: 100%;
+    padding: 0.45rem 0.45rem 0.45rem 1.1rem;
+    border-radius: 12px;
+    background: rgb(19 21 27 / 0.85);
+    box-shadow:
+      0 0 0 1px #2a2d36,
+      0 1px 0 0 rgb(255 255 255 / 0.04) inset,
+      0 12px 40px -16px rgb(0 0 0 / 0.8);
+    font-family: var(--dtui-font-mono);
+    font-size: 0.875rem;
+    backdrop-filter: blur(6px);
+  }
+  .prompt {
+    color: var(--dtui-green);
+    font-weight: 600;
+    user-select: none;
+  }
+  code {
+    flex: 1;
+    min-width: 0;
+    overflow-x: auto;
+    white-space: nowrap;
+    color: var(--dtui-text);
+    font-family: inherit;
+    padding-right: 1.5rem;
+    scrollbar-width: none;
+    mask-image: linear-gradient(90deg, #000 calc(100% - 1.5rem), transparent);
+  }
+  code::-webkit-scrollbar {
+    display: none;
+  }
+  button {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.5rem 0.8rem;
+    border: 0;
+    border-radius: 8px;
+    background: #1f222b;
+    color: var(--dtui-text);
+    font: inherit;
+    font-size: 0.8125rem;
+    cursor: pointer;
+    transition:
+      background 0.2s,
+      color 0.2s;
+  }
+  button:hover {
+    background: #272b35;
+    color: #fff;
+  }
+  svg {
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .icon-done {
+    display: none;
+  }
+  button.done {
+    color: var(--dtui-green);
+  }
+  button.done .icon-copy {
+    display: none;
+  }
+  button.done .icon-done {
+    display: block;
+  }
+  @media (max-width: 30rem) {
+    .copy-command {
+      font-size: 0.8125rem;
+    }
+    button .label {
+      display: none;
+    }
+  }
+</style>

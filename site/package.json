@@ -6,10 +6,11 @@
   "description": "The DatabaseTUI website and documentation (Astro Starlight), built from ../docs.",
   "license": "MIT OR Apache-2.0",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.18"
   },
   "scripts": {
     "dev": "astro dev",
+    "prebuild": "node scripts/check-features.mjs",
     "build": "astro build",
     "preview": "astro preview",
     "test": "node --test \"plugins/*.test.mjs\" \"scripts/*.test.mjs\"",
