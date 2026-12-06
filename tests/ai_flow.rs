@@ -3,16 +3,20 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyModifiers};
 use databasetui::ai::conversation::{Item, Status};
+use databasetui::ai::provider::{Provider, ProviderFactory};
 use databasetui::ai::testing::{call, text, FakeFactory, FakeProvider, FakeStep};
 use databasetui::ai::types::{Delta, ProviderError, StopReason, Turn};
 use databasetui::app::layout::{BottomTab, Focus};
 use databasetui::app::App;
+use databasetui::config::settings::ProviderSettings;
 use databasetui::i18n::{tr, trf, Msg};
+use databasetui::secrets::Secret;
 use serde_json::json;
 use tokio::sync::Notify;
 
@@ -386,4 +390,48 @@ fn bottom_tab_ai_is_restored() {
     alt5(&mut t);
     let t = t.restart(|_| {});
     assert_eq!(t.app.visibility().bottom, Some(BottomTab::Ai));
+}
+
+/// A factory that counts the providers it makes (and the keys they get).
+struct Counting {
+    fake: Arc<FakeProvider>,
+    made: AtomicUsize,
+    keys: std::sync::Mutex<Vec<String>>,
+}
+
+impl ProviderFactory for Counting {
+    fn make(&self, _name: &str, _cfg: &ProviderSettings, key: Secret) -> Arc<dyn Provider> {
+        self.made.fetch_add(1, Ordering::SeqCst);
+        self.keys.lock().unwrap().push(key.expose().to_string());
+        self.fake.clone()
+    }
+}
+
+#[test]
+fn the_provider_is_reused_until_the_key_changes() {
+    let (mut t, _) = ai_app(vec![]);
+    let factory = Arc::new(Counting {
+        fake: FakeProvider::new(vec![
+            FakeStep::Reply(text("um")),
+            FakeStep::Reply(text("dois")),
+            FakeStep::Reply(text("três")),
+        ]),
+        made: AtomicUsize::new(0),
+        keys: std::sync::Mutex::new(Vec::new()),
+    });
+    t.app.set_provider_factory(factory.clone());
+    ask(&mut t, "primeira");
+    t.pump_until("the first answer", TIMEOUT, done);
+    ask(&mut t, "segunda");
+    t.pump_until("the second answer", TIMEOUT, |a| {
+        done(a) && a.ai_conversation().is_some_and(|c| c.turns.len() == 4)
+    });
+    assert_eq!(factory.made.load(Ordering::SeqCst), 1);
+    t.app.set_ai_env_key(Some("other-key".into()));
+    ask(&mut t, "terceira");
+    t.pump_until("the third answer", TIMEOUT, |a| {
+        done(a) && a.ai_conversation().is_some_and(|c| c.turns.len() == 6)
+    });
+    assert_eq!(factory.made.load(Ordering::SeqCst), 2);
+    assert_eq!(*factory.keys.lock().unwrap(), ["test-key", "other-key"]);
 }

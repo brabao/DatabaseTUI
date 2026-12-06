@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use reqwest::{Client, Response, StatusCode};
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::OnceCell;
 
 use super::{request_body, SseReader};
 use crate::ai::provider::{ChatRequest, Provider};
@@ -35,8 +36,10 @@ pub struct AnthropicProvider {
     cfg: ProviderSettings,
     key: Secret,
     base_url: String,
-    /// `Err` holds why the client could not be built; reported by `send`.
-    client: Result<Client, String>,
+    /// Built by the first `send` (reading the system's certificates can
+    /// block, so never in `new`, which the UI thread calls); `Err` holds
+    /// why it could not be built, reported by every `send`.
+    client: OnceCell<Result<Client, String>>,
 }
 
 impl AnthropicProvider {
@@ -46,8 +49,21 @@ impl AnthropicProvider {
             cfg,
             key,
             base_url: DEFAULT_BASE_URL.to_string(),
-            client: build_client(),
+            client: OnceCell::new(),
         }
+    }
+
+    /// The HTTP client, built on a blocking thread the first time.
+    async fn client(&self) -> Result<&Client, ProviderError> {
+        self.client
+            .get_or_init(|| async {
+                tokio::task::spawn_blocking(build_client)
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()))
+            })
+            .await
+            .as_ref()
+            .map_err(|e| ProviderError::Network(e.clone()))
     }
 
     /// Points the provider at another server (tests use a local one).
@@ -104,10 +120,7 @@ impl Provider for AnthropicProvider {
         req: &ChatRequest,
         deltas: &UnboundedSender<Delta>,
     ) -> Result<Reply, ProviderError> {
-        let client = self
-            .client
-            .as_ref()
-            .map_err(|e| ProviderError::Network(e.clone()))?;
+        let client = self.client().await?;
         let body = request_body(req, &self.cfg).to_string();
         let mut retries = 0;
         let resp = loop {
@@ -306,6 +319,18 @@ mod tests {
             turns: vec![Turn::User("hi".into())],
         };
         p.send(&req, &tx).await
+    }
+
+    #[tokio::test]
+    async fn the_client_is_built_by_the_first_send() {
+        let (url, _) = serve(vec![ok(), ok()]).await;
+        let p = provider(&url);
+        assert!(p.client.get().is_none(), "new() must not build the client");
+        send(&p).await.unwrap();
+        let first = p.client.get().unwrap().as_ref().unwrap() as *const Client;
+        send(&p).await.unwrap();
+        let second = p.client.get().unwrap().as_ref().unwrap() as *const Client;
+        assert_eq!(first, second, "built once");
     }
 
     #[tokio::test]
