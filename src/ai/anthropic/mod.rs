@@ -1,6 +1,7 @@
 //! The Anthropic Messages API adapter: request body construction and the
-//! streaming (SSE) reply reader. HTTP transport lives elsewhere.
+//! streaming (SSE) reply reader, and the HTTP transport.
 
+pub mod http;
 pub mod sse;
 
 use serde_json::{json, Value};
@@ -9,6 +10,7 @@ use super::provider::ChatRequest;
 use super::types::Turn;
 use crate::config::settings::ProviderSettings;
 
+pub use http::AnthropicProvider;
 pub use sse::SseReader;
 
 /// Builds the JSON body of a streaming `POST /v1/messages` request.
