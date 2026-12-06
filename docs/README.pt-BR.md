@@ -58,7 +58,7 @@ desinstalar: [Instalação](pt-BR/getting-started/installation.md).
 ## Primeiros passos
 
 1. Rode `databasetui`.
-2. No painel Bancos (`F2`), aperte `a` para adicionar uma conexão.
+2. Aperte `F2` para mostrar e focar o painel Bancos, e então `a` para adicionar uma conexão.
 3. Aperte `F6` para escolher essa conexão para a aba atual.
 4. Digite `select * from orders;` (ou qualquer consulta) e aperte `F5` para executar o statement sob o cursor.
 5. Aperte `F12` para abrir a ajuda com os atalhos.
@@ -67,7 +67,9 @@ Um banco de demonstração e um servidor no Docker para experimentar: [Primeiros
 
 ## Documentação
 
-Uma página por assunto, em [docs/pt-BR](pt-BR/) (em inglês em [docs/en](en/)).
+Uma página por assunto, em [docs/pt-BR](pt-BR/) (em inglês em [docs/en](en/)), também
+publicada em <https://brabao.github.io/DatabaseTUI/pt-br/>. Os arquivos de um release trazem só o
+README em inglês, então leia as páginas lá.
 
 **Começar**
 

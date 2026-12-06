@@ -47,6 +47,6 @@ começando com `pt` escolhe português e qualquer outro valor, inglês. Veja
 
 ## Onde ficam os meus arquivos?
 
-Configurações e conexões ficam em `~/.config/databasetui/`, seus arquivos SQL em
+No Linux, configurações e conexões ficam em `~/.config/databasetui/`, seus arquivos SQL em
 `~/.local/share/databasetui/workspace/`; o `databasetui --help` mostra as pastas em uso. Veja
 [Arquivos e dados](reference/files-and-data.md).

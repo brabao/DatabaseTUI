@@ -45,6 +45,6 @@ with `pt` selects Portuguese and anything else English. See [Language](customiza
 
 ## Where are my files?
 
-Settings and connections are in `~/.config/databasetui/`, your SQL files in
+On Linux, settings and connections are in `~/.config/databasetui/`, your SQL files in
 `~/.local/share/databasetui/workspace/`; `databasetui --help` prints the folders in use. See
 [Files and data](reference/files-and-data.md).

@@ -63,8 +63,8 @@ pkg install curl
 curl -fsSL https://github.com/brabao/DatabaseTUI/releases/latest/download/install.sh | sh
 ```
 
-The binary goes to `~/.local/bin`. Termux does not put that folder in the `PATH`, so add it
-to `~/.bashrc` and reload the file:
+The binary goes to `~/.local/bin`. If `databasetui --version` says the command is not found,
+that folder is not in the `PATH`: add it to `~/.bashrc` and reload the file:
 
 ```sh
 echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc

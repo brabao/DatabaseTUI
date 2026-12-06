@@ -58,7 +58,7 @@ uninstalling: [Installation](docs/en/getting-started/installation.md).
 ## First steps
 
 1. Run `databasetui`.
-2. In the Databases panel (`F2`), press `a` to add a connection.
+2. Press `F2` to show and focus the Databases panel, then `a` to add a connection.
 3. Press `F6` to choose that connection for the current tab.
 4. Type `select * from orders;` (or any query) and press `F5` to run the statement under the cursor.
 5. Press `F12` to open the help with the shortcuts.
@@ -67,7 +67,9 @@ A demo database and a Docker server to try it on: [First steps](docs/en/getting-
 
 ## Documentation
 
-One page per topic, in [docs/en](docs/en/) (Portuguese in [docs/pt-BR](docs/pt-BR/)).
+One page per topic, in [docs/en](docs/en/) (Portuguese in [docs/pt-BR](docs/pt-BR/)), also
+published at <https://brabao.github.io/DatabaseTUI/>. The archives of a release carry only
+this README, so read the pages there.
 
 **Start**
 
