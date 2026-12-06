@@ -127,6 +127,12 @@ impl TestApp {
         Self::build_full(None, Keymap::Standard, "", None, tweak)
     }
 
+    /// Like [`TestApp::with_connections_toml`], with `tweak` applied to the
+    /// settings first.
+    pub fn with_toml_and_settings(toml: &str, tweak: impl FnOnce(&mut Settings)) -> TestApp {
+        Self::build_full(Some(toml), Keymap::Standard, "", None, tweak)
+    }
+
     fn build(custom_toml: Option<&str>, keymap: Keymap) -> TestApp {
         Self::build_with(custom_toml, keymap, "", None)
     }
@@ -514,6 +520,24 @@ impl TestApp {
             c.close().await.unwrap();
             v
         })
+    }
+
+    /// Runs `sql` (one or more statements) on another connection to the
+    /// fixture database.
+    pub fn fixture_exec(&self, sql: &str) {
+        let path = self.tmp.path().join("fixture.db");
+        self._rt.block_on(async {
+            let mut c = SqliteConnectOptions::new()
+                .filename(&path)
+                .connect()
+                .await
+                .unwrap();
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
+                .execute(&mut c)
+                .await
+                .unwrap();
+            c.close().await.unwrap();
+        });
     }
 
     /// Customers named `name` in the fixture database, seen from another

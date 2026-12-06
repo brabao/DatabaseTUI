@@ -667,7 +667,7 @@ impl App {
     /// before dropping the runtime.
     pub fn shutdown(mut self) -> Vec<JoinHandle<()>> {
         self.autosave_now();
-        self.ai.shutdown();
+        self.ai_shutdown();
         self.close_sessions(|_| true);
         for job in self.exports.values() {
             job.handle.cancel();

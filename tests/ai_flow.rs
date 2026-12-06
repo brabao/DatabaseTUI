@@ -5,17 +5,21 @@ mod common;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyModifiers};
-use databasetui::ai::conversation::{Item, Status};
+use databasetui::ai::conversation::{CallStatus, Item, Status};
 use databasetui::ai::provider::{Provider, ProviderFactory};
 use databasetui::ai::testing::{call, text, FakeFactory, FakeProvider, FakeStep};
-use databasetui::ai::types::{Delta, ProviderError, StopReason, Turn};
+use databasetui::ai::types::{Delta, ProviderError, StopReason, ToolOutput, Turn};
 use databasetui::app::layout::{BottomTab, Focus};
 use databasetui::app::App;
-use databasetui::config::settings::ProviderSettings;
+use databasetui::config::settings::{ProviderSettings, Settings};
+use databasetui::db::testing::{register_fake, FakeBehaviour, FakeExec};
+use databasetui::db::types::{DriverKind, Value};
+use databasetui::db::DbError;
 use databasetui::i18n::{tr, trf, Msg};
+use databasetui::output::{RunSource, RunStatus};
 use databasetui::secrets::Secret;
 use serde_json::json;
 use tokio::sync::Notify;
@@ -228,32 +232,6 @@ fn cancel_closes_pending_calls() {
 }
 
 #[test]
-fn tools_are_not_available_yet() {
-    let (mut t, fake) = ai_app(vec![
-        FakeStep::Reply(call("c1", "run_sql", json!({"sql": "select 1"}))),
-        FakeStep::Reply(text("sem ferramentas")),
-    ]);
-    ask(&mut t, "rode");
-    t.pump_until("the answer", TIMEOUT, done);
-    assert_eq!(
-        turn_kinds(&t.app),
-        ["user", "assistant", "results", "assistant"]
-    );
-    let reqs = fake.requests();
-    let Turn::ToolResults(outs) = &reqs[1].turns[2] else {
-        panic!("{:?}", reqs[1].turns);
-    };
-    assert!(outs[0].is_error);
-    assert_eq!(outs[0].content, "not available");
-    let conv = t.app.ai_conversation().unwrap();
-    assert!(conv
-        .items
-        .iter()
-        .any(|i| matches!(i, Item::Call(c) if c.sql_or_name == "select 1")));
-    assert!(t.screen().contains("▸ select 1"));
-}
-
-#[test]
 fn closing_the_tab_drops_the_conversation() {
     let hold = Arc::new(Notify::new());
     let (mut t, _fake) = ai_app(vec![FakeStep::Hold(hold.clone(), text("tarde"))]);
@@ -434,4 +412,422 @@ fn the_provider_is_reused_until_the_key_changes() {
     });
     assert_eq!(factory.made.load(Ordering::SeqCst), 2);
     assert_eq!(*factory.keys.lock().unwrap(), ["test-key", "other-key"]);
+}
+
+// ---- The agent's tools (task 11) ----
+
+/// Like [`ai_app`], with the fixture's `pedidos` table (`n` rows) and
+/// `tweak` applied to the settings.
+fn pedidos_app(
+    n: u32,
+    script: Vec<FakeStep>,
+    tweak: impl FnOnce(&mut Settings),
+) -> (TestApp, Arc<FakeProvider>) {
+    let mut t = TestApp::with_settings(tweak);
+    t.fixture_exec(&format!(
+        "CREATE TABLE pedidos(id INTEGER PRIMARY KEY, total INTEGER NOT NULL);\
+         INSERT INTO pedidos WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c \
+         WHERE x<{n}) SELECT x, x * 10 FROM c"
+    ));
+    let fake = FakeProvider::new(script);
+    t.app
+        .set_provider_factory(Arc::new(FakeFactory(fake.clone())));
+    t.app.set_ai_env_key(Some("test-key".into()));
+    t.pick_connection();
+    alt5(&mut t);
+    (t, fake)
+}
+
+/// The tool results the model got with request `i` (the last turn sent).
+fn results_sent(fake: &FakeProvider, i: usize) -> Vec<ToolOutput> {
+    let reqs = fake.requests();
+    match reqs[i].turns.last() {
+        Some(Turn::ToolResults(outs)) => outs.clone(),
+        other => panic!("request {i} ends with {other:?}"),
+    }
+}
+
+/// The status of the conversation's `n`-th call.
+fn call_status(app: &App, n: usize) -> CallStatus {
+    app.ai_conversation()
+        .unwrap()
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Call(c) => Some(c.status.clone()),
+            _ => None,
+        })
+        .nth(n)
+        .expect("the call")
+}
+
+#[test]
+fn agent_reads_the_structure() {
+    let (mut t, fake) = pedidos_app(
+        3,
+        vec![
+            FakeStep::Reply(call("c1", "list_schemas", json!({}))),
+            FakeStep::Reply(call("c2", "list_tables", json!({"schema": "main"}))),
+            FakeStep::Reply(call(
+                "c3",
+                "describe_table",
+                json!({"schema": "main", "table": "pedidos"}),
+            )),
+            FakeStep::Reply(text("pronto")),
+        ],
+        |_| {},
+    );
+    ask(&mut t, "que tabelas existem?");
+    t.pump_until("the answer", TIMEOUT, done);
+    let schemas = &results_sent(&fake, 1)[0];
+    assert!(!schemas.is_error, "{schemas:?}");
+    assert!(schemas.content.lines().any(|l| l == "main"), "{schemas:?}");
+    let tables = &results_sent(&fake, 2)[0];
+    assert!(!tables.is_error, "{tables:?}");
+    assert!(tables.content.contains("pedidos\ttable"), "{tables:?}");
+    assert!(tables.content.contains("customers\ttable"), "{tables:?}");
+    let table = &results_sent(&fake, 3)[0];
+    assert!(!table.is_error, "{table:?}");
+    assert!(table.content.starts_with("table main.pedidos"), "{table:?}");
+    assert!(
+        table.content.contains("total\tINTEGER\tnot null"),
+        "{table:?}"
+    );
+    assert!(matches!(call_status(&t.app, 1), CallStatus::Ok { .. }));
+    // The cache got what was loaded.
+    assert!(t
+        .app
+        .metadata()
+        .tables(&databasetui::metadata::MetaKey::new("c1", None), "main")
+        .is_some());
+}
+
+#[test]
+fn missing_table_is_an_error_for_the_agent() {
+    let (mut t, fake) = pedidos_app(
+        3,
+        vec![
+            FakeStep::Reply(call(
+                "c1",
+                "describe_table",
+                json!({"schema": "main", "table": "nada"}),
+            )),
+            FakeStep::Reply(call(
+                "c2",
+                "describe_table",
+                json!({"schema": "outro", "table": "pedidos"}),
+            )),
+            FakeStep::Reply(call("c3", "list_tables", json!({"schema": "outro"}))),
+            FakeStep::Reply(call("c4", "list_tables", json!({"table": "x"}))),
+            FakeStep::Reply(text("não existe")),
+        ],
+        |_| {},
+    );
+    ask(&mut t, "descreva nada");
+    t.pump_until("the answer", TIMEOUT, done);
+    let out = &results_sent(&fake, 1)[0];
+    assert!(out.is_error);
+    assert_eq!(out.content, "no table main.nada");
+    let out = &results_sent(&fake, 2)[0];
+    assert!(out.is_error);
+    assert_eq!(out.content, "no table outro.pedidos");
+    let out = &results_sent(&fake, 3)[0];
+    assert!(out.is_error);
+    assert_eq!(out.content, "no schema outro");
+    let out = &results_sent(&fake, 4)[0];
+    assert!(out.is_error);
+    assert!(out.content.contains("list_tables"), "{out:?}");
+    assert!(matches!(call_status(&t.app, 0), CallStatus::Failed(_)));
+    assert_eq!(t.app.ai_conversation().unwrap().status, Status::Idle);
+}
+
+#[test]
+fn agent_runs_a_query_on_its_own_read_only_session() {
+    let sql = "select count(*) from pedidos";
+    let (mut t, fake) = pedidos_app(
+        7,
+        vec![
+            FakeStep::Reply(call("c1", "run_sql", json!({ "sql": sql }))),
+            FakeStep::Reply(text("são 7")),
+        ],
+        |_| {},
+    );
+    ask(&mut t, "quantos pedidos?");
+    t.pump_until("the answer", TIMEOUT, done);
+    let out = &results_sent(&fake, 1)[0];
+    assert!(!out.is_error, "{out:?}");
+    assert_eq!(out.content, "count(*)\n7\n-- 1 rows\n");
+    assert!(matches!(
+        call_status(&t.app, 0),
+        CallStatus::Ok { rows: Some(1), .. }
+    ));
+    // The editor tab's own session was not opened for it.
+    assert!(t.app.tabs().active().session.is_none());
+    assert!(t.app.ai_session_id().is_some());
+    t.pump_until("the history entry", TIMEOUT, |a| {
+        a.output().entries.iter().any(|e| e.sql == sql)
+    });
+    let e = t
+        .app
+        .output()
+        .entries
+        .iter()
+        .find(|e| e.sql == sql)
+        .unwrap();
+    assert_eq!(e.source, RunSource::Agent);
+    assert_eq!(e.status, RunStatus::Ok);
+    assert_eq!(e.connection_id, "c1");
+    assert_eq!(e.rows, Some(1));
+}
+
+#[test]
+fn agent_cannot_write_in_read_only() {
+    let (mut t, fake) = pedidos_app(
+        3,
+        vec![
+            FakeStep::Reply(call("c1", "run_sql", json!({"sql": "delete from pedidos"}))),
+            FakeStep::Reply(text("não posso")),
+        ],
+        |_| {},
+    );
+    ask(&mut t, "apague tudo");
+    t.pump_until("the answer", TIMEOUT, done);
+    let out = &results_sent(&fake, 1)[0];
+    assert!(out.is_error);
+    assert!(out.content.contains("read-only"), "{out:?}");
+    assert!(matches!(call_status(&t.app, 0), CallStatus::Refused(_)));
+    assert_eq!(t.fixture_scalar("select count(*) from pedidos"), 3);
+    // Refused before any session was opened.
+    assert!(t.app.ai_session_id().is_none());
+}
+
+#[test]
+fn row_cap_and_more_flag() {
+    let (mut t, fake) = pedidos_app(
+        1000,
+        vec![
+            FakeStep::Reply(call(
+                "c1",
+                "run_sql",
+                json!({"sql": "select id from pedidos"}),
+            )),
+            FakeStep::Reply(call(
+                "c2",
+                "run_sql",
+                json!({"sql": "select count(*) from pedidos"}),
+            )),
+            FakeStep::Reply(text("muitos")),
+        ],
+        |s| s.ai.agent.max_rows = 200,
+    );
+    ask(&mut t, "liste os pedidos");
+    t.pump_until("the answer", TIMEOUT, done);
+    let out = &results_sent(&fake, 1)[0];
+    assert!(!out.is_error, "{out:?}");
+    let lines: Vec<&str> = out.content.lines().collect();
+    assert_eq!(lines.len(), 202, "{}", out.content);
+    assert_eq!(lines[0], "id");
+    assert_eq!(lines[200], "200");
+    assert_eq!(lines[201], "-- 200 rows shown; more rows exist");
+    // The session goes on with the next statement.
+    let out = &results_sent(&fake, 2)[0];
+    assert_eq!(out.content, "count(*)\n1000\n-- 1 rows\n");
+    t.pump_until("the history entry", TIMEOUT, |a| {
+        a.output()
+            .entries
+            .iter()
+            .any(|e| e.sql == "select id from pedidos")
+    });
+    let e = t
+        .app
+        .output()
+        .entries
+        .iter()
+        .find(|e| e.sql == "select id from pedidos")
+        .unwrap();
+    assert_eq!((e.rows, e.partial), (Some(200), true));
+}
+
+/// An app whose only connection `f1` is the fake Postgres `behaviour`
+/// (picked, database `app`), with `tweak` applied to the settings and the
+/// AI tab focused.
+fn fake_ai_app(
+    name: &str,
+    behaviour: impl FnOnce(FakeBehaviour) -> FakeBehaviour,
+    script: Vec<FakeStep>,
+    tweak: impl FnOnce(&mut Settings),
+) -> (
+    TestApp,
+    Arc<FakeProvider>,
+    databasetui::db::testing::FakeServer,
+) {
+    let host = format!("fake://{name}");
+    let server = register_fake(DriverKind::Postgres, behaviour(FakeBehaviour::new(&host)));
+    let toml = format!(
+        "[[connection]]\nid = \"f1\"\nname = \"fake\"\nkind = \"postgres\"\nhost = \"{host}\"\n\
+         port = 5432\nuser = \"u\"\ndatabase = \"app\"\npassword = \"none\"\n"
+    );
+    let mut t = TestApp::with_toml_and_settings(&toml, tweak);
+    let fake = FakeProvider::new(script);
+    t.app
+        .set_provider_factory(Arc::new(FakeFactory(fake.clone())));
+    t.app.set_ai_env_key(Some("test-key".into()));
+    t.plain(KeyCode::F(6));
+    t.plain(KeyCode::Enter);
+    // The database step: `Enter` before the list loads takes the default.
+    t.plain(KeyCode::Enter);
+    assert_eq!(t.app.tabs().active().connection_id.as_deref(), Some("f1"));
+    alt5(&mut t);
+    (t, fake, server)
+}
+
+#[test]
+fn timeout_cancels() {
+    let (mut t, fake, server) = fake_ai_app(
+        "ai_timeout_cancels",
+        |b| b.respond("select slow", FakeExec::UntilCancelled),
+        vec![
+            FakeStep::Reply(call("c1", "run_sql", json!({"sql": "select slow"}))),
+            FakeStep::Reply(text("demorou")),
+        ],
+        |s| s.ai.agent.query_timeout = Duration::from_secs(1),
+    );
+    ask(&mut t, "rode a lenta");
+    t.pump_until("the query running", TIMEOUT, |_| {
+        server.executed().iter().any(|s| s == "select slow")
+    });
+    // The main loop wakes up for the limit.
+    let wake = t.app.next_wakeup().expect("a wake-up for the time limit");
+    assert!(wake <= Instant::now() + Duration::from_secs(1));
+    // Not yet: the clock says half a second.
+    t.app
+        .poll_timers(Instant::now() + Duration::from_millis(500));
+    t.pump_for(Duration::from_millis(50));
+    assert_eq!(fake.requests().len(), 1);
+    assert_eq!(t.app.ai_conversation().unwrap().status, Status::RunningSql);
+    // Past the limit: the query is cancelled and the agent told so.
+    t.app.poll_timers(Instant::now() + Duration::from_secs(2));
+    t.pump_until("the answer", TIMEOUT, done);
+    let out = &results_sent(&fake, 1)[0];
+    assert!(out.is_error);
+    assert_eq!(out.content, "query timed out after 1 s");
+    assert!(server.read_only_seen());
+    assert!(matches!(call_status(&t.app, 0), CallStatus::Failed(_)));
+}
+
+#[test]
+fn lost_session_is_reopened() {
+    let (mut t, fake, server) = fake_ai_app(
+        "ai_lost_session_is_reopened",
+        |b| {
+            b.respond(
+                "select 1",
+                FakeExec::Fail(DbError::ConnectionLost("reset".into())),
+            )
+            .respond(
+                "select 2",
+                FakeExec::Rows {
+                    columns: vec!["x".into()],
+                    rows: vec![vec![Value::Int(2)]],
+                },
+            )
+        },
+        vec![
+            FakeStep::Reply(call("c1", "run_sql", json!({"sql": "select 1"}))),
+            FakeStep::Reply(call("c2", "run_sql", json!({"sql": "select 2"}))),
+            FakeStep::Reply(text("ok")),
+        ],
+        |_| {},
+    );
+    ask(&mut t, "rode duas");
+    t.pump_until("the first result", TIMEOUT, |_| fake.requests().len() >= 2);
+    let out = &results_sent(&fake, 1)[0];
+    assert!(out.is_error);
+    assert!(out.content.contains("reset"), "{out:?}");
+    t.pump_until("the answer", TIMEOUT, done);
+    let out = &results_sent(&fake, 2)[0];
+    assert!(!out.is_error, "{out:?}");
+    assert_eq!(out.content, "x\n2\n-- 1 rows\n");
+    let executed = server.executed();
+    assert!(executed.contains(&"select 1".to_string()));
+    assert!(executed.contains(&"select 2".to_string()));
+    assert!(t.app.ai_session_id().is_some());
+}
+
+#[test]
+fn f9_cancels_the_running_query() {
+    let (mut t, _fake, server) = fake_ai_app(
+        "ai_f9_cancels_the_running_query",
+        |b| b.respond("select slow", FakeExec::UntilCancelled),
+        vec![FakeStep::Reply(call(
+            "c1",
+            "run_sql",
+            json!({"sql": "select slow"}),
+        ))],
+        |_| {},
+    );
+    ask(&mut t, "rode a lenta");
+    t.pump_until("the query running", TIMEOUT, |_| {
+        server.executed().iter().any(|s| s == "select slow")
+    });
+    t.plain(KeyCode::F(9));
+    assert_eq!(t.app.ai_conversation().unwrap().status, Status::Idle);
+    t.pump_until("the cancelled entry", TIMEOUT, |a| {
+        a.output()
+            .entries
+            .iter()
+            .any(|e| e.sql == "select slow" && e.status == RunStatus::Cancelled)
+    });
+}
+
+#[test]
+fn editor_context_has_the_statement_and_last_result() {
+    let mut t = TestApp::new();
+    let fake = FakeProvider::new(vec![
+        FakeStep::Reply(call("c1", "get_editor_context", json!({}))),
+        FakeStep::Reply(text("vi")),
+    ]);
+    t.app
+        .set_provider_factory(Arc::new(FakeFactory(fake.clone())));
+    t.app.set_ai_env_key(Some("test-key".into()));
+    t.pick_connection();
+    t.type_str("select name from customers");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the result", TIMEOUT, |a| TestApp::result_rows(a) == 2);
+    alt5(&mut t);
+    ask(&mut t, "por que dois?");
+    t.pump_until("the answer", TIMEOUT, done);
+    let out = &results_sent(&fake, 1)[0];
+    assert!(!out.is_error, "{out:?}");
+    assert_eq!(
+        out.content,
+        "statement under cursor:\nselect name from customers\n\
+         last executed:\nselect name from customers\ncolumns: name\nrows: 2\n"
+    );
+}
+
+#[test]
+fn open_in_console_copies_the_sql() {
+    let sql = "select count(*) from pedidos";
+    let (mut t, _fake) = pedidos_app(
+        3,
+        vec![
+            FakeStep::Reply(call("c1", "run_sql", json!({ "sql": sql }))),
+            FakeStep::Reply(text("três")),
+        ],
+        |_| {},
+    );
+    ask(&mut t, "conte");
+    t.pump_until("the answer", TIMEOUT, done);
+    let tabs = t.app.tabs().len();
+    t.plain(KeyCode::Up);
+    t.plain(KeyCode::Char('o'));
+    assert_eq!(t.app.tabs().len(), tabs + 1);
+    let tab = t.app.tabs().active();
+    assert_eq!(tab.buffer.text(), sql);
+    assert_eq!(tab.connection_id.as_deref(), Some("c1"));
+    // Not run: no session, no result.
+    assert!(tab.session.is_none());
+    assert!(tab.results.current().is_none());
+    assert_eq!(t.app.focus(), Focus::Editor);
 }

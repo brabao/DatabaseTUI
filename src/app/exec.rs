@@ -366,7 +366,7 @@ impl App {
     }
 
     /// Sends a history entry that is final as it is to the writer task.
-    fn record(&mut self, e: NewEntry) {
+    pub(super) fn record(&mut self, e: NewEntry) {
         self.send_history(HistoryCommand::Append {
             key: None,
             entry: e,
@@ -579,9 +579,9 @@ impl App {
         self.copy_text(sql);
     }
 
-    /// Routes a worker event to the metadata worker or the tab that owns
-    /// it. The answer to a Commit/Rollback may end the app (a quit that
-    /// waited for it).
+    /// Routes a worker event to the metadata worker, the AI conversation
+    /// (its agent session) or the tab that owns it. The answer to a
+    /// Commit/Rollback may end the app (a quit that waited for it).
     pub(super) fn on_session(&mut self, id: SessionId, ev: SessionEvent) -> Control {
         if let SessionEvent::Connecting {
             stage: ConnectStage::Warnings(warnings),
@@ -602,6 +602,14 @@ impl App {
             self.on_meta_event(&key, ev);
             // An open list takes what arrived, or one waiting for it opens.
             self.completion_metadata_arrived();
+            return Control::Continue;
+        }
+        if let Some(conn) = self.ai_session_connection(id) {
+            if let Some(v) = &version {
+                self.password_verified(&conn);
+                self.server_warnings(&conn, v);
+            }
+            self.on_ai_session(id, ev);
             return Control::Continue;
         }
         let Some(tab) = self.tabs.by_session(id) else {
@@ -733,7 +741,8 @@ impl App {
             None => self
                 .tabs
                 .by_session(id)
-                .and_then(|t| t.connection_id.clone()),
+                .and_then(|t| t.connection_id.clone())
+                .or_else(|| self.ai_session_connection(id)),
         };
         let host = conn
             .as_deref()
