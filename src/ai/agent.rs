@@ -101,8 +101,11 @@ pub struct TurnSpec {
     pub max_steps: usize,
 }
 
-/// Runs the agent loop for one question on `rt`. Dropping or aborting the
-/// returned handle stops it without further events.
+/// Runs the agent loop for one question on `rt`. Only
+/// [`JoinHandle::abort`] stops the task: dropping the handle detaches it and
+/// the loop keeps asking the provider. Events already queued in `events`
+/// before an abort are still delivered, so the app must ignore events of
+/// conversations (or questions) it no longer waits for.
 pub fn spawn_turn(
     rt: &Handle,
     id: ConversationId,
