@@ -1,0 +1,5 @@
+language = "en"
+
+[theme]
+name = "light"
+colors = "truecolor"

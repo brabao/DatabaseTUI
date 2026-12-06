@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# Records the VHS demos of demos/*.tape into docs/media/ (GIF, PNG) and
+# site/public/media/ (WebM, MP4). See demos/README.md.
+# Usage: scripts/demos.sh [name…]   (no names: every demo)
+#
+# Each tape runs databasetui in a fresh demo home, a copy of demos/home at
+# /tmp/demo (DEMO_HOME overrides it; paths show in the recordings) that
+# DATABASETUI_HOME and HOME point at, so nothing of the real user is read or
+# written. A tape with `# needs: pg18` or `# needs: ssh` gets the `pg18` and
+# `ssh-bastion` services of compose.yaml, seeded with demos/seed/postgres.sql;
+# the services this script started are taken down at the end.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+root=$PWD
+
+for tool in vhs ttyd ffmpeg python3; do
+  command -v "$tool" >/dev/null || { echo "error: $tool not found (see demos/README.md)" >&2; exit 1; }
+done
+
+names=("$@")
+if [ ${#names[@]} -eq 0 ]; then
+  for tape in demos/*.tape; do names+=("$(basename "$tape" .tape)"); done
+fi
+tapes=()
+for name in "${names[@]}"; do
+  [ -f "demos/$name.tape" ] || { echo "error: no demos/$name.tape" >&2; exit 2; }
+  tapes+=("demos/$name.tape")
+done
+
+vhs validate "${tapes[@]}" >/dev/null
+cargo build --release
+mkdir -p docs/media site/public/media
+
+home=${DEMO_HOME:-/tmp/demo}
+marker=.databasetui-demo-home
+if [ -e "$home" ] && [ ! -e "$home/$marker" ]; then
+  echo "error: $home exists and is not a demo home; set DEMO_HOME" >&2
+  exit 1
+fi
+
+work=$(mktemp -d)
+started=()
+cleanup() {
+  if [ ${#started[@]} -gt 0 ]; then
+    docker compose down "${started[@]}" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$work" "$home"
+}
+trap cleanup EXIT
+
+if grep -qE '^# needs: (pg18|ssh)' "${tapes[@]}"; then
+  running=$(docker compose ps --status running --services)
+  for service in pg18 ssh-bastion; do
+    grep -qx "$service" <<<"$running" || started+=("$service")
+  done
+  docker compose up -d --wait pg18 ssh-bastion
+  docker compose exec -T pg18 psql -q -v ON_ERROR_STOP=1 -U dbtui dbtui <demos/seed/postgres.sql
+fi
+
+# `databasetui` on the tapes' PATH: the release binary behind demos/keys.py
+# (the keys VHS cannot type: function keys, mouse), with HOME at the demo home
+# and none of the user's SSH agent, desktop session or locale.
+mkdir -p "$work/bin"
+{
+  echo '#!/bin/sh'
+  echo 'export HOME="$DATABASETUI_HOME" USER=demo LOGNAME=demo LANG=C.UTF-8'
+  echo 'unset SSH_AUTH_SOCK DBUS_SESSION_BUS_ADDRESS DISPLAY WAYLAND_DISPLAY LC_ALL'
+  echo 'unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_RUNTIME_DIR'
+  echo "exec python3 '$root/demos/keys.py' '$root/target/release/databasetui' \"\$@\""
+} >"$work/bin/databasetui"
+chmod +x "$work/bin/databasetui"
+
+for name in "${names[@]}"; do
+  rm -rf "$home"
+  cp -R demos/home "$home"
+  touch "$home/$marker"
+  sed "s|@DEMO@|$home|g" demos/home/config/connections.toml >"$home/config/connections.toml"
+  scripts/demo-db.sh "$home/shop.db" >/dev/null
+  chmod 700 "$home/.ssh"
+  chmod 600 "$home/.ssh/config"
+  install -m 600 tests/fixtures/ssh/id_ed25519 "$home/.ssh/id_ed25519"
+  echo "recording $name"
+  PATH="$work/bin:$PATH" DATABASETUI_HOME="$home" COLORTERM=truecolor vhs "demos/$name.tape"
+  # The still to 256 colors (a terminal screen has fewer): less than half the size.
+  ffmpeg -loglevel error -y -i "docs/media/$name.png" -frames:v 1 \
+    -vf 'split[a][b];[a]palettegen=max_colors=256:stats_mode=single[p];[b][p]paletteuse=dither=none' \
+    "$work/still.png"
+  mv "$work/still.png" "docs/media/$name.png"
+done

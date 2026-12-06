@@ -1,0 +1,9 @@
+language = "en"
+
+[theme]
+name = "dark"
+colors = "truecolor"
+accent = "#e06c9f"
+border_focused = "#e06c9f"
+keyword = "#ff9e64"
+identifier = "#9ece6a"
