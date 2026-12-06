@@ -64,4 +64,9 @@ Task 9: implemented 58288dc (DONE_WITH_CONCERNS: ssh demo recorded with local Ub
 Task 9: complete (commits 7828364..58288dc, review clean)
 Ruling: ssh-tunnel demo recorded against local stand-in bastion is accepted — script targets real compose ssh-bastion; Alpine CDN is blocked here; demos.yml can re-record on GitHub — cost if wrong: one re-recording.
 Task 9: minor (deferred): demos README note on seed dropping schema shop; compose --status floor; wall-clock visible in output/mouse demos
-Task 10: dispatched (base 58288dc, opus) — stops at mockup for user approval
+Task 10: dispatched (base c9875cd, opus) — stops at mockup for user approval (re-dispatched after worker restart)
+Task 10: implemented 4e1b8ba (DONE_WITH_CONCERNS: Node >=22.18; extras: Rust badge, tilt animation, point tiles; SiteHeader mobile change)
+Task 10: review Approved; awaiting user approval of mockup (step 5)
+Task 10: minor (deferred → Task 11): DemoVideo should render controls until playback starts (play() rejected/no-JS); check overview hero webm/mp4 in check-features; Task 11 must remove the ssh-tunnel-only filter so tiles link to /#id
+Task 10: complete (commits c9875cd..4e1b8ba, review clean; user approved mockup as is, incl. extras)
+Task 11: dispatched (base 4e1b8ba, opus)
