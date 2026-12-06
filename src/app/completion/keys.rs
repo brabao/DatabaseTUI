@@ -356,8 +356,9 @@ impl App {
     }
 
     /// When [`App::poll_timers`] next has something to do: the list's
-    /// auto-open, or the end of its "no suggestions" line. The main loop
-    /// waits no longer than that for an event.
+    /// auto-open, the end of its "no suggestions" line, or an agent's
+    /// statement time limit. The main loop waits no longer than that for
+    /// an event.
     pub fn next_wakeup(&self) -> Option<Instant> {
         let tab = self.tabs.active();
         let empty = tab
@@ -365,14 +366,20 @@ impl App {
             .as_ref()
             .filter(|l| l.items.is_empty() && l.status != MetaStatus::Loading)
             .and_then(|l| l.empty_until);
-        tab.completion_due.into_iter().chain(empty).min()
+        tab.completion_due
+            .into_iter()
+            .chain(empty)
+            .chain(self.ai_next_wakeup())
+            .min()
     }
 
-    /// Runs what is due at `now`: the "no suggestions" line goes away, and
-    /// the list opens by itself once the delay after the last key typed
-    /// is over (when there is something to show). The main loop calls it
-    /// with every tick; tests pass the instant.
+    /// Runs what is due at `now`: the "no suggestions" line goes away, the
+    /// list opens by itself once the delay after the last key typed is
+    /// over (when there is something to show), and the agent's statements
+    /// past their time limit are cancelled. The main loop calls it with
+    /// every tick; tests pass the instant.
     pub fn poll_timers(&mut self, now: Instant) {
+        self.ai_poll_timers(now);
         let tab = self.tabs.active_mut();
         let empty_over = tab.completion.as_ref().is_some_and(|l| {
             l.items.is_empty()
