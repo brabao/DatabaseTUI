@@ -422,6 +422,18 @@ pub enum Msg {
     AiSettingInvalid,
     /// A provider `kind` that is recognized but not supported yet; args `key`, `kind`.
     AiProviderUnsupported,
+    /// The provider rejected the API key.
+    AiErrorAuth,
+    /// The provider is rate limiting requests.
+    AiErrorRateLimited,
+    /// The provider is overloaded.
+    AiErrorOverloaded,
+    /// The provider rejected the request; arg `msg`.
+    AiErrorBadRequest,
+    /// Network failure talking to the provider; arg `msg`.
+    AiErrorNetwork,
+    /// The provider's reply was not understood; arg `msg`.
+    AiErrorProtocol,
     /// `[theme]` is not a table; arg `value`.
     ThemeNotATable,
     /// Unknown `[theme] name`; args `value`, `names`.
@@ -1570,6 +1582,22 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::AiProviderUnsupported) => {
             "{key} = {kind} ainda não é suportado; usando o tipo padrão"
         }
+        (Locale::En, Msg::AiErrorAuth) => "Invalid API key (the provider rejected it)",
+        (Locale::PtBr, Msg::AiErrorAuth) => "Chave de API inválida (o provedor a rejeitou)",
+        (Locale::En, Msg::AiErrorRateLimited) => "Rate limited by the provider; try again shortly",
+        (Locale::PtBr, Msg::AiErrorRateLimited) => {
+            "Limite de requisições do provedor atingido; tente novamente em instantes"
+        }
+        (Locale::En, Msg::AiErrorOverloaded) => "The provider is overloaded; try again shortly",
+        (Locale::PtBr, Msg::AiErrorOverloaded) => {
+            "O provedor está sobrecarregado; tente novamente em instantes"
+        }
+        (Locale::En, Msg::AiErrorBadRequest) => "The provider rejected the request: {msg}",
+        (Locale::PtBr, Msg::AiErrorBadRequest) => "O provedor rejeitou a requisição: {msg}",
+        (Locale::En, Msg::AiErrorNetwork) => "Network error talking to the provider: {msg}",
+        (Locale::PtBr, Msg::AiErrorNetwork) => "Erro de rede ao falar com o provedor: {msg}",
+        (Locale::En, Msg::AiErrorProtocol) => "Unexpected reply from the provider: {msg}",
+        (Locale::PtBr, Msg::AiErrorProtocol) => "Resposta inesperada do provedor: {msg}",
         (Locale::En, Msg::ThemeNotATable) => "[theme] must be a table, got {value}; using the defaults",
         (Locale::PtBr, Msg::ThemeNotATable) => {
             "[theme] deve ser uma tabela, veio {value}; usando os padrões"
