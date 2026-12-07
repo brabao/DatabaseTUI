@@ -1,0 +1,108 @@
+---
+title: AI agent
+description: Ask questions about your data in plain language; the agent explores the database and runs SQL for you, read-only or inside a transaction you decide on.
+---
+
+The AI tab is an agent that talks with you about the database of the editor tab you are in. It reads the structure, runs queries, compares the results and answers. Two uses guide it: answering questions about your data ("what was this month's revenue?") and investigating a result ("why did this sum come out as X and not Y?"). Everything it runs shows in the tab and in the Output history, and nothing it changes is final until you say so.
+
+The first version talks to the Anthropic API. Your questions, the structure of the database and the rows of the queries the agent runs leave your machine (see [What goes to the provider](#what-goes-to-the-provider)).
+
+## Set the API key
+
+The key comes from one of two places:
+
+- The `ANTHROPIC_API_KEY` environment variable. When it is set it wins, and a key saved in the dialog is not used while it exists.
+- The system keyring, under the id `ai-provider:anthropic`, like the passwords of connections. It is looked up the first time the AI tab is shown.
+
+To type a key, press `Ctrl+P` and run "AI: set the API key" (or send a question with no key: the dialog opens by itself and sends the question once the key is saved). `Enter` saves it, `Ctrl+D` deletes the saved key and `Esc` cancels. When the keyring is not available the key is kept in memory only, for the session, and the status bar says so.
+
+The key never appears in `config.toml`, in the history, in an error message or on the screen. A key the provider rejects shows an error with the key that opens the dialog again.
+
+## The AI tab
+
+`Alt+5` shows the AI tab in the bottom dock, focuses it and, pressed again with it focused, hides the panel (the same as `F3` and `F4` for Result and Output). The tab belongs to the editor tab you are in:
+
+- There is **one conversation per editor tab**, because the connection is chosen per tab (`F6`). Switching editor tabs switches the conversation. Closing the tab drops it.
+- Choosing another connection for the tab starts a new conversation.
+- Without a connection the tab says how to choose one; without a key, how to set it.
+- Conversations are not saved: quitting the app ends them.
+
+The header shows the connection, the model and the mode; after each answer a line under the transcript shows the tokens of the question. The transcript shows what you wrote, the agent's text (streamed as it arrives), a one-line summary of its reasoning, and **one line per tool call**: the SQL, the rows returned and the time, or the error.
+
+| Key | Action |
+|---|---|
+| `Alt+5` | Show, focus or hide the AI tab |
+| `Enter` | Send the question |
+| `Ctrl+N` | New conversation |
+| `Ctrl+L` | Switch between Read-only and Free mode |
+| `Space` | Expand or collapse the selected call |
+| `y` | Copy the selected call's SQL |
+| `o` | Open the selected call's SQL in a new console of the same connection |
+| `F9` | Cancel the answer in progress and the agent's running query |
+| `F7` / `F8` | Commit / roll back the agent's transaction (Free mode, AI tab focused) |
+
+Typing goes to the question line, so `Space`, `y` and `o` only act when a call is selected: with the line empty, `↑` selects the last call and `↑`/`↓` move between calls; `Esc` or typing a character goes back to the line. `PgUp`/`PgDn` scroll. "Set the API key" is only in the palette. All keys can be remapped in `[keys]` and `[keys.ai]` (see [Remapping keys](../customization/remapping-keys.md)) and are listed in [Shortcuts](../reference/shortcuts.md#ai-panel-focused).
+
+The agent runs outside the interface thread: the editor stays usable while it works, and a question can be cancelled with `F9` at any time (the conversation stays as it was up to there). `Ctrl+L` is refused while a question runs; `Ctrl+N` cancels it and starts over.
+
+Opening a call's SQL in a console (`o`) lets you run it yourself and see the full grid; the agent only sees the rows described [below](#limits-and-cost).
+
+## The two modes
+
+| | Read-only (default) | Free |
+|---|---|---|
+| The agent can | run queries | run any single statement except transaction control |
+| Changes | none can take effect | stay pending in a transaction until **you** commit or roll back |
+| Header | `● Read-only` | `● Free · transaction open (n changes)` |
+
+The mode is **never saved**: every new conversation and every start of the app begins in Read-only. Switching to Free does not ask anything; switching back to Read-only with a transaction open first asks to commit or roll back. The model is told about the change with a message in the conversation.
+
+### Read-only mode
+
+Two layers protect it, and the second one is the guarantee:
+
+1. **Before sending**, the statement guard accepts exactly one statement that starts with `SELECT`, `WITH` (without a data-changing statement inside), `VALUES`, `TABLE`, `SHOW`, `DESCRIBE`/`DESC` or `EXPLAIN`. It also refuses `SELECT … INTO OUTFILE`/`DUMPFILE` (which write a file on the server) and MySQL executable comments (`/*! … */`). The rest returns to the agent as an error saying the mode is Read-only.
+2. **The database refuses to write.** The agent has its own session, separate from the tab's:
+   - PostgreSQL: each command runs inside `BEGIN READ ONLY` … `ROLLBACK`.
+   - MySQL and MariaDB: each command runs inside `START TRANSACTION READ ONLY` … `ROLLBACK`, and only statements that return rows are sent (a first-word allowlist).
+   - SQLite: the file is opened read-only (an open mode, not a `PRAGMA` that the SQL itself could turn off).
+
+This protects your data and your schema. It does **not** cover what a read-only transaction does not stop: administrative functions that write nothing to a table (such as `pg_terminate_backend`) and extensions that open another connection (such as `dblink`). For a full guarantee, save a connection that logs in as a database user that only has `SELECT`, and use it for the agent.
+
+### Free mode
+
+- The agent's session is in manual transaction mode: the first command opens a transaction and everything stays in it. Nothing is final until **you** press `F7` (commit) or `F8` (roll back) with the AI tab focused (both are in the palette too). The agent cannot commit or roll back, and `BEGIN`, `COMMIT`, `ROLLBACK`, savepoints, `SET autocommit` and `SET TRANSACTION` are refused with an explanation.
+- The header shows `● Free · transaction open (n changes)` with the number of statements that wrote.
+- On PostgreSQL, statements that cannot run in a transaction (`VACUUM`, `CREATE INDEX CONCURRENTLY`, `CREATE DATABASE` and the like) are refused.
+- On MySQL and MariaDB, a statement that commits by itself (DDL such as `CREATE TABLE` or `ALTER TABLE`) pauses the agent and asks you first: it makes everything pending in the transaction final at once.
+- On a production connection, a destructive statement (see [Production safety](production-safety.md)) pauses the agent and asks you, as in the editor.
+- These two questions open a dialog (`Enter` approves, `Esc` declines; the agent is told if you decline) **only while the AI panel of that editor tab has focus**. Until then the panel says the agent is waiting for your confirmation, so a key meant for the editor never answers it.
+- Closing the editor tab, quitting, choosing another connection or database for the tab, editing or deleting the connection, starting a new conversation or going back to Read-only with the agent's transaction open asks to commit or roll back first, as it does for the editor's own transaction (see [Transactions](transactions.md#closing-with-a-transaction-open)).
+- If the transaction is lost without your decision (the statement timed out and was cancelled, the connection dropped, the server rolled it back), the status bar says so and the agent is told that it was rolled back. It is never ended silently.
+
+## What goes to the provider
+
+With the Anthropic provider, each question sends:
+
+- The **system prompt**: the role, the working rules, the engine and version, the current database, the schema search path and, when no more than 200 tables and views are cached, their names. Past that, the agent uses `list_tables`. It also holds the mode; a later change is sent as a message instead.
+- Your **questions** and the agent's own earlier messages, including the summary of its reasoning.
+- The **results of its tools**: schemas, tables and columns (from the metadata cache), and the rows of each `run_sql`, cut as described [below](#limits-and-cost). These are real rows of your database.
+- The **editor context**, only when the agent asks for it (`get_editor_context`): the statement under the cursor or the selection, and the last one run in the tab, with a summary of its result.
+
+The API key is sent as the request's credential and nowhere else. There is no masking of columns and no per-connection restriction: what the connection's user can read, the agent can send. The first time you ask a question on a connection, a notice names the provider and the model and asks to accept (`Enter`). The acceptance is saved with the connection as `ai_notice_accepted = true` in `connections.toml` and is not asked again; declining (`Esc`) sends nothing and keeps the text you typed.
+
+The agent's statements go to the Output history marked `[AI]`, with their results, like yours.
+
+## Limits and cost
+
+The `[ai.agent]` settings in `config.toml` bound what the agent does (see the [configuration reference](../reference/config.md#aiagent)):
+
+| Setting | Default | What it limits |
+|---|---|---|
+| `max_rows` | `200` (1 to 5000) | Rows of a result sent to the model. When there are more, it is told how many came and that there are more, and the statement is stopped |
+| `max_steps` | `30` (1 to 200) | Tool calls per question. At the limit the agent stops and the tab says so; ask again to go on |
+| `query_timeout` | `60` (1 to 3600) | Seconds per command. At the limit the statement is cancelled on the server and the agent gets an error |
+
+A result sent to the model also has fixed limits: at most 32 KB of text, and each cell cut at 500 characters. Binary values go as `<N bytes>`. Database errors go back to the agent as errors it can read and fix.
+
+The provider and model are in `[ai]` and `[ai.providers.<name>]`: by default `claude-opus-5-5` with the `high` effort. The tokens of each question (in, out and read from the cache) show after the answer; there is no conversion to money, because prices change. A long investigation with many calls costs more: use "new conversation" (`Ctrl+N`) when you change subject, and a lower `effort` or `max_steps` to spend less.

@@ -7,7 +7,7 @@ description: Where databasetui keeps its settings, connections, workspace, histo
 |---|---|
 | `~/.config/databasetui/config.toml` | settings (`language`, `clipboard`, `keymap`, `connect_timeout_secs`, `[editor]`, `[completion]`, `[format]`, `[theme]`, `[keys]`, `mouse`) |
 | `~/.config/databasetui/snippets.toml` | your snippets (optional; see [Autocomplete and snippets](../guides/autocomplete-snippets.md)) |
-| `~/.config/databasetui/connections.toml` | saved connections (see [Connections](../guides/connections.md#passwords); never contains passwords; those go to the system keyring) |
+| `~/.config/databasetui/connections.toml` | saved connections (see [Connections](../guides/connections.md#passwords); never contains passwords; those go to the system keyring; `ai_notice_accepted = true` marks a connection whose [AI notice](../guides/ai-agent.md#what-goes-to-the-provider) was accepted) |
 | `~/.local/share/databasetui/workspace/` | your SQL files (see the [Editor](../guides/editor.md); and their `.editorconfig`) |
 | `~/.local/share/databasetui/history.sqlite` | execution history (see [Output and history](../guides/output-history.md)) with the database and error position of each entry (mode 0600, last 5,000 entries) |
 | `~/.local/share/databasetui/session.toml` | open tabs, connections and databases, cursors and panels (mode 0600) |
@@ -19,6 +19,8 @@ The paths above are the Linux ones (`$XDG_CONFIG_HOME` and `$XDG_DATA_HOME` move
 macOS both folders are `~/Library/Application Support/databasetui` (config files and data
 side by side); on Windows they are `%APPDATA%\databasetui\config` and `\data`. `databasetui --help` prints
 the folders in use.
+
+The system keyring also holds the [AI agent's](../guides/ai-agent.md#set-the-api-key) API key, under the id `ai-provider:anthropic` (the `ANTHROPIC_API_KEY` environment variable wins over it). Conversations with the agent are not saved.
 
 Set `DATABASETUI_HOME=<dir>` to use `<dir>/config` and `<dir>/data` instead.
 

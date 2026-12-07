@@ -26,6 +26,7 @@ era `dbtui`; para continuar digitando o nome curto, `alias dbtui=databasetui`).
 - EXPLAIN: o plano de um statement como árvore, com `EXPLAIN ANALYZE` que sempre desfaz; veja [EXPLAIN](guides/explain.md).
 - Formatar SQL: reorganiza o arquivo ou as linhas selecionadas, mudando só espaços e a caixa das palavras-chave; veja [Formatar SQL](guides/format-sql.md).
 - Saída e sessão: histórico de execução, e abas, conexões e cursores que voltam ao reabrir o app; veja [Saída e histórico](guides/output-history.md).
+- Agente de IA: pergunte sobre os seus dados em linguagem natural; ele explora o banco e roda SQL só leitura, ou numa transação que só você confirma; veja [Agente de IA](guides/ai-agent.md).
 - Modo vim: um teclado vim opcional para o editor e navegação vim nos painéis; veja [Modo vim](guides/vim-mode.md).
 - Mouse: cliques, cliques duplos, arrastos e a roda nos painéis e no editor; veja [Mouse](guides/mouse.md).
 - Tema: um tema truecolor com alternativa de 256 cores, um tema claro e cores próprias; veja [Tema](customization/theme.md).

@@ -88,7 +88,7 @@ seus); a paleta de 256 cores usa índices próprios.
 
 ## `[ai]`
 
-O provedor da aba IA e os limites do agente (veja o guia da IA). A chave de API nunca fica no
+O provedor da aba IA e os limites do agente (veja o [guia do agente de IA](../guides/ai-agent.md)). A chave de API nunca fica no
 arquivo: vem de `ANTHROPIC_API_KEY` ou do chaveiro do sistema. Um valor inválido gera um aviso e
 fica com o padrão.
 

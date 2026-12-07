@@ -39,6 +39,7 @@ Also available in: [Português (Brasil)](docs/README.pt-BR.md).
 - **EXPLAIN:** the plan of a statement as a tree, with `EXPLAIN ANALYZE` that always rolls back. [EXPLAIN](docs/en/guides/explain.md)
 - **Format SQL:** lays out the file or the selected lines, changing only whitespace and keyword case. [Format SQL](docs/en/guides/format-sql.md)
 - **Output and session:** execution history, and tabs, connections and cursors that come back when you reopen the app. [Output and history](docs/en/guides/output-history.md)
+- **AI agent:** ask about your data in plain language; the agent explores the database and runs SQL read-only, or in a transaction only you commit. [AI agent](docs/en/guides/ai-agent.md)
 - **Vim mode and mouse:** an optional vim keymap for the editor, with vim navigation in the panels; clicks, drags and the wheel in the panels and the editor. [Vim mode](docs/en/guides/vim-mode.md), [Mouse](docs/en/guides/mouse.md)
 - **Customization:** dark and light themes with your own colors, remappable keys, English and Brazilian Portuguese. [Theme](docs/en/customization/theme.md), [Remapping keys](docs/en/customization/remapping-keys.md), [Language](docs/en/customization/language.md)
 
@@ -90,6 +91,7 @@ this README, so read the pages there.
 - [EXPLAIN](docs/en/guides/explain.md) — query plans as a tree, and `EXPLAIN ANALYZE` that rolls back.
 - [Format SQL](docs/en/guides/format-sql.md) — lay out SQL without changing what it means.
 - [Output and history](docs/en/guides/output-history.md) — every run recorded, with row counts, filters and search.
+- [AI agent](docs/en/guides/ai-agent.md) — the AI tab: the API key, Read-only and Free modes, what goes to the provider and the limits.
 - [Vim mode](docs/en/guides/vim-mode.md) — the vim keymap and what it supports.
 - [Mouse](docs/en/guides/mouse.md) — what the mouse does in the panels and the editor.
 

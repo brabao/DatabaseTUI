@@ -88,7 +88,7 @@ from 0 to 255 (a palette index). The defaults below are the truecolor values of 
 
 ## `[ai]`
 
-The AI tab's provider and the limits of the agent (see the AI guide). The API key is never in the
+The AI tab's provider and the limits of the agent (see the [AI agent guide](../guides/ai-agent.md)). The API key is never in the
 file: it comes from `ANTHROPIC_API_KEY` or the system keyring. A bad value shows a warning and
 keeps its default.
 

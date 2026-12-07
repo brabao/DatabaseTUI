@@ -327,6 +327,55 @@ export const features: Feature[] = [
     },
   },
   {
+    id: 'ai-agent',
+    docs: 'guides/ai-agent',
+    title: { en: 'AI agent', 'pt-br': 'Agente de IA' },
+    tagline: {
+      en: 'Ask about your data in plain language; `Alt+5` opens the AI tab.',
+      'pt-br': 'Pergunte sobre os seus dados em linguagem natural; `Alt+5` abre a aba IA.',
+    },
+    body: {
+      en: 'The agent reads the structure, runs queries on its own session and answers, showing every statement it ran. Read-only mode is enforced by the database; Free mode keeps its writes in a transaction that only you commit (`F7`) or roll back (`F8`).',
+      'pt-br':
+        'O agente lê a estrutura, roda consultas numa sessão própria e responde, mostrando cada comando que executou. O modo Leitura é garantido pelo banco; o modo Livre mantém as escritas numa transação que só você confirma (`F7`) ou desfaz (`F8`).',
+    },
+    points: {
+      en: [
+        'The API key comes from `ANTHROPIC_API_KEY` or the system keyring, never from a file',
+        'One conversation per editor tab; its statements go to the Output history marked `[AI]`',
+        'Rows sent to the model are capped by `max_rows`; a notice about what leaves your machine is accepted once per connection',
+        'Use a database user that only has `SELECT` for a full guarantee',
+      ],
+      'pt-br': [
+        'A chave de API vem de `ANTHROPIC_API_KEY` ou do chaveiro do sistema, nunca de um arquivo',
+        'Uma conversa por aba do editor; os comandos dela entram no histórico da Saída marcados com `[IA]`',
+        'As linhas enviadas ao modelo são limitadas por `max_rows`; um aviso sobre o que sai da sua máquina é aceito uma vez por conexão',
+        'Use um usuário de banco que só tenha `SELECT` para uma garantia total',
+      ],
+    },
+    snippet: {
+      title: '~/.config/databasetui/config.toml',
+      code: {
+        en: `[ai.providers.anthropic]
+model  = "claude-opus-5-5"
+effort = "high"        # low | medium | high | xhigh | max
+
+[ai.agent]
+max_rows      = 200    # rows of a result sent to the model
+max_steps     = 30     # tool calls per question
+query_timeout = 60     # seconds per command`,
+        'pt-br': `[ai.providers.anthropic]
+model  = "claude-opus-5-5"
+effort = "high"        # low | medium | high | xhigh | max
+
+[ai.agent]
+max_rows      = 200    # linhas de um resultado enviadas ao modelo
+max_steps     = 30     # chamadas de ferramenta por pergunta
+query_timeout = 60     # segundos por comando`,
+      },
+    },
+  },
+  {
     id: 'export',
     demo: 'export',
     docs: 'guides/results',
