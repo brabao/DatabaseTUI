@@ -62,7 +62,8 @@ impl App {
             let hit = (1, width(&text), ButtonId::Action(Action::ChooseConnection));
             let spans = vec![
                 Span::raw(" "),
-                Span::styled(text, Style::default().fg(theme.dim)),
+                // A button that can act: the usual button color.
+                Span::styled(text, Style::default().fg(theme.text)),
                 Span::raw(" "),
             ];
             return Some((spans, vec![hit]));

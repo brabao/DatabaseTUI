@@ -1991,9 +1991,10 @@ impl Widget for ModalView<'_> {
             }
             .draw(buf, x, y, max, None);
             if let Some(c) = self.close_rect(area) {
+                // A button that can act: the usual button color.
                 buf[(c.x, c.y)]
                     .set_symbol("×")
-                    .set_style(Style::default().fg(t.dim));
+                    .set_style(Style::default().fg(t.text));
             }
         }
         let text = Style::default().fg(t.text);
@@ -4778,9 +4779,19 @@ mod tests {
         let text = screen_text(&render_term(&m, 80, 24));
         assert!(text.contains(tr(Msg::ConfirmHint)), "{text}");
         assert!(!text.contains('×'), "{text}");
-        let text = screen_text(&with_buttons(&m));
+        let term = with_buttons(&m);
+        let text = screen_text(&term);
         assert!(!text.contains(tr(Msg::ConfirmHint)), "{text}");
         assert!(text.contains('×'), "{text}");
+        // The close mark can act: it is drawn as a button, not dim.
+        let cell = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .find(|c| c.symbol() == "×")
+            .expect("the close mark");
+        assert_eq!(cell.fg, Theme::default().text);
     }
 
     #[test]

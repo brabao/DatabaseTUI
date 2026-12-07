@@ -1261,12 +1261,13 @@ impl App {
             Action::ToggleKeymap => self.toggle_keymap(),
             Action::ToggleButtons => {
                 self.buttons = !self.buttons;
-                let msg = if self.buttons {
-                    Msg::ButtonsOn
-                } else {
-                    Msg::ButtonsOff
+                // Without the mouse there is nothing to click: say so.
+                let (msg, level) = match (self.buttons, self.mouse_enabled) {
+                    (true, true) => (Msg::ButtonsOn, MessageLevel::Info),
+                    (true, false) => (Msg::ButtonsNeedMouse, MessageLevel::Warning),
+                    (false, _) => (Msg::ButtonsOff, MessageLevel::Info),
                 };
-                self.set_status(tr(msg), MessageLevel::Info);
+                self.set_status(tr(msg), level);
             }
             Action::ToggleTxMode => self.toggle_tx_mode(),
             Action::ReloadSnippets => self.reload_snippets(),
