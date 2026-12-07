@@ -7,6 +7,7 @@ use jiff::Timestamp;
 
 use super::{AgentSession, Answer, Called, PendingCall, PendingKind, RunEnd, SqlRun};
 use crate::ai::agent::ToolReply;
+use crate::ai::conversation::CallNote;
 use crate::ai::guard::{self, AgentMode, Verdict};
 use crate::ai::tools::{self, Limits};
 use crate::app::App;
@@ -122,7 +123,7 @@ impl App {
             .map(|(t, _)| *t)
             .collect();
         for tab_id in tabs {
-            self.ai_session_lost(tab_id, "the connection was changed".to_string());
+            self.ai_session_lost(tab_id, CallNote::ConnectionChanged);
         }
     }
 
@@ -210,15 +211,11 @@ impl App {
         };
         let mode = self.ai.convs.get(&tab_id).map(|c| c.conv.mode);
         let (Some(cfg), Some(mode)) = (self.ai_connection(tab_id), mode) else {
-            return call.answer(
-                self,
-                tab_id,
-                Answer::failed("the editor tab has no connection"),
-            );
+            return call.answer(self, tab_id, Answer::failed(CallNote::NoConnection));
         };
         let dialect = Dialect::for_kind(cfg.kind);
         let kind = match guard::check(&sql, dialect, mode, cfg.production) {
-            Err(r) => return call.answer(self, tab_id, Answer::refused(r.message())),
+            Err(r) => return call.answer(self, tab_id, Answer::refused(CallNote::Rejected(r))),
             Ok(Verdict::Run) => return self.ai_exec_sql(tab_id, call, sql, false),
             Ok(Verdict::ConfirmImplicitCommit) => AiConfirmKind::ImplicitCommit,
             Ok(Verdict::ConfirmDestructive(reason)) => AiConfirmKind::Destructive(reason),
@@ -238,14 +235,10 @@ impl App {
         implicit_commit: bool,
     ) {
         let Some(cfg) = self.ai_connection(tab_id) else {
-            return call.answer(
-                self,
-                tab_id,
-                Answer::failed("the editor tab has no connection"),
-            );
+            return call.answer(self, tab_id, Answer::failed(CallNote::NoConnection));
         };
         let Some(handle) = self.ai_session(tab_id, &cfg) else {
-            return call.answer(self, tab_id, Answer::failed("no database session"));
+            return call.answer(self, tab_id, Answer::failed(CallNote::NoSession));
         };
         if let Some(s) = self.ai_session_mut(tab_id) {
             s.implicit_commit = implicit_commit;
@@ -304,11 +297,15 @@ impl App {
                     s.connected_db = database;
                 }
             }
-            SessionEvent::ConnectFailed(e) => self.ai_session_lost(tab_id, e.localized()),
-            SessionEvent::Disconnected { error, tx_lost } => {
-                self.ai_session_lost_with(tab_id, error.localized(), tx_lost);
+            SessionEvent::ConnectFailed(e) => {
+                self.ai_session_lost(tab_id, CallNote::Db(e.localized()))
             }
-            SessionEvent::WorkerDied { message } => self.ai_session_lost(tab_id, message),
+            SessionEvent::Disconnected { error, tx_lost } => {
+                self.ai_session_lost_with(tab_id, CallNote::Db(error.localized()), tx_lost);
+            }
+            SessionEvent::WorkerDied { message } => {
+                self.ai_session_lost(tab_id, CallNote::Db(message))
+            }
             SessionEvent::Columns { run_id, columns } => {
                 if let Some(run) = self.ai_run_mut(tab_id, run_id) {
                     run.has_result = true;
@@ -354,8 +351,8 @@ impl App {
                     .and_then(|s| s.pending.as_ref())
                     .is_some_and(|p| matches!(&p.kind, PendingKind::Sql(r) if r.timed_out));
                 if timed_out {
-                    let msg = format!("{} ({})", self.ai_timeout_text(), error.localized());
-                    self.ai_session_lost(tab_id, msg);
+                    let note = self.ai_timeout(Some(error.localized()));
+                    self.ai_session_lost(tab_id, note);
                 }
             }
             SessionEvent::TxState { state, .. } => {
@@ -408,25 +405,26 @@ impl App {
         }
     }
 
-    /// What a statement that ran past `query_timeout` answers.
-    fn ai_timeout_text(&self) -> String {
-        format!(
-            "query timed out after {} s",
-            self.ai.settings.agent.query_timeout.as_secs()
-        )
+    /// What a statement that ran past `query_timeout` answers; `detail`:
+    /// what failed after it, if anything.
+    fn ai_timeout(&self, detail: Option<String>) -> CallNote {
+        CallNote::Timeout {
+            secs: self.ai.settings.agent.query_timeout.as_secs(),
+            detail,
+        }
     }
 
     /// The agent's session of tab `tab_id` is gone (`msg` says why): the
     /// call waiting for it fails, and the next one opens another.
-    pub(super) fn ai_session_lost(&mut self, tab_id: u64, msg: String) {
-        self.ai_session_lost_with(tab_id, msg, false);
+    pub(super) fn ai_session_lost(&mut self, tab_id: u64, note: CallNote) {
+        self.ai_session_lost_with(tab_id, note, false);
     }
 
     /// [`App::ai_session_lost`], when the worker may have said a
     /// transaction was open (`worker_tx_lost`). A Free-mode transaction
     /// that goes with the session is never lost silently: the status says
     /// so and the model is told ([`App::ai_tx_lost`]).
-    fn ai_session_lost_with(&mut self, tab_id: u64, msg: String, worker_tx_lost: bool) {
+    fn ai_session_lost_with(&mut self, tab_id: u64, note: CallNote, worker_tx_lost: bool) {
         let Some(c) = self.ai.convs.get_mut(&tab_id) else {
             return;
         };
@@ -448,12 +446,12 @@ impl App {
                 rows: None,
                 partial: false,
                 duration: p.since.elapsed(),
-                error: Some(msg.clone()),
+                error: Some(note.text(crate::i18n::locale())),
             };
             let entry = self.ai_entry(&conn_id, &s, run, end);
             self.record(entry);
         }
-        self.ai_reply_pending(tab_id, p, Answer::failed(msg));
+        self.ai_reply_pending(tab_id, p, Answer::failed(note));
     }
 
     /// Takes the call tab `tab_id`'s agent session waits for, with the
@@ -573,14 +571,14 @@ impl App {
             return;
         };
         let timed_out = run.timed_out && error == DbError::Cancelled;
-        let msg = if timed_out {
-            self.ai_timeout_text()
+        let note = if timed_out {
+            self.ai_timeout(None)
         } else {
-            error.localized()
+            CallNote::Db(error.localized())
         };
         if matches!(error, DbError::ConnectionLost(_)) {
             // The worker stops: the next call opens another session.
-            return self.ai_session_lost(tab_id, msg);
+            return self.ai_session_lost(tab_id, note);
         }
         let Some(p) = self.ai_take_pending(tab_id) else {
             return;
@@ -592,11 +590,11 @@ impl App {
                 rows: None,
                 partial: false,
                 duration: elapsed,
-                error: Some(msg.clone()),
+                error: Some(note.text(crate::i18n::locale())),
             };
             self.ai_record_run(tab_id, run, end);
         }
-        self.ai_reply_pending(tab_id, p, Answer::failed(msg));
+        self.ai_reply_pending(tab_id, p, Answer::failed(note));
     }
 
     /// Records statement `run` of tab `tab_id`'s agent session.
@@ -658,15 +656,14 @@ impl App {
             }
         }
         for (tab_id, sql) in give_up {
-            let msg = if sql {
-                self.ai_timeout_text()
+            let note = if sql {
+                self.ai_timeout(None)
             } else {
-                format!(
-                    "loading the structure timed out after {} s",
-                    timeout.as_secs()
-                )
+                CallNote::StructureTimeout {
+                    secs: timeout.as_secs(),
+                }
             };
-            self.ai_session_lost(tab_id, msg);
+            self.ai_session_lost(tab_id, note);
         }
     }
 }

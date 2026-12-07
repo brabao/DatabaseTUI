@@ -526,6 +526,43 @@ pub enum Msg {
     AiTokens,
     /// Rows a call returned; arg `n`.
     AiCallRows,
+    /// A call the user declined.
+    AiCallDeclined,
+    /// A call the user cancelled.
+    AiCallCancelled,
+    /// A statement past `query_timeout`; arg `secs`.
+    AiCallTimeout,
+    /// A structure load past `query_timeout`; arg `secs`.
+    AiCallStructureTimeout,
+    /// A schema the agent asked for does not exist; arg `name`.
+    AiCallNoSchema,
+    /// A table the agent asked for does not exist; arg `name`.
+    AiCallNoTable,
+    /// A call while the editor tab has no connection.
+    AiCallNoConnection,
+    /// A call that could not get a database session.
+    AiCallNoSession,
+    /// A call whose connection was edited or deleted meanwhile.
+    AiCallConnectionChanged,
+    /// A tool call the model sent malformed.
+    AiCallBadCall,
+    /// Guard refusal: no statement.
+    AiRejectEmpty,
+    /// Guard refusal: more than one statement.
+    AiRejectSeveral,
+    /// Guard refusal: not a query, in Read-only mode.
+    AiRejectNotReadOnly,
+    /// Guard refusal: `INTO OUTFILE` / `INTO DUMPFILE`.
+    AiRejectIntoOutfile,
+    /// Guard refusal: a MySQL executable comment.
+    AiRejectExecutableComment,
+    /// Guard refusal: transaction control.
+    AiRejectTxControl,
+    /// Guard refusal: cannot run inside a transaction.
+    AiRejectOutsideTransaction,
+    /// Guard refusal: changes `sql_mode`, `standard_conforming_strings`,
+    /// the client character set or `autocommit`.
+    AiRejectSessionSetting,
     /// No call selected for a call action.
     AiNoCallSelected,
     /// The selected call is not SQL.
@@ -1848,6 +1885,56 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::AiTokens) => "tokens {input} entrada · {output} saída · {cache} cache",
         (Locale::En, Msg::AiCallRows) => "{n} rows",
         (Locale::PtBr, Msg::AiCallRows) => "{n} lin",
+        (Locale::En, Msg::AiCallDeclined) => "you declined it",
+        (Locale::PtBr, Msg::AiCallDeclined) => "você recusou",
+        (Locale::En, Msg::AiCallCancelled) => "cancelled",
+        (Locale::PtBr, Msg::AiCallCancelled) => "cancelada",
+        (Locale::En, Msg::AiCallTimeout) => "timed out after {secs} s",
+        (Locale::PtBr, Msg::AiCallTimeout) => "tempo esgotado após {secs} s",
+        (Locale::En, Msg::AiCallStructureTimeout) => {
+            "loading the structure timed out after {secs} s"
+        }
+        (Locale::PtBr, Msg::AiCallStructureTimeout) => {
+            "tempo esgotado carregando a estrutura após {secs} s"
+        }
+        (Locale::En, Msg::AiCallNoSchema) => "no schema {name}",
+        (Locale::PtBr, Msg::AiCallNoSchema) => "schema {name} não existe",
+        (Locale::En, Msg::AiCallNoTable) => "no table {name}",
+        (Locale::PtBr, Msg::AiCallNoTable) => "tabela {name} não existe",
+        (Locale::En, Msg::AiCallNoConnection) => "the editor tab has no connection",
+        (Locale::PtBr, Msg::AiCallNoConnection) => "a aba do editor não tem conexão",
+        (Locale::En, Msg::AiCallNoSession) => "no database session",
+        (Locale::PtBr, Msg::AiCallNoSession) => "sem sessão com o banco",
+        (Locale::En, Msg::AiCallConnectionChanged) => "the connection was changed",
+        (Locale::PtBr, Msg::AiCallConnectionChanged) => "a conexão foi alterada",
+        (Locale::En, Msg::AiCallBadCall) => "invalid tool call",
+        (Locale::PtBr, Msg::AiCallBadCall) => "chamada de ferramenta inválida",
+        (Locale::En, Msg::AiRejectEmpty) => "refused: no statement",
+        (Locale::PtBr, Msg::AiRejectEmpty) => "recusada: nenhum comando",
+        (Locale::En, Msg::AiRejectSeveral) => "refused: more than one statement",
+        (Locale::PtBr, Msg::AiRejectSeveral) => "recusada: mais de um comando",
+        (Locale::En, Msg::AiRejectNotReadOnly) => "refused: not a query (Read-only mode)",
+        (Locale::PtBr, Msg::AiRejectNotReadOnly) => "recusada: não é consulta (modo Leitura)",
+        (Locale::En, Msg::AiRejectIntoOutfile) => "refused: INTO OUTFILE/DUMPFILE",
+        (Locale::PtBr, Msg::AiRejectIntoOutfile) => "recusada: INTO OUTFILE/DUMPFILE",
+        (Locale::En, Msg::AiRejectExecutableComment) => "refused: executable comment",
+        (Locale::PtBr, Msg::AiRejectExecutableComment) => "recusada: comentário executável",
+        (Locale::En, Msg::AiRejectTxControl) => "refused: transaction control is yours",
+        (Locale::PtBr, Msg::AiRejectTxControl) => "recusada: controle de transação é seu",
+        (Locale::En, Msg::AiRejectOutsideTransaction) => {
+            "refused: cannot run inside a transaction"
+        }
+        (Locale::PtBr, Msg::AiRejectOutsideTransaction) => {
+            "recusada: não roda dentro de transação"
+        }
+        (Locale::En, Msg::AiRejectSessionSetting) => {
+            "refused: changes a session setting (sql_mode, standard_conforming_strings, \
+             character set, autocommit)"
+        }
+        (Locale::PtBr, Msg::AiRejectSessionSetting) => {
+            "recusada: muda um ajuste da sessão (sql_mode, standard_conforming_strings, \
+             conjunto de caracteres, autocommit)"
+        }
         (Locale::En, Msg::AiNoCallSelected) => "Select a call first (↑ with the input empty)",
         (Locale::PtBr, Msg::AiNoCallSelected) => {
             "Selecione uma chamada primeiro (↑ com a entrada vazia)"

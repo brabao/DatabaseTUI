@@ -16,10 +16,10 @@ expression: "screen(panel(Some(&conv), None, &theme, locale), w, h)"
 │  1043 2                                                                      │
 │  1077 2                                                                      │
 │  1102 2                                                                      │
+│▸ DELETE FROM itens WHERE pedido_id = 1… · recusada: não é consulta (modo Lei…│
+│▸ describe_table(loja, itens_x) · tabela loja.itens_x não existe              │
 │agente: Três pedidos têm itens duplicados (ids 1043, 1077, 1102). O JOIN com  │
 │        `itens` conta cada um duas vezes: diferença de 2.440.                 │
-│                                                                              │
-│                                                                              │
 │                                                                              │
 │                                                                              │
 │                                                                              │
