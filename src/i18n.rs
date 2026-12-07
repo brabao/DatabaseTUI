@@ -1052,6 +1052,38 @@ pub enum Msg {
     BtnReload,
     /// Button: create a connection.
     BtnNewConnection,
+    /// Button: open the Copy as dialog.
+    BtnCopyAs,
+    /// Button: previous result or match.
+    BtnPrev,
+    /// Button: next result or match.
+    BtnNext,
+    /// Button: view the selected cell's whole value.
+    BtnViewValue,
+    /// Button: select every cell of the grid.
+    BtnSelectAll,
+    /// Button: switch the plan between tree and raw text.
+    BtnTreeText,
+    /// Button: show the details of the selected plan node.
+    BtnDetails,
+    /// Button: expand or collapse the selected node or call.
+    BtnExpand,
+    /// Button: copy the plan's raw text.
+    BtnCopyPlan,
+    /// Button: go to the error of the selected Output entry.
+    BtnGoToError,
+    /// Button: open the SQL in a new console.
+    BtnOpenInConsole,
+    /// Button: view the whole SQL of the selected entry.
+    BtnViewSql,
+    /// Button: copy the selected SQL.
+    BtnCopySql,
+    /// Button: start a new AI conversation.
+    BtnNewConversation,
+    /// Button: set the AI API key.
+    BtnApiKey,
+    /// Button: set the missing AI API key.
+    BtnSetKey,
     /// Action: commit the active tab's transaction.
     KeyCommit,
     /// Action: roll back the active tab's transaction.
@@ -2588,6 +2620,38 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::BtnReload) => "Recarregar",
         (Locale::En, Msg::BtnNewConnection) => "New connection",
         (Locale::PtBr, Msg::BtnNewConnection) => "Nova conexão",
+        (Locale::En, Msg::BtnCopyAs) => "Copy as",
+        (Locale::PtBr, Msg::BtnCopyAs) => "Copiar como",
+        (Locale::En, Msg::BtnPrev) => "Previous",
+        (Locale::PtBr, Msg::BtnPrev) => "Anterior",
+        (Locale::En, Msg::BtnNext) => "Next",
+        (Locale::PtBr, Msg::BtnNext) => "Próximo",
+        (Locale::En, Msg::BtnViewValue) => "View value",
+        (Locale::PtBr, Msg::BtnViewValue) => "Ver valor",
+        (Locale::En, Msg::BtnSelectAll) => "Select all",
+        (Locale::PtBr, Msg::BtnSelectAll) => "Selecionar tudo",
+        (Locale::En, Msg::BtnTreeText) => "Tree/Text",
+        (Locale::PtBr, Msg::BtnTreeText) => "Árvore/Texto",
+        (Locale::En, Msg::BtnDetails) => "Details",
+        (Locale::PtBr, Msg::BtnDetails) => "Detalhes",
+        (Locale::En, Msg::BtnExpand) => "Expand",
+        (Locale::PtBr, Msg::BtnExpand) => "Expandir",
+        (Locale::En, Msg::BtnCopyPlan) => "Copy plan",
+        (Locale::PtBr, Msg::BtnCopyPlan) => "Copiar plano",
+        (Locale::En, Msg::BtnGoToError) => "Go to error",
+        (Locale::PtBr, Msg::BtnGoToError) => "Ir ao erro",
+        (Locale::En, Msg::BtnOpenInConsole) => "Open in console",
+        (Locale::PtBr, Msg::BtnOpenInConsole) => "Abrir em console",
+        (Locale::En, Msg::BtnViewSql) => "View SQL",
+        (Locale::PtBr, Msg::BtnViewSql) => "Ver SQL",
+        (Locale::En, Msg::BtnCopySql) => "Copy SQL",
+        (Locale::PtBr, Msg::BtnCopySql) => "Copiar SQL",
+        (Locale::En, Msg::BtnNewConversation) => "New conversation",
+        (Locale::PtBr, Msg::BtnNewConversation) => "Nova conversa",
+        (Locale::En, Msg::BtnApiKey) => "API key",
+        (Locale::PtBr, Msg::BtnApiKey) => "Chave da API",
+        (Locale::En, Msg::BtnSetKey) => "Set key",
+        (Locale::PtBr, Msg::BtnSetKey) => "Definir chave",
         (Locale::En, Msg::KeyCommit) => "Commit",
         (Locale::PtBr, Msg::KeyCommit) => "Commit",
         (Locale::En, Msg::KeyRollback) => "Rollback",

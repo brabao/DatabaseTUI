@@ -453,7 +453,7 @@ impl App {
     }
 
     /// Why the active tab cannot ask the agent now, if so.
-    fn ai_blocker(&self) -> Option<AiBlocker> {
+    pub(in crate::app) fn ai_blocker(&self) -> Option<AiBlocker> {
         let tab = self.tabs.active();
         let conn = tab
             .connection_id
@@ -673,6 +673,11 @@ impl App {
             return false;
         }
         self.ai_cancel_active()
+    }
+
+    /// Whether the question line holds text to send (what `AiSend` checks).
+    pub(super) fn ai_has_question(&self) -> bool {
+        !self.ai.input.text.trim().is_empty()
     }
 
     /// Whether the active tab's AI is answering (a question is in flight).

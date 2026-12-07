@@ -3,15 +3,22 @@
 mod common;
 
 use crossterm::event::{KeyCode, KeyModifiers};
+use databasetui::ai::testing::{text, FakeFactory, FakeProvider, FakeStep};
 use databasetui::app::keys::Action;
+use databasetui::app::layout::BottomTab;
 use databasetui::app::layout::Focus;
 use databasetui::config::connections::ConnectionStore;
+use databasetui::db::testing::{register_fake, FakeBehaviour};
+use databasetui::db::types::DriverKind;
 use databasetui::db::types::{TxMode, TxState};
 use databasetui::i18n::{tr, Msg};
 use databasetui::ui::button_bar::ButtonId;
 use databasetui::ui::hit::Target;
 use databasetui::ui::modal::{Modal, PromptAction};
 use databasetui::ui::statusbar::MessageLevel;
+
+use std::sync::Arc;
+use tokio::sync::Notify;
 
 use common::app::{TestApp, TIMEOUT};
 
@@ -711,5 +718,313 @@ fn left_column_at_minimum() {
 #[test]
 fn left_panels_buttons_80x24() {
     let mut t = TestApp::with_buttons();
+    insta::assert_snapshot!(t.screen_sized(80, 24));
+}
+
+// ---- Dock (Task 9) ----
+
+/// The enabled dock button of `action`, as `panel_hit` finds it.
+fn dock_hit(t: &mut TestApp, action: Action) -> Option<ratatui::layout::Rect> {
+    panel_hit(t, action, Focus::Bottom)
+}
+
+/// Runs `sql` on the fixture connection and waits for its rows.
+fn run_query(t: &mut TestApp, sql: &str) {
+    t.pick_connection();
+    t.type_str(sql);
+    t.plain(KeyCode::F(5));
+    t.pump_until("the result", TIMEOUT, |a| TestApp::result_rows(a) > 0);
+}
+
+/// The dock's bottom border row on the 120x40 screen.
+fn dock_bottom(t: &TestApp) -> u16 {
+    let r = databasetui::app::layout::compute(
+        ratatui::layout::Rect::new(0, 0, 120, 40),
+        t.app.visibility(),
+        t.app.panel_sizes(),
+    );
+    r.bottom.map_or(0, |b| b.bottom() - 1)
+}
+
+fn dock_button(
+    t: &TestApp,
+    which: BottomTab,
+    action: Action,
+) -> Option<databasetui::ui::button_bar::Button> {
+    t.app
+        .dock_buttons(which)
+        .into_iter()
+        .find(|b| b.id == ButtonId::Action(action))
+}
+
+#[test]
+fn result_export_button() {
+    let mut t = TestApp::with_buttons();
+    run_query(&mut t, "select name from customers");
+    let want = format!("[{}", tr(Msg::BtnExport));
+    let (x, y) = t.find_on_screen(&want);
+    assert_eq!(y, dock_bottom(&t));
+    t.click(x + 1, y);
+    assert!(matches!(t.app.modal(), Some(Modal::Export(_))));
+    assert_eq!(t.app.focus(), Focus::Bottom);
+}
+
+#[test]
+fn result_copy_button() {
+    let mut t = TestApp::with_buttons();
+    run_query(&mut t, "select name from customers");
+    press(&mut t, Action::CopySelection, Focus::Bottom);
+    let want = tr(Msg::CopiedCell);
+    assert_eq!(t.app.status_message(), Some((want, MessageLevel::Info)));
+}
+
+#[test]
+fn result_prev_next_only_with_two_results() {
+    let mut t = TestApp::with_buttons();
+    run_query(&mut t, "select name from customers");
+    assert!(dock_hit(&mut t, Action::PrevResultTab).is_none());
+    assert!(dock_hit(&mut t, Action::NextResultTab).is_none());
+    t.key(KeyCode::Up, KeyModifiers::ALT);
+    assert_eq!(t.app.focus(), Focus::Editor);
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.type_str("select name from customers;\nselect count(*) from n;");
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::F(5));
+    t.pump_until("two results", TIMEOUT, |a| {
+        a.tabs().active().running.is_none() && a.tabs().active().results.len() == 2
+    });
+    assert_eq!(t.app.tabs().active().results.active_index(), 1);
+    press(&mut t, Action::PrevResultTab, Focus::Bottom);
+    assert_eq!(t.app.tabs().active().results.active_index(), 0);
+    press(&mut t, Action::NextResultTab, Focus::Bottom);
+    assert_eq!(t.app.tabs().active().results.active_index(), 1);
+}
+
+#[test]
+fn result_search_arrows_only_while_searching() {
+    let mut t = TestApp::with_buttons();
+    run_query(&mut t, "select name from customers");
+    assert!(dock_hit(&mut t, Action::ResultPrevMatch).is_none());
+    assert!(dock_hit(&mut t, Action::ResultNextMatch).is_none());
+    press(&mut t, Action::ResultSearch, Focus::Bottom);
+    t.type_str("a");
+    t.plain(KeyCode::Enter);
+    assert!(dock_hit(&mut t, Action::ResultPrevMatch).is_some());
+    press(&mut t, Action::ResultNextMatch, Focus::Bottom);
+    let nothing = tr(Msg::GridNoSearch);
+    assert_ne!(t.app.status_message().map(|m| m.0), Some(nothing));
+}
+
+/// A Postgres fake `name` with the fixture connection `f1`, picked.
+fn fake_pg_app(name: &str) -> TestApp {
+    let host = format!("fake://{name}");
+    register_fake(DriverKind::Postgres, FakeBehaviour::new(&host));
+    let toml = format!(
+        "[[connection]]\nid = \"f1\"\nname = \"fake\"\nkind = \"postgres\"\nhost = \"{host}\"\n\
+         port = 5432\nuser = \"u\"\ndatabase = \"app\"\npassword = \"none\"\n"
+    );
+    let mut t = TestApp::with_toml_and_settings(&toml, |s| s.buttons = true);
+    t.plain(KeyCode::F(6));
+    t.plain(KeyCode::Enter);
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    t
+}
+
+fn explain(t: &mut TestApp) {
+    t.type_str("select 1");
+    t.key(KeyCode::Char('e'), KeyModifiers::CONTROL);
+    t.pump_until("the plan", TIMEOUT, |a| {
+        a.tabs().active().running.is_none()
+            && a.tabs()
+                .active()
+                .results
+                .active()
+                .is_some_and(|r| r.plan.is_some())
+    });
+}
+
+fn plan_raw(t: &TestApp) -> bool {
+    t.app
+        .tabs()
+        .active()
+        .results
+        .active()
+        .and_then(|r| r.plan.as_deref())
+        .is_some_and(|p| p.raw)
+}
+
+#[test]
+fn plan_buttons() {
+    let mut t = fake_pg_app("buttons_plan_buttons");
+    explain(&mut t);
+    assert!(!plan_raw(&t));
+    let b = dock_button(&t, BottomTab::Result, Action::PlanRaw).expect("tree/text button");
+    assert!(!b.active);
+    press(&mut t, Action::PlanRaw, Focus::Bottom);
+    assert!(plan_raw(&t));
+    let b = dock_button(&t, BottomTab::Result, Action::PlanRaw).expect("tree/text button");
+    assert!(b.active);
+    assert!(dock_hit(&mut t, Action::PlanCopyRaw).is_some());
+    assert!(dock_hit(&mut t, Action::CopySelection).is_none());
+}
+
+#[test]
+fn empty_result_has_run() {
+    let mut t = TestApp::with_buttons();
+    t.pick_connection();
+    t.type_str("select 1");
+    let want = format!("[▶ {}", tr(Msg::BtnRun));
+    let r = dock_hit(&mut t, Action::Run).expect("run on the dock");
+    assert_eq!(r.y, dock_bottom(&t));
+    assert!(t
+        .screen()
+        .lines()
+        .nth(usize::from(r.y))
+        .unwrap()
+        .contains(&want));
+    t.click(r.x, r.y);
+    t.pump_until("the result", TIMEOUT, |a| TestApp::result_rows(a) == 1);
+}
+
+fn output_label(t: &TestApp) -> Option<String> {
+    t.app
+        .dock_buttons(BottomTab::Output)
+        .into_iter()
+        .find(|b| b.id == ButtonId::Action(Action::OutputFilter))
+        .map(|b| b.label)
+}
+
+#[test]
+fn output_filter_button_cycles() {
+    let mut t = TestApp::with_buttons();
+    t.plain(KeyCode::F(4));
+    t.screen();
+    let before = output_label(&t).expect("filter button");
+    press(&mut t, Action::OutputFilter, Focus::Bottom);
+    let after = output_label(&t).expect("filter button");
+    assert_ne!(before, after);
+    let mut u = TestApp::with_buttons();
+    u.plain(KeyCode::F(4));
+    u.plain(KeyCode::Char('f'));
+    assert_eq!(output_label(&u), Some(after));
+    assert!(dock_button(&t, BottomTab::Output, Action::OutputFilter).is_some_and(|b| b.active));
+}
+
+#[test]
+fn output_actions_need_a_selection() {
+    let mut t = TestApp::with_buttons();
+    t.plain(KeyCode::F(4));
+    assert!(dock_hit(&mut t, Action::OutputViewSql).is_none());
+    assert!(dock_hit(&mut t, Action::OutputCopySql).is_none());
+    assert!(dock_hit(&mut t, Action::OutputFilter).is_some());
+    t.key(KeyCode::Up, KeyModifiers::ALT);
+    assert_eq!(t.app.focus(), Focus::Editor);
+    run_query(&mut t, "select name from customers");
+    t.pump_until("the history", TIMEOUT, |a| !a.output().entries.is_empty());
+    t.plain(KeyCode::F(4));
+    press(&mut t, Action::OutputViewSql, Focus::Bottom);
+    assert!(matches!(t.app.modal(), Some(Modal::TextView(_))));
+}
+
+/// An app with a scripted AI, an API key and the fixture connection.
+fn ai_buttons_app(script: Vec<FakeStep>) -> TestApp {
+    let mut t = TestApp::with_buttons();
+    let fake = FakeProvider::new(script);
+    t.app.set_provider_factory(Arc::new(FakeFactory(fake)));
+    t.app.set_ai_env_key(Some("test-key".into()));
+    t.pick_connection();
+    t.key(KeyCode::Char('5'), KeyModifiers::ALT);
+    t
+}
+
+#[test]
+fn ai_send_button() {
+    let mut t = ai_buttons_app(vec![FakeStep::Reply(text("oi"))]);
+    t.screen();
+    // No text: disabled.
+    assert!(dock_hit(&mut t, Action::AiSend).is_none());
+    t.type_str("hello");
+    let r = dock_hit(&mut t, Action::AiSend).expect("send button");
+    assert_eq!(r.y, dock_bottom(&t));
+    t.click(r.x, r.y);
+    t.pump_until("the answer", TIMEOUT, |a| {
+        a.ai_conversation().is_some_and(|c| c.turns.len() >= 2)
+    });
+}
+
+#[test]
+fn ai_stop_button_cancels() {
+    let hold = Arc::new(Notify::new());
+    let mut t = ai_buttons_app(vec![FakeStep::Hold(hold, text("tarde"))]);
+    t.type_str("hello");
+    t.plain(KeyCode::Enter);
+    t.pump_until("asking", TIMEOUT, |a| a.ai_question_id().is_some());
+    press(&mut t, Action::Cancel, Focus::Bottom);
+    assert!(t.app.ai_question_id().is_none());
+}
+
+#[test]
+fn ai_mode_button_toggles() {
+    let mut t = ai_buttons_app(vec![]);
+    t.screen();
+    let b = dock_button(&t, BottomTab::Ai, Action::AiToggleMode).expect("mode button");
+    assert_eq!(b.label, tr(Msg::AiModeReadOnly));
+    assert!(!b.active);
+    press(&mut t, Action::AiToggleMode, Focus::Bottom);
+    let b = dock_button(&t, BottomTab::Ai, Action::AiToggleMode).expect("mode button");
+    assert_eq!(b.label, tr(Msg::AiModeFree));
+    assert!(b.active);
+}
+
+#[test]
+fn ai_blocker_buttons() {
+    // No connection: only the way out of it.
+    let mut t = TestApp::with_buttons();
+    t.key(KeyCode::Char('5'), KeyModifiers::ALT);
+    t.screen();
+    let all = t.app.dock_buttons(BottomTab::Ai);
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].label, tr(Msg::BtnChooseConnection));
+    press(&mut t, Action::ChooseConnection, Focus::Bottom);
+    assert!(matches!(
+        t.app.modal(),
+        Some(Modal::ConnectionPicker { .. })
+    ));
+    // No key: only the dialog that sets it.
+    let mut t = ai_buttons_app(vec![]);
+    t.app.set_ai_env_key(None);
+    t.type_str("oi");
+    t.plain(KeyCode::Enter);
+    t.pump_until("the key dialog", TIMEOUT, |a| {
+        matches!(a.modal(), Some(Modal::AiKey { .. }))
+    });
+    t.plain(KeyCode::Esc);
+    t.screen();
+    let all = t.app.dock_buttons(BottomTab::Ai);
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(all[0].label, tr(Msg::BtnSetKey));
+    press(&mut t, Action::AiSetKey, Focus::Bottom);
+    assert!(matches!(t.app.modal(), Some(Modal::AiKey { .. })));
+}
+
+#[test]
+fn dock_result_80x24() {
+    let mut t = TestApp::with_buttons();
+    run_query(&mut t, "select name from customers");
+    insta::assert_snapshot!(t.screen_sized(80, 24));
+}
+
+#[test]
+fn dock_plan_80x24() {
+    let mut t = fake_pg_app("buttons_dock_plan");
+    explain(&mut t);
+    insta::assert_snapshot!(t.screen_sized(80, 24));
+}
+
+#[test]
+fn dock_ai_80x24() {
+    let mut t = ai_buttons_app(vec![]);
+    t.type_str("hello");
     insta::assert_snapshot!(t.screen_sized(80, 24));
 }
