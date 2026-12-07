@@ -8,7 +8,7 @@ use ratatui::widgets::Widget;
 use unicode_width::UnicodeWidthStr;
 
 use crate::result::fit;
-use crate::ui::button_bar::{Button, ButtonBar};
+use crate::ui::button_bar::{min_width, Button, ButtonBar};
 use crate::ui::hit::HitMap;
 use crate::ui::theme::Theme;
 
@@ -41,7 +41,8 @@ pub struct StatusBar<'a> {
     pub hits: Option<&'a mut HitMap>,
 }
 
-/// Columns kept for the message and hint when buttons take room.
+/// Columns kept for the hint when buttons take room and there is no
+/// message.
 const MIN_TEXT: u16 = 20;
 
 impl Widget for StatusBar<'_> {
@@ -91,7 +92,9 @@ impl Widget for StatusBar<'_> {
             }
         }
         // The right group first (up to half the line), then the left one
-        // (what is left, keeping room for the text).
+        // (what is left, keeping room for the text). A message gets the
+        // room it needs first: the groups shrink to what remains, but never
+        // below the icons of their buttons that are not optional.
         let mut hits = self.hits;
         let mut right_used = 0;
         if let Some((l, r)) = self.buttons {
@@ -100,21 +103,36 @@ impl Widget for StatusBar<'_> {
                 theme: self.theme,
                 panel: None,
             };
+            let at = cols(left + 1);
+            let msg_need = self.message.map_or(0, |(m, _)| cols(m.width() + 1));
+            let half = area.width / 2;
+            let right_room = if msg_need == 0 {
+                half
+            } else {
+                area.width
+                    .saturating_sub(at)
+                    .saturating_sub(msg_need)
+                    .saturating_sub(min_width(l) + 1)
+                    .max(min_width(r))
+                    .min(half)
+            };
             let right = bar(r);
             let used = right
-                .rects(0, area.y, area.width / 2)
+                .rects(0, area.y, right_room)
                 .last()
                 .map_or(0, |(_, rc)| rc.right());
             if used > 0 {
                 right.draw(buf, area.right() - used, area.y, used, hits.as_deref_mut());
             }
             right_used = usize::from(used);
-            let at = cols(left + 1);
-            let room = area
-                .width
-                .saturating_sub(used)
-                .saturating_sub(at)
-                .saturating_sub(MIN_TEXT);
+            let rest = area.width.saturating_sub(used).saturating_sub(at);
+            let room = if msg_need == 0 {
+                rest.saturating_sub(MIN_TEXT)
+            } else {
+                rest.saturating_sub(msg_need + 1)
+                    .max(min_width(l))
+                    .min(rest)
+            };
             let drawn = bar(l).draw(buf, area.x + at, area.y, room, hits);
             if drawn > 0 {
                 left += 1 + usize::from(drawn);
@@ -228,6 +246,71 @@ mod tests {
             hits: None,
         }
         .render(area, &mut buf);
+    }
+
+    fn status_btn(label: &str, icon: &'static str, priority: u8) -> Button {
+        use crate::app::keys::Action;
+        use crate::ui::button_bar::{ButtonId, Tone};
+        Button {
+            id: ButtonId::Action(Action::Help),
+            label: label.to_string(),
+            icon: Some(icon),
+            key: Some("F12".to_string()),
+            enabled: true,
+            active: false,
+            tone: Tone::Normal,
+            priority,
+        }
+    }
+
+    fn with_buttons(msg: Option<&str>, w: u16) -> String {
+        let theme = Theme::default();
+        let left = [
+            status_btn("Files", "F", 2),
+            status_btn("Databases", "D", 2),
+            status_btn("Extra", "E", 3),
+        ];
+        let right = [status_btn("Commands", "≡", 2), status_btn("Help", "?", 1)];
+        let area = Rect::new(0, 0, w, 1);
+        let mut buf = Buffer::empty(area);
+        StatusBar {
+            hint: "a hint",
+            mode: None,
+            message: msg.map(|m| (m, MessageLevel::Info)),
+            theme: &theme,
+            buttons: Some((&left, &right)),
+            hits: None,
+        }
+        .render(area, &mut buf);
+        line(&buf)
+    }
+
+    #[test]
+    fn message_takes_the_room_before_the_buttons() {
+        // Without a message: labels on the right, the hint in the middle.
+        let l = with_buttons(None, 80);
+        assert!(l.contains("[≡ Commands F12][? Help F12]"), "{l}");
+        assert!(l.contains("a hint"), "{l}");
+        // A short message changes nothing on the right.
+        let l = with_buttons(Some("ok"), 80);
+        assert!(l.contains("[≡ Commands F12][? Help F12]"), "{l}");
+        assert!(l.contains("ok [≡"), "{l}");
+        // A long one is shown whole; the groups shrink around it.
+        let msg = "m".repeat(50);
+        let l = with_buttons(Some(&msg), 80);
+        assert!(l.contains(&format!("{msg} [≡ Commands][? Help]")), "{l}");
+        assert!(l.starts_with(" [F][D] "), "{l}");
+        let msg = "m".repeat(60);
+        let l = with_buttons(Some(&msg), 80);
+        assert!(l.contains(&format!("{msg} [≡][?]")), "{l}");
+        // Longer still: the buttons that are not optional keep their icons
+        // and the message is cut.
+        let msg = "m".repeat(90);
+        let l = with_buttons(Some(&msg), 80);
+        assert!(l.starts_with(" [F][D] "), "{l}");
+        assert!(!l.contains("[E]"), "{l}");
+        assert!(l.trim_end().ends_with("[≡][?]"), "{l}");
+        assert!(l.contains('…'), "{l}");
     }
 
     #[test]
