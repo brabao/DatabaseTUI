@@ -204,7 +204,9 @@ use super::types::{
     Column, ExecSummary, ForeignKey, Product, SchemaInfo, ServerVersion, SinkMsg, StatementKind,
     TableColumns, TableDetail, TableInfo, TxMode, TxState, Value,
 };
-use super::{open_session, CancelHandle, ConnectContext, DbError, Release, Session};
+use super::{
+    open_agent_session, open_session, CancelHandle, ConnectContext, DbError, Release, Session,
+};
 use crate::config::connections::ConnectionConfig;
 use crate::i18n::Msg;
 use crate::plan::{self, Plan};
@@ -546,6 +548,38 @@ pub struct SessionSpec {
     /// Whether the session may only read (see
     /// [`ConnectTarget::read_only`](crate::db::ConnectTarget::read_only)).
     pub read_only: bool,
+    /// Whether the session is the AI agent's (see
+    /// [`ConnectTarget::agent`](crate::db::ConnectTarget::agent)).
+    pub agent: bool,
+}
+
+impl SessionSpec {
+    /// The AI agent's session on `config` (in `database`, or the
+    /// connection's default): read-only and autocommit when `read_only`,
+    /// manual transactions otherwise (design §5.3: everything the agent
+    /// writes waits for the user's commit). Either way an agent session
+    /// ([`ConnectTarget::agent`](crate::db::ConnectTarget::agent)).
+    pub fn agent(
+        config: ConnectionConfig,
+        database: Option<String>,
+        read_only: bool,
+        ctx: ConnectContext,
+        timeout: Duration,
+    ) -> SessionSpec {
+        SessionSpec {
+            config,
+            database,
+            ctx,
+            timeout,
+            mode: if read_only {
+                TxMode::Auto
+            } else {
+                TxMode::Manual
+            },
+            read_only,
+            agent: true,
+        }
+    }
 }
 
 /// A future that opens a session.
@@ -566,6 +600,7 @@ pub fn spawn_session(
         timeout,
         mode,
         read_only,
+        agent,
     } = spec;
     let progress = Emitter {
         id,
@@ -580,7 +615,12 @@ pub fn spawn_session(
     }));
     let open = move || -> OpenFuture {
         Box::pin(async move {
-            open_session(&config, database.as_deref(), &ctx, timeout, read_only).await
+            let database = database.as_deref();
+            if agent {
+                open_agent_session(&config, database, &ctx, timeout, read_only).await
+            } else {
+                open_session(&config, database, &ctx, timeout, read_only).await
+            }
         })
     };
     spawn_session_with(rt, id, open, mode, events)

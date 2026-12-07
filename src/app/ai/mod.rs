@@ -230,6 +230,9 @@ pub(super) struct AgentSession {
     /// The last statement sent was one the user let commit the
     /// transaction ([`AiConfirmKind::ImplicitCommit`]).
     implicit_commit: bool,
+    /// A `Rollback` the app sent itself, for a transaction the server
+    /// aborted ([`TxState::Failed`]): its `TxDone` says nothing more.
+    discarding: bool,
 }
 
 /// A tool call waiting for the agent's session.

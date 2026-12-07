@@ -12,7 +12,7 @@ use crate::ai::tools::{self, Limits};
 use crate::app::App;
 use crate::app::Control;
 use crate::config::connections::ConnectionConfig;
-use crate::db::types::{ExecSummary, StatementKind, TxMode, TxState, Value};
+use crate::db::types::{ExecSummary, StatementKind, TxState, Value};
 use crate::db::worker::{
     spawn_session, SessionCommand, SessionEvent, SessionHandle, SessionId, SessionSpec, PAGE_SIZE,
 };
@@ -28,9 +28,7 @@ use crate::ui::statusbar::MessageLevel;
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
 
 /// What the agent's session for `read_only` mode is opened with: the tab's
-/// connection and database; read-only and autocommit in Read-only mode,
-/// manual transactions in Free mode (design §5.3: everything the agent
-/// writes waits for the user's commit).
+/// connection and database ([`SessionSpec::agent`]).
 fn agent_spec(
     config: ConnectionConfig,
     database: Option<String>,
@@ -38,18 +36,7 @@ fn agent_spec(
     ctx: ConnectContext,
     timeout: Duration,
 ) -> SessionSpec {
-    SessionSpec {
-        config,
-        database,
-        ctx,
-        timeout,
-        mode: if read_only {
-            TxMode::Auto
-        } else {
-            TxMode::Manual
-        },
-        read_only,
-    }
+    SessionSpec::agent(config, database, read_only, ctx, timeout)
 }
 
 impl App {
@@ -94,6 +81,7 @@ impl App {
             tx: TxState::Idle,
             writes: 0,
             implicit_commit: false,
+            discarding: false,
         });
         Some(handle)
     }
@@ -382,6 +370,16 @@ impl App {
                     if state == TxState::Idle {
                         s.writes = 0;
                     }
+                    // Aborted on the server (PostgreSQL): nothing in it
+                    // can be committed any more, and every later statement
+                    // would fail. The per-statement savepoint keeps errors
+                    // from getting here; should one still, it is a loss
+                    // like any other, and the app rolls it back.
+                    if state == TxState::Failed && !s.read_only {
+                        s.handle.send(SessionCommand::Rollback);
+                        s.discarding = true;
+                        lost = true;
+                    }
                 }
                 if lost {
                     self.ai_tx_lost(tab_id);
@@ -469,6 +467,12 @@ impl App {
     /// statement is stopped.
     fn ai_rows(&mut self, tab_id: u64, run_id: u64, rows: Vec<Vec<Value>>, complete: bool) {
         let max_rows = self.ai.settings.agent.max_rows;
+        let dialect = self
+            .ai
+            .convs
+            .get(&tab_id)
+            .and_then(|c| self.store.get(&c.connection_id))
+            .map_or(Dialect::Generic, |c| Dialect::for_kind(c.kind));
         let Some(c) = self.ai.convs.get_mut(&tab_id) else {
             return;
         };
@@ -495,8 +499,13 @@ impl App {
             }
             return;
         }
-        // Enough: the rest is not read.
-        s.handle.send(SessionCommand::Cancel);
+        // Enough: the rest is not read. A query is cancelled; a write
+        // with `RETURNING` (Free mode) is left to finish, since cancelling
+        // would undo it (its savepoint, or the transaction): the worker
+        // reads the rest before the next command.
+        if s.read_only || classify(&run.sql, dialect) == StatementKind::Select {
+            s.handle.send(SessionCommand::Cancel);
+        }
         let Some(p) = s.pending.take() else {
             return;
         };
@@ -674,7 +683,7 @@ mod tests {
 
     use super::*;
     use crate::config::connections::{ConnectionParams, TxDefault};
-    use crate::db::types::DriverKind;
+    use crate::db::types::{DriverKind, TxMode};
 
     const WAIT: Duration = Duration::from_secs(10);
 
@@ -748,9 +757,11 @@ mod tests {
         // Free mode: read-write, in a manual transaction.
         let free = agent_spec(cfg.clone(), None, false, ctx(), WAIT);
         assert!(!free.read_only);
+        assert!(free.agent);
         assert_eq!(free.mode, TxMode::Manual);
         let spec = agent_spec(cfg, None, true, ctx(), WAIT);
         assert!(spec.read_only);
+        assert!(spec.agent);
         assert_eq!(spec.mode, TxMode::Auto);
         let (tx, rx) = mpsc::channel();
         let handle = spawn_session(rt.handle(), 1, spec, tx);

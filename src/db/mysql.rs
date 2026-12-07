@@ -34,6 +34,19 @@
 //! that transaction before they write (an implicit commit such as DDL,
 //! `CALL`, a `SET` of `autocommit`, the `EXECUTE` of a prepared one).
 //!
+//! # The AI agent's sessions
+//!
+//! An agent session ([`ConnectTarget::agent`]) reads statements as the
+//! lexer does: at connect, `ANSI_QUOTES` and `NO_BACKSLASH_ESCAPES` (and
+//! the combination modes that bring them back, such as `ANSI`) are taken
+//! out of the session's `sql_mode`, and the connect fails if the server
+//! keeps either. It runs one statement at a time: the lexer's count first,
+//! then a prepare of the statement (the server takes exactly one in a
+//! prepared statement, and preparing runs nothing) before it runs through
+//! the text protocol. A statement the server cannot prepare
+//! (`ER_UNSUPPORTED_PS`, such as `USE`) was still parsed as one statement,
+//! so it runs.
+//!
 //! # Metadata
 //!
 //! Metadata comes from `information_schema`, through prepared statements
@@ -125,6 +138,24 @@ const MARIADB_CONNECTION_KILLED: u16 = 1927;
 const DROP_IGNORE_SPACE: &str = "SET SESSION sql_mode = IF(\
      FIND_IN_SET('IGNORE_SPACE', @@GLOBAL.sql_mode), @@SESSION.sql_mode, \
      TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',IGNORE_SPACE,', ',')))";
+/// `ER_UNSUPPORTED_PS` (1295): a statement the prepared statement protocol
+/// does not take. The server parsed it whole first, so it is one statement.
+const UNSUPPORTED_PS: u16 = 1295;
+/// The `sql_mode` flags an agent session takes out: `ANSI_QUOTES` (`"`
+/// quotes identifiers) and `NO_BACKSLASH_ESCAPES` (`\` is an ordinary
+/// byte in strings), which the lexer does not follow, and the combination
+/// modes that set `ANSI_QUOTES` again when the mode is set (`ANSI`, and
+/// MariaDB's `DB2`, `MAXDB`, `MSSQL`, `ORACLE`, `POSTGRESQL`).
+const UNPINNED_MODES: [&str; 8] = [
+    "ANSI_QUOTES",
+    "NO_BACKSLASH_ESCAPES",
+    "ANSI",
+    "DB2",
+    "MAXDB",
+    "MSSQL",
+    "ORACLE",
+    "POSTGRESQL",
+];
 /// What MariaDB's version string says (`10.6.12-MariaDB-1:10.6.12...`).
 const MARIADB_MARKER: &str = "MariaDB";
 /// The prefix MariaDB puts before its version in the handshake, for
@@ -169,6 +200,9 @@ pub struct MySqlSession {
     /// Every statement runs in a read-only transaction that is rolled back
     /// ([`ConnectTarget::read_only`]).
     read_only: bool,
+    /// The AI agent's session ([`ConnectTarget::agent`]): one statement at
+    /// a time, checked by the server.
+    agent: bool,
 }
 
 /// What a cancel request needs; deliberately no reference to the session's
@@ -305,6 +339,11 @@ impl Driver for MySqlDriver {
         // Best effort: a server that refuses it keeps the mode it gave
         // (nothing is logged, and a lost connection fails the next query).
         let _ = sqlx::raw_sql(DROP_IGNORE_SPACE).execute(&mut conn).await;
+        if target.agent || target.read_only {
+            pin_sql_mode(&mut conn)
+                .await
+                .map_err(|e| connect_error(e, secret))?;
+        }
         // The handshake's version is `5.5.5-10.x` on MariaDB: ask instead.
         let row = sqlx::query(
             "SELECT VERSION(), CAST(CONNECTION_ID() AS UNSIGNED), DATABASE(), \
@@ -343,8 +382,48 @@ impl Driver for MySqlDriver {
             side: Arc::new(side),
             cancel_requested: Arc::new(AtomicBool::new(false)),
             read_only: target.read_only,
+            agent: target.agent || target.read_only,
         }))
     }
+}
+
+/// `mode` (a `sql_mode` value) without [`UNPINNED_MODES`].
+fn pinned_sql_mode(mode: &str) -> String {
+    mode.split(',')
+        .filter(|m| {
+            let m = m.trim();
+            !m.is_empty() && !UNPINNED_MODES.iter().any(|u| u.eq_ignore_ascii_case(m))
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Takes [`UNPINNED_MODES`] out of the session's `sql_mode` (an agent
+/// session, see the module docs) and checks the server did: fails when
+/// the mode still has `ANSI_QUOTES` or `NO_BACKSLASH_ESCAPES`.
+async fn pin_sql_mode(conn: &mut MySqlConnection) -> Result<(), sqlx::Error> {
+    let mode: String = sqlx::query_scalar("SELECT @@SESSION.sql_mode")
+        .fetch_one(&mut *conn)
+        .await?;
+    let pinned = pinned_sql_mode(&mode);
+    if pinned != mode {
+        sqlx::query("SET SESSION sql_mode = ?")
+            .bind(pinned)
+            .execute(&mut *conn)
+            .await?;
+    }
+    let now: String = sqlx::query_scalar("SELECT @@SESSION.sql_mode")
+        .fetch_one(&mut *conn)
+        .await?;
+    if now
+        .split(',')
+        .any(|m| m == "ANSI_QUOTES" || m == "NO_BACKSLASH_ESCAPES")
+    {
+        return Err(sqlx::Error::Protocol(format!(
+            "the server keeps sql_mode {now}, which the AI agent's sessions cannot follow"
+        )));
+    }
+    Ok(())
 }
 
 /// How the value of a column converts.
@@ -1235,6 +1314,7 @@ impl MySqlSession {
             return Err(DbError::Unsupported(READ_ONLY_STATEMENT));
         }
         let is_use = first.as_deref() == Some("USE");
+        self.server_checks_one(sql).await?;
         if let Err(e) = self.internal("START TRANSACTION READ ONLY").await {
             // Make sure nothing stays open.
             if !matches!(e, DbError::ConnectionLost(_)) {
@@ -1249,6 +1329,28 @@ impl MySqlSession {
         net::undo_explain(self, net::ExplainUndo::Transaction, res)
             .await
             .and_then(|res| res)
+    }
+
+    /// The server's own count of the statements in `sql` (an agent
+    /// session): a prepare, which takes exactly one statement and runs
+    /// nothing. A statement the prepared protocol does not take
+    /// ([`UNSUPPORTED_PS`]) was parsed whole, so it passes; any other error
+    /// is the statement's.
+    async fn server_checks_one(&mut self, sql: &str) -> Result<(), DbError> {
+        let res = (&mut self.conn)
+            .prepare(sqlx::AssertSqlSafe(sql.to_owned()).into_sql_str())
+            .await;
+        match res {
+            Ok(_) => Ok(()),
+            Err(e) if error_number(&e) == Some(UNSUPPORTED_PS) => Ok(()),
+            Err(e) => {
+                let e = self.map_err(e, sql);
+                if matches!(e, DbError::ConnectionLost(_)) && !self.read_only {
+                    self.tracker.after(sql, false, true);
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Prepares a metadata lookup.
@@ -1298,6 +1400,12 @@ impl Session for MySqlSession {
         }
         if self.tracker.before(sql) == Before::Refuse {
             return Err(DbError::Refused(Msg::TxBlocksStatement));
+        }
+        if self.agent {
+            if net::several_statements(sql, Dialect::Mysql) {
+                return Err(DbError::Unsupported(net::AGENT_SEVERAL));
+            }
+            self.server_checks_one(sql).await?;
         }
         self.sync_pending = self.tracker.needs_sync(sql);
         self.tx_uncertain = self.sync_pending && words(sql).first().is_none_or(|w| w != "USE");
@@ -1716,7 +1824,31 @@ mod tests {
             timeout: std::time::Duration::from_secs(10),
             via: None,
             read_only: false,
+            agent: false,
         }
+    }
+
+    #[test]
+    fn agent_sql_mode_drops_what_the_lexer_does_not_follow() {
+        assert_eq!(
+            pinned_sql_mode(
+                "REAL_AS_FLOAT,PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE,\
+                 ONLY_FULL_GROUP_BY,ANSI,NO_BACKSLASH_ESCAPES,STRICT_TRANS_TABLES"
+            ),
+            "REAL_AS_FLOAT,PIPES_AS_CONCAT,IGNORE_SPACE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES"
+        );
+        assert_eq!(
+            pinned_sql_mode("PIPES_AS_CONCAT,ANSI_QUOTES,ORACLE,SIMULTANEOUS_ASSIGNMENT"),
+            "PIPES_AS_CONCAT,SIMULTANEOUS_ASSIGNMENT"
+        );
+        assert_eq!(
+            pinned_sql_mode("ansi_quotes,mssql,db2,maxdb,postgresql"),
+            ""
+        );
+        let default = "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,\
+                       NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION";
+        assert_eq!(pinned_sql_mode(default), default);
+        assert_eq!(pinned_sql_mode(""), "");
     }
 
     #[test]

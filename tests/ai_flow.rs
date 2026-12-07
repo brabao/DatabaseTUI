@@ -2082,3 +2082,78 @@ fn editing_the_connection_forgets_the_server_version() {
     let system = system_of(&fake, 1);
     assert!(!system.contains("18.1"), "{system}");
 }
+
+/// A Free-mode transaction the server aborted (PostgreSQL's failed state,
+/// which the per-statement savepoint should prevent): treated as lost, so
+/// the header drops it, the status and the model say so, and the app rolls
+/// it back rather than leaving every later statement to fail.
+#[test]
+fn failed_agent_transaction_is_rolled_back_and_reported() {
+    let (mut t, fake, server) = fake_ai_app(
+        "ai_failed_agent_transaction_is_rolled_back_and_reported",
+        |b| {
+            b.respond("insert 1", FakeExec::Affected(1)).respond_tx(
+                "insert 3",
+                FakeExec::Fail(DbError::Query {
+                    message: "savepoint lost".into(),
+                    position: None,
+                }),
+                databasetui::db::types::TxState::Failed,
+            )
+        },
+        vec![
+            sql_call("c1", "insert 1"),
+            sql_call("c2", "insert 3"),
+            sql_call("c3", "insert 1"),
+            FakeStep::Reply(text("ok")),
+        ],
+        |_| {},
+    );
+    toggle_mode(&mut t);
+    ask(&mut t, "escreva");
+    t.pump_until("the answer", TIMEOUT, done);
+    assert!(
+        status_is(&t.app, tr(Msg::TxLost)),
+        "{:?}",
+        t.app.status_message()
+    );
+    assert_eq!(
+        server.rollbacks(),
+        1,
+        "the failed transaction was rolled back"
+    );
+    let out = &results_sent(&fake, 3)[0];
+    assert!(out.content.starts_with(TX_ROLLED_BACK), "{out:?}");
+    // The write after it opened a new transaction.
+    assert_eq!(agent_tx(&t.app), Some(1));
+}
+
+/// Past the row cap, a Free-mode write with `RETURNING` is left to finish
+/// rather than cancelled: a cancel would undo it (its savepoint on
+/// PostgreSQL) while the agent was told it ran. A query is still cancelled.
+#[test]
+fn capped_write_is_not_cancelled() {
+    // The rest of the result never comes unless cancelled.
+    let rows = |n: i64| FakeExec::RowsUntilCancelled {
+        columns: vec!["id".into()],
+        rows: (1..=n).map(|i| vec![Value::Int(i)]).collect(),
+    };
+    let (mut t, fake, server) = fake_ai_app(
+        "ai_capped_write_is_not_cancelled",
+        |b| {
+            b.respond("insert into t select 1 returning id", rows(3))
+                .respond("select id from t", rows(3))
+        },
+        vec![
+            sql_call("c1", "insert into t select 1 returning id"),
+            FakeStep::Reply(text("ok")),
+        ],
+        |s| s.ai.agent.max_rows = 2,
+    );
+    toggle_mode(&mut t);
+    ask(&mut t, "escreva");
+    t.pump_until("the answer", TIMEOUT, done);
+    let out = &results_sent(&fake, 1)[0];
+    assert!(out.content.contains("more rows exist"), "{out:?}");
+    assert_eq!(server.cancels(), 0);
+}

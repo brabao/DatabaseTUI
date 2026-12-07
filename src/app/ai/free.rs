@@ -114,7 +114,13 @@ impl App {
         op: TxOp,
         result: &Result<(), DbError>,
     ) -> Control {
+        let discarded = op == TxOp::Rollback
+            && self
+                .ai_session_mut(tab_id)
+                .is_some_and(|s| std::mem::take(&mut s.discarding));
         match (op, result) {
+            // The rollback of an aborted transaction, already reported.
+            (TxOp::Rollback, Ok(())) if discarded => self.ai_tx_ended(tab_id),
             (_, Err(e)) => self.set_status(e.localized(), MessageLevel::Error),
             (TxOp::Commit, Ok(())) => {
                 self.ai_tx_ended(tab_id);

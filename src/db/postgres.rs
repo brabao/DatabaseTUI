@@ -12,6 +12,17 @@
 //! savepoint (`dbtui_meta`), so a lookup that fails is rolled back to it
 //! and never aborts the user's transaction.
 //!
+//! The AI agent's sessions ([`ConnectTarget::agent`]) turn
+//! `standard_conforming_strings` on at connect, so `\` in a `'...'` string
+//! is an ordinary byte as the lexer reads it, and run one statement at a
+//! time: the lexer's count first, then a Parse of the statement (the
+//! extended protocol takes exactly one; it runs nothing) before it runs
+//! through the simple protocol. In Free mode (manual transactions) each
+//! statement inside an open transaction runs under the `dbtui_agent`
+//! savepoint, released after it and rolled back to when it fails or is
+//! cancelled (as psql's `ON_ERROR_ROLLBACK`): an error undoes that
+//! statement only, never the agent's transaction.
+//!
 //! Known limitation: sqlx sends `TimeZone=UTC` (and `DateStyle=ISO, MDY`)
 //! in the startup packet, so `timestamptz` values show in UTC rather than
 //! in the server's configured zone as psql would show them; `RESET
@@ -84,7 +95,19 @@ pub struct PgSession {
     /// Every statement runs in a read-only transaction that is rolled back
     /// ([`ConnectTarget::read_only`]).
     read_only: bool,
+    /// The AI agent's session ([`ConnectTarget::agent`]): one statement at
+    /// a time, checked by the server, under a savepoint in an open
+    /// transaction.
+    agent: bool,
 }
+
+/// The savepoint each statement of an agent session runs under in an open
+/// transaction.
+const AGENT_SAVEPOINT: &str = "SAVEPOINT dbtui_agent";
+/// Keeps what ran since [`AGENT_SAVEPOINT`] and drops it.
+const AGENT_RELEASE: &str = "RELEASE SAVEPOINT dbtui_agent";
+/// Undoes what ran since [`AGENT_SAVEPOINT`] and drops it.
+const AGENT_UNDO: &str = "ROLLBACK TO SAVEPOINT dbtui_agent; RELEASE SAVEPOINT dbtui_agent";
 
 /// What a cancel request needs; deliberately no reference to the session's
 /// connection.
@@ -206,6 +229,13 @@ impl Driver for PostgresDriver {
         let num: i32 = row.try_get(1).map_err(read)?;
         let pid: i32 = row.try_get(2).map_err(read)?;
         let database: String = row.try_get(3).map_err(read)?;
+        if target.agent {
+            // How the lexer reads strings (see the module docs).
+            sqlx::raw_sql("SET standard_conforming_strings = on")
+                .execute(&mut conn)
+                .await
+                .map_err(|e| connect_error(e, secret))?;
+        }
         let mut version = ServerVersion::new(Product::Postgres, version);
         version.numeric = version_numbers(num).or(version.numeric);
         let side = Side {
@@ -224,6 +254,7 @@ impl Driver for PostgresDriver {
             cancel_requested: Arc::new(AtomicBool::new(false)),
             explain_gate: Arc::new(net::SendGate::default()),
             read_only: target.read_only,
+            agent: target.agent || target.read_only,
         }))
     }
 }
@@ -375,6 +406,24 @@ async fn stream(
         rows_affected,
         extra_results: 0,
     })
+}
+
+/// [`stream`], after a Parse of `sql` when `one` (an agent session): the
+/// extended protocol takes exactly one statement, so the server refuses
+/// several ("cannot insert multiple commands into a prepared statement")
+/// before anything runs, whatever the lexer made of them.
+async fn run_one(
+    conn: &mut PgConnection,
+    sql: &str,
+    sink: &RowSink,
+    one: bool,
+) -> Result<ExecSummary, sqlx::Error> {
+    if one {
+        (&mut *conn)
+            .prepare(sqlx::AssertSqlSafe(sql.to_owned()).into_sql_str())
+            .await?;
+    }
+    stream(conn, sql, sink).await
 }
 
 /// The upper-cased keywords and identifiers of `sql`, in order.
@@ -880,6 +929,84 @@ impl PgSession {
         gated(&mut steps, &gate, &requested).await
     }
 
+    /// A statement of an agent session in an open transaction, under
+    /// [`AGENT_SAVEPOINT`]: released when it succeeds, rolled back to when
+    /// it fails or is cancelled, so the transaction stays open with
+    /// everything before it (ruling R9). Cancels are kept off the
+    /// savepoint's own statements as for an EXPLAIN (see [`gated`]); one
+    /// that still lands on the release (sent as the statement ended) is
+    /// undone like a cancel of the statement: back to the savepoint, and
+    /// the statement reports [`DbError::Cancelled`].
+    ///
+    /// A savepoint that cannot be set or settled leaves the transaction
+    /// failed (the tracker says so); a lost connection ends it.
+    async fn execute_savepointed(
+        &mut self,
+        sql: &str,
+        sink: RowSink,
+    ) -> Result<ExecSummary, DbError> {
+        use net::ExplainControl as _;
+        let requested = Arc::clone(&self.cancel_requested);
+        let gate = Arc::clone(&self.explain_gate);
+        let hold = GateHold::new(&gate);
+        if let Err(e) = self.internal(AGENT_SAVEPOINT).await {
+            self.settle_failed(&e);
+            return Err(e);
+        }
+        gate.release();
+        let mut res = if requested.load(Ordering::SeqCst) {
+            Err(DbError::Cancelled)
+        } else {
+            run_one(&mut self.conn, sql, &sink, true)
+                .await
+                .map_err(|e| self.map_err(e, sql))
+        };
+        gate.hold();
+        if matches!(res, Err(DbError::ConnectionLost(_))) {
+            self.tracker.after(sql, false, true);
+            return res;
+        }
+        let mut retried = false;
+        loop {
+            let step = if res.is_ok() {
+                AGENT_RELEASE
+            } else {
+                AGENT_UNDO
+            };
+            match self.internal(step).await {
+                Ok(()) => break,
+                Err(DbError::Cancelled) if !retried => {
+                    // A cancel that reached the server late: the step
+                    // failed and aborted the transaction, the savepoint is
+                    // still there. Go back to it.
+                    retried = true;
+                    if res.is_ok() {
+                        res = Err(DbError::Cancelled);
+                    }
+                }
+                Err(e) => {
+                    self.settle_failed(&e);
+                    return Err(e);
+                }
+            }
+        }
+        drop(hold);
+        res
+    }
+
+    /// The agent's savepoint could not be set or settled (`e`): the
+    /// transaction is failed now, or gone with the connection.
+    fn settle_failed(&mut self, e: &DbError) {
+        if matches!(e, DbError::ConnectionLost(_)) {
+            self.tracker.after("", false, true);
+        } else {
+            self.tracker.apply_sync(&SyncedState {
+                tx: Some(TxState::Failed),
+                ..SyncedState::default()
+            });
+        }
+    }
+
     /// Prepares a metadata lookup; `true` when it runs under the
     /// `dbtui_meta` savepoint, which [`PgSession::meta_end`] then settles.
     ///
@@ -1060,7 +1187,7 @@ impl WrappedSteps for PgReadOnly<'_> {
     }
 
     async fn statement(&mut self) -> Result<ExecSummary, DbError> {
-        let res = stream(&mut self.session.conn, self.sql, &self.sink).await;
+        let res = run_one(&mut self.session.conn, self.sql, &self.sink, true).await;
         res.map_err(|e| self.session.map_err(e, self.sql))
     }
 
@@ -1160,7 +1287,17 @@ impl Session for PgSession {
         if self.read_only {
             return self.execute_read_only(sql, sink).await;
         }
+        if self.agent && net::several_statements(sql, Dialect::Postgres) {
+            return Err(DbError::Unsupported(net::AGENT_SEVERAL));
+        }
         let before = self.tracker.before(sql);
+        if self.agent
+            && before == Before::Run
+            && self.tracker.state() == TxState::Open
+            && classify(sql, Dialect::Postgres) != StatementKind::Transaction
+        {
+            return self.execute_savepointed(sql, sink).await;
+        }
         match before {
             Before::Refuse => return Err(DbError::Refused(Msg::TxBlocksStatement)),
             Before::BeginFirst => {
@@ -1172,7 +1309,7 @@ impl Session for PgSession {
             }
             Before::Run => {}
         }
-        let res = stream(&mut self.conn, sql, &sink)
+        let res = run_one(&mut self.conn, sql, &sink, self.agent)
             .await
             .map_err(|e| self.map_err(e, sql));
         let lost = matches!(res, Err(DbError::ConnectionLost(_)));
@@ -1376,6 +1513,7 @@ mod tests {
             timeout: std::time::Duration::from_secs(10),
             via: None,
             read_only: false,
+            agent: false,
         }
     }
 

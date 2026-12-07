@@ -41,6 +41,7 @@ async fn open_as(path: PathBuf, read_only: bool) -> Result<Box<dyn Session>, DbE
         timeout: Duration::from_secs(10),
         via: None,
         read_only,
+        agent: read_only,
     };
     driver_for(DriverKind::Sqlite)
         .unwrap()
