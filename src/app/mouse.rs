@@ -67,6 +67,10 @@ pub(super) struct MouseState {
     drag: Option<Drag>,
     /// The press whose release has not come yet.
     press: Option<Press>,
+    /// Whether the run of presses in progress began in a dialog: its later
+    /// presses (the second of a double click on a button that closed the
+    /// dialog) do not reach what was under the dialog.
+    from_modal: bool,
 }
 
 impl App {
@@ -77,14 +81,13 @@ impl App {
         }
         let now = self.mouse_clock.unwrap_or_else(Instant::now);
         if self.modal.is_some() {
-            self.mouse_in_modal(ev, now);
-            return Control::Continue;
+            return self.mouse_in_modal(ev, now);
         }
         match ev.kind {
             MouseEventKind::Down(MouseButton::Left) => self.mouse_down(ev, now),
             MouseEventKind::Down(MouseButton::Middle) => self.mouse_middle(ev),
             MouseEventKind::Drag(MouseButton::Left) => self.mouse_drag(ev),
-            MouseEventKind::Up(MouseButton::Left) => self.mouse_up(ev),
+            MouseEventKind::Up(MouseButton::Left) => return self.mouse_up(ev),
             MouseEventKind::ScrollUp => self.mouse_wheel(ev, false, false),
             MouseEventKind::ScrollDown => self.mouse_wheel(ev, true, false),
             MouseEventKind::ScrollLeft => self.mouse_wheel(ev, false, true),
@@ -125,6 +128,13 @@ impl App {
         let count = self.click_count(x, y, now);
         self.mouse.drag = None;
         self.mouse.press = None;
+        if count == 1 {
+            self.mouse.from_modal = false;
+        } else if self.mouse.from_modal {
+            // The rest of a double click whose first press was on a dialog
+            // that is gone now: it counts as that one click.
+            return;
+        }
         let Some(target) = self.hits.at(x, y) else {
             return;
         };
@@ -224,14 +234,14 @@ impl App {
         }
     }
 
-    fn mouse_up(&mut self, ev: MouseEvent) {
+    fn mouse_up(&mut self, ev: MouseEvent) -> Control {
         self.mouse.drag = None;
         let Some(press) = self.mouse.press.take() else {
-            return;
+            return Control::Continue;
         };
         // A click is a press and a release on the same target.
         if self.hits.at(ev.column, ev.row) != Some(press.target) {
-            return;
+            return Control::Continue;
         }
         match press.target {
             Target::EditorTab(i) => self.tabs.set_active(i),
@@ -254,11 +264,13 @@ impl App {
             // The marker acts once, even when it is pressed twice.
             Target::TreeMarker(f, _) if press.count == 1 => self.toggle_tree_row(f),
             Target::PlanMarker(_) if press.count == 1 => self.dispatch_plan_toggle(),
-            Target::Button { id, panel } => {
-                self.press_button(id, panel);
+            // A double click on a button is one click (design §5.3).
+            Target::Button { id, panel } if press.count == 1 => {
+                return self.press_button(id, panel);
             }
             _ => {}
         }
+        Control::Continue
     }
 
     /// The middle button closes the tab under it (asking, and ending its
@@ -586,7 +598,9 @@ impl App {
     }
 
     /// With a dialog open only the dialog's own rows and area count.
-    fn mouse_in_modal(&mut self, ev: MouseEvent, now: Instant) {
+    /// Returns what a button (or `Enter` on a double-clicked item) did to
+    /// the main loop, as its key would.
+    fn mouse_in_modal(&mut self, ev: MouseEvent, now: Instant) -> Control {
         let (x, y) = (ev.column, ev.row);
         let target = self.hits.at(x, y).filter(|t| {
             matches!(
@@ -601,31 +615,36 @@ impl App {
         match ev.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.mouse.press = None;
+                self.mouse.drag = None;
+                let count = self.click_count(x, y, now);
+                // Every press here counts, so that the next one of a double
+                // click is swallowed if this one closes the dialog.
+                self.mouse.from_modal = true;
                 if let Some(
                     t @ (Target::ModalButton(_) | Target::ModalClose | Target::ModalField(_)),
                 ) = target
                 {
-                    self.mouse.press = Some(Press {
-                        target: t,
-                        count: 1,
-                    });
+                    self.mouse.press = Some(Press { target: t, count });
                 } else if let Some(Target::ModalItem(i)) = target {
-                    let count = self.click_count(x, y, now);
                     let conns = self.store.connections.len();
                     let chosen = self.modal.as_mut().is_some_and(|m| m.select_item(i, conns));
                     if chosen && count == 2 {
                         // As `Enter`.
-                        let _ = self.route_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                        return self.route_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
                     }
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 // A click is a press and a release on the same button.
                 let press = self.mouse.press.take();
-                if press.is_some_and(|p| Some(p.target) == target) {
-                    match target {
-                        Some(Target::ModalField(h)) => self.modal_field_click(h),
-                        _ => self.press_modal_button(target),
+                if let Some(p) = press.filter(|p| Some(p.target) == target) {
+                    match p.target {
+                        // A field acts on every click (an arrow steps once
+                        // per click, as its key).
+                        Target::ModalField(h) => self.modal_field_click(h),
+                        // A double click on a button is one click.
+                        _ if p.count == 1 => return self.press_modal_button(p.target),
+                        _ => {}
                     }
                 }
             }
@@ -641,7 +660,7 @@ impl App {
                     )
                 });
                 if !scrolls {
-                    return;
+                    return Control::Continue;
                 }
                 let code = if ev.kind == MouseEventKind::ScrollUp {
                     KeyCode::Up
@@ -657,6 +676,7 @@ impl App {
             }
             _ => {}
         }
+        Control::Continue
     }
 
     /// A click on a field of the open dialog: focuses it or picks the
@@ -667,29 +687,32 @@ impl App {
         }
     }
 
-    /// Does what the key of the dialog button `target` does (`Esc` for the
-    /// close mark).
-    fn press_modal_button(&mut self, target: Option<Target>) {
-        let key = match target {
-            Some(Target::ModalClose) => KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
-            Some(Target::ModalButton(i)) => {
-                let Some(m) = self.modal.as_ref() else {
-                    return;
-                };
-                let view = crate::ui::modal::ModalView {
-                    modal: m,
-                    connections: &self.store.connections,
-                    theme: &self.theme,
-                    bindings: &self.bindings,
-                    buttons: true,
-                };
-                match view.buttons().get(i) {
-                    Some(b) => b.key,
-                    None => return,
-                }
-            }
-            _ => return,
+    /// The buttons of the open dialog, in order (empty without one).
+    pub fn modal_buttons(&self) -> Vec<crate::ui::modal::DialogButton> {
+        let Some(m) = self.modal.as_ref() else {
+            return Vec::new();
         };
-        let _ = self.route_key(key);
+        crate::ui::modal::ModalView {
+            modal: m,
+            connections: &self.store.connections,
+            theme: &self.theme,
+            bindings: &self.bindings,
+            buttons: true,
+        }
+        .buttons()
+    }
+
+    /// Does what the key of the dialog button `target` does (`Esc` for the
+    /// close mark), returning what that key returns.
+    fn press_modal_button(&mut self, target: Target) -> Control {
+        let key = match target {
+            Target::ModalClose => KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            Target::ModalButton(i) => match self.modal_buttons().get(i) {
+                Some(b) => b.key,
+                None => return Control::Continue,
+            },
+            _ => return Control::Continue,
+        };
+        self.route_key(key)
     }
 }
