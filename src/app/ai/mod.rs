@@ -868,6 +868,23 @@ impl App {
         matches!(self.ai.input.key(k), InputOutcome::Edited)
     }
 
+    /// Bracketed paste in the focused AI tab: `text` goes to the end of
+    /// the question line, each line break (`\n`, `\r\n`, `\r`) as a
+    /// space, since the line holds one line. A selected call goes back to
+    /// typing, as with a typed character.
+    pub(super) fn ai_paste(&mut self, text: &str) {
+        if let Some(c) = self.ai_conv_mut() {
+            c.selected = None;
+        }
+        let input = &mut self.ai.input;
+        input.editing = true;
+        let text = text.replace("\r\n", " ");
+        input.text.extend(
+            text.chars()
+                .map(|c| if matches!(c, '\n' | '\r') { ' ' } else { c }),
+        );
+    }
+
     /// The AI tab of the active editor tab, ready to draw.
     pub(super) fn ai_panel<'a>(&'a self, focused: bool, theme: &'a Theme) -> AiPanel<'a> {
         let tab = self.tabs.active();
