@@ -449,3 +449,38 @@ fn editor_buttons_80x24() {
     let mut t = long_name_app("a-connection-name-of-forty-characters-x");
     insta::assert_snapshot!(t.screen_sized(80, 24));
 }
+
+#[test]
+fn plus_opens_a_console() {
+    let mut t = TestApp::with_buttons();
+    assert_eq!(t.app.tabs().len(), 1);
+    let (x, y) = t.find_on_screen("+");
+    t.click(x, y);
+    assert_eq!(t.app.tabs().len(), 2);
+}
+
+#[test]
+fn x_closes_an_inactive_tab() {
+    let mut t = TestApp::with_buttons();
+    t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    assert_eq!(t.app.tabs().len(), 3);
+    let active = t.app.tabs().active().title.clone();
+    assert_eq!(active, "console-3");
+    // The first `×` on the line is the first tab's.
+    let (x, y) = t.find_on_screen("×");
+    t.click(x, y);
+    assert_eq!(t.app.tabs().len(), 2);
+    assert_eq!(t.app.tabs().active().title, active);
+    assert!(t.app.tabs().iter().all(|tab| tab.title != "console-1"));
+}
+
+#[test]
+fn x_on_a_dirty_tab_asks() {
+    let mut t = TestApp::with_buttons();
+    t.type_str("x");
+    let (x, y) = t.find_on_screen("×");
+    t.click(x, y);
+    assert!(matches!(t.app.modal(), Some(Modal::Confirm { .. })));
+    assert_eq!(t.app.tabs().len(), 1);
+}

@@ -182,6 +182,7 @@ impl App {
             titles: &titles,
             active: self.tabs.active_index(),
             theme,
+            buttons: self.buttons_on(),
         };
         let tabs_layout = bar.layout(r.tabs_bar);
         for (i, rect) in &tabs_layout.tabs {
@@ -192,6 +193,14 @@ impl App {
         }
         if let Some(rect) = tabs_layout.next {
             hits.push(rect, Target::TabsOverflow(Side::Next));
+        }
+        for (i, rect) in &tabs_layout.close {
+            let id = ButtonId::CloseTabAt(*i);
+            hits.push(*rect, Target::Button { id, panel: None });
+        }
+        if let Some(rect) = tabs_layout.new_tab {
+            let id = ButtonId::Action(Action::NewConsole);
+            hits.push(rect, Target::Button { id, panel: None });
         }
         self.tabs_shown = tabs_layout
             .tabs

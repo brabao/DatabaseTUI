@@ -2,7 +2,7 @@
 source: tests/buttons_flow.rs
 expression: "t.screen_sized(120, 40)"
 ---
-╭ Arquivos ──────────────╮ [fixture] console-1                                                                          
+╭ Arquivos ──────────────╮ [fixture] console-1  × +                                                                     
 │  a.sql                 │╭ [fixture] ─────────────────────────────────────────────────────────────────────────────────╮
 │                        ││1                                                                                           │
 │                        ││                                                                                            │
