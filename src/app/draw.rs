@@ -357,12 +357,17 @@ impl App {
         } else {
             self.hint.as_str()
         };
+        self.draw_buttons(f, &r, &mut hits);
+        let (left_buttons, right_buttons) = self.status_buttons();
+        let buttons = self.buttons_on();
         f.render_widget(
             StatusBar {
                 hint,
                 mode: vim.as_ref().map(|(l, k)| (*l, k.as_str())),
                 message: self.status.as_ref().map(|(m, l)| (m.as_str(), *l)),
                 theme,
+                buttons: buttons.then_some((left_buttons.as_slice(), right_buttons.as_slice())),
+                hits: buttons.then_some(&mut hits),
             },
             r.status,
         );

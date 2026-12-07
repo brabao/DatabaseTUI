@@ -138,6 +138,11 @@ impl TestApp {
         Self::with_settings(|s| s.buttons = true)
     }
 
+    /// Like [`TestApp::vim`], with the clickable buttons on.
+    pub fn vim_with_buttons() -> TestApp {
+        Self::build_full(None, Keymap::Vim, "", None, |s| s.buttons = true)
+    }
+
     /// Like [`TestApp::with_connections_toml`], with `tweak` applied to the
     /// settings first.
     pub fn with_toml_and_settings(toml: &str, tweak: impl FnOnce(&mut Settings)) -> TestApp {
@@ -246,6 +251,7 @@ impl TestApp {
         before(&paths);
         let settings = Settings {
             clipboard: ClipboardMode::Osc52,
+            buttons: false,
             ..Settings::default()
         };
         let (tx, new_rx) = mpsc::channel();

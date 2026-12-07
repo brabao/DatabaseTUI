@@ -967,6 +967,12 @@ pub enum Msg {
     ButtonsOn,
     /// Status: the buttons are now hidden.
     ButtonsOff,
+    /// Button: editor fullscreen.
+    BtnMax,
+    /// Button: the command palette.
+    BtnPalette,
+    /// Button: the help dialog.
+    BtnHelp,
     /// Action: commit the active tab's transaction.
     KeyCommit,
     /// Action: roll back the active tab's transaction.
@@ -2422,6 +2428,11 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::ButtonsOn) => "Botões: ligados",
         (Locale::En, Msg::ButtonsOff) => "Buttons: off",
         (Locale::PtBr, Msg::ButtonsOff) => "Botões: desligados",
+        (Locale::En | Locale::PtBr, Msg::BtnMax) => "Max",
+        (Locale::En, Msg::BtnPalette) => "Commands",
+        (Locale::PtBr, Msg::BtnPalette) => "Comandos",
+        (Locale::En, Msg::BtnHelp) => "Help",
+        (Locale::PtBr, Msg::BtnHelp) => "Ajuda",
         (Locale::En, Msg::KeyCommit) => "Commit",
         (Locale::PtBr, Msg::KeyCommit) => "Commit",
         (Locale::En, Msg::KeyRollback) => "Rollback",

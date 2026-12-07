@@ -1576,13 +1576,13 @@ impl Bindings {
     /// with none, the command palette's (where every action is); with
     /// neither, nothing.
     pub fn key_hint(&self, a: Action) -> String {
-        self.first_key(a)
-            .or_else(|| self.first_key(Action::CommandPalette))
+        self.key_of(a)
+            .or_else(|| self.key_of(Action::CommandPalette))
             .unwrap_or_default()
     }
 
     /// The label of `a`'s first global key, else of its first key.
-    fn first_key(&self, a: Action) -> Option<String> {
+    pub fn key_of(&self, a: Action) -> Option<String> {
         let rows = || self.entries.iter().filter(|b| b.action == a);
         rows()
             .filter(|b| b.scope == Scope::Global)

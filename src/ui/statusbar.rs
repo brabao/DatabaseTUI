@@ -8,6 +8,8 @@ use ratatui::widgets::Widget;
 use unicode_width::UnicodeWidthStr;
 
 use crate::result::fit;
+use crate::ui::button_bar::{Button, ButtonBar};
+use crate::ui::hit::HitMap;
 use crate::ui::theme::Theme;
 
 /// Severity of a status message.
@@ -32,7 +34,15 @@ pub struct StatusBar<'a> {
     pub message: Option<(&'a str, MessageLevel)>,
     /// Colors.
     pub theme: &'a Theme,
+    /// The clickable buttons: the left group (after the mode label) and the
+    /// right group (at the end of the line); `None` draws none.
+    pub buttons: Option<(&'a [Button], &'a [Button])>,
+    /// Where the buttons register their click targets.
+    pub hits: Option<&'a mut HitMap>,
 }
+
+/// Columns kept for the message and hint when buttons take room.
+const MIN_TEXT: u16 = 20;
 
 impl Widget for StatusBar<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
@@ -80,10 +90,41 @@ impl Widget for StatusBar<'_> {
                 left += 1 + k.width();
             }
         }
-        let msg_w = self
-            .message
-            .map_or(0, |(m, _)| (m.width() + 1).min(w.saturating_sub(left + 1)));
-        let hint_w = w.saturating_sub(left + msg_w + 1);
+        // The right group first (up to half the line), then the left one
+        // (what is left, keeping room for the text).
+        let mut hits = self.hits;
+        let mut right_used = 0;
+        if let Some((l, r)) = self.buttons {
+            let bar = |buttons| ButtonBar {
+                buttons,
+                theme: self.theme,
+                panel: None,
+            };
+            let right = bar(r);
+            let used = right
+                .rects(0, area.y, area.width / 2)
+                .last()
+                .map_or(0, |(_, rc)| rc.right());
+            if used > 0 {
+                right.draw(buf, area.right() - used, area.y, used, hits.as_deref_mut());
+            }
+            right_used = usize::from(used);
+            let at = cols(left + 1);
+            let room = area
+                .width
+                .saturating_sub(used)
+                .saturating_sub(at)
+                .saturating_sub(MIN_TEXT);
+            let drawn = bar(l).draw(buf, area.x + at, area.y, room, hits);
+            if drawn > 0 {
+                left += 1 + usize::from(drawn);
+            }
+        }
+        let avail = w - right_used;
+        let msg_w = self.message.map_or(0, |(m, _)| {
+            (m.width() + 1).min(avail.saturating_sub(left + 1))
+        });
+        let hint_w = avail.saturating_sub(left + msg_w + 1);
         if hint_w > 0 {
             let hint = fit(self.hint, cols(hint_w));
             buf.set_string(
@@ -100,7 +141,7 @@ impl Widget for StatusBar<'_> {
                 MessageLevel::Error => self.theme.error,
             };
             let text = fit(m, cols(msg_w));
-            let x = area.x + area.width - cols(msg_w);
+            let x = area.x + cols(avail) - cols(msg_w);
             buf.set_string(x, area.y, text.trim_end(), Style::default().fg(color));
         }
     }
@@ -119,6 +160,8 @@ mod tests {
             mode: None,
             message: msg,
             theme: &theme,
+            buttons: None,
+            hits: None,
         }
         .render(area, &mut buf);
         buf
@@ -150,6 +193,8 @@ mod tests {
             mode: Some(("NORMAL", "2d")),
             message: Some(("boom", MessageLevel::Error)),
             theme: &theme,
+            buttons: None,
+            hits: None,
         }
         .render(area, &mut buf);
         let l = line(&buf);
@@ -166,6 +211,8 @@ mod tests {
             mode: Some(("INSERT", "")),
             message: None,
             theme: &theme,
+            buttons: None,
+            hits: None,
         }
         .render(area, &mut buf);
         assert!(line(&buf).starts_with(" INSERT  hint"), "{}", line(&buf));
@@ -177,6 +224,8 @@ mod tests {
             mode: Some(("VISUAL BLOCK", "2d")),
             message: None,
             theme: &theme,
+            buttons: None,
+            hits: None,
         }
         .render(area, &mut buf);
     }

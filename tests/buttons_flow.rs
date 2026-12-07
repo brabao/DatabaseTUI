@@ -3,6 +3,7 @@
 mod common;
 
 use crossterm::event::{KeyCode, KeyModifiers};
+use databasetui::app::layout::Focus;
 use databasetui::i18n::{tr, Msg};
 use databasetui::ui::modal::Modal;
 use databasetui::ui::statusbar::MessageLevel;
@@ -29,4 +30,113 @@ fn mouse_off_hides_buttons() {
         s.mouse = false;
     });
     assert!(!t.app.buttons_on());
+}
+
+fn status_row(t: &mut TestApp) -> String {
+    t.screen().lines().last().unwrap_or_default().to_string()
+}
+
+/// The cell of `needle` on the last screen line.
+fn on_status(t: &mut TestApp, needle: &str) -> (u16, u16) {
+    let (x, y) = t.find_on_screen(needle);
+    let last = u16::try_from(t.screen().lines().count()).unwrap() - 1;
+    assert_eq!(y, last, "{needle:?} is not on the status line");
+    (x, y)
+}
+
+fn files_btn() -> String {
+    format!(
+        "[{} {}",
+        first_char(tr(Msg::FilesTitle)),
+        tr(Msg::FilesTitle)
+    )
+}
+
+fn first_char(s: &str) -> &str {
+    &s[..s.chars().next().unwrap().len_utf8()]
+}
+
+#[test]
+fn status_bar_brings_back_a_hidden_panel() {
+    let mut t = TestApp::with_buttons();
+    t.plain(KeyCode::F(1));
+    t.plain(KeyCode::F(1));
+    assert!(!t.app.visibility().files);
+    let (x, y) = on_status(&mut t, &files_btn());
+    t.click(x + 1, y);
+    assert!(t.app.visibility().files);
+    assert_eq!(t.app.focus(), Focus::Files);
+}
+
+#[test]
+fn status_bar_hides_a_visible_panel() {
+    let mut t = TestApp::with_buttons();
+    assert_eq!(t.app.focus(), Focus::Editor);
+    let label = format!(
+        "[{} {}",
+        first_char(tr(Msg::DbTreeTitle)),
+        tr(Msg::DbTreeTitle)
+    );
+    let (x, y) = on_status(&mut t, &label);
+    t.click(x + 1, y);
+    assert!(!t.app.visibility().databases);
+    assert_eq!(t.app.focus(), Focus::Editor);
+}
+
+#[test]
+fn palette_and_help_buttons() {
+    let mut t = TestApp::with_buttons();
+    let (x, y) = on_status(&mut t, &format!("[≡ {}", tr(Msg::BtnPalette)));
+    t.click(x + 1, y);
+    assert!(matches!(t.app.modal(), Some(Modal::Palette(_))));
+    t.plain(KeyCode::Esc);
+    let (x, y) = on_status(&mut t, &format!("[? {}", tr(Msg::BtnHelp)));
+    t.click(x + 1, y);
+    assert!(matches!(t.app.modal(), Some(Modal::Help { .. })));
+}
+
+#[test]
+fn release_elsewhere_does_nothing() {
+    let mut t = TestApp::with_buttons();
+    let (x, y) = on_status(&mut t, &files_btn());
+    t.drag((x + 1, y), (x + 1, y - 3));
+    assert!(t.app.visibility().files);
+}
+
+#[test]
+fn double_click_runs_once_per_release() {
+    let mut t = TestApp::with_buttons();
+    let (x, y) = on_status(&mut t, &format!("[M {}", tr(Msg::BtnMax)));
+    t.double_click(x + 1, y);
+    assert!(!t.app.visibility().fullscreen);
+}
+
+#[test]
+fn release_needs_the_same_button() {
+    let mut t = TestApp::with_buttons();
+    let label = format!(
+        "[{} {}",
+        first_char(tr(Msg::DbTreeTitle)),
+        tr(Msg::DbTreeTitle)
+    );
+    let (fx, y) = on_status(&mut t, &files_btn());
+    let (dx, _) = on_status(&mut t, &label);
+    t.drag((fx + 1, y), (dx + 1, y));
+    assert!(t.app.visibility().files && t.app.visibility().databases);
+}
+
+#[test]
+fn buttons_off_status_bar_is_unchanged() {
+    let mut t = TestApp::new();
+    assert!(!status_row(&mut t).contains('['));
+}
+
+#[test]
+fn vim_click_clears_a_pending_count() {
+    let mut t = TestApp::vim_with_buttons();
+    t.plain(KeyCode::Char('3'));
+    assert!(status_row(&mut t).contains(" 3"), "{}", status_row(&mut t));
+    let (x, y) = on_status(&mut t, &format!("[M {}", tr(Msg::BtnMax)));
+    t.click(x + 1, y);
+    assert!(!status_row(&mut t).contains(" 3"), "{}", status_row(&mut t));
 }
