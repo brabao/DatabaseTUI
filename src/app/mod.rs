@@ -299,6 +299,8 @@ pub struct App {
     /// Whether clickable buttons are drawn (`buttons` in `config.toml`);
     /// they also need the mouse, see [`App::buttons_on`].
     buttons: bool,
+    /// Which glyphs the UI draws (`icons` in `config.toml`).
+    icons: crate::ui::icons::IconSet,
     /// What the last frame drew, for the mouse to find its target.
     hits: crate::ui::hit::HitMap,
     /// The mouse's state between events (the last press, the drag).
@@ -512,6 +514,7 @@ impl App {
             ssh_input_from: Instant::now(),
             mouse_enabled: settings.mouse,
             buttons: settings.buttons,
+            icons: settings.icons,
             hits: crate::ui::hit::HitMap::default(),
             mouse: mouse::MouseState::default(),
             mouse_clock: None,
@@ -870,6 +873,11 @@ impl App {
     /// `buttons` setting (the palette's "Show/hide buttons" flips it).
     pub fn buttons_on(&self) -> bool {
         self.mouse_enabled && self.buttons
+    }
+
+    /// Which glyphs the UI draws (`icons` in `config.toml`).
+    pub fn icons(&self) -> crate::ui::icons::IconSet {
+        self.icons
     }
 
     /// Makes mouse events happen at `at` instead of now, so tests decide
