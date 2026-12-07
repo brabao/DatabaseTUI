@@ -319,6 +319,9 @@ impl AiPanel<'_> {
         };
         let mode_label = format!("{}: ", self.t(Msg::AiModeLabel));
         let mode_text = match (mode, self.tx) {
+            (AgentMode::Free, Some(1)) => {
+                format!("● {mode_name} · {}", self.t(Msg::AiTxOpenOne))
+            }
             (AgentMode::Free, Some(n)) => format!(
                 "● {mode_name} · {}",
                 textf(self.locale, Msg::AiTxOpen, &[("n", &n)])
@@ -763,6 +766,22 @@ mod tests {
             let mut p = panel(Some(&c), None, &theme, locale);
             p.tx = Some(2);
             insta::assert_snapshot!(format!("header_tx_{tag}"), screen(p, 100, 4));
+        }
+    }
+
+    #[test]
+    fn one_open_change_is_singular() {
+        let theme = Theme::default();
+        let mut c = Conversation::new();
+        c.toggle_mode();
+        for (locale, want) in [
+            (Locale::En, "transaction open (1 change)"),
+            (Locale::PtBr, "transação aberta (1 alteração)"),
+        ] {
+            let mut p = panel(Some(&c), None, &theme, locale);
+            p.tx = Some(1);
+            let header = screen(p, 100, 4);
+            assert!(header.contains(want), "{header}");
         }
     }
 

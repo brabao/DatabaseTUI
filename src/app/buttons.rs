@@ -378,8 +378,14 @@ impl App {
                 3,
             ),
             mode,
-            b(Action::AiSetKey, Msg::BtnApiKey, None, true, 4),
         ];
+        // The agent's transaction (Free mode): Commit and Rollback act on it,
+        // as F7 and F8 do with the AI tab focused.
+        if self.ai_tx_open(self.tabs.active().id) {
+            buttons.push(b(Action::Commit, Msg::BtnCommit, None, true, 1));
+            buttons.push(b(Action::Rollback, Msg::BtnRollback, None, true, 1));
+        }
+        buttons.push(b(Action::AiSetKey, Msg::BtnApiKey, None, true, 4));
         if has_calls {
             buttons.push(b(
                 Action::AiExpandCall,

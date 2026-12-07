@@ -1039,6 +1039,61 @@ fn ai_mode_button_toggles() {
     assert!(b.active);
 }
 
+/// The AI bar in Free mode after the agent wrote: Commit and Rollback act on
+/// the agent's transaction (as F7 and F8 with the AI tab focused).
+fn ai_with_agent_write() -> TestApp {
+    let mut t = ai_buttons_app(vec![
+        FakeStep::Reply(call(
+            "c1",
+            "run_sql",
+            json!({ "sql": "create table ai_t (x integer)" }),
+        )),
+        FakeStep::Reply(text("feito")),
+    ]);
+    press(&mut t, Action::AiToggleMode, Focus::Bottom);
+    t.type_str("crie");
+    t.plain(KeyCode::Enter);
+    t.pump_until("the agent's transaction", TIMEOUT, |a| {
+        a.ai_transaction().is_some()
+    });
+    t.screen();
+    t
+}
+
+#[test]
+fn ai_commit_and_rollback_buttons_only_with_the_agents_transaction() {
+    let mut t = ai_buttons_app(vec![]);
+    t.screen();
+    for a in [Action::Commit, Action::Rollback] {
+        assert!(
+            dock_button(&t, BottomTab::Ai, a).is_none(),
+            "{a:?} without a transaction"
+        );
+    }
+    let mut t = ai_with_agent_write();
+    for a in [Action::Commit, Action::Rollback] {
+        let b = dock_button(&t, BottomTab::Ai, a).expect("button");
+        assert!(b.enabled, "{a:?}");
+        assert!(dock_hit(&mut t, a).is_some(), "{a:?} is clickable");
+    }
+}
+
+#[test]
+fn ai_commit_button_commits_the_agents_transaction() {
+    let mut t = ai_with_agent_write();
+    let table = "select count(*) from sqlite_master where name = 'ai_t'";
+    assert_eq!(t.fixture_scalar(table), 0);
+    let r = dock_hit(&mut t, Action::Commit).expect("commit button");
+    t.click(r.x, r.y);
+    t.pump_until("the commit", TIMEOUT, |a| {
+        a.status_message()
+            .is_some_and(|(m, _)| m == tr(Msg::TxCommitted))
+    });
+    assert_eq!(t.fixture_scalar(table), 1);
+    t.screen();
+    assert!(dock_button(&t, BottomTab::Ai, Action::Commit).is_none());
+}
+
 #[test]
 fn ai_blocker_buttons() {
     // No connection: only the way out of it.

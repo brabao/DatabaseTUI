@@ -508,6 +508,8 @@ pub enum Msg {
     /// The Free mode's open transaction in the header; arg `n` (the
     /// statements that wrote in it).
     AiTxOpen,
+    /// The agent's transaction with exactly one change.
+    AiTxOpenOne,
     /// Title of the dialog asking before a statement of the agent.
     AiConfirmTitle,
     /// The agent's statement commits the open transaction at once
@@ -1990,6 +1992,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::AiModeFree) => "Livre",
         (Locale::En, Msg::AiTxOpen) => "transaction open ({n} changes)",
         (Locale::PtBr, Msg::AiTxOpen) => "transação aberta ({n} alterações)",
+        (Locale::En, Msg::AiTxOpenOne) => "transaction open (1 change)",
+        (Locale::PtBr, Msg::AiTxOpenOne) => "transação aberta (1 alteração)",
         (Locale::En, Msg::AiConfirmTitle) => "The agent wants to run",
         (Locale::PtBr, Msg::AiConfirmTitle) => "O agente quer executar",
         (Locale::En, Msg::AiConfirmImplicitCommit) => {
