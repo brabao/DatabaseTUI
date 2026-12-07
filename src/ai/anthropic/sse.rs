@@ -131,7 +131,13 @@ impl SseReader {
                 if i != self.blocks.len() {
                     return Err(ProviderError::Protocol("unexpected block index".into()));
                 }
-                self.blocks.push(ev["content_block"].clone());
+                let block = &ev["content_block"];
+                // Every block is an object with a type: the deltas and the
+                // tool input are set as its fields.
+                if !block.is_object() || !block["type"].is_string() {
+                    return Err(ProviderError::Protocol("malformed content block".into()));
+                }
+                self.blocks.push(block.clone());
             }
             "content_block_delta" => self.block_delta(&ev, deltas)?,
             "content_block_stop" => {
@@ -185,7 +191,21 @@ impl SseReader {
             .blocks
             .get_mut(i)
             .ok_or_else(|| ProviderError::Protocol("delta for unknown block".into()))?;
-        match d["type"].as_str().unwrap_or_default() {
+        let kind = d["type"].as_str().unwrap_or_default();
+        // The block type each known delta belongs to; a delta of another
+        // block would add its fields to this one (resent as `raw`).
+        let belongs = match kind {
+            "text_delta" => Some("text"),
+            "thinking_delta" | "signature_delta" => Some("thinking"),
+            "input_json_delta" => Some("tool_use"),
+            _ => None,
+        };
+        if belongs.is_some_and(|t| block["type"].as_str() != Some(t)) {
+            return Err(ProviderError::Protocol(format!(
+                "{kind} for a block of another type"
+            )));
+        }
+        match kind {
             "text_delta" => {
                 let t = d["text"].as_str().unwrap_or_default();
                 append(block, "text", t);
