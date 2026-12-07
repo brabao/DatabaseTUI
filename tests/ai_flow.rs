@@ -1740,16 +1740,18 @@ fn env_key_wins() {
         fake,
     });
     let mut t = TestApp::new();
+    t.app.set_provider_factory(factory.clone());
+    t.pick_connection();
+    alt5(&mut t);
+    // Load the stored key into memory first: the lookup finds it.
     t.keyring
         .set(
             databasetui::app::AI_KEY_ID,
             &Secret::new("from-keyring".into()),
         )
         .unwrap();
-    t.app.set_provider_factory(factory.clone());
+    t.pump_for(Duration::from_millis(200));
     t.app.set_ai_env_key(Some("from-env".into()));
-    t.pick_connection();
-    alt5(&mut t);
     ask(&mut t, "oi");
     t.pump_until("the answer", TIMEOUT, done);
     assert_eq!(*factory.keys.lock().unwrap(), vec!["from-env".to_string()]);
@@ -1765,6 +1767,8 @@ fn env_key_wins() {
 #[test]
 fn key_never_rendered() {
     let (mut t, _fake) = key_app(vec![], true);
+    // The keyring answered (nothing found): the panel behind says so.
+    t.pump_for(Duration::from_millis(200));
     set_key_from_palette(&mut t);
     assert!(modal_is_key(&t.app));
     t.type_str("sk-ant-very-secret");
@@ -1836,4 +1840,54 @@ fn key_stays_in_memory_when_the_keyring_is_dead() {
         done(a) && turn_kinds(a).len() == 4
     });
     assert_eq!(fake.requests().len(), 2);
+}
+
+#[test]
+fn panel_never_claims_no_key_when_the_keyring_has_one() {
+    let (mut t, fake) = {
+        let fake = FakeProvider::new(vec![FakeStep::Reply(text("um"))]);
+        let mut t = TestApp::new();
+        t.keyring
+            .set(
+                databasetui::app::AI_KEY_ID,
+                &Secret::new("from-keyring".into()),
+            )
+            .unwrap();
+        t.app
+            .set_provider_factory(Arc::new(FakeFactory(fake.clone())));
+        t.pick_connection();
+        alt5(&mut t);
+        (t, fake)
+    };
+    // Right after opening the tab, and while the lookup runs or ends.
+    assert!(!t.screen().contains(tr(Msg::AiNoKey)));
+    t.pump_for(Duration::from_millis(200));
+    assert!(!t.screen().contains(tr(Msg::AiNoKey)));
+    ask(&mut t, "oi");
+    assert!(t.app.modal().is_none());
+    t.pump_until("the answer", TIMEOUT, done);
+    assert_eq!(fake.requests().len(), 1);
+}
+
+#[test]
+fn panel_says_no_key_once_the_keyring_found_nothing() {
+    let (mut t, _fake) = key_app(vec![], true);
+    let no_key = tr(Msg::AiNoKey);
+    for _ in 0..100 {
+        t.pump_for(Duration::from_millis(20));
+        if t.screen().contains(no_key) {
+            return;
+        }
+    }
+    panic!("the panel never said there is no key:\n{}", t.screen());
+}
+
+#[test]
+fn blank_key_is_refused_in_the_dialog() {
+    let (mut t, _fake) = key_app(vec![], true);
+    set_key_from_palette(&mut t);
+    t.type_str("   ");
+    t.plain(KeyCode::Enter);
+    assert!(modal_is_key(&t.app));
+    assert!(t.screen().contains(tr(Msg::AiKeyEmpty)));
 }
