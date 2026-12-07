@@ -39,6 +39,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A guide to the AI agent in both languages (`docs/*/guides/ai-agent.md`), and its limits in the reference pages.
 - A documentation website at <https://brabao.github.io/DatabaseTUI/>, built from the same pages.
 
+### Security
+
+- `serde_json` 1.0.157, for RUSTSEC-2026-0649 and RUSTSEC-2026-0650 (the agent parses JSON
+  that comes from the provider).
+
 ## [0.1.0] - 2026-12-05
 
 ### Added
