@@ -128,6 +128,26 @@ fn prompt_tables(cache: &MetadataCache, key: &MetaKey, cat: &Catalog) -> Option<
     Some(names)
 }
 
+/// `note` followed by `add` in the same system turn.
+fn add_note(note: Option<String>, add: &str) -> String {
+    match note {
+        Some(n) if !n.is_empty() => format!("{n}\n\n{add}"),
+        _ => add.to_string(),
+    }
+}
+
+/// What to tell the model when the tab's database went from `recorded`
+/// (the one the prompt or the last note named) to `now`: only a switch
+/// from a known database says anything.
+fn database_note(recorded: Option<&str>, now: Option<&str>) -> Option<String> {
+    let old = recorded?;
+    match now {
+        Some(db) if db == old => None,
+        Some(db) => Some(format!("The user switched the current database to {db}.")),
+        None => Some("The user switched to the connection's default database.".to_string()),
+    }
+}
+
 /// One editor tab's conversation.
 pub(super) struct AiConv {
     /// The id of the conversation's current (or last) question; events of
@@ -548,7 +568,7 @@ impl App {
         entry.id = id;
         entry.label = provider.label();
         if std::mem::take(&mut entry.tx_note) {
-            entry.conv.note = Some(TX_ROLLED_BACK.to_string());
+            entry.conv.note = Some(add_note(entry.conv.note.take(), TX_ROLLED_BACK));
         }
         let system = match &entry.system {
             Some(s) => s.clone(),
@@ -559,19 +579,12 @@ impl App {
                 s
             }
         };
-        if entry.prompt_db != cx.database {
-            // The prompt keeps naming the old database; the model hears of
-            // the change like it hears of a mode change.
-            let said = match &cx.database {
-                Some(db) => format!("The user switched the current database to {db}."),
-                None => "The user switched to the connection's default database.".to_string(),
-            };
-            entry.conv.note = Some(match entry.conv.note.take() {
-                Some(n) => format!("{n}\n\n{said}"),
-                None => said,
-            });
-            entry.prompt_db = cx.database.clone();
+        if let Some(said) = database_note(entry.prompt_db.as_deref(), cx.database.as_deref()) {
+            entry.conv.note = Some(add_note(entry.conv.note.take(), &said));
         }
+        // An unknown database that became known is not a switch (the
+        // prompt said "unknown"); the model is told nothing.
+        entry.prompt_db = cx.database.clone();
         entry.conv.ask(question);
         let spec = TurnSpec {
             provider,
@@ -905,4 +918,29 @@ struct Called {
     call_id: String,
     reply: ToolReply,
     since: Instant,
+}
+
+#[cfg(test)]
+mod prompt_note_tests {
+    use super::*;
+
+    #[test]
+    fn a_database_note_needs_a_known_database_that_changed() {
+        assert_eq!(database_note(None, Some("app")), None);
+        assert_eq!(database_note(None, None), None);
+        assert_eq!(database_note(Some("app"), Some("app")), None);
+        let said = database_note(Some("app"), Some("other")).unwrap();
+        assert!(said.contains("other"), "{said}");
+        assert!(database_note(Some("app"), None).is_some());
+    }
+
+    #[test]
+    fn notes_pile_up_in_order_without_loss() {
+        assert_eq!(add_note(None, "a"), "a");
+        let n = add_note(Some("kept".into()), TX_ROLLED_BACK);
+        assert_eq!(n, format!("kept\n\n{TX_ROLLED_BACK}"));
+        let n = add_note(Some(n), "db");
+        assert_eq!(n.matches(TX_ROLLED_BACK).count(), 1);
+        assert!(n.starts_with("kept") && n.ends_with("db"));
+    }
 }
