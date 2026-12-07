@@ -147,7 +147,8 @@ impl App {
             Target::EditorTab(_)
             | Target::TabsOverflow(_)
             | Target::BottomTab(_)
-            | Target::ResultTab(_) => self.mouse.press = Some(Press { target, count }),
+            | Target::ResultTab(_)
+            | Target::Button { .. } => self.mouse.press = Some(Press { target, count }),
             Target::TreeRow(f, i) => {
                 self.focus_panel(f);
                 self.select_tree_row(f, i);
@@ -218,8 +219,8 @@ impl App {
             }
             // Only reachable with a dialog open.
             Target::ModalItem(_) | Target::Modal => {}
-            // Button clicks are handled elsewhere.
-            Target::Button { .. } | Target::ModalButton(_) | Target::ModalClose => {}
+            // Dialog buttons are handled elsewhere.
+            Target::ModalButton(_) | Target::ModalClose => {}
         }
     }
 
@@ -253,6 +254,9 @@ impl App {
             // The marker acts once, even when it is pressed twice.
             Target::TreeMarker(f, _) if press.count == 1 => self.toggle_tree_row(f),
             Target::PlanMarker(_) if press.count == 1 => self.dispatch_plan_toggle(),
+            Target::Button { id, panel } => {
+                self.press_button(id, panel);
+            }
             _ => {}
         }
     }

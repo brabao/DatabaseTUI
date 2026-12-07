@@ -175,6 +175,36 @@ pub fn panel_key(v: &mut Visibility, focus: Focus, panel: PanelKey) -> Focus {
     target
 }
 
+/// Applies a panel button: a visible panel is hidden (focused or not), a
+/// hidden one is shown and focused (leaving fullscreen if needed), and the
+/// dock's other tab is switched to and focused. Returns the new focus.
+pub fn show_panel(v: &mut Visibility, focus: Focus, panel: PanelKey) -> Focus {
+    let target = match panel {
+        PanelKey::Files => Focus::Files,
+        PanelKey::Databases => Focus::Databases,
+        PanelKey::Bottom(_) => Focus::Bottom,
+    };
+    let shown = match panel {
+        PanelKey::Bottom(tab) => v.is_visible(target) && v.bottom == Some(tab),
+        _ => v.is_visible(target),
+    };
+    if shown {
+        match panel {
+            PanelKey::Files => v.files = false,
+            PanelKey::Databases => v.databases = false,
+            PanelKey::Bottom(_) => v.bottom = None,
+        }
+        return clamp_focus(focus, v);
+    }
+    v.fullscreen = false;
+    match panel {
+        PanelKey::Files => v.files = true,
+        PanelKey::Databases => v.databases = true,
+        PanelKey::Bottom(tab) => v.bottom = Some(tab),
+    }
+    target
+}
+
 /// A divider between panels that can be moved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Divider {
@@ -596,6 +626,45 @@ mod tests {
         let f = panel_key(&mut v, Focus::Editor, PanelKey::Files);
         assert_eq!(f, Focus::Files);
         assert!(!v.fullscreen && v.is_visible(Focus::Files));
+    }
+
+    #[test]
+    fn show_panel_hides_a_visible_panel_even_unfocused() {
+        let mut v = Visibility::default();
+        let f = show_panel(&mut v, Focus::Editor, PanelKey::Files);
+        assert_eq!(f, Focus::Editor);
+        assert!(!v.files);
+    }
+
+    #[test]
+    fn show_panel_shows_and_focuses_a_hidden_one() {
+        let mut v = Visibility::default();
+        v.toggle_files();
+        let f = show_panel(&mut v, Focus::Editor, PanelKey::Files);
+        assert_eq!(f, Focus::Files);
+        assert!(v.files);
+    }
+
+    #[test]
+    fn show_panel_switches_the_dock_tab() {
+        let mut v = Visibility {
+            bottom: Some(BottomTab::Output),
+            ..Visibility::default()
+        };
+        let f = show_panel(&mut v, Focus::Editor, PanelKey::Bottom(BottomTab::Result));
+        assert_eq!((f, v.bottom), (Focus::Bottom, Some(BottomTab::Result)));
+        // The shown tab hides the dock.
+        let f = show_panel(&mut v, f, PanelKey::Bottom(BottomTab::Result));
+        assert_eq!((f, v.bottom), (Focus::Editor, None));
+    }
+
+    #[test]
+    fn show_panel_leaves_fullscreen() {
+        let mut v = Visibility::default();
+        v.toggle_fullscreen();
+        let f = show_panel(&mut v, Focus::Editor, PanelKey::Databases);
+        assert_eq!(f, Focus::Databases);
+        assert!(!v.fullscreen && v.is_visible(Focus::Databases));
     }
 
     #[test]

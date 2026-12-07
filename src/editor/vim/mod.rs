@@ -493,7 +493,7 @@ impl Vim {
 
     /// Drops the keys of a command in progress (count, operator, `g`,
     /// `f`…) and closes the command line.
-    fn clear_pending(&mut self) {
+    pub(crate) fn clear_pending(&mut self) {
         self.cmdline = None;
         self.pending.clear();
         self.count = None;
