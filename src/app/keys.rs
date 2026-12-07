@@ -169,6 +169,8 @@ pub enum Action {
     /// Switch the editor between the standard and the vim keymap (palette
     /// only).
     ToggleKeymap,
+    /// Show or hide the clickable buttons (palette only).
+    ToggleButtons,
     /// Switch the active tab between autocommit and manual transactions
     /// (palette only).
     ToggleTxMode,
@@ -264,6 +266,7 @@ impl Action {
         Action::Find,
         Action::Replace,
         Action::ToggleKeymap,
+        Action::ToggleButtons,
         Action::ToggleTxMode,
         Action::ReloadSnippets,
         Action::ToggleAi,
@@ -280,6 +283,7 @@ impl Action {
     pub const PALETTE_ONLY: &'static [Action] = &[
         Action::ResetLayout,
         Action::ToggleKeymap,
+        Action::ToggleButtons,
         Action::ToggleTxMode,
         Action::ReloadSnippets,
         Action::AiSetKey,
@@ -372,6 +376,7 @@ impl Action {
             Action::Find => Msg::KeyFind,
             Action::Replace => Msg::KeyReplace,
             Action::ToggleKeymap => Msg::KeyToggleKeymap,
+            Action::ToggleButtons => Msg::KeyToggleButtons,
             Action::ToggleTxMode => Msg::KeyToggleTxMode,
             Action::ReloadSnippets => Msg::KeyReloadSnippets,
             Action::ToggleAi => Msg::KeyToggleAi,
@@ -458,6 +463,7 @@ impl Action {
             Action::Find => "find",
             Action::Replace => "replace",
             Action::ToggleKeymap => "toggle_keymap",
+            Action::ToggleButtons => "toggle_buttons",
             Action::ToggleTxMode => "toggle_tx_mode",
             Action::ReloadSnippets => "reload_snippets",
             Action::ToggleAi => "toggle_ai",
@@ -2100,6 +2106,7 @@ mod tests {
             | Action::Find
             | Action::Replace
             | Action::ToggleKeymap
+            | Action::ToggleButtons
             | Action::ToggleTxMode
             | Action::ReloadSnippets
             | Action::ToggleAi
@@ -2156,6 +2163,7 @@ mod tests {
             assert!(Action::ALL.contains(a), "{a:?}");
         }
         assert!(Action::PALETTE_ONLY.contains(&Action::ToggleKeymap));
+        assert!(Action::PALETTE_ONLY.contains(&Action::ToggleButtons));
         assert!(Action::PALETTE_ONLY.contains(&Action::ToggleTxMode));
     }
 

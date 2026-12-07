@@ -67,7 +67,7 @@ one of the panels' navigation keys (`is_nav_key`, which asks `NavKeys::translate
 `[keys.vim]` gives the leader keys (`LeaderKeys`), kept in `editor::vim::VimShared`, and
 resolves its conflicts the same way.
 
-Actions without a shortcut (`ToggleKeymap`, `ToggleTxMode`, `ReloadSnippets`) are listed in
+Actions without a shortcut (`ToggleKeymap`, `ToggleButtons`, `ToggleTxMode`, `ReloadSnippets`) are listed in
 `Action::PALETTE_ONLY`: the palette shows them, and the table must not bind them.
 
 ### Key routing

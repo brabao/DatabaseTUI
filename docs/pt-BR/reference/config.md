@@ -18,6 +18,7 @@ com o padrão e o resto do arquivo vale.
 | `clipboard` | string | `"auto"` | `"auto"`, `"osc52"`, `"system"` | Como as cópias chegam à área de transferência do sistema: `auto` envia OSC 52 e também preenche a área de transferência do sistema quando há uma local, `osc52` só envia OSC 52 (funciona por SSH), `system` só usa a área de transferência do sistema (volta para OSC 52 quando ela não está disponível) |
 | `keymap` | string | `"standard"` | `"standard"`, `"vim"` | O esquema de teclas do editor (veja [Modo vim](../guides/vim-mode.md)) |
 | `mouse` | booleano | `true` | `true`, `false` | Se o mouse age no app (veja [Mouse](../guides/mouse.md)); `false` deixa o mouse com o terminal (seleção de texto) |
+| `buttons` | booleano | `true` | `true`, `false` | Se os botões clicáveis aparecem (também exigem `mouse = true`); "Mostrar/ocultar botões" na paleta alterna na sessão |
 | `connect_timeout_secs` | inteiro | `10` | de 1 a 120 | Quanto tempo abrir uma conexão de rede pode levar, em segundos |
 
 ## `[editor]`
@@ -142,6 +143,7 @@ language = "pt-BR"
 clipboard = "auto"
 keymap = "vim"
 mouse = true
+buttons = true
 connect_timeout_secs = 20
 
 [editor]

@@ -18,6 +18,7 @@ that entry keeps its default and the rest of the file still applies.
 | `clipboard` | string | `"auto"` | `"auto"`, `"osc52"`, `"system"` | How copies reach the system clipboard: `auto` sends OSC 52 and also fills the system clipboard when a local one is available, `osc52` only sends OSC 52 (works over SSH), `system` only uses the system clipboard (falls back to OSC 52 when unavailable) |
 | `keymap` | string | `"standard"` | `"standard"`, `"vim"` | The editor's key scheme (see [Vim mode](../guides/vim-mode.md)) |
 | `mouse` | boolean | `true` | `true`, `false` | Whether the mouse acts in the app (see [Mouse](../guides/mouse.md)); `false` leaves it to the terminal (text selection) |
+| `buttons` | boolean | `true` | `true`, `false` | Whether clickable buttons are drawn (they also need `mouse = true`); the palette's "Show/hide buttons" flips it for the session |
 | `connect_timeout_secs` | integer | `10` | 1 to 120 | How long opening a network connection may take, in seconds |
 
 ## `[editor]`
@@ -142,6 +143,7 @@ language = "en"
 clipboard = "auto"
 keymap = "vim"
 mouse = true
+buttons = true
 connect_timeout_secs = 20
 
 [editor]

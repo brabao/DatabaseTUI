@@ -442,6 +442,8 @@ pub struct Settings {
     /// Whether the mouse is captured (clicks, wheel and drag act in the
     /// app); `false` leaves it to the terminal (text selection).
     pub mouse: bool,
+    /// Whether clickable buttons are drawn (they also need `mouse`).
+    pub buttons: bool,
     /// Editor defaults.
     pub editor: EditorDefaults,
     /// How long opening a network connection may take
@@ -477,6 +479,7 @@ impl Default for Settings {
             clipboard: ClipboardMode::default(),
             keymap: Keymap::default(),
             mouse: true,
+            buttons: true,
             editor: EditorDefaults::default(),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             completion: CompletionSettings::default(),
@@ -650,6 +653,22 @@ mod tests {
         std::fs::write(&path, "mouse = false\n").unwrap();
         let (s, warn) = Settings::load(&path);
         assert_eq!((s.mouse, warn), (false, None));
+    }
+
+    #[test]
+    fn buttons_are_on_unless_the_file_says_otherwise() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert!(Settings::default().buttons);
+        std::fs::write(&path, "buttons = false\n").unwrap();
+        let (s, warn) = Settings::load(&path);
+        assert_eq!((s.buttons, warn), (false, None));
+        std::fs::write(&path, "buttons = \"x\"\n").unwrap();
+        let (s, warn) = Settings::load(&path);
+        std::fs::write(&path, "mouse = \"x\"\n").unwrap();
+        let (_, mouse_warn) = Settings::load(&path);
+        assert_eq!(s, Settings::default());
+        assert!(warn.is_some() && mouse_warn.is_some());
     }
 
     #[test]
