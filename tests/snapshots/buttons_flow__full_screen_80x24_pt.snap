@@ -1,6 +1,5 @@
 ---
 source: tests/buttons_flow.rs
-assertion_line: 1244
 expression: "without_timing(&t.screen_sized(80, 24))"
 ---
 ╭ Arquivos ────────────╮ [fixture] console-1●  × +                              
