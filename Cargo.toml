@@ -23,6 +23,9 @@ path = "src/main.rs"
 # The in-memory fake driver (`db::testing`) used by tests and examples. Off in
 # release builds; the dev-dependency on this crate turns it on for them.
 testing = []
+# The recording binary of scripts/demos.sh: the AI provider reads its address from
+# DATABASETUI_DEMO_AI_URL (the replay server of demos/ai_replay.py). Never in release builds.
+demo = []
 
 [profile.release]
 lto = "thin"

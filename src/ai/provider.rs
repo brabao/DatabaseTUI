@@ -50,7 +50,54 @@ pub struct DefaultProviders;
 impl ProviderFactory for DefaultProviders {
     fn make(&self, _name: &str, cfg: &ProviderSettings, key: Secret) -> Arc<dyn Provider> {
         match cfg.kind {
-            ProviderKind::Anthropic => Arc::new(AnthropicProvider::new(cfg.clone(), key)),
+            ProviderKind::Anthropic => {
+                let provider = AnthropicProvider::new(cfg.clone(), key);
+                // Only the recording binary of scripts/demos.sh reads the
+                // variable: release builds never redirect the API.
+                #[cfg(feature = "demo")]
+                let provider = match demo_base_url(std::env::var(DEMO_AI_URL_VAR).ok()) {
+                    Some(url) => provider.with_base_url(&url),
+                    None => provider,
+                };
+                Arc::new(provider)
+            }
         }
+    }
+}
+
+/// The variable that points the recording binary (feature `demo`) at the
+/// local replay server of demos/ai_replay.py.
+#[cfg_attr(not(feature = "demo"), allow(dead_code))]
+pub(crate) const DEMO_AI_URL_VAR: &str = "DATABASETUI_DEMO_AI_URL";
+
+/// The API address that `value` (the variable's content) stands for: with
+/// the `demo` feature, a non-empty value; without it, never one.
+#[cfg(feature = "demo")]
+fn demo_base_url(value: Option<String>) -> Option<String> {
+    value.filter(|v| !v.is_empty())
+}
+
+/// The API address that `value` (the variable's content) stands for: with
+/// the `demo` feature, a non-empty value; without it, never one.
+#[cfg(not(feature = "demo"))]
+#[cfg_attr(not(test), allow(dead_code))]
+fn demo_base_url(_value: Option<String>) -> Option<String> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demo_url_only_with_the_demo_feature() {
+        let got = demo_base_url(Some("http://127.0.0.1:9".into()));
+        if cfg!(feature = "demo") {
+            assert_eq!(got.as_deref(), Some("http://127.0.0.1:9"));
+            assert_eq!(demo_base_url(Some(String::new())), None);
+        } else {
+            assert_eq!(got, None);
+        }
+        assert_eq!(demo_base_url(None), None);
     }
 }
