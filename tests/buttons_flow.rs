@@ -1502,3 +1502,42 @@ fn double_click_on_a_dialog_button_does_not_fall_through() {
     assert_eq!(TestApp::result_rows(&t.app), 0);
     assert!(t.app.output().entries.is_empty());
 }
+
+// ---- Final review: the status message keeps its room ----
+
+/// A failed run on the fixture, which leaves its long error on the status
+/// line.
+fn long_status_message(mut t: TestApp) -> TestApp {
+    t.pick_connection();
+    t.type_str("select * from a_table_whose_name_is_long_enough");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the error", TIMEOUT, |a| {
+        a.status_message()
+            .is_some_and(|(_, l)| l == MessageLevel::Error)
+    });
+    t
+}
+
+#[test]
+fn status_message_keeps_its_room_80x24() {
+    let mut off = long_status_message(TestApp::new());
+    let mut on = long_status_message(TestApp::with_buttons());
+    let (msg, _) = on.app.status_message().expect("a message");
+    let msg = msg.to_string();
+    assert!(msg.chars().count() > 40, "{msg}");
+    let off_line = off.screen_sized(80, 24).lines().last().unwrap().to_string();
+    let on_line = on.screen_sized(80, 24).lines().last().unwrap().to_string();
+    // The whole message, as without buttons.
+    assert!(off_line.contains(&msg), "{off_line}");
+    assert!(on_line.contains(&msg), "on:  {on_line}\noff: {off_line}");
+    // The right group collapses to its icons; the panel toggles stay.
+    assert!(on_line.trim_end().ends_with("[≡][?]"), "{on_line}");
+    assert!(on_line.starts_with(" [A][B][R][S][I][M] "), "{on_line}");
+    // Without a message the right group has its labels again.
+    on.plain(KeyCode::Esc);
+    let line = on.screen_sized(80, 24).lines().last().unwrap().to_string();
+    assert!(
+        line.contains(&format!("[≡ {}", tr(Msg::BtnPalette))),
+        "{line}"
+    );
+}
