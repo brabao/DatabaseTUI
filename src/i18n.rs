@@ -455,6 +455,8 @@ pub enum Msg {
     AiKeyLabel,
     /// Keys of the API key dialog.
     AiKeyHint,
+    /// The keyring is being asked for the API key.
+    AiKeyChecking,
     /// The API key dialog got an empty key.
     AiKeyEmpty,
     /// The key could not go to the keyring: it lives in memory only.
@@ -1750,6 +1752,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::AiKeyLabel) => "Chave de API",
         (Locale::En, Msg::AiKeyHint) => "Enter save · Ctrl+D delete the saved key · Esc cancel",
         (Locale::PtBr, Msg::AiKeyHint) => "Enter salvar · Ctrl+D apagar a chave salva · Esc cancelar",
+        (Locale::En, Msg::AiKeyChecking) => "Checking the system keyring for the API key…",
+        (Locale::PtBr, Msg::AiKeyChecking) => "Procurando a chave de API no chaveiro do sistema…",
         (Locale::En, Msg::AiKeyEmpty) => "Type a key first",
         (Locale::PtBr, Msg::AiKeyEmpty) => "Digite uma chave primeiro",
         (Locale::En, Msg::AiKeyMemoryOnly) => {

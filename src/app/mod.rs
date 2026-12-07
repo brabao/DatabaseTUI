@@ -557,6 +557,7 @@ impl App {
         self.sync_idle_tx_modes();
         self.sync_ai();
         self.ai_show_confirm();
+        self.ai_prefetch_key();
         self.drop_stale_connect_test();
         self.sync_ssh_preview();
         self.close_vim_cmdline_if_left(before);

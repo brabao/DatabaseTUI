@@ -27,8 +27,9 @@ pub const AI_KEY_ID: &str = "ai-provider:anthropic";
 pub(super) enum KeyLookup {
     /// Not asked yet.
     Idle,
-    /// Running; the question of this editor tab waits for it.
-    Running(u64),
+    /// Running; the question of this editor tab waits for it (`None`:
+    /// started by showing the AI tab, no question waits).
+    Running(Option<u64>),
     /// Done: what there is (if anything) is in memory.
     Done,
 }
@@ -51,19 +52,38 @@ impl App {
     /// A question found no key: asks the keyring (once; in a task) and
     /// then either goes on with it or opens the dialog.
     pub(super) fn ai_need_key(&mut self) {
+        let tab = self.tabs.active().id;
         match self.ai.key_lookup {
-            KeyLookup::Idle => {
-                self.ai.key_lookup = KeyLookup::Running(self.tabs.active().id);
-                let secrets = self.secrets.clone();
-                let events = self.events.clone();
-                self.rt.spawn(async move {
-                    let found = secrets.lookup(AI_KEY_ID).await;
-                    let _ = events.send(AppEvent::AiKeyLoaded(found.map(|k| k.is_some())));
-                });
-            }
+            KeyLookup::Idle => self.ai_start_lookup(Some(tab)),
             // The answer is on its way; the question is asked again then.
-            KeyLookup::Running(_) => {}
+            KeyLookup::Running(_) => {
+                self.ai.key_lookup = KeyLookup::Running(Some(tab));
+                self.set_status(tr(Msg::AiKeyChecking), MessageLevel::Info);
+            }
             KeyLookup::Done => self.ai_open_key_dialog(true),
+        }
+    }
+
+    /// Starts the keyring lookup in a task.
+    fn ai_start_lookup(&mut self, waiting: Option<u64>) {
+        self.ai.key_lookup = KeyLookup::Running(waiting);
+        let secrets = self.secrets.clone();
+        let events = self.events.clone();
+        self.rt.spawn(async move {
+            let found = secrets.lookup(AI_KEY_ID).await;
+            let _ = events.send(AppEvent::AiKeyLoaded(found.map(|k| k.is_some())));
+        });
+    }
+
+    /// After every event: with the AI tab shown and no key from the
+    /// environment, asks the keyring (once) so the tab knows whether it
+    /// has a key before the first question.
+    pub(in crate::app) fn ai_prefetch_key(&mut self) {
+        if self.ai.key_lookup == KeyLookup::Idle
+            && self.ai.env_key.is_none()
+            && self.vis.bottom == Some(crate::app::layout::BottomTab::Ai)
+        {
+            self.ai_start_lookup(None);
         }
     }
 
@@ -72,13 +92,16 @@ impl App {
     /// for the key; nothing happens when the user moved elsewhere
     /// meanwhile (the question stays in the input line).
     pub(in crate::app) fn on_ai_key_loaded(&mut self, found: Result<bool, SecretError>) {
-        let KeyLookup::Running(tab) = self.ai.key_lookup else {
+        let KeyLookup::Running(waiting) = self.ai.key_lookup else {
             return;
         };
         self.ai.key_lookup = KeyLookup::Done;
         if found.is_err() {
             self.keyring_notice();
         }
+        let Some(tab) = waiting else {
+            return;
+        };
         if self.tabs.active().id != tab || self.modal.is_some() || !self.ai_focused() {
             return;
         }
@@ -115,16 +138,13 @@ impl App {
         let Some(Modal::AiKey { input, error, .. }) = &mut self.modal else {
             return;
         };
-        if input.char_count() == 0 {
+        let key = input.take();
+        let key = Secret::new(key.expose().trim().to_string());
+        if key.is_empty() {
             *error = Some(tr(Msg::AiKeyEmpty).to_string());
             return;
         }
-        let key = input.take();
-        let key = Secret::new(key.expose().trim().to_string());
         self.modal = None;
-        if key.is_empty() {
-            return;
-        }
         self.ai.provider = None;
         self.ai.key_lookup = KeyLookup::Done;
         let keyring_off = self.secrets.keyring_unavailable();

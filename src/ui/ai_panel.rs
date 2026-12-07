@@ -33,6 +33,8 @@ pub enum AiBlocker {
     },
     /// No API key.
     NoKey,
+    /// The system keyring is still being asked for the key.
+    CheckingKey,
 }
 
 impl AiBlocker {
@@ -42,6 +44,7 @@ impl AiBlocker {
             AiBlocker::NoConnection { key } => textf(l, Msg::AiNoConnection, &[("key", key)]),
             AiBlocker::ConfigInvalid { name } => textf(l, Msg::AiConfigInvalid, &[("name", name)]),
             AiBlocker::NoKey => text(l, Msg::AiNoKey).to_string(),
+            AiBlocker::CheckingKey => text(l, Msg::AiKeyChecking).to_string(),
         }
     }
 }

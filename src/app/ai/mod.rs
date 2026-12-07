@@ -403,7 +403,12 @@ impl App {
             });
         }
         if !self.ai_has_key() {
-            return Some(AiBlocker::NoKey);
+            // Not "no key" until the keyring said so.
+            return Some(if self.ai.key_lookup == KeyLookup::Done {
+                AiBlocker::NoKey
+            } else {
+                AiBlocker::CheckingKey
+            });
         }
         None
     }
@@ -434,7 +439,7 @@ impl App {
         }
         match self.ai_blocker() {
             // No key: the keyring is asked (in a task), then the dialog.
-            Some(AiBlocker::NoKey) => return self.ai_need_key(),
+            Some(AiBlocker::NoKey | AiBlocker::CheckingKey) => return self.ai_need_key(),
             Some(b) => {
                 self.set_status(b.message(crate::i18n::locale()), MessageLevel::Warning);
                 return;
