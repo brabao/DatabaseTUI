@@ -11,6 +11,7 @@
 //! it first ([`AfterTx::AiReadOnly`]).
 
 use super::{AgentSession, AiConv, Answer, Called, Confirm, PendingCall, PendingKind};
+use crate::ai::conversation::CallNote;
 use crate::ai::guard::AgentMode;
 use crate::app::keys::Action;
 use crate::app::tx::{AfterTx, TxTarget};
@@ -23,9 +24,6 @@ use crate::i18n::{tr, trf, Msg};
 use crate::ui::ai_panel::AiBlocker;
 use crate::ui::modal::{AiConfirmKind, Modal};
 use crate::ui::statusbar::MessageLevel;
-
-/// What `run_sql` answers when the user declined its statement.
-const DECLINED: &str = "the user declined";
 
 impl AgentSession {
     /// Whether it holds a transaction it reported: open (or failed,
@@ -325,7 +323,8 @@ impl App {
             let implicit = w.kind == AiConfirmKind::ImplicitCommit;
             self.ai_exec_sql(tab_id, w.call, w.sql, implicit);
         } else {
-            w.call.answer(self, tab_id, Answer::refused(DECLINED));
+            w.call
+                .answer(self, tab_id, Answer::refused(CallNote::Declined));
         }
     }
 }

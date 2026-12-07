@@ -6,10 +6,10 @@
 //! failure or a cancel stays in the transcript (marked
 //! [`Msg::AiInterrupted`]) but never enters the history.
 
-use crate::ai::guard::AgentMode;
+use crate::ai::guard::{AgentMode, Rejection};
 use crate::ai::prompt::mode_message;
 use crate::ai::types::{AssistantTurn, Delta, StopReason, ToolCall, ToolOutput, Turn, Usage};
-use crate::i18n::Msg;
+use crate::i18n::{text, textf, Locale, Msg};
 
 /// What a cancelled tool call answers the model.
 pub const CANCELLED_BY_USER: &str = "cancelled by the user";
@@ -63,10 +63,127 @@ pub enum CallStatus {
         /// How long it took.
         elapsed_ms: u64,
     },
-    /// Failed, with the error.
-    Failed(String),
-    /// Not run (the mode or the guard refused it), with why.
-    Refused(String),
+    /// Failed, with why.
+    Failed(CallNote),
+    /// Not run (the mode or the guard refused it, the user declined it),
+    /// with why.
+    Refused(CallNote),
+}
+
+/// Why a call failed or did not run. The transcript shows it in the UI's
+/// language ([`CallNote::text`]); the model gets English
+/// ([`CallNote::for_model`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallNote {
+    /// The guard refused the statement.
+    Rejected(Rejection),
+    /// The user declined the statement.
+    Declined,
+    /// The user cancelled the question.
+    Cancelled,
+    /// The statement ran past `query_timeout`; `detail`: why it could not
+    /// be cancelled either, if so (localized).
+    Timeout {
+        /// The limit, in seconds.
+        secs: u64,
+        /// What failed after it (localized), if anything.
+        detail: Option<String>,
+    },
+    /// Loading the structure ran past `query_timeout`.
+    StructureTimeout {
+        /// The limit, in seconds.
+        secs: u64,
+    },
+    /// No such schema.
+    NoSchema(String),
+    /// No such table.
+    NoTable {
+        /// Its schema.
+        schema: String,
+        /// The table.
+        table: String,
+    },
+    /// The editor tab has no connection.
+    NoConnection,
+    /// No database session could be opened.
+    NoSession,
+    /// The connection was edited or deleted meanwhile.
+    ConnectionChanged,
+    /// The model's call could not be read; the model gets the reason.
+    BadCall(String),
+    /// A database error, already localized (or the worker's own words).
+    Db(String),
+}
+
+impl CallNote {
+    /// What the model is told.
+    pub fn for_model(&self) -> String {
+        match self {
+            CallNote::Rejected(r) => r.message().to_string(),
+            CallNote::Declined => "the user declined".to_string(),
+            CallNote::Cancelled => CANCELLED_BY_USER.to_string(),
+            CallNote::Timeout { secs, detail } => {
+                let t = format!("query timed out after {secs} s");
+                match detail {
+                    Some(d) => format!("{t} ({d})"),
+                    None => t,
+                }
+            }
+            CallNote::StructureTimeout { secs } => {
+                format!("loading the structure timed out after {secs} s")
+            }
+            CallNote::NoSchema(s) => format!("no schema {s}"),
+            CallNote::NoTable { schema, table } => format!("no table {schema}.{table}"),
+            CallNote::NoConnection => "the editor tab has no connection".to_string(),
+            CallNote::NoSession => "no database session".to_string(),
+            CallNote::ConnectionChanged => "the connection was changed".to_string(),
+            CallNote::BadCall(m) | CallNote::Db(m) => m.clone(),
+        }
+    }
+
+    /// What the transcript (and the history) shows, in locale `l`.
+    pub fn text(&self, l: Locale) -> String {
+        match self {
+            CallNote::Rejected(r) => text(l, rejection_msg(*r)).to_string(),
+            CallNote::Declined => text(l, Msg::AiCallDeclined).to_string(),
+            CallNote::Cancelled => text(l, Msg::AiCallCancelled).to_string(),
+            CallNote::Timeout { secs, detail } => {
+                let t = textf(l, Msg::AiCallTimeout, &[("secs", secs)]);
+                match detail {
+                    Some(d) => format!("{t} ({d})"),
+                    None => t,
+                }
+            }
+            CallNote::StructureTimeout { secs } => {
+                textf(l, Msg::AiCallStructureTimeout, &[("secs", secs)])
+            }
+            CallNote::NoSchema(s) => textf(l, Msg::AiCallNoSchema, &[("name", s)]),
+            CallNote::NoTable { schema, table } => textf(
+                l,
+                Msg::AiCallNoTable,
+                &[("name", &format!("{schema}.{table}"))],
+            ),
+            CallNote::NoConnection => text(l, Msg::AiCallNoConnection).to_string(),
+            CallNote::NoSession => text(l, Msg::AiCallNoSession).to_string(),
+            CallNote::ConnectionChanged => text(l, Msg::AiCallConnectionChanged).to_string(),
+            CallNote::BadCall(_) => text(l, Msg::AiCallBadCall).to_string(),
+            CallNote::Db(m) => m.clone(),
+        }
+    }
+}
+
+/// The transcript's words for a refusal of the guard.
+fn rejection_msg(r: Rejection) -> Msg {
+    match r {
+        Rejection::Empty => Msg::AiRejectEmpty,
+        Rejection::Several => Msg::AiRejectSeveral,
+        Rejection::NotReadOnly => Msg::AiRejectNotReadOnly,
+        Rejection::IntoOutfile => Msg::AiRejectIntoOutfile,
+        Rejection::ExecutableComment => Msg::AiRejectExecutableComment,
+        Rejection::TxControl => Msg::AiRejectTxControl,
+        Rejection::OutsideTransaction => Msg::AiRejectOutsideTransaction,
+        Rejection::SessionSetting => Msg::AiRejectSessionSetting,
+    }
 }
 
 /// What the conversation is doing.
@@ -326,7 +443,7 @@ impl Conversation {
         for item in &mut self.items {
             if let Item::Call(c) = item {
                 if c.status == CallStatus::Running {
-                    c.status = CallStatus::Failed(CANCELLED_BY_USER.to_string());
+                    c.status = CallStatus::Failed(CallNote::Cancelled);
                 }
             }
         }
@@ -560,7 +677,7 @@ mod tests {
         assert_eq!(o[0].content, CANCELLED_BY_USER);
         assert!(o[0].is_error);
         assert!(
-            matches!(&c.items[i], Item::Call(x) if x.status == CallStatus::Failed(CANCELLED_BY_USER.into()))
+            matches!(&c.items[i], Item::Call(x) if x.status == CallStatus::Failed(CallNote::Cancelled))
         );
 
         let mut c = Conversation::new();
@@ -619,7 +736,7 @@ mod tests {
         assert!(o[1].is_error);
         assert!(matches!(&c.items[i1], Item::Call(x) if x.status == ok));
         assert!(
-            matches!(&c.items[i2], Item::Call(x) if x.status == CallStatus::Failed(CANCELLED_BY_USER.into()))
+            matches!(&c.items[i2], Item::Call(x) if x.status == CallStatus::Failed(CallNote::Cancelled))
         );
         // The next step starts with none answered.
         c.ask("again".into());
@@ -634,6 +751,67 @@ mod tests {
             panic!("{:?}", c.turns);
         };
         assert_eq!(o[0].content, CANCELLED_BY_USER);
+    }
+
+    /// The transcript shows every note through `Msg` (both languages);
+    /// the model keeps the English text.
+    #[test]
+    fn call_notes_are_localized_for_the_transcript_only() {
+        let notes = [
+            CallNote::Rejected(Rejection::NotReadOnly),
+            CallNote::Rejected(Rejection::SessionSetting),
+            CallNote::Declined,
+            CallNote::Cancelled,
+            CallNote::Timeout {
+                secs: 60,
+                detail: None,
+            },
+            CallNote::StructureTimeout { secs: 60 },
+            CallNote::NoSchema("app".into()),
+            CallNote::NoTable {
+                schema: "app".into(),
+                table: "x".into(),
+            },
+            CallNote::NoConnection,
+            CallNote::NoSession,
+            CallNote::ConnectionChanged,
+            CallNote::BadCall("run_sql: missing field `sql`".into()),
+        ];
+        for n in &notes {
+            let en = n.text(Locale::En);
+            let pt = n.text(Locale::PtBr);
+            assert_ne!(en, pt, "{n:?}");
+            assert!(!n.for_model().is_empty());
+        }
+        assert_eq!(
+            CallNote::NoTable {
+                schema: "app".into(),
+                table: "x".into()
+            }
+            .for_model(),
+            "no table app.x"
+        );
+        assert_eq!(
+            CallNote::Rejected(Rejection::Several).for_model(),
+            Rejection::Several.message()
+        );
+        assert_eq!(
+            CallNote::Timeout {
+                secs: 1,
+                detail: None
+            }
+            .for_model(),
+            "query timed out after 1 s"
+        );
+        assert_eq!(
+            CallNote::NoTable {
+                schema: "app".into(),
+                table: "x".into()
+            }
+            .text(Locale::PtBr),
+            "tabela app.x não existe"
+        );
+        assert_eq!(CallNote::Db("erro".into()).text(Locale::En), "erro");
     }
 
     #[test]

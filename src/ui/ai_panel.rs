@@ -209,8 +209,14 @@ impl AiPanel<'_> {
                 parts.push(format!("{elapsed_ms} ms"));
                 (parts.join(" · "), Style::default().fg(th.dim))
             }
-            CallStatus::Failed(e) => (one_line(e), Style::default().fg(th.error)),
-            CallStatus::Refused(e) => (one_line(e), Style::default().fg(th.warning)),
+            CallStatus::Failed(n) => (
+                one_line(&n.text(self.locale)),
+                Style::default().fg(th.error),
+            ),
+            CallStatus::Refused(n) => (
+                one_line(&n.text(self.locale)),
+                Style::default().fg(th.warning),
+            ),
         }
     }
 
@@ -554,7 +560,8 @@ pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ai::conversation::CallStatus;
+    use crate::ai::conversation::{CallNote, CallStatus};
+    use crate::ai::guard::Rejection;
     use crate::ai::types::{ToolCall, Usage};
     use serde_json::json;
 
@@ -653,6 +660,25 @@ mod tests {
         if let Some(Item::Call(x)) = c.items.get_mut(b) {
             x.expanded = true;
         }
+        let d = c.on_call(&ToolCall {
+            id: "d".into(),
+            name: "run_sql".into(),
+            input: json!({"sql": "DELETE FROM itens WHERE pedido_id = 1043"}),
+        });
+        let refused = CallNote::Rejected(Rejection::NotReadOnly);
+        let out = output("d", &refused.for_model());
+        c.finish_call(d, CallStatus::Refused(refused), &out);
+        let e = c.on_call(&ToolCall {
+            id: "e".into(),
+            name: "describe_table".into(),
+            input: json!({"schema": "loja", "table": "itens_x"}),
+        });
+        let missing = CallNote::NoTable {
+            schema: "loja".into(),
+            table: "itens_x".into(),
+        };
+        let out = output("e", &missing.for_model());
+        c.finish_call(e, CallStatus::Failed(missing), &out);
         c.items.push(Item::Text(
             "Três pedidos têm itens duplicados (ids 1043, 1077, 1102). O JOIN com `itens` \
              conta cada um duas vezes: diferença de 2.440."

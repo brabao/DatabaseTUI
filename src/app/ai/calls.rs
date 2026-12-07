@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use super::{Answer, Called, Got, MetaLoad, PendingCall, PendingKind};
 use crate::ai::agent::ToolReply;
-use crate::ai::conversation::TX_ROLLED_BACK;
+use crate::ai::conversation::{CallNote, TX_ROLLED_BACK};
 use crate::ai::tools::{self, EditorContext, ToolInput};
 use crate::ai::types::{ToolCall, ToolOutput};
 use crate::app::App;
@@ -18,7 +18,7 @@ use crate::metadata::{MetaKey, MetadataCache};
 /// What a structure tool can answer from what is loaded.
 enum Lookup {
     /// The answer (or the error for the model).
-    Done(Result<String, String>),
+    Done(Result<String, CallNote>),
     /// This must be loaded first.
     Need(MetadataRequest),
 }
@@ -54,12 +54,15 @@ fn lookup(cache: &MetadataCache, key: &MetaKey, input: &ToolInput, got: &Got) ->
         ToolInput::ListTables { schema } => (schema, None),
         ToolInput::DescribeTable { schema, table } => (schema, Some(table)),
         ToolInput::EditorContext | ToolInput::RunSql { .. } => {
-            return Lookup::Done(Err("not a structure tool".to_string()))
+            return Lookup::Done(Err(CallNote::BadCall("not a structure tool".to_string())))
         }
     };
     let missing = || match table {
-        Some(t) => format!("no table {schema}.{t}"),
-        None => format!("no schema {schema}"),
+        Some(t) => CallNote::NoTable {
+            schema: schema.clone(),
+            table: t.clone(),
+        },
+        None => CallNote::NoSchema(schema.clone()),
     };
     let Some(s) = find_name(schemas.iter().map(|s| s.name.as_str()), schema) else {
         return if fresh {
@@ -138,7 +141,10 @@ impl App {
         let since = Instant::now();
         let input = match tools::parse(&call) {
             Ok(input) => input,
-            Err(e) => return self.ai_reply(tab_id, item, call.id, &reply, Answer::failed(e)),
+            Err(e) => {
+                let a = Answer::failed(CallNote::BadCall(e));
+                return self.ai_reply(tab_id, item, call.id, &reply, a);
+            }
         };
         match input {
             ToolInput::EditorContext => {
@@ -236,11 +242,7 @@ impl App {
     fn ai_structure(&mut self, tab_id: u64, call: Called, input: ToolInput, got: Got) {
         let key = self.completion_catalog(tab_id).map(|(k, _)| k);
         let (Some(key), Some(cfg)) = (key, self.ai_connection(tab_id)) else {
-            return call.answer(
-                self,
-                tab_id,
-                Answer::failed("the editor tab has no connection"),
-            );
+            return call.answer(self, tab_id, Answer::failed(CallNote::NoConnection));
         };
         let request = match lookup(&self.cache, &key, &input, &got) {
             Lookup::Done(Ok(text)) => {
@@ -251,7 +253,7 @@ impl App {
             Lookup::Need(request) => request,
         };
         let Some(handle) = self.ai_session(tab_id, &cfg) else {
-            return call.answer(self, tab_id, Answer::failed("no database session"));
+            return call.answer(self, tab_id, Answer::failed(CallNote::NoSession));
         };
         let generation = self.cache.generation(&key);
         handle.send(SessionCommand::LoadMetadata {
@@ -309,12 +311,12 @@ impl App {
                 load.got.fks = Some(Vec::new());
             }
             Err(e) => {
-                let msg = e.localized();
+                let note = CallNote::Db(e.localized());
                 if matches!(e, DbError::ConnectionLost(_)) {
                     // The worker stops: the next call opens another session.
-                    self.ai_session_lost(tab_id, msg.clone());
+                    self.ai_session_lost(tab_id, note.clone());
                 }
-                return call.answer(self, tab_id, Answer::failed(msg));
+                return call.answer(self, tab_id, Answer::failed(note));
             }
         }
         self.ai_structure(tab_id, call, load.input, load.got);
@@ -396,7 +398,7 @@ mod tests {
         };
         assert!(matches!(
             lookup(&cache, &key, &input, &got),
-            Lookup::Done(Err(e)) if e == "no table main.nova"
+            Lookup::Done(Err(e)) if e.for_model() == "no table main.nova"
         ));
     }
 }

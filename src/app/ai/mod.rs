@@ -44,7 +44,7 @@ use super::layout::{BottomTab, Focus};
 use super::tx::AfterTx;
 use super::App;
 use crate::ai::agent::{spawn_turn, AgentEvent, ConversationId, ToolReply, TurnSpec};
-use crate::ai::conversation::{CallStatus, Conversation, TX_ROLLED_BACK};
+use crate::ai::conversation::{CallNote, CallStatus, Conversation, TX_ROLLED_BACK};
 use crate::ai::prompt::{system_prompt, PromptContext};
 use crate::ai::provider::{DefaultProviders, Provider, ProviderFactory};
 use crate::ai::tools::ToolInput;
@@ -322,20 +322,19 @@ impl Answer {
         }
     }
 
-    fn failed(msg: impl Into<String>) -> Answer {
-        let msg = msg.into();
+    fn failed(note: CallNote) -> Answer {
         Answer {
-            content: msg.clone(),
+            content: note.for_model(),
             is_error: true,
-            status: CallStatus::Failed(msg),
+            status: CallStatus::Failed(note),
         }
     }
 
-    fn refused(msg: &str) -> Answer {
+    fn refused(note: CallNote) -> Answer {
         Answer {
-            content: msg.to_string(),
+            content: note.for_model(),
             is_error: true,
-            status: CallStatus::Refused(msg.to_string()),
+            status: CallStatus::Refused(note),
         }
     }
 }
