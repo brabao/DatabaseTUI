@@ -42,7 +42,7 @@ export const landing = {
     spotlight: {
       eyebrow: '-- the difference',
       title: 'An AI agent that works on your real database',
-      lead: 'Ask why a query is slow. The agent reads the structure, runs `EXPLAIN ANALYZE` on a session of its own, suggests an index and measures again. Every statement it ran is on screen, and nothing it changes is final until you commit.',
+      lead: 'Ask why a query is slow. The agent reads the structure, runs `EXPLAIN ANALYZE` on a session of its own, suggests an index and measures again. Every statement it ran is on screen, and nothing it changes is final until you say so.',
       pillars: [
         {
           title: 'It runs real queries',
@@ -113,7 +113,7 @@ export const landing = {
     spotlight: {
       eyebrow: '-- o diferencial',
       title: 'Um agente de IA que trabalha no seu banco de verdade',
-      lead: 'Pergunte por que uma consulta está lenta. O agente lê a estrutura, roda `EXPLAIN ANALYZE` numa sessão própria, sugere um índice e mede de novo. Cada comando que ele rodou aparece na tela, e nada que ele altera é definitivo até você confirmar.',
+      lead: 'Pergunte por que uma consulta está lenta. O agente lê a estrutura, roda `EXPLAIN ANALYZE` numa sessão própria, sugere um índice e mede de novo. Cada comando que ele rodou aparece na tela, e nada que ele altera vira definitivo sem você dizer.',
       pillars: [
         {
           title: 'Roda consultas de verdade',

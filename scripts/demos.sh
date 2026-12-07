@@ -92,11 +92,17 @@ start_ai() {
   python3 demos/ai_replay.py demos/ai/index-advice.json --port "$port" \
     --log "$work/ai-replay.log" >"$work/ai-replay.out" 2>&1 &
   replay_pid=$!
+  # The whole line: "Address already in use" contains "ready".
   for _ in $(seq 50); do
-    grep -q ready "$work/ai-replay.out" && break
+    grep -qx ready "$work/ai-replay.out" && break
+    kill -0 "$replay_pid" 2>/dev/null || break
     sleep 0.1
   done
-  grep -q ready "$work/ai-replay.out" || { cat "$work/ai-replay.out" >&2; exit 1; }
+  if ! grep -qx ready "$work/ai-replay.out" || ! kill -0 "$replay_pid" 2>/dev/null; then
+    echo "error: the AI replay server did not start:" >&2
+    cat "$work/ai-replay.out" >&2
+    exit 1
+  fi
   ai_env=(DATABASETUI_DEMO_AI_URL="http://127.0.0.1:$port" ANTHROPIC_API_KEY=demo-not-a-real-key)
 }
 
@@ -134,6 +140,15 @@ for name in "${names[@]}"; do
     if grep -q '^rejected' "$work/ai-replay.log"; then
       echo "error: the AI replay server rejected a request of $name:" >&2
       tail -n 5 "$work/ai-replay.log" >&2
+      exit 1
+    fi
+    # Every scripted reply was served: a tape whose sleeps ended the recording early
+    # would otherwise pass with half a conversation.
+    replies=$(python3 -c 'import json, sys; print(len(json.load(open(sys.argv[1]))["replies"]))' \
+      demos/ai/index-advice.json)
+    accepted=$(grep -c '^request [0-9]*: accepted' "$work/ai-replay.log" || true)
+    if [ "$accepted" != "$replies" ]; then
+      echo "error: the AI replay server served $accepted of $replies replies in $name" >&2
       exit 1
     fi
   fi
