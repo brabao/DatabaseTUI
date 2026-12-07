@@ -221,6 +221,8 @@ mod tests {
     const ERROR_MIDSTREAM: &[u8] = include_bytes!("fixtures/error_midstream.sse");
     const TRUNCATED: &[u8] = include_bytes!("fixtures/truncated.sse");
     const UNKNOWN_BLOCK: &[u8] = include_bytes!("fixtures/unknown_block.sse");
+    const MALFORMED_BLOCK: &[u8] = include_bytes!("fixtures/malformed_block.sse");
+    const MISMATCHED_DELTA: &[u8] = include_bytes!("fixtures/mismatched_delta.sse");
 
     fn read_all(bytes: &[u8]) -> (Vec<Delta>, Result<Reply, ProviderError>) {
         let mut r = SseReader::new();
@@ -327,6 +329,69 @@ mod tests {
         );
         assert_eq!(reply.turn.raw[1], json!({"type":"text","text":"Hi"}));
         assert_eq!(reply.turn.text, "Hi");
+    }
+
+    /// A content block that is not an object, or a delta whose type does
+    /// not belong to its block, is a protocol error, never a panic of the
+    /// agent's task nor a field added to the block resent as `raw`.
+    #[test]
+    fn malformed_blocks_are_protocol_errors() {
+        for fixture in [MALFORMED_BLOCK, MISMATCHED_DELTA] {
+            let (_, reply) = read_all(fixture);
+            assert!(
+                matches!(reply, Err(ProviderError::Protocol(_))),
+                "{reply:?}"
+            );
+        }
+        let start = |block: &str| {
+            format!(
+                "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{block}}}\n\n"
+            )
+        };
+        let delta = |d: &str| {
+            format!("data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{d}}}\n\n")
+        };
+        let stop = "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n";
+        let text = r#"{"type":"text","text":""}"#;
+        let thinking = r#"{"type":"thinking","thinking":""}"#;
+        let tool = r#"{"type":"tool_use","id":"t","name":"run_sql","input":{}}"#;
+        let text_delta = r#"{"type":"text_delta","text":"x"}"#;
+        let thinking_delta = r#"{"type":"thinking_delta","thinking":"x"}"#;
+        let signature_delta = r#"{"type":"signature_delta","signature":"s"}"#;
+        let json_delta = r#"{"type":"input_json_delta","partial_json":"{}"}"#;
+        for (block, d) in [
+            ("42", text_delta),
+            ("[1]", json_delta),
+            ("null", text_delta),
+            (r#"{"text":""}"#, text_delta),
+            (r#"{"type":7}"#, text_delta),
+            (text, thinking_delta),
+            (text, signature_delta),
+            (text, json_delta),
+            (thinking, text_delta),
+            (thinking, json_delta),
+            (tool, text_delta),
+            (tool, signature_delta),
+            (r#"{"type":"redacted_thinking","data":"x"}"#, text_delta),
+        ] {
+            let sse = format!("{}{}{stop}", start(block), delta(d));
+            let mut r = SseReader::new();
+            assert!(
+                matches!(r.push(sse.as_bytes()), Err(ProviderError::Protocol(_))),
+                "{block} {d}"
+            );
+        }
+        // The matching ones still go through.
+        for (block, d) in [
+            (text, text_delta),
+            (thinking, thinking_delta),
+            (thinking, signature_delta),
+            (tool, json_delta),
+        ] {
+            let sse = format!("{}{}{stop}", start(block), delta(d));
+            let mut r = SseReader::new();
+            assert!(r.push(sse.as_bytes()).is_ok(), "{block} {d}");
+        }
     }
 
     #[test]
