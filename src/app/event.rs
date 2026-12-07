@@ -88,6 +88,12 @@ pub enum AppEvent {
     ),
     /// Saving a password in the keyring failed (why); it is kept in memory.
     KeyringStoreFailed(crate::secrets::SecretError),
+    /// The keyring lookup of the AI key ended: whether a key was found (it
+    /// is then in the app's memory layer of secrets), or why it failed.
+    AiKeyLoaded(Result<bool, crate::secrets::SecretError>),
+    /// The AI key could not be saved in the keyring (why); it is kept in
+    /// memory.
+    AiKeyNotSaved(crate::secrets::SecretError),
     /// Periodic wake-up when nothing else happened.
     Tick,
 }

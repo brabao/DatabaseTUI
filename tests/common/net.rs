@@ -104,6 +104,7 @@ pub fn config(t: &Target) -> ConnectionConfig {
         kind: t.kind,
         production: false,
         transactions: TxDefault::Default,
+        ai_notice_accepted: false,
         params: ConnectionParams::Network {
             host: "127.0.0.1".into(),
             port: t.port,

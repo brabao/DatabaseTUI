@@ -23,6 +23,7 @@ fn cfg(path: PathBuf) -> ConnectionConfig {
         kind: DriverKind::Sqlite,
         production: false,
         transactions: TxDefault::Default,
+        ai_notice_accepted: false,
         params: ConnectionParams::Sqlite { path },
     }
 }

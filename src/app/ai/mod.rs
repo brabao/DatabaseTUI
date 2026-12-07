@@ -25,7 +25,11 @@
 
 mod calls;
 mod free;
+mod key;
 mod session;
+
+use key::KeyLookup;
+pub use key::AI_KEY_ID;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -44,6 +48,7 @@ use crate::ai::conversation::{CallStatus, Conversation, TX_ROLLED_BACK};
 use crate::ai::prompt::{system_prompt, PromptContext};
 use crate::ai::provider::{DefaultProviders, Provider, ProviderFactory};
 use crate::ai::tools::ToolInput;
+use crate::ai::types::ProviderError;
 use crate::clipboard::CopyResult;
 use crate::config::settings::{AiSettings, ProviderSettings};
 use crate::db::types::{
@@ -72,6 +77,10 @@ pub(super) struct AiState {
     input: LineInput,
     /// The API key from `ANTHROPIC_API_KEY`, if set (never shown).
     env_key: Option<Secret>,
+    /// Where the keyring lookup of the key stands.
+    key_lookup: KeyLookup,
+    /// The key dialog was opened by a question: send it once a key is saved.
+    send_after_key: bool,
     /// The `[ai]` settings.
     settings: AiSettings,
     /// The provider made for the last question, with the entry name and
@@ -295,6 +304,8 @@ impl AiState {
                 editing: true,
             },
             env_key,
+            key_lookup: KeyLookup::Idle,
+            send_after_key: false,
             settings,
             provider: None,
         }
@@ -391,7 +402,7 @@ impl App {
                 name: self.ai.settings.provider.clone(),
             });
         }
-        if self.ai.env_key.is_none() {
+        if !self.ai_has_key() {
             return Some(AiBlocker::NoKey);
         }
         None
@@ -421,9 +432,14 @@ impl App {
         if question.is_empty() {
             return;
         }
-        if let Some(b) = self.ai_blocker() {
-            self.set_status(b.message(crate::i18n::locale()), MessageLevel::Warning);
-            return;
+        match self.ai_blocker() {
+            // No key: the keyring is asked (in a task), then the dialog.
+            Some(AiBlocker::NoKey) => return self.ai_need_key(),
+            Some(b) => {
+                self.set_status(b.message(crate::i18n::locale()), MessageLevel::Warning);
+                return;
+            }
+            None => {}
         }
         let tab = self.tabs.active();
         let tab_id = tab.id;
@@ -444,6 +460,12 @@ impl App {
         let Some(provider) = self.ai_provider() else {
             return;
         };
+        if self.ai_notice_pending() {
+            // The question stays in the input line while the notice is
+            // open (and if it is declined).
+            self.ai_ask_notice(provider.label());
+            return;
+        }
         let system = system_prompt(&self.ai_prompt_context(tab_id));
         let max_steps = self.ai.settings.agent.max_steps;
         self.ai.next_conv += 1;
@@ -474,17 +496,15 @@ impl App {
     /// entry or a key, which `ai_blocker` reports). Making one is cheap
     /// (the HTTP client is built by its first request, off this thread).
     fn ai_provider(&mut self) -> Option<Arc<dyn Provider>> {
+        let key = self.ai_key()?;
         let ai = &mut self.ai;
         let (name, cfg) = ai.settings.active()?;
-        let key = ai.env_key.as_ref()?;
         if let Some(c) = &ai.provider {
             if c.name == name && c.cfg == *cfg {
                 return Some(c.provider.clone());
             }
         }
-        let provider = ai
-            .factory
-            .make(name, cfg, Secret::new(key.expose().to_string()));
+        let provider = ai.factory.make(name, cfg, key);
         ai.provider = Some(CachedProvider {
             name: name.to_string(),
             cfg: cfg.clone(),
@@ -505,6 +525,7 @@ impl App {
             return;
         };
         let conv = &mut c.conv;
+        let mut auth_failed = false;
         match ev {
             AgentEvent::Delta(d) => conv.on_delta(d),
             AgentEvent::Assistant(t) => conv.on_assistant(t),
@@ -524,7 +545,13 @@ impl App {
             AgentEvent::Failed { error, usage } => {
                 conv.on_failed(error.localized(), usage);
                 c.task = None;
+                auth_failed = error == ProviderError::Auth;
             }
+        }
+        if auth_failed {
+            // The key was rejected: say where to set another.
+            let hint = self.ai_auth_hint();
+            self.set_status(hint, MessageLevel::Warning);
         }
     }
 
@@ -647,17 +674,6 @@ impl App {
         new.connection_id = conn;
         new.database = database;
         self.focus = Focus::Editor;
-    }
-
-    /// The palette's "set the API key": for now the key comes from the
-    /// environment only, and this says whether it is there.
-    pub(super) fn ai_set_key(&mut self) {
-        self.focus_ai();
-        if self.ai.env_key.is_some() {
-            self.set_status(tr(Msg::AiKeyFromEnv), MessageLevel::Info);
-        } else {
-            self.set_status(tr(Msg::AiNoKey), MessageLevel::Warning);
-        }
     }
 
     /// Scrolls the transcript up (`up`) or down by `n` lines.

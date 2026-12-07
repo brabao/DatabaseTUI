@@ -25,6 +25,10 @@ pub struct ConnectionConfig {
     /// [`ConnectionConfig::initial_tx_mode`]).
     #[serde(default)]
     pub transactions: TxDefault,
+    /// The user accepted the AI agent's first-use notice (what it sends to
+    /// the provider) for this connection.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ai_notice_accepted: bool,
     /// Engine-specific parameters, flattened into the same TOML table.
     #[serde(flatten)]
     pub params: ConnectionParams,
@@ -95,6 +99,11 @@ pub enum TxDefault {
     Auto,
     /// Always start in manual mode.
     Manual,
+}
+
+/// `skip_serializing_if` helper: a `false` flag is left out of the file.
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// Engine-specific connection parameters.
@@ -362,6 +371,29 @@ user = "me"
     }
 
     #[test]
+    fn old_connections_file_reads_without_the_field() {
+        let file: File = toml::from_str(OLD_TOML).unwrap();
+        assert!(file.connection.iter().all(|c| !c.ai_notice_accepted));
+        // A `false` flag is not written back; a `true` one is.
+        let mut store = ConnectionStore::empty("unused.toml");
+        store.upsert(file.connection[0].clone());
+        let text = toml::to_string(&StoreFile {
+            connections: store.connections.clone(),
+        })
+        .unwrap();
+        assert!(!text.contains("ai_notice_accepted"), "{text}");
+        let mut accepted = file.connection[0].clone();
+        accepted.ai_notice_accepted = true;
+        let text = toml::to_string(&StoreFile {
+            connections: vec![accepted],
+        })
+        .unwrap();
+        assert!(text.contains("ai_notice_accepted = true"), "{text}");
+        let back: StoreFile = toml::from_str(&text).unwrap();
+        assert!(back.connections[0].ai_notice_accepted);
+    }
+
+    #[test]
     fn untagged_params_pick_the_right_variant() {
         // Old files: the new defaulted fields must not blur the variants.
         let file: File = toml::from_str(OLD_TOML).unwrap();
@@ -415,6 +447,7 @@ user = "me"
             kind: DriverKind::Postgres,
             production,
             transactions,
+            ai_notice_accepted: false,
             params: ConnectionParams::Network {
                 host: "db".into(),
                 port: 5432,
@@ -574,6 +607,7 @@ secrets = "keyring"
             kind: DriverKind::Sqlite,
             production: true,
             transactions: TxDefault::Default,
+            ai_notice_accepted: false,
             params: ConnectionParams::Sqlite {
                 path: "/tmp/x.db".into(),
             },

@@ -46,6 +46,7 @@ fn cfg(path: PathBuf) -> ConnectionConfig {
         kind: DriverKind::Sqlite,
         production: false,
         transactions: TxDefault::Default,
+        ai_notice_accepted: false,
         params: ConnectionParams::Sqlite { path },
     }
 }
@@ -143,6 +144,7 @@ fn tunnel_stages_come_before_connected() {
         kind: DriverKind::Postgres,
         production: false,
         transactions: TxDefault::Default,
+        ai_notice_accepted: false,
         params: ConnectionParams::Network {
             host: "fake://worker-tunnel-stages".into(),
             port: 5432,
@@ -2254,6 +2256,7 @@ fn fake_cfg(kind: DriverKind, host: &str) -> ConnectionConfig {
         kind,
         production: false,
         transactions: TxDefault::Default,
+        ai_notice_accepted: false,
         params: ConnectionParams::Network {
             host: host.into(),
             port: 5432,

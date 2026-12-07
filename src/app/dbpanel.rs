@@ -806,7 +806,7 @@ impl App {
         self.ai_close_sessions_of(conn);
     }
 
-    fn persist_connections(&mut self) -> bool {
+    pub(super) fn persist_connections(&mut self) -> bool {
         if self.store_readonly {
             self.set_status(tr(Msg::ConnectionsReadOnly), MessageLevel::Error);
             return false;
@@ -822,12 +822,14 @@ impl App {
     /// Saves a new or edited connection with the secrets typed in its
     /// form (see [`App::update_saved_password`]); returns whether it is in
     /// the store.
-    pub(super) fn save_connection(&mut self, c: ConnectionConfig, typed: FormSecrets) -> bool {
+    pub(super) fn save_connection(&mut self, mut c: ConnectionConfig, typed: FormSecrets) -> bool {
         if self.store_readonly {
             self.set_status(tr(Msg::ConnectionsReadOnly), MessageLevel::Error);
             return false;
         }
         let previous = self.store.get(&c.id).cloned();
+        // The AI notice the user accepted stays accepted through an edit.
+        c.ai_notice_accepted = previous.as_ref().is_some_and(|p| p.ai_notice_accepted);
         let name = c.name.clone();
         let id = c.id.clone();
         self.store.upsert(c.clone());

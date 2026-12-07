@@ -122,6 +122,12 @@ impl TestApp {
         Self::build_with(None, Keymap::Vim, extra, None)
     }
 
+    /// Like [`TestApp::new`], with the `extra` TOML lines added to the
+    /// fixture connection `c1` (`ai_notice_accepted = false`, ...).
+    pub fn with_extra(extra: &str) -> TestApp {
+        Self::build_with(None, Keymap::Standard, extra, None)
+    }
+
     /// Like [`TestApp::new`], with `tweak` applied to the settings first.
     pub fn with_settings(tweak: impl FnOnce(&mut Settings)) -> TestApp {
         Self::build_full(None, Keymap::Standard, "", None, tweak)
@@ -159,9 +165,15 @@ impl TestApp {
         let rt = Runtime::new().unwrap();
         let db = tmp.path().join("fixture.db");
         make_db(&rt, &db);
+        // The AI notice is accepted unless the test sets the flag itself.
+        let accepted = if extra.contains("ai_notice_accepted") {
+            ""
+        } else {
+            "ai_notice_accepted = true\n"
+        };
         let toml = custom_toml.map(str::to_string).unwrap_or_else(|| {
             format!(
-                "[[connection]]\nid = \"c1\"\nname = \"{CONN_NAME}\"\nkind = \"sqlite\"\npath = {:?}\n{extra}",
+                "[[connection]]\nid = \"c1\"\nname = \"{CONN_NAME}\"\nkind = \"sqlite\"\npath = {:?}\n{accepted}{extra}",
                 db.to_str().unwrap()
             )
         });
