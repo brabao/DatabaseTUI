@@ -58,6 +58,9 @@ pub struct AiPanel<'a> {
     pub model: &'a str,
     /// The Free mode's open transaction: how many statements wrote in it.
     pub tx: Option<usize>,
+    /// A statement of the agent waits for the user's consent, asked once
+    /// this AI tab is focused.
+    pub waiting_confirm: bool,
     /// Why a question cannot be asked now, if so.
     pub blocker: Option<AiBlocker>,
     /// The text of the input line.
@@ -348,6 +351,9 @@ impl AiPanel<'_> {
         let th = self.theme;
         let w = usize::from(width);
         let (msg, color) = match self.conv.map(|c| &c.status) {
+            Some(_) if self.waiting_confirm => {
+                (self.t(Msg::AiWaitingConfirm).to_string(), th.warning)
+            }
             None => (String::new(), th.dim),
             Some(Status::Idle) => match self.conv.map(|c| c.usage) {
                 Some(u) if u.input + u.output + u.cache_read > 0 => (
@@ -591,6 +597,7 @@ mod tests {
             database: Some("loja"),
             model: "claude-opus-5-5",
             tx: None,
+            waiting_confirm: false,
             blocker,
             input: "e em dezembro?",
             focused: true,

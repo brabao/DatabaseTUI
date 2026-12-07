@@ -14,6 +14,12 @@ use crate::i18n::Msg;
 /// What a cancelled tool call answers the model.
 pub const CANCELLED_BY_USER: &str = "cancelled by the user";
 
+/// What the model is told when the transaction of its Free-mode session
+/// ended without the user's commit or rollback (the session was lost, or
+/// the server rolled it back).
+pub const TX_ROLLED_BACK: &str = "The open transaction was rolled back: every change you made \
+                                  in it is undone. Nothing of it was committed.";
+
 /// One entry of the transcript.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
@@ -92,6 +98,9 @@ pub struct Conversation {
     /// The mode changed since the model last heard of it: the next
     /// question carries a [`mode_message`].
     pub mode_changed: bool,
+    /// A note for the model sent with the next question (after the mode
+    /// note, in the same system turn).
+    pub note: Option<String>,
     /// Tokens of the last question.
     pub usage: Usage,
     /// The selected transcript item (a call), if any.
@@ -102,6 +111,9 @@ pub struct Conversation {
     step_text: Option<usize>,
     /// The thinking item the current reply streams into.
     step_thinking: Option<usize>,
+    /// What the last question's system turn carried (a mode note, the
+    /// note), given back if the model never answers it.
+    sent_system: Option<(bool, Option<String>)>,
 }
 
 impl Default for Conversation {
@@ -119,26 +131,39 @@ impl Conversation {
             status: Status::Idle,
             mode: AgentMode::ReadOnly,
             mode_changed: false,
+            note: None,
             usage: Usage::default(),
             selected: None,
             scroll: 0,
             step_text: None,
             step_thinking: None,
+            sent_system: None,
         }
     }
 
-    /// Starts a question: the transcript and the history get it (and the
-    /// mode note right after it, when the mode changed; the system prompt
-    /// already describes Read-only mode for a first question).
+    /// Starts a question: the transcript and the history get it (and a
+    /// system turn right after it with the mode note, when the mode
+    /// changed, and the [`Conversation::note`]; the system prompt already
+    /// describes Read-only mode for a first question).
     pub fn ask(&mut self, question: String) {
         self.items.push(Item::User(question.clone()));
         self.turns.push(Turn::User(question));
+        let mut parts = Vec::new();
+        let mut sent_mode = false;
         if self.mode_changed {
             let first = !self.turns.iter().any(|t| matches!(t, Turn::Assistant(_)));
             if !(first && self.mode == AgentMode::ReadOnly) {
-                self.turns.push(Turn::System(mode_message(self.mode)));
+                parts.push(mode_message(self.mode));
+                sent_mode = true;
             }
             self.mode_changed = false;
+        }
+        let note = self.note.take();
+        parts.extend(note.clone());
+        self.sent_system = None;
+        if !parts.is_empty() {
+            self.turns.push(Turn::System(parts.join("\n\n")));
+            self.sent_system = Some((sent_mode, note));
         }
         self.status = Status::Sending;
         self.usage = Usage::default();
@@ -292,16 +317,21 @@ impl Conversation {
     }
 
     /// Ends a question that did not finish: a reply streamed in part is
-    /// marked, and a mode note the model never answered is taken back (a
-    /// note must follow a user turn and precede an assistant one, so it is
-    /// sent again after the next question).
+    /// marked, and a system turn (mode note, note) the model never
+    /// answered is taken back (it must follow a user turn and precede an
+    /// assistant one, so it is sent again after the next question).
     fn interrupt(&mut self) {
         if self.step_text.is_some() || self.step_thinking.is_some() {
             self.items.push(Item::Notice(Msg::AiInterrupted));
         }
         if matches!(self.turns.last(), Some(Turn::System(_))) {
             self.turns.pop();
-            self.mode_changed = true;
+            if let Some((mode, note)) = self.sent_system.take() {
+                self.mode_changed |= mode;
+                if note.is_some() {
+                    self.note = note;
+                }
+            }
         }
         self.end_step();
     }
@@ -456,6 +486,33 @@ mod tests {
         c.on_assistant(text("ok").turn);
         c.on_finished(StopReason::EndTurn, Usage::default());
         assert_eq!(kinds(&c), ["user", "user", "system", "assistant"]);
+    }
+
+    #[test]
+    fn a_note_goes_with_the_next_question_and_comes_back_on_failure() {
+        let mut c = Conversation::new();
+        c.ask("q0".into());
+        c.on_assistant(text("ok").turn);
+        c.on_finished(StopReason::EndTurn, Usage::default());
+        c.toggle_mode();
+        c.note = Some("rolled back".into());
+        c.ask("q1".into());
+        let both = format!("{}\n\nrolled back", mode_message(AgentMode::Free));
+        assert_eq!(c.turns.last(), Some(&Turn::System(both.clone())));
+        assert!(c.note.is_none());
+        c.on_failed("x".into(), Usage::default());
+        assert_eq!(kinds(&c), ["user", "assistant", "user"]);
+        assert!(c.mode_changed);
+        assert_eq!(c.note.as_deref(), Some("rolled back"));
+        c.ask("q2".into());
+        assert_eq!(c.turns.last(), Some(&Turn::System(both)));
+        // A note alone does not bring a mode note back.
+        c.on_failed("x".into(), Usage::default());
+        c.mode_changed = false;
+        c.ask("q3".into());
+        assert_eq!(c.turns.last(), Some(&Turn::System("rolled back".into())));
+        c.on_failed("x".into(), Usage::default());
+        assert!(!c.mode_changed);
     }
 
     #[test]

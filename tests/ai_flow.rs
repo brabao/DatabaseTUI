@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyModifiers};
-use databasetui::ai::conversation::{CallStatus, Item, Status};
+use databasetui::ai::conversation::{CallStatus, Item, Status, TX_ROLLED_BACK};
 use databasetui::ai::guard::AgentMode;
 use databasetui::ai::prompt::mode_message;
 use databasetui::ai::provider::{Provider, ProviderFactory};
@@ -941,6 +941,9 @@ fn free_mode_writes_stay_pending_until_commit() {
         "{header}"
     );
     // The history has the write, marked as the agent's.
+    t.pump_until("the history entry", TIMEOUT, |a| {
+        a.output().entries.iter().any(|e| e.sql == INSERT)
+    });
     let e = t
         .app
         .output()
@@ -1299,4 +1302,265 @@ fn capped_write_is_recorded_as_a_write() {
     assert_eq!(e.kind, StatementKind::Insert);
     assert!(e.partial);
     assert_eq!(t.fixture_scalar("select count(*) from pedidos"), 3);
+}
+
+// ---- Fix round 1: a lost agent transaction is never silent; the
+// confirmation only in the focused AI tab; no question while its
+// transaction ends ----
+
+/// The fake Postgres of a Free-mode test: `insert 1` writes one row (and
+/// opens the manual transaction), `insert 2` fails and the server ends the
+/// transaction, `boom` kills the worker, `select gated` waits for `gate`.
+fn lossy(b: FakeBehaviour, gate: Arc<Notify>) -> FakeBehaviour {
+    b.respond("insert 1", FakeExec::Affected(1))
+        .respond_tx(
+            "insert 2",
+            FakeExec::Fail(DbError::Query {
+                message: "deadlock found".into(),
+                position: None,
+            }),
+            databasetui::db::types::TxState::Idle,
+        )
+        .respond("boom", FakeExec::Panic)
+        .respond("select gated", FakeExec::Gated(gate))
+}
+
+/// Whether the AI tab is shown and focused.
+fn ai_focused(app: &App) -> bool {
+    app.focus() == Focus::Bottom && app.visibility().bottom == Some(BottomTab::Ai)
+}
+
+fn sql_call(id: &str, sql: &str) -> FakeStep {
+    FakeStep::Reply(call(id, "run_sql", json!({ "sql": sql })))
+}
+
+/// The header says Free mode, with no transaction.
+fn header_is_free(t: &mut TestApp) {
+    let header = header_line(t);
+    assert!(
+        header.ends_with(&format!("● {}", tr(Msg::AiModeFree))),
+        "{header}"
+    );
+}
+
+#[test]
+fn server_ending_the_transaction_is_reported() {
+    let gate = Arc::new(Notify::new());
+    let hold = Arc::new(Notify::new());
+    let (mut t, fake, _server) = fake_ai_app(
+        "ai_server_ending_the_transaction_is_reported",
+        |b| lossy(b, gate.clone()),
+        vec![
+            sql_call("c1", "insert 1"),
+            sql_call("c2", "insert 2"),
+            FakeStep::Hold(
+                hold.clone(),
+                call("c3", "run_sql", json!({"sql": "select 1"})),
+            ),
+            FakeStep::Reply(text("ok")),
+        ],
+        |_| {},
+    );
+    toggle_mode(&mut t);
+    ask(&mut t, "escreva");
+    t.pump_until("the lost transaction", TIMEOUT, |a| {
+        a.status_message()
+            .is_some_and(|(m, _)| m == tr(Msg::TxLost))
+    });
+    assert_eq!(agent_tx(&t.app), None);
+    header_is_free(&mut t);
+    // The model hears of it with the next tool result.
+    hold.notify_one();
+    t.pump_until("the answer", TIMEOUT, done);
+    let out = &results_sent(&fake, 3)[0];
+    assert!(out.content.starts_with(TX_ROLLED_BACK), "{out:?}");
+    // Once only.
+    assert!(!results_sent(&fake, 2)[0].content.contains(TX_ROLLED_BACK));
+}
+
+#[test]
+fn lost_transaction_note_goes_with_the_next_question() {
+    let gate = Arc::new(Notify::new());
+    let (mut t, fake, _server) = fake_ai_app(
+        "ai_lost_transaction_note_goes_with_the_next_question",
+        |b| lossy(b, gate.clone()),
+        vec![
+            sql_call("c1", "insert 1"),
+            sql_call("c2", "insert 2"),
+            FakeStep::Reply(text("falhou")),
+            FakeStep::Reply(text("entendi")),
+        ],
+        |_| {},
+    );
+    toggle_mode(&mut t);
+    ask(&mut t, "escreva");
+    t.pump_until("the answer and the lost transaction", TIMEOUT, |a| {
+        done(a) && agent_tx(a).is_none()
+    });
+    ask(&mut t, "e agora?");
+    t.pump_until("the second answer", TIMEOUT, |_| fake.requests().len() == 4);
+    let turns = &fake.requests()[3].turns;
+    let n = turns.len();
+    assert_eq!(turns[n - 2], Turn::User("e agora?".into()));
+    assert_eq!(turns[n - 1], Turn::System(TX_ROLLED_BACK.into()));
+}
+
+#[test]
+fn worker_death_with_open_transaction_is_reported() {
+    let gate = Arc::new(Notify::new());
+    let (mut t, fake, _server) = fake_ai_app(
+        "ai_worker_death_with_open_transaction_is_reported",
+        |b| lossy(b, gate.clone()),
+        vec![
+            sql_call("c1", "insert 1"),
+            sql_call("c2", "boom"),
+            FakeStep::Reply(text("caiu")),
+        ],
+        |_| {},
+    );
+    toggle_mode(&mut t);
+    ask(&mut t, "escreva");
+    t.pump_until("the answer", TIMEOUT, done);
+    let out = &results_sent(&fake, 2)[0];
+    assert!(out.is_error);
+    assert!(out.content.contains(TX_ROLLED_BACK), "{out:?}");
+    assert!(status_is(&t.app, tr(Msg::TxLost)));
+    assert!(t.app.ai_session_id().is_none());
+    assert_eq!(agent_tx(&t.app), None);
+    header_is_free(&mut t);
+}
+
+#[test]
+fn timeout_give_up_with_open_transaction_is_reported() {
+    let gate = Arc::new(Notify::new());
+    let (mut t, fake, server) = fake_ai_app(
+        "ai_timeout_give_up_with_open_transaction_is_reported",
+        |b| lossy(b, gate.clone()),
+        vec![
+            sql_call("c1", "insert 1"),
+            sql_call("c2", "select gated"),
+            FakeStep::Reply(text("demorou")),
+        ],
+        |s| s.ai.agent.query_timeout = Duration::from_secs(1),
+    );
+    toggle_mode(&mut t);
+    ask(&mut t, "escreva");
+    t.pump_until("the gated query", TIMEOUT, |_| {
+        server.executed().iter().any(|s| s == "select gated")
+    });
+    assert_eq!(agent_tx(&t.app), Some(1));
+    // Past the limit: cancelled (the fake ignores it), then given up.
+    t.app.poll_timers(Instant::now() + Duration::from_secs(2));
+    t.app.poll_timers(Instant::now() + Duration::from_secs(30));
+    t.pump_until("the answer", TIMEOUT, done);
+    let out = &results_sent(&fake, 2)[0];
+    assert!(out.is_error);
+    assert!(out.content.contains("query timed out after 1 s"), "{out:?}");
+    assert!(out.content.contains(TX_ROLLED_BACK), "{out:?}");
+    assert!(status_is(&t.app, tr(Msg::TxLost)));
+    assert_eq!(agent_tx(&t.app), None);
+    header_is_free(&mut t);
+    gate.notify_one();
+}
+
+#[test]
+fn confirmation_waits_for_the_focused_ai_tab() {
+    let alter = "alter table pedidos add column x int";
+    let hold = Arc::new(Notify::new());
+    let (mut t, fake, server) = fake_kind_app(
+        "ai_confirmation_waits_for_the_focused_ai_tab",
+        DriverKind::Mysql,
+        "",
+        |b| b.respond(alter, FakeExec::Ddl),
+        vec![
+            FakeStep::Hold(hold.clone(), call("c1", "run_sql", json!({ "sql": alter }))),
+            FakeStep::Reply(text("pronto")),
+        ],
+    );
+    toggle_mode(&mut t);
+    ask(&mut t, "mude a tabela");
+    // The user goes back to the editor before the agent asks.
+    t.key(KeyCode::Up, KeyModifiers::ALT);
+    assert_eq!(t.app.focus(), Focus::Editor);
+    hold.notify_one();
+    t.pump_until("the call", TIMEOUT, |a| {
+        a.ai_conversation()
+            .is_some_and(|c| c.status == Status::RunningSql)
+    });
+    t.pump_for(Duration::from_millis(50));
+    assert!(t.app.modal().is_none());
+    let screen = t.screen();
+    assert!(screen.contains(tr(Msg::AiWaitingConfirm)), "{screen}");
+    // Enter in the editor approves nothing.
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none());
+    assert!(!server.executed().iter().any(|s| s == alter));
+    // Focusing the AI tab shows the question, naming the connection.
+    t.key(KeyCode::Down, KeyModifiers::ALT);
+    assert!(ai_focused(&t.app));
+    assert!(ai_confirm(&t.app).is_some(), "{:?}", t.app.modal());
+    let screen = t.screen();
+    let conn = trf(Msg::AiConfirmConnection, &[("name", &"fake/app")]);
+    assert!(screen.contains(&conn), "{screen}");
+    t.plain(KeyCode::Enter);
+    t.pump_until("the answer", TIMEOUT, done);
+    assert!(server.executed().iter().any(|s| s == alter));
+    assert!(!results_sent(&fake, 1)[0].is_error);
+}
+
+#[test]
+fn background_tab_confirmation_waits_for_its_tab() {
+    let alter = "alter table pedidos add column x int";
+    let hold = Arc::new(Notify::new());
+    let (mut t, fake, server) = fake_kind_app(
+        "ai_background_tab_confirmation_waits_for_its_tab",
+        DriverKind::Mysql,
+        "",
+        |b| b.respond(alter, FakeExec::Ddl),
+        vec![
+            FakeStep::Hold(hold.clone(), call("c1", "run_sql", json!({ "sql": alter }))),
+            FakeStep::Reply(text("pronto")),
+        ],
+    );
+    toggle_mode(&mut t);
+    ask(&mut t, "mude a tabela");
+    let first = t.app.tabs().active().id;
+    // Another tab, with its AI tab focused.
+    t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    alt5(&mut t);
+    assert!(ai_focused(&t.app));
+    hold.notify_one();
+    t.pump_until("the call", TIMEOUT, |_| fake.requests().len() == 1);
+    t.pump_for(Duration::from_millis(100));
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    // Back on the first tab, its AI tab focused: the question opens.
+    t.key(KeyCode::PageUp, KeyModifiers::CONTROL);
+    assert_eq!(t.app.tabs().active().id, first);
+    if !ai_focused(&t.app) {
+        alt5(&mut t);
+    }
+    assert!(ai_confirm(&t.app).is_some(), "{:?}", t.app.modal());
+    t.plain(KeyCode::Enter);
+    t.pump_until("the answer", TIMEOUT, done);
+    assert!(server.executed().iter().any(|s| s == alter));
+}
+
+#[test]
+fn no_question_while_the_agent_transaction_ends() {
+    let (mut t, fake) = free_write(INSERT, vec![]);
+    let asked = fake.requests().len();
+    toggle_mode(&mut t);
+    assert!(tx_close(&t.app).is_some());
+    t.plain(KeyCode::Char('c'));
+    // The commit is awaited: a question now is refused and kept.
+    ask(&mut t, "nova");
+    assert!(status_is(&t.app, tr(Msg::TxBusyRefused)));
+    assert!(t.app.ai_question_id().is_none());
+    t.pump_until("read-only", TIMEOUT, |a| {
+        a.ai_conversation()
+            .is_some_and(|c| c.mode == AgentMode::ReadOnly)
+    });
+    assert_eq!(fake.requests().len(), asked);
+    assert!(t.screen().contains("> nova"));
+    assert_eq!(t.fixture_scalar("select count(*) from pedidos"), 4);
 }

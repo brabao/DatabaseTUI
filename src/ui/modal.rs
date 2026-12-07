@@ -188,6 +188,8 @@ pub enum Modal {
         conv: ConversationId,
         /// Why it asks.
         kind: AiConfirmKind,
+        /// The connection it would run on (`name` or `name/database`).
+        connection: String,
         /// The statement.
         sql: String,
     },
@@ -1249,9 +1251,15 @@ impl ModalView<'_> {
                     .clamp(1, 12);
                 (60, lines + 3)
             }
-            Modal::AiConfirm { kind, sql, .. } => {
+            Modal::AiConfirm {
+                kind,
+                connection,
+                sql,
+                ..
+            } => {
                 let inner = CONFIRM_WIDTH.min(area.width).saturating_sub(4);
-                let rows = wrapped_rows(&ai_confirm_lines(*kind, sql, self.theme), inner);
+                let lines = ai_confirm_lines(*kind, connection, sql, self.theme);
+                let rows = wrapped_rows(&lines, inner);
                 (CONFIRM_WIDTH, rows.saturating_add(3))
             }
             Modal::ConfirmDestructive { items, .. } => {
@@ -1580,7 +1588,12 @@ impl Widget for ModalView<'_> {
             } => {
                 vec![Line::styled(tx_close_message(tab_title, *target), text)]
             }
-            Modal::AiConfirm { kind, sql, .. } => ai_confirm_lines(*kind, sql, t),
+            Modal::AiConfirm {
+                kind,
+                connection,
+                sql,
+                ..
+            } => ai_confirm_lines(*kind, connection, sql, t),
             Modal::ConfirmDestructive { items, .. } => destructive_lines(items, t),
             Modal::ConfirmAnalyze {
                 items,
@@ -1751,9 +1764,15 @@ fn tx_close_message(tab: &str, target: TxTarget) -> String {
 /// Lines of the statement the [`Modal::AiConfirm`] shows at most.
 const AI_CONFIRM_SQL_LINES: usize = 8;
 
-/// The lines of the [`Modal::AiConfirm`]: why it asks, a blank line and
-/// the statement (its first [`AI_CONFIRM_SQL_LINES`] lines).
-fn ai_confirm_lines(kind: AiConfirmKind, sql: &str, t: &Theme) -> Vec<Line<'static>> {
+/// The lines of the [`Modal::AiConfirm`]: the connection, why it asks, a
+/// blank line and the statement (its first [`AI_CONFIRM_SQL_LINES`]
+/// lines).
+fn ai_confirm_lines(
+    kind: AiConfirmKind,
+    connection: &str,
+    sql: &str,
+    t: &Theme,
+) -> Vec<Line<'static>> {
     let why = match kind {
         AiConfirmKind::ImplicitCommit => tr(Msg::AiConfirmImplicitCommit).to_string(),
         AiConfirmKind::Destructive(reason) => {
@@ -1765,6 +1784,10 @@ fn ai_confirm_lines(kind: AiConfirmKind, sql: &str, t: &Theme) -> Vec<Line<'stat
         AiConfirmKind::Destructive(_) => t.production,
     };
     let mut out = vec![
+        Line::styled(
+            crate::i18n::trf(Msg::AiConfirmConnection, &[("name", &connection)]),
+            Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+        ),
         Line::styled(why, Style::default().fg(color)),
         Line::default(),
     ];

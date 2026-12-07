@@ -40,7 +40,7 @@ use super::layout::{BottomTab, Focus};
 use super::tx::AfterTx;
 use super::App;
 use crate::ai::agent::{spawn_turn, AgentEvent, ConversationId, ToolReply, TurnSpec};
-use crate::ai::conversation::{CallStatus, Conversation};
+use crate::ai::conversation::{CallStatus, Conversation, TX_ROLLED_BACK};
 use crate::ai::prompt::{system_prompt, PromptContext};
 use crate::ai::provider::{DefaultProviders, Provider, ProviderFactory};
 use crate::ai::tools::ToolInput;
@@ -108,6 +108,9 @@ pub(super) struct AiConv {
     /// The `run_sql` call waiting for the user's consent
     /// ([`Modal::AiConfirm`](crate::ui::modal::Modal::AiConfirm)).
     confirm: Option<Confirm>,
+    /// The agent's transaction was lost and the model has not heard of it
+    /// yet: the next tool result (or else the next question) says so.
+    tx_note: bool,
 }
 
 impl AiConv {
@@ -122,6 +125,7 @@ impl AiConv {
             label: String::new(),
             session: None,
             confirm: None,
+            tx_note: false,
         }
     }
 }
@@ -154,6 +158,9 @@ pub(super) struct AgentSession {
     /// Statements that wrote (rows affected, or DDL) since the last end of
     /// its transaction.
     writes: usize,
+    /// The last statement sent was one the user let commit the
+    /// transaction ([`AiConfirmKind::ImplicitCommit`]).
+    implicit_commit: bool,
 }
 
 /// A tool call waiting for the agent's session.
@@ -423,6 +430,12 @@ impl App {
         let Some(conn_id) = tab.connection_id.clone() else {
             return;
         };
+        if self.ai_tx_ending(tab_id) {
+            // Its agent's transaction ends for a new conversation or
+            // Read-only mode: the question waits (the text stays).
+            self.refuse_while_busy();
+            return;
+        }
         if self.ai.convs.get(&tab_id).is_some_and(|c| c.task.is_some()) {
             let key = self.bindings.key_hint(Action::Cancel);
             self.set_status(trf(Msg::AiBusy, &[("key", &key)]), MessageLevel::Warning);
@@ -442,6 +455,9 @@ impl App {
             .or_insert_with(|| AiConv::new(id, conn_id));
         entry.id = id;
         entry.label = provider.label();
+        if std::mem::take(&mut entry.tx_note) {
+            entry.conv.note = Some(TX_ROLLED_BACK.to_string());
+        }
         entry.conv.ask(question);
         let spec = TurnSpec {
             provider,
@@ -752,6 +768,7 @@ impl App {
                 .and_then(|c| c.session.as_ref())
                 .filter(|s| s.tx_open())
                 .map(|s| s.writes),
+            waiting_confirm: conv.is_some_and(|c| c.confirm.is_some()),
             blocker: self.ai_blocker(),
             input: &self.ai.input.text,
             focused,

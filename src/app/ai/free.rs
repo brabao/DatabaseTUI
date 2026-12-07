@@ -15,6 +15,7 @@ use crate::ai::guard::AgentMode;
 use crate::app::keys::Action;
 use crate::app::tx::{AfterTx, TxTarget};
 use crate::app::{App, Control};
+use crate::config::connections::ConnectionParams;
 use crate::db::types::TxState;
 use crate::db::worker::{SessionCommand, SessionHandle, TxOp};
 use crate::db::DbError;
@@ -27,6 +28,12 @@ use crate::ui::statusbar::MessageLevel;
 const DECLINED: &str = "the user declined";
 
 impl AgentSession {
+    /// Whether it holds a transaction it reported: open (or failed,
+    /// unknown), or with writes not yet ended (Free mode only).
+    pub(super) fn held_tx(&self) -> bool {
+        !self.read_only && (self.tx != TxState::Idle || self.writes > 0)
+    }
+
     /// Whether its transaction is (or may be) open: reported open, with
     /// writes not yet ended, or a Free-mode statement still running whose
     /// `BEGIN` the worker reports only once it ends (as
@@ -122,6 +129,18 @@ impl App {
         self.tx_done(tab_id, TxTarget::Agent, op, result)
     }
 
+    /// Tab `tab_id`'s agent transaction ended without the user's commit
+    /// or rollback (its session was lost, or the server rolled it back):
+    /// the status says so, the header no longer shows it, and the model
+    /// hears of it with the next tool result or question.
+    pub(super) fn ai_tx_lost(&mut self, tab_id: u64) {
+        self.ai_tx_ended(tab_id);
+        if let Some(c) = self.ai.convs.get_mut(&tab_id) {
+            c.tx_note = true;
+        }
+        self.set_status(tr(Msg::TxLost), MessageLevel::Error);
+    }
+
     /// Tab `tab_id`'s agent transaction ended: nothing is pending in it
     /// (the worker's `TxState` follows).
     pub(in crate::app) fn ai_tx_ended(&mut self, tab_id: u64) {
@@ -178,9 +197,25 @@ impl App {
     }
 
     /// Puts tab `tab_id`'s agent back in Read-only mode (its transaction
-    /// already ended).
+    /// already ended). Not while a question runs: closing its session
+    /// would leave the call it waits for unanswered.
     pub(in crate::app) fn ai_read_only(&mut self, tab_id: u64) {
+        if self.ai.convs.get(&tab_id).is_some_and(|c| c.task.is_some()) {
+            let key = self.bindings.key_hint(Action::Cancel);
+            self.set_status(trf(Msg::AiBusy, &[("key", &key)]), MessageLevel::Warning);
+            return;
+        }
         self.ai_set_mode(tab_id, AgentMode::ReadOnly);
+    }
+
+    /// Whether the end of tab `tab_id`'s agent transaction is awaited for
+    /// a new conversation or Read-only mode (a question must not start
+    /// meanwhile).
+    pub(super) fn ai_tx_ending(&self, tab_id: u64) -> bool {
+        let ai_action =
+            |then: &AfterTx| matches!(then, AfterTx::AiReadOnly | AfterTx::AiNewConversation);
+        self.tx_waits_on(tab_id, TxTarget::Agent)
+            || matches!(&self.tx_resume, Some((t, then)) if *t == tab_id && ai_action(then))
     }
 
     /// Puts tab `tab_id`'s agent in `mode` (the model hears of it with the
@@ -214,9 +249,11 @@ impl App {
         }
     }
 
-    /// After every event: shows the [`Modal::AiConfirm`] of a call that
-    /// waits for one (the active tab's first) once no dialog is open, and
-    /// closes one whose call no longer waits (its conversation is gone).
+    /// After every event: shows the [`Modal::AiConfirm`] of the active
+    /// tab's call that waits for one, once its AI tab is focused and no
+    /// dialog is open (a key meant for the editor never answers it; until
+    /// then the AI tab says the call waits), and closes one whose call no
+    /// longer waits (its conversation is gone).
     pub(in crate::app) fn ai_show_confirm(&mut self) {
         if let Some(Modal::AiConfirm { conv, .. }) = &self.modal {
             let waits = self
@@ -228,26 +265,39 @@ impl App {
                 self.modal = None;
             }
         }
-        if self.modal.is_some() {
+        if self.modal.is_some() || !self.ai_focused() {
             return;
         }
-        let active = self.tabs.active().id;
-        let next = self
-            .ai
-            .convs
-            .iter()
-            .filter(|(_, c)| c.confirm.is_some())
-            .min_by_key(|(tab, _)| (**tab != active, **tab))
-            .map(|(_, c)| c);
-        if let Some(c) = next {
-            if let Some(w) = &c.confirm {
-                self.modal = Some(Modal::AiConfirm {
-                    conv: c.id,
-                    kind: w.kind,
-                    sql: w.sql.clone(),
-                });
-            }
-        }
+        let tab = self.tabs.active();
+        let Some(c) = self.ai.convs.get(&tab.id) else {
+            return;
+        };
+        let Some(w) = &c.confirm else {
+            return;
+        };
+        let cfg = self.store.get(&c.connection_id);
+        let name = cfg.map_or(c.connection_id.as_str(), |cfg| cfg.name.as_str());
+        // The database the session reported, else the one it opens: the
+        // tab's, else the connection's default.
+        let database = c
+            .session
+            .as_ref()
+            .and_then(|s| s.connected_db.clone())
+            .or_else(|| tab.database.clone())
+            .or_else(|| match cfg.map(|cfg| &cfg.params) {
+                Some(ConnectionParams::Network { database, .. }) => database.clone(),
+                _ => None,
+            });
+        let connection = match database {
+            Some(db) => format!("{name}/{db}"),
+            None => name.to_string(),
+        };
+        self.modal = Some(Modal::AiConfirm {
+            conv: c.id,
+            kind: w.kind,
+            connection,
+            sql: w.sql.clone(),
+        });
     }
 
     /// The user answered the [`Modal::AiConfirm`]: the statement runs
@@ -266,7 +316,8 @@ impl App {
             return;
         };
         if approve {
-            self.ai_exec_sql(tab_id, w.call, w.sql);
+            let implicit = w.kind == AiConfirmKind::ImplicitCommit;
+            self.ai_exec_sql(tab_id, w.call, w.sql, implicit);
         } else {
             w.call.answer(self, tab_id, Answer::refused(DECLINED));
         }
