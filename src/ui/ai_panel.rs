@@ -609,6 +609,15 @@ mod tests {
         }
     }
 
+    /// The answer `content` sent for call `id`.
+    fn output(id: &str, content: &str) -> crate::ai::types::ToolOutput {
+        crate::ai::types::ToolOutput {
+            call_id: id.into(),
+            content: content.into(),
+            is_error: false,
+        }
+    }
+
     /// A conversation with a question, a collapsed call, an expanded one
     /// and the answer.
     fn with_calls() -> Conversation {
@@ -626,7 +635,7 @@ mod tests {
                 rows: Some(2),
                 elapsed_ms: 41,
             },
-            String::new(),
+            &output("a", ""),
         );
         let b = c.on_call(&ToolCall {
             id: "b".into(),
@@ -639,7 +648,7 @@ mod tests {
                 rows: Some(3),
                 elapsed_ms: 88,
             },
-            "pedido_id\tcount\n1043\t2\n1077\t2\n1102\t2".into(),
+            &output("b", "pedido_id\tcount\n1043\t2\n1077\t2\n1102\t2"),
         );
         if let Some(Item::Call(x)) = c.items.get_mut(b) {
             x.expanded = true;
