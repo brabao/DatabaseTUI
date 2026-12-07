@@ -1,0 +1,28 @@
+---
+source: src/ui/modal.rs
+expression: with_buttons(&m).backend()
+---
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"     ╭ Editar conexão ──────────────────────────────────────────────────×─╮     "
+"     │ Nome           app                                                 │     "
+"     │ Tipo           sqlite  postgres  mysql  mariadb                    │     "
+"     │ Host           db.example.com                                      │     "
+"     │ Porta          5433                                                │     "
+"     │ Usuário        app                                                 │     "
+"     │ Senha          deixe vazio para manter a senha salva               │     "
+"     │ Modo da senha  keyring  perguntar  nenhuma                         │     "
+"     │ Database       appdb                                               │     "
+"     │ TLS            disable  prefer  require  verify-ca  verify-full    │     "
+"     │ CA             /etc/ca.pem                                         │     "
+"     │ Produção       [x] sim                                             │     "
+"     │ Transações     padrão  auto  manual                                │     "
+"     │ Túnel SSH      não  sim                                            │     "
+"     ╰─[Salvar Enter][Testar conexão Ctrl+T][Cancelar Esc]────────────────╯     "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "

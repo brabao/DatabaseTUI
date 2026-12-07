@@ -1,0 +1,28 @@
+---
+source: src/ui/modal.rs
+expression: with_buttons(&tx_close_modal()).backend()
+---
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"          ╭ Transação aberta ──────────────────────────────────────×─╮          "
+"          │ console-1 tem uma transação aberta. Fazer commit ou      │          "
+"          │ rollback antes?                                          │          "
+"          │                                                          │          "
+"          ╰─[Commit C][Rollback R][Cancelar Esc]─────────────────────╯          "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "

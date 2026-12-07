@@ -27,6 +27,7 @@ use crate::secrets::Secret;
 use crate::sql::safety::DestructiveReason;
 use crate::sql::Dialect;
 use crate::ssh::HopLabel;
+use crate::ui::button_bar::{Button, ButtonBar, ButtonId, Tone};
 use crate::ui::theme::Theme;
 
 mod connection_form;
@@ -1271,6 +1272,55 @@ pub struct ModalView<'a> {
     pub theme: &'a Theme,
     /// The key bindings (the help and the palette show their keys).
     pub bindings: &'a Bindings,
+    /// Draw clickable buttons on the bottom border (in place of the hint)
+    /// and a close mark on the top one.
+    pub buttons: bool,
+}
+
+/// A button of a dialog: it does what its key does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DialogButton {
+    /// Its text.
+    pub label: Msg,
+    /// The key it simulates.
+    pub key: KeyEvent,
+    /// The key as the hint shows it.
+    pub key_text: &'static str,
+    /// Its color.
+    pub tone: Tone,
+}
+
+impl DialogButton {
+    fn new(label: Msg, code: KeyCode, mods: KeyModifiers, key_text: &'static str) -> Self {
+        Self {
+            label,
+            key: KeyEvent::new(code, mods),
+            key_text,
+            tone: Tone::Normal,
+        }
+    }
+
+    fn enter(label: Msg) -> Self {
+        Self::new(label, KeyCode::Enter, KeyModifiers::NONE, "Enter")
+    }
+
+    fn esc(label: Msg) -> Self {
+        Self::new(label, KeyCode::Esc, KeyModifiers::NONE, "Esc")
+    }
+
+    fn ctrl(label: Msg, c: char, key_text: &'static str) -> Self {
+        Self::new(label, KeyCode::Char(c), KeyModifiers::CONTROL, key_text)
+    }
+
+    /// A plain character key, shown as itself.
+    fn ch(label: Msg, c: char, key_text: &'static str) -> Self {
+        Self::new(label, KeyCode::Char(c), KeyModifiers::NONE, key_text)
+    }
+
+    fn danger(mut self) -> Self {
+        self.tone = Tone::Danger;
+        self
+    }
 }
 
 /// A `w` x `h` rectangle centered in `area`, clamped to it.
@@ -1286,6 +1336,125 @@ pub fn centered(area: Rect, w: u16, h: u16) -> Rect {
 }
 
 impl ModalView<'_> {
+    /// The buttons of the dialog, in order (the first is `Enter`'s).
+    pub fn buttons(&self) -> Vec<DialogButton> {
+        use DialogButton as B;
+        let cancel = || B::esc(Msg::BtnCancel);
+        match self.modal {
+            Modal::Confirm { on_yes, .. } => {
+                let danger = matches!(
+                    on_yes,
+                    ModalAction::DeleteFile(_)
+                        | ModalAction::DeleteConnection(_)
+                        | ModalAction::AbortTx(_)
+                        | ModalAction::RunAbortingTx { .. }
+                );
+                let yes = B::enter(Msg::BtnConfirm);
+                vec![if danger { yes.danger() } else { yes }, cancel()]
+            }
+            Modal::ConfirmAnalyze { .. } | Modal::AiNotice { .. } => {
+                vec![B::enter(Msg::BtnConfirm), cancel()]
+            }
+            Modal::ConfirmDestructive { .. } => {
+                vec![B::enter(Msg::BtnRunAnyway).danger(), cancel()]
+            }
+            Modal::AiConfirm { .. } => vec![B::enter(Msg::BtnAllow), B::esc(Msg::BtnDeny)],
+            Modal::Prompt { .. } => vec![B::enter(Msg::BtnOk), cancel()],
+            Modal::ConnectionForm(_) => vec![
+                B::enter(Msg::BtnSave),
+                B::ctrl(Msg::BtnTestConnection, 't', "Ctrl+T"),
+                cancel(),
+            ],
+            Modal::Password { .. } => vec![B::enter(Msg::BtnConnect), cancel()],
+            Modal::TxClose { .. } => vec![
+                B::ch(Msg::BtnCommit, 'C', "C"),
+                B::ch(Msg::BtnRollback, 'R', "R").danger(),
+                cancel(),
+            ],
+            Modal::ConnectionPicker { .. } => vec![
+                B::enter(Msg::BtnChoose),
+                B::ch(Msg::BtnNew, 'a', "a"),
+                cancel(),
+            ],
+            Modal::DatabasePicker { .. } => {
+                vec![B::enter(Msg::BtnChoose), B::esc(Msg::BtnBack)]
+            }
+            Modal::CopyAs(_) => vec![B::enter(Msg::BtnCopy), cancel()],
+            Modal::Export(st) if st.connecting.is_some() => vec![cancel()],
+            Modal::Export(_) => vec![B::enter(Msg::BtnExport), cancel()],
+            Modal::AiKey { .. } => vec![
+                B::enter(Msg::BtnSave),
+                B::ctrl(Msg::BtnDeleteKey, 'd', "Ctrl+D"),
+                cancel(),
+            ],
+            Modal::SshHostKey { .. } => vec![
+                B::ch(Msg::BtnTrust, 'y', "y"),
+                B::ch(Msg::BtnRefuse, 'n', "n"),
+            ],
+            Modal::SshPrompt { .. } => vec![B::enter(Msg::BtnSend), cancel()],
+            Modal::TextView(_) => vec![
+                B::ch(Msg::BtnCopy, 'y', "y"),
+                B::ch(Msg::BtnWrap, 'w', "w"),
+                B::esc(Msg::BtnClose),
+            ],
+            Modal::Palette(_) => vec![B::enter(Msg::BtnRun), B::esc(Msg::BtnClose)],
+            Modal::Help { .. } => vec![B::esc(Msg::BtnClose)],
+        }
+    }
+
+    /// The buttons as a bar's, for `fit`, drawing and hit rectangles.
+    fn bar_buttons(&self) -> Vec<Button> {
+        self.buttons()
+            .into_iter()
+            .map(|b| Button {
+                // Only the index matters to a dialog.
+                id: ButtonId::Action(Action::Help),
+                label: tr(b.label).to_string(),
+                icon: None,
+                key: Some(b.key_text.to_string()),
+                enabled: true,
+                active: false,
+                tone: b.tone,
+                priority: 1,
+            })
+            .collect()
+    }
+
+    /// Where the bar starts (column, row) and how many columns it may take.
+    fn bar_span(&self, area: Rect) -> (u16, u16, u16) {
+        let rect = self.rect(area);
+        (
+            rect.x + 2,
+            rect.bottom().saturating_sub(1),
+            rect.width.saturating_sub(4),
+        )
+    }
+
+    /// The rectangle of each button shown (index into [`Self::buttons`]);
+    /// empty when the buttons are off.
+    pub fn button_rects(&self, area: Rect) -> Vec<(usize, Rect)> {
+        let rect = self.rect(area);
+        if !self.buttons || rect.width < 4 || rect.height < 3 {
+            return Vec::new();
+        }
+        let (x, y, max) = self.bar_span(area);
+        let buttons = self.bar_buttons();
+        let bar = ButtonBar {
+            buttons: &buttons,
+            theme: self.theme,
+            panel: None,
+        };
+        bar.rects(x, y, max)
+    }
+
+    /// The close mark on the top border, two cells from the right corner;
+    /// `None` when the buttons are off.
+    pub fn close_rect(&self, area: Rect) -> Option<Rect> {
+        let rect = self.rect(area);
+        (self.buttons && rect.width >= 8 && rect.height >= 3)
+            .then(|| Rect::new(rect.right().saturating_sub(3), rect.y, 1, 1))
+    }
+
     /// Rectangle the modal occupies within `area`.
     pub fn rect(&self, area: Rect) -> Rect {
         let (w, h) = match self.modal {
@@ -1662,13 +1831,32 @@ impl Widget for ModalView<'_> {
             .title(Span::styled(
                 format!(" {title} "),
                 Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-            ))
-            .title_bottom(Span::styled(
+            ));
+        let block = if self.buttons {
+            block
+        } else {
+            block.title_bottom(Span::styled(
                 format!(" {hint} "),
                 Style::default().fg(t.dim),
-            ));
+            ))
+        };
         let inner = block.inner(rect);
         block.render(rect, buf);
+        if self.buttons {
+            let (x, y, max) = self.bar_span(area);
+            let buttons = self.bar_buttons();
+            ButtonBar {
+                buttons: &buttons,
+                theme: t,
+                panel: None,
+            }
+            .draw(buf, x, y, max, None);
+            if let Some(c) = self.close_rect(area) {
+                buf[(c.x, c.y)]
+                    .set_symbol("×")
+                    .set_style(Style::default().fg(t.dim));
+            }
+        }
         let text = Style::default().fg(t.text);
         let lines: Vec<Line> = match self.modal {
             Modal::Confirm { message, .. } => vec![Line::styled(message.clone(), text)],
@@ -1706,7 +1894,10 @@ impl Widget for ModalView<'_> {
             Modal::ConnectionForm(f) => {
                 let view = form_view(f, t, usize::from(inner.width), usize::from(inner.height));
                 // The marks sit on the borders, near the right corners.
-                let x = rect.right().saturating_sub(3);
+                // The close mark takes the cell two from the corner.
+                let x = rect
+                    .right()
+                    .saturating_sub(if self.buttons { 5 } else { 3 });
                 let mark = Style::default().fg(t.accent);
                 if view.up {
                     buf[(x, rect.y)].set_symbol("▲").set_style(mark);
@@ -2244,6 +2435,7 @@ mod tests {
             connections: conns,
             theme: &theme,
             bindings: &Bindings::defaults(),
+            buttons: false,
         }
         .render(area, &mut buf);
         buf.content().iter().map(|c| c.symbol()).collect()
@@ -2412,6 +2604,7 @@ mod tests {
             connections: &[],
             theme: &theme,
             bindings: &Bindings::defaults(),
+            buttons: false,
         };
         let (x, y) = v.cursor(area).expect("cursor");
         let mut buf = Buffer::empty(area);
@@ -2490,6 +2683,7 @@ mod tests {
             connections: &[],
             theme: &theme,
             bindings: &Bindings::defaults(),
+            buttons: false,
         }
         .render(area, &mut buf);
         let text: String = buf.content().iter().map(|c| c.symbol()).collect();
@@ -2868,6 +3062,7 @@ mod tests {
             connections: &[],
             theme: &theme,
             bindings: &Bindings::defaults(),
+            buttons: false,
         };
         let (x, y) = v.cursor(Rect::new(0, 0, 80, 24)).expect("cursor");
         let buf = term.backend().buffer();
@@ -3080,6 +3275,7 @@ mod tests {
                     connections: &[],
                     theme: &theme,
                     bindings: &Bindings::defaults(),
+                    buttons: false,
                 },
                 f.area(),
             )
@@ -3110,6 +3306,7 @@ mod tests {
             connections: &[],
             theme: &theme,
             bindings: &Bindings::defaults(),
+            buttons: false,
         };
         let area = Rect::new(0, 0, 100, 30);
         let (x, y) = v.cursor(area).expect("cursor");
@@ -3180,6 +3377,7 @@ mod tests {
             connections: &[],
             theme: &theme,
             bindings: &Bindings::defaults(),
+            buttons: false,
         };
         let r = v.rect(area);
         // The field holds 56 columns between the borders and the padding.
@@ -3230,6 +3428,7 @@ mod tests {
             connections: &[],
             theme: &Theme::default(),
             bindings: &Bindings::defaults(),
+            buttons: false,
         };
         let (x, _) = view.cursor(area).expect("cursor shown");
         assert!(x < view.rect(area).right().saturating_sub(1));
@@ -3307,6 +3506,7 @@ mod tests {
             connections: &conns,
             theme: &theme,
             bindings: &Bindings::defaults(),
+            buttons: false,
         }
         .render(area, &mut buf);
         let text: String = buf.content().iter().map(|c| c.symbol()).collect();
@@ -3367,6 +3567,7 @@ mod tests {
                 connections: &[],
                 theme: &theme,
                 bindings: &Bindings::defaults(),
+                buttons: false,
             };
             let (x, y) = v.cursor(area).expect("cursor");
             let mut buf = Buffer::empty(area);
@@ -3396,6 +3597,7 @@ mod tests {
             connections: &[],
             theme: &theme,
             bindings: &Bindings::defaults(),
+            buttons: false,
         };
         assert!(v.cursor(area).is_none());
     }
@@ -3456,6 +3658,7 @@ mod tests {
             connections: &[],
             theme: &theme,
             bindings: &Bindings::defaults(),
+            buttons: false,
         };
         let area = Rect::new(0, 0, 80, 24);
         let r = v.rect(area);
@@ -3479,6 +3682,7 @@ mod tests {
                 connections: &[],
                 theme: &theme,
                 bindings: &Bindings::defaults(),
+                buttons: false,
             }
             .rect(Rect::new(0, 0, 80, 24))
             .height
@@ -3540,6 +3744,7 @@ mod tests {
             connections: &[],
             theme: &theme,
             bindings: &Bindings::defaults(),
+            buttons: false,
         };
         assert!(v.rect(Rect::new(0, 0, 100, 30)).height >= 6);
     }
@@ -3559,6 +3764,7 @@ mod tests {
             connections: &[],
             theme: &theme,
             bindings: &Bindings::defaults(),
+            buttons: false,
         }
         .render(area, &mut buf);
         let text: String = buf.content().iter().map(|c| c.symbol()).collect();
@@ -3578,6 +3784,7 @@ mod tests {
             connections: &[],
             theme: &theme,
             bindings: &Bindings::defaults(),
+            buttons: false,
         }
         .render(Rect::new(0, 0, 3, 2), &mut buf);
     }
@@ -3741,6 +3948,7 @@ mod tests {
                 connections: &[],
                 theme: &theme,
                 bindings: &Bindings::defaults(),
+                buttons: false,
             }
             .render(area, &mut buf);
             buf.content().iter().map(|c| c.symbol()).collect::<String>()
@@ -4039,6 +4247,7 @@ mod tests {
             connections: &[],
             theme: &theme,
             bindings: &Bindings::defaults(),
+            buttons: false,
         };
         let (x, y) = v.cursor(area).expect("cursor");
         let buf = term.backend().buffer();
@@ -4070,10 +4279,279 @@ mod tests {
             connections: &[],
             theme: &theme,
             bindings: &Bindings::defaults(),
+            buttons: false,
         };
         let r = v.rect(area);
         let (x, y) = v.cursor(area).expect("cursor");
         assert!(x < r.x + r.width - 2, "cursor {x} past the field of {r:?}");
         assert_eq!(term.backend().buffer()[(x - 1, y)].symbol(), "•");
+    }
+
+    fn with_buttons(m: &Modal) -> ratatui::Terminal<ratatui::backend::TestBackend> {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let theme = Theme::default();
+        term.draw(|f| {
+            f.render_widget(
+                ModalView {
+                    modal: m,
+                    connections: &[],
+                    theme: &theme,
+                    bindings: &Bindings::defaults(),
+                    buttons: true,
+                },
+                f.area(),
+            )
+        })
+        .unwrap();
+        term
+    }
+
+    fn view_of(m: &Modal, buttons: bool) -> ModalView<'_> {
+        // Leaked: a theme and bindings that live as long as the test.
+        let theme: &'static Theme = Box::leak(Box::default());
+        let bindings: &'static Bindings = Box::leak(Box::new(Bindings::defaults()));
+        ModalView {
+            modal: m,
+            connections: &[],
+            theme,
+            bindings,
+            buttons,
+        }
+    }
+
+    fn confirm(on_yes: ModalAction) -> Modal {
+        Modal::Confirm {
+            title: "Excluir conexão".into(),
+            message: "Excluir a conexão \"local\"?".into(),
+            on_yes,
+        }
+    }
+
+    fn tx_close_modal() -> Modal {
+        Modal::TxClose {
+            tab: 1,
+            tab_title: "console-1".into(),
+            target: TxTarget::Editor,
+            then: AfterTx::CloseTab,
+        }
+    }
+
+    /// `(label, key text, danger)` of each button of `m`.
+    fn summary(m: &Modal) -> Vec<(Msg, &'static str, bool)> {
+        view_of(m, true)
+            .buttons()
+            .iter()
+            .map(|b| (b.label, b.key_text, b.tone == Tone::Danger))
+            .collect()
+    }
+
+    #[test]
+    fn dialog_buttons_follow_the_hint_table() {
+        use Msg::*;
+        let host_key = host_key_modal(None, "");
+        let form = Modal::ConnectionForm(Box::default());
+        let prompt = Modal::Prompt {
+            title: "t".into(),
+            input: String::new(),
+            on_submit: PromptAction::NewFile(PathBuf::new()),
+        };
+        assert_eq!(
+            summary(&confirm(ModalAction::Quit)),
+            [(BtnConfirm, "Enter", false), (BtnCancel, "Esc", false)]
+        );
+        assert_eq!(
+            summary(&prompt),
+            [(BtnOk, "Enter", false), (BtnCancel, "Esc", false)]
+        );
+        assert_eq!(
+            summary(&form),
+            [
+                (BtnSave, "Enter", false),
+                (BtnTestConnection, "Ctrl+T", false),
+                (BtnCancel, "Esc", false)
+            ]
+        );
+        assert_eq!(
+            summary(&tx_close_modal()),
+            [
+                (BtnCommit, "C", false),
+                (BtnRollback, "R", true),
+                (BtnCancel, "Esc", false)
+            ]
+        );
+        assert_eq!(
+            summary(&Modal::ConnectionPicker { selected: 0 }),
+            [
+                (BtnChoose, "Enter", false),
+                (BtnNew, "a", false),
+                (BtnCancel, "Esc", false)
+            ]
+        );
+        assert_eq!(
+            summary(&Modal::DatabasePicker {
+                conn_id: "c".into(),
+                items: None,
+                selected: 0
+            }),
+            [(BtnChoose, "Enter", false), (BtnBack, "Esc", false)]
+        );
+        assert_eq!(
+            summary(&export_form(true)),
+            [(BtnExport, "Enter", false), (BtnCancel, "Esc", false)]
+        );
+        assert_eq!(
+            summary(&Modal::AiKey {
+                input: PasswordInput::default(),
+                from_env: false,
+                error: None
+            }),
+            [
+                (BtnSave, "Enter", false),
+                (BtnDeleteKey, "Ctrl+D", false),
+                (BtnCancel, "Esc", false)
+            ]
+        );
+        assert_eq!(
+            summary(&host_key),
+            [(BtnTrust, "y", false), (BtnRefuse, "n", false)]
+        );
+        assert_eq!(
+            summary(&kbd_modal()),
+            [(BtnSend, "Enter", false), (BtnCancel, "Esc", false)]
+        );
+        assert_eq!(
+            summary(&Modal::Palette(PaletteState::new())),
+            [(BtnRun, "Enter", false), (BtnClose, "Esc", false)]
+        );
+        assert_eq!(
+            summary(&Modal::Help {
+                scroll: 0,
+                vim: false
+            }),
+            [(BtnClose, "Esc", false)]
+        );
+        assert_eq!(
+            summary(&Modal::AiNotice {
+                conv_tab: 1,
+                provider_label: "p".into()
+            }),
+            [(BtnConfirm, "Enter", false), (BtnCancel, "Esc", false)]
+        );
+        assert_eq!(
+            summary(&Modal::ConfirmDestructive {
+                tab: 1,
+                items: Vec::new()
+            }),
+            [(BtnRunAnyway, "Enter", true), (BtnCancel, "Esc", false)]
+        );
+    }
+
+    #[test]
+    fn confirm_is_danger_only_for_the_destructive_actions() {
+        let danger = |a| summary(&confirm(a))[0].2;
+        assert!(danger(ModalAction::DeleteFile(PathBuf::new())));
+        assert!(danger(ModalAction::DeleteConnection("c".into())));
+        assert!(danger(ModalAction::AbortTx(1)));
+        assert!(danger(ModalAction::RunAbortingTx {
+            tab: 1,
+            kind: RunKind::Query,
+            confirmed: None
+        }));
+        assert!(!danger(ModalAction::Quit));
+        assert!(!danger(ModalAction::CloseTab(1)));
+    }
+
+    #[test]
+    fn text_view_buttons() {
+        use Msg::*;
+        let tv = Modal::TextView(TextViewState::new("t", "x"));
+        assert_eq!(
+            summary(&tv),
+            [
+                (BtnCopy, "y", false),
+                (BtnWrap, "w", false),
+                (BtnClose, "Esc", false)
+            ]
+        );
+    }
+
+    #[test]
+    fn every_button_key_acts_like_the_typed_key() {
+        // The key of a button is the key the hint names.
+        let m = tx_close_modal();
+        let keys: Vec<KeyEvent> = view_of(&m, true).buttons().iter().map(|b| b.key).collect();
+        let mut a = m.clone();
+        assert_eq!(a.handle_key(keys[0], 0), ModalOutcome::TxCommit);
+        let mut a = m.clone();
+        assert_eq!(a.handle_key(keys[1], 0), ModalOutcome::TxRollback);
+        let mut a = m;
+        assert_eq!(a.handle_key(keys[2], 0), ModalOutcome::Close);
+        let mut c = confirm(ModalAction::Quit);
+        assert_eq!(
+            c.handle_key(view_of(&c, true).buttons()[0].key, 0),
+            ModalOutcome::Confirmed(ModalAction::Quit)
+        );
+    }
+
+    #[test]
+    fn rects_and_close_are_empty_without_buttons() {
+        let m = confirm(ModalAction::Quit);
+        let area = Rect::new(0, 0, 80, 24);
+        assert!(view_of(&m, false).button_rects(area).is_empty());
+        assert!(view_of(&m, false).close_rect(area).is_none());
+        let v = view_of(&m, true);
+        let rect = v.rect(area);
+        let rects = v.button_rects(area);
+        assert_eq!(rects.len(), 2);
+        assert_eq!(rects[0].1.x, rect.x + 2);
+        assert_eq!(rects[0].1.y, rect.bottom() - 1);
+        let close = v.close_rect(area).unwrap();
+        assert_eq!((close.x, close.y), (rect.right() - 3, rect.y));
+    }
+
+    #[test]
+    fn buttons_false_keeps_the_hint() {
+        init(Locale::PtBr);
+        let m = confirm(ModalAction::Quit);
+        let text = screen_text(&render_term(&m, 80, 24));
+        assert!(text.contains(tr(Msg::ConfirmHint)), "{text}");
+        assert!(!text.contains('×'), "{text}");
+        let text = screen_text(&with_buttons(&m));
+        assert!(!text.contains(tr(Msg::ConfirmHint)), "{text}");
+        assert!(text.contains('×'), "{text}");
+    }
+
+    #[test]
+    fn confirm_with_buttons_80x24() {
+        init(Locale::PtBr);
+        let m = confirm(ModalAction::DeleteConnection("c".into()));
+        insta::assert_snapshot!("confirm_buttons_80x24", with_buttons(&m).backend());
+    }
+
+    #[test]
+    fn tx_close_with_buttons_80x24() {
+        init(Locale::PtBr);
+        insta::assert_snapshot!(
+            "tx_close_buttons_80x24",
+            with_buttons(&tx_close_modal()).backend()
+        );
+    }
+
+    #[test]
+    fn export_with_buttons_80x24() {
+        init(Locale::PtBr);
+        insta::assert_snapshot!(
+            "export_buttons_80x24",
+            with_buttons(&export_form(true)).backend()
+        );
+    }
+
+    #[test]
+    fn connection_form_with_buttons_80x24() {
+        init(Locale::PtBr);
+        let mut f = ConnectionFormState::edit(&net_conn(TxDefault::Manual));
+        f.field = FormField::Host;
+        let m = Modal::ConnectionForm(Box::new(f));
+        insta::assert_snapshot!("connection_form_buttons_80x24", with_buttons(&m).backend());
     }
 }

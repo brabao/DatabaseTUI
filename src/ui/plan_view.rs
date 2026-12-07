@@ -844,6 +844,7 @@ mod tests {
                     connections: &[],
                     theme: &theme,
                     bindings: &Bindings::defaults(),
+                    buttons: false,
                 },
                 f.area(),
             )

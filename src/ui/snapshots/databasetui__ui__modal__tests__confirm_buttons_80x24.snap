@@ -1,0 +1,28 @@
+---
+source: src/ui/modal.rs
+expression: with_buttons(&m).backend()
+---
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"          ╭ Excluir conexão ───────────────────────────────────────×─╮          "
+"          │ Excluir a conexão "local"?                               │          "
+"          │                                                          │          "
+"          ╰─[Confirmar Enter][Cancelar Esc]──────────────────────────╯          "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "

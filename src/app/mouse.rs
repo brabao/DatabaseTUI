@@ -588,13 +588,21 @@ impl App {
     /// With a dialog open only the dialog's own rows and area count.
     fn mouse_in_modal(&mut self, ev: MouseEvent, now: Instant) {
         let (x, y) = (ev.column, ev.row);
-        let target = self
-            .hits
-            .at(x, y)
-            .filter(|t| matches!(t, Target::ModalItem(_) | Target::Modal));
+        let target = self.hits.at(x, y).filter(|t| {
+            matches!(
+                t,
+                Target::ModalItem(_) | Target::Modal | Target::ModalButton(_) | Target::ModalClose
+            )
+        });
         match ev.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(Target::ModalItem(i)) = target {
+                self.mouse.press = None;
+                if let Some(t @ (Target::ModalButton(_) | Target::ModalClose)) = target {
+                    self.mouse.press = Some(Press {
+                        target: t,
+                        count: 1,
+                    });
+                } else if let Some(Target::ModalItem(i)) = target {
                     let count = self.click_count(x, y, now);
                     let conns = self.store.connections.len();
                     let chosen = self.modal.as_mut().is_some_and(|m| m.select_item(i, conns));
@@ -602,6 +610,13 @@ impl App {
                         // As `Enter`.
                         let _ = self.route_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
                     }
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                // A click is a press and a release on the same button.
+                let press = self.mouse.press.take();
+                if press.is_some_and(|p| Some(p.target) == target) {
+                    self.press_modal_button(target);
                 }
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if target.is_some() => {
@@ -632,5 +647,31 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Does what the key of the dialog button `target` does (`Esc` for the
+    /// close mark).
+    fn press_modal_button(&mut self, target: Option<Target>) {
+        let key = match target {
+            Some(Target::ModalClose) => KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            Some(Target::ModalButton(i)) => {
+                let Some(m) = self.modal.as_ref() else {
+                    return;
+                };
+                let view = crate::ui::modal::ModalView {
+                    modal: m,
+                    connections: &self.store.connections,
+                    theme: &self.theme,
+                    bindings: &self.bindings,
+                    buttons: true,
+                };
+                match view.buttons().get(i) {
+                    Some(b) => b.key,
+                    None => return,
+                }
+            }
+            _ => return,
+        };
+        let _ = self.route_key(key);
     }
 }
