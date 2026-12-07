@@ -29,7 +29,8 @@ pub fn system_prompt(cx: &PromptContext) -> String {
          connected database and answer questions about their data, using the tools provided.\n\n",
     );
     p.push_str("## Connection\n");
-    p.push_str(&format!("Engine: {} {}\n", cx.engine, cx.version));
+    let engine = format!("{} {}", cx.engine, cx.version);
+    p.push_str(&format!("Engine: {}\n", engine.trim()));
     match &cx.database {
         Some(db) => p.push_str(&format!("Current database: {db}\n")),
         None => p.push_str("Current database: unknown\n"),

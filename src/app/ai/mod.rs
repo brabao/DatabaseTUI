@@ -56,7 +56,7 @@ use crate::db::types::{
 };
 use crate::db::worker::{MetadataRequest, SessionHandle, SessionId};
 use crate::i18n::{tr, trf, Msg};
-use crate::metadata::MetaKey;
+use crate::metadata::{Catalog, MetaKey, MetadataCache};
 use crate::output::RunStatus;
 use crate::secrets::Secret;
 use crate::ui::ai_panel::{AiBlocker, AiPanel};
@@ -99,6 +99,35 @@ struct CachedProvider {
     provider: Arc<dyn Provider>,
 }
 
+/// The most tables the system prompt lists; with more the agent uses
+/// `list_tables`.
+const PROMPT_TABLES_MAX: usize = 200;
+
+/// The tables and views (`schema.name`, partitions left out, sorted by
+/// schema in search path order, then name) of the search path schemas, when
+/// the cache has loaded them all and they are at most
+/// [`PROMPT_TABLES_MAX`]; otherwise `None`.
+fn prompt_tables(cache: &MetadataCache, key: &MetaKey, cat: &Catalog) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    if cat.search_path().is_empty() {
+        return None;
+    }
+    for schema in cat.search_path() {
+        let mut own: Vec<&str> = cache
+            .tables(key, schema)?
+            .iter()
+            .filter(|t| t.partition_of.is_none())
+            .map(|t| t.name.as_str())
+            .collect();
+        own.sort_unstable();
+        names.extend(own.into_iter().map(|n| format!("{schema}.{n}")));
+        if names.len() > PROMPT_TABLES_MAX {
+            return None;
+        }
+    }
+    Some(names)
+}
+
 /// One editor tab's conversation.
 pub(super) struct AiConv {
     /// The id of the conversation's current (or last) question; events of
@@ -120,6 +149,15 @@ pub(super) struct AiConv {
     /// The agent's transaction was lost and the model has not heard of it
     /// yet: the next tool result (or else the next question) says so.
     tx_note: bool,
+    /// The system prompt, built once with the conversation's first
+    /// question and sent unchanged with every later one (the provider's
+    /// prompt cache needs identical bytes). A new conversation builds
+    /// another.
+    system: Option<String>,
+    /// The database the prompt names (or last told the model of): when
+    /// the tab's database differs at a question, the model is told in a
+    /// system note instead of editing the prompt.
+    prompt_db: Option<String>,
 }
 
 impl AiConv {
@@ -135,6 +173,8 @@ impl AiConv {
             session: None,
             confirm: None,
             tx_note: false,
+            system: None,
+            prompt_db: None,
         }
     }
 }
@@ -413,18 +453,43 @@ impl App {
         None
     }
 
-    /// What the system prompt says about tab `tab_id`'s connection.
+    /// What the system prompt says about tab `tab_id`'s connection: the
+    /// engine and version from the last `Connected` of any session of the
+    /// connection (the agent's, the tab's or the metadata worker's; just
+    /// the engine of the connection's kind until one connected), the tab's
+    /// database, the search path, and the tables when the cache already
+    /// holds all of those of the search path schemas and they are few.
+    /// Nothing is loaded for it.
     fn ai_prompt_context(&self, tab_id: u64) -> PromptContext {
         let tab = self.tabs.get(tab_id);
         let conn = tab
             .and_then(|t| t.connection_id.as_deref())
             .and_then(|id| self.store.get(id));
+        let reported = conn.and_then(|c| self.server_versions.get(&c.id));
+        let (database, search_path, tables) = match self.completion_catalog(tab_id) {
+            Some((key, path)) => {
+                let cat = Catalog::new(&self.cache, &key, path.as_deref());
+                let search_path = cat.search_path().to_vec();
+                // The database the tab names, else the one it is in (the
+                // connection's default until it picks one).
+                let database = tab
+                    .and_then(|t| t.database.clone().or_else(|| t.session_database.clone()))
+                    .or_else(|| key.database.clone())
+                    .or_else(|| path.as_ref().and_then(|p| p.first().cloned()));
+                let tables = prompt_tables(&self.cache, &key, &cat);
+                (database, search_path, tables)
+            }
+            None => (None, Vec::new(), None),
+        };
         PromptContext {
-            engine: conn.map_or_else(String::new, |c| c.kind.product().name().to_string()),
-            version: String::new(),
-            database: tab.and_then(|t| t.database.clone()),
-            search_path: Vec::new(),
-            tables: None,
+            engine: reported
+                .map(|v| v.product)
+                .or_else(|| conn.map(|c| c.kind.product()))
+                .map_or_else(String::new, |p| p.name().to_string()),
+            version: reported.map_or_else(String::new, |v| v.version.clone()),
+            database,
+            search_path,
+            tables,
         }
     }
 
@@ -471,7 +536,7 @@ impl App {
             self.ai_ask_notice(provider.label());
             return;
         }
-        let system = system_prompt(&self.ai_prompt_context(tab_id));
+        let cx = self.ai_prompt_context(tab_id);
         let max_steps = self.ai.settings.agent.max_steps;
         self.ai.next_conv += 1;
         let id = self.ai.next_conv;
@@ -484,6 +549,28 @@ impl App {
         entry.label = provider.label();
         if std::mem::take(&mut entry.tx_note) {
             entry.conv.note = Some(TX_ROLLED_BACK.to_string());
+        }
+        let system = match &entry.system {
+            Some(s) => s.clone(),
+            None => {
+                let s = system_prompt(&cx);
+                entry.prompt_db.clone_from(&cx.database);
+                entry.system = Some(s.clone());
+                s
+            }
+        };
+        if entry.prompt_db != cx.database {
+            // The prompt keeps naming the old database; the model hears of
+            // the change like it hears of a mode change.
+            let said = match &cx.database {
+                Some(db) => format!("The user switched the current database to {db}."),
+                None => "The user switched to the connection's default database.".to_string(),
+            };
+            entry.conv.note = Some(match entry.conv.note.take() {
+                Some(n) => format!("{n}\n\n{said}"),
+                None => said,
+            });
+            entry.prompt_db = cx.database.clone();
         }
         entry.conv.ask(question);
         let spec = TurnSpec {

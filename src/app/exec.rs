@@ -596,6 +596,7 @@ impl App {
         };
         if let Some(key) = self.meta_key(id) {
             if let Some(v) = &version {
+                self.server_versions.insert(key.conn.clone(), v.clone());
                 self.password_verified(&key.conn);
                 self.server_warnings(&key.conn, v);
             }
@@ -606,6 +607,7 @@ impl App {
         }
         if let Some(conn) = self.ai_session_connection(id) {
             if let Some(v) = &version {
+                self.server_versions.insert(conn.clone(), v.clone());
                 self.password_verified(&conn);
                 self.server_warnings(&conn, v);
             }
@@ -615,6 +617,9 @@ impl App {
             return Control::Continue; // the tab was closed
         };
         let tab_id = tab.id;
+        if let (Some(v), Some(conn)) = (&version, &tab.connection_id) {
+            self.server_versions.insert(conn.clone(), v.clone());
+        }
         let mut picked = None;
         match &ev {
             SessionEvent::Connected { database, .. } => {
