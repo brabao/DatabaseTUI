@@ -6,6 +6,7 @@ use ratatui::layout::Rect;
 
 use crate::app::layout::{BottomTab, Divider, Focus};
 use crate::ui::button_bar::ButtonId;
+use crate::ui::modal::FieldHit;
 
 /// Which side of the tabs bar a hidden-tabs marker is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +72,8 @@ pub enum Target {
     ModalButton(usize),
     /// The close button of the open dialog.
     ModalClose,
+    /// A field of the open dialog's form (focus it, pick an option).
+    ModalField(FieldHit),
 }
 
 /// The rectangles of the last frame with their targets.

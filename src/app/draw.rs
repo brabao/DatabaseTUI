@@ -458,6 +458,11 @@ impl App {
             for (i, rect) in view.items(area) {
                 hits.push(rect, Target::ModalItem(i));
             }
+            if self.mouse_enabled {
+                for (h, rect) in view.field_rects(area) {
+                    hits.push(rect, Target::ModalField(h));
+                }
+            }
             for (i, rect) in view.button_rects(area) {
                 hits.push(rect, Target::ModalButton(i));
             }
