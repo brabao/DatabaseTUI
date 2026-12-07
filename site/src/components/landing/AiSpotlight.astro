@@ -20,14 +20,13 @@ const { feature, locale, docsUrl } = Astro.props;
 const t = landing[locale];
 const s = t.spotlight;
 const title = feature.title[locale];
-const rich = (text: string) => inline(text).map((part) => (part.code ? <code>{part.text}</code> : part.text));
 ---
 
 <section id={feature.id} class="spotlight" aria-labelledby={`${feature.id}-title`}>
   <header class="head reveal">
     <p class="eyebrow">{s.eyebrow}</p>
     <h2 id={`${feature.id}-title`}>{s.title}</h2>
-    <p class="lead">{rich(s.lead)}</p>
+    <p class="lead">{inline(s.lead).map((part) => (part.code ? <code>{part.text}</code> : part.text))}</p>
   </header>
   <div class="media reveal">
     {feature.demo && <DemoVideo demo={feature.demo} locale={locale} label={`${t.recording} ${title}`} title={`databasetui — ${title}`} />}
@@ -38,13 +37,13 @@ const rich = (text: string) => inline(text).map((part) => (part.code ? <code>{pa
         <li class="pillar reveal">
           <span class="step" aria-hidden="true">{String(i + 1).padStart(2, '0')}</span>
           <h3>{pillar.title}</h3>
-          <p>{rich(pillar.text)}</p>
+          <p>{inline(pillar.text).map((part) => (part.code ? <code>{part.text}</code> : part.text))}</p>
         </li>
       ))
     }
   </ol>
   <ul class="safety reveal">
-    {s.safety.map((item) => <li>{rich(item)}</li>)}
+    {s.safety.map((item) => <li>{inline(item).map((part) => (part.code ? <code>{part.text}</code> : part.text))}</li>)}
   </ul>
   <a class="docs reveal" href={docsUrl}>
     {s.docs}
