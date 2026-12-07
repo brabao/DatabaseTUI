@@ -1,0 +1,28 @@
+---
+source: src/ui/modal.rs
+expression: with_buttons(&export_form(true)).backend()
+---
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"╭ Exportar resultado ───────────────────────────────────────────────────────×─╮ "
+"│ Formato    ◀ TSV ▶                                                          │ "
+"│ Escopo     ◀ linhas carregadas ▶                                            │ "
+"│ Caminho    ~/console-1.tsv                                                  │ "
+"│ Cabeçalho  [x]                                                              │ "
+"╰─[Exportar Enter][Cancelar Esc]──────────────────────────────────────────────╯ "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "

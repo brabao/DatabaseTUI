@@ -378,11 +378,18 @@ impl App {
                 connections: &self.store.connections,
                 theme,
                 bindings: &self.bindings,
+                buttons: self.buttons_on(),
             };
             let cursor = view.cursor(area);
             hits.push(view.rect(area), Target::Modal);
             for (i, rect) in view.items(area) {
                 hits.push(rect, Target::ModalItem(i));
+            }
+            for (i, rect) in view.button_rects(area) {
+                hits.push(rect, Target::ModalButton(i));
+            }
+            if let Some(rect) = view.close_rect(area) {
+                hits.push(rect, Target::ModalClose);
             }
             f.render_widget(view, area);
             if let Some(pos) = cursor {

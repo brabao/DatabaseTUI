@@ -973,6 +973,52 @@ pub enum Msg {
     BtnPalette,
     /// Button: the help dialog.
     BtnHelp,
+    /// Button: confirm a dialog.
+    BtnConfirm,
+    /// Button: cancel a dialog.
+    BtnCancel,
+    /// Button: accept a prompt.
+    BtnOk,
+    /// Button: run despite the warning.
+    BtnRunAnyway,
+    /// Button: allow what the AI asks.
+    BtnAllow,
+    /// Button: refuse what the AI asks.
+    BtnDeny,
+    /// Button: save a form.
+    BtnSave,
+    /// Button: test the connection of the form.
+    BtnTestConnection,
+    /// Button: connect with the typed password.
+    BtnConnect,
+    /// Button: commit the transaction.
+    BtnCommit,
+    /// Button: roll back the transaction.
+    BtnRollback,
+    /// Button: choose the selected item.
+    BtnChoose,
+    /// Button: add a new connection from the picker.
+    BtnNew,
+    /// Button: go back from the database picker.
+    BtnBack,
+    /// Button: copy.
+    BtnCopy,
+    /// Button: export.
+    BtnExport,
+    /// Button: delete the saved API key.
+    BtnDeleteKey,
+    /// Button: trust the SSH host key.
+    BtnTrust,
+    /// Button: refuse the SSH host key.
+    BtnRefuse,
+    /// Button: send the SSH answers.
+    BtnSend,
+    /// Button: toggle line wrapping.
+    BtnWrap,
+    /// Button: close a dialog.
+    BtnClose,
+    /// Button: run.
+    BtnRun,
     /// Action: commit the active tab's transaction.
     KeyCommit,
     /// Action: roll back the active tab's transaction.
@@ -2433,6 +2479,52 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::BtnPalette) => "Comandos",
         (Locale::En, Msg::BtnHelp) => "Help",
         (Locale::PtBr, Msg::BtnHelp) => "Ajuda",
+        (Locale::En, Msg::BtnConfirm) => "Confirm",
+        (Locale::PtBr, Msg::BtnConfirm) => "Confirmar",
+        (Locale::En, Msg::BtnCancel) => "Cancel",
+        (Locale::PtBr, Msg::BtnCancel) => "Cancelar",
+        (Locale::En, Msg::BtnOk) => "OK",
+        (Locale::PtBr, Msg::BtnOk) => "OK",
+        (Locale::En, Msg::BtnRunAnyway) => "Run anyway",
+        (Locale::PtBr, Msg::BtnRunAnyway) => "Executar mesmo assim",
+        (Locale::En, Msg::BtnAllow) => "Allow",
+        (Locale::PtBr, Msg::BtnAllow) => "Permitir",
+        (Locale::En, Msg::BtnDeny) => "Deny",
+        (Locale::PtBr, Msg::BtnDeny) => "Negar",
+        (Locale::En, Msg::BtnSave) => "Save",
+        (Locale::PtBr, Msg::BtnSave) => "Salvar",
+        (Locale::En, Msg::BtnTestConnection) => "Test connection",
+        (Locale::PtBr, Msg::BtnTestConnection) => "Testar conexão",
+        (Locale::En, Msg::BtnConnect) => "Connect",
+        (Locale::PtBr, Msg::BtnConnect) => "Conectar",
+        (Locale::En, Msg::BtnCommit) => "Commit",
+        (Locale::PtBr, Msg::BtnCommit) => "Commit",
+        (Locale::En, Msg::BtnRollback) => "Rollback",
+        (Locale::PtBr, Msg::BtnRollback) => "Rollback",
+        (Locale::En, Msg::BtnChoose) => "Choose",
+        (Locale::PtBr, Msg::BtnChoose) => "Escolher",
+        (Locale::En, Msg::BtnNew) => "New",
+        (Locale::PtBr, Msg::BtnNew) => "Nova",
+        (Locale::En, Msg::BtnBack) => "Back",
+        (Locale::PtBr, Msg::BtnBack) => "Voltar",
+        (Locale::En, Msg::BtnCopy) => "Copy",
+        (Locale::PtBr, Msg::BtnCopy) => "Copiar",
+        (Locale::En, Msg::BtnExport) => "Export",
+        (Locale::PtBr, Msg::BtnExport) => "Exportar",
+        (Locale::En, Msg::BtnDeleteKey) => "Delete saved key",
+        (Locale::PtBr, Msg::BtnDeleteKey) => "Apagar chave salva",
+        (Locale::En, Msg::BtnTrust) => "Trust",
+        (Locale::PtBr, Msg::BtnTrust) => "Confiar",
+        (Locale::En, Msg::BtnRefuse) => "Refuse",
+        (Locale::PtBr, Msg::BtnRefuse) => "Recusar",
+        (Locale::En, Msg::BtnSend) => "Send",
+        (Locale::PtBr, Msg::BtnSend) => "Enviar",
+        (Locale::En, Msg::BtnWrap) => "Wrap lines",
+        (Locale::PtBr, Msg::BtnWrap) => "Quebrar linhas",
+        (Locale::En, Msg::BtnClose) => "Close",
+        (Locale::PtBr, Msg::BtnClose) => "Fechar",
+        (Locale::En, Msg::BtnRun) => "Run",
+        (Locale::PtBr, Msg::BtnRun) => "Executar",
         (Locale::En, Msg::KeyCommit) => "Commit",
         (Locale::PtBr, Msg::KeyCommit) => "Commit",
         (Locale::En, Msg::KeyRollback) => "Rollback",
