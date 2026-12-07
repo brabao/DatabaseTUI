@@ -19,6 +19,7 @@ that entry keeps its default and the rest of the file still applies.
 | `keymap` | string | `"standard"` | `"standard"`, `"vim"` | The editor's key scheme (see [Vim mode](../guides/vim-mode.md)) |
 | `mouse` | boolean | `true` | `true`, `false` | Whether the mouse acts in the app (see [Mouse](../guides/mouse.md)); `false` leaves it to the terminal (text selection) |
 | `buttons` | boolean | `true` | `true`, `false` | Whether clickable buttons are drawn (they also need `mouse = true`); the palette's "Show/hide buttons" flips it for the session |
+| `icons` | string | `"emoji"` | `"emoji"`, `"nerd"`, `"none"` | Which icons the trees, tabs and buttons use: `emoji` draws emoji in the trees, the tabs and the editor's header (buttons keep plain Unicode symbols), `nerd` uses Nerd Font glyphs everywhere (needs a Nerd Font in the terminal), `none` draws no icons in the trees and tabs (for terminals that draw emoji at the wrong width) |
 | `connect_timeout_secs` | integer | `10` | 1 to 120 | How long opening a network connection may take, in seconds |
 
 ## `[editor]`
@@ -144,6 +145,7 @@ clipboard = "auto"
 keymap = "vim"
 mouse = true
 buttons = true
+icons = "emoji"
 connect_timeout_secs = 20
 
 [editor]

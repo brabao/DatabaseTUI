@@ -444,6 +444,8 @@ pub struct Settings {
     pub mouse: bool,
     /// Whether clickable buttons are drawn (they also need `mouse`).
     pub buttons: bool,
+    /// Which glyphs the trees, tabs and buttons use.
+    pub icons: crate::ui::icons::IconSet,
     /// Editor defaults.
     pub editor: EditorDefaults,
     /// How long opening a network connection may take
@@ -480,6 +482,7 @@ impl Default for Settings {
             keymap: Keymap::default(),
             mouse: true,
             buttons: true,
+            icons: crate::ui::icons::IconSet::default(),
             editor: EditorDefaults::default(),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             completion: CompletionSettings::default(),
@@ -669,6 +672,29 @@ mod tests {
         let (_, mouse_warn) = Settings::load(&path);
         assert_eq!(s, Settings::default());
         assert!(warn.is_some() && mouse_warn.is_some());
+    }
+
+    #[test]
+    fn icons_reads_three_values_and_warns_on_unknown() {
+        use crate::ui::icons::IconSet;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert_eq!(Settings::default().icons, IconSet::Emoji);
+        for (text, want) in [
+            ("emoji", IconSet::Emoji),
+            ("nerd", IconSet::Nerd),
+            ("none", IconSet::None),
+        ] {
+            std::fs::write(&path, format!("icons = \"{text}\"\n")).unwrap();
+            let (s, warn) = Settings::load(&path);
+            assert_eq!((s.icons, warn), (want, None), "{text}");
+        }
+        // Like `keymap`: an unknown value falls back to the defaults with a
+        // warning.
+        std::fs::write(&path, "icons = \"fancy\"\n").unwrap();
+        let (s, warn) = Settings::load(&path);
+        assert_eq!(s, Settings::default());
+        assert!(warn.is_some());
     }
 
     #[test]
