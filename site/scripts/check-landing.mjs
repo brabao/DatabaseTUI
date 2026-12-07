@@ -13,7 +13,8 @@
 //   - with prefers-reduced-motion: reduce, after scrolling the whole page, every video is
 //     still paused;
 //   - there is a section #<id> for each entry of src/data/features.ts, and the wall links
-//     to each one; no id repeats;
+//     to each one; no id repeats; the spotlight feature's section is the large one right
+//     after the opening, with its demo video;
 //   - the page has the right `lang`, and none of the other language's phrases of
 //     src/i18n/landing.ts and src/data/features.ts.
 // Prints the problems and exits with 1 if there is any.
@@ -152,6 +153,17 @@ async function checkPage(browser, origin, { locale, path, lang, other }) {
     for (const { id } of features) {
       if (!sections.has(id)) say(`no section #${id}`);
       if (!wall.has(`#${id}`)) say(`the wall has no link to #${id}`);
+    }
+    const spot = features.find((feature) => feature.spotlight);
+    if (spot) {
+      const where = await page.$eval(`#${spot.id}`, (el) => ({
+        spotlight: el.classList.contains('spotlight'),
+        afterHero: el.previousElementSibling?.classList.contains('hero') ?? false,
+        video: Boolean(el.querySelector('video')),
+      }));
+      if (!where.spotlight) say(`#${spot.id} is not the spotlight section`);
+      if (!where.afterHero) say(`the spotlight #${spot.id} is not right after the opening`);
+      if (!where.video) say(`the spotlight #${spot.id} has no video`);
     }
 
     const text = await page.evaluate(() => {

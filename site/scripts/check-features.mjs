@@ -5,7 +5,8 @@
 // site/public/media/<demo>.webm and .mp4 and the poster docs/media/<demo>.png (the image the
 // page serves); its docs page must exist in docs/en and docs/pt-BR; title, tagline, body and
 // points need text in both languages, with 3 to 5 points and as many in each language; a
-// snippet, when there is one, needs a title and code in both languages. The demo of the opening
+// snippet, when there is one, needs a title and code in both languages. Exactly one entry is the
+// spotlight (the large section right after the opening), and it has a demo. The demo of the opening
 // (`heroDemo` in src/i18n/landing.ts) needs the same three files as a feature's demo.
 // Prints the problems and exits with 1 if there is any.
 import fs from 'node:fs';
@@ -27,6 +28,14 @@ export function missingDemoFiles(demo) {
 export function checkHeroDemo(demo) {
   if (!filled(demo)) return ['hero: no demo'];
   return missingDemoFiles(demo).map((file) => `hero demo "${demo}": missing ${file}`);
+}
+
+/** Returns the problems of the spotlight: exactly one entry has `spotlight`, with a demo. */
+export function checkSpotlight(features) {
+  const lit = features.filter((feature) => feature.spotlight);
+  if (lit.length === 0) return ['no spotlight feature'];
+  if (lit.length > 1) return [`more than one spotlight: ${lit.map((feature) => feature.id).join(', ')}`];
+  return !filled(lit[0].demo) ? [`spotlight "${lit[0].id}" has no demo`] : [];
 }
 
 /** Returns the problems of a feature list as lines of text (empty when it is fine). */
@@ -90,11 +99,11 @@ export function checkFeatures(features) {
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const { features } = await import('../src/data/features.ts');
   const { heroDemo } = await import('../src/i18n/landing.ts');
-  const problems = [...checkHeroDemo(heroDemo), ...checkFeatures(features)];
+  const problems = [...checkHeroDemo(heroDemo), ...checkSpotlight(features), ...checkFeatures(features)];
   if (problems.length) {
     console.error(`check-features: ${problems.length} problem(s) in src/data/features.ts or src/i18n/landing.ts:`);
     for (const problem of problems) console.error(`  ${problem}`);
     process.exit(1);
   }
-  console.log(`check-features: ${features.length} features and the hero demo, all fine`);
+  console.log(`check-features: ${features.length} features, the spotlight and the hero demo, all fine`);
 }
