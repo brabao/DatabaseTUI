@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Clickable buttons: with `mouse = true` the editor, tabs, find bar, Files, Databases, the
+  dock (result, plan, Output, AI), the status bar and the dialogs draw buttons that do what
+  their keys do. Labels shrink to fit and disabled buttons are dim. `buttons = false` in
+  `config.toml`, or "Show/hide buttons" in the palette, hides them.
+- Clicking a connection-form field focuses it, and Export / Copy as can be driven by the
+  mouse (format, scope, headers), also with `buttons = false`.
+
 ## [0.2.0] - 2026-12-07
 
 ### Added

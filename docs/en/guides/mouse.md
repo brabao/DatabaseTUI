@@ -29,6 +29,35 @@ two presses within 400 ms on the same cell; the wheel moves 3 lines.
 
 While a dialog is open only the dialog answers the mouse.
 
+## Buttons
+
+With `mouse = true` the panels also draw small buttons on their borders and in the status
+bar. A button is a click on a label such as `[Run F5]`; it does what its key does, and the
+label shows the key you have set for it. Turn them off with `buttons = false` in
+`config.toml`, or for the session with "Show/hide buttons" in the command palette. When the
+panel is too narrow, the labels shrink in steps: label and key, label only, icon only, and
+then the lowest-priority buttons are left out. A button that cannot act now is dim and does
+not respond to clicks; in an empty panel it is left out.
+
+| Where | Buttons |
+|---|---|
+| Editor, bottom border | Run, Stop, Explain, Explain Analyze, Format, Commit, Rollback, Save, Find, Replace |
+| Editor, header | `[connection/database]` opens the connection picker; the `TX` / `MANUAL` mark switches the transaction mode; without a connection, `[Choose connection]` |
+| Tabs bar | `×` on each tab closes it (same confirmations as `Ctrl+W`); `+` opens a new console |
+| Find bar | `[↑]` `[↓]`, `[Aa]` `[W]` `[.*]`, Replace, Replace all, `×` |
+| Files, bottom border | `+` new file, `+/` new folder, `✎` rename, `✗` delete, `⌕` filter |
+| Databases, bottom border | `+` new connection, `✎` edit, `✗` delete, `↻` reload, `⌕` filter |
+| Result grid, bottom border | `◂` `▸` (result tabs), Copy, Copy as, Export, View value, Select all, Search, `↑` `↓` while searching |
+| Plan, bottom border | Tree/Text, Details, Expand, Copy plan |
+| Empty Result | `[▶ Run]` |
+| Output, bottom border | Filter, Search, Go to error, Open in console, View SQL, Copy SQL |
+| AI, bottom border | Send, Stop, New conversation, mode, API key; on the selected call: Expand, Copy SQL, Open in console; when blocked: Choose connection or Set key |
+| Status bar | `[Files]` `[Databases]` `[Result]` `[Output]` `[AI]` show or hide a panel (a hidden one is shown and focused); `[Max]`; `[≡ Commands]`, `[? Help]` |
+| Dialogs | the hint on the bottom border becomes buttons with the same keys; `×` in the top-right corner is `Esc` |
+| Form fields | a click on a connection-form field focuses it; in Export and Copy as, `◀` / the value / `▶` step the format like `←` `→`, the scope value toggles, and `[x]` toggles the headers |
+
+The clickable form fields work whenever the mouse is on, even with `buttons = false`.
+
 ## Mouse in the editor
 
 The mouse never changes the text: it moves the cursor and selects. Clicking closes the
