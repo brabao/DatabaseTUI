@@ -56,6 +56,8 @@ pub struct AiPanel<'a> {
     pub database: Option<&'a str>,
     /// The provider's label (or the configured model before any question).
     pub model: &'a str,
+    /// The Free mode's open transaction: how many statements wrote in it.
+    pub tx: Option<usize>,
     /// Why a question cannot be asked now, if so.
     pub blocker: Option<AiBlocker>,
     /// The text of the input line.
@@ -294,7 +296,7 @@ impl AiPanel<'_> {
     }
 
     /// The header: the connection (and database) and the model on the
-    /// left, the mode on the right.
+    /// left, the mode on the right (with the Free mode's open transaction).
     fn header(&self, width: u16) -> Line<'static> {
         let th = self.theme;
         let w = usize::from(width);
@@ -304,7 +306,13 @@ impl AiPanel<'_> {
             AgentMode::Free => (self.t(Msg::AiModeFree), th.warning),
         };
         let mode_label = format!("{}: ", self.t(Msg::AiModeLabel));
-        let mode_text = format!("● {mode_name}");
+        let mode_text = match (mode, self.tx) {
+            (AgentMode::Free, Some(n)) => format!(
+                "● {mode_name} · {}",
+                textf(self.locale, Msg::AiTxOpen, &[("n", &n)])
+            ),
+            _ => format!("● {mode_name}"),
+        };
         let right_w = mode_label.width() + mode_text.width();
         let mut left = match self.connection {
             Some(c) => {
@@ -582,6 +590,7 @@ mod tests {
                 .map_or(Some("vendas_prod"), |_| None),
             database: Some("loja"),
             model: "claude-opus-5-5",
+            tx: None,
             blocker,
             input: "e em dezembro?",
             focused: true,
@@ -698,6 +707,18 @@ mod tests {
         let col = row[..dot].chars().count() as u16;
         assert_eq!(buf[(col, 1)].fg, theme.warning);
         assert!(row.contains("Free"));
+    }
+
+    #[test]
+    fn free_mode_shows_the_open_transaction() {
+        let theme = Theme::default();
+        let mut c = Conversation::new();
+        c.toggle_mode();
+        for (locale, tag) in [(Locale::En, "en"), (Locale::PtBr, "pt")] {
+            let mut p = panel(Some(&c), None, &theme, locale);
+            p.tx = Some(2);
+            insta::assert_snapshot!(format!("header_tx_{tag}"), screen(p, 100, 4));
+        }
     }
 
     #[test]

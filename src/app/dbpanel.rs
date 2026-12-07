@@ -89,7 +89,7 @@ impl App {
             return;
         };
         let tab = self.tabs.active();
-        if tab.connection_id.as_deref() != Some(cfg.id.as_str()) && tab.has_open_tx() {
+        if tab.connection_id.as_deref() != Some(cfg.id.as_str()) && self.tab_in_tx(tab.id) {
             // Another connection ends the session: its transaction first.
             let id = tab.id;
             let _ = self.after_tx(id, AfterTx::SwitchConnection(cfg.id));
@@ -219,7 +219,7 @@ impl App {
             tab.session.is_some() && database.is_some() && tab.session_database == database;
         let changes = !same_conn || (tab.database != database && !session_there);
         let active = tab.id;
-        if changes && tab.has_open_tx() {
+        if changes && self.tab_in_tx(active) {
             let then = if same_conn {
                 AfterTx::SwitchDatabase(database)
             } else {
@@ -803,6 +803,7 @@ impl App {
         self.completion_loads.retain(|k, _| k.conn != conn);
         self.tree.reset_conn(conn);
         self.close_sessions(|t| t.connection_id.as_deref() == Some(conn));
+        self.ai_close_sessions_of(conn);
     }
 
     fn persist_connections(&mut self) -> bool {

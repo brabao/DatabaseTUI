@@ -162,7 +162,7 @@ impl App {
     /// (it is looked at afresh after it). Without a connection, the
     /// picker opens and the run follows the choice.
     pub(super) fn run_active(&mut self, consent: RunConsent, kind: RunKind) {
-        if self.tx_waits_on(self.tabs.active().id) {
+        if self.tx_waits_on(self.tabs.active().id, super::tx::TxTarget::Editor) {
             // Its Commit/Rollback is queued: a run would come first.
             self.refuse_while_busy();
             return;
@@ -609,8 +609,7 @@ impl App {
                 self.password_verified(&conn);
                 self.server_warnings(&conn, v);
             }
-            self.on_ai_session(id, ev);
-            return Control::Continue;
+            return self.on_ai_session(id, ev);
         }
         let Some(tab) = self.tabs.by_session(id) else {
             return Control::Continue; // the tab was closed
@@ -714,7 +713,7 @@ impl App {
             self.completion_tx_done(tab_id, op, true);
         }
         match done {
-            Some((op, result)) => self.tx_done(tab_id, op, &result),
+            Some((op, result)) => self.tx_done(tab_id, super::tx::TxTarget::Editor, op, &result),
             None => Control::Continue,
         }
     }

@@ -382,6 +382,9 @@ pub enum Msg {
     TxCloseTitle,
     /// The dialog's question; arg `tab` (the tab's title).
     TxCloseMessage,
+    /// The dialog's question about the agent's transaction; arg `tab` (the
+    /// editor tab's title).
+    TxCloseAgentMessage,
     /// Key hint of the transaction dialog.
     TxCloseHint,
     /// The commit or rollback asked by the transaction dialog did not
@@ -478,6 +481,17 @@ pub enum Msg {
     AiModeReadOnly,
     /// Name of the Free mode.
     AiModeFree,
+    /// The Free mode's open transaction in the header; arg `n` (the
+    /// statements that wrote in it).
+    AiTxOpen,
+    /// Title of the dialog asking before a statement of the agent.
+    AiConfirmTitle,
+    /// The agent's statement commits the open transaction at once
+    /// (MySQL/MariaDB).
+    AiConfirmImplicitCommit,
+    /// The agent's statement is destructive on a production connection;
+    /// arg `reason`.
+    AiConfirmDestructive,
     /// Tokens of the last question; args `input`, `output`, `cache`.
     AiTokens,
     /// Rows a call returned; arg `n`.
@@ -1574,6 +1588,12 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::TxCloseMessage) => {
             "{tab} tem uma transação aberta. Fazer commit ou rollback antes?"
         }
+        (Locale::En, Msg::TxCloseAgentMessage) => {
+            "The agent of {tab} has an open transaction. Commit or roll it back first?"
+        }
+        (Locale::PtBr, Msg::TxCloseAgentMessage) => {
+            "O agente de {tab} tem uma transação aberta. Fazer commit ou rollback antes?"
+        }
         (Locale::En, Msg::TxCloseHint) => "C commit · R rollback · Esc cancel",
         (Locale::PtBr, Msg::TxCloseHint) => "C commit · R rollback · Esc cancelar",
         (Locale::En, Msg::TxWaitTimeout) => {
@@ -1730,6 +1750,20 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::AiModeReadOnly) => "Leitura",
         (Locale::En, Msg::AiModeFree) => "Free",
         (Locale::PtBr, Msg::AiModeFree) => "Livre",
+        (Locale::En, Msg::AiTxOpen) => "transaction open ({n} changes)",
+        (Locale::PtBr, Msg::AiTxOpen) => "transação aberta ({n} alterações)",
+        (Locale::En, Msg::AiConfirmTitle) => "The agent wants to run",
+        (Locale::PtBr, Msg::AiConfirmTitle) => "O agente quer executar",
+        (Locale::En, Msg::AiConfirmImplicitCommit) => {
+            "This statement commits at once everything pending in the agent's transaction, \
+             and itself cannot be rolled back."
+        }
+        (Locale::PtBr, Msg::AiConfirmImplicitCommit) => {
+            "Este comando efetiva na hora tudo o que está pendente na transação do agente, \
+             e ele mesmo não pode ser desfeito."
+        }
+        (Locale::En, Msg::AiConfirmDestructive) => "{reason} on a production connection.",
+        (Locale::PtBr, Msg::AiConfirmDestructive) => "{reason} numa conexão de produção.",
         (Locale::En, Msg::AiTokens) => "tokens {input} in · {output} out · {cache} cached",
         (Locale::PtBr, Msg::AiTokens) => "tokens {input} entrada · {output} saída · {cache} cache",
         (Locale::En, Msg::AiCallRows) => "{n} rows",

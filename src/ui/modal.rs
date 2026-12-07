@@ -14,9 +14,10 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Widget, Wrap};
 
+use crate::ai::agent::ConversationId;
 use crate::app::keys::{Action, Bindings, Keymaps, PanelScope, Scope, COMPLETION_HELP};
 use crate::app::nav::NAV_HELP;
-use crate::app::tx::AfterTx;
+use crate::app::tx::{AfterTx, TxTarget};
 use crate::config::connections::ConnectionConfig;
 use crate::db::worker::RunKind;
 use crate::export::job::{ExportRequest, ExportScope};
@@ -39,6 +40,16 @@ use ssh::{
     host_key_lines, ssh_field_shown, ssh_label_width, ssh_prompt_layout, ssh_prompt_lines,
     HostKeyView, SSH_WIDTH,
 };
+
+/// Why the agent's statement needs the user's consent
+/// ([`Modal::AiConfirm`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiConfirmKind {
+    /// It commits the open transaction at once (MySQL/MariaDB).
+    ImplicitCommit,
+    /// It is destructive, on a production connection.
+    Destructive(DestructiveReason),
+}
 
 /// What a confirmation does when accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,8 +175,21 @@ pub enum Modal {
         tab: u64,
         /// Its title, for the question.
         tab_title: String,
+        /// Whose transaction: the tab's editor's or its agent's.
+        target: TxTarget,
         /// What waits for the transaction to end.
         then: AfterTx,
+    },
+    /// The AI agent of question `conv` wants to run `sql`, which needs the
+    /// user's consent (design §5.3): `Enter` runs it, `Esc` declines (the
+    /// agent is told). The agent waits meanwhile.
+    AiConfirm {
+        /// The question whose tool call waits.
+        conv: ConversationId,
+        /// Why it asks.
+        kind: AiConfirmKind,
+        /// The statement.
+        sql: String,
     },
     /// The run of tab `tab`, on a production connection, holds destructive
     /// statements (plan decision 9): `Enter` runs the whole run, `Esc`
@@ -968,6 +992,9 @@ pub enum ModalOutcome {
     /// Roll back the transaction of the [`Modal::TxClose`] (as
     /// [`ModalOutcome::TxCommit`]).
     TxRollback,
+    /// Run the statement of the [`Modal::AiConfirm`] (the app takes it
+    /// from the dialog, still open).
+    AiApprove,
     /// Trust the host key of the [`Modal::SshHostKey`] (the app answers
     /// its question and closes it).
     SshTrust,
@@ -1042,6 +1069,10 @@ impl Modal {
             },
             Modal::ConfirmAnalyze { tab, .. } => match key.code {
                 KeyCode::Enter => ModalOutcome::Confirmed(ModalAction::RunAnalyze(*tab)),
+                _ => ModalOutcome::Stay,
+            },
+            Modal::AiConfirm { .. } => match key.code {
+                KeyCode::Enter => ModalOutcome::AiApprove,
                 _ => ModalOutcome::Stay,
             },
             Modal::TxClose { .. } => match key.code {
@@ -1210,11 +1241,18 @@ impl ModalView<'_> {
                 let lines = text_cols(message).div_ceil(56).clamp(1, 12);
                 (60, lines + 3)
             }
-            Modal::TxClose { tab_title, .. } => {
-                let lines = text_cols(&tx_close_message(tab_title))
+            Modal::TxClose {
+                tab_title, target, ..
+            } => {
+                let lines = text_cols(&tx_close_message(tab_title, *target))
                     .div_ceil(56)
                     .clamp(1, 12);
                 (60, lines + 3)
+            }
+            Modal::AiConfirm { kind, sql, .. } => {
+                let inner = CONFIRM_WIDTH.min(area.width).saturating_sub(4);
+                let rows = wrapped_rows(&ai_confirm_lines(*kind, sql, self.theme), inner);
+                (CONFIRM_WIDTH, rows.saturating_add(3))
             }
             Modal::ConfirmDestructive { items, .. } => {
                 let inner = CONFIRM_WIDTH.min(area.width).saturating_sub(4);
@@ -1491,6 +1529,7 @@ impl Widget for ModalView<'_> {
                 crate::i18n::trf(Msg::PasswordTitle, &[("name", conn_name)])
             }
             Modal::TxClose { .. } => tr(Msg::TxCloseTitle).into(),
+            Modal::AiConfirm { .. } => tr(Msg::AiConfirmTitle).into(),
             Modal::ConfirmDestructive { .. } => tr(Msg::ProductionTitle).into(),
             Modal::ConfirmAnalyze { .. } => tr(Msg::AnalyzeTitle).into(),
             Modal::SshHostKey { .. } => tr(Msg::SshHostKeyTitle).into(),
@@ -1510,7 +1549,9 @@ impl Widget for ModalView<'_> {
             Modal::TextView(_) => tr(Msg::TextViewHint),
             Modal::Password { .. } => tr(Msg::PasswordHint),
             Modal::TxClose { .. } => tr(Msg::TxCloseHint),
-            Modal::ConfirmDestructive { .. } | Modal::ConfirmAnalyze { .. } => tr(Msg::ConfirmHint),
+            Modal::ConfirmDestructive { .. }
+            | Modal::ConfirmAnalyze { .. }
+            | Modal::AiConfirm { .. } => tr(Msg::ConfirmHint),
             Modal::SshHostKey { .. } => tr(Msg::SshHostKeyHint),
             Modal::SshPrompt { fields, .. } if fields.len() > 1 => tr(Msg::SshPromptFieldsHint),
             Modal::SshPrompt { .. } => tr(Msg::SshPromptHint),
@@ -1534,9 +1575,12 @@ impl Widget for ModalView<'_> {
         let text = Style::default().fg(t.text);
         let lines: Vec<Line> = match self.modal {
             Modal::Confirm { message, .. } => vec![Line::styled(message.clone(), text)],
-            Modal::TxClose { tab_title, .. } => {
-                vec![Line::styled(tx_close_message(tab_title), text)]
+            Modal::TxClose {
+                tab_title, target, ..
+            } => {
+                vec![Line::styled(tx_close_message(tab_title, *target), text)]
             }
+            Modal::AiConfirm { kind, sql, .. } => ai_confirm_lines(*kind, sql, t),
             Modal::ConfirmDestructive { items, .. } => destructive_lines(items, t),
             Modal::ConfirmAnalyze {
                 items,
@@ -1694,9 +1738,47 @@ impl Widget for ModalView<'_> {
     }
 }
 
-/// The question of the [`Modal::TxClose`] about the tab titled `tab`.
-fn tx_close_message(tab: &str) -> String {
-    crate::i18n::trf(Msg::TxCloseMessage, &[("tab", &tab)])
+/// The question of the [`Modal::TxClose`] about the `target` transaction
+/// of the tab titled `tab`.
+fn tx_close_message(tab: &str, target: TxTarget) -> String {
+    let msg = match target {
+        TxTarget::Editor => Msg::TxCloseMessage,
+        TxTarget::Agent => Msg::TxCloseAgentMessage,
+    };
+    crate::i18n::trf(msg, &[("tab", &tab)])
+}
+
+/// Lines of the statement the [`Modal::AiConfirm`] shows at most.
+const AI_CONFIRM_SQL_LINES: usize = 8;
+
+/// The lines of the [`Modal::AiConfirm`]: why it asks, a blank line and
+/// the statement (its first [`AI_CONFIRM_SQL_LINES`] lines).
+fn ai_confirm_lines(kind: AiConfirmKind, sql: &str, t: &Theme) -> Vec<Line<'static>> {
+    let why = match kind {
+        AiConfirmKind::ImplicitCommit => tr(Msg::AiConfirmImplicitCommit).to_string(),
+        AiConfirmKind::Destructive(reason) => {
+            crate::i18n::trf(Msg::AiConfirmDestructive, &[("reason", &tr(reason.msg()))])
+        }
+    };
+    let color = match kind {
+        AiConfirmKind::ImplicitCommit => t.warning,
+        AiConfirmKind::Destructive(_) => t.production,
+    };
+    let mut out = vec![
+        Line::styled(why, Style::default().fg(color)),
+        Line::default(),
+    ];
+    let lines: Vec<&str> = sql.trim().lines().collect();
+    out.extend(
+        lines
+            .iter()
+            .take(AI_CONFIRM_SQL_LINES)
+            .map(|l| Line::styled(l.to_string(), Style::default().fg(t.text))),
+    );
+    if lines.len() > AI_CONFIRM_SQL_LINES {
+        out.push(Line::styled("…", Style::default().fg(t.dim)));
+    }
+    out
 }
 
 /// Width of the password dialog.
