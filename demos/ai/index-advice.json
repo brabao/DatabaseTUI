@@ -1,0 +1,67 @@
+{
+  "chunk_delay_ms": 25,
+  "replies": [
+    {
+      "content": [
+        { "type": "thinking", "text": "Start from the query in the editor." },
+        { "type": "text", "text": "Let me look at the query in your editor." },
+        { "type": "tool_use", "name": "get_editor_context", "input": {} }
+      ]
+    },
+    {
+      "content": [
+        { "type": "thinking", "text": "It filters order_events by order_id; check the table's indexes." },
+        { "type": "tool_use", "name": "describe_table", "input": { "schema": "shop", "table": "order_events" } }
+      ]
+    },
+    {
+      "content": [
+        { "type": "thinking", "text": "No index on order_id. Measure the real plan." },
+        {
+          "type": "tool_use",
+          "name": "run_sql",
+          "input": { "sql": "EXPLAIN ANALYZE SELECT kind, count(*) FROM order_events WHERE order_id = 4242 GROUP BY kind" }
+        }
+      ]
+    },
+    {
+      "expect": ["Seq Scan on order_events"],
+      "capture": { "before_ms": "Execution Time: ([0-9.]+) ms" },
+      "content": [
+        {
+          "type": "text",
+          "text": "The query took {{before_ms}} ms because PostgreSQL reads the whole order_events table (a sequential scan over all of its rows) to find the few events of one order: there is no index on order_id.\n\nI suggest:\n\n    CREATE INDEX order_events_order_id_idx ON order_events (order_id);\n\nI am in Read-only mode, so I cannot create it. Switch to Free mode and I will create it inside a transaction and measure again; nothing becomes permanent until you commit."
+        }
+      ]
+    },
+    {
+      "content": [
+        { "type": "thinking", "text": "Free mode now: create the index, then measure the same query." },
+        {
+          "type": "tool_use",
+          "name": "run_sql",
+          "input": { "sql": "CREATE INDEX order_events_order_id_idx ON order_events (order_id)" }
+        }
+      ]
+    },
+    {
+      "content": [
+        {
+          "type": "tool_use",
+          "name": "run_sql",
+          "input": { "sql": "EXPLAIN ANALYZE SELECT kind, count(*) FROM order_events WHERE order_id = 4242 GROUP BY kind" }
+        }
+      ]
+    },
+    {
+      "expect": ["(Index Scan|Bitmap Heap Scan|Index Only Scan)"],
+      "capture": { "after_ms": "Execution Time: ([0-9.]+) ms" },
+      "content": [
+        {
+          "type": "text",
+          "text": "Measured on your database: {{before_ms}} ms before, {{after_ms}} ms now. PostgreSQL uses the new index to read only the rows of that order instead of scanning the whole table.\n\nThe index exists only in my open transaction. Commit (F7) to keep it, or Rollback (F8) to undo it."
+        }
+      ]
+    }
+  ]
+}
