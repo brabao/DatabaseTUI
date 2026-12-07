@@ -511,6 +511,7 @@ impl App {
             timeout: self.connect_timeout,
             mode: TxMode::Auto,
             read_only: false,
+            agent: false,
         };
         let handle = spawn_session(&self.rt, id, spec, self.session_tx.clone());
         if replaced.is_some() {

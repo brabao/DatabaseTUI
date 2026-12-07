@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use databasetui::config::connections::{ConnectionConfig, ConnectionParams, TlsMode};
 use databasetui::db::types::*;
 use databasetui::db::worker::*;
-use databasetui::db::{open_session, DbError, Session};
+use databasetui::db::{open_agent_session, open_session, DbError, Session};
 use databasetui::plan::{PlanFormat, PlanNote};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc as tmpsc;
@@ -129,6 +129,7 @@ fn start_with(rt: &Runtime, cfg: ConnectionConfig) -> (SessionHandle, Events, Se
         timeout: CONNECT,
         mode: TxMode::Auto,
         read_only: false,
+        agent: false,
     };
     let h = spawn_session(rt.handle(), ID, spec, tx);
     let ev = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CONNECT);
@@ -2008,6 +2009,123 @@ fn read_only_session_never_writes() {
             let res = query(&mut s, "select it_read_only_touch()").await;
             assert!(matches!(res, Err(DbError::Query { .. })), "{res:?}");
             assert_eq!(count(&t, "it_read_only").await, 2);
+        }
+    });
+}
+
+/// What the agent once got past the read-only session and the guard: the
+/// lexer read `"\"'"` as an identifier ending at the second `"`, the
+/// server as a string, so the server ran SELECT, COMMIT and DELETE.
+const SPLIT_EXPLOIT: &str = "SELECT \"\\\"'\"; COMMIT; DELETE FROM it_agent_one; -- '";
+
+/// The AI agent's sessions, opened as the app opens them
+/// ([`SessionSpec::agent`]), in both modes: the statement that split
+/// differently on the server is refused and deletes nothing, the session's
+/// `sql_mode` has neither `ANSI_QUOTES` nor `NO_BACKSLASH_ESCAPES`, and a
+/// `"` string reads as the lexer reads it.
+#[test]
+fn agent_sessions_refuse_what_the_server_splits() {
+    let rt = Runtime::new().unwrap();
+    for t in targets() {
+        rt.block_on(setup(
+            &t,
+            &[
+                "drop table if exists it_agent_one",
+                "create table it_agent_one(id int primary key)",
+                "insert into it_agent_one values (1), (2)",
+            ],
+        ));
+        for read_only in [true, false] {
+            let (tx, rx) = mpsc::channel();
+            let spec = SessionSpec::agent(config(&t), None, read_only, ctx(), CONNECT);
+            assert!(spec.agent);
+            let h = spawn_session(rt.handle(), ID, spec, tx);
+            collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CONNECT);
+            let checks: [(u64, &str); 4] = [
+                (1, SPLIT_EXPLOIT),
+                (2, "select count(*) from it_agent_one"),
+                (3, "select @@session.sql_mode"),
+                (4, "select \"a\\\"b\", 'c\\'d'"),
+            ];
+            let mut outcomes = Vec::new();
+            for (run, sql) in checks {
+                exec(&h, run, sql);
+                outcomes.push(collect_until(&rx, |e| is_end(e, run), CONNECT));
+            }
+            let who = format!("{} read_only={read_only}", t.name);
+            assert!(
+                matches!(outcomes[0].last(), Some(SessionEvent::Failed { .. })),
+                "{who}: {:?}",
+                outcomes[0]
+            );
+            let rows = |evs: &[SessionEvent]| -> Vec<Vec<Value>> {
+                evs.iter()
+                    .filter_map(|e| match e {
+                        SessionEvent::Rows { rows, .. } => Some(rows.clone()),
+                        _ => None,
+                    })
+                    .flatten()
+                    .collect()
+            };
+            assert_eq!(rows(&outcomes[1]), [[Value::Int(2)]], "{who}");
+            let mode = format!("{:?}", rows(&outcomes[2]));
+            assert!(
+                !mode.contains("ANSI_QUOTES") && !mode.contains("NO_BACKSLASH_ESCAPES"),
+                "{who}: {mode}"
+            );
+            assert_eq!(
+                rows(&outcomes[3]),
+                [[Value::Text("a\"b".into()), Value::Text("c'd".into())]],
+                "{who}"
+            );
+            h.send(SessionCommand::Close);
+            assert_eq!(rt.block_on(count(&t, "it_agent_one")), 2, "{who}");
+        }
+    }
+}
+
+/// Past a changed `sql_mode` (which the guard refuses, but a routine could
+/// still change), the server itself refuses a second statement on an
+/// agent session: the lexer reads `'\'; ...` as one string, a server with
+/// `NO_BACKSLASH_ESCAPES` as a string and a DELETE. Statements the server
+/// cannot prepare (`USE`) still run.
+#[test]
+fn agent_sessions_let_the_server_count_statements() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            setup(
+                &t,
+                &[
+                    "drop table if exists it_agent_count",
+                    "create table it_agent_count(id int primary key)",
+                    "insert into it_agent_count values (1), (2)",
+                ],
+            )
+            .await;
+            let mut s = open_agent_session(&config(&t), None, &ctx(), CONNECT, false)
+                .await
+                .unwrap_or_else(|e| panic!("{}: {e}", t.name));
+            s.set_tx_mode(TxMode::Manual).await.unwrap();
+            query(
+                &mut s,
+                "set session sql_mode = concat(@@sql_mode, ',NO_BACKSLASH_ESCAPES')",
+            )
+            .await
+            .unwrap();
+            let res = query(&mut s, "select '\\'; delete from it_agent_count; -- '").await;
+            assert!(res.is_err(), "{}: {res:?}", t.name);
+            assert_eq!(
+                one_row(&mut s, "select count(*) from it_agent_count").await,
+                [Value::Int(2)],
+                "{}",
+                t.name
+            );
+            query(&mut s, "use dbtui")
+                .await
+                .unwrap_or_else(|e| panic!("{}: {e}", t.name));
+            s.rollback().await.unwrap();
+            assert_eq!(count(&t, "it_agent_count").await, 2, "{}", t.name);
         }
     });
 }

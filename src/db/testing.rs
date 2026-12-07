@@ -438,6 +438,7 @@ struct Stats {
     open: AtomicUsize,
     commits: AtomicUsize,
     rollbacks: AtomicUsize,
+    cancels: AtomicUsize,
     read_only_seen: AtomicBool,
     executed: Mutex<Vec<String>>,
     explained: Mutex<Vec<(String, bool)>>,
@@ -496,6 +497,12 @@ impl FakeServer {
     /// Rollbacks.
     pub fn rollbacks(&self) -> usize {
         self.0.rollbacks.load(Ordering::SeqCst)
+    }
+
+    /// Cancel requests that reached the server's sessions (the worker
+    /// repeats one that came before its statement started).
+    pub fn cancels(&self) -> usize {
+        self.0.cancels.load(Ordering::SeqCst)
     }
 
     /// Whether any session was opened read-only
@@ -811,7 +818,9 @@ impl Session for FakeSession {
 
     fn cancel_handle(&self) -> CancelHandle {
         let cancel = self.cancel.clone();
+        let server = self.server.clone();
         CancelHandle::new(move || {
+            server.0.cancels.fetch_add(1, Ordering::SeqCst);
             cancel.requested.store(true, Ordering::SeqCst);
             cancel.notify.notify_waiters();
             Box::pin(std::future::ready(Ok(())))

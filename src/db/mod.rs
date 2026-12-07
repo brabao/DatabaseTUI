@@ -161,8 +161,16 @@ pub struct ConnectTarget {
     pub via: Option<TunnelLease>,
     /// Whether the session may only read: the database itself refuses
     /// every write (see [`Session::execute`]). The AI agent's sessions in
-    /// its read-only mode (design §5.2).
+    /// its read-only mode (design §5.2). Implies [`ConnectTarget::agent`].
     pub read_only: bool,
+    /// Whether the session is the AI agent's (in either mode): the network
+    /// drivers pin how the server reads statements at connect (MySQL's
+    /// `sql_mode` without `ANSI_QUOTES` and `NO_BACKSLASH_ESCAPES`,
+    /// PostgreSQL's `standard_conforming_strings` on), so they split as the
+    /// lexer splits them, and run one statement at a time, which the
+    /// server also checks by preparing it first (a prepared statement
+    /// holds exactly one).
+    pub agent: bool,
 }
 
 impl ConnectTarget {
@@ -180,6 +188,7 @@ impl ConnectTarget {
             timeout: self.timeout,
             via: self.via.clone(),
             read_only: self.read_only,
+            agent: self.agent,
         }
     }
 }
@@ -471,7 +480,36 @@ pub async fn open_session(
     read_only: bool,
 ) -> Result<Box<dyn Session>, DbError> {
     let driver = driver_for_config(cfg)?;
-    connect_with(driver.as_ref(), cfg, database, ctx, timeout, read_only).await
+    let access = Access {
+        read_only,
+        agent: read_only,
+    };
+    connect_with(driver.as_ref(), cfg, database, ctx, timeout, access).await
+}
+
+/// [`open_session`] for the AI agent ([`ConnectTarget::agent`]), read-only
+/// when `read_only`.
+pub async fn open_agent_session(
+    cfg: &ConnectionConfig,
+    database: Option<&str>,
+    ctx: &ConnectContext,
+    timeout: Duration,
+    read_only: bool,
+) -> Result<Box<dyn Session>, DbError> {
+    let driver = driver_for_config(cfg)?;
+    let access = Access {
+        read_only,
+        agent: true,
+    };
+    connect_with(driver.as_ref(), cfg, database, ctx, timeout, access).await
+}
+
+/// What a session lets through: [`ConnectTarget::read_only`] and
+/// [`ConnectTarget::agent`].
+#[derive(Debug, Clone, Copy, Default)]
+struct Access {
+    read_only: bool,
+    agent: bool,
 }
 
 /// [`open_session`] with a given driver.
@@ -481,7 +519,7 @@ async fn connect_with(
     database: Option<&str>,
     ctx: &ConnectContext,
     timeout: Duration,
-    read_only: bool,
+    access: Access,
 ) -> Result<Box<dyn Session>, DbError> {
     let password = password_for(cfg, &ctx.secrets).await?;
     let via = match &cfg.params {
@@ -515,7 +553,8 @@ async fn connect_with(
         password,
         timeout,
         via: via.clone(),
-        read_only,
+        read_only: access.read_only,
+        agent: access.agent || access.read_only,
     };
     let connected = tokio::time::timeout(timeout, driver.connect(&target))
         .await
@@ -581,8 +620,10 @@ mod tests {
             timeout: Duration::from_secs(3),
             via: None,
             read_only: false,
+            agent: true,
         };
         let d = t.duplicate();
+        assert!(d.agent);
         assert_eq!(d.password.as_ref().map(Secret::expose), Some("s3cret"));
         assert_eq!(d.database.as_deref(), Some("d"));
         assert_eq!(d.timeout, t.timeout);
@@ -666,7 +707,7 @@ mod tests {
             None,
             &headless(&secrets()),
             Duration::from_secs(10),
-            false,
+            Access::default(),
         )
         .await;
         assert!(matches!(res, Err(DbError::Timeout)));
@@ -696,14 +737,30 @@ mod tests {
         let timeout = Duration::from_secs(10);
         for mode in [PasswordMode::Keyring, PasswordMode::Ask] {
             let rec = Record(Default::default());
-            let res = connect_with(&rec, &network(mode), None, &headless(&s), timeout, false).await;
+            let res = connect_with(
+                &rec,
+                &network(mode),
+                None,
+                &headless(&s),
+                timeout,
+                Access::default(),
+            )
+            .await;
             assert!(matches!(res, Err(DbError::PasswordRequired)), "{mode:?}");
             assert_eq!(*rec.0.lock().unwrap(), None, "never connected");
         }
         s.remember("pg", Secret::new("hunter2".into()));
         for mode in [PasswordMode::Keyring, PasswordMode::Ask] {
             let rec = Record(Default::default());
-            let res = connect_with(&rec, &network(mode), None, &headless(&s), timeout, false).await;
+            let res = connect_with(
+                &rec,
+                &network(mode),
+                None,
+                &headless(&s),
+                timeout,
+                Access::default(),
+            )
+            .await;
             assert!(matches!(res, Err(DbError::AuthFailed(_))));
             assert_eq!(*rec.0.lock().unwrap(), Some(Some("hunter2".into())));
         }
@@ -723,7 +780,7 @@ mod tests {
             None,
             &headless(&s),
             timeout,
-            false,
+            Access::default(),
         )
         .await;
         assert!(matches!(res, Err(DbError::PasswordRequired)));
@@ -737,7 +794,7 @@ mod tests {
             None,
             &headless(&s),
             timeout,
-            false,
+            Access::default(),
         )
         .await;
         assert_eq!(*rec.0.lock().unwrap(), Some(Some("kept".into())));

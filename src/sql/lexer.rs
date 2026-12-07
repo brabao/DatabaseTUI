@@ -268,8 +268,8 @@ pub enum LexState {
     Quoted {
         /// The quote byte: `'`, `"` or `` ` ``.
         quote: u8,
-        /// Whether `\` escapes the next byte: MySQL strings and PostgreSQL
-        /// `E'...'` strings.
+        /// Whether `\` escapes the next byte: MySQL `'` and `"` runs and
+        /// PostgreSQL `E'...'` strings.
         backslash: bool,
         /// The last byte read, when it combines with the next one: a `\`
         /// (with `backslash`) escapes it, and the quote closes the run unless
@@ -307,10 +307,17 @@ impl LexState {
 
 /// Whether `\` escapes inside a run opened by `quote` in `dialect`, or `None`
 /// when `quote` opens no run there.
+///
+/// MySQL is lexed as its default `sql_mode` reads it: `"` opens a string
+/// (kept as [`TokenKind::QuotedIdentifier`] for highlighting and completion)
+/// in which `\` escapes, as in `'` strings. With `ANSI_QUOTES` the server
+/// reads `"` as an identifier quote, and with `NO_BACKSLASH_ESCAPES` `\` as
+/// an ordinary byte; the AI agent's sessions take both modes out at connect
+/// and refuse to set them, so the agent's statements split as the server
+/// splits them.
 fn quote_backslash(quote: u8, dialect: Dialect) -> Option<bool> {
     match quote {
-        b'\'' => Some(dialect == Dialect::Mysql),
-        b'"' => Some(false),
+        b'\'' | b'"' => Some(dialect == Dialect::Mysql),
         b'`' if matches!(dialect, Dialect::Mysql | Dialect::Sqlite) => Some(false),
         _ => None,
     }
@@ -691,6 +698,58 @@ pub(crate) mod tests {
         assert_eq!(pg.last(), Some(&(TokenKind::Comment, "--2")));
     }
 
+    /// In MySQL's default mode (no `ANSI_QUOTES`, no
+    /// `NO_BACKSLASH_ESCAPES`, which the AI agent's sessions pin) `"` opens
+    /// a string where `\` escapes, as `'` does.
+    #[test]
+    fn mysql_double_quote_is_a_backslash_string() {
+        let src = "SELECT \"\\\"'\"; COMMIT; DELETE FROM t; -- '";
+        let my = kinds(src, Dialect::Mysql);
+        assert_eq!(my[1], (TokenKind::QuotedIdentifier, "\"\\\"'\""));
+        assert_eq!(my[2].0, TokenKind::Semicolon);
+        assert_eq!(
+            crate::sql::split_statements(src, Dialect::Mysql).len(),
+            3,
+            "the server runs SELECT, COMMIT and DELETE"
+        );
+        // A doubled quote still escapes, and `\\` ends in the closing quote.
+        let doubled = kinds("select \"a\"\"b\", \"c\\\\\" x", Dialect::Mysql);
+        assert_eq!(doubled[1], (TokenKind::QuotedIdentifier, "\"a\"\"b\""));
+        assert_eq!(doubled[3], (TokenKind::QuotedIdentifier, "\"c\\\\\""));
+        assert_eq!(doubled[4], (TokenKind::Identifier, "x"));
+        // Elsewhere `"` quotes an identifier, and `\` is an ordinary byte.
+        for d in [Dialect::Generic, Dialect::Postgres, Dialect::Sqlite] {
+            let toks = kinds("select \"a\\\" ; x", d);
+            assert_eq!(toks[1], (TokenKind::QuotedIdentifier, "\"a\\\""), "{d:?}");
+            assert_eq!(toks[2].0, TokenKind::Semicolon, "{d:?}");
+        }
+    }
+
+    /// The cases that agreed with the servers before the `"` change still
+    /// do.
+    #[test]
+    fn other_quoting_is_unchanged() {
+        // MySQL: `'` with backslash escapes, backticks with none, `#` and
+        // `-- ` comments, `--x` an expression.
+        let my = kinds("select 'a\\'b;', `c\\`; d", Dialect::Mysql);
+        assert_eq!(my[1], (TokenKind::String, "'a\\'b;'"));
+        assert_eq!(my[3], (TokenKind::QuotedIdentifier, "`c\\`"));
+        assert_eq!(my[4].0, TokenKind::Semicolon);
+        assert_eq!(
+            crate::sql::split_statements("select 1 --x\n; # ;\n", Dialect::Mysql).len(),
+            1
+        );
+        // PostgreSQL: nested comments, dollar quotes, E'' and U&'' strings.
+        let pg = "select /* a /* ; */ ; */ $q$ ; $q$, E'\\' ;', U&'\\0041;' ; x";
+        let ranges = crate::sql::split_statements(pg, Dialect::Postgres);
+        assert_eq!(ranges.len(), 2, "{ranges:?}");
+        assert_eq!(&pg[ranges[1].clone()], "x");
+        // Standard strings: `\` is an ordinary byte.
+        let pg = kinds("select '\\' ; x", Dialect::Postgres);
+        assert_eq!(pg[1], (TokenKind::String, "'\\'"));
+        assert_eq!(pg[2].0, TokenKind::Semicolon);
+    }
+
     const ALL: [Dialect; 4] = [
         Dialect::Generic,
         Dialect::Postgres,
@@ -904,7 +963,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 tokenize_from("select \"a\nb", d, LexState::Normal).1,
-                quoted(b'"', false)
+                quoted(b'"', mysql)
             );
             // Closed tokens leave the normal state.
             for src in ["select 'abc'", "/* x */", "-- x\n", "select 1\n", ""] {

@@ -496,6 +496,11 @@ pub const READ_ONLY_MANUAL: &str = "manual transactions in a read-only session";
 /// next would rely on).
 pub const READ_ONLY_SEVERAL: &str = "several statements at once in a read-only session";
 
+/// What [`DbError::Unsupported`] says when an AI agent session is given
+/// several statements at once (see
+/// [`ConnectTarget::agent`](super::ConnectTarget::agent)).
+pub const AGENT_SEVERAL: &str = "several statements at once in an AI agent session";
+
 /// `e` with its position moved from the statement the driver sent (`sql`
 /// after a prefix of `prefix_len` bytes) to the user's `sql`: a position
 /// inside the prefix becomes `None`.
@@ -892,6 +897,7 @@ mod tests {
             timeout: Duration::from_secs(5),
             via: None,
             read_only: false,
+            agent: false,
         };
         let driver = fake_driver(&target.config).unwrap();
         let lease = crate::ssh::tunnel::paths_only_lease(std::path::Path::new("/nowhere"), 5432);

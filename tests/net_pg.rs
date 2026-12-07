@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use databasetui::config::connections::{ConnectionParams, TlsMode};
 use databasetui::db::types::*;
 use databasetui::db::worker::*;
-use databasetui::db::{open_session, DbError, Session};
+use databasetui::db::{open_agent_session, open_session, DbError, Session};
 use databasetui::i18n::Msg;
 use databasetui::plan::PlanFormat;
 use tokio::runtime::Runtime;
@@ -103,6 +103,7 @@ fn start(rt: &Runtime, t: &Target) -> (SessionHandle, Events, ServerVersion) {
         timeout: CONNECT,
         mode: TxMode::Auto,
         read_only: false,
+        agent: false,
     };
     let h = spawn_session(rt.handle(), ID, spec, tx);
     let ev = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CONNECT);
@@ -424,6 +425,7 @@ fn manual_mode_pending_query_is_cancelled_not_drained() {
             timeout: CONNECT,
             mode: TxMode::Manual,
             read_only: false,
+            agent: false,
         };
         let h = spawn_session(rt.handle(), ID, spec, tx);
         let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CONNECT);
@@ -587,6 +589,7 @@ fn start_mode(rt: &Runtime, t: &Target, mode: TxMode) -> (SessionHandle, Events)
         timeout: CONNECT,
         mode,
         read_only: false,
+        agent: false,
     };
     let h = spawn_session(rt.handle(), ID, spec, tx);
     let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CONNECT);
@@ -1753,6 +1756,7 @@ fn read_only_cancel_anywhere() {
             timeout: CONNECT,
             mode: TxMode::Auto,
             read_only: true,
+            agent: false,
         };
         let h = spawn_session(rt.handle(), ID, spec, tx);
         collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CONNECT);
@@ -1812,5 +1816,271 @@ fn read_only_cancel_anywhere() {
             "{}: {evs:?}",
             t.name
         );
+    }
+}
+
+/// What the agent could get past the guard on a server with
+/// `standard_conforming_strings` off: the lexer reads `'\''` as the string
+/// `\` and a second string, the server as the string `'` and two more
+/// statements.
+const SCS_EXPLOIT: &str = "SELECT '\\''; COMMIT; DELETE FROM it_agent_one; -- '";
+
+/// The rows of every event in `evs`.
+fn rows_of(evs: &[SessionEvent]) -> Vec<Vec<Value>> {
+    evs.iter()
+        .filter_map(|e| match e {
+            SessionEvent::Rows { rows, .. } => Some(rows.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// The AI agent's sessions, opened as the app opens them
+/// ([`SessionSpec::agent`]) on a database whose sessions start with
+/// `standard_conforming_strings` off, in both modes: the session turns it
+/// on, so the statement is read as the lexer reads it (one string) and
+/// deletes nothing.
+#[test]
+fn agent_sessions_pin_standard_conforming_strings() {
+    let rt = Runtime::new().unwrap();
+    for t in targets() {
+        rt.block_on(async {
+            setup(
+                &t,
+                &[
+                    "drop database if exists it_scs_off with (force)",
+                    "create database it_scs_off",
+                    "alter database it_scs_off set standard_conforming_strings = off",
+                ],
+            )
+            .await;
+            let mut s = open_session(&config(&t), Some("it_scs_off"), &ctx(), CONNECT, false)
+                .await
+                .unwrap();
+            assert_eq!(
+                one_row(&mut s, "show standard_conforming_strings").await,
+                [Value::Text("off".into())],
+                "{}: the setup",
+                t.name
+            );
+            for sql in [
+                "create table it_agent_one(id int primary key)",
+                "insert into it_agent_one values (1), (2)",
+            ] {
+                query(&mut s, sql).await.unwrap();
+            }
+        });
+        for read_only in [true, false] {
+            let (tx, rx) = mpsc::channel();
+            let spec = SessionSpec::agent(
+                config(&t),
+                Some("it_scs_off".into()),
+                read_only,
+                ctx(),
+                CONNECT,
+            );
+            let h = spawn_session(rt.handle(), ID, spec, tx);
+            collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CONNECT);
+            let checks: [(u64, &str); 3] = [
+                (1, SCS_EXPLOIT),
+                (2, "select count(*) from it_agent_one"),
+                (3, "show standard_conforming_strings"),
+            ];
+            let mut outcomes = Vec::new();
+            for (run, sql) in checks {
+                exec(&h, run, sql);
+                outcomes.push(collect_until(&rx, |e| is_end(e, run), CONNECT));
+            }
+            let who = format!("{} read_only={read_only}", t.name);
+            // One statement, as the lexer reads it: a single string.
+            assert_eq!(
+                rows_of(&outcomes[0]),
+                [[Value::Text(
+                    "\\'; COMMIT; DELETE FROM it_agent_one; -- ".into()
+                )]],
+                "{who}: {:?}",
+                outcomes[0]
+            );
+            assert_eq!(rows_of(&outcomes[1]), [[Value::Int(2)]], "{who}");
+            assert_eq!(rows_of(&outcomes[2]), [[Value::Text("on".into())]], "{who}");
+            h.send(SessionCommand::Close);
+            rt.block_on(async {
+                let mut s = open_session(&config(&t), Some("it_scs_off"), &ctx(), CONNECT, false)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    one_row(&mut s, "select count(*) from it_agent_one").await,
+                    [Value::Int(2)],
+                    "{who}"
+                );
+            });
+        }
+    }
+}
+
+/// Past a changed `standard_conforming_strings` (which the guard refuses,
+/// but a function could still change), the server itself refuses a second
+/// statement on an agent session, in both modes.
+#[test]
+fn agent_sessions_let_the_server_count_statements() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        for t in targets() {
+            setup(
+                &t,
+                &[
+                    "drop table if exists it_agent_count",
+                    "create table it_agent_count(id int primary key)",
+                    "insert into it_agent_count values (1), (2)",
+                    "create or replace function it_agent_scs_off() returns int \
+                     language plpgsql as $$ begin \
+                     perform set_config('standard_conforming_strings', 'off', false); \
+                     return 1; end $$",
+                ],
+            )
+            .await;
+            let exploit = "SELECT '\\''; DELETE FROM it_agent_count; -- '";
+            for read_only in [true, false] {
+                let who = format!("{} read_only={read_only}", t.name);
+                let mut s = open_agent_session(&config(&t), None, &ctx(), CONNECT, read_only)
+                    .await
+                    .unwrap_or_else(|e| panic!("{who}: {e}"));
+                if !read_only {
+                    s.set_tx_mode(TxMode::Manual).await.unwrap();
+                    query(&mut s, "select it_agent_scs_off()").await.unwrap();
+                    let res = query(&mut s, exploit).await;
+                    assert!(res.is_err(), "{who}: {res:?}");
+                    s.rollback().await.unwrap();
+                } else {
+                    // The read-only transaction undoes the setting with the
+                    // statement: the next one is read with it on again, as
+                    // the lexer reads it (one string).
+                    query(&mut s, "select it_agent_scs_off()").await.unwrap();
+                    let res = query(&mut s, exploit).await;
+                    assert_eq!(
+                        res.map(|(_, rows)| rows).ok(),
+                        Some(vec![vec![Value::Text(
+                            "\\'; DELETE FROM it_agent_count; -- ".into()
+                        )]]),
+                        "{who}"
+                    );
+                }
+                assert_eq!(count(&t, "it_agent_count").await, 2, "{who}");
+            }
+        }
+    });
+}
+
+/// Runs `sql` as run `run` on `h` and returns its events up to its end.
+fn run_to_end(h: &SessionHandle, rx: &Events, run: u64, sql: &str) -> Vec<SessionEvent> {
+    exec(h, run, sql);
+    collect_until(rx, |e| is_end(e, run), CONNECT)
+}
+
+/// The AI agent's Free mode (ruling R9): each statement runs under a
+/// savepoint, so a statement that fails, or is cancelled (the agent's
+/// time limit, or the rows past its cap), undoes only itself; the
+/// transaction stays open, and the writes before and after it commit.
+#[test]
+fn agent_free_mode_error_undoes_only_the_statement() {
+    let rt = Runtime::new().unwrap();
+    for t in targets() {
+        rt.block_on(setup(
+            &t,
+            &[
+                "drop table if exists it_agent_tx",
+                "create table it_agent_tx(id int primary key)",
+            ],
+        ));
+        let (tx, rx) = mpsc::channel();
+        let spec = SessionSpec::agent(config(&t), None, false, ctx(), CONNECT);
+        let h = spawn_session(rt.handle(), ID, spec, tx);
+        collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CONNECT);
+        let ends_with = |evs: &[SessionEvent], done: bool| {
+            let last = evs
+                .iter()
+                .rev()
+                .find(|e| matches!(e, SessionEvent::Done { .. } | SessionEvent::Failed { .. }));
+            if done {
+                matches!(last, Some(SessionEvent::Done { .. }))
+            } else {
+                matches!(last, Some(SessionEvent::Failed { .. }))
+            }
+        };
+        let evs = run_to_end(&h, &rx, 1, "insert into it_agent_tx values (1)");
+        assert!(ends_with(&evs, true), "{}: {evs:?}", t.name);
+        // A typo.
+        let evs = run_to_end(&h, &rx, 2, "insert into it_agent_tx valuez (2)");
+        assert!(ends_with(&evs, false), "{}: {evs:?}", t.name);
+        // A duplicate key: an error that ran part of the way.
+        let evs = run_to_end(&h, &rx, 3, "insert into it_agent_tx values (3), (1)");
+        assert!(ends_with(&evs, false), "{}: {evs:?}", t.name);
+        // Cancelled while running (the agent's time limit).
+        exec(&h, 4, "insert into it_agent_tx select 4 from pg_sleep(30)");
+        collect_until(
+            &rx,
+            |e| matches!(e, SessionEvent::Started { run_id: 4, .. }),
+            CONNECT,
+        );
+        rt.block_on(wait_running(&t, "pg_sleep(30)"));
+        h.send(SessionCommand::Cancel);
+        let evs = collect_until(&rx, |e| is_end(e, 4), CONNECT);
+        assert!(
+            evs.iter().any(|e| matches!(
+                e,
+                SessionEvent::Failed {
+                    error: DbError::Cancelled,
+                    ..
+                }
+            )),
+            "{}: {evs:?}",
+            t.name
+        );
+        // Cancelled past the agent's row cap, after the first page.
+        exec(
+            &h,
+            5,
+            "select g from generate_series(1, 200000) g, it_agent_tx",
+        );
+        collect_until(&rx, |e| matches!(e, SessionEvent::Rows { .. }), CONNECT);
+        h.send(SessionCommand::Cancel);
+        collect_until(&rx, |e| is_end(e, 5), CONNECT);
+        // The transaction is still open and usable.
+        let evs = run_to_end(&h, &rx, 6, "insert into it_agent_tx values (6)");
+        assert!(ends_with(&evs, true), "{}: {evs:?}", t.name);
+        assert!(
+            !evs.iter().any(|e| tx_state_is(e, TxState::Failed)),
+            "{}: {evs:?}",
+            t.name
+        );
+        assert_eq!(
+            rt.block_on(count(&t, "it_agent_tx")),
+            0,
+            "not committed yet"
+        );
+        h.send(SessionCommand::Commit);
+        let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxDone { .. }), CONNECT);
+        assert!(
+            evs.contains(&SessionEvent::TxDone {
+                op: TxOp::Commit,
+                result: Ok(())
+            }),
+            "{}: {evs:?}",
+            t.name
+        );
+        rt.block_on(async {
+            let mut s = open(&t).await;
+            assert_eq!(
+                query(&mut s, "select id from it_agent_tx order by id")
+                    .await
+                    .unwrap()
+                    .1,
+                [[Value::Int(1)], [Value::Int(6)]],
+                "{}",
+                t.name
+            );
+        });
+        h.send(SessionCommand::Close);
     }
 }

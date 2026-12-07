@@ -44,6 +44,10 @@ pub enum Rejection {
     TxControl,
     /// Cannot run inside the session's transaction (PostgreSQL).
     OutsideTransaction,
+    /// Changes a setting the session relies on: how the server reads
+    /// statements (`sql_mode`, `standard_conforming_strings`, the client's
+    /// character set) or `autocommit`.
+    SessionSetting,
 }
 
 impl Rejection {
@@ -77,6 +81,12 @@ impl Rejection {
                  CREATE INDEX CONCURRENTLY) and is not allowed. Tell the user to run it \
                  themselves."
             }
+            Rejection::SessionSetting => {
+                "Changing sql_mode, standard_conforming_strings, the client character set \
+                 (SET NAMES, client_encoding) or autocommit is not allowed: the session \
+                 relies on them. Leave them as they are; to read one, use a query such as \
+                 SELECT @@sql_mode or SHOW standard_conforming_strings."
+            }
         }
     }
 }
@@ -103,6 +113,9 @@ pub fn check(
     let words = words(stmt, dialect);
     if has_into_file(&words) {
         return Err(Rejection::IntoOutfile);
+    }
+    if changes_session_setting(&words) {
+        return Err(Rejection::SessionSetting);
     }
     match mode {
         AgentMode::ReadOnly => {
@@ -171,6 +184,79 @@ fn has_into_file(words: &[Word]) -> bool {
     })
 }
 
+/// Settings the agent may not change (upper case): how the server reads
+/// statements, which the session pins at connect so that its statements
+/// split as the lexer splits them (`sql_mode` for MySQL's `ANSI_QUOTES` and
+/// `NO_BACKSLASH_ESCAPES`, PostgreSQL's `standard_conforming_strings`, and
+/// the client character set, whose multi-byte characters may swallow a
+/// `\`), and `autocommit`, which would end or skip the transaction the
+/// user reviews.
+const PINNED_SETTINGS: [&str; 8] = [
+    "AUTOCOMMIT",
+    "SQL_MODE",
+    "STANDARD_CONFORMING_STRINGS",
+    "CHARACTER_SET_CLIENT",
+    "CHARACTER_SET_CONNECTION",
+    "CLIENT_ENCODING",
+    "NAMES",
+    "CHARSET",
+];
+
+/// The name a word spells, upper case: a keyword or identifier as it is, a
+/// quoted identifier without its quotes. `None` for anything else.
+fn name_of(w: &Word) -> Option<&str> {
+    match w.0 {
+        TokenKind::Keyword | TokenKind::Identifier => Some(w.1.as_str()),
+        TokenKind::QuotedIdentifier => w.1.get(1..w.1.len().saturating_sub(1)),
+        _ => None,
+    }
+}
+
+/// Whether `w` names one of [`PINNED_SETTINGS`].
+fn is_pinned(w: &Word) -> bool {
+    name_of(w).is_some_and(|n| PINNED_SETTINGS.contains(&n))
+}
+
+/// Whether the statement changes one of [`PINNED_SETTINGS`], however
+/// spelled: any `SET` naming one (`SET @@session.autocommit`, `SET @x = 1,
+/// autocommit = 1`, MariaDB's `SET STATEMENT sql_mode = ... FOR`, `SET
+/// CHARACTER SET`), a `RESET` of one or of all, `DISCARD ALL`, an `UPDATE`
+/// of `pg_settings`, or a `set_config` call whose setting is one, or is not
+/// a plain string. Errs on the side of refusing: a user variable named
+/// `@autocommit` is refused too.
+fn changes_session_setting(words: &[Word]) -> bool {
+    let rest = || words.iter().skip(1);
+    let set_config = (0..words.len()).any(|i| {
+        name_of(&words[i]) == Some("SET_CONFIG")
+            && is_word(words.get(i + 1), "(")
+            && !(words.get(i + 2).is_some_and(is_plain_unpinned_string)
+                && is_word(words.get(i + 3), ","))
+    });
+    set_config
+        || match first_word(words) {
+            Some("SET") => {
+                rest().any(is_pinned)
+                    || words
+                        .windows(2)
+                        .any(|p| is_word(p.first(), "CHARACTER") && is_word(p.get(1), "SET"))
+            }
+            Some("RESET") => rest().any(|w| is_pinned(w) || is_word(Some(w), "ALL")),
+            Some("DISCARD") => is_word(words.get(1), "ALL"),
+            Some("UPDATE") => rest().any(|w| name_of(w) == Some("PG_SETTINGS")),
+            _ => false,
+        }
+}
+
+/// Whether `w` is a plain `'...'` string (no escapes) naming none of
+/// [`PINNED_SETTINGS`].
+fn is_plain_unpinned_string(w: &Word) -> bool {
+    let (kind, text) = w;
+    let Some(inner) = text.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')) else {
+        return false;
+    };
+    *kind == TokenKind::String && !inner.contains(['\'', '\\']) && !PINNED_SETTINGS.contains(&inner)
+}
+
 /// The first word of the statement, past any leading parentheses.
 fn first_word(words: &[Word]) -> Option<&str> {
     words
@@ -207,7 +293,6 @@ fn is_tx_control(stmt: &str, dialect: Dialect, words: &[Word]) -> bool {
                         Some("AUTOCOMMIT" | "TRANSACTION" | "CHARACTERISTICS")
                     )
                 }
-                Some("@@AUTOCOMMIT") => true,
                 _ => false,
             }
         }
@@ -353,6 +438,108 @@ mod tests {
         );
     }
 
+    /// The settings the agent sessions pin (how statements are lexed) and
+    /// `autocommit` cannot be changed, in either mode, however spelled.
+    #[test]
+    fn session_settings_are_refused() {
+        let mysql = [
+            "SET autocommit = 1",
+            "set autocommit=0",
+            "SET @@autocommit=1",
+            "SET @@session.autocommit = 1",
+            "SET @@SESSION.autocommit = 1",
+            "SET @@local.autocommit = 1",
+            "SET SESSION autocommit = 1",
+            "SET LOCAL autocommit = 1",
+            "SET GLOBAL autocommit = 1",
+            "SET @x = 1, autocommit = 1",
+            "SET @x = 1, @@autocommit = 1",
+            "SET `autocommit` = 1",
+            "SET sql_mode = 'ANSI_QUOTES'",
+            "SET @@sql_mode = 'NO_BACKSLASH_ESCAPES'",
+            "SET @@session.sql_mode = ''",
+            "SET SESSION sql_mode = 'ANSI'",
+            "set global sql_mode = ''",
+            "SET STATEMENT sql_mode = 'ANSI_QUOTES' FOR SELECT 1",
+            "SET NAMES gbk",
+            "SET CHARACTER SET sjis",
+            "SET CHARSET big5",
+            "SET character_set_client = gbk",
+            "SET @@character_set_connection = gbk",
+            "SET x = 1, character_set_client = gbk",
+        ];
+        let pg = [
+            "SET standard_conforming_strings = off",
+            "SET standard_conforming_strings TO off",
+            "SET SESSION standard_conforming_strings = off",
+            "SET LOCAL standard_conforming_strings = off",
+            "set \"standard_conforming_strings\" = off",
+            "RESET standard_conforming_strings",
+            "RESET ALL",
+            "DISCARD ALL",
+            "SET client_encoding = 'SJIS'",
+            "SET NAMES 'BIG5'",
+            "RESET client_encoding",
+            "SELECT set_config('standard_conforming_strings', 'off', false)",
+            "select pg_catalog.set_config('client_encoding', 'GBK', false)",
+            "SELECT set_config('STANDARD_CONFORMING_STRINGS', 'off', true)",
+            "SELECT set_config(name, 'off', false) FROM t",
+            "SELECT set_config('a' || 'b', 'off', false)",
+            "UPDATE pg_settings SET setting = 'off' WHERE name = 'standard_conforming_strings'",
+        ];
+        for (dialect, list) in [(Dialect::Mysql, &mysql[..]), (Dialect::Postgres, &pg[..])] {
+            for sql in list {
+                for mode in [ReadOnly, Free] {
+                    assert_eq!(
+                        check(sql, dialect, mode, false),
+                        Err(Rejection::SessionSetting),
+                        "{dialect:?} {mode:?} {sql}"
+                    );
+                }
+            }
+        }
+        // Other settings, and the names in strings or as plain columns.
+        for sql in [
+            "SET x = 1",
+            "SET @x = 'autocommit'",
+            "SET search_path = app",
+            "SELECT 'sql_mode', autocommit_flag FROM t",
+        ] {
+            assert_ne!(
+                check(sql, Dialect::Mysql, Free, false),
+                Err(Rejection::SessionSetting),
+                "{sql}"
+            );
+        }
+        assert_eq!(
+            check(
+                "SELECT set_config('app.user', 'x', false)",
+                Dialect::Postgres,
+                ReadOnly,
+                false
+            ),
+            Ok(Verdict::Run)
+        );
+        assert_eq!(
+            check(
+                "SELECT current_setting('standard_conforming_strings')",
+                Dialect::Postgres,
+                ReadOnly,
+                false
+            ),
+            Ok(Verdict::Run)
+        );
+        assert_eq!(
+            check(
+                "SELECT @@sql_mode, @@autocommit",
+                Dialect::Mysql,
+                ReadOnly,
+                false
+            ),
+            Ok(Verdict::Run)
+        );
+    }
+
     #[test]
     fn free_mode() {
         assert_eq!(
@@ -365,12 +552,10 @@ mod tests {
             "BEGIN",
             "SAVEPOINT s",
             "RELEASE s",
-            "SET autocommit = 1",
             "SET TRANSACTION READ WRITE",
             "START TRANSACTION",
             "SET SESSION TRANSACTION READ WRITE",
             "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE",
-            "set session autocommit = 0",
         ] {
             assert_eq!(
                 check(sql, D, Free, false),

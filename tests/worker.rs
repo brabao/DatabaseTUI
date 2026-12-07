@@ -117,6 +117,7 @@ fn spawn(
         timeout: Duration::from_secs(10),
         mode: TxMode::Auto,
         read_only: false,
+        agent: false,
     };
     spawn_session(rt.handle(), ID, spec, tx)
 }
@@ -170,6 +171,7 @@ fn tunnel_stages_come_before_connected() {
         timeout: Duration::from_secs(10),
         mode: TxMode::Auto,
         read_only: false,
+        agent: false,
     };
     let _h = spawn_session(rt.handle(), ID, spec, tx);
     let ev = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), TIMEOUT);
@@ -2286,6 +2288,7 @@ fn read_only_spec_reaches_the_driver() {
             timeout: Duration::from_secs(10),
             mode: TxMode::Auto,
             read_only,
+            agent: false,
         };
         let _h = spawn_session(rt.handle(), ID, spec, tx);
         collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), TIMEOUT);
@@ -2303,6 +2306,7 @@ fn read_only_spec_reaches_the_driver() {
         timeout: Duration::from_secs(10),
         mode: TxMode::Manual,
         read_only: true,
+        agent: false,
     };
     let _h = spawn_session(rt.handle(), ID, spec, tx);
     let evs = collect_until(
