@@ -58,7 +58,7 @@ focus on the editor, the cancel key, `F9`, leaves a running AI answer alone).
 | Plan, bottom border | Tree/Text, Details, Expand, Copy plan |
 | Empty Result | `[▶ Run]` |
 | Output, bottom border | Filter, Search, Go to error, Open in console, View SQL, Copy SQL |
-| AI, bottom border | Send, Stop, New conversation, mode, API key; on the selected call: Expand, Copy SQL, Open in console; when blocked: Choose connection or Set key |
+| AI, bottom border | Send, Stop, New conversation, mode, Commit and Rollback while the agent's transaction is open, API key; on the selected call: Expand, Copy SQL, Open in console; when blocked: Choose connection or Set key |
 | Status bar | `[Files]` `[Databases]` `[Result]` `[Output]` `[AI]` show or hide a panel (a hidden one is shown and focused); `[Max]`; `[≡ Commands]`, `[? Help]` |
 | Dialogs | the hint on the bottom border becomes buttons with the same keys; `×` in the top-right corner is `Esc` |
 | Form fields | a click on a connection-form field focuses it; in Export and Copy as, `◀` / the value / `▶` step the format like `←` `→`, the scope value toggles, and `[x]` toggles the headers |

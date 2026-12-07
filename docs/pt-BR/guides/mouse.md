@@ -57,7 +57,7 @@ no editor, a tecla de cancelar, `F9`, deixa uma resposta da IA em andamento segu
 | Plano, borda inferior | Árvore/Texto, Detalhes, Expandir, Copiar plano |
 | Result vazio | `[▶ Executar]` |
 | Saída, borda inferior | Filtrar, Buscar, Ir ao erro, Abrir em console, Ver SQL, Copiar SQL |
-| IA, borda inferior | Enviar, Parar, Nova conversa, modo, Chave da API; na chamada selecionada: Expandir, Copiar SQL, Abrir em console; bloqueada: Escolher conexão ou Definir chave |
+| IA, borda inferior | Enviar, Parar, Nova conversa, modo, Commit e Rollback enquanto a transação do agente está aberta, Chave da API; na chamada selecionada: Expandir, Copiar SQL, Abrir em console; bloqueada: Escolher conexão ou Definir chave |
 | Barra de status | `[Arquivos]` `[Bancos]` `[Result]` `[Saída]` `[IA]` mostram ou ocultam um painel (um oculto é mostrado e recebe o foco); `[Max]`; `[≡ Comandos]`, `[? Ajuda]` |
 | Diálogos | a dica da borda inferior vira botões com as mesmas teclas; `×` no canto superior direito é `Esc` |
 | Campos de formulário | um clique num campo do formulário de conexão o foca; em Exportar e Copiar como, `◀` / o valor / `▶` mudam o formato como `←` `→`, o valor do alcance alterna e `[x]` alterna os cabeçalhos |
