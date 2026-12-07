@@ -76,16 +76,51 @@ pub enum Target {
     ModalField(FieldHit),
 }
 
+/// What the tooltip of an icon button says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tip {
+    /// The button's glyph, as drawn.
+    pub icon: String,
+    /// The button's name.
+    pub name: String,
+    /// The key bound to its action, if any.
+    pub key: Option<String>,
+    /// One sentence on what it does.
+    pub description: String,
+    /// Whether the button can be clicked now.
+    pub enabled: bool,
+}
+
 /// The rectangles of the last frame with their targets.
 #[derive(Debug, Clone, Default)]
 pub struct HitMap {
     regions: Vec<(Rect, Target)>,
+    tips: Vec<(Rect, Tip)>,
 }
 
 impl HitMap {
     /// Forgets every region (the start of a frame).
     pub fn clear(&mut self) {
         self.regions.clear();
+        self.tips.clear();
+    }
+
+    /// Registers the tooltip of the button drawn in `rect` (disabled
+    /// buttons too: their tip says why they do nothing). Later tips lie in
+    /// front; empty rectangles are dropped.
+    pub fn push_tip(&mut self, rect: Rect, tip: Tip) {
+        if rect.width > 0 && rect.height > 0 {
+            self.tips.push((rect, tip));
+        }
+    }
+
+    /// The tip in front at `(x, y)`, with the rectangle it was drawn in.
+    pub fn tip_at(&self, x: u16, y: u16) -> Option<(Rect, &Tip)> {
+        self.tips
+            .iter()
+            .rev()
+            .find(|(r, _)| contains(*r, x, y))
+            .map(|(r, t)| (*r, t))
     }
 
     /// Registers `rect` as `target`. What is registered later lies in front
@@ -123,7 +158,7 @@ impl HitMap {
 
     /// Whether any region is registered.
     pub fn is_empty(&self) -> bool {
-        self.regions.is_empty()
+        self.regions.is_empty() && self.tips.is_empty()
     }
 }
 
