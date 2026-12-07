@@ -165,7 +165,18 @@ pub struct TabsBar<'a> {
     pub active: usize,
     /// Colors.
     pub theme: &'a Theme,
+    /// Draw a `×` on every tab and a `+` after the last one.
+    pub buttons: bool,
 }
+
+/// Cells the `×` button adds to a tab (a space and the glyph).
+const CLOSE_W: usize = 2;
+/// Cells the `+` button reserves at the end of the bar (a gap and the glyph).
+const NEW_TAB_W: usize = 2;
+/// The close-tab button.
+pub const CLOSE_GLYPH: &str = "×";
+/// The new-tab button.
+pub const NEW_TAB_GLYPH: &str = "+";
 
 /// Picks the contiguous range of tabs to show: always includes `active`,
 /// grows to the left first (recent context), then right, while it fits.
@@ -206,6 +217,11 @@ pub struct TabsLayout {
     pub prev: Option<Rect>,
     /// The `›` cell, when tabs are hidden on the right.
     pub next: Option<Rect>,
+    /// `(tab index, cell)` of the `×` of each visible tab (empty without
+    /// buttons).
+    pub close: Vec<(usize, Rect)>,
+    /// The `+` cell, one cell after the last visible tab.
+    pub new_tab: Option<Rect>,
 }
 
 /// The tabs bar's geometry before drawing.
@@ -253,19 +269,22 @@ impl TabsBar<'_> {
         }
         let active = self.active.min(self.titles.len() - 1);
         plan.active = active;
+        let extra = if self.buttons { CLOSE_W } else { 0 };
         let widths_for = |fitted: &TabLabel| -> Vec<usize> {
             (0..self.titles.len())
                 .map(|i| {
-                    if i == active {
-                        fitted.width()
-                    } else {
-                        self.titles[i].width()
-                    }
+                    extra
+                        + if i == active {
+                            fitted.width()
+                        } else {
+                            self.titles[i].width()
+                        }
                 })
                 .collect()
         };
-        let mut avail = area.width as usize;
-        let mut fitted = self.titles[active].fit(avail);
+        let reserved = if self.buttons { NEW_TAB_W } else { 0 };
+        let mut avail = (area.width as usize).saturating_sub(reserved);
+        let mut fitted = self.titles[active].fit(avail.saturating_sub(extra));
         let mut widths = widths_for(&fitted);
         let (mut lo, mut hi) = visible_range(&widths, active, avail);
         let overflow = lo > 0 || hi + 1 < self.titles.len();
@@ -274,7 +293,7 @@ impl TabsBar<'_> {
             avail = avail.saturating_sub(2);
             plan.start = area.x.saturating_add(1);
             plan.end = plan.end.saturating_sub(1).max(plan.start);
-            fitted = self.titles[active].fit(avail);
+            fitted = self.titles[active].fit(avail.saturating_sub(extra));
             widths = widths_for(&fitted);
             (lo, hi) = visible_range(&widths, active, avail);
             if lo > 0 {
@@ -294,7 +313,18 @@ impl TabsBar<'_> {
             }
             let w = u16::try_from(*w).unwrap_or(u16::MAX).min(plan.end - x);
             plan.layout.tabs.push((i, Rect::new(x, area.y, w, 1)));
+            if self.buttons && usize::from(w) == widths[i] {
+                plan.layout
+                    .close
+                    .push((i, Rect::new(x + w - 1, area.y, 1, 1)));
+            }
             x = x.saturating_add(w);
+        }
+        if self.buttons {
+            let at = x.saturating_add(1);
+            if at < plan.end {
+                plan.layout.new_tab = Some(Rect::new(at, area.y, 1, 1));
+            }
         }
         plan.fitted = fitted;
         plan.lo = lo;
@@ -363,6 +393,23 @@ impl Widget for TabsBar<'_> {
                 put(buf, &mut x, &tx, tx_indicator_style(t.tx, self.theme));
             }
             put(buf, &mut x, " ", base);
+            if self.buttons {
+                put(buf, &mut x, " ", base);
+                put(
+                    buf,
+                    &mut x,
+                    CLOSE_GLYPH,
+                    Style::default().fg(self.theme.dim),
+                );
+            }
+        }
+        if let Some(n) = plan.layout.new_tab {
+            buf.set_string(
+                n.x,
+                n.y,
+                NEW_TAB_GLYPH,
+                Style::default().fg(self.theme.text),
+            );
         }
     }
 }
@@ -445,6 +492,10 @@ mod tests {
     }
 
     fn render(titles: &[TabLabel], active: usize, w: u16) -> (Buffer, String) {
+        render_with(titles, active, w, false)
+    }
+
+    fn render_with(titles: &[TabLabel], active: usize, w: u16, buttons: bool) -> (Buffer, String) {
         let theme = Theme::default();
         let area = Rect::new(0, 0, w, 1);
         let mut buf = Buffer::empty(area);
@@ -452,6 +503,7 @@ mod tests {
             titles,
             active,
             theme: &theme,
+            buttons,
         }
         .render(area, &mut buf);
         let s = buf.content().iter().map(|c| c.symbol()).collect();
@@ -519,6 +571,7 @@ mod tests {
             titles: &titles,
             active: 5,
             theme: &theme,
+            buttons: false,
         };
         let l = bar.layout(area);
         assert_eq!(l.prev, Some(Rect::new(3, 0, 1, 1)));
@@ -538,6 +591,7 @@ mod tests {
             titles: &titles[..2],
             active: 0,
             theme: &theme,
+            buttons: false,
         }
         .layout(area);
         assert!(l.prev.is_none() && l.next.is_none());
@@ -576,5 +630,51 @@ mod tests {
         let _ = render(&[long], 0, 20);
         let _ = render(&[tab(None, "a")], 5, 0);
         let _ = render(&[], 0, 10);
+    }
+
+    #[test]
+    fn buttons_end_each_tab_and_follow_the_last() {
+        let titles = [tab(None, "a.sql"), tab(None, "b.sql")];
+        let (buf, s) = render_with(&titles, 0, 40, true);
+        assert!(s.contains("a.sql  ×"), "{s}");
+        let area = Rect::new(0, 0, 40, 1);
+        let theme = Theme::default();
+        let l = TabsBar {
+            titles: &titles,
+            active: 0,
+            theme: &theme,
+            buttons: true,
+        }
+        .layout(area);
+        assert_eq!(l.close.len(), 2);
+        for (i, r) in &l.close {
+            assert_eq!(buf[(r.x, 0)].symbol(), "×", "{i}");
+            assert_eq!(buf[(r.x, 0)].fg, theme.dim);
+            assert_eq!(r.right(), l.tabs[*i].1.right());
+        }
+        let n = l.new_tab.expect("new tab button");
+        assert_eq!(n.x, l.tabs[1].1.right() + 1);
+        assert_eq!(buf[(n.x, 0)].symbol(), "+");
+        assert_eq!(buf[(n.x, 0)].fg, theme.text);
+        let off = TabsBar {
+            titles: &titles,
+            active: 0,
+            theme: &theme,
+            buttons: false,
+        }
+        .layout(area);
+        assert!(off.close.is_empty() && off.new_tab.is_none());
+    }
+
+    #[test]
+    fn overflow_with_buttons_keeps_the_active_tab_whole() {
+        let titles: Vec<TabLabel> = (0..10)
+            .map(|i| tab(Some("db"), &format!("file{i}.sql")))
+            .collect();
+        for active in [0, 5, 9] {
+            let (_, s) = render_with(&titles, active, 40, true);
+            assert!(s.contains(&format!("file{active}.sql  ×")), "{active}: {s}");
+            assert!(s.contains('+'), "{s}");
+        }
     }
 }

@@ -2,7 +2,7 @@
 source: tests/buttons_flow.rs
 expression: "t.screen_sized(80, 24)"
 ---
-╭ Arquivos ────────────╮ [a-connection-name-of-forty-characters-x] console-1    
+╭ Arquivos ────────────╮ [a-connection-name-of-forty-characters…] console-1  × +
 │  a.sql               │╭ [a-connection-name-of-forty-characters-x] ───────────╮
 │                      ││1                                                     │
 │                      ││                                                      │

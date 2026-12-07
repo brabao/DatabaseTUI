@@ -4,6 +4,7 @@ use ratatui::Frame;
 
 use super::keys::Action;
 use super::layout::{show_panel, BottomTab, Focus, PanelKey, Rects};
+use super::tx::AfterTx;
 use super::{App, Control};
 use crate::db::types::TxState;
 use crate::i18n::{tr, Msg};
@@ -36,7 +37,13 @@ impl App {
                     && self.ai_cancel_active() => {}
             ButtonId::Action(a) => return self.dispatch(a),
             ButtonId::ShowPanel(p) => self.focus = show_panel(&mut self.vis, self.focus, p),
-            ButtonId::CloseTabAt(_) | ButtonId::Find(_) => {}
+            ButtonId::CloseTabAt(i) => {
+                let id = self.tabs.iter().nth(i).map(|t| t.id);
+                if let Some(id) = id {
+                    return self.after_tx(id, AfterTx::CloseTab);
+                }
+            }
+            ButtonId::Find(_) => {}
         }
         Control::Continue
     }
