@@ -28,7 +28,8 @@ the terminal sees it. Use `Alt+Shift+F`, which formats too, or the command palet
 ## Can I use only the keyboard, or only the mouse?
 
 The shortcuts are listed in [Shortcuts](reference/shortcuts.md), `F12` shows the help and
-`Ctrl+P` opens the command palette with every action. The mouse works in the panels, the tabs, the dividers and the dialogs, and
+`Ctrl+P` opens the command palette with every action. The mouse works in the panels, the tabs, the dividers and the dialogs, with clickable
+buttons on the borders and in the status bar (`buttons = false` hides them; see [Buttons](guides/mouse.md#buttons)), and
 `mouse = false` leaves it to the terminal. See [Mouse](guides/mouse.md#selecting-text-with-the-terminal) and
 [Remapping keys](customization/remapping-keys.md).
 
