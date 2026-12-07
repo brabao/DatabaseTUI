@@ -15,7 +15,7 @@ pub mod view;
 pub mod vim;
 
 pub use buffer::{Buffer, Changed, Gravity, MarkId, Motion, Pos};
-pub use find::{FindField, FindOutcome, FindState};
+pub use find::{FindField, FindOption, FindOutcome, FindState};
 pub use keymap::{handle_key, paste, KeyOutcome};
 pub use snippet::{SessionStep, SnippetSession};
 pub use tokens::TokenCache;

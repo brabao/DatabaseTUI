@@ -24,6 +24,17 @@ pub enum FindField {
     Replace,
 }
 
+/// A search option of the find bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FindOption {
+    /// Case sensitivity.
+    Case,
+    /// Whole words only.
+    Word,
+    /// Regular expression.
+    Regex,
+}
+
 /// What a key did to the find bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FindOutcome {
@@ -276,9 +287,9 @@ impl FindState {
         match k.code {
             KeyCode::Char(c) if alt && !ctrl => match c.to_ascii_lowercase() {
                 'a' if self.replace_mode => return FindOutcome::ReplacedAll(self.replace_all(buf)),
-                'c' => self.toggle(buf, |q| &mut q.case_sensitive),
-                'w' => self.toggle(buf, |q| &mut q.whole_word),
-                'r' => self.toggle(buf, |q| &mut q.regex),
+                'c' => self.toggle_option(FindOption::Case, buf),
+                'w' => self.toggle_option(FindOption::Word, buf),
+                'r' => self.toggle_option(FindOption::Regex, buf),
                 _ => return FindOutcome::NotHandled,
             },
             KeyCode::Char(c) if ctrl && !alt => match c.to_ascii_lowercase() {
@@ -318,6 +329,15 @@ impl FindState {
             _ => return FindOutcome::NotHandled,
         }
         FindOutcome::Handled
+    }
+
+    /// Toggles a search option, as `Alt+C`/`Alt+W`/`Alt+R` do.
+    pub fn toggle_option(&mut self, opt: FindOption, buf: &mut Buffer) {
+        match opt {
+            FindOption::Case => self.toggle(buf, |q| &mut q.case_sensitive),
+            FindOption::Word => self.toggle(buf, |q| &mut q.whole_word),
+            FindOption::Regex => self.toggle(buf, |q| &mut q.regex),
+        }
     }
 
     fn toggle(&mut self, buf: &mut Buffer, flag: impl FnOnce(&mut SearchQuery) -> &mut bool) {
