@@ -1,6 +1,6 @@
-//! The AI tab of the bottom dock: a header (connection, model, mode and
-//! tokens), the conversation's transcript, a status line and the input
-//! line. The keys are app actions (`app::ai`); this module only draws.
+//! The AI tab of the bottom dock: a header (provider and model, and the
+//! mode with buttons off), the conversation's transcript, a status line
+//! and the input line. The keys are app actions (`app::ai`); this module only draws.
 //!
 //! Every text is looked up in [`AiPanel::locale`], so the widget draws the
 //! same in tests whatever the process locale is.
@@ -53,14 +53,12 @@ impl AiBlocker {
 pub struct AiPanel<'a> {
     /// The active editor tab's conversation, if it has one.
     pub conv: Option<&'a Conversation>,
-    /// The tab's connection name.
-    pub connection: Option<&'a str>,
-    /// The tab's database, where the engine has them.
-    pub database: Option<&'a str>,
-    /// The provider's label (or the configured model before any question).
+    /// The provider's label, `provider · model` (or the configured model
+    /// before any question).
     pub model: &'a str,
-    /// The Free mode's open transaction: how many statements wrote in it.
-    pub tx: Option<usize>,
+    /// Whether the header shows the agent's mode: when no mode button
+    /// does (`buttons = false`).
+    pub show_mode: bool,
     /// A statement of the agent waits for the user's consent, asked once
     /// this AI tab is focused.
     pub waiting_confirm: bool,
@@ -307,8 +305,8 @@ impl AiPanel<'_> {
         to_u16(self.rows(inner.width).len()).saturating_sub(h)
     }
 
-    /// The header: the connection (and database) and the model on the
-    /// left, the mode on the right (with the Free mode's open transaction).
+    /// The header: the provider and model, and, when no button shows it,
+    /// the mode on the right.
     fn header(&self, width: u16) -> Line<'static> {
         let th = self.theme;
         let w = usize::from(width);
@@ -318,41 +316,27 @@ impl AiPanel<'_> {
             AgentMode::Free => (self.t(Msg::AiModeFree), th.warning),
         };
         let mode_label = format!("{}: ", self.t(Msg::AiModeLabel));
-        let mode_text = match (mode, self.tx) {
-            (AgentMode::Free, Some(1)) => {
-                format!("● {mode_name} · {}", self.t(Msg::AiTxOpenOne))
-            }
-            (AgentMode::Free, Some(n)) => format!(
-                "● {mode_name} · {}",
-                textf(self.locale, Msg::AiTxOpen, &[("n", &n)])
-            ),
-            _ => format!("● {mode_name}"),
+        let mode_text = format!("● {mode_name}");
+        let right_w = if self.show_mode {
+            mode_label.width() + mode_text.width()
+        } else {
+            0
         };
-        let right_w = mode_label.width() + mode_text.width();
-        let mut left = match self.connection {
-            Some(c) => {
-                let conn = match self.database {
-                    Some(db) => format!("{c}/{db}"),
-                    None => c.to_string(),
-                };
-                format!("{} · {}", one_line(&conn), one_line(self.model))
-            }
-            None => one_line(self.model),
-        };
-        let left_w = w.saturating_sub(right_w + 1);
+        let mut left = one_line(self.model);
+        let left_w = w.saturating_sub(right_w + usize::from(self.show_mode));
         if left.width() > left_w {
             left = fit(&left, to_u16(left_w)).trim_end().to_string();
         }
-        let gap = w.saturating_sub(left.width() + right_w);
-        let mut spans = vec![
-            Span::styled(left, Style::default().fg(th.text)),
-            Span::raw(" ".repeat(gap)),
-        ];
-        spans.push(Span::styled(mode_label, Style::default().fg(th.dim)));
-        spans.push(Span::styled(
-            mode_text,
-            Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
-        ));
+        let mut spans = vec![Span::styled(left.clone(), Style::default().fg(th.text))];
+        if self.show_mode {
+            let gap = w.saturating_sub(left.width() + right_w);
+            spans.push(Span::raw(" ".repeat(gap)));
+            spans.push(Span::styled(mode_label, Style::default().fg(th.dim)));
+            spans.push(Span::styled(
+                mode_text,
+                Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
+            ));
+        }
         Line::from(spans)
     }
 
@@ -599,13 +583,8 @@ mod tests {
     ) -> AiPanel<'a> {
         AiPanel {
             conv,
-            connection: blocker
-                .as_ref()
-                .filter(|b| matches!(b, AiBlocker::NoConnection { .. }))
-                .map_or(Some("vendas_prod"), |_| None),
-            database: Some("loja"),
             model: "claude-opus-5-5",
-            tx: None,
+            show_mode: true,
             waiting_confirm: false,
             blocker,
             input: "e em dezembro?",
@@ -753,31 +732,43 @@ mod tests {
         assert!(row.contains("Free"));
     }
 
-    #[test]
-    fn free_mode_shows_the_open_transaction() {
-        let theme = Theme::default();
-        let mut c = Conversation::new();
-        c.toggle_mode();
-        for (locale, tag) in [(Locale::En, "en"), (Locale::PtBr, "pt")] {
-            let mut p = panel(Some(&c), None, &theme, locale);
-            p.tx = Some(2);
-            insta::assert_snapshot!(format!("header_tx_{tag}"), screen(p, 100, 4));
-        }
+    /// The header row (row 1, inside the border), trimmed.
+    fn header_row(p: AiPanel, w: u16) -> String {
+        screen(p, w, 4)
+            .lines()
+            .nth(1)
+            .unwrap()
+            .trim_matches(|c: char| c == '│' || c.is_whitespace())
+            .to_string()
     }
 
     #[test]
-    fn one_open_change_is_singular() {
+    fn ai_header_shows_only_provider_and_model() {
+        let theme = Theme::default();
+        let mut c = Conversation::new();
+        c.toggle_mode();
+        let mut p = panel(Some(&c), None, &theme, Locale::En);
+        p.model = "Anthropic · claude-opus-5-5";
+        p.show_mode = false;
+        assert_eq!(header_row(p, 100), "Anthropic · claude-opus-5-5");
+    }
+
+    #[test]
+    fn ai_header_keeps_the_mode_without_its_button() {
         let theme = Theme::default();
         let mut c = Conversation::new();
         c.toggle_mode();
         for (locale, want) in [
-            (Locale::En, "transaction open (1 change)"),
-            (Locale::PtBr, "transação aberta (1 alteração)"),
+            (Locale::En, "mode: ● Free"),
+            (Locale::PtBr, "modo: ● Livre"),
         ] {
             let mut p = panel(Some(&c), None, &theme, locale);
-            p.tx = Some(1);
-            let header = screen(p, 100, 4);
-            assert!(header.contains(want), "{header}");
+            p.model = "Anthropic · claude-opus-5-5";
+            let h = header_row(p, 100);
+            assert!(h.starts_with("Anthropic · claude-opus-5-5 "), "{h}");
+            assert!(h.ends_with(want), "{h}");
+            // The connection and the agent's transaction are elsewhere.
+            assert!(!h.contains("vendas_prod"), "{h}");
         }
     }
 

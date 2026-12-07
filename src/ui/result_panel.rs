@@ -131,44 +131,59 @@ fn draw_strip(
 /// The panel's title for result tab `tab`: `Plan` for a plan, else
 /// [`title`] of its result. Until the status bar shows it (the summary),
 /// nothing draws it.
-#[allow(dead_code)]
-fn tab_title(tab: Option<&ResultTab>) -> String {
-    match tab {
-        Some(ResultTab {
-            plan: Some(plan), ..
-        }) => plan_view::title(plan),
-        t => title(t.map(|t| &t.rs)),
-    }
+/// How the status bar colors a result's summary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SummaryTone {
+    /// The statement ended well.
+    Ok,
+    /// The run was stopped before the end.
+    Stopped,
+    /// The statement failed.
+    Error,
+    /// A query plan.
+    Plan,
 }
 
-#[allow(dead_code)]
-fn title(rs: Option<&ResultSet>) -> String {
-    let Some(rs) = rs else {
-        return tr(Msg::ResultTitleEmpty).to_string();
-    };
-    if rs.error.is_some() {
-        return tr(Msg::ResultTitleEmpty).to_string();
+/// The status bar's summary of a result tab: `✓ 7 rows · 14 ms`, `■ 120+
+/// rows · stopped`, `✗ Error · 1 ms`, or the plan's title. `None` while a
+/// statement runs and has sent no columns yet.
+pub fn summary(tab: &ResultTab) -> Option<(String, SummaryTone)> {
+    if let Some(plan) = &tab.plan {
+        return Some((plan_view::title(plan), SummaryTone::Plan));
     }
-    let base = if let Some(n) = rs.summary.as_ref().and_then(|s| s.rows_affected) {
-        trf(Msg::ResultAffected, &[("n", &n)])
-    } else if rs.columns().is_empty() && !rs.complete && !rs.stopped {
-        // Running and no columns yet: not "Done".
-        return tr(Msg::ResultRunning).to_string();
-    } else if rs.columns().is_empty() {
-        tr(Msg::ResultDone).to_string()
-    } else {
-        // `+` while more rows exist, fetched or not (also after a stop).
+    let rs = &tab.rs;
+    // The time, once known (not while running or after a stop).
+    let timed = |text: String| match rs.elapsed {
+        Some(d) => {
+            let ms: &dyn Display = &d.as_millis();
+            trf(Msg::ResultTimed, &[("title", &text), ("ms", ms)])
+        }
+        None => text,
+    };
+    // `+` while more rows exist, fetched or not (also after a stop).
+    let rows = || {
         let more = if rs.complete { "" } else { "+" };
         trf(Msg::ResultTitle, &[("n", &rs.row_count()), ("more", &more)])
     };
-    // The time is only shown once known (not while running or after a stop).
-    match rs.elapsed {
-        Some(d) => {
-            let ms: &dyn Display = &d.as_millis();
-            trf(Msg::ResultTimed, &[("title", &base), ("ms", ms)])
-        }
-        None => base,
+    if rs.error.is_some() {
+        let text = timed(tr(Msg::ResultError).to_string());
+        return Some((format!("✗ {text}"), SummaryTone::Error));
     }
+    if rs.stopped {
+        let text = format!("{} · {}", rows(), tr(Msg::ResultStopped));
+        return Some((format!("■ {text}"), SummaryTone::Stopped));
+    }
+    let text = if let Some(n) = rs.summary.as_ref().and_then(|s| s.rows_affected) {
+        trf(Msg::ResultAffected, &[("n", &n)])
+    } else if rs.columns().is_empty() && !rs.complete {
+        // Running and no columns yet: not "Done".
+        return None;
+    } else if rs.columns().is_empty() {
+        tr(Msg::ResultDone).to_string()
+    } else {
+        rows()
+    };
+    Some((format!("✓ {}", timed(text)), SummaryTone::Ok))
 }
 
 /// Adjusts `left_col` so the selected column is visible within `avail` columns.
@@ -527,46 +542,97 @@ mod tests {
         assert_ne!(buf[(1, 4)].bg, theme.selection_bg);
     }
 
+    /// `rs` as the only result tab.
+    fn one_tab(rs: ResultSet) -> ResultTabs {
+        let mut tabs = ResultTabs::default();
+        tabs.start(0, String::new());
+        tabs.current_mut().unwrap().rs = rs;
+        tabs
+    }
+
+    fn summary_of(rs: ResultSet) -> Option<(String, SummaryTone)> {
+        summary(one_tab(rs).active().unwrap())
+    }
+
     #[test]
-    fn titles() {
+    fn summary_texts() {
         init(Locale::PtBr);
-        let timed =
-            |title: String, ms: u128| trf(Msg::ResultTimed, &[("title", &title), ("ms", &ms)]);
+        let ms = |n| Some(std::time::Duration::from_millis(n));
+        // Rows, complete.
         let mut rs = ResultSet::new(vec![col("a")]);
-        rs.push_rows(vec![vec![Value::Int(1)]], false);
-        // Still running: no elapsed time is known, so none is shown.
+        rs.push_rows(vec![vec![Value::Int(1)]; 7], true);
+        rs.elapsed = ms(14);
         assert_eq!(
-            title(Some(&rs)),
-            trf(Msg::ResultTitle, &[("n", &1), ("more", &"+")])
+            summary_of(rs),
+            Some(("✓ 7 linhas · 14 ms".to_string(), SummaryTone::Ok))
         );
-        assert!(!title(Some(&rs)).contains("ms"), "{}", title(Some(&rs)));
+        // More rows exist.
+        let mut rs = ResultSet::new(vec![col("a")]);
+        rs.push_rows(vec![vec![Value::Int(1)]; 500], false);
+        rs.elapsed = ms(14);
+        assert_eq!(
+            summary_of(rs),
+            Some(("✓ 500+ linhas · 14 ms".to_string(), SummaryTone::Ok))
+        );
+        // Rows affected.
+        let mut rs = ResultSet::new(Vec::new());
         rs.complete = true;
-        rs.elapsed = Some(std::time::Duration::from_millis(7));
-        assert_eq!(
-            title(Some(&rs)),
-            timed(trf(Msg::ResultTitle, &[("n", &1), ("more", &"")]), 7)
-        );
+        rs.elapsed = ms(2);
         rs.summary = Some(ExecSummary {
             kind: StatementKind::Update,
             rows_affected: Some(3),
             extra_results: 0,
         });
         assert_eq!(
-            title(Some(&rs)),
-            timed(trf(Msg::ResultAffected, &[("n", &3)]), 7)
+            summary_of(rs),
+            Some(("✓ 3 linhas afetadas · 2 ms".to_string(), SummaryTone::Ok))
         );
-        let mut done = ResultSet::new(Vec::new());
-        done.complete = true;
-        assert_eq!(title(Some(&done)), tr(Msg::ResultDone));
-        done.elapsed = Some(std::time::Duration::from_millis(2));
+        // No columns.
+        let mut rs = ResultSet::new(Vec::new());
+        rs.complete = true;
+        rs.elapsed = ms(1);
         assert_eq!(
-            title(Some(&done)),
-            timed(tr(Msg::ResultDone).to_string(), 2)
+            summary_of(rs),
+            Some(("✓ Concluído · 1 ms".to_string(), SummaryTone::Ok))
+        );
+        // Stopped: what came, and no time.
+        let mut rs = ResultSet::new(vec![col("a")]);
+        rs.push_rows(vec![vec![Value::Int(1)]; 120], false);
+        rs.stopped = true;
+        assert_eq!(
+            summary_of(rs),
+            Some(("■ 120+ linhas · parado".to_string(), SummaryTone::Stopped))
+        );
+        // Error.
+        let mut rs = ResultSet::new(Vec::new());
+        rs.error = Some("boom".into());
+        rs.elapsed = ms(1);
+        assert_eq!(
+            summary_of(rs),
+            Some(("✗ Erro · 1 ms".to_string(), SummaryTone::Error))
         );
     }
 
     #[test]
-    fn plan_tab_title() {
+    fn summary_has_no_time_until_known() {
+        init(Locale::PtBr);
+        let mut rs = ResultSet::new(vec![col("a")]);
+        rs.push_rows(vec![vec![Value::Int(1)]], true);
+        assert_eq!(
+            summary_of(rs),
+            Some(("✓ 1 linhas".to_string(), SummaryTone::Ok))
+        );
+    }
+
+    #[test]
+    fn no_summary_while_running_without_columns_or_without_a_result() {
+        init(Locale::PtBr);
+        assert_eq!(summary_of(ResultSet::new(Vec::new())), None);
+        assert!(ResultTabs::default().active().is_none());
+    }
+
+    #[test]
+    fn plan_summary_is_the_plan_title() {
         init(Locale::PtBr);
         let plan = crate::plan::parse(crate::plan::RawPlan {
             format: crate::plan::PlanFormat::SqliteRows,
@@ -575,13 +641,15 @@ mod tests {
             notes: Vec::new(),
         });
         let mut results = ResultTabs::default();
-        assert_eq!(tab_title(results.active()), tr(Msg::ResultTitleEmpty));
         results.start(0, "select 1".into());
-        assert_eq!(tab_title(results.active()), tr(Msg::ResultRunning));
         results.show_plan(0, "select 1", plan, false);
+        let tab = results.active().unwrap();
         assert_eq!(
-            tab_title(results.active()),
-            format!("{} · {}", tr(Msg::PlanTitle), tr(Msg::PlanEstimated))
+            summary(tab),
+            Some((
+                format!("{} · {}", tr(Msg::PlanTitle), tr(Msg::PlanEstimated)),
+                SummaryTone::Plan
+            ))
         );
         // The border carries no title: the summary is the status bar's.
         let term = draw_tabs(&mut results, 40, 6);
@@ -592,24 +660,13 @@ mod tests {
     }
 
     #[test]
-    fn title_running_before_columns() {
-        init(Locale::PtBr);
-        let rs = ResultSet::new(Vec::new());
-        let t = title(Some(&rs));
-        assert!(t.contains(tr(Msg::ResultRunning)), "{t}");
-        assert!(!t.contains(tr(Msg::ResultDone)), "{t}");
-    }
-
-    #[test]
-    fn stopped_result_title_stays_partial() {
+    fn stopped_summary_reads_like_the_output_entry() {
         init(Locale::PtBr);
         let mut rs = ResultSet::new(vec![col("a")]);
         rs.push_rows(vec![vec![Value::Int(1)]; 500], false);
         rs.stopped = true;
         assert!(!rs.can_fetch_more());
-        // Reads like the Output entry: "500+ rows".
-        let t = title(Some(&rs));
-        assert_eq!(t, trf(Msg::ResultTitle, &[("n", &500), ("more", &"+")]));
+        let (t, _) = summary_of(rs).unwrap();
         assert!(t.contains(&trf(Msg::OutputRowsMore, &[("n", &500)])), "{t}");
     }
 

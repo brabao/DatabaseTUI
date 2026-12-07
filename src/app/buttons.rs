@@ -16,17 +16,11 @@ use crate::i18n::{tr, trf, Msg};
 use crate::output::{OutputFilter, RunStatus};
 use crate::result::clamp_range;
 use crate::ui::ai_panel::AiBlocker;
-use crate::ui::button_bar::{Button, ButtonId, FindButton, Tone};
+use crate::ui::button_bar::{ButtonId, FindButton, Tone};
 use crate::ui::db_tree::NodeKey;
 use crate::ui::hit::{HitMap, Target};
 use crate::ui::icon_bar::{IconBar, IconButton};
 use crate::ui::icons::Icon;
-
-/// The first character of `s` as a `'static` slice (the icon of a panel
-/// button); `s` itself is `'static` because it comes from the message table.
-fn initial(s: &'static str) -> &'static str {
-    s.chars().next().map_or("", |c| &s[..c.len_utf8()])
-}
 
 /// Where a bar sits on a panel's top border.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -837,92 +831,94 @@ impl App {
         ]
     }
 
-    /// The buttons of the status bar: the panel toggles and fullscreen on
-    /// the left, the palette and help on the right.
-    pub(super) fn status_buttons(&self) -> (Vec<Button>, Vec<Button>) {
-        let panel = |msg: Msg, p: PanelKey, shown: bool, action: Action| {
-            let title = tr(msg);
-            Button {
-                id: ButtonId::ShowPanel(p),
-                label: title.to_string(),
-                icon: Some(initial(title)),
-                key: self.bindings.key_of(action),
-                enabled: true,
-                active: shown,
-                tone: Tone::Normal,
-                priority: 2,
-            }
-        };
+    /// The status bar's icons (§7.8): the panels, lit while shown; full
+    /// screen; the command palette and help.
+    pub(super) fn status_icons(&self) -> Vec<IconButton> {
         let v = &self.vis;
         let dock = |tab| !v.fullscreen && v.bottom == Some(tab);
-        let plain = |id, msg: Msg, icon, action: Action, active, priority| Button {
-            id,
-            label: tr(msg).to_string(),
-            icon: Some(icon),
-            key: self.bindings.key_of(action),
-            enabled: true,
-            active,
-            tone: Tone::Normal,
-            priority,
-        };
-        let left = vec![
+        let panel =
+            |p: PanelKey, icon, name: Msg, tip: Msg, action: Action, shown: bool| IconButton {
+                id: ButtonId::ShowPanel(p),
+                icon,
+                label: tr(name).to_string(),
+                key: self.bindings.key_of(action),
+                description: tr(tip).to_string(),
+                group: 1,
+                enabled: true,
+                active: shown,
+                tone: Tone::Toggle,
+                priority: 2,
+            };
+        let mut fullscreen = self.icon_button(
+            Action::Fullscreen,
+            Icon::Fullscreen,
+            Msg::BtnMax,
+            Msg::TipFullscreen,
+            2,
+            true,
+            2,
+        );
+        fullscreen.active = v.fullscreen;
+        vec![
             panel(
-                Msg::FilesTitle,
                 PanelKey::Files,
-                v.is_visible(Focus::Files),
+                Icon::PanelFiles,
+                Msg::FilesTitle,
+                Msg::TipShowFiles,
                 Action::ToggleFiles,
+                v.is_visible(Focus::Files),
             ),
             panel(
-                Msg::DbTreeTitle,
                 PanelKey::Databases,
-                v.is_visible(Focus::Databases),
+                Icon::PanelDatabases,
+                Msg::DbTreeTitle,
+                Msg::TipShowDatabases,
                 Action::ToggleDatabases,
+                v.is_visible(Focus::Databases),
             ),
             panel(
-                Msg::ResultTitleEmpty,
                 PanelKey::Bottom(BottomTab::Result),
-                dock(BottomTab::Result),
+                Icon::PanelResult,
+                Msg::ResultTitleEmpty,
+                Msg::TipShowResult,
                 Action::ToggleResult,
+                dock(BottomTab::Result),
             ),
             panel(
-                Msg::OutputTitle,
                 PanelKey::Bottom(BottomTab::Output),
-                dock(BottomTab::Output),
+                Icon::PanelOutput,
+                Msg::OutputTitle,
+                Msg::TipShowOutput,
                 Action::ToggleOutput,
+                dock(BottomTab::Output),
             ),
             panel(
-                Msg::AiTitle,
                 PanelKey::Bottom(BottomTab::Ai),
-                dock(BottomTab::Ai),
+                Icon::PanelAi,
+                Msg::AiTitle,
+                Msg::TipShowAi,
                 Action::ToggleAi,
+                dock(BottomTab::Ai),
             ),
-            plain(
-                ButtonId::Action(Action::Fullscreen),
-                Msg::BtnMax,
-                "M",
-                Action::Fullscreen,
-                v.fullscreen,
-                2,
-            ),
-        ];
-        let right = vec![
-            plain(
-                ButtonId::Action(Action::CommandPalette),
-                Msg::BtnPalette,
-                "≡",
+            fullscreen,
+            self.icon_button(
                 Action::CommandPalette,
-                false,
+                Icon::Palette,
+                Msg::BtnPalette,
+                Msg::TipPalette,
+                3,
+                true,
                 2,
             ),
-            plain(
-                ButtonId::Action(Action::Help),
-                Msg::BtnHelp,
-                "?",
+            self.icon_button(
                 Action::Help,
-                false,
+                Icon::Help,
+                Msg::BtnHelp,
+                Msg::TipHelp,
+                3,
+                true,
                 1,
             ),
-        ];
-        (left, right)
+        ]
     }
 }

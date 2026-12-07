@@ -73,25 +73,24 @@ fn status_row(t: &mut TestApp) -> String {
     t.screen().lines().last().unwrap_or_default().to_string()
 }
 
-/// The cell of `needle` on the last screen line.
+/// The cell of `needle` on the status line (the last screen line).
 fn on_status(t: &mut TestApp, needle: &str) -> (u16, u16) {
-    let (x, y) = t.find_on_screen(needle);
-    let last = u16::try_from(t.screen().lines().count()).unwrap() - 1;
-    assert_eq!(y, last, "{needle:?} is not on the status line");
+    let screen = t.screen();
+    let last = screen.lines().last().unwrap_or_default();
+    let at = last
+        .find(needle)
+        .unwrap_or_else(|| panic!("{needle:?} is not on the status line: {last:?}"));
+    let x = u16::try_from(last[..at].chars().count()).unwrap();
+    let y = u16::try_from(screen.lines().count()).unwrap() - 1;
     (x, y)
 }
 
-fn files_btn() -> String {
-    format!(
-        "[{} {}",
-        first_char(tr(Msg::FilesTitle)),
-        tr(Msg::FilesTitle)
-    )
-}
-
-fn first_char(s: &str) -> &str {
-    &s[..s.chars().next().unwrap().len_utf8()]
-}
+/// The status bar's Files icon.
+const FILES: &str = "▤";
+/// The status bar's Databases icon.
+const DATABASES: &str = "⛁";
+/// The status bar's full-screen icon.
+const MAX: &str = "⤢";
 
 #[test]
 fn status_bar_brings_back_a_hidden_panel() {
@@ -99,8 +98,8 @@ fn status_bar_brings_back_a_hidden_panel() {
     t.plain(KeyCode::F(1));
     t.plain(KeyCode::F(1));
     assert!(!t.app.visibility().files);
-    let (x, y) = on_status(&mut t, &files_btn());
-    t.click(x + 1, y);
+    let (x, y) = on_status(&mut t, FILES);
+    t.click(x, y);
     assert!(t.app.visibility().files);
     assert_eq!(t.app.focus(), Focus::Files);
 }
@@ -109,13 +108,8 @@ fn status_bar_brings_back_a_hidden_panel() {
 fn status_bar_hides_a_visible_panel() {
     let mut t = TestApp::with_buttons();
     assert_eq!(t.app.focus(), Focus::Editor);
-    let label = format!(
-        "[{} {}",
-        first_char(tr(Msg::DbTreeTitle)),
-        tr(Msg::DbTreeTitle)
-    );
-    let (x, y) = on_status(&mut t, &label);
-    t.click(x + 1, y);
+    let (x, y) = on_status(&mut t, DATABASES);
+    t.click(x, y);
     assert!(!t.app.visibility().databases);
     assert_eq!(t.app.focus(), Focus::Editor);
 }
@@ -123,54 +117,50 @@ fn status_bar_hides_a_visible_panel() {
 #[test]
 fn palette_and_help_buttons() {
     let mut t = TestApp::with_buttons();
-    let (x, y) = on_status(&mut t, &format!("[≡ {}", tr(Msg::BtnPalette)));
-    t.click(x + 1, y);
+    let (x, y) = on_status(&mut t, "≡");
+    t.click(x, y);
     assert!(matches!(t.app.modal(), Some(Modal::Palette(_))));
     t.plain(KeyCode::Esc);
-    let (x, y) = on_status(&mut t, &format!("[? {}", tr(Msg::BtnHelp)));
-    t.click(x + 1, y);
+    let (x, y) = on_status(&mut t, "?");
+    t.click(x, y);
     assert!(matches!(t.app.modal(), Some(Modal::Help { .. })));
 }
 
 #[test]
 fn release_elsewhere_does_nothing() {
     let mut t = TestApp::with_buttons();
-    let (x, y) = on_status(&mut t, &files_btn());
-    t.drag((x + 1, y), (x + 1, y - 3));
+    let (x, y) = on_status(&mut t, FILES);
+    t.drag((x, y), (x, y - 3));
     assert!(t.app.visibility().files);
 }
 
 #[test]
 fn double_click_on_a_button_is_one_click() {
     let mut t = TestApp::with_buttons();
-    let (x, y) = on_status(&mut t, &format!("[M {}", tr(Msg::BtnMax)));
-    t.double_click(x + 1, y);
+    let (x, y) = on_status(&mut t, MAX);
+    t.double_click(x, y);
     assert!(t.app.visibility().fullscreen);
     // A triple click too.
     let mut t = TestApp::with_buttons();
-    let (x, y) = on_status(&mut t, &format!("[M {}", tr(Msg::BtnMax)));
-    t.triple_click(x + 1, y);
+    let (x, y) = on_status(&mut t, MAX);
+    t.triple_click(x, y);
     assert!(t.app.visibility().fullscreen);
 }
 
 #[test]
 fn release_needs_the_same_button() {
     let mut t = TestApp::with_buttons();
-    let label = format!(
-        "[{} {}",
-        first_char(tr(Msg::DbTreeTitle)),
-        tr(Msg::DbTreeTitle)
-    );
-    let (fx, y) = on_status(&mut t, &files_btn());
-    let (dx, _) = on_status(&mut t, &label);
-    t.drag((fx + 1, y), (dx + 1, y));
+    let (fx, y) = on_status(&mut t, FILES);
+    let (dx, _) = on_status(&mut t, DATABASES);
+    t.drag((fx, y), (dx, y));
     assert!(t.app.visibility().files && t.app.visibility().databases);
 }
 
 #[test]
 fn buttons_off_status_bar_is_unchanged() {
     let mut t = TestApp::new();
-    assert!(!status_row(&mut t).contains('['));
+    let row = status_row(&mut t);
+    assert!(!row.contains('[') && !row.contains(FILES), "{row}");
 }
 
 #[test]
@@ -178,8 +168,8 @@ fn vim_click_clears_a_pending_count() {
     let mut t = TestApp::vim_with_buttons();
     t.plain(KeyCode::Char('3'));
     assert!(status_row(&mut t).contains(" 3"), "{}", status_row(&mut t));
-    let (x, y) = on_status(&mut t, &format!("[M {}", tr(Msg::BtnMax)));
-    t.click(x + 1, y);
+    let (x, y) = on_status(&mut t, MAX);
+    t.click(x, y);
     assert!(!status_row(&mut t).contains(" 3"), "{}", status_row(&mut t));
 }
 
@@ -1320,10 +1310,9 @@ fn full_screen_app() -> TestApp {
     t
 }
 
-/// Blanks the run time in the result title (` · 3 ms `), which varies per
-/// run: the title keeps its space and the dashes take the time's place,
-/// so the row is the same whatever the time (always in ms, any number of
-/// digits).
+/// Blanks the run time in the status bar's summary (` · 3 ms `), which
+/// varies per run: blanks take the time's place, so the row is the same
+/// whatever the time (always in ms, any number of digits).
 fn without_timing(screen: &str) -> String {
     screen
         .lines()
@@ -1333,7 +1322,7 @@ fn without_timing(screen: &str) -> String {
             {
                 let pad = line[a..b + " ms".len()].chars().count();
                 let rest = &line[b + " ms ".len()..];
-                format!("{} {}{}", &line[..a], "─".repeat(pad), rest)
+                format!("{} {}{}", &line[..a], " ".repeat(pad), rest)
             }
             _ => line.to_string(),
         })
@@ -1344,14 +1333,14 @@ fn without_timing(screen: &str) -> String {
 #[test]
 fn without_timing_ignores_the_time() {
     let line = |ms: &str| {
-        let title = format!("╭ Result — 2 linhas · {ms} ms ");
-        let fill = 40 - title.chars().count();
-        format!("{title}{}╮", "─".repeat(fill))
+        let summary = format!(" ✓ 2 linhas · {ms} ms ");
+        let fill = 40 - summary.chars().count();
+        format!("{summary}{}≡ ?", " ".repeat(fill))
     };
     assert_eq!(without_timing(&line("3")), without_timing(&line("12345")));
     assert_eq!(
         without_timing(&line("3")),
-        format!("╭ Result — 2 linhas {}╮", "─".repeat(20))
+        format!(" ✓ 2 linhas {}≡ ?", " ".repeat(28))
     );
 }
 
@@ -1664,16 +1653,8 @@ fn status_message_keeps_its_room_80x24() {
     // The whole message, as without buttons.
     assert!(off_line.contains(&msg), "{off_line}");
     assert!(on_line.contains(&msg), "on:  {on_line}\noff: {off_line}");
-    // The right group collapses to its icons; the panel toggles stay.
-    assert!(on_line.trim_end().ends_with("[≡][?]"), "{on_line}");
-    assert!(on_line.starts_with(" [A][B][R][S][I][M] "), "{on_line}");
-    // Without a message the right group has its labels again.
-    on.plain(KeyCode::Esc);
-    let line = on.screen_sized(80, 24).lines().last().unwrap().to_string();
-    assert!(
-        line.contains(&format!("[≡ {}", tr(Msg::BtnPalette))),
-        "{line}"
-    );
+    // Every icon stays, at the end.
+    assert!(on_line.ends_with("▤ ⛁ ▦ ▭ ✦  ⤢  ≡ ? "), "{on_line}");
 }
 
 // ---- Final review: controls that can act are not dim ----

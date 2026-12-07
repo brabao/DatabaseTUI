@@ -59,6 +59,9 @@ pub enum Tone {
     Ok,
     /// An action that undoes (the agent's Rollback).
     Warning,
+    /// A panel's show/hide toggle: lit (accent, bold) while the panel
+    /// shows, dim while it is hidden.
+    Toggle,
 }
 
 /// How much of each button is shown.
@@ -265,6 +268,7 @@ impl ButtonBar<'_> {
             Tone::Danger => self.theme.error,
             Tone::Ok => self.theme.ok,
             Tone::Warning => self.theme.warning,
+            Tone::Toggle => self.theme.accent,
             Tone::Normal if b.active => self.theme.accent,
             Tone::Normal => self.theme.text,
         });

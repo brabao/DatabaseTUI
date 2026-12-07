@@ -27,7 +27,7 @@ expression: screen
 │                        ╰ Enter salvar · Ctrl+D apagar a chave salva · Esc cancelar ─────────╯                        │
 │                        │╰────────────────────────────────────────────────────────────────────────────────────────────╯
 │                        │╭─────────────────────────────────────────────────────────────────────── Result │ Saída │ IA ╮
-│                        ││fixture · claude-opus-5-5                                                    modo: ● Leitura│
+│                        ││claude-opus-5-5                                                              modo: ● Leitura│
 │                        ││Sem chave de API para a IA: tecle Enter para digitar uma ou defina ANTHROPIC_API_KEY        │
 │                        ││                                                                                            │
 │                        ││                                                                                            │
@@ -41,4 +41,4 @@ expression: screen
 │                        ││────────────────────────────────────────────────────────────────────────────────────────────│
 │                        ││>                                                                                           │
 ╰────────────────────────╯╰────────────────────────────────────────────────────────────────────────────────────────────╯
- F12 / ? Ajuda  Ctrl+Q Sair  F5 / Ctrl+Enter Executar  F6 Escolher conexão  Ctrl+T Novo console
+ F12 / ? Ajuda   Ctrl+Q Sair   F5 / Ctrl+Enter Executar   F6 Escolher conexão   Ctrl+T Novo console

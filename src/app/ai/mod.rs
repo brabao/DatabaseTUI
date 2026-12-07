@@ -907,11 +907,6 @@ impl App {
     pub(super) fn ai_panel<'a>(&'a self, focused: bool, theme: &'a Theme) -> AiPanel<'a> {
         let tab = self.tabs.active();
         let conv = self.ai.convs.get(&tab.id);
-        let connection = tab
-            .connection_id
-            .as_deref()
-            .and_then(|id| self.store.get(id))
-            .map(|c| c.name.as_str());
         let model = match conv.filter(|c| !c.label.is_empty()) {
             Some(c) => c.label.as_str(),
             None => self
@@ -924,13 +919,8 @@ impl App {
         };
         AiPanel {
             conv: conv.map(|c| &c.conv),
-            connection,
-            database: tab.database.as_deref(),
             model,
-            tx: conv
-                .and_then(|c| c.session.as_ref())
-                .filter(|s| s.tx_open())
-                .map(|s| s.writes),
+            show_mode: !self.buttons_on(),
             waiting_confirm: conv.is_some_and(|c| c.confirm.is_some()),
             blocker: self.ai_blocker(),
             input: &self.ai.input.text,

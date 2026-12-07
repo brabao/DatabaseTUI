@@ -41,4 +41,4 @@ expression: "t.screen_sized(120, 40)"
 │                        ││                                                                                            │
 │                        ││                                                                                            │
 ╰────────────────────────╯╰────────────────────────────────────────────────────────────────────────────────────────────╯
- [A Arquivos][B Bancos][R Result][S Saída][I IA][M Max] F12 / ? Ajuda  Ctrl+Q Sair  F5 …[≡ Comandos Ctrl+P][? Ajuda F12]
+ F5 / Ctrl+Enter Executar   F6 Escolher conexão   Ctrl+T Novo console                                 ▤ ⛁ ▦ ▭ ✦  ⤢  ≡ ?

@@ -7,12 +7,15 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use databasetui::ai::testing::{text, FakeFactory, FakeProvider, FakeStep};
 use databasetui::app::keys::Action;
 use databasetui::app::layout::{BottomTab, Focus};
-use databasetui::db::testing::{register_fake, FakeBehaviour};
+use databasetui::db::testing::{register_fake, FakeBehaviour, FakeConnect, FakeExec};
 use databasetui::db::types::DriverKind;
-use databasetui::i18n::{tr, Msg};
+use databasetui::db::types::Value;
+use databasetui::i18n::{tr, trf, Msg};
 use databasetui::ui::button_bar::ButtonId;
 use databasetui::ui::hit::Target;
 use databasetui::ui::modal::Modal;
+use databasetui::ui::tabs_bar::SPINNER;
+use databasetui::ui::Theme;
 use std::sync::Arc;
 
 use common::app::{TestApp, TIMEOUT};
@@ -95,8 +98,13 @@ fn result_search_adds_arrows_next_to_find() {
 
 /// A Postgres fake `name` with the fixture connection `f1`, picked.
 fn fake_pg_app(name: &str) -> TestApp {
+    fake_pg_app_with(name, |b| b)
+}
+
+/// [`fake_pg_app`] with the fake server set up by `tweak`.
+fn fake_pg_app_with(name: &str, tweak: impl FnOnce(FakeBehaviour) -> FakeBehaviour) -> TestApp {
     let host = format!("fake://{name}");
-    register_fake(DriverKind::Postgres, FakeBehaviour::new(&host));
+    register_fake(DriverKind::Postgres, tweak(FakeBehaviour::new(&host)));
     let toml = format!(
         "[[connection]]\nid = \"f1\"\nname = \"fake\"\nkind = \"postgres\"\nhost = \"{host}\"\n\
          port = 5432\nuser = \"u\"\ndatabase = \"app\"\npassword = \"none\"\n"
@@ -530,4 +538,201 @@ fn tab_label_has_no_connection() {
     let tabs = t.screen().lines().next().unwrap().to_string();
     assert!(!tabs.contains("[fixture"), "{tabs}");
     assert!(tabs.contains("console-1"), "{tabs}");
+}
+
+// ---- Task 6: the status bar ----
+
+/// The status bar's cell under the first `needle` on it.
+fn status_cell(t: &mut TestApp, needle: &str) -> ratatui::buffer::Cell {
+    let line = t.status_line();
+    let at = line
+        .find(needle)
+        .unwrap_or_else(|| panic!("no {needle} in {line:?}"));
+    let x = line[..at].chars().count() as u16;
+    let buf = frame(t);
+    buf[(x, buf.area.height - 1)].clone()
+}
+
+/// "✓ 2 rows" in the test locale.
+fn ok_rows(n: usize) -> String {
+    format!("✓ {}", trf(Msg::ResultTitle, &[("n", &n), ("more", &"")]))
+}
+
+#[test]
+fn status_left_priority() {
+    let mut t = fake_pg_app_with("icons_status_priority", |b| {
+        b.respond(
+            "select 1",
+            FakeExec::Rows {
+                columns: vec!["a".into()],
+                rows: vec![vec![Value::Int(1)]],
+            },
+        )
+        .respond("select 2", FakeExec::UntilCancelled)
+    });
+    // Nothing ran yet: the hint.
+    let s = t.status_line();
+    assert!(s.contains(tr(Msg::KeyRun)), "{s}");
+    // A run: its summary.
+    t.type_str("select 1");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the result", TIMEOUT, |a| {
+        a.tabs().active().running.is_none() && TestApp::result_rows(a) == 1
+    });
+    let s = t.status_line();
+    assert!(s.contains(&format!("{} · ", ok_rows(1))), "{s}");
+    assert!(!s.contains(tr(Msg::KeyRun)), "{s}");
+    // Running beats the summary: the spinner, the time.
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.type_str("select 2");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the run", TIMEOUT, |a| a.tabs().active().running.is_some());
+    let s = t.status_line();
+    assert!(
+        s.contains(&format!("{} 0 s", tr(Msg::ResultRunning))),
+        "{s}"
+    );
+    assert!(SPINNER.iter().any(|g| s.contains(&format!("{g} "))), "{s}");
+    assert!(!s.contains('✓'), "{s}");
+    // A message beats running.
+    t.plain(KeyCode::F(7));
+    let (msg, _) = t.app.status_message().expect("a message");
+    let msg = msg.to_string();
+    let s = t.status_line();
+    assert!(s.contains(&msg), "{s}");
+    assert!(!s.contains(tr(Msg::ResultRunning)), "{s}");
+    t.plain(KeyCode::F(9));
+    t.pump_until("the stop", TIMEOUT, |a| a.tabs().active().running.is_none());
+}
+
+#[test]
+fn connecting_shows_in_the_warning_color() {
+    let mut t = fake_pg_app_with("icons_status_connecting", |b| b.connect(FakeConnect::Hang));
+    t.type_str("select 1");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the attempt", TIMEOUT, |a| a.tabs().active().connecting);
+    let want = trf(Msg::ConnectingHint, &[("key", &"F9")]);
+    let s = t.status_line();
+    assert!(s.contains(&want), "{s}");
+    let cell = status_cell(&mut t, &want);
+    assert_eq!(cell.fg, t.app.theme().warning);
+    t.plain(KeyCode::F(9));
+}
+
+#[test]
+fn vim_badge_comes_first() {
+    let mut t = TestApp::vim_with_buttons();
+    let s = t.status_line();
+    assert!(s.starts_with(&format!(" {} ", tr(Msg::VimNormal))), "{s}");
+}
+
+#[test]
+fn summary_survives_a_key_message_does_not() {
+    let mut t = TestApp::with_buttons();
+    run_query(&mut t, "select name from customers order by id;");
+    t.pump_until("the end", TIMEOUT, |a| a.tabs().active().running.is_none());
+    let s = t.status_line();
+    assert!(s.contains(&ok_rows(2)), "{s}");
+    // F7 with no transaction: a message covers the summary...
+    t.plain(KeyCode::F(7));
+    let s = t.status_line();
+    assert!(s.contains(tr(Msg::NoTransaction)), "{s}");
+    assert!(!s.contains(&ok_rows(2)), "{s}");
+    // ...until the next key.
+    t.plain(KeyCode::Left);
+    let s = t.status_line();
+    assert!(s.contains(&ok_rows(2)), "{s}");
+}
+
+#[test]
+fn switching_tabs_switches_summary() {
+    let mut t = TestApp::with_buttons();
+    run_query(&mut t, "select name from customers order by id;");
+    t.pump_until("the end", TIMEOUT, |a| a.tabs().active().running.is_none());
+    t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    let s = t.status_line();
+    assert!(!s.contains('✓'), "{s}");
+    assert!(s.contains(tr(Msg::KeyRun)), "{s}");
+    t.key(KeyCode::PageUp, KeyModifiers::CONTROL);
+    let s = t.status_line();
+    assert!(s.contains(&ok_rows(2)), "{s}");
+}
+
+#[test]
+fn left_side_truncates_with_ellipsis_at_80_columns() {
+    let mut t = TestApp::with_buttons();
+    let screen = t.screen_sized(80, 24);
+    let s = screen.lines().last().unwrap();
+    assert!(s.ends_with("▤ ⛁ ▦ ▭ ✦  ⤢  ≡ ? "), "{s:?}");
+    let left = s.trim_end_matches("▤ ⛁ ▦ ▭ ✦  ⤢  ≡ ? ");
+    assert!(left.trim_end().ends_with('…'), "{s:?}");
+}
+
+#[test]
+fn hint_drops_help_and_quit_with_buttons_on() {
+    let mut t = TestApp::with_buttons();
+    let s = t.status_line();
+    assert!(!s.contains(tr(Msg::KeyHelp)), "{s}");
+    assert!(!s.contains(tr(Msg::KeyQuit)), "{s}");
+    assert!(
+        s.contains(&format!(" F5 / Ctrl+Enter {}", tr(Msg::KeyRun))),
+        "{s}"
+    );
+    // The key in the text color, the name dim.
+    let theme = Theme::default();
+    let key = status_cell(&mut t, "F5");
+    assert_eq!(key.fg, theme.text);
+    let name = status_cell(&mut t, tr(Msg::KeyRun));
+    assert_eq!(name.fg, theme.dim);
+}
+
+#[test]
+fn buttons_off_keeps_mode_help_and_dock_name() {
+    let mut t = TestApp::new();
+    let s = t.status_line();
+    assert!(s.contains(tr(Msg::KeyHelp)), "{s}");
+    assert!(!s.contains('▤'), "{s}");
+    // The AI header keeps the mode, which has no button here.
+    let fake = FakeProvider::new(vec![FakeStep::Reply(text("oi"))]);
+    t.app.set_provider_factory(Arc::new(FakeFactory(fake)));
+    t.app.set_ai_env_key(Some("test-key".into()));
+    t.pick_connection();
+    t.key(KeyCode::Char('5'), KeyModifiers::ALT);
+    let mode = format!("{}: ●", tr(Msg::AiModeLabel));
+    let screen = t.screen();
+    assert!(screen.contains(&mode), "{screen}");
+}
+
+#[test]
+fn ai_header_shows_only_provider_and_model_with_buttons() {
+    let mut t = TestApp::with_buttons();
+    let fake = FakeProvider::new(vec![FakeStep::Reply(text("oi"))]);
+    t.app.set_provider_factory(Arc::new(FakeFactory(fake)));
+    t.app.set_ai_env_key(Some("test-key".into()));
+    t.pick_connection();
+    t.key(KeyCode::Char('5'), KeyModifiers::ALT);
+    let screen = t.screen();
+    assert!(!screen.contains(tr(Msg::AiModeLabel)), "{screen}");
+}
+
+#[test]
+fn status_right_icons_lit_for_shown_panels() {
+    let mut t = TestApp::with_buttons();
+    let theme = Theme::default();
+    let s = t.status_line();
+    assert!(s.ends_with("▤ ⛁ ▦ ▭ ✦  ⤢  ≡ ? "), "{s:?}");
+    // Files and Result show; Output does not.
+    let files = status_cell(&mut t, "▤");
+    assert_eq!(files.fg, theme.accent);
+    let result = status_cell(&mut t, "▦");
+    assert_eq!(result.fg, theme.accent);
+    let output = status_cell(&mut t, "▭");
+    assert_eq!(output.fg, theme.dim);
+    // Clicking Files hides it: its icon goes dim.
+    let line = t.status_line();
+    let x = line[..line.find('▤').unwrap()].chars().count() as u16;
+    t.click(x, 39);
+    assert!(!t.app.visibility().is_visible(Focus::Files));
+    let files = status_cell(&mut t, "▤");
+    assert_eq!(files.fg, theme.dim);
 }
