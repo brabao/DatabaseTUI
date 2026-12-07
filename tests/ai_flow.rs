@@ -1891,3 +1891,158 @@ fn blank_key_is_refused_in_the_dialog() {
     assert!(modal_is_key(&t.app));
     assert!(t.screen().contains(tr(Msg::AiKeyEmpty)));
 }
+
+// ---- The prompt's context (task 14) ----
+
+/// Like [`fake_ai_app`] on a fake Postgres 18.1 whose `public` schema has
+/// `tables`, with the completion metadata loaded.
+fn context_app(tables: &[&str], hold: Option<Arc<Notify>>) -> (TestApp, Arc<FakeProvider>) {
+    let names: Vec<String> = tables.iter().map(|s| (*s).to_string()).collect();
+    let name = format!("ai_context_{}_{}", tables.len(), hold.is_some());
+    let (t, fake, _server) = fake_ai_app(
+        &name,
+        |b| {
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let b = b
+                .version(Product::Postgres, "18.1")
+                .schemas(&["public"])
+                .search_path(&["public"])
+                .databases(&["app", "other"])
+                .tables("public", &refs);
+            match hold {
+                Some(h) => b.meta_hold(h),
+                None => b,
+            }
+        },
+        vec![
+            FakeStep::Reply(text("um")),
+            FakeStep::Reply(text("dois")),
+            FakeStep::Reply(text("tres")),
+        ],
+        |_| {},
+    );
+    (t, fake)
+}
+
+/// Waits for the completion metadata of the fake's `public` schema.
+fn wait_catalog(t: &mut TestApp) {
+    let key = databasetui::metadata::MetaKey::new("f1", Some("app"));
+    t.pump_until("the catalog", TIMEOUT, |a| {
+        a.metadata().search_path(&key).is_some() && a.metadata().tables(&key, "public").is_some()
+    });
+}
+
+fn system_of(fake: &FakeProvider, i: usize) -> String {
+    fake.requests()[i].system.clone()
+}
+
+#[test]
+fn prompt_context_comes_from_the_connection() {
+    let (mut t, fake) = context_app(&["orders"], None);
+    wait_catalog(&mut t);
+    ask(&mut t, "oi");
+    t.pump_until("the answer", TIMEOUT, done);
+    let system = system_of(&fake, 0);
+    assert!(system.contains("PostgreSQL 18.1"), "{system}");
+    assert!(system.contains("Current database: app"), "{system}");
+    assert!(system.contains("Schema search path: public"), "{system}");
+}
+
+#[test]
+fn system_prompt_is_stable_across_questions() {
+    // The first question comes while the metadata is still on its way; the
+    // second one after it arrived: the prompt stays as it was.
+    let hold = Arc::new(Notify::new());
+    let (mut t, fake) = context_app(&["orders"], Some(hold.clone()));
+    ask(&mut t, "primeira");
+    t.pump_until("the first answer", TIMEOUT, done);
+    let h = hold.clone();
+    t.pump_until("the catalog", TIMEOUT, move |a| {
+        h.notify_one();
+        let key = databasetui::metadata::MetaKey::new("f1", Some("app"));
+        a.metadata().tables(&key, "public").is_some()
+    });
+    ask(&mut t, "segunda");
+    t.pump_until("the second answer", TIMEOUT, |a| {
+        a.ai_conversation().is_some_and(|c| c.turns.len() == 4)
+    });
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].system, reqs[1].system);
+    assert!(reqs[0].system.contains("list_tables"));
+    // A new conversation takes what is known by then.
+    t.key(KeyCode::Char('n'), KeyModifiers::CONTROL);
+    ask(&mut t, "terceira");
+    t.pump_until("the third answer", TIMEOUT, done);
+    let third = system_of(&fake, 2);
+    assert_ne!(third, reqs[0].system);
+    assert!(third.contains("- public.orders"), "{third}");
+}
+
+#[test]
+fn small_catalogs_are_listed_in_the_prompt() {
+    let (mut t, fake) = context_app(&["orders", "items"], None);
+    wait_catalog(&mut t);
+    ask(&mut t, "oi");
+    t.pump_until("the answer", TIMEOUT, done);
+    let system = system_of(&fake, 0);
+    assert!(
+        system.contains("- public.items\n- public.orders\n"),
+        "{system}"
+    );
+    assert!(!system.contains("call list_tables"), "{system}");
+}
+
+#[test]
+fn large_catalogs_are_not() {
+    let names: Vec<String> = (0..201).map(|i| format!("t{i:03}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (mut t, fake) = context_app(&refs, None);
+    wait_catalog(&mut t);
+    ask(&mut t, "oi");
+    t.pump_until("the answer", TIMEOUT, done);
+    let system = system_of(&fake, 0);
+    assert!(!system.contains("- public.t000"), "{system}");
+    assert!(system.contains("call list_tables"), "{system}");
+    // The limit is inclusive.
+    let (mut t, fake) = context_app(&refs[..200], None);
+    wait_catalog(&mut t);
+    ask(&mut t, "oi");
+    t.pump_until("the answer", TIMEOUT, done);
+    assert!(system_of(&fake, 0).contains("- public.t199"));
+}
+
+#[test]
+fn changing_the_database_tells_the_model() {
+    let (mut t, fake) = context_app(&["orders"], None);
+    wait_catalog(&mut t);
+    ask(&mut t, "primeira");
+    t.pump_until("the first answer", TIMEOUT, done);
+    t.plain(KeyCode::F(6));
+    t.plain(KeyCode::Enter);
+    t.pump_until("the databases", TIMEOUT, |a| {
+        matches!(
+            a.modal(),
+            Some(Modal::DatabasePicker { items: Some(_), .. })
+        )
+    });
+    t.plain(KeyCode::Down);
+    t.plain(KeyCode::Enter);
+    assert_eq!(t.app.tabs().active().database.as_deref(), Some("other"));
+    // The AI tab is still shown but the editor has the focus: Alt+5 twice
+    // (hide, show) puts it back on the AI input.
+    alt5(&mut t);
+    alt5(&mut t);
+    ask(&mut t, "segunda");
+    t.pump_until("the second answer", TIMEOUT, |a| {
+        a.ai_conversation().is_some_and(|c| c.turns.len() == 5)
+    });
+    let reqs = fake.requests();
+    assert_eq!(reqs[0].system, reqs[1].system);
+    assert!(
+        matches!(&reqs[1].turns[2..],
+        [Turn::User(_), Turn::System(s)] if s.contains("other")),
+        "{:?}",
+        reqs[1].turns
+    );
+}

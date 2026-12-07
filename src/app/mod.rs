@@ -60,6 +60,7 @@ use crate::clipboard::{Clipboard, ClipboardMode, CopyResult, PasteTarget};
 use crate::config::connections::ConnectionStore;
 use crate::config::file_connections::FileConnections;
 use crate::config::settings::{CompletionSettings, FormatSettings, Keymap, Settings};
+use crate::db::types::ServerVersion;
 use crate::db::worker::{RunKind, SessionEvent, SessionId};
 use crate::db::ConnectContext;
 use crate::editor::vim::VimShared;
@@ -172,6 +173,9 @@ pub struct App {
     file_conns_readonly: bool,
     tree: DbTree,
     cache: MetadataCache,
+    /// The server product and version each connection last reported in
+    /// `Connected` (from any of its sessions); the AI prompt names them.
+    server_versions: HashMap<String, ServerVersion>,
     /// Metadata worker per connection, or per database of a connection
     /// with a database level (separate from the tabs' workers).
     meta: HashMap<MetaKey, dbpanel::MetaWorker>,
@@ -453,6 +457,7 @@ impl App {
             file_conns_readonly,
             tree,
             cache: MetadataCache::default(),
+            server_versions: HashMap::new(),
             meta: HashMap::new(),
             meta_unanswered: HashMap::new(),
             completion_loads: HashMap::new(),
