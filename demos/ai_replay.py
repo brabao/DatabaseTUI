@@ -154,6 +154,26 @@ def fill(value, captures):
     return value
 
 
+def tokens(size):
+    """An estimate of the tokens of `size` characters (about four per token).
+
+    The token line under each answer shows these: no model counted them, so
+    they are estimated from what was really sent and streamed.
+    """
+    return max(1, size // 4)
+
+
+def output_size(content):
+    """The characters a reply streams: its texts and its tool inputs."""
+    size = 0
+    for block in content:
+        if block["type"] in ("text", "thinking"):
+            size += len(block["text"])
+        elif block["type"] == "tool_use":
+            size += len(json.dumps(block["input"]))
+    return size
+
+
 def chunks(text):
     """`text` in pieces of CHUNK characters (never split inside a character)."""
     return [text[i : i + CHUNK] for i in range(0, len(text), CHUNK)] or [""]
@@ -168,8 +188,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         replay = self.server.replay
         length = int(self.headers.get("content-length", 0))
+        raw = self.rfile.read(length)
         try:
-            request = json.loads(self.rfile.read(length) or b"{}")
+            request = json.loads(raw or b"{}")
         except ValueError:
             request = {}
         if self.path.rstrip("/") != "/v1/messages":
@@ -184,7 +205,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("cache-control", "no-cache")
         self.send_header("connection", "close")
         self.end_headers()
-        self.stream(content, replay)
+        self.stream(content, replay, len(raw))
         self.close_connection = True
 
     def fail(self, status, message):
@@ -202,7 +223,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(f"event: {payload['type']}\ndata: {data}\n\n".encode("utf-8"))
         self.wfile.flush()
 
-    def stream(self, content, replay):
+    def stream(self, content, replay, request_size):
         self.event(
             {
                 "type": "message_start",
@@ -213,7 +234,7 @@ class Handler(BaseHTTPRequestHandler):
                     "content": [],
                     "model": "claude-opus-5-5",
                     "stop_reason": None,
-                    "usage": {"input_tokens": 1, "output_tokens": 1},
+                    "usage": {"input_tokens": tokens(request_size), "output_tokens": 1},
                 },
             }
         )
@@ -276,7 +297,7 @@ class Handler(BaseHTTPRequestHandler):
             {
                 "type": "message_delta",
                 "delta": {"stop_reason": stop, "stop_sequence": None},
-                "usage": {"output_tokens": 1},
+                "usage": {"output_tokens": tokens(output_size(content))},
             }
         )
         self.event({"type": "message_stop"})
