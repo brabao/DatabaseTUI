@@ -1,6 +1,7 @@
 //! Terminal UI building blocks shared by the screens.
 
 pub mod ai_panel;
+pub mod button_bar;
 pub mod cmdline;
 pub mod completion_popup;
 pub mod db_tree;
