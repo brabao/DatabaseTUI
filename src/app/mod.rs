@@ -840,6 +840,12 @@ impl App {
         &self.sizes
     }
 
+    /// What the last frame drew for the mouse to find (tests look up the
+    /// buttons there).
+    pub fn hits(&self) -> &crate::ui::hit::HitMap {
+        &self.hits
+    }
+
     /// Which panels are shown.
     pub fn visibility(&self) -> &Visibility {
         &self.vis

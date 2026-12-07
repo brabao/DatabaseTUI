@@ -7,12 +7,14 @@ use ratatui::widgets::{Block, BorderType, Borders};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
+use super::keys::Action;
 use super::layout::{compute, render_too_small, BottomTab, Divider, Focus, Rects};
 use super::App;
 use crate::config::settings::Keymap;
 use crate::editor::view::scrolled_top;
 use crate::editor::EditorView;
 use crate::i18n::{tr, Msg};
+use crate::ui::button_bar::ButtonId;
 use crate::ui::cmdline::CmdLine;
 use crate::ui::completion_popup::{popup_rect, CompletionPopup};
 use crate::ui::db_tree::DbTreePanel;
@@ -28,17 +30,43 @@ use crate::ui::tabs_bar::{
 };
 use crate::ui::theme::Theme;
 
+/// The editor header's spans and its clickable parts: first column (from
+/// the header's start), width and button.
+type HeaderParts = (Vec<Span<'static>>, Vec<(u16, u16, ButtonId)>);
+
 impl App {
     /// The editor's header (plan decisions 2 and 3): the active tab's
     /// `[connection/database]`, after a `●` on a production connection,
-    /// and its transaction indicator. `None` without a connection.
+    /// and its transaction indicator. Without a connection: nothing, or
+    /// `[Choose connection]` when the buttons are on.
     fn editor_header(&self) -> Option<Line<'static>> {
+        self.editor_header_parts()
+            .map(|(spans, _)| Line::from(spans))
+    }
+
+    /// The header's spans and, for each clickable one, its first column
+    /// (counted from the start of the header), its width and its button.
+    fn editor_header_parts(&self) -> Option<HeaderParts> {
         let theme = &self.theme;
         let tab = self.tabs.active();
+        let width = |s: &str| u16::try_from(UnicodeWidthStr::width(s)).unwrap_or(u16::MAX);
         let conn = tab
             .connection_id
             .as_deref()
-            .and_then(|id| self.store.get(id))?;
+            .and_then(|id| self.store.get(id));
+        let Some(conn) = conn else {
+            if !self.buttons_on() {
+                return None;
+            }
+            let text = format!("[{}]", tr(Msg::BtnChooseConnection));
+            let hit = (1, width(&text), ButtonId::Action(Action::ChooseConnection));
+            let spans = vec![
+                Span::raw(" "),
+                Span::styled(text, Style::default().fg(theme.dim)),
+                Span::raw(" "),
+            ];
+            return Some((spans, vec![hit]));
+        };
         let style = if conn.production {
             Style::default()
                 .fg(theme.production)
@@ -47,20 +75,42 @@ impl App {
             Style::default().fg(theme.dim)
         };
         let mut spans = vec![Span::raw(" ")];
+        let mut at = 1;
+        let mut hits = Vec::new();
         if conn.production {
             spans.push(Span::styled(PRODUCTION, style));
+            at += width(PRODUCTION);
         }
-        spans.push(Span::styled(
-            format!("[{}]", conn_db_text(&conn.name, tab.database.as_deref())),
-            style,
-        ));
+        let text = format!("[{}]", conn_db_text(&conn.name, tab.database.as_deref()));
+        let w = width(&text);
+        hits.push((at, w, ButtonId::Action(Action::ChooseConnection)));
+        at += w;
+        spans.push(Span::styled(text, style));
         let shown = tab.shown_tx();
         if let Some(tx) = tx_indicator(shown, tab.tx_mode) {
             spans.push(Span::raw(" "));
+            hits.push((at + 1, width(tx), ButtonId::Action(Action::ToggleTxMode)));
             spans.push(Span::styled(tx, tx_indicator_style(shown, theme)));
         }
         spans.push(Span::raw(" "));
-        Some(Line::from(spans))
+        Some((spans, hits))
+    }
+
+    /// The clickable parts of the editor's header, as rectangles on the
+    /// editor's top border (cut where the border's corner begins).
+    pub(super) fn editor_header_hits(&self, editor: Rect) -> Vec<(Rect, ButtonId)> {
+        let Some((_, parts)) = self.editor_header_parts() else {
+            return Vec::new();
+        };
+        let right = editor.right().saturating_sub(1);
+        parts
+            .into_iter()
+            .filter_map(|(at, w, id)| {
+                let x = editor.x.saturating_add(1).saturating_add(at);
+                let w = w.min(right.saturating_sub(x));
+                (w > 0).then_some((Rect::new(x, editor.y, w, 1), id))
+            })
+            .collect()
     }
 
     /// Draws the UI (or only the "terminal too small" warning).

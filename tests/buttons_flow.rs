@@ -3,10 +3,13 @@
 mod common;
 
 use crossterm::event::{KeyCode, KeyModifiers};
+use databasetui::app::keys::Action;
 use databasetui::app::layout::Focus;
 use databasetui::config::connections::ConnectionStore;
-use databasetui::db::types::TxState;
+use databasetui::db::types::{TxMode, TxState};
 use databasetui::i18n::{tr, Msg};
+use databasetui::ui::button_bar::ButtonId;
+use databasetui::ui::hit::Target;
 use databasetui::ui::modal::Modal;
 use databasetui::ui::statusbar::MessageLevel;
 
@@ -225,4 +228,224 @@ fn dialog_button_needs_the_same_release() {
     let (x, y) = t.find_on_screen(&format!("[{}", tr(Msg::BtnConfirm)));
     t.drag((x + 1, y), (x + 1, y - 2));
     assert!(matches!(t.app.modal(), Some(Modal::Confirm { .. })));
+}
+
+const LONG_QUERY: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c \
+     WHERE x < 1000000000) SELECT count(*) FROM c";
+
+/// The button of `action` on the editor, if the last frame registered it.
+fn editor_hit(t: &TestApp, action: Action) -> Option<ratatui::layout::Rect> {
+    t.app.hits().rect_of(Target::Button {
+        id: ButtonId::Action(action),
+        panel: Some(Focus::Editor),
+    })
+}
+
+/// The cell of `needle` on screen row `y`.
+fn on_row(t: &mut TestApp, needle: &str, y: u16) -> (u16, u16) {
+    let screen = t.screen();
+    let line = screen.lines().nth(usize::from(y)).unwrap_or_default();
+    let byte = line
+        .find(needle)
+        .unwrap_or_else(|| panic!("{needle:?} is not on row {y}:\n{screen}"));
+    (u16::try_from(line[..byte].chars().count()).unwrap(), y)
+}
+
+fn editor_bottom(t: &TestApp) -> u16 {
+    let r = databasetui::app::layout::compute(
+        ratatui::layout::Rect::new(0, 0, 120, 40),
+        t.app.visibility(),
+        t.app.panel_sizes(),
+    );
+    r.editor.bottom() - 1
+}
+
+#[test]
+fn run_button_runs() {
+    let mut t = TestApp::with_buttons();
+    t.pick_connection();
+    t.type_str("select 1");
+    let (x, y) = t.find_on_screen("[▶");
+    assert_eq!(y, editor_bottom(&t));
+    t.click(x + 1, y);
+    t.pump_until("the result", TIMEOUT, |a| TestApp::result_rows(a) == 1);
+}
+
+#[test]
+fn stop_button_is_dim_until_running() {
+    let mut t = TestApp::with_buttons();
+    t.pick_connection();
+    t.screen();
+    assert!(editor_hit(&t, Action::Cancel).is_none());
+    assert!(editor_hit(&t, Action::Run).is_some());
+    t.type_str(LONG_QUERY);
+    t.plain(KeyCode::F(5));
+    t.pump_until("running", TIMEOUT, |a| a.tabs().active().is_busy());
+    let (x, y) = t.find_on_screen("[■");
+    assert!(editor_hit(&t, Action::Cancel).is_some());
+    t.click(x + 1, y);
+    t.pump_until("cancelled", TIMEOUT, |a| !a.tabs().active().is_busy());
+    t.screen();
+    assert!(editor_hit(&t, Action::Cancel).is_none());
+}
+
+#[test]
+fn commit_rollback_only_with_a_transaction() {
+    let mut t = TestApp::with_buttons();
+    t.pick_connection();
+    t.key(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    t.type_str(tr(Msg::KeyToggleTxMode));
+    t.plain(KeyCode::Enter);
+    assert_eq!(t.app.tabs().active().tx_mode, TxMode::Manual);
+    t.screen();
+    assert!(editor_hit(&t, Action::Commit).is_none());
+    assert!(editor_hit(&t, Action::Rollback).is_none());
+    t.type_str("insert into customers values (3, 'Cid')");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the transaction", TIMEOUT, |a| {
+        a.tabs().active().tx == TxState::Open && a.tabs().active().running.is_none()
+    });
+    t.screen();
+    assert!(editor_hit(&t, Action::Commit).is_some());
+    assert!(editor_hit(&t, Action::Rollback).is_some());
+    let (x, y) = t.find_on_screen("[Commit");
+    t.click(x + 1, y);
+    t.pump_until("committed", TIMEOUT, |a| {
+        a.tabs().active().tx == TxState::Idle
+    });
+    t.wait_write_lock_free();
+    assert_eq!(t.customers_named("Cid"), 1);
+}
+
+fn keys_app(toml: &str) -> TestApp {
+    TestApp::with_settings(|s| {
+        s.buttons = true;
+        let table: toml::Table = toml.parse().unwrap();
+        s.keys = databasetui::config::keys::KeySettings::from_value(&table["keys"]);
+    })
+}
+
+#[test]
+fn remapped_key_shows_on_the_label() {
+    let mut t = keys_app("[keys]\nrun = \"F10\"");
+    // Wide enough for every button to show its key.
+    let s = t.screen_sized(300, 40);
+    assert!(s.contains(&format!("{} F10", tr(Msg::BtnRun))), "{s}");
+}
+
+#[test]
+fn unbound_action_has_no_key() {
+    let mut t = keys_app("[keys]\nrun = []");
+    t.pick_connection();
+    t.type_str("select 1");
+    let s = t.screen_sized(300, 40);
+    assert!(s.contains(&format!("▶ {}]", tr(Msg::BtnRun))), "{s}");
+    let (y, line) = s
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.contains("[▶"))
+        .unwrap();
+    let x = line.find("[▶").map(|b| line[..b].chars().count()).unwrap();
+    t.click(u16::try_from(x).unwrap() + 1, u16::try_from(y).unwrap());
+    t.pump_until("the result", TIMEOUT, |a| TestApp::result_rows(a) == 1);
+}
+
+#[test]
+fn drag_from_the_border_dashes_still_resizes() {
+    let mut t = TestApp::with_buttons();
+    t.screen();
+    let y = editor_bottom(&t);
+    let before = *t.app.panel_sizes();
+    // The last cell before the corner, past every button.
+    let r = databasetui::app::layout::compute(
+        ratatui::layout::Rect::new(0, 0, 120, 40),
+        t.app.visibility(),
+        t.app.panel_sizes(),
+    );
+    let x = r.editor.right() - 3;
+    t.drag((x, y), (x, y - 4));
+    assert_ne!(t.app.panel_sizes(), &before);
+}
+
+#[test]
+fn header_connection_opens_the_picker() {
+    let mut t = TestApp::with_buttons();
+    t.pick_connection();
+    // Row 0 is the tabs bar, which also shows the connection.
+    let (x, y) = on_row(&mut t, "[fixture", 1);
+    t.click(x + 1, y);
+    assert!(matches!(
+        t.app.modal(),
+        Some(Modal::ConnectionPicker { .. })
+    ));
+}
+
+#[test]
+fn no_connection_shows_choose_connection() {
+    let mut t = TestApp::with_buttons();
+    let label = format!("[{}]", tr(Msg::BtnChooseConnection));
+    let (x, y) = t.find_on_screen(&label);
+    t.click(x + 1, y);
+    assert!(matches!(
+        t.app.modal(),
+        Some(Modal::ConnectionPicker { .. })
+    ));
+}
+
+#[test]
+fn choose_connection_is_absent_with_buttons_off() {
+    let mut t = TestApp::new();
+    let s = t.screen();
+    assert!(
+        !s.contains(&format!("[{}]", tr(Msg::BtnChooseConnection))),
+        "{s}"
+    );
+}
+
+#[test]
+fn header_tx_indicator_toggles_tx_mode() {
+    let mut t = TestApp::with_buttons();
+    t.pick_connection();
+    t.key(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    t.type_str(tr(Msg::KeyToggleTxMode));
+    t.plain(KeyCode::Enter);
+    assert_eq!(t.app.tabs().active().tx_mode, TxMode::Manual);
+    let (x, y) = on_row(&mut t, "MANUAL", 1);
+    t.click(x + 1, y);
+    t.pump_until("autocommit", TIMEOUT, |a| {
+        a.tabs().active().tx_mode == TxMode::Auto
+    });
+}
+
+/// A restarted app whose only connection is named `name`, with the buttons
+/// turned on (the palette's toggle) and the connection chosen.
+fn long_name_app(name: &str) -> TestApp {
+    let t = TestApp::new();
+    let db = t.tmp.path().join("fixture.db");
+    let mut t = t.restart(|p| {
+        let toml = format!(
+            "[[connection]]\nid = \"c1\"\nname = \"{name}\"\nkind = \"sqlite\"\npath = {:?}\n",
+            db.to_str().unwrap()
+        );
+        std::fs::write(p.config_dir.join("connections.toml"), toml).unwrap();
+    });
+    t.key(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    t.type_str(tr(Msg::KeyToggleButtons));
+    t.plain(KeyCode::Enter);
+    assert!(t.app.buttons_on());
+    t.pick_connection();
+    t
+}
+
+#[test]
+fn editor_buttons_120x40() {
+    let mut t = TestApp::with_buttons();
+    t.pick_connection();
+    insta::assert_snapshot!(t.screen_sized(120, 40));
+}
+
+#[test]
+fn editor_buttons_80x24() {
+    let mut t = long_name_app("a-connection-name-of-forty-characters-x");
+    insta::assert_snapshot!(t.screen_sized(80, 24));
 }

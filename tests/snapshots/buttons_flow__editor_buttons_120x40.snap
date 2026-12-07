@@ -1,0 +1,44 @@
+---
+source: tests/buttons_flow.rs
+expression: "t.screen_sized(120, 40)"
+---
+╭ Arquivos ──────────────╮ [fixture] console-1                                                                          
+│  a.sql                 │╭ [fixture] ─────────────────────────────────────────────────────────────────────────────────╮
+│                        ││1                                                                                           │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+╰────────────────────────╯│                                                                                            │
+╭ Bancos ────────────────╮│                                                                                            │
+│▸ fixture               ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        │╰[▶][■][Explain][Explain Analyze][Formatar][Commit][Rollback][Salvar][⌕][Substituir]─────────╯
+│                        │╭ Result ─────────────────────────────────────────────────────────────── Result │ Saída │ IA ╮
+│                        ││Sem resultado. Tecle F5 para executar.                                                      │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+╰────────────────────────╯╰────────────────────────────────────────────────────────────────────────────────────────────╯
+ [A Arquivos][B Bancos][R Result][S Saída][I IA][M Max] F12 / ? Ajuda  Ctrl+Q Sair  F5 …[≡ Comandos Ctrl+P][? Ajuda F12]

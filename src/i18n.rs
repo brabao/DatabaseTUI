@@ -1019,6 +1019,21 @@ pub enum Msg {
     BtnClose,
     /// Button: run.
     BtnRun,
+    /// Button: stop the running command.
+    BtnStop,
+    /// Button: explain the statement.
+    BtnExplain,
+    /// Button: explain and analyze the statement.
+    BtnExplainAnalyze,
+    /// Button: format the SQL.
+    BtnFormat,
+    /// Button: open the find bar.
+    BtnFind,
+    /// Button: open the find bar with replace.
+    BtnReplace,
+    /// Button (and editor header when the tab has no connection): choose
+    /// the tab's connection.
+    BtnChooseConnection,
     /// Action: commit the active tab's transaction.
     KeyCommit,
     /// Action: roll back the active tab's transaction.
@@ -2525,6 +2540,18 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::BtnClose) => "Fechar",
         (Locale::En, Msg::BtnRun) => "Run",
         (Locale::PtBr, Msg::BtnRun) => "Executar",
+        (Locale::En, Msg::BtnStop) => "Stop",
+        (Locale::PtBr, Msg::BtnStop) => "Parar",
+        (Locale::En | Locale::PtBr, Msg::BtnExplain) => "Explain",
+        (Locale::En | Locale::PtBr, Msg::BtnExplainAnalyze) => "Explain Analyze",
+        (Locale::En, Msg::BtnFormat) => "Format",
+        (Locale::PtBr, Msg::BtnFormat) => "Formatar",
+        (Locale::En, Msg::BtnFind) => "Find",
+        (Locale::PtBr, Msg::BtnFind) => "Buscar",
+        (Locale::En, Msg::BtnReplace) => "Replace",
+        (Locale::PtBr, Msg::BtnReplace) => "Substituir",
+        (Locale::En, Msg::BtnChooseConnection) => "Choose connection",
+        (Locale::PtBr, Msg::BtnChooseConnection) => "Escolher conexão",
         (Locale::En, Msg::KeyCommit) => "Commit",
         (Locale::PtBr, Msg::KeyCommit) => "Commit",
         (Locale::En, Msg::KeyRollback) => "Rollback",
