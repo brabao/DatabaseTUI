@@ -588,6 +588,8 @@ impl ConnectionFormState {
             kind: self.kind,
             production: self.production,
             transactions: self.transactions,
+            // Kept by the app when it saves an edit (see `save_connection`).
+            ai_notice_accepted: false,
             params,
         };
         Ok((config, self.typed_password()))

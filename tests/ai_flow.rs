@@ -14,6 +14,7 @@ use databasetui::ai::prompt::mode_message;
 use databasetui::ai::provider::{Provider, ProviderFactory};
 use databasetui::ai::testing::{call, text, FakeFactory, FakeProvider, FakeStep};
 use databasetui::ai::types::{Delta, ProviderError, StopReason, ToolOutput, Turn};
+use databasetui::app::keys::Action;
 use databasetui::app::layout::{BottomTab, Focus};
 use databasetui::app::tx::{AfterTx, TxTarget};
 use databasetui::app::{App, Control};
@@ -23,7 +24,7 @@ use databasetui::db::types::{DriverKind, Product, StatementKind, Value};
 use databasetui::db::DbError;
 use databasetui::i18n::{tr, trf, Msg};
 use databasetui::output::{RunSource, RunStatus};
-use databasetui::secrets::Secret;
+use databasetui::secrets::{Secret, SecretStore};
 use databasetui::sql::safety::DestructiveReason;
 use databasetui::ui::modal::{AiConfirmKind, Modal};
 use serde_json::json;
@@ -105,7 +106,10 @@ fn no_key_and_invalid_config_are_explained() {
     let (mut t, fake) = ai_app(vec![]);
     t.app.set_ai_env_key(None);
     ask(&mut t, "oi");
-    assert!(status_is(&t.app, tr(Msg::AiNoKey)));
+    // No key: the dialog asks for one (see the key tests below).
+    t.pump_until("the key dialog", TIMEOUT, |a| {
+        matches!(a.modal(), Some(Modal::AiKey { .. }))
+    });
     assert!(fake.requests().is_empty());
 
     let mut t = TestApp::with_settings(|s| s.ai.provider = "nada".into());
@@ -254,8 +258,8 @@ fn closing_the_tab_drops_the_conversation() {
 #[test]
 fn switching_connection_starts_a_new_conversation() {
     let mut t = TestApp::with_connections_toml(
-        "[[connection]]\nid = \"c1\"\nname = \"one\"\nkind = \"sqlite\"\npath = \"/nonexistent/one.db\"\n\
-         [[connection]]\nid = \"c2\"\nname = \"two\"\nkind = \"sqlite\"\npath = \"/nonexistent/two.db\"\n",
+        "[[connection]]\nid = \"c1\"\nname = \"one\"\nkind = \"sqlite\"\npath = \"/nonexistent/one.db\"\nai_notice_accepted = true\n\
+         [[connection]]\nid = \"c2\"\nname = \"two\"\nkind = \"sqlite\"\npath = \"/nonexistent/two.db\"\nai_notice_accepted = true\n",
     );
     let fake = FakeProvider::new(vec![FakeStep::Reply(text("um"))]);
     t.app
@@ -670,7 +674,7 @@ fn fake_ai_app(
     let server = register_fake(DriverKind::Postgres, behaviour(FakeBehaviour::new(&host)));
     let toml = format!(
         "[[connection]]\nid = \"f1\"\nname = \"fake\"\nkind = \"postgres\"\nhost = \"{host}\"\n\
-         port = 5432\nuser = \"u\"\ndatabase = \"app\"\npassword = \"none\"\n"
+         port = 5432\nuser = \"u\"\ndatabase = \"app\"\npassword = \"none\"\nai_notice_accepted = true\n"
     );
     let mut t = TestApp::with_toml_and_settings(&toml, tweak);
     let fake = FakeProvider::new(script);
@@ -1027,7 +1031,7 @@ fn fake_kind_app(
     );
     let toml = format!(
         "[[connection]]\nid = \"f1\"\nname = \"fake\"\nkind = \"{kind_name}\"\nhost = \"{host}\"\n\
-         port = {port}\nuser = \"u\"\ndatabase = \"app\"\npassword = \"none\"\n{extra}"
+         port = {port}\nuser = \"u\"\ndatabase = \"app\"\npassword = \"none\"\nai_notice_accepted = true\n{extra}"
     );
     let mut t = TestApp::with_toml_and_settings(&toml, |_| {});
     let fake = FakeProvider::new(script);
@@ -1563,4 +1567,273 @@ fn no_question_while_the_agent_transaction_ends() {
     assert_eq!(fake.requests().len(), asked);
     assert!(t.screen().contains("> nova"));
     assert_eq!(t.fixture_scalar("select count(*) from pedidos"), 4);
+}
+
+// ---- API key and first-use notice (Task 13) ----
+
+/// An app like [`ai_app`] but with no key from the environment and the
+/// connection's notice not accepted yet unless `accepted`.
+fn key_app(script: Vec<FakeStep>, accepted: bool) -> (TestApp, Arc<FakeProvider>) {
+    let extra = if accepted {
+        ""
+    } else {
+        "ai_notice_accepted = false\n"
+    };
+    let mut t = TestApp::with_extra(extra);
+    let fake = FakeProvider::new(script);
+    t.app
+        .set_provider_factory(Arc::new(FakeFactory(fake.clone())));
+    t.pick_connection();
+    alt5(&mut t);
+    (t, fake)
+}
+
+/// Runs the palette's "AI: set the API key".
+fn set_key_from_palette(t: &mut TestApp) {
+    t.key(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    assert!(matches!(t.app.modal(), Some(Modal::Palette(_))));
+    t.type_str(tr(Msg::KeyAiSetKey));
+    t.plain(KeyCode::Enter);
+}
+
+fn modal_is_notice(a: &App) -> bool {
+    matches!(a.modal(), Some(Modal::AiNotice { .. }))
+}
+
+fn modal_is_key(a: &App) -> bool {
+    matches!(a.modal(), Some(Modal::AiKey { .. }))
+}
+
+fn saved_connections(t: &TestApp) -> String {
+    std::fs::read_to_string(t.tmp.path().join("config/connections.toml")).unwrap()
+}
+
+#[test]
+fn first_question_shows_the_notice_once() {
+    let fake = FakeProvider::new(vec![
+        FakeStep::Reply(text("um")),
+        FakeStep::Reply(text("dois")),
+    ]);
+    let mut t = TestApp::with_extra("ai_notice_accepted = false\n");
+    t.app
+        .set_provider_factory(Arc::new(FakeFactory(fake.clone())));
+    t.app.set_ai_env_key(Some("test-key".into()));
+    t.pick_connection();
+    alt5(&mut t);
+    ask(&mut t, "primeira");
+    assert!(modal_is_notice(&t.app));
+    assert!(fake.requests().is_empty());
+    // The question waits in the input line while the notice is open.
+    assert!(t.screen().contains("primeira"));
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none());
+    t.pump_until("the answer", TIMEOUT, done);
+    assert_eq!(fake.requests().len(), 1);
+    assert!(saved_connections(&t).contains("ai_notice_accepted = true"));
+    // The second question goes straight through.
+    ask(&mut t, "segunda");
+    assert!(t.app.modal().is_none());
+    t.pump_until("the second answer", TIMEOUT, |a| {
+        done(a) && turn_kinds(a).len() == 4
+    });
+    assert_eq!(fake.requests().len(), 2);
+}
+
+#[test]
+fn notice_declined_sends_nothing() {
+    let (mut t, fake) = key_app(vec![FakeStep::Reply(text("um"))], false);
+    t.app.set_ai_env_key(Some("test-key".into()));
+    ask(&mut t, "primeira");
+    assert!(modal_is_notice(&t.app));
+    t.plain(KeyCode::Esc);
+    assert!(t.app.modal().is_none());
+    assert!(t.app.ai_conversation().is_none());
+    assert!(fake.requests().is_empty());
+    assert!(!saved_connections(&t).contains("ai_notice_accepted = true"));
+    // The text stays in the input; asking again shows the notice again.
+    assert!(t.screen().contains("primeira"));
+    t.plain(KeyCode::Enter);
+    assert!(modal_is_notice(&t.app));
+}
+
+#[test]
+fn missing_key_opens_the_dialog() {
+    let (mut t, fake) = key_app(vec![FakeStep::Reply(text("um"))], true);
+    ask(&mut t, "oi");
+    t.pump_until("the key dialog", TIMEOUT, modal_is_key);
+    assert!(fake.requests().is_empty());
+    let Some(Modal::AiKey { from_env, .. }) = t.app.modal() else {
+        unreachable!()
+    };
+    assert!(!from_env);
+    // Esc closes it and keeps the question in the input.
+    t.plain(KeyCode::Esc);
+    assert!(t.app.modal().is_none());
+    assert!(t.screen().contains("oi"));
+    assert!(fake.requests().is_empty());
+}
+
+#[test]
+fn key_is_saved_in_the_keyring() {
+    let (mut t, fake) = key_app(vec![FakeStep::Reply(text("um"))], true);
+    ask(&mut t, "oi");
+    t.pump_until("the key dialog", TIMEOUT, modal_is_key);
+    t.type_str("sk-secret");
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none());
+    // The waiting question goes out with the new key.
+    t.pump_until("the answer", TIMEOUT, done);
+    assert_eq!(fake.requests().len(), 1);
+    let keyring = t.keyring.clone();
+    t.pump_until("the keyring write", TIMEOUT, |_| {
+        common::app::keyring_password(&keyring, databasetui::app::AI_KEY_ID).is_some()
+    });
+    assert_eq!(
+        common::app::keyring_password(&t.keyring, databasetui::app::AI_KEY_ID).as_deref(),
+        Some("sk-secret")
+    );
+    // Ctrl+D in the dialog deletes it again.
+    set_key_from_palette(&mut t);
+    assert!(modal_is_key(&t.app));
+    t.key(KeyCode::Char('d'), KeyModifiers::CONTROL);
+    assert!(t.app.modal().is_none());
+    t.pump_until("the keyring delete", TIMEOUT, |_| {
+        common::app::keyring_password(&keyring, databasetui::app::AI_KEY_ID).is_none()
+    });
+    ask(&mut t, "outra");
+    t.pump_until("the key dialog again", TIMEOUT, modal_is_key);
+}
+
+#[test]
+fn stored_key_is_found_without_the_dialog() {
+    let (mut t, fake) = key_app(vec![FakeStep::Reply(text("um"))], true);
+    t.keyring
+        .set(
+            databasetui::app::AI_KEY_ID,
+            &Secret::new("from-keyring".into()),
+        )
+        .unwrap();
+    ask(&mut t, "oi");
+    t.pump_until("the answer", TIMEOUT, done);
+    assert!(t.app.modal().is_none());
+    assert_eq!(fake.requests().len(), 1);
+}
+
+/// A factory that remembers the keys it was given.
+struct KeyFactory {
+    keys: std::sync::Mutex<Vec<String>>,
+    fake: Arc<FakeProvider>,
+}
+
+impl ProviderFactory for KeyFactory {
+    fn make(&self, _name: &str, _cfg: &ProviderSettings, key: Secret) -> Arc<dyn Provider> {
+        self.keys.lock().unwrap().push(key.expose().to_owned());
+        self.fake.clone()
+    }
+}
+
+#[test]
+fn env_key_wins() {
+    let fake = FakeProvider::new(vec![FakeStep::Reply(text("um"))]);
+    let factory = Arc::new(KeyFactory {
+        keys: Default::default(),
+        fake,
+    });
+    let mut t = TestApp::new();
+    t.keyring
+        .set(
+            databasetui::app::AI_KEY_ID,
+            &Secret::new("from-keyring".into()),
+        )
+        .unwrap();
+    t.app.set_provider_factory(factory.clone());
+    t.app.set_ai_env_key(Some("from-env".into()));
+    t.pick_connection();
+    alt5(&mut t);
+    ask(&mut t, "oi");
+    t.pump_until("the answer", TIMEOUT, done);
+    assert_eq!(*factory.keys.lock().unwrap(), vec!["from-env".to_string()]);
+    // The dialog says the variable rules.
+    set_key_from_palette(&mut t);
+    let Some(Modal::AiKey { from_env, .. }) = t.app.modal() else {
+        panic!("no key dialog");
+    };
+    assert!(*from_env);
+    assert!(t.screen().contains("ANTHROPIC_API_KEY"));
+}
+
+#[test]
+fn key_never_rendered() {
+    let (mut t, _fake) = key_app(vec![], true);
+    set_key_from_palette(&mut t);
+    assert!(modal_is_key(&t.app));
+    t.type_str("sk-ant-very-secret");
+    let screen = t.screen();
+    assert!(!screen.contains("sk-ant"), "{screen}");
+    assert!(!screen.contains("secret"), "{screen}");
+    assert!(screen.contains(&"•".repeat(18)));
+    let Some(m) = t.app.modal() else {
+        unreachable!()
+    };
+    assert!(!format!("{m:?}").contains("sk-ant"));
+    insta::assert_snapshot!(screen);
+}
+
+#[test]
+fn auth_error_suggests_setting_the_key() {
+    let (mut t, _fake) = ai_app(vec![FakeStep::Error(ProviderError::Auth)]);
+    ask(&mut t, "oi");
+    t.pump_until("the failure", TIMEOUT, done);
+    let key = t.app.bindings().key_hint(Action::AiSetKey);
+    let hint = trf(Msg::AiAuthHint, &[("key", &key)]);
+    assert!(status_is(&t.app, &hint), "{:?}", t.app.status_message());
+    // The transcript says why it failed.
+    assert!(t.screen().contains(tr(Msg::AiErrorAuth)));
+}
+
+/// A keyring that refuses every call.
+struct DeadKeyring;
+
+impl SecretStore for DeadKeyring {
+    fn get(&self, _: &str) -> Result<Option<Secret>, databasetui::secrets::SecretError> {
+        Err(databasetui::secrets::SecretError::Backend("locked".into()))
+    }
+    fn set(&self, _: &str, _: &Secret) -> Result<(), databasetui::secrets::SecretError> {
+        Err(databasetui::secrets::SecretError::Backend("locked".into()))
+    }
+    fn delete(&self, _: &str) -> Result<(), databasetui::secrets::SecretError> {
+        Err(databasetui::secrets::SecretError::Backend("locked".into()))
+    }
+}
+
+#[test]
+fn key_stays_in_memory_when_the_keyring_is_dead() {
+    let mut t = TestApp::with_keyring(
+        "[[connection]]\nid = \"c1\"\nname = \"one\"\nkind = \"sqlite\"\npath = \"/nonexistent/one.db\"\nai_notice_accepted = true\n",
+        Arc::new(DeadKeyring),
+    );
+    let fake = FakeProvider::new(vec![
+        FakeStep::Reply(text("um")),
+        FakeStep::Reply(text("dois")),
+    ]);
+    t.app
+        .set_provider_factory(Arc::new(FakeFactory(fake.clone())));
+    t.pick_connection();
+    alt5(&mut t);
+    ask(&mut t, "oi");
+    t.pump_until("the key dialog", TIMEOUT, modal_is_key);
+    t.type_str("sk-mem");
+    t.plain(KeyCode::Enter);
+    t.pump_until("the answer", TIMEOUT, done);
+    t.pump_until("the memory-only warning", TIMEOUT, |a| {
+        a.status_message()
+            .is_some_and(|(m, _)| m.contains(tr(Msg::AiKeyMemoryOnly)))
+    });
+    // The key keeps working for the next question, without a dialog.
+    ask(&mut t, "outra");
+    assert!(t.app.modal().is_none());
+    t.pump_until("the second answer", TIMEOUT, |a| {
+        done(a) && turn_kinds(a).len() == 4
+    });
+    assert_eq!(fake.requests().len(), 2);
 }

@@ -1,0 +1,44 @@
+---
+source: tests/ai_flow.rs
+expression: screen
+---
+╭ Arquivos ──────────────╮ [fixture] console-1                                                                          
+│  a.sql                 │╭ [fixture] ─────────────────────────────────────────────────────────────────────────────────╮
+│                        ││1                                                                                           │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+╰────────────────────────╯│                                                                                            │
+╭ Bancos ────────────────╮│                                                                                            │
+│▸ fixture               ││                                                                                            │
+│                        ╭ Chave de API da IA ────────────────────────────────────────────────╮                        │
+│                        │ Digite a chave de API do provedor. Ela é guardada no chaveiro do   │                        │
+│                        │ sistema.                                                           │                        │
+│                        │                                                                    │                        │
+│                        │ Chave de API: ••••••••••••••••••                                   │                        │
+│                        ╰ Enter salvar · Ctrl+D apagar a chave salva · Esc cancelar ─────────╯                        │
+│                        │╰────────────────────────────────────────────────────────────────────────────────────────────╯
+│                        │╭ IA ─────────────────────────────────────────────────────────────────── Result │ Saída │ IA ╮
+│                        ││fixture · claude-opus-5-5                                                    modo: ● Leitura│
+│                        ││Sem chave de API para a IA: tecle Enter para digitar uma ou defina ANTHROPIC_API_KEY        │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││                                                                                            │
+│                        ││────────────────────────────────────────────────────────────────────────────────────────────│
+│                        ││>                                                                                           │
+╰────────────────────────╯╰────────────────────────────────────────────────────────────────────────────────────────────╯
+ F12 / ? Ajuda  Ctrl+Q Sair  F5 / Ctrl+Enter Executar  F6 Escolher conexão  Ctrl+T Novo console

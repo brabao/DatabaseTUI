@@ -143,6 +143,7 @@ fn write_connections(dir: &Path, paths: &AppPaths) {
             kind: DriverKind::Sqlite,
             production: i % 17 == 0,
             transactions: TxDefault::Default,
+            ai_notice_accepted: false,
             params: ConnectionParams::Sqlite {
                 path: dir.join("missing").join(format!("db-{i}.sqlite")),
             },

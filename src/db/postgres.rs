@@ -1359,6 +1359,7 @@ mod tests {
                 kind: DriverKind::Postgres,
                 production: false,
                 transactions: TxDefault::Default,
+                ai_notice_accepted: false,
                 params: ConnectionParams::Network {
                     host: "db.example".into(),
                     port: 6543,

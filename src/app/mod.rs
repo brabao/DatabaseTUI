@@ -19,6 +19,7 @@
 //! (rendering).
 
 mod ai;
+pub use ai::AI_KEY_ID;
 pub mod completion;
 mod connect;
 mod dbpanel;
@@ -639,6 +640,8 @@ impl App {
             AppEvent::KeyringStoreFailed(e) => self.on_keyring_store_failed(&e),
             AppEvent::SshPrompt { id, request, reply } => self.on_ssh_prompt(id, request, reply),
             AppEvent::Agent(id, ev) => self.on_agent(id, ev),
+            AppEvent::AiKeyLoaded(found) => self.on_ai_key_loaded(found),
+            AppEvent::AiKeyNotSaved(e) => self.on_ai_key_not_saved(&e),
             AppEvent::PersistError(msg) => {
                 self.persist_failed = true;
                 self.last_session.clear();
@@ -1409,7 +1412,13 @@ impl App {
             ModalOutcome::Close if matches!(self.modal, Some(Modal::AiConfirm { .. })) => {
                 self.ai_confirm_answered(false);
             }
+            ModalOutcome::Close if matches!(self.modal, Some(Modal::AiNotice { .. })) => {
+                self.ai_notice_declined();
+            }
             ModalOutcome::AiApprove => self.ai_confirm_answered(true),
+            ModalOutcome::AiKeySave => self.ai_key_save(),
+            ModalOutcome::AiKeyDelete => self.ai_key_delete(),
+            ModalOutcome::AiNoticeAccept => self.ai_notice_accepted(),
             ModalOutcome::TxCommit => return self.tx_close_chosen(true),
             ModalOutcome::TxRollback => return self.tx_close_chosen(false),
             ModalOutcome::Close => {

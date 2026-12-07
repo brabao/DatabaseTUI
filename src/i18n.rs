@@ -445,8 +445,30 @@ pub enum Msg {
     AiNoConnection,
     /// No API key for the AI provider.
     AiNoKey,
-    /// Where the API key comes from (the environment).
-    AiKeyFromEnv,
+    /// Title of the API key dialog.
+    AiKeyTitle,
+    /// What the API key dialog asks for.
+    AiKeyIntro,
+    /// The key of the environment variable rules over the saved one.
+    AiKeyEnvWins,
+    /// The label before the masked key.
+    AiKeyLabel,
+    /// Keys of the API key dialog.
+    AiKeyHint,
+    /// The API key dialog got an empty key.
+    AiKeyEmpty,
+    /// The key could not go to the keyring: it lives in memory only.
+    AiKeyMemoryOnly,
+    /// The saved key was deleted.
+    AiKeyDeleted,
+    /// The user declined the first-use notice: the question was not sent.
+    AiNoticeDeclined,
+    /// The provider rejected the key; arg `key` (the "set the key" key).
+    AiAuthHint,
+    /// Title of the first-use notice of the AI agent.
+    AiNoticeTitle,
+    /// What the first-use notice says; arg `provider`.
+    AiNoticeBody,
     /// `[ai] provider` names no provider entry; arg `name`.
     AiConfigInvalid,
     /// A question while the agent still answers; arg `key` (cancel).
@@ -1705,13 +1727,53 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
             "Esta aba não tem conexão: tecle {key} para escolher uma e pergunte ao agente"
         }
         (Locale::En, Msg::AiNoKey) => {
-            "No API key for the AI: set the ANTHROPIC_API_KEY environment variable"
+            "No API key for the AI: press Enter to type one, or set ANTHROPIC_API_KEY"
         }
         (Locale::PtBr, Msg::AiNoKey) => {
-            "Sem chave de API para a IA: defina a variável de ambiente ANTHROPIC_API_KEY"
+            "Sem chave de API para a IA: tecle Enter para digitar uma ou defina ANTHROPIC_API_KEY"
         }
-        (Locale::En, Msg::AiKeyFromEnv) => "The AI's API key comes from ANTHROPIC_API_KEY",
-        (Locale::PtBr, Msg::AiKeyFromEnv) => "A chave de API da IA vem de ANTHROPIC_API_KEY",
+        (Locale::En, Msg::AiKeyTitle) => "AI API key",
+        (Locale::PtBr, Msg::AiKeyTitle) => "Chave de API da IA",
+        (Locale::En, Msg::AiKeyIntro) => {
+            "Type the provider's API key. It is saved in the system keyring."
+        }
+        (Locale::PtBr, Msg::AiKeyIntro) => {
+            "Digite a chave de API do provedor. Ela é guardada no chaveiro do sistema."
+        }
+        (Locale::En, Msg::AiKeyEnvWins) => {
+            "ANTHROPIC_API_KEY is set and rules: a key saved here is not used while it is."
+        }
+        (Locale::PtBr, Msg::AiKeyEnvWins) => {
+            "ANTHROPIC_API_KEY está definida e manda: uma chave salva aqui não é usada enquanto ela existir."
+        }
+        (Locale::En, Msg::AiKeyLabel) => "API key",
+        (Locale::PtBr, Msg::AiKeyLabel) => "Chave de API",
+        (Locale::En, Msg::AiKeyHint) => "Enter save · Ctrl+D delete the saved key · Esc cancel",
+        (Locale::PtBr, Msg::AiKeyHint) => "Enter salvar · Ctrl+D apagar a chave salva · Esc cancelar",
+        (Locale::En, Msg::AiKeyEmpty) => "Type a key first",
+        (Locale::PtBr, Msg::AiKeyEmpty) => "Digite uma chave primeiro",
+        (Locale::En, Msg::AiKeyMemoryOnly) => {
+            "The keyring is unavailable: the API key is kept in memory until you quit"
+        }
+        (Locale::PtBr, Msg::AiKeyMemoryOnly) => {
+            "O chaveiro não está disponível: a chave de API fica só na memória até você sair"
+        }
+        (Locale::En, Msg::AiKeyDeleted) => "The saved API key was deleted",
+        (Locale::PtBr, Msg::AiKeyDeleted) => "A chave de API salva foi apagada",
+        (Locale::En, Msg::AiNoticeDeclined) => "Question not sent: the notice was not accepted",
+        (Locale::PtBr, Msg::AiNoticeDeclined) => {
+            "Pergunta não enviada: o aviso não foi aceito"
+        }
+        (Locale::En, Msg::AiAuthHint) => "Press {key} to set a new API key",
+        (Locale::PtBr, Msg::AiAuthHint) => "Tecle {key} para definir outra chave de API",
+        (Locale::En, Msg::AiNoticeTitle) => "AI agent",
+        (Locale::PtBr, Msg::AiNoticeTitle) => "Agente de IA",
+        (Locale::En, Msg::AiNoticeBody) => {
+            "Your questions, the structure of this connection's database and the results of the queries the agent runs are sent to {provider}. Only the connection's own permissions limit what it can read. Accept to continue; this is asked once per connection."
+        }
+        (Locale::PtBr, Msg::AiNoticeBody) => {
+            "Suas perguntas, a estrutura do banco desta conexão e os resultados das consultas que o agente executa são enviados a {provider}. Só as permissões da própria conexão limitam o que ele pode ler. Aceite para continuar; isto é perguntado uma vez por conexão."
+        }
         (Locale::En, Msg::AiConfigInvalid) => {
             "[ai] provider = {name} names no [ai.providers] entry: fix config.toml"
         }

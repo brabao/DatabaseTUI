@@ -1458,6 +1458,7 @@ fn tunnel_config(ssh_host: &str, db: std::net::SocketAddr, mode: PasswordMode) -
         kind: DriverKind::Postgres,
         production: false,
         transactions: TxDefault::Default,
+        ai_notice_accepted: false,
         params: ConnectionParams::Network {
             host: db.ip().to_string(),
             port: db.port(),
