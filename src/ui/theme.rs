@@ -367,6 +367,17 @@ impl Default for Theme {
     }
 }
 
+/// The brand color of an engine's Nerd Font logo; the other sets keep the
+/// emoji's own colors.
+pub fn engine_color(kind: crate::db::types::DriverKind) -> Option<Color> {
+    Some(match kind {
+        crate::db::types::DriverKind::Postgres => Color::Rgb(0x6a, 0xa5, 0xdc),
+        crate::db::types::DriverKind::Mysql => Color::Rgb(0x5d, 0x87, 0xa1),
+        crate::db::types::DriverKind::Mariadb => Color::Rgb(0xc4, 0x9a, 0x6c),
+        crate::db::types::DriverKind::Sqlite => Color::Rgb(0x5b, 0xb6, 0xe8),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4,7 +4,6 @@
 //! the UI asks [`glyph`] and never writes an icon literal of its own, so
 //! one symbol means the same thing in every panel.
 
-use ratatui::style::Color;
 use serde::Deserialize;
 
 use crate::db::types::DriverKind;
@@ -339,17 +338,6 @@ pub fn glyph(set: IconSet, icon: Icon) -> Option<&'static str> {
         IconSet::Emoji => unicode(icon).or_else(|| emoji(icon)),
         IconSet::None => unicode(icon),
     }
-}
-
-/// The brand color of an engine's Nerd Font logo; the other sets keep the
-/// emoji's own colors.
-pub fn engine_color(kind: DriverKind) -> Option<Color> {
-    Some(match kind {
-        DriverKind::Postgres => Color::Rgb(0x6a, 0xa5, 0xdc),
-        DriverKind::Mysql => Color::Rgb(0x5d, 0x87, 0xa1),
-        DriverKind::Mariadb => Color::Rgb(0xc4, 0x9a, 0x6c),
-        DriverKind::Sqlite => Color::Rgb(0x5b, 0xb6, 0xe8),
-    })
 }
 
 #[cfg(test)]
