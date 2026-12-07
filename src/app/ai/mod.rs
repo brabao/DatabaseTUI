@@ -356,7 +356,8 @@ impl AiState {
     pub(super) fn new(settings: AiSettings) -> AiState {
         let env_key = std::env::var("ANTHROPIC_API_KEY")
             .ok()
-            .filter(|k| !k.trim().is_empty())
+            .map(|k| k.trim().to_owned())
+            .filter(|k| !k.is_empty())
             .map(Secret::new);
         AiState {
             convs: HashMap::new(),
@@ -386,7 +387,10 @@ impl App {
     /// Sets the AI provider's API key (`None`: no key). At startup it
     /// comes from `ANTHROPIC_API_KEY`.
     pub fn set_ai_env_key(&mut self, key: Option<String>) {
-        self.ai.env_key = key.filter(|k| !k.trim().is_empty()).map(Secret::new);
+        self.ai.env_key = key
+            .map(|k| k.trim().to_owned())
+            .filter(|k| !k.is_empty())
+            .map(Secret::new);
         self.ai.provider = None;
     }
 
