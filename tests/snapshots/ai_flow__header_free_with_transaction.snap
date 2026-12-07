@@ -2,4 +2,4 @@
 source: tests/ai_flow.rs
 expression: header_line(&mut t)
 ---
-fixture · fake                               modo: ● Livre · transação aberta (1 alterações)
+fixture · fake                                modo: ● Livre · transação aberta (1 alteração)

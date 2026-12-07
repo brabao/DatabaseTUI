@@ -929,10 +929,7 @@ fn free_mode_writes_stay_pending_until_commit() {
     assert_eq!(t.fixture_scalar("select count(*) from pedidos"), 3);
     assert_eq!(agent_tx(&t.app), Some(1));
     let header = header_line(&mut t);
-    assert!(
-        header.contains(&trf(Msg::AiTxOpen, &[("n", &1)])),
-        "{header}"
-    );
+    assert!(header.contains(tr(Msg::AiTxOpenOne)), "{header}");
     // F7 with the AI tab focused commits the agent's transaction, not the
     // editor's.
     assert!(t.app.tabs().active().session.is_none());
