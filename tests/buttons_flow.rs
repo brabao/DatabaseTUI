@@ -11,9 +11,11 @@ use databasetui::config::connections::ConnectionStore;
 use databasetui::db::testing::{register_fake, FakeBehaviour};
 use databasetui::db::types::DriverKind;
 use databasetui::db::types::{TxMode, TxState};
+use databasetui::export::Format;
 use databasetui::i18n::{tr, Msg};
 use databasetui::ui::button_bar::ButtonId;
 use databasetui::ui::hit::Target;
+use databasetui::ui::modal::FormField;
 use databasetui::ui::modal::{Modal, PromptAction};
 use databasetui::ui::statusbar::MessageLevel;
 
@@ -1027,4 +1029,140 @@ fn dock_ai_80x24() {
     let mut t = ai_buttons_app(vec![]);
     t.type_str("hello");
     insta::assert_snapshot!(t.screen_sized(80, 24));
+}
+
+// ---- Clickable form fields (Task 10) ----
+
+#[test]
+fn click_focuses_a_form_field() {
+    let mut t = TestApp::with_buttons();
+    press(&mut t, Action::DbNewConnection, Focus::Databases);
+    focus_port(&mut t);
+}
+
+#[test]
+fn form_fields_click_without_buttons() {
+    let mut t = TestApp::new();
+    press_new_connection_by_key(&mut t);
+    focus_port(&mut t);
+}
+
+/// Clicks the `Port` row of the open form (a network engine first: the
+/// default one, SQLite, has none) and checks it took the focus.
+fn focus_port(t: &mut TestApp) {
+    let (x, y) = t.find_on_screen(tr(Msg::FormKind));
+    t.click(x, y);
+    t.plain(KeyCode::Right);
+    let (x, y) = t.find_on_screen(tr(Msg::FormPort));
+    t.click(x, y);
+    let Some(Modal::ConnectionForm(f)) = t.app.modal() else {
+        panic!("no form");
+    };
+    assert_eq!(f.field, FormField::Port);
+}
+
+/// Opens the connection form from the Databases panel with keys.
+fn press_new_connection_by_key(t: &mut TestApp) {
+    t.plain(KeyCode::F(2));
+    t.plain(KeyCode::Char('a'));
+    assert!(matches!(t.app.modal(), Some(Modal::ConnectionForm(_))));
+}
+
+/// Runs a query and opens the Export dialog from the dock button.
+fn open_export(t: &mut TestApp) {
+    run_query(t, "select name from customers");
+    let (x, y) = t.find_on_screen(&format!("[{}", tr(Msg::BtnExport)));
+    t.click(x + 1, y);
+    assert!(matches!(t.app.modal(), Some(Modal::Export(_))));
+}
+
+/// The cell of the `◀` or `▶` that frames the format name of the open
+/// dialog (the dock has arrows of its own).
+fn arrow(t: &mut TestApp, which: &str) -> (u16, u16) {
+    let screen = t.screen();
+    let (y, line) = screen
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.contains('◀') && l.contains('▶') && !l.contains('['))
+        .unwrap_or_else(|| panic!("no format row:\n{screen}"));
+    let col = line
+        .chars()
+        .position(|c| c.to_string() == which)
+        .unwrap_or(0);
+    (u16::try_from(col).unwrap(), u16::try_from(y).unwrap())
+}
+
+fn export_state(t: &TestApp) -> databasetui::ui::modal::ExportFormState {
+    match t.app.modal() {
+        Some(Modal::Export(st)) => st.clone(),
+        _ => panic!("no export dialog"),
+    }
+}
+
+#[test]
+fn click_picks_an_export_format() {
+    let mut t = TestApp::with_buttons();
+    open_export(&mut t);
+    let before = export_state(&t);
+    assert_eq!(before.format, Format::Csv);
+    // The `▶` of the format row steps forward, as `→` does.
+    for want in [Format::Tsv, Format::Json] {
+        let (x, y) = arrow(&mut t, "▶");
+        t.click(x, y);
+        let st = export_state(&t);
+        assert_eq!(st.format, want);
+        assert!(st.path.ends_with(want.extension()), "{}", st.path);
+    }
+    // The `◀` steps back.
+    let (x, y) = arrow(&mut t, "◀");
+    t.click(x, y);
+    assert_eq!(export_state(&t).format, Format::Tsv);
+}
+
+#[test]
+fn click_toggles_headers() {
+    let mut t = TestApp::with_buttons();
+    open_export(&mut t);
+    let before = export_state(&t).headers;
+    let (x, y) = t.find_on_screen(if before { "[x]" } else { "[ ]" });
+    t.click(x, y);
+    let st = export_state(&t);
+    assert_eq!(st.headers, !before);
+    assert_eq!(st.field, databasetui::ui::modal::ExportField::Headers);
+}
+
+#[test]
+fn click_focuses_an_export_path_field() {
+    let mut t = TestApp::with_buttons();
+    open_export(&mut t);
+    let (x, y) = t.find_on_screen(tr(Msg::FormPath));
+    t.click(x, y);
+    assert_eq!(
+        export_state(&t).field,
+        databasetui::ui::modal::ExportField::Path
+    );
+}
+
+#[test]
+fn click_picks_a_copy_format() {
+    let mut t = TestApp::with_buttons();
+    run_query(&mut t, "select name from customers");
+    press(&mut t, Action::CopyAs, Focus::Bottom);
+    let Some(Modal::CopyAs(st)) = t.app.modal() else {
+        panic!("no copy-as dialog");
+    };
+    let first = st.format;
+    let (x, y) = arrow(&mut t, "▶");
+    t.click(x, y);
+    let Some(Modal::CopyAs(st)) = t.app.modal() else {
+        panic!("no copy-as dialog");
+    };
+    assert_ne!(st.format, first);
+    let headers = st.headers;
+    let (x, y) = t.find_on_screen(if headers { "[x]" } else { "[ ]" });
+    t.click(x, y);
+    let Some(Modal::CopyAs(st)) = t.app.modal() else {
+        panic!("no copy-as dialog");
+    };
+    assert_eq!(st.headers, !headers);
 }

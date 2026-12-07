@@ -220,7 +220,7 @@ impl App {
             // Only reachable with a dialog open.
             Target::ModalItem(_) | Target::Modal => {}
             // Dialog buttons are handled elsewhere.
-            Target::ModalButton(_) | Target::ModalClose => {}
+            Target::ModalButton(_) | Target::ModalClose | Target::ModalField(_) => {}
         }
     }
 
@@ -591,13 +591,20 @@ impl App {
         let target = self.hits.at(x, y).filter(|t| {
             matches!(
                 t,
-                Target::ModalItem(_) | Target::Modal | Target::ModalButton(_) | Target::ModalClose
+                Target::ModalItem(_)
+                    | Target::Modal
+                    | Target::ModalButton(_)
+                    | Target::ModalClose
+                    | Target::ModalField(_)
             )
         });
         match ev.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.mouse.press = None;
-                if let Some(t @ (Target::ModalButton(_) | Target::ModalClose)) = target {
+                if let Some(
+                    t @ (Target::ModalButton(_) | Target::ModalClose | Target::ModalField(_)),
+                ) = target
+                {
                     self.mouse.press = Some(Press {
                         target: t,
                         count: 1,
@@ -616,7 +623,10 @@ impl App {
                 // A click is a press and a release on the same button.
                 let press = self.mouse.press.take();
                 if press.is_some_and(|p| Some(p.target) == target) {
-                    self.press_modal_button(target);
+                    match target {
+                        Some(Target::ModalField(h)) => self.modal_field_click(h),
+                        _ => self.press_modal_button(target),
+                    }
                 }
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if target.is_some() => {
@@ -646,6 +656,14 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// A click on a field of the open dialog: focuses it or picks the
+    /// option, as the dialog's keys would.
+    pub fn modal_field_click(&mut self, h: crate::ui::modal::FieldHit) {
+        if let Some(m) = self.modal.as_mut() {
+            m.click_field(h);
         }
     }
 

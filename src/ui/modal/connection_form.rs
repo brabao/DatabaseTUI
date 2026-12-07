@@ -1138,6 +1138,26 @@ pub(super) fn form_view(
     }
 }
 
+/// The fields on screen in an inside `width` x `height`, each with its row
+/// from the inside's top (the rows the drawing puts them on, scroll
+/// included).
+pub(super) fn form_field_rows(
+    f: &ConnectionFormState,
+    width: usize,
+    height: usize,
+) -> Vec<(FormField, usize)> {
+    let t = Theme::default();
+    let rows = body_rows(f, &t, width);
+    let footer = footer_lines(f, &t, width).len();
+    let (first, window) = body_window(f, &rows, footer, height);
+    rows.iter()
+        .enumerate()
+        .skip(first)
+        .take(window)
+        .filter_map(|(i, (field, _))| field.map(|fl| (fl, i - first)))
+        .collect()
+}
+
 /// The cursor of the focused text field in an inside `width` x `height`,
 /// as (column, row) from the inside's corner; `None` for choice fields or
 /// when the field is out of view.

@@ -34,7 +34,7 @@ mod connection_form;
 mod form_ssh;
 mod ssh;
 
-use connection_form::{form_cursor, form_height, form_key, form_view, FORM_WIDTH};
+use connection_form::{form_cursor, form_field_rows, form_height, form_key, form_view, FORM_WIDTH};
 pub use connection_form::{ConnectionFormState, FormField, TestState};
 pub use form_ssh::SshPreview;
 use ssh::{
@@ -884,6 +884,36 @@ impl ExportFormState {
     }
 }
 
+/// A clickable field of a dialog: what a click on it picks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldHit {
+    /// Focuses a field of the connection form.
+    Form(FormField),
+    /// Focuses a field of the export dialog.
+    Export(ExportField),
+    /// Picks the export format.
+    ExportFormat(Format),
+    /// Picks which rows to export.
+    ExportScope(ExportScope),
+    /// Toggles the export's header row.
+    ExportHeaders,
+    /// Picks the format of "Copy as…".
+    CopyFormat(Format),
+    /// Toggles the header row of "Copy as…".
+    CopyHeaders,
+}
+
+/// The format `forward` (or back) of `format`, wrapping around.
+fn next_format(format: Format, forward: bool) -> Format {
+    let all = Format::ALL;
+    let i = all.iter().position(|f| *f == format).unwrap_or(0);
+    all[if forward {
+        (i + 1) % all.len()
+    } else {
+        (i + all.len() - 1) % all.len()
+    }]
+}
+
 /// State of the "Copy as…" dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CopyAsState {
@@ -896,13 +926,7 @@ pub struct CopyAsState {
 impl CopyAsState {
     /// Moves to the next (or previous) format, wrapping around.
     fn step(&mut self, forward: bool) {
-        let all = Format::ALL;
-        let i = all.iter().position(|f| *f == self.format).unwrap_or(0);
-        self.format = all[if forward {
-            (i + 1) % all.len()
-        } else {
-            (i + all.len() - 1) % all.len()
-        }];
+        self.format = next_format(self.format, forward);
     }
 }
 
@@ -1064,6 +1088,43 @@ impl Modal {
                 ..
             } if i < v.len() => *selected = i,
             Modal::Palette(p) if i < p.matches.len() => p.selected = i,
+            _ => return false,
+        }
+        true
+    }
+
+    /// Applies a click on the field `hit` of the open dialog, the way the
+    /// dialog's keys would (`false` when it is not that dialog's, or when
+    /// the option is unavailable).
+    pub fn click_field(&mut self, hit: FieldHit) -> bool {
+        match (self, hit) {
+            (Modal::ConnectionForm(f), FieldHit::Form(field)) if f.fields().contains(&field) => {
+                f.field = field;
+            }
+            (Modal::Export(st), _) if st.connecting.is_some() => return false,
+            (Modal::Export(st), FieldHit::Export(field)) if st.fields().contains(&field) => {
+                st.field = field;
+            }
+            (Modal::Export(st), FieldHit::ExportFormat(format)) => {
+                st.field = ExportField::Format;
+                // The same steps as `→`, so an untouched path follows.
+                for _ in 0..Format::ALL.len() {
+                    if st.format == format {
+                        break;
+                    }
+                    st.step_format(true);
+                }
+            }
+            (Modal::Export(st), FieldHit::ExportScope(scope)) if st.can_export_all => {
+                st.field = ExportField::Scope;
+                st.scope = scope;
+            }
+            (Modal::Export(st), FieldHit::ExportHeaders) => {
+                st.field = ExportField::Headers;
+                st.headers = !st.headers;
+            }
+            (Modal::CopyAs(st), FieldHit::CopyFormat(format)) => st.format = format,
+            (Modal::CopyAs(st), FieldHit::CopyHeaders) => st.headers = !st.headers,
             _ => return false,
         }
         true
@@ -1453,6 +1514,84 @@ impl ModalView<'_> {
         let rect = self.rect(area);
         (self.buttons && rect.width >= 8 && rect.height >= 3)
             .then(|| Rect::new(rect.right().saturating_sub(3), rect.y, 1, 1))
+    }
+
+    /// The clickable fields of the dialog on screen, back to front: a field
+    /// row first, then the options on it. Empty for a dialog without fields
+    /// or while the export connects. They draw nothing of their own, so they
+    /// exist whatever `buttons` says.
+    pub fn field_rects(&self, area: Rect) -> Vec<(FieldHit, Rect)> {
+        let rect = self.rect(area);
+        if rect.width < 5 || rect.height < 3 {
+            return Vec::new();
+        }
+        // Border, padding and border.
+        let inner = Rect::new(rect.x + 2, rect.y + 1, rect.width - 4, rect.height - 2);
+        // `width` cells at column `dx` of row `row` of the inside, clipped.
+        let cell = |dx: u16, row: u16, width: u16| {
+            Rect::new(
+                inner.x.saturating_add(dx),
+                inner.y.saturating_add(row),
+                width,
+                1,
+            )
+            .intersection(inner)
+        };
+        let mut out = Vec::new();
+        match self.modal {
+            Modal::ConnectionForm(f) => {
+                let rows = form_field_rows(f, usize::from(inner.width), usize::from(inner.height));
+                for (field, row) in rows {
+                    let row = u16::try_from(row).unwrap_or(u16::MAX);
+                    out.push((FieldHit::Form(field), cell(0, row, inner.width)));
+                }
+            }
+            Modal::Export(st) if st.connecting.is_none() => {
+                let vx = u16::try_from(export_label_width() + 2).unwrap_or(u16::MAX);
+                for (row, field) in st.fields().into_iter().enumerate() {
+                    let row = u16::try_from(row).unwrap_or(u16::MAX);
+                    out.push((FieldHit::Export(field), cell(0, row, inner.width)));
+                    match field {
+                        ExportField::Format => {
+                            let (prev, next) =
+                                (next_format(st.format, false), next_format(st.format, true));
+                            let text = text_cols(st.format.label());
+                            out.push((FieldHit::ExportFormat(prev), cell(vx, row, 1)));
+                            out.push((FieldHit::ExportFormat(next), cell(vx + 1, row, text + 3)));
+                        }
+                        ExportField::Scope => {
+                            let (other, label) = match st.scope {
+                                ExportScope::Loaded => (ExportScope::All, Msg::ExportScopeLoaded),
+                                ExportScope::All => (ExportScope::Loaded, Msg::ExportScopeAll),
+                            };
+                            let width = text_cols(tr(label)) + 4;
+                            out.push((FieldHit::ExportScope(other), cell(vx, row, width)));
+                        }
+                        ExportField::Headers => {
+                            out.push((FieldHit::ExportHeaders, cell(vx, row, 3)));
+                        }
+                        ExportField::Path | ExportField::Table => {}
+                    }
+                }
+            }
+            Modal::CopyAs(st) => {
+                // `Format: ◀ NAME ▶`
+                let vx = text_cols(tr(Msg::CopyAsFormat)) + 2;
+                let text = text_cols(st.format.label());
+                out.push((
+                    FieldHit::CopyFormat(next_format(st.format, false)),
+                    cell(vx, 0, 1),
+                ));
+                out.push((
+                    FieldHit::CopyFormat(next_format(st.format, true)),
+                    cell(vx + 1, 0, text + 3),
+                ));
+                out.push((FieldHit::CopyHeaders, cell(0, 1, inner.width)));
+            }
+            _ => {}
+        }
+        out.retain(|(_, r)| r.width > 0 && r.height > 0);
+        out
     }
 
     /// Rectangle the modal occupies within `area`.
@@ -4507,6 +4646,129 @@ mod tests {
         assert_eq!(rects[0].1.y, rect.bottom() - 1);
         let close = v.close_rect(area).unwrap();
         assert_eq!((close.x, close.y), (rect.right() - 3, rect.y));
+    }
+
+    /// The text of the cells of `rect` on the screen drawn for `m`.
+    fn cells_at(m: &Modal, area: Rect, rect: Rect) -> String {
+        let mut buf = Buffer::empty(area);
+        view_of(m, false).render(area, &mut buf);
+        (rect.x..rect.right())
+            .map(|x| buf[(x, rect.y)].symbol().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn form_field_rects_follow_the_visible_rows() {
+        init(Locale::PtBr);
+        let area = Rect::new(0, 0, 80, 24);
+        let f = ConnectionFormState {
+            kind: DriverKind::Postgres,
+            ..Default::default()
+        };
+        let m = Modal::ConnectionForm(Box::new(f));
+        let rects = view_of(&m, false).field_rects(area);
+        let Modal::ConnectionForm(f) = &m else {
+            panic!()
+        };
+        assert_eq!(
+            rects.iter().map(|(h, _)| *h).collect::<Vec<_>>(),
+            f.fields()
+                .into_iter()
+                .map(FieldHit::Form)
+                .collect::<Vec<_>>()
+        );
+        let port = rects
+            .iter()
+            .find(|(h, _)| *h == FieldHit::Form(FormField::Port))
+            .unwrap()
+            .1;
+        assert!(cells_at(&m, area, port).starts_with(tr(Msg::FormPort)));
+    }
+
+    #[test]
+    fn form_field_rects_only_cover_fields_on_screen() {
+        init(Locale::PtBr);
+        // A short terminal scrolls the form down to the focused field.
+        let area = Rect::new(0, 0, 80, 12);
+        let f = ConnectionFormState {
+            kind: DriverKind::Postgres,
+            ssh_on: true,
+            field: FormField::SshKey,
+            ..Default::default()
+        };
+        let m = Modal::ConnectionForm(Box::new(f));
+        let rects = view_of(&m, false).field_rects(area);
+        let rect = view_of(&m, false).rect(area);
+        assert!(rects.len() < 12, "{rects:?}");
+        assert!(rects
+            .iter()
+            .any(|(h, _)| *h == FieldHit::Form(FormField::SshKey)));
+        assert!(!rects
+            .iter()
+            .any(|(h, _)| *h == FieldHit::Form(FormField::Name)));
+        for (_, r) in &rects {
+            assert!(r.y > rect.y && r.bottom() < rect.bottom(), "{r:?}");
+        }
+        let key = rects
+            .iter()
+            .find(|(h, _)| *h == FieldHit::Form(FormField::SshKey))
+            .unwrap()
+            .1;
+        assert!(cells_at(&m, area, key).starts_with(tr(Msg::FormSshKey)));
+    }
+
+    #[test]
+    fn export_field_rects_cover_the_options() {
+        init(Locale::PtBr);
+        let area = Rect::new(0, 0, 80, 24);
+        let m = export_form(true);
+        let rects = view_of(&m, false).field_rects(area);
+        let at = |h: FieldHit| rects.iter().find(|(x, _)| *x == h).map(|(_, r)| *r);
+        let prev = at(FieldHit::ExportFormat(Format::Csv)).unwrap();
+        let next = at(FieldHit::ExportFormat(Format::Json)).unwrap();
+        assert_eq!(cells_at(&m, area, prev), "◀");
+        assert!(cells_at(&m, area, next).ends_with('▶'));
+        let scope = at(FieldHit::ExportScope(ExportScope::All)).unwrap();
+        assert_eq!(scope.y, prev.y + 1);
+        assert!(at(FieldHit::ExportHeaders).is_some());
+        assert!(at(FieldHit::Export(ExportField::Path)).is_some());
+        // No scope field, no scope option.
+        let m = export_form(false);
+        assert!(!view_of(&m, false)
+            .field_rects(area)
+            .iter()
+            .any(|(h, _)| matches!(h, FieldHit::ExportScope(_))));
+        // Nothing while connecting.
+        let mut st = export_state(&m).clone();
+        st.connecting = Some(1);
+        assert!(view_of(&Modal::Export(st), false)
+            .field_rects(area)
+            .is_empty());
+    }
+
+    #[test]
+    fn click_field_steps_like_the_keys() {
+        init(Locale::PtBr);
+        let mut m = export_form(true);
+        assert!(m.click_field(FieldHit::ExportFormat(Format::Json)));
+        let st = export_state(&m);
+        assert_eq!(st.format, Format::Json);
+        assert_eq!(st.path, "~/console-1.json");
+        assert!(m.click_field(FieldHit::ExportScope(ExportScope::All)));
+        assert_eq!(export_state(&m).scope, ExportScope::All);
+        let mut m = export_form(false);
+        assert!(!m.click_field(FieldHit::ExportScope(ExportScope::All)));
+        assert_eq!(export_state(&m).scope, ExportScope::Loaded);
+        let Modal::Export(st) = &mut m else { panic!() };
+        st.connecting = Some(1);
+        assert!(!m.click_field(FieldHit::ExportHeaders));
+        let mut m = Modal::CopyAs(CopyAsState {
+            format: Format::Csv,
+            headers: true,
+        });
+        assert!(m.click_field(FieldHit::CopyFormat(Format::Json)));
+        assert!(m.click_field(FieldHit::CopyHeaders));
+        assert!(matches!(&m, Modal::CopyAs(s) if s.format == Format::Json && !s.headers));
     }
 
     #[test]
