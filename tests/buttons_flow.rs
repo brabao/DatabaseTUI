@@ -288,13 +288,17 @@ fn on_row(t: &mut TestApp, needle: &str, y: u16) -> (u16, u16) {
     (u16::try_from(line[..byte].chars().count()).unwrap(), y)
 }
 
-fn editor_bottom(t: &TestApp) -> u16 {
-    let r = databasetui::app::layout::compute(
+fn editor_rect(t: &TestApp) -> ratatui::layout::Rect {
+    databasetui::app::layout::compute(
         ratatui::layout::Rect::new(0, 0, 120, 40),
         t.app.visibility(),
         t.app.panel_sizes(),
-    );
-    r.editor.bottom() - 1
+    )
+    .editor
+}
+
+fn editor_bottom(t: &TestApp) -> u16 {
+    editor_rect(t).bottom() - 1
 }
 
 #[test]
@@ -302,9 +306,11 @@ fn run_button_runs() {
     let mut t = TestApp::with_buttons();
     t.pick_connection();
     t.type_str("select 1");
-    let (x, y) = t.find_on_screen("[▶");
-    assert_eq!(y, editor_bottom(&t));
-    t.click(x + 1, y);
+    t.screen();
+    let r = editor_hit(&t, Action::Run).expect("run on the editor");
+    // On the top border, after the header.
+    assert_eq!(r.y, editor_rect(&t).y);
+    t.click(r.x, r.y);
     t.pump_until("the result", TIMEOUT, |a| TestApp::result_rows(a) == 1);
 }
 
@@ -318,9 +324,9 @@ fn stop_button_is_dim_until_running() {
     t.type_str(LONG_QUERY);
     t.plain(KeyCode::F(5));
     t.pump_until("running", TIMEOUT, |a| a.tabs().active().is_busy());
-    let (x, y) = t.find_on_screen("[■");
-    assert!(editor_hit(&t, Action::Cancel).is_some());
-    t.click(x + 1, y);
+    t.screen();
+    let r = editor_hit(&t, Action::Cancel).expect("stop on the editor");
+    t.click(r.x, r.y);
     t.pump_until("cancelled", TIMEOUT, |a| !a.tabs().active().is_busy());
     t.screen();
     assert!(editor_hit(&t, Action::Cancel).is_none());
@@ -345,8 +351,8 @@ fn commit_rollback_only_with_a_transaction() {
     t.screen();
     assert!(editor_hit(&t, Action::Commit).is_some());
     assert!(editor_hit(&t, Action::Rollback).is_some());
-    let (x, y) = t.find_on_screen("[Commit");
-    t.click(x + 1, y);
+    let r = editor_hit(&t, Action::Commit).expect("commit on the editor");
+    t.click(r.x, r.y);
     t.pump_until("committed", TIMEOUT, |a| {
         a.tabs().active().tx == TxState::Idle
     });
@@ -362,12 +368,19 @@ fn keys_app(toml: &str) -> TestApp {
     })
 }
 
+/// The tip of the editor's button of `action`.
+fn editor_tip(t: &mut TestApp, action: Action) -> databasetui::ui::hit::Tip {
+    t.screen();
+    let r = editor_hit(t, action).expect("the button");
+    t.app.hits().tip_at(r.x, r.y).expect("its tip").1.clone()
+}
+
 #[test]
-fn remapped_key_shows_on_the_label() {
+fn remapped_key_shows_in_the_tip() {
     let mut t = keys_app("[keys]\nrun = \"F10\"");
-    // Wide enough for every button to show its key.
-    let s = t.screen_sized(300, 40);
-    assert!(s.contains(&format!("{} F10", tr(Msg::BtnRun))), "{s}");
+    let tip = editor_tip(&mut t, Action::Run);
+    assert_eq!(tip.key.as_deref(), Some("F10"));
+    assert_eq!(tip.name, tr(Msg::BtnRun));
 }
 
 #[test]
@@ -375,15 +388,9 @@ fn unbound_action_has_no_key() {
     let mut t = keys_app("[keys]\nrun = []");
     t.pick_connection();
     t.type_str("select 1");
-    let s = t.screen_sized(300, 40);
-    assert!(s.contains(&format!("▶ {}]", tr(Msg::BtnRun))), "{s}");
-    let (y, line) = s
-        .lines()
-        .enumerate()
-        .find(|(_, l)| l.contains("[▶"))
-        .unwrap();
-    let x = line.find("[▶").map(|b| line[..b].chars().count()).unwrap();
-    t.click(u16::try_from(x).unwrap() + 1, u16::try_from(y).unwrap());
+    assert_eq!(editor_tip(&mut t, Action::Run).key, None);
+    let r = editor_hit(&t, Action::Run).expect("run on the editor");
+    t.click(r.x, r.y);
     t.pump_until("the result", TIMEOUT, |a| TestApp::result_rows(a) == 1);
 }
 
@@ -491,8 +498,16 @@ fn editor_buttons_80x24() {
 fn plus_opens_a_console() {
     let mut t = TestApp::with_buttons();
     assert_eq!(t.app.tabs().len(), 1);
-    let (x, y) = t.find_on_screen("+");
-    t.click(x, y);
+    t.screen();
+    let r = t
+        .app
+        .hits()
+        .rect_of(Target::Button {
+            id: ButtonId::Action(Action::NewConsole),
+            panel: None,
+        })
+        .expect("the + of the tabs bar");
+    t.click(r.x, r.y);
     assert_eq!(t.app.tabs().len(), 2);
 }
 
@@ -730,9 +745,7 @@ fn button_focuses_its_panel_first() {
 fn empty_databases_shows_new_connection_label() {
     let t = TestApp::with_connections_toml("ai_notice_accepted = true\n");
     let mut t = buttons_on(t);
-    let want = format!("[+ {}", tr(Msg::BtnNewConnection));
-    let screen = t.screen();
-    assert!(screen.contains(&want), "{screen}");
+    assert!(panel_hit(&mut t, Action::DbNewConnection, Focus::Databases).is_some());
     assert!(panel_hit(&mut t, Action::DbEditConnection, Focus::Databases).is_none());
 }
 
@@ -766,21 +779,21 @@ fn run_query(t: &mut TestApp, sql: &str) {
     t.pump_until("the result", TIMEOUT, |a| TestApp::result_rows(a) > 0);
 }
 
-/// The dock's bottom border row on the 120x40 screen.
-fn dock_bottom(t: &TestApp) -> u16 {
+/// The dock's top border row on the 120x40 screen.
+fn dock_top(t: &TestApp) -> u16 {
     let r = databasetui::app::layout::compute(
         ratatui::layout::Rect::new(0, 0, 120, 40),
         t.app.visibility(),
         t.app.panel_sizes(),
     );
-    r.bottom.map_or(0, |b| b.bottom() - 1)
+    r.bottom.map_or(0, |b| b.y)
 }
 
 fn dock_button(
     t: &TestApp,
     which: BottomTab,
     action: Action,
-) -> Option<databasetui::ui::button_bar::Button> {
+) -> Option<databasetui::ui::icon_bar::IconButton> {
     t.app
         .dock_buttons(which)
         .into_iter()
@@ -791,10 +804,9 @@ fn dock_button(
 fn result_export_button() {
     let mut t = TestApp::with_buttons();
     run_query(&mut t, "select name from customers");
-    let want = format!("[{}", tr(Msg::BtnExport));
-    let (x, y) = t.find_on_screen(&want);
-    assert_eq!(y, dock_bottom(&t));
-    t.click(x + 1, y);
+    let r = dock_hit(&mut t, Action::ExportResult).expect("export on the dock");
+    assert_eq!(r.y, dock_top(&t));
+    t.click(r.x, r.y);
     assert!(matches!(t.app.modal(), Some(Modal::Export(_))));
     assert_eq!(t.app.focus(), Focus::Bottom);
 }
@@ -921,25 +933,25 @@ fn empty_result_has_run() {
     let mut t = TestApp::with_buttons();
     t.pick_connection();
     t.type_str("select 1");
-    let want = format!("[▶ {}", tr(Msg::BtnRun));
     let r = dock_hit(&mut t, Action::Run).expect("run on the dock");
-    assert_eq!(r.y, dock_bottom(&t));
+    assert_eq!(r.y, dock_top(&t));
     assert!(t
         .screen()
         .lines()
         .nth(usize::from(r.y))
         .unwrap()
-        .contains(&want));
+        .contains("╭ ▶ "));
     t.click(r.x, r.y);
     t.pump_until("the result", TIMEOUT, |a| TestApp::result_rows(a) == 1);
 }
 
+/// What the Output filter's tooltip says (it names the current value).
 fn output_label(t: &TestApp) -> Option<String> {
     t.app
         .dock_buttons(BottomTab::Output)
         .into_iter()
         .find(|b| b.id == ButtonId::Action(Action::OutputFilter))
-        .map(|b| b.label)
+        .map(|b| b.description)
 }
 
 #[test]
@@ -948,8 +960,8 @@ fn output_filter_button_cycles() {
     t.plain(KeyCode::F(4));
     t.screen();
     let before = output_label(&t).expect("filter button");
-    // The label names the current value, "all" too.
-    assert_eq!(before, tr(Msg::BtnFilterAll));
+    // The tip names the current value, "all" too.
+    assert!(before.contains(tr(Msg::BtnFilterAll)), "{before}");
     press(&mut t, Action::OutputFilter, Focus::Bottom);
     let after = output_label(&t).expect("filter button");
     assert_ne!(before, after);
@@ -995,7 +1007,7 @@ fn ai_send_button() {
     assert!(dock_hit(&mut t, Action::AiSend).is_none());
     t.type_str("hello");
     let r = dock_hit(&mut t, Action::AiSend).expect("send button");
-    assert_eq!(r.y, dock_bottom(&t));
+    assert_eq!(r.y, dock_top(&t));
     t.click(r.x, r.y);
     t.pump_until("the answer", TIMEOUT, |a| {
         a.ai_conversation().is_some_and(|c| c.turns.len() >= 2)
@@ -1186,8 +1198,8 @@ fn press_new_connection_by_key(t: &mut TestApp) {
 /// Runs a query and opens the Export dialog from the dock button.
 fn open_export(t: &mut TestApp) {
     run_query(t, "select name from customers");
-    let (x, y) = t.find_on_screen(&format!("[{}", tr(Msg::BtnExport)));
-    t.click(x + 1, y);
+    let r = dock_hit(t, Action::ExportResult).expect("export on the dock");
+    t.click(r.x, r.y);
     assert!(matches!(t.app.modal(), Some(Modal::Export(_))));
 }
 
@@ -1571,8 +1583,9 @@ fn double_click_on_run_runs_once() {
     let mut t = TestApp::with_buttons();
     t.pick_connection();
     t.type_str("select 1");
-    let (x, y) = t.find_on_screen("[▶");
-    t.double_click(x + 1, y);
+    t.screen();
+    let r = editor_hit(&t, Action::Run).expect("run on the editor");
+    t.double_click(r.x, r.y);
     t.pump_until("the result", TIMEOUT, |a| {
         TestApp::result_rows(a) == 1 && !a.tabs().active().is_busy()
     });
@@ -1586,12 +1599,13 @@ fn double_click_on_a_dialog_button_does_not_fall_through() {
     let mut t = TestApp::with_buttons();
     t.pick_connection();
     t.type_str("select 1");
+    let cursor = t.app.tabs().active().buffer.cursor();
     // The delete-file question over the Files panel.
     t.key(KeyCode::Left, KeyModifiers::ALT);
     t.plain(KeyCode::Char('d'));
     assert!(matches!(t.app.modal(), Some(Modal::Confirm { .. })));
-    t.screen_sized(80, 24);
-    // Near the end of [Confirmar Enter], over the editor's [▶] (checked
+    t.screen();
+    // Near the end of [Confirmar Enter], over the editor's text (checked
     // below, once the dialog is gone).
     let r = t
         .app
@@ -1611,29 +1625,18 @@ fn double_click_on_a_dialog_button_does_not_fall_through() {
     t.mouse_wait(20);
     t.mouse(ev(MouseEventKind::Up(MouseButton::Left)));
     assert!(t.app.modal().is_none());
-    // The screen is drawn again, with the editor's Run under the pointer.
-    t.screen_sized(80, 24);
-    assert!(
-        matches!(
-            t.app.hits().at(x, y),
-            Some(Target::Button {
-                id: ButtonId::Action(Action::Run),
-                ..
-            })
-        ),
-        "{:?}\n{}",
-        t.app.hits().at(x, y),
-        t.screen_sized(80, 24)
-    );
+    let focus = t.app.focus();
+    assert_ne!(focus, Focus::Editor);
+    // The screen is drawn again, with the editor's text under the pointer.
+    t.screen();
+    assert_eq!(t.app.hits().at(x, y), Some(Target::EditorText));
     // Second press of the double click: swallowed.
     t.mouse_wait(100);
     t.mouse(ev(MouseEventKind::Down(MouseButton::Left)));
     t.mouse_wait(20);
     t.mouse(ev(MouseEventKind::Up(MouseButton::Left)));
-    assert!(!t.app.tabs().active().is_busy());
-    t.pump_for(std::time::Duration::from_millis(100));
-    assert_eq!(TestApp::result_rows(&t.app), 0);
-    assert!(t.app.output().entries.is_empty());
+    assert_eq!(t.app.focus(), focus);
+    assert_eq!(t.app.tabs().active().buffer.cursor(), cursor);
 }
 
 // ---- Final review: the status message keeps its room ----

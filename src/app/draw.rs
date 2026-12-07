@@ -97,6 +97,15 @@ impl App {
         Some((spans, hits))
     }
 
+    /// The columns the editor's header takes on the top border (0 without
+    /// one): where the editor's buttons start.
+    pub(super) fn editor_header_width(&self) -> u16 {
+        self.editor_header_parts().map_or(0, |(spans, _)| {
+            let w: usize = spans.iter().map(|s| s.content.width()).sum();
+            u16::try_from(w).unwrap_or(u16::MAX)
+        })
+    }
+
     /// The clickable parts of the editor's header, as rectangles on the
     /// editor's top border (cut where the border's corner begins).
     pub(super) fn editor_header_hits(&self, editor: Rect) -> Vec<(Rect, ButtonId)> {
@@ -509,6 +518,48 @@ fn push_dividers(hits: &mut HitMap, r: &Rects) {
     }
 }
 
+/// The tab after `tab` in the dock: Result → Output → AI → Result.
+fn next_bottom_tab(tab: BottomTab) -> BottomTab {
+    match tab {
+        BottomTab::Result => BottomTab::Output,
+        BottomTab::Output => BottomTab::Ai,
+        BottomTab::Ai => BottomTab::Result,
+    }
+}
+
+/// The name of a dock too narrow for its three titles: only the active
+/// tab's, right-aligned on the top border; a click shows the next tab.
+fn draw_bottom_name(
+    f: &mut Frame,
+    dock: Rect,
+    active: BottomTab,
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
+    let name = tr(match active {
+        BottomTab::Result => Msg::ResultTitleEmpty,
+        BottomTab::Output => Msg::OutputTitle,
+        BottomTab::Ai => Msg::AiTitle,
+    });
+    let Ok(w) = u16::try_from(name.width()) else {
+        return;
+    };
+    // One border cell before the name, one (the corner) after it.
+    if w + 4 > dock.width {
+        return;
+    }
+    let x = dock.right() - 2 - w;
+    let y = dock.y;
+    let buf = f.buffer_mut();
+    buf.set_string(x - 1, y, " ", Style::default());
+    let style = Style::default()
+        .fg(theme.accent)
+        .add_modifier(Modifier::BOLD);
+    buf.set_string(x, y, name, style);
+    buf.set_string(x + w, y, " ", Style::default());
+    hits.push(Rect::new(x, y, w, 1), Target::BottomTab(next_bottom_tab(active)));
+}
+
 /// Narrowest dock that has room for its titles next to the panel's own.
 const BOTTOM_TITLES_MIN: u16 = 70;
 
@@ -521,7 +572,11 @@ fn draw_bottom_titles(
     theme: &Theme,
     hits: &mut HitMap,
 ) {
-    if dock.width < BOTTOM_TITLES_MIN || dock.height == 0 {
+    if dock.height == 0 || dock.width < 4 {
+        return;
+    }
+    if dock.width < BOTTOM_TITLES_MIN {
+        draw_bottom_name(f, dock, active, theme, hits);
         return;
     }
     let tabs = [

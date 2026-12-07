@@ -2,7 +2,7 @@
 source: src/ui/ai_panel.rs
 expression: "screen(panel(Some(&conv), None, &theme, locale), w, h)"
 ---
-╭ AI ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │vendas_prod/loja · claude-opus-5-5                                                                   mode: ● Read-only│
 │you: por que o total de novembro deu 182.340 e não 179.900?                                                           │
 │▸ thought                                                                                                             │

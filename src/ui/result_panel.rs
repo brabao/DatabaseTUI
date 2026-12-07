@@ -6,7 +6,7 @@ use std::fmt::Display;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
+use ratatui::text::Line;
 use ratatui::widgets::{Block, BorderType, Borders, StatefulWidget, Widget};
 
 use crate::app::keys::{Action, Bindings};
@@ -129,7 +129,9 @@ fn draw_strip(
 }
 
 /// The panel's title for result tab `tab`: `Plan` for a plan, else
-/// [`title`] of its result.
+/// [`title`] of its result. Until the status bar shows it (the summary),
+/// nothing draws it.
+#[allow(dead_code)]
 fn tab_title(tab: Option<&ResultTab>) -> String {
     match tab {
         Some(ResultTab {
@@ -139,6 +141,7 @@ fn tab_title(tab: Option<&ResultTab>) -> String {
     }
 }
 
+#[allow(dead_code)]
 fn title(rs: Option<&ResultSet>) -> String {
     let Some(rs) = rs else {
         return tr(Msg::ResultTitleEmpty).to_string();
@@ -195,11 +198,7 @@ impl Widget for ResultPanel<'_> {
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(border))
-            .title(Span::styled(
-                format!(" {} ", tab_title(self.results.active())),
-                Style::default().fg(t.accent),
-            ));
+            .border_style(Style::default().fg(border));
         let mut inner = block.inner(area);
         block.render(area, buf);
         if inner.width == 0 || inner.height == 0 {
@@ -584,14 +583,12 @@ mod tests {
             tab_title(results.active()),
             format!("{} · {}", tr(Msg::PlanTitle), tr(Msg::PlanEstimated))
         );
+        // The border carries no title: the summary is the status bar's.
         let term = draw_tabs(&mut results, 40, 6);
         let top: String = (0..40)
             .map(|x| term.backend().buffer()[(x, 0)].symbol().to_string())
             .collect();
-        assert!(
-            top.contains(&format!(" {} · ", tr(Msg::PlanTitle))),
-            "{top}"
-        );
+        assert!(!top.contains(tr(Msg::PlanTitle)), "{top}");
     }
 
     #[test]

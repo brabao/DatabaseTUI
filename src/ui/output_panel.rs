@@ -4,7 +4,7 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
-use ratatui::text::{Line, Span};
+use ratatui::text::Line;
 use ratatui::widgets::{Block, BorderType, Borders, Widget};
 
 use jiff::fmt::strtime;
@@ -13,7 +13,7 @@ use jiff::Timestamp;
 
 use crate::i18n::{tr, Msg};
 use crate::output::{
-    summary_text, HistoryEntry, OutputFilter, OutputPanelState, RunSource, RunStatus,
+    summary_text, HistoryEntry, OutputPanelState, RunSource, RunStatus,
 };
 use crate::result::fit;
 use crate::ui::hit::{follow, HitMap, Target};
@@ -120,23 +120,10 @@ impl Widget for OutputPanel<'_> {
         } else {
             t.border
         };
-        let mut title = format!(" {}", tr(Msg::OutputTitle));
-        match s.filter {
-            OutputFilter::All => {}
-            OutputFilter::Tab(_) => title.push_str(&format!(" · {}", tr(Msg::OutputFilterTab))),
-            OutputFilter::Connection(_) => {
-                title.push_str(&format!(" · {}", tr(Msg::OutputFilterConnection)));
-            }
-        }
-        if let Some(q) = s.search.as_ref().filter(|q| !q.text.is_empty()) {
-            title.push_str(&format!(" · /{}", clean(&q.text)));
-        }
-        title.push(' ');
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(border))
-            .title(Span::styled(title, Style::default().fg(t.accent)));
+            .border_style(Style::default().fg(border));
         let inner = block.inner(area);
         block.render(area, buf);
         if inner.height == 0 || inner.width == 0 {
@@ -197,6 +184,7 @@ impl Widget for OutputPanel<'_> {
 mod tests {
     use super::*;
     use crate::db::types::StatementKind;
+    use crate::output::OutputFilter;
     use crate::i18n::{init, Locale};
     use crossterm::event::{KeyCode, KeyEvent};
 

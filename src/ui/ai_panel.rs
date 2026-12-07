@@ -445,11 +445,7 @@ impl Widget for AiPanel<'_> {
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(border))
-            .title(Span::styled(
-                format!(" {} ", self.t(Msg::AiTitle)),
-                Style::default().fg(th.accent),
-            ));
+            .border_style(Style::default().fg(border));
         let inner = block.inner(area);
         block.render(area, buf);
         if inner.height == 0 || inner.width == 0 {

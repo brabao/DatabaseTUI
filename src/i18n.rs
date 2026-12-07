@@ -1218,6 +1218,8 @@ pub enum Msg {
     TipFindNext,
     /// Tooltip: Close the find bar
     TipFindClose,
+    /// Tooltip: Choose the tab's connection
+    TipChooseConnection,
     /// Tooltip: Replace this match
     TipReplace,
     /// Tooltip: Replace every match
@@ -2925,6 +2927,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::En, Msg::TipFindNext) => "Go to the next match",
         (Locale::PtBr, Msg::TipFindNext) => "Vai para a próxima ocorrência",
         (Locale::En, Msg::TipFindClose) => "Close the find bar",
+        (Locale::En, Msg::TipChooseConnection) => "Choose the tab's connection",
+        (Locale::PtBr, Msg::TipChooseConnection) => "Escolhe a conexão da aba",
         (Locale::PtBr, Msg::TipFindClose) => "Fecha a barra de busca",
         (Locale::En, Msg::TipReplace) => "Replace this match",
         (Locale::PtBr, Msg::TipReplace) => "Substitui esta ocorrência",

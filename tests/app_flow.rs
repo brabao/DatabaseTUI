@@ -74,12 +74,11 @@ fn run_query_end_to_end() {
     let rows = trf(Msg::OutputRows, &[("n", &2)]);
     let s = t.screen();
     assert!(s.contains("Ana") && s.contains("Bia"), "{s}");
-    assert!(s.contains(&rows), "{s}");
 
     t.pump_until("history entry", TIMEOUT, |a| !a.output().entries.is_empty());
     t.plain(KeyCode::F(4));
+    // The Output shows the run: its rows and connection.
     let s = t.screen();
-    assert!(s.contains(&border_title(tr(Msg::OutputTitle))), "{s}");
     assert!(
         s.lines()
             .any(|l| l.contains(&rows) && l.contains(CONN_NAME)),
@@ -274,7 +273,8 @@ fn toggle_panels() {
     let mut t = TestApp::new();
     let files = border_title(tr(Msg::FilesTitle));
     let dbs = border_title(tr(Msg::DbTreeTitle));
-    let result = border_title(tr(Msg::ResultTitleEmpty));
+    // The dock has no left title: its tab names say which panel it is.
+    let result = format!(" {} │", tr(Msg::ResultTitleEmpty));
     let s = t.screen();
     assert!(
         s.contains(&files) && s.contains(&dbs) && s.contains(&result),
@@ -561,9 +561,6 @@ fn stop_on_pending_page_keeps_rows() {
         assert!(a.tabs().active().running.is_none());
     };
     check(&t.app);
-    let title = border_title(&trf(Msg::ResultTitle, &[("n", &500), ("more", &"+")]));
-    let s = t.screen();
-    assert!(s.contains(&title), "{s}");
     // The worker's Failed{Cancelled} for the stopped run arrives later.
     t.pump_for(Duration::from_millis(300));
     check(&t.app);
@@ -903,11 +900,7 @@ fn non_last_paged_statement_never_fetches_more() {
     assert!(!t.app.tabs().active().fetching);
     t.pump_for(Duration::from_millis(100));
     assert_eq!(TestApp::result_rows(&t.app), 500);
-    let s = t.screen();
-    assert!(
-        s.contains(&trf(Msg::ResultTitle, &[("n", &500), ("more", &"+")])),
-        "{s}"
-    );
+
 }
 
 #[test]

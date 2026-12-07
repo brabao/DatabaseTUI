@@ -63,6 +63,8 @@ pub enum Icon {
     Filter,
     /// Create a connection.
     NewConnection,
+    /// Choose the tab's connection (the AI with no connection).
+    ChooseConnection,
     /// Edit a connection.
     EditConnection,
     /// Delete a connection.
@@ -160,6 +162,7 @@ impl Icon {
         Icon::Delete,
         Icon::Filter,
         Icon::NewConnection,
+        Icon::ChooseConnection,
         Icon::EditConnection,
         Icon::DeleteConnection,
         Icon::Reload,
@@ -212,6 +215,7 @@ fn unicode(icon: Icon) -> Option<&'static str> {
         Icon::Find | Icon::Filter | Icon::Search => "⌕",
         Icon::Close => "×",
         Icon::NewTab | Icon::NewFile | Icon::NewConnection => "+",
+        Icon::ChooseConnection => "⊕",
         Icon::NewFolder => "+/",
         Icon::Rename | Icon::EditConnection => "✎",
         Icon::Delete | Icon::DeleteConnection => "✗",
@@ -288,6 +292,7 @@ fn nerd(icon: Icon) -> &'static str {
         Icon::Rename => "\u{f0cb6}",
         Icon::Delete => "\u{f0a7a}",
         Icon::NewConnection => "\u{f1633}",
+        Icon::ChooseConnection => "\u{f04e1}",
         Icon::EditConnection => "\u{f162b}",
         Icon::DeleteConnection => "\u{f1635}",
         Icon::Reload => "\u{f0450}",
