@@ -35,9 +35,15 @@ Com `mouse = true` os painéis também desenham pequenos botões nas bordas e na
 status. Um botão é um clique num rótulo como `[Executar F5]`; faz o que a sua tecla faz, e
 o rótulo mostra a tecla que você definiu para ele. Desligue-os com `buttons = false` no
 `config.toml`, ou só na sessão com "Mostrar/ocultar botões" na paleta de comandos. Quando o
-painel é estreito, os rótulos encolhem por etapas: rótulo e tecla, só o rótulo, só o ícone
-e, por fim, os botões de menor prioridade somem. Um botão que não pode agir agora fica
-apagado e não responde a cliques; num painel vazio ele é omitido.
+painel é estreito, os botões menos importantes (como Salvar, Buscar e Substituir no editor)
+somem primeiro, para que os outros mantenham rótulo e tecla; depois os rótulos encolhem por
+etapas: só o rótulo, só o ícone; e só então os demais botões somem. Um botão que não pode
+agir agora fica apagado e não responde a cliques; num painel vazio ele é omitido. Um duplo
+clique num botão conta como um clique só. Na barra de status a mensagem vem primeiro:
+enquanto há uma, os botões dali encolhem até o ícone se ela precisar do espaço.
+
+O `[■ Parar]` do editor para o que roda na aba, inclusive a resposta da IA (com o foco
+no editor, a tecla de cancelar, `F9`, deixa uma resposta da IA em andamento seguir).
 
 | Onde | Botões |
 |---|---|
