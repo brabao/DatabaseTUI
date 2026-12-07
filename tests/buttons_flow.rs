@@ -2,13 +2,14 @@
 
 mod common;
 
-use crossterm::event::{KeyCode, KeyModifiers};
-use databasetui::ai::testing::{text, FakeFactory, FakeProvider, FakeStep};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use databasetui::ai::testing::{call, text, FakeFactory, FakeProvider, FakeStep};
 use databasetui::app::keys::Action;
 use databasetui::app::layout::BottomTab;
 use databasetui::app::layout::Focus;
+use databasetui::app::Control;
 use databasetui::config::connections::ConnectionStore;
-use databasetui::db::testing::{register_fake, FakeBehaviour};
+use databasetui::db::testing::{register_fake, FakeBehaviour, FakeExec};
 use databasetui::db::types::DriverKind;
 use databasetui::db::types::{TxMode, TxState};
 use databasetui::export::Format;
@@ -19,6 +20,7 @@ use databasetui::ui::modal::FormField;
 use databasetui::ui::modal::{Modal, PromptAction};
 use databasetui::ui::statusbar::MessageLevel;
 
+use serde_json::json;
 use std::sync::Arc;
 use tokio::sync::Notify;
 
@@ -118,11 +120,16 @@ fn release_elsewhere_does_nothing() {
 }
 
 #[test]
-fn double_click_runs_once_per_release() {
+fn double_click_on_a_button_is_one_click() {
     let mut t = TestApp::with_buttons();
     let (x, y) = on_status(&mut t, &format!("[M {}", tr(Msg::BtnMax)));
     t.double_click(x + 1, y);
-    assert!(!t.app.visibility().fullscreen);
+    assert!(t.app.visibility().fullscreen);
+    // A triple click too.
+    let mut t = TestApp::with_buttons();
+    let (x, y) = on_status(&mut t, &format!("[M {}", tr(Msg::BtnMax)));
+    t.triple_click(x + 1, y);
+    assert!(t.app.visibility().fullscreen);
 }
 
 #[test]
@@ -1216,4 +1223,282 @@ fn full_screen_80x24_pt() {
 fn full_screen_120x40_pt() {
     let mut t = full_screen_app();
     insta::assert_snapshot!(without_timing(&t.screen_sized(120, 40)));
+}
+
+// ---- Final review: a click does what the key does ----
+
+/// A click (press and release) at `(x, y)`, returning what the release did
+/// to the main loop.
+fn click_control(t: &mut TestApp, x: u16, y: u16) -> Control {
+    let ev = |kind| MouseEvent {
+        kind,
+        column: x,
+        row: y,
+        modifiers: KeyModifiers::NONE,
+    };
+    t.mouse_wait(1000);
+    let down = t.mouse(ev(MouseEventKind::Down(MouseButton::Left)));
+    assert_eq!(down, Control::Continue);
+    t.mouse_wait(20);
+    t.mouse(ev(MouseEventKind::Up(MouseButton::Left)))
+}
+
+/// What a dialog button must leave as its key would: the dialog, the
+/// status line, the focus, the panels and the tabs.
+fn modal_state(t: &TestApp) -> String {
+    let tab = t.app.tabs().active();
+    let s = format!(
+        "{:?}\n{:?}\n{:?}\n{:?}\n{}\n{}\n{:?}",
+        t.app.modal(),
+        t.app.status_message(),
+        t.app.focus(),
+        t.app.visibility(),
+        t.app.tabs().len(),
+        tab.buffer.text(),
+        tab.is_busy(),
+    );
+    s.replace(&*t.tmp.path().to_string_lossy(), "<tmp>")
+}
+
+/// For every button of the dialog `open` shows (and its close mark),
+/// checks that a click gives the same `Control` and the same state as its
+/// key on an app opened the same way. `open` gets a name unique to each
+/// app (for fake servers). Returns the `Control` of each button's click.
+fn click_is_key(name: &str, open: impl Fn(&str) -> TestApp) -> Vec<Control> {
+    let probe = open(&format!("{name}_probe"));
+    assert!(probe.app.modal().is_some(), "{name}: no dialog");
+    let buttons = probe.app.modal_buttons();
+    assert!(!buttons.is_empty(), "{name}: no buttons");
+    drop(probe);
+    // The close mark is `Esc`.
+    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    let targets: Vec<(Target, KeyEvent)> = buttons
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (Target::ModalButton(i), b.key))
+        .chain(std::iter::once((Target::ModalClose, esc)))
+        .collect();
+    let mut controls = Vec::new();
+    for (n, (target, key)) in targets.into_iter().enumerate() {
+        let mut by_key = open(&format!("{name}_k{n}"));
+        by_key.screen();
+        let want = by_key.key(key.code, key.modifiers);
+        let mut by_click = open(&format!("{name}_c{n}"));
+        by_click.screen();
+        let r = by_click
+            .app
+            .hits()
+            .rect_of(target)
+            .unwrap_or_else(|| panic!("{name}: {target:?} not on screen"));
+        let got = click_control(&mut by_click, r.x, r.y);
+        assert_eq!(got, want, "{name}: {target:?} ({key:?})");
+        assert_eq!(
+            modal_state(&by_click),
+            modal_state(&by_key),
+            "{name}: {target:?} ({key:?})"
+        );
+        controls.push(got);
+    }
+    controls
+}
+
+/// A dirty file (consoles are kept by the session) and `Ctrl+Q`.
+fn quit_dialog(_: &str) -> TestApp {
+    let mut t = TestApp::with_buttons();
+    t.key(KeyCode::Left, KeyModifiers::ALT);
+    t.plain(KeyCode::Enter);
+    t.plain(KeyCode::Char('x'));
+    t.key(KeyCode::Char('q'), KeyModifiers::CONTROL);
+    assert!(matches!(t.app.modal(), Some(Modal::Confirm { .. })));
+    t
+}
+
+#[test]
+fn quit_dialog_confirm_click_quits() {
+    let controls = click_is_key("quit", quit_dialog);
+    assert_eq!(controls[0], Control::Quit);
+}
+
+#[test]
+fn palette_run_click_quits() {
+    let controls = click_is_key("palette", |_| {
+        let mut t = TestApp::with_buttons();
+        t.key(KeyCode::Char('p'), KeyModifiers::CONTROL);
+        t.type_str(tr(Msg::KeyQuit));
+        assert!(matches!(t.app.modal(), Some(Modal::Palette(_))));
+        t
+    });
+    assert_eq!(controls[0], Control::Quit);
+}
+
+#[test]
+fn delete_connection_click_is_key() {
+    click_is_key("delete_connection", |_| {
+        let mut t = TestApp::with_buttons();
+        open_delete_connection(&mut t);
+        t
+    });
+}
+
+#[test]
+fn copy_as_and_export_clicks_are_keys() {
+    click_is_key("copy_as", |_| {
+        let mut t = TestApp::with_buttons();
+        run_query(&mut t, "select name from customers");
+        t.key(KeyCode::Down, KeyModifiers::ALT);
+        let action = Action::CopyAs;
+        let r = panel_hit(&mut t, action, Focus::Bottom).expect("copy as");
+        t.click(r.x, r.y);
+        assert!(matches!(t.app.modal(), Some(Modal::CopyAs(_))));
+        t
+    });
+    click_is_key("export", |_| {
+        let mut t = TestApp::with_buttons();
+        open_export(&mut t);
+        t
+    });
+}
+
+#[test]
+fn confirm_analyze_click_is_key() {
+    click_is_key("buttons_confirm_analyze", |name| {
+        let mut t = fake_pg_app(name);
+        t.type_str("delete from t");
+        t.key(KeyCode::Char('e'), KeyModifiers::ALT);
+        assert!(matches!(t.app.modal(), Some(Modal::ConfirmAnalyze { .. })));
+        t
+    });
+}
+
+#[test]
+fn password_click_is_key() {
+    click_is_key("buttons_password", |name| {
+        let host = format!("fake://{name}");
+        register_fake(
+            DriverKind::Postgres,
+            FakeBehaviour::new(&host).password("ok"),
+        );
+        let toml = format!(
+            "[[connection]]\nid = \"f1\"\nname = \"fake\"\nkind = \"postgres\"\n\
+             host = \"{host}\"\nport = 5432\nuser = \"u\"\ndatabase = \"app\"\n"
+        );
+        let mut t = TestApp::with_toml_and_settings(&toml, |s| s.buttons = true);
+        t.plain(KeyCode::F(6));
+        t.plain(KeyCode::Enter);
+        t.plain(KeyCode::Enter);
+        t.type_str("select 1");
+        t.plain(KeyCode::F(5));
+        t.pump_until("the password dialog", TIMEOUT, |a| {
+            matches!(a.modal(), Some(Modal::Password { .. }))
+        });
+        t.type_str("ok");
+        t
+    });
+}
+
+#[test]
+fn ai_confirm_click_is_key() {
+    click_is_key("buttons_ai_confirm", |name| {
+        let delete = "delete from pedidos";
+        let host = format!("fake://{name}");
+        register_fake(
+            DriverKind::Postgres,
+            FakeBehaviour::new(&host).respond(delete, FakeExec::Affected(3)),
+        );
+        let toml = format!(
+            "[[connection]]\nid = \"f1\"\nname = \"fake\"\nkind = \"postgres\"\n\
+             host = \"{host}\"\nport = 5432\nuser = \"u\"\ndatabase = \"app\"\n\
+             password = \"none\"\nai_notice_accepted = true\nproduction = true\n"
+        );
+        let mut t = TestApp::with_toml_and_settings(&toml, |s| s.buttons = true);
+        let fake = FakeProvider::new(vec![
+            FakeStep::Reply(call("c1", "run_sql", json!({ "sql": delete }))),
+            FakeStep::Reply(text("apagado")),
+        ]);
+        t.app.set_provider_factory(Arc::new(FakeFactory(fake)));
+        t.app.set_ai_env_key(Some("test-key".into()));
+        t.plain(KeyCode::F(6));
+        t.plain(KeyCode::Enter);
+        t.plain(KeyCode::Enter);
+        t.key(KeyCode::Char('5'), KeyModifiers::ALT);
+        t.key(KeyCode::Char('l'), KeyModifiers::CONTROL);
+        t.type_str("apague tudo");
+        t.plain(KeyCode::Enter);
+        t.pump_until("the question", TIMEOUT, |a| {
+            matches!(a.modal(), Some(Modal::AiConfirm { .. }))
+        });
+        t
+    });
+}
+
+// ---- Final review: a double click is one click ----
+
+#[test]
+fn double_click_on_run_runs_once() {
+    let mut t = TestApp::with_buttons();
+    t.pick_connection();
+    t.type_str("select 1");
+    let (x, y) = t.find_on_screen("[▶");
+    t.double_click(x + 1, y);
+    t.pump_until("the result", TIMEOUT, |a| {
+        TestApp::result_rows(a) == 1 && !a.tabs().active().is_busy()
+    });
+    t.pump_until("the history", TIMEOUT, |a| !a.output().entries.is_empty());
+    t.pump_for(std::time::Duration::from_millis(200));
+    assert_eq!(t.app.output().entries.len(), 1, "{:?}", t.app.output());
+}
+
+#[test]
+fn double_click_on_a_dialog_button_does_not_fall_through() {
+    let mut t = TestApp::with_buttons();
+    t.pick_connection();
+    t.type_str("select 1");
+    // The delete-file question over the Files panel.
+    t.key(KeyCode::Left, KeyModifiers::ALT);
+    t.plain(KeyCode::Char('d'));
+    assert!(matches!(t.app.modal(), Some(Modal::Confirm { .. })));
+    t.screen_sized(80, 24);
+    // Near the end of [Confirmar Enter], over the editor's [▶] (checked
+    // below, once the dialog is gone).
+    let r = t
+        .app
+        .hits()
+        .rect_of(Target::ModalButton(0))
+        .expect("the confirm button");
+    let (x, y) = (r.right() - 2, r.y);
+    let ev = |kind| MouseEvent {
+        kind,
+        column: x,
+        row: y,
+        modifiers: KeyModifiers::NONE,
+    };
+    // First click: confirms and closes the dialog.
+    t.mouse_wait(1000);
+    t.mouse(ev(MouseEventKind::Down(MouseButton::Left)));
+    t.mouse_wait(20);
+    t.mouse(ev(MouseEventKind::Up(MouseButton::Left)));
+    assert!(t.app.modal().is_none());
+    // The screen is drawn again, with the editor's Run under the pointer.
+    t.screen_sized(80, 24);
+    assert!(
+        matches!(
+            t.app.hits().at(x, y),
+            Some(Target::Button {
+                id: ButtonId::Action(Action::Run),
+                ..
+            })
+        ),
+        "{:?}\n{}",
+        t.app.hits().at(x, y),
+        t.screen_sized(80, 24)
+    );
+    // Second press of the double click: swallowed.
+    t.mouse_wait(100);
+    t.mouse(ev(MouseEventKind::Down(MouseButton::Left)));
+    t.mouse_wait(20);
+    t.mouse(ev(MouseEventKind::Up(MouseButton::Left)));
+    assert!(!t.app.tabs().active().is_busy());
+    t.pump_for(std::time::Duration::from_millis(100));
+    assert_eq!(TestApp::result_rows(&t.app), 0);
+    assert!(t.app.output().entries.is_empty());
 }
