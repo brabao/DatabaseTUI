@@ -308,6 +308,9 @@ pub struct App {
     /// The time mouse events happen at, when a test sets one (otherwise
     /// the clock decides what a double click is).
     mouse_clock: Option<Instant>,
+    /// The button under the pointer, while there is one (see
+    /// [`App::pointer_moved`]).
+    hover: Option<mouse::Hover>,
     /// First and last editor tab the tabs bar showed last frame.
     tabs_shown: Option<(usize, usize)>,
     /// Where the last frame drew the editor's text, and for which tab
@@ -518,6 +521,7 @@ impl App {
             hits: crate::ui::hit::HitMap::default(),
             mouse: mouse::MouseState::default(),
             mouse_clock: None,
+            hover: None,
             tabs_shown: None,
             editor_area: None,
             deferred_files: Vec::new(),
@@ -558,6 +562,9 @@ impl App {
         let before = (self.tabs.active().id, self.focus);
         let panel = (self.focus, self.vis.bottom);
         let ev = App::declined_as_cancelled(ev);
+        if mouse::ends_hover(&ev) {
+            self.hover = None;
+        }
         // Deferred Commit/Rollback actions (`tx_done`) may run while a
         // question is shown; any dialog they open queues behind it.
         let mut control = match ev {
@@ -587,6 +594,9 @@ impl App {
             self.ensure_completion_metadata(active, completion::Trigger::Implicit);
         }
         self.autosave_if_due();
+        if self.modal.is_some() {
+            self.hover = None;
+        }
         control
     }
 
@@ -873,6 +883,17 @@ impl App {
     /// `buttons` setting (the palette's "Show/hide buttons" flips it).
     pub fn buttons_on(&self) -> bool {
         self.mouse_enabled && self.buttons
+    }
+
+    /// Whether the terminal should report every pointer movement (mode
+    /// 1003): only the buttons' hover needs them.
+    pub fn wants_pointer_motion(&self) -> bool {
+        self.buttons_on()
+    }
+
+    /// The colors.
+    pub fn theme(&self) -> &Theme {
+        &self.theme
     }
 
     /// Which glyphs the UI draws (`icons` in `config.toml`).

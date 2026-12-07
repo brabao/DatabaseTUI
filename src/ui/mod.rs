@@ -18,5 +18,6 @@ pub mod result_panel;
 pub mod statusbar;
 pub mod tabs_bar;
 pub mod theme;
+pub mod tooltip;
 
 pub use theme::Theme;

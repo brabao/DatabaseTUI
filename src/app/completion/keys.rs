@@ -370,6 +370,7 @@ impl App {
             .into_iter()
             .chain(empty)
             .chain(self.ai_next_wakeup())
+            .chain(self.hover_wakeup())
             .min()
     }
 
@@ -380,6 +381,7 @@ impl App {
     /// every tick; tests pass the instant.
     pub fn poll_timers(&mut self, now: Instant) {
         self.ai_poll_timers(now);
+        self.poll_hover(now);
         let tab = self.tabs.active_mut();
         let empty_over = tab.completion.as_ref().is_some_and(|l| {
             l.items.is_empty()

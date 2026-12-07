@@ -19,23 +19,56 @@
 
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 
 use super::keys::Action;
 use super::layout::{compute, BottomTab, Divider, Focus};
 use super::nav::{Nav, NavInput};
 use super::tx::AfterTx;
+use super::event::AppEvent;
 use super::{App, Control};
 use crate::config::settings::Keymap;
 use crate::editor::vim::{Mode, Vim};
 use crate::editor::{self, EditorGeometry, Pos};
 use crate::ui::db_tree::DbTreeAction;
+use crate::ui::button_bar::ButtonId;
 use crate::ui::hit::{Side, Target};
 
 /// Longest time between two presses of a double (or triple) click.
 pub const MULTI_CLICK: Duration = Duration::from_millis(400);
 /// Lines (or rows) the wheel moves per notch.
 const WHEEL_LINES: usize = 3;
+/// How long the pointer rests on a button before its tooltip shows.
+pub const TOOLTIP_DELAY: Duration = Duration::from_millis(300);
+
+/// The button under the pointer: the cells of its icon, what clicking it
+/// does (`None` for a disabled one, which still has a tooltip), since when
+/// it is there and whether its tooltip shows yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Hover {
+    /// The icon's cells, as the last frame registered its tip.
+    pub rect: ratatui::layout::Rect,
+    /// The button, when it is enabled (drawn inverted).
+    pub id: Option<ButtonId>,
+    /// The panel its bar is on (`None` for the status bar).
+    pub panel: Option<Focus>,
+    /// When the pointer arrived.
+    pub since: Instant,
+    /// Whether the tooltip shows.
+    pub shown: bool,
+}
+
+/// Whether `ev` ends the hover: a key, a paste, a resize or any mouse
+/// event other than a plain movement (a click, the wheel, a drag).
+pub(super) fn ends_hover(ev: &AppEvent) -> bool {
+    match ev {
+        AppEvent::Input(Event::Mouse(m)) => m.kind != MouseEventKind::Moved,
+        AppEvent::Input(Event::Key(_) | Event::Paste(_) | Event::Resize(..)) => true,
+        _ => false,
+    }
+}
 
 /// What a held button is dragging.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +107,66 @@ pub(super) struct MouseState {
 }
 
 impl App {
+    /// The pointer moved to `(x, y)` without a button held (mode 1003).
+    /// Over an icon button it starts that button's hover (its tooltip
+    /// shows [`TOOLTIP_DELAY`] later); elsewhere, or under a dialog, the
+    /// hover ends. Returns whether the screen must be drawn again: only
+    /// when the button under the pointer changed, "none" included.
+    pub fn pointer_moved(&mut self, x: u16, y: u16) -> bool {
+        let rect = if self.buttons_on() && self.modal.is_none() {
+            self.hits.tip_at(x, y).map(|(r, _)| r)
+        } else {
+            None
+        };
+        if rect == self.hover.map(|h| h.rect) {
+            return false;
+        }
+        let now = self.mouse_clock.unwrap_or_else(Instant::now);
+        self.hover = rect.map(|rect| {
+            let button = self
+                .hits
+                .find(x, y, |t| matches!(t, Target::Button { .. }));
+            let (id, panel) = match button {
+                Some(Target::Button { id, panel }) => (Some(id), panel),
+                _ => (None, None),
+            };
+            Hover {
+                rect,
+                id,
+                panel,
+                since: now,
+                shown: false,
+            }
+        });
+        true
+    }
+
+    /// When the hovered button's tooltip is due, while it does not show.
+    pub(super) fn hover_wakeup(&self) -> Option<Instant> {
+        self.hover
+            .filter(|h| !h.shown)
+            .map(|h| h.since + TOOLTIP_DELAY)
+    }
+
+    /// Shows the hovered button's tooltip once its delay is over at `now`.
+    pub(super) fn poll_hover(&mut self, now: Instant) {
+        if let Some(h) = self.hover.as_mut() {
+            if !h.shown && h.since + TOOLTIP_DELAY <= now {
+                h.shown = true;
+            }
+        }
+    }
+
+    /// The button drawn inverted on the bar of `panel`.
+    pub(super) fn hovered(&self, panel: Option<Focus>) -> Option<ButtonId> {
+        self.hover.filter(|h| h.panel == panel).and_then(|h| h.id)
+    }
+
+    /// The hover whose tooltip shows.
+    pub(super) fn shown_hover(&self) -> Option<Hover> {
+        self.hover.filter(|h| h.shown)
+    }
+
     /// A mouse event (only with `mouse = true`). `Moved` does nothing.
     pub(super) fn on_mouse(&mut self, ev: MouseEvent) -> Control {
         if !self.mouse_enabled {

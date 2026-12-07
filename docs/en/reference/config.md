@@ -87,6 +87,7 @@ from 0 to 255 (a palette index). The defaults below are the truecolor values of 
 | `warning` | color | `#e0af68` | `"#rrggbb"` or 0 to 255 | Warnings |
 | `ok` | color | `#9ece6a` | `"#rrggbb"` or 0 to 255 | Success messages |
 | `production` | color | `#d7263d` | `"#rrggbb"` or 0 to 255 | Marker for production connections (see [Production safety](../guides/production-safety.md#production-connections)) |
+| `tooltip_bg` | color | `#1c202b` | `"#rrggbb"` or 0 to 255 | Background of a button's tooltip |
 
 ## `[ai]`
 
