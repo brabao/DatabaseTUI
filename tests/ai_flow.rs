@@ -928,8 +928,18 @@ fn free_mode_writes_stay_pending_until_commit() {
     // Another (normal) session does not see the row yet.
     assert_eq!(t.fixture_scalar("select count(*) from pedidos"), 3);
     assert_eq!(agent_tx(&t.app), Some(1));
+    // The status bar shows the agent's transaction, with its keys; the
+    // AI header no longer does.
     let header = header_line(&mut t);
-    assert!(header.contains(tr(Msg::AiTxOpenOne)), "{header}");
+    assert!(!header.contains(tr(Msg::AiTxOpenOne)), "{header}");
+    let status = t.status_line();
+    let want = format!(
+        "● {}   F7 {}   F8 {}",
+        tr(Msg::AiTxOpenOne),
+        tr(Msg::KeyCommit),
+        tr(Msg::KeyRollback)
+    );
+    assert!(status.contains(&want), "{status}");
     // F7 with the AI tab focused commits the agent's transaction, not the
     // editor's.
     assert!(t.app.tabs().active().session.is_none());
@@ -943,6 +953,7 @@ fn free_mode_writes_stay_pending_until_commit() {
         header.ends_with(&format!("● {}", tr(Msg::AiModeFree))),
         "{header}"
     );
+    assert!(!t.status_line().contains(tr(Msg::AiTxOpenOne)));
     // The history has the write, marked as the agent's.
     t.pump_until("the history entry", TIMEOUT, |a| {
         a.output().entries.iter().any(|e| e.sql == INSERT)
@@ -2193,5 +2204,28 @@ fn paste_goes_to_the_question_line() {
     assert!(
         turns.contains(&Turn::User("por que select * from x deu erro?".into())),
         "{turns:?}"
+    );
+}
+
+#[test]
+fn agent_tx_segment_shows_count_and_keys() {
+    let (mut t, _fake) = free_write(INSERT, vec![]);
+    let want = format!("● {}", tr(Msg::AiTxOpenOne));
+    let status = t.status_line();
+    assert!(status.contains(&want), "{status}");
+    // In the warning color, after the hint (the last segment).
+    let at = status.find(&want).unwrap();
+    let x = status[..at].chars().count() as u16;
+    t.screen();
+    let warning = databasetui::ui::Theme::default().warning;
+    let buf = {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        term.draw(|f| t.app.draw(f)).unwrap();
+        term.backend().buffer().clone()
+    };
+    assert_eq!(buf[(x, 39)].fg, warning, "{status:?}");
+    assert!(
+        status.trim_end().ends_with(tr(Msg::KeyRollback)),
+        "{status}"
     );
 }

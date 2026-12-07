@@ -39,6 +39,7 @@ mod plan;
 mod results;
 pub mod ssh;
 mod ssh_preview;
+mod status;
 pub mod tabs;
 pub mod tx;
 mod vim;
@@ -145,7 +146,6 @@ pub struct App {
     theme: Theme,
     /// The effective key bindings (defaults plus `[keys]`).
     bindings: keys::Bindings,
-    hint: String,
     tabs: Tabs,
     vis: Visibility,
     sizes: PanelSizes,
@@ -447,7 +447,6 @@ impl App {
             next_session: 0,
             next_run: 0,
             theme,
-            hint: bindings.status_hint(),
             bindings,
             tabs,
             vis: Visibility::default(),

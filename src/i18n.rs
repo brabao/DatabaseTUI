@@ -97,9 +97,13 @@ pub enum Msg {
     ViewSuffix,
     /// Marker of a unique index in the tree.
     IndexUnique,
-    /// Result panel title for a query; args `n`, `more` (`+` when more rows
-    /// exist, else empty).
+    /// A result's row count in the status bar's summary; args `n`, `more`
+    /// (`+` when more rows exist, else empty).
     ResultTitle,
+    /// The summary of a result whose run was stopped, after its rows.
+    ResultStopped,
+    /// The summary of a statement that failed.
+    ResultError,
     /// Result panel title for a data-changing statement; arg `n`.
     ResultAffected,
     /// Result panel title for a statement that returned nothing.
@@ -1588,8 +1592,12 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::FolderIndexes) => "índices",
         (Locale::En | Locale::PtBr, Msg::ViewSuffix) => "(view)",
         (Locale::En | Locale::PtBr, Msg::IndexUnique) => "unique",
-        (Locale::En, Msg::ResultTitle) => "Result — {n}{more} rows",
-        (Locale::PtBr, Msg::ResultTitle) => "Result — {n}{more} linhas",
+        (Locale::En, Msg::ResultTitle) => "{n}{more} rows",
+        (Locale::PtBr, Msg::ResultTitle) => "{n}{more} linhas",
+        (Locale::En, Msg::ResultStopped) => "stopped",
+        (Locale::PtBr, Msg::ResultStopped) => "parado",
+        (Locale::En, Msg::ResultError) => "Error",
+        (Locale::PtBr, Msg::ResultError) => "Erro",
         (Locale::En, Msg::ResultAffected) => "{n} rows affected",
         (Locale::PtBr, Msg::ResultAffected) => "{n} linhas afetadas",
         (Locale::En, Msg::ResultRunning) => "Running…",

@@ -75,6 +75,10 @@ fn run_query_end_to_end() {
     let rows = trf(Msg::OutputRows, &[("n", &2)]);
     let s = t.screen();
     assert!(s.contains("Ana") && s.contains("Bia"), "{s}");
+    // The status bar sums the run up.
+    let status = t.status_line();
+    let summary = format!("✓ {}", trf(Msg::ResultTitle, &[("n", &2), ("more", &"")]));
+    assert!(status.contains(&summary), "{status}");
 
     t.pump_until("history entry", TIMEOUT, |a| !a.output().entries.is_empty());
     t.plain(KeyCode::F(4));
@@ -565,6 +569,14 @@ fn stop_on_pending_page_keeps_rows() {
     // The worker's Failed{Cancelled} for the stopped run arrives later.
     t.pump_for(Duration::from_millis(300));
     check(&t.app);
+    // The status bar's summary: the rows loaded, stopped (once a key
+    // clears the "cancelled" message).
+    assert!(t.status_line().contains(tr(Msg::RunCancelled)));
+    t.plain(KeyCode::Left);
+    let status = t.status_line();
+    let rows = trf(Msg::ResultTitle, &[("n", &500), ("more", &"+")]);
+    let summary = format!("■ {rows} · {}", tr(Msg::ResultStopped));
+    assert!(status.contains(&summary), "{status}");
     // Recorded at the first page and updated by the stop, which keeps it
     // `ok` with the loaded rows and a `+`: still a single entry.
     assert_eq!(t.app.output().entries.len(), 1);
@@ -896,6 +908,9 @@ fn non_last_paged_statement_never_fetches_more() {
     let first = TestApp::result(&t.app).cloned().unwrap();
     assert_eq!(first.row_count(), 500);
     assert!(first.stopped && !first.can_fetch_more());
+    let status = t.status_line();
+    let rows = trf(Msg::ResultTitle, &[("n", &500), ("more", &"+")]);
+    assert!(status.contains(&rows), "{status}");
     // Scrolling to the end of the cut-short first result asks for nothing.
     t.key(KeyCode::End, KeyModifiers::CONTROL);
     assert!(!t.app.tabs().active().fetching);

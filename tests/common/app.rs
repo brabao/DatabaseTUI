@@ -478,6 +478,11 @@ impl TestApp {
         self.screen_sized(120, 40)
     }
 
+    /// The status bar: the last line of a 120×40 screen.
+    pub fn status_line(&mut self) -> String {
+        self.screen().lines().last().unwrap_or_default().to_string()
+    }
+
     /// Chooses the saved connection for the active tab (F6, Enter).
     pub fn pick_connection(&mut self) {
         self.plain(KeyCode::F(6));

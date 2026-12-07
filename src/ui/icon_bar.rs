@@ -209,13 +209,19 @@ impl IconBar<'_> {
                 .fg(self.theme.on_accent)
                 .bg(self.theme.accent);
         }
-        if !b.enabled {
+        if !b.enabled || (b.tone == Tone::Toggle && !b.active) {
             return Style::default().fg(self.theme.dim);
+        }
+        if b.tone == Tone::Toggle {
+            return Style::default()
+                .fg(self.theme.accent)
+                .add_modifier(Modifier::BOLD);
         }
         let style = Style::default().fg(match b.tone {
             Tone::Danger => self.theme.error,
             Tone::Ok => self.theme.ok,
             Tone::Warning => self.theme.warning,
+            Tone::Toggle => self.theme.accent,
             Tone::Normal => self.theme.accent,
         });
         if !b.active {

@@ -133,7 +133,7 @@ impl fmt::Debug for AnthropicProvider {
 #[async_trait]
 impl Provider for AnthropicProvider {
     fn label(&self) -> String {
-        format!("Anthropic ({})", self.cfg.model)
+        format!("Anthropic · {}", self.cfg.model)
     }
 
     async fn send(
@@ -544,6 +544,6 @@ mod tests {
             Secret::new("sk-secret-value".into()),
         );
         assert!(!format!("{p:?}").contains("sk-secret-value"));
-        assert_eq!(p.label(), "Anthropic (claude-opus-5-5)");
+        assert_eq!(p.label(), "Anthropic · claude-opus-5-5");
     }
 }

@@ -1603,18 +1603,25 @@ impl Bindings {
         }
     }
 
-    /// Builds the status-bar hint: Help, Quit, Run, Choose connection and
-    /// New console, with their keys (Help and Quit first, so they survive
-    /// truncation). An action without a key is left out.
-    pub fn status_hint(&self) -> String {
+    /// The status-bar hint's parts, each a key and its action's name:
+    /// Help and Quit (first, so they survive truncation; only `with_help`,
+    /// as the `?` icon and the palette offer them otherwise), Run, Choose
+    /// connection and New console. An action without a key is left out.
+    pub fn status_hint_parts(&self, with_help: bool) -> Vec<(String, &'static str)> {
         HINT_ACTIONS
             .iter()
-            .filter_map(|a| {
-                self.keys_label(*a)
-                    .map(|k| format!("{k} {}", tr(a.title())))
-            })
+            .filter(|a| with_help || !matches!(a, Action::Help | Action::Quit))
+            .filter_map(|a| self.keys_label(*a).map(|k| (k, tr(a.title()))))
+            .collect()
+    }
+
+    /// [`Bindings::status_hint_parts`] as one line, three spaces apart.
+    pub fn status_hint(&self, with_help: bool) -> String {
+        self.status_hint_parts(with_help)
+            .iter()
+            .map(|(k, name)| format!("{k} {name}"))
             .collect::<Vec<_>>()
-            .join("  ")
+            .join("   ")
     }
 
     /// [`VIM_HELP`] with the effective leader keys in its leader rows (the
@@ -2013,7 +2020,7 @@ mod tests {
     }
 
     fn status_hint() -> String {
-        Bindings::defaults().status_hint()
+        Bindings::defaults().status_hint(true)
     }
 
     fn connecting_hint(via: Option<&str>) -> String {
@@ -2377,14 +2384,30 @@ mod tests {
         let h = status_hint();
         assert!(h.contains(&format!("F5 / Ctrl+Enter {}", tr(Msg::KeyRun))));
         assert!(h.contains(tr(Msg::KeyQuit)));
-        assert_eq!(HINT_ACTIONS.len(), h.split("  ").count());
+        assert_eq!(HINT_ACTIONS.len(), h.split("   ").count());
+    }
+
+    #[test]
+    fn hint_drops_help_and_quit_with_buttons_on() {
+        let b = Bindings::defaults();
+        let h = b.status_hint(false);
+        assert!(!h.contains(tr(Msg::KeyHelp)), "{h}");
+        assert!(!h.contains(tr(Msg::KeyQuit)), "{h}");
+        assert!(
+            h.starts_with(&format!("F5 / Ctrl+Enter {}", tr(Msg::KeyRun))),
+            "{h}"
+        );
+        // Each part is a key and its name; the string joins them.
+        let parts = b.status_hint_parts(false);
+        assert_eq!(parts.len(), HINT_ACTIONS.len() - 2);
+        assert_eq!(parts[0], ("F5 / Ctrl+Enter".to_string(), tr(Msg::KeyRun)));
     }
 
     #[test]
     fn hint_starts_with_help_and_quit_within_80_columns() {
         use unicode_width::UnicodeWidthStr;
         let h = status_hint();
-        let head = format!("F12 / ? {}  Ctrl+Q {}", tr(Msg::KeyHelp), tr(Msg::KeyQuit));
+        let head = format!("F12 / ? {}   Ctrl+Q {}", tr(Msg::KeyHelp), tr(Msg::KeyQuit));
         assert!(h.starts_with(&head), "{h}");
         // Help and Quit must stay visible on an 80-column status bar even
         // when a message takes the right half.
@@ -2571,7 +2594,7 @@ mod tests {
         assert_eq!(b.action_for(&ev(KeyCode::F(5), n), ed), None);
         // Messages fall back to the palette's key.
         assert_eq!(b.key_hint(Action::Run), "Ctrl+P");
-        assert!(!b.status_hint().contains(tr(Msg::KeyRun)));
+        assert!(!b.status_hint(true).contains(tr(Msg::KeyRun)));
 
         // A palette-only action can get a key.
         let (b, w) = build("[keys]\ntoggle_keymap = \"Ctrl+Alt+K\"", Keymap::Standard);

@@ -556,25 +556,17 @@ impl App {
             draw_bottom_titles(f, a, which, theme, &mut hits);
         }
 
-        let connecting;
-        let active = self.tabs.active();
-        let hint = if active.connecting {
-            let via = active.connecting_via.as_deref();
-            connecting = format!("{}  {}", self.bindings.connecting_hint(via), self.hint);
-            connecting.as_str()
-        } else {
-            self.hint.as_str()
-        };
         self.draw_buttons(f, &r, &mut hits);
-        let (left_buttons, right_buttons) = self.status_buttons();
+        let icons = self.status_icons();
         let buttons = self.buttons_on();
         f.render_widget(
             StatusBar {
-                hint,
-                mode: vim.as_ref().map(|(l, k)| (*l, k.as_str())),
-                message: self.status.as_ref().map(|(m, l)| (m.as_str(), *l)),
+                left: self.status_left(),
+                tail: self.status_tail(),
                 theme,
-                buttons: buttons.then_some((left_buttons.as_slice(), right_buttons.as_slice())),
+                buttons: buttons.then_some(icons.as_slice()),
+                set: self.icons,
+                hovered: self.hovered(None),
                 hits: buttons.then_some(&mut hits),
             },
             r.status,

@@ -3,7 +3,7 @@ source: src/ui/ai_panel.rs
 expression: "screen(panel(Some(&fail), None, &theme, locale), w, h)"
 ---
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│vendas_prod/loja · claude-opus-5-5                             modo: ● Leitura│
+│claude-opus-5-5                                                modo: ● Leitura│
 │você: quantos clientes?                                                       │
 │agente: Vou contar os                                                         │
 │(interrompido)                                                                │

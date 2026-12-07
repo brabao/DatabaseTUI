@@ -125,6 +125,12 @@ fn ctrl_e_shows_plan_tab() {
     assert_eq!(plan.cursor, 0);
     assert!(!plan.raw);
     assert_eq!(tab.rs.error, None);
+    // The status bar shows the plan's title.
+    let status = t.status_line();
+    assert!(
+        status.contains(&format!(" {} · ", tr(Msg::PlanTitle))),
+        "{status}"
+    );
     // History: kind explain, ok; the Output says "plan".
     wait_entries(&mut t, 1);
     let e = &entries(&t.app)[0];
@@ -791,6 +797,9 @@ fn analyze_title_follows_the_statement() {
         ),
         undone
     );
+    // The status bar's summary follows it.
+    let status = t.status_line();
+    assert!(status.contains(&undone), "{status}");
 }
 
 #[test]
