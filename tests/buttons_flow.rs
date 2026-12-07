@@ -416,8 +416,8 @@ fn header_connection_opens_the_picker() {
     let mut t = TestApp::with_buttons();
     t.pick_connection();
     // Row 0 is the tabs bar, which also shows the connection.
-    let (x, y) = on_row(&mut t, "[fixture", 1);
-    t.click(x + 1, y);
+    let (x, y) = on_row(&mut t, "fixture", 1);
+    t.click(x, y);
     assert!(matches!(
         t.app.modal(),
         Some(Modal::ConnectionPicker { .. })
@@ -427,9 +427,8 @@ fn header_connection_opens_the_picker() {
 #[test]
 fn no_connection_shows_choose_connection() {
     let mut t = TestApp::with_buttons();
-    let label = format!("[{}]", tr(Msg::BtnChooseConnection));
-    let (x, y) = t.find_on_screen(&label);
-    t.click(x + 1, y);
+    let (x, y) = t.find_on_screen(tr(Msg::BtnChooseConnection));
+    t.click(x, y);
     assert!(matches!(
         t.app.modal(),
         Some(Modal::ConnectionPicker { .. })
@@ -440,10 +439,9 @@ fn no_connection_shows_choose_connection() {
 fn choose_connection_is_absent_with_buttons_off() {
     let mut t = TestApp::new();
     let s = t.screen();
-    assert!(
-        !s.contains(&format!("[{}]", tr(Msg::BtnChooseConnection))),
-        "{s}"
-    );
+    // The editor's header (row 1); the status bar's hint names F6 too.
+    let header = s.lines().nth(1).unwrap();
+    assert!(!header.contains(tr(Msg::BtnChooseConnection)), "{s}");
 }
 
 #[test]
@@ -1691,9 +1689,9 @@ fn fg_at(t: &mut TestApp, x: u16, y: u16) -> ratatui::style::Color {
 fn clickable_marks_use_the_button_color() {
     let theme = databasetui::ui::Theme::default();
     let mut t = TestApp::with_buttons();
-    // `[Escolher conexão]` in the editor's header.
-    let (x, y) = t.find_on_screen(&format!("[{}]", tr(Msg::BtnChooseConnection)));
-    assert_eq!(fg_at(&mut t, x + 1, y), theme.text);
+    // "Escolher conexão" in the editor's header is dim, as a hint.
+    let (x, y) = t.find_on_screen(tr(Msg::BtnChooseConnection));
+    assert_eq!(fg_at(&mut t, x, y), theme.dim);
     // A tab's `×`.
     let (x, y) = t.find_on_screen("×");
     assert_eq!(y, 0);

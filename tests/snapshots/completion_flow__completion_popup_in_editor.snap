@@ -2,8 +2,8 @@
 source: tests/completion_flow.rs
 expression: screen
 ---
-╭ Arquivos ────────────╮ [fake/app] console-1●                                                      
-│  a.sql               │╭ [fake/app] ──────────────────────────────────────────────────────────────╮
+╭ Arquivos ────────────╮ 📄  console-1●                                                              
+│  a.sql               │╭ 🐘  fake/app ─────────────────────────────────────────────────────────────╮
 │                      ││1 SELECT * FROM orders o WHERE o.                                         │
 │                      ││                                 ╭────────────────────────────╮           │
 │                      ││                                 │c customer_id   int · orders│           │

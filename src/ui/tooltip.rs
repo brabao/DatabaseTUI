@@ -306,7 +306,10 @@ mod tests {
             below: true,
             theme: &theme,
         };
-        assert_eq!(tt.area(SCREEN).width, "◇ Explain".chars().count() as u16 + 4);
+        assert_eq!(
+            tt.area(SCREEN).width,
+            "◇ Explain".chars().count() as u16 + 4
+        );
     }
 
     #[test]

@@ -23,17 +23,17 @@ use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 
+use super::event::AppEvent;
 use super::keys::Action;
 use super::layout::{compute, BottomTab, Divider, Focus};
 use super::nav::{Nav, NavInput};
 use super::tx::AfterTx;
-use super::event::AppEvent;
 use super::{App, Control};
 use crate::config::settings::Keymap;
 use crate::editor::vim::{Mode, Vim};
 use crate::editor::{self, EditorGeometry, Pos};
-use crate::ui::db_tree::DbTreeAction;
 use crate::ui::button_bar::ButtonId;
+use crate::ui::db_tree::DbTreeAction;
 use crate::ui::hit::{Side, Target};
 
 /// Longest time between two presses of a double (or triple) click.
@@ -123,9 +123,7 @@ impl App {
         }
         let now = self.mouse_clock.unwrap_or_else(Instant::now);
         self.hover = rect.map(|rect| {
-            let button = self
-                .hits
-                .find(x, y, |t| matches!(t, Target::Button { .. }));
+            let button = self.hits.find(x, y, |t| matches!(t, Target::Button { .. }));
             let (id, panel) = match button {
                 Some(Target::Button { id, panel }) => (Some(id), panel),
                 _ => (None, None),

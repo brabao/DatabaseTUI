@@ -31,6 +31,7 @@ use databasetui::secrets::{Secret, SecretError, SecretStore};
 use databasetui::sql::safety::DestructiveReason;
 use databasetui::ui::modal::{ConnectionFormState, FormField, Modal, TestState};
 use databasetui::ui::statusbar::MessageLevel;
+use databasetui::ui::tabs_bar::SPINNER;
 
 use common::app::{keyring_password, test_secrets, tunnels, wait_all, TestApp, CONN_NAME, TIMEOUT};
 use databasetui::db::testing::{
@@ -900,7 +901,6 @@ fn non_last_paged_statement_never_fetches_more() {
     assert!(!t.app.tabs().active().fetching);
     t.pump_for(Duration::from_millis(100));
     assert_eq!(TestApp::result_rows(&t.app), 500);
-
 }
 
 #[test]
@@ -3484,13 +3484,13 @@ fn picker_two_steps_for_postgres() {
     let tab = t.app.tabs().active();
     assert_eq!(tab.connection_id.as_deref(), Some("f1"));
     assert_eq!(tab.database.as_deref(), Some("other"));
-    assert!(t.screen().contains("[fake/other]"), "{}", t.screen());
+    assert!(t.screen().contains(" fake/other "), "{}", t.screen());
     // The restored session remembers the database.
     let mut t = t.restart(|_| {});
     let tab = t.app.tabs().active();
     assert_eq!(tab.connection_id.as_deref(), Some("f1"));
     assert_eq!(tab.database.as_deref(), Some("other"));
-    assert!(t.screen().contains("[fake/other]"));
+    assert!(t.screen().contains(" fake/other "));
 }
 
 #[test]
@@ -3556,8 +3556,8 @@ fn disconnect_frees_tab() {
     });
     let screen = t.screen();
     // The tab's label and the editor's header.
-    assert!(screen.contains("[fake/app] console-1● TX"), "{screen}");
-    assert!(screen.contains("╭ [fake/app] TX ─"), "{screen}");
+    assert!(screen.contains(" console-1● TX "), "{screen}");
+    assert!(screen.contains(" fake/app TX ─"), "{screen}");
     let first = tab_session(&t.app).expect("a session");
     t.type_str(";\nselect lost");
     t.plain(KeyCode::F(5));
@@ -3756,7 +3756,7 @@ fn mysql_switches_database_in_the_session() {
         a.tabs().active().database.as_deref() == Some("other")
     });
     assert_eq!(tab_session(&t.app), Some(session));
-    assert!(t.screen().contains("[my/other]"));
+    assert!(t.screen().contains(" my/other "));
 }
 
 // --- Transactions: F7/F8, the mode toggle and transaction-aware closing ---
@@ -3965,7 +3965,8 @@ fn production_opens_manual() {
     t.pick_connection();
     assert_eq!(t.app.tabs().active().tx_mode, TxMode::Manual);
     let screen = t.screen();
-    assert!(screen.contains("[fixture] console-1 MANUAL"), "{screen}");
+    assert!(screen.contains(" console-1 MANUAL "), "{screen}");
+    assert!(screen.contains(" fixture MANUAL ─"), "{screen}");
     // The session starts in manual mode too: a write opens a transaction.
     t.type_str("insert into customers values (3, 'Cid')");
     t.plain(KeyCode::F(5));
@@ -4118,7 +4119,7 @@ fn picking_the_current_database_keeps_the_session() {
     pick_fake_database(&mut t, 0);
     assert_eq!(tab_session(&t.app), Some(session));
     assert_eq!(t.app.tabs().active().database.as_deref(), Some("app"));
-    assert!(t.screen().contains("[fake/app]"));
+    assert!(t.screen().contains(" fake/app "));
     t.plain(KeyCode::F(5));
     t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 1") == 2);
     // The picker's worker and the tab's one session.
@@ -4145,7 +4146,7 @@ fn mysql_picking_the_current_database_shows_it() {
     t.pump_for(Duration::from_millis(100));
     assert_eq!(tab_session(&t.app), Some(session));
     assert_eq!(t.app.tabs().active().database.as_deref(), Some("app"));
-    assert!(t.screen().contains("[my/app]"), "{}", t.screen());
+    assert!(t.screen().contains(" my/app "), "{}", t.screen());
 }
 
 #[test]
@@ -4823,7 +4824,9 @@ fn f9_on_a_connecting_tab_gives_up() {
     t.type_str("select 1");
     t.plain(KeyCode::F(5));
     t.pump_until("the attempt", TIMEOUT, |_| server.attempts() == 1);
-    assert!(t.screen().contains("▶"));
+    // The running tab shows the spinner.
+    let screen = t.screen();
+    assert!(SPINNER.iter().any(|s| screen.contains(s)), "{screen}");
     let asked = Instant::now();
     t.plain(KeyCode::F(9));
     t.pump_until("the tab to be free", TIMEOUT, |a| {
@@ -5141,7 +5144,7 @@ fn connect_failure_resets_use_pending() {
     t.plain(KeyCode::F(5));
     t.pump_until("the run", TIMEOUT, |a| ok_entries(a, "select 1") == 1);
     assert_eq!(server.connected_to(), [Some("other".to_string())]);
-    assert!(t.screen().contains("[my/other]"));
+    assert!(t.screen().contains(" my/other "));
 }
 
 #[test]
