@@ -6,9 +6,14 @@
 # Each tape runs databasetui in a fresh demo home, a copy of demos/home at
 # /tmp/demo (DEMO_HOME overrides it; paths show in the recordings) that
 # DATABASETUI_HOME and HOME point at, so nothing of the real user is read or
-# written. A tape with `# needs: pg18` or `# needs: ssh` gets the `pg18` and
-# `ssh-bastion` services of compose.yaml, seeded with demos/seed/postgres.sql;
-# the services this script started are taken down at the end.
+# written. A tape with `# needs: pg18` gets the `pg18` service of
+# compose.yaml, seeded with demos/seed/postgres.sql, and one with
+# `# needs: ssh` also `ssh-bastion`; the services this script started are
+# taken down at the end. A tape with
+# `# needs: ai` also gets demos/seed/ai.sql (dropped again after it, with
+# demos/seed/ai-drop.sql) and the replay server of demos/ai_replay.py playing
+# demos/ai/index-advice.json, which the binary reaches through
+# DATABASETUI_DEMO_AI_URL (the `demo` feature) with a fake API key.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -29,7 +34,7 @@ for name in "${names[@]}"; do
 done
 
 vhs validate "${tapes[@]}" >/dev/null
-cargo build --release
+cargo build --release --features demo
 mkdir -p docs/media site/public/media
 
 home=${DEMO_HOME:-/tmp/demo}
@@ -41,7 +46,22 @@ fi
 
 work=$(mktemp -d)
 started=()
+replay_pid=
+ai_seeded=
+psql_dbtui() { docker compose exec -T pg18 psql -q -v ON_ERROR_STOP=1 -U dbtui dbtui; }
+stop_ai() {
+  if [ -n "$replay_pid" ]; then
+    kill "$replay_pid" 2>/dev/null || true
+    wait "$replay_pid" 2>/dev/null || true
+    replay_pid=
+  fi
+  if [ -n "$ai_seeded" ]; then
+    psql_dbtui <demos/seed/ai-drop.sql || true
+    ai_seeded=
+  fi
+}
 cleanup() {
+  stop_ai
   if [ ${#started[@]} -gt 0 ]; then
     docker compose down "${started[@]}" >/dev/null 2>&1 || true
   fi
@@ -49,14 +69,36 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if grep -qE '^# needs: (pg18|ssh)' "${tapes[@]}"; then
+# The services the tapes need: pg18 for any of them, ssh-bastion only for `ssh`.
+services=()
+grep -qE '^# needs: (pg18|ssh|ai)' "${tapes[@]}" && services+=(pg18)
+grep -q '^# needs: ssh' "${tapes[@]}" && services+=(ssh-bastion)
+if [ ${#services[@]} -gt 0 ]; then
   running=$(docker compose ps --status running --services)
-  for service in pg18 ssh-bastion; do
+  for service in "${services[@]}"; do
     grep -qx "$service" <<<"$running" || started+=("$service")
   done
-  docker compose up -d --wait pg18 ssh-bastion
-  docker compose exec -T pg18 psql -q -v ON_ERROR_STOP=1 -U dbtui dbtui <demos/seed/postgres.sql
+  docker compose up -d --wait "${services[@]}"
+  psql_dbtui <demos/seed/postgres.sql
 fi
+
+# The AI demo's data and replay server, for one tape; prints the env of vhs.
+start_ai() {
+  psql_dbtui <demos/seed/ai.sql
+  ai_seeded=1
+  local port
+  port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+  : >"$work/ai-replay.log"
+  python3 demos/ai_replay.py demos/ai/index-advice.json --port "$port" \
+    --log "$work/ai-replay.log" >"$work/ai-replay.out" 2>&1 &
+  replay_pid=$!
+  for _ in $(seq 50); do
+    grep -q ready "$work/ai-replay.out" && break
+    sleep 0.1
+  done
+  grep -q ready "$work/ai-replay.out" || { cat "$work/ai-replay.out" >&2; exit 1; }
+  ai_env=(DATABASETUI_DEMO_AI_URL="http://127.0.0.1:$port" ANTHROPIC_API_KEY=demo-not-a-real-key)
+}
 
 # `databasetui` on the tapes' PATH: the release binary behind demos/keys.py
 # (the keys VHS cannot type: function keys, mouse), with HOME at the demo home
@@ -83,7 +125,18 @@ for name in "${names[@]}"; do
   chmod 600 "$home/.ssh/config"
   install -m 600 tests/fixtures/ssh/id_ed25519 "$home/.ssh/id_ed25519"
   echo "recording $name"
-  PATH="$work/bin:$PATH" DATABASETUI_HOME="$home" COLORTERM=truecolor vhs "demos/$name.tape"
+  ai_env=()
+  if grep -q '^# needs: ai' "demos/$name.tape"; then start_ai; fi
+  env "${ai_env[@]}" PATH="$work/bin:$PATH" DATABASETUI_HOME="$home" COLORTERM=truecolor \
+    vhs "demos/$name.tape"
+  if [ ${#ai_env[@]} -gt 0 ]; then
+    stop_ai
+    if grep -q '^rejected' "$work/ai-replay.log"; then
+      echo "error: the AI replay server rejected a request of $name:" >&2
+      tail -n 5 "$work/ai-replay.log" >&2
+      exit 1
+    fi
+  fi
   # The still to 256 colors (a terminal screen has fewer): less than half the size.
   ffmpeg -loglevel error -y -i "docs/media/$name.png" -frames:v 1 \
     -vf 'split[a][b];[a]palettegen=max_colors=256:stats_mode=single[p];[b][p]paletteuse=dither=none' \

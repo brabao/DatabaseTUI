@@ -24,8 +24,9 @@ and `HOME` point at, with the SQLite database of `scripts/demo-db.sh` at `/tmp/d
 Nothing of your own configuration, connections, keyring, SSH agent or history is read or
 written, and `/tmp/demo` is removed at the end.
 
-A tape whose header says `# needs: pg18` or `# needs: ssh` also gets the `pg18` and
-`ssh-bastion` services of [`compose.yaml`](../compose.yaml): the script starts them, loads
+A tape whose header says `# needs: pg18` gets the `pg18` service of
+[`compose.yaml`](../compose.yaml), and one that says `# needs: ssh` also gets `ssh-bastion`:
+the script starts them, loads
 [`seed/postgres.sql`](seed/postgres.sql) (a `demo` role with the password `demo`, so the
 deliberately awkward test password never shows, and a `shop` schema with customers,
 products, orders and order items) and takes down at the end the services it started. The
@@ -33,6 +34,32 @@ tunnel demo reaches `pg18` through `ssh-bastion` with the test-only key of
 [`tests/fixtures/ssh`](../tests/fixtures/ssh/README.md), copied to `~/.ssh/id_ed25519` of
 the demo home, and the `bastion` alias of [`home/.ssh/config`](home/.ssh/config). Every
 credential that shows is a public test credential of this repository.
+
+### The AI demo
+
+A tape whose header says `# needs: ai` (the `ai` demo) also gets `pg18`, plus:
+
+- [`seed/ai.sql`](seed/ai.sql): `shop.order_events`, 1,500,000 rows with no index on
+  `order_id`, loaded before the tape and dropped after it by
+  [`seed/ai-drop.sql`](seed/ai-drop.sql) (also when the recording fails), so no other demo
+  shows it;
+- [`ai_replay.py`](ai_replay.py), a local server that plays the model's side of the
+  conversation from [`ai/index-advice.json`](ai/index-advice.json). The script builds the
+  binary with the `demo` feature, the only build that reads `DATABASETUI_DEMO_AI_URL`, points
+  it at the server and gives it a fake API key. Release builds never read the variable.
+
+Only what the model says and which tools it calls are scripted. The agent's queries run for
+real on `pg18`, and the figures in its answers are filled in from their results
+(`capture` and `{{name}}` in the scenario), so every number in the recording is real. The
+server also checks the scenario still holds (the first plan is a sequential scan, the second
+uses the index) and answers a request that breaks it with HTTP 400, which fails the
+recording. The token counts under each answer are estimated from the sizes of what was sent
+and streamed. The format is described in `ai_replay.py`; its tests run with
+`python3 -m unittest discover -s demos -p '*_test.py'`.
+
+The scenario is written by hand. To use a real conversation instead, record one with a real
+key, put the model's replies in the same shape, and replace every figure that depends on the
+database with a `capture` and its `{{name}}`.
 
 Without a local setup, the **Demos** workflow (`.github/workflows/demos.yml`, run by hand
 from the Actions tab, optionally with a list of names) records them on GitHub and uploads
@@ -76,6 +103,7 @@ turns do.
 | Name | Shows | Page | Needs |
 |---|---|---|---|
 | `overview` | editor, result, autocomplete and `EXPLAIN ANALYZE` | [Overview](../docs/en/overview.md) | pg18 |
+| `ai` | the AI agent finds why a query is slow, adds an index in Free mode, measures again; you commit | [AI agent](../docs/en/guides/ai-agent.md) | ai |
 | `editor` | tabs, consoles, running the statement under the cursor, saving | [Editor](../docs/en/guides/editor.md) | |
 | `results` | result grid, cell viewer, range selection and copy, grid search | [Results](../docs/en/guides/results.md) | pg18 |
 | `export` | exporting a result to JSON, then reading the file | [Results](../docs/en/guides/results.md#copy-and-export) | pg18 |
