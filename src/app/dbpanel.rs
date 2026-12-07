@@ -800,6 +800,8 @@ impl App {
     fn drop_connection_state(&mut self, conn: &str) {
         self.close_meta_workers(|k| k.conn == conn);
         self.cache.clear_conn(conn);
+        // The server it reaches may be another one now.
+        self.server_versions.remove(conn);
         self.completion_loads.retain(|k, _| k.conn != conn);
         self.tree.reset_conn(conn);
         self.close_sessions(|t| t.connection_id.as_deref() == Some(conn));

@@ -1932,6 +1932,17 @@ fn wait_catalog(t: &mut TestApp) {
     });
 }
 
+/// Alt+5 until the AI tab is shown and focused (it hides when it is
+/// already the focused tab, so at most twice).
+fn focus_ai(t: &mut TestApp) {
+    for _ in 0..2 {
+        if !ai_focused(&t.app) {
+            alt5(t);
+        }
+    }
+    assert!(ai_focused(&t.app));
+}
+
 fn system_of(fake: &FakeProvider, i: usize) -> String {
     fake.requests()[i].system.clone()
 }
@@ -2029,10 +2040,7 @@ fn changing_the_database_tells_the_model() {
     t.plain(KeyCode::Down);
     t.plain(KeyCode::Enter);
     assert_eq!(t.app.tabs().active().database.as_deref(), Some("other"));
-    // The AI tab is still shown but the editor has the focus: Alt+5 twice
-    // (hide, show) puts it back on the AI input.
-    alt5(&mut t);
-    alt5(&mut t);
+    focus_ai(&mut t);
     ask(&mut t, "segunda");
     t.pump_until("the second answer", TIMEOUT, |a| {
         a.ai_conversation().is_some_and(|c| c.turns.len() == 5)
@@ -2045,4 +2053,32 @@ fn changing_the_database_tells_the_model() {
         "{:?}",
         reqs[1].turns
     );
+}
+
+#[test]
+fn editing_the_connection_forgets_the_server_version() {
+    let (mut t, fake) = context_app(&["orders"], None);
+    wait_catalog(&mut t);
+    ask(&mut t, "primeira");
+    t.pump_until("the first answer", TIMEOUT, done);
+    assert!(system_of(&fake, 0).contains("PostgreSQL 18.1"));
+    // The connection now reaches another server: the old version is gone
+    // with the rest of the connection's state, even before the new server
+    // connected.
+    let host = "fake://ai_context_1_false";
+    let _ = register_fake(
+        DriverKind::Postgres,
+        FakeBehaviour::new(host).version(Product::Postgres, "9.9"),
+    );
+    t.plain(KeyCode::F(2));
+    t.plain(KeyCode::Char('e'));
+    t.type_str("2");
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    focus_ai(&mut t);
+    t.key(KeyCode::Char('n'), KeyModifiers::CONTROL);
+    ask(&mut t, "segunda");
+    t.pump_until("the second answer", TIMEOUT, |_| fake.requests().len() == 2);
+    let system = system_of(&fake, 1);
+    assert!(!system.contains("18.1"), "{system}");
 }
