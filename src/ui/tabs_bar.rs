@@ -394,12 +394,13 @@ impl Widget for TabsBar<'_> {
             }
             put(buf, &mut x, " ", base);
             if self.buttons {
+                // A button that can act: the usual button color.
                 put(buf, &mut x, " ", base);
                 put(
                     buf,
                     &mut x,
                     CLOSE_GLYPH,
-                    Style::default().fg(self.theme.dim),
+                    Style::default().fg(self.theme.text),
                 );
             }
         }
@@ -649,7 +650,7 @@ mod tests {
         assert_eq!(l.close.len(), 2);
         for (i, r) in &l.close {
             assert_eq!(buf[(r.x, 0)].symbol(), "×", "{i}");
-            assert_eq!(buf[(r.x, 0)].fg, theme.dim);
+            assert_eq!(buf[(r.x, 0)].fg, theme.text);
             assert_eq!(r.right(), l.tabs[*i].1.right());
         }
         let n = l.new_tab.expect("new tab button");

@@ -46,12 +46,17 @@ impl App {
         }
         self.tabs.active_mut().vim.clear_pending();
         match id {
-            // The click moved the focus to the editor, where `Cancel` would
-            // leave a running AI answer alone.
-            ButtonId::Action(Action::Cancel)
-                if panel == Some(Focus::Editor)
-                    && !self.tabs.active().is_busy()
-                    && self.ai_cancel_active() => {}
+            ButtonId::Action(Action::Cancel) if panel == Some(Focus::Editor) => {
+                // The editor's [■] stops what runs on the tab, the AI's
+                // answer included (design §6.1). The click moved the focus
+                // to the editor, where the key's `Cancel` would leave a
+                // running answer alone, so with no statement running it
+                // stops the answer, if there is one.
+                let stopped_ai = !self.tabs.active().is_busy() && self.ai_cancel_active();
+                if !stopped_ai {
+                    return self.dispatch(Action::Cancel);
+                }
+            }
             ButtonId::Action(a) => return self.dispatch(a),
             ButtonId::ShowPanel(p) => self.focus = show_panel(&mut self.vis, self.focus, p),
             ButtonId::CloseTabAt(i) => {
@@ -185,13 +190,11 @@ impl App {
     /// The buttons on the Databases panel's bottom border (design §6.3).
     /// With an empty tree the disabled ones are left out.
     pub(super) fn databases_buttons(&self) -> Vec<Button> {
-        let rows = self.tree.rows(&self.cache);
-        let key = rows
-            .get(self.tree.selected_index(&self.cache))
-            .and_then(|r| r.key.as_ref());
-        let conn = matches!(key, Some(NodeKey::Conn(_)));
+        let sel = self.tree.selection(&self.cache);
+        let conn = matches!(sel.key, Some(NodeKey::Conn(_)));
         // Like `tree_command`: reload acts on any selected row.
-        let reload = self.tree.selected_meta_key(&self.cache).is_some();
+        let reload = sel.meta.is_some();
+        let has_rows = sel.rows > 0;
         let b = |a, m, i, e, p| self.panel_button(a, m, i, e, p);
         let all = vec![
             b(Action::DbNewConnection, Msg::BtnNewConnection, "+", true, 1),
@@ -200,9 +203,9 @@ impl App {
             b(Action::DbReload, Msg::BtnReload, "↻", reload, 2),
             // Nothing to filter in an empty tree: it goes with the other
             // disabled buttons, leaving room for "New connection".
-            b(Action::TreeFilter, Msg::BtnFilter, "⌕", !rows.is_empty(), 4),
+            b(Action::TreeFilter, Msg::BtnFilter, "⌕", has_rows, 4),
         ];
-        without_disabled_when_empty(all, !rows.is_empty())
+        without_disabled_when_empty(all, has_rows)
     }
 
     /// The buttons on the bottom dock's bottom border for tab `which`
@@ -254,9 +257,11 @@ impl App {
             let mut raw = b(Action::PlanRaw, Msg::BtnTreeText, None, true, 1);
             raw.active = plan.raw;
             buttons.push(raw);
+            // Details still opens the node under the cursor in the raw
+            // text; folding is a tree thing (`PlanTab::toggle`).
             let node = plan.selected().is_some();
             buttons.push(b(Action::PlanDetails, Msg::BtnDetails, None, node, 2));
-            buttons.push(b(Action::PlanToggle, Msg::BtnExpand, None, true, 3));
+            buttons.push(b(Action::PlanToggle, Msg::BtnExpand, None, !plan.raw, 3));
             buttons.push(b(Action::PlanCopyRaw, Msg::BtnCopyPlan, None, true, 2));
             return buttons;
         }
@@ -301,7 +306,7 @@ impl App {
     /// value) and what acts on the selected entry.
     fn output_buttons(&self) -> Vec<Button> {
         let (label, active) = match self.output.filter {
-            OutputFilter::All => (tr(Msg::BtnFilter), false),
+            OutputFilter::All => (tr(Msg::BtnFilterAll), false),
             OutputFilter::Tab(_) => (tr(Msg::OutputFilterTab), true),
             OutputFilter::Connection(_) => (tr(Msg::OutputFilterConnection), true),
         };

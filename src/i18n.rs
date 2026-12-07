@@ -967,6 +967,12 @@ pub enum Msg {
     ButtonsOn,
     /// Status: the buttons are now hidden.
     ButtonsOff,
+    /// Status: the buttons were turned on, but the mouse is off.
+    ButtonsNeedMouse,
+    /// Button: the Output filter showing every entry (as
+    /// [`Msg::OutputFilterTab`] and [`Msg::OutputFilterConnection`] name
+    /// the others).
+    BtnFilterAll,
     /// Button: editor fullscreen.
     BtnMax,
     /// Button: the command palette.
@@ -2539,6 +2545,14 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::ButtonsOn) => "Botões: ligados",
         (Locale::En, Msg::ButtonsOff) => "Buttons: off",
         (Locale::PtBr, Msg::ButtonsOff) => "Botões: desligados",
+        (Locale::En, Msg::ButtonsNeedMouse) => {
+            "Buttons: on, but they need the mouse (mouse = true in config.toml)"
+        }
+        (Locale::PtBr, Msg::ButtonsNeedMouse) => {
+            "Botões: ligados, mas eles precisam do mouse (mouse = true no config.toml)"
+        }
+        (Locale::En, Msg::BtnFilterAll) => "filter: all",
+        (Locale::PtBr, Msg::BtnFilterAll) => "filtro: todas",
         (Locale::En | Locale::PtBr, Msg::BtnMax) => "Max",
         (Locale::En, Msg::BtnPalette) => "Commands",
         (Locale::PtBr, Msg::BtnPalette) => "Comandos",

@@ -40,6 +40,27 @@ fn palette_toggles_buttons() {
 }
 
 #[test]
+fn toggle_buttons_without_the_mouse_says_so() {
+    let mut t = TestApp::with_settings(|s| {
+        s.buttons = false;
+        s.mouse = false;
+    });
+    let toggle = |t: &mut TestApp| {
+        t.key(KeyCode::Char('p'), KeyModifiers::CONTROL);
+        t.type_str(tr(Msg::KeyToggleButtons));
+        t.plain(KeyCode::Enter);
+    };
+    toggle(&mut t);
+    assert!(!t.app.buttons_on());
+    let want = tr(Msg::ButtonsNeedMouse);
+    assert_eq!(t.app.status_message(), Some((want, MessageLevel::Warning)));
+    // The setting did change: the next toggle turns it off.
+    toggle(&mut t);
+    let want = tr(Msg::ButtonsOff);
+    assert_eq!(t.app.status_message(), Some((want, MessageLevel::Info)));
+}
+
+#[test]
 fn mouse_off_hides_buttons() {
     let t = TestApp::with_settings(|s| {
         s.buttons = true;
@@ -870,10 +891,27 @@ fn plan_buttons() {
     assert!(!plan_raw(&t));
     let b = dock_button(&t, BottomTab::Result, Action::PlanRaw).expect("tree/text button");
     assert!(!b.active);
+    let expand = |t: &TestApp| {
+        dock_button(t, BottomTab::Result, Action::PlanToggle)
+            .expect("expand button")
+            .enabled
+    };
+    let details = |t: &TestApp| {
+        dock_button(t, BottomTab::Result, Action::PlanDetails)
+            .expect("details button")
+            .enabled
+    };
+    assert!(expand(&t) && details(&t));
     press(&mut t, Action::PlanRaw, Focus::Bottom);
     assert!(plan_raw(&t));
     let b = dock_button(&t, BottomTab::Result, Action::PlanRaw).expect("tree/text button");
     assert!(b.active);
+    // Folding does nothing in the raw text; details still open the node.
+    assert!(!expand(&t));
+    assert!(details(&t));
+    press(&mut t, Action::PlanDetails, Focus::Bottom);
+    assert!(matches!(t.app.modal(), Some(Modal::TextView(_))));
+    t.plain(KeyCode::Esc);
     assert!(dock_hit(&mut t, Action::PlanCopyRaw).is_some());
     assert!(dock_hit(&mut t, Action::CopySelection).is_none());
 }
@@ -910,6 +948,8 @@ fn output_filter_button_cycles() {
     t.plain(KeyCode::F(4));
     t.screen();
     let before = output_label(&t).expect("filter button");
+    // The label names the current value, "all" too.
+    assert_eq!(before, tr(Msg::BtnFilterAll));
     press(&mut t, Action::OutputFilter, Focus::Bottom);
     let after = output_label(&t).expect("filter button");
     assert_ne!(before, after);
@@ -970,6 +1010,19 @@ fn ai_stop_button_cancels() {
     t.plain(KeyCode::Enter);
     t.pump_until("asking", TIMEOUT, |a| a.ai_question_id().is_some());
     press(&mut t, Action::Cancel, Focus::Bottom);
+    assert!(t.app.ai_question_id().is_none());
+}
+
+#[test]
+fn editor_stop_button_also_stops_the_ai() {
+    let hold = Arc::new(Notify::new());
+    let mut t = ai_buttons_app(vec![FakeStep::Hold(hold, text("tarde"))]);
+    t.type_str("hello");
+    t.plain(KeyCode::Enter);
+    t.pump_until("asking", TIMEOUT, |a| a.ai_question_id().is_some());
+    // The editor's [■] is enabled while the AI answers.
+    press(&mut t, Action::Cancel, Focus::Editor);
+    assert_eq!(t.app.focus(), Focus::Editor);
     assert!(t.app.ai_question_id().is_none());
 }
 
@@ -1180,21 +1233,32 @@ fn click_picks_a_copy_format() {
 fn full_screen_app() -> TestApp {
     let mut t = TestApp::with_buttons();
     run_query(&mut t, "select name from customers");
+    t.pump_until("the end of the run", TIMEOUT, |a| {
+        a.tabs().active().running.is_none() && !a.tabs().active().is_busy()
+    });
     t.key(KeyCode::Char('2'), KeyModifiers::ALT);
     t.plain(KeyCode::Right);
-    // Wait for the schema and the end of the run, so nothing is caught half done.
-    for _ in 0..50 {
+    // The schema under the connection, so nothing is caught half done.
+    let loading = tr(Msg::DbTreeLoading);
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
         let screen = t.screen();
-        if !screen.contains("carregando") && !screen.contains("▶ console") {
+        if !screen.contains(loading) && screen.contains("customers") {
             break;
         }
-        t.pump_for(std::time::Duration::from_millis(40));
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for the schema:\n{screen}"
+        );
+        t.pump_for(std::time::Duration::from_millis(20));
     }
     t
 }
 
-/// Blanks the run time in the result title (` · 3 ms`), which varies per run
-/// and would shift the rest of the row.
+/// Blanks the run time in the result title (` · 3 ms `), which varies per
+/// run: the title keeps its space and the dashes take the time's place,
+/// so the row is the same whatever the time (always in ms, any number of
+/// digits).
 fn without_timing(screen: &str) -> String {
     screen
         .lines()
@@ -1202,14 +1266,28 @@ fn without_timing(screen: &str) -> String {
             Some((a, b))
                 if a < b && line[a + " · ".len()..b].chars().all(|c| c.is_ascii_digit()) =>
             {
-                let cut = b + 3;
-                let pad = line[a..cut].chars().count();
-                format!("{}{}{}", &line[..a], "─".repeat(pad), &line[cut..])
+                let pad = line[a..b + " ms".len()].chars().count();
+                let rest = &line[b + " ms ".len()..];
+                format!("{} {}{}", &line[..a], "─".repeat(pad), rest)
             }
             _ => line.to_string(),
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[test]
+fn without_timing_ignores_the_time() {
+    let line = |ms: &str| {
+        let title = format!("╭ Result — 2 linhas · {ms} ms ");
+        let fill = 40 - title.chars().count();
+        format!("{title}{}╮", "─".repeat(fill))
+    };
+    assert_eq!(without_timing(&line("3")), without_timing(&line("12345")));
+    assert_eq!(
+        without_timing(&line("3")),
+        format!("╭ Result — 2 linhas {}╮", "─".repeat(20))
+    );
 }
 
 // The test process fixes the locale to pt-BR, so only the pt snapshots exist.
@@ -1540,4 +1618,35 @@ fn status_message_keeps_its_room_80x24() {
         line.contains(&format!("[≡ {}", tr(Msg::BtnPalette))),
         "{line}"
     );
+}
+
+// ---- Final review: controls that can act are not dim ----
+
+/// The foreground color of the cell at `(x, y)` of the 120x40 screen.
+fn fg_at(t: &mut TestApp, x: u16, y: u16) -> ratatui::style::Color {
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+    term.draw(|f| t.app.draw(f)).unwrap();
+    term.backend().buffer()[(x, y)].fg
+}
+
+#[test]
+fn clickable_marks_use_the_button_color() {
+    let theme = databasetui::ui::Theme::default();
+    let mut t = TestApp::with_buttons();
+    // `[Escolher conexão]` in the editor's header.
+    let (x, y) = t.find_on_screen(&format!("[{}]", tr(Msg::BtnChooseConnection)));
+    assert_eq!(fg_at(&mut t, x + 1, y), theme.text);
+    // A tab's `×`.
+    let (x, y) = t.find_on_screen("×");
+    assert_eq!(y, 0);
+    assert_eq!(fg_at(&mut t, x, y), theme.text);
+    // A dialog's `×`.
+    t.plain(KeyCode::F(12));
+    t.screen();
+    let r = t
+        .app
+        .hits()
+        .rect_of(Target::ModalClose)
+        .expect("close mark");
+    assert_eq!(fg_at(&mut t, r.x, r.y), theme.text);
 }

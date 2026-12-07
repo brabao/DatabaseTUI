@@ -45,6 +45,18 @@ pub enum FolderKind {
     Indexes,
 }
 
+/// The selected row of the tree, summed up (see
+/// [`DbTree::selection`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeSelection {
+    /// The rows shown.
+    pub rows: usize,
+    /// The selected row's node, if it is one.
+    pub key: Option<NodeKey>,
+    /// The connection and database of the selected row.
+    pub meta: Option<MetaKey>,
+}
+
 /// Identity of an expandable tree node.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum NodeKey {
@@ -755,6 +767,19 @@ impl DbTree {
         match key.and_then(|k| self.toggle(k, cache)) {
             Some((key, request)) => DbTreeAction::Request { key, request },
             None => DbTreeAction::None,
+        }
+    }
+
+    /// The selected row as the panel's buttons need it, from one pass over
+    /// the lines: how many rows there are, its node and its metadata key
+    /// (as [`Self::selected_meta_key`]).
+    pub fn selection(&self, cache: &MetadataCache) -> TreeSelection {
+        let lines = self.lines(cache);
+        let line = lines.get(self.resolve(&lines));
+        TreeSelection {
+            rows: lines.len(),
+            key: line.and_then(|l| l.row.key.clone()),
+            meta: line.map(|l| MetaKey::new(&l.conn, l.database.as_deref())),
         }
     }
 
@@ -1694,11 +1719,16 @@ mod tests {
         );
         // The selection follows the row, and reload targets its database.
         assert_eq!(tree.selected_meta_key(&cache), Some(other.clone()));
+        let sel = tree.selection(&cache);
+        assert_eq!(sel.meta, Some(other.clone()));
+        assert_eq!(sel.rows, 5);
+        assert_eq!(sel.key, tree.rows(&cache)[tree.selected_index(&cache)].key);
         tree.move_selection(-10, &cache);
         assert_eq!(
             tree.selected_meta_key(&cache),
             Some(MetaKey::new("pg", None))
         );
+        assert_eq!(tree.selection(&cache).key, Some(NodeKey::Conn("pg".into())));
         // A failed worker marks its database, not the connection.
         tree.set_meta_error(&other, "boom".into());
         let rows = tree.rows(&cache);

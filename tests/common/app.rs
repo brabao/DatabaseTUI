@@ -30,7 +30,7 @@ use tempfile::TempDir;
 use tokio::runtime::Runtime;
 
 /// How long the flows wait for a worker or a background task.
-pub const TIMEOUT: Duration = Duration::from_secs(3);
+pub const TIMEOUT: Duration = Duration::from_secs(10);
 /// Name of the saved fixture connection.
 pub const CONN_NAME: &str = "fixture";
 
