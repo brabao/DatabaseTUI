@@ -175,13 +175,16 @@ impl App {
             if std::mem::take(&mut c.tx_note) {
                 content = format!("{TX_ROLLED_BACK}\n{content}");
             }
-            c.conv.finish_call(item, a.status, content.clone());
         }
-        reply.send(ToolOutput {
+        let output = ToolOutput {
             call_id,
             content,
             is_error: a.is_error,
-        });
+        };
+        if let Some(c) = self.ai.convs.get_mut(&tab_id) {
+            c.conv.finish_call(item, a.status, &output);
+        }
+        reply.send(output);
     }
 
     /// Answers a pending call.

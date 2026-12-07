@@ -114,6 +114,9 @@ pub struct Conversation {
     /// What the last question's system turn carried (a mode note, the
     /// note), given back if the model never answers it.
     sent_system: Option<(bool, Option<String>)>,
+    /// The answers already sent for calls of the last assistant message,
+    /// until they enter the history: a cancel sends them as they were.
+    answered: Vec<ToolOutput>,
 }
 
 impl Default for Conversation {
@@ -138,6 +141,7 @@ impl Conversation {
             step_text: None,
             step_thinking: None,
             sent_system: None,
+            answered: Vec::new(),
         }
     }
 
@@ -228,6 +232,7 @@ impl Conversation {
         }
         self.end_step();
         self.status = Status::Thinking;
+        self.answered.clear();
         self.turns.push(Turn::Assistant(turn));
     }
 
@@ -246,17 +251,21 @@ impl Conversation {
         self.items.len() - 1
     }
 
-    /// Sets how the call at transcript index `i` went.
-    pub fn finish_call(&mut self, i: usize, status: CallStatus, preview: String) {
+    /// Sets how the call at transcript index `i` went, and the answer
+    /// `output` sent to the model (shown when the call is expanded).
+    pub fn finish_call(&mut self, i: usize, status: CallStatus, output: &ToolOutput) {
         if let Some(Item::Call(c)) = self.items.get_mut(i) {
             c.status = status;
-            c.preview = preview;
+            c.preview = output.content.clone();
         }
+        self.answered.retain(|o| o.call_id != output.call_id);
+        self.answered.push(output.clone());
     }
 
     /// The results of the last assistant message's calls: they enter the
     /// history; the model is asked again.
     pub fn on_results(&mut self, outputs: Vec<ToolOutput>) {
+        self.answered.clear();
         self.turns.push(Turn::ToolResults(outputs));
         self.status = Status::Sending;
     }
@@ -288,18 +297,27 @@ impl Conversation {
         self.status = Status::Failed(error);
     }
 
-    /// The user cancelled the question: calls left without a result are
-    /// answered as cancelled, so the history stays valid.
+    /// The user cancelled the question: the calls of the last step get
+    /// the answers already sent for them, and those left without one are
+    /// answered as cancelled, so the history stays valid (and true: a
+    /// write that ran is not reported as not run).
     pub fn cancel(&mut self) {
+        let answered = std::mem::take(&mut self.answered);
         if let Some(Turn::Assistant(a)) = self.turns.last() {
             if !a.calls.is_empty() {
                 let outputs = a
                     .calls
                     .iter()
-                    .map(|c| ToolOutput {
-                        call_id: c.id.clone(),
-                        content: CANCELLED_BY_USER.to_string(),
-                        is_error: true,
+                    .map(|c| {
+                        answered
+                            .iter()
+                            .find(|o| o.call_id == c.id)
+                            .cloned()
+                            .unwrap_or_else(|| ToolOutput {
+                                call_id: c.id.clone(),
+                                content: CANCELLED_BY_USER.to_string(),
+                                is_error: true,
+                            })
                     })
                     .collect();
                 self.turns.push(Turn::ToolResults(outputs));
@@ -551,6 +569,71 @@ mod tests {
         c.cancel();
         assert_eq!(kinds(&c), ["user"]);
         assert_eq!(c.items.last(), Some(&Item::Notice(Msg::AiInterrupted)));
+    }
+
+    /// A cancel after some calls of the step were answered sends those
+    /// answers, not "cancelled": in Free mode a write that ran is not
+    /// reported as not run (the model could repeat it).
+    #[test]
+    fn cancel_keeps_the_answers_already_sent() {
+        let calls = [
+            ToolCall {
+                id: "c1".into(),
+                name: "run_sql".into(),
+                input: json!({"sql": "insert into t values (1)"}),
+            },
+            ToolCall {
+                id: "c2".into(),
+                name: "run_sql".into(),
+                input: json!({"sql": "select pg_sleep(60)"}),
+            },
+        ];
+        let mut c = Conversation::new();
+        c.ask("q".into());
+        c.on_assistant(AssistantTurn {
+            text: String::new(),
+            thinking: String::new(),
+            calls: calls.to_vec(),
+            raw: json!([]),
+        });
+        let i1 = c.on_call(&calls[0]);
+        let i2 = c.on_call(&calls[1]);
+        let ran = ToolOutput {
+            call_id: "c1".into(),
+            content: "1 row affected".into(),
+            is_error: false,
+        };
+        let ok = CallStatus::Ok {
+            rows: Some(1),
+            elapsed_ms: 3,
+        };
+        c.finish_call(i1, ok.clone(), &ran);
+        c.cancel();
+        let Some(Turn::ToolResults(o)) = c.turns.last() else {
+            panic!("{:?}", c.turns);
+        };
+        assert_eq!(o.len(), 2);
+        assert_eq!(o[0], ran);
+        assert_eq!(o[1].call_id, "c2");
+        assert_eq!(o[1].content, CANCELLED_BY_USER);
+        assert!(o[1].is_error);
+        assert!(matches!(&c.items[i1], Item::Call(x) if x.status == ok));
+        assert!(
+            matches!(&c.items[i2], Item::Call(x) if x.status == CallStatus::Failed(CANCELLED_BY_USER.into()))
+        );
+        // The next step starts with none answered.
+        c.ask("again".into());
+        c.on_assistant(AssistantTurn {
+            text: String::new(),
+            thinking: String::new(),
+            calls: calls[..1].to_vec(),
+            raw: json!([]),
+        });
+        c.cancel();
+        let Some(Turn::ToolResults(o)) = c.turns.last() else {
+            panic!("{:?}", c.turns);
+        };
+        assert_eq!(o[0].content, CANCELLED_BY_USER);
     }
 
     #[test]
