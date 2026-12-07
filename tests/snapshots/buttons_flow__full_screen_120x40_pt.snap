@@ -1,5 +1,6 @@
 ---
 source: tests/buttons_flow.rs
+assertion_line: 1225
 expression: "without_timing(&t.screen_sized(120, 40))"
 ---
 ╭ Arquivos ──────────────╮ [fixture] console-1●  × +                                                                    
@@ -25,7 +26,7 @@ expression: "without_timing(&t.screen_sized(120, 40))"
 │                        ││                                                                                            │
 │                        ││                                                                                            │
 │                        ││                                                                                            │
-│                        │╰[▶][■][Explain][Explain Analyze][Formatar][Commit][Rollback][Salvar][⌕][Substituir]─────────╯
+│                        │╰[▶ Executar F5][■ Parar F9][Explain Ctrl+E][Formatar Ctrl+Alt+L][Commit F7][Rollback F8]────╯
 │                        │╭ Result — 2 linhas─────── ───────────────────────────────────────────── Result │ Saída │ IA ╮
 │                        ││name                                                                                        │
 │                        ││Ana                                                                                         │
