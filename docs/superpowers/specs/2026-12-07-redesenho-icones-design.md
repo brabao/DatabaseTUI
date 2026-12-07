@@ -1,7 +1,7 @@
 # Redesenho: ícones, tooltips e barra de status limpa — Design
 
 Data: 2026-12-07
-Status: proposto.
+Status: aprovado pelo usuário (2026-12-07), com as propostas da seção 14.
 Base: botões clicáveis (`docs/superpowers/specs/2026-12-07-botoes-clicaveis-design.md`),
 já implementados no branch `claude/gifted-keller-i2cesd`.
 Origem: mockups em PNG revisados com o usuário, um a um, antes de qualquer código.
@@ -161,7 +161,7 @@ Os pontos de código Nerd Font estão nas tabelas da seção 7 e 9, com os nomes
 - **Grupos:** cada botão diz a que grupo pertence. Dentro de um grupo há 1 espaço entre
   os ícones; entre grupos, 2. Os grupos de cada painel estão na seção 7.
 
-O desenho fica sem colchetes: `▶ ■ ◇ ≡ ✓ ↺`. Os estados se distinguem assim:
+O desenho fica sem colchetes: `▶ ■  ◇ ◆ ≡  ✓ ↺  ⌕`. Os estados se distinguem assim:
 
 | Estado | Como aparece |
 |---|---|
@@ -180,7 +180,7 @@ Os níveis `Full` e `NoKey` deixam de existir nas bordas. Sobra só o ícone.
 diálogos.
 
 ```
- ▶ ■ ◇ ≡ ✓ ↺
+ ▶ ■  ◇ ◆ ≡  ✓ ↺  ⌕
      ┌──────────────────────────────┐
      │ ◇ Explain             Ctrl+E │
      │ Show the query plan          │
@@ -234,7 +234,7 @@ As colunas Unicode valem para `emoji` e `none`. Os códigos Nerd são de Materia
 ### 7.1 Cabeçalho do editor (borda de cima)
 
 ```
-╭ 🐘 shop/dbtui TX ─ ▶ ■ ◇ ≡ ✓ ↺ ──────────────────────────────────╮
+╭ 🐘 shop/dbtui TX ─ ▶ ■  ◇ ◆ ≡  ✓ ↺  ⌕ ──────────────────────────────────╮
 ```
 
 **Cabeçalho:**
@@ -254,16 +254,26 @@ As colunas Unicode valem para `emoji` e `none`. Os códigos Nerd são de Materia
 | 1 | Run (`Run`) | `▶` | md-play `f040a` |
 | 1 | Stop (`Cancel`) | `■` | md-stop `f04db` |
 | 2 | Explain (`Explain`) | `◇` | md-file_tree `f0645` |
+| 2 | Explain Analyze (`ExplainAnalyze`) | `◆` | md-chart_gantt `f066c` |
 | 2 | Format (`Format`) | `≡` | md-format_align_left `f0262` |
 | 3 | Commit (`Commit`) | `✓` | md-check `f012c` |
 | 3 | Rollback (`Rollback`) | `↺` | md-undo `f054c` |
+| 4 | Buscar (`Find`) | `⌕` | md-magnify `f0349` |
 
-Hoje a barra do editor também tem Explain Analyze, Save, Find e Replace. O que fazer com
-eles está em aberto (seção 14).
+Save e Replace saem da borda (seção 14):
+
+- **Save:** clicar no `●` de "não salvo" da aba salva (7.2).
+- **Replace:** fica na barra de busca, que o `⌕` abre. As teclas continuam as mesmas.
 
 ### 7.2 Barra de abas
 
-- **Rótulo:** `📄 revenue.sql●  ×`, só o arquivo, sem `[conn/db]`.
+- **Rótulo:** `📄 revenue.sql● TX  ×`, só o arquivo, sem `[conn/db]`.
+- **Não salvo:** o `●` depois do nome é clicável e salva (`Save`). O tooltip diz
+  "Salvar" com a tecla.
+- **Transação:** `TX`, `TX!`, `TX?` e `MANUAL` continuam na aba, como hoje. Uma
+  transação aberta numa aba de fundo não pode sumir.
+- **Executando:** o marcador `▶ ` da aba vira o spinner `⠋`, animado pelo tick, para não
+  confundir com o botão Run.
 - **Ícone de arquivo:** 📄; em `nerd`, md-file_code `f022e`; em `none`, nenhum.
 - **Produção:** a aba de uma conexão de produção tem o nome em `theme.production` e o `●`
   vermelho na frente. É o mesmo aviso de hoje, só que sem o texto da conexão. Decisão
@@ -304,6 +314,14 @@ eles está em aberto (seção 14).
 ```
 ╭ ⧉ ⎘  ⌕  ⊡ ⬚  ⤓ ──────────────────────────────── Result │ Output │ AI ╮
 ```
+
+**Dock estreito.** `draw_bottom_titles` esconde as três abas quando o dock tem menos de
+`BOTTOM_TITLES_MIN` (70) colunas. Nesse caso a direita mostra só o nome da aba ativa
+(` Result ╮`).
+
+- O nome é clicável e passa para a próxima aba do dock (Result → Output → AI → Result).
+- Vale para o Result, o Output e a IA.
+- Vale também com `buttons = false`. Assim a borda nunca fica sem dizer qual painel é.
 
 **Grade:**
 
@@ -429,9 +447,12 @@ quando não cabem:
       - "⠋ Running… 3 s", com o spinner e o tempo decorrido;
       - "⠋ Connecting to shop via bastion…  Esc cancel", em `theme.warning`.
    3. **Resumo do resultado** da aba ativa, enquanto ela tiver um resultado (seção 8.1).
-   4. **Dica**: as teclas do momento, sem Help nem Quit, que já estão no `?` e na paleta.
-      Por exemplo, `F5 Run   F6 Connection   Ctrl+N New console`. A tecla vai em `text`
-      negrito, e o nome em `dim`.
+   4. **Dica**: a lista fixa de hoje (`HINT_ACTIONS` em `src/app/keys.rs`).
+      - Com `buttons = true`, sai Help e Quit, que estão no `?` e na paleta. Fica, por
+        exemplo, `F5 Run   F6 Connection   Ctrl+N New console`.
+      - Com `buttons = false`, mantém `F12 Help`, porque o ícone `?` não aparece.
+      - A tecla vai em `text` negrito, e o nome em `dim`.
+      - Uma dica diferente por foco fica para depois.
 3. **Transação do agente**, enquanto o agente tem uma transação aberta nesta aba: "●
    transação aberta (N alterações)   F7 Commit   F8 Rollback", em `theme.warning`. Hoje
    ela aparece no cabeçalho da IA, que perde essa informação (seção 10).
@@ -485,8 +506,8 @@ Em `none`, nenhum desses ícones aparece. A árvore fica como hoje.
 
 | Onde | Hoje | Depois |
 |---|---|---|
-| Aba | `●[shop/dbtui] revenue.sql●` | `● 📄 revenue.sql●` (o primeiro `●` só em produção) |
-| Borda do editor (cima) | `[shop/dbtui] TX` | `🐘 shop/dbtui TX ─ ▶ ■ ◇ ≡ ✓ ↺` |
+| Aba | `●[shop/dbtui] revenue.sql● TX` | `● 📄 revenue.sql● TX` (o primeiro `●` só em produção) |
+| Borda do editor (cima) | `[shop/dbtui] TX` | `🐘 shop/dbtui TX ─ ▶ ■  ◇ ◆ ≡  ✓ ↺  ⌕` |
 | Borda do editor (baixo) | botões + `[shop/dbtui]` | limpa |
 | Borda do Result | `Result — 7 rows · 14 ms` / `Running…` / `Plan · …` | só os ícones (o resumo vai ao rodapé) |
 | Borda do Output e da IA | `Output` / `AI` à esquerda | só os ícones |
@@ -536,6 +557,11 @@ o botão de modo não existe:
   - O resumo sobrevive a uma tecla, e a mensagem não.
   - A troca de aba troca o resumo.
   - O corte com `…` em 80 colunas.
+- **Decisões da seção 14:**
+  - O clique no `●` da aba salva.
+  - O spinner na aba que executa.
+  - O nome da aba ativa no dock com menos de 70 colunas, e o clique nele.
+  - `F12 Help` na dica só com `buttons = false`.
 - **`icons`:**
   - leitura dos três valores;
   - um valor inválido avisa e cai em `emoji`;
@@ -564,32 +590,19 @@ o botão de modo não existe:
    A ajuda, a paleta e a dica da barra de status cobrem isso. Conferir se a dica mostra
    as teclas mais úteis em cada foco.
 
-## 14. Em aberto (perguntas para o usuário)
+## 14. Decididos depois da checagem do revisor
 
-A checagem por um revisor ("builder check") levantou quatro perguntas, mais importante
-primeiro. Cada uma traz a minha proposta, ainda **não aprovada**.
+Um revisor ("builder check") levantou quatro perguntas. O usuário aprovou as propostas,
+que já estão nas seções acima:
 
-1. **Explain Analyze, Save, Find e Replace.** Hoje eles estão na barra do editor, mas
-   não apareceram nos mockups aprovados (`▶ ■ ◇ ≡ ✓ ↺`).
-   - Se saírem, Save e Find deixam de ter caminho pelo mouse. Find é o mais grave,
-     porque os botões da barra de busca só aparecem com ela já aberta.
-   - **Proposta:** `◆` Analyze no grupo do Explain e `⌕` Find num grupo próprio. Save
-     some da borda e o `●` de "não salvo" na aba passa a salvar com um clique.
-2. **Dock estreito.** `draw_bottom_titles` (`src/app/draw.rs`) esconde as abas
-   `Result │ Output │ AI` quando o dock tem menos de `BOTTOM_TITLES_MIN = 70` colunas. É
-   o caso de 80x24 com os painéis laterais abertos. Sem o título da esquerda (7.4), a
-   borda ficaria só com ícones, sem dizer qual painel é.
-   - **Proposta:** quando as três abas não cabem, mostrar só o nome da aba ativa à
-     direita (`Result`), clicável para alternar.
-3. **TX e "rodando" nas abas.** Hoje cada aba mostra `TX`/`TX!`/`TX?` e o `▶ ` quando
-   executa (`src/ui/tabs_bar.rs`).
-   - **Proposta:** manter o `TX` nas abas, porque uma transação aberta numa aba de fundo
-     não pode sumir.
-   - Trocar o `▶ ` pelo spinner `⠋`, para não confundir com o botão Run.
-4. **A dica da barra de status.** Hoje é uma lista fixa (`HINT_ACTIONS`).
-   - **Proposta:** continua fixa, sem Help e Quit quando `buttons = true`. Com
-     `buttons = false`, mantém `F12 Help`, porque não existe o ícone `?`.
-   - Uma dica por foco fica para depois.
+1. **Barra do editor:** `◆` Explain Analyze e `⌕` Find entram como ícones. Save sai da
+   borda, e o `●` de "não salvo" da aba passa a salvar com um clique. Replace fica na
+   barra de busca (7.1, 7.2).
+2. **Dock estreito:** quando as três abas não cabem, a direita mostra só o nome da aba
+   ativa, clicável (7.4).
+3. **Abas:** o `TX` continua, e o `▶ ` de "executando" vira o spinner `⠋` (7.2).
+4. **Dica:** lista fixa, sem Help e Quit com os botões ligados. Com eles desligados,
+   mantém `F12 Help` (8).
 
 ## 15. Documentação e site
 
