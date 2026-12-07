@@ -35,9 +35,16 @@ With `mouse = true` the panels also draw small buttons on their borders and in t
 bar. A button is a click on a label such as `[Run F5]`; it does what its key does, and the
 label shows the key you have set for it. Turn them off with `buttons = false` in
 `config.toml`, or for the session with "Show/hide buttons" in the command palette. When the
-panel is too narrow, the labels shrink in steps: label and key, label only, icon only, and
-then the lowest-priority buttons are left out. A button that cannot act now is dim and does
-not respond to clicks; in an empty panel it is left out.
+panel is too narrow, the less important buttons (such as Save, Find and Replace on the
+editor) are left out first, so the others keep their labels and keys; then the labels
+shrink in steps: label only, icon only; and only then are the other buttons left out. A
+button that cannot act now is dim and does not respond to clicks; in an empty panel it is
+left out. A double click on a button counts as one click. In the status bar a message
+comes first: while one is shown the buttons there shrink to their icons if it needs the
+room.
+
+The editor's `[■ Stop]` stops what runs on the tab, the AI's answer included (with the
+focus on the editor, the cancel key, `F9`, leaves a running AI answer alone).
 
 | Where | Buttons |
 |---|---|
