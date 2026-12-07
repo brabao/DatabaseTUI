@@ -1,0 +1,28 @@
+---
+source: tests/buttons_flow.rs
+expression: "t.screen_sized(80, 24)"
+---
+╭ Arquivos ────────────╮ console-1  × +                                         
+│  a.sql               │╭ [Escolher conexão] ──────────────────────────────────╮
+│                      ││1                                                     │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+╰[+][+/][✎][✗][⌕]──────╯│                                                      │
+╭ Bancos ──────────────╮│                                                      │
+│▸ fixture             ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      │╰[▶][■][Explain][Formatar][Commit][Rollback]───────────╯
+│                      │╭ Result ──────────────────────────────────────────────╮
+│                      ││Sem resultado. Tecle F5 para executar.                │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+╰[+][✎][✗][↻][⌕]───────╯╰──────────────────────────────────────────────────────╯
+ [A][B][R][S][I][M] F12 / ? Ajuda  Ctrl+Q Sair …[≡ Comandos Ctrl+P][? Ajuda F12]

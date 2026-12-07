@@ -1036,6 +1036,22 @@ pub enum Msg {
     /// Button (and editor header when the tab has no connection): choose
     /// the tab's connection.
     BtnChooseConnection,
+    /// Button: create a file.
+    BtnNewFile,
+    /// Button: create a folder.
+    BtnNewFolder,
+    /// Button: rename the selected entry.
+    BtnRename,
+    /// Button: edit the selected connection.
+    BtnEdit,
+    /// Button: delete the selected entry.
+    BtnDelete,
+    /// Button: filter the panel.
+    BtnFilter,
+    /// Button: reload the selected node.
+    BtnReload,
+    /// Button: create a connection.
+    BtnNewConnection,
     /// Action: commit the active tab's transaction.
     KeyCommit,
     /// Action: roll back the active tab's transaction.
@@ -2556,6 +2572,22 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::BtnReplaceAll) => "Substituir tudo",
         (Locale::En, Msg::BtnChooseConnection) => "Choose connection",
         (Locale::PtBr, Msg::BtnChooseConnection) => "Escolher conexão",
+        (Locale::En, Msg::BtnNewFile) => "New file",
+        (Locale::PtBr, Msg::BtnNewFile) => "Novo arquivo",
+        (Locale::En, Msg::BtnNewFolder) => "New folder",
+        (Locale::PtBr, Msg::BtnNewFolder) => "Nova pasta",
+        (Locale::En, Msg::BtnRename) => "Rename",
+        (Locale::PtBr, Msg::BtnRename) => "Renomear",
+        (Locale::En, Msg::BtnEdit) => "Edit",
+        (Locale::PtBr, Msg::BtnEdit) => "Editar",
+        (Locale::En, Msg::BtnDelete) => "Delete",
+        (Locale::PtBr, Msg::BtnDelete) => "Excluir",
+        (Locale::En, Msg::BtnFilter) => "Filter",
+        (Locale::PtBr, Msg::BtnFilter) => "Filtrar",
+        (Locale::En, Msg::BtnReload) => "Reload",
+        (Locale::PtBr, Msg::BtnReload) => "Recarregar",
+        (Locale::En, Msg::BtnNewConnection) => "New connection",
+        (Locale::PtBr, Msg::BtnNewConnection) => "Nova conexão",
         (Locale::En, Msg::KeyCommit) => "Commit",
         (Locale::PtBr, Msg::KeyCommit) => "Commit",
         (Locale::En, Msg::KeyRollback) => "Rollback",
