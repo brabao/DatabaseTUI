@@ -295,6 +295,9 @@ pub struct App {
     ssh_input_from: Instant,
     /// Whether the mouse acts (`mouse` in `config.toml`).
     mouse_enabled: bool,
+    /// Whether clickable buttons are drawn (`buttons` in `config.toml`);
+    /// they also need the mouse, see [`App::buttons_on`].
+    buttons: bool,
     /// What the last frame drew, for the mouse to find its target.
     hits: crate::ui::hit::HitMap,
     /// The mouse's state between events (the last press, the drag).
@@ -507,6 +510,7 @@ impl App {
             ssh_input_guard: ssh::INPUT_GUARD,
             ssh_input_from: Instant::now(),
             mouse_enabled: settings.mouse,
+            buttons: settings.buttons,
             hits: crate::ui::hit::HitMap::default(),
             mouse: mouse::MouseState::default(),
             mouse_clock: None,
@@ -853,6 +857,12 @@ impl App {
     #[doc(hidden)]
     pub fn set_ssh_input_guard(&mut self, guard: Duration) {
         self.ssh_input_guard = guard;
+    }
+
+    /// Whether clickable buttons are shown: they need the mouse and the
+    /// `buttons` setting (the palette's "Show/hide buttons" flips it).
+    pub fn buttons_on(&self) -> bool {
+        self.mouse_enabled && self.buttons
     }
 
     /// Makes mouse events happen at `at` instead of now, so tests decide
@@ -1242,6 +1252,15 @@ impl App {
             Action::Find => self.open_find(false),
             Action::Replace => self.open_find(true),
             Action::ToggleKeymap => self.toggle_keymap(),
+            Action::ToggleButtons => {
+                self.buttons = !self.buttons;
+                let msg = if self.buttons {
+                    Msg::ButtonsOn
+                } else {
+                    Msg::ButtonsOff
+                };
+                self.set_status(tr(msg), MessageLevel::Info);
+            }
             Action::ToggleTxMode => self.toggle_tx_mode(),
             Action::ReloadSnippets => self.reload_snippets(),
             Action::AiSend => self.ai_send(),

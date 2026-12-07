@@ -961,6 +961,12 @@ pub enum Msg {
     FormatText,
     /// Palette action: switch between the standard and the vim keymap.
     KeyToggleKeymap,
+    /// Palette: show or hide the clickable buttons.
+    KeyToggleButtons,
+    /// Status: the buttons are now shown.
+    ButtonsOn,
+    /// Status: the buttons are now hidden.
+    ButtonsOff,
     /// Action: commit the active tab's transaction.
     KeyCommit,
     /// Action: roll back the active tab's transaction.
@@ -2410,6 +2416,12 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::HelpHint) => "↑↓ PgUp/PgDn rolar  Esc fechar",
         (Locale::En, Msg::KeyToggleKeymap) => "Toggle standard/vim keymap",
         (Locale::PtBr, Msg::KeyToggleKeymap) => "Alternar teclado padrão/vim",
+        (Locale::En, Msg::KeyToggleButtons) => "Show/hide buttons",
+        (Locale::PtBr, Msg::KeyToggleButtons) => "Mostrar/ocultar botões",
+        (Locale::En, Msg::ButtonsOn) => "Buttons: on",
+        (Locale::PtBr, Msg::ButtonsOn) => "Botões: ligados",
+        (Locale::En, Msg::ButtonsOff) => "Buttons: off",
+        (Locale::PtBr, Msg::ButtonsOff) => "Botões: desligados",
         (Locale::En, Msg::KeyCommit) => "Commit",
         (Locale::PtBr, Msg::KeyCommit) => "Commit",
         (Locale::En, Msg::KeyRollback) => "Rollback",

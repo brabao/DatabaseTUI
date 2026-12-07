@@ -133,6 +133,11 @@ impl TestApp {
         Self::build_full(None, Keymap::Standard, "", None, tweak)
     }
 
+    /// Like [`TestApp::new`], with the clickable buttons on.
+    pub fn with_buttons() -> TestApp {
+        Self::with_settings(|s| s.buttons = true)
+    }
+
     /// Like [`TestApp::with_connections_toml`], with `tweak` applied to the
     /// settings first.
     pub fn with_toml_and_settings(toml: &str, tweak: impl FnOnce(&mut Settings)) -> TestApp {
@@ -186,6 +191,8 @@ impl TestApp {
             keymap,
             ..Settings::default()
         };
+        // Buttons change the layout; only tests that ask for them see them.
+        settings.buttons = false;
         tweak(&mut settings);
         let keyring = Arc::new(MemorySecretStore::new());
         let secrets = Secrets::new(other_keyring.unwrap_or_else(|| keyring.clone()));

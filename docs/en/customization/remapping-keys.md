@@ -114,6 +114,7 @@ The names, by table (the list order decides between two of your keys):
 | `[keys]` | `find` | Find |
 | `[keys]` | `replace` | Replace |
 | `[keys]` | `toggle_keymap` | Toggle standard/vim keymap |
+| `[keys]` | `toggle_buttons` | Show/hide buttons |
 | `[keys]` | `toggle_tx_mode` | Toggle autocommit/manual |
 | `[keys]` | `reload_snippets` | Reload snippets |
 | `[keys]` | `toggle_ai` | AI: show, focus, hide |

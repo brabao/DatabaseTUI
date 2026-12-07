@@ -115,6 +115,7 @@ Os nomes, por tabela (a ordem da lista decide entre duas teclas suas):
 | `[keys]` | `find` | Buscar |
 | `[keys]` | `replace` | Substituir |
 | `[keys]` | `toggle_keymap` | Alternar teclado padrão/vim |
+| `[keys]` | `toggle_buttons` | Mostrar/ocultar botões |
 | `[keys]` | `toggle_tx_mode` | Alternar autocommit/manual |
 | `[keys]` | `reload_snippets` | Recarregar snippets |
 | `[keys]` | `toggle_ai` | IA: mostrar, focar, ocultar |
