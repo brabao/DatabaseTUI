@@ -185,7 +185,7 @@ impl App {
             theme: &self.theme,
             panel: Some(panel),
             set: self.icons,
-            hovered: None,
+            hovered: self.hovered(Some(panel)),
         };
         let width = bar.rects(0, y, room).last().map_or(0, |(_, r)| r.right());
         if width == 0 {

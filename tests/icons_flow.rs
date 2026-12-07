@@ -214,3 +214,215 @@ fn clicking_an_icon_dispatches_its_action() {
         })
     );
 }
+
+// ---- Hover and tooltip (Task 4) ----
+
+/// The first cell (scanning the 120x40 screen row by row) whose tip is
+/// named `name`.
+fn tip_cell(t: &mut TestApp, name: &str) -> (u16, u16) {
+    t.screen();
+    for y in 0..40 {
+        for x in 0..120 {
+            if t.app.hits().tip_at(x, y).is_some_and(|(_, tip)| tip.name == name) {
+                return (x, y);
+            }
+        }
+    }
+    panic!("no tip named {name:?}");
+}
+
+/// The 120x40 frame as a buffer (colors included).
+fn frame(t: &mut TestApp) -> ratatui::buffer::Buffer {
+    let mut term =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+    term.draw(|f| t.app.draw(f)).unwrap();
+    term.backend().buffer().clone()
+}
+
+/// An app with a result on screen and the mouse clock started.
+fn hover_app() -> TestApp {
+    let mut t = TestApp::with_buttons();
+    run_query(&mut t, "select name from customers");
+    t.mouse_wait(0);
+    t
+}
+
+/// Rests the pointer on `(x, y)` past the tooltip's delay.
+fn rest_on(t: &mut TestApp, x: u16, y: u16) {
+    t.app.pointer_moved(x, y);
+    t.mouse_wait(300);
+    let now = t.app.mouse_clock().expect("the mouse clock");
+    t.app.poll_timers(now);
+}
+
+/// Whether the tooltip of Export (named `name`) is on screen: its icon and
+/// name on the box's first line.
+fn tooltip_shown(t: &mut TestApp, name: &str) -> bool {
+    t.screen().lines().any(|l| l.contains(&format!("│ ⤓ {name}")))
+}
+
+#[test]
+fn moving_within_a_button_needs_no_redraw() {
+    let mut t = hover_app();
+    let (x, y) = tip_cell(&mut t, tr(Msg::BtnExport));
+    assert!(t.app.pointer_moved(x, y));
+    assert!(!t.app.pointer_moved(x, y));
+}
+
+#[test]
+fn entering_and_leaving_buttons_redraws_once_each() {
+    let mut t = hover_app();
+    let (x, y) = tip_cell(&mut t, tr(Msg::BtnExport));
+    // Somewhere with no button: nothing to redraw.
+    assert!(!t.app.pointer_moved(60, 20));
+    assert!(!t.app.pointer_moved(61, 20));
+    assert!(t.app.pointer_moved(x, y));
+    // The hovered icon is drawn inverted.
+    let buf = frame(&mut t);
+    assert_eq!(buf[(x, y)].bg, t.app.theme().accent);
+    assert!(t.app.pointer_moved(60, 20));
+    assert!(!t.app.pointer_moved(62, 20));
+    let buf = frame(&mut t);
+    assert_ne!(buf[(x, y)].bg, t.app.theme().accent);
+}
+
+#[test]
+fn tooltip_appears_after_delay_and_hides_on_key_click_scroll() {
+    let mut t = hover_app();
+    let name = tr(Msg::BtnExport);
+    let (x, y) = tip_cell(&mut t, name);
+    t.app.pointer_moved(x, y);
+    // Before the delay: no box, and a wake-up is asked for.
+    assert!(t.app.next_wakeup().is_some());
+    t.mouse_wait(200);
+    let now = t.app.mouse_clock().unwrap();
+    t.app.poll_timers(now);
+    assert!(!tooltip_shown(&mut t, name));
+    t.mouse_wait(100);
+    let now = t.app.mouse_clock().unwrap();
+    t.app.poll_timers(now);
+    assert!(tooltip_shown(&mut t, name), "{}", t.screen());
+    // Its key is on the box's first line.
+    let key = t.app.hits().tip_at(x, y).unwrap().1.key.clone().unwrap();
+    let screen = t.screen();
+    let line = screen
+        .lines()
+        .find(|l| l.contains(&format!(" {name} ")) && l.contains('│'))
+        .unwrap();
+    assert!(line.contains(&key), "{line}");
+    // A key hides it.
+    t.key(KeyCode::Char('l'), KeyModifiers::NONE);
+    assert!(!tooltip_shown(&mut t, name));
+    // A click elsewhere.
+    rest_on(&mut t, x, y);
+    assert!(tooltip_shown(&mut t, name));
+    t.click(60, 20);
+    assert!(!tooltip_shown(&mut t, name));
+    // The wheel.
+    rest_on(&mut t, x, y);
+    assert!(tooltip_shown(&mut t, name));
+    t.wheel(60, 20, false);
+    assert!(!tooltip_shown(&mut t, name));
+}
+
+#[test]
+fn tooltip_hidden_under_modal() {
+    let mut t = hover_app();
+    let name = tr(Msg::BtnExport);
+    let (x, y) = tip_cell(&mut t, name);
+    rest_on(&mut t, x, y);
+    assert!(tooltip_shown(&mut t, name));
+    t.key(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    assert!(t.app.modal().is_some());
+    assert!(!tooltip_shown(&mut t, name));
+    // Under a dialog the pointer hovers nothing.
+    assert!(!t.app.pointer_moved(x, y));
+    t.mouse_wait(300);
+    let now = t.app.mouse_clock().unwrap();
+    t.app.poll_timers(now);
+    assert!(!tooltip_shown(&mut t, name));
+}
+
+#[test]
+fn resize_hides_tooltip() {
+    let mut t = hover_app();
+    let name = tr(Msg::BtnExport);
+    let (x, y) = tip_cell(&mut t, name);
+    rest_on(&mut t, x, y);
+    assert!(tooltip_shown(&mut t, name));
+    t.send(databasetui::app::event::AppEvent::Input(
+        crossterm::event::Event::Resize(120, 40),
+    ));
+    assert!(!tooltip_shown(&mut t, name));
+}
+
+fn keys_app(toml: &str) -> TestApp {
+    TestApp::with_settings(|s| {
+        s.buttons = true;
+        let table: toml::Table = toml.parse().unwrap();
+        s.keys = databasetui::config::keys::KeySettings::from_value(&table["keys"]);
+    })
+}
+
+#[test]
+fn tooltip_shows_remapped_key_and_none() {
+    let run = tr(Msg::BtnRun);
+    let mut t = keys_app("[keys]\nrun = \"F10\"");
+    t.mouse_wait(0);
+    let (x, y) = tip_cell(&mut t, run);
+    rest_on(&mut t, x, y);
+    let screen = t.screen();
+    let line = screen
+        .lines()
+        .find(|l| l.contains(&format!("▶ {run} ")))
+        .unwrap_or_else(|| panic!("{screen}"));
+    assert!(line.contains("F10"), "{line}");
+    let mut t = keys_app("[keys]\nrun = []");
+    t.mouse_wait(0);
+    let (x, y) = tip_cell(&mut t, run);
+    rest_on(&mut t, x, y);
+    let screen = t.screen();
+    let line = screen
+        .lines()
+        .find(|l| l.contains(&format!("▶ {run} ")))
+        .unwrap_or_else(|| panic!("{screen}"));
+    // The name, then blanks to the border.
+    let after = line.split(&format!("▶ {run}")).nth(1).unwrap();
+    let inside: String = after.chars().take_while(|c| *c != '│').collect();
+    assert!(inside.trim().is_empty(), "{line}");
+}
+
+#[test]
+fn disabled_button_shows_dim_tooltip() {
+    let mut t = TestApp::with_buttons();
+    t.pick_connection();
+    t.mouse_wait(0);
+    // Stop is disabled while nothing runs.
+    let stop = tr(Msg::BtnStop);
+    let (x, y) = tip_cell(&mut t, stop);
+    assert!(!t.app.hits().tip_at(x, y).unwrap().1.enabled);
+    rest_on(&mut t, x, y);
+    let buf = frame(&mut t);
+    let screen = t.screen();
+    let (ty, line) = screen
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.contains(&format!("■ {stop}")))
+        .unwrap_or_else(|| panic!("{screen}"));
+    let byte = line.find(&format!("■ {stop}")).unwrap();
+    let tx = u16::try_from(line[..byte].chars().count()).unwrap() + 2;
+    let ty = u16::try_from(ty).unwrap();
+    assert_eq!(buf[(tx, ty)].fg, t.app.theme().dim);
+}
+
+#[test]
+fn toggle_buttons_flips_pointer_motion() {
+    let mut t = TestApp::with_buttons();
+    assert!(t.app.wants_pointer_motion());
+    t.key(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    t.type_str(tr(Msg::KeyToggleButtons));
+    t.plain(KeyCode::Enter);
+    assert!(!t.app.wants_pointer_motion());
+    let t = TestApp::new();
+    assert!(!t.app.wants_pointer_motion());
+}

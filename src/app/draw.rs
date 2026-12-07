@@ -29,6 +29,7 @@ use crate::ui::tabs_bar::{
     conn_db_text, tx_indicator, tx_indicator_style, TabLabel, TabsBar, PRODUCTION,
 };
 use crate::ui::theme::Theme;
+use crate::ui::tooltip::Tooltip;
 
 /// The editor header's spans and its clickable parts: first column (from
 /// the header's start), width and button.
@@ -482,6 +483,25 @@ impl App {
             f.render_widget(view, area);
             if let Some(pos) = cursor {
                 f.set_cursor_position(pos);
+            }
+        }
+        // The tooltip, over everything: below a button on a top border,
+        // above one on the status bar. None while a dialog is open.
+        if let Some(h) = self.shown_hover().filter(|_| self.modal.is_none()) {
+            let tip = hits
+                .tip_at(h.rect.x, h.rect.y)
+                .filter(|(r, _)| *r == h.rect)
+                .map(|(_, t)| t.clone());
+            if let Some(tip) = tip {
+                f.render_widget(
+                    Tooltip {
+                        tip: &tip,
+                        anchor: h.rect,
+                        below: h.rect.y < r.status.y,
+                        theme: &self.theme,
+                    },
+                    area,
+                );
             }
         }
         self.hits = hits;

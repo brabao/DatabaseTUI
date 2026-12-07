@@ -49,16 +49,45 @@ static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MOUSE_ON: AtomicBool = AtomicBool::new(false);
 
 /// Turns mouse reporting on: clicks (1000), drags with a button held
-/// (1002) and SGR coordinates (1006). Not 1003 (every movement): movements
-/// without a button never reach the app.
-struct EnableMouse;
+/// (1002) and SGR coordinates (1006); with `motion`, also every movement
+/// (1003), which only the buttons' hover needs (see [`PointerMotion`]).
+struct EnableMouse {
+    /// Whether to report movements without a button too.
+    motion: bool,
+}
 
-/// Turns the modes [`EnableMouse`] set off again.
+/// Turns the modes [`EnableMouse`] set off again, 1003 included.
 struct DisableMouse;
+
+/// Turns the report of every pointer movement (1003) on or off while the
+/// mouse is on: the app asks for it while the buttons are on
+/// ([`App::wants_pointer_motion`]).
+struct PointerMotion(bool);
+
+impl crossterm::Command for PointerMotion {
+    fn write_ansi(&self, f: &mut impl std::fmt::Write) -> std::fmt::Result {
+        f.write_str(if self.0 { "\x1b[?1003h" } else { "\x1b[?1003l" })
+    }
+
+    #[cfg(windows)]
+    fn execute_winapi(&self) -> io::Result<()> {
+        // The console reports movements with the rest of the mouse input.
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn is_ansi_code_supported(&self) -> bool {
+        false
+    }
+}
 
 impl crossterm::Command for EnableMouse {
     fn write_ansi(&self, f: &mut impl std::fmt::Write) -> std::fmt::Result {
-        f.write_str("\x1b[?1000h\x1b[?1002h\x1b[?1006h")
+        f.write_str("\x1b[?1000h\x1b[?1002h\x1b[?1006h")?;
+        if self.motion {
+            f.write_str("\x1b[?1003h")?;
+        }
+        Ok(())
     }
 
     #[cfg(windows)]
@@ -76,7 +105,7 @@ impl crossterm::Command for EnableMouse {
 
 impl crossterm::Command for DisableMouse {
     fn write_ansi(&self, f: &mut impl std::fmt::Write) -> std::fmt::Result {
-        f.write_str("\x1b[?1006l\x1b[?1002l\x1b[?1000l")
+        f.write_str("\x1b[?1003l\x1b[?1006l\x1b[?1002l\x1b[?1000l")
     }
 
     #[cfg(windows)]
@@ -241,9 +270,17 @@ fn run(
 ) -> anyhow::Result<()> {
     // The terminal starts with its own cursor shape.
     let mut shape = CursorShape::Default;
-    // A pointer movement changes nothing: no redraw for it alone.
+    // A pointer movement redraws only when the button under it changes.
     let mut redraw = true;
+    // Whether mode 1003 (every movement) is on.
+    let mut motion = false;
     loop {
+        let want = MOUSE_ON.load(Ordering::SeqCst) && app.wants_pointer_motion();
+        if want != motion {
+            // A failed write only leaves the hover as it was.
+            let _ = execute!(io::stdout(), PointerMotion(want));
+            motion = want;
+        }
         if redraw {
             terminal.draw(|f| app.draw(f))?;
         }
@@ -280,6 +317,9 @@ fn run(
                 anyhow::bail!("reading terminal input failed: {e}");
             }
             if is_pointer_move(&ev) {
+                if let AppEvent::Input(crossterm::event::Event::Mouse(m)) = &ev {
+                    redraw |= app.pointer_moved(m.column, m.row);
+                }
                 continue;
             }
             redraw = true;
@@ -342,7 +382,8 @@ fn setup_terminal(mouse: bool) -> anyhow::Result<Terminal<CrosstermBackend<Stdou
 fn write_setup(out: &mut impl Write, mouse: bool) -> io::Result<()> {
     queue!(out, EnterAlternateScreen, EnableBracketedPaste)?;
     if mouse {
-        queue!(out, EnableMouse)?;
+        // Movements are turned on by the loop once the app asks for them.
+        queue!(out, EnableMouse { motion: false })?;
     }
     queue!(out, Clear(ClearType::All))?;
     out.flush()
@@ -411,7 +452,7 @@ fn env_language() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_pointer_move, write_setup, DisableMouse, EnableMouse, LIBPQ_ENV};
+    use super::{is_pointer_move, write_setup, DisableMouse, EnableMouse, PointerMotion, LIBPQ_ENV};
     use crossterm::event::{Event, KeyModifiers, MouseEvent, MouseEventKind};
     use databasetui::app::event::AppEvent;
 
@@ -422,12 +463,17 @@ mod tests {
     }
 
     #[test]
-    fn mouse_commands_write_modes_1000_1002_1006_and_never_1003() {
-        let on = ansi(EnableMouse);
+    fn mouse_commands_write_1003_only_with_motion() {
+        let on = ansi(EnableMouse { motion: false });
         assert_eq!(on, "\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+        let on = ansi(EnableMouse { motion: true });
+        assert_eq!(on, "\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?1003h");
+        // Off turns every mode off, 1003 too (it may have been turned on
+        // while running).
         let off = ansi(DisableMouse);
-        assert_eq!(off, "\x1b[?1006l\x1b[?1002l\x1b[?1000l");
-        assert!(!on.contains("1003") && !off.contains("1003"));
+        assert_eq!(off, "\x1b[?1003l\x1b[?1006l\x1b[?1002l\x1b[?1000l");
+        assert_eq!(ansi(PointerMotion(true)), "\x1b[?1003h");
+        assert_eq!(ansi(PointerMotion(false)), "\x1b[?1003l");
     }
 
     #[test]

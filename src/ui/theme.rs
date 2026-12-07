@@ -50,6 +50,8 @@ pub struct Theme {
     pub ok: Color,
     /// Marker for production connections.
     pub production: Color,
+    /// Background of a button's tooltip.
+    pub tooltip_bg: Color,
 }
 
 /// How many colors the terminal can show.
@@ -145,6 +147,7 @@ struct Colors {
     warning: Pair,
     ok: Pair,
     production: Pair,
+    tooltip_bg: Pair,
 }
 
 /// Dark palette (btop-like). The indices are the original 256-color theme.
@@ -170,6 +173,7 @@ const DARK: Colors = Colors {
     warning: (0xe0af68, 214),
     ok: (0x9ece6a, 114),
     production: (0xd7263d, 160),
+    tooltip_bg: (0x1c202b, 234),
 };
 
 /// Light palette, for light terminal backgrounds.
@@ -195,6 +199,7 @@ const LIGHT: Colors = Colors {
     warning: (0x9a6700, 136),
     ok: (0x1a7f37, 28),
     production: (0xc4161c, 124),
+    tooltip_bg: (0xf6f8fa, 255),
 };
 
 /// `#rrggbb` as a `Color::Rgb`.
@@ -241,6 +246,7 @@ impl Theme {
             warning: pick(c.warning),
             ok: pick(c.ok),
             production: pick(c.production),
+            tooltip_bg: pick(c.tooltip_bg),
         }
     }
 
@@ -268,6 +274,7 @@ impl Theme {
             "warning" => &mut self.warning,
             "ok" => &mut self.ok,
             "production" => &mut self.production,
+            "tooltip_bg" => &mut self.tooltip_bg,
             _ => return None,
         })
     }
@@ -383,7 +390,7 @@ mod tests {
     use super::*;
 
     /// Names of the overridable fields, in `Theme` order.
-    const FIELDS: [&str; 21] = [
+    const FIELDS: [&str; 22] = [
         "accent",
         "on_accent",
         "border",
@@ -405,13 +412,14 @@ mod tests {
         "warning",
         "ok",
         "production",
+        "tooltip_bg",
     ];
 
     fn table(s: &str) -> toml::Value {
         toml::Value::Table(s.parse().unwrap())
     }
 
-    fn all(t: &Theme) -> [Color; 21] {
+    fn all(t: &Theme) -> [Color; 22] {
         [
             t.accent,
             t.on_accent,
@@ -434,6 +442,7 @@ mod tests {
             t.warning,
             t.ok,
             t.production,
+            t.tooltip_bg,
         ]
     }
 
@@ -469,7 +478,7 @@ mod tests {
         let t = Theme::builtin(Palette::Dark, ColorMode::Indexed256);
         let want = [
             73, 234, 240, 73, 252, 244, 111, 114, 215, 243, 153, 168, 24, 236, 58, 130, 238, 196,
-            214, 114, 160,
+            214, 114, 160, 234,
         ];
         assert_eq!(all(&t), want.map(Color::Indexed));
         assert_eq!(t, Theme::default());

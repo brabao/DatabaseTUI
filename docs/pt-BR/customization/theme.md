@@ -27,7 +27,7 @@ colors = "auto"        # "auto", "truecolor" ou "256"
   paleta, usado como está nos dois modos): `accent`, `on_accent`, `border`,
   `border_focused`, `text`, `dim`, `keyword`, `string`, `number`, `comment`, `identifier`,
   `null`, `selection_bg`, `cursor_line_bg`, `search_bg`, `search_current_bg`,
-  `placeholder_bg`, `error`, `warning`, `ok`, `production`. No modo 256, uma cor
+  `placeholder_bg`, `error`, `warning`, `ok`, `production`, `tooltip_bg`. No modo 256, uma cor
   hexadecimal vira o índice mais próximo do cubo 6x6x6 ou da escala de cinzas (16 a 255).
 - **Erros.** Um nome de tema desconhecido, um `colors` inválido, uma cor mal escrita ou uma
   chave desconhecida geram um aviso na barra de status e o campo fica com o padrão; o
