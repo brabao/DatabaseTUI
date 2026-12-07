@@ -140,7 +140,7 @@ A árvore, o texto bruto e a lista de nós andam com as teclas de navegação ab
 | `o` | IA: abrir o SQL da chamada num console novo (chamada selecionada) |
 
 A digitação vai para a linha de pergunta, embaixo da aba; por isso `Space`, `y` e `o`
-digitam ali. Com a linha vazia, `↑` seleciona a última chamada que o agente fez e `↑`/`↓`
+digitam ali, assim como o texto colado, com as quebras de linha trocadas por espaços. Com a linha vazia, `↑` seleciona a última chamada que o agente fez e `↑`/`↓`
 passam de uma chamada a outra; as teclas marcadas "chamada selecionada" agem sobre ela.
 `Esc`, ou digitar um caractere, volta para a linha de pergunta. `PgUp`/`PgDn` rolam a
 conversa. `F9` interrompe a resposta do agente; "IA: configurar a chave de API" fica na

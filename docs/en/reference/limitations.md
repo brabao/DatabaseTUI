@@ -77,7 +77,10 @@ Things databasetui does not do, or does differently from what you might expect, 
   that open another connection (such as `dblink`). For a full guarantee use a connection
   whose database user only has `SELECT`.
 - The agent has its own database session: it does not see what your tab has not committed,
-  and your tab does not see the agent's pending changes.
+  and your tab does not see the agent's pending changes. That session keeps `sql_mode`
+  without `ANSI_QUOTES` and `NO_BACKSLASH_ESCAPES` (MySQL, MariaDB) or
+  `standard_conforming_strings` on (PostgreSQL), and the agent cannot change them, the
+  client character set or `autocommit`.
 - Free mode keeps the agent's writes in a transaction, but a MySQL or MariaDB statement that
   commits by itself (DDL) makes everything pending final once you approve it, and cannot
   be rolled back.

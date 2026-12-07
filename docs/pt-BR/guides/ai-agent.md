@@ -41,7 +41,7 @@ O cabeçalho mostra a conexão, o modelo e o modo; depois de cada resposta, uma 
 | `F9` | Cancelar a resposta em andamento e a consulta do agente em execução |
 | `F7` / `F8` | Commit / rollback da transação do agente (modo Livre, aba IA focada) |
 
-O que você digita vai para a linha da pergunta, então `Space`, `y` e `o` só agem com uma chamada selecionada: com a linha vazia, `↑` seleciona a última chamada e `↑`/`↓` andam entre as chamadas; `Esc` ou digitar um caractere volta para a linha. `PgUp`/`PgDn` rolam. "Configurar a chave de API" fica só na paleta. Todas as teclas são remapeáveis em `[keys]` e `[keys.ai]` (veja [Remapear teclas](../customization/remapping-keys.md)) e estão em [Atalhos](../reference/shortcuts.md#ia-painel-em-foco).
+O que você digita vai para a linha da pergunta, então `Space`, `y` e `o` só agem com uma chamada selecionada (o texto colado também vai para ela, com as quebras de linha trocadas por espaços): com a linha vazia, `↑` seleciona a última chamada e `↑`/`↓` andam entre as chamadas; `Esc` ou digitar um caractere volta para a linha. `PgUp`/`PgDn` rolam. "Configurar a chave de API" fica só na paleta. Todas as teclas são remapeáveis em `[keys]` e `[keys.ai]` (veja [Remapear teclas](../customization/remapping-keys.md)) e estão em [Atalhos](../reference/shortcuts.md#ia-painel-em-foco).
 
 O agente roda fora da thread da interface: o editor continua utilizável enquanto ele trabalha, e uma pergunta pode ser cancelada com `F9` a qualquer momento (a conversa fica como estava até ali). `Ctrl+L` é recusado enquanto uma pergunta roda; `Ctrl+N` a cancela e recomeça.
 
@@ -57,6 +57,14 @@ Abrir o SQL de uma chamada num console (`o`) deixa você rodá-lo e ver o grid c
 
 O modo **nunca é salvo**: toda conversa nova e toda abertura do app começam em Leitura. Passar para Livre não pergunta nada; voltar para Leitura com uma transação aberta pergunta antes se é commit ou rollback. O modelo fica sabendo da troca por uma mensagem na conversa.
 
+Nos dois modos o agente roda **um comando por chamada**, e a sessão dele é preparada para o servidor ler o texto do mesmo jeito que o guarda de statements:
+
+- MySQL e MariaDB: o `sql_mode` da sessão perde `ANSI_QUOTES`, `NO_BACKSLASH_ESCAPES` e os modos que os incluem (`ANSI`, `DB2`, `MAXDB`, `MSSQL`, `ORACLE`, `POSTGRESQL`), então `"…"` é uma string e `\` escapa dentro dela.
+- PostgreSQL: a sessão define `standard_conforming_strings = on`, então `\` é um caractere comum dentro de `'…'`.
+- MySQL, MariaDB e PostgreSQL: antes de rodar um comando, a sessão do agente pede ao servidor para analisá-lo (ela o prepara, o que não executa nada); um texto que o servidor lê como mais de um comando é recusado.
+
+Para que isso valha a conversa inteira, o guarda recusa, nos dois modos, qualquer comando que mude esses ajustes, o `autocommit` ou o conjunto de caracteres do cliente: um `SET` de `sql_mode`, `standard_conforming_strings`, `autocommit`, `character_set_client`, `character_set_connection` ou `client_encoding` em qualquer grafia (`SET SESSION …`, `SET @@…`, `SET LOCAL …`), `SET NAMES`, `SET CHARACTER SET`, `RESET` deles, `RESET ALL`, `DISCARD ALL`, `UPDATE pg_settings` e `set_config(…)` deles. A recusa volta para o agente como um erro. As suas próprias abas não são afetadas.
+
 ### Modo Leitura
 
 Duas camadas o protegem, e a segunda é a garantia:
@@ -64,7 +72,7 @@ Duas camadas o protegem, e a segunda é a garantia:
 1. **Antes de enviar**, o guarda de statements aceita exatamente um comando que comece com `SELECT`, `WITH` (sem comando que altera dados dentro), `VALUES`, `TABLE`, `SHOW`, `DESCRIBE`/`DESC` ou `EXPLAIN`. Ele também recusa `SELECT … INTO OUTFILE`/`DUMPFILE` (que escrevem um arquivo no servidor) e comentários executáveis do MySQL (`/*! … */`). O resto volta para o agente como um erro dizendo que o modo é Leitura.
 2. **O banco se recusa a escrever.** O agente tem uma sessão própria, separada da da aba:
    - PostgreSQL: cada comando roda dentro de `BEGIN READ ONLY` … `ROLLBACK`.
-   - MySQL e MariaDB: cada comando roda dentro de `START TRANSACTION READ ONLY` … `ROLLBACK`, e só comandos que devolvem linhas são enviados (uma lista de primeiras palavras permitidas).
+   - MySQL e MariaDB: cada comando roda dentro de `START TRANSACTION READ ONLY` … `ROLLBACK`, e só comandos que devolvem linhas, além de `USE`, são enviados (uma lista de primeiras palavras permitidas).
    - SQLite: o arquivo é aberto somente para leitura (um modo de abertura, não um `PRAGMA` que o próprio SQL poderia desligar).
 
 Isso protege os seus dados e o seu schema. **Não** cobre o que uma transação somente leitura não impede: funções administrativas que não escrevem em tabela (como `pg_terminate_backend`) e extensões que abrem outra conexão (como `dblink`). Para uma garantia total, salve uma conexão que entra com um usuário de banco que só tem `SELECT` e use-a com o agente.
@@ -74,11 +82,12 @@ Isso protege os seus dados e o seu schema. **Não** cobre o que uma transação 
 - A sessão do agente fica em modo de transação manual: o primeiro comando abre uma transação e tudo fica nela. Nada vale até **você** teclar `F7` (commit) ou `F8` (rollback) com a aba IA focada (os dois também estão na paleta). O agente não consegue fazer commit nem rollback, e `BEGIN`, `COMMIT`, `ROLLBACK`, savepoints, `SET autocommit` e `SET TRANSACTION` são recusados com uma explicação.
 - O cabeçalho mostra `● Livre · transação aberta (n alterações)` com o número de comandos que escreveram.
 - No PostgreSQL, comandos que não podem rodar numa transação (`VACUUM`, `CREATE INDEX CONCURRENTLY`, `CREATE DATABASE` e semelhantes) são recusados.
+- No PostgreSQL, com a transação aberta, cada comando roda sob um savepoint próprio: um comando que falha, é cancelado ou estoura o tempo desfaz só a si mesmo, e as alterações anteriores continuam pendentes (senão um erro abortaria a transação inteira). Isso é invisível para você e para o agente. Se mesmo assim a transação acabar falhada, ela é desfeita e vocês dois são avisados, como abaixo.
 - No MySQL e no MariaDB, um comando que faz commit sozinho (DDL como `CREATE TABLE` ou `ALTER TABLE`) pausa o agente e pergunta a você antes: ele efetiva de uma vez tudo o que está pendente na transação.
 - Numa conexão de produção, um comando destrutivo (veja [Segurança em produção](production-safety.md)) pausa o agente e pergunta, como no editor.
 - Essas duas perguntas abrem um diálogo (`Enter` aprova, `Esc` recusa; o agente é avisado se você recusar) **só enquanto o painel de IA daquela aba do editor está com o foco**. Até lá o painel diz que o agente espera a sua confirmação, e uma tecla pensada para o editor nunca a responde.
 - Fechar a aba do editor, sair, escolher outra conexão ou database para a aba, editar ou apagar a conexão, começar uma conversa nova ou voltar para Leitura com a transação do agente aberta pergunta antes se é commit ou rollback, como faz com a transação do próprio editor (veja [Transações](transactions.md#fechar-com-transação-aberta)).
-- Se a transação se perde sem uma decisão sua (o comando estourou o tempo e foi cancelado, a conexão caiu, o servidor a desfez), a barra de status avisa e o agente é informado de que ela foi desfeita. Ela nunca termina em silêncio.
+- Se a transação se perde sem uma decisão sua (o comando estourou o tempo e foi cancelado, a conexão caiu, o servidor a desfez ou a deixou falhada), a barra de status avisa e o agente é informado de que ela foi desfeita. Ela nunca termina em silêncio.
 
 ## O que vai para o provedor
 
@@ -86,7 +95,7 @@ Com o provedor Anthropic, cada pergunta envia:
 
 - O **prompt de sistema**: o papel, as regras de trabalho, o motor e a versão, o banco atual, o caminho de busca de schemas e, quando há no máximo 200 tabelas e views no cache, os nomes delas. Acima disso, o agente usa `list_tables`. Ele também traz o modo; uma troca posterior vai como mensagem.
 - As suas **perguntas** e as mensagens anteriores do próprio agente, inclusive o resumo do raciocínio.
-- Os **resultados das ferramentas**: schemas, tabelas e colunas (do cache de metadados) e as linhas de cada `run_sql`, cortadas como descrito [abaixo](#limites-e-custo). São linhas reais do seu banco.
+- Os **resultados das ferramentas**: schemas e tabelas (do cache de metadados); de cada tabela que ele descreve, as colunas, a chave primária, os índices (nomes e colunas), as chaves estrangeiras e as chaves estrangeiras de outras tabelas que apontam para ela; e as linhas de cada `run_sql`, cortadas como descrito [abaixo](#limites-e-custo). São linhas reais do seu banco.
 - O **contexto do editor**, só quando o agente o pede (`get_editor_context`): o statement sob o cursor ou a seleção, e o último executado na aba, com um resumo do resultado.
 
 A chave de API vai como credencial do pedido e em mais nenhum lugar. Não há mascaramento de colunas nem restrição por conexão: o que o usuário da conexão consegue ler, o agente consegue enviar. Na primeira pergunta numa conexão, um aviso diz o provedor e o modelo e pede para aceitar (`Enter`). A aceitação é salva junto da conexão como `ai_notice_accepted = true` no `connections.toml` e não é perguntada de novo; recusar (`Esc`) não envia nada e mantém o texto que você digitou.
@@ -99,7 +108,7 @@ As opções de `[ai.agent]` no `config.toml` limitam o que o agente faz (veja a 
 
 | Opção | Padrão | O que limita |
 |---|---|---|
-| `max_rows` | `200` (1 a 5000) | Linhas de um resultado enviadas ao modelo. Quando há mais, ele é avisado de quantas vieram e de que existem mais, e o comando é interrompido |
+| `max_rows` | `200` (1 a 5000) | Linhas de um resultado enviadas ao modelo. Quando há mais, ele é avisado de quantas vieram e de que existem mais, e uma consulta é interrompida (um comando que escreve roda até o fim) |
 | `max_steps` | `30` (1 a 200) | Chamadas de ferramenta por pergunta. No limite o agente para e a aba avisa; pergunte de novo para continuar |
 | `query_timeout` | `60` (1 a 3600) | Segundos por comando. No limite o comando é cancelado no servidor e o agente recebe um erro |
 

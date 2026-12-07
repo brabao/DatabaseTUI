@@ -79,7 +79,10 @@ Coisas que o databasetui não faz, ou faz diferente do que você poderia esperar
   nem extensões que abrem outra conexão (como `dblink`). Para uma garantia total, use uma
   conexão cujo usuário de banco só tenha `SELECT`.
 - O agente tem uma sessão de banco própria: ele não vê o que a sua aba ainda não
-  confirmou, e a sua aba não vê as alterações pendentes do agente.
+  confirmou, e a sua aba não vê as alterações pendentes do agente. Essa sessão mantém o
+  `sql_mode` sem `ANSI_QUOTES` e `NO_BACKSLASH_ESCAPES` (MySQL, MariaDB) ou
+  `standard_conforming_strings` ligado (PostgreSQL), e o agente não consegue mudá-los, nem
+  o conjunto de caracteres do cliente ou o `autocommit`.
 - O modo Livre mantém as escritas do agente numa transação, mas um statement do MySQL ou
   do MariaDB que faz commit sozinho (DDL) efetiva de uma vez tudo o que está pendente
   depois que você o aprova, e não pode ser desfeito.
