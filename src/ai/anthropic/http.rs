@@ -5,7 +5,7 @@
 //! The key goes only where the request goes: redirects are never followed
 //! (one would carry `x-api-key` and the body to another host), and with
 //! the production endpoint the client speaks HTTPS only. A reply that
-//! stops coming for [`READ_TIMEOUT`] fails.
+//! stops coming for `READ_TIMEOUT` (120 s) fails.
 
 use std::fmt;
 use std::sync::Arc;
