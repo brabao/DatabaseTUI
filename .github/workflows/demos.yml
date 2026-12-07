@@ -25,11 +25,14 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # VHS 0.12 (ttyd and Chrome), ttyd, ffmpeg and the JetBrains Mono font; the tape is run
-      # by the script, not by the action.
-      - uses: charmbracelet/vhs-action@v2
-        with:
-          version: v0.12.2
+      # VHS 0.12.2 (built with the runner's Go; it drives the runner's Chrome), ttyd, ffmpeg and
+      # the JetBrains Mono font. charmbracelet/vhs-action could not find a release for v0.12.2.
+      - name: Install VHS, ttyd, ffmpeg and JetBrains Mono
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ttyd ffmpeg fonts-jetbrains-mono
+          go install github.com/charmbracelet/vhs@v0.12.2
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
       - name: Record
         env:
           NAMES: ${{ inputs.names }}
