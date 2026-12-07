@@ -218,6 +218,8 @@ impl App {
             }
             // Only reachable with a dialog open.
             Target::ModalItem(_) | Target::Modal => {}
+            // Button clicks are handled elsewhere.
+            Target::Button { .. } | Target::ModalButton(_) | Target::ModalClose => {}
         }
     }
 
