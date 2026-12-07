@@ -1,6 +1,11 @@
 //! HTTP transport of the Anthropic adapter: one streaming `POST /v1/messages`
 //! per [`Provider::send`], retried on transient failures before any of the
 //! reply body has been read.
+//!
+//! The key goes only where the request goes: redirects are never followed
+//! (one would carry `x-api-key` and the body to another host), and with
+//! the production endpoint the client speaks HTTPS only. A reply that
+//! stops coming for [`READ_TIMEOUT`] fails.
 
 use std::fmt;
 use std::sync::Arc;
@@ -8,6 +13,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
+use reqwest::header::HeaderValue;
 use reqwest::{Client, Response, StatusCode};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::OnceCell;
@@ -26,6 +32,10 @@ const API_VERSION: &str = "2026-10-21";
 const API_BETA: &str = "server-side-fallback-2026-07-01";
 /// How long connecting (TCP and TLS) may take; the reply has no total limit.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a read of the reply may wait for bytes (the head, then each
+/// part of the body): the stream sends a `ping` far more often, so a
+/// silent connection is a dead one.
+const READ_TIMEOUT: Duration = Duration::from_secs(120);
 /// Retries after the first attempt, for transient failures.
 const MAX_RETRIES: usize = 2;
 /// Upper bound honoured for a `retry-after` header.
@@ -43,11 +53,12 @@ pub struct AnthropicProvider {
 }
 
 impl AnthropicProvider {
-    /// Makes a provider for `cfg`, authenticating with `key`.
+    /// Makes a provider for `cfg`, authenticating with `key` (blanks
+    /// around it are dropped: a pasted key often ends in a line break).
     pub fn new(cfg: ProviderSettings, key: Secret) -> Self {
         AnthropicProvider {
             cfg,
-            key,
+            key: Secret::new(key.expose().trim().to_owned()),
             base_url: DEFAULT_BASE_URL.to_string(),
             client: OnceCell::new(),
         }
@@ -57,13 +68,19 @@ impl AnthropicProvider {
     async fn client(&self) -> Result<&Client, ProviderError> {
         self.client
             .get_or_init(|| async {
-                tokio::task::spawn_blocking(build_client)
+                let https_only = self.https_only();
+                tokio::task::spawn_blocking(move || build_client(https_only))
                     .await
                     .unwrap_or_else(|e| Err(e.to_string()))
             })
             .await
             .as_ref()
             .map_err(|e| ProviderError::Network(e.clone()))
+    }
+
+    /// Whether the client only speaks HTTPS: with the production endpoint.
+    fn https_only(&self) -> bool {
+        self.base_url == DEFAULT_BASE_URL
     }
 
     /// Points the provider at another server (tests use a local one).
@@ -78,17 +95,21 @@ impl AnthropicProvider {
         client: &Client,
         body: &str,
     ) -> Result<Response, (ProviderError, Option<Duration>)> {
+        // The one place the key leaves its wrapper. A key that cannot be a
+        // header value (a line break inside) is no key the API takes.
+        let mut key =
+            HeaderValue::from_str(self.key.expose()).map_err(|_| (ProviderError::Auth, None))?;
+        key.set_sensitive(true);
         let resp = client
             .post(format!("{}/v1/messages", self.base_url))
-            // The one place the key leaves its wrapper.
-            .header("x-api-key", self.key.expose())
+            .header("x-api-key", key)
             .header("anthropic-version", API_VERSION)
             .header("anthropic-beta", API_BETA)
             .header("content-type", "application/json")
             .body(body.to_owned())
             .send()
             .await
-            .map_err(|e| (ProviderError::Network(describe(&e)), None))?;
+            .map_err(|e| (transport_error(&e), None))?;
         let status = resp.status();
         if status.is_success() {
             return Ok(resp);
@@ -146,7 +167,7 @@ impl Provider for AnthropicProvider {
         let mut reader = SseReader::new();
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| ProviderError::Network(describe(&e)))?;
+            let chunk = chunk.map_err(|e| transport_error(&e))?;
             for delta in reader.push(&chunk)? {
                 // The receiver may be gone (the UI dropped it); keep reading.
                 let _ = deltas.send(delta);
@@ -156,8 +177,9 @@ impl Provider for AnthropicProvider {
     }
 }
 
-/// Builds the HTTP client: rustls, ring, the system's root certificates.
-fn build_client() -> Result<Client, String> {
+/// Builds the HTTP client: rustls, ring, the system's root certificates;
+/// no redirects, [`READ_TIMEOUT`], and HTTPS only when `https_only`.
+fn build_client(https_only: bool) -> Result<Client, String> {
     let mut roots = rustls::RootCertStore::empty();
     let loaded = rustls_native_certs::load_native_certs();
     roots.add_parsable_certificates(loaded.certs);
@@ -173,8 +195,22 @@ fn build_client() -> Result<Client, String> {
     Client::builder()
         .use_preconfigured_tls(tls)
         .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .https_only(https_only)
         .build()
         .map_err(|e| describe(&e))
+}
+
+/// A transport error: [`ProviderError::Network`] (retried before the reply
+/// is read), except a request that could not even be built (a bad URL, a
+/// plain `http://` one where only HTTPS goes), which no retry mends.
+fn transport_error(e: &reqwest::Error) -> ProviderError {
+    if e.is_builder() {
+        ProviderError::Protocol(describe(e))
+    } else {
+        ProviderError::Network(describe(e))
+    }
 }
 
 /// A transport error's message, with its causes.
@@ -209,6 +245,8 @@ fn parse_retry_after(resp: &Response) -> Option<Duration> {
 fn classify(status: StatusCode, body: &str) -> ProviderError {
     match status.as_u16() {
         401 | 403 => ProviderError::Auth,
+        // Never followed (see the module docs).
+        300..=399 => ProviderError::Protocol(format!("unexpected redirect ({status})")),
         429 => ProviderError::RateLimited,
         500..=599 => ProviderError::Overloaded,
         _ => {
@@ -406,6 +444,97 @@ mod tests {
             err,
             ProviderError::BadRequest("max_tokens too large".into())
         );
+    }
+
+    /// A redirect is not followed: the key (and the body) never reach the
+    /// other server, and the request fails without a retry.
+    #[tokio::test]
+    async fn redirects_are_not_followed() {
+        let elsewhere = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = format!("http://{}/v1/messages", elsewhere.local_addr().unwrap());
+        let reached = Arc::new(Mutex::new(false));
+        let flag = reached.clone();
+        tokio::spawn(async move {
+            if elsewhere.accept().await.is_ok() {
+                *flag.lock().unwrap() = true;
+            }
+        });
+        let location: &'static str = Box::leak(target.into_boxed_str());
+        let redirect = |code| Canned(code, vec![("location", location)], String::new());
+        let (url, heads) = serve(vec![
+            redirect("307 Temporary Redirect"),
+            redirect("308 Permanent Redirect"),
+            redirect("302 Found"),
+        ])
+        .await;
+        let err = send(&provider(&url)).await.unwrap_err();
+        assert!(matches!(err, ProviderError::Protocol(_)), "{err:?}");
+        assert_eq!(heads.lock().unwrap().len(), 1, "no retry");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!*reached.lock().unwrap(), "the redirect was followed");
+    }
+
+    /// With the production endpoint the client only speaks HTTPS: a plain
+    /// `http://` URL fails before anything is sent, and that is not
+    /// retried as a network error.
+    #[tokio::test]
+    async fn https_only_for_the_default_endpoint() {
+        let (url, heads) = serve(vec![ok(), ok(), ok()]).await;
+        let p = provider(&url);
+        let client = build_client(true).unwrap();
+        let err = p.attempt(&client, "{}").await.unwrap_err().0;
+        assert!(!matches!(err, ProviderError::Network(_)), "{err:?}");
+        assert!(heads.lock().unwrap().is_empty());
+        assert!(
+            AnthropicProvider::new(ProviderSettings::default(), Secret::new("k".into()))
+                .https_only()
+        );
+        assert!(!p.https_only());
+    }
+
+    /// The key is trimmed; one that cannot be a header value is an
+    /// authentication error, sent nowhere and not retried.
+    #[tokio::test]
+    async fn the_key_is_trimmed_or_refused() {
+        let (url, heads) = serve(vec![ok()]).await;
+        let p = AnthropicProvider::new(
+            ProviderSettings::default(),
+            Secret::new("  sk-test-key\n".into()),
+        )
+        .with_base_url(&url);
+        send(&p).await.unwrap();
+        assert!(heads.lock().unwrap()[0].contains("x-api-key: sk-test-key\r\n"));
+        let (url, heads) = serve(vec![ok(), ok(), ok()]).await;
+        let p = AnthropicProvider::new(ProviderSettings::default(), Secret::new("sk-a\nb".into()))
+            .with_base_url(&url);
+        assert_eq!(send(&p).await.unwrap_err(), ProviderError::Auth);
+        assert!(heads.lock().unwrap().is_empty());
+    }
+
+    /// A reply whose body stops coming (a half-open connection) fails
+    /// after the read timeout instead of waiting for the user's F9.
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_body_times_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut chunk = [0u8; 4096];
+            let _ = sock.read(&mut chunk).await;
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                        content-length: 100000\r\n\r\nevent: ping\n";
+            let _ = sock.write_all(head.as_bytes()).await;
+            // Nothing more, and the socket stays open.
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            drop(sock);
+        });
+        let started = tokio::time::Instant::now();
+        let err = send(&provider(&url)).await.unwrap_err();
+        assert!(matches!(err, ProviderError::Network(_)), "{err:?}");
+        assert!(started.elapsed() >= READ_TIMEOUT);
+        assert!(started.elapsed() < Duration::from_secs(3600));
     }
 
     #[test]
