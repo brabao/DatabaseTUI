@@ -2157,3 +2157,42 @@ fn capped_write_is_not_cancelled() {
     assert!(out.content.contains("more rows exist"), "{out:?}");
     assert_eq!(server.cancels(), 0);
 }
+
+/// Bracketed paste in the focused AI tab goes to the question line, its
+/// line breaks turned into spaces (the line holds one line); a selected
+/// call goes back to typing, as a typed character does. The editor gets
+/// nothing.
+#[test]
+fn paste_goes_to_the_question_line() {
+    let (mut t, fake) = ai_app(vec![
+        FakeStep::Reply(call("c1", "run_sql", json!({"sql": "select 1"}))),
+        FakeStep::Reply(text("pronto")),
+        FakeStep::Reply(text("ok")),
+    ]);
+    ask(&mut t, "rode");
+    t.pump_until("the answer", TIMEOUT, done);
+    t.plain(KeyCode::Up);
+    assert!(t.app.ai_conversation().unwrap().selected.is_some());
+    let paste = |t: &mut TestApp, s: &str| {
+        t.send(databasetui::app::event::AppEvent::Input(
+            crossterm::event::Event::Paste(s.into()),
+        ));
+    };
+    paste(&mut t, "por que\nselect *\r\nfrom x");
+    assert!(t.app.ai_conversation().unwrap().selected.is_none());
+    paste(&mut t, " deu erro?");
+    assert!(
+        t.screen().contains("> por que select * from x deu erro?"),
+        "{}",
+        t.screen()
+    );
+    assert_eq!(t.app.tabs().active().buffer.text(), "");
+    t.plain(KeyCode::Enter);
+    t.pump_until("the second answer", TIMEOUT, done);
+    let requests = fake.requests();
+    let turns = &requests.last().unwrap().turns;
+    assert!(
+        turns.contains(&Turn::User("por que select * from x deu erro?".into())),
+        "{turns:?}"
+    );
+}

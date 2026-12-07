@@ -903,6 +903,8 @@ impl App {
                         None => editor::paste(&mut tab.buffer, &text),
                     }
                     self.completion_after_paste(tab_id);
+                } else if self.ai_focused() {
+                    self.ai_paste(&text);
                 }
                 Control::Continue
             }
