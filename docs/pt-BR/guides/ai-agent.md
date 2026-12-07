@@ -5,6 +5,8 @@ description: Pergunte sobre os seus dados em linguagem natural; o agente explora
 
 A aba IA é um agente que conversa com você sobre o banco da aba do editor em que você está. Ele lê a estrutura, roda consultas, compara os resultados e responde. Dois usos o guiam: responder perguntas sobre os seus dados ("qual foi o faturamento deste mês?") e investigar um resultado ("por que essa soma deu X e não Y?"). Tudo o que ele executa aparece na aba e no histórico da Saída, e nada do que ele altera vira definitivo sem você dizer.
 
+![Perguntando ao agente de IA por que uma consulta está lenta e deixando que ele crie um índice](../../media/ai.gif)
+
 A primeira versão fala com a API da Anthropic. As suas perguntas, a estrutura do banco e as linhas das consultas que o agente roda saem da sua máquina (veja [O que vai para o provedor](#o-que-vai-para-o-provedor)).
 
 ## Configurar a chave de API

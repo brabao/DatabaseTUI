@@ -5,6 +5,8 @@ description: Ask questions about your data in plain language; the agent explores
 
 The AI tab is an agent that talks with you about the database of the editor tab you are in. It reads the structure, runs queries, compares the results and answers. Two uses guide it: answering questions about your data ("what was this month's revenue?") and investigating a result ("why did this sum come out as X and not Y?"). Everything it runs shows in the tab and in the Output history, and nothing it changes is final until you say so.
 
+![Asking the AI agent why a query is slow and letting it add an index](../../media/ai.gif)
+
 The first version talks to the Anthropic API. Your questions, the structure of the database and the rows of the queries the agent runs leave your machine (see [What goes to the provider](#what-goes-to-the-provider)).
 
 ## Set the API key

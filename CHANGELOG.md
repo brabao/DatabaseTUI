@@ -15,6 +15,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `config.toml`, or "Show/hide buttons" in the palette, hides them.
 - Clicking a connection-form field focuses it, and Export / Copy as can be driven by the
   mouse (format, scope, headers), also with `buttons = false`.
+- The AI tab's button bar has Commit and Rollback while the agent's transaction is open.
+- Site: the AI agent has a section of its own right after the opening, with a recording of
+  the agent finding the missing index of a slow query, measuring before and after on the
+  database, and leaving the commit to you. Every demo was re-recorded with the buttons.
+- `demo` cargo feature (recordings only, not in release builds) and `demos/ai_replay.py`,
+  which replays a scripted conversation as the Anthropic API so that the AI demo can be
+  recorded again without a key; the figures it shows come from the database.
+
+### Changed
+
+- The AI tab's header says "transaction open (1 change)" for a single change.
 
 ## [0.2.0] - 2026-12-07
 
