@@ -17,7 +17,7 @@ use crate::db::worker::{
     spawn_session, SessionCommand, SessionEvent, SessionHandle, SessionId, SessionSpec, PAGE_SIZE,
 };
 use crate::db::{ConnectContext, DbError};
-use crate::i18n::{tr, Msg};
+use crate::i18n::tr;
 use crate::output::{NewEntry, RunSource, RunStatus};
 use crate::sql::{classify, Dialect};
 use crate::ui::modal::AiConfirmKind;
@@ -93,6 +93,7 @@ impl App {
             pending: None,
             tx: TxState::Idle,
             writes: 0,
+            implicit_commit: false,
         });
         Some(handle)
     }
@@ -230,7 +231,7 @@ impl App {
         let dialect = Dialect::for_kind(cfg.kind);
         let kind = match guard::check(&sql, dialect, mode, cfg.production) {
             Err(r) => return call.answer(self, tab_id, Answer::refused(r.message())),
-            Ok(Verdict::Run) => return self.ai_exec_sql(tab_id, call, sql),
+            Ok(Verdict::Run) => return self.ai_exec_sql(tab_id, call, sql, false),
             Ok(Verdict::ConfirmImplicitCommit) => AiConfirmKind::ImplicitCommit,
             Ok(Verdict::ConfirmDestructive(reason)) => AiConfirmKind::Destructive(reason),
         };
@@ -239,7 +240,15 @@ impl App {
 
     /// Runs `run_sql`'s statement (accepted by the guard, or by the user)
     /// on the agent's session.
-    pub(super) fn ai_exec_sql(&mut self, tab_id: u64, call: Called, sql: String) {
+    /// `implicit_commit`: the user agreed to a statement that commits the
+    /// transaction (its end is then no loss).
+    pub(super) fn ai_exec_sql(
+        &mut self,
+        tab_id: u64,
+        call: Called,
+        sql: String,
+        implicit_commit: bool,
+    ) {
         let Some(cfg) = self.ai_connection(tab_id) else {
             return call.answer(
                 self,
@@ -250,6 +259,9 @@ impl App {
         let Some(handle) = self.ai_session(tab_id, &cfg) else {
             return call.answer(self, tab_id, Answer::failed("no database session"));
         };
+        if let Some(s) = self.ai_session_mut(tab_id) {
+            s.implicit_commit = implicit_commit;
+        }
         self.next_run += 1;
         let run_id = self.next_run;
         handle.send(SessionCommand::Execute {
@@ -306,11 +318,7 @@ impl App {
             }
             SessionEvent::ConnectFailed(e) => self.ai_session_lost(tab_id, e.localized()),
             SessionEvent::Disconnected { error, tx_lost } => {
-                let free = self.ai_session_mut(tab_id).is_some_and(|s| !s.read_only);
-                self.ai_session_lost(tab_id, error.localized());
-                if tx_lost && free {
-                    self.set_status(tr(Msg::TxLost), MessageLevel::Error);
-                }
+                self.ai_session_lost_with(tab_id, error.localized(), tx_lost);
             }
             SessionEvent::WorkerDied { message } => self.ai_session_lost(tab_id, message),
             SessionEvent::Columns { run_id, columns } => {
@@ -363,11 +371,20 @@ impl App {
                 }
             }
             SessionEvent::TxState { state, .. } => {
+                let mut lost = false;
                 if let Some(s) = self.ai_session_mut(tab_id) {
+                    // Ended without the user's Commit/Rollback (whose
+                    // `TxDone` already marked it ended) and not by a
+                    // statement the user let commit it: the server rolled
+                    // it back (a cancelled SQLite write, a MySQL deadlock).
+                    lost = state == TxState::Idle && s.held_tx() && !s.implicit_commit;
                     s.tx = state;
                     if state == TxState::Idle {
                         s.writes = 0;
                     }
+                }
+                if lost {
+                    self.ai_tx_lost(tab_id);
                 }
             }
             SessionEvent::TxDone { op, result } => return self.ai_tx_done(tab_id, op, &result),
@@ -403,7 +420,15 @@ impl App {
 
     /// The agent's session of tab `tab_id` is gone (`msg` says why): the
     /// call waiting for it fails, and the next one opens another.
-    fn ai_session_lost(&mut self, tab_id: u64, msg: String) {
+    pub(super) fn ai_session_lost(&mut self, tab_id: u64, msg: String) {
+        self.ai_session_lost_with(tab_id, msg, false);
+    }
+
+    /// [`App::ai_session_lost`], when the worker may have said a
+    /// transaction was open (`worker_tx_lost`). A Free-mode transaction
+    /// that goes with the session is never lost silently: the status says
+    /// so and the model is told ([`App::ai_tx_lost`]).
+    fn ai_session_lost_with(&mut self, tab_id: u64, msg: String, worker_tx_lost: bool) {
         let Some(c) = self.ai.convs.get_mut(&tab_id) else {
             return;
         };
@@ -412,6 +437,9 @@ impl App {
         };
         let conn_id = c.connection_id.clone();
         s.handle.send(SessionCommand::Close);
+        if s.held_tx() || (worker_tx_lost && !s.read_only) {
+            self.ai_tx_lost(tab_id);
+        }
         let Some(p) = s.pending.take() else {
             return;
         };

@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use super::{Answer, Called, Got, MetaLoad, PendingCall, PendingKind};
 use crate::ai::agent::ToolReply;
+use crate::ai::conversation::TX_ROLLED_BACK;
 use crate::ai::tools::{self, EditorContext, ToolInput};
 use crate::ai::types::{ToolCall, ToolOutput};
 use crate::app::App;
@@ -168,12 +169,17 @@ impl App {
         reply: &ToolReply,
         a: Answer,
     ) {
+        let mut content = a.content;
         if let Some(c) = self.ai.convs.get_mut(&tab_id) {
-            c.conv.finish_call(item, a.status, a.content.clone());
+            // A transaction lost since the last answer comes first.
+            if std::mem::take(&mut c.tx_note) {
+                content = format!("{TX_ROLLED_BACK}\n{content}");
+            }
+            c.conv.finish_call(item, a.status, content.clone());
         }
         reply.send(ToolOutput {
             call_id,
-            content: a.content,
+            content,
             is_error: a.is_error,
         });
     }
@@ -303,11 +309,7 @@ impl App {
                 let msg = e.localized();
                 if matches!(e, DbError::ConnectionLost(_)) {
                     // The worker stops: the next call opens another session.
-                    if let Some(c) = self.ai.convs.get_mut(&tab_id) {
-                        if let Some(s) = c.session.take() {
-                            s.handle.send(SessionCommand::Close);
-                        }
-                    }
+                    self.ai_session_lost(tab_id, msg.clone());
                 }
                 return call.answer(self, tab_id, Answer::failed(msg));
             }

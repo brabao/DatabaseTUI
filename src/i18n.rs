@@ -492,6 +492,12 @@ pub enum Msg {
     /// The agent's statement is destructive on a production connection;
     /// arg `reason`.
     AiConfirmDestructive,
+    /// The connection the agent's statement would run on; arg `name`
+    /// (`connection` or `connection/database`).
+    AiConfirmConnection,
+    /// Status of a conversation whose statement waits for the user's
+    /// consent, until its AI tab is focused.
+    AiWaitingConfirm,
     /// Tokens of the last question; args `input`, `output`, `cache`.
     AiTokens,
     /// Rows a call returned; arg `n`.
@@ -1764,6 +1770,14 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         }
         (Locale::En, Msg::AiConfirmDestructive) => "{reason} on a production connection.",
         (Locale::PtBr, Msg::AiConfirmDestructive) => "{reason} numa conexão de produção.",
+        (Locale::En, Msg::AiConfirmConnection) => "Connection: {name}",
+        (Locale::PtBr, Msg::AiConfirmConnection) => "Conexão: {name}",
+        (Locale::En, Msg::AiWaitingConfirm) => {
+            "waiting for your confirmation: focus this AI tab to answer"
+        }
+        (Locale::PtBr, Msg::AiWaitingConfirm) => {
+            "aguardando sua confirmação: foque esta aba IA para responder"
+        }
         (Locale::En, Msg::AiTokens) => "tokens {input} in · {output} out · {cache} cached",
         (Locale::PtBr, Msg::AiTokens) => "tokens {input} entrada · {output} saída · {cache} cache",
         (Locale::En, Msg::AiCallRows) => "{n} rows",
