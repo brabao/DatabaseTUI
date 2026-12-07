@@ -1,5 +1,7 @@
 //! Rendering of the whole screen.
 
+use std::time::{Duration, Instant};
+
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -13,40 +15,47 @@ use super::App;
 use crate::config::settings::Keymap;
 use crate::editor::view::scrolled_top;
 use crate::editor::EditorView;
-use crate::i18n::{tr, Msg};
+use crate::i18n::{tr, trf, Msg};
 use crate::ui::button_bar::ButtonId;
 use crate::ui::cmdline::CmdLine;
 use crate::ui::completion_popup::{popup_rect, CompletionPopup};
 use crate::ui::db_tree::DbTreePanel;
 use crate::ui::files_panel::FilesPanel;
 use crate::ui::find_bar::FindBar;
-use crate::ui::hit::{HitMap, Side, Target};
+use crate::ui::hit::{HitMap, Side, Target, Tip};
+use crate::ui::icons::{glyph, Icon, IconSet};
 use crate::ui::modal::ModalView;
 use crate::ui::output_panel::OutputPanel;
 use crate::ui::result_panel::ResultPanel;
 use crate::ui::statusbar::StatusBar;
 use crate::ui::tabs_bar::{
-    conn_db_text, tx_indicator, tx_indicator_style, TabLabel, TabsBar, PRODUCTION,
+    conn_db_text, tx_indicator, tx_indicator_style, TabLabel, TabsBar, CLOSE_GLYPH, NEW_TAB_GLYPH,
+    PRODUCTION, SPINNER,
 };
-use crate::ui::theme::Theme;
+use crate::ui::theme::{engine_color, Theme};
 use crate::ui::tooltip::Tooltip;
 
 /// The editor header's spans and its clickable parts: first column (from
-/// the header's start), width and button.
-type HeaderParts = (Vec<Span<'static>>, Vec<(u16, u16, ButtonId)>);
+/// the header's start), width, button and tooltip.
+type HeaderParts = (Vec<Span<'static>>, Vec<(u16, u16, ButtonId, Tip)>);
+
+/// How often the spinner of a running tab moves.
+const SPIN_EVERY: Duration = Duration::from_millis(250);
 
 impl App {
-    /// The editor's header (plan decisions 2 and 3): the active tab's
-    /// `[connection/database]`, after a `●` on a production connection,
-    /// and its transaction indicator. Without a connection: nothing, or
-    /// `[Choose connection]` when the buttons are on.
+    /// The editor's header (design §7.1): the engine's icon, the active
+    /// tab's `connection/database` in bold (after a red `●` on a
+    /// production connection) and its transaction indicator. Without a
+    /// connection: nothing, or a dim "Choose connection" when the buttons
+    /// are on.
     fn editor_header(&self) -> Option<Line<'static>> {
         self.editor_header_parts()
             .map(|(spans, _)| Line::from(spans))
     }
 
     /// The header's spans and, for each clickable one, its first column
-    /// (counted from the start of the header), its width and its button.
+    /// (counted from the start of the header), its width, its button and
+    /// its tooltip.
     fn editor_header_parts(&self) -> Option<HeaderParts> {
         let theme = &self.theme;
         let tab = self.tabs.active();
@@ -59,12 +68,25 @@ impl App {
             if !self.buttons_on() {
                 return None;
             }
-            let text = format!("[{}]", tr(Msg::BtnChooseConnection));
-            let hit = (1, width(&text), ButtonId::Action(Action::ChooseConnection));
+            let text = tr(Msg::BtnChooseConnection).to_string();
+            let tip = Tip {
+                icon: glyph(self.icons, Icon::ChooseConnection)
+                    .unwrap_or_default()
+                    .to_string(),
+                name: text.clone(),
+                key: self.bindings.key_of(Action::ChooseConnection),
+                description: tr(Msg::TipChooseConnection).to_string(),
+                enabled: true,
+            };
+            let hit = (
+                1,
+                width(&text),
+                ButtonId::Action(Action::ChooseConnection),
+                tip,
+            );
             let spans = vec![
                 Span::raw(" "),
-                // A button that can act: the usual button color.
-                Span::styled(text, Style::default().fg(theme.text)),
+                Span::styled(text, Style::default().fg(theme.dim)),
                 Span::raw(" "),
             ];
             return Some((spans, vec![hit]));
@@ -74,28 +96,99 @@ impl App {
                 .fg(theme.production)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(theme.dim)
+            Style::default().fg(theme.text).add_modifier(Modifier::BOLD)
         };
         let mut spans = vec![Span::raw(" ")];
         let mut at = 1;
         let mut hits = Vec::new();
         if conn.production {
-            spans.push(Span::styled(PRODUCTION, style));
-            at += width(PRODUCTION);
+            let marker = format!("{PRODUCTION} ");
+            at += width(&marker);
+            spans.push(Span::styled(marker, style));
         }
-        let text = format!("[{}]", conn_db_text(&conn.name, tab.database.as_deref()));
+        let engine = glyph(self.icons, Icon::Engine(conn.kind));
+        if let Some(icon) = engine {
+            let fg = match self.icons {
+                IconSet::Nerd => engine_color(conn.kind),
+                IconSet::Emoji | IconSet::None => None,
+            };
+            let icon_style = fg.map_or_else(Style::default, |c| Style::default().fg(c));
+            let text = format!("{icon} ");
+            at += width(&text);
+            spans.push(Span::styled(text, icon_style));
+        }
+        let text = conn_db_text(&conn.name, tab.database.as_deref());
         let w = width(&text);
-        hits.push((at, w, ButtonId::Action(Action::ChooseConnection)));
+        let db = tab.database.as_deref().unwrap_or("—");
+        let tip = Tip {
+            icon: engine.unwrap_or_default().to_string(),
+            name: text.clone(),
+            key: self.bindings.key_of(Action::ChooseConnection),
+            description: trf(
+                Msg::TipConnection,
+                &[
+                    ("conn", &conn.name),
+                    ("db", &db),
+                    ("engine", &conn.kind.product().name()),
+                ],
+            ),
+            enabled: true,
+        };
+        hits.push((at, w, ButtonId::Action(Action::ChooseConnection), tip));
         at += w;
         spans.push(Span::styled(text, style));
         let shown = tab.shown_tx();
         if let Some(tx) = tx_indicator(shown, tab.tx_mode) {
             spans.push(Span::raw(" "));
-            hits.push((at + 1, width(tx), ButtonId::Action(Action::ToggleTxMode)));
+            let tip = Tip {
+                icon: String::new(),
+                name: tx.to_string(),
+                key: self.bindings.key_of(Action::ToggleTxMode),
+                description: tr(Msg::TipTxMode).to_string(),
+                enabled: true,
+            };
+            hits.push((
+                at + 1,
+                width(tx),
+                ButtonId::Action(Action::ToggleTxMode),
+                tip,
+            ));
             spans.push(Span::styled(tx, tx_indicator_style(shown, theme)));
         }
         spans.push(Span::raw(" "));
         Some((spans, hits))
+    }
+
+    /// The spinner's frame for what runs now.
+    pub fn spinner(&self) -> &'static str {
+        SPINNER[self.spin.0 % SPINNER.len()]
+    }
+
+    /// Whether a statement runs on any tab.
+    fn any_running(&self) -> bool {
+        self.tabs.iter().any(|t| t.is_busy())
+    }
+
+    /// When the spinner moves next, while something runs.
+    pub(super) fn spin_wakeup(&self) -> Option<Instant> {
+        self.any_running()
+            .then(|| self.spin.1.unwrap_or_else(Instant::now) + SPIN_EVERY)
+    }
+
+    /// Moves the spinner every [`SPIN_EVERY`] while something runs; back
+    /// to its first frame when nothing does.
+    pub(super) fn poll_spinner(&mut self, now: Instant) {
+        if !self.any_running() {
+            self.spin = (0, None);
+            return;
+        }
+        match self.spin.1 {
+            None => self.spin.1 = Some(now),
+            Some(at) if at + SPIN_EVERY <= now => {
+                self.spin = ((self.spin.0 + 1) % SPINNER.len(), Some(now));
+            }
+            Some(_) => {}
+        }
     }
 
     /// The columns the editor's header takes on the top border (0 without
@@ -109,17 +202,17 @@ impl App {
 
     /// The clickable parts of the editor's header, as rectangles on the
     /// editor's top border (cut where the border's corner begins).
-    pub(super) fn editor_header_hits(&self, editor: Rect) -> Vec<(Rect, ButtonId)> {
+    pub(super) fn editor_header_hits(&self, editor: Rect) -> Vec<(Rect, ButtonId, Tip)> {
         let Some((_, parts)) = self.editor_header_parts() else {
             return Vec::new();
         };
         let right = editor.right().saturating_sub(1);
         parts
             .into_iter()
-            .filter_map(|(at, w, id)| {
+            .filter_map(|(at, w, id, tip)| {
                 let x = editor.x.saturating_add(1).saturating_add(at);
                 let w = w.min(right.saturating_sub(x));
-                (w > 0).then_some((Rect::new(x, editor.y, w, 1), id))
+                (w > 0).then_some((Rect::new(x, editor.y, w, 1), id, tip))
             })
             .collect()
     }
@@ -178,8 +271,7 @@ impl App {
             .map(|t| {
                 let conn = t.connection_id.as_deref().and_then(|id| self.store.get(id));
                 TabLabel {
-                    conn_label: conn.map(|c| c.name.clone()),
-                    database: t.database.clone(),
+                    icon: glyph(self.icons, Icon::File).filter(|_| self.icons != IconSet::None),
                     title: t.title.clone(),
                     dirty: t.buffer.is_dirty(),
                     production: conn.is_some_and(|c| c.production),
@@ -194,6 +286,7 @@ impl App {
             active: self.tabs.active_index(),
             theme,
             buttons: self.buttons_on(),
+            spinner: self.spinner(),
         };
         let tabs_layout = bar.layout(r.tabs_bar);
         for (i, rect) in &tabs_layout.tabs {
@@ -205,13 +298,44 @@ impl App {
         if let Some(rect) = tabs_layout.next {
             hits.push(rect, Target::TabsOverflow(Side::Next));
         }
+        let tip = |icon: &str, name: Msg, key: Option<String>, description: Msg| Tip {
+            icon: icon.to_string(),
+            name: tr(name).to_string(),
+            key,
+            description: tr(description).to_string(),
+            enabled: true,
+        };
+        let close_icon = glyph(self.icons, Icon::Close).unwrap_or(CLOSE_GLYPH);
         for (i, rect) in &tabs_layout.close {
             let id = ButtonId::CloseTabAt(*i);
             hits.push(*rect, Target::Button { id, panel: None });
+            // The key closes the active tab, not this one.
+            let key = (*i == self.tabs.active_index())
+                .then(|| self.bindings.key_of(Action::CloseTab))
+                .flatten();
+            hits.push_tip(
+                *rect,
+                tip(close_icon, Msg::KeyCloseTab, key, Msg::TipCloseTab),
+            );
         }
         if let Some(rect) = tabs_layout.new_tab {
             let id = ButtonId::Action(Action::NewConsole);
             hits.push(rect, Target::Button { id, panel: None });
+            let icon = glyph(self.icons, Icon::NewTab).unwrap_or(NEW_TAB_GLYPH);
+            let key = self.bindings.key_of(Action::NewConsole);
+            hits.push_tip(rect, tip(icon, Msg::KeyNewConsole, key, Msg::TipNewTab));
+        }
+        if let Some(rect) = tabs_layout.save {
+            let id = ButtonId::Action(Action::Save);
+            hits.push(
+                rect,
+                Target::Button {
+                    id,
+                    panel: Some(Focus::Editor),
+                },
+            );
+            let key = self.bindings.key_of(Action::Save);
+            hits.push_tip(rect, tip("●", Msg::BtnSave, key, Msg::TipSave));
         }
         self.tabs_shown = tabs_layout
             .tabs
@@ -577,7 +701,10 @@ fn draw_bottom_name(
         .add_modifier(Modifier::BOLD);
     buf.set_string(x, y, name, style);
     buf.set_string(x + w, y, " ", Style::default());
-    hits.push(Rect::new(x, y, w, 1), Target::BottomTab(next_bottom_tab(active)));
+    hits.push(
+        Rect::new(x, y, w, 1),
+        Target::BottomTab(next_bottom_tab(active)),
+    );
 }
 
 /// Narrowest dock that has room for its titles next to the panel's own.

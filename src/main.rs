@@ -452,7 +452,9 @@ fn env_language() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_pointer_move, write_setup, DisableMouse, EnableMouse, PointerMotion, LIBPQ_ENV};
+    use super::{
+        is_pointer_move, write_setup, DisableMouse, EnableMouse, PointerMotion, LIBPQ_ENV,
+    };
     use crossterm::event::{Event, KeyModifiers, MouseEvent, MouseEventKind};
     use databasetui::app::event::AppEvent;
 

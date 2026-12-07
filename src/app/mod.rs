@@ -311,6 +311,9 @@ pub struct App {
     /// The button under the pointer, while there is one (see
     /// [`App::pointer_moved`]).
     hover: Option<mouse::Hover>,
+    /// The spinner's frame (an index into `tabs_bar::SPINNER`) and when it
+    /// last moved, while something runs.
+    spin: (usize, Option<Instant>),
     /// First and last editor tab the tabs bar showed last frame.
     tabs_shown: Option<(usize, usize)>,
     /// Where the last frame drew the editor's text, and for which tab
@@ -522,6 +525,7 @@ impl App {
             mouse: mouse::MouseState::default(),
             mouse_clock: None,
             hover: None,
+            spin: (0, None),
             tabs_shown: None,
             editor_area: None,
             deferred_files: Vec::new(),

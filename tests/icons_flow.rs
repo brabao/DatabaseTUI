@@ -57,7 +57,10 @@ fn files_and_databases_buttons_on_top_border() {
     let files = line_with(&mut t, &format!("╭ {}", tr(Msg::FilesTitle)));
     assert!(files.contains("+ +/ ✎ ✗ ⌕ ╮"), "{files}");
     let dbs = line_with(&mut t, &format!("╭ {}", tr(Msg::DbTreeTitle)));
-    assert!(dbs.contains("+ ✎ ✗ ↻ ⌕ ╮") || dbs.contains("+ ✎ ✗ ↻ ╮"), "{dbs}");
+    assert!(
+        dbs.contains("+ ✎ ✗ ↻ ⌕ ╮") || dbs.contains("+ ✎ ✗ ↻ ╮"),
+        "{dbs}"
+    );
 }
 
 #[test]
@@ -188,7 +191,11 @@ fn bottom_borders_are_clean() {
         // Each "╰" opens a bottom border; it runs in "─" to its "╯".
         let mut rest = line;
         while let Some(i) = rest.find('╰') {
-            let border: String = rest[i..].chars().skip(1).take_while(|c| *c != '╯').collect();
+            let border: String = rest[i..]
+                .chars()
+                .skip(1)
+                .take_while(|c| *c != '╯')
+                .collect();
             assert!(border.chars().all(|c| c == '─'), "{line}");
             rest = &rest[i + '╰'.len_utf8()..];
         }
@@ -207,7 +214,9 @@ fn clicking_an_icon_dispatches_its_action() {
     assert_eq!(t.app.focus(), Focus::Bottom);
     // The target is the button of Export.
     assert_eq!(
-        t.app.hits().find(x, y, |t| matches!(t, Target::Button { .. })),
+        t.app
+            .hits()
+            .find(x, y, |t| matches!(t, Target::Button { .. })),
         Some(Target::Button {
             id: ButtonId::Action(Action::ExportResult),
             panel: Some(Focus::Bottom),
@@ -223,7 +232,11 @@ fn tip_cell(t: &mut TestApp, name: &str) -> (u16, u16) {
     t.screen();
     for y in 0..40 {
         for x in 0..120 {
-            if t.app.hits().tip_at(x, y).is_some_and(|(_, tip)| tip.name == name) {
+            if t.app
+                .hits()
+                .tip_at(x, y)
+                .is_some_and(|(_, tip)| tip.name == name)
+            {
                 return (x, y);
             }
         }
@@ -233,8 +246,7 @@ fn tip_cell(t: &mut TestApp, name: &str) -> (u16, u16) {
 
 /// The 120x40 frame as a buffer (colors included).
 fn frame(t: &mut TestApp) -> ratatui::buffer::Buffer {
-    let mut term =
-        ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
     term.draw(|f| t.app.draw(f)).unwrap();
     term.backend().buffer().clone()
 }
@@ -258,7 +270,9 @@ fn rest_on(t: &mut TestApp, x: u16, y: u16) {
 /// Whether the tooltip of Export (named `name`) is on screen: its icon and
 /// name on the box's first line.
 fn tooltip_shown(t: &mut TestApp, name: &str) -> bool {
-    t.screen().lines().any(|l| l.contains(&format!("│ ⤓ {name}")))
+    t.screen()
+        .lines()
+        .any(|l| l.contains(&format!("│ ⤓ {name}")))
 }
 
 #[test]
@@ -425,4 +439,95 @@ fn toggle_buttons_flips_pointer_motion() {
     assert!(!t.app.wants_pointer_motion());
     let t = TestApp::new();
     assert!(!t.app.wants_pointer_motion());
+}
+
+// ---- Editor header and tabs (Task 5) ----
+
+/// The editor's top border on the 120x40 screen.
+fn editor_top(t: &mut TestApp) -> String {
+    let r = databasetui::app::layout::compute(
+        ratatui::layout::Rect::new(0, 0, 120, 40),
+        t.app.visibility(),
+        t.app.panel_sizes(),
+    );
+    let screen = t.screen();
+    screen
+        .lines()
+        .nth(usize::from(r.editor.y))
+        .unwrap()
+        .chars()
+        .skip(usize::from(r.editor.x))
+        .collect()
+}
+
+#[test]
+fn editor_header_engine_name_tx_then_buttons() {
+    let mut t = fake_pg_app("icons_editor_header");
+    t.key(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    t.type_str(tr(Msg::KeyToggleTxMode));
+    t.plain(KeyCode::Enter);
+    let top = editor_top(&mut t);
+    assert!(top.starts_with("╭ 🐘"), "{top}");
+    // No database chosen yet: the name alone, as the old header showed.
+    assert!(top.contains(" fake MANUAL ─ ▶ ■  ◇ ◆ ≡  ✓ ↺  ⌕ ─"), "{top}");
+    assert!(!top.contains('['), "{top}");
+}
+
+#[test]
+fn editor_header_without_connection_is_dim_choose_connection() {
+    let mut t = TestApp::with_buttons();
+    let choose = tr(Msg::BtnChooseConnection);
+    let top = editor_top(&mut t);
+    assert!(top.starts_with(&format!("╭ {choose} ─ ▶")), "{top}");
+    let (x, y) = t.find_on_screen(choose);
+    let buf = frame(&mut t);
+    assert_eq!(buf[(x, y)].fg, t.app.theme().dim);
+    t.click(x, y);
+    assert!(matches!(
+        t.app.modal(),
+        Some(Modal::ConnectionPicker { .. })
+    ));
+}
+
+#[test]
+fn clicking_connection_name_opens_chooser_with_tooltip_text() {
+    let mut t = TestApp::with_buttons();
+    t.pick_connection();
+    let (x, y) = t.find_on_screen("fixture ─");
+    let (_, tip) = t.app.hits().tip_at(x, y).expect("the connection's tip");
+    assert!(tip.description.contains("fixture"), "{}", tip.description);
+    assert!(tip.description.contains("SQLite"), "{}", tip.description);
+    t.click(x, y);
+    assert!(matches!(
+        t.app.modal(),
+        Some(Modal::ConnectionPicker { .. })
+    ));
+}
+
+#[test]
+fn clicking_dirty_dot_saves_active_tab() {
+    let mut t = TestApp::with_buttons();
+    t.open_first_and_pick();
+    t.key(KeyCode::Right, KeyModifiers::ALT);
+    t.type_str("x");
+    assert!(t.app.tabs().active().buffer.is_dirty());
+    t.screen();
+    let save = Target::Button {
+        id: ButtonId::Action(Action::Save),
+        panel: Some(Focus::Editor),
+    };
+    let r = t.app.hits().rect_of(save).expect("the dirty dot");
+    let (_, tip) = t.app.hits().tip_at(r.x, r.y).expect("its tip");
+    assert_eq!(tip.name, tr(Msg::BtnSave));
+    t.click(r.x, r.y);
+    assert!(!t.app.tabs().active().buffer.is_dirty());
+}
+
+#[test]
+fn tab_label_has_no_connection() {
+    let mut t = TestApp::with_buttons();
+    t.pick_connection();
+    let tabs = t.screen().lines().next().unwrap().to_string();
+    assert!(!tabs.contains("[fixture"), "{tabs}");
+    assert!(tabs.contains("console-1"), "{tabs}");
 }

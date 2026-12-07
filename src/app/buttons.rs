@@ -113,7 +113,7 @@ impl App {
             return;
         }
         let editor = r.editor;
-        for (rect, id) in self.editor_header_hits(editor) {
+        for (rect, id, tip) in self.editor_header_hits(editor) {
             hits.push(
                 rect,
                 Target::Button {
@@ -121,13 +121,21 @@ impl App {
                     panel: Some(Focus::Editor),
                 },
             );
+            hits.push_tip(rect, tip);
         }
         if editor.height > 0 {
             let at = BarAt::AfterTitle(self.editor_header_width());
             self.draw_bar(f, editor, &self.editor_buttons(), Focus::Editor, hits, at);
         }
         if let Some(rect) = r.files.filter(|r| r.height >= 3) {
-            self.draw_bar(f, rect, &self.files_buttons(), Focus::Files, hits, BarAt::End);
+            self.draw_bar(
+                f,
+                rect,
+                &self.files_buttons(),
+                Focus::Files,
+                hits,
+                BarAt::End,
+            );
         }
         if let Some(rect) = r.databases.filter(|r| r.height >= 3) {
             let b = self.databases_buttons();
@@ -238,11 +246,46 @@ impl App {
         let selected = self.files.rename_target().is_some();
         let b = |a, i, n, t, e, p| self.icon_button(a, i, n, t, 1, e, p);
         let all = vec![
-            b(Action::FilesNewFile, Icon::NewFile, Msg::BtnNewFile, Msg::TipNewFile, true, 1),
-            b(Action::FilesNewFolder, Icon::NewFolder, Msg::BtnNewFolder, Msg::TipNewFolder, true, 2),
-            b(Action::FilesRename, Icon::Rename, Msg::BtnRename, Msg::TipRename, selected, 2),
-            b(Action::FilesDelete, Icon::Delete, Msg::BtnDelete, Msg::TipDelete, selected, 2),
-            b(Action::TreeFilter, Icon::Filter, Msg::BtnFilter, Msg::TipFilterTree, true, 4),
+            b(
+                Action::FilesNewFile,
+                Icon::NewFile,
+                Msg::BtnNewFile,
+                Msg::TipNewFile,
+                true,
+                1,
+            ),
+            b(
+                Action::FilesNewFolder,
+                Icon::NewFolder,
+                Msg::BtnNewFolder,
+                Msg::TipNewFolder,
+                true,
+                2,
+            ),
+            b(
+                Action::FilesRename,
+                Icon::Rename,
+                Msg::BtnRename,
+                Msg::TipRename,
+                selected,
+                2,
+            ),
+            b(
+                Action::FilesDelete,
+                Icon::Delete,
+                Msg::BtnDelete,
+                Msg::TipDelete,
+                selected,
+                2,
+            ),
+            b(
+                Action::TreeFilter,
+                Icon::Filter,
+                Msg::BtnFilter,
+                Msg::TipFilterTree,
+                true,
+                4,
+            ),
         ];
         without_disabled_when_empty(all, !self.files.entries.is_empty())
     }
@@ -257,12 +300,47 @@ impl App {
         let has_rows = sel.rows > 0;
         let b = |a, i, n, t, e, p| self.icon_button(a, i, n, t, 1, e, p);
         let all = vec![
-            b(Action::DbNewConnection, Icon::NewConnection, Msg::BtnNewConnection, Msg::TipNewConnection, true, 1),
-            b(Action::DbEditConnection, Icon::EditConnection, Msg::BtnEdit, Msg::TipEditConnection, conn, 2),
-            b(Action::DbDeleteConnection, Icon::DeleteConnection, Msg::BtnDelete, Msg::TipDeleteConnection, conn, 2),
-            b(Action::DbReload, Icon::Reload, Msg::BtnReload, Msg::TipReload, reload, 2),
+            b(
+                Action::DbNewConnection,
+                Icon::NewConnection,
+                Msg::BtnNewConnection,
+                Msg::TipNewConnection,
+                true,
+                1,
+            ),
+            b(
+                Action::DbEditConnection,
+                Icon::EditConnection,
+                Msg::BtnEdit,
+                Msg::TipEditConnection,
+                conn,
+                2,
+            ),
+            b(
+                Action::DbDeleteConnection,
+                Icon::DeleteConnection,
+                Msg::BtnDelete,
+                Msg::TipDeleteConnection,
+                conn,
+                2,
+            ),
+            b(
+                Action::DbReload,
+                Icon::Reload,
+                Msg::BtnReload,
+                Msg::TipReload,
+                reload,
+                2,
+            ),
             // Nothing to filter in an empty tree.
-            b(Action::TreeFilter, Icon::Filter, Msg::BtnFilter, Msg::TipFilterTree, has_rows, 4),
+            b(
+                Action::TreeFilter,
+                Icon::Filter,
+                Msg::BtnFilter,
+                Msg::TipFilterTree,
+                has_rows,
+                4,
+            ),
         ];
         without_disabled_when_empty(all, has_rows)
     }
@@ -283,24 +361,80 @@ impl App {
         let b = |a, i, n, t, g, e, p| self.icon_button(a, i, n, t, g, e, p);
         let results = &self.tabs.active().results;
         let Some(tab) = results.active() else {
-            return vec![b(Action::Run, Icon::Run, Msg::BtnRun, Msg::TipRun, 1, true, 1)];
+            return vec![b(
+                Action::Run,
+                Icon::Run,
+                Msg::BtnRun,
+                Msg::TipRun,
+                1,
+                true,
+                1,
+            )];
         };
         // The arrows between results are there only when there are several.
         let mut buttons = Vec::new();
         if results.len() > 1 {
-            buttons.push(b(Action::PrevResultTab, Icon::PrevResult, Msg::BtnPrev, Msg::TipPrevResult, 0, true, 1));
-            buttons.push(b(Action::NextResultTab, Icon::NextResult, Msg::BtnNext, Msg::TipNextResult, 0, true, 1));
+            buttons.push(b(
+                Action::PrevResultTab,
+                Icon::PrevResult,
+                Msg::BtnPrev,
+                Msg::TipPrevResult,
+                0,
+                true,
+                1,
+            ));
+            buttons.push(b(
+                Action::NextResultTab,
+                Icon::NextResult,
+                Msg::BtnNext,
+                Msg::TipNextResult,
+                0,
+                true,
+                1,
+            ));
         }
         if let Some(plan) = tab.plan.as_deref() {
-            let mut raw = b(Action::PlanRaw, Icon::PlanRaw, Msg::BtnTreeText, Msg::TipPlanRaw, 1, true, 1);
+            let mut raw = b(
+                Action::PlanRaw,
+                Icon::PlanRaw,
+                Msg::BtnTreeText,
+                Msg::TipPlanRaw,
+                1,
+                true,
+                1,
+            );
             raw.active = plan.raw;
             buttons.push(raw);
             // Details still opens the node under the cursor in the raw
             // text; folding is a tree thing (`PlanTab::toggle`).
             let node = plan.selected().is_some();
-            buttons.push(b(Action::PlanDetails, Icon::Details, Msg::BtnDetails, Msg::TipPlanDetails, 2, node, 2));
-            buttons.push(b(Action::PlanToggle, Icon::Expand, Msg::BtnExpand, Msg::TipPlanExpand, 2, !plan.raw, 3));
-            buttons.push(b(Action::PlanCopyRaw, Icon::Copy, Msg::BtnCopyPlan, Msg::TipCopyPlan, 3, true, 2));
+            buttons.push(b(
+                Action::PlanDetails,
+                Icon::Details,
+                Msg::BtnDetails,
+                Msg::TipPlanDetails,
+                2,
+                node,
+                2,
+            ));
+            buttons.push(b(
+                Action::PlanToggle,
+                Icon::Expand,
+                Msg::BtnExpand,
+                Msg::TipPlanExpand,
+                2,
+                !plan.raw,
+                3,
+            ));
+            buttons.push(b(
+                Action::PlanCopyRaw,
+                Icon::Copy,
+                Msg::BtnCopyPlan,
+                Msg::TipCopyPlan,
+                3,
+                true,
+                2,
+            ));
             return buttons;
         }
         let rs = &tab.rs;
@@ -313,19 +447,83 @@ impl App {
                 .is_some_and(|row| tab.grid.col < row.len());
         let rows = ok && rs.row_count() > 0;
         let mut grid = vec![
-            b(Action::CopySelection, Icon::Copy, Msg::BtnCopy, Msg::TipCopy, 1, selected, 1),
-            b(Action::CopyAs, Icon::CopyAs, Msg::BtnCopyAs, Msg::TipCopyAs, 1, rows, 3),
-            b(Action::ResultSearch, Icon::Search, Msg::BtnFind, Msg::TipSearchResult, 2, true, 2),
+            b(
+                Action::CopySelection,
+                Icon::Copy,
+                Msg::BtnCopy,
+                Msg::TipCopy,
+                1,
+                selected,
+                1,
+            ),
+            b(
+                Action::CopyAs,
+                Icon::CopyAs,
+                Msg::BtnCopyAs,
+                Msg::TipCopyAs,
+                1,
+                rows,
+                3,
+            ),
+            b(
+                Action::ResultSearch,
+                Icon::Search,
+                Msg::BtnFind,
+                Msg::TipSearchResult,
+                2,
+                true,
+                2,
+            ),
         ];
         // Match arrows only while there is a search to step through.
         if tab.search.as_ref().is_some_and(|s| !s.text.is_empty()) {
-            grid.push(b(Action::ResultPrevMatch, Icon::PrevMatch, Msg::BtnPrev, Msg::TipPrevMatch, 2, true, 2));
-            grid.push(b(Action::ResultNextMatch, Icon::NextMatch, Msg::BtnNext, Msg::TipNextMatch, 2, true, 2));
+            grid.push(b(
+                Action::ResultPrevMatch,
+                Icon::PrevMatch,
+                Msg::BtnPrev,
+                Msg::TipPrevMatch,
+                2,
+                true,
+                2,
+            ));
+            grid.push(b(
+                Action::ResultNextMatch,
+                Icon::NextMatch,
+                Msg::BtnNext,
+                Msg::TipNextMatch,
+                2,
+                true,
+                2,
+            ));
         }
-        grid.push(b(Action::ViewCell, Icon::ViewValue, Msg::BtnViewValue, Msg::TipViewValue, 3, cell, 3));
-        grid.push(b(Action::ResultSelectAll, Icon::SelectAll, Msg::BtnSelectAll, Msg::TipSelectAll, 3, true, 4));
+        grid.push(b(
+            Action::ViewCell,
+            Icon::ViewValue,
+            Msg::BtnViewValue,
+            Msg::TipViewValue,
+            3,
+            cell,
+            3,
+        ));
+        grid.push(b(
+            Action::ResultSelectAll,
+            Icon::SelectAll,
+            Msg::BtnSelectAll,
+            Msg::TipSelectAll,
+            3,
+            true,
+            4,
+        ));
         let export = ok && !rs.columns().is_empty();
-        grid.push(b(Action::ExportResult, Icon::Export, Msg::BtnExport, Msg::TipExport, 4, export, 2));
+        grid.push(b(
+            Action::ExportResult,
+            Icon::Export,
+            Msg::BtnExport,
+            Msg::TipExport,
+            4,
+            export,
+            2,
+        ));
         buttons.extend(without_disabled_when_empty(grid, rs.row_count() > 0));
         buttons
     }
@@ -339,7 +537,15 @@ impl App {
             OutputFilter::Connection(_) => (tr(Msg::OutputFilterConnection), true),
         };
         let b = |a, i, n, t, g, e, p| self.icon_button(a, i, n, t, g, e, p);
-        let mut filter = b(Action::OutputFilter, Icon::OutputFilter, Msg::BtnFilter, Msg::TipOutputFilter, 1, true, 2);
+        let mut filter = b(
+            Action::OutputFilter,
+            Icon::OutputFilter,
+            Msg::BtnFilter,
+            Msg::TipOutputFilter,
+            1,
+            true,
+            2,
+        );
         filter.description = trf(Msg::TipOutputFilter, &[("filter", &value)]);
         filter.active = active;
         let visible = self.output.visible();
@@ -350,11 +556,51 @@ impl App {
         let entry = entry.is_some();
         let all = vec![
             filter,
-            b(Action::OutputSearch, Icon::Search, Msg::BtnFind, Msg::TipOutputSearch, 1, true, 2),
-            b(Action::OutputGoToError, Icon::GoToError, Msg::BtnGoToError, Msg::TipGoToError, 2, sql, 2),
-            b(Action::OutputReopen, Icon::OpenInConsole, Msg::BtnOpenInConsole, Msg::TipOpenInConsole, 3, sql, 3),
-            b(Action::OutputViewSql, Icon::ViewValue, Msg::BtnViewSql, Msg::TipViewSql, 3, entry, 3),
-            b(Action::OutputCopySql, Icon::Copy, Msg::BtnCopySql, Msg::TipCopySql, 3, entry, 4),
+            b(
+                Action::OutputSearch,
+                Icon::Search,
+                Msg::BtnFind,
+                Msg::TipOutputSearch,
+                1,
+                true,
+                2,
+            ),
+            b(
+                Action::OutputGoToError,
+                Icon::GoToError,
+                Msg::BtnGoToError,
+                Msg::TipGoToError,
+                2,
+                sql,
+                2,
+            ),
+            b(
+                Action::OutputReopen,
+                Icon::OpenInConsole,
+                Msg::BtnOpenInConsole,
+                Msg::TipOpenInConsole,
+                3,
+                sql,
+                3,
+            ),
+            b(
+                Action::OutputViewSql,
+                Icon::ViewValue,
+                Msg::BtnViewSql,
+                Msg::TipViewSql,
+                3,
+                entry,
+                3,
+            ),
+            b(
+                Action::OutputCopySql,
+                Icon::Copy,
+                Msg::BtnCopySql,
+                Msg::TipCopySql,
+                3,
+                entry,
+                4,
+            ),
         ];
         without_disabled_when_empty(all, !visible.is_empty())
     }
@@ -376,7 +622,15 @@ impl App {
                 )];
             }
             Some(AiBlocker::NoKey) => {
-                return vec![b(Action::AiSetKey, Icon::ApiKey, Msg::BtnSetKey, Msg::TipApiKey, 1, true, 1)];
+                return vec![b(
+                    Action::AiSetKey,
+                    Icon::ApiKey,
+                    Msg::BtnSetKey,
+                    Msg::TipApiKey,
+                    1,
+                    true,
+                    1,
+                )];
             }
             _ => {}
         }
@@ -386,33 +640,121 @@ impl App {
         let has_calls = conv.is_some_and(|c| c.items.iter().any(|i| matches!(i, Item::Call(_))));
         let sql_call = call.is_some_and(|c| c.is_sql);
         let mut mode = if free {
-            b(Action::AiToggleMode, Icon::ModeFree, Msg::AiModeFree, Msg::TipModeFree, 2, true, 2)
+            b(
+                Action::AiToggleMode,
+                Icon::ModeFree,
+                Msg::AiModeFree,
+                Msg::TipModeFree,
+                2,
+                true,
+                2,
+            )
         } else {
-            b(Action::AiToggleMode, Icon::ModeReadOnly, Msg::AiModeReadOnly, Msg::TipModeReadOnly, 2, true, 2)
+            b(
+                Action::AiToggleMode,
+                Icon::ModeReadOnly,
+                Msg::AiModeReadOnly,
+                Msg::TipModeReadOnly,
+                2,
+                true,
+                2,
+            )
         };
         mode.active = free;
         let mut buttons = vec![
-            b(Action::AiSend, Icon::Send, Msg::BtnSend, Msg::TipAiSend, 1, self.ai_has_question(), 1),
-            b(Action::Cancel, Icon::Stop, Msg::BtnStop, Msg::TipAiStop, 1, self.ai_busy(), 1),
-            b(Action::AiNewConversation, Icon::NewConversation, Msg::BtnNewConversation, Msg::TipNewConversation, 2, true, 3),
+            b(
+                Action::AiSend,
+                Icon::Send,
+                Msg::BtnSend,
+                Msg::TipAiSend,
+                1,
+                self.ai_has_question(),
+                1,
+            ),
+            b(
+                Action::Cancel,
+                Icon::Stop,
+                Msg::BtnStop,
+                Msg::TipAiStop,
+                1,
+                self.ai_busy(),
+                1,
+            ),
+            b(
+                Action::AiNewConversation,
+                Icon::NewConversation,
+                Msg::BtnNewConversation,
+                Msg::TipNewConversation,
+                2,
+                true,
+                3,
+            ),
             mode,
         ];
         // The agent's transaction (Free mode): Commit and Rollback act on it,
         // as F7 and F8 do with the AI tab focused.
         if self.ai_tx_open(self.tabs.active().id) {
-            let mut commit = b(Action::Commit, Icon::Commit, Msg::BtnCommit, Msg::TipCommit, 3, true, 1);
+            let mut commit = b(
+                Action::Commit,
+                Icon::Commit,
+                Msg::BtnCommit,
+                Msg::TipCommit,
+                3,
+                true,
+                1,
+            );
             commit.tone = Tone::Ok;
-            let mut rollback = b(Action::Rollback, Icon::Rollback, Msg::BtnRollback, Msg::TipRollback, 3, true, 1);
+            let mut rollback = b(
+                Action::Rollback,
+                Icon::Rollback,
+                Msg::BtnRollback,
+                Msg::TipRollback,
+                3,
+                true,
+                1,
+            );
             rollback.tone = Tone::Warning;
             buttons.push(commit);
             buttons.push(rollback);
         }
         if has_calls {
-            buttons.push(b(Action::AiExpandCall, Icon::Expand, Msg::BtnExpand, Msg::TipExpandCall, 4, call.is_some(), 3));
-            buttons.push(b(Action::AiCopySql, Icon::Copy, Msg::BtnCopySql, Msg::TipCopySql, 4, sql_call, 4));
-            buttons.push(b(Action::AiOpenInConsole, Icon::OpenInConsole, Msg::BtnOpenInConsole, Msg::TipOpenInConsole, 4, sql_call, 4));
+            buttons.push(b(
+                Action::AiExpandCall,
+                Icon::Expand,
+                Msg::BtnExpand,
+                Msg::TipExpandCall,
+                4,
+                call.is_some(),
+                3,
+            ));
+            buttons.push(b(
+                Action::AiCopySql,
+                Icon::Copy,
+                Msg::BtnCopySql,
+                Msg::TipCopySql,
+                4,
+                sql_call,
+                4,
+            ));
+            buttons.push(b(
+                Action::AiOpenInConsole,
+                Icon::OpenInConsole,
+                Msg::BtnOpenInConsole,
+                Msg::TipOpenInConsole,
+                4,
+                sql_call,
+                4,
+            ));
         }
-        buttons.push(b(Action::AiSetKey, Icon::ApiKey, Msg::BtnApiKey, Msg::TipApiKey, 5, true, 4));
+        buttons.push(b(
+            Action::AiSetKey,
+            Icon::ApiKey,
+            Msg::BtnApiKey,
+            Msg::TipApiKey,
+            5,
+            true,
+            4,
+        ));
         buttons
     }
 
@@ -429,13 +771,69 @@ impl App {
         let b = |a, i, n, t, g, e, p| self.icon_button(a, i, n, t, g, e, p);
         vec![
             b(Action::Run, Icon::Run, Msg::BtnRun, Msg::TipRun, 1, true, 1),
-            b(Action::Cancel, Icon::Stop, Msg::BtnStop, Msg::TipStop, 1, running, 1),
-            b(Action::Explain, Icon::Explain, Msg::BtnExplain, Msg::TipExplain, 2, connected, 2),
-            b(Action::ExplainAnalyze, Icon::ExplainAnalyze, Msg::BtnExplainAnalyze, Msg::TipExplainAnalyze, 2, connected, 3),
-            b(Action::Format, Icon::Format, Msg::BtnFormat, Msg::TipFormat, 2, true, 2),
-            b(Action::Commit, Icon::Commit, Msg::BtnCommit, Msg::TipCommit, 3, in_tx, 2),
-            b(Action::Rollback, Icon::Rollback, Msg::BtnRollback, Msg::TipRollback, 3, in_tx, 2),
-            b(Action::Find, Icon::Find, Msg::BtnFind, Msg::TipFind, 4, true, 4),
+            b(
+                Action::Cancel,
+                Icon::Stop,
+                Msg::BtnStop,
+                Msg::TipStop,
+                1,
+                running,
+                1,
+            ),
+            b(
+                Action::Explain,
+                Icon::Explain,
+                Msg::BtnExplain,
+                Msg::TipExplain,
+                2,
+                connected,
+                2,
+            ),
+            b(
+                Action::ExplainAnalyze,
+                Icon::ExplainAnalyze,
+                Msg::BtnExplainAnalyze,
+                Msg::TipExplainAnalyze,
+                2,
+                connected,
+                3,
+            ),
+            b(
+                Action::Format,
+                Icon::Format,
+                Msg::BtnFormat,
+                Msg::TipFormat,
+                2,
+                true,
+                2,
+            ),
+            b(
+                Action::Commit,
+                Icon::Commit,
+                Msg::BtnCommit,
+                Msg::TipCommit,
+                3,
+                in_tx,
+                2,
+            ),
+            b(
+                Action::Rollback,
+                Icon::Rollback,
+                Msg::BtnRollback,
+                Msg::TipRollback,
+                3,
+                in_tx,
+                2,
+            ),
+            b(
+                Action::Find,
+                Icon::Find,
+                Msg::BtnFind,
+                Msg::TipFind,
+                4,
+                true,
+                4,
+            ),
         ]
     }
 

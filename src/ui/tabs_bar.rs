@@ -1,8 +1,7 @@
-//! Editor tabs bar rendered as `●[conn/db] title● TX`: a production
-//! marker, the tab's connection and database, its title with the unsaved
-//! marker, and its transaction indicator. When the active tab's label is
-//! wider than the bar, its connection and database names are shortened
-//! first.
+//! Editor tabs bar rendered as `● 📄 title● TX`: a production marker, the
+//! file's icon, the title with the unsaved marker (with the buttons on, the
+//! active tab's marker saves), and the transaction indicator. The
+//! connection is the editor header's.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -15,11 +14,12 @@ use crate::ui::theme::Theme;
 
 /// Marker appended to the title of a tab with unsaved changes.
 const DIRTY: &str = "●";
-/// Marker prepended to the title of a tab whose query is running.
-const RUNNING: &str = "▶ ";
+/// The frames of the spinner before the title of a tab that runs a
+/// statement (the app picks one every 250 ms).
+pub const SPINNER: [&str; 4] = ["⠋", "⠙", "⠹", "⠸"];
 /// Separator between tabs.
 const SEP: &str = "│";
-/// Marker before the connection label of a production connection.
+/// Marker before a production connection's label and its tabs.
 pub const PRODUCTION: &str = "●";
 
 /// The transaction indicator of a tab (plan decision 2): `TX` (open),
@@ -57,16 +57,14 @@ pub fn conn_db_text(conn: &str, database: Option<&str>) -> String {
 /// What the tabs bar needs to know about one tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TabLabel {
-    /// Label of the tab's connection, if it has one.
-    pub conn_label: Option<String>,
-    /// The tab's database, when one is chosen (shown as `[conn/db]`).
-    pub database: Option<String>,
+    /// The file's icon (none in the `none` set).
+    pub icon: Option<&'static str>,
     /// File or console title.
     pub title: String,
     /// Unsaved changes.
     pub dirty: bool,
-    /// Connection is a production one (label shown in the production
-    /// color, after a [`PRODUCTION`] marker).
+    /// The tab's connection is a production one: a [`PRODUCTION`] marker
+    /// first, the title in the production color.
     pub production: bool,
     /// A statement is running.
     pub running: bool,
@@ -78,18 +76,15 @@ pub struct TabLabel {
 
 impl TabLabel {
     fn marker_text(&self) -> &'static str {
-        if self.production && self.conn_label.is_some() {
-            PRODUCTION
+        if self.production {
+            "● "
         } else {
             ""
         }
     }
 
-    fn conn_text(&self) -> String {
-        self.conn_label
-            .as_ref()
-            .map(|c| format!("[{}] ", conn_db_text(c, self.database.as_deref())))
-            .unwrap_or_default()
+    fn icon_text(&self) -> String {
+        self.icon.map(|i| format!("{i} ")).unwrap_or_default()
     }
 
     fn tx_text(&self) -> String {
@@ -98,64 +93,30 @@ impl TabLabel {
             .unwrap_or_default()
     }
 
-    fn title_text(&self) -> String {
-        format!(
-            "{}{}{}",
-            if self.running { RUNNING } else { "" },
-            self.title,
-            if self.dirty { DIRTY } else { "" }
-        )
+    /// The spinner frame and a space while running.
+    fn running_text(&self, spinner: &str) -> String {
+        if self.running {
+            format!("{spinner} ")
+        } else {
+            String::new()
+        }
     }
 
-    fn width(&self) -> usize {
+    /// Columns before the unsaved marker, the leading space included.
+    fn before_dot(&self, spinner: &str) -> usize {
         1 + self.marker_text().width()
-            + self.conn_text().width()
-            + self.title_text().width()
+            + self.icon_text().width()
+            + self.running_text(spinner).width()
+            + self.title.width()
+    }
+
+    fn width(&self, spinner: &str) -> usize {
+        self.before_dot(spinner)
+            + if self.dirty { DIRTY.width() } else { 0 }
             + self.tx_text().width()
             + 1
     }
-
-    /// The label within `avail` columns when it can be: the connection and
-    /// database names are shortened (ending in `…`, the longer one first)
-    /// before anything else, so the title and the transaction indicator
-    /// stay whole.
-    fn fit(&self, avail: usize) -> TabLabel {
-        let mut t = self.clone();
-        let (Some(mut conn), mut db) = (t.conn_label.take(), t.database.take()) else {
-            return t;
-        };
-        loop {
-            t.conn_label = Some(conn.clone());
-            t.database.clone_from(&db);
-            if t.width() <= avail {
-                return t;
-            }
-            let db_longer = db.as_ref().is_some_and(|d| d.width() > conn.width());
-            let mut names = [Some(&mut conn), db.as_mut()];
-            if db_longer {
-                names.reverse();
-            }
-            if !names.into_iter().flatten().any(shorten) {
-                return t;
-            }
-        }
-    }
 }
-
-/// Drops the last character of `s` (before its `…`) and ends it with
-/// `…`; false when nothing is left to drop.
-fn shorten(s: &mut String) -> bool {
-    let mut base: String = s.strip_suffix(ELLIPSIS).unwrap_or(s).to_string();
-    if base.pop().is_none() {
-        return false;
-    }
-    base.push_str(ELLIPSIS);
-    *s = base;
-    true
-}
-
-/// Ends a shortened connection or database name.
-const ELLIPSIS: &str = "…";
 
 /// The tabs bar widget.
 pub struct TabsBar<'a> {
@@ -165,8 +126,11 @@ pub struct TabsBar<'a> {
     pub active: usize,
     /// Colors.
     pub theme: &'a Theme,
-    /// Draw a `×` on every tab and a `+` after the last one.
+    /// Draw a `×` on every tab and a `+` after the last one; the active
+    /// tab's unsaved marker saves.
     pub buttons: bool,
+    /// The spinner's frame for running tabs (one of [`SPINNER`]).
+    pub spinner: &'static str,
 }
 
 /// Cells the `×` button adds to a tab (a space and the glyph).
@@ -222,13 +186,15 @@ pub struct TabsLayout {
     pub close: Vec<(usize, Rect)>,
     /// The `+` cell, one cell after the last visible tab.
     pub new_tab: Option<Rect>,
+    /// The active tab's unsaved marker, a Save button (with buttons, while
+    /// the tab has unsaved changes).
+    pub save: Option<Rect>,
 }
 
 /// The tabs bar's geometry before drawing.
 struct Plan {
     layout: TabsLayout,
     active: usize,
-    fitted: TabLabel,
     lo: usize,
     hi: usize,
     /// First column of the tabs (after the `‹` cell when there is overflow).
@@ -249,16 +215,6 @@ impl TabsBar<'_> {
         let mut plan = Plan {
             layout: TabsLayout::default(),
             active: 0,
-            fitted: self.titles.first().cloned().unwrap_or_else(|| TabLabel {
-                conn_label: None,
-                database: None,
-                title: String::new(),
-                dirty: false,
-                production: false,
-                running: false,
-                tx: TxState::Idle,
-                tx_mode: TxMode::Auto,
-            }),
             lo: 0,
             hi: 0,
             start: area.x,
@@ -270,22 +226,13 @@ impl TabsBar<'_> {
         let active = self.active.min(self.titles.len() - 1);
         plan.active = active;
         let extra = if self.buttons { CLOSE_W } else { 0 };
-        let widths_for = |fitted: &TabLabel| -> Vec<usize> {
-            (0..self.titles.len())
-                .map(|i| {
-                    extra
-                        + if i == active {
-                            fitted.width()
-                        } else {
-                            self.titles[i].width()
-                        }
-                })
-                .collect()
-        };
+        let widths: Vec<usize> = self
+            .titles
+            .iter()
+            .map(|t| extra + t.width(self.spinner))
+            .collect();
         let reserved = if self.buttons { NEW_TAB_W } else { 0 };
         let mut avail = (area.width as usize).saturating_sub(reserved);
-        let mut fitted = self.titles[active].fit(avail.saturating_sub(extra));
-        let mut widths = widths_for(&fitted);
         let (mut lo, mut hi) = visible_range(&widths, active, avail);
         let overflow = lo > 0 || hi + 1 < self.titles.len();
         if overflow {
@@ -293,8 +240,6 @@ impl TabsBar<'_> {
             avail = avail.saturating_sub(2);
             plan.start = area.x.saturating_add(1);
             plan.end = plan.end.saturating_sub(1).max(plan.start);
-            fitted = self.titles[active].fit(avail.saturating_sub(extra));
-            widths = widths_for(&fitted);
             (lo, hi) = visible_range(&widths, active, avail);
             if lo > 0 {
                 plan.layout.prev = Some(Rect::new(area.x, area.y, 1, 1));
@@ -313,6 +258,13 @@ impl TabsBar<'_> {
             }
             let w = u16::try_from(*w).unwrap_or(u16::MAX).min(plan.end - x);
             plan.layout.tabs.push((i, Rect::new(x, area.y, w, 1)));
+            let t = &self.titles[i];
+            if self.buttons && i == active && t.dirty {
+                let dot = u16::try_from(t.before_dot(self.spinner)).unwrap_or(u16::MAX);
+                if dot < w {
+                    plan.layout.save = Some(Rect::new(x + dot, area.y, 1, 1));
+                }
+            }
             if self.buttons && usize::from(w) == widths[i] {
                 plan.layout
                     .close
@@ -326,7 +278,6 @@ impl TabsBar<'_> {
                 plan.layout.new_tab = Some(Rect::new(at, area.y, 1, 1));
             }
         }
-        plan.fitted = fitted;
         plan.lo = lo;
         plan.hi = hi;
         plan
@@ -340,14 +291,6 @@ impl Widget for TabsBar<'_> {
         }
         let plan = self.plan(area);
         let (active, lo, hi) = (plan.active, plan.lo, plan.hi);
-        let fitted = &plan.fitted;
-        let label = |i: usize| {
-            if i == active {
-                fitted
-            } else {
-                &self.titles[i]
-            }
-        };
         let end = plan.end;
         let mut x = plan.start;
         let marker = Style::default()
@@ -367,7 +310,7 @@ impl Widget for TabsBar<'_> {
             *x = nx;
         };
         for i in lo..=hi {
-            let t = label(i);
+            let t = &self.titles[i];
             let is_active = i == active;
             let base = if is_active {
                 Style::default()
@@ -380,14 +323,18 @@ impl Widget for TabsBar<'_> {
                 put(buf, &mut x, SEP, Style::default().fg(self.theme.border));
             }
             put(buf, &mut x, " ", base);
-            let conn_style = if t.production {
+            let title_style = if t.production {
                 base.fg(self.theme.production).add_modifier(Modifier::BOLD)
             } else {
                 base
             };
-            put(buf, &mut x, t.marker_text(), conn_style);
-            put(buf, &mut x, &t.conn_text(), conn_style);
-            put(buf, &mut x, &t.title_text(), base);
+            put(buf, &mut x, t.marker_text(), title_style);
+            put(buf, &mut x, &t.icon_text(), base);
+            put(buf, &mut x, &t.running_text(self.spinner), base);
+            put(buf, &mut x, &t.title, title_style);
+            if t.dirty {
+                put(buf, &mut x, DIRTY, base);
+            }
             let tx = t.tx_text();
             if !tx.is_empty() {
                 put(buf, &mut x, &tx, tx_indicator_style(t.tx, self.theme));
@@ -419,10 +366,9 @@ impl Widget for TabsBar<'_> {
 mod tests {
     use super::*;
 
-    fn tab(conn: Option<&str>, title: &str) -> TabLabel {
+    fn tab(title: &str) -> TabLabel {
         TabLabel {
-            conn_label: conn.map(String::from),
-            database: None,
+            icon: None,
             title: title.into(),
             dirty: false,
             production: false,
@@ -443,98 +389,118 @@ mod tests {
         i as u16
     }
 
-    #[test]
-    fn label_shows_database_and_tx() {
-        let theme = Theme::default();
-        let mut t = tab(Some("pg"), "q.sql");
-        t.database = Some("app".into());
-        t.tx = TxState::Open;
-        let (buf, s) = render(std::slice::from_ref(&t), 0, 40);
-        assert!(s.contains("[pg/app] q.sql TX "), "{s}");
-        assert!(!s.contains('●'), "{s}");
-        assert_eq!(buf[(col_of(&buf, "TX"), 0)].fg, theme.accent);
-
-        // Production: a marker before the bracket, in the production color.
-        t.production = true;
-        let (buf, s) = render(std::slice::from_ref(&t), 0, 40);
-        assert!(s.contains("●[pg/app] q.sql TX"), "{s}");
-        assert_eq!(buf[(col_of(&buf, "●"), 0)].fg, theme.production);
-        assert_eq!(buf[(col_of(&buf, "[pg"), 0)].fg, theme.production);
-
-        // Failed and unknown transactions.
-        t.tx = TxState::Failed;
-        let (buf, s) = render(std::slice::from_ref(&t), 0, 40);
-        assert!(s.contains("q.sql TX! "), "{s}");
-        assert_eq!(buf[(col_of(&buf, "TX!"), 0)].fg, theme.error);
-        t.tx = TxState::Unknown;
-        let (buf, s) = render(std::slice::from_ref(&t), 0, 40);
-        assert!(s.contains("q.sql TX? "), "{s}");
-        assert_eq!(buf[(col_of(&buf, "TX?"), 0)].fg, theme.warning);
-
-        // Manual mode without a transaction; autocommit shows nothing.
-        t.tx = TxState::Idle;
-        t.tx_mode = TxMode::Manual;
-        let (buf, s) = render(std::slice::from_ref(&t), 0, 40);
-        assert!(s.contains("q.sql MANUAL "), "{s}");
-        assert_eq!(buf[(col_of(&buf, "MANUAL"), 0)].fg, theme.dim);
-        t.tx = TxState::Open;
-        let (_, s) = render(std::slice::from_ref(&t), 0, 40);
-        assert!(s.contains("q.sql TX ") && !s.contains("MANUAL"), "{s}");
-        t.tx = TxState::Idle;
-        t.tx_mode = TxMode::Auto;
-        let (_, s) = render(std::slice::from_ref(&t), 0, 40);
-        assert!(s.contains("[pg/app] q.sql "), "{s}");
-        assert!(!s.contains("TX") && !s.contains("MANUAL"), "{s}");
-
-        // No database chosen: the connection alone.
-        t.database = None;
-        let (_, s) = render(&[t], 0, 40);
-        assert!(s.contains("●[pg] q.sql"), "{s}");
-    }
-
     fn render(titles: &[TabLabel], active: usize, w: u16) -> (Buffer, String) {
         render_with(titles, active, w, false)
+    }
+
+    fn bar<'a>(
+        titles: &'a [TabLabel],
+        active: usize,
+        theme: &'a Theme,
+        buttons: bool,
+    ) -> TabsBar<'a> {
+        TabsBar {
+            titles,
+            active,
+            theme,
+            buttons,
+            spinner: SPINNER[0],
+        }
     }
 
     fn render_with(titles: &[TabLabel], active: usize, w: u16, buttons: bool) -> (Buffer, String) {
         let theme = Theme::default();
         let area = Rect::new(0, 0, w, 1);
         let mut buf = Buffer::empty(area);
-        TabsBar {
-            titles,
-            active,
-            theme: &theme,
-            buttons,
-        }
-        .render(area, &mut buf);
+        bar(titles, active, &theme, buttons).render(area, &mut buf);
         let s = buf.content().iter().map(|c| c.symbol()).collect();
         (buf, s)
     }
 
     #[test]
-    fn renders_conn_title_and_dirty_marker() {
-        let mut t = tab(Some("dev"), "a.sql");
+    fn tab_shows_only_icon_title_dirty_and_tx() {
+        let theme = Theme::default();
+        let mut t = tab("revenue.sql");
+        t.icon = Some("📄");
         t.dirty = true;
-        let (_, s) = render(&[t, tab(None, "console")], 0, 40);
-        assert!(s.contains("[dev] a.sql●"));
-        assert!(s.contains("console"));
+        t.tx = TxState::Open;
+        let (buf, s) = render(std::slice::from_ref(&t), 0, 40);
+        assert!(s.starts_with(" 📄"), "{s}");
+        assert!(s.contains(" revenue.sql● TX "), "{s}");
+        assert!(!s.contains('['), "{s}");
+        assert_eq!(buf[(col_of(&buf, "TX"), 0)].fg, theme.accent);
+        // Failed, unknown, manual; autocommit shows nothing.
+        for (tx, mode, want, fg) in [
+            (TxState::Failed, TxMode::Auto, "TX!", theme.error),
+            (TxState::Unknown, TxMode::Auto, "TX?", theme.warning),
+            (TxState::Idle, TxMode::Manual, "MANUAL", theme.dim),
+        ] {
+            t.tx = tx;
+            t.tx_mode = mode;
+            let (buf, s) = render(std::slice::from_ref(&t), 0, 40);
+            assert!(s.contains(&format!("revenue.sql● {want} ")), "{s}");
+            assert_eq!(buf[(col_of(&buf, want), 0)].fg, fg);
+        }
+        t.tx = TxState::Idle;
+        t.tx_mode = TxMode::Auto;
+        let (_, s) = render(&[t], 0, 40);
+        assert!(!s.contains("TX") && !s.contains("MANUAL"), "{s}");
     }
 
     #[test]
-    fn production_label_uses_production_color_and_running_marker() {
-        let mut t = tab(Some("prod"), "q");
+    fn production_tab_has_red_marker_and_name() {
+        let theme = Theme::default();
+        let mut t = tab("q.sql");
         t.production = true;
-        t.running = true;
         let (buf, s) = render(&[t], 0, 30);
-        assert!(s.contains("[prod] ▶ q"));
-        assert_eq!(buf[(2, 0)].fg, Theme::default().production);
+        assert!(s.starts_with(" ● q.sql"), "{s}");
+        assert_eq!(buf[(1, 0)].fg, theme.production);
+        assert_eq!(buf[(col_of(&buf, "q.sql"), 0)].fg, theme.production);
+    }
+
+    #[test]
+    fn running_tab_shows_spinner_not_play() {
+        let mut t = tab("q");
+        t.running = true;
+        let (_, s) = render(&[t], 0, 30);
+        assert!(s.contains("⠋ q"), "{s}");
+        assert!(!s.contains('▶'), "{s}");
+    }
+
+    #[test]
+    fn none_set_tab_has_no_icon() {
+        let (_, s) = render(&[tab("q.sql")], 0, 30);
+        assert!(s.starts_with(" q.sql "), "{s}");
+    }
+
+    #[test]
+    fn active_dirty_dot_is_a_target_with_buttons() {
+        let theme = Theme::default();
+        let mut a = tab("a.sql");
+        a.icon = Some("📄");
+        a.dirty = true;
+        let mut b = tab("b.sql");
+        b.dirty = true;
+        let titles = [a, b];
+        let area = Rect::new(0, 0, 60, 1);
+        let mut buf = Buffer::empty(area);
+        let bar_on = bar(&titles, 0, &theme, true);
+        let l = bar_on.layout(area);
+        bar_on.render(area, &mut buf);
+        let dot = l.save.expect("the dirty dot");
+        assert_eq!(buf[(dot.x, 0)].symbol(), "●");
+        assert_eq!(dot.x, col_of(&buf, "a.sql") + 5);
+        // A background tab's dot is not one, nor any without buttons.
+        let l = bar(&titles, 1, &theme, true).layout(area);
+        assert!(l.save.is_some_and(|r| r.x > l.tabs[1].1.x));
+        assert!(bar(&titles, 0, &theme, false).layout(area).save.is_none());
+        let clean = [tab("c.sql")];
+        assert!(bar(&clean, 0, &theme, true).layout(area).save.is_none());
     }
 
     #[test]
     fn active_tab_stays_visible_when_overflowing() {
-        let titles: Vec<TabLabel> = (0..10)
-            .map(|i| tab(Some("db"), &format!("file{i}.sql")))
-            .collect();
+        let titles: Vec<TabLabel> = (0..10).map(|i| tab(&format!("file{i}.sql"))).collect();
         for active in [0, 5, 9] {
             let (_, s) = render(&titles, active, 40);
             assert!(s.contains(&format!("file{active}.sql")), "{active}: {s}");
@@ -543,9 +509,7 @@ mod tests {
 
     #[test]
     fn overflow_markers() {
-        let titles: Vec<TabLabel> = (0..10)
-            .map(|i| tab(Some("db"), &format!("file{i}.sql")))
-            .collect();
+        let titles: Vec<TabLabel> = (0..10).map(|i| tab(&format!("file{i}.sql"))).collect();
         // Everything fits: no markers.
         let (_, s) = render(&titles[..2], 0, 60);
         assert!(!s.contains('‹') && !s.contains('›'), "{s}");
@@ -564,22 +528,15 @@ mod tests {
     #[test]
     fn layout_matches_the_drawing() {
         let theme = Theme::default();
-        let titles: Vec<TabLabel> = (0..10)
-            .map(|i| tab(Some("db"), &format!("file{i}.sql")))
-            .collect();
+        let titles: Vec<TabLabel> = (0..10).map(|i| tab(&format!("file{i}.sql"))).collect();
         let area = Rect::new(3, 0, 40, 1);
-        let bar = TabsBar {
-            titles: &titles,
-            active: 5,
-            theme: &theme,
-            buttons: false,
-        };
-        let l = bar.layout(area);
+        let b = bar(&titles, 5, &theme, false);
+        let l = b.layout(area);
         assert_eq!(l.prev, Some(Rect::new(3, 0, 1, 1)));
         assert_eq!(l.next, Some(Rect::new(42, 0, 1, 1)));
         assert!(l.tabs.iter().any(|(i, _)| *i == 5));
         let mut buf = Buffer::empty(Rect::new(0, 0, 50, 1));
-        bar.render(area, &mut buf);
+        b.render(area, &mut buf);
         for (i, r) in &l.tabs {
             assert!(r.x > 3 && r.right() <= 42, "{r:?}");
             let text: String = (r.x..r.right()).map(|x| buf[(x, 0)].symbol()).collect();
@@ -588,65 +545,27 @@ mod tests {
         assert_eq!(buf[(3, 0)].symbol(), "‹");
         assert_eq!(buf[(42, 0)].symbol(), "›");
         // No overflow: no markers, tabs start at the area.
-        let l = TabsBar {
-            titles: &titles[..2],
-            active: 0,
-            theme: &theme,
-            buttons: false,
-        }
-        .layout(area);
+        let l = bar(&titles[..2], 0, &theme, false).layout(area);
         assert!(l.prev.is_none() && l.next.is_none());
         assert_eq!(l.tabs[0].1.x, 3);
     }
 
     #[test]
-    fn long_names_shorten_before_the_title_and_tx() {
-        let mut t = tab(
-            Some(&format!("production-{}", "c".repeat(30))),
-            "report.sql",
-        );
-        t.database = Some(format!("warehouse_{}", "d".repeat(40)));
-        t.tx = TxState::Open;
-        t.dirty = true;
-        assert!(t.width() > 80);
-        let (_, s) = render(std::slice::from_ref(&t), 0, 80);
-        assert!(s.contains("report.sql● TX "), "{s}");
-        assert!(s.contains("[production-") && s.contains('…'), "{s}");
-        assert!(s.contains("/warehouse_"), "{s}");
-        // A label that fits is left alone.
-        let (_, s) = render(&[tab(Some("pg"), "q.sql")], 0, 80);
-        assert!(s.contains("[pg] q.sql") && !s.contains('…'), "{s}");
-        // Shortening as far as it goes is safe.
-        let (_, s) = render(std::slice::from_ref(&t), 0, 20);
-        assert!(s.contains('…'), "{s}");
-        let mut a = "ab".to_string();
-        assert!(shorten(&mut a) && a == "a…");
-        assert!(shorten(&mut a) && a == "…");
-        assert!(!shorten(&mut a));
-    }
-
-    #[test]
     fn oversized_active_title_is_clipped_and_tiny_areas_are_safe() {
-        let long = tab(Some("db"), &"x".repeat(100));
+        let long = tab(&"x".repeat(100));
         let _ = render(&[long], 0, 20);
-        let _ = render(&[tab(None, "a")], 5, 0);
+        let _ = render(&[tab("a")], 5, 0);
         let _ = render(&[], 0, 10);
     }
 
     #[test]
     fn buttons_end_each_tab_and_follow_the_last() {
-        let titles = [tab(None, "a.sql"), tab(None, "b.sql")];
+        let titles = [tab("a.sql"), tab("b.sql")];
         let (buf, s) = render_with(&titles, 0, 40, true);
         assert!(s.contains("a.sql  ×"), "{s}");
         let area = Rect::new(0, 0, 40, 1);
         let theme = Theme::default();
-        let l = TabsBar {
-            titles: &titles,
-            active: 0,
-            theme: &theme,
-            buttons: true,
-        }
-        .layout(area);
+        let l = bar(&titles, 0, &theme, true).layout(area);
         assert_eq!(l.close.len(), 2);
         for (i, r) in &l.close {
             assert_eq!(buf[(r.x, 0)].symbol(), "×", "{i}");
@@ -657,21 +576,13 @@ mod tests {
         assert_eq!(n.x, l.tabs[1].1.right() + 1);
         assert_eq!(buf[(n.x, 0)].symbol(), "+");
         assert_eq!(buf[(n.x, 0)].fg, theme.text);
-        let off = TabsBar {
-            titles: &titles,
-            active: 0,
-            theme: &theme,
-            buttons: false,
-        }
-        .layout(area);
+        let off = bar(&titles, 0, &theme, false).layout(area);
         assert!(off.close.is_empty() && off.new_tab.is_none());
     }
 
     #[test]
     fn overflow_with_buttons_keeps_the_active_tab_whole() {
-        let titles: Vec<TabLabel> = (0..10)
-            .map(|i| tab(Some("db"), &format!("file{i}.sql")))
-            .collect();
+        let titles: Vec<TabLabel> = (0..10).map(|i| tab(&format!("file{i}.sql"))).collect();
         for active in [0, 5, 9] {
             let (_, s) = render_with(&titles, active, 40, true);
             assert!(s.contains(&format!("file{active}.sql  ×")), "{active}: {s}");

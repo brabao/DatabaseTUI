@@ -12,9 +12,7 @@ use jiff::tz::TimeZone;
 use jiff::Timestamp;
 
 use crate::i18n::{tr, Msg};
-use crate::output::{
-    summary_text, HistoryEntry, OutputPanelState, RunSource, RunStatus,
-};
+use crate::output::{summary_text, HistoryEntry, OutputPanelState, RunSource, RunStatus};
 use crate::result::fit;
 use crate::ui::hit::{follow, HitMap, Target};
 use crate::ui::theme::Theme;
@@ -184,8 +182,8 @@ impl Widget for OutputPanel<'_> {
 mod tests {
     use super::*;
     use crate::db::types::StatementKind;
-    use crate::output::OutputFilter;
     use crate::i18n::{init, Locale};
+    use crate::output::OutputFilter;
     use crossterm::event::{KeyCode, KeyEvent};
 
     fn entry(conn: &str, sql: &str) -> HistoryEntry {
