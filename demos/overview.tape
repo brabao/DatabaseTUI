@@ -61,8 +61,9 @@ Sleep 300ms
 Show
 
 Sleep 1.5s
+# Run the query with [▶ Run F5] on the editor's border.
 Ctrl+]
-Type "5"
+Type@0ms "mc 30 19."
 Sleep 2.5s
 
 Ctrl+T

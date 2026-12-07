@@ -45,10 +45,13 @@ Sleep 500ms
 Show
 
 Sleep 1s
-# Double click a file, click a tab.
+# Double click a file, run it with [▶ Run F5], click a tab.
 Ctrl+]
 Type@0ms "mC 6 2."
 Sleep 1.2s
+Ctrl+]
+Type@0ms "mc 30 19."
+Sleep 1.5s
 Ctrl+]
 Type@0ms "mc 40 1."
 Sleep 1.2s
@@ -61,6 +64,12 @@ Type@0ms "md 32 23 58 27."
 Sleep 1.2s
 Ctrl+]
 Type@0ms "mC 58 25."
+Sleep 1.8s
+Escape
+Sleep 600ms
+# [Export e] of the result opens the export dialog.
+Ctrl+]
+Type@0ms "mc 38 31."
 Sleep 1.8s
 Escape
 Sleep 600ms
@@ -79,9 +88,13 @@ Type@0ms "mw 60 24."
 Sleep 1s
 # The Output tab, and its entry opened in a new console.
 Ctrl+]
-Type@0ms "mc 116 11."
+Type@0ms "mc 112 11."
 Sleep 1.5s
 Screenshot docs/media/mouse.png
 Ctrl+]
 Type@0ms "mC 60 12."
 Sleep 2s
+# [+] of the tab bar opens a new tab.
+Ctrl+]
+Type@0ms "mc 112 1."
+Sleep 1.5s
