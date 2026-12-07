@@ -1092,6 +1092,136 @@ pub enum Msg {
     BtnApiKey,
     /// Button: set the missing AI API key.
     BtnSetKey,
+    /// Tooltip: Run the statement under the cursor, or the selection
+    TipRun,
+    /// Tooltip: Stop what is running
+    TipStop,
+    /// Tooltip: Show the query plan
+    TipExplain,
+    /// Tooltip: Run the query and show the measured plan
+    TipExplainAnalyze,
+    /// Tooltip: Format the SQL
+    TipFormat,
+    /// Tooltip: Make the transaction's changes permanent
+    TipCommit,
+    /// Tooltip: Undo the transaction's changes
+    TipRollback,
+    /// Tooltip: Find in the editor
+    TipFind,
+    /// Tooltip: {conn} · {db} / {engine} · click to change
+    TipConnection,
+    /// Tooltip: Switch between autocommit and manual transactions
+    TipTxMode,
+    /// Tooltip: Save the file
+    TipSave,
+    /// Tooltip: Close the tab
+    TipCloseTab,
+    /// Tooltip: Open a new console
+    TipNewTab,
+    /// Tooltip: Create a file in the selected folder
+    TipNewFile,
+    /// Tooltip: Create a folder in the selected folder
+    TipNewFolder,
+    /// Tooltip: Rename the selected file or folder
+    TipRename,
+    /// Tooltip: Delete the selected file or folder
+    TipDelete,
+    /// Tooltip: Filter the tree by name
+    TipFilterTree,
+    /// Tooltip: Add a connection
+    TipNewConnection,
+    /// Tooltip: Edit the selected connection
+    TipEditConnection,
+    /// Tooltip: Remove the selected connection
+    TipDeleteConnection,
+    /// Tooltip: Reload the selected item from the database
+    TipReload,
+    /// Tooltip: Copy the selected cells
+    TipCopy,
+    /// Tooltip: Copy the rows as CSV, JSON, Markdown or INSERTs
+    TipCopyAs,
+    /// Tooltip: Search the result
+    TipSearchResult,
+    /// Tooltip: Go to the previous match
+    TipPrevMatch,
+    /// Tooltip: Go to the next match
+    TipNextMatch,
+    /// Tooltip: Show the whole value of the cell
+    TipViewValue,
+    /// Tooltip: Select every cell
+    TipSelectAll,
+    /// Tooltip: Save the result as CSV, JSON…
+    TipExport,
+    /// Tooltip: Show the previous result
+    TipPrevResult,
+    /// Tooltip: Show the next result
+    TipNextResult,
+    /// Tooltip: Switch between the plan tree and its text
+    TipPlanRaw,
+    /// Tooltip: Show the selected node's details
+    TipPlanDetails,
+    /// Tooltip: Expand or collapse the selected node
+    TipPlanExpand,
+    /// Tooltip: Copy the plan as text
+    TipCopyPlan,
+    /// Tooltip: Filter: {filter}
+    TipOutputFilter,
+    /// Tooltip: Search the log
+    TipOutputSearch,
+    /// Tooltip: Jump to the error in the editor
+    TipGoToError,
+    /// Tooltip: Open the SQL in a new console
+    TipOpenInConsole,
+    /// Tooltip: Show the whole SQL
+    TipViewSql,
+    /// Tooltip: Copy the SQL
+    TipCopySql,
+    /// Tooltip: Send the question to the agent
+    TipAiSend,
+    /// Tooltip: Stop the agent
+    TipAiStop,
+    /// Tooltip: Start a new conversation
+    TipNewConversation,
+    /// Tooltip: Mode: Read-only · the agent only reads data
+    TipModeReadOnly,
+    /// Tooltip: Mode: Free · the agent may change data, inside a transaction that you commit
+    TipModeFree,
+    /// Tooltip: Set the API key
+    TipApiKey,
+    /// Tooltip: Show or hide the selected call's details
+    TipExpandCall,
+    /// Tooltip: Show or hide Files
+    TipShowFiles,
+    /// Tooltip: Show or hide Databases
+    TipShowDatabases,
+    /// Tooltip: Show or hide the Result
+    TipShowResult,
+    /// Tooltip: Show or hide the Output
+    TipShowOutput,
+    /// Tooltip: Show or hide the AI agent
+    TipShowAi,
+    /// Tooltip: Give the editor the whole screen
+    TipFullscreen,
+    /// Tooltip: Search every command
+    TipPalette,
+    /// Tooltip: Show the keys
+    TipHelp,
+    /// Tooltip: Match case
+    TipCase,
+    /// Tooltip: Match whole words
+    TipWord,
+    /// Tooltip: Use a regular expression
+    TipRegex,
+    /// Tooltip: Go to the previous match
+    TipFindPrev,
+    /// Tooltip: Go to the next match
+    TipFindNext,
+    /// Tooltip: Close the find bar
+    TipFindClose,
+    /// Tooltip: Replace this match
+    TipReplace,
+    /// Tooltip: Replace every match
+    TipReplaceAll,
     /// Action: commit the active tab's transaction.
     KeyCommit,
     /// Action: roll back the active tab's transaction.
@@ -2670,6 +2800,136 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::BtnApiKey) => "Chave da API",
         (Locale::En, Msg::BtnSetKey) => "Set key",
         (Locale::PtBr, Msg::BtnSetKey) => "Definir chave",
+        (Locale::En, Msg::TipRun) => "Run the statement under the cursor, or the selection",
+        (Locale::PtBr, Msg::TipRun) => "Executa o comando sob o cursor, ou a seleção",
+        (Locale::En, Msg::TipStop) => "Stop what is running",
+        (Locale::PtBr, Msg::TipStop) => "Para o que está executando",
+        (Locale::En, Msg::TipExplain) => "Show the query plan",
+        (Locale::PtBr, Msg::TipExplain) => "Mostra o plano da consulta",
+        (Locale::En, Msg::TipExplainAnalyze) => "Run the query and show the measured plan",
+        (Locale::PtBr, Msg::TipExplainAnalyze) => "Executa a consulta e mostra o plano medido",
+        (Locale::En, Msg::TipFormat) => "Format the SQL",
+        (Locale::PtBr, Msg::TipFormat) => "Formata o SQL",
+        (Locale::En, Msg::TipCommit) => "Make the transaction's changes permanent",
+        (Locale::PtBr, Msg::TipCommit) => "Torna permanentes as alterações da transação",
+        (Locale::En, Msg::TipRollback) => "Undo the transaction's changes",
+        (Locale::PtBr, Msg::TipRollback) => "Desfaz as alterações da transação",
+        (Locale::En, Msg::TipFind) => "Find in the editor",
+        (Locale::PtBr, Msg::TipFind) => "Busca no editor",
+        (Locale::En, Msg::TipConnection) => "{conn} · {db} / {engine} · click to change",
+        (Locale::PtBr, Msg::TipConnection) => "{conn} · {db} / {engine} · clique para trocar",
+        (Locale::En, Msg::TipTxMode) => "Switch between autocommit and manual transactions",
+        (Locale::PtBr, Msg::TipTxMode) => "Alterna entre autocommit e transações manuais",
+        (Locale::En, Msg::TipSave) => "Save the file",
+        (Locale::PtBr, Msg::TipSave) => "Salva o arquivo",
+        (Locale::En, Msg::TipCloseTab) => "Close the tab",
+        (Locale::PtBr, Msg::TipCloseTab) => "Fecha a aba",
+        (Locale::En, Msg::TipNewTab) => "Open a new console",
+        (Locale::PtBr, Msg::TipNewTab) => "Abre um novo console",
+        (Locale::En, Msg::TipNewFile) => "Create a file in the selected folder",
+        (Locale::PtBr, Msg::TipNewFile) => "Cria um arquivo na pasta selecionada",
+        (Locale::En, Msg::TipNewFolder) => "Create a folder in the selected folder",
+        (Locale::PtBr, Msg::TipNewFolder) => "Cria uma pasta na pasta selecionada",
+        (Locale::En, Msg::TipRename) => "Rename the selected file or folder",
+        (Locale::PtBr, Msg::TipRename) => "Renomeia o arquivo ou a pasta selecionada",
+        (Locale::En, Msg::TipDelete) => "Delete the selected file or folder",
+        (Locale::PtBr, Msg::TipDelete) => "Exclui o arquivo ou a pasta selecionada",
+        (Locale::En, Msg::TipFilterTree) => "Filter the tree by name",
+        (Locale::PtBr, Msg::TipFilterTree) => "Filtra a árvore pelo nome",
+        (Locale::En, Msg::TipNewConnection) => "Add a connection",
+        (Locale::PtBr, Msg::TipNewConnection) => "Adiciona uma conexão",
+        (Locale::En, Msg::TipEditConnection) => "Edit the selected connection",
+        (Locale::PtBr, Msg::TipEditConnection) => "Edita a conexão selecionada",
+        (Locale::En, Msg::TipDeleteConnection) => "Remove the selected connection",
+        (Locale::PtBr, Msg::TipDeleteConnection) => "Remove a conexão selecionada",
+        (Locale::En, Msg::TipReload) => "Reload the selected item from the database",
+        (Locale::PtBr, Msg::TipReload) => "Recarrega o item selecionado do banco",
+        (Locale::En, Msg::TipCopy) => "Copy the selected cells",
+        (Locale::PtBr, Msg::TipCopy) => "Copia as células selecionadas",
+        (Locale::En, Msg::TipCopyAs) => "Copy the rows as CSV, JSON, Markdown or INSERTs",
+        (Locale::PtBr, Msg::TipCopyAs) => "Copia as linhas como CSV, JSON, Markdown ou INSERTs",
+        (Locale::En, Msg::TipSearchResult) => "Search the result",
+        (Locale::PtBr, Msg::TipSearchResult) => "Busca no resultado",
+        (Locale::En, Msg::TipPrevMatch) => "Go to the previous match",
+        (Locale::PtBr, Msg::TipPrevMatch) => "Vai para a ocorrência anterior",
+        (Locale::En, Msg::TipNextMatch) => "Go to the next match",
+        (Locale::PtBr, Msg::TipNextMatch) => "Vai para a próxima ocorrência",
+        (Locale::En, Msg::TipViewValue) => "Show the whole value of the cell",
+        (Locale::PtBr, Msg::TipViewValue) => "Mostra o valor inteiro da célula",
+        (Locale::En, Msg::TipSelectAll) => "Select every cell",
+        (Locale::PtBr, Msg::TipSelectAll) => "Seleciona todas as células",
+        (Locale::En, Msg::TipExport) => "Save the result as CSV, JSON…",
+        (Locale::PtBr, Msg::TipExport) => "Salva o resultado como CSV, JSON…",
+        (Locale::En, Msg::TipPrevResult) => "Show the previous result",
+        (Locale::PtBr, Msg::TipPrevResult) => "Mostra o resultado anterior",
+        (Locale::En, Msg::TipNextResult) => "Show the next result",
+        (Locale::PtBr, Msg::TipNextResult) => "Mostra o próximo resultado",
+        (Locale::En, Msg::TipPlanRaw) => "Switch between the plan tree and its text",
+        (Locale::PtBr, Msg::TipPlanRaw) => "Alterna entre a árvore do plano e o texto",
+        (Locale::En, Msg::TipPlanDetails) => "Show the selected node's details",
+        (Locale::PtBr, Msg::TipPlanDetails) => "Mostra os detalhes do nó selecionado",
+        (Locale::En, Msg::TipPlanExpand) => "Expand or collapse the selected node",
+        (Locale::PtBr, Msg::TipPlanExpand) => "Expande ou recolhe o nó selecionado",
+        (Locale::En, Msg::TipCopyPlan) => "Copy the plan as text",
+        (Locale::PtBr, Msg::TipCopyPlan) => "Copia o plano como texto",
+        (Locale::En, Msg::TipOutputFilter) => "Filter: {filter}",
+        (Locale::PtBr, Msg::TipOutputFilter) => "Filtro: {filter}",
+        (Locale::En, Msg::TipOutputSearch) => "Search the log",
+        (Locale::PtBr, Msg::TipOutputSearch) => "Busca no histórico",
+        (Locale::En, Msg::TipGoToError) => "Jump to the error in the editor",
+        (Locale::PtBr, Msg::TipGoToError) => "Vai para o erro no editor",
+        (Locale::En, Msg::TipOpenInConsole) => "Open the SQL in a new console",
+        (Locale::PtBr, Msg::TipOpenInConsole) => "Abre o SQL num novo console",
+        (Locale::En, Msg::TipViewSql) => "Show the whole SQL",
+        (Locale::PtBr, Msg::TipViewSql) => "Mostra o SQL inteiro",
+        (Locale::En, Msg::TipCopySql) => "Copy the SQL",
+        (Locale::PtBr, Msg::TipCopySql) => "Copia o SQL",
+        (Locale::En, Msg::TipAiSend) => "Send the question to the agent",
+        (Locale::PtBr, Msg::TipAiSend) => "Envia a pergunta ao agente",
+        (Locale::En, Msg::TipAiStop) => "Stop the agent",
+        (Locale::PtBr, Msg::TipAiStop) => "Para o agente",
+        (Locale::En, Msg::TipNewConversation) => "Start a new conversation",
+        (Locale::PtBr, Msg::TipNewConversation) => "Começa uma nova conversa",
+        (Locale::En, Msg::TipModeReadOnly) => "Mode: Read-only · the agent only reads data",
+        (Locale::PtBr, Msg::TipModeReadOnly) => "Modo: Read-only · o agente só lê dados",
+        (Locale::En, Msg::TipModeFree) => "Mode: Free · the agent may change data, inside a transaction that you commit",
+        (Locale::PtBr, Msg::TipModeFree) => "Modo: Free · o agente pode alterar dados, dentro de uma transação que você confirma",
+        (Locale::En, Msg::TipApiKey) => "Set the API key",
+        (Locale::PtBr, Msg::TipApiKey) => "Define a chave da API",
+        (Locale::En, Msg::TipExpandCall) => "Show or hide the selected call's details",
+        (Locale::PtBr, Msg::TipExpandCall) => "Mostra ou esconde os detalhes da chamada selecionada",
+        (Locale::En, Msg::TipShowFiles) => "Show or hide Files",
+        (Locale::PtBr, Msg::TipShowFiles) => "Mostra ou esconde Arquivos",
+        (Locale::En, Msg::TipShowDatabases) => "Show or hide Databases",
+        (Locale::PtBr, Msg::TipShowDatabases) => "Mostra ou esconde Bancos",
+        (Locale::En, Msg::TipShowResult) => "Show or hide the Result",
+        (Locale::PtBr, Msg::TipShowResult) => "Mostra ou esconde o Result",
+        (Locale::En, Msg::TipShowOutput) => "Show or hide the Output",
+        (Locale::PtBr, Msg::TipShowOutput) => "Mostra ou esconde o Output",
+        (Locale::En, Msg::TipShowAi) => "Show or hide the AI agent",
+        (Locale::PtBr, Msg::TipShowAi) => "Mostra ou esconde o agente de IA",
+        (Locale::En, Msg::TipFullscreen) => "Give the editor the whole screen",
+        (Locale::PtBr, Msg::TipFullscreen) => "Dá a tela inteira ao editor",
+        (Locale::En, Msg::TipPalette) => "Search every command",
+        (Locale::PtBr, Msg::TipPalette) => "Busca todos os comandos",
+        (Locale::En, Msg::TipHelp) => "Show the keys",
+        (Locale::PtBr, Msg::TipHelp) => "Mostra as teclas",
+        (Locale::En, Msg::TipCase) => "Match case",
+        (Locale::PtBr, Msg::TipCase) => "Diferencia maiúsculas e minúsculas",
+        (Locale::En, Msg::TipWord) => "Match whole words",
+        (Locale::PtBr, Msg::TipWord) => "Só palavras inteiras",
+        (Locale::En, Msg::TipRegex) => "Use a regular expression",
+        (Locale::PtBr, Msg::TipRegex) => "Usa expressão regular",
+        (Locale::En, Msg::TipFindPrev) => "Go to the previous match",
+        (Locale::PtBr, Msg::TipFindPrev) => "Vai para a ocorrência anterior",
+        (Locale::En, Msg::TipFindNext) => "Go to the next match",
+        (Locale::PtBr, Msg::TipFindNext) => "Vai para a próxima ocorrência",
+        (Locale::En, Msg::TipFindClose) => "Close the find bar",
+        (Locale::PtBr, Msg::TipFindClose) => "Fecha a barra de busca",
+        (Locale::En, Msg::TipReplace) => "Replace this match",
+        (Locale::PtBr, Msg::TipReplace) => "Substitui esta ocorrência",
+        (Locale::En, Msg::TipReplaceAll) => "Replace every match",
+        (Locale::PtBr, Msg::TipReplaceAll) => "Substitui todas as ocorrências",
         (Locale::En, Msg::KeyCommit) => "Commit",
         (Locale::PtBr, Msg::KeyCommit) => "Commit",
         (Locale::En, Msg::KeyRollback) => "Rollback",
