@@ -555,6 +555,7 @@ impl App {
         }
         self.sync_idle_tx_modes();
         self.sync_ai();
+        self.ai_show_confirm();
         self.drop_stale_connect_test();
         self.sync_ssh_preview();
         self.close_vim_cmdline_if_left(before);
@@ -1405,6 +1406,10 @@ impl App {
                 self.confirming_run = None;
                 self.set_status(tr(Msg::RunCancelledByUser), MessageLevel::Warning);
             }
+            ModalOutcome::Close if matches!(self.modal, Some(Modal::AiConfirm { .. })) => {
+                self.ai_confirm_answered(false);
+            }
+            ModalOutcome::AiApprove => self.ai_confirm_answered(true),
             ModalOutcome::TxCommit => return self.tx_close_chosen(true),
             ModalOutcome::TxRollback => return self.tx_close_chosen(false),
             ModalOutcome::Close => {
@@ -1465,10 +1470,9 @@ impl App {
                 // Saving an edit reconnects the tabs using the connection:
                 // their transactions end first.
                 let editing = self.store.get(&c.id).is_some();
-                let in_tx = self
-                    .tabs
-                    .iter()
-                    .any(|t| t.has_open_tx() && t.connection_id.as_deref() == Some(c.id.as_str()));
+                let in_tx = self.tabs.iter().any(|t| {
+                    t.connection_id.as_deref() == Some(c.id.as_str()) && self.tab_in_tx(t.id)
+                });
                 if editing && in_tx && (self.tx_busy() || self.tx_form.is_some()) {
                     // Another edit already waits: keep this form open.
                     self.modal = form.map(|f| Modal::ConnectionForm(Box::new(f)));

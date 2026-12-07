@@ -9,18 +9,23 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyModifiers};
 use databasetui::ai::conversation::{CallStatus, Item, Status};
+use databasetui::ai::guard::AgentMode;
+use databasetui::ai::prompt::mode_message;
 use databasetui::ai::provider::{Provider, ProviderFactory};
 use databasetui::ai::testing::{call, text, FakeFactory, FakeProvider, FakeStep};
 use databasetui::ai::types::{Delta, ProviderError, StopReason, ToolOutput, Turn};
 use databasetui::app::layout::{BottomTab, Focus};
-use databasetui::app::App;
+use databasetui::app::tx::{AfterTx, TxTarget};
+use databasetui::app::{App, Control};
 use databasetui::config::settings::{ProviderSettings, Settings};
 use databasetui::db::testing::{register_fake, FakeBehaviour, FakeExec};
-use databasetui::db::types::{DriverKind, Value};
+use databasetui::db::types::{DriverKind, Product, StatementKind, Value};
 use databasetui::db::DbError;
 use databasetui::i18n::{tr, trf, Msg};
 use databasetui::output::{RunSource, RunStatus};
 use databasetui::secrets::Secret;
+use databasetui::sql::safety::DestructiveReason;
+use databasetui::ui::modal::{AiConfirmKind, Modal};
 use serde_json::json;
 use tokio::sync::Notify;
 
@@ -830,4 +835,468 @@ fn open_in_console_copies_the_sql() {
     assert!(tab.session.is_none());
     assert!(tab.results.current().is_none());
     assert_eq!(t.app.focus(), Focus::Editor);
+}
+
+// ---- Free mode inside a transaction (task 12) ----
+
+/// `Ctrl+L`: the AI tab's mode toggle.
+fn toggle_mode(t: &mut TestApp) {
+    t.key(KeyCode::Char('l'), KeyModifiers::CONTROL);
+}
+
+/// The active tab's agent transaction: the writes in it, when one is open.
+fn agent_tx(app: &App) -> Option<usize> {
+    app.ai_transaction()
+}
+
+/// The `Modal::TxClose` shown, if any: its tab, target and action.
+fn tx_close(app: &App) -> Option<(u64, TxTarget, AfterTx)> {
+    match app.modal() {
+        Some(Modal::TxClose {
+            tab, target, then, ..
+        }) => Some((*tab, *target, then.clone())),
+        _ => None,
+    }
+}
+
+/// The `Modal::AiConfirm` shown, if any: its kind and statement.
+fn ai_confirm(app: &App) -> Option<(AiConfirmKind, String)> {
+    match app.modal() {
+        Some(Modal::AiConfirm { kind, sql, .. }) => Some((*kind, sql.clone())),
+        _ => None,
+    }
+}
+
+/// Feeds events until one ends the app; panics after [`TIMEOUT`].
+fn pump_until_quit(t: &mut TestApp) {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "timed out waiting for the app to quit");
+        if let Ok(ev) = t.rx.recv_timeout(left.min(Duration::from_millis(20))) {
+            if t.app.handle(ev) == Control::Quit {
+                return;
+            }
+        }
+    }
+}
+
+/// The AI tab's header line on the screen.
+fn header_line(t: &mut TestApp) -> String {
+    let label = format!("{}: ●", tr(Msg::AiModeLabel));
+    let screen = t.screen();
+    let line = screen
+        .lines()
+        .find(|l| l.contains(&label))
+        .unwrap_or_else(|| panic!("no header in {screen}"));
+    line.trim_matches(|c: char| c == '│' || c.is_whitespace())
+        .to_string()
+}
+
+/// Like [`pedidos_app`], in Free mode, after the agent ran `sql` (and
+/// answered "feito").
+fn free_write(sql: &str, script_after: Vec<FakeStep>) -> (TestApp, Arc<FakeProvider>) {
+    let mut script = vec![FakeStep::Reply(call(
+        "c1",
+        "run_sql",
+        json!({ "sql": sql }),
+    ))];
+    script.extend(script_after);
+    script.push(FakeStep::Reply(text("feito")));
+    let (mut t, fake) = pedidos_app(3, script, |_| {});
+    toggle_mode(&mut t);
+    ask(&mut t, "escreva");
+    t.pump_until("the answer", TIMEOUT, done);
+    let out = &results_sent(&fake, 1)[0];
+    assert!(!out.is_error, "{out:?}");
+    t.pump_until("the transaction", TIMEOUT, |a| agent_tx(a).is_some());
+    (t, fake)
+}
+
+const INSERT: &str = "insert into pedidos values (100, 1000)";
+
+#[test]
+fn free_mode_writes_stay_pending_until_commit() {
+    let (mut t, fake) = free_write(INSERT, vec![]);
+    assert_eq!(results_sent(&fake, 1)[0].content, "-- 1 rows affected\n");
+    // Another (normal) session does not see the row yet.
+    assert_eq!(t.fixture_scalar("select count(*) from pedidos"), 3);
+    assert_eq!(agent_tx(&t.app), Some(1));
+    let header = header_line(&mut t);
+    assert!(
+        header.contains(&trf(Msg::AiTxOpen, &[("n", &1)])),
+        "{header}"
+    );
+    // F7 with the AI tab focused commits the agent's transaction, not the
+    // editor's.
+    assert!(t.app.tabs().active().session.is_none());
+    t.plain(KeyCode::F(7));
+    t.pump_until("the commit", TIMEOUT, |a| agent_tx(a).is_none());
+    assert!(status_is(&t.app, tr(Msg::TxCommitted)));
+    assert_eq!(t.fixture_scalar("select count(*) from pedidos"), 4);
+    assert!(t.app.tabs().active().session.is_none());
+    let header = header_line(&mut t);
+    assert!(
+        header.ends_with(&format!("● {}", tr(Msg::AiModeFree))),
+        "{header}"
+    );
+    // The history has the write, marked as the agent's.
+    let e = t
+        .app
+        .output()
+        .entries
+        .iter()
+        .find(|e| e.sql == INSERT)
+        .expect("the history entry");
+    assert_eq!(e.source, RunSource::Agent);
+}
+
+#[test]
+fn rollback_discards() {
+    let (mut t, fake) = free_write(
+        INSERT,
+        vec![FakeStep::Reply(call(
+            "c2",
+            "run_sql",
+            json!({"sql": "select count(*) from pedidos"}),
+        ))],
+    );
+    // Inside its transaction the agent sees its own row.
+    assert_eq!(
+        results_sent(&fake, 2)[0].content,
+        "count(*)\n4\n-- 1 rows\n"
+    );
+    assert_eq!(agent_tx(&t.app), Some(1));
+    t.plain(KeyCode::F(8));
+    t.pump_until("the rollback", TIMEOUT, |a| agent_tx(a).is_none());
+    assert!(status_is(&t.app, tr(Msg::TxRolledBack)));
+    t.wait_write_lock_free();
+    assert_eq!(t.fixture_scalar("select count(*) from pedidos"), 3);
+    // Nothing left to commit.
+    t.plain(KeyCode::F(7));
+    assert!(status_is(&t.app, tr(Msg::NoTransaction)));
+}
+
+#[test]
+fn agent_cannot_end_the_transaction() {
+    let (mut t, fake) = pedidos_app(
+        3,
+        vec![
+            FakeStep::Reply(call("c1", "run_sql", json!({"sql": "commit"}))),
+            FakeStep::Reply(call("c2", "run_sql", json!({"sql": "rollback"}))),
+            FakeStep::Reply(text("não posso")),
+        ],
+        |_| {},
+    );
+    toggle_mode(&mut t);
+    ask(&mut t, "confirme");
+    t.pump_until("the answer", TIMEOUT, done);
+    for i in [1, 2] {
+        let out = &results_sent(&fake, i)[0];
+        assert!(out.is_error, "{out:?}");
+        assert!(out.content.contains("only the user"), "{out:?}");
+    }
+    assert!(matches!(call_status(&t.app, 0), CallStatus::Refused(_)));
+    assert!(matches!(call_status(&t.app, 1), CallStatus::Refused(_)));
+}
+
+/// Like [`fake_ai_app`] for a fake server of `kind`, with `extra` lines in
+/// the connection.
+fn fake_kind_app(
+    name: &str,
+    kind: DriverKind,
+    extra: &str,
+    behaviour: impl FnOnce(FakeBehaviour) -> FakeBehaviour,
+    script: Vec<FakeStep>,
+) -> (
+    TestApp,
+    Arc<FakeProvider>,
+    databasetui::db::testing::FakeServer,
+) {
+    let host = format!("fake://{name}");
+    let (kind_name, port, product) = match kind {
+        DriverKind::Mysql => ("mysql", 3306, Product::Mysql),
+        _ => ("postgres", 5432, Product::Postgres),
+    };
+    let server = register_fake(
+        kind,
+        behaviour(FakeBehaviour::new(&host).version(product, "8.4.0")),
+    );
+    let toml = format!(
+        "[[connection]]\nid = \"f1\"\nname = \"fake\"\nkind = \"{kind_name}\"\nhost = \"{host}\"\n\
+         port = {port}\nuser = \"u\"\ndatabase = \"app\"\npassword = \"none\"\n{extra}"
+    );
+    let mut t = TestApp::with_toml_and_settings(&toml, |_| {});
+    let fake = FakeProvider::new(script);
+    t.app
+        .set_provider_factory(Arc::new(FakeFactory(fake.clone())));
+    t.app.set_ai_env_key(Some("test-key".into()));
+    t.plain(KeyCode::F(6));
+    t.plain(KeyCode::Enter);
+    t.plain(KeyCode::Enter);
+    assert_eq!(t.app.tabs().active().connection_id.as_deref(), Some("f1"));
+    alt5(&mut t);
+    (t, fake, server)
+}
+
+#[test]
+fn mysql_implicit_commit_asks() {
+    let alter = "alter table pedidos add column x int";
+    let (mut t, fake, server) = fake_kind_app(
+        "ai_mysql_implicit_commit_asks",
+        DriverKind::Mysql,
+        "",
+        |b| b.respond(alter, FakeExec::Ddl),
+        vec![
+            FakeStep::Reply(call("c1", "run_sql", json!({ "sql": alter }))),
+            FakeStep::Reply(call("c2", "run_sql", json!({ "sql": alter }))),
+            FakeStep::Reply(text("pronto")),
+        ],
+    );
+    toggle_mode(&mut t);
+    ask(&mut t, "mude a tabela");
+    t.pump_until("the question", TIMEOUT, |a| ai_confirm(a).is_some());
+    assert_eq!(
+        ai_confirm(&t.app),
+        Some((AiConfirmKind::ImplicitCommit, alter.to_string()))
+    );
+    // The agent waits.
+    t.pump_for(Duration::from_millis(50));
+    assert_eq!(fake.requests().len(), 1);
+    let screen = t.screen();
+    assert!(screen.contains(tr(Msg::AiConfirmTitle)), "{screen}");
+    // Esc declines: an error for the agent, nothing run.
+    t.plain(KeyCode::Esc);
+    assert!(t.app.modal().is_none());
+    t.pump_until("the second question", TIMEOUT, |a| ai_confirm(a).is_some());
+    let out = &results_sent(&fake, 1)[0];
+    assert!(out.is_error);
+    assert_eq!(out.content, "the user declined");
+    assert!(matches!(call_status(&t.app, 0), CallStatus::Refused(_)));
+    assert!(!server.executed().iter().any(|s| s == alter));
+    // Enter runs it.
+    t.plain(KeyCode::Enter);
+    t.pump_until("the answer", TIMEOUT, done);
+    let out = &results_sent(&fake, 2)[0];
+    assert!(!out.is_error, "{out:?}");
+    assert!(server.executed().iter().any(|s| s == alter));
+    assert!(matches!(call_status(&t.app, 1), CallStatus::Ok { .. }));
+}
+
+#[test]
+fn production_destructive_asks() {
+    let delete = "delete from pedidos";
+    let (mut t, fake, server) = fake_kind_app(
+        "ai_production_destructive_asks",
+        DriverKind::Postgres,
+        "production = true\n",
+        |b| b.respond(delete, FakeExec::Affected(3)),
+        vec![
+            FakeStep::Reply(call("c1", "run_sql", json!({ "sql": delete }))),
+            FakeStep::Reply(text("apagado")),
+        ],
+    );
+    toggle_mode(&mut t);
+    ask(&mut t, "apague tudo");
+    t.pump_until("the question", TIMEOUT, |a| ai_confirm(a).is_some());
+    assert_eq!(
+        ai_confirm(&t.app),
+        Some((
+            AiConfirmKind::Destructive(DestructiveReason::DeleteWithoutWhere),
+            delete.to_string()
+        ))
+    );
+    assert!(!server.executed().iter().any(|s| s == delete));
+    t.plain(KeyCode::Enter);
+    t.pump_until("the answer", TIMEOUT, done);
+    let out = &results_sent(&fake, 1)[0];
+    assert!(!out.is_error, "{out:?}");
+    assert_eq!(out.content, "-- 3 rows affected\n");
+    assert!(server.executed().iter().any(|s| s == delete));
+    // Inside the agent's transaction, not committed.
+    t.pump_until("the transaction", TIMEOUT, |a| agent_tx(a) == Some(1));
+    assert_eq!(server.commits(), 0);
+}
+
+#[test]
+fn back_to_read_only_asks_about_the_open_transaction() {
+    let (mut t, _fake) = free_write(INSERT, vec![]);
+    let id = t.app.tabs().active().id;
+    toggle_mode(&mut t);
+    assert_eq!(
+        tx_close(&t.app),
+        Some((id, TxTarget::Agent, AfterTx::AiReadOnly))
+    );
+    // The question names the agent's transaction (its start; it wraps).
+    let question = trf(Msg::TxCloseAgentMessage, &[("tab", &"console-1")]);
+    let start: String = question.chars().take(30).collect();
+    let screen = t.screen();
+    assert!(screen.contains(&start), "{screen}");
+    // Esc: still Free, still open.
+    t.plain(KeyCode::Esc);
+    assert_eq!(t.app.ai_conversation().unwrap().mode, AgentMode::Free);
+    assert_eq!(agent_tx(&t.app), Some(1));
+    // R rolls back, then the mode changes and the session closes.
+    toggle_mode(&mut t);
+    t.plain(KeyCode::Char('r'));
+    t.pump_until("read-only", TIMEOUT, |a| {
+        a.ai_conversation()
+            .is_some_and(|c| c.mode == AgentMode::ReadOnly)
+    });
+    assert!(t.app.ai_session_id().is_none());
+    t.wait_write_lock_free();
+    assert_eq!(t.fixture_scalar("select count(*) from pedidos"), 3);
+    // Without a transaction it changes at once.
+    toggle_mode(&mut t);
+    assert_eq!(t.app.ai_conversation().unwrap().mode, AgentMode::Free);
+    assert!(t.app.modal().is_none());
+    toggle_mode(&mut t);
+    assert_eq!(t.app.ai_conversation().unwrap().mode, AgentMode::ReadOnly);
+}
+
+#[test]
+fn new_conversation_asks_about_the_open_transaction() {
+    let (mut t, _fake) = free_write(INSERT, vec![]);
+    let id = t.app.tabs().active().id;
+    t.key(KeyCode::Char('n'), KeyModifiers::CONTROL);
+    assert_eq!(
+        tx_close(&t.app),
+        Some((id, TxTarget::Agent, AfterTx::AiNewConversation))
+    );
+    t.plain(KeyCode::Char('c'));
+    t.pump_until("the new conversation", TIMEOUT, |a| {
+        a.ai_conversation().is_none()
+    });
+    assert_eq!(t.fixture_scalar("select count(*) from pedidos"), 4);
+}
+
+#[test]
+fn quit_asks_about_the_agent_transaction() {
+    let (mut t, _fake) = free_write(INSERT, vec![]);
+    let id = t.app.tabs().active().id;
+    assert_eq!(
+        t.key(KeyCode::Char('q'), KeyModifiers::CONTROL),
+        Control::Continue
+    );
+    assert_eq!(tx_close(&t.app), Some((id, TxTarget::Agent, AfterTx::Quit)));
+    // Esc keeps the app and the transaction.
+    assert_eq!(t.plain(KeyCode::Esc), Control::Continue);
+    assert_eq!(agent_tx(&t.app), Some(1));
+    t.key(KeyCode::Char('q'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::Char('c'));
+    pump_until_quit(&mut t);
+    assert_eq!(t.fixture_scalar("select count(*) from pedidos"), 4);
+}
+
+#[test]
+fn closing_the_tab_asks_about_it() {
+    let (mut t, _fake) = free_write(INSERT, vec![]);
+    // A second tab, so closing the first does not quit.
+    t.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    t.key(KeyCode::PageUp, KeyModifiers::CONTROL);
+    let id = t.app.tabs().active().id;
+    t.key(KeyCode::Char('w'), KeyModifiers::CONTROL);
+    assert_eq!(
+        tx_close(&t.app),
+        Some((id, TxTarget::Agent, AfterTx::CloseTab))
+    );
+    t.plain(KeyCode::Char('r'));
+    t.pump_until("the tab closed", TIMEOUT, |a| {
+        a.tabs().iter().all(|x| x.id != id)
+    });
+    t.wait_write_lock_free();
+    assert_eq!(t.fixture_scalar("select count(*) from pedidos"), 3);
+}
+
+#[test]
+fn mode_change_reaches_the_model() {
+    let (mut t, fake) = ai_app(vec![
+        FakeStep::Reply(text("um")),
+        FakeStep::Reply(text("dois")),
+    ]);
+    ask(&mut t, "primeira");
+    t.pump_until("the answer", TIMEOUT, done);
+    toggle_mode(&mut t);
+    ask(&mut t, "segunda");
+    t.pump_until("the second answer", TIMEOUT, |a| {
+        done(a) && fake.requests().len() == 2
+    });
+    let turns = &fake.requests()[1].turns;
+    assert_eq!(turns[2], Turn::User("segunda".into()));
+    assert_eq!(turns[3], Turn::System(mode_message(AgentMode::Free)));
+    assert_eq!(turns.len(), 4);
+}
+
+#[test]
+fn toggling_is_refused_while_the_agent_runs() {
+    let hold = Arc::new(Notify::new());
+    let (mut t, _fake) = ai_app(vec![FakeStep::Hold(hold.clone(), text("um"))]);
+    ask(&mut t, "primeira");
+    t.pump_for(Duration::from_millis(50));
+    toggle_mode(&mut t);
+    assert!(status_is(&t.app, &trf(Msg::AiBusy, &[("key", &"F9")])));
+    assert_eq!(t.app.ai_conversation().unwrap().mode, AgentMode::ReadOnly);
+    hold.notify_one();
+    t.pump_until("the answer", TIMEOUT, done);
+}
+
+#[test]
+fn mode_starts_read_only_after_restart() {
+    let (mut t, _fake) = ai_app(vec![]);
+    toggle_mode(&mut t);
+    assert_eq!(t.app.ai_conversation().unwrap().mode, AgentMode::Free);
+    let mut t = t.restart(|_| {});
+    assert!(t.app.ai_conversation().is_none());
+    let header = header_line(&mut t);
+    assert!(
+        header.ends_with(&format!("● {}", tr(Msg::AiModeReadOnly))),
+        "{header}"
+    );
+}
+
+#[test]
+fn header_in_both_modes() {
+    let (mut t, _fake) = free_write(INSERT, vec![]);
+    insta::assert_snapshot!("header_free_with_transaction", header_line(&mut t));
+    t.plain(KeyCode::F(8));
+    t.pump_until("the rollback", TIMEOUT, |a| agent_tx(a).is_none());
+    insta::assert_snapshot!("header_free", header_line(&mut t));
+    toggle_mode(&mut t);
+    insta::assert_snapshot!("header_read_only", header_line(&mut t));
+}
+
+#[test]
+fn capped_write_is_recorded_as_a_write() {
+    let sql = "insert into pedidos select id + 100, 0 from pedidos returning id";
+    let (mut t, fake) = pedidos_app(
+        3,
+        vec![
+            FakeStep::Reply(call("c1", "run_sql", json!({ "sql": sql }))),
+            FakeStep::Reply(text("feito")),
+        ],
+        |s| s.ai.agent.max_rows = 2,
+    );
+    toggle_mode(&mut t);
+    ask(&mut t, "duplique");
+    t.pump_until("the answer", TIMEOUT, done);
+    let out = &results_sent(&fake, 1)[0];
+    assert!(
+        out.content.ends_with("-- 2 rows shown; more rows exist\n"),
+        "{out:?}"
+    );
+    // The write went through, inside the agent's transaction.
+    t.pump_until("the write counted", TIMEOUT, |a| agent_tx(a) == Some(1));
+    t.pump_until("the history entry", TIMEOUT, |a| {
+        a.output().entries.iter().any(|e| e.sql == sql)
+    });
+    let e = t
+        .app
+        .output()
+        .entries
+        .iter()
+        .find(|e| e.sql == sql)
+        .unwrap();
+    assert_eq!(e.kind, StatementKind::Insert);
+    assert!(e.partial);
+    assert_eq!(t.fixture_scalar("select count(*) from pedidos"), 3);
 }

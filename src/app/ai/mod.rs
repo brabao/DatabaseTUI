@@ -20,9 +20,11 @@
 //! per conversation: the agent waits for each answer before the next call.
 //!
 //! The tool calls are answered in `calls`; the agent's session, `run_sql`
-//! and its time limits live in `session`.
+//! and its time limits live in `session`; the Free mode's transaction and
+//! confirmations in `free`.
 
 mod calls;
+mod free;
 mod session;
 
 use std::collections::HashMap;
@@ -35,6 +37,7 @@ use tokio::task::JoinHandle;
 
 use super::keys::Action;
 use super::layout::{BottomTab, Focus};
+use super::tx::AfterTx;
 use super::App;
 use crate::ai::agent::{spawn_turn, AgentEvent, ConversationId, ToolReply, TurnSpec};
 use crate::ai::conversation::{CallStatus, Conversation};
@@ -44,7 +47,7 @@ use crate::ai::tools::ToolInput;
 use crate::clipboard::CopyResult;
 use crate::config::settings::{AiSettings, ProviderSettings};
 use crate::db::types::{
-    Column, ForeignKey, SchemaInfo, StatementKind, TableDetail, TableInfo, Value,
+    Column, ForeignKey, SchemaInfo, StatementKind, TableDetail, TableInfo, TxState, Value,
 };
 use crate::db::worker::{MetadataRequest, SessionHandle, SessionId};
 use crate::i18n::{tr, trf, Msg};
@@ -53,6 +56,7 @@ use crate::output::RunStatus;
 use crate::secrets::Secret;
 use crate::ui::ai_panel::{AiBlocker, AiPanel};
 use crate::ui::input_line::{InputOutcome, LineInput};
+use crate::ui::modal::AiConfirmKind;
 use crate::ui::statusbar::MessageLevel;
 use crate::ui::Theme;
 
@@ -101,6 +105,35 @@ pub(super) struct AiConv {
     label: String,
     /// The agent's database session, once a tool needed it.
     session: Option<AgentSession>,
+    /// The `run_sql` call waiting for the user's consent
+    /// ([`Modal::AiConfirm`](crate::ui::modal::Modal::AiConfirm)).
+    confirm: Option<Confirm>,
+}
+
+impl AiConv {
+    /// A new conversation about connection `connection_id`, in Read-only
+    /// mode.
+    fn new(id: ConversationId, connection_id: String) -> AiConv {
+        AiConv {
+            id,
+            connection_id,
+            conv: Conversation::new(),
+            task: None,
+            label: String::new(),
+            session: None,
+            confirm: None,
+        }
+    }
+}
+
+/// A `run_sql` call that waits for the user's consent.
+pub(super) struct Confirm {
+    /// The call.
+    call: Called,
+    /// Why it asks.
+    kind: AiConfirmKind,
+    /// The statement.
+    sql: String,
 }
 
 /// The agent's own database session (design §5.1): same connection as the
@@ -116,6 +149,11 @@ pub(super) struct AgentSession {
     connected_db: Option<String>,
     /// The call waiting for it.
     pending: Option<PendingCall>,
+    /// Its transaction state, as the worker last reported it (Free mode).
+    tx: TxState,
+    /// Statements that wrote (rows affected, or DDL) since the last end of
+    /// its transaction.
+    writes: usize,
 }
 
 /// A tool call waiting for the agent's session.
@@ -397,14 +435,11 @@ impl App {
         let max_steps = self.ai.settings.agent.max_steps;
         self.ai.next_conv += 1;
         let id = self.ai.next_conv;
-        let entry = self.ai.convs.entry(tab_id).or_insert_with(|| AiConv {
-            id,
-            connection_id: conn_id,
-            conv: Conversation::new(),
-            task: None,
-            label: String::new(),
-            session: None,
-        });
+        let entry = self
+            .ai
+            .convs
+            .entry(tab_id)
+            .or_insert_with(|| AiConv::new(id, conn_id));
         entry.id = id;
         entry.label = provider.label();
         entry.conv.ask(question);
@@ -492,6 +527,8 @@ impl App {
         };
         task.abort();
         c.conv.cancel();
+        // A statement waiting for the user's consent is not asked about.
+        c.confirm = None;
         // The statement it waits for stops too.
         let pending = c.session.as_mut().and_then(|s| s.pending.take());
         if let Some(p) = pending {
@@ -521,44 +558,16 @@ impl App {
         }
     }
 
-    /// Starts the active tab's conversation over (in Read-only mode).
+    /// Starts the active tab's conversation over (in Read-only mode); an
+    /// open transaction of its agent is asked about first.
     pub(super) fn ai_new_conversation(&mut self) {
         self.focus_ai();
         let tab_id = self.tabs.active().id;
-        if let Some(c) = self.ai.convs.remove(&tab_id) {
-            self.ai_drop_conv(c);
-        }
-    }
-
-    /// Switches the active tab's agent between Read-only and Free mode
-    /// (the conversation starts here if needed).
-    pub(super) fn ai_toggle_mode(&mut self) {
-        self.focus_ai();
-        let tab = self.tabs.active();
-        let tab_id = tab.id;
-        let Some(conn_id) = tab
-            .connection_id
-            .clone()
-            .filter(|id| self.store.get(id).is_some())
-        else {
-            let key = self.bindings.key_hint(Action::ChooseConnection);
-            let msg = AiBlocker::NoConnection { key }.message(crate::i18n::locale());
-            self.set_status(msg, MessageLevel::Warning);
+        if self.ai_tx_open(tab_id) {
+            let _ = self.after_tx(tab_id, AfterTx::AiNewConversation);
             return;
-        };
-        self.ai
-            .convs
-            .entry(tab_id)
-            .or_insert_with(|| AiConv {
-                id: 0,
-                connection_id: conn_id,
-                conv: Conversation::new(),
-                task: None,
-                label: String::new(),
-                session: None,
-            })
-            .conv
-            .toggle_mode();
+        }
+        self.ai_drop_conversation(tab_id);
     }
 
     /// The active tab's conversation, mutable.
@@ -739,6 +748,10 @@ impl App {
             connection,
             database: tab.database.as_deref(),
             model,
+            tx: conv
+                .and_then(|c| c.session.as_ref())
+                .filter(|s| s.tx_open())
+                .map(|s| s.writes),
             blocker: self.ai_blocker(),
             input: &self.ai.input.text,
             focused,

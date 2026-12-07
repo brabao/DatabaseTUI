@@ -10,27 +10,27 @@ use crate::ai::agent::ToolReply;
 use crate::ai::guard::{self, AgentMode, Verdict};
 use crate::ai::tools::{self, Limits};
 use crate::app::App;
+use crate::app::Control;
 use crate::config::connections::ConnectionConfig;
-use crate::db::types::{ExecSummary, StatementKind, TxMode, Value};
+use crate::db::types::{ExecSummary, StatementKind, TxMode, TxState, Value};
 use crate::db::worker::{
     spawn_session, SessionCommand, SessionEvent, SessionHandle, SessionId, SessionSpec, PAGE_SIZE,
 };
 use crate::db::{ConnectContext, DbError};
+use crate::i18n::{tr, Msg};
 use crate::output::{NewEntry, RunSource, RunStatus};
 use crate::sql::{classify, Dialect};
+use crate::ui::modal::AiConfirmKind;
+use crate::ui::statusbar::MessageLevel;
 
 /// How long after cancelling a timed-out statement the agent waits for the
 /// database to give it up before dropping the session.
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
 
-/// What `run_sql` answers for a statement that would need the user's
-/// confirmation (Free mode; the dialogs come with the Free mode's
-/// transaction).
-const NEEDS_CONFIRMATION: &str = "This statement needs the user's confirmation, which cannot \
-                                  be asked yet. Tell the user to run it themselves.";
-
 /// What the agent's session for `read_only` mode is opened with: the tab's
-/// connection and database, autocommit, read-only in Read-only mode.
+/// connection and database; read-only and autocommit in Read-only mode,
+/// manual transactions in Free mode (design §5.3: everything the agent
+/// writes waits for the user's commit).
 fn agent_spec(
     config: ConnectionConfig,
     database: Option<String>,
@@ -43,7 +43,11 @@ fn agent_spec(
         database,
         ctx,
         timeout,
-        mode: TxMode::Auto,
+        mode: if read_only {
+            TxMode::Auto
+        } else {
+            TxMode::Manual
+        },
         read_only,
     }
 }
@@ -51,7 +55,8 @@ fn agent_spec(
 impl App {
     /// The agent session of tab `tab_id`'s conversation for its mode and
     /// the tab's database, opened (or reopened, after the mode or the
-    /// database changed) if needed.
+    /// database changed) if needed. A session with a transaction open is
+    /// kept whatever the tab's database: reopening would lose it.
     pub(super) fn ai_session(
         &mut self,
         tab_id: u64,
@@ -61,7 +66,7 @@ impl App {
         let c = self.ai.convs.get_mut(&tab_id)?;
         let read_only = c.conv.mode == AgentMode::ReadOnly;
         if let Some(s) = &c.session {
-            if s.read_only == read_only && s.database == database {
+            if s.read_only == read_only && (s.database == database || s.tx_open()) {
                 return Some(s.handle.clone());
             }
         }
@@ -86,6 +91,8 @@ impl App {
             database,
             connected_db: None,
             pending: None,
+            tx: TxState::Idle,
+            writes: 0,
         });
         Some(handle)
     }
@@ -110,6 +117,23 @@ impl App {
             };
             let entry = self.ai_entry(conn_id, &s, &run, end);
             self.record(entry);
+        }
+    }
+
+    /// Closes the agent sessions of connection `conn` (it was edited or
+    /// deleted): the call waiting for one fails, and the next one opens a
+    /// session with the connection as it is now. Their transactions were
+    /// asked about first ([`AfterTx`](crate::app::tx::AfterTx)).
+    pub(in crate::app) fn ai_close_sessions_of(&mut self, conn: &str) {
+        let tabs: Vec<u64> = self
+            .ai
+            .convs
+            .iter()
+            .filter(|(_, c)| c.connection_id == conn && c.session.is_some())
+            .map(|(t, _)| *t)
+            .collect();
+        for tab_id in tabs {
+            self.ai_session_lost(tab_id, "the connection was changed".to_string());
         }
     }
 
@@ -204,13 +228,25 @@ impl App {
             );
         };
         let dialect = Dialect::for_kind(cfg.kind);
-        match guard::check(&sql, dialect, mode, cfg.production) {
+        let kind = match guard::check(&sql, dialect, mode, cfg.production) {
             Err(r) => return call.answer(self, tab_id, Answer::refused(r.message())),
-            Ok(Verdict::Run) => {}
-            Ok(Verdict::ConfirmImplicitCommit | Verdict::ConfirmDestructive(_)) => {
-                return call.answer(self, tab_id, Answer::refused(NEEDS_CONFIRMATION));
-            }
-        }
+            Ok(Verdict::Run) => return self.ai_exec_sql(tab_id, call, sql),
+            Ok(Verdict::ConfirmImplicitCommit) => AiConfirmKind::ImplicitCommit,
+            Ok(Verdict::ConfirmDestructive(reason)) => AiConfirmKind::Destructive(reason),
+        };
+        self.ai_confirm_ask(tab_id, call, kind, sql);
+    }
+
+    /// Runs `run_sql`'s statement (accepted by the guard, or by the user)
+    /// on the agent's session.
+    pub(super) fn ai_exec_sql(&mut self, tab_id: u64, call: Called, sql: String) {
+        let Some(cfg) = self.ai_connection(tab_id) else {
+            return call.answer(
+                self,
+                tab_id,
+                Answer::failed("the editor tab has no connection"),
+            );
+        };
         let Some(handle) = self.ai_session(tab_id, &cfg) else {
             return call.answer(self, tab_id, Answer::failed("no database session"));
         };
@@ -243,7 +279,11 @@ impl App {
     }
 
     /// An event of agent session `id` (see [`App::ai_session_connection`]).
-    pub(in crate::app) fn on_ai_session(&mut self, id: SessionId, ev: SessionEvent) {
+    /// The answer to a Commit/Rollback asked by a [`Modal::TxClose`]
+    /// may end the app (a quit that waited for it).
+    ///
+    /// [`Modal::TxClose`]: crate::ui::modal::Modal::TxClose
+    pub(in crate::app) fn on_ai_session(&mut self, id: SessionId, ev: SessionEvent) -> Control {
         let Some(tab_id) = self
             .ai
             .convs
@@ -251,7 +291,7 @@ impl App {
             .find(|(_, c)| c.session.as_ref().is_some_and(|s| s.handle.id == id))
             .map(|(t, _)| *t)
         else {
-            return;
+            return Control::Continue;
         };
         match ev {
             SessionEvent::Connected { database, .. } => {
@@ -265,8 +305,12 @@ impl App {
                 }
             }
             SessionEvent::ConnectFailed(e) => self.ai_session_lost(tab_id, e.localized()),
-            SessionEvent::Disconnected { error, .. } => {
+            SessionEvent::Disconnected { error, tx_lost } => {
+                let free = self.ai_session_mut(tab_id).is_some_and(|s| !s.read_only);
                 self.ai_session_lost(tab_id, error.localized());
+                if tx_lost && free {
+                    self.set_status(tr(Msg::TxLost), MessageLevel::Error);
+                }
             }
             SessionEvent::WorkerDied { message } => self.ai_session_lost(tab_id, message),
             SessionEvent::Columns { run_id, columns } => {
@@ -285,7 +329,18 @@ impl App {
                 summary,
                 elapsed,
                 ..
-            } => self.ai_done(tab_id, run_id, &summary, elapsed),
+            } => {
+                // Counted even when the agent no longer waits for it (a
+                // cancelled call whose write went through).
+                if let Some(s) = self.ai_session_mut(tab_id) {
+                    if !s.read_only
+                        && (summary.rows_affected.is_some() || summary.kind == StatementKind::Ddl)
+                    {
+                        s.writes += 1;
+                    }
+                }
+                self.ai_done(tab_id, run_id, &summary, elapsed);
+            }
             SessionEvent::Failed {
                 run_id,
                 error,
@@ -307,14 +362,22 @@ impl App {
                     self.ai_session_lost(tab_id, msg);
                 }
             }
+            SessionEvent::TxState { state, .. } => {
+                if let Some(s) = self.ai_session_mut(tab_id) {
+                    s.tx = state;
+                    if state == TxState::Idle {
+                        s.writes = 0;
+                    }
+                }
+            }
+            SessionEvent::TxDone { op, result } => return self.ai_tx_done(tab_id, op, &result),
+            SessionEvent::TxNotice(msg) => self.set_status(tr(msg), MessageLevel::Warning),
             SessionEvent::Connecting { .. }
             | SessionEvent::Started { .. }
             | SessionEvent::Plan { .. }
-            | SessionEvent::TxState { .. }
-            | SessionEvent::TxDone { .. }
-            | SessionEvent::TxNotice(_)
             | SessionEvent::Draining { .. } => {}
         }
+        Control::Continue
     }
 
     pub(super) fn ai_session_mut(&mut self, tab_id: u64) -> Option<&mut AgentSession> {
@@ -419,7 +482,9 @@ impl App {
         let elapsed = p.since.elapsed();
         let end = RunEnd {
             status: RunStatus::Ok,
-            kind: StatementKind::Select,
+            // A write with `RETURNING` (Free mode) gets here too: the
+            // history classifies the statement.
+            kind: StatementKind::Other,
             rows: n,
             partial: true,
             duration: elapsed,
@@ -651,6 +716,10 @@ mod tests {
             transactions: TxDefault::Default,
             params: ConnectionParams::Sqlite { path: path.clone() },
         };
+        // Free mode: read-write, in a manual transaction.
+        let free = agent_spec(cfg.clone(), None, false, ctx(), WAIT);
+        assert!(!free.read_only);
+        assert_eq!(free.mode, TxMode::Manual);
         let spec = agent_spec(cfg, None, true, ctx(), WAIT);
         assert!(spec.read_only);
         assert_eq!(spec.mode, TxMode::Auto);
