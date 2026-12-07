@@ -10,7 +10,7 @@ use databasetui::db::types::{TxMode, TxState};
 use databasetui::i18n::{tr, Msg};
 use databasetui::ui::button_bar::ButtonId;
 use databasetui::ui::hit::Target;
-use databasetui::ui::modal::Modal;
+use databasetui::ui::modal::{Modal, PromptAction};
 use databasetui::ui::statusbar::MessageLevel;
 
 use common::app::{TestApp, TIMEOUT};
@@ -566,4 +566,143 @@ fn replace_button_replaces_one() {
     t.type_str("x");
     click_on(&mut t, &format!("[{}]", tr(Msg::BtnReplace)));
     assert_eq!(t.app.tabs().active().buffer.text(), "x ab ab");
+}
+
+/// The enabled button of `action` on `panel`, if the last frame registered it.
+fn panel_hit(t: &mut TestApp, action: Action, panel: Focus) -> Option<ratatui::layout::Rect> {
+    t.screen();
+    t.app.hits().rect_of(Target::Button {
+        id: ButtonId::Action(action),
+        panel: Some(panel),
+    })
+}
+
+fn press(t: &mut TestApp, action: Action, panel: Focus) {
+    let r = panel_hit(t, action, panel).unwrap_or_else(|| panic!("{action:?} not registered"));
+    t.click(r.x, r.y);
+}
+
+#[test]
+fn files_new_file_button() {
+    let mut t = TestApp::with_buttons();
+    press(&mut t, Action::FilesNewFile, Focus::Files);
+    assert!(matches!(
+        t.app.modal(),
+        Some(Modal::Prompt {
+            on_submit: PromptAction::NewFile(_),
+            ..
+        })
+    ));
+}
+
+/// A restarted app over an empty workspace, buttons turned on.
+fn empty_workspace_app() -> TestApp {
+    let t = TestApp::new().restart(|p| {
+        let _ = std::fs::remove_file(p.workspace_dir.join("a.sql"));
+    });
+    buttons_on(t)
+}
+
+fn buttons_on(mut t: TestApp) -> TestApp {
+    t.key(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    t.type_str(tr(Msg::KeyToggleButtons));
+    t.plain(KeyCode::Enter);
+    assert!(t.app.buttons_on());
+    t
+}
+
+#[test]
+fn files_delete_disabled_without_selection() {
+    let mut t = empty_workspace_app();
+    assert!(panel_hit(&mut t, Action::FilesDelete, Focus::Files).is_none());
+    assert!(panel_hit(&mut t, Action::FilesRename, Focus::Files).is_none());
+    assert!(panel_hit(&mut t, Action::FilesNewFile, Focus::Files).is_some());
+    // With a file the same buttons are there.
+    let mut t = TestApp::with_buttons();
+    assert!(panel_hit(&mut t, Action::FilesDelete, Focus::Files).is_some());
+    assert!(panel_hit(&mut t, Action::FilesRename, Focus::Files).is_some());
+}
+
+#[test]
+fn databases_new_connection_button() {
+    let mut t = TestApp::with_buttons();
+    press(&mut t, Action::DbNewConnection, Focus::Databases);
+    assert!(matches!(t.app.modal(), Some(Modal::ConnectionForm(_))));
+}
+
+/// Expands the fixture connection and selects its first child.
+fn select_child_node(t: &mut TestApp) {
+    t.plain(KeyCode::F(2));
+    t.plain(KeyCode::Right);
+    for _ in 0..100 {
+        t.plain(KeyCode::Down);
+        if t.app.tree_selected_index() > 0 {
+            return;
+        }
+        t.pump_for(std::time::Duration::from_millis(20));
+    }
+    panic!("the connection never showed children");
+}
+
+#[test]
+fn databases_edit_needs_a_connection() {
+    let mut t = TestApp::with_buttons();
+    assert!(panel_hit(&mut t, Action::DbEditConnection, Focus::Databases).is_some());
+    select_child_node(&mut t);
+    assert!(panel_hit(&mut t, Action::DbEditConnection, Focus::Databases).is_none());
+    assert!(panel_hit(&mut t, Action::DbDeleteConnection, Focus::Databases).is_none());
+    // Reload needs a connection or database node too.
+    assert!(panel_hit(&mut t, Action::DbReload, Focus::Databases).is_none());
+}
+
+#[test]
+fn databases_reload_button() {
+    let mut t = TestApp::with_buttons();
+    t.plain(KeyCode::F(2));
+    t.plain(KeyCode::Right);
+    t.pump_for(std::time::Duration::from_millis(200));
+    press(&mut t, Action::DbReload, Focus::Databases);
+    let after_button = t.screen();
+    let mut u = TestApp::with_buttons();
+    u.plain(KeyCode::F(2));
+    u.plain(KeyCode::Right);
+    u.plain(KeyCode::Char('R'));
+    assert_eq!(after_button, u.screen());
+}
+
+#[test]
+fn button_focuses_its_panel_first() {
+    let mut t = TestApp::with_buttons();
+    assert_eq!(t.app.focus(), Focus::Editor);
+    press(&mut t, Action::DbEditConnection, Focus::Databases);
+    assert_eq!(t.app.focus(), Focus::Databases);
+    match t.app.modal() {
+        Some(Modal::ConnectionForm(f)) => assert_eq!(f.editing.as_deref(), Some("c1")),
+        _ => panic!("no edit form"),
+    }
+}
+
+#[test]
+fn empty_databases_shows_new_connection_label() {
+    let t = TestApp::with_connections_toml("ai_notice_accepted = true\n");
+    let mut t = buttons_on(t);
+    let want = format!("[+ {}", tr(Msg::BtnNewConnection));
+    let screen = t.screen();
+    assert!(screen.contains(&want), "{screen}");
+    assert!(panel_hit(&mut t, Action::DbEditConnection, Focus::Databases).is_none());
+}
+
+#[test]
+fn left_column_at_minimum() {
+    let mut t = TestApp::with_buttons();
+    // Narrow terminals and short panels must not panic.
+    for (w, h) in [(60, 24), (40, 24), (30, 24), (80, 10), (80, 6)] {
+        t.screen_sized(w, h);
+    }
+}
+
+#[test]
+fn left_panels_buttons_80x24() {
+    let mut t = TestApp::with_buttons();
+    insta::assert_snapshot!(t.screen_sized(80, 24));
 }

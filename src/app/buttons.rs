@@ -1,5 +1,6 @@
 //! Clickable buttons: what a press does and the buttons of the status bar.
 
+use ratatui::layout::Rect;
 use ratatui::Frame;
 
 use super::keys::Action;
@@ -10,12 +11,22 @@ use crate::db::types::TxState;
 use crate::editor::{FindOption, FindOutcome};
 use crate::i18n::{tr, Msg};
 use crate::ui::button_bar::{Button, ButtonBar, ButtonId, FindButton, Tone};
+use crate::ui::db_tree::NodeKey;
 use crate::ui::hit::{HitMap, Target};
 
 /// The first character of `s` as a `'static` slice (the icon of a panel
 /// button); `s` itself is `'static` because it comes from the message table.
 fn initial(s: &'static str) -> &'static str {
     s.chars().next().map_or("", |c| &s[..c.len_utf8()])
+}
+
+/// The shared empty-state rule: with nothing in the panel to select, the
+/// disabled buttons go, so the others have room for their full labels.
+fn without_disabled_when_empty(mut buttons: Vec<Button>, has_items: bool) -> Vec<Button> {
+    if !has_items {
+        buttons.retain(|b| b.enabled);
+    }
+    buttons
 }
 
 impl App {
@@ -89,20 +100,100 @@ impl App {
             );
         }
         if editor.height > 0 {
-            // One `─` stays before the corner.
-            ButtonBar {
-                buttons: &self.editor_buttons(),
-                theme: &self.theme,
-                panel: Some(Focus::Editor),
-            }
-            .draw(
-                f.buffer_mut(),
-                editor.x + 1,
-                editor.bottom() - 1,
-                editor.width.saturating_sub(3),
-                Some(hits),
-            );
+            self.draw_bar(f, editor, &self.editor_buttons(), Focus::Editor, hits);
         }
+        if let Some(rect) = r.files.filter(|r| r.height >= 3) {
+            self.draw_bar(f, rect, &self.files_buttons(), Focus::Files, hits);
+        }
+        if let Some(rect) = r.databases.filter(|r| r.height >= 3) {
+            self.draw_bar(f, rect, &self.databases_buttons(), Focus::Databases, hits);
+        }
+    }
+
+    /// Draws `buttons` on the bottom border of `rect` (one `─` stays before
+    /// the corner and one after the last button) and registers them.
+    fn draw_bar(
+        &self,
+        f: &mut Frame,
+        rect: Rect,
+        buttons: &[Button],
+        panel: Focus,
+        hits: &mut HitMap,
+    ) {
+        ButtonBar {
+            buttons,
+            theme: &self.theme,
+            panel: Some(panel),
+        }
+        .draw(
+            f.buffer_mut(),
+            rect.x + 1,
+            rect.bottom() - 1,
+            rect.width.saturating_sub(3),
+            Some(hits),
+        );
+    }
+
+    /// A button of a side panel: `action` with its effective key.
+    fn panel_button(
+        &self,
+        action: Action,
+        msg: Msg,
+        icon: &'static str,
+        enabled: bool,
+        priority: u8,
+    ) -> Button {
+        Button {
+            id: ButtonId::Action(action),
+            label: tr(msg).to_string(),
+            icon: Some(icon),
+            key: self.bindings.key_of(action),
+            enabled,
+            active: false,
+            tone: if action == Action::FilesDelete || action == Action::DbDeleteConnection {
+                Tone::Danger
+            } else {
+                Tone::Normal
+            },
+            priority,
+        }
+    }
+
+    /// The buttons on the Files panel's bottom border (design §6.3). With
+    /// nothing selectable the disabled ones are left out.
+    pub(super) fn files_buttons(&self) -> Vec<Button> {
+        let selected = self.files.rename_target().is_some();
+        let b = |a, m, i, e, p| self.panel_button(a, m, i, e, p);
+        let all = vec![
+            b(Action::FilesNewFile, Msg::BtnNewFile, "+", true, 1),
+            b(Action::FilesNewFolder, Msg::BtnNewFolder, "+/", true, 2),
+            b(Action::FilesRename, Msg::BtnRename, "✎", selected, 3),
+            b(Action::FilesDelete, Msg::BtnDelete, "✗", selected, 3),
+            b(Action::TreeFilter, Msg::BtnFilter, "⌕", true, 4),
+        ];
+        without_disabled_when_empty(all, !self.files.entries.is_empty())
+    }
+
+    /// The buttons on the Databases panel's bottom border (design §6.3).
+    /// With an empty tree the disabled ones are left out.
+    pub(super) fn databases_buttons(&self) -> Vec<Button> {
+        let rows = self.tree.rows(&self.cache);
+        let key = rows
+            .get(self.tree.selected_index(&self.cache))
+            .and_then(|r| r.key.as_ref());
+        let conn = matches!(key, Some(NodeKey::Conn(_)));
+        let node = conn || matches!(key, Some(NodeKey::Database { .. }));
+        let b = |a, m, i, e, p| self.panel_button(a, m, i, e, p);
+        let all = vec![
+            b(Action::DbNewConnection, Msg::BtnNewConnection, "+", true, 1),
+            b(Action::DbEditConnection, Msg::BtnEdit, "✎", conn, 3),
+            b(Action::DbDeleteConnection, Msg::BtnDelete, "✗", conn, 3),
+            b(Action::DbReload, Msg::BtnReload, "↻", node, 3),
+            // Nothing to filter in an empty tree: it goes with the other
+            // disabled buttons, leaving room for "New connection".
+            b(Action::TreeFilter, Msg::BtnFilter, "⌕", !rows.is_empty(), 4),
+        ];
+        without_disabled_when_empty(all, !rows.is_empty())
     }
 
     /// The buttons on the editor's bottom border (design §6.1).
