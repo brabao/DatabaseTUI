@@ -37,6 +37,33 @@ export const landing = {
     recording: 'Recording of',
     pause: 'Pause the demo',
     sectionCount: (index: number, count: number) => `-- ${index} / ${count}`,
+    // The AI agent's section right after the opening (AiSpotlight.astro); facts from
+    // docs/en/guides/ai-agent.md.
+    spotlight: {
+      eyebrow: '-- the difference',
+      title: 'An AI agent that works on your real database',
+      lead: 'Ask why a query is slow. The agent reads the structure, runs `EXPLAIN ANALYZE` on a session of its own, suggests an index and measures again. Every statement it ran is on screen, and nothing it changes is final until you commit.',
+      pillars: [
+        {
+          title: 'It runs real queries',
+          text: 'It reads tables, columns and indexes and runs SQL on its own session, one statement per call. Each call is a line with its SQL, the rows and the time, and goes to the Output history marked `[AI]`.',
+        },
+        {
+          title: 'It proves it with numbers',
+          text: 'Its answers rest on results from your database: the plan before, the plan after, the time each took. Open any of its statements in a console (`o`) and run it yourself.',
+        },
+        {
+          title: 'You decide',
+          text: 'Read-only is the default mode. In Free mode its writes stay in a transaction that only you commit (`F7`) or roll back (`F8`); the agent cannot commit.',
+        },
+      ],
+      safety: [
+        'Read-only mode enforced by the database itself',
+        'A notice of what leaves your machine, accepted once per connection',
+        'The key comes from `ANTHROPIC_API_KEY` or the keyring, never from a file',
+      ],
+      docs: 'Read the AI agent guide',
+    },
     platformsEyebrow: '-- platforms',
     platformsTitle: 'Runs where your terminal runs',
     platformsLead: 'Prebuilt binaries, and an installer that picks the one for your machine.',
@@ -83,6 +110,31 @@ export const landing = {
     recording: 'Gravação de',
     pause: 'Pausar a demonstração',
     sectionCount: (index: number, count: number) => `-- ${index} / ${count}`,
+    spotlight: {
+      eyebrow: '-- o diferencial',
+      title: 'Um agente de IA que trabalha no seu banco de verdade',
+      lead: 'Pergunte por que uma consulta está lenta. O agente lê a estrutura, roda `EXPLAIN ANALYZE` numa sessão própria, sugere um índice e mede de novo. Cada comando que ele rodou aparece na tela, e nada que ele altera é definitivo até você confirmar.',
+      pillars: [
+        {
+          title: 'Roda consultas de verdade',
+          text: 'Lê tabelas, colunas e índices e roda SQL numa sessão própria, um comando por chamada. Cada chamada é uma linha com o SQL, as linhas e o tempo, e entra no histórico da Saída marcada com `[IA]`.',
+        },
+        {
+          title: 'Prova com números',
+          text: 'As respostas se apoiam em resultados do seu banco: o plano antes, o plano depois, o tempo de cada um. Abra qualquer comando dele num console (`o`) e rode você mesmo.',
+        },
+        {
+          title: 'Você decide',
+          text: 'Leitura é o modo padrão. No modo Livre, as escritas ficam numa transação que só você confirma (`F7`) ou desfaz (`F8`); o agente não pode confirmar.',
+        },
+      ],
+      safety: [
+        'Modo Leitura garantido pelo próprio banco',
+        'Aviso do que sai da sua máquina, aceito uma vez por conexão',
+        'A chave vem de `ANTHROPIC_API_KEY` ou do chaveiro, nunca de um arquivo',
+      ],
+      docs: 'Ler o guia do agente de IA',
+    },
     platformsEyebrow: '-- plataformas',
     platformsTitle: 'Roda onde o seu terminal roda',
     platformsLead: 'Binários prontos, e um instalador que escolhe o da sua máquina.',

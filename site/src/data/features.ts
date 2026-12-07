@@ -29,6 +29,11 @@ export interface Feature {
    * terminal frame beside the text. `title` goes in the frame's title bar.
    */
   snippet?: { title: string; code: Record<Lang, string> };
+  /**
+   * The one entry shown as the large section right after the opening (AiSpotlight.astro)
+   * instead of a section of its own; it needs a demo. Its wall tile links to it all the same.
+   */
+  spotlight?: boolean;
 }
 
 export const features: Feature[] = [
@@ -328,6 +333,8 @@ export const features: Feature[] = [
   },
   {
     id: 'ai-agent',
+    demo: 'ai',
+    spotlight: true,
     docs: 'guides/ai-agent',
     title: { en: 'AI agent', 'pt-br': 'Agente de IA' },
     tagline: {
@@ -352,27 +359,6 @@ export const features: Feature[] = [
         'As linhas enviadas ao modelo são limitadas por `max_rows`; um aviso sobre o que sai da sua máquina é aceito uma vez por conexão',
         'Use um usuário de banco que só tenha `SELECT` para uma garantia total',
       ],
-    },
-    snippet: {
-      title: '~/.config/databasetui/config.toml',
-      code: {
-        en: `[ai.providers.anthropic]
-model  = "claude-opus-5-5"
-effort = "high"        # low | medium | high | xhigh | max
-
-[ai.agent]
-max_rows      = 200    # rows of a result sent to the model
-max_steps     = 30     # tool calls per question
-query_timeout = 60     # seconds per command`,
-        'pt-br': `[ai.providers.anthropic]
-model  = "claude-opus-5-5"
-effort = "high"        # low | medium | high | xhigh | max
-
-[ai.agent]
-max_rows      = 200    # linhas de um resultado enviadas ao modelo
-max_steps     = 30     # chamadas de ferramenta por pergunta
-query_timeout = 60     # segundos por comando`,
-      },
     },
   },
   {
