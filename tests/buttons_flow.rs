@@ -1175,9 +1175,10 @@ fn full_screen_app() -> TestApp {
     run_query(&mut t, "select name from customers");
     t.key(KeyCode::Char('2'), KeyModifiers::ALT);
     t.plain(KeyCode::Right);
-    // Wait for the schema so the tree is not caught half loaded.
+    // Wait for the schema and the end of the run, so nothing is caught half done.
     for _ in 0..50 {
-        if !t.screen().contains("carregando") {
+        let screen = t.screen();
+        if !screen.contains("carregando") && !screen.contains("▶ console") {
             break;
         }
         t.pump_for(std::time::Duration::from_millis(40));
@@ -1185,15 +1186,34 @@ fn full_screen_app() -> TestApp {
     t
 }
 
+/// Blanks the run time in the result title (` · 3 ms`), which varies per run
+/// and would shift the rest of the row.
+fn without_timing(screen: &str) -> String {
+    screen
+        .lines()
+        .map(|line| match line.find(" · ").zip(line.find(" ms ")) {
+            Some((a, b))
+                if a < b && line[a + " · ".len()..b].chars().all(|c| c.is_ascii_digit()) =>
+            {
+                let cut = b + 3;
+                let pad = line[a..cut].chars().count();
+                format!("{}{}{}", &line[..a], "─".repeat(pad), &line[cut..])
+            }
+            _ => line.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 // The test process fixes the locale to pt-BR, so only the pt snapshots exist.
 #[test]
 fn full_screen_80x24_pt() {
     let mut t = full_screen_app();
-    insta::assert_snapshot!(t.screen_sized(80, 24));
+    insta::assert_snapshot!(without_timing(&t.screen_sized(80, 24)));
 }
 
 #[test]
 fn full_screen_120x40_pt() {
     let mut t = full_screen_app();
-    insta::assert_snapshot!(t.screen_sized(120, 40));
+    insta::assert_snapshot!(without_timing(&t.screen_sized(120, 40)));
 }
