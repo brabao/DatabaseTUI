@@ -672,6 +672,20 @@ impl App {
         if !self.ai_focused() {
             return false;
         }
+        self.ai_cancel_active()
+    }
+
+    /// Whether the active tab's AI is answering (a question is in flight).
+    pub(super) fn ai_busy(&self) -> bool {
+        self.ai
+            .convs
+            .get(&self.tabs.active().id)
+            .is_some_and(|c| c.task.is_some())
+    }
+
+    /// Stops the active tab's question, wherever the focus is; `false`
+    /// when none is in flight.
+    pub(super) fn ai_cancel_active(&mut self) -> bool {
         let tab_id = self.tabs.active().id;
         let Some(c) = self.ai.convs.get_mut(&tab_id) else {
             return false;

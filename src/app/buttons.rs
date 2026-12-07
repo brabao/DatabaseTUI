@@ -5,9 +5,10 @@ use ratatui::Frame;
 use super::keys::Action;
 use super::layout::{show_panel, BottomTab, Focus, PanelKey, Rects};
 use super::{App, Control};
+use crate::db::types::TxState;
 use crate::i18n::{tr, Msg};
-use crate::ui::button_bar::{Button, ButtonId, Tone};
-use crate::ui::hit::HitMap;
+use crate::ui::button_bar::{Button, ButtonBar, ButtonId, Tone};
+use crate::ui::hit::{HitMap, Target};
 
 /// The first character of `s` as a `'static` slice (the icon of a panel
 /// button); `s` itself is `'static` because it comes from the message table.
@@ -27,6 +28,12 @@ impl App {
         }
         self.tabs.active_mut().vim.clear_pending();
         match id {
+            // The click moved the focus to the editor, where `Cancel` would
+            // leave a running AI answer alone.
+            ButtonId::Action(Action::Cancel)
+                if panel == Some(Focus::Editor)
+                    && !self.tabs.active().is_busy()
+                    && self.ai_cancel_active() => {}
             ButtonId::Action(a) => return self.dispatch(a),
             ButtonId::ShowPanel(p) => self.focus = show_panel(&mut self.vis, self.focus, p),
             ButtonId::CloseTabAt(_) | ButtonId::Find(_) => {}
@@ -37,7 +44,75 @@ impl App {
     /// Registers and draws the buttons that lie on the panels. The status
     /// bar draws its own (see `status_buttons`); the panels' come with
     /// their panels.
-    pub(super) fn draw_buttons(&self, _f: &mut Frame, _r: &Rects, _hits: &mut HitMap) {}
+    pub(super) fn draw_buttons(&self, f: &mut Frame, r: &Rects, hits: &mut HitMap) {
+        if !self.buttons_on() {
+            return;
+        }
+        let editor = r.editor;
+        for (rect, id) in self.editor_header_hits(editor) {
+            hits.push(
+                rect,
+                Target::Button {
+                    id,
+                    panel: Some(Focus::Editor),
+                },
+            );
+        }
+        if editor.height > 0 {
+            // One `─` stays before the corner.
+            ButtonBar {
+                buttons: &self.editor_buttons(),
+                theme: &self.theme,
+                panel: Some(Focus::Editor),
+            }
+            .draw(
+                f.buffer_mut(),
+                editor.x + 1,
+                editor.bottom() - 1,
+                editor.width.saturating_sub(3),
+                Some(hits),
+            );
+        }
+    }
+
+    /// The buttons on the editor's bottom border (design §6.1).
+    pub(super) fn editor_buttons(&self) -> Vec<Button> {
+        let tab = self.tabs.active();
+        let connected = tab.connection_id.is_some();
+        let in_tx = matches!(
+            tab.shown_tx(),
+            TxState::Open | TxState::Failed | TxState::Unknown
+        );
+        let running = tab.is_busy() || self.ai_busy();
+        let button = |action: Action, msg: Msg, icon, enabled, priority| Button {
+            id: ButtonId::Action(action),
+            label: tr(msg).to_string(),
+            icon,
+            key: self.bindings.key_of(action),
+            enabled,
+            active: false,
+            tone: Tone::Normal,
+            priority,
+        };
+        vec![
+            button(Action::Run, Msg::BtnRun, Some("▶"), true, 1),
+            button(Action::Cancel, Msg::BtnStop, Some("■"), running, 1),
+            button(Action::Explain, Msg::BtnExplain, None, connected, 2),
+            button(
+                Action::ExplainAnalyze,
+                Msg::BtnExplainAnalyze,
+                None,
+                connected,
+                3,
+            ),
+            button(Action::Format, Msg::BtnFormat, None, true, 2),
+            button(Action::Commit, Msg::BtnCommit, None, in_tx, 2),
+            button(Action::Rollback, Msg::BtnRollback, None, in_tx, 2),
+            button(Action::Save, Msg::BtnSave, None, tab.buffer.is_dirty(), 3),
+            button(Action::Find, Msg::BtnFind, Some("⌕"), true, 4),
+            button(Action::Replace, Msg::BtnReplace, None, true, 4),
+        ]
+    }
 
     /// The buttons of the status bar: the panel toggles and fullscreen on
     /// the left, the palette and help on the right.
