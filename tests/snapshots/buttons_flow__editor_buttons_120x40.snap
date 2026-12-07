@@ -1,6 +1,5 @@
 ---
 source: tests/buttons_flow.rs
-assertion_line: 460
 expression: "t.screen_sized(120, 40)"
 ---
 ╭ Arquivos ──────────────╮ [fixture] console-1  × +                                                                     
