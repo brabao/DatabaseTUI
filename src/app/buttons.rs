@@ -7,8 +7,9 @@ use super::layout::{show_panel, BottomTab, Focus, PanelKey, Rects};
 use super::tx::AfterTx;
 use super::{App, Control};
 use crate::db::types::TxState;
+use crate::editor::{FindOption, FindOutcome};
 use crate::i18n::{tr, Msg};
-use crate::ui::button_bar::{Button, ButtonBar, ButtonId, Tone};
+use crate::ui::button_bar::{Button, ButtonBar, ButtonId, FindButton, Tone};
 use crate::ui::hit::{HitMap, Target};
 
 /// The first character of `s` as a `'static` slice (the icon of a panel
@@ -43,9 +44,31 @@ impl App {
                     return self.after_tx(id, AfterTx::CloseTab);
                 }
             }
-            ButtonId::Find(_) => {}
+            ButtonId::Find(b) => self.find_button(b),
         }
         Control::Continue
+    }
+
+    /// Does what a find bar button stands for, as its key would.
+    pub fn find_button(&mut self, b: FindButton) {
+        let tab = self.tabs.active_mut();
+        let Some(find) = tab.find.as_mut() else {
+            return;
+        };
+        let buf = &mut tab.buffer;
+        match b {
+            FindButton::Prev => find.prev(buf),
+            FindButton::Next => find.next(buf),
+            FindButton::Case => find.toggle_option(FindOption::Case, buf),
+            FindButton::Word => find.toggle_option(FindOption::Word, buf),
+            FindButton::Regex => find.toggle_option(FindOption::Regex, buf),
+            FindButton::Replace => find.replace_current(buf),
+            FindButton::ReplaceAll => {
+                let n = find.replace_all(buf);
+                self.apply_find_outcome(FindOutcome::ReplacedAll(n));
+            }
+            FindButton::Close => self.apply_find_outcome(FindOutcome::Close),
+        }
     }
 
     /// Registers and draws the buttons that lie on the panels. The status

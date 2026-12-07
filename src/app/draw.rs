@@ -234,6 +234,7 @@ impl App {
         let dialect = self.dialect_of(self.tabs.active().id);
         let vim_on = self.keymap == Keymap::Vim;
         let vim_shared = &self.vim;
+        let buttons_on = self.buttons_on();
         let tab = self.tabs.active_mut();
         tab.sync_tokens(dialect);
         // The vim command line takes the editor's last line while open,
@@ -319,8 +320,21 @@ impl App {
             f.render_widget(line, area);
         }
         if let (Some(find), Some(bar_area)) = (tab.find.as_ref(), bar_area) {
-            let bar = FindBar { state: find, theme };
+            let bar = FindBar {
+                state: find,
+                theme,
+                buttons: buttons_on,
+            };
             let cursor = bar.cursor(bar_area);
+            for (b, rect) in bar.button_rects(bar_area) {
+                hits.push(
+                    rect,
+                    Target::Button {
+                        id: ButtonId::Find(b),
+                        panel: Some(Focus::Editor),
+                    },
+                );
+            }
             f.render_widget(bar, bar_area);
             if editor_focused {
                 if let Some(pos) = cursor {

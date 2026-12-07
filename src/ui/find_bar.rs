@@ -11,6 +11,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::editor::{FindField, FindState};
 use crate::i18n::{tr, trf, Msg};
+use crate::ui::button_bar::FindButton;
 use crate::ui::Theme;
 
 /// The find bar widget: `Find: {query}  {i}/{n}  [Aa] [W] [.*]`, plus a
@@ -20,10 +21,31 @@ pub struct FindBar<'a> {
     pub state: &'a FindState,
     /// Colors.
     pub theme: &'a Theme,
+    /// Whether the buttons (options, previous/next, close, replace) show.
+    pub buttons: bool,
 }
 
+/// One styled piece of a bar line; a clickable one carries its button.
+type Segment = (String, Style, Option<FindButton>);
+
+/// Previous, next and close, after the option markers.
+const NAV: [(&str, FindButton); 3] = [
+    ("[↑]", FindButton::Prev),
+    ("[↓]", FindButton::Next),
+    ("[×]", FindButton::Close),
+];
+
 /// Option markers: case, whole word, regex.
-const OPTIONS: [&str; 3] = ["[Aa]", "[W]", "[.*]"];
+const OPTIONS: [(&str, FindButton); 3] = [
+    ("[Aa]", FindButton::Case),
+    ("[W]", FindButton::Word),
+    ("[.*]", FindButton::Regex),
+];
+
+/// Width of the previous/next/close group, with its leading space.
+fn nav_width() -> usize {
+    1 + NAV.iter().map(|(l, _)| l.width()).sum::<usize>()
+}
 
 /// The last chars of `s` that fit in `max` cells.
 pub(crate) fn tail_fitting(s: &str, max: usize) -> &str {
@@ -96,8 +118,109 @@ impl FindBar<'_> {
     /// Cells after the query on the first line.
     fn tail_width(&self) -> usize {
         let (status, _) = self.status();
-        let opts: usize = OPTIONS.iter().map(|o| o.width() + 1).sum();
-        2 + status.width() + 2 + opts
+        let opts: usize = OPTIONS.iter().map(|(o, _)| o.width() + 1).sum();
+        let nav = if self.buttons { nav_width() } else { 0 };
+        2 + status.width() + 2 + opts + nav
+    }
+
+    /// The replace buttons' labels, in order.
+    fn replace_labels() -> [(&'static str, FindButton); 2] {
+        [
+            (tr(Msg::BtnReplace), FindButton::Replace),
+            (tr(Msg::BtnReplaceAll), FindButton::ReplaceAll),
+        ]
+    }
+
+    /// Cells the replace line's buttons take, with their leading spaces.
+    fn replace_buttons_width(&self) -> usize {
+        if !self.buttons {
+            return 0;
+        }
+        2 + Self::replace_labels()
+            .iter()
+            .map(|(l, _)| l.width() + 2)
+            .sum::<usize>()
+    }
+
+    /// The pieces of line `row` (0: find, 1: replace), as drawn in `area`.
+    fn segments(&self, area: Rect, row: u16) -> Vec<Segment> {
+        let t = self.theme;
+        let st = self.state;
+        let q = &st.query;
+        let plain = Style::default();
+        let mut segs: Vec<Segment> = Vec::new();
+        if row == 0 {
+            let prefix = self.prefix(Msg::FindLabel);
+            let query = self.visible(&q.pattern, area, self.tail_width(), prefix.width());
+            let (status, status_style) = self.status();
+            segs.push((prefix, self.label_style(FindField::Query), None));
+            segs.push((query.to_string(), plain, None));
+            segs.push(("  ".into(), plain, None));
+            segs.push((status, status_style, None));
+            segs.push((" ".into(), plain, None));
+            for (on, (label, button)) in [q.case_sensitive, q.whole_word, q.regex]
+                .into_iter()
+                .zip(OPTIONS)
+            {
+                let style = if on {
+                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(t.dim)
+                };
+                segs.push((" ".into(), plain, None));
+                segs.push((label.into(), style, self.buttons.then_some(button)));
+            }
+            if self.buttons {
+                segs.push((" ".into(), plain, None));
+                let style = Style::default().fg(t.accent);
+                for (label, button) in NAV {
+                    segs.push((label.into(), style, Some(button)));
+                }
+            }
+        } else {
+            let prefix = self.prefix(Msg::ReplaceLabel);
+            let reserve = self.replace_buttons_width();
+            let text = self.visible(&st.replace, area, reserve, prefix.width());
+            segs.push((prefix, self.label_style(FindField::Replace), None));
+            segs.push((text.to_string(), plain, None));
+            if self.buttons {
+                segs.push(("  ".into(), plain, None));
+                for (label, button) in Self::replace_labels() {
+                    let style = Style::default().fg(t.accent);
+                    segs.push((format!("[{label}]"), style, Some(button)));
+                }
+            }
+        }
+        segs
+    }
+
+    /// Where each button is drawn in `area` (none without buttons).
+    pub fn button_rects(&self, area: Rect) -> Vec<(FindButton, Rect)> {
+        let mut out = Vec::new();
+        if !self.buttons {
+            return out;
+        }
+        let rows = if self.state.replace_mode { 2 } else { 1 };
+        for row in 0..rows.min(area.height) {
+            let mut x = 0usize;
+            for (text, _, button) in self.segments(area, row) {
+                let w = text.width();
+                if let Some(b) = button {
+                    let right = (x + w).min(usize::from(area.width));
+                    if x < right {
+                        let rect = Rect::new(
+                            area.x + u16::try_from(x).unwrap_or(0),
+                            area.y + row,
+                            u16::try_from(right - x).unwrap_or(0),
+                            1,
+                        );
+                        out.push((b, rect));
+                    }
+                }
+                x += w;
+            }
+        }
+        out
     }
 
     /// The visible part of a field's text in `area`, after its prefix.
@@ -111,7 +234,12 @@ impl FindBar<'_> {
     pub fn cursor(&self, area: Rect) -> Option<(u16, u16)> {
         let st = self.state;
         let (row, label, text, reserve) = match st.field {
-            FindField::Replace if st.replace_mode => (1, Msg::ReplaceLabel, &st.replace, 0),
+            FindField::Replace if st.replace_mode => (
+                1,
+                Msg::ReplaceLabel,
+                &st.replace,
+                self.replace_buttons_width(),
+            ),
             _ => (0, Msg::FindLabel, &st.query.pattern, self.tail_width()),
         };
         if row >= area.height {
@@ -143,39 +271,13 @@ impl Widget for FindBar<'_> {
         let st = self.state;
         buf.set_style(area, Style::default().fg(t.text).bg(t.cursor_line_bg));
 
-        let prefix = self.prefix(Msg::FindLabel);
-        let query = self.visible(&st.query.pattern, area, self.tail_width(), prefix.width());
-        let (status, status_style) = self.status();
-        let q = &st.query;
-        let mut spans = vec![
-            Span::styled(prefix, self.label_style(FindField::Query)),
-            Span::raw(query.to_string()),
-            Span::raw("  "),
-            Span::styled(status, status_style),
-            Span::raw(" "),
-        ];
-        for (on, label) in [q.case_sensitive, q.whole_word, q.regex]
-            .into_iter()
-            .zip(OPTIONS)
-        {
-            let style = if on {
-                Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(t.dim)
-            };
-            spans.push(Span::raw(" "));
-            spans.push(Span::styled(label, style));
-        }
-        buf.set_line(area.x, area.y, &Line::from(spans), area.width);
-
-        if st.replace_mode && area.height > 1 {
-            let prefix = self.prefix(Msg::ReplaceLabel);
-            let text = self.visible(&st.replace, area, 0, prefix.width());
-            let line = Line::from(vec![
-                Span::styled(prefix, self.label_style(FindField::Replace)),
-                Span::raw(text.to_string()),
-            ]);
-            buf.set_line(area.x, area.y + 1, &line, area.width);
+        for row in 0..Self::height(st).min(area.height) {
+            let spans: Vec<Span> = self
+                .segments(area, row)
+                .into_iter()
+                .map(|(text, style, _)| Span::styled(text, style))
+                .collect();
+            buf.set_line(area.x, area.y + row, &Line::from(spans), area.width);
         }
     }
 }
@@ -193,10 +295,87 @@ mod tests {
         let bar = FindBar {
             state: st,
             theme: &theme,
+            buttons: false,
         };
         let cursor = bar.cursor(area);
         bar.render(area, &mut buf);
         (buf, cursor)
+    }
+
+    fn draw_buttons(st: &FindState, w: u16, h: u16) -> (Buffer, Vec<(FindButton, Rect)>) {
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, w, h);
+        let mut buf = Buffer::empty(area);
+        let bar = FindBar {
+            state: st,
+            theme: &theme,
+            buttons: true,
+        };
+        let rects = bar.button_rects(area);
+        bar.render(area, &mut buf);
+        (buf, rects)
+    }
+
+    fn cells(buf: &Buffer, r: Rect) -> String {
+        (r.x..r.right()).map(|x| buf[(x, r.y)].symbol()).collect()
+    }
+
+    #[test]
+    fn buttons_are_drawn_and_registered() {
+        init(Locale::PtBr);
+        let mut text = TextBuffer::from_text("ab ab ab");
+        let mut st = FindState::new(true, "ab");
+        st.next(&mut text);
+        let (buf, rects) = draw_buttons(&st, 80, 2);
+        let l0 = row(&buf, 0);
+        let l1 = row(&buf, 1);
+        assert!(l0.contains("1/3  [Aa] [W] [.*] [↑][↓][×]"), "{l0:?}");
+        assert!(
+            l1.trim_end().ends_with("[Substituir][Substituir tudo]"),
+            "{l1:?}"
+        );
+        let want = [
+            (FindButton::Case, "[Aa]"),
+            (FindButton::Word, "[W]"),
+            (FindButton::Regex, "[.*]"),
+            (FindButton::Prev, "[↑]"),
+            (FindButton::Next, "[↓]"),
+            (FindButton::Close, "[×]"),
+            (FindButton::Replace, "[Substituir]"),
+            (FindButton::ReplaceAll, "[Substituir tudo]"),
+        ];
+        assert_eq!(rects.len(), want.len());
+        for ((b, text), (rb, r)) in want.iter().zip(&rects) {
+            assert_eq!(b, rb);
+            assert_eq!(&cells(&buf, *r), text);
+        }
+    }
+
+    #[test]
+    fn without_buttons_the_bar_is_unchanged() {
+        init(Locale::PtBr);
+        let st = FindState::new(true, "ab");
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 80, 2);
+        let bar = FindBar {
+            state: &st,
+            theme: &theme,
+            buttons: false,
+        };
+        assert!(bar.button_rects(area).is_empty());
+        let (buf, _) = draw(&st, 80, 2);
+        assert!(!row(&buf, 0).contains('↑'));
+        assert!(!row(&buf, 1).contains('['));
+    }
+
+    #[test]
+    fn narrow_bars_with_buttons_are_safe() {
+        init(Locale::PtBr);
+        let st = FindState::new(true, &"x".repeat(100));
+        for (w, h) in [(0, 0), (1, 1), (5, 2), (20, 2), (40, 1), (60, 2)] {
+            let (_, rects) = draw_buttons(&st, w, h);
+            assert!(rects.iter().all(|(_, r)| r.right() <= w));
+        }
     }
 
     fn row(buf: &Buffer, y: u16) -> String {

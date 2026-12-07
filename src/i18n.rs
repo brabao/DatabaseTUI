@@ -1031,6 +1031,8 @@ pub enum Msg {
     BtnFind,
     /// Button: open the find bar with replace.
     BtnReplace,
+    /// Button: replace every match.
+    BtnReplaceAll,
     /// Button (and editor header when the tab has no connection): choose
     /// the tab's connection.
     BtnChooseConnection,
@@ -2550,6 +2552,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::BtnFind) => "Buscar",
         (Locale::En, Msg::BtnReplace) => "Replace",
         (Locale::PtBr, Msg::BtnReplace) => "Substituir",
+        (Locale::En, Msg::BtnReplaceAll) => "Replace all",
+        (Locale::PtBr, Msg::BtnReplaceAll) => "Substituir tudo",
         (Locale::En, Msg::BtnChooseConnection) => "Choose connection",
         (Locale::PtBr, Msg::BtnChooseConnection) => "Escolher conexão",
         (Locale::En, Msg::KeyCommit) => "Commit",

@@ -1353,9 +1353,20 @@ impl App {
         let Some(find) = tab.find.as_mut() else {
             return false;
         };
-        match find.handle_key(k, &mut tab.buffer) {
-            FindOutcome::NotHandled => return false,
-            FindOutcome::Handled => {}
+        let outcome = find.handle_key(k, &mut tab.buffer);
+        if matches!(outcome, FindOutcome::NotHandled) {
+            return false;
+        }
+        self.apply_find_outcome(outcome);
+        true
+    }
+
+    /// What the active tab's find bar asked for: closing, the replaced
+    /// count, the clipboard.
+    fn apply_find_outcome(&mut self, outcome: FindOutcome) {
+        let tab = self.tabs.active_mut();
+        match outcome {
+            FindOutcome::NotHandled | FindOutcome::Handled => {}
             FindOutcome::Close => tab.find = None,
             FindOutcome::ReplacedAll(n) => {
                 self.set_status(trf(Msg::ReplacedCount, &[("n", &n)]), MessageLevel::Info);
@@ -1375,7 +1386,6 @@ impl App {
                 }
             }
         }
-        true
     }
 
     /// Text lines visible in the editor (at least one): its height without

@@ -484,3 +484,86 @@ fn x_on_a_dirty_tab_asks() {
     assert!(matches!(t.app.modal(), Some(Modal::Confirm { .. })));
     assert_eq!(t.app.tabs().len(), 1);
 }
+
+/// A replace-capable find bar over "ab ab ab", with `ab` typed.
+fn find_open(t: &mut TestApp, ctrl: char) {
+    t.type_str("ab ab ab");
+    t.key(KeyCode::Char(ctrl), KeyModifiers::CONTROL);
+    t.type_str("ab");
+}
+
+fn click_on(t: &mut TestApp, needle: &str) {
+    let (x, y) = t.find_on_screen(needle);
+    t.click(x, y);
+}
+
+#[test]
+fn find_next_button() {
+    let mut t = TestApp::with_buttons();
+    find_open(&mut t, 'f');
+    assert!(t.screen().contains("1/3"), "{}", t.screen());
+    click_on(&mut t, "[↓]");
+    assert!(t.screen().contains("2/3"), "{}", t.screen());
+    click_on(&mut t, "[↑]");
+    assert!(t.screen().contains("1/3"), "{}", t.screen());
+}
+
+#[test]
+fn find_case_button() {
+    let mut t = TestApp::with_buttons();
+    find_open(&mut t, 'f');
+    assert!(
+        !t.app
+            .tabs()
+            .active()
+            .find
+            .as_ref()
+            .unwrap()
+            .query
+            .case_sensitive
+    );
+    click_on(&mut t, "[Aa]");
+    assert!(
+        t.app
+            .tabs()
+            .active()
+            .find
+            .as_ref()
+            .unwrap()
+            .query
+            .case_sensitive
+    );
+}
+
+#[test]
+fn find_close_button() {
+    let mut t = TestApp::with_buttons();
+    find_open(&mut t, 'f');
+    click_on(&mut t, "[×]");
+    assert!(t.app.tabs().active().find.is_none());
+}
+
+#[test]
+fn replace_buttons() {
+    let mut t = TestApp::with_buttons();
+    find_open(&mut t, 'h');
+    t.plain(KeyCode::Tab);
+    t.type_str("x");
+    click_on(&mut t, &format!("[{}]", tr(Msg::BtnReplaceAll)));
+    assert_eq!(t.app.tabs().active().buffer.text(), "x x x");
+    let n = tr(Msg::ReplacedCount).replace("{n}", "3");
+    assert_eq!(
+        t.app.status_message(),
+        Some((n.as_str(), MessageLevel::Info))
+    );
+}
+
+#[test]
+fn replace_button_replaces_one() {
+    let mut t = TestApp::with_buttons();
+    find_open(&mut t, 'h');
+    t.plain(KeyCode::Tab);
+    t.type_str("x");
+    click_on(&mut t, &format!("[{}]", tr(Msg::BtnReplace)));
+    assert_eq!(t.app.tabs().active().buffer.text(), "x ab ab");
+}
