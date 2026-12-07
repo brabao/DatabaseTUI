@@ -1,5 +1,6 @@
 //! Clickable buttons: what a press does and the buttons of the status bar.
 
+use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::Frame;
 
@@ -11,13 +12,15 @@ use crate::ai::conversation::{Conversation, Item};
 use crate::ai::guard::AgentMode;
 use crate::db::types::TxState;
 use crate::editor::{FindOption, FindOutcome};
-use crate::i18n::{tr, Msg};
+use crate::i18n::{tr, trf, Msg};
 use crate::output::{OutputFilter, RunStatus};
 use crate::result::clamp_range;
 use crate::ui::ai_panel::AiBlocker;
-use crate::ui::button_bar::{Button, ButtonBar, ButtonId, FindButton, Tone};
+use crate::ui::button_bar::{Button, ButtonId, FindButton, Tone};
 use crate::ui::db_tree::NodeKey;
 use crate::ui::hit::{HitMap, Target};
+use crate::ui::icon_bar::{IconBar, IconButton};
+use crate::ui::icons::Icon;
 
 /// The first character of `s` as a `'static` slice (the icon of a panel
 /// button); `s` itself is `'static` because it comes from the message table.
@@ -25,9 +28,20 @@ fn initial(s: &'static str) -> &'static str {
     s.chars().next().map_or("", |c| &s[..c.len_utf8()])
 }
 
+/// Where a bar sits on a panel's top border.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarAt {
+    /// After a title (or header) this many columns wide, one `─` between.
+    AfterTitle(u16),
+    /// At the start of the border, right after `╭ ` (the dock).
+    Start,
+    /// At the end, right before ` ╮` (the side panels).
+    End,
+}
+
 /// The shared empty-state rule: with nothing in the panel to select, the
-/// disabled buttons go, so the others have room for their full labels.
-fn without_disabled_when_empty(mut buttons: Vec<Button>, has_items: bool) -> Vec<Button> {
+/// disabled buttons go.
+fn without_disabled_when_empty(mut buttons: Vec<IconButton>, has_items: bool) -> Vec<IconButton> {
     if !has_items {
         buttons.retain(|b| b.enabled);
     }
@@ -92,9 +106,8 @@ impl App {
         }
     }
 
-    /// Registers and draws the buttons that lie on the panels. The status
-    /// bar draws its own (see `status_buttons`); the panels' come with
-    /// their panels.
+    /// Registers and draws the buttons that lie on the panels' top borders.
+    /// The status bar draws its own (see `status_buttons`).
     pub(super) fn draw_buttons(&self, f: &mut Frame, r: &Rects, hits: &mut HitMap) {
         if !self.buttons_on() {
             return;
@@ -110,57 +123,104 @@ impl App {
             );
         }
         if editor.height > 0 {
-            self.draw_bar(f, editor, &self.editor_buttons(), Focus::Editor, hits);
+            let at = BarAt::AfterTitle(self.editor_header_width());
+            self.draw_bar(f, editor, &self.editor_buttons(), Focus::Editor, hits, at);
         }
         if let Some(rect) = r.files.filter(|r| r.height >= 3) {
-            self.draw_bar(f, rect, &self.files_buttons(), Focus::Files, hits);
+            self.draw_bar(f, rect, &self.files_buttons(), Focus::Files, hits, BarAt::End);
         }
         if let Some(rect) = r.databases.filter(|r| r.height >= 3) {
-            self.draw_bar(f, rect, &self.databases_buttons(), Focus::Databases, hits);
+            let b = self.databases_buttons();
+            self.draw_bar(f, rect, &b, Focus::Databases, hits, BarAt::End);
         }
         if let (Some(rect), Some(which)) = (r.bottom.filter(|r| r.height >= 3), self.vis.bottom) {
-            self.draw_bar(f, rect, &self.dock_buttons(which), Focus::Bottom, hits);
+            let b = self.dock_buttons(which);
+            self.draw_bar(f, rect, &b, Focus::Bottom, hits, BarAt::Start);
         }
     }
 
-    /// Draws `buttons` on the bottom border of `rect` (one `─` stays before
-    /// the corner and one after the last button) and registers them.
+    /// Draws `buttons` on the top border of `rect`, where `at` says, with a
+    /// space on each side, in the run of `─` the border has free there (it
+    /// stops at a title or the dock's tab names), and registers them.
     fn draw_bar(
         &self,
         f: &mut Frame,
         rect: Rect,
-        buttons: &[Button],
+        buttons: &[IconButton],
         panel: Focus,
         hits: &mut HitMap,
+        at: BarAt,
     ) {
-        ButtonBar {
+        if buttons.is_empty() || rect.width < 4 {
+            return;
+        }
+        let y = rect.y;
+        let corner = rect.right() - 1;
+        let buf = f.buffer_mut();
+        let dash = |buf: &Buffer, x: u16| buf[(x, y)].symbol() == "─";
+        // The free run [lo, hi) of the border and the dashes kept at its
+        // ends: one after a title, one before the dock's tab names.
+        let (lo, hi, lead, trail) = match at {
+            BarAt::Start => {
+                let lo = rect.x + 1;
+                let hi = (lo..corner).find(|&x| !dash(buf, x)).unwrap_or(corner);
+                (lo, hi, 0, u16::from(hi < corner))
+            }
+            BarAt::AfterTitle(w) => {
+                let lo = (rect.x + 1).saturating_add(w).min(corner);
+                let hi = (lo..corner).find(|&x| !dash(buf, x)).unwrap_or(corner);
+                (lo, hi, 1, 1)
+            }
+            BarAt::End => {
+                let lo = (rect.x + 1..corner)
+                    .rev()
+                    .find(|&x| !dash(buf, x))
+                    .map_or(rect.x + 1, |x| x + 1);
+                (lo, corner, u16::from(lo > rect.x + 1), 0)
+            }
+        };
+        let room = hi.saturating_sub(lo).saturating_sub(lead + trail + 2);
+        let bar = IconBar {
             buttons,
             theme: &self.theme,
             panel: Some(panel),
+            set: self.icons,
+            hovered: None,
+        };
+        let width = bar.rects(0, y, room).last().map_or(0, |(_, r)| r.right());
+        if width == 0 {
+            return;
         }
-        .draw(
-            f.buffer_mut(),
-            rect.x + 1,
-            rect.bottom() - 1,
-            rect.width.saturating_sub(3),
-            Some(hits),
-        );
+        let x = match at {
+            BarAt::End => hi - 1 - width,
+            BarAt::Start | BarAt::AfterTitle(_) => lo + lead + 1,
+        };
+        let border = buf[(x - 1, y)].style();
+        buf.set_string(x - 1, y, " ", border);
+        buf.set_string(x + width, y, " ", border);
+        bar.draw(buf, x, y, room, Some(hits));
     }
 
-    /// A button of a side panel: `action` with its effective key.
-    fn panel_button(
+    /// An icon button for `action`, with its effective key, its name
+    /// (`name`) and its tooltip (`tip`).
+    #[allow(clippy::too_many_arguments)]
+    fn icon_button(
         &self,
         action: Action,
-        msg: Msg,
-        icon: &'static str,
+        icon: Icon,
+        name: Msg,
+        tip: Msg,
+        group: u8,
         enabled: bool,
         priority: u8,
-    ) -> Button {
-        Button {
+    ) -> IconButton {
+        IconButton {
             id: ButtonId::Action(action),
-            label: tr(msg).to_string(),
-            icon: Some(icon),
+            icon,
+            label: tr(name).to_string(),
             key: self.bindings.key_of(action),
+            description: tr(tip).to_string(),
+            group,
             enabled,
             active: false,
             tone: if action == Action::FilesDelete || action == Action::DbDeleteConnection {
@@ -172,45 +232,44 @@ impl App {
         }
     }
 
-    /// The buttons on the Files panel's bottom border (design §6.3). With
+    /// The buttons on the Files panel's top border (design §7.3). With
     /// nothing selectable the disabled ones are left out.
-    pub(super) fn files_buttons(&self) -> Vec<Button> {
+    pub(super) fn files_buttons(&self) -> Vec<IconButton> {
         let selected = self.files.rename_target().is_some();
-        let b = |a, m, i, e, p| self.panel_button(a, m, i, e, p);
+        let b = |a, i, n, t, e, p| self.icon_button(a, i, n, t, 1, e, p);
         let all = vec![
-            b(Action::FilesNewFile, Msg::BtnNewFile, "+", true, 1),
-            b(Action::FilesNewFolder, Msg::BtnNewFolder, "+/", true, 2),
-            b(Action::FilesRename, Msg::BtnRename, "✎", selected, 2),
-            b(Action::FilesDelete, Msg::BtnDelete, "✗", selected, 2),
-            b(Action::TreeFilter, Msg::BtnFilter, "⌕", true, 4),
+            b(Action::FilesNewFile, Icon::NewFile, Msg::BtnNewFile, Msg::TipNewFile, true, 1),
+            b(Action::FilesNewFolder, Icon::NewFolder, Msg::BtnNewFolder, Msg::TipNewFolder, true, 2),
+            b(Action::FilesRename, Icon::Rename, Msg::BtnRename, Msg::TipRename, selected, 2),
+            b(Action::FilesDelete, Icon::Delete, Msg::BtnDelete, Msg::TipDelete, selected, 2),
+            b(Action::TreeFilter, Icon::Filter, Msg::BtnFilter, Msg::TipFilterTree, true, 4),
         ];
         without_disabled_when_empty(all, !self.files.entries.is_empty())
     }
 
-    /// The buttons on the Databases panel's bottom border (design §6.3).
+    /// The buttons on the Databases panel's top border (design §7.3).
     /// With an empty tree the disabled ones are left out.
-    pub(super) fn databases_buttons(&self) -> Vec<Button> {
+    pub(super) fn databases_buttons(&self) -> Vec<IconButton> {
         let sel = self.tree.selection(&self.cache);
         let conn = matches!(sel.key, Some(NodeKey::Conn(_)));
         // Like `tree_command`: reload acts on any selected row.
         let reload = sel.meta.is_some();
         let has_rows = sel.rows > 0;
-        let b = |a, m, i, e, p| self.panel_button(a, m, i, e, p);
+        let b = |a, i, n, t, e, p| self.icon_button(a, i, n, t, 1, e, p);
         let all = vec![
-            b(Action::DbNewConnection, Msg::BtnNewConnection, "+", true, 1),
-            b(Action::DbEditConnection, Msg::BtnEdit, "✎", conn, 2),
-            b(Action::DbDeleteConnection, Msg::BtnDelete, "✗", conn, 2),
-            b(Action::DbReload, Msg::BtnReload, "↻", reload, 2),
-            // Nothing to filter in an empty tree: it goes with the other
-            // disabled buttons, leaving room for "New connection".
-            b(Action::TreeFilter, Msg::BtnFilter, "⌕", has_rows, 4),
+            b(Action::DbNewConnection, Icon::NewConnection, Msg::BtnNewConnection, Msg::TipNewConnection, true, 1),
+            b(Action::DbEditConnection, Icon::EditConnection, Msg::BtnEdit, Msg::TipEditConnection, conn, 2),
+            b(Action::DbDeleteConnection, Icon::DeleteConnection, Msg::BtnDelete, Msg::TipDeleteConnection, conn, 2),
+            b(Action::DbReload, Icon::Reload, Msg::BtnReload, Msg::TipReload, reload, 2),
+            // Nothing to filter in an empty tree.
+            b(Action::TreeFilter, Icon::Filter, Msg::BtnFilter, Msg::TipFilterTree, has_rows, 4),
         ];
         without_disabled_when_empty(all, has_rows)
     }
 
-    /// The buttons on the bottom dock's bottom border for tab `which`
-    /// (design §6.4).
-    pub fn dock_buttons(&self, which: BottomTab) -> Vec<Button> {
+    /// The buttons on the bottom dock's top border for tab `which`
+    /// (design §7.4 to §7.6).
+    pub fn dock_buttons(&self, which: BottomTab) -> Vec<IconButton> {
         match which {
             BottomTab::Result => self.result_buttons(),
             BottomTab::Output => self.output_buttons(),
@@ -218,51 +277,30 @@ impl App {
         }
     }
 
-    /// A dock button: `action` with its effective key.
-    fn dock_button(
-        &self,
-        action: Action,
-        label: &str,
-        icon: Option<&'static str>,
-        enabled: bool,
-        priority: u8,
-    ) -> Button {
-        Button {
-            id: ButtonId::Action(action),
-            label: label.to_string(),
-            icon,
-            key: self.bindings.key_of(action),
-            enabled,
-            active: false,
-            tone: Tone::Normal,
-            priority,
-        }
-    }
-
     /// The Result tab's buttons: the empty state's Run, or those of the
     /// grid or the plan shown.
-    fn result_buttons(&self) -> Vec<Button> {
+    fn result_buttons(&self) -> Vec<IconButton> {
+        let b = |a, i, n, t, g, e, p| self.icon_button(a, i, n, t, g, e, p);
         let results = &self.tabs.active().results;
         let Some(tab) = results.active() else {
-            return vec![self.dock_button(Action::Run, tr(Msg::BtnRun), Some("▶"), true, 1)];
+            return vec![b(Action::Run, Icon::Run, Msg::BtnRun, Msg::TipRun, 1, true, 1)];
         };
-        let b = |a, m, i, e, p| self.dock_button(a, tr(m), i, e, p);
         // The arrows between results are there only when there are several.
         let mut buttons = Vec::new();
         if results.len() > 1 {
-            buttons.push(b(Action::PrevResultTab, Msg::BtnPrev, Some("◂"), true, 1));
-            buttons.push(b(Action::NextResultTab, Msg::BtnNext, Some("▸"), true, 1));
+            buttons.push(b(Action::PrevResultTab, Icon::PrevResult, Msg::BtnPrev, Msg::TipPrevResult, 0, true, 1));
+            buttons.push(b(Action::NextResultTab, Icon::NextResult, Msg::BtnNext, Msg::TipNextResult, 0, true, 1));
         }
         if let Some(plan) = tab.plan.as_deref() {
-            let mut raw = b(Action::PlanRaw, Msg::BtnTreeText, None, true, 1);
+            let mut raw = b(Action::PlanRaw, Icon::PlanRaw, Msg::BtnTreeText, Msg::TipPlanRaw, 1, true, 1);
             raw.active = plan.raw;
             buttons.push(raw);
             // Details still opens the node under the cursor in the raw
             // text; folding is a tree thing (`PlanTab::toggle`).
             let node = plan.selected().is_some();
-            buttons.push(b(Action::PlanDetails, Msg::BtnDetails, None, node, 2));
-            buttons.push(b(Action::PlanToggle, Msg::BtnExpand, None, !plan.raw, 3));
-            buttons.push(b(Action::PlanCopyRaw, Msg::BtnCopyPlan, None, true, 2));
+            buttons.push(b(Action::PlanDetails, Icon::Details, Msg::BtnDetails, Msg::TipPlanDetails, 2, node, 2));
+            buttons.push(b(Action::PlanToggle, Icon::Expand, Msg::BtnExpand, Msg::TipPlanExpand, 2, !plan.raw, 3));
+            buttons.push(b(Action::PlanCopyRaw, Icon::Copy, Msg::BtnCopyPlan, Msg::TipCopyPlan, 3, true, 2));
             return buttons;
         }
         let rs = &tab.rs;
@@ -273,44 +311,36 @@ impl App {
                 .rows()
                 .get(tab.grid.row)
                 .is_some_and(|row| tab.grid.col < row.len());
+        let rows = ok && rs.row_count() > 0;
         let mut grid = vec![
-            b(Action::CopySelection, Msg::BtnCopy, None, selected, 1),
-            b(
-                Action::ExportResult,
-                Msg::BtnExport,
-                None,
-                ok && !rs.columns().is_empty(),
-                2,
-            ),
-            b(Action::ResultSearch, Msg::BtnFind, Some("⌕"), true, 2),
+            b(Action::CopySelection, Icon::Copy, Msg::BtnCopy, Msg::TipCopy, 1, selected, 1),
+            b(Action::CopyAs, Icon::CopyAs, Msg::BtnCopyAs, Msg::TipCopyAs, 1, rows, 3),
+            b(Action::ResultSearch, Icon::Search, Msg::BtnFind, Msg::TipSearchResult, 2, true, 2),
         ];
         // Match arrows only while there is a search to step through.
         if tab.search.as_ref().is_some_and(|s| !s.text.is_empty()) {
-            grid.push(b(Action::ResultPrevMatch, Msg::BtnPrev, Some("↑"), true, 2));
-            grid.push(b(Action::ResultNextMatch, Msg::BtnNext, Some("↓"), true, 2));
+            grid.push(b(Action::ResultPrevMatch, Icon::PrevMatch, Msg::BtnPrev, Msg::TipPrevMatch, 2, true, 2));
+            grid.push(b(Action::ResultNextMatch, Icon::NextMatch, Msg::BtnNext, Msg::TipNextMatch, 2, true, 2));
         }
-        grid.push(b(
-            Action::CopyAs,
-            Msg::BtnCopyAs,
-            None,
-            ok && rs.row_count() > 0,
-            3,
-        ));
-        grid.push(b(Action::ViewCell, Msg::BtnViewValue, None, cell, 3));
-        grid.push(b(Action::ResultSelectAll, Msg::BtnSelectAll, None, true, 4));
+        grid.push(b(Action::ViewCell, Icon::ViewValue, Msg::BtnViewValue, Msg::TipViewValue, 3, cell, 3));
+        grid.push(b(Action::ResultSelectAll, Icon::SelectAll, Msg::BtnSelectAll, Msg::TipSelectAll, 3, true, 4));
+        let export = ok && !rs.columns().is_empty();
+        grid.push(b(Action::ExportResult, Icon::Export, Msg::BtnExport, Msg::TipExport, 4, export, 2));
         buttons.extend(without_disabled_when_empty(grid, rs.row_count() > 0));
         buttons
     }
 
-    /// The Output tab's buttons: the filter (labelled with its current
-    /// value) and what acts on the selected entry.
-    fn output_buttons(&self) -> Vec<Button> {
-        let (label, active) = match self.output.filter {
+    /// The Output tab's buttons: the filter (its value in the tooltip) and
+    /// what acts on the selected entry.
+    fn output_buttons(&self) -> Vec<IconButton> {
+        let (value, active) = match self.output.filter {
             OutputFilter::All => (tr(Msg::BtnFilterAll), false),
             OutputFilter::Tab(_) => (tr(Msg::OutputFilterTab), true),
             OutputFilter::Connection(_) => (tr(Msg::OutputFilterConnection), true),
         };
-        let mut filter = self.dock_button(Action::OutputFilter, label, Some("⌕"), true, 2);
+        let b = |a, i, n, t, g, e, p| self.icon_button(a, i, n, t, g, e, p);
+        let mut filter = b(Action::OutputFilter, Icon::OutputFilter, Msg::BtnFilter, Msg::TipOutputFilter, 1, true, 2);
+        filter.description = trf(Msg::TipOutputFilter, &[("filter", &value)]);
         filter.active = active;
         let visible = self.output.visible();
         let entry = visible.get(self.output.selected);
@@ -318,96 +348,77 @@ impl App {
         // reopen or jump to.
         let sql = entry.is_some_and(|e| e.status != RunStatus::Warning);
         let entry = entry.is_some();
-        let b = |a, m, e, p| self.dock_button(a, tr(m), None, e, p);
         let all = vec![
             filter,
-            b(Action::OutputSearch, Msg::BtnFind, true, 2),
-            b(Action::OutputGoToError, Msg::BtnGoToError, sql, 2),
-            b(Action::OutputReopen, Msg::BtnOpenInConsole, sql, 3),
-            b(Action::OutputViewSql, Msg::BtnViewSql, entry, 3),
-            b(Action::OutputCopySql, Msg::BtnCopySql, entry, 4),
+            b(Action::OutputSearch, Icon::Search, Msg::BtnFind, Msg::TipOutputSearch, 1, true, 2),
+            b(Action::OutputGoToError, Icon::GoToError, Msg::BtnGoToError, Msg::TipGoToError, 2, sql, 2),
+            b(Action::OutputReopen, Icon::OpenInConsole, Msg::BtnOpenInConsole, Msg::TipOpenInConsole, 3, sql, 3),
+            b(Action::OutputViewSql, Icon::ViewValue, Msg::BtnViewSql, Msg::TipViewSql, 3, entry, 3),
+            b(Action::OutputCopySql, Icon::Copy, Msg::BtnCopySql, Msg::TipCopySql, 3, entry, 4),
         ];
         without_disabled_when_empty(all, !visible.is_empty())
     }
 
     /// The AI tab's buttons: only the way past a blocker while there is
     /// one, else the conversation's controls.
-    fn ai_buttons(&self) -> Vec<Button> {
+    fn ai_buttons(&self) -> Vec<IconButton> {
+        let b = |a, i, n, t, g, e, p| self.icon_button(a, i, n, t, g, e, p);
         match self.ai_blocker() {
             Some(AiBlocker::NoConnection { .. }) => {
-                return vec![self.dock_button(
+                return vec![b(
                     Action::ChooseConnection,
-                    tr(Msg::BtnChooseConnection),
-                    None,
+                    Icon::ChooseConnection,
+                    Msg::BtnChooseConnection,
+                    Msg::TipChooseConnection,
+                    1,
                     true,
                     1,
                 )];
             }
             Some(AiBlocker::NoKey) => {
-                return vec![self.dock_button(Action::AiSetKey, tr(Msg::BtnSetKey), None, true, 1)];
+                return vec![b(Action::AiSetKey, Icon::ApiKey, Msg::BtnSetKey, Msg::TipApiKey, 1, true, 1)];
             }
             _ => {}
         }
         let conv = self.ai_conversation();
         let free = conv.is_some_and(|c| c.mode == AgentMode::Free);
-        let mode_label = tr(if free {
-            Msg::AiModeFree
-        } else {
-            Msg::AiModeReadOnly
-        });
         let call = conv.and_then(Conversation::selected_call);
         let has_calls = conv.is_some_and(|c| c.items.iter().any(|i| matches!(i, Item::Call(_))));
         let sql_call = call.is_some_and(|c| c.is_sql);
-        let b = |a, m, i, e, p| self.dock_button(a, tr(m), i, e, p);
-        let mut mode = self.dock_button(Action::AiToggleMode, mode_label, None, true, 2);
+        let mut mode = if free {
+            b(Action::AiToggleMode, Icon::ModeFree, Msg::AiModeFree, Msg::TipModeFree, 2, true, 2)
+        } else {
+            b(Action::AiToggleMode, Icon::ModeReadOnly, Msg::AiModeReadOnly, Msg::TipModeReadOnly, 2, true, 2)
+        };
         mode.active = free;
         let mut buttons = vec![
-            b(
-                Action::AiSend,
-                Msg::BtnSend,
-                None,
-                self.ai_has_question(),
-                1,
-            ),
-            b(Action::Cancel, Msg::BtnStop, Some("■"), self.ai_busy(), 1),
-            b(
-                Action::AiNewConversation,
-                Msg::BtnNewConversation,
-                None,
-                true,
-                3,
-            ),
+            b(Action::AiSend, Icon::Send, Msg::BtnSend, Msg::TipAiSend, 1, self.ai_has_question(), 1),
+            b(Action::Cancel, Icon::Stop, Msg::BtnStop, Msg::TipAiStop, 1, self.ai_busy(), 1),
+            b(Action::AiNewConversation, Icon::NewConversation, Msg::BtnNewConversation, Msg::TipNewConversation, 2, true, 3),
             mode,
         ];
         // The agent's transaction (Free mode): Commit and Rollback act on it,
         // as F7 and F8 do with the AI tab focused.
         if self.ai_tx_open(self.tabs.active().id) {
-            buttons.push(b(Action::Commit, Msg::BtnCommit, None, true, 1));
-            buttons.push(b(Action::Rollback, Msg::BtnRollback, None, true, 1));
+            let mut commit = b(Action::Commit, Icon::Commit, Msg::BtnCommit, Msg::TipCommit, 3, true, 1);
+            commit.tone = Tone::Ok;
+            let mut rollback = b(Action::Rollback, Icon::Rollback, Msg::BtnRollback, Msg::TipRollback, 3, true, 1);
+            rollback.tone = Tone::Warning;
+            buttons.push(commit);
+            buttons.push(rollback);
         }
-        buttons.push(b(Action::AiSetKey, Msg::BtnApiKey, None, true, 4));
         if has_calls {
-            buttons.push(b(
-                Action::AiExpandCall,
-                Msg::BtnExpand,
-                None,
-                call.is_some(),
-                3,
-            ));
-            buttons.push(b(Action::AiCopySql, Msg::BtnCopySql, None, sql_call, 4));
-            buttons.push(b(
-                Action::AiOpenInConsole,
-                Msg::BtnOpenInConsole,
-                None,
-                sql_call,
-                4,
-            ));
+            buttons.push(b(Action::AiExpandCall, Icon::Expand, Msg::BtnExpand, Msg::TipExpandCall, 4, call.is_some(), 3));
+            buttons.push(b(Action::AiCopySql, Icon::Copy, Msg::BtnCopySql, Msg::TipCopySql, 4, sql_call, 4));
+            buttons.push(b(Action::AiOpenInConsole, Icon::OpenInConsole, Msg::BtnOpenInConsole, Msg::TipOpenInConsole, 4, sql_call, 4));
         }
+        buttons.push(b(Action::AiSetKey, Icon::ApiKey, Msg::BtnApiKey, Msg::TipApiKey, 5, true, 4));
         buttons
     }
 
-    /// The buttons on the editor's bottom border (design §6.1).
-    pub(super) fn editor_buttons(&self) -> Vec<Button> {
+    /// The buttons on the editor's top border, after its header (design
+    /// §7.1). Save is the tab's `●` and Replace lives in the find bar.
+    pub(super) fn editor_buttons(&self) -> Vec<IconButton> {
         let tab = self.tabs.active();
         let connected = tab.connection_id.is_some();
         let in_tx = matches!(
@@ -415,33 +426,16 @@ impl App {
             TxState::Open | TxState::Failed | TxState::Unknown
         );
         let running = tab.is_busy() || self.ai_busy();
-        let button = |action: Action, msg: Msg, icon, enabled, priority| Button {
-            id: ButtonId::Action(action),
-            label: tr(msg).to_string(),
-            icon,
-            key: self.bindings.key_of(action),
-            enabled,
-            active: false,
-            tone: Tone::Normal,
-            priority,
-        };
+        let b = |a, i, n, t, g, e, p| self.icon_button(a, i, n, t, g, e, p);
         vec![
-            button(Action::Run, Msg::BtnRun, Some("▶"), true, 1),
-            button(Action::Cancel, Msg::BtnStop, Some("■"), running, 1),
-            button(Action::Explain, Msg::BtnExplain, None, connected, 2),
-            button(
-                Action::ExplainAnalyze,
-                Msg::BtnExplainAnalyze,
-                None,
-                connected,
-                3,
-            ),
-            button(Action::Format, Msg::BtnFormat, None, true, 2),
-            button(Action::Commit, Msg::BtnCommit, None, in_tx, 2),
-            button(Action::Rollback, Msg::BtnRollback, None, in_tx, 2),
-            button(Action::Save, Msg::BtnSave, None, tab.buffer.is_dirty(), 3),
-            button(Action::Find, Msg::BtnFind, Some("⌕"), true, 4),
-            button(Action::Replace, Msg::BtnReplace, None, true, 4),
+            b(Action::Run, Icon::Run, Msg::BtnRun, Msg::TipRun, 1, true, 1),
+            b(Action::Cancel, Icon::Stop, Msg::BtnStop, Msg::TipStop, 1, running, 1),
+            b(Action::Explain, Icon::Explain, Msg::BtnExplain, Msg::TipExplain, 2, connected, 2),
+            b(Action::ExplainAnalyze, Icon::ExplainAnalyze, Msg::BtnExplainAnalyze, Msg::TipExplainAnalyze, 2, connected, 3),
+            b(Action::Format, Icon::Format, Msg::BtnFormat, Msg::TipFormat, 2, true, 2),
+            b(Action::Commit, Icon::Commit, Msg::BtnCommit, Msg::TipCommit, 3, in_tx, 2),
+            b(Action::Rollback, Icon::Rollback, Msg::BtnRollback, Msg::TipRollback, 3, in_tx, 2),
+            b(Action::Find, Icon::Find, Msg::BtnFind, Msg::TipFind, 4, true, 4),
         ]
     }
 

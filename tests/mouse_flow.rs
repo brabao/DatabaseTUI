@@ -644,7 +644,7 @@ fn click_in_a_scrolled_list_does_not_shift_it() {
 }
 
 #[test]
-fn long_output_search_keeps_the_left_title() {
+fn long_output_search_keeps_the_tab_titles() {
     let mut t = TestApp::new();
     t.screen_sized(120, 30);
     t.plain(KeyCode::F(4));
@@ -657,14 +657,11 @@ fn long_output_search_keeps_the_left_title() {
     let long =
         "a-very-long-search-text-that-fills-the-whole-border-line-of-the-dock-panel-and-more";
     t.type_str(long);
+    // The search is in the panel's input line, not on the border: the
+    // dock's tab titles stay.
     let screen = t.screen_sized(120, 30);
-    let top = screen
-        .lines()
-        .find(|l| l.contains("· /short"))
-        .unwrap_or_else(|| panic!("{screen}"));
-    // The title is cut by the border only, not overdrawn by the tab titles.
-    assert!(top.contains("· /shorta-very-long-search-text"), "{top:?}");
-    assert!(!top.contains("Result │"), "{top:?}");
+    assert!(screen.contains("Result │"), "{screen}");
+    assert!(screen.contains("a-very-long-search-text"), "{screen}");
 }
 
 #[test]

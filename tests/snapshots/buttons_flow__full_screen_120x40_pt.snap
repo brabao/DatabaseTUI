@@ -2,8 +2,8 @@
 source: tests/buttons_flow.rs
 expression: "without_timing(&t.screen_sized(120, 40))"
 ---
-╭ Arquivos ──────────────╮ [fixture] console-1●  × +                                                                    
-│  a.sql                 │╭ [fixture] ─────────────────────────────────────────────────────────────────────────────────╮
+╭ Arquivos ── + +/ ✎ ✗ ⌕ ╮ [fixture] console-1●  × +                                                                    
+│  a.sql                 │╭ [fixture] ─ ▶ ■  ◇ ◆ ≡  ✓ ↺  ⌕ ────────────────────────────────────────────────────────────╮
 │                        ││1 select name from customers                                                                │
 │                        ││                                                                                            │
 │                        ││                                                                                            │
@@ -16,8 +16,8 @@ expression: "without_timing(&t.screen_sized(120, 40))"
 │                        ││                                                                                            │
 │                        ││                                                                                            │
 │                        ││                                                                                            │
-╰[+][+/][✎][✗][⌕]────────╯│                                                                                            │
-╭ Bancos ────────────────╮│                                                                                            │
+╰────────────────────────╯│                                                                                            │
+╭ Bancos ───── + ✎ ✗ ↻ ⌕ ╮│                                                                                            │
 │▾ fixture               ││                                                                                            │
 │  ▸ main                ││                                                                                            │
 │                        ││                                                                                            │
@@ -25,8 +25,8 @@ expression: "without_timing(&t.screen_sized(120, 40))"
 │                        ││                                                                                            │
 │                        ││                                                                                            │
 │                        ││                                                                                            │
-│                        │╰[▶ Executar F5][■ Parar F9][Explain Ctrl+E][Formatar Ctrl+Alt+L][Commit F7][Rollback F8]────╯
-│                        │╭ Result — 2 linhas ──────────────────────────────────────────────────── Result │ Saída │ IA ╮
+│                        │╰────────────────────────────────────────────────────────────────────────────────────────────╯
+│                        │╭ ⧉ ⎘  ⌕  ⊡ ⬚  ⤓ ─────────────────────────────────────────────────────── Result │ Saída │ IA ╮
 │                        ││name                                                                                        │
 │                        ││Ana                                                                                         │
 │                        ││Bia                                                                                         │
@@ -40,5 +40,5 @@ expression: "without_timing(&t.screen_sized(120, 40))"
 │                        ││                                                                                            │
 │                        ││                                                                                            │
 │                        ││                                                                                            │
-╰[+][✎][✗][↻][⌕]─────────╯╰[Copiar y][Exportar e][⌕ Buscar /][Copiar como Y][Ver valor Enter][Selecionar tudo Ctrl+A]──╯
+╰────────────────────────╯╰────────────────────────────────────────────────────────────────────────────────────────────╯
  [A Arquivos][B Bancos][R Result][S Saída][I IA][M Max] F12 / ? Ajuda  Ctrl+Q Sair  F5 …[≡ Comandos Ctrl+P][? Ajuda F12]

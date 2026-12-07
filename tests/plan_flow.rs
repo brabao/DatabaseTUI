@@ -125,11 +125,6 @@ fn ctrl_e_shows_plan_tab() {
     assert_eq!(plan.cursor, 0);
     assert!(!plan.raw);
     assert_eq!(tab.rs.error, None);
-    let screen = t.screen();
-    assert!(
-        screen.contains(&format!("╭ {} ", tr(Msg::PlanTitle))),
-        "{screen}"
-    );
     // History: kind explain, ok; the Output says "plan".
     wait_entries(&mut t, 1);
     let e = &entries(&t.app)[0];
@@ -796,8 +791,6 @@ fn analyze_title_follows_the_statement() {
         ),
         undone
     );
-    let screen = t.screen();
-    assert!(screen.contains(&undone), "{screen}");
 }
 
 #[test]

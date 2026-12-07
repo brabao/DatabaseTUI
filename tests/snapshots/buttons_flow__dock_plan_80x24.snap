@@ -2,21 +2,21 @@
 source: tests/buttons_flow.rs
 expression: "t.screen_sized(80, 24)"
 ---
-╭ Arquivos ────────────╮ [fake] console-1●  × +                                 
-│  a.sql               │╭ [fake] ──────────────────────────────────────────────╮
+╭ Arquivos ── + +/ ✎ ✗ ╮ [fake] console-1●  × +                                 
+│  a.sql               │╭ [fake] ─ ▶ ■  ◇ ◆ ≡  ✓ ↺  ⌕ ─────────────────────────╮
 │                      ││1 select 1                                            │
 │                      ││                                                      │
 │                      ││                                                      │
 │                      ││                                                      │
 │                      ││                                                      │
 │                      ││                                                      │
-╰[+][+/][✎][✗][⌕]──────╯│                                                      │
-╭ Bancos ──────────────╮│                                                      │
+╰──────────────────────╯│                                                      │
+╭ Bancos ─── + ✎ ✗ ↻ ⌕ ╮│                                                      │
 │▸ fake                ││                                                      │
 │                      ││                                                      │
 │                      ││                                                      │
-│                      │╰[▶][■][Explain][Formatar][Commit][Rollback]───────────╯
-│                      │╭ Plan · estimado ─────────────────────────────────────╮
+│                      │╰──────────────────────────────────────────────────────╯
+│                      │╭ ¶  ⊡ ⇕  ⧉ ─────────────────────────────────── Result ╮
 │                      ││Operação                                        Objeto│
 │                      ││  SCAN fake                                     fake  │
 │                      ││                                                      │
@@ -24,5 +24,5 @@ expression: "t.screen_sized(80, 24)"
 │                      ││                                                      │
 │                      ││                                                      │
 │                      ││[r] texto  [v] detalhes  [y] copiar                   │
-╰[+][✎][✗][↻][⌕]───────╯╰[Árvore/Texto r][Detalhes v][Copiar plano y]──────────╯
+╰──────────────────────╯╰──────────────────────────────────────────────────────╯
  [A][B][R][S][I][M] F12 / ? Ajuda  Ctrl+Q Sair …[≡ Comandos Ctrl+P][? Ajuda F12]

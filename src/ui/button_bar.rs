@@ -55,6 +55,10 @@ pub enum Tone {
     Normal,
     /// A destructive action.
     Danger,
+    /// An action that confirms (the agent's Commit).
+    Ok,
+    /// An action that undoes (the agent's Rollback).
+    Warning,
 }
 
 /// How much of each button is shown.
@@ -259,6 +263,8 @@ impl ButtonBar<'_> {
         }
         let style = Style::default().fg(match b.tone {
             Tone::Danger => self.theme.error,
+            Tone::Ok => self.theme.ok,
+            Tone::Warning => self.theme.warning,
             Tone::Normal if b.active => self.theme.accent,
             Tone::Normal => self.theme.text,
         });

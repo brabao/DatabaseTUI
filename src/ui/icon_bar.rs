@@ -149,6 +149,9 @@ impl IconBar<'_> {
         hits: Option<&mut HitMap>,
     ) -> u16 {
         let rects = self.rects(x, y, max);
+        let used = rects.last().map_or(0, |(_, r)| r.right() - x);
+        // The gaps and a Nerd glyph's space are blank, whatever lay there.
+        buf.set_string(x, y, " ".repeat(usize::from(used)), Style::default());
         let mut hits = hits;
         for (i, rect) in &rects {
             let b = &self.buttons[*i];
@@ -172,7 +175,7 @@ impl IconBar<'_> {
                 h.push_tip(*rect, b.tip(self.set));
             }
         }
-        rects.last().map_or(0, |(_, r)| r.right() - x)
+        used
     }
 
     /// The rectangles `draw` gives each shown button (index into
@@ -196,6 +199,10 @@ impl IconBar<'_> {
             .collect()
     }
 
+    /// Enabled icons are in the accent color (spec §6.1); dangerous ones
+    /// in red, the agent's Commit and Rollback in green and yellow. An
+    /// active one is bold over a subtle background, unless its glyph says
+    /// it (the filled filter).
     fn style(&self, b: &IconButton) -> Style {
         if self.hovered == Some(b.id) && b.enabled {
             return Style::default()
@@ -207,11 +214,16 @@ impl IconBar<'_> {
         }
         let style = Style::default().fg(match b.tone {
             Tone::Danger => self.theme.error,
-            Tone::Normal if b.active => self.theme.accent,
-            Tone::Normal => self.theme.text,
+            Tone::Ok => self.theme.ok,
+            Tone::Warning => self.theme.warning,
+            Tone::Normal => self.theme.accent,
         });
-        if b.active {
-            style.add_modifier(Modifier::BOLD)
+        if !b.active {
+            return style;
+        }
+        let style = style.add_modifier(Modifier::BOLD);
+        if b.shown_icon() == b.icon {
+            style.bg(self.theme.cursor_line_bg)
         } else {
             style
         }

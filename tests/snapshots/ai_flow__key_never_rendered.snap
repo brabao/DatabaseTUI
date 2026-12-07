@@ -26,7 +26,7 @@ expression: screen
 │                        │ Chave de API: ••••••••••••••••••                                   │                        │
 │                        ╰ Enter salvar · Ctrl+D apagar a chave salva · Esc cancelar ─────────╯                        │
 │                        │╰────────────────────────────────────────────────────────────────────────────────────────────╯
-│                        │╭ IA ─────────────────────────────────────────────────────────────────── Result │ Saída │ IA ╮
+│                        │╭─────────────────────────────────────────────────────────────────────── Result │ Saída │ IA ╮
 │                        ││fixture · claude-opus-5-5                                                    modo: ● Leitura│
 │                        ││Sem chave de API para a IA: tecle Enter para digitar uma ou defina ANTHROPIC_API_KEY        │
 │                        ││                                                                                            │
