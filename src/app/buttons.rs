@@ -182,13 +182,14 @@ impl App {
             .get(self.tree.selected_index(&self.cache))
             .and_then(|r| r.key.as_ref());
         let conn = matches!(key, Some(NodeKey::Conn(_)));
-        let node = conn || matches!(key, Some(NodeKey::Database { .. }));
+        // Like `tree_command`: reload acts on any selected row.
+        let reload = self.tree.selected_meta_key(&self.cache).is_some();
         let b = |a, m, i, e, p| self.panel_button(a, m, i, e, p);
         let all = vec![
             b(Action::DbNewConnection, Msg::BtnNewConnection, "+", true, 1),
             b(Action::DbEditConnection, Msg::BtnEdit, "✎", conn, 3),
             b(Action::DbDeleteConnection, Msg::BtnDelete, "✗", conn, 3),
-            b(Action::DbReload, Msg::BtnReload, "↻", node, 3),
+            b(Action::DbReload, Msg::BtnReload, "↻", reload, 3),
             // Nothing to filter in an empty tree: it goes with the other
             // disabled buttons, leaving room for "New connection".
             b(Action::TreeFilter, Msg::BtnFilter, "⌕", !rows.is_empty(), 4),

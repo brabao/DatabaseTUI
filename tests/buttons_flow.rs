@@ -651,8 +651,15 @@ fn databases_edit_needs_a_connection() {
     select_child_node(&mut t);
     assert!(panel_hit(&mut t, Action::DbEditConnection, Focus::Databases).is_none());
     assert!(panel_hit(&mut t, Action::DbDeleteConnection, Focus::Databases).is_none());
-    // Reload needs a connection or database node too.
-    assert!(panel_hit(&mut t, Action::DbReload, Focus::Databases).is_none());
+    // Reload acts on any selected row, as `R` does.
+    press(&mut t, Action::DbReload, Focus::Databases);
+    t.pump_for(std::time::Duration::from_millis(200));
+    let after_button = t.screen();
+    let mut u = TestApp::with_buttons();
+    select_child_node(&mut u);
+    u.plain(KeyCode::Char('R'));
+    u.pump_for(std::time::Duration::from_millis(200));
+    assert_eq!(after_button, u.screen());
 }
 
 #[test]
