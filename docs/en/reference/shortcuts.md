@@ -138,7 +138,7 @@ The tree, the raw text and the node list move with the navigation keys below (`�
 | `o` | AI: open the call's SQL in a new console (call selected) |
 
 Typing goes to the question line at the bottom of the tab, so `Space`, `y` and `o` type
-there. With the line empty, `↑` selects the last call the agent made and `↑`/`↓` move
+there; so does pasted text, with its line breaks turned into spaces. With the line empty, `↑` selects the last call the agent made and `↑`/`↓` move
 between calls; the keys marked "call selected" then act on it. `Esc`, or typing a
 character, goes back to the question line. `PgUp`/`PgDn` scroll the conversation. `F9`
 stops the agent's answer; "AI: set the API key" is in the command palette.

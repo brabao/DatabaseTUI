@@ -19,7 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   PostgreSQL, MySQL and MariaDB, a read-only open on SQLite, plus a statement guard.
 - Free mode: the agent's writes stay in a transaction that only the user commits (`F7`) or
   rolls back (`F8`); MySQL implicit commits and destructive statements on production
-  connections ask first.
+  connections ask first. On PostgreSQL each statement runs under its own savepoint, so an
+  error undoes only that statement.
+- The agent runs one statement per call: its session pins how the server reads quotes and
+  backslashes (`sql_mode` on MySQL and MariaDB, `standard_conforming_strings` on
+  PostgreSQL), the server parses each statement before it runs, and statements that change
+  those settings, the client character set or `autocommit` are refused.
 - `[ai]`, `[ai.providers.<name>]` and `[ai.agent]` settings and the `[keys.ai]` table.
 
 ### Documentation
