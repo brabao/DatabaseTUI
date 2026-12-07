@@ -68,6 +68,23 @@ Things databasetui does not do, or does differently from what you might expect, 
 - The language of the built-in snippet descriptions is fixed when databasetui
   starts.
 
+## AI agent
+
+- Read-only mode is enforced by the database (a read-only transaction on PostgreSQL, MySQL
+  and MariaDB; a read-only open of the file on SQLite), on top of a statement check. A
+  read-only transaction protects data and schema, but it does not stop administrative
+  functions that write nothing to a table (such as `pg_terminate_backend`) or extensions
+  that open another connection (such as `dblink`). For a full guarantee use a connection
+  whose database user only has `SELECT`.
+- The agent has its own database session: it does not see what your tab has not committed,
+  and your tab does not see the agent's pending changes.
+- Free mode keeps the agent's writes in a transaction, but a MySQL or MariaDB statement that
+  commits by itself (DDL) makes everything pending final once you approve it, and cannot
+  be rolled back.
+- Only the Anthropic API is supported; there is no masking of columns, and the rows the
+  agent reads are sent to the provider. Conversations are not saved between runs, and the
+  mode always starts in Read-only. See the [AI agent guide](../guides/ai-agent.md).
+
 ## Formatter and plans
 
 - MySQL has no tree for a single-table `UPDATE` or `DELETE` (8.0 and 8.4) nor for an

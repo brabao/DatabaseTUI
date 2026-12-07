@@ -26,6 +26,7 @@ history) and a paged Result grid around a SQL editor with tabs. The binary is ca
 - EXPLAIN: the plan of a statement as a tree, with `EXPLAIN ANALYZE` that always rolls back; see [EXPLAIN](guides/explain.md).
 - Format SQL: lays out the file or the selected lines, changing only whitespace and keyword case; see [Format SQL](guides/format-sql.md).
 - Output and session: execution history, and tabs, connections and cursors that come back when you reopen the app; see [Output and history](guides/output-history.md).
+- AI agent: ask about your data in plain language; it explores the database and runs SQL read-only, or in a transaction only you commit; see [AI agent](guides/ai-agent.md).
 - Vim mode: an optional vim keymap for the editor and vim navigation in the panels; see [Vim mode](guides/vim-mode.md).
 - Mouse: clicks, double clicks, drags and the wheel in the panels and the editor; see [Mouse](guides/mouse.md).
 - Theme: a truecolor theme with a 256-color fallback, a light theme and your own colors; see [Theme](customization/theme.md).

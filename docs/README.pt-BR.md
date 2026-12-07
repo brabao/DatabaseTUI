@@ -39,6 +39,7 @@ Também disponível em: [English](../README.md).
 - **EXPLAIN:** o plano de um statement como árvore, com `EXPLAIN ANALYZE` que sempre desfaz. [EXPLAIN](pt-BR/guides/explain.md)
 - **Formatar SQL:** reorganiza o arquivo ou as linhas selecionadas, mudando só espaços e a caixa das palavras-chave. [Formatar SQL](pt-BR/guides/format-sql.md)
 - **Saída e sessão:** histórico de execução, e abas, conexões e cursores que voltam ao reabrir o app. [Saída e histórico](pt-BR/guides/output-history.md)
+- **Agente de IA:** pergunte sobre os seus dados em linguagem natural; o agente explora o banco e roda SQL só leitura, ou numa transação que só você confirma. [Agente de IA](pt-BR/guides/ai-agent.md)
 - **Modo vim e mouse:** um teclado vim opcional para o editor, com navegação vim nos painéis; cliques, arrastos e a roda nos painéis e no editor. [Modo vim](pt-BR/guides/vim-mode.md), [Mouse](pt-BR/guides/mouse.md)
 - **Personalização:** temas escuro e claro com cores próprias, teclas remapeáveis, inglês e português do Brasil. [Tema](pt-BR/customization/theme.md), [Remapear teclas](pt-BR/customization/remapping-keys.md), [Idioma](pt-BR/customization/language.md)
 
@@ -90,6 +91,7 @@ README em inglês, então leia as páginas lá.
 - [EXPLAIN](pt-BR/guides/explain.md) — planos de consulta como árvore, e `EXPLAIN ANALYZE` que desfaz.
 - [Formatar SQL](pt-BR/guides/format-sql.md) — reorganizar o SQL sem mudar o que ele significa.
 - [Saída e histórico](pt-BR/guides/output-history.md) — cada execução registrada, com contagem de linhas, filtros e busca.
+- [Agente de IA](pt-BR/guides/ai-agent.md) — a aba IA: a chave de API, os modos Leitura e Livre, o que vai para o provedor e os limites.
 - [Modo vim](pt-BR/guides/vim-mode.md) — o teclado vim e o que ele suporta.
 - [Mouse](pt-BR/guides/mouse.md) — o que o mouse faz nos painéis e no editor.
 

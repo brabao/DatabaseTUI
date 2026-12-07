@@ -70,6 +70,23 @@ Coisas que o databasetui não faz, ou faz diferente do que você poderia esperar
 - O idioma das descrições dos snippets embutidos é fixado quando o databasetui
   abre.
 
+## Agente de IA
+
+- O modo Leitura é garantido pelo banco (uma transação somente leitura no PostgreSQL, no
+  MySQL e no MariaDB; a abertura do arquivo somente para leitura no SQLite), além de uma
+  checagem do statement. Uma transação somente leitura protege dados e schema, mas não
+  impede funções administrativas que não escrevem em tabela (como `pg_terminate_backend`)
+  nem extensões que abrem outra conexão (como `dblink`). Para uma garantia total, use uma
+  conexão cujo usuário de banco só tenha `SELECT`.
+- O agente tem uma sessão de banco própria: ele não vê o que a sua aba ainda não
+  confirmou, e a sua aba não vê as alterações pendentes do agente.
+- O modo Livre mantém as escritas do agente numa transação, mas um statement do MySQL ou
+  do MariaDB que faz commit sozinho (DDL) efetiva de uma vez tudo o que está pendente
+  depois que você o aprova, e não pode ser desfeito.
+- Só a API da Anthropic é suportada; não há mascaramento de colunas, e as linhas que o
+  agente lê são enviadas ao provedor. As conversas não são salvas entre execuções, e o
+  modo sempre começa em Leitura. Veja o [guia do agente de IA](../guides/ai-agent.md).
+
 ## Formatter e planos
 
 - O MySQL não tem árvore para um `UPDATE` ou `DELETE` de uma tabela só (8.0 e 8.4) nem

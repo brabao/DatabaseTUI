@@ -15,6 +15,7 @@ section numbers below refer to it.
 | `clipboard` | Internal clipboard, OSC 52 sequences (1,000,000 base64 byte cap) and the `arboard` system clipboard on its own thread |
 | `sql` | Tolerant lexer (highlighting, per dialect), statement splitting, "statement under the cursor", classification, the safety rules (`sql::safety`: destructive statements, PostgreSQL statements that cannot run in a transaction, MySQL implicit commits) and the autocompletion core (`sql::complete`, see [Completion (M6)](#completion-m6)) |
 | `db` | `Driver`/`Session` traits, neutral types, the per-tab session worker (`db::worker`), one file per driver (`sqlite`, `postgres`, `mysql` for MySQL and MariaDB), what the network drivers share (`db::net`) and the transaction tracker (`db::tx`) |
+| `ai` | The AI agent: `ai::guard` (the statement guard of the two modes), `ai::types` and `ai::provider` (neutral messages and the `Provider` trait), `ai::anthropic` (request body, SSE reader, HTTP over rustls), `ai::tools` (tool specs, parsing and result shaping), `ai::prompt`, `ai::conversation` (the append-only history) and `ai::agent` (the loop, `spawn_turn`). The App side is `app::ai` (conversations, the agent's session, Free mode, the key and notice) |
 | `secrets` | Database and SSH secrets: the `Secret` type, the process memory layer and the OS keyring behind `SecretStore` |
 | `ssh` | SSH tunnels: `ssh::config` (`ssh_config` resolver), `ssh::known_hosts`, `ssh::auth`, `ssh::keys`, `ssh::hop` (login to a hop, chain, `ProxyCommand`), `ssh::tunnel` (shared tunnels and private sockets), `ssh::prompt` (live questions), `ssh::deadline`, `ssh::env` (`SshEnv`) |
 | `metadata` | Client-side metadata cache per connection and database (`MetaKey`: databases, schemas, tables, columns, keys), with generations and per-schema load state, and the indexed read-only `Catalog` view autocomplete queries |
@@ -314,6 +315,39 @@ future channels are in [RELEASING.md](RELEASING.md).
   never reaches the next statement.
 - The transaction state of network sessions is followed by a pure tracker
   (`db::tx::Tracker`) inside each session; SQLite reads its real state.
+
+## AI agent
+
+`ai` has no I/O of its own besides the HTTP call and never touches the UI. The loop
+(`ai::agent`) runs as one tokio task per question, started by `spawn_turn(rt, id, spec,
+events)`. It asks the `Provider` (Anthropic over streaming HTTP; a scripted fake in tests),
+and reports back through `AppEvent::Agent(ConversationId, AgentEvent)` on the same channel
+as every other event: `Delta`s of the reply, the complete `Assistant` message, `ToolCall`,
+`ToolResults`, and the end (`Finished`, `StepLimit` or `Failed`, with the token usage).
+
+A tool call carries a `ToolReply`, a one-shot channel. The task waits for it, so the loop
+and the `App` never block each other: the `App` runs the tool on the UI thread without
+I/O (structure tools answer from the `MetadataCache` and load what is missing through the
+normal metadata path; `get_editor_context` reads the tab) and answers through `reply`. A
+reply dropped without an answer counts as a cancelled call. Only `JoinHandle::abort` stops
+a task; events already queued from an aborted question are still delivered, so each
+question gets a fresh `ConversationId` and the `App` ignores events of ids it no longer
+waits for (a cancelled question, a closed tab, a changed connection).
+
+`run_sql` runs on the agent's own session: a second `spawn_session` with the tab's
+`ConnectionConfig` and database, opened by the first call, kept per conversation and
+closed with it. Its events arrive as `AppEvent::Session` with an id from the same counter
+as the editor's sessions, and `App` routes them to the conversation that owns the id
+(`app::ai::session`) instead of a tab. Read-only mode opens the session read-only
+(`ConnectTarget::read_only`: `BEGIN READ ONLY` per statement on PostgreSQL, `START
+TRANSACTION READ ONLY` on MySQL and MariaDB, a read-only open on SQLite) after the
+statement guard accepted the statement; Free mode opens it in manual transaction mode, and
+the guard's verdict can ask the user first (`Modal::AiConfirm`, shown only while the AI tab
+of that conversation has focus). `F7`/`F8` with the AI tab focused send `Commit` and
+`Rollback` to that session, and the agent's transaction takes part in `AfterTx` like the
+editor's (`TxTarget::Agent`). A statement past `[ai.agent] query_timeout` is cancelled by
+`poll_timers`; a session whose transaction is lost reports it (`TxLost`) and tells the
+model.
 
 ## Driver trait (spec §7.4)
 

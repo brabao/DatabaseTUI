@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- AI agent: an AI tab in the bottom dock (`Alt+5`) with one conversation per editor tab. The
+  agent explores the connection's structure, reads the editor's context and runs SQL,
+  streaming its answer and showing every call, which also goes to the Output history marked
+  as the agent's. Talks to the Anthropic API (rustls, no OpenSSL); the key comes from
+  `ANTHROPIC_API_KEY` or the system keyring (dialog in the palette), and a notice about what
+  is sent to the provider is accepted once per connection (`ai_notice_accepted`).
+- Read-only mode (the default), enforced by the database: read-only transactions on
+  PostgreSQL, MySQL and MariaDB, a read-only open on SQLite, plus a statement guard.
+- Free mode: the agent's writes stay in a transaction that only the user commits (`F7`) or
+  rolls back (`F8`); MySQL implicit commits and destructive statements on production
+  connections ask first.
+- `[ai]`, `[ai.providers.<name>]` and `[ai.agent]` settings and the `[keys.ai]` table.
+
 ### Documentation
 
 - A logo (mark and wordmark, dark and light), favicon and social preview in `assets/brand/`.
@@ -14,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Portuguese (`docs/pt-BR/`): overview, installation (with Android/Termux), first steps, FAQ,
   guides, customization and reference, including every key of `config.toml`.
 - Short READMEs that link to every page, in both languages.
+- A guide to the AI agent in both languages (`docs/*/guides/ai-agent.md`), and its limits in the reference pages.
 - A documentation website at <https://brabao.github.io/DatabaseTUI/>, built from the same pages.
 
 ## [0.1.0] - 2026-12-05
