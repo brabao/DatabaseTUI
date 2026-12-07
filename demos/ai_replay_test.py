@@ -155,6 +155,17 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn(b"no scripted reply", body)
 
+    def test_usage_is_estimated_from_sizes(self):
+        text = "x" * 400
+        self.serve({"replies": [{"content": [{"type": "text", "text": text}]}]})
+        body = request_body(["y" * 4000])
+        status, raw = self.post(body)
+        self.assertEqual(status, 200)
+        events = sse_events(raw)
+        sent = len(json.dumps(body))
+        self.assertEqual(events[0]["message"]["usage"]["input_tokens"], sent // 4)
+        self.assertEqual(events[-2]["usage"]["output_tokens"], 100)
+
     def test_unicode_chunks(self):
         text = "48 ms → 0.4 ms — done"
         self.serve({"replies": [{"content": [{"type": "text", "text": text}]}]})

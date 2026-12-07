@@ -1,2 +1,5 @@
 /target
 /.superpowers/
+
+# Python bytecode of demos/*.py
+__pycache__/
