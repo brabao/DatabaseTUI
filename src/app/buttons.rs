@@ -175,8 +175,8 @@ impl App {
         let all = vec![
             b(Action::FilesNewFile, Msg::BtnNewFile, "+", true, 1),
             b(Action::FilesNewFolder, Msg::BtnNewFolder, "+/", true, 2),
-            b(Action::FilesRename, Msg::BtnRename, "✎", selected, 3),
-            b(Action::FilesDelete, Msg::BtnDelete, "✗", selected, 3),
+            b(Action::FilesRename, Msg::BtnRename, "✎", selected, 2),
+            b(Action::FilesDelete, Msg::BtnDelete, "✗", selected, 2),
             b(Action::TreeFilter, Msg::BtnFilter, "⌕", true, 4),
         ];
         without_disabled_when_empty(all, !self.files.entries.is_empty())
@@ -195,9 +195,9 @@ impl App {
         let b = |a, m, i, e, p| self.panel_button(a, m, i, e, p);
         let all = vec![
             b(Action::DbNewConnection, Msg::BtnNewConnection, "+", true, 1),
-            b(Action::DbEditConnection, Msg::BtnEdit, "✎", conn, 3),
-            b(Action::DbDeleteConnection, Msg::BtnDelete, "✗", conn, 3),
-            b(Action::DbReload, Msg::BtnReload, "↻", reload, 3),
+            b(Action::DbEditConnection, Msg::BtnEdit, "✎", conn, 2),
+            b(Action::DbDeleteConnection, Msg::BtnDelete, "✗", conn, 2),
+            b(Action::DbReload, Msg::BtnReload, "↻", reload, 2),
             // Nothing to filter in an empty tree: it goes with the other
             // disabled buttons, leaving room for "New connection".
             b(Action::TreeFilter, Msg::BtnFilter, "⌕", !rows.is_empty(), 4),
@@ -499,7 +499,7 @@ impl App {
                 "M",
                 Action::Fullscreen,
                 v.fullscreen,
-                3,
+                2,
             ),
         ];
         let right = vec![

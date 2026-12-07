@@ -1,7 +1,8 @@
 //! A row of clickable buttons drawn on a panel border, the status bar or a
 //! dialog: `[▶ Run F5][■ Stop F9]`. The bar shrinks to the room it has
-//! (dropping the keys, then the labels, then the least important buttons) and
-//! registers each enabled button in the [`HitMap`].
+//! (the optional buttons go first, then the keys, then the labels, then the
+//! least important buttons; see [`fit`]) and registers each enabled button in
+//! the [`HitMap`].
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -118,33 +119,76 @@ impl Button {
     }
 }
 
+/// The lowest `priority` of an optional button: one that goes before the
+/// others shrink.
+pub const OPTIONAL: u8 = 3;
+
+/// Columns `shown` take at `level`.
+fn total(buttons: &[Button], shown: &[usize], level: Level) -> u32 {
+    shown
+        .iter()
+        .map(|&i| u32::from(buttons[i].width(level)))
+        .sum()
+}
+
+/// The position in `shown` of the button to drop next among those
+/// `droppable`: the highest `priority`, the rightmost on a tie.
+fn worst(
+    buttons: &[Button],
+    shown: &[usize],
+    droppable: impl Fn(&Button) -> bool,
+) -> Option<usize> {
+    shown
+        .iter()
+        .enumerate()
+        .filter(|(_, &i)| droppable(&buttons[i]))
+        .max_by_key(|(pos, &i)| (buttons[i].priority, *pos))
+        .map(|(pos, _)| pos)
+}
+
 /// Picks the level and the buttons (indices, in order) that fit in `max`
-/// columns: the first level where all fit, else without the button of the
-/// highest `priority` (the rightmost on a tie), and again.
+/// columns. Each level in turn ([`Level::Full`], [`Level::NoKey`],
+/// [`Level::Icon`]) is tried with every button, then without the optional
+/// ones (priority [`OPTIONAL`] or more), one at a time (the highest
+/// `priority` first, the rightmost on a tie); the first level where they
+/// fit wins. When none does, the icons stay and buttons of any priority go,
+/// in the same order.
 pub fn fit(buttons: &[Button], max: u16) -> (Level, Vec<usize>) {
-    let mut shown: Vec<usize> = (0..buttons.len()).collect();
-    loop {
-        for level in [Level::Full, Level::NoKey, Level::Icon] {
-            let total: u32 = shown
-                .iter()
-                .map(|&i| u32::from(buttons[i].width(level)))
-                .sum();
-            if total <= u32::from(max) {
+    let max = u32::from(max);
+    let all: Vec<usize> = (0..buttons.len()).collect();
+    for level in [Level::Full, Level::NoKey, Level::Icon] {
+        let mut shown = all.clone();
+        loop {
+            if total(buttons, &shown, level) <= max {
                 return (level, shown);
             }
+            match worst(buttons, &shown, |b| b.priority >= OPTIONAL) {
+                Some(pos) => {
+                    shown.remove(pos);
+                }
+                None => break,
+            }
         }
-        let worst = shown
-            .iter()
-            .enumerate()
-            .max_by_key(|(pos, &i)| (buttons[i].priority, *pos))
-            .map(|(pos, _)| pos);
-        match worst {
+    }
+    let mut shown = all;
+    while total(buttons, &shown, Level::Icon) > max {
+        match worst(buttons, &shown, |_| true) {
             Some(pos) => {
                 shown.remove(pos);
             }
-            None => return (Level::Icon, shown),
+            None => break,
         }
     }
+    (Level::Icon, shown)
+}
+
+/// The columns the buttons that are not optional take as icons: what a bar
+/// keeps when something else takes the room first.
+pub fn min_width(buttons: &[Button]) -> u16 {
+    let shown: Vec<usize> = (0..buttons.len())
+        .filter(|&i| buttons[i].priority < OPTIONAL)
+        .collect();
+    u16::try_from(total(buttons, &shown, Level::Icon)).unwrap_or(u16::MAX)
 }
 
 /// A bar of buttons.
@@ -303,6 +347,69 @@ mod tests {
         let b = three();
         assert_eq!(fit(&b, 6), (Level::Icon, vec![0, 1]));
         assert_eq!(drawn(&b, 6), ("[▶][■]".to_string(), 6));
+    }
+
+    /// The editor's shape: two important buttons with icons, one plain,
+    /// then optional ones.
+    fn editor_like() -> Vec<Button> {
+        vec![
+            btn("Run", Some("▶"), Some("F5"), 1),
+            btn("Stop", Some("■"), Some("F9"), 1),
+            btn("Format", None, None, 2),
+            btn("Save", None, Some("^S"), 3),
+            btn("Find", Some("⌕"), Some("^F"), 4),
+            btn("Replace", None, Some("^H"), 4),
+        ]
+    }
+
+    #[test]
+    fn optional_buttons_go_before_the_keys() {
+        let b = editor_like();
+        // Everything at full length.
+        let all = "[▶ Run F5][■ Stop F9][Format][Save ^S][⌕ Find ^F][Replace ^H]";
+        assert_eq!(
+            fit(&b, all.width() as u16),
+            (Level::Full, vec![0, 1, 2, 3, 4, 5])
+        );
+        // One column short: Replace (priority 4, rightmost) goes, the keys stay.
+        let w = all.width() as u16 - 1;
+        assert_eq!(fit(&b, w), (Level::Full, vec![0, 1, 2, 3, 4]));
+        // Then Find, then Save.
+        let w = "[▶ Run F5][■ Stop F9][Format][Save ^S]".width() as u16;
+        assert_eq!(fit(&b, w), (Level::Full, vec![0, 1, 2, 3]));
+        let w = "[▶ Run F5][■ Stop F9][Format]".width() as u16;
+        assert_eq!(fit(&b, w), (Level::Full, vec![0, 1, 2]));
+        assert_eq!(drawn(&b, w).0, "[▶ Run F5][■ Stop F9][Format]");
+    }
+
+    #[test]
+    fn each_level_tries_every_button_first() {
+        let b = editor_like();
+        let nokey = "[▶ Run][■ Stop][Format]".width() as u16;
+        assert_eq!(fit(&b, nokey), (Level::NoKey, vec![0, 1, 2]));
+        // An optional button that is cheap as an icon comes back with icons.
+        let b = vec![
+            btn("Run", Some("▶"), Some("F5"), 1),
+            btn("Find", Some("⌕"), Some("^F"), 4),
+        ];
+        assert_eq!(fit(&b, "[▶ Run F5]".width() as u16), (Level::Full, vec![0]));
+        assert_eq!(fit(&b, "[▶ Run]".width() as u16), (Level::NoKey, vec![0]));
+        assert_eq!(fit(&b, "[▶][⌕]".width() as u16), (Level::Icon, vec![0, 1]));
+        assert_eq!(fit(&b, "[▶]".width() as u16), (Level::Icon, vec![0]));
+    }
+
+    #[test]
+    fn then_buttons_of_any_priority_go() {
+        let b = editor_like();
+        assert_eq!(fit(&b, 6), (Level::Icon, vec![0, 1]));
+        assert_eq!(fit(&b, 3), (Level::Icon, vec![0]));
+    }
+
+    #[test]
+    fn min_width_counts_the_icons_of_the_kept_buttons() {
+        let b = editor_like();
+        assert_eq!(min_width(&b), "[▶][■][Format]".width() as u16);
+        assert_eq!(min_width(&b[3..]), 0);
     }
 
     #[test]
