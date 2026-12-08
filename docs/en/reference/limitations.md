@@ -38,6 +38,10 @@ Things databasetui does not do, or does differently from what you might expect, 
   after its first page of 500 rows (recorded as `500+ rows`) so the statements after
   it are not held up; run it on its own to page through all of its rows. Writes with
   `RETURNING` always run to completion.
+- A `${...}` or `#{...}` parameter is recognized only when it closes on its own line, and
+  a `:name` right after a name with no space (`a[lo:hi]`) is not one. Output's "go to
+  error" does not find a statement that ran with parameters (see
+  [Query parameters](../guides/editor.md#query-parameters)).
 
 ## PostgreSQL
 

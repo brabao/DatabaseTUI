@@ -55,6 +55,21 @@ Como o formatador de SQL organiza o texto (`Ctrl+Alt+L` / `Alt+Shift+F`; veja [F
 | `lines_between_statements` | inteiro | `1` | de 0 a 2 | Linhas em branco entre statements |
 | `max_line_length` | inteiro | `120` | de 40 a 1000 | A largura em que as linhas quebram, usada quando o `.editorconfig` não tem `max_line_length` |
 
+## `[parameters]`
+
+Quais formatos de marcador pedem um valor quando um statement executa (veja
+[Parâmetros na query](../guides/editor.md#parâmetros-na-query)). Os formatos são `"${}"`,
+`"#{}"`, `":name"`, `"$1"` e `"?"`. `#{}` nunca vale para MySQL e MariaDB, nem `?` para
+PostgreSQL.
+
+| Chave | Tipo | Padrão | Valores | Significado |
+|---|---|---|---|---|
+| `formats` | lista de strings | todos os formatos | formatos | Os formatos de todo banco sem lista própria; `[]` desliga os parâmetros |
+| `postgres` | lista de strings | `formats` | formatos | Os formatos do PostgreSQL, no lugar de `formats` |
+| `mysql` | lista de strings | `formats` | formatos | Os formatos do MySQL, no lugar de `formats` |
+| `mariadb` | lista de strings | `formats` | formatos | Os formatos do MariaDB, no lugar de `formats` |
+| `sqlite` | lista de strings | `formats` | formatos | Os formatos do SQLite, no lugar de `formats` |
+
 ## `[theme]`
 
 Escolhe uma paleta embutida e pode trocar cores individuais; veja [Tema](../customization/theme.md)
@@ -165,6 +180,13 @@ keyword_case = "upper"
 keyword_case = "lower"
 lines_between_statements = 2
 max_line_length = 100
+
+[parameters]
+formats = ["${}", "#{}", ":name", "$1", "?"]
+postgres = ["${}", ":name", "$1"]
+mysql = ["${}", ":name", "?"]
+mariadb = ["${}", ":name", "?"]
+sqlite = ["${}", ":name", "?"]
 
 [theme]
 name = "dark"
