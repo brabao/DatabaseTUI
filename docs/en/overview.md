@@ -30,6 +30,7 @@ history) and a paged Result grid around a SQL editor with tabs. The binary is ca
 - Vim mode: an optional vim keymap for the editor and vim navigation in the panels; see [Vim mode](guides/vim-mode.md).
 - Mouse: clicks, double clicks, drags and the wheel in the panels and the editor; see [Mouse](guides/mouse.md).
 - Theme: a truecolor theme with a 256-color fallback, a light theme and your own colors; see [Theme](customization/theme.md).
+- Icons: emoji, Nerd Font glyphs or none for the trees, tabs and buttons; see [Icons](customization/icons.md).
 - Remappable keys: change any shortcut in `config.toml`; see [Remapping keys](customization/remapping-keys.md).
 - Languages: the interface is in English and Brazilian Portuguese; see [Language](customization/language.md).
 

@@ -19,7 +19,7 @@ com o padrão e o resto do arquivo vale.
 | `keymap` | string | `"standard"` | `"standard"`, `"vim"` | O esquema de teclas do editor (veja [Modo vim](../guides/vim-mode.md)) |
 | `mouse` | booleano | `true` | `true`, `false` | Se o mouse age no app (veja [Mouse](../guides/mouse.md)); `false` deixa o mouse com o terminal (seleção de texto) |
 | `buttons` | booleano | `true` | `true`, `false` | Se os botões clicáveis aparecem (também exigem `mouse = true`); "Mostrar/ocultar botões" na paleta alterna na sessão |
-| `icons` | string | `"emoji"` | `"emoji"`, `"nerd"`, `"none"` | Quais ícones a árvore, as abas e os botões usam: `emoji` desenha emoji na árvore, nas abas e no cabeçalho do editor (os botões ficam com símbolos Unicode simples), `nerd` usa glifos Nerd Font em tudo (exige uma Nerd Font no terminal), `none` não desenha ícones na árvore nem nas abas (para terminais que desenham emoji com a largura errada) |
+| `icons` | string | `"emoji"` | `"emoji"`, `"nerd"`, `"none"` | Quais ícones a árvore, as abas e os botões usam: `emoji` desenha emoji na árvore, nas abas e no cabeçalho do editor (os botões ficam com símbolos Unicode simples), `nerd` usa glifos Nerd Font em tudo (exige uma Nerd Font no terminal), `none` não desenha ícones na árvore nem nas abas (para terminais que desenham emoji com a largura errada); veja [Ícones](../customization/icons.md) |
 | `connect_timeout_secs` | inteiro | `10` | de 1 a 120 | Quanto tempo abrir uma conexão de rede pode levar, em segundos |
 
 ## `[editor]`

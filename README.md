@@ -41,7 +41,7 @@ Also available in: [Português (Brasil)](docs/README.pt-BR.md).
 - **Output and session:** execution history, and tabs, connections and cursors that come back when you reopen the app. [Output and history](docs/en/guides/output-history.md)
 - **AI agent:** ask about your data in plain language; the agent explores the database and runs SQL read-only, or in a transaction only you commit. [AI agent](docs/en/guides/ai-agent.md)
 - **Vim mode and mouse:** an optional vim keymap for the editor, with vim navigation in the panels; clicks, drags and the wheel in the panels and the editor. [Vim mode](docs/en/guides/vim-mode.md), [Mouse](docs/en/guides/mouse.md)
-- **Customization:** dark and light themes with your own colors, remappable keys, English and Brazilian Portuguese. [Theme](docs/en/customization/theme.md), [Remapping keys](docs/en/customization/remapping-keys.md), [Language](docs/en/customization/language.md)
+- **Customization:** dark and light themes with your own colors, remappable keys, English and Brazilian Portuguese. [Theme](docs/en/customization/theme.md), [Icons](docs/en/customization/icons.md), [Remapping keys](docs/en/customization/remapping-keys.md), [Language](docs/en/customization/language.md)
 
 ## Install
 
@@ -98,6 +98,7 @@ this README, so read the pages there.
 **Customization**
 
 - [Theme](docs/en/customization/theme.md) — the dark or light palette, the color mode and single colors.
+- [Icons](docs/en/customization/icons.md) — emoji, Nerd Font glyphs or no icons.
 - [Remapping keys](docs/en/customization/remapping-keys.md) — change any shortcut in `config.toml`; the list of configurable names.
 - [Language](docs/en/customization/language.md) — English or Brazilian Portuguese, and how the language is chosen.
 

@@ -40,7 +40,7 @@ const sidebar = [
     'vim-mode',
     'mouse',
   ]),
-  group('Customization', 'Personalização', 'customization', ['theme', 'remapping-keys', 'language']),
+  group('Customization', 'Personalização', 'customization', ['theme', 'icons', 'remapping-keys', 'language']),
   group('Reference', 'Referência', 'reference', ['shortcuts', 'config', 'files-and-data', 'limitations']),
   'faq',
 ];

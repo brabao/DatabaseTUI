@@ -30,6 +30,7 @@ era `dbtui`; para continuar digitando o nome curto, `alias dbtui=databasetui`).
 - Modo vim: um teclado vim opcional para o editor e navegação vim nos painéis; veja [Modo vim](guides/vim-mode.md).
 - Mouse: cliques, cliques duplos, arrastos e a roda nos painéis e no editor; veja [Mouse](guides/mouse.md).
 - Tema: um tema truecolor com alternativa de 256 cores, um tema claro e cores próprias; veja [Tema](customization/theme.md).
+- Ícones: emoji, glifos de Nerd Font ou nenhum, nas árvores, abas e botões; veja [Ícones](customization/icons.md).
 - Teclas remapeáveis: mude qualquer atalho no `config.toml`; veja [Remapear teclas](customization/remapping-keys.md).
 - Idiomas: a interface está em inglês e português do Brasil; veja [Idioma](customization/language.md).
 
