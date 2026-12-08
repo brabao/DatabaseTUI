@@ -591,49 +591,4 @@ run = "r"                    # a tecla depois da leader`,
       ],
     },
   },
-  {
-    id: 'install',
-    docs: 'getting-started/installation',
-    title: { en: 'One-line install', 'pt-br': 'Instalação em uma linha' },
-    body: {
-      en: 'The installer picks the build for your machine, checks its SHA-256 and copies `databasetui` into `~/.local/bin`. It never uses `sudo`.',
-      'pt-br':
-        'O instalador escolhe o build da sua máquina, confere o SHA-256 e copia o `databasetui` para `~/.local/bin`. Ele nunca usa `sudo`.',
-    },
-    points: {
-      en: [
-        'Linux x86_64 and aarch64, static, for any distribution',
-        'macOS on Apple silicon and Intel',
-        'Android in Termux, with the same installer',
-        'A signed build provenance attestation for every release archive',
-        'Or from source: `cargo install --locked --git https://github.com/brabao/DatabaseTUI`',
-      ],
-      'pt-br': [
-        'Linux x86_64 e aarch64, estático, para qualquer distribuição',
-        'macOS em Apple silicon e Intel',
-        'Android no Termux, com o mesmo instalador',
-        'Uma atestação assinada de proveniência do build para cada arquivo da versão',
-        'Ou a partir do código: `cargo install --locked --git https://github.com/brabao/DatabaseTUI`',
-      ],
-    },
-    snippet: {
-      title: 'sh',
-      code: {
-        en: `# a given release, another directory:
-curl -fsSL https://github.com/brabao/DatabaseTUI/releases/latest/download/install.sh | sh -s -- --version v0.3.1 --to ~/bin
-
-# where an archive came from:
-gh attestation verify databasetui-x86_64-unknown-linux-musl.tar.gz --repo brabao/DatabaseTUI \\
-  --source-ref refs/tags/v0.3.1 \\
-  --signer-workflow brabao/DatabaseTUI/.github/workflows/release.yml`,
-        'pt-br': `# um release específico, outra pasta:
-curl -fsSL https://github.com/brabao/DatabaseTUI/releases/latest/download/install.sh | sh -s -- --version v0.3.1 --to ~/bin
-
-# de onde veio um arquivo:
-gh attestation verify databasetui-x86_64-unknown-linux-musl.tar.gz --repo brabao/DatabaseTUI \\
-  --source-ref refs/tags/v0.3.1 \\
-  --signer-workflow brabao/DatabaseTUI/.github/workflows/release.yml`,
-      },
-    },
-  },
 ];

@@ -53,7 +53,7 @@ export const landing = {
     ],
     installEyebrow: '-- install',
     installTitle: 'Install it now',
-    installLead: 'On Linux and macOS, on Android through Termux, or from source.',
+    installLead: 'On Linux and macOS, on Android through Termux, or from source. The installer checks the SHA-256 of the build and never uses sudo.',
     installComments: {
       unix: '# Linux and macOS',
       termux: '# Android, in Termux',
@@ -94,7 +94,7 @@ export const landing = {
     ],
     installEyebrow: '-- instalação',
     installTitle: 'Instale agora',
-    installLead: 'No Linux e no macOS, no Android pelo Termux, ou a partir do código.',
+    installLead: 'No Linux e no macOS, no Android pelo Termux, ou a partir do código. O instalador confere o SHA-256 do build e nunca usa sudo.',
     installComments: {
       unix: '# Linux e macOS',
       termux: '# Android, no Termux',
