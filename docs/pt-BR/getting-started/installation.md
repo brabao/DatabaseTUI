@@ -16,7 +16,7 @@ O instalador escolhe o da sua máquina, confere o SHA-256 e copia o `databasetui
 ```sh
 curl -fsSL https://github.com/brabao/DatabaseTUI/releases/latest/download/install.sh | sh
 # um release específico, outra pasta:
-curl -fsSL https://github.com/brabao/DatabaseTUI/releases/latest/download/install.sh | sh -s -- --version v0.3.1 --to ~/bin
+curl -fsSL https://github.com/brabao/DatabaseTUI/releases/latest/download/install.sh | sh -s -- --version v0.4.0 --to ~/bin
 ```
 
 - `--to PASTA` (ou `DATABASETUI_INSTALL_DIR=PASTA`) instala em outro lugar; a pasta é
@@ -31,11 +31,11 @@ curl -fsSL https://github.com/brabao/DatabaseTUI/releases/latest/download/instal
 O checksum pega um download corrompido; ele não prova de onde o arquivo veio. Cada arquivo
 tem um atestado de procedência assinado que o liga ao workflow de release deste
 repositório e à tag do release. Para conferir, baixe o arquivo e verifique com o
-[GitHub CLI](https://cli.github.com), indicando o release (aqui `v0.3.1`):
+[GitHub CLI](https://cli.github.com), indicando o release (aqui `v0.4.0`):
 
 ```sh
 gh attestation verify databasetui-x86_64-unknown-linux-musl.tar.gz --repo brabao/DatabaseTUI \
-  --source-ref refs/tags/v0.3.1 \
+  --source-ref refs/tags/v0.4.0 \
   --signer-workflow brabao/DatabaseTUI/.github/workflows/release.yml
 ```
 
