@@ -10,8 +10,10 @@ use serde::{Deserialize, Deserializer};
 
 use super::keys::KeySettings;
 use crate::clipboard::ClipboardMode;
+use crate::db::types::DriverKind;
 use crate::i18n::{trf, Msg};
 use crate::sql::complete::KeywordCase;
+use crate::sql::params::ParamFormat;
 use crate::ui::theme::ColorMode;
 
 /// How the editor indents.
@@ -169,6 +171,50 @@ fn auto_open_delay<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error
             AUTO_OPEN_DELAY_MS.start(),
             AUTO_OPEN_DELAY_MS.end()
         )))
+    }
+}
+
+/// The `[parameters]` table: which placeholder formats ask for a value when
+/// a statement runs ([`crate::sql::params`]). `formats` holds for every
+/// engine; a list named after an engine replaces it there. An empty list
+/// turns parameters off.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ParameterSettings {
+    /// The formats of every engine without its own list.
+    pub formats: Vec<ParamFormat>,
+    /// PostgreSQL's formats, when set.
+    pub postgres: Option<Vec<ParamFormat>>,
+    /// MySQL's formats, when set.
+    pub mysql: Option<Vec<ParamFormat>>,
+    /// MariaDB's formats, when set.
+    pub mariadb: Option<Vec<ParamFormat>>,
+    /// SQLite's formats, when set.
+    pub sqlite: Option<Vec<ParamFormat>>,
+}
+
+impl Default for ParameterSettings {
+    fn default() -> Self {
+        ParameterSettings {
+            formats: ParamFormat::ALL.to_vec(),
+            postgres: None,
+            mysql: None,
+            mariadb: None,
+            sqlite: None,
+        }
+    }
+}
+
+impl ParameterSettings {
+    /// The formats that ask for a value on a connection of kind `kind`.
+    pub fn formats_for(&self, kind: DriverKind) -> &[ParamFormat] {
+        match kind {
+            DriverKind::Postgres => self.postgres.as_ref(),
+            DriverKind::Mysql => self.mysql.as_ref(),
+            DriverKind::Mariadb => self.mariadb.as_ref(),
+            DriverKind::Sqlite => self.sqlite.as_ref(),
+        }
+        .unwrap_or(&self.formats)
     }
 }
 
@@ -456,6 +502,8 @@ pub struct Settings {
     pub completion: CompletionSettings,
     /// The SQL formatter (`[format]`).
     pub format: FormatSettings,
+    /// Query parameters (`[parameters]`).
+    pub parameters: ParameterSettings,
     /// The raw `[theme]` value, validated field by field by
     /// [`crate::ui::theme::Theme::resolve`] so a bad color never discards
     /// the rest of the file. `None` when the section is absent.
@@ -487,6 +535,7 @@ impl Default for Settings {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             completion: CompletionSettings::default(),
             format: FormatSettings::default(),
+            parameters: ParameterSettings::default(),
             theme: None,
             color_mode: ColorMode::default(),
             keys: KeySettings::default(),
@@ -592,6 +641,51 @@ mod tests {
                 trim_trailing_whitespace: true,
             }
         );
+    }
+
+    #[test]
+    fn parameters_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let s = Settings::default();
+        assert_eq!(
+            s.parameters.formats_for(DriverKind::Mysql),
+            ParamFormat::ALL
+        );
+
+        std::fs::write(
+            &path,
+            "[parameters]\nformats = [\"${}\", \":name\"]\npostgres = []\nsqlite = [\"?\", \"$1\", \"#{}\"]\n",
+        )
+        .unwrap();
+        let (s, warn) = Settings::load(&path);
+        assert_eq!(warn, None);
+        let p = &s.parameters;
+        assert_eq!(
+            p.formats_for(DriverKind::Mysql),
+            [ParamFormat::Template, ParamFormat::Named]
+        );
+        assert_eq!(
+            p.formats_for(DriverKind::Mariadb),
+            [ParamFormat::Template, ParamFormat::Named]
+        );
+        assert!(p.formats_for(DriverKind::Postgres).is_empty());
+        assert_eq!(
+            p.formats_for(DriverKind::Sqlite),
+            [
+                ParamFormat::Question,
+                ParamFormat::Numbered,
+                ParamFormat::Mybatis
+            ]
+        );
+
+        // An unknown format or key is an error: the defaults and a warning.
+        for bad in ["formats = [\"@name\"]", "postgress = []"] {
+            std::fs::write(&path, format!("[parameters]\n{bad}\n")).unwrap();
+            let (s, warn) = Settings::load(&path);
+            assert_eq!(s, Settings::default(), "{bad}");
+            assert!(warn.is_some(), "{bad}");
+        }
     }
 
     #[test]
