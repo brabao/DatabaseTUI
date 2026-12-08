@@ -26,8 +26,13 @@ use databasetui::i18n;
 use databasetui::paths::AppPaths;
 use databasetui::secrets::{KeyringStore, Secrets};
 use databasetui::ssh::{SshEnv, Tunnels};
+use databasetui::ui::wide_backend::WideSafe;
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
+
+/// The terminal backend: crossterm on stdout, with wide glyphs drawn so that
+/// no terminal leaves stale text beside them (see [`WideSafe`]).
+type Backend = WideSafe<CrosstermBackend<Stdout>>;
 
 /// The static Linux release builds use mimalloc: with musl's own allocator,
 /// formatting a large file takes about twice as long (numbers in
@@ -264,7 +269,7 @@ fn report_lost_writes(unfinished: usize, rx: &Receiver<AppEvent>) {
 /// The UI loop: draw, wait for an event (or the poll timeout), then drain
 /// everything pending before drawing again.
 fn run(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    terminal: &mut Terminal<Backend>,
     app: &mut App,
     rx: &Receiver<AppEvent>,
 ) -> anyhow::Result<()> {
@@ -359,14 +364,14 @@ fn cursor_style(shape: CursorShape) -> cursor::SetCursorStyle {
 /// Enters raw mode and the alternate screen, enables bracketed paste and the
 /// mouse, and clears the screen. Asks the terminal nothing, so it never
 /// waits for an answer (see [`write_setup`]).
-fn setup_terminal(mouse: bool) -> anyhow::Result<Terminal<CrosstermBackend<Stdout>>> {
+fn setup_terminal(mouse: bool) -> anyhow::Result<Terminal<Backend>> {
     enable_raw_mode().context("enabling raw mode")?;
     TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
     // Before the write: a write that fails halfway still gets undone.
     MOUSE_ON.store(mouse, Ordering::SeqCst);
     let mut out = io::stdout();
     write_setup(&mut out, mouse).context("entering the alternate screen")?;
-    Terminal::new(CrosstermBackend::new(out)).context("creating terminal")
+    Terminal::new(WideSafe(CrosstermBackend::new(out))).context("creating terminal")
 }
 
 /// Writes the commands that prepare the screen: the alternate screen,

@@ -19,5 +19,6 @@ pub mod statusbar;
 pub mod tabs_bar;
 pub mod theme;
 pub mod tooltip;
+pub mod wide_backend;
 
 pub use theme::Theme;
