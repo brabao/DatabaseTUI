@@ -89,7 +89,10 @@ pub(super) fn locate(
                 TokenKind::Whitespace => None,
                 TokenKind::String if cursor == t.end && string_closed(text, d) => Some(idx),
                 TokenKind::Comment if cursor == t.end && block_comment_closed(text, d) => Some(idx),
-                TokenKind::String | TokenKind::Comment | TokenKind::Number => {
+                TokenKind::String
+                | TokenKind::Comment
+                | TokenKind::Number
+                | TokenKind::Parameter => {
                     return Ok(Located::nothing(cursor));
                 }
                 _ if cursor < t.end => return Ok(Located::nothing(cursor)),
