@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-08
+
 ### Fixed
 
 - When an agent statement leaves its transaction aborted or ended (a PostgreSQL error in a
@@ -14,6 +16,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that statement's error, and the app's rollback runs before the agent's next statement. The
   database session now reports a failed statement's transaction state before the failure;
   before, the agent's next statement could be sent first and be undone by the rollback.
+- In Portuguese, the agent mode button's tooltip names the mode as the button does ("Leitura",
+  "Livre"), not in English.
+- Every hovered button is drawn inverted: the editor tab's close, new tab and save buttons, the
+  connection and transaction in the editor's header and the find bar's buttons too, as the
+  panels' icon bars already were.
+- A button under the completion list shows no tooltip.
+- A tooltip's border stays whole when its edge falls on half of an emoji.
+- A tooltip with no icon (the transaction mode's) starts at its padding, with no extra blank.
+- The status bar cuts a long message between emoji, never inside a joined emoji or one with a
+  variation selector, so it no longer runs past its width.
+- With `icons = "nerd"`, the result summary in the status bar (✓, ■, ✗) uses Nerd Font glyphs
+  like the rest of the interface.
 
 ## [0.3.0] - 2026-12-08
 
