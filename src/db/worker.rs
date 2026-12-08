@@ -43,6 +43,11 @@
 //!    ([`Session::sync_state`]), and a reported autocommit flag becomes the
 //!    tab's mode.
 //!
+//! A `Failed` waits for step 6: it comes after the `TxState` and
+//! `DatabaseChanged` the failure caused, so whoever acts on it at once (the
+//! agent answers the model) already knows the transaction it left. A `Done`
+//! keeps its place before them.
+//!
 //! A result whose size is an exact multiple of [`PAGE_SIZE`] completes without
 //! an extra `FetchMore` when the driver has already finished.
 //!
@@ -191,7 +196,7 @@
 
 use std::collections::VecDeque;
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
@@ -602,10 +607,7 @@ pub fn spawn_session(
         read_only,
         agent,
     } = spec;
-    let progress = Emitter {
-        id,
-        tx: events.clone(),
-    };
+    let progress = Emitter::new(id, events.clone());
     let outer = ctx.progress.take();
     ctx.progress = Some(Arc::new(move |stage: ConnectStage| {
         if let Some(outer) = &outer {
@@ -636,11 +638,8 @@ pub fn spawn_session_with(
     events: Sender<(SessionId, SessionEvent)>,
 ) -> SessionHandle {
     let (tx, rx) = tmpsc::unbounded_channel();
-    let watcher = Emitter {
-        id,
-        tx: events.clone(),
-    };
-    let worker = rt.spawn(run_worker(open, mode, Emitter { id, tx: events }, rx));
+    let watcher = Emitter::new(id, events.clone());
+    let worker = rt.spawn(run_worker(open, mode, Emitter::new(id, events), rx));
     // The panic watch: a worker that panicked tells the UI before going.
     rt.spawn(async move {
         if let Err(e) = worker.await {
@@ -668,11 +667,83 @@ pub(crate) fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
 struct Emitter {
     id: SessionId,
     tx: Sender<(SessionId, SessionEvent)>,
+    /// The `Failed` of the statement running, held until the state it left
+    /// was reported ([`Emitter::hold_failure`]).
+    held: Mutex<Hold>,
+}
+
+/// Whether [`Emitter`] holds back the `Failed` of a statement (its run and
+/// index), and the one it holds.
+#[derive(Default)]
+enum Hold {
+    #[default]
+    Off,
+    On {
+        run_id: u64,
+        index: usize,
+        failed: Option<Box<SessionEvent>>,
+    },
 }
 
 impl Emitter {
+    fn new(id: SessionId, tx: Sender<(SessionId, SessionEvent)>) -> Emitter {
+        Emitter {
+            id,
+            tx,
+            held: Mutex::default(),
+        }
+    }
+
     fn emit(&self, ev: SessionEvent) {
+        if let SessionEvent::Failed {
+            run_id: run,
+            index: at,
+            ..
+        } = &ev
+        {
+            // Only the statement's own: a run it cancels (queued behind a
+            // drain) is reported at once.
+            if let Hold::On {
+                run_id,
+                index,
+                failed,
+            } = &mut *self.hold_lock()
+            {
+                if (run, at) == (&*run_id, &*index) {
+                    *failed = Some(Box::new(ev));
+                    return;
+                }
+            }
+        }
         let _ = self.tx.send((self.id, ev));
+    }
+
+    /// From now on the `Failed` of statement `index` of run `run_id` waits
+    /// for [`Emitter::release_failure`], so that the `TxState` the failure
+    /// caused goes out before it.
+    fn hold_failure(&self, run_id: u64, index: usize) {
+        *self.hold_lock() = Hold::On {
+            run_id,
+            index,
+            failed: None,
+        };
+    }
+
+    /// Sends the `Failed` held since [`Emitter::hold_failure`], if any, and
+    /// stops holding.
+    fn release_failure(&self) {
+        if let Hold::On {
+            failed: Some(ev), ..
+        } = std::mem::take(&mut *self.hold_lock())
+        {
+            let _ = self.tx.send((self.id, *ev));
+        }
+    }
+
+    fn hold_lock(&self) -> std::sync::MutexGuard<'_, Hold> {
+        self.held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -1182,6 +1253,7 @@ impl<'a> Worker<'a> {
                 return self.not_started(run_id, index, abort);
             }
             let mut cancels = Cancels::new(session.cancel_handle(), session.cancel_retry());
+            self.out.hold_failure(run_id, index);
             let end = match kind {
                 RunKind::Query => {
                     let kind = classify(&sql, self.dialect);
@@ -1212,13 +1284,17 @@ impl<'a> Worker<'a> {
                 }
             };
             if let StmtEnd::Stop(end @ (RunEnd::Close | RunEnd::Lost(_))) = end {
+                self.out.release_failure();
                 return end;
             }
             // A cancellation still in flight could reach whatever runs next.
-            if let Err(e) = cancels.settle().await {
-                return RunEnd::Lost(e);
-            }
-            if let Err(e) = self.after_statement(session).await {
+            let settled = match cancels.settle().await {
+                Ok(()) => self.after_statement(session).await,
+                Err(e) => Err(e),
+            };
+            // A failure goes out after the state it left (`after_statement`).
+            self.out.release_failure();
+            if let Err(e) = settled {
                 return RunEnd::Lost(e);
             }
             if let StmtEnd::Stop(end) = end {
@@ -2016,6 +2092,9 @@ mod tests {
         proceed: Arc<Notify>,
         /// What [`Session::writes_done_before_rows`] answers.
         writes_done: bool,
+        /// What [`Session::tx_state`] answers: `"abort"` fails and leaves it
+        /// `Failed`, as a PostgreSQL error inside a transaction does.
+        tx: TxState,
     }
 
     #[async_trait]
@@ -2083,6 +2162,13 @@ mod tests {
                         extra_results: 0,
                     })
                 }
+                "abort" => {
+                    self.tx = TxState::Failed;
+                    return Err(DbError::Query {
+                        message: "aborted".into(),
+                        position: None,
+                    });
+                }
                 _ => {}
             }
             // Not running yet: the first interrupt is lost.
@@ -2127,7 +2213,7 @@ mod tests {
             self.writes_done
         }
         fn tx_state(&self) -> TxState {
-            TxState::Idle
+            self.tx
         }
         async fn set_tx_mode(&mut self, _: TxMode) -> Result<(), DbError> {
             Ok(())
@@ -2208,8 +2294,9 @@ mod tests {
                 entered: entered_tx,
                 proceed: fake_proceed,
                 writes_done,
+                tx: TxState::Idle,
             };
-            let out = Emitter { id: 1, tx: etx };
+            let out = Emitter::new(1, etx);
             let known = Known {
                 tx: TxState::Idle,
                 mode: TxMode::Auto,
@@ -2263,6 +2350,39 @@ mod tests {
             ));
             assert!(self.entered.try_recv().is_err(), "next statement started");
         }
+    }
+
+    /// Whoever acts on a failure (the agent answers the model at once) must
+    /// already know the transaction state the failure left: the `TxState`
+    /// comes before the `Failed`.
+    #[test]
+    fn failed_statement_reports_its_tx_state_before_the_failure() {
+        let h = spawn_fake();
+        h.handle.send(SessionCommand::Execute {
+            run_id: 1,
+            statements: vec!["abort".into()],
+        });
+        assert!(matches!(h.next(), SessionEvent::Started { index: 0, .. }));
+        h.entered.recv_timeout(TIMEOUT).expect("execute entered");
+        assert!(
+            matches!(
+                h.next(),
+                SessionEvent::TxState {
+                    state: TxState::Failed,
+                    ..
+                }
+            ),
+            "the state first"
+        );
+        assert!(matches!(
+            h.next(),
+            SessionEvent::Failed {
+                index: 0,
+                error: DbError::Query { .. },
+                ..
+            }
+        ));
+        h.assert_quiet();
     }
 
     #[test]
