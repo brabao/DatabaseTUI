@@ -4,6 +4,7 @@
 pub mod complete;
 pub(crate) mod keywords;
 mod lexer;
+pub mod params;
 pub mod safety;
 mod statement;
 
