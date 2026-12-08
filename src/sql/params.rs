@@ -121,6 +121,17 @@ pub fn find(
     out
 }
 
+/// The values the user gave for the parameters of a run of `statements`
+/// (as written), by label.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BoundParams {
+    /// The statements the values are for: a run of other statements asks
+    /// again.
+    pub statements: Vec<String>,
+    /// Each parameter's value, by label.
+    pub values: HashMap<String, String>,
+}
+
 /// The parameters of a run's statements.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunParams {

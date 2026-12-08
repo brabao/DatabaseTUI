@@ -19,6 +19,7 @@ use crate::editor::{Buffer, Pos};
 use crate::i18n::{tr, trf, Msg};
 use crate::output::{EntryUpdate, NewEntry, RunSource, RunStatus};
 use crate::result::{GridOutcome, ResultSet};
+use crate::sql::params::{BoundParams, Origin, RunParams};
 use crate::sql::safety::{destructive, DestructiveReason};
 use crate::sql::{is_explain, split_statements, Dialect};
 use crate::ssh::ConnectStage;
@@ -73,6 +74,14 @@ pub(super) fn error_cursor(
     Some(buf.pos_at_byte(start + within))
 }
 
+/// A run's statements with their parameters filled in and their offsets,
+/// each one's [`Origin`] when it had parameters, and the values used.
+type ParamsFilled = (
+    Vec<(String, usize)>,
+    Vec<Option<Origin>>,
+    Option<BoundParams>,
+);
+
 /// What the user already agreed to for a run of the active tab, so
 /// [`App::run_active`] does not ask it again.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -89,6 +98,9 @@ pub(super) struct RunConsent {
     /// may abort it (every engine but MySQL and MariaDB, see
     /// [`App::run_active`]).
     pub aborting_tx: bool,
+    /// The values typed in the [`Modal::Params`](crate::ui::modal::Modal::Params)
+    /// for the parameters of a run of exactly its statements.
+    pub params: Option<BoundParams>,
 }
 
 impl RunConsent {
@@ -98,17 +110,20 @@ impl RunConsent {
         kind: RunKind,
         confirmed: Option<Vec<String>>,
         aborting_tx: bool,
+        params: Option<BoundParams>,
     ) -> RunConsent {
         match kind {
             RunKind::Query => RunConsent {
                 destructive: confirmed,
                 analyze: None,
                 aborting_tx,
+                params,
             },
             RunKind::Explain { .. } => RunConsent {
                 destructive: None,
                 analyze: confirmed,
                 aborting_tx,
+                params,
             },
         }
     }
@@ -161,7 +176,7 @@ impl App {
     /// when it starts, which may change while the first dialog is open
     /// (it is looked at afresh after it). Without a connection, the
     /// picker opens and the run follows the choice.
-    pub(super) fn run_active(&mut self, consent: RunConsent, kind: RunKind) {
+    pub(super) fn run_active(&mut self, mut consent: RunConsent, kind: RunKind) {
         if self.tx_waits_on(self.tabs.active().id, super::tx::TxTarget::Editor) {
             // Its Commit/Rollback is queued: a run would come first.
             self.refuse_while_busy();
@@ -184,6 +199,15 @@ impl App {
             self.set_status(tr(Msg::NoStatement), MessageLevel::Warning);
             return;
         }
+        // The parameters come first: everything after (the checks, the
+        // confirmations, the run) is about the statements with their values.
+        let params = consent.params.take();
+        let Some((located, origins, params)) =
+            self.fill_params(&cfg, dialect, kind, located, statements, params)
+        else {
+            return;
+        };
+        let statements: Vec<String> = located.iter().map(|(sql, _)| sql.clone()).collect();
         if kind != RunKind::Query && statements.iter().any(|s| is_explain(s, dialect)) {
             let key = self.bindings.key_hint(super::keys::Action::Run);
             self.set_status(
@@ -203,6 +227,7 @@ impl App {
                 RunKind::Explain { analyze: false } => false,
             };
             if asked {
+                self.confirming_params = params;
                 return;
             }
         }
@@ -226,6 +251,7 @@ impl App {
                     tab: tab.id,
                     kind,
                     confirmed,
+                    params,
                 },
             });
             return;
@@ -273,6 +299,7 @@ impl App {
         tab.running = Some(run_id);
         // A drain goes on: the new run waits behind it.
         tab.confirmed_run = confirmed;
+        tab.run_params = params;
         tab.fetching = false;
         // The new run's results replace every result tab.
         tab.results.clear();
@@ -285,6 +312,9 @@ impl App {
             &located,
         );
         run.buffer_version = tab.buffer.version();
+        for (st, origin) in run.statements.iter_mut().zip(origins) {
+            st.origin = origin;
+        }
         run.kind = kind;
         run.database = tab
             .session_database
@@ -300,6 +330,77 @@ impl App {
         if self.vis.bottom.is_none() {
             self.vis.bottom = Some(BottomTab::Result);
         }
+    }
+
+    /// The statements of a run (`located`, as written, with their offsets)
+    /// with their parameters filled in, each with its [`Origin`] when it had
+    /// any, and the values used. With parameters in the formats `cfg`'s
+    /// engine reads and no values for exactly these statements (`params`),
+    /// opens the [`Modal::Params`](crate::ui::modal::Modal::Params) (with
+    /// the values typed last) and gives `None`: the run waits for it.
+    fn fill_params(
+        &mut self,
+        cfg: &ConnectionConfig,
+        dialect: Dialect,
+        kind: RunKind,
+        located: Vec<(String, usize)>,
+        statements: Vec<String>,
+        params: Option<BoundParams>,
+    ) -> Option<ParamsFilled> {
+        let formats = self.parameter_settings.formats_for(cfg.kind);
+        let found = RunParams::scan(&statements, dialect, formats);
+        if found.is_empty() {
+            let none = vec![None; located.len()];
+            return Some((located, none, None));
+        }
+        let Some(bound) = params.filter(|p| p.statements == statements) else {
+            let fields = found
+                .labels
+                .iter()
+                .map(|l| {
+                    let value = self.param_memory.get(l).cloned().unwrap_or_default();
+                    (l.clone(), value)
+                })
+                .collect();
+            self.modal = Some(super::Modal::Params(crate::ui::modal::ParamsState {
+                tab: self.tabs.active().id,
+                kind,
+                statements,
+                fields,
+                focus: 0,
+            }));
+            return None;
+        };
+        let (filled, origins): (Vec<_>, Vec<_>) = found
+            .substitute(&statements, &bound.values)
+            .into_iter()
+            .zip(&located)
+            .map(|((sql, origin), (_, offset))| ((sql, *offset), origin))
+            .unzip();
+        Some((filled, origins, Some(bound)))
+    }
+
+    /// The [`Modal::Params`](crate::ui::modal::Modal::Params) was sent:
+    /// remembers its values (for the next time they are asked) and runs its
+    /// tab with them, when it is still the active one.
+    pub(super) fn run_with_params(&mut self) {
+        let Some(super::Modal::Params(st)) = self.modal.take() else {
+            return;
+        };
+        self.param_memory
+            .extend(st.fields.iter().map(|(l, v)| (l.clone(), v.clone())));
+        if self.tabs.active().id != st.tab {
+            return;
+        }
+        let params = BoundParams {
+            statements: st.statements,
+            values: st.fields.into_iter().collect(),
+        };
+        let consent = RunConsent {
+            params: Some(params),
+            ..RunConsent::default()
+        };
+        self.run_active(consent, st.kind);
     }
 
     /// On a production connection (`cfg`), asks before running the
@@ -1380,7 +1481,12 @@ fn failure_status(tab: &EditorTab, index: usize, position: Option<usize>, msg: S
         let run = tab.pending.as_ref()?;
         let st = run.statements.get(index)?;
         let edited = tab.buffer.version() != run.buffer_version;
-        error_cursor(&tab.buffer, &st.sql, Some(st.offset), Some(p), edited)
+        // With parameters filled in, the editor holds the text as written.
+        let (sql, p) = match &st.origin {
+            Some(o) => (o.sql.as_str(), o.position(p)),
+            None => (st.sql.as_str(), p),
+        };
+        error_cursor(&tab.buffer, sql, Some(st.offset), Some(p), edited)
     });
     match at {
         Some(at) => trf(

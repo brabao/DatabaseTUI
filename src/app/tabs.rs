@@ -38,6 +38,9 @@ pub struct PendingStatement {
     /// Key of its history entry when it was recorded at its first page and
     /// still awaits its final outcome (an update under this key).
     pub entry_key: Option<u64>,
+    /// The statement as written, when its parameters were filled in: the
+    /// editor holds that text, so an error's position maps back to it.
+    pub origin: Option<crate::sql::params::Origin>,
 }
 
 /// How a statement ended, for its history entry.
@@ -119,6 +122,7 @@ impl PendingRun {
                     started: None,
                     recorded: false,
                     entry_key: None,
+                    origin: None,
                 })
                 .collect(),
             current: None,
@@ -307,6 +311,10 @@ pub struct EditorTab {
     /// ANALYZE runs): the run redone after a password prompt does not ask
     /// again for exactly these.
     pub confirmed_run: Option<Vec<String>>,
+    /// The parameter values of the last run sent, so a run sent again
+    /// (after a password) does not ask for them again (for the same
+    /// statements).
+    pub run_params: Option<crate::sql::params::BoundParams>,
     /// The database the session reported it is in (`Connected`,
     /// `DatabaseChanged`), which `database` may leave unnamed (`None`).
     pub session_database: Option<String>,
@@ -397,6 +405,7 @@ impl EditorTab {
             tx_mode: TxMode::Auto,
             chosen_mode: None,
             confirmed_run: None,
+            run_params: None,
             session_database: None,
             use_pending: None,
             ddl_pending: false,

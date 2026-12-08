@@ -552,7 +552,8 @@ impl App {
                     // The run was sent once: a confirmation it had still
                     // holds (for the same statements).
                     let confirmed = self.tabs.active().confirmed_run.clone();
-                    let consent = super::exec::RunConsent::accepted(kind, confirmed, false);
+                    let params = self.tabs.active().run_params.clone();
+                    let consent = super::exec::RunConsent::accepted(kind, confirmed, false, params);
                     self.run_active(consent, kind);
                 }
             }
