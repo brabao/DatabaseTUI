@@ -64,9 +64,9 @@ Sleep 1.5s
 Ctrl+]
 Type@0ms "mc 26 19."
 Sleep 14s
-# Free mode with the [Read-only Ctrl+L] button, then the go-ahead.
+# Free mode with the ◐ button on the AI border, then the go-ahead.
 Ctrl+]
-Type@0ms "mc 78 31."
+Type@0ms "mc 35 13."
 Sleep 1.5s
 Type "Go ahead, create it and measure again."
 Sleep 500ms
@@ -74,7 +74,7 @@ Enter
 Sleep 10s
 Screenshot docs/media/ai.png
 Sleep 1.5s
-# [Commit F7] of the AI tab: the index becomes permanent.
+# The ✓ (Commit) of the AI border: the index becomes permanent.
 Ctrl+]
-Type@0ms "mc 91 31."
+Type@0ms "mc 38 13."
 Sleep 3s

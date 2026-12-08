@@ -45,12 +45,12 @@ Sleep 500ms
 Show
 
 Sleep 1s
-# Double click a file, run it with [▶ Run F5], click a tab.
+# Double click a file, run it with ▶ on the editor's header, click a tab.
 Ctrl+]
 Type@0ms "mC 6 2."
 Sleep 1.2s
 Ctrl+]
-Type@0ms "mc 30 19."
+Type@0ms "mc 39 2."
 Sleep 1.5s
 Ctrl+]
 Type@0ms "mc 40 1."
@@ -67,9 +67,9 @@ Type@0ms "mC 58 25."
 Sleep 1.8s
 Escape
 Sleep 600ms
-# [Export e] of the result opens the export dialog.
+# ⤓ (Export) of the result opens the export dialog.
 Ctrl+]
-Type@0ms "mc 38 31."
+Type@0ms "mc 41 20."
 Sleep 1.8s
 Escape
 Sleep 600ms
@@ -94,7 +94,7 @@ Screenshot docs/media/mouse.png
 Ctrl+]
 Type@0ms "mC 60 12."
 Sleep 2s
-# [+] of the tab bar opens a new tab.
+# + of the tab bar opens a new tab.
 Ctrl+]
-Type@0ms "mc 112 1."
+Type@0ms "mc 95 1."
 Sleep 1.5s
