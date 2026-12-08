@@ -128,9 +128,6 @@ fn draw_strip(
     }
 }
 
-/// The panel's title for result tab `tab`: `Plan` for a plan, else
-/// [`title`] of its result. Until the status bar shows it (the summary),
-/// nothing draws it.
 /// How the status bar colors a result's summary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SummaryTone {

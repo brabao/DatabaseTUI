@@ -109,7 +109,7 @@ pub(super) struct MouseState {
 impl App {
     /// The pointer moved to `(x, y)` without a button held (mode 1003).
     /// Over an icon button it starts that button's hover (its tooltip
-    /// shows [`TOOLTIP_DELAY`] later); elsewhere, or under a dialog, the
+    /// shows `TOOLTIP_DELAY`, 300 ms, later); elsewhere, or under a dialog, the
     /// hover ends. Returns whether the screen must be drawn again: only
     /// when the button under the pointer changed, "none" included.
     pub fn pointer_moved(&mut self, x: u16, y: u16) -> bool {
