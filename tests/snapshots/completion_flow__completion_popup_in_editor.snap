@@ -3,7 +3,7 @@ source: tests/completion_flow.rs
 expression: screen
 ---
 ╭ Arquivos ────────────╮ 📄  console-1●                                                              
-│  a.sql               │╭ 🐘  fake/app ─────────────────────────────────────────────────────────────╮
+│  📄  a.sql            │╭ 🐘  fake/app ─────────────────────────────────────────────────────────────╮
 │                      ││1 SELECT * FROM orders o WHERE o.                                         │
 │                      ││                                 ╭────────────────────────────╮           │
 │                      ││                                 │c customer_id   int · orders│           │
@@ -14,7 +14,7 @@ expression: screen
 │                      ││                                                                          │
 ╰──────────────────────╯│                                                                          │
 ╭ Bancos ──────────────╮│                                                                          │
-│▸ fake                ││                                                                          │
+│▸ 🐘  fake             ││                                                                          │
 │                      ││                                                                          │
 │                      ││                                                                          │
 │                      ││                                                                          │

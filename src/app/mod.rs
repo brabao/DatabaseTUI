@@ -821,6 +821,11 @@ impl App {
         self.tree.selected_index(&self.cache)
     }
 
+    /// The visible rows of the Databases panel.
+    pub fn db_tree_rows(&self) -> Vec<crate::ui::db_tree::TreeRow> {
+        self.tree.rows(&self.cache)
+    }
+
     /// State of the Output panel.
     pub fn output(&self) -> &OutputPanelState {
         &self.output

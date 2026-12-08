@@ -736,3 +736,54 @@ fn status_right_icons_lit_for_shown_panels() {
     let files = status_cell(&mut t, "▤");
     assert_eq!(files.fg, theme.dim);
 }
+
+// ---- Task 7: tree and file icons ----
+
+/// A buttons-on app in icon set `set`, with the fixture connection picked
+/// and opened in the Databases panel down to its tables.
+fn tree_app(set: databasetui::ui::icons::IconSet) -> TestApp {
+    let mut t = TestApp::with_settings(|s| {
+        s.buttons = true;
+        s.icons = set;
+    });
+    t.pick_connection();
+    // Databases (F2), open the connection, then its first schema.
+    t.plain(KeyCode::F(2));
+    t.plain(KeyCode::Right);
+    t.pump_until("the schemas", TIMEOUT, |a| {
+        a.db_tree_rows().iter().any(|r| r.depth == 1)
+    });
+    t.plain(KeyCode::Down);
+    t.plain(KeyCode::Right);
+    t.pump_until("the tables", TIMEOUT, |a| {
+        let rows = a.db_tree_rows();
+        rows.iter().any(|r| r.depth == 2) && rows.iter().all(|r| !r.loading)
+    });
+    t
+}
+
+#[test]
+fn none_set_draws_no_emoji_anywhere() {
+    use unicode_width::UnicodeWidthStr;
+    let mut t = tree_app(databasetui::ui::icons::IconSet::None);
+    let buf = frame(&mut t);
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            let sym = buf[(x, y)].symbol();
+            assert!(sym.width() < 2, "a wide {sym:?} at ({x},{y})");
+        }
+    }
+}
+
+#[test]
+fn tree_snapshot_emoji_nerd_none() {
+    use databasetui::ui::icons::IconSet;
+    for (set, tag) in [
+        (IconSet::Emoji, "emoji"),
+        (IconSet::Nerd, "nerd"),
+        (IconSet::None, "none"),
+    ] {
+        let mut t = tree_app(set);
+        insta::assert_snapshot!(format!("tree_icons_{tag}"), t.screen());
+    }
+}

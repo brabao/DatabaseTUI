@@ -3,7 +3,7 @@ source: tests/buttons_flow.rs
 expression: "t.screen_sized(80, 24)"
 ---
 ╭ Arquivos ── + +/ ✎ ✗ ╮ 📄  ⠋ console-1●  × +                                   
-│  a.sql               │╭ 🪶  fixture ─ ▶ ■  ◇ ◆ ≡  ✓ ↺  ⌕ ─────────────────────╮
+│  📄  a.sql            │╭ 🪶  fixture ─ ▶ ■  ◇ ◆ ≡  ✓ ↺  ⌕ ─────────────────────╮
 │                      ││1 select name from customers                          │
 │                      ││                                                      │
 │                      ││                                                      │
@@ -12,7 +12,7 @@ expression: "t.screen_sized(80, 24)"
 │                      ││                                                      │
 ╰──────────────────────╯│                                                      │
 ╭ Bancos ─── + ✎ ✗ ↻ ⌕ ╮│                                                      │
-│▸ fixture             ││                                                      │
+│▸ 🪶  fixture          ││                                                      │
 │                      ││                                                      │
 │                      ││                                                      │
 │                      │╰──────────────────────────────────────────────────────╯
