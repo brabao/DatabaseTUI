@@ -1200,6 +1200,30 @@ fn open_export(t: &mut TestApp) {
     assert!(matches!(t.app.modal(), Some(Modal::Export(_))));
 }
 
+/// Points the open export dialog at a file in the app's own temporary
+/// directory, so an export never writes to (or finds a file in) the home
+/// directory, and the field is back on the format.
+fn export_to_tmp(t: &mut TestApp) {
+    use databasetui::ui::modal::ExportField;
+    let form = |t: &TestApp| match t.app.modal() {
+        Some(Modal::Export(st)) => st.clone(),
+        other => panic!("{other:?}"),
+    };
+    let field = form(t).field;
+    while form(t).field != ExportField::Path {
+        t.plain(KeyCode::Tab);
+    }
+    for _ in 0..form(t).path.chars().count() {
+        t.plain(KeyCode::Backspace);
+    }
+    let out = t.tmp.path().join("export.csv");
+    t.type_str(out.to_str().unwrap());
+    while form(t).field != field {
+        t.plain(KeyCode::Tab);
+    }
+    assert_eq!(form(t).path, out.to_str().unwrap());
+}
+
 /// The cell of the `◀` or `▶` that frames the format name of the open
 /// dialog (the dock has arrows of its own).
 fn arrow(t: &mut TestApp, which: &str) -> (u16, u16) {
@@ -1496,6 +1520,7 @@ fn copy_as_and_export_clicks_are_keys() {
     click_is_key("export", |_| {
         let mut t = TestApp::with_buttons();
         open_export(&mut t);
+        export_to_tmp(&mut t);
         t
     });
 }
