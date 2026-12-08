@@ -7,7 +7,8 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
-use unicode_width::UnicodeWidthChar;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use crate::ui::button_bar::ButtonId;
 use crate::ui::hit::HitMap;
@@ -73,15 +74,17 @@ pub fn cut_line(line: Line<'_>, max: usize) -> Line<'static> {
     let mut used = 0;
     for s in line.spans {
         let mut kept = String::new();
-        for c in s.content.chars() {
-            let cw = c.width().unwrap_or(0);
-            if used + cw > budget {
+        // By grapheme: an emoji sequence is one glyph, its width the
+        // terminal's, not the sum of its characters'.
+        for g in s.content.graphemes(true) {
+            let gw = g.width();
+            if used + gw > budget {
                 kept.push('…');
                 out.push(Span::styled(kept, s.style));
                 return Line::from(out);
             }
-            kept.push(c);
-            used += cw;
+            kept.push_str(g);
+            used += gw;
         }
         out.push(Span::styled(kept, s.style));
     }
@@ -272,6 +275,20 @@ mod tests {
         assert_eq!(buf[(5, 0)].fg, theme.warning);
         let cut = cut_line(Line::styled("abcdef", Style::default().fg(theme.error)), 3);
         assert_eq!(cut.spans[0].style.fg, Some(theme.error));
+    }
+
+    #[test]
+    fn cut_line_keeps_emoji_sequences_whole() {
+        use unicode_width::UnicodeWidthStr;
+        let text = |l: &Line<'_>| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>();
+        // A ZWJ family is one glyph of two columns.
+        let cut = cut_line(Line::raw("👨\u{200d}👩\u{200d}👧xyz"), 4);
+        assert_eq!(text(&cut), "👨\u{200d}👩\u{200d}👧x…");
+        // An emoji with VS16 takes two columns, not one.
+        for max in 1..6 {
+            let cut = cut_line(Line::raw("🛢\u{fe0f}abcdef"), max);
+            assert!(text(&cut).width() <= max, "{max}: {:?}", text(&cut));
+        }
     }
 
     #[test]

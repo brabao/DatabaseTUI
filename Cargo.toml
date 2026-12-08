@@ -69,6 +69,7 @@ thiserror = "2"
 anyhow = "1"
 async-trait = "0.1"
 futures-util = { version = "0.3", default-features = false }
+unicode-segmentation = "1.13"
 unicode-width = "0.2"
 # OSC 52 payloads. Same version sqlx pulls, so Cargo.lock keeps one base64.
 base64 = "0.22"
