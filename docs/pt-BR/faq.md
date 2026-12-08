@@ -27,7 +27,7 @@ Bancos, ou o 📄 das abas, mais estreito ou mais largo que as duas colunas que 
 dá a eles, e o ícone aparece cortado, sobreposto ao vizinho ou com um espaço sobrando. Use
 `icons = "none"` no `config.toml` para não desenhar ícones nas árvores e nas abas. Quadrados no lugar dos ícones indicam
 `icons = "nerd"` sem uma Nerd Font no terminal: instale uma ou volte para `icons = "emoji"`.
-Veja [Configuração](reference/config.md).
+Veja [Ícones](customization/icons.md).
 
 ## Por que o Ctrl+Alt+L não formata no KDE?
 

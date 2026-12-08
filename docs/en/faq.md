@@ -26,7 +26,7 @@ or the 📄 of the tabs, narrower or wider than the two columns databasetui give
 the icon looks cut, overlaps its neighbour or leaves a gap. Set `icons = "none"` in
 `config.toml` to draw no icons in the trees and tabs. Squares instead of icons mean `icons = "nerd"` without
 a Nerd Font in the terminal: install one or go back to `icons = "emoji"`. See
-[Settings](reference/config.md).
+[Icons](customization/icons.md).
 
 ## Why does Ctrl+Alt+L not format on KDE?
 
