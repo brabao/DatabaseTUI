@@ -25,6 +25,13 @@ pub enum TokenKind {
     Punct,
     /// Whitespace run.
     Whitespace,
+    /// A placeholder for a value the user fills in when the statement runs:
+    /// `${expr}`, `#{name}` (not in MySQL, where `#` starts a comment),
+    /// `:name` and `:...name` (not right after a word, a closing bracket, a
+    /// quote or `:`, so casts and slices stay operators), `$1`, and `?` and
+    /// `?1` (not in PostgreSQL, where `?` is a JSON operator). See
+    /// [`crate::sql::params`].
+    Parameter,
     /// Anything else.
     Unknown,
 }
@@ -323,6 +330,67 @@ fn quote_backslash(quote: u8, dialect: Dialect) -> Option<bool> {
     }
 }
 
+/// The end of a `${...}` or `#{...}` parameter whose `{` is at `open`: past
+/// the `}` that closes it on the same line (braces nest, and quoted runs of
+/// the host language, `'`, `"` and `` ` `` with `\\` escapes, are skipped).
+/// `None` when the line ends first or the braces hold only blanks, so the
+/// lexer stays line by line and `${}` stays as it was.
+fn braced_parameter_end(b: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = open;
+    let mut quote: Option<u8> = None;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'\n' {
+            return None;
+        }
+        match quote {
+            Some(_) if c == b'\\' => i += 1,
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None => match c {
+                b'\'' | b'"' | b'`' => quote = Some(c),
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let body = &b[open + 1..i];
+                        return (!body.iter().all(u8::is_ascii_whitespace)).then_some(i + 1);
+                    }
+                }
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The end of a `:name` or `:...name` parameter whose `:` is at `at`, or
+/// `None` when the `:` is not one: right after a word, a digit, `)`, `]`, a
+/// quote or another `:` (`x::int`, `'a'::text`, `arr[1:2]`), or not followed
+/// by a name (`:=`).
+fn named_parameter_end(b: &[u8], at: usize) -> Option<usize> {
+    let after_operand = at
+        .checked_sub(1)
+        .map(|p| b[p])
+        .is_some_and(|p| is_ident_char(p) || matches!(p, b':' | b')' | b']' | b'\'' | b'"' | b'`'));
+    if after_operand {
+        return None;
+    }
+    let mut j = at + 1;
+    if b[j.min(b.len())..].starts_with(b"...") {
+        j += 3;
+    }
+    if !b.get(j).is_some_and(|c| is_ident_start(*c)) {
+        return None;
+    }
+    while j < b.len() && is_ident_char(b[j]) && b[j] != b'$' {
+        j += 1;
+    }
+    Some(j)
+}
+
 /// If a dollar-quote opener `$tag$` starts at `start`, returns its length.
 fn dollar_tag_len(b: &[u8], start: usize) -> Option<usize> {
     let mut i = start + 1;
@@ -472,7 +540,9 @@ pub fn tokenize(src: &str, dialect: Dialect) -> Vec<Token> {
 /// gives the tokens of [`tokenize`] on the whole text, except that a token
 /// spanning a cut comes in two pieces of the same kind. This holds for cuts
 /// at the start of a line, at token boundaries (but for a MySQL `--` right
-/// before the cut, which is a comment only if the byte after it is blank),
+/// before the cut, which is a comment only if the byte after it is blank,
+/// and a `:` right after it, which is a `:name` parameter only if the byte
+/// before it does not end an operand),
 /// and inside whitespace and the bodies of strings, quoted identifiers and
 /// comments. It does not hold inside other tokens: their kind may depend on
 /// bytes after the cut (`sel` is an identifier, `select` a keyword). A
@@ -581,7 +651,23 @@ pub fn tokenize_from(src: &str, dialect: Dialect, state: LexState) -> (Vec<Token
             while j < b.len() && b[j].is_ascii_digit() {
                 j += 1;
             }
-            (TokenKind::Identifier, j)
+            (TokenKind::Parameter, j)
+        } else if let Some(end) = (matches!(c, b'$' | b'#') && next == Some(b'{'))
+            .then(|| braced_parameter_end(b, i + 1))
+            .flatten()
+        {
+            // `${expr}` and, outside MySQL (where `#` opened a comment
+            // above), `#{name}`.
+            (TokenKind::Parameter, end)
+        } else if let Some(end) = (c == b':').then(|| named_parameter_end(b, i)).flatten() {
+            (TokenKind::Parameter, end)
+        } else if c == b'?' && dialect != Dialect::Postgres {
+            // `?`, or SQLite's numbered `?1`.
+            let mut j = i + 1;
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            (TokenKind::Parameter, j)
         } else if is_ident_start(c) {
             let mut j = i + 1;
             while j < b.len() && is_ident_char(b[j]) {
@@ -750,6 +836,71 @@ pub(crate) mod tests {
         assert_eq!(pg[2].0, TokenKind::Semicolon);
     }
 
+    /// The parameter tokens of `src` under `d`.
+    fn params(src: &str, d: Dialect) -> Vec<&str> {
+        kinds(src, d)
+            .into_iter()
+            .filter(|(k, _)| *k == TokenKind::Parameter)
+            .map(|(_, t)| t)
+            .collect()
+    }
+
+    #[test]
+    fn parameters_of_every_form() {
+        let src = "select ${user.id}, #{name}, :status, :...ids, $1, ? from t";
+        assert_eq!(
+            params(src, Dialect::Sqlite),
+            ["${user.id}", "#{name}", ":status", ":...ids", "$1", "?"]
+        );
+        // `?` is a JSON operator in PostgreSQL, `#` a comment in MySQL.
+        assert_eq!(
+            params(src, Dialect::Postgres),
+            ["${user.id}", "#{name}", ":status", ":...ids", "$1"]
+        );
+        assert_eq!(
+            params("select ${a}, :b, $1, ? # #{c}", Dialect::Mysql),
+            ["${a}", ":b", "$1", "?"]
+        );
+        assert_eq!(params("values (?1, ?)", Dialect::Sqlite), ["?1", "?"]);
+    }
+
+    #[test]
+    fn braced_parameters_hold_code() {
+        // Nested braces, quotes and `;` belong to the interpolation, which
+        // keeps the statement whole.
+        let src = "select ${f({ a: '}' })}, ${x ? \"a;b\" : `c`} ; y";
+        assert_eq!(
+            params(src, Dialect::Postgres),
+            ["${f({ a: '}' })}", "${x ? \"a;b\" : `c`}"]
+        );
+        assert_eq!(
+            crate::sql::split_statements(src, Dialect::Postgres).len(),
+            2
+        );
+        // Not closed on its line, or empty: not a parameter.
+        assert!(params("select ${a\n} from t", Dialect::Postgres).is_empty());
+        assert!(params("select ${ } from t", Dialect::Postgres).is_empty());
+    }
+
+    #[test]
+    fn valid_sql_is_not_a_parameter() {
+        for (src, d) in [
+            (
+                "select x::int, 'a'::text, \"b\"::text, (1)::int, a[1:2], a[i:j]",
+                Dialect::Postgres,
+            ),
+            (
+                "select data ? 'k', data ?| array['a'], data #> '{a}'",
+                Dialect::Postgres,
+            ),
+            ("select @v := 1, :=", Dialect::Mysql),
+            ("select '${a} :b ? $1', \"c:d\" -- :e ?", Dialect::Postgres),
+            ("select $a$ :x ${y} ? $a$, $$ $1 $$", Dialect::Postgres),
+        ] {
+            assert!(params(src, d).is_empty(), "{src}: {:?}", params(src, d));
+        }
+    }
+
     const ALL: [Dialect; 4] = [
         Dialect::Generic,
         Dialect::Postgres,
@@ -822,6 +973,9 @@ pub(crate) mod tests {
             // Numbers and operators across lines.
             "select 1e+5, 0x1e+5, .5, 1.2.3, a<=>b, x::int, a||b\n<>\n!=\n",
             "\r\n\t\u{b}select\r\n1\r\n",
+            // Parameters.
+            "select ${a.b}, ${f({ x: '}' })}, #{c}, :d, :...e, ?, $1 from t\nwhere x = :f;\n",
+            "select ${open\n} ${} #{ } x::int, a[i:j], :=, '${s}'\n",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -870,7 +1024,9 @@ pub(crate) mod tests {
             return true;
         };
         if t.start == cut {
-            return !(d == Dialect::Mysql && src[..cut].ends_with("--"));
+            // A `:` looks at the byte before it, which a piece does not have.
+            return !(d == Dialect::Mysql && src[..cut].ends_with("--"))
+                && !src[cut..].starts_with(':');
         }
         match t.kind {
             TokenKind::Whitespace => true,

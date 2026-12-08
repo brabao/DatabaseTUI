@@ -149,6 +149,7 @@ impl EditorView<'_> {
             TokenKind::String => t.string,
             TokenKind::Number => t.number,
             TokenKind::Comment => t.comment,
+            TokenKind::Parameter => t.accent,
             _ => t.text,
         }
     }
@@ -663,6 +664,7 @@ mod tests {
                     c if c == theme.comment => 'C',
                     c if c == theme.text => '.',
                     c if c == theme.dim => 'g',
+                    c if c == theme.accent => 'P',
                     _ => '?',
                 };
                 classes.push(class);

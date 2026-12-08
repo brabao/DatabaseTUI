@@ -1442,6 +1442,7 @@ impl<'a> Analyzer<'a> {
                                 | TokenKind::QuotedIdentifier
                                 | TokenKind::Number
                                 | TokenKind::String
+                                | TokenKind::Parameter
                         ) || self.is_punct(Some(p), ")")
                             || self.is_kw(Some(p), "END")
                     });
@@ -1460,7 +1461,10 @@ impl<'a> Analyzer<'a> {
         let text = self.text(i);
         match self.toks[i].kind {
             TokenKind::Identifier => !is_one_of(text, OPERATOR_WORDS),
-            TokenKind::QuotedIdentifier | TokenKind::Number | TokenKind::String => true,
+            TokenKind::QuotedIdentifier
+            | TokenKind::Number
+            | TokenKind::String
+            | TokenKind::Parameter => true,
             TokenKind::Punct => text == ")" || text == "]",
             // `SELECT *` or `t.*`, not a multiplication.
             TokenKind::Operator => {
