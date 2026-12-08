@@ -335,7 +335,7 @@ fn quote_backslash(quote: u8, dialect: Dialect) -> Option<bool> {
 /// the host language, `'`, `"` and `` ` `` with `\\` escapes, are skipped).
 /// `None` when the line ends first or the braces hold only blanks, so the
 /// lexer stays line by line and `${}` stays as it was.
-fn braced_parameter_end(b: &[u8], open: usize) -> Option<usize> {
+pub(crate) fn braced_parameter_end(b: &[u8], open: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut i = open;
     let mut quote: Option<u8> = None;
