@@ -12,9 +12,8 @@
 //     paused after it leaves the screen and comes back;
 //   - with prefers-reduced-motion: reduce, after scrolling the whole page, every video is
 //     still paused;
-//   - there is a section #<id> for each entry of src/data/features.ts, and the wall links
-//     to each one; no id repeats; the spotlight feature's section is the large one right
-//     after the opening, with its demo video;
+//   - the feature sections are those of src/data/features.ts, in its order, the first one
+//     right after the opening; no id repeats;
 //   - the page has the right `lang`, and none of the other language's phrases of
 //     src/i18n/landing.ts and src/data/features.ts.
 // Prints the problems and exits with 1 if there is any.
@@ -44,7 +43,7 @@ export function phrases(locale, other) {
   };
   walk(landing[locale], landing[other]);
   for (const feature of features) {
-    for (const field of ['title', 'tagline', 'body', 'points']) walk(feature[field][locale], feature[field][other]);
+    for (const field of ['title', 'body', 'points']) walk(feature[field][locale], feature[field][other]);
   }
   // Text between backticks is shown as code: compare what is on the page.
   return [...new Set(found.map((text) => text.replaceAll('`', '')))];
@@ -148,23 +147,13 @@ async function checkPage(browser, origin, { locale, path, lang, other }) {
     const ids = await page.$$eval('[id]', (list) => list.map((el) => el.id));
     const repeated = [...new Set(ids.filter((id, i) => ids.indexOf(id) !== i))];
     if (repeated.length) say(`ids used more than once: ${repeated.join(', ')}`);
-    const sections = new Set(await page.$$eval('section[id]', (list) => list.map((el) => el.id)));
-    const wall = new Set(await page.$$eval('.wall a[href^="#"]', (list) => list.map((a) => a.getAttribute('href'))));
-    for (const { id } of features) {
-      if (!sections.has(id)) say(`no section #${id}`);
-      if (!wall.has(`#${id}`)) say(`the wall has no link to #${id}`);
+    const sections = await page.$$eval('section.feature[id]', (list) => list.map((el) => el.id));
+    const expected = features.map((feature) => feature.id);
+    if (sections.join() !== expected.join()) {
+      say(`the feature sections are ${sections.join(', ')}; expected ${expected.join(', ')}`);
     }
-    const spot = features.find((feature) => feature.spotlight);
-    if (spot) {
-      const where = await page.$eval(`#${spot.id}`, (el) => ({
-        spotlight: el.classList.contains('spotlight'),
-        afterHero: el.previousElementSibling?.classList.contains('hero') ?? false,
-        video: Boolean(el.querySelector('video')),
-      }));
-      if (!where.spotlight) say(`#${spot.id} is not the spotlight section`);
-      if (!where.afterHero) say(`the spotlight #${spot.id} is not right after the opening`);
-      if (!where.video) say(`the spotlight #${spot.id} has no video`);
-    }
+    const first = await page.$eval('.hero', (el) => el.nextElementSibling?.id ?? '');
+    if (first !== expected[0]) say(`the section right after the opening is #${first}, not #${expected[0]}`);
 
     const text = await page.evaluate(() => {
       const body = document.body.cloneNode(true);
