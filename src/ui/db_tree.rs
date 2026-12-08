@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Widget};
 
@@ -31,8 +31,9 @@ use crate::fuzzy::{fold, with_ancestors};
 use crate::i18n::{tr, Msg};
 use crate::metadata::{default_database, has_database_level, MetaKey, MetadataCache};
 use crate::ui::hit::{follow, HitMap, Target};
+use crate::ui::icons::{glyph, Icon, IconSet};
 use crate::ui::input_line::{InputOutcome, LineInput};
-use crate::ui::theme::Theme;
+use crate::ui::theme::{engine_color, folder_color, Theme};
 
 /// A table sub-folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -241,6 +242,11 @@ pub struct DbTree {
 }
 
 impl DbTree {
+    /// The engine of connection `id`, when it is in the tree.
+    pub fn kind_of(&self, id: &str) -> Option<crate::db::types::DriverKind> {
+        self.connections.iter().find(|c| c.id == id).map(|c| c.kind)
+    }
+
     /// Replaces the connection list, forgetting state of removed connections.
     pub fn set_connections(&mut self, conns: &[ConnectionConfig]) {
         self.connections = conns.to_vec();
@@ -856,8 +862,34 @@ pub struct DbTreePanel<'a> {
     pub focused: bool,
     /// Color theme.
     pub theme: &'a Theme,
+    /// The icon set of the rows.
+    pub set: IconSet,
     /// Where the rows register their mouse targets, when asked to.
     pub hits: Option<&'a mut HitMap>,
+}
+
+/// The icon of row `r` of `tree` in `set` (spec §9.2) and its color: the
+/// connection's engine, a database, a schema's folder; none for the rest
+/// and in the `none` set.
+fn row_icon(tree: &DbTree, set: IconSet, r: &TreeRow) -> Option<(&'static str, Option<Color>)> {
+    let nerd = set == IconSet::Nerd;
+    let (icon, color) = match r.key.as_ref()? {
+        NodeKey::Conn(id) => {
+            let kind = tree.kind_of(id)?;
+            (Icon::Engine(kind), engine_color(kind).filter(|_| nerd))
+        }
+        NodeKey::Database { .. } => (Icon::Database, None),
+        NodeKey::Schema { .. } => {
+            let icon = if r.expanded {
+                Icon::FolderOpen
+            } else {
+                Icon::FolderClosed
+            };
+            (icon, nerd.then(folder_color))
+        }
+        _ => return None,
+    };
+    glyph(set, icon).map(|g| (g, color))
 }
 
 impl Widget for DbTreePanel<'_> {
@@ -924,6 +956,12 @@ impl Widget for DbTreePanel<'_> {
                 spans.push(Span::styled(
                     format!("{} ", r.icon),
                     Style::default().fg(color),
+                ));
+            }
+            if let Some((icon, color)) = row_icon(s, self.set, r) {
+                spans.push(Span::styled(
+                    format!("{icon} "),
+                    Style::default().fg(color.unwrap_or(t.text)),
                 ));
             }
             let mut style = Style::default().fg(base);
@@ -1460,6 +1498,7 @@ mod tests {
             cache: &cache,
             focused: true,
             theme: &theme,
+            set: IconSet::None,
             hits: None,
         }
         .render(area, &mut buf);
@@ -1840,6 +1879,7 @@ mod tests {
             cache: &cache,
             focused: true,
             theme: &theme,
+            set: IconSet::None,
             hits: None,
         }
         .render(area, &mut buf);
@@ -1870,5 +1910,159 @@ mod tests {
         assert_eq!(text, want);
         let depths: Vec<usize> = tree.rows(&cache).iter().map(|r| r.depth).collect();
         assert_eq!(depths, [0, 1, 2, 3, 4, 4, 3, 4, 4, 3, 4, 2, 0]);
+    }
+
+    // ---- Icons (spec §9.2) ----
+
+    /// The tree drawn in `set`: its buffer and hit map.
+    fn draw_set(
+        tree: &DbTree,
+        cache: &MetadataCache,
+        set: IconSet,
+        w: u16,
+        h: u16,
+    ) -> (Buffer, HitMap) {
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, w, h);
+        let mut buf = Buffer::empty(area);
+        let mut hits = HitMap::default();
+        DbTreePanel {
+            state: tree,
+            cache,
+            focused: false,
+            theme: &theme,
+            set,
+            hits: Some(&mut hits),
+        }
+        .render(area, &mut buf);
+        (buf, hits)
+    }
+
+    fn row_text(buf: &Buffer, y: u16) -> String {
+        (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
+    }
+
+    /// A Postgres connection opened down to `app`'s `public` schema, which
+    /// has `orders`; a production SQLite connection, closed.
+    fn icon_tree() -> (DbTree, MetadataCache) {
+        let mut tree = DbTree::default();
+        let mut cache = MetadataCache::default();
+        let mut prod = conn_with_id("c2");
+        prod.name = "Prod".into();
+        prod.production = true;
+        tree.set_connections(&[pg_conn(), prod]);
+        let app = MetaKey::new("pg", Some("app"));
+        cache.apply(
+            &app,
+            0,
+            MetadataResponse::Databases(vec!["app".into(), "other".into()]),
+        );
+        cache.apply(
+            &app,
+            0,
+            MetadataResponse::Schemas(vec![SchemaInfo {
+                name: "public".into(),
+            }]),
+        );
+        let mut orders = info("orders", TableType::Table);
+        orders.schema = "public".into();
+        cache.apply(
+            &app,
+            0,
+            MetadataResponse::Tables {
+                schema: "public".into(),
+                tables: vec![orders],
+            },
+        );
+        tree.toggle(&NodeKey::Conn("pg".into()), &cache);
+        tree.toggle(
+            &NodeKey::Database {
+                conn: "pg".into(),
+                database: "app".into(),
+            },
+            &cache,
+        );
+        tree.toggle(&public_key(), &cache);
+        (tree, cache)
+    }
+
+    fn public_key() -> NodeKey {
+        NodeKey::Schema {
+            conn: "pg".into(),
+            database: Some("app".into()),
+            schema: "public".into(),
+        }
+    }
+
+    #[test]
+    fn tree_icons_per_kind() {
+        i18n::init(Locale::PtBr);
+        let (mut tree, cache) = icon_tree();
+        assert_eq!(
+            labels(&tree, &cache),
+            ["PG", "app *", "public", "orders", "other", "Prod"]
+        );
+        let (buf, _) = draw_set(&tree, &cache, IconSet::Emoji, 40, 8);
+        let row = |y| row_text(&buf, y);
+        assert!(row(1).starts_with("│▾ 🐘  PG "), "{}", row(1));
+        assert!(row(2).starts_with("│  ▾ 🛢"), "{}", row(2));
+        assert!(row(2).contains(" app *"), "{}", row(2));
+        assert!(row(3).starts_with("│    ▾ 📂  public "), "{}", row(3));
+        // Tables have no icon.
+        assert!(row(4).starts_with("│      ▸ orders "), "{}", row(4));
+        assert!(row(5).starts_with("│  ▸ 🛢"), "{}", row(5));
+        // Production: the red dot, then the engine.
+        assert!(row(6).starts_with("│▸ ● 🪶  Prod "), "{}", row(6));
+        assert_eq!(buf[(3, 6)].fg, Theme::default().production);
+        // A closed schema has the closed folder.
+        tree.toggle(&public_key(), &cache);
+        let (buf, _) = draw_set(&tree, &cache, IconSet::Emoji, 40, 8);
+        assert!(
+            row_text(&buf, 3).starts_with("│    ▸ 📁  public "),
+            "{}",
+            row_text(&buf, 3)
+        );
+    }
+
+    #[test]
+    fn nerd_icons_take_their_colors() {
+        i18n::init(Locale::PtBr);
+        let (tree, cache) = icon_tree();
+        let (buf, _) = draw_set(&tree, &cache, IconSet::Nerd, 40, 8);
+        // The engine's logo in its brand color, the folder in yellow.
+        assert_eq!(buf[(3, 1)].symbol(), "\u{e76e}");
+        assert_eq!(
+            Some(buf[(3, 1)].fg),
+            crate::ui::theme::engine_color(DriverKind::Postgres)
+        );
+        assert_eq!(buf[(7, 3)].symbol(), "\u{f07c}");
+        assert_eq!(buf[(7, 3)].fg, crate::ui::theme::folder_color());
+        assert_eq!(buf[(5, 2)].symbol(), "\u{f01bc}");
+    }
+
+    #[test]
+    fn none_set_tree_is_unchanged() {
+        i18n::init(Locale::PtBr);
+        let (tree, cache) = icon_tree();
+        let (buf, _) = draw_set(&tree, &cache, IconSet::None, 40, 8);
+        assert!(row_text(&buf, 1).starts_with("│▾ PG "));
+        assert!(row_text(&buf, 3).starts_with("│    ▾ public "));
+        assert!(row_text(&buf, 6).starts_with("│▸ ● Prod "));
+    }
+
+    #[test]
+    fn icons_leave_the_targets_where_they_were() {
+        i18n::init(Locale::PtBr);
+        let (tree, cache) = icon_tree();
+        let (_, none) = draw_set(&tree, &cache, IconSet::None, 40, 8);
+        let (_, emoji) = draw_set(&tree, &cache, IconSet::Emoji, 40, 8);
+        for i in 0..6 {
+            for target in [
+                Target::TreeRow(Focus::Databases, i),
+                Target::TreeMarker(Focus::Databases, i),
+            ] {
+                assert_eq!(none.rect_of(target), emoji.rect_of(target), "{target:?}");
+            }
+        }
     }
 }

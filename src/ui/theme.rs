@@ -374,6 +374,12 @@ impl Default for Theme {
     }
 }
 
+/// The color of a Nerd Font folder (schemas, folders of Files); the other
+/// sets keep the emoji's own colors.
+pub fn folder_color() -> Color {
+    Color::Rgb(0xe0, 0xaf, 0x68)
+}
+
 /// The brand color of an engine's Nerd Font logo; the other sets keep the
 /// emoji's own colors.
 pub fn engine_color(kind: crate::db::types::DriverKind) -> Option<Color> {

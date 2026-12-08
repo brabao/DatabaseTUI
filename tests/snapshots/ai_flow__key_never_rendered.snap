@@ -3,7 +3,7 @@ source: tests/ai_flow.rs
 expression: screen
 ---
 ╭ Arquivos ──────────────╮ 📄  console-1                                                                                 
-│  a.sql                 │╭ 🪶  fixture ────────────────────────────────────────────────────────────────────────────────╮
+│  📄  a.sql              │╭ 🪶  fixture ────────────────────────────────────────────────────────────────────────────────╮
 │                        ││1                                                                                           │
 │                        ││                                                                                            │
 │                        ││                                                                                            │
@@ -18,7 +18,7 @@ expression: screen
 │                        ││                                                                                            │
 ╰────────────────────────╯│                                                                                            │
 ╭ Bancos ────────────────╮│                                                                                            │
-│▸ fixture               ││                                                                                            │
+│▸ 🪶  fixture            ││                                                                                            │
 │                        ╭ Chave de API da IA ────────────────────────────────────────────────╮                        │
 │                        │ Digite a chave de API do provedor. Ela é guardada no chaveiro do   │                        │
 │                        │ sistema.                                                           │                        │

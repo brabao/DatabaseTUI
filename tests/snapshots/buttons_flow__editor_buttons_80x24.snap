@@ -3,7 +3,7 @@ source: tests/buttons_flow.rs
 expression: "t.screen_sized(80, 24)"
 ---
 ╭ Arquivos ── + +/ ✎ ✗ ╮ 📄  console-1  × +                                      
-│  a.sql               │╭ 🪶  a-connection-name-of-forty-characters-x ─ ▶ ■  ◇ ─╮
+│  📄  a.sql            │╭ 🪶  a-connection-name-of-forty-characters-x ─ ▶ ■  ◇ ─╮
 │                      ││1                                                     │
 │                      ││                                                      │
 │                      ││                                                      │
@@ -12,7 +12,7 @@ expression: "t.screen_sized(80, 24)"
 │                      ││                                                      │
 ╰──────────────────────╯│                                                      │
 ╭ Bancos ─── + ✎ ✗ ↻ ⌕ ╮│                                                      │
-│▸ a-connection-name-of││                                                      │
+│▸ 🪶  a-connection-name││                                                      │
 │                      ││                                                      │
 │                      ││                                                      │
 │                      │╰──────────────────────────────────────────────────────╯

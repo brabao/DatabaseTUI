@@ -273,7 +273,8 @@ fn trees() {
     let (dx, dy) = t.find_on_screen("fixture");
     t.double_click(dx, dy);
     assert_eq!(t.app.focus(), Focus::Databases);
-    assert!(t.screen().contains("▾ fixture"));
+    // The engine icon sits between the marker and the name.
+    assert!(t.screen().contains("▾ 🪶  fixture"));
 }
 
 #[test]

@@ -19,8 +19,9 @@ use crate::app::nav::{half, Nav, NavInput};
 use crate::fuzzy::{fold, with_ancestors};
 use crate::i18n::{tr, Msg};
 use crate::ui::hit::{follow, HitMap, Target};
+use crate::ui::icons::{glyph, Icon, IconSet};
 use crate::ui::input_line::{InputOutcome, LineInput};
-use crate::ui::theme::Theme;
+use crate::ui::theme::{folder_color, Theme};
 use crate::workspace::{Entry, Workspace, WorkspaceError};
 
 /// Most entries the Files filter walks; past this the list is cut and the
@@ -371,6 +372,8 @@ pub struct FilesPanel<'a> {
     pub focused: bool,
     /// Color theme.
     pub theme: &'a Theme,
+    /// The icon set of the rows.
+    pub set: IconSet,
     /// Where the rows register their mouse targets, when asked to.
     pub hits: Option<&'a mut HitMap>,
 }
@@ -425,25 +428,45 @@ impl Widget for FilesPanel<'_> {
             .take(h)
             .enumerate()
         {
-            let marker = if !e.is_dir {
-                "  "
-            } else if s.filter.is_some() || s.expanded.contains(&e.path) {
-                "▾ "
-            } else {
-                "▸ "
+            let open = e.is_dir && (s.filter.is_some() || s.expanded.contains(&e.path));
+            let marker = match (e.is_dir, open) {
+                (false, _) => "  ",
+                (true, true) => "▾ ",
+                (true, false) => "▸ ",
             };
-            let text = format!("{}{}{}", "  ".repeat(e.depth), marker, e.name);
             let fg = if e.is_dir { t.accent } else { t.text };
             let mut style = Style::default().fg(fg);
             if e.is_dir {
                 style = style.add_modifier(Modifier::BOLD);
             }
             let rect = Rect::new(inner.x, inner.y + row as u16, inner.width, 1);
-            if i == s.selected && self.focused {
+            let selected = i == s.selected && self.focused;
+            if selected {
                 buf.set_style(rect, Style::default().bg(t.selection_bg));
                 style = style.bg(t.selection_bg);
             }
-            Line::styled(text, style).render(rect, buf);
+            // The icon between the marker and the name (spec §9.2).
+            let icon = match (e.is_dir, open) {
+                (false, _) => Icon::File,
+                (true, true) => Icon::FolderOpen,
+                (true, false) => Icon::FolderClosed,
+            };
+            let mut spans = vec![Span::styled(
+                format!("{}{}", "  ".repeat(e.depth), marker),
+                style,
+            )];
+            if let Some(g) = glyph(self.set, icon) {
+                let mut icon_style = Style::default().fg(t.text);
+                if e.is_dir && self.set == IconSet::Nerd {
+                    icon_style = icon_style.fg(folder_color());
+                }
+                if selected {
+                    icon_style = icon_style.bg(t.selection_bg);
+                }
+                spans.push(Span::styled(format!("{g} "), icon_style));
+            }
+            spans.push(Span::styled(e.name.clone(), style));
+            Line::from(spans).render(rect, buf);
             if let Some(hits) = hits.as_deref_mut() {
                 hits.push(rect, Target::TreeRow(Focus::Files, i));
                 if e.is_dir {
@@ -652,5 +675,74 @@ mod tests {
         std::fs::remove_dir_all(ws.root()).unwrap();
         assert!(st.refresh().is_err());
         assert_eq!(st.entries.len(), n);
+    }
+
+    // ---- Icons (spec §9.2) ----
+
+    /// The panel's rows (inside the border), drawn in `set`.
+    fn rows_in(st: &FilesPanelState, set: IconSet) -> (Vec<String>, Buffer) {
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 30, 6);
+        let mut buf = Buffer::empty(area);
+        FilesPanel {
+            state: st,
+            focused: false,
+            theme: &theme,
+            set,
+            hits: None,
+        }
+        .render(area, &mut buf);
+        let rows = (1..5)
+            .map(|y| (0..30).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect();
+        (rows, buf)
+    }
+
+    fn row_with<'a>(rows: &'a [String], name: &str) -> &'a str {
+        rows.iter()
+            .find(|r| r.contains(name))
+            .unwrap_or_else(|| panic!("no {name} in {rows:?}"))
+    }
+
+    #[test]
+    fn files_icons() {
+        let (_d, ws, mut st) = setup();
+        let (rows, _) = rows_in(&st, IconSet::Emoji);
+        assert!(
+            row_with(&rows, "zdir").starts_with("│▸ 📁  zdir "),
+            "{rows:?}"
+        );
+        assert!(
+            row_with(&rows, "a.sql").starts_with("│  📄  a.sql "),
+            "{rows:?}"
+        );
+        st.expanded.insert(ws.root().join("zdir"));
+        st.refresh().unwrap();
+        let (rows, _) = rows_in(&st, IconSet::Emoji);
+        assert!(
+            row_with(&rows, "zdir").starts_with("│▾ 📂  zdir "),
+            "{rows:?}"
+        );
+        assert!(
+            row_with(&rows, "x.sql").starts_with("│    📄  x.sql "),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn files_icons_nerd_and_none() {
+        let (_d, _ws, st) = setup();
+        let (rows, buf) = rows_in(&st, IconSet::Nerd);
+        let folder = row_with(&rows, "zdir");
+        assert!(folder.starts_with("│▸ \u{f07b} zdir "), "{rows:?}");
+        let y = 1 + rows.iter().position(|r| r.contains("zdir")).unwrap() as u16;
+        assert_eq!(buf[(3, y)].fg, crate::ui::theme::folder_color());
+        assert!(row_with(&rows, "a.sql").starts_with("│  \u{f022e} a.sql "));
+        let (rows, _) = rows_in(&st, IconSet::None);
+        assert!(row_with(&rows, "zdir").starts_with("│▸ zdir "), "{rows:?}");
+        assert!(
+            row_with(&rows, "a.sql").starts_with("│  a.sql "),
+            "{rows:?}"
+        );
     }
 }
