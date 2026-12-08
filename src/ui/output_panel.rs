@@ -12,10 +12,13 @@ use jiff::tz::TimeZone;
 use jiff::Timestamp;
 
 use crate::i18n::{tr, Msg};
-use crate::output::{summary_text, HistoryEntry, OutputPanelState, RunSource, RunStatus};
+use crate::output::{
+    summary_text, HistoryEntry, OutputFilter, OutputPanelState, RunSource, RunStatus,
+};
 use crate::result::fit;
 use crate::ui::hit::{follow, HitMap, Target};
 use crate::ui::theme::Theme;
+use unicode_width::UnicodeWidthStr;
 
 /// Collapses whitespace runs and control characters into single spaces.
 fn one_line(sql: &str) -> String {
@@ -107,6 +110,28 @@ pub struct OutputPanel<'a> {
     pub theme: &'a Theme,
     /// Where the rows register their mouse targets, when asked to.
     pub hits: Option<&'a mut HitMap>,
+    /// Name the active filter and search on the top border: with the
+    /// buttons off no icon says they are on.
+    pub show_state: bool,
+}
+
+impl OutputPanel<'_> {
+    /// The top border's ` filter · /search ` title, if either is active.
+    fn state_title(&self) -> Option<String> {
+        let s = self.state;
+        let mut parts = Vec::new();
+        match s.filter {
+            OutputFilter::All => {}
+            OutputFilter::Tab(_) => parts.push(tr(Msg::OutputFilterTab).to_string()),
+            OutputFilter::Connection(_) => {
+                parts.push(tr(Msg::OutputFilterConnection).to_string());
+            }
+        }
+        if let Some(q) = s.search.as_ref().filter(|q| !q.text.is_empty()) {
+            parts.push(format!("/{}", clean(&q.text)));
+        }
+        (!parts.is_empty()).then(|| format!(" {} ", parts.join(" · ")))
+    }
 }
 
 impl Widget for OutputPanel<'_> {
@@ -118,10 +143,21 @@ impl Widget for OutputPanel<'_> {
         } else {
             t.border
         };
-        let block = Block::default()
+        let mut block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(border));
+        if let Some(title) = self.show_state.then(|| self.state_title()).flatten() {
+            // A third of the border at most: the dock's tab names keep the
+            // right of it, however long the search.
+            let max = area.width / 3;
+            let title = if title.width() > usize::from(max) {
+                fit(&title, max)
+            } else {
+                title
+            };
+            block = block.title(Line::styled(title, Style::default().fg(t.accent)));
+        }
         let inner = block.inner(area);
         block.render(area, buf);
         if inner.height == 0 || inner.width == 0 {
@@ -284,6 +320,7 @@ mod tests {
             focused: false,
             theme: &theme,
             hits: None,
+            show_state: false,
         }
         .render(area, &mut buf);
         let screen: String = (0..area.height)
@@ -320,6 +357,7 @@ mod tests {
             focused: false,
             theme: &theme,
             hits: None,
+            show_state: false,
         }
         .render(area, &mut buf);
         let line: String = (1..79).map(|x| buf[(x, 1)].symbol().to_string()).collect();
@@ -348,6 +386,7 @@ mod tests {
             focused: true,
             theme: &theme,
             hits: None,
+            show_state: false,
         }
         .render(area, &mut buf);
         let line: String = (1..79).map(|x| buf[(x, 1)].symbol().to_string()).collect();

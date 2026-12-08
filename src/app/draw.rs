@@ -538,6 +538,7 @@ impl App {
                         focused: bottom_focused,
                         theme,
                         hits: Some(&mut hits),
+                        show_state: !self.buttons_on(),
                     },
                     a,
                 ),

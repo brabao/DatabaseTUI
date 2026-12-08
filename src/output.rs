@@ -1276,6 +1276,7 @@ mod tests {
                 focused: true,
                 theme: &Theme::default(),
                 hits: None,
+                show_state: false,
             }
             .render(area, &mut buf);
             buf.content().iter().map(|c| c.symbol()).collect::<String>()
