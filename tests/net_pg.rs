@@ -868,12 +868,14 @@ fn failed_transaction_state() {
                 "select 1/0".into(),
             ],
         });
-        let evs = collect_until(&rx, |e| tx_state_is(e, TxState::Failed), CONNECT);
-        assert!(
-            evs.iter()
-                .any(|e| matches!(e, SessionEvent::Failed { index: 2, .. })),
-            "{evs:?}"
+        // The state the failure left comes before the failure itself.
+        let evs = collect_until(
+            &rx,
+            |e| matches!(e, SessionEvent::Failed { index: 2, .. }),
+            CONNECT,
         );
+        let state = evs.iter().position(|e| tx_state_is(e, TxState::Failed));
+        assert_eq!(state, Some(evs.len() - 2), "{evs:?}");
         h.send(SessionCommand::Commit);
         let evs = collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CONNECT);
         assert_eq!(
