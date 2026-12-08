@@ -280,7 +280,12 @@ mod tests {
     #[test]
     fn cut_line_keeps_emoji_sequences_whole() {
         use unicode_width::UnicodeWidthStr;
-        let text = |l: &Line<'_>| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>();
+        let text = |l: &Line<'_>| {
+            l.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        };
         // A ZWJ family is one glyph of two columns.
         let cut = cut_line(Line::raw("👨\u{200d}👩\u{200d}👧xyz"), 4);
         assert_eq!(text(&cut), "👨\u{200d}👩\u{200d}👧x…");
