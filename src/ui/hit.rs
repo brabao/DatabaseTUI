@@ -103,11 +103,30 @@ impl Tip {
     }
 }
 
+impl Target {
+    /// Whether the target is drawn over the panels: what lies under it is
+    /// hidden, its buttons' tooltips too.
+    fn is_overlay(&self) -> bool {
+        matches!(
+            self,
+            Target::CompletionList
+                | Target::CompletionItem(_)
+                | Target::Modal
+                | Target::ModalItem(_)
+                | Target::ModalButton(_)
+                | Target::ModalClose
+                | Target::ModalField(_)
+        )
+    }
+}
+
 /// The rectangles of the last frame with their targets.
 #[derive(Debug, Clone, Default)]
 pub struct HitMap {
     regions: Vec<(Rect, Target)>,
-    tips: Vec<(Rect, Tip)>,
+    /// Each tip with the number of regions registered before it: the
+    /// regions after that lie in front of it.
+    tips: Vec<(Rect, Tip, usize)>,
 }
 
 impl HitMap {
@@ -122,17 +141,19 @@ impl HitMap {
     /// front; empty rectangles are dropped.
     pub fn push_tip(&mut self, rect: Rect, tip: Tip) {
         if rect.width > 0 && rect.height > 0 {
-            self.tips.push((rect, tip));
+            self.tips.push((rect, tip, self.regions.len()));
         }
     }
 
-    /// The tip in front at `(x, y)`, with the rectangle it was drawn in.
+    /// The tip in front at `(x, y)`, with the rectangle it was drawn in;
+    /// none when an overlay drawn after it (the completion list, a dialog)
+    /// covers the point.
     pub fn tip_at(&self, x: u16, y: u16) -> Option<(Rect, &Tip)> {
-        self.tips
+        let (r, t, before) = self.tips.iter().rev().find(|(r, ..)| contains(*r, x, y))?;
+        let covered = self.regions[*before..]
             .iter()
-            .rev()
-            .find(|(r, _)| contains(*r, x, y))
-            .map(|(r, t)| (*r, t))
+            .any(|(r, t)| t.is_overlay() && contains(*r, x, y));
+        (!covered).then_some((*r, t))
     }
 
     /// Registers `rect` as `target`. What is registered later lies in front
@@ -219,6 +240,41 @@ mod tests {
         map.clear();
         assert_eq!(map.at(3, 2), None);
         assert!(map.is_empty());
+    }
+
+    fn a_tip(name: &str) -> Tip {
+        Tip {
+            icon: "⌕".into(),
+            name: name.into(),
+            key: None,
+            description: String::new(),
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn an_overlay_hides_the_tips_under_it() {
+        let mut map = HitMap::default();
+        let button = Rect::new(4, 1, 1, 1);
+        map.push(button, Target::Panel(Focus::Editor));
+        map.push_tip(button, a_tip("Find"));
+        assert!(map.tip_at(4, 1).is_some());
+        // The completion list drawn later, over the button.
+        map.push(Rect::new(2, 0, 10, 5), Target::CompletionList);
+        assert!(map.tip_at(4, 1).is_none());
+        // A panel registered later is not an overlay.
+        let mut map = HitMap::default();
+        map.push_tip(button, a_tip("Find"));
+        map.push(Rect::new(0, 0, 20, 10), Target::Panel(Focus::Bottom));
+        assert!(map.tip_at(4, 1).is_some());
+        // A tip drawn on the overlay itself shows.
+        let mut map = HitMap::default();
+        map.push(Rect::new(2, 0, 10, 5), Target::Modal);
+        map.push_tip(button, a_tip("Close"));
+        assert_eq!(
+            map.tip_at(4, 1).map(|(_, t)| t.name.as_str()),
+            Some("Close")
+        );
     }
 
     #[test]
