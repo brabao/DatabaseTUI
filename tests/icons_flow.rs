@@ -704,6 +704,30 @@ fn buttons_off_keeps_mode_help_and_dock_name() {
 }
 
 #[test]
+fn buttons_off_output_border_names_its_filter() {
+    // With the buttons off no ▼ says a filter is on: the border names it.
+    let mut t = TestApp::new();
+    run_query(&mut t, "select name from customers");
+    t.pump_until("the history", TIMEOUT, |a| !a.output().entries.is_empty());
+    t.plain(KeyCode::F(4));
+    let top = dock_top(&mut t);
+    assert!(!top.contains(tr(Msg::OutputFilterTab)), "{top}");
+    t.plain(KeyCode::Char('f'));
+    let top = dock_top(&mut t);
+    // Named, and the border goes on after it.
+    let named = format!("╭ {} ─", tr(Msg::OutputFilterTab));
+    assert!(top.starts_with(&named), "{top}");
+    // With the buttons on, the ▼ says it and the border stays as it was.
+    let mut t = TestApp::with_buttons();
+    run_query(&mut t, "select name from customers");
+    t.pump_until("the history", TIMEOUT, |a| !a.output().entries.is_empty());
+    t.plain(KeyCode::F(4));
+    t.plain(KeyCode::Char('f'));
+    let top = dock_top(&mut t);
+    assert!(!top.contains(tr(Msg::OutputFilterTab)), "{top}");
+}
+
+#[test]
 fn ai_header_shows_only_provider_and_model_with_buttons() {
     let mut t = TestApp::with_buttons();
     let fake = FakeProvider::new(vec![FakeStep::Reply(text("oi"))]);
