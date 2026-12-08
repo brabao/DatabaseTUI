@@ -137,6 +137,30 @@ impl Tooltip<'_> {
     }
 }
 
+/// Clears `area`, and the halves of the wide glyphs its edges cut: one
+/// that starts left of the box would spill over its left border, and the
+/// one whose first half the box covers leaves a stale second half right of
+/// it.
+fn clear_whole_glyphs(area: Rect, buf: &mut Buffer) {
+    let inside = buf.area.intersection(area);
+    let mut cut_right = Vec::new();
+    for y in inside.y..inside.bottom() {
+        if inside.x > buf.area.x {
+            let cell = &mut buf[(inside.x - 1, y)];
+            if width(cell.symbol()) > 1 {
+                cell.set_symbol(" ");
+            }
+        }
+        if inside.right() < buf.area.right() && width(buf[(inside.right() - 1, y)].symbol()) > 1 {
+            cut_right.push(y);
+        }
+    }
+    Clear.render(area, buf);
+    for y in cut_right {
+        buf[(inside.right(), y)].set_symbol(" ");
+    }
+}
+
 impl Widget for Tooltip<'_> {
     fn render(self, screen: Rect, buf: &mut Buffer) {
         let area = self.area(screen);
@@ -145,7 +169,7 @@ impl Widget for Tooltip<'_> {
         }
         let t = self.theme;
         let bg = Style::default().bg(t.tooltip_bg);
-        Clear.render(area, buf);
+        clear_whole_glyphs(area, buf);
         Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
@@ -329,6 +353,34 @@ mod tests {
         let r = rows(&buf, a);
         assert!(r[1].starts_with("│ Explain"), "{r:?}");
         assert_eq!(a.width, "Explain".chars().count() as u16 + 4);
+    }
+
+    #[test]
+    fn edges_on_half_an_emoji_keep_their_border() {
+        let theme = Theme::default();
+        let t = tip("A longer plan line", None);
+        // Anchored so both edges land on an emoji's second half.
+        let tt = Tooltip {
+            tip: &t,
+            anchor: Rect::new(7, 0, 1, 1),
+            below: true,
+            theme: &theme,
+        };
+        let a = tt.area(SCREEN);
+        assert_eq!((a.x % 2, a.right() % 2), (1, 1));
+        let mut buf = Buffer::empty(SCREEN);
+        for y in 0..SCREEN.height {
+            buf.set_string(0, y, "🐘".repeat(50), Style::default());
+        }
+        tt.render(SCREEN, &mut buf);
+        for y in a.y..a.bottom() {
+            // No glyph left of the box spills two columns into its border.
+            let left = buf[(a.x - 1, y)].symbol();
+            assert!(width(left) <= 1, "row {y}: {left:?}");
+            // Right of the box, the emoji's cut half is drawn blank.
+            let right = buf[(a.right(), y)].symbol();
+            assert_eq!(right, " ", "row {y}");
+        }
     }
 
     #[test]
