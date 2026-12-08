@@ -22,9 +22,10 @@ Com `colors = "auto"`, o `COLORTERM` e o `TERM` são lidos uma vez na partida, e
 
 ## Por que os ícones ficam desalinhados ou aparecem como quadrados?
 
-Alguns terminais desenham emoji, como o 🛢️ da árvore de Bancos, com uma coluna em vez de
-duas, e o resto da linha sai do lugar; use `icons = "none"` no `config.toml` para não
-desenhar ícones nas árvores e nas abas. Quadrados no lugar dos ícones indicam
+Nem todo terminal concorda sobre a largura de um emoji: alguns desenham o 🛢️ da árvore de
+Bancos, ou o 📄 das abas, mais estreito ou mais largo que as duas colunas que o databasetui
+dá a eles, e o ícone aparece cortado, sobreposto ao vizinho ou com um espaço sobrando. Use
+`icons = "none"` no `config.toml` para não desenhar ícones nas árvores e nas abas. Quadrados no lugar dos ícones indicam
 `icons = "nerd"` sem uma Nerd Font no terminal: instale uma ou volte para `icons = "emoji"`.
 Veja [Configuração](reference/config.md).
 

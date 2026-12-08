@@ -21,9 +21,10 @@ usually does not arrive. If your terminal supports truecolor, set `colors = "tru
 
 ## Why are the icons misaligned or drawn as squares?
 
-Some terminals draw emoji, such as the 🛢️ in the Databases tree, one column wide instead of
-two, which pushes the rest of the row out of line; set `icons = "none"` in `config.toml` to
-draw no icons in the trees and tabs. Squares instead of icons mean `icons = "nerd"` without
+Not every terminal agrees on how wide an emoji is: some draw the 🛢️ of the Databases tree,
+or the 📄 of the tabs, narrower or wider than the two columns databasetui gives them, so
+the icon looks cut, overlaps its neighbour or leaves a gap. Set `icons = "none"` in
+`config.toml` to draw no icons in the trees and tabs. Squares instead of icons mean `icons = "nerd"` without
 a Nerd Font in the terminal: install one or go back to `icons = "emoji"`. See
 [Settings](reference/config.md).
 
