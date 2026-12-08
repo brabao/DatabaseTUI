@@ -35,8 +35,8 @@ anonymous telemetry; the CI sets the variable.
 | `src/route-data.ts` | The docs logo leads to the landing page of the page's language |
 | `src/pages/index.astro`, `src/pages/pt-br/index.astro` | Landing pages (dark only) |
 | `src/data/features.ts` | The features of the landing page, in page order, in both languages (below) |
-| `src/components/landing/` | The landing page (`Landing`): `Hero`, `AiSpotlight` (the AI agent), `FeatureWall`, one `FeatureSection` per other feature, `Platforms`, `Install`; with `DemoVideo`, `Snippet`, `Terminal` (the window frame) and `CopyCommand` |
-| `scripts/check-features.mjs` | Runs before `npm run build`: fails if an entry of `features.ts` is incomplete, there is not exactly one spotlight with a demo, or the hero demo is missing |
+| `src/components/landing/` | The landing page (`Landing`): `Hero`, one `FeatureSection` per feature, `Platforms`, `Install`; with `DemoVideo`, `Snippet`, `Terminal` (the window frame) and `CopyCommand` |
+| `scripts/check-features.mjs` | Runs before `npm run build`: fails if an entry of `features.ts` is incomplete or the hero demo is missing |
 | `scripts/check-landing.mjs` | Part of `npm run check`: opens the built landing pages in Chromium (below) |
 | `src/layouts/Landing.astro`, `src/components/SiteHeader.astro`, `SiteFooter.astro` | Layout, header and footer of the pages outside the docs |
 | `src/i18n.ts`, `src/i18n/landing.ts` | Strings and links of those pages in both languages |
@@ -65,10 +65,11 @@ against `dist/`, including `#anchors`, so a broken link fails the CI.
 
 ### Landing page features
 
-The wall and the feature sections of the landing page are generated from
-`src/data/features.ts`, one entry per feature, in page order: its anchor (`id`), the demo
+The feature sections of the landing page are generated from `src/data/features.ts`, one
+entry per feature, in page order (the first, today the AI agent, comes right after the
+opening; the sections are numbered `-- 1 / 22`): its anchor (`id`), the demo
 of [`../demos`](../demos) that shows it (optional), its docs page (`docs`, relative to
-`docs/<lang>/`, without `.md`), and its title, one-line tagline, short text and 3–5 points
+`docs/<lang>/`, without `.md`), and its title, short text and 3–5 points
 in English and Portuguese (text between backticks is shown as code). To add a feature, add
 an entry and, if it has one, record its demo (`scripts/demos.sh <name>`). Before every build,
 `scripts/check-features.mjs` fails if an id repeats, a demo lacks
@@ -79,19 +80,13 @@ docs page, in both languages), shown in a terminal frame beside its text. The de
 opening is `heroDemo` in `src/i18n/landing.ts`; the other fixed texts of the page (platforms,
 numbers, install) are there too, and the numbers must match the docs.
 
-Exactly one entry has `spotlight: true` (today the AI agent, with the `ai` demo; the check
-fails with none, with two, or without a demo). It gets no ordinary section: `AiSpotlight`
-renders it right after the opening, with its demo large, three cards and a strip of safety
-facts whose texts are `spotlight` in `src/i18n/landing.ts`, and keeps its anchor, so its wall
-tile leads there. The other sections are numbered among themselves (`-- 1 / 21`).
-
 `scripts/check-landing.mjs` serves `dist/` with `astro preview` and opens `/DatabaseTUI/` and
 `/DatabaseTUI/pt-br/` with Playwright's Chromium. It fails if the page is wider than a
 390 px phone; if a `<video>` lacks its poster, its WebM or MP4 source or its `controls` (the
 markup keeps them, so a demo can be played without JavaScript or when autoplay is refused); if
-a demo on screen does not play, or with reduced motion one does; if a feature has no section
-`#<id>` or no wall link to it, or an id repeats; if the spotlight's section is not right after
-the opening or has no video; or if a page has the wrong `lang` or a text of
+a demo on screen does not play, or with reduced motion one does; if the feature sections are
+not those of `features.ts` in its order, the first right after the opening, or an id
+repeats; or if a page has the wrong `lang` or a text of
 the other language. Playwright is a pinned devDependency; the first time, install its browser
 with `npx playwright install chromium` (the CI runs `npx playwright install --with-deps
 chromium`).

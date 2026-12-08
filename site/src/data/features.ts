@@ -1,5 +1,5 @@
-// The features shown on the landing page, in page order: the wall lists every entry and each
-// one gets a section of its own. Adding a feature is adding an entry here (and, when it has
+// The features shown on the landing page, in page order: each one gets a section of its own,
+// numbered in this order, the first right after the opening. Adding a feature is adding an entry here (and, when it has
 // a recording, a demo in ../../../demos).
 //
 // Every fact comes from the documentation in docs/en and docs/pt-BR; keep them in step with
@@ -18,8 +18,6 @@ export interface Feature {
   /** The docs page without .md, relative to docs/<lang>/, e.g. 'guides/ssh-tunnels'. */
   docs: string;
   title: Record<Lang, string>;
-  /** One line, for the wall. */
-  tagline: Record<Lang, string>;
   /** One to three sentences, for the section. */
   body: Record<Lang, string>;
   /** Three to five items, as many in each language. */
@@ -29,23 +27,39 @@ export interface Feature {
    * terminal frame beside the text. `title` goes in the frame's title bar.
    */
   snippet?: { title: string; code: Record<Lang, string> };
-  /**
-   * The one entry shown as the large section right after the opening (AiSpotlight.astro)
-   * instead of a section of its own; it needs a demo. Its wall tile links to it all the same.
-   */
-  spotlight?: boolean;
 }
 
 export const features: Feature[] = [
+  {
+    id: 'ai-agent',
+    demo: 'ai',
+    docs: 'guides/ai-agent',
+    title: { en: 'AI agent', 'pt-br': 'Agente de IA' },
+    body: {
+      en: 'Ask why a query is slow: the agent reads the structure, runs `EXPLAIN ANALYZE` on a session of its own, suggests an index and measures again, showing every statement it ran. Read-only mode is enforced by the database; Free mode keeps its writes in a transaction that only you commit (`F7`) or roll back (`F8`).',
+      'pt-br':
+        'Pergunte por que uma consulta está lenta: o agente lê a estrutura, roda `EXPLAIN ANALYZE` numa sessão própria, sugere um índice e mede de novo, mostrando cada comando que executou. O modo Leitura é garantido pelo banco; o modo Livre mantém as escritas numa transação que só você confirma (`F7`) ou desfaz (`F8`).',
+    },
+    points: {
+      en: [
+        'The API key comes from `ANTHROPIC_API_KEY` or the system keyring, never from a file',
+        'One conversation per editor tab; its statements go to the Output history marked `[AI]`',
+        'Rows sent to the model are capped by `max_rows`; a notice about what leaves your machine is accepted once per connection',
+        'Use a database user that only has `SELECT` for a full guarantee',
+      ],
+      'pt-br': [
+        'A chave de API vem de `ANTHROPIC_API_KEY` ou do chaveiro do sistema, nunca de um arquivo',
+        'Uma conversa por aba do editor; os comandos dela entram no histórico da Saída marcados com `[IA]`',
+        'As linhas enviadas ao modelo são limitadas por `max_rows`; um aviso sobre o que sai da sua máquina é aceito uma vez por conexão',
+        'Use um usuário de banco que só tenha `SELECT` para uma garantia total',
+      ],
+    },
+  },
   {
     id: 'editor',
     demo: 'editor',
     docs: 'guides/editor',
     title: { en: 'SQL editor with tabs', 'pt-br': 'Editor SQL com abas' },
-    tagline: {
-      en: 'Run the statement under the cursor, or a selection, from files and consoles.',
-      'pt-br': 'Execute o statement sob o cursor, ou a seleção, em arquivos e consoles.',
-    },
     body: {
       en: 'Each open file and each console is a tab with its own connection. `F5` or `Ctrl+Enter` runs the statement under the cursor, or the selected text.',
       'pt-br':
@@ -71,10 +85,6 @@ export const features: Feature[] = [
     demo: 'results',
     docs: 'guides/results',
     title: { en: 'Paged result grid', 'pt-br': 'Grade de resultados paginada' },
-    tagline: {
-      en: 'One result tab per statement, with range selection, a cell viewer and search.',
-      'pt-br': 'Uma aba de resultado por statement, com seleção de intervalo, visualizador de célula e busca.',
-    },
     body: {
       en: 'Every statement that returns rows gets its own result tab, and so does one that fails. Large results load page by page.',
       'pt-br':
@@ -100,10 +110,6 @@ export const features: Feature[] = [
     demo: 'connections',
     docs: 'guides/connections',
     title: { en: 'PostgreSQL, MySQL, MariaDB and SQLite', 'pt-br': 'PostgreSQL, MySQL, MariaDB e SQLite' },
-    tagline: {
-      en: 'Saved connections with TLS, passwords in the keyring and a real server-side cancel.',
-      'pt-br': 'Conexões salvas com TLS, senhas no keyring e cancelamento de verdade no servidor.',
-    },
     body: {
       en: 'Add, edit and test connections in the Databases panel and browse their schemas as a tree. Connecting runs in the background and never blocks the interface.',
       'pt-br':
@@ -131,10 +137,6 @@ export const features: Feature[] = [
     demo: 'ssh-tunnel',
     docs: 'guides/ssh-tunnels',
     title: { en: 'SSH tunnels', 'pt-br': 'Túneis SSH' },
-    tagline: {
-      en: 'Reach a database behind a bastion, or a chain of them, with the built-in SSH client.',
-      'pt-br': 'Alcance um banco atrás de um bastion, ou de uma cadeia deles, com o cliente SSH embutido.',
-    },
     body: {
       en: 'Turn on SSH tunnel in the connection form and name an alias of your `~/.ssh/config`. databasetui opens the SSH connection itself, in the background, and every tab of that connection shares the tunnel.',
       'pt-br':
@@ -160,10 +162,6 @@ export const features: Feature[] = [
     demo: 'autocomplete',
     docs: 'guides/autocomplete-snippets',
     title: { en: 'Autocomplete', 'pt-br': 'Autocomplete' },
-    tagline: {
-      en: 'Tables, columns with their types and whole `JOIN … ON` clauses from the foreign keys.',
-      'pt-br': 'Tabelas, colunas com seus tipos e cláusulas `JOIN … ON` inteiras a partir das chaves estrangeiras.',
-    },
     body: {
       en: 'The suggestion list opens by itself while you type. It reads the statement around the cursor, so it follows subqueries, CTEs and aliases, even while the statement is incomplete.',
       'pt-br':
@@ -191,10 +189,6 @@ export const features: Feature[] = [
     demo: 'snippets',
     docs: 'guides/autocomplete-snippets',
     title: { en: 'Snippets', 'pt-br': 'Snippets' },
-    tagline: {
-      en: 'Type `sel`, press `Tab` and fill in the fields.',
-      'pt-br': 'Digite `sel`, aperte `Tab` e preencha os campos.',
-    },
     body: {
       en: 'A snippet is an abbreviation that expands into SQL with fields to fill in. `Tab` goes to the next field, and a field used twice copies what you type in the first one.',
       'pt-br':
@@ -220,10 +214,6 @@ export const features: Feature[] = [
     demo: 'explain',
     docs: 'guides/explain',
     title: { en: 'EXPLAIN as a tree', 'pt-br': 'EXPLAIN em árvore' },
-    tagline: {
-      en: 'Query plans as a tree, and `EXPLAIN ANALYZE` that always rolls back.',
-      'pt-br': 'Planos de consulta em árvore, e `EXPLAIN ANALYZE` que sempre é desfeito.',
-    },
     body: {
       en: '`Ctrl+E` shows the plan of the statement under the cursor without running it. `Alt+E` runs it with `EXPLAIN ANALYZE` inside a transaction or a savepoint that is undone on every outcome.',
       'pt-br':
@@ -249,10 +239,6 @@ export const features: Feature[] = [
     demo: 'format',
     docs: 'guides/format-sql',
     title: { en: 'Format SQL', 'pt-br': 'Formatar SQL' },
-    tagline: {
-      en: 'Lays out SQL, changing only whitespace and the case of keywords.',
-      'pt-br': 'Organiza o SQL mudando só os espaços e a caixa das palavras-chave.',
-    },
     body: {
       en: '`Ctrl+Alt+L` or `Alt+Shift+F` formats the file or the selected lines, as one undo step. Every result is checked against the input, and a statement that does not pass stays as it was.',
       'pt-br':
@@ -278,10 +264,6 @@ export const features: Feature[] = [
     demo: 'transactions',
     docs: 'guides/transactions',
     title: { en: 'Transactions', 'pt-br': 'Transações' },
-    tagline: {
-      en: 'Autocommit or manual mode per tab, `F7` to commit and `F8` to roll back.',
-      'pt-br': 'Modo autocommit ou manual por aba, `F7` para commit e `F8` para rollback.',
-    },
     body: {
       en: 'In manual mode a transaction opens by itself before the first statement. The tab shows its state, and closing it or quitting with a transaction open asks you to commit or roll back first.',
       'pt-br':
@@ -307,10 +289,6 @@ export const features: Feature[] = [
     demo: 'production',
     docs: 'guides/production-safety',
     title: { en: 'Production safety', 'pt-br': 'Segurança em produção' },
-    tagline: {
-      en: 'Production connections ask before destructive statements run.',
-      'pt-br': 'Conexões de produção perguntam antes de rodar statements destrutivos.',
-    },
     body: {
       en: 'Mark a connection as Production and every run is checked before it is sent. A `DELETE` or `UPDATE` without `WHERE`, a `DROP` or a `TRUNCATE` opens a dialog that lists them and says why.',
       'pt-br':
@@ -332,44 +310,10 @@ export const features: Feature[] = [
     },
   },
   {
-    id: 'ai-agent',
-    demo: 'ai',
-    spotlight: true,
-    docs: 'guides/ai-agent',
-    title: { en: 'AI agent', 'pt-br': 'Agente de IA' },
-    tagline: {
-      en: 'Ask about your data in plain language; `Alt+5` opens the AI tab.',
-      'pt-br': 'Pergunte sobre os seus dados em linguagem natural; `Alt+5` abre a aba IA.',
-    },
-    body: {
-      en: 'The agent reads the structure, runs queries on its own session and answers, showing every statement it ran. Read-only mode is enforced by the database; Free mode keeps its writes in a transaction that only you commit (`F7`) or roll back (`F8`).',
-      'pt-br':
-        'O agente lê a estrutura, roda consultas numa sessão própria e responde, mostrando cada comando que executou. O modo Leitura é garantido pelo banco; o modo Livre mantém as escritas numa transação que só você confirma (`F7`) ou desfaz (`F8`).',
-    },
-    points: {
-      en: [
-        'The API key comes from `ANTHROPIC_API_KEY` or the system keyring, never from a file',
-        'One conversation per editor tab; its statements go to the Output history marked `[AI]`',
-        'Rows sent to the model are capped by `max_rows`; a notice about what leaves your machine is accepted once per connection',
-        'Use a database user that only has `SELECT` for a full guarantee',
-      ],
-      'pt-br': [
-        'A chave de API vem de `ANTHROPIC_API_KEY` ou do chaveiro do sistema, nunca de um arquivo',
-        'Uma conversa por aba do editor; os comandos dela entram no histórico da Saída marcados com `[IA]`',
-        'As linhas enviadas ao modelo são limitadas por `max_rows`; um aviso sobre o que sai da sua máquina é aceito uma vez por conexão',
-        'Use um usuário de banco que só tenha `SELECT` para uma garantia total',
-      ],
-    },
-  },
-  {
     id: 'export',
     demo: 'export',
     docs: 'guides/results',
     title: { en: 'Copy in 8 formats, export to a file', 'pt-br': 'Cópia em 8 formatos e exportação' },
-    tagline: {
-      en: 'CSV, TSV, JSON, JSON Lines, Markdown, SQL INSERT, HTML and aligned text.',
-      'pt-br': 'CSV, TSV, JSON, JSON Lines, Markdown, SQL INSERT, HTML e texto alinhado.',
-    },
     body: {
       en: '`y` copies the selection, `Y` chooses the format and the header, and `e` writes the result to a file. When more pages remain, “all rows” streams every row to the file.',
       'pt-br':
@@ -395,10 +339,6 @@ export const features: Feature[] = [
     demo: 'find-replace',
     docs: 'guides/editor',
     title: { en: 'Find and replace', 'pt-br': 'Buscar e substituir' },
-    tagline: {
-      en: 'Case, whole word and regex, with groups in the replacement.',
-      'pt-br': 'Maiúsculas, palavra inteira e regex, com grupos na substituição.',
-    },
     body: {
       en: '`Ctrl+F` opens the find bar at the bottom of the editor and `Ctrl+H` adds the replacement. Replacing all is one undo step.',
       'pt-br':
@@ -422,10 +362,6 @@ export const features: Feature[] = [
     demo: 'palette',
     docs: 'guides/editor',
     title: { en: 'Command palette', 'pt-br': 'Paleta de comandos' },
-    tagline: {
-      en: 'Every action in one list, with fuzzy search.',
-      'pt-br': 'Todas as ações em uma lista, com busca aproximada.',
-    },
     body: {
       en: '`Ctrl+P` opens a fuzzy-searchable list of every action, and `Enter` runs it: typing `exp` finds “Export…”.',
       'pt-br':
@@ -449,10 +385,6 @@ export const features: Feature[] = [
     demo: 'vim',
     docs: 'guides/vim-mode',
     title: { en: 'Vim mode', 'pt-br': 'Modo vim' },
-    tagline: {
-      en: 'An optional vim keymap: motions, operators, text objects, visual block and `:s`.',
-      'pt-br': 'Um teclado vim opcional: movimentos, operadores, objetos de texto, visual de bloco e `:s`.',
-    },
     body: {
       en: 'Set `keymap = "vim"` in `config.toml`, or switch from the command palette. Normal, insert, visual, visual line and visual block modes in the editor, and vim navigation in the panels.',
       'pt-br':
@@ -480,10 +412,6 @@ export const features: Feature[] = [
     demo: 'mouse',
     docs: 'guides/mouse',
     title: { en: 'Mouse', 'pt-br': 'Mouse' },
-    tagline: {
-      en: 'Clicks, double clicks, drags and the wheel in the panels and the editor.',
-      'pt-br': 'Cliques, cliques duplos, arrastos e a roda nos painéis e no editor.',
-    },
     body: {
       en: 'The mouse works in the panels, the tabs, the dividers, the dialogs and the editor. In the editor it moves the cursor and selects; it never changes the text.',
       'pt-br':
@@ -509,10 +437,6 @@ export const features: Feature[] = [
     demo: 'themes',
     docs: 'customization/theme',
     title: { en: 'Themes and colors', 'pt-br': 'Temas e cores' },
-    tagline: {
-      en: 'Dark and light palettes in truecolor, a 256-color fallback and your own colors.',
-      'pt-br': 'Paletas escura e clara em truecolor, alternativa de 256 cores e as suas cores.',
-    },
     body: {
       en: '`[theme]` in `config.toml` picks the dark or the light palette and can override any of its 21 named colors with `#rrggbb` or a palette index.',
       'pt-br':
@@ -535,10 +459,6 @@ export const features: Feature[] = [
     id: 'keys',
     docs: 'customization/remapping-keys',
     title: { en: 'Remappable keys', 'pt-br': 'Teclas remapeáveis' },
-    tagline: {
-      en: 'Change any shortcut in `config.toml`, palette-only actions included.',
-      'pt-br': 'Mude qualquer atalho no `config.toml`, inclusive das ações que só estão na paleta.',
-    },
     body: {
       en: 'Every action of the shortcut tables can get other keys, one or a list, and `[]` leaves an action without one. The help, the palette and the messages that name a key show yours.',
       'pt-br':
@@ -590,10 +510,6 @@ run = "r"                    # a tecla depois da leader`,
     id: 'language',
     docs: 'customization/language',
     title: { en: 'English and Portuguese', 'pt-br': 'Inglês e português' },
-    tagline: {
-      en: 'The interface is in English and Brazilian Portuguese.',
-      'pt-br': 'A interface está em inglês e português do Brasil.',
-    },
     body: {
       en: 'Set `language = "en"` or `"pt-BR"` in `config.toml`. Without it, `LANG` or `LC_ALL` starting with `pt` selects Portuguese, and anything else English.',
       'pt-br':
@@ -630,10 +546,6 @@ run = "r"                    # a tecla depois da leader`,
     demo: 'session',
     docs: 'guides/editor',
     title: { en: 'Session and drafts', 'pt-br': 'Sessão e rascunhos' },
-    tagline: {
-      en: 'Tabs, connections and cursors come back when you reopen it; drafts survive a crash.',
-      'pt-br': 'Abas, conexões e cursores voltam quando você reabre; rascunhos sobrevivem a uma falha.',
-    },
     body: {
       en: 'databasetui saves the session every 5 seconds when something changed, and on quit. Unsaved tabs are also written as drafts, which bring their text back after a crash.',
       'pt-br':
@@ -659,10 +571,6 @@ run = "r"                    # a tecla depois da leader`,
     demo: 'output',
     docs: 'guides/output-history',
     title: { en: 'Output and history', 'pt-br': 'Saída e histórico' },
-    tagline: {
-      en: 'Every run recorded, with row counts, times and errors.',
-      'pt-br': 'Cada execução registrada, com contagem de linhas, tempos e erros.',
-    },
     body: {
       en: 'The Output panel records every run. `Enter` on an error goes to it in the editor, and `o` opens the SQL of any entry in a new console.',
       'pt-br':
@@ -687,10 +595,6 @@ run = "r"                    # a tecla depois da leader`,
     id: 'install',
     docs: 'getting-started/installation',
     title: { en: 'One-line install', 'pt-br': 'Instalação em uma linha' },
-    tagline: {
-      en: 'Prebuilt binaries for Linux and macOS, and Android through Termux.',
-      'pt-br': 'Binários prontos para Linux e macOS, e Android pelo Termux.',
-    },
     body: {
       en: 'The installer picks the build for your machine, checks its SHA-256 and copies `databasetui` into `~/.local/bin`. It never uses `sudo`.',
       'pt-br':

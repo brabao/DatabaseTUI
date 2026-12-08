@@ -2,7 +2,7 @@
 // src/data/features.ts. Run with `npm test`.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { checkFeatures, checkHeroDemo, checkSpotlight } from './check-features.mjs';
+import { checkFeatures, checkHeroDemo } from './check-features.mjs';
 import { features } from '../src/data/features.ts';
 import { heroDemo } from '../src/i18n/landing.ts';
 
@@ -14,7 +14,6 @@ const valid = () => ({
   demo: 'ssh-tunnel',
   docs: 'guides/ssh-tunnels',
   title: text('SSH tunnels', 'Túneis SSH'),
-  tagline: text('Through a bastion.', 'Por um bastion.'),
   body: text('A body.', 'Um texto.'),
   points: { en: ['one', 'two', 'three'], 'pt-br': ['um', 'dois', 'três'] },
 });
@@ -77,12 +76,3 @@ test('the hero demo needs its videos and poster', () => {
   assert.deepEqual(checkHeroDemo(heroDemo), []);
 });
 
-test('exactly one feature is the spotlight, and it has a demo', () => {
-  const plain = (id) => ({ ...valid(), id });
-  const lit = (id, demo = 'ai') => ({ ...valid(), id, demo, spotlight: true });
-  assert.deepEqual(checkSpotlight([plain('a'), plain('b')]), ['no spotlight feature']);
-  assert.deepEqual(checkSpotlight([lit('a'), lit('b')]), ['more than one spotlight: a, b']);
-  assert.deepEqual(checkSpotlight([{ ...lit('a'), demo: undefined }]), ['spotlight "a" has no demo']);
-  assert.deepEqual(checkSpotlight([plain('a'), lit('b')]), []);
-  assert.deepEqual(checkSpotlight(features), []);
-});

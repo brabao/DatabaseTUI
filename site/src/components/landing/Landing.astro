@@ -1,14 +1,11 @@
 ---
-// The landing page of a language, built from src/data/features.ts: the opening (Hero), the
-// spotlight of the AI agent (the feature marked `spotlight`), the wall with every feature, one
-// section per other feature (the demo alternating sides), the platforms and the install section, inside the layout of the pages outside the docs (header,
-// footer, fonts).
+// The landing page of a language, built from src/data/features.ts: the opening (Hero), one
+// section per feature in the list's order (the demo alternating sides), the platforms and the
+// install section, inside the layout of the pages outside the docs (header, footer, fonts).
 import Layout from '../../layouts/Landing.astro';
 import { type Locale } from '../../i18n';
 import { type Feature, features } from '../../data/features';
 import FeatureSection from './FeatureSection.astro';
-import AiSpotlight from './AiSpotlight.astro';
-import FeatureWall from './FeatureWall.astro';
 import Hero from './Hero.astro';
 import Install from './Install.astro';
 import Platforms from './Platforms.astro';
@@ -20,24 +17,19 @@ interface Props {
 const { locale } = Astro.props;
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 const docsUrl = (feature: Feature) => `${base}/${locale}/${feature.docs}/`;
-// check-features.mjs makes sure exactly one feature is the spotlight.
-const spotlight = features.find((feature) => feature.spotlight);
-const sections = features.filter((feature) => !feature.spotlight);
 ---
 
 <Layout locale={locale}>
   <div class="landing">
     <div class="backdrop" aria-hidden="true"></div>
     <Hero locale={locale} />
-    {spotlight && <AiSpotlight feature={spotlight} locale={locale} docsUrl={docsUrl(spotlight)} />}
-    <FeatureWall locale={locale} features={features} />
     {
-      sections.map((feature, i) => (
+      features.map((feature, i) => (
         <FeatureSection
           feature={feature}
           locale={locale}
           index={i + 1}
-          count={sections.length}
+          count={features.length}
           docsUrl={docsUrl(feature)}
           flip={i % 2 === 1}
         />
