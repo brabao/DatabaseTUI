@@ -91,6 +91,18 @@ pub struct Tip {
     pub enabled: bool,
 }
 
+impl Tip {
+    /// The tooltip's first line: the icon and the name, or the name alone
+    /// when the button has no icon.
+    pub fn head(&self) -> String {
+        if self.icon.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{} {}", self.icon, self.name)
+        }
+    }
+}
+
 /// The rectangles of the last frame with their targets.
 #[derive(Debug, Clone, Default)]
 pub struct HitMap {
