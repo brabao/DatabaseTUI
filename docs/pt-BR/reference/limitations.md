@@ -39,6 +39,10 @@ Coisas que o databasetui não faz, ou faz diferente do que você poderia esperar
   primeira página de 500 linhas (registrado como `500+ linhas`) para não segurar os
   seguintes; execute-o sozinho para percorrer todas as linhas. Escritas com `RETURNING`
   sempre vão até o fim.
+- Um parâmetro `${...}` ou `#{...}` só é reconhecido quando fecha na mesma linha, e um
+  `:nome` colado depois de um nome (`a[lo:hi]`) não é parâmetro. O "ir para o erro" da Saída
+  não encontra um statement que rodou com parâmetros (veja
+  [Parâmetros na query](../guides/editor.md#parâmetros-na-query)).
 
 ## PostgreSQL
 

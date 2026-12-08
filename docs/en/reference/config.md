@@ -55,6 +55,20 @@ How the SQL formatter lays text out (`Ctrl+Alt+L` / `Alt+Shift+F`; see [Format S
 | `lines_between_statements` | integer | `1` | 0 to 2 | Blank lines between statements |
 | `max_line_length` | integer | `120` | 40 to 1000 | The width lines wrap at, used when `.editorconfig` has no `max_line_length` |
 
+## `[parameters]`
+
+Which placeholder formats ask for a value when a statement runs (see
+[Query parameters](../guides/editor.md#query-parameters)). The formats are `"${}"`, `"#{}"`,
+`":name"`, `"$1"` and `"?"`. `#{}` never applies to MySQL and MariaDB, nor `?` to PostgreSQL.
+
+| Key | Type | Default | Values | Meaning |
+|---|---|---|---|---|
+| `formats` | list of strings | every format | formats | The formats of every engine without a list of its own; `[]` turns parameters off |
+| `postgres` | list of strings | `formats` | formats | PostgreSQL's formats, in place of `formats` |
+| `mysql` | list of strings | `formats` | formats | MySQL's formats, in place of `formats` |
+| `mariadb` | list of strings | `formats` | formats | MariaDB's formats, in place of `formats` |
+| `sqlite` | list of strings | `formats` | formats | SQLite's formats, in place of `formats` |
+
 ## `[theme]`
 
 Picks a built-in palette and can override single colors; see [Theme](../customization/theme.md)
@@ -165,6 +179,13 @@ keyword_case = "upper"
 keyword_case = "lower"
 lines_between_statements = 2
 max_line_length = 100
+
+[parameters]
+formats = ["${}", "#{}", ":name", "$1", "?"]
+postgres = ["${}", ":name", "$1"]
+mysql = ["${}", ":name", "?"]
+mariadb = ["${}", ":name", "?"]
+sqlite = ["${}", ":name", "?"]
 
 [theme]
 name = "dark"

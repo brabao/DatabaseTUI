@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Query parameters: running a statement that holds `${expr}` (a TypeScript template string),
+  `:name`, `$1`, `?` or `#{name}` first asks for their values in a Parameters dialog, then runs
+  it with the values in place, as typed, while the editor keeps the text as pasted. Each
+  parameter is asked once per run and offered with the value typed last; the editor colors
+  parameters, and `[parameters]` in `config.toml` picks the formats per engine. `?` is never a
+  parameter in PostgreSQL (a JSON operator there), nor `#{name}` in MySQL and MariaDB.
+
 ### Changed
 
 - Site: the landing page goes from the opening straight to the feature sections, without

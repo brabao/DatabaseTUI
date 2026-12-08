@@ -3,13 +3,45 @@ title: Editor
 description: "The SQL editor: tabs, running statements, find and replace, command palette."
 ---
 
-The editor holds your SQL files and consoles as tabs. This page covers tabs and consoles, find and replace, the command palette, how the session and drafts are saved, and where indentation settings come from.
+The editor holds your SQL files and consoles as tabs. This page covers tabs and consoles, query parameters, find and replace, the command palette, how the session and drafts are saved, and where indentation settings come from.
 
 ![Editing SQL in tabs](../../media/editor.gif)
 
 ## Tabs and consoles
 
 Each open file and each console is an editor tab. `Ctrl+T` opens a new console, `Ctrl+W` closes the tab (a tab with unsaved changes asks first), `Ctrl+PgDn` and `Ctrl+PgUp` switch tabs and `Ctrl+S` saves; on a console without a file `Ctrl+S` opens "Save as". Each tab has its own connection, chosen with `F6`; a file remembers the one you chose for it. All the keys are in [Shortcuts](../reference/shortcuts.md#global).
+
+## Query parameters
+
+Code copied into the editor often carries placeholders: `${userId}` from a TypeScript template
+string, `:id` from TypeORM or Knex, `$1` from node-postgres, `?` from mysql2, `#{id}` from
+MyBatis. The editor colors them, and running a statement that holds any (`F5`, and the
+EXPLAIN keys) first opens the **Parameters** dialog, with one field per parameter. `Enter` runs
+with the values in place; the text in the editor stays as you pasted it.
+
+```sql
+select * from orders where status = ${status} order by ${column}
+```
+
+A value goes into the query exactly as typed: type `'paid'` with its quotes for a string,
+`created_at` for a column, `1, 2, 3` for a list. A parameter that appears more than once, in
+one statement or in several of the selection, is asked once; each bare `?` is a field of its
+own (`? #1`, `? #2`). The dialog offers the values typed last (kept only while the app runs).
+`Tab`, `Shift+Tab`, `↑` and `↓` move between the fields, `Ctrl+U` clears one, `Esc` runs
+nothing.
+
+| Format | Where | Not a parameter |
+|---|---|---|
+| `${expr}` | anywhere, also inside quotes (`'%${q}%'`) | in comments and in dollar-quoted bodies |
+| `#{name}` | every engine but MySQL and MariaDB | MySQL and MariaDB, where `#` starts a comment |
+| `:name`, `:...name` | every engine | right after a name, a digit, `)`, `]`, a quote or `:` (`x::int`, `a[1:2]`), or before `=` (`:=`) |
+| `$1`, `$2` | every engine | inside strings and function bodies |
+| `?`, `?1` | every engine but PostgreSQL | PostgreSQL, where `?` is a JSON operator |
+
+`[parameters]` in `config.toml` chooses the formats, for every engine or per engine (see
+[Configuration](../reference/config.md#parameters)). The history records the statement that
+ran, with the values in it, so Output's "go to error" cannot find it in the editor; the
+status bar's line and column of an error point at the text as written.
 
 ## Find and replace
 
