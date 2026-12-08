@@ -67,7 +67,7 @@ against `dist/`, including `#anchors`, so a broken link fails the CI.
 
 The feature sections of the landing page are generated from `src/data/features.ts`, one
 entry per feature, in page order (the first, today the AI agent, comes right after the
-opening; the sections are numbered `-- 1 / 22`): its anchor (`id`), the demo
+opening; the sections are numbered `-- 1 / 21`): its anchor (`id`), the demo
 of [`../demos`](../demos) that shows it (optional), its docs page (`docs`, relative to
 `docs/<lang>/`, without `.md`), and its title, short text and 3–5 points
 in English and Portuguese (text between backticks is shown as code). To add a feature, add
