@@ -16,7 +16,7 @@ history) and a paged Result grid around a SQL editor with tabs. The binary is ca
 
 ## What it does
 
-- Panels and editor: run the statement under the cursor or a selection, with saved connections; see the [Editor](guides/editor.md).
+- Panels and editor: run the statement under the cursor or a selection, with saved connections, filling in the query parameters of code pasted as is; see the [Editor](guides/editor.md).
 - Results: one result tab per statement, range selection, copy in eight formats and export; see [Results](guides/results.md).
 - Connections: SQLite, PostgreSQL 13+, MySQL 8.0+ and MariaDB 10.6+, with TLS and a real server-side cancel; see [Connections](guides/connections.md).
 - SSH tunnels: reach a database through a bastion or a chain of them; see [SSH tunnels](guides/ssh-tunnels.md).

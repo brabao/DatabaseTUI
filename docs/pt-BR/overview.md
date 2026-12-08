@@ -16,7 +16,7 @@ era `dbtui`; para continuar digitando o nome curto, `alias dbtui=databasetui`).
 
 ## O que ele faz
 
-- Painéis e editor: executar o statement sob o cursor ou a seleção, com conexões salvas; veja o [Editor](guides/editor.md).
+- Painéis e editor: executar o statement sob o cursor ou a seleção, com conexões salvas, preenchendo os parâmetros de uma query colada do código; veja o [Editor](guides/editor.md).
 - Resultados: uma aba de resultado por statement, seleção de intervalo, copiar em oito formatos e exportar; veja [Resultados](guides/results.md).
 - Conexões: SQLite, PostgreSQL 13+, MySQL 8.0+ e MariaDB 10.6+, com TLS e cancelamento de verdade no servidor; veja [Conexões](guides/connections.md).
 - Túneis SSH: alcançar um banco por um bastion ou uma cadeia deles; veja [Túneis SSH](guides/ssh-tunnels.md).
