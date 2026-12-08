@@ -1,6 +1,6 @@
 ---
 title: Editor
-description: "The SQL editor: tabs, running statements, find and replace, command palette."
+description: "The SQL editor: tabs, running statements, query parameters, find and replace, command palette."
 ---
 
 The editor holds your SQL files and consoles as tabs. This page covers tabs and consoles, query parameters, find and replace, the command palette, how the session and drafts are saved, and where indentation settings come from.
