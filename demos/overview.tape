@@ -63,7 +63,7 @@ Show
 Sleep 1.5s
 # Run the query with ▶ on the editor's header.
 Ctrl+]
-Type@0ms "mc 44 2."
+Type@0ms "mc 45 2."
 Sleep 2.5s
 
 Ctrl+T
