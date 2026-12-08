@@ -54,12 +54,9 @@ static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MOUSE_ON: AtomicBool = AtomicBool::new(false);
 
 /// Turns mouse reporting on: clicks (1000), drags with a button held
-/// (1002) and SGR coordinates (1006); with `motion`, also every movement
-/// (1003), which only the buttons' hover needs (see [`PointerMotion`]).
-struct EnableMouse {
-    /// Whether to report movements without a button too.
-    motion: bool,
-}
+/// (1002) and SGR coordinates (1006). Every movement (1003), which only the
+/// buttons' hover needs, is [`PointerMotion`]'s.
+struct EnableMouse;
 
 /// Turns the modes [`EnableMouse`] set off again, 1003 included.
 struct DisableMouse;
@@ -88,11 +85,7 @@ impl crossterm::Command for PointerMotion {
 
 impl crossterm::Command for EnableMouse {
     fn write_ansi(&self, f: &mut impl std::fmt::Write) -> std::fmt::Result {
-        f.write_str("\x1b[?1000h\x1b[?1002h\x1b[?1006h")?;
-        if self.motion {
-            f.write_str("\x1b[?1003h")?;
-        }
-        Ok(())
+        f.write_str("\x1b[?1000h\x1b[?1002h\x1b[?1006h")
     }
 
     #[cfg(windows)]
@@ -388,7 +381,7 @@ fn write_setup(out: &mut impl Write, mouse: bool) -> io::Result<()> {
     queue!(out, EnterAlternateScreen, EnableBracketedPaste)?;
     if mouse {
         // Movements are turned on by the loop once the app asks for them.
-        queue!(out, EnableMouse { motion: false })?;
+        queue!(out, EnableMouse)?;
     }
     queue!(out, Clear(ClearType::All))?;
     out.flush()
@@ -470,11 +463,9 @@ mod tests {
     }
 
     #[test]
-    fn mouse_commands_write_1003_only_with_motion() {
-        let on = ansi(EnableMouse { motion: false });
+    fn mouse_commands_leave_1003_to_pointer_motion() {
+        let on = ansi(EnableMouse);
         assert_eq!(on, "\x1b[?1000h\x1b[?1002h\x1b[?1006h");
-        let on = ansi(EnableMouse { motion: true });
-        assert_eq!(on, "\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?1003h");
         // Off turns every mode off, 1003 too (it may have been turned on
         // while running).
         let off = ansi(DisableMouse);
