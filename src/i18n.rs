@@ -2912,9 +2912,9 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::En, Msg::TipNewConversation) => "Start a new conversation",
         (Locale::PtBr, Msg::TipNewConversation) => "Começa uma nova conversa",
         (Locale::En, Msg::TipModeReadOnly) => "Mode: Read-only · the agent only reads data",
-        (Locale::PtBr, Msg::TipModeReadOnly) => "Modo: Read-only · o agente só lê dados",
+        (Locale::PtBr, Msg::TipModeReadOnly) => "Modo: Leitura · o agente só lê dados",
         (Locale::En, Msg::TipModeFree) => "Mode: Free · the agent may change data, inside a transaction that you commit",
-        (Locale::PtBr, Msg::TipModeFree) => "Modo: Free · o agente pode alterar dados, dentro de uma transação que você confirma",
+        (Locale::PtBr, Msg::TipModeFree) => "Modo: Livre · o agente pode alterar dados, dentro de uma transação que você confirma",
         (Locale::En, Msg::TipApiKey) => "Set the API key",
         (Locale::PtBr, Msg::TipApiKey) => "Define a chave da API",
         (Locale::En, Msg::TipExpandCall) => "Show or hide the selected call's details",
@@ -3310,6 +3310,20 @@ mod tests {
             let title = format_template(text(l, Msg::ResultTitle), &args);
             let output = format_template(text(l, Msg::OutputRowsMore), &[("n", &500)]);
             assert!(title.contains(&output), "{title:?} vs {output:?}");
+        }
+    }
+
+    #[test]
+    fn mode_tips_name_the_mode_as_its_label_does() {
+        for l in [Locale::En, Locale::PtBr] {
+            for (tip, label) in [
+                (Msg::TipModeReadOnly, Msg::AiModeReadOnly),
+                (Msg::TipModeFree, Msg::AiModeFree),
+            ] {
+                let tip = text(l, tip);
+                let label = text(l, label);
+                assert!(tip.contains(label), "{l:?}: {tip:?} lacks {label:?}");
+            }
         }
     }
 
