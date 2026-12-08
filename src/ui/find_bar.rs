@@ -9,13 +9,17 @@ use ratatui::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::app::layout::Focus;
 use crate::editor::{FindField, FindState};
 use crate::i18n::{tr, trf, Msg};
-use crate::ui::button_bar::FindButton;
+use crate::ui::button_bar::{ButtonId, FindButton};
+use crate::ui::hit::{HitMap, Target, Tip};
+use crate::ui::icons::{glyph, Icon, IconSet};
 use crate::ui::Theme;
 
-/// The find bar widget: `Find: {query}  {i}/{n}  [Aa] [W] [.*]`, plus a
-/// `Replace: {replace}` line in replace mode.
+/// The find bar widget: `Find: {query}  {i}/{n}  Aa W .*  ↑ ↓  ×`, plus a
+/// `Replace: {replace}  Replace  Replace all` line in replace mode (the
+/// arrows, `×` and the replace buttons only with buttons on).
 pub struct FindBar<'a> {
     /// Bar state.
     pub state: &'a FindState,
@@ -23,28 +27,37 @@ pub struct FindBar<'a> {
     pub theme: &'a Theme,
     /// Whether the buttons (options, previous/next, close, replace) show.
     pub buttons: bool,
+    /// The icon set of the buttons.
+    pub set: IconSet,
 }
 
 /// One styled piece of a bar line; a clickable one carries its button.
 type Segment = (String, Style, Option<FindButton>);
 
-/// Previous, next and close, after the option markers.
-const NAV: [(&str, FindButton); 3] = [
-    ("[↑]", FindButton::Prev),
-    ("[↓]", FindButton::Next),
-    ("[×]", FindButton::Close),
-];
-
 /// Option markers: case, whole word, regex.
-const OPTIONS: [(&str, FindButton); 3] = [
-    ("[Aa]", FindButton::Case),
-    ("[W]", FindButton::Word),
-    ("[.*]", FindButton::Regex),
-];
+const OPTIONS: [FindButton; 3] = [FindButton::Case, FindButton::Word, FindButton::Regex];
 
-/// Width of the previous/next/close group, with its leading space.
-fn nav_width() -> usize {
-    1 + NAV.iter().map(|(l, _)| l.width()).sum::<usize>()
+/// Previous and next, then close (two columns apart).
+const NAV: [FindButton; 3] = [FindButton::Prev, FindButton::Next, FindButton::Close];
+
+/// A find button's icon, name, key (the bar's own, not a binding) and
+/// description.
+fn button_info(b: FindButton) -> (Icon, Msg, &'static str, Msg) {
+    match b {
+        FindButton::Case => (Icon::Case, Msg::BtnCase, "Alt+C", Msg::TipCase),
+        FindButton::Word => (Icon::Word, Msg::BtnWord, "Alt+W", Msg::TipWord),
+        FindButton::Regex => (Icon::Regex, Msg::BtnRegex, "Alt+R", Msg::TipRegex),
+        FindButton::Prev => (Icon::PrevMatch, Msg::BtnPrev, "↑", Msg::TipFindPrev),
+        FindButton::Next => (Icon::NextMatch, Msg::BtnNext, "Enter / ↓", Msg::TipFindNext),
+        FindButton::Close => (Icon::Close, Msg::BtnClose, "Esc", Msg::TipFindClose),
+        FindButton::Replace => (Icon::Rename, Msg::BtnReplace, "Enter", Msg::TipReplace),
+        FindButton::ReplaceAll => (
+            Icon::Rename,
+            Msg::BtnReplaceAll,
+            "Alt+A",
+            Msg::TipReplaceAll,
+        ),
+    }
 }
 
 /// The last chars of `s` that fit in `max` cells.
@@ -62,6 +75,58 @@ pub(crate) fn tail_fitting(s: &str, max: usize) -> &str {
 }
 
 impl FindBar<'_> {
+    /// What button `b` shows: its icon (with the column a Nerd glyph
+    /// needs after it), or its name for the replace buttons.
+    fn label(&self, b: FindButton) -> String {
+        let (icon, name, _, _) = button_info(b);
+        if matches!(b, FindButton::Replace | FindButton::ReplaceAll) {
+            return tr(name).to_string();
+        }
+        let g = glyph(self.set, icon).unwrap_or("?");
+        if self.set == IconSet::Nerd {
+            format!("{g} ")
+        } else {
+            g.to_string()
+        }
+    }
+
+    /// The tooltip of button `b`.
+    pub fn tip(&self, b: FindButton) -> Tip {
+        let (icon, name, key, description) = button_info(b);
+        let icon = match b {
+            FindButton::Replace | FindButton::ReplaceAll => "",
+            _ => glyph(self.set, icon).unwrap_or(""),
+        };
+        Tip {
+            icon: icon.to_string(),
+            name: tr(name).to_string(),
+            key: Some(key.to_string()),
+            description: tr(description).to_string(),
+            enabled: true,
+        }
+    }
+
+    /// Registers each button's click target (in `panel`) and tooltip.
+    pub fn push_hits(&self, area: Rect, panel: Option<Focus>, hits: &mut HitMap) {
+        for (b, rect) in self.button_rects(area) {
+            hits.push(
+                rect,
+                Target::Button {
+                    id: ButtonId::Find(b),
+                    panel,
+                },
+            );
+            hits.push_tip(rect, self.tip(b));
+        }
+    }
+
+    /// The previous/next/close group's width, with its leading spaces.
+    fn nav_width(&self) -> usize {
+        let w: usize = NAV.iter().map(|b| self.label(*b).width()).sum();
+        // "  ↑ ↓  ×": two, one and two spaces.
+        w + 5
+    }
+
     /// Lines the bar takes: 1, or 2 in replace mode.
     pub fn height(state: &FindState) -> u16 {
         if state.replace_mode {
@@ -118,28 +183,21 @@ impl FindBar<'_> {
     /// Cells after the query on the first line.
     fn tail_width(&self) -> usize {
         let (status, _) = self.status();
-        let opts: usize = OPTIONS.iter().map(|(o, _)| o.width() + 1).sum();
-        let nav = if self.buttons { nav_width() } else { 0 };
-        2 + status.width() + 2 + opts + nav
+        let opts: usize = OPTIONS.iter().map(|b| self.label(*b).width() + 1).sum();
+        let nav = if self.buttons { self.nav_width() } else { 0 };
+        2 + status.width() + 1 + opts + nav
     }
 
-    /// The replace buttons' labels, in order.
-    fn replace_labels() -> [(&'static str, FindButton); 2] {
-        [
-            (tr(Msg::BtnReplace), FindButton::Replace),
-            (tr(Msg::BtnReplaceAll), FindButton::ReplaceAll),
-        ]
-    }
-
-    /// Cells the replace line's buttons take, with their leading spaces.
+    /// Cells the replace line's buttons take, with their leading spaces
+    /// (two before each).
     fn replace_buttons_width(&self) -> usize {
         if !self.buttons {
             return 0;
         }
-        2 + Self::replace_labels()
+        [FindButton::Replace, FindButton::ReplaceAll]
             .iter()
-            .map(|(l, _)| l.width() + 2)
-            .sum::<usize>()
+            .map(|b| self.label(*b).width() + 2)
+            .sum()
     }
 
     /// The pieces of line `row` (0: find, 1: replace), as drawn in `area`.
@@ -158,7 +216,7 @@ impl FindBar<'_> {
             segs.push(("  ".into(), plain, None));
             segs.push((status, status_style, None));
             segs.push((" ".into(), plain, None));
-            for (on, (label, button)) in [q.case_sensitive, q.whole_word, q.regex]
+            for (on, button) in [q.case_sensitive, q.whole_word, q.regex]
                 .into_iter()
                 .zip(OPTIONS)
             {
@@ -168,13 +226,13 @@ impl FindBar<'_> {
                     Style::default().fg(t.dim)
                 };
                 segs.push((" ".into(), plain, None));
-                segs.push((label.into(), style, self.buttons.then_some(button)));
+                segs.push((self.label(button), style, self.buttons.then_some(button)));
             }
             if self.buttons {
-                segs.push((" ".into(), plain, None));
                 let style = Style::default().fg(t.accent);
-                for (label, button) in NAV {
-                    segs.push((label.into(), style, Some(button)));
+                for (gap, button) in ["  ", " ", "  "].into_iter().zip(NAV) {
+                    segs.push((gap.into(), plain, None));
+                    segs.push((self.label(button), style, Some(button)));
                 }
             }
         } else {
@@ -184,10 +242,10 @@ impl FindBar<'_> {
             segs.push((prefix, self.label_style(FindField::Replace), None));
             segs.push((text.to_string(), plain, None));
             if self.buttons {
-                segs.push(("  ".into(), plain, None));
-                for (label, button) in Self::replace_labels() {
-                    let style = Style::default().fg(t.accent);
-                    segs.push((format!("[{label}]"), style, Some(button)));
+                let style = Style::default().fg(t.accent);
+                for button in [FindButton::Replace, FindButton::ReplaceAll] {
+                    segs.push(("  ".into(), plain, None));
+                    segs.push((self.label(button), style, Some(button)));
                 }
             }
         }
@@ -285,8 +343,11 @@ impl Widget for FindBar<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::layout::Focus;
     use crate::editor::Buffer as TextBuffer;
     use crate::i18n::{init, Locale};
+    use crate::ui::button_bar::ButtonId;
+    use crate::ui::hit::{HitMap, Target};
 
     fn draw(st: &FindState, w: u16, h: u16) -> (Buffer, Option<(u16, u16)>) {
         let theme = Theme::default();
@@ -296,6 +357,7 @@ mod tests {
             state: st,
             theme: &theme,
             buttons: false,
+            set: IconSet::Emoji,
         };
         let cursor = bar.cursor(area);
         bar.render(area, &mut buf);
@@ -310,6 +372,7 @@ mod tests {
             state: st,
             theme: &theme,
             buttons: true,
+            set: IconSet::Emoji,
         };
         let rects = bar.button_rects(area);
         bar.render(area, &mut buf);
@@ -329,20 +392,20 @@ mod tests {
         let (buf, rects) = draw_buttons(&st, 80, 2);
         let l0 = row(&buf, 0);
         let l1 = row(&buf, 1);
-        assert!(l0.contains("1/3  [Aa] [W] [.*] [↑][↓][×]"), "{l0:?}");
+        assert!(l0.contains("1/3  Aa W .*  ↑ ↓  ×"), "{l0:?}");
         assert!(
-            l1.trim_end().ends_with("[Substituir][Substituir tudo]"),
+            l1.trim_end().ends_with("  Substituir  Substituir tudo"),
             "{l1:?}"
         );
         let want = [
-            (FindButton::Case, "[Aa]"),
-            (FindButton::Word, "[W]"),
-            (FindButton::Regex, "[.*]"),
-            (FindButton::Prev, "[↑]"),
-            (FindButton::Next, "[↓]"),
-            (FindButton::Close, "[×]"),
-            (FindButton::Replace, "[Substituir]"),
-            (FindButton::ReplaceAll, "[Substituir tudo]"),
+            (FindButton::Case, "Aa"),
+            (FindButton::Word, "W"),
+            (FindButton::Regex, ".*"),
+            (FindButton::Prev, "↑"),
+            (FindButton::Next, "↓"),
+            (FindButton::Close, "×"),
+            (FindButton::Replace, "Substituir"),
+            (FindButton::ReplaceAll, "Substituir tudo"),
         ];
         assert_eq!(rects.len(), want.len());
         for ((b, text), (rb, r)) in want.iter().zip(&rects) {
@@ -361,11 +424,12 @@ mod tests {
             state: &st,
             theme: &theme,
             buttons: false,
+            set: IconSet::Emoji,
         };
         assert!(bar.button_rects(area).is_empty());
         let (buf, _) = draw(&st, 80, 2);
         assert!(!row(&buf, 0).contains('↑'));
-        assert!(!row(&buf, 1).contains('['));
+        assert!(!row(&buf, 1).contains(tr(Msg::BtnReplaceAll)));
     }
 
     #[test]
@@ -395,13 +459,13 @@ mod tests {
         let line = row(&buf, 0);
         let prefix = format!("{}: ", tr(Msg::FindLabel));
         assert!(
-            line.starts_with(&format!("{prefix}ab  2/3  [Aa] [W] [.*]")),
+            line.starts_with(&format!("{prefix}ab  2/3  Aa W .*")),
             "{line:?}"
         );
         let theme = Theme::default();
-        let x = |s: &str| u16::try_from(line.find(s).unwrap()).unwrap();
-        assert_eq!(buf[(x("[Aa]") + 1, 0)].fg, theme.accent);
-        assert_eq!(buf[(x("[W]") + 1, 0)].fg, theme.dim);
+        let x = |s: &str| u16::try_from(line[..line.find(s).unwrap()].width()).unwrap();
+        assert_eq!(buf[(x("Aa"), 0)].fg, theme.accent);
+        assert_eq!(buf[(x(" W ") + 1, 0)].fg, theme.dim);
         let px = u16::try_from(prefix.width()).unwrap();
         assert_eq!(cursor, Some((px + 2, 0)));
     }
@@ -464,5 +528,79 @@ mod tests {
         for (w, h) in [(0, 0), (1, 1), (5, 1), (10, 2), (3, 0)] {
             draw(&st, w, h);
         }
+    }
+
+    #[test]
+    fn find_bar_without_brackets() {
+        init(Locale::PtBr);
+        let st = FindState::new(true, "ab");
+        let (buf, _) = draw_buttons(&st, 80, 2);
+        let l0 = row(&buf, 0);
+        assert!(l0.contains("  Aa W .*  ↑ ↓  ×"), "{l0:?}");
+        assert!(!l0.contains('['), "{l0:?}");
+        let l1 = row(&buf, 1);
+        assert!(
+            l1.trim_end().ends_with("  Substituir  Substituir tudo"),
+            "{l1:?}"
+        );
+    }
+
+    #[test]
+    fn find_bar_buttons_have_tips() {
+        init(Locale::PtBr);
+        let st = FindState::new(true, "ab");
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 80, 2);
+        let bar = FindBar {
+            state: &st,
+            theme: &theme,
+            buttons: true,
+            set: IconSet::Emoji,
+        };
+        let mut hits = HitMap::default();
+        bar.push_hits(area, Some(Focus::Editor), &mut hits);
+        let rects = bar.button_rects(area);
+        let at = |b| rects.iter().find(|(x, _)| *x == b).unwrap().1;
+        let r = at(FindButton::Case);
+        let (_, tip) = hits.tip_at(r.x, r.y).expect("the case tip");
+        assert_eq!(tip.icon, "Aa");
+        assert_eq!(tip.name, tr(Msg::BtnCase));
+        assert_eq!(tip.key.as_deref(), Some("Alt+C"));
+        assert_eq!(tip.description, tr(Msg::TipCase));
+        let r = at(FindButton::Close);
+        assert_eq!(hits.tip_at(r.x, r.y).unwrap().1.key.as_deref(), Some("Esc"));
+        let r = at(FindButton::ReplaceAll);
+        let (_, tip) = hits.tip_at(r.x, r.y).unwrap();
+        assert_eq!(tip.key.as_deref(), Some("Alt+A"));
+        assert_eq!(tip.description, tr(Msg::TipReplaceAll));
+        // Each button is a click target too.
+        assert_eq!(
+            hits.rect_of(Target::Button {
+                id: ButtonId::Find(FindButton::Case),
+                panel: Some(Focus::Editor),
+            }),
+            Some(at(FindButton::Case))
+        );
+    }
+
+    #[test]
+    fn nerd_find_bar_uses_nerd_glyphs() {
+        init(Locale::PtBr);
+        let st = FindState::new(false, "ab");
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 80, 1);
+        let mut buf = Buffer::empty(area);
+        let bar = FindBar {
+            state: &st,
+            theme: &theme,
+            buttons: true,
+            set: IconSet::Nerd,
+        };
+        let rects = bar.button_rects(area);
+        bar.render(area, &mut buf);
+        let case = rects[0].1;
+        assert_eq!(buf[(case.x, 0)].symbol(), "\u{f0b34}");
+        // Every target stays inside the bar.
+        assert!(rects.iter().all(|(_, r)| r.right() <= 80));
     }
 }

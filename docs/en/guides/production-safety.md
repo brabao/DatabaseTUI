@@ -11,7 +11,11 @@ Production connections get a red marker, start in manual mode and ask before des
 
 Mark a connection as Production in its form and databasetui:
 
-- shows a red `●` before its name in the tree and before the `[` of its tabs;
+- shows a red `●` before its name in the tree;
+- shows a red `●` before each of its tabs, with the file name in red, so a production tab
+  stands out even when it is not the active one;
+- shows the red `●` and `connection/database` in bold red in the editor's header while one
+  of its tabs is active;
 - opens its tabs in manual mode (unless its Transactions field says `auto`);
 - checks every run before sending it (`F5`, `Ctrl+Enter`, `<Space>r`, a selection) and,
   when a statement is destructive, lists the dangerous statements and why in a

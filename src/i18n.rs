@@ -1045,6 +1045,12 @@ pub enum Msg {
     BtnReplace,
     /// Button: replace every match.
     BtnReplaceAll,
+    /// The find bar's case option (a tooltip's name).
+    BtnCase,
+    /// The find bar's whole-word option (a tooltip's name).
+    BtnWord,
+    /// The find bar's regex option (a tooltip's name).
+    BtnRegex,
     /// Button (and editor header when the tab has no connection): choose
     /// the tab's connection.
     BtnChooseConnection,
@@ -2760,6 +2766,11 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::BtnReplace) => "Substituir",
         (Locale::En, Msg::BtnReplaceAll) => "Replace all",
         (Locale::PtBr, Msg::BtnReplaceAll) => "Substituir tudo",
+        (Locale::En, Msg::BtnCase) => "Case",
+        (Locale::PtBr, Msg::BtnCase) => "Maiúsculas",
+        (Locale::En, Msg::BtnWord) => "Whole word",
+        (Locale::PtBr, Msg::BtnWord) => "Palavra inteira",
+        (Locale::En | Locale::PtBr, Msg::BtnRegex) => "Regex",
         (Locale::En, Msg::BtnChooseConnection) => "Choose connection",
         (Locale::PtBr, Msg::BtnChooseConnection) => "Escolher conexão",
         (Locale::En, Msg::BtnNewFile) => "New file",

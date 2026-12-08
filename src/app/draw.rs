@@ -461,17 +461,10 @@ impl App {
                 state: find,
                 theme,
                 buttons: buttons_on,
+                set: self.icons,
             };
             let cursor = bar.cursor(bar_area);
-            for (b, rect) in bar.button_rects(bar_area) {
-                hits.push(
-                    rect,
-                    Target::Button {
-                        id: ButtonId::Find(b),
-                        panel: Some(Focus::Editor),
-                    },
-                );
-            }
+            bar.push_hits(bar_area, Some(Focus::Editor), &mut hits);
             f.render_widget(bar, bar_area);
             if editor_focused {
                 if let Some(pos) = cursor {
