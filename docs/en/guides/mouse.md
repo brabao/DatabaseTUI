@@ -31,39 +31,54 @@ While a dialog is open only the dialog answers the mouse.
 
 ## Buttons
 
-With `mouse = true` the panels also draw small buttons on their borders and in the status
-bar. A button is a click on a label such as `[Run F5]`; it does what its key does, and the
-label shows the key you have set for it. Turn them off with `buttons = false` in
-`config.toml`, or for the session with "Show/hide buttons" in the command palette. When the
-panel is too narrow, the less important buttons (such as Save, Find and Replace on the
-editor) are left out first, so the others keep their labels and keys; then the labels
-shrink in steps: label only, icon only; and only then are the other buttons left out. A
-button that cannot act now is dim and does not respond to clicks; in an empty panel it is
-left out. A double click on a button counts as one click. In the status bar a message
-comes first: while one is shown the buttons there shrink to their icons if it needs the
-room.
+With `mouse = true` the panels also draw small icon buttons on their top borders and on the
+right of the status bar; the bottom borders stay clean. A button does what its key does.
+Rest the pointer on one for 300 ms and a tooltip shows its icon, its name, the key you have
+set for it and a line on what it does; the tooltip goes away when the pointer leaves the
+button, on a key, a click, a turn of the wheel, a resize or when a dialog opens. Tooltips
+below a top border open downwards, those of the status bar upwards.
 
-The editor's `[■ Stop]` stops what runs on the tab, the AI's answer included (with the
-focus on the editor, the cancel key, `F9`, leaves a running AI answer alone).
+Turn the buttons off with `buttons = false` in `config.toml`, or for the session with
+"Show/hide buttons" in the command palette; the icons in the trees and the tabs stay (they
+follow `icons`, see [Settings](../reference/config.md)). When a border is too narrow the
+less important buttons are left out first. A button that cannot act now is dim and does not
+respond to clicks (its tooltip still shows, with the name dim); in an empty panel it is
+left out. A button that is on, such as the Output filter or the AI's Free mode, is drawn
+filled or bold. A double click on a button counts as one click.
+
+The editor's `■` stops what runs on the tab, the AI's answer included (with the focus on
+the editor, the cancel key, `F9`, leaves a running AI answer alone).
+
+The icons below are those of `icons = "emoji"` and `"none"`; with `"nerd"` the buttons use
+Nerd Font glyphs instead.
 
 | Where | Buttons |
 |---|---|
-| Editor, bottom border | Run, Stop, Explain, Explain Analyze, Format, Commit, Rollback, Save, Find, Replace |
-| Editor, header | `[connection/database]` opens the connection picker; the `TX` / `MANUAL` mark switches the transaction mode; without a connection, `[Choose connection]` |
-| Tabs bar | `×` on each tab closes it (same confirmations as `Ctrl+W`); `+` opens a new console |
-| Find bar | `[↑]` `[↓]`, `[Aa]` `[W]` `[.*]`, Replace, Replace all, `×` |
-| Files, bottom border | `+` new file, `+/` new folder, `✎` rename, `✗` delete, `⌕` filter |
-| Databases, bottom border | `+` new connection, `✎` edit, `✗` delete, `↻` reload, `⌕` filter |
-| Result grid, bottom border | `◂` `▸` (result tabs), Copy, Copy as, Export, View value, Select all, Search, `↑` `↓` while searching |
-| Plan, bottom border | Tree/Text, Details, Expand, Copy plan |
-| Empty Result | `[▶ Run]` |
-| Output, bottom border | Filter, Search, Go to error, Open in console, View SQL, Copy SQL |
-| AI, bottom border | Send, Stop, New conversation, mode, Commit and Rollback while the agent's transaction is open, API key; on the selected call: Expand, Copy SQL, Open in console; when blocked: Choose connection or Set key |
-| Status bar | `[Files]` `[Databases]` `[Result]` `[Output]` `[AI]` show or hide a panel (a hidden one is shown and focused); `[Max]`; `[≡ Commands]`, `[? Help]` |
-| Dialogs | the hint on the bottom border becomes buttons with the same keys; `×` in the top-right corner is `Esc` |
+| Editor, header | the engine icon and `connection/database` open the connection picker (`F6`); the `TX` / `MANUAL` mark switches the transaction mode; without a connection, "Choose connection"; then `▶` Run, `■` Stop, `◇` Explain, `◆` Explain Analyze, `≡` Format, `✓` Commit, `↺` Rollback, `⌕` Find |
+| Tabs bar | the `●` of an unsaved tab saves it; `×` on each tab closes it (same confirmations as `Ctrl+W`); `+` opens a new console |
+| Find bar | `Aa` case, `W` whole word, `.*` regex, `↑` `↓` previous and next match, `×` close; on the replace line, Replace and Replace all |
+| Files, top border | `+` new file, `+/` new folder, `✎` rename, `✗` delete, `⌕` filter |
+| Databases, top border | `+` new connection, `✎` edit, `✗` delete, `↻` reload, `⌕` filter |
+| Result grid, top border | `◂` `▸` (result tabs), `⧉` copy, `⎘` copy as, `⌕` search (`↑` `↓` while searching), `⊡` view value, `⬚` select all, `⤓` export |
+| Plan, top border | `¶` tree/text, `⊡` details, `⇕` expand, `⧉` copy plan |
+| Empty Result | `▶` Run |
+| Output, top border | `▽` filter (`▼` while on; the tooltip says which), `⌕` search, `↯` go to error, `↗` open in console, `⊡` view SQL, `⧉` copy SQL |
+| AI, top border | `➤` send, `■` stop, `✚` new conversation, `◐` mode, `✓` `↺` commit and rollback while the agent's transaction is open; on the selected call `⇕` expand, `⧉` copy SQL, `↗` open in console; `⚿` API key; when blocked, only the button that solves it (choose connection or set key) |
+| Dock, right of the top border | `Result │ Output │ AI` switch the tab; when the dock is narrower than 70 columns only the active name shows, and a click on it goes to the next tab (also with `buttons = false`) |
+| Status bar, right | `▤` Files, `⛁` Databases, `▦` Result, `▭` Output, `✦` AI show or hide a panel (a hidden one is shown and focused; shown ones are bright, hidden ones dim); `⤢` maximize; `≡` command palette; `?` help |
+| Dialogs | the hint on the bottom border becomes text buttons with the same keys, such as `[Save]`; `×` in the top-right corner is `Esc` |
 | Form fields | a click on a connection-form field focuses it; in Export and Copy as, `◀` / the value / `▶` step the format like `←` `→`, the scope value toggles, and `[x]` toggles the headers |
 
 The clickable form fields work whenever the mouse is on, even with `buttons = false`.
+
+## Status bar
+
+The left of the status bar shows what matters now, in this order: the vim mode badge (with
+`keymap = "vim"`), then the first of: a message (it goes away on the next key), what the
+active tab is doing ("Running… 3 s", or the connection being opened), the summary of its
+result (rows and time, or the error), or a short list of keys. While the agent has a
+transaction open on the tab, "● transaction open (N changes)   F7 Commit   F8 Rollback"
+follows. When it does not fit, the text is cut with `…`; the buttons on the right stay.
 
 ## Mouse in the editor
 
@@ -109,5 +124,8 @@ same. `gv` selects again the last selection made with the mouse.
 The app asks the terminal for clicks and for movements with a button held, so the terminal
 no longer selects text by itself. To select text with the terminal anyway, hold `Shift`
 while dragging (`Option` in most macOS terminals). Inside tmux, mouse events only arrive
-with `set -g mouse on`. To leave the mouse to the terminal altogether, set `mouse = false`
+with `set -g mouse on`. The tooltips need the terminal to report every movement of the
+pointer (mode 1003), which the app asks for only while the buttons are on; tmux and some
+terminals do not pass these on, and there the tooltips do not show, while clicks work as
+usual. To leave the mouse to the terminal altogether, set `mouse = false`
 in `config.toml`.

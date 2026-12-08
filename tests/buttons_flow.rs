@@ -14,7 +14,7 @@ use databasetui::db::types::DriverKind;
 use databasetui::db::types::{TxMode, TxState};
 use databasetui::export::Format;
 use databasetui::i18n::{tr, Msg};
-use databasetui::ui::button_bar::ButtonId;
+use databasetui::ui::button_bar::{ButtonId, FindButton};
 use databasetui::ui::hit::Target;
 use databasetui::ui::modal::FormField;
 use databasetui::ui::modal::{Modal, PromptAction};
@@ -532,9 +532,18 @@ fn find_open(t: &mut TestApp, ctrl: char) {
     t.type_str("ab");
 }
 
-fn click_on(t: &mut TestApp, needle: &str) {
-    let (x, y) = t.find_on_screen(needle);
-    t.click(x, y);
+/// Clicks find bar button `b` where the last frame registered it.
+fn click_find(t: &mut TestApp, b: FindButton) {
+    t.screen();
+    let r = t
+        .app
+        .hits()
+        .rect_of(Target::Button {
+            id: ButtonId::Find(b),
+            panel: Some(Focus::Editor),
+        })
+        .unwrap_or_else(|| panic!("{b:?} not registered"));
+    t.click(r.x, r.y);
 }
 
 #[test]
@@ -542,9 +551,9 @@ fn find_next_button() {
     let mut t = TestApp::with_buttons();
     find_open(&mut t, 'f');
     assert!(t.screen().contains("1/3"), "{}", t.screen());
-    click_on(&mut t, "[↓]");
+    click_find(&mut t, FindButton::Next);
     assert!(t.screen().contains("2/3"), "{}", t.screen());
-    click_on(&mut t, "[↑]");
+    click_find(&mut t, FindButton::Prev);
     assert!(t.screen().contains("1/3"), "{}", t.screen());
 }
 
@@ -562,7 +571,7 @@ fn find_case_button() {
             .query
             .case_sensitive
     );
-    click_on(&mut t, "[Aa]");
+    click_find(&mut t, FindButton::Case);
     assert!(
         t.app
             .tabs()
@@ -579,7 +588,7 @@ fn find_case_button() {
 fn find_close_button() {
     let mut t = TestApp::with_buttons();
     find_open(&mut t, 'f');
-    click_on(&mut t, "[×]");
+    click_find(&mut t, FindButton::Close);
     assert!(t.app.tabs().active().find.is_none());
 }
 
@@ -589,7 +598,7 @@ fn replace_buttons() {
     find_open(&mut t, 'h');
     t.plain(KeyCode::Tab);
     t.type_str("x");
-    click_on(&mut t, &format!("[{}]", tr(Msg::BtnReplaceAll)));
+    click_find(&mut t, FindButton::ReplaceAll);
     assert_eq!(t.app.tabs().active().buffer.text(), "x x x");
     let n = tr(Msg::ReplacedCount).replace("{n}", "3");
     assert_eq!(
@@ -604,7 +613,7 @@ fn replace_button_replaces_one() {
     find_open(&mut t, 'h');
     t.plain(KeyCode::Tab);
     t.type_str("x");
-    click_on(&mut t, &format!("[{}]", tr(Msg::BtnReplace)));
+    click_find(&mut t, FindButton::Replace);
     assert_eq!(t.app.tabs().active().buffer.text(), "x ab ab");
 }
 

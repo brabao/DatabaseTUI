@@ -1,6 +1,6 @@
 ---
 title: Frequently asked questions
-description: Short answers about passwords, colors in tmux and SSH, Ctrl+Alt+L on KDE, keyboard and mouse use, uninstalling, language and where files live.
+description: Short answers about passwords, colors in tmux and SSH, misaligned icons, Ctrl+Alt+L on KDE, keyboard and mouse use, uninstalling, language and where files live.
 ---
 
 Each answer is short and points to the page that covers the subject in full.
@@ -18,6 +18,14 @@ with no usable keyring it says so once and keeps them in memory only. Saved conn
 `colors = "auto"` reads `COLORTERM` and `TERM` once at startup, and over SSH `COLORTERM`
 usually does not arrive. If your terminal supports truecolor, set `colors = "truecolor"` in
 `[theme]`; otherwise `"256"` forces the fallback palette. See [Theme](customization/theme.md).
+
+## Why are the icons misaligned or drawn as squares?
+
+Some terminals draw emoji, such as the 🛢️ in the Databases tree, one column wide instead of
+two, which pushes the rest of the row out of line; set `icons = "none"` in `config.toml` to
+draw no icons in the trees and tabs. Squares instead of icons mean `icons = "nerd"` without
+a Nerd Font in the terminal: install one or go back to `icons = "emoji"`. See
+[Settings](reference/config.md).
 
 ## Why does Ctrl+Alt+L not format on KDE?
 

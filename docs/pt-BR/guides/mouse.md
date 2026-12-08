@@ -31,38 +31,57 @@ Com um diálogo aberto, só o diálogo responde ao mouse.
 
 ## Botões
 
-Com `mouse = true` os painéis também desenham pequenos botões nas bordas e na barra de
-status. Um botão é um clique num rótulo como `[Executar F5]`; faz o que a sua tecla faz, e
-o rótulo mostra a tecla que você definiu para ele. Desligue-os com `buttons = false` no
-`config.toml`, ou só na sessão com "Mostrar/ocultar botões" na paleta de comandos. Quando o
-painel é estreito, os botões menos importantes (como Salvar, Buscar e Substituir no editor)
-somem primeiro, para que os outros mantenham rótulo e tecla; depois os rótulos encolhem por
-etapas: só o rótulo, só o ícone; e só então os demais botões somem. Um botão que não pode
-agir agora fica apagado e não responde a cliques; num painel vazio ele é omitido. Um duplo
-clique num botão conta como um clique só. Na barra de status a mensagem vem primeiro:
-enquanto há uma, os botões dali encolhem até o ícone se ela precisar do espaço.
+Com `mouse = true` os painéis também desenham pequenos botões de ícone nas bordas de cima e
+à direita da barra de status; as bordas de baixo ficam limpas. Um botão faz o que a sua
+tecla faz. Pare o ponteiro sobre um deles por 300 ms e aparece um tooltip com o ícone, o
+nome, a tecla que você definiu para ele e uma linha sobre o que ele faz; o tooltip some
+quando o ponteiro sai do botão, numa tecla, num clique, num giro da roda, num
+redimensionamento ou quando um diálogo abre. Os tooltips de uma borda de cima abrem para
+baixo; os da barra de status, para cima.
 
-O `[■ Parar]` do editor para o que roda na aba, inclusive a resposta da IA (com o foco
-no editor, a tecla de cancelar, `F9`, deixa uma resposta da IA em andamento seguir).
+Desligue os botões com `buttons = false` no `config.toml`, ou só na sessão com
+"Mostrar/ocultar botões" na paleta de comandos; os ícones das árvores e das abas continuam
+(eles seguem `icons`, veja [Configuração](../reference/config.md)). Quando uma borda é
+estreita demais, os botões menos importantes saem primeiro. Um botão que não pode agir
+agora fica apagado e não responde ao clique (o tooltip ainda aparece, com o nome apagado);
+num painel vazio ele sai. Um botão ligado, como o filtro do Output ou o modo Free da IA,
+aparece cheio ou em negrito. Um clique duplo num botão conta como um clique.
+
+O `■` do editor para o que está rodando na aba, a resposta da IA incluída (com o foco no
+editor, a tecla de cancelar, `F9`, não mexe numa resposta da IA em andamento).
+
+Os ícones abaixo são os de `icons = "emoji"` e `"none"`; com `"nerd"` os botões usam
+glifos da Nerd Font.
 
 | Onde | Botões |
 |---|---|
-| Editor, borda inferior | Executar, Parar, Explain, Explain Analyze, Formatar, Commit, Rollback, Salvar, Buscar, Substituir |
-| Editor, cabeçalho | `[conexão/banco]` abre o seletor de conexão; a marca `TX` / `MANUAL` alterna o modo de transação; sem conexão, `[Escolher conexão]` |
-| Barra de abas | `×` em cada aba a fecha (mesmas confirmações de `Ctrl+W`); `+` abre um novo console |
-| Barra de busca | `[↑]` `[↓]`, `[Aa]` `[W]` `[.*]`, Substituir, Substituir tudo, `×` |
-| Arquivos, borda inferior | `+` novo arquivo, `+/` nova pasta, `✎` renomear, `✗` excluir, `⌕` filtrar |
-| Bancos, borda inferior | `+` nova conexão, `✎` editar, `✗` excluir, `↻` recarregar, `⌕` filtrar |
-| Grade do resultado, borda inferior | `◂` `▸` (abas de resultado), Copiar, Copiar como, Exportar, Ver valor, Selecionar tudo, Buscar, `↑` `↓` durante a busca |
-| Plano, borda inferior | Árvore/Texto, Detalhes, Expandir, Copiar plano |
-| Result vazio | `[▶ Executar]` |
-| Saída, borda inferior | Filtrar, Buscar, Ir ao erro, Abrir em console, Ver SQL, Copiar SQL |
-| IA, borda inferior | Enviar, Parar, Nova conversa, modo, Commit e Rollback enquanto a transação do agente está aberta, Chave da API; na chamada selecionada: Expandir, Copiar SQL, Abrir em console; bloqueada: Escolher conexão ou Definir chave |
-| Barra de status | `[Arquivos]` `[Bancos]` `[Result]` `[Saída]` `[IA]` mostram ou ocultam um painel (um oculto é mostrado e recebe o foco); `[Max]`; `[≡ Comandos]`, `[? Ajuda]` |
-| Diálogos | a dica da borda inferior vira botões com as mesmas teclas; `×` no canto superior direito é `Esc` |
-| Campos de formulário | um clique num campo do formulário de conexão o foca; em Exportar e Copiar como, `◀` / o valor / `▶` mudam o formato como `←` `→`, o valor do alcance alterna e `[x]` alterna os cabeçalhos |
+| Editor, cabeçalho | o ícone do banco e `conexão/banco` abrem o seletor de conexão (`F6`); a marca `TX` / `MANUAL` troca o modo de transação; sem conexão, "Escolher conexão"; depois `▶` Executar, `■` Parar, `◇` Explain, `◆` Explain Analyze, `≡` Formatar, `✓` Commit, `↺` Rollback, `⌕` Buscar |
+| Barra de abas | o `●` de uma aba não salva a salva; o `×` de cada aba a fecha (com as mesmas confirmações do `Ctrl+W`); o `+` abre um console novo |
+| Barra de busca | `Aa` maiúsculas, `W` palavra inteira, `.*` regex, `↑` `↓` ocorrência anterior e próxima, `×` fecha; na linha de substituir, Substituir e Substituir tudo |
+| Arquivos, borda de cima | `+` arquivo novo, `+/` pasta nova, `✎` renomear, `✗` excluir, `⌕` filtrar |
+| Bancos, borda de cima | `+` conexão nova, `✎` editar, `✗` remover, `↻` recarregar, `⌕` filtrar |
+| Grade do Result, borda de cima | `◂` `▸` (abas de resultado), `⧉` copiar, `⎘` copiar como, `⌕` buscar (`↑` `↓` durante a busca), `⊡` ver valor, `⬚` selecionar tudo, `⤓` exportar |
+| Plano, borda de cima | `¶` árvore/texto, `⊡` detalhes, `⇕` expandir, `⧉` copiar plano |
+| Result vazio | `▶` Executar |
+| Output, borda de cima | `▽` filtro (`▼` quando ligado; o tooltip diz qual), `⌕` buscar, `↯` ir para o erro, `↗` abrir no console, `⊡` ver SQL, `⧉` copiar SQL |
+| IA, borda de cima | `➤` enviar, `■` parar, `✚` conversa nova, `◐` modo, `✓` `↺` commit e rollback enquanto a transação do agente está aberta; na chamada selecionada, `⇕` expandir, `⧉` copiar SQL, `↗` abrir no console; `⚿` chave da API; com um bloqueio, só o botão que o resolve (escolher conexão ou definir a chave) |
+| Dock, à direita da borda de cima | `Result │ Output │ AI` trocam a aba; com o dock mais estreito que 70 colunas só aparece o nome da aba ativa, e um clique nele passa para a próxima (também com `buttons = false`) |
+| Barra de status, à direita | `▤` Arquivos, `⛁` Bancos, `▦` Result, `▭` Output, `✦` IA mostram ou escondem um painel (um escondido aparece e ganha o foco; os visíveis ficam em destaque, os escondidos apagados); `⤢` maximizar; `≡` paleta de comandos; `?` ajuda |
+| Diálogos | a dica da borda de baixo vira botões de texto com as mesmas teclas, como `[Salvar]`; o `×` no canto de cima à direita é o `Esc` |
+| Campos de formulário | um clique num campo do formulário de conexão o foca; em Exportar e Copiar como, `◀` / o valor / `▶` trocam o formato como `←` `→`, o valor do escopo alterna, e o `[x]` liga ou desliga os cabeçalhos |
 
-Os campos de formulário clicáveis funcionam sempre que o mouse está ligado, mesmo com `buttons = false`.
+Os campos de formulário clicáveis funcionam sempre que o mouse está ligado, mesmo com
+`buttons = false`.
+
+## Barra de status
+
+A esquerda da barra de status mostra o que importa agora, nesta ordem: o selo do modo vim
+(com `keymap = "vim"`) e, depois, o primeiro destes: uma mensagem (some na próxima tecla), o
+que a aba ativa está fazendo ("Executando… 3 s", ou a conexão sendo aberta), o resumo do
+seu resultado (linhas e tempo, ou o erro), ou uma lista curta de teclas. Enquanto o agente
+tem uma transação aberta na aba, vem em seguida "● transação aberta (N alterações)   F7
+Commit   F8 Rollback". Quando não cabe, o texto é cortado com `…`; os botões da direita
+ficam.
 
 ## Mouse no editor
 
@@ -107,5 +126,8 @@ mesmo. O `gv` seleciona de novo a última seleção feita com o mouse.
 O app pede ao terminal os cliques e os movimentos com um botão apertado; por isso o terminal
 deixa de selecionar texto sozinho. Para selecionar texto com o terminal mesmo assim, segure
 `Shift` ao arrastar (`Option` na maioria dos terminais do macOS). Dentro do tmux, os eventos do
-mouse só chegam com `set -g mouse on`. Para deixar o mouse com o terminal de vez, use
+mouse só chegam com `set -g mouse on`. Os tooltips precisam que o terminal informe cada
+movimento do ponteiro (modo 1003), que o app só pede enquanto os botões estão ligados; o
+tmux e alguns terminais não repassam esses eventos, e neles os tooltips não aparecem, mas
+os cliques funcionam como sempre. Para deixar o mouse com o terminal de vez, use
 `mouse = false` no `config.toml`.
