@@ -32,11 +32,14 @@ use crate::ui::theme::Theme;
 
 mod connection_form;
 mod form_ssh;
+mod params;
 mod ssh;
 
 use connection_form::{form_cursor, form_field_rows, form_height, form_key, form_view, FORM_WIDTH};
 pub use connection_form::{ConnectionFormState, FormField, TestState};
 pub use form_ssh::SshPreview;
+pub use params::ParamsState;
+use params::PARAMS_WIDTH;
 use ssh::{
     host_key_lines, ssh_field_shown, ssh_label_width, ssh_prompt_layout, ssh_prompt_lines,
     HostKeyView, SSH_WIDTH,
@@ -79,6 +82,8 @@ pub enum ModalAction {
         /// already accepted for this run (the run asks no second time for
         /// exactly these).
         confirmed: Option<Vec<String>>,
+        /// The values of the run's parameters, already typed.
+        params: Option<crate::sql::params::BoundParams>,
     },
     /// Run tab `u64` although it holds destructive statements (the
     /// [`Modal::ConfirmDestructive`] accepted).
@@ -275,6 +280,10 @@ pub enum Modal {
         /// The previous answer was refused (the dialog says so).
         retry: bool,
     },
+    /// The values of the query parameters of a run (`${id}`, `:name`,
+    /// `$1`, `?`…), asked before it runs: `Enter` runs with them, `Tab`
+    /// moves between the fields, `Esc` runs nothing.
+    Params(ParamsState),
 }
 
 /// How many statements the [`Modal::ConfirmDestructive`] and the
@@ -1056,6 +1065,9 @@ pub enum ModalOutcome {
     SshSubmit,
     /// Decline the question of the SSH dialog.
     SshDecline,
+    /// Run with the values typed in the [`Modal::Params`] (the app takes
+    /// them from the dialog).
+    RunWithParams,
 }
 
 fn edit_text(s: &mut String, key: &KeyEvent) -> bool {
@@ -1136,6 +1148,9 @@ impl Modal {
             return ModalOutcome::Stay;
         }
         if let Some(outcome) = self.ssh_key(&key) {
+            return outcome;
+        }
+        if let Some(outcome) = self.params_key(&key) {
             return outcome;
         }
         if key.code == KeyCode::Esc {
@@ -1291,6 +1306,8 @@ impl Modal {
             }
             // Handled by `ssh_key`.
             Modal::SshHostKey { .. } | Modal::SshPrompt { .. } => ModalOutcome::Stay,
+            // Handled by `params_key`.
+            Modal::Params(_) => ModalOutcome::Stay,
         }
     }
 
@@ -1318,6 +1335,7 @@ impl Modal {
                     }
                 }
             }
+            Modal::Params(st) => st.paste(text),
             _ => {}
         }
     }
@@ -1453,6 +1471,7 @@ impl ModalView<'_> {
                 B::ch(Msg::BtnRefuse, 'n', "n"),
             ],
             Modal::SshPrompt { .. } => vec![B::enter(Msg::BtnSend), cancel()],
+            Modal::Params(_) => vec![B::enter(Msg::BtnRun), cancel()],
             Modal::TextView(_) => vec![
                 B::ch(Msg::BtnCopy, 'y', "y"),
                 B::ch(Msg::BtnWrap, 'w', "w"),
@@ -1729,6 +1748,12 @@ impl ModalView<'_> {
                     u16::try_from(rows).unwrap_or(u16::MAX).saturating_add(2),
                 )
             }
+            Modal::Params(st) => (
+                PARAMS_WIDTH,
+                u16::try_from(st.rows())
+                    .unwrap_or(u16::MAX)
+                    .saturating_add(2),
+            ),
         };
         centered(area, w, h)
     }
@@ -1830,6 +1855,13 @@ impl ModalView<'_> {
                     u16::try_from(label_w + 1)
                         .unwrap_or(u16::MAX)
                         .saturating_add(text_cols(&shown)),
+                    u16::try_from(row).unwrap_or(u16::MAX),
+                )
+            }
+            Modal::Params(st) => {
+                let (col, row) = st.cursor(usize::from(r.width.saturating_sub(4)))?;
+                (
+                    u16::try_from(col).unwrap_or(u16::MAX),
                     u16::try_from(row).unwrap_or(u16::MAX),
                 )
             }
@@ -1937,6 +1969,7 @@ impl Widget for ModalView<'_> {
             Modal::ConfirmAnalyze { .. } => tr(Msg::AnalyzeTitle).into(),
             Modal::SshHostKey { .. } => tr(Msg::SshHostKeyTitle).into(),
             Modal::SshPrompt { title, .. } => title.clone(),
+            Modal::Params(_) => tr(Msg::ParamsTitle).into(),
         };
         let hint = match self.modal {
             Modal::Confirm { .. } => tr(Msg::ConfirmHint),
@@ -1960,6 +1993,8 @@ impl Widget for ModalView<'_> {
             Modal::SshHostKey { .. } => tr(Msg::SshHostKeyHint),
             Modal::SshPrompt { fields, .. } if fields.len() > 1 => tr(Msg::SshPromptFieldsHint),
             Modal::SshPrompt { .. } => tr(Msg::SshPromptHint),
+            Modal::Params(st) if st.fields.len() > 1 => tr(Msg::ParamsFieldsHint),
+            Modal::Params(_) => tr(Msg::ParamsHint),
         };
         Clear.render(rect, buf);
         let block = Block::default()
@@ -2147,6 +2182,7 @@ impl Widget for ModalView<'_> {
                 t,
                 usize::from(inner.width),
             ),
+            Modal::Params(st) => st.lines(t, usize::from(inner.width)),
             Modal::CopyAs(st) => {
                 let check = if st.headers { "[x]" } else { "[ ]" };
                 vec![
@@ -4595,7 +4631,8 @@ mod tests {
         assert!(danger(ModalAction::RunAbortingTx {
             tab: 1,
             kind: RunKind::Query,
-            confirmed: None
+            confirmed: None,
+            params: None,
         }));
         assert!(!danger(ModalAction::Quit));
         assert!(!danger(ModalAction::CloseTab(1)));

@@ -277,6 +277,13 @@ pub struct App {
     /// [`Modal::ConfirmAnalyze`] asks about: its `Enter` runs the tab
     /// again with these accepted.
     confirming_run: Option<Vec<String>>,
+    /// The parameter values of the run [`App::confirming_run`] asks about.
+    confirming_params: Option<crate::sql::params::BoundParams>,
+    /// The `[parameters]` settings.
+    parameter_settings: crate::config::settings::ParameterSettings,
+    /// The value typed last for each parameter label, offered the next time
+    /// it is asked (kept only while the app runs: values may be secrets).
+    param_memory: HashMap<String, String>,
     /// The resolution of the connection form's SSH fields being made: its
     /// id, the fields it is for and its task (see
     /// [`App::sync_ssh_preview`]).
@@ -511,6 +518,9 @@ impl App {
             tx_resume: None,
             tx_form: None,
             confirming_run: None,
+            confirming_params: None,
+            parameter_settings: settings.parameters.clone(),
+            param_memory: HashMap::new(),
             ssh_preview: None,
             next_ssh_preview: 0,
             ssh_prompts: ssh::PromptQueue::new(),
@@ -1489,8 +1499,14 @@ impl App {
             {
                 self.modal = None;
                 self.confirming_run = None;
+                self.confirming_params = None;
                 self.set_status(tr(Msg::RunCancelledByUser), MessageLevel::Warning);
             }
+            ModalOutcome::Close if matches!(self.modal, Some(Modal::Params(_))) => {
+                self.modal = None;
+                self.set_status(tr(Msg::RunCancelledByUser), MessageLevel::Warning);
+            }
+            ModalOutcome::RunWithParams => self.run_with_params(),
             ModalOutcome::Close if matches!(self.modal, Some(Modal::AiConfirm { .. })) => {
                 self.ai_confirm_answered(false);
             }
@@ -1530,10 +1546,11 @@ impl App {
                         tab,
                         kind,
                         confirmed,
+                        params,
                     } => {
                         if self.tabs.active().id == tab {
                             self.run_active(
-                                exec::RunConsent::accepted(kind, confirmed, true),
+                                exec::RunConsent::accepted(kind, confirmed, true, params),
                                 kind,
                             );
                         }
@@ -1633,8 +1650,12 @@ impl App {
     /// unless another tab is active by now.
     fn run_confirmed(&mut self, tab: u64, kind: RunKind) {
         let confirmed = self.confirming_run.take();
+        let params = self.confirming_params.take();
         if self.tabs.active().id == tab {
-            self.run_active(exec::RunConsent::accepted(kind, confirmed, false), kind);
+            self.run_active(
+                exec::RunConsent::accepted(kind, confirmed, false, params),
+                kind,
+            );
         }
     }
 

@@ -955,6 +955,17 @@ pub enum Msg {
     SshPromptHint,
     /// Key hint of the SSH question dialog with several fields.
     SshPromptFieldsHint,
+    /// Title of the query parameters dialog.
+    ParamsTitle,
+    /// The parameters dialog's note: values go in as typed.
+    ParamsNote,
+    /// Key hint of the parameters dialog with one field.
+    ParamsHint,
+    /// Key hint of the parameters dialog with several fields.
+    ParamsFieldsHint,
+    /// The parameters dialog's fields on screen (`{from}`, `{to}`) of
+    /// `{n}`.
+    ParamsMore,
     /// Boolean yes.
     Yes,
     /// Boolean no.
@@ -2679,6 +2690,16 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SshPromptHint) => "Enter envia · Esc desiste",
         (Locale::En, Msg::SshPromptFieldsHint) => "Enter send · Tab next field · Esc cancel",
         (Locale::PtBr, Msg::SshPromptFieldsHint) => "Enter envia · Tab muda de campo · Esc desiste",
+        (Locale::En, Msg::ParamsTitle) => "Parameters",
+        (Locale::PtBr, Msg::ParamsTitle) => "Parâmetros",
+        (Locale::En, Msg::ParamsNote) => "Values go in as typed: quote strings ('abc').",
+        (Locale::PtBr, Msg::ParamsNote) => "O valor entra como digitado: strings com aspas ('abc').",
+        (Locale::En, Msg::ParamsHint) => "Enter run · Esc cancel",
+        (Locale::PtBr, Msg::ParamsHint) => "Enter executa · Esc desiste",
+        (Locale::En, Msg::ParamsFieldsHint) => "Enter run · Tab next field · Esc cancel",
+        (Locale::PtBr, Msg::ParamsFieldsHint) => "Enter executa · Tab muda de campo · Esc desiste",
+        (Locale::En, Msg::ParamsMore) => "{from}–{to} of {n}",
+        (Locale::PtBr, Msg::ParamsMore) => "{from}–{to} de {n}",
         (Locale::En, Msg::Yes) => "yes",
         (Locale::PtBr, Msg::Yes) => "sim",
         (Locale::En, Msg::No) => "no",
