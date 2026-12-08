@@ -716,18 +716,18 @@ run = "r"                    # a tecla depois da leader`,
       title: 'sh',
       code: {
         en: `# a given release, another directory:
-curl -fsSL https://github.com/brabao/DatabaseTUI/releases/latest/download/install.sh | sh -s -- --version v0.2.0 --to ~/bin
+curl -fsSL https://github.com/brabao/DatabaseTUI/releases/latest/download/install.sh | sh -s -- --version v0.3.0 --to ~/bin
 
 # where an archive came from:
 gh attestation verify databasetui-x86_64-unknown-linux-musl.tar.gz --repo brabao/DatabaseTUI \\
-  --source-ref refs/tags/v0.2.0 \\
+  --source-ref refs/tags/v0.3.0 \\
   --signer-workflow brabao/DatabaseTUI/.github/workflows/release.yml`,
         'pt-br': `# um release específico, outra pasta:
-curl -fsSL https://github.com/brabao/DatabaseTUI/releases/latest/download/install.sh | sh -s -- --version v0.2.0 --to ~/bin
+curl -fsSL https://github.com/brabao/DatabaseTUI/releases/latest/download/install.sh | sh -s -- --version v0.3.0 --to ~/bin
 
 # de onde veio um arquivo:
 gh attestation verify databasetui-x86_64-unknown-linux-musl.tar.gz --repo brabao/DatabaseTUI \\
-  --source-ref refs/tags/v0.2.0 \\
+  --source-ref refs/tags/v0.3.0 \\
   --signer-workflow brabao/DatabaseTUI/.github/workflows/release.yml`,
       },
     },

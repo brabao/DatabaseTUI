@@ -7,39 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-08
+
 ### Added
 
-- Clickable buttons: with `mouse = true` the editor, tabs, find bar, Files, Databases, the
-  dock (result, plan, Output, AI), the status bar and the dialogs draw buttons that do what
-  their keys do. Labels shrink to fit and disabled buttons are dim. `buttons = false` in
-  `config.toml`, or "Show/hide buttons" in the palette, hides them.
-- Clicking a connection-form field focuses it, and Export / Copy as can be driven by the
-  mouse (format, scope, headers), also with `buttons = false`.
-- The AI tab's button bar has Commit and Rollback while the agent's transaction is open.
-- Site: the AI agent has a section of its own right after the opening, with a recording of
-  the agent finding the missing index of a slow query, measuring before and after on the
-  database, and leaving the commit to you. Every demo was re-recorded with the buttons.
-- `demo` cargo feature (recordings only, not in release builds) and `demos/ai_replay.py`,
-  which replays a scripted conversation as the Anthropic API so that the AI demo can be
-  recorded again without a key; the figures it shows come from the database.
+- Clickable buttons: with `mouse = true` the editor, Files, Databases, the dock (result,
+  plan, Output, AI) and the find bar get icon buttons on their top borders that do what
+  their keys do, and the tabs get `×` and `+`. Hovering a button shows a tooltip with its
+  name, key and what it does (the terminal's pointer-motion mode is on only while the
+  buttons are shown). Disabled buttons are dim. `buttons = false` in `config.toml`, or
+  "Show/hide buttons" in the palette, hides them.
+- Dialogs have clickable buttons, clicking a connection-form field focuses it, and
+  Export / Copy as can be driven by the mouse (format, scope, headers), also with
+  `buttons = false`.
+- The AI tab has Commit and Rollback buttons while the agent's transaction is open.
 - `icons = "emoji"` (default), `"nerd"` or `"none"` in `config.toml`: engine icons
   (🐘 🐬 🦭 🪶) in the editor header and the Databases tree, 🛢️ databases, 📁/📂 schemas and
   📄 files and tabs; `"nerd"` uses Nerd Font glyphs for these and for the buttons, `"none"`
   draws no tree or tab icons for terminals that show emoji badly.
-- Hovering a button shows a tooltip with its name, key and what it does. The terminal's
-  pointer-motion mode is on only while the buttons are shown.
+- Site: the AI agent has a section of its own right after the opening, with a recording of
+  the agent finding the missing index of a slow query, measuring before and after on the
+  database, and leaving the commit to you. Every demo was re-recorded with the new look.
+- `demo` cargo feature (recordings only, not in release builds) and `demos/ai_replay.py`,
+  which replays a scripted conversation as the Anthropic API so that the AI demo can be
+  recorded again without a key; the figures it shows come from the database.
 
 ### Changed
 
-- The AI tab's header says "transaction open (1 change)" for a single change.
-- Buttons are icons only and sit on the panels' top borders; bottom borders are clean.
 - A tab shows only its file. The editor's top border shows the engine, the connection and
   database (click to choose), the open transaction and the editor's buttons.
 - The status bar shows the message or hint on the left and the panel toggles
-  `▤ ⛁ ▦ ▭ ✦  ⤢  ≡ ?` on the right. The result summary (rows · time) moved there from the
-  Result title, and the plan and running timings with it.
+  `▤ ⛁ ▦ ▭ ✦  ⤢  ≡ ?` on the right (click to show or hide a panel). The result summary
+  (rows · time) moved there from the Result title, and the plan and running timings with it.
 - The AI tab's header shows provider · model; the mode and the agent's transaction moved to
-  its button and the status bar.
+  its button and the status bar, which says "1 change" for a single change.
 - The find bar's options and navigation are `Aa W .*  ↑ ↓  ×`, without brackets.
 
 ### Fixed
