@@ -50,7 +50,7 @@ Ctrl+]
 Type@0ms "mC 6 2."
 Sleep 1.2s
 Ctrl+]
-Type@0ms "mc 39 2."
+Type@0ms "mc 40 2."
 Sleep 1.5s
 Ctrl+]
 Type@0ms "mc 40 1."
@@ -69,7 +69,7 @@ Escape
 Sleep 600ms
 # ⤓ (Export) of the result opens the export dialog.
 Ctrl+]
-Type@0ms "mc 41 20."
+Type@0ms "mc 42 20."
 Sleep 1.8s
 Escape
 Sleep 600ms
@@ -96,5 +96,5 @@ Type@0ms "mC 60 12."
 Sleep 2s
 # + of the tab bar opens a new tab.
 Ctrl+]
-Type@0ms "mc 95 1."
+Type@0ms "mc 96 1."
 Sleep 1.5s
