@@ -97,7 +97,7 @@ impl Tooltip<'_> {
     /// The header's columns: icon, name and, apart from them, the key.
     fn header_width(&self) -> usize {
         let key = self.tip.key.as_deref().map_or(0, |k| 2 + width(k));
-        width(&self.tip.icon) + 1 + width(&self.tip.name) + key
+        width(&self.tip.head()) + key
     }
 
     /// Where the box goes on `screen`: below (or above) the button, its
@@ -155,7 +155,7 @@ impl Widget for Tooltip<'_> {
         let x = area.x + 2;
         let room = usize::from(area.width - 4);
         let name_fg = if self.tip.enabled { t.text } else { t.dim };
-        let head = format!("{} {}", self.tip.icon, self.tip.name);
+        let head = self.tip.head();
         buf.set_stringn(
             x,
             area.y + 1,
@@ -310,6 +310,25 @@ mod tests {
             tt.area(SCREEN).width,
             "◇ Explain".chars().count() as u16 + 4
         );
+    }
+
+    #[test]
+    fn name_without_an_icon_starts_at_the_padding() {
+        let theme = Theme::default();
+        let mut t = tip("Plan", None);
+        t.icon = String::new();
+        let tt = Tooltip {
+            tip: &t,
+            anchor: Rect::new(5, 0, 1, 1),
+            below: true,
+            theme: &theme,
+        };
+        let a = tt.area(SCREEN);
+        let mut buf = Buffer::empty(SCREEN);
+        tt.render(SCREEN, &mut buf);
+        let r = rows(&buf, a);
+        assert!(r[1].starts_with("│ Explain"), "{r:?}");
+        assert_eq!(a.width, "Explain".chars().count() as u16 + 4);
     }
 
     #[test]
