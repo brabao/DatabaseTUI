@@ -22,10 +22,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `demo` cargo feature (recordings only, not in release builds) and `demos/ai_replay.py`,
   which replays a scripted conversation as the Anthropic API so that the AI demo can be
   recorded again without a key; the figures it shows come from the database.
+- `icons = "emoji"` (default), `"nerd"` or `"none"` in `config.toml`: engine icons
+  (🐘 🐬 🦭 🪶) in the editor header and the Databases tree, 🛢️ databases, 📁/📂 schemas and
+  📄 files and tabs; `"nerd"` uses Nerd Font glyphs for these and for the buttons, `"none"`
+  draws no tree or tab icons for terminals that show emoji badly.
+- Hovering a button shows a tooltip with its name, key and what it does. The terminal's
+  pointer-motion mode is on only while the buttons are shown.
 
 ### Changed
 
 - The AI tab's header says "transaction open (1 change)" for a single change.
+- Buttons are icons only and sit on the panels' top borders; bottom borders are clean.
+- A tab shows only its file. The editor's top border shows the engine, the connection and
+  database (click to choose), the open transaction and the editor's buttons.
+- The status bar shows the message or hint on the left and the panel toggles
+  `▤ ⛁ ▦ ▭ ✦  ⤢  ≡ ?` on the right. The result summary (rows · time) moved there from the
+  Result title, and the plan and running timings with it.
+- The AI tab's header shows provider · model; the mode and the agent's transaction moved to
+  its button and the status bar.
+- The find bar's options and navigation are `Aa W .*  ↑ ↓  ×`, without brackets.
+
+### Fixed
+
+- Emoji and other wide glyphs no longer leave stale text beside them or push the next cell
+  one column to the right in terminals such as xterm.js.
 
 ## [0.2.0] - 2026-12-07
 
