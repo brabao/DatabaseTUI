@@ -597,6 +597,20 @@ impl App {
                 f.set_cursor_position(pos);
             }
         }
+        // The hovered button drawn inverted, whichever widget drew it (the
+        // bars already do; the tabs' ×/+/●, the header and the find bar
+        // do not). Not under a dialog or an overlay (`tip_at`).
+        if let Some(h) = self.hover.filter(|_| self.modal.is_none()) {
+            let enabled = hits
+                .tip_at(h.rect.x, h.rect.y)
+                .is_some_and(|(r, t)| r == h.rect && t.enabled);
+            if enabled {
+                let style = Style::default()
+                    .fg(self.theme.on_accent)
+                    .bg(self.theme.accent);
+                f.buffer_mut().set_style(h.rect.intersection(area), style);
+            }
+        }
         // The tooltip, over everything: below a button on a top border,
         // above one on the status bar. None while a dialog is open.
         if let Some(h) = self.shown_hover().filter(|_| self.modal.is_none()) {
