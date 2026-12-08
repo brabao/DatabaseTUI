@@ -811,3 +811,40 @@ fn tree_snapshot_emoji_nerd_none() {
         insta::assert_snapshot!(format!("tree_icons_{tag}"), t.screen());
     }
 }
+
+#[test]
+fn every_enabled_button_is_inverted_under_the_pointer() {
+    let mut t = hover_app();
+    // The find bar's buttons too, and the tab's ● (unsaved changes).
+    t.key(KeyCode::Char('x'), KeyModifiers::NONE);
+    t.key(KeyCode::Char('f'), KeyModifiers::CONTROL);
+    t.screen();
+    let mut rects = Vec::new();
+    for y in 0..40 {
+        for x in 0..120 {
+            if let Some((r, tip)) = t.app.hits().tip_at(x, y) {
+                if tip.enabled && !rects.iter().any(|(q, _)| *q == r) {
+                    rects.push((r, tip.name.clone()));
+                }
+            }
+        }
+    }
+    let names: Vec<&str> = rects.iter().map(|(_, n)| n.as_str()).collect();
+    for want in [
+        tr(Msg::KeyCloseTab),
+        tr(Msg::KeyNewConsole),
+        tr(Msg::BtnSave),
+    ] {
+        assert!(names.contains(&want), "{want:?} not in {names:?}");
+    }
+    let accent = t.app.theme().accent;
+    let mut missing = Vec::new();
+    for (r, name) in &rects {
+        t.app.pointer_moved(r.x, r.y);
+        let buf = frame(&mut t);
+        if (r.x..r.right()).any(|x| buf[(x, r.y)].bg != accent) {
+            missing.push(name.clone());
+        }
+    }
+    assert!(missing.is_empty(), "not inverted: {missing:?}");
+}
