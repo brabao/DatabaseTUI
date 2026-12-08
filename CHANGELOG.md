@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Site: the landing page goes from the opening straight to the feature sections, without
+  the wall of feature tiles that repeated them. The AI agent is the first of them, in the
+  same layout as the others, and the "One-line install" section is gone: the Install
+  section at the end of the page covers it.
+
 ## [0.3.1] - 2026-12-08
 
 ### Fixed
