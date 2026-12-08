@@ -74,7 +74,7 @@ impl App {
                 Style::default().fg(th.text),
             )];
         }
-        if let Some((text, tone)) = tab.results.active().and_then(summary) {
+        if let Some((text, tone)) = tab.results.active().and_then(|r| summary(r, self.icons)) {
             let color = match tone {
                 SummaryTone::Ok => th.ok,
                 SummaryTone::Stopped => th.warning,

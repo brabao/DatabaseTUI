@@ -139,6 +139,10 @@ pub enum Icon {
     Word,
     /// Find: regular expression.
     Regex,
+    /// A result that ended well (the status bar's summary).
+    Succeeded,
+    /// A result that failed (the status bar's summary).
+    Failed,
     /// A connection's database engine.
     Engine(DriverKind),
 }
@@ -250,6 +254,8 @@ fn unicode(icon: Icon) -> Option<&'static str> {
         Icon::Case => "Aa",
         Icon::Word => "W",
         Icon::Regex => ".*",
+        Icon::Succeeded => "✓",
+        Icon::Failed => "✗",
         Icon::File | Icon::FolderClosed | Icon::FolderOpen | Icon::Database | Icon::Engine(_) => {
             return None
         }
@@ -328,6 +334,8 @@ fn nerd(icon: Icon) -> &'static str {
         Icon::Case => "\u{f0b34}",
         Icon::Word => "\u{f0c2d}",
         Icon::Regex => "\u{f0451}",
+        Icon::Succeeded => "\u{f012c}",
+        Icon::Failed => "\u{f0159}",
         Icon::Engine(DriverKind::Postgres) => "\u{e76e}",
         Icon::Engine(DriverKind::Mysql) => "\u{e704}",
         Icon::Engine(DriverKind::Mariadb) => "\u{e828}",
@@ -386,6 +394,17 @@ mod tests {
             Some("🐘")
         );
         assert_eq!(glyph(IconSet::Emoji, Icon::Database), Some("🛢\u{fe0f}"));
+    }
+
+    #[test]
+    fn result_marks_follow_the_set() {
+        for set in [IconSet::Emoji, IconSet::None] {
+            assert_eq!(glyph(set, Icon::Succeeded), Some("✓"));
+            assert_eq!(glyph(set, Icon::Stop), Some("■"));
+            assert_eq!(glyph(set, Icon::Failed), Some("✗"));
+        }
+        assert_eq!(glyph(IconSet::Nerd, Icon::Succeeded), Some("\u{f012c}"));
+        assert_eq!(glyph(IconSet::Nerd, Icon::Failed), Some("\u{f0159}"));
     }
 
     #[test]

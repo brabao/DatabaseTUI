@@ -18,6 +18,7 @@ use crate::result::{
     CELL_READ_LIMIT,
 };
 use crate::ui::hit::{HitMap, Target};
+use crate::ui::icons::{glyph, Icon, IconSet};
 use crate::ui::plan_view::{self, PlanView};
 use crate::ui::tabs_bar::visible_range;
 use crate::ui::theme::Theme;
@@ -144,7 +145,8 @@ pub enum SummaryTone {
 /// The status bar's summary of a result tab: `✓ 7 rows · 14 ms`, `■ 120+
 /// rows · stopped`, `✗ Error · 1 ms`, or the plan's title. `None` while a
 /// statement runs and has sent no columns yet.
-pub fn summary(tab: &ResultTab) -> Option<(String, SummaryTone)> {
+pub fn summary(tab: &ResultTab, icons: IconSet) -> Option<(String, SummaryTone)> {
+    let mark = |icon| glyph(icons, icon).unwrap_or_default();
     if let Some(plan) = &tab.plan {
         return Some((plan_view::title(plan), SummaryTone::Plan));
     }
@@ -164,11 +166,11 @@ pub fn summary(tab: &ResultTab) -> Option<(String, SummaryTone)> {
     };
     if rs.error.is_some() {
         let text = timed(tr(Msg::ResultError).to_string());
-        return Some((format!("✗ {text}"), SummaryTone::Error));
+        return Some((format!("{} {text}", mark(Icon::Failed)), SummaryTone::Error));
     }
     if rs.stopped {
         let text = format!("{} · {}", rows(), tr(Msg::ResultStopped));
-        return Some((format!("■ {text}"), SummaryTone::Stopped));
+        return Some((format!("{} {text}", mark(Icon::Stop)), SummaryTone::Stopped));
     }
     let text = if let Some(n) = rs.summary.as_ref().and_then(|s| s.rows_affected) {
         trf(Msg::ResultAffected, &[("n", &n)])
@@ -180,7 +182,10 @@ pub fn summary(tab: &ResultTab) -> Option<(String, SummaryTone)> {
     } else {
         rows()
     };
-    Some((format!("✓ {}", timed(text)), SummaryTone::Ok))
+    Some((
+        format!("{} {}", mark(Icon::Succeeded), timed(text)),
+        SummaryTone::Ok,
+    ))
 }
 
 /// Adjusts `left_col` so the selected column is visible within `avail` columns.
@@ -387,6 +392,7 @@ fn draw_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::db::types::{Column, ExecSummary, StatementKind};
     use crate::i18n::{init, Locale};
     use ratatui::backend::TestBackend;
@@ -548,7 +554,22 @@ mod tests {
     }
 
     fn summary_of(rs: ResultSet) -> Option<(String, SummaryTone)> {
-        summary(one_tab(rs).active().unwrap())
+        summary(one_tab(rs).active().unwrap(), IconSet::Emoji)
+    }
+
+    #[test]
+    fn summary_marks_come_from_the_icon_set() {
+        init(Locale::PtBr);
+        let mut rs = ResultSet::new(vec![col("a")]);
+        rs.push_rows(vec![vec![Value::Int(1)]], true);
+        let tabs = one_tab(rs);
+        let (text, _) = summary(tabs.active().unwrap(), IconSet::Nerd).unwrap();
+        assert!(text.starts_with("\u{f012c} "), "{text:?}");
+        let mut rs = ResultSet::new(Vec::new());
+        rs.error = Some("boom".into());
+        let tabs = one_tab(rs);
+        let (text, _) = summary(tabs.active().unwrap(), IconSet::Nerd).unwrap();
+        assert!(text.starts_with("\u{f0159} "), "{text:?}");
     }
 
     #[test]
@@ -642,7 +663,7 @@ mod tests {
         results.show_plan(0, "select 1", plan, false);
         let tab = results.active().unwrap();
         assert_eq!(
-            summary(tab),
+            summary(tab, IconSet::Emoji),
             Some((
                 format!("{} · {}", tr(Msg::PlanTitle), tr(Msg::PlanEstimated)),
                 SummaryTone::Plan
