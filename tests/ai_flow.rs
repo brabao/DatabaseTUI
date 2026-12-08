@@ -1377,26 +1377,31 @@ fn server_ending_the_transaction_is_reported() {
     );
     toggle_mode(&mut t);
     ask(&mut t, "escreva");
-    t.pump_until("the lost transaction", TIMEOUT, |a| {
+    // The failure that ended it goes to the model (the third request).
+    t.pump_until("the lost transaction and the failure", TIMEOUT, |a| {
         a.status_message()
             .is_some_and(|(m, _)| m == tr(Msg::TxLost))
+            && fake.requests().len() == 3
     });
     assert_eq!(agent_tx(&t.app), None);
     header_is_free(&mut t);
-    // The model hears of it with the next tool result.
-    hold.notify_one();
-    t.pump_until("the answer", TIMEOUT, done);
-    let out = &results_sent(&fake, 3)[0];
+    // The model hears of it with that failure.
+    let out = &results_sent(&fake, 2)[0];
+    assert!(out.is_error);
     assert!(out.content.starts_with(TX_ROLLED_BACK), "{out:?}");
     // Once only.
-    assert!(!results_sent(&fake, 2)[0].content.contains(TX_ROLLED_BACK));
+    hold.notify_one();
+    t.pump_until("the answer", TIMEOUT, done);
+    assert!(!results_sent(&fake, 3)[0].content.contains(TX_ROLLED_BACK));
 }
 
+/// The worker reports the state a failure left before the failure, so the
+/// note goes with that failure's result, not again with the next question.
 #[test]
-fn lost_transaction_note_goes_with_the_next_question() {
+fn lost_transaction_note_goes_with_the_failure_only() {
     let gate = Arc::new(Notify::new());
     let (mut t, fake, _server) = fake_ai_app(
-        "ai_lost_transaction_note_goes_with_the_next_question",
+        "ai_lost_transaction_note_goes_with_the_failure_only",
         |b| lossy(b, gate.clone()),
         vec![
             sql_call("c1", "insert 1"),
@@ -1411,12 +1416,13 @@ fn lost_transaction_note_goes_with_the_next_question() {
     t.pump_until("the answer and the lost transaction", TIMEOUT, |a| {
         done(a) && agent_tx(a).is_none()
     });
+    assert!(results_sent(&fake, 2)[0]
+        .content
+        .starts_with(TX_ROLLED_BACK));
     ask(&mut t, "e agora?");
     t.pump_until("the second answer", TIMEOUT, |_| fake.requests().len() == 4);
     let turns = &fake.requests()[3].turns;
-    let n = turns.len();
-    assert_eq!(turns[n - 2], Turn::User("e agora?".into()));
-    assert_eq!(turns[n - 1], Turn::System(TX_ROLLED_BACK.into()));
+    assert_eq!(turns.last(), Some(&Turn::User("e agora?".into())));
 }
 
 #[test]
@@ -1584,12 +1590,28 @@ fn no_question_while_the_agent_transaction_ends() {
 /// An app like [`ai_app`] but with no key from the environment and the
 /// connection's notice not accepted yet unless `accepted`.
 fn key_app(script: Vec<FakeStep>, accepted: bool) -> (TestApp, Arc<FakeProvider>) {
+    key_app_with(script, accepted, None)
+}
+
+/// [`key_app`], with `stored` in the keyring before the AI tab is shown:
+/// showing the tab starts the keyring lookup, so a key stored after it
+/// may or may not be found, depending on which comes first.
+fn key_app_with(
+    script: Vec<FakeStep>,
+    accepted: bool,
+    stored: Option<&str>,
+) -> (TestApp, Arc<FakeProvider>) {
     let extra = if accepted {
         ""
     } else {
         "ai_notice_accepted = false\n"
     };
     let mut t = TestApp::with_extra(extra);
+    if let Some(key) = stored {
+        t.keyring
+            .set(databasetui::app::AI_KEY_ID, &Secret::new(key.into()))
+            .unwrap();
+    }
     let fake = FakeProvider::new(script);
     t.app
         .set_provider_factory(Arc::new(FakeFactory(fake.clone())));
@@ -1716,13 +1738,11 @@ fn key_is_saved_in_the_keyring() {
 
 #[test]
 fn stored_key_is_found_without_the_dialog() {
-    let (mut t, fake) = key_app(vec![FakeStep::Reply(text("um"))], true);
-    t.keyring
-        .set(
-            databasetui::app::AI_KEY_ID,
-            &Secret::new("from-keyring".into()),
-        )
-        .unwrap();
+    let (mut t, fake) = key_app_with(
+        vec![FakeStep::Reply(text("um"))],
+        true,
+        Some("from-keyring"),
+    );
     ask(&mut t, "oi");
     t.pump_until("the answer", TIMEOUT, done);
     assert!(t.app.modal().is_none());
@@ -1751,15 +1771,15 @@ fn env_key_wins() {
     });
     let mut t = TestApp::new();
     t.app.set_provider_factory(factory.clone());
-    t.pick_connection();
-    alt5(&mut t);
-    // Load the stored key into memory first: the lookup finds it.
+    // Stored before the tab is shown, whose lookup then finds it.
     t.keyring
         .set(
             databasetui::app::AI_KEY_ID,
             &Secret::new("from-keyring".into()),
         )
         .unwrap();
+    t.pick_connection();
+    alt5(&mut t);
     t.pump_for(Duration::from_millis(200));
     t.app.set_ai_env_key(Some("from-env".into()));
     ask(&mut t, "oi");
@@ -2132,8 +2152,10 @@ fn failed_agent_transaction_is_rolled_back_and_reported() {
         1,
         "the failed transaction was rolled back"
     );
-    let out = &results_sent(&fake, 3)[0];
+    // The model hears of it with the failure, which the rollback precedes.
+    let out = &results_sent(&fake, 2)[0];
     assert!(out.content.starts_with(TX_ROLLED_BACK), "{out:?}");
+    assert!(!results_sent(&fake, 3)[0].content.contains(TX_ROLLED_BACK));
     // The write after it opened a new transaction.
     assert_eq!(agent_tx(&t.app), Some(1));
 }

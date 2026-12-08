@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- When an agent statement leaves its transaction aborted or ended (a PostgreSQL error in a
+  transaction, a MySQL deadlock), the agent hears that the transaction was rolled back with
+  that statement's error, and the app's rollback runs before the agent's next statement. The
+  database session now reports a failed statement's transaction state before the failure;
+  before, the agent's next statement could be sent first and be undone by the rollback.
+
 ## [0.3.0] - 2026-12-08
 
 ### Added
