@@ -218,6 +218,55 @@ impl ParameterSettings {
     }
 }
 
+/// What the Run does with the cursor inside a subquery or a CTE body
+/// (`[execution] inside_statement`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InsideStatement {
+    /// Ask which part to run, when there is more than one.
+    #[default]
+    Ask,
+    /// Run the innermost part.
+    Smallest,
+    /// Run the whole statement (the Run as it was before parts).
+    Largest,
+}
+
+/// The `[execution]` table, read leniently by [`ExecutionSettings::from_toml`]
+/// (a bad value warns and keeps its default instead of discarding the file).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ExecutionSettings {
+    /// What the Run does with the cursor inside a subquery or a CTE body.
+    pub inside_statement: InsideStatement,
+}
+
+impl ExecutionSettings {
+    /// Reads the `[execution]` table (`None` when absent), with a warning
+    /// for each value it ignores.
+    pub fn from_toml(value: Option<&toml::Value>) -> (ExecutionSettings, Vec<String>) {
+        let mut execution = ExecutionSettings::default();
+        let mut warnings = Vec::new();
+        let Some(value) = value else {
+            return (execution, warnings);
+        };
+        let Some(table) = value.as_table() else {
+            warnings.push(ai_invalid("execution", value));
+            return (execution, warnings);
+        };
+        match table.get("inside_statement") {
+            None => {}
+            Some(toml::Value::String(s)) if s == "ask" => {}
+            Some(toml::Value::String(s)) if s == "smallest" => {
+                execution.inside_statement = InsideStatement::Smallest;
+            }
+            Some(toml::Value::String(s)) if s == "largest" => {
+                execution.inside_statement = InsideStatement::Largest;
+            }
+            Some(other) => warnings.push(ai_invalid("execution.inside_statement", other)),
+        }
+        (execution, warnings)
+    }
+}
+
 /// How much reasoning effort the model spends (`effort` of a provider).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -504,6 +553,10 @@ pub struct Settings {
     pub format: FormatSettings,
     /// Query parameters (`[parameters]`).
     pub parameters: ParameterSettings,
+    /// The Run (`[execution]`), read leniently by
+    /// [`ExecutionSettings::from_toml`].
+    #[serde(skip)]
+    pub execution: ExecutionSettings,
     /// The raw `[theme]` value, validated field by field by
     /// [`crate::ui::theme::Theme::resolve`] so a bad color never discards
     /// the rest of the file. `None` when the section is absent.
@@ -536,6 +589,7 @@ impl Default for Settings {
             completion: CompletionSettings::default(),
             format: FormatSettings::default(),
             parameters: ParameterSettings::default(),
+            execution: ExecutionSettings::default(),
             theme: None,
             color_mode: ColorMode::default(),
             keys: KeySettings::default(),
@@ -575,8 +629,11 @@ impl Settings {
                     toml::from_str(&text).map_err(|e| e.message().to_string())?;
                 let raw: toml::Table =
                     toml::from_str(&text).map_err(|e| e.message().to_string())?;
-                let (ai, warnings) = AiSettings::from_toml(raw.get("ai"));
+                let (ai, mut warnings) = AiSettings::from_toml(raw.get("ai"));
                 settings.ai = ai;
+                let (execution, more) = ExecutionSettings::from_toml(raw.get("execution"));
+                settings.execution = execution;
+                warnings.extend(more);
                 Ok((settings, warnings))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -607,6 +664,34 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn execution_is_lenient() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let load = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            Settings::load(&path)
+        };
+        let (s, warn) = load("language = \"en\"\n");
+        assert_eq!(s.execution.inside_statement, InsideStatement::Ask);
+        assert_eq!(warn, None);
+        let (s, warn) = load("[execution]\ninside_statement = \"smallest\"\n");
+        assert_eq!(s.execution.inside_statement, InsideStatement::Smallest);
+        assert_eq!(warn, None);
+        let (s, _) = load("[execution]\ninside_statement = \"largest\"\n");
+        assert_eq!(s.execution.inside_statement, InsideStatement::Largest);
+        // A bad value warns and keeps the default and the rest of the file.
+        let (s, warn) = load("language = \"en\"\n[execution]\ninside_statement = \"none\"\n");
+        assert_eq!(s.execution.inside_statement, InsideStatement::Ask);
+        assert_eq!(s.language.as_deref(), Some("en"));
+        assert!(warn.unwrap().contains("execution.inside_statement"));
+        let (s, warn) = load("[execution]\ninside_statement = 3\n");
+        assert_eq!(s.execution.inside_statement, InsideStatement::Ask);
+        assert!(warn.is_some());
+        let (_, warn) = load("execution = 1\n");
+        assert!(warn.unwrap().contains("execution"));
+    }
 
     #[test]
     fn load_missing_invalid_and_full() {
