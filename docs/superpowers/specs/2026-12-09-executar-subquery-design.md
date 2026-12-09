@@ -1,7 +1,7 @@
 # Executar parte do statement (subquery / CTE) — Design
 
 Data: 2026-12-09
-Status: rascunho, aguardando aprovação do usuário.
+Status: aprovado pelo usuário em 2026-12-09 ("pode seguir todo o plano"), com as decisões da seção 5.
 
 ## 1. Intenção
 
@@ -166,8 +166,8 @@ inside_statement = "ask"   # "ask" | "smallest" | "largest"
   `(SELECT 1)`) aparece uma vez só. Se depois disso sobrar uma parte, não há popup.
 - Um grupo que abre com outro `(`, como `((SELECT 1) UNION (SELECT 2))`, não vira parte;
   os grupos de dentro viram.
-- Se a parte em foco estiver fora da área visível, o editor rola até ela enquanto o popup
-  está aberto.
+- O editor não rola para mostrar a parte em foco: o cursor está sempre dentro dela, então
+  ela já aparece, ao menos em parte, onde o usuário está olhando.
 - `none` não existe; `largest` é o "desligado".
 
 ## 6. Limitações conhecidas
