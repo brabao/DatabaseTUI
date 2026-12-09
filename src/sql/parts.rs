@@ -21,9 +21,18 @@ pub struct Part {
 pub fn parts_at(sql: &str, cursor: usize, dialect: Dialect) -> Vec<Part> {
     let tokens = tokenize(sql, dialect);
     let trimmed = (sql.len() - sql.trim_start().len())..sql.trim_end().len();
+    // Where the statement's last significant token ends.
+    let last = tokens
+        .iter()
+        .rev()
+        .find(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment))
+        .map(|t| t.end);
     let mut found: Vec<Group> = groups(sql, &tokens)
         .into_iter()
         .filter(|g| g.region.start <= cursor && cursor < g.region.end)
+        // On the statement's last `)` counts as after it: vim's normal mode
+        // leaves the cursor there once the query is typed.
+        .filter(|g| !(cursor + 1 == g.region.end && Some(g.region.end) == last))
         .filter(|g| g.cte.is_some() || g.query)
         .filter(|g| g.outer != trimmed)
         .collect();
@@ -298,6 +307,14 @@ mod tests {
         // runs whole.
         assert_eq!(texts("select * from (select 1)| x"), []);
         assert_eq!(texts("select 1 where 1 in (select 1)|"), []);
+        // On the statement's last `)` is outside too: vim's normal mode
+        // leaves the cursor there after typing the query.
+        assert_eq!(texts("select 1 where 1 in (select 1|)"), []);
+        assert_eq!(texts("select 1 where 1 in (select 1|) -- c"), []);
+        assert_eq!(
+            texts("select (select (select 1|)) x"),
+            [plain("select 1"), plain("select (select 1)")]
+        );
         assert_eq!(texts("select * from (select 1) |x"), []);
     }
 

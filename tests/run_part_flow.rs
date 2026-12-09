@@ -237,3 +237,91 @@ fn highlights_the_focused_part() {
     t.plain(KeyCode::Down);
     assert_eq!(bg_at(&mut t, x_out), highlighted);
 }
+
+#[test]
+fn vim_normal_mode_on_the_last_paren_runs_the_statement() {
+    let mut t = TestApp::vim();
+    t.pick_connection();
+    let sql = "select count(*) from customers where id in (select id from customers)";
+    t.keys("i");
+    t.type_str(sql);
+    // Esc leaves the cursor on the last `)`.
+    t.plain(KeyCode::Esc);
+    t.plain(KeyCode::F(5));
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    t.pump_until("the statement", TIMEOUT, |a| ok_entries(a, sql) == 1);
+}
+
+#[test]
+fn an_error_points_into_the_part() {
+    let mut t = TestApp::new();
+    t.pick_connection();
+    let sql = "select count(*) from (select nope from customers) x";
+    paste_at(&mut t, sql, "nope");
+    t.plain(KeyCode::F(5));
+    t.plain(KeyCode::Enter);
+    let part = "select nope from customers";
+    t.pump_until("the error", TIMEOUT, |a| {
+        a.output()
+            .entries
+            .iter()
+            .any(|e| e.sql == part && e.status == RunStatus::Error)
+    });
+    let entry = t
+        .app
+        .output()
+        .entries
+        .iter()
+        .find(|e| e.sql == part)
+        .unwrap();
+    assert_eq!(entry.stmt_offset, Some(sql.find(part).unwrap()));
+}
+
+#[test]
+fn rerun_in_an_open_transaction_keeps_the_part() {
+    let mut t = TestApp::new();
+    t.pick_connection();
+    t.type_str("begin;\n");
+    t.key(KeyCode::Up, KeyModifiers::NONE);
+    t.plain(KeyCode::F(5));
+    t.pump_until("the transaction", TIMEOUT, |a| {
+        a.tabs().active().tx == databasetui::db::types::TxState::Open
+            && a.tabs().active().running.is_none()
+    });
+    t.key(KeyCode::Down, KeyModifiers::NONE);
+    // A long write keeps running while the part is asked for.
+    t.type_str(
+        "insert into customers select x + 100, 'n' from (WITH RECURSIVE c(x) AS \
+         (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 1000000000) SELECT x FROM c)",
+    );
+    t.plain(KeyCode::F(5));
+    t.pump_until("the write", TIMEOUT, |a| {
+        a.tabs().active().running.is_some()
+    });
+    // On `x + 100`, outside the parentheses: no dialog; then inside.
+    t.plain(KeyCode::Home);
+    for _ in 0.."insert into customers select x + 100, 'n' from (WITH RECURSIVE c(x) AS (SEL".len()
+    {
+        t.plain(KeyCode::Right);
+    }
+    t.plain(KeyCode::F(5));
+    assert!(run_part(&t.app).is_some(), "{:?}", t.app.modal());
+    t.plain(KeyCode::Enter);
+    match t.app.modal() {
+        Some(Modal::Confirm { message, .. }) => assert_eq!(message, tr(Msg::RerunAbortsTx)),
+        other => panic!("expected the transaction question, got {other:?}"),
+    }
+    // Yes: the chosen part runs, without the part dialog again.
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    let part = "SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 1000000000";
+    t.pump_until("the part", TIMEOUT, |a| {
+        a.tabs().active().running.is_some()
+            && a.tabs()
+                .active()
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.statements.iter().any(|s| s.sql == part))
+    });
+    t.plain(KeyCode::F(9));
+}
