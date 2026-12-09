@@ -94,12 +94,15 @@ arquivo inteiro, só muda espaços e a caixa das palavras-chave, num único pass
 | `Y` | Copiar como… |
 | `e` | Exportar… |
 | `Ctrl+A` | Selecionar tudo |
+| `Ctrl+Space` | Selecionar coluna inteira |
 | `/` | Buscar na grade |
 | `n` | Próxima ocorrência |
 | `N` | Ocorrência anterior |
 
 `Shift` com uma tecla de movimento estende a seleção para um intervalo; `Ctrl+A`
-seleciona tudo o que já foi carregado.
+seleciona tudo o que já foi carregado, e `Ctrl+Space` as colunas inteiras da seleção. Com
+várias células selecionadas, a barra de status mostra soma, média, mínimo, máximo e
+quantidade (veja [Resultados](../guides/results.md#totais-da-seleção)).
 
 ## Plano (painel em foco, numa aba de resultado que mostra um plano)
 

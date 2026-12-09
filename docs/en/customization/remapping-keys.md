@@ -138,6 +138,7 @@ The names, by table (the list order decides between two of your keys):
 | `[keys.result]` | `copy_as` | Copy as… |
 | `[keys.result]` | `export` | Export… |
 | `[keys.result]` | `select_all` | Select all |
+| `[keys.result]` | `select_column` | Select whole column |
 | `[keys.result]` | `search` | Search the grid |
 | `[keys.result]` | `next_match` | Next match |
 | `[keys.result]` | `prev_match` | Previous match |

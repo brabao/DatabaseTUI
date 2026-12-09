@@ -3,7 +3,7 @@ title: Resultados
 description: Abas de resultado, copiar e exportar.
 ---
 
-Todo statement que devolve linhas ganha a própria aba de resultado. Esta página cobre as abas de resultado, copiar e exportar, o clipboard, e filtrar as árvores e buscar na grade.
+Todo statement que devolve linhas ganha a própria aba de resultado. Esta página cobre as abas de resultado, os totais da seleção, copiar e exportar, o clipboard, e filtrar as árvores e buscar na grade.
 
 ![Navegando pelos resultados](../../media/results.gif)
 
@@ -13,6 +13,29 @@ Cada statement que devolve linhas ganha a sua aba de resultado, e um statement q
 também (com o erro). Um statement sem linhas só mantém a aba (o resumo) se for o último e
 nenhuma outra aba sobrar. Uma execução nova substitui todas as abas de resultado da aba de
 editor; as abas de resultado não são salvas na sessão.
+
+## Totais da seleção
+
+Selecione várias células (arrastando, com `Shift`+clique ou `Shift` mais as setas,
+`Ctrl+A`), ou uma coluna inteira clicando no cabeçalho (`Shift`+clique em outro cabeçalho
+pega as colunas no meio; `Ctrl+Space` faz o mesmo pelo teclado), e a barra de status
+mostra, depois do resumo do resultado:
+
+```
+✓ 20 linhas · 3 ms   Soma 210 · Média 10.5 · Mín 1 · Máx 20 · Qtd 20
+```
+
+- Inteiros e valores `DECIMAL`/`NUMERIC` somam de forma exata, então dinheiro mantém os
+  centavos; um valor de ponto flutuante faz as contas em ponto flutuante. Uma soma grande
+  demais para ficar exata aparece com `≈`.
+- `NULL` é ignorado, assim como texto, datas e outros valores que não são números: `Qtd`
+  é quantos números entraram na conta. Sem nenhum número selecionado, aparece só `Qtd`,
+  contando as células que não são `NULL`.
+- Os números são escritos como a grade escreve: ponto antes das casas decimais, sem
+  separador de milhar. A média guarda até quatro casas a mais que os dados.
+- Só as linhas carregadas contam. Quando a seleção chega à última linha carregada e o
+  resultado ainda tem linhas no banco, os totais terminam com
+  `parcial: só linhas carregadas`; rolar até o fim carrega o resto.
 
 ## Copiar e exportar
 

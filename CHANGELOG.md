@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Selection totals: with several cells of the result grid selected, the status bar shows
+  their sum, average, minimum, maximum and count. Integers and `DECIMAL`/`NUMERIC` add up
+  exactly; `NULL` is skipped. Only loaded rows count, and the totals say so
+  (`partial: loaded rows only`) while the result has more rows in the database.
+- A click on a column header selects the whole column (`Shift`+click: the columns up to
+  it); `Ctrl+Space` (`select_column` in `[keys.result]`) does the same from the keyboard.
+
 ## [0.5.0] - 2026-12-09
 
 ### Added

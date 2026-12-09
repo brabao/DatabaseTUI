@@ -95,12 +95,14 @@ export const features: Feature[] = [
     points: {
       en: [
         '`Shift` plus a movement key, or a mouse drag, selects a range',
+        'With several cells selected, the status bar shows their sum, average, minimum, maximum and count; a click on a header selects the whole column',
         '`Enter` opens the whole value of a cell; JSON is shown re-indented',
         '`/` searches the loaded cells, `n` / `N` go to the next and previous match',
         '`[` and `]` move between the result tabs of a run',
       ],
       'pt-br': [
         '`Shift` mais uma tecla de movimento, ou um arrasto do mouse, seleciona um intervalo',
+        'Com várias células selecionadas, a barra de status mostra soma, média, mínimo, máximo e quantidade; um clique no cabeçalho seleciona a coluna inteira',
         '`Enter` abre o valor inteiro de uma célula; JSON aparece reindentado',
         '`/` busca nas células carregadas, `n` / `N` vão para a ocorrência seguinte e a anterior',
         '`[` e `]` passam pelas abas de resultado de uma execução',

@@ -20,7 +20,7 @@ two presses within 400 ms on the same cell; the wheel moves 3 lines.
 | `‹` / `›` on the tabs bar | activates the neighbouring hidden tab | | | |
 | `Result` / `Output` titles and the result tabs | switches the tab | | | |
 | Files / Databases | selects; on the `▸` / `▾` it opens or closes | `Enter` (opens the file, expands) | | scrolls |
-| Result grid | selects the cell; `Shift`+click extends | opens the cell's value | selects the range | scrolls; `Shift`+wheel or a horizontal wheel walks the columns |
+| Result grid | selects the cell; `Shift`+click extends; a column header selects the whole column (`Shift`+click: the columns up to it) | opens the cell's value | selects the range | scrolls; `Shift`+wheel or a horizontal wheel walks the columns |
 | Output | selects the entry | `Enter` (goes to the error or reopens) | | scrolls |
 | Plan | selects the node; on the marker it folds or unfolds | folds or unfolds | | scrolls (tree and raw text) |
 | Dividers between panels | | back to the default size | resizes | |
