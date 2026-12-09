@@ -1,0 +1,16 @@
+---
+source: src/ui/modal.rs
+expression: term.backend()
+---
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"     ╭ Executar ──────────────────────────────────────────────────────────╮     "
+"     │  select max(x) from t                                              │     "
+"     │  big: select a.id, a.name, b.total from a join b on b.id = a.id …  │     "
+"     │  with big as (select …) select * from big                          │     "
+"     │                                                                    │     "
+"     ╰ ↑↓ escolhe a parte · Enter executa · Esc cancela ──────────────────╯     "
+"                                                                                "
+"                                                                                "
+"                                                                                "

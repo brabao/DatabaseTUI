@@ -33,6 +33,7 @@ use crate::ui::theme::Theme;
 mod connection_form;
 mod form_ssh;
 mod params;
+mod run_part;
 mod ssh;
 
 use connection_form::{form_cursor, form_field_rows, form_height, form_key, form_view, FORM_WIDTH};
@@ -40,6 +41,8 @@ pub use connection_form::{ConnectionFormState, FormField, TestState};
 pub use form_ssh::SshPreview;
 pub use params::ParamsState;
 use params::PARAMS_WIDTH;
+use run_part::RUN_PART_WIDTH;
+pub use run_part::{RunPartItem, RunPartState};
 use ssh::{
     host_key_lines, ssh_field_shown, ssh_label_width, ssh_prompt_layout, ssh_prompt_lines,
     HostKeyView, SSH_WIDTH,
@@ -284,6 +287,10 @@ pub enum Modal {
     /// `$1`, `?`…), asked before it runs: `Enter` runs with them, `Tab`
     /// moves between the fields, `Esc` runs nothing.
     Params(ParamsState),
+    /// Which part of the statement under the cursor to run: a subquery,
+    /// a CTE body or the whole statement. `Enter` runs the highlighted
+    /// one, `Esc` runs nothing.
+    RunPart(RunPartState),
 }
 
 /// How many statements the [`Modal::ConfirmDestructive`] and the
@@ -1068,6 +1075,9 @@ pub enum ModalOutcome {
     /// Run with the values typed in the [`Modal::Params`] (the app takes
     /// them from the dialog).
     RunWithParams,
+    /// Run the part highlighted in the [`Modal::RunPart`] (the app takes
+    /// it from the dialog).
+    RunPart,
 }
 
 fn edit_text(s: &mut String, key: &KeyEvent) -> bool {
@@ -1100,6 +1110,7 @@ impl Modal {
                 ..
             } if i < v.len() => *selected = i,
             Modal::Palette(p) if i < p.matches.len() => p.selected = i,
+            Modal::RunPart(st) if i < st.items.len() => st.selected = i,
             _ => return false,
         }
         true
@@ -1308,6 +1319,7 @@ impl Modal {
             Modal::SshHostKey { .. } | Modal::SshPrompt { .. } => ModalOutcome::Stay,
             // Handled by `params_key`.
             Modal::Params(_) => ModalOutcome::Stay,
+            Modal::RunPart(st) => st.handle_key(&key),
         }
     }
 
@@ -1471,7 +1483,7 @@ impl ModalView<'_> {
                 B::ch(Msg::BtnRefuse, 'n', "n"),
             ],
             Modal::SshPrompt { .. } => vec![B::enter(Msg::BtnSend), cancel()],
-            Modal::Params(_) => vec![B::enter(Msg::BtnRun), cancel()],
+            Modal::Params(_) | Modal::RunPart(_) => vec![B::enter(Msg::BtnRun), cancel()],
             Modal::TextView(_) => vec![
                 B::ch(Msg::BtnCopy, 'y', "y"),
                 B::ch(Msg::BtnWrap, 'w', "w"),
@@ -1754,6 +1766,12 @@ impl ModalView<'_> {
                     .unwrap_or(u16::MAX)
                     .saturating_add(2),
             ),
+            Modal::RunPart(st) => (
+                RUN_PART_WIDTH,
+                u16::try_from(st.items.len())
+                    .unwrap_or(u16::MAX)
+                    .saturating_add(3),
+            ),
         };
         centered(area, w, h)
     }
@@ -1771,6 +1789,7 @@ impl ModalView<'_> {
         let h = usize::from(inner.height);
         let (len, selected, skip, shown) = match self.modal {
             Modal::ConnectionPicker { selected } => (self.connections.len(), *selected, 0, h),
+            Modal::RunPart(st) => (st.items.len(), st.selected, 0, h),
             Modal::DatabasePicker {
                 items: Some(v),
                 selected,
@@ -1970,6 +1989,12 @@ impl Widget for ModalView<'_> {
             Modal::SshHostKey { .. } => tr(Msg::SshHostKeyTitle).into(),
             Modal::SshPrompt { title, .. } => title.clone(),
             Modal::Params(_) => tr(Msg::ParamsTitle).into(),
+            Modal::RunPart(st) => match st.kind {
+                RunKind::Query => tr(Msg::RunPartTitle),
+                RunKind::Explain { analyze: false } => tr(Msg::RunPartExplainTitle),
+                RunKind::Explain { analyze: true } => tr(Msg::RunPartAnalyzeTitle),
+            }
+            .into(),
         };
         let hint = match self.modal {
             Modal::Confirm { .. } => tr(Msg::ConfirmHint),
@@ -1995,6 +2020,7 @@ impl Widget for ModalView<'_> {
             Modal::SshPrompt { .. } => tr(Msg::SshPromptHint),
             Modal::Params(st) if st.fields.len() > 1 => tr(Msg::ParamsFieldsHint),
             Modal::Params(_) => tr(Msg::ParamsHint),
+            Modal::RunPart(_) => tr(Msg::RunPartHint),
         };
         Clear.render(rect, buf);
         let block = Block::default()
@@ -2183,6 +2209,7 @@ impl Widget for ModalView<'_> {
                 usize::from(inner.width),
             ),
             Modal::Params(st) => st.lines(t, usize::from(inner.width)),
+            Modal::RunPart(st) => st.lines(t, usize::from(inner.width)),
             Modal::CopyAs(st) => {
                 let check = if st.headers { "[x]" } else { "[ ]" };
                 vec![
@@ -2200,7 +2227,9 @@ impl Widget for ModalView<'_> {
                 u16::try_from((*scroll).min(max)).unwrap_or(u16::MAX)
             }
             // The pickers keep the highlighted row in view.
-            Modal::ConnectionPicker { selected } | Modal::DatabasePicker { selected, .. } => {
+            Modal::ConnectionPicker { selected }
+            | Modal::DatabasePicker { selected, .. }
+            | Modal::RunPart(RunPartState { selected, .. }) => {
                 let max = lines.len().saturating_sub(inner.height as usize);
                 let first = (*selected + 1).saturating_sub(inner.height as usize);
                 u16::try_from(first.min(max)).unwrap_or(u16::MAX)
@@ -3714,6 +3743,83 @@ mod tests {
             ModalOutcome::PickedDatabase(Some("b".into()))
         );
         assert_eq!(m.handle_key(key(KeyCode::Esc), 0), ModalOutcome::Close);
+    }
+
+    fn run_part_modal() -> Modal {
+        Modal::RunPart(RunPartState {
+            tab: 1,
+            kind: RunKind::Query,
+            items: vec![
+                RunPartItem::new("select max(x)\n  from t", 40, None),
+                RunPartItem::new(
+                    "select a.id, a.name, b.total from a join b on b.id = a.id where b.total > 100",
+                    20,
+                    Some("big"),
+                ),
+                RunPartItem::new("with big as (select …) select * from big", 0, None),
+            ],
+            selected: 0,
+        })
+    }
+
+    #[test]
+    fn run_part_item_labels() {
+        assert_eq!(
+            RunPartItem::new("select max(x)\n\t from t", 4, None).label,
+            "select max(x) from t"
+        );
+        assert_eq!(
+            RunPartItem::new("select 1", 4, Some("b")).label,
+            "b: select 1"
+        );
+    }
+
+    #[test]
+    fn run_part_keys() {
+        let mut m = run_part_modal();
+        let selected = |m: &Modal| match m {
+            Modal::RunPart(st) => st.selected,
+            _ => unreachable!(),
+        };
+        for _ in 0..3 {
+            assert_eq!(m.handle_key(key(KeyCode::Down), 0), ModalOutcome::Stay);
+        }
+        assert_eq!(selected(&m), 2);
+        m.handle_key(key(KeyCode::Up), 0);
+        assert_eq!(selected(&m), 1);
+        m.handle_key(key(KeyCode::Char('k')), 0);
+        m.handle_key(key(KeyCode::Char('k')), 0);
+        assert_eq!(selected(&m), 0);
+        m.handle_key(key(KeyCode::Char('j')), 0);
+        assert_eq!(selected(&m), 1);
+        assert_eq!(m.handle_key(key(KeyCode::Enter), 0), ModalOutcome::RunPart);
+        assert_eq!(m.handle_key(key(KeyCode::Esc), 0), ModalOutcome::Close);
+        assert!(m.select_item(2, 0));
+        assert_eq!(selected(&m), 2);
+        assert!(!m.select_item(3, 0));
+    }
+
+    #[test]
+    fn run_part_dialog_80x12() {
+        init(Locale::PtBr);
+        let m = run_part_modal();
+        let term = render_term(&m, 80, 12);
+        let text = screen_text(&term);
+        assert!(text.contains(tr(Msg::RunPartTitle)), "{text}");
+        assert!(text.contains("select max(x) from t"), "{text}");
+        assert!(text.contains("big: select a.id"), "{text}");
+        assert!(text.contains('…'), "{text}");
+        insta::assert_snapshot!("run_part_80x12", term.backend());
+        let theme = Theme::default();
+        let view = ModalView {
+            modal: &m,
+            connections: &[],
+            theme: &theme,
+            bindings: &Bindings::defaults(),
+            buttons: false,
+        };
+        let rows = view.items(Rect::new(0, 0, 80, 12));
+        assert_eq!(rows.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 1, 2]);
     }
 
     #[test]
