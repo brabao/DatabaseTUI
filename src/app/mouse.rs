@@ -276,10 +276,16 @@ impl App {
                 }
             }
             Target::GridHeader(col) => {
+                // The whole column; with Shift, every column from the
+                // selection's first one to this one.
                 self.focus_panel(Focus::Bottom);
                 if let Some(t) = self.tabs.active_mut().results.active_mut() {
-                    let row = t.grid.row;
-                    t.grid.select(row, col, extend);
+                    let from = if extend {
+                        t.grid.selected_columns().0
+                    } else {
+                        col
+                    };
+                    t.grid.select_columns(&t.rs, from, col);
                 }
             }
             Target::OutputRow(i) => {

@@ -1281,6 +1281,7 @@ impl App {
             Action::CopyAs => self.open_copy_as(),
             Action::ExportResult => self.open_export(),
             Action::ResultSelectAll => self.select_all(),
+            Action::ResultSelectColumn => self.select_column(),
             Action::ResultSearch => self.grid_search_begin(),
             Action::ResultNextMatch => self.grid_find(true),
             Action::ResultPrevMatch => self.grid_find(false),

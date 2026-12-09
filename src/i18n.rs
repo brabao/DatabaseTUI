@@ -236,6 +236,20 @@ pub enum Msg {
     FilterTruncated,
     /// Key help (Result): select every loaded cell.
     KeySelectAll,
+    /// Key help (Result): select the whole columns of the selection.
+    KeySelectColumn,
+    /// Status bar, selection aggregates: the sum's name.
+    AggSum,
+    /// Status bar, selection aggregates: the average's name.
+    AggAvg,
+    /// Status bar, selection aggregates: the minimum's name.
+    AggMin,
+    /// Status bar, selection aggregates: the maximum's name.
+    AggMax,
+    /// Status bar, selection aggregates: the count's name.
+    AggCount,
+    /// Status bar, selection aggregates: only the loaded rows count.
+    AggPartial,
     /// Key help (Result): search the grid.
     KeyResultSearch,
     /// Key help (Result): next match of the grid search.
@@ -1781,6 +1795,20 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::FilterTruncated) => "Filtro limitado às primeiras {limit} entradas",
         (Locale::En, Msg::KeySelectAll) => "Select all",
         (Locale::PtBr, Msg::KeySelectAll) => "Selecionar tudo",
+        (Locale::En, Msg::KeySelectColumn) => "Select whole column",
+        (Locale::PtBr, Msg::KeySelectColumn) => "Selecionar coluna inteira",
+        (Locale::En, Msg::AggSum) => "Sum",
+        (Locale::PtBr, Msg::AggSum) => "Soma",
+        (Locale::En, Msg::AggAvg) => "Avg",
+        (Locale::PtBr, Msg::AggAvg) => "Média",
+        (Locale::En, Msg::AggMin) => "Min",
+        (Locale::PtBr, Msg::AggMin) => "Mín",
+        (Locale::En, Msg::AggMax) => "Max",
+        (Locale::PtBr, Msg::AggMax) => "Máx",
+        (Locale::En, Msg::AggCount) => "Count",
+        (Locale::PtBr, Msg::AggCount) => "Qtd",
+        (Locale::En, Msg::AggPartial) => "partial: loaded rows only",
+        (Locale::PtBr, Msg::AggPartial) => "parcial: só linhas carregadas",
         (Locale::En, Msg::KeyResultSearch) => "Search the grid",
         (Locale::PtBr, Msg::KeyResultSearch) => "Buscar na grade",
         (Locale::En, Msg::KeyNextMatch) => "Next match",

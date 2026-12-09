@@ -320,6 +320,62 @@ fn grid() {
 }
 
 #[test]
+fn header_selects_the_column_and_the_status_bar_sums_it() {
+    let mut t = app();
+    run(&mut t, "select x, x * 2 as y from five limit 20;", 20);
+    t.screen();
+    // Header on y=25; the columns start at x=27 and x=34.
+    t.click(27, 25);
+    let g = grid_state(&t);
+    assert_eq!((g.row, g.col, g.anchor), (0, 0, Some((19, 0))));
+    let (sum, avg, min, max, count) = (
+        tr(Msg::AggSum),
+        tr(Msg::AggAvg),
+        tr(Msg::AggMin),
+        tr(Msg::AggMax),
+        tr(Msg::AggCount),
+    );
+    let status = t.status_line();
+    assert!(
+        status.contains(&format!(
+            "{sum} 210 · {avg} 10.5 · {min} 1 · {max} 20 · {count} 20"
+        )),
+        "{status:?}"
+    );
+    // Shift+click on the next header takes both columns.
+    t.click_with(34, 25, KeyModifiers::SHIFT);
+    let g = grid_state(&t);
+    assert_eq!((g.row, g.col, g.anchor), (0, 1, Some((19, 0))));
+    let status = t.status_line();
+    assert!(status.contains(&format!("{sum} 630 ·")), "{status:?}");
+    // One cell: no aggregates.
+    t.click(27, 27);
+    assert!(!t.status_line().contains(sum));
+    // Ctrl+Space selects the cursor's column again.
+    t.key(KeyCode::Char(' '), CTRL);
+    assert_eq!(grid_state(&t).anchor, Some((19, 0)));
+    assert!(t.status_line().contains(&format!("{sum} 210 ·")));
+}
+
+#[test]
+fn a_column_of_an_unfinished_result_is_partial() {
+    let mut t = app();
+    // `n` has 1200 rows: the first page loads 500.
+    t.pick_connection();
+    t.type_str("select x from n;");
+    t.plain(KeyCode::F(5));
+    t.pump_until("first page", TIMEOUT, |a| TestApp::result_rows(a) >= 500);
+    t.screen();
+    t.click(27, 25);
+    let status = t.status_line();
+    assert!(
+        status.contains(&format!("{} 125250 ·", tr(Msg::AggSum))),
+        "{status:?}"
+    );
+    assert!(status.contains(tr(Msg::AggPartial)), "{status:?}");
+}
+
+#[test]
 fn output_and_plan() {
     let mut t = app();
     t.pick_connection();

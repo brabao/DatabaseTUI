@@ -1,12 +1,16 @@
 //! What the status bar's left side says (spec §8): the vim mode, then the
 //! first of the message, the active tab's activity, its result's summary
-//! and the key hint; the agent's open transaction comes last.
+//! and the key hint; the agent's open transaction comes last. After the
+//! summary, while the Result panel shows a grid with several cells
+//! selected, come the selection's aggregates.
 
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use super::keys::Action;
+use super::layout::BottomTab;
 use super::App;
+use crate::aggregate::Aggregates;
 use crate::i18n::{tr, trf, Msg};
 use crate::ui::result_panel::{summary, SummaryTone};
 use crate::ui::statusbar::MessageLevel;
@@ -69,10 +73,13 @@ impl App {
                 .and_then(|p| p.statements.first())
                 .and_then(|s| s.started)
                 .map_or(0, |t| t.elapsed().as_secs());
-            return vec![Span::styled(
+            let mut spans = vec![Span::styled(
                 format!("{} {} {secs} s", self.spinner(), tr(Msg::ResultRunning)),
                 Style::default().fg(th.text),
             )];
+            // A paged result waits here for its next page, selectable.
+            spans.extend(self.selection_segment());
+            return spans;
         }
         if let Some((text, tone)) = tab.results.active().and_then(|r| summary(r, self.icons)) {
             let color = match tone {
@@ -81,7 +88,9 @@ impl App {
                 SummaryTone::Error => th.error,
                 SummaryTone::Plan => th.text,
             };
-            return vec![Span::styled(text, Style::default().fg(color))];
+            let mut spans = vec![Span::styled(text, Style::default().fg(color))];
+            spans.extend(self.selection_segment());
+            return spans;
         }
         let mut spans = Vec::new();
         for (i, (key, name)) in self
@@ -100,6 +109,59 @@ impl App {
             spans.push(Span::styled(
                 format!(" {name}"),
                 Style::default().fg(th.dim),
+            ));
+        }
+        spans
+    }
+
+    /// The gap and the aggregates of the active result's selection, while
+    /// the Result panel shows them; empty otherwise.
+    fn selection_segment(&self) -> Vec<Span<'static>> {
+        if self.vis.bottom != Some(BottomTab::Result) {
+            return Vec::new();
+        }
+        let tab = self.tabs.active();
+        match tab.results.active().and_then(|r| r.selection_aggregates()) {
+            Some(a) => {
+                let mut spans = vec![Span::raw(GAP)];
+                spans.extend(self.aggregate_spans(&a));
+                spans
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// The selection's aggregates: `Sum 12.50 · Avg 6.25 · Min 5 · Max 7.50
+    /// · Count 2`, names dim and figures bright; only the count without
+    /// numbers; `≈` before an approximate sum and average; a warning when
+    /// only the loaded rows count.
+    fn aggregate_spans(&self, a: &Aggregates) -> Vec<Span<'static>> {
+        let th = &self.theme;
+        let name = Style::default().fg(th.dim);
+        let figure = Style::default().fg(th.text).add_modifier(Modifier::BOLD);
+        let mut spans = Vec::new();
+        let item = |spans: &mut Vec<Span<'static>>, msg: Msg, value: String| {
+            if !spans.is_empty() {
+                spans.push(Span::styled(" · ", name));
+            }
+            spans.push(Span::styled(format!("{} ", tr(msg)), name));
+            spans.push(Span::styled(value, figure));
+        };
+        let approx = |v: &str, on: bool| if on { format!("≈{v}") } else { v.to_string() };
+        match &a.numbers {
+            Some(n) => {
+                item(&mut spans, Msg::AggSum, approx(&n.sum, n.approx));
+                item(&mut spans, Msg::AggAvg, approx(&n.avg, n.approx));
+                item(&mut spans, Msg::AggMin, n.min.clone());
+                item(&mut spans, Msg::AggMax, n.max.clone());
+                item(&mut spans, Msg::AggCount, n.count.to_string());
+            }
+            None => item(&mut spans, Msg::AggCount, a.values.to_string()),
+        }
+        if a.partial {
+            spans.push(Span::styled(
+                format!(" · {}", tr(Msg::AggPartial)),
+                Style::default().fg(th.warning),
             ));
         }
         spans

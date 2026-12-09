@@ -118,6 +118,8 @@ pub enum Action {
     ExportResult,
     /// Result: select every loaded cell.
     ResultSelectAll,
+    /// Result: select the whole columns of the selection.
+    ResultSelectColumn,
     /// Result: search the loaded cells.
     ResultSearch,
     /// Result: go to the next match of the search.
@@ -242,6 +244,7 @@ impl Action {
         Action::CopyAs,
         Action::ExportResult,
         Action::ResultSelectAll,
+        Action::ResultSelectColumn,
         Action::ResultSearch,
         Action::ResultNextMatch,
         Action::ResultPrevMatch,
@@ -352,6 +355,7 @@ impl Action {
             Action::CopyAs => Msg::KeyCopyAs,
             Action::ExportResult => Msg::KeyExport,
             Action::ResultSelectAll => Msg::KeySelectAll,
+            Action::ResultSelectColumn => Msg::KeySelectColumn,
             Action::ResultSearch => Msg::KeyResultSearch,
             Action::ResultNextMatch => Msg::KeyNextMatch,
             Action::ResultPrevMatch => Msg::KeyPrevMatch,
@@ -439,6 +443,7 @@ impl Action {
             Action::CopyAs => "copy_as",
             Action::ExportResult => "export",
             Action::ResultSelectAll => "select_all",
+            Action::ResultSelectColumn => "select_column",
             Action::ResultSearch => "search",
             Action::ResultNextMatch => "next_match",
             Action::ResultPrevMatch => "prev_match",
@@ -1148,6 +1153,11 @@ pub const DEFAULT_BINDINGS: &[DefaultBinding] = &[
         Scope::Panel(PanelScope::Result),
     ),
     bind(Action::ResultSelectAll, &[ctrl(KeyCode::Char('A'))], RESULT),
+    bind(
+        Action::ResultSelectColumn,
+        &[ctrl(KeyCode::Char(' '))],
+        RESULT,
+    ),
     bind(Action::ResultSearch, &[key(KeyCode::Char('/'))], RESULT),
     bind(Action::ResultNextMatch, &[key(KeyCode::Char('n'))], RESULT),
     bind(Action::ResultPrevMatch, &[key(KeyCode::Char('N'))], RESULT),
@@ -2089,6 +2099,7 @@ mod tests {
             | Action::CopyAs
             | Action::ExportResult
             | Action::ResultSelectAll
+            | Action::ResultSelectColumn
             | Action::ResultSearch
             | Action::ResultNextMatch
             | Action::ResultPrevMatch
@@ -2336,6 +2347,7 @@ mod tests {
             (KeyCode::Char('r'), n, dbs, None),
             (KeyCode::Enter, n, dbs, Some(DbToggle)),
             (KeyCode::Char('a'), ctrl, res, Some(ResultSelectAll)),
+            (KeyCode::Char(' '), ctrl, res, Some(ResultSelectColumn)),
             (KeyCode::Char('/'), n, res, Some(ResultSearch)),
             (KeyCode::Char('n'), n, res, Some(ResultNextMatch)),
             (KeyCode::Char('N'), shift, res, Some(ResultPrevMatch)),
@@ -3134,10 +3146,12 @@ mod tests {
             ),
             Some(Action::Save)
         );
-        let (_, w) = build("[keys]\nsave = \"Ctrl+Space\"", Keymap::Standard);
+        // `Ctrl+@`, the completion list's other key (`Ctrl+Space` is the
+        // Result panel's select_column, a conflict of its own).
+        let (_, w) = build("[keys]\nsave = \"Ctrl+@\"", Keymap::Standard);
         assert_eq!(
             w,
-            vec![shadow(Msg::KeysEditorShadow, "Ctrl+Space", "keys", "save")]
+            vec![shadow(Msg::KeysEditorShadow, "Ctrl+@", "keys", "save")]
         );
         // With vim, the vim warning says it instead.
         let (_, w) = build("[keys]\nsave = \"Ctrl+Z\"", Keymap::Vim);
