@@ -1,9 +1,15 @@
 # Releasing DatabaseTUI
 
-Releases are GitHub Releases built by `.github/workflows/release.yml`. Pushing a version
-tag builds every target, checks the tag against `Cargo.toml` and creates a **draft**
-release. Nothing is published until a maintainer reviews the draft and presses
-"Publish". The first release is `v0.1.0`.
+Releases are GitHub Releases built by `.github/workflows/release.yml`. A release is cut by
+merging a pull request that bumps the version in `Cargo.toml`: on that push to `main`,
+`.github/workflows/tag-release.yml` tags the merged commit `v<version>` and starts the
+release workflow on the tag, which builds every target, attests the files, **publishes**
+the release and deploys the site. No step after the merge is manual. The first release is
+`v0.1.0`.
+
+Pushing a version tag by hand still works and builds the same files, but creates a
+**draft** release for a maintainer to review and publish (see
+[A release by hand](#a-release-by-hand)).
 
 ## What a release contains
 
@@ -32,7 +38,17 @@ interpreter and no shared libraries (`readelf`). A last job installs from the fo
 archives with `install.sh` itself, so the archive names and the installer cannot drift
 apart.
 
-### The workflow's jobs
+### The workflows' jobs
+
+`tag-release.yml` runs on every push to `main` that touches `Cargo.toml`. Its one job,
+`tag`, reads the version; if the tag `v<version>` already exists it stops there, so a
+change to `Cargo.toml` without a new version releases nothing. Otherwise it checks that
+`CHANGELOG.md` has the version's section, creates the tag on the pushed commit through the
+API and starts "Release" on that tag (`workflow_dispatch` with `publish: true`). A tag or
+release made with the workflow's `GITHUB_TOKEN` starts no other workflow on its own; a
+`workflow_dispatch` does, which is why the release and the site are started that way.
+
+`release.yml`:
 
 1. `check-version`: reads the version from `Cargo.toml`; on a tag (a push, or a manual
    run on a tag) the tag must be `v<version>`. It also extracts the release notes (below).
@@ -42,18 +58,26 @@ apart.
    the installer against them.
 4. `attest`: the provenance attestations; only when the ref is a version tag
    (`refs/tags/v*`), so pull requests and runs on a branch attest nothing.
-5. `release`: only on a tag push. Creates the draft release with the files and the notes.
+5. `release`: only on a version tag, started with `publish` (published at once) or by a
+   tag push (a draft). Creates the release with the files and the notes; a version with a
+   pre-release part (`1.2.0-rc.1`) is marked as a pre-release.
+6. `site`: after a release published with `publish`, unless it is a pre-release, starts
+   the "Site" workflow on the tag, since a release published by `GITHUB_TOKEN` does not
+   start it through its `release` event.
 
-Every job has read-only access to the repository except two: `attest` (`id-token: write`
-and `attestations: write`, to sign through Sigstore) and `release` (`contents: write`, to
-create the draft). Values from the event, such as the tag name, reach scripts only
+Every job has read-only access to the repository except these: `attest` (`id-token: write`
+and `attestations: write`, to sign through Sigstore), `release` (`contents: write`, to
+create the release), `site` (`actions: write`, to start the Site workflow) and, in
+`tag-release.yml`, `tag` (`contents: write` and `actions: write`, to create the tag and
+start the release). Values from the event, such as the tag name, reach scripts only
 through environment variables. Release builds use no cache.
 
 ### Release notes
 
 `scripts/release-notes.sh <version>` prints the body of the `## [<version>]` section of
 `CHANGELOG.md` and fails if the section is missing or empty. On a tag push the section of
-that version is required. In a dry run it falls back to `## [Unreleased]`, so the step is
+that version is required. `tag-release.yml` checks the section before it tags, so a missing section stops the release
+before anything is created. In a dry run it falls back to `## [Unreleased]`, so the step is
 exercised before the first real release:
 
 ```sh
@@ -66,30 +90,41 @@ scripts/release-notes.sh Unreleased | head
    follows.
 2. **Changelog.** In `CHANGELOG.md`, rename `## [Unreleased]` to `## [x.y.z] - YYYY-MM-DD`
    and add a new, empty `## [Unreleased]` above it. Check the notes:
-   `scripts/release-notes.sh x.y.z`.
-3. **Pull request.** Open a PR with both changes. It runs the release workflow as a dry
+   `scripts/release-notes.sh x.y.z`. Update the version in the docs that name it
+   (`docs/*/getting-started/installation.md`).
+3. **Pull request.** Open a PR with these changes. It runs the release workflow as a dry
    run (it touches `Cargo.toml`); wait for CI and the dry run to be green, then merge.
-4. **Tag.** On the merged commit of `main`:
-
-   ```sh
-   git switch main && git pull
-   git tag vX.Y.Z
-   git push origin vX.Y.Z
-   ```
-
-   The tag must match `Cargo.toml` exactly, or `check-version` fails and nothing is
-   created. A wrong tag can be deleted (`git push origin :refs/tags/vX.Y.Z`) and pushed
-   again, as long as the draft was not published.
-5. **Review the draft.** In the repository's Releases page, open the draft: four archives,
-   `SHA256SUMS` and `install.sh`, and the notes. Optionally download one archive and run
-   `gh attestation verify <file> --repo brabao/DatabaseTUI --source-ref refs/tags/vX.Y.Z --signer-workflow brabao/DatabaseTUI/.github/workflows/release.yml`,
-   and try the installer against the draft's files (below).
-6. **Publish.** Press "Publish release". From then on
+4. **Release.** The merge does the rest: "Tag release" creates `vX.Y.Z`, "Release" builds,
+   attests and publishes it, then "Site" deploys the site from the tag. From then on
    `releases/latest/download/install.sh` serves this version.
-7. **Site.** Publishing the release starts the "Site" workflow
-   (`.github/workflows/site.yml`), which builds the site from the release's tag and deploys
-   it to GitHub Pages. In the Actions tab, check that the run is green, then open
-   <https://brabao.github.io/DatabaseTUI/> and the documentation in both languages.
+5. **Check.** In the Actions tab, the three runs are green; the Releases page has four
+   archives, `SHA256SUMS` and `install.sh`, and the notes; <https://brabao.github.io/DatabaseTUI/>
+   shows the new version in both languages. Optionally download one archive and run
+   `gh attestation verify <file> --repo brabao/DatabaseTUI --source-ref refs/tags/vX.Y.Z --signer-workflow brabao/DatabaseTUI/.github/workflows/release.yml`.
+
+If a run fails after the tag was created, fix the cause on `main` and start "Release" by
+hand on the tag ("Run workflow", the tag as the ref, `publish` checked), as long as no
+release was created yet; a wrong tag with no release can be deleted
+(`git push origin :refs/tags/vX.Y.Z`) and the fix merged with the same version, which tags
+again.
+
+### A release by hand
+
+To review the files before anyone can install them, first disable "Tag release" (Actions
+→ "Tag release" → "Disable workflow"), merge the version bump, then push the tag yourself
+on the merged commit of `main`, and enable the workflow again afterwards.
+
+```sh
+git switch main && git pull
+git tag vX.Y.Z
+git push origin vX.Y.Z
+```
+
+The tag must match `Cargo.toml` exactly, or `check-version` fails and nothing is created.
+A tag pushed by hand runs the same build but creates a **draft** release: open it in the
+Releases page, check the files and the notes (and the installer against them, below), then
+press "Publish release". Publishing it starts the "Site" workflow through its `release`
+event.
 
 ## Site
 
@@ -99,7 +134,8 @@ what can be installed, so it follows released versions, not `main`:
 
 - every pull request that touches `docs/`, `site/`, `assets/`, `README.md` or the workflow
   builds the site and checks its links, without deploying;
-- publishing a release deploys the site from the release's tag;
+- a release deploys the site from the release's tag: "Release" starts it after publishing,
+  and a release published by hand starts it through its `release` event;
 - "Site" → "Run workflow" (`workflow_dispatch`) deploys the chosen ref, to fix the text
   between versions. Run it only from a `main` whose `## [Unreleased]` section in
   `CHANGELOG.md` has no new functionality; otherwise wait for the next release, or the site
@@ -115,8 +151,8 @@ The same workflow runs without creating a release:
 
 - on every pull request that changes `.github/workflows/release.yml`, `install.sh`,
   `scripts/test-install.sh`, `scripts/release-notes.sh`, `Cargo.toml` or `Cargo.lock`;
-- by hand, from the Actions tab: "Release" → "Run workflow" on a branch
-  (`workflow_dispatch`). A run on a branch creates no attestations: only a version tag
+- by hand, from the Actions tab: "Release" → "Run workflow" on a branch, `publish`
+  unchecked (`workflow_dispatch`). A run on a branch creates no attestations: only a version tag
   is attested (a tag push, or a manual run on the tag, which must match `Cargo.toml`), so
   every attestation names a `refs/tags/v*` ref that `--source-ref` can check.
 

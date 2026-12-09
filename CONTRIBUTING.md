@@ -312,7 +312,9 @@ The CI's `install-script` job runs both on Ubuntu and macOS. A change to
 `release.yml`, `install.sh`, `scripts/test-install.sh`, `scripts/release-notes.sh`,
 `Cargo.toml` or `Cargo.lock` also runs the release workflow as a dry run on the pull
 request: it builds and packages every target and keeps the archives as workflow
-artifacts, without creating a release. See [docs/RELEASING.md](docs/RELEASING.md).
+artifacts, without creating a release. Merging a pull request that changes the version
+in `Cargo.toml` publishes the release (`tag-release.yml`). See
+[docs/RELEASING.md](docs/RELEASING.md).
 
 ## License
 

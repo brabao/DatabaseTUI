@@ -1,0 +1,74 @@
+name: Tag release
+
+# Releases on merge: when a push to main changes the version in Cargo.toml and
+# no tag v<version> exists yet, this tags the pushed commit and starts the
+# "Release" workflow on that tag with `publish: true`, which builds, attests and
+# publishes the release and then deploys the site (docs/RELEASING.md).
+#
+# A tag or a release created with GITHUB_TOKEN starts no workflow by itself;
+# a `workflow_dispatch` does, which is why the release is started that way.
+on:
+  push:
+    branches: [main]
+    paths:
+      - Cargo.toml
+
+permissions:
+  contents: read
+
+# One at a time, never cancelled: a second push waits and then finds the tag.
+concurrency:
+  group: tag-release
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Read the version
+        id: version
+        run: |
+          version=$(awk -F'"' '/^\[/ { p = ($0 == "[package]") } p && /^version *=/ { print $2; exit }' Cargo.toml)
+          case "$version" in
+            [0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::error::cannot read the package version from Cargo.toml"; exit 1 ;;
+          esac
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Cargo.toml version: $version"
+      - name: Is v<version> new?
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if gh api "repos/$GH_REPO/git/ref/tags/v$VERSION" --silent 2>/dev/null; then
+            echo "v$VERSION already exists: nothing to release."
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: The changelog has the version's section
+        if: steps.tag.outputs.new == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: scripts/release-notes.sh "$VERSION" > /dev/null
+      - name: Tag the commit and start the release
+        if: steps.tag.outputs.new == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.version.outputs.version }}
+          SHA: ${{ github.sha }}
+        run: |
+          gh api "repos/$GH_REPO/git/refs" -f "ref=refs/tags/v$VERSION" -f "sha=$SHA" --silent
+          echo "Tagged $SHA as v$VERSION."
+          gh workflow run release.yml --ref "v$VERSION" -f publish=true
+          echo "Started the Release workflow on v$VERSION." >> "$GITHUB_STEP_SUMMARY"
