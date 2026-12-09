@@ -49,7 +49,7 @@ With the cursor inside a subquery or a CTE body, `F5` (and the EXPLAIN keys) ask
 run: the innermost part around the cursor, each one that encloses it and,
 last, the whole statement. The editor highlights the part in focus; `↑`/`↓` (or `k`/`j`)
 choose, `Enter` runs and `Esc` runs nothing. With a selection, or with the cursor outside
-parentheses, nothing changes: the selection or the statement runs.
+any subquery or CTE, nothing changes: the selection or the statement runs.
 
 ```sql
 with active as (select id from customers where active),
@@ -61,7 +61,8 @@ With the cursor on `select id from active`, the list offers that subquery, the b
 `orders` and the whole statement. A part is a `( … )` that starts with `SELECT`, `WITH` or
 `VALUES`, or a CTE body (with the cursor also on its name); `IN (1, 2)` and function calls
 do not count. The cursor is inside from on the `(` to on the `)`; right after the `)` is
-outside, so a query typed up to its last `)` runs whole.
+outside, and so is on the statement's last `)`, so a query typed up to its last `)` runs
+whole (in vim mode too).
 
 The part runs exactly as written. A CTE that uses another one, as `orders` above, or a
 subquery that uses columns of the outer query, fails on the database: the app neither

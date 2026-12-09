@@ -49,7 +49,7 @@ Com o cursor dentro de uma subquery ou do corpo de um CTE, `F5` (e as teclas de 
 pergunta o que executar: a parte mais interna em volta do cursor, cada uma
 das que a envolvem e, por último, o statement inteiro. A parte em foco fica destacada no
 editor; `↑`/`↓` (ou `k`/`j`) escolhem, `Enter` executa e `Esc` não executa nada. Com uma
-seleção, ou com o cursor fora de parênteses, nada muda: executa a seleção ou o statement.
+seleção, ou com o cursor fora de qualquer subquery ou CTE, nada muda: executa a seleção ou o statement.
 
 ```sql
 with ativos as (select id from clientes where ativo),
@@ -61,7 +61,8 @@ Com o cursor em `select id from ativos`, a lista oferece essa subquery, o corpo 
 `pedidos` e o statement inteiro. Uma parte é um `( … )` que começa com `SELECT`, `WITH` ou
 `VALUES`, ou o corpo de um CTE (com o cursor também no nome dele); `IN (1, 2)` e chamadas
 de função não contam. O cursor conta como dentro de cima do `(` até em cima do `)`; logo
-depois do `)` está fora, então uma query digitada até o último `)` executa inteira.
+depois do `)` está fora, e em cima do último `)` do statement também, então uma query digitada
+até o último `)` executa inteira (também no modo vim).
 
 A parte executa exatamente como está escrita. Um CTE que usa outro, como `pedidos` acima,
 ou uma subquery que usa colunas da query de fora, dá erro no banco: o app não completa nem
