@@ -42,6 +42,10 @@ Things databasetui does not do, or does differently from what you might expect, 
   a `:name` right after a name with no space (`a[lo:hi]`) is not one. Output's "go to
   error" does not find a statement that ran with parameters (see
   [Query parameters](../guides/editor.md#query-parameters)).
+- Running part of a statement offers only parts in parentheses: a `UNION` branch or the
+  `SELECT` of an `INSERT … SELECT` is not offered. The part runs as written, without the
+  CTEs it depends on (see
+  [Running part of a statement](../guides/editor.md#running-part-of-a-statement)).
 
 ## PostgreSQL
 

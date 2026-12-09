@@ -29,7 +29,7 @@ Também disponível em: [English](../README.md).
 
 ## O que tem
 
-- **Editor:** abas e consoles, executar o statement sob o cursor ou a seleção, parâmetros na query (`${id}`, `:name`, `$1`, `?`) pedidos ao executar uma query colada do código, buscar e substituir, uma paleta de comandos. [Editor](pt-BR/guides/editor.md)
+- **Editor:** abas e consoles, executar o statement sob o cursor ou a seleção, parâmetros na query (`${id}`, `:name`, `$1`, `?`) pedidos ao executar uma query colada do código, executar só a subquery ou o CTE sob o cursor, buscar e substituir, uma paleta de comandos. [Editor](pt-BR/guides/editor.md)
 - **Resultados:** uma aba de resultado por statement, seleção de intervalo, copiar em oito formatos e exportar. [Resultados](pt-BR/guides/results.md)
 - **Conexões:** SQLite, PostgreSQL 13+, MySQL 8.0+ e MariaDB 10.6+, com TLS e cancelamento de verdade no servidor. [Conexões](pt-BR/guides/connections.md)
 - **Túneis SSH:** alcançar um banco por um bastion ou uma cadeia deles. [Túneis SSH](pt-BR/guides/ssh-tunnels.md)
@@ -85,7 +85,7 @@ README em inglês, então leia as páginas lá.
 - [Túneis SSH](pt-BR/guides/ssh-tunnels.md) — alcançar um banco por um bastion com o cliente SSH embutido.
 - [Transações](pt-BR/guides/transactions.md) — modos autocommit e manual, commit, rollback e fechar com transação aberta.
 - [Segurança em produção](pt-BR/guides/production-safety.md) — marcar conexões como de produção e ver onde os erros aconteceram.
-- [Editor](pt-BR/guides/editor.md) — abas, execução de statements, parâmetros na query, buscar e substituir, paleta de comandos, sessão e rascunhos.
+- [Editor](pt-BR/guides/editor.md) — abas, execução de statements, parâmetros na query, executar parte do statement, buscar e substituir, paleta de comandos, sessão e rascunhos.
 - [Autocomplete e snippets](pt-BR/guides/autocomplete-snippets.md) — o que é sugerido e quando, e snippets, embutidos e os seus.
 - [Resultados](pt-BR/guides/results.md) — abas de resultado, seleção, copiar e exportar, filtrar e buscar, o visualizador de valor.
 - [EXPLAIN](pt-BR/guides/explain.md) — planos de consulta como árvore, e `EXPLAIN ANALYZE` que desfaz.

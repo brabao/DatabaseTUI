@@ -70,6 +70,16 @@ PostgreSQL.
 | `mariadb` | lista de strings | `formats` | formatos | Os formatos do MariaDB, no lugar de `formats` |
 | `sqlite` | lista de strings | `formats` | formatos | Os formatos do SQLite, no lugar de `formats` |
 
+## `[execution]`
+
+O que o `F5` faz com o cursor dentro de uma subquery ou do corpo de um CTE (veja
+[Executar parte do statement](../guides/editor.md#executar-parte-do-statement)). Um valor
+inválido gera um aviso e fica no padrão.
+
+| Chave | Tipo | Padrão | Valores | Significado |
+|---|---|---|---|---|
+| `inside_statement` | string | `"ask"` | `"ask"`, `"smallest"`, `"largest"` | `ask` pergunta qual parte executar; `smallest` executa a parte mais interna; `largest` executa o statement inteiro, como antes, e desliga o recurso |
+
 ## `[theme]`
 
 Escolhe uma paleta embutida e pode trocar cores individuais; veja [Tema](../customization/theme.md)
@@ -187,6 +197,9 @@ postgres = ["${}", ":name", "$1"]
 mysql = ["${}", ":name", "?"]
 mariadb = ["${}", ":name", "?"]
 sqlite = ["${}", ":name", "?"]
+
+[execution]
+inside_statement = "ask"
 
 [theme]
 name = "dark"
