@@ -87,6 +87,8 @@ pub enum ModalAction {
         confirmed: Option<Vec<String>>,
         /// The values of the run's parameters, already typed.
         params: Option<crate::sql::params::BoundParams>,
+        /// The part of the statement chosen to run (text and byte offset).
+        part: Option<(String, usize)>,
     },
     /// Run tab `u64` although it holds destructive statements (the
     /// [`Modal::ConfirmDestructive`] accepted).
@@ -4739,6 +4741,7 @@ mod tests {
             kind: RunKind::Query,
             confirmed: None,
             params: None,
+            part: None,
         }));
         assert!(!danger(ModalAction::Quit));
         assert!(!danger(ModalAction::CloseTab(1)));

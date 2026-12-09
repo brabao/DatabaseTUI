@@ -553,7 +553,9 @@ impl App {
                     // holds (for the same statements).
                     let confirmed = self.tabs.active().confirmed_run.clone();
                     let params = self.tabs.active().run_params.clone();
-                    let consent = super::exec::RunConsent::accepted(kind, confirmed, false, params);
+                    let part = self.tabs.active().run_part.clone();
+                    let consent =
+                        super::exec::RunConsent::accepted(kind, confirmed, false, params, part);
                     self.run_active(consent, kind);
                 }
             }

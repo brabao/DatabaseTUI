@@ -14,7 +14,8 @@ use super::layout::{compute, render_too_small, BottomTab, Divider, Focus, Rects}
 use super::App;
 use crate::config::settings::Keymap;
 use crate::editor::view::scrolled_top;
-use crate::editor::EditorView;
+use crate::editor::vim::VisualSpan;
+use crate::editor::{Buffer, EditorView};
 use crate::i18n::{tr, trf, Msg};
 use crate::ui::button_bar::ButtonId;
 use crate::ui::cmdline::CmdLine;
@@ -24,7 +25,7 @@ use crate::ui::files_panel::FilesPanel;
 use crate::ui::find_bar::FindBar;
 use crate::ui::hit::{HitMap, Side, Target, Tip};
 use crate::ui::icons::{glyph, Icon, IconSet};
-use crate::ui::modal::ModalView;
+use crate::ui::modal::{Modal, ModalView, RunPartItem};
 use crate::ui::output_panel::OutputPanel;
 use crate::ui::result_panel::ResultPanel;
 use crate::ui::statusbar::StatusBar;
@@ -34,6 +35,20 @@ use crate::ui::tabs_bar::{
 };
 use crate::ui::theme::{engine_color, Theme};
 use crate::ui::tooltip::Tooltip;
+
+/// The span of the buffer `item` covers, drawn as a selection while the
+/// RunPart dialog highlights it; `None` when the buffer no longer holds it.
+fn part_span(buf: &Buffer, item: &RunPartItem) -> Option<VisualSpan> {
+    let last = item.sql.chars().next_back()?;
+    let end = item.offset + item.sql.len();
+    if buf.slice_bytes(item.offset..end) != item.sql {
+        return None;
+    }
+    Some(VisualSpan::Chars {
+        start: buf.pos_at_byte(item.offset),
+        end: buf.pos_at_byte(end - last.len_utf8()),
+    })
+}
 
 /// The editor header's spans and its clickable parts: first column (from
 /// the header's start), width, button and tooltip.
@@ -413,7 +428,15 @@ impl App {
             None => (inner, None),
         };
         hits.push(text_area, Target::EditorText);
-        let visual = tab.vim.visual_span(&tab.buffer);
+        // The part the open RunPart dialog highlights, else vim's visual
+        // selection.
+        let visual = match &self.modal {
+            Some(Modal::RunPart(st)) if st.tab == tab.id => st
+                .items
+                .get(st.selected)
+                .and_then(|item| part_span(&tab.buffer, item)),
+            _ => tab.vim.visual_span(&tab.buffer),
+        };
         // The find bar's matches while it is open, else vim's (only those
         // on the lines the view is about to show).
         let search = match tab.find.as_ref() {

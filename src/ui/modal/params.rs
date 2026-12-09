@@ -33,6 +33,10 @@ pub struct ParamsState {
     pub fields: Vec<(String, String)>,
     /// Index of the field being typed in.
     pub focus: usize,
+    /// The part of the statement the run runs (its text and byte offset),
+    /// when one was chosen in the [`Modal::RunPart`]: the run goes on with
+    /// it.
+    pub part: Option<(String, usize)>,
 }
 
 impl ParamsState {

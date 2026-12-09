@@ -279,6 +279,11 @@ pub struct App {
     confirming_run: Option<Vec<String>>,
     /// The parameter values of the run [`App::confirming_run`] asks about.
     confirming_params: Option<crate::sql::params::BoundParams>,
+    /// The part of the statement the run [`App::confirming_run`] asks
+    /// about runs, when one was chosen.
+    confirming_part: Option<exec::ChosenPart>,
+    /// The `[execution]` settings.
+    execution: crate::config::settings::ExecutionSettings,
     /// The `[parameters]` settings.
     parameter_settings: crate::config::settings::ParameterSettings,
     /// The value typed last for each parameter label, offered the next time
@@ -519,6 +524,8 @@ impl App {
             tx_form: None,
             confirming_run: None,
             confirming_params: None,
+            confirming_part: None,
+            execution: settings.execution.clone(),
             parameter_settings: settings.parameters.clone(),
             param_memory: HashMap::new(),
             ssh_preview: None,
@@ -1500,15 +1507,17 @@ impl App {
                 self.modal = None;
                 self.confirming_run = None;
                 self.confirming_params = None;
+                self.confirming_part = None;
                 self.set_status(tr(Msg::RunCancelledByUser), MessageLevel::Warning);
             }
-            ModalOutcome::Close if matches!(self.modal, Some(Modal::Params(_))) => {
+            ModalOutcome::Close
+                if matches!(self.modal, Some(Modal::Params(_) | Modal::RunPart(_))) =>
+            {
                 self.modal = None;
                 self.set_status(tr(Msg::RunCancelledByUser), MessageLevel::Warning);
             }
             ModalOutcome::RunWithParams => self.run_with_params(),
-            // The run flow takes it in the next change.
-            ModalOutcome::RunPart => self.modal = None,
+            ModalOutcome::RunPart => self.run_part(),
             ModalOutcome::Close if matches!(self.modal, Some(Modal::AiConfirm { .. })) => {
                 self.ai_confirm_answered(false);
             }
@@ -1549,10 +1558,11 @@ impl App {
                         kind,
                         confirmed,
                         params,
+                        part,
                     } => {
                         if self.tabs.active().id == tab {
                             self.run_active(
-                                exec::RunConsent::accepted(kind, confirmed, true, params),
+                                exec::RunConsent::accepted(kind, confirmed, true, params, part),
                                 kind,
                             );
                         }
@@ -1653,9 +1663,10 @@ impl App {
     fn run_confirmed(&mut self, tab: u64, kind: RunKind) {
         let confirmed = self.confirming_run.take();
         let params = self.confirming_params.take();
+        let part = self.confirming_part.take();
         if self.tabs.active().id == tab {
             self.run_active(
-                exec::RunConsent::accepted(kind, confirmed, false, params),
+                exec::RunConsent::accepted(kind, confirmed, false, params, part),
                 kind,
             );
         }
