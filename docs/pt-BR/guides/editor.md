@@ -43,6 +43,34 @@ campo e `Esc` não executa nada.
 rodou, com os valores, então o "ir para o erro" da Saída não o encontra no editor; a linha e a
 coluna de um erro na barra de status apontam para o texto como foi escrito.
 
+## Executar parte do statement
+
+Com o cursor dentro de uma subquery ou do corpo de um CTE, `F5` (e as teclas de EXPLAIN)
+pergunta o que executar: a parte mais interna em volta do cursor, cada uma
+das que a envolvem e, por último, o statement inteiro. A parte em foco fica destacada no
+editor; `↑`/`↓` (ou `k`/`j`) escolhem, `Enter` executa e `Esc` não executa nada. Com uma
+seleção, ou com o cursor fora de parênteses, nada muda: executa a seleção ou o statement.
+
+```sql
+with ativos as (select id from clientes where ativo),
+     pedidos as (select * from pedidos where cliente_id in (select id from ativos))
+select count(*) from pedidos
+```
+
+Com o cursor em `select id from ativos`, a lista oferece essa subquery, o corpo de
+`pedidos` e o statement inteiro. Uma parte é um `( … )` que começa com `SELECT`, `WITH` ou
+`VALUES`, ou o corpo de um CTE (com o cursor também no nome dele); `IN (1, 2)` e chamadas
+de função não contam. O cursor conta como dentro de cima do `(` até em cima do `)`; logo
+depois do `)` está fora, então uma query digitada até o último `)` executa inteira.
+
+A parte executa exatamente como está escrita. Um CTE que usa outro, como `pedidos` acima,
+ou uma subquery que usa colunas da query de fora, dá erro no banco: o app não completa nem
+reescreve o texto. Parâmetros dentro da parte são pedidos como sempre, e as confirmações de
+produção e de ANALYZE valem para a parte. `[execution]` no `config.toml` escolhe o
+comportamento (veja [Configuração](../reference/config.md#execution)): `"ask"` pergunta,
+`"smallest"` executa sempre a parte mais interna e `"largest"` executa sempre o statement
+inteiro, o que desliga o recurso.
+
 ## Buscar e substituir
 
 `Ctrl+F` abre a barra de busca na base do editor (uma seleção de uma linha vira o termo);

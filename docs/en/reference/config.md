@@ -69,6 +69,16 @@ Which placeholder formats ask for a value when a statement runs (see
 | `mariadb` | list of strings | `formats` | formats | MariaDB's formats, in place of `formats` |
 | `sqlite` | list of strings | `formats` | formats | SQLite's formats, in place of `formats` |
 
+## `[execution]`
+
+What `F5` does with the cursor inside a subquery or a CTE body (see
+[Running part of a statement](../guides/editor.md#running-part-of-a-statement)). A bad value
+warns and keeps the default.
+
+| Key | Type | Default | Values | Meaning |
+|---|---|---|---|---|
+| `inside_statement` | string | `"ask"` | `"ask"`, `"smallest"`, `"largest"` | `ask` asks which part to run; `smallest` runs the innermost part; `largest` runs the whole statement, as before, and turns the feature off |
+
 ## `[theme]`
 
 Picks a built-in palette and can override single colors; see [Theme](../customization/theme.md)
@@ -186,6 +196,9 @@ postgres = ["${}", ":name", "$1"]
 mysql = ["${}", ":name", "?"]
 mariadb = ["${}", ":name", "?"]
 sqlite = ["${}", ":name", "?"]
+
+[execution]
+inside_statement = "ask"
 
 [theme]
 name = "dark"

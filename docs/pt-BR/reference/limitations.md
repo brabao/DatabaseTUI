@@ -43,6 +43,10 @@ Coisas que o databasetui não faz, ou faz diferente do que você poderia esperar
   `:nome` colado depois de um nome (`a[lo:hi]`) não é parâmetro. O "ir para o erro" da Saída
   não encontra um statement que rodou com parâmetros (veja
   [Parâmetros na query](../guides/editor.md#parâmetros-na-query)).
+- Executar parte do statement só oferece partes entre parênteses: um ramo de `UNION` ou o
+  `SELECT` de um `INSERT … SELECT` não aparecem. A parte executa como está escrita, sem os
+  CTEs de que dependa (veja
+  [Executar parte do statement](../guides/editor.md#executar-parte-do-statement)).
 
 ## PostgreSQL
 

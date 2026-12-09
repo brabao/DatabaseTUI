@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Running part of a statement: with the cursor inside a subquery or a CTE body, `F5` (and
+  the EXPLAIN keys) asks which part to run: the innermost part, each one
+  around it, or the whole statement, with the part in focus highlighted in the editor. The
+  part runs exactly as written. `[execution] inside_statement` in `config.toml` picks
+  `"ask"` (the default), `"smallest"` or `"largest"` (the whole statement, as before).
+
 ### Changed
 
 - Releases: merging a pull request that bumps the version in `Cargo.toml` now tags the

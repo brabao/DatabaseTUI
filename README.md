@@ -29,7 +29,7 @@ Also available in: [Português (Brasil)](docs/README.pt-BR.md).
 
 ## What's inside
 
-- **Editor:** tabs and consoles, run the statement under the cursor or a selection, query parameters (`${id}`, `:name`, `$1`, `?`) asked when a query pasted from code runs, find and replace, a command palette. [Editor](docs/en/guides/editor.md)
+- **Editor:** tabs and consoles, run the statement under the cursor or a selection, query parameters (`${id}`, `:name`, `$1`, `?`) asked when a query pasted from code runs, run just the subquery or CTE under the cursor, find and replace, a command palette. [Editor](docs/en/guides/editor.md)
 - **Results:** one result tab per statement, range selection, copy in eight formats and export. [Results](docs/en/guides/results.md)
 - **Connections:** SQLite, PostgreSQL 13+, MySQL 8.0+ and MariaDB 10.6+, with TLS and a real server-side cancel. [Connections](docs/en/guides/connections.md)
 - **SSH tunnels:** reach a database through a bastion or a chain of them. [SSH tunnels](docs/en/guides/ssh-tunnels.md)
@@ -85,7 +85,7 @@ this README, so read the pages there.
 - [SSH tunnels](docs/en/guides/ssh-tunnels.md) — reach a database through a bastion host with the built-in SSH client.
 - [Transactions](docs/en/guides/transactions.md) — autocommit and manual modes, commit, rollback and closing with a transaction open.
 - [Production safety](docs/en/guides/production-safety.md) — mark connections as production and see where errors happened.
-- [Editor](docs/en/guides/editor.md) — tabs, running statements, query parameters, find and replace, command palette, session and drafts.
+- [Editor](docs/en/guides/editor.md) — tabs, running statements, query parameters, running part of a statement, find and replace, command palette, session and drafts.
 - [Autocomplete and snippets](docs/en/guides/autocomplete-snippets.md) — what is suggested and when, and snippets, built-in and your own.
 - [Results](docs/en/guides/results.md) — result tabs, selection, copy and export, filtering and searching, the value viewer.
 - [EXPLAIN](docs/en/guides/explain.md) — query plans as a tree, and `EXPLAIN ANALYZE` that rolls back.
