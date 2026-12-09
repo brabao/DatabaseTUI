@@ -1,17 +1,26 @@
 name: Release
 
-# A tag push (`v*`) builds every target, checks the tag against Cargo.toml and
-# creates a DRAFT release; a person reviews and publishes it (docs/RELEASING.md).
-# `workflow_dispatch` and pull requests that touch the release files run the
-# same build as a dry run: the archives, SHA256SUMS and notes are kept as
-# workflow artifacts and no release is created.
+# Normally started by "Tag release" (tag-release.yml) once a version bump lands
+# on main: a `workflow_dispatch` on the new tag with `publish: true` builds every
+# target, checks the tag against Cargo.toml, attests, PUBLISHES the release and
+# deploys the site. A tag pushed by hand (`v*`) builds the same way but creates
+# a DRAFT release, which a person reviews and publishes (docs/RELEASING.md).
+# `workflow_dispatch` without `publish` and pull requests that touch the release
+# files run the same build as a dry run: the archives, SHA256SUMS and notes are
+# kept as workflow artifacts and no release is created.
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      publish:
+        description: On a version tag, publish the release (and deploy the site) instead of a dry run
+        type: boolean
+        default: false
   pull_request:
     paths:
       - .github/workflows/release.yml
+      - .github/workflows/tag-release.yml
       - install.sh
       - scripts/test-install.sh
       - scripts/release-notes.sh
@@ -236,10 +245,14 @@ jobs:
             dist/SHA256SUMS
             dist/install.sh
 
-  # Only on a tag push: a DRAFT release, published by a person after review.
+  # On a version tag only: published at once when started with `publish`
+  # (tag-release.yml), a DRAFT for a person to review on a tag pushed by hand.
+  # A version with a pre-release part (1.2.0-rc.1) is marked as a pre-release.
   release:
     needs: [check-version, checksums, attest]
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: >-
+      github.ref_type == 'tag' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -253,12 +266,36 @@ jobs:
         with:
           name: release-notes
           path: notes
-      - name: Create the draft release
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          EVENT: ${{ github.event_name }}
+          VERSION: ${{ needs.check-version.outputs.version }}
+        run: |
+          set --
+          if [ "$EVENT" = push ]; then set -- "$@" --draft; fi
+          case "$VERSION" in *-*) set -- "$@" --prerelease ;; esac
+          gh release create "$TAG" "$@" --verify-tag --title "$TAG" \
+            --notes-file notes/release-notes.md \
+            dist/databasetui-*.tar.gz dist/SHA256SUMS dist/install.sh
+
+  # A release published with GITHUB_TOKEN does not start site.yml by its
+  # `release` event, so a published full release starts it here, on the tag.
+  site:
+    needs: [check-version, release]
+    if: github.event_name == 'workflow_dispatch' && !contains(needs.check-version.outputs.version, '-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Deploy the site from the tag
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG" --draft --verify-tag --title "$TAG" \
-            --notes-file notes/release-notes.md \
-            dist/databasetui-*.tar.gz dist/SHA256SUMS dist/install.sh
+          gh workflow run site.yml --ref "$TAG"
+          echo "Started the Site workflow on $TAG." >> "$GITHUB_STEP_SUMMARY"

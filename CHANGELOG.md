@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Releases: merging a pull request that bumps the version in `Cargo.toml` now tags the
+  merged commit, builds, attests and publishes the release and deploys the site, with no
+  manual step (`tag-release.yml`). A tag pushed by hand still creates a draft for review.
+
 ## [0.4.0] - 2026-12-08
 
 ### Added
