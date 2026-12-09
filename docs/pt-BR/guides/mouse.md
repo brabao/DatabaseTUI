@@ -20,7 +20,7 @@ até 400 ms na mesma célula; a roda anda 3 linhas.
 | `‹` / `›` da barra de abas | ativa a aba escondida vizinha | | | |
 | Títulos `Result` / `Saída` e abas de resultado | troca de aba | | | |
 | Arquivos / Bancos | seleciona; no `▸` / `▾` abre ou fecha | `Enter` (abre o arquivo, expande) | | rola |
-| Grade de resultado | seleciona a célula; `Shift`+clique estende | abre o valor da célula | seleciona o intervalo | rola; `Shift`+roda ou roda horizontal anda nas colunas |
+| Grade de resultado | seleciona a célula; `Shift`+clique estende; o cabeçalho de uma coluna seleciona a coluna inteira (`Shift`+clique: as colunas até ela) | abre o valor da célula | seleciona o intervalo | rola; `Shift`+roda ou roda horizontal anda nas colunas |
 | Saída | seleciona a entrada | `Enter` (vai ao erro ou reabre) | | rola |
 | Plano | seleciona o nó; no marcador recolhe ou expande | recolhe ou expande | | rola (árvore e texto bruto) |
 | Divisórias entre painéis | | volta ao tamanho padrão | redimensiona | |

@@ -3,7 +3,7 @@ title: Results
 description: Result tabs, copy and export.
 ---
 
-Every statement that returns rows gets its own result tab. This page covers result tabs, copying and exporting, the clipboard, and filtering the trees and searching the grid.
+Every statement that returns rows gets its own result tab. This page covers result tabs, selection totals, copying and exporting, the clipboard, and filtering the trees and searching the grid.
 
 ![Browsing query results](../../media/results.gif)
 
@@ -13,6 +13,29 @@ Every statement that returns rows gets its own result tab, and so does a stateme
 fails (it shows the error). A statement without rows keeps its tab (the summary) only if
 it is the last one and no other tab remains. A new run replaces all result tabs of the
 editor tab; result tabs are not saved in the session.
+
+## Selection totals
+
+Select several cells (drag, `Shift`+click or `Shift` plus the arrows, `Ctrl+A`), or a
+whole column by clicking its header (`Shift`+click on another header takes the columns in
+between; `Ctrl+Space` does the same from the keyboard), and the status bar shows, after
+the result's summary:
+
+```
+✓ 20 rows · 3 ms   Sum 210 · Avg 10.5 · Min 1 · Max 20 · Count 20
+```
+
+- Integers and `DECIMAL`/`NUMERIC` values add up exactly, so money keeps its cents; a
+  floating-point value makes the sums floating-point. A sum too large to keep exactly is
+  shown with `≈`.
+- `NULL` is skipped, and so are text, dates and other values that are not numbers:
+  `Count` is how many numbers were added up. With no number selected, only `Count`
+  shows, counting the cells that are not `NULL`.
+- The figures are written as the grid writes numbers: a dot before the decimals, no
+  thousands separator. The average keeps up to four decimals more than the data.
+- Only loaded rows count. When the selection reaches the last loaded row and the result
+  has more rows in the database, the totals end with `partial: loaded rows only`;
+  scrolling to the end loads the rest.
 
 ## Copy and export
 

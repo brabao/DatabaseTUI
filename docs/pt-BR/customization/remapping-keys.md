@@ -139,6 +139,7 @@ Os nomes, por tabela (a ordem da lista decide entre duas teclas suas):
 | `[keys.result]` | `copy_as` | Copiar como… |
 | `[keys.result]` | `export` | Exportar… |
 | `[keys.result]` | `select_all` | Selecionar tudo |
+| `[keys.result]` | `select_column` | Selecionar coluna inteira |
 | `[keys.result]` | `search` | Buscar na grade |
 | `[keys.result]` | `next_match` | Próxima ocorrência |
 | `[keys.result]` | `prev_match` | Ocorrência anterior |

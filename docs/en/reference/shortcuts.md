@@ -92,12 +92,15 @@ changes only whitespace and keyword case, as a single undo step (see [Configurat
 | `Y` | Copy as… |
 | `e` | Export… |
 | `Ctrl+A` | Select all |
+| `Ctrl+Space` | Select whole column |
 | `/` | Search the grid |
 | `n` | Next match |
 | `N` | Previous match |
 
 `Shift` plus a movement key extends the selection to a range; `Ctrl+A` selects
-everything loaded so far.
+everything loaded so far, and `Ctrl+Space` the whole columns of the selection. With
+several cells selected, the status bar shows their sum, average, minimum, maximum and
+count (see [Results](../guides/results.md#selection-totals)).
 
 ## Plan (panel focused, on a result tab that shows a plan)
 
