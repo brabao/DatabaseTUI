@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::aggregate::{AggregateCache, Aggregates};
 use crate::app::nav::{half, Nav, NavInput};
 use crate::db::types::{Column, ExecSummary, Value};
 use crate::fuzzy::fold_into;
@@ -131,6 +132,20 @@ pub struct ResultTab {
     pub search_resume: Option<SearchResume>,
     /// The plan of an explained statement, shown in place of the grid.
     pub plan: Option<Box<PlanTab>>,
+    /// The last aggregates of the grid's selection (status bar).
+    pub aggregates: AggregateCache,
+}
+
+impl ResultTab {
+    /// Sum, average, minimum, maximum and count of the grid's selection,
+    /// when it covers several loaded cells of a grid (not a plan or an
+    /// error).
+    pub fn selection_aggregates(&self) -> Option<Aggregates> {
+        if self.plan.is_some() || self.rs.error.is_some() {
+            return None;
+        }
+        self.aggregates.get(&self.rs, &self.grid.selection())
+    }
 }
 
 /// A plan shown in a result tab, with where the user is in it. The tree
@@ -772,6 +787,26 @@ impl GridState {
         }
     }
 
+    /// Selects whole columns over every loaded row (a click on a header,
+    /// `Ctrl+Space`): the columns from `from` to `to`, with the cursor on
+    /// the first row of `to` and the anchor on the last row of `from`.
+    /// Nothing happens without rows.
+    pub fn select_columns(&mut self, rs: &ResultSet, from: usize, to: usize) {
+        let (rows, cols) = (rs.rows.len(), rs.columns.len());
+        if rows == 0 || cols == 0 {
+            return;
+        }
+        self.anchor = Some((rows - 1, from.min(cols - 1)));
+        self.row = 0;
+        self.col = to.min(cols - 1);
+    }
+
+    /// The columns the selection covers, as `select_columns` wants them:
+    /// the anchor's column (or the cursor's) and the cursor's.
+    pub fn selected_columns(&self) -> (usize, usize) {
+        (self.anchor.map_or(self.col, |a| a.1), self.col)
+    }
+
     /// Applies a navigation move; `page` is the number of visible rows.
     /// `Home`/`End` go to the first/last column, `Top` to the first cell and
     /// `Bottom` to the last loaded cell (asking for more rows when the
@@ -1406,6 +1441,43 @@ mod tests {
         let empty = ResultSet::new(vec![col("a")]);
         let mut st = GridState::default();
         st.select_all(&empty);
+        assert_eq!(st.anchor, None);
+    }
+
+    #[test]
+    fn select_columns_covers_every_loaded_row() {
+        let rs = grid_3x3();
+        let mut st = GridState {
+            row: 1,
+            col: 1,
+            ..Default::default()
+        };
+        let (from, to) = st.selected_columns();
+        st.select_columns(&rs, from, to);
+        assert_eq!(
+            st.selection(),
+            CellRange {
+                rows: 0..=2,
+                cols: 1..=1
+            }
+        );
+        assert_eq!((st.row, st.col), (0, 1));
+        // Extending to another column keeps the first one.
+        let (from, _) = st.selected_columns();
+        st.select_columns(&rs, from, 2);
+        assert_eq!(
+            st.selection(),
+            CellRange {
+                rows: 0..=2,
+                cols: 1..=2
+            }
+        );
+        // Out of range columns are clamped; no rows, nothing happens.
+        st.select_columns(&rs, 9, 9);
+        assert_eq!(st.selection().cols, 2..=2);
+        let empty = ResultSet::new(vec![col("a")]);
+        let mut st = GridState::default();
+        st.select_columns(&empty, 0, 0);
         assert_eq!(st.anchor, None);
     }
 
