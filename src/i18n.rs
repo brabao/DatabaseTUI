@@ -957,6 +957,14 @@ pub enum Msg {
     SshPromptFieldsHint,
     /// Title of the query parameters dialog.
     ParamsTitle,
+    /// Title of the dialog that asks which part of a statement to run.
+    RunPartTitle,
+    /// Its title when the run is an EXPLAIN.
+    RunPartExplainTitle,
+    /// Its title when the run is an EXPLAIN ANALYZE.
+    RunPartAnalyzeTitle,
+    /// Its hint.
+    RunPartHint,
     /// The parameters dialog's note: values go in as typed.
     ParamsNote,
     /// Key hint of the parameters dialog with one field.
@@ -2692,6 +2700,12 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SshPromptFieldsHint) => "Enter envia · Tab muda de campo · Esc desiste",
         (Locale::En, Msg::ParamsTitle) => "Parameters",
         (Locale::PtBr, Msg::ParamsTitle) => "Parâmetros",
+        (Locale::En, Msg::RunPartTitle) => "Run",
+        (Locale::PtBr, Msg::RunPartTitle) => "Executar",
+        (Locale::En | Locale::PtBr, Msg::RunPartExplainTitle) => "Explain",
+        (Locale::En | Locale::PtBr, Msg::RunPartAnalyzeTitle) => "Explain Analyze",
+        (Locale::En, Msg::RunPartHint) => "↑↓ choose the part · Enter runs · Esc cancels",
+        (Locale::PtBr, Msg::RunPartHint) => "↑↓ escolhe a parte · Enter executa · Esc cancela",
         (Locale::En, Msg::ParamsNote) => "Values go in as typed: quote strings ('abc').",
         (Locale::PtBr, Msg::ParamsNote) => "O valor entra como digitado: strings com aspas ('abc').",
         (Locale::En, Msg::ParamsHint) => "Enter run · Esc cancel",

@@ -1507,6 +1507,8 @@ impl App {
                 self.set_status(tr(Msg::RunCancelledByUser), MessageLevel::Warning);
             }
             ModalOutcome::RunWithParams => self.run_with_params(),
+            // The run flow takes it in the next change.
+            ModalOutcome::RunPart => self.modal = None,
             ModalOutcome::Close if matches!(self.modal, Some(Modal::AiConfirm { .. })) => {
                 self.ai_confirm_answered(false);
             }
