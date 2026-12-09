@@ -667,6 +667,14 @@ impl App {
         }
     }
 
+    /// Result: selects the whole columns of the selection (`Ctrl+Space`).
+    pub(super) fn select_column(&mut self) {
+        if let Some(t) = self.tabs.active_mut().results.active_mut() {
+            let (from, to) = t.grid.selected_columns();
+            t.grid.select_columns(&t.rs, from, to);
+        }
+    }
+
     /// Result: shows the previous result tab.
     pub(super) fn prev_result_tab(&mut self) {
         self.tabs.active_mut().results.prev();
@@ -1370,6 +1378,7 @@ fn statement_event(
                 if let Some(t) = tab.results.current_mut() {
                     t.rs = ResultSet::new(columns);
                     t.grid = Default::default();
+                    t.aggregates = Default::default();
                 }
             }
             (Vec::new(), None)
