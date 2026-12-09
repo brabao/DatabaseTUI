@@ -746,6 +746,7 @@ impl App {
                         crate::ui::modal::Modal::Palette(_)
                             | crate::ui::modal::Modal::ConnectionPicker { .. }
                             | crate::ui::modal::Modal::DatabasePicker { .. }
+                            | crate::ui::modal::Modal::RunPart(_)
                             | crate::ui::modal::Modal::Help { .. }
                             | crate::ui::modal::Modal::TextView(_)
                     )

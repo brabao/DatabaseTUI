@@ -23,7 +23,7 @@ pub fn parts_at(sql: &str, cursor: usize, dialect: Dialect) -> Vec<Part> {
     let trimmed = (sql.len() - sql.trim_start().len())..sql.trim_end().len();
     let mut found: Vec<Group> = groups(sql, &tokens)
         .into_iter()
-        .filter(|g| g.region.start <= cursor && cursor <= g.region.end)
+        .filter(|g| g.region.start <= cursor && cursor < g.region.end)
         .filter(|g| g.cte.is_some() || g.query)
         .filter(|g| g.outer != trimmed)
         .collect();
@@ -39,8 +39,9 @@ pub fn parts_at(sql: &str, cursor: usize, dialect: Dialect) -> Vec<Part> {
 
 /// A closed `( … )` group of a statement.
 struct Group {
-    /// From the `(` (a CTE: from its name) to right after the `)`: where
-    /// the cursor picks the group.
+    /// From the `(` (a CTE: from its name) to right after the `)`: the
+    /// cursor picks the group from on its first char to on the `)` (right
+    /// after it is outside, so a query typed up to its last `)` runs whole).
     region: Range<usize>,
     /// From the `(` to right after the `)`.
     outer: Range<usize>,
@@ -292,7 +293,11 @@ mod tests {
     #[test]
     fn cursor_on_parens() {
         assert_eq!(texts("select * from |(select 1) x"), [plain("select 1")]);
-        assert_eq!(texts("select * from (select 1)| x"), [plain("select 1")]);
+        assert_eq!(texts("select * from (select 1|) x"), [plain("select 1")]);
+        // Right after the `)` is outside: a query typed up to its last `)`
+        // runs whole.
+        assert_eq!(texts("select * from (select 1)| x"), []);
+        assert_eq!(texts("select 1 where 1 in (select 1)|"), []);
         assert_eq!(texts("select * from (select 1) |x"), []);
     }
 

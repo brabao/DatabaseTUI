@@ -315,6 +315,11 @@ pub struct EditorTab {
     /// (after a password) does not ask for them again (for the same
     /// statements).
     pub run_params: Option<crate::sql::params::BoundParams>,
+    /// The part of the statement (text and byte offset) the last run sent
+    /// ran, when one was chosen in the
+    /// [`Modal::RunPart`](crate::ui::modal::Modal::RunPart): a run that
+    /// waited for a password runs it again.
+    pub run_part: Option<(String, usize)>,
     /// The database the session reported it is in (`Connected`,
     /// `DatabaseChanged`), which `database` may leave unnamed (`None`).
     pub session_database: Option<String>,
@@ -406,6 +411,7 @@ impl EditorTab {
             chosen_mode: None,
             confirmed_run: None,
             run_params: None,
+            run_part: None,
             session_database: None,
             use_pending: None,
             ddl_pending: false,

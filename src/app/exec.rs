@@ -10,6 +10,7 @@ use super::nav::NavInput;
 use super::tabs::{EditorTab, Outcome, PendingRun};
 use super::{App, Control, PendingConnect};
 use crate::config::connections::ConnectionConfig;
+use crate::config::settings::InsideStatement;
 use crate::db::types::{DriverKind, Product, ServerVersion, StatementKind, TxState};
 use crate::db::worker::{
     spawn_session, RunKind, SessionCommand, SessionEvent, SessionId, SessionSpec, TxOp, PAGE_SIZE,
@@ -21,32 +22,88 @@ use crate::output::{EntryUpdate, NewEntry, RunSource, RunStatus};
 use crate::result::{GridOutcome, ResultSet};
 use crate::sql::params::{BoundParams, Origin, RunParams};
 use crate::sql::safety::{destructive, DestructiveReason};
-use crate::sql::{is_explain, split_statements, Dialect};
+use crate::sql::{is_explain, parts_at, split_statements, Dialect};
 use crate::ssh::ConnectStage;
-use crate::ui::modal::statement_start;
+use crate::ui::modal::{statement_start, RunPartItem, RunPartState};
 use crate::ui::result_panel::page_height;
 use crate::ui::statusbar::MessageLevel;
 
-/// Statements to run for the active editor state: the selection (vim's
-/// visual one included, see [`EditorTab::run_selection`]) split into
-/// statements, or the statement under the cursor (found with the tab's
-/// token cache, synced here). Each comes with its byte offset in the
-/// buffer's text (for a selection, where the selection starts plus the
-/// statement's offset in it).
-fn statements_to_run(tab: &mut EditorTab, dialect: Dialect) -> Vec<(String, usize)> {
-    match tab.run_selection() {
-        Some((sel, start)) => split_statements(&sel, dialect)
-            .into_iter()
-            .map(|r| (sel[r.clone()].to_string(), start + r.start))
-            .collect(),
-        None => {
-            tab.sync_tokens(dialect);
-            let buf = &tab.buffer;
-            tab.tokens
-                .statement_at(buf, buf.byte_offset(buf.cursor()))
-                .map(|r| vec![(buf.slice_bytes(r.clone()), r.start)])
-                .unwrap_or_default()
+/// A part of a statement chosen in the
+/// [`Modal::RunPart`](crate::ui::modal::Modal::RunPart): its text and its
+/// byte offset in the buffer.
+pub(super) type ChosenPart = (String, usize);
+
+/// What the Run does with the active editor state.
+#[derive(Debug)]
+enum ToRun {
+    /// Runs these statements, each with its byte offset in the buffer.
+    Run(Vec<(String, usize)>),
+    /// Asks which of these parts of the statement under the cursor runs
+    /// (innermost first; the last is the whole statement).
+    Ask(Vec<RunPartItem>),
+}
+
+/// Statements to run for the active editor state: `part` while the buffer
+/// still holds its text at its offset; else the selection (vim's visual
+/// one included, see [`EditorTab::run_selection`]) split into statements;
+/// else the statement under the cursor (found with the tab's token cache,
+/// synced here) or, with the cursor inside a subquery or a CTE body, the
+/// part `mode` picks, or the question which. Each comes with its byte
+/// offset in the buffer's text (for a selection, where the selection
+/// starts plus the statement's offset in it).
+fn statements_to_run(
+    tab: &mut EditorTab,
+    dialect: Dialect,
+    mode: InsideStatement,
+    part: Option<&ChosenPart>,
+) -> ToRun {
+    if let Some((sql, offset)) = part {
+        if tab
+            .buffer
+            .slice_bytes(*offset..offset.saturating_add(sql.len()))
+            == *sql
+        {
+            return ToRun::Run(vec![(sql.clone(), *offset)]);
         }
+    }
+    if let Some((sel, start)) = tab.run_selection() {
+        return ToRun::Run(
+            split_statements(&sel, dialect)
+                .into_iter()
+                .map(|r| (sel[r.clone()].to_string(), start + r.start))
+                .collect(),
+        );
+    }
+    tab.sync_tokens(dialect);
+    let buf = &tab.buffer;
+    let cursor = buf.byte_offset(buf.cursor());
+    let Some(r) = tab.tokens.statement_at(buf, cursor) else {
+        return ToRun::Run(Vec::new());
+    };
+    let stmt = buf.slice_bytes(r.clone());
+    if mode == InsideStatement::Largest {
+        return ToRun::Run(vec![(stmt, r.start)]);
+    }
+    let parts = parts_at(&stmt, cursor.saturating_sub(r.start), dialect);
+    match (parts.first(), mode) {
+        (None, _) => ToRun::Run(vec![(stmt, r.start)]),
+        (Some(p), InsideStatement::Smallest) => ToRun::Run(vec![(
+            stmt[p.range.clone()].to_string(),
+            r.start + p.range.start,
+        )]),
+        _ => ToRun::Ask(
+            parts
+                .iter()
+                .map(|p| {
+                    RunPartItem::new(
+                        &stmt[p.range.clone()],
+                        r.start + p.range.start,
+                        p.cte.as_deref(),
+                    )
+                })
+                .chain(std::iter::once(RunPartItem::new(&stmt, r.start, None)))
+                .collect(),
+        ),
     }
 }
 
@@ -101,6 +158,10 @@ pub(super) struct RunConsent {
     /// The values typed in the [`Modal::Params`](crate::ui::modal::Modal::Params)
     /// for the parameters of a run of exactly its statements.
     pub params: Option<BoundParams>,
+    /// The part of the statement chosen in the
+    /// [`Modal::RunPart`](crate::ui::modal::Modal::RunPart): the run runs
+    /// it, while the buffer still holds it, without asking again.
+    pub part: Option<ChosenPart>,
 }
 
 impl RunConsent {
@@ -111,6 +172,7 @@ impl RunConsent {
         confirmed: Option<Vec<String>>,
         aborting_tx: bool,
         params: Option<BoundParams>,
+        part: Option<ChosenPart>,
     ) -> RunConsent {
         match kind {
             RunKind::Query => RunConsent {
@@ -118,12 +180,14 @@ impl RunConsent {
                 analyze: None,
                 aborting_tx,
                 params,
+                part,
             },
             RunKind::Explain { .. } => RunConsent {
                 destructive: None,
                 analyze: confirmed,
                 aborting_tx,
                 params,
+                part,
             },
         }
     }
@@ -193,7 +257,23 @@ impl App {
             return;
         };
         let dialect = self.dialect_of(self.tabs.active().id);
-        let located = statements_to_run(self.tabs.active_mut(), dialect);
+        let part = consent.part.take();
+        let mode = self.execution.inside_statement;
+        let located = match statements_to_run(self.tabs.active_mut(), dialect, mode, part.as_ref())
+        {
+            ToRun::Run(located) => located,
+            ToRun::Ask(items) => {
+                self.modal = Some(super::Modal::RunPart(RunPartState {
+                    tab: self.tabs.active().id,
+                    kind,
+                    items,
+                    selected: 0,
+                }));
+                return;
+            }
+        };
+        // Only a part that still holds goes on with the run.
+        let part = part.filter(|p| located.len() == 1 && located[0] == *p);
         let statements: Vec<String> = located.iter().map(|(sql, _)| sql.clone()).collect();
         if statements.is_empty() {
             self.set_status(tr(Msg::NoStatement), MessageLevel::Warning);
@@ -205,6 +285,10 @@ impl App {
         let Some((located, origins, params)) =
             self.fill_params(&cfg, dialect, kind, located, statements, params)
         else {
+            // The values come back with the part to run.
+            if let Some(super::Modal::Params(st)) = self.modal.as_mut() {
+                st.part = part;
+            }
             return;
         };
         let statements: Vec<String> = located.iter().map(|(sql, _)| sql.clone()).collect();
@@ -228,6 +312,7 @@ impl App {
             };
             if asked {
                 self.confirming_params = params;
+                self.confirming_part = part;
                 return;
             }
         }
@@ -252,6 +337,7 @@ impl App {
                     kind,
                     confirmed,
                     params,
+                    part,
                 },
             });
             return;
@@ -300,6 +386,7 @@ impl App {
         // A drain goes on: the new run waits behind it.
         tab.confirmed_run = confirmed;
         tab.run_params = params;
+        tab.run_part = part;
         tab.fetching = false;
         // The new run's results replace every result tab.
         tab.results.clear();
@@ -368,6 +455,7 @@ impl App {
                 statements,
                 fields,
                 focus: 0,
+                part: None,
             }));
             return None;
         };
@@ -398,6 +486,26 @@ impl App {
         };
         let consent = RunConsent {
             params: Some(params),
+            part: st.part,
+            ..RunConsent::default()
+        };
+        self.run_active(consent, st.kind);
+    }
+
+    /// The [`Modal::RunPart`](crate::ui::modal::Modal::RunPart) chose a
+    /// part: runs it, when its tab is still the active one.
+    pub(super) fn run_part(&mut self) {
+        let Some(super::Modal::RunPart(st)) = self.modal.take() else {
+            return;
+        };
+        if self.tabs.active().id != st.tab {
+            return;
+        }
+        let Some(item) = st.items.into_iter().nth(st.selected) else {
+            return;
+        };
+        let consent = RunConsent {
+            part: Some((item.sql, item.offset)),
             ..RunConsent::default()
         };
         self.run_active(consent, st.kind);
@@ -1562,6 +1670,14 @@ mod tests {
         );
     }
 
+    /// The statements `statements_to_run` runs, when it does not ask.
+    fn run_of(tab: &mut EditorTab, mode: InsideStatement) -> Vec<(String, usize)> {
+        match statements_to_run(tab, Dialect::Sqlite, mode, None) {
+            ToRun::Run(v) => v,
+            ToRun::Ask(items) => panic!("asks: {items:?}"),
+        }
+    }
+
     #[test]
     fn selection_offsets() {
         use crate::editor::Pos;
@@ -1572,20 +1688,58 @@ mod tests {
         tab.buffer.set_cursor(Pos { line: 0, col: 10 });
         tab.buffer.extend_selection_to(Pos { line: 0, col: 18 });
         assert_eq!(
-            statements_to_run(tab, Dialect::Sqlite),
+            run_of(tab, InsideStatement::Ask),
             [("select 2".to_string(), 10)]
         );
         tab.buffer.select_all();
         assert_eq!(
-            statements_to_run(tab, Dialect::Sqlite),
+            run_of(tab, InsideStatement::Ask),
             [("select 1".to_string(), 0), ("select 2".to_string(), 10)]
         );
         // Under the cursor: the statement's own offset.
         tab.buffer.set_cursor(Pos { line: 0, col: 12 });
         assert_eq!(
-            statements_to_run(tab, Dialect::Sqlite),
+            run_of(tab, InsideStatement::Ask),
             [("select 2".to_string(), 10)]
         );
+    }
+
+    #[test]
+    fn parts_by_mode() {
+        use crate::editor::Pos;
+        let stmt = "select * from (select 1) x";
+        let mut tabs = Tabs::new();
+        tabs.open_console_with(&format!("select 0;\n{stmt}"));
+        let tab = tabs.active_mut();
+        // On the `1`, 10 bytes into the text plus 22 into the statement.
+        tab.buffer.set_cursor(Pos { line: 1, col: 22 });
+        match statements_to_run(tab, Dialect::Sqlite, InsideStatement::Ask, None) {
+            ToRun::Ask(items) => {
+                let got: Vec<_> = items.iter().map(|i| (i.sql.as_str(), i.offset)).collect();
+                assert_eq!(got, [("select 1", 25), (stmt, 10)]);
+            }
+            ToRun::Run(v) => panic!("runs {v:?}"),
+        }
+        assert_eq!(
+            run_of(tab, InsideStatement::Smallest),
+            [("select 1".to_string(), 25)]
+        );
+        assert_eq!(
+            run_of(tab, InsideStatement::Largest),
+            [(stmt.to_string(), 10)]
+        );
+        // A part chosen earlier runs while the text still holds it.
+        let part = ("select 1".to_string(), 25);
+        assert!(matches!(
+            statements_to_run(tab, Dialect::Sqlite, InsideStatement::Ask, Some(&part)),
+            ToRun::Run(v) if v == [part.clone()]
+        ));
+        // Not once it changed: the run starts over.
+        let stale = ("select 2".to_string(), 25);
+        assert!(matches!(
+            statements_to_run(tab, Dialect::Sqlite, InsideStatement::Ask, Some(&stale)),
+            ToRun::Ask(_)
+        ));
     }
 
     #[test]
