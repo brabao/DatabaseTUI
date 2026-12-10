@@ -163,15 +163,23 @@ async function checkHero(browser, url, locale, say) {
 
     // The rotation: TUI for a while, then the CLI; the hidden panels do not load or play.
     attempt('rotation', async () => {
-      const { context, page } = await open();
+      // Timed from before the page is requested: the rotation starts when the script runs,
+      // which can be well before `load` on a busy machine, so a slow page only makes the
+      // measured hold longer, never shorter.
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const page = await context.newPage();
+      page.setDefaultTimeout(5000);
+      const asked = Date.now();
+      await page.goto(url, { waitUntil: 'load' });
       const hidden = await page.$$eval('.hero [role=tabpanel][hidden] video', (list) =>
         list.map((v) => ({ paused: v.paused, preload: v.getAttribute('preload') })),
       );
       if (hidden.length !== 2) say(`opening: ${hidden.length} hidden panel video(s) at load, expected 2`);
       for (const v of hidden) if (!v.paused || v.preload !== 'none') say(`opening: a hidden panel's video is ${v.paused ? '' : 'playing, '}preload="${v.preload}"`);
-      await page.waitForTimeout(4000);
-      shows(await heroState(page), 'tui', 'after 4 s');
       try {
+        await page.waitForFunction(([p]) => document.querySelector('.hero-phrase .now')?.textContent.trim() !== p, [tagline], { timeout: 12000, polling: 50 });
+        const held = Date.now() - asked;
+        if (held < 4800) say(`opening: the TUI phrase starts to change after ${held} ms, before its 5 s hold`);
         await page.waitForFunction((p) => document.querySelector('.hero-phrase .now')?.textContent.trim() === p, phraseOf(locale, 'cli'), { timeout: 6000 });
       } catch {
         // reported below
@@ -180,7 +188,6 @@ async function checkHero(browser, url, locale, say) {
       await context.close();
     }),
 
-    // A click on MCP: it shows at once, and stays.
     attempt('click', async () => {
       const { context, page } = await open();
       await page.click('.hero [role=tab][data-mode=mcp]');
