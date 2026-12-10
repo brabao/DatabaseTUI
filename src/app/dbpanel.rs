@@ -848,6 +848,7 @@ impl App {
             self.drop_connection_state(&id);
         }
         self.tree.set_connections(&self.store.connections);
+        self.tree.reveal_conn(&id);
         let persisted = self.persist_connections();
         if persisted {
             self.set_status(

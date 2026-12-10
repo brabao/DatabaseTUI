@@ -51,7 +51,7 @@ Exit codes:
 Examples:
   databasetui connections
   databasetui describe -c sales public.orders
-  databasetui query -c \"Sete Lagoas\" --group Gestcom \"select count(*) from invoices\"
+  databasetui query -c production --group Acme \"select count(*) from invoices\"
   databasetui query -c sales \"select id, total from orders order by id desc\" --limit 20
 ";
 
