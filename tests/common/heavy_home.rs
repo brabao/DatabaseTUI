@@ -140,6 +140,7 @@ fn write_connections(dir: &Path, paths: &AppPaths) {
         store.upsert(ConnectionConfig {
             id: conn_id(i),
             name: format!("database {i:03}"),
+            group: None,
             kind: DriverKind::Sqlite,
             production: i % 17 == 0,
             transactions: TxDefault::Default,

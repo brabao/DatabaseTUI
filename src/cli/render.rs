@@ -644,6 +644,7 @@ mod tests {
             ConnectionConfig {
                 id: "c1".into(),
                 name: "sales".into(),
+                group: None,
                 kind: DriverKind::Postgres,
                 production: true,
                 transactions: TxDefault::Default,
@@ -668,6 +669,7 @@ mod tests {
             ConnectionConfig {
                 id: "c2".into(),
                 name: "demo".into(),
+                group: None,
                 kind: DriverKind::Sqlite,
                 production: false,
                 transactions: TxDefault::Default,

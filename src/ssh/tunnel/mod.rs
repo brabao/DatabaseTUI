@@ -1027,6 +1027,7 @@ mod tests {
         ConnectionConfig {
             id: host.into(),
             name: host.into(),
+            group: None,
             kind: DriverKind::Postgres,
             production: false,
             transactions: TxDefault::Default,

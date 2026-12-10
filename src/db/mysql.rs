@@ -1804,6 +1804,7 @@ mod tests {
             config: ConnectionConfig {
                 id: "my".into(),
                 name: "my".into(),
+                group: None,
                 kind: DriverKind::Mysql,
                 production: false,
                 transactions: TxDefault::Default,

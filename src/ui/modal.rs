@@ -2984,6 +2984,7 @@ mod tests {
         let c = ConnectionConfig {
             id: "keep".into(),
             name: "n".into(),
+            group: None,
             kind: DriverKind::Sqlite,
             production: false,
             transactions: TxDefault::Default,
@@ -3000,6 +3001,7 @@ mod tests {
         ConnectionConfig {
             id: "pg1".into(),
             name: "app".into(),
+            group: None,
             kind: DriverKind::Postgres,
             production: true,
             transactions,
@@ -3060,6 +3062,7 @@ mod tests {
             ..ConnectionConfig {
                 id: "s".into(),
                 name: "n".into(),
+                group: None,
                 kind: DriverKind::Sqlite,
                 production: false,
                 transactions: TxDefault::Default,
@@ -3697,6 +3700,7 @@ mod tests {
             .map(|i| ConnectionConfig {
                 id: format!("id{i}"),
                 name: format!("conn-{i:02}"),
+                group: None,
                 kind: DriverKind::Sqlite,
                 production: false,
                 transactions: TxDefault::Default,

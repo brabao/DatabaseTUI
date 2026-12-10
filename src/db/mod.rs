@@ -671,6 +671,7 @@ mod tests {
         ConnectionConfig {
             id: "pg".into(),
             name: "pg".into(),
+            group: None,
             kind: DriverKind::Postgres,
             production: false,
             transactions: TxDefault::Default,

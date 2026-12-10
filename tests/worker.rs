@@ -43,6 +43,7 @@ fn cfg(path: PathBuf) -> ConnectionConfig {
     ConnectionConfig {
         id: "t".into(),
         name: "t".into(),
+        group: None,
         kind: DriverKind::Sqlite,
         production: false,
         transactions: TxDefault::Default,
@@ -142,6 +143,7 @@ fn tunnel_stages_come_before_connected() {
     let cfg = ConnectionConfig {
         id: "tunneled".into(),
         name: "tunneled".into(),
+        group: None,
         kind: DriverKind::Postgres,
         production: false,
         transactions: TxDefault::Default,
@@ -2255,6 +2257,7 @@ fn fake_cfg(kind: DriverKind, host: &str) -> ConnectionConfig {
     ConnectionConfig {
         id: host.into(),
         name: host.into(),
+        group: None,
         kind,
         production: false,
         transactions: TxDefault::Default,
