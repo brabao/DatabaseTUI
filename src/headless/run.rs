@@ -11,7 +11,8 @@ use super::access::Plan;
 use super::target::Target;
 use super::{CliError, ErrorCode};
 use crate::db::types::{
-    Column, ExecSummary, ForeignKey, SchemaInfo, SinkMsg, TableDetail, TableInfo, TxMode, Value,
+    Column, DriverKind, ExecSummary, ForeignKey, SchemaInfo, SinkMsg, TableDetail, TableInfo,
+    TxMode, Value,
 };
 use crate::db::{open_session, ConnectContext, DbError, Release, Session};
 
@@ -80,7 +81,8 @@ pub async fn connect(
         })
 }
 
-/// Runs one statement accepted by [`super::access::decide`].
+/// Runs one statement accepted by [`super::access::decide`] in a session
+/// of its own.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_query(
     target: &Target,
@@ -100,6 +102,33 @@ pub async fn run_query(
         _ = &mut interrupt => return Err(Stop::Interrupted.error()),
         s = connect(target, database, ctx, remaining, read_only) => s?,
     };
+    execute_on(
+        session.as_mut(),
+        target.cfg.kind,
+        sql,
+        plan,
+        limit,
+        deadline,
+        interrupt,
+    )
+    .await
+}
+
+/// Runs one statement accepted by [`super::access::decide`] in `session`,
+/// which is read-only for [`Plan::ReadOnly`] (it may have run statements
+/// before). A write runs in its own transaction: committed when it
+/// succeeds, rolled back otherwise.
+pub async fn execute_on(
+    session: &mut dyn Session,
+    kind: DriverKind,
+    sql: &str,
+    plan: Plan,
+    limit: Option<usize>,
+    deadline: Instant,
+    interrupt: impl Future<Output = ()>,
+) -> Result<QueryOutcome, CliError> {
+    tokio::pin!(interrupt);
+    let read_only = plan == Plan::ReadOnly;
     if let Plan::Write { .. } = plan {
         session
             .set_tx_mode(TxMode::Manual)
@@ -152,7 +181,7 @@ pub async fn run_query(
                     break match res {
                     Ok(summary) => Ok(summary),
                     Err(DbError::Cancelled) if truncated => Ok(ExecSummary {
-                        kind: crate::sql::classify(sql, crate::sql::Dialect::for_kind(target.cfg.kind)),
+                        kind: crate::sql::classify(sql, crate::sql::Dialect::for_kind(kind)),
                         rows_affected: None,
                         extra_results: 0,
                     }),
@@ -360,6 +389,29 @@ mod tests {
 
     fn never() -> std::future::Pending<()> {
         std::future::pending()
+    }
+
+    #[tokio::test]
+    async fn execute_on_reuses_a_session() {
+        let d = tempfile::tempdir().unwrap();
+        let t = target(&setup(d.path()).await);
+        let mut s = connect(&t, None, &ctx(), Duration::from_secs(30), true)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let o = execute_on(
+                s.as_mut(),
+                t.cfg.kind,
+                "select count(*) from t",
+                Plan::ReadOnly,
+                None,
+                later(),
+                never(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(o.rows, vec![vec![Value::Int(5)]]);
+        }
     }
 
     #[tokio::test]

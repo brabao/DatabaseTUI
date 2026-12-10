@@ -88,6 +88,7 @@ fn row_text(e: &HistoryEntry, width: u16, now: Timestamp, tz: &TimeZone) -> Stri
         RunSource::User => one_line(&e.sql),
         RunSource::Agent => format!("[{}] {}", tr(Msg::OutputAgentMark), one_line(&e.sql)),
         RunSource::Cli => format!("[{}] {}", tr(Msg::OutputCliMark), one_line(&e.sql)),
+        RunSource::Mcp => format!("[{}] {}", tr(Msg::OutputMcpMark), one_line(&e.sql)),
     };
     let sql = fit(&sql_text, sql_w.min(u16::MAX as usize) as u16);
     let tail_budget = width.saturating_sub(head + sql_w + 2);
@@ -363,6 +364,31 @@ mod tests {
             .map(|(x, y)| buf[(x, y)].symbol().to_string())
             .collect();
         assert!(screen.contains("[CLI] select 1"), "{screen}");
+    }
+
+    #[test]
+    fn mcp_entry_is_marked() {
+        init(Locale::PtBr);
+        let mut e = entry("db", "select 1");
+        e.source = RunSource::Mcp;
+        let mut st = OutputPanelState::new(10);
+        st.push_front(e);
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 80, 3);
+        let mut buf = Buffer::empty(area);
+        OutputPanel {
+            state: &st,
+            focused: false,
+            theme: &theme,
+            hits: None,
+            show_state: false,
+        }
+        .render(area, &mut buf);
+        let screen: String = (0..area.height)
+            .flat_map(|y| (0..area.width).map(move |x| (x, y)))
+            .map(|(x, y)| buf[(x, y)].symbol().to_string())
+            .collect();
+        assert!(screen.contains("[MCP] select 1"), "{screen}");
     }
 
     #[test]

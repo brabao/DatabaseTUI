@@ -118,6 +118,8 @@ pub enum RunSource {
     Agent,
     /// The `databasetui query` command line.
     Cli,
+    /// The `databasetui mcp` server.
+    Mcp,
 }
 
 impl RunSource {
@@ -127,6 +129,7 @@ impl RunSource {
             RunSource::User => "user",
             RunSource::Agent => "agent",
             RunSource::Cli => "cli",
+            RunSource::Mcp => "mcp",
         }
     }
 
@@ -136,6 +139,7 @@ impl RunSource {
         match s {
             "agent" => RunSource::Agent,
             "cli" => RunSource::Cli,
+            "mcp" => RunSource::Mcp,
             _ => RunSource::User,
         }
     }
@@ -780,6 +784,12 @@ mod tests {
         assert_eq!(RunSource::Cli.as_str(), "cli");
         assert_eq!(RunSource::parse("cli"), RunSource::Cli);
         assert_eq!(RunSource::parse("agent"), RunSource::Agent);
+    }
+
+    #[test]
+    fn mcp_source_round_trips() {
+        assert_eq!(RunSource::Mcp.as_str(), "mcp");
+        assert_eq!(RunSource::parse("mcp"), RunSource::Mcp);
     }
 
     #[tokio::test]
