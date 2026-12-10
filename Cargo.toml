@@ -73,7 +73,7 @@ futures-util = { version = "0.3", default-features = false }
 unicode-segmentation = "1.13"
 unicode-width = "0.2"
 # OSC 52 payloads. Same version sqlx pulls, so Cargo.lock keeps one base64.
-base64 = "0.22"
+base64 = "0.23"
 # System clipboard (X11 by default on Linux, plus Wayland data-control).
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 # Editor find and replace (literal patterns are escaped into a regex).
