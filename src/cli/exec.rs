@@ -290,7 +290,7 @@ pub(crate) fn resolve_secret(
 }
 
 /// Adds what to do to errors the CLI user can act on.
-pub(crate) fn explain(e: CliError, target: &Target, names: &[String]) -> CliError {
+fn explain(e: CliError, target: &Target, names: &[String]) -> CliError {
     match e.code {
         ErrorCode::PasswordRequired => password::missing(target, names),
         ErrorCode::Connection if target.ad_hoc && e.hint.is_none() => e.with_hint(format!(

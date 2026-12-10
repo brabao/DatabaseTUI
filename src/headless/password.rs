@@ -90,6 +90,23 @@ pub fn missing(target: &Target, saved_names: &[String]) -> CliError {
     CliError::new(ErrorCode::PasswordRequired, message).with_hint(hint)
 }
 
+/// [`missing`] for the MCP server, which has no standard input to read a
+/// password from.
+pub fn missing_for_mcp(target: &Target, saved_names: &[String]) -> CliError {
+    let message = format!("Connection '{}' needs a password.", target.cfg.name);
+    let hint = match variable(target, saved_names) {
+        Ok(var) => format!(
+            "Set {var} in the env of this MCP server's configuration, or save the password \
+             in the TUI (OS keyring)."
+        ),
+        Err(var) => format!(
+            "Two connections share {var}: rename one of the connections, or save the password \
+             in the TUI (OS keyring)."
+        ),
+    };
+    CliError::new(ErrorCode::PasswordRequired, message).with_hint(hint)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,5 +223,18 @@ mod tests {
         let e = resolve(&t, &names, None, &env).unwrap_err();
         assert_eq!(e.code, ErrorCode::PasswordRequired);
         assert!(e.hint.unwrap().contains("rename one of the connections"));
+    }
+
+    #[test]
+    fn missing_for_mcp_names_the_variable_only() {
+        let t = target("Vendas Prod", PasswordMode::Ask, false);
+        let e = missing_for_mcp(&t, &["Vendas Prod".into()]);
+        assert_eq!(e.code, ErrorCode::PasswordRequired);
+        let hint = e.hint.unwrap();
+        assert!(hint.contains("DATABASETUI_PASSWORD_VENDAS_PROD"), "{hint}");
+        assert!(hint.contains("MCP"), "{hint}");
+        assert!(!hint.contains("--password-stdin"), "{hint}");
+        let e = missing_for_mcp(&t, &["Vendas Prod".into(), "vendas-prod".into()]);
+        assert!(e.hint.unwrap().contains("rename"));
     }
 }
