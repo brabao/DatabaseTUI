@@ -26,6 +26,7 @@ The client is generic on purpose: it imitates no real product. Standard library 
 
 import json
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -45,9 +46,28 @@ def pick(value, path):
     return value
 
 
+def shown(value):
+    """A value as the agent would write it: a whole float without its `.0`."""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
 def fill(text, captures):
     """`text` with each `{{name}}` replaced by `captures[name]` (KeyError when missing)."""
-    return re.sub(r"\{\{(\w+)\}\}", lambda m: str(captures[m.group(1)]), text)
+    return re.sub(r"\{\{(\w+)\}\}", lambda m: shown(captures[m.group(1)]), text)
+
+
+def wrap(text, width):
+    """`text` in lines of at most `width` characters, broken at spaces (a longer word
+    stands alone on its line)."""
+    lines = []
+    for word in text.split():
+        if lines and len(lines[-1]) + 1 + len(word) <= width:
+            lines[-1] += " " + word
+        else:
+            lines.append(word)
+    return lines
 
 
 def summary(tool, result):
@@ -175,7 +195,9 @@ def run(steps, command, stdin, out, env=None, pace=0.0):
                 where = f" {s.dim}connection: {json.dumps(connection)}{s.reset}" if connection else ""
                 write(f"{s.magenta}●{s.reset} databasetui.{s.cyan}{tool}{s.reset}{where}")
                 if "sql" in args:
-                    write(f"  {s.dim}│ {args['sql']}{s.reset}")
+                    width = shutil.get_terminal_size((100, 24)).columns - 5
+                    for line in wrap(args["sql"], width):
+                        write(f"  {s.dim}│ {line}{s.reset}")
                 if step.get("approve"):
                     answer = read(f"  {s.yellow}{tool} can write. Allow? [y/N] {s.reset}")
                     if answer.strip().lower() != "y":

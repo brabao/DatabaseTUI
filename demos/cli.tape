@@ -1,5 +1,5 @@
-# cli: the command line: list the connections and tables, a query as Markdown, and a
-# write refused by the read-only default (JSON error, exit code 3).
+# cli: the command line: the tables of a saved connection, a query read from a file and
+# printed as Markdown, and a write refused by the read-only default (exit code 3).
 # Recorded by scripts/demos.sh (see demos/README.md).
 
 Output docs/media/cli.gif
@@ -18,7 +18,9 @@ Set Theme { "name": "databasetui-dark", "background": "#13151b", "foreground": "
 Env COLORTERM truecolor
 
 Hide
-Type "export HOME=$DATABASETUI_HOME PS1='$ ' && cd && clear"
+Type "export HOME=$DATABASETUI_HOME PS1='$ ' && cd"
+Enter
+Type `printf '%s\n' 'select c.name, round(sum(o.total), 2) as spent' 'from orders o join customers c on c.id = o.customer_id' 'group by c.id order by spent desc limit 5' > top.sql && clear`
 Enter
 Show
 
@@ -27,7 +29,11 @@ Type "databasetui tables -c local"
 Sleep 300ms
 Enter
 Sleep 1.5s
-Type `databasetui query -c local "select c.name, count(*) as orders, round(sum(o.total), 2) as spent from orders o join customers c on c.id = o.customer_id group by c.id order by spent desc limit 5" --format markdown`
+Type "cat top.sql"
+Sleep 300ms
+Enter
+Sleep 1.2s
+Type "databasetui query -c local --file top.sql --format markdown"
 Sleep 400ms
 Enter
 Sleep 2.5s
