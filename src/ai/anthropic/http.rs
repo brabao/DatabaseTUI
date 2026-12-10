@@ -40,6 +40,9 @@ const READ_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_RETRIES: usize = 2;
 /// Upper bound honoured for a `retry-after` header.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+/// The wait before the first retry without a `retry-after`; it doubles for
+/// each one after.
+const RETRY_UNIT: Duration = Duration::from_secs(1);
 
 /// The Anthropic Messages API over HTTPS (rustls with the ring provider).
 pub struct AnthropicProvider {
@@ -50,6 +53,10 @@ pub struct AnthropicProvider {
     /// block, so never in `new`, which the UI thread calls); `Err` holds
     /// why it could not be built, reported by every `send`.
     client: OnceCell<Result<Client, String>>,
+    /// [`RETRY_UNIT`], shorter in tests, which run on the real clock: a
+    /// paused one jumps to the client's timeouts while a local server is
+    /// still answering.
+    retry_unit: Duration,
 }
 
 impl AnthropicProvider {
@@ -61,6 +68,7 @@ impl AnthropicProvider {
             key: Secret::new(key.expose().trim().to_owned()),
             base_url: DEFAULT_BASE_URL.to_string(),
             client: OnceCell::new(),
+            retry_unit: RETRY_UNIT,
         }
     }
 
@@ -157,7 +165,7 @@ impl Provider for AnthropicProvider {
                     if !transient || retries >= MAX_RETRIES {
                         return Err(err);
                     }
-                    let backoff = Duration::from_secs(1 << retries);
+                    let backoff = self.retry_unit * (1 << retries);
                     tokio::time::sleep(retry_after.unwrap_or(backoff)).await;
                     retries += 1;
                 }
@@ -269,6 +277,8 @@ mod tests {
     use tokio::sync::mpsc::unbounded_channel;
 
     const TEXT_SSE: &str = include_str!("fixtures/text.sse");
+    /// How late a busy machine's server answers, in real time.
+    const LATE: Duration = Duration::from_millis(50);
 
     /// One scripted response: status line text, extra headers, body.
     struct Canned(&'static str, Vec<(&'static str, &'static str)>, String);
@@ -288,19 +298,28 @@ mod tests {
     /// Serves `script` one connection each; returns the base URL and the
     /// request heads received so far.
     async fn serve(script: Vec<Canned>) -> (String, Arc<Mutex<Vec<String>>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        serve_after(Duration::ZERO, script)
+    }
+
+    /// Like [`serve`], answering each request `delay` of real time after
+    /// reading it, as a busy machine might. The server runs on a thread of
+    /// its own, outside the test's runtime, so a test with a paused clock
+    /// sees what a real one would: nothing to read for a while.
+    fn serve_after(delay: Duration, script: Vec<Canned>) -> (String, Arc<Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let heads = Arc::new(Mutex::new(Vec::new()));
         let seen = heads.clone();
-        tokio::spawn(async move {
+        std::thread::spawn(move || {
             for canned in script {
-                let Ok((mut sock, _)) = listener.accept().await else {
+                let Ok((mut sock, _)) = listener.accept() else {
                     return;
                 };
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 4096];
                 let (head_end, content_length) = loop {
-                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    let n = sock.read(&mut chunk).unwrap_or(0);
                     if n == 0 {
                         break (buf.len(), 0);
                     }
@@ -316,7 +335,7 @@ mod tests {
                     }
                 };
                 while buf.len() < head_end + content_length {
-                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    let n = sock.read(&mut chunk).unwrap_or(0);
                     if n == 0 {
                         break;
                     }
@@ -325,6 +344,7 @@ mod tests {
                 seen.lock()
                     .unwrap()
                     .push(String::from_utf8_lossy(&buf[..head_end]).to_string());
+                std::thread::sleep(delay);
                 let mut out = format!("HTTP/1.1 {}\r\n", canned.0);
                 for (k, v) in &canned.1 {
                     out.push_str(&format!("{k}: {v}\r\n"));
@@ -334,8 +354,8 @@ mod tests {
                     canned.2.len(),
                     canned.2
                 ));
-                let _ = sock.write_all(out.as_bytes()).await;
-                let _ = sock.shutdown().await;
+                let _ = sock.write_all(out.as_bytes());
+                let _ = sock.shutdown(std::net::Shutdown::Write);
             }
         });
         (url, heads)
@@ -347,6 +367,15 @@ mod tests {
             Secret::new("sk-test-key".into()),
         )
         .with_base_url(url)
+    }
+
+    /// A provider whose retries wait milliseconds, not seconds: the retry
+    /// tests run on the real clock (see `retry_unit`).
+    fn retrying(url: &str) -> AnthropicProvider {
+        AnthropicProvider {
+            retry_unit: Duration::from_millis(10),
+            ..provider(url)
+        }
     }
 
     async fn send(p: &AnthropicProvider) -> Result<Reply, ProviderError> {
@@ -385,43 +414,52 @@ mod tests {
         assert!(head.contains("content-type: application/json"));
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn retries_overloaded_then_succeeds() {
-        let (url, heads) = serve(vec![
-            status("529 Overloaded"),
-            status("529 Overloaded"),
-            ok(),
-        ])
-        .await;
-        let p = provider(&url);
+        let (url, heads) = serve_after(
+            LATE,
+            vec![status("529 Overloaded"), status("529 Overloaded"), ok()],
+        );
+        let p = retrying(&url);
+        let started = tokio::time::Instant::now();
         let reply = send(&p).await;
         assert!(reply.is_ok(), "{reply:?}");
         assert_eq!(heads.lock().unwrap().len(), 3);
+        // One unit, then two: the wait doubles.
+        assert!(started.elapsed() >= Duration::from_millis(30));
     }
 
-    #[tokio::test(start_paused = true)]
+    #[test]
+    fn retries_wait_a_second_then_two() {
+        let p = AnthropicProvider::new(ProviderSettings::default(), Secret::new("k".into()));
+        assert_eq!(p.retry_unit, Duration::from_secs(1));
+    }
+
+    #[tokio::test]
     async fn gives_up_after_two_retries() {
-        let (url, heads) = serve(vec![
-            status("529 Overloaded"),
-            status("529 Overloaded"),
-            status("529 Overloaded"),
-        ])
-        .await;
-        let err = send(&provider(&url)).await.unwrap_err();
+        let (url, heads) = serve_after(
+            LATE,
+            vec![
+                status("529 Overloaded"),
+                status("529 Overloaded"),
+                status("529 Overloaded"),
+            ],
+        );
+        let err = send(&retrying(&url)).await.unwrap_err();
         assert_eq!(err, ProviderError::Overloaded);
         assert_eq!(heads.lock().unwrap().len(), 3);
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn honours_retry_after() {
         let limited = Canned(
             "429 Too Many Requests",
             vec![("retry-after", "1")],
             String::new(),
         );
-        let (url, heads) = serve(vec![limited, ok()]).await;
+        let (url, heads) = serve_after(LATE, vec![limited, ok()]);
         let started = tokio::time::Instant::now();
-        let reply = send(&provider(&url)).await;
+        let reply = send(&retrying(&url)).await;
         assert!(reply.is_ok(), "{reply:?}");
         assert!(started.elapsed() >= Duration::from_secs(1));
         assert_eq!(heads.lock().unwrap().len(), 2);
