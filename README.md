@@ -5,11 +5,11 @@
   </picture>
 </p>
 
-<p align="center"><strong>A complete SQL IDE for your terminal.</strong></p>
+<p align="center"><strong>A complete SQL IDE for your terminal, a CLI for your scripts and an MCP
+server for your AI.</strong></p>
 
 <p align="center">
-PostgreSQL, MySQL, MariaDB and SQLite — with autocomplete, EXPLAIN plans, SSH tunnels and vim
-mode.
+PostgreSQL, MySQL, MariaDB and SQLite, in one binary: <code>databasetui</code>.
 </p>
 
 <p align="center">
@@ -18,14 +18,42 @@ mode.
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="License: MIT OR Apache-2.0"></a>
 </p>
 
-![DatabaseTUI overview](docs/media/overview.gif)
-
-DatabaseTUI is a terminal database client written in Rust with [ratatui](https://ratatui.rs):
-a SQL editor with tabs, surrounded by a Files panel, a Databases panel (the connection tree), an
-Output panel (the execution history) and a paged Result grid. The binary is called
-`databasetui`.
-
 Also available in: [Português (Brasil)](docs/README.pt-BR.md).
+
+## Three ways to use it
+
+### TUI: a SQL IDE in your terminal
+
+PostgreSQL, MySQL, MariaDB and SQLite — with an AI agent, autocomplete, EXPLAIN plans, SSH
+tunnels and vim mode. A SQL editor with tabs, surrounded by a Files panel, a Databases panel
+(the connection tree), an Output panel (the execution history) and a paged Result grid.
+[Overview](docs/en/overview.md)
+
+![The SQL IDE: a query in the editor, completion of table names and the plan of an EXPLAIN ANALYZE](docs/media/overview.gif)
+
+### CLI: ready for your scripts
+
+`connections`, `tables`, `describe` and `query` — read-only by default, with JSON, Markdown or
+CSV output for the shell, CI and agents. It uses the connections you saved in the TUI.
+[Command line](docs/en/guides/cli.md)
+
+```sh
+databasetui query -c sales "select * from orders where id = 42"
+```
+
+![The CLI: the list of tables, a query from a file printed as Markdown, and a delete refused because the CLI is read-only by default](docs/media/cli.gif)
+
+### MCP: a server for your AI
+
+Claude, Codex, ChatGPT and Grok query your saved connections — writes only if you allow them,
+approved one by one. It runs locally, over standard input and output.
+[MCP server](docs/en/guides/mcp.md)
+
+```sh
+claude mcp add databasetui -- databasetui mcp
+```
+
+![An AI agent with the MCP server: it lists the tables, asks for the top customers and asks for approval before it writes a note on an order](docs/media/mcp.gif)
 
 ## What's inside
 

@@ -5,11 +5,11 @@
   </picture>
 </p>
 
-<p align="center"><strong>Uma IDE SQL completa no seu terminal.</strong></p>
+<p align="center"><strong>Uma IDE SQL completa no seu terminal, uma CLI para os seus scripts e um
+servidor MCP para a sua IA.</strong></p>
 
 <p align="center">
-PostgreSQL, MySQL, MariaDB e SQLite — com autocomplete, planos EXPLAIN, túneis SSH e modo
-vim.
+PostgreSQL, MySQL, MariaDB e SQLite, num binário só: <code>databasetui</code>.
 </p>
 
 <p align="center">
@@ -18,14 +18,42 @@ vim.
   <a href="#licença"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="Licença: MIT ou Apache-2.0"></a>
 </p>
 
-![Visão geral do DatabaseTUI](media/overview.gif)
-
-O DatabaseTUI é um cliente de banco de dados para o terminal, escrito em Rust com
-[ratatui](https://ratatui.rs): um editor SQL com abas, cercado por um painel de Arquivos, um
-painel de Bancos (a árvore de conexões), um painel de Saída (o histórico de execução) e uma
-grade de Resultado paginada. O binário se chama `databasetui`.
-
 Também disponível em: [English](../README.md).
+
+## Três jeitos de usar
+
+### TUI: uma IDE SQL no terminal
+
+PostgreSQL, MySQL, MariaDB e SQLite — com agente de IA, autocomplete, planos EXPLAIN, túneis
+SSH e modo vim. Um editor SQL com abas, cercado por um painel de Arquivos, um painel de Bancos
+(a árvore de conexões), um painel de Saída (o histórico de execução) e uma grade de Resultado
+paginada. [Visão geral](pt-BR/overview.md)
+
+![A IDE SQL: uma consulta no editor, o autocomplete de nomes de tabela e o plano de um EXPLAIN ANALYZE](media/overview.gif)
+
+### CLI: pronta para os seus scripts
+
+`connections`, `tables`, `describe` e `query` — só leitura por padrão, com saída em JSON,
+Markdown ou CSV para o shell, o CI e os agentes. Usa as conexões que você salvou na TUI.
+[Linha de comando](pt-BR/guides/cli.md)
+
+```sh
+databasetui query -c vendas "select * from pedidos where id = 42"
+```
+
+![A CLI: a lista de tabelas, uma consulta de um arquivo em Markdown e um delete recusado, porque a CLI é só leitura por padrão](media/cli.gif)
+
+### MCP: um servidor para a sua IA
+
+Claude, Codex, ChatGPT e Grok consultam as suas conexões salvas — escrita só se você permitir,
+aprovada uma a uma. Roda local, pela entrada e saída padrão.
+[Servidor MCP](pt-BR/guides/mcp.md)
+
+```sh
+claude mcp add databasetui -- databasetui mcp
+```
+
+![Um agente de IA com o servidor MCP: lista as tabelas, pergunta pelos maiores clientes e pede aprovação antes de gravar uma nota num pedido](media/mcp.gif)
 
 ## O que tem
 
