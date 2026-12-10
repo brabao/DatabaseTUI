@@ -339,7 +339,9 @@ impl App {
         let scope = self.tree.selected_meta_key(&self.cache);
         let action = match a {
             Action::DbToggle => self.tree.toggle_selected(&self.cache),
-            Action::DbNewConnection => DbTreeAction::NewConnection,
+            Action::DbNewConnection => {
+                DbTreeAction::NewConnection(self.tree.selected_group(&self.cache))
+            }
             Action::DbEditConnection => conn.map_or(DbTreeAction::None, DbTreeAction::Edit),
             Action::DbDeleteConnection => conn.map_or(DbTreeAction::None, DbTreeAction::Delete),
             Action::DbReload => scope.map_or(DbTreeAction::None, DbTreeAction::Reload),
@@ -353,7 +355,7 @@ impl App {
         match action {
             DbTreeAction::None => {}
             DbTreeAction::Request { key, request } => self.request_metadata(&key, request),
-            DbTreeAction::NewConnection => {
+            DbTreeAction::NewConnection(_group) => {
                 self.modal = Some(Modal::ConnectionForm(Box::default()));
             }
             DbTreeAction::Edit(id) => {

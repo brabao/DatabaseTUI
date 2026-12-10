@@ -1,0 +1,10 @@
+---
+source: src/ui/db_tree.rs
+expression: "text.join(\"\\n\")"
+---
+╭ Bancos ────────────────────╮
+│▸ 📁  gestcom                │
+│▾ 📂  Vebi                   │
+│  ▸ 🪶  b                    │
+│▸ 🪶  c                      │
+╰────────────────────────────╯
