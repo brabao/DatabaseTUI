@@ -1,0 +1,380 @@
+---
+// The opening's three modes (TUI, CLI, MCP): a row of three links, one per mode, and below
+// them a frame per mode with its demo (src/i18n/landing.ts: modeDemos).
+//
+// Without JavaScript the links go to the chapters (#tui, #cli, #mcp) and only the TUI frame
+// shows. The script turns them into tabs and cycles the opening through the modes: the phrase
+// under the logo is erased and retyped (the <h1> keeps the TUI phrase for search engines and
+// screen readers, hidden from sight), the line below fades to the mode's, and the tab and the
+// frame follow. Each mode stays HOLD ms once written. The rotation waits while the page is in
+// a background tab or the opening is off screen, and stops for good when the reader picks a
+// mode (click, Enter, Space or the arrow keys, Home and End). With reduced motion nothing
+// turns by itself, and a tab switches at once.
+import { type Locale } from '../../i18n';
+import { type Mode } from '../../data/features';
+import { landing, modeDemos } from '../../i18n/landing';
+import DemoVideo from './DemoVideo.astro';
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const t = landing[locale];
+const modes: Mode[] = ['tui', 'cli', 'mcp'];
+// The title bar of each frame: the program the demo shows, in the demo's folder.
+const frames: Record<Mode, string> = { tui: 'databasetui — ~/shop', cli: 'bash — ~/shop', mcp: 'agent — ~/shop' };
+const texts = Object.fromEntries(modes.map((mode) => [mode, { title: t.modes[mode].title, sub: t.modes[mode].sub }]));
+---
+
+<div class="modes" data-modes={JSON.stringify(texts)}>
+  <nav class="tabs reveal" aria-label={t.modesLabel}>
+    {
+      modes.map((mode) => (
+        <a class="mode-tab" href={`#${mode}`} data-mode={mode} id={`hero-tab-${mode}`} aria-current={mode === 'tui' ? 'true' : undefined}>
+          <b>{t.modes[mode].name}</b>
+          <span>{t.modes[mode].tab}</span>
+          <i class="bar" aria-hidden="true"></i>
+        </a>
+      ))
+    }
+  </nav>
+
+  <div class="stage">
+    {
+      modes.map((mode) => (
+        <div class="mode-panel" data-mode={mode} id={`hero-panel-${mode}`} hidden={mode !== 'tui'}>
+          <div class="screen">
+            <DemoVideo demo={modeDemos[mode]} locale={locale} label={t.modes[mode].video} title={frames[mode]} />
+          </div>
+        </div>
+      ))
+    }
+  </div>
+</div>
+
+<script>
+  type Texts = Record<string, { title: [string, string, string]; sub: string }>;
+
+  const HOLD = 5000; // ms a mode stays once written
+  const ERASE = 18; // ms per character erased
+  const TYPE = 48; // ms per character typed
+
+  const root = document.querySelector<HTMLElement>('.modes');
+  const hero = root?.closest<HTMLElement>('.hero');
+  const phrase = hero?.querySelector<HTMLElement>('.hero-phrase');
+  const sub = hero?.querySelector<HTMLElement>('.sub');
+  if (root && hero && phrase && sub) start(root, hero, phrase, sub);
+
+  function start(root: HTMLElement, hero: HTMLElement, phrase: HTMLElement, sub: HTMLElement) {
+    const texts: Texts = JSON.parse(root.dataset.modes!);
+    const order = Object.keys(texts);
+    const tabs = [...root.querySelectorAll<HTMLAnchorElement>('.mode-tab')];
+    const panels = [...root.querySelectorAll<HTMLElement>('.mode-panel')];
+    const reduce = window.matchMedia('(prefers-reduced-motion: reduce)');
+
+    // Tabs and panels.
+    root.querySelector('.tabs')!.setAttribute('role', 'tablist');
+    for (const tab of tabs) {
+      tab.setAttribute('role', 'tab');
+      tab.setAttribute('aria-controls', `hero-panel-${tab.dataset.mode}`);
+      tab.removeAttribute('aria-current');
+    }
+    for (const panel of panels) {
+      panel.setAttribute('role', 'tabpanel');
+      panel.setAttribute('aria-labelledby', `hero-tab-${panel.dataset.mode}`);
+    }
+
+    // The phrase and the line below: every mode's text, stacked and invisible, keeps the
+    // height of the longest at any width; the one in view goes on top.
+    const ghosts = (box: HTMLElement, fill: (el: HTMLElement, mode: string) => void) => {
+      box.replaceChildren();
+      for (const mode of order) {
+        const ghost = document.createElement('span');
+        ghost.className = 'ghost';
+        ghost.setAttribute('aria-hidden', 'true');
+        fill(ghost, mode);
+        box.append(ghost);
+      }
+      const now = document.createElement('span');
+      now.className = 'now';
+      box.append(now);
+      return now;
+    };
+    const typed = ghosts(phrase, (el, mode) => write(el, texts[mode].title, Infinity));
+    const line = ghosts(sub, (el, mode) => (el.textContent = texts[mode].sub));
+    document.documentElement.classList.add('modes-live');
+
+    /** The first `count` characters of a phrase, its middle piece in the accent colour. */
+    function write(el: HTMLElement, [before, middle, after]: [string, string, string], count: number) {
+      const accent = document.createElement('span');
+      accent.className = 'accent';
+      accent.textContent = middle.slice(0, Math.max(0, count - before.length));
+      const cursor = document.createElement('span');
+      cursor.className = 'cursor';
+      el.replaceChildren(
+        before.slice(0, Math.max(0, count)),
+        accent,
+        after.slice(0, Math.max(0, count - before.length - middle.length)),
+        cursor,
+      );
+    }
+
+    let current = 0;
+    const select = (index: number, focus = false) => {
+      current = index;
+      tabs.forEach((tab, i) => {
+        tab.setAttribute('aria-selected', String(i === index));
+        tab.tabIndex = i === index ? 0 : -1;
+      });
+      panels.forEach((panel, i) => (panel.hidden = i !== index));
+      if (focus) tabs[index].focus();
+    };
+    const show = (index: number) => {
+      write(typed, texts[order[index]].title, Infinity);
+      line.textContent = texts[order[index]].sub;
+      line.classList.remove('out');
+    };
+    select(0);
+    show(0);
+
+    // The rotation's clock runs only while the page is in view and the opening on screen.
+    let stopped = false;
+    let onScreen = true;
+    let running = true;
+    let clock = 0;
+    let since = performance.now();
+    let wake: (() => void) | null = null;
+    const now = () => clock + (running ? performance.now() - since : 0);
+    const update = () => {
+      const next = onScreen && !document.hidden;
+      if (next === running) return;
+      clock = now();
+      since = performance.now();
+      running = next;
+      hero.classList.toggle('modes-paused', !running);
+      if (running && wake) {
+        const resume = wake;
+        wake = null;
+        resume();
+      }
+    };
+    const sleep = (ms: number) =>
+      new Promise<void>((resolve) => {
+        const end = now() + ms;
+        const step = () => {
+          if (stopped) return;
+          const left = end - now();
+          if (left <= 0) resolve();
+          else if (running) setTimeout(step, left);
+          else wake = step;
+        };
+        step();
+      });
+    document.addEventListener('visibilitychange', update);
+    new IntersectionObserver((entries) => {
+      onScreen = entries[entries.length - 1].isIntersecting;
+      update();
+    }).observe(hero);
+
+    const fill = (on: boolean) => {
+      for (const tab of tabs) tab.classList.remove('filling');
+      if (on && !stopped) {
+        void tabs[current].offsetWidth; // restart the bar's animation
+        tabs[current].classList.add('filling');
+      }
+    };
+    const stop = () => {
+      stopped = true;
+      fill(false);
+    };
+
+    async function rotate() {
+      for (;;) {
+        fill(true);
+        await sleep(HOLD);
+        if (stopped) return;
+        fill(false);
+        const from = texts[order[current]].title;
+        line.classList.add('out');
+        for (let n = from.join('').length; n >= 0; n--) {
+          write(typed, from, n);
+          await sleep(ERASE);
+          if (stopped) return;
+        }
+        const next = (current + 1) % order.length;
+        select(next);
+        const to = texts[order[next]].title;
+        line.textContent = texts[order[next]].sub;
+        line.classList.remove('out');
+        for (let n = 0; n <= to.join('').length; n++) {
+          write(typed, to, n);
+          await sleep(TYPE);
+          if (stopped) return;
+        }
+      }
+    }
+
+    // The reader picks a mode: it shows at once, written, and the rotation ends.
+    const pick = (index: number, focus = false) => {
+      stop();
+      select(index, focus);
+      show(index);
+    };
+    tabs.forEach((tab, i) => {
+      tab.addEventListener('click', (event) => {
+        event.preventDefault();
+        pick(i);
+      });
+      tab.addEventListener('keydown', (event) => {
+        const last = tabs.length - 1;
+        const to = { ArrowRight: i === last ? 0 : i + 1, ArrowLeft: i === 0 ? last : i - 1, Home: 0, End: last }[event.key];
+        if (to !== undefined) {
+          event.preventDefault();
+          pick(to, true);
+        } else if (event.key === ' ') {
+          event.preventDefault();
+          pick(i);
+        }
+      });
+    });
+    reduce.addEventListener('change', () => reduce.matches && stop());
+
+    if (!reduce.matches) rotate();
+  }
+</script>
+
+<style>
+  .tabs {
+    display: flex;
+    justify-content: center;
+    gap: 0.5rem;
+    margin: clamp(2rem, 5vh, 2.75rem) auto 0;
+  }
+  .mode-tab {
+    position: relative;
+    overflow: hidden;
+    min-width: 14.5rem;
+    padding: 0.6rem 1.1rem 0.7rem;
+    border-radius: 12px;
+    background: rgb(255 255 255 / 0.03);
+    box-shadow: 0 0 0 1px rgb(255 255 255 / 0.09) inset;
+    color: #a9b1d6;
+    font-family: var(--dtui-font-mono);
+    text-align: left;
+    text-decoration: none;
+    transition:
+      background 0.3s,
+      box-shadow 0.3s;
+  }
+  .mode-tab b {
+    display: block;
+    color: #c0caf5;
+    font-size: 1.05rem;
+    letter-spacing: 0.04em;
+  }
+  .mode-tab span {
+    font-size: 0.78rem;
+    opacity: 0.8;
+  }
+  .mode-tab:hover,
+  .mode-tab:focus-visible {
+    background: rgb(255 255 255 / 0.06);
+    box-shadow: 0 0 0 1px rgb(86 182 194 / 0.4) inset;
+  }
+  .mode-tab:focus-visible {
+    outline: 2px solid var(--dtui-teal);
+    outline-offset: 2px;
+  }
+  .mode-tab[aria-selected='true'],
+  .mode-tab[aria-current='true'] {
+    background: rgb(86 182 194 / 0.12);
+    box-shadow:
+      0 0 0 1px rgb(86 182 194 / 0.55) inset,
+      0 8px 30px rgb(86 182 194 / 0.18);
+  }
+  .mode-tab[aria-selected='true'] b,
+  .mode-tab[aria-current='true'] b {
+    color: #7dcfff;
+  }
+  /* The bar under the tab in view fills while it holds. */
+  .bar {
+    position: absolute;
+    left: 0;
+    bottom: 0;
+    width: 0;
+    height: 2px;
+    background: linear-gradient(90deg, #56b6c2, #7aa2f7);
+  }
+  .filling .bar {
+    animation: fill 5000ms linear forwards;
+  }
+  :global(.modes-paused) .filling .bar {
+    animation-play-state: paused;
+  }
+  @keyframes fill {
+    to {
+      width: 100%;
+    }
+  }
+
+  /* The terminal stands tilted back and comes upright as it scrolls into view (where the
+     browser has scroll-driven animations; elsewhere it is simply upright). */
+  .stage {
+    position: relative;
+    max-width: 72rem;
+    margin: 1.5rem auto 0;
+    perspective: 1600px;
+  }
+  .stage::before {
+    content: '';
+    position: absolute;
+    inset: 8% 6% -6%;
+    z-index: -1;
+    border-radius: 50%;
+    background:
+      radial-gradient(closest-side, rgb(86 182 194 / 0.28), transparent),
+      radial-gradient(closest-side at 70% 60%, rgb(122 162 247 / 0.22), transparent);
+    filter: blur(40px);
+  }
+  @supports (animation-timeline: view()) {
+    .screen {
+      transform-origin: 50% 100%;
+      transform: rotateX(14deg) scale(0.96);
+      animation: upright linear both;
+      animation-timeline: view();
+      animation-range: entry 0% cover 45%;
+    }
+  }
+  @keyframes upright {
+    to {
+      transform: rotateX(0) scale(1);
+    }
+  }
+
+  /* On a phone the three tabs share one row, with their names only. */
+  @media (max-width: 48rem) {
+    .tabs {
+      gap: 0.4rem;
+    }
+    .mode-tab {
+      flex: 1;
+      min-width: 0;
+      padding: 0.55rem 0.5rem 0.65rem;
+      text-align: center;
+    }
+    .mode-tab span {
+      display: none;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .screen {
+      transform: none;
+      animation: none;
+    }
+    .mode-tab {
+      transition: none;
+    }
+  }
+</style>

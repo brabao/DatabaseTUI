@@ -16,7 +16,14 @@
 //     followed by the sections of its features in the list's order; no id repeats; the
 //     description is the landing page's;
 //   - the page has the right `lang`, and none of the other language's phrases of
-//     src/i18n/landing.ts and src/data/features.ts.
+//     src/i18n/landing.ts and src/data/features.ts;
+//   - the opening: its <h1> is the TUI phrase and stays so; three tabs (TUI, CLI, MCP) and
+//     three panels, of which only the TUI one shows without JavaScript, where the tabs are
+//     links to #tui, #cli and #mcp; the phrase moves on to the CLI by itself, but not while
+//     the opening is off screen, and stops for good on a click or the arrow keys; the hidden
+//     panels' videos are paused and not loaded; with reduced motion nothing moves by itself
+//     and a tab switches at once; at 390 px nothing gets wider and the phrase keeps its
+//     height while it changes.
 // Prints the problems and exits with 1 if there is any.
 import { spawn } from 'node:child_process';
 import net from 'node:net';
@@ -99,10 +106,155 @@ async function scrollThrough(page) {
   await page.waitForTimeout(400);
 }
 
+const MODES = ['tui', 'cli', 'mcp'];
+/** The phrase of a mode, as the page shows it. */
+const phraseOf = (locale, mode) => landing[locale].modes[mode].title.join('');
+
+/** What the opening shows now: the animated phrase, the selected tab, the visible panel. */
+const heroState = (page) =>
+  page.evaluate(() => ({
+    h1: document.querySelector('.hero h1').textContent.trim(),
+    phrase: document.querySelector('.hero-phrase .now')?.textContent.trim() ?? '',
+    tab: document.querySelector('.hero [role=tab][aria-selected=true]')?.dataset.mode ?? '',
+    panels: [...document.querySelectorAll('.hero [role=tabpanel]')].filter((p) => !p.hidden).map((p) => p.dataset.mode),
+  }));
+
+/** The opening's tabs: the markup, the rotation and the ways it stops. */
+async function checkHero(browser, url, locale, say) {
+  const tagline = phraseOf(locale, 'tui');
+  const open = async (options = {}) => {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, ...options });
+    const page = await context.newPage();
+    page.setDefaultTimeout(5000);
+    await page.goto(url, { waitUntil: 'load' });
+    return { context, page };
+  };
+  const shows = (state, mode, when) => {
+    if (state.phrase !== phraseOf(locale, mode)) say(`opening ${when}: the phrase is "${state.phrase}", not the ${mode} one`);
+    if (state.tab !== mode) say(`opening ${when}: the selected tab is "${state.tab}", not ${mode}`);
+    if (state.panels.join() !== mode) say(`opening ${when}: the visible panels are "${state.panels.join()}", not ${mode}`);
+    if (state.h1 !== tagline) say(`opening ${when}: the <h1> is "${state.h1}"`);
+  };
+
+  // Each check in its own browser context, side by side; one that cannot go on (a tab that is
+  // not there) is a problem, not a crash.
+  const attempt = (name, check) =>
+    check().catch((error) => say(`opening, ${name}: ${error.message.split('\n')[0]}`));
+  await Promise.all([
+    // Without JavaScript: the <h1>, plain links to the chapters (the script makes them tabs),
+    // only the TUI panel.
+    attempt('without JavaScript', async () => {
+      const { context, page } = await open({ javaScriptEnabled: false });
+      const state = await heroState(page);
+      if (state.h1 !== tagline) say(`opening: the <h1> is "${state.h1}", not "${tagline}"`);
+      const tabs = await page.$$eval('.hero .mode-tab', (list) => list.map((a) => [a.dataset.mode, a.getAttribute('href')]));
+      if (tabs.map(([m]) => m).join() !== MODES.join()) say(`opening: the tabs are ${tabs.map(([m]) => m).join(', ')}`);
+      for (const [mode, href] of tabs) if (href !== `#${mode}`) say(`opening: without JavaScript the ${mode} tab points to ${href}`);
+      const panels = await page.$$eval('.hero .mode-panel', (list) => list.map((p) => p.dataset.mode));
+      if (panels.join() !== MODES.join()) say(`opening: the panels are ${panels.join(', ')}`);
+      const visible = await page.$$eval('.hero .mode-panel', (list) =>
+        list.filter((p) => p.getClientRects().length).map((p) => p.dataset.mode),
+      );
+      if (visible.join() !== 'tui') say(`opening: without JavaScript the visible panels are "${visible.join()}"`);
+      if (!(await page.isVisible('.hero h1'))) say('opening: without JavaScript the <h1> is not visible');
+      if (await page.isVisible('.hero-phrase')) say('opening: without JavaScript the animated phrase shows too');
+      await context.close();
+    }),
+
+    // The rotation: TUI for a while, then the CLI; the hidden panels do not load or play.
+    attempt('rotation', async () => {
+      const { context, page } = await open();
+      const hidden = await page.$$eval('.hero [role=tabpanel][hidden] video', (list) =>
+        list.map((v) => ({ paused: v.paused, preload: v.getAttribute('preload') })),
+      );
+      if (hidden.length !== 2) say(`opening: ${hidden.length} hidden panel video(s) at load, expected 2`);
+      for (const v of hidden) if (!v.paused || v.preload !== 'none') say(`opening: a hidden panel's video is ${v.paused ? '' : 'playing, '}preload="${v.preload}"`);
+      await page.waitForTimeout(4000);
+      shows(await heroState(page), 'tui', 'after 4 s');
+      try {
+        await page.waitForFunction((p) => document.querySelector('.hero-phrase .now')?.textContent.trim() === p, phraseOf(locale, 'cli'), { timeout: 6000 });
+      } catch {
+        // reported below
+      }
+      shows(await heroState(page), 'cli', 'after the first turn');
+      await context.close();
+    }),
+
+    // A click on MCP: it shows at once, and stays.
+    attempt('click', async () => {
+      const { context, page } = await open();
+      await page.click('.hero [role=tab][data-mode=mcp]');
+      await page.waitForTimeout(200);
+      shows(await heroState(page), 'mcp', 'right after a click on MCP');
+      await page.waitForTimeout(7000);
+      shows(await heroState(page), 'mcp', '7 s after a click on MCP');
+      await context.close();
+    }),
+
+    // The keyboard: the right arrow on the TUI tab selects the CLI, and the rotation stops.
+    attempt('keyboard', async () => {
+      const { context, page } = await open();
+      await page.focus('.hero [role=tab][data-mode=tui]');
+      await page.keyboard.press('ArrowRight');
+      await page.waitForTimeout(200);
+      shows(await heroState(page), 'cli', 'after the right arrow');
+      const focused = await page.evaluate(() => document.activeElement?.dataset?.mode ?? '');
+      if (focused !== 'cli') say(`opening: after the right arrow the focus is on "${focused}"`);
+      await page.waitForTimeout(7000);
+      shows(await heroState(page), 'cli', '7 s after the right arrow');
+      await context.close();
+    }),
+
+    // Off screen the rotation waits.
+    attempt('off screen', async () => {
+      const { context, page } = await open();
+      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+      await page.waitForTimeout(7000);
+      await page.evaluate(() => window.scrollTo(0, 0));
+      await page.waitForTimeout(150);
+      shows(await heroState(page), 'tui', 'after 7 s off screen');
+      await context.close();
+    }),
+
+    // Reduced motion: no rotation; a tab switches at once.
+    attempt('reduced motion', async () => {
+      const { context, page } = await open({ reducedMotion: 'reduce' });
+      await page.waitForTimeout(7000);
+      shows(await heroState(page), 'tui', 'after 7 s with reduced motion');
+      await page.click('.hero [role=tab][data-mode=cli]');
+      await page.waitForTimeout(50);
+      shows(await heroState(page), 'cli', 'right after a click on CLI with reduced motion');
+      await context.close();
+    }),
+
+    // 390 px: no wider than the screen, and the phrase and what follows it keep their place.
+    attempt('390 px', async () => {
+      const { context, page } = await open({ viewport: { width: 390, height: 844 } });
+      const measure = () =>
+        page.evaluate(() => ({
+          width: document.documentElement.scrollWidth,
+          phrase: document.querySelector('.hero-phrase')?.getBoundingClientRect().height ?? 0,
+          tabs: document.querySelector('.hero [role=tablist]')?.getBoundingClientRect().top ?? 0,
+        }));
+      const seen = [];
+      for (const wait of [500, 5400, 6000]) {
+        await page.waitForTimeout(wait);
+        seen.push(await measure());
+      }
+      for (const m of seen) if (m.width > 390) say(`opening at 390 px: the page is ${m.width} px wide during the rotation`);
+      if (new Set(seen.map((m) => Math.round(m.phrase))).size > 1) say(`opening at 390 px: the phrase's height changes (${seen.map((m) => m.phrase).join(', ')})`);
+      if (new Set(seen.map((m) => Math.round(m.tabs))).size > 1) say(`opening at 390 px: the tabs move (${seen.map((m) => m.tabs).join(', ')})`);
+      await context.close();
+    }),
+  ]);
+}
+
 async function checkPage(browser, origin, { locale, path, lang, other }) {
   const problems = [];
   const say = (problem) => problems.push(`${path}: ${problem}`);
   const url = origin + path;
+
+  await checkHero(browser, url, locale, say);
 
   // Phone width.
   {
