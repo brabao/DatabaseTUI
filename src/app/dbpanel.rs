@@ -12,7 +12,7 @@ use super::keys::Action;
 use super::layout::Focus;
 use super::tx::AfterTx;
 use super::{App, PendingConnect};
-use crate::config::connections::{display_order, ConnectionConfig, ConnectionParams};
+use crate::config::connections::{display_order, group_names, ConnectionConfig, ConnectionParams};
 use crate::db::types::{DriverKind, TxMode};
 use crate::db::worker::{
     spawn_session, MetadataRequest, MetadataResponse, RunKind, SessionCommand, SessionEvent,
@@ -352,19 +352,23 @@ impl App {
         self.tree_action(action);
     }
 
+    /// Opens the new-connection form, in `group`.
+    pub(super) fn open_new_connection(&mut self, group: Option<String>) {
+        let form = ConnectionFormState::new_in(group, group_names(&self.store.connections));
+        self.modal = Some(Modal::ConnectionForm(Box::new(form)));
+    }
+
     /// Carries out what the Databases tree asked for.
     pub(super) fn tree_action(&mut self, action: DbTreeAction) {
         match action {
             DbTreeAction::None => {}
             DbTreeAction::Request { key, request } => self.request_metadata(&key, request),
-            DbTreeAction::NewConnection(_group) => {
-                self.modal = Some(Modal::ConnectionForm(Box::default()));
-            }
+            DbTreeAction::NewConnection(group) => self.open_new_connection(group),
             DbTreeAction::Edit(id) => {
                 if let Some(c) = self.store.get(&id) {
-                    self.modal = Some(Modal::ConnectionForm(Box::new(ConnectionFormState::edit(
-                        c,
-                    ))));
+                    let mut form = ConnectionFormState::edit(c);
+                    form.groups = group_names(&self.store.connections);
+                    self.modal = Some(Modal::ConnectionForm(Box::new(form)));
                 }
             }
             DbTreeAction::Delete(id) => {

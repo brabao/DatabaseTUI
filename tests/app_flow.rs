@@ -602,6 +602,7 @@ fn new_connection_from_run_picker_runs_after_save() {
     t.plain(KeyCode::Char('a'));
     assert!(matches!(t.app.modal(), Some(Modal::ConnectionForm(_))));
     t.type_str("second");
+    t.plain(KeyCode::Tab); // Group
     t.plain(KeyCode::Tab);
     t.plain(KeyCode::Tab);
     let db = t.tmp.path().join("fixture.db");
@@ -659,6 +660,7 @@ fn connection_form_keeps_values_when_store_is_read_only() {
     t.plain(KeyCode::F(2));
     t.plain(KeyCode::Char('a'));
     t.type_str("x1");
+    t.plain(KeyCode::Tab); // Group
     t.plain(KeyCode::Tab);
     t.plain(KeyCode::Tab);
     t.type_str("/tmp/x.db");
@@ -6687,4 +6689,20 @@ fn restored_tab_opens_its_group() {
     let t = t.restart(|_| {});
     let labels: Vec<String> = t.app.db_tree_rows().into_iter().map(|r| r.label).collect();
     assert_eq!(labels, ["gestcom", "a"]);
+}
+
+#[test]
+fn new_connection_from_a_group_fills_the_group() {
+    let mut t = TestApp::with_connections_toml(
+        "[[connection]]\nid = \"a\"\nname = \"a\"\ngroup = \"gestcom\"\nkind = \"sqlite\"\npath = \"/nonexistent/a.db\"\n\n\
+         [[connection]]\nid = \"b\"\nname = \"b\"\ngroup = \"Vebi\"\nkind = \"sqlite\"\npath = \"/nonexistent/b.db\"\n",
+    );
+    t.key(KeyCode::Char('2'), KeyModifiers::ALT);
+    assert_eq!(t.app.focus(), Focus::Databases);
+    t.plain(KeyCode::Char('a'));
+    let Some(Modal::ConnectionForm(f)) = t.app.modal() else {
+        panic!("{:?}", t.app.modal());
+    };
+    assert_eq!(f.group, "gestcom");
+    assert_eq!(f.groups, ["gestcom", "Vebi"]);
 }
