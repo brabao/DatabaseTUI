@@ -1,0 +1,803 @@
+//! How the CLI prints results, structure, connections and errors in each
+//! `--format` (design §10).
+
+use std::io::{self, Write};
+
+use serde_json::{json, Value as Json};
+
+use super::OutFormat;
+use crate::config::connections::{ConnectionConfig, ConnectionParams, PasswordMode};
+use crate::db::types::{Column, DriverKind, ForeignKey, SchemaInfo, TableInfo, TableType, Value};
+use crate::export::{ExportOptions, Exporter, Format};
+use crate::headless::run::{Describe, QueryOutcome};
+use crate::headless::CliError;
+use crate::sql::Dialect;
+
+/// Widest a cell of the `table` format gets, in characters.
+pub const TABLE_CELL_MAX: usize = 60;
+
+/// The format to print in: the one asked for, else `table` on a terminal
+/// and `json` otherwise.
+pub fn effective_format(requested: Option<OutFormat>, stdout_is_tty: bool) -> OutFormat {
+    requested.unwrap_or(if stdout_is_tty {
+        OutFormat::Table
+    } else {
+        OutFormat::Json
+    })
+}
+
+/// The export format behind a tabular `--format` (`None` for `json`,
+/// which the CLI writes itself).
+fn export_format(f: OutFormat) -> Option<Format> {
+    Some(match f {
+        OutFormat::Json => return None,
+        OutFormat::Table => Format::Text,
+        OutFormat::Jsonl => Format::JsonLines,
+        OutFormat::Csv => Format::Csv,
+        OutFormat::Tsv => Format::Tsv,
+        OutFormat::Markdown => Format::Markdown,
+        OutFormat::Sql => Format::SqlInsert,
+        OutFormat::Html => Format::Html,
+    })
+}
+
+/// Writes `rows` under `columns` in an export format.
+fn export(
+    out: &mut dyn Write,
+    format: Format,
+    columns: &[Column],
+    rows: &[Vec<Value>],
+    dialect: Dialect,
+) -> io::Result<()> {
+    let opts = ExportOptions {
+        headers: true,
+        table: "result".into(),
+        dialect,
+    };
+    let mut e = Exporter::new(&mut *out, format, opts, columns)?;
+    e.write_rows(rows)?;
+    e.finish()?;
+    Ok(())
+}
+
+/// The rows as JSON objects, converted exactly as the JSON export does.
+fn json_rows(columns: &[Column], rows: &[Vec<Value>]) -> io::Result<Json> {
+    if columns.is_empty() {
+        return Ok(json!([]));
+    }
+    let mut buf = Vec::new();
+    export(&mut buf, Format::Json, columns, rows, Dialect::Postgres)?;
+    serde_json::from_slice(&buf).map_err(io::Error::other)
+}
+
+/// Writes one JSON document and a newline.
+fn write_json(out: &mut dyn Write, v: &Json) -> io::Result<()> {
+    serde_json::to_writer_pretty(&mut *out, v).map_err(io::Error::other)?;
+    writeln!(out)
+}
+
+/// "1 row" / "N rows".
+fn count(n: usize, what: &str) -> String {
+    if n == 1 {
+        format!("1 {what}")
+    } else {
+        format!("{n} {what}s")
+    }
+}
+
+/// The row-count line: "N rows", plus the truncation note.
+fn rows_line(o: &QueryOutcome, limit: Option<usize>) -> String {
+    let base = count(o.rows.len(), "row");
+    match (o.truncated, limit) {
+        (true, Some(l)) => format!("{base} (truncated at {l}; use --limit)"),
+        (true, None) => format!("{base} (truncated; use --limit)"),
+        _ => base,
+    }
+}
+
+/// The lines that describe a statement without a result set.
+fn write_lines(o: &QueryOutcome) -> Vec<String> {
+    let mut lines = vec![match o.summary.rows_affected {
+        Some(n) => format!("{} affected", count(n as usize, "row")),
+        None => "Done.".to_owned(),
+    }];
+    if o.implicit_commit {
+        lines.push(
+            "Note: the statement made an implicit commit (DDL), so it could not be rolled back."
+                .to_owned(),
+        );
+    }
+    lines
+}
+
+/// A cell cut to [`TABLE_CELL_MAX`] characters, with `…`.
+fn cut(v: &Value) -> Value {
+    let text = v.full_text();
+    if text.chars().count() <= TABLE_CELL_MAX {
+        return v.clone();
+    }
+    let mut s: String = text.chars().take(TABLE_CELL_MAX - 1).collect();
+    s.push('…');
+    Value::Text(s)
+}
+
+/// Prints a `query` result.
+pub fn query(
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    f: OutFormat,
+    o: &QueryOutcome,
+    limit: Option<usize>,
+    dialect: Dialect,
+) -> io::Result<()> {
+    let Some(format) = export_format(f) else {
+        let columns: Vec<Json> = o
+            .columns
+            .iter()
+            .map(|c| json!({"name": c.name, "type": c.type_name}))
+            .collect();
+        return write_json(
+            out,
+            &json!({
+                "columns": columns,
+                "rows": json_rows(&o.columns, &o.rows)?,
+                "row_count": o.rows.len(),
+                "truncated": o.truncated,
+                "rows_affected": o.summary.rows_affected,
+                "elapsed_ms": o.elapsed.as_millis() as u64,
+            }),
+        );
+    };
+    if o.columns.is_empty() {
+        let target: &mut dyn Write = if f == OutFormat::Table { out } else { err };
+        for line in write_lines(o) {
+            let prefix = if f == OutFormat::Table {
+                ""
+            } else {
+                "databasetui: "
+            };
+            writeln!(target, "{prefix}{line}")?;
+        }
+        return Ok(());
+    }
+    if f == OutFormat::Table {
+        let rows: Vec<Vec<Value>> = o.rows.iter().map(|r| r.iter().map(cut).collect()).collect();
+        export(out, format, &o.columns, &rows, dialect)?;
+        return writeln!(out, "{}", rows_line(o, limit));
+    }
+    export(out, format, &o.columns, &o.rows, dialect)?;
+    if o.truncated {
+        writeln!(err, "databasetui: {}", rows_line(o, limit))?;
+    }
+    Ok(())
+}
+
+/// A text column.
+fn col(name: &str) -> Column {
+    Column {
+        name: name.to_owned(),
+        type_name: "text".to_owned(),
+    }
+}
+
+/// Prints a list of items: JSON objects for `json`, rows of text for the
+/// tabular formats.
+fn list(
+    out: &mut dyn Write,
+    f: OutFormat,
+    names: &[&str],
+    items: Vec<Vec<Json>>,
+) -> io::Result<()> {
+    let Some(format) = export_format(f) else {
+        let objects: Vec<Json> = items
+            .into_iter()
+            .map(|item| Json::Object(names.iter().map(|n| (*n).to_owned()).zip(item).collect()))
+            .collect();
+        return write_json(out, &Json::Array(objects));
+    };
+    let columns: Vec<Column> = names.iter().map(|n| col(n)).collect();
+    let rows: Vec<Vec<Value>> = items
+        .into_iter()
+        .map(|item| item.into_iter().map(cell).collect())
+        .collect();
+    export(out, format, &columns, &rows, Dialect::Postgres)
+}
+
+/// A JSON value as a grid cell.
+fn cell(v: Json) -> Value {
+    match v {
+        Json::Null => Value::Text(String::new()),
+        Json::String(s) => Value::Text(s),
+        Json::Bool(b) => Value::Text(if b { "yes" } else { "no" }.to_owned()),
+        other => Value::Text(other.to_string()),
+    }
+}
+
+fn kind_name(k: DriverKind) -> &'static str {
+    match k {
+        DriverKind::Sqlite => "sqlite",
+        DriverKind::Postgres => "postgres",
+        DriverKind::Mysql => "mysql",
+        DriverKind::Mariadb => "mariadb",
+    }
+}
+
+fn table_type(t: TableType) -> &'static str {
+    match t {
+        TableType::Table => "table",
+        TableType::View => "view",
+    }
+}
+
+/// Prints the saved connections (never a password).
+pub fn connections(
+    out: &mut dyn Write,
+    f: OutFormat,
+    conns: &[ConnectionConfig],
+) -> io::Result<()> {
+    let items = conns
+        .iter()
+        .map(|c| {
+            let (target, database, ssh, password) = match &c.params {
+                ConnectionParams::Sqlite { path } => {
+                    (path.display().to_string(), None, None, PasswordMode::None)
+                }
+                ConnectionParams::Network {
+                    host,
+                    port,
+                    database,
+                    password,
+                    ssh,
+                    ..
+                } => (
+                    format!("{host}:{port}"),
+                    database.clone(),
+                    ssh.as_ref().map(|s| s.host.clone()),
+                    *password,
+                ),
+            };
+            let password = match password {
+                PasswordMode::Keyring => "keyring",
+                PasswordMode::Ask => "ask",
+                PasswordMode::None => "none",
+            };
+            vec![
+                json!(c.name),
+                json!(c.id),
+                json!(kind_name(c.kind)),
+                json!(target),
+                json!(database),
+                json!(c.production),
+                json!(ssh),
+                json!(password),
+            ]
+        })
+        .collect();
+    list(
+        out,
+        f,
+        &[
+            "name",
+            "id",
+            "kind",
+            "target",
+            "database",
+            "production",
+            "ssh",
+            "password",
+        ],
+        items,
+    )
+}
+
+/// Prints schemas.
+pub fn schemas(out: &mut dyn Write, f: OutFormat, s: &[SchemaInfo]) -> io::Result<()> {
+    list(
+        out,
+        f,
+        &["name"],
+        s.iter().map(|x| vec![json!(x.name)]).collect(),
+    )
+}
+
+/// Prints tables.
+pub fn tables(out: &mut dyn Write, f: OutFormat, t: &[TableInfo]) -> io::Result<()> {
+    let items = t
+        .iter()
+        .map(|x| vec![json!(x.schema), json!(x.name), json!(table_type(x.kind))])
+        .collect();
+    list(out, f, &["schema", "name", "type"], items)
+}
+
+fn fk_json(fk: &ForeignKey) -> Json {
+    json!({
+        "name": fk.name,
+        "columns": fk.from_columns,
+        "references_schema": fk.to_schema,
+        "references_table": fk.to_table,
+        "references_columns": fk.to_columns,
+    })
+}
+
+fn fk_to_json(fk: &ForeignKey) -> Json {
+    json!({
+        "name": fk.name,
+        "from_schema": fk.from_schema,
+        "from_table": fk.from_table,
+        "from_columns": fk.from_columns,
+        "columns": fk.to_columns,
+    })
+}
+
+/// Prints a table's description. `table` and `markdown` add the keys and
+/// indexes after the column grid; the other tabular formats print the
+/// columns only.
+pub fn describe(out: &mut dyn Write, f: OutFormat, d: &Describe) -> io::Result<()> {
+    let t = &d.detail;
+    let columns: Vec<Vec<Json>> = t
+        .columns
+        .iter()
+        .map(|c| {
+            vec![
+                json!(c.name),
+                json!(c.type_name),
+                json!(c.nullable),
+                json!(c.primary_key),
+                json!(c.generated),
+            ]
+        })
+        .collect();
+    if f == OutFormat::Json {
+        let cols: Vec<Json> = t
+            .columns
+            .iter()
+            .map(|c| {
+                json!({
+                    "name": c.name, "type": c.type_name, "nullable": c.nullable,
+                    "primary_key": c.primary_key, "generated": c.generated,
+                })
+            })
+            .collect();
+        return write_json(
+            out,
+            &json!({
+                "table": {"schema": t.table.schema, "name": t.table.name, "type": table_type(t.table.kind)},
+                "columns": cols,
+                "foreign_keys": t.foreign_keys.iter().map(fk_json).collect::<Vec<_>>(),
+                "referenced_by": d.fks_to.iter().map(fk_to_json).collect::<Vec<_>>(),
+                "indexes": t.indexes.iter().map(|i| json!({"name": i.name, "columns": i.columns, "unique": i.unique})).collect::<Vec<_>>(),
+            }),
+        );
+    }
+    let names = ["name", "type", "nullable", "primary_key", "generated"];
+    if !matches!(f, OutFormat::Table | OutFormat::Markdown) {
+        return list(out, f, &names, columns);
+    }
+    let md = f == OutFormat::Markdown;
+    let heading = |out: &mut dyn Write, title: &str| -> io::Result<()> {
+        if md {
+            writeln!(out, "\n## {title}\n")
+        } else {
+            writeln!(out, "\n{title}:")
+        }
+    };
+    let item = |out: &mut dyn Write, line: String| -> io::Result<()> {
+        if md {
+            writeln!(out, "- {line}")
+        } else {
+            writeln!(out, "  {line}")
+        }
+    };
+    let title = format!(
+        "{} {}.{}",
+        table_type(t.table.kind),
+        t.table.schema,
+        t.table.name
+    );
+    if md {
+        writeln!(out, "# {title}\n")?;
+    } else {
+        writeln!(out, "{title}\n")?;
+    }
+    list(out, f, &names, columns)?;
+    if !t.foreign_keys.is_empty() {
+        heading(out, "Foreign keys")?;
+        for fk in &t.foreign_keys {
+            item(
+                out,
+                format!(
+                    "({}) -> {}.{} ({})",
+                    fk.from_columns.join(", "),
+                    fk.to_schema,
+                    fk.to_table,
+                    fk.to_columns.join(", ")
+                ),
+            )?;
+        }
+    }
+    if !d.fks_to.is_empty() {
+        heading(out, "Referenced by")?;
+        for fk in &d.fks_to {
+            item(
+                out,
+                format!(
+                    "{}.{} ({}) -> ({})",
+                    fk.from_schema,
+                    fk.from_table,
+                    fk.from_columns.join(", "),
+                    fk.to_columns.join(", ")
+                ),
+            )?;
+        }
+    }
+    if !t.indexes.is_empty() {
+        heading(out, "Indexes")?;
+        for i in &t.indexes {
+            let unique = if i.unique { " unique" } else { "" };
+            item(
+                out,
+                format!("{} ({}){unique}", i.name, i.columns.join(", ")),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Prints an error: JSON on standard output for the JSON formats (so an
+/// agent always reads valid JSON), one or two lines on stderr otherwise.
+pub fn error(
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    f: OutFormat,
+    e: &CliError,
+) -> io::Result<()> {
+    if matches!(f, OutFormat::Json | OutFormat::Jsonl) {
+        let mut body = json!({"code": e.code.as_str(), "message": e.message});
+        if let Some(h) = &e.hint {
+            body["hint"] = json!(h);
+        }
+        let v = json!({ "error": body });
+        return if f == OutFormat::Jsonl {
+            writeln!(out, "{v}")
+        } else {
+            write_json(out, &v)
+        };
+    }
+    writeln!(err, "databasetui: {}", e.message)?;
+    if let Some(h) = &e.hint {
+        writeln!(err, "{h}")?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::connections::{
+        ConnectionParams, PasswordMode, SshParams, TlsMode, TxDefault,
+    };
+    use crate::db::types::{
+        Column, ColumnInfo, DriverKind, ExecSummary, ForeignKey, IndexInfo, StatementKind,
+        TableDetail, TableType, Value,
+    };
+    use crate::headless::ErrorCode;
+    use std::time::Duration;
+
+    fn outcome(rows: Vec<Vec<Value>>, truncated: bool) -> QueryOutcome {
+        QueryOutcome {
+            columns: vec![
+                Column {
+                    name: "id".into(),
+                    type_name: "int4".into(),
+                },
+                Column {
+                    name: "name".into(),
+                    type_name: "text".into(),
+                },
+            ],
+            rows,
+            truncated,
+            summary: ExecSummary {
+                kind: StatementKind::Select,
+                rows_affected: None,
+                extra_results: 0,
+            },
+            elapsed: Duration::from_millis(12),
+            implicit_commit: false,
+        }
+    }
+
+    fn write_outcome(affected: u64, implicit_commit: bool) -> QueryOutcome {
+        QueryOutcome {
+            columns: vec![],
+            rows: vec![],
+            truncated: false,
+            summary: ExecSummary {
+                kind: StatementKind::Update,
+                rows_affected: Some(affected),
+                extra_results: 0,
+            },
+            elapsed: Duration::from_millis(3),
+            implicit_commit,
+        }
+    }
+
+    fn run_query(f: OutFormat, o: &QueryOutcome, limit: Option<usize>) -> (String, String) {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        query(&mut out, &mut err, f, o, limit, Dialect::Postgres).unwrap();
+        (
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    fn rows() -> Vec<Vec<Value>> {
+        vec![
+            vec![Value::Int(1), Value::Text("ana".into())],
+            vec![Value::Int(2), Value::Null],
+        ]
+    }
+
+    #[test]
+    fn default_format() {
+        assert_eq!(effective_format(None, true), OutFormat::Table);
+        assert_eq!(effective_format(None, false), OutFormat::Json);
+        assert_eq!(effective_format(Some(OutFormat::Csv), true), OutFormat::Csv);
+        assert_eq!(
+            effective_format(Some(OutFormat::Table), false),
+            OutFormat::Table
+        );
+    }
+
+    #[test]
+    fn query_json_envelope() {
+        let (out, err) = run_query(OutFormat::Json, &outcome(rows(), false), Some(200));
+        assert!(err.is_empty(), "{err}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "columns",
+                "elapsed_ms",
+                "row_count",
+                "rows",
+                "rows_affected",
+                "truncated"
+            ]
+        );
+        assert_eq!(
+            v["columns"][0],
+            serde_json::json!({"name": "id", "type": "int4"})
+        );
+        assert_eq!(v["rows"][0], serde_json::json!({"id": 1, "name": "ana"}));
+        assert_eq!(v["rows"][1]["name"], serde_json::Value::Null);
+        assert_eq!(v["row_count"], 2);
+        assert_eq!(v["truncated"], false);
+        assert_eq!(v["rows_affected"], serde_json::Value::Null);
+        assert_eq!(v["elapsed_ms"], 12);
+    }
+
+    #[test]
+    fn query_json_write() {
+        let (out, _) = run_query(OutFormat::Json, &write_outcome(1, false), Some(200));
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["rows"], serde_json::json!([]));
+        assert_eq!(v["rows_affected"], 1);
+    }
+
+    #[test]
+    fn query_table_truncates() {
+        let long = "x".repeat(100);
+        let o = outcome(
+            vec![
+                vec![Value::Int(1), Value::Text(long)],
+                vec![Value::Int(2), Value::Text("b".into())],
+                vec![Value::Int(3), Value::Text("c".into())],
+            ],
+            true,
+        );
+        let (out, err) = run_query(OutFormat::Table, &o, Some(3));
+        assert!(err.is_empty(), "{err}");
+        assert!(
+            out.contains(&format!("{}…", "x".repeat(TABLE_CELL_MAX - 1))),
+            "{out}"
+        );
+        assert!(!out.contains(&"x".repeat(TABLE_CELL_MAX)), "{out}");
+        assert_eq!(
+            out.lines().last(),
+            Some("3 rows (truncated at 3; use --limit)")
+        );
+        let (out, _) = run_query(OutFormat::Table, &outcome(rows(), false), Some(200));
+        insta::assert_snapshot!(out);
+    }
+
+    #[test]
+    fn query_table_writes() {
+        let (out, _) = run_query(OutFormat::Table, &write_outcome(1, false), None);
+        assert_eq!(out.trim(), "1 row affected");
+        let (out, _) = run_query(OutFormat::Table, &write_outcome(3, true), None);
+        assert!(out.starts_with("3 rows affected\n"), "{out}");
+        assert!(out.contains("implicit commit"), "{out}");
+    }
+
+    #[test]
+    fn query_csv_notice_on_stderr() {
+        let (out, err) = run_query(OutFormat::Csv, &outcome(rows(), true), Some(2));
+        assert_eq!(out, "id,name\n1,ana\n2,\n");
+        assert_eq!(
+            err.trim(),
+            "databasetui: 2 rows (truncated at 2; use --limit)"
+        );
+    }
+
+    #[test]
+    fn write_without_rows_non_table() {
+        let (out, err) = run_query(OutFormat::Csv, &write_outcome(1, false), None);
+        assert!(out.is_empty(), "{out}");
+        assert_eq!(err.trim(), "databasetui: 1 row affected");
+    }
+
+    fn conns() -> Vec<ConnectionConfig> {
+        vec![
+            ConnectionConfig {
+                id: "c1".into(),
+                name: "sales".into(),
+                kind: DriverKind::Postgres,
+                production: true,
+                transactions: TxDefault::Default,
+                ai_notice_accepted: false,
+                params: ConnectionParams::Network {
+                    host: "db.local".into(),
+                    port: 5432,
+                    user: "ana".into(),
+                    database: Some("sales".into()),
+                    password: PasswordMode::Keyring,
+                    tls: TlsMode::Prefer,
+                    tls_ca: None,
+                    ssh: Some(SshParams {
+                        host: "bastion".into(),
+                        user: None,
+                        port: None,
+                        identity_file: None,
+                        secrets: PasswordMode::None,
+                    }),
+                },
+            },
+            ConnectionConfig {
+                id: "c2".into(),
+                name: "demo".into(),
+                kind: DriverKind::Sqlite,
+                production: false,
+                transactions: TxDefault::Default,
+                ai_notice_accepted: false,
+                params: ConnectionParams::Sqlite {
+                    path: "/data/demo.db".into(),
+                },
+            },
+        ]
+    }
+
+    #[test]
+    fn connections_never_show_passwords() {
+        let mut out = Vec::new();
+        connections(&mut out, OutFormat::Json, &conns()).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(
+            v[0],
+            serde_json::json!({
+                "name": "sales", "id": "c1", "kind": "postgres", "target": "db.local:5432",
+                "database": "sales", "production": true, "ssh": "bastion", "password": "keyring"
+            })
+        );
+        assert_eq!(v[1]["target"], "/data/demo.db");
+        assert_eq!(v[1]["password"], "none");
+        assert_eq!(v[1]["ssh"], serde_json::Value::Null);
+        let mut out = Vec::new();
+        connections(&mut out, OutFormat::Table, &conns()).unwrap();
+        insta::assert_snapshot!(String::from_utf8(out).unwrap());
+    }
+
+    fn describe_fixture() -> Describe {
+        let fk = |from: &str, to: &str| ForeignKey {
+            name: Some(format!("{from}_fk")),
+            from_schema: "public".into(),
+            from_table: from.into(),
+            from_columns: vec!["x".into()],
+            to_schema: "public".into(),
+            to_table: to.into(),
+            to_columns: vec!["id".into()],
+        };
+        Describe {
+            detail: TableDetail {
+                table: TableInfo {
+                    schema: "public".into(),
+                    name: "orders".into(),
+                    kind: TableType::Table,
+                    partition_of: None,
+                },
+                columns: vec![ColumnInfo {
+                    name: "id".into(),
+                    type_name: "int4".into(),
+                    nullable: false,
+                    primary_key: true,
+                    generated: false,
+                }],
+                indexes: vec![IndexInfo {
+                    name: "orders_pkey".into(),
+                    columns: vec!["id".into()],
+                    unique: true,
+                }],
+                foreign_keys: vec![fk("orders", "customers")],
+            },
+            fks_to: vec![fk("items", "orders")],
+        }
+    }
+
+    #[test]
+    fn describe_json() {
+        let mut out = Vec::new();
+        describe(&mut out, OutFormat::Json, &describe_fixture()).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(
+            v["table"],
+            serde_json::json!({"schema": "public", "name": "orders", "type": "table"})
+        );
+        assert_eq!(v["columns"][0]["primary_key"], true);
+        assert_eq!(v["foreign_keys"][0]["references_table"], "customers");
+        assert_eq!(v["referenced_by"][0]["from_table"], "items");
+        assert_eq!(v["indexes"][0]["unique"], true);
+        let mut out = Vec::new();
+        describe(&mut out, OutFormat::Table, &describe_fixture()).unwrap();
+        insta::assert_snapshot!(String::from_utf8(out).unwrap());
+    }
+
+    #[test]
+    fn structure_lists() {
+        let mut out = Vec::new();
+        schemas(
+            &mut out,
+            OutFormat::Csv,
+            &[SchemaInfo {
+                name: "public".into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "name\npublic\n");
+        let t = [TableInfo {
+            schema: "public".into(),
+            name: "v".into(),
+            kind: TableType::View,
+            partition_of: None,
+        }];
+        let mut out = Vec::new();
+        tables(&mut out, OutFormat::Json, &t).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!([{"schema": "public", "name": "v", "type": "view"}])
+        );
+    }
+
+    #[test]
+    fn error_json_on_stdout() {
+        let e =
+            CliError::new(ErrorCode::ReadOnly, "This statement writes.").with_hint("Use --write.");
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        error(&mut out, &mut err, OutFormat::Json, &e).unwrap();
+        assert!(err.is_empty());
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"error": {"code": "read_only", "message": "This statement writes.", "hint": "Use --write."}})
+        );
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        error(&mut out, &mut err, OutFormat::Table, &e).unwrap();
+        assert!(out.is_empty());
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            "databasetui: This statement writes.\nUse --write.\n"
+        );
+    }
+}
