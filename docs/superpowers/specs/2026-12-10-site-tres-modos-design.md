@@ -1,14 +1,14 @@
 # Site: TUI, CLI e MCP na página inicial — design
 
 Data: 2026-12-10
-Status: aprovado ("pode seguir, faz tudo e me entrega pronto")
+Status: implementado (aprovado: "pode seguir, faz tudo e me entrega pronto")
 
 ## 1. Intenção
 
 O `databasetui` deixou de ser só uma IDE SQL no terminal: a 0.7.0 trouxe a linha de comando
 (`databasetui query`, `tables`, `describe`…) e a 0.8.0 o servidor MCP (`databasetui mcp`). A
 documentação já cobre os dois, mas a página inicial do site (`site/`, Astro) não fala de
-nenhum: abre com "Uma IDE SQL completa no seu terminal." e segue com 22 seções, todas da TUI.
+nenhum: abre com "Uma IDE SQL completa no seu terminal." e segue com 21 seções, todas da TUI.
 
 O usuário quer que o site mostre que o mesmo programa se usa de três jeitos — TUI, CLI e MCP —
 e que explore bastante a CLI e o MCP, sem perder a frase atual, de que ele gosta ("chama
@@ -175,13 +175,16 @@ A partir de `docs/*/guides/mcp.md`:
 
 ### 7.3 Capítulo TUI
 
-As 22 seções de hoje, na mesma ordem, sob o cabeçalho da TUI (título: "Uma IDE SQL completa
-no seu terminal"; decisão minha reaproveitar a frase).
+As 21 seções de hoje, na mesma ordem, sob o cabeçalho da TUI (título: "A IDE SQL no seu
+terminal" / "The SQL IDE in your terminal": na implementação, preferi não repetir palavra por
+palavra o `<h1>`, que está uma tela acima).
 
 ### 7.4 Números
 
 A faixa "Em números" ganha `3 — modos: TUI, CLI e MCP` e `6 — ferramentas no servidor MCP`
-(decisão minha; os números são conferidos contra a documentação).
+(decisão minha; os números são conferidos contra a documentação). Na implementação, eles
+entram no lugar de "13 snippets" e "21 cores de tema", para a faixa continuar com seis itens
+(a grade é de 6, 3 ou 2 colunas).
 
 ## 8. Demos novas
 
