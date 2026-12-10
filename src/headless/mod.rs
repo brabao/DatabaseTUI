@@ -6,6 +6,7 @@
 pub mod access;
 pub mod error;
 pub mod password;
+pub mod run;
 pub mod target;
 
 pub use error::{CliError, ErrorCode};

@@ -45,6 +45,7 @@ tokio = { version = "1.44", features = [
   "process",
   "io-util",
   "fs",
+  "signal",
 ] }
 # Network engines use rustls with the ring provider and the system's root
 # certificates (`tls = "verify-*"`), so the binary needs no OpenSSL.
