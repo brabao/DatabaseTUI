@@ -1455,6 +1455,7 @@ fn tunnel_config(ssh_host: &str, db: std::net::SocketAddr, mode: PasswordMode) -
     ConnectionConfig {
         id: CONN.into(),
         name: "tunnelled".into(),
+        group: None,
         kind: DriverKind::Postgres,
         production: false,
         transactions: TxDefault::Default,

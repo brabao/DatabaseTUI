@@ -57,6 +57,7 @@ pub fn parse_url(url: &str, production: bool) -> Result<ConnectionConfig, CliErr
     let bad = |what: &str| CliError::new(ErrorCode::Usage, format!("invalid --url: {what}"));
     let make = |kind: DriverKind, id: String, params: ConnectionParams| ConnectionConfig {
         name: id.clone(),
+        group: None,
         id,
         kind,
         production,
@@ -202,6 +203,7 @@ mod tests {
         ConnectionConfig {
             id: id.into(),
             name: name.into(),
+            group: None,
             kind: DriverKind::Sqlite,
             production: false,
             transactions: TxDefault::Default,

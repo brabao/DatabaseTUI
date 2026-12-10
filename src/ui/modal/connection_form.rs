@@ -585,6 +585,7 @@ impl ConnectionFormState {
         let config = ConnectionConfig {
             id: self.editing.clone().unwrap_or_else(new_id),
             name: name.to_string(),
+            group: None,
             kind: self.kind,
             production: self.production,
             transactions: self.transactions,

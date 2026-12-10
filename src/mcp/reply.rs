@@ -226,6 +226,7 @@ mod tests {
         let c = ConnectionConfig {
             id: "p1".into(),
             name: "prod".into(),
+            group: None,
             kind: DriverKind::Postgres,
             production: true,
             transactions: TxDefault::Default,
