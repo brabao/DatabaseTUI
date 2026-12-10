@@ -481,6 +481,13 @@ impl DbTree {
         }
     }
 
+    /// Opens the group of connection `conn` and selects its row (after a
+    /// save, so the connection does not vanish into a closed folder).
+    pub fn reveal_conn(&mut self, conn: &str) {
+        self.expand_group_of(conn);
+        self.selected_id = Some(RowId::Node(NodeKey::Conn(conn.to_string())));
+    }
+
     /// The display name of the group the selected row is or is in.
     pub fn selected_group(&self, cache: &MetadataCache) -> Option<String> {
         let lines = self.lines(cache);

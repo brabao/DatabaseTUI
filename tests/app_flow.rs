@@ -6706,3 +6706,28 @@ fn new_connection_from_a_group_fills_the_group() {
     assert_eq!(f.group, "gestcom");
     assert_eq!(f.groups, ["gestcom", "Vebi"]);
 }
+
+#[test]
+fn saving_into_a_closed_group_opens_it_and_selects_the_connection() {
+    let mut t = TestApp::with_connections_toml(
+        "[[connection]]\nid = \"a\"\nname = \"a\"\ngroup = \"Acme\"\nkind = \"sqlite\"\npath = \"/nonexistent/a.db\"\n\n\
+         [[connection]]\nid = \"b\"\nname = \"b\"\ngroup = \"Globex\"\nkind = \"sqlite\"\npath = \"/nonexistent/b.db\"\n",
+    );
+    t.key(KeyCode::Char('2'), KeyModifiers::ALT);
+    let labels = |t: &TestApp| -> Vec<String> {
+        t.app.db_tree_rows().into_iter().map(|r| r.label).collect()
+    };
+    assert_eq!(labels(&t), ["Acme", "Globex"]);
+    t.plain(KeyCode::Down);
+    t.plain(KeyCode::Char('a'));
+    t.type_str("c");
+    t.plain(KeyCode::Tab); // Group: Globex, filled in
+    t.plain(KeyCode::Tab);
+    t.plain(KeyCode::Tab);
+    t.type_str("/tmp/c.db");
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    assert_eq!(labels(&t), ["Acme", "Globex", "b", "c"]);
+    let rows = t.app.db_tree_rows();
+    assert_eq!(rows[t.app.tree_selected_index()].label, "c");
+}

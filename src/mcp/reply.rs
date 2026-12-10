@@ -10,7 +10,7 @@ use serde_json::{json, Value as Json};
 use super::access::access;
 use super::tools::Policy;
 use crate::cli::{render, OutFormat};
-use crate::config::connections::ConnectionConfig;
+use crate::config::connections::{display_order, ConnectionConfig};
 use crate::db::types::{SchemaInfo, TableInfo};
 use crate::headless::run::{Describe, QueryOutcome};
 use crate::headless::CliError;
@@ -92,7 +92,9 @@ fn fit(v: &mut Json) {
 pub fn connections(cs: &[ConnectionConfig], p: &Policy) -> Json {
     let mut list = rendered(|out| render::connections(out, OutFormat::Json, cs));
     if let Some(items) = list.as_array_mut() {
-        for (item, c) in items.iter_mut().zip(cs) {
+        // The list is in display order (groups first), not file order.
+        for (item, i) in items.iter_mut().zip(display_order(cs)) {
+            let c = &cs[i];
             item["access"] = json!(access(c.production, p));
         }
     }
@@ -253,5 +255,38 @@ mod tests {
         assert_eq!(item["access"], "read");
         assert_eq!(item["password"], "keyring");
         assert!(!v.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn access_follows_each_connection_when_groups_reorder_the_list() {
+        let sqlite = |id: &str, group: Option<&str>, production: bool| ConnectionConfig {
+            id: id.into(),
+            name: id.into(),
+            group: group.map(Into::into),
+            kind: DriverKind::Sqlite,
+            production,
+            transactions: TxDefault::Default,
+            ai_notice_accepted: false,
+            params: ConnectionParams::Sqlite {
+                path: format!("/tmp/{id}.db").into(),
+            },
+        };
+        // In the file, the production connection comes first; on the list,
+        // the group comes first.
+        let cs = [
+            sqlite("prod", None, true),
+            sqlite("dev", Some("Acme"), false),
+        ];
+        let p = Policy {
+            write: true,
+            allow_production: false,
+            max_rows: 1000,
+        };
+        let v = connections(&cs, &p);
+        let list = v["connections"].as_array().unwrap();
+        assert_eq!(list[0]["name"], "dev");
+        assert_eq!(list[0]["access"], "write", "{v}");
+        assert_eq!(list[1]["name"], "prod");
+        assert_eq!(list[1]["access"], "read", "{v}");
     }
 }
