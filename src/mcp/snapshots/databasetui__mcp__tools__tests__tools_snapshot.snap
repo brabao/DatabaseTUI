@@ -1,0 +1,192 @@
+---
+source: src/mcp/tools.rs
+expression: "serde_json::to_string_pretty(&tools(&policy(true, false))).unwrap()"
+---
+[
+  {
+    "name": "list_connections",
+    "description": "List the saved connections this server can use: name, engine, target, database, whether it is a production connection, and \"access\": \"read\" or \"write\" (what this server allows on it). Start here. Never shows a password.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {},
+      "required": [],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "list_schemas",
+    "description": "List the schemas of a connection (the databases, on MySQL and MariaDB).",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "connection": {
+          "description": "Name (any case) or id of a saved connection, as list_connections shows it.",
+          "type": "string"
+        },
+        "database": {
+          "description": "A database other than the connection's own (optional; MySQL/MariaDB call it a schema too).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "connection"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "list_tables",
+    "description": "List the tables and views of a schema, with their type.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "connection": {
+          "description": "Name (any case) or id of a saved connection, as list_connections shows it.",
+          "type": "string"
+        },
+        "database": {
+          "description": "A database other than the connection's own (optional; MySQL/MariaDB call it a schema too).",
+          "type": "string"
+        },
+        "schema": {
+          "description": "Schema name (optional; default: the connection's default schema, such as public or main).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "connection"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "describe_table",
+    "description": "Describe one table or view: columns (type, nullable, default, primary key), foreign keys in both directions and indexes. Use it instead of guessing column names.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "connection": {
+          "description": "Name (any case) or id of a saved connection, as list_connections shows it.",
+          "type": "string"
+        },
+        "database": {
+          "description": "A database other than the connection's own (optional; MySQL/MariaDB call it a schema too).",
+          "type": "string"
+        },
+        "schema": {
+          "description": "Schema name (optional).",
+          "type": "string"
+        },
+        "table": {
+          "description": "Table or view name; schema.table also works.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "connection",
+        "table"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "query",
+    "description": "Run exactly one read-only SQL statement (SELECT, WITH, SHOW, EXPLAIN, ...) and return its columns and rows as JSON. The database itself enforces read-only: a statement that writes is refused before it runs. Select only the columns you need.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "connection": {
+          "description": "Name (any case) or id of a saved connection, as list_connections shows it.",
+          "type": "string"
+        },
+        "database": {
+          "description": "A database other than the connection's own (optional; MySQL/MariaDB call it a schema too).",
+          "type": "string"
+        },
+        "limit": {
+          "description": "Most rows to return (default 200, at most 1000). A cut result says \"truncated\": true.",
+          "maximum": 1000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "sql": {
+          "description": "Exactly one SQL statement, in the connection's dialect.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "connection",
+        "sql"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "execute",
+    "description": "Run exactly one SQL statement that may write (INSERT, UPDATE, DELETE, DDL), in its own transaction: committed when it succeeds, rolled back on an error or a timeout. Returns rows_affected, and the rows of a RETURNING clause. Production connections are read-only here. Use query for reads.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "connection": {
+          "description": "Name (any case) or id of a saved connection, as list_connections shows it.",
+          "type": "string"
+        },
+        "database": {
+          "description": "A database other than the connection's own (optional; MySQL/MariaDB call it a schema too).",
+          "type": "string"
+        },
+        "limit": {
+          "description": "Most rows to return (default 200, at most 1000). A cut result says \"truncated\": true.",
+          "maximum": 1000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "sql": {
+          "description": "Exactly one SQL statement, in the connection's dialect.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "connection",
+        "sql"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  }
+]

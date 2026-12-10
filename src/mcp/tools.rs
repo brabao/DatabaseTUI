@@ -1,0 +1,489 @@
+//! The MCP server's tools: their specs, the parsing of a call's arguments
+//! and the server's instructions (design §6).
+
+use std::sync::Arc;
+
+use rmcp::model::{JsonObject, Tool, ToolAnnotations};
+use serde_json::{json, Map, Value as Json};
+
+/// Rows a `query` or `execute` returns when the call names no `limit`.
+pub const DEFAULT_LIMIT: usize = crate::cli::DEFAULT_LIMIT;
+
+/// What the server was started to allow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Policy {
+    /// `--write`: the `execute` tool exists.
+    pub write: bool,
+    /// `--allow-production`: `execute` may write on production connections.
+    pub allow_production: bool,
+    /// `--max-rows`: the highest `limit` a call may ask for.
+    pub max_rows: usize,
+}
+
+/// The connection a call works on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conn {
+    /// A saved connection's name or id.
+    pub connection: String,
+    /// A database other than the connection's own.
+    pub database: Option<String>,
+}
+
+/// A parsed tool call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Call {
+    /// `list_connections`
+    ListConnections,
+    /// `list_schemas`
+    ListSchemas {
+        /// The connection.
+        conn: Conn,
+    },
+    /// `list_tables`
+    ListTables {
+        /// The connection.
+        conn: Conn,
+        /// The schema (`None`: the session's default).
+        schema: Option<String>,
+    },
+    /// `describe_table`
+    Describe {
+        /// The connection.
+        conn: Conn,
+        /// `table`, or `schema.table` when `schema` is `None`.
+        table: String,
+        /// The schema.
+        schema: Option<String>,
+    },
+    /// `query`: read-only.
+    Query {
+        /// The connection.
+        conn: Conn,
+        /// One statement.
+        sql: String,
+        /// Rows to return.
+        limit: usize,
+    },
+    /// `execute`: may write.
+    Execute {
+        /// The connection.
+        conn: Conn,
+        /// One statement.
+        sql: String,
+        /// Rows to return (`RETURNING`).
+        limit: usize,
+    },
+}
+
+const CONNECTION: &str =
+    "Name (any case) or id of a saved connection, as list_connections shows it.";
+const DATABASE: &str =
+    "A database other than the connection's own (optional; MySQL/MariaDB call it a schema too).";
+
+fn string(description: &str) -> Json {
+    json!({ "type": "string", "description": description })
+}
+
+fn limit(max_rows: usize) -> Json {
+    let default = DEFAULT_LIMIT.min(max_rows);
+    json!({
+        "type": "integer",
+        "minimum": 1,
+        "maximum": max_rows,
+        "description": format!(
+            "Most rows to return (default {default}, at most {max_rows}). A cut result says \
+             \"truncated\": true."
+        ),
+    })
+}
+
+/// A closed object schema: `fields` are its properties, `required` the
+/// names that must be given.
+fn schema(fields: &[(&str, Json)], required: &[&str]) -> Arc<JsonObject> {
+    let props: Map<String, Json> = fields
+        .iter()
+        .map(|(n, v)| ((*n).to_owned(), v.clone()))
+        .collect();
+    let mut o = Map::new();
+    o.insert("type".into(), json!("object"));
+    o.insert("properties".into(), Json::Object(props));
+    o.insert("required".into(), json!(required));
+    o.insert("additionalProperties".into(), json!(false));
+    Arc::new(o)
+}
+
+fn read_only() -> ToolAnnotations {
+    ToolAnnotations::new()
+        .read_only(true)
+        .destructive(false)
+        .idempotent(true)
+        .open_world(false)
+}
+
+/// The tools of a server started with `p`, in a fixed order.
+pub fn tools(p: &Policy) -> Vec<Tool> {
+    let conn = ("connection", string(CONNECTION));
+    let db = ("database", string(DATABASE));
+    let mut out = vec![
+        Tool::new(
+            "list_connections",
+            "List the saved connections this server can use: name, engine, target, database, \
+             whether it is a production connection, and \"access\": \"read\" or \"write\" (what \
+             this server allows on it). Start here. Never shows a password.",
+            schema(&[], &[]),
+        )
+        .annotate(read_only()),
+        Tool::new(
+            "list_schemas",
+            "List the schemas of a connection (the databases, on MySQL and MariaDB).",
+            schema(&[conn.clone(), db.clone()], &["connection"]),
+        )
+        .annotate(read_only()),
+        Tool::new(
+            "list_tables",
+            "List the tables and views of a schema, with their type.",
+            schema(
+                &[
+                    conn.clone(),
+                    (
+                        "schema",
+                        string("Schema name (optional; default: the connection's default schema, such as public or main)."),
+                    ),
+                    db.clone(),
+                ],
+                &["connection"],
+            ),
+        )
+        .annotate(read_only()),
+        Tool::new(
+            "describe_table",
+            "Describe one table or view: columns (type, nullable, default, primary key), foreign \
+             keys in both directions and indexes. Use it instead of guessing column names.",
+            schema(
+                &[
+                    conn.clone(),
+                    ("table", string("Table or view name; schema.table also works.")),
+                    ("schema", string("Schema name (optional).")),
+                    db.clone(),
+                ],
+                &["connection", "table"],
+            ),
+        )
+        .annotate(read_only()),
+        Tool::new(
+            "query",
+            "Run exactly one read-only SQL statement (SELECT, WITH, SHOW, EXPLAIN, ...) and return \
+             its columns and rows as JSON. The database itself enforces read-only: a statement \
+             that writes is refused before it runs. Select only the columns you need.",
+            schema(
+                &[
+                    conn.clone(),
+                    ("sql", string("Exactly one SQL statement, in the connection's dialect.")),
+                    db.clone(),
+                    ("limit", limit(p.max_rows)),
+                ],
+                &["connection", "sql"],
+            ),
+        )
+        .annotate(read_only()),
+    ];
+    if p.write {
+        let production = if p.allow_production {
+            "Production connections are writable too, but destructive statements (DROP, \
+             TRUNCATE, DELETE or UPDATE without WHERE) are refused there."
+        } else {
+            "Production connections are read-only here."
+        };
+        out.push(
+            Tool::new(
+                "execute",
+                format!(
+                    "Run exactly one SQL statement that may write (INSERT, UPDATE, DELETE, DDL), in \
+                     its own transaction: committed when it succeeds, rolled back on an error or a \
+                     timeout. Returns rows_affected, and the rows of a RETURNING clause. {production} \
+                     Use query for reads."
+                ),
+                schema(
+                    &[
+                        conn,
+                        ("sql", string("Exactly one SQL statement, in the connection's dialect.")),
+                        db,
+                        ("limit", limit(p.max_rows)),
+                    ],
+                    &["connection", "sql"],
+                ),
+            )
+            .annotate(
+                ToolAnnotations::new()
+                    .read_only(false)
+                    .destructive(true)
+                    .idempotent(false)
+                    .open_world(false),
+            ),
+        );
+    }
+    out
+}
+
+/// The server's instructions to the agent.
+pub fn instructions(p: &Policy) -> String {
+    let access = match (p.write, p.allow_production) {
+        (false, _) => {
+            "This server is read-only: query runs reads only, and there is no execute tool."
+                .to_owned()
+        }
+        (true, false) => "The execute tool writes on non-production connections; production \
+                          connections are read-only here."
+            .to_owned(),
+        (true, true) => "The execute tool writes on every connection; on production ones, \
+                         destructive statements (DROP, TRUNCATE, DELETE or UPDATE without WHERE) \
+                         are refused."
+            .to_owned(),
+    };
+    format!(
+        "SQL databases, through the user's saved connections. Start with list_connections; \
+         explore with list_schemas, list_tables and describe_table before writing SQL. One \
+         statement per call, each in its own transaction. {access} Select only the columns you \
+         need and keep limit small (default {DEFAULT_LIMIT}). Errors come back as \
+         {{\"error\": {{\"code\", \"message\", \"hint\"}}}}: follow the hint."
+    )
+}
+
+/// Parses the arguments of a call to `name`. `Err` is the message of an
+/// invalid-params error.
+pub fn parse(name: &str, args: Option<&Map<String, Json>>, p: &Policy) -> Result<Call, String> {
+    let empty = Map::new();
+    let a = Args {
+        map: args.unwrap_or(&empty),
+    };
+    let allowed: &[&str] = match name {
+        "list_connections" => &[],
+        "list_schemas" => &["connection", "database"],
+        "list_tables" => &["connection", "schema", "database"],
+        "describe_table" => &["connection", "table", "schema", "database"],
+        "query" => &["connection", "sql", "database", "limit"],
+        "execute" if p.write => &["connection", "sql", "database", "limit"],
+        _ => return Err(format!("unknown tool '{name}'")),
+    };
+    if let Some(extra) = a.map.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(format!("'{name}' takes no argument '{extra}'"));
+    }
+    let conn = || -> Result<Conn, String> {
+        Ok(Conn {
+            connection: a.required("connection")?,
+            database: a.optional("database")?,
+        })
+    };
+    Ok(match name {
+        "list_connections" => Call::ListConnections,
+        "list_schemas" => Call::ListSchemas { conn: conn()? },
+        "list_tables" => Call::ListTables {
+            conn: conn()?,
+            schema: a.optional("schema")?,
+        },
+        "describe_table" => Call::Describe {
+            conn: conn()?,
+            table: a.required("table")?,
+            schema: a.optional("schema")?,
+        },
+        "query" => Call::Query {
+            conn: conn()?,
+            sql: a.required("sql")?,
+            limit: a.limit(p.max_rows)?,
+        },
+        _ => Call::Execute {
+            conn: conn()?,
+            sql: a.required("sql")?,
+            limit: a.limit(p.max_rows)?,
+        },
+    })
+}
+
+struct Args<'a> {
+    map: &'a Map<String, Json>,
+}
+
+impl Args<'_> {
+    fn optional(&self, k: &str) -> Result<Option<String>, String> {
+        match self.map.get(k) {
+            None | Some(Json::Null) => Ok(None),
+            Some(Json::String(s)) if !s.trim().is_empty() => Ok(Some(s.clone())),
+            Some(_) => Err(format!("'{k}' must be a non-empty string")),
+        }
+    }
+
+    fn required(&self, k: &str) -> Result<String, String> {
+        self.optional(k)?
+            .ok_or_else(|| format!("'{k}' is required (a non-empty string)"))
+    }
+
+    fn limit(&self, max_rows: usize) -> Result<usize, String> {
+        let bad = || format!("'limit' must be an integer from 1 to {max_rows}");
+        match self.map.get("limit") {
+            None | Some(Json::Null) => Ok(DEFAULT_LIMIT.min(max_rows)),
+            Some(v) => match v.as_u64() {
+                Some(n) if n >= 1 && n <= max_rows as u64 => Ok(n as usize),
+                _ => Err(bad()),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn policy(write: bool, allow_production: bool) -> Policy {
+        Policy {
+            write,
+            allow_production,
+            max_rows: 1000,
+        }
+    }
+
+    fn names(p: &Policy) -> Vec<String> {
+        tools(p).into_iter().map(|t| t.name.into_owned()).collect()
+    }
+
+    fn args(v: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn read_only_server_has_no_execute() {
+        assert_eq!(
+            names(&policy(false, false)),
+            [
+                "list_connections",
+                "list_schemas",
+                "list_tables",
+                "describe_table",
+                "query"
+            ]
+        );
+    }
+
+    #[test]
+    fn write_server_has_execute() {
+        assert_eq!(names(&policy(true, false)).last().unwrap(), "execute");
+        let t = tools(&policy(true, false));
+        let execute = t.iter().find(|t| t.name == "execute").unwrap();
+        let a = execute.annotations.as_ref().unwrap();
+        assert_eq!(a.read_only_hint, Some(false));
+        assert_eq!(a.destructive_hint, Some(true));
+        let query = t.iter().find(|t| t.name == "query").unwrap();
+        assert_eq!(
+            query.annotations.as_ref().unwrap().read_only_hint,
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn tools_snapshot() {
+        insta::assert_snapshot!(serde_json::to_string_pretty(&tools(&policy(true, false))).unwrap());
+    }
+
+    #[test]
+    fn parse_query_defaults_limit() {
+        let p = policy(false, false);
+        let call = parse(
+            "query",
+            Some(&args(json!({"connection": "sales", "sql": "select 1"}))),
+            &p,
+        )
+        .unwrap();
+        assert_eq!(
+            call,
+            Call::Query {
+                conn: Conn {
+                    connection: "sales".into(),
+                    database: None
+                },
+                sql: "select 1".into(),
+                limit: 200,
+            }
+        );
+        let call = parse(
+            "describe_table",
+            Some(&args(
+                json!({"connection": "s", "table": "t", "schema": "public", "database": "d"}),
+            )),
+            &p,
+        )
+        .unwrap();
+        assert_eq!(
+            call,
+            Call::Describe {
+                conn: Conn {
+                    connection: "s".into(),
+                    database: Some("d".into())
+                },
+                table: "t".into(),
+                schema: Some("public".into()),
+            }
+        );
+        assert_eq!(
+            parse("list_connections", None, &p).unwrap(),
+            Call::ListConnections
+        );
+    }
+
+    #[test]
+    fn parse_rejects() {
+        let p = Policy {
+            write: false,
+            allow_production: false,
+            max_rows: 50,
+        };
+        let e = |name: &str, v: serde_json::Value| parse(name, Some(&args(v)), &p).unwrap_err();
+        assert!(e("query", json!({"sql": "select 1"})).contains("connection"));
+        assert!(e("query", json!({"connection": "s", "sql": 1})).contains("sql"));
+        assert!(e("query", json!({"connection": "s", "sql": "x", "limit": 0})).contains("limit"));
+        assert!(e("query", json!({"connection": "s", "sql": "x", "limit": 51})).contains("50"));
+        assert!(e(
+            "query",
+            json!({"connection": "s", "sql": "x", "limit": 1.5})
+        )
+        .contains("limit"));
+        assert!(e("query", json!({"connection": "s", "sql": "x", "foo": 1})).contains("foo"));
+        assert!(e("list_schemas", json!({"connection": ""})).contains("connection"));
+        assert!(e("nope", json!({})).contains("nope"));
+        // `execute` does not exist on a read-only server.
+        assert!(e("execute", json!({"connection": "s", "sql": "x"})).contains("execute"));
+        assert!(parse("query", None, &p).unwrap_err().contains("connection"));
+    }
+
+    #[test]
+    fn small_max_rows_lowers_the_default() {
+        let p = Policy {
+            write: false,
+            allow_production: false,
+            max_rows: 50,
+        };
+        let call = parse(
+            "query",
+            Some(&args(json!({"connection": "s", "sql": "select 1"}))),
+            &p,
+        )
+        .unwrap();
+        assert!(matches!(call, Call::Query { limit: 50, .. }));
+        let t = tools(&p);
+        let q = t.iter().find(|t| t.name == "query").unwrap();
+        let d = q.input_schema["properties"]["limit"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(d.contains("default 50, at most 50"), "{d}");
+    }
+
+    #[test]
+    fn instructions_say_the_policy() {
+        let ro = instructions(&policy(false, false));
+        assert!(ro.contains("read-only"), "{ro}");
+        assert!(ro.contains("list_connections"), "{ro}");
+        let w = instructions(&policy(true, false));
+        assert!(w.contains("production connections are read-only"), "{w}");
+        let wp = instructions(&policy(true, true));
+        assert!(wp.contains("destructive"), "{wp}");
+    }
+}
