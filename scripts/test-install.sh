@@ -504,10 +504,10 @@ grep -v '^main "\$@"$' "$installer" >"$work/no main.sh"
 if truncated_runs_nothing "without the main line" "$work/no main.sh"; then
     pass "installer without the main line installs nothing"
 fi
-lines=$(wc -l <"$installer")
+line_count=$(wc -l <"$installer")
 n=1
 cut_ok=1
-while [ "$n" -lt "$lines" ]; do
+while [ "$n" -lt "$line_count" ]; do
     head -n "$n" "$installer" >"$work/cut.sh"
     truncated_runs_nothing "first $n lines" "$work/cut.sh" || cut_ok=0
     n=$((n + 5))
