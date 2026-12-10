@@ -1,7 +1,7 @@
 # Grupos de conexões — Design
 
 Data: 2026-12-10
-Status: em revisão com o usuário.
+Status: aprovado pelo usuário ("aprovado, pode seguir").
 Relacionados: `2026-12-10-modo-cli-design.md` (CLI, `find_saved`, senhas por
 variável de ambiente), `2026-12-10-mcp-local-design.md` (servidor MCP,
 `--connections`), `2026-12-07-redesenho-icones-design.md` (ícones da árvore).
