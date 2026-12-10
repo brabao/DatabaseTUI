@@ -530,3 +530,25 @@ fn exits_on_stdin_close() {
     let m = Mcp::legacy(&h, &[]);
     assert_eq!(m.finish(), Some(0));
 }
+
+#[test]
+fn missing_password_names_the_variable() {
+    let h = Home::new();
+    let toml = h.home().join("config").join("connections.toml");
+    let mut text = std::fs::read_to_string(&toml).unwrap();
+    text.push_str(
+        "\n[[connection]]\nid = \"v1\"\nname = \"Vendas Prod\"\nkind = \"postgres\"\nproduction = true\n\
+         host = \"127.0.0.1\"\nport = 9\nuser = \"u\"\ndatabase = \"d\"\npassword = \"ask\"\n",
+    );
+    std::fs::write(&toml, text).unwrap();
+    let mut m = Mcp::legacy(&h, &[]);
+    let r = m.call(
+        "query",
+        json!({"connection": "vendas prod", "sql": "select 1"}),
+    );
+    let e = tool_err(&r);
+    assert_eq!(e["code"], "password_required", "{r}");
+    let hint = e["hint"].as_str().unwrap();
+    assert!(hint.contains("DATABASETUI_PASSWORD_VENDAS_PROD"), "{hint}");
+    assert!(!hint.contains("--password-stdin"), "{hint}");
+}

@@ -19,8 +19,9 @@ use super::access::{plan, Plan};
 use super::reply;
 use super::sessions::Sessions;
 use super::tools::{self, Call, Conn, Policy};
-use crate::cli::exec::{explain, history_entry, load_store, record, resolve_secret};
+use crate::cli::exec::{history_entry, load_store, record, resolve_secret};
 use crate::config::connections::ConnectionConfig;
+use crate::headless::password;
 use crate::headless::run::{self, QueryOutcome};
 use crate::headless::target::{find_saved, Target};
 use crate::headless::{CliError, ErrorCode};
@@ -47,6 +48,19 @@ pub struct Server {
 struct Visible {
     connections: Vec<ConnectionConfig>,
     names: Vec<String>,
+}
+
+/// Adds what to do to errors the agent (or the user who configures the
+/// server) can act on.
+fn explain(e: CliError, target: &Target, names: &[String]) -> CliError {
+    match e.code {
+        ErrorCode::PasswordRequired => password::missing_for_mcp(target, names),
+        ErrorCode::Ssh if e.hint.is_none() => e.with_hint(
+            "The MCP server answers no SSH questions: use ssh-agent or a key without a \
+             passphrase, and a host already in known_hosts.",
+        ),
+        _ => e,
+    }
 }
 
 impl Server {
