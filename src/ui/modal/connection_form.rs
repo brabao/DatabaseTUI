@@ -10,7 +10,8 @@ use std::path::PathBuf;
 use super::form_ssh::{placeholder, preview_rows, SshPreview};
 use super::{field_view, ModalOutcome};
 use crate::config::connections::{
-    ConnectionConfig, ConnectionParams, PasswordMode, SshParams, TlsMode, TxDefault,
+    normalize_group, ConnectionConfig, ConnectionParams, PasswordMode, SshParams, TlsMode,
+    TxDefault,
 };
 use crate::db::types::DriverKind;
 use crate::i18n::{tr, Msg};
@@ -23,6 +24,8 @@ use crate::ui::theme::Theme;
 pub enum FormField {
     /// Display name.
     Name,
+    /// Group (company or client folder); empty for none.
+    Group,
     /// Engine.
     Kind,
     /// SQLite file path.
@@ -182,6 +185,11 @@ pub struct ConnectionFormState {
     pub production: bool,
     /// Transactions field.
     pub transactions: TxDefault,
+    /// Group field (empty: no group).
+    pub group: String,
+    /// The groups other connections are in, for the group field's
+    /// suggestion. Not part of what was typed.
+    pub groups: Vec<String>,
     /// Focused field.
     pub field: FormField,
     /// Validation message shown under the fields.
@@ -248,6 +256,8 @@ impl Clone for ConnectionFormState {
             tls_ca: self.tls_ca.clone(),
             production: self.production,
             transactions: self.transactions,
+            group: self.group.clone(),
+            groups: self.groups.clone(),
             field: self.field,
             error: self.error,
             test: self.test.clone(),
@@ -286,6 +296,7 @@ impl PartialEq for ConnectionFormState {
             && self.tls_ca == other.tls_ca
             && self.production == other.production
             && self.transactions == other.transactions
+            && self.group == other.group
             && self.field == other.field
             && self.error == other.error
             && self.test == other.test
@@ -325,6 +336,8 @@ impl Default for ConnectionFormState {
             tls_ca: String::new(),
             production: false,
             transactions: TxDefault::default(),
+            group: String::new(),
+            groups: Vec::new(),
             field: FormField::Name,
             error: None,
             test: TestState::Idle,
@@ -345,6 +358,41 @@ impl Default for ConnectionFormState {
 }
 
 impl ConnectionFormState {
+    /// A new-connection form in group `group`; `groups` are the existing
+    /// groups the group field suggests.
+    pub fn new_in(group: Option<String>, groups: Vec<String>) -> Self {
+        ConnectionFormState {
+            group: group.unwrap_or_default(),
+            groups,
+            ..Default::default()
+        }
+    }
+
+    /// The first existing group the typed group starts (any case), when
+    /// it is not that group already.
+    pub fn suggested_group(&self) -> Option<&str> {
+        let typed = self.group.to_lowercase();
+        if typed.trim().is_empty() {
+            return None;
+        }
+        self.groups
+            .iter()
+            .find(|g| {
+                let lower = g.to_lowercase();
+                lower != typed && lower.starts_with(&typed)
+            })
+            .map(String::as_str)
+    }
+
+    /// What [`Self::suggested_group`] adds to the typed text.
+    pub fn suggestion(&self) -> Option<&str> {
+        let g = self.suggested_group()?;
+        // Cut by characters, as typed (a lowercase can differ in length).
+        let n = self.group.chars().count();
+        let at = g.char_indices().nth(n).map_or(g.len(), |(i, _)| i);
+        Some(&g[at..])
+    }
+
     /// A form pre-filled with `c`, for editing. The password field starts
     /// empty (it keeps the saved password).
     pub fn edit(c: &ConnectionConfig) -> Self {
@@ -352,6 +400,7 @@ impl ConnectionFormState {
             editing: Some(c.id.clone()),
             original_kind: Some(c.kind),
             name: c.name.clone(),
+            group: c.group.clone().unwrap_or_default(),
             kind: c.kind,
             production: c.production,
             transactions: c.transactions,
@@ -413,10 +462,18 @@ impl ConnectionFormState {
     pub fn fields(&self) -> Vec<FormField> {
         use FormField as F;
         if self.kind == DriverKind::Sqlite {
-            return vec![F::Name, F::Kind, F::Path, F::Production, F::Transactions];
+            return vec![
+                F::Name,
+                F::Group,
+                F::Kind,
+                F::Path,
+                F::Production,
+                F::Transactions,
+            ];
         }
         let mut out = vec![
             F::Name,
+            F::Group,
             F::Kind,
             F::Host,
             F::Port,
@@ -585,7 +642,7 @@ impl ConnectionFormState {
         let config = ConnectionConfig {
             id: self.editing.clone().unwrap_or_else(new_id),
             name: name.to_string(),
-            group: None,
+            group: normalize_group(&self.group),
             kind: self.kind,
             production: self.production,
             transactions: self.transactions,
@@ -625,6 +682,7 @@ impl ConnectionFormState {
     fn text_field(&mut self) -> Option<&mut String> {
         match self.field {
             FormField::Name => Some(&mut self.name),
+            FormField::Group => Some(&mut self.group),
             FormField::Path => Some(&mut self.path),
             FormField::Host => Some(&mut self.host),
             FormField::Port => Some(&mut self.port),
@@ -777,6 +835,12 @@ pub(super) fn form_key(form: &mut ConnectionFormState, key: KeyEvent) -> ModalOu
             Err(m) => form.error = Some(m),
         },
         KeyCode::Char(' ') | KeyCode::Right if form.field.is_choice() => form.step_choice(true),
+        KeyCode::Right if form.field == FormField::Group => {
+            // The group as the other connections spell it.
+            if let Some(g) = form.suggested_group().map(str::to_owned) {
+                form.group = g;
+            }
+        }
         KeyCode::Left if form.field.is_choice() => form.step_choice(false),
         KeyCode::Backspace => form.backspace(),
         KeyCode::Char(c)
@@ -800,6 +864,7 @@ const TEST_ROWS: usize = 6;
 pub(super) fn form_label_width() -> usize {
     [
         Msg::FormName,
+        Msg::FormGroup,
         Msg::FormKind,
         Msg::FormPath,
         Msg::FormHost,
@@ -933,6 +998,13 @@ fn body_rows(
     for field in f.fields() {
         let (label, rest): (Msg, Vec<Span>) = match field {
             FormField::Name => (Msg::FormName, text_field(&f.name)),
+            FormField::Group => {
+                let mut spans = text_field(&f.group);
+                if let Some(rest) = f.suggestion().filter(|_| f.field == FormField::Group) {
+                    spans.push(Span::styled(rest.to_owned(), dim));
+                }
+                (Msg::FormGroup, spans)
+            }
             FormField::Kind => (
                 Msg::FormKind,
                 choices(
@@ -1173,6 +1245,7 @@ pub(super) fn form_cursor(
     };
     let cols = match f.field {
         FormField::Name => shown(&f.name),
+        FormField::Group => shown(&f.group),
         FormField::Path => shown(&f.path),
         FormField::Host => shown(&f.host),
         FormField::Port => shown(&f.port),

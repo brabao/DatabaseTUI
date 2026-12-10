@@ -1638,7 +1638,7 @@ impl App {
             }
             ModalOutcome::NewConnection => {
                 // `run_after_pick` survives: saving the form runs the query.
-                self.modal = Some(Modal::ConnectionForm(Box::default()));
+                self.open_new_connection(None);
             }
         }
         Control::Continue

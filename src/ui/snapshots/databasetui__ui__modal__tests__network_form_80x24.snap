@@ -1,13 +1,12 @@
 ---
 source: src/ui/modal.rs
-assertion_line: 2632
 expression: term.backend()
 ---
 "                                                                                "
 "                                                                                "
-"                                                                                "
 "     ╭ Editar conexão ────────────────────────────────────────────────────╮     "
 "     │ Nome           app                                                 │     "
+"     │ Grupo                                                              │     "
 "     │ Tipo           sqlite  postgres  mysql  mariadb                    │     "
 "     │ Host           db.example.com                                      │     "
 "     │ Porta          5433                                                │     "

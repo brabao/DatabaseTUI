@@ -3001,6 +3001,67 @@ mod tests {
     }
 
     #[test]
+    fn group_field_follows_name() {
+        let f = ConnectionFormState::default();
+        assert_eq!(
+            &f.fields()[..3],
+            [FormField::Name, FormField::Group, FormField::Kind]
+        );
+        let f = ConnectionFormState::edit(&net_conn(TxDefault::Default));
+        assert_eq!(
+            &f.fields()[..3],
+            [FormField::Name, FormField::Group, FormField::Kind]
+        );
+    }
+
+    #[test]
+    fn group_is_saved_trimmed() {
+        let mut f = ConnectionFormState {
+            name: "d".into(),
+            path: "/tmp/x.db".into(),
+            group: "  Vebi ".into(),
+            ..Default::default()
+        };
+        let (c, _) = f.validate(|| "id".into()).unwrap();
+        assert_eq!(c.group.as_deref(), Some("Vebi"));
+        f.group = "   ".into();
+        let (c, _) = f.validate(|| "id".into()).unwrap();
+        assert_eq!(c.group, None);
+    }
+
+    #[test]
+    fn suggestion_completes_an_existing_group() {
+        let mut m = Modal::ConnectionForm(Box::new(ConnectionFormState::new_in(
+            None,
+            vec!["Gestcom".into(), "Vebi".into()],
+        )));
+        m.handle_key(key(KeyCode::Tab), 0);
+        assert_eq!(form_of(&m).field, FormField::Group);
+        assert_eq!(form_of(&m).suggestion(), None);
+        m.handle_key(key(KeyCode::Char('v')), 0);
+        m.handle_key(key(KeyCode::Char('e')), 0);
+        assert_eq!(form_of(&m).suggestion(), Some("bi"));
+        let text = render(&m, &[]);
+        assert!(text.contains("vebi"), "{text}");
+        m.handle_key(key(KeyCode::Right), 0);
+        assert_eq!(form_of(&m).group, "Vebi");
+        assert_eq!(form_of(&m).suggestion(), None);
+        let mut f = ConnectionFormState::new_in(None, vec!["Vebi".into()]);
+        f.group = "vebi".into();
+        assert_eq!(f.suggestion(), None);
+    }
+
+    #[test]
+    fn group_comes_with_the_form() {
+        let mut c = net_conn(TxDefault::Default);
+        c.group = Some("Vebi".into());
+        assert_eq!(ConnectionFormState::edit(&c).group, "Vebi");
+        let f = ConnectionFormState::new_in(Some("Gestcom".into()), vec![]);
+        assert_eq!(f.group, "Gestcom");
+        assert_eq!(f.field, FormField::Name);
+    }
+
+    #[test]
     fn form_tabs_validates_and_saves() {
         init(Locale::PtBr);
         let mut m = Modal::ConnectionForm(Box::default());
@@ -3010,6 +3071,7 @@ mod tests {
         };
         assert_eq!(f.error, Some(Msg::FormNameRequired));
         m.handle_key(key(KeyCode::Char('d')), 0);
+        m.handle_key(key(KeyCode::Tab), 0); // Group: left empty
         m.handle_key(key(KeyCode::Tab), 0);
         m.handle_key(key(KeyCode::Char('x')), 0); // Kind: ignored
         m.handle_key(key(KeyCode::Tab), 0);
@@ -3623,7 +3685,7 @@ mod tests {
         f.field = FormField::Host;
         f.test = TestState::Failed("connection refused (os error 111)".into());
         f.error = Some(Msg::FormUserRequired);
-        assert_eq!(f.fields().len(), 13);
+        assert_eq!(f.fields().len(), 14);
         let mut m = Modal::ConnectionForm(Box::new(f));
         let term = render_term(&m, 80, 24);
         let text: String = term
