@@ -5,10 +5,15 @@ expression: "serde_json::to_string_pretty(&tools(&policy(true, false))).unwrap()
 [
   {
     "name": "list_connections",
-    "description": "List the saved connections this server can use: name, engine, target, database, whether it is a production connection, and \"access\": \"read\" or \"write\" (what this server allows on it). Start here. Never shows a password.",
+    "description": "List the saved connections this server can use: name, group, engine, target, database, whether it is a production connection, and \"access\": \"read\" or \"write\" (what this server allows on it). Start here. Never shows a password.",
     "inputSchema": {
       "additionalProperties": false,
-      "properties": {},
+      "properties": {
+        "group": {
+          "description": "Only the connections of this group.",
+          "type": "string"
+        }
+      },
       "required": [],
       "type": "object"
     },
@@ -31,6 +36,10 @@ expression: "serde_json::to_string_pretty(&tools(&policy(true, false))).unwrap()
         },
         "database": {
           "description": "A database other than the connection's own (optional; MySQL/MariaDB call it a schema too).",
+          "type": "string"
+        },
+        "group": {
+          "description": "Group (company or client folder) of the connection, as list_connections shows it; give it when the user names one, or when two connections share a name.",
           "type": "string"
         }
       },
@@ -58,6 +67,10 @@ expression: "serde_json::to_string_pretty(&tools(&policy(true, false))).unwrap()
         },
         "database": {
           "description": "A database other than the connection's own (optional; MySQL/MariaDB call it a schema too).",
+          "type": "string"
+        },
+        "group": {
+          "description": "Group (company or client folder) of the connection, as list_connections shows it; give it when the user names one, or when two connections share a name.",
           "type": "string"
         },
         "schema": {
@@ -89,6 +102,10 @@ expression: "serde_json::to_string_pretty(&tools(&policy(true, false))).unwrap()
         },
         "database": {
           "description": "A database other than the connection's own (optional; MySQL/MariaDB call it a schema too).",
+          "type": "string"
+        },
+        "group": {
+          "description": "Group (company or client folder) of the connection, as list_connections shows it; give it when the user names one, or when two connections share a name.",
           "type": "string"
         },
         "schema": {
@@ -127,6 +144,10 @@ expression: "serde_json::to_string_pretty(&tools(&policy(true, false))).unwrap()
           "description": "A database other than the connection's own (optional; MySQL/MariaDB call it a schema too).",
           "type": "string"
         },
+        "group": {
+          "description": "Group (company or client folder) of the connection, as list_connections shows it; give it when the user names one, or when two connections share a name.",
+          "type": "string"
+        },
         "limit": {
           "description": "Most rows to return (default 200, at most 1000). A cut result says \"truncated\": true.",
           "maximum": 1000,
@@ -163,6 +184,10 @@ expression: "serde_json::to_string_pretty(&tools(&policy(true, false))).unwrap()
         },
         "database": {
           "description": "A database other than the connection's own (optional; MySQL/MariaDB call it a schema too).",
+          "type": "string"
+        },
+        "group": {
+          "description": "Group (company or client folder) of the connection, as list_connections shows it; give it when the user names one, or when two connections share a name.",
           "type": "string"
         },
         "limit": {
