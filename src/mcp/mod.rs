@@ -28,14 +28,21 @@ use crate::ssh::Tunnels;
 /// How long a cached session may stay unused before it is closed.
 pub const IDLE: Duration = Duration::from_secs(600);
 
-/// What `--group` and `--connections` leave the server: the group keys,
-/// their display names and the connection ids (each empty: no
-/// restriction). The names of `--connections` are looked up inside the
-/// groups. `Err` is the message of a usage error.
-fn restriction(
-    conns: &[ConnectionConfig],
-    args: &McpArgs,
-) -> Result<(Vec<String>, Vec<String>, Vec<String>), String> {
+/// What `--group` and `--connections` leave the server (each empty: no
+/// restriction).
+struct Restriction {
+    /// The group keys.
+    groups: Vec<String>,
+    /// Their display names.
+    group_names: Vec<String>,
+    /// The connection ids.
+    only: Vec<String>,
+}
+
+/// The [`Restriction`] of `args` over `conns`. The names of
+/// `--connections` are looked up inside the groups. `Err` is the message
+/// of a usage error.
+fn restriction(conns: &[ConnectionConfig], args: &McpArgs) -> Result<Restriction, String> {
     let mut keys = Vec::new();
     let mut names = Vec::new();
     for g in &args.groups {
@@ -63,7 +70,11 @@ fn restriction(
             Err(e) => return Err(format!("--connections: {}", e.message)),
         }
     }
-    Ok((keys, names, only))
+    Ok(Restriction {
+        groups: keys,
+        group_names: names,
+        only,
+    })
 }
 
 /// Runs the server until its input closes; returns the exit code.
@@ -81,7 +92,11 @@ pub fn run(args: McpArgs) -> i32 {
         Ok(s) => s,
         Err(e) => return fail(1, e.message),
     };
-    let (groups, group_names, only) = match restriction(&store.connections, &args) {
+    let Restriction {
+        groups,
+        group_names,
+        only,
+    } = match restriction(&store.connections, &args) {
         Ok(r) => r,
         Err(msg) => return fail(2, msg),
     };
