@@ -1,0 +1,104 @@
+---
+// The header that opens one chapter of the landing page (CLI, MCP or TUI): its label, title,
+// one sentence and the link to its guide. Its id is the mode, the anchor the opening's tabs
+// point to. The texts are landing[locale].chapters; the guide is chapterDocs.
+import { type Locale } from '../../i18n';
+import { type Mode } from '../../data/features';
+import { chapterDocs, landing } from '../../i18n/landing';
+
+interface Props {
+  locale: Locale;
+  mode: Mode;
+}
+
+const { locale, mode } = Astro.props;
+const t = landing[locale];
+const c = t.chapters[mode];
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+---
+
+<section id={mode} class="chapter" aria-labelledby={`${mode}-title`}>
+  <header class="head reveal">
+    <p class="eyebrow">{c.eyebrow}</p>
+    <h2 id={`${mode}-title`}>{c.title}</h2>
+    <p class="lead">{c.lead}</p>
+    <p class="more">
+      <a href={`${base}/${locale}/${chapterDocs[mode]}/`}>
+        {t.chapterLink}
+        <span aria-hidden="true">→</span>
+      </a>
+    </p>
+  </header>
+</section>
+
+<style>
+  .chapter {
+    position: relative;
+    max-width: 80rem;
+    margin: 0 auto;
+    padding: clamp(4rem, 12vh, 7rem) clamp(1rem, 4vw, 2.5rem) clamp(1rem, 3vh, 2rem);
+    scroll-margin-top: 4.5rem;
+  }
+  .chapter::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: 50%;
+    width: min(60rem, 90%);
+    height: 1px;
+    transform: translateX(-50%);
+    background: linear-gradient(90deg, transparent, rgb(86 182 194 / 0.4), rgb(122 162 247 / 0.4), transparent);
+  }
+  .head {
+    max-width: 44rem;
+    margin: 0 auto;
+    text-align: center;
+  }
+  .eyebrow {
+    margin: 0 0 0.75rem;
+    color: var(--dtui-teal);
+    font-family: var(--dtui-font-mono);
+    font-size: 0.875rem;
+    letter-spacing: 0.02em;
+  }
+  h2 {
+    margin: 0;
+    font-family: var(--dtui-font-mono);
+    font-size: clamp(2rem, 4.4vw, 3.25rem);
+    font-weight: 700;
+    line-height: 1.1;
+    letter-spacing: -0.035em;
+    color: #f4f6fa;
+    text-wrap: balance;
+  }
+  .lead {
+    margin: 1rem 0 0;
+    color: #a3a8b3;
+    font-size: 1.125rem;
+    text-wrap: balance;
+  }
+  .more {
+    margin: 1.25rem 0 0;
+  }
+  .more a {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    color: var(--dtui-teal);
+    font-family: var(--dtui-font-mono);
+    font-size: 0.9375rem;
+    font-weight: 600;
+    text-decoration: none;
+  }
+  .more span {
+    transition: transform 0.2s;
+  }
+  .more a:hover,
+  .more a:focus-visible {
+    color: #7fd4de;
+  }
+  .more a:hover span,
+  .more a:focus-visible span {
+    transform: translateX(4px);
+  }
+</style>

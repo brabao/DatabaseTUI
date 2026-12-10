@@ -1,10 +1,14 @@
 ---
-// The landing page of a language, built from src/data/features.ts: the opening (Hero), one
-// section per feature in the list's order (the demo alternating sides), the platforms and the
-// install section, inside the layout of the pages outside the docs (header, footer, fonts).
+// The landing page of a language, built from src/data/features.ts: the opening (Hero), then one
+// chapter per mode in `chapters` order (CLI, MCP, TUI), each a header (Chapter) followed by one
+// section per feature of that mode in the list's order, numbered within the chapter, the demo
+// alternating sides; then the platforms and the install section, inside the layout of the pages
+// outside the docs (header, footer, fonts).
 import Layout from '../../layouts/Landing.astro';
 import { type Locale } from '../../i18n';
-import { type Feature, features } from '../../data/features';
+import { type Feature, chapters, features } from '../../data/features';
+import { landing } from '../../i18n/landing';
+import Chapter from './Chapter.astro';
 import FeatureSection from './FeatureSection.astro';
 import Hero from './Hero.astro';
 import Install from './Install.astro';
@@ -17,22 +21,28 @@ interface Props {
 const { locale } = Astro.props;
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 const docsUrl = (feature: Feature) => `${base}/${locale}/${feature.docs}/`;
+const groups = chapters.map((mode) => ({ mode, items: features.filter((f) => f.mode === mode) }));
 ---
 
-<Layout locale={locale}>
+<Layout locale={locale} description={landing[locale].description}>
   <div class="landing">
     <div class="backdrop" aria-hidden="true"></div>
     <Hero locale={locale} />
     {
-      features.map((feature, i) => (
-        <FeatureSection
-          feature={feature}
-          locale={locale}
-          index={i + 1}
-          count={features.length}
-          docsUrl={docsUrl(feature)}
-          flip={i % 2 === 1}
-        />
+      groups.map(({ mode, items }) => (
+        <>
+          <Chapter locale={locale} mode={mode} />
+          {items.map((feature, i) => (
+            <FeatureSection
+              feature={feature}
+              locale={locale}
+              index={i + 1}
+              count={items.length}
+              docsUrl={docsUrl(feature)}
+              flip={i % 2 === 1}
+            />
+          ))}
+        </>
       ))
     }
     <Platforms locale={locale} />
