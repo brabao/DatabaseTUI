@@ -145,6 +145,8 @@ pub struct ConnArgs {
     pub timeout: Duration,
     /// Read the password from the first line of stdin.
     pub password_stdin: bool,
+    /// `--group`: look the saved connection up in this group only.
+    pub group: Option<String>,
 }
 
 /// The options of `mcp`.
@@ -169,6 +171,8 @@ pub enum Command {
     Connections {
         /// `--format`, if given.
         format: Option<OutFormat>,
+        /// `--group`: only the connections of this group.
+        group: Option<String>,
     },
     /// List schemas.
     Schemas {
@@ -218,7 +222,7 @@ impl Command {
     /// The `--format` given, if any.
     pub fn format(&self) -> Option<OutFormat> {
         match self {
-            Command::Connections { format }
+            Command::Connections { format, .. }
             | Command::Schemas { format, .. }
             | Command::Tables { format, .. }
             | Command::Describe { format, .. }
@@ -318,8 +322,17 @@ fn writing(c: CommandName) -> bool {
 fn mcp_only(c: CommandName) -> bool {
     c == CommandName::Mcp
 }
+fn every_command(_: CommandName) -> bool {
+    true
+}
 
-const OPTIONS: [OptSpec; 13] = [
+const OPTIONS: [OptSpec; 14] = [
+    OptSpec {
+        name: "--group",
+        short: None,
+        value: true,
+        applies: every_command,
+    },
     OptSpec {
         name: "--connection",
         short: Some("-c"),
@@ -482,7 +495,10 @@ fn parse_command(name: CommandName, args: &[String]) -> Result<Option<Command>, 
     let mut positional = positional.into_iter();
 
     if name == CommandName::Connections {
-        return Ok(Some(Command::Connections { format }));
+        return Ok(Some(Command::Connections {
+            format,
+            group: val("--group"),
+        }));
     }
     let timeout = match val("--timeout") {
         None => Duration::from_secs(DEFAULT_TIMEOUT_SECS),
@@ -539,6 +555,9 @@ fn parse_command(name: CommandName, args: &[String]) -> Result<Option<Command>, 
             }
             TargetSpec::Saved(c)
         }
+        (None, Some(_)) if flag("--group") => {
+            return Err("--group applies only to saved connections (--connection)".into())
+        }
         (None, Some(url)) => TargetSpec::Url {
             url,
             production: !flag("--not-production"),
@@ -549,6 +568,7 @@ fn parse_command(name: CommandName, args: &[String]) -> Result<Option<Command>, 
         database: val("--database"),
         timeout,
         password_stdin: flag("--password-stdin"),
+        group: val("--group"),
     };
 
     Ok(Some(match name {
@@ -629,7 +649,42 @@ mod tests {
             database: None,
             timeout: Duration::from_secs(30),
             password_stdin: false,
+            group: None,
         }
+    }
+
+    #[test]
+    fn group_option() {
+        assert_eq!(
+            cmd(&["connections", "--group", "Vebi"]),
+            Command::Connections {
+                format: None,
+                group: Some("Vebi".into())
+            }
+        );
+        assert_eq!(
+            cmd(&["query", "-c", "x", "--group", "Vebi", "select 1"]),
+            Command::Query {
+                format: None,
+                conn: ConnArgs {
+                    group: Some("Vebi".into()),
+                    ..saved("x")
+                },
+                sql: SqlSource::Arg("select 1".into()),
+                limit: Some(200),
+                write: false,
+                allow_production: false,
+            }
+        );
+        assert!(err(&[
+            "query",
+            "--url",
+            "postgres://u@h/db",
+            "--group",
+            "V",
+            "select 1"
+        ])
+        .contains("--group applies only to saved connections (--connection)"));
     }
 
     #[test]
@@ -648,7 +703,8 @@ mod tests {
         assert_eq!(
             cmd(&["connections", "-f", "json"]),
             Command::Connections {
-                format: Some(OutFormat::Json)
+                format: Some(OutFormat::Json),
+                group: None,
             }
         );
         assert_eq!(
@@ -696,6 +752,7 @@ mod tests {
                     database: Some("other".into()),
                     timeout: Duration::from_secs(5),
                     password_stdin: false,
+                    group: None,
                 },
                 sql: SqlSource::Stdin,
                 limit: Some(200),
