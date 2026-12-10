@@ -1,0 +1,20 @@
+[
+  { "user": "Which customers spent the most?" },
+  { "call": "list_tables", "args": { "connection": "local" } },
+  {
+    "call": "query",
+    "args": {
+      "connection": "local",
+      "sql": "select c.name, round(sum(o.total), 2) as spent from orders o join customers c on c.id = o.customer_id group by c.id order by spent desc limit 3"
+    },
+    "capture": { "top": "rows.0.name", "top_spent": "rows.0.spent", "second": "rows.1.name", "third": "rows.2.name" }
+  },
+  { "say": "{{top}} leads with {{top_spent}} spent, ahead of {{second}} and {{third}}." },
+  { "user": "Add a note to order 7: priority shipping" },
+  {
+    "call": "execute",
+    "args": { "connection": "local", "sql": "update orders set note = 'Priority shipping' where id = 7" },
+    "approve": true
+  },
+  { "say": "Done: order 7 now has the note \"Priority shipping\"." }
+]

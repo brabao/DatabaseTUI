@@ -120,6 +120,16 @@ mkdir -p "$work/bin"
   echo "exec python3 '$root/demos/keys.py' '$root/target/release/databasetui' \"\$@\""
 } >"$work/bin/databasetui"
 chmod +x "$work/bin/databasetui"
+# `agent` for demos/mcp.tape: the demo MCP client (demos/mcp_agent.py) playing
+# demos/mcp/orders.json against the release binary's `mcp --write`, started directly:
+# MCP needs plain pipes, not the pseudo-terminal of the wrapper above.
+{
+  echo '#!/bin/sh'
+  # shellcheck disable=SC2016
+  echo 'export HOME="$DATABASETUI_HOME" USER=demo LOGNAME=demo LANG=C.UTF-8'
+  echo "exec python3 '$root/demos/mcp_agent.py' '$root/demos/mcp/orders.json' -- '$root/target/release/databasetui' mcp --write"
+} >"$work/bin/agent"
+chmod +x "$work/bin/agent"
 
 for name in "${names[@]}"; do
   rm -rf "$home"
