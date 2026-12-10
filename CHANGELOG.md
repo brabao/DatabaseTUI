@@ -7,8 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.9.0] - 2026-12-10
-
 ### Added
 
 - Automatic updates: the TUI checks GitHub for a new release a few seconds after it opens
@@ -22,6 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `databasetui update` installs the latest release right away; `--check` only says whether
   there is one.
 - `updates` in `config.toml`: `"auto"` (default), `"notify"` (only tell) or `"off"`.
+
+## [0.9.0] - 2026-12-10
+
+### Added
+
 - Connection groups: a connection can have a group, such as the company or client it is
   for (`group = "Acme"` in `connections.toml`, the Group field in the form). The Databases
   tree shows each group as a folder, groups first and then the connections without one;
