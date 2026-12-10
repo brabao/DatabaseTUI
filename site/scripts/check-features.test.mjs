@@ -2,15 +2,16 @@
 // src/data/features.ts. Run with `npm test`.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { checkFeatures, checkHeroDemo } from './check-features.mjs';
-import { features } from '../src/data/features.ts';
-import { heroDemo } from '../src/i18n/landing.ts';
+import { checkFeatures, checkHeroDemos, checkModes } from './check-features.mjs';
+import { chapters, features } from '../src/data/features.ts';
+import { modeDemos } from '../src/i18n/landing.ts';
 
 const text = (en, pt = en) => ({ en, 'pt-br': pt });
 
 // A valid entry: the demo and the docs page exist in this repository.
 const valid = () => ({
   id: 'ssh-tunnel',
+  mode: 'tui',
   demo: 'ssh-tunnel',
   docs: 'guides/ssh-tunnels',
   title: text('SSH tunnels', 'Túneis SSH'),
@@ -65,14 +66,29 @@ test('a snippet needs a title and code in both languages', () => {
   assert.deepEqual(checkFeatures([fine, broken]), ['h: snippet has no title', 'h: snippet has no pt-br code']);
 });
 
-test('the hero demo needs its videos and poster', () => {
-  assert.deepEqual(checkHeroDemo('overview'), []);
-  assert.deepEqual(checkHeroDemo('no-such-demo'), [
-    'hero demo "no-such-demo": missing site/public/media/no-such-demo.webm',
-    'hero demo "no-such-demo": missing site/public/media/no-such-demo.mp4',
-    'hero demo "no-such-demo": missing docs/media/no-such-demo.png',
+test('every mode demo needs its videos and poster', () => {
+  assert.deepEqual(checkHeroDemos({ tui: 'overview', cli: 'no-such-demo' }), [
+    'mode cli demo "no-such-demo": missing site/public/media/no-such-demo.webm',
+    'mode cli demo "no-such-demo": missing site/public/media/no-such-demo.mp4',
+    'mode cli demo "no-such-demo": missing docs/media/no-such-demo.png',
   ]);
-  assert.deepEqual(checkHeroDemo(''), ['hero: no demo']);
-  assert.deepEqual(checkHeroDemo(heroDemo), []);
+  assert.deepEqual(checkHeroDemos({ tui: '' }), ['mode tui: no demo']);
+  assert.deepEqual(checkHeroDemos(modeDemos), []);
 });
 
+test('a feature without a valid mode is reported', () => {
+  assert.deepEqual(checkModes([{ ...valid(), mode: 'gui' }], ['tui']), [
+    'ssh-tunnel: mode must be one of tui, cli, mcp',
+    'chapter tui has no features',
+  ]);
+  assert.deepEqual(checkModes([{ ...valid(), mode: undefined }], []), ['ssh-tunnel: mode must be one of tui, cli, mcp']);
+});
+
+test('a chapter without features is reported', () => {
+  assert.deepEqual(checkModes([valid()], ['cli', 'tui']), ['chapter cli has no features']);
+});
+
+test('the modes and chapters of the landing page pass', () => {
+  assert.deepEqual(chapters, ['cli', 'mcp', 'tui']);
+  assert.deepEqual(checkModes(features, chapters), []);
+});

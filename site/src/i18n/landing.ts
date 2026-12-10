@@ -2,6 +2,7 @@
 // features themselves are in src/data/features.ts; the header, footer, phrase and subphrase
 // in src/i18n.ts.
 import type { Locale } from '../i18n';
+import type { Mode } from '../data/features';
 
 export const installCommand =
   'curl -fsSL https://github.com/brabao/DatabaseTUI/releases/latest/download/install.sh | sh';
@@ -10,8 +11,14 @@ export const installCommand =
 export const termuxCommand = 'pkg install curl';
 export const sourceCommand = 'cargo install --locked --git https://github.com/brabao/DatabaseTUI';
 
-/** The demo of the opening (site/public/media/<demo>.webm, .mp4, docs/media/<demo>.png). */
-export const heroDemo = 'overview';
+/**
+ * The demo of each mode in the opening (site/public/media/<demo>.webm, .mp4,
+ * docs/media/<demo>.png).
+ */
+export const modeDemos: Record<Mode, string> = { tui: 'overview', cli: 'cli', mcp: 'mcp' };
+
+/** The docs page of each chapter, relative to docs/<lang>/, without .md. */
+export const chapterDocs: Record<Mode, string> = { cli: 'guides/cli', mcp: 'guides/mcp', tui: 'overview' };
 
 /** The docs page of the Install section, relative to docs/<lang>/, without .md. */
 export const installDocs = 'getting-started/installation';
@@ -19,9 +26,51 @@ export const installDocs = 'getting-started/installation';
 export const landing = {
   en: {
     badge: 'Open source · written in Rust',
-    // The main phrase, split to colour its middle: together they read exactly as
-    // strings.en.tagline.
-    title: ['A complete ', 'SQL IDE', ' for your terminal.'],
+    description:
+      'A complete SQL IDE for your terminal, a CLI for your scripts and an MCP server for your AI — PostgreSQL, MySQL, MariaDB and SQLite.',
+    // The opening's three modes, in the order the phrase cycles through them. Each phrase is
+    // split to colour its middle; the TUI one reads exactly as strings.en.tagline (the <h1>),
+    // and its line below is strings.en.subtagline.
+    modesLabel: 'Ways to use databasetui',
+    modes: {
+      tui: {
+        name: 'TUI',
+        tab: 'SQL IDE in the terminal',
+        title: ['A complete ', 'SQL IDE', ' for your terminal.'],
+        sub: 'PostgreSQL, MySQL, MariaDB and SQLite — with an AI agent, autocomplete, EXPLAIN plans, SSH tunnels and vim mode.',
+      },
+      cli: {
+        name: 'CLI',
+        tab: 'scripts and agents in the shell',
+        title: ['A ', 'CLI', ' ready for your scripts.'],
+        sub: 'connections, tables, describe and query — read-only by default, with JSON, Markdown or CSV output for the shell, CI and agents.',
+      },
+      mcp: {
+        name: 'MCP',
+        tab: 'Claude, Codex, ChatGPT, Grok',
+        title: ['An ', 'MCP server', ' for your AI.'],
+        sub: 'Claude, Codex, ChatGPT and Grok query your saved connections — writes only if you allow them, approved one by one.',
+      },
+    },
+    // The chapters of the page (src/data/features.ts: chapters).
+    chapters: {
+      cli: {
+        eyebrow: '-- cli',
+        title: 'The command line',
+        lead: 'Your saved connections in the shell, for scripts, CI and AI agents with a terminal.',
+      },
+      mcp: {
+        eyebrow: '-- mcp',
+        title: 'The MCP server',
+        lead: 'Your saved connections as tools for Claude, Codex, ChatGPT, Grok and other MCP clients.',
+      },
+      tui: {
+        eyebrow: '-- tui',
+        title: 'The SQL IDE in your terminal',
+        lead: 'Editor, results, structure, transactions and an AI agent, all in one terminal window.',
+      },
+    },
+    chapterLink: 'Read the guide',
     copy: 'Copy',
     copied: 'Copied',
     copyLabel: 'Copy the install command',
@@ -44,10 +93,10 @@ export const landing = {
     numbersLabel: 'In numbers',
     // [number, what it counts]; checked against docs/en.
     numbers: [
+      ['3', 'ways to use it: TUI, CLI and MCP'],
       ['4', 'databases: PostgreSQL, MySQL, MariaDB and SQLite'],
       ['8', 'copy and export formats'],
-      ['13', 'built-in snippets'],
-      ['21', 'theme colors you can override'],
+      ['6', 'tools in the MCP server'],
       ['5,000', 'history entries kept'],
       ['2', 'interface languages'],
     ],
@@ -64,7 +113,47 @@ export const landing = {
   },
   'pt-br': {
     badge: 'Código aberto · escrito em Rust',
-    title: ['Uma ', 'IDE SQL', ' completa no seu terminal.'],
+    description:
+      'Uma IDE SQL completa no seu terminal, uma CLI para os seus scripts e um servidor MCP para a sua IA — PostgreSQL, MySQL, MariaDB e SQLite.',
+    modesLabel: 'Jeitos de usar o databasetui',
+    modes: {
+      tui: {
+        name: 'TUI',
+        tab: 'IDE SQL no terminal',
+        title: ['Uma ', 'IDE SQL', ' completa no seu terminal.'],
+        sub: 'PostgreSQL, MySQL, MariaDB e SQLite — com agente de IA, autocomplete, planos EXPLAIN, túneis SSH e modo vim.',
+      },
+      cli: {
+        name: 'CLI',
+        tab: 'scripts e agentes no shell',
+        title: ['Uma ', 'CLI', ' pronta para os seus scripts.'],
+        sub: 'connections, tables, describe e query — só leitura por padrão, com saída em JSON, Markdown ou CSV para o shell, o CI e os agentes.',
+      },
+      mcp: {
+        name: 'MCP',
+        tab: 'Claude, Codex, ChatGPT, Grok',
+        title: ['Um ', 'servidor MCP', ' para a sua IA.'],
+        sub: 'Claude, Codex, ChatGPT e Grok consultam as suas conexões salvas — escrita só se você permitir, aprovada uma a uma.',
+      },
+    },
+    chapters: {
+      cli: {
+        eyebrow: '-- cli',
+        title: 'A linha de comando',
+        lead: 'As suas conexões salvas no shell, para scripts, CI e agentes de IA com terminal.',
+      },
+      mcp: {
+        eyebrow: '-- mcp',
+        title: 'O servidor MCP',
+        lead: 'As suas conexões salvas como ferramentas para Claude, Codex, ChatGPT, Grok e outros clientes MCP.',
+      },
+      tui: {
+        eyebrow: '-- tui',
+        title: 'A IDE SQL no seu terminal',
+        lead: 'Editor, resultados, estrutura, transações e um agente de IA, tudo numa janela de terminal.',
+      },
+    },
+    chapterLink: 'Ler o guia',
     copy: 'Copiar',
     copied: 'Copiado',
     copyLabel: 'Copiar o comando de instalação',
@@ -85,10 +174,10 @@ export const landing = {
     android: 'No Termux, com o mesmo instalador e a build Linux aarch64',
     numbersLabel: 'Em números',
     numbers: [
+      ['3', 'jeitos de usar: TUI, CLI e MCP'],
       ['4', 'bancos de dados: PostgreSQL, MySQL, MariaDB e SQLite'],
       ['8', 'formatos de cópia e exportação'],
-      ['13', 'snippets prontos'],
-      ['21', 'cores do tema que você pode trocar'],
+      ['6', 'ferramentas no servidor MCP'],
       ['5.000', 'entradas guardadas no histórico'],
       ['2', 'idiomas na interface'],
     ],

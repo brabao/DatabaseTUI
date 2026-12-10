@@ -3,7 +3,7 @@
 // command, the Docs and GitHub buttons and the overview demo in a terminal frame.
 import logo from '../../../../assets/brand/logo.svg';
 import { type Locale, docs, repo, strings } from '../../i18n';
-import { heroDemo, installCommand, landing } from '../../i18n/landing';
+import { installCommand, landing, modeDemos } from '../../i18n/landing';
 import CopyCommand from './CopyCommand.astro';
 import DemoVideo from './DemoVideo.astro';
 
@@ -13,9 +13,9 @@ interface Props {
 
 const { locale } = Astro.props;
 const t = landing[locale];
-const [before, highlight, after] = t.title;
+const [before, highlight, after] = t.modes.tui.title;
 if (before + highlight + after !== strings[locale].tagline) {
-  throw new Error(`Hero: landing.${locale}.title does not read as strings.${locale}.tagline`);
+  throw new Error(`Hero: landing.${locale}.modes.tui.title does not read as strings.${locale}.tagline`);
 }
 ---
 
@@ -50,7 +50,7 @@ if (before + highlight + after !== strings[locale].tagline) {
 
   <div class="stage">
     <div class="screen">
-      <DemoVideo demo={heroDemo} locale={locale} label={t.heroVideo} title="databasetui — ~/shop" />
+      <DemoVideo demo={modeDemos.tui} locale={locale} label={t.heroVideo} title="databasetui — ~/shop" />
     </div>
   </div>
 </section>

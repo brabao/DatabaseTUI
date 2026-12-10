@@ -5,8 +5,9 @@
 // site/public/media/<demo>.webm and .mp4 and the poster docs/media/<demo>.png (the image the
 // page serves); its docs page must exist in docs/en and docs/pt-BR; title, body and points
 // need text in both languages, with 3 to 5 points and as many in each language; a snippet,
-// when there is one, needs a title and code in both languages. The demo of the opening
-// (`heroDemo` in src/i18n/landing.ts) needs the same three files as a feature's demo.
+// when there is one, needs a title and code in both languages; its mode must be tui, cli or
+// mcp, and every chapter needs a feature. The demo of each mode of the opening (`modeDemos`
+// in src/i18n/landing.ts) needs the same three files as a feature's demo.
 // Prints the problems and exits with 1 if there is any.
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -23,10 +24,25 @@ export function missingDemoFiles(demo) {
   );
 }
 
-/** Returns the problems of the opening's demo as lines of text (empty when it is fine). */
-export function checkHeroDemo(demo) {
-  if (!filled(demo)) return ['hero: no demo'];
-  return missingDemoFiles(demo).map((file) => `hero demo "${demo}": missing ${file}`);
+const MODES = ['tui', 'cli', 'mcp'];
+
+/** The problems of the opening's demos, one per mode (empty when they are fine). */
+export function checkHeroDemos(modeDemos) {
+  return Object.entries(modeDemos).flatMap(([mode, demo]) => {
+    if (!filled(demo)) return [`mode ${mode}: no demo`];
+    return missingDemoFiles(demo).map((file) => `mode ${mode} demo "${demo}": missing ${file}`);
+  });
+}
+
+/** The problems of the features' modes and of the chapters (each needs one feature at least). */
+export function checkModes(features, chapters) {
+  const problems = features
+    .filter((feature) => !MODES.includes(feature.mode))
+    .map((feature) => `${feature.id}: mode must be one of ${MODES.join(', ')}`);
+  for (const chapter of chapters) {
+    if (!features.some((feature) => feature.mode === chapter)) problems.push(`chapter ${chapter} has no features`);
+  }
+  return problems;
 }
 
 /** Returns the problems of a feature list as lines of text (empty when it is fine). */
@@ -88,13 +104,13 @@ export function checkFeatures(features) {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const { features } = await import('../src/data/features.ts');
-  const { heroDemo } = await import('../src/i18n/landing.ts');
-  const problems = [...checkHeroDemo(heroDemo), ...checkFeatures(features)];
+  const { chapters, features } = await import('../src/data/features.ts');
+  const { modeDemos } = await import('../src/i18n/landing.ts');
+  const problems = [...checkHeroDemos(modeDemos), ...checkModes(features, chapters), ...checkFeatures(features)];
   if (problems.length) {
     console.error(`check-features: ${problems.length} problem(s) in src/data/features.ts or src/i18n/landing.ts:`);
     for (const problem of problems) console.error(`  ${problem}`);
     process.exit(1);
   }
-  console.log(`check-features: ${features.length} features and the hero demo, all fine`);
+  console.log(`check-features: ${features.length} features, their chapters and the demos of the opening, all fine`);
 }
