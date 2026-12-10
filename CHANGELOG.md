@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Site: the landing page presents the three ways to use databasetui. The opening cycles
+  through them: its phrase is retyped for the TUI, the CLI and the MCP server, and three tabs
+  switch the demo, with new recordings of the CLI and of an AI agent using the MCP server.
+  The page is now three chapters, CLI, MCP and TUI, each opening with a link to its guide;
+  the CLI and MCP chapters have three sections each.
+
 ## [0.8.0] - 2026-12-10
 
 ### Added
