@@ -12,6 +12,7 @@ pub mod editor;
 pub mod export;
 pub mod format;
 pub mod fuzzy;
+pub mod headless;
 pub mod i18n;
 pub mod metadata;
 pub mod output;
