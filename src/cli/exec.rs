@@ -29,6 +29,9 @@ use crate::ssh::Tunnels;
 
 /// Runs `cmd` and returns the process exit code.
 pub fn run(cmd: Command) -> i32 {
+    if let Command::Mcp(args) = cmd {
+        return crate::mcp::run(args);
+    }
     i18n::init(Locale::En);
     let format = render::effective_format(cmd.format(), io::stdout().is_terminal());
     let stdout = io::stdout();
@@ -72,9 +75,6 @@ async fn dispatch(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), CliError> {
-    if let Command::Mcp(_) = cmd {
-        return Err(CliError::new(ErrorCode::Usage, "mcp is not available yet"));
-    }
     if let Command::Connections { .. } = cmd {
         let paths =
             AppPaths::locate().map_err(|e| CliError::new(ErrorCode::Connection, e.to_string()))?;
@@ -159,7 +159,15 @@ async fn dispatch(
             )
             .await
             .map_err(|e| explain(e, &target, &names));
-            let entry = history_entry(&target, &conn, &sql, at, started.elapsed(), &result);
+            let entry = history_entry(
+                &target,
+                conn.database.clone(),
+                &sql,
+                at,
+                started.elapsed(),
+                &result,
+                RunSource::Cli,
+            );
             if let Err(e) = record(&paths, entry).await {
                 let _ = writeln!(err, "databasetui: warning: could not record history: {e}");
             }
@@ -170,7 +178,7 @@ async fn dispatch(
 }
 
 /// Reads `connections.toml` (a missing file is an empty list).
-fn load_store(paths: &AppPaths) -> Result<ConnectionStore, CliError> {
+pub(crate) fn load_store(paths: &AppPaths) -> Result<ConnectionStore, CliError> {
     ConnectionStore::load(paths.config_dir.join("connections.toml"))
         .map_err(|e| CliError::new(ErrorCode::Connection, format!("{e:#}")))
 }
@@ -241,8 +249,7 @@ fn prepare(
     } else {
         None
     };
-    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-    let secret = match password::resolve(&target, names, stdin_line, &env) {
+    let secret = match password::resolve(&target, names, stdin_line, &process_env) {
         Ok(s) => s,
         // An ad-hoc connection may need no password (trust, peer): try
         // without one; a refusal then says which variable to set.
@@ -262,8 +269,28 @@ fn prepare(
     Ok((target, ctx))
 }
 
+/// A variable of the process environment, `None` when unset or empty.
+fn process_env(k: &str) -> Option<String> {
+    std::env::var(k).ok().filter(|v| !v.is_empty())
+}
+
+/// Puts the password of a saved connection where its session will find
+/// it: from `DATABASETUI_PASSWORD_<NAME>` into `secrets`, or nothing when
+/// the keyring holds it (the MCP server, which has no standard input to
+/// read one from).
+pub(crate) fn resolve_secret(
+    target: &Target,
+    names: &[String],
+    secrets: &Secrets,
+) -> Result<(), CliError> {
+    if let Some(s) = password::resolve(target, names, None, &process_env)? {
+        secrets.remember(&target.cfg.id, s);
+    }
+    Ok(())
+}
+
 /// Adds what to do to errors the CLI user can act on.
-fn explain(e: CliError, target: &Target, names: &[String]) -> CliError {
+pub(crate) fn explain(e: CliError, target: &Target, names: &[String]) -> CliError {
     match e.code {
         ErrorCode::PasswordRequired => password::missing(target, names),
         ErrorCode::Connection if target.ad_hoc && e.hint.is_none() => e.with_hint(format!(
@@ -335,13 +362,14 @@ impl Work {
 }
 
 /// The history entry of a `query` run (also of one that failed).
-fn history_entry(
+pub(crate) fn history_entry(
     target: &Target,
-    conn: &ConnArgs,
+    database: Option<String>,
     sql: &str,
     at: Timestamp,
     elapsed: Duration,
     result: &Result<QueryOutcome, CliError>,
+    source: RunSource,
 ) -> NewEntry {
     let dialect = Dialect::for_kind(target.cfg.kind);
     let (kind, status, rows, partial, error) = match result {
@@ -381,13 +409,13 @@ fn history_entry(
         tab_key: None,
         stmt_offset: None,
         error_pos: None,
-        database: conn.database.clone(),
-        source: RunSource::Cli,
+        database,
+        source,
     }
 }
 
 /// Appends `entry` to the TUI's history file.
-async fn record(paths: &AppPaths, entry: NewEntry) -> anyhow::Result<()> {
+pub(crate) async fn record(paths: &AppPaths, entry: NewEntry) -> anyhow::Result<()> {
     let path: &Path = &paths.data_dir.join("history.sqlite");
     let mut store = HistoryStore::open(path, HISTORY_CAP).await?;
     store.append(entry).await?;
