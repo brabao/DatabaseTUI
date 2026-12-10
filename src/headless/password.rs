@@ -1,10 +1,11 @@
 //! Where a connection's password comes from in the CLI (design §8.3):
-//! `--password-stdin`, then `DATABASETUI_PASSWORD_<NAME>` (or
+//! `--password-stdin`, then `DATABASETUI_PASSWORD_<GROUP>_<NAME>` (grouped
+//! connections) or `DATABASETUI_PASSWORD_<NAME>` (or
 //! `DATABASETUI_PASSWORD` for `--url`), then the OS keyring.
 
 use super::target::Target;
 use super::{CliError, ErrorCode};
-use crate::config::connections::{ConnectionParams, PasswordMode};
+use crate::config::connections::{ConnectionConfig, ConnectionParams, PasswordMode};
 use crate::secrets::Secret;
 
 /// The variable that holds the password of `--url` connections.
@@ -28,31 +29,66 @@ pub fn env_var_name(conn_name: &str) -> String {
     out
 }
 
-/// The variable to read for `target`, or `None` when two saved names
-/// share it (then it is ignored for both).
-fn variable(target: &Target, saved_names: &[String]) -> Result<String, String> {
+/// The password variable of a connection of group `group`:
+/// [`env_var_name`] of "group name".
+pub fn qualified_var_name(group: &str, name: &str) -> String {
+    env_var_name(&format!("{group} {name}"))
+}
+
+/// The variable a connection owns: the qualified one in a group, the plain
+/// one otherwise.
+fn claim(c: &ConnectionConfig) -> String {
+    match &c.group {
+        Some(g) => qualified_var_name(g, &c.name),
+        None => env_var_name(&c.name),
+    }
+}
+
+/// The variables `target` may read, in order, and the one its hints name.
+/// `peers`: the connections whose variables can collide with it (a
+/// variable several of them would read is ignored for all).
+fn variables(target: &Target, peers: &[ConnectionConfig]) -> (Vec<String>, String) {
     if target.ad_hoc {
-        return Ok(URL_PASSWORD_VAR.to_owned());
+        return (
+            vec![URL_PASSWORD_VAR.to_owned()],
+            URL_PASSWORD_VAR.to_owned(),
+        );
     }
-    let var = env_var_name(&target.cfg.name);
-    let sharing = saved_names
-        .iter()
-        .filter(|n| env_var_name(n) == var)
-        .count();
-    if sharing > 1 {
-        Err(var)
-    } else {
-        Ok(var)
-    }
+    let claims = |v: &str| peers.iter().filter(|c| claim(c) == v).count();
+    let plain = env_var_name(&target.cfg.name);
+    let mut usable = Vec::new();
+    let primary = match &target.cfg.group {
+        Some(g) => {
+            let q = qualified_var_name(g, &target.cfg.name);
+            if claims(&q) <= 1 {
+                usable.push(q.clone());
+            }
+            let namesakes = peers
+                .iter()
+                .filter(|c| env_var_name(&c.name) == plain)
+                .count();
+            if namesakes <= 1 && claims(&plain) == 0 {
+                usable.push(plain);
+            }
+            q
+        }
+        None => {
+            if claims(&plain) <= 1 {
+                usable.push(plain.clone());
+            }
+            plain
+        }
+    };
+    (usable, primary)
 }
 
 /// The password from the explicit sources. `Ok(None)`: the connection
 /// needs none, or the keyring is left to provide it (`keyring` mode).
-/// `saved_names`: every saved connection's name (to detect two names with
-/// the same variable). `env` reads a variable.
+/// `peers`: the connections whose password variables can collide with
+/// `target`'s (see [`variables`]). `env` reads a variable.
 pub fn resolve(
     target: &Target,
-    saved_names: &[String],
+    peers: &[ConnectionConfig],
     stdin_line: Option<String>,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Option<Secret>, CliError> {
@@ -66,25 +102,27 @@ pub fn resolve(
     if let Some(line) = stdin_line {
         return Ok(Some(Secret::new(line)));
     }
-    if let Ok(var) = variable(target, saved_names) {
-        if let Some(value) = env(&var) {
-            return Ok(Some(Secret::new(value)));
-        }
+    let (usable, _) = variables(target, peers);
+    if let Some(value) = usable.iter().find_map(|v| env(v)) {
+        return Ok(Some(Secret::new(value)));
     }
     if mode == PasswordMode::Keyring && !target.ad_hoc {
         return Ok(None);
     }
-    Err(missing(target, saved_names))
+    Err(missing(target, peers))
 }
 
 /// The error for a connection whose password was not found, naming the
 /// variable to set.
-pub fn missing(target: &Target, saved_names: &[String]) -> CliError {
+pub fn missing(target: &Target, peers: &[ConnectionConfig]) -> CliError {
     let message = format!("Connection '{}' needs a password.", target.cfg.name);
-    let hint = match variable(target, saved_names) {
-        Ok(var) => format!("Set {var} or pass --password-stdin."),
-        Err(var) => format!(
-            "Two connections share {var}: rename one of the connections, or pass --password-stdin."
+    let hint = match variables(target, peers) {
+        (usable, _) if !usable.is_empty() => {
+            format!("Set {} or pass --password-stdin.", usable[0])
+        }
+        (_, var) => format!(
+            "Two connections share {var}: put one of them in a group or rename it, or pass \
+             --password-stdin."
         ),
     };
     CliError::new(ErrorCode::PasswordRequired, message).with_hint(hint)
@@ -92,16 +130,17 @@ pub fn missing(target: &Target, saved_names: &[String]) -> CliError {
 
 /// [`missing`] for the MCP server, which has no standard input to read a
 /// password from.
-pub fn missing_for_mcp(target: &Target, saved_names: &[String]) -> CliError {
+pub fn missing_for_mcp(target: &Target, peers: &[ConnectionConfig]) -> CliError {
     let message = format!("Connection '{}' needs a password.", target.cfg.name);
-    let hint = match variable(target, saved_names) {
-        Ok(var) => format!(
-            "Set {var} in the env of this MCP server's configuration, or save the password \
-             in the TUI (OS keyring)."
+    let hint = match variables(target, peers) {
+        (usable, _) if !usable.is_empty() => format!(
+            "Set {} in the env of this MCP server's configuration, or save the password \
+             in the TUI (OS keyring).",
+            usable[0]
         ),
-        Err(var) => format!(
-            "Two connections share {var}: rename one of the connections, or save the password \
-             in the TUI (OS keyring)."
+        (_, var) => format!(
+            "Two connections share {var}: put one of them in a group or rename it, or save \
+             the password in the TUI (OS keyring)."
         ),
     };
     CliError::new(ErrorCode::PasswordRequired, message).with_hint(hint)
@@ -168,7 +207,7 @@ mod tests {
     #[test]
     fn order_of_sources() {
         let t = target("vendas", PasswordMode::Keyring, false);
-        let names = vec!["vendas".to_owned()];
+        let names = vec![t.cfg.clone()];
         let env = env_of(&[("DATABASETUI_PASSWORD_VENDAS", "from-env")]);
         assert_eq!(
             got(resolve(&t, &names, Some("from-stdin".into()), &env)),
@@ -184,7 +223,7 @@ mod tests {
     #[test]
     fn ask_without_source_is_an_error() {
         let t = target("vendas", PasswordMode::Ask, false);
-        let e = resolve(&t, &["vendas".into()], None, &env_of(&[])).unwrap_err();
+        let e = resolve(&t, &[t.cfg.clone()], None, &env_of(&[])).unwrap_err();
         assert_eq!(e.code, ErrorCode::PasswordRequired);
         let all = format!("{} {}", e.message, e.hint.unwrap_or_default());
         assert!(all.contains("DATABASETUI_PASSWORD_VENDAS"), "{all}");
@@ -196,7 +235,7 @@ mod tests {
         let t = target("vendas", PasswordMode::None, false);
         let env = env_of(&[("DATABASETUI_PASSWORD_VENDAS", "x")]);
         assert_eq!(
-            got(resolve(&t, &["vendas".into()], Some("y".into()), &env)),
+            got(resolve(&t, &[t.cfg.clone()], Some("y".into()), &env)),
             None
         );
     }
@@ -219,23 +258,93 @@ mod tests {
     #[test]
     fn colliding_names_ignore_the_variable() {
         let t = target("Vendas Prod", PasswordMode::Ask, false);
-        let names = vec!["Vendas Prod".to_owned(), "vendas-prod".to_owned()];
+        let names = vec![t.cfg.clone(), peer("vendas-prod", None)];
         let env = env_of(&[("DATABASETUI_PASSWORD_VENDAS_PROD", "x")]);
         let e = resolve(&t, &names, None, &env).unwrap_err();
         assert_eq!(e.code, ErrorCode::PasswordRequired);
-        assert!(e.hint.unwrap().contains("rename one of the connections"));
+        let hint = e.hint.unwrap();
+        assert!(
+            hint.contains("put one of them in a group or rename it"),
+            "{hint}"
+        );
     }
 
     #[test]
     fn missing_for_mcp_names_the_variable_only() {
         let t = target("Vendas Prod", PasswordMode::Ask, false);
-        let e = missing_for_mcp(&t, &["Vendas Prod".into()]);
+        let e = missing_for_mcp(&t, &[t.cfg.clone()]);
         assert_eq!(e.code, ErrorCode::PasswordRequired);
         let hint = e.hint.unwrap();
         assert!(hint.contains("DATABASETUI_PASSWORD_VENDAS_PROD"), "{hint}");
         assert!(hint.contains("MCP"), "{hint}");
         assert!(!hint.contains("--password-stdin"), "{hint}");
-        let e = missing_for_mcp(&t, &["Vendas Prod".into(), "vendas-prod".into()]);
+        let e = missing_for_mcp(&t, &[t.cfg.clone(), peer("vendas-prod", None)]);
         assert!(e.hint.unwrap().contains("rename"));
+    }
+
+    fn peer(name: &str, group: Option<&str>) -> ConnectionConfig {
+        let mut c = target(name, PasswordMode::Ask, false).cfg;
+        c.id = format!("id-{name}-{group:?}");
+        c.group = group.map(str::to_owned);
+        c
+    }
+
+    fn grouped(name: &str, group: &str) -> Target {
+        Target {
+            cfg: peer(name, Some(group)),
+            ad_hoc: false,
+        }
+    }
+
+    #[test]
+    fn grouped_reads_the_qualified_variable() {
+        let t = grouped("Produção", "Vebi");
+        let env = env_of(&[("DATABASETUI_PASSWORD_VEBI_PRODU_O", "q")]);
+        assert_eq!(
+            got(resolve(&t, &[t.cfg.clone()], None, &env)),
+            Some("q".into())
+        );
+        assert_eq!(
+            qualified_var_name("Vebi", "Produção"),
+            "DATABASETUI_PASSWORD_VEBI_PRODU_O"
+        );
+    }
+
+    #[test]
+    fn grouped_falls_back_to_the_plain_variable() {
+        let t = grouped("vendas", "Vebi");
+        let env = env_of(&[("DATABASETUI_PASSWORD_VENDAS", "p")]);
+        assert_eq!(
+            got(resolve(&t, &[t.cfg.clone()], None, &env)),
+            Some("p".into())
+        );
+    }
+
+    #[test]
+    fn same_name_in_two_groups_ignores_the_plain_variable() {
+        let t = grouped("vendas", "Gestcom");
+        let peers = vec![t.cfg.clone(), peer("vendas", Some("Vebi"))];
+        let env = env_of(&[("DATABASETUI_PASSWORD_VENDAS", "p")]);
+        let e = resolve(&t, &peers, None, &env).unwrap_err();
+        assert_eq!(e.code, ErrorCode::PasswordRequired);
+        let hint = e.hint.unwrap();
+        assert!(
+            hint.contains("DATABASETUI_PASSWORD_GESTCOM_VENDAS"),
+            "{hint}"
+        );
+        assert!(!hint.contains("Vebi"), "{hint}");
+    }
+
+    #[test]
+    fn ungrouped_keeps_its_plain_variable_beside_a_grouped_namesake() {
+        let t = target("vendas", PasswordMode::Ask, false);
+        let peers = vec![t.cfg.clone(), peer("vendas", Some("Vebi"))];
+        let env = env_of(&[("DATABASETUI_PASSWORD_VENDAS", "p")]);
+        assert_eq!(got(resolve(&t, &peers, None, &env)), Some("p".into()));
+        let g = Target {
+            cfg: peers[1].clone(),
+            ad_hoc: false,
+        };
+        assert!(resolve(&g, &peers, None, &env).is_err());
     }
 }

@@ -44,7 +44,7 @@ pub fn run(args: McpArgs) -> i32 {
     };
     let mut only = Vec::new();
     for name in &args.connections {
-        match find_saved(&store.connections, name) {
+        match find_saved(&store.connections, name, None) {
             Ok(c) => only.push(c.id.clone()),
             Err(e) => return fail(2, format!("--connections: {}", e.message)),
         }
