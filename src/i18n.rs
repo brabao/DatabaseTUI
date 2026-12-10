@@ -55,6 +55,8 @@ pub enum Msg {
     OutputEmpty,
     /// Marker on Output entries run by the AI agent.
     OutputAgentMark,
+    /// Output: marks a run of the `databasetui query` command line.
+    OutputCliMark,
     /// Hint shown when the filter or the search hides every execution.
     OutputNoMatch,
     /// Title suffix shown while the Output panel is filtered by connection.
@@ -1651,6 +1653,7 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::OutputTitle) => "Saída",
         (Locale::En, Msg::OutputAgentMark) => "AI",
         (Locale::PtBr, Msg::OutputAgentMark) => "IA",
+        (Locale::En | Locale::PtBr, Msg::OutputCliMark) => "CLI",
         (Locale::En, Msg::OutputEmpty) => "No queries executed yet.",
         (Locale::PtBr, Msg::OutputEmpty) => "Nenhuma consulta executada.",
         (Locale::En, Msg::OutputNoMatch) => "No execution matches the filter",

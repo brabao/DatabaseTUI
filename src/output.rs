@@ -116,6 +116,8 @@ pub enum RunSource {
     User,
     /// The AI agent.
     Agent,
+    /// The `databasetui query` command line.
+    Cli,
 }
 
 impl RunSource {
@@ -124,6 +126,7 @@ impl RunSource {
         match self {
             RunSource::User => "user",
             RunSource::Agent => "agent",
+            RunSource::Cli => "cli",
         }
     }
 
@@ -132,6 +135,7 @@ impl RunSource {
     fn parse(s: &str) -> Self {
         match s {
             "agent" => RunSource::Agent,
+            "cli" => RunSource::Cli,
             _ => RunSource::User,
         }
     }
@@ -769,6 +773,13 @@ mod tests {
             (r[0].source, r[1].source),
             (RunSource::User, RunSource::Agent)
         );
+    }
+
+    #[test]
+    fn cli_source_round_trips() {
+        assert_eq!(RunSource::Cli.as_str(), "cli");
+        assert_eq!(RunSource::parse("cli"), RunSource::Cli);
+        assert_eq!(RunSource::parse("agent"), RunSource::Agent);
     }
 
     #[tokio::test]
