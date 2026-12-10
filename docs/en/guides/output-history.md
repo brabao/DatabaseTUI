@@ -14,3 +14,5 @@ the rows loaded so far (still with `+`) when you stop it. The entry keeps the ti
 the first page. `f` cycles the filter between all entries, the current tab and the
 tab's connection; the tab filter also finds runs of earlier sessions of a restored tab.
 `/` filters the loaded entries by SQL, connection or error, ignoring case and accents.
+Runs of the AI agent are marked `[AI]`, and those of the
+[command line](cli.md) `[CLI]`.

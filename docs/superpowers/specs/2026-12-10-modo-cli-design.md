@@ -1,7 +1,7 @@
 # Modo CLI (e, depois, MCP local) — Design
 
 Data: 2026-12-10
-Status: aprovado em 2026-12-10; plano em `docs/superpowers/plans/2026-12-10-modo-cli.md`
+Status: implementado (primeira entrega, CLI) em 2026-12-10. As emendas feitas na implementação estão na seção 17; onde o texto acima diz outra coisa, vale a seção 17. Plano: `docs/superpowers/plans/2026-12-10-modo-cli.md`
 Spec geral: `docs/superpowers/specs/2026-11-28-databasetui-design.md`
 Relacionados: `2026-12-06-agente-ia-design.md` (guard, ferramentas do agente)
 
@@ -357,3 +357,32 @@ design próprio, que parte do que se aprender com a CLI.
 - Origem `cli` no histórico.
 - Mensagens só em inglês.
 - Comandos de estrutura não vão para o histórico.
+
+## 17. Emendas da implementação
+
+- **Leitura sempre em sessão somente leitura.** Uma instrução que só lê roda numa
+  sessão somente leitura mesmo com `--write`, e mesmo em produção sem
+  `--allow-production`. A recusa `production` vale só para o que escreve.
+- **`DROP` no MySQL em produção.** O guard responde "commit implícito" antes de olhar
+  se a instrução é destrutiva. A CLI checa as destrutivas de novo nesse caso.
+- **Limite numa escrita.** Ao atingir `--limit` numa escrita que devolve linhas
+  (`RETURNING`), a execução não é cancelada, o que desfaria a escrita: o resto é
+  descartado e a transação é confirmada.
+- **Senha em `--url`.** Uma conexão `--url` sem fonte de senha tenta conectar sem
+  senha (servidores com `trust` ou `peer`). Se o servidor recusar, a dica aponta
+  `DATABASETUI_PASSWORD`.
+- **Recusas fora do histórico.** Instruções recusadas pelas regras (código 3) não
+  chegam ao banco e não vão para o histórico.
+- **Entrada padrão.** `--password-stdin` e `-` recusam a entrada padrão quando ela é
+  um terminal: a CLI nunca lê o terminal.
+- **Saída interrompida.** Uma saída cortada pelo leitor (`| head`) termina com 0, em
+  silêncio.
+- **`describe`.**
+  - Em `table` e `markdown`, mostra a grade de colunas e depois as chaves
+    estrangeiras, as tabelas que referenciam esta e os índices.
+  - Em `csv`, `tsv` e `jsonl`, mostra só a grade de colunas.
+  - Em `json`, `referenced_by` vem ao lado de `foreign_keys`.
+- **Rodapé da tabela.** O formato `table` de `query` termina sempre com a linha
+  "N rows".
+- **Testes de rede.** Ficam em `tests/net_cli.rs`, porque exercitam o binário, e não
+  os drivers.

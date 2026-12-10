@@ -1,0 +1,144 @@
+---
+title: Command line and AI agents
+description: List connections, explore tables and run SQL from the shell or an AI agent, read-only by default.
+---
+
+The same `databasetui` binary works as a command-line tool, curl-style: it lists the
+saved connections, explores schemas and tables, and runs one SQL statement, printing the
+result in the terminal. Without arguments it still opens the TUI. The CLI is made for
+scripts and for AI agents with a terminal (Claude Code, Codex, Grok CLI and others): an
+agent reads `databasetui --help` and knows how to use your databases. It is read-only
+unless you allow writes.
+
+## Commands
+
+```sh
+databasetui connections                      # the saved connections
+databasetui schemas  -c sales                # schemas (databases on MySQL/MariaDB)
+databasetui tables   -c sales [schema]       # tables and views
+databasetui describe -c sales public.orders  # columns, keys, indexes
+databasetui query    -c sales "select * from orders where id = 42"
+databasetui query    -c sales --file report.sql
+echo "select 1" | databasetui query -c sales -
+databasetui <command> --help
+```
+
+`-c` takes a saved connection by name (in any case) or by id; `-d` picks another
+database of that connection. `query` runs exactly one statement; send several in
+separate calls.
+
+## Access rules
+
+| Command | Normal connection | Production connection |
+|---|---|---|
+| no flag | read-only: queries only, and the session itself is read-only, so the database refuses writes too | the same |
+| `--write` | writes allowed | refused: add `--allow-production` |
+| `--write --allow-production` | writes allowed | writes allowed, except destructive statements |
+
+Destructive statements are the ones the TUI asks about on production: `DROP`, `TRUNCATE`,
+and `DELETE`/`UPDATE` without `WHERE`. The CLI has nobody to ask, so on production it
+refuses them; run them from the TUI. Each `query` runs in its own transaction: committed
+when it succeeds, rolled back on an error, a timeout or `Ctrl+C`. Transaction control
+(`BEGIN`, `COMMIT`), statements that cannot run in a transaction (such as `CREATE INDEX
+CONCURRENTLY` or `VACUUM`) and session settings are refused. On MySQL and MariaDB, DDL
+commits by itself; it runs with `--write`, and the output says it could not be rolled
+back.
+
+Every `query` that reaches the database is recorded in the TUI's Output, marked `[CLI]`.
+
+## Connections and passwords
+
+Saved connections come from `connections.toml` in the config folder (see
+[Files and data](../reference/files-and-data.md)). The file holds no passwords, so you
+can copy it to a server or CI and point `DATABASETUI_HOME` at its folder. For a
+connection that is not saved, use `--url`:
+
+```sh
+databasetui query --url postgres://app@db.internal:5432/sales "select 1"
+databasetui query --url "mysql://app@10.0.0.5/shop?ssl-mode=require" "select 1"
+databasetui tables --url sqlite:./demo.db
+```
+
+A `--url` connection counts as production unless you add `--not-production`. A password
+inside the URL is refused: it would show in the process list and the shell history.
+
+The password never goes on the command line. The CLI takes the first of:
+
+1. `--password-stdin`: the first line of standard input
+   (`printf '%s\n' "$PASS" | databasetui query -c sales --password-stdin "..."`).
+2. `DATABASETUI_PASSWORD_<NAME>`: `<NAME>` is the connection name in upper case, with every
+   run of characters other than `A-Z` and `0-9` written as `_` ("Sales Prod" gives
+   `DATABASETUI_PASSWORD_SALES_PROD`). For `--url` connections, `DATABASETUI_PASSWORD`.
+3. The OS keyring, where the TUI saved it (on your own machine this needs no setup).
+
+When no password is found, the error names the variable to set. In CI:
+
+```yaml
+- run: databasetui query -c reports -f csv --file monthly.sql > monthly.csv
+  env:
+    DATABASETUI_HOME: ./ci/databasetui
+    DATABASETUI_PASSWORD_REPORTS: ${{ secrets.REPORTS_DB_PASSWORD }}
+```
+
+SSH tunnels work when nothing has to be asked: a key in `ssh-agent` or without a
+passphrase, and a host already in `known_hosts` (or `StrictHostKeyChecking accept-new`).
+
+## Output formats
+
+`-f`/`--format` takes `table`, `json`, `jsonl`, `csv`, `tsv`, `markdown`, `sql` and `html`
+(the last two for `query` only). Without it, the output is an aligned table on a terminal
+and JSON when another program reads it, which is the case for an agent. `query` in JSON:
+
+```json
+{
+  "columns": [{"name": "id", "type": "int4"}],
+  "rows": [{"id": 1}],
+  "row_count": 1,
+  "truncated": false,
+  "rows_affected": null,
+  "elapsed_ms": 12
+}
+```
+
+`--limit` caps the rows (default 200, `0` for no limit) so a `select *` on a big table
+does not flood an agent; a cut result says so (`"truncated": true`, or a line on stderr
+for the file formats). `--timeout` limits connecting plus running (default 30 seconds).
+
+## Errors and exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | success, also for an empty result |
+| 1 | database, connection, SSH or password error |
+| 2 | usage error |
+| 3 | refused by the access rules |
+| 4 | timed out |
+| 130 | interrupted with `Ctrl+C` |
+
+In JSON the error goes to standard output, so an agent always reads valid JSON:
+
+```json
+{"error": {"code": "read_only", "message": "This statement writes, and the CLI is read-only by default.", "hint": "Run it again with --write to allow writes."}}
+```
+
+The codes are `usage`, `read_only`, `production`, `destructive`, `rejected`,
+`connection`, `password_required`, `ssh`, `database`, `timeout` and `interrupted`. In the
+other formats the message and the hint go to stderr.
+
+## Using it from an AI agent
+
+An agent with a terminal needs only to know the tool exists. Add this to your project's
+`CLAUDE.md`, `AGENTS.md` or equivalent:
+
+```markdown
+## Databases
+Use the `databasetui` CLI to look at the databases (run `databasetui --help` first).
+List them with `databasetui connections`, explore with `tables` and `describe`, and
+query with `databasetui query -c <name> "<sql>"`. It is read-only; do not use --write
+unless I ask for a change.
+```
+
+Keep in mind what the flags protect against: they stop writes by accident, not an agent
+that decides to pass `--write`. A password in an environment variable stays out of the
+command line, but an agent with a shell can still read the variable. For real isolation,
+give the agent's connection a database user that may only `SELECT`.

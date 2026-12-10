@@ -37,6 +37,7 @@ const sidebar = [
     'format-sql',
     'output-history',
     'ai-agent',
+    'cli',
     'vim-mode',
     'mouse',
   ]),
