@@ -57,6 +57,8 @@ pub enum Msg {
     OutputAgentMark,
     /// Output: marks a run of the `databasetui query` command line.
     OutputCliMark,
+    /// Mark of a history entry run by the MCP server.
+    OutputMcpMark,
     /// Hint shown when the filter or the search hides every execution.
     OutputNoMatch,
     /// Title suffix shown while the Output panel is filtered by connection.
@@ -1654,6 +1656,7 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::En, Msg::OutputAgentMark) => "AI",
         (Locale::PtBr, Msg::OutputAgentMark) => "IA",
         (Locale::En | Locale::PtBr, Msg::OutputCliMark) => "CLI",
+        (Locale::En | Locale::PtBr, Msg::OutputMcpMark) => "MCP",
         (Locale::En, Msg::OutputEmpty) => "No queries executed yet.",
         (Locale::PtBr, Msg::OutputEmpty) => "Nenhuma consulta executada.",
         (Locale::En, Msg::OutputNoMatch) => "No execution matches the filter",
