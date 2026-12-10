@@ -434,6 +434,7 @@ impl FakeBehaviour {
 #[derive(Debug, Default)]
 struct Stats {
     attempts: AtomicUsize,
+    held: AtomicUsize,
     connections: AtomicUsize,
     open: AtomicUsize,
     commits: AtomicUsize,
@@ -446,6 +447,16 @@ struct Stats {
     metadata: Mutex<Vec<MetadataRequest>>,
 }
 
+/// Counts an attempt waiting on the hold in [`Stats::held`] until dropped:
+/// when the hold is signalled, or when the attempt is given up.
+struct Held<'a>(&'a AtomicUsize);
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Observes a registered fake server. Cheap to clone.
 #[derive(Debug, Clone)]
 pub struct FakeServer(Arc<Stats>);
@@ -455,6 +466,13 @@ impl FakeServer {
     /// stops before, in `open_session`).
     pub fn attempts(&self) -> usize {
         self.0.attempts.load(Ordering::SeqCst)
+    }
+
+    /// Connection attempts waiting on [`FakeBehaviour::hold`] now: one
+    /// given up (its worker closed) no longer counts, so a test can wait
+    /// for it to be gone before it signals the hold.
+    pub fn held(&self) -> usize {
+        self.0.held.load(Ordering::SeqCst)
     }
 
     /// Sessions opened.
@@ -571,8 +589,11 @@ impl Driver for FakeDriver {
         // Waits on `hold` from before the attempt counts: once the test
         // sees `attempts() == n`, n waiters are registered and none of its
         // notifications is lost.
-        let mut held = b.hold.as_ref().map(|h| Box::pin(h.notified()));
-        if let Some(n) = held.as_mut() {
+        let mut held = b.hold.as_ref().map(|h| {
+            self.server.0.held.fetch_add(1, Ordering::SeqCst);
+            (Box::pin(h.notified()), Held(&self.server.0.held))
+        });
+        if let Some((n, _)) = held.as_mut() {
             n.as_mut().enable();
         }
         self.server.0.attempts.fetch_add(1, Ordering::SeqCst);
@@ -591,8 +612,9 @@ impl Driver for FakeDriver {
                 None => return Err(DbError::AuthFailed("no password supplied".into())),
             }
         }
-        if let Some(n) = held {
+        if let Some((n, waiting)) = held {
             n.await;
+            drop(waiting);
         }
         match &b.connect {
             FakeConnect::Accept => {}
