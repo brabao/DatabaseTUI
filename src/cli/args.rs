@@ -152,6 +152,8 @@ pub struct ConnArgs {
     pub timeout: Duration,
     /// Read the password from the first line of stdin.
     pub password_stdin: bool,
+    /// `--group`: look the saved connection up in this group only.
+    pub group: Option<String>,
 }
 
 /// The options of `mcp`.
@@ -163,6 +165,9 @@ pub struct McpArgs {
     pub allow_production: bool,
     /// `--connections`: the only connections the server sees (empty: all).
     pub connections: Vec<String>,
+    /// `--group`: the only groups whose connections the server sees
+    /// (empty: all).
+    pub groups: Vec<String>,
     /// `--max-rows`: the highest `limit` a call may ask for.
     pub max_rows: usize,
     /// `--timeout`: the limit of each call, connecting included.
@@ -176,6 +181,8 @@ pub enum Command {
     Connections {
         /// `--format`, if given.
         format: Option<OutFormat>,
+        /// `--group`: only the connections of this group.
+        group: Option<String>,
     },
     /// List schemas.
     Schemas {
@@ -225,7 +232,7 @@ impl Command {
     /// The `--format` given, if any.
     pub fn format(&self) -> Option<OutFormat> {
         match self {
-            Command::Connections { format }
+            Command::Connections { format, .. }
             | Command::Schemas { format, .. }
             | Command::Tables { format, .. }
             | Command::Describe { format, .. }
@@ -349,8 +356,17 @@ fn writing(c: CommandName) -> bool {
 fn mcp_only(c: CommandName) -> bool {
     c == CommandName::Mcp
 }
+fn every_command(_: CommandName) -> bool {
+    true
+}
 
-const OPTIONS: [OptSpec; 13] = [
+const OPTIONS: [OptSpec; 14] = [
+    OptSpec {
+        name: "--group",
+        short: None,
+        value: true,
+        applies: every_command,
+    },
     OptSpec {
         name: "--connection",
         short: Some("-c"),
@@ -513,7 +529,10 @@ fn parse_command(name: CommandName, args: &[String]) -> Result<Option<Command>, 
     let mut positional = positional.into_iter();
 
     if name == CommandName::Connections {
-        return Ok(Some(Command::Connections { format }));
+        return Ok(Some(Command::Connections {
+            format,
+            group: val("--group"),
+        }));
     }
     let timeout = match val("--timeout") {
         None => Duration::from_secs(DEFAULT_TIMEOUT_SECS),
@@ -545,6 +564,23 @@ fn parse_command(name: CommandName, args: &[String]) -> Result<Option<Command>, 
                 names
             }
         };
+        let groups = match val("--group") {
+            None => Vec::new(),
+            Some(list) => {
+                let names: Vec<String> = list
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                if names.is_empty() {
+                    return Err(format!(
+                        "invalid --group '{list}' (groups, comma-separated)"
+                    ));
+                }
+                names
+            }
+        };
         let max_rows = match val("--max-rows") {
             None => DEFAULT_MAX_ROWS,
             Some(m) => match m.parse::<usize>() {
@@ -556,6 +592,7 @@ fn parse_command(name: CommandName, args: &[String]) -> Result<Option<Command>, 
             write,
             allow_production,
             connections,
+            groups,
             max_rows,
             timeout,
         })));
@@ -570,6 +607,9 @@ fn parse_command(name: CommandName, args: &[String]) -> Result<Option<Command>, 
             }
             TargetSpec::Saved(c)
         }
+        (None, Some(_)) if flag("--group") => {
+            return Err("--group applies only to saved connections (--connection)".into())
+        }
         (None, Some(url)) => TargetSpec::Url {
             url,
             production: !flag("--not-production"),
@@ -580,6 +620,7 @@ fn parse_command(name: CommandName, args: &[String]) -> Result<Option<Command>, 
         database: val("--database"),
         timeout,
         password_stdin: flag("--password-stdin"),
+        group: val("--group"),
     };
 
     Ok(Some(match name {
@@ -660,7 +701,42 @@ mod tests {
             database: None,
             timeout: Duration::from_secs(30),
             password_stdin: false,
+            group: None,
         }
+    }
+
+    #[test]
+    fn group_option() {
+        assert_eq!(
+            cmd(&["connections", "--group", "Vebi"]),
+            Command::Connections {
+                format: None,
+                group: Some("Vebi".into())
+            }
+        );
+        assert_eq!(
+            cmd(&["query", "-c", "x", "--group", "Vebi", "select 1"]),
+            Command::Query {
+                format: None,
+                conn: ConnArgs {
+                    group: Some("Vebi".into()),
+                    ..saved("x")
+                },
+                sql: SqlSource::Arg("select 1".into()),
+                limit: Some(200),
+                write: false,
+                allow_production: false,
+            }
+        );
+        assert!(err(&[
+            "query",
+            "--url",
+            "postgres://u@h/db",
+            "--group",
+            "V",
+            "select 1"
+        ])
+        .contains("--group applies only to saved connections (--connection)"));
     }
 
     #[test]
@@ -679,7 +755,8 @@ mod tests {
         assert_eq!(
             cmd(&["connections", "-f", "json"]),
             Command::Connections {
-                format: Some(OutFormat::Json)
+                format: Some(OutFormat::Json),
+                group: None,
             }
         );
         assert_eq!(
@@ -727,6 +804,7 @@ mod tests {
                     database: Some("other".into()),
                     timeout: Duration::from_secs(5),
                     password_stdin: false,
+                    group: None,
                 },
                 sql: SqlSource::Stdin,
                 limit: Some(200),
@@ -843,10 +921,20 @@ mod tests {
                 write: false,
                 allow_production: false,
                 connections: vec![],
+                groups: vec![],
                 max_rows: 1000,
                 timeout: Duration::from_secs(30),
             })
         );
+    }
+
+    #[test]
+    fn mcp_groups() {
+        match cmd(&["mcp", "--group", "Vebi, Gestcom"]) {
+            Command::Mcp(a) => assert_eq!(a.groups, ["Vebi", "Gestcom"]),
+            other => panic!("{other:?}"),
+        }
+        assert!(err(&["mcp", "--group", ","]).contains("invalid --group"));
     }
 
     #[test]
@@ -867,6 +955,7 @@ mod tests {
                 write: true,
                 allow_production: true,
                 connections: vec!["a".into(), "b".into(), "c".into()],
+                groups: vec![],
                 max_rows: 50,
                 timeout: Duration::from_secs(5),
             })

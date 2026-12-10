@@ -1,0 +1,8 @@
+---
+source: src/cli/render.rs
+expression: "String::from_utf8(out).unwrap()"
+---
+ name  | group   | id | kind     | target        | database | production | ssh     | password
+-------+---------+----+----------+---------------+----------+------------+---------+----------
+ demo  | Gestcom | c2 | sqlite   | /data/demo.db |          | no         |         | none
+ sales | Vebi    | c1 | postgres | db.local:5432 | sales    | yes        | bastion | keyring

@@ -602,6 +602,7 @@ fn new_connection_from_run_picker_runs_after_save() {
     t.plain(KeyCode::Char('a'));
     assert!(matches!(t.app.modal(), Some(Modal::ConnectionForm(_))));
     t.type_str("second");
+    t.plain(KeyCode::Tab); // Group
     t.plain(KeyCode::Tab);
     t.plain(KeyCode::Tab);
     let db = t.tmp.path().join("fixture.db");
@@ -659,6 +660,7 @@ fn connection_form_keeps_values_when_store_is_read_only() {
     t.plain(KeyCode::F(2));
     t.plain(KeyCode::Char('a'));
     t.type_str("x1");
+    t.plain(KeyCode::Tab); // Group
     t.plain(KeyCode::Tab);
     t.plain(KeyCode::Tab);
     t.type_str("/tmp/x.db");
@@ -6648,6 +6650,86 @@ fn help_closes_on_the_remapped_help_key() {
     assert!(t.screen().contains(tr(Msg::HelpGlobal)));
     t.plain(KeyCode::Char('~'));
     assert!(!t.screen().contains(tr(Msg::HelpGlobal)));
+}
+
+#[test]
+fn picker_follows_the_display_order_and_opens_the_group() {
+    // File order: b (Vebi), a (gestcom); display order: gestcom first.
+    let mut t = TestApp::with_connections_toml(
+        "[[connection]]\nid = \"b\"\nname = \"b\"\ngroup = \"Vebi\"\nkind = \"sqlite\"\npath = \"/nonexistent/b.db\"\n\n\
+         [[connection]]\nid = \"a\"\nname = \"a\"\ngroup = \"gestcom\"\nkind = \"sqlite\"\npath = \"/nonexistent/a.db\"\n",
+    );
+    let labels = |t: &TestApp| -> Vec<String> {
+        t.app.db_tree_rows().into_iter().map(|r| r.label).collect()
+    };
+    assert_eq!(labels(&t), ["gestcom", "Vebi"]);
+    t.plain(KeyCode::F(6));
+    assert!(matches!(
+        t.app.modal(),
+        Some(Modal::ConnectionPicker { selected: 0 })
+    ));
+    t.plain(KeyCode::Enter);
+    assert_eq!(t.app.tabs().active().connection_id.as_deref(), Some("a"));
+    assert_eq!(labels(&t), ["gestcom", "a", "Vebi"]);
+    // Opening it again highlights the tab's connection.
+    t.plain(KeyCode::F(6));
+    assert!(matches!(
+        t.app.modal(),
+        Some(Modal::ConnectionPicker { selected: 0 })
+    ));
+}
+
+#[test]
+fn restored_tab_opens_its_group() {
+    let mut t = TestApp::with_connections_toml(
+        "[[connection]]\nid = \"a\"\nname = \"a\"\ngroup = \"gestcom\"\nkind = \"sqlite\"\npath = \"/nonexistent/a.db\"\n",
+    );
+    t.plain(KeyCode::F(6));
+    t.plain(KeyCode::Enter);
+    let t = t.restart(|_| {});
+    let labels: Vec<String> = t.app.db_tree_rows().into_iter().map(|r| r.label).collect();
+    assert_eq!(labels, ["gestcom", "a"]);
+}
+
+#[test]
+fn new_connection_from_a_group_fills_the_group() {
+    let mut t = TestApp::with_connections_toml(
+        "[[connection]]\nid = \"a\"\nname = \"a\"\ngroup = \"gestcom\"\nkind = \"sqlite\"\npath = \"/nonexistent/a.db\"\n\n\
+         [[connection]]\nid = \"b\"\nname = \"b\"\ngroup = \"Vebi\"\nkind = \"sqlite\"\npath = \"/nonexistent/b.db\"\n",
+    );
+    t.key(KeyCode::Char('2'), KeyModifiers::ALT);
+    assert_eq!(t.app.focus(), Focus::Databases);
+    t.plain(KeyCode::Char('a'));
+    let Some(Modal::ConnectionForm(f)) = t.app.modal() else {
+        panic!("{:?}", t.app.modal());
+    };
+    assert_eq!(f.group, "gestcom");
+    assert_eq!(f.groups, ["gestcom", "Vebi"]);
+}
+
+#[test]
+fn saving_into_a_closed_group_opens_it_and_selects_the_connection() {
+    let mut t = TestApp::with_connections_toml(
+        "[[connection]]\nid = \"a\"\nname = \"a\"\ngroup = \"Acme\"\nkind = \"sqlite\"\npath = \"/nonexistent/a.db\"\n\n\
+         [[connection]]\nid = \"b\"\nname = \"b\"\ngroup = \"Globex\"\nkind = \"sqlite\"\npath = \"/nonexistent/b.db\"\n",
+    );
+    t.key(KeyCode::Char('2'), KeyModifiers::ALT);
+    let labels = |t: &TestApp| -> Vec<String> {
+        t.app.db_tree_rows().into_iter().map(|r| r.label).collect()
+    };
+    assert_eq!(labels(&t), ["Acme", "Globex"]);
+    t.plain(KeyCode::Down);
+    t.plain(KeyCode::Char('a'));
+    t.type_str("c");
+    t.plain(KeyCode::Tab); // Group: Globex, filled in
+    t.plain(KeyCode::Tab);
+    t.plain(KeyCode::Tab);
+    t.type_str("/tmp/c.db");
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    assert_eq!(labels(&t), ["Acme", "Globex", "b", "c"]);
+    let rows = t.app.db_tree_rows();
+    assert_eq!(rows[t.app.tree_selected_index()].label, "c");
 }
 
 #[test]

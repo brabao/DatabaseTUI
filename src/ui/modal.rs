@@ -18,7 +18,7 @@ use crate::ai::agent::ConversationId;
 use crate::app::keys::{Action, Bindings, Keymaps, PanelScope, Scope, COMPLETION_HELP};
 use crate::app::nav::NAV_HELP;
 use crate::app::tx::{AfterTx, TxTarget};
-use crate::config::connections::ConnectionConfig;
+use crate::config::connections::{display_order, sections, ConnectionConfig};
 use crate::db::worker::RunKind;
 use crate::export::job::{ExportRequest, ExportScope};
 use crate::export::{ExportOptions, Format};
@@ -1100,6 +1100,40 @@ fn edit_text(s: &mut String, key: &KeyEvent) -> bool {
     }
 }
 
+/// A line of the connection picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PickerLine {
+    /// A group's name.
+    Header(String),
+    /// A connection, by its position in [`display_order`].
+    Conn(usize),
+}
+
+/// The lines of the connection picker: the connections in display order,
+/// each group's under its name. Without groups, no headers.
+pub fn picker_lines(conns: &[ConnectionConfig]) -> Vec<PickerLine> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    for section in sections(conns) {
+        if let Some(name) = section.name {
+            out.push(PickerLine::Header(name));
+        }
+        for _ in section.members {
+            out.push(PickerLine::Conn(pos));
+            pos += 1;
+        }
+    }
+    out
+}
+
+/// The line of the connection at display position `pos`.
+fn picker_line_of(conns: &[ConnectionConfig], pos: usize) -> usize {
+    picker_lines(conns)
+        .iter()
+        .position(|l| *l == PickerLine::Conn(pos))
+        .unwrap_or(pos)
+}
+
 impl Modal {
     /// Highlights the list row `i` (a click); `false` when the dialog has
     /// no such row.
@@ -1672,7 +1706,13 @@ impl ModalView<'_> {
             }
             Modal::Prompt { .. } => (60, 5),
             Modal::ConnectionForm(f) => (FORM_WIDTH, form_height(f)),
-            Modal::ConnectionPicker { .. } => (50, (self.connections.len() as u16).max(1) + 3),
+            Modal::ConnectionPicker { .. } => {
+                let rows = picker_lines(self.connections).len().max(1);
+                (
+                    50,
+                    u16::try_from(rows).unwrap_or(u16::MAX).saturating_add(3),
+                )
+            }
             Modal::DatabasePicker { items, .. } => {
                 let rows = items.as_ref().map_or(1, |v| v.len().max(1));
                 (
@@ -1789,8 +1829,30 @@ impl ModalView<'_> {
         // Border, padding and border.
         let inner = Rect::new(rect.x + 2, rect.y + 1, rect.width - 4, rect.height - 2);
         let h = usize::from(inner.height);
+        if let Modal::ConnectionPicker { selected } = self.modal {
+            // Header lines sit between the connections: the same window as
+            // the drawing, and only connection lines are items.
+            let lines = picker_lines(self.connections);
+            let at = picker_line_of(self.connections, *selected);
+            let first = (at + 1)
+                .saturating_sub(h)
+                .min(lines.len().saturating_sub(h));
+            return lines
+                .iter()
+                .enumerate()
+                .skip(first)
+                .take(h)
+                .enumerate()
+                .filter_map(|(row, (_, l))| match l {
+                    PickerLine::Conn(i) => {
+                        let y = inner.y + u16::try_from(row).unwrap_or(0);
+                        Some((*i, Rect::new(inner.x, y, inner.width, 1)))
+                    }
+                    PickerLine::Header(_) => None,
+                })
+                .collect();
+        }
         let (len, selected, skip, shown) = match self.modal {
-            Modal::ConnectionPicker { selected } => (self.connections.len(), *selected, 0, h),
             Modal::RunPart(st) => (st.items.len(), st.selected, 0, h),
             Modal::DatabasePicker {
                 items: Some(v),
@@ -2119,19 +2181,35 @@ impl Widget for ModalView<'_> {
                         Style::default().fg(t.dim),
                     )]
                 } else {
-                    self.connections
-                        .iter()
-                        .enumerate()
-                        .map(|(i, c)| {
-                            let mut st = text;
-                            if i == *selected {
-                                st = st.bg(t.selection_bg).add_modifier(Modifier::BOLD);
+                    let order = display_order(self.connections);
+                    let grouped = self.connections.iter().any(|c| c.group.is_some());
+                    picker_lines(self.connections)
+                        .into_iter()
+                        .map(|l| match l {
+                            PickerLine::Header(name) => {
+                                Line::styled(name, Style::default().fg(t.dim))
                             }
-                            let mut spans = vec![Span::styled(format!(" {} ", c.name), st)];
-                            if c.production {
-                                spans.push(Span::styled("●", Style::default().fg(t.production)));
+                            PickerLine::Conn(i) => {
+                                let c = &self.connections[order[i]];
+                                let mut st = text;
+                                if i == *selected {
+                                    st = st.bg(t.selection_bg).add_modifier(Modifier::BOLD);
+                                }
+                                let indent = if grouped && c.group.is_some() {
+                                    "  "
+                                } else {
+                                    ""
+                                };
+                                let mut spans = vec![
+                                    Span::raw(indent),
+                                    Span::styled(format!(" {} ", c.name), st),
+                                ];
+                                if c.production {
+                                    spans
+                                        .push(Span::styled("●", Style::default().fg(t.production)));
+                                }
+                                Line::from(spans)
                             }
-                            Line::from(spans)
                         })
                         .collect()
                 }
@@ -2229,8 +2307,13 @@ impl Widget for ModalView<'_> {
                 u16::try_from((*scroll).min(max)).unwrap_or(u16::MAX)
             }
             // The pickers keep the highlighted row in view.
-            Modal::ConnectionPicker { selected }
-            | Modal::DatabasePicker { selected, .. }
+            Modal::ConnectionPicker { selected } => {
+                let max = lines.len().saturating_sub(inner.height as usize);
+                let at = picker_line_of(self.connections, *selected);
+                let first = (at + 1).saturating_sub(inner.height as usize);
+                u16::try_from(first.min(max)).unwrap_or(u16::MAX)
+            }
+            Modal::DatabasePicker { selected, .. }
             | Modal::RunPart(RunPartState { selected, .. }) => {
                 let max = lines.len().saturating_sub(inner.height as usize);
                 let first = (*selected + 1).saturating_sub(inner.height as usize);
@@ -2918,6 +3001,67 @@ mod tests {
     }
 
     #[test]
+    fn group_field_follows_name() {
+        let f = ConnectionFormState::default();
+        assert_eq!(
+            &f.fields()[..3],
+            [FormField::Name, FormField::Group, FormField::Kind]
+        );
+        let f = ConnectionFormState::edit(&net_conn(TxDefault::Default));
+        assert_eq!(
+            &f.fields()[..3],
+            [FormField::Name, FormField::Group, FormField::Kind]
+        );
+    }
+
+    #[test]
+    fn group_is_saved_trimmed() {
+        let mut f = ConnectionFormState {
+            name: "d".into(),
+            path: "/tmp/x.db".into(),
+            group: "  Vebi ".into(),
+            ..Default::default()
+        };
+        let (c, _) = f.validate(|| "id".into()).unwrap();
+        assert_eq!(c.group.as_deref(), Some("Vebi"));
+        f.group = "   ".into();
+        let (c, _) = f.validate(|| "id".into()).unwrap();
+        assert_eq!(c.group, None);
+    }
+
+    #[test]
+    fn suggestion_completes_an_existing_group() {
+        let mut m = Modal::ConnectionForm(Box::new(ConnectionFormState::new_in(
+            None,
+            vec!["Gestcom".into(), "Vebi".into()],
+        )));
+        m.handle_key(key(KeyCode::Tab), 0);
+        assert_eq!(form_of(&m).field, FormField::Group);
+        assert_eq!(form_of(&m).suggestion(), None);
+        m.handle_key(key(KeyCode::Char('v')), 0);
+        m.handle_key(key(KeyCode::Char('e')), 0);
+        assert_eq!(form_of(&m).suggestion(), Some("bi"));
+        let text = render(&m, &[]);
+        assert!(text.contains("vebi"), "{text}");
+        m.handle_key(key(KeyCode::Right), 0);
+        assert_eq!(form_of(&m).group, "Vebi");
+        assert_eq!(form_of(&m).suggestion(), None);
+        let mut f = ConnectionFormState::new_in(None, vec!["Vebi".into()]);
+        f.group = "vebi".into();
+        assert_eq!(f.suggestion(), None);
+    }
+
+    #[test]
+    fn group_comes_with_the_form() {
+        let mut c = net_conn(TxDefault::Default);
+        c.group = Some("Vebi".into());
+        assert_eq!(ConnectionFormState::edit(&c).group, "Vebi");
+        let f = ConnectionFormState::new_in(Some("Gestcom".into()), vec![]);
+        assert_eq!(f.group, "Gestcom");
+        assert_eq!(f.field, FormField::Name);
+    }
+
+    #[test]
     fn form_tabs_validates_and_saves() {
         init(Locale::PtBr);
         let mut m = Modal::ConnectionForm(Box::default());
@@ -2927,6 +3071,7 @@ mod tests {
         };
         assert_eq!(f.error, Some(Msg::FormNameRequired));
         m.handle_key(key(KeyCode::Char('d')), 0);
+        m.handle_key(key(KeyCode::Tab), 0); // Group: left empty
         m.handle_key(key(KeyCode::Tab), 0);
         m.handle_key(key(KeyCode::Char('x')), 0); // Kind: ignored
         m.handle_key(key(KeyCode::Tab), 0);
@@ -2984,6 +3129,7 @@ mod tests {
         let c = ConnectionConfig {
             id: "keep".into(),
             name: "n".into(),
+            group: None,
             kind: DriverKind::Sqlite,
             production: false,
             transactions: TxDefault::Default,
@@ -3000,6 +3146,7 @@ mod tests {
         ConnectionConfig {
             id: "pg1".into(),
             name: "app".into(),
+            group: None,
             kind: DriverKind::Postgres,
             production: true,
             transactions,
@@ -3060,6 +3207,7 @@ mod tests {
             ..ConnectionConfig {
                 id: "s".into(),
                 name: "n".into(),
+                group: None,
                 kind: DriverKind::Sqlite,
                 production: false,
                 transactions: TxDefault::Default,
@@ -3537,7 +3685,7 @@ mod tests {
         f.field = FormField::Host;
         f.test = TestState::Failed("connection refused (os error 111)".into());
         f.error = Some(Msg::FormUserRequired);
-        assert_eq!(f.fields().len(), 13);
+        assert_eq!(f.fields().len(), 14);
         let mut m = Modal::ConnectionForm(Box::new(f));
         let term = render_term(&m, 80, 24);
         let text: String = term
@@ -3697,6 +3845,7 @@ mod tests {
             .map(|i| ConnectionConfig {
                 id: format!("id{i}"),
                 name: format!("conn-{i:02}"),
+                group: None,
                 kind: DriverKind::Sqlite,
                 production: false,
                 transactions: TxDefault::Default,
@@ -3822,6 +3971,75 @@ mod tests {
         };
         let rows = view.items(Rect::new(0, 0, 80, 12));
         assert_eq!(rows.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 1, 2]);
+    }
+
+    fn grouped_conns() -> Vec<ConnectionConfig> {
+        // File order: b (Vebi), c (loose), a (gestcom).
+        [("b", Some("Vebi")), ("c", None), ("a", Some("gestcom"))]
+            .into_iter()
+            .map(|(n, g)| ConnectionConfig {
+                id: n.into(),
+                name: format!("conn-{n}"),
+                group: g.map(str::to_owned),
+                kind: DriverKind::Sqlite,
+                production: false,
+                transactions: TxDefault::Default,
+                ai_notice_accepted: false,
+                params: ConnectionParams::Sqlite { path: "/p".into() },
+            })
+            .collect()
+    }
+
+    #[test]
+    fn picker_groups_connections() {
+        init(Locale::PtBr);
+        let conns = grouped_conns();
+        assert_eq!(
+            picker_lines(&conns),
+            [
+                PickerLine::Header("gestcom".into()),
+                PickerLine::Conn(0),
+                PickerLine::Header("Vebi".into()),
+                PickerLine::Conn(1),
+                PickerLine::Conn(2),
+            ]
+        );
+        let area = Rect::new(0, 0, 60, 12);
+        let mut buf = Buffer::empty(area);
+        let theme = Theme::default();
+        let m = Modal::ConnectionPicker { selected: 1 };
+        let view = ModalView {
+            modal: &m,
+            connections: &conns,
+            theme: &theme,
+            bindings: &Bindings::defaults(),
+            buttons: false,
+        };
+        // A click lands on connections only, by display position.
+        let items = view.items(area);
+        view.render(area, &mut buf);
+        let text: Vec<String> = (0..area.height)
+            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect())
+            .collect();
+        insta::assert_snapshot!(text.join("\n"));
+        assert_eq!(items.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!(items[1].1.y, items[0].1.y + 2, "a header line sits between");
+    }
+
+    #[test]
+    fn picker_without_groups_has_no_headers() {
+        let mut conns = grouped_conns();
+        for c in &mut conns {
+            c.group = None;
+        }
+        assert_eq!(
+            picker_lines(&conns),
+            [
+                PickerLine::Conn(0),
+                PickerLine::Conn(1),
+                PickerLine::Conn(2)
+            ]
+        );
     }
 
     #[test]

@@ -13,7 +13,9 @@ use tokio::time::Instant;
 
 use super::render;
 use super::{Command, ConnArgs, OutFormat, SqlSource, TargetSpec};
-use crate::config::connections::{ConnectionParams, ConnectionStore, PasswordMode};
+use crate::config::connections::{
+    group_key, ConnectionConfig, ConnectionParams, ConnectionStore, PasswordMode,
+};
 use crate::db::ConnectContext;
 use crate::headless::access::{self, WriteFlags};
 use crate::headless::run::{self, QueryOutcome};
@@ -75,27 +77,28 @@ async fn dispatch(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), CliError> {
-    if let Command::Connections { .. } = cmd {
+    if let Command::Connections { group, .. } = &cmd {
         let paths =
             AppPaths::locate().map_err(|e| CliError::new(ErrorCode::Connection, e.to_string()))?;
         let store = load_store(&paths)?;
-        return render::connections(out, f, &store.connections).map_err(io_error);
+        let shown = connections_in(&store.connections, group.as_deref())?;
+        return render::connections(out, f, &shown).map_err(io_error);
     }
     let paths =
         AppPaths::resolve().map_err(|e| CliError::new(ErrorCode::Connection, e.to_string()))?;
     let store = load_store(&paths)?;
-    let names: Vec<String> = store.connections.iter().map(|c| c.name.clone()).collect();
+    let peers: &[ConnectionConfig] = &store.connections;
     match cmd {
         Command::Connections { .. } | Command::Mcp(_) => unreachable!("handled above"),
         Command::Schemas { conn, .. } => {
-            let mut w = Work::open(&store, &names, &conn).await?;
+            let mut w = Work::open(&store, peers, &conn).await?;
             let s = w
                 .bounded(|s| Box::pin(async move { run::list_schemas(s).await }))
                 .await?;
             render::schemas(out, f, &s).map_err(io_error)
         }
         Command::Tables { conn, schema, .. } => {
-            let mut w = Work::open(&store, &names, &conn).await?;
+            let mut w = Work::open(&store, peers, &conn).await?;
             let t = w
                 .bounded(move |s| {
                     Box::pin(async move {
@@ -110,7 +113,7 @@ async fn dispatch(
             render::tables(out, f, &t).map_err(io_error)
         }
         Command::Describe { conn, table, .. } => {
-            let mut w = Work::open(&store, &names, &conn).await?;
+            let mut w = Work::open(&store, peers, &conn).await?;
             let d = w
                 .bounded(move |s| {
                     Box::pin(async move {
@@ -134,7 +137,7 @@ async fn dispatch(
             ..
         } => {
             let sql = read_sql(&sql)?;
-            let (target, ctx) = prepare(&store, &names, &conn)?;
+            let (target, ctx) = prepare(&store, peers, &conn)?;
             let dialect = Dialect::for_kind(target.cfg.kind);
             let plan = access::decide(
                 &sql,
@@ -158,7 +161,7 @@ async fn dispatch(
                 interrupted(),
             )
             .await
-            .map_err(|e| explain(e, &target, &names));
+            .map_err(|e| explain(e, &target, peers));
             let entry = history_entry(
                 &target,
                 conn.database.clone(),
@@ -210,6 +213,20 @@ fn read_sql(src: &SqlSource) -> Result<String, CliError> {
     }
 }
 
+/// The saved connections `connections` lists: all, or those of `group`
+/// (any case; an error when no connection is in it).
+fn connections_in(
+    conns: &[ConnectionConfig],
+    group: Option<&str>,
+) -> Result<Vec<ConnectionConfig>, CliError> {
+    let Some(g) = group else {
+        return Ok(conns.to_vec());
+    };
+    target::check_group(conns, g)?;
+    let key = group_key(g);
+    Ok(conns.iter().filter(|c| c.in_group(&key)).cloned().collect())
+}
+
 /// The first line of standard input (for `--password-stdin`).
 fn read_password_line() -> Result<String, CliError> {
     if io::stdin().is_terminal() {
@@ -231,12 +248,12 @@ fn read_password_line() -> Result<String, CliError> {
 /// find it, and the connection context.
 fn prepare(
     store: &ConnectionStore,
-    names: &[String],
+    peers: &[ConnectionConfig],
     conn: &ConnArgs,
 ) -> Result<(Target, ConnectContext), CliError> {
     let mut target = match &conn.target {
         TargetSpec::Saved(key) => Target {
-            cfg: target::find_saved(&store.connections, key)?.clone(),
+            cfg: target::find_saved(&store.connections, key, conn.group.as_deref())?.clone(),
             ad_hoc: false,
         },
         TargetSpec::Url { url, production } => Target {
@@ -249,7 +266,7 @@ fn prepare(
     } else {
         None
     };
-    let secret = match password::resolve(&target, names, stdin_line, &process_env) {
+    let secret = match password::resolve(&target, peers, stdin_line, &process_env) {
         Ok(s) => s,
         // An ad-hoc connection may need no password (trust, peer): try
         // without one; a refusal then says which variable to set.
@@ -280,19 +297,19 @@ fn process_env(k: &str) -> Option<String> {
 /// read one from).
 pub(crate) fn resolve_secret(
     target: &Target,
-    names: &[String],
+    peers: &[ConnectionConfig],
     secrets: &Secrets,
 ) -> Result<(), CliError> {
-    if let Some(s) = password::resolve(target, names, None, &process_env)? {
+    if let Some(s) = password::resolve(target, peers, None, &process_env)? {
         secrets.remember(&target.cfg.id, s);
     }
     Ok(())
 }
 
 /// Adds what to do to errors the CLI user can act on.
-fn explain(e: CliError, target: &Target, names: &[String]) -> CliError {
+fn explain(e: CliError, target: &Target, peers: &[ConnectionConfig]) -> CliError {
     match e.code {
-        ErrorCode::PasswordRequired => password::missing(target, names),
+        ErrorCode::PasswordRequired => password::missing(target, peers),
         ErrorCode::Connection if target.ad_hoc && e.hint.is_none() => e.with_hint(format!(
             "If the server needs a password, set {} or pass --password-stdin.",
             password::URL_PASSWORD_VAR
@@ -318,7 +335,7 @@ type BoxFut<'a, T> = std::pin::Pin<Box<dyn Future<Output = Result<T, CliError>> 
 /// A connected structure lookup, bounded by `--timeout` and Ctrl+C.
 struct Work {
     target: Target,
-    names: Vec<String>,
+    peers: Vec<ConnectionConfig>,
     session: Box<dyn crate::db::Session>,
     deadline: Instant,
 }
@@ -326,20 +343,20 @@ struct Work {
 impl Work {
     async fn open(
         store: &ConnectionStore,
-        names: &[String],
+        peers: &[ConnectionConfig],
         conn: &ConnArgs,
     ) -> Result<Work, CliError> {
-        let (target, ctx) = prepare(store, names, conn)?;
+        let (target, ctx) = prepare(store, peers, conn)?;
         let deadline = Instant::now() + conn.timeout;
         let connect = run::connect(&target, conn.database.as_deref(), &ctx, conn.timeout, true);
         let session = tokio::select! {
             biased;
             _ = interrupted() => return Err(CliError::new(ErrorCode::Interrupted, "Interrupted.")),
-            s = connect => s.map_err(|e| explain(e, &target, names))?,
+            s = connect => s.map_err(|e| explain(e, &target, peers))?,
         };
         Ok(Work {
             target,
-            names: names.to_vec(),
+            peers: peers.to_vec(),
             session,
             deadline,
         })
@@ -357,7 +374,7 @@ impl Work {
                 .with_hint("Raise --timeout (seconds).")),
             r = f(self.session.as_mut()) => r,
         };
-        res.map_err(|e| explain(e, &self.target, &self.names))
+        res.map_err(|e| explain(e, &self.target, &self.peers))
     }
 }
 
@@ -421,4 +438,51 @@ pub(crate) async fn record(paths: &AppPaths, entry: NewEntry) -> anyhow::Result<
     store.append(entry).await?;
     store.close().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::connections::{TlsMode, TxDefault};
+    use crate::db::types::DriverKind;
+
+    fn conn(name: &str, group: Option<&str>) -> ConnectionConfig {
+        ConnectionConfig {
+            id: name.into(),
+            name: name.into(),
+            group: group.map(str::to_owned),
+            kind: DriverKind::Postgres,
+            production: false,
+            transactions: TxDefault::Default,
+            ai_notice_accepted: false,
+            params: ConnectionParams::Network {
+                host: "h".into(),
+                port: 5432,
+                user: "u".into(),
+                database: None,
+                password: PasswordMode::Keyring,
+                tls: TlsMode::Prefer,
+                tls_ca: None,
+                ssh: None,
+            },
+        }
+    }
+
+    #[test]
+    fn connections_of_a_group() {
+        let all = vec![
+            conn("a", Some("Vebi")),
+            conn("b", None),
+            conn("c", Some("vebi")),
+        ];
+        let names = |v: Vec<ConnectionConfig>| v.into_iter().map(|c| c.name).collect::<Vec<_>>();
+        assert_eq!(
+            names(connections_in(&all, Some("VEBI")).unwrap()),
+            ["a", "c"]
+        );
+        assert_eq!(names(connections_in(&all, None).unwrap()), ["a", "b", "c"]);
+        let e = connections_in(&all, Some("nada")).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Connection);
+        assert_eq!(e.message, "No connection group named 'nada'.");
+    }
 }

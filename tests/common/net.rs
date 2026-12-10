@@ -101,6 +101,7 @@ pub fn config(t: &Target) -> ConnectionConfig {
     ConnectionConfig {
         id: t.name.into(),
         name: t.name.into(),
+        group: None,
         kind: t.kind,
         production: false,
         transactions: TxDefault::Default,

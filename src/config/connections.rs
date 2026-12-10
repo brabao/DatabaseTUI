@@ -16,6 +16,14 @@ pub struct ConnectionConfig {
     pub id: String,
     /// Display name.
     pub name: String,
+    /// The group (a company or client folder) the connection is shown in;
+    /// `None` for a loose connection. Trimmed; never empty.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "trimmed_group"
+    )]
+    pub group: Option<String>,
     /// Database engine.
     pub kind: DriverKind,
     /// Marks the connection as production (extra safeguards in the UI).
@@ -45,6 +53,21 @@ impl ConnectionConfig {
             TxDefault::Default if self.production => TxMode::Manual,
             TxDefault::Default => TxMode::Auto,
         }
+    }
+
+    /// The connection's name, after its group's when it has one
+    /// ("Vebi › Produção").
+    pub fn label(&self) -> String {
+        match &self.group {
+            Some(g) => format!("{g} › {}", self.name),
+            None => self.name.clone(),
+        }
+    }
+
+    /// Whether the connection is in the group of key `key` (a
+    /// [`group_key`]).
+    pub fn in_group(&self, key: &str) -> bool {
+        self.group.as_deref().is_some_and(|g| group_key(g) == key)
     }
 
     /// The SSH tunnel of this connection; `None` for direct and SQLite
@@ -99,6 +122,80 @@ pub enum TxDefault {
     Auto,
     /// Always start in manual mode.
     Manual,
+}
+
+/// `deserialize_with` of [`ConnectionConfig::group`]: trimmed, empty as
+/// `None`.
+fn trimmed_group<'de, D>(d: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let g: Option<String> = Option::deserialize(d)?;
+    Ok(g.as_deref().and_then(normalize_group))
+}
+
+/// A group name as typed: trimmed, `None` when empty.
+pub fn normalize_group(g: &str) -> Option<String> {
+    let g = g.trim();
+    (!g.is_empty()).then(|| g.to_owned())
+}
+
+/// The key groups are compared by: trimmed and lowercased, so "Vebi" and
+/// "vebi" are one group.
+pub fn group_key(g: &str) -> String {
+    g.trim().to_lowercase()
+}
+
+/// One group of connections in display order (see [`sections`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupSection {
+    /// The group's display name (its spelling in the first connection of
+    /// the file that uses it); `None` for the loose connections.
+    pub name: Option<String>,
+    /// The connections of the group, as indexes into the given slice, in
+    /// file order.
+    pub members: Vec<usize>,
+}
+
+/// The connections grouped in display order: the groups alphabetically by
+/// key, then the loose connections (only when there are some).
+pub fn sections(conns: &[ConnectionConfig]) -> Vec<GroupSection> {
+    let mut groups: std::collections::BTreeMap<String, GroupSection> = Default::default();
+    let mut loose = Vec::new();
+    for (i, c) in conns.iter().enumerate() {
+        match &c.group {
+            Some(g) => groups
+                .entry(group_key(g))
+                .or_insert_with(|| GroupSection {
+                    name: Some(g.clone()),
+                    members: Vec::new(),
+                })
+                .members
+                .push(i),
+            None => loose.push(i),
+        }
+    }
+    let mut out: Vec<GroupSection> = groups.into_values().collect();
+    if !loose.is_empty() {
+        out.push(GroupSection {
+            name: None,
+            members: loose,
+        });
+    }
+    out
+}
+
+/// The connections' indexes in display order ([`sections`] flattened).
+pub fn display_order(conns: &[ConnectionConfig]) -> Vec<usize> {
+    sections(conns)
+        .into_iter()
+        .flat_map(|s| s.members)
+        .collect()
+}
+
+/// The groups' display names, in display order.
+pub fn group_names(conns: &[ConnectionConfig]) -> Vec<String> {
+    sections(conns).into_iter().filter_map(|s| s.name).collect()
 }
 
 /// `skip_serializing_if` helper: a `false` flag is left out of the file.
@@ -444,6 +541,7 @@ user = "me"
         ConnectionConfig {
             id: "n".into(),
             name: "Net".into(),
+            group: None,
             kind: DriverKind::Postgres,
             production,
             transactions,
@@ -604,6 +702,7 @@ secrets = "keyring"
         ConnectionConfig {
             id: id.into(),
             name: "Local".into(),
+            group: None,
             kind: DriverKind::Sqlite,
             production: true,
             transactions: TxDefault::Default,
@@ -682,5 +781,83 @@ secrets = "keyring"
         };
         let again: File = toml::from_str(&toml::to_string(&file).unwrap()).unwrap();
         assert_eq!(again.connection, vec![c]);
+    }
+
+    fn grouped(name: &str, group: Option<&str>) -> ConnectionConfig {
+        let mut c = network_conn(false, TxDefault::Default);
+        c.id = format!("id-{name}");
+        c.name = name.into();
+        c.group = group.map(str::to_owned);
+        c
+    }
+
+    #[test]
+    fn group_is_optional_and_trimmed() {
+        let file: File = toml::from_str(OLD_TOML).unwrap();
+        assert_eq!(file.connection[0].group, None);
+        let text = |g: &str| {
+            format!(
+                "[[connection]]\nid = \"a\"\nname = \"L\"\nkind = \"sqlite\"\ngroup = \"{g}\"\npath = \"/tmp/x.db\"\n"
+            )
+        };
+        let f: File = toml::from_str(&text("  Vebi ")).unwrap();
+        assert_eq!(f.connection[0].group.as_deref(), Some("Vebi"));
+        let f: File = toml::from_str(&text("")).unwrap();
+        assert_eq!(f.connection[0].group, None);
+        let out = toml::to_string(&f).unwrap();
+        assert!(!out.contains("group"), "{out}");
+        let f: File = toml::from_str(&text("Vebi")).unwrap();
+        let again: File = toml::from_str(&toml::to_string(&f).unwrap()).unwrap();
+        assert_eq!(again.connection, f.connection);
+    }
+
+    #[test]
+    fn sections_order_groups_then_loose() {
+        let conns = vec![
+            grouped("a", Some("Vebi")),
+            grouped("b", None),
+            grouped("c", Some("gestcom")),
+            grouped("d", Some("vebi")),
+            grouped("e", None),
+        ];
+        let s = sections(&conns);
+        let got: Vec<(Option<&str>, Vec<usize>)> = s
+            .iter()
+            .map(|g| (g.name.as_deref(), g.members.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (Some("gestcom"), vec![2]),
+                (Some("Vebi"), vec![0, 3]),
+                (None, vec![1, 4]),
+            ]
+        );
+        assert_eq!(display_order(&conns), vec![2, 0, 3, 1, 4]);
+        assert_eq!(group_names(&conns), vec!["gestcom", "Vebi"]);
+        assert!(conns[3].in_group(&group_key("VEBI")));
+        assert!(!conns[1].in_group("vebi"));
+    }
+
+    #[test]
+    fn no_groups_is_one_loose_section() {
+        let conns = vec![grouped("a", None), grouped("b", None)];
+        let s = sections(&conns);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].name, None);
+        assert_eq!(s[0].members, vec![0, 1]);
+        assert!(sections(&[]).is_empty());
+    }
+
+    #[test]
+    fn label_names_the_group() {
+        assert_eq!(grouped("Produção", Some("Vebi")).label(), "Vebi › Produção");
+        assert_eq!(grouped("Local", None).label(), "Local");
+    }
+
+    #[test]
+    fn normalize_group_trims() {
+        assert_eq!(normalize_group("  Vebi "), Some("Vebi".to_owned()));
+        assert_eq!(normalize_group("   "), None);
     }
 }

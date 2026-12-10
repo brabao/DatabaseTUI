@@ -24,7 +24,7 @@ use crossterm::event::KeyEvent;
 
 use crate::app::layout::Focus;
 use crate::app::nav::{half, Nav, NavInput};
-use crate::config::connections::ConnectionConfig;
+use crate::config::connections::{group_key, sections, ConnectionConfig};
 use crate::db::worker::{MetadataRequest, MetadataResponse};
 use crate::db::DbError;
 use crate::fuzzy::{fold, with_ancestors};
@@ -61,6 +61,8 @@ pub struct TreeSelection {
 /// Identity of an expandable tree node.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum NodeKey {
+    /// A group of saved connections (its [`group_key`]).
+    Group(String),
     /// A saved connection.
     Conn(String),
     /// A database of a connection (engines with a database level).
@@ -109,7 +111,7 @@ impl NodeKey {
     /// How deep the node sits (0 for a connection).
     fn depth(&self) -> usize {
         match self {
-            NodeKey::Conn(_) => 0,
+            NodeKey::Group(_) | NodeKey::Conn(_) => 0,
             NodeKey::Database { .. } => 1,
             NodeKey::Schema { .. } => 2,
             NodeKey::Table { .. } => 3,
@@ -117,13 +119,15 @@ impl NodeKey {
         }
     }
 
-    fn conn(&self) -> &str {
+    /// The connection the node is or is in; `None` for a group.
+    fn conn(&self) -> Option<&str> {
         match self {
+            NodeKey::Group(_) => None,
             NodeKey::Conn(c)
             | NodeKey::Database { conn: c, .. }
             | NodeKey::Schema { conn: c, .. }
             | NodeKey::Table { conn: c, .. }
-            | NodeKey::Folder { conn: c, .. } => c,
+            | NodeKey::Folder { conn: c, .. } => Some(c),
         }
     }
 
@@ -131,7 +135,7 @@ impl NodeKey {
     /// under engines without a database level).
     fn database(&self) -> Option<&str> {
         match self {
-            NodeKey::Conn(_) => None,
+            NodeKey::Group(_) | NodeKey::Conn(_) => None,
             NodeKey::Database { database, .. } => Some(database),
             NodeKey::Schema { database, .. }
             | NodeKey::Table { database, .. }
@@ -141,7 +145,7 @@ impl NodeKey {
 
     /// Whether the node belongs to the metadata worker of `key`.
     fn in_scope(&self, key: &MetaKey) -> bool {
-        self.conn() == key.conn && self.database() == key.database.as_deref()
+        self.conn() == Some(key.conn.as_str()) && self.database() == key.database.as_deref()
     }
 }
 
@@ -178,8 +182,9 @@ pub enum DbTreeAction {
         /// Request to send.
         request: MetadataRequest,
     },
-    /// Open the new-connection form.
-    NewConnection,
+    /// Open the new-connection form, in this group (the group of the
+    /// selected row).
+    NewConnection(Option<String>),
     /// Edit this connection.
     Edit(String),
     /// Confirm and delete this connection.
@@ -191,7 +196,10 @@ pub enum DbTreeAction {
 
 struct TreeLine {
     row: TreeRow,
-    conn: String,
+    /// The connection the row is or is in (`None` for a group row).
+    conn: Option<String>,
+    /// The display name of the group the row is or is in.
+    group: Option<String>,
     /// The database the row is in (`None` for connections and under
     /// engines without a database level).
     database: Option<String>,
@@ -216,7 +224,10 @@ fn row_id(lines: &[TreeLine], i: usize) -> RowId {
                 .iter()
                 .rev()
                 .find_map(|l| l.row.key.clone())
-                .unwrap_or_else(|| NodeKey::Conn(lines[i].conn.clone())),
+                .unwrap_or_else(|| match &lines[i].conn {
+                    Some(c) => NodeKey::Conn(c.clone()),
+                    None => NodeKey::Group(String::new()),
+                }),
             label: row.label.clone(),
         },
     }
@@ -251,22 +262,32 @@ impl DbTree {
     pub fn set_connections(&mut self, conns: &[ConnectionConfig]) {
         self.connections = conns.to_vec();
         let live: HashSet<&str> = self.connections.iter().map(|c| c.id.as_str()).collect();
-        self.expanded.retain(|k| live.contains(k.conn()));
-        self.loading.retain(|k| live.contains(k.conn()));
-        self.errors.retain(|k, _| live.contains(k.conn()));
+        let groups: HashSet<String> = self
+            .connections
+            .iter()
+            .filter_map(|c| c.group.as_deref().map(group_key))
+            .collect();
+        let keep = |k: &NodeKey| match (k, k.conn()) {
+            (NodeKey::Group(g), _) => groups.contains(g),
+            (_, Some(c)) => live.contains(c),
+            (_, None) => false,
+        };
+        self.expanded.retain(|k| keep(k));
+        self.loading.retain(|k| keep(k));
+        self.errors.retain(|k, _| keep(k));
     }
 
     /// Forgets expansion, loading and errors of a connection (used on reload).
     pub fn reset_conn(&mut self, conn: &str) {
-        self.expanded.retain(|k| k.conn() != conn);
-        self.loading.retain(|k| k.conn() != conn);
-        self.errors.retain(|k, _| k.conn() != conn);
+        self.expanded.retain(|k| k.conn() != Some(conn));
+        self.loading.retain(|k| k.conn() != Some(conn));
+        self.errors.retain(|k, _| k.conn() != Some(conn));
     }
 
     /// Forgets expansion, loading and errors of one database of a
     /// connection and everything under it (used on reload).
     pub fn reset_database(&mut self, conn: &str, database: &str) {
-        let inside = |k: &NodeKey| k.conn() == conn && k.database() == Some(database);
+        let inside = |k: &NodeKey| k.conn() == Some(conn) && k.database() == Some(database);
         self.expanded.retain(|k| !inside(k));
         self.loading.retain(|k| !inside(k));
         self.errors.retain(|k, _| !inside(k));
@@ -362,15 +383,26 @@ impl DbTree {
 
     /// The visible lines, narrowed by the filter when there is one.
     fn lines(&self, cache: &MetadataCache) -> Vec<TreeLine> {
-        let all = self.all_lines(cache);
         let Some(f) = self.filter.as_ref().filter(|f| !f.text.is_empty()) else {
-            return all;
+            return self.all_lines(cache, false);
         };
+        // Filtering looks into collapsed groups too.
+        let all = self.all_lines(cache, true);
         let needle = fold(&f.text);
-        let matched: Vec<bool> = all
+        let mut matched: Vec<bool> = all
             .iter()
             .map(|l| fold(&l.row.label).contains(&needle))
             .collect();
+        // A matched group shows its connections.
+        let mut in_matched_group = false;
+        for (i, l) in all.iter().enumerate() {
+            match &l.row.key {
+                Some(NodeKey::Group(_)) => in_matched_group = matched[i],
+                _ if l.row.depth == 0 => in_matched_group = false,
+                Some(NodeKey::Conn(_)) if in_matched_group => matched[i] = true,
+                _ => {}
+            }
+        }
         let depths: Vec<usize> = all.iter().map(|l| l.row.depth).collect();
         let keep = with_ancestors(&depths, &matched);
         all.into_iter()
@@ -424,9 +456,44 @@ impl DbTree {
         self.filter.as_ref().is_some_and(|f| f.editing)
     }
 
-    /// Drops the filter; the selected row stays selected.
+    /// Drops the filter; the selected row stays selected, its group
+    /// expanded so that it stays in view.
     pub fn clear_filter(&mut self) {
         self.filter = None;
+        let node = match &self.selected_id {
+            Some(RowId::Node(k)) | Some(RowId::Leaf { parent: k, .. }) => k,
+            None => return,
+        };
+        let group = node
+            .conn()
+            .and_then(|c| self.config(c))
+            .and_then(|c| c.group.as_deref())
+            .map(group_key);
+        if let Some(g) = group {
+            self.expanded.insert(NodeKey::Group(g));
+        }
+    }
+
+    /// Expands the group of connection `conn`, if it is in one.
+    pub fn expand_group_of(&mut self, conn: &str) {
+        if let Some(g) = self.config(conn).and_then(|c| c.group.as_deref()) {
+            self.expanded.insert(NodeKey::Group(group_key(g)));
+        }
+    }
+
+    /// Opens the group of connection `conn` and selects its row (after a
+    /// save, so the connection does not vanish into a closed folder).
+    pub fn reveal_conn(&mut self, conn: &str) {
+        self.expand_group_of(conn);
+        self.selected_id = Some(RowId::Node(NodeKey::Conn(conn.to_string())));
+    }
+
+    /// The display name of the group the selected row is or is in.
+    pub fn selected_group(&self, cache: &MetadataCache) -> Option<String> {
+        let lines = self.lines(cache);
+        lines
+            .get(self.resolve(&lines))
+            .and_then(|l| l.group.clone())
     }
 
     /// Selects the first row that matches the filter itself (not just an
@@ -448,49 +515,83 @@ impl DbTree {
         self.commit(&lines, idx);
     }
 
-    fn all_lines(&self, cache: &MetadataCache) -> Vec<TreeLine> {
+    /// Every line the tree shows; with `filtering`, the connections of
+    /// collapsed groups too.
+    fn all_lines(&self, cache: &MetadataCache, filtering: bool) -> Vec<TreeLine> {
         let mut out = Vec::new();
-        for c in &self.connections {
-            let ckey = NodeKey::Conn(c.id.clone());
-            let icon = if c.production { "●" } else { "" };
-            let open = self.expanded.contains(&ckey);
-            out.push(TreeLine {
-                row: self.node(ckey, 0, c.name.clone(), icon),
-                conn: c.id.clone(),
-                database: None,
-            });
-            if !open {
-                continue;
-            }
-            if !has_database_level(c) {
-                self.schema_lines(&mut out, cache, &MetaKey::new(&c.id, None), 1);
-                continue;
-            }
-            let Some(dbs) = cache.databases(&c.id) else {
+        for section in sections(&self.connections) {
+            let Some(name) = section.name else {
+                for i in section.members {
+                    self.conn_lines(&mut out, cache, &self.connections[i], 0, None);
+                }
                 continue;
             };
-            for (db, default) in databases_in_order(dbs, default_database(c).as_deref()) {
-                let dkey = NodeKey::Database {
-                    conn: c.id.clone(),
-                    database: db.to_owned(),
-                };
-                let open = self.expanded.contains(&dkey);
-                let label = if default {
-                    format!("{db} *")
-                } else {
-                    db.to_owned()
-                };
-                out.push(TreeLine {
-                    row: self.node(dkey, 1, label, ""),
-                    conn: c.id.clone(),
-                    database: Some(db.to_owned()),
-                });
-                if open {
-                    self.schema_lines(&mut out, cache, &MetaKey::new(&c.id, Some(db)), 2);
+            let gkey = NodeKey::Group(group_key(&name));
+            let open = self.expanded.contains(&gkey);
+            out.push(TreeLine {
+                row: self.node(gkey, 0, name.clone(), ""),
+                conn: None,
+                group: Some(name.clone()),
+                database: None,
+            });
+            if open || filtering {
+                for i in section.members {
+                    self.conn_lines(&mut out, cache, &self.connections[i], 1, Some(&name));
                 }
             }
         }
         out
+    }
+
+    /// The lines of connection `c` at nesting `base`, in group `group`.
+    fn conn_lines(
+        &self,
+        out: &mut Vec<TreeLine>,
+        cache: &MetadataCache,
+        c: &ConnectionConfig,
+        base: usize,
+        group: Option<&str>,
+    ) {
+        let first = out.len();
+        let ckey = NodeKey::Conn(c.id.clone());
+        let icon = if c.production { "●" } else { "" };
+        let open = self.expanded.contains(&ckey);
+        out.push(TreeLine {
+            row: self.node(ckey, base, c.name.clone(), icon),
+            conn: Some(c.id.clone()),
+            group: None,
+            database: None,
+        });
+        if open {
+            if !has_database_level(c) {
+                self.schema_lines(out, cache, &MetaKey::new(&c.id, None), base + 1);
+            } else if let Some(dbs) = cache.databases(&c.id) {
+                for (db, default) in databases_in_order(dbs, default_database(c).as_deref()) {
+                    let dkey = NodeKey::Database {
+                        conn: c.id.clone(),
+                        database: db.to_owned(),
+                    };
+                    let open = self.expanded.contains(&dkey);
+                    let label = if default {
+                        format!("{db} *")
+                    } else {
+                        db.to_owned()
+                    };
+                    out.push(TreeLine {
+                        row: self.node(dkey, base + 1, label, ""),
+                        conn: Some(c.id.clone()),
+                        group: None,
+                        database: Some(db.to_owned()),
+                    });
+                    if open {
+                        self.schema_lines(out, cache, &MetaKey::new(&c.id, Some(db)), base + 2);
+                    }
+                }
+            }
+        }
+        for l in &mut out[first..] {
+            l.group = group.map(str::to_owned);
+        }
     }
 
     /// The schemas of the worker of `key` (at nesting `depth`) and, as far
@@ -508,7 +609,8 @@ impl DbTree {
         let mut push = |row: TreeRow| {
             out.push(TreeLine {
                 row,
-                conn: key.conn.clone(),
+                conn: Some(key.conn.clone()),
+                group: None,
                 database: key.database.clone(),
             })
         };
@@ -647,7 +749,7 @@ impl DbTree {
                 };
                 (meta, missing.then_some(request))
             }
-            NodeKey::Folder { .. } => return None,
+            NodeKey::Group(_) | NodeKey::Folder { .. } => return None,
         })
     }
 
@@ -785,7 +887,11 @@ impl DbTree {
         TreeSelection {
             rows: lines.len(),
             key: line.and_then(|l| l.row.key.clone()),
-            meta: line.map(|l| MetaKey::new(&l.conn, l.database.as_deref())),
+            meta: line.and_then(|l| {
+                l.conn
+                    .as_ref()
+                    .map(|c| MetaKey::new(c, l.database.as_deref()))
+            }),
         }
     }
 
@@ -793,7 +899,7 @@ impl DbTree {
     pub fn selected_conn(&self, cache: &MetadataCache) -> Option<String> {
         let lines = self.lines(cache);
         let idx = self.resolve(&lines);
-        lines.get(idx).map(|l| l.conn.clone())
+        lines.get(idx).and_then(|l| l.conn.clone())
     }
 
     /// The connection and database the selected row belongs to
@@ -802,9 +908,11 @@ impl DbTree {
     pub fn selected_meta_key(&self, cache: &MetadataCache) -> Option<MetaKey> {
         let lines = self.lines(cache);
         let idx = self.resolve(&lines);
-        lines
-            .get(idx)
-            .map(|l| MetaKey::new(&l.conn, l.database.as_deref()))
+        lines.get(idx).and_then(|l| {
+            l.conn
+                .as_ref()
+                .map(|c| MetaKey::new(c, l.database.as_deref()))
+        })
     }
 
     /// Applies a navigation move; `page` is the number of visible rows.
@@ -879,7 +987,7 @@ fn row_icon(tree: &DbTree, set: IconSet, r: &TreeRow) -> Option<(&'static str, O
             (Icon::Engine(kind), engine_color(kind).filter(|_| nerd))
         }
         NodeKey::Database { .. } => (Icon::Database, None),
-        NodeKey::Schema { .. } => {
+        NodeKey::Group(_) | NodeKey::Schema { .. } => {
             let icon = if r.expanded {
                 Icon::FolderOpen
             } else {
@@ -1082,6 +1190,7 @@ mod tests {
         ConnectionConfig {
             id: "c1".into(),
             name: "Local".into(),
+            group: None,
             kind: DriverKind::Sqlite,
             production: false,
             transactions: TxDefault::Default,
@@ -1662,6 +1771,7 @@ mod tests {
         ConnectionConfig {
             id: "pg".into(),
             name: "PG".into(),
+            group: None,
             kind: DriverKind::Postgres,
             production: false,
             transactions: TxDefault::Default,
@@ -2064,5 +2174,162 @@ mod tests {
                 assert_eq!(none.rect_of(target), emoji.rect_of(target), "{target:?}");
             }
         }
+    }
+
+    // ---- Groups ----
+
+    fn gconn(id: &str, group: Option<&str>) -> ConnectionConfig {
+        let mut c = conn_with_id(id);
+        c.name = id.into();
+        c.group = group.map(str::to_owned);
+        c
+    }
+
+    /// Connections `b` (Vebi), `c` (loose) and `a` (gestcom), in this file
+    /// order.
+    fn group_tree() -> (DbTree, MetadataCache) {
+        let mut tree = DbTree::default();
+        tree.set_connections(&[
+            gconn("b", Some("Vebi")),
+            gconn("c", None),
+            gconn("a", Some("gestcom")),
+        ]);
+        (tree, MetadataCache::default())
+    }
+
+    fn gkey(k: &str) -> NodeKey {
+        NodeKey::Group(k.into())
+    }
+
+    fn depths(tree: &DbTree, cache: &MetadataCache) -> Vec<usize> {
+        tree.rows(cache).iter().map(|r| r.depth).collect()
+    }
+
+    fn select_label(tree: &mut DbTree, cache: &MetadataCache, label: &str) {
+        let i = labels(tree, cache).iter().position(|l| l == label).unwrap();
+        let cur = tree.selected_index(cache) as isize;
+        tree.move_selection(i as isize - cur, cache);
+    }
+
+    #[test]
+    fn groups_come_first_then_loose() {
+        let (tree, cache) = group_tree();
+        assert_eq!(labels(&tree, &cache), ["gestcom", "Vebi", "c"]);
+        assert_eq!(depths(&tree, &cache), [0, 0, 0]);
+        let rows = tree.rows(&cache);
+        assert!(rows[0].expandable && !rows[0].expanded);
+        assert_eq!(rows[0].key, Some(gkey("gestcom")));
+    }
+
+    #[test]
+    fn expanding_a_group_shows_its_connections() {
+        let (mut tree, cache) = group_tree();
+        assert_eq!(tree.toggle(&gkey("vebi"), &cache), None);
+        assert_eq!(labels(&tree, &cache), ["gestcom", "Vebi", "b", "c"]);
+        assert_eq!(depths(&tree, &cache), [0, 0, 1, 0]);
+        assert_eq!(tree.toggle(&gkey("vebi"), &cache), None);
+        assert_eq!(labels(&tree, &cache), ["gestcom", "Vebi", "c"]);
+    }
+
+    #[test]
+    fn connection_in_group_children_shift() {
+        let mut tree = DbTree::default();
+        let mut cache = MetadataCache::default();
+        let mut c = conn();
+        c.group = Some("Vebi".into());
+        tree.set_connections(&[c]);
+        tree.toggle(&gkey("vebi"), &cache);
+        tree.toggle(&ckey(), &cache);
+        feed(
+            &mut tree,
+            &mut cache,
+            MetadataResponse::Schemas(vec![SchemaInfo {
+                name: "main".into(),
+            }]),
+        );
+        assert_eq!(labels(&tree, &cache), ["Vebi", "Local", "main"]);
+        assert_eq!(depths(&tree, &cache), [0, 1, 2]);
+    }
+
+    #[test]
+    fn mixed_case_is_one_folder() {
+        let mut tree = DbTree::default();
+        tree.set_connections(&[gconn("x", Some("Vebi")), gconn("y", Some("vebi"))]);
+        let cache = MetadataCache::default();
+        assert_eq!(labels(&tree, &cache), ["Vebi"]);
+        tree.toggle(&gkey("vebi"), &cache);
+        assert_eq!(labels(&tree, &cache), ["Vebi", "x", "y"]);
+    }
+
+    #[test]
+    fn group_row_has_no_connection() {
+        let (mut tree, cache) = group_tree();
+        tree.toggle(&gkey("vebi"), &cache);
+        select_label(&mut tree, &cache, "Vebi");
+        assert_eq!(tree.selected_conn(&cache), None);
+        assert_eq!(tree.selected_meta_key(&cache), None);
+        assert_eq!(tree.selection(&cache).meta, None);
+        assert_eq!(tree.selected_group(&cache).as_deref(), Some("Vebi"));
+        select_label(&mut tree, &cache, "b");
+        assert_eq!(tree.selected_conn(&cache).as_deref(), Some("b"));
+        assert_eq!(tree.selected_group(&cache).as_deref(), Some("Vebi"));
+        select_label(&mut tree, &cache, "c");
+        assert_eq!(tree.selected_group(&cache), None);
+    }
+
+    #[test]
+    fn filter_finds_connections_in_collapsed_groups() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let (mut tree, cache) = group_tree();
+        tree.begin_filter();
+        tree.filter_key(
+            &KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            &cache,
+        );
+        assert_eq!(labels(&tree, &cache), ["gestcom", "a"]);
+        assert_eq!(tree.selected_conn(&cache).as_deref(), Some("a"));
+        tree.clear_filter();
+        assert_eq!(labels(&tree, &cache), ["gestcom", "a", "Vebi", "c"]);
+        assert_eq!(tree.selected_conn(&cache).as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn filter_matching_a_group_keeps_its_connections() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let (mut tree, cache) = group_tree();
+        tree.begin_filter();
+        for ch in "veb".chars() {
+            tree.filter_key(
+                &KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &cache,
+            );
+        }
+        assert_eq!(labels(&tree, &cache), ["Vebi", "b"]);
+    }
+
+    #[test]
+    fn expand_group_of_opens_the_folder() {
+        let (mut tree, cache) = group_tree();
+        tree.expand_group_of("a");
+        assert_eq!(labels(&tree, &cache), ["gestcom", "a", "Vebi", "c"]);
+        tree.expand_group_of("c");
+        assert_eq!(labels(&tree, &cache), ["gestcom", "a", "Vebi", "c"]);
+    }
+
+    #[test]
+    fn no_groups_no_folders() {
+        let mut tree = DbTree::default();
+        tree.set_connections(&[gconn("x", None), gconn("y", None)]);
+        assert_eq!(labels(&tree, &MetadataCache::default()), ["x", "y"]);
+    }
+
+    #[test]
+    fn groups_drawn_as_folders() {
+        i18n::init(Locale::PtBr);
+        let (mut tree, cache) = group_tree();
+        tree.toggle(&gkey("vebi"), &cache);
+        let (buf, _) = draw_set(&tree, &cache, IconSet::Emoji, 30, 6);
+        let text: Vec<String> = (0..6).map(|y| row_text(&buf, y)).collect();
+        insta::assert_snapshot!(text.join("\n"));
     }
 }

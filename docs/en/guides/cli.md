@@ -68,7 +68,10 @@ The password never goes on the command line. The CLI takes the first of:
    (`printf '%s\n' "$PASS" | databasetui query -c sales --password-stdin "..."`).
 2. `DATABASETUI_PASSWORD_<NAME>`: `<NAME>` is the connection name in upper case, with every
    run of characters other than `A-Z` and `0-9` written as `_` ("Sales Prod" gives
-   `DATABASETUI_PASSWORD_SALES_PROD`). For `--url` connections, `DATABASETUI_PASSWORD`.
+   `DATABASETUI_PASSWORD_SALES_PROD`). For a connection in a [group](#groups),
+   `DATABASETUI_PASSWORD_<GROUP>_<NAME>` comes first ("Sales Prod" in the group Acme gives
+   `DATABASETUI_PASSWORD_ACME_SALES_PROD`), and the plain variable still works while only
+   one connection has that name. For `--url` connections, `DATABASETUI_PASSWORD`.
 3. The OS keyring, where the TUI saved it (on your own machine this needs no setup).
 
 When no password is found, the error names the variable to set. In CI:
@@ -82,6 +85,25 @@ When no password is found, the error names the variable to set. In CI:
 
 SSH tunnels work when nothing has to be asked: a key in `ssh-agent` or without a
 passphrase, and a host already in `known_hosts` (or `StrictHostKeyChecking accept-new`).
+
+### Groups
+
+Saved connections can be in a group, such as a company or client (see
+[Connections](connections.md#groups)). `--group` narrows a command to one group, in any
+case:
+
+```sh
+databasetui connections --group acme
+databasetui query -c production --group Acme "select count(*) from invoices"
+```
+
+`connections` lists the groups in a `group` column (`null` in JSON for a connection without
+one). When two groups each have a connection with the same name, `-c` alone is a usage
+error that names them, and `--group` (or the connection's id) picks one. A group that does
+not exist is an error too. `--group` applies only to saved connections, not to `--url`.
+
+`--group` is a filter for the command you type, not a barrier: to keep an AI agent inside
+one group, start the [MCP server](mcp.md#groups) with `--group`.
 
 ## Output formats
 

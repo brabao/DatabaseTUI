@@ -831,6 +831,8 @@ pub enum Msg {
     FormEditTitle,
     /// Connection form field: name.
     FormName,
+    /// The connection form's Group label.
+    FormGroup,
     /// Connection form field: engine.
     FormKind,
     /// Connection form field: SQLite file path.
@@ -2632,6 +2634,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::FormEditTitle) => "Editar conexão",
         (Locale::En, Msg::FormName) => "Name",
         (Locale::PtBr, Msg::FormName) => "Nome",
+        (Locale::En, Msg::FormGroup) => "Group",
+        (Locale::PtBr, Msg::FormGroup) => "Grupo",
         (Locale::En, Msg::FormKind) => "Type",
         (Locale::PtBr, Msg::FormKind) => "Tipo",
         (Locale::En, Msg::FormPath) => "Path",

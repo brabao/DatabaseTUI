@@ -20,6 +20,7 @@ fn cfg(path: PathBuf) -> ConnectionConfig {
     ConnectionConfig {
         id: "t".into(),
         name: "t".into(),
+        group: None,
         kind: DriverKind::Sqlite,
         production: false,
         transactions: TxDefault::Default,

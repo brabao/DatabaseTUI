@@ -22,8 +22,20 @@ Access rules (query):
                                  statements (DROP, TRUNCATE, DELETE/UPDATE without WHERE)
                                  are always refused on production
 
+Groups: saved connections can be in a group (a company or client folder).
+  --group <name>                 only the connections of that group (any case): lists
+                                 them with 'connections', and finds -c there when two
+                                 groups have a connection with the same name. A filter,
+                                 not a barrier: to keep an agent inside one group, use
+                                 'databasetui mcp --group <name>'
+
 Passwords (never on the command line), first found wins:
   --password-stdin               first line of standard input
+  DATABASETUI_PASSWORD_<GROUP>_<NAME>
+                                 for a connection in a group (\"Sales\" in \"Acme\" ->
+                                 DATABASETUI_PASSWORD_ACME_SALES); falls back to the
+                                 variable without the group when no other saved
+                                 connection has that name
   DATABASETUI_PASSWORD_<NAME>    <NAME>: connection name in upper case, every run of
                                  other characters than A-Z and 0-9 as _ (\"Sales Prod\"
                                  -> DATABASETUI_PASSWORD_SALES_PROD)
@@ -40,6 +52,7 @@ Exit codes:
 Examples:
   databasetui connections
   databasetui describe -c sales public.orders
+  databasetui query -c production --group Acme \"select count(*) from invoices\"
   databasetui query -c sales \"select id, total from orders order by id desc\" --limit 20
 ";
 
@@ -47,6 +60,9 @@ Examples:
 const CONNECTION_OPTIONS: &str = "\
 Connection:
   -c, --connection <name>   saved connection, by name (any case) or id
+      --group <name>        look -c up in this group only (needed when two groups have
+                            a connection with that name). A filter: to keep an agent
+                            inside one group, use 'databasetui mcp --group'
       --url <url>           ad-hoc connection instead: postgres://user@host:port/db,
                             mysql://..., mariadb://..., sqlite:<path>; options
                             ?sslmode=disable|prefer|require|verify-ca|verify-full.
@@ -60,8 +76,8 @@ Connection:
 
 /// The usage of `mcp`.
 const MCP_HELP: &str = "\
-Usage: databasetui mcp [--write [--allow-production]] [--connections <names>]
-                       [--max-rows <rows>] [--timeout <seconds>]
+Usage: databasetui mcp [--write [--allow-production]] [--group <names>]
+                       [--connections <names>] [--max-rows <rows>] [--timeout <seconds>]
 
 Serves the saved connections to an MCP client (Claude Code, Claude Desktop, Codex,
 the ChatGPT desktop app, Grok CLI, ...) over standard input and output. The client
@@ -80,12 +96,17 @@ Options:
       --write               offer the execute tool (not on production connections)
       --allow-production    with --write, execute may also write on production
                             connections; destructive statements stay refused there
-      --connections <names> only these saved connections (names or ids, comma-separated)
+      --group <names>       only the connections of these groups (comma-separated, any
+                            case). The agent cannot reach any other connection: the
+                            others are not listed and are not found by name
+      --connections <names> only these saved connections (names or ids, comma-separated;
+                            with --group, looked up inside those groups)
       --max-rows <rows>     the most rows one call may ask for (default 1000; each call
                             returns 200 unless it asks for another limit)
       --timeout <seconds>   limit of each call, connecting included (default 30)
 
-Passwords: DATABASETUI_PASSWORD_<NAME> (set it in the client's \"env\" for the server)
+Passwords: DATABASETUI_PASSWORD_<GROUP>_<NAME> for a connection in a group, else
+DATABASETUI_PASSWORD_<NAME> (set it in the client's \"env\" for the server)
 or the OS keyring, as the TUI saved it. Never in the configuration's arguments.
 
 Register it:
@@ -97,6 +118,9 @@ Register it:
 
 Example (writes allowed, outside production, two connections only):
   claude mcp add databasetui -- databasetui mcp --write --connections sales,stock
+
+Example (one server per company: this one only sees the group Acme):
+  claude mcp add databasetui-acme -- databasetui mcp --group Acme
 ";
 
 /// The usage of one command.
@@ -106,10 +130,14 @@ pub fn command_help(name: CommandName) -> String {
     }
     let (usage, about, specific, formats, example) = match name {
         CommandName::Connections => (
-            "databasetui connections [-f <format>]",
-            "Lists the saved connections: name, id, engine, target, database, production,\n\
+            "databasetui connections [--group <name>] [-f <format>]",
+            "Lists the saved connections, groups first (alphabetically), then the ones\n\
+             without a group: name, group, id, engine, target, database, production,\n\
              SSH and where the password comes from. Never shows a password.",
-            "",
+            "\
+Filter:
+      --group <name>        only the connections of this group (any case)
+",
             "table, json, jsonl, csv, tsv, markdown",
             "databasetui connections -f json",
         ),
@@ -179,6 +207,16 @@ Query:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_is_documented() {
+        for c in CommandName::ALL {
+            let text = command_help(c);
+            assert!(text.contains("--group"), "{text}");
+        }
+        assert!(COMMANDS.contains("--group"));
+        assert!(CONNECTION_OPTIONS.contains("databasetui mcp --group"));
+    }
 
     #[test]
     fn every_command_has_help() {

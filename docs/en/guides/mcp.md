@@ -76,8 +76,10 @@ succeeds, rolled back on an error, a timeout or a cancel.
 
 Other options:
 
+- `--group acme,globex` — the server sees only the connections of these
+  [groups](#groups).
 - `--connections sales,stock` — the server sees only these saved connections (names or
-  ids).
+  ids; with `--group`, looked up inside those groups).
 - `--max-rows N` — the most rows one call may ask for (default 1000). A call returns 200
   rows unless it asks for another `limit`; a result over 64 KiB is cut and says
   `"truncated": true`.
@@ -88,6 +90,29 @@ For example, writes outside production on two connections only:
 ```sh
 claude mcp add databasetui -- databasetui mcp --write --connections sales,stock
 ```
+
+## Groups
+
+When your connections are in [groups](connections.md#groups), one per company or client,
+you can register one server per group. `--group` isolates it: the agent sees only that
+group's connections, and the others are neither listed nor found by name, whatever it
+asks.
+
+```sh
+claude mcp add databasetui-acme -- databasetui mcp --group Acme
+claude mcp add databasetui-globex -- databasetui mcp --group Globex
+```
+
+The restriction follows `connections.toml`: a connection you add to the group later is
+seen, one you move out of it is not. A group that does not exist stops the server at start,
+with exit code 2.
+
+A server without `--group` sees every group. Each tool takes an optional `group`, and the
+server tells the agent that groups are usually companies or clients, so a request such as
+"in the Acme group, total this month's invoices on the production connection" reaches the
+right connection even when another group has a connection with the same name.
+`list_connections` returns each connection's `group`, and with `group` lists only that
+group.
 
 ## Tools
 
@@ -100,8 +125,9 @@ claude mcp add databasetui -- databasetui mcp --write --connections sales,stock
 | `query` | one read-only statement; returns the columns and rows |
 | `execute` | one statement that may write (only with `--write`); returns `rows_affected` |
 
-Each tool takes `connection` (a saved connection's name, in any case, or its id) and an
-optional `database`. Results are the JSON of the command line's `--format json`; errors
+Each tool takes `connection` (a saved connection's name, in any case, or its id), an
+optional `group` (when two groups have a connection with that name) and an optional
+`database`. Results are the JSON of the command line's `--format json`; errors
 are `{"error": {"code", "message", "hint"}}` with the same codes. The server also tells the
 agent how to use the tools and what this server allows.
 
@@ -112,7 +138,9 @@ the protocol):
 
 1. `DATABASETUI_PASSWORD_<NAME>`, where `<NAME>` is the connection's name in upper case,
    with every run of other characters than `A-Z` and `0-9` as `_` ("Sales Prod" becomes
-   `DATABASETUI_PASSWORD_SALES_PROD`).
+   `DATABASETUI_PASSWORD_SALES_PROD`). For a connection in a group,
+   `DATABASETUI_PASSWORD_<GROUP>_<NAME>` comes first (`DATABASETUI_PASSWORD_ACME_SALES_PROD`);
+   the plain one still works while it names only one of the connections the server sees.
 2. The OS keyring, as the TUI saved it.
 
 On your own machine, the keyring is enough: connect once in the TUI with "save password"

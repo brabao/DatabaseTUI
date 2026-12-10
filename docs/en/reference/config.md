@@ -269,6 +269,7 @@ passwords, which go to the system keyring. The SSH tunnel of a connection (see [
 [[connection]]
 id = "orders"
 name = "orders"
+group = "Acme"              # optional: the folder it shows in (see Connections)
 kind = "postgres"
 host = "db.internal"        # the database host, as seen from the bastion
 port = 5432

@@ -270,6 +270,7 @@ que vão para o keyring do sistema. O túnel SSH de uma conexão (veja [Túneis 
 [[connection]]
 id = "pedidos"
 name = "pedidos"
+group = "Acme"              # opcional: a pasta em que aparece (veja Conexões)
 kind = "postgres"
 host = "db.interno"         # o host do banco, como o bastion o enxerga
 port = 5432
