@@ -3,8 +3,8 @@ title: Installation
 description: Install databasetui with the one-line installer, verify a release, build from source, use it on Android with Termux, or uninstall it.
 ---
 
-This page covers every way to get `databasetui` onto a machine: the installer, checking where a
-release came from, building from source, Android (Termux) and uninstalling.
+This page covers every way to get `databasetui` onto a machine: the installer, updates,
+checking where a release came from, building from source, Android (Termux) and uninstalling.
 
 ## Install
 
@@ -25,6 +25,35 @@ curl -fsSL https://github.com/brabao/DatabaseTUI/releases/latest/download/instal
   never uses `sudo` and writes nothing outside that directory. If the directory is not in
   your `PATH`, it prints the line to add.
 - To read the script first: download `install.sh`, read it, then run `sh install.sh`.
+
+## Updates
+
+The TUI keeps itself up to date. A few seconds after it opens, and every six hours while it
+stays open, it asks GitHub for the latest release (at most once an hour across every
+copy you open). When there is a newer one, it downloads it in the background, checks it the
+way the installer does (SHA-256 against the release's `SHA256SUMS`, only the expected files
+in the archive, and the new binary must run and report the new version) and puts it in place
+of the binary you are running, in the same folder. The status bar then says
+`databasetui X.Y.Z installed — restart to use the new version`, and `↑ X.Y.Z · restart`
+stays on its right side: the copy that is open keeps working, and the next start is the new
+version. A failed check or download shows nothing; the next check tries again.
+
+To update right away, or from a script:
+
+```sh
+databasetui update          # install the latest release over this copy
+databasetui update --check  # only say whether there is a newer one
+```
+
+- `updates = "notify"` in [config.toml](../reference/config.md) only tells you that a new
+  release exists; `updates = "off"` never checks. `databasetui update` works either way.
+- A copy installed with `cargo install` is never replaced (cargo keeps track of it): the
+  status bar shows the `cargo install` line to run instead.
+- If the binary's folder is not writable (for example `/usr/local/bin` installed by root),
+  nothing is downloaded: the status bar says so, and `databasetui update` run as the
+  folder's owner installs the new release.
+- The CLI commands and the MCP server never check, so their output stays the same for
+  scripts and agents.
 
 ## Verify a release
 

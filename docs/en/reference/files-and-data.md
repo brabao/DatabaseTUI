@@ -12,6 +12,7 @@ description: Where databasetui keeps its settings, connections, workspace, histo
 | `~/.local/share/databasetui/history.sqlite` | execution history (see [Output and history](../guides/output-history.md)) with the database and error position of each entry (mode 0600, last 5,000 entries) |
 | `~/.local/share/databasetui/session.toml` | open tabs, connections and databases, cursors and panels (mode 0600) |
 | `~/.local/share/databasetui/file-connections.toml` | the connection and database each workspace file remembers |
+| `~/.local/share/databasetui/update.json` | when the TUI last checked for a new release (see [Updates](../getting-started/installation.md#updates)) |
 | `~/.local/share/databasetui/drafts/` | unsaved-tab drafts, deleted on a normal quit (directory 0700, files 0600) |
 | `~/.local/share/databasetui/instance.lock` | locked by the databasetui that owns the session and drafts (mode 0600) |
 

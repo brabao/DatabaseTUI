@@ -3,8 +3,8 @@ title: Instalação
 description: Instale o databasetui com o instalador de uma linha, verifique um release, compile do código-fonte, use no Android com Termux ou desinstale.
 ---
 
-Esta página cobre todas as formas de colocar o `databasetui` numa máquina: o instalador,
-conferir de onde veio um release, compilar do código-fonte, Android (Termux) e desinstalar.
+Esta página cobre todas as formas de colocar o `databasetui` numa máquina: o instalador, as
+atualizações, conferir de onde veio um release, compilar do código-fonte, Android (Termux) e desinstalar.
 
 ## Instalar
 
@@ -25,6 +25,36 @@ curl -fsSL https://github.com/brabao/DatabaseTUI/releases/latest/download/instal
   recusado), nunca usa `sudo` e não escreve nada fora dessa pasta. Se a pasta não estiver
   no `PATH`, ele mostra a linha para adicionar.
 - Para ler o script antes: baixe o `install.sh`, leia e rode `sh install.sh`.
+
+## Atualizações
+
+A TUI se mantém atualizada sozinha. Alguns segundos depois de abrir, e a cada seis horas
+enquanto fica aberta, ela pergunta ao GitHub qual é o último release (no máximo uma vez por
+hora, somando todas as cópias que você abre). Quando há um mais novo, ela baixa em segundo
+plano, confere como o instalador faz (SHA-256 contra o `SHA256SUMS` do release, só os
+arquivos esperados no pacote, e o binário novo precisa rodar e informar a versão nova) e o
+coloca no lugar do binário em uso, na mesma pasta. A barra de status então diz
+`databasetui X.Y.Z instalado — reinicie para usar a nova versão`, e `↑ X.Y.Z · reinicie`
+fica no lado direito: a cópia aberta continua funcionando, e a próxima abertura já é a versão
+nova. Uma verificação ou download que falha não mostra nada; a próxima verificação tenta de
+novo.
+
+Para atualizar na hora, ou de um script:
+
+```sh
+databasetui update          # instala o último release por cima desta cópia
+databasetui update --check  # só diz se há um mais novo
+```
+
+- `updates = "notify"` no [config.toml](../reference/config.md) só avisa que há versão
+  nova; `updates = "off"` nunca verifica. O `databasetui update` funciona nos dois casos.
+- Uma cópia instalada com `cargo install` nunca é substituída (quem cuida dela é o cargo): a barra
+  de status mostra a linha do `cargo install` para rodar.
+- Se a pasta do binário não permite escrita (por exemplo `/usr/local/bin` instalado pelo
+  root), nada é baixado: a barra de status avisa, e o `databasetui update` rodado pelo dono
+  da pasta instala o release novo.
+- Os comandos da CLI e o servidor MCP nunca verificam, então a saída deles continua a mesma
+  para scripts e agentes.
 
 ## Verificar um release
 

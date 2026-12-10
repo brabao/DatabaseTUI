@@ -152,6 +152,9 @@ pub struct App {
     focus: Focus,
     modal: Option<Modal>,
     status: Option<(String, MessageLevel)>,
+    /// What the background update check last told (kept in the status
+    /// bar's right side until the restart).
+    update: Option<crate::update::Outcome>,
     clipboard: Clipboard,
     /// Format ranges are copied in from the result grid.
     copy_format: Format,
@@ -466,6 +469,7 @@ impl App {
             focus: Focus::Editor,
             modal: None,
             status: None,
+            update: None,
             clipboard: Clipboard::new(settings.clipboard, events.clone()),
             copy_format: Format::Tsv,
             copy_headers: true,
@@ -701,6 +705,7 @@ impl App {
             }
             AppEvent::InputClosed(_) => return Control::Quit,
             // `App::handle` checks the awaited Commit/Rollback after every event.
+            AppEvent::Update(outcome) => self.on_update(outcome),
             AppEvent::Tick => self.poll_timers(Instant::now()),
         }
         Control::Continue

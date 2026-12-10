@@ -12,6 +12,7 @@ description: Onde o databasetui guarda configurações, conexões, workspace, hi
 | `~/.local/share/databasetui/history.sqlite` | histórico de execução (veja [Saída e histórico](../guides/output-history.md)), com a database e a posição do erro de cada entrada (modo 0600, últimas 5.000 entradas) |
 | `~/.local/share/databasetui/session.toml` | abas abertas, conexões e databases, cursores e painéis (modo 0600) |
 | `~/.local/share/databasetui/file-connections.toml` | a conexão e a database que cada arquivo do workspace lembra |
+| `~/.local/share/databasetui/update.json` | quando a TUI verificou pela última vez se há versão nova (veja [Atualizações](../getting-started/installation.md#atualizações)) |
 | `~/.local/share/databasetui/drafts/` | rascunhos de abas sujas, apagados ao sair normalmente (pasta 0700, arquivos 0600) |
 | `~/.local/share/databasetui/instance.lock` | travado pelo databasetui dono da sessão e dos rascunhos (modo 0600) |
 

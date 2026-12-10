@@ -532,6 +532,19 @@ pub enum Msg {
     AiTxOpen,
     /// The agent's transaction with exactly one change.
     AiTxOpenOne,
+    /// Status bar: a background check installed release `{v}`.
+    UpdateInstalled,
+    /// Status bar: release `{v}` exists (`updates = "notify"`).
+    UpdateAvailable,
+    /// Status bar: release `{v}` exists; this copy came from `cargo install`
+    /// (`{url}`: the repository).
+    UpdateAvailableCargo,
+    /// Status bar: release `{v}` exists; folder `{dir}` cannot be written.
+    UpdateAvailableReadOnly,
+    /// Status bar's right side, until the restart: `{v}` was installed.
+    UpdateTailInstalled,
+    /// Status bar's right side: `{v}` is available.
+    UpdateTailAvailable,
     /// Title of the dialog asking before a statement of the agent.
     AiConfirmTitle,
     /// The agent's statement commits the open transaction at once
@@ -2195,6 +2208,34 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::AiTxOpen) => "transação aberta ({n} alterações)",
         (Locale::En, Msg::AiTxOpenOne) => "transaction open (1 change)",
         (Locale::PtBr, Msg::AiTxOpenOne) => "transação aberta (1 alteração)",
+        (Locale::En, Msg::UpdateInstalled) => {
+            "databasetui {v} installed — restart to use the new version"
+        }
+        (Locale::PtBr, Msg::UpdateInstalled) => {
+            "databasetui {v} instalado — reinicie para usar a nova versão"
+        }
+        (Locale::En, Msg::UpdateAvailable) => {
+            "databasetui {v} is available — run `databasetui update` to install it"
+        }
+        (Locale::PtBr, Msg::UpdateAvailable) => {
+            "databasetui {v} disponível — rode `databasetui update` para instalar"
+        }
+        (Locale::En, Msg::UpdateAvailableCargo) => {
+            "databasetui {v} is available — update with: cargo install --locked --git {url}"
+        }
+        (Locale::PtBr, Msg::UpdateAvailableCargo) => {
+            "databasetui {v} disponível — atualize com: cargo install --locked --git {url}"
+        }
+        (Locale::En, Msg::UpdateAvailableReadOnly) => {
+            "databasetui {v} is available — {dir} is not writable; run `databasetui update` as its owner"
+        }
+        (Locale::PtBr, Msg::UpdateAvailableReadOnly) => {
+            "databasetui {v} disponível — sem permissão para gravar em {dir}; rode `databasetui update` como dono da pasta"
+        }
+        (Locale::En, Msg::UpdateTailInstalled) => "↑ {v} · restart",
+        (Locale::PtBr, Msg::UpdateTailInstalled) => "↑ {v} · reinicie",
+        (Locale::En, Msg::UpdateTailAvailable) => "↑ {v} available",
+        (Locale::PtBr, Msg::UpdateTailAvailable) => "↑ {v} disponível",
         (Locale::En, Msg::AiConfirmTitle) => "The agent wants to run",
         (Locale::PtBr, Msg::AiConfirmTitle) => "O agente quer executar",
         (Locale::En, Msg::AiConfirmImplicitCommit) => {

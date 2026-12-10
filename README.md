@@ -83,8 +83,9 @@ and copies `databasetui` into `~/.local/bin`:
 curl -fsSL https://github.com/brabao/DatabaseTUI/releases/latest/download/install.sh | sh
 ```
 
-Other directories and versions, verifying a release, building from source, Termux and
-uninstalling: [Installation](docs/en/getting-started/installation.md).
+It keeps itself up to date: new releases are installed in the background and the status bar
+asks you to restart. Other directories and versions, updates, verifying a release, building
+from source, Termux and uninstalling: [Installation](docs/en/getting-started/installation.md).
 
 ## First steps
 

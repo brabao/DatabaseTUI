@@ -42,6 +42,13 @@ buttons on the borders and in the status bar (`buttons = false` hides them; see 
 `mouse = false` leaves it to the terminal. See [Mouse](guides/mouse.md#selecting-text-with-the-terminal) and
 [Remapping keys](customization/remapping-keys.md).
 
+## How do I update it?
+
+You don't need to: the TUI downloads and installs new releases on its own and asks you to
+restart. `databasetui update` does it right away, and `updates = "notify"` or `"off"` in
+`config.toml` turns it into a notice or turns it off. See
+[Updates](getting-started/installation.md#updates).
+
 ## How do I uninstall it?
 
 Delete the binary (`rm ~/.local/bin/databasetui`, or `cargo uninstall databasetui`); your

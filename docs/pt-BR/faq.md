@@ -43,6 +43,12 @@ clicáveis nas bordas e na barra de status (`buttons = false` os oculta; veja [B
 `mouse = false` o deixa para o terminal. Veja [Mouse](guides/mouse.md#selecionar-texto-com-o-terminal) e
 [Remapear teclas](customization/remapping-keys.md).
 
+## Como atualizo?
+
+Não precisa: a TUI baixa e instala as versões novas sozinha e pede para reiniciar. O
+`databasetui update` faz isso na hora, e `updates = "notify"` ou `"off"` no `config.toml`
+troca por um aviso ou desliga. Veja [Atualizações](getting-started/installation.md#atualizações).
+
 ## Como desinstalo?
 
 Apague o binário (`rm ~/.local/bin/databasetui`, ou `cargo uninstall databasetui`); suas

@@ -8,7 +8,6 @@
 //! stops coming for `READ_TIMEOUT` (120 s) fails.
 
 use std::fmt;
-use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -188,18 +187,7 @@ impl Provider for AnthropicProvider {
 /// Builds the HTTP client: rustls, ring, the system's root certificates;
 /// no redirects, [`READ_TIMEOUT`], and HTTPS only when `https_only`.
 fn build_client(https_only: bool) -> Result<Client, String> {
-    let mut roots = rustls::RootCertStore::empty();
-    let loaded = rustls_native_certs::load_native_certs();
-    roots.add_parsable_certificates(loaded.certs);
-    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| e.to_string())?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    // No `http2` feature: HTTP/1.1 only.
-    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let tls = crate::net::tls_config()?;
     Client::builder()
         .use_preconfigured_tls(tls)
         .connect_timeout(CONNECT_TIMEOUT)
@@ -271,7 +259,7 @@ fn classify(status: StatusCode, body: &str) -> ProviderError {
 mod tests {
     use super::*;
     use crate::ai::types::{StopReason, Turn};
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::sync::mpsc::unbounded_channel;
