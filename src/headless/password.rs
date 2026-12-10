@@ -223,7 +223,7 @@ mod tests {
     #[test]
     fn ask_without_source_is_an_error() {
         let t = target("vendas", PasswordMode::Ask, false);
-        let e = resolve(&t, &[t.cfg.clone()], None, &env_of(&[])).unwrap_err();
+        let e = resolve(&t, std::slice::from_ref(&t.cfg), None, &env_of(&[])).unwrap_err();
         assert_eq!(e.code, ErrorCode::PasswordRequired);
         let all = format!("{} {}", e.message, e.hint.unwrap_or_default());
         assert!(all.contains("DATABASETUI_PASSWORD_VENDAS"), "{all}");
@@ -235,7 +235,12 @@ mod tests {
         let t = target("vendas", PasswordMode::None, false);
         let env = env_of(&[("DATABASETUI_PASSWORD_VENDAS", "x")]);
         assert_eq!(
-            got(resolve(&t, &[t.cfg.clone()], Some("y".into()), &env)),
+            got(resolve(
+                &t,
+                std::slice::from_ref(&t.cfg),
+                Some("y".into()),
+                &env
+            )),
             None
         );
     }
@@ -272,7 +277,7 @@ mod tests {
     #[test]
     fn missing_for_mcp_names_the_variable_only() {
         let t = target("Vendas Prod", PasswordMode::Ask, false);
-        let e = missing_for_mcp(&t, &[t.cfg.clone()]);
+        let e = missing_for_mcp(&t, std::slice::from_ref(&t.cfg));
         assert_eq!(e.code, ErrorCode::PasswordRequired);
         let hint = e.hint.unwrap();
         assert!(hint.contains("DATABASETUI_PASSWORD_VENDAS_PROD"), "{hint}");
@@ -301,7 +306,7 @@ mod tests {
         let t = grouped("Produção", "Vebi");
         let env = env_of(&[("DATABASETUI_PASSWORD_VEBI_PRODU_O", "q")]);
         assert_eq!(
-            got(resolve(&t, &[t.cfg.clone()], None, &env)),
+            got(resolve(&t, std::slice::from_ref(&t.cfg), None, &env)),
             Some("q".into())
         );
         assert_eq!(
@@ -315,7 +320,7 @@ mod tests {
         let t = grouped("vendas", "Vebi");
         let env = env_of(&[("DATABASETUI_PASSWORD_VENDAS", "p")]);
         assert_eq!(
-            got(resolve(&t, &[t.cfg.clone()], None, &env)),
+            got(resolve(&t, std::slice::from_ref(&t.cfg), None, &env)),
             Some("p".into())
         );
     }
