@@ -11,6 +11,7 @@ Commands (run without one to open the TUI):
   tables        List the tables and views of a schema
   describe      Show a table's columns, keys and indexes
   query         Run one SQL statement
+  mcp           Serve these operations to MCP clients (Claude, Codex, Grok, ...)
   help <cmd>    Show a command's options (same as <cmd> --help)
 
 Access rules (query):
@@ -56,8 +57,52 @@ Connection:
       --timeout <seconds>   limit for connecting plus running (default 30)
 ";
 
+/// The usage of `mcp`.
+const MCP_HELP: &str = "\
+Usage: databasetui mcp [--write [--allow-production]] [--connections <names>]
+                       [--max-rows <rows>] [--timeout <seconds>]
+
+Serves the saved connections to an MCP client (Claude Code, Claude Desktop, Codex,
+the ChatGPT desktop app, Grok CLI, ...) over standard input and output. The client
+starts it; you do not run it by hand. Whoever writes the client's configuration
+sets what the agent may do: the agent cannot widen it.
+
+Tools:
+  list_connections   the connections this server sees, and what it allows on each
+  list_schemas       the schemas of a connection
+  list_tables        the tables and views of a schema
+  describe_table     a table's columns, keys and indexes
+  query              one read-only SQL statement
+  execute            one SQL statement that may write (only with --write)
+
+Options:
+      --write               offer the execute tool (not on production connections)
+      --allow-production    with --write, execute may also write on production
+                            connections; destructive statements stay refused there
+      --connections <names> only these saved connections (names or ids, comma-separated)
+      --max-rows <rows>     the most rows one call may ask for (default 1000; each call
+                            returns 200 unless it asks for another limit)
+      --timeout <seconds>   limit of each call, connecting included (default 30)
+
+Passwords: DATABASETUI_PASSWORD_<NAME> (set it in the client's \"env\" for the server)
+or the OS keyring, as the TUI saved it. Never in the configuration's arguments.
+
+Register it:
+  claude mcp add databasetui -- databasetui mcp
+  codex mcp add databasetui -- databasetui mcp
+  grok mcp add databasetui -- databasetui mcp
+  JSON clients: {\"mcpServers\": {\"databasetui\": {\"command\": \"databasetui\",
+                 \"args\": [\"mcp\"], \"env\": {\"DATABASETUI_PASSWORD_SALES\": \"...\"}}}}
+
+Example (writes allowed, outside production, two connections only):
+  claude mcp add databasetui -- databasetui mcp --write --connections sales,stock
+";
+
 /// The usage of one command.
 pub fn command_help(name: CommandName) -> String {
+    if name == CommandName::Mcp {
+        return MCP_HELP.to_owned();
+    }
     let (usage, about, specific, formats, example) = match name {
         CommandName::Connections => (
             "databasetui connections [-f <format>]",
@@ -108,6 +153,7 @@ Query:
             "databasetui query -c sales \"select * from orders where id = 42\"\n  \
              databasetui query -c sales --write \"update orders set status = 'paid' where id = 42\"",
         ),
+        CommandName::Mcp => unreachable!("returned above"),
     };
     let mut out = format!("Usage: {usage}\n\n{about}\n\n");
     if name != CommandName::Connections {

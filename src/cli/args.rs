@@ -9,6 +9,8 @@ use std::time::Duration;
 pub const DEFAULT_LIMIT: usize = 200;
 /// Default `--timeout`, in seconds.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
+/// Default `--max-rows` of `mcp`.
+pub const DEFAULT_MAX_ROWS: usize = 1000;
 
 /// What the command line asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,16 +40,19 @@ pub enum CommandName {
     Describe,
     /// `query`
     Query,
+    /// `mcp`
+    Mcp,
 }
 
 impl CommandName {
     /// Every command, in help order.
-    pub const ALL: [CommandName; 5] = [
+    pub const ALL: [CommandName; 6] = [
         CommandName::Connections,
         CommandName::Schemas,
         CommandName::Tables,
         CommandName::Describe,
         CommandName::Query,
+        CommandName::Mcp,
     ];
 
     /// The command as typed.
@@ -58,6 +63,7 @@ impl CommandName {
             CommandName::Tables => "tables",
             CommandName::Describe => "describe",
             CommandName::Query => "query",
+            CommandName::Mcp => "mcp",
         }
     }
 
@@ -141,6 +147,21 @@ pub struct ConnArgs {
     pub password_stdin: bool,
 }
 
+/// The options of `mcp`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpArgs {
+    /// `--write`: offer the `execute` tool.
+    pub write: bool,
+    /// `--allow-production`: `execute` may write to production connections.
+    pub allow_production: bool,
+    /// `--connections`: the only connections the server sees (empty: all).
+    pub connections: Vec<String>,
+    /// `--max-rows`: the highest `limit` a call may ask for.
+    pub max_rows: usize,
+    /// `--timeout`: the limit of each call, connecting included.
+    pub timeout: Duration,
+}
+
 /// A parsed CLI command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -189,6 +210,8 @@ pub enum Command {
         /// `--allow-production`.
         allow_production: bool,
     },
+    /// Serve MCP on standard input and output.
+    Mcp(McpArgs),
 }
 
 impl Command {
@@ -200,6 +223,7 @@ impl Command {
             | Command::Tables { format, .. }
             | Command::Describe { format, .. }
             | Command::Query { format, .. } => *format,
+            Command::Mcp(_) => None,
         }
     }
 }
@@ -276,17 +300,26 @@ struct OptSpec {
     applies: fn(CommandName) -> bool,
 }
 
-fn any(_: CommandName) -> bool {
-    true
+fn not_mcp(c: CommandName) -> bool {
+    c != CommandName::Mcp
 }
 fn connecting(c: CommandName) -> bool {
+    !matches!(c, CommandName::Connections | CommandName::Mcp)
+}
+fn timed(c: CommandName) -> bool {
     c != CommandName::Connections
 }
 fn query_only(c: CommandName) -> bool {
     c == CommandName::Query
 }
+fn writing(c: CommandName) -> bool {
+    matches!(c, CommandName::Query | CommandName::Mcp)
+}
+fn mcp_only(c: CommandName) -> bool {
+    c == CommandName::Mcp
+}
 
-const OPTIONS: [OptSpec; 11] = [
+const OPTIONS: [OptSpec; 13] = [
     OptSpec {
         name: "--connection",
         short: Some("-c"),
@@ -309,13 +342,13 @@ const OPTIONS: [OptSpec; 11] = [
         name: "--format",
         short: Some("-f"),
         value: true,
-        applies: any,
+        applies: not_mcp,
     },
     OptSpec {
         name: "--timeout",
         short: None,
         value: true,
-        applies: connecting,
+        applies: timed,
     },
     OptSpec {
         name: "--not-production",
@@ -339,13 +372,25 @@ const OPTIONS: [OptSpec; 11] = [
         name: "--write",
         short: None,
         value: false,
-        applies: query_only,
+        applies: writing,
     },
     OptSpec {
         name: "--allow-production",
         short: None,
         value: false,
-        applies: query_only,
+        applies: writing,
+    },
+    OptSpec {
+        name: "--connections",
+        short: None,
+        value: true,
+        applies: mcp_only,
+    },
+    OptSpec {
+        name: "--max-rows",
+        short: None,
+        value: true,
+        applies: mcp_only,
     },
     OptSpec {
         name: "--file",
@@ -428,7 +473,7 @@ fn parse_command(name: CommandName, args: &[String]) -> Result<Option<Command>, 
     };
 
     let max_positional = match name {
-        CommandName::Connections | CommandName::Schemas => 0,
+        CommandName::Connections | CommandName::Schemas | CommandName::Mcp => 0,
         CommandName::Tables | CommandName::Describe | CommandName::Query => 1,
     };
     if let Some(extra) = positional.get(max_positional) {
@@ -438,6 +483,51 @@ fn parse_command(name: CommandName, args: &[String]) -> Result<Option<Command>, 
 
     if name == CommandName::Connections {
         return Ok(Some(Command::Connections { format }));
+    }
+    let timeout = match val("--timeout") {
+        None => Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+        Some(t) => match t.parse::<u64>() {
+            Ok(n) if n > 0 => Duration::from_secs(n),
+            _ => return Err(format!("invalid --timeout '{t}' (seconds, at least 1)")),
+        },
+    };
+    let write = flag("--write");
+    let allow_production = flag("--allow-production");
+    if allow_production && !write {
+        return Err("--allow-production needs --write".into());
+    }
+    if name == CommandName::Mcp {
+        let connections = match val("--connections") {
+            None => Vec::new(),
+            Some(list) => {
+                let names: Vec<String> = list
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                if names.is_empty() {
+                    return Err(format!(
+                        "invalid --connections '{list}' (names, comma-separated)"
+                    ));
+                }
+                names
+            }
+        };
+        let max_rows = match val("--max-rows") {
+            None => DEFAULT_MAX_ROWS,
+            Some(m) => match m.parse::<usize>() {
+                Ok(n) if n > 0 => n,
+                _ => return Err(format!("invalid --max-rows '{m}' (rows, at least 1)")),
+            },
+        };
+        return Ok(Some(Command::Mcp(McpArgs {
+            write,
+            allow_production,
+            connections,
+            max_rows,
+            timeout,
+        })));
     }
 
     let target = match (val("--connection"), val("--url")) {
@@ -454,13 +544,6 @@ fn parse_command(name: CommandName, args: &[String]) -> Result<Option<Command>, 
             production: !flag("--not-production"),
         },
     };
-    let timeout = match val("--timeout") {
-        None => Duration::from_secs(DEFAULT_TIMEOUT_SECS),
-        Some(t) => match t.parse::<u64>() {
-            Ok(n) if n > 0 => Duration::from_secs(n),
-            _ => return Err(format!("invalid --timeout '{t}' (seconds, at least 1)")),
-        },
-    };
     let conn = ConnArgs {
         target,
         database: val("--database"),
@@ -469,7 +552,7 @@ fn parse_command(name: CommandName, args: &[String]) -> Result<Option<Command>, 
     };
 
     Ok(Some(match name {
-        CommandName::Connections => unreachable!("handled above"),
+        CommandName::Connections | CommandName::Mcp => unreachable!("handled above"),
         CommandName::Schemas => Command::Schemas { format, conn },
         CommandName::Tables => Command::Tables {
             format,
@@ -501,11 +584,6 @@ fn parse_command(name: CommandName, args: &[String]) -> Result<Option<Command>, 
                 return Err(
                     "--password-stdin and - (SQL from stdin) cannot be used together".into(),
                 );
-            }
-            let write = flag("--write");
-            let allow_production = flag("--allow-production");
-            if allow_production && !write {
-                return Err("--allow-production needs --write".into());
             }
             let limit = match val("--limit") {
                 None => Some(DEFAULT_LIMIT),
@@ -724,6 +802,74 @@ mod tests {
             cmd(&["query", "-c", "x", "--", "-1"]),
             Command::Query { sql: SqlSource::Arg(s), .. } if s == "-1"
         ));
+    }
+
+    #[test]
+    fn mcp_defaults() {
+        assert_eq!(
+            cmd(&["mcp"]),
+            Command::Mcp(McpArgs {
+                write: false,
+                allow_production: false,
+                connections: vec![],
+                max_rows: 1000,
+                timeout: Duration::from_secs(30),
+            })
+        );
+    }
+
+    #[test]
+    fn mcp_flags() {
+        assert_eq!(
+            cmd(&[
+                "mcp",
+                "--write",
+                "--allow-production",
+                "--connections",
+                "a, b,c",
+                "--max-rows",
+                "50",
+                "--timeout",
+                "5",
+            ]),
+            Command::Mcp(McpArgs {
+                write: true,
+                allow_production: true,
+                connections: vec!["a".into(), "b".into(), "c".into()],
+                max_rows: 50,
+                timeout: Duration::from_secs(5),
+            })
+        );
+        assert_eq!(cmd(&["mcp"]).format(), None);
+    }
+
+    #[test]
+    fn mcp_allow_production_needs_write() {
+        assert!(err(&["mcp", "--allow-production"]).contains("--allow-production needs --write"));
+    }
+
+    #[test]
+    fn mcp_rejects_cli_options() {
+        assert!(err(&["mcp", "-c", "x"]).contains("does not apply to 'mcp'"));
+        assert!(err(&["mcp", "--format", "json"]).contains("does not apply to 'mcp'"));
+        assert!(err(&["mcp", "--password-stdin"]).contains("does not apply to 'mcp'"));
+        assert!(err(&["mcp", "x"]).contains("unexpected argument 'x'"));
+        assert!(err(&["mcp", "--max-rows", "0"]).contains("--max-rows"));
+        assert!(err(&["mcp", "--connections", " , "]).contains("--connections"));
+        assert!(err(&["query", "-c", "x", "--max-rows", "5", "select 1"])
+            .contains("does not apply to 'query'"));
+    }
+
+    #[test]
+    fn mcp_help() {
+        assert_eq!(
+            parse(["mcp", "--help"]),
+            Ok(Cli::CommandHelp(CommandName::Mcp))
+        );
+        assert_eq!(
+            parse(["help", "mcp"]),
+            Ok(Cli::CommandHelp(CommandName::Mcp))
+        );
     }
 
     #[test]

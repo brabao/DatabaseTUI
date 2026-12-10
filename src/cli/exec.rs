@@ -72,6 +72,9 @@ async fn dispatch(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), CliError> {
+    if let Command::Mcp(_) = cmd {
+        return Err(CliError::new(ErrorCode::Usage, "mcp is not available yet"));
+    }
     if let Command::Connections { .. } = cmd {
         let paths =
             AppPaths::locate().map_err(|e| CliError::new(ErrorCode::Connection, e.to_string()))?;
@@ -83,7 +86,7 @@ async fn dispatch(
     let store = load_store(&paths)?;
     let names: Vec<String> = store.connections.iter().map(|c| c.name.clone()).collect();
     match cmd {
-        Command::Connections { .. } => unreachable!("handled above"),
+        Command::Connections { .. } | Command::Mcp(_) => unreachable!("handled above"),
         Command::Schemas { conn, .. } => {
             let mut w = Work::open(&store, &names, &conn).await?;
             let s = w
