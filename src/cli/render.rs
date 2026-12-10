@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use serde_json::{json, Value as Json};
 
 use super::OutFormat;
-use crate::config::connections::{ConnectionConfig, ConnectionParams, PasswordMode};
+use crate::config::connections::{display_order, ConnectionConfig, ConnectionParams, PasswordMode};
 use crate::db::types::{Column, DriverKind, ForeignKey, SchemaInfo, TableInfo, TableType, Value};
 use crate::export::{ExportOptions, Exporter, Format};
 use crate::headless::run::{Describe, QueryOutcome};
@@ -235,8 +235,9 @@ pub fn connections(
     f: OutFormat,
     conns: &[ConnectionConfig],
 ) -> io::Result<()> {
-    let items = conns
-        .iter()
+    let items = display_order(conns)
+        .into_iter()
+        .map(|i| &conns[i])
         .map(|c| {
             let (target, database, ssh, password) = match &c.params {
                 ConnectionParams::Sqlite { path } => {
@@ -263,6 +264,7 @@ pub fn connections(
             };
             vec![
                 json!(c.name),
+                json!(c.group),
                 json!(c.id),
                 json!(kind_name(c.kind)),
                 json!(target),
@@ -278,6 +280,7 @@ pub fn connections(
         f,
         &[
             "name",
+            "group",
             "id",
             "kind",
             "target",
@@ -690,7 +693,8 @@ mod tests {
             v[0],
             serde_json::json!({
                 "name": "sales", "id": "c1", "kind": "postgres", "target": "db.local:5432",
-                "database": "sales", "production": true, "ssh": "bastion", "password": "keyring"
+                "database": "sales", "production": true, "ssh": "bastion", "password": "keyring",
+                "group": null
             })
         );
         assert_eq!(v[1]["target"], "/data/demo.db");
@@ -698,6 +702,22 @@ mod tests {
         assert_eq!(v[1]["ssh"], serde_json::Value::Null);
         let mut out = Vec::new();
         connections(&mut out, OutFormat::Table, &conns()).unwrap();
+        insta::assert_snapshot!(String::from_utf8(out).unwrap());
+    }
+
+    #[test]
+    fn connections_show_the_group() {
+        let mut cs = conns();
+        cs[0].group = Some("Vebi".into());
+        cs[1].group = Some("Gestcom".into());
+        let mut out = Vec::new();
+        connections(&mut out, OutFormat::Json, &cs).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v[0]["name"], "demo");
+        assert_eq!(v[0]["group"], "Gestcom");
+        assert_eq!(v[1]["group"], "Vebi");
+        let mut out = Vec::new();
+        connections(&mut out, OutFormat::Table, &cs).unwrap();
         insta::assert_snapshot!(String::from_utf8(out).unwrap());
     }
 
