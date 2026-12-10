@@ -1,0 +1,146 @@
+---
+title: Linha de comando e agentes de IA
+description: Liste conexões, explore tabelas e rode SQL pelo terminal ou por um agente de IA, só leitura por padrão.
+---
+
+O mesmo binário `databasetui` funciona como ferramenta de linha de comando, no estilo do
+curl: lista as conexões salvas, explora schemas e tabelas e roda uma instrução SQL,
+imprimindo o resultado no terminal. Sem argumentos, continua abrindo a TUI. A CLI foi
+feita para scripts e para agentes de IA com terminal (Claude Code, Codex, Grok CLI e
+outros): o agente lê o `databasetui --help` e passa a saber usar os seus bancos. Ela é só
+leitura, a menos que você permita escrita.
+
+## Comandos
+
+```sh
+databasetui connections                      # as conexões salvas
+databasetui schemas  -c vendas               # schemas (bancos no MySQL/MariaDB)
+databasetui tables   -c vendas [schema]      # tabelas e views
+databasetui describe -c vendas public.pedidos  # colunas, chaves, índices
+databasetui query    -c vendas "select * from pedidos where id = 42"
+databasetui query    -c vendas --file relatorio.sql
+echo "select 1" | databasetui query -c vendas -
+databasetui <comando> --help
+```
+
+`-c` recebe uma conexão salva pelo nome (sem diferenciar maiúsculas) ou pelo id; `-d`
+escolhe outro banco dessa conexão. O `query` roda exatamente uma instrução; mande várias
+em chamadas separadas.
+
+## Regras de acesso
+
+| Comando | Conexão normal | Conexão de produção |
+|---|---|---|
+| sem flag | só leitura: só consultas, e a própria sessão é somente leitura, então o banco também recusa escrita | igual |
+| `--write` | escrita permitida | recusado: acrescente `--allow-production` |
+| `--write --allow-production` | escrita permitida | escrita permitida, menos instruções destrutivas |
+
+Destrutivas são as que a TUI pede para confirmar em produção: `DROP`, `TRUNCATE` e
+`DELETE`/`UPDATE` sem `WHERE`. Na CLI não há quem confirme, então em produção elas são
+recusadas; rode-as pela TUI. Cada `query` roda numa transação própria: confirmada se der
+certo, desfeita em caso de erro, tempo esgotado ou `Ctrl+C`. Controle de transação
+(`BEGIN`, `COMMIT`), instruções que não rodam em transação (como `CREATE INDEX
+CONCURRENTLY` ou `VACUUM`) e mudanças de configuração da sessão são recusados. No MySQL e
+no MariaDB, DDL faz commit sozinho; roda com `--write`, e a saída avisa que não pôde ser
+desfeito.
+
+Todo `query` que chega ao banco fica registrado no Output da TUI, marcado `[CLI]`.
+
+## Conexões e senhas
+
+As conexões salvas vêm do `connections.toml` da pasta de configuração (veja
+[Arquivos e dados](../reference/files-and-data.md)). O arquivo não guarda senhas, então
+você pode copiá-lo para um servidor ou para a CI e apontar o `DATABASETUI_HOME` para a
+pasta dele. Para uma conexão que não está salva, use `--url`:
+
+```sh
+databasetui query --url postgres://app@db.interno:5432/vendas "select 1"
+databasetui query --url "mysql://app@10.0.0.5/loja?ssl-mode=require" "select 1"
+databasetui tables --url sqlite:./demo.db
+```
+
+Uma conexão `--url` conta como produção, a menos que você passe `--not-production`. Senha
+dentro da URL é recusada: ela apareceria na lista de processos e no histórico do shell.
+
+A senha nunca vai na linha de comando. A CLI usa a primeira destas:
+
+1. `--password-stdin`: a primeira linha da entrada padrão
+   (`printf '%s\n' "$SENHA" | databasetui query -c vendas --password-stdin "..."`).
+2. `DATABASETUI_PASSWORD_<NOME>`: `<NOME>` é o nome da conexão em maiúsculas, com cada
+   sequência de caracteres que não sejam `A-Z` e `0-9` trocada por `_` ("Vendas Prod"
+   vira `DATABASETUI_PASSWORD_VENDAS_PROD`). Para conexões `--url`, `DATABASETUI_PASSWORD`.
+3. O keyring do sistema, onde a TUI a salvou (na sua máquina não precisa configurar nada).
+
+Sem senha, o erro diz qual variável definir. Na CI:
+
+```yaml
+- run: databasetui query -c relatorios -f csv --file mensal.sql > mensal.csv
+  env:
+    DATABASETUI_HOME: ./ci/databasetui
+    DATABASETUI_PASSWORD_RELATORIOS: ${{ secrets.RELATORIOS_DB_PASSWORD }}
+```
+
+Túneis SSH funcionam quando nada precisa ser perguntado: uma chave no `ssh-agent` ou sem
+passphrase, e um host que já está no `known_hosts` (ou `StrictHostKeyChecking accept-new`).
+
+## Formatos de saída
+
+`-f`/`--format` aceita `table`, `json`, `jsonl`, `csv`, `tsv`, `markdown`, `sql` e `html`
+(os dois últimos só no `query`). Sem ele, a saída é uma tabela alinhada no terminal e
+JSON quando outro programa a lê, que é o caso de um agente. O `query` em JSON:
+
+```json
+{
+  "columns": [{"name": "id", "type": "int4"}],
+  "rows": [{"id": 1}],
+  "row_count": 1,
+  "truncated": false,
+  "rows_affected": null,
+  "elapsed_ms": 12
+}
+```
+
+`--limit` limita as linhas (padrão 200, `0` para sem limite), para que um `select *` numa
+tabela grande não encha o contexto de um agente; um resultado cortado avisa
+(`"truncated": true`, ou uma linha no stderr nos formatos de arquivo). `--timeout` limita
+conexão mais execução (padrão 30 segundos).
+
+## Erros e códigos de saída
+
+| Código | Significado |
+|---|---|
+| 0 | sucesso, inclusive resultado vazio |
+| 1 | erro de banco, de conexão, de SSH ou de senha |
+| 2 | erro de uso |
+| 3 | recusado pelas regras de acesso |
+| 4 | tempo esgotado |
+| 130 | interrompido com `Ctrl+C` |
+
+Em JSON o erro vai para a saída padrão, para que o agente sempre leia um JSON válido:
+
+```json
+{"error": {"code": "read_only", "message": "This statement writes, and the CLI is read-only by default.", "hint": "Run it again with --write to allow writes."}}
+```
+
+Os códigos são `usage`, `read_only`, `production`, `destructive`, `rejected`,
+`connection`, `password_required`, `ssh`, `database`, `timeout` e `interrupted`. Nos
+outros formatos, a mensagem e a dica vão para o stderr. As mensagens da CLI são em
+inglês, para ficarem estáveis para agentes e scripts.
+
+## Usando com um agente de IA
+
+Um agente com terminal só precisa saber que a ferramenta existe. Acrescente isto ao
+`CLAUDE.md`, `AGENTS.md` ou equivalente do seu projeto:
+
+```markdown
+## Bancos de dados
+Use a CLI `databasetui` para olhar os bancos (rode `databasetui --help` primeiro).
+Liste-os com `databasetui connections`, explore com `tables` e `describe` e consulte com
+`databasetui query -c <nome> "<sql>"`. Ela é só leitura; não use --write a menos que eu
+peça uma alteração.
+```
+
+Tenha em mente contra o que as flags protegem: elas impedem escrita por acidente, não um
+agente que decida passar `--write`. Uma senha em variável de ambiente fica fora da linha
+de comando, mas um agente com shell ainda consegue ler a variável. Para um isolamento de
+verdade, dê à conexão do agente um usuário de banco que só possa fazer `SELECT`.

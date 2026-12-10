@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Command-line mode for scripts and AI agents: `databasetui connections`, `schemas`,
+  `tables`, `describe` and `query -c <connection> "<sql>"`, with the TUI unchanged when
+  run without arguments. Read-only by default (the session itself is read-only);
+  `--write` allows writes, and on production connections also needs
+  `--allow-production`, while destructive statements stay refused there. Passwords come
+  from `--password-stdin`, `DATABASETUI_PASSWORD_<NAME>` or the keyring, never the command
+  line; `--url` connects without a saved connection. Output as an aligned table on a
+  terminal and JSON otherwise (`--format` for CSV, Markdown and more), `--limit` (200 by
+  default), `--timeout`, JSON errors with stable codes and distinct exit codes. Runs are
+  recorded in the Output, marked `[CLI]`.
+
 ## [0.6.0] - 2026-12-09
 
 ### Added
