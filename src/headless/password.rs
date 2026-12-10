@@ -85,7 +85,7 @@ fn variables(target: &Target, peers: &[ConnectionConfig]) -> (Vec<String>, Strin
 /// The password from the explicit sources. `Ok(None)`: the connection
 /// needs none, or the keyring is left to provide it (`keyring` mode).
 /// `peers`: the connections whose password variables can collide with
-/// `target`'s (see [`variables`]). `env` reads a variable.
+/// `target`'s (see `variables`). `env` reads a variable.
 pub fn resolve(
     target: &Target,
     peers: &[ConnectionConfig],
