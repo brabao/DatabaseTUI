@@ -3,6 +3,7 @@
 
 mod args;
 mod help;
+pub mod render;
 
 pub use args::{
     parse, Cli, Command, CommandName, ConnArgs, OutFormat, SqlSource, TargetSpec, DEFAULT_LIMIT,
