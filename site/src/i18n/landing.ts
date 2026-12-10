@@ -30,7 +30,8 @@ export const landing = {
       'A complete SQL IDE for your terminal, a CLI for your scripts and an MCP server for your AI — PostgreSQL, MySQL, MariaDB and SQLite.',
     // The opening's three modes, in the order the phrase cycles through them. Each phrase is
     // split to colour its middle; the TUI one reads exactly as strings.en.tagline (the <h1>),
-    // and its line below is strings.en.subtagline.
+    // and its line below is strings.en.subtagline. `video` says what the mode's demo shows,
+    // for screen readers.
     modesLabel: 'Ways to use databasetui',
     modes: {
       tui: {
@@ -38,18 +39,21 @@ export const landing = {
         tab: 'SQL IDE in the terminal',
         title: ['A complete ', 'SQL IDE', ' for your terminal.'],
         sub: 'PostgreSQL, MySQL, MariaDB and SQLite — with an AI agent, autocomplete, EXPLAIN plans, SSH tunnels and vim mode.',
+        video: 'databasetui at work: a query in the editor, completion of table names and the plan of an EXPLAIN ANALYZE',
       },
       cli: {
         name: 'CLI',
         tab: 'scripts and agents in the shell',
         title: ['A ', 'CLI', ' ready for your scripts.'],
         sub: 'connections, tables, describe and query — read-only by default, with JSON, Markdown or CSV output for the shell, CI and agents.',
+        video: 'The CLI at work: the list of tables, a query printed as Markdown and a delete refused, because the CLI is read-only by default',
       },
       mcp: {
         name: 'MCP',
         tab: 'Claude, Codex, ChatGPT, Grok',
         title: ['An ', 'MCP server', ' for your AI.'],
         sub: 'Claude, Codex, ChatGPT and Grok query your saved connections — writes only if you allow them, approved one by one.',
+        video: 'An AI agent with the MCP server: it lists the tables, asks for the top customers and asks for approval before it writes a note on an order',
       },
     },
     // The chapters of the page (src/data/features.ts: chapters).
@@ -77,8 +81,6 @@ export const landing = {
     copyCommandLabel: 'Copy the command',
     docs: 'Read the docs',
     github: 'GitHub',
-    heroVideo:
-      'databasetui at work: a query in the editor, completion of table names and the plan of an EXPLAIN ANALYZE',
     docsLink: 'Read the docs',
     recording: 'Recording of',
     pause: 'Pause the demo',
@@ -122,18 +124,21 @@ export const landing = {
         tab: 'IDE SQL no terminal',
         title: ['Uma ', 'IDE SQL', ' completa no seu terminal.'],
         sub: 'PostgreSQL, MySQL, MariaDB e SQLite — com agente de IA, autocomplete, planos EXPLAIN, túneis SSH e modo vim.',
+        video: 'O databasetui em uso: uma consulta no editor, o autocomplete de nomes de tabela e o plano de um EXPLAIN ANALYZE',
       },
       cli: {
         name: 'CLI',
         tab: 'scripts e agentes no shell',
         title: ['Uma ', 'CLI', ' pronta para os seus scripts.'],
         sub: 'connections, tables, describe e query — só leitura por padrão, com saída em JSON, Markdown ou CSV para o shell, o CI e os agentes.',
+        video: 'A CLI em uso: a lista de tabelas, uma consulta em Markdown e um delete recusado, porque a CLI é só leitura por padrão',
       },
       mcp: {
         name: 'MCP',
         tab: 'Claude, Codex, ChatGPT, Grok',
         title: ['Um ', 'servidor MCP', ' para a sua IA.'],
         sub: 'Claude, Codex, ChatGPT e Grok consultam as suas conexões salvas — escrita só se você permitir, aprovada uma a uma.',
+        video: 'Um agente de IA com o servidor MCP: lista as tabelas, pergunta pelos maiores clientes e pede aprovação antes de gravar uma nota num pedido',
       },
     },
     chapters: {
@@ -160,8 +165,6 @@ export const landing = {
     copyCommandLabel: 'Copiar o comando',
     docs: 'Ler a documentação',
     github: 'GitHub',
-    heroVideo:
-      'O databasetui em uso: uma consulta no editor, o autocomplete de nomes de tabela e o plano de um EXPLAIN ANALYZE',
     docsLink: 'Ver na documentação',
     recording: 'Gravação de',
     pause: 'Pausar a demonstração',
