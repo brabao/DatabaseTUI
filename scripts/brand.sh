@@ -2,7 +2,7 @@
 # Regenerates the raster brand assets in assets/brand/ from the SVG sources:
 #   favicon.ico (16, 32, 48)  <- favicon.svg
 #   apple-touch-icon.png (180) <- logo.svg, full bleed (the OS rounds the corners)
-#   social-preview.png (1280x640) <- logo-wordmark.svg + the main phrase in Inter
+#   social-preview.png (1280x640) <- logo-wordmark.svg + the README's tagline in Inter
 # and copies the files the site serves as they are (favicons, social preview) to site/public/.
 # Needs Node with Playwright (Chromium), ImageMagick, and the Inter font installed.
 # The output is deterministic: running it twice leaves the files unchanged.
@@ -47,7 +47,8 @@ async function shot(browser, { html, width, height, out, transparent = false }) 
   await page.close();
 }
 
-const phrase = 'A complete SQL IDE for your terminal.';
+// The README's tagline, on two lines, with the three ways to use it highlighted.
+const phrase = 'A complete <b>SQL IDE</b> for your terminal,<br>a <b>CLI</b> for your scripts and an <b>MCP server</b> for your AI.';
 const social = `<style>
   body { background: #0b0d12; position: relative; font-family: 'Inter', sans-serif; }
   .grid { position: absolute; inset: 0;
@@ -56,14 +57,15 @@ const social = `<style>
       linear-gradient(90deg, rgba(122,162,247,.09) 1px, transparent 1px);
     background-size: 40px 40px; background-position: center center;
     -webkit-mask-image: radial-gradient(ellipse 60% 70% at 50% 50%, #000 20%, transparent 100%); }
-  .halo { position: absolute; left: 50%; top: 300px; width: 900px; height: 420px;
+  .halo { position: absolute; left: 50%; top: 290px; width: 1000px; height: 460px;
     transform: translate(-50%, -50%);
     background: radial-gradient(ellipse at center, rgba(86,182,194,.16), rgba(122,162,247,.06) 45%, transparent 70%); }
-  .rule { position: absolute; left: 50%; top: 350px; width: 120px; height: 2px; transform: translateX(-50%);
+  .rule { position: absolute; left: 50%; top: 318px; width: 120px; height: 2px; transform: translateX(-50%);
     background: linear-gradient(90deg, transparent, #56b6c2, #7aa2f7, transparent); }
-  .wm { position: absolute; left: 50%; top: 262px; height: 132px; transform: translate(-50%, -50%); }
-  .phrase { position: absolute; left: 0; right: 0; top: 374px; text-align: center;
-    color: #d0d4dc; font-size: 38px; font-weight: 500; letter-spacing: -0.01em; }
+  .wm { position: absolute; left: 50%; top: 228px; height: 132px; transform: translate(-50%, -50%); }
+  .phrase { position: absolute; left: 0; right: 0; top: 346px; text-align: center;
+    color: #d0d4dc; font-size: 36px; font-weight: 500; line-height: 1.45; letter-spacing: -0.01em; }
+  .phrase b { color: #56b6c2; font-weight: 600; }
 </style>
 <div class="grid"></div><div class="halo"></div>
 <img class="wm" src="${url('logo-wordmark.svg')}">
