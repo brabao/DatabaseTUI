@@ -1,0 +1,29 @@
+# Keeps the workflow actions (pinned by commit SHA) and the Cargo dependencies
+# current. One grouped pull request per ecosystem a month, and only for releases
+# at least a week old, so a compromised release has time to be caught first.
+# Security fixes come separately, as Dependabot security updates.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
+
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      cargo:
+        patterns: ["*"]
+    commit-message:
+      prefix: deps
