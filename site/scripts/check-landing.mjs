@@ -12,8 +12,9 @@
 //     paused after it leaves the screen and comes back;
 //   - with prefers-reduced-motion: reduce, after scrolling the whole page, every video is
 //     still paused;
-//   - the feature sections are those of src/data/features.ts, in its order, the first one
-//     right after the opening; no id repeats;
+//   - right after the opening come the chapters of src/data/features.ts (`chapters`), each
+//     followed by the sections of its features in the list's order; no id repeats; the
+//     description is the landing page's;
 //   - the page has the right `lang`, and none of the other language's phrases of
 //     src/i18n/landing.ts and src/data/features.ts.
 // Prints the problems and exits with 1 if there is any.
@@ -21,7 +22,7 @@ import { spawn } from 'node:child_process';
 import net from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
-import { features } from '../src/data/features.ts';
+import { chapters, features } from '../src/data/features.ts';
 import { landing } from '../src/i18n/landing.ts';
 
 const site = fileURLToPath(new URL('../', import.meta.url));
@@ -33,13 +34,16 @@ const PAGES = [
 /** The texts of a locale that differ from the other locale's text in the same place. */
 export function phrases(locale, other) {
   const found = [];
-  const walk = (a, b) => {
+  const walk = (a, b, key) => {
     if (typeof a === 'function') return walk(a(21, 21), b(21, 21));
+    // A mode's title is the phrase in three pieces (before, highlight, after): the page shows
+    // them joined, and a piece alone ("A ") is no phrase.
+    if (key === 'title' && Array.isArray(a)) return walk(a.join(''), b?.join(''));
     if (typeof a === 'string') {
       if (a !== b && a.trim()) found.push(a);
       return;
     }
-    if (a && typeof a === 'object') for (const key of Object.keys(a)) walk(a[key], b?.[key]);
+    if (a && typeof a === 'object') for (const key of Object.keys(a)) walk(a[key], b?.[key], key);
   };
   walk(landing[locale], landing[other]);
   for (const feature of features) {
@@ -147,13 +151,16 @@ async function checkPage(browser, origin, { locale, path, lang, other }) {
     const ids = await page.$$eval('[id]', (list) => list.map((el) => el.id));
     const repeated = [...new Set(ids.filter((id, i) => ids.indexOf(id) !== i))];
     if (repeated.length) say(`ids used more than once: ${repeated.join(', ')}`);
-    const sections = await page.$$eval('section.feature[id]', (list) => list.map((el) => el.id));
-    const expected = features.map((feature) => feature.id);
+    // The chapters in their order, each one followed by the sections of its features.
+    const sections = await page.$$eval('section.chapter[id], section.feature[id]', (list) => list.map((el) => el.id));
+    const expected = chapters.flatMap((mode) => [mode, ...features.filter((f) => f.mode === mode).map((f) => f.id)]);
     if (sections.join() !== expected.join()) {
-      say(`the feature sections are ${sections.join(', ')}; expected ${expected.join(', ')}`);
+      say(`the chapters and sections are ${sections.join(', ')}; expected ${expected.join(', ')}`);
     }
     const first = await page.$eval('.hero', (el) => el.nextElementSibling?.id ?? '');
     if (first !== expected[0]) say(`the section right after the opening is #${first}, not #${expected[0]}`);
+    const description = await page.getAttribute('meta[name="description"]', 'content');
+    if (description !== landing[locale].description) say(`the description is "${description}"`);
 
     const text = await page.evaluate(() => {
       const body = document.body.cloneNode(true);
