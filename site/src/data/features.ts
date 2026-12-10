@@ -1,5 +1,5 @@
-// The features shown on the landing page, in page order: each one gets a section of its own,
-// numbered in this order, the first right after the opening. Adding a feature is adding an entry here (and, when it has
+// The features shown on the landing page: each one gets a section of its own in the chapter of
+// its mode (`chapters` gives the chapters' order), numbered in this order within the chapter. Adding a feature is adding an entry here (and, when it has
 // a recording, a demo in ../../../demos).
 //
 // Every fact comes from the documentation in docs/en and docs/pt-BR; keep them in step with
@@ -10,9 +10,17 @@
 
 export type Lang = 'en' | 'pt-br';
 
+/** The three ways to use databasetui; each feature belongs to one, and gets a chapter. */
+export type Mode = 'tui' | 'cli' | 'mcp';
+
+/** The chapters of the landing page, in page order. */
+export const chapters: Mode[] = ['cli', 'mcp', 'tui'];
+
 export interface Feature {
   /** The section's anchor: /#<id>. */
   id: string;
+  /** The chapter the section is in. */
+  mode: Mode;
   /** The name of a demo of demos/ (site/public/media/<demo>.webm, .mp4, docs/media/<demo>.png). */
   demo?: string;
   /** The docs page without .md, relative to docs/<lang>/, e.g. 'guides/ssh-tunnels'. */
@@ -31,7 +39,250 @@ export interface Feature {
 
 export const features: Feature[] = [
   {
+    id: 'cli-commands',
+    mode: 'cli',
+    docs: 'guides/cli',
+    title: { en: 'Explore and query from the shell', 'pt-br': 'Explore e consulte pelo shell' },
+    body: {
+      en: 'The same binary is a curl-style command line: it lists the connections you saved in the TUI, explores schemas and tables, and runs one SQL statement. Without arguments it still opens the TUI.',
+      'pt-br':
+        'O mesmo binário é uma linha de comando no estilo do curl: lista as conexões que você salvou na TUI, explora schemas e tabelas e roda uma instrução SQL. Sem argumentos, continua abrindo a TUI.',
+    },
+    points: {
+      en: [
+        '`connections`, `schemas`, `tables`, `describe` and `query`',
+        '`-c` takes a saved connection by name or id; `--url` reaches one that is not saved',
+        '`query` reads the SQL from the argument, a `--file` or standard input',
+        '`databasetui <command> --help` explains each one, for you and for an agent',
+      ],
+      'pt-br': [
+        '`connections`, `schemas`, `tables`, `describe` e `query`',
+        '`-c` recebe uma conexão salva pelo nome ou pelo id; `--url` alcança uma que não está salva',
+        'O `query` lê o SQL do argumento, de um `--file` ou da entrada padrão',
+        '`databasetui <comando> --help` explica cada um, para você e para um agente',
+      ],
+    },
+    snippet: {
+      title: 'bash',
+      code: {
+        en: `databasetui connections
+databasetui tables   -c sales
+databasetui describe -c sales public.orders
+databasetui query    -c sales "select id, total
+  from orders order by id desc" --limit 20`,
+        'pt-br': `databasetui connections
+databasetui tables   -c vendas
+databasetui describe -c vendas public.pedidos
+databasetui query    -c vendas "select id, total
+  from pedidos order by id desc" --limit 20`,
+      },
+    },
+  },
+  {
+    id: 'cli-read-only',
+    mode: 'cli',
+    docs: 'guides/cli',
+    title: { en: 'Read-only by default', 'pt-br': 'Só leitura por padrão' },
+    body: {
+      en: 'Without a flag the CLI only reads, and the session itself is read-only, so the database refuses writes too. `--write` allows them; production connections also need `--allow-production`.',
+      'pt-br':
+        'Sem flag, a CLI só lê, e a própria sessão é somente leitura, então o banco também recusa escritas. `--write` as permite; conexões de produção também pedem `--allow-production`.',
+    },
+    points: {
+      en: [
+        '`DROP`, `TRUNCATE` and `DELETE`/`UPDATE` without `WHERE` are always refused on production',
+        'One statement per call, in its own transaction: committed on success, rolled back on an error, a timeout or `Ctrl+C`',
+        'Errors come as JSON with a code and a hint, so an agent always reads valid JSON',
+        'Exit codes for scripts: `0` success, `3` refused by the rules, `4` timed out',
+      ],
+      'pt-br': [
+        '`DROP`, `TRUNCATE` e `DELETE`/`UPDATE` sem `WHERE` são sempre recusados em produção',
+        'Uma instrução por chamada, na sua própria transação: confirmada quando dá certo, desfeita num erro, num tempo esgotado ou no `Ctrl+C`',
+        'Os erros saem em JSON com um código e uma dica, então um agente sempre lê JSON válido',
+        'Códigos de saída para scripts: `0` sucesso, `3` recusado pelas regras, `4` tempo esgotado',
+      ],
+    },
+    snippet: {
+      title: 'bash',
+      code: {
+        en: `$ databasetui query -c sales "delete from orders"
+{"error": {"code": "read_only",
+  "message": "This statement writes, and the CLI is read-only by default.",
+  "hint": "Run it again with --write to allow writes."}}
+$ echo $?
+3`,
+        'pt-br': `$ databasetui query -c vendas "delete from pedidos"
+{"error": {"code": "read_only",
+  "message": "This statement writes, and the CLI is read-only by default.",
+  "hint": "Run it again with --write to allow writes."}}
+$ echo $?
+3`,
+      },
+    },
+  },
+  {
+    id: 'cli-scripts',
+    mode: 'cli',
+    docs: 'guides/cli',
+    title: { en: 'In scripts, CI and AI agents', 'pt-br': 'Em scripts, no CI e em agentes de IA' },
+    body: {
+      en: 'The output is an aligned table on a terminal and JSON when a program reads it, which is what an agent gets. Passwords never go on the command line: they come from the environment, standard input or the keyring.',
+      'pt-br':
+        'A saída é uma tabela alinhada no terminal e JSON quando outro programa lê, que é o caso de um agente. A senha nunca vai na linha de comando: vem do ambiente, da entrada padrão ou do keyring.',
+    },
+    points: {
+      en: [
+        '`--format`: `table`, `json`, `jsonl`, `csv`, `tsv`, `markdown`, `sql` and `html`',
+        '`DATABASETUI_PASSWORD_<NAME>`, `--password-stdin` or the OS keyring',
+        'A line in `CLAUDE.md` or `AGENTS.md` is all an agent with a terminal needs',
+        'Every run goes to the TUI’s Output, marked `[CLI]`',
+      ],
+      'pt-br': [
+        '`--format`: `table`, `json`, `jsonl`, `csv`, `tsv`, `markdown`, `sql` e `html`',
+        '`DATABASETUI_PASSWORD_<NOME>`, `--password-stdin` ou o keyring do sistema',
+        'Uma linha no `CLAUDE.md` ou no `AGENTS.md` é tudo de que um agente com terminal precisa',
+        'Cada execução vai para o Output da TUI, marcada `[CLI]`',
+      ],
+    },
+    snippet: {
+      title: '.github/workflows/report.yml',
+      code: {
+        en: `- run: databasetui query -c reports -f csv \\
+    --file monthly.sql > monthly.csv
+  env:
+    DATABASETUI_HOME: ./ci/databasetui
+    DATABASETUI_PASSWORD_REPORTS: \${{ secrets.REPORTS_DB_PASSWORD }}`,
+        'pt-br': `- run: databasetui query -c relatorios -f csv \\
+    --file mensal.sql > mensal.csv
+  env:
+    DATABASETUI_HOME: ./ci/databasetui
+    DATABASETUI_PASSWORD_RELATORIOS: \${{ secrets.RELATORIOS_DB_PASSWORD }}`,
+      },
+    },
+  },
+  {
+    id: 'mcp-register',
+    mode: 'mcp',
+    docs: 'guides/mcp',
+    title: { en: 'Register it once in your AI app', 'pt-br': 'Registre uma vez no seu app de IA' },
+    body: {
+      en: '`databasetui mcp` serves your saved connections over the Model Context Protocol. The agent’s app starts it on your machine and talks to it over standard input and output: nothing listens on the network.',
+      'pt-br':
+        'O `databasetui mcp` serve as suas conexões salvas pelo Model Context Protocol. O app do agente o inicia na sua máquina e conversa pela entrada e pela saída padrão: nada escuta na rede.',
+    },
+    points: {
+      en: [
+        'Claude Code, Claude Desktop, Codex and the ChatGPT desktop app, Grok CLI and other MCP clients',
+        'Six tools: `list_connections`, `list_schemas`, `list_tables`, `describe_table`, `query` and `execute`',
+        'Connections and SSH tunnels stay open between calls, so each query skips the connecting',
+        'Runs go to the TUI’s Output, marked `[MCP]`',
+      ],
+      'pt-br': [
+        'Claude Code, Claude Desktop, Codex e o app do ChatGPT para desktop, Grok CLI e outros clientes MCP',
+        'Seis ferramentas: `list_connections`, `list_schemas`, `list_tables`, `describe_table`, `query` e `execute`',
+        'As conexões e os túneis SSH ficam abertos entre as chamadas, e cada query não paga a conexão',
+        'As execuções vão para o Output da TUI, marcadas `[MCP]`',
+      ],
+    },
+    snippet: {
+      title: 'bash',
+      code: {
+        en: `claude mcp add databasetui -- databasetui mcp
+codex  mcp add databasetui -- databasetui mcp
+grok   mcp add databasetui -- databasetui mcp`,
+        'pt-br': `claude mcp add databasetui -- databasetui mcp
+codex  mcp add databasetui -- databasetui mcp
+grok   mcp add databasetui -- databasetui mcp`,
+      },
+    },
+  },
+  {
+    id: 'mcp-permissions',
+    mode: 'mcp',
+    docs: 'guides/mcp',
+    title: { en: 'Permissions the agent cannot widen', 'pt-br': 'Permissões que o agente não amplia' },
+    body: {
+      en: 'You set what the server may do once, in the app’s configuration, and the agent has no flag to change it. Reads always run in a read-only session; writes are a tool of their own, so the app can ask you before each one.',
+      'pt-br':
+        'Você define uma vez, na configuração do app, o que o servidor pode fazer, e o agente não tem flag para mudar isso. As leituras sempre rodam numa sessão somente leitura; a escrita é uma ferramenta própria, e o app pode pedir a sua aprovação a cada uma.',
+    },
+    points: {
+      en: [
+        'Read-only by default; `--write` adds the `execute` tool',
+        'Production connections also need `--allow-production`, and destructive statements stay refused there',
+        '`--connections` limits what the server sees',
+        '`--max-rows` and `--timeout` bound each call; a result over 64 KiB is cut',
+      ],
+      'pt-br': [
+        'Só leitura por padrão; `--write` acrescenta a ferramenta `execute`',
+        'Conexões de produção também pedem `--allow-production`, e as instruções destrutivas continuam recusadas lá',
+        '`--connections` limita o que o servidor enxerga',
+        '`--max-rows` e `--timeout` limitam cada chamada; um resultado acima de 64 KiB é cortado',
+      ],
+    },
+    snippet: {
+      title: 'bash',
+      code: {
+        en: `# writes outside production, on two connections only
+claude mcp add databasetui -- \\
+  databasetui mcp --write --connections sales,stock`,
+        'pt-br': `# escrita fora de produção, só em duas conexões
+claude mcp add databasetui -- \\
+  databasetui mcp --write --connections vendas,estoque`,
+      },
+    },
+  },
+  {
+    id: 'mcp-passwords',
+    mode: 'mcp',
+    docs: 'guides/mcp',
+    title: { en: 'Passwords out of the conversation', 'pt-br': 'Senhas fora da conversa' },
+    body: {
+      en: 'The server finds a password as the command line does: in `DATABASETUI_PASSWORD_<NAME>`, set in the server’s `env` in the app’s configuration, or in the OS keyring where the TUI saved it. Either way it stays out of the agent’s conversation.',
+      'pt-br':
+        'O servidor encontra a senha como a linha de comando: em `DATABASETUI_PASSWORD_<NOME>`, definida no `env` do servidor na configuração do app, ou no keyring do sistema, onde a TUI a salvou. De um jeito ou de outro, ela fica fora da conversa do agente.',
+    },
+    points: {
+      en: [
+        'On your own machine the keyring is enough: connect once in the TUI with “save password”',
+        'A password in the app’s `env` is in plain text in that file: prefer the keyring where there is one',
+        'SSH tunnels work with `ssh-agent` or a key without a passphrase, and a host already in `known_hosts`',
+        'For real isolation, give the agent a database user with only `SELECT`',
+      ],
+      'pt-br': [
+        'Na sua própria máquina o keyring basta: conecte uma vez pela TUI com “salvar senha”',
+        'Uma senha no `env` do app fica em texto puro nesse arquivo: prefira o keyring onde houver um',
+        'Túneis SSH funcionam com `ssh-agent` ou uma chave sem passphrase, e um host que já esteja no `known_hosts`',
+        'Para um isolamento de verdade, dê ao agente um usuário de banco só com `SELECT`',
+      ],
+    },
+    snippet: {
+      title: 'mcpServers (JSON)',
+      code: {
+        en: `{
+  "mcpServers": {
+    "databasetui": {
+      "command": "databasetui",
+      "args": ["mcp"],
+      "env": { "DATABASETUI_PASSWORD_SALES": "…" }
+    }
+  }
+}`,
+        'pt-br': `{
+  "mcpServers": {
+    "databasetui": {
+      "command": "databasetui",
+      "args": ["mcp"],
+      "env": { "DATABASETUI_PASSWORD_VENDAS": "…" }
+    }
+  }
+}`,
+      },
+    },
+  },
+  {
     id: 'ai-agent',
+    mode: 'tui',
     demo: 'ai',
     docs: 'guides/ai-agent',
     title: { en: 'AI agent', 'pt-br': 'Agente de IA' },
@@ -57,6 +308,7 @@ export const features: Feature[] = [
   },
   {
     id: 'editor',
+    mode: 'tui',
     demo: 'editor',
     docs: 'guides/editor',
     title: { en: 'SQL editor with tabs', 'pt-br': 'Editor SQL com abas' },
@@ -84,6 +336,7 @@ export const features: Feature[] = [
   },
   {
     id: 'results',
+    mode: 'tui',
     demo: 'results',
     docs: 'guides/results',
     title: { en: 'Paged result grid', 'pt-br': 'Grade de resultados paginada' },
@@ -111,6 +364,7 @@ export const features: Feature[] = [
   },
   {
     id: 'connections',
+    mode: 'tui',
     demo: 'connections',
     docs: 'guides/connections',
     title: { en: 'PostgreSQL, MySQL, MariaDB and SQLite', 'pt-br': 'PostgreSQL, MySQL, MariaDB e SQLite' },
@@ -138,6 +392,7 @@ export const features: Feature[] = [
   },
   {
     id: 'ssh-tunnel',
+    mode: 'tui',
     demo: 'ssh-tunnel',
     docs: 'guides/ssh-tunnels',
     title: { en: 'SSH tunnels', 'pt-br': 'Túneis SSH' },
@@ -163,6 +418,7 @@ export const features: Feature[] = [
   },
   {
     id: 'autocomplete',
+    mode: 'tui',
     demo: 'autocomplete',
     docs: 'guides/autocomplete-snippets',
     title: { en: 'Autocomplete', 'pt-br': 'Autocomplete' },
@@ -190,6 +446,7 @@ export const features: Feature[] = [
   },
   {
     id: 'snippets',
+    mode: 'tui',
     demo: 'snippets',
     docs: 'guides/autocomplete-snippets',
     title: { en: 'Snippets', 'pt-br': 'Snippets' },
@@ -215,6 +472,7 @@ export const features: Feature[] = [
   },
   {
     id: 'explain',
+    mode: 'tui',
     demo: 'explain',
     docs: 'guides/explain',
     title: { en: 'EXPLAIN as a tree', 'pt-br': 'EXPLAIN em árvore' },
@@ -240,6 +498,7 @@ export const features: Feature[] = [
   },
   {
     id: 'format',
+    mode: 'tui',
     demo: 'format',
     docs: 'guides/format-sql',
     title: { en: 'Format SQL', 'pt-br': 'Formatar SQL' },
@@ -265,6 +524,7 @@ export const features: Feature[] = [
   },
   {
     id: 'transactions',
+    mode: 'tui',
     demo: 'transactions',
     docs: 'guides/transactions',
     title: { en: 'Transactions', 'pt-br': 'Transações' },
@@ -290,6 +550,7 @@ export const features: Feature[] = [
   },
   {
     id: 'production',
+    mode: 'tui',
     demo: 'production',
     docs: 'guides/production-safety',
     title: { en: 'Production safety', 'pt-br': 'Segurança em produção' },
@@ -315,6 +576,7 @@ export const features: Feature[] = [
   },
   {
     id: 'export',
+    mode: 'tui',
     demo: 'export',
     docs: 'guides/results',
     title: { en: 'Copy in 8 formats, export to a file', 'pt-br': 'Cópia em 8 formatos e exportação' },
@@ -340,6 +602,7 @@ export const features: Feature[] = [
   },
   {
     id: 'find-replace',
+    mode: 'tui',
     demo: 'find-replace',
     docs: 'guides/editor',
     title: { en: 'Find and replace', 'pt-br': 'Buscar e substituir' },
@@ -363,6 +626,7 @@ export const features: Feature[] = [
   },
   {
     id: 'palette',
+    mode: 'tui',
     demo: 'palette',
     docs: 'guides/editor',
     title: { en: 'Command palette', 'pt-br': 'Paleta de comandos' },
@@ -386,6 +650,7 @@ export const features: Feature[] = [
   },
   {
     id: 'vim',
+    mode: 'tui',
     demo: 'vim',
     docs: 'guides/vim-mode',
     title: { en: 'Vim mode', 'pt-br': 'Modo vim' },
@@ -413,6 +678,7 @@ export const features: Feature[] = [
   },
   {
     id: 'mouse',
+    mode: 'tui',
     demo: 'mouse',
     docs: 'guides/mouse',
     title: { en: 'Mouse', 'pt-br': 'Mouse' },
@@ -438,6 +704,7 @@ export const features: Feature[] = [
   },
   {
     id: 'themes',
+    mode: 'tui',
     demo: 'themes',
     docs: 'customization/theme',
     title: { en: 'Themes and colors', 'pt-br': 'Temas e cores' },
@@ -461,6 +728,7 @@ export const features: Feature[] = [
   },
   {
     id: 'keys',
+    mode: 'tui',
     docs: 'customization/remapping-keys',
     title: { en: 'Remappable keys', 'pt-br': 'Teclas remapeáveis' },
     body: {
@@ -512,6 +780,7 @@ run = "r"                    # a tecla depois da leader`,
   },
   {
     id: 'language',
+    mode: 'tui',
     docs: 'customization/language',
     title: { en: 'English and Portuguese', 'pt-br': 'Inglês e português' },
     body: {
@@ -547,6 +816,7 @@ run = "r"                    # a tecla depois da leader`,
   },
   {
     id: 'session',
+    mode: 'tui',
     demo: 'session',
     docs: 'guides/editor',
     title: { en: 'Session and drafts', 'pt-br': 'Sessão e rascunhos' },
@@ -572,6 +842,7 @@ run = "r"                    # a tecla depois da leader`,
   },
   {
     id: 'output',
+    mode: 'tui',
     demo: 'output',
     docs: 'guides/output-history',
     title: { en: 'Output and history', 'pt-br': 'Saída e histórico' },
