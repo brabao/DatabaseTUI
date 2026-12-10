@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use super::{CliError, ErrorCode};
 use crate::config::connections::{
-    ConnectionConfig, ConnectionParams, PasswordMode, TlsMode, TxDefault,
+    group_key, ConnectionConfig, ConnectionParams, PasswordMode, TlsMode, TxDefault,
 };
 use crate::db::types::DriverKind;
 
@@ -18,32 +18,80 @@ pub struct Target {
     pub ad_hoc: bool,
 }
 
+/// The error for a group no saved connection is in.
+fn no_group(group: &str) -> CliError {
+    CliError::new(
+        ErrorCode::Connection,
+        format!("No connection group named '{group}'."),
+    )
+    .with_hint("List the groups with 'databasetui connections'.")
+}
+
+/// `Ok` when some connection of `conns` is in group `group` (any case).
+pub fn check_group(conns: &[ConnectionConfig], group: &str) -> Result<(), CliError> {
+    let key = group_key(group);
+    if conns.iter().any(|c| c.in_group(&key)) {
+        Ok(())
+    } else {
+        Err(no_group(group))
+    }
+}
+
+/// `'name' (group)`, or `'name'` for a loose connection.
+fn labelled(c: &ConnectionConfig) -> String {
+    match &c.group {
+        Some(g) => format!("'{}' ({g})", c.name),
+        None => format!("'{}'", c.name),
+    }
+}
+
+/// The ambiguity error for `key` matching several connections.
+fn ambiguous(key: &str, many: &[&ConnectionConfig]) -> CliError {
+    let names: Vec<String> = many.iter().map(|c| labelled(c)).collect();
+    CliError::new(
+        ErrorCode::Usage,
+        format!("'{key}' matches several connections: {}", names.join(", ")),
+    )
+    .with_hint("Give the group (--group) or the id from 'databasetui connections'.")
+}
+
 /// Finds a saved connection by exact name, then by name in any case, then
-/// by id.
+/// by id; with `group`, only among the connections of that group (any
+/// case). A name several connections share is an ambiguity error.
 pub fn find_saved<'a>(
     conns: &'a [ConnectionConfig],
     key: &str,
+    group: Option<&str>,
 ) -> Result<&'a ConnectionConfig, CliError> {
-    if let Some(c) = conns.iter().find(|c| c.name == key) {
-        return Ok(c);
-    }
-    let folded: Vec<&ConnectionConfig> = conns
+    let candidates: Vec<&ConnectionConfig> = match group {
+        Some(g) => {
+            check_group(conns, g)?;
+            let k = group_key(g);
+            conns.iter().filter(|c| c.in_group(&k)).collect()
+        }
+        None => conns.iter().collect(),
+    };
+    let exact: Vec<&ConnectionConfig> = candidates
         .iter()
+        .copied()
+        .filter(|c| c.name == key)
+        .collect();
+    match exact.as_slice() {
+        [one] => return Ok(one),
+        [] => {}
+        many => return Err(ambiguous(key, many)),
+    }
+    let folded: Vec<&ConnectionConfig> = candidates
+        .iter()
+        .copied()
         .filter(|c| c.name.to_lowercase() == key.to_lowercase())
         .collect();
     match folded.as_slice() {
         [one] => return Ok(one),
         [] => {}
-        many => {
-            let names: Vec<String> = many.iter().map(|c| format!("'{}'", c.name)).collect();
-            return Err(CliError::new(
-                ErrorCode::Usage,
-                format!("'{key}' matches several connections: {}", names.join(", ")),
-            )
-            .with_hint("Give the exact name, or the id from 'databasetui connections'."));
-        }
+        many => return Err(ambiguous(key, many)),
     }
-    conns.iter().find(|c| c.id == key).ok_or_else(|| {
+    candidates.into_iter().find(|c| c.id == key).ok_or_else(|| {
         CliError::new(
             ErrorCode::Connection,
             format!("No saved connection named '{key}'."),
@@ -217,11 +265,11 @@ mod tests {
     #[test]
     fn finds_by_name_case_and_id() {
         let all = [conn("id1", "Vendas"), conn("id2", "estoque")];
-        assert_eq!(find_saved(&all, "Vendas").unwrap().id, "id1");
-        assert_eq!(find_saved(&all, "vendas").unwrap().id, "id1");
-        assert_eq!(find_saved(&all, "ESTOQUE").unwrap().id, "id2");
-        assert_eq!(find_saved(&all, "id2").unwrap().id, "id2");
-        let e = find_saved(&all, "nope").unwrap_err();
+        assert_eq!(find_saved(&all, "Vendas", None).unwrap().id, "id1");
+        assert_eq!(find_saved(&all, "vendas", None).unwrap().id, "id1");
+        assert_eq!(find_saved(&all, "ESTOQUE", None).unwrap().id, "id2");
+        assert_eq!(find_saved(&all, "id2", None).unwrap().id, "id2");
+        let e = find_saved(&all, "nope", None).unwrap_err();
         assert_eq!(e.code, ErrorCode::Connection);
         assert!(e.message.contains("nope"), "{e:?}");
         assert!(e.hint.unwrap().contains("databasetui connections"));
@@ -230,13 +278,54 @@ mod tests {
     #[test]
     fn exact_name_wins_and_ambiguity_is_reported() {
         let all = [conn("a", "Prod"), conn("b", "prod")];
-        assert_eq!(find_saved(&all, "prod").unwrap().id, "b");
-        let e = find_saved(&all, "PROD").unwrap_err();
+        assert_eq!(find_saved(&all, "prod", None).unwrap().id, "b");
+        let e = find_saved(&all, "PROD", None).unwrap_err();
         assert_eq!(e.code, ErrorCode::Usage);
         assert!(
             e.message.contains("Prod") && e.message.contains("prod"),
             "{e:?}"
         );
+    }
+
+    fn in_group(id: &str, name: &str, group: Option<&str>) -> ConnectionConfig {
+        ConnectionConfig {
+            group: group.map(str::to_owned),
+            ..conn(id, name)
+        }
+    }
+
+    #[test]
+    fn group_narrows_the_lookup() {
+        let all = [
+            in_group("g", "Produção", Some("Gestcom")),
+            in_group("v", "Produção", Some("Vebi")),
+        ];
+        let e = find_saved(&all, "Produção", None).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Usage);
+        assert!(
+            e.message.contains("(Gestcom)") && e.message.contains("(Vebi)"),
+            "{e:?}"
+        );
+        assert!(e.hint.unwrap().contains("--group"));
+        assert_eq!(find_saved(&all, "Produção", Some("vebi")).unwrap().id, "v");
+        assert_eq!(
+            find_saved(&all, "produção", Some("GESTCOM")).unwrap().id,
+            "g"
+        );
+        let e = find_saved(&all, "Produção", Some("Nada")).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Connection);
+        assert_eq!(e.message, "No connection group named 'Nada'.");
+        assert_eq!(find_saved(&all, "v", None).unwrap().id, "v");
+        assert!(check_group(&all, "vebi").is_ok());
+        assert!(check_group(&all, "nada").is_err());
+    }
+
+    #[test]
+    fn exact_duplicates_are_ambiguous() {
+        let all = [conn("a", "x"), conn("b", "x")];
+        let e = find_saved(&all, "x", None).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Usage);
+        assert!(e.message.contains("'x', 'x'"), "{e:?}");
     }
 
     fn net(c: &ConnectionConfig) -> (&str, u16, &str, Option<&str>, TlsMode, PasswordMode) {

@@ -43,18 +43,18 @@ pub struct Server {
     pub sessions: Arc<Sessions>,
 }
 
-/// The saved connections a call sees, and every saved name (for the
-/// password variables, whose names must not collide).
+/// The saved connections a call sees. They are also the peers of the
+/// password variables: a connection the server does not show can neither
+/// collide with them nor be named in a hint.
 struct Visible {
     connections: Vec<ConnectionConfig>,
-    names: Vec<String>,
 }
 
 /// Adds what to do to errors the agent (or the user who configures the
 /// server) can act on.
-fn explain(e: CliError, target: &Target, names: &[String]) -> CliError {
+fn explain(e: CliError, target: &Target, peers: &[ConnectionConfig]) -> CliError {
     match e.code {
-        ErrorCode::PasswordRequired => password::missing_for_mcp(target, names),
+        ErrorCode::PasswordRequired => password::missing_for_mcp(target, peers),
         ErrorCode::Ssh if e.hint.is_none() => e.with_hint(
             "The MCP server answers no SSH questions: use ssh-agent or a key without a \
              passphrase, and a host already in known_hosts.",
@@ -66,24 +66,23 @@ fn explain(e: CliError, target: &Target, names: &[String]) -> CliError {
 impl Server {
     fn visible(&self) -> Result<Visible, CliError> {
         let store = load_store(&self.paths)?;
-        let names = store.connections.iter().map(|c| c.name.clone()).collect();
         let connections = store
             .connections
             .into_iter()
             .filter(|c| self.only.is_empty() || self.only.contains(&c.id))
             .collect();
-        Ok(Visible { connections, names })
+        Ok(Visible { connections })
     }
 
     /// The target of `conn`, with its password where the session will
     /// find it.
     fn target(&self, v: &Visible, conn: &Conn) -> Result<Target, CliError> {
         let target = Target {
-            cfg: find_saved(&v.connections, &conn.connection)?.clone(),
+            cfg: find_saved(&v.connections, &conn.connection, None)?.clone(),
             ad_hoc: false,
         };
-        resolve_secret(&target, &v.names, &self.sessions.ctx().secrets)
-            .map_err(|e| explain(e, &target, &v.names))?;
+        resolve_secret(&target, &v.connections, &self.sessions.ctx().secrets)
+            .map_err(|e| explain(e, &target, &v.connections))?;
         Ok(target)
     }
 
@@ -194,7 +193,7 @@ impl Server {
                 },
             )
             .await;
-        r.map_err(|e| explain(e, target, &v.names))
+        r.map_err(|e| explain(e, target, &v.connections))
     }
 
     /// `query` (`execute = false`) or `execute`.
@@ -258,7 +257,7 @@ impl Server {
                 .await
             }
         }
-        .map_err(|e| explain(e, &target, &v.names));
+        .map_err(|e| explain(e, &target, &v.connections));
         let entry = history_entry(
             &target,
             conn.database.clone(),
