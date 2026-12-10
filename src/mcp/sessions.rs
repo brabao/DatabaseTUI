@@ -91,8 +91,8 @@ impl Sessions {
 
     /// Runs `f` on the read-only session of `target` and `database`, one
     /// call at a time per session, opening it when needed. `stop` ends the
-    /// wait for the session and the connecting (`f` watches the deadline
-    /// and the cancel itself). After a timeout, an interruption or a lost
+    /// wait for the session and the connecting, and so does the deadline
+    /// (`f` watches the deadline and the cancel itself). After a timeout, an interruption or a lost
     /// connection the session is closed; a lost connection on a session
     /// that was already open runs `f` once more on a new one.
     pub async fn with_read<T, F>(
@@ -114,6 +114,10 @@ impl Sessions {
             biased;
             _ = &mut stop => return Err(interrupted()),
             g = slot.session.lock() => g,
+            _ = tokio::time::sleep_until(deadline) => {
+                return Err(CliError::new(ErrorCode::Timeout, "Timed out.")
+                    .with_hint("The server's --timeout limits each call."))
+            }
         };
         let mut retried = false;
         loop {
@@ -281,6 +285,50 @@ mod tests {
         v.sort();
         assert_eq!(v.len(), 2);
         assert!(v[0].1 <= v[1].0, "overlap: {v:?}");
+        assert_eq!(s.opened(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn waiting_for_a_busy_session_ends_at_the_deadline() {
+        let d = tempfile::tempdir().unwrap();
+        let t = Arc::new(target(d.path()));
+        let s = Arc::new(Sessions::new(ctx(), Duration::from_secs(600)));
+        let (busy, ready) = tokio::sync::oneshot::channel();
+        let first = {
+            let (s, t) = (Arc::clone(&s), Arc::clone(&t));
+            tokio::spawn(async move {
+                let mut busy = Some(busy);
+                s.with_read(&t, None, later(), never(), move |_session| {
+                    let busy = busy.take();
+                    Box::pin(async move {
+                        if let Some(b) = busy {
+                            let _ = b.send(());
+                        }
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        Ok(())
+                    })
+                })
+                .await
+            })
+        };
+        ready.await.unwrap();
+        let started = Instant::now();
+        let r: Result<(), CliError> = s
+            .with_read(
+                &t,
+                None,
+                Instant::now() + Duration::from_millis(100),
+                never(),
+                |_| Box::pin(async { Ok(()) }),
+            )
+            .await;
+        assert_eq!(r.unwrap_err().code, ErrorCode::Timeout);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        first.await.unwrap().unwrap();
         assert_eq!(s.opened(), 1);
     }
 
