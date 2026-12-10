@@ -51,6 +51,7 @@ fn help_lists_commands() {
         "tables",
         "describe",
         "query",
+        "mcp",
         "--write",
         "--allow-production",
         "DATABASETUI_PASSWORD_",

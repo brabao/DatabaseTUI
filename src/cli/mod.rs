@@ -1,5 +1,6 @@
 //! The command line: the TUI, `--help`, `--version` and the CLI mode
-//! (`connections`, `schemas`, `tables`, `describe`, `query`).
+//! (`connections`, `schemas`, `tables`, `describe`, `query`) and the MCP
+//! server's command line (`mcp`).
 
 mod args;
 pub mod exec;
@@ -7,8 +8,8 @@ mod help;
 pub mod render;
 
 pub use args::{
-    parse, Cli, Command, CommandName, ConnArgs, OutFormat, SqlSource, TargetSpec, DEFAULT_LIMIT,
-    DEFAULT_TIMEOUT_SECS,
+    parse, Cli, Command, CommandName, ConnArgs, McpArgs, OutFormat, SqlSource, TargetSpec,
+    DEFAULT_LIMIT, DEFAULT_MAX_ROWS, DEFAULT_TIMEOUT_SECS,
 };
 pub use help::command_help;
 
