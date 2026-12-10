@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   switch the demo, with new recordings of the CLI and of an AI agent using the MCP server.
   The page is now three chapters, CLI, MCP and TUI, each opening with a link to its guide;
   the CLI and MCP chapters have three sections each.
+- README: opens with the three ways to use databasetui, the TUI, the CLI and the MCP server,
+  each with a line, a sample command, its recording and a link to its guide, in English and
+  Portuguese.
 
 ## [0.8.0] - 2026-12-10
 
