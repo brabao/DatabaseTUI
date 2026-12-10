@@ -12,7 +12,7 @@ use super::keys::Action;
 use super::layout::Focus;
 use super::tx::AfterTx;
 use super::{App, PendingConnect};
-use crate::config::connections::{ConnectionConfig, ConnectionParams};
+use crate::config::connections::{display_order, ConnectionConfig, ConnectionParams};
 use crate::db::types::{DriverKind, TxMode};
 use crate::db::worker::{
     spawn_session, MetadataRequest, MetadataResponse, RunKind, SessionCommand, SessionEvent,
@@ -75,11 +75,16 @@ impl App {
     /// is chosen.
     pub(super) fn open_picker(&mut self, run_after: Option<RunKind>) {
         let current = self.tabs.active().connection_id.as_deref();
-        let selected = current
-            .and_then(|id| self.store.connections.iter().position(|c| c.id == id))
-            .unwrap_or(0);
+        let selected = current.and_then(|id| self.picker_position(id)).unwrap_or(0);
         self.run_after_pick = run_after;
         self.modal = Some(Modal::ConnectionPicker { selected });
+    }
+
+    /// The position of connection `id` in the picker (the display order).
+    fn picker_position(&self, id: &str) -> Option<usize> {
+        display_order(&self.store.connections)
+            .into_iter()
+            .position(|i| self.store.connections[i].id == id)
     }
 
     /// Step 1 of the picker chose connection `index`: SQLite is used at
@@ -192,12 +197,7 @@ impl App {
             return;
         };
         self.release_picker_worker(false);
-        let selected = self
-            .store
-            .connections
-            .iter()
-            .position(|c| c.id == conn_id)
-            .unwrap_or(0);
+        let selected = self.picker_position(&conn_id).unwrap_or(0);
         self.modal = Some(Modal::ConnectionPicker { selected });
     }
 
@@ -212,6 +212,8 @@ impl App {
         let Some(cfg) = self.store.get(conn).cloned() else {
             return;
         };
+        // The tree shows the tab's connection: its group opens.
+        self.tree.expand_group_of(conn);
         let tab = self.tabs.active();
         let same_conn = tab.connection_id.as_deref() == Some(conn);
         // The session may be in the database without the tab naming it.

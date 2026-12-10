@@ -1614,7 +1614,11 @@ impl App {
             ModalOutcome::TestConnection(c) => self.test_connection(c),
             ModalOutcome::Picked(i) => {
                 self.modal = None;
-                self.pick_connection(i);
+                // The picker counts in display order (groups first).
+                let order = crate::config::connections::display_order(&self.store.connections);
+                if let Some(&index) = order.get(i) {
+                    self.pick_connection(index);
+                }
             }
             ModalOutcome::PickedDatabase(db) => self.pick_database(db),
             ModalOutcome::RunAction(a) => {
