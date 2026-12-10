@@ -68,7 +68,10 @@ A senha nunca vai na linha de comando. A CLI usa a primeira destas:
    (`printf '%s\n' "$SENHA" | databasetui query -c vendas --password-stdin "..."`).
 2. `DATABASETUI_PASSWORD_<NOME>`: `<NOME>` é o nome da conexão em maiúsculas, com cada
    sequência de caracteres que não sejam `A-Z` e `0-9` trocada por `_` ("Vendas Prod"
-   vira `DATABASETUI_PASSWORD_VENDAS_PROD`). Para conexões `--url`, `DATABASETUI_PASSWORD`.
+   vira `DATABASETUI_PASSWORD_VENDAS_PROD`). Para uma conexão num [grupo](#grupos),
+   `DATABASETUI_PASSWORD_<GRUPO>_<NOME>` vem primeiro ("Vendas Prod" no grupo Acme vira
+   `DATABASETUI_PASSWORD_ACME_VENDAS_PROD`), e a variável sem grupo continua valendo
+   enquanto só uma conexão tiver aquele nome. Para conexões `--url`, `DATABASETUI_PASSWORD`.
 3. O keyring do sistema, onde a TUI a salvou (na sua máquina não precisa configurar nada).
 
 Sem senha, o erro diz qual variável definir. Na CI:
@@ -82,6 +85,25 @@ Sem senha, o erro diz qual variável definir. Na CI:
 
 Túneis SSH funcionam quando nada precisa ser perguntado: uma chave no `ssh-agent` ou sem
 passphrase, e um host que já está no `known_hosts` (ou `StrictHostKeyChecking accept-new`).
+
+### Grupos
+
+As conexões salvas podem estar num grupo, como uma empresa ou um cliente (veja
+[Conexões](connections.md#grupos)). `--group` restringe um comando a um grupo, em qualquer
+caixa:
+
+```sh
+databasetui connections --group acme
+databasetui query -c producao --group Acme "select count(*) from notas"
+```
+
+`connections` mostra os grupos numa coluna `group` (`null` no JSON para uma conexão sem
+grupo). Quando dois grupos têm cada um uma conexão com o mesmo nome, `-c` sozinho é um erro
+de uso que cita as duas, e `--group` (ou o id da conexão) escolhe uma. Um grupo que não
+existe também é um erro. `--group` só vale para conexões salvas, não para `--url`.
+
+`--group` é um filtro para o comando que você digita, não uma barreira: para manter um
+agente de IA dentro de um grupo, inicie o [servidor MCP](mcp.md#grupos) com `--group`.
 
 ## Formatos de saída
 

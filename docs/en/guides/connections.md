@@ -15,6 +15,7 @@ and `d` deletes it. In the form, `Tab` / `↓` and `Shift+Tab` / `↑` move betw
 | Field | Meaning |
 |---|---|
 | Name | The name shown in the tree and on the tabs |
+| Group | Optional: the folder the connection goes in, such as the company or client it is for; see below |
 | Type | `sqlite`, `postgres`, `mysql` or `mariadb`; changing it suggests the default port (5432 or 3306) unless you typed one |
 | Path | SQLite only: the database file |
 | Host, Port, User | Where and as whom to connect |
@@ -28,6 +29,26 @@ and `d` deletes it. In the form, `Tab` / `↓` and `Shift+Tab` / `↑` move betw
 | SSH secrets | `keyring` (default), `ask` or `none`: where SSH passwords and key passphrases are kept |
 | Production | Marks the connection as production (see [Production connections](production-safety.md#production-connections)) |
 | Transactions | `default` (manual on production connections, autocommit otherwise), `auto` or `manual` |
+
+## Groups
+
+Give connections a Group to sort them into folders, one per company, client or project. In
+the Databases tree, each group is a folder: the groups come first, in alphabetical order,
+then the connections without a group, in the order they were saved. A folder opens and
+closes like any other node of the tree, and filtering the tree also finds the connections
+inside closed folders. Choose connection (`F6`) lists the connections under their group's
+name, and opening a connection opens its folder.
+
+In the form, `→` in the Group field completes the group that already exists and starts with what you typed, with
+its saved spelling. `a` on a folder, or on a connection inside one, opens the form with that
+group filled in. Groups ignore case and the spaces around them: `acme` and `Acme ` are one
+folder, named as the first connection of the group in the file spells it. An empty Group
+leaves the connection outside any folder. Groups have one level: there are no folders inside
+folders.
+
+In `connections.toml` the group is a `group` key of the connection (see
+[connections.toml](../reference/config.md#connectionstoml)). The
+[command line](cli.md#groups) and the [MCP server](mcp.md#groups) use groups too.
 
 ## Test connection
 
