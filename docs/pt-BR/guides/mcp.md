@@ -76,8 +76,9 @@ certo, desfeita num erro, num tempo esgotado ou num cancelamento.
 
 Outras opções:
 
+- `--group acme,globex` — o servidor só enxerga as conexões desses [grupos](#grupos).
 - `--connections vendas,estoque` — o servidor só enxerga essas conexões salvas (nomes ou
-  ids).
+  ids; com `--group`, procuradas dentro desses grupos).
 - `--max-rows N` — o máximo de linhas que uma chamada pode pedir (padrão 1000). Uma chamada
   devolve 200 linhas a menos que peça outro `limit`; um resultado acima de 64 KiB é cortado
   e diz `"truncated": true`.
@@ -88,6 +89,28 @@ Por exemplo, escrita fora de produção e só em duas conexões:
 ```sh
 claude mcp add databasetui -- databasetui mcp --write --connections vendas,estoque
 ```
+
+## Grupos
+
+Quando suas conexões estão em [grupos](connections.md#grupos), um por empresa ou cliente,
+você pode registrar um servidor por grupo. `--group` o isola: o agente só enxerga as
+conexões daquele grupo, e as outras não aparecem na lista nem são encontradas pelo nome,
+peça ele o que pedir.
+
+```sh
+claude mcp add databasetui-acme -- databasetui mcp --group Acme
+claude mcp add databasetui-globex -- databasetui mcp --group Globex
+```
+
+A restrição segue o `connections.toml`: uma conexão que você coloca no grupo depois passa a
+ser vista, uma que você tira dele deixa de ser. Um grupo que não existe impede o servidor
+de iniciar, com código de saída 2.
+
+Um servidor sem `--group` enxerga todos os grupos. Cada ferramenta aceita um `group`
+opcional, e o servidor explica ao agente que grupos costumam ser empresas ou clientes, então
+um pedido como "no grupo Acme, some as notas deste mês na conexão producao" chega à conexão
+certa mesmo quando outro grupo tem uma conexão com o mesmo nome. `list_connections` devolve
+o `group` de cada conexão e, com `group`, lista só aquele grupo.
 
 ## Ferramentas
 
@@ -101,7 +124,8 @@ claude mcp add databasetui -- databasetui mcp --write --connections vendas,estoq
 | `execute` | uma instrução que pode escrever (só com `--write`); devolve `rows_affected` |
 
 Cada ferramenta recebe `connection` (o nome de uma conexão salva, em qualquer caixa, ou o
-id) e um `database` opcional. Os resultados são o JSON do `--format json` da linha de
+id), um `group` opcional (quando dois grupos têm uma conexão com esse nome) e um `database`
+opcional. Os resultados são o JSON do `--format json` da linha de
 comando; os erros são `{"error": {"code", "message", "hint"}}`, com os mesmos códigos. O
 servidor também explica ao agente como usar as ferramentas e o que este servidor permite.
 
@@ -112,7 +136,10 @@ protocolo):
 
 1. `DATABASETUI_PASSWORD_<NOME>`, em que `<NOME>` é o nome da conexão em maiúsculas, com
    cada sequência de caracteres fora de `A-Z` e `0-9` trocada por `_` ("Vendas Prod" vira
-   `DATABASETUI_PASSWORD_VENDAS_PROD`).
+   `DATABASETUI_PASSWORD_VENDAS_PROD`). Para uma conexão num grupo,
+   `DATABASETUI_PASSWORD_<GRUPO>_<NOME>` vem primeiro (`DATABASETUI_PASSWORD_ACME_VENDAS_PROD`);
+   a variável sem grupo continua valendo enquanto só uma das conexões que o servidor enxerga
+   tiver aquele nome.
 2. O keyring do sistema, como a TUI salvou.
 
 Na sua própria máquina o keyring basta: conecte uma vez pela TUI com "salvar senha" e o

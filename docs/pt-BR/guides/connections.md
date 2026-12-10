@@ -15,6 +15,7 @@ formulário.
 | Campo | Significado |
 |---|---|
 | Nome | O nome mostrado na árvore e nas abas |
+| Grupo | Opcional: a pasta em que a conexão fica, como a empresa ou o cliente a que ela pertence; veja abaixo |
 | Tipo | `sqlite`, `postgres`, `mysql` ou `mariadb`; trocá-lo sugere a porta padrão (5432 ou 3306), a não ser que você tenha digitado uma |
 | Caminho | Só SQLite: o arquivo do banco |
 | Host, Porta, Usuário | Onde e como quem conectar |
@@ -28,6 +29,25 @@ formulário.
 | Segredos SSH | `keyring` (padrão), `ask` ou `none`: onde ficam senhas SSH e passphrases de chave |
 | Produção | Marca a conexão como de produção (veja [Conexões de produção](production-safety.md#conexões-de-produção)) |
 | Transações | `padrão` (manual em conexões de produção, autocommit nas outras), `auto` ou `manual` |
+
+## Grupos
+
+Dê um Grupo às conexões para separá-las em pastas, uma por empresa, cliente ou projeto. Na
+árvore Bancos, cada grupo é uma pasta: os grupos vêm primeiro, em ordem alfabética, depois
+as conexões sem grupo, na ordem em que foram salvas. Uma pasta abre e fecha como qualquer
+outro nó da árvore, e filtrar a árvore também encontra as conexões dentro de pastas
+fechadas. Escolher conexão (`F6`) lista as conexões sob o nome do seu grupo, e abrir uma
+conexão abre a pasta dela.
+
+No formulário, `→` no campo Grupo completa o grupo que já existe e começa com o que você digitou, com a grafia
+salva. `a` numa pasta, ou numa conexão dentro dela, abre o formulário com esse grupo
+preenchido. Grupos ignoram maiúsculas e os espaços em volta: `acme` e `Acme ` são uma pasta
+só, com o nome escrito como na primeira conexão do grupo no arquivo. Um Grupo vazio deixa a
+conexão fora de qualquer pasta. Grupos têm um nível só: não há pastas dentro de pastas.
+
+No `connections.toml`, o grupo é a chave `group` da conexão (veja
+[connections.toml](../reference/config.md#connectionstoml)). A
+[linha de comando](cli.md#grupos) e o [servidor MCP](mcp.md#grupos) também usam grupos.
 
 ## Testar conexão
 

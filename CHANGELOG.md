@@ -7,8 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Connection groups: a connection can have a group, such as the company or client it is
+  for (`group = "Acme"` in `connections.toml`, the Group field in the form). The Databases
+  tree shows each group as a folder, groups first and then the connections without one;
+  Choose connection (`F6`) lists them under their group, and `→` in the form completes a
+  group that already exists. Groups ignore case.
+- `--group` in the command line: `connections --group Acme` lists one group, and `-c` with
+  `--group` finds the connection inside it. A connection in a group reads its password from
+  `DATABASETUI_PASSWORD_<GROUP>_<NAME>` first.
+- `databasetui mcp --group Acme` isolates the MCP server to the connections of one or more
+  groups (comma-separated): the agent cannot list or reach the others. Without it, each
+  tool takes an optional `group`, and the server tells the agent that groups are usually
+  companies or clients.
+
 ### Changed
 
+- Two saved connections with exactly the same name are now an ambiguity error that names
+  them, in the command line and in the MCP server, instead of picking the first: give the
+  group or the id. The hint for two connections that share a password variable suggests
+  putting one of them in a group.
 - Site: the landing page presents the three ways to use databasetui. The opening cycles
   through them: its phrase is retyped for the TUI, the CLI and the MCP server, and three tabs
   switch the demo, with new recordings of the CLI and of an AI agent using the MCP server.

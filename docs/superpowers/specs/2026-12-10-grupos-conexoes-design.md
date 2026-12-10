@@ -1,7 +1,7 @@
 # Grupos de conexões — Design
 
 Data: 2026-12-10
-Status: aprovado pelo usuário ("aprovado, pode seguir").
+Status: aprovado pelo usuário ("aprovado, pode seguir"); implementado.
 Relacionados: `2026-12-10-modo-cli-design.md` (CLI, `find_saved`, senhas por
 variável de ambiente), `2026-12-10-mcp-local-design.md` (servidor MCP,
 `--connections`), `2026-12-07-redesenho-icones-design.md` (ícones da árvore).
@@ -182,7 +182,6 @@ repetidos entre grupos isso quebraria. Proposta (decisão do Claude):
   mecanismo exato fica com o implementador, desde que seja leve e não abra
   modal.
 - "Novo" a partir de uma linha de grupo ou de dentro dele pré-preenche o grupo.
-- Duplicar conexão mantém o grupo.
 
 ## 9. CLI
 
@@ -203,8 +202,8 @@ repetidos entre grupos isso quebraria. Proposta (decisão do Claude):
 
 ### 10.1 Servidor restrito (`databasetui mcp --group Vebi`)
 
-- `--group` aceita lista separada por vírgula e pode ser repetido; os grupos se
-  somam. Comparação case-insensitive.
+- `--group` aceita lista separada por vírgula (como `--connections`; não é
+  repetível); os grupos se somam. Comparação case-insensitive.
 - Na partida, cada grupo pedido precisa ter ao menos uma conexão; senão sai com
   código 2: `--group: no connection group named 'Vebbi'` (como
   `--connections` faz com nomes).
