@@ -329,6 +329,11 @@ fn interactive_request_replaces_quiet_worker() {
     let interactive = t.app.metadata_session(&key).expect("new worker");
     assert_ne!(quiet, interactive, "the quiet worker was replaced");
     t.pump_until("the new attempt", TIMEOUT, |_| server.attempts() == 2);
+    // The quiet worker gives up its attempt once it reads the Close:
+    // until then it waits first, and would take the signal.
+    t.pump_until("the quiet attempt given up", TIMEOUT, |_| {
+        server.held() == 1
+    });
     hold.notify_one();
     t.pump_until("the schema", TIMEOUT, |a| loaded(a, &key, "public"));
     let requests = server.metadata_requests();
