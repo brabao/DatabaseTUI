@@ -142,7 +142,7 @@ impl App {
             description: trf(
                 Msg::TipConnection,
                 &[
-                    ("conn", &conn.name),
+                    ("conn", &conn.label()),
                     ("db", &db),
                     ("engine", &conn.kind.product().name()),
                 ],

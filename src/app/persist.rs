@@ -372,6 +372,15 @@ impl App {
             }
             self.warn(trf(Msg::SessionMissingFiles, &[("n", &missing)]));
         }
+        // The restored tab's connection is in view in the tree.
+        let restored = if self.tabs.is_empty() {
+            None
+        } else {
+            self.tabs.active().connection_id.clone()
+        };
+        if let Some(id) = restored {
+            self.tree.expand_group_of(&id);
+        }
     }
 
     /// The session cursor of tab `id` while its file is not read yet.
@@ -642,6 +651,15 @@ impl App {
         self.focus = clamp_focus(self.focus, &self.vis);
         if missing > 0 {
             self.warn(trf(Msg::SessionMissingFiles, &[("n", &missing)]));
+        }
+        // The restored tab's connection is in view in the tree.
+        let restored = if self.tabs.is_empty() {
+            None
+        } else {
+            self.tabs.active().connection_id.clone()
+        };
+        if let Some(id) = restored {
+            self.tree.expand_group_of(&id);
         }
     }
 

@@ -55,6 +55,15 @@ impl ConnectionConfig {
         }
     }
 
+    /// The connection's name, after its group's when it has one
+    /// ("Vebi › Produção").
+    pub fn label(&self) -> String {
+        match &self.group {
+            Some(g) => format!("{g} › {}", self.name),
+            None => self.name.clone(),
+        }
+    }
+
     /// Whether the connection is in the group of key `key` (a
     /// [`group_key`]).
     pub fn in_group(&self, key: &str) -> bool {
@@ -838,6 +847,12 @@ secrets = "keyring"
         assert_eq!(s[0].name, None);
         assert_eq!(s[0].members, vec![0, 1]);
         assert!(sections(&[]).is_empty());
+    }
+
+    #[test]
+    fn label_names_the_group() {
+        assert_eq!(grouped("Produção", Some("Vebi")).label(), "Vebi › Produção");
+        assert_eq!(grouped("Local", None).label(), "Local");
     }
 
     #[test]

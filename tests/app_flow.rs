@@ -6649,3 +6649,42 @@ fn help_closes_on_the_remapped_help_key() {
     t.plain(KeyCode::Char('~'));
     assert!(!t.screen().contains(tr(Msg::HelpGlobal)));
 }
+
+#[test]
+fn picker_follows_the_display_order_and_opens_the_group() {
+    // File order: b (Vebi), a (gestcom); display order: gestcom first.
+    let mut t = TestApp::with_connections_toml(
+        "[[connection]]\nid = \"b\"\nname = \"b\"\ngroup = \"Vebi\"\nkind = \"sqlite\"\npath = \"/nonexistent/b.db\"\n\n\
+         [[connection]]\nid = \"a\"\nname = \"a\"\ngroup = \"gestcom\"\nkind = \"sqlite\"\npath = \"/nonexistent/a.db\"\n",
+    );
+    let labels = |t: &TestApp| -> Vec<String> {
+        t.app.db_tree_rows().into_iter().map(|r| r.label).collect()
+    };
+    assert_eq!(labels(&t), ["gestcom", "Vebi"]);
+    t.plain(KeyCode::F(6));
+    assert!(matches!(
+        t.app.modal(),
+        Some(Modal::ConnectionPicker { selected: 0 })
+    ));
+    t.plain(KeyCode::Enter);
+    assert_eq!(t.app.tabs().active().connection_id.as_deref(), Some("a"));
+    assert_eq!(labels(&t), ["gestcom", "a", "Vebi"]);
+    // Opening it again highlights the tab's connection.
+    t.plain(KeyCode::F(6));
+    assert!(matches!(
+        t.app.modal(),
+        Some(Modal::ConnectionPicker { selected: 0 })
+    ));
+}
+
+#[test]
+fn restored_tab_opens_its_group() {
+    let mut t = TestApp::with_connections_toml(
+        "[[connection]]\nid = \"a\"\nname = \"a\"\ngroup = \"gestcom\"\nkind = \"sqlite\"\npath = \"/nonexistent/a.db\"\n",
+    );
+    t.plain(KeyCode::F(6));
+    t.plain(KeyCode::Enter);
+    let t = t.restart(|_| {});
+    let labels: Vec<String> = t.app.db_tree_rows().into_iter().map(|r| r.label).collect();
+    assert_eq!(labels, ["gestcom", "a"]);
+}
