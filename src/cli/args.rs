@@ -191,6 +191,19 @@ pub enum Command {
     },
 }
 
+impl Command {
+    /// The `--format` given, if any.
+    pub fn format(&self) -> Option<OutFormat> {
+        match self {
+            Command::Connections { format }
+            | Command::Schemas { format, .. }
+            | Command::Tables { format, .. }
+            | Command::Describe { format, .. }
+            | Command::Query { format, .. } => *format,
+        }
+    }
+}
+
 /// Parses the arguments after the program name. `Err` holds the usage
 /// message to print (exit code 2).
 pub fn parse<I, S>(args: I) -> Result<Cli, String>

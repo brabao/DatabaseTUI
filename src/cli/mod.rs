@@ -2,6 +2,7 @@
 //! (`connections`, `schemas`, `tables`, `describe`, `query`).
 
 mod args;
+pub mod exec;
 mod help;
 pub mod render;
 

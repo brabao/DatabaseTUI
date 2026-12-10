@@ -140,8 +140,8 @@ const LIBPQ_ENV: [&str; 13] = [
 
 fn main() -> anyhow::Result<()> {
     // Before anything touches the disk or the environment.
-    match databasetui::cli::parse(std::env::args().skip(1)) {
-        Ok(Cli::Run) => {}
+    let command = match databasetui::cli::parse(std::env::args().skip(1)) {
+        Ok(Cli::Run) => None,
         Ok(Cli::Version) => {
             println!("{}", databasetui::cli::version_text());
             return Ok(());
@@ -156,21 +156,22 @@ fn main() -> anyhow::Result<()> {
             print!("{}", databasetui::cli::command_help(name));
             return Ok(());
         }
-        Ok(Cli::Command(_)) => {
-            eprintln!("databasetui: not implemented");
-            std::process::exit(2);
-        }
+        Ok(Cli::Command(cmd)) => Some(cmd),
         Err(msg) => {
             eprintln!("{msg}");
             std::process::exit(2);
         }
-    }
+    };
     // A connection depends only on the saved connection (design §6.3), but
     // sqlx's PostgreSQL options start from these variables and offer no way
     // to clear some of them (PGHOSTADDR, PGSSLCERT, ...). Remove them while
     // the process is still single-threaded: no runtime or thread exists yet.
     for var in LIBPQ_ENV {
         std::env::remove_var(var);
+    }
+    // The CLI mode: no terminal setup, no TUI.
+    if let Some(cmd) = command {
+        std::process::exit(databasetui::cli::exec::run(cmd));
     }
     let paths = AppPaths::resolve()?;
     // The warning text needs the locale, so it is built after `i18n::init`.

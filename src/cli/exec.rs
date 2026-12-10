@@ -1,0 +1,393 @@
+//! Runs a CLI command: loads the saved connections, resolves the target
+//! and its password, runs the work through [`crate::headless`], prints it
+//! with [`super::render`] and records `query` runs in the history.
+
+use std::future::Future;
+use std::io::{self, IsTerminal, Read, Write};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use jiff::Timestamp;
+use tokio::time::Instant;
+
+use super::render;
+use super::{Command, ConnArgs, OutFormat, SqlSource, TargetSpec};
+use crate::config::connections::{ConnectionParams, ConnectionStore, PasswordMode};
+use crate::db::ConnectContext;
+use crate::headless::access::{self, WriteFlags};
+use crate::headless::run::{self, QueryOutcome};
+use crate::headless::target::{self, Target};
+use crate::headless::{password, CliError, ErrorCode};
+use crate::i18n::{self, Locale};
+use crate::output::{HistoryStore, NewEntry, RunSource, RunStatus, HISTORY_CAP};
+use crate::paths::AppPaths;
+use crate::secrets::{KeyringStore, Secrets};
+use crate::sql::{classify, Dialect};
+use crate::ssh::env::SshEnv;
+use crate::ssh::Tunnels;
+
+/// Runs `cmd` and returns the process exit code.
+pub fn run(cmd: Command) -> i32 {
+    i18n::init(Locale::En);
+    let format = render::effective_format(cmd.format(), io::stdout().is_terminal());
+    let stdout = io::stdout();
+    let stderr = io::stderr();
+    let mut out = stdout.lock();
+    let mut err = stderr.lock();
+    let result = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt.block_on(dispatch(cmd, format, &mut out, &mut err)),
+        Err(e) => Err(CliError::new(
+            ErrorCode::Database,
+            format!("cannot start the async runtime: {e}"),
+        )),
+    };
+    match result {
+        Ok(()) => 0,
+        Err(e) if e.code == ErrorCode::Usage && e.message == BROKEN_PIPE => 0,
+        Err(e) => {
+            let _ = render::error(&mut out, &mut err, format, &e);
+            let _ = out.flush();
+            e.code.exit_code()
+        }
+    }
+}
+
+/// Marks an output error caused by the reader going away (`| head`): not
+/// an error for the user.
+const BROKEN_PIPE: &str = "\u{0}broken pipe";
+
+/// An output error as a CLI error.
+fn io_error(e: io::Error) -> CliError {
+    if e.kind() == io::ErrorKind::BrokenPipe {
+        CliError::new(ErrorCode::Usage, BROKEN_PIPE)
+    } else {
+        CliError::new(ErrorCode::Database, format!("cannot write the output: {e}"))
+    }
+}
+
+async fn dispatch(
+    cmd: Command,
+    f: OutFormat,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), CliError> {
+    if let Command::Connections { .. } = cmd {
+        let paths =
+            AppPaths::locate().map_err(|e| CliError::new(ErrorCode::Connection, e.to_string()))?;
+        let store = load_store(&paths)?;
+        return render::connections(out, f, &store.connections).map_err(io_error);
+    }
+    let paths =
+        AppPaths::resolve().map_err(|e| CliError::new(ErrorCode::Connection, e.to_string()))?;
+    let store = load_store(&paths)?;
+    let names: Vec<String> = store.connections.iter().map(|c| c.name.clone()).collect();
+    match cmd {
+        Command::Connections { .. } => unreachable!("handled above"),
+        Command::Schemas { conn, .. } => {
+            let mut w = Work::open(&store, &names, &conn).await?;
+            let s = w
+                .bounded(|s| Box::pin(async move { run::list_schemas(s).await }))
+                .await?;
+            render::schemas(out, f, &s).map_err(io_error)
+        }
+        Command::Tables { conn, schema, .. } => {
+            let mut w = Work::open(&store, &names, &conn).await?;
+            let t = w
+                .bounded(move |s| {
+                    Box::pin(async move {
+                        let schema = match schema {
+                            Some(x) => x,
+                            None => run::default_schema(s).await?,
+                        };
+                        run::list_tables(s, &schema).await
+                    })
+                })
+                .await?;
+            render::tables(out, f, &t).map_err(io_error)
+        }
+        Command::Describe { conn, table, .. } => {
+            let mut w = Work::open(&store, &names, &conn).await?;
+            let d = w
+                .bounded(move |s| {
+                    Box::pin(async move {
+                        let (schema, name) = run::split_table(&table);
+                        let schema = match schema {
+                            Some(x) => x.to_owned(),
+                            None => run::default_schema(s).await?,
+                        };
+                        run::describe(s, &schema, name).await
+                    })
+                })
+                .await?;
+            render::describe(out, f, &d).map_err(io_error)
+        }
+        Command::Query {
+            conn,
+            sql,
+            limit,
+            write,
+            allow_production,
+            ..
+        } => {
+            let sql = read_sql(&sql)?;
+            let (target, ctx) = prepare(&store, &names, &conn)?;
+            let dialect = Dialect::for_kind(target.cfg.kind);
+            let plan = access::decide(
+                &sql,
+                dialect,
+                target.cfg.production,
+                WriteFlags {
+                    write,
+                    allow_production,
+                },
+            )?;
+            let at = Timestamp::now();
+            let started = Instant::now();
+            let result = run::run_query(
+                &target,
+                conn.database.as_deref(),
+                &ctx,
+                &sql,
+                plan,
+                limit,
+                started + conn.timeout,
+                interrupted(),
+            )
+            .await
+            .map_err(|e| explain(e, &target, &names));
+            let entry = history_entry(&target, &conn, &sql, at, started.elapsed(), &result);
+            if let Err(e) = record(&paths, entry).await {
+                let _ = writeln!(err, "databasetui: warning: could not record history: {e}");
+            }
+            let outcome = result?;
+            render::query(out, err, f, &outcome, limit, dialect).map_err(io_error)
+        }
+    }
+}
+
+/// Reads `connections.toml` (a missing file is an empty list).
+fn load_store(paths: &AppPaths) -> Result<ConnectionStore, CliError> {
+    ConnectionStore::load(paths.config_dir.join("connections.toml"))
+        .map_err(|e| CliError::new(ErrorCode::Connection, format!("{e:#}")))
+}
+
+/// The SQL of `query`.
+fn read_sql(src: &SqlSource) -> Result<String, CliError> {
+    match src {
+        SqlSource::Arg(s) => Ok(s.clone()),
+        SqlSource::Stdin => {
+            if io::stdin().is_terminal() {
+                return Err(CliError::new(
+                    ErrorCode::Usage,
+                    "'-' reads the SQL from standard input, which is a terminal here",
+                )
+                .with_hint("Pipe the SQL in, or pass it as an argument."));
+            }
+            let mut s = String::new();
+            io::stdin().read_to_string(&mut s).map_err(|e| {
+                CliError::new(ErrorCode::Usage, format!("cannot read standard input: {e}"))
+            })?;
+            Ok(s)
+        }
+        SqlSource::File(p) => std::fs::read_to_string(p).map_err(|e| {
+            CliError::new(
+                ErrorCode::Usage,
+                format!("cannot read '{}': {e}", p.display()),
+            )
+        }),
+    }
+}
+
+/// The first line of standard input (for `--password-stdin`).
+fn read_password_line() -> Result<String, CliError> {
+    if io::stdin().is_terminal() {
+        return Err(CliError::new(
+            ErrorCode::Usage,
+            "--password-stdin reads the password from standard input, which is a terminal here",
+        )
+        .with_hint("Pipe it in: printf '%s\\n' \"$PASSWORD\" | databasetui ..."));
+    }
+    let mut line = String::new();
+    io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| CliError::new(ErrorCode::Usage, format!("cannot read standard input: {e}")))?;
+    let trimmed = line.trim_end_matches(['\n', '\r']);
+    Ok(trimmed.to_owned())
+}
+
+/// The target of `conn`, with its password put where the connection will
+/// find it, and the connection context.
+fn prepare(
+    store: &ConnectionStore,
+    names: &[String],
+    conn: &ConnArgs,
+) -> Result<(Target, ConnectContext), CliError> {
+    let mut target = match &conn.target {
+        TargetSpec::Saved(key) => Target {
+            cfg: target::find_saved(&store.connections, key)?.clone(),
+            ad_hoc: false,
+        },
+        TargetSpec::Url { url, production } => Target {
+            cfg: target::parse_url(url, *production)?,
+            ad_hoc: true,
+        },
+    };
+    let stdin_line = if conn.password_stdin {
+        Some(read_password_line()?)
+    } else {
+        None
+    };
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let secret = match password::resolve(&target, names, stdin_line, &env) {
+        Ok(s) => s,
+        // An ad-hoc connection may need no password (trust, peer): try
+        // without one; a refusal then says which variable to set.
+        Err(e) if target.ad_hoc && e.code == ErrorCode::PasswordRequired => {
+            if let ConnectionParams::Network { password, .. } = &mut target.cfg.params {
+                *password = PasswordMode::None;
+            }
+            None
+        }
+        Err(e) => return Err(e),
+    };
+    let secrets = Secrets::new(Arc::new(KeyringStore::new()));
+    if let Some(s) = secret {
+        secrets.remember(&target.cfg.id, s);
+    }
+    let ctx = ConnectContext::headless(secrets, Tunnels::new(SshEnv::from_process()));
+    Ok((target, ctx))
+}
+
+/// Adds what to do to errors the CLI user can act on.
+fn explain(e: CliError, target: &Target, names: &[String]) -> CliError {
+    match e.code {
+        ErrorCode::PasswordRequired => password::missing(target, names),
+        ErrorCode::Connection if target.ad_hoc && e.hint.is_none() => e.with_hint(format!(
+            "If the server needs a password, set {} or pass --password-stdin.",
+            password::URL_PASSWORD_VAR
+        )),
+        ErrorCode::Ssh if e.hint.is_none() => e.with_hint(
+            "The CLI answers no SSH questions: use ssh-agent or a key without a passphrase, \
+             and a host already in known_hosts.",
+        ),
+        _ => e,
+    }
+}
+
+/// Resolves when Ctrl+C is pressed (never, if the signal cannot be
+/// watched).
+async fn interrupted() {
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+type BoxFut<'a, T> = std::pin::Pin<Box<dyn Future<Output = Result<T, CliError>> + 'a>>;
+
+/// A connected structure lookup, bounded by `--timeout` and Ctrl+C.
+struct Work {
+    target: Target,
+    names: Vec<String>,
+    session: Box<dyn crate::db::Session>,
+    deadline: Instant,
+}
+
+impl Work {
+    async fn open(
+        store: &ConnectionStore,
+        names: &[String],
+        conn: &ConnArgs,
+    ) -> Result<Work, CliError> {
+        let (target, ctx) = prepare(store, names, conn)?;
+        let deadline = Instant::now() + conn.timeout;
+        let connect = run::connect(&target, conn.database.as_deref(), &ctx, conn.timeout, true);
+        let session = tokio::select! {
+            biased;
+            _ = interrupted() => return Err(CliError::new(ErrorCode::Interrupted, "Interrupted.")),
+            s = connect => s.map_err(|e| explain(e, &target, names))?,
+        };
+        Ok(Work {
+            target,
+            names: names.to_vec(),
+            session,
+            deadline,
+        })
+    }
+
+    async fn bounded<T>(
+        &mut self,
+        f: impl for<'a> FnOnce(&'a mut dyn crate::db::Session) -> BoxFut<'a, T>,
+    ) -> Result<T, CliError> {
+        let deadline = self.deadline;
+        let res = tokio::select! {
+            biased;
+            _ = interrupted() => Err(CliError::new(ErrorCode::Interrupted, "Interrupted.")),
+            _ = tokio::time::sleep_until(deadline) => Err(CliError::new(ErrorCode::Timeout, "Timed out.")
+                .with_hint("Raise --timeout (seconds).")),
+            r = f(self.session.as_mut()) => r,
+        };
+        res.map_err(|e| explain(e, &self.target, &self.names))
+    }
+}
+
+/// The history entry of a `query` run (also of one that failed).
+fn history_entry(
+    target: &Target,
+    conn: &ConnArgs,
+    sql: &str,
+    at: Timestamp,
+    elapsed: Duration,
+    result: &Result<QueryOutcome, CliError>,
+) -> NewEntry {
+    let dialect = Dialect::for_kind(target.cfg.kind);
+    let (kind, status, rows, partial, error) = match result {
+        Ok(o) => (
+            o.summary.kind,
+            RunStatus::Ok,
+            if o.columns.is_empty() {
+                o.summary.rows_affected
+            } else {
+                Some(o.rows.len() as u64)
+            },
+            o.truncated,
+            None,
+        ),
+        Err(e) => (
+            classify(sql, dialect),
+            match e.code {
+                ErrorCode::Timeout | ErrorCode::Interrupted => RunStatus::Cancelled,
+                _ => RunStatus::Error,
+            },
+            None,
+            false,
+            Some(e.message.clone()),
+        ),
+    };
+    NewEntry {
+        at,
+        connection_id: target.cfg.id.clone(),
+        connection_name: target.cfg.name.clone(),
+        sql: sql.to_owned(),
+        kind,
+        status,
+        rows,
+        partial,
+        duration_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+        error,
+        tab_key: None,
+        stmt_offset: None,
+        error_pos: None,
+        database: conn.database.clone(),
+        source: RunSource::Cli,
+    }
+}
+
+/// Appends `entry` to the TUI's history file.
+async fn record(paths: &AppPaths, entry: NewEntry) -> anyhow::Result<()> {
+    let path: &Path = &paths.data_dir.join("history.sqlite");
+    let mut store = HistoryStore::open(path, HISTORY_CAP).await?;
+    store.append(entry).await?;
+    store.close().await?;
+    Ok(())
+}
