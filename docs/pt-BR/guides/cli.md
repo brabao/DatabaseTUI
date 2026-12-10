@@ -140,6 +140,10 @@ Liste-os com `databasetui connections`, explore com `tables` e `describe` e cons
 peça uma alteração.
 ```
 
+Se o app do agente suporta MCP, o [servidor MCP](mcp.md) é a escolha mais segura: lá você
+fixa as permissões na configuração do app, e a escrita é uma ferramenta própria, que o app
+pede para você aprovar.
+
 Tenha em mente contra o que as flags protegem: elas impedem escrita por acidente, não um
 agente que decida passar `--write`. Uma senha em variável de ambiente fica fora da linha
 de comando, mas um agente com shell ainda consegue ler a variável. Para um isolamento de

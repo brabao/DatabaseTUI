@@ -41,6 +41,7 @@ Also available in: [Português (Brasil)](docs/README.pt-BR.md).
 - **Output and session:** execution history, and tabs, connections and cursors that come back when you reopen the app. [Output and history](docs/en/guides/output-history.md)
 - **AI agent:** ask about your data in plain language; the agent explores the database and runs SQL read-only, or in a transaction only you commit. [AI agent](docs/en/guides/ai-agent.md)
 - **Command line and AI agents:** `databasetui query -c <connection> "select …"` and `connections`, `tables`, `describe`, read-only by default, JSON for agents. [Command line](docs/en/guides/cli.md)
+- **MCP server:** `databasetui mcp` serves your saved connections to Claude, Codex, ChatGPT, Grok and other MCP clients; writes only if you allow them. [MCP server](docs/en/guides/mcp.md)
 - **Vim mode and mouse:** an optional vim keymap for the editor, with vim navigation in the panels; clicks, drags and the wheel in the panels and the editor. [Vim mode](docs/en/guides/vim-mode.md), [Mouse](docs/en/guides/mouse.md)
 - **Customization:** dark and light themes with your own colors, remappable keys, English and Brazilian Portuguese. [Theme](docs/en/customization/theme.md), [Icons](docs/en/customization/icons.md), [Remapping keys](docs/en/customization/remapping-keys.md), [Language](docs/en/customization/language.md)
 
@@ -94,6 +95,7 @@ this README, so read the pages there.
 - [Output and history](docs/en/guides/output-history.md) — every run recorded, with row counts, filters and search.
 - [AI agent](docs/en/guides/ai-agent.md) — the AI tab: the API key, Read-only and Free modes, what goes to the provider and the limits.
 - [Command line and AI agents](docs/en/guides/cli.md) — the CLI commands, access rules, passwords from the environment, output formats and exit codes.
+- [MCP server](docs/en/guides/mcp.md) — register `databasetui mcp` in an MCP client, its permissions, tools and passwords.
 - [Vim mode](docs/en/guides/vim-mode.md) — the vim keymap and what it supports.
 - [Mouse](docs/en/guides/mouse.md) — what the mouse does in the panels and the editor.
 

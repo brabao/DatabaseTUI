@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- MCP server for AI agents: `databasetui mcp` serves the saved connections to MCP clients
+  (Claude Code, Claude Desktop, Codex and the ChatGPT desktop app, Grok CLI and others)
+  over standard input and output, with the tools `list_connections`, `list_schemas`,
+  `list_tables`, `describe_table`, `query` and `execute`. Read-only unless the server is
+  started with `--write`; production connections also need `--allow-production`, and
+  destructive statements stay refused there. Writes are a tool of their own, so a client
+  can ask before each one. `--connections` limits what the server sees, `--max-rows` and
+  `--timeout` bound each call, and connections and SSH tunnels stay open between calls.
+  Passwords come from `DATABASETUI_PASSWORD_<NAME>` or the keyring. Speaks both the
+  `initialize` protocol revisions and the stateless 2026-07-28 one. Runs are recorded in
+  the Output, marked `[MCP]`.
+
 ## [0.7.0] - 2026-12-10
 
 ### Added

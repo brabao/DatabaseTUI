@@ -1,0 +1,138 @@
+---
+title: MCP server for AI agents
+description: Serve your saved connections to Claude, Codex, ChatGPT, Grok and other MCP clients, read-only unless you allow writes.
+---
+
+`databasetui mcp` serves your saved connections to AI agents through the
+[Model Context Protocol](https://modelcontextprotocol.io). The agent's app (Claude Code,
+Claude Desktop, Codex, the ChatGPT desktop app, Grok CLI and others) starts it and calls
+its tools: list the connections, explore schemas and tables, and run SQL. It does what the
+[command line](cli.md) does, with three differences:
+
+- **You set the permissions once, in the client's configuration.** The agent cannot widen
+  them: there is no flag for it to pass.
+- **Writes are a separate tool.** Clients ask before running a tool, so you can allow the
+  reads for good and still approve each write.
+- **Connections stay open between calls**, SSH tunnels included, so each query skips the
+  connecting.
+
+The server runs on your machine and speaks over standard input and output; nothing
+listens on the network.
+
+## Register it
+
+Claude Code:
+
+```sh
+claude mcp add databasetui -- databasetui mcp
+```
+
+Codex, and the ChatGPT desktop app (which reads Codex's configuration):
+
+```sh
+codex mcp add databasetui -- databasetui mcp
+```
+
+or in `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.databasetui]
+command = "databasetui"
+args = ["mcp"]
+```
+
+Grok CLI:
+
+```sh
+grok mcp add databasetui -- databasetui mcp
+```
+
+Claude Desktop and other clients with a JSON configuration (`mcpServers`):
+
+```json
+{
+  "mcpServers": {
+    "databasetui": { "command": "databasetui", "args": ["mcp"] }
+  }
+}
+```
+
+If the client cannot find the program, give the full path of `databasetui` (`which
+databasetui` prints it). The options below go after `mcp`, as more arguments.
+
+## Permissions
+
+| Server started with | Normal connection | Production connection |
+|---|---|---|
+| `databasetui mcp` | read-only | read-only |
+| `databasetui mcp --write` | writes allowed, through `execute` | read-only |
+| `databasetui mcp --write --allow-production` | writes allowed | writes allowed, except destructive statements |
+
+Reads always run in a read-only session, so the database itself refuses a write sent to
+`query`. Destructive statements (`DROP`, `TRUNCATE`, and `DELETE`/`UPDATE` without
+`WHERE`) never run on production through MCP: run them from the TUI, which asks for
+confirmation. Each call is one statement in its own transaction: committed when it
+succeeds, rolled back on an error, a timeout or a cancel.
+
+Other options:
+
+- `--connections sales,stock` — the server sees only these saved connections (names or
+  ids).
+- `--max-rows N` — the most rows one call may ask for (default 1000). A call returns 200
+  rows unless it asks for another `limit`; a result over 64 KiB is cut and says
+  `"truncated": true`.
+- `--timeout SECONDS` — the limit of each call, connecting included (default 30).
+
+For example, writes outside production on two connections only:
+
+```sh
+claude mcp add databasetui -- databasetui mcp --write --connections sales,stock
+```
+
+## Tools
+
+| Tool | What it does |
+|---|---|
+| `list_connections` | the connections the server sees, and `"access": "read"` or `"write"` for each |
+| `list_schemas` | the schemas of a connection (the databases, on MySQL and MariaDB) |
+| `list_tables` | the tables and views of a schema (default: the connection's default schema) |
+| `describe_table` | a table's columns, foreign keys in both directions and indexes |
+| `query` | one read-only statement; returns the columns and rows |
+| `execute` | one statement that may write (only with `--write`); returns `rows_affected` |
+
+Each tool takes `connection` (a saved connection's name, in any case, or its id) and an
+optional `database`. Results are the JSON of the command line's `--format json`; errors
+are `{"error": {"code", "message", "hint"}}` with the same codes. The server also tells the
+agent how to use the tools and what this server allows.
+
+## Passwords
+
+The server finds a password as the command line does, without standard input (which is
+the protocol):
+
+1. `DATABASETUI_PASSWORD_<NAME>`, where `<NAME>` is the connection's name in upper case,
+   with every run of other characters than `A-Z` and `0-9` as `_` ("Sales Prod" becomes
+   `DATABASETUI_PASSWORD_SALES_PROD`).
+2. The OS keyring, as the TUI saved it.
+
+On your own machine, the keyring is enough: connect once in the TUI with "save password"
+and the server finds it. Elsewhere, set the variable in the server's `env` in the client's
+configuration (`claude mcp add databasetui -e DATABASETUI_PASSWORD_SALES=... -- databasetui
+mcp`, `env = { ... }` in Codex's TOML, `"env": { ... }` in JSON). That file then holds the
+password in plain text, so prefer the keyring where there is one.
+
+SSH tunnels work as in the command line: with `ssh-agent` or a key without a passphrase,
+and a host already in `known_hosts`. The server asks no questions.
+
+## History
+
+`query` and `execute` runs go to the TUI's [Output](output-history.md), marked `[MCP]`.
+Statements refused by the rules never reach the database and are not recorded.
+
+## Keep in mind
+
+The permissions stop an agent from writing where you did not allow it, and a password
+kept in the keyring or in the client's configuration stays out of the agent's
+conversation. But an agent that also has a shell can read your files and environment.
+For real isolation, give the agent's connections a database user with only the rights it
+needs, such as `SELECT`.
