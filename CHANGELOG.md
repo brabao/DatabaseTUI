@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-10
+
 ### Added
 
 - MCP server for AI agents: `databasetui mcp` serves the saved connections to MCP clients
@@ -20,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Passwords come from `DATABASETUI_PASSWORD_<NAME>` or the keyring. Speaks both the
   `initialize` protocol revisions and the stateless 2026-07-28 one. Runs are recorded in
   the Output, marked `[MCP]`.
+
+### Security
+
+- `p521` 0.14.1 and `ecdsa` 0.17.1, for RUSTSEC-2026-0662 (SSH keys).
 
 ## [0.7.0] - 2026-12-10
 
