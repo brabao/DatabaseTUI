@@ -16,7 +16,7 @@ into `~/.local/bin`:
 ```sh
 curl -fsSL https://github.com/brabao/DatabaseTUI/releases/latest/download/install.sh | sh
 # a given release, another directory:
-curl -fsSL https://github.com/brabao/DatabaseTUI/releases/latest/download/install.sh | sh -s -- --version v0.9.0 --to ~/bin
+curl -fsSL https://github.com/brabao/DatabaseTUI/releases/latest/download/install.sh | sh -s -- --version v0.10.0 --to ~/bin
 ```
 
 - `--to DIR` (or `DATABASETUI_INSTALL_DIR=DIR`) installs somewhere else; the directory is
@@ -60,11 +60,11 @@ databasetui update --check  # only say whether there is a newer one
 The checksum catches a corrupted download; it does not prove where the file came from.
 Every archive has a signed build provenance attestation that ties it to this repository's
 release workflow and the release's tag. To check it, download the archive and verify it
-with the [GitHub CLI](https://cli.github.com), naming the release (here `v0.9.0`):
+with the [GitHub CLI](https://cli.github.com), naming the release (here `v0.10.0`):
 
 ```sh
 gh attestation verify databasetui-x86_64-unknown-linux-musl.tar.gz --repo brabao/DatabaseTUI \
-  --source-ref refs/tags/v0.9.0 \
+  --source-ref refs/tags/v0.10.0 \
   --signer-workflow brabao/DatabaseTUI/.github/workflows/release.yml
 ```
 
