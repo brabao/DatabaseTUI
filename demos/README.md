@@ -61,6 +61,21 @@ The scenario is written by hand. To use a real conversation instead, record one 
 key, put the model's replies in the same shape, and replace every figure that depends on the
 database with a `capture` and its `{{name}}`.
 
+### The MCP demo
+
+The `mcp` demo shows an AI agent using `databasetui mcp`. The agent on screen is
+[`mcp_agent.py`](mcp_agent.py), a small generic MCP client (standard library only, no
+product's name or look): the script puts it on the tapes' `PATH` as `agent`, and it starts
+the release binary as `databasetui mcp --write` over plain pipes, the way an MCP app does.
+
+As in the AI demo, only the agent's side is scripted, in
+[`mcp/orders.json`](mcp/orders.json): what the user types (checked against the tape), which
+tools it calls with which SQL, and its answers. The calls go to the real server on the demo
+database, and the figures in the answers are filled in from their results (`capture` and
+`{{name}}`). A write waits for the `y` the tape types, as an app asks before it runs
+`execute`. Its tests, including runs against the debug binary, are in
+[`mcp_agent_test.py`](mcp_agent_test.py).
+
 Without a local setup, the **Demos** workflow (`.github/workflows/demos.yml`, run by hand
 from the Actions tab, optionally with a list of names) records them on GitHub and uploads
 `docs/media/` and `site/public/media/` as an artifact to commit.
@@ -122,6 +137,8 @@ turns do.
 | `themes` | the dark and light palettes and single colors from `config.toml` | [Theme](../docs/en/customization/theme.md) | pg18 |
 | `session` | quitting and starting again with the session restored | [Editor](../docs/en/guides/editor.md#session-and-drafts) | |
 | `output` | the Output panel, and going to an error from it | [Output and history](../docs/en/guides/output-history.md) | pg18 |
+| `cli` | the CLI: the tables of a connection, a query from a file as Markdown, a write refused by the read-only default | [Command line](../docs/en/guides/cli.md) | |
+| `mcp` | an AI agent with the MCP server: tables, a query, a write it asks to approve | [MCP server](../docs/en/guides/mcp.md) | |
 
 ## Writing a tape
 
