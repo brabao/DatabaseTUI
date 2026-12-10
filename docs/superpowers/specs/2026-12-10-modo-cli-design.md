@@ -1,7 +1,7 @@
 # Modo CLI (e, depois, MCP local) — Design
 
 Data: 2026-12-10
-Status: proposto (aguardando aprovação)
+Status: aprovado em 2026-12-10; plano em `docs/superpowers/plans/2026-12-10-modo-cli.md`
 Spec geral: `docs/superpowers/specs/2026-11-28-databasetui-design.md`
 Relacionados: `2026-12-06-agente-ia-design.md` (guard, ferramentas do agente)
 
