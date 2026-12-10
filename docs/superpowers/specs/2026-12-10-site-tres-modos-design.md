@@ -1,7 +1,7 @@
 # Site: TUI, CLI e MCP na página inicial — design
 
 Data: 2026-12-10
-Status: aguardando aprovação
+Status: aprovado ("pode seguir, faz tudo e me entrega pronto")
 
 ## 1. Intenção
 
