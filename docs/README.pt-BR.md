@@ -83,8 +83,9 @@ SHA-256 e copia o `databasetui` para `~/.local/bin`:
 curl -fsSL https://github.com/brabao/DatabaseTUI/releases/latest/download/install.sh | sh
 ```
 
-Outras pastas e versões, verificar um release, compilar do código-fonte, Termux e
-desinstalar: [Instalação](pt-BR/getting-started/installation.md).
+Ele se mantém atualizado: as versões novas são instaladas em segundo plano e a barra de status
+pede para reiniciar. Outras pastas e versões, atualizações, verificar um release, compilar do
+código-fonte, Termux e desinstalar: [Instalação](pt-BR/getting-started/installation.md).
 
 ## Primeiros passos
 

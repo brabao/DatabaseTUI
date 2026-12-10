@@ -12,6 +12,7 @@ Commands (run without one to open the TUI):
   describe      Show a table's columns, keys and indexes
   query         Run one SQL statement
   mcp           Serve these operations to MCP clients (Claude, Codex, Grok, ...)
+  update        Install the latest release over this copy (--check: only check)
   help <cmd>    Show a command's options (same as <cmd> --help)
 
 Access rules (query):

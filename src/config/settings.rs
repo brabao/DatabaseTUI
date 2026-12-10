@@ -573,6 +573,9 @@ pub struct Settings {
     /// bad value warns and keeps its default instead of discarding the file).
     #[serde(skip)]
     pub ai: AiSettings,
+    /// What the TUI does about new releases (`updates`: `auto`, `notify`
+    /// or `off`).
+    pub updates: crate::update::Mode,
 }
 
 impl Default for Settings {
@@ -594,6 +597,7 @@ impl Default for Settings {
             color_mode: ColorMode::default(),
             keys: KeySettings::default(),
             ai: AiSettings::default(),
+            updates: crate::update::Mode::default(),
         }
     }
 }
@@ -823,6 +827,35 @@ mod tests {
         assert_eq!(warn, None);
         assert_eq!(s.keymap, Keymap::Vim);
         assert_eq!(s.keys.not_tables, vec!["keys".to_string()]);
+    }
+
+    #[test]
+    fn updates_are_automatic_unless_the_file_says_otherwise() {
+        use crate::update::Mode;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert_eq!(Settings::load(&path).0.updates, Mode::Auto);
+        for (text, mode) in [
+            ("notify", Mode::Notify),
+            ("off", Mode::Off),
+            ("auto", Mode::Auto),
+        ] {
+            std::fs::write(&path, format!("updates = \"{text}\"\n")).unwrap();
+            assert_eq!(
+                Settings::load(&path),
+                (
+                    Settings {
+                        updates: mode,
+                        ..Settings::default()
+                    },
+                    None
+                )
+            );
+        }
+        std::fs::write(&path, "updates = \"never\"\n").unwrap();
+        let (s, warn) = Settings::load(&path);
+        assert_eq!(s.updates, Mode::Auto);
+        assert!(warn.is_some());
     }
 
     #[test]

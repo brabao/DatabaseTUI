@@ -6649,3 +6649,40 @@ fn help_closes_on_the_remapped_help_key() {
     t.plain(KeyCode::Char('~'));
     assert!(!t.screen().contains(tr(Msg::HelpGlobal)));
 }
+
+#[test]
+fn update_notice_stays_on_the_right_until_restart() {
+    use databasetui::update::{Outcome, Reason};
+    let mut t = TestApp::new();
+    let v = semver::Version::new(9, 1, 0);
+    t.send(AppEvent::Update(Outcome::Installed {
+        version: v.clone(),
+        path: PathBuf::from("/home/u/.local/bin/databasetui"),
+    }));
+    let msg = trf(Msg::UpdateInstalled, &[("v", &v)]);
+    assert_eq!(
+        t.app.status_message(),
+        Some((msg.as_str(), MessageLevel::Info))
+    );
+    let tail = trf(Msg::UpdateTailInstalled, &[("v", &v)]);
+    let s = t.screen();
+    let status_line = s.lines().last().unwrap_or_default();
+    assert!(status_line.contains(&msg), "{status_line}");
+    assert!(status_line.contains(&tail), "{status_line}");
+    // A key clears the message; the mark stays.
+    t.plain(KeyCode::Char('x'));
+    assert!(t.app.status_message().is_none());
+    let s = t.screen();
+    assert!(s.lines().last().unwrap_or_default().contains(&tail));
+
+    let mut t = TestApp::new();
+    t.send(AppEvent::Update(Outcome::Available {
+        version: v.clone(),
+        reason: Reason::Cargo,
+    }));
+    let (m, _) = t.app.status_message().unwrap();
+    assert!(m.contains("cargo install --locked --git"), "{m}");
+    let s = t.screen();
+    let tail = trf(Msg::UpdateTailAvailable, &[("v", &v)]);
+    assert!(s.lines().last().unwrap_or_default().contains(&tail));
+}

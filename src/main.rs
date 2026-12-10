@@ -157,6 +157,13 @@ fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         Ok(Cli::Command(cmd)) => Some(cmd),
+        Ok(Cli::Update { check_only }) => {
+            std::process::exit(databasetui::update::command::run(check_only));
+        }
+        Ok(Cli::UpdateHelp) => {
+            print!("{}", databasetui::update::command::HELP);
+            return Ok(());
+        }
         Err(msg) => {
             eprintln!("{msg}");
             std::process::exit(2);
@@ -190,6 +197,8 @@ fn main() -> anyhow::Result<()> {
         env_language().as_deref(),
     ));
     let mouse = settings.mouse;
+    let updates = settings.updates;
+    let data_dir = paths.data_dir.clone();
     let rt = tokio::runtime::Runtime::new().context("starting the async runtime")?;
     let (tx, rx) = mpsc::channel();
     let secrets = Secrets::new(Arc::new(KeyringStore::new()));
@@ -209,6 +218,12 @@ fn main() -> anyhow::Result<()> {
     if let Some(msg) = settings_error {
         app.warn(Settings::warning(&msg));
     }
+    // New releases: checked in the background, told through the event loop.
+    let update_tx = tx.clone();
+    let _update_task =
+        databasetui::update::spawn_background(rt.handle(), updates, data_dir, move |outcome| {
+            let _ = update_tx.send(AppEvent::Update(outcome));
+        });
     for warning in settings_warnings {
         app.warn(warning);
     }

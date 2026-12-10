@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Automatic updates: the TUI checks GitHub for a new release a few seconds after it opens
+  and every six hours while open (at most once an hour across copies), downloads it in the
+  background, checks it like `install.sh` does (SHA-256 against the release's `SHA256SUMS`,
+  only the expected files in the archive, the new binary must run and report its version)
+  and puts it in place of the running binary, in the same folder. The status bar then says
+  to restart, and a `↑ X.Y.Z · restart` mark stays on its right side. Copies installed with
+  `cargo install` and folders that cannot be written only get a notice with what to run;
+  development builds never check, nor do the CLI commands and the MCP server.
+- `databasetui update` installs the latest release right away; `--check` only says whether
+  there is one.
+- `updates` in `config.toml`: `"auto"` (default), `"notify"` (only tell) or `"off"`.
+
 ### Changed
 
 - Site: the landing page presents the three ways to use databasetui. The opening cycles

@@ -170,9 +170,23 @@ impl App {
     /// The agent's open transaction on the active tab, with the keys that
     /// end it; empty when there is none.
     pub fn status_tail(&self) -> Line<'static> {
-        let Some(n) = self.ai_transaction() else {
-            return Line::default();
-        };
+        let mut spans = Vec::new();
+        if let Some(tx) = self.ai_transaction_tail() {
+            spans.push(tx);
+        }
+        if let Some(update) = self.update_tail() {
+            if !spans.is_empty() {
+                spans.push(Span::raw(GAP));
+            }
+            spans.push(update);
+        }
+        Line::from(spans)
+    }
+
+    /// The agent's open transaction, if any, with the Commit and Rollback
+    /// keys.
+    fn ai_transaction_tail(&self) -> Option<Span<'static>> {
+        let n = self.ai_transaction()?;
         let open = if n == 1 {
             tr(Msg::AiTxOpenOne).to_string()
         } else {
@@ -185,6 +199,47 @@ impl App {
                 text.push_str(&format!("{k} {}", tr(a.title())));
             }
         }
-        Line::styled(text, Style::default().fg(self.theme.warning))
+        Some(Span::styled(text, Style::default().fg(self.theme.warning)))
+    }
+
+    /// The release a background check installed (restart to use it) or
+    /// found, until the restart.
+    fn update_tail(&self) -> Option<Span<'static>> {
+        use crate::update::Outcome;
+        let th = &self.theme;
+        match self.update.as_ref()? {
+            Outcome::Installed { version, .. } => Some(Span::styled(
+                trf(Msg::UpdateTailInstalled, &[("v", version)]),
+                Style::default().fg(th.ok),
+            )),
+            Outcome::Available { version, .. } => Some(Span::styled(
+                trf(Msg::UpdateTailAvailable, &[("v", version)]),
+                Style::default().fg(th.accent),
+            )),
+            Outcome::UpToDate(_) => None,
+        }
+    }
+
+    /// Tells what a background update check did: a status-bar message now,
+    /// and a mark on the right side until the restart.
+    pub(super) fn on_update(&mut self, outcome: crate::update::Outcome) {
+        use crate::update::{Outcome, Reason, REPO_URL};
+        let msg = match &outcome {
+            Outcome::UpToDate(_) => return,
+            Outcome::Installed { version, .. } => trf(Msg::UpdateInstalled, &[("v", version)]),
+            Outcome::Available { version, reason } => match reason {
+                Reason::NotAsked => trf(Msg::UpdateAvailable, &[("v", version)]),
+                Reason::Cargo => trf(
+                    Msg::UpdateAvailableCargo,
+                    &[("v", version), ("url", &REPO_URL)],
+                ),
+                Reason::ReadOnly(dir) => trf(
+                    Msg::UpdateAvailableReadOnly,
+                    &[("v", version), ("dir", &dir.display())],
+                ),
+            },
+        };
+        self.append_status(msg, MessageLevel::Info);
+        self.update = Some(outcome);
     }
 }

@@ -94,6 +94,9 @@ pub enum AppEvent {
     /// The AI key could not be saved in the keyring (why); it is kept in
     /// memory.
     AiKeyNotSaved(crate::secrets::SecretError),
+    /// A background update check installed a new release, or found one it
+    /// did not install.
+    Update(crate::update::Outcome),
     /// Periodic wake-up when nothing else happened.
     Tick,
 }

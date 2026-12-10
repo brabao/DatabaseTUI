@@ -25,6 +25,13 @@ pub enum Cli {
     CommandHelp(CommandName),
     /// Run a CLI command.
     Command(Command),
+    /// Install the latest release (`update`); only check with `--check`.
+    Update {
+        /// `--check`: only say whether a newer release exists.
+        check_only: bool,
+    },
+    /// Print the usage of `update` and exit.
+    UpdateHelp,
 }
 
 /// The CLI mode's commands.
@@ -246,9 +253,11 @@ where
     match first.as_str() {
         "--version" | "-V" => return only(Cli::Version),
         "--help" | "-h" => return only(Cli::Help),
+        "update" => return parse_update(&args[1..]),
         "help" => {
             return match args.get(1) {
                 None => Ok(Cli::Help),
+                Some(name) if name == "update" && args.len() == 2 => Ok(Cli::UpdateHelp),
                 Some(name) => match CommandName::parse(name) {
                     Some(c) if args.len() == 2 => Ok(Cli::CommandHelp(c)),
                     Some(_) => Err(usage(None, &format!("unexpected argument '{}'", args[2]))),
@@ -273,6 +282,28 @@ where
         Ok(None) => Ok(Cli::CommandHelp(name)),
         Err(msg) => Err(usage(Some(name), &msg)),
     }
+}
+
+/// The arguments of `update`.
+fn parse_update(args: &[String]) -> Result<Cli, String> {
+    let mut check_only = false;
+    for arg in args {
+        match arg.as_str() {
+            "--check" => check_only = true,
+            "-h" | "--help" => return Ok(Cli::UpdateHelp),
+            other => {
+                let msg = if is_option(other) {
+                    format!("unknown option '{other}'")
+                } else {
+                    format!("unexpected argument '{other}'")
+                };
+                return Err(format!(
+                    "databasetui: {msg}\nTry 'databasetui update --help'."
+                ));
+            }
+        }
+    }
+    Ok(Cli::Update { check_only })
 }
 
 /// The usage error text: the message and where to read more.
@@ -887,5 +918,19 @@ mod tests {
         assert_eq!(p(&["-V"]), Cli::Version);
         assert_eq!(p(&["--help"]), Cli::Help);
         assert!(err(&["help", "nope"]).contains("unknown command 'nope'"));
+    }
+
+    #[test]
+    fn update_forms() {
+        let p = |a: &[&str]| parse(a.iter().copied()).unwrap();
+        assert_eq!(p(&["update"]), Cli::Update { check_only: false });
+        assert_eq!(p(&["update", "--check"]), Cli::Update { check_only: true });
+        assert_eq!(p(&["update", "--help"]), Cli::UpdateHelp);
+        assert_eq!(p(&["update", "-h"]), Cli::UpdateHelp);
+        assert_eq!(p(&["help", "update"]), Cli::UpdateHelp);
+        let e = err(&["update", "--force"]);
+        assert!(e.contains("unknown option '--force'"), "{e}");
+        assert!(e.contains("databasetui update --help"), "{e}");
+        assert!(err(&["update", "now"]).contains("unexpected argument 'now'"));
     }
 }
