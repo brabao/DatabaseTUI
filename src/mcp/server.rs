@@ -20,10 +20,10 @@ use super::reply;
 use super::sessions::Sessions;
 use super::tools::{self, Call, Conn, Policy};
 use crate::cli::exec::{history_entry, load_store, record, resolve_secret};
-use crate::config::connections::ConnectionConfig;
+use crate::config::connections::{group_key, ConnectionConfig};
 use crate::headless::password;
 use crate::headless::run::{self, QueryOutcome};
-use crate::headless::target::{find_saved, Target};
+use crate::headless::target::{check_group, find_saved, Target};
 use crate::headless::{CliError, ErrorCode};
 use crate::output::RunSource;
 use crate::paths::AppPaths;
@@ -37,6 +37,11 @@ pub struct Server {
     pub paths: AppPaths,
     /// `--connections`, as connection ids (empty: every connection).
     pub only: Vec<String>,
+    /// `--group`, as group keys (empty: every group). Applied to the file
+    /// as it is at each call.
+    pub groups: Vec<String>,
+    /// The display names of `--group`'s groups, for the instructions.
+    pub group_names: Vec<String>,
     /// `--timeout`.
     pub timeout: Duration,
     /// The read-only sessions.
@@ -63,6 +68,19 @@ fn explain(e: CliError, target: &Target, peers: &[ConnectionConfig]) -> CliError
     }
 }
 
+/// The hints of a failed connection lookup, for an agent: it passes
+/// `group` and calls `list_connections`, it has no command line.
+fn lookup_hint(e: CliError) -> CliError {
+    let hint = match e.code {
+        ErrorCode::Usage => "Pass group, or the id from list_connections.",
+        ErrorCode::Connection if e.message.starts_with("No connection group") => {
+            "Call list_connections without group to see the groups."
+        }
+        _ => "Call list_connections to see the connections this server can use.",
+    };
+    e.with_hint(hint)
+}
+
 impl Server {
     fn visible(&self) -> Result<Visible, CliError> {
         let store = load_store(&self.paths)?;
@@ -70,6 +88,7 @@ impl Server {
             .connections
             .into_iter()
             .filter(|c| self.only.is_empty() || self.only.contains(&c.id))
+            .filter(|c| self.groups.is_empty() || self.groups.iter().any(|g| c.in_group(g)))
             .collect();
         Ok(Visible { connections })
     }
@@ -78,7 +97,9 @@ impl Server {
     /// find it.
     fn target(&self, v: &Visible, conn: &Conn) -> Result<Target, CliError> {
         let target = Target {
-            cfg: find_saved(&v.connections, &conn.connection, None)?.clone(),
+            cfg: find_saved(&v.connections, &conn.connection, conn.group.as_deref())
+                .map_err(lookup_hint)?
+                .clone(),
             ad_hoc: false,
         };
         resolve_secret(&target, &v.connections, &self.sessions.ctx().secrets)
@@ -97,7 +118,20 @@ impl Server {
         let deadline = Instant::now() + self.timeout;
         let v = self.visible()?;
         match call {
-            Call::ListConnections => Ok(reply::connections(&v.connections, &self.policy)),
+            Call::ListConnections { group } => {
+                let shown: Vec<ConnectionConfig> = match group {
+                    None => v.connections,
+                    Some(g) => {
+                        check_group(&v.connections, &g).map_err(lookup_hint)?;
+                        let key = group_key(&g);
+                        v.connections
+                            .into_iter()
+                            .filter(|c| c.in_group(&key))
+                            .collect()
+                    }
+                };
+                Ok(reply::connections(&shown, &self.policy))
+            }
             Call::ListSchemas { conn } => {
                 let t = self.target(&v, &conn)?;
                 let s = self
@@ -281,7 +315,7 @@ impl ServerHandler for Server {
                 "databasetui",
                 env!("CARGO_PKG_VERSION"),
             ))
-            .with_instructions(tools::instructions(&self.policy))
+            .with_instructions(tools::instructions(&self.policy, &self.group_names))
     }
 
     async fn list_tools(

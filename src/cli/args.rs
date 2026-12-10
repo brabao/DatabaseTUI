@@ -158,6 +158,9 @@ pub struct McpArgs {
     pub allow_production: bool,
     /// `--connections`: the only connections the server sees (empty: all).
     pub connections: Vec<String>,
+    /// `--group`: the only groups whose connections the server sees
+    /// (empty: all).
+    pub groups: Vec<String>,
     /// `--max-rows`: the highest `limit` a call may ask for.
     pub max_rows: usize,
     /// `--timeout`: the limit of each call, connecting included.
@@ -530,6 +533,23 @@ fn parse_command(name: CommandName, args: &[String]) -> Result<Option<Command>, 
                 names
             }
         };
+        let groups = match val("--group") {
+            None => Vec::new(),
+            Some(list) => {
+                let names: Vec<String> = list
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                if names.is_empty() {
+                    return Err(format!(
+                        "invalid --group '{list}' (groups, comma-separated)"
+                    ));
+                }
+                names
+            }
+        };
         let max_rows = match val("--max-rows") {
             None => DEFAULT_MAX_ROWS,
             Some(m) => match m.parse::<usize>() {
@@ -541,6 +561,7 @@ fn parse_command(name: CommandName, args: &[String]) -> Result<Option<Command>, 
             write,
             allow_production,
             connections,
+            groups,
             max_rows,
             timeout,
         })));
@@ -869,10 +890,20 @@ mod tests {
                 write: false,
                 allow_production: false,
                 connections: vec![],
+                groups: vec![],
                 max_rows: 1000,
                 timeout: Duration::from_secs(30),
             })
         );
+    }
+
+    #[test]
+    fn mcp_groups() {
+        match cmd(&["mcp", "--group", "Vebi, Gestcom"]) {
+            Command::Mcp(a) => assert_eq!(a.groups, ["Vebi", "Gestcom"]),
+            other => panic!("{other:?}"),
+        }
+        assert!(err(&["mcp", "--group", ","]).contains("invalid --group"));
     }
 
     #[test]
@@ -893,6 +924,7 @@ mod tests {
                 write: true,
                 allow_production: true,
                 connections: vec!["a".into(), "b".into(), "c".into()],
+                groups: vec![],
                 max_rows: 50,
                 timeout: Duration::from_secs(5),
             })

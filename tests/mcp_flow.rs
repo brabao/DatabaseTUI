@@ -38,6 +38,45 @@ impl Home {
         Home { dir }
     }
 
+    /// A home with `Produção` in group Gestcom (`gestcom.db`) and in
+    /// group Vebi (`vebi.db`, which alone has a table `vebi_only`), and
+    /// `demo` without a group.
+    fn grouped() -> Home {
+        let h = Home::new();
+        let g = h.db("gestcom");
+        let v = h.db("vebi");
+        make_db(&g);
+        make_db(&v);
+        block(async {
+            let mut c = SqliteConnectOptions::new()
+                .filename(&v)
+                .connect()
+                .await
+                .unwrap();
+            sqlx::query("create table vebi_only (x integer)")
+                .execute(&mut c)
+                .await
+                .unwrap();
+            c.close().await.unwrap();
+        });
+        h.write_groups("Gestcom", "Vebi");
+        h
+    }
+
+    /// Rewrites the connections of [`Home::grouped`] with these groups for
+    /// `gestcom.db` and `vebi.db`.
+    fn write_groups(&self, g: &str, v: &str) {
+        let toml = format!(
+            "[[connection]]\nid = \"g1\"\nname = \"Produção\"\ngroup = \"{g}\"\nkind = \"sqlite\"\npath = {:?}\n\n\
+             [[connection]]\nid = \"v1\"\nname = \"Produção\"\ngroup = \"{v}\"\nkind = \"sqlite\"\npath = {:?}\n\n\
+             [[connection]]\nid = \"d1\"\nname = \"demo\"\nkind = \"sqlite\"\npath = {:?}\n",
+            self.db("gestcom").display().to_string(),
+            self.db("vebi").display().to_string(),
+            self.db("demo").display().to_string(),
+        );
+        std::fs::write(self.home().join("config").join("connections.toml"), toml).unwrap();
+    }
+
     fn home(&self) -> PathBuf {
         self.dir.path().join("home")
     }
@@ -551,4 +590,138 @@ fn missing_password_names_the_variable() {
     let hint = e["hint"].as_str().unwrap();
     assert!(hint.contains("DATABASETUI_PASSWORD_VENDAS_PROD"), "{hint}");
     assert!(!hint.contains("--password-stdin"), "{hint}");
+}
+
+fn names_and_groups(r: &Value) -> Vec<(String, Value)> {
+    ok(r)["connections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["name"].as_str().unwrap().to_owned(), c["group"].clone()))
+        .collect()
+}
+
+fn has_vebi_only(r: &Value) -> bool {
+    ok(r)["tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["name"] == "vebi_only")
+}
+
+#[test]
+fn group_restricts_the_server() {
+    let h = Home::grouped();
+    let mut m = Mcp::legacy(&h, &["--group", "vebi"]);
+    let r = m.call("list_connections", json!({}));
+    assert_eq!(
+        names_and_groups(&r),
+        [("Produção".to_owned(), json!("Vebi"))]
+    );
+    // The name Gestcom also has resolves inside the restriction.
+    let r = m.call("list_tables", json!({"connection": "Produção"}));
+    assert!(has_vebi_only(&r), "{r}");
+    // Outside the group is the same as not existing, and names nothing.
+    let r = m.call("query", json!({"connection": "demo", "sql": "select 1"}));
+    let e = tool_err(&r);
+    assert_eq!(e["code"], "connection", "{r}");
+    assert_eq!(e["message"], "No saved connection named 'demo'.", "{r}");
+    let r = m.call("list_connections", json!({"group": "Gestcom"}));
+    let e = tool_err(&r);
+    assert_eq!(e["message"], "No connection group named 'Gestcom'.", "{r}");
+    let r = m.call(
+        "list_tables",
+        json!({"connection": "Produção", "group": "Gestcom"}),
+    );
+    assert_eq!(
+        tool_err(&r)["message"],
+        "No connection group named 'Gestcom'.",
+        "{r}"
+    );
+    assert!(!r.to_string().contains("g1"), "{r}");
+}
+
+#[test]
+fn group_restriction_follows_the_file() {
+    let h = Home::grouped();
+    let mut m = Mcp::legacy(&h, &["--group", "Vebi"]);
+    let r = m.call("list_connections", json!({}));
+    assert_eq!(names_and_groups(&r).len(), 1);
+    h.write_groups("Gestcom", "Gestcom");
+    let r = m.call("list_connections", json!({}));
+    assert!(names_and_groups(&r).is_empty(), "{r}");
+}
+
+#[test]
+fn group_parameter_disambiguates() {
+    let h = Home::grouped();
+    let mut m = Mcp::legacy(&h, &[]);
+    let r = m.call(
+        "list_tables",
+        json!({"connection": "Produção", "group": "vebi"}),
+    );
+    assert!(has_vebi_only(&r), "{r}");
+    let r = m.call(
+        "list_tables",
+        json!({"connection": "produção", "group": "GESTCOM"}),
+    );
+    assert!(!has_vebi_only(&r), "{r}");
+    let r = m.call("list_tables", json!({"connection": "Produção"}));
+    let e = tool_err(&r);
+    assert_eq!(e["code"], "usage", "{r}");
+    assert!(e["hint"].as_str().unwrap().contains("group"), "{r}");
+    assert!(!e["hint"].as_str().unwrap().contains("--group"), "{r}");
+    let r = m.call("list_connections", json!({"group": "gestcom"}));
+    assert_eq!(
+        names_and_groups(&r),
+        [("Produção".to_owned(), json!("Gestcom"))]
+    );
+    let r = m.call("list_connections", json!({}));
+    let all = names_and_groups(&r);
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[2], ("demo".to_owned(), Value::Null));
+    let r = m.call("list_connections", json!({"group": "Nada"}));
+    assert_eq!(
+        tool_err(&r)["message"],
+        "No connection group named 'Nada'.",
+        "{r}"
+    );
+}
+
+#[test]
+fn unknown_group_at_startup_exits_2() {
+    let h = Home::grouped();
+    let o = h.command(&["--group", "Vebbi"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("--group: no connection group named 'Vebbi'"),
+        "{err}"
+    );
+}
+
+#[test]
+fn connections_are_looked_up_inside_the_groups() {
+    let h = Home::grouped();
+    let mut m = Mcp::legacy(&h, &["--group", "Vebi", "--connections", "Produção"]);
+    let r = m.call("list_connections", json!({}));
+    assert_eq!(
+        names_and_groups(&r),
+        [("Produção".to_owned(), json!("Vebi"))]
+    );
+    let r = m.call("list_tables", json!({"connection": "Produção"}));
+    assert!(has_vebi_only(&r), "{r}");
+}
+
+#[test]
+fn instructions_name_the_groups() {
+    let h = Home::grouped();
+    let mut m = Mcp::modern(&h, &["--group", "vebi"]);
+    let r = m.request("server/discover", json!({}));
+    let i = r["result"]["instructions"].as_str().unwrap();
+    assert!(
+        i.contains("This server sees only the connections of group Vebi."),
+        "{i}"
+    );
+    assert!(!i.contains("Gestcom"), "{i}");
 }

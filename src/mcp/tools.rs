@@ -27,13 +27,18 @@ pub struct Conn {
     pub connection: String,
     /// A database other than the connection's own.
     pub database: Option<String>,
+    /// The group to look the connection up in.
+    pub group: Option<String>,
 }
 
 /// A parsed tool call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Call {
     /// `list_connections`
-    ListConnections,
+    ListConnections {
+        /// Only the connections of this group.
+        group: Option<String>,
+    },
     /// `list_schemas`
     ListSchemas {
         /// The connection.
@@ -77,6 +82,9 @@ pub enum Call {
 
 const CONNECTION: &str =
     "Name (any case) or id of a saved connection, as list_connections shows it.";
+const GROUP: &str = "Group (company or client folder) of the connection, as list_connections \
+                     shows it; give it when the user names one, or when two connections share \
+                     a name.";
 const DATABASE: &str =
     "A database other than the connection's own (optional; MySQL/MariaDB call it a schema too).";
 
@@ -123,20 +131,24 @@ fn read_only() -> ToolAnnotations {
 /// The tools of a server started with `p`, in a fixed order.
 pub fn tools(p: &Policy) -> Vec<Tool> {
     let conn = ("connection", string(CONNECTION));
+    let group = ("group", string(GROUP));
     let db = ("database", string(DATABASE));
     let mut out = vec![
         Tool::new(
             "list_connections",
-            "List the saved connections this server can use: name, engine, target, database, \
-             whether it is a production connection, and \"access\": \"read\" or \"write\" (what \
-             this server allows on it). Start here. Never shows a password.",
-            schema(&[], &[]),
+            "List the saved connections this server can use: name, group, engine, target, \
+             database, whether it is a production connection, and \"access\": \"read\" or \
+             \"write\" (what this server allows on it). Start here. Never shows a password.",
+            schema(
+                &[("group", string("Only the connections of this group."))],
+                &[],
+            ),
         )
         .annotate(read_only()),
         Tool::new(
             "list_schemas",
             "List the schemas of a connection (the databases, on MySQL and MariaDB).",
-            schema(&[conn.clone(), db.clone()], &["connection"]),
+            schema(&[conn.clone(), group.clone(), db.clone()], &["connection"]),
         )
         .annotate(read_only()),
         Tool::new(
@@ -145,6 +157,7 @@ pub fn tools(p: &Policy) -> Vec<Tool> {
             schema(
                 &[
                     conn.clone(),
+                    group.clone(),
                     (
                         "schema",
                         string("Schema name (optional; default: the connection's default schema, such as public or main)."),
@@ -162,6 +175,7 @@ pub fn tools(p: &Policy) -> Vec<Tool> {
             schema(
                 &[
                     conn.clone(),
+                    group.clone(),
                     ("table", string("Table or view name; schema.table also works.")),
                     ("schema", string("Schema name (optional).")),
                     db.clone(),
@@ -178,6 +192,7 @@ pub fn tools(p: &Policy) -> Vec<Tool> {
             schema(
                 &[
                     conn.clone(),
+                    group.clone(),
                     ("sql", string("Exactly one SQL statement, in the connection's dialect.")),
                     db.clone(),
                     ("limit", limit(p.max_rows)),
@@ -206,6 +221,7 @@ pub fn tools(p: &Policy) -> Vec<Tool> {
                 schema(
                     &[
                         conn,
+                        group,
                         ("sql", string("Exactly one SQL statement, in the connection's dialect.")),
                         db,
                         ("limit", limit(p.max_rows)),
@@ -226,7 +242,9 @@ pub fn tools(p: &Policy) -> Vec<Tool> {
 }
 
 /// The server's instructions to the agent.
-pub fn instructions(p: &Policy) -> String {
+/// `groups`: the display names of the groups the server is restricted to
+/// (empty: every connection).
+pub fn instructions(p: &Policy, groups: &[String]) -> String {
     let access = match (p.write, p.allow_production) {
         (false, _) => {
             "This server is read-only: query runs reads only, and there is no execute tool."
@@ -240,8 +258,18 @@ pub fn instructions(p: &Policy) -> String {
                          are refused."
             .to_owned(),
     };
+    let scope = match groups {
+        [] => String::new(),
+        [one] => format!(" This server sees only the connections of group {one}."),
+        many => format!(
+            " This server sees only the connections of groups {}.",
+            many.join(", ")
+        ),
+    };
     format!(
-        "SQL databases, through the user's saved connections. Start with list_connections; \
+        "SQL databases, through the user's saved connections. Connections are organized in \
+         groups (usually a company or client): when the user names a group, pass it as group.\
+         {scope} Start with list_connections; \
          explore with list_schemas, list_tables and describe_table before writing SQL. One \
          statement per call, each in its own transaction. {access} Select only the columns you \
          need and keep limit small (default {DEFAULT_LIMIT}). Errors come back as \
@@ -257,12 +285,12 @@ pub fn parse(name: &str, args: Option<&Map<String, Json>>, p: &Policy) -> Result
         map: args.unwrap_or(&empty),
     };
     let allowed: &[&str] = match name {
-        "list_connections" => &[],
-        "list_schemas" => &["connection", "database"],
-        "list_tables" => &["connection", "schema", "database"],
-        "describe_table" => &["connection", "table", "schema", "database"],
-        "query" => &["connection", "sql", "database", "limit"],
-        "execute" if p.write => &["connection", "sql", "database", "limit"],
+        "list_connections" => &["group"],
+        "list_schemas" => &["connection", "group", "database"],
+        "list_tables" => &["connection", "group", "schema", "database"],
+        "describe_table" => &["connection", "group", "table", "schema", "database"],
+        "query" => &["connection", "group", "sql", "database", "limit"],
+        "execute" if p.write => &["connection", "group", "sql", "database", "limit"],
         _ => return Err(format!("unknown tool '{name}'")),
     };
     if let Some(extra) = a.map.keys().find(|k| !allowed.contains(&k.as_str())) {
@@ -272,10 +300,13 @@ pub fn parse(name: &str, args: Option<&Map<String, Json>>, p: &Policy) -> Result
         Ok(Conn {
             connection: a.required("connection")?,
             database: a.optional("database")?,
+            group: a.optional("group")?,
         })
     };
     Ok(match name {
-        "list_connections" => Call::ListConnections,
+        "list_connections" => Call::ListConnections {
+            group: a.optional("group")?,
+        },
         "list_schemas" => Call::ListSchemas { conn: conn()? },
         "list_tables" => Call::ListTables {
             conn: conn()?,
@@ -398,7 +429,8 @@ mod tests {
             Call::Query {
                 conn: Conn {
                     connection: "sales".into(),
-                    database: None
+                    database: None,
+                    group: None,
                 },
                 sql: "select 1".into(),
                 limit: 200,
@@ -417,7 +449,8 @@ mod tests {
             Call::Describe {
                 conn: Conn {
                     connection: "s".into(),
-                    database: Some("d".into())
+                    database: Some("d".into()),
+                    group: None,
                 },
                 table: "t".into(),
                 schema: Some("public".into()),
@@ -425,8 +458,47 @@ mod tests {
         );
         assert_eq!(
             parse("list_connections", None, &p).unwrap(),
-            Call::ListConnections
+            Call::ListConnections { group: None }
         );
+    }
+
+    #[test]
+    fn parse_group() {
+        let p = policy(false, false);
+        assert_eq!(
+            parse(
+                "list_connections",
+                Some(&args(json!({"group": "Vebi"}))),
+                &p
+            )
+            .unwrap(),
+            Call::ListConnections {
+                group: Some("Vebi".into())
+            }
+        );
+        for (tool, extra) in [
+            ("list_schemas", json!({})),
+            ("list_tables", json!({})),
+            ("describe_table", json!({"table": "t"})),
+            ("query", json!({"sql": "select 1"})),
+        ] {
+            let mut a = args(json!({"connection": "Produção", "group": "Gestcom"}));
+            a.extend(args(extra));
+            let call = parse(tool, Some(&a), &p).unwrap();
+            let conn = match call {
+                Call::ListSchemas { conn }
+                | Call::ListTables { conn, .. }
+                | Call::Describe { conn, .. }
+                | Call::Query { conn, .. }
+                | Call::Execute { conn, .. } => conn,
+                Call::ListConnections { .. } => unreachable!(),
+            };
+            assert_eq!(conn.group.as_deref(), Some("Gestcom"), "{tool}");
+        }
+        for t in tools(&policy(true, false)) {
+            let props = t.input_schema.get("properties").unwrap();
+            assert!(props.get("group").is_some(), "{}", t.name);
+        }
     }
 
     #[test]
@@ -477,13 +549,27 @@ mod tests {
     }
 
     #[test]
+    fn instructions_speak_of_groups() {
+        let all = instructions(&policy(false, false), &[]);
+        assert!(all.contains("pass it as group"), "{all}");
+        assert!(!all.contains("sees only"), "{all}");
+        let one = instructions(&policy(false, false), &["Vebi".into()]);
+        assert!(
+            one.contains("This server sees only the connections of group Vebi."),
+            "{one}"
+        );
+        let two = instructions(&policy(false, false), &["Gestcom".into(), "Vebi".into()]);
+        assert!(two.contains("groups Gestcom, Vebi."), "{two}");
+    }
+
+    #[test]
     fn instructions_say_the_policy() {
-        let ro = instructions(&policy(false, false));
+        let ro = instructions(&policy(false, false), &[]);
         assert!(ro.contains("read-only"), "{ro}");
         assert!(ro.contains("list_connections"), "{ro}");
-        let w = instructions(&policy(true, false));
+        let w = instructions(&policy(true, false), &[]);
         assert!(w.contains("production connections are read-only"), "{w}");
-        let wp = instructions(&policy(true, true));
+        let wp = instructions(&policy(true, true), &[]);
         assert!(wp.contains("destructive"), "{wp}");
     }
 }
