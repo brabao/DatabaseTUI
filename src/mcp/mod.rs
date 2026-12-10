@@ -4,4 +4,5 @@
 
 pub mod access;
 pub mod reply;
+pub mod sessions;
 pub mod tools;
