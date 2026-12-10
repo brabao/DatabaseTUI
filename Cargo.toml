@@ -99,6 +99,10 @@ reqwest = { version = "0.12", default-features = false, features = [
 # Builds that `ClientConfig`; same version and provider as sqlx and russh use.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
+# The MCP server (`databasetui mcp`): the official SDK, which speaks both
+# protocol eras (the `initialize` handshake up to 2025-11-25 and the stateless
+# 2026-07-28 revision). No macros; no `chrono` (RUSTSEC-2026-0543).
+rmcp = { version = "3.13", default-features = false, features = ["server", "transport-io"] }
 
 # OS keyring (`secrets::KeyringStore`): the keyring-core API plus one native
 # backend per platform. Other platforms keep passwords in memory only.
