@@ -27,6 +27,19 @@ class Pure(unittest.TestCase):
     def test_fill_replaces_captures(self):
         self.assertEqual(mcp_agent.fill("{{a}} and {{b}}", {"a": "x", "b": 2}), "x and 2")
 
+    def test_fill_shows_whole_floats_without_decimals(self):
+        self.assertEqual(mcp_agent.fill("{{a}} and {{b}}", {"a": 5670.0, "b": 5661.12}), "5670 and 5661.12")
+
+    def test_wrap_breaks_long_sql_at_spaces(self):
+        sql = "select c.name from orders o join customers c on c.id = o.customer_id"
+        lines = mcp_agent.wrap(sql, 30)
+        self.assertEqual(" ".join(lines), sql)
+        self.assertTrue(all(len(line) <= 30 for line in lines), lines)
+        self.assertGreater(len(lines), 1)
+
+    def test_wrap_keeps_a_word_longer_than_the_width_whole(self):
+        self.assertEqual(mcp_agent.wrap("select averyveryverylongname", 10), ["select", "averyveryverylongname"])
+
     def test_fill_without_capture_fails(self):
         with self.assertRaises(KeyError):
             mcp_agent.fill("{{a}}", {})
@@ -109,7 +122,7 @@ class AgainstTheServer(unittest.TestCase):
         out = self.run_scenario(self._answers())
         self.assertIn("agent · databasetui mcp --write · 6 tools", out)
         self.assertIn("Zoë Müller 2", out)
-        self.assertIn("100.0", out)
+        self.assertIn("leads with 100 spent", out)
         note = self.note()
         self.assertEqual(note, "Priority shipping")
 
