@@ -39,3 +39,33 @@ fn unknown_option_exits_with_2() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("--nope"));
     assert!(out.stdout.is_empty());
 }
+
+#[test]
+fn help_lists_commands() {
+    let out = bin().arg("--help").output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    for want in [
+        "connections",
+        "schemas",
+        "tables",
+        "describe",
+        "query",
+        "--write",
+        "--allow-production",
+        "DATABASETUI_PASSWORD_",
+        "Exit codes",
+    ] {
+        assert!(text.contains(want), "missing {want}: {text}");
+    }
+}
+
+#[test]
+fn command_help_explains_options() {
+    let out = bin().args(["query", "--help"]).output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    for want in ["--limit", "--format", "--file", "--write", "Example"] {
+        assert!(text.contains(want), "missing {want}: {text}");
+    }
+}

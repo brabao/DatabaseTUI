@@ -1,0 +1,144 @@
+//! The help texts of the CLI mode, written for a person or an AI agent
+//! reading them once.
+
+use super::CommandName;
+
+/// The CLI part of `databasetui --help`.
+pub(super) const COMMANDS: &str = "\
+Commands (run without one to open the TUI):
+  connections   List the saved connections
+  schemas       List the schemas of a connection
+  tables        List the tables and views of a schema
+  describe      Show a table's columns, keys and indexes
+  query         Run one SQL statement
+  help <cmd>    Show a command's options (same as <cmd> --help)
+
+Access rules (query):
+  no flag                        read-only: queries only, enforced by the database too
+  --write                        also writes, on connections not marked production
+  --write --allow-production     also writes on production connections; destructive
+                                 statements (DROP, TRUNCATE, DELETE/UPDATE without WHERE)
+                                 are always refused on production
+
+Passwords (never on the command line), first found wins:
+  --password-stdin               first line of standard input
+  DATABASETUI_PASSWORD_<NAME>    <NAME>: connection name in upper case, every run of
+                                 other characters than A-Z and 0-9 as _ (\"Sales Prod\"
+                                 -> DATABASETUI_PASSWORD_SALES_PROD)
+  DATABASETUI_PASSWORD           for --url connections only
+  the OS keyring                 as the TUI saved it
+
+Output: aligned text on a terminal, JSON otherwise (when an agent or a pipe reads it);
+--format overrides. Errors in JSON go to standard output as {\"error\":{\"code\":...}}.
+
+Exit codes:
+  0 success   1 database, connection, SSH or password error   2 usage error
+  3 refused by the access rules   4 timed out   130 interrupted
+
+Examples:
+  databasetui connections
+  databasetui describe -c sales public.orders
+  databasetui query -c sales \"select id, total from orders order by id desc\" --limit 20
+";
+
+/// Options shared by the commands that connect.
+const CONNECTION_OPTIONS: &str = "\
+Connection:
+  -c, --connection <name>   saved connection, by name (any case) or id
+      --url <url>           ad-hoc connection instead: postgres://user@host:port/db,
+                            mysql://..., mariadb://..., sqlite:<path>; options
+                            ?sslmode=disable|prefer|require|verify-ca|verify-full.
+                            Counts as production unless --not-production. No password
+                            in the URL: use DATABASETUI_PASSWORD or --password-stdin
+      --not-production      the --url connection is not a production one
+  -d, --database <name>     a database other than the connection's own
+      --password-stdin      read the password from the first line of standard input
+      --timeout <seconds>   limit for connecting plus running (default 30)
+";
+
+/// The usage of one command.
+pub fn command_help(name: CommandName) -> String {
+    let (usage, about, specific, formats, example) = match name {
+        CommandName::Connections => (
+            "databasetui connections [-f <format>]",
+            "Lists the saved connections: name, id, engine, target, database, production,\n\
+             SSH and where the password comes from. Never shows a password.",
+            "",
+            "table, json, jsonl, csv, tsv, markdown",
+            "databasetui connections -f json",
+        ),
+        CommandName::Schemas => (
+            "databasetui schemas (-c <name> | --url <url>) [options]",
+            "Lists the schemas (the databases, on MySQL and MariaDB).",
+            "",
+            "table, json, jsonl, csv, tsv, markdown",
+            "databasetui schemas -c sales",
+        ),
+        CommandName::Tables => (
+            "databasetui tables (-c <name> | --url <url>) [schema] [options]",
+            "Lists the tables and views of a schema (default: the connection's default\n\
+             schema, such as public or main).",
+            "",
+            "table, json, jsonl, csv, tsv, markdown",
+            "databasetui tables -c sales public",
+        ),
+        CommandName::Describe => (
+            "databasetui describe (-c <name> | --url <url>) <table | schema.table> [options]",
+            "Shows a table's columns (type, nullable, default, primary key), its foreign\n\
+             keys in both directions and its indexes.",
+            "",
+            "table, json, jsonl, csv, tsv, markdown",
+            "databasetui describe -c sales public.orders -f json",
+        ),
+        CommandName::Query => (
+            "databasetui query (-c <name> | --url <url>) (<sql> | - | --file <path>) [options]",
+            "Runs exactly one SQL statement, in its own transaction: committed when it\n\
+             succeeds, rolled back on an error, a timeout or Ctrl+C. Read-only unless\n\
+             --write. Use - to read the SQL from standard input.",
+            "\
+Query:
+      --limit <rows>        at most this many rows (default 200, 0 for no limit); a cut
+                            result says so (\"truncated\": true in JSON)
+      --file <path>         read the SQL from a file
+      --write               allow statements that write (not on production)
+      --allow-production    with --write, allow writes on production connections;
+                            destructive statements stay refused there
+",
+            "table, json, jsonl, csv, tsv, markdown, sql, html",
+            "databasetui query -c sales \"select * from orders where id = 42\"\n  \
+             databasetui query -c sales --write \"update orders set status = 'paid' where id = 42\"",
+        ),
+    };
+    let mut out = format!("Usage: {usage}\n\n{about}\n\n");
+    if name != CommandName::Connections {
+        out.push_str(CONNECTION_OPTIONS);
+        out.push('\n');
+    }
+    out.push_str(specific);
+    if !specific.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "Output:\n  -f, --format <format>     {formats}\n                            (default: table on a terminal, json otherwise)\n\n"
+    ));
+    out.push_str(
+        "Exit codes: 0 success, 1 database or connection error, 2 usage error,\n\
+         3 refused by the access rules, 4 timed out, 130 interrupted.\n\n",
+    );
+    out.push_str(&format!("Example:\n  {example}\n"));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_command_has_help() {
+        for c in CommandName::ALL {
+            let text = command_help(c);
+            assert!(text.contains(c.as_str()), "{text}");
+            assert!(text.contains("Example"), "{text}");
+        }
+    }
+}

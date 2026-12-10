@@ -152,6 +152,14 @@ fn main() -> anyhow::Result<()> {
             println!("{}", databasetui::cli::help_text(paths.as_ref()));
             return Ok(());
         }
+        Ok(Cli::CommandHelp(name)) => {
+            print!("{}", databasetui::cli::command_help(name));
+            return Ok(());
+        }
+        Ok(Cli::Command(_)) => {
+            eprintln!("databasetui: not implemented");
+            std::process::exit(2);
+        }
         Err(msg) => {
             eprintln!("{msg}");
             std::process::exit(2);
