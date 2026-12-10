@@ -14,5 +14,5 @@ interrompe. A entrada mantém o tempo até a primeira página. `f` alterna o fil
 todas as entradas, a aba atual e a conexão da aba; o filtro por aba também encontra
 execuções de sessões anteriores de uma aba restaurada. `/` filtra as entradas carregadas
 por SQL, conexão ou erro, sem diferenciar maiúsculas nem acentos.
-Execuções do agente de IA aparecem marcadas `[IA]`, e as da
-[linha de comando](cli.md), `[CLI]`.
+Execuções do agente de IA aparecem marcadas `[IA]`, as da
+[linha de comando](cli.md), `[CLI]`, e as do [servidor MCP](mcp.md), `[MCP]`.

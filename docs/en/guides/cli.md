@@ -138,6 +138,10 @@ query with `databasetui query -c <name> "<sql>"`. It is read-only; do not use --
 unless I ask for a change.
 ```
 
+If the agent's app supports MCP, the [MCP server](mcp.md) is the stronger choice: there
+you set the permissions in the app's configuration, and writes are a tool of their own
+that the app asks you about.
+
 Keep in mind what the flags protect against: they stop writes by accident, not an agent
 that decides to pass `--write`. A password in an environment variable stays out of the
 command line, but an agent with a shell can still read the variable. For real isolation,

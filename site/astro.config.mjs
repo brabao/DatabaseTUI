@@ -38,6 +38,7 @@ const sidebar = [
     'output-history',
     'ai-agent',
     'cli',
+    'mcp',
     'vim-mode',
     'mouse',
   ]),

@@ -1,0 +1,139 @@
+---
+title: Servidor MCP para agentes de IA
+description: Sirva as suas conexões salvas ao Claude, Codex, ChatGPT, Grok e outros clientes MCP, só leitura a menos que você permita escrita.
+---
+
+O `databasetui mcp` serve as suas conexões salvas a agentes de IA pelo
+[Model Context Protocol](https://modelcontextprotocol.io). O app do agente (Claude Code,
+Claude Desktop, Codex, o app do ChatGPT para desktop, Grok CLI e outros) inicia o servidor
+e chama as ferramentas dele: listar as conexões, explorar schemas e tabelas e rodar SQL.
+Ele faz o que a [linha de comando](cli.md) faz, com três diferenças:
+
+- **Você fixa as permissões uma vez, na configuração do cliente.** O agente não consegue
+  ampliá-las: não há flag para ele passar.
+- **Escrita é uma ferramenta separada.** Os clientes pedem aprovação antes de rodar uma
+  ferramenta, então você pode liberar as leituras de vez e continuar aprovando cada escrita.
+- **As conexões ficam abertas entre as chamadas**, túneis SSH incluídos, e cada query não
+  paga a conexão.
+
+O servidor roda na sua máquina e conversa pela entrada e pela saída padrão; nada escuta na
+rede.
+
+## Como registrar
+
+Claude Code:
+
+```sh
+claude mcp add databasetui -- databasetui mcp
+```
+
+Codex, e o app do ChatGPT para desktop (que lê a configuração do Codex):
+
+```sh
+codex mcp add databasetui -- databasetui mcp
+```
+
+ou em `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.databasetui]
+command = "databasetui"
+args = ["mcp"]
+```
+
+Grok CLI:
+
+```sh
+grok mcp add databasetui -- databasetui mcp
+```
+
+Claude Desktop e outros clientes com configuração em JSON (`mcpServers`):
+
+```json
+{
+  "mcpServers": {
+    "databasetui": { "command": "databasetui", "args": ["mcp"] }
+  }
+}
+```
+
+Se o cliente não encontrar o programa, dê o caminho completo do `databasetui` (o `which
+databasetui` mostra). As opções abaixo vão depois de `mcp`, como mais argumentos.
+
+## Permissões
+
+| Servidor iniciado com | Conexão comum | Conexão de produção |
+|---|---|---|
+| `databasetui mcp` | só leitura | só leitura |
+| `databasetui mcp --write` | escrita permitida, pelo `execute` | só leitura |
+| `databasetui mcp --write --allow-production` | escrita permitida | escrita permitida, menos as instruções destrutivas |
+
+As leituras sempre rodam numa sessão somente leitura, então o próprio banco recusa uma
+escrita mandada para o `query`. Instruções destrutivas (`DROP`, `TRUNCATE`, e
+`DELETE`/`UPDATE` sem `WHERE`) nunca rodam em produção pelo MCP: rode-as pela TUI, que pede
+confirmação. Cada chamada é uma instrução na sua própria transação: confirmada quando dá
+certo, desfeita num erro, num tempo esgotado ou num cancelamento.
+
+Outras opções:
+
+- `--connections vendas,estoque` — o servidor só enxerga essas conexões salvas (nomes ou
+  ids).
+- `--max-rows N` — o máximo de linhas que uma chamada pode pedir (padrão 1000). Uma chamada
+  devolve 200 linhas a menos que peça outro `limit`; um resultado acima de 64 KiB é cortado
+  e diz `"truncated": true`.
+- `--timeout SEGUNDOS` — o limite de cada chamada, conexão incluída (padrão 30).
+
+Por exemplo, escrita fora de produção e só em duas conexões:
+
+```sh
+claude mcp add databasetui -- databasetui mcp --write --connections vendas,estoque
+```
+
+## Ferramentas
+
+| Ferramenta | O que faz |
+|---|---|
+| `list_connections` | as conexões que o servidor enxerga, com `"access": "read"` ou `"write"` em cada uma |
+| `list_schemas` | os schemas de uma conexão (os bancos, no MySQL e no MariaDB) |
+| `list_tables` | as tabelas e views de um schema (padrão: o schema padrão da conexão) |
+| `describe_table` | as colunas de uma tabela, as chaves estrangeiras nos dois sentidos e os índices |
+| `query` | uma instrução só de leitura; devolve as colunas e as linhas |
+| `execute` | uma instrução que pode escrever (só com `--write`); devolve `rows_affected` |
+
+Cada ferramenta recebe `connection` (o nome de uma conexão salva, em qualquer caixa, ou o
+id) e um `database` opcional. Os resultados são o JSON do `--format json` da linha de
+comando; os erros são `{"error": {"code", "message", "hint"}}`, com os mesmos códigos. O
+servidor também explica ao agente como usar as ferramentas e o que este servidor permite.
+
+## Senhas
+
+O servidor encontra a senha como a linha de comando, sem a entrada padrão (que é o
+protocolo):
+
+1. `DATABASETUI_PASSWORD_<NOME>`, em que `<NOME>` é o nome da conexão em maiúsculas, com
+   cada sequência de caracteres fora de `A-Z` e `0-9` trocada por `_` ("Vendas Prod" vira
+   `DATABASETUI_PASSWORD_VENDAS_PROD`).
+2. O keyring do sistema, como a TUI salvou.
+
+Na sua própria máquina o keyring basta: conecte uma vez pela TUI com "salvar senha" e o
+servidor a encontra. Em outros lugares, defina a variável no `env` do servidor na
+configuração do cliente (`claude mcp add databasetui -e DATABASETUI_PASSWORD_VENDAS=... --
+databasetui mcp`, `env = { ... }` no TOML do Codex, `"env": { ... }` no JSON). Esse arquivo
+passa a guardar a senha em texto puro, então prefira o keyring onde houver um.
+
+Túneis SSH funcionam como na linha de comando: com `ssh-agent` ou uma chave sem
+passphrase, e um host que já esteja no `known_hosts`. O servidor não faz perguntas.
+
+## Histórico
+
+As execuções de `query` e `execute` vão para o [Output](output-history.md) da TUI,
+marcadas `[MCP]`. Instruções recusadas pelas regras nunca chegam ao banco e não são
+gravadas.
+
+## Tenha em mente
+
+As permissões impedem o agente de escrever onde você não deixou, e a senha guardada no
+keyring ou na configuração do cliente fica fora da conversa do agente. Mas um agente que
+também tem um shell consegue ler os seus arquivos e o seu ambiente. Para um isolamento de
+verdade, dê às conexões do agente um usuário de banco só com os direitos de que ele
+precisa, como `SELECT`.

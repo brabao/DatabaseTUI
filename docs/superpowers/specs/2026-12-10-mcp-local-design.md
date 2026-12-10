@@ -1,7 +1,7 @@
 # MCP local (`databasetui mcp`) — Design
 
 Data: 2026-12-10
-Status: aprovado para implementação (o usuário delegou as escolhas técnicas: "Bora pode fazer").
+Status: implementado (o usuário delegou as escolhas técnicas: "Bora pode fazer").
 Spec anterior: `2026-12-10-modo-cli-design.md` (seção 13 esboça esta entrega; seção 17 vale para o núcleo).
 Relacionados: `2026-12-06-agente-ia-design.md` (guard, ferramentas do agente embutido)
 
