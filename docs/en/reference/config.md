@@ -5,7 +5,10 @@ description: Every key of config.toml with its type, default and accepted values
 
 Settings live in `config.toml` in the configuration folder (`~/.config/databasetui/config.toml`
 on Linux; see [Files and data](files-and-data.md) for the other systems). All keys are
-optional, and the file is only ever read, never written. An invalid file means the defaults
+optional. databasetui writes the file only once: on the first start, when it does not exist,
+the [welcome screen](../getting-started/first-steps.md#the-welcome-screen) creates it with
+the language, theme, keymap and icons you choose; after that it is only ever read. An invalid
+file means the defaults
 and a warning in the status bar; a value out of its range counts as invalid, like a value of
 the wrong type. The exceptions are `[theme]`, `[keys]` and `[ai]`, where a bad entry shows a warning,
 that entry keeps its default and the rest of the file still applies.

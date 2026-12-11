@@ -1,0 +1,26 @@
+---
+source: src/ui/welcome.rs
+expression: "screen(&w, 80, 24)"
+---
+
+ ╭ databasetui ───────────────────────────────────────────────────────────────╮
+ │                                                                            │
+ │  Welcome to databasetui!                                                   │
+ │  Let's make a few initial settings.                                        │
+ │  You can change any of them later in config.toml.                          │
+ │                                                                            │
+ │› Language    (•) English   ( ) Português                                   │
+ │  Theme       (•) Dark   ( ) Light   match your terminal's background       │
+ │  Keyboard    (•) Standard   ( ) Vim                                        │
+ │                                                                            │
+ │  Icons       ( ) Nerd Font       (•) Emoji           ( ) None              │
+ │              ▾  prod            ▾ 🐘  prod           ▾ prod                │
+ │                ▾ 󰆼 shop            ▾ 🛢️  shop           ▾ shop              │
+ │                  ▸  public          ▸ 📁  public         ▸ public          │
+ │              󰐊 󰓛 󰙅 󰉢 󰍉           ▶ ■ ◇ ≡ ⌕           ▶ ■ ◇ ≡ ⌕             │
+ │              Pick the style that shows right; squares mean no Nerd Font.   │
+ │                                                                            │
+ │                                 [ Start ]                                  │
+ │                                                                            │
+ │  ↑↓ move · ←→ choose · Enter next / start                                  │
+ ╰────────────────────────────────────────────────────────────────────────────╯

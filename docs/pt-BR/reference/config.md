@@ -5,7 +5,10 @@ description: Todas as chaves do config.toml com tipo, padrão e valores aceitos,
 
 As configurações ficam no `config.toml` da pasta de configuração (`~/.config/databasetui/config.toml`
 no Linux; veja [Arquivos e dados](files-and-data.md) para os outros sistemas). Todas as chaves são
-opcionais, e o arquivo é apenas lido, nunca escrito. Um arquivo inválido significa valores padrão e
+opcionais. O databasetui escreve o arquivo uma única vez: no primeiro início, quando ele não
+existe, a [tela de boas-vindas](../getting-started/first-steps.md#a-tela-de-boas-vindas) o cria
+com o idioma, o tema, o teclado e os ícones que você escolher; depois disso ele é apenas lido.
+Um arquivo inválido significa valores padrão e
 um aviso na barra de status; um valor fora da faixa conta como inválido, assim como um valor do tipo
 errado. As exceções são `[theme]`, `[keys]` e `[ai]`, onde uma entrada ruim gera um aviso, essa entrada fica
 com o padrão e o resto do arquivo vale.

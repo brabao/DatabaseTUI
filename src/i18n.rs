@@ -1656,6 +1656,39 @@ pub enum Msg {
     KeyPlanRaw,
     /// Key help and palette: copy the raw text of the plan.
     KeyPlanCopyRaw,
+    /// Welcome screen (first start): the greeting.
+    WelcomeHeading,
+    /// Welcome screen: what it is for.
+    WelcomeIntro,
+    /// Welcome screen: everything can change later.
+    WelcomeLater,
+    /// Welcome screen: the language row.
+    WelcomeLanguage,
+    /// Welcome screen: the theme row.
+    WelcomeTheme,
+    /// Welcome screen: the dark theme.
+    WelcomeThemeDark,
+    /// Welcome screen: the light theme.
+    WelcomeThemeLight,
+    /// Welcome screen: hint beside the theme row.
+    WelcomeThemeHint,
+    /// Welcome screen: the keymap row.
+    WelcomeKeymap,
+    /// Welcome screen: the standard keymap.
+    WelcomeKeymapStandard,
+    /// Welcome screen: the icons row.
+    WelcomeIcons,
+    /// Welcome screen: no icons.
+    WelcomeIconsNone,
+    /// Welcome screen: hint under the icon previews.
+    WelcomeIconsHint,
+    /// Welcome screen: the confirm button.
+    WelcomeStart,
+    /// Welcome screen: the keys.
+    WelcomeKeys,
+    /// Status bar: `config.toml` could not be created after the welcome
+    /// screen (`{path}`, `{msg}`).
+    WelcomeSaveFailed,
 }
 
 /// Returns the text for `msg` in the current locale.
@@ -3467,6 +3500,46 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::KeyPlanRaw) => "Plano: árvore / texto bruto",
         (Locale::En, Msg::KeyPlanCopyRaw) => "Copy plan text",
         (Locale::PtBr, Msg::KeyPlanCopyRaw) => "Copiar texto do plano",
+        (Locale::En, Msg::WelcomeHeading) => "Welcome to databasetui!",
+        (Locale::PtBr, Msg::WelcomeHeading) => "Bem-vindo ao databasetui!",
+        (Locale::En, Msg::WelcomeIntro) => "Let's make a few initial settings.",
+        (Locale::PtBr, Msg::WelcomeIntro) => "Vamos fazer algumas configurações iniciais.",
+        (Locale::En, Msg::WelcomeLater) => "You can change any of them later in config.toml.",
+        (Locale::PtBr, Msg::WelcomeLater) => "Tudo pode ser mudado depois no config.toml.",
+        (Locale::En, Msg::WelcomeLanguage) => "Language",
+        (Locale::PtBr, Msg::WelcomeLanguage) => "Idioma",
+        (Locale::En, Msg::WelcomeTheme) => "Theme",
+        (Locale::PtBr, Msg::WelcomeTheme) => "Tema",
+        (Locale::En, Msg::WelcomeThemeDark) => "Dark",
+        (Locale::PtBr, Msg::WelcomeThemeDark) => "Escuro",
+        (Locale::En, Msg::WelcomeThemeLight) => "Light",
+        (Locale::PtBr, Msg::WelcomeThemeLight) => "Claro",
+        (Locale::En, Msg::WelcomeThemeHint) => "match your terminal's background",
+        (Locale::PtBr, Msg::WelcomeThemeHint) => "combine com o fundo do terminal",
+        (Locale::En, Msg::WelcomeKeymap) => "Keyboard",
+        (Locale::PtBr, Msg::WelcomeKeymap) => "Teclado",
+        (Locale::En, Msg::WelcomeKeymapStandard) => "Standard",
+        (Locale::PtBr, Msg::WelcomeKeymapStandard) => "Normal",
+        (Locale::En, Msg::WelcomeIcons) => "Icons",
+        (Locale::PtBr, Msg::WelcomeIcons) => "Ícones",
+        (Locale::En, Msg::WelcomeIconsNone) => "None",
+        (Locale::PtBr, Msg::WelcomeIconsNone) => "Nenhum",
+        (Locale::En, Msg::WelcomeIconsHint) => {
+            "Pick the style that shows right; squares mean no Nerd Font."
+        }
+        (Locale::PtBr, Msg::WelcomeIconsHint) => {
+            "Escolha o que aparece certo; quadrados = sem Nerd Font."
+        }
+        (Locale::En, Msg::WelcomeStart) => "Start",
+        (Locale::PtBr, Msg::WelcomeStart) => "Começar",
+        (Locale::En, Msg::WelcomeKeys) => "↑↓ move · ←→ choose · Enter next / start",
+        (Locale::PtBr, Msg::WelcomeKeys) => "↑↓ mover · ←→ escolher · Enter avançar / começar",
+        (Locale::En, Msg::WelcomeSaveFailed) => {
+            "Could not create {path}: {msg}. The welcome screen comes back next time."
+        }
+        (Locale::PtBr, Msg::WelcomeSaveFailed) => {
+            "Não foi possível criar {path}: {msg}. A tela de boas-vindas volta no próximo início."
+        }
     }
 }
 
