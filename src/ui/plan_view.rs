@@ -845,6 +845,7 @@ mod tests {
                     theme: &theme,
                     bindings: &Bindings::defaults(),
                     buttons: false,
+                    icons: crate::ui::icons::IconSet::default(),
                 },
                 f.area(),
             )

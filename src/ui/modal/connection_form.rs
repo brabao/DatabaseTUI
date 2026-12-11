@@ -7,21 +7,30 @@ use ratatui::text::{Line, Span};
 use std::cell::Cell;
 use std::path::PathBuf;
 
+use super::form_docker::{list_key, list_lines, DockerScan};
 use super::form_ssh::{placeholder, preview_rows, SshPreview};
 use super::{field_view, ModalOutcome};
 use crate::config::connections::{
-    normalize_group, ConnectionConfig, ConnectionParams, PasswordMode, SshParams, TlsMode,
-    TxDefault,
+    normalize_group, ConnectionConfig, ConnectionParams, DockerLink, PasswordMode, SshParams,
+    TlsMode, TxDefault,
 };
 use crate::db::types::DriverKind;
-use crate::i18n::{tr, Msg};
+use crate::docker::Candidate;
+use crate::i18n::{tr, trf, Msg};
 use crate::secrets::{Secret, SshKept, SshSecretKind};
 use crate::ssh::config::Overrides;
+use crate::ui::icons::{glyph, Icon, IconSet};
 use crate::ui::theme::Theme;
 
 /// A field of the connection form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FormField {
+    /// Where the connection comes from: typed by hand or a Docker
+    /// container (shown only when Docker has database containers, or the
+    /// connection is linked to one).
+    Origin,
+    /// The Docker container (linked connections).
+    Container,
     /// Display name.
     Name,
     /// Group (company or client folder); empty for none.
@@ -70,7 +79,8 @@ impl FormField {
     pub(super) fn is_choice(self) -> bool {
         matches!(
             self,
-            FormField::Kind
+            FormField::Origin
+                | FormField::Kind
                 | FormField::PasswordMode
                 | FormField::Tls
                 | FormField::Production
@@ -228,6 +238,17 @@ pub struct ConnectionFormState {
     /// differ (the saved host counts as typed by the user); `None` for a
     /// new connection.
     pub ssh_opened: Option<String>,
+    /// What the scan of the local Docker found (the app fills it).
+    pub docker: DockerScan,
+    /// The list was opened: the app scans again.
+    pub docker_rescan: bool,
+    /// The container the connection is linked to, if any.
+    pub docker_link: Option<DockerLink>,
+    /// The container list is open, with this row highlighted.
+    pub docker_picker: Option<usize>,
+    /// Where the values taken from the container came from, per field,
+    /// shown dim after the value until the field is edited.
+    pub docker_hints: Vec<(FormField, String)>,
     /// First row of the fields shown when they do not all fit (kept
     /// between frames so the window only moves to follow the focus).
     pub(super) scroll: Cell<usize>,
@@ -272,6 +293,11 @@ impl Clone for ConnectionFormState {
             ssh_preview: self.ssh_preview.clone(),
             ssh_preview_for: self.ssh_preview_for.clone(),
             ssh_opened: self.ssh_opened.clone(),
+            docker: self.docker.clone(),
+            docker_rescan: self.docker_rescan,
+            docker_link: self.docker_link.clone(),
+            docker_picker: self.docker_picker,
+            docker_hints: self.docker_hints.clone(),
             scroll: self.scroll.clone(),
         }
     }
@@ -311,6 +337,11 @@ impl PartialEq for ConnectionFormState {
             && self.ssh_preview == other.ssh_preview
             && self.ssh_preview_for == other.ssh_preview_for
             && self.ssh_opened == other.ssh_opened
+            && self.docker == other.docker
+            && self.docker_rescan == other.docker_rescan
+            && self.docker_link == other.docker_link
+            && self.docker_picker == other.docker_picker
+            && self.docker_hints == other.docker_hints
         // `scroll` is where the window was drawn, not what was typed.
     }
 }
@@ -352,6 +383,11 @@ impl Default for ConnectionFormState {
             ssh_preview: None,
             ssh_preview_for: String::new(),
             ssh_opened: None,
+            docker: DockerScan::Pending,
+            docker_rescan: false,
+            docker_link: None,
+            docker_picker: None,
+            docker_hints: Vec::new(),
             scroll: Cell::new(0),
         }
     }
@@ -419,6 +455,16 @@ impl ConnectionFormState {
                 ssh,
                 docker: _,
             } => {
+                if let Some(link) = c.docker() {
+                    f.docker_link = Some(link.clone());
+                    f.docker_hints = vec![
+                        (
+                            FormField::Host,
+                            tr(Msg::FormDockerFromContainer).to_string(),
+                        ),
+                        (FormField::Port, tr(Msg::FormDockerPortLive).to_string()),
+                    ];
+                }
                 f.host = host.clone();
                 f.port = port.to_string();
                 // A port other than the engine's default was chosen by hand.
@@ -462,6 +508,95 @@ impl ConnectionFormState {
     /// The fields shown for the chosen engine, in order.
     pub fn fields(&self) -> Vec<FormField> {
         use FormField as F;
+        let mut head = Vec::new();
+        if self.origin_shown() {
+            head.push(F::Origin);
+            if self.docker_link.is_some() {
+                head.push(F::Container);
+            }
+        }
+        let mut out = head;
+        out.extend(self.own_fields());
+        out
+    }
+
+    /// Whether the origin row shows: Docker has database containers, or
+    /// the connection is linked to one.
+    pub fn origin_shown(&self) -> bool {
+        self.docker_link.is_some() || !self.docker.list().is_empty()
+    }
+
+    /// Opens the container list (the app scans again).
+    pub fn open_docker_list(&mut self) {
+        let at = self
+            .docker_link
+            .as_ref()
+            .and_then(|l| self.docker.list().iter().position(|c| &c.link == l));
+        self.docker_picker = Some(at.unwrap_or(0));
+        self.docker_rescan = true;
+        self.error = None;
+    }
+
+    /// Fills the form with container `c` and links the connection to it:
+    /// engine, host, port, user, password, database, and the name when
+    /// none was typed. The SSH tunnel goes off (a container is local).
+    pub fn apply_candidate(&mut self, c: &Candidate) {
+        self.kind = c.kind;
+        self.host = c.host.clone();
+        self.port = c
+            .port
+            .unwrap_or_else(|| crate::docker::detect::default_port(c.kind))
+            .to_string();
+        self.port_edited = true;
+        self.user = c.user.clone().unwrap_or_default();
+        self.password = c
+            .password
+            .as_ref()
+            .map(|s| Secret::new(s.expose().to_owned()));
+        self.database = c.database.clone().unwrap_or_default();
+        if self.name.trim().is_empty() {
+            self.name = c.suggested_name.clone();
+        }
+        self.docker_link = Some(c.link.clone());
+        self.ssh_on = false;
+        let from = |var: &str| trf(Msg::FormDockerFromVar, &[("var", &var)]);
+        let mut hints = vec![
+            (
+                FormField::Host,
+                tr(Msg::FormDockerFromContainer).to_string(),
+            ),
+            (FormField::Port, tr(Msg::FormDockerPortLive).to_string()),
+        ];
+        let vars = [
+            (FormField::User, c.user_from),
+            (FormField::Password, c.password_from),
+            (FormField::Database, c.database_from),
+        ];
+        hints.extend(
+            vars.into_iter()
+                .filter_map(|(f, v)| v.map(|v| (f, from(v)))),
+        );
+        self.docker_hints = hints;
+        self.error = None;
+        if self.test != TestState::Running {
+            self.test = TestState::Idle;
+        }
+    }
+
+    /// The hint shown after field `field`'s value, if any.
+    pub fn hint_of(&self, field: FormField) -> Option<String> {
+        if field == FormField::Host && self.ssh_on {
+            return Some(tr(Msg::FormHostViaSsh).to_string());
+        }
+        self.docker_hints
+            .iter()
+            .find(|(f, _)| *f == field)
+            .map(|(_, h)| h.clone())
+    }
+
+    /// The fields after the origin rows, for the chosen engine.
+    fn own_fields(&self) -> Vec<FormField> {
+        use FormField as F;
         if self.kind == DriverKind::Sqlite {
             return vec![
                 F::Name,
@@ -487,7 +622,12 @@ impl ConnectionFormState {
         if matches!(self.tls, TlsMode::VerifyCa | TlsMode::VerifyFull) {
             out.push(F::TlsCa);
         }
-        out.extend([F::Production, F::Transactions, F::Ssh]);
+        out.extend([F::Production, F::Transactions]);
+        if self.docker_link.is_some() {
+            // A container is local: no tunnel.
+            return out;
+        }
+        out.push(F::Ssh);
         if self.ssh_on {
             out.extend([F::SshHost, F::SshUser, F::SshPort, F::SshKey, F::SshSecrets]);
         }
@@ -637,8 +777,12 @@ impl ConnectionFormState {
                 password: self.password_mode,
                 tls: self.tls,
                 tls_ca: (!ca.is_empty()).then(|| crate::paths::resolve_user_path(ca)),
-                ssh: self.ssh_params()?,
-                docker: None,
+                ssh: if self.docker_link.is_some() {
+                    None
+                } else {
+                    self.ssh_params()?
+                },
+                docker: self.docker_link.clone(),
             }
         };
         let config = ConnectionConfig {
@@ -696,6 +840,8 @@ impl ConnectionFormState {
             FormField::SshPort => Some(&mut self.ssh_port),
             FormField::SshKey => Some(&mut self.ssh_key),
             FormField::Password
+            | FormField::Origin
+            | FormField::Container
             | FormField::Kind
             | FormField::PasswordMode
             | FormField::Tls
@@ -710,6 +856,8 @@ impl ConnectionFormState {
     /// longer apply (a test still running keeps going).
     fn changed(&mut self) {
         self.error = None;
+        let field = self.field;
+        self.docker_hints.retain(|(f, _)| *f != field);
         if self.test != TestState::Running {
             self.test = TestState::Idle;
         }
@@ -764,8 +912,24 @@ impl ConnectionFormState {
     /// Cycles the focused choice field.
     fn step_choice(&mut self, forward: bool) {
         match self.field {
+            FormField::Origin => {
+                if self.docker_link.is_some() {
+                    // Manual: the values stay, the link goes.
+                    self.docker_link = None;
+                    self.docker_hints.clear();
+                } else {
+                    self.open_docker_list();
+                    return;
+                }
+            }
             FormField::Kind => {
-                let kinds: Vec<DriverKind> = KINDS.iter().map(|(k, _)| *k).collect();
+                // A container runs a server: no SQLite.
+                let linked = self.docker_link.is_some();
+                let kinds: Vec<DriverKind> = KINDS
+                    .iter()
+                    .map(|(k, _)| *k)
+                    .filter(|k| !linked || *k != DriverKind::Sqlite)
+                    .collect();
                 self.kind = cycle(&kinds, self.kind, forward);
                 if let Some(p) = default_port(self.kind).filter(|_| !self.port_edited) {
                     self.port = p.to_string();
@@ -814,8 +978,16 @@ impl ConnectionFormState {
 }
 
 pub(super) fn form_key(form: &mut ConnectionFormState, key: KeyEvent) -> ModalOutcome {
+    if form.docker_picker.is_some() {
+        return list_key(form, key);
+    }
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
+        KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Right
+            if form.field == FormField::Container =>
+        {
+            form.open_docker_list();
+        }
         KeyCode::Char('t') if ctrl => {
             if form.test == TestState::Running {
                 return ModalOutcome::Stay;
@@ -865,6 +1037,8 @@ const TEST_ROWS: usize = 6;
 
 pub(super) fn form_label_width() -> usize {
     [
+        Msg::FormOrigin,
+        Msg::FormContainer,
         Msg::FormName,
         Msg::FormGroup,
         Msg::FormKind,
@@ -950,11 +1124,11 @@ fn footer_lines(f: &ConnectionFormState, t: &Theme, width: usize) -> Vec<Line<'s
 }
 
 /// The columns a text field's value may take in a row with `room` columns
-/// after the label: the database host leaves room for its hint while the
-/// tunnel is on.
+/// after the label: a field with a hint ([`ConnectionFormState::hint_of`])
+/// leaves room for it.
 fn value_room(f: &ConnectionFormState, field: FormField, room: usize) -> usize {
-    if field == FormField::Host && f.ssh_on {
-        let hint = unicode_width::UnicodeWidthStr::width(tr(Msg::FormHostViaSsh));
+    if let Some(hint) = f.hint_of(field) {
+        let hint = unicode_width::UnicodeWidthStr::width(hint.as_str());
         let rest = room.saturating_sub(hint + 2);
         // A narrow form drops the hint rather than the value.
         if rest >= room / 2 {
@@ -969,14 +1143,34 @@ fn value_room(f: &ConnectionFormState, field: FormField, room: usize) -> usize {
 fn body_rows(
     f: &ConnectionFormState,
     t: &Theme,
+    icons: IconSet,
     width: usize,
 ) -> Vec<(Option<FormField>, Line<'static>)> {
     let lw = form_label_width();
     let room = width.saturating_sub(lw + 2);
     let value = Style::default().fg(t.text);
+    let dim = Style::default().fg(t.dim);
+    // A value, then the field's hint (dim) when there is room for it.
+    let hinted = |field: FormField, shown_value: &str| -> Vec<Span<'static>> {
+        let shown = value_room(f, field, room);
+        let text = field_view(shown_value, shown);
+        let used = unicode_width::UnicodeWidthStr::width(text.as_str());
+        let mut spans = vec![Span::styled(text, value)];
+        if shown < room {
+            if let Some(hint) = f.hint_of(field) {
+                spans.push(Span::raw(" ".repeat(shown - used + 2)));
+                spans.push(Span::styled(hint, dim));
+            }
+        }
+        spans
+    };
     // One row per field: a long value shows its end, where the cursor is.
     let text_field = |s: &str| vec![Span::styled(field_view(s, room), value)];
-    let dim = Style::default().fg(t.dim);
+    // An engine's name after its icon, when the set has one.
+    let with_icon = |icon: Icon, name: &str| match glyph(icons, icon) {
+        Some(g) => format!("{g} {name}"),
+        None => name.to_string(),
+    };
     // One choice row: every option, the chosen one highlighted.
     let choices = |options: Vec<(String, bool)>| -> Vec<Span<'static>> {
         options
@@ -999,6 +1193,44 @@ fn body_rows(
     let mut out = Vec::new();
     for field in f.fields() {
         let (label, rest): (Msg, Vec<Span>) = match field {
+            FormField::Origin => {
+                let linked = f.docker_link.is_some();
+                (
+                    Msg::FormOrigin,
+                    choices(vec![
+                        (with_icon(Icon::Manual, tr(Msg::FormOriginManual)), !linked),
+                        (with_icon(Icon::Docker, tr(Msg::FormOriginDocker)), linked),
+                    ]),
+                )
+            }
+            FormField::Container => {
+                let link = f.docker_link.as_ref();
+                let found = link.and_then(|l| f.docker.list().iter().find(|c| &c.link == l));
+                let mut spans = Vec::new();
+                match (link, found) {
+                    (_, Some(c)) => {
+                        spans.push(Span::styled(
+                            super::cut(&with_icon(Icon::Engine(c.kind), &c.label), room),
+                            value,
+                        ));
+                        spans.push(Span::styled(format!("   {}", c.image), dim));
+                    }
+                    (Some(l), None) => {
+                        spans.push(Span::styled(
+                            super::cut(&with_icon(Icon::Engine(f.kind), &l.label()), room),
+                            value,
+                        ));
+                        if !matches!(f.docker, DockerScan::Pending) {
+                            spans.push(Span::styled(
+                                format!("   {}", tr(Msg::FormDockerNotFound)),
+                                dim,
+                            ));
+                        }
+                    }
+                    (None, None) => {}
+                }
+                (Msg::FormContainer, spans)
+            }
             FormField::Name => (Msg::FormName, text_field(&f.name)),
             FormField::Group => {
                 let mut spans = text_field(&f.group);
@@ -1012,33 +1244,24 @@ fn body_rows(
                 choices(
                     KINDS
                         .iter()
-                        .map(|(k, name)| (name.to_string(), *k == f.kind))
+                        .filter(|(k, _)| f.docker_link.is_none() || *k != DriverKind::Sqlite)
+                        .map(|(k, name)| (with_icon(Icon::Engine(*k), name), *k == f.kind))
                         .collect(),
                 ),
             ),
             FormField::Path => (Msg::FormPath, text_field(&f.path)),
-            FormField::Host => {
-                let shown = value_room(f, field, room);
-                let mut spans = vec![Span::styled(field_view(&f.host, shown), value)];
-                if shown < room {
-                    let used =
-                        unicode_width::UnicodeWidthStr::width(field_view(&f.host, shown).as_str());
-                    spans.push(Span::raw(" ".repeat(shown - used + 2)));
-                    spans.push(Span::styled(tr(Msg::FormHostViaSsh), dim));
-                }
-                (Msg::FormHost, spans)
-            }
-            FormField::Port => (Msg::FormPort, text_field(&f.port)),
-            FormField::User => (Msg::FormUser, text_field(&f.user)),
+            FormField::Host => (Msg::FormHost, hinted(field, &f.host)),
+            FormField::Port => (Msg::FormPort, hinted(field, &f.port)),
+            FormField::User => (Msg::FormUser, hinted(field, &f.user)),
             FormField::Password => {
-                let span = match &f.password {
-                    Some(s) if !s.is_empty() => {
-                        Span::styled(field_view(&"•".repeat(s.char_count()), room), value)
+                let spans = match &f.password {
+                    Some(s) if !s.is_empty() => hinted(field, &"•".repeat(s.char_count())),
+                    _ if f.keeps_saved_password() => {
+                        vec![Span::styled(tr(Msg::FormPasswordKeep), dim)]
                     }
-                    _ if f.keeps_saved_password() => Span::styled(tr(Msg::FormPasswordKeep), dim),
-                    _ => Span::raw(""),
+                    _ => vec![Span::raw("")],
                 };
-                (Msg::FormPassword, vec![span])
+                (Msg::FormPassword, spans)
             }
             FormField::PasswordMode => (
                 Msg::FormPasswordMode,
@@ -1049,7 +1272,7 @@ fn body_rows(
                         .collect(),
                 ),
             ),
-            FormField::Database => (Msg::FormDatabase, text_field(&f.database)),
+            FormField::Database => (Msg::FormDatabase, hinted(field, &f.database)),
             FormField::Tls => (
                 Msg::FormTls,
                 choices(
@@ -1129,7 +1352,12 @@ fn body_rows(
 pub(super) fn form_height(f: &ConnectionFormState) -> u16 {
     let width = usize::from(FORM_WIDTH - 4);
     let t = Theme::default();
-    let rows = body_rows(f, &t, width).len() + footer_lines(f, &t, width).len();
+    let body = if f.docker_picker.is_some() {
+        list_lines(f, &t, IconSet::None, width).len()
+    } else {
+        body_rows(f, &t, IconSet::None, width).len()
+    };
+    let rows = body + footer_lines(f, &t, width).len();
     u16::try_from(rows + 2).unwrap_or(u16::MAX)
 }
 
@@ -1191,10 +1419,14 @@ pub(super) struct FormView {
 pub(super) fn form_view(
     f: &ConnectionFormState,
     t: &Theme,
+    icons: IconSet,
     width: usize,
     height: usize,
 ) -> FormView {
-    let rows = body_rows(f, t, width);
+    if f.docker_picker.is_some() {
+        return list_view(f, t, icons, width, height);
+    }
+    let rows = body_rows(f, t, icons, width);
     let footer = footer_lines(f, t, width);
     let (first, window) = body_window(f, &rows, footer.len(), height);
     f.scroll.set(first);
@@ -1213,6 +1445,53 @@ pub(super) fn form_view(
     }
 }
 
+/// The first row of the container list's window and its height, in an
+/// inside `height` rows tall.
+fn list_window(f: &ConnectionFormState, total: usize, height: usize) -> (usize, usize) {
+    let footer = footer_lines(f, &Theme::default(), 1).len();
+    let window = height.saturating_sub(footer).max(1);
+    let at = f.docker_picker.unwrap_or(0);
+    (
+        window_start(f.scroll.get(), (at, at), total, window),
+        window,
+    )
+}
+
+/// The container list in place of the fields, the highlighted row in view.
+fn list_view(
+    f: &ConnectionFormState,
+    t: &Theme,
+    icons: IconSet,
+    width: usize,
+    height: usize,
+) -> FormView {
+    let rows = list_lines(f, t, icons, width);
+    let total = rows.len();
+    let (first, window) = list_window(f, total, height);
+    f.scroll.set(first);
+    let mut lines: Vec<Line<'static>> = rows.into_iter().skip(first).take(window).collect();
+    lines.extend(footer_lines(f, t, width));
+    FormView {
+        lines,
+        up: first > 0,
+        down: first + window < total,
+    }
+}
+
+/// The rows of the container list on screen in an inside `height` rows
+/// tall, as (container index, row from the inside's top); empty while the
+/// list is closed or has no containers.
+pub(super) fn list_rows(f: &ConnectionFormState, height: usize) -> Vec<(usize, usize)> {
+    let total = f.docker.list().len();
+    if f.docker_picker.is_none() || total == 0 {
+        return Vec::new();
+    }
+    let (first, window) = list_window(f, total, height);
+    (first..total.min(first + window))
+        .map(|i| (i, i - first))
+        .collect()
+}
+
 /// The fields on screen in an inside `width` x `height`, each with its row
 /// from the inside's top (the rows the drawing puts them on, scroll
 /// included).
@@ -1221,8 +1500,11 @@ pub(super) fn form_field_rows(
     width: usize,
     height: usize,
 ) -> Vec<(FormField, usize)> {
+    if f.docker_picker.is_some() {
+        return Vec::new();
+    }
     let t = Theme::default();
-    let rows = body_rows(f, &t, width);
+    let rows = body_rows(f, &t, IconSet::None, width);
     let footer = footer_lines(f, &t, width).len();
     let (first, window) = body_window(f, &rows, footer, height);
     rows.iter()
@@ -1264,8 +1546,11 @@ pub(super) fn form_cursor(
             .map_or(0, |s| shown(&"•".repeat(s.char_count()))),
         _ => return None,
     };
+    if f.docker_picker.is_some() {
+        return None;
+    }
     let t = Theme::default();
-    let rows = body_rows(f, &t, width);
+    let rows = body_rows(f, &t, IconSet::None, width);
     let footer = footer_lines(f, &t, width).len();
     let (first, window) = body_window(f, &rows, footer, height);
     let at = rows.iter().position(|(field, _)| *field == Some(f.field))?;

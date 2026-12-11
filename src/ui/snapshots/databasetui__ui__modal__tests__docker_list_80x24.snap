@@ -1,0 +1,29 @@
+---
+source: src/ui/modal.rs
+assertion_line: 5539
+expression: term.backend()
+---
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"     ╭ Containers Docker ───────────────────────────────────────────────×─╮     "
+"     │ ● 🐘 meuprojeto · db  postgres:16   127.0.0.1:55432                │     " Hidden by multi-width symbols: [(10, " ")]
+"     │ ● 🦭 loja · mariadb   mariadb:11.4  127.0.0.1:3307                 │     " Hidden by multi-width symbols: [(10, " ")]
+"     │ ○ 🐬 legado-mysql     mysql:8.0     parado                         │     " Hidden by multi-width symbols: [(10, " ")]
+"     │ ● 🐘 api-cache        postgres:16   sem porta publicada            │     " Hidden by multi-width symbols: [(10, " ")]
+"     ╰─[Escolher Enter][Voltar Esc]───────────────────────────────────────╯     "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "

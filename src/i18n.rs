@@ -903,6 +903,36 @@ pub enum Msg {
     SshSecretsNone,
     /// After the database host while the SSH tunnel is on.
     FormHostViaSsh,
+    /// Where the connection comes from (form label).
+    FormOrigin,
+    /// The Docker container (form label).
+    FormContainer,
+    /// Origin choice: typed by hand.
+    FormOriginManual,
+    /// Origin choice: a Docker container.
+    FormOriginDocker,
+    /// Title of the container list.
+    FormDockerTitle,
+    /// The container list while Docker is asked.
+    FormDockerSearching,
+    /// The container list when there is none.
+    FormDockerNone,
+    /// The container list when Docker did not answer.
+    FormDockerUnavailable,
+    /// A stopped container in the list.
+    FormDockerStopped,
+    /// A running container that publishes no port.
+    FormDockerNoPort,
+    /// Picking a container that publishes no port.
+    FormDockerUnpublished,
+    /// Hint: the value came from the container.
+    FormDockerFromContainer,
+    /// Hint: the port is looked up at each connect.
+    FormDockerPortLive,
+    /// Hint: the value came from a container variable.
+    FormDockerFromVar,
+    /// A saved container Docker does not list.
+    FormDockerNotFound,
     /// Validation: the SSH tunnel is on and its host is empty.
     FormSshHostRequired,
     /// Status: the database host and port came from the alias's
@@ -2715,6 +2745,36 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::SshSecretsNone) => "nenhum",
         (Locale::En, Msg::FormHostViaSsh) => "(as seen from SSH)",
         (Locale::PtBr, Msg::FormHostViaSsh) => "(visto a partir do SSH)",
+        (Locale::En, Msg::FormOrigin) => "Origin",
+        (Locale::PtBr, Msg::FormOrigin) => "Origem",
+        (Locale::En, Msg::FormContainer) => "Container",
+        (Locale::PtBr, Msg::FormContainer) => "Container",
+        (Locale::En, Msg::FormOriginManual) => "manual",
+        (Locale::PtBr, Msg::FormOriginManual) => "manual",
+        (Locale::En, Msg::FormOriginDocker) => "docker",
+        (Locale::PtBr, Msg::FormOriginDocker) => "docker",
+        (Locale::En, Msg::FormDockerTitle) => "Docker containers",
+        (Locale::PtBr, Msg::FormDockerTitle) => "Containers Docker",
+        (Locale::En, Msg::FormDockerSearching) => "Looking for containers…",
+        (Locale::PtBr, Msg::FormDockerSearching) => "Procurando containers…",
+        (Locale::En, Msg::FormDockerNone) => "No database containers",
+        (Locale::PtBr, Msg::FormDockerNone) => "Nenhum container de banco",
+        (Locale::En, Msg::FormDockerUnavailable) => "Docker did not answer",
+        (Locale::PtBr, Msg::FormDockerUnavailable) => "O Docker não respondeu",
+        (Locale::En, Msg::FormDockerStopped) => "stopped",
+        (Locale::PtBr, Msg::FormDockerStopped) => "parado",
+        (Locale::En, Msg::FormDockerNoPort) => "no published port",
+        (Locale::PtBr, Msg::FormDockerNoPort) => "sem porta publicada",
+        (Locale::En, Msg::FormDockerUnpublished) => "Publish the database port first (ports: in the compose file)",
+        (Locale::PtBr, Msg::FormDockerUnpublished) => "Publique a porta do banco antes (ports: no compose)",
+        (Locale::En, Msg::FormDockerFromContainer) => "from the container",
+        (Locale::PtBr, Msg::FormDockerFromContainer) => "do container",
+        (Locale::En, Msg::FormDockerPortLive) => "re-read at each connect",
+        (Locale::PtBr, Msg::FormDockerPortLive) => "relida a cada conexão",
+        (Locale::En, Msg::FormDockerFromVar) => "from {var}",
+        (Locale::PtBr, Msg::FormDockerFromVar) => "de {var}",
+        (Locale::En, Msg::FormDockerNotFound) => "not found",
+        (Locale::PtBr, Msg::FormDockerNotFound) => "não encontrado",
         (Locale::En, Msg::FormSshHostRequired) => "Enter the SSH host",
         (Locale::PtBr, Msg::FormSshHostRequired) => "Informe o SSH host",
         (Locale::En, Msg::FormFilledFromLocalForward) => {

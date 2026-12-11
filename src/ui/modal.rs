@@ -28,16 +28,21 @@ use crate::sql::safety::DestructiveReason;
 use crate::sql::Dialect;
 use crate::ssh::HopLabel;
 use crate::ui::button_bar::{Button, ButtonBar, ButtonId, Tone};
+use crate::ui::icons::IconSet;
 use crate::ui::theme::Theme;
 
 mod connection_form;
+mod form_docker;
 mod form_ssh;
 mod params;
 mod run_part;
 mod ssh;
 
-use connection_form::{form_cursor, form_field_rows, form_height, form_key, form_view, FORM_WIDTH};
+use connection_form::{
+    form_cursor, form_field_rows, form_height, form_key, form_view, list_rows, FORM_WIDTH,
+};
 pub use connection_form::{ConnectionFormState, FormField, TestState};
+pub use form_docker::DockerScan;
 pub use form_ssh::SshPreview;
 pub use params::ParamsState;
 use params::PARAMS_WIDTH;
@@ -1147,6 +1152,10 @@ impl Modal {
             } if i < v.len() => *selected = i,
             Modal::Palette(p) if i < p.matches.len() => p.selected = i,
             Modal::RunPart(st) if i < st.items.len() => st.selected = i,
+            Modal::ConnectionForm(f) if f.docker_picker.is_some() && i < f.docker.list().len() => {
+                f.docker_picker = Some(i);
+                f.error = None;
+            }
             _ => return false,
         }
         true
@@ -1203,6 +1212,12 @@ impl Modal {
         if key.code == KeyCode::Esc {
             // Esc during a test stops the test and keeps the form.
             if let Modal::ConnectionForm(f) = self {
+                if f.docker_picker.is_some() {
+                    // Back to the form, as it was.
+                    f.docker_picker = None;
+                    f.error = None;
+                    return ModalOutcome::Stay;
+                }
                 if f.test == TestState::Running {
                     f.test = TestState::Idle;
                     return ModalOutcome::Stay;
@@ -1402,6 +1417,8 @@ pub struct ModalView<'a> {
     /// Draw clickable buttons on the bottom border (in place of the hint)
     /// and a close mark on the top one.
     pub buttons: bool,
+    /// The icon set (the connection form's engines and origin).
+    pub icons: IconSet,
 }
 
 /// A button of a dialog: it does what its key does.
@@ -1487,6 +1504,9 @@ impl ModalView<'_> {
             }
             Modal::AiConfirm { .. } => vec![B::enter(Msg::BtnAllow), B::esc(Msg::BtnDeny)],
             Modal::Prompt { .. } => vec![B::enter(Msg::BtnOk), cancel()],
+            Modal::ConnectionForm(f) if f.docker_picker.is_some() => {
+                vec![B::enter(Msg::BtnChoose), B::esc(Msg::BtnBack)]
+            }
             Modal::ConnectionForm(_) => vec![
                 B::enter(Msg::BtnSave),
                 B::ctrl(Msg::BtnTestConnection, 't', "Ctrl+T"),
@@ -1852,6 +1872,15 @@ impl ModalView<'_> {
                 })
                 .collect();
         }
+        if let Modal::ConnectionForm(f) = self.modal {
+            return list_rows(f, h)
+                .into_iter()
+                .map(|(i, row)| {
+                    let y = inner.y + u16::try_from(row).unwrap_or(0);
+                    (i, Rect::new(inner.x, y, inner.width, 1))
+                })
+                .collect();
+        }
         let (len, selected, skip, shown) = match self.modal {
             Modal::RunPart(st) => (st.items.len(), st.selected, 0, h),
             Modal::DatabasePicker {
@@ -2025,6 +2054,9 @@ impl Widget for ModalView<'_> {
         }
         let title = match self.modal {
             Modal::Confirm { title, .. } | Modal::Prompt { title, .. } => title.clone(),
+            Modal::ConnectionForm(f) if f.docker_picker.is_some() => {
+                tr(Msg::FormDockerTitle).into()
+            }
             Modal::ConnectionForm(f) if f.editing.is_some() => tr(Msg::FormEditTitle).into(),
             Modal::ConnectionForm(_) => tr(Msg::FormNewTitle).into(),
             Modal::ConnectionPicker { .. } => tr(Msg::PickerTitle).into(),
@@ -2063,6 +2095,7 @@ impl Widget for ModalView<'_> {
         let hint = match self.modal {
             Modal::Confirm { .. } => tr(Msg::ConfirmHint),
             Modal::Prompt { .. } => tr(Msg::PromptHint),
+            Modal::ConnectionForm(f) if f.docker_picker.is_some() => tr(Msg::DatabasePickerHint),
             Modal::ConnectionForm(_) => tr(Msg::FormHint),
             Modal::ConnectionPicker { .. } => tr(Msg::PickerHint),
             Modal::DatabasePicker { .. } => tr(Msg::DatabasePickerHint),
@@ -2157,7 +2190,13 @@ impl Widget for ModalView<'_> {
             } => analyze_lines(items, *production, *mysql, t),
             Modal::Prompt { input, .. } => vec![Line::styled(input.clone(), text)],
             Modal::ConnectionForm(f) => {
-                let view = form_view(f, t, usize::from(inner.width), usize::from(inner.height));
+                let view = form_view(
+                    f,
+                    t,
+                    self.icons,
+                    usize::from(inner.width),
+                    usize::from(inner.height),
+                );
                 // The marks sit on the borders, near the right corners.
                 // The close mark takes the cell two from the corner.
                 let x = rect
@@ -2726,6 +2765,7 @@ mod tests {
             theme: &theme,
             bindings: &Bindings::defaults(),
             buttons: false,
+            icons: IconSet::default(),
         }
         .render(area, &mut buf);
         buf.content().iter().map(|c| c.symbol()).collect()
@@ -2895,6 +2935,7 @@ mod tests {
             theme: &theme,
             bindings: &Bindings::defaults(),
             buttons: false,
+            icons: IconSet::default(),
         };
         let (x, y) = v.cursor(area).expect("cursor");
         let mut buf = Buffer::empty(area);
@@ -2974,6 +3015,7 @@ mod tests {
             theme: &theme,
             bindings: &Bindings::defaults(),
             buttons: false,
+            icons: IconSet::default(),
         }
         .render(area, &mut buf);
         let text: String = buf.content().iter().map(|c| c.symbol()).collect();
@@ -3419,6 +3461,7 @@ mod tests {
             theme: &theme,
             bindings: &Bindings::defaults(),
             buttons: false,
+            icons: IconSet::default(),
         };
         let (x, y) = v.cursor(Rect::new(0, 0, 80, 24)).expect("cursor");
         let buf = term.backend().buffer();
@@ -3633,6 +3676,7 @@ mod tests {
                     theme: &theme,
                     bindings: &Bindings::defaults(),
                     buttons: false,
+                    icons: IconSet::default(),
                 },
                 f.area(),
             )
@@ -3664,6 +3708,7 @@ mod tests {
             theme: &theme,
             bindings: &Bindings::defaults(),
             buttons: false,
+            icons: IconSet::default(),
         };
         let area = Rect::new(0, 0, 100, 30);
         let (x, y) = v.cursor(area).expect("cursor");
@@ -3735,6 +3780,7 @@ mod tests {
             theme: &theme,
             bindings: &Bindings::defaults(),
             buttons: false,
+            icons: IconSet::default(),
         };
         let r = v.rect(area);
         // The field holds 56 columns between the borders and the padding.
@@ -3786,6 +3832,7 @@ mod tests {
             theme: &Theme::default(),
             bindings: &Bindings::defaults(),
             buttons: false,
+            icons: IconSet::default(),
         };
         let (x, _) = view.cursor(area).expect("cursor shown");
         assert!(x < view.rect(area).right().saturating_sub(1));
@@ -3865,6 +3912,7 @@ mod tests {
             theme: &theme,
             bindings: &Bindings::defaults(),
             buttons: false,
+            icons: IconSet::default(),
         }
         .render(area, &mut buf);
         let text: String = buf.content().iter().map(|c| c.symbol()).collect();
@@ -3970,6 +4018,7 @@ mod tests {
             theme: &theme,
             bindings: &Bindings::defaults(),
             buttons: false,
+            icons: IconSet::default(),
         };
         let rows = view.items(Rect::new(0, 0, 80, 12));
         assert_eq!(rows.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 1, 2]);
@@ -4016,6 +4065,7 @@ mod tests {
             theme: &theme,
             bindings: &Bindings::defaults(),
             buttons: false,
+            icons: IconSet::default(),
         };
         // A click lands on connections only, by display position.
         let items = view.items(area);
@@ -4072,6 +4122,7 @@ mod tests {
                 theme: &theme,
                 bindings: &Bindings::defaults(),
                 buttons: false,
+                icons: IconSet::default(),
             };
             let (x, y) = v.cursor(area).expect("cursor");
             let mut buf = Buffer::empty(area);
@@ -4102,6 +4153,7 @@ mod tests {
             theme: &theme,
             bindings: &Bindings::defaults(),
             buttons: false,
+            icons: IconSet::default(),
         };
         assert!(v.cursor(area).is_none());
     }
@@ -4163,6 +4215,7 @@ mod tests {
             theme: &theme,
             bindings: &Bindings::defaults(),
             buttons: false,
+            icons: IconSet::default(),
         };
         let area = Rect::new(0, 0, 80, 24);
         let r = v.rect(area);
@@ -4187,6 +4240,7 @@ mod tests {
                 theme: &theme,
                 bindings: &Bindings::defaults(),
                 buttons: false,
+                icons: IconSet::default(),
             }
             .rect(Rect::new(0, 0, 80, 24))
             .height
@@ -4249,6 +4303,7 @@ mod tests {
             theme: &theme,
             bindings: &Bindings::defaults(),
             buttons: false,
+            icons: IconSet::default(),
         };
         assert!(v.rect(Rect::new(0, 0, 100, 30)).height >= 6);
     }
@@ -4269,6 +4324,7 @@ mod tests {
             theme: &theme,
             bindings: &Bindings::defaults(),
             buttons: false,
+            icons: IconSet::default(),
         }
         .render(area, &mut buf);
         let text: String = buf.content().iter().map(|c| c.symbol()).collect();
@@ -4289,6 +4345,7 @@ mod tests {
             theme: &theme,
             bindings: &Bindings::defaults(),
             buttons: false,
+            icons: IconSet::default(),
         }
         .render(Rect::new(0, 0, 3, 2), &mut buf);
     }
@@ -4453,6 +4510,7 @@ mod tests {
                 theme: &theme,
                 bindings: &Bindings::defaults(),
                 buttons: false,
+                icons: IconSet::default(),
             }
             .render(area, &mut buf);
             buf.content().iter().map(|c| c.symbol()).collect::<String>()
@@ -4752,6 +4810,7 @@ mod tests {
             theme: &theme,
             bindings: &Bindings::defaults(),
             buttons: false,
+            icons: IconSet::default(),
         };
         let (x, y) = v.cursor(area).expect("cursor");
         let buf = term.backend().buffer();
@@ -4784,6 +4843,7 @@ mod tests {
             theme: &theme,
             bindings: &Bindings::defaults(),
             buttons: false,
+            icons: IconSet::default(),
         };
         let r = v.rect(area);
         let (x, y) = v.cursor(area).expect("cursor");
@@ -4802,6 +4862,7 @@ mod tests {
                     theme: &theme,
                     bindings: &Bindings::defaults(),
                     buttons: true,
+                    icons: IconSet::default(),
                 },
                 f.area(),
             )
@@ -4820,6 +4881,7 @@ mod tests {
             theme,
             bindings,
             buttons,
+            icons: IconSet::default(),
         }
     }
 
@@ -5192,5 +5254,310 @@ mod tests {
         f.field = FormField::Host;
         let m = Modal::ConnectionForm(Box::new(f));
         insta::assert_snapshot!("connection_form_buttons_80x24", with_buttons(&m).backend());
+    }
+
+    // --- Docker origin (design 2026-12-11-conexoes-docker §8) ---
+
+    use crate::config::connections::{DockerLink, DockerTarget};
+    use crate::docker::Candidate;
+
+    fn cand(label: &str, kind: DriverKind, running: bool, port: Option<u16>) -> Candidate {
+        let (project, service) = label.split_once(" · ").unwrap_or((label, ""));
+        let target = if service.is_empty() {
+            DockerTarget::Container {
+                container: label.into(),
+            }
+        } else {
+            DockerTarget::Compose {
+                project: project.into(),
+                service: service.into(),
+            }
+        };
+        Candidate {
+            kind,
+            label: label.into(),
+            suggested_name: label.replace(" · ", "-"),
+            image: match kind {
+                DriverKind::Postgres => "postgres:16".into(),
+                DriverKind::Mariadb => "mariadb:11.4".into(),
+                _ => "mysql:8.0".into(),
+            },
+            running,
+            host: "127.0.0.1".into(),
+            port,
+            selectable: !running || port.is_some(),
+            user: Some("app".into()),
+            user_from: Some("POSTGRES_USER"),
+            password: Some(Secret::new("segredo".into())),
+            password_from: Some("POSTGRES_PASSWORD"),
+            database: Some("app".into()),
+            database_from: Some("POSTGRES_DB"),
+            link: DockerLink {
+                target,
+                container_port: None,
+            },
+        }
+    }
+
+    /// The four containers of the design's sketch.
+    fn sketch() -> Vec<Candidate> {
+        vec![
+            cand("meuprojeto · db", DriverKind::Postgres, true, Some(55432)),
+            cand("loja · mariadb", DriverKind::Mariadb, true, Some(3307)),
+            cand("legado-mysql", DriverKind::Mysql, false, Some(3308)),
+            cand("api-cache", DriverKind::Postgres, true, None),
+        ]
+    }
+
+    fn found_form() -> ConnectionFormState {
+        ConnectionFormState {
+            docker: DockerScan::Found(sketch()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn origin_hidden_without_docker() {
+        for scan in [
+            DockerScan::Pending,
+            DockerScan::Unavailable,
+            DockerScan::Found(vec![]),
+        ] {
+            let f = ConnectionFormState {
+                docker: scan,
+                ..Default::default()
+            };
+            assert!(!f.origin_shown());
+            assert!(!f.fields().contains(&FormField::Origin));
+        }
+    }
+
+    #[test]
+    fn origin_shown_when_found() {
+        let f = found_form();
+        assert!(f.origin_shown());
+        assert_eq!(f.fields()[0], FormField::Origin);
+        assert!(!f.fields().contains(&FormField::Container));
+        assert_eq!(f.field, FormField::Name);
+    }
+
+    #[test]
+    fn origin_shown_when_editing_a_link_without_docker() {
+        let mut c = net_conn(TxDefault::Default);
+        if let ConnectionParams::Network {
+            docker,
+            tls_ca,
+            tls,
+            ..
+        } = &mut c.params
+        {
+            *tls = TlsMode::Prefer;
+            *tls_ca = None;
+            *docker = Some(sketch()[0].link.clone());
+        }
+        let mut f = ConnectionFormState::edit(&c);
+        f.docker = DockerScan::Unavailable;
+        assert!(f.origin_shown());
+        assert_eq!(
+            &f.fields()[..3],
+            &[FormField::Origin, FormField::Container, FormField::Name]
+        );
+        assert!(!f.fields().contains(&FormField::Ssh));
+        assert!(f.docker_hints.iter().any(|(fl, _)| *fl == FormField::Port));
+        // Manual drops the link.
+        f.field = FormField::Origin;
+        let mut m = Modal::ConnectionForm(Box::new(f));
+        m.handle_key(key(KeyCode::Right), 0);
+        let f = form_of(&m);
+        assert_eq!(f.docker_link, None);
+        assert!(f.fields().contains(&FormField::Ssh));
+        let (saved, _) = f.validate(|| "x".into()).unwrap();
+        assert_eq!(saved.docker(), None);
+    }
+
+    #[test]
+    fn choosing_docker_opens_the_list() {
+        let mut f = found_form();
+        f.field = FormField::Origin;
+        let mut m = Modal::ConnectionForm(Box::new(f));
+        m.handle_key(key(KeyCode::Right), 0);
+        let f = form_of(&m);
+        assert_eq!(f.docker_picker, Some(0));
+        assert!(f.docker_rescan);
+        assert_eq!(f.docker_link, None);
+    }
+
+    #[test]
+    fn picking_fills_the_form() {
+        init(Locale::PtBr);
+        let mut f = found_form();
+        f.field = FormField::Origin;
+        let mut m = Modal::ConnectionForm(Box::new(f));
+        m.handle_key(key(KeyCode::Char(' ')), 0);
+        assert_eq!(m.handle_key(key(KeyCode::Enter), 0), ModalOutcome::Stay);
+        let f = form_of(&m);
+        assert_eq!(f.docker_picker, None);
+        assert_eq!(f.kind, DriverKind::Postgres);
+        assert_eq!((f.host.as_str(), f.port.as_str()), ("127.0.0.1", "55432"));
+        assert_eq!(f.user, "app");
+        assert_eq!(f.password.as_ref().map(Secret::expose), Some("segredo"));
+        assert_eq!(f.database, "app");
+        assert_eq!(f.name, "meuprojeto-db");
+        assert_eq!(f.docker_link, Some(sketch()[0].link.clone()));
+        assert!(!f.fields().contains(&FormField::Ssh));
+        assert_eq!(f.fields()[1], FormField::Container);
+        let hint = |field| {
+            f.docker_hints
+                .iter()
+                .find(|(fl, _)| *fl == field)
+                .map(|(_, h)| h.clone())
+        };
+        assert_eq!(hint(FormField::User).as_deref(), Some("de POSTGRES_USER"));
+        assert_eq!(
+            hint(FormField::Port).as_deref(),
+            Some(tr(Msg::FormDockerPortLive))
+        );
+        // A name already typed is kept.
+        let mut f = found_form();
+        f.name = "minha".into();
+        f.apply_candidate(&sketch()[1]);
+        assert_eq!(f.name, "minha");
+        assert_eq!(f.kind, DriverKind::Mariadb);
+        let (saved, password) = f.validate(|| "x".into()).unwrap();
+        assert_eq!(saved.docker(), Some(&sketch()[1].link));
+        assert_eq!(password.as_ref().map(Secret::expose), Some("segredo"));
+    }
+
+    #[test]
+    fn esc_in_list_keeps_manual() {
+        let mut f = found_form();
+        f.field = FormField::Origin;
+        let mut m = Modal::ConnectionForm(Box::new(f));
+        m.handle_key(key(KeyCode::Right), 0);
+        assert_eq!(m.handle_key(key(KeyCode::Esc), 0), ModalOutcome::Stay);
+        let f = form_of(&m);
+        assert_eq!(f.docker_picker, None);
+        assert_eq!(f.docker_link, None);
+        // A second Esc closes the form.
+        assert_eq!(m.handle_key(key(KeyCode::Esc), 0), ModalOutcome::Close);
+    }
+
+    #[test]
+    fn container_row_reopens_the_list() {
+        let mut f = found_form();
+        f.apply_candidate(&sketch()[0]);
+        f.field = FormField::Container;
+        let mut m = Modal::ConnectionForm(Box::new(f));
+        m.handle_key(key(KeyCode::Enter), 0);
+        assert_eq!(form_of(&m).docker_picker, Some(0));
+        m.handle_key(key(KeyCode::Down), 0);
+        m.handle_key(key(KeyCode::Enter), 0);
+        assert_eq!(form_of(&m).kind, DriverKind::Mariadb);
+        assert_eq!(form_of(&m).port, "3307");
+    }
+
+    #[test]
+    fn kind_skips_sqlite_when_linked() {
+        let mut f = found_form();
+        f.apply_candidate(&sketch()[0]);
+        f.field = FormField::Kind;
+        let mut m = Modal::ConnectionForm(Box::new(f));
+        for _ in 0..6 {
+            m.handle_key(key(KeyCode::Right), 0);
+            assert_ne!(form_of(&m).kind, DriverKind::Sqlite);
+        }
+    }
+
+    #[test]
+    fn editing_a_field_drops_its_hint() {
+        let mut f = found_form();
+        f.apply_candidate(&sketch()[0]);
+        f.field = FormField::User;
+        let mut m = Modal::ConnectionForm(Box::new(f));
+        m.handle_key(key(KeyCode::Char('x')), 0);
+        let f = form_of(&m);
+        assert!(!f.docker_hints.iter().any(|(fl, _)| *fl == FormField::User));
+        assert!(f.docker_hints.iter().any(|(fl, _)| *fl == FormField::Port));
+    }
+
+    #[test]
+    fn unpublished_row_is_refused() {
+        let mut f = found_form();
+        f.docker_picker = Some(3);
+        let mut m = Modal::ConnectionForm(Box::new(f));
+        m.handle_key(key(KeyCode::Enter), 0);
+        let f = form_of(&m);
+        assert_eq!(f.docker_picker, Some(3));
+        assert_eq!(f.docker_link, None);
+        assert_eq!(f.error, Some(Msg::FormDockerUnpublished));
+    }
+
+    #[test]
+    fn list_rows_are_clickable() {
+        let mut f = found_form();
+        f.docker_picker = Some(0);
+        let mut m = Modal::ConnectionForm(Box::new(f));
+        let area = Rect::new(0, 0, 80, 24);
+        let items = view_of(&m, false).items(area);
+        assert_eq!(items.len(), 4);
+        assert!(m.select_item(2, 0));
+        assert_eq!(form_of(&m).docker_picker, Some(2));
+    }
+
+    fn render_icons(m: &Modal, icons: IconSet) -> ratatui::Terminal<ratatui::backend::TestBackend> {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let theme = Theme::default();
+        term.draw(|f| {
+            f.render_widget(
+                ModalView {
+                    modal: m,
+                    connections: &[],
+                    theme: &theme,
+                    bindings: &Bindings::defaults(),
+                    buttons: true,
+                    icons,
+                },
+                f.area(),
+            )
+        })
+        .unwrap();
+        term
+    }
+
+    #[test]
+    fn docker_form_snapshots() {
+        init(Locale::PtBr);
+        let mut f = found_form();
+        f.apply_candidate(&sketch()[0]);
+        f.field = FormField::Container;
+        let mut m = Modal::ConnectionForm(Box::new(f));
+        let term = render_icons(&m, IconSet::Emoji);
+        let text = screen_text(&term);
+        assert!(text.contains("🐳"), "{text}");
+        assert!(text.contains("de POSTGRES_USER"), "{text}");
+        assert!(text.contains(tr(Msg::FormDockerPortLive)), "{text}");
+        insta::assert_snapshot!("connection_form_docker_80x24", term.backend());
+
+        if let Modal::ConnectionForm(f) = &mut m {
+            f.docker_picker = Some(0);
+        }
+        let term = render_icons(&m, IconSet::Emoji);
+        let text = screen_text(&term);
+        assert!(text.contains(tr(Msg::FormDockerTitle)), "{text}");
+        assert!(text.contains("127.0.0.1:55432"), "{text}");
+        assert!(text.contains(tr(Msg::FormDockerStopped)), "{text}");
+        assert!(text.contains(tr(Msg::FormDockerNoPort)), "{text}");
+        insta::assert_snapshot!("docker_list_80x24", term.backend());
+
+        let m = Modal::ConnectionForm(Box::new(found_form()));
+        let term = render_icons(&m, IconSet::Emoji);
+        let text = screen_text(&term);
+        // An emoji takes two cells: the hidden one reads as a space.
+        assert!(text.contains("🐘  postgres"), "{text}");
+        insta::assert_snapshot!("connection_form_kind_icons_80x24", term.backend());
+        let term = render_icons(&m, IconSet::None);
+        let text = screen_text(&term);
+        assert!(!text.contains("🐘"), "{text}");
+        assert!(text.contains("docker"), "{text}");
     }
 }
