@@ -14,6 +14,8 @@ formulário.
 
 | Campo | Significado |
 |---|---|
+| Origem | `✎ manual` ou `🐳 docker`; só aparece quando o Docker roda um container de banco, ou quando a conexão já segue um; veja [Containers Docker](#containers-docker) |
+| Container | Com origem `docker`: o container que a conexão segue; `Enter` escolhe outro |
 | Nome | O nome mostrado na árvore e nas abas |
 | Grupo | Opcional: a pasta em que a conexão fica, como a empresa ou o cliente a que ela pertence; veja abaixo |
 | Tipo | `sqlite`, `postgres`, `mysql` ou `mariadb`; trocá-lo sugere a porta padrão (5432 ou 3306), a não ser que você tenha digitado uma |
@@ -48,6 +50,46 @@ conexão fora de qualquer pasta. Grupos têm um nível só: não há pastas dent
 No `connections.toml`, o grupo é a chave `group` da conexão (veja
 [connections.toml](../reference/config.md#connectionstoml)). A
 [linha de comando](cli.md#grupos) e o [servidor MCP](mcp.md#grupos) também usam grupos.
+
+## Containers Docker
+
+Quando o Docker roda um container PostgreSQL, MySQL ou MariaDB nesta máquina, o formulário
+começa com uma linha Origem: `✎ manual` ou `🐳 docker`. Escolher `docker` lista os
+containers, primeiro os que estão rodando (`●`), depois os parados (`○`): o banco, o
+projeto e o serviço do Compose (`loja · db`) ou o nome do container, a imagem e o endereço
+que ele publica. `↑` / `↓` andam, `Enter` (ou um clique) escolhe, `Esc` volta ao formulário.
+
+Escolher um container preenche Tipo, Host, Porta, Usuário, Senha, Database e, se estiver
+vazio, Nome. Usuário, senha e database vêm das variáveis de ambiente do container
+(`POSTGRES_USER`, `MYSQL_PASSWORD`, `MARIADB_DATABASE`…; sem usuário próprio, um container
+MySQL ou MariaDB fica com `root` e a senha de root), e cada um desses campos diz em cinza de
+onde veio o valor (`de POSTGRES_USER`). Variáveis terminadas em `_FILE` não são lidas: digite
+essa senha você mesmo. A senha é guardada como o Modo da senha manda, como qualquer outra.
+
+A conexão lembra o container: o projeto e o serviço do Compose, ou o nome do container fora
+do Compose. A cada conexão (na TUI, no Testar conexão, na CLI, no servidor MCP, nas
+exportações), o databasetui pergunta de novo ao Docker o endereço que o container publica,
+então uma porta que muda a cada `docker compose up` continua funcionando. Host e Porta
+salvos são só uma reserva, usada quando o Docker não pode ser consultado; se a conexão então
+falhar, a mensagem diz isso. Quando o Docker publica em todos os endereços (`0.0.0.0`), vale
+o Host salvo, então um Docker remoto funciona se você digitar o nome dele em Host. Um serviço
+do Compose escalado em vários containers conecta no primeiro que está rodando.
+
+- Um container rodando que não publica a porta do banco aparece em cinza e não pode ser
+  escolhido: publique a porta (`ports:` no arquivo do compose).
+- Um container parado pode ser escolhido; conectar nele avisa que ele não está rodando. O
+  databasetui nunca liga, para nem cria containers.
+- Escolher `✎ manual` desfaz o vínculo e mantém os valores. Uma conexão que segue um
+  container não usa túnel SSH, e o Tipo só oferece os bancos de rede.
+- A árvore Bancos, o Escolher conexão (`F6`) e o cabeçalho do editor marcam essas conexões
+  com `🐳` (no conjunto de ícones `none`, nada).
+
+O databasetui roda o comando `docker` (`docker ps` e `docker inspect`), então funciona com
+Docker Desktop, OrbStack, Colima e contextos do Docker. Defina `DATABASETUI_DOCKER` para rodar
+outro programa, como `podman`. O Docker tem 3 segundos para responder; quando não está
+instalado, não está rodando ou demora demais, o formulário simplesmente não tem a linha
+Origem. No `connections.toml` o vínculo é a subtabela `[connection.docker]` (veja
+[connections.toml](../reference/config.md#connectionstoml)).
 
 ## Testar conexão
 

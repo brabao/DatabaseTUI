@@ -86,6 +86,12 @@ Sem senha, o erro diz qual variável definir. Na CI:
 Túneis SSH funcionam quando nada precisa ser perguntado: uma chave no `ssh-agent` ou sem
 passphrase, e um host que já está no `known_hosts` (ou `StrictHostKeyChecking accept-new`).
 
+Uma conexão que segue um container Docker (veja
+[Containers Docker](connections.md#containers-docker)) pergunta ao Docker o endereço do
+container a cada comando. `connections` mostra o container numa coluna `docker`
+(`projeto/serviço`, o nome do container, ou `null` no JSON). Um container que não existe,
+está parado ou não publica a porta é um erro com o código `docker`.
+
 ### Grupos
 
 As conexões salvas podem estar num grupo, como uma empresa ou um cliente (veja
@@ -132,7 +138,7 @@ conexão mais execução (padrão 30 segundos).
 | Código | Significado |
 |---|---|
 | 0 | sucesso, inclusive resultado vazio |
-| 1 | erro de banco, de conexão, de SSH ou de senha |
+| 1 | erro de banco, de conexão, de SSH, do Docker ou de senha |
 | 2 | erro de uso |
 | 3 | recusado pelas regras de acesso |
 | 4 | tempo esgotado |
@@ -145,7 +151,7 @@ Em JSON o erro vai para a saída padrão, para que o agente sempre leia um JSON 
 ```
 
 Os códigos são `usage`, `read_only`, `production`, `destructive`, `rejected`,
-`connection`, `password_required`, `ssh`, `database`, `timeout` e `interrupted`. Nos
+`connection`, `password_required`, `ssh`, `docker`, `database`, `timeout` e `interrupted`. Nos
 outros formatos, a mensagem e a dica vão para o stderr. As mensagens da CLI são em
 inglês, para ficarem estáveis para agentes e scripts.
 

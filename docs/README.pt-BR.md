@@ -61,6 +61,7 @@ claude mcp add databasetui -- databasetui mcp
 - **Resultados:** uma aba de resultado por statement, seleção de intervalo, copiar em oito formatos e exportar. [Resultados](pt-BR/guides/results.md)
 - **Conexões:** SQLite, PostgreSQL 13+, MySQL 8.0+ e MariaDB 10.6+, com TLS e cancelamento de verdade no servidor. [Conexões](pt-BR/guides/connections.md)
 - **Túneis SSH:** alcançar um banco por um bastion ou uma cadeia deles. [Túneis SSH](pt-BR/guides/ssh-tunnels.md)
+- **Containers Docker:** escolha um container PostgreSQL, MySQL ou MariaDB e a conexão vem preenchida; a porta publicada é lida de novo a cada conexão. [Containers Docker](pt-BR/guides/connections.md#containers-docker)
 - **Transações:** modo autocommit ou manual por aba, com teclas de commit e rollback. [Transações](pt-BR/guides/transactions.md)
 - **Segurança em produção:** conexões de produção confirmam statements destrutivos. [Segurança em produção](pt-BR/guides/production-safety.md)
 - **Autocomplete e snippets:** palavras-chave, funções, schemas, tabelas, colunas, aliases e cláusulas `JOIN … ON`. [Autocomplete e snippets](pt-BR/guides/autocomplete-snippets.md)

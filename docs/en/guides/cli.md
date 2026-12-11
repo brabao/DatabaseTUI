@@ -86,6 +86,12 @@ When no password is found, the error names the variable to set. In CI:
 SSH tunnels work when nothing has to be asked: a key in `ssh-agent` or without a
 passphrase, and a host already in `known_hosts` (or `StrictHostKeyChecking accept-new`).
 
+A connection that follows a Docker container (see
+[Docker containers](connections.md#docker-containers)) asks Docker for the container's
+address on every command. `connections` shows the container in a `docker` column
+(`project/service`, the container's name, or `null` in JSON). A container that is missing,
+stopped or does not publish its port is an error with the code `docker`.
+
 ### Groups
 
 Saved connections can be in a group, such as a company or client (see
@@ -131,7 +137,7 @@ for the file formats). `--timeout` limits connecting plus running (default 30 se
 | Code | Meaning |
 |---|---|
 | 0 | success, also for an empty result |
-| 1 | database, connection, SSH or password error |
+| 1 | database, connection, SSH, Docker or password error |
 | 2 | usage error |
 | 3 | refused by the access rules |
 | 4 | timed out |
@@ -144,7 +150,7 @@ In JSON the error goes to standard output, so an agent always reads valid JSON:
 ```
 
 The codes are `usage`, `read_only`, `production`, `destructive`, `rejected`,
-`connection`, `password_required`, `ssh`, `database`, `timeout` and `interrupted`. In the
+`connection`, `password_required`, `ssh`, `docker`, `database`, `timeout` and `interrupted`. In the
 other formats the message and the hint go to stderr.
 
 ## Using it from an AI agent

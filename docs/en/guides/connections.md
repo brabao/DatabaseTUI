@@ -14,6 +14,8 @@ and `d` deletes it. In the form, `Tab` / `↓` and `Shift+Tab` / `↑` move betw
 
 | Field | Meaning |
 |---|---|
+| Origin | `✎ manual` or `🐳 docker`; only shown when Docker runs a database container, or the connection already follows one; see [Docker containers](#docker-containers) |
+| Container | With origin `docker`: the container the connection follows; `Enter` picks another |
 | Name | The name shown in the tree and on the tabs |
 | Group | Optional: the folder the connection goes in, such as the company or client it is for; see below |
 | Type | `sqlite`, `postgres`, `mysql` or `mariadb`; changing it suggests the default port (5432 or 3306) unless you typed one |
@@ -49,6 +51,46 @@ folders.
 In `connections.toml` the group is a `group` key of the connection (see
 [connections.toml](../reference/config.md#connectionstoml)). The
 [command line](cli.md#groups) and the [MCP server](mcp.md#groups) use groups too.
+
+## Docker containers
+
+When Docker runs a PostgreSQL, MySQL or MariaDB container on this machine, the form starts
+with an Origin row: `✎ manual` or `🐳 docker`. Choosing `docker` lists the containers, the
+running ones (`●`) first, then the stopped ones (`○`): the engine, the Compose project and
+service (`shop · db`) or the container's name, the image, and the address it publishes.
+`↑` / `↓` move, `Enter` (or a click) picks one, `Esc` goes back to the form.
+
+Picking a container fills in Type, Host, Port, User, Password, Database and, when it is
+empty, Name. User, password and database come from the container's environment
+(`POSTGRES_USER`, `MYSQL_PASSWORD`, `MARIADB_DATABASE`…; without a user of its own, a MySQL
+or MariaDB container gets `root` with its root password), and each such field says where
+its value came from in grey (`from POSTGRES_USER`). Variables ending in `_FILE` are not
+read: type that password yourself. The password is then kept as the Password mode says,
+like any other.
+
+The connection remembers the container: its Compose project and service, or the
+container's name outside Compose. Every time it connects (in the TUI, Test connection, the
+CLI, the MCP server, exports), databasetui asks Docker again for the address the container
+publishes, so a port that changes on every `docker compose up` keeps working. The saved Host
+and Port are only a fallback, used when Docker cannot be asked; a connection that then fails
+says so. When Docker publishes on all addresses (`0.0.0.0`), the saved Host is used, so a
+remote Docker host works when you type its name in Host. A Compose service scaled to several
+containers connects to the first one that runs.
+
+- A container that runs without publishing its database port is shown in grey and cannot be
+  picked: publish the port (`ports:` in the compose file).
+- A stopped container can be picked; connecting to it says it is not running. databasetui
+  never starts, stops or creates containers.
+- Choosing `✎ manual` drops the link and keeps the values. A connection that follows a
+  container cannot also use an SSH tunnel, and Type offers only the network engines.
+- The Databases tree, Choose connection (`F6`) and the editor's header mark these
+  connections with `🐳` (with the `none` icon set, nothing).
+
+databasetui runs the `docker` command (`docker ps` and `docker inspect`), so it works with
+Docker Desktop, OrbStack, Colima and Docker contexts. Set `DATABASETUI_DOCKER` to run another
+program, such as `podman`. Docker gets 3 seconds to answer; when it is not installed, not
+running or too slow, the form simply has no Origin row. In `connections.toml` the link is a
+`[connection.docker]` sub-table (see [connections.toml](../reference/config.md#connectionstoml)).
 
 ## Test connection
 
