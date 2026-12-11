@@ -46,8 +46,9 @@ const EXIT_DEADLINE: Duration = Duration::from_secs(6);
 /// ("quit with unsaved files?") is open.
 const CONFIRM_AFTER: Duration = Duration::from_millis(3_500);
 
-/// Text of the status bar's key hint, drawn on every first frame.
-const STATUS_TEXT: &str = "F12";
+/// The status bar's fullscreen toggle, drawn on every first frame of both
+/// profiles (mouse and buttons on) whatever the key bindings say.
+const STATUS_TEXT: &str = "⤢";
 
 /// A terminal query and the answer the benchmark gives to it.
 struct Query {
@@ -284,7 +285,7 @@ impl PtyChild {
             .any(|w| w == text.as_bytes())
     }
 
-    /// Waits for the first frame: the status bar's key hint and the active
+    /// Waits for the first frame: the status bar's toggles and the active
     /// tab's title both drawn. `None` past `FIRST_FRAME_DEADLINE` or if the
     /// child ended first.
     fn first_frame(&mut self, start: Instant, title: &str) -> Option<Duration> {
