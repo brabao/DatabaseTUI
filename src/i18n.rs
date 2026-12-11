@@ -360,6 +360,14 @@ pub enum Msg {
     RunCancelled,
     /// A connection could not be opened; arg `msg`.
     ConnectFailed,
+    /// A Docker-linked connection's container does not exist.
+    DockerNotFound,
+    /// A Docker-linked connection's container is stopped.
+    DockerNotRunning,
+    /// A Docker-linked connection's container does not publish the port.
+    DockerNotPublished,
+    /// Docker could not be asked; the saved host and port were used.
+    DockerFallback,
     /// An unsupported operation; arg `msg`.
     Unsupported,
     /// A connection needs a password and none is known.
@@ -1948,6 +1956,22 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::RunCancelled) => "Execução cancelada",
         (Locale::En, Msg::ConnectFailed) => "Connection failed: {msg}",
         (Locale::PtBr, Msg::ConnectFailed) => "Falha ao conectar: {msg}",
+        (Locale::En, Msg::DockerNotFound) => {
+            "container {name} not found in Docker (did you run docker compose up?)"
+        }
+        (Locale::PtBr, Msg::DockerNotFound) => {
+            "container {name} não encontrado no Docker (rodou docker compose up?)"
+        }
+        (Locale::En, Msg::DockerNotRunning) => "container {name} is not running",
+        (Locale::PtBr, Msg::DockerNotRunning) => "o container {name} não está rodando",
+        (Locale::En, Msg::DockerNotPublished) => {
+            "container {name} does not publish port {port} (add ports: to the compose file)"
+        }
+        (Locale::PtBr, Msg::DockerNotPublished) => {
+            "o container {name} não publica a porta {port} (adicione ports: no compose)"
+        }
+        (Locale::En, Msg::DockerFallback) => "Docker unavailable: used the saved {host}:{port}",
+        (Locale::PtBr, Msg::DockerFallback) => "Docker indisponível: usou {host}:{port} salvos",
         (Locale::En, Msg::Unsupported) => "Unsupported: {msg}",
         (Locale::PtBr, Msg::Unsupported) => "Não suportado: {msg}",
         (Locale::En, Msg::PasswordRequired) => "Password required",

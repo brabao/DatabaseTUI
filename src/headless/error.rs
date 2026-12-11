@@ -24,6 +24,8 @@ pub enum ErrorCode {
     PasswordRequired,
     /// The SSH tunnel failed.
     Ssh,
+    /// The Docker container of the connection cannot be reached.
+    Docker,
     /// The database reported an error.
     Database,
     /// `--timeout` expired.
@@ -44,6 +46,7 @@ impl ErrorCode {
             ErrorCode::Connection => "connection",
             ErrorCode::PasswordRequired => "password_required",
             ErrorCode::Ssh => "ssh",
+            ErrorCode::Docker => "docker",
             ErrorCode::Database => "database",
             ErrorCode::Timeout => "timeout",
             ErrorCode::Interrupted => "interrupted",
@@ -63,6 +66,7 @@ impl ErrorCode {
             ErrorCode::Connection
             | ErrorCode::PasswordRequired
             | ErrorCode::Ssh
+            | ErrorCode::Docker
             | ErrorCode::Database => 1,
         }
     }
@@ -103,6 +107,7 @@ impl CliError {
             }
             DbError::PasswordRequired => ErrorCode::PasswordRequired,
             DbError::Ssh(_) => ErrorCode::Ssh,
+            DbError::Docker(_) => ErrorCode::Docker,
             DbError::Timeout => ErrorCode::Timeout,
             DbError::Cancelled => ErrorCode::Interrupted,
             DbError::Query { .. }
@@ -134,7 +139,7 @@ mod tests {
         }
         assert_eq!(Timeout.exit_code(), 4);
         assert_eq!(Interrupted.exit_code(), 130);
-        for c in [Connection, PasswordRequired, Ssh, Database] {
+        for c in [Connection, PasswordRequired, Ssh, Docker, Database] {
             assert_eq!(c.exit_code(), 1, "{c:?}");
         }
     }
@@ -151,6 +156,7 @@ mod tests {
             (Connection, "connection"),
             (PasswordRequired, "password_required"),
             (Ssh, "ssh"),
+            (Docker, "docker"),
             (Database, "database"),
             (Timeout, "timeout"),
             (Interrupted, "interrupted"),
@@ -170,6 +176,10 @@ mod tests {
             (DbError::PasswordRequired, PasswordRequired),
             (DbError::Timeout, Timeout),
             (DbError::Cancelled, Interrupted),
+            (
+                DbError::Docker(crate::docker::LinkError::NotRunning("x".into())),
+                Docker,
+            ),
             (
                 DbError::Query {
                     message: "no such table: t".into(),
