@@ -1785,6 +1785,7 @@ mod tests {
                 tls: Default::default(),
                 tls_ca: None,
                 ssh: None,
+                docker: None,
             },
         }
     }

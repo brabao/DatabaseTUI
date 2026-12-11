@@ -221,6 +221,7 @@ pub fn parse_url(url: &str, production: bool) -> Result<ConnectionConfig, CliErr
             tls,
             tls_ca: None,
             ssh: None,
+            docker: None,
         },
     ))
 }
