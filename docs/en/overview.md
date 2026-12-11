@@ -20,6 +20,7 @@ history) and a paged Result grid around a SQL editor with tabs. The binary is ca
 - Results: one result tab per statement, range selection, copy in eight formats and export; see [Results](guides/results.md).
 - Connections: SQLite, PostgreSQL 13+, MySQL 8.0+ and MariaDB 10.6+, with TLS and a real server-side cancel; see [Connections](guides/connections.md).
 - SSH tunnels: reach a database through a bastion or a chain of them; see [SSH tunnels](guides/ssh-tunnels.md).
+- Docker containers: pick a database container and the connection is filled in, its port looked up again on every connect; see [Docker containers](guides/connections.md#docker-containers).
 - Transactions: autocommit or manual mode per tab, with commit and rollback keys; see [Transactions](guides/transactions.md).
 - Production safety: production connections confirm destructive statements; see [Production safety](guides/production-safety.md).
 - Autocomplete and snippets: keywords, functions, schemas, tables, columns, aliases and `JOIN … ON` clauses; see [Autocomplete and snippets](guides/autocomplete-snippets.md).

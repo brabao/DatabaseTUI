@@ -20,6 +20,7 @@ era `dbtui`; para continuar digitando o nome curto, `alias dbtui=databasetui`).
 - Resultados: uma aba de resultado por statement, seleção de intervalo, copiar em oito formatos e exportar; veja [Resultados](guides/results.md).
 - Conexões: SQLite, PostgreSQL 13+, MySQL 8.0+ e MariaDB 10.6+, com TLS e cancelamento de verdade no servidor; veja [Conexões](guides/connections.md).
 - Túneis SSH: alcançar um banco por um bastion ou uma cadeia deles; veja [Túneis SSH](guides/ssh-tunnels.md).
+- Containers Docker: escolha um container de banco e a conexão vem preenchida, com a porta lida de novo a cada conexão; veja [Containers Docker](guides/connections.md#containers-docker).
 - Transações: modo autocommit ou manual por aba, com teclas de commit e rollback; veja [Transações](guides/transactions.md).
 - Segurança em produção: conexões de produção confirmam statements destrutivos; veja [Segurança em produção](guides/production-safety.md).
 - Autocomplete e snippets: palavras-chave, funções, schemas, tabelas, colunas, aliases e cláusulas `JOIN … ON`; veja [Autocomplete e snippets](guides/autocomplete-snippets.md).

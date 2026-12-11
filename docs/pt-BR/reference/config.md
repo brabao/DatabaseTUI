@@ -283,3 +283,28 @@ host = "bastion-prod"       # um alias do ~/.ssh/config, ou um nome de host / IP
 # identity_file = "~/.ssh/id_ed25519"
 secrets = "keyring"         # keyring | ask | none (senhas SSH e passphrases)
 ```
+
+Uma conexão que segue um container Docker (veja
+[Containers Docker](../guides/connections.md#containers-docker)) tem, no lugar dela, uma
+subtabela `[connection.docker]`; `host` e `port` dela são só uma reserva para quando o Docker
+não pode ser consultado:
+
+```toml
+[[connection]]
+id = "loja-db"
+name = "loja-db"
+kind = "postgres"
+host = "127.0.0.1"          # reserva, e o host usado quando o Docker publica em 0.0.0.0
+port = 55432                # reserva: a porta real é perguntada ao Docker a cada conexão
+user = "app"
+database = "app"
+
+[connection.docker]
+project = "loja"            # o projeto do Compose (label com.docker.compose.project)
+service = "db"              # o serviço do Compose (label com.docker.compose.service)
+# container = "legado-mysql"  # fora do Compose: o nome do container, no lugar de project e service
+# container_port = 5432     # a porta do banco dentro do container; padrão 5432 ou 3306
+```
+
+Uma conexão com `[connection.ssh]` e `[connection.docker]` ao mesmo tempo usa o túnel e
+ignora o container.

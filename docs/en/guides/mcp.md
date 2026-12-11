@@ -118,7 +118,7 @@ group.
 
 | Tool | What it does |
 |---|---|
-| `list_connections` | the connections the server sees, and `"access": "read"` or `"write"` for each |
+| `list_connections` | the connections the server sees, and `"access": "read"` or `"write"` for each; `docker` names the container a connection follows (see [Docker containers](connections.md#docker-containers)) |
 | `list_schemas` | the schemas of a connection (the databases, on MySQL and MariaDB) |
 | `list_tables` | the tables and views of a schema (default: the connection's default schema) |
 | `describe_table` | a table's columns, foreign keys in both directions and indexes |

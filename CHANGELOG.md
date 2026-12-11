@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Connections from Docker containers: when Docker runs a PostgreSQL, MySQL or MariaDB
+  container, the connection form starts with an Origin row (`✎ manual` / `🐳 docker`).
+  Choosing `docker` lists the containers (running first, with the Compose project and
+  service, the image and the published address); picking one fills in the type, host, port,
+  user, password and database from the container, each value showing the variable it came
+  from. Containers that publish no port are shown in grey and cannot be picked.
+- The connection remembers the container (`[connection.docker]` in `connections.toml`: the
+  Compose project and service, or the container's name) and asks Docker for its published
+  port on every connect, in the TUI, the CLI, the MCP server and exports, so a port that
+  changes on every `docker compose up` keeps working. The saved host and port are a fallback
+  for when Docker cannot be asked. A missing or stopped container, or one that does not
+  publish its port, gets a clear message, and the code `docker` in the CLI and MCP.
+  databasetui never starts or stops containers. `DATABASETUI_DOCKER` runs another program,
+  such as `podman`.
+- Engine icons on the form's Type row and in Choose connection (`F6`); a `🐳` after the
+  name of a connection that follows a container in the Databases tree, `F6` and the editor's
+  header. `databasetui connections` and the MCP `list_connections` gain a `docker` column.
+
 ## [0.10.0] - 2026-12-10
 
 ### Added

@@ -282,3 +282,27 @@ host = "bastion-prod"       # an alias of ~/.ssh/config, or a host name / IP
 # identity_file = "~/.ssh/id_ed25519"
 secrets = "keyring"         # keyring | ask | none (SSH passwords and passphrases)
 ```
+
+A connection that follows a Docker container (see
+[Docker containers](../guides/connections.md#docker-containers)) has a `[connection.docker]`
+sub-table instead; its `host` and `port` are only a fallback for when Docker cannot be asked:
+
+```toml
+[[connection]]
+id = "shop-db"
+name = "shop-db"
+kind = "postgres"
+host = "127.0.0.1"          # fallback, and the host used when Docker publishes on 0.0.0.0
+port = 55432                # fallback: the real port is asked of Docker on every connect
+user = "app"
+database = "app"
+
+[connection.docker]
+project = "shop"            # the Compose project (label com.docker.compose.project)
+service = "db"              # the Compose service (label com.docker.compose.service)
+# container = "legacy-mysql"  # outside Compose: the container's name, instead of project and service
+# container_port = 5432     # the database's port inside the container; default 5432 or 3306
+```
+
+A connection with both `[connection.ssh]` and `[connection.docker]` uses the tunnel and
+ignores the container.

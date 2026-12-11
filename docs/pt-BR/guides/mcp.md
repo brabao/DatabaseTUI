@@ -116,7 +116,7 @@ o `group` de cada conexão e, com `group`, lista só aquele grupo.
 
 | Ferramenta | O que faz |
 |---|---|
-| `list_connections` | as conexões que o servidor enxerga, com `"access": "read"` ou `"write"` em cada uma |
+| `list_connections` | as conexões que o servidor enxerga, com `"access": "read"` ou `"write"` em cada uma; `docker` diz o container que a conexão segue (veja [Containers Docker](connections.md#containers-docker)) |
 | `list_schemas` | os schemas de uma conexão (os bancos, no MySQL e no MariaDB) |
 | `list_tables` | as tabelas e views de um schema (padrão: o schema padrão da conexão) |
 | `describe_table` | as colunas de uma tabela, as chaves estrangeiras nos dois sentidos e os índices |
