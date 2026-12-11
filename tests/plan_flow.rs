@@ -451,8 +451,10 @@ fn explain_over_a_running_statement_in_a_transaction_asks() {
     });
     t.type_str("\nselect slow;");
     t.plain(KeyCode::F(5));
-    t.pump_until("the statement", TIMEOUT, |a| {
-        !a.tabs().active().results.is_empty()
+    // On the server, not just started by the worker: a cancel queued
+    // before the server gets it would skip the statement altogether.
+    t.pump_until("the statement", TIMEOUT, |_| {
+        server.executed().iter().any(|s| s == "select slow")
     });
     t.type_str("\nselect 2");
     ctrl_e(&mut t);
