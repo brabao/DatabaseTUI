@@ -145,6 +145,10 @@ pub enum Icon {
     Failed,
     /// A connection's database engine.
     Engine(DriverKind),
+    /// A connection linked to a Docker container (a tree badge).
+    Docker,
+    /// A connection typed by hand (the form's origin choice).
+    Manual,
 }
 
 impl Icon {
@@ -256,9 +260,13 @@ fn unicode(icon: Icon) -> Option<&'static str> {
         Icon::Regex => ".*",
         Icon::Succeeded => "✓",
         Icon::Failed => "✗",
-        Icon::File | Icon::FolderClosed | Icon::FolderOpen | Icon::Database | Icon::Engine(_) => {
-            return None
-        }
+        Icon::Manual => "✎",
+        Icon::File
+        | Icon::FolderClosed
+        | Icon::FolderOpen
+        | Icon::Database
+        | Icon::Engine(_)
+        | Icon::Docker => return None,
     })
 }
 
@@ -273,6 +281,7 @@ fn emoji(icon: Icon) -> Option<&'static str> {
         Icon::Engine(DriverKind::Mysql) => "🐬",
         Icon::Engine(DriverKind::Mariadb) => "🦭",
         Icon::Engine(DriverKind::Sqlite) => "🪶",
+        Icon::Docker => "🐳",
         _ => return None,
     })
 }
@@ -340,6 +349,8 @@ fn nerd(icon: Icon) -> &'static str {
         Icon::Engine(DriverKind::Mysql) => "\u{e704}",
         Icon::Engine(DriverKind::Mariadb) => "\u{e828}",
         Icon::Engine(DriverKind::Sqlite) => "\u{e7c4}",
+        Icon::Docker => "\u{f0868}",
+        Icon::Manual => "\u{f03eb}",
     }
 }
 
@@ -394,6 +405,19 @@ mod tests {
             Some("🐘")
         );
         assert_eq!(glyph(IconSet::Emoji, Icon::Database), Some("🛢\u{fe0f}"));
+    }
+
+    #[test]
+    fn docker_and_manual_glyphs() {
+        assert_eq!(glyph(IconSet::Emoji, Icon::Docker), Some("🐳"));
+        assert_eq!(glyph(IconSet::Nerd, Icon::Docker), Some("\u{f0868}"));
+        assert_eq!(glyph(IconSet::None, Icon::Docker), None);
+        assert_eq!(glyph(IconSet::Emoji, Icon::Manual), Some("✎"));
+        assert_eq!(glyph(IconSet::None, Icon::Manual), Some("✎"));
+        assert_eq!(glyph(IconSet::Nerd, Icon::Manual), Some("\u{f03eb}"));
+        assert_eq!(glyph(IconSet::Emoji, Icon::Docker).unwrap().width(), 2);
+        assert_eq!(glyph(IconSet::Nerd, Icon::Docker).unwrap().width(), 1);
+        assert!(!Icon::BUTTONS.contains(&Icon::Docker));
     }
 
     #[test]
