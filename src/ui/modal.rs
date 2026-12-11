@@ -28,8 +28,8 @@ use crate::sql::safety::DestructiveReason;
 use crate::sql::Dialect;
 use crate::ssh::HopLabel;
 use crate::ui::button_bar::{Button, ButtonBar, ButtonId, Tone};
-use crate::ui::icons::IconSet;
-use crate::ui::theme::Theme;
+use crate::ui::icons::{glyph, Icon, IconSet};
+use crate::ui::theme::{engine_color, Theme};
 
 mod connection_form;
 mod form_docker;
@@ -2239,10 +2239,21 @@ impl Widget for ModalView<'_> {
                                 } else {
                                     ""
                                 };
-                                let mut spans = vec![
-                                    Span::raw(indent),
-                                    Span::styled(format!(" {} ", c.name), st),
-                                ];
+                                let mut spans = vec![Span::raw(indent), Span::styled(" ", st)];
+                                if let Some(g) = glyph(self.icons, Icon::Engine(c.kind)) {
+                                    let fg = match self.icons {
+                                        IconSet::Nerd => engine_color(c.kind),
+                                        IconSet::Emoji | IconSet::None => None,
+                                    };
+                                    let style = fg.map_or(st, |color| st.fg(color));
+                                    spans.push(Span::styled(format!("{g} "), style));
+                                }
+                                spans.push(Span::styled(format!("{} ", c.name), st));
+                                if let Some(g) =
+                                    glyph(self.icons, Icon::Docker).filter(|_| c.docker().is_some())
+                                {
+                                    spans.push(Span::styled(format!("{g} "), st.fg(t.dim)));
+                                }
                                 if c.production {
                                     spans
                                         .push(Span::styled("●", Style::default().fg(t.production)));
@@ -4039,6 +4050,26 @@ mod tests {
                 params: ConnectionParams::Sqlite { path: "/p".into() },
             })
             .collect()
+    }
+
+    #[test]
+    fn picker_shows_engine_and_docker() {
+        init(Locale::PtBr);
+        let mut conns = grouped_conns();
+        conns[0] = net_conn(TxDefault::Default);
+        if let ConnectionParams::Network { docker, .. } = &mut conns[0].params {
+            *docker = Some(DockerLink {
+                target: DockerTarget::Container {
+                    container: "x".into(),
+                },
+                container_port: None,
+            });
+        }
+        let m = Modal::ConnectionPicker { selected: 0 };
+        let text = render(&m, &conns);
+        assert_eq!(text.matches('🐳').count(), 1, "{text}");
+        assert!(text.contains('🐘'), "{text}");
+        assert!(text.contains('🪶'), "{text}");
     }
 
     #[test]

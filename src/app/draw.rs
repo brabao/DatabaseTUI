@@ -152,6 +152,11 @@ impl App {
         hits.push((at, w, ButtonId::Action(Action::ChooseConnection), tip));
         at += w;
         spans.push(Span::styled(text, style));
+        if let Some(g) = glyph(self.icons, Icon::Docker).filter(|_| conn.docker().is_some()) {
+            let text = format!(" {g}");
+            at += width(&text);
+            spans.push(Span::styled(text, Style::default().fg(theme.dim)));
+        }
         let shown = tab.shown_tx();
         if let Some(tx) = tx_indicator(shown, tab.tx_mode) {
             spans.push(Span::raw(" "));

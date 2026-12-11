@@ -258,6 +258,13 @@ impl DbTree {
         self.connections.iter().find(|c| c.id == id).map(|c| c.kind)
     }
 
+    /// Whether the connection follows a Docker container.
+    pub fn docker_of(&self, id: &str) -> bool {
+        self.connections
+            .iter()
+            .any(|c| c.id == id && c.docker().is_some())
+    }
+
     /// Replaces the connection list, forgetting state of removed connections.
     pub fn set_connections(&mut self, conns: &[ConnectionConfig]) {
         self.connections = conns.to_vec();
@@ -1077,6 +1084,11 @@ impl Widget for DbTreePanel<'_> {
                 style = style.add_modifier(Modifier::BOLD);
             }
             spans.push(Span::styled(r.label.clone(), style));
+            if let Some(NodeKey::Conn(id)) = &r.key {
+                if let Some(g) = glyph(self.set, Icon::Docker).filter(|_| s.docker_of(id)) {
+                    spans.push(Span::styled(format!(" {g}"), Style::default().fg(t.dim)));
+                }
+            }
             if r.loading {
                 spans.push(Span::styled(
                     format!(" {}", tr(Msg::DbTreeLoading)),
@@ -2133,6 +2145,32 @@ mod tests {
             "{}",
             row_text(&buf, 3)
         );
+    }
+
+    #[test]
+    fn tree_marks_docker_connections() {
+        i18n::init(Locale::PtBr);
+        let (mut tree, cache) = icon_tree();
+        let mut pg = pg_conn();
+        if let ConnectionParams::Network { docker, .. } = &mut pg.params {
+            *docker = Some(crate::config::connections::DockerLink {
+                target: crate::config::connections::DockerTarget::Container {
+                    container: "pg".into(),
+                },
+                container_port: None,
+            });
+        }
+        let mut prod = conn_with_id("c2");
+        prod.name = "Prod".into();
+        prod.production = true;
+        tree.set_connections(&[pg, prod]);
+        assert!(tree.docker_of("pg"));
+        assert!(!tree.docker_of("c2"));
+        let (buf, _) = draw_set(&tree, &cache, IconSet::Emoji, 40, 8);
+        assert!(row_text(&buf, 1).contains("PG 🐳"), "{}", row_text(&buf, 1));
+        assert!(!row_text(&buf, 6).contains('🐳'), "{}", row_text(&buf, 6));
+        let (buf, _) = draw_set(&tree, &cache, IconSet::None, 40, 8);
+        assert!(!row_text(&buf, 1).contains('🐳'), "{}", row_text(&buf, 1));
     }
 
     #[test]
