@@ -71,6 +71,9 @@ pub enum AppEvent {
         /// The resolution, or the localized config error.
         result: Result<crate::ui::modal::SshPreview, String>,
     },
+    /// What the connection form's Docker scan found, or why it could not
+    /// look (see [`App::sync_docker_scan`](super::App)).
+    DockerScan(Result<Vec<crate::docker::Candidate>, String>),
     /// An SSH tunnel asks the user something (sent by the
     /// [`UiPrompter`](super::ssh::UiPrompter)); the answer goes to `reply`.
     SshPrompt {
