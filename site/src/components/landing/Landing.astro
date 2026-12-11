@@ -24,7 +24,7 @@ const docsUrl = (feature: Feature) => `${base}/${locale}/${feature.docs}/`;
 const groups = chapters.map((mode) => ({ mode, items: features.filter((f) => f.mode === mode) }));
 ---
 
-<Layout locale={locale} description={landing[locale].description}>
+<Layout locale={locale} title={landing[locale].title} description={landing[locale].description}>
   <div class="landing">
     <div class="backdrop" aria-hidden="true"></div>
     <Hero locale={locale} />
