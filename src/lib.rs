@@ -8,6 +8,7 @@ pub mod cli;
 pub mod clipboard;
 pub mod config;
 pub mod db;
+pub mod docker;
 pub mod editor;
 pub mod export;
 pub mod format;
