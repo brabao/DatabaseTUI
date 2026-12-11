@@ -76,6 +76,10 @@ pub enum DbError {
     /// `DbError` several times larger).
     #[error("ssh: {0}")]
     Ssh(Box<SshError>),
+    /// The Docker container of a Docker-linked connection cannot be
+    /// reached (not found, stopped, port not published).
+    #[error("docker: {0:?}")]
+    Docker(crate::docker::LinkError),
 }
 
 impl DbError {
@@ -96,6 +100,17 @@ impl DbError {
             DbError::CancelFailed(m) => trf(Msg::CancelFailed, &[("msg", m)]),
             DbError::CancelTimeout => tr(Msg::CancelTimeout).to_string(),
             DbError::Ssh(e) => e.localized(),
+            DbError::Docker(e) => match e {
+                crate::docker::LinkError::NotFound(name) => {
+                    trf(Msg::DockerNotFound, &[("name", name)])
+                }
+                crate::docker::LinkError::NotRunning(name) => {
+                    trf(Msg::DockerNotRunning, &[("name", name)])
+                }
+                crate::docker::LinkError::NotPublished(name, port) => {
+                    trf(Msg::DockerNotPublished, &[("name", name), ("port", port)])
+                }
+            },
         }
     }
 }
@@ -521,6 +536,8 @@ async fn connect_with(
     timeout: Duration,
     access: Access,
 ) -> Result<Box<dyn Session>, DbError> {
+    let (resolved, docker_note) = docker_target(&crate::docker::SystemRunner, cfg).await?;
+    let cfg = &resolved;
     let password = password_for(cfg, &ctx.secrets).await?;
     let via = match &cfg.params {
         ConnectionParams::Network { ssh: Some(_), .. } => {
@@ -559,12 +576,51 @@ async fn connect_with(
     let connected = tokio::time::timeout(timeout, driver.connect(&target))
         .await
         .unwrap_or(Err(DbError::Timeout));
+    // Docker was not there to ask: say the saved address was used.
+    let connected = match (connected, docker_note) {
+        (Err(DbError::Connect(m)), Some(note)) => Err(DbError::Connect(format!("{m} ({note})"))),
+        (other, _) => other,
+    };
     match via {
         None => connected,
         Some(lease) => match connected {
             Ok(session) => Ok(Box::new(net::Tunneled::new(session, lease))),
             Err(e) => Err(net::connect_failed_through(e, &lease)),
         },
+    }
+}
+
+/// `cfg` with the host and port its Docker container publishes now (see
+/// [`ConnectionConfig::docker`]), and, when Docker could not be asked, the
+/// note for a failed connect to the saved host and port; `cfg` as is
+/// without a container.
+async fn docker_target(
+    r: &dyn crate::docker::Runner,
+    cfg: &ConnectionConfig,
+) -> Result<(ConnectionConfig, Option<String>), DbError> {
+    let Some(link) = cfg.docker() else {
+        return Ok((cfg.clone(), None));
+    };
+    let mut out = cfg.clone();
+    let ConnectionParams::Network { host, port, .. } = &mut out.params else {
+        return Ok((out, None));
+    };
+    match crate::docker::resolve(r, link, cfg.kind, host)
+        .await
+        .map_err(DbError::Docker)?
+    {
+        crate::docker::Resolved::At { host: h, port: p } => {
+            *host = h;
+            *port = p;
+            Ok((out, None))
+        }
+        crate::docker::Resolved::Unavailable(_) => {
+            let note = crate::i18n::trf(
+                crate::i18n::Msg::DockerFallback,
+                &[("host", host), ("port", port)],
+            );
+            Ok((out, Some(note)))
+        }
     }
 }
 
@@ -692,6 +748,118 @@ mod tests {
 
     fn secrets() -> Secrets {
         Secrets::new(Arc::new(MemorySecretStore::new()))
+    }
+
+    /// A `docker` command that answers each call with the next answer.
+    struct Docker(std::sync::Mutex<Vec<Result<String, String>>>);
+
+    #[async_trait::async_trait]
+    impl crate::docker::Runner for Docker {
+        async fn run(&self, _: &[String]) -> Result<Vec<u8>, crate::docker::Unavailable> {
+            let mut answers = self.0.lock().unwrap();
+            assert!(!answers.is_empty(), "docker called once too often");
+            answers
+                .remove(0)
+                .map(String::into_bytes)
+                .map_err(crate::docker::Unavailable)
+        }
+    }
+
+    fn docker(answers: Vec<Result<&str, &str>>) -> Docker {
+        Docker(std::sync::Mutex::new(
+            answers
+                .into_iter()
+                .map(|a| a.map(str::to_owned).map_err(str::to_owned))
+                .collect(),
+        ))
+    }
+
+    /// `docker inspect` of one container publishing 5432 on `port`.
+    fn inspect_running(running: bool, port: &str) -> String {
+        serde_json::json!([{
+            "Name": "/meuprojeto-db-1",
+            "Config": {"Image": "postgres:16", "Labels": {
+                "com.docker.compose.project": "meuprojeto",
+                "com.docker.compose.service": "db"}},
+            "State": {"Running": running},
+            "NetworkSettings": {"Ports": {"5432/tcp": [{"HostIp": "0.0.0.0", "HostPort": port}]}},
+        }])
+        .to_string()
+    }
+
+    fn linked() -> ConnectionConfig {
+        let mut c = network(PasswordMode::None);
+        if let ConnectionParams::Network {
+            host, port, docker, ..
+        } = &mut c.params
+        {
+            *host = "127.0.0.1".into();
+            *port = 1;
+            *docker = Some(crate::config::connections::DockerLink {
+                target: crate::config::connections::DockerTarget::Compose {
+                    project: "meuprojeto".into(),
+                    service: "db".into(),
+                },
+                container_port: None,
+            });
+        }
+        c
+    }
+
+    fn host_port(c: &ConnectionConfig) -> (String, u16) {
+        match &c.params {
+            ConnectionParams::Network { host, port, .. } => (host.clone(), *port),
+            ConnectionParams::Sqlite { .. } => unreachable!(),
+        }
+    }
+
+    #[tokio::test]
+    async fn docker_target_swaps_host_and_port() {
+        let d = docker(vec![Ok("abc\n"), Ok(&inspect_running(true, "55432"))]);
+        let (cfg, note) = docker_target(&d, &linked()).await.unwrap();
+        assert_eq!(host_port(&cfg), ("127.0.0.1".into(), 55432));
+        assert_eq!(cfg.id, "pg");
+        assert_eq!(note, None);
+    }
+
+    #[tokio::test]
+    async fn docker_target_without_link_is_identity() {
+        let d = docker(vec![]);
+        let cfg = network(PasswordMode::None);
+        let (got, note) = docker_target(&d, &cfg).await.unwrap();
+        assert_eq!(got, cfg);
+        assert_eq!(note, None);
+    }
+
+    #[tokio::test]
+    async fn docker_target_fallback_note() {
+        let d = docker(vec![Err("docker: daemon down")]);
+        let (cfg, note) = docker_target(&d, &linked()).await.unwrap();
+        assert_eq!(host_port(&cfg), ("127.0.0.1".into(), 1));
+        let note = note.unwrap();
+        assert!(note.contains("127.0.0.1:1"), "{note}");
+    }
+
+    #[tokio::test]
+    async fn docker_target_errors_map() {
+        let d = docker(vec![Ok("abc\n"), Ok(&inspect_running(false, ""))]);
+        let err = docker_target(&d, &linked()).await.unwrap_err();
+        assert!(matches!(
+            err,
+            DbError::Docker(crate::docker::LinkError::NotRunning(_))
+        ));
+        assert!(
+            err.localized().contains("meuprojeto · db"),
+            "{}",
+            err.localized()
+        );
+        let d = docker(vec![Ok("")]);
+        let err = docker_target(&d, &linked()).await.unwrap_err();
+        assert!(
+            err.localized().contains("docker compose up"),
+            "{}",
+            err.localized()
+        );
     }
 
     /// A headless context on `s`, with tunnels that are never used.
