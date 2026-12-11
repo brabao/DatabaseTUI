@@ -598,6 +598,7 @@ impl App {
                 theme,
                 bindings: &self.bindings,
                 buttons: self.buttons_on(),
+                icons: self.icons,
             };
             let cursor = view.cursor(area);
             hits.push(view.rect(area), Target::Modal);

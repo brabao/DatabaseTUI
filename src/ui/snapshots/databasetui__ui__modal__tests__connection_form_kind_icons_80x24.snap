@@ -1,0 +1,29 @@
+---
+source: src/ui/modal.rs
+assertion_line: 5546
+expression: term.backend()
+---
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"     ╭ Nova conexão ────────────────────────────────────────────────────×─╮     "
+"     │ Origem         ✎ manual  🐳 docker                                 │     " Hidden by multi-width symbols: [(33, " ")]
+"     │ Nome                                                               │     "
+"     │ Grupo                                                              │     "
+"     │ Tipo           🪶 sqlite  🐘 postgres  🐬 mysql  🦭 mariadb        │     " Hidden by multi-width symbols: [(23, " "), (34, " "), (47, " "), (57, " ")]
+"     │ Caminho                                                            │     "
+"     │ Produção       [ ] não                                             │     "
+"     │ Transações     padrão  auto  manual                                │     "
+"     ╰─[Salvar Enter][Testar conexão Ctrl+T][Cancelar Esc]────────────────╯     "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "

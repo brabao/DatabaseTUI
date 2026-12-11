@@ -1,5 +1,6 @@
 ---
 source: src/ui/modal.rs
+assertion_line: 5254
 expression: with_buttons(&m).backend()
 ---
 "                                                                                "
@@ -9,7 +10,7 @@ expression: with_buttons(&m).backend()
 "     ╭ Editar conexão ──────────────────────────────────────────────────×─╮     "
 "     │ Nome           app                                                 │     "
 "     │ Grupo                                                              │     "
-"     │ Tipo           sqlite  postgres  mysql  mariadb                    │     "
+"     │ Tipo           🪶 sqlite  🐘 postgres  🐬 mysql  🦭 mariadb        │     " Hidden by multi-width symbols: [(23, " "), (34, " "), (47, " "), (57, " ")]
 "     │ Host           db.example.com                                      │     "
 "     │ Porta          5433                                                │     "
 "     │ Usuário        app                                                 │     "

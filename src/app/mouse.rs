@@ -796,6 +796,7 @@ impl App {
             theme: &self.theme,
             bindings: &self.bindings,
             buttons: true,
+            icons: self.icons,
         }
         .buttons()
     }
