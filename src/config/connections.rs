@@ -78,6 +78,17 @@ impl ConnectionConfig {
             ConnectionParams::Sqlite { .. } => None,
         }
     }
+
+    /// The Docker container of this connection; `None` without one, for
+    /// SQLite, and when an SSH tunnel is set (the tunnel wins).
+    pub fn docker(&self) -> Option<&DockerLink> {
+        match &self.params {
+            ConnectionParams::Network {
+                docker, ssh: None, ..
+            } => docker.as_ref(),
+            _ => None,
+        }
+    }
 }
 
 /// Where a network connection's password comes from. The password itself is
@@ -209,6 +220,9 @@ fn is_false(b: &bool) -> bool {
 /// sibling `kind` field of [`ConnectionConfig`]. The variants are told apart
 /// by their required fields (`path` against `host`, `port` and `user`); the
 /// newer network fields are all defaulted so older files keep loading.
+// A config value, cloned rarely and never kept in bulk: the size of the
+// network variant does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ConnectionParams {
@@ -240,7 +254,70 @@ pub enum ConnectionParams {
         /// `[connection.ssh]` subtable; absent from files without one).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ssh: Option<SshParams>,
+        /// The Docker container the server runs in, if any (a
+        /// `[connection.docker]` subtable): its published port is looked
+        /// up again at each connect, `host` and `port` being the fallback.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        docker: Option<DockerLink>,
     },
+}
+
+/// The container of a Docker-linked connection: the `[connection.docker]`
+/// table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DockerLink {
+    /// Which container.
+    #[serde(flatten)]
+    pub target: DockerTarget,
+    /// The database's port inside the container; `None` is the engine's
+    /// default port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_port: Option<u16>,
+}
+
+/// How a Docker-linked connection finds its container.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum DockerTarget {
+    /// A Compose service: the same project and service survive `docker
+    /// compose down` and `up`, the container itself does not.
+    Compose {
+        /// `com.docker.compose.project`.
+        project: String,
+        /// `com.docker.compose.service`.
+        service: String,
+    },
+    /// A container outside Compose, by name.
+    Container {
+        /// The container's name.
+        container: String,
+    },
+}
+
+impl DockerLink {
+    /// The container as the UI names it: "project · service", or its name.
+    pub fn label(&self) -> String {
+        match &self.target {
+            DockerTarget::Compose { project, service } => format!("{project} · {service}"),
+            DockerTarget::Container { container } => container.clone(),
+        }
+    }
+
+    /// The container as the CLI prints it: "project/service", or its name.
+    pub fn cli_text(&self) -> String {
+        match &self.target {
+            DockerTarget::Compose { project, service } => format!("{project}/{service}"),
+            DockerTarget::Container { container } => container.clone(),
+        }
+    }
+
+    /// The database's port inside the container, for an engine.
+    pub fn port_in(&self, kind: DriverKind) -> u16 {
+        self.container_port.unwrap_or(match kind {
+            DriverKind::Postgres => 5432,
+            DriverKind::Mysql | DriverKind::Mariadb | DriverKind::Sqlite => 3306,
+        })
+    }
 }
 
 /// The SSH tunnel of a network connection: the `[connection.ssh]` table.
@@ -555,6 +632,7 @@ user = "me"
                 tls: TlsMode::Prefer,
                 tls_ca: None,
                 ssh: None,
+                docker: None,
             },
         }
     }
@@ -571,6 +649,7 @@ user = "me"
             tls: TlsMode::VerifyFull,
             tls_ca: Some("/x/ca.pem".into()),
             ssh: None,
+            docker: None,
         };
         let file = File {
             connection: vec![c.clone()],
@@ -671,6 +750,120 @@ secrets = "keyring"
         assert!(!text.contains("ssh"), "{text}");
         let again: File = toml::from_str(&text).unwrap();
         assert_eq!(again.connection, file.connection);
+    }
+
+    const DOCKER_COMPOSE_TOML: &str = r#"
+[[connection]]
+id = "d"
+name = "meuprojeto-db"
+kind = "postgres"
+host = "127.0.0.1"
+port = 55432
+user = "app"
+database = "app"
+
+[connection.docker]
+project = "meuprojeto"
+service = "db"
+container_port = 5432
+"#;
+
+    const DOCKER_CONTAINER_TOML: &str = r#"
+[[connection]]
+id = "c"
+name = "legado"
+kind = "mysql"
+host = "127.0.0.1"
+port = 3307
+user = "root"
+
+[connection.docker]
+container = "legado-mysql"
+"#;
+
+    #[test]
+    fn docker_compose_round_trips() {
+        let file: File = toml::from_str(DOCKER_COMPOSE_TOML).unwrap();
+        let link = file.connection[0].docker().cloned();
+        assert_eq!(
+            link,
+            Some(DockerLink {
+                target: DockerTarget::Compose {
+                    project: "meuprojeto".into(),
+                    service: "db".into(),
+                },
+                container_port: Some(5432),
+            })
+        );
+        let text = toml::to_string(&file).unwrap();
+        assert!(text.contains("[connection.docker]"), "{text}");
+        assert!(text.contains("project = \"meuprojeto\""), "{text}");
+        let again: File = toml::from_str(&text).unwrap();
+        assert_eq!(again.connection, file.connection);
+    }
+
+    #[test]
+    fn docker_container_round_trips() {
+        let file: File = toml::from_str(DOCKER_CONTAINER_TOML).unwrap();
+        let link = file.connection[0].docker().cloned().unwrap();
+        assert_eq!(
+            link.target,
+            DockerTarget::Container {
+                container: "legado-mysql".into()
+            }
+        );
+        assert_eq!(link.container_port, None);
+        let text = toml::to_string(&file).unwrap();
+        assert!(!text.contains("container_port"), "{text}");
+        let again: File = toml::from_str(&text).unwrap();
+        assert_eq!(again.connection, file.connection);
+    }
+
+    #[test]
+    fn old_files_have_no_docker() {
+        let file: File = toml::from_str(OLD_TOML).unwrap();
+        assert!(file.connection.iter().all(|c| c.docker().is_none()));
+        let text = toml::to_string(&file).unwrap();
+        assert!(!text.contains("docker"), "{text}");
+    }
+
+    #[test]
+    fn ssh_wins_over_docker() {
+        let mut file: File = toml::from_str(DOCKER_COMPOSE_TOML).unwrap();
+        if let ConnectionParams::Network { ssh, .. } = &mut file.connection[0].params {
+            *ssh = Some(SshParams {
+                host: "bastion".into(),
+                user: None,
+                port: None,
+                identity_file: None,
+                secrets: PasswordMode::Keyring,
+            });
+        }
+        assert_eq!(file.connection[0].docker(), None);
+    }
+
+    #[test]
+    fn docker_label_and_port() {
+        let compose = DockerLink {
+            target: DockerTarget::Compose {
+                project: "meuprojeto".into(),
+                service: "db".into(),
+            },
+            container_port: None,
+        };
+        assert_eq!(compose.label(), "meuprojeto · db");
+        assert_eq!(compose.cli_text(), "meuprojeto/db");
+        assert_eq!(compose.port_in(DriverKind::Mysql), 3306);
+        assert_eq!(compose.port_in(DriverKind::Postgres), 5432);
+        let named = DockerLink {
+            target: DockerTarget::Container {
+                container: "legado".into(),
+            },
+            container_port: Some(3307),
+        };
+        assert_eq!(named.label(), "legado");
+        assert_eq!(named.cli_text(), "legado");
+        assert_eq!(named.port_in(DriverKind::Mysql), 3307);
     }
 
     #[test]

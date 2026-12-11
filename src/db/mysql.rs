@@ -1818,6 +1818,7 @@ mod tests {
                     tls,
                     tls_ca: None,
                     ssh: None,
+                    docker: None,
                 },
             },
             database: database.map(str::to_owned),

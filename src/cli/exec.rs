@@ -464,6 +464,7 @@ mod tests {
                 tls: TlsMode::Prefer,
                 tls_ca: None,
                 ssh: None,
+                docker: None,
             },
         }
     }

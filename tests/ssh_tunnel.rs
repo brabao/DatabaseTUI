@@ -1475,6 +1475,7 @@ fn tunnel_config(ssh_host: &str, db: std::net::SocketAddr, mode: PasswordMode) -
                 identity_file: None,
                 secrets: mode,
             }),
+            docker: None,
         },
     }
 }

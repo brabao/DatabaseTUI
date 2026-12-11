@@ -667,6 +667,7 @@ mod tests {
                         identity_file: None,
                         secrets: PasswordMode::None,
                     }),
+                    docker: None,
                 },
             },
             ConnectionConfig {

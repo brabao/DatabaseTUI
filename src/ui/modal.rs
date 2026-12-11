@@ -3160,6 +3160,7 @@ mod tests {
                 tls: TlsMode::VerifyFull,
                 tls_ca: Some("/etc/ca.pem".into()),
                 ssh: None,
+                docker: None,
             },
         }
     }
@@ -3506,6 +3507,7 @@ mod tests {
                 tls: TlsMode::VerifyCa,
                 tls_ca: None,
                 ssh: None,
+                docker: None,
             }
         );
         assert_eq!(password.as_ref().map(Secret::expose), Some("s3cret"));

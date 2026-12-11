@@ -417,6 +417,7 @@ impl ConnectionFormState {
                 tls,
                 tls_ca,
                 ssh,
+                docker: _,
             } => {
                 f.host = host.clone();
                 f.port = port.to_string();
@@ -637,6 +638,7 @@ impl ConnectionFormState {
                 tls: self.tls,
                 tls_ca: (!ca.is_empty()).then(|| crate::paths::resolve_user_path(ca)),
                 ssh: self.ssh_params()?,
+                docker: None,
             }
         };
         let config = ConnectionConfig {

@@ -1047,6 +1047,7 @@ mod tests {
                     identity_file: None,
                     secrets: PasswordMode::Ask,
                 }),
+                docker: None,
             },
         }
     }
