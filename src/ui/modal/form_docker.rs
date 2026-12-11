@@ -51,7 +51,9 @@ pub(super) fn list_key(form: &mut ConnectionFormState, key: KeyEvent) -> ModalOu
             Some(c) if c.selectable => {
                 form.apply_candidate(&c);
                 form.docker_picker = None;
-                form.field = FormField::Container;
+                // Off the Container row, whose Enter opens the list: the
+                // next Enter saves.
+                form.field = FormField::Name;
             }
             Some(_) => form.error = Some(Msg::FormDockerUnpublished),
             None => {}

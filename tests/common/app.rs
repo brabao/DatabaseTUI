@@ -15,6 +15,7 @@ use databasetui::app::ssh::UiPrompter;
 use databasetui::app::{App, Control};
 use databasetui::clipboard::ClipboardMode;
 use databasetui::config::settings::{Keymap, Settings};
+use databasetui::docker::{Runner, Unavailable};
 use databasetui::editor::vim::notation::keys;
 use databasetui::i18n::{self, Locale};
 use databasetui::paths::AppPaths;
@@ -215,6 +216,8 @@ impl TestApp {
         app.finish_startup();
         // Tests answer a dialog the moment it shows.
         app.set_ssh_input_guard(Duration::ZERO);
+        // Tests never see the machine's own Docker.
+        app.set_docker(Arc::new(FakeDocker::absent()));
         TestApp {
             app,
             rx,
@@ -270,6 +273,8 @@ impl TestApp {
         let mut app = app;
         // Tests answer a dialog the moment it shows.
         app.set_ssh_input_guard(Duration::ZERO);
+        // Tests never see the machine's own Docker.
+        app.set_docker(Arc::new(FakeDocker::absent()));
         TestApp {
             app,
             rx: new_rx,
@@ -622,4 +627,46 @@ pub fn wait_all(rt: &Runtime, tasks: Vec<tokio::task::JoinHandle<()>>) {
                 .unwrap();
         }
     });
+}
+
+/// A `docker` command for tests: absent (every call fails, as without
+/// Docker), or answering `ps` with `ps` and `inspect` with `inspect`.
+pub struct FakeDocker {
+    answers: Option<(String, String)>,
+    calls: std::sync::Mutex<usize>,
+}
+
+impl FakeDocker {
+    /// No Docker on the machine.
+    pub fn absent() -> FakeDocker {
+        FakeDocker {
+            answers: None,
+            calls: std::sync::Mutex::new(0),
+        }
+    }
+
+    /// A Docker whose `ps` prints `ps` and `inspect` prints `inspect`.
+    pub fn with(ps: &str, inspect: &str) -> FakeDocker {
+        FakeDocker {
+            answers: Some((ps.to_string(), inspect.to_string())),
+            calls: std::sync::Mutex::new(0),
+        }
+    }
+
+    /// How many times it ran.
+    pub fn calls(&self) -> usize {
+        *self.calls.lock().unwrap()
+    }
+}
+
+#[async_trait::async_trait]
+impl Runner for FakeDocker {
+    async fn run(&self, args: &[String]) -> Result<Vec<u8>, Unavailable> {
+        *self.calls.lock().unwrap() += 1;
+        match (&self.answers, args.first().map(String::as_str)) {
+            (Some((ps, _)), Some("ps")) => Ok(ps.clone().into_bytes()),
+            (Some((_, inspect)), Some("inspect")) => Ok(inspect.clone().into_bytes()),
+            _ => Err(Unavailable("docker: not found".into())),
+        }
+    }
 }

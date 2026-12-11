@@ -24,6 +24,7 @@ pub use ai::AI_KEY_ID;
 pub mod completion;
 mod connect;
 mod dbpanel;
+mod docker_scan;
 mod draw;
 pub mod event;
 mod exec;
@@ -298,6 +299,11 @@ pub struct App {
     ssh_preview: Option<(u64, String, tokio::task::AbortHandle)>,
     /// Id of the last resolution asked for.
     next_ssh_preview: u64,
+    /// The `docker` command (a fake one in tests).
+    docker: Arc<dyn crate::docker::Runner>,
+    /// The connection form's Docker scan being made (see
+    /// [`App::sync_docker_scan`]).
+    docker_scan: Option<tokio::task::AbortHandle>,
     /// The SSH questions waiting; the first one is shown (plan decision 6).
     ssh_prompts: ssh::PromptQueue,
     /// The dialog an SSH question put aside, with its state: it comes back
@@ -534,6 +540,8 @@ impl App {
             param_memory: HashMap::new(),
             ssh_preview: None,
             next_ssh_preview: 0,
+            docker: Arc::new(crate::docker::SystemRunner),
+            docker_scan: None,
             ssh_prompts: ssh::PromptQueue::new(),
             stashed_modal: None,
             ssh_input_guard: ssh::INPUT_GUARD,
@@ -604,6 +612,7 @@ impl App {
         self.ai_prefetch_key();
         self.drop_stale_connect_test();
         self.sync_ssh_preview();
+        self.sync_docker_scan();
         self.close_vim_cmdline_if_left(before);
         self.stop_unfocused_inputs();
         self.sync_completion();
@@ -685,6 +694,7 @@ impl App {
                 text_for,
                 result,
             } => self.on_ssh_preview(form_id, &text_for, result),
+            AppEvent::DockerScan(result) => self.on_docker_scan(result),
             AppEvent::KeyringStoreFailed(e) => self.on_keyring_store_failed(&e),
             AppEvent::SshPrompt { id, request, reply } => self.on_ssh_prompt(id, request, reply),
             AppEvent::Agent(id, ev) => self.on_agent(id, ev),

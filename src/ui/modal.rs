@@ -5397,6 +5397,7 @@ mod tests {
         assert_eq!(m.handle_key(key(KeyCode::Enter), 0), ModalOutcome::Stay);
         let f = form_of(&m);
         assert_eq!(f.docker_picker, None);
+        assert_eq!(f.field, FormField::Name);
         assert_eq!(f.kind, DriverKind::Postgres);
         assert_eq!((f.host.as_str(), f.port.as_str()), ("127.0.0.1", "55432"));
         assert_eq!(f.user, "app");

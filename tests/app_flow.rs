@@ -29,7 +29,7 @@ use databasetui::output::{summary_text, HistoryEntry, RunStatus};
 use databasetui::paths::AppPaths;
 use databasetui::secrets::{Secret, SecretError, SecretStore};
 use databasetui::sql::safety::DestructiveReason;
-use databasetui::ui::modal::{ConnectionFormState, FormField, Modal, TestState};
+use databasetui::ui::modal::{ConnectionFormState, DockerScan, FormField, Modal, TestState};
 use databasetui::ui::statusbar::MessageLevel;
 use databasetui::ui::tabs_bar::SPINNER;
 
@@ -6767,4 +6767,97 @@ fn update_notice_stays_on_the_right_until_restart() {
     let s = t.screen();
     let tail = trf(Msg::UpdateTailAvailable, &[("v", &v)]);
     assert!(s.lines().last().unwrap_or_default().contains(&tail));
+}
+
+// --- Docker containers in the connection form (design 2026-12-11) ---
+
+const DOCKER_INSPECT: &str = include_str!("fixtures/docker/inspect_all.json");
+
+/// An app whose Docker lists the containers of the fixture.
+fn with_docker() -> (TestApp, Arc<common::app::FakeDocker>) {
+    let mut t = TestApp::new();
+    let docker = Arc::new(common::app::FakeDocker::with("a\nb\n", DOCKER_INSPECT));
+    t.app.set_docker(docker.clone());
+    (t, docker)
+}
+
+fn wait_scan(t: &mut TestApp) {
+    t.pump_until("the Docker scan", TIMEOUT, |a| {
+        !matches!(conn_form(a).docker, DockerScan::Pending) && !a.docker_scanning()
+    });
+}
+
+#[test]
+fn no_docker_no_origin_row() {
+    let mut t = TestApp::new();
+    open_new_form(&mut t);
+    wait_scan(&mut t);
+    assert_eq!(conn_form(&t.app).docker, DockerScan::Unavailable);
+    assert!(!conn_form(&t.app).fields().contains(&FormField::Origin));
+}
+
+#[test]
+fn scan_fills_the_form_and_origin_shows() {
+    let (mut t, docker) = with_docker();
+    open_new_form(&mut t);
+    wait_scan(&mut t);
+    assert_eq!(conn_form(&t.app).docker.list().len(), 4);
+    assert_eq!(conn_form(&t.app).fields()[0], FormField::Origin);
+    assert_eq!(docker.calls(), 2);
+    let screen = t.screen();
+    assert!(screen.contains(tr(Msg::FormOrigin)), "{screen}");
+}
+
+#[test]
+fn scan_stops_when_the_form_closes() {
+    let (mut t, _) = with_docker();
+    open_new_form(&mut t);
+    t.plain(KeyCode::Esc);
+    assert!(t.app.modal().is_none());
+    assert!(!t.app.docker_scanning());
+}
+
+#[test]
+fn rescan_on_list_open_and_save_a_linked_connection() {
+    let (mut t, docker) = with_docker();
+    open_new_form(&mut t);
+    wait_scan(&mut t);
+    form_focus(&mut t, FormField::Origin);
+    t.plain(KeyCode::Right);
+    assert!(conn_form(&t.app).docker_picker.is_some());
+    t.pump_until("a second scan", TIMEOUT, |_| docker.calls() >= 4);
+    wait_scan(&mut t);
+    let screen = t.screen();
+    assert!(screen.contains("meuprojeto · db"), "{screen}");
+    // The first row is the running container that publishes no port:
+    // move to the Compose Postgres and pick it.
+    let at = conn_form(&t.app)
+        .docker
+        .list()
+        .iter()
+        .position(|c| c.label == "meuprojeto · db")
+        .unwrap();
+    for _ in 0..at {
+        t.plain(KeyCode::Down);
+    }
+    t.plain(KeyCode::Enter);
+    let f = conn_form(&t.app);
+    assert_eq!(f.docker_picker, None);
+    assert_eq!(f.port, "32768");
+    assert_eq!(f.name, "meuprojeto-db");
+    t.plain(KeyCode::Enter);
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    let path = t.tmp.path().join("config/connections.toml");
+    let store = databasetui::config::connections::ConnectionStore::load(&path).unwrap();
+    let saved = store
+        .connections
+        .iter()
+        .find(|c| c.name == "meuprojeto-db")
+        .unwrap();
+    assert_eq!(
+        saved.docker().map(|l| l.cli_text()),
+        Some("meuprojeto/db".to_string())
+    );
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("[connection.docker]"), "{text}");
 }
