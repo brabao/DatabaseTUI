@@ -26,6 +26,9 @@ export const installDocs = 'getting-started/installation';
 export const landing = {
   en: {
     badge: 'Open source · written in Rust',
+    // The page's <title> and og:title, what a link preview (WhatsApp, Slack, social networks)
+    // shows as its heading: all three modes, unlike the <h1>, which keeps the TUI phrase.
+    title: 'DatabaseTUI — SQL IDE for your terminal, CLI for your scripts, MCP server for your AI',
     description:
       'A complete SQL IDE for your terminal, a CLI for your scripts and an MCP server for your AI — PostgreSQL, MySQL, MariaDB and SQLite.',
     // The opening's three modes, in the order the phrase cycles through them. Each phrase is
@@ -115,6 +118,7 @@ export const landing = {
   },
   'pt-br': {
     badge: 'Código aberto · escrito em Rust',
+    title: 'DatabaseTUI — IDE SQL no terminal, CLI para os seus scripts, servidor MCP para a sua IA',
     description:
       'Uma IDE SQL completa no seu terminal, uma CLI para os seus scripts e um servidor MCP para a sua IA — PostgreSQL, MySQL, MariaDB e SQLite.',
     modesLabel: 'Jeitos de usar o databasetui',

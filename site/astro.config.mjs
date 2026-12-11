@@ -69,7 +69,8 @@ export default defineConfig({
   integrations: [
     starlight({
       title: 'DatabaseTUI',
-      description: 'A complete SQL IDE for your terminal.',
+      description:
+        'A complete SQL IDE for your terminal, a CLI for your scripts and an MCP server for your AI — PostgreSQL, MySQL, MariaDB and SQLite.',
       logo: {
         dark: '../assets/brand/logo-wordmark.svg',
         light: '../assets/brand/logo-wordmark-light.svg',
