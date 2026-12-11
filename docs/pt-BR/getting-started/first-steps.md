@@ -16,6 +16,25 @@ databasetui
 `databasetui --version` e `databasetui --help` (uso e as pastas que ele usa) são as
 únicas opções.
 
+## A tela de boas-vindas
+
+Na primeira vez que o databasetui abre, antes de existir o `config.toml`, ele mostra uma tela de
+boas-vindas com quatro escolhas:
+
+- **Idioma:** English ou Português (começa no idioma do seu sistema).
+- **Tema:** escuro ou claro; escolha o que combina com o fundo do seu terminal.
+- **Teclado:** teclas normais ou [modo Vim](../guides/vim-mode.md).
+- **Ícones:** Nerd Font, Emoji ou Nenhum, cada um desenhado com os ícones reais, para você
+  escolher o que aparece certo no seu terminal. Quadrados na coluna Nerd Font significam que o
+  terminal não tem uma [Nerd Font](../customization/icons.md); no WezTerm, no kitty e no
+  Ghostty, que já trazem os símbolos da Nerd Font, essa opção já vem marcada.
+
+`↑`/`↓` mudam de linha, `←`/`→` escolhem, `Enter` vai para a próxima linha e, em **Começar**,
+confirma; o clique também funciona. Não dá para pular: Começar cria o `config.toml` com as suas
+escolhas e abre o app. Para mudá-las depois, edite o arquivo (veja a
+[referência de configuração](../reference/config.md)), ou apague-o para ver a tela de
+boas-vindas de novo. `Ctrl+C` sai sem gravar nada.
+
 ## Experimentar com dados de exemplo
 
 Para experimentar com dados de exemplo, crie um banco SQLite de demonstração (50 clientes,

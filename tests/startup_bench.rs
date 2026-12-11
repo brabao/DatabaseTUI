@@ -400,6 +400,15 @@ fn ms(d: Duration) -> f64 {
 /// The empty profile's only tab.
 const EMPTY_TITLE: &str = "console-1";
 
+/// A profile with nothing but an empty `config.toml` (without one, the
+/// welcome screen of the first start would stand before the first frame).
+fn empty_home() -> tempfile::TempDir {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join("config")).unwrap();
+    std::fs::write(home.path().join("config").join("config.toml"), "").unwrap();
+    home
+}
+
 #[test]
 #[ignore = "startup benchmark: run in release with --ignored"]
 fn first_frame_under_budget() {
@@ -407,7 +416,7 @@ fn first_frame_under_budget() {
     let built = Instant::now();
     heavy_home::build(heavy.path());
     println!("heavy profile written in {:.0} ms", ms(built.elapsed()));
-    let empty = tempfile::tempdir().unwrap();
+    let empty = empty_home();
 
     bench("empty profile", empty.path(), EMPTY_TITLE);
     let times = bench("heavy profile", heavy.path(), heavy_home::ACTIVE_TITLE);
@@ -425,7 +434,7 @@ fn silent_terminal_still_opens() {
     /// A terminal that never answers must not delay the first frame: the
     /// keyboard query (and its 2 s wait) comes after it.
     const SOON: Duration = Duration::from_millis(500);
-    let empty = tempfile::tempdir().unwrap();
+    let empty = empty_home();
     let start = Instant::now();
     // Nothing answers: no reply to any query.
     let mut child = PtyChild::spawn(empty.path(), false);

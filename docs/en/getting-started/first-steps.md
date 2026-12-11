@@ -16,6 +16,25 @@ databasetui
 `databasetui --version` and `databasetui --help` (usage and the folders it uses) are the
 only options.
 
+## The welcome screen
+
+The first time databasetui starts, before `config.toml` exists, it opens a welcome screen
+with four choices:
+
+- **Language:** English or Português (it starts on your system's language).
+- **Theme:** dark or light; pick the one that matches your terminal's background.
+- **Keyboard:** standard keys or [Vim mode](../guides/vim-mode.md).
+- **Icons:** Nerd Font, Emoji or None, each drawn with its real icons, so you pick the one
+  your terminal shows right. Squares in the Nerd Font column mean your terminal has no
+  [Nerd Font](../customization/icons.md); in WezTerm, kitty and Ghostty, which ship the Nerd
+  Font symbols themselves, that option starts selected.
+
+`↑`/`↓` move between the rows, `←`/`→` choose, `Enter` goes to the next row and, on
+**Start**, confirms; a click works too. There is no skipping it: Start creates
+`config.toml` with your choices and opens the app. To change them later, edit the file (see
+the [configuration reference](../reference/config.md)), or delete it to see the welcome
+screen again. `Ctrl+C` leaves without writing anything.
+
 ## Try it with sample data
 
 To try it with sample data, create a demo SQLite database (50 customers, 1200 orders)

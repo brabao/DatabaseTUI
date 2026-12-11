@@ -20,14 +20,18 @@ use databasetui::app::event::{spawn_input_thread, AppEvent};
 use databasetui::app::ssh::UiPrompter;
 use databasetui::app::{App, Control};
 use databasetui::cli::Cli;
+use databasetui::config::first_run::{self, Choices};
 use databasetui::config::settings::Settings;
 use databasetui::editor::vim::CursorShape;
 use databasetui::i18n;
 use databasetui::paths::AppPaths;
 use databasetui::secrets::{KeyringStore, Secrets};
 use databasetui::ssh::{SshEnv, Tunnels};
+use databasetui::ui::theme::ColorMode;
+use databasetui::ui::welcome::{self, Welcome};
 use databasetui::ui::wide_backend::WideSafe;
 use ratatui::backend::CrosstermBackend;
+use ratatui::layout::Rect;
 use ratatui::Terminal;
 
 /// The terminal backend: crossterm on stdout, with wide glyphs drawn so that
@@ -181,17 +185,54 @@ fn main() -> anyhow::Result<()> {
         std::process::exit(databasetui::cli::exec::run(cmd));
     }
     let paths = AppPaths::resolve()?;
-    // The warning text needs the locale, so it is built after `i18n::init`.
-    let (mut settings, settings_error, settings_warnings) =
-        match Settings::read_with_warnings(&paths.config_dir.join("config.toml")) {
-            Ok((s, warnings)) => (s, None, warnings),
-            Err(msg) => (Settings::default(), Some(msg), Vec::new()),
-        };
+    let config_path = paths.config_dir.join("config.toml");
     // The environment is read once, here (design 6.3); no terminal query.
-    settings.color_mode = databasetui::ui::theme::detect_modes(
+    let color_mode = databasetui::ui::theme::detect_modes(
         std::env::var("COLORTERM").ok().as_deref(),
         std::env::var("TERM").ok().as_deref(),
     );
+    let (tx, rx) = mpsc::channel();
+    install_panic_hook();
+    // Whatever error ends `main` from here on leaves a usable terminal
+    // (the welcome screen sets it up before the app exists).
+    let _restore = RestoreOnDrop;
+    // The first start: the welcome screen asks for the basics and creates
+    // `config.toml` before the app reads it. Its terminal stays for the app.
+    let mut welcomed = None;
+    let mut unsaved = None;
+    if first_run::needed(&config_path) {
+        let outcome = setup_terminal(true).and_then(|mut terminal| {
+            run_welcome(&mut terminal, color_mode, &tx, &rx).map(|c| (terminal, c))
+        });
+        let (terminal, choices) = match outcome {
+            Ok((terminal, Some(choices))) => (terminal, choices),
+            Ok((_, None)) => {
+                // Left without confirming: nothing written, the screen
+                // comes back next time.
+                restore_terminal();
+                return Ok(());
+            }
+            Err(e) => {
+                restore_terminal();
+                return Err(e);
+            }
+        };
+        if let Err(e) = first_run::write(&config_path, &choices) {
+            unsaved = Some((choices, e.to_string()));
+        }
+        welcomed = Some(terminal);
+    }
+    // The warning text needs the locale, so it is built after `i18n::init`.
+    let (mut settings, settings_error, settings_warnings) =
+        match Settings::read_with_warnings(&config_path) {
+            Ok((s, warnings)) => (s, None, warnings),
+            Err(msg) => (Settings::default(), Some(msg), Vec::new()),
+        };
+    if let Some((choices, _)) = &unsaved {
+        // The file could not be created: this session still gets the choices.
+        apply_choices(&mut settings, choices);
+    }
+    settings.color_mode = color_mode;
     i18n::init(i18n::detect(
         settings.language.as_deref(),
         env_language().as_deref(),
@@ -200,7 +241,6 @@ fn main() -> anyhow::Result<()> {
     let updates = settings.updates;
     let data_dir = paths.data_dir.clone();
     let rt = tokio::runtime::Runtime::new().context("starting the async runtime")?;
-    let (tx, rx) = mpsc::channel();
     let secrets = Secrets::new(Arc::new(KeyringStore::new()));
     // Read once, here: the rest of the code never looks at `HOME`,
     // `SSH_AUTH_SOCK` and the like. Touches no disk: the socket directories
@@ -218,6 +258,12 @@ fn main() -> anyhow::Result<()> {
     if let Some(msg) = settings_error {
         app.warn(Settings::warning(&msg));
     }
+    if let Some((_, msg)) = &unsaved {
+        app.warn(i18n::trf(
+            i18n::Msg::WelcomeSaveFailed,
+            &[("path", &config_path.display()), ("msg", msg)],
+        ));
+    }
     // New releases: checked in the background, told through the event loop.
     let update_tx = tx.clone();
     let _update_task =
@@ -228,16 +274,31 @@ fn main() -> anyhow::Result<()> {
         app.warn(warning);
     }
 
-    install_panic_hook();
-    let result = setup_terminal(mouse).and_then(|mut terminal| {
-        // The first frame goes out before anything else: the rest of the
-        // startup work and the one question to the terminal come after it.
-        terminal.draw(|f| app.draw(f))?;
-        app.finish_startup();
-        enable_keyboard_enhancement()?;
-        spawn_input_thread(tx);
-        run(&mut terminal, &mut app, &rx)
-    });
+    let result = match welcomed {
+        // The welcome screen set the terminal up and started the input.
+        Some(mut terminal) => {
+            if !mouse && MOUSE_ON.swap(false, Ordering::SeqCst) {
+                // Another instance created a file that turns the mouse off.
+                let _ = execute!(io::stdout(), DisableMouse);
+            }
+            match terminal.draw(|f| app.draw(f)) {
+                Ok(_) => {
+                    app.finish_startup();
+                    run(&mut terminal, &mut app, &rx)
+                }
+                Err(e) => Err(e.into()),
+            }
+        }
+        None => setup_terminal(mouse).and_then(|mut terminal| {
+            // The first frame goes out before anything else: the rest of the
+            // startup work and the one question to the terminal come after it.
+            terminal.draw(|f| app.draw(f))?;
+            app.finish_startup();
+            enable_keyboard_enhancement()?;
+            spawn_input_thread(tx);
+            run(&mut terminal, &mut app, &rx)
+        }),
+    };
     restore_terminal();
     // Stop the workers and give pending history and session writes a
     // moment to land.
@@ -359,6 +420,66 @@ fn run(
     }
 }
 
+/// The welcome screen's loop: draws it, then handles keys, clicks and
+/// resizes until the user confirms (`Some`) or leaves the program (`None`).
+/// Like the app's first frame, the screen is drawn before the one question
+/// to the terminal; the input thread it starts is the app's too.
+fn run_welcome(
+    terminal: &mut Terminal<Backend>,
+    mode: ColorMode,
+    tx: &mpsc::Sender<AppEvent>,
+    rx: &Receiver<AppEvent>,
+) -> anyhow::Result<Option<Choices>> {
+    let mut welcome = Welcome::new(Choices::initial(&first_run::Env::from_process()));
+    let draw = |terminal: &mut Terminal<Backend>, w: &Welcome| -> io::Result<()> {
+        terminal.draw(|f| {
+            let area = f.area();
+            w.render(area, f.buffer_mut(), mode);
+        })?;
+        Ok(())
+    };
+    draw(terminal, &welcome)?;
+    enable_keyboard_enhancement()?;
+    spawn_input_thread(tx.clone());
+    loop {
+        let Ok(ev) = rx.recv() else {
+            return Ok(None);
+        };
+        let outcome = match ev {
+            AppEvent::Input(crossterm::event::Event::Key(k)) => welcome.handle_key(k),
+            AppEvent::Input(crossterm::event::Event::Mouse(m)) => {
+                let size = terminal.size()?;
+                welcome.handle_mouse(m, Rect::new(0, 0, size.width, size.height))
+            }
+            AppEvent::InputClosed(Some(e)) => anyhow::bail!("reading terminal input failed: {e}"),
+            AppEvent::InputClosed(None) => return Ok(None),
+            _ => welcome::Outcome::Stay,
+        };
+        match outcome {
+            welcome::Outcome::Confirm(c) => return Ok(Some(c)),
+            welcome::Outcome::Abort => return Ok(None),
+            welcome::Outcome::Stay => draw(terminal, &welcome)?,
+        };
+    }
+}
+
+/// Puts the welcome screen's `choices` into `settings` (when the file that
+/// holds them could not be created).
+fn apply_choices(settings: &mut Settings, choices: &Choices) {
+    settings.language = Some(
+        match choices.locale {
+            i18n::Locale::En => "en",
+            i18n::Locale::PtBr => "pt-BR",
+        }
+        .to_string(),
+    );
+    settings.keymap = choices.keymap;
+    settings.icons = choices.icons;
+    let mut theme = toml::Table::new();
+    theme.insert("name".into(), choices.theme.key().into());
+    settings.theme = Some(toml::Value::Table(theme));
+}
+
 /// Whether `ev` is a mouse movement without a button (nothing to do).
 fn is_pointer_move(ev: &AppEvent) -> bool {
     matches!(
@@ -449,6 +570,15 @@ fn restore_terminal() {
         cursor::Show
     );
     let _ = disable_raw_mode();
+}
+
+/// Calls [`restore_terminal`] when dropped.
+struct RestoreOnDrop;
+
+impl Drop for RestoreOnDrop {
+    fn drop(&mut self) {
+        restore_terminal();
+    }
 }
 
 /// Restores the terminal before the default hook prints a panic of the UI

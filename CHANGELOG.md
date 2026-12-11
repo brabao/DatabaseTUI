@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A welcome screen on the first start: when `config.toml` does not exist, databasetui asks
+  for the language (English/Português), the theme (dark/light), the keyboard (standard/Vim)
+  and the icons, drawing the Nerd Font, Emoji and None sets side by side with their real
+  glyphs so you pick the one your terminal shows right (squares mean no Nerd Font). The
+  screen changes language and colors as you choose, works with the keyboard and the mouse,
+  and cannot be skipped: Start creates `config.toml` with your choices and opens the app.
+  The language starts on the system's, the theme on light when `COLORFGBG` says the
+  background is light, and the icons on Nerd Font in WezTerm, kitty and Ghostty, which ship
+  the Nerd Font symbols themselves. Delete `config.toml` to see it again; the CLI and the MCP
+  server never show it.
+
 ## [0.11.0] - 2026-12-11
 
 ### Added

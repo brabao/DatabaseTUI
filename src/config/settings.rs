@@ -1,6 +1,7 @@
 //! User settings from `<config_dir>/config.toml`: language, clipboard mode,
-//! keymap, connect timeout, editor defaults and autocompletion. The file is
-//! only ever read, never written.
+//! keymap, connect timeout, editor defaults and autocompletion. This module
+//! only reads it; the welcome screen of the first start creates it
+//! ([`crate::config::first_run`]).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -650,7 +651,7 @@ impl Settings {
     /// Reads `path`. A missing file gives the defaults silently; an unreadable
     /// or invalid one gives the defaults and a warning for the status bar.
     /// Warnings about single ignored entries are joined with `"; "`.
-    /// The file is never modified.
+    /// The file is never modified here.
     pub fn load(path: &Path) -> (Settings, Option<String>) {
         match Settings::read_with_warnings(path) {
             Ok((s, warnings)) => (s, (!warnings.is_empty()).then(|| warnings.join("; "))),

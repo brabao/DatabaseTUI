@@ -29,6 +29,9 @@ The buttons are drawn only with `mouse = true` and `buttons = true`; what each o
 its tooltip, is in [Mouse](../guides/mouse.md). The setting is read at startup: restart
 databasetui after changing it.
 
+On the first start, the [welcome screen](../getting-started/first-steps.md#the-welcome-screen)
+draws the three sets side by side and writes the one you pick into `config.toml`.
+
 An unknown value (`icons = "emojis"`, say) makes the file invalid, like any other bad value:
 databasetui starts with the defaults and a warning in the status bar. If the icons look
 wrong, see the [FAQ](../faq.md).

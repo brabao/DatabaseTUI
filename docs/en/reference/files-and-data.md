@@ -5,7 +5,7 @@ description: Where databasetui keeps its settings, connections, workspace, histo
 
 | Path | Contents |
 |---|---|
-| `~/.config/databasetui/config.toml` | settings (`language`, `clipboard`, `keymap`, `connect_timeout_secs`, `[editor]`, `[completion]`, `[format]`, `[theme]`, `[keys]`, `mouse`) |
+| `~/.config/databasetui/config.toml` | settings, created by the welcome screen on the first start (`language`, `clipboard`, `keymap`, `connect_timeout_secs`, `[editor]`, `[completion]`, `[format]`, `[theme]`, `[keys]`, `mouse`) |
 | `~/.config/databasetui/snippets.toml` | your snippets (optional; see [Autocomplete and snippets](../guides/autocomplete-snippets.md)) |
 | `~/.config/databasetui/connections.toml` | saved connections (see [Connections](../guides/connections.md#passwords); never contains passwords; those go to the system keyring; `ai_notice_accepted = true` marks a connection whose [AI notice](../guides/ai-agent.md#what-goes-to-the-provider) was accepted) |
 | `~/.local/share/databasetui/workspace/` | your SQL files (see the [Editor](../guides/editor.md); and their `.editorconfig`) |

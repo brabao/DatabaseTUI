@@ -29,6 +29,9 @@ Os botões só aparecem com `mouse = true` e `buttons = true`; o que cada um faz
 estão em [Mouse](../guides/mouse.md). A configuração é lida ao abrir: reinicie o databasetui
 depois de mudá-la.
 
+No primeiro início, a [tela de boas-vindas](../getting-started/first-steps.md#a-tela-de-boas-vindas)
+desenha os três conjuntos lado a lado e grava no `config.toml` o que você escolher.
+
 Um valor desconhecido (`icons = "emojis"`, por exemplo) torna o arquivo inválido, como
 qualquer outro valor errado: o databasetui abre com os padrões e um aviso na barra de status.
 Se os ícones parecerem errados, veja o [FAQ](../faq.md).
