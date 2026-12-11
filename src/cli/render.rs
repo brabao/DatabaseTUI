@@ -271,6 +271,7 @@ pub fn connections(
                 json!(database),
                 json!(c.production),
                 json!(ssh),
+                json!(c.docker().map(|l| l.cli_text())),
                 json!(password),
             ]
         })
@@ -287,6 +288,7 @@ pub fn connections(
             "database",
             "production",
             "ssh",
+            "docker",
             "password",
         ],
         items,
@@ -694,7 +696,8 @@ mod tests {
             v[0],
             serde_json::json!({
                 "name": "sales", "id": "c1", "kind": "postgres", "target": "db.local:5432",
-                "database": "sales", "production": true, "ssh": "bastion", "password": "keyring",
+                "database": "sales", "production": true, "ssh": "bastion", "docker": null,
+                "password": "keyring",
                 "group": null
             })
         );
@@ -720,6 +723,30 @@ mod tests {
         let mut out = Vec::new();
         connections(&mut out, OutFormat::Table, &cs).unwrap();
         insta::assert_snapshot!(String::from_utf8(out).unwrap());
+    }
+
+    #[test]
+    fn connections_show_docker() {
+        let mut cs = conns();
+        for c in &mut cs {
+            if let ConnectionParams::Network { docker, ssh, .. } = &mut c.params {
+                *ssh = None;
+                *docker = Some(crate::config::connections::DockerLink {
+                    target: crate::config::connections::DockerTarget::Compose {
+                        project: "meuprojeto".into(),
+                        service: "db".into(),
+                    },
+                    container_port: None,
+                });
+            }
+        }
+        let mut out = Vec::new();
+        connections(&mut out, OutFormat::Json, &cs).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        let docker: Vec<&serde_json::Value> =
+            v.as_array().unwrap().iter().map(|c| &c["docker"]).collect();
+        assert!(docker.contains(&&serde_json::json!("meuprojeto/db")), "{v}");
+        assert!(docker.contains(&&serde_json::Value::Null), "{v}");
     }
 
     fn describe_fixture() -> Describe {

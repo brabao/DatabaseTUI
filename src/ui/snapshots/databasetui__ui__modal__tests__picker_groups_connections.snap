@@ -6,9 +6,9 @@ expression: "text.join(\"\\n\")"
                                                             
      ╭ Conexão da aba ────────────────────────────────╮     
      │ gestcom                                        │     
-     │    conn-a                                      │     
+     │    🪶  conn-a                                   │     
      │ Vebi                                           │     
-     │    conn-b                                      │     
-     │  conn-c                                        │     
+     │    🪶  conn-b                                   │     
+     │  🪶  conn-c                                     │     
      │                                                │     
      ╰ Enter escolher · a nova · Esc cancelar ────────╯
