@@ -168,7 +168,7 @@ impl App {
             if needs_password(e) {
                 let asks = |f: &ConnectionFormState| {
                     f.test == TestState::Running
-                        && f.kind != crate::db::types::DriverKind::Sqlite
+                        && !f.kind.caps().file_based
                         && f.password_mode != PasswordMode::None
                 };
                 match self.modal.take() {

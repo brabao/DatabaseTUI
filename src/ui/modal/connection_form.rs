@@ -125,11 +125,7 @@ const TX_DEFAULTS: [TxDefault; 3] = [TxDefault::Default, TxDefault::Auto, TxDefa
 
 /// The port the form suggests for an engine.
 fn default_port(kind: DriverKind) -> Option<u16> {
-    match kind {
-        DriverKind::Sqlite => None,
-        DriverKind::Postgres => Some(5432),
-        DriverKind::Mysql | DriverKind::Mariadb => Some(3306),
-    }
+    kind.caps().default_port
 }
 
 /// The next (or previous) item of `items` after `current`.
@@ -597,7 +593,7 @@ impl ConnectionFormState {
     /// The fields after the origin rows, for the chosen engine.
     fn own_fields(&self) -> Vec<FormField> {
         use FormField as F;
-        if self.kind == DriverKind::Sqlite {
+        if self.kind.caps().file_based {
             return vec![
                 F::Name,
                 F::Group,
@@ -639,7 +635,7 @@ impl ConnectionFormState {
     /// off or its host is empty.
     pub fn ssh_preview_text(&self) -> Option<String> {
         let host = self.ssh_host.trim();
-        if !self.ssh_on || host.is_empty() || self.kind == DriverKind::Sqlite {
+        if !self.ssh_on || host.is_empty() || self.kind.caps().file_based {
             return None;
         }
         Some(
@@ -726,7 +722,7 @@ impl ConnectionFormState {
     /// A copy of the typed password, when the connection uses one: a
     /// network engine whose mode is not `none`, and a non-empty field.
     pub fn typed_password(&self) -> Option<Secret> {
-        if self.kind == DriverKind::Sqlite || self.password_mode == PasswordMode::None {
+        if self.kind.caps().file_based || self.password_mode == PasswordMode::None {
             return None;
         }
         self.password
@@ -746,7 +742,7 @@ impl ConnectionFormState {
         if name.is_empty() {
             return Err(Msg::FormNameRequired);
         }
-        let params = if self.kind == DriverKind::Sqlite {
+        let params = if self.kind.caps().file_based {
             let path = self.path.trim();
             if path.is_empty() {
                 return Err(Msg::FormPathRequired);
@@ -928,7 +924,7 @@ impl ConnectionFormState {
                 let kinds: Vec<DriverKind> = KINDS
                     .iter()
                     .map(|(k, _)| *k)
-                    .filter(|k| !linked || *k != DriverKind::Sqlite)
+                    .filter(|k| !linked || !k.caps().file_based)
                     .collect();
                 self.kind = cycle(&kinds, self.kind, forward);
                 if let Some(p) = default_port(self.kind).filter(|_| !self.port_edited) {
@@ -1244,7 +1240,7 @@ fn body_rows(
                 choices(
                     KINDS
                         .iter()
-                        .filter(|(k, _)| f.docker_link.is_none() || *k != DriverKind::Sqlite)
+                        .filter(|(k, _)| f.docker_link.is_none() || !k.caps().file_based)
                         .map(|(k, name)| (with_icon(Icon::Engine(*k), name), *k == f.kind))
                         .collect(),
                 ),

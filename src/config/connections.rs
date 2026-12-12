@@ -313,10 +313,8 @@ impl DockerLink {
 
     /// The database's port inside the container, for an engine.
     pub fn port_in(&self, kind: DriverKind) -> u16 {
-        self.container_port.unwrap_or(match kind {
-            DriverKind::Postgres => 5432,
-            DriverKind::Mysql | DriverKind::Mariadb | DriverKind::Sqlite => 3306,
-        })
+        self.container_port
+            .unwrap_or(kind.caps().default_port.unwrap_or(3306))
     }
 }
 

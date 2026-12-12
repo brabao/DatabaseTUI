@@ -6,9 +6,7 @@
 use std::collections::HashMap;
 
 use crate::config::connections::{ConnectionConfig, ConnectionParams};
-use crate::db::types::{
-    ColumnInfo, DriverKind, ForeignKey, SchemaInfo, TableColumns, TableDetail, TableInfo,
-};
+use crate::db::types::{ColumnInfo, ForeignKey, SchemaInfo, TableColumns, TableDetail, TableInfo};
 use crate::db::worker::MetadataResponse;
 
 /// What a metadata worker (and its cached answers) is about: a connection
@@ -46,7 +44,7 @@ impl MetaKey {
 /// Whether the Databases tree shows a database level under `cfg`. Known
 /// from the engine, before any connection is made.
 pub fn has_database_level(cfg: &ConnectionConfig) -> bool {
-    cfg.kind == DriverKind::Postgres
+    cfg.kind.caps().database_level
 }
 
 /// The database a connection with a database level opens when none is

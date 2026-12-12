@@ -5,6 +5,8 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
+use super::caps::Caps;
+
 /// Supported database engines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -20,6 +22,27 @@ pub enum DriverKind {
 }
 
 impl DriverKind {
+    /// What this engine can do, known before connecting.
+    pub fn caps(self) -> Caps {
+        match self {
+            DriverKind::Sqlite => Caps {
+                database_level: false,
+                file_based: true,
+                default_port: None,
+            },
+            DriverKind::Postgres => Caps {
+                database_level: true,
+                file_based: false,
+                default_port: Some(5432),
+            },
+            DriverKind::Mysql | DriverKind::Mariadb => Caps {
+                database_level: false,
+                file_based: false,
+                default_port: Some(3306),
+            },
+        }
+    }
+
     /// The product a connection of this kind expects to reach.
     pub fn product(self) -> Product {
         match self {

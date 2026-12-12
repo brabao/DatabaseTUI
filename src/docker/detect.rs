@@ -9,10 +9,7 @@ use crate::secrets::Secret;
 
 /// The engine's default port.
 pub fn default_port(kind: DriverKind) -> u16 {
-    match kind {
-        DriverKind::Postgres => 5432,
-        DriverKind::Mysql | DriverKind::Mariadb | DriverKind::Sqlite => 3306,
-    }
+    kind.caps().default_port.unwrap_or(3306)
 }
 
 /// The engine a container runs: by its image's name, else by the port it

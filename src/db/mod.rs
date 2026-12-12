@@ -1,5 +1,6 @@
 //! Database abstraction: neutral types, the [`Driver`]/[`Session`] traits and drivers.
 
+pub mod caps;
 pub mod mysql;
 pub mod net;
 pub mod postgres;
@@ -10,6 +11,8 @@ pub mod testing;
 pub mod tx;
 pub mod types;
 pub mod worker;
+
+pub use caps::Caps;
 
 use std::sync::Arc;
 use std::time::Duration;
