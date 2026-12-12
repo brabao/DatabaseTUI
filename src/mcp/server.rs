@@ -25,6 +25,7 @@ use crate::headless::password;
 use crate::headless::run::{self, QueryOutcome};
 use crate::headless::target::{check_group, find_saved, Target};
 use crate::headless::{CliError, ErrorCode};
+use crate::lang::Language;
 use crate::output::RunSource;
 use crate::paths::AppPaths;
 use crate::sql::Dialect;
@@ -244,7 +245,9 @@ impl Server {
     ) -> Result<Json, CliError> {
         let target = self.target(v, conn)?;
         let kind = target.cfg.kind;
-        let dialect = Dialect::for_kind(kind);
+        let dialect = Language::for_kind(kind)
+            .sql_dialect()
+            .unwrap_or(Dialect::Generic);
         let plan = plan(&sql, dialect, target.cfg.production, execute, &self.policy)?;
         let at = Timestamp::now();
         let started = Instant::now();

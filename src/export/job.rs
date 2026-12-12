@@ -35,7 +35,8 @@ use crate::db::types::{Column, SinkMsg, StatementKind, Value};
 use crate::db::worker::panic_message;
 use crate::db::{open_session, ConnectContext, DbError, Session};
 use crate::i18n::{tr, trf, Msg};
-use crate::sql::{classify, tokenize, Dialect, TokenKind};
+use crate::lang::{classify, tokenize, Language, TokenKind};
+use crate::sql::Dialect;
 
 use super::{ExportOptions, Exporter, Format};
 
@@ -63,10 +64,11 @@ const WRITE_WORDS: [&str; 5] = ["INSERT", "UPDATE", "DELETE", "REPLACE", "MERGE"
 /// quoted identifiers do not count). Conservative: a CTE calling the
 /// `replace()` function is refused too.
 pub fn is_rerunnable(sql: &str, dialect: Dialect) -> bool {
-    if classify(sql, dialect) != StatementKind::Select {
+    let lang = Language::Sql(dialect);
+    if classify(sql, lang) != StatementKind::Select {
         return false;
     }
-    let mut toks = tokenize(sql, dialect)
+    let mut toks = tokenize(sql, lang)
         .into_iter()
         .filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment));
     let starts_with_with = toks

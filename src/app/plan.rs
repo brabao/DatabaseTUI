@@ -11,9 +11,10 @@ use crate::config::connections::ConnectionConfig;
 use crate::db::types::{DriverKind, StatementKind};
 use crate::db::worker::RunKind;
 use crate::i18n::{tr, Msg};
+use crate::lang::{classify, Language};
 use crate::plan::Plan;
 use crate::result::PlanTab;
-use crate::sql::{classify, Dialect};
+use crate::sql::Dialect;
 use crate::ui::modal::{statement_start, Modal};
 use crate::ui::plan_view;
 use crate::ui::statusbar::MessageLevel;
@@ -140,16 +141,16 @@ impl App {
 fn analyze_items(statements: &[String], dialect: Dialect) -> Vec<String> {
     statements
         .iter()
-        .filter(|s| writes(s, dialect))
+        .filter(|s| writes(s, Language::Sql(dialect)))
         .map(|s| statement_start(s, dialect))
         .collect()
 }
 
-/// Whether statement `sql` (under `dialect`) writes, data or schema:
+/// Whether statement `sql` (in language `lang`) writes, data or schema:
 /// anything but a query, a data-modifying CTE included. An ANALYZE of it
 /// asks first, and its plan's title says it was undone.
-fn writes(sql: &str, dialect: Dialect) -> bool {
-    classify(sql, dialect) != StatementKind::Select
+fn writes(sql: &str, lang: Language) -> bool {
+    classify(sql, lang) != StatementKind::Select
 }
 
 /// Statement `index` of the tab's current run was explained: its result
@@ -160,7 +161,7 @@ pub(super) fn show_plan(tab: &mut EditorTab, index: usize, plan: Plan) {
         .as_ref()
         .and_then(|run| {
             let sql = &run.statements.get(index)?.sql;
-            Some((sql.clone(), writes(sql, run.dialect)))
+            Some((sql.clone(), writes(sql, run.lang)))
         })
         .unwrap_or_default();
     tab.results.show_plan(index, &sql, plan, writes);

@@ -11,9 +11,9 @@ use crate::db::types::{DriverKind, StatementKind, TxMode};
 use crate::db::worker::{MetadataRequest, MetadataResponse, RunKind, TxOp};
 use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
-use crate::lang::{language_for, Language};
+use crate::lang::{classify, language_for, tokenize, Language, TokenKind};
 use crate::metadata::{default_database, has_database_level, LoadState, MetaKey};
-use crate::sql::{classify, tokenize, Dialect, TokenKind};
+use crate::sql::Dialect;
 use crate::ui::statusbar::MessageLevel;
 
 /// Which loads that did not complete are started again.
@@ -667,7 +667,7 @@ impl App {
         run_id: u64,
         index: usize,
     ) -> Option<TxOp> {
-        let dialect = self.tab_language(tab_id)?.sql_dialect()?;
+        let lang = self.tab_language(tab_id)?;
         let tab = self.tabs.get(tab_id)?;
         let run = tab
             .pending
@@ -679,10 +679,10 @@ impl App {
             return None;
         }
         let sql = &run.statements.get(index)?.sql;
-        if classify(sql, dialect) != StatementKind::Transaction {
+        if classify(sql, lang) != StatementKind::Transaction {
             return None;
         }
-        let words: Vec<String> = tokenize(sql, dialect)
+        let words: Vec<String> = tokenize(sql, lang)
             .into_iter()
             .filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment))
             .take(4)

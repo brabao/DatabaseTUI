@@ -181,7 +181,7 @@ pub async fn execute_on(
                     break match res {
                     Ok(summary) => Ok(summary),
                     Err(DbError::Cancelled) if truncated => Ok(ExecSummary {
-                        kind: crate::sql::classify(sql, crate::sql::Dialect::for_kind(kind)),
+                        kind: crate::lang::classify(sql, crate::lang::Language::for_kind(kind)),
                         rows_affected: None,
                         extra_results: 0,
                     }),

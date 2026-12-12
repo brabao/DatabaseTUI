@@ -18,12 +18,12 @@ use crate::db::worker::{
 use crate::db::DbError;
 use crate::editor::{Buffer, Pos};
 use crate::i18n::{tr, trf, Msg};
-use crate::lang::Language;
+use crate::lang::{split_statements, Language};
 use crate::output::{EntryUpdate, NewEntry, RunSource, RunStatus};
 use crate::result::{GridOutcome, ResultSet};
 use crate::sql::params::{BoundParams, Origin, RunParams};
 use crate::sql::safety::{destructive, DestructiveReason};
-use crate::sql::{is_explain, parts_at, split_statements, Dialect};
+use crate::sql::{is_explain, parts_at, Dialect};
 use crate::ssh::ConnectStage;
 use crate::ui::modal::{statement_start, RunPartItem, RunPartState};
 use crate::ui::result_panel::page_height;
@@ -54,7 +54,7 @@ enum ToRun {
 /// starts plus the statement's offset in it).
 fn statements_to_run(
     tab: &mut EditorTab,
-    dialect: Dialect,
+    lang: Language,
     mode: InsideStatement,
     part: Option<&ChosenPart>,
 ) -> ToRun {
@@ -69,13 +69,13 @@ fn statements_to_run(
     }
     if let Some((sel, start)) = tab.run_selection() {
         return ToRun::Run(
-            split_statements(&sel, dialect)
+            split_statements(&sel, lang)
                 .into_iter()
                 .map(|r| (sel[r.clone()].to_string(), start + r.start))
                 .collect(),
         );
     }
-    tab.sync_tokens(Language::Sql(dialect));
+    tab.sync_tokens(lang);
     let buf = &tab.buffer;
     let cursor = buf.byte_offset(buf.cursor());
     let Some(r) = tab.tokens.statement_at(buf, cursor) else {
@@ -85,6 +85,10 @@ fn statements_to_run(
     if mode == InsideStatement::Largest {
         return ToRun::Run(vec![(stmt, r.start)]);
     }
+    // Parts (subqueries, CTE bodies) are an SQL feature.
+    let Some(dialect) = lang.sql_dialect() else {
+        return ToRun::Run(vec![(stmt, r.start)]);
+    };
     let parts = parts_at(&stmt, cursor.saturating_sub(r.start), dialect);
     match (parts.first(), mode) {
         (None, _) => ToRun::Run(vec![(stmt, r.start)]),
@@ -257,13 +261,11 @@ impl App {
             self.set_status(tr(Msg::UnknownConnection), MessageLevel::Error);
             return;
         };
-        let dialect = self
-            .sql_dialect_of(self.tabs.active().id)
-            .unwrap_or(Dialect::Generic);
+        let lang = self.language_of(self.tabs.active().id);
+        let dialect = lang.sql_dialect().unwrap_or(Dialect::Generic);
         let part = consent.part.take();
         let mode = self.execution.inside_statement;
-        let located = match statements_to_run(self.tabs.active_mut(), dialect, mode, part.as_ref())
-        {
+        let located = match statements_to_run(self.tabs.active_mut(), lang, mode, part.as_ref()) {
             ToRun::Run(located) => located,
             ToRun::Ask(items) => {
                 self.modal = Some(super::Modal::RunPart(RunPartState {
@@ -398,7 +400,7 @@ impl App {
             tab.key.clone(),
             cfg.id.clone(),
             cfg.name.clone(),
-            dialect,
+            lang,
             &located,
         );
         run.buffer_version = tab.buffer.version();
@@ -1684,7 +1686,7 @@ mod tests {
 
     /// The statements `statements_to_run` runs, when it does not ask.
     fn run_of(tab: &mut EditorTab, mode: InsideStatement) -> Vec<(String, usize)> {
-        match statements_to_run(tab, Dialect::Sqlite, mode, None) {
+        match statements_to_run(tab, Language::Sql(Dialect::Sqlite), mode, None) {
             ToRun::Run(v) => v,
             ToRun::Ask(items) => panic!("asks: {items:?}"),
         }
@@ -1725,7 +1727,12 @@ mod tests {
         let tab = tabs.active_mut();
         // On the `1`, 10 bytes into the text plus 22 into the statement.
         tab.buffer.set_cursor(Pos { line: 1, col: 22 });
-        match statements_to_run(tab, Dialect::Sqlite, InsideStatement::Ask, None) {
+        match statements_to_run(
+            tab,
+            Language::Sql(Dialect::Sqlite),
+            InsideStatement::Ask,
+            None,
+        ) {
             ToRun::Ask(items) => {
                 let got: Vec<_> = items.iter().map(|i| (i.sql.as_str(), i.offset)).collect();
                 assert_eq!(got, [("select 1", 25), (stmt, 10)]);
@@ -1743,13 +1750,18 @@ mod tests {
         // A part chosen earlier runs while the text still holds it.
         let part = ("select 1".to_string(), 25);
         assert!(matches!(
-            statements_to_run(tab, Dialect::Sqlite, InsideStatement::Ask, Some(&part)),
+            statements_to_run(tab, Language::Sql(Dialect::Sqlite), InsideStatement::Ask, Some(&part)),
             ToRun::Run(v) if v == [part.clone()]
         ));
         // Not once it changed: the run starts over.
         let stale = ("select 2".to_string(), 25);
         assert!(matches!(
-            statements_to_run(tab, Dialect::Sqlite, InsideStatement::Ask, Some(&stale)),
+            statements_to_run(
+                tab,
+                Language::Sql(Dialect::Sqlite),
+                InsideStatement::Ask,
+                Some(&stale)
+            ),
             ToRun::Ask(_)
         ));
     }
@@ -1791,7 +1803,7 @@ mod tests {
             "t1".into(),
             "c".into(),
             "conn".into(),
-            Dialect::Sqlite,
+            Language::Sql(Dialect::Sqlite),
             &[("select 1".to_string(), 0), (sql.to_string(), 10)],
         );
         r.buffer_version = tab.buffer.version();
@@ -1846,7 +1858,7 @@ mod tests {
             "t1".into(),
             "c".into(),
             "conn".into(),
-            Dialect::Sqlite,
+            Language::Sql(Dialect::Sqlite),
             &[(sql.to_string(), 0)],
         )
     }
@@ -2295,7 +2307,7 @@ mod tests {
                 "t1".into(),
                 "c".into(),
                 "conn".into(),
-                Dialect::Sqlite,
+                Language::Sql(Dialect::Sqlite),
                 &with_offsets,
             )
         };

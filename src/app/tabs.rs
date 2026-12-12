@@ -15,10 +15,9 @@ use crate::editor::editorconfig::EditorSettings;
 use crate::editor::tokens::TokenCache;
 use crate::editor::vim::{Vim, VisualSpan};
 use crate::editor::{Buffer, EditorViewState, FindState, Pos, SnippetSession};
-use crate::lang::Language;
+use crate::lang::{classify, Language};
 use crate::output::{NewEntry, RunSource, RunStatus};
 use crate::result::ResultTabs;
-use crate::sql::{classify, Dialect};
 use crate::workspace::LoadedFile;
 
 /// One statement of a run, as needed to build its history entry.
@@ -72,8 +71,8 @@ pub struct PendingRun {
     pub connection_id: String,
     /// Connection display name at the time of the run.
     pub connection_name: String,
-    /// Dialect used to classify failed statements.
-    pub dialect: Dialect,
+    /// Language used to classify failed statements.
+    pub lang: Language,
     /// The run's statements, in order.
     pub statements: Vec<PendingStatement>,
     /// Index of the statement that started last.
@@ -105,7 +104,7 @@ impl PendingRun {
         tab_key: String,
         connection_id: String,
         connection_name: String,
-        dialect: Dialect,
+        lang: Language,
         statements: &[(String, usize)],
     ) -> Self {
         PendingRun {
@@ -113,7 +112,7 @@ impl PendingRun {
             tab_key,
             connection_id,
             connection_name,
-            dialect,
+            lang,
             statements: statements
                 .iter()
                 .map(|(sql, offset)| PendingStatement {
@@ -184,7 +183,7 @@ impl PendingRun {
         }
         self.statements
             .get(index)
-            .map_or(StatementKind::Other, |s| classify(&s.sql, self.dialect))
+            .map_or(StatementKind::Other, |s| classify(&s.sql, self.lang))
     }
 
     /// Entry for the statement in flight when its session was lost (or
@@ -951,7 +950,7 @@ mod tests {
             "t1".into(),
             "c".into(),
             "conn".into(),
-            Dialect::Sqlite,
+            Language::Sql(crate::sql::Dialect::Sqlite),
             &sqls,
         );
         r.current = Some(0);
@@ -990,7 +989,7 @@ mod tests {
             "t1".into(),
             "c".into(),
             "conn".into(),
-            Dialect::Sqlite,
+            Language::Sql(crate::sql::Dialect::Sqlite),
             &[("select 3".into(), 0)],
         ));
         tab.running = Some(2);
@@ -1013,7 +1012,7 @@ mod tests {
                 "t1".into(),
                 "c".into(),
                 "c".into(),
-                Dialect::Sqlite,
+                Language::Sql(crate::sql::Dialect::Sqlite),
                 &[("select 1".into(), 0)],
             ));
             tab.running = Some(id);
@@ -1029,7 +1028,7 @@ mod tests {
             "t1".into(),
             "c".into(),
             "c".into(),
-            Dialect::Sqlite,
+            Language::Sql(crate::sql::Dialect::Sqlite),
             &[("select 1".into(), 0)],
         ));
         tab.running = Some(20);

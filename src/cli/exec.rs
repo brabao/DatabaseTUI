@@ -22,10 +22,11 @@ use crate::headless::run::{self, QueryOutcome};
 use crate::headless::target::{self, Target};
 use crate::headless::{password, CliError, ErrorCode};
 use crate::i18n::{self, Locale};
+use crate::lang::{classify, Language};
 use crate::output::{HistoryStore, NewEntry, RunSource, RunStatus, HISTORY_CAP};
 use crate::paths::AppPaths;
 use crate::secrets::{KeyringStore, Secrets};
-use crate::sql::{classify, Dialect};
+use crate::sql::Dialect;
 use crate::ssh::env::SshEnv;
 use crate::ssh::Tunnels;
 
@@ -138,7 +139,9 @@ async fn dispatch(
         } => {
             let sql = read_sql(&sql)?;
             let (target, ctx) = prepare(&store, peers, &conn)?;
-            let dialect = Dialect::for_kind(target.cfg.kind);
+            let dialect = Language::for_kind(target.cfg.kind)
+                .sql_dialect()
+                .unwrap_or(Dialect::Generic);
             let plan = access::decide(
                 &sql,
                 dialect,
@@ -388,7 +391,7 @@ pub(crate) fn history_entry(
     result: &Result<QueryOutcome, CliError>,
     source: RunSource,
 ) -> NewEntry {
-    let dialect = Dialect::for_kind(target.cfg.kind);
+    let lang = Language::for_kind(target.cfg.kind);
     let (kind, status, rows, partial, error) = match result {
         Ok(o) => (
             o.summary.kind,
@@ -402,7 +405,7 @@ pub(crate) fn history_entry(
             None,
         ),
         Err(e) => (
-            classify(sql, dialect),
+            classify(sql, lang),
             match e.code {
                 ErrorCode::Timeout | ErrorCode::Interrupted => RunStatus::Cancelled,
                 _ => RunStatus::Error,

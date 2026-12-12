@@ -214,8 +214,9 @@ use super::{
 };
 use crate::config::connections::ConnectionConfig;
 use crate::i18n::Msg;
+use crate::lang::{classify, Language};
 use crate::plan::{self, Plan};
-use crate::sql::{classify, Dialect};
+use crate::sql::Dialect;
 use crate::ssh::ConnectStage;
 
 /// Rows delivered per page before the worker waits for [`SessionCommand::FetchMore`].
@@ -747,13 +748,13 @@ impl Emitter {
     }
 }
 
-/// The lexing rules of the server a session talks to.
-fn dialect_of(product: Product) -> Dialect {
-    match product {
+/// The language of the server a session talks to.
+fn language_of(product: Product) -> Language {
+    Language::Sql(match product {
         Product::Sqlite => Dialect::Sqlite,
         Product::Postgres => Dialect::Postgres,
         Product::Mysql | Product::Mariadb => Dialect::Mysql,
-    }
+    })
 }
 
 async fn run_worker(
@@ -789,9 +790,9 @@ async fn run_worker(
         state: known.tx,
         mode,
     });
-    let dialect = dialect_of(session.server_version().product);
+    let lang = language_of(session.server_version().product);
     let inbox = Inbox { early, rx: cmds };
-    Worker::new(&out, dialect, inbox, known)
+    Worker::new(&out, lang, inbox, known)
         .serve(session.as_mut())
         .await;
 }
@@ -1059,7 +1060,7 @@ impl Report<'_> {
 /// The command loop of a connected worker.
 struct Worker<'a> {
     out: &'a Emitter,
-    dialect: Dialect,
+    lang: Language,
     cmds: Inbox,
     /// Commands waiting for the current run to end, in arrival order.
     queue: VecDeque<Queued>,
@@ -1070,10 +1071,10 @@ struct Worker<'a> {
 }
 
 impl<'a> Worker<'a> {
-    fn new(out: &'a Emitter, dialect: Dialect, cmds: Inbox, known: Known) -> Self {
+    fn new(out: &'a Emitter, lang: Language, cmds: Inbox, known: Known) -> Self {
         Worker {
             out,
-            dialect,
+            lang,
             cmds,
             queue: VecDeque::new(),
             mode: known.mode,
@@ -1256,7 +1257,7 @@ impl<'a> Worker<'a> {
             self.out.hold_failure(run_id, index);
             let end = match kind {
                 RunKind::Query => {
-                    let kind = classify(&sql, self.dialect);
+                    let kind = classify(&sql, self.lang);
                     let stmt = Statement {
                         run_id,
                         index,
@@ -2304,7 +2305,7 @@ mod tests {
             };
             Worker::new(
                 &out,
-                Dialect::Generic,
+                Language::GENERIC,
                 Inbox {
                     early: VecDeque::new(),
                     rx: crx,

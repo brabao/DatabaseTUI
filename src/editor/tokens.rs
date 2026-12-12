@@ -52,6 +52,10 @@ struct Cut {
 }
 
 /// Per-line cache of a buffer's SQL tokens; see the [module](self) docs.
+///
+/// The line-based statement split done here (a `;` or a blank line ends a
+/// statement, see `Scan` and `Cut`) is SQL's: a language with other
+/// statement boundaries will bring its own split.
 #[derive(Debug, Clone, Default)]
 pub struct TokenCache {
     /// The buffer ([`Buffer::instance`]), version and language `lines` were

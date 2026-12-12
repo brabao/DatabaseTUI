@@ -19,9 +19,9 @@ use crate::db::worker::{
 };
 use crate::db::{ConnectContext, DbError};
 use crate::i18n::tr;
-use crate::lang::language_for;
+use crate::lang::{classify, language_for};
 use crate::output::{NewEntry, RunSource, RunStatus};
-use crate::sql::{classify, Dialect};
+use crate::sql::Dialect;
 use crate::ui::modal::AiConfirmKind;
 use crate::ui::statusbar::MessageLevel;
 
@@ -164,7 +164,7 @@ impl App {
         let cfg = self.store.get(conn_id);
         let kind = match end.kind {
             StatementKind::Other => cfg.map_or(StatementKind::Other, |c| {
-                classify(&run.sql, sql_dialect_of_config(Some(c)))
+                classify(&run.sql, language_for(Some(c)))
             }),
             k => k,
         };
@@ -477,7 +477,7 @@ impl App {
             .convs
             .get(&tab_id)
             .and_then(|c| self.store.get(&c.connection_id));
-        let dialect = sql_dialect_of_config(cfg);
+        let lang = language_for(cfg);
         let Some(c) = self.ai.convs.get_mut(&tab_id) else {
             return;
         };
@@ -508,7 +508,7 @@ impl App {
         // with `RETURNING` (Free mode) is left to finish, since cancelling
         // would undo it (its savepoint, or the transaction): the worker
         // reads the rest before the next command.
-        if s.read_only || classify(&run.sql, dialect) == StatementKind::Select {
+        if s.read_only || classify(&run.sql, lang) == StatementKind::Select {
             s.handle.send(SessionCommand::Cancel);
         }
         let Some(p) = s.pending.take() else {
