@@ -122,20 +122,31 @@ Escolha: **QuickJS via `rquickjs`**.
 
 ### 4.3 TLS do driver
 
-O crate oficial `mongodb` (3.11) só oferece TLS por rustls com **aws-lc fixo no código**
-(`rustls/aws_lc_rs` na feature `rustls-tls`) ou por OpenSSL, e usa os certificados do
-`webpki-roots` em vez dos do sistema. Opções:
+O crate oficial `mongodb` oferece TLS por rustls ou por OpenSSL. Até a 3.10, a feature
+`rustls-tls` usa o provedor `ring` (o mesmo de `sqlx`, `russh` e `reqwest` aqui) e o aws-lc
+é opcional (`rustls-tls-aws-lc`); a **3.11 fixou o aws-lc no código**
+(`rustls/aws_lc_rs` na feature `rustls-tls`) e passou a declarar `rust-version` 1.94.1. Nas
+duas, as raízes vêm do `webpki-roots`, e um `tlsCAFile` **substitui** essas raízes em vez
+de somar a elas. Opções:
 
-- A. Aceitar o aws-lc. Zero manutenção, mas dois provedores de criptografia, toolchain C
-  maior nos builds musl e certificados do sistema ignorados (CA de empresa não funciona).
+- A. Aceitar o aws-lc (3.11). Zero manutenção, mas dois provedores de criptografia, toolchain
+  C maior nos builds musl e certificados do sistema ignorados (CA de empresa não funciona).
 - B. Um fork com um patch pequeno em `src/runtime/tls_rustls.rs`: `ring` como provedor e
   as raízes de `rustls-native-certs` (mais o `tls_ca`), via `[patch.crates-io]`.
-- **C. B agora e um PR upstream** pedindo uma feature `rustls-tls-ring` (ou
-  um `ClientConfig` fornecido pelo usuário). Quando o PR entrar, o fork sai. **Escolhida.**
+- C. B agora e um PR upstream pedindo uma feature `rustls-tls-ring` (ou um `ClientConfig`
+  fornecido pelo usuário). Escolhida na primeira versão deste spec, quando se supunha que
+  nenhuma versão do crate usava `ring`.
+- **D. Fixar a 3.10.x, sem fork. Escolhida no plano da etapa 2a**, depois de ler o código
+  das duas versões: a 3.10.2 já usa `ring` na `rustls-tls` (`cargo tree -i aws-lc-rs` e
+  `-i openssl-sys` vazios, conferido) e declara `rust-version` 1.88. As raízes do sistema
+  entram sem patch: o app monta um arquivo PEM privado com as raízes de
+  `rustls-native-certs` mais o `tls_ca` da conexão e o passa como `tlsCAFile` (§7.3).
+  Sem dependência git: nenhum fork para o mantenedor criar e manter, o `cargo publish`
+  continua possível e o `rust-version` 1.94 do projeto fica.
 
-Consequência registrada: enquanto houver dependência git, o `cargo publish` para o
-crates.io (listado em "Future channels" de `docs/RELEASING.md`) não é possível. Hoje só
-existem GitHub Releases e `install.sh`, então nada muda agora.
+Custo registrado de D: o projeto fica na 3.10.x até o upstream voltar a oferecer `ring` (ou
+um `ClientConfig` fornecido pelo usuário) na 3.11 ou depois. O PR upstream da opção C
+continua sendo o caminho para sair da 3.10; um fork só entra se o upstream recusar.
 
 ### 4.4 Como o MongoDB entra no modelo de árvore
 
@@ -159,8 +170,8 @@ flowchart LR
 | Etapa | PR(s) | Conteúdo | Visível ao usuário |
 |---|---|---|---|
 | 1 | 1 | `lang` (linguagem por conexão), `TokenKind` neutro, capacidades por `DriverKind` no lugar dos `match` espalhados, colunas que crescem no `ResultSet`, `Value::Missing` | nada |
-| 2a | 1 | fork do driver (TLS), `DriverKind::Mongodb`, formulário, Docker, `db::mongo` com o motor JS e as operações de leitura, grade, visão de texto | conectar e consultar |
-| 2b | 1 | árvore (databases, coleções, campos, índices), realce, autocomplete básico | navegar |
+| 2a | 1 | driver `mongodb` 3.10 (TLS com `ring`, sem fork, §7.3), `DriverKind::Mongodb`, formulário, Docker, `db::mongo` com o motor JS e as operações de leitura (escritas recusadas com aviso), realce, grade, visão de texto, árvore mínima (databases e coleções) | conectar e consultar |
+| 2b | 1 | campos inferidos e índices na árvore e no `describe`, autocomplete básico, `[mongodb]` no `config.toml` | navegar |
 | 2c | 1 | CLI e MCP somente leitura, guia en/pt-BR, README | CLI e MCP |
 | 3 | 1 | escrita na TUI, confirmação em produção, `--write` no CLI, escrita no MCP, transação nas escritas do CLI e do MCP em replica set | escrever |
 | 4 | 2–3 | transações em replica set, explain → árvore de plano, agente de IA, autocomplete dentro de filtros e pipelines | — |
@@ -297,10 +308,14 @@ respondem para todos os tipos.
   O driver recebe `proxyHost`, `proxyPort`, `proxyUsername` e `proxyPassword`,
   `directConnection=true` (a descoberta dos membros de um replica set não passa pelo
   túnel) e o TLS da conexão como sem túnel. `srv = true` com SSH é recusado no
-  formulário, com a mensagem explicando por quê. Isso não exige mudança no fork além
-  do TLS (§7.3).
-- **TLS:** o formulário do Mongo oferece "Padrão do MongoDB", `disable`, `require`,
-  `verify-ca` e `verify-full`. O `prefer` de hoje (o padrão do `TlsMode` no TOML) não
+  formulário, com a mensagem explicando por quê. Isso não exige mudança nenhuma no
+  driver (§7.3). A frente fica em `ssh::tunnel::socks` e encaminha para o socket Unix do
+  lease, sem mexer no resto do túnel (plano da 2a).
+- **TLS:** o formulário do Mongo oferece "Padrão do MongoDB", `disable`, `require` e
+  `verify-full`. Não há `verify-ca`: o driver só deixa de conferir o nome do host com
+  OpenSSL (`tlsAllowInvalidHostnames`), que o projeto não usa; um `verify-ca` escrito à mão
+  no TOML de uma conexão `mongodb` conecta como `verify-full`, que é mais estrito, nunca
+  mais fraco (plano da 2a). O `prefer` de hoje (o padrão do `TlsMode` no TOML) não
   existe no Mongo, que não tem "tenta TLS e cai para texto puro"; numa conexão
   `mongodb` ele significa "Padrão do MongoDB": TLS ligado com `srv = true` (como o
   driver e o Atlas fazem) e desligado sem, a menos que `options` diga `tls=true`.
@@ -312,37 +327,38 @@ respondem para todos os tipos.
 ### 7.2 Dependências
 
 ```toml
-mongodb = { version = "3.11", default-features = false, features = ["rustls-tls", "dns-resolver", "socks5-proxy", "compat-3-3-0", "bson-3"] }
-bson = "3"
-rquickjs = { version = "0.15", default-features = false, features = [...] }
+mongodb = { version = "~3.10.2", default-features = false, features = ["rustls-tls", "dns-resolver", "socks5-proxy", "compat-3-3-0", "bson-3"] }
+mongodb-internal-macros = "~3.10.2"
+bson = { version = "3.1", features = ["serde_json-1"] }
+rquickjs = { version = "0.15", default-features = false, features = ["std"] }
 ```
 
-As features exatas (inclusive a de `rquickjs` para classes Rust e conversão de
-valores) são do plano. `deny.toml` ganha `allow-git` para o fork. Se a versão escolhida
-do `mongodb` exigir Rust acima do `rust-version` do projeto (a 3.11 declara 1.94.1),
-o plano escolhe entre subir o `rust-version` ou fixar a 3.10.
+Decidido no plano da etapa 2a: `mongodb` fica na 3.10.x (§4.3, opção D), o que mantém o
+`rust-version` em 1.94. O `mongodb-internal-macros` é fixado junto porque o `^3.10.2` que a
+3.10.2 pede resolve para a 3.11.0, que declara 1.94.1. `compat-3-3-0` é exigida pelo
+próprio crate; `bson-3` escolhe a API do bson 3; `serde_json-1` dá o Extended JSON. O
+`rquickjs` vai sem `macro` (a API do shell é um prelúdio JS sobre funções Rust simples) e
+nunca com `rust-alloc`/`allocator`, que desligam o limite de memória. O `deny.toml` não
+muda: nenhuma licença nova fora da lista e nenhuma dependência git.
 
-### 7.3 O fork do driver (TLS)
+### 7.3 TLS do driver, sem fork
 
-Repositório `brabao/mongo-rust-driver`, branch `dbtui-ring`, com o patch em
-`src/runtime/tls_rustls.rs`:
+Histórico: a primeira versão deste spec previa um fork (`brabao/mongo-rust-driver`, branch
+`dbtui-ring`) com `ring` e as raízes do sistema em `src/runtime/tls_rustls.rs`, criado
+pelo mantenedor, e um PR upstream. O plano da etapa 2a trocou o fork pela opção D (§4.3):
+a 3.10.x já usa `ring`, e as raízes do sistema entram por arquivo.
 
-- `crypto::ring` no lugar de `crypto::aws_lc_rs`, e as features do `rustls` e do
-  `tokio-rustls` trocadas para `ring`;
-- raízes de `rustls-native-certs` (como `src/net.rs` faz para o agente de IA), mais o
-  `tlsCAFile` quando houver (o nosso `tls_ca`).
-
-O mesmo patch vira um PR upstream, que propõe uma feature e não troca o padrão deles.
-
-O fork é público (quem contribui precisa conseguir compilar) e é criado pelo
-mantenedor do projeto no GitHub, como fork de `mongodb/mongo-rust-driver`: a sessão
-que implementa não cria repositórios. Enquanto ele não existir, o PR 2a é desenvolvido
-com o patch num `path` local e só é mesclado depois que o `Cargo.toml` aponta para o
-`rev` do fork e o `deny.toml` tem o `allow-git` dele.
-O `Cargo.toml` aponta para um `rev` fixo, e o `CONTRIBUTING.md` explica como atualizar
-o fork a cada versão nova do `mongodb`. O job de release continua sem aws-lc nem
-OpenSSL, e um teste do CI garante isso (`cargo tree -i aws-lc-rs` e `-i openssl-sys`
-vazios).
+- Com TLS ligado, a sessão monta um PEM com as raízes de `rustls-native-certs` (como
+  `src/net.rs` faz para o agente de IA) mais o conteúdo do `tls_ca` da conexão, grava num
+  arquivo `0600` no diretório privado do app (o mesmo dos sockets dos túneis SSH), com o
+  nome derivado do conteúdo, e passa o caminho como `tlsCAFile`. Assim o `tls_ca` soma às
+  raízes do sistema, como nos outros bancos, em vez de substituí-las.
+- O PR upstream (uma feature `rustls-tls-ring` ou um `ClientConfig` fornecido pelo
+  usuário) é o caminho para subir para a 3.11+; o `CONTRIBUTING.md` diz por que a versão
+  está fixada.
+- O job de release continua sem aws-lc nem OpenSSL, e o CI garante isso com
+  `scripts/check-tls-deps.sh` (`cargo tree -i` de `aws-lc-rs`, `aws-lc-sys`, `openssl-sys`
+  e `openssl` vazios), no CI de cada PR e no build de cada alvo de release.
 
 ### 7.4 O motor JavaScript
 
@@ -358,8 +374,9 @@ vazios).
   um contexto novo.
 - **Caixa de areia.** Só o que expomos: sem `std`/`os` do QuickJS, sem `import`, sem
   `eval` de módulos, sem acesso a arquivos, rede, processos ou ambiente. Limite de
-  memória de 256 MB e de pilha de 1 MB por contexto (configuráveis em
-  `[mongodb]` do `config.toml`); estourar vira erro da execução, não do app.
+  memória de 256 MB e de pilha de 1 MB por contexto (constantes na etapa 2a;
+  configuráveis em `[mongodb]` do `config.toml` a partir da 2b, junto com `sample_size`);
+  estourar vira erro da execução, não do app.
 - **O que existe no escopo global:**
   - `db` (o database atual), `db.getSiblingDB(nome)`, `db.<coleção>` e
     `db.getCollection(nome)` (para nomes com ponto ou espaço, a pendência que o
@@ -458,14 +475,14 @@ vazios).
   | string | `Text` | texto |
   | date | `Timestamp` | ISO 8601 em UTC (`2026-12-12T10:00:00.000Z`) |
   | objectId | `Other` | `ObjectId("65f0…")` |
-  | binData subtipo 4 | `Uuid` | `UUID("…")` |
+  | binData subtipo 4 | `Uuid` | o UUID, como nos outros bancos |
   | binData subtipo 0 | `Bytes` | `0x…` |
   | binData outros subtipos | `Json` | `{"$binary": …}`, com o subtipo |
   | documento, array | `Json` | Extended JSON relaxado, compacto |
   | timestamp, regex, minKey, maxKey, código | `Other` | Extended JSON relaxado |
 
-  A exportação JSON de uma conexão Mongo escreve cada linha como documento em Extended
-  JSON relaxado, remontado das colunas: `Json` entra como objeto, não como texto;
+  A exportação JSON de uma conexão Mongo (etapa 2c, junto com a saída JSON do CLI) escreve
+  cada linha como documento em Extended JSON relaxado, remontado das colunas: `Json` entra como objeto, não como texto;
   `Timestamp` de coluna `date` vira `{"$date": …}`; `Other` de `objectId` vira
   `{"$oid": …}`; `Missing` omite a chave. É exato para o Extended JSON relaxado, que
   já não distingue int32 de int64. O modo canônico (com `$numberLong`) não é oferecido.
@@ -564,8 +581,9 @@ nem pelo MCP, e a mensagem manda usar a TUI, que pergunta.
 - **No motor:** o `CancelHandle` liga uma flag que o interrupt handler do QuickJS lê, o
   que interrompe também um loop que não fala com o banco.
 - **No servidor:** cada operação leva `comment: "dbtui:<sessão>:<geração>"`. O cancel
-  abre um cliente lateral curto, como o `pg_cancel_backend` faz, e roda `killOp` para
-  as operações com esse comentário em `$currentOp`. Sem permissão para `killOp`, o
+  roda `killOp` por outra conexão do pool do próprio `Client` da sessão (que já é uma
+  conexão lateral, como a do `pg_cancel_backend`, sem um handshake novo) para as
+  operações com esse comentário em `$currentOp`. Sem permissão para `killOp`, o
   cancel ainda solta o motor, e a operação no servidor termina sozinha. A mensagem
   avisa.
 - `maxTimeMS` não é posto por padrão. O tempo limite do agente de IA e do MCP usa o
@@ -684,7 +702,11 @@ próprio quando a etapa chegar.
   |---|---|---|
   | `mongo60` | `mongo:6.0` | 27060 |
   | `mongo80` | `mongo:8.0` | 27080 |
-  | `mongo80-rs` | `mongo:8.0` com `--replSet rs0`, nó único iniciado no healthcheck | 27081 |
+  | `mongo80-rs` | `mongo:8.0` com `--replSet rs0`, nó único iniciado no healthcheck (entra na etapa 3) | 27081 |
+
+  `mongo60` roda sem autenticação e sem TLS (o caminho "sem senha"); `mongo80` tem
+  SCRAM e TLS em `preferTLS` com uma CA de teste versionada em `tests/fixtures/tls/`
+  (plano da 2a).
 
   Cobrem conexão com e sem senha, TLS com CA própria (certificados gerados como os de
   hoje), túnel SSH pelo `ssh-bastion` **com e sem TLS** (o certificado é verificado
@@ -706,8 +728,8 @@ próprio quando a etapa chegar.
 - README (en e pt-BR): MongoDB na frase de abertura e na lista de conexões.
 - `docs/ARCHITECTURE.md`: os módulos `lang`, `mongo` e `db::mongo`, a thread do motor e
   a barreira.
-- `CONTRIBUTING.md`: os serviços novos do `compose.yaml` e como atualizar o fork do
-  driver.
+- `CONTRIBUTING.md`: os serviços novos do `compose.yaml` e por que o `mongodb` está fixado
+  na 3.10.x (e o que fazer para subir de versão).
 - `CHANGELOG.md` em cada PR.
 - Um GIF de demonstração, `docs/media/mongodb.gif`, com o roteiro de
   `scripts/demos.sh`, junto da 2c.
@@ -720,8 +742,10 @@ etapas, começando pela refatoração. O resto foi delegado ao arquiteto:
 
 1. **QuickJS via `rquickjs`** como motor: +1,2 MB contra +9,1 MB do Boa, medidos;
    bindings prontos para os quatro alvos de release (§4.2).
-2. **TLS pela opção C**: fork com `ring` e certificados do sistema agora, PR upstream em
-   paralelo; adia o `cargo publish` enquanto o fork existir (§4.3, §7.3).
+2. **TLS pela opção D** (revista no plano da 2a; antes era a C, com fork): `mongodb` fixado
+   na 3.10.x, que já usa `ring`, e as raízes do sistema por um arquivo PEM privado passado
+   como `tlsCAFile`. Sem fork nem dependência git; o PR upstream fica como caminho para a
+   3.11+ (§4.3, §7.3).
 3. **Modelo de árvore do MySQL** (databases como schemas, um worker de metadados por
    conexão) (§4.4).
 4. **Uma thread de sistema por sessão** para o motor, com chamadas síncronas ao
@@ -755,7 +779,26 @@ etapas, começando pela refatoração. O resto foi delegado ao arquiteto:
 20. **O MCP segue as regras do CLI em produção**, como hoje: nada destrutivo (§7.8).
 21. **binData de subtipos raros como `Json`**, para a exportação JSON não perder o
     subtipo (§7.6).
-22. **O fork é criado pelo mantenedor** e o PR 2a só é mesclado com ele no lugar (§7.3).
+22. ~~O fork é criado pelo mantenedor~~: sem fork desde o plano da 2a (decisão 2), não há
+    repositório para criar nem condição de merge ligada a ele (§7.3).
+23. **`mongodb-internal-macros` fixado em `~3.10.2`** junto com o driver, porque o `^3.10.2`
+    resolveria para a 3.11.0 (Rust 1.94.1) (§7.2).
+24. **Na etapa 2a a TUI recusa toda operação que não é `Read`**, com a mensagem de que a
+    escrita chega numa versão futura; a barreira já classifica tudo e nada vai ao servidor
+    (§7.8). Assim nada pela metade entra na 2a.
+25. **Sem `verify-ca` no Mongo**: o driver sem OpenSSL não deixa de conferir o nome do host;
+    `verify-ca` no TOML conecta como `verify-full` (§7.1).
+26. **Limites do motor constantes na 2a**; `[mongodb]` no `config.toml` entra na 2b com o
+    `sample_size` (§7.4).
+27. **`killOp` pelo pool do próprio `Client`**, sem um cliente lateral novo (§7.9).
+28. **Árvore mínima na 2a** (databases e coleções, as mesmas chamadas de `show dbs` e
+    `show collections`); campos e índices na 2b (§5).
+29. **UUID na grade como nos outros bancos**, e a exportação JSON em Extended JSON na 2c, com
+    a saída JSON do CLI (§7.6).
+
+As demais decisões do plano da 2a (teclas, mensagens, formato do erro de método
+inexistente, certificados de teste, regras de divisão de statements) estão na seção
+"Decisões deste plano" de `docs/superpowers/plans/2026-12-12-mongodb-etapa-2a.md`.
 
 ## 13. Deixado para o plano
 
@@ -767,3 +810,7 @@ etapas, começando pela refatoração. O resto foi delegado ao arquiteto:
 - O formato exato das mensagens de erro de método inexistente.
 - Como gerar e guardar os certificados de teste do Mongo (no molde dos de PostgreSQL e
   MySQL de hoje).
+
+Resolvido no plano da etapa 2a (`docs/superpowers/plans/2026-12-12-mongodb-etapa-2a.md`):
+as features e o `rust-version` (§7.2), as teclas da visão de texto, as mensagens em
+`i18n`, o formato do erro de método inexistente e os certificados de teste do Mongo.
