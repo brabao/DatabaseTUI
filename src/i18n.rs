@@ -959,6 +959,16 @@ pub enum Msg {
     FormUriSecret,
     /// Pasted MongoDB URI: an unsupported authentication mechanism (`{name}`).
     FormUriMechanism,
+    /// MongoDB barrier: a non-read was refused in the TUI (`{op}`, `{class}`).
+    MongoWriteLater,
+    /// MongoDB barrier: a non-read was refused in a read-only session (`{op}`, `{class}`).
+    MongoReadOnlyRefused,
+    /// Operation class: write.
+    MongoClassWrite,
+    /// Operation class: destructive.
+    MongoClassDestructive,
+    /// Operation class: administrative.
+    MongoClassAdmin,
     /// SSH resolution line: the agent is used.
     FormSshAgent,
     /// SSH resolution line: this key is used (`{key}`).
@@ -2865,6 +2875,24 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::FormUriMechanism) => {
             "A autenticação {name} ainda não é suportada (só SCRAM)."
         }
+        (Locale::En, Msg::MongoWriteLater) => {
+            "{op} changes the database ({class}); writing to MongoDB arrives in a later version of DatabaseTUI. Nothing was sent."
+        }
+        (Locale::PtBr, Msg::MongoWriteLater) => {
+            "{op} altera o banco ({class}); a escrita no MongoDB chega numa versão futura do DatabaseTUI. Nada foi enviado."
+        }
+        (Locale::En, Msg::MongoReadOnlyRefused) => {
+            "Read-only session: {op} ({class}) was refused before reaching the server."
+        }
+        (Locale::PtBr, Msg::MongoReadOnlyRefused) => {
+            "Sessão somente leitura: {op} ({class}) foi recusado antes de chegar ao servidor."
+        }
+        (Locale::En, Msg::MongoClassWrite) => "write",
+        (Locale::PtBr, Msg::MongoClassWrite) => "escrita",
+        (Locale::En, Msg::MongoClassDestructive) => "destructive",
+        (Locale::PtBr, Msg::MongoClassDestructive) => "destrutiva",
+        (Locale::En, Msg::MongoClassAdmin) => "administrative",
+        (Locale::PtBr, Msg::MongoClassAdmin) => "administrativa",
         (Locale::En | Locale::PtBr, Msg::FormSshAgent) => "agent",
         (Locale::En, Msg::FormSshKeyNamed) => "key {key}",
         (Locale::PtBr, Msg::FormSshKeyNamed) => "chave {key}",

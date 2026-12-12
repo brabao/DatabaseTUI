@@ -106,6 +106,7 @@ impl CliError {
                 ErrorCode::Connection
             }
             DbError::PasswordRequired => ErrorCode::PasswordRequired,
+            DbError::OpRefused { .. } => ErrorCode::ReadOnly,
             DbError::Ssh(_) => ErrorCode::Ssh,
             DbError::Docker(_) => ErrorCode::Docker,
             DbError::Timeout => ErrorCode::Timeout,
@@ -176,6 +177,14 @@ mod tests {
             (DbError::PasswordRequired, PasswordRequired),
             (DbError::Timeout, Timeout),
             (DbError::Cancelled, Interrupted),
+            (
+                DbError::OpRefused {
+                    op: "db.c.drop".into(),
+                    class: crate::db::mongo::barrier::OpClass::Destructive,
+                    read_only: true,
+                },
+                ReadOnly,
+            ),
             (
                 DbError::Docker(crate::docker::LinkError::NotRunning("x".into())),
                 Docker,

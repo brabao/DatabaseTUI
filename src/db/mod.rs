@@ -84,6 +84,18 @@ pub enum DbError {
     /// reached (not found, stopped, port not published).
     #[error("docker: {0:?}")]
     Docker(crate::docker::LinkError),
+    /// The barrier refused a MongoDB operation that is not a read, before it
+    /// reached the server.
+    #[error("refused: {op}")]
+    OpRefused {
+        /// The operation, e.g. `db.c.insertOne`.
+        op: String,
+        /// What the operation does.
+        class: mongo::barrier::OpClass,
+        /// Whether the session is read-only (CLI, MCP, AI) rather than a
+        /// stage that has no writes yet.
+        read_only: bool,
+    },
 }
 
 impl DbError {
@@ -104,6 +116,11 @@ impl DbError {
             DbError::CancelFailed(m) => trf(Msg::CancelFailed, &[("msg", m)]),
             DbError::CancelTimeout => tr(Msg::CancelTimeout).to_string(),
             DbError::Ssh(e) => e.localized(),
+            DbError::OpRefused {
+                op,
+                class,
+                read_only,
+            } => mongo::barrier::refusal_text(op, *class, *read_only),
             DbError::Docker(e) => match e {
                 crate::docker::LinkError::NotFound(name) => {
                     trf(Msg::DockerNotFound, &[("name", name)])
