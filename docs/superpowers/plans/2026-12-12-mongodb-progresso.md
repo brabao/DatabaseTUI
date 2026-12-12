@@ -45,7 +45,8 @@ antes da execução, commit `ae6856a`).
 | 2. statements e comandos do shell | concluída, revisão limpa | `e3bec5b` |
 | 3. `DriverKind::Mongodb`, `[connection.mongo]`, `Language::MongoShell` | concluída, revisão limpa | `b9f2e41`, `758fb5c` |
 | 4. URI do MongoDB | concluída, revisão limpa | `e8c0cb7` |
-| 5–20 | pendentes | — |
+| 5. BSON → `Value` e colunas | concluída, uma rodada de correção, revisão limpa | `072109e`, `e701c3d` |
+| 6–20 | pendentes | — |
 
 Decisões tomadas na execução:
 
@@ -97,6 +98,13 @@ plano é corrigido na execução, sem reescrever o arquivo do plano):
   descreve; regras repetidas (opções da URI, armadilhas dos `Proxy`, folhas do Extended
   JSON) têm uma implementação só.
 
+- Task 5: `bson` com `features = ["serde", "serde_json-1"]`: sem `serde` o módulo
+  `extjson` (e `into_relaxed_extjson`) não existe; o plano listava só `serde_json-1`.
+- Task 5: o escritor de Extended JSON relaxado (`db::mongo::convert::relaxed_json` para um
+  valor, `relaxed_json_document` para um documento) é a única implementação; a visão de
+  texto da Task 18 o reusa. Datas fora dos anos 0000–9999 vão para a grade como texto em
+  Extended JSON.
+
 Avisos para as próximas tasks:
 
 - `lang::classify` responde `Select` para todo statement Mongo, menos `use`: serve só como
@@ -120,6 +128,10 @@ Itens menores deixados para a revisão final da etapa 2a:
   meio do grupo SSH do `i18n`; faltam testes de `@` não codificado na senha, usuário vazio,
   `[::1` e `h:`; os nomes antigos `sslClientCertificateKey*` não estão entre as opções
   recusadas.
+- BSON (Task 5): `MAX_BSON` é conferido no início de cada valor (um valor grande passa um
+  pouco do teto) e não tem teste; `admit` não põe `_id` primeiro quando o primeiro lote não
+  tinha `_id`; o teste `later_keys` não confere o tipo da coluna nova; a faixa de anos das
+  datas não é uma constante nomeada; `$binary` clona o valor para gerar o base64.
 
 ## Fork do driver
 
