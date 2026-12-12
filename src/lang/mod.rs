@@ -99,8 +99,9 @@ pub fn tokenize(src: &str, lang: Language) -> Vec<Token> {
 }
 
 /// Splits `src` into tokens starting from `state`, and returns the state the
-/// lexer is in at the end of it. A `state` of another language's lexer
-/// counts as the start of a text.
+/// lexer is in at the end of it. A `state` of another language's lexer is a
+/// caller's bug (it fails a debug assertion) and counts as the start of a
+/// text.
 pub fn tokenize_from(src: &str, lang: Language, state: LexState) -> (Vec<Token>, LexState) {
     match (lang, state) {
         (Language::Sql(d), LexState::Sql(s)) => {
@@ -111,7 +112,10 @@ pub fn tokenize_from(src: &str, lang: Language, state: LexState) -> (Vec<Token>,
             let (toks, end) = crate::mongo::tokenize_from(src, s);
             (toks, LexState::Mongo(end))
         }
-        (lang, _) => tokenize_from(src, lang, LexState::initial(lang)),
+        (Language::Sql(_), LexState::Mongo(_)) | (Language::MongoShell, LexState::Sql(_)) => {
+            debug_assert!(false, "a lexer state of another language than {lang:?}");
+            tokenize_from(src, lang, LexState::initial(lang))
+        }
     }
 }
 

@@ -101,10 +101,12 @@ impl TokenCache {
             .min(n - 1 - head)
             .min(old_n.saturating_sub(1).saturating_sub(head));
         // The lines before `head` are unchanged, so is the state at its start.
-        let mut state = self
-            .lines
-            .get(head)
-            .map_or_else(|| LexState::initial(lang), |l| l.start.clone());
+        // The text starts in the language's initial state: the stored one may
+        // be another language's (the language changed).
+        let mut state = match self.lines.get(head) {
+            Some(l) if head > 0 => l.start.clone(),
+            _ => LexState::initial(lang),
+        };
         let mut fresh = Vec::new();
         let mut stop = old_n;
         let mut text = buf.lines_with_breaks_from(head);
@@ -702,6 +704,30 @@ mod tests {
             cache.tokens_in_lines(&other, 0..1),
             tokenize("'x'", Dialect::Sqlite)
         );
+    }
+
+    #[test]
+    fn language_change_starts_from_the_initial_state() {
+        let buf = Buffer::from_text("/* a\nb */ x\n`c\nd`");
+        let mut cache = TokenCache::new();
+        let n = buf.line_count();
+        for lang in [
+            Language::Sql(Dialect::Postgres),
+            Language::MongoShell,
+            Language::Sql(Dialect::Postgres),
+        ] {
+            cache.sync(&buf, lang);
+            assert_eq!(
+                cache.line_start_state(0),
+                Some(&LexState::initial(lang)),
+                "{lang:?}"
+            );
+            assert_eq!(
+                cache.tokens_in_lines(&buf, 0..n),
+                crate::lang::tokenize(&buf.text(), lang),
+                "{lang:?}"
+            );
+        }
     }
 
     #[test]

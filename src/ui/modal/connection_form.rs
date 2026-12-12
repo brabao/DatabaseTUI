@@ -11,8 +11,8 @@ use super::form_docker::{list_key, list_lines, DockerScan};
 use super::form_ssh::{placeholder, preview_rows, SshPreview};
 use super::{field_view, ModalOutcome};
 use crate::config::connections::{
-    normalize_group, ConnectionConfig, ConnectionParams, DockerLink, PasswordMode, SshParams,
-    TlsMode, TxDefault,
+    normalize_group, ConnectionConfig, ConnectionParams, DockerLink, MongoParams, PasswordMode,
+    SshParams, TlsMode, TxDefault,
 };
 use crate::db::types::DriverKind;
 use crate::docker::Candidate;
@@ -240,6 +240,10 @@ pub struct ConnectionFormState {
     pub docker_rescan: bool,
     /// The container the connection is linked to, if any.
     pub docker_link: Option<DockerLink>,
+    /// The MongoDB options of the connection being edited, written back
+    /// as they are while the engine stays MongoDB (the form has no fields
+    /// for them yet).
+    pub mongo: Option<MongoParams>,
     /// The container list is open, with this row highlighted.
     pub docker_picker: Option<usize>,
     /// Where the values taken from the container came from, per field,
@@ -292,6 +296,7 @@ impl Clone for ConnectionFormState {
             docker: self.docker.clone(),
             docker_rescan: self.docker_rescan,
             docker_link: self.docker_link.clone(),
+            mongo: self.mongo.clone(),
             docker_picker: self.docker_picker,
             docker_hints: self.docker_hints.clone(),
             scroll: self.scroll.clone(),
@@ -382,6 +387,7 @@ impl Default for ConnectionFormState {
             docker: DockerScan::Pending,
             docker_rescan: false,
             docker_link: None,
+            mongo: None,
             docker_picker: None,
             docker_hints: Vec::new(),
             scroll: Cell::new(0),
@@ -450,8 +456,9 @@ impl ConnectionFormState {
                 tls_ca,
                 ssh,
                 docker: _,
-                mongo: _,
+                mongo,
             } => {
+                f.mongo = mongo.clone();
                 if let Some(link) = c.docker() {
                     f.docker_link = Some(link.clone());
                     f.docker_hints = vec![
@@ -780,7 +787,10 @@ impl ConnectionFormState {
                     self.ssh_params()?
                 },
                 docker: self.docker_link.clone(),
-                mongo: None,
+                mongo: self
+                    .mongo
+                    .clone()
+                    .filter(|_| self.kind == DriverKind::Mongodb),
             }
         };
         let config = ConnectionConfig {

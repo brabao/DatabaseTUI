@@ -3195,6 +3195,33 @@ mod tests {
         assert!(password.is_none());
     }
 
+    #[test]
+    fn edit_form_keeps_the_mongo_options() {
+        let mongo = crate::config::connections::MongoParams {
+            srv: true,
+            auth_source: Some("admin".into()),
+            replica_set: Some("rs0".into()),
+            options: "w=majority".into(),
+        };
+        let mut c = net_conn(TxDefault::Default);
+        c.kind = DriverKind::Mongodb;
+        if let ConnectionParams::Network { mongo: m, port, .. } = &mut c.params {
+            *m = Some(mongo);
+            *port = 27017;
+        }
+        let f = ConnectionFormState::edit(&c);
+        let (saved, _) = f.validate(|| "new".into()).unwrap();
+        assert_eq!(saved, c);
+        // Another engine has no MongoDB options.
+        let mut f = ConnectionFormState::edit(&c);
+        f.kind = DriverKind::Postgres;
+        let (saved, _) = f.validate(|| "new".into()).unwrap();
+        assert!(
+            matches!(saved.params, ConnectionParams::Network { mongo: None, .. }),
+            "{saved:?}"
+        );
+    }
+
     fn net_conn(transactions: TxDefault) -> ConnectionConfig {
         ConnectionConfig {
             id: "pg1".into(),
