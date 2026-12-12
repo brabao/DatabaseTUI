@@ -180,6 +180,14 @@ flowchart LR
 Cada PR passa sozinho no CI, atualiza o `CHANGELOG.md` em `[Unreleased]` e, a partir da
 2a, os testes de integração do Mongo (§10).
 
+**Entrega num PR só (decisão do mantenedor, 2026-12-12).** A coluna "PR(s)" acima passa a
+descrever cortes de revisão, não PRs: as etapas são feitas em sequência na mesma branch e
+entram num único PR quando todas estiverem prontas. O que valia para cada PR continua
+valendo para cada etapa: todo commit compila e passa nos comandos do `CONTRIBUTING.md`,
+cada etapa atualiza o `CHANGELOG.md` e termina com uma revisão da branch inteira. A
+descrição do PR traz um índice com o intervalo de commits, o plano e a revisão de cada
+etapa, para que a revisão possa ser feita por partes.
+
 ## 6. Etapa 1: núcleo neutro
 
 Sem Mongo. O objetivo é que o código pergunte "o que esta conexão sabe fazer?" em vez
@@ -836,6 +844,8 @@ etapas, começando pela refatoração. O resto foi delegado ao arquiteto:
 32. **Extended JSON escrito pelo app, na ordem das chaves**, porque o `serde_json` sem
     `preserve_order` ordena as chaves, o que mudaria a ordem dos documentos e das
     especificações de `sort` (§7.6).
+33. **Um PR só no fim de todas as etapas**, por pedido do mantenedor; as etapas continuam
+    sendo cortes de revisão, com commits que passam sozinhos no CI (§5).
 
 As demais decisões do plano da 2a (teclas, mensagens, formato do erro de método
 inexistente, certificados de teste, regras de divisão de statements) estão na seção
