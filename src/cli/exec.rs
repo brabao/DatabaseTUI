@@ -139,6 +139,8 @@ async fn dispatch(
         } => {
             let sql = read_sql(&sql)?;
             let (target, ctx) = prepare(&store, peers, &conn)?;
+            // Every language is SQL in this stage; a non-SQL language gets its own path
+            // before reaching the SQL access rules (spec §7.10).
             let dialect = Language::for_kind(target.cfg.kind)
                 .sql_dialect()
                 .unwrap_or(Dialect::Generic);

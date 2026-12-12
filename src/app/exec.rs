@@ -262,7 +262,9 @@ impl App {
             return;
         };
         let lang = self.language_of(self.tabs.active().id);
-        let dialect = lang.sql_dialect().unwrap_or(Dialect::Generic);
+        // Parameters, EXPLAIN detection and the destructive/ANALYZE
+        // confirmations are SQL features: without a dialect they are skipped.
+        let dialect = lang.sql_dialect();
         let part = consent.part.take();
         let mode = self.execution.inside_statement;
         let located = match statements_to_run(self.tabs.active_mut(), lang, mode, part.as_ref()) {
@@ -287,9 +289,14 @@ impl App {
         // The parameters come first: everything after (the checks, the
         // confirmations, the run) is about the statements with their values.
         let params = consent.params.take();
-        let Some((located, origins, params)) =
-            self.fill_params(&cfg, dialect, kind, located, statements, params)
-        else {
+        let filled = match dialect {
+            Some(d) => self.fill_params(&cfg, d, kind, located, statements, params),
+            None => {
+                let none = vec![None; located.len()];
+                Some((located, none, None))
+            }
+        };
+        let Some((located, origins, params)) = filled else {
             // The values come back with the part to run.
             if let Some(super::Modal::Params(st)) = self.modal.as_mut() {
                 st.part = part;
@@ -297,7 +304,9 @@ impl App {
             return;
         };
         let statements: Vec<String> = located.iter().map(|(sql, _)| sql.clone()).collect();
-        if kind != RunKind::Query && statements.iter().any(|s| is_explain(s, dialect)) {
+        if kind != RunKind::Query
+            && dialect.is_some_and(|d| statements.iter().any(|s| is_explain(s, d)))
+        {
             let key = self.bindings.key_hint(super::keys::Action::Run);
             self.set_status(
                 trf(Msg::AlreadyExplain, &[("key", &key)]),
@@ -310,10 +319,13 @@ impl App {
         let aborting_tx = consent.aborting_tx;
         let confirmed = consent.confirmed(kind, &statements);
         if confirmed.is_none() {
-            let asked = match kind {
-                RunKind::Query => self.ask_destructive(&cfg, dialect, &statements),
-                RunKind::Explain { analyze: true } => self.ask_analyze(&cfg, dialect, &statements),
-                RunKind::Explain { analyze: false } => false,
+            let asked = match (dialect, kind) {
+                (None, _) => false,
+                (Some(d), RunKind::Query) => self.ask_destructive(&cfg, d, &statements),
+                (Some(d), RunKind::Explain { analyze: true }) => {
+                    self.ask_analyze(&cfg, d, &statements)
+                }
+                (Some(_), RunKind::Explain { analyze: false }) => false,
             };
             if asked {
                 self.confirming_params = params;
@@ -1750,7 +1762,12 @@ mod tests {
         // A part chosen earlier runs while the text still holds it.
         let part = ("select 1".to_string(), 25);
         assert!(matches!(
-            statements_to_run(tab, Language::Sql(Dialect::Sqlite), InsideStatement::Ask, Some(&part)),
+            statements_to_run(
+                tab,
+                Language::Sql(Dialect::Sqlite),
+                InsideStatement::Ask,
+                Some(&part)
+            ),
             ToRun::Run(v) if v == [part.clone()]
         ));
         // Not once it changed: the run starts over.

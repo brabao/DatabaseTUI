@@ -245,6 +245,8 @@ impl Server {
     ) -> Result<Json, CliError> {
         let target = self.target(v, conn)?;
         let kind = target.cfg.kind;
+        // Every language is SQL in this stage; a non-SQL language gets its own path
+        // before reaching the SQL access rules (spec §7.10).
         let dialect = Language::for_kind(kind)
             .sql_dialect()
             .unwrap_or(Dialect::Generic);
