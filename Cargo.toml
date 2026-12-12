@@ -99,6 +99,9 @@ reqwest = { version = "0.12", default-features = false, features = [
 # Builds that `ClientConfig`; same version and provider as sqlx and russh use.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
+# MongoDB values and Extended JSON (`serde` + `serde_json-1` give `Bson::into_relaxed_extjson`, used
+# for one-key leaves only: db::mongo::convert writes documents itself to keep key order).
+bson = { version = "3.1", features = ["serde", "serde_json-1"] }
 # The MCP server (`databasetui mcp`): the official SDK, which speaks both
 # protocol eras (the `initialize` handshake up to 2025-11-25 and the stateless
 # 2026-07-28 revision). No macros; no `chrono` (RUSTSEC-2026-0543).

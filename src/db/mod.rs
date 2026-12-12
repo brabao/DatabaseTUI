@@ -1,6 +1,7 @@
 //! Database abstraction: neutral types, the [`Driver`]/[`Session`] traits and drivers.
 
 pub mod caps;
+pub mod mongo;
 pub mod mysql;
 pub mod net;
 pub mod postgres;
