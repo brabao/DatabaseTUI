@@ -714,7 +714,7 @@ and the app applies it.
 
 The editor used to lex the whole buffer for every key. `editor::tokens::TokenCache`
 (a field of `EditorTab`, next to the buffer) keeps, for each line, the lexer's state at its
-start (`sql::LexState`, from `tokenize_from`) and the line's tokens. `Buffer::changed_since`
+start (`lang::LexState`, from `tokenize_from`) and the line's tokens. `Buffer::changed_since`
 (a ring of the lowest line touched by the last 64 versions, `Everything` outside it) and
 `Buffer::unchanged_tail_since` tell where an edit starts and where the old lines resume;
 `Buffer::instance` detects a swapped buffer. `sync` lexes again from the first changed line
@@ -722,8 +722,8 @@ and stops at the first line past the edit that starts in the state it had before
 key in a 10,000-line file lexes one line (opening a string or a comment lexes up to where
 it closes). The view's highlighting, "statement under the cursor" and the completion
 window (`TokenCache::segments_around`) all read it and none tokenizes the buffer itself; the
-app calls `EditorTab::sync_tokens` before drawing and before using it, with one dialect
-for everyone (`App::dialect_of`). The budget, a key in 10,000 lines in 1 ms, is checked by
+app calls `EditorTab::sync_tokens` before drawing and before using it, with one language
+for everyone (`App::language_of`). The budget, a key in 10,000 lines in 1 ms, is checked by
 `tests/editor_bench.rs` (about 60 microseconds median in release).
 
 ## SSH tunnels (M5)

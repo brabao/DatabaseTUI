@@ -213,7 +213,7 @@ de entrada por `Language`: `lang::tokenize`, `lang::tokenize_from`,
 `lang::split_statements`, `lang::statement_at`, `lang::classify`. Para `Language::Sql(d)` elas só delegam ao
 `sql` de hoje; o `sql` não muda.
 
-Desvio do plano: `parts_at`, `is_explain` e `destructive` **não** ganharam porta em
+Desvio na implementação: `parts_at`, `is_explain` e `destructive` **não** ganharam porta em
 `lang`. São recursos do SQL, e no Mongo a confirmação de produção acontece em tempo de
 execução (§7.8). Quem os usa pede o dialeto com `Language::sql_dialect()` e chama o `sql`
 direto.
@@ -221,7 +221,7 @@ direto.
 Os chamadores fora de `src/sql/` (cerca de 40 arquivos: editor, app, export, CLI, MCP,
 IA, formatador, snippets) passam a usar `lang` quando o que fazem depende da linguagem.
 O formatador e o `EXPLAIN` de SQL continuam chamando `sql` direto, atrás de uma
-capacidade (`caps.format`, `caps.explain`).
+capacidade (`caps.format`, `caps.explain`); na etapa 1 quem decide é `Language::sql_dialect()` (ver o desvio do §6.3).
 
 ### 6.2 `TokenKind` neutro
 

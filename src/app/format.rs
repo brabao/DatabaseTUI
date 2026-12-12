@@ -9,7 +9,7 @@ use crate::config::settings::Keymap;
 use crate::editor::buffer::Pos;
 use crate::format::{format, FormatOptions, Indent};
 use crate::i18n::{tr, trf, Msg};
-use crate::sql::Dialect;
+use crate::lang::Language;
 use crate::ui::statusbar::MessageLevel;
 
 impl App {
@@ -34,7 +34,7 @@ impl App {
         let id = self.tabs.active().id;
         let name = self.tabs.active().title.clone();
         let lang = self.language_of(id);
-        let dialect = lang.sql_dialect().unwrap_or(Dialect::Generic);
+        let Language::Sql(dialect) = lang;
         let fs = self.format_settings.clone();
         let selected = if lines.is_none() {
             self.tabs.active().selected_lines()

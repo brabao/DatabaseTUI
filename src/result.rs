@@ -103,8 +103,9 @@ impl ResultSet {
             self.widths = column_widths(self);
         }
         self.widths.extend(header_widths(&more));
+        let total = self.columns.len() + more.len();
         for row in &mut self.rows {
-            row.resize(row.len() + more.len(), Value::Missing);
+            row.resize(total, Value::Missing);
         }
         self.columns.extend(more);
     }
@@ -1178,6 +1179,17 @@ mod tests {
         raw.extend_columns(vec![col("bb")]);
         assert_eq!(raw.widths().to_vec(), vec![7, MIN_COL_WIDTH]);
         assert!(matches!(raw.widths(), std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn extend_columns_pads_a_short_row_to_the_full_width() {
+        let mut rs = ResultSet::new(vec![col("a"), col("b")]);
+        rs.push_rows(vec![vec![Value::Int(1)]], false);
+        rs.extend_columns(vec![col("c")]);
+        assert_eq!(
+            rs.rows(),
+            [vec![Value::Int(1), Value::Missing, Value::Missing]]
+        );
     }
 
     #[test]

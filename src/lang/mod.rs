@@ -3,8 +3,9 @@
 //! Lexing, statement splitting, the statement under the cursor and
 //! classification go through this module, which dispatches on [`Language`].
 //! Features that only exist for SQL (the formatter, `EXPLAIN`, parameters,
-//! the subquery under the cursor, production rules, the agent guard) stay in
-//! [`crate::sql`] and take the dialect from [`Language::sql_dialect`].
+//! the subquery under the cursor, production rules) stay in [`crate::sql`],
+//! and the agent guard in [`crate::ai::guard`]; they take the dialect from
+//! [`Language::sql_dialect`] (or destructure [`Language::Sql`]).
 
 pub mod token;
 

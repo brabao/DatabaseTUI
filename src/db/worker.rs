@@ -1745,6 +1745,8 @@ struct Progress {
     /// Rows the current page can still take.
     budget: usize,
     columns_sent: bool,
+    /// How many columns the stream has announced so far.
+    column_count: usize,
     rows_fetched: u64,
     abort: Option<Abort>,
     /// Whether the first abort was a new Execute hitting a pending page.
@@ -1850,6 +1852,7 @@ impl Statement<'_> {
             carry: VecDeque::new(),
             budget: PAGE_SIZE,
             columns_sent: false,
+            column_count: 0,
             rows_fetched: 0,
             abort: None,
             quiet: false,
@@ -2006,8 +2009,9 @@ impl Statement<'_> {
         );
         match msg {
             SinkMsg::MoreColumns(columns) if p.columns_sent => {
+                p.column_count += columns.len();
                 for row in &mut p.carry {
-                    row.resize(row.len() + columns.len(), Value::Missing);
+                    row.resize(p.column_count, Value::Missing);
                 }
                 self.out.emit(SessionEvent::MoreColumns {
                     run_id: self.run_id,
@@ -2016,6 +2020,7 @@ impl Statement<'_> {
             }
             SinkMsg::Columns(columns) | SinkMsg::MoreColumns(columns) => {
                 p.columns_sent = true;
+                p.column_count = columns.len();
                 self.out.emit(SessionEvent::Columns {
                     run_id: self.run_id,
                     columns,

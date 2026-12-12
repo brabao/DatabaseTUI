@@ -28,7 +28,6 @@ use crate::headless::{CliError, ErrorCode};
 use crate::lang::Language;
 use crate::output::RunSource;
 use crate::paths::AppPaths;
-use crate::sql::Dialect;
 
 /// The MCP server's state, shared by every call.
 pub struct Server {
@@ -245,11 +244,8 @@ impl Server {
     ) -> Result<Json, CliError> {
         let target = self.target(v, conn)?;
         let kind = target.cfg.kind;
-        // Every language is SQL in this stage; a non-SQL language gets its own path
-        // before reaching the SQL access rules (spec §7.10).
-        let dialect = Language::for_kind(kind)
-            .sql_dialect()
-            .unwrap_or(Dialect::Generic);
+        // Irrefutable on purpose: a non-SQL language needs its own path here (spec §7.8/§7.10).
+        let Language::Sql(dialect) = Language::for_kind(kind);
         let plan = plan(&sql, dialect, target.cfg.production, execute, &self.policy)?;
         let at = Timestamp::now();
         let started = Instant::now();

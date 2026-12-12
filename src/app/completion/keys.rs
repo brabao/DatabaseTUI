@@ -16,6 +16,7 @@ use crate::editor::tokens::TokenCache;
 use crate::editor::vim::Mode;
 use crate::editor::{Buffer, SessionStep, SnippetSession};
 use crate::i18n::{tr, Msg};
+use crate::lang::Language;
 use crate::metadata::{Catalog, LoadState, MetaKey};
 use crate::snippets::SnippetStore;
 use crate::sql::complete::{
@@ -589,7 +590,7 @@ impl App {
     /// when the statement may be cut where the buffer's segment ends.
     fn analyze_at(&mut self, tab_id: u64) -> Option<Analyzed> {
         let lang = self.language_of(tab_id);
-        let dialect = lang.sql_dialect().unwrap_or(Dialect::Generic);
+        let Language::Sql(dialect) = lang;
         let tab = self.tabs.get_mut(tab_id)?;
         tab.sync_tokens(lang);
         let buf = &tab.buffer;
@@ -880,7 +881,7 @@ impl App {
         cursor: usize,
         prefix: &str,
     ) -> bool {
-        let dialect = self.sql_dialect_of(tab_id).unwrap_or(Dialect::Generic);
+        let Language::Sql(dialect) = self.language_of(tab_id);
         let Some(body) = self.snippets.get(prefix, dialect).map(|s| s.body.clone()) else {
             return false;
         };

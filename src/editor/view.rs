@@ -15,7 +15,7 @@ pub use super::buffer::is_invisible_format;
 use super::buffer::{cell_width_at, cursor_cell, Buffer, Pos};
 use super::tokens::TokenCache;
 use super::vim::VisualSpan;
-use crate::sql::{Token, TokenKind};
+use crate::lang::{Token, TokenKind};
 use crate::ui::Theme;
 
 /// Scroll position of an [`EditorView`].

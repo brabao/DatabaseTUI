@@ -233,8 +233,9 @@ fn take(
         SinkMsg::Columns(c) => *columns = c,
         SinkMsg::MoreColumns(more) => {
             // Rows kept so far have no value for the new columns.
+            let total = columns.len() + more.len();
             for row in rows.iter_mut() {
-                row.resize(row.len() + more.len(), Value::Missing);
+                row.resize(total, Value::Missing);
             }
             columns.extend(more);
         }

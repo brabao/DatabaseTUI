@@ -183,6 +183,11 @@ impl TokenCache {
         if self.lines.is_empty() {
             return None;
         }
+        // `Scan` and `Cut` split statements the SQL way: a language with other
+        // rules must get its own split here, so this stops compiling then.
+        match self.synced {
+            Some((_, _, Language::Sql(_))) | None => {}
+        }
         let offset = offset.min(buf.len_bytes());
         // The statements from the segment of `offset` on that start at or
         // before it: the last one is the answer.

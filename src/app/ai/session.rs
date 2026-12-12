@@ -19,21 +19,14 @@ use crate::db::worker::{
 };
 use crate::db::{ConnectContext, DbError};
 use crate::i18n::tr;
-use crate::lang::{classify, language_for};
+use crate::lang::{classify, language_for, Language};
 use crate::output::{NewEntry, RunSource, RunStatus};
-use crate::sql::Dialect;
 use crate::ui::modal::AiConfirmKind;
 use crate::ui::statusbar::MessageLevel;
 
 /// How long after cancelling a timed-out statement the agent waits for the
 /// database to give it up before dropping the session.
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
-
-/// The SQL dialect of a connection, or [`Dialect::Generic`] without one (or
-/// when its language is not SQL).
-fn sql_dialect_of_config(cfg: Option<&ConnectionConfig>) -> Dialect {
-    language_for(cfg).sql_dialect().unwrap_or(Dialect::Generic)
-}
 
 /// What the agent's session for `read_only` mode is opened with: the tab's
 /// connection and database ([`SessionSpec::agent`]).
@@ -220,7 +213,8 @@ impl App {
         let (Some(cfg), Some(mode)) = (self.ai_connection(tab_id), mode) else {
             return call.answer(self, tab_id, Answer::failed(CallNote::NoConnection));
         };
-        let dialect = sql_dialect_of_config(Some(&cfg));
+        // Irrefutable on purpose: a non-SQL language needs its own path here (spec §7.8/§7.10).
+        let Language::Sql(dialect) = language_for(Some(&cfg));
         let kind = match guard::check(&sql, dialect, mode, cfg.production) {
             Err(r) => return call.answer(self, tab_id, Answer::refused(CallNote::Rejected(r))),
             Ok(Verdict::Run) => return self.ai_exec_sql(tab_id, call, sql, false),
@@ -322,8 +316,9 @@ impl App {
             SessionEvent::MoreColumns { run_id, columns } => {
                 if let Some(run) = self.ai_run_mut(tab_id, run_id) {
                     // Rows kept so far have no value for the new columns.
+                    let total = run.columns.len() + columns.len();
                     for row in &mut run.rows {
-                        row.resize(row.len() + columns.len(), Value::Missing);
+                        row.resize(total, Value::Missing);
                     }
                     run.columns.extend(columns);
                 }
