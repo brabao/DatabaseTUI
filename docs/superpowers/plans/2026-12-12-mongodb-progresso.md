@@ -63,6 +63,40 @@ Decisões tomadas na execução:
 - Tasks 14 e 18 rodam inteiras (dividir a 14 deixaria helpers sem uso entre commits, o que
   quebra o clippy).
 
+Correções do plano decididas na varredura prévia das Tasks 4–20 (antes de executá-las; o
+plano é corrigido na execução, sem reescrever o arquivo do plano):
+
+- Task 9: `Interrupter::new()` + `Default`, `is_interrupted(geração)`, `interrupted(geração)`
+  assíncrono e o campo `EngineConfig::interrupter`; a sessão cria e é dona do
+  `Interrupter`, porque o worker pede o cancelamento antes de o motor existir (ele nasce no
+  primeiro `execute`). `backend`, `policy` e `runtime` são campos `pub` do `EngineConfig`
+  (senão `dead_code` até a Task 11). Os helpers de teste da Task 9 ficam `pub(super)` para
+  as Tasks 10 e 11.
+- Tasks 9/10: a forma do valor final (grade, linha, escalar) é decidida depois da conversão,
+  pelo tipo BSON, não pelo tipo JS: `ObjectId`, `ISODate` e os outros tipos marcados são
+  objetos JS mas valores escalares.
+- Task 10: qualquer propriedade própria `__bson` conta como marca, enumerável ou não.
+- Task 11: `db.runCommand({ping:1}).ok` é `Int32(1)` (decisão 24: inteiro de 32 bits vira
+  Int32); a lista de métodos de um erro de método inexistente traz todos os métodos do
+  objeto, inclusive os de escrita (spec §7.4).
+- Task 5: o teste usa `2.5` em vez de `3.14` (`clippy::approx_constant`).
+- Task 12: `MongoDriver` tem `impl Default` (`clippy::new_without_default`).
+- Task 14: o teste de vazamento olha o `Debug` dos `ClientOptions` montados (nem a senha do
+  usuário nem a da frente SOCKS aparecem), não o `ConnectTarget`, que nunca tem a senha.
+- Task 15: o teste do `connections.toml` carrega um arquivo temporário, salva e lê o texto
+  (o `ConnectionStore` não tem `Default` nem `Serialize`); o campo provisório
+  `ConnectionFormState::mongo` da Task 3 sai, e o `MongoParams` passa a vir dos campos novos.
+- Task 16: `Candidate.user` é `Option<String>` (comparar com `as_deref()`), e um helper de
+  teste pequeno monta o contêiner a partir de `fake` + `parse_one`.
+- Task 17: o teste olha o bloqueio do agente pelos botões do dock (`dock_buttons`) ou pelo
+  texto do painel, porque `App::ai_blocker` não é visível fora de `app`.
+- Task 18: `NavInput::once(Nav::Down)` / `once(Nav::LastRow)`; `Home`/`End` rolam a visão
+  de texto na horizontal. Os quatro snapshots que a task cita são escritos nela.
+- Task 19: o serviço do `compose.yaml` entra no `services:` que já existe.
+- Testes que o plano deixa só com um comentário no corpo ganham a asserção que o comentário
+  descreve; regras repetidas (opções da URI, armadilhas dos `Proxy`, folhas do Extended
+  JSON) têm uma implementação só.
+
 Avisos para as próximas tasks:
 
 - `lang::classify` responde `Select` para todo statement Mongo, menos `use`: serve só como
