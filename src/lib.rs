@@ -18,6 +18,7 @@ pub mod i18n;
 pub mod lang;
 pub mod mcp;
 pub mod metadata;
+pub mod mongo;
 pub mod net;
 pub mod output;
 pub mod paths;
