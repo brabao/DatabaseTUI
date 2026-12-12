@@ -30,8 +30,11 @@ controlador da etapa 1): `lang::{Language, LexState, language_for}` com
 `Language::for_kind(DriverKind)` (não `DriverKind::language()`), `App::language_of`,
 `App::sql_dialect_of`, `db::Caps` com **só** `database_level`, `file_based`,
 `default_port`, `Value::Missing`, `SinkMsg::MoreColumns`, `SessionEvent::MoreColumns`,
-`ResultSet::extend_columns` e `FakeExec::RowsThenColumns`. Os números de linha citados
-abaixo são de `76f5ca7` e podem ter mudado; os nomes de função valem.
+`ResultSet::extend_columns` e `FakeExec::RowsThenColumns` (todos conferidos em `da3f3d0`),
+e o commit de correção da revisão final da etapa 1, que troca os
+`sql_dialect().unwrap_or(Generic)` por `let Language::Sql(d) = …` irrefutáveis (ver "Pontos
+de decisão"). Os números de linha citados abaixo são de `da3f3d0` e podem ter mudado; os
+nomes de função valem.
 
 ## Global Constraints
 
@@ -43,8 +46,8 @@ abaixo são de `76f5ca7` e podem ter mudado; os nomes de função valem.
 - `rust-version` continua `"1.94"`. Toda dependência nova tem `rust-version` ≤ 1.94
   (conferido: `mongodb` 3.10.2 → 1.88, `mongodb-internal-macros` 3.10.2 → 1.88, `bson`
   3.1.0 → 1.81, `rquickjs` 0.15.0 → 1.87, `hickory-resolver` 0.26 → 1.88, `icu_*` → 1.88;
-  nenhuma acima de 1.94 com o pin de `mongodb-internal-macros` da Task 13).
-- Nenhum aws-lc nem OpenSSL na árvore (`scripts/check-tls-deps.sh`, Task 13). Nenhuma
+  nenhuma acima de 1.94 com o pin de `mongodb-internal-macros` da Task 14).
+- Nenhum aws-lc nem OpenSSL na árvore (`scripts/check-tls-deps.sh`, Task 14). Nenhuma
   dependência git. `deny.toml` não muda (as licenças novas — Apache-2.0, MIT, ISC,
   Unicode-3.0, CDLA-Permissive-2.0 do `webpki-roots` — já estão na lista).
 - Todo item público tem doc comment em inglês, frases completas, no estilo dos módulos
@@ -52,11 +55,19 @@ abaixo são de `76f5ca7` e podem ter mudado; os nomes de função valem.
   tasks). Mensagens do CLI e do MCP ficam em inglês, como as de hoje.
 - Os testes `tests/docs_*.rs` continuam verdes (atalhos e nomes configuráveis documentados
   nos dois idiomas na mesma task que cria a tecla).
-- Snapshots `insta`: só mudam nas Tasks 14 e 17, e só os listados lá; toda mudança é
+- Snapshots `insta`: só mudam nas Tasks 15, 16 e 18, e só os listados lá; toda mudança é
   revisada com `cargo insta review` conferindo que a diferença é a descrita. Nenhuma outra
   task altera snapshot.
 - Nenhum caminho da etapa 2a escreve no MongoDB: toda operação de classe `Write`,
-  `Destructive` ou `Admin` é recusada na função Rust antes de qualquer I/O (Task 10).
+  `Destructive` ou `Admin` é recusada na função Rust antes de qualquer I/O (Task 11).
+- O JavaScript não derruba nem trava o app: toda conversão JS↔BSON e toda escrita de JSON
+  em Rust têm limite de profundidade (`MAX_DEPTH` = 100, como o servidor) e de tamanho
+  (`MAX_BSON` = 16 MiB, o limite de documento do MongoDB), e os laços de conversão olham a
+  interrupção a cada 1024 elementos (Task 9). Uma recursão sem limite no Rust estoura a
+  pilha da thread e aborta o processo inteiro, não só o script.
+- Itens `pub(crate)` só usados por uma task seguinte geram `dead_code` no
+  `cargo clippy --all-targets` (o crate é compilado com a feature `testing` para os testes
+  de integração); o que uma task produz para outra é `pub` ou já é usado na própria task.
 - Testes que rodam o motor usam `#[tokio::test(flavor = "multi_thread")]`: a thread do motor
   faz `Handle::block_on`, que num runtime `current_thread` não move o I/O nem o relógio.
 
@@ -69,19 +80,24 @@ abaixo são de `76f5ca7` e podem ter mudado; os nomes de função valem.
    (`rerunning_a_declaration_works`).
 2. **Uma escrita recusada dentro de `try/catch`, de um loop ou chamada por `call`/`apply`.**
    Esperado: o statement termina com a recusa, mesmo que o JS tenha capturado a exceção, e
-   nada chega ao backend. Task 10 (`refusal_survives_catch_and_indirection`).
+   nada chega ao backend. Task 11 (`refusal_survives_catch_and_indirection`, que também
+   adultera `Object.freeze`, `Array.prototype`, `Function.prototype.call`, usa getters que
+   mudam de valor entre leituras e chama `__dbtui` direto).
 3. **Colar uma URI do Atlas com senha (com `%40` e afins).** Esperado: campos preenchidos,
    senha decodificada indo para o campo de senha (keyring ou perguntar), nunca para o
-   `connections.toml`. Task 14 (`pasted_password_never_reaches_the_toml`).
+   `connections.toml`. Task 15 (`pasted_password_never_reaches_the_toml`).
 4. **Coleção grande e heterogênea**: mais de uma página, chaves novas depois do primeiro
    lote, rolagem da grade e da visão de texto. Esperado: `MoreColumns`, `Missing` nas
-   linhas antigas e páginas pedidas sob demanda nas duas visões. Task 11
-   (`find_streams_columns_rows_and_more_columns`) e Task 17
+   linhas antigas e páginas pedidas sob demanda nas duas visões. Task 12
+   (`find_streams_columns_rows_and_more_columns`) e Task 18
    (`text_view_scroll_fetches_more`).
 5. **Cancelar uma operação parada no servidor e um loop infinito sem I/O.** Esperado: a aba
    volta na hora, `killOp` é pedido pelo comentário da geração e o contexto continua
-   usável. Task 11 (`cancel_runs_kill_ops_with_the_comment`, `cancel_before_execute_counts`)
+   usável. Task 12 (`cancel_runs_kill_ops_with_the_comment`, `cancel_before_execute_counts`)
    e Task 9 (`infinite_loop_is_interrupted`).
+6. **Um objeto cíclico ou aninhado demais passado ao shell** (`const a = {}; a.a = a;
+   print(a)`, um filtro com 10⁶ níveis). Esperado: erro do statement, o app continua de pé.
+   Task 9 (`cyclic_and_deep_values_are_errors`).
 
 ## Decisões deste plano
 
@@ -104,8 +120,18 @@ As que mudam o spec também estão em §12 do spec (23–29) e no texto das seç
    `__bson` não enumerável. Motivo: menos proc-macros, API mais fácil de manter, e a
    fronteira de confiança fica nas funções Rust (o JS pode adulterar o prelúdio; não pode
    pular a barreira). `rust-alloc`/`allocator` nunca: desligam o limite de memória.
-4. **`bson = { version = "3.1", features = ["serde_json-1"] }`** para
-   `Bson::into_relaxed_extjson`.
+4. **`bson = { version = "3.1", features = ["serde_json-1"] }`**, e o Extended JSON
+   relaxado escrito por um escritor nosso (`db::mongo::convert::relaxed_json`), que mantém a
+   ordem das chaves. Motivo (conferido no código): `Bson::into_relaxed_extjson` devolve um
+   `serde_json::Value`, e sem a feature `preserve_order` do `serde_json` (o projeto não a
+   liga, e ligá-la mudaria a ordem das chaves de toda saída JSON de hoje, do CLI ao MCP) os
+   objetos saem em ordem alfabética: `{b:1, a:1}` viraria `{"a":1,"b":1}`, e até
+   `{"$timestamp":{"t":…,"i":…}}` sairia com `i` antes de `t`. No MongoDB a ordem das chaves
+   tem significado (sort, índice). O escritor percorre documentos e arrays e escreve à mão
+   os valores com mais de uma chave (`$timestamp`, `$regularExpression`, `$binary`,
+   `$dbPointer`, `$code`/`$scope`) na ordem canônica; só as folhas de uma chave (`$oid`,
+   `$date`, `$numberDecimal`, `$numberDouble`, `$minKey`…) passam por
+   `into_relaxed_extjson` + `serde_json::to_string`.
 5. **Escritas na 2a:** os métodos de escrita existem no prelúdio (`insertOne`, `drop`,
    `runCommand` de admin, `aggregate` com `$out`…), passam pela classificação e são sempre
    recusados. Política `Policy::ReadsOnly` na TUI (mensagem "a escrita chega numa versão
@@ -114,12 +140,28 @@ As que mudam o spec também estão em §12 do spec (23–29) e no texto das seç
 6. **`DbError::OpRefused { op: String, class: OpClass, read_only: bool }`**, variante nova.
    Motivo: `Unsupported(&'static str)` não carrega o nome da operação.
 7. **A recusa aborta o script mesmo se o JS capturar.** A função Rust guarda o erro na
-   avaliação, liga a flag de interrupção (o interrupt do QuickJS não é capturável) e
-   lança; ao fim do `eval`, um erro guardado vence o valor do JS. Motivo: §7.8 diz
-   "aborta o script naquele ponto".
+   avaliação e lança com `rquickjs::Exception::throw_internal`: no QuickJS-ng todo
+   `InternalError` é **não capturável** (conferido em `quickjs.c` do `rquickjs-sys` 0.15:
+   `JS_ThrowInternalError` marca o erro com `js_set_uncatchable_error`, e o interpretador,
+   as funções `async` e os jobs de `Promise` pulam `catch`/`finally` para ele — o mesmo
+   mecanismo do interrupt e do "out of memory"). Além disso, toda função host começa
+   checando o erro guardado e, se houver, lança de novo sem I/O; ao fim do `eval`, um erro
+   guardado vence o valor do JS. Motivo: §7.8 diz "aborta o script naquele ponto". (A
+   primeira versão ligava a flag do interrupt handler, que o QuickJS só consulta a cada
+   10000 passos: até lá o JS que capturou a recusa ainda rodava e podia fazer leituras.)
 8. **`const`/`let` no começo de um statement viram `var` do mesmo tamanho**
-   (`const` → `var  `, `let` → `var`) antes do `eval`. Motivo: o contexto é persistente e
-   o QuickJS recusa redeclarar `const`; manter o tamanho preserva as posições de erro.
+   (`const` → `var  `, `let` → `var`) antes do `eval`; `let` só quando o próximo token
+   significativo é identificador, `[` ou `{` (`let = 1` é JS válido em modo não estrito).
+   Motivo: o contexto é persistente e o QuickJS recusa redeclarar `const`/`let` no escopo
+   global ("redeclaration of 'x'"), o que quebraria o F5 repetido no mesmo statement, o uso
+   mais comum. Alternativas olhadas e recusadas: envolver cada statement num bloco (as
+   variáveis morreriam no fim do statement, contra o spec §7.4); avaliar como módulo (sem
+   valor de conclusão e sem contexto compartilhado); capturar o erro de redeclaração e
+   apagar a variável (ligações léxicas globais não se apagam). É o que REPLs embutidos
+   fazem; o custo aceito é perder a imutabilidade de `const` e a TDZ no nível zero. Manter
+   o tamanho preserva as posições de erro. Limitação aceita: `class A {}` no nível zero
+   continua não podendo rodar duas vezes (reescrever mudaria o tamanho); raro em scripts do
+   shell.
 9. **Divisão de statements**: `;` no nível zero, ou quebra de linha no nível zero
    (parênteses, colchetes e chaves fechados) quando o último token significativo não é
    operador, `.` ou `,` e a próxima linha não começa com `.`, `?.`, operador, `,`, `)`,
@@ -148,16 +190,29 @@ As que mudam o spec também estão em §12 do spec (23–29) e no texto das seç
 15. **Cancelamento:** `killOp` pelo pool do próprio `mongodb::Client` da sessão (outra
     conexão do pool), não um cliente novo. Comentário `dbtui:<tag>:<geração>`, com `<tag>`
     16 hex aleatórios por sessão (`ring::rand`). Sem permissão de `killOp`:
-    `DbError::CancelFailed` com a mensagem de que a operação termina sozinha.
+    `DbError::CancelFailed` com a mensagem de que a operação termina sozinha. A geração
+    cancelada vive num `tokio::sync::watch::Sender<u64>` (a maior geração cancelada): o
+    interrupt handler lê `*borrow()` (barato, sem lock longo) e o `select!` em volta de cada
+    chamada ao backend espera `wait_for(|g| *g >= geração)`. Um `AtomicU64` não acorda um
+    `select!`.
 16. **Receptor da sink descartado:** a sessão para de ler e solta o cursor (o driver manda
     `killCursors`) em vez de drenar; no Mongo não há estado de protocolo a drenar. O doc do
     `Session::execute` registra a exceção.
 17. **A thread do motor nasce no primeiro `execute`**: sessões de metadados não abrem uma.
+    O `Drop` do `Engine` interrompe todas as gerações (`u64::MAX`), fecha o canal e **não**
+    junta a thread: juntar numa thread do runtime travaria um worker do tokio enquanto o
+    motor sai de uma chamada ao backend. A thread termina sozinha; o último clone do
+    `mongodb::Client` pode ser solto nela, o que é seguro (o `Drop` do `Client` e dos cursores
+    do driver 3.10.2 só manda um future por um `oneshot`, conferido em `client.rs`
+    `AsyncDropToken`). A resposta perdida de uma thread que entrou em pânico vira
+    `DbError::ConnectionLost` (o worker trata como sessão perdida).
 18. **Árvore mínima na 2a:** `list_schemas` = databases (`listDatabases` com
-    `nameOnly` e `authorizedDatabases`; sem permissão, o database da conexão),
+    `authorizedDatabases: true`, sem `nameOnly`, porque `show dbs` precisa de `sizeOnDisk` e
+    `empty`, que `nameOnly` omite; sem permissão, o database da conexão),
     `list_tables` = coleções e views (`system.*` fora), `describe_table`,
     `schema_columns`, `foreign_keys` vazios até a 2b. Motivo: são as chamadas de
-    `show dbs`/`show collections`.
+    `show dbs`/`show collections`. `list_databases` = os nomes de `list_schemas` (o
+    seletor de database usa).
 19. **TLS do Mongo:** padrão do MongoDB (`Prefer`), `disable`, `require`
     (`tlsInsecure`), `verify-full`. Sem `verify-ca` (o driver sem OpenSSL não pula a
     checagem do nome); `verify-ca` no TOML conecta como `verify-full`. Na URI,
@@ -166,6 +221,14 @@ As que mudam o spec também estão em §12 do spec (23–29) e no texto das seç
     membros a partir dele). `authMechanismProperties`, `tlsCertificateKeyFilePassword`,
     `tlsCertificateKeyFile`, `password` e `proxyPassword` são recusadas; `authMechanism`
     só `SCRAM-SHA-1`/`SCRAM-SHA-256`. Opções `proxy*` com túnel SSH são recusadas.
+    A string que o driver lê (`uri::connection_string`) não leva `authSource`,
+    `replicaSet`, `authMechanism`, `tls`, `ssl` nem `tls*`: a credencial, o replica set e o
+    TLS entram nos `ClientOptions` (Task 14). Motivo (conferido em `client/options.rs` da
+    3.10.2): `authMechanism` sem usuário na string faz o `ClientOptions::parse` falhar
+    ("No username provided for SCRAM"), e `authSource` sem usuário também. A base da
+    credencial segue a regra da URI do MongoDB: `auth_source`, senão o `database` da
+    conexão, senão `admin` (é o que o driver faria com `mongodb://u:p@h/loja`; montando a
+    credencial à mão, o driver usaria `admin`).
 21. **Usuário vazio = sem autenticação** (o formulário do Mongo aceita, e grava
     `password = "none"`).
 22. **Grade:** `Uuid` mostra o UUID puro, como nos outros bancos; a visão de texto mostra
@@ -181,13 +244,23 @@ As que mudam o spec também estão em §12 do spec (23–29) e no texto das seç
     marcados; data → `Date`; regex → `RegExp`. JS → BSON: inteiro que cabe em 32 bits →
     Int32, outro número → Double, `BigInt` → Int64, objetos na ordem das chaves.
 25. **Erro de método inexistente:** `db`, coleções e cursores são `Proxy`; chamar um nome
-    que não é método lança `TypeError` com
+    que não é método lança `TypeError` (capturável: não é recusa) com
     `'{name}' is not a method of {kind}. Available: {list}` /
     `'{name}' não é um método de {kind}. Disponíveis: {list}` (lista em ordem alfabética).
     `db.c.sub` continua sendo a coleção `c.sub`, como no mongosh. `pretty()` existe e não
-    faz nada; `console.log` é `print`.
+    faz nada; `console.log` é `print`. O `get` dos `Proxy` devolve `undefined` para chaves
+    `Symbol` e para `then` (senão `await db.c`, `Promise.resolve(db.c.find())` e o
+    `finish` da `Promise` tratariam coleções e cursores como thenables e chamariam um
+    `then` que lança), e devolve implementações próprias de `toString`, `toJSON` e
+    `valueOf`. O alvo do `Proxy` de uma coleção é uma função cujo protótipo
+    (`Object.setPrototypeOf`) é o objeto congelado com os métodos de coleção; assim
+    `Object.getPrototypeOf(db.c).find` existe. O prelúdio guarda no início, em constantes
+    locais, todo builtin que usa (`Object.freeze`, `Object.defineProperty`,
+    `Reflect.apply`, `Proxy`, `Array.isArray`…): o usuário trocar `Object.freeze` depois não
+    muda o prelúdio. Nada disso é a barreira (decisão 3), só faz o shell se comportar.
 26. **Posição de erro:** linha e coluna do primeiro `eval_script:L:C` do `stack` da exceção
-    (formato do QuickJS-ng, conferido), convertidas para byte do statement.
+    (formato do QuickJS-ng, conferido; `eval_script` é o nome que o `rquickjs` 0.15 dá ao
+    script sem `filename`, `context/ctx.rs`), convertidas para byte do statement.
 27. **Comandos do shell:** `use x` → `StatementKind::Other`, log "switched to db x" /
     "banco atual: x", `current_database()` muda (o worker emite `DatabaseChanged`);
     `show dbs|databases` → colunas `name`, `sizeOnDisk`, `empty`;
@@ -222,6 +295,60 @@ As que mudam o spec também estão em §12 do spec (23–29) e no texto das seç
     `Rgb(0x4f, 0xaa, 0x41)`.
 35. **`writes_done_before_rows()` = `true`** no `MongoSession`: as linhas só saem depois
     que o JavaScript do statement terminou (spec §7.5).
+36. **`eval` em modo não estrito.** `Ctx::eval` do `rquickjs` 0.15 usa
+    `EvalOptions::default()`, que tem `strict: true` (conferido em `context/ctx.rs`). O
+    mongosh roda em modo não estrito: `x = 5` sem declaração cria a global, e atribuir a uma
+    propriedade congelada não lança. O motor usa
+    `let mut o = EvalOptions::default(); o.strict = false; ctx.eval_with_options(src, o)`
+    (`EvalOptions` é `#[non_exhaustive]`: não dá para montar com literal fora do crate).
+37. **`Promise` como valor final:** `Promise::finish()` (sem a feature `futures`) roda a fila
+    de jobs até assentar; `Error::WouldBlock` (fila vazia com a promessa pendente, como
+    `new Promise(() => {})`) vira `DbError::Query` com `MongoPromisePending`.
+38. **`runCommand`: o nome do comando é a primeira chave do documento**, como o servidor lê.
+    `{insert: "c", ping: 1}` é `Admin`, mesmo com `ping` depois. `pipeline_writes` olha
+    todas as chaves de cada estágio de nível zero (o servidor recusa estágio com mais de
+    uma, mas a barreira não depende disso).
+39. **Cursores de `aggregate`** aceitam `batchSize`, `maxTimeMS`, `hint`, `pretty` e os
+    métodos de leitura; `sort`, `limit`, `skip` e `project` neles lançam `MongoNoMethod`,
+    como o `AggregationCursor` do mongosh (o pipeline já diz isso). O estado de todo cursor
+    (filtro, opções, lote lido) fica numa tabela em Rust indexada por id; o JS só guarda o
+    id, então modificar um cursor nunca muda o que a barreira classificou.
+
+## Pontos de decisão para `Language::MongoShell` / `DriverKind::Mongodb`
+
+O compilador acusa os `match` exaustivos sobre `DriverKind`, `Product`, `Language` e
+`LexState` (a Task 3 os resolve; lista nela). Ele **não** acusa os testes por igualdade
+nem os `matches!`, que deixam o Mongo cair silenciosamente no caminho de um banco SQL.
+Cada ponto abaixo tem a decisão e a task que a implementa; o implementador confere a lista
+com `rg -n 'DriverKind::|Language::Sql|sql_dialect' src` antes do commit da task.
+
+**A. Silenciosos (o compilador não acusa):**
+
+| Onde (linhas de `da3f3d0`) | O que é | Mongo | Task |
+|---|---|---|---|
+| `src/app/dbpanel.rs` ~103 `cfg.kind == Sqlite` | escolher a conexão abre o seletor de database | fica no caminho de rede: o seletor lista os databases por `MetadataRequest::Databases`, por isso `list_databases` = nomes de `list_schemas`, como no MySQL (Task 12) | 12, 16 |
+| `src/app/dbpanel.rs` ~268 `matches!(Mysql \| Mariadb)` | escolher um database na árvore manda `UseDatabase` | entra no `matches!` | 16 |
+| `src/app/plan.rs` ~41 `== Sqlite`, ~54 `mysql: matches!` | explain | nunca chega: a guarda de explain da Task 17 responde antes, em `app/exec.rs` | 17 |
+| `src/app/completion/meta.rs` ~184 (`completion_catalog`), ~240, ~460, ~731 (`from_tab`) | o catálogo vem do database da aba (modelo MySQL) em vez do `search_path` | entra nos quatro `matches!` (modelo MySQL, spec §4.4): sem isso o app pede `SearchPath` a uma sessão Mongo. O `MongoSession::search_path` responde `Ok(vec![])` de qualquer jeito | 16 |
+| `src/app/exec.rs` ~338 `!matches!(Mysql \| Mariadb)` | avisa que rodar de novo aborta a transação aberta | inofensivo: `tx_state` do Mongo é sempre `Idle`; fica como está, com um comentário | 17 |
+| `src/docker/detect.rs` ~96 `Mysql \| Mariadb` em `creds` | credenciais do contêiner | braço próprio do Mongo (decisão 30) | 16 |
+| `src/app/connect.rs` ~171 `kind != Sqlite` pede senha | senha ao conectar | só com usuário não vazio no Mongo | 16 |
+| `export::is_rerunnable(sql, Dialect)` (`src/export/job.rs`) | "exportar tudo" roda o statement de novo noutra sessão | um statement JS **nunca** é reexecutado (pode depender de variáveis do contexto da aba, que a sessão da exportação não tem): exporta as linhas carregadas e pede as demais à sessão da aba, como faz com o que não é rerunnable | 3 |
+
+**B. Irrefutáveis (`let Language::Sql(d) = …`), que viram erro de compilação na Task 3:**
+
+| Onde | Mongo na Task 3 (comportamento final) |
+|---|---|
+| `src/app/ai/session.rs` (dialeto da guarda do agente) | recusa toda execução do agente numa conexão Mongo (`DbError::Unsupported("the AI agent on MongoDB")`); a Task 17 põe o bloqueio na UI, que impede de chegar ali |
+| `src/cli/exec.rs` (`access::decide`) | `MongoShell => return Err(headless::target::ensure_supported(..) …)`: a Task 3 cria `ensure_supported` (abaixo) e a Task 17 a chama também logo depois de `find_saved` e em `headless::run::connect`, com os testes |
+| `src/mcp/server.rs` (`plan`) | idem, com `ensure_supported` |
+| `src/app/format.rs` (`format_active`) | não formata (volta sem mudar o texto); a Task 17 acrescenta a mensagem `MongoFormatSqlOnly` |
+| `src/app/completion/keys.rs` (`analyze_at`, `expand_snippet`) | voltam cedo: sem completar nem snippets (o comportamento final da 2a; a Task 17 testa) |
+| `src/app/results.rs` (`active_dialect`, cópia e exportação) | passa a devolver `Language`; o formato de cópia `SQL INSERT` usa `Dialect::Generic` para o Mongo; a exportação segue a linha `is_rerunnable` acima |
+| `src/editor/tokens.rs` (`TokenCache::statement_at`) | decisão 11: o texto inteiro com `lang::statement_at` |
+
+Se o commit de correção da etapa 1 tiver deixado outro `let Language::Sql(d) = …`, a Task 3
+o trata do mesmo jeito: o comportamento final da 2a, nunca um `unreachable!`.
 
 ## Mapa de arquivos
 
@@ -234,17 +361,17 @@ As que mudam o spec também estão em §12 do spec (23–29) e no texto das seç
 | `src/db/mongo/barrier.rs` | classes de operação, política | 6 |
 | `src/db/types.rs`, `src/db/worker.rs`, `src/result.rs` | `SinkMsg::Log`, `SessionEvent::Log`, `ResultSet::log` | 7 |
 | `src/db/mongo/backend.rs`, `src/db/testing.rs` | trait de backend, servidor de documentos falso | 8 |
-| `src/db/mongo/engine/{mod,convert,prelude.js}` | motor QuickJS, prelúdio, JS↔BSON | 9, 10 |
-| `src/db/mongo/{mod,session}.rs` | `MongoDriver`, `MongoSession` | 11 |
-| `src/ssh/tunnel/socks.rs` | frente SOCKS5 | 12 |
-| `src/db/mongo/{client,connect}.rs`, `scripts/check-tls-deps.sh` | driver oficial, opções, PEM, CI | 13 |
-| `src/ui/modal/connection_form.rs` | formulário do Mongo | 14 |
-| `src/docker/detect.rs`, `src/app/dbpanel.rs` | Docker, troca de database pela árvore | 15 |
-| `src/app/*`, `src/headless/*`, `src/ui/ai_panel.rs` | guardas | 16 |
-| `src/result_text.rs`, `src/ui/result_panel.rs`, `src/app/{keys,buttons,results}.rs` | visão de texto | 17 |
-| `tests/fixtures/tls/` | certificados de teste e `generate.sh` | 13 |
-| `compose.yaml`, `tests/net_mongo.rs`, `tests/common/net.rs` | integração | 18 |
-| `docs/ARCHITECTURE.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `docs/*/guides/results.md` | documentação | 19 |
+| `src/db/mongo/engine/{mod,convert,prelude.js}` | motor QuickJS (9), tipos BSON no JS (10), API do shell (11) | 9, 10, 11 |
+| `src/db/mongo/{mod,session}.rs` | `MongoDriver`, `MongoSession` | 12 |
+| `src/ssh/tunnel/socks.rs` | frente SOCKS5 | 13 |
+| `src/db/mongo/{client,connect}.rs`, `scripts/check-tls-deps.sh` | driver oficial, opções, PEM, CI | 14 |
+| `src/ui/modal/connection_form.rs` | formulário do Mongo | 15 |
+| `src/docker/detect.rs`, `src/app/dbpanel.rs` | Docker, troca de database pela árvore | 16 |
+| `src/app/*`, `src/headless/*`, `src/ui/ai_panel.rs` | guardas | 17 |
+| `src/result_text.rs`, `src/ui/result_panel.rs`, `src/app/{keys,buttons,results}.rs` | visão de texto | 18 |
+| `tests/fixtures/tls/` | certificados de teste e `generate.sh` | 14 |
+| `compose.yaml`, `tests/net_mongo.rs`, `tests/common/net.rs` | integração | 19 |
+| `docs/ARCHITECTURE.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `docs/*/guides/{results,connections}.md` | documentação | 20 |
 
 ---
 
@@ -473,6 +600,9 @@ fn top_level_declarations_become_var_of_the_same_length() {
         ("for (const x of y) {}", "for (const x of y) {}"),
         ("constant = 1", "constant = 1"),
         ("x.let = 1", "x.let = 1"),
+        ("let = 5", "let = 5"),
+        ("let [a] = o", "var [a] = o"),
+        ("class A {}", "class A {}"),
     ] {
         assert_eq!(rewrite_declarations(src), want, "{src}");
         assert_eq!(rewrite_declarations(src).len(), src.len());
@@ -506,7 +636,8 @@ Expected: FAIL (funções não existem).
 
 `split_statements` anda pelos tokens de `tokenize` com um contador de profundidade
 (`(`/`[`/`{`/`${` sobem, `)`/`]`/`}` descem). `rewrite_declarations` troca só o primeiro
-token significativo, quando é a `Keyword` `const` ou `let`.
+token significativo, quando é a `Keyword` `const`, ou `let` seguido de identificador, `[`
+ou `{` (decisão 8).
 
 - [ ] **Step 4: Rodar e ver passar**
 
@@ -523,12 +654,16 @@ git commit -m "feat(mongo): statement split and shell commands"
 ### Task 3: `DriverKind::Mongodb`, `[connection.mongo]` e `Language::MongoShell`
 
 **Files:**
-- Modify: `src/db/types.rs` (`DriverKind::Mongodb`, `Product::Mongodb`, `product()`),
+- Modify: os arquivos da tabela B de "Pontos de decisão" (`src/app/ai/session.rs`,
+  `src/cli/exec.rs`, `src/mcp/server.rs`, `src/app/format.rs`,
+  `src/app/completion/keys.rs`, `src/app/results.rs`, `src/export/job.rs`,
+  `src/headless/target.rs`),
+  `src/db/types.rs` (`DriverKind::Mongodb`, `Product::Mongodb`, `product()`),
   `src/db/caps.rs`, `src/lang/mod.rs`, `src/sql/mod.rs` (`Dialect::for_kind(Mongodb)` →
   `Generic`, doc: "MongoDB has no SQL dialect; `Language::for_kind` gives it the shell"),
   `src/db/worker.rs` (`language_of(Product::Mongodb)` → `MongoShell`),
   `src/db/mod.rs` (`driver_for(Mongodb)` → `Err(DbError::Unsupported("the MongoDB driver"))`
-  até a Task 11), `src/config/connections.rs` (`MongoParams`, campo `mongo` em `Network`,
+  até a Task 12), `src/config/connections.rs` (`MongoParams`, campo `mongo` em `Network`,
   `DockerLink::port_in` → 27017), `src/config/settings.rs` (`formats_for(Mongodb)` → lista
   vazia), `src/docker/detect.rs` (`default_port` → 27017, `creds` → nenhuma credencial por
   enquanto), `src/db/tx.rs`, `src/db/testing.rs` (versão padrão "8.0.4"),
@@ -578,10 +713,15 @@ Os `match` exaustivos que quebram com a variante nova (levantamento:
 `connections.rs`, `settings.rs`, `docker/detect.rs`, `connection_form.rs::default_port`,
 `ui/icons.rs` nos dois conjuntos, `ui/theme.rs::engine_color`, `cli/render.rs`) ganham o
 braço do Mongo com os valores da decisão 34 e acima. `connection_form.rs::KINDS` **não**
-muda nesta task (o formulário oferece o Mongo na Task 14). Os `match` de comportamento
-(`app/exec.rs` versão mínima, `app/dbpanel.rs`, `app/completion/meta.rs`,
-`app/plan.rs`, `metadata.rs`, `app/connect.rs`, `headless/target.rs`) só mudam se não
-compilarem; as Tasks 15 e 16 tratam o comportamento.
+muda nesta task (o formulário oferece o Mongo na Task 15). Os `let Language::Sql(d) = …`
+irrefutáveis (tabela B de "Pontos de decisão") ganham o comportamento final do Mongo
+descrito lá, e `export::is_rerunnable` deixa de rodar de novo um statement do Mongo
+(tabela A). Os pontos silenciosos da tabela A ficam para as Tasks 16 e 17.
+
+Produz também, em `src/headless/target.rs`,
+`pub fn ensure_supported(cfg: &ConnectionConfig) -> Result<(), CliError>`:
+`Mongodb` → `CliError::new(ErrorCode::Rejected, "MongoDB connections are not supported by the CLI and the MCP server yet.").with_hint("Use the TUI for now; CLI and MCP support arrives in a later version.")`,
+o resto → `Ok(())`, com um teste de unidade no próprio arquivo.
 
 `TokenCache` (decisão 11): `statement_at` e `segments_around` verificam a língua do
 último `sync`; com `MongoShell`, `statement_at` = `lang::statement_at(&texto, offset, lang)`
@@ -742,8 +882,13 @@ pub fn parse(uri: &str) -> Result<ParsedUri, UriError>;
 pub fn check_options(options: &str) -> Result<(), UriError>;
 /// Whether `options` sets a proxy (`proxyHost`, `proxyPort`, `proxyUsername`).
 pub fn has_proxy(options: &str) -> bool;
-/// The connection string the driver parses: no user, no password, ever.
+/// The connection string the driver parses: no user, no password, ever, and none of the
+/// options the driver gets from `ClientOptions` instead (`authSource`, `replicaSet`,
+/// `authMechanism`, `tls`, `ssl`, `tls*`; plan decision 20).
 pub fn connection_string(host: &str, port: u16, p: &MongoParams, database: Option<&str>) -> String;
+/// The value of option `name` in `options` (`k=v&k=v`), names compared without case,
+/// percent-decoded.
+pub fn option(options: &str, name: &str) -> Option<String>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TlsChoice { Off, Insecure, Full }
 /// What a TLS mode means on MongoDB (decision 19 of the plan, spec §7.1).
@@ -829,6 +974,10 @@ fn connection_string_never_holds_credentials() {
     assert_eq!(connection_string("::1", 27017, &MongoParams::default(), Some("a/b")), "mongodb://[::1]:27017/a%2Fb");
     let all = MongoParams { auth_source: Some("admin".into()), replica_set: Some("rs".into()), ..p };
     assert!(!connection_string("db", 1, &all, None).contains('@'));
+    let opts = MongoParams { options: "authMechanism=SCRAM-SHA-256&tls=true&tlsInsecure=true&w=1".into(), ..Default::default() };
+    assert_eq!(connection_string("db", 27017, &opts, None), "mongodb://db:27017/?w=1");
+    assert_eq!(option(&opts.options, "AUTHMECHANISM").as_deref(), Some("SCRAM-SHA-256"));
+    assert_eq!(option("w=1", "tls"), None);
 }
 
 #[test]
@@ -871,14 +1020,15 @@ git commit -m "feat(mongo): parse pasted MongoDB URIs without keeping secrets"
 
 **Files:**
 - Create: `src/db/mongo/mod.rs` (só `pub mod convert;` por enquanto; o doc do módulo
-  descreve as peças que as Tasks 6–13 acrescentam), `src/db/mongo/convert.rs`
+  descreve as peças que as Tasks 6–14 acrescentam), `src/db/mongo/convert.rs`
 - Modify: `src/db/mod.rs` (`pub mod mongo;`), `Cargo.toml`, `Cargo.lock`
 - Test: `src/db/mongo/convert.rs`
 
 `Cargo.toml` (bloco novo depois de `rustls-native-certs`):
 
 ```toml
-# MongoDB values and Extended JSON (`serde_json-1` gives `Bson::into_relaxed_extjson`).
+# MongoDB values and Extended JSON (`serde_json-1` gives `Bson::into_relaxed_extjson`, used
+# for one-key leaves only: db::mongo::convert writes documents itself to keep key order).
 bson = { version = "3.1", features = ["serde_json-1"] }
 ```
 
@@ -889,7 +1039,12 @@ bson = { version = "3.1", features = ["serde_json-1"] }
     `double string object array binData undefined objectId bool date null regex
     javascript symbol int timestamp long decimal minKey maxKey dbPointer`.
   - `pub fn to_value(b: &Bson) -> Value` — tabela do spec §7.6 com a decisão 22.
-  - `pub fn relaxed_json(b: &Bson) -> String` — Extended JSON relaxado compacto.
+  - `pub fn relaxed_json(b: &Bson) -> String` — Extended JSON relaxado compacto, escrito
+    por nós na ordem das chaves (decisão 4); recursão limitada a `MAX_DEPTH`, e além dela
+    `"…"` no lugar do valor (a escrita não falha). Indentado, é
+    `crate::export::pretty_json(&relaxed_json(b))` (já `pub(crate)`, mantém a ordem).
+  - `pub const MAX_DEPTH: usize = 100;` e `pub const MAX_BSON: usize = 16 << 20;` (Global
+    Constraints; usados pelo motor nas Tasks 9–11).
   - `pub struct Shape` com `pub fn from_first_batch(docs: &[Document]) -> Shape`,
     `pub fn columns(&self) -> &[Column]`, `pub fn admit(&mut self, doc: &Document) -> Vec<Column>`
     (colunas novas do documento, já acrescentadas) e
@@ -904,6 +1059,11 @@ bson = { version = "3.1", features = ["serde_json-1"] }
 
 ```rust
 use bson::{doc, oid::ObjectId, spec::BinarySubtype, Binary, Bson, DateTime, Regex, Timestamp};
+
+/// bson 3 has no public `Regex::new`; its fields are `bson::raw::CString`.
+fn regex(pattern: &str, options: &str) -> Regex {
+    Regex { pattern: pattern.try_into().unwrap(), options: options.try_into().unwrap() }
+}
 
 #[test]
 fn values_follow_the_spec_table() {
@@ -926,7 +1086,7 @@ fn values_follow_the_spec_table() {
         (Bson::Document(doc! {"b": 1, "a": {"$oid_like": "x"}}), Value::Json(r#"{"b":1,"a":{"$oid_like":"x"}}"#.into()), "object"),
         (Bson::Array(vec![Bson::Int32(1), Bson::String("x".into())]), Value::Json(r#"[1,"x"]"#.into()), "array"),
         (Bson::Timestamp(Timestamp { time: 1, increment: 2 }), Value::Other(r#"{"$timestamp":{"t":1,"i":2}}"#.into()), "timestamp"),
-        (Bson::RegularExpression(Regex::new("a", "i")), Value::Other(r#"{"$regularExpression":{"pattern":"a","options":"i"}}"#.into()), "regex"),
+        (Bson::RegularExpression(regex("a", "i")), Value::Other(r#"{"$regularExpression":{"pattern":"a","options":"i"}}"#.into()), "regex"),
         (Bson::MinKey, Value::Other(r#"{"$minKey":1}"#.into()), "minKey"),
         (Bson::MaxKey, Value::Other(r#"{"$maxKey":1}"#.into()), "maxKey"),
     ];
@@ -955,6 +1115,18 @@ fn later_keys_become_more_columns() {
     assert_eq!(names(&shape.admit(&doc! {"_id": 3, "late": 1, "later": "x"})), ["late", "later"]);
     assert!(shape.admit(&doc! {"late": 3}).is_empty());
     assert_eq!(shape.row(&doc! {"later": "y"}), vec![Value::Missing, Value::Missing, Value::Missing, Value::Text("y".into())]);
+}
+
+#[test]
+fn relaxed_json_keeps_key_order_and_canonical_leaves() {
+    let d = Bson::Document(doc! {"z": 1, "a": {"y": 2i64, "b": [Timestamp { time: 1, increment: 2 }]}});
+    assert_eq!(relaxed_json(&d), r#"{"z":1,"a":{"y":2,"b":[{"$timestamp":{"t":1,"i":2}}]}}"#);
+    assert_eq!(relaxed_json(&Bson::Double(f64::INFINITY)), r#"{"$numberDouble":"Infinity"}"#);
+    let mut deep = Bson::Int32(1);
+    for _ in 0..(MAX_DEPTH + 10) {
+        deep = Bson::Document(doc! {"d": deep});
+    }
+    assert!(relaxed_json(&deep).contains("\"…\""));
 }
 
 #[test]
@@ -1019,10 +1191,12 @@ pub enum Op<'a> {
 }
 
 pub fn class_of(op: Op<'_>) -> OpClass;
-/// `runCommand`: Read only for the closed list of spec §7.8 (names compared without case,
-/// `isMaster`/`ismaster` as `hello`; `explain` by what it explains); anything else Admin.
+/// `runCommand`: Read only for the closed list of spec §7.8, judged by the document's
+/// FIRST key, which is what the server runs (names compared without case,
+/// `isMaster`/`ismaster` as `hello`; `explain` by the first key of what it explains);
+/// anything else, an empty document included, is Admin.
 pub fn command_class(cmd: &Document) -> OpClass;
-/// Whether a pipeline has a top-level `$out` or `$merge` stage.
+/// Whether a pipeline has a top-level `$out` or `$merge` stage (any key of any stage).
 pub fn pipeline_writes(pipeline: &[Document]) -> bool;
 
 /// What a session lets through.
@@ -1067,6 +1241,7 @@ fn every_method_has_its_class() {
     let read = [doc! {"$match": {}}, doc! {"$group": {"_id": 1}}];
     let out = [doc! {"$match": {}}, doc! {"$out": "x"}];
     let merge = [doc! {"$merge": {"into": "x"}}];
+    let sneaky = [doc! {"$match": {}, "$out": "x"}];
     let (empty, some) = (doc! {}, doc! {"a": 1});
     let table: Vec<(Op, OpClass)> = vec![
         (Find, OpClass::Read), (FindOne, OpClass::Read), (Count, OpClass::Read),
@@ -1074,6 +1249,7 @@ fn every_method_has_its_class() {
         (CollStats, OpClass::Read), (DbStats, OpClass::Read), (ListCollections, OpClass::Read),
         (ListDatabases, OpClass::Read), (Aggregate(&read), OpClass::Read),
         (Aggregate(&out), OpClass::Write), (Aggregate(&merge), OpClass::Write),
+        (Aggregate(&sneaky), OpClass::Write),
         (InsertOne, OpClass::Write), (InsertMany, OpClass::Write), (ReplaceOne, OpClass::Write),
         (UpdateOne, OpClass::Write), (DeleteOne, OpClass::Write),
         (UpdateMany(&some), OpClass::Write), (UpdateMany(&empty), OpClass::Destructive),
@@ -1118,6 +1294,8 @@ fn run_command_reads_only_from_the_closed_list() {
         doc! {"insert": "c", "documents": []}, doc! {"dropDatabase": 1}, doc! {"killOp": 1, "op": 3},
         doc! {"createUser": "u"}, doc! {"setParameter": 1}, doc! {"shutdown": 1}, doc! {"eval": "1"},
         doc! {}, doc! {"getMore": 1},
+        doc! {"insert": "c", "ping": 1, "documents": [{}]},
+        doc! {"explain": {"update": "c", "find": "c"}},
     ] {
         assert_eq!(command_class(&cmd), OpClass::Admin, "{cmd}");
     }
@@ -1204,15 +1382,18 @@ fn a_tab_with_log_survives_and_keeps_it() {
     assert_eq!((t.rs.error.as_deref(), t.rs.log.clone()), (Some("boom"), vec!["before".to_string()]));
 }
 
-// src/db/worker.rs
-#[tokio::test]
-async fn log_is_forwarded_before_columns() {
+// src/db/worker.rs (síncrono, como o vizinho `more_columns_are_forwarded_in_order`)
+#[test]
+fn log_is_forwarded_before_columns() {
     // FakeExec::LogThen { lines: ["a", "b"], then: Rows { columns: ["x"], rows: [[1]] } }
     // Eventos do statement: Started, Log("a"), Log("b"), Columns([x]), Rows([[1]]), Done.
 }
 ```
 
-O teste do worker segue o molde de `more_columns_are_forwarded_in_order` (etapa 1); o do
+O teste do worker segue o molde de `more_columns_are_forwarded_in_order` (etapa 1, em
+`src/db/worker.rs`, com `register_fake` + `FakeExec`). `Statement::accept` aceita `Log`
+antes de `Columns` (o `debug_assert` de hoje só vale para `MoreColumns`), e um statement
+que só manda `Log` termina como hoje termina um sem linhas, com o `log` na aba. O do
 app (`Columns` depois de `Log` não apaga o `log`) vai em `tests/app_flow.rs` com
 `register_fake` e `FakeExec::LogThen`, conferindo `tab.results.current().rs.log`.
 
@@ -1313,8 +1494,9 @@ pub trait DocStream: Send {
     `"listDatabases"`, `"close loja.pedidos"` quando um cursor é solto),
     `comments(&self) -> Vec<String>` (o comentário de cada operação) e
     `killed(&self) -> Vec<String>` (comentários pedidos em `kill_ops`).
-  - `pub(crate) fn fake_docs_backend(host: &str) -> Option<Arc<dyn MongoBackend>>`, usado
-    pela Task 11.
+  - `pub fn fake_docs_backend(host: &str) -> Option<Arc<dyn MongoBackend>>`, usado pelas
+    Tasks 9–12 (`pub`, não `pub(crate)`: até a Task 12 só os testes o usam, e um
+    `pub(crate)` sem uso no crate compilado com `testing` falha o clippy).
   - O falso entende: filtro vazio ou de igualdade em campos de primeiro nível; `sort` por
     uma chave (inteiros e strings, `1`/`-1`); `skip`; `limit`; projeção de inclusão de
     primeiro nível (com `_id`); pipeline com `$match` (igualdade) e `$limit`; outro
@@ -1375,7 +1557,7 @@ git add src/db/mongo src/db/testing.rs
 git commit -m "feat(mongo): backend trait and a fake document server for tests"
 ```
 
-### Task 9: o motor JavaScript (thread, caixa de areia, tipos BSON)
+### Task 9: o motor JavaScript (thread, caixa de areia, limites, valores simples)
 
 **Files:**
 - Create: `src/db/mongo/engine/mod.rs`, `src/db/mongo/engine/convert.rs`,
@@ -1393,8 +1575,9 @@ rquickjs = { version = "0.15", default-features = false, features = ["std"] }
 ```
 
 **Interfaces:**
-- Consumes: Task 2 (`rewrite_declarations`), Task 5 (`relaxed_json`), Task 6 (`Policy`),
-  Task 8 (`MongoBackend`, `CursorRequest`, `DocStream`).
+- Consumes: Task 2 (`rewrite_declarations`), Task 5 (`relaxed_json`, `MAX_DEPTH`,
+  `MAX_BSON`), Task 6 (`Policy`), Task 8 (`MongoBackend`, `CursorRequest`, `DocStream`,
+  `fake_docs_backend`).
 - Produces (`crate::db::mongo::engine`):
 
 ```rust
@@ -1430,7 +1613,7 @@ pub struct Evaluated { pub log: Vec<String>, pub result: Result<Final, DbError> 
 /// The operation comment of generation `generation` (`dbtui:<tag>:<generation>`).
 pub fn op_comment(tag: &str, generation: u64) -> String;
 
-pub struct Engine { /* canal para a thread, JoinHandle, flag */ }
+pub struct Engine { /* Sender para a thread, Interrupter */ }
 impl Engine {
     /// Starts the engine thread (8 MiB stack) with a fresh runtime and context.
     pub fn start(cfg: EngineConfig) -> Result<Engine, DbError>;
@@ -1438,41 +1621,55 @@ impl Engine {
     pub async fn eval(&self, stmt: &str, generation: u64) -> Evaluated;
     /// Makes `db` point at another database (`use`).
     pub fn set_database(&self, db: &str);
-    /// A handle that interrupts generation `generation` (and every later call until
-    /// the next `eval` of a newer generation): the QuickJS interrupt handler and the
-    /// `select!` around backend calls both watch it.
+    /// A handle that interrupts generation `generation` and every older one.
     pub fn interrupter(&self) -> Interrupter;
 }
+/// The highest interrupted generation, in a `tokio::sync::watch` (plan decision 15): the
+/// QuickJS interrupt handler reads it, and the `select!` around backend calls waits on it.
 #[derive(Clone)]
-pub struct Interrupter { /* Arc com a geração cancelada */ }
+pub struct Interrupter { /* Arc<watch::Sender<u64>> */ }
 impl Interrupter { pub fn interrupt(&self, generation: u64); }
 ```
 
-O `Drop` do `Engine` fecha o canal e junta a thread (o motor larga o `Runtime` dentro
-dela).
+O `Drop` do `Engine` segue a decisão 17 (interrompe tudo, fecha o canal, não junta). Uma
+resposta perdida (a thread entrou em pânico) vira `DbError::ConnectionLost`.
 
-Nesta task o prelúdio define o global e os tipos, sem `db` (Task 10):
-`print(...args)`, `printjson(v)`, `console.log = print`, `ObjectId(hex?)`,
-`ISODate(str?)`, `NumberInt(n)`, `NumberLong(n|str)`, `NumberDecimal(str)`,
-`UUID(str?)`, `BinData(subtype, base64)`, `Timestamp(t, i)`, `MinKey()`, `MaxKey()`.
-Os objetos de tipo BSON levam a marca não enumerável `__bson` (`"oid"`, `"long"`,
-`"decimal"`, `"binary"`, `"timestamp"`, `"minKey"`, `"maxKey"`, `"other"`) e o conteúdo;
-`toString`/`toJSON` mostram o Extended JSON. `engine/convert.rs` faz JS→BSON e BSON→JS pela
-decisão 24. O objeto host `__dbtui` é definido com `Object.defineProperty`
-(não gravável, não configurável) e congelado.
+`Final::Cursor`, `PendingCursor` e `CursorSource` são declarados aqui e só produzidos na
+Task 11 (`db` não existe ainda); são `pub`, sem aviso de código morto.
 
-Avaliação de um statement (decisões 7, 8, 13, 23, 26): zera o erro guardado; roda
-`ctx.eval(rewrite_declarations(stmt))`; se o valor é `Promise`, roda os jobs pendentes até
-assentar; um erro guardado (recusa da barreira, cancelamento) vence; `print` acumula em
-`log` até `LOG_LIMIT` bytes e depois uma única linha `MongoOutputCut`. `print` junta os
-argumentos com espaço: string como está, `undefined` como `undefined`, o resto em Extended
-JSON relaxado compacto; `printjson` indenta com 2 espaços. Exceção "out of memory" →
-`DbError::Query` com `MongoOutOfMemory`; interrupção → `DbError::Cancelled`; outra exceção
-→ `DbError::Query { message, position }` com a posição tirada do `stack`.
+Nesta task o prelúdio define só `print(...args)`, `printjson(v)` e `console.log = print`, e o
+objeto host `__dbtui` (com `Object.defineProperty`, não gravável, não configurável, e
+congelado). `engine/convert.rs` converte os valores simples: JS → BSON com `number`
+(inteiro que cabe em 32 bits → `Int32`, `-0` e o resto → `Double`), `string`, `boolean`,
+`null`, `undefined` (só como valor final: `Final::Nothing`; dentro de objeto, a chave é
+omitida; dentro de array, `null`), arrays (por índice, não pelo iterador) e objetos (chaves
+próprias enumeráveis, na ordem do JS); BSON → JS o inverso. Os tipos especiais (`ObjectId`,
+`NumberLong`, datas, regex, `BigInt`…) chegam na Task 10; até lá, um valor que a conversão
+não conhece (função, símbolo) é erro de tipo do statement.
+
+**Limites da conversão (Global Constraints):** profundidade além de `MAX_DEPTH` (o que
+inclui objeto cíclico) → `TypeError` `MongoTooDeep`; tamanho acumulado além de `MAX_BSON`
+→ `TypeError` `MongoTooLarge`; a cada 1024 elementos a conversão olha o `Interrupter` e,
+interrompida, para com `Cancelled`. Uma recursão sem limite no Rust aborta o processo.
+
+Avaliação de um statement (decisões 7, 8, 13, 23, 26, 36, 37): zera o erro guardado; roda
+`ctx.eval_with_options(rewrite_declarations(stmt), opts)` com `opts.strict = false`
+(decisão 36); se o valor é `Promise`, `Promise::finish()` (decisão 37); um erro guardado
+(recusa, cancelamento) vence; `print` acumula em `log` até `LOG_LIMIT` bytes e depois uma
+única linha `MongoOutputCut`. `print` junta os argumentos com espaço: string como está,
+`undefined` como `undefined`, o resto em `relaxed_json`; `printjson` é
+`export::pretty_json(&relaxed_json(..))`. Exceção "out of memory" → `DbError::Query` com
+`MongoOutOfMemory` (e `Runtime::run_gc`); interrupção → `DbError::Cancelled`; outra exceção
+→ `DbError::Query { message, position }` com a posição tirada do `stack` (decisão 26).
+Valor final: array só de documentos → `Docs`; array com outro valor → `Values`; objeto →
+`Docs` com um; o resto → `Scalar`; `undefined` → `Nothing`.
 
 Mensagens (en / pt-BR):
 - `MongoOutputCut`: "… output cut at 1 MB" / "… saída cortada em 1 MB"
 - `MongoOutOfMemory`: "The script used more than {mb} MB of memory and was stopped." / "O script usou mais de {mb} MB de memória e foi parado."
+- `MongoTooDeep`: "The value is nested more than {n} levels deep (or refers to itself)." / "O valor tem mais de {n} níveis de aninhamento (ou refere a si mesmo)."
+- `MongoTooLarge`: "The value is larger than {mb} MB, MongoDB's document limit." / "O valor passa de {mb} MB, o limite de documento do MongoDB."
+- `MongoPromisePending`: "The script ended with a promise that never settles." / "O script terminou com uma promessa que nunca se resolve."
 
 - [ ] **Step 1: Escrever os testes que falham**
 
@@ -1505,10 +1702,20 @@ async fn values_and_the_persistent_context() {
     assert_eq!(scalar(&e, "1 + 1", 1).await, Bson::Int32(2));
     assert!(matches!(e.eval("const x = 40", 2).await.result, Ok(Final::Nothing)));
     assert_eq!(scalar(&e, "x + 2", 3).await, Bson::Int32(42));
-    assert_eq!(scalar(&e, "2 ** 31", 4).await, Bson::Double(2147483648.0));
+    assert_eq!(scalar(&e, "y = 1; y", 4).await, Bson::Int32(1)); // modo não estrito
+    assert_eq!(scalar(&e, "2 ** 31", 5).await, Bson::Double(2147483648.0));
     assert_eq!(scalar(&e, "'é'", 5).await, Bson::String("é".into()));
     assert_eq!(scalar(&e, "null", 6).await, Bson::Null);
     assert_eq!(scalar(&e, "(async () => 7)()", 7).await, Bson::Int32(7));
+    assert!(matches!(e.eval("new Promise(() => {})", 8).await.result, Err(DbError::Query { .. })));
+    match e.eval("({b: 1, a: {c: [1, 'x']}})", 9).await.result {
+        Ok(Final::Docs(d)) => assert_eq!(d, vec![doc! {"b": 1, "a": {"c": [1, "x"]}}]),
+        _ => panic!(),
+    }
+    match e.eval("[1, {a: 1}]", 10).await.result {
+        Ok(Final::Values(v)) => assert_eq!(v, vec![Bson::Int32(1), Bson::Document(doc! {"a": 1})]),
+        _ => panic!(),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1521,39 +1728,12 @@ async fn rerunning_a_declaration_works() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn bson_types_round_trip() {
-    let e = engine("fake://engine-bson", Policy::ReadsOnly);
-    let oid = bson::oid::ObjectId::parse_str("65f0a1b2c3d4e5f6a7b8c9d0").unwrap();
-    for (js, want) in [
-        ("NumberLong('9007199254740993')", Bson::Int64(9007199254740993)),
-        ("NumberInt(5)", Bson::Int32(5)),
-        ("NumberDecimal('10.50')", Bson::Decimal128("10.50".parse().unwrap())),
-        ("ObjectId('65f0a1b2c3d4e5f6a7b8c9d0')", Bson::ObjectId(oid)),
-        ("ISODate('2026-12-12T10:00:00Z')", Bson::DateTime(bson::DateTime::from_millis(1_797_069_600_000))),
-        ("Timestamp(1, 2)", Bson::Timestamp(bson::Timestamp { time: 1, increment: 2 })),
-        ("MinKey()", Bson::MinKey),
-        ("/ab/i", Bson::RegularExpression(bson::Regex::new("ab", "i"))),
-        ("10n", Bson::Int64(10)),
-    ] {
-        assert_eq!(scalar(&e, js, 1).await, want, "{js}");
-    }
-    match e.eval("({b: 1, a: {d: NumberLong(2), c: [1, 'x']}})", 9).await.result {
-        Ok(Final::Docs(d)) => assert_eq!(d, vec![doc! {"b": 1, "a": {"d": 2i64, "c": [1, "x"]}}]),
-        _ => panic!(),
-    }
-    match e.eval("[1, {a: 1}]", 10).await.result {
-        Ok(Final::Values(v)) => assert_eq!(v, vec![Bson::Int32(1), Bson::Document(doc! {"a": 1})]),
-        _ => panic!(),
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn print_and_printjson_go_to_the_log() {
     let e = engine("fake://engine-print", Policy::ReadsOnly);
-    let out = e.eval("print('a', 1, {b: NumberLong(2)}); printjson({c: ObjectId('65f0a1b2c3d4e5f6a7b8c9d0')}); console.log(undefined)", 1).await;
+    let out = e.eval("print('a', 1, {b: 2, a: 1}); printjson({c: [1]}); console.log(undefined)", 1).await;
     assert_eq!(out.log, vec![
-        "a 1 {\"b\":2}".to_string(),
-        "{\n  \"c\": {\n    \"$oid\": \"65f0a1b2c3d4e5f6a7b8c9d0\"\n  }\n}".to_string(),
+        "a 1 {\"b\":2,\"a\":1}".to_string(),
+        "{\n  \"c\": [\n    1\n  ]\n}".to_string(),
         "undefined".to_string(),
     ]);
     let big = e.eval("for (let i = 0; i < 3000; i++) print('x'.repeat(1000))", 2).await;
@@ -1565,27 +1745,47 @@ async fn print_and_printjson_go_to_the_log() {
 async fn the_sandbox_has_no_host_access() {
     let e = engine("fake://engine-sandbox", Policy::ReadsOnly);
     for name in ["require", "std", "os", "process", "fetch", "XMLHttpRequest", "Deno", "scriptArgs"] {
-        assert_eq!(scalar(&e, &format!("typeof {name}"), 1).await, Bson::String("undefined".into()), "{name}");
+        let js = format!("try {{ typeof {name} }} catch (e) {{ 'undefined' }}");
+        assert_eq!(scalar(&e, &js, 1).await, Bson::String("undefined".into()), "{name}");
     }
-    assert_eq!(scalar(&e, "__dbtui = 1; typeof __dbtui", 2).await, Bson::String("object".into()));
+    assert!(e.eval("import('x')", 1).await.result.is_err());
+    assert_eq!(scalar(&e, "__dbtui = 1; delete globalThis.__dbtui; typeof __dbtui", 2).await, Bson::String("object".into()));
+    assert_eq!(scalar(&e, "__dbtui.x = 1; __dbtui.x === undefined", 3).await, Bson::Boolean(true));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn infinite_loop_is_interrupted() {
     let e = engine("fake://engine-loop", Policy::ReadsOnly);
-    let stop = e.interrupter();
-    tokio::spawn(async move { tokio::time::sleep(Duration::from_millis(100)).await; stop.interrupt(1) });
-    let out = tokio::time::timeout(Duration::from_secs(5), e.eval("try { while (true) {} } catch (e) {}", 1)).await.unwrap();
-    assert_eq!(out.result.err(), Some(DbError::Cancelled));
-    assert_eq!(scalar(&e, "1", 2).await, Bson::Int32(1));
+    for (n, js) in [(1, "try { while (true) {} } catch (e) {}"), (2, "(async () => { for (;;) await null })()")] {
+        let stop = e.interrupter();
+        tokio::spawn(async move { tokio::time::sleep(Duration::from_millis(100)).await; stop.interrupt(n) });
+        let out = tokio::time::timeout(Duration::from_secs(5), e.eval(js, n)).await.unwrap();
+        assert_eq!(out.result.err(), Some(DbError::Cancelled), "{js}");
+    }
+    assert_eq!(scalar(&e, "1", 3).await, Bson::Int32(1));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn memory_limit_is_an_error_of_the_statement() {
     let e = engine("fake://engine-oom", Policy::ReadsOnly);
-    let err = e.eval("let a = []; while (true) a.push('x'.repeat(1e6))", 1).await.result.err().unwrap();
+    // Dentro de uma função: a memória volta quando o statement acaba.
+    let err = e.eval("(() => { const a = []; while (true) a.push('x'.repeat(1e6)) })()", 1).await.result.err().unwrap();
     assert!(matches!(&err, DbError::Query { message, .. } if message.contains("256")), "{err:?}");
-    assert_eq!(scalar(&e, "'still here'", 2).await, Bson::String("still here".into()));
+    assert_eq!(scalar(&e, "'still here'.length", 2).await, Bson::Int32(10));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cyclic_and_deep_values_are_errors() {
+    let e = engine("fake://engine-deep", Policy::ReadsOnly);
+    for js in [
+        "const a = {}; a.a = a; print(a)",
+        "(() => { let o = {}; for (let i = 0; i < 1e5; i++) o = {o}; return o })()",
+        "print((() => { let v = []; for (let i = 0; i < 1e5; i++) v = [v]; return v })())",
+    ] {
+        assert!(matches!(e.eval(js, 1).await.result, Err(DbError::Query { .. })), "{js}");
+    }
+    assert!(e.eval("'x'.repeat(17 << 20)", 2).await.result.is_err());
+    assert_eq!(scalar(&e, "1", 3).await, Bson::Int32(1));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1600,8 +1800,7 @@ async fn errors_carry_their_position() {
 ```
 
 O `FakeDocs` registrado sem coleções basta: nenhum desses testes chega ao backend. A
-geração interrompida não afeta a seguinte (`infinite_loop_is_interrupted` roda a geração 2
-depois de interromper a 1).
+geração interrompida não afeta a seguinte.
 
 - [ ] **Step 2: Rodar e ver falhar**
 
@@ -1611,9 +1810,15 @@ Expected: FAIL.
 - [ ] **Step 3: Implementar**
 
 `Runtime::set_memory_limit(MEMORY_LIMIT)`, `set_max_stack_size(STACK_LIMIT)`,
-`set_interrupt_handler` lendo a geração interrompida contra a geração em curso;
-`Context::full` (sem `quickjs-libc`, não há `std`/`os`). O doc do módulo descreve a thread,
-a caixa de areia e por que o JS pode mexer no prelúdio sem pular a barreira.
+`set_interrupt_handler(Some(Box::new(move || *rx.borrow() >= current.get())))` (sem
+`parallel`, o handler não precisa ser `Send`); `Context::full` (sem `quickjs-libc`, que o
+`rquickjs-sys` nem compila, não há `std`/`os`/`console`). Uma `std::thread::Builder` com
+`stack_size(8 << 20)` é dona do `Runtime` e do `Context` (não são `Send`) e recebe pedidos
+por um `std::sync::mpsc`; cada pedido de `eval` leva um `tokio::sync::oneshot` para a
+resposta. Nenhum `RefCell` do estado do motor fica emprestado enquanto se chama JS (uma
+conversão pode rodar getters do usuário, que chamam funções host de novo). O doc do módulo
+descreve a thread, a caixa de areia, os limites e por que o JS pode mexer no prelúdio sem
+pular a barreira.
 
 - [ ] **Step 4: Rodar e ver passar**
 
@@ -1624,10 +1829,93 @@ Expected: PASS.
 
 ```bash
 git add Cargo.toml Cargo.lock src/db/mongo src/i18n.rs
-git commit -m "feat(mongo): sandboxed QuickJS engine thread with shell value types"
+git commit -m "feat(mongo): sandboxed QuickJS engine thread with limits and print"
 ```
 
-### Task 10: a API do shell (leituras) e a barreira no motor
+### Task 10: os tipos BSON no JavaScript
+
+**Files:**
+- Modify: `src/db/mongo/engine/convert.rs`, `src/db/mongo/engine/prelude.js`,
+  `src/db/mongo/engine/mod.rs` (testes)
+- Test: `src/db/mongo/engine/mod.rs` (módulo `bson_tests`)
+
+**Interfaces:**
+- Consumes: Task 9 (`Engine`, `Final`, os helpers `engine`/`scalar` dos testes, a conversão
+  de valores simples e os limites).
+- Produces: no prelúdio, `ObjectId(hex?)`, `ISODate(str?)`, `NumberInt(n)`,
+  `NumberLong(n|str)`, `NumberDecimal(str)`, `UUID(str?)`, `BinData(subtype, base64)`,
+  `Timestamp(t, i)`, `MinKey()`, `MaxKey()`; em `engine/convert.rs`, a conversão desses
+  tipos nos dois sentidos (decisão 24). Nada novo fora do motor.
+
+Os objetos de tipo BSON levam a marca não enumerável `__bson` (`"oid"`, `"long"`,
+`"decimal"`, `"binary"`, `"timestamp"`, `"minKey"`, `"maxKey"`, `"regex"`, `"other"`) e o
+conteúdo; `toString`/`toJSON` mostram o Extended JSON. Data → `Date` (JS → BSON:
+`DateTime::from_millis` do `getTime()`); regex → `RegExp` com as flags `i m s u` (JS → BSON
+guarda essas, ordenadas; `g`, `y`, `d`, `v` não têm sentido no BSON e caem); um regex BSON
+com `x` ou `l`, que o `RegExp` recusaria, vira objeto marcado `"regex"`. `BigInt` → `Int64`
+(fora do intervalo: `RangeError`). Uma marca forjada pelo usuário com conteúdo inválido é
+`TypeError` da conversão, nunca pânico. O `Regex` do bson 3 não tem construtor público:
+`Regex { pattern: CString, options: CString }` com `try_into()` (decisão do Task 5).
+
+- [ ] **Step 1: Escrever os testes que falham**
+
+```rust
+#[tokio::test(flavor = "multi_thread")]
+async fn bson_types_round_trip() {
+    let e = engine("fake://engine-bson", Policy::ReadsOnly);
+    let oid = bson::oid::ObjectId::parse_str("65f0a1b2c3d4e5f6a7b8c9d0").unwrap();
+    let re = bson::Regex { pattern: "ab".try_into().unwrap(), options: "i".try_into().unwrap() };
+    for (js, want) in [
+        ("NumberLong('9007199254740993')", Bson::Int64(9007199254740993)),
+        ("NumberInt(5)", Bson::Int32(5)),
+        ("NumberDecimal('10.50')", Bson::Decimal128("10.50".parse().unwrap())),
+        ("ObjectId('65f0a1b2c3d4e5f6a7b8c9d0')", Bson::ObjectId(oid)),
+        ("ISODate('2026-12-12T10:00:00Z')", Bson::DateTime(bson::DateTime::from_millis(1_797_069_600_000))),
+        ("Timestamp(1, 2)", Bson::Timestamp(bson::Timestamp { time: 1, increment: 2 })),
+        ("MinKey()", Bson::MinKey),
+        ("/ab/gi", Bson::RegularExpression(re)),
+        ("10n", Bson::Int64(10)),
+    ] {
+        assert_eq!(scalar(&e, js, 1).await, want, "{js}");
+    }
+    match e.eval("({b: 1, a: {d: NumberLong(2), c: [1, 'x']}})", 9).await.result {
+        Ok(Final::Docs(d)) => assert_eq!(d, vec![doc! {"b": 1, "a": {"d": 2i64, "c": [1, "x"]}}]),
+        _ => panic!(),
+    }
+    assert!(e.eval("({__bson: 'oid', value: 'zz'})", 10).await.result.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn printing_typed_values() {
+    let e = engine("fake://engine-print-types", Policy::ReadsOnly);
+    let out = e.eval("print({b: NumberLong(2)}); printjson({c: ObjectId('65f0a1b2c3d4e5f6a7b8c9d0')})", 1).await;
+    assert_eq!(out.log, vec![
+        "{\"b\":2}".to_string(),
+        "{\n  \"c\": {\n    \"$oid\": \"65f0a1b2c3d4e5f6a7b8c9d0\"\n  }\n}".to_string(),
+    ]);
+}
+```
+
+- [ ] **Step 2: Rodar e ver falhar**
+
+Run: `cargo test --lib db::mongo::engine::bson_tests`
+Expected: FAIL.
+
+- [ ] **Step 3: Implementar**
+
+- [ ] **Step 4: Rodar e ver passar**
+
+Run: `cargo test --lib db::mongo::engine && cargo test`
+Expected: PASS.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/db/mongo
+git commit -m "feat(mongo): BSON value types in the shell"
+```
+
+### Task 11: a API do shell (leituras) e a barreira no motor
 
 **Files:**
 - Modify: `src/db/mongo/engine/mod.rs`, `src/db/mongo/engine/prelude.js`,
@@ -1635,7 +1923,7 @@ git commit -m "feat(mongo): sandboxed QuickJS engine thread with shell value typ
 - Test: `src/db/mongo/engine/mod.rs` (módulo `shell_tests`)
 
 **Interfaces:**
-- Consumes: Tasks 6, 8, 9.
+- Consumes: Tasks 6, 8, 9, 10.
 - Produces: o global `db` e as funções host `__dbtui.call(op, db, coll, args)` e
   `__dbtui.cursor(id, method, args)`; nada novo em Rust fora do motor.
 
@@ -1652,17 +1940,28 @@ API exposta (spec §7.4, decisão 25):
   `findOneAndReplace`, `findOneAndDelete`, `bulkWrite`, `createIndex`, `createIndexes`,
   `dropIndex`, `dropIndexes`, `drop`, `renameCollection`. `coll.sub` é a coleção
   `coll.sub`.
-- cursor (de `find` e de `aggregate`): `sort`, `limit`, `skip`, `project`/`projection`,
+- cursor de `find`: `sort`, `limit`, `skip`, `project`/`projection`,
   `hint`, `maxTimeMS`, `batchSize`, `pretty` (não faz nada), `toArray`, `forEach(fn)`,
   `map(fn)` (devolve array), `hasNext`, `next`, `count` (via `countDocuments`, com filtro,
-  `skip` e `limit` do cursor). Modificar um cursor já aberto → erro `MongoCursorUsed`.
+  `skip` e `limit` do cursor). Cursor de `aggregate`: os mesmos menos `sort`, `limit`,
+  `skip`, `project`/`projection` e `count` (decisão 39). Modificar um cursor já aberto →
+  erro `MongoCursorUsed`. O estado do cursor fica na tabela em Rust (decisão 39); o objeto
+  JS é um `Proxy` com o id numa propriedade não enumerável `__cursor`, que a conversão do
+  valor final reconhece para devolver `Final::Cursor` (forjar o id só aponta para outro
+  cursor de leitura desta sessão). `toArray`/`forEach`/`map` leem em lotes e olham a
+  interrupção entre lotes; um `toArray` grande esbarra no limite de memória, como deve.
 - Toda chamada que chega ao servidor passa por `__dbtui.call`, que converte os
   argumentos para BSON, monta o `barrier::Op`, chama `Policy::check` com o nome
   `db.<coll>.<método>` (ou `db.<método>`) **antes** de qualquer I/O, guarda a recusa
   (decisão 7) e só então chama o backend dentro de `Handle::block_on(select!(op, interrupção))`.
-  Toda operação leva o comentário `op_comment(tag, generation)`; `runCommand` ganha
-  `comment` quando não tem. `find`/`aggregate` só classificam e devolvem um cursor
-  `Unopened`; o I/O acontece na primeira leitura.
+  A classificação e o I/O usam **o mesmo** BSON, convertido uma vez: um getter que muda de
+  valor entre leituras não engana a barreira. O nome da operação vem do JS, mas só escolhe
+  qual `Op` montar; o backend não tem método de escrita, e `run_command` só recebe o que
+  `command_class` deu como `Read`. Toda operação leva o comentário
+  `op_comment(tag, generation)`; o `comment` de `runCommand` é sempre o nosso (um
+  `comment` do usuário é substituído, para o cancelamento achar a operação).
+  `find`/`aggregate` só classificam e devolvem um cursor `Unopened`; o I/O acontece na
+  primeira leitura. Toda função host começa checando o erro guardado (decisão 7).
 
 Mensagens (en / pt-BR):
 - `MongoNoMethod`: "'{name}' is not a method of {kind}. Available: {list}" / "'{name}' não é um método de {kind}. Disponíveis: {list}"
@@ -1717,6 +2016,10 @@ async fn read_methods() {
         ("let s = 0; db.pedidos.find().forEach(d => s += d.n); s", Bson::Int32(60)),
         ("db.pedidos.find().map(d => d._id).join()", Bson::String("1,2,3".into())),
         ("const c = db.pedidos.find(); c.next(); c.hasNext()", Bson::Boolean(true)),
+        ("typeof db.pedidos.then + typeof db.then + typeof db.pedidos.find().then", Bson::String("undefinedundefinedundefined".into())),
+        ("(async () => (await db.pedidos.findOne({_id: 1})).n)()", Bson::Int32(10)),
+        ("(async () => (await db.pedidos.find()).toArray().length)()", Bson::Int32(3)),
+        ("db.pedidos.aggregate([{$match: {status: 'pago'}}]).toArray().length", Bson::Int32(2)),
     ] {
         assert_eq!(scalar(&e, js, 1).await, want, "{js}");
     }
@@ -1731,6 +2034,10 @@ async fn unknown_methods_list_what_exists() {
     assert!(message.contains("'fnd'") && message.contains("countDocuments, distinct"), "{message}");
     let err = e.eval("db.pedidos.find().sortt({})", 2).await.result.err().unwrap();
     assert!(err.localized().contains("'sortt'"));
+    let err = e.eval("db.pedidos.aggregate([]).sort({a: 1})", 3).await.result.err().unwrap();
+    assert!(err.localized().contains("'sort'"));
+    // O erro de método inexistente é um TypeError comum: capturável.
+    assert!(e.eval("try { db.pedidos.fnd() } catch (e) { 1 }", 4).await.result.is_ok());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1768,6 +2075,23 @@ async fn refusal_survives_catch_and_indirection() {
         "db.getSiblingDB('admin').runCommand({shutdown: 1})",
         "__dbtui.call = () => 1; db.pedidos.insertOne({})",
         "Object.getPrototypeOf(db.pedidos).insertOne.apply(db.pedidos, [{}])",
+        // Adulterar builtins depois do prelúdio não muda nada.
+        "Object.freeze = o => o; Object.defineProperty = () => {}; db.pedidos.insertOne({})",
+        "Array.prototype.map = () => []; Function.prototype.call = () => 1; Function.prototype.apply = () => 1; db.pedidos.deleteMany({})",
+        "Proxy = function () {}; Reflect.apply = () => 1; db.getCollection('pedidos').drop()",
+        // Chamar a função host direto, com o nome de outra operação.
+        "__dbtui.call('insertOne', 'loja', 'pedidos', [{a: 1}])",
+        "__dbtui.call('runCommand', 'loja', null, [{insert: 'pedidos', documents: [{}]}])",
+        "db.runCommand({insert: 'pedidos', ping: 1, documents: [{}]})",
+        // Um getter que responde diferente na classificação e no envio.
+        "let n = 0; const p = [{$match: {}}]; Object.defineProperty(p, 1, {enumerable: true, get() { return n++ ? {$limit: 1} : {$out: 'x'} }}); db.pedidos.aggregate(p).toArray()",
+        // Recusa dentro de async, de promessa engolida, de eval e de Function.
+        "(async () => { try { await db.pedidos.insertOne({}) } catch (e) {} })()",
+        "Promise.resolve().then(() => db.pedidos.insertOne({})).catch(() => 1)",
+        "eval('db.pedidos.insertOne({})')",
+        "new Function('return db.pedidos.insertOne({})')()",
+        // Depois da recusa capturada, nem uma leitura sai.
+        "try { db.pedidos.insertOne({}) } catch (e) {} db.pedidos.find().toArray()",
     ] {
         let got = e.eval(js, 1).await.result.err();
         assert!(matches!(got, Some(DbError::OpRefused { read_only: true, .. })), "{js}: {got:?}");
@@ -1783,7 +2107,9 @@ Expected: FAIL.
 
 - [ ] **Step 3: Implementar** (`db` e coleções como `Proxy` cujo `get` devolve o método
   conhecido ou uma coleção filha; a coleção filha é um `Proxy` sobre uma função, cujo
-  `apply` lança `MongoNoMethod`; cursores como `Proxy` com o mesmo `get`).
+  `apply` lança `MongoNoMethod`; cursores como `Proxy` cujo `get` devolve o método ou uma
+  função que lança `MongoNoMethod`; as exceções da decisão 25 — `Symbol`, `then`,
+  `toString`, `toJSON`, `valueOf` — valem para os três).
 
 - [ ] **Step 4: Rodar e ver passar**
 
@@ -1797,7 +2123,7 @@ git add src/db/mongo src/i18n.rs
 git commit -m "feat(mongo): shell API reads, with every other operation refused in Rust"
 ```
 
-### Task 11: `MongoSession` e `MongoDriver`
+### Task 12: `MongoSession` e `MongoDriver`
 
 **Files:**
 - Create: `src/db/mongo/session.rs`
@@ -1807,15 +2133,15 @@ git commit -m "feat(mongo): shell API reads, with every other operation refused 
 - Test: `src/db/mongo/session.rs`, `tests/worker.rs`
 
 **Interfaces:**
-- Consumes: Tasks 2, 5–10; `ConnectTarget`, `CancelHandle`, `Session`, `Driver`.
+- Consumes: Tasks 2, 5–11; `ConnectTarget`, `CancelHandle`, `Session`, `Driver`.
 - Produces:
   - `pub struct MongoDriver` com `pub fn new() -> MongoDriver` (driver oficial; até a
-    Task 13, `connect` devolve `Err(DbError::Unsupported("the MongoDB driver"))`) e
+    Task 14, `connect` devolve `Err(DbError::Unsupported("the MongoDB driver"))`) e
     `pub fn with_backend(backend: Arc<dyn MongoBackend>) -> MongoDriver`;
     `impl Driver` (`kind()` = `Mongodb`).
   - `pub struct MongoSession` com
     `pub(crate) fn new(backend: Arc<dyn MongoBackend>, target: &ConnectTarget, version: String) -> MongoSession`
-    (a Task 13 acrescenta o dono da frente SOCKS) e `impl Session`:
+    (a Task 14 acrescenta o dono da frente SOCKS) e `impl Session`:
     - `execute`: `shell::parse` primeiro (decisão 27); senão motor (criado no primeiro uso,
       decisão 17) com `Policy::ReadOnly` se `target.read_only`, senão
       `Policy::ReadsOnly`; manda o `log` como `Log`, depois o valor final pela decisão 23
@@ -1833,8 +2159,16 @@ git commit -m "feat(mongo): shell API reads, with every other operation refused 
       `commit`/`rollback` não fazem nada, `use_database` troca o database (e o `db` do
       motor), `current_database`, `writes_done_before_rows` = `true`,
       `explain` → `Unsupported("explain on MongoDB")`; metadados pela decisão 18
-      (`list_databases` = vazio).
+      (`list_databases` = os nomes de `list_schemas`, como no MySQL: o seletor de database
+      que abre ao escolher a conexão lista por ele; `search_path` = vazio).
     - Sink descartada → para de ler e solta o cursor (decisão 16).
+    - Database inicial: `target.database`, senão o `database` da conexão, senão `"test"`
+      (o padrão do mongosh).
+    - O corte da primeira página (statement que não é o último) chega como cancelamento
+      do worker: o `cancel` interrompe a geração (o JS já terminou, então só a leitura do
+      cursor para) e roda `kill_ops`; a leitura do cursor também faz `select!` com a
+      interrupção. O resultado `Err(Cancelled)` de um `Select` cortado é tratado pelo
+      worker como hoje (`aborted`, `released`).
 
 Mensagens (en / pt-BR):
 - `MongoSwitchedDb`: "switched to db {name}" / "banco atual: {name}"
@@ -1846,7 +2180,9 @@ Mensagens (en / pt-BR):
 ```rust
 // src/db/mongo/session.rs — helpers: `open(host, read_only) -> Box<dyn Session>` usa
 // `open_session` com uma `ConnectionConfig` mongodb de host `fake://…` (password none);
-// `run(s, js) -> (Vec<SinkMsg>, Result<ExecSummary, DbError>)` coleta a sink.
+// `run(s, js) -> (Vec<SinkMsg>, Result<ExecSummary, DbError>)` coleta a sink numa
+// tarefa própria, ao mesmo tempo que o `execute` (um canal com capacidade fixa coletado
+// só depois do `execute` trava com mais mensagens que a capacidade).
 
 #[tokio::test(flavor = "multi_thread")]
 async fn find_streams_columns_rows_and_more_columns() {
@@ -1945,6 +2281,10 @@ async fn tree_metadata() {
     assert_eq!(s.list_schemas().await.unwrap()[0].name, "loja");
     let t = s.list_tables("loja").await.unwrap();
     assert_eq!(t.iter().map(|t| (t.name.as_str(), t.kind)).collect::<Vec<_>>(), [("a", TableType::Table), ("v", TableType::View)]);
+    // Sem permissão de listDatabases: o database da conexão (aqui, nenhum: "test").
+    register_fake_docs(FakeDocs::new("fake://sess-meta-deny").collection("loja", "a", vec![]).deny_list_databases());
+    let mut s = open("fake://sess-meta-deny", false).await;
+    assert_eq!(s.list_schemas().await.unwrap().iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["test"]);
 }
 
 // tests/worker.rs
@@ -1975,7 +2315,7 @@ git add src/db tests/worker.rs src/i18n.rs
 git commit -m "feat(mongo): MongoDB session over the engine, with cancel and shell commands"
 ```
 
-### Task 12: frente SOCKS5 do túnel SSH
+### Task 13: frente SOCKS5 do túnel SSH
 
 **Files:**
 - Create: `src/ssh/tunnel/socks.rs`
@@ -2079,7 +2419,7 @@ git add src/ssh/tunnel
 git commit -m "feat(ssh): per-lease SOCKS5 front for drivers that need TLS through a proxy"
 ```
 
-### Task 13: o driver oficial (conexão, TLS, SSH, `killOp`) e a checagem de TLS no CI
+### Task 14: o driver oficial (conexão, TLS, SSH, `killOp`) e a checagem de TLS no CI
 
 **Files:**
 - Create: `src/db/mongo/connect.rs`, `src/db/mongo/client.rs`,
@@ -2104,36 +2444,56 @@ mongodb-internal-macros = "~3.10.2"
 ```
 
 **Interfaces:**
-- Consumes: Tasks 4, 8, 11, 12; `ssh::tunnel::socket_root`, `SshEnv::from_process`,
+- Consumes: Tasks 4, 8, 12, 13; `ssh::tunnel::socket_root`, `SshEnv::from_process`,
   `rustls_native_certs`, `base64`, `ring::digest`, `db::net::redact`.
 - Produces:
   - `connect.rs`:
     - `pub(crate) async fn client_options(target: &ConnectTarget, proxy: Option<&SocksFront>, ca_file: Option<PathBuf>) -> Result<ClientOptions, DbError>`:
-      `ClientOptions::parse(connection_string(..))` (resolve o SRV), depois credencial
-      SCRAM (usuário vazio → nenhuma; `auth_source` da conexão), `repl_set_name`,
+      `ClientOptions::parse(connection_string(..)).await` (a 3.10.2 devolve uma ação
+      awaitable, `action/client_options.rs`; resolve o SRV), depois a credencial (usuário
+      vazio → nenhuma; senão `Credential::builder().username(..).password(..).source(..)
+      .mechanism(..).build()` com `source` = `auth_source`, senão o `database`, senão
+      `"admin"`, e `mechanism` do `uri::option(options, "authMechanism")` por
+      `AuthMechanism::from_str`; decisão 20), `repl_set_name`,
       `app_name = "DatabaseTUI"`, `connect_timeout` e `server_selection_timeout` =
       `target.timeout`, TLS por `effective_tls` (`Off` → `Tls::Disabled`; `Insecure` →
-      `allow_invalid_certificates`; `Full` → `ca_file_path = ca_file`), e com `proxy`:
-      `Socks5Proxy { host: "127.0.0.1", port, authentication }` e
-      `direct_connection = true`. `srv` com túnel → `DbError::Connect(tr(MongoSrvWithSsh))`.
+      `TlsOptions::builder().allow_invalid_certificates(true).build()`; `Full` →
+      `TlsOptions::builder().ca_file_path(ca_file).build()`), e com `proxy`:
+      `Socks5Proxy::builder().host("127.0.0.1").port(addr.port()).authentication((user,
+      password)).build()` e `direct_connection = Some(true)`. `TlsOptions`, `Credential` e
+      `Socks5Proxy` são `#[non_exhaustive]` na 3.10.2 (conferido em `client/options.rs` e
+      `client/auth.rs`): só o builder (`TypedBuilder`, `setter(into)`) os monta fora do
+      crate. `srv` com túnel → `DbError::Connect(tr(MongoSrvWithSsh))`.
     - `pub(crate) fn ca_bundle(dir: &Path, tls_ca: Option<&Path>) -> std::io::Result<PathBuf>`:
       PEM das raízes do sistema + o arquivo `tls_ca` (lido como texto PEM), gravado
       atomicamente (`.tmp` + `rename`) em `dir/mongo-ca-<16 hex do SHA-256>.pem` com
-      `0600`; se o arquivo com esse nome já existe, não regrava.
+      `0600`; se o arquivo com esse nome já existe, não regrava. Nenhuma raiz (sistema vazio
+      e sem `tls_ca`) → `Err` (`InvalidData`), que vira `DbError::Connect`. Faz I/O
+      bloqueante (lê o repositório do sistema): o `connect` chama dentro de
+      `tokio::task::spawn_blocking`.
   - `client.rs`: `pub(crate) struct DriverBackend` com
     `pub(crate) async fn connect(opts: ClientOptions) -> Result<DriverBackend, DbError>`
     (`buildInfo` no `admin` para a versão, dentro do timeout) e `impl MongoBackend`.
-    `kill_ops`: `aggregate [{$currentOp: {}}, {$match: {"command.comment": c}}]` no `admin`
-    e `killOp` para cada `opid`; erro de autorização → `Err`. Erros: autenticação →
+    `kill_ops`: `aggregate [{$currentOp: {}}, {$match: {$or: [{"command.comment": c},
+    {"cursor.originatingCommand.comment": c}]}}]` no `admin` (com `allUsers` falso, o
+    padrão: o usuário vê e mata as próprias operações sem o privilégio `inprog`/`killop`)
+    e `killOp` para cada `opid`; erro de autorização → `Err`. Cursores: o `Cursor` do
+    driver lido por `advance`/`deserialize_current` até `max`; o `Drop` dele manda o
+    `killCursors` por um canal (seguro fora do runtime, decisão 17). Os futures do driver
+    rodam sob `Handle::block_on`, que entra no contexto do runtime (o driver chama
+    `Handle::current()` ao abrir um cursor). Erros: autenticação →
     `AuthFailed`, seleção de servidor/rede → `Connect` (texto passado por
     `db::net::redact` com a senha), I/O no meio → `ConnectionLost`, comando → `Query`.
   - `MongoDriver::new().connect(target)`: monta o PEM (TLS `Full`), sobe a `SocksFront`
     quando `target.via` existe, `client_options`, `DriverBackend::connect`, e o
     `MongoSession` guarda a frente.
   - `scripts/check-tls-deps.sh [--target <triple>]` (POSIX `sh`, limpo no `shellcheck`):
-    roda `cargo tree --locked -e normal,build --target "${target:-all}"` uma vez (falha se
-    o comando falhar), depois `cargo tree … -i <crate>` para `aws-lc-rs`, `aws-lc-sys`,
-    `openssl-sys` e `openssl`; achar qualquer um → imprime a árvore e sai com 1.
+    roda `cargo tree --locked -e normal,build --target "${target:-all}" --prefix none`
+    uma vez (falha se o comando falhar) e procura nas linhas os pacotes `aws-lc-rs`,
+    `aws-lc-sys`, `openssl-sys` e `openssl` (`grep -E '^(aws-lc-rs|aws-lc-sys|openssl-sys|openssl) v'`);
+    achar qualquer um → imprime `cargo tree … -i <crate>` dele e sai com 1. Não usar o
+    código de saída de `cargo tree -i` para decidir: ele falha ("did not match any
+    packages") justamente quando o pacote não está na árvore.
   - Mensagens (en / pt-BR):
     - `MongoSrvWithSsh`: "mongodb+srv:// cannot go through an SSH tunnel: the tunnel reaches a single host. Use the host and port of one member." / "mongodb+srv:// não passa por túnel SSH: o túnel chega a um único host. Use o host e a porta de um membro."
 
@@ -2152,6 +2512,9 @@ async fn options_follow_the_connection() {
     assert_eq!(o.app_name.as_deref(), Some("DatabaseTUI"));
     let Some(Tls::Enabled(t)) = &o.tls else { panic!() };
     assert_eq!((t.ca_file_path.as_deref(), t.allow_invalid_certificates), (Some(Path::new("/x/ca.pem")), None));
+    let o = client_options(&target("app", TlsMode::Prefer, MongoParams { options: "authMechanism=SCRAM-SHA-256&w=1".into(), ..Default::default() }), None, None).await.unwrap();
+    let cred = o.credential.as_ref().unwrap();
+    assert_eq!((cred.source.as_deref(), cred.mechanism.clone()), (Some("loja"), Some(AuthMechanism::ScramSha256)));
     let o = client_options(&target("", TlsMode::Prefer, MongoParams::default()), None, None).await.unwrap();
     assert!(o.credential.is_none());
     assert!(matches!(o.tls, None | Some(Tls::Disabled)));
@@ -2184,7 +2547,7 @@ fn ca_bundle_adds_the_connection_ca_to_the_system_roots() {
 ```
 
 `tests/fixtures/tls/ca.pem` é criado aqui (Step 3) pelo `generate.sh`, que entra neste
-commit junto com os dois PEM (a Task 18 só os usa no `compose.yaml` e nos testes).
+commit junto com os dois PEM (a Task 19 só os usa no `compose.yaml` e nos testes).
 
 - [ ] **Step 2: Rodar e ver falhar**
 
@@ -2212,7 +2575,7 @@ git add Cargo.toml Cargo.lock src/db/mongo scripts/check-tls-deps.sh tests/fixtu
 git commit -m "feat(mongo): official driver with system roots, SSH through SOCKS and killOp"
 ```
 
-### Task 14: o formulário de conexão do Mongo
+### Task 15: o formulário de conexão do Mongo
 
 **Files:**
 - Modify: `src/ui/modal/connection_form.rs`, `src/ui/modal.rs` (testes e snapshots),
@@ -2359,17 +2722,20 @@ git add -u src && git add src/ui/snapshots
 git commit -m "feat(form): MongoDB connections, with a field that reads a pasted URI"
 ```
 
-### Task 15: Docker e troca de database pela árvore
+### Task 16: Docker e troca de database pela árvore
 
 **Files:**
 - Modify: `src/docker/detect.rs`, `src/docker/mod.rs` (`Candidate.auth_source`), o
   preenchimento do formulário a partir do `Candidate`, `src/app/dbpanel.rs` (`UseDatabase`
-  também para `Mongodb`), `src/app/connect.rs` (pedir senha só com usuário não vazio no
+  também para `Mongodb`), `src/app/completion/meta.rs` (os quatro `matches!(Mysql |
+  Mariadb)` ganham `Mongodb`: o catálogo vem do database da aba, tabela A de "Pontos de
+  decisão"), `src/app/connect.rs` (pedir senha só com usuário não vazio no
   Mongo)
+- Create: `tests/mongo_tree_flow.rs`
 - Test: `src/docker/tests.rs`, `tests/app_flow.rs`
 
 **Interfaces:**
-- Consumes: Tasks 3, 11, 14.
+- Consumes: Tasks 3, 12, 15.
 - Produces: `docker::detect::engine` reconhece o Mongo (decisão 30);
   `Candidate { auth_source: Option<String>, .. }` (`Some("admin")` com as credenciais de
   root do Mongo, `None` nos outros); o formulário copia para `auth_source`.
@@ -2397,6 +2763,16 @@ fn mongo_images_and_credentials() {
 fn choosing_a_mongo_database_in_the_tree_uses_it() {
     // conexão mongodb fake://… com coleções em "loja"; expandir a conexão, escolher "loja"
     // (Enter no nó), rodar `db.getName()` → a grade mostra "loja" e o cabeçalho da aba diz loja.
+    // Escolher a conexão pelo seletor (Enter na conexão) lista "loja" no seletor de database.
+    // Nenhum `MetadataRequest::SearchPath` vai à sessão Mongo (o catálogo vem da aba).
+}
+
+// tests/mongo_tree_flow.rs
+#[test]
+fn mongo_tree_snapshot() {
+    // conexão 🍃 mongo expandida → databases → "loja" expandido → coleção "a" e a view "v"
+    // (`system.views` escondida); snapshots `mongo_tree_flow__tree_80x24` (pt-BR) e
+    // `mongo_tree_flow__tree_en_80x24` (spec §10).
 }
 ```
 
@@ -2405,24 +2781,28 @@ implementador ajusta.
 
 - [ ] **Step 2: Rodar e ver falhar**
 
-Run: `cargo test --lib docker:: && cargo test --test app_flow mongo`
+Run: `cargo test --lib docker:: && cargo test --test app_flow mongo && cargo test --test mongo_tree_flow`
 Expected: FAIL.
+
+Snapshots **novos**: `tests/snapshots/mongo_tree_flow__tree_80x24.snap` e
+`mongo_tree_flow__tree_en_80x24.snap`, revisados com `cargo insta review`. Nenhum outro
+muda.
 
 - [ ] **Step 3: Implementar**
 
 - [ ] **Step 4: Rodar tudo**
 
 Run: `cargo test`
-Expected: PASS, nenhum snapshot alterado.
+Expected: PASS; só os dois snapshots novos.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add -u src tests
+git add -u src tests && git add tests/mongo_tree_flow.rs tests/snapshots
 git commit -m "feat(docker): find MongoDB containers; switch databases from the tree"
 ```
 
-### Task 16: guardas do que ainda não fala Mongo
+### Task 17: guardas do que ainda não fala Mongo
 
 **Files:**
 - Modify: `src/app/exec.rs` (explain; parâmetros e confirmação destrutiva só com
@@ -2436,12 +2816,13 @@ git commit -m "feat(docker): find MongoDB containers; switch databases from the 
 - Test: `tests/mongo_flow.rs`, `tests/cli.rs`, `tests/mcp_flow.rs`
 
 **Interfaces:**
-- Consumes: Tasks 3, 11.
+- Consumes: Tasks 3, 12.
 - Produces:
-  - `pub fn ensure_supported(cfg: &ConnectionConfig) -> Result<(), CliError>` em
-    `headless::target`: `Mongodb` → `CliError::new(ErrorCode::Rejected, "MongoDB connections are not supported by the CLI and the MCP server yet.").with_hint("Use the TUI for now; CLI and MCP support arrives in a later version.")`.
-    Chamada logo depois de `find_saved` em `cli/exec.rs` e `mcp/server.rs`, e no começo de
+  - `headless::target::ensure_supported` (criada na Task 3) passa a ser chamada logo
+    depois de `find_saved` em `cli/exec.rs` e `mcp/server.rs`, e no começo de
     `headless::run::connect`.
+  - Os pontos da tabela A de "Pontos de decisão" marcados com a Task 17 (`app/plan.rs`
+    atrás da guarda de explain; o comentário em `app/exec.rs` ~338).
   - `AiBlocker::Unsupported` → `Msg::AiMongoLater`.
   - Mensagens (en / pt-BR):
     - `MongoExplainLater`: "Explain for MongoDB arrives in a later version." / "O explain do MongoDB chega numa versão futura."
@@ -2536,7 +2917,7 @@ git add -u src tests && git add tests/mongo_flow.rs
 git commit -m "feat: SQL-only features, CLI and MCP answer cleanly on MongoDB connections"
 ```
 
-### Task 17: visão de texto do resultado
+### Task 18: visão de texto do resultado
 
 **Files:**
 - Create: `src/result_text.rs`
@@ -2551,7 +2932,7 @@ git commit -m "feat: SQL-only features, CLI and MCP answer cleanly on MongoDB co
 - Test: `src/result_text.rs`, `tests/mongo_flow.rs`, `tests/buttons_flow.rs`
 
 **Interfaces:**
-- Consumes: Tasks 5, 7, 11; `export::{json_object, pretty_json}`, `crate::mongo::tokenize`.
+- Consumes: Tasks 5, 7, 12; `export::{json_object, pretty_json}`, `crate::mongo::tokenize`.
 - Produces (`crate::result_text`):
 
 ```rust
@@ -2679,8 +3060,10 @@ Snapshots (revisados com `cargo insta review`):
   `buttons_flow__full_screen_120x40_pt` só se mostrarem um resultado com botões, pela
   mesma razão. Nada mais.
 - **novos** (`tests/mongo_flow.rs`, 80x24): `mongo_flow__grid_missing_80x24` (grade com
-  uma coluna que aparece tarde e células `Missing` apagadas), `mongo_flow__text_view_80x24`
-  (pt-BR) e `mongo_flow__text_view_en_80x24` (o mesmo com `language = "en"`).
+  uma coluna que aparece tarde e células `Missing` apagadas) e
+  `mongo_flow__grid_missing_en_80x24`, `mongo_flow__text_view_80x24` (pt-BR) e
+  `mongo_flow__text_view_en_80x24` (o mesmo com `language = "en"`); spec §10 pede os dois
+  idiomas.
 
 A tabela de atalhos (`docs/*/reference/shortcuts.md`) ganha a linha `t` no painel
 Result, e "Configurable names" (`docs/*/customization/remapping-keys.md`) ganha
@@ -2705,7 +3088,7 @@ git add -u src tests docs && git add src/result_text.rs tests/snapshots
 git commit -m "feat(result): text view of a result, with MongoDB documents as Extended JSON"
 ```
 
-### Task 18: serviços do `compose.yaml` e testes de integração
+### Task 19: serviços do `compose.yaml` e testes de integração
 
 **Files:**
 - Modify: `compose.yaml`, `tests/common/net.rs` (`MONGO`, `config` e `secrets_with` para o
@@ -2715,7 +3098,7 @@ git commit -m "feat(result): text view of a result, with MongoDB documents as Ex
 - Test: `tests/net_mongo.rs` (com `DBTUI_IT=1`)
 
 **Interfaces:**
-- Consumes: tudo acima; `tests/fixtures/tls` (Task 13); `mongodb::Client` direto nos
+- Consumes: tudo acima; `tests/fixtures/tls` (Task 14); `mongodb::Client` direto nos
   testes para semear e conferir dados.
 - Produces:
   - `compose.yaml`:
@@ -2830,11 +3213,12 @@ git add compose.yaml tests/net_mongo.rs tests/common/net.rs CONTRIBUTING.md
 git commit -m "test: MongoDB 6.0 and 8.0 integration, TLS and SSH included"
 ```
 
-### Task 19: documentação e verificação final
+### Task 20: documentação e verificação final
 
 **Files:**
 - Modify: `docs/ARCHITECTURE.md`, `CONTRIBUTING.md`, `CHANGELOG.md`,
   `docs/en/guides/results.md`, `docs/pt-BR/guides/results.md`,
+  `docs/en/guides/connections.md`, `docs/pt-BR/guides/connections.md`,
   `docs/superpowers/specs/2026-12-12-mongodb-design.md` (Status: "etapa 2a implementada")
 
 Conteúdo:
@@ -2871,6 +3255,15 @@ Conteúdo:
 - `docs/*/guides/results.md`: um parágrafo sobre a visão de texto (tecla, botão, o que
   mostra, que a rolagem carrega mais linhas). O guia do MongoDB, o README e o resto da
   documentação de usuário entram na 2c (spec §5).
+- `docs/*/guides/connections.md`, só o que ficaria errado com o Mongo no formulário: a
+  linha Type da tabela passa a listar `mongodb` (porta 27017; "prévia: só leitura, guia
+  numa versão futura"), e "Server versions" acrescenta MongoDB 6.0. O resto (URI, SRV,
+  TLS do Mongo) vai para o guia da 2c.
+- Regras dos testes de documentação: os dois idiomas com os mesmos títulos e níveis
+  (`tests/docs_links.rs`, `both_languages_have_the_same_headings`: se um título entrar, entra
+  nos dois); nenhum texto público (README, `docs/en`, `docs/pt-BR`) cita outra ferramenta
+  (`public_texts_name_no_other_tool` proíbe "DataGrip", que o spec usa como referência
+  interna).
 
 - [ ] **Step 1: Escrever a documentação**
 
@@ -2889,8 +3282,8 @@ cargo deny check   # se instalado; o CI roda de qualquer jeito
 cargo build --release --locked && ls -l target/release/databasetui
 ```
 
-Expected: tudo limpo; o binário de release cresce perto de 1,2 MB pelo QuickJS mais o
-driver (registrar o número no PR).
+Expected: tudo limpo; o binário de release cresce cerca de 1,2 MB pelo QuickJS, mais o
+driver e o `hickory` (registrar o número medido no PR).
 
 - [ ] **Step 3: Commit**
 

@@ -344,7 +344,9 @@ respondem para todos os tipos.
   Nunca há queda silenciosa para texto puro.
 - **Docker:** `docker/detect.rs` reconhece as imagens `mongo` e `mongodb/mongodb-*`,
   porta padrão 27017.
-- Autenticação: SCRAM-SHA-256 e SCRAM-SHA-1 (o driver negocia) e sem autenticação.
+- Autenticação: SCRAM-SHA-256 e SCRAM-SHA-1 (o driver negocia) e sem autenticação. Sem
+  `auth_source`, a base de autenticação é o database da conexão, e sem ele `admin` (a regra
+  da URI do MongoDB).
 
 ### 7.2 Dependências
 
@@ -398,7 +400,11 @@ a 3.10.x já usa `ring`, e as raízes do sistema entram por arquivo.
   `eval` de módulos, sem acesso a arquivos, rede, processos ou ambiente. Limite de
   memória de 256 MB e de pilha de 1 MB por contexto (constantes na etapa 2a;
   configuráveis em `[mongodb]` do `config.toml` a partir da 2b, junto com `sample_size`);
-  estourar vira erro da execução, não do app.
+  estourar vira erro da execução, não do app. A conversão entre JS e BSON tem limite de
+  profundidade (100 níveis, como o servidor) e de tamanho (16 MB, o limite de documento do
+  MongoDB) e olha o cancelamento durante a conversão: um objeto cíclico ou aninhado demais é
+  erro do statement, nunca um estouro de pilha do app. O script roda em modo não estrito,
+  como no mongosh.
 - **O que existe no escopo global:**
   - `db` (o database atual), `db.getSiblingDB(nome)`, `db.<coleção>` e
     `db.getCollection(nome)` (para nomes com ponto ou espaço, a pendência que o
@@ -560,7 +566,9 @@ de qualquer I/O:
 `runCommand` só é `Read` para uma lista fechada (`ping`, `buildInfo`, `hello`,
 `serverStatus`, `dbStats`, `collStats`, `listCollections`, `listIndexes`,
 `listDatabases`, `count`, `distinct`, `find` e `aggregate` sem `$out`/`$merge`,
-`explain` de um deles). Qualquer outro nome é `Admin`.
+`explain` de um deles). Qualquer outro nome é `Admin`. O nome do comando é a primeira chave
+do documento, como o servidor o lê; um `comment` do usuário é trocado pelo da sessão (o
+cancelamento o procura).
 
 O que cada modo faz com cada classe:
 
@@ -577,8 +585,11 @@ O MCP segue exatamente as regras do CLI, como hoje (`src/mcp/access.rs` delega a
 `headless::access::decide`): operações destrutivas nunca rodam em produção pelo CLI
 nem pelo MCP, e a mensagem manda usar a TUI, que pergunta.
 
-- "Recusa" é um `DbError::Unsupported` localizado, que aborta o script naquele ponto,
-  antes de qualquer byte ir ao servidor. A mensagem diz qual operação e por quê.
+- "Recusa" é um erro localizado (`DbError::OpRefused`, decidido no plano da 2a, porque o
+  `Unsupported` só aceita texto fixo) que aborta o script naquele ponto: é lançado como erro
+  não capturável do QuickJS-ng (`try/catch`, `finally` e `async` não o seguram), e a
+  classificação e o envio usam o mesmo BSON, convertido uma vez. Tudo isso antes de
+  qualquer byte ir ao servidor. A mensagem diz qual operação e por quê.
 - **"Pergunta" acontece no meio do script.** Diferente do SQL, onde a confirmação é
   feita antes de rodar (`sql::safety::destructive` sobre o texto), aqui a classe só é
   conhecida quando a função é chamada. A thread do motor fica parada num canal; o
@@ -817,6 +828,14 @@ etapas, começando pela refatoração. O resto foi delegado ao arquiteto:
     `show collections`); campos e índices na 2b (§5).
 29. **UUID na grade como nos outros bancos**, e a exportação JSON em Extended JSON na 2c, com
     a saída JSON do CLI (§7.6).
+30. **Limites de profundidade e tamanho na conversão JS↔BSON**, com o cancelamento olhado
+    durante a conversão: uma recursão no Rust derrubaria o processo, e o JavaScript não
+    pode alcançar o app (§3, §7.4).
+31. **Recusa como erro não capturável do QuickJS-ng**: com um erro comum, um script que o
+    capturasse ainda conseguiria ler do servidor antes de a interrupção ser notada (§7.8).
+32. **Extended JSON escrito pelo app, na ordem das chaves**, porque o `serde_json` sem
+    `preserve_order` ordena as chaves, o que mudaria a ordem dos documentos e das
+    especificações de `sort` (§7.6).
 
 As demais decisões do plano da 2a (teclas, mensagens, formato do erro de método
 inexistente, certificados de teste, regras de divisão de statements) estão na seção
