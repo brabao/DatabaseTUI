@@ -1,0 +1,891 @@
+//! The embedded JavaScript engine of MongoDB connections (QuickJS-ng through `rquickjs`).
+//!
+//! **Thread.** Each session that runs a statement owns one [`Engine`]: an OS thread with an
+//! 8 MiB stack that owns the QuickJS runtime and context (neither is `Send`) and takes
+//! requests over a channel. The context persists across statements, so variables a
+//! statement defines are there for the next one; top-level `const`/`let` become `var` of
+//! the same length first ([`rewrite_declarations`]), or running the same statement twice
+//! would fail with "redeclaration". Backend calls (from the shell API) run on the session's
+//! tokio runtime with `Handle::block_on` from this thread.
+//!
+//! **Sandbox.** The context has the standard intrinsics only: no `quickjs-libc` (no `std`,
+//! `os`, `scriptArgs`), no module loader (`import()` rejects), no timers, no network. The
+//! only way out is the frozen, non-writable, non-configurable host object `__dbtui`, whose
+//! plain Rust functions the prelude (`prelude.js`) wraps into the shell API. User code can
+//! replace anything the prelude defines; it cannot get past the Rust functions, which are
+//! where every check (the barrier, from the shell API on) lives.
+//!
+//! **Limits.** [`MEMORY_LIMIT`] of heap and [`STACK_LIMIT`] of QuickJS stack per engine; an
+//! out-of-memory or a stack overflow is an error of the statement and the context stays
+//! usable. Statements are evaluated in sloppy mode, as in mongosh. Every statement runs
+//! under a generation number: the [`Interrupter`] holds the highest interrupted generation,
+//! QuickJS's interrupt handler compares it with the running one (an infinite loop stops
+//! with [`DbError::Cancelled`]), and so do the conversions every 1024 values. What a
+//! statement prints is kept up to [`LOG_LIMIT`] bytes.
+//!
+//! **Errors that JavaScript cannot catch.** A host function that must abort the statement
+//! (a cancel seen during a conversion, from the shell API on a refusal) keeps the error in
+//! the engine and throws an `InternalError`, which QuickJS-ng makes uncatchable; every host
+//! function first rethrows a kept error, and a kept error wins over whatever the statement
+//! returned.
+
+pub mod convert;
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::{mpsc, Arc};
+
+use bson::{Bson, Document};
+use rquickjs::context::EvalOptions;
+use rquickjs::function::{Opt, Rest};
+use rquickjs::{Coerced, Context, Ctx, Exception, Function, Object, Runtime, Value};
+use tokio::sync::{oneshot, watch};
+
+use self::convert::{to_bson, ConvertError, Limits};
+use crate::db::mongo::backend::{CursorRequest, DocStream, MongoBackend};
+use crate::db::mongo::barrier::Policy;
+use crate::db::mongo::convert::relaxed_json;
+use crate::db::DbError;
+use crate::i18n::{tr, trf, Msg};
+use crate::mongo::rewrite_declarations;
+
+/// The engine's heap limit (plan decision 14).
+pub const MEMORY_LIMIT: usize = 256 << 20;
+/// The QuickJS stack limit (plan decision 14).
+pub const STACK_LIMIT: usize = 1 << 20;
+/// The most bytes of `print` output kept per statement (plan decision 13).
+pub const LOG_LIMIT: usize = 1 << 20;
+
+/// The stack of the engine thread: room for [`STACK_LIMIT`] of JavaScript plus the
+/// recursion of the bounded conversions.
+const THREAD_STACK: usize = 8 << 20;
+
+/// The shell prelude: a function expression called once with the host object.
+const PRELUDE: &str = include_str!("prelude.js");
+
+/// What an engine needs from its session.
+pub struct EngineConfig {
+    /// Where the shell API's reads go.
+    pub backend: Arc<dyn MongoBackend>,
+    /// What the barrier lets through.
+    pub policy: Policy,
+    /// The database `db` starts on.
+    pub database: String,
+    /// The session's random tag in operation comments.
+    pub tag: String,
+    /// The runtime the backend futures run on (`Handle::block_on` from the engine thread).
+    pub runtime: tokio::runtime::Handle,
+    /// The session's interrupter; the engine checks it, cancel handles hold clones.
+    pub interrupter: Interrupter,
+}
+
+/// The statement's final value (plan decision 23).
+#[allow(clippy::large_enum_variant)] // One per statement, moved once; boxing buys nothing.
+pub enum Final {
+    /// `undefined`: no result.
+    Nothing,
+    /// A cursor, read page by page.
+    Cursor(PendingCursor),
+    /// A document, or an array made only of documents.
+    Docs(Vec<Document>),
+    /// An array with at least one value that is not a document.
+    Values(Vec<Bson>),
+    /// Any other value, `null` included.
+    Scalar(Bson),
+}
+
+/// A cursor the statement ended with: what JS already read and did not consume, then the rest.
+pub struct PendingCursor {
+    /// Documents already fetched and not consumed by the script.
+    pub buffered: Vec<Document>,
+    /// Where the rest comes from.
+    pub source: CursorSource,
+}
+
+/// Where the rest of a [`PendingCursor`] comes from.
+#[allow(clippy::large_enum_variant)] // Same as `CursorRequest` in `backend`.
+pub enum CursorSource {
+    /// The script never read from it: open it with this request.
+    Unopened(CursorRequest),
+    /// Open on the server.
+    Open(Box<dyn DocStream>),
+    /// Nothing is left on the server.
+    Exhausted,
+}
+
+/// What one statement produced: its printed lines, then its result.
+pub struct Evaluated {
+    /// One entry per `print`/`printjson` call, capped at [`LOG_LIMIT`] bytes.
+    pub log: Vec<String>,
+    /// The final value, or why the statement failed.
+    pub result: Result<Final, DbError>,
+}
+
+/// The operation comment of generation `generation` (`dbtui:<tag>:<generation>`).
+pub fn op_comment(tag: &str, generation: u64) -> String {
+    format!("dbtui:{tag}:{generation}")
+}
+
+/// The highest interrupted generation, in a `tokio::sync::watch` (plan decision 15): the
+/// QuickJS interrupt handler reads it, and the `select!` around backend calls waits on it.
+///
+/// Generations start at 1: a fresh interrupter has interrupted none.
+#[derive(Clone)]
+pub struct Interrupter(Arc<watch::Sender<u64>>);
+
+impl Interrupter {
+    /// An interrupter with no generation interrupted.
+    pub fn new() -> Self {
+        Self(Arc::new(watch::Sender::new(0)))
+    }
+
+    /// Interrupts generation `generation` and every older one.
+    pub fn interrupt(&self, generation: u64) {
+        self.0.send_if_modified(|g| {
+            let newer = generation > *g;
+            if newer {
+                *g = generation;
+            }
+            newer
+        });
+    }
+
+    /// Whether generation `generation` was interrupted.
+    pub fn is_interrupted(&self, generation: u64) -> bool {
+        *self.0.borrow() >= generation
+    }
+
+    /// Completes once generation `generation` is interrupted.
+    pub async fn interrupted(&self, generation: u64) {
+        let mut rx = self.0.subscribe();
+        // The sender lives in `self`, so the channel cannot close while this waits.
+        let _ = rx.wait_for(|g| *g >= generation).await;
+    }
+}
+
+impl Default for Interrupter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A request to the engine thread.
+enum Request {
+    Eval {
+        stmt: String,
+        generation: u64,
+        reply: oneshot::Sender<Evaluated>,
+    },
+    SetDatabase(String),
+}
+
+/// A session's JavaScript engine: the handle of its thread.
+///
+/// Dropping it interrupts every generation and closes the channel without joining the
+/// thread (plan decision 17): the thread ends on its own once the running statement stops.
+pub struct Engine {
+    requests: mpsc::Sender<Request>,
+    interrupter: Interrupter,
+}
+
+impl Engine {
+    /// Starts the engine thread (8 MiB stack) with a fresh runtime and context.
+    pub fn start(cfg: EngineConfig) -> Result<Engine, DbError> {
+        let interrupter = cfg.interrupter.clone();
+        let (requests, rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("dbtui-js".into())
+            .stack_size(THREAD_STACK)
+            .spawn(move || match Worker::new(cfg) {
+                Ok(worker) => {
+                    let _ = ready_tx.send(Ok(()));
+                    worker.run(rx);
+                }
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                }
+            })
+            .map_err(|e| engine_lost(&e.to_string()))?;
+        ready_rx
+            .recv()
+            .map_err(|_| engine_lost("the engine thread stopped while starting"))??;
+        Ok(Engine {
+            requests,
+            interrupter,
+        })
+    }
+
+    /// Runs one statement of the script (already split) in the persistent context.
+    ///
+    /// `generation` identifies the statement for [`Interrupter::interrupt`]. A lost reply
+    /// (the engine thread panicked) is [`DbError::ConnectionLost`].
+    pub async fn eval(&self, stmt: &str, generation: u64) -> Evaluated {
+        let (reply, rx) = oneshot::channel();
+        let sent = self.requests.send(Request::Eval {
+            stmt: stmt.to_string(),
+            generation,
+            reply,
+        });
+        let lost = || Evaluated {
+            log: Vec::new(),
+            result: Err(engine_lost("the JavaScript engine stopped")),
+        };
+        if sent.is_err() {
+            return lost();
+        }
+        rx.await.unwrap_or_else(|_| lost())
+    }
+
+    /// Makes `db` point at another database (`use`).
+    pub fn set_database(&self, db: &str) {
+        let _ = self.requests.send(Request::SetDatabase(db.to_string()));
+    }
+
+    /// A handle that interrupts generation `generation` and every older one.
+    pub fn interrupter(&self) -> Interrupter {
+        self.interrupter.clone()
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.interrupter.interrupt(u64::MAX);
+    }
+}
+
+fn engine_lost(why: &str) -> DbError {
+    DbError::ConnectionLost(why.to_string())
+}
+
+/// What a statement printed so far.
+#[derive(Default)]
+struct Log {
+    lines: Vec<String>,
+    bytes: usize,
+    cut: bool,
+}
+
+impl Log {
+    /// Adds a line; past [`LOG_LIMIT`] keeps what fits and ends with one cut line.
+    fn push(&mut self, mut line: String) {
+        if self.cut {
+            return;
+        }
+        let room = LOG_LIMIT - self.bytes;
+        if line.len() <= room {
+            self.bytes += line.len();
+            self.lines.push(line);
+            return;
+        }
+        line.truncate(line.floor_char_boundary(room));
+        if !line.is_empty() {
+            self.bytes += line.len();
+            self.lines.push(line);
+        }
+        self.lines.push(tr(Msg::MongoOutputCut).to_string());
+        self.cut = true;
+    }
+}
+
+/// The engine state host functions share. No borrow of it is held while JavaScript runs
+/// (a conversion can run getters, which can call host functions again).
+struct Shared {
+    interrupter: Interrupter,
+    /// The running statement's generation.
+    generation: Cell<u64>,
+    log: RefCell<Log>,
+    /// The error that aborts the running statement whatever JavaScript does (plan decision 7).
+    kept: RefCell<Option<DbError>>,
+}
+
+impl Shared {
+    /// Rethrows the kept error, if any, as an uncatchable exception.
+    fn rethrow_kept(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+        if self.kept.borrow().is_some() {
+            return Err(Exception::throw_internal(ctx, "aborted"));
+        }
+        Ok(())
+    }
+
+    /// Keeps `err` and throws an uncatchable exception.
+    fn abort(&self, ctx: &Ctx<'_>, err: DbError) -> rquickjs::Error {
+        self.kept.borrow_mut().get_or_insert(err);
+        Exception::throw_internal(ctx, "aborted")
+    }
+
+    /// Turns a failed conversion inside a host function into the exception to throw: a
+    /// `TypeError` for a value error, an abort for a cancel.
+    fn throw(&self, ctx: &Ctx<'_>, err: ConvertError) -> rquickjs::Error {
+        match err {
+            ConvertError::Js(e) => e,
+            ConvertError::Cancelled => self.abort(ctx, DbError::Cancelled),
+            other => Exception::throw_type(ctx, &other.message().unwrap_or_default()),
+        }
+    }
+
+    /// Converts `v` to BSON for the running statement; `None` for `undefined`.
+    fn to_bson(&self, ctx: &Ctx<'_>, v: &Value<'_>) -> rquickjs::Result<Option<Bson>> {
+        let mut limits = Limits::new(&self.interrupter, self.generation.get());
+        to_bson(v, &mut limits).map_err(|e| self.throw(ctx, e))
+    }
+
+    /// `print`: the arguments joined by a space; strings as they are, `undefined` as
+    /// `undefined`, the rest in relaxed Extended JSON.
+    fn print<'js>(&self, ctx: &Ctx<'js>, args: &[Value<'js>]) -> rquickjs::Result<()> {
+        self.rethrow_kept(ctx)?;
+        if self.log.borrow().cut {
+            return Ok(());
+        }
+        let mut parts = Vec::with_capacity(args.len());
+        for v in args {
+            if let Some(s) = v.as_string() {
+                parts.push(s.to_string()?);
+                continue;
+            }
+            parts.push(match self.to_bson(ctx, v)? {
+                Some(b) => relaxed_json(&b),
+                None => "undefined".to_string(),
+            });
+        }
+        self.log.borrow_mut().push(parts.join(" "));
+        Ok(())
+    }
+
+    /// `printjson`: one value as indented relaxed Extended JSON.
+    fn printjson<'js>(&self, ctx: &Ctx<'js>, v: &Value<'js>) -> rquickjs::Result<()> {
+        self.rethrow_kept(ctx)?;
+        if self.log.borrow().cut {
+            return Ok(());
+        }
+        let text = match self.to_bson(ctx, v)? {
+            Some(b) => crate::export::pretty_json(&relaxed_json(&b)),
+            None => "undefined".to_string(),
+        };
+        self.log.borrow_mut().push(text);
+        Ok(())
+    }
+}
+
+/// The engine thread's state.
+struct Worker {
+    /// Kept whole: the shell API reads the backend, the policy, the database and the tag.
+    cfg: EngineConfig,
+    shared: Rc<Shared>,
+    // Declared before `_runtime`: the context goes first.
+    context: Context,
+    _runtime: Runtime,
+}
+
+impl Worker {
+    fn new(cfg: EngineConfig) -> Result<Worker, DbError> {
+        let shared = Rc::new(Shared {
+            interrupter: cfg.interrupter.clone(),
+            // Until the first statement only the engine's drop interrupts.
+            generation: Cell::new(u64::MAX),
+            log: RefCell::default(),
+            kept: RefCell::default(),
+        });
+        let failed = |e: rquickjs::Error| engine_lost(&format!("cannot start the engine: {e}"));
+        let runtime = Runtime::new().map_err(failed)?;
+        runtime.set_memory_limit(MEMORY_LIMIT);
+        runtime.set_max_stack_size(STACK_LIMIT);
+        let watch = shared.clone();
+        runtime.set_interrupt_handler(Some(Box::new(move || {
+            watch.interrupter.is_interrupted(watch.generation.get())
+        })));
+        let context = Context::full(&runtime).map_err(failed)?;
+        context.with(|ctx| install(&ctx, &shared)).map_err(failed)?;
+        Ok(Worker {
+            cfg,
+            shared,
+            context,
+            _runtime: runtime,
+        })
+    }
+
+    fn run(mut self, requests: mpsc::Receiver<Request>) {
+        while let Ok(req) = requests.recv() {
+            match req {
+                Request::Eval {
+                    stmt,
+                    generation,
+                    reply,
+                } => {
+                    let out = self.eval(&stmt, generation);
+                    let _ = reply.send(out);
+                }
+                Request::SetDatabase(db) => self.cfg.database = db,
+            }
+        }
+    }
+
+    fn eval(&self, stmt: &str, generation: u64) -> Evaluated {
+        self.shared.generation.set(generation);
+        *self.shared.kept.borrow_mut() = None;
+        *self.shared.log.borrow_mut() = Log::default();
+        let src = rewrite_declarations(stmt);
+        let result = self.context.with(|ctx| self.statement(&ctx, stmt, src));
+        // A kept error wins over the statement's own outcome.
+        let result = match self.shared.kept.borrow_mut().take() {
+            Some(err) => Err(err),
+            None => result,
+        };
+        let log = std::mem::take(&mut *self.shared.log.borrow_mut()).lines;
+        Evaluated { log, result }
+    }
+
+    fn statement<'js>(&self, ctx: &Ctx<'js>, stmt: &str, src: String) -> Result<Final, DbError> {
+        let mut opts = EvalOptions::default();
+        opts.strict = false;
+        let outcome =
+            ctx.eval_with_options::<Value, _>(src, opts)
+                .and_then(|v| match v.as_promise() {
+                    Some(p) => p.finish::<Value>(),
+                    None => Ok(v),
+                });
+        // Read the exception first: a job that throws would replace it.
+        let outcome = outcome.map_err(|e| self.error(ctx, stmt, e));
+        // Reactions the statement queued and did not wait for run now, not in the next one.
+        drain_jobs(ctx);
+        let value = outcome?;
+        if value.is_undefined() {
+            return Ok(Final::Nothing);
+        }
+        let mut limits = Limits::new(&self.shared.interrupter, self.shared.generation.get());
+        match to_bson(&value, &mut limits) {
+            Ok(Some(b)) => Ok(classify(b)),
+            Ok(None) => Ok(Final::Nothing),
+            Err(e) => Err(e
+                .into_db_error()
+                .unwrap_or_else(|e| self.error(ctx, stmt, e))),
+        }
+    }
+
+    /// The statement error of a failed evaluation.
+    fn error<'js>(&self, ctx: &Ctx<'js>, stmt: &str, err: rquickjs::Error) -> DbError {
+        let exception = match err {
+            rquickjs::Error::Exception => Some(ctx.catch()),
+            _ => None,
+        };
+        if self
+            .shared
+            .interrupter
+            .is_interrupted(self.shared.generation.get())
+        {
+            return DbError::Cancelled;
+        }
+        let query = |message: String, position: Option<usize>| DbError::Query { message, position };
+        let Some(value) = exception else {
+            return match err {
+                rquickjs::Error::WouldBlock => query(tr(Msg::MongoPromisePending).into(), None),
+                rquickjs::Error::Allocation => out_of_memory(ctx),
+                other => query(other.to_string(), None),
+            };
+        };
+        let Some(ex) = value.as_exception() else {
+            let text = value
+                .get::<Coerced<String>>()
+                .map(|c| c.0)
+                .unwrap_or_else(|_| value.type_name().to_string());
+            return query(text, None);
+        };
+        let message = ex.message().unwrap_or_default();
+        if value.is_uncatchable_error() && message == "out of memory" {
+            return out_of_memory(ctx);
+        }
+        let name = ex
+            .get::<_, Coerced<String>>("name")
+            .map(|c| c.0)
+            .unwrap_or_else(|_| "Error".into());
+        let text = if message.is_empty() {
+            name
+        } else {
+            format!("{name}: {message}")
+        };
+        let position = ex.stack().and_then(|s| stack_position(stmt, &s));
+        query(text, position)
+    }
+}
+
+/// Defines the host object and runs the prelude.
+fn install<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> rquickjs::Result<()> {
+    let host = Object::new(ctx.clone())?;
+    let s = shared.clone();
+    host.set(
+        "print",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+            s.print(&ctx, &args.0)
+        })?
+        .with_name("print")?,
+    )?;
+    let s = shared.clone();
+    host.set(
+        "printjson",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, v: Opt<Value<'js>>| {
+            let v = v.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+            s.printjson(&ctx, &v)
+        })?
+        .with_name("printjson")?,
+    )?;
+    let prelude: Function = ctx.eval(PRELUDE)?;
+    prelude.call::<_, ()>((host,))
+}
+
+/// Runs every queued job, whatever each one throws.
+fn drain_jobs(ctx: &Ctx<'_>) {
+    while ctx.drain_jobs().is_err() {}
+}
+
+/// The out-of-memory error; collects the garbage the statement left.
+fn out_of_memory(ctx: &Ctx<'_>) -> DbError {
+    ctx.run_gc();
+    DbError::Query {
+        message: trf(Msg::MongoOutOfMemory, &[("mb", &(MEMORY_LIMIT >> 20))]),
+        position: None,
+    }
+}
+
+/// The statement's final value as a result (plan decision 23, by BSON type).
+fn classify(b: Bson) -> Final {
+    match b {
+        Bson::Document(d) => Final::Docs(vec![d]),
+        Bson::Array(items) if items.iter().all(|i| matches!(i, Bson::Document(_))) => Final::Docs(
+            items
+                .into_iter()
+                .filter_map(|i| match i {
+                    Bson::Document(d) => Some(d),
+                    _ => None,
+                })
+                .collect(),
+        ),
+        Bson::Array(items) => Final::Values(items),
+        other => Final::Scalar(other),
+    }
+}
+
+/// The byte offset in `stmt` of the first `eval_script:LINE:COLUMN` of a QuickJS stack
+/// (plan decision 26); lines and columns count from 1, columns in UTF-8 bytes (as
+/// QuickJS-ng counts them).
+fn stack_position(stmt: &str, stack: &str) -> Option<usize> {
+    const MARK: &str = "eval_script:";
+    let at = stack.find(MARK)? + MARK.len();
+    let mut nums = stack[at..]
+        .split(|c: char| !c.is_ascii_digit())
+        .take(2)
+        .map(|n| n.parse::<usize>().ok());
+    let line = nums.next()??;
+    let column = nums.next()??;
+    let line_start = if line <= 1 {
+        0
+    } else {
+        stmt.match_indices('\n').nth(line - 2)?.0 + 1
+    };
+    let rest = &stmt[line_start..];
+    let line_text = &rest[..rest.find('\n').unwrap_or(rest.len())];
+    let offset = line_text.floor_char_boundary(column.saturating_sub(1));
+    Some(line_start + offset)
+}
+
+#[cfg(test)]
+mod test_support {
+    use super::*;
+    use crate::db::testing::{fake_docs_backend, register_fake_docs, FakeDocs};
+
+    /// An engine on an empty fake document server registered at `host`.
+    pub(super) fn engine(host: &str, policy: Policy) -> Engine {
+        register_fake_docs(FakeDocs::new(host));
+        Engine::start(EngineConfig {
+            backend: fake_docs_backend(host).unwrap(),
+            policy,
+            database: "test".into(),
+            tag: "t".into(),
+            runtime: tokio::runtime::Handle::current(),
+            interrupter: Interrupter::new(),
+        })
+        .unwrap()
+    }
+
+    /// The scalar final value of `js`; panics on anything else.
+    pub(super) async fn scalar(e: &Engine, js: &str, generation: u64) -> Bson {
+        match e.eval(js, generation).await.result {
+            Ok(Final::Scalar(b)) => b,
+            Ok(_) => panic!("{js}: not a scalar"),
+            Err(err) => panic!("{js}: {err}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use bson::doc;
+
+    use super::test_support::{engine, scalar};
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn values_and_the_persistent_context() {
+        let e = engine("fake://engine-ctx", Policy::ReadsOnly);
+        assert_eq!(scalar(&e, "1 + 1", 1).await, Bson::Int32(2));
+        assert!(matches!(
+            e.eval("const x = 40", 2).await.result,
+            Ok(Final::Nothing)
+        ));
+        assert_eq!(scalar(&e, "x + 2", 3).await, Bson::Int32(42));
+        // Sloppy mode: an undeclared assignment creates a global.
+        assert_eq!(scalar(&e, "y = 1; y", 4).await, Bson::Int32(1));
+        assert_eq!(scalar(&e, "2 ** 31", 5).await, Bson::Double(2147483648.0));
+        assert_eq!(scalar(&e, "-0", 5).await, Bson::Double(-0.0));
+        assert_eq!(scalar(&e, "'é'", 5).await, Bson::String("é".into()));
+        assert_eq!(scalar(&e, "null", 6).await, Bson::Null);
+        assert_eq!(scalar(&e, "(async () => 7)()", 7).await, Bson::Int32(7));
+        match e.eval("new Promise(() => {})", 8).await.result {
+            Err(DbError::Query { message, .. }) => {
+                assert_eq!(
+                    message,
+                    crate::i18n::tr(crate::i18n::Msg::MongoPromisePending)
+                )
+            }
+            other => panic!("{:?}", other.err()),
+        }
+        assert!(matches!(
+            e.eval("Promise.reject(new Error('no'))", 8).await.result,
+            Err(DbError::Query { .. })
+        ));
+        match e
+            .eval("({b: 1, u: undefined, a: {c: [1, 'x', undefined]}})", 9)
+            .await
+            .result
+        {
+            Ok(Final::Docs(d)) => {
+                assert_eq!(d, vec![doc! {"b": 1, "a": {"c": [1, "x", null]}}])
+            }
+            other => panic!("{:?}", other.err()),
+        }
+        match e.eval("[1, {a: 1}]", 10).await.result {
+            Ok(Final::Values(v)) => {
+                assert_eq!(v, vec![Bson::Int32(1), Bson::Document(doc! {"a": 1})])
+            }
+            other => panic!("{:?}", other.err()),
+        }
+        match e.eval("[{a: 1}, {a: 2}]", 11).await.result {
+            Ok(Final::Docs(d)) => assert_eq!(d, vec![doc! {"a": 1}, doc! {"a": 2}]),
+            other => panic!("{:?}", other.err()),
+        }
+        assert!(matches!(
+            e.eval("undefined", 12).await.result,
+            Ok(Final::Nothing)
+        ));
+        assert!(matches!(
+            e.eval("(function () {})", 13).await.result,
+            Err(DbError::Query { .. })
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rerunning_a_declaration_works() {
+        let e = engine("fake://engine-redecl", Policy::ReadsOnly);
+        for n in 1..=2 {
+            assert!(e.eval("const ids = [1, 2]", n).await.result.is_ok());
+            assert!(e.eval("let k = 1", n).await.result.is_ok());
+        }
+        assert_eq!(scalar(&e, "ids.length + k", 3).await, Bson::Int32(3));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn print_and_printjson_go_to_the_log() {
+        let e = engine("fake://engine-print", Policy::ReadsOnly);
+        let out = e
+            .eval(
+                "print('a', 1, {b: 2, a: 1}); printjson({c: [1]}); console.log(undefined)",
+                1,
+            )
+            .await;
+        assert_eq!(
+            out.log,
+            vec![
+                "a 1 {\"b\":2,\"a\":1}".to_string(),
+                "{\n  \"c\": [\n    1\n  ]\n}".to_string(),
+                "undefined".to_string(),
+            ]
+        );
+        let big = e
+            .eval("for (let i = 0; i < 3000; i++) print('x'.repeat(1000))", 2)
+            .await;
+        assert!(big.log.iter().map(String::len).sum::<usize>() <= LOG_LIMIT + 100);
+        assert_eq!(
+            big.log.last().unwrap(),
+            crate::i18n::tr(crate::i18n::Msg::MongoOutputCut)
+        );
+        // The cap is per statement.
+        assert_eq!(
+            e.eval("print('again')", 3).await.log,
+            vec!["again".to_string()]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_sandbox_has_no_host_access() {
+        let e = engine("fake://engine-sandbox", Policy::ReadsOnly);
+        for name in [
+            "require",
+            "std",
+            "os",
+            "process",
+            "fetch",
+            "XMLHttpRequest",
+            "Deno",
+            "scriptArgs",
+        ] {
+            let js = format!("try {{ typeof {name} }} catch (e) {{ 'undefined' }}");
+            assert_eq!(
+                scalar(&e, &js, 1).await,
+                Bson::String("undefined".into()),
+                "{name}"
+            );
+        }
+        assert!(e.eval("import('x')", 1).await.result.is_err());
+        assert_eq!(
+            scalar(
+                &e,
+                "__dbtui = 1; delete globalThis.__dbtui; typeof __dbtui",
+                2
+            )
+            .await,
+            Bson::String("object".into())
+        );
+        assert_eq!(
+            scalar(&e, "__dbtui.x = 1; __dbtui.x === undefined", 3).await,
+            Bson::Boolean(true)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn infinite_loop_is_interrupted() {
+        let e = engine("fake://engine-loop", Policy::ReadsOnly);
+        for (n, js) in [
+            (1, "try { while (true) {} } catch (e) {}"),
+            (2, "(async () => { for (;;) await null })()"),
+        ] {
+            let stop = e.interrupter();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                stop.interrupt(n)
+            });
+            let out = tokio::time::timeout(Duration::from_secs(5), e.eval(js, n))
+                .await
+                .unwrap();
+            assert_eq!(out.result.err(), Some(DbError::Cancelled), "{js}");
+        }
+        assert_eq!(scalar(&e, "1", 3).await, Bson::Int32(1));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancel_seen_by_a_conversion_cannot_be_caught() {
+        let e = engine("fake://engine-kept", Policy::ReadsOnly);
+        // `fill` is native: the conversion inside `print` is what sees the interrupt.
+        e.interrupter().interrupt(1);
+        let out = e
+            .eval(
+                "const big = new Array(5000).fill(1); try { print(big) } catch (e) {} 'caught'",
+                1,
+            )
+            .await;
+        assert_eq!(out.result.err(), Some(DbError::Cancelled));
+        assert!(out.log.is_empty());
+        assert_eq!(scalar(&e, "big.length", 2).await, Bson::Int32(5000));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_interrupter_tracks_the_highest_generation() {
+        let stop = Interrupter::new();
+        assert!(!stop.is_interrupted(1));
+        stop.interrupt(3);
+        stop.interrupt(2);
+        assert!(stop.is_interrupted(3) && stop.is_interrupted(1) && !stop.is_interrupted(4));
+        let waiting = stop.clone();
+        let waiter = tokio::spawn(async move { waiting.interrupted(5).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished());
+        stop.interrupt(5);
+        tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(op_comment("ab12", 7), "dbtui:ab12:7");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn memory_limit_is_an_error_of_the_statement() {
+        let e = engine("fake://engine-oom", Policy::ReadsOnly);
+        // Inside a function: the memory comes back when the statement ends.
+        let err = e
+            .eval(
+                "(() => { const a = []; while (true) a.push('x'.repeat(1e6)) })()",
+                1,
+            )
+            .await
+            .result
+            .err()
+            .unwrap();
+        assert!(
+            matches!(&err, DbError::Query { message, .. } if message.contains("256")),
+            "{err:?}"
+        );
+        assert_eq!(scalar(&e, "'still here'.length", 2).await, Bson::Int32(10));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cyclic_and_deep_values_are_errors() {
+        let e = engine("fake://engine-deep", Policy::ReadsOnly);
+        for js in [
+            "const a = {}; a.a = a; print(a)",
+            "(() => { let o = {}; for (let i = 0; i < 1e5; i++) o = {o}; return o })()",
+            "print((() => { let v = []; for (let i = 0; i < 1e5; i++) v = [v]; return v })())",
+        ] {
+            assert!(
+                matches!(e.eval(js, 1).await.result, Err(DbError::Query { .. })),
+                "{js}"
+            );
+        }
+        assert!(e.eval("'x'.repeat(17 << 20)", 2).await.result.is_err());
+        assert_eq!(scalar(&e, "1", 3).await, Bson::Int32(1));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn errors_carry_their_position() {
+        let e = engine("fake://engine-pos", Policy::ReadsOnly);
+        let src = "db_x.find(\n  {a: }";
+        match e.eval(src, 1).await.result {
+            Err(DbError::Query {
+                position: Some(p), ..
+            }) => assert_eq!(p, src.find('}').unwrap()),
+            other => panic!("{:?}", other.err()),
+        }
+        // A job that throws after the statement failed does not replace its error.
+        match e
+            .eval("Promise.resolve().then(() => { throw 1 }); nope", 2)
+            .await
+            .result
+        {
+            Err(DbError::Query { message, .. }) => {
+                assert_eq!(message, "ReferenceError: nope is not defined")
+            }
+            other => panic!("{:?}", other.err()),
+        }
+        // Columns count bytes: the `n` after a two-byte character.
+        let src = "'é';  nope";
+        match e.eval(src, 2).await.result {
+            Err(DbError::Query {
+                message,
+                position: Some(p),
+            }) => {
+                assert_eq!(p, src.find('n').unwrap());
+                assert_eq!(message, "ReferenceError: nope is not defined");
+            }
+            other => panic!("{:?}", other.err()),
+        }
+    }
+}

@@ -969,6 +969,18 @@ pub enum Msg {
     MongoClassDestructive,
     /// Operation class: administrative.
     MongoClassAdmin,
+    /// MongoDB shell: the last line of a statement's output once it passed 1 MiB.
+    MongoOutputCut,
+    /// MongoDB shell: the script hit the engine's memory limit (`{mb}`).
+    MongoOutOfMemory,
+    /// MongoDB shell: a value nested deeper than the BSON limit (`{n}`), or cyclic.
+    MongoTooDeep,
+    /// MongoDB shell: a value larger than the BSON document limit (`{mb}`).
+    MongoTooLarge,
+    /// MongoDB shell: the statement ended with a promise that never settles.
+    MongoPromisePending,
+    /// MongoDB shell: a JavaScript value with no BSON form (`{type}`).
+    MongoUnsupportedValue,
     /// SSH resolution line: the agent is used.
     FormSshAgent,
     /// SSH resolution line: this key is used (`{key}`).
@@ -2893,6 +2905,38 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::MongoClassDestructive) => "destrutiva",
         (Locale::En, Msg::MongoClassAdmin) => "administrative",
         (Locale::PtBr, Msg::MongoClassAdmin) => "administrativa",
+        (Locale::En, Msg::MongoOutputCut) => "… output cut at 1 MB",
+        (Locale::PtBr, Msg::MongoOutputCut) => "… saída cortada em 1 MB",
+        (Locale::En, Msg::MongoOutOfMemory) => {
+            "The script used more than {mb} MB of memory and was stopped."
+        }
+        (Locale::PtBr, Msg::MongoOutOfMemory) => {
+            "O script usou mais de {mb} MB de memória e foi parado."
+        }
+        (Locale::En, Msg::MongoTooDeep) => {
+            "The value is nested more than {n} levels deep (or refers to itself)."
+        }
+        (Locale::PtBr, Msg::MongoTooDeep) => {
+            "O valor tem mais de {n} níveis de aninhamento (ou refere a si mesmo)."
+        }
+        (Locale::En, Msg::MongoTooLarge) => {
+            "The value is larger than {mb} MB, MongoDB's document limit."
+        }
+        (Locale::PtBr, Msg::MongoTooLarge) => {
+            "O valor passa de {mb} MB, o limite de documento do MongoDB."
+        }
+        (Locale::En, Msg::MongoPromisePending) => {
+            "The script ended with a promise that never settles."
+        }
+        (Locale::PtBr, Msg::MongoPromisePending) => {
+            "O script terminou com uma promessa que nunca se resolve."
+        }
+        (Locale::En, Msg::MongoUnsupportedValue) => {
+            "A value of type {type} cannot be converted to BSON."
+        }
+        (Locale::PtBr, Msg::MongoUnsupportedValue) => {
+            "Um valor do tipo {type} não pode ser convertido para BSON."
+        }
         (Locale::En | Locale::PtBr, Msg::FormSshAgent) => "agent",
         (Locale::En, Msg::FormSshKeyNamed) => "key {key}",
         (Locale::PtBr, Msg::FormSshKeyNamed) => "chave {key}",
