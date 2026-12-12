@@ -59,6 +59,14 @@
 //! it is up, and never starts one: [`FakeSshServer::establishments`]
 //! counts only the tunnels an interactive connection started.
 //!
+//! A document database has its own fake, the "document mode": [`FakeDocs`] describes
+//! collections of BSON documents, [`register_fake_docs`] registers it by host, and
+//! [`fake_docs_backend`] gives the [`MongoBackend`] the engine and session tests run against.
+//! It answers equality filters, one-key sorts, `skip`, `limit`, inclusion and exclusion
+//! projections and `$match`/`$limit` pipelines; anything else is a
+//! [`DbError::Query`]. [`FakeDocsServer`] records every operation, its comment and the
+//! comments `kill_ops` was asked to kill.
+//!
 //! [`open_session`]: super::open_session
 //! [`driver_for_config`]: super::driver_for_config
 
@@ -67,8 +75,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use async_trait::async_trait;
+use bson::{doc, Bson, Document};
 use tokio::sync::Notify;
 
+use super::mongo::backend::{CursorRequest, DatabaseEntry, DocStream, FindSpec, MongoBackend};
 use super::types::{
     Column, ColumnInfo, DriverKind, ExecSummary, ForeignKey, Product, RowSink, SchemaInfo,
     ServerVersion, SinkMsg, StatementKind, TableColumns, TableDetail, TableInfo, TableType, TxMode,
@@ -1089,6 +1099,477 @@ impl Session for FakeSession {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Fake document server (the "document mode")
+// ---------------------------------------------------------------------------
+
+/// One collection (or view) of a [`FakeDocs`] server.
+#[derive(Clone)]
+struct DocColl {
+    db: String,
+    name: String,
+    docs: Vec<Document>,
+    view: bool,
+}
+
+/// A fake document server (see the module docs). Build it, then
+/// [`register_fake_docs`] it.
+#[derive(Clone)]
+pub struct FakeDocs {
+    host: String,
+    version: String,
+    colls: Vec<DocColl>,
+    hold_reads: bool,
+    deny_list_databases: bool,
+}
+
+impl FakeDocs {
+    /// A server at `host` (by convention `fake://<test-name>`) with no collections, version
+    /// `8.0.4`.
+    pub fn new(host: &str) -> Self {
+        Self {
+            host: host.to_owned(),
+            version: "8.0.4".to_owned(),
+            colls: Vec::new(),
+            hold_reads: false,
+            deny_list_databases: false,
+        }
+    }
+
+    /// The version `server_version` reports.
+    pub fn version(mut self, version: &str) -> Self {
+        self.version = version.to_owned();
+        self
+    }
+
+    /// Adds a collection holding `docs`; collections list in the order they were added.
+    pub fn collection(mut self, db: &str, name: &str, docs: Vec<Document>) -> Self {
+        self.colls.push(DocColl {
+            db: db.to_owned(),
+            name: name.to_owned(),
+            docs,
+            view: false,
+        });
+        self
+    }
+
+    /// Adds an empty view, which `listCollections` reports with type `view`.
+    pub fn view(mut self, db: &str, name: &str) -> Self {
+        self.colls.push(DocColl {
+            db: db.to_owned(),
+            name: name.to_owned(),
+            docs: Vec::new(),
+            view: true,
+        });
+        self
+    }
+
+    /// Makes every `next_batch`, `count_documents` and `distinct` stay pending forever (a
+    /// server operation that runs until it is killed).
+    pub fn hold_reads(mut self) -> Self {
+        self.hold_reads = true;
+        self
+    }
+
+    /// Makes `listDatabases` fail with a permission error.
+    pub fn deny_list_databases(mut self) -> Self {
+        self.deny_list_databases = true;
+        self
+    }
+}
+
+#[derive(Default)]
+struct DocsLog {
+    ops: Vec<String>,
+    comments: Vec<String>,
+    killed: Vec<String>,
+}
+
+struct DocsState {
+    spec: FakeDocs,
+    log: Mutex<DocsLog>,
+}
+
+impl DocsState {
+    /// Records an operation; an empty `comment` records none.
+    fn record(&self, op: String, comment: &str) {
+        let mut log = lock(&self.log);
+        log.ops.push(op);
+        if !comment.is_empty() {
+            log.comments.push(comment.to_owned());
+        }
+    }
+
+    fn docs_of(&self, db: &str, coll: &str) -> Vec<Document> {
+        self.spec
+            .colls
+            .iter()
+            .find(|c| c.db == db && c.name == coll)
+            .map(|c| c.docs.clone())
+            .unwrap_or_default()
+    }
+
+    /// Pends forever when the server holds reads.
+    async fn maybe_hold(&self) {
+        if self.spec.hold_reads {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Observer of a registered [`FakeDocs`] server.
+#[derive(Clone)]
+pub struct FakeDocsServer(Arc<DocsState>);
+
+impl FakeDocsServer {
+    /// Every operation the server ran, in order: `find db.coll`, `aggregate db.coll`
+    /// (`aggregate db` for a database-level one), `count db.coll`, `distinct db.coll`,
+    /// `listIndexes db.coll`, `listCollections db`, `listDatabases`, `command db name`, and
+    /// `close db.coll` when a cursor is dropped.
+    pub fn ops(&self) -> Vec<String> {
+        lock(&self.0.log).ops.clone()
+    }
+
+    /// The comment of each operation that carried one, in order.
+    pub fn comments(&self) -> Vec<String> {
+        lock(&self.0.log).comments.clone()
+    }
+
+    /// The comments `kill_ops` was asked to kill, in order.
+    pub fn killed(&self) -> Vec<String> {
+        lock(&self.0.log).killed.clone()
+    }
+}
+
+fn docs_registry() -> &'static Mutex<HashMap<String, Arc<DocsState>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<String, Arc<DocsState>>>> = OnceLock::new();
+    REGISTRY.get_or_init(Default::default)
+}
+
+/// Registers `docs` under its host (process-global, like [`register_fake`]); a later
+/// registration of the same host replaces it. Returns its observer.
+pub fn register_fake_docs(docs: FakeDocs) -> FakeDocsServer {
+    let state = Arc::new(DocsState {
+        spec: docs,
+        log: Mutex::default(),
+    });
+    lock(docs_registry()).insert(state.spec.host.clone(), state.clone());
+    FakeDocsServer(state)
+}
+
+/// The backend of the document server registered at `host`, if any.
+pub fn fake_docs_backend(host: &str) -> Option<Arc<dyn MongoBackend>> {
+    let state = lock(docs_registry()).get(host)?.clone();
+    Some(Arc::new(FakeDocsBackend(state)))
+}
+
+fn fake_query(message: &str) -> DbError {
+    DbError::Query {
+        message: message.to_owned(),
+        position: None,
+    }
+}
+
+fn as_f64(b: &Bson) -> Option<f64> {
+    match b {
+        Bson::Int32(n) => Some(f64::from(*n)),
+        Bson::Int64(n) => Some(*n as f64),
+        Bson::Double(n) => Some(*n),
+        _ => None,
+    }
+}
+
+/// Equality as the server sees it: numbers compare by value across types.
+fn bson_eq(a: &Bson, b: &Bson) -> bool {
+    match (as_f64(a), as_f64(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+fn matches_filter(doc: &Document, filter: &Document) -> bool {
+    filter
+        .iter()
+        .all(|(k, want)| doc.get(k).is_some_and(|have| bson_eq(have, want)))
+}
+
+fn sort_cmp(a: Option<&Bson>, b: Option<&Bson>) -> std::cmp::Ordering {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    match (a, b) {
+        (None, None) => Equal,
+        (None, Some(_)) => Less,
+        (Some(_), None) => Greater,
+        (Some(x), Some(y)) => match (as_f64(x), as_f64(y)) {
+            (Some(p), Some(q)) => p.partial_cmp(&q).unwrap_or(Equal),
+            _ => match (x, y) {
+                (Bson::String(p), Bson::String(q)) => p.cmp(q),
+                _ => Equal,
+            },
+        },
+    }
+}
+
+fn truthy(b: &Bson) -> bool {
+    as_f64(b).map_or(!matches!(b, Bson::Boolean(false) | Bson::Null), |n| {
+        n != 0.0
+    })
+}
+
+fn project(doc: Document, projection: &Document) -> Document {
+    let id_kept = projection.get("_id").is_none_or(truthy);
+    let others: Vec<_> = projection.iter().filter(|(k, _)| *k != "_id").collect();
+    let inclusion = others.iter().any(|(_, v)| truthy(v));
+    let mut out = Document::new();
+    for (k, v) in doc {
+        let keep = if k == "_id" {
+            id_kept
+        } else if inclusion {
+            others.iter().any(|(pk, pv)| *pk == &k && truthy(pv))
+        } else {
+            !others.iter().any(|(pk, _)| *pk == &k)
+        };
+        if keep {
+            out.insert(k, v);
+        }
+    }
+    out
+}
+
+fn run_find(mut docs: Vec<Document>, spec: &FindSpec) -> Vec<Document> {
+    docs.retain(|d| matches_filter(d, &spec.filter));
+    if let Some((key, dir)) = spec.sort.as_ref().and_then(|s| s.iter().next()) {
+        let desc = as_f64(dir).is_some_and(|n| n < 0.0);
+        docs.sort_by(|a, b| {
+            let o = sort_cmp(a.get(key), b.get(key));
+            if desc {
+                o.reverse()
+            } else {
+                o
+            }
+        });
+    }
+    let skip = usize::try_from(spec.skip.unwrap_or(0)).unwrap_or(usize::MAX);
+    let mut docs: Vec<Document> = docs.into_iter().skip(skip).collect();
+    if let Some(limit) = spec.limit.filter(|n| *n != 0) {
+        docs.truncate(usize::try_from(limit.unsigned_abs()).unwrap_or(usize::MAX));
+    }
+    match &spec.projection {
+        Some(p) => docs.into_iter().map(|d| project(d, p)).collect(),
+        None => docs,
+    }
+}
+
+fn run_pipeline(mut docs: Vec<Document>, pipeline: &[Document]) -> Result<Vec<Document>, DbError> {
+    for stage in pipeline {
+        let mut it = stage.iter();
+        match (it.next(), it.next()) {
+            (Some((name, Bson::Document(f))), None) if name == "$match" => {
+                docs.retain(|d| matches_filter(d, f));
+            }
+            (Some((name, n)), None) if name == "$limit" => {
+                let n = as_f64(n).unwrap_or(0.0).max(0.0) as usize;
+                docs.truncate(n);
+            }
+            _ => return Err(fake_query("fake: unsupported stage")),
+        }
+    }
+    Ok(docs)
+}
+
+struct FakeDocsBackend(Arc<DocsState>);
+
+#[async_trait]
+impl MongoBackend for FakeDocsBackend {
+    async fn server_version(&self) -> Result<String, DbError> {
+        Ok(self.0.spec.version.clone())
+    }
+
+    async fn list_databases(&self, comment: &str) -> Result<Vec<DatabaseEntry>, DbError> {
+        self.0.record("listDatabases".into(), comment);
+        if self.0.spec.deny_list_databases {
+            return Err(fake_query(
+                "not authorized on admin to execute command { listDatabases: 1 }",
+            ));
+        }
+        let mut out: Vec<DatabaseEntry> = Vec::new();
+        for c in &self.0.spec.colls {
+            match out.iter_mut().find(|e| e.name == c.db) {
+                Some(e) => e.empty &= c.docs.is_empty(),
+                None => out.push(DatabaseEntry {
+                    name: c.db.clone(),
+                    size_on_disk: 8192,
+                    empty: c.docs.is_empty(),
+                }),
+            }
+        }
+        Ok(out)
+    }
+
+    async fn list_collections(&self, db: &str, comment: &str) -> Result<Vec<Document>, DbError> {
+        self.0.record(format!("listCollections {db}"), comment);
+        Ok(self
+            .0
+            .spec
+            .colls
+            .iter()
+            .filter(|c| c.db == db)
+            .map(|c| {
+                doc! {
+                    "name": c.name.clone(),
+                    "type": if c.view { "view" } else { "collection" },
+                    "options": {},
+                }
+            })
+            .collect())
+    }
+
+    async fn open_cursor(
+        &self,
+        req: &CursorRequest,
+        comment: &str,
+    ) -> Result<Box<dyn DocStream>, DbError> {
+        let (op, ns, docs) = match req {
+            CursorRequest::Find { db, coll, spec } => (
+                format!("find {db}.{coll}"),
+                format!("{db}.{coll}"),
+                run_find(self.0.docs_of(db, coll), spec),
+            ),
+            CursorRequest::Aggregate {
+                db, coll, pipeline, ..
+            } => {
+                let (ns, docs) = match coll {
+                    Some(c) => (format!("{db}.{c}"), self.0.docs_of(db, c)),
+                    None => (db.clone(), Vec::new()),
+                };
+                self.0.record(format!("aggregate {ns}"), comment);
+                let docs = run_pipeline(docs, pipeline)?;
+                return Ok(Box::new(FakeDocStream::new(&self.0, ns, docs)));
+            }
+        };
+        self.0.record(op, comment);
+        Ok(Box::new(FakeDocStream::new(&self.0, ns, docs)))
+    }
+
+    async fn count_documents(
+        &self,
+        db: &str,
+        coll: &str,
+        filter: Document,
+        skip: Option<u64>,
+        limit: Option<u64>,
+        comment: &str,
+    ) -> Result<u64, DbError> {
+        self.0.record(format!("count {db}.{coll}"), comment);
+        self.0.maybe_hold().await;
+        let spec = FindSpec {
+            filter,
+            skip,
+            limit: limit.map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
+            ..Default::default()
+        };
+        Ok(run_find(self.0.docs_of(db, coll), &spec).len() as u64)
+    }
+
+    async fn estimated_count(&self, db: &str, coll: &str, comment: &str) -> Result<u64, DbError> {
+        self.0.record(format!("count {db}.{coll}"), comment);
+        Ok(self.0.docs_of(db, coll).len() as u64)
+    }
+
+    async fn distinct(
+        &self,
+        db: &str,
+        coll: &str,
+        key: &str,
+        filter: Document,
+        comment: &str,
+    ) -> Result<Vec<Bson>, DbError> {
+        self.0.record(format!("distinct {db}.{coll}"), comment);
+        self.0.maybe_hold().await;
+        let mut out: Vec<Bson> = Vec::new();
+        for d in self.0.docs_of(db, coll) {
+            if !matches_filter(&d, &filter) {
+                continue;
+            }
+            if let Some(v) = d.get(key) {
+                if !out.iter().any(|o| bson_eq(o, v)) {
+                    out.push(v.clone());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn list_indexes(
+        &self,
+        db: &str,
+        coll: &str,
+        comment: &str,
+    ) -> Result<Vec<Document>, DbError> {
+        self.0.record(format!("listIndexes {db}.{coll}"), comment);
+        Ok(vec![doc! {"v": 2, "key": {"_id": 1}, "name": "_id_"}])
+    }
+
+    async fn run_command(&self, db: &str, cmd: Document) -> Result<Document, DbError> {
+        let name = cmd.keys().next().cloned().unwrap_or_default();
+        let comment = cmd.get_str("comment").unwrap_or_default().to_owned();
+        self.0.record(format!("command {db} {name}"), &comment);
+        let target = cmd.get_str(&name).unwrap_or_default().to_owned();
+        match name.as_str() {
+            // `ok` is an Int32 here: the plan wants `runCommand({ping: 1}).ok` to round-trip so.
+            "ping" => Ok(doc! {"ok": 1}),
+            "buildInfo" => Ok(doc! {"version": self.0.spec.version.clone(), "ok": 1.0}),
+            "hello" => Ok(doc! {"isWritablePrimary": true, "maxWireVersion": 25, "ok": 1.0}),
+            "dbStats" => {
+                let colls = self.0.spec.colls.iter().filter(|c| c.db == db);
+                let (n, objects) = colls.fold((0, 0), |(n, o), c| (n + 1, o + c.docs.len() as i64));
+                Ok(doc! {"db": db, "collections": n, "objects": objects, "ok": 1.0})
+            }
+            "collStats" => Ok(doc! {
+                "ns": format!("{db}.{target}"),
+                "count": self.0.docs_of(db, &target).len() as i64,
+                "ok": 1.0,
+            }),
+            _ => Err(fake_query("fake: unsupported command")),
+        }
+    }
+
+    async fn kill_ops(&self, comment: &str) -> Result<usize, DbError> {
+        lock(&self.0.log).killed.push(comment.to_owned());
+        Ok(0)
+    }
+}
+
+/// A cursor over documents computed when it opened; dropping it records `close <ns>`.
+struct FakeDocStream {
+    state: Arc<DocsState>,
+    ns: String,
+    docs: std::vec::IntoIter<Document>,
+}
+
+impl FakeDocStream {
+    fn new(state: &Arc<DocsState>, ns: String, docs: Vec<Document>) -> Self {
+        Self {
+            state: state.clone(),
+            ns,
+            docs: docs.into_iter(),
+        }
+    }
+}
+
+#[async_trait]
+impl DocStream for FakeDocStream {
+    async fn next_batch(&mut self, max: usize) -> Result<Vec<Document>, DbError> {
+        self.state.maybe_hold().await;
+        Ok(self.docs.by_ref().take(max).collect())
+    }
+}
+
+impl Drop for FakeDocStream {
+    fn drop(&mut self) {
+        self.state.record(format!("close {}", self.ns), "");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1180,5 +1661,135 @@ mod tests {
         let mut mysql = conn(host, PasswordMode::None);
         mysql.kind = DriverKind::Mysql;
         assert!(fake_driver(&mysql).is_none(), "keyed by kind too");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fake_docs_find_filters_sorts_and_pages() {
+        let server = register_fake_docs(
+            FakeDocs::new("fake://docs-find").collection(
+                "loja",
+                "p",
+                (1..=5)
+                    .map(|n| doc! {"_id": n, "par": n % 2 == 0})
+                    .collect(),
+            ),
+        );
+        let b = fake_docs_backend("fake://docs-find").unwrap();
+        let spec = FindSpec {
+            filter: doc! {"par": false},
+            sort: Some(doc! {"_id": -1}),
+            skip: Some(1),
+            limit: Some(5),
+            ..Default::default()
+        };
+        let req = CursorRequest::Find {
+            db: "loja".into(),
+            coll: "p".into(),
+            spec,
+        };
+        let mut cur = b.open_cursor(&req, "dbtui:t:1").await.unwrap();
+        assert_eq!(
+            cur.next_batch(1).await.unwrap(),
+            vec![doc! {"_id": 3, "par": false}]
+        );
+        assert_eq!(
+            cur.next_batch(10).await.unwrap(),
+            vec![doc! {"_id": 1, "par": false}]
+        );
+        assert!(cur.next_batch(10).await.unwrap().is_empty());
+        drop(cur);
+        assert_eq!(server.ops(), ["find loja.p", "close loja.p"]);
+        assert_eq!(server.comments(), ["dbtui:t:1"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fake_docs_counts_lists_and_kills() {
+        let server = register_fake_docs(
+            FakeDocs::new("fake://docs-misc")
+                .collection(
+                    "loja",
+                    "a",
+                    vec![doc! {"k": 1}, doc! {"k": 1}, doc! {"k": 2}],
+                )
+                .view("loja", "v"),
+        );
+        let b = fake_docs_backend("fake://docs-misc").unwrap();
+        assert_eq!(
+            b.count_documents("loja", "a", doc! {"k": 1}, None, None, "c")
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            b.distinct("loja", "a", "k", doc! {}, "c").await.unwrap(),
+            vec![Bson::Int32(1), Bson::Int32(2)]
+        );
+        let names: Vec<_> = b
+            .list_collections("loja", "c")
+            .await
+            .unwrap()
+            .iter()
+            .map(|d| d.get_str("name").unwrap().to_string())
+            .collect();
+        assert_eq!(names, ["a", "v"]);
+        assert_eq!(b.list_databases("c").await.unwrap()[0].name, "loja");
+        assert_eq!(b.kill_ops("dbtui:t:9").await.unwrap(), 0);
+        assert_eq!(server.killed(), ["dbtui:t:9"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fake_docs_pipeline_projection_commands_and_denials() {
+        let server = register_fake_docs(
+            FakeDocs::new("fake://docs-pipe")
+                .version("7.0.1")
+                .collection(
+                    "d",
+                    "c",
+                    (1..=4)
+                        .map(|n| doc! {"_id": n, "x": n * 10, "y": "z"})
+                        .collect(),
+                )
+                .deny_list_databases(),
+        );
+        let b = fake_docs_backend("fake://docs-pipe").unwrap();
+        assert_eq!(b.server_version().await.unwrap(), "7.0.1");
+        let agg = CursorRequest::Aggregate {
+            db: "d".into(),
+            coll: Some("c".into()),
+            pipeline: vec![doc! {"$match": {"y": "z"}}, doc! {"$limit": 2}],
+            batch_size: None,
+            max_time_ms: None,
+            hint: None,
+        };
+        let mut cur = b.open_cursor(&agg, "k").await.unwrap();
+        assert_eq!(cur.next_batch(10).await.unwrap().len(), 2);
+        let bad = CursorRequest::Aggregate {
+            db: "d".into(),
+            coll: Some("c".into()),
+            pipeline: vec![doc! {"$group": {"_id": 1}}],
+            batch_size: None,
+            max_time_ms: None,
+            hint: None,
+        };
+        let err = b.open_cursor(&bad, "k").await.err().unwrap();
+        assert!(err.to_string().contains("fake: unsupported stage"), "{err}");
+        let spec = FindSpec {
+            projection: Some(doc! {"x": 1, "_id": 0}),
+            limit: Some(1),
+            ..Default::default()
+        };
+        let find = CursorRequest::Find {
+            db: "d".into(),
+            coll: "c".into(),
+            spec,
+        };
+        let mut cur = b.open_cursor(&find, "k").await.unwrap();
+        assert_eq!(cur.next_batch(10).await.unwrap(), vec![doc! {"x": 10}]);
+        let ping = b.run_command("d", doc! {"ping": 1}).await.unwrap();
+        assert_eq!(ping.get("ok"), Some(&Bson::Int32(1)));
+        assert!(b.run_command("d", doc! {"drop": "c"}).await.is_err());
+        assert!(b.list_databases("k").await.is_err());
+        assert!(server.ops().contains(&"command d ping".to_string()));
+        assert!(server.ops().contains(&"listDatabases".to_string()));
     }
 }
