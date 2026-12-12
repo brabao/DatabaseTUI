@@ -44,7 +44,8 @@ antes da execução, commit `ae6856a`).
 | 1. lexer de JavaScript | concluída, revisão limpa | `7de29b2`, `05c296e` |
 | 2. statements e comandos do shell | concluída, revisão limpa | `e3bec5b` |
 | 3. `DriverKind::Mongodb`, `[connection.mongo]`, `Language::MongoShell` | concluída, revisão limpa | `b9f2e41`, `758fb5c` |
-| 4–20 | pendentes | — |
+| 4. URI do MongoDB | concluída, revisão limpa | `e8c0cb7` |
+| 5–20 | pendentes | — |
 
 Decisões tomadas na execução:
 
@@ -77,6 +78,14 @@ Itens menores deixados para a revisão final da etapa 2a:
   o comentário depois de `;` vai para o statement seguinte de forma inconsistente;
   `use ""` é aceito (recusar aqui ou na sessão); o reexport `crate::mongo::parse` tem um
   nome genérico demais; quebra de linha irregular num doc comment de `split.rs`.
+- URI (Task 4): `mongodb+srv://` com porta ou com vários hosts é aceito (a porta some na
+  string do driver; a especificação do MongoDB recusa os dois); `tls`/`ssl` repetidos ou
+  com valor inválido ficam com o último; `authMechanism=` vazio gera mensagem com espaço
+  duplo; `mongodb://:senha@h` guarda a senha com usuário vazio (decisão 21: sem
+  autenticação); `tr` chamado pelo caminho completo; as mensagens `FormUri*` ficaram no
+  meio do grupo SSH do `i18n`; faltam testes de `@` não codificado na senha, usuário vazio,
+  `[::1` e `h:`; os nomes antigos `sslClientCertificateKey*` não estão entre as opções
+  recusadas.
 
 ## Fork do driver
 
