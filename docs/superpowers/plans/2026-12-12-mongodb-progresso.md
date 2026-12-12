@@ -47,7 +47,8 @@ antes da execução, commit `ae6856a`).
 | 4. URI do MongoDB | concluída, revisão limpa | `e8c0cb7` |
 | 5. BSON → `Value` e colunas | concluída, uma rodada de correção, revisão limpa | `072109e`, `e701c3d` |
 | 6. barreira (classes de operação) | concluída, revisão limpa | `471957d` |
-| 7–20 | pendentes | — |
+| 7. saída de texto do statement (`Log`) | concluída, revisão limpa | `ba46db0` |
+| 8–20 | pendentes | — |
 
 Decisões tomadas na execução:
 
@@ -112,6 +113,9 @@ plano é corrigido na execução, sem reescrever o arquivo do plano):
 
 Avisos para as próximas tasks:
 
+- O teto de 1 MiB do `Log` por statement (com a linha de corte) fica no motor (Tasks 9 e
+  11): o worker e o app repassam as entradas sem limite.
+
 - `lang::classify` responde `Select` para todo statement Mongo, menos `use`: serve só como
   dica de paginação (spec §7.5) e nunca como sinal de "seguro". A única garantia é a
   barreira por operação (Tasks 6 e 11).
@@ -144,6 +148,9 @@ Itens menores deixados para a revisão final da etapa 2a:
   não é documento num item `deleteMany`/`updateMany` conta como `Write`, não `Destructive`,
   contra o doc comment. Outros: `OpClass::Read.localized()` devolve `"read"` fixo;
   `command_class` clona os estágios; o teste da mensagem não distingue as duas políticas.
+- `Log` (Task 7): o "tira o log, troca o resultado, devolve o log" aparece em
+  `app/exec.rs` e em `result.rs`; o teste da aba com log não tem o caso negativo; falta uma
+  linha `///` em branco no doc novo de `Session::execute`.
 
 ## Fork do driver
 
