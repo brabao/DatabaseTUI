@@ -3214,6 +3214,7 @@ mod tests {
                 tls_ca: Some("/etc/ca.pem".into()),
                 ssh: None,
                 docker: None,
+                mongo: None,
             },
         }
     }
@@ -3562,6 +3563,7 @@ mod tests {
                 tls_ca: None,
                 ssh: None,
                 docker: None,
+                mongo: None,
             }
         );
         assert_eq!(password.as_ref().map(Secret::expose), Some("s3cret"));

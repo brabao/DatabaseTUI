@@ -892,6 +892,7 @@ mod tests {
                     tls_ca: None,
                     ssh: None,
                     docker: None,
+                    mongo: None,
                 },
             },
             database: None,

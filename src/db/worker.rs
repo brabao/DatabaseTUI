@@ -759,11 +759,12 @@ impl Emitter {
 
 /// The language of the server a session talks to.
 fn language_of(product: Product) -> Language {
-    Language::Sql(match product {
-        Product::Sqlite => Dialect::Sqlite,
-        Product::Postgres => Dialect::Postgres,
-        Product::Mysql | Product::Mariadb => Dialect::Mysql,
-    })
+    match product {
+        Product::Sqlite => Language::Sql(Dialect::Sqlite),
+        Product::Postgres => Language::Sql(Dialect::Postgres),
+        Product::Mysql | Product::Mariadb => Language::Sql(Dialect::Mysql),
+        Product::Mongodb => Language::MongoShell,
+    }
 }
 
 async fn run_worker(
@@ -2614,6 +2615,7 @@ mod tests {
                 tls_ca: None,
                 ssh: None,
                 docker: None,
+                mongo: None,
             },
         };
         let secrets =

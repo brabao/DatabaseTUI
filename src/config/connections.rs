@@ -231,7 +231,7 @@ pub enum ConnectionParams {
         /// Path to the database file.
         path: PathBuf,
     },
-    /// A network server (PostgreSQL, MySQL, MariaDB).
+    /// A network server (PostgreSQL, MySQL, MariaDB, MongoDB).
     Network {
         /// Server host name or address.
         host: String,
@@ -259,7 +259,27 @@ pub enum ConnectionParams {
         /// up again at each connect, `host` and `port` being the fallback.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         docker: Option<DockerLink>,
+        /// MongoDB options (`[connection.mongo]`); `None` for the SQL engines.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mongo: Option<MongoParams>,
     },
+}
+
+/// MongoDB options of a network connection: the `[connection.mongo]` table.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MongoParams {
+    /// `mongodb+srv://`: hosts come from DNS SRV/TXT records and the port is ignored.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub srv: bool,
+    /// The database the user is defined in (`authSource`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_source: Option<String>,
+    /// The replica set name (`replicaSet`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replica_set: Option<String>,
+    /// The rest of the URI's query string, without credentials.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub options: String,
 }
 
 /// The container of a Docker-linked connection: the `[connection.docker]`
@@ -631,6 +651,7 @@ user = "me"
                 tls_ca: None,
                 ssh: None,
                 docker: None,
+                mongo: None,
             },
         }
     }
@@ -648,6 +669,7 @@ user = "me"
             tls_ca: Some("/x/ca.pem".into()),
             ssh: None,
             docker: None,
+            mongo: None,
         };
         let file = File {
             connection: vec![c.clone()],
@@ -1038,6 +1060,65 @@ container = "legado-mysql"
         assert_eq!(s[0].name, None);
         assert_eq!(s[0].members, vec![0, 1]);
         assert!(sections(&[]).is_empty());
+    }
+
+    #[test]
+    fn mongo_subtable_round_trips() {
+        let toml = r#"
+[[connection]]
+id = "c1"
+name = "Atlas produção"
+kind = "mongodb"
+host = "cluster0.abcde.mongodb.net"
+port = 27017
+user = "app"
+database = "loja"
+password = "keyring"
+tls = "verify-full"
+
+[connection.mongo]
+srv = true
+auth_source = "admin"
+replica_set = "atlas-xyz"
+options = "retryWrites=true&w=majority"
+"#;
+        let file: File = toml::from_str(toml).unwrap();
+        let c = &file.connection[0];
+        assert_eq!(c.kind, DriverKind::Mongodb);
+        let ConnectionParams::Network { mongo: Some(m), .. } = &c.params else {
+            panic!("{c:?}")
+        };
+        assert_eq!(
+            m,
+            &MongoParams {
+                srv: true,
+                auth_source: Some("admin".into()),
+                replica_set: Some("atlas-xyz".into()),
+                options: "retryWrites=true&w=majority".into(),
+            }
+        );
+        let back = toml::to_string(&file).unwrap();
+        assert!(
+            back.contains("[connection.mongo]") && back.contains("srv = true"),
+            "{back}"
+        );
+        assert_eq!(
+            toml::from_str::<File>(&back).unwrap().connection,
+            file.connection
+        );
+    }
+
+    #[test]
+    fn sql_connections_have_no_mongo_table() {
+        let file: File = toml::from_str(
+            "[[connection]]\nid = \"p\"\nname = \"pg\"\nkind = \"postgres\"\nhost = \"h\"\nport = 5432\nuser = \"u\"\npassword = \"none\"\n",
+        )
+        .unwrap();
+        let ConnectionParams::Network { mongo, .. } = &file.connection[0].params else {
+            panic!()
+        };
+        assert_eq!(mongo, &None);
+        assert!(!toml::to_string(&file).unwrap().contains("mongo"));
     }
 
     #[test]

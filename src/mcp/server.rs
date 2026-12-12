@@ -23,7 +23,7 @@ use crate::cli::exec::{history_entry, load_store, record, resolve_secret};
 use crate::config::connections::{group_key, ConnectionConfig};
 use crate::headless::password;
 use crate::headless::run::{self, QueryOutcome};
-use crate::headless::target::{check_group, find_saved, Target};
+use crate::headless::target::{check_group, find_saved, mongodb_unsupported, Target};
 use crate::headless::{CliError, ErrorCode};
 use crate::lang::Language;
 use crate::output::RunSource;
@@ -244,8 +244,11 @@ impl Server {
     ) -> Result<Json, CliError> {
         let target = self.target(v, conn)?;
         let kind = target.cfg.kind;
-        // Irrefutable on purpose: a non-SQL language needs its own path here (spec §7.8/§7.10).
-        let Language::Sql(dialect) = Language::for_kind(kind);
+        // The access rules read SQL: no other language runs here yet.
+        let dialect = match Language::for_kind(kind) {
+            Language::Sql(d) => d,
+            Language::MongoShell => return Err(mongodb_unsupported()),
+        };
         let plan = plan(&sql, dialect, target.cfg.production, execute, &self.policy)?;
         let at = Timestamp::now();
         let started = Instant::now();

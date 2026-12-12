@@ -44,5 +44,13 @@ mod tests {
                 }
             );
         }
+        assert_eq!(
+            Mongodb.caps(),
+            Caps {
+                database_level: false,
+                file_based: false,
+                default_port: Some(27017)
+            }
+        );
     }
 }

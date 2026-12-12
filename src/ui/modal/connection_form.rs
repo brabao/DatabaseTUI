@@ -450,6 +450,7 @@ impl ConnectionFormState {
                 tls_ca,
                 ssh,
                 docker: _,
+                mongo: _,
             } => {
                 if let Some(link) = c.docker() {
                     f.docker_link = Some(link.clone());
@@ -779,6 +780,7 @@ impl ConnectionFormState {
                     self.ssh_params()?
                 },
                 docker: self.docker_link.clone(),
+                mongo: None,
             }
         };
         let config = ConnectionConfig {

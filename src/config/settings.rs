@@ -207,13 +207,15 @@ impl Default for ParameterSettings {
 }
 
 impl ParameterSettings {
-    /// The formats that ask for a value on a connection of kind `kind`.
+    /// The formats that ask for a value on a connection of kind `kind`;
+    /// none on MongoDB, whose shell has no SQL parameters.
     pub fn formats_for(&self, kind: DriverKind) -> &[ParamFormat] {
         match kind {
             DriverKind::Postgres => self.postgres.as_ref(),
             DriverKind::Mysql => self.mysql.as_ref(),
             DriverKind::Mariadb => self.mariadb.as_ref(),
             DriverKind::Sqlite => self.sqlite.as_ref(),
+            DriverKind::Mongodb => return &[],
         }
         .unwrap_or(&self.formats)
     }

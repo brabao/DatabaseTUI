@@ -22,6 +22,8 @@ pub use token::{Token, TokenKind};
 pub enum Language {
     /// SQL in a given dialect.
     Sql(Dialect),
+    /// The JavaScript of the MongoDB shell (mongosh style).
+    MongoShell,
 }
 
 impl Language {
@@ -30,13 +32,19 @@ impl Language {
 
     /// Returns the language spoken by a driver kind.
     pub fn for_kind(k: DriverKind) -> Language {
-        Language::Sql(Dialect::for_kind(k))
+        match k {
+            DriverKind::Sqlite | DriverKind::Postgres | DriverKind::Mysql | DriverKind::Mariadb => {
+                Language::Sql(Dialect::for_kind(k))
+            }
+            DriverKind::Mongodb => Language::MongoShell,
+        }
     }
 
     /// Returns the SQL dialect, or `None` when the language is not SQL.
     pub fn sql_dialect(self) -> Option<Dialect> {
         match self {
             Language::Sql(d) => Some(d),
+            Language::MongoShell => None,
         }
     }
 }
@@ -54,6 +62,8 @@ pub fn language_for(cfg: Option<&ConnectionConfig>) -> Language {
 pub enum LexState {
     /// The state of the SQL lexer.
     Sql(crate::sql::LexState),
+    /// The state of the MongoDB shell's JavaScript lexer.
+    Mongo(crate::mongo::LexState),
 }
 
 impl Default for LexState {
@@ -67,6 +77,7 @@ impl LexState {
     pub fn is_normal(&self) -> bool {
         match self {
             LexState::Sql(s) => *s == crate::sql::LexState::Normal,
+            LexState::Mongo(s) => s.is_normal(),
         }
     }
 
@@ -74,6 +85,7 @@ impl LexState {
     pub fn initial(lang: Language) -> LexState {
         match lang {
             Language::Sql(_) => LexState::default(),
+            Language::MongoShell => LexState::Mongo(crate::mongo::LexState::default()),
         }
     }
 }
@@ -82,17 +94,24 @@ impl LexState {
 pub fn tokenize(src: &str, lang: Language) -> Vec<Token> {
     match lang {
         Language::Sql(d) => crate::sql::tokenize(src, d),
+        Language::MongoShell => crate::mongo::tokenize(src),
     }
 }
 
 /// Splits `src` into tokens starting from `state`, and returns the state the
-/// lexer is in at the end of it.
+/// lexer is in at the end of it. A `state` of another language's lexer
+/// counts as the start of a text.
 pub fn tokenize_from(src: &str, lang: Language, state: LexState) -> (Vec<Token>, LexState) {
     match (lang, state) {
         (Language::Sql(d), LexState::Sql(s)) => {
             let (toks, end) = crate::sql::tokenize_from(src, d, s);
             (toks, LexState::Sql(end))
         }
+        (Language::MongoShell, LexState::Mongo(s)) => {
+            let (toks, end) = crate::mongo::tokenize_from(src, s);
+            (toks, LexState::Mongo(end))
+        }
+        (lang, _) => tokenize_from(src, lang, LexState::initial(lang)),
     }
 }
 
@@ -100,6 +119,7 @@ pub fn tokenize_from(src: &str, lang: Language, state: LexState) -> (Vec<Token>,
 pub fn split_statements(src: &str, lang: Language) -> Vec<Range<usize>> {
     match lang {
         Language::Sql(d) => crate::sql::split_statements(src, d),
+        Language::MongoShell => crate::mongo::split_statements(src),
     }
 }
 
@@ -107,6 +127,7 @@ pub fn split_statements(src: &str, lang: Language) -> Vec<Range<usize>> {
 pub fn statement_at(src: &str, offset: usize, lang: Language) -> Option<Range<usize>> {
     match lang {
         Language::Sql(d) => crate::sql::statement_at(src, offset, d),
+        Language::MongoShell => crate::mongo::statement_at(src, offset),
     }
 }
 
@@ -114,6 +135,7 @@ pub fn statement_at(src: &str, offset: usize, lang: Language) -> Option<Range<us
 pub fn classify(sql: &str, lang: Language) -> StatementKind {
     match lang {
         Language::Sql(d) => crate::sql::classify(sql, d),
+        Language::MongoShell => crate::mongo::classify(sql),
     }
 }
 
@@ -154,6 +176,24 @@ mod tests {
             );
         }
         assert_eq!(Language::GENERIC.sql_dialect(), Some(Dialect::Generic));
+    }
+
+    #[test]
+    fn mongodb_speaks_the_shell() {
+        let l = Language::for_kind(DriverKind::Mongodb);
+        assert_eq!(l, Language::MongoShell);
+        assert_eq!(l.sql_dialect(), None);
+        let src = "db.a\n  .find()\ndb.b.find()";
+        assert_eq!(
+            split_statements(src, l),
+            crate::mongo::split_statements(src)
+        );
+        assert_eq!(statement_at(src, 3, l), crate::mongo::statement_at(src, 3));
+        assert_eq!(tokenize(src, l), crate::mongo::tokenize(src));
+        assert_eq!(classify("use x", l), StatementKind::Other);
+        assert!(LexState::initial(l).is_normal());
+        let (_, s) = tokenize_from("/* a", l, LexState::initial(l));
+        assert!(!s.is_normal());
     }
 
     #[test]

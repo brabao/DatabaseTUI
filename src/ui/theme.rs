@@ -388,6 +388,7 @@ pub fn engine_color(kind: crate::db::types::DriverKind) -> Option<Color> {
         crate::db::types::DriverKind::Mysql => Color::Rgb(0x5d, 0x87, 0xa1),
         crate::db::types::DriverKind::Mariadb => Color::Rgb(0xc4, 0x9a, 0x6c),
         crate::db::types::DriverKind::Sqlite => Color::Rgb(0x5b, 0xb6, 0xe8),
+        crate::db::types::DriverKind::Mongodb => Color::Rgb(0x4f, 0xaa, 0x41),
     })
 }
 

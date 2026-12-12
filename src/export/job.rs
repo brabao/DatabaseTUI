@@ -36,7 +36,6 @@ use crate::db::worker::panic_message;
 use crate::db::{open_session, ConnectContext, DbError, Session};
 use crate::i18n::{tr, trf, Msg};
 use crate::lang::{classify, tokenize, Language, TokenKind};
-use crate::sql::Dialect;
 
 use super::{ExportOptions, Exporter, Format};
 
@@ -63,8 +62,13 @@ const WRITE_WORDS: [&str; 5] = ["INSERT", "UPDATE", "DELETE", "REPLACE", "MERGE"
 /// `INSERT`, `UPDATE`, `DELETE`, `REPLACE` or `MERGE` (strings, comments and
 /// quoted identifiers do not count). Conservative: a CTE calling the
 /// `replace()` function is refused too.
-pub fn is_rerunnable(sql: &str, dialect: Dialect) -> bool {
-    let lang = Language::Sql(dialect);
+///
+/// A MongoDB shell statement never runs again: it may read variables of its
+/// tab's JavaScript context, which the export's session does not have.
+pub fn is_rerunnable(sql: &str, lang: Language) -> bool {
+    if lang == Language::MongoShell {
+        return false;
+    }
     if classify(sql, lang) != StatementKind::Select {
         return false;
     }
@@ -644,6 +648,7 @@ mod tests {
     use crate::db::testing::{register_fake, FakeBehaviour, FakeConnect, FakeExec};
     use crate::db::types::DriverKind;
     use crate::export::to_string;
+    use crate::sql::Dialect;
     use sqlx::sqlite::SqliteConnectOptions;
     use sqlx::{ConnectOptions, Connection};
     use std::path::Path;
@@ -691,6 +696,7 @@ mod tests {
                 tls_ca: None,
                 ssh: None,
                 docker: None,
+                mongo: None,
             },
         }
     }
@@ -808,7 +814,7 @@ mod tests {
 
     #[test]
     fn rerunnable_only_for_queries_that_write_nothing() {
-        let d = Dialect::Sqlite;
+        let d = Language::Sql(Dialect::Sqlite);
         assert!(is_rerunnable("select x from n", d));
         assert!(is_rerunnable("select 'delete'", d));
         assert!(is_rerunnable("with x as (select 1) select * from x", d));
@@ -824,9 +830,15 @@ mod tests {
         ));
         assert!(!is_rerunnable(
             "with m as (merge into t using s on true) select 1",
-            Dialect::Postgres
+            Language::Sql(Dialect::Postgres)
         ));
         assert!(!is_rerunnable("create table t(a)", d));
+    }
+
+    #[test]
+    fn mongo_statements_never_run_again() {
+        assert!(!is_rerunnable("db.orders.find()", Language::MongoShell));
+        assert!(!is_rerunnable("select x from n", Language::MongoShell));
     }
 
     #[test]

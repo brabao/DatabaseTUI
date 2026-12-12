@@ -104,6 +104,8 @@ impl Tracker {
             Product::Mysql | Product::Mariadb => Dialect::Mysql,
             Product::Postgres => Dialect::Postgres,
             Product::Sqlite => Dialect::Sqlite,
+            // No MongoDB session keeps a tracker: its transactions are not SQL.
+            Product::Mongodb => Dialect::Generic,
         }
     }
 

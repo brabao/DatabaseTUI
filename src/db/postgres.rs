@@ -1508,6 +1508,7 @@ mod tests {
                     tls_ca: None,
                     ssh: None,
                     docker: None,
+                    mongo: None,
                 },
             },
             database: database.map(str::to_owned),

@@ -138,8 +138,11 @@ async fn dispatch(
         } => {
             let sql = read_sql(&sql)?;
             let (target, ctx) = prepare(&store, peers, &conn)?;
-            // Irrefutable on purpose: a non-SQL language needs its own path here (spec §7.8/§7.10).
-            let Language::Sql(dialect) = Language::for_kind(target.cfg.kind);
+            // The access rules read SQL: no other language runs here yet.
+            let dialect = match Language::for_kind(target.cfg.kind) {
+                Language::Sql(d) => d,
+                Language::MongoShell => return Err(target::mongodb_unsupported()),
+            };
             let plan = access::decide(
                 &sql,
                 dialect,
@@ -466,6 +469,7 @@ mod tests {
                 tls_ca: None,
                 ssh: None,
                 docker: None,
+                mongo: None,
             },
         }
     }

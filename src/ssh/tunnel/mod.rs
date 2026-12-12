@@ -1048,6 +1048,7 @@ mod tests {
                     secrets: PasswordMode::Ask,
                 }),
                 docker: None,
+                mongo: None,
             },
         }
     }

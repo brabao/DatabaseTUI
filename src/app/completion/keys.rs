@@ -588,9 +588,12 @@ impl App {
     /// statements as the whole text would, unless taking it out changes
     /// how the text after it lexes (it held half of a quote or comment),
     /// when the statement may be cut where the buffer's segment ends.
+    /// `None` in a language other than SQL: the completion reads SQL only.
     fn analyze_at(&mut self, tab_id: u64) -> Option<Analyzed> {
         let lang = self.language_of(tab_id);
-        let Language::Sql(dialect) = lang;
+        let Language::Sql(dialect) = lang else {
+            return None;
+        };
         let tab = self.tabs.get_mut(tab_id)?;
         tab.sync_tokens(lang);
         let buf = &tab.buffer;
@@ -873,7 +876,8 @@ impl App {
     /// in first: its lines after the first take the indentation of the line
     /// it starts on, and `\t` the tab's indent unit. With vim, the insert's
     /// recording pauses until the snippet ends (see
-    /// [`App::end_snippet`]). `false` when no such snippet exists.
+    /// [`App::end_snippet`]). `false` when no such snippet exists, and in a
+    /// language other than SQL, which has no snippets.
     fn expand_snippet(
         &mut self,
         tab_id: u64,
@@ -881,7 +885,9 @@ impl App {
         cursor: usize,
         prefix: &str,
     ) -> bool {
-        let Language::Sql(dialect) = self.language_of(tab_id);
+        let Language::Sql(dialect) = self.language_of(tab_id) else {
+            return false;
+        };
         let Some(body) = self.snippets.get(prefix, dialect).map(|s| s.body.clone()) else {
             return false;
         };

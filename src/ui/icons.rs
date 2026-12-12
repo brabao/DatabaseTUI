@@ -281,6 +281,7 @@ fn emoji(icon: Icon) -> Option<&'static str> {
         Icon::Engine(DriverKind::Mysql) => "🐬",
         Icon::Engine(DriverKind::Mariadb) => "🦭",
         Icon::Engine(DriverKind::Sqlite) => "🪶",
+        Icon::Engine(DriverKind::Mongodb) => "🍃",
         Icon::Docker => "🐳",
         _ => return None,
     })
@@ -349,6 +350,7 @@ fn nerd(icon: Icon) -> &'static str {
         Icon::Engine(DriverKind::Mysql) => "\u{e704}",
         Icon::Engine(DriverKind::Mariadb) => "\u{e828}",
         Icon::Engine(DriverKind::Sqlite) => "\u{e7c4}",
+        Icon::Engine(DriverKind::Mongodb) => "\u{e7a4}",
         Icon::Docker => "\u{f0868}",
         Icon::Manual => "\u{f03eb}",
     }
@@ -445,6 +447,7 @@ mod tests {
             Icon::Engine(DriverKind::Sqlite),
             Icon::Engine(DriverKind::Mysql),
             Icon::Engine(DriverKind::Mariadb),
+            Icon::Engine(DriverKind::Mongodb),
         ]) {
             assert_eq!(glyph(IconSet::Emoji, icon).unwrap().width(), 2, "{icon:?}");
             assert_eq!(glyph(IconSet::Nerd, icon).unwrap().width(), 1, "{icon:?}");

@@ -164,6 +164,7 @@ fn tunnel_stages_come_before_connected() {
                 secrets: PasswordMode::Ask,
             }),
             docker: None,
+            mongo: None,
         },
     };
     let (tx, rx) = mpsc::channel();
@@ -2273,6 +2274,7 @@ fn fake_cfg(kind: DriverKind, host: &str) -> ConnectionConfig {
             tls_ca: None,
             ssh: None,
             docker: None,
+            mongo: None,
         },
     }
 }

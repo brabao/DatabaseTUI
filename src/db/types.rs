@@ -19,6 +19,8 @@ pub enum DriverKind {
     Mysql,
     /// MariaDB.
     Mariadb,
+    /// MongoDB.
+    Mongodb,
 }
 
 impl DriverKind {
@@ -40,6 +42,11 @@ impl DriverKind {
                 file_based: false,
                 default_port: Some(3306),
             },
+            DriverKind::Mongodb => Caps {
+                database_level: false,
+                file_based: false,
+                default_port: Some(27017),
+            },
         }
     }
 
@@ -50,6 +57,7 @@ impl DriverKind {
             DriverKind::Postgres => Product::Postgres,
             DriverKind::Mysql => Product::Mysql,
             DriverKind::Mariadb => Product::Mariadb,
+            DriverKind::Mongodb => Product::Mongodb,
         }
     }
 }
@@ -347,6 +355,8 @@ pub enum Product {
     Mysql,
     /// MariaDB.
     Mariadb,
+    /// MongoDB.
+    Mongodb,
 }
 
 impl Product {
@@ -357,6 +367,7 @@ impl Product {
             Product::Postgres => "PostgreSQL",
             Product::Mysql => "MySQL",
             Product::Mariadb => "MariaDB",
+            Product::Mongodb => "MongoDB",
         }
     }
 
@@ -368,6 +379,7 @@ impl Product {
             Product::Postgres => Some((13, 0, 0)),
             Product::Mysql => Some((8, 0, 0)),
             Product::Mariadb => Some((10, 6, 0)),
+            Product::Mongodb => Some((6, 0, 0)),
         }
     }
 }
@@ -467,6 +479,17 @@ mod tests {
         assert!(!maria.differs_from(DriverKind::Mariadb));
         let pg = ServerVersion::new(Product::Postgres, "18.1".into());
         assert!(!pg.differs_from(DriverKind::Postgres));
+    }
+
+    #[test]
+    fn mongodb_product() {
+        assert_eq!(DriverKind::Mongodb.product(), Product::Mongodb);
+        assert_eq!(Product::Mongodb.name(), "MongoDB");
+        assert_eq!(Product::Mongodb.minimum(), Some((6, 0, 0)));
+        assert_eq!(
+            serde_json::to_string(&DriverKind::Mongodb).unwrap(),
+            "\"mongodb\""
+        );
     }
 
     #[test]

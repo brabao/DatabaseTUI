@@ -213,8 +213,16 @@ impl App {
         let (Some(cfg), Some(mode)) = (self.ai_connection(tab_id), mode) else {
             return call.answer(self, tab_id, Answer::failed(CallNote::NoConnection));
         };
-        // Irrefutable on purpose: a non-SQL language needs its own path here (spec §7.8/§7.10).
-        let Language::Sql(dialect) = language_for(Some(&cfg));
+        // The guard reads SQL only: the agent runs nothing in another
+        // language (spec §7.8/§7.10).
+        let dialect = match language_for(Some(&cfg)) {
+            Language::Sql(d) => d,
+            Language::MongoShell => {
+                let err = DbError::Unsupported("the AI agent on MongoDB");
+                let note = CallNote::Db(err.localized());
+                return call.answer(self, tab_id, Answer::failed(note));
+            }
+        };
         let kind = match guard::check(&sql, dialect, mode, cfg.production) {
             Err(r) => return call.answer(self, tab_id, Answer::refused(CallNote::Rejected(r))),
             Ok(Verdict::Run) => return self.ai_exec_sql(tab_id, call, sql, false),

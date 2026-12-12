@@ -35,12 +35,15 @@ pub enum Dialect {
 }
 
 impl Dialect {
-    /// Returns the dialect matching a driver kind.
+    /// Returns the dialect matching a driver kind. MongoDB has no SQL
+    /// dialect; [`Language::for_kind`](crate::lang::Language::for_kind)
+    /// gives it the shell, and it gets [`Dialect::Generic`] here.
     pub fn for_kind(k: DriverKind) -> Dialect {
         match k {
             DriverKind::Sqlite => Dialect::Sqlite,
             DriverKind::Postgres => Dialect::Postgres,
             DriverKind::Mysql | DriverKind::Mariadb => Dialect::Mysql,
+            DriverKind::Mongodb => Dialect::Generic,
         }
     }
 }

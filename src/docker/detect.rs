@@ -118,6 +118,12 @@ fn creds(c: &Container, kind: DriverKind) -> Creds {
                 database: first(c, dbs).map(|(v, k)| (v.to_string(), Some(k))),
             }
         }
+        // No credentials yet: an empty user connects without authentication.
+        DriverKind::Mongodb => Creds {
+            user: (String::new(), None),
+            password: None,
+            database: None,
+        },
     }
 }
 

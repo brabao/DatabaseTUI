@@ -90,11 +90,20 @@ fn format_range(
     exporter.finish().ok().map(CappedWriter::into_string)
 }
 
+/// The dialect `SQL INSERT` is written in for a result in `lang`: that of
+/// its SQL, or generic SQL for MongoDB's documents.
+fn insert_dialect(lang: Language) -> Dialect {
+    match lang {
+        Language::Sql(d) => d,
+        Language::MongoShell => Dialect::Generic,
+    }
+}
+
 impl App {
     /// Result: copies the selected cell (its full value) or range (in the
     /// current copy format) of the result tab shown.
     pub(super) fn copy_selection(&mut self) {
-        let dialect = self.active_dialect();
+        let dialect = insert_dialect(self.active_language());
         // Over the OSC 52 budget the copy cannot reach the terminal anyway:
         // stop formatting as soon as it is exceeded. With the system
         // clipboard in use there is no such limit and the whole text is
@@ -203,9 +212,9 @@ impl App {
         }));
     }
 
-    /// Dialect of the connection that produced the result shown, or else
+    /// Language of the connection that produced the result shown, or else
     /// of the active tab's connection.
-    fn active_dialect(&self) -> Dialect {
+    fn active_language(&self) -> Language {
         let tab = self.tabs.active();
         let cfg = tab
             .results
@@ -213,8 +222,7 @@ impl App {
             .and_then(|r| r.connection_id.as_deref())
             .or(tab.connection_id.as_deref())
             .and_then(|id| self.store.get(id));
-        let Language::Sql(dialect) = language_for(cfg);
-        dialect
+        language_for(cfg)
     }
 
     /// The result tab shown, when it holds rows that can be exported.
@@ -230,7 +238,8 @@ impl App {
     /// is offered when the result is not complete and its statement can run
     /// again without writing ([`is_rerunnable`]).
     pub(super) fn open_export(&mut self) {
-        let dialect = self.active_dialect();
+        let lang = self.active_language();
+        let dialect = insert_dialect(lang);
         let Some(tab) = self.exportable() else {
             self.set_status(tr(Msg::NothingToExport), MessageLevel::Warning);
             return;
@@ -243,7 +252,7 @@ impl App {
         let st = ExportFormState::new(
             self.export_format,
             &stem,
-            !tab.rs.complete && is_rerunnable(&tab.sql, dialect),
+            !tab.rs.complete && is_rerunnable(&tab.sql, lang),
             table,
             self.export_headers,
             dialect,

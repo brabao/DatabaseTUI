@@ -650,6 +650,7 @@ impl Driver for FakeDriver {
                 DriverKind::Postgres => "16.4",
                 DriverKind::Mysql => "8.0.40",
                 DriverKind::Mariadb => "11.4.2-MariaDB",
+                DriverKind::Mongodb => "8.0.4",
             };
             ServerVersion::new(self.kind.product(), v.to_owned())
         });
@@ -1099,6 +1100,7 @@ mod tests {
                 tls_ca: None,
                 ssh: None,
                 docker: None,
+                mongo: None,
             },
         }
     }

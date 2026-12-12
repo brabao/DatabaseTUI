@@ -116,6 +116,7 @@ pub fn config(t: &Target) -> ConnectionConfig {
             tls_ca: None,
             ssh: None,
             docker: None,
+            mongo: None,
         },
     }
 }

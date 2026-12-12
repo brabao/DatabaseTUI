@@ -1,4 +1,4 @@
-//! The SQL tokens of a [`Buffer`], cached per line and brought up to date
+//! The tokens of a [`Buffer`], cached per line and brought up to date
 //! incrementally.
 //!
 //! For each line the cache keeps the lexer's state at its start and the
@@ -51,11 +51,14 @@ struct Cut {
     tok: usize,
 }
 
-/// Per-line cache of a buffer's SQL tokens; see the [module](self) docs.
+/// Per-line cache of a buffer's tokens; see the [module](self) docs.
 ///
-/// The line-based statement split done here (a `;` or a blank line ends a
-/// statement, see `Scan` and `Cut`) is SQL's: a language with other
-/// statement boundaries will bring its own split.
+/// The lexing is incremental in every language. The line-based statement
+/// split done here (a `;` or a blank line ends a statement, see `Scan` and
+/// `Cut`) is SQL's: in the MongoDB shell, [`TokenCache::statement_at`] and
+/// [`TokenCache::segments_around`] go through the whole text instead (the
+/// shell's statements end at line breaks too, and "run statement" does not
+/// run on every key).
 #[derive(Debug, Clone, Default)]
 pub struct TokenCache {
     /// The buffer ([`Buffer::instance`]), version and language `lines` were
@@ -174,21 +177,24 @@ impl TokenCache {
     }
 
     /// The statement the cursor at byte `offset` of `buf` belongs to: the
-    /// same as [`statement_at`](crate::sql::statement_at) on the whole
-    /// text, with the language of the last sync. It walks the lines from
-    /// the cursor back to the start of its statement and on to its end, so
-    /// the cost follows the statement (and the blank lines and comments
-    /// between it and the cursor), not the text.
+    /// same as [`statement_at`](crate::lang::statement_at) on the whole
+    /// text, with the language of the last sync. In SQL it walks the lines
+    /// from the cursor back to the start of its statement and on to its
+    /// end, so the cost follows the statement (and the blank lines and
+    /// comments between it and the cursor), not the text; in the MongoDB
+    /// shell it reads the whole text.
     pub fn statement_at(&self, buf: &Buffer, offset: usize) -> Option<Range<usize>> {
         if self.lines.is_empty() {
             return None;
         }
-        // `Scan` and `Cut` split statements the SQL way: a language with other
-        // rules must get its own split here, so this stops compiling then.
+        let offset = offset.min(buf.len_bytes());
+        // `Scan` and `Cut` split statements the SQL way.
         match self.synced {
             Some((_, _, Language::Sql(_))) | None => {}
+            Some((_, _, lang @ Language::MongoShell)) => {
+                return crate::lang::statement_at(&buf.text(), offset, lang);
+            }
         }
-        let offset = offset.min(buf.len_bytes());
         // The statements from the segment of `offset` on that start at or
         // before it: the last one is the answer.
         let from = self.cut_at_or_before(buf, offset);
@@ -227,8 +233,12 @@ impl TokenCache {
     /// the same statements as lexing the whole text does, and so does
     /// taking `span` out of it first, unless that changes how the text
     /// after `span` lexes (`span` holds half of a quote or a comment).
+    ///
+    /// In the MongoDB shell, whose statements this cache does not split,
+    /// the whole text.
     pub fn segments_around(&self, buf: &Buffer, span: Range<usize>) -> Range<usize> {
-        if self.lines.is_empty() {
+        let whole = matches!(self.synced, Some((_, _, Language::MongoShell)));
+        if self.lines.is_empty() || whole {
             return 0..buf.len_bytes();
         }
         let len = buf.len_bytes();
@@ -442,7 +452,7 @@ impl<'a> Scan<'a> {
 mod tests {
     use super::*;
     use crate::editor::Pos;
-    use crate::sql::{statement_at, tokenize, Dialect, LexState as SqlState};
+    use crate::sql::{tokenize, Dialect, LexState as SqlState};
 
     const ALL: [Dialect; 4] = [
         Dialect::Generic,
@@ -476,10 +486,11 @@ mod tests {
         c
     }
 
-    /// The cache agrees with the whole-text lexer and statement finder.
-    fn check(cache: &TokenCache, buf: &Buffer, d: Dialect, rng: &mut Rng, what: &str) {
+    /// The cache agrees with the whole-text lexer and statement finder of
+    /// `lang`.
+    fn check(cache: &TokenCache, buf: &Buffer, lang: Language, rng: &mut Rng, what: &str) {
         let text = buf.text();
-        let whole = tokenize(&text, d);
+        let whole = crate::lang::tokenize(&text, lang);
         let n = buf.line_count();
         assert_eq!(cache.tokens_in_lines(buf, 0..n), whole, "{what}: {text:?}");
         // A window of lines: the whole-text tokens that overlap it, cut
@@ -512,7 +523,7 @@ mod tests {
             let at = rng.below(text.len() + 1);
             assert_eq!(
                 cache.statement_at(buf, at),
-                statement_at(&text, at, d),
+                crate::lang::statement_at(&text, at, lang),
                 "{what}: statement at {at} of {text:?}"
             );
         }
@@ -568,13 +579,26 @@ mod tests {
                          -- x\n\
                          ;select `t`\n";
 
+    /// Openers and closers of the JavaScript tokens that span lines, which
+    /// the MongoDB shell's edits insert besides [`PIECES`].
+    const JS_PIECES: &[&str] = &["${", "}", "`a${", "}`", "//", "/x/", "{", "\\`", "\n`\n"];
+
     #[test]
     fn random_edits_match_full_tokenize() {
-        for (seed, d) in ALL.into_iter().enumerate() {
+        let langs = ALL
+            .map(Language::Sql)
+            .into_iter()
+            .chain([Language::MongoShell]);
+        for (seed, lang) in langs.enumerate() {
             let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ (seed as u64 + 1));
+            let pieces: Vec<&str> = match lang {
+                Language::Sql(_) => PIECES.to_vec(),
+                Language::MongoShell => [PIECES, JS_PIECES].concat(),
+            };
             let mut buf = Buffer::from_text(START);
-            let mut cache = synced(&buf, d);
-            check(&cache, &buf, d, &mut rng, "start");
+            let mut cache = TokenCache::new();
+            cache.sync(&buf, lang);
+            check(&cache, &buf, lang, &mut rng, "start");
             let mut edits = 0;
             while edits < 2000 {
                 // A few edits between syncs, as one key (a group, an undo
@@ -603,12 +627,12 @@ mod tests {
                             // A replacement across lines.
                             let at = rng.below(len);
                             let n = rng.below(40.min(len - at) + 1);
-                            let piece = PIECES[rng.below(PIECES.len())];
+                            let piece = pieces[rng.below(pieces.len())];
                             buf.replace_chars(at, at + n, piece, at);
                         }
                         _ => {
                             let at = rng.below(len + 1);
-                            let piece = PIECES[rng.below(PIECES.len())];
+                            let piece = pieces[rng.below(pieces.len())];
                             buf.replace_chars(at, at, piece, at);
                         }
                     }
@@ -621,8 +645,14 @@ mod tests {
                 if group {
                     buf.end_group();
                 }
-                cache.sync(&buf, Language::Sql(d));
-                check(&cache, &buf, d, &mut rng, &format!("{d:?} edit {edits}"));
+                cache.sync(&buf, lang);
+                check(
+                    &cache,
+                    &buf,
+                    lang,
+                    &mut rng,
+                    &format!("{lang:?} edit {edits}"),
+                );
             }
         }
     }
@@ -634,6 +664,7 @@ mod tests {
         let cache = synced(&buf, Dialect::Generic);
         let sql = |s: &LexState| match s {
             LexState::Sql(s) => s.clone(),
+            LexState::Mongo(_) => panic!("a SQL buffer"),
         };
         let quoted = |s: &LexState| matches!(sql(s), SqlState::Quoted { quote: b'\'', .. });
         assert_eq!(cache.line_start_state(0), Some(&LexState::default()));
@@ -731,6 +762,19 @@ mod tests {
             let got = cache.statement_at(&buf, at).map(|r| &text[r]);
             assert_eq!(got, want, "{text:?} at {marker:?}");
         }
+    }
+
+    #[test]
+    fn mongo_statement_at_uses_the_shell_rules() {
+        let buf = Buffer::from_text("db.a\n  .find()\ndb.b.find()");
+        let mut cache = TokenCache::new();
+        cache.sync(&buf, Language::MongoShell);
+        let text = buf.text();
+        assert_eq!(
+            cache.statement_at(&buf, 5).map(|r| &text[r]),
+            Some("db.a\n  .find()")
+        );
+        assert_eq!(cache.segments_around(&buf, 3..4), 0..text.len());
     }
 
     #[test]
