@@ -18,6 +18,7 @@ use crate::db::worker::{
 use crate::db::DbError;
 use crate::editor::{Buffer, Pos};
 use crate::i18n::{tr, trf, Msg};
+use crate::lang::Language;
 use crate::output::{EntryUpdate, NewEntry, RunSource, RunStatus};
 use crate::result::{GridOutcome, ResultSet};
 use crate::sql::params::{BoundParams, Origin, RunParams};
@@ -74,7 +75,7 @@ fn statements_to_run(
                 .collect(),
         );
     }
-    tab.sync_tokens(dialect);
+    tab.sync_tokens(Language::Sql(dialect));
     let buf = &tab.buffer;
     let cursor = buf.byte_offset(buf.cursor());
     let Some(r) = tab.tokens.statement_at(buf, cursor) else {
@@ -256,7 +257,9 @@ impl App {
             self.set_status(tr(Msg::UnknownConnection), MessageLevel::Error);
             return;
         };
-        let dialect = self.dialect_of(self.tabs.active().id);
+        let dialect = self
+            .sql_dialect_of(self.tabs.active().id)
+            .unwrap_or(Dialect::Generic);
         let part = consent.part.take();
         let mode = self.execution.inside_statement;
         let located = match statements_to_run(self.tabs.active_mut(), dialect, mode, part.as_ref())

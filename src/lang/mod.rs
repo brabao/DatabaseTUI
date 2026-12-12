@@ -10,6 +10,7 @@ pub mod token;
 
 use std::ops::Range;
 
+use crate::config::connections::ConnectionConfig;
 use crate::db::types::{DriverKind, StatementKind};
 use crate::sql::Dialect;
 
@@ -37,6 +38,14 @@ impl Language {
             Language::Sql(d) => Some(d),
         }
     }
+}
+
+/// Returns the language of a connection: that of its driver kind, or
+/// [`Language::GENERIC`] when there is none. It is the single rule every
+/// consumer of a tab's text goes through, so they never disagree about the
+/// language (a disagreement would lex the whole buffer again on every key).
+pub fn language_for(cfg: Option<&ConnectionConfig>) -> Language {
+    cfg.map_or(Language::GENERIC, |c| Language::for_kind(c.kind))
 }
 
 /// Where a lexer stands at the start of a piece of text cut mid-token.
@@ -110,6 +119,28 @@ pub fn classify(sql: &str, lang: Language) -> StatementKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn language_of_is_the_single_source() {
+        use crate::config::connections::{ConnectionParams, TxDefault};
+        let conn = |kind| ConnectionConfig {
+            id: "c".into(),
+            name: "C".into(),
+            group: None,
+            kind,
+            production: false,
+            transactions: TxDefault::Default,
+            ai_notice_accepted: false,
+            params: ConnectionParams::Sqlite {
+                path: "/tmp/x.db".into(),
+            },
+        };
+        assert_eq!(language_for(None), Language::GENERIC);
+        let sqlite = conn(DriverKind::Sqlite);
+        let pg = conn(DriverKind::Postgres);
+        assert_eq!(language_for(Some(&sqlite)), Language::Sql(Dialect::Sqlite));
+        assert_eq!(language_for(Some(&pg)), Language::Sql(Dialect::Postgres));
+    }
 
     #[test]
     fn for_kind_matches_the_sql_dialect() {

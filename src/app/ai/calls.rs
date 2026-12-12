@@ -201,14 +201,14 @@ impl App {
     /// `get_editor_context`: the statement under the cursor (or the
     /// selection) of tab `tab_id` and its last result.
     fn ai_editor_context(&mut self, tab_id: u64) -> String {
-        let dialect = self.dialect_of(tab_id);
+        let lang = self.language_of(tab_id);
         let Some(tab) = self.tabs.get_mut(tab_id) else {
             return tools::format_editor_context(&EditorContext::default());
         };
         let (statement, selection) = match tab.run_selection() {
             Some((sel, _)) => (Some(sel), true),
             None => {
-                tab.sync_tokens(dialect);
+                tab.sync_tokens(lang);
                 let buf = &tab.buffer;
                 let at = tab.tokens.statement_at(buf, buf.byte_offset(buf.cursor()));
                 (at.map(|r| buf.slice_bytes(r)), false)

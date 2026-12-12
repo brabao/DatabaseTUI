@@ -588,9 +588,10 @@ impl App {
     /// how the text after it lexes (it held half of a quote or comment),
     /// when the statement may be cut where the buffer's segment ends.
     fn analyze_at(&mut self, tab_id: u64) -> Option<Analyzed> {
-        let dialect = self.dialect_of(tab_id);
+        let lang = self.language_of(tab_id);
+        let dialect = lang.sql_dialect().unwrap_or(Dialect::Generic);
         let tab = self.tabs.get_mut(tab_id)?;
-        tab.sync_tokens(dialect);
+        tab.sync_tokens(lang);
         let buf = &tab.buffer;
         let cursor = buf.char_index(buf.cursor());
         let (sel_start, sel_end) = match buf.selection() {
@@ -879,7 +880,7 @@ impl App {
         cursor: usize,
         prefix: &str,
     ) -> bool {
-        let dialect = self.dialect_of(tab_id);
+        let dialect = self.sql_dialect_of(tab_id).unwrap_or(Dialect::Generic);
         let Some(body) = self.snippets.get(prefix, dialect).map(|s| s.body.clone()) else {
             return false;
         };
@@ -922,6 +923,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lang::Language;
 
     /// The statement the old code found in the whole text with the
     /// selection taken out, as text, and the cut's offset in it.
@@ -963,7 +965,7 @@ mod tests {
             for text in texts {
                 let buf = Buffer::from_text(text);
                 let mut cache = TokenCache::new();
-                cache.sync(&buf, d);
+                cache.sync(&buf, Language::Sql(d));
                 let cuts: Vec<usize> = (0..=text.len())
                     .filter(|&i| text.is_char_boundary(i))
                     .collect();

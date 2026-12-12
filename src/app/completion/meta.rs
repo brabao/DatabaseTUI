@@ -6,11 +6,12 @@ use std::collections::{BTreeSet, HashSet};
 use super::Trigger;
 use crate::app::dbpanel::Asker;
 use crate::app::App;
-use crate::config::connections::ConnectionParams;
+use crate::config::connections::{ConnectionConfig, ConnectionParams};
 use crate::db::types::{DriverKind, StatementKind, TxMode};
 use crate::db::worker::{MetadataRequest, MetadataResponse, RunKind, TxOp};
 use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
+use crate::lang::{language_for, Language};
 use crate::metadata::{default_database, has_database_level, LoadState, MetaKey};
 use crate::sql::{classify, tokenize, Dialect, TokenKind};
 use crate::ui::statusbar::MessageLevel;
@@ -619,7 +620,7 @@ impl App {
     /// now, or in manual mode once the transaction commits. MySQL and
     /// MariaDB commit DDL implicitly: there it refreshes now in any mode.
     pub(in crate::app) fn after_ddl(&mut self, tab_id: u64) {
-        let implicit_commit = self.tab_dialect(tab_id) == Some(Dialect::Mysql);
+        let implicit_commit = self.sql_dialect_of(tab_id) == Some(Dialect::Mysql);
         let Some(tab) = self.tabs.get_mut(tab_id) else {
             return;
         };
@@ -630,18 +631,31 @@ impl App {
         self.refresh_completion(tab_id);
     }
 
-    /// The SQL dialect of tab `tab_id`'s connection.
-    pub(super) fn tab_dialect(&self, tab_id: u64) -> Option<Dialect> {
+    /// The saved configuration of tab `tab_id`'s connection, if it has one
+    /// that is still saved.
+    fn tab_config(&self, tab_id: u64) -> Option<&ConnectionConfig> {
         let conn = self.tabs.get(tab_id)?.connection_id.as_deref()?;
-        Some(Dialect::for_kind(self.store.get(conn)?.kind))
+        self.store.get(conn)
     }
 
-    /// The dialect the tab's text is lexed and formatted with: its
-    /// connection's, or [`Dialect::Generic`] without one. Every consumer
-    /// of the tab's token cache goes through this, so they never disagree
-    /// (a disagreement would re-lex the whole file on every key).
-    pub(in crate::app) fn dialect_of(&self, tab_id: u64) -> Dialect {
-        self.tab_dialect(tab_id).unwrap_or(Dialect::Generic)
+    /// The language of tab `tab_id`'s connection.
+    pub(super) fn tab_language(&self, tab_id: u64) -> Option<Language> {
+        self.tab_config(tab_id).map(|c| language_for(Some(c)))
+    }
+
+    /// The language the tab's text is lexed with: its connection's, or
+    /// [`Language::GENERIC`] without one. Every consumer of the tab's token
+    /// cache goes through this, so they never disagree (a disagreement
+    /// would re-lex the whole file on every key).
+    pub(in crate::app) fn language_of(&self, tab_id: u64) -> Language {
+        language_for(self.tab_config(tab_id))
+    }
+
+    /// The SQL dialect of the tab's language, for the features that only
+    /// exist for SQL (formatting, SQL completion, parameters); `None` when
+    /// the tab does not speak SQL.
+    pub(in crate::app) fn sql_dialect_of(&self, tab_id: u64) -> Option<Dialect> {
+        self.language_of(tab_id).sql_dialect()
     }
 
     /// Whether statement `index` of run `run_id` of tab `tab_id` ends the
@@ -653,7 +667,7 @@ impl App {
         run_id: u64,
         index: usize,
     ) -> Option<TxOp> {
-        let dialect = self.tab_dialect(tab_id)?;
+        let dialect = self.tab_language(tab_id)?.sql_dialect()?;
         let tab = self.tabs.get(tab_id)?;
         let run = tab
             .pending

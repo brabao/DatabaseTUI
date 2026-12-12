@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use databasetui::editor::tokens::TokenCache;
 use databasetui::editor::{Buffer, Pos};
+use databasetui::lang::Language;
 use databasetui::sql::{statement_at, tokenize, Dialect};
 
 const LINES: usize = 10_000;
@@ -96,7 +97,7 @@ fn keystroke_in_ten_thousand_lines_under_budget() {
     let mut buf = Buffer::from_text(&text);
     let mut cache = TokenCache::new();
     let start = Instant::now();
-    cache.sync(&buf, dialect);
+    cache.sync(&buf, Language::Sql(dialect));
     let first = start.elapsed();
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
     let mut times = Vec::with_capacity(KEYS);
@@ -112,7 +113,7 @@ fn keystroke_in_ten_thousand_lines_under_budget() {
         }
         let offset = buf.byte_offset(buf.cursor());
         let t = Instant::now();
-        cache.sync(&buf, dialect);
+        cache.sync(&buf, Language::Sql(dialect));
         let found = cache.statement_at(&buf, offset);
         times.push(t.elapsed());
         black_box(found);
@@ -128,7 +129,7 @@ fn keystroke_in_ten_thousand_lines_under_budget() {
             buf.undo();
         }
         let t = Instant::now();
-        cache.sync(&buf, dialect);
+        cache.sync(&buf, Language::Sql(dialect));
         black_box(cache.statement_at(&buf, 0));
         worst = worst.max(t.elapsed());
     }

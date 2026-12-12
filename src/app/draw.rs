@@ -388,12 +388,12 @@ impl App {
         let inner = block.inner(r.editor);
         hits.push(r.editor, Target::Panel(Focus::Editor));
         f.render_widget(block, r.editor);
-        let dialect = self.dialect_of(self.tabs.active().id);
+        let lang = self.language_of(self.tabs.active().id);
         let vim_on = self.keymap == Keymap::Vim;
         let vim_shared = &self.vim;
         let buttons_on = self.buttons_on();
         let tab = self.tabs.active_mut();
-        tab.sync_tokens(dialect);
+        tab.sync_tokens(lang);
         // The vim command line takes the editor's last line while open,
         // the find bar the lines above it.
         let cmdline = tab

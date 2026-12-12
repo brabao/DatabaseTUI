@@ -15,6 +15,7 @@ use crate::editor::editorconfig::EditorSettings;
 use crate::editor::tokens::TokenCache;
 use crate::editor::vim::{Vim, VisualSpan};
 use crate::editor::{Buffer, EditorViewState, FindState, Pos, SnippetSession};
+use crate::lang::Language;
 use crate::output::{NewEntry, RunSource, RunStatus};
 use crate::result::ResultTabs;
 use crate::sql::{classify, Dialect};
@@ -440,10 +441,10 @@ impl EditorTab {
     }
 
     /// Brings [`EditorTab::tokens`] up to date with the buffer, lexed
-    /// under `dialect` (the connection's): cheap when little changed. Call
+    /// under `lang` (the connection's): cheap when little changed. Call
     /// it before drawing the editor and before reading the tokens.
-    pub fn sync_tokens(&mut self, dialect: Dialect) {
-        self.tokens.sync(&self.buffer, dialect);
+    pub fn sync_tokens(&mut self, lang: Language) {
+        self.tokens.sync(&self.buffer, lang);
     }
 
     /// The text F5 runs (before it is split into statements): the visual

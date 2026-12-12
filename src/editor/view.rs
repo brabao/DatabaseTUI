@@ -433,6 +433,7 @@ pub fn scrolled_top(buf: &Buffer, top: usize, rows: usize) -> usize {
 mod tests {
     use super::*;
     use crate::editor::Pos;
+    use crate::lang::Language;
     use crate::sql::Dialect;
     use ratatui::{backend::TestBackend, Terminal};
 
@@ -441,7 +442,7 @@ mod tests {
     /// A token cache synced with `buf`.
     fn synced(buf: &Buffer, d: Dialect) -> TokenCache {
         let mut c = TokenCache::new();
-        c.sync(buf, d);
+        c.sync(buf, Language::Sql(d));
         c
     }
 

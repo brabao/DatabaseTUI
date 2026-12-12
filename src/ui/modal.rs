@@ -317,7 +317,7 @@ const CONFIRM_WIDTH: u16 = 80;
 /// (each run of whitespace, line breaks included, becomes one space), cut
 /// to its first 60 characters, with `…` when cut.
 pub fn statement_start(sql: &str, dialect: Dialect) -> String {
-    let from = crate::sql::tokenize(sql, dialect)
+    let from = crate::lang::tokenize(sql, crate::lang::Language::Sql(dialect))
         .into_iter()
         .find(|t| {
             !matches!(

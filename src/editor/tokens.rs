@@ -17,7 +17,7 @@
 use std::ops::Range;
 
 use super::buffer::{Buffer, Changed};
-use crate::sql::{tokenize_from, Dialect, LexState, Token, TokenKind};
+use crate::lang::{tokenize_from, Language, LexState, Token, TokenKind};
 
 /// One line of the buffer, as the lexer saw it.
 #[derive(Debug, Clone)]
@@ -54,9 +54,9 @@ struct Cut {
 /// Per-line cache of a buffer's SQL tokens; see the [module](self) docs.
 #[derive(Debug, Clone, Default)]
 pub struct TokenCache {
-    /// The buffer ([`Buffer::instance`]), version and dialect `lines` were
+    /// The buffer ([`Buffer::instance`]), version and language `lines` were
     /// lexed for; `None` before the first sync.
-    synced: Option<(u64, u64, Dialect)>,
+    synced: Option<(u64, u64, Language)>,
     /// One entry per line of the buffer at that version.
     lines: Vec<Line>,
     /// How many lines the last sync lexed.
@@ -70,15 +70,15 @@ impl TokenCache {
         Self::default()
     }
 
-    /// Brings the cache up to date with `buf` lexed under `dialect`. A
-    /// different buffer or dialect, or more changes than the buffer
+    /// Brings the cache up to date with `buf` lexed under `lang`. A
+    /// different buffer or language, or more changes than the buffer
     /// remembers, lex everything again.
-    pub fn sync(&mut self, buf: &Buffer, dialect: Dialect) {
+    pub fn sync(&mut self, buf: &Buffer, lang: Language) {
         self.lexed = 0;
         let n = buf.line_count();
         let old_n = self.lines.len();
         let (head, tail) = match self.synced {
-            Some((instance, version, d)) if instance == buf.instance() && d == dialect => {
+            Some((instance, version, l)) if instance == buf.instance() && l == lang => {
                 match buf.changed_since(version) {
                     Changed::Nothing if old_n == n => return,
                     Changed::FromLine(line) => (line, buf.unchanged_tail_since(version)),
@@ -87,7 +87,7 @@ impl TokenCache {
             }
             _ => (0, 0),
         };
-        self.synced = Some((buf.instance(), buf.version(), dialect));
+        self.synced = Some((buf.instance(), buf.version(), lang));
         // Never trust more lines than both texts have (`n` is at least 1).
         let head = head.min(old_n.saturating_sub(1)).min(n - 1);
         let tail = tail
@@ -97,7 +97,7 @@ impl TokenCache {
         let mut state = self
             .lines
             .get(head)
-            .map_or(LexState::Normal, |l| l.start.clone());
+            .map_or_else(|| LexState::initial(lang), |l| l.start.clone());
         let mut fresh = Vec::new();
         let mut stop = old_n;
         let mut text = buf.lines_with_breaks_from(head);
@@ -113,7 +113,7 @@ impl TokenCache {
                 }
             }
             let line = text.next().unwrap_or_default();
-            let (tokens, end) = tokenize_from(&line, dialect, state.clone());
+            let (tokens, end) = tokenize_from(&line, lang, state.clone());
             fresh.push(Line {
                 start: std::mem::replace(&mut state, end),
                 tokens,
@@ -124,7 +124,7 @@ impl TokenCache {
     }
 
     /// The lexer's state at the start of line `line` (as of the last
-    /// sync): [`LexState::Normal`] between tokens, another state when the
+    /// sync): a normal state between tokens, another state when the
     /// line starts inside a string, quoted identifier, comment or dollar
     /// body. `None` past the last line.
     pub fn line_start_state(&self, line: usize) -> Option<&LexState> {
@@ -132,7 +132,7 @@ impl TokenCache {
     }
 
     /// The tokens of lines `lines` of `buf` (as of the last sync), in byte
-    /// offsets of the whole text: the tokens of [`tokenize`](crate::sql::tokenize)
+    /// offsets of the whole text: the tokens of [`tokenize`](crate::lang::tokenize)
     /// on the whole text that overlap those lines, cut at their edges. A
     /// token that spans lines (a string, a comment, a whitespace run with
     /// line breaks) comes whole within them.
@@ -145,9 +145,10 @@ impl TokenCache {
             // A line that starts inside a token goes on with it; one that
             // starts between tokens may go on with a whitespace run.
             let goes_on = i > 0
-                && line.tokens.first().is_some_and(|t| {
-                    line.start != LexState::Normal || t.kind == TokenKind::Whitespace
-                });
+                && line
+                    .tokens
+                    .first()
+                    .is_some_and(|t| !line.start.is_normal() || t.kind == TokenKind::Whitespace);
             for (k, t) in line.tokens.iter().enumerate() {
                 let tok = Token {
                     kind: t.kind,
@@ -170,7 +171,7 @@ impl TokenCache {
 
     /// The statement the cursor at byte `offset` of `buf` belongs to: the
     /// same as [`statement_at`](crate::sql::statement_at) on the whole
-    /// text, with the dialect of the last sync. It walks the lines from
+    /// text, with the language of the last sync. It walks the lines from
     /// the cursor back to the start of its statement and on to its end, so
     /// the cost follows the statement (and the blank lines and comments
     /// between it and the cursor), not the text.
@@ -234,7 +235,7 @@ impl TokenCache {
     fn blank_break(&self, l: usize) -> bool {
         l >= 1
             && l + 1 < self.lines.len()
-            && self.lines[l].start == LexState::Normal
+            && self.lines[l].start.is_normal()
             && self.lines[l]
                 .tokens
                 .iter()
@@ -432,7 +433,7 @@ impl<'a> Scan<'a> {
 mod tests {
     use super::*;
     use crate::editor::Pos;
-    use crate::sql::{statement_at, tokenize};
+    use crate::sql::{statement_at, tokenize, Dialect, LexState as SqlState};
 
     const ALL: [Dialect; 4] = [
         Dialect::Generic,
@@ -462,7 +463,7 @@ mod tests {
 
     fn synced(buf: &Buffer, d: Dialect) -> TokenCache {
         let mut c = TokenCache::new();
-        c.sync(buf, d);
+        c.sync(buf, Language::Sql(d));
         c
     }
 
@@ -611,7 +612,7 @@ mod tests {
                 if group {
                     buf.end_group();
                 }
-                cache.sync(&buf, d);
+                cache.sync(&buf, Language::Sql(d));
                 check(&cache, &buf, d, &mut rng, &format!("{d:?} edit {edits}"));
             }
         }
@@ -622,23 +623,26 @@ mod tests {
         let text = "select 'a\nb\n\nc' as x, /* d\ne */ 1\nfrom t";
         let buf = Buffer::from_text(text);
         let cache = synced(&buf, Dialect::Generic);
-        let quoted = |s: &LexState| matches!(s, LexState::Quoted { quote: b'\'', .. });
-        assert_eq!(cache.line_start_state(0), Some(&LexState::Normal));
+        let sql = |s: &LexState| match s {
+            LexState::Sql(s) => s.clone(),
+        };
+        let quoted = |s: &LexState| matches!(sql(s), SqlState::Quoted { quote: b'\'', .. });
+        assert_eq!(cache.line_start_state(0), Some(&LexState::default()));
         assert!(cache.line_start_state(1).is_some_and(quoted));
         assert!(cache.line_start_state(2).is_some_and(quoted));
         assert!(cache.line_start_state(3).is_some_and(quoted));
         assert!(matches!(
-            cache.line_start_state(4),
-            Some(LexState::BlockComment { .. })
+            cache.line_start_state(4).map(sql),
+            Some(SqlState::BlockComment { .. })
         ));
-        assert_eq!(cache.line_start_state(5), Some(&LexState::Normal));
+        assert_eq!(cache.line_start_state(5), Some(&LexState::default()));
         assert_eq!(cache.line_start_state(6), None, "past the end");
         // A dollar body (PostgreSQL) too.
         let buf = Buffer::from_text("select $$a\nb$$");
         let cache = synced(&buf, Dialect::Postgres);
         assert!(matches!(
-            cache.line_start_state(1),
-            Some(LexState::Dollar { .. })
+            cache.line_start_state(1).map(sql),
+            Some(SqlState::Dollar { .. })
         ));
     }
 
@@ -648,12 +652,12 @@ mod tests {
         let mut cache = synced(&buf, Dialect::Generic);
         let n = buf.line_count();
         for d in [Dialect::Mysql, Dialect::Postgres, Dialect::Sqlite] {
-            cache.sync(&buf, d);
+            cache.sync(&buf, Language::Sql(d));
             assert_eq!(cache.tokens_in_lines(&buf, 0..n), tokenize(&buf.text(), d));
         }
         // Another buffer at the same version is lexed from scratch too.
         let other = Buffer::from_text("'x'");
-        cache.sync(&other, Dialect::Sqlite);
+        cache.sync(&other, Language::Sql(Dialect::Sqlite));
         assert_eq!(
             cache.tokens_in_lines(&other, 0..1),
             tokenize("'x'", Dialect::Sqlite)
@@ -668,25 +672,25 @@ mod tests {
         assert_eq!(cache.lexed, 1001);
         buf.set_cursor(Pos { line: 500, col: 7 });
         buf.insert_str("z");
-        cache.sync(&buf, Dialect::Postgres);
+        cache.sync(&buf, Language::Sql(Dialect::Postgres));
         assert_eq!(cache.lexed, 1, "one line typed in");
         buf.newline();
-        cache.sync(&buf, Dialect::Postgres);
+        cache.sync(&buf, Language::Sql(Dialect::Postgres));
         assert_eq!(cache.lexed, 2, "the line split in two");
         // An open quote turns the rest of the text into a string, and
         // closing it turns it back: both lex to the end.
         buf.set_cursor(Pos { line: 10, col: 0 });
         buf.insert_str("'");
-        cache.sync(&buf, Dialect::Postgres);
+        cache.sync(&buf, Language::Sql(Dialect::Postgres));
         assert_eq!(cache.lexed, buf.line_count() - 10);
         buf.insert_str("'");
-        cache.sync(&buf, Dialect::Postgres);
+        cache.sync(&buf, Language::Sql(Dialect::Postgres));
         assert_eq!(cache.lexed, buf.line_count() - 10);
         // A closed string on one line changes nothing after it.
         buf.insert_str(" 'x'");
-        cache.sync(&buf, Dialect::Postgres);
+        cache.sync(&buf, Language::Sql(Dialect::Postgres));
         assert_eq!(cache.lexed, 1);
-        cache.sync(&buf, Dialect::Postgres);
+        cache.sync(&buf, Language::Sql(Dialect::Postgres));
         assert_eq!(cache.lexed, 0, "nothing changed");
         let n = buf.line_count();
         assert_eq!(

@@ -18,6 +18,7 @@ use crate::export::job::{
 use crate::export::{guess_table, CappedWriter, ExportOptions, Exporter, Format};
 use crate::fuzzy::fold;
 use crate::i18n::{tr, trf, Msg};
+use crate::lang::language_for;
 use crate::result::{
     clamp_range, find_cell_within, pretty_value, FindOutcome, ResultTab, SearchResume,
 };
@@ -203,12 +204,13 @@ impl App {
     /// of the active tab's connection.
     fn active_dialect(&self) -> Dialect {
         let tab = self.tabs.active();
-        tab.results
+        let cfg = tab
+            .results
             .active()
             .and_then(|r| r.connection_id.as_deref())
             .or(tab.connection_id.as_deref())
-            .and_then(|id| self.store.get(id))
-            .map_or(Dialect::Generic, |c| Dialect::for_kind(c.kind))
+            .and_then(|id| self.store.get(id));
+        language_for(cfg).sql_dialect().unwrap_or(Dialect::Generic)
     }
 
     /// The result tab shown, when it holds rows that can be exported.

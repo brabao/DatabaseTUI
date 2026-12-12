@@ -19,6 +19,7 @@ use crate::db::worker::{
 };
 use crate::db::{ConnectContext, DbError};
 use crate::i18n::tr;
+use crate::lang::language_for;
 use crate::output::{NewEntry, RunSource, RunStatus};
 use crate::sql::{classify, Dialect};
 use crate::ui::modal::AiConfirmKind;
@@ -27,6 +28,12 @@ use crate::ui::statusbar::MessageLevel;
 /// How long after cancelling a timed-out statement the agent waits for the
 /// database to give it up before dropping the session.
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
+
+/// The SQL dialect of a connection, or [`Dialect::Generic`] without one (or
+/// when its language is not SQL).
+fn sql_dialect_of_config(cfg: Option<&ConnectionConfig>) -> Dialect {
+    language_for(cfg).sql_dialect().unwrap_or(Dialect::Generic)
+}
 
 /// What the agent's session for `read_only` mode is opened with: the tab's
 /// connection and database ([`SessionSpec::agent`]).
@@ -157,7 +164,7 @@ impl App {
         let cfg = self.store.get(conn_id);
         let kind = match end.kind {
             StatementKind::Other => cfg.map_or(StatementKind::Other, |c| {
-                classify(&run.sql, Dialect::for_kind(c.kind))
+                classify(&run.sql, sql_dialect_of_config(Some(c)))
             }),
             k => k,
         };
@@ -213,7 +220,7 @@ impl App {
         let (Some(cfg), Some(mode)) = (self.ai_connection(tab_id), mode) else {
             return call.answer(self, tab_id, Answer::failed(CallNote::NoConnection));
         };
-        let dialect = Dialect::for_kind(cfg.kind);
+        let dialect = sql_dialect_of_config(Some(&cfg));
         let kind = match guard::check(&sql, dialect, mode, cfg.production) {
             Err(r) => return call.answer(self, tab_id, Answer::refused(CallNote::Rejected(r))),
             Ok(Verdict::Run) => return self.ai_exec_sql(tab_id, call, sql, false),
@@ -465,12 +472,12 @@ impl App {
     /// statement is stopped.
     fn ai_rows(&mut self, tab_id: u64, run_id: u64, rows: Vec<Vec<Value>>, complete: bool) {
         let max_rows = self.ai.settings.agent.max_rows;
-        let dialect = self
+        let cfg = self
             .ai
             .convs
             .get(&tab_id)
-            .and_then(|c| self.store.get(&c.connection_id))
-            .map_or(Dialect::Generic, |c| Dialect::for_kind(c.kind));
+            .and_then(|c| self.store.get(&c.connection_id));
+        let dialect = sql_dialect_of_config(cfg);
         let Some(c) = self.ai.convs.get_mut(&tab_id) else {
             return;
         };
