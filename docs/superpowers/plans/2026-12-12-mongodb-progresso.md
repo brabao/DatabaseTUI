@@ -48,7 +48,8 @@ antes da execução, commit `ae6856a`).
 | 5. BSON → `Value` e colunas | concluída, uma rodada de correção, revisão limpa | `072109e`, `e701c3d` |
 | 6. barreira (classes de operação) | concluída, revisão limpa | `471957d` |
 | 7. saída de texto do statement (`Log`) | concluída, revisão limpa | `ba46db0` |
-| 8–20 | pendentes | — |
+| 8. backend do Mongo e servidor de documentos falso | concluída, revisão limpa | `a9d5d13` |
+| 9–20 | pendentes | — |
 
 Decisões tomadas na execução:
 
@@ -151,6 +152,12 @@ Itens menores deixados para a revisão final da etapa 2a:
 - `Log` (Task 7): o "tira o log, troca o resultado, devolve o log" aparece em
   `app/exec.rs` e em `result.rs`; o teste da aba com log não tem o caso negativo; falta uma
   linha `///` em branco no doc novo de `Session::execute`.
+- Servidor falso (Task 8): filtros com operador (`$gt`), caminho com ponto e `{a: null}`
+  são tratados como igualdade simples em silêncio (um teste com eles passaria com resultado
+  vazio em vez de falhar); a projeção `{_id: 1}` devolve o documento inteiro; `hold_reads`,
+  views em `listCollections`, o comentário de `run_command` e o `close` de cursor de
+  `aggregate` não têm teste; o comentário do `allow(clippy::large_enum_variant)` em
+  `CursorRequest` é fraco.
 
 ## Fork do driver
 
