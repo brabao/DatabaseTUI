@@ -241,6 +241,9 @@ pub enum SinkMsg {
     /// go after the existing ones, and rows sent before have no value for
     /// them.
     MoreColumns(Vec<Column>),
+    /// Text the statement printed (MongoDB `print`, a write's reply); sent
+    /// before `Columns`. SQL sessions never send it.
+    Log(String),
 }
 
 /// Channel used by sessions to stream results; a full channel applies backpressure.

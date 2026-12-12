@@ -207,6 +207,14 @@ pub enum FakeExec {
     /// also lets through a statement that starts later), then answers
     /// like a statement without an answer.
     Gated(Arc<Notify>),
+    /// Sends each of `lines` as a [`SinkMsg::Log`], then continues as
+    /// `then`.
+    LogThen {
+        /// The text sent first, one entry per line.
+        lines: Vec<String>,
+        /// What the statement does after printing.
+        then: Box<FakeExec>,
+    },
     /// A result set whose columns grow while it streams, as a document
     /// database's do: sends [`SinkMsg::Columns`] of `columns`, `rows`,
     /// [`SinkMsg::MoreColumns`] of `more`, then `later` (rows in batches
@@ -782,7 +790,15 @@ impl Session for FakeSession {
             self.tx = TxState::Open;
         }
         let step = self.behaviour.responses.get(&text).cloned();
-        let result = match step.as_ref().map(|s| &s.exec) {
+        // `LogThen` prints its lines and goes on as what it wraps.
+        let mut exec = step.as_ref().map(|s| &s.exec);
+        while let Some(FakeExec::LogThen { lines, then }) = exec {
+            for line in lines {
+                let _ = sink.send(SinkMsg::Log(line.clone())).await;
+            }
+            exec = Some(&**then);
+        }
+        let result = match exec {
             None => {
                 Self::stream(&["sql".into()], &[vec![Value::Text(text.clone())]], &sink).await;
                 match word.as_str() {
@@ -810,6 +826,7 @@ impl Session for FakeSession {
                     && Self::send_rows(later, &sink).await;
                 Ok(Self::summary(StatementKind::Select, None))
             }
+            Some(FakeExec::LogThen { .. }) => unreachable!("peeled above"),
             Some(FakeExec::Affected(n)) => Ok(Self::summary(StatementKind::Other, Some(*n))),
             Some(FakeExec::Ddl) => Ok(Self::summary(StatementKind::Ddl, None)),
             Some(FakeExec::Fail(e)) => Err(e.clone()),

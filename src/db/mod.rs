@@ -322,6 +322,10 @@ pub trait Session: Send {
     /// cancels on its own (with [`Release::DrainOnly`] that would abort the
     /// open transaction; cancelling is the worker's decision, through the
     /// [`CancelHandle`]) and never leaves unread results for the next call.
+    /// A MongoDB session sends [`SinkMsg::Log`](types::SinkMsg::Log) before `Columns`, and when
+    /// the receiver is dropped it stops reading and drops its cursor
+    /// instead of draining it: the protocol keeps no state to drain (plan
+    /// 2a, decision 16).
     ///
     /// # Read-only sessions
     ///

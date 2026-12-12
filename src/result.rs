@@ -42,6 +42,8 @@ pub struct ResultSet {
     pub elapsed: Option<Duration>,
     /// Error message when the statement failed.
     pub error: Option<String>,
+    /// What the statement printed, in order (MongoDB); empty for SQL.
+    pub log: Vec<String>,
     /// Cached display widths, kept up to date by `new`, `push_rows` and
     /// `extend_columns`.
     widths: Vec<u16>,
@@ -455,13 +457,13 @@ impl ResultTabs {
 
     /// Statement `index` ended without a result set. Its tab (holding the
     /// summary) stays only when it is the run's last statement and no other
-    /// tab remains; otherwise it is removed and the last remaining tab
-    /// becomes active.
+    /// tab remains, or when it has log text to show; otherwise it is removed
+    /// and the last remaining tab becomes active.
     pub fn finish_without_rows(&mut self, index: usize, is_last: bool) {
         let Some(i) = self.tabs.iter().rposition(|t| t.index == index) else {
             return;
         };
-        if is_last && self.tabs.len() == 1 {
+        if (is_last && self.tabs.len() == 1) || !self.tabs[i].rs.log.is_empty() {
             return;
         }
         self.tabs.remove(i);
@@ -475,7 +477,10 @@ impl ResultTabs {
             self.start(index, sql.to_string());
         }
         if let Some(t) = self.tabs.last_mut() {
+            // What the statement printed before it failed stays.
+            let log = std::mem::take(&mut t.rs.log);
             t.rs = ResultSet::failed(error, elapsed);
+            t.rs.log = log;
             t.grid = GridState::default();
             t.plan = None;
         }
@@ -1024,6 +1029,23 @@ fn pretty_json(s: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::fuzzy::fold;
+
+    #[test]
+    fn a_tab_with_log_survives_and_keeps_it() {
+        let mut tabs = ResultTabs::default();
+        tabs.start(0, "print(1)".into());
+        tabs.current_mut().unwrap().rs.log.push("1".into());
+        tabs.start(1, "x".into());
+        tabs.finish_without_rows(0, false);
+        assert_eq!(tabs.len(), 2);
+        tabs.current_mut().unwrap().rs.log.push("before".into());
+        tabs.fail(1, "x", "boom".into(), None);
+        let t = tabs.current().unwrap();
+        assert_eq!(
+            (t.rs.error.as_deref(), t.rs.log.clone()),
+            (Some("boom"), vec!["before".to_string()])
+        );
+    }
 
     #[test]
     fn pretty_value_json_and_bytes() {

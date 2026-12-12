@@ -1393,9 +1393,20 @@ fn statement_event(
         SessionEvent::Columns { run_id, columns } => {
             if current(tab, run_id) {
                 if let Some(t) = tab.results.current_mut() {
+                    // Text printed before the columns stays.
+                    let log = std::mem::take(&mut t.rs.log);
                     t.rs = ResultSet::new(columns);
+                    t.rs.log = log;
                     t.grid = Default::default();
                     t.aggregates = Default::default();
+                }
+            }
+            (Vec::new(), None)
+        }
+        SessionEvent::Log { run_id, text } => {
+            if current(tab, run_id) {
+                if let Some(t) = tab.results.current_mut() {
+                    t.rs.log.push(text);
                 }
             }
             (Vec::new(), None)

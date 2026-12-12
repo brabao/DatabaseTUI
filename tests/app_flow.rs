@@ -1297,6 +1297,37 @@ fn late_columns_widen_the_grid_and_warn_in_csv_exports() {
     assert_eq!(text.lines().count(), 601);
 }
 
+/// What a statement prints stays in its result when the columns arrive
+/// after it, and a statement that only prints keeps its tab.
+#[test]
+fn log_survives_the_columns_that_follow_it() {
+    let host = "fake://log_survives_the_columns_that_follow_it";
+    let sql = "find";
+    register_fake(
+        DriverKind::Postgres,
+        FakeBehaviour::new(host).respond(
+            sql,
+            FakeExec::LogThen {
+                lines: vec!["one".into(), "two".into()],
+                then: Box::new(FakeExec::Rows {
+                    columns: vec!["x".into()],
+                    rows: vec![vec![Value::Int(1)]],
+                }),
+            },
+        ),
+    );
+    let mut t = TestApp::with_connections_toml(&fake_toml(host, "none"));
+    t.plain(KeyCode::F(6));
+    t.plain(KeyCode::Enter);
+    t.plain(KeyCode::Enter);
+    t.type_str(sql);
+    t.plain(KeyCode::F(5));
+    t.pump_until("rows", TIMEOUT, |a| TestApp::result_rows(a) >= 1);
+    let rs = TestApp::result(&t.app).unwrap();
+    assert_eq!(rs.log, ["one", "two"]);
+    assert_eq!(rs.rows()[0], [Value::Int(1)]);
+}
+
 #[test]
 fn export_all_uses_the_connection_that_produced_the_result() {
     let t = TestApp::new();

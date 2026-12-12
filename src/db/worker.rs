@@ -424,6 +424,14 @@ pub enum SessionEvent {
         /// The new columns.
         columns: Vec<Column>,
     },
+    /// Text the current statement printed, one entry per print call; sent
+    /// before its `Columns`.
+    Log {
+        /// Run the statement belongs to.
+        run_id: u64,
+        /// The text.
+        text: String,
+    },
     /// A batch of rows of the current statement.
     Rows {
         /// Run the statement belongs to.
@@ -1998,7 +2006,8 @@ impl Statement<'_> {
         }
     }
 
-    /// Takes one sink message: columns go out at once, rows wait in `carry`.
+    /// Takes one sink message: columns and log text go out at once, rows
+    /// wait in `carry`.
     /// Rows still in `carry` when late columns go out were sent before
     /// them, so they get [`Value::Missing`] for the new columns.
     fn accept(&self, msg: SinkMsg, p: &mut Progress) {
@@ -2027,6 +2036,10 @@ impl Statement<'_> {
                     columns,
                 });
             }
+            SinkMsg::Log(text) => self.out.emit(SessionEvent::Log {
+                run_id: self.run_id,
+                text,
+            }),
             SinkMsg::Rows(rows) => p.carry.extend(rows),
         }
     }
@@ -2665,6 +2678,101 @@ mod tests {
                 SessionEvent::Rows {
                     run_id: 1,
                     rows: vec![vec![Value::Int(2), Value::Text("x".into())]],
+                    complete: true,
+                },
+            ]
+        );
+    }
+
+    /// What a statement prints reaches the UI at once, in order, before
+    /// its columns, with the text intact.
+    #[test]
+    fn log_is_forwarded_before_columns() {
+        use crate::config::connections::{ConnectionParams, PasswordMode, TlsMode, TxDefault};
+        use crate::db::testing::{register_fake, FakeBehaviour, FakeExec};
+        use crate::db::types::DriverKind;
+
+        let host = "fake://worker-log";
+        register_fake(
+            DriverKind::Postgres,
+            FakeBehaviour::new(host).respond(
+                "find",
+                FakeExec::LogThen {
+                    lines: vec!["a\nb".into(), "  ".into()],
+                    then: Box::new(FakeExec::Rows {
+                        columns: vec!["x".into()],
+                        rows: vec![vec![Value::Int(1)]],
+                    }),
+                },
+            ),
+        );
+        let cfg = ConnectionConfig {
+            id: "f".into(),
+            name: "f".into(),
+            group: None,
+            kind: DriverKind::Postgres,
+            production: false,
+            transactions: TxDefault::Default,
+            ai_notice_accepted: false,
+            params: ConnectionParams::Network {
+                host: host.into(),
+                port: 5432,
+                user: "u".into(),
+                database: Some("app".into()),
+                password: PasswordMode::None,
+                tls: TlsMode::default(),
+                tls_ca: None,
+                ssh: None,
+                docker: None,
+                mongo: None,
+            },
+        };
+        let secrets =
+            crate::secrets::Secrets::new(Arc::new(crate::secrets::MemorySecretStore::new()));
+        let env = crate::ssh::SshEnv::isolated(std::path::Path::new("/nonexistent/dbtui-tests"));
+        let ctx = ConnectContext::headless(secrets, crate::ssh::Tunnels::new(env));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (etx, events) = mpsc::channel();
+        let open = move || -> OpenFuture {
+            Box::pin(async move { open_session(&cfg, None, &ctx, TIMEOUT, false).await })
+        };
+        let handle = spawn_session_with(rt.handle(), 1, open, TxMode::Auto, etx);
+        handle.send(SessionCommand::Execute {
+            run_id: 1,
+            statements: vec!["find".into()],
+        });
+        let mut got = Vec::new();
+        loop {
+            let ev = events.recv_timeout(TIMEOUT).expect("event").1;
+            match ev {
+                SessionEvent::Connected { .. }
+                | SessionEvent::TxState { .. }
+                | SessionEvent::Started { .. } => {}
+                SessionEvent::Done { rows_fetched, .. } => {
+                    assert_eq!(rows_fetched, 1);
+                    break;
+                }
+                ev => got.push(ev),
+            }
+        }
+        assert_eq!(
+            got,
+            [
+                SessionEvent::Log {
+                    run_id: 1,
+                    text: "a\nb".into(),
+                },
+                SessionEvent::Log {
+                    run_id: 1,
+                    text: "  ".into(),
+                },
+                SessionEvent::Columns {
+                    run_id: 1,
+                    columns: vec![column("x")],
+                },
+                SessionEvent::Rows {
+                    run_id: 1,
+                    rows: vec![vec![Value::Int(1)]],
                     complete: true,
                 },
             ]

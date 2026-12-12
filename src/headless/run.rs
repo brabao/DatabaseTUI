@@ -231,6 +231,8 @@ fn take(
 ) -> bool {
     match msg {
         SinkMsg::Columns(c) => *columns = c,
+        // Printed text is ignored in this stage.
+        SinkMsg::Log(_) => {}
         SinkMsg::MoreColumns(more) => {
             // Rows kept so far have no value for the new columns.
             let total = columns.len() + more.len();
