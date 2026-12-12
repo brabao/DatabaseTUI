@@ -1,0 +1,157 @@
+//! The language of a connection and the text entry points that depend on it.
+//!
+//! Lexing, statement splitting, the statement under the cursor and
+//! classification go through this module, which dispatches on [`Language`].
+//! Features that only exist for SQL (the formatter, `EXPLAIN`, parameters,
+//! the subquery under the cursor, production rules, the agent guard) stay in
+//! [`crate::sql`] and take the dialect from [`Language::sql_dialect`].
+
+pub mod token;
+
+use std::ops::Range;
+
+use crate::db::types::{DriverKind, StatementKind};
+use crate::sql::Dialect;
+
+pub use token::{Token, TokenKind};
+
+/// The query language a connection speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Language {
+    /// SQL in a given dialect.
+    Sql(Dialect),
+}
+
+impl Language {
+    /// SQL with no dialect-specific rules.
+    pub const GENERIC: Language = Language::Sql(Dialect::Generic);
+
+    /// Returns the language spoken by a driver kind.
+    pub fn for_kind(k: DriverKind) -> Language {
+        Language::Sql(Dialect::for_kind(k))
+    }
+
+    /// Returns the SQL dialect, or `None` when the language is not SQL.
+    pub fn sql_dialect(self) -> Option<Dialect> {
+        match self {
+            Language::Sql(d) => Some(d),
+        }
+    }
+}
+
+/// Where a lexer stands at the start of a piece of text cut mid-token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LexState {
+    /// The state of the SQL lexer.
+    Sql(crate::sql::LexState),
+}
+
+impl Default for LexState {
+    fn default() -> Self {
+        LexState::Sql(crate::sql::LexState::Normal)
+    }
+}
+
+impl LexState {
+    /// Returns whether the lexer is between tokens.
+    pub fn is_normal(&self) -> bool {
+        match self {
+            LexState::Sql(s) => *s == crate::sql::LexState::Normal,
+        }
+    }
+
+    /// Returns the state at the start of a text in `lang`.
+    pub fn initial(lang: Language) -> LexState {
+        match lang {
+            Language::Sql(_) => LexState::default(),
+        }
+    }
+}
+
+/// Splits `src` into tokens without ever failing.
+pub fn tokenize(src: &str, lang: Language) -> Vec<Token> {
+    match lang {
+        Language::Sql(d) => crate::sql::tokenize(src, d),
+    }
+}
+
+/// Splits `src` into tokens starting from `state`, and returns the state the
+/// lexer is in at the end of it.
+pub fn tokenize_from(src: &str, lang: Language, state: LexState) -> (Vec<Token>, LexState) {
+    match (lang, state) {
+        (Language::Sql(d), LexState::Sql(s)) => {
+            let (toks, end) = crate::sql::tokenize_from(src, d, s);
+            (toks, LexState::Sql(end))
+        }
+    }
+}
+
+/// Returns the byte ranges of the statements in `src`.
+pub fn split_statements(src: &str, lang: Language) -> Vec<Range<usize>> {
+    match lang {
+        Language::Sql(d) => crate::sql::split_statements(src, d),
+    }
+}
+
+/// Returns the range of the statement under byte `offset`, if any.
+pub fn statement_at(src: &str, offset: usize, lang: Language) -> Option<Range<usize>> {
+    match lang {
+        Language::Sql(d) => crate::sql::statement_at(src, offset, d),
+    }
+}
+
+/// Classifies a statement by what it does.
+pub fn classify(sql: &str, lang: Language) -> StatementKind {
+    match lang {
+        Language::Sql(d) => crate::sql::classify(sql, d),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn for_kind_matches_the_sql_dialect() {
+        use crate::db::types::DriverKind::*;
+        for k in [Sqlite, Postgres, Mysql, Mariadb] {
+            assert_eq!(Language::for_kind(k), Language::Sql(Dialect::for_kind(k)));
+            assert_eq!(
+                Language::for_kind(k).sql_dialect(),
+                Some(Dialect::for_kind(k))
+            );
+        }
+        assert_eq!(Language::GENERIC.sql_dialect(), Some(Dialect::Generic));
+    }
+
+    #[test]
+    fn entry_points_delegate_to_sql() {
+        let src = "select 1; -- x\nupdate t set a = 1 where b";
+        for d in [
+            Dialect::Generic,
+            Dialect::Postgres,
+            Dialect::Mysql,
+            Dialect::Sqlite,
+        ] {
+            let l = Language::Sql(d);
+            assert_eq!(tokenize(src, l), crate::sql::tokenize(src, d));
+            assert_eq!(
+                split_statements(src, l),
+                crate::sql::split_statements(src, d)
+            );
+            assert_eq!(
+                statement_at(src, 12, l),
+                crate::sql::statement_at(src, 12, d)
+            );
+            assert_eq!(
+                classify("update t set a = 1", l),
+                crate::sql::classify("update t set a = 1", d)
+            );
+            let (t1, s1) = tokenize_from("/* a", l, LexState::initial(l));
+            let (t2, s2) = crate::sql::tokenize_from("/* a", d, crate::sql::LexState::Normal);
+            assert_eq!(t1, t2);
+            assert_eq!(s1, LexState::Sql(s2));
+            assert!(!s1.is_normal());
+        }
+    }
+}

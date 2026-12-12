@@ -15,6 +15,7 @@ pub mod format;
 pub mod fuzzy;
 pub mod headless;
 pub mod i18n;
+pub mod lang;
 pub mod mcp;
 pub mod metadata;
 pub mod net;

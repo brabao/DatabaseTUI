@@ -9,11 +9,12 @@ mod parts;
 pub mod safety;
 mod statement;
 
+pub use crate::lang::token::{Token, TokenKind};
 pub(crate) use lexer::is_keyword;
 /// The lexer's test corpus, which the formatter's properties reuse.
 #[cfg(test)]
 pub(crate) use lexer::tests::corpus as lexer_corpus;
-pub use lexer::{tokenize, tokenize_from, LexState, Token, TokenKind};
+pub use lexer::{tokenize, tokenize_from, LexState};
 pub use parts::{parts_at, Part};
 pub(crate) use statement::split_tokens;
 pub use statement::{classify, is_explain, split_statements, statement_at};
