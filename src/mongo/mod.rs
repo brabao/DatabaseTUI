@@ -7,6 +7,7 @@
 pub mod lexer;
 pub mod shell;
 pub mod split;
+pub mod uri;
 
 pub use lexer::{tokenize, tokenize_from, LexState};
 pub use shell::{parse, ShellCommand};

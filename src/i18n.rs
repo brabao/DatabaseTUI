@@ -947,6 +947,18 @@ pub enum Msg {
     FormSshDefault,
     /// The empty SSH key field when only the default keys apply.
     FormSshDefaultKey,
+    /// Pasted MongoDB URI: not a `mongodb://` or `mongodb+srv://` URI.
+    FormUriInvalid,
+    /// Pasted MongoDB URI: no host.
+    FormUriNoHost,
+    /// Pasted MongoDB URI: the port is not a number from 1 to 65535.
+    FormUriBadPort,
+    /// Pasted MongoDB URI: an invalid `%` escape.
+    FormUriEncoding,
+    /// Pasted MongoDB URI: an option that holds a secret (`{name}`).
+    FormUriSecret,
+    /// Pasted MongoDB URI: an unsupported authentication mechanism (`{name}`).
+    FormUriMechanism,
     /// SSH resolution line: the agent is used.
     FormSshAgent,
     /// SSH resolution line: this key is used (`{key}`).
@@ -2831,6 +2843,28 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::FormSshDefault) => "(padrão: {value})",
         (Locale::En, Msg::FormSshDefaultKey) => "(default)",
         (Locale::PtBr, Msg::FormSshDefaultKey) => "(padrão)",
+        (Locale::En, Msg::FormUriInvalid) => "Not a MongoDB URI (mongodb:// or mongodb+srv://).",
+        (Locale::PtBr, Msg::FormUriInvalid) => {
+            "Não é uma URI do MongoDB (mongodb:// ou mongodb+srv://)."
+        }
+        (Locale::En, Msg::FormUriNoHost) => "The URI has no host.",
+        (Locale::PtBr, Msg::FormUriNoHost) => "A URI não tem host.",
+        (Locale::En, Msg::FormUriBadPort) => "The URI's port is not a number from 1 to 65535.",
+        (Locale::PtBr, Msg::FormUriBadPort) => "A porta da URI não é um número de 1 a 65535.",
+        (Locale::En, Msg::FormUriEncoding) => "The URI has an invalid % escape.",
+        (Locale::PtBr, Msg::FormUriEncoding) => "A URI tem um escape % inválido.",
+        (Locale::En, Msg::FormUriSecret) => {
+            "The URI option {name} holds a secret and is not saved; remove it."
+        }
+        (Locale::PtBr, Msg::FormUriSecret) => {
+            "A opção {name} da URI guarda um segredo e não é gravada; tire-a."
+        }
+        (Locale::En, Msg::FormUriMechanism) => {
+            "Authentication {name} is not supported yet (SCRAM only)."
+        }
+        (Locale::PtBr, Msg::FormUriMechanism) => {
+            "A autenticação {name} ainda não é suportada (só SCRAM)."
+        }
         (Locale::En | Locale::PtBr, Msg::FormSshAgent) => "agent",
         (Locale::En, Msg::FormSshKeyNamed) => "key {key}",
         (Locale::PtBr, Msg::FormSshKeyNamed) => "chave {key}",
