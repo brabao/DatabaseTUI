@@ -24,6 +24,9 @@ pub struct LexState {
     /// Whether the last significant token ends an operand, so a `/` after it
     /// divides instead of opening a regular expression.
     divides: bool,
+    /// Whether the last significant token is a `.` or `?.`, so the word that
+    /// follows is a property name, whatever it spells.
+    prev_dot: bool,
 }
 
 impl LexState {
@@ -110,11 +113,11 @@ fn is_keyword(w: &str) -> bool {
     )
 }
 
-/// Reserved words after which a `/` still divides.
+/// Reserved words after which a `/` still divides (they are operands).
 fn is_operand_keyword(w: &str) -> bool {
     matches!(
         w,
-        "this" | "super" | "true" | "false" | "null" | "undefined"
+        "this" | "super" | "true" | "false" | "null" | "undefined" | "NaN" | "Infinity"
     )
 }
 
@@ -324,6 +327,7 @@ pub fn tokenize_from(src: &str, state: LexState) -> (Vec<Token>, LexState) {
                     st.mode = Mode::Normal;
                     st.braces.push(0);
                     st.divides = false;
+                    st.prev_dot = false;
                     continue;
                 }
                 kind = TokenKind::String;
@@ -381,7 +385,7 @@ pub fn tokenize_from(src: &str, state: LexState) -> (Vec<Token>, LexState) {
                         i += char_at(src, i).len_utf8();
                     }
                     let word = &src[start..i];
-                    if is_keyword(word) {
+                    if is_keyword(word) && !st.prev_dot {
                         kind = TokenKind::Keyword;
                         st.divides = is_operand_keyword(word);
                     } else {
@@ -424,6 +428,9 @@ pub fn tokenize_from(src: &str, state: LexState) -> (Vec<Token>, LexState) {
                     st.divides = true;
                 }
             }
+        }
+        if !matches!(kind, TokenKind::Whitespace | TokenKind::Comment) {
+            st.prev_dot = kind != TokenKind::String && matches!(&src[start..i], "." | "?.");
         }
         toks.push(Token {
             kind,
@@ -573,6 +580,56 @@ mod tests {
             kinds("/* a */ null"),
             [(Comment, "/* a */"), (Keyword, "null")]
         );
+    }
+
+    #[test]
+    fn nan_and_infinity_are_operands() {
+        let k = kinds("x = Infinity / 2; db.c.find()");
+        assert_eq!(k[3], (Operator, "/"));
+        assert_eq!(k[5], (Semicolon, ";"));
+        assert_eq!(kinds("NaN / 2")[1], (Operator, "/"));
+    }
+
+    #[test]
+    fn word_after_a_dot_is_a_property() {
+        assert_eq!(
+            kinds("doc.default / 2"),
+            [
+                (Identifier, "doc"),
+                (Punct, "."),
+                (Identifier, "default"),
+                (Operator, "/"),
+                (Number, "2")
+            ]
+        );
+        assert_eq!(kinds("a.in")[2], (Identifier, "in"));
+        assert_eq!(kinds("x?.delete")[2], (Identifier, "delete"));
+        assert_eq!(kinds("x.\n  null")[2], (Identifier, "null"));
+        assert_eq!(kinds("x. /* c */ new")[2], (Comment, "/* c */"));
+        assert_eq!(kinds("x. /* c */ new")[3], (Identifier, "new"));
+        assert_eq!(kinds("a.b new")[3], (Keyword, "new"));
+        for src in ["doc.\ndefault / 2", "x?.\n  delete\n/2", "a.\n/* c\n*/ in"] {
+            assert_eq!(relex_by_lines(src), tokenize(src), "{src:?}");
+        }
+    }
+
+    #[test]
+    fn every_prefix_is_covered_without_panics() {
+        for src in [
+            "db.c.find({nome: \"São Paulo 🚀\"}) // ação",
+            "`${ \"}\" } é ${a}`",
+            "x = /ç+/u.test('é')",
+            "a = 1\r\nb = 'x\\\r\ny'\r\n/* é\r\n*/ `ü\r\n${é}`",
+            "'a\\é' + `\\🚀` + 0x1é + 1.5e+é",
+        ] {
+            for end in (0..=src.len()).filter(|&e| src.is_char_boundary(e)) {
+                let p = &src[..end];
+                let toks = tokenize(p);
+                assert_eq!(toks.first().map_or(0, |t| t.start), 0, "{p:?}");
+                assert_eq!(toks.last().map_or(0, |t| t.end), p.len(), "{p:?}");
+                assert!(toks.windows(2).all(|w| w[0].end == w[1].start), "{p:?}");
+            }
+        }
     }
 
     #[test]
