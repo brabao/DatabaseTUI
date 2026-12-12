@@ -29,6 +29,7 @@ anonymous telemetry; the CI sets the variable.
 | `astro.config.mjs` | Site URL and base (`/DatabaseTUI`), languages, sidebar, logo, favicons, Open Graph image |
 | `src/content.config.ts` | The docs collection: `../docs/{en,pt-BR}/**/*.md` with Astro's `glob` loader |
 | `plugins/rel-md-links.mjs` | Rehype plugin: relative `.md` links become site URLs (below) |
+| `plugins/heading-copy-links.mjs`, `src/scripts/copy-link.js` | The # link and the "copy link" button beside every heading of the docs (below) |
 | `scripts/check-links.mjs` | Fails if a link or `#anchor` inside the built site points nowhere |
 | `src/styles/theme.css` | Starlight colours and fonts: the app's palette, dark and light |
 | `src/styles/fonts.css` | Inter and JetBrains Mono, served by the site (`@fontsource`) |
@@ -62,6 +63,33 @@ handled by Astro, which keeps them animated: it re-encodes a GIF as an animated 
 that would be larger, ships the original GIF bytes under a `.webp` name (browsers sniff the
 format, so both play). No extra configuration is needed. After the build, `npm run check` resolves every internal `href` and `src`
 against `dist/`, including `#anchors`, so a broken link fails the CI.
+
+### Section links
+
+Every heading of a docs page (`##`, `###`...) can be shared: hovering it shows a # link to the
+section and a button that copies its full URL, for example
+`https://brabao.github.io/DatabaseTUI/pt-br/guides/connections/#senhas`; on a touch screen
+both are always shown. The anchor (`#senhas`) is the heading's id, made from its text by
+Astro with the same rules as GitHub, so the same `#anchor` also works on the `.md` file on
+GitHub and in links between pages.
+
+`plugins/heading-copy-links.mjs` writes the markup at build time, after `rehypeHeadingIds`
+in `astro.config.mjs`: the heading, the # link and the button in a `sl-heading-wrapper`, the
+markup of Starlight's own heading links, so Starlight's CSS lays them out (the button's style
+is at the end of `src/styles/theme.css`). Starlight's plugin is not used because it only
+handles pages under `src/content/docs` and picks the language from that path; ours labels the
+pages of `docs/pt-BR` in Portuguese for screen readers. `src/scripts/copy-link.js`, inlined
+in the `<head>` of every docs page, copies the URL when the button is clicked and shows a
+tick for a moment.
+
+Nothing has to be done for a new heading: it gets its link and button on its own. Renaming a
+heading changes its anchor, though, and a link someone already shared then lands at the top
+of the page: keep headings stable, and when one must change, update the links to it (`npm run
+check` finds the broken ones inside the site, not those shared elsewhere).
+
+Astro keeps the rendered pages between builds, in `.astro/` and `node_modules/.astro/`, and
+does not notice a change to a Markdown plugin: after editing one, run `rm -rf .astro
+node_modules/.astro dist` before `npm run build`.
 
 ### Landing page features
 

@@ -119,3 +119,60 @@ starlight-lang-select select {
 .sl-markdown-content :is(td, th) code {
   white-space: nowrap;
 }
+
+/* Heading links (plugins/heading-copy-links.mjs): the # link, laid out by Starlight's
+   anchor-links.css, then the "copy link" button. The heading's end-of-line padding makes room for both icons, so neither wraps to a line of
+   its own; the # link is pulled back over that padding and the button sits after it. */
+.sl-markdown-content .sl-heading-wrapper:has(> .dtui-copy-link) {
+  --sl-anchor-icon-space: calc(2 * var(--sl-anchor-icon-size) + 2 * var(--sl-anchor-icon-gap));
+}
+.sl-markdown-content .sl-heading-wrapper:has(> .dtui-copy-link) > .sl-anchor-link {
+  margin-inline-start: calc(-2 * var(--sl-anchor-icon-size) - var(--sl-anchor-icon-gap));
+}
+.sl-markdown-content .dtui-copy-link {
+  all: unset;
+  position: relative;
+  display: inline-flex;
+  margin-inline-start: var(--sl-anchor-icon-gap);
+  color: var(--sl-color-text-accent);
+  cursor: pointer;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.sl-markdown-content .dtui-copy-link::after {
+  content: '';
+  position: absolute;
+  inset: -0.25rem -0.5rem;
+}
+.sl-markdown-content .dtui-copy-link:focus-visible {
+  outline: 2px solid var(--sl-color-accent);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+.sl-markdown-content .dtui-copy-link svg {
+  /* Laid out as Starlight lays out the # icon, so both sit at the same height. */
+  display: inline;
+  width: var(--sl-anchor-icon-size);
+  overflow: visible;
+  vertical-align: top;
+  transform: translateY(
+    calc((var(--sl-line-height-headings) * 1em - var(--sl-anchor-icon-size)) / 2)
+  );
+}
+.sl-markdown-content .dtui-copy-link .dtui-done-icon,
+.sl-markdown-content .dtui-copy-link.is-copied .dtui-copy-icon {
+  display: none;
+}
+.sl-markdown-content .dtui-copy-link.is-copied .dtui-done-icon {
+  display: initial;
+}
+@media (hover: hover) {
+  .sl-markdown-content .dtui-copy-link {
+    opacity: 0;
+  }
+  .sl-markdown-content .dtui-copy-link:focus-visible,
+  .sl-markdown-content .dtui-copy-link.is-copied,
+  .sl-markdown-content .sl-heading-wrapper:hover .dtui-copy-link {
+    opacity: 1;
+  }
+}

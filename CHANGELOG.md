@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Section links in the documentation site: every heading shows a # link to its section and a
+  button that copies the section's full URL (for example `.../guides/connections/#passwords`),
+  so a section can be shared directly. On a computer they appear when the pointer is over the
+  heading; on a touch screen they are always shown.
+
 ## [0.12.0] - 2026-12-11
 
 ### Added

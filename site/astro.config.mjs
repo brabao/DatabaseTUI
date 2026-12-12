@@ -4,15 +4,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'astro/config';
-import { unified } from '@astrojs/markdown-remark';
+import { rehypeHeadingIds, unified } from '@astrojs/markdown-remark';
 import starlight from '@astrojs/starlight';
 import starlightLlmsTxt from 'starlight-llms-txt';
 import relMdLinks from './plugins/rel-md-links.mjs';
+import headingCopyLinks from './plugins/heading-copy-links.mjs';
 
 const site = 'https://brabao.github.io';
 const base = '/DatabaseTUI';
 const docsDir = fileURLToPath(new URL('../docs', import.meta.url));
 const repoDir = fileURLToPath(new URL('..', import.meta.url));
+const copyLinkScript = fs.readFileSync(new URL('./src/scripts/copy-link.js', import.meta.url), 'utf8');
 
 // One sidebar entry per page, in the order of the spec's page table. Page labels come from
 // each page's `title` in the current language; group labels are translated here.
@@ -64,7 +66,10 @@ export default defineConfig({
   // The dev server may serve files from the whole repository: docs/ and assets/brand/.
   vite: { server: { fs: { allow: [repoDir] } } },
   markdown: {
-    processor: unified({ rehypePlugins: [[relMdLinks, { base, docsDir }]] }),
+    // The # link and the "copy link" button beside each heading need the heading ids first.
+    processor: unified({
+      rehypePlugins: [[relMdLinks, { base, docsDir }], rehypeHeadingIds, [headingCopyLinks, { docsDir }]],
+    }),
   },
   integrations: [
     starlight({
@@ -92,6 +97,8 @@ export default defineConfig({
         { tag: 'meta', attrs: { property: 'og:image:width', content: '1280' } },
         { tag: 'meta', attrs: { property: 'og:image:height', content: '640' } },
         { tag: 'meta', attrs: { name: 'theme-color', content: '#0b0d12' } },
+        // The "copy link" button beside each heading (plugins/heading-copy-links.mjs).
+        { tag: 'script', content: copyLinkScript },
       ],
       // The logo leads to the landing page of the current language (src/route-data.ts).
       routeMiddleware: './src/route-data.ts',

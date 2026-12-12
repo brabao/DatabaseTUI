@@ -245,6 +245,21 @@ expected list in `all_builtins_parse` and a row to the table of built-in snippet
 Prefer a short prefix nobody types as a word on its own, since a prefix followed by `Tab`
 expands wherever snippets are offered.
 
+## Writing documentation
+
+The docs are the Markdown files in `docs/en` and `docs/pt-BR`, with the same pages in both;
+the site is built from them (see [site/README.md](site/README.md)).
+
+- Every heading of a page gets a link of its own on the site: a # beside it and a button that
+  copies the section's URL (`.../pt-br/guides/connections/#senhas`), so a section can be
+  shared directly. Nothing has to be added for it.
+- The anchor comes from the heading's text, so renaming a heading breaks the links already
+  shared to it. Keep headings stable; when one must change, update the links to it in both
+  languages. `cd site && npm run build && npm run check` fails on a broken link or `#anchor`
+  inside the site.
+- Link to a section with a relative path and its anchor, as GitHub expects:
+  `[Passwords](../guides/connections.md#passwords)`.
+
 ## Adding or changing UI text
 
 All visible text goes through `src/i18n.rs`; never put string literals in UI code.
