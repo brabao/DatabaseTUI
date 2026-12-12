@@ -13,7 +13,8 @@ section numbers below refer to it.
 | `editor` | Rope buffer, cursor, selection, undo/redo with undo groups, the standard keymap (`editor::keymap`) and mouse (`editor::mouse`), the vim keymap (`editor::vim`, its mouse in `editor::vim::mouse`), the highlighted view (and its `EditorGeometry`, which turns a screen cell into a buffer position), the per-line token cache (`editor::tokens::TokenCache`), find/replace (`editor::search`, regex-based; `editor::find`, the find bar state), `.editorconfig` rules (`editor::editorconfig`), buffer marks, the live snippet session (`editor::snippet`) and the state of the completion list (`editor::completion`) |
 | `fuzzy` | Fuzzy matching and accent/case folding (`fuzzy::fold`), used by the command palette, the Output search, the tree filters, the grid search and autocomplete; `fuzzy::Matcher` reuses its buffers and reports the matched positions |
 | `clipboard` | Internal clipboard, OSC 52 sequences (1,000,000 base64 byte cap) and the `arboard` system clipboard on its own thread |
-| `sql` | Tolerant lexer (highlighting, per dialect), statement splitting, "statement under the cursor", classification, the safety rules (`sql::safety`: destructive statements, PostgreSQL statements that cannot run in a transaction, MySQL implicit commits) and the autocompletion core (`sql::complete`, see [Completion (M6)](#completion-m6)) |
+| `lang` | The language of a connection (`Language`, today only `Language::Sql(Dialect)`, picked with `Language::for_kind`): the single entry point for the text functions that depend on it (`tokenize`, `tokenize_from`, `split_statements`, `statement_at`, `classify`) and the neutral `TokenKind` and `LexState` the editor highlights with. For SQL it delegates to `sql` |
+| `sql` | Tolerant lexer (highlighting, per dialect), statement splitting, "statement under the cursor", classification, the SQL-only features (formatter input, `EXPLAIN`, parameters, the subquery under the cursor, production rules; callers get the dialect with `Language::sql_dialect()`), the safety rules (`sql::safety`: destructive statements, PostgreSQL statements that cannot run in a transaction, MySQL implicit commits) and the autocompletion core (`sql::complete`, see [Completion (M6)](#completion-m6)) |
 | `db` | `Driver`/`Session` traits, neutral types, the per-tab session worker (`db::worker`), one file per driver (`sqlite`, `postgres`, `mysql` for MySQL and MariaDB), what the network drivers share (`db::net`) and the transaction tracker (`db::tx`) |
 | `ai` | The AI agent: `ai::guard` (the statement guard of the two modes), `ai::types` and `ai::provider` (neutral messages and the `Provider` trait), `ai::anthropic` (request body, SSE reader, HTTP over rustls), `ai::tools` (tool specs, parsing and result shaping), `ai::prompt`, `ai::conversation` (the append-only history) and `ai::agent` (the loop, `spawn_turn`). The App side is `app::ai` (conversations, the agent's session, Free mode, the key and notice) |
 | `secrets` | Database and SSH secrets: the `Secret` type, the process memory layer and the OS keyring behind `SecretStore` |
@@ -378,6 +379,14 @@ password (`secrets`) and bounds connecting by the connect timeout.
 
 Values arrive as a neutral `Value` type; unmapped database types become text and never
 make a query fail.
+
+The core asks what an engine can do instead of which engine it is: `DriverKind::caps()`
+returns a static `Caps` (`database_level`, `file_based`, `default_port`), known before
+connecting. Two additions to the result model prepare engines that are not SQL, though no
+driver emits them yet: `Value::Missing` (a field absent from a document, different from
+`NULL`; the grid draws it empty and the serializers omit or blank it) and
+`SinkMsg::MoreColumns` / `SessionEvent::MoreColumns` (columns that appear after the first
+rows; `ResultSet::extend_columns` appends them and fills loaded rows with `Missing`).
 
 ## Network drivers (M4)
 

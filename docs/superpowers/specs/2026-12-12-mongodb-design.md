@@ -1,7 +1,7 @@
 # MongoDB — Design
 
 Data: 2026-12-12
-Status: revisado (verificação do construtor feita), aguardando aprovação
+Status: aprovado (2026-12-12); etapa 1 implementada
 Base: v0.12.0 (`89cb511`).
 Spec geral: `docs/superpowers/specs/2026-11-28-databasetui-design.md` (§5.2, 7.3, 7.4).
 Specs relacionados: M4 (`2026-11-30-m4-bancos-de-rede-design.md`), MCP
@@ -195,17 +195,28 @@ pub enum Language {
     // Etapa 2: MongoShell,
 }
 
+impl Language {
+    pub fn for_kind(kind: DriverKind) -> Language;
+}
+
 impl DriverKind {
-    pub fn language(self) -> Language;
     pub fn caps(self) -> Caps;
 }
 ```
 
+Na implementação, a linguagem de um tipo sai de `Language::for_kind(kind)` e não de
+`DriverKind::language()`: espelha o `Dialect::for_kind` que já existia, e fica uma API
+só em vez de duas.
+
 As funções de texto que hoje o app chama direto em `crate::sql` passam a ter uma porta
 de entrada por `Language`: `lang::tokenize`, `lang::tokenize_from`,
-`lang::split_statements`, `lang::statement_at`, `lang::classify`, `lang::parts_at`,
-`lang::is_explain` e `lang::destructive`. Para `Language::Sql(d)` elas só delegam ao
+`lang::split_statements`, `lang::statement_at`, `lang::classify`. Para `Language::Sql(d)` elas só delegam ao
 `sql` de hoje; o `sql` não muda.
+
+Desvio do plano: `parts_at`, `is_explain` e `destructive` **não** ganharam porta em
+`lang`. São recursos do SQL, e no Mongo a confirmação de produção acontece em tempo de
+execução (§7.8). Quem os usa pede o dialeto com `Language::sql_dialect()` e chama o `sql`
+direto.
 
 Os chamadores fora de `src/sql/` (cerca de 40 arquivos: editor, app, export, CLI, MCP,
 IA, formatador, snippets) passam a usar `lang` quando o que fazem depende da linguagem.
@@ -230,6 +241,12 @@ mensagens), `default_port`. Os `match DriverKind::…` fora de `src/db/` (cerca 
 `caps` onde a pergunta é de capacidade; onde a pergunta é mesmo "qual produto" (ícone,
 nome, imagem do Docker), o `match` fica.
 
+Desvio na implementação: na etapa 1 `Caps` tem só `database_level`, `file_based` e
+`default_port`. As demais capacidades da lista (`transactions`, `explain`, `format`,
+`foreign_keys`, `params`, `run_part`, `structure_noun`) entram junto com os consumidores
+da etapa 2. Enquanto isso, os recursos só de SQL ficam atrás de `Language::sql_dialect()`
+ser `Some`, o que é equivalente enquanto toda linguagem é SQL.
+
 `metadata::has_database_level` passa a ler `caps`. `Session::has_database_level`
 continua no trait (o servidor pode responder diferente do esperado).
 
@@ -247,10 +264,15 @@ Dois acréscimos genéricos que a etapa 2 precisa e que não mudam nada para SQL
   Lines, a chave omitida; Markdown, HTML e texto alinhado, vazio; `SQL INSERT`, `NULL`.
   Agregados da seleção o ignoram como ignoram `NULL`.
 
+Detalhes decididos na implementação: ao receber `MoreColumns`, o worker completa com
+`Missing` as linhas que ainda esperam a sua página. A exportação de tudo nos formatos
+tabulares (cabeçalho já escrito) deixa as colunas tardias de fora e termina com um aviso
+(`ExportEvent::ColumnsLeftOut`); JSON e JSON Lines as incluem.
+
 ### 6.5 Critério de pronto da etapa 1
 
 `cargo test`, os snapshots `insta` e os testes de integração passam **sem nenhum
-snapshot alterado**. Um teste novo garante que `DriverKind::language()` e `caps()`
+snapshot alterado**. Um teste novo garante que `Language::for_kind` e `DriverKind::caps()`
 respondem para todos os tipos.
 
 ## 7. Etapas 2 e 3: o MongoDB

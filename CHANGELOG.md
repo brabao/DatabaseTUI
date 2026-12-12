@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Internal: the core no longer assumes every connection speaks SQL (`lang`, engine capabilities, absent fields and late columns in results), preparing MongoDB support. No visible change.
+
 ## [0.12.0] - 2026-12-11
 
 ### Added
