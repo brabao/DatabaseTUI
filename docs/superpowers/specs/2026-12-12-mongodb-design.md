@@ -1,7 +1,7 @@
 # MongoDB — Design
 
 Data: 2026-12-12
-Status: rascunho, aguardando a verificação do construtor e a aprovação
+Status: revisado (verificação do construtor feita), aguardando aprovação
 Base: v0.12.0 (`89cb511`).
 Spec geral: `docs/superpowers/specs/2026-11-28-databasetui-design.md` (§5.2, 7.3, 7.4).
 Specs relacionados: M4 (`2026-11-30-m4-bancos-de-rede-design.md`), MCP
@@ -162,7 +162,7 @@ flowchart LR
 | 2a | 1 | fork do driver (TLS), `DriverKind::Mongodb`, formulário, Docker, `db::mongo` com o motor JS e as operações de leitura, grade, visão de texto | conectar e consultar |
 | 2b | 1 | árvore (databases, coleções, campos, índices), realce, autocomplete básico | navegar |
 | 2c | 1 | CLI e MCP somente leitura, guia en/pt-BR, README | CLI e MCP |
-| 3 | 1 | escrita na TUI, confirmação em produção, `--write` no CLI, escrita no MCP | escrever |
+| 3 | 1 | escrita na TUI, confirmação em produção, `--write` no CLI, escrita no MCP, transação nas escritas do CLI e do MCP em replica set | escrever |
 | 4 | 2–3 | transações em replica set, explain → árvore de plano, agente de IA, autocomplete dentro de filtros e pipelines | — |
 | 5 | 1–2 | SQL→Mongo | — |
 
@@ -280,8 +280,31 @@ respondem para todos os tipos.
   com uma mensagem.
 - `srv = true` faz a busca SRV/TXT do DNS (feature `dns-resolver` do driver) e
   ignora a porta.
-- **Túnel SSH:** força `directConnection=true` (a descoberta dos membros de um replica
-  set não passa pelo túnel) e recusa `srv = true`, com a mensagem explicando por quê.
+- **Túnel SSH, com TLS de ponta a ponta.** O túnel de hoje entrega um socket Unix
+  (`TunnelLease::endpoint`), e o MySQL roda TLS por cima dele com o nome do host
+  (`tls_sni_servername`). O driver do Mongo não faz isso: num endereço Unix ele nunca
+  chama o TLS (`src/runtime/stream.rs` do crate). Mas ele sabe falar com um proxy
+  SOCKS5 e fazer TLS **com o nome do host de destino** através dele (feature
+  `socks5-proxy`, variante `Socks5Tls`). Então o `ssh::tunnel` ganha uma frente SOCKS5
+  por lease:
+  - escuta em `127.0.0.1`, porta efêmera, só enquanto o lease vive;
+  - exige usuário e senha SOCKS5 aleatórios por lease (outro usuário da máquina não
+    consegue usar a porta, que, diferente do socket num diretório privado, é visível a
+    todos);
+  - aceita só `CONNECT` para o host e a porta da conexão e encaminha para o socket do
+    túnel; qualquer outro destino é recusado.
+
+  O driver recebe `proxyHost`, `proxyPort`, `proxyUsername` e `proxyPassword`,
+  `directConnection=true` (a descoberta dos membros de um replica set não passa pelo
+  túnel) e o TLS da conexão como sem túnel. `srv = true` com SSH é recusado no
+  formulário, com a mensagem explicando por quê. Isso não exige mudança no fork além
+  do TLS (§7.3).
+- **TLS:** o formulário do Mongo oferece "Padrão do MongoDB", `disable`, `require`,
+  `verify-ca` e `verify-full`. O `prefer` de hoje (o padrão do `TlsMode` no TOML) não
+  existe no Mongo, que não tem "tenta TLS e cai para texto puro"; numa conexão
+  `mongodb` ele significa "Padrão do MongoDB": TLS ligado com `srv = true` (como o
+  driver e o Atlas fazem) e desligado sem, a menos que `options` diga `tls=true`.
+  Nunca há queda silenciosa para texto puro.
 - **Docker:** `docker/detect.rs` reconhece as imagens `mongo` e `mongodb/mongodb-*`,
   porta padrão 27017.
 - Autenticação: SCRAM-SHA-256 e SCRAM-SHA-1 (o driver negocia) e sem autenticação.
@@ -289,7 +312,7 @@ respondem para todos os tipos.
 ### 7.2 Dependências
 
 ```toml
-mongodb = { version = "3.11", default-features = false, features = ["rustls-tls", "dns-resolver", "compat-3-3-0", "bson-3"] }
+mongodb = { version = "3.11", default-features = false, features = ["rustls-tls", "dns-resolver", "socks5-proxy", "compat-3-3-0", "bson-3"] }
 bson = "3"
 rquickjs = { version = "0.15", default-features = false, features = [...] }
 ```
@@ -310,6 +333,12 @@ Repositório `brabao/mongo-rust-driver`, branch `dbtui-ring`, com o patch em
   `tlsCAFile` quando houver (o nosso `tls_ca`).
 
 O mesmo patch vira um PR upstream, que propõe uma feature e não troca o padrão deles.
+
+O fork é público (quem contribui precisa conseguir compilar) e é criado pelo
+mantenedor do projeto no GitHub, como fork de `mongodb/mongo-rust-driver`: a sessão
+que implementa não cria repositórios. Enquanto ele não existir, o PR 2a é desenvolvido
+com o patch num `path` local e só é mesclado depois que o `Cargo.toml` aponta para o
+`rev` do fork e o `deny.toml` tem o `allow-git` dele.
 O `Cargo.toml` aponta para um `rev` fixo, e o `CONTRIBUTING.md` explica como atualizar
 o fork a cada versão nova do `mongodb`. O job de release continua sem aws-lc nem
 OpenSSL, e um teste do CI garante isso (`cargo tree -i aws-lc-rs` e `-i openssl-sys`
@@ -387,9 +416,27 @@ vazios).
   visão de texto. O resultado de uma escrita vira `ExecSummary` com `rows_affected`
   (`insertedCount`, `modifiedCount`, `deletedCount`) e o documento de resposta na
   visão de texto.
-- **`StatementKind`**: `Select` para leituras, `Insert`/`Update`/`Delete` para as
-  escritas correspondentes, `Ddl` para índices, coleções e drop, `Other` para o resto.
-  Vem da operação que de fato rodou, não do texto.
+- **`StatementKind` e a paginação do worker.** Hoje o worker classifica cada statement
+  pelo texto antes de rodar (`classify(&sql, dialect)` em `src/db/worker.rs`), e isso
+  decide a paginação: um `Select` que não é o último da execução é cortado depois da
+  primeira página (cancelado), e uma escrita roda até o fim com as linhas excedentes
+  descartadas. Em JS o texto não diz o que o script faz. A regra:
+  - `lang::classify` de um statement JS responde `Select`, como **dica de paginação**.
+    Isso é seguro porque a sessão Mongo só manda linhas depois que o JavaScript do
+    statement terminou: as linhas vêm do cursor de leitura que é o valor final, e
+    todas as escritas do statement já aconteceram. Cortar ali só fecha o cursor
+    (`killCursors`), nunca interrompe uma escrita.
+  - O tipo que aparece no `Done`, no histórico e no resumo vem do `ExecSummary` da
+    sessão, que sabe o que rodou: `Select` para leituras, `Insert`/`Update`/`Delete`
+    para as escritas correspondentes, `Ddl` para índices, coleções e drop, `Other` para
+    o resto (com várias operações, a mais forte na ordem `Ddl` > `Delete` > `Update` >
+    `Insert` > `Select`).
+  - O comentário do trait (`Session::execute`) e do topo do worker registram essa
+    garantia, e um teste do worker com o driver falso cobre um statement que escreve e
+    devolve um cursor, não sendo o último.
+- **Cancelar no meio de um script que escreve** para o script naquele ponto. O que já
+  foi escrito fica, porque sem transação o Mongo não desfaz (§7.11); o resultado diz
+  quantas operações de escrita completaram antes do cancelamento.
 
 ### 7.6 Resultado: grade e texto
 
@@ -412,12 +459,20 @@ vazios).
   | date | `Timestamp` | ISO 8601 em UTC (`2026-12-12T10:00:00.000Z`) |
   | objectId | `Other` | `ObjectId("65f0…")` |
   | binData subtipo 4 | `Uuid` | `UUID("…")` |
-  | binData outros | `Bytes` | `0x…` |
+  | binData subtipo 0 | `Bytes` | `0x…` |
+  | binData outros subtipos | `Json` | `{"$binary": …}`, com o subtipo |
   | documento, array | `Json` | Extended JSON relaxado, compacto |
   | timestamp, regex, minKey, maxKey, código | `Other` | Extended JSON relaxado |
 
-  A exportação JSON escreve o documento original em Extended JSON relaxado (as colunas
-  remontam o documento, e `Json` é reinserido como objeto, não como texto).
+  A exportação JSON de uma conexão Mongo escreve cada linha como documento em Extended
+  JSON relaxado, remontado das colunas: `Json` entra como objeto, não como texto;
+  `Timestamp` de coluna `date` vira `{"$date": …}`; `Other` de `objectId` vira
+  `{"$oid": …}`; `Missing` omite a chave. É exato para o Extended JSON relaxado, que
+  já não distingue int32 de int64. O modo canônico (com `$numberLong`) não é oferecido.
+- **Saída de texto do statement:** `print`, `printjson`, um valor `undefined` e a
+  resposta do servidor a uma escrita chegam por uma mensagem nova, `SinkMsg::Log(String)`
+  → `SessionEvent::Log`, guardada no `ResultSet` (`log: Vec<String>`, com teto de 1 MB
+  por statement, depois disso a linha "… saída cortada"). SQL não emite `Log`.
 - **Visão de texto:** uma tecla (e o botão no cabeçalho do Result) alterna a aba de
   resultado entre a grade e o texto: os documentos carregados em Extended JSON relaxado,
   indentados, com realce, mais o que `print`/`printjson` escreveram. É a "Text view" do
@@ -475,9 +530,13 @@ O que cada modo faz com cada classe:
 | Somente leitura (CLI padrão, MCP sem escrita, IA modo Leitura) | roda | recusa | recusa | recusa |
 | TUI, conexão comum | roda | roda | roda | roda |
 | TUI, produção | roda | roda | **pergunta** | **pergunta** |
-| CLI `--write`, comum | roda | roda | roda | recusa |
-| CLI `--write --allow-production`, produção | roda | roda | recusa (como hoje) | recusa |
-| MCP com escrita permitida | roda | pede aprovação como hoje | idem | recusa |
+| CLI `--write` e MCP com escrita, comum | roda | roda | roda | recusa |
+| CLI e MCP em produção, sem `--allow-production` | roda | recusa | recusa | recusa |
+| CLI e MCP em produção, com `--allow-production` | roda | roda | **recusa** (como hoje) | recusa |
+
+O MCP segue exatamente as regras do CLI, como hoje (`src/mcp/access.rs` delega a
+`headless::access::decide`): operações destrutivas nunca rodam em produção pelo CLI
+nem pelo MCP, e a mensagem manda usar a TUI, que pergunta.
 
 - "Recusa" é um `DbError::Unsupported` localizado, que aborta o script naquele ponto,
   antes de qualquer byte ir ao servidor. A mensagem diz qual operação e por quê.
@@ -525,8 +584,33 @@ O que cada modo faz com cada classe:
   recebem JavaScript do shell. O parâmetro continua se chamando `sql`, por
   compatibilidade com quem já usa, e um `script` sinônimo é aceito. As outras
   ferramentas não mudam de nome.
-- As regras de escrita (`--write`, `--allow-production`, aprovação no MCP) seguem a
-  tabela de §7.8.
+- As regras de escrita (`--write`, `--allow-production`) seguem a tabela de §7.8.
+- **Um script por chamada, com vários statements.** Para SQL, o CLI e o MCP aceitam um
+  statement só, porque a garantia vem do banco. Para o Mongo a garantia vem da barreira
+  por operação, então um script inteiro é aceito, que é o que um agente escreve
+  naturalmente:
+
+  ```js
+  const ids = db.clientes.distinct("_id", { uf: "SP" });
+  db.pedidos.find({ cliente_id: { $in: ids } })
+  ```
+
+  O resultado é o valor do **último** statement, com a mesma conversão da TUI (§7.5).
+  A saída de `print` e as respostas de escrita vão num campo `log` (JSON do CLI e
+  resposta do MCP) ou para stderr (Markdown e CSV). Cada chamada usa um contexto JS
+  novo: nada passa de uma chamada do MCP para a seguinte, mesmo com a conexão aberta.
+  Uma chamada fica previsível e repetível.
+- **Escritas são tudo ou nada sempre que o servidor permite.** Hoje o CLI e o MCP fazem
+  commit no sucesso e rollback no erro ou no tempo limite (`src/headless/run.rs`), e a
+  descrição da ferramenta do MCP promete isso. No Mongo:
+  - em replica set ou cluster shardado (o que inclui todo o Atlas), o script de escrita
+    roda numa transação (`ClientSession` + `startTransaction`), com commit no sucesso e
+    `abortTransaction` no erro, no cancelamento e no tempo limite. Isso entra na
+    etapa 3, antes das transações da TUI (§7.11);
+  - num servidor standalone não há transação. A escrita roda assim mesmo, mas a
+    resposta traz `atomic: false`, e a descrição da ferramenta e a ajuda do CLI dizem
+    que, se o script falhar no meio, o que já foi escrito fica. O modo `--write` não
+    muda de nome.
 
 ### 7.11 Transações (etapa 4)
 
@@ -571,7 +655,10 @@ próprio quando a etapa chegar.
 | `src/lang/` | `Language`, `Caps`, `TokenKind`, portas de entrada | 1 |
 | `src/db/types.rs` | `Value::Missing`, `DriverKind::Mongodb`, `Product::Mongodb` | 1, 2a |
 | `src/db/types.rs`, `src/result.rs` | `SinkMsg::MoreColumns`, `ResultSet::extend_columns` | 1 |
-| `src/db/worker.rs` | `SessionEvent::MoreColumns`; `ConfirmOp`/`ConfirmOpAnswer` | 1, 3 |
+| `src/db/worker.rs` | `SessionEvent::MoreColumns`; `SessionEvent::Log`; `ConfirmOp`/`ConfirmOpAnswer` | 1, 2a, 3 |
+| `src/db/types.rs`, `src/result.rs` | `SinkMsg::Log`, `ResultSet::log` | 2a |
+| `src/ssh/tunnel/` | frente SOCKS5 por lease (loopback, credenciais aleatórias, destino fixo) | 2a |
+| `src/headless/run.rs` | script com vários statements, transação em replica set, `atomic` | 2c, 3 |
 | `src/db/mongo/` | `MongoDriver`, `MongoSession`, motor, barreira, conversão BSON | 2a |
 | `src/mongo/` | lexer, statements, autocomplete (puros) | 2a, 2b |
 | `src/config/connections.rs` | `[connection.mongo]` | 2a |
@@ -600,7 +687,9 @@ próprio quando a etapa chegar.
   | `mongo80-rs` | `mongo:8.0` com `--replSet rs0`, nó único iniciado no healthcheck | 27081 |
 
   Cobrem conexão com e sem senha, TLS com CA própria (certificados gerados como os de
-  hoje), túnel SSH pelo `ssh-bastion`, paginação de cursor grande, colunas que
+  hoje), túnel SSH pelo `ssh-bastion` **com e sem TLS** (o certificado é verificado
+  com o nome do host de destino, não com `127.0.0.1`), a frente SOCKS5 recusando
+  credencial errada e destino diferente, paginação de cursor grande, colunas que
   aparecem tarde, cancelamento com `killOp`, a barreira contra o servidor de verdade e,
   na etapa 4, transações no `mongo80-rs`. Os dados de teste usam coleções com nomes
   únicos por teste, que são apagadas no fim.
@@ -653,6 +742,20 @@ etapas, começando pela refatoração. O resto foi delegado ao arquiteto:
     motor (§7.9).
 14. **Regra literal de filtro vazio** para `Destructive`, como a do `DELETE` sem `WHERE`
     (§7.8).
+15. **SSH com TLS por uma frente SOCKS5** do túnel, em vez de um fork maior do driver
+    (§7.1).
+16. **`prefer` vira "Padrão do MongoDB"** (TLS com `srv`, sem TLS sem `srv`), sem queda
+    silenciosa para texto puro (§7.1).
+17. **Statements JS classificados como `Select` só para a paginação**, com o tipo real
+    vindo do `ExecSummary` (§7.5).
+18. **CLI e MCP aceitam um script inteiro**, devolvem o último valor e usam um contexto
+    novo por chamada (§7.10).
+19. **Escritas do CLI e do MCP em transação em replica set** já na etapa 3; em
+    standalone rodam com `atomic: false` declarado (§7.10).
+20. **O MCP segue as regras do CLI em produção**, como hoje: nada destrutivo (§7.8).
+21. **binData de subtipos raros como `Json`**, para a exportação JSON não perder o
+    subtipo (§7.6).
+22. **O fork é criado pelo mantenedor** e o PR 2a só é mesclado com ele no lugar (§7.3).
 
 ## 13. Deixado para o plano
 
