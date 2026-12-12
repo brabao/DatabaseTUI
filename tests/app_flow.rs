@@ -1245,6 +1245,58 @@ fn export_all_reruns_query() {
     assert_eq!(TestApp::result_rows(&t.app), 500);
 }
 
+/// Columns that appear after the first rows widen the grid, and an export
+/// of every row to CSV (its header already written) leaves them out with a
+/// warning.
+#[test]
+fn late_columns_widen_the_grid_and_warn_in_csv_exports() {
+    use databasetui::ui::statusbar::MessageLevel;
+    let host = "fake://late_columns_widen_the_grid_and_warn_in_csv_exports";
+    let sql = "select doc from c";
+    register_fake(
+        DriverKind::Postgres,
+        FakeBehaviour::new(host).respond(
+            sql,
+            FakeExec::RowsThenColumns {
+                columns: vec!["a".into()],
+                rows: vec![vec![Value::Int(1)]],
+                more: vec!["b".into()],
+                // Past the first page: the grid can export every row.
+                later: (2..=600)
+                    .map(|i| vec![Value::Int(i), Value::Text("x".into())])
+                    .collect(),
+            },
+        ),
+    );
+    let mut t = TestApp::with_connections_toml(&fake_toml(host, "none"));
+    t.plain(KeyCode::F(6));
+    t.plain(KeyCode::Enter);
+    t.plain(KeyCode::Enter);
+    t.type_str(sql);
+    t.plain(KeyCode::F(5));
+    t.pump_until("first page", TIMEOUT, |a| TestApp::result_rows(a) >= 500);
+    let rs = TestApp::result(&t.app).unwrap();
+    assert_eq!(rs.columns().len(), 2);
+    assert_eq!(rs.rows()[0], [Value::Int(1), Value::Missing]);
+    assert_eq!(rs.rows()[1], [Value::Int(2), Value::Text("x".into())]);
+    t.key(KeyCode::Down, KeyModifiers::ALT);
+    assert_eq!(t.app.focus(), Focus::Bottom);
+    let out = t.tmp.path().join("late.csv");
+    fill_export(&mut t, &out, true);
+    t.plain(KeyCode::Enter);
+    let done = format!(
+        "{}. {}",
+        trf(Msg::Exported, &[("n", &600), ("path", &out.display())]),
+        trf(Msg::ExportColumnsLeftOut, &[("n", &1)])
+    );
+    t.pump_until("export done", TIMEOUT, |a| status_is(a, &done));
+    assert_eq!(t.app.status_message().unwrap().1, MessageLevel::Warning);
+    let text = std::fs::read_to_string(&out).unwrap();
+    assert!(text.starts_with("a\n1\n2\n"), "{text}");
+    assert!(text.ends_with("\n600\n"));
+    assert_eq!(text.lines().count(), 601);
+}
+
 #[test]
 fn export_all_uses_the_connection_that_produced_the_result() {
     let t = TestApp::new();

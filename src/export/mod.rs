@@ -181,9 +181,28 @@ impl<W: Write> Exporter<W> {
         }
     }
 
+    /// Adds columns that appear after rows were written (document
+    /// databases); later rows carry a value for them after the existing
+    /// ones. JSON and JSON Lines take them in. The other formats already
+    /// wrote their header (or fixed their columns), so they leave them out
+    /// and drop those values from later rows. Returns how many columns were
+    /// left out.
+    pub fn add_columns(&mut self, more: &[Column]) -> usize {
+        if !matches!(self.format, Format::Json | Format::JsonLines) {
+            return more.len();
+        }
+        self.names.extend(more.iter().map(|c| c.name.clone()));
+        // Recomputed from the start, so the new keys stay unique; the
+        // existing keys come out the same.
+        self.keys = unique_keys(&self.names);
+        0
+    }
+
     /// Writes a batch of rows (buffered for [`Format::Text`]).
     pub fn write_rows(&mut self, rows: &[Vec<Value>]) -> io::Result<()> {
         for row in rows {
+            // Values of columns left out (`add_columns`) are dropped.
+            let row = &row[..row.len().min(self.names.len())];
             match self.format {
                 Format::Csv => {
                     let line = join_csv(row.iter().map(csv_value));
@@ -914,6 +933,69 @@ mod tests {
             render(Format::Markdown, &null),
             render(Format::Markdown, &missing)
         );
+    }
+
+    #[test]
+    fn missing_edges_in_json() {
+        let c = cols(&["a", "b"]);
+        let render = |f: Format, r: &[Vec<Value>]| to_string(f, &opts(), &c, r);
+        // A row whose only field is absent is an empty object.
+        let only = vec![vec![Value::Missing]];
+        let only_c = cols(&["a"]);
+        assert_eq!(
+            to_string(Format::Json, &opts(), &only_c, &only),
+            "[\n  {}\n]\n"
+        );
+        assert_eq!(
+            to_string(Format::JsonLines, &opts(), &only_c, &only),
+            "{}\n"
+        );
+        // An absent first field leaves no leading comma.
+        let first = vec![vec![Value::Missing, Value::Int(2)]];
+        assert_eq!(render(Format::Json, &first), "[\n  {\"b\":2}\n]\n");
+        assert_eq!(render(Format::JsonLines, &first), "{\"b\":2}\n");
+    }
+
+    #[test]
+    fn late_columns_in_every_format() {
+        let c = cols(&["a"]);
+        let first = vec![vec![Value::Int(1)]];
+        let later = vec![vec![Value::Int(2), Value::Text("x".into())]];
+        for f in Format::ALL {
+            let mut ex = Exporter::new(Vec::new(), f, opts(), &c).unwrap();
+            ex.write_rows(&first).unwrap();
+            let left_out = ex.add_columns(&cols(&["b"]));
+            ex.write_rows(&later).unwrap();
+            assert_eq!(ex.rows_written(), 2, "{f:?}");
+            let out = String::from_utf8(ex.finish().unwrap()).unwrap();
+            if matches!(f, Format::Json | Format::JsonLines) {
+                // JSON keeps every column.
+                assert_eq!(left_out, 0, "{f:?}");
+                let all = to_string(
+                    f,
+                    &opts(),
+                    &cols(&["a", "b"]),
+                    &[
+                        vec![Value::Int(1), Value::Missing],
+                        vec![Value::Int(2), Value::Text("x".into())],
+                    ],
+                );
+                assert_eq!(out, all, "{f:?}");
+            } else {
+                // The header is written: the new column is left out.
+                assert_eq!(left_out, 1, "{f:?}");
+                let header_only =
+                    to_string(f, &opts(), &c, &[first[0].clone(), vec![Value::Int(2)]]);
+                assert_eq!(out, header_only, "{f:?}");
+            }
+        }
+        // Repeated names stay unique across the late columns.
+        let mut ex = Exporter::new(Vec::new(), Format::JsonLines, opts(), &c).unwrap();
+        assert_eq!(ex.add_columns(&cols(&["a"])), 0);
+        ex.write_rows(&[vec![Value::Int(1), Value::Int(2)]])
+            .unwrap();
+        let out = String::from_utf8(ex.finish().unwrap()).unwrap();
+        assert_eq!(out, "{\"a\":1,\"a_2\":2}\n");
     }
 
     #[test]

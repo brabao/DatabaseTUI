@@ -415,6 +415,15 @@ pub enum SessionEvent {
         /// Result columns.
         columns: Vec<Column>,
     },
+    /// Columns of the current statement that appeared after some of its
+    /// rows (document databases); they go after the existing ones, and the
+    /// rows delivered before have no value for them.
+    MoreColumns {
+        /// Run the statement belongs to.
+        run_id: u64,
+        /// The new columns.
+        columns: Vec<Column>,
+    },
     /// A batch of rows of the current statement.
     Rows {
         /// Run the statement belongs to.
@@ -1986,9 +1995,26 @@ impl Statement<'_> {
     }
 
     /// Takes one sink message: columns go out at once, rows wait in `carry`.
+    /// Rows still in `carry` when late columns go out were sent before
+    /// them, so they get [`Value::Missing`] for the new columns.
     fn accept(&self, msg: SinkMsg, p: &mut Progress) {
+        // Late columns before any columns are a driver bug; they are taken
+        // as the columns.
+        debug_assert!(
+            p.columns_sent || !matches!(msg, SinkMsg::MoreColumns(_)),
+            "MoreColumns before Columns"
+        );
         match msg {
-            SinkMsg::Columns(columns) => {
+            SinkMsg::MoreColumns(columns) if p.columns_sent => {
+                for row in &mut p.carry {
+                    row.resize(row.len() + columns.len(), Value::Missing);
+                }
+                self.out.emit(SessionEvent::MoreColumns {
+                    run_id: self.run_id,
+                    columns,
+                });
+            }
+            SinkMsg::Columns(columns) | SinkMsg::MoreColumns(columns) => {
                 p.columns_sent = true;
                 self.out.emit(SessionEvent::Columns {
                     run_id: self.run_id,
@@ -2155,6 +2181,23 @@ mod tests {
                             });
                         }
                     }
+                }
+                // One row beyond the first page, then a column that the
+                // rows sent so far do not have.
+                "select late column" => {
+                    let col = |name: &str| Column {
+                        name: name.into(),
+                        type_name: String::new(),
+                    };
+                    let rows = (0..=PAGE_SIZE as i64).map(|i| vec![Value::Int(i)]);
+                    let _ = sink.send(SinkMsg::Columns(vec![col("x")])).await;
+                    let _ = sink.send(SinkMsg::Rows(rows.collect())).await;
+                    let _ = sink.send(SinkMsg::MoreColumns(vec![col("y")])).await;
+                    return Ok(ExecSummary {
+                        kind: StatementKind::Select,
+                        rows_affected: None,
+                        extra_results: 0,
+                    });
                 }
                 "quick" => {
                     return Ok(ExecSummary {
@@ -2518,5 +2561,152 @@ mod tests {
         }
         assert!(matches!(h.next(), SessionEvent::Started { index: 1, .. }));
         assert!(matches!(h.next(), SessionEvent::Done { index: 1, .. }));
+    }
+
+    fn column(name: &str) -> Column {
+        Column {
+            name: name.into(),
+            type_name: "text".into(),
+        }
+    }
+
+    /// The fake driver's late columns reach the UI at once, between the
+    /// rows sent before and after them.
+    #[test]
+    fn more_columns_are_forwarded_in_order() {
+        use crate::config::connections::{ConnectionParams, PasswordMode, TlsMode, TxDefault};
+        use crate::db::testing::{register_fake, FakeBehaviour, FakeExec};
+        use crate::db::types::DriverKind;
+
+        let host = "fake://worker-more-columns";
+        register_fake(
+            DriverKind::Postgres,
+            FakeBehaviour::new(host).respond(
+                "find",
+                FakeExec::RowsThenColumns {
+                    columns: vec!["a".into()],
+                    rows: vec![vec![Value::Int(1)]],
+                    more: vec!["b".into()],
+                    later: vec![vec![Value::Int(2), Value::Text("x".into())]],
+                },
+            ),
+        );
+        let cfg = ConnectionConfig {
+            id: "f".into(),
+            name: "f".into(),
+            group: None,
+            kind: DriverKind::Postgres,
+            production: false,
+            transactions: TxDefault::Default,
+            ai_notice_accepted: false,
+            params: ConnectionParams::Network {
+                host: host.into(),
+                port: 5432,
+                user: "u".into(),
+                database: Some("app".into()),
+                password: PasswordMode::None,
+                tls: TlsMode::default(),
+                tls_ca: None,
+                ssh: None,
+                docker: None,
+            },
+        };
+        let secrets =
+            crate::secrets::Secrets::new(Arc::new(crate::secrets::MemorySecretStore::new()));
+        let env = crate::ssh::SshEnv::isolated(std::path::Path::new("/nonexistent/dbtui-tests"));
+        let ctx = ConnectContext::headless(secrets, crate::ssh::Tunnels::new(env));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (etx, events) = mpsc::channel();
+        let open = move || -> OpenFuture {
+            Box::pin(async move { open_session(&cfg, None, &ctx, TIMEOUT, false).await })
+        };
+        let handle = spawn_session_with(rt.handle(), 1, open, TxMode::Auto, etx);
+        handle.send(SessionCommand::Execute {
+            run_id: 1,
+            statements: vec!["find".into()],
+        });
+        let mut got = Vec::new();
+        loop {
+            let ev = events.recv_timeout(TIMEOUT).expect("event").1;
+            match ev {
+                SessionEvent::Connected { .. }
+                | SessionEvent::TxState { .. }
+                | SessionEvent::Started { .. } => {}
+                SessionEvent::Done { rows_fetched, .. } => {
+                    assert_eq!(rows_fetched, 2);
+                    break;
+                }
+                ev => got.push(ev),
+            }
+        }
+        assert_eq!(
+            got,
+            [
+                SessionEvent::Columns {
+                    run_id: 1,
+                    columns: vec![column("a")],
+                },
+                SessionEvent::Rows {
+                    run_id: 1,
+                    rows: vec![vec![Value::Int(1)]],
+                    complete: false,
+                },
+                SessionEvent::MoreColumns {
+                    run_id: 1,
+                    columns: vec![column("b")],
+                },
+                SessionEvent::Rows {
+                    run_id: 1,
+                    rows: vec![vec![Value::Int(2), Value::Text("x".into())]],
+                    complete: true,
+                },
+            ]
+        );
+    }
+
+    /// Late columns go out at once even when rows sent before them still
+    /// wait for their page: those rows get `Missing` for the new columns.
+    #[test]
+    fn more_columns_pad_rows_still_waiting_for_their_page() {
+        let h = spawn_fake();
+        h.handle.send(SessionCommand::Execute {
+            run_id: 1,
+            statements: vec!["select late column".into()],
+        });
+        assert!(matches!(h.next(), SessionEvent::Started { index: 0, .. }));
+        assert!(matches!(h.next(), SessionEvent::Columns { .. }));
+        match h.next() {
+            SessionEvent::Rows { rows, complete, .. } => {
+                assert_eq!(rows.len(), PAGE_SIZE);
+                assert!(!complete);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            h.next(),
+            SessionEvent::MoreColumns {
+                run_id: 1,
+                columns: vec![Column {
+                    name: "y".into(),
+                    type_name: String::new(),
+                }],
+            }
+        );
+        h.handle.send(SessionCommand::FetchMore);
+        assert_eq!(
+            h.next(),
+            SessionEvent::Rows {
+                run_id: 1,
+                rows: vec![vec![Value::Int(PAGE_SIZE as i64), Value::Missing]],
+                complete: true,
+            }
+        );
+        assert!(matches!(
+            h.next(),
+            SessionEvent::Done {
+                rows_fetched,
+                ..
+            } if rows_fetched == PAGE_SIZE as u64 + 1
+        ));
     }
 }

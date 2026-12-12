@@ -229,6 +229,10 @@ pub enum SinkMsg {
     Columns(Vec<Column>),
     /// A batch of rows.
     Rows(Vec<Vec<Value>>),
+    /// Columns that appear after rows were sent (document databases); they
+    /// go after the existing ones, and rows sent before have no value for
+    /// them.
+    MoreColumns(Vec<Column>),
 }
 
 /// Channel used by sessions to stream results; a full channel applies backpressure.

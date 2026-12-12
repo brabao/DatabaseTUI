@@ -19,7 +19,8 @@
 //!   or wait for the test before answering ([`FakeBehaviour::hold`]);
 //! - report a server version and whether it has a database level;
 //! - answer `list_databases`, `list_schemas` and `list_tables`;
-//! - answer statements by their text ([`FakeBehaviour::respond`]): rows, a
+//! - answer statements by their text ([`FakeBehaviour::respond`]): rows
+//!   (also rows whose columns grow midway, as a document database's do), a
 //!   row count, an error (e.g. [`DbError::ConnectionLost`]), a panic,
 //!   running until cancelled (after some rows, or none), or waiting for
 //!   the test, optionally setting the transaction state.
@@ -206,6 +207,21 @@ pub enum FakeExec {
     /// also lets through a statement that starts later), then answers
     /// like a statement without an answer.
     Gated(Arc<Notify>),
+    /// A result set whose columns grow while it streams, as a document
+    /// database's do: sends [`SinkMsg::Columns`] of `columns`, `rows`,
+    /// [`SinkMsg::MoreColumns`] of `more`, then `later` (rows in batches
+    /// of 100).
+    RowsThenColumns {
+        /// Column names sent first.
+        columns: Vec<String>,
+        /// The rows sent before the new columns (one value per column).
+        rows: Vec<Vec<Value>>,
+        /// Column names that appear after `rows`.
+        more: Vec<String>,
+        /// The rows sent after the new columns (`columns.len() +
+        /// more.len()` values each).
+        later: Vec<Vec<Value>>,
+    },
 }
 
 /// What an EXPLAIN does on a fake server.
@@ -700,23 +716,33 @@ impl FakeSession {
         }
     }
 
-    /// Streams `rows` under `columns`; a closed sink drops the rest.
-    async fn stream(columns: &[String], rows: &[Vec<Value>], sink: &RowSink) {
-        let cols = columns
+    /// Columns of type `text` named `names`.
+    fn text_columns(names: &[String]) -> Vec<Column> {
+        names
             .iter()
             .map(|c| Column {
                 name: c.clone(),
                 type_name: "text".into(),
             })
-            .collect();
-        if sink.send(SinkMsg::Columns(cols)).await.is_err() {
-            return;
-        }
+            .collect()
+    }
+
+    /// Streams `rows` under `columns`; a closed sink drops the rest.
+    /// Returns whether the sink is still open.
+    async fn stream(columns: &[String], rows: &[Vec<Value>], sink: &RowSink) -> bool {
+        let cols = Self::text_columns(columns);
+        sink.send(SinkMsg::Columns(cols)).await.is_ok() && Self::send_rows(rows, sink).await
+    }
+
+    /// Sends `rows` in batches of 100; returns whether the sink is still
+    /// open.
+    async fn send_rows(rows: &[Vec<Value>], sink: &RowSink) -> bool {
         for batch in rows.chunks(100) {
             if sink.send(SinkMsg::Rows(batch.to_vec())).await.is_err() {
-                return;
+                return false;
             }
         }
+        true
     }
 
     async fn until_cancelled(&self) {
@@ -767,6 +793,20 @@ impl Session for FakeSession {
             }
             Some(FakeExec::Rows { columns, rows }) => {
                 Self::stream(columns, rows, &sink).await;
+                Ok(Self::summary(StatementKind::Select, None))
+            }
+            Some(FakeExec::RowsThenColumns {
+                columns,
+                rows,
+                more,
+                later,
+            }) => {
+                let _ = Self::stream(columns, rows, &sink).await
+                    && sink
+                        .send(SinkMsg::MoreColumns(Self::text_columns(more)))
+                        .await
+                        .is_ok()
+                    && Self::send_rows(later, &sink).await;
                 Ok(Self::summary(StatementKind::Select, None))
             }
             Some(FakeExec::Affected(n)) => Ok(Self::summary(StatementKind::Other, Some(*n))),

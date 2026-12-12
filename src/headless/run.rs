@@ -231,6 +231,13 @@ fn take(
 ) -> bool {
     match msg {
         SinkMsg::Columns(c) => *columns = c,
+        SinkMsg::MoreColumns(more) => {
+            // Rows kept so far have no value for the new columns.
+            for row in rows.iter_mut() {
+                row.resize(row.len() + more.len(), Value::Missing);
+            }
+            columns.extend(more);
+        }
         SinkMsg::Rows(batch) => {
             for row in batch {
                 if limit.is_some_and(|l| rows.len() >= l) {
@@ -608,6 +615,44 @@ mod tests {
             describe(s, "main", "nope").await.unwrap_err().code,
             ErrorCode::Database
         );
+    }
+
+    #[test]
+    fn headless_collect_pads_rows() {
+        let col = |name: &str| Column {
+            name: name.into(),
+            type_name: String::new(),
+        };
+        let (mut columns, mut rows, mut truncated) = (Vec::new(), Vec::new(), false);
+        for msg in [
+            SinkMsg::Columns(vec![col("a")]),
+            SinkMsg::Rows(vec![vec![Value::Int(1)]]),
+            SinkMsg::MoreColumns(vec![col("b")]),
+            SinkMsg::Rows(vec![vec![Value::Int(2), Value::Text("x".into())]]),
+        ] {
+            assert!(!take(msg, None, &mut columns, &mut rows, &mut truncated));
+        }
+        assert_eq!(columns, [col("a"), col("b")]);
+        assert_eq!(
+            rows,
+            [
+                vec![Value::Int(1), Value::Missing],
+                vec![Value::Int(2), Value::Text("x".into())]
+            ]
+        );
+        assert!(!truncated);
+        // The rendered table stays aligned.
+        let table = crate::export::to_string(
+            crate::export::Format::Csv,
+            &crate::export::ExportOptions {
+                headers: true,
+                table: "t".into(),
+                dialect: crate::sql::Dialect::Generic,
+            },
+            &columns,
+            &rows,
+        );
+        assert_eq!(table, "a,b\n1,\n2,x\n");
     }
 
     #[test]

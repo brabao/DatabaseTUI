@@ -56,6 +56,7 @@ async fn query(
             match m {
                 SinkMsg::Columns(c) => cols = Some(c),
                 SinkMsg::Rows(r) => rows.extend(r),
+                SinkMsg::MoreColumns(_) => unreachable!("SQL drivers never send late columns"),
             }
         }
         (cols, rows)

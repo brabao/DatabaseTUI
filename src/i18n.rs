@@ -756,6 +756,9 @@ pub enum Msg {
     ExportFailed,
     /// The export was cancelled.
     ExportCancelled,
+    /// Columns appeared after a tabular export wrote its header and were
+    /// left out of the file; arg `n`.
+    ExportColumnsLeftOut,
     /// The export destination folder does not exist; arg `dir`.
     ExportDirMissing,
     /// Another export to the same destination is still writing its
@@ -2601,6 +2604,12 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::ExportFailed) => "Falha ao exportar: {msg}",
         (Locale::En, Msg::ExportCancelled) => "Export cancelled",
         (Locale::PtBr, Msg::ExportCancelled) => "Exportação cancelada",
+        (Locale::En, Msg::ExportColumnsLeftOut) => {
+            "{n} column(s) appeared after the header and were left out; JSON and JSON Lines include every column."
+        }
+        (Locale::PtBr, Msg::ExportColumnsLeftOut) => {
+            "{n} coluna(s) apareceram depois do cabeçalho e ficaram de fora; JSON e JSON Lines incluem todas as colunas."
+        }
         (Locale::En, Msg::ExportDirMissing) => "Folder does not exist: {dir}",
         (Locale::PtBr, Msg::ExportDirMissing) => "A pasta não existe: {dir}",
         (Locale::En, Msg::ExportInProgress) => {

@@ -1400,6 +1400,16 @@ fn statement_event(
             }
             (Vec::new(), None)
         }
+        SessionEvent::MoreColumns { run_id, columns } => {
+            // The cursor, the selection and the scroll stay: the new
+            // columns go after the existing ones.
+            if current(tab, run_id) {
+                if let Some(t) = tab.results.current_mut() {
+                    t.rs.extend_columns(columns);
+                }
+            }
+            (Vec::new(), None)
+        }
         SessionEvent::Rows {
             run_id,
             rows,
@@ -2213,6 +2223,65 @@ mod tests {
         }
         assert_eq!(tab.results, before);
         assert_eq!(tab.running, Some(2));
+    }
+
+    #[test]
+    fn extend_columns_keeps_cursor_and_widths() {
+        let mut tabs = Tabs::new();
+        tabs.open_console();
+        let tab = tabs.active_mut();
+        let mut k = 0;
+        tab.pending = Some(run(1, "find"));
+        tab.running = Some(1);
+        let col = |name: &str| Column {
+            name: name.into(),
+            type_name: String::new(),
+        };
+        for ev in [
+            SessionEvent::Started {
+                run_id: 1,
+                index: 0,
+                sql: "find".into(),
+            },
+            SessionEvent::Columns {
+                run_id: 1,
+                columns: vec![col("a")],
+            },
+            SessionEvent::Rows {
+                run_id: 1,
+                rows: rows(1, 2),
+                complete: false,
+            },
+        ] {
+            statement_event(tab, ev, &mut k);
+        }
+        let t = tab.results.current_mut().unwrap();
+        t.grid.select(0, 0, false);
+        t.grid.select(1, 0, true);
+        let grid = t.grid;
+        assert_eq!((grid.row, grid.col, grid.anchor), (1, 0, Some((0, 0))));
+
+        let ev = SessionEvent::MoreColumns {
+            run_id: 1,
+            columns: vec![col("endereco_completo")],
+        };
+        let (cmds, status) = statement_event(tab, ev, &mut k);
+        assert!(cmds.is_empty() && status.is_none());
+        let t = tab.results.current().unwrap();
+        // The cursor and the selection stay where they were.
+        assert_eq!(t.grid, grid);
+        assert_eq!(t.rs.columns().len(), 2);
+        assert_eq!(t.rs.rows()[0], vec![Value::Int(1), Value::Missing]);
+        assert!(t.rs.widths()[1] >= "endereco_completo".len() as u16);
+        assert!(!t.rs.complete);
+
+        // A stale run's columns do not touch the grid.
+        let ev = SessionEvent::MoreColumns {
+            run_id: 7,
+            columns: vec![col("z")],
+        };
+        statement_event(tab, ev, &mut k);
+        assert_eq!(tab.results.current().unwrap().rs.columns().len(), 2);
     }
 
     /// A tab whose run 1 loaded two full pages (1000 rows) of a query and

@@ -40,6 +40,9 @@ pub(super) struct RunningExport {
     pub(super) request: ExportRequest,
     /// The connection an "all rows" export connects to.
     pub(super) conn: Option<String>,
+    /// Columns the file left out ([`ExportEvent::ColumnsLeftOut`]), told
+    /// with the job's outcome.
+    pub(super) left_out: usize,
 }
 
 /// Table name used in `INSERT` statements when the SQL gives none.
@@ -333,6 +336,7 @@ impl App {
                 handle,
                 request: req,
                 conn,
+                left_out: 0,
             },
         );
         self.set_status(trf(Msg::Exporting, &[("n", &0)]), MessageLevel::Info);
@@ -461,13 +465,21 @@ impl App {
                     MessageLevel::Error,
                 );
             }
+            ExportEvent::ColumnsLeftOut { id, columns } => {
+                if let Some(job) = self.exports.get_mut(&id) {
+                    job.left_out = columns;
+                }
+            }
             ExportEvent::Done { id, rows, path } => {
                 self.close_connecting_dialog(id);
-                self.exports.remove(&id);
-                self.set_status(
-                    trf(Msg::Exported, &[("n", &rows), ("path", &path.display())]),
-                    MessageLevel::Info,
-                );
+                let left_out = self.exports.remove(&id).map_or(0, |j| j.left_out);
+                let done = trf(Msg::Exported, &[("n", &rows), ("path", &path.display())]);
+                if left_out > 0 {
+                    let warning = trf(Msg::ExportColumnsLeftOut, &[("n", &left_out)]);
+                    self.set_status(format!("{done}. {warning}"), MessageLevel::Warning);
+                } else {
+                    self.set_status(done, MessageLevel::Info);
+                }
             }
             ExportEvent::Failed { id, message } => {
                 self.close_connecting_dialog(id);

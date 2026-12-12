@@ -152,6 +152,15 @@ pub enum ExportEvent {
         /// Job id.
         id: u64,
     },
+    /// Columns appeared after a tabular format had written its header
+    /// (document databases), so the file leaves them out. Sent once, just
+    /// before the job's `Done`.
+    ColumnsLeftOut {
+        /// Job id.
+        id: u64,
+        /// How many columns were left out.
+        columns: usize,
+    },
     /// A query export's connection is open: the statement runs and rows
     /// follow (until then, the job is connecting).
     Connected {
@@ -449,7 +458,10 @@ pub fn spawn_file_export(
 /// Writes what the session streams through `rx`, then waits for the
 /// statement's `outcome` before committing the file. Runs on a blocking
 /// thread. Dropping `rx` early (cancel, write error) makes the session's
-/// `sink.send` fail, which stops the statement.
+/// `sink.send` fail, which stops the statement. Columns that appear after
+/// the header of a tabular format are left out of the file
+/// ([`Exporter::add_columns`]); a job that left some out reports
+/// [`ExportEvent::ColumnsLeftOut`] once the file is committed.
 fn write_stream(
     req: &ExportRequest,
     mut rx: tmpsc::Receiver<SinkMsg>,
@@ -461,12 +473,19 @@ fn write_stream(
     let fail = write_failed(&part);
     let mut file = Some(file);
     let mut ex: Option<Exporter<BufWriter<File>>> = None;
+    let mut left_out = 0;
     while let Some(msg) = rx.blocking_recv() {
         if shared.is_cancelled() {
             return Err(Stop::Cancelled);
         }
         match msg {
-            SinkMsg::Columns(columns) => {
+            SinkMsg::MoreColumns(columns) if ex.is_some() => {
+                if let Some(ex) = ex.as_mut() {
+                    left_out += ex.add_columns(&columns);
+                }
+            }
+            // Late columns before any columns (a driver bug) are the columns.
+            SinkMsg::Columns(columns) | SinkMsg::MoreColumns(columns) => {
                 if let Some(f) = file.take() {
                     let w = BufWriter::new(f);
                     ex = Some(
@@ -503,7 +522,14 @@ fn write_stream(
     };
     let n = ex.rows_written();
     let w = ex.finish().map_err(&fail)?;
-    Ok((n, part.commit(w)?))
+    let path = part.commit(w)?;
+    if left_out > 0 {
+        report.send(ExportEvent::ColumnsLeftOut {
+            id: report.id,
+            columns: left_out,
+        });
+    }
+    Ok((n, path))
 }
 
 /// Resolves once the job is cancelled (checked every [`CANCEL_POLL`]).
@@ -1318,5 +1344,70 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(entries(tmp.path()).is_empty());
+    }
+
+    #[test]
+    fn late_columns_in_streamed_csv() {
+        let rt = Runtime::new().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let host = "fake://job_late_columns_in_streamed_csv";
+        register_fake(
+            DriverKind::Postgres,
+            FakeBehaviour::new(host).respond(
+                "find",
+                FakeExec::RowsThenColumns {
+                    columns: vec!["a".into()],
+                    rows: vec![vec![Value::Int(1)]],
+                    more: vec!["b".into()],
+                    later: vec![vec![Value::Int(2), Value::Text("x".into())]],
+                },
+            ),
+        );
+        let cfg = fake_cfg(host, PasswordMode::None);
+
+        // CSV wrote its header before `b` appeared: `b` is left out, and
+        // the job says so before it ends.
+        let out = tmp.path().join("late.csv");
+        let (tx, rx) = mpsc::channel();
+        spawn_query_export(
+            rt.handle(),
+            40,
+            spec(cfg.clone()),
+            "find".into(),
+            req(out.clone(), ExportScope::All),
+            tx,
+        );
+        assert_eq!(
+            final_event(&rx, TIMEOUT),
+            ExportEvent::ColumnsLeftOut { id: 40, columns: 1 }
+        );
+        assert_eq!(
+            final_event(&rx, TIMEOUT),
+            ExportEvent::Done {
+                id: 40,
+                rows: 2,
+                path: out.clone()
+            }
+        );
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "a\n1\n2\n");
+
+        // JSON Lines takes every column, without a warning.
+        let out = tmp.path().join("late.jsonl");
+        let (tx, rx) = mpsc::channel();
+        let mut r = req(out.clone(), ExportScope::All);
+        r.format = Format::JsonLines;
+        spawn_query_export(rt.handle(), 41, spec(cfg), "find".into(), r, tx);
+        assert_eq!(
+            final_event(&rx, TIMEOUT),
+            ExportEvent::Done {
+                id: 41,
+                rows: 2,
+                path: out.clone()
+            }
+        );
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap(),
+            "{\"a\":1}\n{\"a\":2,\"b\":\"x\"}\n"
+        );
     }
 }

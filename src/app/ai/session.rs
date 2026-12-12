@@ -319,6 +319,15 @@ impl App {
                     run.columns = columns;
                 }
             }
+            SessionEvent::MoreColumns { run_id, columns } => {
+                if let Some(run) = self.ai_run_mut(tab_id, run_id) {
+                    // Rows kept so far have no value for the new columns.
+                    for row in &mut run.rows {
+                        row.resize(row.len() + columns.len(), Value::Missing);
+                    }
+                    run.columns.extend(columns);
+                }
+            }
             SessionEvent::Rows {
                 run_id,
                 rows,

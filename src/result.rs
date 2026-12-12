@@ -27,7 +27,8 @@ pub const MAX_COL_WIDTH: u16 = 40;
 pub struct ResultSet {
     /// Result columns.
     columns: Vec<Column>,
-    /// Rows loaded so far (only ever appended, so the cached widths stay valid).
+    /// Rows loaded so far (only ever appended, or widened with `Missing`
+    /// cells, so the cached widths stay valid).
     rows: Vec<Vec<Value>>,
     /// Whether the server has no more rows to give.
     pub complete: bool,
@@ -41,7 +42,8 @@ pub struct ResultSet {
     pub elapsed: Option<Duration>,
     /// Error message when the statement failed.
     pub error: Option<String>,
-    /// Cached display widths, kept up to date by `new` and `push_rows`.
+    /// Cached display widths, kept up to date by `new`, `push_rows` and
+    /// `extend_columns`.
     widths: Vec<u16>,
 }
 
@@ -90,6 +92,21 @@ impl ResultSet {
         grow_widths(&mut self.widths, &rows);
         self.rows.extend(rows);
         self.complete = complete;
+    }
+
+    /// Adds columns that appeared after rows were loaded (document
+    /// databases): they go after the existing ones, every loaded row gets
+    /// [`Value::Missing`] for them, and the cached widths take them in.
+    pub fn extend_columns(&mut self, more: Vec<Column>) {
+        if self.widths.len() != self.columns.len() {
+            // Built via struct update syntax: rebuild from scratch once.
+            self.widths = column_widths(self);
+        }
+        self.widths.extend(header_widths(&more));
+        for row in &mut self.rows {
+            row.resize(row.len() + more.len(), Value::Missing);
+        }
+        self.columns.extend(more);
     }
 
     /// Whether more rows may still be fetched for this result.
@@ -1127,6 +1144,40 @@ mod tests {
         };
         raw.push_rows(vec![vec![Value::Text("abcdefg".into())]], true);
         assert_eq!(raw.widths().to_vec(), vec![7]);
+    }
+
+    #[test]
+    fn extend_columns_keeps_cursor_and_widths() {
+        let mut rs = ResultSet::new(vec![col("a")]);
+        rs.push_rows(vec![vec![Value::Int(1)], vec![Value::Int(2)]], false);
+        rs.extend_columns(vec![col("endereco_completo")]);
+        assert_eq!(rs.columns().len(), 2);
+        assert_eq!(rs.columns()[1].name, "endereco_completo");
+        assert_eq!(
+            rs.rows(),
+            [
+                vec![Value::Int(1), Value::Missing],
+                vec![Value::Int(2), Value::Missing]
+            ]
+        );
+        assert!(rs.widths()[1] >= "endereco_completo".len() as u16);
+        // The cache stays in sync (not recomputed on each draw).
+        assert!(matches!(rs.widths(), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(rs.widths().to_vec(), column_widths(&rs));
+        assert!(!rs.complete);
+        // Later rows carry every column and widen the new one.
+        rs.push_rows(vec![vec![Value::Int(3), Value::Text("x".repeat(30))]], true);
+        assert_eq!(rs.widths().to_vec(), vec![MIN_COL_WIDTH, 30]);
+        assert_eq!(rs.widths().to_vec(), column_widths(&rs));
+        // A result built by struct update gets correct widths too.
+        let mut raw = ResultSet {
+            columns: vec![col("a")],
+            rows: vec![vec![Value::Text("abcdefg".into())]],
+            ..Default::default()
+        };
+        raw.extend_columns(vec![col("bb")]);
+        assert_eq!(raw.widths().to_vec(), vec![7, MIN_COL_WIDTH]);
+        assert!(matches!(raw.widths(), std::borrow::Cow::Borrowed(_)));
     }
 
     #[test]
