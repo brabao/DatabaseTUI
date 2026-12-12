@@ -5,5 +5,9 @@
 //! [`lexer`]; the rest of the shell's text handling joins it here.
 
 pub mod lexer;
+pub mod shell;
+pub mod split;
 
 pub use lexer::{tokenize, tokenize_from, LexState};
+pub use shell::{parse, ShellCommand};
+pub use split::{classify, rewrite_declarations, split_statements, statement_at};
