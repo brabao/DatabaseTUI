@@ -1,0 +1,666 @@
+# MongoDB — Design
+
+Data: 2026-12-12
+Status: rascunho, aguardando a verificação do construtor e a aprovação
+Base: v0.12.0 (`89cb511`).
+Spec geral: `docs/superpowers/specs/2026-11-28-databasetui-design.md` (§5.2, 7.3, 7.4).
+Specs relacionados: M4 (`2026-11-30-m4-bancos-de-rede-design.md`), MCP
+(`2026-12-10-mcp-local-design.md`), CLI (`2026-12-10-modo-cli-design.md`), agente de IA
+(`2026-12-06-agente-ia-design.md`).
+
+## 1. Intenção
+
+Depois da divulgação do projeto, o pedido mais repetido foi suporte a bancos NoSQL,
+começando pelo MongoDB. O usuário quer que o DatabaseTUI trate o MongoDB **como o
+DataGrip trata**, que ele considera a melhor referência entre as ferramentas: um shell
+JavaScript de verdade no editor, o resultado na mesma grade dos bancos SQL (com uma
+visão em texto JSON ao lado), a estrutura inferida de amostras de documentos e, numa
+etapa seguinte, SQL traduzido para consultas do Mongo.
+
+O usuário delegou a arquitetura e as decisões de produção ao arquiteto, com uma
+condição: seguir as regras do projeto, que é open source e recebe contribuições.
+Por isso cada decisão deste documento traz o motivo (§12).
+
+O trabalho é grande e é dividido em etapas que entram em PRs separados (§5). A
+primeira não tem MongoDB nenhum: prepara o núcleo para um banco que não fala SQL, sem
+mudar nada para quem usa o app hoje.
+
+## 2. Como o DataGrip faz (a referência)
+
+Levantado na documentação da JetBrains e no driver open source que o DataGrip embute
+(`github.com/DataGrip/mongo-jdbc-driver`):
+
+- **Linguagem principal: JavaScript do mongosh, executado de verdade.** O driver embute
+  um motor JavaScript completo (GraalJS) e a API do shell (`JMongosh`); "a maioria dos
+  comandos do shell se comporta como no MongoDB". Variáveis e loops funcionam; o
+  contexto vive com o console.
+- **SQL para Mongo:** só `SELECT` com `JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`,
+  `LIMIT`, `OFFSET`, traduzido para JS. "Show JS Script" mostra a tradução. Sem `USING`,
+  sem subquery no `JOIN`, sem alias com ponto.
+- **Resultado:** o driver devolve cada documento como um objeto; a interface mostra
+  tabela (campos de primeiro nível como colunas), árvore ou texto. Árvore e texto usam
+  Extended JSON (`$oid`, `$date`).
+- **Estrutura:** campos inferidos dos **10 primeiros documentos** de cada coleção
+  (configurável por `fetch_documents_for_metainfo`).
+
+Copiamos o comportamento, não a aparência nem os nomes de produto: o DatabaseTUI
+continua com a sua interface e o seu vocabulário.
+
+## 3. Objetivos, não-objetivos, anti-objetivos
+
+Objetivos (todas as etapas):
+
+- Um tipo de conexão `mongodb` no formulário, com host e porta ou uma URI colada
+  (`mongodb://`, `mongodb+srv://`), senha no keyring, TLS, túnel SSH e Docker como as
+  outras conexões.
+- O editor aceita JavaScript no estilo do mongosh, executado num motor embutido;
+  `db.<coleção>.find(...)`, `aggregate`, `countDocuments`, `distinct`, os comandos de
+  escrita e `use`, `show dbs`, `show collections`.
+- O resultado na grade atual, mais uma visão em texto JSON.
+- O painel Databases com databases → coleções e views → campos inferidos e índices.
+- Realce e autocomplete de coleções, métodos, campos e operadores `$`.
+- O CLI (`databasetui query`) e o MCP funcionam com conexões MongoDB, somente leitura
+  por padrão, com as mesmas regras de escrita que já têm.
+- Mais tarde: transações (replica set), explain como árvore de plano, agente de IA e
+  SQL→Mongo.
+- Interface em inglês e português; documentação de guia nos dois idiomas.
+
+Não-objetivos:
+
+- Embutir o mongosh inteiro (a API dele é TypeScript para Node.js). Implementamos a API
+  do shell que importa, em Rust, exposta ao JavaScript (§7.4).
+- Editar células na grade: o DatabaseTUI não edita células em nenhum banco hoje.
+- Visão em árvore com expandir e recolher na primeira entrega; a visão em texto JSON
+  vem antes (§7.6).
+- Autenticação além de SCRAM e sem senha na primeira entrega (X.509, AWS IAM, OIDC,
+  Kerberos e LDAP ficam para depois, conforme pedirem).
+- Outros bancos NoSQL (Redis, Cassandra, DynamoDB). A etapa 1 deixa o caminho aberto,
+  mas nenhum deles entra aqui.
+- Criptografia no cliente (CSFLE/Queryable Encryption), GridFS, change streams.
+
+Anti-objetivos (falha mesmo que funcione):
+
+- **Uma escrita escapar do modo somente leitura.** CLI, MCP e agente de IA prometem que
+  nada é alterado sem permissão. No MongoDB não existe `BEGIN READ ONLY`; a promessa
+  passa a depender da nossa barreira por operação (§7.8), que precisa ser à prova de
+  qualquer JavaScript que o usuário ou uma IA escreva.
+- **O JavaScript alcançar a máquina.** Nada de arquivos, rede, processos ou variáveis
+  de ambiente a partir do script. O motor só vê o que expomos.
+- **Travar a interface.** O script roda fora da thread da UI e todo script pode ser
+  cancelado, inclusive um loop infinito que não fala com o banco.
+- **Quebrar quem usa SQL.** A etapa 1 é uma refatoração sem mudança visível; os testes
+  e snapshots de hoje passam sem ajuste.
+- **Uma dependência de TLS nova** (OpenSSL ou aws-lc), ou certificados que ignoram os do
+  sistema. A regra vale para o Mongo como valeu para os outros drivers (§7.3).
+
+## 4. Abordagens consideradas
+
+### 4.1 O que o usuário digita
+
+1. **Motor JavaScript embutido, com a API do shell escrita em Rust** (escolhida, com o
+   usuário). Igual ao DataGrip no que o usuário vê: JS de verdade, variáveis, loops,
+   colar de um tutorial. Toda operação no banco passa por uma função Rust nossa, e é
+   ali que o modo somente leitura e a confirmação em produção são checados, sem
+   interpretar texto (§7.8).
+2. Parser de um subconjunto (`db.x.find({...}).sort(...)` sem variáveis). Mais simples,
+   mas quem vem do DataGrip ou do mongosh sente a falta de JS na primeira consulta.
+3. Só SQL traduzido. Reaproveita o editor, mas vaza (arrays, documentos aninhados) e
+   não é o que o público do Mongo pede. Vira a etapa 5, como no DataGrip, ao lado do JS.
+
+### 4.2 Qual motor JavaScript
+
+Medido em 2026-12-12 com `lto = "thin"`, `codegen-units = 1` e `strip`, iguais ao
+perfil de release do projeto; um binário vazio tem 339 KB:
+
+| Motor | Crate | Acrescenta | Observações |
+|---|---|---|---|
+| **QuickJS-ng** | `rquickjs` 0.15 (MIT) | **+1,2 MB** | C compilado pelo `cc`, como o SQLite e o `ring` já são; bindings prontos para os quatro alvos de release (`x86_64`/`aarch64-unknown-linux-musl`, `x86_64`/`aarch64-apple-darwin`); interrupt handler, limite de memória e de pilha |
+| Boa | `boa_engine` 0.22 (MIT/Unlicense) | +9,1 MB | Rust puro, mas sete vezes maior e mais lento |
+| V8 (`deno_core`) | — | dezenas de MB | Fora de questão para um binário estático pequeno |
+
+Escolha: **QuickJS via `rquickjs`**.
+
+### 4.3 TLS do driver
+
+O crate oficial `mongodb` (3.11) só oferece TLS por rustls com **aws-lc fixo no código**
+(`rustls/aws_lc_rs` na feature `rustls-tls`) ou por OpenSSL, e usa os certificados do
+`webpki-roots` em vez dos do sistema. Opções:
+
+- A. Aceitar o aws-lc. Zero manutenção, mas dois provedores de criptografia, toolchain C
+  maior nos builds musl e certificados do sistema ignorados (CA de empresa não funciona).
+- B. Um fork com um patch pequeno em `src/runtime/tls_rustls.rs`: `ring` como provedor e
+  as raízes de `rustls-native-certs` (mais o `tls_ca`), via `[patch.crates-io]`.
+- **C. B agora e um PR upstream** pedindo uma feature `rustls-tls-ring` (ou
+  um `ClientConfig` fornecido pelo usuário). Quando o PR entrar, o fork sai. **Escolhida.**
+
+Consequência registrada: enquanto houver dependência git, o `cargo publish` para o
+crates.io (listado em "Future channels" de `docs/RELEASING.md`) não é possível. Hoje só
+existem GitHub Releases e `install.sh`, então nada muda agora.
+
+### 4.4 Como o MongoDB entra no modelo de árvore
+
+- **Como o MySQL** (escolhida): sem nível de database acima de schemas; cada database do
+  Mongo aparece como um "schema", e `use_database` troca o `db` do contexto JS. Um
+  `mongodb::Client` atende todos os databases, então um worker de metadados por conexão
+  basta, como no MySQL.
+- Como o PostgreSQL (nível de database, um worker por database): abriria um cliente por
+  database sem ganho nenhum, porque o Mongo não tem schemas dentro do database.
+
+## 5. Etapas e entregas
+
+```mermaid
+flowchart LR
+  E1["1. Núcleo neutro<br/>(sem Mongo)"] --> E2["2. MVP somente leitura"]
+  E2 --> E3["3. Escrita"]
+  E3 --> E4["4. Transações, explain,<br/>IA, autocomplete pleno"]
+  E4 --> E5["5. SQL→Mongo"]
+```
+
+| Etapa | PR(s) | Conteúdo | Visível ao usuário |
+|---|---|---|---|
+| 1 | 1 | `lang` (linguagem por conexão), `TokenKind` neutro, capacidades por `DriverKind` no lugar dos `match` espalhados, colunas que crescem no `ResultSet`, `Value::Missing` | nada |
+| 2a | 1 | fork do driver (TLS), `DriverKind::Mongodb`, formulário, Docker, `db::mongo` com o motor JS e as operações de leitura, grade, visão de texto | conectar e consultar |
+| 2b | 1 | árvore (databases, coleções, campos, índices), realce, autocomplete básico | navegar |
+| 2c | 1 | CLI e MCP somente leitura, guia en/pt-BR, README | CLI e MCP |
+| 3 | 1 | escrita na TUI, confirmação em produção, `--write` no CLI, escrita no MCP | escrever |
+| 4 | 2–3 | transações em replica set, explain → árvore de plano, agente de IA, autocomplete dentro de filtros e pipelines | — |
+| 5 | 1–2 | SQL→Mongo | — |
+
+Cada PR passa sozinho no CI, atualiza o `CHANGELOG.md` em `[Unreleased]` e, a partir da
+2a, os testes de integração do Mongo (§10).
+
+## 6. Etapa 1: núcleo neutro
+
+Sem Mongo. O objetivo é que o código pergunte "o que esta conexão sabe fazer?" em vez
+de "qual é o banco?".
+
+### 6.1 `lang`: a linguagem de uma conexão
+
+Módulo novo `src/lang/mod.rs`:
+
+```rust
+pub enum Language {
+    Sql(Dialect),
+    // Etapa 2: MongoShell,
+}
+
+impl DriverKind {
+    pub fn language(self) -> Language;
+    pub fn caps(self) -> Caps;
+}
+```
+
+As funções de texto que hoje o app chama direto em `crate::sql` passam a ter uma porta
+de entrada por `Language`: `lang::tokenize`, `lang::tokenize_from`,
+`lang::split_statements`, `lang::statement_at`, `lang::classify`, `lang::parts_at`,
+`lang::is_explain` e `lang::destructive`. Para `Language::Sql(d)` elas só delegam ao
+`sql` de hoje; o `sql` não muda.
+
+Os chamadores fora de `src/sql/` (cerca de 40 arquivos: editor, app, export, CLI, MCP,
+IA, formatador, snippets) passam a usar `lang` quando o que fazem depende da linguagem.
+O formatador e o `EXPLAIN` de SQL continuam chamando `sql` direto, atrás de uma
+capacidade (`caps.format`, `caps.explain`).
+
+### 6.2 `TokenKind` neutro
+
+`TokenKind` sai de `sql::lexer` para `lang::token` (o `sql` reexporta para não mexer
+nos usos internos). O realce do editor (`editor::tokens::TokenCache`, `editor::view`)
+passa a depender só de `lang`. O lexer de JS da etapa 2 produz os mesmos
+`TokenKind`; um `Regex` e um `Template` novos ficam como `String` para o tema.
+
+### 6.3 Capacidades em vez de `match DriverKind`
+
+`Caps` (estática, conhecida antes de conectar): `database_level`, `schemas`,
+`transactions`, `explain`, `format`, `foreign_keys`, `params` (placeholders `${x}` etc.),
+`run_part` (subquery/CTE sob o cursor), `structure_noun` (tabela ou coleção, para as
+mensagens), `default_port`. Os `match DriverKind::…` fora de `src/db/` (cerca de 30, em
+`ui/modal*`, `docker/detect.rs`, `app/completion/meta.rs`, `ui/icons.rs`,
+`headless/target.rs`, `config/settings.rs`, `metadata.rs` e outros) passam a consultar
+`caps` onde a pergunta é de capacidade; onde a pergunta é mesmo "qual produto" (ícone,
+nome, imagem do Docker), o `match` fica.
+
+`metadata::has_database_level` passa a ler `caps`. `Session::has_database_level`
+continua no trait (o servidor pode responder diferente do esperado).
+
+### 6.4 Resultado: colunas que crescem e campo ausente
+
+Dois acréscimos genéricos que a etapa 2 precisa e que não mudam nada para SQL:
+
+- `SinkMsg::MoreColumns(Vec<Column>)` e `SessionEvent::MoreColumns`: colunas novas
+  depois das primeiras linhas. `ResultSet::extend_columns` acrescenta as colunas no fim
+  e preenche as linhas já carregadas com `Value::Missing` (as larguras em cache
+  continuam válidas, porque só se acrescenta). A grade, a seleção, a cópia e a
+  exportação já leem o número de colunas do `ResultSet`.
+- `Value::Missing`: o campo não existe no documento, que é diferente de `null`. A grade
+  desenha vazio, no estilo de texto apagado do tema; CSV e TSV, vazio; JSON e JSON
+  Lines, a chave omitida; Markdown, HTML e texto alinhado, vazio; `SQL INSERT`, `NULL`.
+  Agregados da seleção o ignoram como ignoram `NULL`.
+
+### 6.5 Critério de pronto da etapa 1
+
+`cargo test`, os snapshots `insta` e os testes de integração passam **sem nenhum
+snapshot alterado**. Um teste novo garante que `DriverKind::language()` e `caps()`
+respondem para todos os tipos.
+
+## 7. Etapas 2 e 3: o MongoDB
+
+### 7.1 Conexão e `connections.toml`
+
+- `DriverKind::Mongodb` (`kind = "mongodb"`), `Product::Mongodb`, versão mínima
+  **6.0**: ainda comum em produção, e o mesmo critério generoso do PostgreSQL 13 e do
+  MySQL 8.0, que o projeto aceita mesmo fora do suporte oficial. Os testes rodam 6.0
+  e 8.0.
+- Reaproveita `ConnectionParams::Network` (host, porta, usuário, database, senha,
+  `tls`, `tls_ca`, `ssh`, `docker`), com uma subtabela nova e opcional
+  `[connection.mongo]`:
+
+  ```toml
+  [[connection]]
+  id = "c1"
+  name = "Atlas produção"
+  kind = "mongodb"
+  host = "cluster0.abcde.mongodb.net"
+  port = 27017
+  user = "app"
+  database = "loja"          # database inicial do `db`
+  password = "keyring"
+  tls = "verify-full"
+
+  [connection.mongo]
+  srv = true                 # mongodb+srv://
+  auth_source = "admin"
+  replica_set = "atlas-xyz"  # opcional
+  options = "retryWrites=true&w=majority"  # resto da URI, sem credenciais
+  ```
+
+- O formulário ganha um campo **"Colar URI"** que preenche os campos a partir de uma URI
+  e a descarta: usuário e senha saem da URI, a senha vai para o fluxo de senha normal
+  (keyring ou perguntar) e nunca é gravada no TOML. Opções de URI desconhecidas ficam
+  em `options`; as de credencial (`authMechanismProperties` com segredos) são recusadas
+  com uma mensagem.
+- `srv = true` faz a busca SRV/TXT do DNS (feature `dns-resolver` do driver) e
+  ignora a porta.
+- **Túnel SSH:** força `directConnection=true` (a descoberta dos membros de um replica
+  set não passa pelo túnel) e recusa `srv = true`, com a mensagem explicando por quê.
+- **Docker:** `docker/detect.rs` reconhece as imagens `mongo` e `mongodb/mongodb-*`,
+  porta padrão 27017.
+- Autenticação: SCRAM-SHA-256 e SCRAM-SHA-1 (o driver negocia) e sem autenticação.
+
+### 7.2 Dependências
+
+```toml
+mongodb = { version = "3.11", default-features = false, features = ["rustls-tls", "dns-resolver", "compat-3-3-0", "bson-3"] }
+bson = "3"
+rquickjs = { version = "0.15", default-features = false, features = [...] }
+```
+
+As features exatas (inclusive a de `rquickjs` para classes Rust e conversão de
+valores) são do plano. `deny.toml` ganha `allow-git` para o fork. Se a versão escolhida
+do `mongodb` exigir Rust acima do `rust-version` do projeto (a 3.11 declara 1.94.1),
+o plano escolhe entre subir o `rust-version` ou fixar a 3.10.
+
+### 7.3 O fork do driver (TLS)
+
+Repositório `brabao/mongo-rust-driver`, branch `dbtui-ring`, com o patch em
+`src/runtime/tls_rustls.rs`:
+
+- `crypto::ring` no lugar de `crypto::aws_lc_rs`, e as features do `rustls` e do
+  `tokio-rustls` trocadas para `ring`;
+- raízes de `rustls-native-certs` (como `src/net.rs` faz para o agente de IA), mais o
+  `tlsCAFile` quando houver (o nosso `tls_ca`).
+
+O mesmo patch vira um PR upstream, que propõe uma feature e não troca o padrão deles.
+O `Cargo.toml` aponta para um `rev` fixo, e o `CONTRIBUTING.md` explica como atualizar
+o fork a cada versão nova do `mongodb`. O job de release continua sem aws-lc nem
+OpenSSL, e um teste do CI garante isso (`cargo tree -i aws-lc-rs` e `-i openssl-sys`
+vazios).
+
+### 7.4 O motor JavaScript
+
+- **Uma thread por sessão.** O `db::mongo::MongoSession` (o `Session` do trait) cria
+  uma thread de sistema que é dona do `rquickjs::Runtime` e do `Context`; a sessão fala
+  com ela por canais. Assim o `Session: Send` vale sem exigir nada do motor.
+- **Semântica síncrona, como o mongosh.** `db.c.find().toArray()` devolve o array, sem
+  `await`. As funções Rust expostas ao JS fazem `Handle::block_on` da chamada ao driver
+  (permitido, porque a thread do motor não é do runtime do tokio), dentro de um
+  `select!` com o cancelamento (§7.9).
+- **O contexto vive com a aba.** `var x = ...` numa execução está disponível na próxima,
+  como no console do DataGrip e no mongosh. Reconectar ou trocar a conexão da aba cria
+  um contexto novo.
+- **Caixa de areia.** Só o que expomos: sem `std`/`os` do QuickJS, sem `import`, sem
+  `eval` de módulos, sem acesso a arquivos, rede, processos ou ambiente. Limite de
+  memória de 256 MB e de pilha de 1 MB por contexto (configuráveis em
+  `[mongodb]` do `config.toml`); estourar vira erro da execução, não do app.
+- **O que existe no escopo global:**
+  - `db` (o database atual), `db.getSiblingDB(nome)`, `db.<coleção>` e
+    `db.getCollection(nome)` (para nomes com ponto ou espaço, a pendência que o
+    DataGrip documentou);
+  - em coleção: `find`, `findOne`, `aggregate`, `countDocuments`,
+    `estimatedDocumentCount`, `distinct`, `getIndexes`, `stats`; e, na etapa 3,
+    `insertOne`, `insertMany`, `updateOne`, `updateMany`, `replaceOne`, `deleteOne`,
+    `deleteMany`, `findOneAndUpdate`, `findOneAndReplace`, `findOneAndDelete`,
+    `bulkWrite`, `createIndex`, `dropIndex`, `drop`, `renameCollection`;
+  - em cursor: `sort`, `limit`, `skip`, `project`/projeção como segundo argumento,
+    `hint`, `maxTimeMS`, `batchSize`, `toArray`, `forEach`, `map`, `hasNext`, `next`,
+    `count` (como o mongosh, via `countDocuments`); `explain` na etapa 4;
+  - em database: `getCollectionNames`, `getCollectionInfos`, `runCommand` (§7.8),
+    `stats`, `createCollection`, `createView` e `dropDatabase` (etapa 3);
+  - construtores do shell: `ObjectId`, `ISODate`, `Date`, `NumberInt`, `NumberLong`,
+    `NumberDecimal`, `UUID`, `BinData`, `Timestamp`, `MinKey`, `MaxKey`; `print`,
+    `printjson` (vão para a visão de texto do resultado, §7.6).
+- **Comandos do shell que não são JS** (`use loja`, `show dbs`, `show databases`,
+  `show collections`, `it`) são reconhecidos pelo lexer quando ocupam o statement
+  inteiro e traduzidos antes do motor: `use` vira `UseDatabase` (como o `USE` do MySQL,
+  o banco da aba muda), `show ...` vira a consulta correspondente.
+- Método que não existe: erro com a lista do que existe naquele objeto (o mongosh faz
+  parecido), localizado.
+- **Conversão de valores** entre JS e BSON: objetos JS viram documentos na ordem das
+  chaves; números inteiros que cabem em 32 bits viram Int32, os outros Double, como no
+  mongosh; `NumberLong` e `NumberDecimal` preservam o tipo. Na volta, cada tipo BSON
+  tem uma classe JS que o representa e volta igual.
+
+### 7.5 Script, statements e execução
+
+- **Lexer de JavaScript** em `src/mongo/lexer.rs`, tolerante como o de SQL: strings
+  com aspas simples, duplas e template literals (com `${}` aninhado), regex literal
+  (decidido pelo token anterior), comentários, números, identificadores, pontuação.
+  Produz `TokenKind` (§6.2) e o estado entre linhas para o `TokenCache`.
+- **Statements:** os statements de nível zero do script, separados por `;` ou por
+  quebra de linha onde o JS inseriria ponto e vírgula. Uma regra simples cobre o uso
+  real: uma quebra de linha fecha o statement quando os parênteses, colchetes e chaves
+  estão fechados e a próxima linha não começa com `.`, operador ou `,`. Isso mantém
+  junto o encadeamento em várias linhas:
+
+  ```js
+  db.pedidos
+    .find({ status: "pago" })
+    .sort({ criado_em: -1 })
+  ```
+
+- **F5** roda o statement sob o cursor, e a seleção roda os statements dela em ordem,
+  cada um com a sua aba de resultado, como no SQL. Como o contexto é da aba, uma
+  variável definida num statement serve aos seguintes.
+- **Qual valor vira resultado:** o valor final do statement. Cursor (de `find` ou
+  `aggregate`) é lido em lotes e vai para a grade com paginação. Array de documentos e
+  documento único também vão para a grade. Um escalar vira uma linha e uma coluna
+  (`result`). `undefined` (uma atribuição, `forEach`) e as saídas de `print` vão para a
+  visão de texto. O resultado de uma escrita vira `ExecSummary` com `rows_affected`
+  (`insertedCount`, `modifiedCount`, `deletedCount`) e o documento de resposta na
+  visão de texto.
+- **`StatementKind`**: `Select` para leituras, `Insert`/`Update`/`Delete` para as
+  escritas correspondentes, `Ddl` para índices, coleções e drop, `Other` para o resto.
+  Vem da operação que de fato rodou, não do texto.
+
+### 7.6 Resultado: grade e texto
+
+- **Colunas:** as chaves de primeiro nível, na ordem em que aparecem, a partir dos
+  documentos do primeiro lote (até 100), com `_id` sempre primeiro. Chaves novas nos
+  lotes seguintes chegam por `MoreColumns` (§6.4). O `type_name` da coluna é o tipo
+  BSON visto (`objectId`, `string`, `int`, `long`, `double`, `decimal`, `bool`, `date`,
+  `object`, `array`, `binData`, ...), ou `mixed`.
+- **Valores:**
+
+  | BSON | `Value` | Na grade |
+  |---|---|---|
+  | ausente | `Missing` | vazio, apagado |
+  | null | `Null` | `NULL` |
+  | bool | `Bool` | `true` |
+  | int32, int64 | `Int` | `42` |
+  | double | `Float` | `3.14` |
+  | decimal128 | `Decimal` | `10.50` |
+  | string | `Text` | texto |
+  | date | `Timestamp` | ISO 8601 em UTC (`2026-12-12T10:00:00.000Z`) |
+  | objectId | `Other` | `ObjectId("65f0…")` |
+  | binData subtipo 4 | `Uuid` | `UUID("…")` |
+  | binData outros | `Bytes` | `0x…` |
+  | documento, array | `Json` | Extended JSON relaxado, compacto |
+  | timestamp, regex, minKey, maxKey, código | `Other` | Extended JSON relaxado |
+
+  A exportação JSON escreve o documento original em Extended JSON relaxado (as colunas
+  remontam o documento, e `Json` é reinserido como objeto, não como texto).
+- **Visão de texto:** uma tecla (e o botão no cabeçalho do Result) alterna a aba de
+  resultado entre a grade e o texto: os documentos carregados em Extended JSON relaxado,
+  indentados, com realce, mais o que `print`/`printjson` escreveram. É a "Text view" do
+  DataGrip. A visão é montada das linhas carregadas (sem guardar uma segunda cópia dos
+  documentos), e a rolagem pede mais páginas como a grade. Vale também para resultados
+  SQL, onde mostra as linhas como objetos JSON.
+- A visão em árvore com expandir e recolher fica para depois do MVP; o visualizador de
+  texto que já existe abre uma célula `Json` formatada.
+
+### 7.7 Estrutura: árvore, descrição e autocomplete
+
+- **Árvore** (modelo MySQL, §4.4): conexão → databases (`listDatabaseNames`; sem
+  permissão para listar, o database da conexão) → coleções e views
+  (`listCollections`, `TableType::Table` e `View`; `system.*` escondidas) → campos e
+  índices.
+- **Campos inferidos por amostra:** `$sample` de **100** documentos por coleção
+  (`[mongodb] sample_size` no `config.toml`, de 1 a 10000), em vez dos 10 primeiros do
+  DataGrip, que erra muito em coleções heterogêneas. Campos aninhados aparecem com
+  caminho (`endereco.cidade`) até 3 níveis; arrays de documentos com `[]`
+  (`itens[].sku`). O tipo é a união dos tipos vistos (`string|null`) e `nullable` é
+  verdadeiro quando algum documento não tem o campo ou tem `null`.
+- `describe_table` responde com esses campos (`ColumnInfo`) e os índices de
+  `listIndexes` (`IndexInfo`; únicos, TTL e parciais marcados). `foreign_keys`
+  responde vazio. `schema_columns` faz a amostra de todas as coleções do database, em
+  paralelo com no máximo 4 por vez.
+- **Realce** pelo lexer de §7.5.
+- **Autocomplete, etapa 2b:** depois de `db.`, as coleções e os métodos de database;
+  depois de `db.<coleção>.`, os métodos de coleção; depois de `).`, os de cursor; e
+  `use ` → databases. Vem da mesma `Catalog`, com uma análise de contexto própria em
+  `src/mongo/complete.rs`, no molde de `sql::complete` (pura, sem I/O).
+- **Autocomplete, etapa 4:** dentro de um filtro ou de um estágio de pipeline, os campos
+  da coleção e os operadores `$` que cabem naquela posição.
+
+### 7.8 Segurança: a barreira por operação
+
+Toda função Rust exposta ao JS que chega ao servidor declara a classe da operação antes
+de qualquer I/O:
+
+| Classe | Exemplos |
+|---|---|
+| `Read` | `find`, `aggregate` sem `$out`/`$merge`, `countDocuments`, `distinct`, `listCollections`, `listIndexes`, `stats`, `explain` |
+| `Write` | `insert*`, `update*` com filtro não vazio, `replaceOne`, `delete*` com filtro não vazio, `findOneAnd*`, `bulkWrite`, `aggregate` com `$out`/`$merge`, `createIndex`, `createCollection`, `createView` |
+| `Destructive` | `drop`, `dropDatabase`, `dropIndex`, `renameCollection`, `deleteMany({})`, `updateMany({}, ...)` e `bulkWrite` com algum desses |
+| `Admin` | `runCommand` fora da lista de leitura, `killOp`, comandos de usuário, papel e configuração |
+
+`runCommand` só é `Read` para uma lista fechada (`ping`, `buildInfo`, `hello`,
+`serverStatus`, `dbStats`, `collStats`, `listCollections`, `listIndexes`,
+`listDatabases`, `count`, `distinct`, `find` e `aggregate` sem `$out`/`$merge`,
+`explain` de um deles). Qualquer outro nome é `Admin`.
+
+O que cada modo faz com cada classe:
+
+| Sessão | `Read` | `Write` | `Destructive` | `Admin` |
+|---|---|---|---|---|
+| Somente leitura (CLI padrão, MCP sem escrita, IA modo Leitura) | roda | recusa | recusa | recusa |
+| TUI, conexão comum | roda | roda | roda | roda |
+| TUI, produção | roda | roda | **pergunta** | **pergunta** |
+| CLI `--write`, comum | roda | roda | roda | recusa |
+| CLI `--write --allow-production`, produção | roda | roda | recusa (como hoje) | recusa |
+| MCP com escrita permitida | roda | pede aprovação como hoje | idem | recusa |
+
+- "Recusa" é um `DbError::Unsupported` localizado, que aborta o script naquele ponto,
+  antes de qualquer byte ir ao servidor. A mensagem diz qual operação e por quê.
+- **"Pergunta" acontece no meio do script.** Diferente do SQL, onde a confirmação é
+  feita antes de rodar (`sql::safety::destructive` sobre o texto), aqui a classe só é
+  conhecida quando a função é chamada. A thread do motor fica parada num canal; o
+  worker emite `SessionEvent::ConfirmOp { run_id, op, detail }`; o app abre o mesmo
+  `Modal::ConfirmDestructive` com o texto da operação e responde com
+  `SessionCommand::ConfirmOpAnswer { run_id, allow }`. Cancelar ou fechar a aba
+  responde `false`. Esse protocolo é a peça nova do worker e entra na etapa 3.
+- O filtro "vazio" é checado depois da conversão para BSON e é literal: filtro ausente
+  ou documento sem chaves. Um filtro com chaves que casa tudo
+  (`{_id: {$exists: true}}`) não conta, como o `DELETE ... WHERE 1=1` também não conta
+  no SQL.
+- **A garantia completa continua sendo um usuário do banco sem permissão de escrita**,
+  como a documentação já diz para os bancos SQL. O guia do Mongo recomenda o papel
+  `read`.
+- Testes de tabela cobrem cada método e cada caso de `runCommand`, `aggregate` e
+  `bulkWrite`, e um teste roda scripts adversariais (o método guardado numa variável,
+  chamado por `apply`/`call`, por índice `db["c"]`, dentro de um loop, por
+  `getSiblingDB`) e confirma que nenhum chega ao servidor numa sessão somente leitura.
+
+### 7.9 Cancelamento
+
+- **No motor:** o `CancelHandle` liga uma flag que o interrupt handler do QuickJS lê, o
+  que interrompe também um loop que não fala com o banco.
+- **No servidor:** cada operação leva `comment: "dbtui:<sessão>:<geração>"`. O cancel
+  abre um cliente lateral curto, como o `pg_cancel_backend` faz, e roda `killOp` para
+  as operações com esse comentário em `$currentOp`. Sem permissão para `killOp`, o
+  cancel ainda solta o motor, e a operação no servidor termina sozinha. A mensagem
+  avisa.
+- `maxTimeMS` não é posto por padrão. O tempo limite do agente de IA e do MCP usa o
+  mesmo cancelamento.
+- `cancel_retry` é `None`; `release_policy` é `CancelThenDrain` (sem transação aberta,
+  cancelar só descarta o cursor).
+
+### 7.10 CLI e MCP (etapa 2c, escrita na etapa 3)
+
+- `databasetui query -c meu-mongo 'db.pedidos.find({status: "pago"})'` roda o script
+  numa sessão somente leitura (§7.8), com a saída nos formatos de hoje (JSON com o
+  documento original, Markdown e CSV pelas colunas). `tables` lista coleções e
+  `describe` mostra campos inferidos e índices.
+- No MCP, `list_connections` informa a linguagem de cada conexão (`sql` ou
+  `mongodb-shell`), e a descrição da ferramenta `query` diz que conexões MongoDB
+  recebem JavaScript do shell. O parâmetro continua se chamando `sql`, por
+  compatibilidade com quem já usa, e um `script` sinônimo é aceito. As outras
+  ferramentas não mudam de nome.
+- As regras de escrita (`--write`, `--allow-production`, aprovação no MCP) seguem a
+  tabela de §7.8.
+
+### 7.11 Transações (etapa 4)
+
+- Só em replica set ou cluster shardado (`hello` informa). Em standalone,
+  `set_tx_mode(Manual)` devolve `Unsupported`, e a aba fica sempre em autocommit, com o
+  motivo na dica do indicador.
+- Em replica set, o modo manual abre uma `ClientSession` e chama `startTransaction`
+  na primeira operação; F7 e F8 fazem `commitTransaction` e `abortTransaction`;
+  `TxState` vem de um tracker próprio (o `db::tx::Tracker` é de SQL).
+- O agente de IA no modo Livre só fica disponível em conexões com transação.
+
+### 7.12 Explain (etapa 4)
+
+`Session::explain` roda o comando `explain` com verbosidade `queryPlanner` ou, com
+`analyze`, `executionStats`, sobre o `find` ou o `aggregate` do statement. O
+conversor `plan::mongo` transforma `winningPlan`/`executionStats` (estágios `COLLSCAN`,
+`IXSCAN`, `FETCH`, `SORT`, `PROJECTION_*`, `$lookup` etc.) na árvore `Plan` que a
+tela de plano já desenha, com documentos examinados e devolvidos como métricas.
+`analyze` de uma escrita é recusado; o Mongo executaria a escrita.
+
+### 7.13 Agente de IA (etapa 4)
+
+As ferramentas de estrutura respondem com coleções e campos inferidos; `run_sql`
+ganha o sinônimo `run_query`, e o prompt de sistema diz que a conexão fala JavaScript
+do shell e lista os métodos aceitos. O modo Leitura usa a barreira de §7.8. O aviso de
+primeiro uso não muda.
+
+## 8. Etapa 5: SQL→Mongo
+
+Igual ao DataGrip: só `SELECT` com `JOIN` (vira `$lookup`), `WHERE` (`$match`),
+`GROUP BY`/`HAVING` (`$group` e `$match`), `ORDER BY`, `LIMIT` e `OFFSET`. A tradução
+gera o script JS do pipeline, e um comando "Mostrar o JS gerado" abre o script numa
+aba nova. Reaproveita o lexer, a divisão de statements e o autocomplete de SQL, com o
+catálogo do Mongo. Uma aba numa conexão MongoDB escolhe a linguagem pela primeira
+palavra do statement (`SELECT`/`WITH` → SQL). O desenho detalhado fica para um spec
+próprio quando a etapa chegar.
+
+## 9. Mudanças no núcleo (resumo)
+
+| Onde | O quê | Etapa |
+|---|---|---|
+| `src/lang/` | `Language`, `Caps`, `TokenKind`, portas de entrada | 1 |
+| `src/db/types.rs` | `Value::Missing`, `DriverKind::Mongodb`, `Product::Mongodb` | 1, 2a |
+| `src/db/types.rs`, `src/result.rs` | `SinkMsg::MoreColumns`, `ResultSet::extend_columns` | 1 |
+| `src/db/worker.rs` | `SessionEvent::MoreColumns`; `ConfirmOp`/`ConfirmOpAnswer` | 1, 3 |
+| `src/db/mongo/` | `MongoDriver`, `MongoSession`, motor, barreira, conversão BSON | 2a |
+| `src/mongo/` | lexer, statements, autocomplete (puros) | 2a, 2b |
+| `src/config/connections.rs` | `[connection.mongo]` | 2a |
+| `src/ui/modal/connection_form.rs` | campos do Mongo, "Colar URI" | 2a |
+| `src/ui/` | visão de texto do Result | 2a |
+| `src/docker/detect.rs` | imagens do Mongo | 2a |
+| `src/headless/`, `src/cli/`, `src/mcp/` | linguagem por conexão, barreira | 2c, 3 |
+| `src/plan/mongo.rs` | conversor do explain | 4 |
+
+## 10. Testes
+
+- **Unidade, sem servidor:** lexer de JS (tabela de entradas, inclusive regex contra
+  divisão, template literal aninhado, comentário não fechado), divisão de statements
+  (encadeamento em várias linhas), comandos de shell, conversão BSON↔`Value`↔JS em
+  ida e volta, classe de cada operação (§7.8), parse da URI (inclusive senha nunca
+  gravada), `ResultSet::extend_columns`, exportação com `Missing`.
+- **Motor com servidor falso:** o `db::testing` ganha um modo documento, que permite
+  rodar o motor, a barreira e o cancelamento (loop infinito interrompido) sem Docker.
+- **Integração** (`tests/net_mongo*.rs`, `DBTUI_IT=1`): serviços novos no
+  `compose.yaml`:
+
+  | Serviço | Imagem | Porta |
+  |---|---|---|
+  | `mongo60` | `mongo:6.0` | 27060 |
+  | `mongo80` | `mongo:8.0` | 27080 |
+  | `mongo80-rs` | `mongo:8.0` com `--replSet rs0`, nó único iniciado no healthcheck | 27081 |
+
+  Cobrem conexão com e sem senha, TLS com CA própria (certificados gerados como os de
+  hoje), túnel SSH pelo `ssh-bastion`, paginação de cursor grande, colunas que
+  aparecem tarde, cancelamento com `killOp`, a barreira contra o servidor de verdade e,
+  na etapa 4, transações no `mongo80-rs`. Os dados de teste usam coleções com nomes
+  únicos por teste, que são apagadas no fim.
+- **Snapshots** (`insta`) do formulário com os campos do Mongo, da árvore, da grade com
+  `Missing` e da visão de texto, em 80x24, en e pt-BR.
+- **CI:** o job que confere o binário de release ganha a checagem de que nem aws-lc nem
+  OpenSSL entraram (§7.3).
+
+## 11. Documentação
+
+- `docs/en/guides/mongodb.md` e `docs/pt-BR/guides/mongodb.md`: conectar (URI, Atlas,
+  SSH), o que o editor aceita (a lista de métodos), resultado e visão de texto,
+  segurança (a tabela de §7.8 e a recomendação do papel `read`), limitações.
+- README (en e pt-BR): MongoDB na frase de abertura e na lista de conexões.
+- `docs/ARCHITECTURE.md`: os módulos `lang`, `mongo` e `db::mongo`, a thread do motor e
+  a barreira.
+- `CONTRIBUTING.md`: os serviços novos do `compose.yaml` e como atualizar o fork do
+  driver.
+- `CHANGELOG.md` em cada PR.
+- Um GIF de demonstração, `docs/media/mongodb.gif`, com o roteiro de
+  `scripts/demos.sh`, junto da 2c.
+
+## 12. Decisões tomadas pelo arquiteto (delegadas pelo usuário)
+
+O usuário decidiu: suporte a MongoDB com o DataGrip como referência; motor JavaScript
+embutido com a API do shell em Rust; SQL→Mongo numa etapa posterior; entregas em
+etapas, começando pela refatoração. O resto foi delegado ao arquiteto:
+
+1. **QuickJS via `rquickjs`** como motor: +1,2 MB contra +9,1 MB do Boa, medidos;
+   bindings prontos para os quatro alvos de release (§4.2).
+2. **TLS pela opção C**: fork com `ring` e certificados do sistema agora, PR upstream em
+   paralelo; adia o `cargo publish` enquanto o fork existir (§4.3, §7.3).
+3. **Modelo de árvore do MySQL** (databases como schemas, um worker de metadados por
+   conexão) (§4.4).
+4. **Uma thread de sistema por sessão** para o motor, com chamadas síncronas ao
+   driver, como o mongosh (§7.4).
+5. **Contexto JS por aba**, que sobrevive entre execuções (§7.4).
+6. **Barreira por operação no Rust**, e confirmação de produção no meio do script por um
+   evento novo do worker (§7.8).
+7. **Amostra de 100 documentos** com `$sample`, configurável, em vez dos 10 primeiros
+   (§7.7).
+8. **`Value::Missing`** distinto de `Null`, e colunas que crescem durante a leitura
+   (§6.4).
+9. **Visão de texto antes da árvore**; a árvore fica para depois (§7.6).
+10. **MongoDB 6.0** como versão mínima, testes em 6.0 e 8.0 (§7.1).
+11. **Autenticação SCRAM** na primeira entrega (§3).
+12. **Parâmetro `sql` mantido no MCP**, com `script` como sinônimo, para não quebrar
+    clientes (§7.10).
+13. **Cancelamento por `comment` + `killOp`** num cliente lateral, além do interrupt do
+    motor (§7.9).
+14. **Regra literal de filtro vazio** para `Destructive`, como a do `DELETE` sem `WHERE`
+    (§7.8).
+
+## 13. Deixado para o plano
+
+- As features exatas de `mongodb`, `bson` e `rquickjs`, e a decisão sobre o
+  `rust-version` (§7.2).
+- A ordem dos commits dentro de cada PR e como dividir a etapa 1 se ela ficar grande
+  demais para uma revisão.
+- Os nomes finais das teclas (alternar grade/texto) e das mensagens em `i18n`.
+- O formato exato das mensagens de erro de método inexistente.
+- Como gerar e guardar os certificados de teste do Mongo (no molde dos de PostgreSQL e
+  MySQL de hoje).
