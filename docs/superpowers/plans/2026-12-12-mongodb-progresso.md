@@ -46,7 +46,8 @@ antes da execução, commit `ae6856a`).
 | 3. `DriverKind::Mongodb`, `[connection.mongo]`, `Language::MongoShell` | concluída, revisão limpa | `b9f2e41`, `758fb5c` |
 | 4. URI do MongoDB | concluída, revisão limpa | `e8c0cb7` |
 | 5. BSON → `Value` e colunas | concluída, uma rodada de correção, revisão limpa | `072109e`, `e701c3d` |
-| 6–20 | pendentes | — |
+| 6. barreira (classes de operação) | concluída, revisão limpa | `471957d` |
+| 7–20 | pendentes | — |
 
 Decisões tomadas na execução:
 
@@ -105,6 +106,10 @@ plano é corrigido na execução, sem reescrever o arquivo do plano):
   texto da Task 18 o reusa. Datas fora dos anos 0000–9999 vão para a grade como texto em
   Extended JSON.
 
+- Task 6: a barreira falha fechado também onde o plano não dizia (aggregate sem pipeline
+  ou com estágio que não é documento → `Admin`; corpo de item de `bulkWrite` que não é
+  documento → `Destructive`). `DbError::OpRefused` vira `ErrorCode::ReadOnly` no CLI/MCP.
+
 Avisos para as próximas tasks:
 
 - `lang::classify` responde `Select` para todo statement Mongo, menos `use`: serve só como
@@ -132,6 +137,13 @@ Itens menores deixados para a revisão final da etapa 2a:
   pouco do teto) e não tem teste; `admit` não põe `_id` primeiro quando o primeiro lote não
   tinha `_id`; o teste `later_keys` não confere o tipo da coluna nova; a faixa de anos das
   datas não é uma constante nomeada; `$binary` clona o valor para gerar o base64.
+- Barreira (Task 6), prioritários na triagem: os ramos que falham fechado (aggregate sem
+  pipeline ou com pipeline inválido, `{explain: 1}`, item de `bulkWrite` que não é
+  documento, nomes com outra caixa, `mapReduce`, `findAndModify`, `bulkWrite`, `$out` numa
+  chave que não é a primeira do estágio via `runCommand`) não têm teste; um `filter` que
+  não é documento num item `deleteMany`/`updateMany` conta como `Write`, não `Destructive`,
+  contra o doc comment. Outros: `OpClass::Read.localized()` devolve `"read"` fixo;
+  `command_class` clona os estágios; o teste da mensagem não distingue as duas políticas.
 
 ## Fork do driver
 
