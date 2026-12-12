@@ -178,8 +178,27 @@ fn write_value(out: &mut String, b: &Bson, depth: usize) {
             write_document(out, &c.scope, depth + 1);
             out.push('}');
         }
-        // One-key leaves (and `$dbPointer`, which is never written by modern drivers): the
-        // `bson` crate has the exact relaxed form.
+        // `$binary` and `$dbPointer` have two inner keys that serde_json would sort, so the
+        // parts are read back from the relaxed form and written in canonical order.
+        Bson::Binary(_) => {
+            let v = b.clone().into_relaxed_extjson();
+            let inner = &v["$binary"];
+            out.push_str("{\"$binary\":{\"base64\":");
+            out.push_str(&inner["base64"].to_string());
+            out.push_str(",\"subType\":");
+            out.push_str(&inner["subType"].to_string());
+            out.push_str("}}");
+        }
+        Bson::DbPointer(_) => {
+            let v = b.clone().into_relaxed_extjson();
+            let inner = &v["$dbPointer"];
+            out.push_str("{\"$dbPointer\":{\"$ref\":");
+            out.push_str(&inner["$ref"].to_string());
+            out.push_str(",\"$id\":");
+            out.push_str(&inner["$id"].to_string());
+            out.push_str("}}");
+        }
+        // One-key leaves: the `bson` crate has the exact relaxed form.
         leaf => out.push_str(&leaf.clone().into_relaxed_extjson().to_string()),
     }
 }
@@ -476,6 +495,35 @@ mod tests {
         assert_eq!(relaxed_json_document(&d), r#"{"b":1,"a":"x"}"#);
         assert_eq!(relaxed_json_document(&d), relaxed_json(&Bson::Document(d)));
         assert_eq!(relaxed_json(&Bson::String("q\"".into())), r#""q\"""#);
+    }
+
+    #[test]
+    fn multi_key_leaves_are_written_in_canonical_order() {
+        let bin = Bson::Binary(Binary {
+            subtype: BinarySubtype::UserDefined(0x80),
+            bytes: vec![1, 2],
+        });
+        assert_eq!(
+            relaxed_json(&bin),
+            r#"{"$binary":{"base64":"AQI=","subType":"80"}}"#
+        );
+        let code = Bson::JavaScriptCodeWithScope(bson::JavaScriptCodeWithScope {
+            code: "f()".into(),
+            scope: doc! {"z": 1, "a": 2},
+        });
+        assert_eq!(
+            relaxed_json(&code),
+            r#"{"$code":"f()","$scope":{"z":1,"a":2}}"#
+        );
+        let ptr = Bson::try_from(serde_json::json!({
+            "$dbPointer": {"$ref": "c", "$id": {"$oid": "65f0a1b2c3d4e5f6a7b8c9d0"}}
+        }))
+        .unwrap();
+        assert!(matches!(ptr, Bson::DbPointer(_)));
+        assert_eq!(
+            relaxed_json(&ptr),
+            r#"{"$dbPointer":{"$ref":"c","$id":{"$oid":"65f0a1b2c3d4e5f6a7b8c9d0"}}}"#
+        );
     }
 
     #[test]
