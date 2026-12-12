@@ -363,7 +363,7 @@ fn draw_result(
         draw_row(buf, y, Some(i), &|c| {
             let v = row.get(c);
             let mut style = Style::default().fg(t.text);
-            if matches!(v, Some(Value::Null)) {
+            if matches!(v, Some(Value::Null | Value::Missing)) {
                 style = Style::default().fg(t.null).add_modifier(Modifier::ITALIC);
             }
             if selected_row {

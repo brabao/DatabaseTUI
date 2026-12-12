@@ -318,7 +318,7 @@ pub fn aggregate(rs: &ResultSet, range: &CellRange) -> Option<Aggregates> {
     let mut acc: Option<Acc> = None;
     for row in &rs.rows()[rows] {
         for v in row.get(cols.clone()).into_iter().flatten() {
-            if matches!(v, Value::Null) {
+            if matches!(v, Value::Null | Value::Missing) {
                 continue;
             }
             values += 1;
@@ -499,6 +499,15 @@ mod tests {
         assert_eq!(a.values, 5);
         let n = a.numbers.unwrap();
         assert_eq!((n.count, n.sum.as_str()), (1, "5"));
+    }
+
+    #[test]
+    fn missing_is_ignored_like_null() {
+        let r = column(vec![Value::Int(1), Value::Missing, Value::Int(3)]);
+        let a = aggregate(&r, &range(0..=2, 0..=0)).unwrap();
+        assert_eq!(a.values, 2);
+        let n = a.numbers.unwrap();
+        assert_eq!((n.count, n.sum.as_str()), (2, "4"));
     }
 
     #[test]

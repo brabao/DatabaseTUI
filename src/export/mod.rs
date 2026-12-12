@@ -454,7 +454,7 @@ fn join_csv<'a>(fields: impl Iterator<Item = std::borrow::Cow<'a, str>>) -> Stri
 
 fn csv_value(v: &Value) -> std::borrow::Cow<'_, str> {
     match v {
-        Value::Null => "".into(),
+        Value::Null | Value::Missing => "".into(),
         other => csv_field(&other.full_text()).into_owned().into(),
     }
 }
@@ -470,7 +470,7 @@ fn csv_field(s: &str) -> std::borrow::Cow<'_, str> {
 
 fn tsv_value(v: &Value) -> String {
     match v {
-        Value::Null => String::new(),
+        Value::Null | Value::Missing => String::new(),
         other => tsv_field(&other.full_text()),
     }
 }
@@ -534,10 +534,16 @@ fn json_string(s: &str) -> String {
 
 fn json_object(keys: &[String], row: &[Value]) -> String {
     let mut out = String::from("{");
-    for (i, (k, v)) in keys.iter().zip(row).enumerate() {
-        if i > 0 {
+    let mut first = true;
+    for (k, v) in keys.iter().zip(row) {
+        // An absent field leaves the key out of the object.
+        if matches!(v, Value::Missing) {
+            continue;
+        }
+        if !first {
             out.push(',');
         }
+        first = false;
         out.push_str(k);
         out.push(':');
         out.push_str(&json_value(v));
@@ -683,7 +689,7 @@ pub(crate) fn pretty_json(s: &str) -> String {
 
 fn json_value(v: &Value) -> String {
     match v {
-        Value::Null => "null".into(),
+        Value::Null | Value::Missing => "null".into(),
         Value::Bool(b) => b.to_string(),
         Value::Int(i) => i.to_string(),
         Value::Float(f) if f.is_finite() => serde_json::Number::from_f64(*f)
@@ -733,7 +739,7 @@ fn sql_string(s: &str, dialect: Dialect) -> String {
 
 fn sql_value(v: &Value, dialect: Dialect) -> String {
     match v {
-        Value::Null => "NULL".into(),
+        Value::Null | Value::Missing => "NULL".into(),
         Value::Bool(true) => "TRUE".into(),
         Value::Bool(false) => "FALSE".into(),
         Value::Int(i) => i.to_string(),
@@ -873,6 +879,40 @@ mod tests {
         assert_eq!(
             run(Format::Text),
             " id | name    | note\n----+---------+------\n  1 | Ana     | a,b\n  2 | Bia \"B\" | NULL\n"
+        );
+    }
+
+    #[test]
+    fn missing_in_every_format() {
+        let c = cols(&["a", "b"]);
+        let missing = vec![vec![Value::Int(1), Value::Missing]];
+        let empty = vec![vec![Value::Int(1), Value::Text(String::new())]];
+        let render = |f: Format, r: &[Vec<Value>]| to_string(f, &opts(), &c, r);
+        // JSON and JSON Lines omit the key.
+        assert_eq!(render(Format::Json, &missing), "[\n  {\"a\":1}\n]\n");
+        assert_eq!(render(Format::JsonLines, &missing), "{\"a\":1}\n");
+        // SQL INSERT writes NULL.
+        assert_eq!(
+            render(Format::SqlInsert, &missing),
+            "INSERT INTO people (a, b) VALUES (1, NULL);\n"
+        );
+        // The rest render as an empty cell.
+        assert_eq!(render(Format::Csv, &missing), "a,b\n1,\n");
+        assert_eq!(render(Format::Tsv, &missing), "a\tb\n1\t\n");
+        for f in [
+            Format::Csv,
+            Format::Tsv,
+            Format::Markdown,
+            Format::Html,
+            Format::Text,
+        ] {
+            assert_eq!(render(f, &missing), render(f, &empty), "{f:?}");
+        }
+        // Missing is not NULL: tabular NULL still shows its word.
+        let null = vec![vec![Value::Int(1), Value::Null]];
+        assert_ne!(
+            render(Format::Markdown, &null),
+            render(Format::Markdown, &missing)
         );
     }
 

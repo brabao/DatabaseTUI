@@ -95,6 +95,9 @@ pub struct SyncedState {
 /// A single cell value in a result set.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
+    /// The field is absent from this row's document (document databases);
+    /// distinct from `Null`. No SQL driver produces it.
+    Missing,
     /// SQL NULL.
     Null,
     /// Boolean.
@@ -130,6 +133,7 @@ impl Value {
     /// Renders the value for display in a grid cell.
     pub fn display(&self) -> Cow<'_, str> {
         match self {
+            Value::Missing => Cow::Borrowed(""),
             Value::Null => Cow::Borrowed("NULL"),
             Value::Bool(b) => Cow::Owned(b.to_string()),
             Value::Int(i) => Cow::Owned(i.to_string()),
@@ -436,6 +440,12 @@ fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_displays_empty() {
+        assert_eq!(Value::Missing.display(), "");
+        assert_eq!(Value::Missing.full_text(), "");
+    }
 
     #[test]
     fn display_null_and_bytes() {
