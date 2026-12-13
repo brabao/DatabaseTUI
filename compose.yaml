@@ -23,7 +23,8 @@
 # `mongo80` has user `dbtui` (defined in `admin`) with the password below,
 # and TLS optional (`preferTLS`) with the test-only certificate of
 # tests/fixtures/tls, signed by the test CA there (`ca.pem`), for the names
-# localhost, mongo60, mongo80 and 127.0.0.1.
+# localhost, mongo60, mongo80 and 127.0.0.1 (its network alias
+# `mongo80-unlisted` is deliberately not among them).
 
 x-password: &password 'p@ss:w/ord ção"''\'
 
@@ -158,6 +159,11 @@ services:
       MONGO_INITDB_ROOT_PASSWORD: *password
     volumes:
       - ./tests/fixtures/tls:/tls:ro
+    # A name outside the certificate's: through the bastion, a connection to it with
+    # verified TLS must fail (the certificate is checked by the database's name).
+    networks:
+      default:
+        aliases: [mongo80-unlisted]
     command: ["--tlsMode", "preferTLS", "--tlsCertificateKeyFile", "/tls/server.pem",
               "--tlsCAFile", "/tls/ca.pem", "--tlsAllowConnectionsWithoutCertificates"]
 

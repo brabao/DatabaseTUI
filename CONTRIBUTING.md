@@ -60,8 +60,8 @@ transaction that is rolled back, or under names no other test uses.
 | `ssh-bastion` | built from `tests/docker/sshd` | 2222 |
 | `ssh-inner` | the `ssh-bastion` image (built once) | none |
 
-Every server has user `dbtui` and database `dbtui`; PostgreSQL also has a database
-`other`. The password, `p@ss:w/ord ção"'\`, mixes the characters that break naive
+Every server has database `dbtui` and, except `mongo60` (no authentication), user
+`dbtui`; PostgreSQL also has a database `other`. The password, `p@ss:w/ord ção"'\`, mixes the characters that break naive
 quoting in URLs, shells and SQL (`tests/common/net.rs` has it as `PASSWORD`).
 PostgreSQL runs with TLS on, using the Debian "snakeoil" self-signed certificate that
 ships in the image: enough for `tls = "require"`, which does not verify the

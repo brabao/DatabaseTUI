@@ -327,7 +327,7 @@ fn columns_of(evs: &[SessionEvent], late: bool) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn large_cursor_pages_and_late_columns() {
     for t in targets() {
-        let scratch = Scratch::new(&t, "large_cursor");
+        let scratch = Scratch::new(&t, "large_cursor_pages_and_late_columns");
         // 1200 documents; the 150th is the first with the key `tarde`.
         let docs = (0..1200)
             .map(|i| {
@@ -536,6 +536,22 @@ async fn through_the_bastion_with_and_without_tls() {
         let mut s = open_with(&cfg, None, &home.ctx(), false).await;
         ping(&mut s, t.name).await;
         drop(s);
+        if t.name == "mongo80" {
+            // The same server by its alias `mongo80-unlisted`, a name the certificate does
+            // not list (it does list `localhost` and 127.0.0.1): refused, so the name checked
+            // is the database's as the bastion reaches it, not the tunnel's local end.
+            let unlisted = with(cfg.clone(), |host, _, _, _| {
+                *host = "mongo80-unlisted".into();
+            });
+            match open_session(&unlisted, None, &home.ctx(), CONNECT, false).await {
+                Err(DbError::Connect(m)) => assert!(
+                    m.contains("not valid for name") && m.contains("mongo80-unlisted"),
+                    "{m}"
+                ),
+                Err(e) => panic!("not a connect error: {e:?}"),
+                Ok(_) => panic!("verify-full accepted a name the certificate does not list"),
+            }
+        }
         home.tunnels.shutdown().await;
     }
 }
@@ -629,7 +645,7 @@ async fn dbtui_ops(client: &Client, name: &str) -> usize {
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_kills_the_server_operation() {
     for t in targets() {
-        let scratch = Scratch::new(&t, "cancel");
+        let scratch = Scratch::new(&t, "cancel_kills_the_server_operation");
         let name = scratch.name().to_owned();
         seed(&t, &name, vec![doc! {"_id": 1}]).await;
         let watcher = client(&t);
@@ -682,7 +698,7 @@ async fn cancel_kills_the_server_operation() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_barrier_holds_against_the_server() {
     for t in targets() {
-        let mut scratch = Scratch::new(&t, "barrier");
+        let mut scratch = Scratch::new(&t, "the_barrier_holds_against_the_server");
         let name = scratch.name().to_owned();
         let out = scratch.also(format!("{name}_out")).to_owned();
         seed(&t, &name, (0..3).map(|i| doc! {"_id": i}).collect()).await;
@@ -730,7 +746,7 @@ async fn the_barrier_holds_against_the_server() {
 #[tokio::test(flavor = "multi_thread")]
 async fn use_and_show() {
     for t in targets() {
-        let scratch = Scratch::new(&t, "use_show");
+        let scratch = Scratch::new(&t, "use_and_show");
         seed(&t, scratch.name(), vec![doc! {"_id": 1}]).await;
         let mut s = open_with(&config(&t), Some("test"), &ctx(), false).await;
         assert_eq!(s.current_database(), Some("test"), "{}", t.name);
