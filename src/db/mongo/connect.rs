@@ -212,8 +212,10 @@ const PLACEHOLDER_USER: &str = "x";
 
 /// The database a credential is defined in: the connection's `auth_source` (`explicit`),
 /// else `resolved`, the driver's answer for the connection string (the SRV TXT record's
-/// `authSource`, else the string's database, else `admin`), else the connection's
-/// `database`, else `admin` (plan decision 20, as amended).
+/// `authSource`, else the string's database, else `admin`: `ClientOptions::parse` fills
+/// the source of any credential it parses, in `from_connection_string`, and the TXT record
+/// overrides it), else the connection's `database`, else `admin` (plan decision 20, as
+/// amended; the last two only matter when the driver gave no answer).
 fn credential_source(
     explicit: Option<&str>,
     resolved: Option<&str>,

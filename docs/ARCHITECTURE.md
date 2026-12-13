@@ -815,11 +815,11 @@ the rest is `db::mongo`.
   error in a few paths (a `Promise` executor, the resumption of an async generator, the job
   of a thenable), so the guarantee is: no I/O after a refusal, and the statement's result is
   the refusal; plain JavaScript may run until the next interrupt check or allocation. From
-  the second interrupt check on, the engine alternates the heap limit between 1 byte and
-  normal, so cancelling and refusing still end the statement on those paths. The backend
-  has no write method at all, and the state of every cursor (filter, options, buffered
-  documents) lives in a Rust table indexed by id: changing the JavaScript object never
-  changes what was classified.
+  the second time the interrupt handler stops the statement, the engine alternates the heap
+  limit between 1 byte and normal, so cancelling and refusing still end the statement on
+  those paths. The backend has no write method at all, and the state of every cursor
+  (filter, options, buffered documents) lives in a Rust table indexed by id: changing the
+  JavaScript object never changes what was classified.
 - **BSON in JavaScript** (`engine::convert`). Int32 and Double are numbers, Int64 is
   `NumberLong`, dates are `Date`, regular expressions `RegExp`; the other types are objects
   of the prelude's prototypes branded by an own `__bson` property. Any own property

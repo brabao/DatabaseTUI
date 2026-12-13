@@ -14,7 +14,7 @@ também (com o erro). Um statement sem linhas só mantém a aba (o resumo) se fo
 nenhuma outra aba sobrar. Uma execução nova substitui todas as abas de resultado da aba de
 editor; as abas de resultado não são salvas na sessão.
 
-`t` no painel Result (ou o botão Texto no cabeçalho dele) alterna uma aba de resultado
+`t` no painel Result (ou o botão `¶` Texto na borda de cima) alterna uma aba de resultado
 entre a grade e uma visão de texto: o que o statement imprimiu e depois cada linha
 carregada como JSON indentado (documentos do MongoDB em Extended JSON relaxado). Para um
 statement que falhou, a visão de texto mostra o que ele imprimiu, seguido do erro. Rolar

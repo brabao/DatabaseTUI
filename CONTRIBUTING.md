@@ -61,24 +61,24 @@ transaction that is rolled back, or under names no other test uses.
 | `ssh-inner` | the `ssh-bastion` image (built once) | none |
 
 Every server has database `dbtui` and, except `mongo60` (no authentication), user
-`dbtui`; PostgreSQL also has a database `other`. The password, `p@ss:w/ord ção"'\`, mixes the characters that break naive
-quoting in URLs, shells and SQL (`tests/common/net.rs` has it as `PASSWORD`).
-PostgreSQL runs with TLS on, using the Debian "snakeoil" self-signed certificate that
-ships in the image: enough for `tls = "require"`, which does not verify the
-certificate. MySQL and MariaDB 11.4 make their own self-signed certificates, and
-MariaDB 10.6 gets one generated when its container starts. Of the MongoDB servers,
-`mongo60` runs without authentication (the tests connect with no user
-and no password), and `mongo80` has user `dbtui`, defined in `admin`, and TLS optional
-(`preferTLS`) with the certificate of `tests/fixtures/tls`, signed by the test CA there
-(`ca.pem`, for the names `localhost`, `mongo60`, `mongo80` and `127.0.0.1`). The
-MongoDB tests (`tests/net_mongo.rs`) work in collections named after the test and the
-process id, which they drop at the end. The two SSH servers
+`dbtui`; PostgreSQL also has a database `other`. The password, `p@ss:w/ord ção"'\`,
+mixes the characters that break naive quoting in URLs, shells and SQL
+(`tests/common/net.rs` has it as `PASSWORD`). PostgreSQL runs with TLS on, using the
+Debian "snakeoil" self-signed certificate that ships in the image: enough for
+`tls = "require"`, which does not verify the certificate. MySQL and MariaDB 11.4 make
+their own self-signed certificates, and MariaDB 10.6 gets one generated when its
+container starts. Of the MongoDB servers, `mongo60` runs without authentication (the
+tests connect with no user and no password), and `mongo80` has user `dbtui`, defined in
+`admin`, and TLS optional (`preferTLS`) with the certificate of `tests/fixtures/tls`,
+signed by the test CA there (`ca.pem`, for the names `localhost`, `mongo60`, `mongo80`
+and `127.0.0.1`). The MongoDB tests (`tests/net_mongo.rs`) work in collections named
+after the test and the process id, which they drop at the end. The two SSH servers
 (`tests/net_ssh.rs`) are OpenSSH on Alpine, built by Compose the first time they start:
 user `dbtui` with the same password and the test-only key of `tests/fixtures/ssh`.
-`ssh-bastion` reaches every other service by name; `ssh-inner` is not published, so
-only a ProxyJump through `ssh-bastion` reaches it. One test restarts `ssh-bastion`
-(`docker compose restart`). The CI job `integration` runs
-`scripts/it.sh --down` on every pull request and on `main`.
+`ssh-bastion` reaches every other service by name; `ssh-inner` is not published, so only
+a ProxyJump through `ssh-bastion` reaches it. One test restarts `ssh-bastion`
+(`docker compose restart`). The CI job `integration` runs `scripts/it.sh --down` on
+every pull request and on `main`.
 
 Run the integration tests whenever you change `src/db/` (and before a pull request that
 touches a network driver). A single test runs the usual way once the servers are up:

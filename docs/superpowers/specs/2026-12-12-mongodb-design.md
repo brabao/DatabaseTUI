@@ -613,10 +613,11 @@ nem pelo MCP, e a mensagem manda usar a TUI, que pergunta.
   ser: nenhum I/O depois de uma recusa, e o resultado do statement é a recusa; JavaScript
   puro pode correr até a próxima checagem de interrupção ou de alocação. Para que o
   cancelamento e a recusa terminem o statement mesmo nesses caminhos, a partir da segunda
-  checagem de interrupção o motor alterna o limite de memória entre 1 byte e o normal: a
-  alocação falha de forma não capturável, e a checagem seguinte volta a lançar um erro não
-  capturável. Tudo volta ao normal no fim do statement. Um job que se reenfileira dentro de
-  um laço que captura tudo ainda gira; o cão de guarda da sessão (§7.9) cobre esse caso.)
+  vez que o interrupt handler para o statement o motor alterna o limite de memória entre
+  1 byte e o normal: a alocação falha de forma não capturável, e a checagem seguinte volta
+  a lançar um erro não capturável. Tudo volta ao normal no fim do statement. Um job que se
+  reenfileira dentro de um laço que captura tudo ainda gira; o cão de guarda da sessão
+  (§7.9) cobre esse caso.)
 - **"Pergunta" acontece no meio do script.** Diferente do SQL, onde a confirmação é
   feita antes de rodar (`sql::safety::destructive` sobre o texto), aqui a classe só é
   conhecida quando a função é chamada. A thread do motor fica parada num canal; o
