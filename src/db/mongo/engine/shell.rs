@@ -1,0 +1,1035 @@
+//! The shell API's host functions (spec §7.4 and §7.8; plan decisions 5, 7, 25, 38 and 39):
+//! `__dbtui.call` runs every operation of `db` and of its collections, `__dbtui.cursor`
+//! every cursor method. The prelude wraps them into `db`, collections and cursors.
+//!
+//! **The barrier.** [`Shared::call`] converts the arguments to BSON once, classifies the
+//! operation from that BSON ([`class_of`]) and asks the [`Policy`] before any I/O; a refusal
+//! is kept and thrown as an uncatchable exception (see the engine's module documentation),
+//! so the statement ends with it whatever JavaScript does. The I/O then uses the same BSON:
+//! a getter that answers differently on a second read never gets one. The operation's name
+//! comes from JavaScript but only picks which [`Op`] to build: an unknown name, or a
+//! collection method without a collection, is administrative (refused); the backend has no
+//! write method; and `runCommand` reaches the server only when
+//! [`command_class`](crate::db::mongo::barrier::command_class) said `Read`, with the
+//! session's operation comment in place of any the user gave.
+//!
+//! **Cursors.** `find` and `aggregate` only classify: their request goes to a table here and
+//! JavaScript gets its id. The cursor methods change the request until the first read, which
+//! opens it on the server; what was read and not consumed stays here as well. Changing the
+//! JavaScript object never changes what the barrier classified, and a forged id only
+//! reaches another read cursor of this session.
+//!
+//! Backend calls run on the session's runtime with `Handle::block_on`, raced against the
+//! interrupter. A server error ([`DbError::Query`]) is an ordinary, catchable `Error`; a cancel
+//! or a lost connection aborts the statement like a refusal. No borrow of the cursor table is
+//! held while JavaScript runs.
+
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+
+use bson::{doc, Bson, Document};
+use rquickjs::object::Property;
+use rquickjs::{qjs, Array, Ctx, Object, Value};
+
+use super::convert::{has_own, to_bson, to_js, ConvertError};
+use super::{op_comment, CursorSource, PendingCursor, Shared};
+use crate::db::mongo::backend::{CursorRequest, DocStream, FindSpec};
+use crate::db::mongo::barrier::{class_of, Op, OpClass, Policy};
+use crate::db::DbError;
+use crate::i18n::{tr, trf, Msg};
+
+/// The own property of a cursor object that holds its id.
+const CURSOR_KEY: &str = "__cursor";
+
+/// The documents one read asks the server for when the cursor sets no `batchSize`.
+const READ_BATCH: usize = 100;
+
+/// The most arguments `__dbtui.call` converts: no shell method takes more than three.
+const MAX_ARGS: usize = 8;
+
+/// The cursor operations `__dbtui.cursor` knows, listed when it gets another name.
+const CURSOR_OPS: [&str; 14] = [
+    "batch",
+    "batchSize",
+    "close",
+    "count",
+    "hasNext",
+    "hint",
+    "limit",
+    "maxTimeMS",
+    "next",
+    "project",
+    "projection",
+    "skip",
+    "sort",
+    "toArray",
+];
+
+/// The cursors of an engine, by id.
+#[derive(Default)]
+pub(super) struct Cursors {
+    last_id: u64,
+    entries: HashMap<u64, Cursor>,
+}
+
+/// One cursor: the request the barrier classified (changed by the cursor methods until the
+/// first read), where it stands on the server, and what was read and not consumed.
+struct Cursor {
+    request: CursorRequest,
+    stream: Stream,
+    buffered: VecDeque<Document>,
+}
+
+enum Stream {
+    Unopened,
+    Open(Box<dyn DocStream>),
+    Exhausted,
+}
+
+impl Cursor {
+    /// The documents one read asks the server for.
+    fn batch_size(&self) -> usize {
+        let set = match &self.request {
+            CursorRequest::Find { spec, .. } => spec.batch_size,
+            CursorRequest::Aggregate { batch_size, .. } => *batch_size,
+        };
+        set.filter(|n| *n > 0).map_or(READ_BATCH, |n| n as usize)
+    }
+}
+
+/// An operation of `db` or of a collection (the name `__dbtui.call` gets).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Method {
+    Find,
+    FindOne,
+    Aggregate,
+    CountDocuments,
+    Count,
+    EstimatedCount,
+    Distinct,
+    GetIndexes,
+    CollStats,
+    DbAggregate,
+    DbStats,
+    CollectionNames,
+    CollectionInfos,
+    RunCommand,
+    AdminCommand,
+    InsertOne,
+    InsertMany,
+    UpdateOne,
+    UpdateMany,
+    ReplaceOne,
+    DeleteOne,
+    DeleteMany,
+    FindOneAndUpdate,
+    FindOneAndReplace,
+    FindOneAndDelete,
+    BulkWrite,
+    CreateIndex,
+    DropIndex,
+    Drop,
+    RenameCollection,
+    CreateCollection,
+    CreateView,
+    DropDatabase,
+}
+
+impl Method {
+    /// The method `name` of a collection (`on_collection`) or of a database.
+    fn parse(name: &str, on_collection: bool) -> Option<Method> {
+        use Method::*;
+        Some(match (on_collection, name) {
+            (true, "find") => Find,
+            (true, "findOne") => FindOne,
+            (true, "aggregate") => Aggregate,
+            (true, "countDocuments") => CountDocuments,
+            (true, "count") => Count,
+            (true, "estimatedDocumentCount") => EstimatedCount,
+            (true, "distinct") => Distinct,
+            (true, "getIndexes") => GetIndexes,
+            (true, "stats") => CollStats,
+            (true, "insertOne") => InsertOne,
+            (true, "insertMany") => InsertMany,
+            (true, "updateOne") => UpdateOne,
+            (true, "updateMany") => UpdateMany,
+            (true, "replaceOne") => ReplaceOne,
+            (true, "deleteOne") => DeleteOne,
+            (true, "deleteMany") => DeleteMany,
+            (true, "findOneAndUpdate") => FindOneAndUpdate,
+            (true, "findOneAndReplace") => FindOneAndReplace,
+            (true, "findOneAndDelete") => FindOneAndDelete,
+            (true, "bulkWrite") => BulkWrite,
+            (true, "createIndex" | "createIndexes") => CreateIndex,
+            (true, "dropIndex" | "dropIndexes") => DropIndex,
+            (true, "drop") => Drop,
+            (true, "renameCollection") => RenameCollection,
+            (false, "aggregate") => DbAggregate,
+            (false, "stats") => DbStats,
+            (false, "getCollectionNames") => CollectionNames,
+            (false, "getCollectionInfos") => CollectionInfos,
+            (false, "runCommand") => RunCommand,
+            (false, "adminCommand") => AdminCommand,
+            (false, "createCollection") => CreateCollection,
+            (false, "createView") => CreateView,
+            (false, "dropDatabase") => DropDatabase,
+            _ => return None,
+        })
+    }
+
+    /// The operation the barrier classifies; `None` for a command that is not a document.
+    fn op<'a>(self, shape: &'a Shape) -> Option<Op<'a>> {
+        use Method::*;
+        Some(match self {
+            Find => Op::Find,
+            FindOne => Op::FindOne,
+            Aggregate | DbAggregate => Op::Aggregate(&shape.list),
+            CountDocuments | Count => Op::Count,
+            EstimatedCount => Op::EstimatedCount,
+            Distinct => Op::Distinct,
+            GetIndexes => Op::ListIndexes,
+            CollStats => Op::CollStats,
+            DbStats => Op::DbStats,
+            CollectionNames | CollectionInfos => Op::ListCollections,
+            RunCommand | AdminCommand => Op::RunCommand(shape.command.as_ref()?),
+            InsertOne => Op::InsertOne,
+            InsertMany => Op::InsertMany,
+            UpdateOne => Op::UpdateOne,
+            UpdateMany => Op::UpdateMany(&shape.filter),
+            ReplaceOne => Op::ReplaceOne,
+            DeleteOne => Op::DeleteOne,
+            DeleteMany => Op::DeleteMany(&shape.filter),
+            FindOneAndUpdate => Op::FindOneAndUpdate,
+            FindOneAndReplace => Op::FindOneAndReplace,
+            FindOneAndDelete => Op::FindOneAndDelete,
+            BulkWrite => Op::BulkWrite(&shape.list),
+            CreateIndex => Op::CreateIndex,
+            DropIndex => Op::DropIndex,
+            Drop => Op::Drop,
+            RenameCollection => Op::RenameCollection,
+            CreateCollection => Op::CreateCollection,
+            CreateView => Op::CreateView,
+            DropDatabase => Op::DropDatabase,
+        })
+    }
+}
+
+/// What classifying needs from the first argument, read leniently so that a malformed one
+/// classifies as strongly as it can (fail closed): a filter that is missing or not a
+/// document is empty, a list keeps only its documents, and a command is a document or a
+/// command name (`db.runCommand("ping")`).
+struct Shape {
+    filter: Document,
+    list: Vec<Document>,
+    /// Whether the first argument is an array of documents only (`list` is all of it).
+    whole_list: bool,
+    command: Option<Document>,
+}
+
+impl Shape {
+    fn of(args: &[Option<Bson>]) -> Shape {
+        let first = args.first().and_then(Option::as_ref);
+        let (list, whole_list) = match first {
+            Some(Bson::Array(items)) => {
+                let docs: Vec<Document> = items
+                    .iter()
+                    .filter_map(|b| b.as_document().cloned())
+                    .collect();
+                let whole = docs.len() == items.len();
+                (docs, whole)
+            }
+            _ => (Vec::new(), false),
+        };
+        Shape {
+            filter: match first {
+                Some(Bson::Document(d)) => d.clone(),
+                _ => Document::new(),
+            },
+            list,
+            whole_list,
+            command: match first {
+                Some(Bson::Document(d)) => Some(d.clone()),
+                Some(Bson::String(name)) => Some(doc! {name.as_str(): 1}),
+                _ => None,
+            },
+        }
+    }
+}
+
+/// One call of `__dbtui.call`, past the barrier: the operation's name (for messages), its
+/// class, where it goes and its converted arguments.
+struct Call {
+    op: String,
+    class: OpClass,
+    db: String,
+    coll: Option<String>,
+    values: Vec<Option<Bson>>,
+}
+
+impl Call {
+    /// Argument `i`; `None` when missing, `undefined` or `null`.
+    fn get(&self, i: usize) -> Option<&Bson> {
+        self.values
+            .get(i)
+            .and_then(Option::as_ref)
+            .filter(|b| !matches!(b, Bson::Null))
+    }
+
+    /// Optional document argument `i`.
+    fn doc(&self, i: usize) -> Result<Option<Document>, String> {
+        optional_doc(self.get(i), &self.op, i + 1)
+    }
+
+    /// String argument `i`.
+    fn string(&self, i: usize) -> Result<String, String> {
+        match self.get(i) {
+            Some(Bson::String(s)) => Ok(s.clone()),
+            _ => Err(trf(
+                Msg::MongoArgString,
+                &[("op", &self.op), ("n", &(i + 1))],
+            )),
+        }
+    }
+}
+
+/// A document, or nothing for `None`; else the message of argument `n` of `op`.
+fn optional_doc(b: Option<&Bson>, op: &str, n: usize) -> Result<Option<Document>, String> {
+    match b {
+        None => Ok(None),
+        Some(Bson::Document(d)) => Ok(Some(d.clone())),
+        Some(_) => Err(trf(Msg::MongoArgDocument, &[("op", &op), ("n", &n)])),
+    }
+}
+
+/// A whole number of type `T`, or nothing for `None`; else the message of argument `n` of
+/// `op`.
+fn optional_number<T: TryFrom<i64>>(
+    b: Option<&Bson>,
+    op: &str,
+    n: usize,
+) -> Result<Option<T>, String> {
+    let Some(b) = b else { return Ok(None) };
+    let whole = match b {
+        Bson::Int32(v) => Some(i64::from(*v)),
+        Bson::Int64(v) => Some(*v),
+        // Within ±2⁶³ and integral: the cast is exact.
+        Bson::Double(v) if v.fract() == 0.0 && v.abs() < 9.2e18 => Some(*v as i64),
+        _ => None,
+    };
+    whole
+        .and_then(|v| T::try_from(v).ok())
+        .map(Some)
+        .ok_or_else(|| trf(Msg::MongoArgNumber, &[("op", &op), ("n", &n)]))
+}
+
+/// Whether `filter` asks only for equality on top-level fields (no operator, dotted path or
+/// regular expression, which `getCollectionInfos` would have to evaluate).
+fn equality_only(filter: &Document) -> bool {
+    fn plain(b: &Bson) -> bool {
+        match b {
+            Bson::Document(d) => d.keys().all(|k| !k.starts_with('$')) && d.values().all(plain),
+            Bson::Array(items) => items.iter().all(plain),
+            Bson::RegularExpression(_) => false,
+            _ => true,
+        }
+    }
+    filter
+        .iter()
+        .all(|(k, v)| !k.starts_with('$') && !k.contains('.') && plain(v))
+}
+
+/// Sets cursor option `name` of a `find` cursor.
+fn set_find(spec: &mut FindSpec, name: &str, value: Option<&Bson>, op: &str) -> Result<(), String> {
+    let common = set_common(
+        &mut spec.hint,
+        &mut spec.max_time_ms,
+        &mut spec.batch_size,
+        name,
+        value,
+        op,
+    )?;
+    if !common {
+        match name {
+            "sort" => spec.sort = optional_doc(value, op, 1)?,
+            "project" | "projection" => spec.projection = optional_doc(value, op, 1)?,
+            "limit" => spec.limit = optional_number(value, op, 1)?,
+            _ => spec.skip = optional_number(value, op, 1)?,
+        }
+    }
+    Ok(())
+}
+
+/// Sets `name` when it is an option of both kinds of cursor (`hint`, `maxTimeMS`,
+/// `batchSize`); whether it is one.
+fn set_common(
+    hint: &mut Option<Bson>,
+    max_time_ms: &mut Option<u64>,
+    batch_size: &mut Option<u32>,
+    name: &str,
+    value: Option<&Bson>,
+    op: &str,
+) -> Result<bool, String> {
+    match name {
+        "hint" => *hint = value.cloned(),
+        "maxTimeMS" => *max_time_ms = optional_number(value, op, 1)?,
+        "batchSize" => *batch_size = optional_number(value, op, 1)?,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// A count as a JavaScript number.
+fn number<'js>(ctx: &Ctx<'js>, n: u64) -> Value<'js> {
+    match i32::try_from(n) {
+        Ok(i) => Value::new_int(ctx.clone(), i),
+        Err(_) => Value::new_number(ctx.clone(), n as f64),
+    }
+}
+
+/// The cursor id a JavaScript value holds, if it is one.
+fn cursor_id(v: &Value<'_>) -> Option<u64> {
+    let n = v.as_number()?;
+    // Ids count from 1 and stay far below 2⁵³: the cast is exact.
+    (n.fract() == 0.0 && (1.0..9.0e15).contains(&n)).then_some(n as u64)
+}
+
+impl Shared {
+    /// `__dbtui.call(op, db, coll, args)`: classifies, checks the barrier, then runs a read.
+    pub(super) fn call<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        args: &[Value<'js>],
+    ) -> rquickjs::Result<Value<'js>> {
+        self.rethrow_kept(ctx)?;
+        let not_string = |n: usize| {
+            let message = trf(Msg::MongoArgString, &[("op", &"__dbtui.call"), ("n", &n)]);
+            throw_error(ctx, true, &message)
+        };
+        // Argument `i` as a string; `None` when missing, `undefined` or `null`.
+        let text = |i: usize| -> rquickjs::Result<Option<String>> {
+            match args.get(i).filter(|v| !v.is_undefined() && !v.is_null()) {
+                None => Ok(None),
+                Some(v) => match v.as_string() {
+                    Some(s) => Ok(Some(s.to_string()?)),
+                    None => Err(not_string(i + 1)),
+                },
+            }
+        };
+        let name = text(0)?.ok_or_else(|| not_string(1))?;
+        let db = text(1)?.ok_or_else(|| not_string(2))?;
+        let coll = text(2)?;
+        let values = self.convert_args(ctx, args.get(3))?;
+        let op = match &coll {
+            Some(c) => format!("db.{c}.{name}"),
+            None => format!("db.{name}"),
+        };
+        let method = Method::parse(&name, coll.is_some());
+        let shape = Shape::of(&values);
+        let class = method
+            .and_then(|m| m.op(&shape))
+            .map_or(OpClass::Admin, class_of);
+        self.check(ctx, &op, class)?;
+        let call = Call {
+            op,
+            class,
+            db,
+            coll,
+            values,
+        };
+        match method {
+            Some(method) => self.run(ctx, method, shape, call),
+            // Unreachable: an unknown name is administrative, and the check refused it.
+            None => Err(self.refuse(ctx, &call)),
+        }
+    }
+
+    /// The barrier: `Ok` for an operation the policy lets through, else the refusal, kept.
+    fn check(&self, ctx: &Ctx<'_>, op: &str, class: OpClass) -> rquickjs::Result<()> {
+        self.policy
+            .check(op, class)
+            .map_err(|refusal| self.abort(ctx, refusal))
+    }
+
+    /// The refusal of a write that got past the check (none can with today's policies, which
+    /// refuse every class but `Read`): there is no write path in this stage.
+    fn refuse(&self, ctx: &Ctx<'_>, call: &Call) -> rquickjs::Error {
+        self.abort(
+            ctx,
+            DbError::OpRefused {
+                op: call.op.clone(),
+                class: call.class,
+                read_only: self.policy == Policy::ReadOnly,
+            },
+        )
+    }
+
+    /// Converts the argument list once, with one budget for all of it.
+    fn convert_args<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        list: Option<&Value<'js>>,
+    ) -> rquickjs::Result<Vec<Option<Bson>>> {
+        let Some(list) = list.filter(|v| !v.is_undefined() && !v.is_null()) else {
+            return Ok(Vec::new());
+        };
+        let mut limits = self.limits();
+        let mut out = Vec::new();
+        match list.as_array() {
+            Some(arr) => {
+                for i in 0..arr.len().min(MAX_ARGS) {
+                    let v: Value = arr.get(i)?;
+                    out.push(to_bson(&v, &mut limits).map_err(|e| self.throw(ctx, e))?);
+                }
+            }
+            // Not a list: the one argument.
+            None => out.push(to_bson(list, &mut limits).map_err(|e| self.throw(ctx, e))?),
+        }
+        Ok(out)
+    }
+
+    /// The comment of every operation of the running statement.
+    fn comment(&self) -> String {
+        op_comment(&self.tag, self.generation.get())
+    }
+
+    /// Runs a backend call on the session's runtime, raced against the interrupter. A
+    /// server error becomes a catchable `Error`; anything else (a cancel, a lost
+    /// connection) aborts the statement.
+    fn io<T>(
+        &self,
+        ctx: &Ctx<'_>,
+        fut: impl Future<Output = Result<T, DbError>>,
+    ) -> rquickjs::Result<T> {
+        let generation = self.generation.get();
+        let stop = &self.interrupter;
+        let out = if stop.is_interrupted(generation) {
+            Err(DbError::Cancelled)
+        } else {
+            self.runtime.block_on(async {
+                tokio::select! {
+                    biased;
+                    () = stop.interrupted(generation) => Err(DbError::Cancelled),
+                    r = fut => r,
+                }
+            })
+        };
+        out.map_err(|e| match e {
+            DbError::Query { message, .. } => throw_error(ctx, false, &message),
+            other => self.abort(ctx, other),
+        })
+    }
+
+    /// A BSON value as JavaScript, within the statement's budget.
+    fn js<'js>(&self, ctx: &Ctx<'js>, b: &Bson) -> rquickjs::Result<Value<'js>> {
+        to_js(ctx, b, &mut self.limits()).map_err(|e| self.throw(ctx, e))
+    }
+
+    /// Documents as a JavaScript array.
+    fn docs<'js>(&self, ctx: &Ctx<'js>, docs: Vec<Document>) -> rquickjs::Result<Value<'js>> {
+        self.js(
+            ctx,
+            &Bson::Array(docs.into_iter().map(Bson::Document).collect()),
+        )
+    }
+
+    /// Runs read `method` (the barrier let it through).
+    fn run<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        method: Method,
+        shape: Shape,
+        args: Call,
+    ) -> rquickjs::Result<Value<'js>> {
+        use Method::*;
+        let bad = |message: String| throw_error(ctx, true, &message);
+        let comment = self.comment();
+        let (db, coll) = (args.db.as_str(), args.coll.as_deref());
+        // `Method::parse` gives the collection methods only with a collection.
+        let coll_name = coll.unwrap_or_default();
+        let find_spec = || -> Result<FindSpec, String> {
+            Ok(FindSpec {
+                filter: args.doc(0)?.unwrap_or_default(),
+                projection: args.doc(1)?,
+                ..FindSpec::default()
+            })
+        };
+        let backend = &self.backend;
+        match method {
+            Find => {
+                let spec = find_spec().map_err(bad)?;
+                Ok(self.new_cursor(
+                    ctx,
+                    CursorRequest::Find {
+                        db: db.to_string(),
+                        coll: coll_name.to_string(),
+                        spec,
+                    },
+                ))
+            }
+            Aggregate | DbAggregate => {
+                if !shape.whole_list {
+                    return Err(bad(trf(Msg::MongoArgPipeline, &[("op", &args.op)])));
+                }
+                Ok(self.new_cursor(
+                    ctx,
+                    CursorRequest::Aggregate {
+                        db: db.to_string(),
+                        coll: coll.map(str::to_string),
+                        pipeline: shape.list,
+                        batch_size: None,
+                        max_time_ms: None,
+                        hint: None,
+                    },
+                ))
+            }
+            FindOne => {
+                let spec = FindSpec {
+                    limit: Some(1),
+                    ..find_spec().map_err(bad)?
+                };
+                let req = CursorRequest::Find {
+                    db: db.to_string(),
+                    coll: coll_name.to_string(),
+                    spec,
+                };
+                let mut stream = self.io(ctx, backend.open_cursor(&req, &comment))?;
+                let first = self.io(ctx, stream.next_batch(1))?.into_iter().next();
+                drop(stream);
+                match first {
+                    Some(d) => self.js(ctx, &Bson::Document(d)),
+                    None => Ok(Value::new_null(ctx.clone())),
+                }
+            }
+            CountDocuments | Count => {
+                let filter = args.doc(0).map_err(bad)?.unwrap_or_default();
+                let (skip, limit) = match (method, args.doc(1).map_err(bad)?) {
+                    (CountDocuments, Some(opts)) => (
+                        optional_number(opts.get("skip"), &args.op, 2).map_err(bad)?,
+                        optional_number(opts.get("limit"), &args.op, 2).map_err(bad)?,
+                    ),
+                    _ => (None, None),
+                };
+                let n = self.io(
+                    ctx,
+                    backend.count_documents(db, coll_name, filter, skip, limit, &comment),
+                )?;
+                Ok(number(ctx, n))
+            }
+            EstimatedCount => {
+                let n = self.io(ctx, backend.estimated_count(db, coll_name, &comment))?;
+                Ok(number(ctx, n))
+            }
+            Distinct => {
+                let key = args.string(0).map_err(bad)?;
+                let filter = args.doc(1).map_err(bad)?.unwrap_or_default();
+                let values =
+                    self.io(ctx, backend.distinct(db, coll_name, &key, filter, &comment))?;
+                self.js(ctx, &Bson::Array(values))
+            }
+            GetIndexes => {
+                let indexes = self.io(ctx, backend.list_indexes(db, coll_name, &comment))?;
+                self.docs(ctx, indexes)
+            }
+            CollStats | DbStats => {
+                let cmd = match method {
+                    CollStats => doc! {"collStats": coll_name, "comment": comment},
+                    _ => doc! {"dbStats": 1, "comment": comment},
+                };
+                let reply = self.io(ctx, backend.run_command(db, cmd))?;
+                self.js(ctx, &Bson::Document(reply))
+            }
+            CollectionNames => {
+                let infos = self.io(ctx, backend.list_collections(db, &comment))?;
+                let mut names: Vec<String> = infos
+                    .iter()
+                    .filter_map(|i| i.get_str("name").ok().map(str::to_string))
+                    .collect();
+                names.sort();
+                self.js(
+                    ctx,
+                    &Bson::Array(names.into_iter().map(Bson::String).collect()),
+                )
+            }
+            CollectionInfos => {
+                let filter = args.doc(0).map_err(bad)?.unwrap_or_default();
+                if !equality_only(&filter) {
+                    return Err(bad(tr(Msg::MongoInfosFilter).to_string()));
+                }
+                let infos = self.io(ctx, backend.list_collections(db, &comment))?;
+                let infos = infos
+                    .into_iter()
+                    .filter(|info| filter.iter().all(|(k, v)| info.get(k) == Some(v)))
+                    .collect();
+                self.docs(ctx, infos)
+            }
+            RunCommand | AdminCommand => {
+                // A `Read` class means the command is a document of the closed list.
+                let Some(mut cmd) = shape.command else {
+                    return Err(self.refuse(ctx, &args));
+                };
+                // Ours, always: the cancel finds the operation by it. Replacing a key keeps
+                // its place, so the command name stays the first key.
+                cmd.insert("comment", comment);
+                let on = if method == AdminCommand { "admin" } else { db };
+                let reply = self.io(ctx, backend.run_command(on, cmd))?;
+                self.js(ctx, &Bson::Document(reply))
+            }
+            InsertOne | InsertMany | UpdateOne | UpdateMany | ReplaceOne | DeleteOne
+            | DeleteMany | FindOneAndUpdate | FindOneAndReplace | FindOneAndDelete | BulkWrite
+            | CreateIndex | DropIndex | Drop | RenameCollection | CreateCollection | CreateView
+            | DropDatabase => Err(self.refuse(ctx, &args)),
+        }
+    }
+
+    /// Adds an unopened cursor; its id, for the prelude to wrap.
+    fn new_cursor<'js>(&self, ctx: &Ctx<'js>, request: CursorRequest) -> Value<'js> {
+        let id = {
+            let mut cursors = self.cursors.borrow_mut();
+            cursors.last_id += 1;
+            let id = cursors.last_id;
+            cursors.entries.insert(
+                id,
+                Cursor {
+                    request,
+                    stream: Stream::Unopened,
+                    buffered: VecDeque::new(),
+                },
+            );
+            id
+        };
+        number(ctx, id)
+    }
+
+    /// `__dbtui.cursor(id, method, args)`: a cursor method.
+    pub(super) fn cursor<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        args: &[Value<'js>],
+    ) -> rquickjs::Result<Value<'js>> {
+        self.rethrow_kept(ctx)?;
+        let id = args.first().and_then(cursor_id);
+        let method = match args.get(1).and_then(Value::as_string) {
+            Some(s) => s.to_string()?,
+            None => {
+                return Err(throw_error(
+                    ctx,
+                    true,
+                    &trf(Msg::MongoArgString, &[("op", &"__dbtui.cursor"), ("n", &2)]),
+                ))
+            }
+        };
+        let undefined = Value::new_undefined(ctx.clone());
+        match method.as_str() {
+            "sort" | "limit" | "skip" | "project" | "projection" | "hint" | "maxTimeMS"
+            | "batchSize" => {
+                let value = self
+                    .convert_args(ctx, args.get(2))?
+                    .into_iter()
+                    .next()
+                    .flatten();
+                self.modify(ctx, id, &method, value)?;
+                Ok(undefined)
+            }
+            "batch" => {
+                self.fill(ctx, id)?;
+                let docs = self.take(id, usize::MAX);
+                self.docs(ctx, docs)
+            }
+            "hasNext" => Ok(Value::new_bool(ctx.clone(), self.fill(ctx, id)?)),
+            "next" => {
+                self.fill(ctx, id)?;
+                match self.take(id, 1).pop() {
+                    Some(d) => self.js(ctx, &Bson::Document(d)),
+                    None => Ok(Value::new_null(ctx.clone())),
+                }
+            }
+            "toArray" => self.to_array(ctx, id),
+            "count" => self.count(ctx, id),
+            "close" => {
+                let closed = id.and_then(|id| self.cursors.borrow_mut().entries.remove(&id));
+                // Dropping the stream closes it on the server; no JavaScript runs.
+                drop(closed);
+                Ok(undefined)
+            }
+            _ => Err(self.no_method(ctx, "cursor", &method, &CURSOR_OPS)),
+        }
+    }
+
+    /// Changes the request of a cursor that was not read yet.
+    fn modify(
+        &self,
+        ctx: &Ctx<'_>,
+        id: Option<u64>,
+        name: &str,
+        value: Option<Bson>,
+    ) -> rquickjs::Result<()> {
+        enum Fault {
+            Used,
+            NoMethod,
+            Bad(String),
+        }
+        let op = format!("cursor.{name}");
+        let value = value.filter(|b| !matches!(b, Bson::Null));
+        let value = value.as_ref();
+        let outcome = {
+            let mut cursors = self.cursors.borrow_mut();
+            match id.and_then(|id| cursors.entries.get_mut(&id)) {
+                Some(Cursor {
+                    stream: Stream::Unopened,
+                    request,
+                    ..
+                }) => match request {
+                    CursorRequest::Find { spec, .. } => {
+                        set_find(spec, name, value, &op).map_err(Fault::Bad)
+                    }
+                    CursorRequest::Aggregate {
+                        batch_size,
+                        max_time_ms,
+                        hint,
+                        ..
+                    } => match set_common(hint, max_time_ms, batch_size, name, value, &op) {
+                        Ok(true) => Ok(()),
+                        // The pipeline already says it (plan decision 39).
+                        Ok(false) => Err(Fault::NoMethod),
+                        Err(message) => Err(Fault::Bad(message)),
+                    },
+                },
+                // Read already, handed to the session, or not a cursor of this session.
+                _ => Err(Fault::Used),
+            }
+        };
+        match outcome {
+            Ok(()) => Ok(()),
+            Err(Fault::Used) => Err(throw_error(ctx, false, tr(Msg::MongoCursorUsed))),
+            Err(Fault::Bad(message)) => Err(throw_error(ctx, true, &message)),
+            Err(Fault::NoMethod) => Err(self.no_method(ctx, "cursor", name, &CURSOR_OPS)),
+        }
+    }
+
+    /// Makes sure the cursor has documents buffered when any are left, reading one batch
+    /// from the server (opening the cursor first) when nothing is buffered; whether any are.
+    fn fill(&self, ctx: &Ctx<'_>, id: Option<u64>) -> rquickjs::Result<bool> {
+        let Some(id) = id else { return Ok(false) };
+        // Out of the table while it reads: no borrow is held over the I/O and the error it
+        // may throw.
+        let Some(mut entry) = self.cursors.borrow_mut().entries.remove(&id) else {
+            return Ok(false);
+        };
+        let read = self.read_batch(ctx, &mut entry);
+        let any = !entry.buffered.is_empty();
+        self.cursors.borrow_mut().entries.insert(id, entry);
+        read.map(|()| any)
+    }
+
+    /// Reads the next batch of `entry` into its buffer when the buffer is empty.
+    fn read_batch(&self, ctx: &Ctx<'_>, entry: &mut Cursor) -> rquickjs::Result<()> {
+        if !entry.buffered.is_empty() {
+            return Ok(());
+        }
+        if let Stream::Unopened = entry.stream {
+            // The barrier classified the request when `find`/`aggregate` made it.
+            let comment = self.comment();
+            let opened = self.io(ctx, self.backend.open_cursor(&entry.request, &comment))?;
+            entry.stream = Stream::Open(opened);
+        }
+        let batch = entry.batch_size();
+        if let Stream::Open(stream) = &mut entry.stream {
+            let docs = self.io(ctx, stream.next_batch(batch))?;
+            if docs.is_empty() {
+                // Dropping the stream closes it.
+                entry.stream = Stream::Exhausted;
+            }
+            entry.buffered.extend(docs);
+        }
+        Ok(())
+    }
+
+    /// Takes up to `max` buffered documents.
+    fn take(&self, id: Option<u64>, max: usize) -> Vec<Document> {
+        let mut cursors = self.cursors.borrow_mut();
+        match id.and_then(|id| cursors.entries.get_mut(&id)) {
+            Some(entry) => {
+                let n = max.min(entry.buffered.len());
+                entry.buffered.drain(..n).collect()
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Every document left, read a batch at a time (the conversions and the I/O look at the
+    /// interrupter; a large result meets the memory limit, as it should).
+    fn to_array<'js>(&self, ctx: &Ctx<'js>, id: Option<u64>) -> rquickjs::Result<Value<'js>> {
+        let arr = Array::new(ctx.clone())?;
+        let mut limits = self.limits();
+        let mut len = 0;
+        while self.fill(ctx, id)? {
+            for d in self.take(id, usize::MAX) {
+                let v =
+                    to_js(ctx, &Bson::Document(d), &mut limits).map_err(|e| self.throw(ctx, e))?;
+                arr.set(len, v)?;
+                len += 1;
+            }
+        }
+        Ok(arr.into_value())
+    }
+
+    /// `count` of a `find` cursor: `countDocuments` with its filter, skip and limit.
+    fn count<'js>(&self, ctx: &Ctx<'js>, id: Option<u64>) -> rquickjs::Result<Value<'js>> {
+        let found = {
+            let cursors = self.cursors.borrow();
+            match id
+                .and_then(|id| cursors.entries.get(&id))
+                .map(|c| &c.request)
+            {
+                Some(CursorRequest::Find { db, coll, spec }) => Some(Some((
+                    db.clone(),
+                    coll.clone(),
+                    spec.filter.clone(),
+                    spec.skip,
+                    spec.limit.map(i64::unsigned_abs),
+                ))),
+                Some(CursorRequest::Aggregate { .. }) => Some(None),
+                None => None,
+            }
+        };
+        let (db, coll, filter, skip, limit) = match found {
+            Some(Some(query)) => query,
+            Some(None) => return Err(self.no_method(ctx, "cursor", "count", &CURSOR_OPS)),
+            None => return Ok(number(ctx, 0)),
+        };
+        let op = format!("db.{coll}.countDocuments");
+        self.check(ctx, &op, class_of(Op::Count))?;
+        let comment = self.comment();
+        let n = self.io(
+            ctx,
+            self.backend
+                .count_documents(&db, &coll, filter, skip, limit, &comment),
+        )?;
+        Ok(number(ctx, n))
+    }
+
+    /// `__dbtui.noMethod(kind, name, names)`: the `TypeError` of a name that is not a method
+    /// of a shell object, with every method it has, in alphabetical order.
+    pub(super) fn no_method<S: AsRef<str>>(
+        &self,
+        ctx: &Ctx<'_>,
+        kind: &str,
+        name: &str,
+        names: &[S],
+    ) -> rquickjs::Error {
+        if let Err(kept) = self.rethrow_kept(ctx) {
+            return kept;
+        }
+        let mut names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
+        names.sort_unstable();
+        let message = trf(
+            Msg::MongoNoMethod,
+            &[
+                ("name", &name),
+                ("kind", &kind_text(kind)),
+                ("list", &names.join(", ")),
+            ],
+        );
+        throw_error(ctx, true, &message)
+    }
+
+    /// `__dbtui.notBound(kind, name)`: the `TypeError` of a shell method called on
+    /// something that is not a shell object of its kind.
+    pub(super) fn not_bound(&self, ctx: &Ctx<'_>, kind: &str, name: &str) -> rquickjs::Error {
+        if let Err(kept) = self.rethrow_kept(ctx) {
+            return kept;
+        }
+        let message = trf(
+            Msg::MongoNotBound,
+            &[("name", &name), ("kind", &kind_text(kind))],
+        );
+        throw_error(ctx, true, &message)
+    }
+
+    /// The cursor a statement's final value is, taken for the session: what the script read
+    /// and did not consume, then the rest. The entry stays, exhausted, so the variable that
+    /// may still hold it reads nothing more. `None` for any other value (an id that is not
+    /// a cursor of this session included).
+    pub(super) fn final_cursor(
+        &self,
+        v: &Value<'_>,
+    ) -> Result<Option<PendingCursor>, ConvertError> {
+        let Some(obj) = v.as_object() else {
+            return Ok(None);
+        };
+        if !has_own(obj, CURSOR_KEY, &mut self.limits())? {
+            return Ok(None);
+        }
+        let Some(id) = cursor_id(&obj.get::<_, Value>(CURSOR_KEY)?) else {
+            return Ok(None);
+        };
+        let mut cursors = self.cursors.borrow_mut();
+        let Some(entry) = cursors.entries.get_mut(&id) else {
+            return Ok(None);
+        };
+        let buffered = std::mem::take(&mut entry.buffered).into();
+        let source = match std::mem::replace(&mut entry.stream, Stream::Exhausted) {
+            Stream::Unopened => CursorSource::Unopened(entry.request.clone()),
+            Stream::Open(stream) => CursorSource::Open(stream),
+            Stream::Exhausted => CursorSource::Exhausted,
+        };
+        Ok(Some(PendingCursor { buffered, source }))
+    }
+}
+
+/// Throws a `TypeError` (`type_error`) or an `Error` with `message`, made without the
+/// 256-byte cap of QuickJS's `JS_Throw*Error` messages and without running JavaScript: the
+/// message is defined, not assigned, so no setter on `Error.prototype` runs (the prelude
+/// fixes `Error.prepareStackTrace` and `Error.stackTraceLimit`, the other hooks of making
+/// an error).
+fn throw_error(ctx: &Ctx<'_>, type_error: bool, message: &str) -> rquickjs::Error {
+    let raw = ctx.as_raw().as_ptr();
+    // SAFETY: what `Exception::throw_type` does: a live context, a `%s` format and a
+    // NUL-terminated argument; the thrown value stays pending in the context.
+    unsafe {
+        if type_error {
+            qjs::JS_ThrowTypeError(raw, c"%s".as_ptr(), c"".as_ptr());
+        } else {
+            qjs::JS_ThrowPlainError(raw, c"%s".as_ptr(), c"".as_ptr());
+        }
+    }
+    let error = ctx.catch();
+    // An out-of-memory error stays what it is.
+    if !error.is_uncatchable_error() {
+        if let Some(obj) = error.as_object() {
+            let _ = obj.prop("message", Property::from(message).writable().configurable());
+        }
+    }
+    ctx.throw(error)
+}
+
+/// The localized `{kind}` of the shell messages; the prelude passes `database`,
+/// `collection` or `cursor`.
+fn kind_text(kind: &str) -> &'static str {
+    tr(match kind {
+        "database" => Msg::MongoKindDatabase,
+        "collection" => Msg::MongoKindCollection,
+        _ => Msg::MongoKindCursor,
+    })
+}
+
+/// The name of `db` or of a collection (`loja`, `loja.pedidos`), `None` for any other value.
+pub(super) fn shell_name(v: &Value<'_>) -> rquickjs::Result<Option<String>> {
+    if !v.is_object() {
+        return Ok(None);
+    }
+    let host: Object = v.ctx().globals().get("__dbtui")?;
+    let shell: Object = host.get("shell")?;
+    let name: rquickjs::Function = shell.get("name")?;
+    name.call((v.clone(),))
+}
+
+/// Points the global `db` at database `name` (the start and `use`). A script that made
+/// `db` read-only keeps its own; nothing else can fail here.
+pub(super) fn point_db(ctx: &Ctx<'_>, name: &str) -> rquickjs::Result<()> {
+    let host: Object = ctx.globals().get("__dbtui")?;
+    let shell: Object = host.get("shell")?;
+    let database: rquickjs::Function = shell.get("database")?;
+    let db: Value = database.call((name,))?;
+    ctx.globals().set("db", db)
+}

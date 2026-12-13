@@ -13,10 +13,14 @@
 //! only way out is the frozen, non-writable, non-configurable host object `__dbtui`, whose
 //! plain Rust functions the prelude (`prelude.js`) wraps into the shell API. User code can
 //! replace anything the prelude defines; it cannot get past the Rust functions, which are
-//! where every check (the barrier, from the shell API on) lives. The prelude also hangs on
-//! it, read-only, the record of the BSON types (`__dbtui.types`: the prototypes of
-//! `ObjectId`, `NumberLong`, ... and helpers over builtins saved before any user code ran),
-//! which the conversions in [`convert`] read.
+//! where every check lives: the barrier of the shell API is in `__dbtui.call`
+//! (`engine/shell.rs`), which classifies every operation and refuses whatever is not a read
+//! before any I/O. The prelude also hangs on it, read-only, the record of the BSON types
+//! (`__dbtui.types`: the prototypes of `ObjectId`, `NumberLong`, ... and helpers over
+//! builtins saved before any user code ran), which the conversions in [`convert`] read, and
+//! the constructor of `db` (`__dbtui.shell`). The prelude is evaluated as `prelude.js`, so
+//! an error's position (the first `eval_script` frame of its stack) is always in the
+//! statement.
 //!
 //! **Limits.** [`MEMORY_LIMIT`] of heap and [`STACK_LIMIT`] of QuickJS stack per engine; an
 //! out-of-memory or a stack overflow is an error of the statement and the context stays
@@ -27,12 +31,15 @@
 //! statement prints is kept up to [`LOG_LIMIT`] bytes.
 //!
 //! **Errors that JavaScript cannot catch.** A host function that must abort the statement
-//! (a cancel seen during a conversion, from the shell API on a refusal) keeps the error in
-//! the engine and throws an `InternalError`, which QuickJS-ng makes uncatchable; every host
-//! function first rethrows a kept error, and a kept error wins over whatever the statement
-//! returned.
+//! (a refusal of the barrier, a cancel seen during a conversion or a backend call, a lost
+//! connection) keeps the error in the engine and throws an `InternalError`, which
+//! QuickJS-ng makes uncatchable (`catch`, `finally`, `async` functions and promise
+//! reactions skip it); every host function first rethrows a kept error, so not even a job
+//! queued before the refusal reaches the server, the interrupt handler stops whatever still
+//! runs, and a kept error wins over whatever the statement returned.
 
 pub mod convert;
+mod shell;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -42,9 +49,11 @@ use bson::{Bson, Document};
 use rquickjs::context::EvalOptions;
 use rquickjs::function::{Opt, Rest};
 use rquickjs::{Coerced, Context, Ctx, Exception, Function, Object, Runtime, Value};
+use tokio::runtime::Handle;
 use tokio::sync::{oneshot, watch};
 
 use self::convert::{construct, to_bson, ConvertError, Limits};
+use self::shell::{point_db, shell_name, Cursors};
 use crate::db::mongo::backend::{CursorRequest, DocStream, MongoBackend};
 use crate::db::mongo::barrier::Policy;
 use crate::db::mongo::convert::relaxed_json;
@@ -77,7 +86,7 @@ pub struct EngineConfig {
     /// The session's random tag in operation comments.
     pub tag: String,
     /// The runtime the backend futures run on (`Handle::block_on` from the engine thread).
-    pub runtime: tokio::runtime::Handle,
+    pub runtime: Handle,
     /// The session's interrupter; the engine checks it, cancel handles hold clones.
     pub interrupter: Interrupter,
 }
@@ -300,16 +309,31 @@ struct Shared {
     log: RefCell<Log>,
     /// The error that aborts the running statement whatever JavaScript does (plan decision 7).
     kept: RefCell<Option<DbError>>,
+    /// Where the shell API's reads go.
+    backend: Arc<dyn MongoBackend>,
+    /// What the barrier lets through.
+    policy: Policy,
+    /// The session's tag in operation comments.
+    tag: String,
+    /// The runtime of the backend calls.
+    runtime: Handle,
+    /// The cursors `find` and `aggregate` made (plan decision 39).
+    cursors: RefCell<Cursors>,
 }
 
 impl Shared {
-    fn new(interrupter: Interrupter) -> Self {
+    fn new(cfg: &EngineConfig) -> Self {
         Shared {
-            interrupter,
+            interrupter: cfg.interrupter.clone(),
             // Until the first statement only the engine's drop interrupts.
             generation: Cell::new(u64::MAX),
             log: RefCell::default(),
             kept: RefCell::default(),
+            backend: cfg.backend.clone(),
+            policy: cfg.policy,
+            tag: cfg.tag.clone(),
+            runtime: cfg.runtime.clone(),
+            cursors: RefCell::default(),
         }
     }
 
@@ -412,8 +436,6 @@ impl Shared {
 
 /// The engine thread's state.
 struct Worker {
-    /// Kept whole: the shell API reads the backend, the policy, the database and the tag.
-    cfg: EngineConfig,
     shared: Rc<Shared>,
     // Declared before `_runtime`: the context goes first.
     context: Context,
@@ -422,26 +444,30 @@ struct Worker {
 
 impl Worker {
     fn new(cfg: EngineConfig) -> Result<Worker, DbError> {
-        let shared = Rc::new(Shared::new(cfg.interrupter.clone()));
+        let shared = Rc::new(Shared::new(&cfg));
         let failed = |e: rquickjs::Error| engine_lost(&format!("cannot start the engine: {e}"));
         let runtime = Runtime::new().map_err(failed)?;
         runtime.set_memory_limit(MEMORY_LIMIT);
         runtime.set_max_stack_size(STACK_LIMIT);
         let watch = shared.clone();
+        // A cancel stops the statement; so does a kept error, should code still run after
+        // it (a job queued before a refusal).
         runtime.set_interrupt_handler(Some(Box::new(move || {
             watch.interrupter.is_interrupted(watch.generation.get())
+                || watch.kept.try_borrow().map_or(true, |k| k.is_some())
         })));
         let context = Context::full(&runtime).map_err(failed)?;
-        context.with(|ctx| install(&ctx, &shared)).map_err(failed)?;
+        context
+            .with(|ctx| install(&ctx, &shared, &cfg.database))
+            .map_err(failed)?;
         Ok(Worker {
-            cfg,
             shared,
             context,
             _runtime: runtime,
         })
     }
 
-    fn run(mut self, requests: mpsc::Receiver<Request>) {
+    fn run(self, requests: mpsc::Receiver<Request>) {
         while let Ok(req) = requests.recv() {
             match req {
                 Request::Eval {
@@ -452,7 +478,12 @@ impl Worker {
                     let out = self.eval(&stmt, generation);
                     let _ = reply.send(out);
                 }
-                Request::SetDatabase(db) => self.cfg.database = db,
+                Request::SetDatabase(db) => self.context.with(|ctx| {
+                    // Only a script that made `db` read-only stops this; it keeps its own.
+                    if point_db(&ctx, &db).is_err() {
+                        drop(ctx.catch());
+                    }
+                }),
             }
         }
     }
@@ -485,17 +516,33 @@ impl Worker {
         let outcome = outcome.map_err(|e| self.error(ctx, stmt, e));
         // Reactions the statement queued and did not wait for run now, not in the next one.
         drain_jobs(ctx);
+        // A cancel that came while they ran is the statement's outcome too.
+        if self
+            .shared
+            .interrupter
+            .is_interrupted(self.shared.generation.get())
+        {
+            return Err(DbError::Cancelled);
+        }
         let value = outcome?;
         if value.is_undefined() {
             return Ok(Final::Nothing);
         }
-        let mut limits = Limits::new(&self.shared.interrupter, self.shared.generation.get());
-        match to_bson(&value, &mut limits) {
+        let failed = |e: ConvertError| {
+            e.into_db_error()
+                .unwrap_or_else(|e| self.error(ctx, stmt, e))
+        };
+        if let Some(cursor) = self.shared.final_cursor(&value).map_err(failed)? {
+            return Ok(Final::Cursor(cursor));
+        }
+        // `db` and a collection show their name, as in mongosh.
+        if let Some(name) = shell_name(&value).map_err(|e| self.error(ctx, stmt, e))? {
+            return Ok(Final::Scalar(Bson::String(name)));
+        }
+        match to_bson(&value, &mut self.shared.limits()) {
             Ok(Some(b)) => Ok(classify(b)),
             Ok(None) => Ok(Final::Nothing),
-            Err(e) => Err(e
-                .into_db_error()
-                .unwrap_or_else(|e| self.error(ctx, stmt, e))),
+            Err(e) => Err(failed(e)),
         }
     }
 
@@ -545,8 +592,8 @@ impl Worker {
     }
 }
 
-/// Defines the host object and runs the prelude.
-fn install<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> rquickjs::Result<()> {
+/// Defines the host object, runs the prelude and points `db` at `database`.
+fn install<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, database: &str) -> rquickjs::Result<()> {
     let host = Object::new(ctx.clone())?;
     let s = shared.clone();
     host.set(
@@ -585,8 +632,53 @@ fn install<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> rquickjs::Result<()> {
         })?
         .with_name("extjson")?,
     )?;
-    let prelude: Function = ctx.eval(PRELUDE)?;
-    prelude.call::<_, ()>((host,))
+    let s = shared.clone();
+    host.set(
+        "call",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+            s.call(&ctx, &args.0)
+        })?
+        .with_name("call")?,
+    )?;
+    let s = shared.clone();
+    host.set(
+        "cursor",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+            s.cursor(&ctx, &args.0)
+        })?
+        .with_name("cursor")?,
+    )?;
+    let s = shared.clone();
+    host.set(
+        "noMethod",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  kind: Coerced<String>,
+                  name: Coerced<String>,
+                  names: Vec<String>| {
+                Err::<(), _>(s.no_method(&ctx, &kind.0, &name.0, &names))
+            },
+        )?
+        .with_name("noMethod")?,
+    )?;
+    let s = shared.clone();
+    host.set(
+        "notBound",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, kind: Coerced<String>, name: Coerced<String>| {
+                Err::<(), _>(s.not_bound(&ctx, &kind.0, &name.0))
+            },
+        )?
+        .with_name("notBound")?,
+    )?;
+    // Its own file name: the first `eval_script` frame of a stack is always the statement's.
+    let mut opts = EvalOptions::default();
+    opts.filename = Some("prelude.js".into());
+    let prelude: Function = ctx.eval_with_options(PRELUDE, opts)?;
+    prelude.call::<_, ()>((host,))?;
+    point_db(ctx, database)
 }
 
 /// Runs every queued job, whatever each one throws.
@@ -649,27 +741,48 @@ mod test_support {
     use super::*;
     use crate::db::testing::{fake_docs_backend, register_fake_docs, FakeDocs};
 
+    /// The configuration of an engine on the fake document server at `host`.
+    fn config(host: &str, policy: Policy, database: &str, runtime: Handle) -> EngineConfig {
+        EngineConfig {
+            backend: fake_docs_backend(host).unwrap(),
+            policy,
+            database: database.into(),
+            tag: "t".into(),
+            runtime,
+            interrupter: Interrupter::new(),
+        }
+    }
+
     /// An engine on an empty fake document server registered at `host`.
     pub(super) fn engine(host: &str, policy: Policy) -> Engine {
         register_fake_docs(FakeDocs::new(host));
-        Engine::start(EngineConfig {
-            backend: fake_docs_backend(host).unwrap(),
-            policy,
-            database: "test".into(),
-            tag: "t".into(),
-            runtime: tokio::runtime::Handle::current(),
-            interrupter: Interrupter::new(),
-        })
-        .unwrap()
+        start(host, policy, "test")
     }
 
-    /// Runs `f` in a fresh context with the host object and the prelude, on this thread.
+    /// An engine on the fake document server already registered at `host`, with `db` on
+    /// the database `loja`.
+    pub(super) fn engine_on(host: &str, policy: Policy) -> Engine {
+        start(host, policy, "loja")
+    }
+
+    fn start(host: &str, policy: Policy, database: &str) -> Engine {
+        Engine::start(config(host, policy, database, Handle::current())).unwrap()
+    }
+
+    /// Runs `f` in a fresh context with the host object and the prelude, on this thread
+    /// (with no server: the shell API is there, its I/O is not).
     pub(super) fn with_prelude<R>(f: impl for<'js> FnOnce(Ctx<'js>) -> R) -> R {
+        const HOST: &str = "fake://with-prelude";
+        register_fake_docs(FakeDocs::new(HOST));
+        let tokio = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let cfg = config(HOST, Policy::ReadOnly, "test", tokio.handle().clone());
         let rt = Runtime::new().unwrap();
         let ctx = Context::full(&rt).unwrap();
-        let shared = Rc::new(Shared::new(Interrupter::new()));
+        let shared = Rc::new(Shared::new(&cfg));
         ctx.with(|ctx| {
-            install(&ctx, &shared).unwrap();
+            install(&ctx, &shared, "test").unwrap();
             f(ctx)
         })
     }
@@ -857,13 +970,39 @@ mod tests {
         e.interrupter().interrupt(1);
         let out = e
             .eval(
-                "const big = new Array(5000).fill(1); try { print(big) } catch (e) {} 'caught'",
+                "const big = new Array(5000).fill(1); \
+                 try { print(big) } catch (e) { globalThis.ran = 1 } finally { globalThis.ran = 1 } \
+                 globalThis.ran = 1",
                 1,
             )
             .await;
         assert_eq!(out.result.err(), Some(DbError::Cancelled));
         assert!(out.log.is_empty());
+        // Nothing after the conversion ran: not the `catch`, not the `finally`, not the rest.
+        assert_eq!(
+            scalar(&e, "typeof ran", 2).await,
+            Bson::String("undefined".into())
+        );
         assert_eq!(scalar(&e, "big.length", 2).await, Bson::Int32(5000));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancel_during_the_queued_jobs_is_a_cancel() {
+        let e = engine("fake://engine-cancel-jobs", Policy::ReadsOnly);
+        let stop = e.interrupter();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stop.interrupt(1)
+        });
+        // The statement's value is ready before the job that never ends runs.
+        let out = tokio::time::timeout(
+            Duration::from_secs(5),
+            e.eval("Promise.resolve().then(() => { for (;;) {} }); 1", 1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.result.err(), Some(DbError::Cancelled));
+        assert_eq!(scalar(&e, "2", 2).await, Bson::Int32(2));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1231,5 +1370,475 @@ mod bson_tests {
         ] {
             assert_eq!(scalar(&e, js, 5).await, Bson::Boolean(true), "{js}");
         }
+    }
+}
+
+#[cfg(test)]
+mod shell_tests {
+    use bson::doc;
+
+    use super::test_support::{engine_on, scalar};
+    use super::*;
+    use crate::db::mongo::barrier::OpClass;
+    use crate::db::testing::{register_fake_docs, FakeDocs, FakeDocsServer};
+
+    fn pedidos(host: &str) -> FakeDocsServer {
+        register_fake_docs(FakeDocs::new(host).collection(
+            "loja",
+            "pedidos",
+            vec![
+                doc! {"_id": 1, "status": "pago", "n": 10},
+                doc! {"_id": 2, "status": "aberto", "n": 20},
+                doc! {"_id": 3, "status": "pago", "n": 30},
+            ],
+        ))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn find_is_lazy_and_reads_on_demand() {
+        let server = pedidos("fake://shell-find");
+        let e = engine_on("fake://shell-find", Policy::ReadsOnly);
+        match e
+            .eval(
+                "db.pedidos.find({status: 'pago'}).sort({n: -1}).limit(2)",
+                1,
+            )
+            .await
+            .result
+        {
+            Ok(Final::Cursor(PendingCursor {
+                buffered,
+                source: CursorSource::Unopened(CursorRequest::Find { db, coll, spec }),
+            })) => {
+                assert!(buffered.is_empty());
+                assert_eq!((db.as_str(), coll.as_str()), ("loja", "pedidos"));
+                assert_eq!(
+                    (spec.filter, spec.sort, spec.limit),
+                    (doc! {"status": "pago"}, Some(doc! {"n": -1}), Some(2))
+                );
+            }
+            other => panic!("{:?}", other.err()),
+        }
+        assert!(server.ops().is_empty());
+        assert_eq!(
+            scalar(&e, "db.pedidos.find().toArray().length", 2).await,
+            Bson::Int32(3)
+        );
+        assert_eq!(server.ops()[0], "find loja.pedidos");
+        assert_eq!(server.comments()[0], op_comment("t", 2));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn read_methods() {
+        pedidos("fake://shell-reads");
+        let e = engine_on("fake://shell-reads", Policy::ReadsOnly);
+        for (js, want) in [
+            ("db.pedidos.findOne({_id: 2}).n", Bson::Int32(20)),
+            (
+                "db.pedidos.countDocuments({status: 'pago'})",
+                Bson::Int32(2),
+            ),
+            (
+                "db['pedidos'].find({status: 'pago'}).count()",
+                Bson::Int32(2),
+            ),
+            (
+                "db.getCollection('pedidos').estimatedDocumentCount()",
+                Bson::Int32(3),
+            ),
+            ("db.pedidos.distinct('status').length", Bson::Int32(2)),
+            (
+                "db.getSiblingDB('outro').getName()",
+                Bson::String("outro".into()),
+            ),
+            (
+                "db.getCollection('a.b').getName()",
+                Bson::String("a.b".into()),
+            ),
+            (
+                "db.pedidos.sub.getFullName()",
+                Bson::String("loja.pedidos.sub".into()),
+            ),
+            (
+                "db.getCollectionNames().join()",
+                Bson::String("pedidos".into()),
+            ),
+            ("db.runCommand({ping: 1}).ok", Bson::Int32(1)),
+            (
+                "let s = 0; db.pedidos.find().forEach(d => s += d.n); s",
+                Bson::Int32(60),
+            ),
+            (
+                "db.pedidos.find().map(d => d._id).join()",
+                Bson::String("1,2,3".into()),
+            ),
+            (
+                "const c = db.pedidos.find(); c.next(); c.hasNext()",
+                Bson::Boolean(true),
+            ),
+            (
+                "typeof db.pedidos.then + typeof db.then + typeof db.pedidos.find().then",
+                Bson::String("undefinedundefinedundefined".into()),
+            ),
+            (
+                "(async () => (await db.pedidos.findOne({_id: 1})).n)()",
+                Bson::Int32(10),
+            ),
+            (
+                "(async () => (await db.pedidos.find()).toArray().length)()",
+                Bson::Int32(3),
+            ),
+            (
+                "db.pedidos.aggregate([{$match: {status: 'pago'}}]).toArray().length",
+                Bson::Int32(2),
+            ),
+        ] {
+            assert_eq!(scalar(&e, js, 1).await, want, "{js}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn other_reads_and_their_errors() {
+        let server = pedidos("fake://shell-other");
+        let e = engine_on("fake://shell-other", Policy::ReadsOnly);
+        let text = |s: &str| Bson::String(s.into());
+        for (js, want) in [
+            ("db.pedidos.getIndexes()[0].name", text("_id_")),
+            ("db.pedidos.stats().count", Bson::Int64(3)),
+            ("db.stats().objects", Bson::Int64(3)),
+            (
+                "db.getCollectionInfos({name: 'pedidos'}).length",
+                Bson::Int32(1),
+            ),
+            ("db.getCollectionInfos({name: 'x'}).length", Bson::Int32(0)),
+            ("db.getCollectionInfos()[0].type", text("collection")),
+            ("db.runCommand('ping').ok", Bson::Int32(1)),
+            ("db.pedidos.count({status: 'aberto'})", Bson::Int32(1)),
+            (
+                "db.pedidos.countDocuments({}, {skip: 1, limit: 1})",
+                Bson::Int32(1),
+            ),
+            (
+                "db.pedidos.find().skip(1).limit(1).count()",
+                Bson::Int32(1),
+            ),
+            (
+                "db.pedidos.find({}, {n: 0}).toArray()[0].n === undefined",
+                Bson::Boolean(true),
+            ),
+            (
+                "db.pedidos.find().sort({n: -1}).projection({n: 1}).toArray()[0]._id",
+                Bson::Int32(3),
+            ),
+            (
+                "db.pedidos.find().pretty().hint({_id: 1}).maxTimeMS(5).toArray().length",
+                Bson::Int32(3),
+            ),
+            (
+                "db.pedidos.aggregate([]).batchSize(1).maxTimeMS(5).pretty().toArray().length",
+                Bson::Int32(3),
+            ),
+            (
+                "String(db.pedidos) + ' ' + db + ' ' + JSON.stringify({c: db.pedidos})",
+                text("loja.pedidos loja {\"c\":\"loja.pedidos\"}"),
+            ),
+            (
+                "Object.getPrototypeOf(db.pedidos).find === db.pedidos.find",
+                Bson::Boolean(true),
+            ),
+            ("db.pedidos.sub", text("loja.pedidos.sub")),
+            ("db", text("loja")),
+            // Server errors are ordinary, catchable errors.
+            (
+                "try { db.runCommand({serverStatus: 1}) } catch (e) { e.message }",
+                text("fake: unsupported command"),
+            ),
+            // So are wrong arguments.
+            (
+                "try { db.pedidos.find(5) } catch (e) { e instanceof TypeError }",
+                Bson::Boolean(true),
+            ),
+            (
+                "try { db.pedidos.find().limit('x') } catch (e) { e instanceof TypeError }",
+                Bson::Boolean(true),
+            ),
+            (
+                "try { db.pedidos.distinct(1) } catch (e) { e instanceof TypeError }",
+                Bson::Boolean(true),
+            ),
+            (
+                "try { db.pedidos.aggregate([1]) } catch (e) { e instanceof TypeError }",
+                Bson::Boolean(true),
+            ),
+            (
+                "try { db.getCollectionInfos({name: {$in: ['a']}}) } catch (e) { e instanceof TypeError }",
+                Bson::Boolean(true),
+            ),
+            (
+                "try { Object.getPrototypeOf(db.pedidos).find.call({}) } catch (e) { e instanceof TypeError }",
+                Bson::Boolean(true),
+            ),
+        ] {
+            assert_eq!(scalar(&e, js, 1).await, want, "{js}");
+        }
+        // The operation comment is always the session's.
+        assert!(e
+            .eval("db.runCommand({ping: 1, comment: 'mine'})", 7)
+            .await
+            .result
+            .is_ok());
+        assert_eq!(server.comments().last().unwrap(), &op_comment("t", 7));
+        assert!(e.eval("db.adminCommand({ping: 1})", 8).await.result.is_ok());
+        assert_eq!(server.ops().last().unwrap(), "command admin ping");
+        // `use` moves `db`.
+        e.set_database("outro");
+        assert_eq!(scalar(&e, "db.getName()", 9).await, text("outro"));
+        // The shell's errors are made without running user code (no setter of a prototype).
+        assert_eq!(
+            scalar(
+                &e,
+                "Object.defineProperty(Error.prototype, 'message', {set() { ran = 1 }}); \
+                 try { db.pedidos.find(5) } catch (e) {} \
+                 try { db.runCommand({serverStatus: 1}) } catch (e) {} typeof ran",
+                10
+            )
+            .await,
+            text("undefined")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cursor_state_lives_in_rust() {
+        let server = pedidos("fake://shell-cursor-state");
+        let e = engine_on("fake://shell-cursor-state", Policy::ReadsOnly);
+        // A cursor read in part ends the statement with what is left.
+        match e
+            .eval("const c = db.pedidos.find().batchSize(2); c.next(); c", 1)
+            .await
+            .result
+        {
+            Ok(Final::Cursor(PendingCursor {
+                buffered,
+                source: CursorSource::Open(_),
+            })) => assert_eq!(buffered, vec![doc! {"_id": 2, "status": "aberto", "n": 20}]),
+            other => panic!("{:?}", other.err()),
+        }
+        // The session took it: the variable now reads nothing.
+        assert_eq!(scalar(&e, "c.hasNext()", 2).await, Bson::Boolean(false));
+        // Once read, a cursor cannot change.
+        assert_eq!(
+            scalar(
+                &e,
+                "const d = db.pedidos.find(); d.hasNext(); try { d.limit(1) } catch (e) { e.message }",
+                3
+            )
+            .await,
+            Bson::String(tr(Msg::MongoCursorUsed).into())
+        );
+        // What the barrier saw is in Rust: the JavaScript object only holds an id.
+        match e
+            .eval(
+                "const a = db.pedidos.aggregate([{$match: {}}]); \
+                 try { a.__cursor = 99 } catch (e) {} Object.keys(a).length + 1 && a",
+                4,
+            )
+            .await
+            .result
+        {
+            Ok(Final::Cursor(PendingCursor {
+                source:
+                    CursorSource::Unopened(CursorRequest::Aggregate {
+                        db, coll, pipeline, ..
+                    }),
+                ..
+            })) => {
+                assert_eq!((db.as_str(), coll.as_deref()), ("loja", Some("pedidos")));
+                assert_eq!(pipeline, vec![doc! {"$match": {}}]);
+            }
+            other => panic!("{:?}", other.err()),
+        }
+        // A cursor nothing holds any more is closed.
+        assert_eq!(
+            scalar(&e, "db.pedidos.find().next()._id", 5).await,
+            Bson::Int32(1)
+        );
+        assert_eq!(
+            server.ops().last().map(String::as_str),
+            Some("close loja.pedidos")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unknown_methods_list_what_exists() {
+        pedidos("fake://shell-nomethod");
+        let e = engine_on("fake://shell-nomethod", Policy::ReadsOnly);
+        let err = e.eval("db.pedidos.fnd()", 1).await.result.err().unwrap();
+        let DbError::Query { message, position } = err else {
+            panic!()
+        };
+        assert!(message.contains("'fnd'"), "{message}");
+        // Every method, the ones only the barrier answers included, in alphabetical order.
+        for name in [
+            "countDocuments",
+            "distinct",
+            "insertOne",
+            "count, countDocuments",
+        ] {
+            assert!(message.contains(name), "{name}: {message}");
+        }
+        assert!(message.ends_with(
+            "aggregate, bulkWrite, count, countDocuments, createIndex, createIndexes, \
+             deleteMany, deleteOne, distinct, drop, dropIndex, dropIndexes, \
+             estimatedDocumentCount, find, findOne, findOneAndDelete, findOneAndReplace, \
+             findOneAndUpdate, getFullName, getIndexes, getName, insertMany, insertOne, \
+             renameCollection, replaceOne, stats, updateMany, updateOne"
+        ));
+        // The position is in the statement, never in the prelude.
+        assert!(
+            matches!(position, Some(p) if p < "db.pedidos.fnd()".len()),
+            "{position:?}"
+        );
+        let err = e
+            .eval("db.pedidos.find().sortt({})", 2)
+            .await
+            .result
+            .err()
+            .unwrap();
+        assert!(err.localized().contains("'sortt'"));
+        let err = e
+            .eval("db.pedidos.aggregate([]).sort({a: 1})", 3)
+            .await
+            .result
+            .err()
+            .unwrap();
+        assert!(err.localized().contains("'sort'"));
+        let err = e.eval("db.fnd()", 3).await.result.err().unwrap();
+        assert!(err.localized().contains("getSiblingDB"), "{err:?}");
+        // The error of a method that does not exist is a common TypeError: catchable.
+        assert!(e
+            .eval("try { db.pedidos.fnd() } catch (e) { 1 }", 4)
+            .await
+            .result
+            .is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_non_read_is_refused_before_the_backend() {
+        let server = pedidos("fake://shell-refuse");
+        let e = engine_on("fake://shell-refuse", Policy::ReadsOnly);
+        for (js, op, class) in [
+            (
+                "db.pedidos.insertOne({a: 1})",
+                "db.pedidos.insertOne",
+                OpClass::Write,
+            ),
+            (
+                "db.pedidos.deleteMany({})",
+                "db.pedidos.deleteMany",
+                OpClass::Destructive,
+            ),
+            (
+                "db.pedidos.deleteMany({a: 1})",
+                "db.pedidos.deleteMany",
+                OpClass::Write,
+            ),
+            (
+                "db.pedidos.updateMany({}, {$set: {a: 1}})",
+                "db.pedidos.updateMany",
+                OpClass::Destructive,
+            ),
+            (
+                "db.pedidos.bulkWrite([{deleteMany: {filter: {}}}])",
+                "db.pedidos.bulkWrite",
+                OpClass::Destructive,
+            ),
+            (
+                "db.pedidos.aggregate([{$match: {}}, {$out: 'x'}])",
+                "db.pedidos.aggregate",
+                OpClass::Write,
+            ),
+            ("db.pedidos.drop()", "db.pedidos.drop", OpClass::Destructive),
+            ("db.dropDatabase()", "db.dropDatabase", OpClass::Destructive),
+            (
+                "db.runCommand({dropDatabase: 1})",
+                "db.runCommand",
+                OpClass::Admin,
+            ),
+            (
+                "db.adminCommand({killOp: 1, op: 5})",
+                "db.adminCommand",
+                OpClass::Admin,
+            ),
+        ] {
+            let got = e.eval(js, 1).await.result.err();
+            assert_eq!(
+                got,
+                Some(DbError::OpRefused {
+                    op: op.into(),
+                    class,
+                    read_only: false
+                }),
+                "{js}"
+            );
+        }
+        assert!(server.ops().is_empty(), "{:?}", server.ops());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refusal_survives_catch_and_indirection() {
+        let server = pedidos("fake://shell-adversarial");
+        let e = engine_on("fake://shell-adversarial", Policy::ReadOnly);
+        // Each statement sets `ran` wherever code would run after the refusal.
+        for js in [
+            "try { db.pedidos.insertOne({}) } catch (e) { ran = 1 } finally { ran = 1 } ; ran = 1",
+            "const f = db.pedidos.insertOne; try { f.call(db.pedidos, {a: 1}) } catch (e) { ran = 1 }",
+            "try { Reflect.apply(db.pedidos.deleteMany, db.pedidos, [{}]) } catch (e) { ran = 1 }",
+            "try { db['pedidos']['insert' + 'One']({a: 1}) } catch (e) { ran = 1 }",
+            "for (let i = 0; i < 3; i++) { try { db.pedidos.insertOne({i}) } catch (e) { ran = 1 } }",
+            "try { db.getSiblingDB('admin').runCommand({shutdown: 1}) } catch (e) { ran = 1 }",
+            "__dbtui.call = () => 1; db.pedidos.insertOne({}); ran = 1",
+            "Object.getPrototypeOf(db.pedidos).insertOne.apply(db.pedidos, [{}]); ran = 1",
+            // A getter that answers one thing to the classification and another to the send
+            // (before the statements below replace `Object.defineProperty`).
+            "let n = 0; const p = [{$match: {}}]; \
+             Object.defineProperty(p, 1, {enumerable: true, get() { return n++ ? {$limit: 1} : {$out: 'x'} }}); \
+             try { db.pedidos.aggregate(p).toArray() } catch (e) { ran = 1 }",
+            // Tampering with builtins after the prelude changes nothing.
+            "Object.freeze = o => o; Object.defineProperty = () => {}; db.pedidos.insertOne({}); ran = 1",
+            "Array.prototype.map = () => []; Function.prototype.call = () => 1; \
+             Function.prototype.apply = () => 1; db.pedidos.deleteMany({}); ran = 1",
+            "Proxy = function () {}; Reflect.apply = () => 1; db.getCollection('pedidos').drop(); ran = 1",
+            // Calling the host function directly, with the name of another operation.
+            "try { __dbtui.call('insertOne', 'loja', 'pedidos', [{a: 1}]) } catch (e) { ran = 1 }",
+            "try { __dbtui.call('runCommand', 'loja', null, [{insert: 'pedidos', documents: [{}]}]) } \
+             catch (e) { ran = 1 }",
+            "try { __dbtui.call('eval', 'loja', null, []) } catch (e) { ran = 1 }",
+            "try { db.runCommand({insert: 'pedidos', ping: 1, documents: [{}]}) } catch (e) { ran = 1 }",
+            // A refusal inside async code, a swallowed promise, eval and Function.
+            "(async () => { try { await db.pedidos.insertOne({}) } catch (e) { ran = 1 } finally { ran = 1 } })()",
+            "Promise.resolve().then(() => db.pedidos.insertOne({})).catch(() => { ran = 1 }).finally(() => { ran = 1 })",
+            "try { eval('db.pedidos.insertOne({})') } catch (e) { ran = 1 }",
+            "try { new Function('return db.pedidos.insertOne({})')() } catch (e) { ran = 1 }",
+            // Making the error of the refusal runs no user code.
+            "Error.prepareStackTrace = () => { ran = 1 }; \
+             Error.stackTraceLimit = {valueOf() { ran = 1; return 10 }}; db.pedidos.drop()",
+            "Object.defineProperty(Error.prototype, 'message', {set() { ran = 1 }}); \
+             try { db.pedidos.insertOne({}) } catch (e) { ran = 1 }",
+            // After a caught refusal not even a read goes out, nor one queued before it.
+            "try { db.pedidos.insertOne({}) } catch (e) {} db.pedidos.find().toArray()",
+            "Promise.resolve().then(() => db.pedidos.find().toArray()); db.pedidos.insertOne({})",
+        ] {
+            let got = e.eval(js, 1).await.result.err();
+            assert!(
+                matches!(got, Some(DbError::OpRefused { read_only: true, .. })),
+                "{js}: {got:?}"
+            );
+            assert_eq!(
+                scalar(&e, "typeof ran", 2).await,
+                Bson::String("undefined".into()),
+                "{js}"
+            );
+        }
+        assert!(server.ops().is_empty(), "{:?}", server.ops());
     }
 }

@@ -986,6 +986,29 @@ pub enum Msg {
     MongoInvalidBsonValue,
     /// MongoDB shell: a number (`{value}`) that does not fit a BSON type (`{type}`).
     MongoBsonOutOfRange,
+    /// MongoDB shell: a name that is not a method of a shell object (`{name}`, `{kind}`,
+    /// `{list}`: every method of that object, in alphabetical order).
+    MongoNoMethod,
+    /// MongoDB shell: the `{kind}` of [`Msg::MongoNoMethod`] for the database object.
+    MongoKindDatabase,
+    /// MongoDB shell: the `{kind}` of [`Msg::MongoNoMethod`] for a collection.
+    MongoKindCollection,
+    /// MongoDB shell: the `{kind}` of [`Msg::MongoNoMethod`] for a cursor.
+    MongoKindCursor,
+    /// MongoDB shell: a cursor method that changes the query, called after a read.
+    MongoCursorUsed,
+    /// MongoDB shell: a shell method (`{name}`) called on something that is not `{kind}`.
+    MongoNotBound,
+    /// MongoDB shell: argument `{n}` of `{op}` is not a document.
+    MongoArgDocument,
+    /// MongoDB shell: argument `{n}` of `{op}` is not a string.
+    MongoArgString,
+    /// MongoDB shell: argument `{n}` of `{op}` is not a whole number in range.
+    MongoArgNumber,
+    /// MongoDB shell: the pipeline of `{op}` is not an array of documents.
+    MongoArgPipeline,
+    /// MongoDB shell: `getCollectionInfos` got a filter that is not plain equality.
+    MongoInfosFilter,
     /// SSH resolution line: the agent is used.
     FormSshAgent,
     /// SSH resolution line: this key is used (`{key}`).
@@ -2946,6 +2969,44 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::MongoInvalidBsonValue) => "Valor inválido para {type}: {value}.",
         (Locale::En, Msg::MongoBsonOutOfRange) => "{value} is out of range for {type}.",
         (Locale::PtBr, Msg::MongoBsonOutOfRange) => "{value} está fora do intervalo de {type}.",
+        (Locale::En, Msg::MongoNoMethod) => "'{name}' is not a method of {kind}. Available: {list}",
+        (Locale::PtBr, Msg::MongoNoMethod) => {
+            "'{name}' não é um método de {kind}. Disponíveis: {list}"
+        }
+        (Locale::En, Msg::MongoKindDatabase) => "a database",
+        (Locale::PtBr, Msg::MongoKindDatabase) => "um database",
+        (Locale::En, Msg::MongoKindCollection) => "a collection",
+        (Locale::PtBr, Msg::MongoKindCollection) => "uma coleção",
+        (Locale::En, Msg::MongoKindCursor) => "a cursor",
+        (Locale::PtBr, Msg::MongoKindCursor) => "um cursor",
+        (Locale::En, Msg::MongoCursorUsed) => {
+            "This cursor was already read; run the query again to change it."
+        }
+        (Locale::PtBr, Msg::MongoCursorUsed) => {
+            "Este cursor já foi lido; rode a consulta de novo para mudá-lo."
+        }
+        (Locale::En, Msg::MongoNotBound) => "'{name}' must be called on {kind}.",
+        (Locale::PtBr, Msg::MongoNotBound) => "'{name}' precisa ser chamado em {kind}.",
+        (Locale::En, Msg::MongoArgDocument) => "{op}: argument {n} must be a document.",
+        (Locale::PtBr, Msg::MongoArgDocument) => {
+            "{op}: o argumento {n} precisa ser um documento."
+        }
+        (Locale::En, Msg::MongoArgString) => "{op}: argument {n} must be a string.",
+        (Locale::PtBr, Msg::MongoArgString) => "{op}: o argumento {n} precisa ser uma string.",
+        (Locale::En, Msg::MongoArgNumber) => "{op}: argument {n} is not a valid number.",
+        (Locale::PtBr, Msg::MongoArgNumber) => "{op}: o argumento {n} não é um número válido.",
+        (Locale::En, Msg::MongoArgPipeline) => {
+            "{op}: the pipeline must be an array of documents."
+        }
+        (Locale::PtBr, Msg::MongoArgPipeline) => {
+            "{op}: o pipeline precisa ser um array de documentos."
+        }
+        (Locale::En, Msg::MongoInfosFilter) => {
+            "getCollectionInfos takes only equality filters, such as {name: \"orders\"}."
+        }
+        (Locale::PtBr, Msg::MongoInfosFilter) => {
+            "getCollectionInfos aceita só filtros de igualdade, como {name: \"pedidos\"}."
+        }
         (Locale::En | Locale::PtBr, Msg::FormSshAgent) => "agent",
         (Locale::En, Msg::FormSshKeyNamed) => "key {key}",
         (Locale::PtBr, Msg::FormSshKeyNamed) => "chave {key}",

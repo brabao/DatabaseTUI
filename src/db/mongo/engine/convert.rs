@@ -387,7 +387,7 @@ fn typed_to_bson<'js>(
     limits: &mut Limits<'_>,
     js: &mut Prelude<'js>,
 ) -> Result<Option<Bson>, ConvertError> {
-    if has_own_brand(obj, limits)? {
+    if has_own(obj, BRAND, limits)? {
         return branded_to_bson(obj, depth, limits).map(Some);
     }
     let raw = obj.as_raw();
@@ -412,16 +412,17 @@ fn typed_to_bson<'js>(
     Ok(None)
 }
 
-/// Whether `obj` has an own [`BRAND`] property, enumerable or not.
-fn has_own_brand(obj: &Object<'_>, limits: &mut Limits<'_>) -> Result<bool, ConvertError> {
+/// Whether `obj` has an own property `key` (the [`BRAND`], a cursor's id), enumerable or
+/// not.
+pub fn has_own(obj: &Object<'_>, key: &str, limits: &mut Limits<'_>) -> Result<bool, ConvertError> {
     // `contains_key` also sees inherited keys; only an object that has the key somewhere
     // pays for listing its own.
-    if !obj.contains_key(BRAND)? {
+    if !obj.contains_key(key)? {
         return Ok(false);
     }
-    for key in obj.own_keys::<String>(Filter::new().string()) {
+    for own in obj.own_keys::<String>(Filter::new().string()) {
         limits.visit()?;
-        if key? == BRAND {
+        if own? == key {
             return Ok(true);
         }
     }
