@@ -34,7 +34,7 @@ Itens menores deixados de propósito (triados na revisão final):
 - Um teste do worker depende da capacidade 1 do canal sem dizer isso num comentário.
 - Sem teste de `App::language_of` para uma aba sem conexão.
 
-## Etapa 2a — conectar e consultar: em andamento
+## Etapa 2a — conectar e consultar: concluída
 
 Plano `2026-12-12-mongodb-etapa-2a.md` (20 tarefas; revisado por um revisor independente
 antes da execução, commit `ae6856a`).
@@ -60,7 +60,8 @@ antes da execução, commit `ae6856a`).
 | 17. guardas do que ainda não fala Mongo | concluída, revisão limpa | `295d9c2` |
 | 18. visão de texto do resultado | concluída, uma rodada de correção, revisão limpa | `0dc6e2f`, `ec381d6` |
 | 19. serviços do `compose.yaml` e testes de integração | concluída, uma rodada de correção, revisão limpa | `abbda9c`, `3883bad` |
-| 20. documentação e verificação final | em revisão | `b32f284` |
+| 20. documentação e verificação final | concluída, revisão limpa | `b32f284` |
+| Revisão final da branch (0e03a1a..37e4e66) e uma onda de correção | concluída, re-revisão aprovada | `1336a74`..`d57316d` |
 
 Decisões tomadas na execução:
 
@@ -196,6 +197,59 @@ plano é corrigido na execução, sem reescrever o arquivo do plano):
   `docs/*/guides/mouse.md` ganhou a linha do botão ¶.
 - Disco: o `target/` passou de 50 GB com a compilação incremental; a execução usa
   `CARGO_INCREMENTAL=0`.
+
+Revisão final da etapa 2a (sobre `0e03a1a..37e4e66`): nenhum crítico, cinco importantes,
+corrigidos numa onda só e aprovados numa re-revisão (`1336a74`..`d57316d`):
+
+- o texto da URI colada não aparece mais com a senha (o `Debug` do formulário a omite, e o
+  campo é desenhado com `:senha@` e as opções secretas mascaradas);
+- um item de `bulkWrite` que não é documento, ou com filtro que não é documento, é
+  `Destructive` (falha fechada), com uma tabela de testes dos ramos que falham fechado;
+- o teste do cão de guarda roda sozinho em `tests/mongo_watchdog.rs` (a thread solta não
+  disputa mais CPU com os testes de tempo da lib);
+- um `;` antes de `else`, `catch` ou `finally` não divide o statement (mesma regra das
+  quebras de linha);
+- opções legadas (`sslClientCertificateKeyPassword`, `sslPEMKeyPassword`, ...) e qualquer
+  opção com "password" no nome são recusadas, nunca gravadas no `connections.toml`.
+
+Também entraram: pausa de 50 ms no `accept` do SOCKS5 depois de uma falha;
+`MongoDriver::with_backend` só em builds de teste; "Texto copiado (n linhas)" ao copiar a
+visão de texto; o healthcheck do `mongo80` só passa no servidor definitivo (não no
+temporário do initdb); ajustes de texto nos guias e no ARCHITECTURE. O comentário de
+`credential_source` estava certo (o driver 3.10.2 preenche a base da credencial no parse) e
+ficou, agora com a referência ao código do driver.
+
+Integração: com a rede liberada, a suíte inteira (`scripts/it.sh`) rodou em `d57316d` com o
+bastion: `net_mongo` 9, `net_pg` 35, `net_mysql` 37, `net_ssh` 7, `net_cli`, `net_docker` e
+`net_mcp` 4 cada, nenhum pulado. Neste ambiente os contêineres de build não passam pelo
+proxy da sessão; a imagem do sshd foi construída com um override local do compose (fora do
+repositório).
+
+Decisões tomadas pelo executor em nome do mantenedor (cada uma com o custo se estiver
+errada):
+
+- Pacote de correções da varredura prévia do plano (F1–F20): só fazem o plano compilar,
+  passar no clippy e seguir o spec §7.4. Custo: retrabalho local.
+- `new NumberInt(n)` dá Int32 por um valor marcado, como no mongosh. Custo: pequeno.
+- Cancelamento e recusa terminam o statement mesmo onde o QuickJS-ng engole o erro: limite
+  de memória alternado a partir da segunda parada; a garantia da recusa passa a ser "nenhum
+  I/O depois dela, e o resultado é a recusa" (nota no spec §7.8). Custo: um caminho JS puro
+  pode rodar até a próxima checagem.
+- Tetos de cursores vivos e de bytes guardados (64 MiB); leitura por lote limitada. Custo:
+  um script legítimo com muitos cursores abertos recebe erro capturável.
+- `server_selection_timeout` abaixo do timeout do app e `connect_timeout` abaixo dele (o erro
+  real aparece em vez de "timed out"). Custo: mensagem diferente num caso de borda.
+- Decisão 20 emendada: base da credencial = `auth_source` explícito → `authSource` do TXT
+  do SRV → database → `admin`. Custo: baixo; segue a especificação de URI do MongoDB.
+- Os snapshots `buttons_flow__full_screen_{80x24,120x40}_pt` mudaram na Task 18 (só o botão
+  ¶ novo), como o plano permite para telas com botões de resultado.
+- Cancelamento: o fechamento da conexão (`ClientDisconnect`) para a operação no servidor
+  antes do `killOp`, que fica como rede de segurança (nota no spec, decisão 15). Mudar a
+  ordem fica fora da 2a.
+- Residuais da re-revisão final levados para a 2b: a máscara da URI falha aberta com `@` cru
+  num valor de opção depois do `?` (só exibição, URI já recusada); `Shape::of` clona o array
+  duas vezes; o campo "Mongo options" não é mascarado enquanto se digita uma opção secreta
+  (recusada ao salvar); `do f(); while (x)` vira dois statements.
 
 Avisos para as próximas tasks:
 
