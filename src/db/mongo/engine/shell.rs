@@ -299,7 +299,7 @@ impl Method {
             FindOneAndUpdate => Op::FindOneAndUpdate,
             FindOneAndReplace => Op::FindOneAndReplace,
             FindOneAndDelete => Op::FindOneAndDelete,
-            BulkWrite => Op::BulkWrite(&shape.list),
+            BulkWrite => Op::BulkWrite(&shape.items),
             CreateIndex => Op::CreateIndex,
             DropIndex => Op::DropIndex,
             Drop => Op::Drop,
@@ -313,10 +313,15 @@ impl Method {
 
 /// What classifying needs from the first argument, read leniently so that a malformed one
 /// classifies as strongly as it can (fail closed): a filter that is missing or not a
-/// document is empty, a list keeps only its documents, and a command is a document or a
-/// command name (`db.runCommand("ping")`).
+/// document is empty, `items` keeps every item of an array (`bulkWrite` classifies one
+/// that is not a document as destructive), `list` only its documents (a pipeline with any
+/// other item is refused before it runs), and a command is a document or a command name
+/// (`db.runCommand("ping")`).
 struct Shape {
     filter: Document,
+    /// The first argument's items, when it is an array.
+    items: Vec<Bson>,
+    /// The documents among `items`.
     list: Vec<Document>,
     /// Whether the first argument is an array of documents only (`list` is all of it).
     whole_list: bool,
@@ -326,22 +331,21 @@ struct Shape {
 impl Shape {
     fn of(args: &[Option<Bson>]) -> Shape {
         let first = args.first().and_then(Option::as_ref);
-        let (list, whole_list) = match first {
-            Some(Bson::Array(items)) => {
-                let docs: Vec<Document> = items
-                    .iter()
-                    .filter_map(|b| b.as_document().cloned())
-                    .collect();
-                let whole = docs.len() == items.len();
-                (docs, whole)
-            }
-            _ => (Vec::new(), false),
+        let items = match first {
+            Some(Bson::Array(items)) => items.clone(),
+            _ => Vec::new(),
         };
+        let list: Vec<Document> = items
+            .iter()
+            .filter_map(|b| b.as_document().cloned())
+            .collect();
+        let whole_list = matches!(first, Some(Bson::Array(_))) && list.len() == items.len();
         Shape {
             filter: match first {
                 Some(Bson::Document(d)) => d.clone(),
                 _ => Document::new(),
             },
+            items,
             list,
             whole_list,
             command: match first {

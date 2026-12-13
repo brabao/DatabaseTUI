@@ -68,8 +68,8 @@ pub enum Op<'a> {
     UpdateMany(&'a Document),
     /// `deleteMany`.
     DeleteMany(&'a Document),
-    /// `bulkWrite`.
-    BulkWrite(&'a [Document]),
+    /// `bulkWrite`, its items as given (any of them may not be a document).
+    BulkWrite(&'a [Bson]),
     /// `createIndex`.
     CreateIndex,
     /// `createCollection`.
@@ -104,15 +104,18 @@ pub fn class_of(op: Op<'_>) -> OpClass {
     }
 }
 
-/// A `bulkWrite` item that deletes or updates many documents with no filter. A malformed
-/// operation body counts as filterless (fail closed).
-fn bulk_item_is_destructive(item: &Document) -> bool {
+/// A `bulkWrite` item that deletes or updates many documents with no filter. Fails closed:
+/// an item that is not a document is destructive, and a malformed operation body or a
+/// filter that is not a document counts as filterless (as for `updateMany`/`deleteMany`).
+fn bulk_item_is_destructive(item: &Bson) -> bool {
+    let Bson::Document(item) = item else {
+        return true;
+    };
     ["deleteMany", "updateMany"].iter().any(|name| {
         item.get(name).is_some_and(|body| match body {
             Bson::Document(body) => match body.get("filter") {
-                None => true,
                 Some(Bson::Document(filter)) => filter.is_empty(),
-                Some(_) => false,
+                None | Some(_) => true,
             },
             _ => true,
         })
@@ -268,6 +271,13 @@ mod tests {
             doc! {"deleteMany": {"filter": {}}},
         ];
         let d2 = [doc! {"updateMany": {"update": {"$set": {"a": 1}}}}];
+        let [w, d1, d2] = [&w[..], &d1[..], &d2[..]].map(|items| {
+            items
+                .iter()
+                .cloned()
+                .map(Bson::Document)
+                .collect::<Vec<_>>()
+        });
         assert_eq!(class_of(Op::BulkWrite(&w)), OpClass::Write);
         assert_eq!(class_of(Op::BulkWrite(&d1)), OpClass::Destructive);
         assert_eq!(class_of(Op::BulkWrite(&d2)), OpClass::Destructive);
@@ -312,6 +322,75 @@ mod tests {
             doc! {"explain": {"update": "c", "find": "c"}},
         ] {
             assert_eq!(command_class(&cmd), OpClass::Admin, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn malformed_operations_fail_closed() {
+        for (cmd, want) in [
+            // `aggregate` without a pipeline, with one that is not an array, or with a stage
+            // that is not a document.
+            (doc! {"aggregate": "c", "cursor": {}}, OpClass::Admin),
+            (
+                doc! {"aggregate": "c", "pipeline": {"$match": {}}, "cursor": {}},
+                OpClass::Admin,
+            ),
+            (
+                doc! {"aggregate": "c", "pipeline": [{"$match": {}}, 1], "cursor": {}},
+                OpClass::Admin,
+            ),
+            // `$out` in a key that is not the stage's first.
+            (
+                doc! {"aggregate": "c", "pipeline": [{"$match": {}, "$out": "x"}], "cursor": {}},
+                OpClass::Admin,
+            ),
+            // `explain` of something that is not a command.
+            (doc! {"explain": 1}, OpClass::Admin),
+            // Names in another case.
+            (doc! {"PING": 1}, OpClass::Read),
+            (doc! {"ListCollections": 1}, OpClass::Read),
+            (doc! {"FIND": "c"}, OpClass::Read),
+            (doc! {"DROPDATABASE": 1}, OpClass::Admin),
+            // Writes reached through `runCommand`.
+            (
+                doc! {"mapReduce": "c", "map": "f", "reduce": "g", "out": "x"},
+                OpClass::Admin,
+            ),
+            (
+                doc! {"findAndModify": "c", "query": {}, "remove": true},
+                OpClass::Admin,
+            ),
+            (
+                doc! {"bulkWrite": 1, "ops": [], "nsInfo": []},
+                OpClass::Admin,
+            ),
+        ] {
+            assert_eq!(command_class(&cmd), want, "{cmd}");
+        }
+        let item = |d: Document| Bson::Document(d);
+        for (items, want) in [
+            // An item that is not a document.
+            (vec![Bson::Int32(1)], OpClass::Destructive),
+            (
+                vec![item(doc! {"insertOne": {"document": {}}}), Bson::Null],
+                OpClass::Destructive,
+            ),
+            // A body that is not a document.
+            (vec![item(doc! {"deleteMany": 1})], OpClass::Destructive),
+            (vec![item(doc! {"updateMany": "x"})], OpClass::Destructive),
+            // A filter that is not a document, like an empty one.
+            (
+                vec![item(doc! {"deleteMany": {"filter": 1}})],
+                OpClass::Destructive,
+            ),
+            (
+                vec![item(doc! {"updateMany": {"filter": [], "update": {}}})],
+                OpClass::Destructive,
+            ),
+            // A malformed body of a one-document operation stays a write.
+            (vec![item(doc! {"deleteOne": 1})], OpClass::Write),
+        ] {
+            assert_eq!(class_of(Op::BulkWrite(&items)), want, "{items:?}");
         }
     }
 

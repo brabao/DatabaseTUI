@@ -1924,6 +1924,12 @@ mod shell_tests {
                 "db.pedidos.bulkWrite",
                 OpClass::Destructive,
             ),
+            // An item that is not a document counts as the strongest (fail closed).
+            (
+                "db.pedidos.bulkWrite([{insertOne: {document: {}}}, 1])",
+                "db.pedidos.bulkWrite",
+                OpClass::Destructive,
+            ),
             (
                 "db.pedidos.aggregate([{$match: {}}, {$out: 'x'}])",
                 "db.pedidos.aggregate",
