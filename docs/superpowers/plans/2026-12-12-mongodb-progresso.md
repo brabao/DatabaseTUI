@@ -53,7 +53,8 @@ antes da execução, commit `ae6856a`).
 | 10. tipos BSON no JavaScript | concluída, uma rodada de correção, revisão limpa | `889165c`, `6dbaa35` |
 | 11. API do shell e barreira no motor | concluída, duas rodadas de correção, revisão limpa | `bed0e00`, `a30217f`, `c275a5d` |
 | 12. `MongoSession` e `MongoDriver` | concluída, revisão limpa | `529ad00` |
-| 13–20 | pendentes | — |
+| 13. frente SOCKS5 do túnel SSH | concluída, revisão limpa | `adf2a2b` |
+| 14–20 | pendentes | — |
 
 Decisões tomadas na execução:
 
@@ -146,6 +147,9 @@ plano é corrigido na execução, sem reescrever o arquivo do plano):
   avisa que o contexto foi perdido (`MongoContextLost`). `FakeDocs::deny_kill_ops()` testa a
   falta de permissão de `killOp`. Um cursor lido num statement seguinte mantém o comentário
   da geração em que nasceu (limite documentado).
+- Task 13: as credenciais da frente SOCKS5 são comparadas com uma dobra XOR de tempo
+  constante (a função de `ring::constant_time` está obsoleta e o clippy recusa). Um host
+  IPv6 é passado sem colchetes a `SocksFront::start`.
 - Disco: o `target/` passou de 50 GB com a compilação incremental; a execução usa
   `CARGO_INCREMENTAL=0`.
 
@@ -238,6 +242,10 @@ Itens menores deixados para a revisão final da etapa 2a:
   depois de o receptor sumir; os lotes de 100 documentos não têm teto de bytes; um
   `target.database` vazio pula o database da conexão; um resultado já em memória
   cancelado ainda manda todas as linhas; `[]`/`{}` dão uma coluna `_id` sem estar no doc.
+- SOCKS5 (Task 13): a resposta de sucesso sai antes de conectar ao socket do lease (túnel
+  perdido aparece como EOF, não como recusa SOCKS); o laço de `accept` gira num erro
+  persistente (EMFILE) e não limita conexões; faltam testes de ATYP 4, ATYP desconhecido,
+  entradas truncadas, timeout e dos bytes das recusas.
 
 ## Fork do driver
 
