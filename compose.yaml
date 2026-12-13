@@ -18,6 +18,12 @@
 # `tls = require`, which does not verify the certificate). MySQL and MariaDB
 # 11.4 make their own self-signed certificates; MariaDB 10.6 gets one at
 # startup.
+#
+# MongoDB: `mongo60` has no authentication (any user name, no password);
+# `mongo80` has user `dbtui` (defined in `admin`) with the password below,
+# and TLS optional (`preferTLS`) with the test-only certificate of
+# tests/fixtures/tls, signed by the test CA there (`ca.pem`), for the names
+# localhost, mongo60, mongo80 and 127.0.0.1.
 
 x-password: &password 'p@ss:w/ord ção"''\'
 
@@ -87,6 +93,13 @@ x-sshd: &sshd
     timeout: 5s
     retries: 60
 
+x-mongo: &mongo
+  healthcheck:
+    test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+    interval: 1s
+    timeout: 5s
+    retries: 120
+
 services:
   # The only service that builds the image; `ssh-inner` reuses it, so the
   # same image is never built twice in parallel.
@@ -132,6 +145,21 @@ services:
     <<: *mariadb
     image: mariadb:11.4
     ports: ["33114:3306"]
+  mongo60:
+    <<: *mongo
+    image: mongo:6.0
+    ports: ["27060:27017"]
+  mongo80:
+    <<: *mongo
+    image: mongo:8.0
+    ports: ["27080:27017"]
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: dbtui
+      MONGO_INITDB_ROOT_PASSWORD: *password
+    volumes:
+      - ./tests/fixtures/tls:/tls:ro
+    command: ["--tlsMode", "preferTLS", "--tlsCertificateKeyFile", "/tls/server.pem",
+              "--tlsCAFile", "/tls/ca.pem", "--tlsAllowConnectionsWithoutCertificates"]
 
 configs:
   # The exact password, without a newline (see tests/docker/sshd).

@@ -28,7 +28,7 @@ All of them must be clean. Update `CHANGELOG.md` under `[Unreleased]`.
 
 ## Integration tests
 
-The PostgreSQL, MySQL and MariaDB drivers are tested against real servers in
+The PostgreSQL, MySQL, MariaDB and MongoDB drivers are tested against real servers in
 Docker (`tests/net_*.rs`). Without `DBTUI_IT=1` these tests print
 `skipped: set DBTUI_IT=1 (see CONTRIBUTING.md)` and pass, so `cargo test` needs no
 Docker. To run them you need Docker with the Compose plugin (2.23.1 or newer, for
@@ -55,6 +55,8 @@ transaction that is rolled back, or under names no other test uses.
 | `mysql84` | `mysql:8.4` | 33084 |
 | `mariadb106` | `mariadb:10.6` | 33106 |
 | `mariadb114` | `mariadb:11.4` | 33114 |
+| `mongo60` | `mongo:6.0` | 27060 |
+| `mongo80` | `mongo:8.0` | 27080 |
 | `ssh-bastion` | built from `tests/docker/sshd` | 2222 |
 | `ssh-inner` | the `ssh-bastion` image (built once) | none |
 
@@ -64,7 +66,13 @@ quoting in URLs, shells and SQL (`tests/common/net.rs` has it as `PASSWORD`).
 PostgreSQL runs with TLS on, using the Debian "snakeoil" self-signed certificate that
 ships in the image: enough for `tls = "require"`, which does not verify the
 certificate. MySQL and MariaDB 11.4 make their own self-signed certificates, and
-MariaDB 10.6 gets one generated when its container starts. The two SSH servers
+MariaDB 10.6 gets one generated when its container starts. Of the MongoDB servers,
+`mongo60` runs without authentication (the tests connect with no user
+and no password), and `mongo80` has user `dbtui`, defined in `admin`, and TLS optional
+(`preferTLS`) with the certificate of `tests/fixtures/tls`, signed by the test CA there
+(`ca.pem`, for the names `localhost`, `mongo60`, `mongo80` and `127.0.0.1`). The
+MongoDB tests (`tests/net_mongo.rs`) work in collections named after the test and the
+process id, which they drop at the end. The two SSH servers
 (`tests/net_ssh.rs`) are OpenSSH on Alpine, built by Compose the first time they start:
 user `dbtui` with the same password and the test-only key of `tests/fixtures/ssh`.
 `ssh-bastion` reaches every other service by name; `ssh-inner` is not published, so
@@ -107,10 +115,10 @@ DBTUI_IT=1 DBTUI_IT_SERVICES=pg18 cargo test --test net_pg cancel
 
 ### Adding a server to the matrix
 
-1. Add a service to `compose.yaml` from the `x-postgres`, `x-mysql` or `x-mariadb`
-   anchor, with the image tag and a host port that follows the pattern (`543NN` for
-   PostgreSQL, `33NNN` for MySQL and MariaDB).
-2. Add a `Target` with the same name, engine and port to `PG` or `MY` in
+1. Add a service to `compose.yaml` from the `x-postgres`, `x-mysql`, `x-mariadb` or
+   `x-mongo` anchor, with the image tag and a host port that follows the pattern
+   (`543NN` for PostgreSQL, `33NNN` for MySQL and MariaDB, `270NN` for MongoDB).
+2. Add a `Target` with the same name, engine and port to `PG`, `MY` or `MONGO` in
    `tests/common/net.rs` (and grow the array's length).
 3. Add a row to the table above, and run `scripts/it.sh <service>`. Tests that depend on
    the version (features, error texts) branch on the server version they read, not on

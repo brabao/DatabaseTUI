@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use databasetui::config::connections::{
-    ConnectionConfig, ConnectionParams, PasswordMode, TlsMode, TxDefault,
+    ConnectionConfig, ConnectionParams, MongoParams, PasswordMode, TlsMode, TxDefault,
 };
 use databasetui::db::types::DriverKind;
 use databasetui::db::ConnectContext;
@@ -60,6 +60,24 @@ pub const MY: [Target; 4] = [
     },
 ];
 
+/// The MongoDB servers: `mongo60` without authentication, `mongo80` with
+/// user `dbtui` (defined in `admin`) and optional TLS (see `compose.yaml`).
+pub const MONGO: [Target; 2] = [
+    Target {
+        name: "mongo60",
+        kind: DriverKind::Mongodb,
+        port: 27060,
+    },
+    Target {
+        name: "mongo80",
+        kind: DriverKind::Mongodb,
+        port: 27080,
+    },
+];
+
+/// The MongoDB server that runs without authentication.
+const MONGO_NO_AUTH: &str = "mongo60";
+
 /// The password of user `dbtui` on every server (see `compose.yaml`).
 pub const PASSWORD: &str = "p@ss:w/ord ção\"'\\";
 
@@ -96,8 +114,26 @@ pub fn service_running(name: &str) -> bool {
 }
 
 /// A saved connection to `t` as user `dbtui`, database `dbtui`, password
-/// from the keyring (see [`secrets`]).
+/// from the keyring (see [`secrets`]). On MongoDB the user is defined in
+/// `admin`; on the server without authentication there is no user and no
+/// password.
 pub fn config(t: &Target) -> ConnectionConfig {
+    let (user, password, mongo) = match t.kind {
+        DriverKind::Mongodb if t.name == MONGO_NO_AUTH => (
+            String::new(),
+            PasswordMode::None,
+            Some(MongoParams::default()),
+        ),
+        DriverKind::Mongodb => (
+            "dbtui".to_owned(),
+            PasswordMode::Keyring,
+            Some(MongoParams {
+                auth_source: Some("admin".into()),
+                ..MongoParams::default()
+            }),
+        ),
+        _ => ("dbtui".to_owned(), PasswordMode::Keyring, None),
+    };
     ConnectionConfig {
         id: t.name.into(),
         name: t.name.into(),
@@ -109,14 +145,14 @@ pub fn config(t: &Target) -> ConnectionConfig {
         params: ConnectionParams::Network {
             host: "127.0.0.1".into(),
             port: t.port,
-            user: "dbtui".into(),
+            user,
             database: Some("dbtui".into()),
-            password: PasswordMode::Keyring,
+            password,
             tls: TlsMode::Prefer,
             tls_ca: None,
             ssh: None,
             docker: None,
-            mongo: None,
+            mongo,
         },
     }
 }
@@ -138,7 +174,7 @@ pub fn secrets() -> Secrets {
 /// Passwords in memory only, holding `password` for every target.
 pub fn secrets_with(password: &str) -> Secrets {
     let s = Secrets::new(Arc::new(MemorySecretStore::new()));
-    for t in PG.iter().chain(MY.iter()) {
+    for t in PG.iter().chain(MY.iter()).chain(MONGO.iter()) {
         s.remember(t.name, Secret::new(password.to_owned()));
     }
     s
