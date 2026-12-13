@@ -14,7 +14,9 @@ use super::tokenize;
 /// A statement ends at a `;` or at a line break outside every bracket, unless
 /// the line is obviously unfinished (it ends in an operator, `.` or `,`) or
 /// the next one continues it (it starts with `.`, `?.`, an operator, `,`, a
-/// closing bracket, `:`, `else`, `catch` or `finally`). Ranges are byte ranges
+/// closing bracket, `:`, `else`, `catch` or `finally`); a `;` followed by
+/// `else`, `catch` or `finally` does not end it either
+/// (`if (x) f(); else g()`). Ranges are byte ranges
 /// without surrounding whitespace and without the `;`, and start at the
 /// first token of code (or at a comment before it on the same line); segments holding only
 /// comments are dropped.
@@ -33,20 +35,25 @@ pub fn split_statements(src: &str) -> Vec<Range<usize>> {
     for (i, &t) in tokens.iter().enumerate() {
         let text = &src[t.start..t.end];
         let mut flush = false;
+        // The next token of code.
+        let next = || {
+            tokens[i + 1..]
+                .iter()
+                .find(|n| !matches!(n.kind, TokenKind::Whitespace | TokenKind::Comment))
+        };
         match t.kind {
             TokenKind::Whitespace => {
                 if text.contains('\n') {
                     lead = None;
                 }
                 if depth == 0 && has_code && text.contains('\n') {
-                    let next = tokens[i + 1..]
-                        .iter()
-                        .find(|n| !matches!(n.kind, TokenKind::Whitespace | TokenKind::Comment));
                     flush = !last.is_some_and(|l| continues(src, l))
-                        && !next.is_some_and(|n| continued_by(src, *n));
+                        && !next().is_some_and(|n| continued_by(src, *n));
                 }
             }
-            TokenKind::Semicolon if depth == 0 => flush = true,
+            TokenKind::Semicolon if depth == 0 => {
+                flush = !next().is_some_and(|n| is_clause(src, *n));
+            }
             _ => {
                 if t.kind == TokenKind::Punct {
                     match text {
@@ -99,9 +106,15 @@ fn continued_by(src: &str, t: Token) -> bool {
     match t.kind {
         TokenKind::Operator => true,
         TokenKind::Punct => matches!(text, "." | "," | ")" | "]" | "}" | ":"),
-        TokenKind::Keyword | TokenKind::Identifier => matches!(text, "else" | "catch" | "finally"),
-        _ => false,
+        _ => is_clause(src, t),
     }
+}
+
+/// Whether `t` is `else`, `catch` or `finally`: the clause that continues the
+/// statement before it, past a line break or a `;`.
+fn is_clause(src: &str, t: Token) -> bool {
+    matches!(t.kind, TokenKind::Keyword | TokenKind::Identifier)
+        && matches!(&src[t.start..t.end], "else" | "catch" | "finally")
 }
 
 /// Returns the statement the cursor at byte `offset` belongs to.
@@ -191,6 +204,24 @@ mod tests {
         assert_eq!(texts(ifelse), [ifelse]);
         let tc = "try {\n f()\n}\ncatch (e) {\n}\nfinally {\n}";
         assert_eq!(texts(tc), [tc]);
+    }
+
+    #[test]
+    fn a_semicolon_before_else_catch_or_finally_does_not_split() {
+        for src in [
+            "if (x) print(1); else print(2)",
+            "if (x) print(1);\nelse print(2)",
+            "if (x) print(1);\n// two\nelse print(2)",
+            "try { f() }; catch (e) { g() }",
+            "try { f() };\ncatch (e) { g() }",
+            "try { f() }; finally { g() }",
+            "try { f() };\nfinally { g() }",
+        ] {
+            assert_eq!(texts(src), [src], "{src:?}");
+        }
+        assert_eq!(texts("a(); b()"), ["a()", "b()"]);
+        assert_eq!(texts("a();\nb()"), ["a()", "b()"]);
+        assert_eq!(texts("a(); elsewhere()"), ["a()", "elsewhere()"]);
     }
 
     #[test]
