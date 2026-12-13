@@ -229,6 +229,16 @@ As que mudam o spec também estão em §12 do spec (23–29) e no texto das seç
     credencial segue a regra da URI do MongoDB: `auth_source`, senão o `database` da
     conexão, senão `admin` (é o que o driver faria com `mongodb://u:p@h/loja`; montando a
     credencial à mão, o driver usaria `admin`).
+    **Emenda (execução da Task 14):** com `mongodb+srv://`, o `authSource` do registro TXT
+    entra logo depois do `auth_source` explícito: `auth_source`, senão o `authSource` do
+    TXT, senão o `database`, senão `admin`. Motivo (conferido em `client/options/parse.rs`
+    da 3.10.2, linhas 57–63): o driver só aplica o `authSource` do TXT a uma credencial que
+    já existe no parse, e a nossa é montada depois; sem a emenda, uma URI do Atlas colada
+    (`mongodb+srv://app:pw@cluster0.x.mongodb.net/loja`) autenticaria em `loja` e não em
+    `admin`. Com usuário não vazio, `client_options` faz o parse da string com um usuário
+    de marcação (`x@`, sem senha, nunca enviado: a credencial real o substitui) e lê o
+    `authSource` do TXT, se houver (`connect::credential_source`). Pelo mesmo motivo o
+    `replicaSet` só é posto quando a conexão tem um, para o do TXT valer.
 21. **Usuário vazio = sem autenticação** (o formulário do Mongo aceita, e grava
     `password = "none"`).
 22. **Grade:** `Uuid` mostra o UUID puro, como nos outros bancos; a visão de texto mostra
