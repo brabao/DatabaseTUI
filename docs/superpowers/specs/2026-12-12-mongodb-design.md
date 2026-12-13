@@ -1,7 +1,7 @@
 # MongoDB — Design
 
 Data: 2026-12-12
-Status: aprovado (2026-12-12); etapa 1 implementada
+Status: aprovado (2026-12-12); etapa 1 implementada; etapa 2a implementada (2026-12-13)
 Base: v0.12.0 (`89cb511`).
 Spec geral: `docs/superpowers/specs/2026-11-28-databasetui-design.md` (§5.2, 7.3, 7.4).
 Specs relacionados: M4 (`2026-11-30-m4-bancos-de-rede-design.md`), MCP
@@ -354,7 +354,12 @@ respondem para todos os tipos.
   porta padrão 27017.
 - Autenticação: SCRAM-SHA-256 e SCRAM-SHA-1 (o driver negocia) e sem autenticação. Sem
   `auth_source`, a base de autenticação é o database da conexão, e sem ele `admin` (a regra
-  da URI do MongoDB).
+  da URI do MongoDB). (Emenda 2a, 2026-12-13: com `srv = true`, o `authSource` do registro
+  TXT vem logo depois do `auth_source` explícito. A ordem fica `auth_source`, senão o
+  `authSource` do TXT, senão o database da conexão, senão `admin`. O driver só aplica o
+  `authSource` do TXT a uma credencial que já existe no parse, e a nossa é montada depois;
+  sem a emenda, uma URI do Atlas com database autenticaria nesse database e não em `admin`.
+  Decisão 20 do plano da 2a.)
 
 ### 7.2 Dependências
 
@@ -439,7 +444,11 @@ a 3.10.x já usa `ring`, e as raízes do sistema entram por arquivo.
 - **Conversão de valores** entre JS e BSON: objetos JS viram documentos na ordem das
   chaves; números inteiros que cabem em 32 bits viram Int32, os outros Double, como no
   mongosh; `NumberLong` e `NumberDecimal` preservam o tipo. Na volta, cada tipo BSON
-  tem uma classe JS que o representa e volta igual.
+  tem uma classe JS que o representa e volta igual. (Emenda 2a, 2026-12-13: esses objetos
+  levam uma marca, a propriedade própria `__bson`, e qualquer propriedade própria com esse
+  nome, enumerável ou não, conta como marca. Um campo de documento chamado `__bson` é
+  portanto reservado: o objeto converte como o tipo que a marca diz, ou falha com
+  `TypeError` se o conteúdo não servir.)
 
 ### 7.5 Script, statements e execução
 
@@ -531,7 +540,8 @@ a 3.10.x já usa `ring`, e as raízes do sistema entram por arquivo.
   indentados, com realce, mais o que `print`/`printjson` escreveram. É a "Text view" do
   DataGrip. A visão é montada das linhas carregadas (sem guardar uma segunda cópia dos
   documentos), e a rolagem pede mais páginas como a grade. Vale também para resultados
-  SQL, onde mostra as linhas como objetos JSON.
+  SQL, onde mostra as linhas como objetos JSON. (Emenda 2a, 2026-12-13: num statement que
+  falhou, a visão de texto mostra o que ele imprimiu, seguido do erro.)
 - A visão em árvore com expandir e recolher fica para depois do MVP; o visualizador de
   texto que já existe abre uma célula `Json` formatada.
 
@@ -598,6 +608,15 @@ nem pelo MCP, e a mensagem manda usar a TUI, que pergunta.
   não capturável do QuickJS-ng (`try/catch`, `finally` e `async` não o seguram), e a
   classificação e o envio usam o mesmo BSON, convertido uma vez. Tudo isso antes de
   qualquer byte ir ao servidor. A mensagem diz qual operação e por quê.
+  (Emenda 2a, 2026-12-13, limite da garantia: o QuickJS-ng engole o erro não capturável no
+  executor de uma `Promise`, em geradores assíncronos e em thenables. A garantia passa a
+  ser: nenhum I/O depois de uma recusa, e o resultado do statement é a recusa; JavaScript
+  puro pode correr até a próxima checagem de interrupção ou de alocação. Para que o
+  cancelamento e a recusa terminem o statement mesmo nesses caminhos, a partir da segunda
+  checagem de interrupção o motor alterna o limite de memória entre 1 byte e o normal: a
+  alocação falha de forma não capturável, e a checagem seguinte volta a lançar um erro não
+  capturável. Tudo volta ao normal no fim do statement. Um job que se reenfileira dentro de
+  um laço que captura tudo ainda gira; o cão de guarda da sessão (§7.9) cobre esse caso.)
 - **"Pergunta" acontece no meio do script.** Diferente do SQL, onde a confirmação é
   feita antes de rodar (`sql::safety::destructive` sobre o texto), aqui a classe só é
   conhecida quando a função é chamada. A thread do motor fica parada num canal; o
@@ -626,7 +645,16 @@ nem pelo MCP, e a mensagem manda usar a TUI, que pergunta.
   conexão lateral, como a do `pg_cancel_backend`, sem um handshake novo) para as
   operações com esse comentário em `$currentOp`. Sem permissão para `killOp`, o
   cancel ainda solta o motor, e a operação no servidor termina sozinha. A mensagem
-  avisa.
+  avisa. (Emenda 2a, 2026-12-13, medido contra o MongoDB 6.0 e 8.0: quem para a operação
+  no servidor é o fechamento da conexão. O cancelamento interrompe a geração no motor,
+  que solta o future da chamada em andamento; o driver fecha aquela conexão, e o servidor
+  interrompe a operação de um cliente que desconectou (`ClientDisconnect`). O `killOp` pelo
+  comentário `dbtui:<tag>:<geração>` ainda roda depois e fica como reserva para quando a
+  conexão não é fechada.)
+- **Cão de guarda** (emenda 2a, 2026-12-13): se o motor não responde 3 s depois de um
+  cancelamento (um caminho em que o QuickJS-ng perde a interrupção, §7.8), a sessão responde
+  `Cancelled`, dá o motor por perdido e cria outro no próximo statement, que avisa que as
+  variáveis anteriores se perderam.
 - `maxTimeMS` não é posto por padrão. O tempo limite do agente de IA e do MCP usa o
   mesmo cancelamento.
 - `cancel_retry` é `None`; `release_policy` é `CancelThenDrain` (sem transação aberta,
@@ -804,7 +832,9 @@ etapas, começando pela refatoração. O resto foi delegado ao arquiteto:
 12. **Parâmetro `sql` mantido no MCP**, com `script` como sinônimo, para não quebrar
     clientes (§7.10).
 13. **Cancelamento por `comment` + `killOp`** num cliente lateral, além do interrupt do
-    motor (§7.9).
+    motor (§7.9). (Emenda 2a: medido no 6.0 e no 8.0, quem para a operação no servidor é o
+    fechamento da conexão quando o motor solta o future do driver; o `killOp` fica como
+    reserva, §7.9.)
 14. **Regra literal de filtro vazio** para `Destructive`, como a do `DELETE` sem `WHERE`
     (§7.8).
 15. **SSH com TLS por uma frente SOCKS5** do túnel, em vez de um fork maior do driver
@@ -838,9 +868,12 @@ etapas, começando pela refatoração. O resto foi delegado ao arquiteto:
     a saída JSON do CLI (§7.6).
 30. **Limites de profundidade e tamanho na conversão JS↔BSON**, com o cancelamento olhado
     durante a conversão: uma recursão no Rust derrubaria o processo, e o JavaScript não
-    pode alcançar o app (§3, §7.4).
+    pode alcançar o app (§3, §7.4). (Emenda 2a: o nome de campo `__bson` é reservado, por
+    ser a marca dos tipos BSON no JS, §7.4.)
 31. **Recusa como erro não capturável do QuickJS-ng**: com um erro comum, um script que o
     capturasse ainda conseguiria ler do servidor antes de a interrupção ser notada (§7.8).
+    (Emenda 2a: o QuickJS-ng engole esse erro em alguns caminhos; a garantia é nenhum I/O
+    depois da recusa e a recusa como resultado do statement, §7.8.)
 32. **Extended JSON escrito pelo app, na ordem das chaves**, porque o `serde_json` sem
     `preserve_order` ordena as chaves, o que mudaria a ordem dos documentos e das
     especificações de `sort` (§7.6).

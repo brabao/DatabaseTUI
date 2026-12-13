@@ -18,7 +18,7 @@ formulário.
 | Container | Com origem `docker`: o container que a conexão segue; `Enter` escolhe outro |
 | Nome | O nome mostrado na árvore e nas abas |
 | Grupo | Opcional: a pasta em que a conexão fica, como a empresa ou o cliente a que ela pertence; veja abaixo |
-| Tipo | `sqlite`, `postgres`, `mysql` ou `mariadb`; trocá-lo sugere a porta padrão (5432 ou 3306), a não ser que você tenha digitado uma |
+| Tipo | `sqlite`, `postgres`, `mysql`, `mariadb` ou `mongodb` (prévia: só leitura; o guia dele vem numa versão futura); trocá-lo sugere a porta padrão (5432, 3306 ou 27017), a não ser que você tenha digitado uma |
 | Caminho | Só SQLite: o arquivo do banco |
 | Host, Porta, Usuário | Onde e como quem conectar |
 | Senha | Digitada mascarada (`•`). Ao editar, deixe vazia para manter a senha salva |
@@ -131,8 +131,8 @@ atualiza o rótulo. Os arquivos e a sessão lembram a database de cada aba.
 
 ## Versões do servidor
 
-Servidores mais antigos que PostgreSQL 13, MySQL 8.0 e MariaDB
-10.6 geram um aviso na barra de status, uma vez por conexão e execução, e o databasetui conecta
+Servidores mais antigos que PostgreSQL 13, MySQL 8.0, MariaDB 10.6
+e MongoDB 6.0 geram um aviso na barra de status, uma vez por conexão e execução, e o databasetui conecta
 mesmo assim. Um servidor MariaDB salvo como `mysql` (ou o contrário) é usado como o que
 ele realmente é, com um aviso.
 

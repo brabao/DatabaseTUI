@@ -13,17 +13,19 @@ section numbers below refer to it.
 | `editor` | Rope buffer, cursor, selection, undo/redo with undo groups, the standard keymap (`editor::keymap`) and mouse (`editor::mouse`), the vim keymap (`editor::vim`, its mouse in `editor::vim::mouse`), the highlighted view (and its `EditorGeometry`, which turns a screen cell into a buffer position), the per-line token cache (`editor::tokens::TokenCache`), find/replace (`editor::search`, regex-based; `editor::find`, the find bar state), `.editorconfig` rules (`editor::editorconfig`), buffer marks, the live snippet session (`editor::snippet`) and the state of the completion list (`editor::completion`) |
 | `fuzzy` | Fuzzy matching and accent/case folding (`fuzzy::fold`), used by the command palette, the Output search, the tree filters, the grid search and autocomplete; `fuzzy::Matcher` reuses its buffers and reports the matched positions |
 | `clipboard` | Internal clipboard, OSC 52 sequences (1,000,000 base64 byte cap) and the `arboard` system clipboard on its own thread |
-| `lang` | The language of a connection (`Language`, today only `Language::Sql(Dialect)`, picked with `Language::for_kind`): the single entry point for the text functions that depend on it (`tokenize`, `tokenize_from`, `split_statements`, `statement_at`, `classify`) and the neutral `TokenKind` and `LexState` the editor highlights with. For SQL it delegates to `sql` |
+| `lang` | The language of a connection (`Language::Sql(Dialect)` or `Language::MongoShell`, picked with `Language::for_kind`): the single entry point for the text functions that depend on it (`tokenize`, `tokenize_from`, `split_statements`, `statement_at`, `classify`) and the neutral `TokenKind` and `LexState` the editor highlights with. For SQL it delegates to `sql`, for MongoDB to `mongo` |
 | `sql` | Tolerant lexer (highlighting, per dialect), statement splitting, "statement under the cursor", classification, the SQL-only features (formatter input, `EXPLAIN`, parameters, the subquery under the cursor, production rules; callers get the dialect with `Language::sql_dialect()`), the safety rules (`sql::safety`: destructive statements, PostgreSQL statements that cannot run in a transaction, MySQL implicit commits) and the autocompletion core (`sql::complete`, see [Completion (M6)](#completion-m6)) |
-| `db` | `Driver`/`Session` traits, neutral types, the per-tab session worker (`db::worker`), one file per driver (`sqlite`, `postgres`, `mysql` for MySQL and MariaDB), what the network drivers share (`db::net`) and the transaction tracker (`db::tx`) |
+| `mongo` | The text of a MongoDB script, pure, no I/O: the JavaScript lexer (`mongo::lexer`), statement splitting and the top-level `const`/`let` rewrite (`mongo::split`), the shell commands `use`, `show` and `it` (`mongo::shell`) and the connection URI (`mongo::uri`: a pasted URI into form fields, and the string the driver parses, without credentials or TLS options). See [MongoDB (stage 2a)](#mongodb-stage-2a) |
+| `db` | `Driver`/`Session` traits, neutral types, the per-tab session worker (`db::worker`), one file per SQL driver (`sqlite`, `postgres`, `mysql` for MySQL and MariaDB), what the network drivers share (`db::net`), the transaction tracker (`db::tx`) and the MongoDB driver (`db::mongo`: `convert` for BSON to grid values and relaxed Extended JSON, `barrier` for the operation classes, `backend` for the server operations the shell needs, `engine` for the embedded JavaScript engine and its shell API, `session` for `MongoSession`, `client` and `connect` for the official driver and its options) |
 | `ai` | The AI agent: `ai::guard` (the statement guard of the two modes), `ai::types` and `ai::provider` (neutral messages and the `Provider` trait), `ai::anthropic` (request body, SSE reader, HTTP over rustls), `ai::tools` (tool specs, parsing and result shaping), `ai::prompt`, `ai::conversation` (the append-only history) and `ai::agent` (the loop, `spawn_turn`). The App side is `app::ai` (conversations, the agent's session, Free mode, the key and notice) |
 | `secrets` | Database and SSH secrets: the `Secret` type, the process memory layer and the OS keyring behind `SecretStore` |
-| `ssh` | SSH tunnels: `ssh::config` (`ssh_config` resolver), `ssh::known_hosts`, `ssh::auth`, `ssh::keys`, `ssh::hop` (login to a hop, chain, `ProxyCommand`), `ssh::tunnel` (shared tunnels and private sockets), `ssh::prompt` (live questions), `ssh::deadline`, `ssh::env` (`SshEnv`) |
+| `ssh` | SSH tunnels: `ssh::config` (`ssh_config` resolver), `ssh::known_hosts`, `ssh::auth`, `ssh::keys`, `ssh::hop` (login to a hop, chain, `ProxyCommand`), `ssh::tunnel` (shared tunnels and private sockets; `ssh::tunnel::socks`, the SOCKS5 front of a lease for the MongoDB driver), `ssh::prompt` (live questions), `ssh::deadline`, `ssh::env` (`SshEnv`) |
 | `metadata` | Client-side metadata cache per connection and database (`MetaKey`: databases, schemas, tables, columns, keys), with generations and per-schema load state, and the indexed read-only `Catalog` view autocomplete queries |
 | `plan` | Query plans (M7): the neutral `Plan`/`PlanNode` tree, the converters from each database's `EXPLAIN` text (PostgreSQL JSON, MySQL TREE, MariaDB JSON, SQLite rows) and the derived metrics. Pure, no I/O |
 | `format` | The SQL formatter (M7): `structure` (a shallow statement tree), `layout` (the "fits or breaks" engine), `phrases` (keyword phrases such as `WITH TIME ZONE`) and `guard` (the token check). Pure, no I/O |
 | `snippets` | Snippet bodies (`snippets::parse_body`), the built-ins and the `snippets.toml` store (`SnippetStore`) |
 | `result` | Paged result set, the result tabs of a run and grid cursor state |
+| `result_text` | The text view of a result: what the statement printed, each loaded row as indented JSON (`TextFlavor::Documents`, relaxed Extended JSON, for MongoDB; `TextFlavor::Rows`, the JSON export's objects, for SQL), then a failed statement's error; only a line index per row is kept |
 | `export` | Result serializers (CSV, TSV, JSON, JSON Lines, Markdown, SQL INSERT, HTML, aligned text) and background file exports (`export::job`) |
 | `output` | Execution history: the `history.sqlite` store and the Output panel state |
 | `session` | Shape of `session.toml` (open tabs, connections, cursors, panels), loading and serializing it |
@@ -290,7 +292,8 @@ future channels are in [RELEASING.md](RELEASING.md).
   `SessionCommand`s (`Execute`, `Explain`, `FetchMore`, `Cancel`, `ConfirmAbortTx`,
   `LoadMetadata`, `Commit`, `Rollback`, `SetTxMode`, `UseDatabase`, `Close`) and
   reports `SessionEvent`s (`Connected` / `ConnectFailed`, then per statement
-  `Started`, `Columns`, `Rows`, and `Done` or `Failed` (an explain emits `Plan` instead of `Columns` and `Rows`); `Metadata` and `TxDone`
+  `Started`, `Columns`, `Rows` (with `MoreColumns` for keys that appear late and `Log` for
+  what a MongoDB statement printed), and `Done` or `Failed` (an explain emits `Plan` instead of `Columns` and `Rows`); `Metadata` and `TxDone`
   answers; `TxState`, `DatabaseChanged` and `Draining` as the session changes;
   `Disconnected` when the connection is lost). A second task watches the worker and
   reports `WorkerDied` if it panics. The full event protocol (paging by 500 rows,
@@ -299,8 +302,8 @@ future channels are in [RELEASING.md](RELEASING.md).
   statement) is documented at the top of [`src/db/worker.rs`](../src/db/worker.rs).
 - Every tab owns its own physical connection, so transactions and session variables
   never leak between tabs. The Databases tree uses separate workers for metadata,
-  keyed by `MetaKey` (connection, database): one per connection for MySQL, MariaDB
-  and SQLite, and one per expanded database for PostgreSQL, whose tree has a
+  keyed by `MetaKey` (connection, database): one per connection for MySQL, MariaDB,
+  MongoDB and SQLite, and one per expanded database for PostgreSQL, whose tree has a
   database level (the list of databases is asked to the default database's worker).
 - Execution history is written by its own tokio task (`app::history`), fed over a
   channel, so a slow disk never stalls the UI.
@@ -310,8 +313,9 @@ future channels are in [RELEASING.md](RELEASING.md).
   file next to the destination and rename it at the end; errors and cancellation
   remove it.
 - Cancellation uses each database's native mechanism (for SQLite,
-  `sqlite3_interrupt`, repeated until the statement returns), not just dropping the
-  future. The worker waits for a cancellation to complete (5 s at most, then it
+  `sqlite3_interrupt`, repeated until the statement returns; for MongoDB, the engine's
+  interrupt and the server's own reaction, see [MongoDB (stage 2a)](#mongodb-stage-2a)),
+  not just dropping the future. The worker waits for a cancellation to complete (5 s at most, then it
   closes the connection) before it starts anything else on the session, so a cancel
   never reaches the next statement.
 - The transaction state of network sessions is followed by a pure tracker
@@ -382,8 +386,8 @@ make a query fail.
 
 The core asks what an engine can do instead of which engine it is: `DriverKind::caps()`
 returns a static `Caps` (`database_level`, `file_based`, `default_port`), known before
-connecting. Two additions to the result model prepare engines that are not SQL, though no
-driver emits them yet: `Value::Missing` (a field absent from a document, different from
+connecting. Two additions to the result model serve engines that are not SQL (MongoDB emits
+both): `Value::Missing` (a field absent from a document, different from
 `NULL`; the grid draws it empty and the serializers omit or blank it) and
 `SinkMsg::MoreColumns` / `SessionEvent::MoreColumns` (columns that appear after the first
 rows; `ResultSet::extend_columns` appends them and fills loaded rows with `Missing`).
@@ -775,3 +779,101 @@ lives under `src/ssh/`.
 - **Secrets.** SSH passwords and passphrases follow the connection's `ssh.secrets` mode;
   only last-hop secrets reach the keyring, those of intermediate hops stay in memory, and
   keyboard-interactive answers are never kept (see [SECURITY](../SECURITY.md)).
+
+## MongoDB (stage 2a)
+
+A MongoDB connection (`DriverKind::Mongodb`) speaks the JavaScript of the MongoDB shell
+(`Language::MongoShell`) instead of SQL. Stage 2a connects and reads: every operation that is
+not a read is refused before anything leaves the process. The text side is `mongo` (pure);
+the rest is `db::mongo`.
+
+- **One engine thread per session.** `db::mongo::engine::Engine` is an OS thread (8 MiB
+  stack) that owns the QuickJS-ng runtime and context (`rquickjs`; neither is `Send`) and
+  takes requests over a channel, so `Session: Send` asks nothing of the engine. It starts
+  with the session's first `execute`: a metadata session never has one. The context lives
+  with the tab, so a variable a statement defines is there for the next one (top-level
+  `const`/`let` become `var` of the same length first, or running the same statement again
+  would fail with "redeclaration"). The shell API is synchronous like the official shell:
+  its host functions run backend calls on the session's tokio runtime with
+  `Handle::block_on`, which is allowed because the engine thread is not a runtime worker.
+  Limits: 256 MiB of heap and 1 MiB of QuickJS stack; the conversions between JavaScript
+  and BSON stop at 100 levels of nesting and 16 MiB, and look at the interrupter every 1024
+  values, so a cyclic or huge value is an error of the statement, never a stack overflow
+  of the app. Dropping the engine interrupts every generation and closes the channel
+  without joining the thread, which would block a tokio worker.
+- **Prelude and barrier.** `engine/prelude.js` builds `db`, collections and cursors
+  (`Proxy`s that answer an unknown method with the list of the real ones) and the BSON
+  constructors over one frozen host object, `__dbtui`, of plain Rust functions. User code can
+  tamper with everything the prelude defines, so no check lives there. The barrier is in
+  the Rust host functions (`engine::shell`): the arguments become BSON once, the operation
+  is classified from that BSON (`db::mongo::barrier`: `Read`, `Write`, `Destructive`,
+  `Admin`; failing closed, `runCommand` by its first key), the session's `Policy` decides
+  (`ReadsOnly` in the TUI, `ReadOnly` for a read-only session) and only then is the same
+  BSON sent. A refusal (`DbError::OpRefused`) is kept by the engine and thrown as an
+  `InternalError`, which QuickJS-ng makes uncatchable; every host function first rethrows a
+  kept error, and a kept error wins over the statement's value. QuickJS-ng still drops that
+  error in a few paths (a `Promise` executor, the resumption of an async generator, the job
+  of a thenable), so the guarantee is: no I/O after a refusal, and the statement's result is
+  the refusal; plain JavaScript may run until the next interrupt check or allocation. From
+  the second interrupt check on, the engine alternates the heap limit between 1 byte and
+  normal, so cancelling and refusing still end the statement on those paths. The backend
+  has no write method at all, and the state of every cursor (filter, options, buffered
+  documents) lives in a Rust table indexed by id: changing the JavaScript object never
+  changes what was classified.
+- **BSON in JavaScript** (`engine::convert`). Int32 and Double are numbers, Int64 is
+  `NumberLong`, dates are `Date`, regular expressions `RegExp`; the other types are objects
+  of the prelude's prototypes branded by an own `__bson` property. Any own property
+  `__bson`, enumerable or not, is read as a brand, so a document field with that name is
+  reserved (it converts as the type its brand names, or fails with a `TypeError`).
+- **Final value to results** (`db::mongo::session::MongoSession`). What the statement
+  printed goes out first (`SinkMsg::Log`, one entry per `print`/`printjson`, 1 MiB per
+  statement), then its final value: a cursor, an array made only of documents or a document
+  is a grid with a column per top-level key (`_id` first), sent 100 documents at a time and
+  read only as fast as the worker asks; keys first seen in a later batch go out as
+  `MoreColumns` (older rows hold `Missing`); any other value is one `result` column, and
+  `undefined` no result at all. `db::mongo::convert` turns BSON into `Value` and is the
+  single writer of relaxed Extended JSON, in key order (`serde_json` without
+  `preserve_order` would sort keys). Rows leave only after the statement's JavaScript ended
+  (`writes_done_before_rows`), so `lang::classify` answering `Select` for every JavaScript
+  statement is a paging hint, never a safety signal.
+- **Cancellation by generation.** Every `execute` runs under a generation, and every server
+  operation it makes carries the comment `dbtui:<tag>:<generation>` (a random tag per
+  session). The session owns the `Interrupter` (a `tokio::sync::watch` of the highest
+  interrupted generation, there before the engine is, so an early cancel counts); QuickJS's
+  interrupt handler, the conversions and the `select!` around every backend call watch it.
+  A cancel interrupts the generation: the JavaScript stops, even a loop that never talks to
+  the server, and the driver's in-flight future is dropped, so the driver closes that
+  connection and the server stops the operation of a client that disconnected
+  (`ClientDisconnect`; measured on MongoDB 6.0 and 8.0). Then the session runs
+  `$currentOp` and `killOp` for the generation's comment through another connection of its
+  own client's pool: the fallback for an operation whose connection was not closed. Without
+  the privilege the cancel still frees the engine and says the operation ends by itself
+  (`DbError::CancelFailed`). **Watchdog:** when the engine has not answered 3 s after a
+  cancel (QuickJS-ng drops the interrupt in a few shapes of code), the session answers
+  `Cancelled` and gives the engine up; its thread is detached, and the next statement
+  starts a fresh engine and interrupter and says first that earlier variables are gone.
+- **Connecting** (`db::mongo::connect`). The string the driver parses
+  (`mongo::uri::connection_string`) carries no credential and no TLS option; the
+  credential (source: `auth_source`, else a `mongodb+srv://` TXT record's `authSource`,
+  else the connection's database, else `admin`), the replica set and TLS go into the
+  driver's `ClientOptions`. The driver, without OpenSSL, reads extra roots only from a
+  file, so verified TLS writes one PEM with the system's roots (`rustls-native-certs`) plus
+  the connection's `tls_ca`, mode `0600`, in the private directory of the SSH sockets,
+  named `mongo-ca-<16 hex digits of its SHA-256>.pem`, and passes it as `tlsCAFile`. The
+  `mongodb` crate is pinned to 3.10.x, whose `rustls-tls` uses `ring`
+  (see [CONTRIBUTING](../CONTRIBUTING.md#the-mongodb-driver-version)).
+- **SSH: the SOCKS5 front.** The driver never runs TLS over a Unix socket, but it does run
+  TLS with the destination's host name through a SOCKS5 proxy. So a tunnel lease gets a
+  front (`ssh::tunnel::socks::SocksFront`): `127.0.0.1`, an ephemeral port, random
+  username and password per lease (the port, unlike the private socket, is visible to every
+  user), `CONNECT` only to the connection's host and port, each connection forwarded to the
+  lease's socket. The driver connects through it with `directConnection=true`, and TLS
+  stays end to end: the certificate is checked against the database's own host name, not
+  the local end.
+- **`MongoBackend` and the fake document server.** The engine and the session do all I/O
+  through the `db::mongo::backend::MongoBackend` trait (cursors for `find` and `aggregate`,
+  the counts, `distinct`, the listings, `runCommand` once the barrier said `Read`, and
+  `kill_ops`; no write method). `db::mongo::client`
+  implements it over the official driver's `Client`; `db::testing` has a fake document
+  server (`FakeDocs`, `register_fake_docs`) that runs the engine, the barrier and cancelling
+  without Docker, and `tests/net_mongo.rs` runs against MongoDB 6.0 and 8.0.

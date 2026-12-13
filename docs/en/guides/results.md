@@ -14,6 +14,13 @@ fails (it shows the error). A statement without rows keeps its tab (the summary)
 it is the last one and no other tab remains. A new run replaces all result tabs of the
 editor tab; result tabs are not saved in the session.
 
+`t` in the Result panel (or the Text button in its header) switches a result tab between
+the grid and a text view: what the statement printed, then each loaded row as indented
+JSON (MongoDB documents in relaxed Extended JSON). For a statement that failed, the text
+view shows what it printed, followed by its error. Scrolling past the end loads more rows,
+as in the grid, and `y` copies the whole text; `t` again goes back to the grid. A MongoDB
+statement that only prints opens in text.
+
 ## Selection totals
 
 Select several cells (drag, `Shift`+click or `Shift` plus the arrows, `Ctrl+A`), or a

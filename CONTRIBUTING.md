@@ -176,6 +176,35 @@ described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 5. Add integration tests (`tests/net_<name>.rs`) and a service to the matrix (see above),
    and document the minimum supported server version.
 
+A driver that does not speak SQL (MongoDB, `src/db/mongo/`) also brings its own
+`Language` in `src/lang/` (lexing, statement splitting, the statement under the cursor and
+classification for the editor and the worker, with its pure text functions in a module of
+its own, like `src/mongo/`) and its own `TextFlavor` in `src/result_text.rs` (how its rows
+read in the text view of a result). The `match`es on `Language` show where the SQL-only
+features (formatter, `EXPLAIN`, parameters, completion) must answer for it.
+
+## The MongoDB driver version
+
+`mongodb` and `mongodb-internal-macros` are pinned to `~3.10.2` in `Cargo.toml`. The 3.10
+line's `rustls-tls` uses the `ring` provider; 3.11 hard-codes aws-lc and declares Rust
+1.94.1, above our `rust-version`. `mongodb-internal-macros` is pinned too because 3.10.2
+asks for `^3.10.2`, which resolves to 3.11.0; a pin only in `Cargo.lock` would be lost at
+the next `cargo update`. The system's root certificates reach the driver through a PEM
+file (`tlsCAFile`, see [ARCHITECTURE](docs/ARCHITECTURE.md#mongodb-stage-2a)).
+
+Moving to 3.11 or newer needs the upstream driver to offer `ring` again (a pull request
+upstream for a ring-based TLS feature, or a user-supplied rustls configuration). Whatever
+the version, `scripts/check-tls-deps.sh` must stay clean: it fails when `aws-lc-rs`,
+`aws-lc-sys`, `openssl-sys` or `openssl` enter the dependency tree, and it runs in CI on
+every pull request and for every release target. Check `rust-version` of the new
+dependencies with `cargo +1.94 check --all-targets --locked`.
+
+The MongoDB integration tests use the test-only certificates of `tests/fixtures/tls`:
+`ca.pem` (the test CA, whose key was deleted) and `server.pem` (the server's certificate
+and key, EC P-256, valid for 100 years, for `localhost`, `127.0.0.1`, `mongo60` and
+`mongo80`). They are public and protect nothing. To add a name, regenerate both with
+`tests/fixtures/tls/generate.sh` (it needs `openssl`) and commit them together.
+
 ## EXPLAIN and the formatter: fixtures and benches
 
 The plan converters (`src/plan`) are written against real server output stored in

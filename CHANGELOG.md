@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- MongoDB connections (preview): MongoDB in the connection form, with a field that fills
+  it from a pasted `mongodb://` or `mongodb+srv://` URI (the password goes to the keyring
+  or is asked, never to `connections.toml`), TLS with the system's certificates, SSH
+  tunnels that still check the server's certificate by its name, and Docker containers.
+  The editor runs mongosh-style JavaScript in an embedded engine: `db.<collection>.find()`,
+  `aggregate`, `countDocuments`, `distinct`, `use`, `show dbs`, `show collections`,
+  variables and loops, with documents in the result grid. For now every operation that
+  changes the database is refused before it is sent, and the Databases tree lists
+  databases and collections. MongoDB 6.0 or newer.
+- A text view of the result (`t` in the Result panel, or its Text button): the rows as
+  JSON, after what the statement printed; MongoDB documents in Extended JSON.
+
 ### Changed
 
 - Internal: the core no longer assumes every connection speaks SQL (`lang`, engine capabilities, absent fields and late columns in results), preparing MongoDB support. No visible change.

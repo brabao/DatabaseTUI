@@ -60,7 +60,7 @@ glifos da Nerd Font.
 | Barra de busca | `Aa` maiúsculas, `W` palavra inteira, `.*` regex, `↑` `↓` ocorrência anterior e próxima, `×` fecha; na linha de substituir, Substituir e Substituir tudo |
 | Arquivos, borda de cima | `+` arquivo novo, `+/` pasta nova, `✎` renomear, `✗` excluir, `⌕` filtrar |
 | Bancos, borda de cima | `+` conexão nova, `✎` editar, `✗` remover, `↻` recarregar, `⌕` filtrar |
-| Grade do Result, borda de cima | `◂` `▸` (abas de resultado), `⧉` copiar, `⎘` copiar como, `⌕` buscar (`↑` `↓` durante a busca), `⊡` ver valor, `⬚` selecionar tudo, `⤓` exportar |
+| Grade do Result, borda de cima | `◂` `▸` (abas de resultado), `¶` grade/texto, `⧉` copiar, `⎘` copiar como, `⌕` buscar (`↑` `↓` durante a busca), `⊡` ver valor, `⬚` selecionar tudo, `⤓` exportar |
 | Plano, borda de cima | `¶` árvore/texto, `⊡` detalhes, `⇕` expandir, `⧉` copiar plano |
 | Result vazio | `▶` Executar |
 | Output, borda de cima | `▽` filtro (`▼` quando ligado; o tooltip diz qual), `⌕` buscar, `↯` ir para o erro, `↗` abrir no console, `⊡` ver SQL, `⧉` copiar SQL |

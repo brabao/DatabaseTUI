@@ -18,7 +18,7 @@ and `d` deletes it. In the form, `Tab` / `↓` and `Shift+Tab` / `↑` move betw
 | Container | With origin `docker`: the container the connection follows; `Enter` picks another |
 | Name | The name shown in the tree and on the tabs |
 | Group | Optional: the folder the connection goes in, such as the company or client it is for; see below |
-| Type | `sqlite`, `postgres`, `mysql` or `mariadb`; changing it suggests the default port (5432 or 3306) unless you typed one |
+| Type | `sqlite`, `postgres`, `mysql`, `mariadb` or `mongodb` (preview: reads only; its guide comes in a future version); changing it suggests the default port (5432, 3306 or 27017) unless you typed one |
 | Path | SQLite only: the database file |
 | Host, Port, User | Where and as whom to connect |
 | Password | Typed masked (`•`). When editing, leave it empty to keep the saved password |
@@ -132,7 +132,7 @@ label too. Files and the session remember each tab's database.
 
 ## Server versions
 
-Older servers than PostgreSQL 13, MySQL 8.0 and MariaDB 10.6 get a
+Older servers than PostgreSQL 13, MySQL 8.0, MariaDB 10.6 and MongoDB 6.0 get a
 warning in the status bar once per connection and run, and databasetui still connects. A
 MariaDB server saved as `mysql` (or the other way round) is used as what it really is,
 with a warning.

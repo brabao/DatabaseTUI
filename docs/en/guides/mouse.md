@@ -59,7 +59,7 @@ Nerd Font glyphs instead.
 | Find bar | `Aa` case, `W` whole word, `.*` regex, `↑` `↓` previous and next match, `×` close; on the replace line, Replace and Replace all |
 | Files, top border | `+` new file, `+/` new folder, `✎` rename, `✗` delete, `⌕` filter |
 | Databases, top border | `+` new connection, `✎` edit, `✗` delete, `↻` reload, `⌕` filter |
-| Result grid, top border | `◂` `▸` (result tabs), `⧉` copy, `⎘` copy as, `⌕` search (`↑` `↓` while searching), `⊡` view value, `⬚` select all, `⤓` export |
+| Result grid, top border | `◂` `▸` (result tabs), `¶` grid/text, `⧉` copy, `⎘` copy as, `⌕` search (`↑` `↓` while searching), `⊡` view value, `⬚` select all, `⤓` export |
 | Plan, top border | `¶` tree/text, `⊡` details, `⇕` expand, `⧉` copy plan |
 | Empty Result | `▶` Run |
 | Output, top border | `▽` filter (`▼` while on; the tooltip says which), `⌕` search, `↯` go to error, `↗` open in console, `⊡` view SQL, `⧉` copy SQL |
