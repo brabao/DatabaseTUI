@@ -111,14 +111,25 @@ impl UriError {
     }
 }
 
-/// Options that hold a secret and are refused (compared without case).
-const SECRET_OPTIONS: [&str; 5] = [
+/// Options that hold a secret and are refused (compared without case), besides every
+/// option with `password` in its name (see [`is_secret_option`]).
+const SECRET_OPTIONS: [&str; 4] = [
     "authmechanismproperties",
-    "tlscertificatekeyfilepassword",
     "tlscertificatekeyfile",
-    "password",
-    "proxypassword",
+    // The legacy names of `tlsCertificateKeyFile`.
+    "sslclientcertificatekeyfile",
+    "sslpemkeyfile",
 ];
+
+/// Whether option `name` holds a secret (compared without case): one of
+/// [`SECRET_OPTIONS`], or any name with `password` in it, which covers `password`,
+/// `proxyPassword`, `tlsCertificateKeyFilePassword` and its legacy names
+/// (`sslClientCertificateKeyPassword`, `sslPEMKeyPassword`). No option that holds no
+/// secret has `password` in its name.
+fn is_secret_option(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    SECRET_OPTIONS.contains(&lower.as_str()) || lower.contains("password")
+}
 
 /// Options that set a proxy (compared without case).
 const PROXY_OPTIONS: [&str; 3] = ["proxyhost", "proxyport", "proxyusername"];
@@ -169,10 +180,10 @@ fn pairs(options: &str) -> impl Iterator<Item = (&str, &str)> {
 
 /// Applies the secret and mechanism rules to one option.
 fn check_pair(name: &str, value: &str) -> Result<(), UriError> {
-    let lower = name.to_ascii_lowercase();
-    if SECRET_OPTIONS.contains(&lower.as_str()) {
+    if is_secret_option(name) {
         return Err(UriError::Secret(name.to_string()));
     }
+    let lower = name.to_ascii_lowercase();
     if lower == "authmechanism" {
         let mech = decode(value)?;
         if mech != "SCRAM-SHA-1" && mech != "SCRAM-SHA-256" {
@@ -292,6 +303,44 @@ pub fn parse(uri: &str) -> Result<ParsedUri, UriError> {
         tls_ca,
         options: kept.join("&"),
     })
+}
+
+/// `uri` as the form shows it, with each character of a secret as `•`: the password of
+/// the user info, and the value of every option that holds a secret. It reads a URI that
+/// [`parse`] refuses, or one half typed, failing closed: the password runs from the first
+/// `:` after the scheme to the LAST `@` (a password with an unencoded `@`, `/` or `?` is
+/// hidden whole, at the cost of hiding more than the password when an option's value
+/// holds an `@`).
+pub fn masked(uri: &str) -> String {
+    let start = uri.find("://").map_or(0, |i| i + 3);
+    let mut hidden: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut query_from = start;
+    if let Some(at) = uri[start..].rfind('@').map(|i| start + i) {
+        if let Some(colon) = uri[start..at].find(':').map(|i| start + i) {
+            hidden.push(colon + 1..at);
+        }
+        query_from = at;
+    }
+    if let Some(q) = uri[query_from..].find('?').map(|i| query_from + i + 1) {
+        let mut at = q;
+        for pair in uri[q..].split('&') {
+            if let Some((name, _)) = pair.split_once('=') {
+                if is_secret_option(name) {
+                    hidden.push(at + name.len() + 1..at + pair.len());
+                }
+            }
+            at += pair.len() + 1;
+        }
+    }
+    uri.char_indices()
+        .map(|(i, c)| {
+            if hidden.iter().any(|r| r.contains(&i)) {
+                '•'
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 /// Checks a typed `options` value with the rules of [`parse`].
@@ -452,6 +501,13 @@ mod tests {
             "tlsCertificateKeyFile=/k.pem",
             "password=x",
             "proxyPassword=x",
+            // Legacy names, compared without case.
+            "sslClientCertificateKeyPassword=x",
+            "sslPEMKeyPassword=x",
+            "SSLCLIENTCERTIFICATEKEYFILE=/k.pem",
+            "sslPEMKeyFile=/k.pem",
+            // Any other name with "password" in it.
+            "someFuturePassword=x",
         ] {
             let name = opt.split('=').next().unwrap();
             assert_eq!(
@@ -471,6 +527,43 @@ mod tests {
             "authMechanism=SCRAM-SHA-256"
         );
         assert!(has_proxy("w=1&proxyHost=p") && !has_proxy("w=1"));
+        // Options that hold no secret still pass.
+        assert_eq!(
+            check_options("tls=true&tlsCAFile=/ca.pem&appName=a&w=majority&proxyHost=p"),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn masked_hides_the_password_and_secret_options() {
+        for (uri, want) in [
+            ("mongodb://u:pw@h/?w=1", "mongodb://u:••@h/?w=1"),
+            (
+                "mongodb+srv://app:s%40cret@c.net/loja",
+                "mongodb+srv://app:••••••••@c.net/loja",
+            ),
+            // Unencoded `@`, `/` and `?` in the password: everything up to the last `@`.
+            ("mongodb://u:p@s/s?x@h:1", "mongodb://u:•••••••@h:1"),
+            (
+                "mongodb://u:pw@h/?authMechanism=GSSAPI",
+                "mongodb://u:••@h/?authMechanism=GSSAPI",
+            ),
+            (
+                "mongodb://h/?w=1&password=abc&tlsCertificateKeyFilePassword=xy",
+                "mongodb://h/?w=1&password=•••&tlsCertificateKeyFilePassword=••",
+            ),
+            ("mongodb://u@h:27017/db", "mongodb://u@h:27017/db"),
+            (
+                "mongodb://h:27017/?appName=x",
+                "mongodb://h:27017/?appName=x",
+            ),
+            // Half typed.
+            ("mongodb://u:pas", "mongodb://u:pas"),
+            ("u:pw@h", "u:••@h"),
+            ("", ""),
+        ] {
+            assert_eq!(masked(uri), want, "{uri}");
+        }
     }
 
     #[test]
