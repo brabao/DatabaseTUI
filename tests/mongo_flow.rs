@@ -228,6 +228,8 @@ fn print_only_statement_opens_in_text() {
         copied.contains(&databasetui::clipboard::osc52_sequence("oi").unwrap()),
         "{copied:?}"
     );
+    // Reported as the text it is, not as one value.
+    assert_eq!(status(&t), Some(trf(Msg::CopiedText, &[("n", &1)])));
     t.plain(KeyCode::Char('/'));
     assert_eq!(
         status(&t),

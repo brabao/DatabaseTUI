@@ -13,7 +13,7 @@ use databasetui::db::testing::{register_fake, FakeBehaviour, FakeExec};
 use databasetui::db::types::DriverKind;
 use databasetui::db::types::{TxMode, TxState};
 use databasetui::export::Format;
-use databasetui::i18n::{tr, Msg};
+use databasetui::i18n::{tr, trf, Msg};
 use databasetui::ui::button_bar::{ButtonId, FindButton};
 use databasetui::ui::hit::Target;
 use databasetui::ui::modal::FormField;
@@ -847,6 +847,25 @@ fn result_text_button() {
     }
     assert!(button(&t, Action::CopySelection).enabled);
     assert!(button(&t, Action::ExportResult).enabled);
+    // Copy takes the whole text, and says so.
+    let lines = t
+        .app
+        .tabs()
+        .active()
+        .results
+        .active()
+        .unwrap()
+        .text
+        .as_ref()
+        .unwrap()
+        .line_count();
+    assert!(lines > 1, "{lines}");
+    press(&mut t, Action::CopySelection, Focus::Bottom);
+    let want = trf(Msg::CopiedText, &[("n", &lines)]);
+    assert_eq!(
+        t.app.status_message(),
+        Some((want.as_str(), MessageLevel::Info))
+    );
     press(&mut t, Action::ResultText, Focus::Bottom);
     assert!(t
         .app

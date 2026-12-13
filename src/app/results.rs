@@ -150,14 +150,18 @@ impl App {
             }
         };
         match copied {
-            Some((text, status)) => {
-                if self.clipboard.copy(text) == CopyResult::TooLargeForTerminal {
-                    self.set_status(tr(Msg::ClipboardTooLarge), MessageLevel::Warning);
-                } else {
-                    self.set_status(status, MessageLevel::Info);
-                }
-            }
+            Some((text, status)) => self.copy_saying(text, status),
             None => self.set_status(tr(Msg::ClipboardTooLarge), MessageLevel::Warning),
+        }
+    }
+
+    /// Copies `text`; `status` says what was copied unless it is too large for the
+    /// terminal.
+    fn copy_saying(&mut self, text: String, status: String) {
+        if self.clipboard.copy(text) == CopyResult::TooLargeForTerminal {
+            self.set_status(tr(Msg::ClipboardTooLarge), MessageLevel::Warning);
+        } else {
+            self.set_status(status, MessageLevel::Info);
         }
     }
 
@@ -196,11 +200,7 @@ impl App {
 
     /// Copies `text` and reports it as a copied value.
     pub(super) fn copy_text(&mut self, text: String) {
-        if self.clipboard.copy(text) == CopyResult::TooLargeForTerminal {
-            self.set_status(tr(Msg::ClipboardTooLarge), MessageLevel::Warning);
-        } else {
-            self.set_status(tr(Msg::CopiedCell), MessageLevel::Info);
-        }
+        self.copy_saying(text, tr(Msg::CopiedCell).to_string());
     }
 
     /// Result: opens the "Copy as…" dialog with the current copy settings
@@ -698,10 +698,13 @@ impl App {
         let text = self.tabs.active_mut().results.active_mut().and_then(|t| {
             let view = t.text.as_mut()?;
             view.sync(&t.rs);
-            (view.line_count() > 0).then(|| view.full_text_within(&t.rs, cap))
+            let lines = view.line_count();
+            (lines > 0).then(|| view.full_text_within(&t.rs, cap).map(|text| (text, lines)))
         });
         match text {
-            Some(Some(text)) => self.copy_text(text),
+            Some(Some((text, lines))) => {
+                self.copy_saying(text, trf(Msg::CopiedText, &[("n", &lines)]));
+            }
             Some(None) => self.set_status(tr(Msg::ClipboardTooLarge), MessageLevel::Warning),
             None => self.nothing_to_copy(),
         }

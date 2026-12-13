@@ -714,6 +714,8 @@ pub enum Msg {
     CopiedCell,
     /// A range was copied; args `n` (rows) and `format`.
     CopiedRows,
+    /// The text view of a result was copied; arg `n` (lines).
+    CopiedText,
     /// There is no result data to copy.
     NothingToCopy,
     /// No cell is selected (nothing to view).
@@ -2673,6 +2675,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::CopiedCell) => "Valor copiado",
         (Locale::En, Msg::CopiedRows) => "{n} rows copied ({format})",
         (Locale::PtBr, Msg::CopiedRows) => "{n} linhas copiadas ({format})",
+        (Locale::En, Msg::CopiedText) => "Text copied ({n} lines)",
+        (Locale::PtBr, Msg::CopiedText) => "Texto copiado ({n} linhas)",
         (Locale::En, Msg::NoCell) => "No cell selected",
         (Locale::PtBr, Msg::NoCell) => "Nenhuma célula selecionada",
         (Locale::En, Msg::ResultTextGridOnly) => "This works in the grid; {key} goes back to it.",
