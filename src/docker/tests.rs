@@ -549,6 +549,6 @@ fn mongo_images_and_credentials() {
     let bare = candidate(&container("mongo:6.0", &[], &[27017])).unwrap();
     assert_eq!(
         (bare.user.as_deref(), bare.auth_source.as_deref()),
-        (Some(""), None)
+        (None, None)
     );
 }

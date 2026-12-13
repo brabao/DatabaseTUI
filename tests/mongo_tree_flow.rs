@@ -74,10 +74,15 @@ fn mongo_tree_snapshot() {
         return;
     }
     insta::assert_snapshot!("tree_80x24", screen);
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "mongo_tree_snapshot"])
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "mongo_tree_snapshot", "--nocapture"])
         .env(CHILD, "1")
-        .status()
+        .output()
         .unwrap();
-    assert!(status.success(), "the English run failed");
+    assert!(
+        out.status.success(),
+        "the English run failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

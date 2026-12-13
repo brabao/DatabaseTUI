@@ -65,6 +65,14 @@ pub(super) fn needs_password(e: &DbError) -> bool {
     matches!(e, DbError::PasswordRequired | DbError::AuthFailed(_))
 }
 
+/// Whether a failed test of `f` asks for a password: the test runs, and the
+/// connection uses one (a MongoDB form without a user does not).
+fn asks_password(f: &ConnectionFormState) -> bool {
+    f.test == TestState::Running
+        && !f.kind.caps().file_based
+        && f.saved_password_mode() != PasswordMode::None
+}
+
 /// The password mode of a network connection; `None` for SQLite.
 fn password_mode(c: &ConnectionConfig) -> Option<PasswordMode> {
     match &c.params {
@@ -166,13 +174,8 @@ impl App {
         }
         if let Err(e) = &result {
             if needs_password(e) {
-                let asks = |f: &ConnectionFormState| {
-                    f.test == TestState::Running
-                        && !f.kind.caps().file_based
-                        && f.saved_password_mode() != PasswordMode::None
-                };
                 match self.modal.take() {
-                    Some(Modal::ConnectionForm(mut form)) if asks(&form) => {
+                    Some(Modal::ConnectionForm(mut form)) if asks_password(&form) => {
                         form.test = TestState::Idle;
                         let id = form.editing.clone().unwrap_or_default();
                         let name = form.name.trim().to_string();
@@ -759,6 +762,20 @@ mod tests {
             identity_file: None,
             secrets: PasswordMode::Keyring,
         }
+    }
+
+    #[test]
+    fn a_failed_test_asks_for_a_password_unless_mongo_has_no_user() {
+        let mut f = ConnectionFormState::default();
+        f.kind = crate::db::types::DriverKind::Mongodb;
+        f.password_mode = PasswordMode::Ask;
+        f.test = TestState::Running;
+        assert!(needs_password(&DbError::PasswordRequired));
+        assert!(!asks_password(&f), "no user: no authentication");
+        f.user = "root".into();
+        assert!(asks_password(&f));
+        f.test = TestState::Idle;
+        assert!(!asks_password(&f));
     }
 
     #[test]

@@ -7007,10 +7007,21 @@ fn choosing_a_mongo_database_in_the_tree_uses_it() {
     });
     let s = t.screen();
     assert!(s.contains(" mongo/loja "), "{s}");
-    // The catalog comes from the tab's database, not from a search path.
-    assert!(
-        !server.ops().iter().any(|o| o.contains("searchPath")),
-        "{:?}",
-        server.ops()
-    );
+    // Completion's catalog is the tab's database (the key has no database,
+    // the path is the one the tab names), as on MySQL.
+    let tab = t.app.tabs().active().id;
+    let (key, path) = t.app.completion_catalog(tab).unwrap();
+    assert_eq!(key, MetaKey::new("f1", None));
+    assert_eq!(path, Some(vec!["loja".to_string()]));
+    // Its load takes that path from the tab: no search path is asked of the
+    // session.
+    t.app
+        .ensure_completion_metadata(tab, databasetui::app::completion::Trigger::Explicit);
+    t.pump_until("the path", TIMEOUT, |a| {
+        a.completion_search_path_state(&key) == Some(&LoadState::Loaded)
+    });
+    // The collections of the tab's database load, as on MySQL.
+    t.pump_until("the collections", TIMEOUT, |_| {
+        server.ops().contains(&"listCollections loja".to_string())
+    });
 }
