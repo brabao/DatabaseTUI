@@ -95,7 +95,7 @@ x-sshd: &sshd
     retries: 60
 
 x-mongo: &mongo
-  healthcheck:
+  healthcheck: &mongo-healthcheck
     test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
     interval: 1s
     timeout: 5s
@@ -157,6 +157,15 @@ services:
     environment:
       MONGO_INITDB_ROOT_USERNAME: dbtui
       MONGO_INITDB_ROOT_PASSWORD: *password
+    # Healthy only on the final server: the entrypoint's temporary one (no `--auth`)
+    # answers a ping before `dbtui` exists, and after creating it until it stops. This
+    # logs in as `dbtui` (the password from the environment, unchanged by the shell)
+    # and asks for `--auth` on the command line.
+    healthcheck:
+      <<: *mongo-healthcheck
+      test: ["CMD-SHELL", "mongosh --quiet -u dbtui -p \"$$MONGO_INITDB_ROOT_PASSWORD\"
+             --authenticationDatabase admin
+             --eval \"quit(db.adminCommand({getCmdLineOpts: 1}).argv.includes('--auth') ? 0 : 1)\""]
     volumes:
       - ./tests/fixtures/tls:/tls:ro
     # A name outside the certificate's: through the bastion, a connection to it with
