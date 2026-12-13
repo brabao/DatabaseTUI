@@ -180,6 +180,10 @@ impl App {
             self.set_status(msg, MessageLevel::Warning);
             return;
         };
+        if self.ai_blocker() == Some(AiBlocker::Unsupported) {
+            self.set_status(tr(Msg::AiMongoLater), MessageLevel::Warning);
+            return;
+        }
         let c = self
             .ai
             .convs

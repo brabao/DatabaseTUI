@@ -256,10 +256,14 @@ fn prepare(
     conn: &ConnArgs,
 ) -> Result<(Target, ConnectContext), CliError> {
     let mut target = match &conn.target {
-        TargetSpec::Saved(key) => Target {
-            cfg: target::find_saved(&store.connections, key, conn.group.as_deref())?.clone(),
-            ad_hoc: false,
-        },
+        TargetSpec::Saved(key) => {
+            let cfg = target::find_saved(&store.connections, key, conn.group.as_deref())?;
+            target::ensure_supported(cfg)?;
+            Target {
+                cfg: cfg.clone(),
+                ad_hoc: false,
+            }
+        }
         TargetSpec::Url { url, production } => Target {
             cfg: target::parse_url(url, *production)?,
             ad_hoc: true,

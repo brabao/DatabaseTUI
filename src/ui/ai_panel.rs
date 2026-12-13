@@ -31,6 +31,8 @@ pub enum AiBlocker {
         /// The provider named.
         name: String,
     },
+    /// The connection is a MongoDB one, which the agent does not speak yet.
+    Unsupported,
     /// No API key.
     NoKey,
     /// The system keyring is still being asked for the key.
@@ -43,6 +45,7 @@ impl AiBlocker {
         match self {
             AiBlocker::NoConnection { key } => textf(l, Msg::AiNoConnection, &[("key", key)]),
             AiBlocker::ConfigInvalid { name } => textf(l, Msg::AiConfigInvalid, &[("name", name)]),
+            AiBlocker::Unsupported => text(l, Msg::AiMongoLater).to_string(),
             AiBlocker::NoKey => text(l, Msg::AiNoKey).to_string(),
             AiBlocker::CheckingKey => text(l, Msg::AiKeyChecking).to_string(),
         }

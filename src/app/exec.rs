@@ -262,6 +262,10 @@ impl App {
             return;
         };
         let lang = self.language_of(self.tabs.active().id);
+        if lang == Language::MongoShell && matches!(kind, RunKind::Explain { .. }) {
+            self.set_status(tr(Msg::MongoExplainLater), MessageLevel::Info);
+            return;
+        }
         // Parameters, EXPLAIN detection and the destructive/ANALYZE
         // confirmations are SQL features: without a dialect they are skipped.
         let dialect = lang.sql_dialect();
@@ -334,6 +338,8 @@ impl App {
             }
         }
         let tab = self.tabs.active();
+        // A MongoDB session is never in a transaction (`TxState::Idle`), so
+        // it never gets here with one open.
         if !aborting_tx
             && !matches!(cfg.kind, DriverKind::Mysql | DriverKind::Mariadb)
             && tab.session.is_some()

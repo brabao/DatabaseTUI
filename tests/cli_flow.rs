@@ -307,3 +307,30 @@ fn history_records_cli_runs() {
         1
     );
 }
+
+const MONGO_TOML: &str = "\n[[connection]]\nid = \"m1\"\nname = \"mongo\"\nkind = \"mongodb\"\n\
+    host = \"fake://cli-mongo\"\nport = 27017\nuser = \"\"\npassword = \"none\"\n";
+
+#[test]
+fn cli_refuses_mongodb_connections() {
+    let h = Home::new();
+    let path = h.config_dir().join("connections.toml");
+    let mut toml = std::fs::read_to_string(&path).unwrap();
+    toml.push_str(MONGO_TOML);
+    std::fs::write(&path, toml).unwrap();
+    let o = h.run(&["query", "-c", "mongo", "db.c.find()", "--format", "json"]);
+    assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
+    let e = &json(&o)["error"];
+    assert_eq!(e["code"], "rejected");
+    assert_eq!(
+        e["message"],
+        "MongoDB connections are not supported by the CLI and the MCP server yet."
+    );
+    assert_eq!(
+        e["hint"],
+        "Use the TUI for now; CLI and MCP support arrives in a later version."
+    );
+    // The SQL connections around it still work.
+    let o = h.run(&["query", "-c", "demo", "select 1 as one"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+}

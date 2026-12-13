@@ -38,7 +38,10 @@ impl App {
         let dialect = match lang {
             Language::Sql(d) => d,
             // The formatter reads SQL only.
-            Language::MongoShell => return,
+            Language::MongoShell => {
+                self.set_status(tr(Msg::MongoFormatSqlOnly), MessageLevel::Info);
+                return;
+            }
         };
         let fs = self.format_settings.clone();
         let selected = if lines.is_none() {

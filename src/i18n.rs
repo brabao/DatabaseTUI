@@ -1001,6 +1001,14 @@ pub enum Msg {
     FormMongoProxySsh,
     /// Validation: the MongoDB options hold a secret or another mechanism.
     FormMongoOptionsRefused,
+    /// MongoDB tab: Explain does not exist yet.
+    MongoExplainLater,
+    /// MongoDB tab: Format is for SQL only.
+    MongoFormatSqlOnly,
+    /// MongoDB tab: no transaction mode, commit or rollback yet.
+    MongoNoTransactions,
+    /// AI tab: the agent does not work with MongoDB connections yet.
+    AiMongoLater,
     /// MongoDB barrier: a non-read was refused in the TUI (`{op}`, `{class}`).
     MongoWriteLater,
     /// MongoDB barrier: a non-read was refused in a read-only session (`{op}`, `{class}`).
@@ -3005,6 +3013,22 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::FormMongoOptionsRefused) => {
             "Opções: tire senhas, arquivos de chave e autenticação que não seja SCRAM."
         }
+        (Locale::En, Msg::MongoExplainLater) => "Explain for MongoDB arrives in a later version.",
+        (Locale::PtBr, Msg::MongoExplainLater) => "O explain do MongoDB chega numa versão futura.",
+        (Locale::En, Msg::MongoFormatSqlOnly) => {
+            "Formatting is for SQL; MongoDB scripts are left as they are."
+        }
+        (Locale::PtBr, Msg::MongoFormatSqlOnly) => {
+            "A formatação é para SQL; scripts do MongoDB ficam como estão."
+        }
+        (Locale::En, Msg::MongoNoTransactions) => {
+            "Transactions on MongoDB arrive in a later version; each operation is saved on its own."
+        }
+        (Locale::PtBr, Msg::MongoNoTransactions) => {
+            "Transações no MongoDB chegam numa versão futura; cada operação é gravada sozinha."
+        }
+        (Locale::En, Msg::AiMongoLater) => "The AI agent does not work with MongoDB connections yet.",
+        (Locale::PtBr, Msg::AiMongoLater) => "O agente de IA ainda não funciona com conexões MongoDB.",
         (Locale::En, Msg::MongoWriteLater) => {
             "{op} changes the database ({class}); writing to MongoDB arrives in a later version of DatabaseTUI. Nothing was sent."
         }

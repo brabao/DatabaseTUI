@@ -23,7 +23,9 @@ use crate::cli::exec::{history_entry, load_store, record, resolve_secret};
 use crate::config::connections::{group_key, ConnectionConfig};
 use crate::headless::password;
 use crate::headless::run::{self, QueryOutcome};
-use crate::headless::target::{check_group, find_saved, mongodb_unsupported, Target};
+use crate::headless::target::{
+    check_group, ensure_supported, find_saved, mongodb_unsupported, Target,
+};
 use crate::headless::{CliError, ErrorCode};
 use crate::lang::Language;
 use crate::output::RunSource;
@@ -96,10 +98,11 @@ impl Server {
     /// The target of `conn`, with its password where the session will
     /// find it.
     fn target(&self, v: &Visible, conn: &Conn) -> Result<Target, CliError> {
+        let cfg = find_saved(&v.connections, &conn.connection, conn.group.as_deref())
+            .map_err(lookup_hint)?;
+        ensure_supported(cfg)?;
         let target = Target {
-            cfg: find_saved(&v.connections, &conn.connection, conn.group.as_deref())
-                .map_err(lookup_hint)?
-                .clone(),
+            cfg: cfg.clone(),
             ad_hoc: false,
         };
         resolve_secret(&target, &v.connections, &self.sessions.ctx().secrets)

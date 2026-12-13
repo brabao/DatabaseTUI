@@ -56,6 +56,7 @@ use crate::db::types::{
 };
 use crate::db::worker::{MetadataRequest, SessionHandle, SessionId};
 use crate::i18n::{tr, trf, Msg};
+use crate::lang::Language;
 use crate::metadata::{Catalog, MetaKey, MetadataCache};
 use crate::output::RunStatus;
 use crate::secrets::Secret;
@@ -462,6 +463,9 @@ impl App {
         if conn.is_none() {
             let key = self.bindings.key_hint(Action::ChooseConnection);
             return Some(AiBlocker::NoConnection { key });
+        }
+        if self.language_of(tab.id) == Language::MongoShell {
+            return Some(AiBlocker::Unsupported);
         }
         if self.ai.settings.active().is_none() {
             return Some(AiBlocker::ConfigInvalid {

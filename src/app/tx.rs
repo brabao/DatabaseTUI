@@ -24,6 +24,7 @@ use crate::db::types::{TxMode, TxState};
 use crate::db::worker::{SessionCommand, SessionHandle, TxOp};
 use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
+use crate::lang::Language;
 use crate::ui::modal::Modal;
 use crate::ui::statusbar::MessageLevel;
 
@@ -101,12 +102,25 @@ impl AfterTx {
 }
 
 impl App {
+    /// On a MongoDB tab, which has no transactions yet, says so and returns
+    /// true: the mode, commit and rollback do nothing there.
+    fn refuse_mongo_tx(&mut self) -> bool {
+        let mongo = self.language_of(self.tabs.active().id) == Language::MongoShell;
+        if mongo {
+            self.set_status(tr(Msg::MongoNoTransactions), MessageLevel::Info);
+        }
+        mongo
+    }
+
     /// `F7` / `F8`: commits or rolls back the active tab's transaction (its
     /// agent's when the AI tab has the focus). The worker answers `TxDone`
     /// (and the new `TxState`).
     pub(super) fn tx_command(&mut self, commit: bool) {
         if self.ai_focused() {
             return self.ai_tx_command(commit);
+        }
+        if self.refuse_mongo_tx() {
+            return;
         }
         let tab = self.tabs.active();
         // Conservative (see `EditorTab::has_open_tx`): during a manual
@@ -166,6 +180,9 @@ impl App {
     /// The palette's "Toggle autocommit/manual" on the active tab. Going
     /// back to autocommit with a transaction open asks first.
     pub(super) fn toggle_tx_mode(&mut self) {
+        if self.refuse_mongo_tx() {
+            return;
+        }
         let tab = self.tabs.active();
         if tab.tx_mode == TxMode::Manual && tab.has_open_tx() {
             let id = tab.id;

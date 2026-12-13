@@ -725,3 +725,27 @@ fn instructions_name_the_groups() {
     );
     assert!(!i.contains("Gestcom"), "{i}");
 }
+
+const MONGO_TOML: &str = "\n[[connection]]\nid = \"m1\"\nname = \"mongo\"\nkind = \"mongodb\"\n\
+    host = \"fake://cli-mongo\"\nport = 27017\nuser = \"\"\npassword = \"none\"\n";
+
+#[test]
+fn mcp_query_on_mongodb_is_rejected() {
+    let h = Home::new();
+    let path = h.home().join("config").join("connections.toml");
+    let mut toml = std::fs::read_to_string(&path).unwrap();
+    toml.push_str(MONGO_TOML);
+    std::fs::write(&path, toml).unwrap();
+    let mut m = Mcp::legacy(&h, &[]);
+    let r = m.call(
+        "query",
+        json!({"connection": "mongo", "sql": "db.c.find()"}),
+    );
+    let e = tool_err(&r);
+    assert_eq!(e["code"], "rejected", "{r}");
+    assert_eq!(
+        e["message"], "MongoDB connections are not supported by the CLI and the MCP server yet.",
+        "{r}"
+    );
+    assert!(e["hint"].as_str().unwrap().contains("TUI"), "{r}");
+}

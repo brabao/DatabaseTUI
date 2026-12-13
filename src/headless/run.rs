@@ -8,7 +8,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use super::access::Plan;
-use super::target::Target;
+use super::target::{ensure_supported, Target};
 use super::{CliError, ErrorCode};
 use crate::db::types::{
     Column, DriverKind, ExecSummary, ForeignKey, SchemaInfo, SinkMsg, TableDetail, TableInfo,
@@ -70,6 +70,8 @@ pub async fn connect(
     timeout: Duration,
     read_only: bool,
 ) -> Result<Box<dyn Session>, CliError> {
+    // An ad-hoc `--url` target never went through `find_saved`.
+    ensure_supported(&target.cfg)?;
     if timeout.is_zero() {
         return Err(Stop::Timeout.error());
     }
@@ -656,6 +658,18 @@ mod tests {
             &rows,
         );
         assert_eq!(table, "a,b\n1,\n2,x\n");
+    }
+
+    #[tokio::test]
+    async fn connect_refuses_mongodb_before_anything_else() {
+        let mut t = target(Path::new("/unused"));
+        t.cfg.kind = DriverKind::Mongodb;
+        // Even a zero timeout (which would be `Stop::Timeout`) loses to it.
+        let e = connect(&t, None, &ctx(), Duration::ZERO, true)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(e, super::super::target::mongodb_unsupported());
     }
 
     #[test]
