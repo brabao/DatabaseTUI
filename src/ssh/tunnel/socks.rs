@@ -21,6 +21,10 @@ use super::TunnelLease;
 /// How long a client has to finish the handshake.
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(10);
 
+/// The pause after a failed accept (out of file descriptors, say), so the loop does not
+/// spin while it keeps failing.
+const ACCEPT_RETRY: Duration = Duration::from_millis(50);
+
 /// A SOCKS5 proxy on `127.0.0.1` for one lease (spec §7.1): random credentials,
 /// `CONNECT` only to the connection's host and port, forwarded to the tunnel's socket.
 /// Dropping it stops the listener and every connection it carries.
@@ -101,7 +105,10 @@ async fn accept_loop(
     loop {
         tokio::select! {
             accepted = listener.accept() => {
-                let Ok((stream, _)) = accepted else { continue };
+                let Ok((stream, _)) = accepted else {
+                    tokio::time::sleep(ACCEPT_RETRY).await;
+                    continue;
+                };
                 let (lease, user, password, dest) =
                     (lease.clone(), user.clone(), password.clone(), dest.clone());
                 conns.spawn(async move {
