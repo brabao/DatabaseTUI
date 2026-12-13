@@ -5,6 +5,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use std::cell::Cell;
+use std::fmt;
 use std::path::PathBuf;
 
 use super::form_docker::{list_key, list_lines, DockerScan};
@@ -205,8 +206,8 @@ pub enum TestState {
     Failed(String),
 }
 
-/// State of the new/edit connection form.
-#[derive(Debug)]
+/// State of the new/edit connection form. `Debug` shows the pasted URI
+/// masked ([`uri::masked`]).
 pub struct ConnectionFormState {
     /// Id of the connection being edited, `None` for a new one.
     pub editing: Option<String>,
@@ -315,6 +316,59 @@ pub struct ConnectionFormState {
     /// First row of the fields shown when they do not all fit (kept
     /// between frames so the window only moves to follow the focus).
     pub(super) scroll: Cell<usize>,
+}
+
+impl fmt::Debug for ConnectionFormState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Every field as the derived `Debug` shows it, but the URI, which may hold a
+        // password while it is refused or being typed.
+        f.debug_struct("ConnectionFormState")
+            .field("editing", &self.editing)
+            .field("original_kind", &self.original_kind)
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("path", &self.path)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("port_edited", &self.port_edited)
+            .field("user", &self.user)
+            .field("password", &self.password)
+            .field("password_mode", &self.password_mode)
+            .field("database", &self.database)
+            .field("tls", &self.tls)
+            .field("tls_ca", &self.tls_ca)
+            .field("production", &self.production)
+            .field("transactions", &self.transactions)
+            .field("group", &self.group)
+            .field("groups", &self.groups)
+            .field("field", &self.field)
+            .field("error", &self.error)
+            .field("test", &self.test)
+            .field("ssh_on", &self.ssh_on)
+            .field("ssh_host", &self.ssh_host)
+            .field("ssh_user", &self.ssh_user)
+            .field("ssh_port", &self.ssh_port)
+            .field("ssh_key", &self.ssh_key)
+            .field("ssh_secrets", &self.ssh_secrets)
+            .field("ssh_password", &self.ssh_password)
+            .field("ssh_passphrase", &self.ssh_passphrase)
+            .field("ssh_preview", &self.ssh_preview)
+            .field("ssh_preview_for", &self.ssh_preview_for)
+            .field("ssh_opened", &self.ssh_opened)
+            .field("docker", &self.docker)
+            .field("docker_rescan", &self.docker_rescan)
+            .field("docker_link", &self.docker_link)
+            .field("uri", &uri::masked(&self.uri))
+            .field("mongo_srv", &self.mongo_srv)
+            .field("auth_source", &self.auth_source)
+            .field("replica_set", &self.replica_set)
+            .field("mongo_options", &self.mongo_options)
+            .field("uri_note", &self.uri_note)
+            .field("docker_picker", &self.docker_picker)
+            .field("docker_hints", &self.docker_hints)
+            .field("scroll", &self.scroll)
+            .finish()
+    }
 }
 
 impl Clone for ConnectionFormState {
@@ -1512,7 +1566,8 @@ fn body_rows(
                 Msg::FormUri,
                 vec![Span::styled(super::cut(tr(Msg::FormUriHint), room), dim)],
             ),
-            FormField::Uri => (Msg::FormUri, text_field(&f.uri)),
+            // Drawn with its password masked: it stays in the field while it is refused.
+            FormField::Uri => (Msg::FormUri, text_field(&uri::masked(&f.uri))),
             FormField::Srv => (
                 Msg::FormSrv,
                 choices(vec![
@@ -1809,7 +1864,7 @@ pub(super) fn form_cursor(
         FormField::Port => shown(&f.port),
         FormField::User => shown(&f.user),
         FormField::Database => shown(&f.database),
-        FormField::Uri => shown(&f.uri),
+        FormField::Uri => shown(&uri::masked(&f.uri)),
         FormField::AuthSource => shown(&f.auth_source),
         FormField::ReplicaSet => shown(&f.replica_set),
         FormField::MongoOptions => shown(&f.mongo_options),
@@ -1996,6 +2051,19 @@ mod tests {
         f.field = FormField::Uri;
         f.paste("mongodb://h/?password=x");
         assert!(matches!(&f.uri_note, Some((t, true)) if t.contains("password")));
+    }
+
+    #[test]
+    fn debug_hides_the_uri_password() {
+        let mut f = mongo_form();
+        f.field = FormField::Uri;
+        f.paste("mongodb://u:hunter2@h/?authMechanism=GSSAPI");
+        assert_eq!(f.uri, "mongodb://u:hunter2@h/?authMechanism=GSSAPI");
+        let debug = format!("{f:?}");
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(debug.contains("uri: \"mongodb://u:•••••••@h/"), "{debug}");
+        // The other fields show as before.
+        assert!(debug.contains("kind: Mongodb"), "{debug}");
     }
 
     #[test]

@@ -3902,6 +3902,38 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_uri_shows_without_its_password() {
+        init(Locale::PtBr);
+        let mut m = mongo_modal();
+        m.paste("mongodb://u:hunter2@h/?authMechanism=GSSAPI");
+        assert_eq!(
+            form_of(&m).uri,
+            "mongodb://u:hunter2@h/?authMechanism=GSSAPI"
+        );
+        let term = render_term(&m, 80, 24);
+        let text = screen_text(&term);
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(text.contains("mongodb://u:•••••••@h/"), "{text}");
+        // The cursor stays after the whole (masked) value.
+        focus(&mut m, FormField::Uri);
+        let area = Rect::new(0, 0, 80, 24);
+        let theme = Theme::default();
+        let v = ModalView {
+            modal: &m,
+            connections: &[],
+            theme: &theme,
+            bindings: &Bindings::defaults(),
+            buttons: false,
+            icons: IconSet::default(),
+        };
+        let (x, y) = v.cursor(area).expect("cursor");
+        let term = render_term(&m, 80, 24);
+        let buf = term.backend().buffer();
+        assert_eq!(buf[(x - 1, y)].symbol(), "I");
+        assert_eq!(buf[(x, y)].symbol(), " ");
+    }
+
+    #[test]
     fn password_input_scrolls_past_width() {
         init(Locale::PtBr);
         let mut m = password_modal(None);
