@@ -1021,6 +1021,8 @@ pub enum Msg {
     MongoKillOpDenied,
     /// MongoDB shell: the engine was restarted after a statement that ignored a cancel.
     MongoContextLost,
+    /// MongoDB connect: a `mongodb+srv://` connection with an SSH tunnel.
+    MongoSrvWithSsh,
     /// SSH resolution line: the agent is used.
     FormSshAgent,
     /// SSH resolution line: this key is used (`{key}`).
@@ -3058,6 +3060,14 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::MongoContextLost) => {
             "O statement anterior não parou ao ser cancelado e o motor JavaScript foi \
              reiniciado: as variáveis dos statements anteriores se perderam."
+        }
+        (Locale::En, Msg::MongoSrvWithSsh) => {
+            "mongodb+srv:// cannot go through an SSH tunnel: the tunnel reaches a single host. \
+             Use the host and port of one member."
+        }
+        (Locale::PtBr, Msg::MongoSrvWithSsh) => {
+            "mongodb+srv:// não passa por túnel SSH: o túnel chega a um único host. Use o host e \
+             a porta de um membro."
         }
         (Locale::En | Locale::PtBr, Msg::FormSshAgent) => "agent",
         (Locale::En, Msg::FormSshKeyNamed) => "key {key}",

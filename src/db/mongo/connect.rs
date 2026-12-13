@@ -1,0 +1,506 @@
+//! From a saved connection to a connected official driver (plan decisions 1, 19–21 and 33).
+//!
+//! [`client_options`] turns a [`ConnectTarget`] into the driver's [`ClientOptions`]: the
+//! string the driver parses holds no credential and no TLS option
+//! ([`uri::connection_string`]); the credential, the replica set and TLS are set here.
+//! Verified TLS trusts the system's root certificates plus the connection's `tls_ca`, given
+//! to the driver as one PEM file ([`ca_bundle`]): the driver without OpenSSL only reads roots
+//! from a file. Through an SSH tunnel the driver goes through the lease's SOCKS5 front
+//! ([`SocksFront`]), so TLS still runs end to end with the database's own host name.
+//! [`open`] does all of it in order.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use base64::Engine as _;
+use mongodb::options::{AuthMechanism, ClientOptions, Credential, Socks5Proxy, Tls, TlsOptions};
+
+use super::client::{describe, DriverBackend};
+use crate::config::connections::{ConnectionParams, MongoParams, TlsMode};
+use crate::db::net::redact;
+use crate::db::{ConnectTarget, DbError};
+use crate::i18n::{tr, Msg};
+use crate::mongo::uri::{self, effective_tls, TlsChoice};
+use crate::ssh::tunnel::socks::SocksFront;
+use crate::ssh::SshEnv;
+
+/// The application name the server sees (its logs, `$currentOp`).
+const APP_NAME: &str = "DatabaseTUI";
+
+/// The database a credential is defined in when the connection names none, as in a
+/// MongoDB URI.
+const DEFAULT_AUTH_SOURCE: &str = "admin";
+
+/// Connects to `target` with the official driver: the CA bundle for verified TLS, the
+/// SOCKS5 front through an SSH tunnel, the options, then the client. The front, when there
+/// is one, must live as long as the session.
+pub(crate) async fn open(
+    target: &ConnectTarget,
+) -> Result<(DriverBackend, Option<SocksFront>), DbError> {
+    let net = Network::of(target)?;
+    let ca_file = match effective_tls(net.tls, &net.mongo) {
+        TlsChoice::Full => {
+            let tls_ca = net.tls_ca.map(Path::to_path_buf);
+            // Reads the system's certificate store and writes a file: blocking I/O.
+            let bundle = tokio::task::spawn_blocking(move || {
+                let dir = crate::ssh::tunnel::socket_root(&SshEnv::from_process())
+                    .map_err(|e| DbError::Connect(e.localized()))?;
+                ca_bundle(&dir, tls_ca.as_deref()).map_err(|e| DbError::Connect(e.to_string()))
+            })
+            .await
+            .map_err(|e| DbError::Connect(e.to_string()))??;
+            Some(bundle)
+        }
+        TlsChoice::Off | TlsChoice::Insecure => None,
+    };
+    let front = match &target.via {
+        Some(lease) => Some(
+            SocksFront::start(lease.clone(), net.host, net.port)
+                .await
+                .map_err(|e| DbError::Connect(e.to_string()))?,
+        ),
+        None => None,
+    };
+    let opts = client_options(target, front.as_ref(), ca_file).await?;
+    let backend = DriverBackend::connect(opts).await?;
+    Ok((backend, front))
+}
+
+/// The fields of a network connection the driver needs.
+struct Network<'a> {
+    host: &'a str,
+    port: u16,
+    user: &'a str,
+    database: Option<&'a str>,
+    tls: TlsMode,
+    tls_ca: Option<&'a Path>,
+    /// The MongoDB options, their defaults when the connection has none.
+    mongo: MongoParams,
+}
+
+impl<'a> Network<'a> {
+    /// The network fields of `target`'s connection.
+    fn of(target: &'a ConnectTarget) -> Result<Network<'a>, DbError> {
+        match &target.config.params {
+            ConnectionParams::Network {
+                host,
+                port,
+                user,
+                database,
+                tls,
+                tls_ca,
+                mongo,
+                ..
+            } => Ok(Network {
+                host,
+                port: *port,
+                user,
+                database: database.as_deref(),
+                tls: *tls,
+                tls_ca: tls_ca.as_deref(),
+                mongo: mongo.clone().unwrap_or_default(),
+            }),
+            ConnectionParams::Sqlite { .. } => {
+                Err(DbError::Connect("not a network connection".into()))
+            }
+        }
+    }
+}
+
+/// The driver options for `target`: the connection string of [`uri::connection_string`]
+/// (parsed by the driver, which resolves `mongodb+srv://` here), then the credential (none
+/// for an empty user name; defined in `auth_source`, else the connection's database, else
+/// `admin`), the replica set, the application name, `target.timeout` as the connect and
+/// server selection limits, and TLS by [`effective_tls`] (verified TLS trusts only
+/// `ca_file`, the driver's built-in roots when `None`). With `proxy`, the driver connects
+/// through that SOCKS5 front to the one server named, never discovering others.
+///
+/// The result holds the password; the driver's `Debug` hides it (and the front's), but it
+/// is never logged anyway.
+pub(crate) async fn client_options(
+    target: &ConnectTarget,
+    proxy: Option<&SocksFront>,
+    ca_file: Option<PathBuf>,
+) -> Result<ClientOptions, DbError> {
+    let Network {
+        host,
+        port,
+        user,
+        database,
+        tls,
+        mongo: params,
+        ..
+    } = Network::of(target)?;
+    if params.srv && target.via.is_some() {
+        return Err(DbError::Connect(tr(Msg::MongoSrvWithSsh).into()));
+    }
+    let secret = target.password.as_ref();
+    let uri = uri::connection_string(host, port, &params, database);
+    let mut o = ClientOptions::parse(uri)
+        .await
+        .map_err(|e| DbError::Connect(redact(&describe(&e), secret)))?;
+    o.credential = if user.is_empty() {
+        None
+    } else {
+        let mechanism = uri::option(&params.options, "authMechanism")
+            .map(|m| AuthMechanism::from_str(&m))
+            .transpose()
+            .map_err(|e| DbError::Connect(describe(&e)))?;
+        let source = params
+            .auth_source
+            .clone()
+            .or_else(|| database.map(str::to_owned))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_AUTH_SOURCE.to_owned());
+        Some(
+            Credential::builder()
+                .username(user.to_owned())
+                .password(secret.map(|s| s.expose().to_owned()))
+                .source(source)
+                .mechanism(mechanism)
+                .build(),
+        )
+    };
+    o.repl_set_name = params.replica_set.clone();
+    o.app_name = Some(APP_NAME.to_owned());
+    o.connect_timeout = Some(target.timeout);
+    o.server_selection_timeout = Some(target.timeout);
+    o.tls = Some(match effective_tls(tls, &params) {
+        TlsChoice::Off => Tls::Disabled,
+        TlsChoice::Insecure => Tls::Enabled(
+            TlsOptions::builder()
+                .allow_invalid_certificates(true)
+                .build(),
+        ),
+        TlsChoice::Full => Tls::Enabled(TlsOptions::builder().ca_file_path(ca_file).build()),
+    });
+    if let Some(front) = proxy {
+        o.socks5_proxy = Some(
+            Socks5Proxy::builder()
+                .host("127.0.0.1")
+                .port(front.addr().port())
+                .authentication((front.username().to_owned(), front.password().to_owned()))
+                .build(),
+        );
+        o.direct_connection = Some(true);
+    }
+    Ok(o)
+}
+
+/// Writes the CA bundle verified TLS trusts and returns its path: the system's root
+/// certificates as PEM, then the text of `tls_ca` (which must hold at least one
+/// certificate), in `dir/mongo-ca-<the first 16 hex digits of the SHA-256 of the
+/// contents>.pem`, owner-only (0600). The file is written to a temporary name and renamed,
+/// so a reader never sees half of it; when a file of that name exists, it is kept as is.
+/// Fails with [`std::io::ErrorKind::InvalidData`] when there is no root at all (no system
+/// roots and no `tls_ca`) or `tls_ca` holds no certificate. Blocking I/O.
+pub(crate) fn ca_bundle(dir: &Path, tls_ca: Option<&Path>) -> std::io::Result<PathBuf> {
+    let invalid = |msg: String| std::io::Error::new(std::io::ErrorKind::InvalidData, msg);
+    let mut pem = String::new();
+    for cert in rustls_native_certs::load_native_certs().certs {
+        pem.push_str(&der_to_pem(cert.as_ref()));
+    }
+    if let Some(path) = tls_ca {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+        if !has_certificate(&text) {
+            return Err(invalid(format!(
+                "{}: no PEM certificate in the file",
+                path.display()
+            )));
+        }
+        pem.push_str(&text);
+    }
+    if pem.is_empty() {
+        return Err(invalid(
+            "no root certificates: the system has none and the connection gives no CA file".into(),
+        ));
+    }
+    let digest = ring::digest::digest(&ring::digest::SHA256, pem.as_bytes());
+    let hex: String = digest.as_ref()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let name = format!("mongo-ca-{hex}.pem");
+    let path = dir.join(&name);
+    if path.exists() {
+        return Ok(path);
+    }
+    // A name of this process and call: two connects writing the same bundle at once each
+    // write their own file, and the second rename replaces the first with the same bytes.
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    let tmp = dir.join(format!(
+        "{name}.{}-{}.tmp",
+        std::process::id(),
+        WRITES.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = write_private(&tmp, pem.as_bytes()).and_then(|()| std::fs::rename(&tmp, &path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written.map(|()| path)
+}
+
+/// Whether `text` holds at least one PEM certificate.
+fn has_certificate(text: &str) -> bool {
+    use rustls::pki_types::{pem::PemObject, CertificateDer};
+    CertificateDer::pem_slice_iter(text.as_bytes()).any(|c| c.is_ok())
+}
+
+/// A DER certificate as PEM (64 base64 characters a line).
+fn der_to_pem(der: &[u8]) -> String {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+    let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
+    for line in b64.as_bytes().chunks(64) {
+        // Base64 is ASCII.
+        out.push_str(std::str::from_utf8(line).unwrap_or_default());
+        out.push('\n');
+    }
+    out.push_str("-----END CERTIFICATE-----\n");
+    out
+}
+
+/// Creates `path` (which must not exist) owner-only and writes `bytes` to it.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::connections::{
+        ConnectionConfig, ConnectionParams, MongoParams, PasswordMode, TlsMode, TxDefault,
+    };
+    use crate::db::types::DriverKind;
+    use crate::i18n::{tr, Msg};
+    use crate::secrets::Secret;
+    use crate::ssh::tunnel::paths_only_lease;
+    use mongodb::options::{AuthMechanism, ServerAddress, Tls};
+    use std::time::Duration;
+
+    /// A connection to `db:27017`, database `loja`.
+    fn target(user: &str, tls: TlsMode, mongo: MongoParams) -> ConnectTarget {
+        ConnectTarget {
+            config: ConnectionConfig {
+                id: "m".into(),
+                name: "m".into(),
+                group: None,
+                kind: DriverKind::Mongodb,
+                production: false,
+                transactions: TxDefault::Default,
+                ai_notice_accepted: false,
+                params: ConnectionParams::Network {
+                    host: "db".into(),
+                    port: 27017,
+                    user: user.into(),
+                    database: Some("loja".into()),
+                    password: PasswordMode::Keyring,
+                    tls,
+                    tls_ca: None,
+                    ssh: None,
+                    docker: None,
+                    mongo: Some(mongo),
+                },
+            },
+            database: None,
+            password: Some(Secret::new("user-pw-7d1c".into())),
+            timeout: Duration::from_secs(7),
+            via: None,
+            read_only: false,
+            agent: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn options_follow_the_connection() {
+        let o = client_options(
+            &target(
+                "app",
+                TlsMode::VerifyFull,
+                MongoParams {
+                    auth_source: Some("admin".into()),
+                    replica_set: Some("rs0".into()),
+                    ..Default::default()
+                },
+            ),
+            None,
+            Some("/x/ca.pem".into()),
+        )
+        .await
+        .unwrap();
+        let cred = o.credential.as_ref().unwrap();
+        assert_eq!(
+            (cred.username.as_deref(), cred.source.as_deref()),
+            (Some("app"), Some("admin"))
+        );
+        assert_eq!(cred.password.as_deref(), Some("user-pw-7d1c"));
+        assert_eq!(o.repl_set_name.as_deref(), Some("rs0"));
+        assert_eq!(o.app_name.as_deref(), Some("DatabaseTUI"));
+        assert_eq!(
+            (o.connect_timeout, o.server_selection_timeout),
+            (Some(Duration::from_secs(7)), Some(Duration::from_secs(7)))
+        );
+        assert_eq!(
+            o.hosts,
+            [ServerAddress::Tcp {
+                host: "db".into(),
+                port: Some(27017)
+            }]
+        );
+        assert!(o.socks5_proxy.is_none() && o.direct_connection.is_none());
+        let Some(Tls::Enabled(t)) = &o.tls else {
+            panic!("{:?}", o.tls)
+        };
+        assert_eq!(
+            (t.ca_file_path.as_deref(), t.allow_invalid_certificates),
+            (Some(Path::new("/x/ca.pem")), None)
+        );
+        let o = client_options(
+            &target(
+                "app",
+                TlsMode::Prefer,
+                MongoParams {
+                    options: "authMechanism=SCRAM-SHA-256&w=1".into(),
+                    ..Default::default()
+                },
+            ),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let cred = o.credential.as_ref().unwrap();
+        assert_eq!(
+            (cred.source.as_deref(), cred.mechanism.clone()),
+            (Some("loja"), Some(AuthMechanism::ScramSha256))
+        );
+        let o = client_options(
+            &target("", TlsMode::Prefer, MongoParams::default()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(o.credential.is_none());
+        assert!(matches!(o.tls, None | Some(Tls::Disabled)));
+        let o = client_options(
+            &target("a", TlsMode::Require, MongoParams::default()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(&o.tls, Some(Tls::Enabled(t)) if t.allow_invalid_certificates == Some(true))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_ssh_proxy_and_srv() {
+        let dir = tempfile::tempdir().unwrap();
+        let lease = paths_only_lease(dir.path(), 27017);
+        let front = SocksFront::start(lease.clone(), "db", 27017).await.unwrap();
+        let mut t = target("app", TlsMode::VerifyFull, MongoParams::default());
+        t.via = Some(lease.clone());
+        let o = client_options(&t, Some(&front), Some("/x/ca.pem".into()))
+            .await
+            .unwrap();
+        // The driver talks to the front, with its credentials, and to that one server only.
+        let proxy = o.socks5_proxy.as_ref().unwrap();
+        assert_eq!(
+            (proxy.host.as_str(), proxy.port),
+            ("127.0.0.1", Some(front.addr().port()))
+        );
+        assert_eq!(
+            proxy.authentication,
+            Some((front.username().to_owned(), front.password().to_owned()))
+        );
+        assert_eq!(o.direct_connection, Some(true));
+        // The server's address (and so the certificate's name) stays the database's host.
+        assert_eq!(
+            o.hosts,
+            [ServerAddress::Tcp {
+                host: "db".into(),
+                port: Some(27017)
+            }]
+        );
+        assert!(matches!(&o.tls, Some(Tls::Enabled(_))));
+        // Neither password shows when the options are formatted.
+        let shown = format!("{o:?}");
+        assert!(!shown.contains("user-pw-7d1c"), "{shown}");
+        assert!(!shown.contains(front.password()), "{shown}");
+        // SRV resolves to hosts the tunnel does not reach.
+        let mut t = target(
+            "app",
+            TlsMode::VerifyFull,
+            MongoParams {
+                srv: true,
+                ..Default::default()
+            },
+        );
+        t.via = Some(lease);
+        assert_eq!(
+            client_options(&t, Some(&front), None).await.unwrap_err(),
+            DbError::Connect(tr(Msg::MongoSrvWithSsh).into())
+        );
+    }
+
+    #[test]
+    fn ca_bundle_adds_the_connection_ca_to_the_system_roots() {
+        if rustls_native_certs::load_native_certs().certs.is_empty() {
+            eprintln!(
+                "skipped: this machine has no system root certificates, which the bundle starts \
+                 from"
+            );
+            return;
+        }
+        let ca_pem = include_str!("../../../tests/fixtures/tls/ca.pem");
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("mine.pem");
+        std::fs::write(&ca, ca_pem).unwrap();
+        let a = ca_bundle(dir.path(), Some(&ca)).unwrap();
+        let name = a.file_name().unwrap().to_str().unwrap();
+        assert!(
+            name.len() == "mongo-ca-.pem".len() + 16
+                && name.starts_with("mongo-ca-")
+                && name.ends_with(".pem"),
+            "{name}"
+        );
+        let text = std::fs::read_to_string(&a).unwrap();
+        assert!(text.ends_with(ca_pem));
+        assert!(text.matches("BEGIN CERTIFICATE").count() >= 2);
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&a).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // Same contents, same file, not written again.
+        let written = std::fs::metadata(&a).unwrap().modified().unwrap();
+        assert_eq!(ca_bundle(dir.path(), Some(&ca)).unwrap(), a);
+        assert_eq!(std::fs::metadata(&a).unwrap().modified().unwrap(), written);
+        assert_ne!(ca_bundle(dir.path(), None).unwrap(), a);
+        // No temporary file is left behind.
+        assert!(std::fs::read_dir(dir.path()).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".tmp")));
+        // A `tls_ca` without a certificate is an error, not a bundle that trusts nothing new.
+        let junk = dir.path().join("junk.pem");
+        std::fs::write(&junk, "not a certificate").unwrap();
+        let e = ca_bundle(dir.path(), Some(&junk)).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+        assert!(e.to_string().contains("junk.pem"), "{e}");
+    }
+}

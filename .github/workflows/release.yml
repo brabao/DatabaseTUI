@@ -129,6 +129,9 @@ jobs:
           echo "CC_$(echo "$TARGET" | tr '-' '_')=musl-gcc" >> "$GITHUB_ENV"
       - name: Build
         run: cargo build --release --locked --target "$TARGET"
+      # No aws-lc, no OpenSSL in what this target links (rustls with ring only).
+      - name: TLS dependencies
+        run: scripts/check-tls-deps.sh --target "$TARGET"
       - name: Smoke test
         run: |
           bin="target/$TARGET/release/databasetui"

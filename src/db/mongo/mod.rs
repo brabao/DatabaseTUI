@@ -4,10 +4,13 @@
 //! JSON; [`barrier`] classifies operations; [`backend`] is the trait the engine and the
 //! session use for all I/O; [`engine`] is the embedded JavaScript engine that runs a
 //! session's statements; [`session`] is the [`Session`] over it, which
-//! [`MongoDriver`] opens. The official driver behind the backend follows.
+//! [`MongoDriver`] opens. The official driver is the production backend: `client` wraps it
+//! and `connect` builds its options (TLS, credentials, the SSH tunnel's SOCKS5 front).
 
 pub mod backend;
 pub mod barrier;
+mod client;
+mod connect;
 pub mod convert;
 pub mod engine;
 pub mod session;
@@ -24,14 +27,13 @@ use crate::db::{ConnectTarget, DbError, Driver, Session};
 /// The MongoDB driver: opens a [`MongoSession`] over a [`MongoBackend`].
 #[derive(Default)]
 pub struct MongoDriver {
-    /// The backend every session uses; `None` is the official driver, which arrives later
-    /// in stage 2a (connecting fails until then).
+    /// The backend every session uses; `None` connects each session with the official
+    /// driver.
     backend: Option<Arc<dyn MongoBackend>>,
 }
 
 impl MongoDriver {
-    /// The driver over the official MongoDB client. Until it arrives, `connect` fails with
-    /// [`DbError::Unsupported`].
+    /// The driver over the official MongoDB client: each session gets its own client.
     pub fn new() -> MongoDriver {
         MongoDriver::default()
     }
@@ -51,14 +53,16 @@ impl Driver for MongoDriver {
     }
 
     async fn connect(&self, target: &ConnectTarget) -> Result<Box<dyn Session>, DbError> {
-        let Some(backend) = &self.backend else {
-            return Err(DbError::Unsupported("the MongoDB driver"));
+        let (backend, front): (Arc<dyn MongoBackend>, _) = match &self.backend {
+            Some(backend) => (backend.clone(), None),
+            None => {
+                let (backend, front) = connect::open(target).await?;
+                (Arc::new(backend), front)
+            }
         };
         let version = backend.server_version().await?;
-        Ok(Box::new(MongoSession::new(
-            backend.clone(),
-            target,
-            version,
-        )))
+        Ok(Box::new(
+            MongoSession::new(backend, target, version).with_front(front),
+        ))
     }
 }

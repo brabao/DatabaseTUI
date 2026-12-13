@@ -59,6 +59,7 @@ use crate::db::{CancelHandle, ConnectTarget, DbError, Session};
 use crate::i18n::{tr, trf, Msg};
 use crate::mongo::{parse, ShellCommand};
 use crate::plan::RawPlan;
+use crate::ssh::tunnel::socks::SocksFront;
 
 /// The most documents (or values) in one batch sent to the worker.
 const BATCH: usize = 100;
@@ -94,6 +95,9 @@ pub struct MongoSession {
     engine: Option<Engine>,
     /// The engine was given up: the next statement says the context is gone.
     context_lost: bool,
+    /// The SOCKS5 front the client reaches the server through over an SSH tunnel; it
+    /// stops (closing those connections) when the session is dropped.
+    _front: Option<SocksFront>,
 }
 
 impl MongoSession {
@@ -129,7 +133,15 @@ impl MongoSession {
             interrupter: Arc::default(),
             engine: None,
             context_lost: false,
+            _front: None,
         }
+    }
+
+    /// The session keeping `front`, the SOCKS5 front its client goes through, open for as
+    /// long as it lives.
+    pub(crate) fn with_front(mut self, front: Option<SocksFront>) -> MongoSession {
+        self._front = front;
+        self
     }
 
     /// The interrupter cancels go to now.
@@ -370,9 +382,9 @@ impl Session for MongoSession {
             Box::pin(async move {
                 match backend.kill_ops(&comment).await {
                     Ok(_) => Ok(()),
-                    Err(_) => Err(DbError::CancelFailed(
-                        tr(Msg::MongoKillOpDenied).to_string(),
-                    )),
+                    // The server's refusal, already worded by the backend.
+                    Err(e @ DbError::CancelFailed(_)) => Err(e),
+                    Err(e) => Err(DbError::CancelFailed(e.localized())),
                 }
             })
         })
@@ -1034,12 +1046,18 @@ mod tests {
             crate::db::driver_for(DriverKind::Mongodb).unwrap().kind(),
             DriverKind::Mongodb
         );
-        // A host with no fake goes to the official driver, which arrives later.
-        let (cfg, ctx) = (config("localhost"), ctx());
-        let opened = open_session(&cfg, None, &ctx, Duration::from_secs(10), false).await;
-        assert!(matches!(
-            opened,
-            Err(DbError::Unsupported("the MongoDB driver"))
-        ));
+        // A host with no fake goes to the official driver: here, to a port nothing listens on.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut cfg = config("127.0.0.1");
+        if let ConnectionParams::Network { port, .. } = &mut cfg.params {
+            *port = closed.local_addr().unwrap().port();
+        }
+        drop(closed);
+        let opened = open_session(&cfg, None, &ctx(), Duration::from_millis(500), false).await;
+        assert!(
+            matches!(opened, Err(DbError::Connect(_) | DbError::Timeout)),
+            "{:?}",
+            opened.err()
+        );
     }
 }

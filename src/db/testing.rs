@@ -1553,8 +1553,9 @@ impl MongoBackend for FakeDocsBackend {
     async fn kill_ops(&self, comment: &str) -> Result<usize, DbError> {
         lock(&self.0.log).killed.push(comment.to_owned());
         if self.0.spec.deny_kill_ops {
-            return Err(fake_query(
-                "not authorized on admin to execute command { killOp: 1 }",
+            // How a backend reports the server's refusal (see `MongoBackend::kill_ops`).
+            return Err(DbError::CancelFailed(
+                crate::i18n::tr(crate::i18n::Msg::MongoKillOpDenied).to_owned(),
             ));
         }
         Ok(0)

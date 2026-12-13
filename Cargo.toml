@@ -102,6 +102,14 @@ rustls-native-certs = "0.8"
 # MongoDB values and Extended JSON (`serde` + `serde_json-1` give `Bson::into_relaxed_extjson`, used
 # for one-key leaves only: db::mongo::convert writes documents itself to keep key order).
 bson = { version = "3.1", features = ["serde", "serde_json-1"] }
+# The official MongoDB driver. Pinned to 3.10.x: its `rustls-tls` uses the ring provider
+# (3.11 hard-codes aws-lc and needs Rust 1.94.1); system roots go in through `tlsCAFile`
+# (db::mongo::connect). No default features: no bson 2, no OpenSSL. `compat-3-3-0` is
+# required by the crate.
+mongodb = { version = "~3.10.2", default-features = false, features = ["rustls-tls", "dns-resolver", "socks5-proxy", "compat-3-3-0", "bson-3"] }
+# mongodb 3.10.2 asks for `^3.10.2` of its macros, which resolves to 3.11.0
+# (rust-version 1.94.1); keep it on the driver's line.
+mongodb-internal-macros = "~3.10.2"
 # The embedded JavaScript engine of MongoDB connections (QuickJS-ng). No `macro`: the
 # shell API is a JS prelude over plain host functions. Never `rust-alloc` or
 # `allocator`: they turn the memory limit off.

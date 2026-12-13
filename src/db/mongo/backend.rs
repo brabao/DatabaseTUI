@@ -117,7 +117,10 @@ pub trait MongoBackend: Send + Sync {
     ) -> Result<Vec<Document>, DbError>;
     /// Runs a command; `cmd` already holds `comment` (the caller adds it when absent).
     async fn run_command(&self, db: &str, cmd: Document) -> Result<Document, DbError>;
-    /// Kills the server operations whose comment is `comment`; how many there were.
+    /// Kills the server operations whose comment is `comment`; how many there were. The
+    /// server's refusal (no permission for `killOp`) is [`DbError::CancelFailed`] with
+    /// [`Msg::MongoKillOpDenied`](crate::i18n::Msg::MongoKillOpDenied); any other failure
+    /// keeps its own error.
     async fn kill_ops(&self, comment: &str) -> Result<usize, DbError>;
 }
 
