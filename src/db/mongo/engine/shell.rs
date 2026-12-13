@@ -4,8 +4,9 @@
 //!
 //! **The barrier.** [`Shared::call`] converts the arguments to BSON once, classifies the
 //! operation from that BSON ([`class_of`]) and asks the [`Policy`] before any I/O; a refusal
-//! is kept and thrown as an uncatchable exception (see the engine's module documentation),
-//! so the statement ends with it whatever JavaScript does. The I/O then uses the same BSON:
+//! is kept and thrown as an uncatchable exception (see the engine's module documentation):
+//! whatever JavaScript does, no I/O follows it and it is the statement's result. The I/O
+//! then uses the same BSON:
 //! a getter that answers differently on a second read never gets one. The operation's name
 //! comes from JavaScript but only picks which [`Op`] to build: an unknown name, or a
 //! collection method without a collection, is administrative (refused); the backend has no
@@ -14,10 +15,14 @@
 //! session's operation comment in place of any the user gave.
 //!
 //! **Cursors.** `find` and `aggregate` only classify: their request goes to a table here and
-//! JavaScript gets its id. The cursor methods change the request until the first read, which
-//! opens it on the server; what was read and not consumed stays here as well. Changing the
-//! JavaScript object never changes what the barrier classified, and a forged id only
-//! reaches another read cursor of this session.
+//! JavaScript gets a cursor object made by the prelude around its id, which closes the
+//! cursor once nothing refers to it. The cursor methods change the request until the first
+//! read, which opens it on the server; what was read and not consumed stays here as well.
+//! Changing the JavaScript object never changes what the barrier classified, and a forged
+//! id only reaches another read cursor of this session. The table is bounded, outside the
+//! engine's heap limit: [`MAX_CURSORS`] cursors and about [`CURSOR_BYTES`] of requests and
+//! buffered documents (past either a new cursor or a read is a catchable error), and one
+//! read buffers at most [`READ_MAX`] documents and about [`READ_BYTES`].
 //!
 //! Backend calls run on the session's runtime with `Handle::block_on`, raced against the
 //! interrupter. A server error ([`DbError::Query`]) is an ordinary, catchable `Error`; a cancel
@@ -44,6 +49,20 @@ const CURSOR_KEY: &str = "__cursor";
 /// The documents one read asks the server for when the cursor sets no `batchSize`.
 const READ_BATCH: usize = 100;
 
+/// The most documents one read buffers, whatever `batchSize` says.
+const READ_MAX: usize = 1000;
+
+/// About the most bytes (of BSON) one read buffers: it stops at the first document that
+/// reaches it, and asks for no more documents than that many of the average size seen fit.
+const READ_BYTES: usize = 16 << 20;
+
+/// The most cursors an engine holds (made and not yet closed); one more is an error.
+const MAX_CURSORS: usize = 1000;
+
+/// About the most bytes (of BSON) the cursors hold, in requests and buffered documents; a
+/// new cursor or a read past it is an error.
+const CURSOR_BYTES: usize = 64 << 20;
+
 /// The most arguments `__dbtui.call` converts: no shell method takes more than three.
 const MAX_ARGS: usize = 8;
 
@@ -65,19 +84,51 @@ const CURSOR_OPS: [&str; 14] = [
     "toArray",
 ];
 
-/// The cursors of an engine, by id.
+/// The cursors of an engine, by id, and the bytes they hold.
 #[derive(Default)]
 pub(super) struct Cursors {
     last_id: u64,
     entries: HashMap<u64, Cursor>,
+    bytes: usize,
+}
+
+impl Cursors {
+    fn insert(&mut self, id: u64, entry: Cursor) {
+        self.bytes += entry.bytes();
+        self.entries.insert(id, entry);
+    }
+
+    fn remove(&mut self, id: u64) -> Option<Cursor> {
+        let entry = self.entries.remove(&id)?;
+        self.bytes -= entry.bytes();
+        Some(entry)
+    }
+
+    /// Takes up to `max` buffered documents of cursor `id`.
+    fn take(&mut self, id: u64, max: usize) -> Vec<Document> {
+        let Some(entry) = self.entries.get_mut(&id) else {
+            return Vec::new();
+        };
+        let n = max.min(entry.buffered.len());
+        let mut out = Vec::with_capacity(n);
+        for (doc, size) in entry.buffered.drain(..n) {
+            entry.buffered_bytes -= size;
+            self.bytes -= size;
+            out.push(doc);
+        }
+        out
+    }
 }
 
 /// One cursor: the request the barrier classified (changed by the cursor methods until the
-/// first read), where it stands on the server, and what was read and not consumed.
-struct Cursor {
+/// first read), where it stands on the server, and what was read and not consumed (each
+/// document with its size).
+pub(super) struct Cursor {
     request: CursorRequest,
+    request_bytes: usize,
     stream: Stream,
-    buffered: VecDeque<Document>,
+    buffered: VecDeque<(Document, usize)>,
+    buffered_bytes: usize,
 }
 
 enum Stream {
@@ -87,13 +138,58 @@ enum Stream {
 }
 
 impl Cursor {
-    /// The documents one read asks the server for.
+    /// The documents one read asks the server for: the cursor's `batchSize`, at most
+    /// [`READ_MAX`].
     fn batch_size(&self) -> usize {
         let set = match &self.request {
             CursorRequest::Find { spec, .. } => spec.batch_size,
             CursorRequest::Aggregate { batch_size, .. } => *batch_size,
         };
-        set.filter(|n| *n > 0).map_or(READ_BATCH, |n| n as usize)
+        set.filter(|n| *n > 0)
+            .map_or(READ_BATCH, |n| n as usize)
+            .min(READ_MAX)
+    }
+
+    /// What the cursor holds, in bytes of BSON (about).
+    fn bytes(&self) -> usize {
+        self.request_bytes + self.buffered_bytes
+    }
+}
+
+/// About the size of a request in bytes of BSON.
+fn request_size(request: &CursorRequest) -> usize {
+    match request {
+        CursorRequest::Find { spec, .. } => {
+            let docs = [&spec.sort, &spec.projection];
+            doc_size(&spec.filter)
+                + docs.into_iter().flatten().map(doc_size).sum::<usize>()
+                + spec.hint.as_ref().map_or(0, bson_size)
+        }
+        CursorRequest::Aggregate { pipeline, hint, .. } => {
+            pipeline.iter().map(doc_size).sum::<usize>() + hint.as_ref().map_or(0, bson_size)
+        }
+    }
+}
+
+/// About the size of a document in bytes of BSON (its encoding, give or take the fixed
+/// parts of the rarer types).
+fn doc_size(d: &Document) -> usize {
+    5 + d
+        .iter()
+        .map(|(k, v)| 2 + k.len() + bson_size(v))
+        .sum::<usize>()
+}
+
+/// About the size of a value in bytes of BSON (see [`doc_size`]).
+fn bson_size(b: &Bson) -> usize {
+    match b {
+        Bson::Document(d) => doc_size(d),
+        Bson::Array(items) => 5 + items.iter().map(|v| 8 + bson_size(v)).sum::<usize>(),
+        Bson::String(s) | Bson::Symbol(s) | Bson::JavaScriptCode(s) => 5 + s.len(),
+        Bson::Binary(bin) => 5 + bin.bytes.len(),
+        Bson::RegularExpression(r) => 2 + r.pattern.as_str().len() + r.options.as_str().len(),
+        Bson::JavaScriptCodeWithScope(c) => 9 + c.code.len() + doc_size(&c.scope),
+        _ => 16,
     }
 }
 
@@ -557,20 +653,20 @@ impl Shared {
         match method {
             Find => {
                 let spec = find_spec().map_err(bad)?;
-                Ok(self.new_cursor(
+                self.new_cursor(
                     ctx,
                     CursorRequest::Find {
                         db: db.to_string(),
                         coll: coll_name.to_string(),
                         spec,
                     },
-                ))
+                )
             }
             Aggregate | DbAggregate => {
                 if !shape.whole_list {
                     return Err(bad(trf(Msg::MongoArgPipeline, &[("op", &args.op)])));
                 }
-                Ok(self.new_cursor(
+                self.new_cursor(
                     ctx,
                     CursorRequest::Aggregate {
                         db: db.to_string(),
@@ -580,7 +676,7 @@ impl Shared {
                         max_time_ms: None,
                         hint: None,
                     },
-                ))
+                )
             }
             FindOne => {
                 let spec = FindSpec {
@@ -681,23 +777,42 @@ impl Shared {
         }
     }
 
-    /// Adds an unopened cursor; its id, for the prelude to wrap.
-    fn new_cursor<'js>(&self, ctx: &Ctx<'js>, request: CursorRequest) -> Value<'js> {
-        let id = {
-            let mut cursors = self.cursors.borrow_mut();
-            cursors.last_id += 1;
-            let id = cursors.last_id;
-            cursors.entries.insert(
-                id,
-                Cursor {
-                    request,
-                    stream: Stream::Unopened,
-                    buffered: VecDeque::new(),
-                },
-            );
-            id
+    /// Adds an unopened cursor and gives the prelude's cursor object around its id (which
+    /// closes it once nothing refers to it). Past [`MAX_CURSORS`] or [`CURSOR_BYTES`], a
+    /// catchable error.
+    fn new_cursor<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        request: CursorRequest,
+    ) -> rquickjs::Result<Value<'js>> {
+        let find = matches!(request, CursorRequest::Find { .. });
+        let entry = Cursor {
+            request_bytes: request_size(&request),
+            request,
+            stream: Stream::Unopened,
+            buffered: VecDeque::new(),
+            buffered_bytes: 0,
         };
-        number(ctx, id)
+        let added = {
+            let mut cursors = self.cursors.borrow_mut();
+            if cursors.entries.len() >= MAX_CURSORS {
+                Err(trf(Msg::MongoTooManyCursors, &[("n", &MAX_CURSORS)]))
+            } else if cursors.bytes + entry.bytes() > CURSOR_BYTES {
+                Err(cursor_memory())
+            } else {
+                cursors.last_id += 1;
+                let id = cursors.last_id;
+                cursors.insert(id, entry);
+                Ok(id)
+            }
+        };
+        let id = added.map_err(|message| throw_error(ctx, false, &message))?;
+        let wrapped =
+            shell_fn(ctx, "cursor").and_then(|wrap| wrap.call::<_, Value>((number(ctx, id), find)));
+        if wrapped.is_err() {
+            drop(self.cursors.borrow_mut().remove(id));
+        }
+        wrapped
     }
 
     /// `__dbtui.cursor(id, method, args)`: a cursor method.
@@ -706,7 +821,6 @@ impl Shared {
         ctx: &Ctx<'js>,
         args: &[Value<'js>],
     ) -> rquickjs::Result<Value<'js>> {
-        self.rethrow_kept(ctx)?;
         let id = args.first().and_then(cursor_id);
         let method = match args.get(1).and_then(Value::as_string) {
             Some(s) => s.to_string()?,
@@ -719,6 +833,20 @@ impl Shared {
             }
         };
         let undefined = Value::new_undefined(ctx.clone());
+        // Closing does no read and works even after a refusal (the job of a cursor nothing
+        // refers to may run then). Dropping the stream closes it on the server: at once,
+        // or after a refusal once the statement is over.
+        if method == "close" {
+            let closed = id.and_then(|id| self.cursors.borrow_mut().remove(id));
+            match closed {
+                Some(closed) if self.kept.borrow().is_some() => {
+                    self.closing.borrow_mut().push(closed)
+                }
+                other => drop(other),
+            }
+            return Ok(undefined);
+        }
+        self.rethrow_kept(ctx)?;
         match method.as_str() {
             "sort" | "limit" | "skip" | "project" | "projection" | "hint" | "maxTimeMS"
             | "batchSize" => {
@@ -745,12 +873,6 @@ impl Shared {
             }
             "toArray" => self.to_array(ctx, id),
             "count" => self.count(ctx, id),
-            "close" => {
-                let closed = id.and_then(|id| self.cursors.borrow_mut().entries.remove(&id));
-                // Dropping the stream closes it on the server; no JavaScript runs.
-                drop(closed);
-                Ok(undefined)
-            }
             _ => Err(self.no_method(ctx, "cursor", &method, &CURSOR_OPS)),
         }
     }
@@ -812,46 +934,67 @@ impl Shared {
         let Some(id) = id else { return Ok(false) };
         // Out of the table while it reads: no borrow is held over the I/O and the error it
         // may throw.
-        let Some(mut entry) = self.cursors.borrow_mut().entries.remove(&id) else {
+        let Some(mut entry) = self.cursors.borrow_mut().remove(id) else {
             return Ok(false);
         };
-        let read = self.read_batch(ctx, &mut entry);
+        let others = self.cursors.borrow().bytes;
+        let read = self.read_batch(ctx, &mut entry, others);
         let any = !entry.buffered.is_empty();
-        self.cursors.borrow_mut().entries.insert(id, entry);
+        self.cursors.borrow_mut().insert(id, entry);
         read.map(|()| any)
     }
 
-    /// Reads the next batch of `entry` into its buffer when the buffer is empty.
-    fn read_batch(&self, ctx: &Ctx<'_>, entry: &mut Cursor) -> rquickjs::Result<()> {
-        if !entry.buffered.is_empty() {
+    /// Reads the next batch of `entry` into its buffer when the buffer is empty: up to its
+    /// batch size ([`Cursor::batch_size`]), about [`READ_BYTES`] at most, and no more than
+    /// [`CURSOR_BYTES`] leaves room for besides what the `others` hold (a read with no room
+    /// left is an error).
+    fn read_batch(&self, ctx: &Ctx<'_>, entry: &mut Cursor, others: usize) -> rquickjs::Result<()> {
+        if !entry.buffered.is_empty() || matches!(entry.stream, Stream::Exhausted) {
             return Ok(());
         }
+        let room = CURSOR_BYTES.saturating_sub(others + entry.bytes());
+        if room == 0 {
+            return Err(throw_error(ctx, false, &cursor_memory()));
+        }
+        let budget = room.min(READ_BYTES);
         if let Stream::Unopened = entry.stream {
             // The barrier classified the request when `find`/`aggregate` made it.
             let comment = self.comment();
             let opened = self.io(ctx, self.backend.open_cursor(&entry.request, &comment))?;
             entry.stream = Stream::Open(opened);
         }
-        let batch = entry.batch_size();
-        if let Stream::Open(stream) = &mut entry.stream {
-            let docs = self.io(ctx, stream.next_batch(batch))?;
+        let want = entry.batch_size();
+        let (mut got, mut bytes) = (0, 0);
+        while got < want && bytes < budget {
+            let Stream::Open(stream) = &mut entry.stream else {
+                break;
+            };
+            // One document first, then as many as fit what is left at the average size.
+            let step = match bytes.checked_div(got) {
+                Some(average) => ((budget - bytes) / average.max(1)).clamp(1, want - got),
+                None => 1,
+            };
+            let docs = self.io(ctx, stream.next_batch(step))?;
             if docs.is_empty() {
                 // Dropping the stream closes it.
                 entry.stream = Stream::Exhausted;
+                break;
             }
-            entry.buffered.extend(docs);
+            got += docs.len();
+            for doc in docs {
+                let size = doc_size(&doc);
+                bytes += size;
+                entry.buffered_bytes += size;
+                entry.buffered.push_back((doc, size));
+            }
         }
         Ok(())
     }
 
     /// Takes up to `max` buffered documents.
     fn take(&self, id: Option<u64>, max: usize) -> Vec<Document> {
-        let mut cursors = self.cursors.borrow_mut();
-        match id.and_then(|id| cursors.entries.get_mut(&id)) {
-            Some(entry) => {
-                let n = max.min(entry.buffered.len());
-                entry.buffered.drain(..n).collect()
-            }
+        match id {
+            Some(id) => self.cursors.borrow_mut().take(id, max),
             None => Vec::new(),
         }
     }
@@ -964,10 +1107,10 @@ impl Shared {
             return Ok(None);
         };
         let mut cursors = self.cursors.borrow_mut();
+        let buffered = cursors.take(id, usize::MAX);
         let Some(entry) = cursors.entries.get_mut(&id) else {
             return Ok(None);
         };
-        let buffered = std::mem::take(&mut entry.buffered).into();
         let source = match std::mem::replace(&mut entry.stream, Stream::Exhausted) {
             Stream::Unopened => CursorSource::Unopened(entry.request.clone()),
             Stream::Open(stream) => CursorSource::Open(stream),
@@ -1003,6 +1146,11 @@ fn throw_error(ctx: &Ctx<'_>, type_error: bool, message: &str) -> rquickjs::Erro
     ctx.throw(error)
 }
 
+/// The message of a cursor past [`CURSOR_BYTES`].
+fn cursor_memory() -> String {
+    trf(Msg::MongoCursorMemory, &[("mb", &(CURSOR_BYTES >> 20))])
+}
+
 /// The localized `{kind}` of the shell messages; the prelude passes `database`,
 /// `collection` or `cursor`.
 fn kind_text(kind: &str) -> &'static str {
@@ -1018,18 +1166,31 @@ pub(super) fn shell_name(v: &Value<'_>) -> rquickjs::Result<Option<String>> {
     if !v.is_object() {
         return Ok(None);
     }
-    let host: Object = v.ctx().globals().get("__dbtui")?;
-    let shell: Object = host.get("shell")?;
-    let name: rquickjs::Function = shell.get("name")?;
-    name.call((v.clone(),))
+    shell_fn(v.ctx(), "name")?.call((v.clone(),))
 }
 
-/// Points the global `db` at database `name` (the start and `use`). A script that made
-/// `db` read-only keeps its own; nothing else can fail here.
-pub(super) fn point_db(ctx: &Ctx<'_>, name: &str) -> rquickjs::Result<()> {
+/// The function `name` of the prelude's frozen `__dbtui.shell` (which user code cannot
+/// replace: `__dbtui` is a non-writable, non-configurable global).
+fn shell_fn<'js>(ctx: &Ctx<'js>, name: &str) -> rquickjs::Result<rquickjs::Function<'js>> {
     let host: Object = ctx.globals().get("__dbtui")?;
     let shell: Object = host.get("shell")?;
-    let database: rquickjs::Function = shell.get("database")?;
-    let db: Value = database.call((name,))?;
-    ctx.globals().set("db", db)
+    shell.get(name)
+}
+
+/// Points the global `db` at database `name` (the start and `use`). The property is
+/// defined, not assigned, so a setter the script put on `globalThis.db` does not run; one
+/// a top-level `var db` made non-configurable gets the new value. Fails only when the
+/// script made `db` read-only and non-configurable.
+pub(super) fn point_db(ctx: &Ctx<'_>, name: &str) -> rquickjs::Result<()> {
+    let db: Value = shell_fn(ctx, "database")?.call((name,))?;
+    let globals = ctx.globals();
+    let whole = Property::from(db.clone())
+        .writable()
+        .enumerable()
+        .configurable();
+    if globals.prop("db", whole).is_ok() {
+        return Ok(());
+    }
+    drop(ctx.catch());
+    globals.prop("db", Property::from(db))
 }

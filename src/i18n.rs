@@ -1009,6 +1009,10 @@ pub enum Msg {
     MongoArgPipeline,
     /// MongoDB shell: `getCollectionInfos` got a filter that is not plain equality.
     MongoInfosFilter,
+    /// MongoDB shell: a new cursor past the most an engine keeps open (`{n}`).
+    MongoTooManyCursors,
+    /// MongoDB shell: the open cursors hold more than `{mb}` MiB in the engine.
+    MongoCursorMemory,
     /// SSH resolution line: the agent is used.
     FormSshAgent,
     /// SSH resolution line: this key is used (`{key}`).
@@ -3006,6 +3010,22 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         }
         (Locale::PtBr, Msg::MongoInfosFilter) => {
             "getCollectionInfos aceita só filtros de igualdade, como {name: \"pedidos\"}."
+        }
+        (Locale::En, Msg::MongoTooManyCursors) => {
+            "Too many open cursors (at most {n}); a cursor nothing refers to any more is \
+             closed after the statement."
+        }
+        (Locale::PtBr, Msg::MongoTooManyCursors) => {
+            "Cursores abertos demais (no máximo {n}); um cursor a que nada mais se refere é \
+             fechado depois da instrução."
+        }
+        (Locale::En, Msg::MongoCursorMemory) => {
+            "The open cursors hold more than {mb} MiB; read them to the end or let go of \
+             the ones you no longer need."
+        }
+        (Locale::PtBr, Msg::MongoCursorMemory) => {
+            "Os cursores abertos guardam mais de {mb} MiB; leia-os até o fim ou solte os \
+             que não usa mais."
         }
         (Locale::En | Locale::PtBr, Msg::FormSshAgent) => "agent",
         (Locale::En, Msg::FormSshKeyNamed) => "key {key}",

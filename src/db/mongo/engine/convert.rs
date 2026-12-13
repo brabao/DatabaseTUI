@@ -847,7 +847,8 @@ fn bson_to_js<'js>(
             }
             let arr = Array::new(ctx.clone())?;
             for (i, item) in items.iter().enumerate() {
-                arr.set(i, bson_to_js(ctx, item, depth + 1, limits, js)?)?;
+                let v = bson_to_js(ctx, item, depth + 1, limits, js)?;
+                arr.as_object().prop(i as u32, field(v))?;
             }
             arr.into_value()
         }
@@ -857,7 +858,8 @@ fn bson_to_js<'js>(
             }
             let obj = Object::new(ctx.clone())?;
             for (k, item) in d {
-                obj.set(k.as_str(), bson_to_js(ctx, item, depth + 1, limits, js)?)?;
+                let v = bson_to_js(ctx, item, depth + 1, limits, js)?;
+                obj.prop(k.as_str(), field(v))?;
             }
             obj.into_value()
         }
@@ -916,6 +918,13 @@ fn bson_to_js<'js>(
         | Bson::JavaScriptCodeWithScope(_)
         | Bson::DbPointer(_) => branded(js, Brand::Other, [("value", string(&canonical(b))?)])?,
     })
+}
+
+/// A field of a document or an element of an array: defined, not assigned, so that a key
+/// `__proto__` is a field like any other and no setter of `Object.prototype` or
+/// `Array.prototype` runs.
+fn field(v: Value<'_>) -> Property<Value<'_>> {
+    Property::from(v).writable().enumerable().configurable()
 }
 
 /// The content of an `"other"` brand: canonical Extended JSON, which keeps every type (the

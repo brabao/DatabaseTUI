@@ -41,7 +41,8 @@
   const hasOwn = Object.prototype.hasOwnProperty;
   // QuickJS-ng calls `Error.prepareStackTrace` and reads `Error.stackTraceLimit` (its
   // V8-style hooks) whenever it makes an error, the uncatchable one of a refusal included.
-  // Fixed here, making an error runs no user code: nothing runs after a refusal.
+  // Fixed here, making an error runs no user code: the refusal itself runs none (what may
+  // still run after it is in the engine's module documentation).
   defineProperty(Error, "prepareStackTrace", {
     value: undefined,
     writable: false,
@@ -254,13 +255,12 @@
   const namesOf = (t) => freeze(getOwnPropertyNames(t));
 
   // A method that sends the operation to `__dbtui.call`, which classifies it, refuses it
-  // or runs it; `wrap` makes a cursor of the id `find` and `aggregate` answer.
-  function operation(kind, name, wrap) {
+  // or runs it (`find` and `aggregate` answer a cursor, made below by `cursor`).
+  function operation(kind, name) {
     return function (...args) {
       const rec = receiver(this, kind, name);
       const coll = kind === "collection" ? rec.coll : null;
-      const out = call(name, rec.db, coll, args);
-      return wrap === undefined ? out : wrap(out);
+      return call(name, rec.db, coll, args);
     };
   }
   function operations(t, kind, names) {
@@ -270,7 +270,8 @@
 
   // Cursors: the state (request, what was read) is in Rust, indexed by the id; the object
   // only holds the id, in `__cursor` too, where the conversion of a statement's final
-  // value finds it. A cursor nothing refers to any more is closed.
+  // value finds it. Rust makes every cursor object (`shell.cursor`), so a cursor nothing
+  // refers to any more is closed, whoever asked for it.
   const closer = new NativeFinalizationRegistry((id) => cursorOp(id, "close", []));
   function modifier(name) {
     return function (value) {
@@ -350,9 +351,6 @@
     apply(registerFinalizer, closer, [proxy, id]);
     return proxy;
   }
-  const findCursor = (id) => cursor(id, findCursorMethods, findCursorNames);
-  const aggregateCursor = (id) =>
-    cursor(id, aggregateCursorMethods, aggregateCursorNames);
 
   // Collections. The write methods exist only for the barrier, which refuses them.
   const collectionMethods = table(
@@ -365,8 +363,8 @@
           const rec = receiver(this, "collection", "getFullName");
           return rec.db + "." + rec.coll;
         },
-        find: operation("collection", "find", findCursor),
-        aggregate: operation("collection", "aggregate", aggregateCursor),
+        find: operation("collection", "find"),
+        aggregate: operation("collection", "aggregate"),
       },
       "collection",
       [
@@ -429,7 +427,7 @@
           const coll = NativeString(name);
           return collection(rec.db, coll, rec, coll);
         },
-        aggregate: operation("database", "aggregate", aggregateCursor),
+        aggregate: operation("database", "aggregate"),
       },
       "database",
       [
@@ -457,14 +455,19 @@
     return shellProxy(setPrototypeOf({}, databaseMethods), rec);
   }
 
-  // What the engine calls: the `db` of a database, for the start and for `use`; and the
-  // name a statement that ends with `db` or a collection shows.
+  // What the engine calls: the `db` of a database, for the start and for `use`; the name a
+  // statement that ends with `db` or a collection shows; and the object of a new cursor.
   function name(v) {
     const rec = recordOf(v);
     return rec === undefined || rec.kind === "cursor" ? undefined : rec.label;
   }
+  function newCursor(id, find) {
+    return find
+      ? cursor(id, findCursorMethods, findCursorNames)
+      : cursor(id, aggregateCursorMethods, aggregateCursorNames);
+  }
   defineProperty(host, "shell", {
-    value: freeze({ __proto__: null, database, name }),
+    value: freeze({ __proto__: null, database, name, cursor: newCursor }),
     writable: false,
     enumerable: false,
     configurable: false,

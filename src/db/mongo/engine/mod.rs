@@ -34,9 +34,18 @@
 //! (a refusal of the barrier, a cancel seen during a conversion or a backend call, a lost
 //! connection) keeps the error in the engine and throws an `InternalError`, which
 //! QuickJS-ng makes uncatchable (`catch`, `finally`, `async` functions and promise
-//! reactions skip it); every host function first rethrows a kept error, so not even a job
-//! queued before the refusal reaches the server, the interrupt handler stops whatever still
-//! runs, and a kept error wins over whatever the statement returned.
+//! reactions skip it). A few paths of QuickJS-ng drop it all the same (a `Promise`
+//! executor, the resumption of an async generator, the job of a thenable), and the
+//! uncatchable error of an interrupt too. What holds whatever JavaScript does: no I/O after
+//! a refusal (every host function first rethrows a kept error, but a cursor's `close`,
+//! whose stream is then dropped after the statement) and the statement's result is the
+//! kept error. Plain JavaScript may still run until the next interrupt check or
+//! allocation: the interrupt handler stops the statement while an error is kept, and once
+//! it stops it a second time (the first stop's error was dropped) the engine lowers the
+//! heap limit below what is in use (`Shared::clamp`), so the next allocation fails too. The
+//! limit comes back before the next statement. Code that catches everything in a loop
+//! around one of those paths can still run (past the clamp QuickJS throws `null`); the
+//! session's watchdog is the last resort.
 
 pub mod convert;
 mod shell;
@@ -48,7 +57,7 @@ use std::sync::{mpsc, Arc};
 use bson::{Bson, Document};
 use rquickjs::context::EvalOptions;
 use rquickjs::function::{Opt, Rest};
-use rquickjs::{Coerced, Context, Ctx, Exception, Function, Object, Runtime, Value};
+use rquickjs::{qjs, Coerced, Context, Ctx, Exception, Function, Object, Runtime, Value};
 use tokio::runtime::Handle;
 use tokio::sync::{oneshot, watch};
 
@@ -188,7 +197,10 @@ enum Request {
         generation: u64,
         reply: oneshot::Sender<Evaluated>,
     },
-    SetDatabase(String),
+    SetDatabase {
+        db: String,
+        reply: oneshot::Sender<Result<(), DbError>>,
+    },
 }
 
 /// A session's JavaScript engine: the handle of its thread.
@@ -249,9 +261,19 @@ impl Engine {
         rx.await.unwrap_or_else(|_| lost())
     }
 
-    /// Makes `db` point at another database (`use`).
-    pub fn set_database(&self, db: &str) {
-        let _ = self.requests.send(Request::SetDatabase(db.to_string()));
+    /// Makes `db` point at another database (`use`). Fails when a script made the global
+    /// `db` something that cannot be replaced (a read-only, non-configurable property), or
+    /// the engine stopped ([`DbError::ConnectionLost`]).
+    pub async fn set_database(&self, db: &str) -> Result<(), DbError> {
+        let (reply, rx) = oneshot::channel();
+        let lost = || engine_lost("the JavaScript engine stopped");
+        self.requests
+            .send(Request::SetDatabase {
+                db: db.to_string(),
+                reply,
+            })
+            .map_err(|_| lost())?;
+        rx.await.unwrap_or_else(|_| Err(lost()))
     }
 
     /// A handle that interrupts generation `generation` and every older one.
@@ -319,6 +341,15 @@ struct Shared {
     runtime: Handle,
     /// The cursors `find` and `aggregate` made (plan decision 39).
     cursors: RefCell<Cursors>,
+    /// The QuickJS runtime, for [`Shared::clamp`] (set by [`install`]).
+    rt: Cell<*mut qjs::JSRuntime>,
+    /// How many times the interrupt handler stopped the running statement.
+    stops: Cell<u32>,
+    /// While the heap limit is lowered: the garbage collection threshold to restore.
+    clamped: Cell<Option<qjs::size_t>>,
+    /// Cursors closed while an error was kept: dropped (closed on the server) once the
+    /// statement is over, so that no I/O follows a refusal.
+    closing: RefCell<Vec<shell::Cursor>>,
 }
 
 impl Shared {
@@ -334,6 +365,66 @@ impl Shared {
             tag: cfg.tag.clone(),
             runtime: cfg.runtime.clone(),
             cursors: RefCell::default(),
+            rt: Cell::new(std::ptr::null_mut()),
+            stops: Cell::new(0),
+            clamped: Cell::new(None),
+            closing: RefCell::default(),
+        }
+    }
+
+    /// The interrupt handler: whether to stop the running statement (a cancel, or a kept
+    /// error should code still run after it). Code that runs into a second stop got past
+    /// the first one's uncatchable error (a path of QuickJS-ng dropped it, or a queued job
+    /// runs): the heap limit comes down then ([`Shared::clamp`]), not before, while the
+    /// errors of the first stop and of a refusal are still being made.
+    fn should_stop(&self) -> bool {
+        let stop = self.interrupter.is_interrupted(self.generation.get())
+            || self.kept.try_borrow().map_or(true, |k| k.is_some());
+        if stop {
+            self.stops.set(self.stops.get().saturating_add(1));
+            if self.stops.get() >= 2 {
+                self.clamp();
+            }
+        }
+        stop
+    }
+
+    /// Lowers the heap limit below what is in use, to one byte, and stops the automatic
+    /// garbage collection, so that every allocation fails from now on: the outer frames of
+    /// the paths of QuickJS-ng that drop an uncatchable error (`new Promise`, `.next()`, a
+    /// new job) allocate. Not "what is in use": QuickJS counts the usable size of each
+    /// block and checks the size asked for, so a loop that frees what each turn allocates
+    /// finds room below that limit again (an async generator loop ran forever so). The
+    /// price: QuickJS cannot make the error of a failed allocation (nor of a later
+    /// interrupt) either, and throws `null`, which a `catch` can take; the statement ends at
+    /// the first frame that does not catch it. Only for a statement that is over (a cancel,
+    /// a kept error); [`Shared::unclamp`] undoes it before the next one.
+    fn clamp(&self) {
+        let rt = self.rt.get();
+        if rt.is_null() || self.clamped.get().is_some() {
+            return;
+        }
+        // SAFETY: `rt` is the live runtime of this thread's context (set by `install`; the
+        // runtime outlives every call of the engine); these calls only read and set fields
+        // of it.
+        unsafe {
+            self.clamped.set(Some(qjs::JS_GetGCThreshold(rt)));
+            qjs::JS_SetGCThreshold(rt, qjs::size_t::MAX);
+            // Not 0, which is "no limit".
+            qjs::JS_SetMemoryLimit(rt, 1);
+        }
+    }
+
+    /// Undoes [`Shared::clamp`], collecting what the stopped statement left.
+    fn unclamp(&self, ctx: &Ctx<'_>) {
+        if let Some(threshold) = self.clamped.take() {
+            // SAFETY: as in `clamp`.
+            unsafe {
+                let limit = qjs::size_t::try_from(MEMORY_LIMIT).unwrap_or(qjs::size_t::MAX);
+                qjs::JS_SetMemoryLimit(self.rt.get(), limit);
+                qjs::JS_SetGCThreshold(self.rt.get(), threshold);
+            }
+            ctx.run_gc();
         }
     }
 
@@ -450,12 +541,7 @@ impl Worker {
         runtime.set_memory_limit(MEMORY_LIMIT);
         runtime.set_max_stack_size(STACK_LIMIT);
         let watch = shared.clone();
-        // A cancel stops the statement; so does a kept error, should code still run after
-        // it (a job queued before a refusal).
-        runtime.set_interrupt_handler(Some(Box::new(move || {
-            watch.interrupter.is_interrupted(watch.generation.get())
-                || watch.kept.try_borrow().map_or(true, |k| k.is_some())
-        })));
+        runtime.set_interrupt_handler(Some(Box::new(move || watch.should_stop())));
         let context = Context::full(&runtime).map_err(failed)?;
         context
             .with(|ctx| install(&ctx, &shared, &cfg.database))
@@ -478,22 +564,34 @@ impl Worker {
                     let out = self.eval(&stmt, generation);
                     let _ = reply.send(out);
                 }
-                Request::SetDatabase(db) => self.context.with(|ctx| {
-                    // Only a script that made `db` read-only stops this; it keeps its own.
-                    if point_db(&ctx, &db).is_err() {
-                        drop(ctx.catch());
-                    }
-                }),
+                Request::SetDatabase { db, reply } => {
+                    // Not under the last statement's generation, which a cancel may have
+                    // interrupted: only the engine's drop stops this.
+                    self.shared.generation.set(u64::MAX);
+                    self.shared.stops.set(0);
+                    let out = self
+                        .context
+                        .with(|ctx| point_db(&ctx, &db).map_err(|e| self.error(&ctx, "", e)));
+                    let _ = reply.send(out);
+                }
             }
         }
     }
 
     fn eval(&self, stmt: &str, generation: u64) -> Evaluated {
         self.shared.generation.set(generation);
+        self.shared.stops.set(0);
         *self.shared.kept.borrow_mut() = None;
         *self.shared.log.borrow_mut() = Log::default();
         let src = rewrite_declarations(stmt);
-        let result = self.context.with(|ctx| self.statement(&ctx, stmt, src));
+        let result = self.context.with(|ctx| {
+            let result = self.statement(&ctx, stmt, src);
+            // The next statement has the whole heap again.
+            self.shared.unclamp(&ctx);
+            result
+        });
+        // Cursors closed while an error was kept close now, past the statement.
+        drop(std::mem::take(&mut *self.shared.closing.borrow_mut()));
         // A kept error wins over the statement's own outcome.
         let result = match self.shared.kept.borrow_mut().take() {
             Some(err) => Err(err),
@@ -594,6 +692,10 @@ impl Worker {
 
 /// Defines the host object, runs the prelude and points `db` at `database`.
 fn install<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, database: &str) -> rquickjs::Result<()> {
+    // SAFETY: a live context; its runtime outlives it.
+    shared
+        .rt
+        .set(unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) });
     let host = Object::new(ctx.clone())?;
     let s = shared.clone();
     host.set(
@@ -1003,6 +1105,41 @@ mod tests {
         .unwrap();
         assert_eq!(out.result.err(), Some(DbError::Cancelled));
         assert_eq!(scalar(&e, "2", 2).await, Bson::Int32(2));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancel_dropped_by_quickjs_still_ends_the_statement() {
+        let e = engine("fake://engine-swallowed-cancel", Policy::ReadsOnly);
+        // QuickJS-ng drops the uncatchable interrupt in a `Promise` executor, in the
+        // resumption of an async generator and in the job of a thenable; the outer loop
+        // would start the inner one again forever.
+        for (n, js) in [
+            (1, "for (;;) { new Promise(() => { for (;;) {} }) }"),
+            (
+                2,
+                "for (;;) { (async function* () { for (;;) {} })().next() }",
+            ),
+            (
+                3,
+                "const t = {then() { Promise.resolve(t); for (;;) {} }}; Promise.resolve(t)",
+            ),
+        ] {
+            let stop = e.interrupter();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                stop.interrupt(n)
+            });
+            let out = tokio::time::timeout(Duration::from_secs(10), e.eval(js, n))
+                .await
+                .unwrap_or_else(|_| panic!("{js}: still running"));
+            assert_eq!(out.result.err(), Some(DbError::Cancelled), "{js}");
+            // The context, and the whole heap, are there for the next statement.
+            assert_eq!(
+                scalar(&e, "'x'.repeat(1 << 20).length", 10 + n).await,
+                Bson::Int32(1 << 20),
+                "{js}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1591,7 +1728,7 @@ mod shell_tests {
         assert!(e.eval("db.adminCommand({ping: 1})", 8).await.result.is_ok());
         assert_eq!(server.ops().last().unwrap(), "command admin ping");
         // `use` moves `db`.
-        e.set_database("outro");
+        e.set_database("outro").await.unwrap();
         assert_eq!(scalar(&e, "db.getName()", 9).await, text("outro"));
         // The shell's errors are made without running user code (no setter of a prototype).
         assert_eq!(
@@ -1840,5 +1977,257 @@ mod shell_tests {
             );
         }
         assert!(server.ops().is_empty(), "{:?}", server.ops());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refusal_dropped_by_quickjs_still_ends_the_statement() {
+        let server = pedidos("fake://shell-swallowed-refusal");
+        let e = engine_on("fake://shell-swallowed-refusal", Policy::ReadOnly);
+        // QuickJS-ng drops the uncatchable error of the refusal in a `Promise` executor, in
+        // the resumption of an async generator and in the job of a thenable. Plain
+        // JavaScript may go on there (`ran` is not checked), but the statement's result is
+        // the refusal, no read after it goes out, and the loops end.
+        for js in [
+            "new Promise(() => db.pedidos.insertOne({})); ran = 1",
+            "(async function* () { db.pedidos.insertOne({}) })().next(); ran = 1",
+            "Promise.all([{then() { db.pedidos.insertOne({}) }}]).catch(e => { ran = 1 })",
+            "new Promise(() => db.pedidos.insertOne({})); db.pedidos.find().toArray()",
+            "(async function* () { db.pedidos.insertOne({}) })().next(); \
+             db.pedidos.countDocuments({})",
+            "Promise.all([{then() { db.pedidos.insertOne({}) }}]) \
+             .catch(() => db.pedidos.find().toArray())",
+            "for (;;) { new Promise(() => { db.pedidos.insertOne({}) }) }",
+            "for (;;) { (async function* () { db.pedidos.insertOne({}) })().next() }",
+            "const t = {then() { Promise.resolve(t); db.pedidos.insertOne({}) }}; \
+             Promise.resolve(t)",
+            "for (;;) { new Promise(() => { db.pedidos.insertOne({}) }); db.pedidos.findOne() }",
+        ] {
+            let got = tokio::time::timeout(std::time::Duration::from_secs(10), e.eval(js, 1))
+                .await
+                .unwrap_or_else(|_| panic!("{js}: still running"))
+                .result
+                .err();
+            assert!(
+                matches!(
+                    got,
+                    Some(DbError::OpRefused {
+                        read_only: true,
+                        ..
+                    })
+                ),
+                "{js}: {got:?}"
+            );
+            assert!(server.ops().is_empty(), "{js}: {:?}", server.ops());
+        }
+        // The context, the whole heap and the reads are there for the next statement.
+        assert_eq!(
+            scalar(&e, "'x'.repeat(1 << 20).length", 2).await,
+            Bson::Int32(1 << 20)
+        );
+        assert_eq!(
+            scalar(&e, "db.pedidos.countDocuments({})", 3).await,
+            Bson::Int32(3)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_cursors_in_rust_are_bounded() {
+        let many: Vec<Document> = (0..1500).map(|i| doc! {"_id": i}).collect();
+        let huge: Vec<Document> = (0..40)
+            .map(|i| doc! {"_id": i, "s": "x".repeat(1 << 20)})
+            .collect();
+        let server = register_fake_docs(
+            FakeDocs::new("fake://shell-cursor-caps")
+                .collection("loja", "pedidos", vec![doc! {"_id": 1}])
+                .collection("loja", "many", many)
+                .collection("loja", "huge", huge),
+        );
+        let fresh = || engine_on("fake://shell-cursor-caps", Policy::ReadsOnly);
+        let text = |m: Msg, args: &[(&str, &dyn std::fmt::Display)]| {
+            Bson::String(crate::i18n::trf(m, args))
+        };
+        // At most 1000 cursors, whoever asks for them (the host function directly too); the
+        // error can be caught.
+        let e = fresh();
+        assert_eq!(
+            scalar(
+                &e,
+                "const keep = []; \
+                 try { for (;;) keep.push(__dbtui.call('find', 'loja', 'pedidos', [])) } \
+                 catch (e) { keep.length + ' ' + typeof keep[0].next + ' ' + e.message }",
+                1
+            )
+            .await,
+            Bson::String(format!(
+                "1000 function {}",
+                crate::i18n::trf(Msg::MongoTooManyCursors, &[("n", &1000)])
+            ))
+        );
+        // At most 64 MiB of requests, even of cursors nothing refers to any more (they
+        // close after the statement): 8 filters of 8 MB fit, the 9th does not.
+        let e = fresh();
+        assert_eq!(
+            scalar(
+                &e,
+                "const f = {s: 'x'.repeat(8e6)}; let n = 0; \
+                 try { for (;;) { db.pedidos.find(f); n++ } } catch (e) { e.message }",
+                1
+            )
+            .await,
+            text(Msg::MongoCursorMemory, &[("mb", &64)])
+        );
+        assert_eq!(scalar(&e, "n", 2).await, Bson::Int32(8));
+        // One read buffers at most 1000 documents, whatever `batchSize` says...
+        let e = fresh();
+        match e
+            .eval("const c = db.many.find().batchSize(1e9); c.hasNext(); c", 1)
+            .await
+            .result
+        {
+            Ok(Final::Cursor(PendingCursor {
+                buffered,
+                source: CursorSource::Open(_),
+            })) => assert_eq!(buffered.len(), 1000),
+            other => panic!("{:?}", other.err()),
+        }
+        // ... and about 16 MiB: 16 documents of 1 MiB (the 16th reaches it).
+        match e
+            .eval(
+                "const h = db.huge.find().batchSize(1000); h.hasNext(); h",
+                2,
+            )
+            .await
+            .result
+        {
+            Ok(Final::Cursor(PendingCursor {
+                buffered,
+                source: CursorSource::Open(_),
+            })) => assert_eq!(buffered.len(), 16),
+            other => panic!("{:?}", other.err()),
+        }
+        // A cursor closed after a refusal (by a job queued before it) is closed all the
+        // same, once the statement is over.
+        let e = fresh();
+        let got = e
+            .eval(
+                "const c = db.many.find(); c.hasNext(); \
+                 Promise.resolve().then(() => __dbtui.cursor(c.__cursor, 'close', [])); \
+                 db.many.insertOne({})",
+                1,
+            )
+            .await
+            .result
+            .err();
+        assert!(matches!(got, Some(DbError::OpRefused { .. })), "{got:?}");
+        assert_eq!(
+            server.ops().last().map(String::as_str),
+            Some("close loja.many")
+        );
+        assert_eq!(scalar(&e, "c.hasNext()", 2).await, Bson::Boolean(false));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_getter_is_read_once_and_documents_keep_every_field() {
+        register_fake_docs(FakeDocs::new("fake://shell-fields").collection(
+            "loja",
+            "proto",
+            vec![doc! {"_id": 1, "__proto__": {"x": 1}, "a": [1, 2]}],
+        ));
+        let e = engine_on("fake://shell-fields", Policy::ReadsOnly);
+        // What the barrier classified is what is sent: a getter that answers a read first
+        // and a write later is read once.
+        match e
+            .eval(
+                "let n = 0; const p = [{$match: {}}]; \
+                 Object.defineProperty(p, 1, {enumerable: true, get() { return n++ ? {$out: 'x'} : {$limit: 1} }}); \
+                 db.proto.aggregate(p)",
+                1,
+            )
+            .await
+            .result
+        {
+            Ok(Final::Cursor(PendingCursor {
+                source: CursorSource::Unopened(CursorRequest::Aggregate { pipeline, .. }),
+                ..
+            })) => assert_eq!(pipeline, vec![doc! {"$match": {}}, doc! {"$limit": 1}]),
+            other => panic!("{:?}", other.err()),
+        }
+        assert_eq!(scalar(&e, "n", 2).await, Bson::Int32(1));
+        // A field named `__proto__` is a field, and no setter of a prototype runs.
+        match e
+            .eval(
+                "Object.defineProperty(Object.prototype, 'a', {set(v) { hit = 1 }, configurable: true}); \
+                 Object.defineProperty(Array.prototype, 0, {set(v) { hit = 1 }, configurable: true}); \
+                 const d = db.proto.findOne(); \
+                 delete Object.prototype.a; delete Array.prototype[0]; \
+                 [d, typeof hit, Object.getPrototypeOf(d) === Object.prototype, d.a[0]]",
+                3,
+            )
+            .await
+            .result
+        {
+            Ok(Final::Values(v)) => assert_eq!(
+                v,
+                vec![
+                    Bson::Document(doc! {"_id": 1, "__proto__": {"x": 1}, "a": [1, 2]}),
+                    Bson::String("undefined".into()),
+                    Bson::Boolean(true),
+                    Bson::Int32(1),
+                ]
+            ),
+            other => panic!("{:?}", other.err()),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn use_moves_db_whatever_the_script_did() {
+        pedidos("fake://shell-use");
+        let e = engine_on("fake://shell-use", Policy::ReadsOnly);
+        let name = |s: &str| Bson::String(s.into());
+        // After a cancelled statement: not stopped by the cancel of its generation.
+        e.interrupter().interrupt(1);
+        assert_eq!(
+            e.eval("for (;;) {}", 1).await.result.err(),
+            Some(DbError::Cancelled)
+        );
+        for k in 0..3000 {
+            let db = if k % 2 == 0 { "outro" } else { "loja" };
+            assert!(e.set_database(db).await.is_ok(), "{k}");
+        }
+        assert_eq!(scalar(&e, "db.getName()", 2).await, name("loja"));
+        // A setter on `globalThis.db` does not run; a `var db` gets the new value.
+        assert!(e
+            .eval(
+                "Object.defineProperty(globalThis, 'db', \
+                 {get() { return 5 }, set(v) { hit = 1 }, configurable: true}); 0",
+                3
+            )
+            .await
+            .result
+            .is_ok());
+        e.set_database("outro").await.unwrap();
+        assert_eq!(
+            scalar(&e, "db.getName() + ' ' + typeof hit", 4).await,
+            name("outro undefined")
+        );
+        // (A top-level `var` makes a non-configurable property of the global object.)
+        assert!(e.eval("delete globalThis.db", 5).await.result.is_ok());
+        assert!(e.eval("var db = 1", 5).await.result.is_ok());
+        e.set_database("loja").await.unwrap();
+        assert_eq!(scalar(&e, "db.getName()", 6).await, name("loja"));
+        // Only a read-only, non-configurable `db` stays, and `use` says so.
+        assert!(e
+            .eval(
+                "delete globalThis.db; Object.defineProperty(globalThis, 'db', \
+                 {value: 1, writable: false, configurable: false}); 0",
+                7
+            )
+            .await
+            .result
+            .is_ok());
+        assert!(matches!(
+            e.set_database("outro").await,
+            Err(DbError::Query { .. })
+        ));
     }
 }
