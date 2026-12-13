@@ -372,6 +372,30 @@ Itens menores deixados para a revisão final da etapa 2a:
   os botões de conversa com o bloqueio do Mongo; a guarda extra em `ai/free.rs` não tem
   teste.
 
+## Etapa 2b — navegar: em andamento
+
+Plano `2026-12-13-mongodb-etapa-2b.md` (16 tarefas; revisado por um revisor independente
+antes da execução, correções em `a1e94f5`, seção "Revisão independente do plano").
+
+| Task | Estado | Commits |
+|---|---|---|
+| 1. helpers de teste compartilhados | pendente | — |
+| 2. trocar um resultado mantendo o log | pendente | — |
+| 3. servidor falso estrito, `$sample` e índices | pendente | — |
+| 4. frente SOCKS5 no `DriverBackend` | pendente | — |
+| 5. limpar arquivos de CA antigos | pendente | — |
+| 6. `class` no nível zero roda de novo | pendente | — |
+| 7. `[mongodb]` no `config.toml` | pendente | — |
+| 8. inferir campos de uma amostra | pendente | — |
+| 9. índices com TTL e parcial | pendente | — |
+| 10. `describe_table` e `schema_columns` | pendente | — |
+| 11. campos e índices na árvore | pendente | — |
+| 12. autocomplete do shell, puro | pendente | — |
+| 13. autocomplete do Mongo no editor | pendente | — |
+| 14. estrutura contra MongoDB 6.0 e 8.0 | pendente | — |
+| 15. resíduos da revisão final da 2a | pendente | — |
+| 16. documentação e verificação final | pendente | — |
+
 ## Fork do driver
 
 Não é mais necessário (spec §4.3 e §7.3, decisão 2): o `mongodb` 3.10.x já usa `ring`, e as
