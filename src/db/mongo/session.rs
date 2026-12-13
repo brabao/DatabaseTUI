@@ -68,7 +68,7 @@ const BATCH: usize = 100;
 /// engine up. The engine stops a statement well under a second after a cancel in every
 /// shape known to keep the interrupt; three seconds leaves room for a loaded machine and
 /// still gives the tab back quickly.
-const WATCHDOG: Duration = Duration::from_secs(3);
+pub const WATCHDOG: Duration = Duration::from_secs(3);
 
 /// The database `db` starts on when the connection names none, as in mongosh.
 const DEFAULT_DATABASE: &str = "test";
@@ -650,7 +650,7 @@ async fn send_values(out: &mut Out, values: &[Bson]) {
 mod tests {
     use std::path::Path;
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use bson::doc;
 
@@ -910,54 +910,6 @@ mod tests {
             s.cancel_handle().cancel().await,
             Err(DbError::CancelFailed(lost.localized()))
         );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_statement_that_swallows_the_cancel_loses_the_engine() {
-        register_fake_docs(FakeDocs::new("fake://sess-watchdog"));
-        let mut s = open("fake://sess-watchdog", false).await;
-        assert!(run(&mut s, "use loja").await.1.is_ok());
-        assert!(run(&mut s, "var kept = 1").await.1.is_ok());
-        let h = s.cancel_handle();
-        let cancel = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            h.cancel().await.unwrap()
-        });
-        // A job that queues itself again inside a loop that catches everything: QuickJS-ng
-        // drops the interrupt in the job, and the loop starts it again forever.
-        let js = "Promise.resolve().then(function f() { for (;;) { try { \
-                  Promise.resolve().then(f); for (;;) {} } catch (e) {} } })";
-        let started = Instant::now();
-        let (_, res) = tokio::time::timeout(WATCHDOG * 4, run(&mut s, js))
-            .await
-            .unwrap();
-        assert_eq!(res.err(), Some(DbError::Cancelled));
-        // The engine did not stop by itself: the watchdog answered.
-        assert!(started.elapsed() >= WATCHDOG);
-        cancel.await.unwrap();
-        // A fresh engine, on the database the session is on, says the context is gone.
-        let (msgs, res) = run(&mut s, "typeof kept + ' ' + db.getName()").await;
-        assert!(res.is_ok());
-        assert!(matches!(&msgs[0], SinkMsg::Log(t) if t == tr(Msg::MongoContextLost)));
-        assert!(
-            matches!(&msgs[2], SinkMsg::Rows(r) if r[0][0] == Value::Text("undefined loja".into()))
-        );
-        let (msgs, _) = run(&mut s, "1").await;
-        assert!(!matches!(&msgs[0], SinkMsg::Log(_)));
-        // Cancel handles reach the new engine.
-        let h = s.cancel_handle();
-        let cancel = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            h.cancel().await.unwrap()
-        });
-        let started = Instant::now();
-        assert_eq!(
-            run(&mut s, "while (true) {}").await.1.err(),
-            Some(DbError::Cancelled)
-        );
-        assert!(started.elapsed() < WATCHDOG);
-        cancel.await.unwrap();
-        assert!(run(&mut s, "2").await.1.is_ok());
     }
 
     #[tokio::test(flavor = "multi_thread")]
