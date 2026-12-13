@@ -50,7 +50,8 @@ antes da execução, commit `ae6856a`).
 | 7. saída de texto do statement (`Log`) | concluída, revisão limpa | `ba46db0` |
 | 8. backend do Mongo e servidor de documentos falso | concluída, revisão limpa | `a9d5d13` |
 | 9. motor JavaScript (QuickJS) | concluída, revisão limpa | `68f69fe` |
-| 10–20 | pendentes | — |
+| 10. tipos BSON no JavaScript | concluída, uma rodada de correção, revisão limpa | `889165c`, `6dbaa35` |
+| 11–20 | pendentes | — |
 
 Decisões tomadas na execução:
 
@@ -116,6 +117,12 @@ plano é corrigido na execução, sem reescrever o arquivo do plano):
 - Task 9: o motor ganhou a mensagem `MongoUnsupportedValue` (função ou `Symbol` não
   convertem para BSON), que o plano exigia sem dar o texto. As colunas de erro do QuickJS-ng
   já são deslocamentos em bytes UTF-8, o que a decisão 26 pede.
+- Task 10: os tipos BSON são construídos em Rust (`__dbtui.bson`) e os protótipos ficam
+  num registro somente leitura `__dbtui.types` (não em `Persistent`, que poderia sobreviver
+  ao runtime). `new NumberInt(n)` dá Int32, como no mongosh, por um valor marcado `"int"`
+  (sem isso virava `{}` em silêncio). Qualquer propriedade própria `__bson` é marca: um campo
+  de usuário com esse nome é reservado. Datas e regex reais são reconhecidas por
+  `JS_IsDate`/`JS_IsRegExp` (duas chamadas `unsafe` com comentário `SAFETY`).
 - Disco: o `target/` passou de 50 GB com a compilação incremental; a execução usa
   `CARGO_INCREMENTAL=0`.
 
@@ -177,6 +184,17 @@ Itens menores deixados para a revisão final da etapa 2a:
   nela não são traduzidos; um valor final que não converte vira erro sem o prefixo
   `TypeError` e sem posição, diferente do mesmo erro dentro de `print`; o doc de
   `Engine::start` não diz que bloqueia alguns milissegundos até o motor ficar pronto.
+- Prioritário (achado na Task 10, código da Task 5): `relaxed_json` escreve datas depois do
+  ano 9999 como 9999-12-31 (o `$date` relaxado do `bson` 3.1 satura); corrigir em
+  `db::mongo::convert::write_value`.
+- Tipos BSON no JS (Task 10): o base64 de `BinData`/`UUID` é decodificado antes do teto de
+  tamanho; uma regex do BSON não volta byte a byte (o `source` do JS escapa `/` e troca o
+  padrão vazio por `(?:)`, como no mongosh); um `Proxy` com `has` falso esconde a marca
+  `__bson`; faltam testes de adulteração (valor marcado dentro de `Proxy`,
+  `Object.prototype.__bson`, `Date.prototype.getTime` trocado, `ObjectId.prototype`
+  mudado, reatribuir `__dbtui.types`); o escopo de um `Code` com escopo volta com as chaves
+  ordenadas; `NumberLong.toJSON` perde precisão acima de 2^53; uma closure `text` sombreia a
+  função `text` em `engine/convert.rs`.
 
 ## Fork do driver
 
