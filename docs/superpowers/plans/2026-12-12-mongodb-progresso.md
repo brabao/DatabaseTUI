@@ -58,7 +58,9 @@ antes da execução, commit `ae6856a`).
 | 15. formulário de conexão do Mongo | concluída, revisão limpa | `e5843c3` |
 | 16. Docker e troca de database pela árvore | concluída, uma rodada de correção, revisão limpa | `af3cb6e`, `8d9395b` |
 | 17. guardas do que ainda não fala Mongo | concluída, revisão limpa | `295d9c2` |
-| 18–20 | pendentes | — |
+| 18. visão de texto do resultado | concluída, uma rodada de correção, revisão limpa | `0dc6e2f`, `ec381d6` |
+| 19. serviços do `compose.yaml` e testes de integração | concluída, uma rodada de correção, revisão limpa | `abbda9c`, `3883bad` |
+| 20. documentação e verificação final | em revisão | `b32f284` |
 
 Decisões tomadas na execução:
 
@@ -170,6 +172,28 @@ plano é corrigido na execução, sem reescrever o arquivo do plano):
   `connect::asks_password` sobre `ConnectionFormState::saved_password_mode`.
 - Task 17: a guarda de explain fica em `run_active`, antes de parâmetros e confirmação;
   alternar o modo do agente numa aba Mongo também mostra `AiMongoLater`.
+- Task 18: o botão ¶ Texto fica sempre habilitado (fora de abas de plano), como no plano. A
+  visão de texto de um statement que falhou mostra o log já recebido (decisão 13) e depois
+  o erro; é o único lugar da TUI que desenha o log. Para o teste, `{ print('a'); throw 1 }`
+  é um statement só (`print('a'); throw 1` vira dois). O texto só é tokenizado e desenhado
+  até a borda direita (mais 64 bytes de folga para a cor), e a cópia do texto usa o mesmo
+  teto do OSC 52 da grade (`App::copy_cap`). Datas: forma relaxada só de 1970 até onde o
+  `jiff` alcança (cerca de um dia antes do fim de 9999); fora disso, a canônica
+  `{"$numberLong": ...}`; a relaxada sempre com milissegundos (`.000`), como o mongosh.
+- Task 19: o cancelamento medido contra o MongoDB 6.0 e 8.0 para a operação no servidor
+  pelo fechamento da conexão (`ClientDisconnect`), quando o motor solta o future do driver;
+  o `killOp` pelo comentário roda depois e fica como rede de segurança para quando a
+  conexão não fecha. O objetivo da decisão 15 (o servidor para em menos de 5 s) está
+  cumprido; o spec ganhou a nota na Task 20. O `mongo80` tem o alias `mongo80-unlisted`,
+  fora do certificado de teste, para provar que o TLS pelo bastion confere o nome do
+  destino. A imagem do `ssh-bastion` não constrói no ambiente desta execução (o `apk` busca
+  `dl-cdn.alpinelinux.org`, fora da lista de hosts liberados): os dois testes do bastion em
+  `net_mongo` e os de `net_ssh` só compilaram aqui e rodam no CI. Os outros 7 testes de
+  `net_mongo` e as suítes de PostgreSQL, MySQL, CLI, Docker e MCP passaram contra
+  servidores reais.
+- Task 20: binário de release com 31.277.464 bytes (29,8 MiB); o crescimento em relação à
+  0.12.0 não foi medido aqui. `cargo-deny` não está instalado neste ambiente (o CI roda).
+  `docs/*/guides/mouse.md` ganhou a linha do botão ¶.
 - Disco: o `target/` passou de 50 GB com a compilação incremental; a execução usa
   `CARGO_INCREMENTAL=0`.
 
@@ -239,9 +263,8 @@ Itens menores deixados para a revisão final da etapa 2a:
   nela não são traduzidos; um valor final que não converte vira erro sem o prefixo
   `TypeError` e sem posição, diferente do mesmo erro dentro de `print`; o doc de
   `Engine::start` não diz que bloqueia alguns milissegundos até o motor ficar pronto.
-- Prioritário (achado na Task 10, código da Task 5): `relaxed_json` escreve datas depois do
-  ano 9999 como 9999-12-31 (o `$date` relaxado do `bson` 3.1 satura); corrigir em
-  `db::mongo::convert::write_value`.
+- ~~Prioritário (achado na Task 10, código da Task 5): `relaxed_json` escreve datas depois
+  do ano 9999 como 9999-12-31~~ — corrigido na Task 18.
 - Tipos BSON no JS (Task 10): o base64 de `BinData`/`UUID` é decodificado antes do teto de
   tamanho; uma regex do BSON não volta byte a byte (o `source` do JS escapa `/` e troca o
   padrão vazio por `(?:)`, como no mongosh); um `Proxy` com `has` falso esconde a marca
@@ -281,6 +304,15 @@ Itens menores deixados para a revisão final da etapa 2a:
 - Docker e árvore (Task 16): o braço `Schemas` de `completion_answer` (aba Mongo sem
   database) não tem teste; `refresh_completion` só roda depois de DDL (vivo na 2b);
   `contains("mongo")` também casa `mongo-express` (segue a decisão 30).
+- Visão de texto (Task 18): copiar o texto inteiro mostra "Valor copiado"; o sabor do texto
+  é escolhido em dois lugares (`app/exec.rs` e `app/results.rs`); os helpers
+  `without_timing` e `rerun_in_english` estão duplicados entre `tests/*_flow.rs`; `lines()`
+  reformata o documento visível a cada quadro; o teste de corte do `text_line` não exercita
+  a folga do lexer.
+- Integração (Task 19): o `Home` do bastion é cópia reduzida do de `tests/net_ssh.rs` (ir
+  para `tests/common/ssh.rs`); o healthcheck do `mongo80` pode passar durante o `mongod`
+  temporário do initdb (corrida possível no CI); uma frase do `CONTRIBUTING.md` editada não
+  foi re-quebrada.
 - Guardas (Task 17): os testes do CLI e do MCP não distinguem o `ensure_supported` novo
   (logo depois de `find_saved`) dos braços `MongoShell` da Task 3; o dock da IA ainda mostra
   os botões de conversa com o bloqueio do Mongo; a guarda extra em `ai/free.rs` não tem
