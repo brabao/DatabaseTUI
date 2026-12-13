@@ -981,6 +981,11 @@ pub enum Msg {
     MongoPromisePending,
     /// MongoDB shell: a JavaScript value with no BSON form (`{type}`).
     MongoUnsupportedValue,
+    /// MongoDB shell: not a valid value of a BSON type (`{type}`): a constructor's argument
+    /// or a branded object's content (`{value}`).
+    MongoInvalidBsonValue,
+    /// MongoDB shell: a number (`{value}`) that does not fit a BSON type (`{type}`).
+    MongoBsonOutOfRange,
     /// SSH resolution line: the agent is used.
     FormSshAgent,
     /// SSH resolution line: this key is used (`{key}`).
@@ -2937,6 +2942,10 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::MongoUnsupportedValue) => {
             "Um valor do tipo {type} não pode ser convertido para BSON."
         }
+        (Locale::En, Msg::MongoInvalidBsonValue) => "Invalid value for {type}: {value}.",
+        (Locale::PtBr, Msg::MongoInvalidBsonValue) => "Valor inválido para {type}: {value}.",
+        (Locale::En, Msg::MongoBsonOutOfRange) => "{value} is out of range for {type}.",
+        (Locale::PtBr, Msg::MongoBsonOutOfRange) => "{value} está fora do intervalo de {type}.",
         (Locale::En | Locale::PtBr, Msg::FormSshAgent) => "agent",
         (Locale::En, Msg::FormSshKeyNamed) => "key {key}",
         (Locale::PtBr, Msg::FormSshKeyNamed) => "chave {key}",
