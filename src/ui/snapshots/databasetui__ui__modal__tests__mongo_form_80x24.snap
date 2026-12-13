@@ -1,0 +1,28 @@
+---
+source: src/ui/modal.rs
+expression: term.backend()
+---
+"                                                                                "
+"                                                                                "
+"  ╭ Nova conexão ────────────────────────────────────────────────────────────╮  "
+"  │ Nome           loja                                                      │  "
+"  │ Grupo                                                                    │  "
+"  │ Tipo           🪶 sqlite  🐘 postgres  🐬 mysql  🦭 mariadb  🍃 mongodb  │  " Hidden by multi-width symbols: [(20, " "), (31, " "), (44, " "), (54, " "), (66, " ")]
+"  │ Colar URI      mongodb:// ou mongodb+srv://, preenche os campos          │  "
+"  │ SRV            não  sim                                                  │  "
+"  │ Host           db.example.com                                            │  "
+"  │ Porta          27017                                                     │  "
+"  │ Usuário        app                                                       │  "
+"  │ Senha          •••                                                       │  "
+"  │ Modo da senha  keyring  perguntar  nenhuma                               │  "
+"  │ Database       loja                                                      │  "
+"  │ Base de auth   admin                                                     │  "
+"  │ Replica set    rs0                                                       │  "
+"  │ Opções         w=majority                                                │  "
+"  │ TLS            padrão  disable  require  verify-full                     │  "
+"  │ Produção       [ ] não                                                   │  "
+"  │ Túnel SSH      não  sim                                                  │  "
+"  ╰ Enter salvar · Ctrl+T testar · Esc cancelar ─────────────────────────────╯  "
+"                                                                                "
+"                                                                                "
+"                                                                                "

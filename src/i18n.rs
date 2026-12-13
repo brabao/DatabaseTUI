@@ -24,7 +24,27 @@ pub fn init(locale: Locale) {
 
 /// Returns the process-wide locale, or [`Locale::En`] if [`init`] was not called.
 pub fn locale() -> Locale {
+    #[cfg(test)]
+    if let Some(l) = TEST_LOCALE.with(std::cell::Cell::get) {
+        return l;
+    }
     LOCALE.get().copied().unwrap_or(Locale::En)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The locale [`with_locale`] puts in place on this thread.
+    static TEST_LOCALE: std::cell::Cell<Option<Locale>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with locale `l` on this thread (tests: the process-wide locale
+/// is set once, by whichever test runs first).
+#[cfg(test)]
+pub(crate) fn with_locale<T>(l: Locale, f: impl FnOnce() -> T) -> T {
+    let before = TEST_LOCALE.with(|c| c.replace(Some(l)));
+    let out = f();
+    TEST_LOCALE.with(|c| c.set(before));
+    out
 }
 
 /// Chooses the locale from the `language` config value, falling back to the
@@ -959,6 +979,28 @@ pub enum Msg {
     FormUriSecret,
     /// Pasted MongoDB URI: an unsupported authentication mechanism (`{name}`).
     FormUriMechanism,
+    /// Connection form field: a MongoDB URI to paste, which fills the fields.
+    FormUri,
+    /// Connection form field: `mongodb+srv://` on or off.
+    FormSrv,
+    /// Connection form field: the database the MongoDB user is defined in.
+    FormAuthSource,
+    /// Connection form field: the MongoDB replica set name.
+    FormReplicaSet,
+    /// Connection form field: the other MongoDB URI options.
+    FormMongoOptions,
+    /// MongoDB TLS choice: the driver's default.
+    FormTlsMongoDefault,
+    /// Hint in the empty paste-URI field.
+    FormUriHint,
+    /// Pasted MongoDB URI: only the first of `{n}` hosts was kept.
+    FormUriFirstHost,
+    /// Validation: `mongodb+srv://` with an SSH tunnel.
+    FormSrvSsh,
+    /// Validation: MongoDB proxy options with an SSH tunnel.
+    FormMongoProxySsh,
+    /// Validation: the MongoDB options hold a secret or another mechanism.
+    FormMongoOptionsRefused,
     /// MongoDB barrier: a non-read was refused in the TUI (`{op}`, `{class}`).
     MongoWriteLater,
     /// MongoDB barrier: a non-read was refused in a read-only session (`{op}`, `{class}`).
@@ -2928,6 +2970,40 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         }
         (Locale::PtBr, Msg::FormUriMechanism) => {
             "A autenticação {name} ainda não é suportada (só SCRAM)."
+        }
+        (Locale::En, Msg::FormUri) => "Paste URI",
+        (Locale::PtBr, Msg::FormUri) => "Colar URI",
+        (Locale::En | Locale::PtBr, Msg::FormSrv) => "SRV",
+        (Locale::En, Msg::FormAuthSource) => "Auth source",
+        (Locale::PtBr, Msg::FormAuthSource) => "Base de auth",
+        (Locale::En | Locale::PtBr, Msg::FormReplicaSet) => "Replica set",
+        (Locale::En, Msg::FormMongoOptions) => "Options",
+        (Locale::PtBr, Msg::FormMongoOptions) => "Opções",
+        (Locale::En, Msg::FormTlsMongoDefault) => "default",
+        (Locale::PtBr, Msg::FormTlsMongoDefault) => "padrão",
+        (Locale::En, Msg::FormUriHint) => "mongodb:// or mongodb+srv://, fills the fields",
+        (Locale::PtBr, Msg::FormUriHint) => "mongodb:// ou mongodb+srv://, preenche os campos",
+        (Locale::En, Msg::FormUriFirstHost) => {
+            "Kept the first of {n} hosts; the driver finds the other members from it."
+        }
+        (Locale::PtBr, Msg::FormUriFirstHost) => {
+            "Ficou o primeiro de {n} hosts; o driver encontra os outros membros a partir dele."
+        }
+        (Locale::En, Msg::FormSrvSsh) => {
+            "mongodb+srv:// does not go through an SSH tunnel; turn SRV off and use one member's host."
+        }
+        (Locale::PtBr, Msg::FormSrvSsh) => {
+            "mongodb+srv:// não passa por túnel SSH; desligue o SRV e use o host de um membro."
+        }
+        (Locale::En, Msg::FormMongoProxySsh) => {
+            "The proxy options cannot be used with an SSH tunnel."
+        }
+        (Locale::PtBr, Msg::FormMongoProxySsh) => "As opções de proxy não combinam com túnel SSH.",
+        (Locale::En, Msg::FormMongoOptionsRefused) => {
+            "Options: remove passwords, key files and authentication other than SCRAM."
+        }
+        (Locale::PtBr, Msg::FormMongoOptionsRefused) => {
+            "Opções: tire senhas, arquivos de chave e autenticação que não seja SCRAM."
         }
         (Locale::En, Msg::MongoWriteLater) => {
             "{op} changes the database ({class}); writing to MongoDB arrives in a later version of DatabaseTUI. Nothing was sent."

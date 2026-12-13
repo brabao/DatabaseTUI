@@ -17,6 +17,7 @@ use crate::config::connections::{
 use crate::db::types::DriverKind;
 use crate::docker::Candidate;
 use crate::i18n::{tr, trf, Msg};
+use crate::mongo::uri::{self, UriError};
 use crate::secrets::{Secret, SshKept, SshSecretKind};
 use crate::ssh::config::Overrides;
 use crate::ui::icons::{glyph, Icon, IconSet};
@@ -37,6 +38,10 @@ pub enum FormField {
     Group,
     /// Engine.
     Kind,
+    /// A MongoDB URI to paste: it fills the fields and empties itself.
+    Uri,
+    /// `mongodb+srv://` on or off (MongoDB).
+    Srv,
     /// SQLite file path.
     Path,
     /// Server host.
@@ -51,6 +56,12 @@ pub enum FormField {
     PasswordMode,
     /// Default database.
     Database,
+    /// The database the MongoDB user is defined in (`authSource`).
+    AuthSource,
+    /// The MongoDB replica set name (`replicaSet`).
+    ReplicaSet,
+    /// The other MongoDB URI options, as `k=v&k=v`.
+    MongoOptions,
     /// TLS policy.
     Tls,
     /// Extra CA certificate (only with the `verify-*` TLS modes).
@@ -81,6 +92,7 @@ impl FormField {
             self,
             FormField::Origin
                 | FormField::Kind
+                | FormField::Srv
                 | FormField::PasswordMode
                 | FormField::Tls
                 | FormField::Production
@@ -100,11 +112,12 @@ impl FormField {
 }
 
 /// Engines offered by the form.
-const KINDS: [(DriverKind, &str); 4] = [
+const KINDS: [(DriverKind, &str); 5] = [
     (DriverKind::Sqlite, "sqlite"),
     (DriverKind::Postgres, "postgres"),
     (DriverKind::Mysql, "mysql"),
     (DriverKind::Mariadb, "mariadb"),
+    (DriverKind::Mongodb, "mongodb"),
 ];
 
 /// Password sources, in the form's order.
@@ -120,12 +133,52 @@ const TLS_MODES: [(TlsMode, &str); 5] = [
     (TlsMode::VerifyFull, "verify-full"),
 ];
 
+/// TLS modes on MongoDB, in the form's order: the driver's default
+/// (`prefer`, shown localized), then the modes with their `connections.toml`
+/// names. No `verify-ca`: MongoDB connects it as `verify-full`.
+const MONGO_TLS_MODES: [TlsMode; 4] = [
+    TlsMode::Prefer,
+    TlsMode::Disable,
+    TlsMode::Require,
+    TlsMode::VerifyFull,
+];
+
 /// Transaction defaults, in the form's order.
 const TX_DEFAULTS: [TxDefault; 3] = [TxDefault::Default, TxDefault::Auto, TxDefault::Manual];
 
 /// The port the form suggests for an engine.
 fn default_port(kind: DriverKind) -> Option<u16> {
     kind.caps().default_port
+}
+
+/// The TLS mode `tls` is shown and saved as on engine `kind`: MongoDB has no
+/// `verify-ca` (it connects it as `verify-full`).
+fn fit_tls(kind: DriverKind, tls: TlsMode) -> TlsMode {
+    match (kind, tls) {
+        (DriverKind::Mongodb, TlsMode::VerifyCa) => TlsMode::VerifyFull,
+        _ => tls,
+    }
+}
+
+/// The TLS modes the form offers for engine `kind`, in order.
+fn tls_modes(kind: DriverKind) -> Vec<TlsMode> {
+    if kind == DriverKind::Mongodb {
+        MONGO_TLS_MODES.to_vec()
+    } else {
+        TLS_MODES.iter().map(|(m, _)| *m).collect()
+    }
+}
+
+/// The name a TLS mode is shown with on engine `kind`.
+fn tls_name(kind: DriverKind, mode: TlsMode) -> String {
+    if kind == DriverKind::Mongodb && mode == TlsMode::Prefer {
+        return tr(Msg::FormTlsMongoDefault).to_string();
+    }
+    TLS_MODES
+        .iter()
+        .find(|(m, _)| *m == mode)
+        .map_or("", |(_, name)| name)
+        .to_string()
 }
 
 /// The next (or previous) item of `items` after `current`.
@@ -240,10 +293,20 @@ pub struct ConnectionFormState {
     pub docker_rescan: bool,
     /// The container the connection is linked to, if any.
     pub docker_link: Option<DockerLink>,
-    /// The MongoDB options of the connection being edited, written back
-    /// as they are while the engine stays MongoDB (the form has no fields
-    /// for them yet).
-    pub mongo: Option<MongoParams>,
+    /// Paste-URI field (MongoDB): emptied once the URI fills the fields.
+    pub uri: String,
+    /// SRV field (MongoDB): `mongodb+srv://`.
+    pub mongo_srv: bool,
+    /// Auth source field (MongoDB; empty: none).
+    pub auth_source: String,
+    /// Replica set field (MongoDB; empty: none).
+    pub replica_set: String,
+    /// Options field (MongoDB): the other URI options, `k=v&k=v`.
+    pub mongo_options: String,
+    /// What reading the pasted URI said, localized, shown where the
+    /// validation error goes while there is none; `true` for an error,
+    /// `false` for a note. Cleared at the next key.
+    pub uri_note: Option<(String, bool)>,
     /// The container list is open, with this row highlighted.
     pub docker_picker: Option<usize>,
     /// Where the values taken from the container came from, per field,
@@ -296,7 +359,12 @@ impl Clone for ConnectionFormState {
             docker: self.docker.clone(),
             docker_rescan: self.docker_rescan,
             docker_link: self.docker_link.clone(),
-            mongo: self.mongo.clone(),
+            uri: self.uri.clone(),
+            mongo_srv: self.mongo_srv,
+            auth_source: self.auth_source.clone(),
+            replica_set: self.replica_set.clone(),
+            mongo_options: self.mongo_options.clone(),
+            uri_note: self.uri_note.clone(),
             docker_picker: self.docker_picker,
             docker_hints: self.docker_hints.clone(),
             scroll: self.scroll.clone(),
@@ -341,6 +409,12 @@ impl PartialEq for ConnectionFormState {
             && self.docker == other.docker
             && self.docker_rescan == other.docker_rescan
             && self.docker_link == other.docker_link
+            && self.uri == other.uri
+            && self.mongo_srv == other.mongo_srv
+            && self.auth_source == other.auth_source
+            && self.replica_set == other.replica_set
+            && self.mongo_options == other.mongo_options
+            && self.uri_note == other.uri_note
             && self.docker_picker == other.docker_picker
             && self.docker_hints == other.docker_hints
         // `scroll` is where the window was drawn, not what was typed.
@@ -387,7 +461,12 @@ impl Default for ConnectionFormState {
             docker: DockerScan::Pending,
             docker_rescan: false,
             docker_link: None,
-            mongo: None,
+            uri: String::new(),
+            mongo_srv: false,
+            auth_source: String::new(),
+            replica_set: String::new(),
+            mongo_options: String::new(),
+            uri_note: None,
             docker_picker: None,
             docker_hints: Vec::new(),
             scroll: Cell::new(0),
@@ -458,7 +537,12 @@ impl ConnectionFormState {
                 docker: _,
                 mongo,
             } => {
-                f.mongo = mongo.clone();
+                if let Some(m) = mongo {
+                    f.mongo_srv = m.srv;
+                    f.auth_source = m.auth_source.clone().unwrap_or_default();
+                    f.replica_set = m.replica_set.clone().unwrap_or_default();
+                    f.mongo_options = m.options.clone();
+                }
                 if let Some(link) = c.docker() {
                     f.docker_link = Some(link.clone());
                     f.docker_hints = vec![
@@ -476,7 +560,7 @@ impl ConnectionFormState {
                 f.user = user.clone();
                 f.database = database.clone().unwrap_or_default();
                 f.password_mode = *password;
-                f.tls = *tls;
+                f.tls = fit_tls(c.kind, *tls);
                 f.tls_ca = tls_ca
                     .as_ref()
                     .map(|p| p.display().to_string())
@@ -611,24 +695,32 @@ impl ConnectionFormState {
                 F::Transactions,
             ];
         }
-        let mut out = vec![
-            F::Name,
-            F::Group,
-            F::Kind,
-            F::Host,
-            F::Port,
-            F::User,
-            F::Password,
-            F::PasswordMode,
-            F::Database,
-            F::Tls,
-        ];
+        let mongo = self.kind == DriverKind::Mongodb;
+        let mut out = vec![F::Name, F::Group, F::Kind];
+        if mongo {
+            out.extend([F::Uri, F::Srv]);
+        }
+        out.push(F::Host);
+        if !(mongo && self.mongo_srv) {
+            // `mongodb+srv://` takes no port.
+            out.push(F::Port);
+        }
+        out.extend([F::User, F::Password, F::PasswordMode, F::Database]);
+        if mongo {
+            out.extend([F::AuthSource, F::ReplicaSet, F::MongoOptions]);
+        }
+        out.push(F::Tls);
         if matches!(self.tls, TlsMode::VerifyCa | TlsMode::VerifyFull) {
             out.push(F::TlsCa);
         }
-        out.extend([F::Production, F::Transactions]);
-        if self.docker_link.is_some() {
-            // A container is local: no tunnel.
+        out.push(F::Production);
+        if !mongo {
+            // MongoDB reads have no transaction mode.
+            out.push(F::Transactions);
+        }
+        if self.docker_link.is_some() || (mongo && self.mongo_srv) {
+            // A container is local, and `mongodb+srv://` does not go
+            // through a tunnel.
             return out;
         }
         out.push(F::Ssh);
@@ -724,13 +816,24 @@ impl ConnectionFormState {
     pub fn keeps_saved_password(&self) -> bool {
         self.editing.is_some()
             && self.original_kind == Some(self.kind)
-            && self.password_mode != PasswordMode::None
+            && self.saved_password_mode() != PasswordMode::None
+    }
+
+    /// The password mode saved: a MongoDB connection without a user has no
+    /// authentication (`none`).
+    fn saved_password_mode(&self) -> PasswordMode {
+        if self.kind == DriverKind::Mongodb && self.user.trim().is_empty() {
+            PasswordMode::None
+        } else {
+            self.password_mode
+        }
     }
 
     /// A copy of the typed password, when the connection uses one: a
-    /// network engine whose mode is not `none`, and a non-empty field.
+    /// network engine whose mode is not `none` (a MongoDB connection
+    /// without a user has none), and a non-empty field.
     pub fn typed_password(&self) -> Option<Secret> {
-        if self.kind.caps().file_based || self.password_mode == PasswordMode::None {
+        if self.kind.caps().file_based || self.saved_password_mode() == PasswordMode::None {
             return None;
         }
         self.password
@@ -763,14 +866,22 @@ impl ConnectionFormState {
             if host.is_empty() {
                 return Err(Msg::FormHostRequired);
             }
+            let mongo = self.kind == DriverKind::Mongodb;
             let port = match self.port.trim().parse::<u16>() {
                 Ok(p) if p > 0 => p,
+                // `mongodb+srv://` takes no port (the field is hidden).
+                _ if mongo && self.mongo_srv => default_port(self.kind).unwrap_or_default(),
                 _ => return Err(Msg::FormPortInvalid),
             };
             let user = self.user.trim();
-            if user.is_empty() {
+            if user.is_empty() && !mongo {
                 return Err(Msg::FormUserRequired);
             }
+            let mongo = if mongo {
+                Some(self.mongo_params()?)
+            } else {
+                None
+            };
             let database = self.database.trim();
             let ca = self.tls_ca.trim();
             ConnectionParams::Network {
@@ -778,7 +889,7 @@ impl ConnectionFormState {
                 port,
                 user: user.to_string(),
                 database: (!database.is_empty()).then(|| database.to_string()),
-                password: self.password_mode,
+                password: self.saved_password_mode(),
                 tls: self.tls,
                 tls_ca: (!ca.is_empty()).then(|| crate::paths::resolve_user_path(ca)),
                 ssh: if self.docker_link.is_some() {
@@ -787,10 +898,7 @@ impl ConnectionFormState {
                     self.ssh_params()?
                 },
                 docker: self.docker_link.clone(),
-                mongo: self
-                    .mongo
-                    .clone()
-                    .filter(|_| self.kind == DriverKind::Mongodb),
+                mongo,
             }
         };
         let config = ConnectionConfig {
@@ -799,12 +907,120 @@ impl ConnectionFormState {
             group: normalize_group(&self.group),
             kind: self.kind,
             production: self.production,
-            transactions: self.transactions,
+            // MongoDB has no Transactions field: nothing hidden is saved.
+            transactions: if self.kind == DriverKind::Mongodb {
+                TxDefault::Default
+            } else {
+                self.transactions
+            },
             // Kept by the app when it saves an edit (see `save_connection`).
             ai_notice_accepted: false,
             params,
         };
         Ok((config, self.typed_password()))
+    }
+
+    /// The `[connection.mongo]` table the MongoDB fields describe: the
+    /// options pass the rules of a pasted URI, and neither `mongodb+srv://`
+    /// nor a proxy goes with an SSH tunnel.
+    fn mongo_params(&self) -> Result<MongoParams, Msg> {
+        let options = self.mongo_options.trim();
+        uri::check_options(options).map_err(|_| Msg::FormMongoOptionsRefused)?;
+        // A linked container has no tunnel, whatever the hidden switch says.
+        let tunnel = self.ssh_on && self.docker_link.is_none();
+        if tunnel && self.mongo_srv {
+            return Err(Msg::FormSrvSsh);
+        }
+        if tunnel && uri::has_proxy(options) {
+            return Err(Msg::FormMongoProxySsh);
+        }
+        let text = |s: &str| {
+            let s = s.trim();
+            (!s.is_empty()).then(|| s.to_string())
+        };
+        Ok(MongoParams {
+            srv: self.mongo_srv,
+            auth_source: text(&self.auth_source),
+            replica_set: text(&self.replica_set),
+            options: options.to_string(),
+        })
+    }
+
+    /// Fills the MongoDB fields from a pasted `mongodb://` or
+    /// `mongodb+srv://` URI and empties the URI field. The decoded password
+    /// goes to the password field (then the keyring or the question, never
+    /// `connections.toml`). Returns the localized note when the URI had
+    /// several hosts (only the first is kept).
+    pub fn apply_uri(&mut self, text: &str) -> Result<Option<String>, UriError> {
+        let p = uri::parse(text.trim())?;
+        let other_hosts = p.other_hosts;
+        self.mongo_srv = p.srv;
+        self.host = p.host;
+        let default = default_port(DriverKind::Mongodb);
+        let port = p.port.or(default);
+        self.port = port.map(|p| p.to_string()).unwrap_or_default();
+        // As for a saved connection: a port other than the default is a choice.
+        self.port_edited = port != default;
+        self.user = p.user;
+        if p.password.is_some() && self.password_mode == PasswordMode::None {
+            self.password_mode = PasswordMode::Keyring;
+        }
+        self.password = p.password;
+        self.database = p.database.unwrap_or_default();
+        self.auth_source = p.auth_source.unwrap_or_default();
+        self.replica_set = p.replica_set.unwrap_or_default();
+        self.tls = p.tls.unwrap_or(TlsMode::Prefer);
+        self.tls_ca = p.tls_ca.unwrap_or_default();
+        self.mongo_options = p.options;
+        self.uri.clear();
+        // The values no longer come from a container.
+        self.docker_hints.retain(|(f, _)| {
+            !matches!(
+                f,
+                FormField::Host
+                    | FormField::Port
+                    | FormField::User
+                    | FormField::Password
+                    | FormField::Database
+            )
+        });
+        self.error = None;
+        if self.test != TestState::Running {
+            self.test = TestState::Idle;
+        }
+        Ok((other_hosts > 0).then(|| trf(Msg::FormUriFirstHost, &[("n", &(other_hosts + 1))])))
+    }
+
+    /// Reads the typed or pasted URI, if any, into the fields; what it
+    /// says goes to [`ConnectionFormState::uri_note`].
+    fn read_uri(&mut self) {
+        if self.uri.trim().is_empty() {
+            return;
+        }
+        let text = self.uri.clone();
+        self.uri_note = match self.apply_uri(&text) {
+            Ok(note) => note.map(|n| (n, false)),
+            Err(e) => Some((e.message(), true)),
+        };
+    }
+
+    /// Moves the focus to `field`; leaving the URI field reads the URI.
+    pub fn focus(&mut self, field: FormField) {
+        if self.field == FormField::Uri && field != FormField::Uri {
+            self.read_uri();
+        }
+        self.field = field;
+    }
+
+    /// Changes the engine, as `←`/`→` on the Type row do: the port follows
+    /// the engine unless it was typed, and the TLS mode becomes one the
+    /// engine has.
+    fn select_kind(&mut self, kind: DriverKind) {
+        self.kind = kind;
+        if let Some(p) = default_port(kind).filter(|_| !self.port_edited) {
+            self.port = p.to_string();
+        }
+        self.tls = fit_tls(kind, self.tls);
     }
 
     /// The tunnel the SSH fields describe (`None` while it is off).
@@ -842,6 +1058,10 @@ impl ConnectionFormState {
             FormField::Port => Some(&mut self.port),
             FormField::User => Some(&mut self.user),
             FormField::Database => Some(&mut self.database),
+            FormField::Uri => Some(&mut self.uri),
+            FormField::AuthSource => Some(&mut self.auth_source),
+            FormField::ReplicaSet => Some(&mut self.replica_set),
+            FormField::MongoOptions => Some(&mut self.mongo_options),
             FormField::TlsCa => Some(&mut self.tls_ca),
             FormField::SshHost => Some(&mut self.ssh_host),
             FormField::SshUser => Some(&mut self.ssh_user),
@@ -851,6 +1071,7 @@ impl ConnectionFormState {
             | FormField::Origin
             | FormField::Container
             | FormField::Kind
+            | FormField::Srv
             | FormField::PasswordMode
             | FormField::Tls
             | FormField::Production
@@ -864,6 +1085,7 @@ impl ConnectionFormState {
     /// longer apply (a test still running keeps going).
     fn changed(&mut self) {
         self.error = None;
+        self.uri_note = None;
         let field = self.field;
         self.docker_hints.retain(|(f, _)| *f != field);
         if self.test != TestState::Running {
@@ -914,7 +1136,7 @@ impl ConnectionFormState {
 
     /// Moves the focus through the fields shown.
     fn step_field(&mut self, forward: bool) {
-        self.field = cycle(&self.fields(), self.field, forward);
+        self.focus(cycle(&self.fields(), self.field, forward));
     }
 
     /// Cycles the focused choice field.
@@ -938,18 +1160,13 @@ impl ConnectionFormState {
                     .map(|(k, _)| *k)
                     .filter(|k| !linked || !k.caps().file_based)
                     .collect();
-                self.kind = cycle(&kinds, self.kind, forward);
-                if let Some(p) = default_port(self.kind).filter(|_| !self.port_edited) {
-                    self.port = p.to_string();
-                }
+                self.select_kind(cycle(&kinds, self.kind, forward));
             }
+            FormField::Srv => self.mongo_srv = !self.mongo_srv,
             FormField::PasswordMode => {
                 self.password_mode = cycle(&PASSWORD_MODES, self.password_mode, forward);
             }
-            FormField::Tls => {
-                let modes: Vec<TlsMode> = TLS_MODES.iter().map(|(m, _)| *m).collect();
-                self.tls = cycle(&modes, self.tls, forward);
-            }
+            FormField::Tls => self.tls = cycle(&tls_modes(self.kind), self.tls, forward),
             FormField::Production => self.production = !self.production,
             FormField::Transactions => {
                 self.transactions = cycle(&TX_DEFAULTS, self.transactions, forward);
@@ -966,12 +1183,16 @@ impl ConnectionFormState {
         }
     }
 
-    /// Inserts pasted text into the focused text field.
+    /// Inserts pasted text into the focused text field; a URI pasted into
+    /// the URI field fills the fields at once.
     pub fn paste(&mut self, text: &str) {
         for c in text.chars().filter(|c| !c.is_control()) {
             if !self.type_char(c) {
                 return;
             }
+        }
+        if self.field == FormField::Uri {
+            self.read_uri();
         }
     }
 
@@ -986,10 +1207,20 @@ impl ConnectionFormState {
 }
 
 pub(super) fn form_key(form: &mut ConnectionFormState, key: KeyEvent) -> ModalOutcome {
+    // What the URI said stays until the next key.
+    form.uri_note = None;
     if form.docker_picker.is_some() {
         return list_key(form, key);
     }
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let submits = key.code == KeyCode::Enter || (ctrl && key.code == KeyCode::Char('t'));
+    if submits && form.field == FormField::Uri {
+        // A URI typed and not yet read is read before saving or testing.
+        form.read_uri();
+        if matches!(form.uri_note, Some((_, true))) {
+            return ModalOutcome::Stay;
+        }
+    }
     match key.code {
         KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Right
             if form.field == FormField::Container =>
@@ -1038,7 +1269,7 @@ pub(super) fn form_key(form: &mut ConnectionFormState, key: KeyEvent) -> ModalOu
 }
 
 /// Width of the connection form.
-pub(super) const FORM_WIDTH: u16 = 70;
+pub(super) const FORM_WIDTH: u16 = 76;
 
 /// Most rows the test result takes.
 const TEST_ROWS: usize = 6;
@@ -1050,6 +1281,8 @@ pub(super) fn form_label_width() -> usize {
         Msg::FormName,
         Msg::FormGroup,
         Msg::FormKind,
+        Msg::FormUri,
+        Msg::FormSrv,
         Msg::FormPath,
         Msg::FormHost,
         Msg::FormPort,
@@ -1057,6 +1290,9 @@ pub(super) fn form_label_width() -> usize {
         Msg::FormPassword,
         Msg::FormPasswordMode,
         Msg::FormDatabase,
+        Msg::FormAuthSource,
+        Msg::FormReplicaSet,
+        Msg::FormMongoOptions,
         Msg::FormTls,
         Msg::FormTlsCa,
         Msg::FormProduction,
@@ -1078,10 +1314,23 @@ pub(super) fn form_label_width() -> usize {
 /// hard-wrapped (so the rows are known before drawing), at most
 /// [`TEST_ROWS`].
 fn test_rows(f: &ConnectionFormState, width: usize) -> Vec<String> {
-    use unicode_width::UnicodeWidthChar;
     let Some(text) = f.test_line() else {
         return Vec::new();
     };
+    let mut rows = wrap_rows(&text, width);
+    if rows.len() > TEST_ROWS {
+        rows.truncate(TEST_ROWS);
+        if let Some(last) = rows.last_mut() {
+            last.pop();
+            last.push('…');
+        }
+    }
+    rows
+}
+
+/// Each line of `text` hard-wrapped to rows `width` columns wide.
+fn wrap_rows(text: &str, width: usize) -> Vec<String> {
+    use unicode_width::UnicodeWidthChar;
     let width = width.max(1);
     let mut rows = Vec::new();
     for line in text.lines() {
@@ -1098,22 +1347,22 @@ fn test_rows(f: &ConnectionFormState, width: usize) -> Vec<String> {
         }
         rows.push(row);
     }
-    if rows.len() > TEST_ROWS {
-        rows.truncate(TEST_ROWS);
-        if let Some(last) = rows.last_mut() {
-            last.pop();
-            last.push('…');
-        }
-    }
     rows
 }
 
 /// The rows under the fields, which never scroll: a blank line, the test
-/// result and the validation error, when there are any.
+/// result and the validation error (or, without one, what the pasted URI
+/// said), when there are any.
 fn footer_lines(f: &ConnectionFormState, t: &Theme, width: usize) -> Vec<Line<'static>> {
     let test = test_rows(f, width);
+    let message = match (f.error, &f.uri_note) {
+        (Some(e), _) => Some((tr(e).to_string(), t.error)),
+        (None, Some((note, true))) => Some((note.clone(), t.error)),
+        (None, Some((note, false))) => Some((note.clone(), t.dim)),
+        (None, None) => None,
+    };
     let mut out = Vec::new();
-    if !test.is_empty() || f.error.is_some() {
+    if !test.is_empty() || message.is_some() {
         out.push(Line::raw(""));
     }
     let color = match f.test {
@@ -1125,8 +1374,12 @@ fn footer_lines(f: &ConnectionFormState, t: &Theme, width: usize) -> Vec<Line<'s
         test.into_iter()
             .map(|row| Line::styled(row, Style::default().fg(color))),
     );
-    if let Some(e) = f.error {
-        out.push(Line::styled(tr(e), Style::default().fg(t.error)));
+    if let Some((text, color)) = message {
+        out.extend(
+            wrap_rows(&text, width)
+                .into_iter()
+                .map(|row| Line::styled(row, Style::default().fg(color))),
+        );
     }
     out
 }
@@ -1257,6 +1510,21 @@ fn body_rows(
                         .collect(),
                 ),
             ),
+            FormField::Uri if f.uri.is_empty() => (
+                Msg::FormUri,
+                vec![Span::styled(super::cut(tr(Msg::FormUriHint), room), dim)],
+            ),
+            FormField::Uri => (Msg::FormUri, text_field(&f.uri)),
+            FormField::Srv => (
+                Msg::FormSrv,
+                choices(vec![
+                    (tr(Msg::No).to_string(), !f.mongo_srv),
+                    (tr(Msg::Yes).to_string(), f.mongo_srv),
+                ]),
+            ),
+            FormField::AuthSource => (Msg::FormAuthSource, text_field(&f.auth_source)),
+            FormField::ReplicaSet => (Msg::FormReplicaSet, text_field(&f.replica_set)),
+            FormField::MongoOptions => (Msg::FormMongoOptions, text_field(&f.mongo_options)),
             FormField::Path => (Msg::FormPath, text_field(&f.path)),
             FormField::Host => (Msg::FormHost, hinted(field, &f.host)),
             FormField::Port => (Msg::FormPort, hinted(field, &f.port)),
@@ -1284,9 +1552,9 @@ fn body_rows(
             FormField::Tls => (
                 Msg::FormTls,
                 choices(
-                    TLS_MODES
-                        .iter()
-                        .map(|(m, name)| (name.to_string(), *m == f.tls))
+                    tls_modes(f.kind)
+                        .into_iter()
+                        .map(|m| (tls_name(f.kind, m), m == f.tls))
                         .collect(),
                 ),
             ),
@@ -1543,6 +1811,10 @@ pub(super) fn form_cursor(
         FormField::Port => shown(&f.port),
         FormField::User => shown(&f.user),
         FormField::Database => shown(&f.database),
+        FormField::Uri => shown(&f.uri),
+        FormField::AuthSource => shown(&f.auth_source),
+        FormField::ReplicaSet => shown(&f.replica_set),
+        FormField::MongoOptions => shown(&f.mongo_options),
         FormField::TlsCa => shown(&f.tls_ca),
         FormField::SshHost => shown(&f.ssh_host),
         FormField::SshUser => shown(&f.ssh_user),
@@ -1586,5 +1858,195 @@ fn tx_default_msg(d: TxDefault) -> Msg {
         TxDefault::Default => Msg::TxDefaultDefault,
         TxDefault::Auto => Msg::TxDefaultAuto,
         TxDefault::Manual => Msg::TxDefaultManual,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::connections::ConnectionStore;
+    use crate::mongo::uri::UriError;
+
+    fn mongo_form() -> ConnectionFormState {
+        let mut f = ConnectionFormState::default();
+        // The same path as `←`/`→` on the Type row.
+        f.select_kind(DriverKind::Mongodb);
+        f
+    }
+
+    #[test]
+    fn mongo_fields_and_defaults() {
+        use FormField as F;
+        let mut f = mongo_form();
+        assert_eq!(f.port, "27017");
+        assert_eq!(
+            f.own_fields(),
+            [
+                F::Name,
+                F::Group,
+                F::Kind,
+                F::Uri,
+                F::Srv,
+                F::Host,
+                F::Port,
+                F::User,
+                F::Password,
+                F::PasswordMode,
+                F::Database,
+                F::AuthSource,
+                F::ReplicaSet,
+                F::MongoOptions,
+                F::Tls,
+                F::Production,
+                F::Ssh
+            ]
+        );
+        f.mongo_srv = true;
+        assert!(!f.own_fields().contains(&F::Port) && !f.own_fields().contains(&F::Ssh));
+        f.tls = TlsMode::VerifyFull;
+        assert!(f.own_fields().contains(&F::TlsCa));
+    }
+
+    #[test]
+    fn pasted_password_never_reaches_the_toml() {
+        let mut f = mongo_form();
+        f.name = "atlas".into();
+        f.field = FormField::Uri;
+        f.paste(
+            "mongodb+srv://app:p%40ss%3Aw@cluster0.x.mongodb.net/loja?authSource=admin&w=majority",
+        );
+        assert!(f.uri.is_empty());
+        assert_eq!(
+            (f.host.as_str(), f.user.as_str(), f.database.as_str()),
+            ("cluster0.x.mongodb.net", "app", "loja")
+        );
+        assert_eq!(
+            f.typed_password().map(|s| s.expose().to_string()),
+            Some("p@ss:w".into())
+        );
+        let (cfg, pw) = f.validate(|| "id".into()).unwrap();
+        assert_eq!(pw.map(|s| s.expose().to_string()), Some("p@ss:w".into()));
+        // Saved through the real writer.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connections.toml");
+        let mut store = ConnectionStore::load(&path).unwrap();
+        store.upsert(cfg);
+        store.save().unwrap();
+        let toml = std::fs::read_to_string(&path).unwrap();
+        assert!(!toml.contains("p@ss") && !toml.contains("p%40ss"), "{toml}");
+        assert!(
+            toml.contains("srv = true")
+                && toml.contains("auth_source = \"admin\"")
+                && toml.contains("options = \"w=majority\""),
+            "{toml}"
+        );
+        assert!(
+            toml.contains("user = \"app\"") && toml.contains("host = \"cluster0.x.mongodb.net\""),
+            "{toml}"
+        );
+    }
+
+    #[test]
+    fn uri_errors_and_notes() {
+        let mut f = mongo_form();
+        assert_eq!(
+            f.apply_uri("mongodb://h1,h2:2/"),
+            Ok(Some(trf(Msg::FormUriFirstHost, &[("n", &2)])))
+        );
+        assert_eq!(f.host, "h1");
+        assert_eq!(
+            f.apply_uri("mongodb://h/?authMechanism=GSSAPI"),
+            Err(UriError::Mechanism("GSSAPI".into()))
+        );
+        f.field = FormField::Uri;
+        f.paste("mongodb://h/?password=x");
+        assert!(matches!(&f.uri_note, Some((t, true)) if t.contains("password")));
+    }
+
+    #[test]
+    fn validate_mongo_rules() {
+        let mut f = mongo_form();
+        f.name = "local".into();
+        f.host = "localhost".into();
+        let (cfg, _) = f.validate(|| "id".into()).unwrap();
+        let ConnectionParams::Network {
+            user,
+            password,
+            mongo,
+            ..
+        } = &cfg.params
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (user.as_str(), *password, mongo.is_some()),
+            ("", PasswordMode::None, true)
+        );
+        f.mongo_srv = true;
+        f.ssh_on = true;
+        f.ssh_host = "bastion".into();
+        assert_eq!(f.validate(|| "id".into()).err(), Some(Msg::FormSrvSsh));
+        f.mongo_srv = false;
+        f.mongo_options = "proxyHost=p".into();
+        assert_eq!(
+            f.validate(|| "id".into()).err(),
+            Some(Msg::FormMongoProxySsh)
+        );
+        f.ssh_on = false;
+        f.mongo_options = "password=x".into();
+        assert_eq!(
+            f.validate(|| "id".into()).err(),
+            Some(Msg::FormMongoOptionsRefused)
+        );
+    }
+
+    #[test]
+    fn edit_round_trips() {
+        let mut f = mongo_form();
+        f.name = "atlas".into();
+        f.host = "cluster0.x.mongodb.net".into();
+        f.user = "app".into();
+        f.mongo_srv = true;
+        f.auth_source = "admin".into();
+        f.replica_set = "atlas-xyz".into();
+        f.mongo_options = "retryWrites=true&w=majority".into();
+        f.tls = TlsMode::VerifyFull;
+        f.tls_ca = "/etc/ca.pem".into();
+        let (cfg, _) = f.validate(|| "id".into()).unwrap();
+        let e = ConnectionFormState::edit(&cfg);
+        assert_eq!(
+            (
+                e.kind,
+                e.mongo_srv,
+                e.auth_source.as_str(),
+                e.replica_set.as_str(),
+                e.mongo_options.as_str(),
+                e.tls,
+                e.tls_ca.as_str(),
+            ),
+            (
+                DriverKind::Mongodb,
+                true,
+                "admin",
+                "atlas-xyz",
+                "retryWrites=true&w=majority",
+                TlsMode::VerifyFull,
+                "/etc/ca.pem",
+            )
+        );
+        let (again, _) = e.validate(|| "other".into()).unwrap();
+        assert_eq!(again, cfg);
+        // Empty fields are saved as absent and read back empty.
+        let mut f = mongo_form();
+        f.name = "local".into();
+        f.host = "localhost".into();
+        let (cfg, _) = f.validate(|| "id".into()).unwrap();
+        let ConnectionParams::Network { mongo, .. } = &cfg.params else {
+            panic!()
+        };
+        assert_eq!(mongo.as_ref(), Some(&MongoParams::default()));
+        let e = ConnectionFormState::edit(&cfg);
+        assert!(!e.mongo_srv && e.auth_source.is_empty() && e.replica_set.is_empty());
+        assert_eq!(e.tls, TlsMode::Prefer);
     }
 }

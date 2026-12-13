@@ -1167,7 +1167,7 @@ impl Modal {
     pub fn click_field(&mut self, hit: FieldHit) -> bool {
         match (self, hit) {
             (Modal::ConnectionForm(f), FieldHit::Form(field)) if f.fields().contains(&field) => {
-                f.field = field;
+                f.focus(field);
             }
             (Modal::Export(st), _) if st.connecting.is_some() => return false,
             (Modal::Export(st), FieldHit::Export(field)) if st.fields().contains(&field) => {
@@ -3804,6 +3804,101 @@ mod tests {
         assert!(text.contains(tr(Msg::FormHint)), "{text}");
         assert!(text.contains('▼'), "{text}");
         insta::assert_snapshot!("network_form_tunnel_80x24", term.backend());
+    }
+
+    /// A MongoDB form as typed by hand, focused on the URI field.
+    fn mongo_modal() -> Modal {
+        let f = ConnectionFormState {
+            name: "loja".into(),
+            kind: DriverKind::Mongodb,
+            host: "db.example.com".into(),
+            port: "27017".into(),
+            user: "app".into(),
+            password: Some(Secret::new("abc".into())),
+            database: "loja".into(),
+            auth_source: "admin".into(),
+            replica_set: "rs0".into(),
+            mongo_options: "w=majority".into(),
+            field: FormField::Uri,
+            ..Default::default()
+        };
+        Modal::ConnectionForm(Box::new(f))
+    }
+
+    #[test]
+    fn mongo_form_snapshots() {
+        init(Locale::PtBr);
+        let mut m = mongo_modal();
+        let term = render_term(&m, 80, 24);
+        let text = screen_text(&term);
+        assert!(text.contains(tr(Msg::FormUriHint)), "{text}");
+        assert!(text.contains(tr(Msg::FormTlsMongoDefault)), "{text}");
+        assert!(!text.contains("verify-ca"), "{text}");
+        assert!(!text.contains(tr(Msg::FormTransactions)), "{text}");
+        assert!(text.contains(tr(Msg::FormPort)), "{text}");
+        assert!(text.contains(tr(Msg::FormSsh)), "{text}");
+        insta::assert_snapshot!("mongo_form_80x24", term.backend());
+
+        let term = crate::i18n::with_locale(Locale::En, || render_term(&m, 80, 24));
+        let text = screen_text(&term);
+        assert!(
+            text.contains("Paste URI") && text.contains("Auth source"),
+            "{text}"
+        );
+        insta::assert_snapshot!("mongo_form_en_80x24", term.backend());
+
+        focus(&mut m, FormField::Srv);
+        m.handle_key(key(KeyCode::Right), 0);
+        assert!(form_of(&m).mongo_srv);
+        let term = render_term(&m, 80, 24);
+        let text = screen_text(&term);
+        assert!(!text.contains(tr(Msg::FormPort)), "{text}");
+        assert!(!text.contains(tr(Msg::FormSsh)), "{text}");
+        insta::assert_snapshot!("mongo_form_srv_80x24", term.backend());
+    }
+
+    #[test]
+    fn pasted_uri_note_shows_until_the_next_key() {
+        init(Locale::PtBr);
+        let mut m = mongo_modal();
+        m.paste("mongodb://h1:27018,h2,h3/?replicaSet=rs1");
+        let f = form_of(&m);
+        assert_eq!(
+            (
+                f.host.as_str(),
+                f.port.as_str(),
+                f.replica_set.as_str(),
+                f.uri.as_str()
+            ),
+            ("h1", "27018", "rs1", "")
+        );
+        let note = trf(Msg::FormUriFirstHost, &[("n", &3)]);
+        assert_eq!(f.uri_note, Some((note.clone(), false)));
+        // Wrapped under the fields, in the form's width.
+        let text = screen_text(&render_term(&m, 80, 24));
+        let head: String = note.chars().take(30).collect();
+        assert!(text.contains(&head), "{text}");
+        m.handle_key(key(KeyCode::Tab), 0);
+        assert_eq!(form_of(&m).uri_note, None);
+
+        // A URI typed by hand is read when the focus leaves the field.
+        focus(&mut m, FormField::Uri);
+        type_in(&mut m, "mongodb://x/?authMechanism=PLAIN");
+        assert_eq!(form_of(&m).host, "h1");
+        m.handle_key(key(KeyCode::Tab), 0);
+        let f = form_of(&m);
+        assert!(
+            matches!(&f.uri_note, Some((t, true)) if t.contains("PLAIN")),
+            "{f:?}"
+        );
+        assert_eq!(f.uri, "mongodb://x/?authMechanism=PLAIN");
+        // And before saving: Enter on the field with a bad URI saves nothing.
+        focus(&mut m, FormField::Uri);
+        assert!(matches!(
+            m.handle_key(key(KeyCode::Enter), 0),
+            ModalOutcome::Stay
+        ));
+        assert!(matches!(&form_of(&m).uri_note, Some((_, true))));
     }
 
     #[test]
