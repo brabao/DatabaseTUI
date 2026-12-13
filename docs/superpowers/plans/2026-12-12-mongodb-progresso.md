@@ -51,7 +51,8 @@ antes da execução, commit `ae6856a`).
 | 8. backend do Mongo e servidor de documentos falso | concluída, revisão limpa | `a9d5d13` |
 | 9. motor JavaScript (QuickJS) | concluída, revisão limpa | `68f69fe` |
 | 10. tipos BSON no JavaScript | concluída, uma rodada de correção, revisão limpa | `889165c`, `6dbaa35` |
-| 11–20 | pendentes | — |
+| 11. API do shell e barreira no motor | concluída, duas rodadas de correção, revisão limpa | `bed0e00`, `a30217f`, `c275a5d` |
+| 12–20 | pendentes | — |
 
 Decisões tomadas na execução:
 
@@ -123,6 +124,22 @@ plano é corrigido na execução, sem reescrever o arquivo do plano):
   (sem isso virava `{}` em silêncio). Qualquer propriedade própria `__bson` é marca: um campo
   de usuário com esse nome é reservado. Datas e regex reais são reconhecidas por
   `JS_IsDate`/`JS_IsRegExp` (duas chamadas `unsafe` com comentário `SAFETY`).
+- Task 11, barreira: os argumentos viram BSON uma vez só, e o mesmo BSON é classificado e
+  enviado. O estado de todo cursor fica numa tabela em Rust, com teto de cursores vivos e de
+  bytes (64 MiB) e leitura de um documento por vez até `min(batchSize, 1000)` ou o orçamento
+  de bytes. `Error.prepareStackTrace` e `Error.stackTraceLimit` são travados no prelúdio
+  (o QuickJS-ng os roda até ao montar a recusa). Erros do servidor são capturáveis; erros
+  do backend e o cancelamento terminam o statement. Cursores sem referência são fechados
+  por um `FinalizationRegistry`. `Engine::set_database` é assíncrona e devolve `Result`.
+- Task 11, limite da garantia da recusa (muda o texto do spec §7.8, ajustado na Task 20): o
+  QuickJS-ng engole o erro não capturável no executor de `Promise`, em geradores assíncronos
+  e em thenables. A garantia passa a ser: nenhum I/O depois de uma recusa, e o resultado do
+  statement é a recusa; JavaScript puro pode correr até a próxima checagem de interrupção.
+  Para que o cancelamento e a recusa terminem o statement mesmo nesses caminhos, a partir
+  da segunda checagem o motor alterna o limite de memória entre 1 byte e o normal (a
+  alocação falha de forma não capturável, e a checagem seguinte volta a lançar um erro não
+  capturável); tudo volta ao normal no fim do statement. Um job que se reenfileira dentro
+  de um laço que captura tudo ainda gira: o cão de guarda da Task 12 cobre esse caso.
 - Disco: o `target/` passou de 50 GB com a compilação incremental; a execução usa
   `CARGO_INCREMENTAL=0`.
 
@@ -134,6 +151,14 @@ Avisos para as próximas tasks:
   posição de erro pega uma linha do prelúdio); checar o cancelamento depois de rodar a fila
   de jobs (senão um cancelamento durante os jobs vira sucesso); e tornar observável, no
   teste, que a recusa não é capturável.
+- Task 12: cão de guarda — se a resposta de um statement cancelado não chega em alguns
+  segundos, a sessão responde `Cancelled`, dá o motor por perdido e cria outro no próximo
+  `execute`; o teste usa o job que se reenfileira dentro de um laço que captura tudo.
+  `Engine::set_database` é `async` e fica na fila atrás de um statement em andamento. Um
+  cursor lido num statement seguinte mantém o comentário da geração em que nasceu (o
+  `killOp` do cancelamento da geração nova não o encontra).
+- Task 14: os streams são soltos na thread do motor, fora do contexto do tokio; o `Drop` do
+  `DocStream` do driver não pode precisar do runtime.
 - Task 12: depois do `Drop` do motor, o `Interrupter` compartilhado fica em `u64::MAX`;
   nunca reusar um `Interrupter` entre motores.
 
@@ -195,6 +220,11 @@ Itens menores deixados para a revisão final da etapa 2a:
   mudado, reatribuir `__dbtui.types`); o escopo de um `Code` com escopo volta com as chaves
   ordenadas; `NumberLong.toJSON` perde precisão acima de 2^53; uma closure `text` sombreia a
   função `text` em `engine/convert.rs`.
+- API do shell (Task 11): um `__dbtui.cursor` chamado direto lista métodos internos no erro
+  de método inexistente; `Shared::throw` ainda usa `throw_type`/`throw_range` do `rquickjs`
+  (mensagem cortada em 256 bytes) ao lado do `throw_error` novo; enquanto o limite de
+  memória está baixo (ver decisões), um cursor solto perde o job de fechamento e a entrada
+  fica até o fim do motor (limitado pelos tetos).
 
 ## Fork do driver
 
