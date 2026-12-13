@@ -109,15 +109,7 @@ impl App {
             return self.copy_result_text();
         }
         let dialect = insert_dialect(self.active_language());
-        // Over the OSC 52 budget the copy cannot reach the terminal anyway:
-        // stop formatting as soon as it is exceeded. With the system
-        // clipboard in use there is no such limit and the whole text is
-        // built here, synchronously.
-        let cap = if self.clipboard.uses_system() {
-            usize::MAX
-        } else {
-            OSC52_MAX / 4 * 3
-        };
+        let cap = self.copy_cap();
         let copied = {
             let Some(tab) = self.tabs.active().results.active() else {
                 return self.nothing_to_copy();
@@ -166,6 +158,18 @@ impl App {
                 }
             }
             None => self.set_status(tr(Msg::ClipboardTooLarge), MessageLevel::Warning),
+        }
+    }
+
+    /// Bytes a copy may take before it is given up. Over the OSC 52 budget
+    /// the copy cannot reach the terminal anyway: formatting stops as soon
+    /// as it is exceeded. With the system clipboard in use there is no such
+    /// limit and the whole text is built here, synchronously.
+    fn copy_cap(&self) -> usize {
+        if self.clipboard.uses_system() {
+            usize::MAX
+        } else {
+            OSC52_MAX / 4 * 3
         }
     }
 
@@ -688,14 +692,17 @@ impl App {
     }
 
     /// Result, text view: copies the whole text.
+    /// Like the grid's copy, it stops past [`App::copy_cap`].
     fn copy_result_text(&mut self) {
+        let cap = self.copy_cap();
         let text = self.tabs.active_mut().results.active_mut().and_then(|t| {
             let view = t.text.as_mut()?;
             view.sync(&t.rs);
-            (view.line_count() > 0).then(|| view.full_text(&t.rs))
+            (view.line_count() > 0).then(|| view.full_text_within(&t.rs, cap))
         });
         match text {
-            Some(text) => self.copy_text(text),
+            Some(Some(text)) => self.copy_text(text),
+            Some(None) => self.set_status(tr(Msg::ClipboardTooLarge), MessageLevel::Warning),
             None => self.nothing_to_copy(),
         }
     }

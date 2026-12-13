@@ -1,11 +1,13 @@
 //! The text view of a result: what the statement printed, then each loaded
 //! row as indented JSON (MongoDB documents in relaxed Extended JSON, SQL
-//! rows as the JSON export writes them).
+//! rows as the JSON export writes them), then the error of a statement that
+//! failed.
 //!
 //! Only a line index is kept per row; the text of a line is written again
 //! each time it is shown, so a large result costs no more memory as text
 //! than as a grid.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use bson::oid::ObjectId;
@@ -16,6 +18,7 @@ use crate::app::nav::{half, Nav, NavInput};
 use crate::db::mongo::convert::relaxed_json;
 use crate::db::types::{Column, Value};
 use crate::export::{json_object, json_or_string, json_string, pretty_json, unique_keys};
+use crate::i18n::{tr, Msg};
 use crate::result::{GridOutcome, ResultSet};
 
 /// Columns the text moves per press of `←`/`→`, as a plan's raw text.
@@ -140,6 +143,8 @@ pub struct TextView {
     log_lines: usize,
     /// `ends[i]`: the lines of rows `0..=i`, the log not counted.
     ends: Vec<usize>,
+    /// Lines the error takes (0: none).
+    error_lines: usize,
 }
 
 impl TextView {
@@ -152,6 +157,7 @@ impl TextView {
             log_entries: 0,
             log_lines: 0,
             ends: Vec::new(),
+            error_lines: 0,
         }
     }
 
@@ -170,6 +176,7 @@ impl TextView {
             self.log_lines += entry.split('\n').count();
         }
         self.log_entries = rs.log.len();
+        self.error_lines = rs.error.as_ref().map_or(0, |e| e.split('\n').count());
         if self.ends.len() == rs.row_count() {
             return;
         }
@@ -183,6 +190,12 @@ impl TextView {
 
     /// Number of lines of the text (as of the last [`TextView::sync`]).
     pub fn line_count(&self) -> usize {
+        self.error_start() + self.error_lines
+    }
+
+    /// The first line of the error, after the log and the rows (the line
+    /// count when there is no error).
+    pub fn error_start(&self) -> usize {
         self.log_lines + self.ends.last().copied().unwrap_or(0)
     }
 
@@ -192,54 +205,81 @@ impl TextView {
     }
 
     /// Lines `range` of the text: the log first, then each row
-    /// pretty-printed (2 spaces). Lines past the end are left out.
+    /// pretty-printed (2 spaces), then the error (its first line after the
+    /// grid's error prefix). Lines past the end are left out.
     pub fn lines(&self, rs: &ResultSet, range: Range<usize>) -> Vec<String> {
         let end = range.end.min(self.line_count());
-        let mut at = range.start;
-        let mut out = Vec::new();
-        if at < self.log_lines {
-            let log = rs.log.iter().flat_map(|e| e.split('\n'));
-            for line in log.skip(at).take(end.saturating_sub(at)) {
-                out.push(line.to_string());
-                at += 1;
+        let start = range.start.min(end);
+        let mut out = Vec::with_capacity(end - start);
+        self.walk(rs, start, |line| {
+            if out.len() >= end - start {
+                return false;
             }
-        }
-        if at >= end {
-            return out;
-        }
-        let writer = RowWriter::new(self.flavor, rs);
-        let line = at - self.log_lines;
-        let mut row = self.ends.partition_point(|&e| e <= line);
-        let mut skip = line - row.checked_sub(1).map_or(0, |r| self.ends[r]);
-        while at < end {
-            let Some(values) = rs.rows().get(row) else {
-                break;
-            };
-            for l in writer.pretty(values).split('\n').skip(skip) {
-                if at >= end {
-                    break;
-                }
-                out.push(l.to_string());
-                at += 1;
-            }
-            row += 1;
-            skip = 0;
-        }
+            out.push(line.into_owned());
+            true
+        });
         out
     }
 
-    /// The whole text (copy).
-    pub fn full_text(&self, rs: &ResultSet) -> String {
-        let writer = RowWriter::new(self.flavor, rs);
-        let rows = rs.rows()[..self.ends.len().min(rs.row_count())]
-            .iter()
-            .map(|r| writer.pretty(r));
-        rs.log
-            .iter()
-            .cloned()
-            .chain(rows)
-            .collect::<Vec<_>>()
-            .join("\n")
+    /// The whole text, lines joined with `\n` (copy); `None` as soon as it
+    /// passes `cap` bytes.
+    pub fn full_text_within(&self, rs: &ResultSet, cap: usize) -> Option<String> {
+        let mut out = String::new();
+        let mut fits = true;
+        self.walk(rs, 0, |line| {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&line);
+            fits = out.len() <= cap;
+            fits
+        });
+        fits.then_some(out)
+    }
+
+    /// Calls `f` on each line from line `from` on, until it returns false
+    /// or the text ends. Only the rows from `from` on are written.
+    fn walk(&self, rs: &ResultSet, from: usize, mut f: impl FnMut(Cow<'_, str>) -> bool) {
+        let mut at = from;
+        if at < self.log_lines {
+            for line in rs.log.iter().flat_map(|e| e.split('\n')).skip(at) {
+                if !f(Cow::Borrowed(line)) {
+                    return;
+                }
+            }
+            at = self.log_lines;
+        }
+        let rows_end = self.error_start();
+        if at < rows_end {
+            let writer = RowWriter::new(self.flavor, rs);
+            let line = at - self.log_lines;
+            let first = self.ends.partition_point(|&e| e <= line);
+            let mut skip = line - first.checked_sub(1).map_or(0, |r| self.ends[r]);
+            for values in rs.rows()[..self.ends.len().min(rs.row_count())]
+                .iter()
+                .skip(first)
+            {
+                for l in writer.pretty(values).split('\n').skip(skip) {
+                    if !f(Cow::Borrowed(l)) {
+                        return;
+                    }
+                }
+                skip = 0;
+            }
+            at = rows_end;
+        }
+        let Some(error) = &rs.error else {
+            return;
+        };
+        for (i, line) in error.split('\n').enumerate().skip(at - rows_end) {
+            let line = match i {
+                0 => Cow::Owned(format!("{}{line}", tr(Msg::ResultErrorPrefix))),
+                _ => Cow::Borrowed(line),
+            };
+            if !f(line) {
+                return;
+            }
+        }
     }
 
     /// Scrolls; `page` is the number of visible lines. Up and down move the
@@ -380,7 +420,10 @@ mod tests {
         assert_eq!(v.line_count(), 7);
         let mut sql = TextView::new(TextFlavor::Rows);
         sql.sync(&rs);
-        assert!(sql.full_text(&rs).contains("\"a\": 2"));
+        assert!(sql
+            .full_text_within(&rs, usize::MAX)
+            .unwrap()
+            .contains("\"a\": 2"));
     }
 
     #[test]
@@ -414,7 +457,7 @@ mod tests {
             ]
         );
         assert_eq!(v.line_count(), all.len());
-        assert_eq!(v.full_text(&rs), all.join("\n"));
+        assert_eq!(v.full_text_within(&rs, usize::MAX).unwrap(), all.join("\n"));
         for start in 0..all.len() {
             for end in start..=all.len() + 1 {
                 assert_eq!(
@@ -432,6 +475,38 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_result_reads_as_its_log_then_its_error() {
+        crate::i18n::init(crate::i18n::Locale::PtBr);
+        let mut rs = ResultSet::failed("boom\nat line 1".into(), None);
+        rs.log = vec!["step 1".into()];
+        let mut v = TextView::new(TextFlavor::Documents);
+        v.sync(&rs);
+        let prefix = crate::i18n::tr(crate::i18n::Msg::ResultErrorPrefix);
+        let want = [
+            "step 1".to_string(),
+            format!("{prefix}boom"),
+            "at line 1".to_string(),
+        ];
+        assert_eq!(v.line_count(), 3);
+        assert_eq!(v.error_start(), 1);
+        assert_eq!(v.lines(&rs, 0..9), want);
+        assert_eq!(v.lines(&rs, 2..3), want[2..]);
+        assert_eq!(v.full_text_within(&rs, usize::MAX), Some(want.join("\n")));
+    }
+
+    #[test]
+    fn full_text_stops_past_the_cap() {
+        let mut rs = ResultSet::new(vec![col("a")]);
+        rs.push_rows((0..1000).map(|i| vec![Value::Int(i)]).collect(), true);
+        let mut v = TextView::new(TextFlavor::Documents);
+        v.sync(&rs);
+        let all = v.full_text_within(&rs, usize::MAX).unwrap();
+        assert_eq!(v.full_text_within(&rs, all.len()), Some(all.clone()));
+        assert_eq!(v.full_text_within(&rs, all.len() - 1), None);
+        assert_eq!(v.full_text_within(&rs, 100), None);
+    }
+
+    #[test]
     fn sql_rows_are_written_as_the_json_export() {
         let mut rs = ResultSet::new(vec![col("id"), col("id"), col("d")]);
         rs.push_rows(
@@ -445,7 +520,7 @@ mod tests {
         let mut v = TextView::new(TextFlavor::Rows);
         v.sync(&rs);
         assert_eq!(
-            v.full_text(&rs),
+            v.full_text_within(&rs, usize::MAX).unwrap(),
             "{\n  \"id\": 1,\n  \"id_2\": \"x\",\n  \"d\": \"2026-12-12\"\n}"
         );
     }

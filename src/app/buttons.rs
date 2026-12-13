@@ -433,13 +433,13 @@ impl App {
         }
         let rs = &tab.rs;
         let ok = rs.error.is_none();
-        // In the text view the grid's own buttons rest; copy takes the text.
+        // In the text view the grid's own buttons rest; copy takes the
+        // text (an error's included).
         let grid_on = tab.text.is_none();
-        let selected = ok
-            && match &tab.text {
-                Some(_) => rs.row_count() > 0 || !rs.log.is_empty(),
-                None => clamp_range(rs, &tab.grid.selection()).is_some(),
-            };
+        let selected = match &tab.text {
+            Some(_) => rs.row_count() > 0 || !rs.log.is_empty() || !ok,
+            None => ok && clamp_range(rs, &tab.grid.selection()).is_some(),
+        };
         let cell = ok
             && grid_on
             && rs
@@ -453,7 +453,7 @@ impl App {
             Msg::BtnText,
             Msg::TipResultText,
             1,
-            ok,
+            true,
             2,
         );
         text.active = !grid_on;

@@ -7,10 +7,12 @@ mod common;
 use bson::spec::BinarySubtype;
 use bson::{doc, oid::ObjectId, Binary, DateTime, Document};
 use crossterm::event::{KeyCode, KeyModifiers};
+use databasetui::app::keys::Action;
 use databasetui::app::layout::Focus;
 use databasetui::db::testing::{register_fake_docs, FakeDocs};
 use databasetui::i18n::{self, tr, trf, Locale, Msg};
 use databasetui::result_text::TextView;
+use databasetui::ui::button_bar::ButtonId;
 
 use common::app::{TestApp, TIMEOUT};
 
@@ -240,6 +242,33 @@ fn print_only_statement_opens_in_text() {
         .unwrap()
         .search
         .is_none());
+}
+
+#[test]
+fn failed_statement_shows_its_log_and_error_as_text() {
+    let mut t = app();
+    // One statement (the `;` is inside the block): it prints, then fails.
+    run(&mut t, "{ print('a'); throw 1 }");
+    let rs = TestApp::result(&t.app).expect("the failed statement's tab");
+    let error = rs.error.clone().expect("the statement failed");
+    assert_eq!(rs.log, ["a"]);
+    let text = t
+        .app
+        .dock_buttons(databasetui::app::layout::BottomTab::Result)
+        .into_iter()
+        .find(|b| b.id == ButtonId::Action(Action::ResultText))
+        .expect("the text button");
+    assert!(text.enabled);
+    t.plain(KeyCode::F(3));
+    t.plain(KeyCode::Char('t'));
+    assert!(text_view(&t).is_some());
+    let s = t.screen();
+    assert!(s.lines().any(|l| l.contains("│a ")), "{s}");
+    let first = error.lines().next().unwrap();
+    assert!(
+        s.contains(&format!("{}{first}", tr(Msg::ResultErrorPrefix))),
+        "{s}"
+    );
 }
 
 /// Set in the child run that takes a test's English snapshot.

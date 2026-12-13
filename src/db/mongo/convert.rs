@@ -158,8 +158,9 @@ fn write_value(out: &mut String, b: &Bson, depth: usize) {
             out.push(']');
         }
         // bson's relaxed `$date` saturates at 9999-12-31 after year 9999 and drops zero
-        // milliseconds: years 1970-9999 are written with milliseconds (as mongosh does),
-        // anything else in the canonical form, as the Extended JSON spec asks.
+        // milliseconds: years 1970-9999 are written with milliseconds, anything else in the
+        // canonical form, as the Extended JSON spec asks. The `.000` is deliberate: it is
+        // mongosh's form, and the text view reads a grid date (`iso_date`) the same way.
         Bson::DateTime(d) => {
             let ms = d.timestamp_millis();
             match iso_date(ms).filter(|_| ms >= 0) {
@@ -462,6 +463,16 @@ mod tests {
         assert_eq!(
             relaxed_json(&Bson::DateTime(DateTime::from_millis(1_797_069_600_000))),
             r#"{"$date":"2026-12-12T10:00:00.000Z"}"#
+        );
+        // The edges of the relaxed range.
+        let date = |ms: i64| relaxed_json(&Bson::DateTime(DateTime::from_millis(ms)));
+        assert_eq!(date(0), r#"{"$date":"1970-01-01T00:00:00.000Z"}"#);
+        assert_eq!(date(-1), r#"{"$date":{"$numberLong":"-1"}}"#);
+        // The last millisecond of 9999 is canonical too: jiff, which formats the ISO
+        // form, ends its range about a day before the end of year 9999.
+        assert_eq!(
+            date(253_402_300_799_999),
+            r#"{"$date":{"$numberLong":"253402300799999"}}"#
         );
     }
 

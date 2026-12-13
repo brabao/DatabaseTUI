@@ -6,7 +6,7 @@ use std::fmt::Display;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, StatefulWidget, Widget};
 use unicode_width::UnicodeWidthChar;
@@ -270,7 +270,7 @@ impl Widget for ResultPanel<'_> {
                 .render(inner, buf, plan);
                 return;
             }
-            if let Some(text) = tab.text.as_mut().filter(|_| tab.rs.error.is_none()) {
+            if let Some(text) = tab.text.as_mut() {
                 // The text takes the grid's place.
                 draw_text(&tab.rs, text, inner, buf, t);
                 return;
@@ -306,29 +306,91 @@ impl Widget for ResultPanel<'_> {
 
 /// Draws the text view of `rs` in `inner`, which is not empty: the visible
 /// lines only, the rows highlighted by the MongoDB shell's lexer (JSON is
-/// JavaScript). The scroll offsets are kept inside the text.
+/// JavaScript) and the error in the error color. The scroll offsets are
+/// kept inside the text.
 fn draw_text(rs: &ResultSet, view: &mut TextView, inner: Rect, buf: &mut Buffer, t: &Theme) {
     view.sync(rs);
     let (height, width) = (usize::from(inner.height), usize::from(inner.width));
     view.scroll = view.scroll.min(view.line_count().saturating_sub(height));
     let lines = view.lines(rs, view.scroll..view.scroll + height);
-    // The end of the longest line shown can come to the right edge.
-    let longest = lines.iter().map(|l| text_width(l)).max().unwrap_or(0);
+    // The end of the longest line shown can come to the right edge; lines
+    // are measured only as far as that edge can go.
+    let reach = view.hscroll.saturating_add(width);
+    let longest = lines
+        .iter()
+        .map(|l| width_up_to(l, reach))
+        .max()
+        .unwrap_or(0);
     view.hscroll = view.hscroll.min(longest.saturating_sub(width));
     for (i, line) in lines.iter().enumerate() {
-        let log = view.scroll + i < view.log_lines();
-        let styled = text_line(line, !log, view.hscroll, t);
+        let n = view.scroll + i;
+        let look = if n < view.log_lines() {
+            LineLook::Plain(t.text)
+        } else if n < view.error_start() {
+            LineLook::Highlighted
+        } else {
+            LineLook::Plain(t.error)
+        };
+        let styled = text_line(line, look, view.hscroll, width, t);
         buf.set_line(inner.x, inner.y + i as u16, &styled, inner.width);
     }
 }
 
-/// `line` of the text view without its first `skip` display columns (a wide
-/// character cut by the edge leaves a blank), colored by token when
-/// `highlight`.
-fn text_line(line: &str, highlight: bool, skip: usize, t: &Theme) -> Line<'static> {
-    let mut colors = vec![t.text; line.len()];
-    if highlight {
-        for tok in tokenize(line) {
+/// How a line of the text view is colored.
+#[derive(Clone, Copy)]
+enum LineLook {
+    /// By token (a row).
+    Highlighted,
+    /// All in one color (the log, the error).
+    Plain(Color),
+}
+
+/// Bytes read past the right edge when a line is highlighted, so a word
+/// cut by the edge (a keyword, a number) is lexed whole.
+const LEX_LOOKAHEAD: usize = 64;
+
+/// Display width of `s`, counted no further than `cap` columns.
+fn width_up_to(s: &str, cap: usize) -> usize {
+    let mut w = 0;
+    for c in s.chars().filter_map(flat_char) {
+        if w >= cap {
+            break;
+        }
+        w += c.width().unwrap_or(0);
+    }
+    w
+}
+
+/// The `width` columns of `line` shown after its first `skip` display
+/// columns (a wide character cut by the edge leaves a blank), colored as
+/// `look` says. Only the part up to the right edge is read (lexed with
+/// [`LEX_LOOKAHEAD`] bytes more), however long the line is.
+fn text_line(line: &str, look: LineLook, skip: usize, width: usize, t: &Theme) -> Line<'static> {
+    let right = skip.saturating_add(width);
+    // The byte where the column `right` starts (the line's end if sooner).
+    let mut at = 0;
+    let cut = line
+        .char_indices()
+        .find(|&(_, c)| {
+            let past = at >= right;
+            at += flat_char(c).and_then(|c| c.width()).unwrap_or(0);
+            past
+        })
+        .map_or(line.len(), |(i, _)| i);
+    let shown = &line[..cut];
+    let mut colors = Vec::new();
+    let color_at = |colors: &[Color], i: usize| match look {
+        LineLook::Plain(c) => c,
+        LineLook::Highlighted => colors.get(i).copied().unwrap_or(t.text),
+    };
+    if let LineLook::Highlighted = look {
+        let mut end = (cut + LEX_LOOKAHEAD).min(line.len());
+        while !line.is_char_boundary(end) {
+            end += 1;
+        }
+        let lexed = &line[..end];
+        colors = vec![t.text; lexed.len()];
+        for tok in tokenize(lexed) {
             colors[tok.start..tok.end].fill(t.token_color(tok.kind));
         }
     }
@@ -336,12 +398,12 @@ fn text_line(line: &str, highlight: bool, skip: usize, t: &Theme) -> Line<'stati
     let mut run = String::new();
     let mut run_color = t.text;
     let mut at = 0;
-    for (i, c) in line.char_indices() {
+    for (i, c) in shown.char_indices() {
         let Some(c) = flat_char(c) else {
             continue;
         };
         let w = c.width().unwrap_or(0);
-        let shown = if at >= skip {
+        let text = if at >= skip {
             Some(c.to_string())
         } else if at + w > skip {
             Some(" ".repeat(at + w - skip))
@@ -349,17 +411,18 @@ fn text_line(line: &str, highlight: bool, skip: usize, t: &Theme) -> Line<'stati
             None
         };
         at += w;
-        let Some(shown) = shown else {
+        let Some(text) = text else {
             continue;
         };
-        if colors[i] != run_color && !run.is_empty() {
+        let color = color_at(&colors, i);
+        if color != run_color && !run.is_empty() {
             spans.push(Span::styled(
                 std::mem::take(&mut run),
                 Style::default().fg(run_color),
             ));
         }
-        run_color = colors[i];
-        run.push_str(&shown);
+        run_color = color;
+        run.push_str(&text);
     }
     if !run.is_empty() {
         spans.push(Span::styled(run, Style::default().fg(run_color)));
@@ -848,6 +911,48 @@ mod tests {
         tabs.next();
         let s = screen(&draw_tabs(&mut tabs, 40, 8));
         assert!(s.contains("#1 ") && !s.contains("#12"), "{s}");
+    }
+
+    /// The text and colors of `l`, one entry per character.
+    fn cells(l: &Line<'_>) -> Vec<(char, Option<Color>)> {
+        l.spans
+            .iter()
+            .flat_map(|s| s.content.chars().map(move |c| (c, s.style.fg)))
+            .collect()
+    }
+
+    #[test]
+    fn text_line_reads_only_up_to_the_edge_with_the_same_colors() {
+        let t = Theme::default();
+        let line = r#"  "k": "v", "n": 12.5, "t": true, "z": null"#;
+        let whole = cells(&text_line(line, LineLook::Highlighted, 0, usize::MAX, &t));
+        assert_eq!(whole.len(), line.len());
+        // Any window shows the whole line's characters and colors, a word
+        // cut by the right edge (`tr|ue`) included.
+        for skip in 0..line.len() {
+            for width in 1..line.len() - skip {
+                let got = cells(&text_line(line, LineLook::Highlighted, skip, width, &t));
+                assert_eq!(got, whole[skip..skip + width], "{skip} {width}");
+            }
+        }
+        // A line of megabytes: only the window comes out.
+        let huge = format!(r#"  "s": "{}", "t": true"#, "x".repeat(4 << 20));
+        let got = cells(&text_line(&huge, LineLook::Highlighted, 2, 10, &t));
+        let text: String = got.iter().map(|c| c.0).collect();
+        assert_eq!(text, r#""s": "xxxx"#);
+        assert_eq!(got[0].1, Some(t.string));
+        let plain = cells(&text_line(&huge, LineLook::Plain(t.error), 0, 5, &t));
+        assert_eq!(
+            plain,
+            [
+                (' ', Some(t.error)),
+                (' ', Some(t.error)),
+                ('"', Some(t.error)),
+                ('s', Some(t.error)),
+                ('"', Some(t.error))
+            ]
+        );
+        assert_eq!(width_up_to(&huge, 30), 30);
     }
 
     #[test]
