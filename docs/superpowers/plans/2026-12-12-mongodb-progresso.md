@@ -49,7 +49,8 @@ antes da execução, commit `ae6856a`).
 | 6. barreira (classes de operação) | concluída, revisão limpa | `471957d` |
 | 7. saída de texto do statement (`Log`) | concluída, revisão limpa | `ba46db0` |
 | 8. backend do Mongo e servidor de documentos falso | concluída, revisão limpa | `a9d5d13` |
-| 9–20 | pendentes | — |
+| 9. motor JavaScript (QuickJS) | concluída, revisão limpa | `68f69fe` |
+| 10–20 | pendentes | — |
 
 Decisões tomadas na execução:
 
@@ -112,10 +113,22 @@ plano é corrigido na execução, sem reescrever o arquivo do plano):
   ou com estágio que não é documento → `Admin`; corpo de item de `bulkWrite` que não é
   documento → `Destructive`). `DbError::OpRefused` vira `ErrorCode::ReadOnly` no CLI/MCP.
 
+- Task 9: o motor ganhou a mensagem `MongoUnsupportedValue` (função ou `Symbol` não
+  convertem para BSON), que o plano exigia sem dar o texto. As colunas de erro do QuickJS-ng
+  já são deslocamentos em bytes UTF-8, o que a decisão 26 pede.
+- Disco: o `target/` passou de 50 GB com a compilação incremental; a execução usa
+  `CARGO_INCREMENTAL=0`.
+
 Avisos para as próximas tasks:
 
 - O teto de 1 MiB do `Log` por statement (com a linha de corte) fica no motor (Tasks 9 e
   11): o worker e o app repassam as entradas sem limite.
+- Task 11 recebe três ajustes do motor: avaliar o prelúdio com `filename` próprio (senão a
+  posição de erro pega uma linha do prelúdio); checar o cancelamento depois de rodar a fila
+  de jobs (senão um cancelamento durante os jobs vira sucesso); e tornar observável, no
+  teste, que a recusa não é capturável.
+- Task 12: depois do `Drop` do motor, o `Interrupter` compartilhado fica em `u64::MAX`;
+  nunca reusar um `Interrupter` entre motores.
 
 - `lang::classify` responde `Select` para todo statement Mongo, menos `use`: serve só como
   dica de paginação (spec §7.5) e nunca como sinal de "seguro". A única garantia é a
@@ -158,6 +171,12 @@ Itens menores deixados para a revisão final da etapa 2a:
   views em `listCollections`, o comentário de `run_command` e o `close` de cursor de
   `aggregate` não têm teste; o comentário do `allow(clippy::large_enum_variant)` em
   `CursorRequest` é fraco.
+- Motor (Task 9): `printjson` monta o texto inteiro antes do teto de 1 MiB do log, e `print`
+  copia a string antes de olhar o limite (memória Rust fora do limite do QuickJS); `to_js`
+  usa a mensagem `MongoUnsupportedValue`, que fala da direção JS→BSON, e os nomes de tipo
+  nela não são traduzidos; um valor final que não converte vira erro sem o prefixo
+  `TypeError` e sem posição, diferente do mesmo erro dentro de `print`; o doc de
+  `Engine::start` não diz que bloqueia alguns milissegundos até o motor ficar pronto.
 
 ## Fork do driver
 
