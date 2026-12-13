@@ -530,7 +530,8 @@ fn html_escape(s: &str) -> String {
 }
 
 /// JSON keys in column order; repeated names become `name_2`, `name_3`, ...
-fn unique_keys(names: &[String]) -> Vec<String> {
+/// Each key is already quoted, as [`json_object`] takes them.
+pub(crate) fn unique_keys(names: &[String]) -> Vec<String> {
     let mut used = std::collections::HashSet::new();
     names
         .iter()
@@ -546,12 +547,15 @@ fn unique_keys(names: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn json_string(s: &str) -> String {
+pub(crate) fn json_string(s: &str) -> String {
     // Serializing a string cannot fail.
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
 }
 
-fn json_object(keys: &[String], row: &[Value]) -> String {
+/// A row as one compact JSON object, as the JSON export writes it: `keys`
+/// (quoted, from [`unique_keys`]) in column order, a [`Value::Missing`]
+/// field left out.
+pub(crate) fn json_object(keys: &[String], row: &[Value]) -> String {
     let mut out = String::from("{");
     let mut first = true;
     for (k, v) in keys.iter().zip(row) {
@@ -714,13 +718,18 @@ fn json_value(v: &Value) -> String {
         Value::Float(f) if f.is_finite() => serde_json::Number::from_f64(*f)
             .map_or_else(|| json_string(&v.full_text()), |n| n.to_string()),
         Value::Decimal(s) if is_json_number(s) => s.clone(),
-        // serde_json only validates; the original text is embedded so key
-        // order and number precision are untouched.
-        Value::Json(s) => match serde_json::from_str::<serde::de::IgnoredAny>(s) {
-            Ok(_) => minify_json(s),
-            Err(_) => json_string(s),
-        },
+        Value::Json(s) => json_or_string(s),
         other => json_string(&other.full_text()),
+    }
+}
+
+/// `s` embedded as it is (minified) when it is valid JSON, else as a JSON
+/// string. serde_json only validates: the original text is kept, so key
+/// order and number precision are untouched.
+pub(crate) fn json_or_string(s: &str) -> String {
+    match serde_json::from_str::<serde::de::IgnoredAny>(s) {
+        Ok(_) => minify_json(s),
+        Err(_) => json_string(s),
     }
 }
 

@@ -1231,6 +1231,9 @@ impl App {
 
     /// Performs `a`, the action a shortcut resolved to.
     fn dispatch(&mut self, a: Action) -> Control {
+        if self.grid_only_in_text(a) {
+            return Control::Continue;
+        }
         match a {
             Action::Run => self.execute(),
             Action::Explain => self.explain(false),
@@ -1300,6 +1303,7 @@ impl App {
             Action::ResultSearch => self.grid_search_begin(),
             Action::ResultNextMatch => self.grid_find(true),
             Action::ResultPrevMatch => self.grid_find(false),
+            Action::ResultText => self.toggle_result_text(),
             Action::PlanToggle => self.plan_edit(PlanTab::toggle),
             Action::PlanCollapse => self.plan_edit(PlanTab::collapse),
             Action::PlanExpand => self.plan_edit(PlanTab::expand),

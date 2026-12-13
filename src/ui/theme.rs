@@ -214,6 +214,20 @@ const NAMES: &str = "dark, light";
 const COLOR_MODES: &str = "auto, truecolor, 256";
 
 impl Theme {
+    /// The color of a token of `kind`, in the editor and in a result's text.
+    pub fn token_color(&self, kind: crate::lang::TokenKind) -> Color {
+        use crate::lang::TokenKind;
+        match kind {
+            TokenKind::Keyword => self.keyword,
+            TokenKind::Identifier | TokenKind::QuotedIdentifier => self.identifier,
+            TokenKind::String => self.string,
+            TokenKind::Number => self.number,
+            TokenKind::Comment => self.comment,
+            TokenKind::Parameter => self.accent,
+            _ => self.text,
+        }
+    }
+
     /// A built-in palette in `mode`.
     fn builtin(palette: Palette, mode: ColorMode) -> Theme {
         let c = match palette {

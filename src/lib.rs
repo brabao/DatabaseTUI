@@ -24,6 +24,7 @@ pub mod output;
 pub mod paths;
 pub mod plan;
 pub mod result;
+pub mod result_text;
 pub mod secrets;
 pub mod session;
 pub mod snippets;

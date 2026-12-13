@@ -818,6 +818,49 @@ fn result_copy_button() {
 }
 
 #[test]
+fn result_text_button() {
+    let mut t = TestApp::with_buttons();
+    run_query(&mut t, "select name from customers");
+    let button = |t: &TestApp, a| dock_button(t, BottomTab::Result, a).expect("on the dock");
+    assert!(!button(&t, Action::ResultText).active);
+    press(&mut t, Action::ResultText, Focus::Bottom);
+    assert!(t
+        .app
+        .tabs()
+        .active()
+        .results
+        .active()
+        .unwrap()
+        .text
+        .is_some());
+    assert!(button(&t, Action::ResultText).active);
+    // SQL rows read as the JSON export's objects.
+    assert!(t.screen().contains("\"name\": "), "{}", t.screen());
+    // The grid's own buttons rest; copy and export still work.
+    for a in [
+        Action::ResultSearch,
+        Action::ViewCell,
+        Action::ResultSelectAll,
+        Action::CopyAs,
+    ] {
+        assert!(!button(&t, a).enabled, "{a:?}");
+    }
+    assert!(button(&t, Action::CopySelection).enabled);
+    assert!(button(&t, Action::ExportResult).enabled);
+    press(&mut t, Action::ResultText, Focus::Bottom);
+    assert!(t
+        .app
+        .tabs()
+        .active()
+        .results
+        .active()
+        .unwrap()
+        .text
+        .is_none());
+    assert!(button(&t, Action::ResultSearch).enabled);
+}
+
+#[test]
 fn result_prev_next_only_with_two_results() {
     let mut t = TestApp::with_buttons();
     run_query(&mut t, "select name from customers");

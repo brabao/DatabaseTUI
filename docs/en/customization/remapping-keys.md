@@ -142,6 +142,7 @@ The names, by table (the list order decides between two of your keys):
 | `[keys.result]` | `search` | Search the grid |
 | `[keys.result]` | `next_match` | Next match |
 | `[keys.result]` | `prev_match` | Previous match |
+| `[keys.result]` | `text` | Result: grid or text |
 | `[keys.plan]` | `prev_tab` | Previous result |
 | `[keys.plan]` | `next_tab` | Next result |
 | `[keys.plan]` | `toggle` | Expand / collapse plan node |

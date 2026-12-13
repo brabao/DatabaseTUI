@@ -96,11 +96,18 @@ changes only whitespace and keyword case, as a single undo step (see [Configurat
 | `/` | Search the grid |
 | `n` | Next match |
 | `N` | Previous match |
+| `t` | Result: grid or text |
 
 `Shift` plus a movement key extends the selection to a range; `Ctrl+A` selects
 everything loaded so far, and `Ctrl+Space` the whole columns of the selection. With
 several cells selected, the status bar shows their sum, average, minimum, maximum and
 count (see [Results](../guides/results.md#selection-totals)).
+
+`t` shows the result as text: what the statement printed, then each loaded row as
+indented JSON (MongoDB documents in relaxed Extended JSON). The movement keys scroll it
+(`Home`/`End` and `←`/`→` sideways), scrolling past the end loads more rows like the
+grid does, and `y` copies the whole text; `t` again goes back to the grid. A MongoDB
+statement that only prints opens in text.
 
 ## Plan (panel focused, on a result tab that shows a plan)
 

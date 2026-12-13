@@ -15,7 +15,7 @@ pub use super::buffer::is_invisible_format;
 use super::buffer::{cell_width_at, cursor_cell, Buffer, Pos};
 use super::tokens::TokenCache;
 use super::vim::VisualSpan;
-use crate::lang::{Token, TokenKind};
+use crate::lang::Token;
 use crate::ui::Theme;
 
 /// Scroll position of an [`EditorView`].
@@ -139,19 +139,6 @@ impl EditorView<'_> {
         }
         // Both fit in u16: bounded by `area` dimensions checked above.
         Some((area.x + (gutter + rel) as u16, area.y + row as u16))
-    }
-
-    fn color_for(&self, kind: TokenKind) -> Color {
-        let t = self.theme;
-        match kind {
-            TokenKind::Keyword => t.keyword,
-            TokenKind::Identifier | TokenKind::QuotedIdentifier => t.identifier,
-            TokenKind::String => t.string,
-            TokenKind::Number => t.number,
-            TokenKind::Comment => t.comment,
-            TokenKind::Parameter => t.accent,
-            _ => t.text,
-        }
     }
 
     /// Adjusts `state` so the cursor is inside the `rows` x `text_w` viewport.
@@ -295,7 +282,7 @@ impl EditorView<'_> {
             let fg = tokens
                 .get(tix)
                 .filter(|t| t.start <= byte)
-                .map_or(self.theme.text, |t| self.color_for(t.kind));
+                .map_or(self.theme.text, |t| self.theme.token_color(t.kind));
             while mix < matches.len() && matches[mix].end <= byte {
                 mix += 1;
             }

@@ -1,9 +1,10 @@
 //! Result grid actions of the [`App`]: copying the selected cell or range,
-//! and exporting the result to a file.
+//! exporting the result to a file, and the text view of a result.
 
 use std::path::Path;
 
 use super::connect::{needs_password, PendingConnect};
+use super::keys::Action;
 use super::layout::{BottomTab, Focus, PanelKey};
 use super::App;
 use crate::clipboard::CopyResult;
@@ -22,6 +23,7 @@ use crate::lang::{language_for, Language};
 use crate::result::{
     clamp_range, find_cell_within, pretty_value, FindOutcome, ResultTab, SearchResume,
 };
+use crate::result_text::{TextFlavor, TextView};
 use crate::sql::Dialect;
 use crate::ui::input_line::{InputOutcome, LineInput};
 use crate::ui::modal::{CopyAsState, ExportFormState, Modal, ModalAction, TextViewState};
@@ -103,6 +105,9 @@ impl App {
     /// Result: copies the selected cell (its full value) or range (in the
     /// current copy format) of the result tab shown.
     pub(super) fn copy_selection(&mut self) {
+        if self.shows_text() {
+            return self.copy_result_text();
+        }
         let dialect = insert_dialect(self.active_language());
         // Over the OSC 52 budget the copy cannot reach the terminal anyway:
         // stop formatting as soon as it is exceeded. With the system
@@ -633,7 +638,79 @@ impl App {
     fn nothing_to_copy(&mut self) {
         self.set_status(tr(Msg::NothingToCopy), MessageLevel::Warning);
     }
+
+    /// Result: shows the result tab shown as text, or as the grid again
+    /// (nothing on a plan, which has its own text). MongoDB rows read as
+    /// documents, the others as the JSON export's objects.
+    pub(super) fn toggle_result_text(&mut self) {
+        let flavor = match self.active_language() {
+            Language::MongoShell => TextFlavor::Documents,
+            Language::Sql(_) => TextFlavor::Rows,
+        };
+        let Some(t) = self.tabs.active_mut().results.active_mut() else {
+            return;
+        };
+        if t.plan.is_some() {
+            return;
+        }
+        t.text = match t.text {
+            Some(_) => None,
+            None => {
+                if let Some(s) = t.search.as_mut() {
+                    s.editing = false;
+                }
+                Some(TextView::new(flavor))
+            }
+        };
+    }
+
+    /// Whether the result tab shown is in the text view.
+    pub(super) fn shows_text(&self) -> bool {
+        self.tabs
+            .active()
+            .results
+            .active()
+            .is_some_and(|t| t.plan.is_none() && t.text.is_some())
+    }
+
+    /// In the text view the grid's own actions (`a` is one of them) only
+    /// say how to get back to the grid; returns whether `a` was stopped.
+    pub(super) fn grid_only_in_text(&mut self, a: Action) -> bool {
+        if !GRID_ONLY.contains(&a) || !self.shows_text() {
+            return false;
+        }
+        let key = self.bindings.key_hint(Action::ResultText);
+        self.set_status(
+            trf(Msg::ResultTextGridOnly, &[("key", &key)]),
+            MessageLevel::Warning,
+        );
+        true
+    }
+
+    /// Result, text view: copies the whole text.
+    fn copy_result_text(&mut self) {
+        let text = self.tabs.active_mut().results.active_mut().and_then(|t| {
+            let view = t.text.as_mut()?;
+            view.sync(&t.rs);
+            (view.line_count() > 0).then(|| view.full_text(&t.rs))
+        });
+        match text {
+            Some(text) => self.copy_text(text),
+            None => self.nothing_to_copy(),
+        }
+    }
 }
+
+/// The result actions that need the grid (see [`App::grid_only_in_text`]).
+const GRID_ONLY: [Action; 7] = [
+    Action::ResultSearch,
+    Action::ResultNextMatch,
+    Action::ResultPrevMatch,
+    Action::ViewCell,
+    Action::ResultSelectAll,
+    Action::ResultSelectColumn,
+    Action::CopyAs,
+];
 
 #[cfg(test)]
 mod tests {

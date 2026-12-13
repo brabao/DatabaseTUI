@@ -143,6 +143,7 @@ Os nomes, por tabela (a ordem da lista decide entre duas teclas suas):
 | `[keys.result]` | `search` | Buscar na grade |
 | `[keys.result]` | `next_match` | Próxima ocorrência |
 | `[keys.result]` | `prev_match` | Ocorrência anterior |
+| `[keys.result]` | `text` | Resultado: grade ou texto |
 | `[keys.plan]` | `prev_tab` | Resultado anterior |
 | `[keys.plan]` | `next_tab` | Próximo resultado |
 | `[keys.plan]` | `toggle` | Expandir / recolher nó do plano |

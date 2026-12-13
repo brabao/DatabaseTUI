@@ -98,11 +98,18 @@ arquivo inteiro, só muda espaços e a caixa das palavras-chave, num único pass
 | `/` | Buscar na grade |
 | `n` | Próxima ocorrência |
 | `N` | Ocorrência anterior |
+| `t` | Resultado: grade ou texto |
 
 `Shift` com uma tecla de movimento estende a seleção para um intervalo; `Ctrl+A`
 seleciona tudo o que já foi carregado, e `Ctrl+Space` as colunas inteiras da seleção. Com
 várias células selecionadas, a barra de status mostra soma, média, mínimo, máximo e
 quantidade (veja [Resultados](../guides/results.md#totais-da-seleção)).
+
+`t` mostra o resultado como texto: o que o statement imprimiu e depois cada linha
+carregada como JSON indentado (documentos do MongoDB em Extended JSON relaxado). As teclas
+de movimento rolam o texto (`Home`/`End` e `←`/`→` para os lados), rolar além do fim
+carrega mais linhas como na grade, e `y` copia o texto inteiro; `t` de novo volta para a
+grade. Um statement do MongoDB que só imprime já abre em texto.
 
 ## Plano (painel em foco, numa aba de resultado que mostra um plano)
 

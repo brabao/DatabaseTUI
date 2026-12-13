@@ -157,6 +157,22 @@ fn write_value(out: &mut String, b: &Bson, depth: usize) {
             }
             out.push(']');
         }
+        // bson's relaxed `$date` saturates at 9999-12-31 after year 9999 and drops zero
+        // milliseconds: years 1970-9999 are written with milliseconds (as mongosh does),
+        // anything else in the canonical form, as the Extended JSON spec asks.
+        Bson::DateTime(d) => {
+            let ms = d.timestamp_millis();
+            match iso_date(ms).filter(|_| ms >= 0) {
+                Some(iso) => {
+                    out.push_str("{\"$date\":");
+                    write_str(out, &iso);
+                    out.push('}');
+                }
+                None => {
+                    let _ = write!(out, "{{\"$date\":{{\"$numberLong\":\"{ms}\"}}}}");
+                }
+            }
+        }
         Bson::Timestamp(t) => {
             let _ = write!(
                 out,
@@ -417,6 +433,36 @@ mod tests {
     fn dates_outside_the_iso_range_keep_extended_json() {
         let far = Bson::DateTime(DateTime::from_millis(i64::MAX));
         assert!(matches!(to_value(&far), Value::Other(s) if s.starts_with("{\"$date\"")));
+    }
+
+    #[test]
+    fn dates_past_year_9999_are_written_canonical() {
+        // bson's relaxed `$date` saturates at 9999-12-31 after year 9999.
+        let ms = 253_402_300_800_000i64; // 10000-01-01T00:00:00Z
+        let far = Bson::DateTime(DateTime::from_millis(ms));
+        assert_eq!(
+            relaxed_json(&far),
+            format!(r#"{{"$date":{{"$numberLong":"{ms}"}}}}"#)
+        );
+        assert_eq!(
+            to_value(&far),
+            Value::Other(format!(r#"{{"$date":{{"$numberLong":"{ms}"}}}}"#))
+        );
+        // Two days earlier (jiff, which formats, stops a day before the end of 9999).
+        let late = Bson::DateTime(DateTime::from_millis(ms - 2 * 86_400_000));
+        assert_eq!(
+            relaxed_json(&late),
+            r#"{"$date":"9999-12-30T00:00:00.000Z"}"#
+        );
+        let before_zero = Bson::DateTime(DateTime::from_millis(-62_167_219_200_001));
+        assert_eq!(
+            relaxed_json(&before_zero),
+            r#"{"$date":{"$numberLong":"-62167219200001"}}"#
+        );
+        assert_eq!(
+            relaxed_json(&Bson::DateTime(DateTime::from_millis(1_797_069_600_000))),
+            r#"{"$date":"2026-12-12T10:00:00.000Z"}"#
+        );
     }
 
     fn names(cols: &[Column]) -> Vec<&str> {

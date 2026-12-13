@@ -1,22 +1,26 @@
-//! Result panel: draws the active [`ResultTabs`] tab as a scrollable grid,
-//! below a strip of tab labels when the run produced several results.
+//! Result panel: draws the active [`ResultTabs`] tab as a scrollable grid
+//! (or as text), below a strip of tab labels when the run produced several
+//! results.
 
 use std::fmt::Display;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, StatefulWidget, Widget};
+use unicode_width::UnicodeWidthChar;
 
 use crate::app::keys::{Action, Bindings};
 use crate::db::types::Value;
 use crate::fuzzy::fold;
 use crate::i18n::{tr, trf, Msg};
+use crate::mongo::tokenize;
 use crate::result::{
-    cell_matches, cell_text_prefix, fit, text_width, GridState, ResultSet, ResultTab, ResultTabs,
-    CELL_READ_LIMIT,
+    cell_matches, cell_text_prefix, fit, flat_char, text_width, GridState, ResultSet, ResultTab,
+    ResultTabs, CELL_READ_LIMIT,
 };
+use crate::result_text::TextView;
 use crate::ui::hit::{HitMap, Target};
 use crate::ui::icons::{glyph, Icon, IconSet};
 use crate::ui::plan_view::{self, PlanView};
@@ -47,10 +51,16 @@ pub struct ResultPanel<'a> {
     pub hits: Option<&'a mut HitMap>,
 }
 
-/// Number of data rows visible in a panel of `area` showing `results`
-/// (borders, header and the tab strip excluded).
+/// Number of data rows (or lines of the text view) visible in a panel of
+/// `area` showing `results` (borders, the grid's header and search input,
+/// and the tab strip excluded).
 pub fn page_height(area: Rect, results: &ResultTabs) -> usize {
-    (area.height as usize).saturating_sub(3 + strip_rows(results) + search_rows(results))
+    let grid = if results.active().is_some_and(|t| t.text.is_some()) {
+        0
+    } else {
+        1 + search_rows(results)
+    };
+    (area.height as usize).saturating_sub(2 + strip_rows(results) + grid)
 }
 
 /// Lines taken by the search input: one while the active tab's is edited.
@@ -260,6 +270,11 @@ impl Widget for ResultPanel<'_> {
                 .render(inner, buf, plan);
                 return;
             }
+            if let Some(text) = tab.text.as_mut().filter(|_| tab.rs.error.is_none()) {
+                // The text takes the grid's place.
+                draw_text(&tab.rs, text, inner, buf, t);
+                return;
+            }
             let search = tab.search.as_ref().filter(|s| !s.text.is_empty());
             let needle = search.map(|s| fold(&s.text));
             // While editing, the last line is the search input.
@@ -287,6 +302,69 @@ impl Widget for ResultPanel<'_> {
             );
         }
     }
+}
+
+/// Draws the text view of `rs` in `inner`, which is not empty: the visible
+/// lines only, the rows highlighted by the MongoDB shell's lexer (JSON is
+/// JavaScript). The scroll offsets are kept inside the text.
+fn draw_text(rs: &ResultSet, view: &mut TextView, inner: Rect, buf: &mut Buffer, t: &Theme) {
+    view.sync(rs);
+    let (height, width) = (usize::from(inner.height), usize::from(inner.width));
+    view.scroll = view.scroll.min(view.line_count().saturating_sub(height));
+    let lines = view.lines(rs, view.scroll..view.scroll + height);
+    // The end of the longest line shown can come to the right edge.
+    let longest = lines.iter().map(|l| text_width(l)).max().unwrap_or(0);
+    view.hscroll = view.hscroll.min(longest.saturating_sub(width));
+    for (i, line) in lines.iter().enumerate() {
+        let log = view.scroll + i < view.log_lines();
+        let styled = text_line(line, !log, view.hscroll, t);
+        buf.set_line(inner.x, inner.y + i as u16, &styled, inner.width);
+    }
+}
+
+/// `line` of the text view without its first `skip` display columns (a wide
+/// character cut by the edge leaves a blank), colored by token when
+/// `highlight`.
+fn text_line(line: &str, highlight: bool, skip: usize, t: &Theme) -> Line<'static> {
+    let mut colors = vec![t.text; line.len()];
+    if highlight {
+        for tok in tokenize(line) {
+            colors[tok.start..tok.end].fill(t.token_color(tok.kind));
+        }
+    }
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut run = String::new();
+    let mut run_color = t.text;
+    let mut at = 0;
+    for (i, c) in line.char_indices() {
+        let Some(c) = flat_char(c) else {
+            continue;
+        };
+        let w = c.width().unwrap_or(0);
+        let shown = if at >= skip {
+            Some(c.to_string())
+        } else if at + w > skip {
+            Some(" ".repeat(at + w - skip))
+        } else {
+            None
+        };
+        at += w;
+        let Some(shown) = shown else {
+            continue;
+        };
+        if colors[i] != run_color && !run.is_empty() {
+            spans.push(Span::styled(
+                std::mem::take(&mut run),
+                Style::default().fg(run_color),
+            ));
+        }
+        run_color = colors[i];
+        run.push_str(&shown);
+    }
+    if !run.is_empty() {
+        spans.push(Span::styled(run, Style::default().fg(run_color)));
+    }
+    Line::from(spans)
 }
 
 /// Draws one result (its error, or its grid) in `inner`, which is not empty.

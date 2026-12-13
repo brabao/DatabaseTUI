@@ -21,6 +21,7 @@ use crate::i18n::{tr, trf, Msg};
 use crate::lang::{split_statements, Language};
 use crate::output::{EntryUpdate, NewEntry, RunSource, RunStatus};
 use crate::result::{GridOutcome, ResultSet};
+use crate::result_text::{TextFlavor, TextView};
 use crate::sql::params::{BoundParams, Origin, RunParams};
 use crate::sql::safety::{destructive, DestructiveReason};
 use crate::sql::{is_explain, parts_at, Dialect};
@@ -665,7 +666,8 @@ impl App {
         }
     }
 
-    /// Result: moves the cursor of the result tab shown.
+    /// Result: moves the cursor of the result tab shown (or scrolls its
+    /// text).
     pub(super) fn grid_nav(&mut self, n: NavInput) {
         if self.shows_plan() {
             return self.plan_nav(n);
@@ -678,7 +680,11 @@ impl App {
         let Some(t) = tab.results.active_mut() else {
             return;
         };
-        if t.grid.nav(&t.rs, n, h) == GridOutcome::NeedMore {
+        let outcome = match t.text.as_mut() {
+            Some(text) => text.nav(&t.rs, n, h),
+            None => t.grid.nav(&t.rs, n, h),
+        };
+        if outcome == GridOutcome::NeedMore {
             self.fetch_more();
         }
     }
@@ -1543,6 +1549,14 @@ fn statement_event(
                 }
                 if without_rows && !planned {
                     tab.results.finish_without_rows(index, is_last);
+                    // What it printed is all there is to see: show it as
+                    // text. Only MongoDB prints, so its rows would be
+                    // documents.
+                    if let Some(t) = tab.results.current_mut().filter(|t| {
+                        t.index == index && t.rs.columns().is_empty() && !t.rs.log.is_empty()
+                    }) {
+                        t.text = Some(TextView::new(TextFlavor::Documents));
+                    }
                 }
             }
             let mut cmds: Vec<HistoryCommand> = e.into_iter().collect();

@@ -11,6 +11,7 @@ use crate::app::nav::{half, Nav, NavInput};
 use crate::db::types::{Column, ExecSummary, Value};
 use crate::fuzzy::fold_into;
 use crate::plan::{Plan, PlanNode};
+use crate::result_text::TextView;
 use crate::ui::input_line::LineInput;
 
 /// Characters read from a cell when drawing and when searching, so what is
@@ -152,6 +153,8 @@ pub struct ResultTab {
     pub search_resume: Option<SearchResume>,
     /// The plan of an explained statement, shown in place of the grid.
     pub plan: Option<Box<PlanTab>>,
+    /// The result as text, shown in place of the grid (`None`: the grid).
+    pub text: Option<TextView>,
     /// The last aggregates of the grid's selection (status bar).
     pub aggregates: AggregateCache,
 }

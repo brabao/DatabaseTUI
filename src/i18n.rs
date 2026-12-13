@@ -718,6 +718,9 @@ pub enum Msg {
     NothingToCopy,
     /// No cell is selected (nothing to view).
     NoCell,
+    /// A grid action was asked for in the text view; arg `key` (the key
+    /// back to the grid).
+    ResultTextGridOnly,
     /// Key help (Result): view the whole cell value.
     KeyViewCell,
     /// Key help (Output): view the whole SQL of the entry.
@@ -1301,6 +1304,8 @@ pub enum Msg {
     BtnSelectAll,
     /// Button: switch the plan between tree and raw text.
     BtnTreeText,
+    /// Button: show the result as text, or the grid again.
+    BtnText,
     /// Button: show the details of the selected plan node.
     BtnDetails,
     /// Button: expand or collapse the selected node or call.
@@ -1387,6 +1392,8 @@ pub enum Msg {
     TipNextResult,
     /// Tooltip: Switch between the plan tree and its text
     TipPlanRaw,
+    /// Tooltip: Show the result as text (JSON)
+    TipResultText,
     /// Tooltip: Show the selected node's details
     TipPlanDetails,
     /// Tooltip: Expand or collapse the selected node
@@ -1783,6 +1790,8 @@ pub enum Msg {
     KeyPlanDetails,
     /// Key help and palette: switch between the plan tree and its raw text.
     KeyPlanRaw,
+    /// Key help and palette: switch a result between the grid and text.
+    KeyResultText,
     /// Key help and palette: copy the raw text of the plan.
     KeyPlanCopyRaw,
     /// Welcome screen (first start): the greeting.
@@ -2666,6 +2675,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::CopiedRows) => "{n} linhas copiadas ({format})",
         (Locale::En, Msg::NoCell) => "No cell selected",
         (Locale::PtBr, Msg::NoCell) => "Nenhuma célula selecionada",
+        (Locale::En, Msg::ResultTextGridOnly) => "This works in the grid; {key} goes back to it.",
+        (Locale::PtBr, Msg::ResultTextGridOnly) => "Isto funciona na grade; {key} volta para ela.",
         (Locale::En, Msg::KeyViewCell) => "View value",
         (Locale::PtBr, Msg::KeyViewCell) => "Ver valor",
         (Locale::En, Msg::KeyViewSql) => "View full SQL",
@@ -3379,6 +3390,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::BtnSelectAll) => "Selecionar tudo",
         (Locale::En, Msg::BtnTreeText) => "Tree/Text",
         (Locale::PtBr, Msg::BtnTreeText) => "Árvore/Texto",
+        (Locale::En, Msg::BtnText) => "Text",
+        (Locale::PtBr, Msg::BtnText) => "Texto",
         (Locale::En, Msg::BtnDetails) => "Details",
         (Locale::PtBr, Msg::BtnDetails) => "Detalhes",
         (Locale::En, Msg::BtnExpand) => "Expand",
@@ -3465,6 +3478,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::TipNextResult) => "Mostra o próximo resultado",
         (Locale::En, Msg::TipPlanRaw) => "Switch between the plan tree and its text",
         (Locale::PtBr, Msg::TipPlanRaw) => "Alterna entre a árvore do plano e o texto",
+        (Locale::En, Msg::TipResultText) => "Show the result as text (JSON)",
+        (Locale::PtBr, Msg::TipResultText) => "Mostrar o resultado como texto (JSON)",
         (Locale::En, Msg::TipPlanDetails) => "Show the selected node's details",
         (Locale::PtBr, Msg::TipPlanDetails) => "Mostra os detalhes do nó selecionado",
         (Locale::En, Msg::TipPlanExpand) => "Expand or collapse the selected node",
@@ -3845,6 +3860,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::KeyPlanDetails) => "Detalhes do nó do plano",
         (Locale::En, Msg::KeyPlanRaw) => "Plan: tree / raw text",
         (Locale::PtBr, Msg::KeyPlanRaw) => "Plano: árvore / texto bruto",
+        (Locale::En, Msg::KeyResultText) => "Result: grid or text",
+        (Locale::PtBr, Msg::KeyResultText) => "Resultado: grade ou texto",
         (Locale::En, Msg::KeyPlanCopyRaw) => "Copy plan text",
         (Locale::PtBr, Msg::KeyPlanCopyRaw) => "Copiar texto do plano",
         (Locale::En, Msg::WelcomeHeading) => "Welcome to databasetui!",
