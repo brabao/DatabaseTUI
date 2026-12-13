@@ -52,8 +52,9 @@ const READ_BATCH: usize = 100;
 /// The most documents one read buffers, whatever `batchSize` says.
 const READ_MAX: usize = 1000;
 
-/// About the most bytes (of BSON) one read buffers: it stops at the first document that
-/// reaches it, and asks for no more documents than that many of the average size seen fit.
+/// About the most bytes (of BSON) one read buffers: it asks the stream for one document
+/// at a time and stops at the first that reaches it, so it goes past it by less than one
+/// document (at most 16 MiB).
 const READ_BYTES: usize = 16 << 20;
 
 /// The most cursors an engine holds (made and not yet closed); one more is an error.
@@ -947,7 +948,9 @@ impl Shared {
     /// Reads the next batch of `entry` into its buffer when the buffer is empty: up to its
     /// batch size ([`Cursor::batch_size`]), about [`READ_BYTES`] at most, and no more than
     /// [`CURSOR_BYTES`] leaves room for besides what the `others` hold (a read with no room
-    /// left is an error).
+    /// left is an error). One document at a time: `next_batch` answers as many as asked
+    /// whatever their size, and the driver buffers the server's batches anyway, so a call
+    /// per document costs no round trip.
     fn read_batch(&self, ctx: &Ctx<'_>, entry: &mut Cursor, others: usize) -> rquickjs::Result<()> {
         if !entry.buffered.is_empty() || matches!(entry.stream, Stream::Exhausted) {
             return Ok(());
@@ -969,12 +972,7 @@ impl Shared {
             let Stream::Open(stream) = &mut entry.stream else {
                 break;
             };
-            // One document first, then as many as fit what is left at the average size.
-            let step = match bytes.checked_div(got) {
-                Some(average) => ((budget - bytes) / average.max(1)).clamp(1, want - got),
-                None => 1,
-            };
-            let docs = self.io(ctx, stream.next_batch(step))?;
+            let docs = self.io(ctx, stream.next_batch(1))?;
             if docs.is_empty() {
                 // Dropping the stream closes it.
                 entry.stream = Stream::Exhausted;

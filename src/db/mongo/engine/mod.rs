@@ -42,10 +42,13 @@
 //! kept error. Plain JavaScript may still run until the next interrupt check or
 //! allocation: the interrupt handler stops the statement while an error is kept, and once
 //! it stops it a second time (the first stop's error was dropped) the engine lowers the
-//! heap limit below what is in use (`Shared::clamp`), so the next allocation fails too. The
-//! limit comes back before the next statement. Code that catches everything in a loop
-//! around one of those paths can still run (past the clamp QuickJS throws `null`); the
-//! session's watchdog is the last resort.
+//! heap limit below what is in use (`Shared::clamp`), so the next allocation fails too.
+//! While it is low QuickJS throws `null` (catchable) for any error, so the limit goes back
+//! up at the next stop and down again at the one after, by turns: every other stop throws
+//! an uncatchable error again. The limit comes back for good before the next statement.
+//! Tested against those paths with and without a `catch` around them; nothing proves it
+//! for every program (where each stop falls depends on the loop), so the session's
+//! watchdog is the last resort.
 
 pub mod convert;
 mod shell;
@@ -381,37 +384,55 @@ impl Shared {
         let stop = self.interrupter.is_interrupted(self.generation.get())
             || self.kept.try_borrow().map_or(true, |k| k.is_some());
         if stop {
-            self.stops.set(self.stops.get().saturating_add(1));
-            if self.stops.get() >= 2 {
-                self.clamp();
+            let n = self.stops.get().saturating_add(1);
+            self.stops.set(n);
+            match n {
+                0 | 1 => {}
+                // On at the even stops, off at the odd ones: the error of the stop after
+                // one that lowered the limit is made again, uncatchable.
+                n if n % 2 == 0 => self.clamp(),
+                _ => self.lift(),
             }
         }
         stop
     }
 
     /// Lowers the heap limit below what is in use, to one byte, and stops the automatic
-    /// garbage collection, so that every allocation fails from now on: the outer frames of
-    /// the paths of QuickJS-ng that drop an uncatchable error (`new Promise`, `.next()`, a
-    /// new job) allocate. Not "what is in use": QuickJS counts the usable size of each
-    /// block and checks the size asked for, so a loop that frees what each turn allocates
-    /// finds room below that limit again (an async generator loop ran forever so). The
-    /// price: QuickJS cannot make the error of a failed allocation (nor of a later
-    /// interrupt) either, and throws `null`, which a `catch` can take; the statement ends at
-    /// the first frame that does not catch it. Only for a statement that is over (a cancel,
-    /// a kept error); [`Shared::unclamp`] undoes it before the next one.
+    /// garbage collection, so that every allocation fails: the outer frames of the paths
+    /// of QuickJS-ng that drop an uncatchable error (`new Promise`, `.next()`, a new job)
+    /// allocate. Not "what is in use": QuickJS counts the usable size of each block and
+    /// checks the size asked for, so a loop that frees what each turn allocates finds room
+    /// below that limit again (an async generator loop ran forever so). While the limit is
+    /// low QuickJS cannot make any error either (the one of a failed allocation, of an
+    /// interrupt) and throws `null`, which a `catch` can take: so the next stop lifts it
+    /// again ([`Shared::lift`]), and the stop after that one throws an uncatchable error
+    /// again (a loop that catches everything around a path that drops it ends there).
+    /// Only for a statement that is over (a cancel, a kept error); [`Shared::unclamp`]
+    /// undoes it all before the next one.
     fn clamp(&self) {
         let rt = self.rt.get();
-        if rt.is_null() || self.clamped.get().is_some() {
+        if rt.is_null() {
             return;
         }
         // SAFETY: `rt` is the live runtime of this thread's context (set by `install`; the
         // runtime outlives every call of the engine); these calls only read and set fields
         // of it.
         unsafe {
-            self.clamped.set(Some(qjs::JS_GetGCThreshold(rt)));
-            qjs::JS_SetGCThreshold(rt, qjs::size_t::MAX);
+            if self.clamped.get().is_none() {
+                self.clamped.set(Some(qjs::JS_GetGCThreshold(rt)));
+                qjs::JS_SetGCThreshold(rt, qjs::size_t::MAX);
+            }
             // Not 0, which is "no limit".
             qjs::JS_SetMemoryLimit(rt, 1);
+        }
+    }
+
+    /// Puts back the heap limit [`Shared::clamp`] lowered (the garbage collection stays
+    /// off until [`Shared::unclamp`]).
+    fn lift(&self) {
+        if self.clamped.get().is_some() {
+            // SAFETY: as in `clamp`.
+            unsafe { qjs::JS_SetMemoryLimit(self.rt.get(), memory_limit()) };
         }
     }
 
@@ -420,8 +441,7 @@ impl Shared {
         if let Some(threshold) = self.clamped.take() {
             // SAFETY: as in `clamp`.
             unsafe {
-                let limit = qjs::size_t::try_from(MEMORY_LIMIT).unwrap_or(qjs::size_t::MAX);
-                qjs::JS_SetMemoryLimit(self.rt.get(), limit);
+                qjs::JS_SetMemoryLimit(self.rt.get(), memory_limit());
                 qjs::JS_SetGCThreshold(self.rt.get(), threshold);
             }
             ctx.run_gc();
@@ -783,6 +803,11 @@ fn install<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, database: &str) -> rquickjs
     point_db(ctx, database)
 }
 
+/// [`MEMORY_LIMIT`] as QuickJS takes it.
+fn memory_limit() -> qjs::size_t {
+    qjs::size_t::try_from(MEMORY_LIMIT).unwrap_or(qjs::size_t::MAX)
+}
+
 /// Runs every queued job, whatever each one throws.
 fn drain_jobs(ctx: &Ctx<'_>) {
     while ctx.drain_jobs().is_err() {}
@@ -1122,6 +1147,16 @@ mod tests {
             (
                 3,
                 "const t = {then() { Promise.resolve(t); for (;;) {} }}; Promise.resolve(t)",
+            ),
+            // Past a dropped stop, a loop that catches everything still ends: the limit
+            // goes back up at the next stop, whose error is uncatchable again.
+            (
+                4,
+                "new Promise(() => { for (;;) {} }); for (;;) { try { for (;;) {} } catch (e) {} }",
+            ),
+            (
+                5,
+                "for (;;) { try { new Promise(() => { for (;;) {} }) } catch (e) {} }",
             ),
         ] {
             let stop = e.interrupter();
@@ -2001,6 +2036,9 @@ mod shell_tests {
             "const t = {then() { Promise.resolve(t); db.pedidos.insertOne({}) }}; \
              Promise.resolve(t)",
             "for (;;) { new Promise(() => { db.pedidos.insertOne({}) }); db.pedidos.findOne() }",
+            // Loops that catch everything end too (the limit goes up and down by turns).
+            "new Promise(() => db.pedidos.insertOne({})); for (;;) { try { for (;;) {} } catch (e) {} }",
+            "for (;;) { try { new Promise(() => { db.pedidos.insertOne({}) }) } catch (e) {} }",
         ] {
             let got = tokio::time::timeout(std::time::Duration::from_secs(10), e.eval(js, 1))
                 .await
@@ -2033,8 +2071,10 @@ mod shell_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_cursors_in_rust_are_bounded() {
         let many: Vec<Document> = (0..1500).map(|i| doc! {"_id": i}).collect();
-        let huge: Vec<Document> = (0..40)
-            .map(|i| doc! {"_id": i, "s": "x".repeat(1 << 20)})
+        // A small document first, then large ones: a read must not size its next asks by
+        // the first.
+        let huge: Vec<Document> = std::iter::once(doc! {"_id": -1})
+            .chain((0..40).map(|i| doc! {"_id": i, "s": "x".repeat(1 << 20)}))
             .collect();
         let server = register_fake_docs(
             FakeDocs::new("fake://shell-cursor-caps")
@@ -2090,7 +2130,7 @@ mod shell_tests {
             })) => assert_eq!(buffered.len(), 1000),
             other => panic!("{:?}", other.err()),
         }
-        // ... and about 16 MiB: 16 documents of 1 MiB (the 16th reaches it).
+        // ... and about 16 MiB: the small one and 16 of 1 MiB (the 16th reaches it).
         match e
             .eval(
                 "const h = db.huge.find().batchSize(1000); h.hasNext(); h",
@@ -2102,9 +2142,27 @@ mod shell_tests {
             Ok(Final::Cursor(PendingCursor {
                 buffered,
                 source: CursorSource::Open(_),
-            })) => assert_eq!(buffered.len(), 16),
+            })) => assert_eq!(buffered.len(), 17),
             other => panic!("{:?}", other.err()),
         }
+        // The cursors together hold about 64 MiB at most: four such reads fit (the 4th
+        // stops past it by less than one document), the 5th cursor does not.
+        let e = fresh();
+        assert_eq!(
+            scalar(
+                &e,
+                "const cs = []; \
+                 try { for (let i = 0; i < 10; i++) { \
+                   const c = db.huge.find().batchSize(1000); c.hasNext(); cs.push(c) } } \
+                 catch (e) { cs.length + ' ' + e.message }",
+                1
+            )
+            .await,
+            Bson::String(format!(
+                "4 {}",
+                crate::i18n::trf(Msg::MongoCursorMemory, &[("mb", &64)])
+            ))
+        );
         // A cursor closed after a refusal (by a job queued before it) is closed all the
         // same, once the statement is over.
         let e = fresh();
