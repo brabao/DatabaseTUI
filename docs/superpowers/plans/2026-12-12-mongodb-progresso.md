@@ -52,7 +52,8 @@ antes da execução, commit `ae6856a`).
 | 9. motor JavaScript (QuickJS) | concluída, revisão limpa | `68f69fe` |
 | 10. tipos BSON no JavaScript | concluída, uma rodada de correção, revisão limpa | `889165c`, `6dbaa35` |
 | 11. API do shell e barreira no motor | concluída, duas rodadas de correção, revisão limpa | `bed0e00`, `a30217f`, `c275a5d` |
-| 12–20 | pendentes | — |
+| 12. `MongoSession` e `MongoDriver` | concluída, revisão limpa | `529ad00` |
+| 13–20 | pendentes | — |
 
 Decisões tomadas na execução:
 
@@ -140,6 +141,11 @@ plano é corrigido na execução, sem reescrever o arquivo do plano):
   alocação falha de forma não capturável, e a checagem seguinte volta a lançar um erro não
   capturável); tudo volta ao normal no fim do statement. Um job que se reenfileira dentro
   de um laço que captura tudo ainda gira: o cão de guarda da Task 12 cobre esse caso.
+- Task 12: o cão de guarda espera 3 s (abaixo dos 5 s do worker); a sessão é dona do
+  `Interrupter` e troca por um novo quando dá o motor por perdido; o statement seguinte
+  avisa que o contexto foi perdido (`MongoContextLost`). `FakeDocs::deny_kill_ops()` testa a
+  falta de permissão de `killOp`. Um cursor lido num statement seguinte mantém o comentário
+  da geração em que nasceu (limite documentado).
 - Disco: o `target/` passou de 50 GB com a compilação incremental; a execução usa
   `CARGO_INCREMENTAL=0`.
 
@@ -225,6 +231,13 @@ Itens menores deixados para a revisão final da etapa 2a:
   (mensagem cortada em 256 bytes) ao lado do `throw_error` novo; enquanto o limite de
   memória está baixo (ver decisões), um cursor solto perde o job de fechamento e a entrada
   fica até o fim do motor (limitado pelos tetos).
+- Sessão (Task 12), prioritário: o teste do cão de guarda deixa uma thread a 100% de CPU
+  até o fim do binário de testes da lib (pode deixar testes de tempo instáveis num CI de
+  dois núcleos); mover para um binário de integração próprio. Outros: todo erro do
+  `kill_ops` vira "sem permissão de killOp", até perda de conexão; um lote ainda é lido
+  depois de o receptor sumir; os lotes de 100 documentos não têm teto de bytes; um
+  `target.database` vazio pula o database da conexão; um resultado já em memória
+  cancelado ainda manda todas as linhas; `[]`/`{}` dão uma coluna `_id` sem estar no doc.
 
 ## Fork do driver
 
