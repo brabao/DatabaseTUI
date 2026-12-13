@@ -39,6 +39,7 @@ impl MongoDriver {
     }
 
     /// A driver whose sessions all go to `backend` (the fake document server in tests).
+    #[cfg(any(test, feature = "testing"))]
     pub fn with_backend(backend: Arc<dyn MongoBackend>) -> MongoDriver {
         MongoDriver {
             backend: Some(backend),
