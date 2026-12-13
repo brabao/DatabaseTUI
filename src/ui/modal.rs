@@ -5447,6 +5447,7 @@ mod tests {
             password_from: Some("POSTGRES_PASSWORD"),
             database: Some("app".into()),
             database_from: Some("POSTGRES_DB"),
+            auth_source: None,
             link: DockerLink {
                 target,
                 container_port: None,

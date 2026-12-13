@@ -6944,3 +6944,73 @@ fn rescan_on_list_open_and_save_a_linked_connection() {
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.contains("[connection.docker]"), "{text}");
 }
+
+/// A saved MongoDB connection `f1` (`mongo`) on the fake document server at
+/// `host`, without a user (no authentication) and without a database.
+fn fake_mongo_toml(host: &str) -> String {
+    format!(
+        "[[connection]]\nid = \"f1\"\nname = \"mongo\"\nkind = \"mongodb\"\nhost = \"{host}\"\n\
+         port = 27017\nuser = \"\"\npassword = \"none\"\n"
+    )
+}
+
+#[test]
+fn choosing_a_mongo_database_in_the_tree_uses_it() {
+    use databasetui::db::testing::{register_fake_docs, FakeDocs};
+    let host = "fake://choosing_a_mongo_database_in_the_tree_uses_it";
+    let server = register_fake_docs(
+        FakeDocs::new(host)
+            .collection("test", "z", vec![bson::doc! {"_id": 1}])
+            .collection("loja", "a", vec![bson::doc! {"_id": 1}]),
+    );
+    let mut t = TestApp::with_connections_toml(&fake_mongo_toml(host));
+    // A first run on the default database opens the session.
+    pick_fake_database(&mut t, 0);
+    t.type_str("db.getName()");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the first run", TIMEOUT, |a| {
+        a.tabs().active().running.is_none() && TestApp::result_rows(a) == 1
+    });
+    let session = tab_session(&t.app).expect("a session");
+    // The picker (connection, then database) lists `loja`; choosing it is a
+    // `UseDatabase` in the same session, and the tab follows once it is done.
+    t.plain(KeyCode::F(6));
+    t.plain(KeyCode::Enter);
+    t.pump_until("the databases", TIMEOUT, |a| {
+        database_picker(a).is_some_and(|(_, items, _)| items.is_some())
+    });
+    let (_, items, _) = database_picker(&t.app).unwrap();
+    let loja = items
+        .unwrap()
+        .iter()
+        .position(|d| d == "loja")
+        .expect("loja listed");
+    while database_picker(&t.app).is_some_and(|(_, _, s)| s < loja) {
+        t.plain(KeyCode::Down);
+    }
+    while database_picker(&t.app).is_some_and(|(_, _, s)| s > loja) {
+        t.plain(KeyCode::Up);
+    }
+    t.plain(KeyCode::Enter);
+    t.pump_until("the tab uses loja", TIMEOUT, |a| {
+        a.tabs().active().database.as_deref() == Some("loja")
+    });
+    assert_eq!(tab_session(&t.app), Some(session));
+    t.plain(KeyCode::Esc);
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::Delete);
+    t.type_str("db.getName()");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the second run", TIMEOUT, |a| {
+        a.tabs().active().running.is_none()
+            && TestApp::result(a).is_some_and(|r| format!("{:?}", r.rows()).contains("loja"))
+    });
+    let s = t.screen();
+    assert!(s.contains(" mongo/loja "), "{s}");
+    // The catalog comes from the tab's database, not from a search path.
+    assert!(
+        !server.ops().iter().any(|o| o.contains("searchPath")),
+        "{:?}",
+        server.ops()
+    );
+}

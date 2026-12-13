@@ -181,7 +181,10 @@ impl App {
     pub fn completion_catalog(&self, tab_id: u64) -> Option<(MetaKey, Option<Vec<String>>)> {
         let tab = self.tabs.get(tab_id)?;
         let cfg = self.store.get(tab.connection_id.as_deref()?)?;
-        if matches!(cfg.kind, DriverKind::Mysql | DriverKind::Mariadb) {
+        if matches!(
+            cfg.kind,
+            DriverKind::Mysql | DriverKind::Mariadb | DriverKind::Mongodb
+        ) {
             // The connection's default database until the tab picks or
             // uses one, as the driver connects to it.
             let default = match &cfg.params {
@@ -237,7 +240,10 @@ impl App {
         let Some(cfg) = self.store.get(&key.conn) else {
             return;
         };
-        let from_tab = matches!(cfg.kind, DriverKind::Mysql | DriverKind::Mariadb);
+        let from_tab = matches!(
+            cfg.kind,
+            DriverKind::Mysql | DriverKind::Mariadb | DriverKind::Mongodb
+        );
         let load = self.completion_loads.entry(key.clone()).or_default();
         let fresh = load.path.is_none() && load.schemas.is_empty();
         // A new generation takes an interactive worker itself, sending
@@ -454,10 +460,12 @@ impl App {
         let Some(load) = self.completion_loads.get(key) else {
             return;
         };
-        let from_tab = self
-            .store
-            .get(&key.conn)
-            .is_some_and(|c| matches!(c.kind, DriverKind::Mysql | DriverKind::Mariadb));
+        let from_tab = self.store.get(&key.conn).is_some_and(|c| {
+            matches!(
+                c.kind,
+                DriverKind::Mysql | DriverKind::Mariadb | DriverKind::Mongodb
+            )
+        });
         let path_pending = load.path == Some(LoadState::Pending);
         match (request, result) {
             (MetadataRequest::SearchPath, Ok(MetadataResponse::SearchPath(path))) if !from_tab => {
@@ -725,10 +733,12 @@ impl App {
         }
         let interactive = self.meta.get(&key).is_some_and(|w| w.interactive);
         self.new_generation(&key, interactive);
-        let from_tab = self
-            .store
-            .get(&key.conn)
-            .is_some_and(|c| matches!(c.kind, DriverKind::Mysql | DriverKind::Mariadb));
+        let from_tab = self.store.get(&key.conn).is_some_and(|c| {
+            matches!(
+                c.kind,
+                DriverKind::Mysql | DriverKind::Mariadb | DriverKind::Mongodb
+            )
+        });
         if !from_tab {
             self.send_meta(
                 &key,

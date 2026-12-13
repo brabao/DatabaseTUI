@@ -54,6 +54,8 @@ pub struct Candidate {
     pub database: Option<String>,
     /// The variable the database came from; `None` for a default.
     pub database_from: Option<&'static str>,
+    /// The MongoDB authentication database its credentials belong to.
+    pub auth_source: Option<String>,
     /// The link a connection to it saves.
     pub link: DockerLink,
 }
@@ -79,6 +81,7 @@ impl Clone for Candidate {
             password_from: self.password_from,
             database: self.database.clone(),
             database_from: self.database_from,
+            auth_source: self.auth_source.clone(),
             link: self.link.clone(),
         }
     }
@@ -101,6 +104,7 @@ impl PartialEq for Candidate {
             && self.password_from == other.password_from
             && self.database == other.database
             && self.database_from == other.database_from
+            && self.auth_source == other.auth_source
             && self.link == other.link
     }
 }

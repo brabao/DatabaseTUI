@@ -33,8 +33,14 @@ pub fn engine(c: &Container) -> Option<DriverKind> {
     if base.contains("mysql") || base.contains("percona") {
         return Some(DriverKind::Mysql);
     }
+    if base.contains("mongo") {
+        return Some(DriverKind::Mongodb);
+    }
     if c.exposes(5432) {
         return Some(DriverKind::Postgres);
+    }
+    if c.exposes(27017) {
+        return Some(DriverKind::Mongodb);
     }
     if c.exposes(3306) {
         return Some(if c.has_env_prefix("MARIADB_") {
@@ -118,12 +124,22 @@ fn creds(c: &Container, kind: DriverKind) -> Creds {
                 database: first(c, dbs).map(|(v, k)| (v.to_string(), Some(k))),
             }
         }
-        // No credentials yet: an empty user connects without authentication.
-        DriverKind::Mongodb => Creds {
-            user: (String::new(), None),
-            password: None,
-            database: None,
-        },
+        // The image creates the root user only when both variables are set;
+        // a bare container has no authentication (an empty user).
+        DriverKind::Mongodb => {
+            let user = first(c, &["MONGO_INITDB_ROOT_USERNAME"]);
+            let password = first(c, &["MONGO_INITDB_ROOT_PASSWORD"]);
+            let database = first(c, &["MONGO_INITDB_DATABASE"]);
+            let (user, password) = match (user, password) {
+                (Some(u), Some(p)) => ((u.0.to_string(), Some(u.1)), Some(own(p))),
+                _ => ((String::new(), None), None),
+            };
+            Creds {
+                user,
+                password,
+                database: database.map(|(v, k)| (v.to_string(), Some(k))),
+            }
+        }
     }
 }
 
@@ -163,6 +179,9 @@ pub fn candidate(c: &Container) -> Option<Candidate> {
         ),
     };
     let creds = creds(c, kind);
+    // Root credentials of the Mongo image live in the `admin` database.
+    let auth_source =
+        (kind == DriverKind::Mongodb && !creds.user.0.is_empty()).then(|| "admin".to_string());
     Some(Candidate {
         kind,
         label,
@@ -178,6 +197,7 @@ pub fn candidate(c: &Container) -> Option<Candidate> {
         password: creds.password.map(|p| Secret::new(p.0)),
         database_from: creds.database.as_ref().and_then(|d| d.1),
         database: creds.database.map(|d| d.0),
+        auth_source,
         link: DockerLink {
             target,
             container_port: (port_in != default_port(kind)).then_some(port_in),

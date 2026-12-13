@@ -645,6 +645,7 @@ impl ConnectionFormState {
         if self.name.trim().is_empty() {
             self.name = c.suggested_name.clone();
         }
+        self.auth_source = c.auth_source.clone().unwrap_or_default();
         self.docker_link = Some(c.link.clone());
         self.ssh_on = false;
         let from = |var: &str| trf(Msg::FormDockerFromVar, &[("var", &var)]);
@@ -821,7 +822,7 @@ impl ConnectionFormState {
 
     /// The password mode saved: a MongoDB connection without a user has no
     /// authentication (`none`).
-    fn saved_password_mode(&self) -> PasswordMode {
+    pub fn saved_password_mode(&self) -> PasswordMode {
         if self.kind == DriverKind::Mongodb && self.user.trim().is_empty() {
             PasswordMode::None
         } else {
@@ -974,16 +975,7 @@ impl ConnectionFormState {
         self.mongo_options = p.options;
         self.uri.clear();
         // The values no longer come from a container.
-        self.docker_hints.retain(|(f, _)| {
-            !matches!(
-                f,
-                FormField::Host
-                    | FormField::Port
-                    | FormField::User
-                    | FormField::Password
-                    | FormField::Database
-            )
-        });
+        self.unlink_container();
         self.error = None;
         if self.test != TestState::Running {
             self.test = TestState::Idle;
@@ -1139,14 +1131,20 @@ impl ConnectionFormState {
         self.focus(cycle(&self.fields(), self.field, forward));
     }
 
+    /// Drops the link to a container and the hints about its values; the
+    /// field values stay.
+    fn unlink_container(&mut self) {
+        self.docker_link = None;
+        self.docker_hints.clear();
+    }
+
     /// Cycles the focused choice field.
     fn step_choice(&mut self, forward: bool) {
         match self.field {
             FormField::Origin => {
                 if self.docker_link.is_some() {
                     // Manual: the values stay, the link goes.
-                    self.docker_link = None;
-                    self.docker_hints.clear();
+                    self.unlink_container();
                 } else {
                     self.open_docker_list();
                     return;
@@ -1864,7 +1862,7 @@ fn tx_default_msg(d: TxDefault) -> Msg {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::connections::ConnectionStore;
+    use crate::config::connections::{ConnectionStore, DockerLink, DockerTarget};
     use crate::mongo::uri::UriError;
 
     fn mongo_form() -> ConnectionFormState {
@@ -1944,6 +1942,43 @@ mod tests {
             toml.contains("user = \"app\"") && toml.contains("host = \"cluster0.x.mongodb.net\""),
             "{toml}"
         );
+    }
+
+    #[test]
+    fn a_container_form_takes_the_auth_source_and_a_pasted_uri_unlinks_it() {
+        let mut f = mongo_form();
+        let mut c = crate::docker::Candidate {
+            kind: DriverKind::Mongodb,
+            label: "box".into(),
+            suggested_name: "box".into(),
+            image: "mongo:8.0".into(),
+            running: true,
+            host: "127.0.0.1".into(),
+            port: Some(40000),
+            selectable: true,
+            user: Some("root".into()),
+            user_from: Some("MONGO_INITDB_ROOT_USERNAME"),
+            password: Some(Secret::new("pw".into())),
+            password_from: Some("MONGO_INITDB_ROOT_PASSWORD"),
+            database: None,
+            database_from: None,
+            auth_source: Some("admin".into()),
+            link: DockerLink {
+                target: DockerTarget::Container {
+                    container: "box".into(),
+                },
+                container_port: None,
+            },
+        };
+        f.apply_candidate(&c);
+        assert_eq!(f.auth_source, "admin");
+        assert!(f.docker_link.is_some() && f.hint_of(FormField::Host).is_some());
+        c.auth_source = None;
+        f.apply_candidate(&c);
+        assert_eq!(f.auth_source, "");
+        f.apply_uri("mongodb://u:p@elsewhere:1234/db").unwrap();
+        assert!(f.docker_link.is_none() && f.docker_hints.is_empty());
+        assert_eq!((f.host.as_str(), f.user.as_str()), ("elsewhere", "u"));
     }
 
     #[test]

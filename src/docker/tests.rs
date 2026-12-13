@@ -484,3 +484,71 @@ async fn resolve_wildcard_keeps_saved_host() {
         }
     );
 }
+
+/// A container of `image` with `env` and `exposed` ports, published on the
+/// host as the engine's own port.
+fn container(image: &str, env: &[&str], exposed: &[u16]) -> inspect::Container {
+    let exposed: Vec<String> = exposed.iter().map(|p| format!("{p}/tcp")).collect();
+    let exposed: Vec<&str> = exposed.iter().map(String::as_str).collect();
+    let ports: serde_json::Map<String, Value> = exposed
+        .iter()
+        .map(|p| {
+            (
+                p.to_string(),
+                json!([{"HostIp": "0.0.0.0", "HostPort": "40000"}]),
+            )
+        })
+        .collect();
+    parse_one(fake(
+        "box",
+        image,
+        env,
+        json!({}),
+        true,
+        &exposed,
+        Value::Object(ports),
+        json!({}),
+    ))
+}
+
+#[test]
+fn mongo_images_and_credentials() {
+    for image in [
+        "mongo:8.0",
+        "mongodb/mongodb-community-server:7.0-ubi8",
+        "bitnami/mongodb:6.0",
+        "registry.x/mongo@sha256:ab",
+    ] {
+        assert_eq!(
+            detect::engine(&container(image, &[], &[])),
+            Some(DriverKind::Mongodb),
+            "{image}"
+        );
+    }
+    assert_eq!(
+        detect::engine(&container("custom/db", &[], &[27017])),
+        Some(DriverKind::Mongodb)
+    );
+    let c = container(
+        "mongo:8.0",
+        &[
+            "MONGO_INITDB_ROOT_USERNAME=root",
+            "MONGO_INITDB_ROOT_PASSWORD=pw",
+            "MONGO_INITDB_DATABASE=app",
+        ],
+        &[27017],
+    );
+    let cand = candidate(&c).unwrap();
+    assert_eq!(
+        (cand.user.as_deref(), cand.auth_source.as_deref()),
+        (Some("root"), Some("admin"))
+    );
+    assert_eq!(cand.password.as_ref().map(Secret::expose), Some("pw"));
+    assert_eq!(cand.database.as_deref(), Some("app"));
+    assert_eq!(cand.port, Some(40000));
+    let bare = candidate(&container("mongo:6.0", &[], &[27017])).unwrap();
+    assert_eq!(
+        (bare.user.as_deref(), bare.auth_source.as_deref()),
+        (Some(""), None)
+    );
+}

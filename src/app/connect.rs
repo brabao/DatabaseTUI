@@ -169,7 +169,7 @@ impl App {
                 let asks = |f: &ConnectionFormState| {
                     f.test == TestState::Running
                         && !f.kind.caps().file_based
-                        && f.password_mode != PasswordMode::None
+                        && f.saved_password_mode() != PasswordMode::None
                 };
                 match self.modal.take() {
                     Some(Modal::ConnectionForm(mut form)) if asks(&form) => {

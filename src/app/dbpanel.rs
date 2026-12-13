@@ -265,7 +265,12 @@ impl App {
     fn switch_database(&mut self, cfg: &ConnectionConfig, database: Option<String>) {
         let active = self.tabs.active().id;
         let use_in_session = match (&self.tabs.active().session, &database) {
-            (Some(s), Some(db)) if matches!(cfg.kind, DriverKind::Mysql | DriverKind::Mariadb) => {
+            (Some(s), Some(db))
+                if matches!(
+                    cfg.kind,
+                    DriverKind::Mysql | DriverKind::Mariadb | DriverKind::Mongodb
+                ) =>
+            {
                 Some((s.clone(), db.clone()))
             }
             _ => None,
