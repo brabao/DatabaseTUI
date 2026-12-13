@@ -479,7 +479,7 @@ pub fn driver_for(kind: DriverKind) -> Result<Box<dyn Driver>, DbError> {
         DriverKind::Sqlite => Ok(Box::new(sqlite::SqliteDriver)),
         DriverKind::Postgres => Ok(Box::new(postgres::PostgresDriver)),
         DriverKind::Mysql | DriverKind::Mariadb => Ok(Box::new(mysql::MySqlDriver::new(kind))),
-        DriverKind::Mongodb => Err(DbError::Unsupported("the MongoDB driver")),
+        DriverKind::Mongodb => Ok(Box::new(mongo::MongoDriver::new())),
     }
 }
 

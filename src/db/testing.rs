@@ -61,7 +61,8 @@
 //!
 //! A document database has its own fake, the "document mode": [`FakeDocs`] describes
 //! collections of BSON documents, [`register_fake_docs`] registers it by host, and
-//! [`fake_docs_backend`] gives the [`MongoBackend`] the engine and session tests run against.
+//! [`fake_docs_backend`] gives the [`MongoBackend`] the engine and session tests run against;
+//! a `mongodb` connection to its host opens a real `MongoSession` over it.
 //! It answers equality filters, one-key sorts, `skip`, `limit`, inclusion and exclusion
 //! projections and `$match`/`$limit` pipelines; anything else is a
 //! [`DbError::Query`]. [`FakeDocsServer`] records every operation, its comment and the
@@ -79,6 +80,7 @@ use bson::{doc, Bson, Document};
 use tokio::sync::Notify;
 
 use super::mongo::backend::{CursorRequest, DatabaseEntry, DocStream, FindSpec, MongoBackend};
+use super::mongo::MongoDriver;
 use super::types::{
     Column, ColumnInfo, DriverKind, ExecSummary, ForeignKey, Product, RowSink, SchemaInfo,
     ServerVersion, SinkMsg, StatementKind, TableColumns, TableDetail, TableInfo, TableType, TxMode,
@@ -585,13 +587,20 @@ pub fn register_fake(kind: DriverKind, behaviour: FakeBehaviour) -> FakeServer {
     server
 }
 
-/// The fake driver registered for `cfg`'s kind and host, if any.
+/// The fake driver registered for `cfg`'s kind and host, if any: a MongoDB connection to a
+/// host [`register_fake_docs`] registered gets the real [`MongoDriver`] over its document
+/// server.
 pub(super) fn fake_driver(cfg: &ConnectionConfig) -> Option<Box<dyn Driver>> {
     let ConnectionParams::Network { host, .. } = &cfg.params else {
         return None;
     };
     if !host.starts_with(FAKE_HOST_PREFIX) {
         return None;
+    }
+    if cfg.kind == DriverKind::Mongodb {
+        if let Some(backend) = fake_docs_backend(host) {
+            return Some(Box::new(MongoDriver::with_backend(backend)));
+        }
     }
     let (behaviour, server) = lock(registry()).get(&(cfg.kind, host.clone()))?.clone();
     Some(Box::new(FakeDriver {
@@ -1121,6 +1130,7 @@ pub struct FakeDocs {
     colls: Vec<DocColl>,
     hold_reads: bool,
     deny_list_databases: bool,
+    deny_kill_ops: bool,
 }
 
 impl FakeDocs {
@@ -1133,6 +1143,7 @@ impl FakeDocs {
             colls: Vec::new(),
             hold_reads: false,
             deny_list_databases: false,
+            deny_kill_ops: false,
         }
     }
 
@@ -1174,6 +1185,12 @@ impl FakeDocs {
     /// Makes `listDatabases` fail with a permission error.
     pub fn deny_list_databases(mut self) -> Self {
         self.deny_list_databases = true;
+        self
+    }
+
+    /// Makes `kill_ops` fail with a permission error (it still records the comment).
+    pub fn deny_kill_ops(mut self) -> Self {
+        self.deny_kill_ops = true;
         self
     }
 }
@@ -1535,6 +1552,11 @@ impl MongoBackend for FakeDocsBackend {
 
     async fn kill_ops(&self, comment: &str) -> Result<usize, DbError> {
         lock(&self.0.log).killed.push(comment.to_owned());
+        if self.0.spec.deny_kill_ops {
+            return Err(fake_query(
+                "not authorized on admin to execute command { killOp: 1 }",
+            ));
+        }
         Ok(0)
     }
 }

@@ -1013,6 +1013,14 @@ pub enum Msg {
     MongoTooManyCursors,
     /// MongoDB shell: the open cursors hold more than `{mb}` MiB in the engine.
     MongoCursorMemory,
+    /// MongoDB shell: the log line of `use` (`{name}`).
+    MongoSwitchedDb,
+    /// MongoDB shell: `it`, which the grid does not need.
+    MongoItNotNeeded,
+    /// MongoDB cancel: the server refused `killOp`; the operation ends by itself.
+    MongoKillOpDenied,
+    /// MongoDB shell: the engine was restarted after a statement that ignored a cancel.
+    MongoContextLost,
     /// SSH resolution line: the agent is used.
     FormSshAgent,
     /// SSH resolution line: this key is used (`{key}`).
@@ -3026,6 +3034,30 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::MongoCursorMemory) => {
             "Os cursores abertos guardam mais de {mb} MiB; leia-os até o fim ou solte os \
              que não usa mais."
+        }
+        (Locale::En, Msg::MongoSwitchedDb) => "switched to db {name}",
+        (Locale::PtBr, Msg::MongoSwitchedDb) => "banco atual: {name}",
+        (Locale::En, Msg::MongoItNotNeeded) => {
+            "'it' is not needed: the grid loads more documents as you scroll."
+        }
+        (Locale::PtBr, Msg::MongoItNotNeeded) => {
+            "'it' não é necessário: a grade carrega mais documentos conforme você rola."
+        }
+        (Locale::En, Msg::MongoKillOpDenied) => {
+            "the operation was not stopped on the server (no permission for killOp); it ends \
+             there by itself"
+        }
+        (Locale::PtBr, Msg::MongoKillOpDenied) => {
+            "a operação não foi parada no servidor (sem permissão para killOp); ela termina lá \
+             sozinha"
+        }
+        (Locale::En, Msg::MongoContextLost) => {
+            "The previous statement did not stop when cancelled, so the JavaScript engine was \
+             restarted: variables from earlier statements are gone."
+        }
+        (Locale::PtBr, Msg::MongoContextLost) => {
+            "O statement anterior não parou ao ser cancelado e o motor JavaScript foi \
+             reiniciado: as variáveis dos statements anteriores se perderam."
         }
         (Locale::En | Locale::PtBr, Msg::FormSshAgent) => "agent",
         (Locale::En, Msg::FormSshKeyNamed) => "key {key}",

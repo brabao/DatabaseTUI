@@ -12,7 +12,8 @@ use databasetui::config::connections::{
     ConnectionConfig, ConnectionParams, PasswordMode, SshParams, TlsMode, TxDefault,
 };
 use databasetui::db::testing::{
-    register_fake, register_fake_ssh, FakeBehaviour, FakePlan, FakeSsh,
+    register_fake, register_fake_docs, register_fake_ssh, FakeBehaviour, FakeDocs, FakePlan,
+    FakeSsh,
 };
 use databasetui::db::tx::Tracker;
 use databasetui::db::types::*;
@@ -2580,4 +2581,63 @@ fn fake_server_explains_as_scripted() {
         ]
     );
     assert!(server.executed().is_empty(), "{:?}", server.executed());
+}
+
+/// A MongoDB cursor followed by another statement delivers its first page
+/// and is cut there: the session stops reading, the cursor is closed and
+/// its generation's operations are killed, and the next statement runs.
+#[test]
+fn mongo_cursor_that_is_not_last_is_cut_after_the_first_page() {
+    let rt = Runtime::new().unwrap();
+    let host = "fake://worker-mongo-cut";
+    let server = register_fake_docs(FakeDocs::new(host).collection(
+        "test",
+        "big",
+        (0..1200).map(|i| bson::doc! {"_id": i}).collect(),
+    ));
+    let mut cfg = fake_cfg(DriverKind::Mongodb, host);
+    if let ConnectionParams::Network { database, user, .. } = &mut cfg.params {
+        // No database: the session starts on `test`, as mongosh does.
+        *database = None;
+        user.clear();
+    }
+    let (tx, rx) = mpsc::channel();
+    let h = spawn(&rt, cfg, tx);
+    collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), TIMEOUT);
+    exec(&h, 1, &["db.big.find()", "1"]);
+    let evs = collect_until(
+        &rx,
+        |e| matches!(e, SessionEvent::Done { index: 1, .. }),
+        TIMEOUT,
+    );
+    let done0 = evs
+        .iter()
+        .position(|e| matches!(e, SessionEvent::Done { index: 0, .. }))
+        .expect("Done 0");
+    match &evs[done0] {
+        SessionEvent::Done {
+            run_id: 1,
+            summary,
+            rows_fetched,
+            ..
+        } => {
+            assert_eq!(summary.kind, StatementKind::Select);
+            assert_eq!(summary.rows_affected, None);
+            assert_eq!(*rows_fetched, PAGE_SIZE as u64);
+        }
+        other => panic!("{other:?}"),
+    }
+    // Exactly the first page, never marked complete (more documents exist).
+    assert_eq!(row_count(&evs[..done0], 1), PAGE_SIZE);
+    assert_eq!(last_complete(&evs[..done0]), Some(false));
+    // The second statement ran.
+    assert_eq!(
+        all_rows(&evs[done0..], 1),
+        vec![vec![Value::Int(1)]],
+        "{evs:?}"
+    );
+    // The cursor was closed, and the cut killed the operations of its generation.
+    assert_eq!(server.ops(), ["find test.big", "close test.big"]);
+    assert_eq!(server.killed(), [server.comments()[0].clone()]);
+    assert_quiet(&rx);
 }
