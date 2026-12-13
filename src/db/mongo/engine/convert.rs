@@ -19,6 +19,7 @@
 //!
 //! | Brand | BSON | Content |
 //! |---|---|---|
+//! | `"int"` | Int32 (`new NumberInt(n)`; Int32 from BSON is a number) | `value`: a number |
 //! | `"oid"` | ObjectId | `value`: 24 hex digits |
 //! | `"long"` | Int64 | `value`: decimal digits |
 //! | `"decimal"` | Decimal128 | `value`: the decimal string |
@@ -171,6 +172,7 @@ impl<'a> Limits<'a> {
 /// The kinds of branded objects (see the module documentation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Brand {
+    Int,
     Oid,
     Long,
     Decimal,
@@ -183,7 +185,8 @@ enum Brand {
 }
 
 impl Brand {
-    const ALL: [Brand; 9] = [
+    const ALL: [Brand; 10] = [
+        Brand::Int,
         Brand::Oid,
         Brand::Long,
         Brand::Decimal,
@@ -198,6 +201,7 @@ impl Brand {
     /// The value of the [`BRAND`] property, and the prototype's key in the prelude's record.
     fn tag(self) -> &'static str {
         match self {
+            Brand::Int => "int",
             Brand::Oid => "oid",
             Brand::Long => "long",
             Brand::Decimal => "decimal",
@@ -217,6 +221,7 @@ impl Brand {
     /// The name error messages give the type: its shell constructor's, where it has one.
     fn label(self) -> &'static str {
         match self {
+            Brand::Int => "NumberInt",
             Brand::Oid => "ObjectId",
             Brand::Long => "NumberLong",
             Brand::Decimal => "NumberDecimal",
@@ -443,6 +448,18 @@ fn branded_to_bson(
     let field = |key: &str| -> Result<Value, ConvertError> { Ok(obj.get(key)?) };
     let text = |key: &str| -> Result<String, ConvertError> { text(&field(key)?, label) };
     let b = match brand {
+        Brand::Int => {
+            limits.grow(4)?;
+            let v = field("value")?;
+            let n = v.as_number().filter(|n| {
+                n.fract() == 0.0 && *n >= f64::from(i32::MIN) && *n <= f64::from(i32::MAX)
+            });
+            match n {
+                // Integral and in range: the cast is exact.
+                Some(n) => Bson::Int32(n as i32),
+                None => return Err(ConvertError::Invalid(label, describe(&v))),
+            }
+        }
         Brand::Oid => {
             limits.grow(12)?;
             Bson::ObjectId(object_id(&text("value")?)?)
@@ -583,14 +600,37 @@ fn decimal_len(mut n: usize) -> usize {
     len
 }
 
-/// Builds the value of the shell constructor `name` (`ObjectId`, `ISODate`, `NumberInt`,
-/// `NumberLong`, `NumberDecimal`, `UUID`, `BinData`, `Timestamp`, `MinKey`, `MaxKey`) from
-/// its arguments; an `undefined` argument counts as missing.
+/// Builds, as JavaScript, the value of the shell constructor `name` (`ObjectId`,
+/// `ISODate`, `NumberInt`, `NumberLong`, `NumberDecimal`, `UUID`, `BinData`, `Timestamp`,
+/// `MinKey`, `MaxKey`) from its arguments; an `undefined` argument counts as missing.
 ///
 /// `ObjectId()`, `UUID()` and `ISODate()` without an argument are a new id, a random UUID
-/// and now; the numbers without one are zero. A wrong argument (or an unknown `name`) is
-/// [`ConvertError::Invalid`], a number that does not fit [`ConvertError::OutOfRange`].
-pub fn construct(name: &str, args: &[Value<'_>]) -> Result<Bson, ConvertError> {
+/// and now; the numbers without one are zero. `"new NumberInt"` is `NumberInt` called with
+/// `new`: a branded `"int"` object instead of a number, which `new` would discard for an
+/// empty `this`. A wrong argument (or an unknown `name`) is [`ConvertError::Invalid`], a
+/// number that does not fit [`ConvertError::OutOfRange`].
+pub fn construct<'js>(
+    ctx: &Ctx<'js>,
+    name: &str,
+    args: &[Value<'js>],
+    limits: &mut Limits<'_>,
+) -> Result<Value<'js>, ConvertError> {
+    let mut js = Prelude::new(ctx.clone());
+    match name {
+        "new NumberInt" => match constructed("NumberInt", args)? {
+            Bson::Int32(n) => branded(
+                &mut js,
+                Brand::Int,
+                [("value", Value::new_int(ctx.clone(), n))],
+            ),
+            b => bson_to_js(ctx, &b, 0, limits, &mut js),
+        },
+        _ => bson_to_js(ctx, &constructed(name, args)?, 0, limits, &mut js),
+    }
+}
+
+/// The BSON value of [`construct`].
+fn constructed(name: &str, args: &[Value<'_>]) -> Result<Bson, ConvertError> {
     let arg = |i: usize| args.get(i).filter(|v| !v.is_undefined());
     let required = |i: usize, label: &'static str| {
         arg(i).ok_or_else(|| ConvertError::Invalid(label, "undefined".into()))

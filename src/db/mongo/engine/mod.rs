@@ -44,7 +44,7 @@ use rquickjs::function::{Opt, Rest};
 use rquickjs::{Coerced, Context, Ctx, Exception, Function, Object, Runtime, Value};
 use tokio::sync::{oneshot, watch};
 
-use self::convert::{construct, to_bson, to_js, ConvertError, Limits};
+use self::convert::{construct, to_bson, ConvertError, Limits};
 use crate::db::mongo::backend::{CursorRequest, DocStream, MongoBackend};
 use crate::db::mongo::barrier::Policy;
 use crate::db::mongo::convert::relaxed_json;
@@ -360,9 +360,7 @@ impl Shared {
         args: &[Value<'js>],
     ) -> rquickjs::Result<Value<'js>> {
         self.rethrow_kept(ctx)?;
-        construct(name, args)
-            .and_then(|b| to_js(ctx, &b, &mut self.limits()))
-            .map_err(|e| self.throw(ctx, e))
+        construct(ctx, name, args, &mut self.limits()).map_err(|e| self.throw(ctx, e))
     }
 
     /// `__dbtui.extjson`: a value as compact relaxed Extended JSON (`toString` and `toJSON`
@@ -1100,13 +1098,77 @@ mod bson_tests {
             ("NumberLong(5) + 1".into(), Bson::Int32(6)),
             // The payload is read-only and not enumerable.
             (
-                format!("const o = ObjectId('{HEX}'); o.value = 'x'; Object.keys(o).length"),
-                Bson::Int32(0),
+                format!(
+                    "const o = ObjectId('{HEX}'); o.value = 'x'; \
+                     o.value === '{HEX}' && Object.keys(o).length === 0"
+                ),
+                Bson::Boolean(true),
             ),
             (format!("ObjectId('{HEX}').value"), Bson::String(HEX.into())),
         ] {
             assert_eq!(scalar(&e, &js, 1).await, want, "{js}");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_constructor_works_with_new() {
+        let e = engine("fake://engine-new", Policy::ReadsOnly);
+        let oid = bson::oid::ObjectId::parse_str(HEX).unwrap();
+        match e
+            .eval(
+                &format!(
+                    "({{i: new NumberInt(5), l: new NumberLong(6), d: new NumberDecimal('1.5'), \
+                     o: new ObjectId('{HEX}'), b: new BinData(0, 'AQI='), \
+                     u: new UUID('0123456789abcdef0123456789abcdef'), t: new Timestamp(1, 2), \
+                     lo: new MinKey(), hi: new MaxKey(), \
+                     at: new ISODate('2026-12-12T10:00:00Z')}})"
+                ),
+                1,
+            )
+            .await
+            .result
+        {
+            Ok(Final::Docs(d)) => {
+                let d = &d[0];
+                assert_eq!(d.get("i"), Some(&Bson::Int32(5)));
+                assert_eq!(d.get("l"), Some(&Bson::Int64(6)));
+                assert_eq!(d.get("d"), Some(&Bson::Decimal128("1.5".parse().unwrap())));
+                assert_eq!(d.get("o"), Some(&Bson::ObjectId(oid)));
+                assert!(matches!(d.get("b"), Some(Bson::Binary(b)) if b.bytes == [1, 2]));
+                assert!(
+                    matches!(d.get("u"), Some(Bson::Binary(b)) if b.subtype == BinarySubtype::Uuid)
+                );
+                assert_eq!(
+                    d.get("t"),
+                    Some(&Bson::Timestamp(bson::Timestamp {
+                        time: 1,
+                        increment: 2
+                    }))
+                );
+                assert_eq!(d.get("lo"), Some(&Bson::MinKey));
+                assert_eq!(d.get("hi"), Some(&Bson::MaxKey));
+                assert_eq!(
+                    d.get("at"),
+                    Some(&Bson::DateTime(bson::DateTime::from_millis(
+                        1_797_069_600_000
+                    )))
+                );
+            }
+            other => panic!("{:?}", other.err()),
+        }
+        // The boxed int behaves as a number and keeps the range check.
+        for js in [
+            "new NumberInt(5) + 1 === 6 && new NumberInt(5) instanceof NumberInt",
+            "String(new NumberInt(-7)) === '-7'",
+            "try { new NumberInt(2 ** 40) } catch (e) { e instanceof RangeError }",
+        ] {
+            assert_eq!(scalar(&e, js, 2).await, Bson::Boolean(true), "{js}");
+        }
+        assert!(e
+            .eval("({__bson: 'int', value: 2 ** 40})", 3)
+            .await
+            .result
+            .is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]

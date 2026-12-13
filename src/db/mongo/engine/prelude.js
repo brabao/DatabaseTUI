@@ -73,12 +73,13 @@
   function MaxKey() {
     return make("MaxKey");
   }
-  // A `Date` and a number: no prototype of their own.
+  // A `Date`: no prototype of its own.
   function ISODate(s) {
     return make("ISODate", s);
   }
+  // A number; under `new` (which would drop a number for an empty `this`) a boxed Int32.
   function NumberInt(n) {
-    return make("NumberInt", n);
+    return make(new.target ? "new NumberInt" : "NumberInt", n);
   }
 
   // What every BSON value shows: its relaxed Extended JSON.
@@ -100,6 +101,11 @@
       return this.value;
     },
   });
+  typed(NumberInt, {
+    valueOf() {
+      return toNumber(this.value);
+    },
+  });
   typed(NumberLong, {
     toNumber() {
       return toNumber(this.value);
@@ -119,6 +125,7 @@
   defineProperty(host, "types", {
     value: freeze({
       protos: freeze({
+        int: NumberInt.prototype,
         oid: ObjectId.prototype,
         long: NumberLong.prototype,
         decimal: NumberDecimal.prototype,
