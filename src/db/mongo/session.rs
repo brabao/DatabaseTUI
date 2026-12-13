@@ -902,6 +902,17 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_kill_op_failure_keeps_its_reason() {
+        let lost = DbError::ConnectionLost("server gone".into());
+        register_fake_docs(FakeDocs::new("fake://sess-kill-lost").fail_kill_ops(lost.clone()));
+        let s = open("fake://sess-kill-lost", false).await;
+        assert_eq!(
+            s.cancel_handle().cancel().await,
+            Err(DbError::CancelFailed(lost.localized()))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_statement_that_swallows_the_cancel_loses_the_engine() {
         register_fake_docs(FakeDocs::new("fake://sess-watchdog"));
         let mut s = open("fake://sess-watchdog", false).await;

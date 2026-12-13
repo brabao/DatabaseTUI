@@ -13,6 +13,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use base64::Engine as _;
 use mongodb::options::{AuthMechanism, ClientOptions, Credential, Socks5Proxy, Tls, TlsOptions};
@@ -28,6 +29,10 @@ use crate::ssh::SshEnv;
 
 /// The application name the server sees (its logs, `$currentOp`).
 const APP_NAME: &str = "DatabaseTUI";
+
+/// The least the driver's own limits leave before the connect timeout of `open_session`
+/// (see [`driver_limit`]).
+const DRIVER_LIMIT_MARGIN: Duration = Duration::from_secs(1);
 
 /// The database a credential is defined in when the connection names none, as in a
 /// MongoDB URI.
@@ -112,9 +117,10 @@ impl<'a> Network<'a> {
 /// The driver options for `target`: the connection string of [`uri::connection_string`]
 /// (parsed by the driver, which resolves `mongodb+srv://` here), then the credential (none
 /// for an empty user name; defined in `auth_source`, else the connection's database, else
-/// `admin`), the replica set, the application name, `target.timeout` as the connect and
-/// server selection limits, and TLS by [`effective_tls`] (verified TLS trusts only
-/// `ca_file`, the driver's built-in roots when `None`). With `proxy`, the driver connects
+/// `admin`), the replica set, the application name, the connect and server selection
+/// limits of [`driver_limit`] (a little under `target.timeout`), and TLS by
+/// [`effective_tls`] (verified TLS trusts only `ca_file`, the driver's built-in roots when
+/// `None`). With `proxy`, the driver connects
 /// through that SOCKS5 front to the one server named, never discovering others.
 ///
 /// The result holds the password; the driver's `Debug` hides it (and the front's), but it
@@ -165,8 +171,9 @@ pub(crate) async fn client_options(
     };
     o.repl_set_name = params.replica_set.clone();
     o.app_name = Some(APP_NAME.to_owned());
-    o.connect_timeout = Some(target.timeout);
-    o.server_selection_timeout = Some(target.timeout);
+    let limit = driver_limit(target.timeout);
+    o.connect_timeout = Some(limit);
+    o.server_selection_timeout = Some(limit);
     o.tls = Some(match effective_tls(tls, &params) {
         TlsChoice::Off => Tls::Disabled,
         TlsChoice::Insecure => Tls::Enabled(
@@ -187,6 +194,18 @@ pub(crate) async fn client_options(
         o.direct_connection = Some(true);
     }
     Ok(o)
+}
+
+/// The driver's connect and server selection limits for a connect bounded by `timeout`:
+/// `timeout` less a tenth of it, or less [`DRIVER_LIMIT_MARGIN`] when that is more, but
+/// never under half of `timeout`. The driver retries server selection until its limit and
+/// only then says why no server was usable (a refused port, an untrusted certificate, a
+/// wrong host name); ending before `open_session`'s own timeout lets that reason reach the
+/// user instead of a bare "timed out".
+fn driver_limit(timeout: Duration) -> Duration {
+    timeout
+        .saturating_sub((timeout / 10).max(DRIVER_LIMIT_MARGIN))
+        .max(timeout / 2)
 }
 
 /// Writes the CA bundle verified TLS trusts and returns its path: the system's root
@@ -287,7 +306,6 @@ mod tests {
     use crate::secrets::Secret;
     use crate::ssh::tunnel::paths_only_lease;
     use mongodb::options::{AuthMechanism, ServerAddress, Tls};
-    use std::time::Duration;
 
     /// A connection to `db:27017`, database `loja`.
     fn target(user: &str, tls: TlsMode, mongo: MongoParams) -> ConnectTarget {
@@ -349,7 +367,7 @@ mod tests {
         assert_eq!(o.app_name.as_deref(), Some("DatabaseTUI"));
         assert_eq!(
             (o.connect_timeout, o.server_selection_timeout),
-            (Some(Duration::from_secs(7)), Some(Duration::from_secs(7)))
+            (Some(Duration::from_secs(6)), Some(Duration::from_secs(6)))
         );
         assert_eq!(
             o.hosts,
@@ -404,6 +422,18 @@ mod tests {
         assert!(
             matches!(&o.tls, Some(Tls::Enabled(t)) if t.allow_invalid_certificates == Some(true))
         );
+    }
+
+    #[test]
+    fn the_driver_gives_up_before_the_connect_timeout() {
+        let limit = |ms| driver_limit(Duration::from_millis(ms)).as_millis();
+        // A tenth, at least a second, at most half.
+        assert_eq!(limit(30_000), 27_000);
+        assert_eq!(limit(10_000), 9_000);
+        assert_eq!(limit(7_000), 6_000);
+        assert_eq!(limit(1_500), 750);
+        assert_eq!(limit(500), 250);
+        assert_eq!(limit(0), 0);
     }
 
     #[tokio::test]

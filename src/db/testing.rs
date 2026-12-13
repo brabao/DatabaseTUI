@@ -1130,7 +1130,8 @@ pub struct FakeDocs {
     colls: Vec<DocColl>,
     hold_reads: bool,
     deny_list_databases: bool,
-    deny_kill_ops: bool,
+    /// What `kill_ops` fails with, if anything.
+    kill_ops_error: Option<DbError>,
 }
 
 impl FakeDocs {
@@ -1143,7 +1144,7 @@ impl FakeDocs {
             colls: Vec::new(),
             hold_reads: false,
             deny_list_databases: false,
-            deny_kill_ops: false,
+            kill_ops_error: None,
         }
     }
 
@@ -1188,9 +1189,17 @@ impl FakeDocs {
         self
     }
 
-    /// Makes `kill_ops` fail with a permission error (it still records the comment).
-    pub fn deny_kill_ops(mut self) -> Self {
-        self.deny_kill_ops = true;
+    /// Makes `kill_ops` fail with a permission error (it still records the comment), as a
+    /// backend reports the server's refusal (see `MongoBackend::kill_ops`).
+    pub fn deny_kill_ops(self) -> Self {
+        let denied =
+            DbError::CancelFailed(crate::i18n::tr(crate::i18n::Msg::MongoKillOpDenied).to_owned());
+        self.fail_kill_ops(denied)
+    }
+
+    /// Makes `kill_ops` fail with `error` (it still records the comment).
+    pub fn fail_kill_ops(mut self, error: DbError) -> Self {
+        self.kill_ops_error = Some(error);
         self
     }
 }
@@ -1552,11 +1561,8 @@ impl MongoBackend for FakeDocsBackend {
 
     async fn kill_ops(&self, comment: &str) -> Result<usize, DbError> {
         lock(&self.0.log).killed.push(comment.to_owned());
-        if self.0.spec.deny_kill_ops {
-            // How a backend reports the server's refusal (see `MongoBackend::kill_ops`).
-            return Err(DbError::CancelFailed(
-                crate::i18n::tr(crate::i18n::Msg::MongoKillOpDenied).to_owned(),
-            ));
+        if let Some(e) = &self.0.spec.kill_ops_error {
+            return Err(e.clone());
         }
         Ok(0)
     }
