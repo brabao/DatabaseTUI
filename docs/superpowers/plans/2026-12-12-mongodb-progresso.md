@@ -56,7 +56,9 @@ antes da execução, commit `ae6856a`).
 | 13. frente SOCKS5 do túnel SSH | concluída, revisão limpa | `adf2a2b` |
 | 14. driver oficial, TLS, SSH, `killOp` e checagem de TLS no CI | concluída, uma rodada de correção, revisão limpa | `bc8b24d`, `cfc2c69`, `82f5eda` |
 | 15. formulário de conexão do Mongo | concluída, revisão limpa | `e5843c3` |
-| 16–20 | pendentes | — |
+| 16. Docker e troca de database pela árvore | concluída, uma rodada de correção, revisão limpa | `af3cb6e`, `8d9395b` |
+| 17. guardas do que ainda não fala Mongo | concluída, revisão limpa | `295d9c2` |
+| 18–20 | pendentes | — |
 
 Decisões tomadas na execução:
 
@@ -161,6 +163,13 @@ plano é corrigido na execução, sem reescrever o arquivo do plano):
 - Task 15: o formulário lê a URI ao colar, ao sair do campo e no Enter/Ctrl+T; uma conexão
   Mongo sempre grava `transactions = default` (o campo fica escondido) e um `verify-ca`
   salvo volta como `verify-full` ao editar (decisão 19). `cargo-insta` instalado.
+- Task 16: "escolher um database na árvore" é o seletor de conexão/database (F6): a árvore
+  não tem ação de escolher. Um contêiner Mongo sem `MONGO_INITDB_ROOT_*` não tem usuário
+  (`None`); com elas, `auth_source = "admin"`. Colar uma URI num formulário ligado a
+  contêiner desliga o contêiner. A regra de pedir senha (só com usuário no Mongo) é uma só,
+  `connect::asks_password` sobre `ConnectionFormState::saved_password_mode`.
+- Task 17: a guarda de explain fica em `run_active`, antes de parâmetros e confirmação;
+  alternar o modo do agente numa aba Mongo também mostra `AiMongoLater`.
 - Disco: o `target/` passou de 50 GB com a compilação incremental; a execução usa
   `CARGO_INCREMENTAL=0`.
 
@@ -269,6 +278,13 @@ Itens menores deixados para a revisão final da etapa 2a:
   erro. Outros: um clique numa linha que some depois da leitura da URI deixa o foco num
   campo escondido; uma URI inválida é ignorada ao salvar de outro campo;
   `i18n::with_locale` (só de teste) não restaura o idioma num pânico.
+- Docker e árvore (Task 16): o braço `Schemas` de `completion_answer` (aba Mongo sem
+  database) não tem teste; `refresh_completion` só roda depois de DDL (vivo na 2b);
+  `contains("mongo")` também casa `mongo-express` (segue a decisão 30).
+- Guardas (Task 17): os testes do CLI e do MCP não distinguem o `ensure_supported` novo
+  (logo depois de `find_saved`) dos braços `MongoShell` da Task 3; o dock da IA ainda mostra
+  os botões de conversa com o bloqueio do Mongo; a guarda extra em `ai/free.rs` não tem
+  teste.
 
 ## Fork do driver
 
