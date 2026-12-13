@@ -1064,9 +1064,10 @@ mod tests {
             *port = closed.local_addr().unwrap().port();
         }
         drop(closed);
-        let opened = open_session(&cfg, None, &ctx(), Duration::from_millis(500), false).await;
+        let opened = open_session(&cfg, None, &ctx(), Duration::from_secs(2), false).await;
         assert!(
-            matches!(opened, Err(DbError::Connect(_) | DbError::Timeout)),
+            // The driver gives up (and says why) before the connect timeout.
+            matches!(opened, Err(DbError::Connect(_))),
             "{:?}",
             opened.err()
         );

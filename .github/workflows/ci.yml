@@ -112,7 +112,7 @@ jobs:
       - name: Install shellcheck
         if: runner.os == 'macOS'
         run: command -v shellcheck || brew install shellcheck
-      - run: shellcheck install.sh scripts/*.sh
+      - run: shellcheck install.sh scripts/*.sh tests/fixtures/tls/generate.sh
       - run: scripts/test-install.sh
 
   deny:

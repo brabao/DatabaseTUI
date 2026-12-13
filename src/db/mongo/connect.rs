@@ -116,12 +116,14 @@ impl<'a> Network<'a> {
 
 /// The driver options for `target`: the connection string of [`uri::connection_string`]
 /// (parsed by the driver, which resolves `mongodb+srv://` here), then the credential (none
-/// for an empty user name; defined in `auth_source`, else the connection's database, else
-/// `admin`), the replica set, the application name, the connect and server selection
-/// limits of [`driver_limit`] (a little under `target.timeout`), and TLS by
-/// [`effective_tls`] (verified TLS trusts only `ca_file`, the driver's built-in roots when
-/// `None`). With `proxy`, the driver connects
-/// through that SOCKS5 front to the one server named, never discovering others.
+/// for an empty user name; defined in `auth_source`, else the SRV TXT record's
+/// `authSource`, else the connection's database, else `admin`: [`credential_source`]), the
+/// replica set when the connection names one (else the TXT record's, if any), the
+/// application name, the server selection and connect limits of [`driver_limit`] (a little
+/// under `target.timeout`, and the connect one under that), and TLS by [`effective_tls`]
+/// (verified TLS trusts only `ca_file`, the driver's built-in roots when `None`). With
+/// `proxy`, the driver connects through that SOCKS5 front to the one server named, never
+/// discovering others.
 ///
 /// The result holds the password; the driver's `Debug` hides it (and the front's), but it
 /// is never logged anyway.
@@ -143,7 +145,14 @@ pub(crate) async fn client_options(
         return Err(DbError::Connect(tr(Msg::MongoSrvWithSsh).into()));
     }
     let secret = target.password.as_ref();
-    let uri = uri::connection_string(host, port, &params, database);
+    let mut uri = uri::connection_string(host, port, &params, database);
+    if !user.is_empty() {
+        // A placeholder user (no password; replaced below, never sent) makes the driver
+        // resolve the credential's database as it would for the pasted URI: with
+        // `mongodb+srv://` it only applies the TXT record's `authSource` to a credential
+        // present when it parses.
+        uri = uri.replacen("://", &format!("://{PLACEHOLDER_USER}@"), 1);
+    }
     let mut o = ClientOptions::parse(uri)
         .await
         .map_err(|e| DbError::Connect(redact(&describe(&e), secret)))?;
@@ -154,12 +163,8 @@ pub(crate) async fn client_options(
             .map(|m| AuthMechanism::from_str(&m))
             .transpose()
             .map_err(|e| DbError::Connect(describe(&e)))?;
-        let source = params
-            .auth_source
-            .clone()
-            .or_else(|| database.map(str::to_owned))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| DEFAULT_AUTH_SOURCE.to_owned());
+        let resolved = o.credential.as_ref().and_then(|c| c.source.as_deref());
+        let source = credential_source(params.auth_source.as_deref(), resolved, database);
         Some(
             Credential::builder()
                 .username(user.to_owned())
@@ -169,11 +174,16 @@ pub(crate) async fn client_options(
                 .build(),
         )
     };
-    o.repl_set_name = params.replica_set.clone();
+    // Only when the connection names one: with SRV the TXT record may give it.
+    if let Some(name) = &params.replica_set {
+        o.repl_set_name = Some(name.clone());
+    }
     o.app_name = Some(APP_NAME.to_owned());
-    let limit = driver_limit(target.timeout);
-    o.connect_timeout = Some(limit);
-    o.server_selection_timeout = Some(limit);
+    // Each limit under the next: a connect that hangs ends inside server selection, and
+    // server selection inside `open_session`'s timeout, so the driver's reason gets out.
+    let selection = driver_limit(target.timeout);
+    o.server_selection_timeout = Some(selection);
+    o.connect_timeout = Some(driver_limit(selection));
     o.tls = Some(match effective_tls(tls, &params) {
         TlsChoice::Off => Tls::Disabled,
         TlsChoice::Insecure => Tls::Enabled(
@@ -196,12 +206,33 @@ pub(crate) async fn client_options(
     Ok(o)
 }
 
-/// The driver's connect and server selection limits for a connect bounded by `timeout`:
-/// `timeout` less a tenth of it, or less [`DRIVER_LIMIT_MARGIN`] when that is more, but
-/// never under half of `timeout`. The driver retries server selection until its limit and
-/// only then says why no server was usable (a refused port, an untrusted certificate, a
-/// wrong host name); ending before `open_session`'s own timeout lets that reason reach the
-/// user instead of a bare "timed out".
+/// The user name of the credential [`client_options`] parses the connection string with,
+/// only to learn which database the driver would authenticate against; never sent.
+const PLACEHOLDER_USER: &str = "x";
+
+/// The database a credential is defined in: the connection's `auth_source` (`explicit`),
+/// else `resolved`, the driver's answer for the connection string (the SRV TXT record's
+/// `authSource`, else the string's database, else `admin`), else the connection's
+/// `database`, else `admin` (plan decision 20, as amended).
+fn credential_source(
+    explicit: Option<&str>,
+    resolved: Option<&str>,
+    database: Option<&str>,
+) -> String {
+    [explicit, resolved, database]
+        .into_iter()
+        .flatten()
+        .find(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_AUTH_SOURCE)
+        .to_owned()
+}
+
+/// A limit under `timeout` for the driver, so it ends first: `timeout` less a tenth of it,
+/// or less [`DRIVER_LIMIT_MARGIN`] when that is more, but never under half of `timeout`.
+/// The driver retries server selection until its limit and only then says why no server
+/// was usable (a refused port, an untrusted certificate, a wrong host name); ending before
+/// `open_session`'s own timeout lets that reason reach the user instead of a bare "timed
+/// out". The connect limit is this applied again to the selection limit.
 fn driver_limit(timeout: Duration) -> Duration {
     timeout
         .saturating_sub((timeout / 10).max(DRIVER_LIMIT_MARGIN))
@@ -367,7 +398,7 @@ mod tests {
         assert_eq!(o.app_name.as_deref(), Some("DatabaseTUI"));
         assert_eq!(
             (o.connect_timeout, o.server_selection_timeout),
-            (Some(Duration::from_secs(6)), Some(Duration::from_secs(6)))
+            (Some(Duration::from_secs(5)), Some(Duration::from_secs(6)))
         );
         assert_eq!(
             o.hosts,
@@ -403,6 +434,18 @@ mod tests {
             (cred.source.as_deref(), cred.mechanism.clone()),
             (Some("loja"), Some(AuthMechanism::ScramSha256))
         );
+        // No database anywhere: `admin`. No replica set named: none set.
+        let mut t = target("app", TlsMode::Prefer, MongoParams::default());
+        if let ConnectionParams::Network { database, .. } = &mut t.config.params {
+            *database = None;
+        }
+        let o = client_options(&t, None, None).await.unwrap();
+        let cred = o.credential.as_ref().unwrap();
+        assert_eq!(
+            (cred.username.as_deref(), cred.source.as_deref()),
+            (Some("app"), Some("admin"))
+        );
+        assert_eq!(o.repl_set_name, None);
         let o = client_options(
             &target("", TlsMode::Prefer, MongoParams::default()),
             None,
@@ -434,6 +477,24 @@ mod tests {
         assert_eq!(limit(1_500), 750);
         assert_eq!(limit(500), 250);
         assert_eq!(limit(0), 0);
+    }
+
+    #[test]
+    fn the_credential_source_follows_the_uri_rules() {
+        // The connection's own `auth_source` first, then the driver's answer (with SRV, the
+        // TXT record's `authSource`; live: an Atlas `mongodb+srv://` URI with a database in
+        // its path authenticates against `admin` from TXT), then the database, then `admin`.
+        assert_eq!(
+            credential_source(Some("users"), Some("admin"), Some("loja")),
+            "users"
+        );
+        assert_eq!(
+            credential_source(None, Some("admin"), Some("loja")),
+            "admin"
+        );
+        assert_eq!(credential_source(None, None, Some("loja")), "loja");
+        assert_eq!(credential_source(Some(""), None, None), "admin");
+        assert_eq!(credential_source(None, None, None), "admin");
     }
 
     #[tokio::test]
