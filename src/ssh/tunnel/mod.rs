@@ -25,6 +25,7 @@
 mod fake;
 mod serve;
 mod socket;
+pub mod socks;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
