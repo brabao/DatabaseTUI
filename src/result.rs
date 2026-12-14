@@ -71,6 +71,14 @@ impl ResultSet {
         }
     }
 
+    /// Replaces this result with `next`, keeping the text this result had
+    /// printed (`log`); the `log` of `next` is dropped.
+    pub fn replace_keeping_log(&mut self, next: ResultSet) {
+        let log = std::mem::take(&mut self.log);
+        *self = next;
+        self.log = log;
+    }
+
     /// Result columns.
     pub fn columns(&self) -> &[Column] {
         &self.columns
@@ -481,9 +489,7 @@ impl ResultTabs {
         }
         if let Some(t) = self.tabs.last_mut() {
             // What the statement printed before it failed stays.
-            let log = std::mem::take(&mut t.rs.log);
-            t.rs = ResultSet::failed(error, elapsed);
-            t.rs.log = log;
+            t.rs.replace_keeping_log(ResultSet::failed(error, elapsed));
             t.grid = GridState::default();
             t.plan = None;
         }
@@ -1032,6 +1038,21 @@ fn pretty_json(s: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::fuzzy::fold;
+
+    #[test]
+    fn replace_keeping_log_keeps_only_the_log() {
+        let mut rs = ResultSet::failed("boom".into(), None);
+        rs.log = vec!["a".into(), "b".into()];
+        let mut next = ResultSet::new(vec![Column {
+            name: "x".into(),
+            type_name: "int".into(),
+        }]);
+        next.log = vec!["ignored".into()];
+        rs.replace_keeping_log(next);
+        assert_eq!(rs.log, ["a", "b"]);
+        assert_eq!(rs.error, None);
+        assert_eq!(rs.columns().len(), 1);
+    }
 
     #[test]
     fn a_tab_with_log_survives_and_keeps_it() {

@@ -1406,9 +1406,7 @@ fn statement_event(
             if current(tab, run_id) {
                 if let Some(t) = tab.results.current_mut() {
                     // Text printed before the columns stays.
-                    let log = std::mem::take(&mut t.rs.log);
-                    t.rs = ResultSet::new(columns);
-                    t.rs.log = log;
+                    t.rs.replace_keeping_log(ResultSet::new(columns));
                     t.grid = Default::default();
                     t.aggregates = Default::default();
                 }
