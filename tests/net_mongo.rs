@@ -21,24 +21,20 @@ use databasetui::db::worker::*;
 use databasetui::db::{open_session, ConnectContext, DbError, Session};
 use databasetui::ssh::tunnel::socks::SocksFront;
 use databasetui::ssh::tunnel::LeaseRequest;
-use databasetui::ssh::{SshEnv, Tunnels};
 use mongodb::options::{ClientOptions, Credential, ServerAddress};
 use mongodb::Client;
-use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc as tmpsc;
 
-use common::net::{config, ctx, ctx_with, enabled, running, secrets, service_running, Target};
+use common::bastion::BastionHome;
+use common::net::{config, ctx, ctx_with, enabled, running, service_running, Target};
 use common::net::{MONGO, PASSWORD};
 
 const CONNECT: Duration = Duration::from_secs(10);
 
 /// The test CA that signed the certificate of `mongo80`.
 const TEST_CA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls/ca.pem");
-
-/// The test-only key of user `dbtui` on the SSH servers.
-const USER_KEY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ssh/id_ed25519");
 
 /// The database every test works in.
 const DB: &str = "dbtui";
@@ -449,48 +445,6 @@ async fn tls_verify_full_with_the_test_ca() {
     ping(&mut s, "require without a CA").await;
 }
 
-/// A home for the tunnels (under `/tmp`, so socket paths stay short), with an
-/// `ssh_config` whose `Host bastion` is the compose bastion, the test key and a
-/// `known_hosts` of its own that takes new keys without asking (as in `tests/net_ssh.rs`).
-struct Home {
-    _dir: TempDir,
-    tunnels: Tunnels,
-}
-
-impl Home {
-    fn new() -> Home {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        let dir = tempfile::Builder::new()
-            .prefix("dbtui-it")
-            .tempdir_in("/tmp")
-            .unwrap();
-        for sub in [".ssh", "run"] {
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(dir.path().join(sub))
-                .unwrap();
-        }
-        // Git keeps no file modes: a private copy of the key.
-        let key = dir.path().join(".ssh/id_test");
-        std::fs::copy(USER_KEY, &key).unwrap();
-        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let config = format!(
-            "Host bastion\n  HostName 127.0.0.1\n  Port 2222\n  User dbtui\n\
-             Host *\n  IdentityFile {}\n  UserKnownHostsFile {}\n  StrictHostKeyChecking accept-new\n",
-            key.display(),
-            dir.path().join("known_hosts").display()
-        );
-        std::fs::write(dir.path().join(".ssh/config"), config).unwrap();
-        let tunnels = Tunnels::new(SshEnv::isolated(dir.path()));
-        Home { _dir: dir, tunnels }
-    }
-
-    /// A context with the database passwords and no SSH questions.
-    fn ctx(&self) -> ConnectContext {
-        ConnectContext::headless(secrets(), self.tunnels.clone())
-    }
-}
-
 /// The running MongoDB targets, when the bastion runs too.
 fn bastion_targets() -> Vec<Target> {
     if service_running("ssh-bastion") {
@@ -522,7 +476,7 @@ fn tunneled(t: &Target) -> ConnectionConfig {
 #[tokio::test(flavor = "multi_thread")]
 async fn through_the_bastion_with_and_without_tls() {
     for t in bastion_targets() {
-        let home = Home::new();
+        let home = BastionHome::new(true, "");
         let cfg = match t.name {
             // No TLS on `mongo60`.
             "mongo60" => tunneled(&t),
@@ -552,7 +506,7 @@ async fn through_the_bastion_with_and_without_tls() {
                 Ok(_) => panic!("verify-full accepted a name the certificate does not list"),
             }
         }
-        home.tunnels.shutdown().await;
+        home.tunnels().shutdown().await;
     }
 }
 
@@ -592,11 +546,11 @@ async fn socks_front_refuses_wrong_credentials_and_destination() {
     let Some(t) = bastion_targets().into_iter().find(|t| t.name == "mongo60") else {
         return;
     };
-    let home = Home::new();
+    let home = BastionHome::new(true, "");
     let ctx = home.ctx();
     let cfg = tunneled(&t);
     let lease = home
-        .tunnels
+        .tunnels()
         .lease(
             &cfg,
             LeaseRequest {
@@ -621,7 +575,7 @@ async fn socks_front_refuses_wrong_credentials_and_destination() {
     assert_eq!(status, 0x00);
     assert_eq!(socks_connect(&mut s, t.name, INNER_PORT).await, 0x00);
     drop((s, front));
-    home.tunnels.shutdown().await;
+    home.tunnels().shutdown().await;
 }
 
 /// The operations running on `t` against collection `name` whose comment starts with

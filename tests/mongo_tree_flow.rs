@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::KeyCode;
 use databasetui::db::testing::{register_fake_docs, FakeDocs};
-use databasetui::i18n::{self, Locale};
 
 use common::app::{TestApp, TIMEOUT};
+use common::screen::{english_run, rerun_in_english};
 
 const SAVED: &str = "[[connection]]\nid = \"m1\"\nname = \"mongo\"\nkind = \"mongodb\"\n\
     host = \"fake://mongo_tree_flow\"\nport = 27017\nuser = \"\"\npassword = \"none\"\n";
@@ -56,8 +56,7 @@ fn loaded(t: &mut TestApp) {
 #[test]
 fn mongo_tree_snapshot() {
     const CHILD: &str = "MONGO_TREE_FLOW_EN";
-    let english = std::env::var_os(CHILD).is_some();
-    i18n::init(if english { Locale::En } else { Locale::PtBr });
+    let english = english_run(CHILD);
     let mut t = expanded();
     loaded(&mut t);
     let screen = t.screen_sized(80, 24);
@@ -74,15 +73,5 @@ fn mongo_tree_snapshot() {
         return;
     }
     insta::assert_snapshot!("tree_80x24", screen);
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "mongo_tree_snapshot", "--nocapture"])
-        .env(CHILD, "1")
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "the English run failed:\n{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    rerun_in_english(CHILD, "mongo_tree_snapshot");
 }

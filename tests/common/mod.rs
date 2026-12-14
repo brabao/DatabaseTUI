@@ -1,14 +1,17 @@
 //! Helpers shared by the integration tests: the docs shortcut check, the
-//! headless [`app::TestApp`], the scripted [`fake_session::FakeSession`], the
+//! headless [`app::TestApp`], the
+//! bastion home for tunnel tests ([`bastion`]), the screen helpers ([`screen`]), the scripted [`fake_session::FakeSession`], the
 //! integration servers ([`net`]) and the in-process SSH server
 //! ([`ssh_server`]). Each test crate uses only part of them.
 #![allow(dead_code)]
 
 pub mod app;
+pub mod bastion;
 pub mod docs;
 pub mod fake_session;
 pub mod heavy_home;
 pub mod net;
+pub mod screen;
 pub mod ssh_server;
 
 use databasetui::app::keys::{Chord, COMPLETION_HELP, DEFAULT_BINDINGS, VIM_HELP};

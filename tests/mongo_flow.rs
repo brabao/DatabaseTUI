@@ -10,11 +10,12 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use databasetui::app::keys::Action;
 use databasetui::app::layout::Focus;
 use databasetui::db::testing::{register_fake_docs, FakeDocs};
-use databasetui::i18n::{self, tr, trf, Locale, Msg};
+use databasetui::i18n::{tr, trf, Msg};
 use databasetui::result_text::TextView;
 use databasetui::ui::button_bar::ButtonId;
 
 use common::app::{TestApp, TIMEOUT};
+use common::screen::{english_run, rerun_in_english, without_timing};
 
 /// The saved MongoDB connection `mongo`, on the fake server `mongo-flow`.
 pub const TOML: &str = r#"
@@ -276,41 +277,9 @@ fn failed_statement_shows_its_log_and_error_as_text() {
 /// Set in the child run that takes a test's English snapshot.
 const ENGLISH_RUN: &str = "MONGO_FLOW_EN";
 
-/// Fixes the process-wide locale (by the first app, so this comes first):
-/// English in the child run, pt-BR otherwise. Returns whether it is
-/// English.
-fn snapshot_locale() -> bool {
-    let english = std::env::var_os(ENGLISH_RUN).is_some();
-    i18n::init(if english { Locale::En } else { Locale::PtBr });
-    english
-}
-
-/// `screen` with the statement's time in the status bar (`· 6 ms`) as
-/// `· N ms`, which varies between runs.
-fn without_timing(screen: &str) -> String {
-    let ms = regex::Regex::new(r"· \d+ ms").unwrap();
-    ms.replace_all(screen, "· N ms").into_owned()
-}
-
-/// Runs test `name` again in a child process, in English (spec §10 asks
-/// for both languages).
-fn rerun_in_english(name: &str) {
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"])
-        .env(ENGLISH_RUN, "1")
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "the English run failed:\n{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
 #[test]
 fn grid_missing_snapshot() {
-    let english = snapshot_locale();
+    let english = english_run(ENGLISH_RUN);
     // `late` first shows up after the first batch (100 documents): it
     // becomes a column then, absent (blank) in the rows before.
     let docs = (0..120)
@@ -332,12 +301,12 @@ fn grid_missing_snapshot() {
         return;
     }
     insta::assert_snapshot!("grid_missing_80x24", screen);
-    rerun_in_english("grid_missing_snapshot");
+    rerun_in_english(ENGLISH_RUN, "grid_missing_snapshot");
 }
 
 #[test]
 fn text_view_snapshot() {
-    let english = snapshot_locale();
+    let english = english_run(ENGLISH_RUN);
     let docs = vec![
         doc! {
             "_id": ObjectId::parse_str("65f0a1b2c3d4e5f6a7b8c9d0").unwrap(),
@@ -366,5 +335,5 @@ fn text_view_snapshot() {
         return;
     }
     insta::assert_snapshot!("text_view_80x24", screen);
-    rerun_in_english("text_view_snapshot");
+    rerun_in_english(ENGLISH_RUN, "text_view_snapshot");
 }
