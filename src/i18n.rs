@@ -1978,9 +1978,7 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::En, Msg::HelpVim) => "Vim",
         (Locale::PtBr, Msg::HelpVim) => "Vim",
         (Locale::En, Msg::GridHelpVisual) => "Select cells / whole rows / whole columns",
-        (Locale::PtBr, Msg::GridHelpVisual) => {
-            "Selecionar células / linhas inteiras / colunas inteiras"
-        }
+        (Locale::PtBr, Msg::GridHelpVisual) => "Selecionar células / linhas / colunas inteiras",
         (Locale::En, Msg::GridHelpOtherCorner) => "Go to the other corner of the selection",
         (Locale::PtBr, Msg::GridHelpOtherCorner) => "Ir para o outro canto da seleção",
         (Locale::En, Msg::GridHelpLeaveVisual) => "Leave visual mode",

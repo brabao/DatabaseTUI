@@ -108,7 +108,7 @@ Com o teclado vim, a grade também tem modos visuais, mostrados na barra de stat
 
 | Tecla | Ação |
 |---|---|
-| `v / V / Ctrl+v` | Selecionar células / linhas inteiras / colunas inteiras |
+| `v / V / Ctrl+v` | Selecionar células / linhas / colunas inteiras |
 | `o` | Ir para o outro canto da seleção |
 | `Esc` | Sair do modo visual |
 
