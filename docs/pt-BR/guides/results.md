@@ -18,7 +18,8 @@ editor; as abas de resultado não são salvas na sessão.
 
 Selecione várias células (arrastando, com `Shift`+clique ou `Shift` mais as setas,
 `Ctrl+A`), ou uma coluna inteira clicando no cabeçalho (`Shift`+clique em outro cabeçalho
-pega as colunas no meio; `Ctrl+Space` faz o mesmo pelo teclado), e a barra de status
+pega as colunas no meio; `Ctrl+Space` faz o mesmo pelo teclado; com o teclado vim,
+também `v`, `V` e `Ctrl+v`, veja o [Modo vim](vim-mode.md#painéis)), e a barra de status
 mostra, depois do resumo do resultado:
 
 ```

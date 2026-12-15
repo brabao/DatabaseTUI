@@ -104,6 +104,19 @@ seleciona tudo o que já foi carregado, e `Ctrl+Space` as colunas inteiras da se
 várias células selecionadas, a barra de status mostra soma, média, mínimo, máximo e
 quantidade (veja [Resultados](../guides/results.md#totais-da-seleção)).
 
+Com o teclado vim, a grade também tem modos visuais, mostrados na barra de status:
+
+| Tecla | Ação |
+|---|---|
+| `v / V / Ctrl+v` | Selecionar células / linhas inteiras / colunas inteiras |
+| `o` | Ir para o outro canto da seleção |
+| `Esc` | Sair do modo visual |
+
+Num modo visual, toda tecla de movimento estende a seleção (contagens também), um salto
+da busca (`n` / `N`) também a estende, e `y` copia e volta ao modo normal. A mesma tecla de
+novo sai do modo; outra tecla visual troca para ela. Sair do painel mantém o modo e a
+seleção para quando você voltar.
+
 ## Plano (painel em foco, numa aba de resultado que mostra um plano)
 
 | Tecla | Ação |

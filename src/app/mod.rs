@@ -613,7 +613,7 @@ impl App {
         self.drop_stale_connect_test();
         self.sync_ssh_preview();
         self.sync_docker_scan();
-        self.close_vim_cmdline_if_left(before);
+        self.normal_mode_if_left(before);
         self.stop_unfocused_inputs();
         self.sync_completion();
         if (self.focus, self.vis.bottom) != panel {
@@ -1180,10 +1180,16 @@ impl App {
 
     /// The navigation layer of the focused panel: keys become moves of its
     /// selection.
+    /// With vim, the grid's visual keys come after it: what it does not
+    /// read, and `Esc` with nothing pending.
     fn panel_nav_key(&mut self, k: &KeyEvent) {
         let vim = self.keymap == Keymap::Vim;
-        if let nav::NavStep::Nav(n) = self.nav_keys.translate(k, vim) {
-            self.panel_nav(n);
+        let pending = !self.nav_keys.pending().is_empty();
+        match self.nav_keys.translate(k, vim) {
+            nav::NavStep::Nav(n) => self.panel_nav(n),
+            nav::NavStep::None if vim => self.grid_visual_key(k),
+            nav::NavStep::Cancelled if vim && !pending => self.grid_visual_key(k),
+            _ => {}
         }
     }
 
@@ -1292,7 +1298,13 @@ impl App {
             Action::ViewCell => self.view_cell(),
             Action::PrevResultTab => self.prev_result_tab(),
             Action::NextResultTab => self.next_result_tab(),
-            Action::CopySelection => self.copy_selection(),
+            Action::CopySelection => {
+                self.copy_selection();
+                // As vim's `y`: the copy ends visual mode.
+                if let Some(t) = self.tabs.active_mut().results.active_mut() {
+                    t.grid.leave_visual();
+                }
+            }
             Action::CopyAs => self.open_copy_as(),
             Action::ExportResult => self.open_export(),
             Action::ResultSelectAll => self.select_all(),

@@ -934,6 +934,17 @@ pub const VIM_HELP: &[(&str, Msg)] = &[
     (":noh", Msg::VimHelpNoHl),
 ];
 
+/// The result grid's visual keys with the vim keymap, in the help (under
+/// the Result panel, with vim on) and the shortcuts reference
+/// (`docs/*/reference/shortcuts.md`): `(keys, description)`. Keys
+/// separated by `" / "` are separate tokens there. In visual mode the
+/// navigation keys extend the selection and `y` copies it and leaves.
+pub const GRID_VIM_HELP: &[(&str, Msg)] = &[
+    ("v / V / Ctrl+v", Msg::GridHelpVisual),
+    ("o", Msg::GridHelpOtherCorner),
+    ("Esc", Msg::GridHelpLeaveVisual),
+];
+
 /// The completion list's keys in the help and the shortcuts reference
 /// (`docs/*/reference/shortcuts.md`): `(keys, description)`. Keys separated
 /// by `" / "` are separate tokens there. They work in both keymaps (in vim,

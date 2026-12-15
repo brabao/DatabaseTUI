@@ -367,7 +367,7 @@ impl App {
         f.render_widget(bar, r.tabs_bar);
 
         let editor_focused = focused(Focus::Editor);
-        let vim = self.vim_status();
+        let vim = self.editor_vim_label();
         let mut block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
@@ -379,7 +379,7 @@ impl App {
         if let Some(header) = self.editor_header() {
             block = block.title_top(header);
         }
-        if let Some((label, _)) = &vim {
+        if let Some(label) = vim {
             block = block.title_top(
                 Line::styled(format!(" {label} "), Style::default().fg(theme.accent))
                     .right_aligned(),

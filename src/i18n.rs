@@ -314,6 +314,12 @@ pub enum Msg {
     /// Completion help note (vim only): the keys in insert mode; arg `key`
     /// (the palette's key).
     CompletionHelpVimNote,
+    /// Result grid help with vim: `v / V / Ctrl+v`.
+    GridHelpVisual,
+    /// Result grid help with vim: `o`.
+    GridHelpOtherCorner,
+    /// Result grid help with vim: `Esc`.
+    GridHelpLeaveVisual,
     /// Vim help: `i a I A o O`.
     VimHelpInsert,
     /// Vim help: `v V Ctrl+v`.
@@ -1971,6 +1977,14 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         }
         (Locale::En, Msg::HelpVim) => "Vim",
         (Locale::PtBr, Msg::HelpVim) => "Vim",
+        (Locale::En, Msg::GridHelpVisual) => "Select cells / whole rows / whole columns",
+        (Locale::PtBr, Msg::GridHelpVisual) => {
+            "Selecionar células / linhas inteiras / colunas inteiras"
+        }
+        (Locale::En, Msg::GridHelpOtherCorner) => "Go to the other corner of the selection",
+        (Locale::PtBr, Msg::GridHelpOtherCorner) => "Ir para o outro canto da seleção",
+        (Locale::En, Msg::GridHelpLeaveVisual) => "Leave visual mode",
+        (Locale::PtBr, Msg::GridHelpLeaveVisual) => "Sair do modo visual",
         (Locale::En, Msg::VimHelpInsert) => "Enter insert mode",
         (Locale::PtBr, Msg::VimHelpInsert) => "Entrar no modo de inserção",
         (Locale::En, Msg::VimHelpVisual) => "Visual, visual line and visual block",
