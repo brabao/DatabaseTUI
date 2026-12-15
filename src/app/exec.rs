@@ -2,10 +2,11 @@
 
 use std::time::{Duration, Instant};
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use jiff::Timestamp;
 
 use super::history::HistoryCommand;
-use super::layout::{compute, BottomTab};
+use super::layout::{compute, BottomTab, Focus};
 use super::nav::NavInput;
 use super::tabs::{EditorTab, Outcome, PendingRun};
 use super::{App, Control, PendingConnect};
@@ -19,7 +20,7 @@ use crate::db::DbError;
 use crate::editor::{Buffer, Pos};
 use crate::i18n::{tr, trf, Msg};
 use crate::output::{EntryUpdate, NewEntry, RunSource, RunStatus};
-use crate::result::{GridOutcome, ResultSet};
+use crate::result::{GridOutcome, GridVisual, ResultSet};
 use crate::sql::params::{BoundParams, Origin, RunParams};
 use crate::sql::safety::{destructive, DestructiveReason};
 use crate::sql::{is_explain, parts_at, split_statements, Dialect};
@@ -672,6 +673,35 @@ impl App {
         if let Some(t) = self.tabs.active_mut().results.active_mut() {
             let (from, to) = t.grid.selected_columns();
             t.grid.select_columns(&t.rs, from, to);
+        }
+    }
+
+    /// The grid's visual keys with the vim keymap (`GRID_VIM_HELP`): `v`,
+    /// `V` and `Ctrl+v` start, switch or leave a visual mode, `o` goes to
+    /// the selection's other corner and `Esc` leaves visual mode. Any other
+    /// key, or another panel, does nothing.
+    pub(super) fn grid_visual_key(&mut self, k: &KeyEvent) {
+        let grid = self.focus == Focus::Bottom && self.vis.bottom == Some(BottomTab::Result);
+        if !grid || self.shows_plan() {
+            return;
+        }
+        let Some(t) = self.tabs.active_mut().results.active_mut() else {
+            return;
+        };
+        if t.rs.columns().is_empty() || t.rs.error.is_some() {
+            return;
+        }
+        let mods = k.modifiers - KeyModifiers::SHIFT;
+        let g = &mut t.grid;
+        match (k.code, mods) {
+            (KeyCode::Char('v'), KeyModifiers::NONE) => g.toggle_visual(GridVisual::Cells),
+            (KeyCode::Char('V'), KeyModifiers::NONE) => g.toggle_visual(GridVisual::Rows),
+            (KeyCode::Char('v' | 'V'), KeyModifiers::CONTROL) => {
+                g.toggle_visual(GridVisual::Columns);
+            }
+            (KeyCode::Char('o'), KeyModifiers::NONE) => g.other_corner(),
+            (KeyCode::Esc, _) => g.leave_visual(),
+            _ => {}
         }
     }
 

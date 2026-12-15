@@ -25,6 +25,14 @@ operator or a char (`r`, `f`, `t`, …) is pending; the standard keymap and quit
 the terminal its own cursor shape back. In normal mode `Esc` (or `Ctrl+C`) only cancels
 pending keys.
 
+Moving the focus to a panel, or switching tabs, ends an insert in the tab you leave as
+`Esc` does: a count or a block insert is applied and the whole command is one undo step
+(which `.` repeats). A visual mode stays, selection included, and is still there when
+you come back; meanwhile a run (`F5`) and the AI's editor context use that selection. A
+pending command or the `:` line is dropped. Opening a dialog (the palette, the help,
+"Save as") keeps the mode, insert included. While a panel has the focus, the status bar
+shows that panel's mode.
+
 ## Commands
 
 Anything not listed is ignored in normal mode, as vim does without a bell.
@@ -193,3 +201,11 @@ the [Navigation table](../reference/shortcuts.md#navigation-files-databases-resu
 it) and move between columns in the grid. The pending count shows in the status bar.
 `Esc` in a panel cancels a pending count, filter or search and never takes the focus
 away from the panel; leave it with `F1`–`F4`, `Alt`+arrows or `Tab`.
+
+The result grid starts in normal mode, where the keys only move. `v` selects a range of
+cells, `V` whole rows and `Ctrl+v` whole columns (every loaded row, growing as more rows
+arrive); the status bar shows VISUAL, VISUAL LINE or VISUAL BLOCK. In a visual mode
+every move extends the selection, `o` goes to its other corner, `y` copies it and goes
+back to normal mode, and `Esc` or the same key again leaves it. Leaving the panel keeps
+the visual mode and its selection for when you come back. See the
+[Result table](../reference/shortcuts.md#result-panel-focused).

@@ -4,14 +4,15 @@
 //! status messages and the `:` commands that save, close and open files.
 //! Also the keymap switch and the cursor shape the main loop applies.
 
-use crossterm::event::KeyEvent;
+use crossterm::event::{KeyCode, KeyEvent};
 
-use super::layout::Focus;
+use super::layout::{BottomTab, Focus};
 use super::{App, Control};
 use crate::clipboard::{CopyResult, PasteTarget};
 use crate::config::settings::Keymap;
-use crate::editor::vim::{CursorShape, ExCommand, PasteRequest, VimContext, VimOutcome};
+use crate::editor::vim::{CursorShape, ExCommand, Mode, PasteRequest, VimContext, VimOutcome};
 use crate::i18n::{tr, trf, Msg};
+use crate::result::GridVisual;
 use crate::ui::statusbar::MessageLevel;
 
 impl App {
@@ -23,7 +24,7 @@ impl App {
     /// Switches the key scheme for this run (`config.toml` is never
     /// written). Every tab goes back to normal mode: a snippet being filled
     /// in ends, an insert in progress ends as one undo step and selections
-    /// (visual ones too) are dropped.
+    /// (visual ones too, the result grids' included) are dropped.
     pub fn set_keymap(&mut self, k: Keymap) {
         // A snippet being filled in ends first (with vim, recorded in its
         // insert), and lists close.
@@ -37,6 +38,7 @@ impl App {
         }
         for tab in self.tabs.iter_mut() {
             tab.vim.reset(&mut self.vim, &mut tab.buffer);
+            tab.results.leave_visual();
         }
         self.keymap = k;
     }
@@ -76,19 +78,34 @@ impl App {
         }
     }
 
-    /// The vim mode label and pending keys of the active tab, for the
-    /// status bar and the editor border (`None` with the standard keymap).
+    /// The vim mode label and pending keys of the focused panel, for the
+    /// status bar (`None` with the standard keymap): the active tab's mode
+    /// in the editor, the grid's visual mode on a result, normal mode in
+    /// the other panels.
     pub(super) fn vim_status(&self) -> Option<(&'static str, String)> {
         (self.keymap == Keymap::Vim).then(|| {
             let vim = &self.tabs.active().vim;
+            if self.focus == Focus::Editor {
+                return (tr(vim.mode().label()), vim.pending_keys());
+            }
             // A panel shows its own pending count or `g`.
-            let keys = if self.focus == Focus::Editor {
-                vim.pending_keys()
-            } else {
-                self.nav_keys.pending()
+            let grid = (self.focus == Focus::Bottom && self.vis.bottom == Some(BottomTab::Result))
+                .then(|| self.tabs.active().results.active())
+                .flatten();
+            let mode = match grid.and_then(|t| t.grid.visual) {
+                Some(GridVisual::Cells) => Mode::Visual,
+                Some(GridVisual::Rows) => Mode::VisualLine,
+                Some(GridVisual::Columns) => Mode::VisualBlock,
+                None => Mode::Normal,
             };
-            (tr(vim.mode().label()), keys)
+            (tr(mode.label()), self.nav_keys.pending())
         })
+    }
+
+    /// The active tab's vim mode label, for the editor's border (`None`
+    /// with the standard keymap).
+    pub(super) fn editor_vim_label(&self) -> Option<&'static str> {
+        (self.keymap == Keymap::Vim).then(|| tr(self.tabs.active().vim.mode().label()))
     }
 
     /// Gives `k` to the active tab's vim engine and carries out what it
@@ -112,18 +129,50 @@ impl App {
         Some(self.vim_outcome(tab_id, outcome))
     }
 
-    /// Closes the vim command line of the tab that was active (with the
-    /// focus it had) before an event, when the event changed the active
-    /// tab or took the focus off the editor, so coming back never types
-    /// into a stale `d/…`: the line and whatever was pending with it are
-    /// dropped.
-    pub(super) fn close_vim_cmdline_if_left(&mut self, (tab_id, focus): (u64, Focus)) {
+    /// Takes the tab that was active (with the focus it had) before an
+    /// event out of insert mode when the event changed the active tab or
+    /// took the focus off the editor, so coming back never types into a
+    /// stale insert or `d/…`. A snippet being filled in ends, and the
+    /// insert ends as `Esc` ends it: a count or a block insert is applied,
+    /// the whole command is one undo step that `.` repeats, and the cursor
+    /// steps back a char. A visual mode stays, selection included, for when
+    /// the editor is back (and for what reads the selection meanwhile: the
+    /// AI's editor context, a run from a panel). The command line and
+    /// pending keys are dropped. A modal changes neither, so it keeps the
+    /// mode. With the standard keymap only the command line is closed.
+    pub(super) fn normal_mode_if_left(&mut self, (tab_id, focus): (u64, Focus)) {
         let stays = self.tabs.active().id == tab_id && self.focus == focus;
         if stays || focus != Focus::Editor {
             return;
         }
+        if self.keymap != Keymap::Vim {
+            if let Some(tab) = self.tabs.get_mut(tab_id) {
+                tab.vim.close_cmdline();
+            }
+            return;
+        }
+        // As the keymap switch does: the snippet first, recorded in its
+        // insert.
+        self.end_snippet(tab_id);
+        let cx = VimContext {
+            page: self.editor_page(),
+        };
+        let esc = KeyEvent::from(KeyCode::Esc);
+        // A second `Esc` in case the first only cancelled a key pending
+        // inside the insert (`Ctrl+r`, `Ctrl+o`…).
+        for _ in 0..2 {
+            let Some(tab) = self.tabs.get_mut(tab_id) else {
+                return;
+            };
+            if tab.vim.mode() != Mode::Insert {
+                break;
+            }
+            let outcome = tab.vim.handle_key(&mut self.vim, &mut tab.buffer, esc, &cx);
+            // `Esc` asks nothing that could end the app.
+            let _ = self.vim_outcome(tab_id, outcome);
+        }
         if let Some(tab) = self.tabs.get_mut(tab_id) {
-            tab.vim.close_cmdline();
+            tab.vim.clear_pending();
         }
     }
 

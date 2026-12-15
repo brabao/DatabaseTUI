@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Visual modes in the result grid with the vim keymap: `v` selects a range of cells, `V`
+  whole rows and `Ctrl+v` whole columns (every loaded row). Movement keys, counts and
+  search jumps extend the selection, `o` goes to its other corner, `y` copies it and goes
+  back to normal mode, and `Esc` or the same key again leaves it. Leaving the panel keeps
+  the mode and its selection for when you come back. The status bar shows the grid's
+  mode (NORMAL, VISUAL, VISUAL LINE, VISUAL BLOCK) while it has the focus.
+
+### Changed
+
+- With the vim keymap, moving the focus from the editor to a panel, or switching tabs,
+  ends an insert in the tab you leave as `Esc` does (a count or a block insert is
+  applied, one undo step). A visual selection stays for when you come back. A dialog
+  keeps the mode. The status bar shows the focused panel's mode. Before, the editor
+  stayed in insert mode and the status bar kept saying INSERT over the panels.
+
 ## [0.12.0] - 2026-12-11
 
 ### Added
