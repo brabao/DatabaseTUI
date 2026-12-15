@@ -874,8 +874,13 @@ impl GridState {
     }
 
     /// The columns the selection covers, as `select_columns` wants them:
-    /// the anchor's column (or the cursor's) and the cursor's.
+    /// the anchor's column (or the cursor's) and the cursor's; every column
+    /// in the rows visual mode, which selects them all (`select_columns`
+    /// clamps the open end).
     pub fn selected_columns(&self) -> (usize, usize) {
+        if self.visual == Some(GridVisual::Rows) {
+            return (0, usize::MAX);
+        }
         (self.anchor.map_or(self.col, |a| a.1), self.col)
     }
 
@@ -1594,6 +1599,29 @@ mod tests {
         // `o` outside visual mode does nothing.
         st.other_corner();
         assert_eq!(st.anchor, None);
+    }
+
+    #[test]
+    fn whole_columns_of_a_rows_selection_are_every_column() {
+        let rs = grid_3x3();
+        let mut st = GridState {
+            row: 1,
+            col: 1,
+            ..Default::default()
+        };
+        // `V` highlights every column, so `Ctrl+Space` takes them all.
+        st.toggle_visual(GridVisual::Rows);
+        let (from, to) = st.selected_columns();
+        st.select_columns(&rs, from, to);
+        assert_eq!(clamp_range(&rs, &st.selection()), Some((0..3, 0..3)));
+        // The other modes keep the anchor's and the cursor's columns.
+        let mut st = GridState {
+            col: 2,
+            ..Default::default()
+        };
+        st.toggle_visual(GridVisual::Cells);
+        st.col = 1;
+        assert_eq!(st.selected_columns(), (2, 1));
     }
 
     #[test]
