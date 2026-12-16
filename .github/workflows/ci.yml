@@ -1,10 +1,16 @@
 name: CI
 
-# macOS runners are scarce (GitHub's arm64 pool often fails to hand one out), so
-# macOS runs where it adds coverage: on pull requests, which test the exact tree
-# that a rebase merge puts on main, and in the weekly run, which also keeps
-# main's macOS cache warm. A push to main runs the Linux jobs only. A macOS job
-# that never got a runner is re-run by retry-unacquired.yml.
+# GitHub's macOS arm64 pool (macos-latest) often fails to hand out a runner:
+# the job waits 15 minutes and is cancelled. The Intel pool (macos-15-intel)
+# starts at once but builds more slowly. So:
+#   - `test (macos-latest)`, the required macOS check (its name is in the
+#     "Protect main" ruleset), runs on the Intel pool and never blocks a merge
+#     for want of a runner;
+#   - `test (macos-arm64)` runs the same tests on Apple silicon, the Macs users
+#     have, without being required;
+#   - macOS runs on pull requests, which test the exact tree that a rebase merge
+#     puts on main, and in the weekly run; a push to main runs Linux only.
+# A job that never got a runner is re-run by retry-unacquired.yml.
 on:
   # Branches are covered by their pull requests; pushes only run on main.
   push:
@@ -53,11 +59,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The job names (`test (ubuntu-latest)`, `test (macos-latest)`) are
-        # required checks of the "Protect main" ruleset: keep them.
-        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest"]') }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+        # `os` names the job (`test (ubuntu-latest)` and `test (macos-latest)`
+        # are required checks: keep them); `runner` is where it runs.
+        include: ${{ fromJSON(github.event_name == 'push' && '[{"os":"ubuntu-latest","runner":"ubuntu-latest"}]' || '[{"os":"ubuntu-latest","runner":"ubuntu-latest"},{"os":"macos-latest","runner":"macos-15-intel"},{"os":"macos-arm64","runner":"macos-latest"}]') }}
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -68,8 +75,8 @@ jobs:
       # The demos are recorded on Ubuntu only (demos.yml).
       - if: runner.os == 'Linux'
         run: python3 -m unittest discover -s demos -p '*_test.py'
-      # install.sh on macOS's BSD tools, here rather than in a job of its own:
-      # one macOS runner per run instead of two. shellcheck runs in install-script.
+      # install.sh on macOS's BSD tools, here rather than in a job of its own.
+      # shellcheck runs in install-script.
       - if: runner.os == 'macOS'
         run: scripts/test-install.sh
 

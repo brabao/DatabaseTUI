@@ -17,12 +17,14 @@ Pushing a version tag by hand still works and builds the same files, but creates
 |---|---|---|
 | `x86_64-unknown-linux-musl` | `ubuntu-latest` | static, built with `musl-tools` |
 | `aarch64-unknown-linux-musl` | `ubuntu-24.04-arm` | static, native |
-| `aarch64-apple-darwin` | `macos-latest` | native |
-| `x86_64-apple-darwin` | `macos-latest` | cross-compiled by Xcode's toolchain, in the same job |
+| `aarch64-apple-darwin` | `macos-15-intel` | cross-compiled by Xcode's toolchain |
+| `x86_64-apple-darwin` | `macos-15-intel` | native |
 
-GitHub's macOS runners are scarce, so both Apple targets build in one job
-(`cargo build --target aarch64-apple-darwin --target x86_64-apple-darwin`): a release asks
-for one macOS runner, not two.
+The Apple builds run on GitHub's Intel macOS pool: the Apple silicon pool (`macos-latest`)
+often leaves a job waiting 15 minutes for a runner and then cancels it, while the Intel
+pool starts at once. The Intel runners are slower, so the two Apple targets build in two
+jobs side by side (about 10 minutes each). When GitHub retires its Intel macOS images, move
+them back to `macos-latest` (the smoke test works on either).
 
 - `databasetui-<target>.tar.gz` for each target, holding `databasetui-<target>/` with the
   binary, `LICENSE-MIT`, `LICENSE-APACHE`, `README.md` and `CHANGELOG.md`. The names carry
@@ -36,8 +38,10 @@ for one macOS runner, not two.
   (see [SECURITY.md](../SECURITY.md#verifying-a-release-binary)).
 
 Before packaging, each build runs `databasetui --version` and compares it with the
-`Cargo.toml` version (the Intel macOS build runs under Rosetta when the runner has it,
-otherwise `file` checks its architecture). The Linux builds must have no program
+`Cargo.toml` version. An Apple binary for the other architecture than the runner's runs
+under Rosetta when it can (x86_64 on Apple silicon); otherwise, as for the aarch64 binary
+built on the Intel runner, `file` checks its architecture. The Apple silicon binary's code
+runs in CI's `test (macos-arm64)`. The Linux builds must have no program
 interpreter and no shared libraries (`readelf`). A last job installs from the four
 archives with `install.sh` itself, so the archive names and the installer cannot drift
 apart.
@@ -55,10 +59,12 @@ release made with the workflow's `GITHUB_TOKEN` starts no other workflow on its 
 `release.yml`:
 
 1. `check-version`: reads the version from `Cargo.toml`; on a tag (a push, or a manual
-   run on a tag) the tag must be `v<version>`. It also extracts the release notes (below).
-2. `build`: three jobs, `build (linux-x86_64)`, `build (linux-aarch64)` and
-   `build (macos)` (both Apple targets): `cargo build --release --locked`, the smoke test,
-   the static check on Linux and one archive per target.
+   run on a tag) the tag must be `v<version>`. It also extracts the release notes (below)
+   and, in a pull request, decides whether the dry run builds.
+2. `build`: one job per target (`build (linux-x86_64)`, `build (linux-aarch64)`,
+   `build (macos-aarch64)`, `build (macos-x86_64)`): `cargo build --release --locked`, the
+   smoke test, the static check on Linux and the archive. Skipped in a pull request's dry
+   run when the version is all that changed (see [Dry run](#dry-run)).
 3. `checksums`: collects the archives, adds `install.sh`, writes `SHA256SUMS` and runs
    the installer against them.
 4. `attest`: the provenance attestations; only when the ref is a version tag
@@ -111,7 +117,11 @@ scripts/release-notes.sh Unreleased | head
    `scripts/release-notes.sh x.y.z`. Update the version in the docs that name it
    (`docs/*/getting-started/installation.md`).
 3. **Pull request.** Open a PR with these changes. It runs the release workflow as a dry
-   run (it touches `Cargo.toml`); wait for CI and the dry run to be green, then merge.
+   run (it touches `Cargo.toml`); wait for CI and the dry run to be green, then merge. A
+   release PR that changes only the version skips the dry run's builds: they could not
+   produce anything different, and the release builds minutes later. An urgent fix can
+   carry the version bump and the changelog section in its own PR, so one PR and one CI
+   run ship it.
 4. **Release.** The merge does the rest: "Tag release" creates `vX.Y.Z`, "Release" builds,
    attests and publishes it, then "Site" deploys the site from the tag. From then on
    `releases/latest/download/install.sh` serves this version.
@@ -174,9 +184,13 @@ The same workflow runs without creating a release:
   is attested (a tag push, or a manual run on the tag, which must match `Cargo.toml`), so
   every attestation names a `refs/tags/v*` ref that `--source-ref` can check.
 
-The result is in the run's summary as workflow artifacts: one per build
-(`databasetui-linux-x86_64`, `databasetui-linux-aarch64`, and `databasetui-macos` with both
-Apple archives), `release` (the four archives, `SHA256SUMS` and `install.sh`) and
+In a pull request, the builds run only when something they use changed: a dependency
+(`Cargo.toml` or `Cargo.lock` beyond the package's own `version` line), one of the
+workflows or the installer scripts. A release PR that changes only the version checks the
+version and the notes and skips the builds.
+
+The result is in the run's summary as workflow artifacts: one `databasetui-<name>` per
+build (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `macos-x86_64`), `release` (the four archives, `SHA256SUMS` and `install.sh`) and
 `release-notes`.
 
 ## Testing the installer
@@ -193,7 +207,7 @@ It builds a fake release (one archive per target, packaged like the real ones, w
 unknown ones, a wrong, missing or duplicated checksum, binary-mode (`*`) lines and similar
 file names in `SHA256SUMS`, archives with unexpected members (extra files, links, `..`),
 the missing-`curl` error, a truncated copy of the script (runs nothing), paths with spaces,
-a directory that cannot be written, bad options, and that a fake `sudo` is never called. The CI runs it on Ubuntu (`install-script` job, with shellcheck) and on macOS (in the `test (macos-latest)` job).
+a directory that cannot be written, bad options, and that a fake `sudo` is never called. The CI runs it on Ubuntu (`install-script` job, with shellcheck) and on macOS (in the `test (macos-…)` jobs).
 
 Against real files, such as a dry run's `release` artifact or a draft's assets downloaded
 into one directory:

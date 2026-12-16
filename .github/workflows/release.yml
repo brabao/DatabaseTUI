@@ -44,8 +44,12 @@ jobs:
   check-version:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       version: ${{ steps.version.outputs.version }}
+      build: ${{ steps.build.outputs.build }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -86,6 +90,52 @@ jobs:
           fi
           echo "--- $(wc -l < notes/release-notes.md) lines; first 20:"
           head -n 20 notes/release-notes.md
+      # A pull request whose only change among the files that start this
+      # workflow is the package's own version (a release PR) cannot change what
+      # the builds produce: its dry run checks the version and the notes and
+      # skips the builds, which the release itself runs minutes later. Any
+      # other change (a dependency, a workflow, the installer) builds.
+      - name: Does the dry run need to build?
+        id: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          build=true
+          if [ "$EVENT" = pull_request ]; then
+            files="$RUNNER_TEMP/files.json"
+            gh api "repos/$GH_REPO/pulls/$PR/files?per_page=100" > "$files"
+            others=$(jq -r '.[].filename' "$files" | grep -cxE '\.github/workflows/(release|tag-release)\.yml|install\.sh|scripts/(test-install|release-notes)\.sh' || true)
+            # The changed lines (no context, no hunk header) of a file's patch.
+            changed() {
+              jq -r --arg f "$1" '.[] | select(.filename == $f) | .patch // "MISSING"' "$files" \
+                | grep -E '^([-+]|MISSING)' || true
+            }
+            toml=$(changed Cargo.toml)
+            lock=$(changed Cargo.lock)
+            only_version() {
+              # Nothing changed, or exactly one old and the new version line.
+              [ -z "$1" ] && return 0
+              [ "$(printf '%s\n' "$1" | wc -l)" -eq 2 ] \
+                && printf '%s\n' "$1" | grep -qx -- '-version = "[^"]*"' \
+                && printf '%s\n' "$1" | grep -qxF -- "+version = \"$VERSION\""
+            }
+            lock_ours=true
+            if [ -n "$lock" ]; then
+              jq -r '.[] | select(.filename == "Cargo.lock") | .patch' "$files" \
+                | grep -qx ' name = "databasetui"' || lock_ours=false
+            fi
+            # A list cut at one page could miss a file: then build.
+            complete=$(jq 'length < 100' "$files")
+            if [ "$complete" = true ] && [ "$others" -eq 0 ] && only_version "$toml" && only_version "$lock" && [ "$lock_ours" = true ]; then
+              build=false
+              echo "Only the version changed (to $VERSION): the builds are skipped."
+            fi
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-notes
@@ -94,12 +144,15 @@ jobs:
 
   build:
     needs: check-version
+    if: needs.check-version.outputs.build == 'true'
     strategy:
       fail-fast: false
       matrix:
-        # `targets` is comma-separated. Both Apple targets build in one macOS job
-        # (x86_64 cross-compiled by Xcode's toolchain on the Apple silicon
-        # runner): GitHub's macOS runners are scarce, so one is asked for, not two.
+        # `targets` is comma-separated (one target per job today). The Apple
+        # builds run on GitHub's Intel macOS pool, which starts at once, where
+        # the arm64 pool (macos-latest) often leaves a job waiting 15 minutes
+        # and cancels it; aarch64 is cross-compiled there by Xcode's toolchain.
+        # Two jobs in parallel: one Intel runner builds both in ~19 minutes.
         include:
           - name: linux-x86_64
             targets: x86_64-unknown-linux-musl
@@ -107,8 +160,11 @@ jobs:
           - name: linux-aarch64
             targets: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
-          - name: macos
-            targets: aarch64-apple-darwin,x86_64-apple-darwin
+          - name: macos-aarch64
+            targets: aarch64-apple-darwin
+            os: macos-15-intel
+          - name: macos-x86_64
+            targets: x86_64-apple-darwin
             os: macos-15-intel
     name: build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}

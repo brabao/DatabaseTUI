@@ -149,16 +149,18 @@ We use [Conventional Commits](https://www.conventionalcommits.org/): `feat:`,
 
 ### Where CI runs
 
-GitHub's macOS runners are scarce, so `.github/workflows/ci.yml` runs macOS where it adds
-coverage:
+GitHub's Apple silicon macOS pool (`macos-latest`) often leaves a job waiting 15 minutes
+for a runner and then cancels it; the Intel pool (`macos-15-intel`) starts at once but is
+slower. So `.github/workflows/ci.yml` runs:
 
-- **Pull requests** run everything, on Linux and macOS. On macOS one job,
-  `test (macos-latest)`, runs `cargo test` and `scripts/test-install.sh`.
-- **A push to `main`** (a merged pull request) runs the Linux jobs only: the pull request
+- **Pull requests**: everything. On macOS, `test (macos-latest)` is the required check and
+  runs on the Intel pool, so a merge never waits on the Apple silicon pool; `test
+  (macos-arm64)` runs the same tests on Apple silicon, the Macs users have, without being
+  required. Both run `cargo test` and `scripts/test-install.sh`.
+- **A push to `main`** (a merged pull request): the Linux jobs only. The pull request
   already ran macOS on the same tree, since pull requests are merged by rebase.
-- **Every Monday** a scheduled run does everything on `main`, macOS included, to catch a
-  new stable toolchain or runner image without waiting for a pull request, and to keep
-  `main`'s macOS cache fresh.
+- **Every Monday**: everything on `main`, macOS included, to catch a new stable toolchain
+  or runner image without waiting for a pull request, and to keep `main`'s caches fresh.
 
 A job that GitHub never handed a runner is cancelled after about 15 minutes with no step
 ("The job was not acquired by Runner of type hosted"), and the run fails. "Retry unacquired
@@ -327,7 +329,7 @@ shellcheck install.sh scripts/*.sh
 scripts/test-install.sh            # SH=dash or SH=bash to pick the shell
 ```
 
-The CI's `install-script` job runs both on Ubuntu; on macOS, `test (macos-latest)` runs
+The CI's `install-script` job runs both on Ubuntu; on macOS, the `test (macos-…)` jobs run
 `scripts/test-install.sh`. A change to
 `release.yml`, `install.sh`, `scripts/test-install.sh`, `scripts/release-notes.sh`,
 `Cargo.toml` or `Cargo.lock` also runs the release workflow as a dry run on the pull
