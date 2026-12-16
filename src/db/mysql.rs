@@ -53,7 +53,7 @@
 //! for 10 minutes (`idle_transaction_timeout`, which rolls it back and
 //! closes the session), so a Free-mode transaction the user walked away
 //! from does not hold its row locks for long. MySQL has no such setting.
-//! A stricter value the server already sets stays ([`agent_limits`]).
+//! A stricter value the server already sets stays (`agent_limits`).
 //!
 //! # Metadata
 //!
