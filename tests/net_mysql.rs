@@ -2144,9 +2144,12 @@ fn agent_sessions_bound_lock_waits_and_idle_transactions() {
         let mariadb = product(&t) == Product::Mariadb;
         rt.block_on(async {
             let mut s = open(&t).await;
+            // The servers' defaults: `lock_wait_timeout` is a year on
+            // MySQL, a day on MariaDB.
+            let defaults = if mariadb { "50 86400" } else { "50 31536000" };
             assert_eq!(
                 one_row(&mut s, limits).await,
-                [Value::Text("50 31536000".into())],
+                [Value::Text(defaults.into())],
                 "{}: the editor's session",
                 t.name
             );
