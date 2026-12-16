@@ -8,8 +8,9 @@ name: CI
 #     for want of a runner;
 #   - `test (macos-arm64)` runs the same tests on Apple silicon, the Macs users
 #     have, without being required;
-#   - macOS runs on pull requests, which test the exact tree that a rebase merge
-#     puts on main, and in the weekly run; a push to main runs Linux only.
+#   - a push to main runs Linux and the Intel macOS tests, which keep main's
+#     cache warm for pull requests (a cold Intel build takes ~15 minutes); the
+#     Apple silicon tests run on pull requests and in the weekly run.
 # A job that never got a runner is re-run by retry-unacquired.yml.
 on:
   # Branches are covered by their pull requests; pushes only run on main.
@@ -61,7 +62,7 @@ jobs:
       matrix:
         # `os` names the job (`test (ubuntu-latest)` and `test (macos-latest)`
         # are required checks: keep them); `runner` is where it runs.
-        include: ${{ fromJSON(github.event_name == 'push' && '[{"os":"ubuntu-latest","runner":"ubuntu-latest"}]' || '[{"os":"ubuntu-latest","runner":"ubuntu-latest"},{"os":"macos-latest","runner":"macos-15-intel"},{"os":"macos-arm64","runner":"macos-latest"}]') }}
+        include: ${{ fromJSON(github.event_name == 'push' && '[{"os":"ubuntu-latest","runner":"ubuntu-latest"},{"os":"macos-latest","runner":"macos-15-intel"}]' || '[{"os":"ubuntu-latest","runner":"ubuntu-latest"},{"os":"macos-latest","runner":"macos-15-intel"},{"os":"macos-arm64","runner":"macos-latest"}]') }}
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
