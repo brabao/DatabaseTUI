@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-16
+
 ### Added
 
 - Visual modes in the result grid with the vim keymap: `v` selects a range of cells, `V`
