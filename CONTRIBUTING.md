@@ -157,8 +157,10 @@ slower. So `.github/workflows/ci.yml` runs:
   runs on the Intel pool, so a merge never waits on the Apple silicon pool; `test
   (macos-arm64)` runs the same tests on Apple silicon, the Macs users have, without being
   required. Both run `cargo test` and `scripts/test-install.sh`.
-- **A push to `main`** (a merged pull request): the Linux jobs only. The pull request
-  already ran macOS on the same tree, since pull requests are merged by rebase.
+- **A push to `main`** (a merged pull request): the Linux jobs and `test (macos-latest)` on
+  the Intel pool, which starts at once and keeps `main`'s cache warm for pull requests (a
+  cold Intel build of the tests takes about 15 minutes). Apple silicon is left to the pull
+  request, which ran on the same tree, since pull requests are merged by rebase.
 - **Every Monday**: everything on `main`, macOS included, to catch a new stable toolchain
   or runner image without waiting for a pull request, and to keep `main`'s caches fresh.
 
