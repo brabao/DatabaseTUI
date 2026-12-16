@@ -405,18 +405,22 @@ impl Driver for MySqlDriver {
 /// What sets the lock limits of an agent session on `product` (see the
 /// module docs): lock waits of at most 10 seconds and, on MariaDB, idle
 /// transactions ended after 10 minutes, each only where the session's
-/// value is looser (an idle timeout of 0 is off).
+/// value is looser (an idle timeout of 0 is off). The `CAST`: MySQL
+/// refuses `LEAST` of the unsigned variable and a literal, typed as a
+/// decimal, as the variable's value (`ER_WRONG_TYPE_FOR_VAR`).
 fn agent_limits(product: Product) -> &'static str {
     match product {
         Product::Mariadb => {
-            "SET SESSION innodb_lock_wait_timeout = LEAST(@@SESSION.innodb_lock_wait_timeout, 10), \
-             SESSION lock_wait_timeout = LEAST(@@SESSION.lock_wait_timeout, 10), \
-             SESSION idle_transaction_timeout = IF(@@SESSION.idle_transaction_timeout = 0, \
-             600, LEAST(@@SESSION.idle_transaction_timeout, 600))"
+            "SET SESSION innodb_lock_wait_timeout = \
+             CAST(LEAST(@@SESSION.innodb_lock_wait_timeout, 10) AS UNSIGNED), \
+             SESSION lock_wait_timeout = CAST(LEAST(@@SESSION.lock_wait_timeout, 10) AS UNSIGNED), \
+             SESSION idle_transaction_timeout = CAST(IF(@@SESSION.idle_transaction_timeout = 0, \
+             600, LEAST(@@SESSION.idle_transaction_timeout, 600)) AS UNSIGNED)"
         }
         _ => {
-            "SET SESSION innodb_lock_wait_timeout = LEAST(@@SESSION.innodb_lock_wait_timeout, 10), \
-             SESSION lock_wait_timeout = LEAST(@@SESSION.lock_wait_timeout, 10)"
+            "SET SESSION innodb_lock_wait_timeout = \
+             CAST(LEAST(@@SESSION.innodb_lock_wait_timeout, 10) AS UNSIGNED), \
+             SESSION lock_wait_timeout = CAST(LEAST(@@SESSION.lock_wait_timeout, 10) AS UNSIGNED)"
         }
     }
 }
