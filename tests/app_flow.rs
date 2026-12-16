@@ -22,6 +22,7 @@ use databasetui::db::types::Value;
 use databasetui::db::types::{DriverKind, Product, ServerVersion, TxMode, TxState};
 use databasetui::db::worker::SessionEvent;
 use databasetui::db::DbError;
+use databasetui::editor::RunMark;
 use databasetui::i18n::{tr, trf, Msg};
 use databasetui::metadata::{LoadState, MetaKey};
 use databasetui::output::HistoryStore;
@@ -893,6 +894,72 @@ fn multi_statement_selection_opens_result_tabs() {
     assert_eq!(t.app.tabs().active().results.len(), 1);
     let s = t.screen();
     assert!(!s.contains("#1"), "{s}");
+}
+
+/// The run marks the active editor's gutter shows, by line.
+fn run_marks(t: &TestApp) -> Vec<(usize, RunMark)> {
+    t.app.tabs().active().gutter_marks()
+}
+
+fn run_and_wait(t: &mut TestApp) {
+    t.plain(KeyCode::F(5));
+    t.pump_until("run done", TIMEOUT, |a| a.tabs().active().running.is_none());
+}
+
+#[test]
+fn every_statement_of_a_run_gets_a_mark_beside_its_line_number() {
+    let mut t = TestApp::new();
+    t.pick_connection();
+    t.type_str("select 1;\n\n  select 2; select 3;\nselec 4;");
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    run_and_wait(&mut t);
+    // Line 2 holds two statements: one mark. Line 3 failed.
+    assert_eq!(
+        run_marks(&t),
+        vec![(0, RunMark::Ok), (2, RunMark::Ok), (3, RunMark::Error)]
+    );
+    let s = t.screen();
+    assert!(s.contains("1✓ select 1;"), "{s}");
+    assert!(s.contains("2  "), "{s}");
+    assert!(s.contains("3✓   select 2;"), "{s}");
+    assert!(s.contains("4✗ selec 4;"), "{s}");
+    // Moving the cursor or selecting keeps them.
+    t.plain(KeyCode::Up);
+    t.key(KeyCode::Right, KeyModifiers::SHIFT);
+    assert_eq!(run_marks(&t).len(), 3);
+    // Any change to the text clears them all, an undo too.
+    t.plain(KeyCode::End);
+    t.plain(KeyCode::Char(' '));
+    assert!(run_marks(&t).is_empty());
+    assert!(!t.screen().contains('✓'));
+    t.key(KeyCode::Char('z'), KeyModifiers::CONTROL);
+    assert_eq!(
+        t.app.tabs().active().buffer.text(),
+        "select 1;\n\n  select 2; select 3;\nselec 4;"
+    );
+    assert!(run_marks(&t).is_empty());
+    // A new run shows only its own marks.
+    t.key(KeyCode::Home, KeyModifiers::CONTROL);
+    run_and_wait(&mut t);
+    assert_eq!(run_marks(&t), vec![(0, RunMark::Ok)]);
+}
+
+#[test]
+fn a_running_statement_shows_the_spinner_and_a_cancelled_one_its_own_mark() {
+    let mut t = TestApp::new();
+    t.pick_connection();
+    t.type_str(LONG_QUERY);
+    t.plain(KeyCode::F(5));
+    t.pump_until("running", TIMEOUT, |a| {
+        a.tabs().active().gutter_marks() == vec![(0, RunMark::Running)]
+    });
+    let s = t.screen();
+    assert!(SPINNER.iter().any(|f| s.contains(&format!("1{f} "))), "{s}");
+    t.plain(KeyCode::F(9));
+    t.pump_until("cancelled", TIMEOUT, |a| {
+        a.tabs().active().running.is_none()
+    });
+    assert_eq!(run_marks(&t), vec![(0, RunMark::Cancelled)]);
 }
 
 #[test]

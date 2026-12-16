@@ -19,4 +19,4 @@ pub use find::{FindField, FindOption, FindOutcome, FindState};
 pub use keymap::{handle_key, paste, KeyOutcome};
 pub use snippet::{SessionStep, SnippetSession};
 pub use tokens::TokenCache;
-pub use view::{EditorGeometry, EditorView, EditorViewState};
+pub use view::{EditorGeometry, EditorView, EditorViewState, RunMark};
