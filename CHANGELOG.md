@@ -7,14 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.14.0] - 2026-12-16
+## [0.15.0] - 2026-12-16
 
 ### Added
 
-- Run marks in the editor: after a run, each statement that ran shows a mark beside its line
-  number: `✓` done, `✗` error, `⊘` cancelled, and a spinner while it runs. A selection with
-  several statements marks each one. The marks show the tab's last run only and go away as
-  soon as the text changes. The line number column is one cell wider to hold them.
 - The AI agent's Free mode no longer holds row locks indefinitely: the server ends an agent
   transaction left idle for 10 minutes (PostgreSQL's `idle_in_transaction_session_timeout`,
   MariaDB's `idle_transaction_timeout`), rolling it back, and the status bar and the agent
@@ -29,6 +25,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`idle_in_transaction_session_timeout`) or idle (`idle_session_timeout`) is reported as a
   lost connection, with its transaction rolled back, instead of as an error of the next
   statement on a connection that no longer works.
+
+## [0.14.0] - 2026-12-16
+
+### Added
+
+- Run marks in the editor: after a run, each statement that ran shows a mark beside its line
+  number: `✓` done, `✗` error, `⊘` cancelled, and a spinner while it runs. A selection with
+  several statements marks each one. The marks show the tab's last run only and go away as
+  soon as the text changes. The line number column is one cell wider to hold them.
 
 ## [0.13.0] - 2026-12-16
 
