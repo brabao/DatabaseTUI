@@ -18,7 +18,11 @@ Pushing a version tag by hand still works and builds the same files, but creates
 | `x86_64-unknown-linux-musl` | `ubuntu-latest` | static, built with `musl-tools` |
 | `aarch64-unknown-linux-musl` | `ubuntu-24.04-arm` | static, native |
 | `aarch64-apple-darwin` | `macos-latest` | native |
-| `x86_64-apple-darwin` | `macos-latest` | cross-compiled by Xcode's toolchain |
+| `x86_64-apple-darwin` | `macos-latest` | cross-compiled by Xcode's toolchain, in the same job |
+
+GitHub's macOS runners are scarce, so both Apple targets build in one job
+(`cargo build --target aarch64-apple-darwin --target x86_64-apple-darwin`): a release asks
+for one macOS runner, not two.
 
 - `databasetui-<target>.tar.gz` for each target, holding `databasetui-<target>/` with the
   binary, `LICENSE-MIT`, `LICENSE-APACHE`, `README.md` and `CHANGELOG.md`. The names carry
@@ -52,8 +56,9 @@ release made with the workflow's `GITHUB_TOKEN` starts no other workflow on its 
 
 1. `check-version`: reads the version from `Cargo.toml`; on a tag (a push, or a manual
    run on a tag) the tag must be `v<version>`. It also extracts the release notes (below).
-2. `build`: the matrix above, `cargo build --release --locked`, the smoke test, the
-   static check on Linux and the archive.
+2. `build`: three jobs, `build (linux-x86_64)`, `build (linux-aarch64)` and
+   `build (macos)` (both Apple targets): `cargo build --release --locked`, the smoke test,
+   the static check on Linux and one archive per target.
 3. `checksums`: collects the archives, adds `install.sh`, writes `SHA256SUMS` and runs
    the installer against them.
 4. `attest`: the provenance attestations; only when the ref is a version tag
@@ -64,12 +69,19 @@ release made with the workflow's `GITHUB_TOKEN` starts no other workflow on its 
 6. `site`: after a release published with `publish`, unless it is a pre-release, starts
    the "Site" workflow on the tag, since a release published by `GITHUB_TOKEN` does not
    start it through its `release` event.
+7. `retry`: only when a `build` was cancelled or failed. A job that GitHub never handed a
+   runner (cancelled after about 15 minutes with no step, "The job was not acquired by
+   Runner of type hosted") fails the run; this job starts "Retry unacquired jobs"
+   (`retry-unacquired.yml`, from `main`), which waits for the run to end and re-runs its
+   failed and cancelled jobs, at most twice, unless a job failed for real. A release
+   whose macOS build never got a runner then finishes by itself.
 
 Every job has read-only access to the repository except these: `attest` (`id-token: write`
 and `attestations: write`, to sign through Sigstore), `release` (`contents: write`, to
 create the release), `site` (`actions: write`, to start the Site workflow) and, in
 `tag-release.yml`, `tag` (`contents: write` and `actions: write`, to create the tag and
-start the release). Values from the event, such as the tag name, reach scripts only
+start the release). `retry` and `retry-unacquired.yml` have `actions: write`, to start the
+retry and to re-run the jobs. Values from the event, such as the tag name, reach scripts only
 through environment variables. Release builds use no cache.
 
 ### Release notes
@@ -156,8 +168,9 @@ The same workflow runs without creating a release:
   is attested (a tag push, or a manual run on the tag, which must match `Cargo.toml`), so
   every attestation names a `refs/tags/v*` ref that `--source-ref` can check.
 
-The result is in the run's summary as workflow artifacts: one `databasetui-<target>`
-archive per build, `release` (the four archives, `SHA256SUMS` and `install.sh`) and
+The result is in the run's summary as workflow artifacts: one per build
+(`databasetui-linux-x86_64`, `databasetui-linux-aarch64`, and `databasetui-macos` with both
+Apple archives), `release` (the four archives, `SHA256SUMS` and `install.sh`) and
 `release-notes`.
 
 ## Testing the installer
@@ -174,7 +187,7 @@ It builds a fake release (one archive per target, packaged like the real ones, w
 unknown ones, a wrong, missing or duplicated checksum, binary-mode (`*`) lines and similar
 file names in `SHA256SUMS`, archives with unexpected members (extra files, links, `..`),
 the missing-`curl` error, a truncated copy of the script (runs nothing), paths with spaces,
-a directory that cannot be written, bad options, and that a fake `sudo` is never called. The CI runs it on Ubuntu and macOS (`install-script` job).
+a directory that cannot be written, bad options, and that a fake `sudo` is never called. The CI runs it on Ubuntu (`install-script` job, with shellcheck) and on macOS (in the `test (macos-latest)` job).
 
 Against real files, such as a dry run's `release` artifact or a draft's assets downloaded
 into one directory:
