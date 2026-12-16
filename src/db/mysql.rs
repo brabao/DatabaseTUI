@@ -47,6 +47,14 @@
 //! (`ER_UNSUPPORTED_PS`, such as `USE`) was still parsed as one statement,
 //! so it runs.
 //!
+//! An agent session also bounds its lock waits at 10 seconds
+//! (`innodb_lock_wait_timeout` for rows, `lock_wait_timeout` for table
+//! metadata), and on MariaDB has the server end a transaction left idle
+//! for 10 minutes (`idle_transaction_timeout`, which rolls it back and
+//! closes the session), so a Free-mode transaction the user walked away
+//! from does not hold its row locks for long. MySQL has no such setting.
+//! A stricter value the server already sets stays ([`agent_limits`]).
+//!
 //! # Metadata
 //!
 //! Metadata comes from `information_schema`, through prepared statements
@@ -360,6 +368,13 @@ impl Driver for MySqlDriver {
         // (the worker then sets the tab's mode).
         let autocommit: i64 = row.try_get(3).map_err(read)?;
         let (product, version) = product_of(&version);
+        if target.agent {
+            // Best effort, like `DROP_IGNORE_SPACE`: a server that refuses
+            // one keeps its own value.
+            let _ = sqlx::raw_sql(agent_limits(product))
+                .execute(&mut conn)
+                .await;
+        }
         // `KILL QUERY` needs no database: the side connection opens none,
         // so one dropped since (the session's own, after a `USE`) cannot
         // make the cancel fail.
@@ -384,6 +399,25 @@ impl Driver for MySqlDriver {
             read_only: target.read_only,
             agent: target.agent || target.read_only,
         }))
+    }
+}
+
+/// What sets the lock limits of an agent session on `product` (see the
+/// module docs): lock waits of at most 10 seconds and, on MariaDB, idle
+/// transactions ended after 10 minutes, each only where the session's
+/// value is looser (an idle timeout of 0 is off).
+fn agent_limits(product: Product) -> &'static str {
+    match product {
+        Product::Mariadb => {
+            "SET SESSION innodb_lock_wait_timeout = LEAST(@@SESSION.innodb_lock_wait_timeout, 10), \
+             SESSION lock_wait_timeout = LEAST(@@SESSION.lock_wait_timeout, 10), \
+             SESSION idle_transaction_timeout = IF(@@SESSION.idle_transaction_timeout = 0, \
+             600, LEAST(@@SESSION.idle_transaction_timeout, 600))"
+        }
+        _ => {
+            "SET SESSION innodb_lock_wait_timeout = LEAST(@@SESSION.innodb_lock_wait_timeout, 10), \
+             SESSION lock_wait_timeout = LEAST(@@SESSION.lock_wait_timeout, 10)"
+        }
     }
 }
 

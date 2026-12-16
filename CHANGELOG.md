@@ -13,6 +13,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   number: `✓` done, `✗` error, `⊘` cancelled, and a spinner while it runs. A selection with
   several statements marks each one. The marks show the tab's last run only and go away as
   soon as the text changes. The line number column is one cell wider to hold them.
+- The AI agent's Free mode no longer holds row locks indefinitely: the server ends an agent
+  transaction left idle for 10 minutes (PostgreSQL's `idle_in_transaction_session_timeout`,
+  MariaDB's `idle_transaction_timeout`), rolling it back, and the status bar and the agent
+  are told. The agent's statements wait at most 10 seconds for a lock (`lock_timeout`;
+  `innodb_lock_wait_timeout` and `lock_wait_timeout` on MySQL and MariaDB) instead of
+  queueing other sessions behind them. A stricter value set on the server stays, and the
+  agent cannot change these settings.
+
+### Fixed
+
+- PostgreSQL: a session the server ended for being idle in a transaction
+  (`idle_in_transaction_session_timeout`) or idle (`idle_session_timeout`) is reported as a
+  lost connection, with its transaction rolled back, instead of as an error of the next
+  statement on a connection that no longer works.
 
 ## [0.13.0] - 2026-12-16
 
