@@ -109,7 +109,7 @@ jobs:
             os: ubuntu-24.04-arm
           - name: macos
             targets: aarch64-apple-darwin,x86_64-apple-darwin
-            os: macos-latest
+            os: macos-15-intel
     name: build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -143,23 +143,29 @@ jobs:
       - name: Smoke test
         run: |
           expected="databasetui $VERSION"
+          host=$(uname -m)
           for target in $(echo "$TARGETS" | tr ',' ' '); do
             bin="target/$target/release/databasetui"
             file "$bin"
+            # An Apple binary for the other architecture than the runner's runs
+            # under Rosetta when it can (x86_64 on Apple silicon); otherwise
+            # only `file` checks its architecture.
             case "$target" in
-              x86_64-apple-darwin)
-                file "$bin" | grep -q 'x86_64'
-                if arch -x86_64 /usr/bin/true 2>/dev/null; then
-                  out=$(arch -x86_64 "$bin" --version)
-                else
-                  echo "::warning::No Rosetta on this runner: $target --version was not run; only its architecture was checked (file)."
-                  out=$expected
-                fi
-                ;;
-              *)
-                out=$("$bin" --version)
-                ;;
+              aarch64-apple-darwin) want=arm64 ;;
+              x86_64-apple-darwin) want=x86_64 ;;
+              *) want=$host ;;
             esac
+            case "$target" in
+              *-apple-darwin) file "$bin" | grep -q "$want" ;;
+            esac
+            if [ "$want" = "$host" ]; then
+              out=$("$bin" --version)
+            elif [ "$want" = x86_64 ] && arch -x86_64 /usr/bin/true 2>/dev/null; then
+              out=$(arch -x86_64 "$bin" --version)
+            else
+              echo "::warning::$target cannot run on this $host runner: --version was not run; only its architecture was checked (file)."
+              out=$expected
+            fi
             echo "$target: $out"
             if [ "$out" != "$expected" ]; then
               echo "::error::$target: --version printed '$out', expected '$expected'"
