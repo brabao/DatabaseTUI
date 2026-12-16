@@ -46,7 +46,8 @@ pub enum Rejection {
     OutsideTransaction,
     /// Changes a setting the session relies on: how the server reads
     /// statements (`sql_mode`, `standard_conforming_strings`, the client's
-    /// character set) or `autocommit`.
+    /// character set), `autocommit`, or the session's lock and idle
+    /// transaction limits.
     SessionSetting,
 }
 
@@ -83,9 +84,11 @@ impl Rejection {
             }
             Rejection::SessionSetting => {
                 "Changing sql_mode, standard_conforming_strings, the client character set \
-                 (SET NAMES, client_encoding) or autocommit is not allowed: the session \
-                 relies on them. Leave them as they are; to read one, use a query such as \
-                 SELECT @@sql_mode or SHOW standard_conforming_strings."
+                 (SET NAMES, client_encoding), autocommit, or the session's lock and idle \
+                 transaction limits (lock_timeout, idle_in_transaction_session_timeout, \
+                 innodb_lock_wait_timeout, lock_wait_timeout, idle_transaction_timeout) is \
+                 not allowed: the session relies on them. Leave them as they are; to read \
+                 one, use a query such as SELECT @@sql_mode or SHOW lock_timeout."
             }
         }
     }
@@ -189,9 +192,10 @@ fn has_into_file(words: &[Word]) -> bool {
 /// split as the lexer splits them (`sql_mode` for MySQL's `ANSI_QUOTES` and
 /// `NO_BACKSLASH_ESCAPES`, PostgreSQL's `standard_conforming_strings`, and
 /// the client character set, whose multi-byte characters may swallow a
-/// `\`), and `autocommit`, which would end or skip the transaction the
-/// user reviews.
-const PINNED_SETTINGS: [&str; 8] = [
+/// `\`), `autocommit`, which would end or skip the transaction the
+/// user reviews, and the limits that keep that transaction from holding
+/// locks for long while the user is away (see the drivers' module docs).
+const PINNED_SETTINGS: [&str; 13] = [
     "AUTOCOMMIT",
     "SQL_MODE",
     "STANDARD_CONFORMING_STRINGS",
@@ -200,6 +204,11 @@ const PINNED_SETTINGS: [&str; 8] = [
     "CLIENT_ENCODING",
     "NAMES",
     "CHARSET",
+    "LOCK_TIMEOUT",
+    "IDLE_IN_TRANSACTION_SESSION_TIMEOUT",
+    "INNODB_LOCK_WAIT_TIMEOUT",
+    "LOCK_WAIT_TIMEOUT",
+    "IDLE_TRANSACTION_TIMEOUT",
 ];
 
 /// The name a word spells, upper case: a keyword or identifier as it is, a
@@ -467,6 +476,11 @@ mod tests {
             "SET character_set_client = gbk",
             "SET @@character_set_connection = gbk",
             "SET x = 1, character_set_client = gbk",
+            "SET innodb_lock_wait_timeout = 1000",
+            "SET @@session.innodb_lock_wait_timeout = 1000",
+            "SET SESSION lock_wait_timeout = 31536000",
+            "SET idle_transaction_timeout = 0",
+            "SET STATEMENT lock_wait_timeout = 1000 FOR ALTER TABLE t ADD c INT",
         ];
         let pg = [
             "SET standard_conforming_strings = off",
@@ -486,6 +500,12 @@ mod tests {
             "SELECT set_config(name, 'off', false) FROM t",
             "SELECT set_config('a' || 'b', 'off', false)",
             "UPDATE pg_settings SET setting = 'off' WHERE name = 'standard_conforming_strings'",
+            "SET lock_timeout = 0",
+            "SET LOCAL lock_timeout TO '1h'",
+            "SET idle_in_transaction_session_timeout = 0",
+            "RESET idle_in_transaction_session_timeout",
+            "SELECT set_config('lock_timeout', '0', false)",
+            "SELECT set_config('idle_in_transaction_session_timeout', '0', true)",
         ];
         for (dialect, list) in [(Dialect::Mysql, &mysql[..]), (Dialect::Postgres, &pg[..])] {
             for sql in list {

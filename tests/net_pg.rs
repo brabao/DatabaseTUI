@@ -2086,3 +2086,105 @@ fn agent_free_mode_error_undoes_only_the_statement() {
         h.send(SessionCommand::Close);
     }
 }
+
+/// The AI agent's sessions bound their lock waits and idle transactions
+/// (`lock_timeout` 10 s, `idle_in_transaction_session_timeout` 10 min);
+/// the editor's keep the server's defaults. On a database whose own
+/// limits are stricter, those stay, and a Free-mode transaction left idle
+/// past them is rolled back by the server, which the session reports as a
+/// lost connection (SQLSTATE `25P03`), not as a statement error.
+#[test]
+fn agent_sessions_bound_lock_waits_and_idle_transactions() {
+    let rt = Runtime::new().unwrap();
+    for t in targets() {
+        rt.block_on(async {
+            setup(
+                &t,
+                &[
+                    "drop database if exists it_strict_limits with (force)",
+                    "create database it_strict_limits",
+                    "alter database it_strict_limits set lock_timeout = '2s'",
+                    "alter database it_strict_limits \
+                     set idle_in_transaction_session_timeout = '2s'",
+                ],
+            )
+            .await;
+            let mut s = open(&t).await;
+            assert_eq!(
+                one_row(&mut s, "show lock_timeout").await,
+                [Value::Text("0".into())],
+                "{}: the editor's session",
+                t.name
+            );
+            let mut s = open_session(
+                &config(&t),
+                Some("it_strict_limits"),
+                &ctx(),
+                CONNECT,
+                false,
+            )
+            .await
+            .unwrap();
+            query(&mut s, "create table it_idle(id int primary key)")
+                .await
+                .unwrap();
+        });
+        let settings = "select current_setting('lock_timeout'), \
+                        current_setting('idle_in_transaction_session_timeout')";
+        for (database, want) in [
+            (None, ["10s", "10min"]),
+            (Some("it_strict_limits"), ["2s", "2s"]),
+        ] {
+            let who = format!("{} {database:?}", t.name);
+            let (tx, rx) = mpsc::channel();
+            let spec =
+                SessionSpec::agent(config(&t), database.map(Into::into), false, ctx(), CONNECT);
+            let h = spawn_session(rt.handle(), ID, spec, tx);
+            collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CONNECT);
+            let evs = run_to_end(&h, &rx, 1, settings);
+            assert_eq!(
+                rows_of(&evs),
+                [want.map(|v| Value::Text(v.into()))],
+                "{who}: {evs:?}"
+            );
+            if database.is_none() {
+                h.send(SessionCommand::Close);
+                continue;
+            }
+            let evs = run_to_end(&h, &rx, 2, "insert into it_idle values (1)");
+            assert!(
+                evs.iter().any(|e| matches!(e, SessionEvent::Done { .. })),
+                "{who}: {evs:?}"
+            );
+            std::thread::sleep(Duration::from_secs(4));
+            let evs = run_to_end(&h, &rx, 3, "select 1");
+            assert!(
+                evs.iter().any(|e| matches!(
+                    e,
+                    SessionEvent::Failed {
+                        error: DbError::ConnectionLost(_),
+                        ..
+                    }
+                )),
+                "{who}: {evs:?}"
+            );
+            rt.block_on(async {
+                let mut s = open_session(
+                    &config(&t),
+                    Some("it_strict_limits"),
+                    &ctx(),
+                    CONNECT,
+                    false,
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    one_row(&mut s, "select count(*) from it_idle").await,
+                    [Value::Int(0)],
+                    "{who}: rolled back"
+                );
+            });
+            h.send(SessionCommand::Close);
+        }
+    }
+}

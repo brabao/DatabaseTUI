@@ -92,6 +92,9 @@ Things databasetui does not do, or does differently from what you might expect, 
 - Free mode keeps the agent's writes in a transaction, but a MySQL or MariaDB statement that
   commits by itself (DDL) makes everything pending final once you approve it, and cannot
   be rolled back.
+- A Free-mode transaction left idle for 10 minutes is rolled back by the server on
+  PostgreSQL and MariaDB. MySQL has no such setting: there, pending changes hold their
+  row locks until you commit or roll back.
 - Only the Anthropic API is supported; there is no masking of columns, and the rows the
   agent reads are sent to the provider. Conversations are not saved between runs, and the
   mode always starts in Read-only. See the [AI agent guide](../guides/ai-agent.md).
