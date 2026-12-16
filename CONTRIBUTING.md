@@ -161,11 +161,10 @@ coverage:
   `main`'s macOS cache fresh.
 
 A job that GitHub never handed a runner is cancelled after about 15 minutes with no step
-("The job was not acquired by Runner of type hosted"), and the run fails. The `retry` job of
-CI and of the release workflow then starts "Retry unacquired jobs"
-(`.github/workflows/retry-unacquired.yml`), which re-runs those jobs once the run is over,
-at most twice. A real failure is never re-run. Pull requests from forks and from
-Dependabot get a read-only token, so their runs cannot start it: re-run those by hand.
+("The job was not acquired by Runner of type hosted"), and the run fails. "Retry unacquired
+jobs" (`.github/workflows/retry-unacquired.yml`) starts when a CI or Release run fails,
+and re-runs those jobs, at most twice. A real failure is never re-run. See
+[docs/RELEASING.md](docs/RELEASING.md#builds-that-never-get-a-runner).
 
 ## Adding a database driver
 
