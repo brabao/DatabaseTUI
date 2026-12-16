@@ -147,6 +147,26 @@ We use [Conventional Commits](https://www.conventionalcommits.org/): `feat:`,
 4. CI (fmt, clippy, tests on Linux and macOS, the MSRV 1.94 check, rustdoc, the
    integration tests, cargo-deny, and the installer test with shellcheck) must pass.
 
+### Where CI runs
+
+GitHub's macOS runners are scarce, so `.github/workflows/ci.yml` runs macOS where it adds
+coverage:
+
+- **Pull requests** run everything, on Linux and macOS. On macOS one job,
+  `test (macos-latest)`, runs `cargo test` and `scripts/test-install.sh`.
+- **A push to `main`** (a merged pull request) runs the Linux jobs only: the pull request
+  already ran macOS on the same tree, since pull requests are merged by rebase.
+- **Every Monday** a scheduled run does everything on `main`, macOS included, to catch a
+  new stable toolchain or runner image without waiting for a pull request, and to keep
+  `main`'s macOS cache fresh.
+
+A job that GitHub never handed a runner is cancelled after about 15 minutes with no step
+("The job was not acquired by Runner of type hosted"), and the run fails. The `retry` job of
+CI and of the release workflow then starts "Retry unacquired jobs"
+(`.github/workflows/retry-unacquired.yml`), which re-runs those jobs once the run is over,
+at most twice. A real failure is never re-run. Pull requests from forks and from
+Dependabot get a read-only token, so their runs cannot start it: re-run those by hand.
+
 ## Adding a database driver
 
 Drivers live in `src/db/` and implement the `Driver` and `Session` traits
@@ -308,7 +328,8 @@ shellcheck install.sh scripts/*.sh
 scripts/test-install.sh            # SH=dash or SH=bash to pick the shell
 ```
 
-The CI's `install-script` job runs both on Ubuntu and macOS. A change to
+The CI's `install-script` job runs both on Ubuntu; on macOS, `test (macos-latest)` runs
+`scripts/test-install.sh`. A change to
 `release.yml`, `install.sh`, `scripts/test-install.sh`, `scripts/release-notes.sh`,
 `Cargo.toml` or `Cargo.lock` also runs the release workflow as a dry run on the pull
 request: it builds and packages every target and keeps the archives as workflow

@@ -97,20 +97,24 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # `targets` is comma-separated. Both Apple targets build in one macOS job
+        # (x86_64 cross-compiled by Xcode's toolchain on the Apple silicon
+        # runner): GitHub's macOS runners are scarce, so one is asked for, not two.
         include:
-          - target: x86_64-unknown-linux-musl
+          - name: linux-x86_64
+            targets: x86_64-unknown-linux-musl
             os: ubuntu-latest
-          - target: aarch64-unknown-linux-musl
+          - name: linux-aarch64
+            targets: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
-          - target: aarch64-apple-darwin
+          - name: macos
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
             os: macos-latest
-          # Cross-compiled on the Apple silicon runner by Xcode's toolchain.
-          - target: x86_64-apple-darwin
-            os: macos-latest
+    name: build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
-      TARGET: ${{ matrix.target }}
+      TARGETS: ${{ matrix.targets }}
       VERSION: ${{ needs.check-version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -119,68 +123,84 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
       - name: Install musl-tools
-        if: contains(matrix.target, '-linux-musl')
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends musl-tools
           # C code (SQLite, ring, mimalloc) against musl's headers, not glibc's.
-          echo "CC_$(echo "$TARGET" | tr '-' '_')=musl-gcc" >> "$GITHUB_ENV"
+          for target in $(echo "$TARGETS" | tr ',' ' '); do
+            echo "CC_$(echo "$target" | tr '-' '_')=musl-gcc" >> "$GITHUB_ENV"
+          done
       - name: Build
-        run: cargo build --release --locked --target "$TARGET"
+        run: |
+          set --
+          for target in $(echo "$TARGETS" | tr ',' ' '); do
+            set -- "$@" --target "$target"
+          done
+          cargo build --release --locked "$@"
       - name: Smoke test
         run: |
-          bin="target/$TARGET/release/databasetui"
-          file "$bin"
           expected="databasetui $VERSION"
-          case "$TARGET" in
-            x86_64-apple-darwin)
-              file "$bin" | grep -q 'x86_64'
-              if arch -x86_64 /usr/bin/true 2>/dev/null; then
-                out=$(arch -x86_64 "$bin" --version)
-              else
-                echo "::warning::No Rosetta on this runner: $TARGET --version was not run; only its architecture was checked (file)."
-                out=$expected
-              fi
-              ;;
-            *)
-              out=$("$bin" --version)
-              ;;
-          esac
-          echo "$out"
-          if [ "$out" != "$expected" ]; then
-            echo "::error::--version printed '$out', expected '$expected'"
-            exit 1
-          fi
+          for target in $(echo "$TARGETS" | tr ',' ' '); do
+            bin="target/$target/release/databasetui"
+            file "$bin"
+            case "$target" in
+              x86_64-apple-darwin)
+                file "$bin" | grep -q 'x86_64'
+                if arch -x86_64 /usr/bin/true 2>/dev/null; then
+                  out=$(arch -x86_64 "$bin" --version)
+                else
+                  echo "::warning::No Rosetta on this runner: $target --version was not run; only its architecture was checked (file)."
+                  out=$expected
+                fi
+                ;;
+              *)
+                out=$("$bin" --version)
+                ;;
+            esac
+            echo "$target: $out"
+            if [ "$out" != "$expected" ]; then
+              echo "::error::$target: --version printed '$out', expected '$expected'"
+              exit 1
+            fi
+          done
       - name: Static binary (Linux)
-        if: contains(matrix.target, '-linux-musl')
+        if: runner.os == 'Linux'
         run: |
-          bin="target/$TARGET/release/databasetui"
-          ldd "$bin" || true
-          if readelf -lW "$bin" | grep -q 'INTERP' || readelf -dW "$bin" | grep -q 'NEEDED'; then
-            echo "::error::$bin is dynamically linked"
-            readelf -dW "$bin"
-            exit 1
-          fi
-          echo "static: no program interpreter, no shared libraries"
+          for target in $(echo "$TARGETS" | tr ',' ' '); do
+            bin="target/$target/release/databasetui"
+            ldd "$bin" || true
+            if readelf -lW "$bin" | grep -q 'INTERP' || readelf -dW "$bin" | grep -q 'NEEDED'; then
+              echo "::error::$bin is dynamically linked"
+              readelf -dW "$bin"
+              exit 1
+            fi
+            echo "$target static: no program interpreter, no shared libraries"
+          done
       - name: Libraries (macOS)
-        if: contains(matrix.target, '-apple-darwin')
-        run: otool -L "target/$TARGET/release/databasetui"
+        if: runner.os == 'macOS'
+        run: |
+          for target in $(echo "$TARGETS" | tr ',' ' '); do
+            otool -L "target/$target/release/databasetui"
+          done
       - name: Package
         env:
           # No AppleDouble (._*) entries from macOS's tar.
           COPYFILE_DISABLE: 1
         run: |
-          name="databasetui-$TARGET"
-          mkdir -p "dist/$name"
-          cp "target/$TARGET/release/databasetui" LICENSE-MIT LICENSE-APACHE README.md CHANGELOG.md "dist/$name/"
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
-          tar -tzvf "dist/$name.tar.gz"
+          for target in $(echo "$TARGETS" | tr ',' ' '); do
+            name="databasetui-$target"
+            mkdir -p "dist/$name"
+            cp "target/$target/release/databasetui" LICENSE-MIT LICENSE-APACHE README.md CHANGELOG.md "dist/$name/"
+            tar -C dist -czf "dist/$name.tar.gz" "$name"
+            tar -tzvf "dist/$name.tar.gz"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: databasetui-${{ matrix.target }}
-          path: dist/databasetui-${{ matrix.target }}.tar.gz
+          name: databasetui-${{ matrix.name }}
+          path: dist/databasetui-*.tar.gz
           if-no-files-found: error
 
   checksums:
@@ -300,3 +320,23 @@ jobs:
         run: |
           gh workflow run site.yml --ref "$TAG"
           echo "Started the Site workflow on $TAG." >> "$GITHUB_STEP_SUMMARY"
+
+  # A build that GitHub never handed a runner fails the run: this asks
+  # retry-unacquired.yml to re-run it once the run is over (see ci.yml's
+  # `retry` job). The jobs after `build` are skipped then, and re-run with it.
+  retry:
+    needs: [check-version, build]
+    if: always() && (contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'failure'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Ask for a re-run of the jobs that never got a runner
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+          RUN_ID: ${{ github.run_id }}
+        run: gh workflow run retry-unacquired.yml --ref "$DEFAULT_BRANCH" -f "run_id=$RUN_ID"
