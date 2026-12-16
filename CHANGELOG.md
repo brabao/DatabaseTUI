@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Run marks in the editor: after a run, each statement that ran shows a mark beside its line
+  number: `✓` done, `✗` error, `⊘` cancelled, and a spinner while it runs. A selection with
+  several statements marks each one. The marks show the tab's last run only and go away as
+  soon as the text changes. The line number column is one cell wider to hold them.
+
 ## [0.13.0] - 2026-12-16
 
 ### Added

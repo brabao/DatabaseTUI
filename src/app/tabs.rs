@@ -14,7 +14,7 @@ use crate::editor::completion::CompletionState;
 use crate::editor::editorconfig::EditorSettings;
 use crate::editor::tokens::TokenCache;
 use crate::editor::vim::{Vim, VisualSpan};
-use crate::editor::{Buffer, EditorViewState, FindState, Pos, SnippetSession};
+use crate::editor::{Buffer, EditorViewState, FindState, Pos, RunMark, SnippetSession};
 use crate::output::{NewEntry, RunSource, RunStatus};
 use crate::result::ResultTabs;
 use crate::sql::{classify, Dialect};
@@ -358,6 +358,23 @@ pub struct EditorTab {
     pub stale: Vec<PendingRun>,
     /// Whether a `FetchMore` was sent and its rows have not arrived yet.
     pub fetching: bool,
+    /// The statements of the last run sent from the editor, marked in the
+    /// gutter with how each went ([`EditorTab::gutter_marks`]).
+    pub run_marks: Option<RunMarks>,
+}
+
+/// The statements of one run, by the line each starts on, and how each
+/// went. They show only while the buffer is as it was when the run was
+/// sent: any change to its text hides them all.
+#[derive(Debug)]
+pub struct RunMarks {
+    /// The run they belong to: only its events change them.
+    pub run_id: u64,
+    /// The [`Buffer::version`] the run was sent from.
+    version: u64,
+    /// One per statement of the run, in order: the line it starts on and
+    /// how it went (`None` until it starts).
+    statements: Vec<(usize, Option<RunMark>)>,
 }
 
 /// Superseded runs kept per tab while waiting for their final events.
@@ -425,6 +442,7 @@ impl EditorTab {
             pending: None,
             stale: Vec::new(),
             fetching: false,
+            run_marks: None,
         }
     }
 
@@ -568,6 +586,71 @@ impl EditorTab {
             && self.draining.is_some_and(|id| {
                 self.running == Some(id) || self.stale.iter().any(|r| r.run_id == id)
             })
+    }
+
+    /// Marks the statements of run `run_id`, replacing the last run's:
+    /// `spans` are their byte ranges in the buffer's text, as written. Each
+    /// is marked on the line of its first char that is not white space.
+    pub fn mark_run(&mut self, run_id: u64, spans: &[Range<usize>]) {
+        let buf = &self.buffer;
+        let statements = spans
+            .iter()
+            .map(|r| {
+                let text = buf.slice_bytes(r.clone());
+                let lead = text.len() - text.trim_start().len();
+                (buf.pos_at_byte(r.start + lead).line, None)
+            })
+            .collect();
+        self.run_marks = Some(RunMarks {
+            run_id,
+            version: buf.version(),
+            statements,
+        });
+    }
+
+    /// Sets how statement `index` of run `run_id` went, when the gutter
+    /// shows that run.
+    pub fn set_run_mark(&mut self, run_id: u64, index: usize, mark: RunMark) {
+        if let Some(st) = self
+            .run_marks
+            .as_mut()
+            .filter(|m| m.run_id == run_id)
+            .and_then(|m| m.statements.get_mut(index))
+        {
+            st.1 = Some(mark);
+        }
+    }
+
+    /// Removes the run marks from the gutter.
+    pub fn clear_run_marks(&mut self) {
+        self.run_marks = None;
+    }
+
+    /// The marks the gutter shows, by line (sorted, one per line: the worst
+    /// of the statements starting on it). None once the buffer's text has
+    /// changed since the run was sent (typing, deleting, pasting, undo). A
+    /// statement still marked as running shows none once its run is over
+    /// without saying how it ended (a lost session).
+    pub fn gutter_marks(&self) -> Vec<(usize, RunMark)> {
+        let Some(marks) = &self.run_marks else {
+            return Vec::new();
+        };
+        if marks.version != self.buffer.version() {
+            return Vec::new();
+        }
+        let mut lines: Vec<(usize, RunMark)> = Vec::new();
+        for &(line, mark) in &marks.statements {
+            let Some(mark) = mark else { continue };
+            if mark == RunMark::Running && self.running != Some(marks.run_id) {
+                continue;
+            }
+            match lines.iter_mut().find(|(l, _)| *l == line) {
+                Some((_, m)) => *m = m.worst(mark),
+                None => lines.push((line, mark)),
+            }
+        }
+        lines.sort_by_key(|(l, _)| *l);
+        lines
     }
 
     /// The pending run (current or superseded) with this id.

@@ -392,6 +392,7 @@ impl App {
         let vim_on = self.keymap == Keymap::Vim;
         let vim_shared = &self.vim;
         let buttons_on = self.buttons_on();
+        let spinner = self.spinner();
         let tab = self.tabs.active_mut();
         tab.sync_tokens(dialect);
         // The vim command line takes the editor's last line while open,
@@ -442,6 +443,7 @@ impl App {
                 .and_then(|item| part_span(&tab.buffer, item)),
             _ => tab.vim.visual_span(&tab.buffer),
         };
+        let run_marks = tab.gutter_marks();
         // The find bar's matches while it is open, else vim's (only those
         // on the lines the view is about to show).
         let search = match tab.find.as_ref() {
@@ -469,6 +471,8 @@ impl App {
                 search,
                 visual,
                 snippet_ranges: &snippet_ranges,
+                run_marks: &run_marks,
+                spinner,
             },
             text_area,
             &mut tab.view,
@@ -510,6 +514,8 @@ impl App {
                 search: None,
                 visual: None,
                 snippet_ranges: &[],
+                run_marks: &[],
+                spinner: "",
             };
             if let Some(pos) = view.cursor_screen_pos(text_area, &tab.view) {
                 f.set_cursor_position(pos);

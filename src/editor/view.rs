@@ -48,11 +48,50 @@ pub struct EditorView<'a> {
     /// the active one (see [`SnippetSession::ranges`](crate::editor::SnippetSession::ranges)):
     /// drawn with a subtle background, the active one underlined.
     pub snippet_ranges: &'a [(Range<usize>, bool)],
+    /// How the statements of the tab's last run went, by the line each
+    /// starts on (sorted by line, one per line): drawn right after the
+    /// line's number.
+    pub run_marks: &'a [(usize, RunMark)],
+    /// The spinner's frame, for a statement that runs now.
+    pub spinner: &'a str,
 }
 
-/// Width of the gutter: line-number digits plus one space.
+/// How a statement of the last run went, shown next to the number of the
+/// line it starts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RunMark {
+    /// Ran without error (`✓`).
+    Ok,
+    /// Runs now (the spinner).
+    Running,
+    /// Stopped before it ended (`⊘`).
+    Cancelled,
+    /// Failed (`✗`).
+    Error,
+}
+
+impl RunMark {
+    /// The mark a line shows when statements of both marks start on it: the
+    /// one that needs attention most (an error, then a cancel, then a run).
+    pub fn worst(self, other: RunMark) -> RunMark {
+        self.max(other)
+    }
+
+    /// The glyph and its color; `spinner` for a statement that runs.
+    fn glyph<'a>(self, theme: &Theme, spinner: &'a str) -> (&'a str, Color) {
+        match self {
+            RunMark::Ok => ("✓", theme.ok),
+            RunMark::Running => (spinner, theme.accent),
+            RunMark::Cancelled => ("⊘", theme.warning),
+            RunMark::Error => ("✗", theme.error),
+        }
+    }
+}
+
+/// Width of the gutter: line-number digits, the column of the run marks
+/// ([`RunMark`]) and one space.
 fn gutter_width(buf: &Buffer) -> usize {
-    buf.line_count().to_string().len() + 1
+    buf.line_count().to_string().len() + 2
 }
 
 /// Where a frame drew the editor's text: its area (the line-number
@@ -380,7 +419,7 @@ impl StatefulWidget for EditorView<'_> {
         }
 
         let cursor_line = self.buf.cursor().line;
-        let digits = gutter - 1;
+        let digits = gutter - 2;
         for row in 0..rows {
             let ln = state.top_line + row;
             if ln >= self.buf.line_count() {
@@ -394,7 +433,7 @@ impl StatefulWidget for EditorView<'_> {
                     frame[(x, y)].set_bg(bg);
                 }
             }
-            let num = format!("{:>digits$} ", ln + 1);
+            let num = format!("{:>digits$}  ", ln + 1);
             let fg = if is_cursor_line && self.focused {
                 self.theme.text
             } else {
@@ -405,6 +444,13 @@ impl StatefulWidget for EditorView<'_> {
                 gstyle = gstyle.bg(bg);
             }
             frame.set_stringn(area.x, y, &num, gutter.min(area.width as usize), gstyle);
+            if let Ok(i) = self.run_marks.binary_search_by_key(&ln, |(l, _)| *l) {
+                if digits < area.width as usize {
+                    let (glyph, color) = self.run_marks[i].1.glyph(self.theme, self.spinner);
+                    let x = area.x + digits as u16;
+                    frame.set_stringn(x, y, glyph, 1, gstyle.fg(color));
+                }
+            }
             if text_w > 0 {
                 let x0 = area.x + gutter as u16;
                 let cols = state.left_col..state.left_col + text_w;
@@ -467,6 +513,8 @@ mod tests {
                 search,
                 visual: None,
                 snippet_ranges: &[],
+                run_marks: &[],
+                spinner: "",
             };
             f.render_stateful_widget(view, f.area(), state);
         })
@@ -488,18 +536,20 @@ mod tests {
             search: None,
             visual: None,
             snippet_ranges: &ranges,
+            run_marks: &[],
+            spinner: "",
         };
         view.render(frame.area, &mut frame, &mut EditorViewState::default());
-        // Gutter is "1 " (2 cells): char 7 is `a` at x = 9, char 10 is `b`.
-        let active = &frame[(9, 0)];
+        // Gutter is "1  " (3 cells): char 7 is `a` at x = 10, char 10 is `b`.
+        let active = &frame[(10, 0)];
         assert_eq!(active.symbol(), "a");
         assert_eq!(active.bg, theme.placeholder_bg);
         assert!(active.modifier.contains(Modifier::UNDERLINED));
-        let other = &frame[(12, 0)];
+        let other = &frame[(13, 0)];
         assert_eq!(other.symbol(), "b");
         assert_eq!(other.bg, theme.placeholder_bg);
         assert!(!other.modifier.contains(Modifier::UNDERLINED));
-        assert_ne!(frame[(10, 0)].bg, theme.placeholder_bg);
+        assert_ne!(frame[(11, 0)].bg, theme.placeholder_bg);
         let mut term = Terminal::new(TestBackend::new(24, 2)).unwrap();
         term.draw(|f| {
             let view = EditorView {
@@ -510,6 +560,8 @@ mod tests {
                 search: None,
                 visual: None,
                 snippet_ranges: &ranges,
+                run_marks: &[],
+                spinner: "",
             };
             f.render_stateful_widget(view, f.area(), &mut EditorViewState::default());
         })
@@ -534,18 +586,18 @@ mod tests {
         let term = render(&b, 50, 6, &mut st);
         let theme = Theme::default();
         let buf = term.backend().buffer();
-        // Gutter is "1 " (one digit + space) for two lines.
-        assert_eq!(buf[(2, 0)].symbol(), "s");
-        assert_eq!(buf[(2, 0)].fg, theme.keyword);
+        // Gutter is "1  " (one digit, the run mark column, a space).
+        assert_eq!(buf[(3, 0)].symbol(), "s");
+        assert_eq!(buf[(3, 0)].fg, theme.keyword);
         // `'x'` on line 2: "from t where n = 'x';" -> `'` at col 17.
-        assert_eq!(buf[(2 + 17, 1)].symbol(), "'");
-        assert_eq!(buf[(2 + 17, 1)].fg, theme.string);
-        assert_eq!(buf[(2 + 19, 1)].fg, theme.string);
+        assert_eq!(buf[(3 + 17, 1)].symbol(), "'");
+        assert_eq!(buf[(3 + 17, 1)].fg, theme.string);
+        assert_eq!(buf[(3 + 19, 1)].fg, theme.string);
         // Comment on line 1.
-        assert_eq!(buf[(2 + 10, 0)].fg, theme.comment);
+        assert_eq!(buf[(3 + 10, 0)].fg, theme.comment);
         // Cursor line background applies only to the cursor line.
-        assert_eq!(buf[(2, 1)].bg, theme.cursor_line_bg);
-        assert_ne!(buf[(2, 0)].bg, theme.cursor_line_bg);
+        assert_eq!(buf[(3, 1)].bg, theme.cursor_line_bg);
+        assert_ne!(buf[(3, 0)].bg, theme.cursor_line_bg);
     }
 
     #[test]
@@ -557,10 +609,10 @@ mod tests {
         let term = render(&b, 20, 3, &mut st);
         let theme = Theme::default();
         let buf = term.backend().buffer();
-        assert_ne!(buf[(2, 0)].bg, theme.selection_bg);
-        assert_eq!(buf[(3, 0)].bg, theme.selection_bg);
+        assert_ne!(buf[(3, 0)].bg, theme.selection_bg);
         assert_eq!(buf[(4, 0)].bg, theme.selection_bg);
-        assert_ne!(buf[(5, 0)].bg, theme.selection_bg);
+        assert_eq!(buf[(5, 0)].bg, theme.selection_bg);
+        assert_ne!(buf[(6, 0)].bg, theme.selection_bg);
     }
 
     #[test]
@@ -571,20 +623,20 @@ mod tests {
         let term = render_with(&b, 20, 3, &mut st, Some((&matches, Some(1))));
         let theme = Theme::default();
         let buf = term.backend().buffer();
-        // Gutter "1 ": text starts at x = 2. Line 0 is the cursor line.
-        assert_eq!(buf[(2, 0)].bg, theme.search_bg);
+        // Gutter "1  ": text starts at x = 3. Line 0 is the cursor line.
         assert_eq!(buf[(3, 0)].bg, theme.search_bg);
-        assert_eq!(buf[(4, 0)].bg, theme.cursor_line_bg);
-        assert_eq!(buf[(5, 0)].bg, theme.search_current_bg);
+        assert_eq!(buf[(4, 0)].bg, theme.search_bg);
+        assert_eq!(buf[(5, 0)].bg, theme.cursor_line_bg);
         assert_eq!(buf[(6, 0)].bg, theme.search_current_bg);
-        assert_eq!(buf[(8, 0)].bg, theme.search_bg);
+        assert_eq!(buf[(7, 0)].bg, theme.search_current_bg);
+        assert_eq!(buf[(9, 0)].bg, theme.search_bg);
         // Highlighting keeps the token colors.
-        assert_eq!(buf[(5, 0)].fg, theme.identifier);
+        assert_eq!(buf[(6, 0)].fg, theme.identifier);
         // Second line: "xab" with the match on "ab".
-        assert_ne!(buf[(2, 1)].bg, theme.search_bg);
-        assert_eq!(buf[(3, 1)].bg, theme.search_bg);
+        assert_ne!(buf[(3, 1)].bg, theme.search_bg);
         assert_eq!(buf[(4, 1)].bg, theme.search_bg);
-        assert_ne!(buf[(5, 1)].bg, theme.search_bg);
+        assert_eq!(buf[(5, 1)].bg, theme.search_bg);
+        assert_ne!(buf[(6, 1)].bg, theme.search_bg);
     }
 
     #[test]
@@ -597,11 +649,11 @@ mod tests {
         let term = render_with(&b, 20, 2, &mut st, Some((&matches, Some(0))));
         let theme = Theme::default();
         let buf = term.backend().buffer();
-        assert_eq!(buf[(2, 0)].bg, theme.search_current_bg);
+        assert_eq!(buf[(3, 0)].bg, theme.search_current_bg);
         // A plain match under the selection shows the selection.
-        assert_eq!(buf[(4, 0)].bg, theme.selection_bg);
         assert_eq!(buf[(5, 0)].bg, theme.selection_bg);
-        assert_eq!(buf[(6, 0)].bg, theme.search_bg);
+        assert_eq!(buf[(6, 0)].bg, theme.selection_bg);
+        assert_eq!(buf[(7, 0)].bg, theme.search_bg);
     }
 
     #[test]
@@ -636,6 +688,8 @@ mod tests {
             search: None,
             visual: None,
             snippet_ranges: &[],
+            run_marks: &[],
+            spinner: "",
         };
         let (x, y) = view
             .cursor_screen_pos(Rect::new(0, 0, 20, 3), &st)
@@ -701,9 +755,11 @@ mod tests {
             search: None,
             visual: None,
             snippet_ranges: &[],
+            run_marks: &[],
+            spinner: "",
         };
         view.render(frame.area, &mut frame, &mut st);
-        assert_eq!(st.left_col, 12, "scrolled to the cursor");
+        assert_eq!(st.left_col, 13, "scrolled to the cursor");
         insta::assert_snapshot!(colors(&frame, &theme));
     }
 
@@ -711,50 +767,50 @@ mod tests {
     fn pos_at() {
         let mut b = Buffer::from_text("abc\n東京x\n\tz\nlast");
         b.set_tab_width(4);
-        // Text area at (10, 5), 20x4; gutter "1 " = 2 cells, so the text
-        // starts at x = 12.
+        // Text area at (10, 5), 20x4; gutter "1  " = 3 cells, so the text
+        // starts at x = 13.
         let area = Rect::new(10, 5, 20, 4);
         let st = EditorViewState::default();
         let g = EditorGeometry::new(&b, area, &st);
         let at = |g: &EditorGeometry, x, y| g.pos_at(x, y, &b);
-        assert_eq!(at(&g, 12, 5), Pos { line: 0, col: 0 });
-        assert_eq!(at(&g, 14, 5), Pos { line: 0, col: 2 });
+        assert_eq!(at(&g, 13, 5), Pos { line: 0, col: 0 });
+        assert_eq!(at(&g, 15, 5), Pos { line: 0, col: 2 });
         // After the end of the line: the end.
-        assert_eq!(at(&g, 25, 5), Pos { line: 0, col: 3 });
+        assert_eq!(at(&g, 26, 5), Pos { line: 0, col: 3 });
         // A wide char: both halves are that char.
-        assert_eq!(at(&g, 12, 6), Pos { line: 1, col: 0 });
         assert_eq!(at(&g, 13, 6), Pos { line: 1, col: 0 });
-        assert_eq!(at(&g, 15, 6), Pos { line: 1, col: 1 });
-        assert_eq!(at(&g, 16, 6), Pos { line: 1, col: 2 });
+        assert_eq!(at(&g, 14, 6), Pos { line: 1, col: 0 });
+        assert_eq!(at(&g, 16, 6), Pos { line: 1, col: 1 });
+        assert_eq!(at(&g, 17, 6), Pos { line: 1, col: 2 });
         // Inside a tab: the tab.
-        assert_eq!(at(&g, 12, 7), Pos { line: 2, col: 0 });
-        assert_eq!(at(&g, 15, 7), Pos { line: 2, col: 0 });
-        assert_eq!(at(&g, 16, 7), Pos { line: 2, col: 1 });
+        assert_eq!(at(&g, 13, 7), Pos { line: 2, col: 0 });
+        assert_eq!(at(&g, 16, 7), Pos { line: 2, col: 0 });
+        assert_eq!(at(&g, 17, 7), Pos { line: 2, col: 1 });
         // On the line numbers: column 0.
         assert_eq!(at(&g, 10, 6), Pos { line: 1, col: 0 });
         assert_eq!(at(&g, 11, 8), Pos { line: 3, col: 0 });
         // Below the last line: the last line.
         let small = EditorGeometry::new(&b, Rect::new(10, 5, 20, 10), &st);
-        assert_eq!(at(&small, 13, 14), Pos { line: 3, col: 1 });
+        assert_eq!(at(&small, 14, 14), Pos { line: 3, col: 1 });
         // Scrolled down one line and right two columns.
         let st = EditorViewState {
             top_line: 1,
             left_col: 2,
         };
         let g = EditorGeometry::new(&b, area, &st);
-        assert_eq!(at(&g, 12, 5), Pos { line: 1, col: 1 });
-        assert_eq!(at(&g, 14, 5), Pos { line: 1, col: 2 });
-        assert_eq!(at(&g, 12, 6), Pos { line: 2, col: 0 });
-        assert_eq!(at(&g, 14, 6), Pos { line: 2, col: 1 });
+        assert_eq!(at(&g, 13, 5), Pos { line: 1, col: 1 });
+        assert_eq!(at(&g, 15, 5), Pos { line: 1, col: 2 });
+        assert_eq!(at(&g, 13, 6), Pos { line: 2, col: 0 });
+        assert_eq!(at(&g, 15, 6), Pos { line: 2, col: 1 });
         // The gutter is still column 0, scrolled or not.
         assert_eq!(at(&g, 10, 7), Pos { line: 3, col: 0 });
-        // A buffer of 10+ lines has a 3-cell gutter.
+        // A buffer of 10+ lines has a 4-cell gutter.
         let long = Buffer::from_text(&"x\n".repeat(12));
         let g = EditorGeometry::new(&long, area, &EditorViewState::default());
-        assert_eq!(g.gutter, 3);
-        assert_eq!(g.pos_at(12, 5, &long), Pos { line: 0, col: 0 });
+        assert_eq!(g.gutter, 4);
         assert_eq!(g.pos_at(13, 5, &long), Pos { line: 0, col: 0 });
-        assert_eq!(g.pos_at(14, 5, &long), Pos { line: 0, col: 1 });
+        assert_eq!(g.pos_at(14, 5, &long), Pos { line: 0, col: 0 });
+        assert_eq!(g.pos_at(15, 5, &long), Pos { line: 0, col: 1 });
     }
 
     fn view_of(b: &Buffer) -> EditorView<'_> {
@@ -767,6 +823,8 @@ mod tests {
             search: None,
             visual: None,
             snippet_ranges: &[],
+            run_marks: &[],
+            spinner: "",
         }
     }
 
@@ -776,30 +834,30 @@ mod tests {
         let mut st = EditorViewState::default();
         let term = render(&b, 12, 2, &mut st);
         let buf = term.backend().buffer();
-        // Gutter "1 " = 2 cells.
-        assert_eq!(buf[(2, 0)].symbol(), "e\u{301}");
-        assert_eq!(buf[(3, 0)].symbol(), "x");
-        assert_eq!(buf[(4, 0)].symbol(), "a\u{308}");
+        // Gutter "1  " = 3 cells.
+        assert_eq!(buf[(3, 0)].symbol(), "e\u{301}");
+        assert_eq!(buf[(4, 0)].symbol(), "x");
+        assert_eq!(buf[(5, 0)].symbol(), "a\u{308}");
         // The cursor on the accent, and after it.
         let area = Rect::new(0, 0, 12, 2);
         b.set_cursor(Pos { line: 0, col: 1 });
-        assert_eq!(view_of(&b).cursor_screen_pos(area, &st), Some((2, 0)));
-        b.set_cursor(Pos { line: 0, col: 2 });
         assert_eq!(view_of(&b).cursor_screen_pos(area, &st), Some((3, 0)));
+        b.set_cursor(Pos { line: 0, col: 2 });
+        assert_eq!(view_of(&b).cursor_screen_pos(area, &st), Some((4, 0)));
         // Search highlight and selection cover the accented cell.
         let matches = [0..2, 5..6];
         b.set_cursor(Pos { line: 0, col: 3 });
         let term = render_with(&b, 12, 2, &mut st, Some((&matches, None)));
         assert_eq!(
-            term.backend().buffer()[(2, 0)].bg,
+            term.backend().buffer()[(3, 0)].bg,
             Theme::default().search_bg
         );
         b.set_cursor(Pos { line: 0, col: 0 });
         b.extend_selection_to(Pos { line: 0, col: 2 });
         let term = render(&b, 12, 2, &mut st);
         let buf = term.backend().buffer();
-        assert_eq!(buf[(2, 0)].bg, Theme::default().selection_bg);
-        assert_ne!(buf[(3, 0)].bg, Theme::default().selection_bg);
+        assert_eq!(buf[(3, 0)].bg, Theme::default().selection_bg);
+        assert_ne!(buf[(4, 0)].bg, Theme::default().selection_bg);
     }
 
     #[test]
@@ -808,8 +866,8 @@ mod tests {
         let mut st = EditorViewState::default();
         let term = render(&b, 12, 2, &mut st);
         let buf = term.backend().buffer();
-        assert_eq!(buf[(2, 0)].symbol(), "東\u{301}");
-        assert_eq!(buf[(4, 0)].symbol(), "x");
+        assert_eq!(buf[(3, 0)].symbol(), "東\u{301}");
+        assert_eq!(buf[(5, 0)].symbol(), "x");
     }
 
     #[test]
@@ -817,9 +875,9 @@ mod tests {
         let mut b = Buffer::from_text("ab東\u{301}");
         b.set_cursor(Pos { line: 0, col: 3 });
         let mut st = EditorViewState::default();
-        // Gutter 2, text width 3: 東 is cells 2..4, so the right edge of the
+        // Gutter 3, text width 3: 東 is cells 2..4, so the right edge of the
         // accent's cell (4) needs left_col 1 (it would be 0 with width 1).
-        render(&b, 5, 2, &mut st);
+        render(&b, 6, 2, &mut st);
         assert_eq!(st.left_col, 1);
     }
 
@@ -830,16 +888,16 @@ mod tests {
             let mut st = EditorViewState::default();
             let term = render(&b, 12, 2, &mut st);
             let buf = term.backend().buffer();
-            assert_eq!(buf[(3, 0)].symbol(), "\u{b7}", "{c:?}");
-            assert_eq!(buf[(4, 0)].symbol(), "b", "{c:?}");
+            assert_eq!(buf[(4, 0)].symbol(), "\u{b7}", "{c:?}");
+            assert_eq!(buf[(5, 0)].symbol(), "b", "{c:?}");
         }
         // Variation selectors are combining marks and stay attached.
         let b = Buffer::from_text("a\u{FE0F}b");
         let mut st = EditorViewState::default();
         let term = render(&b, 12, 2, &mut st);
         let buf = term.backend().buffer();
-        assert_eq!(buf[(2, 0)].symbol(), "a\u{FE0F}");
-        assert_eq!(buf[(3, 0)].symbol(), "b");
+        assert_eq!(buf[(3, 0)].symbol(), "a\u{FE0F}");
+        assert_eq!(buf[(4, 0)].symbol(), "b");
     }
 
     #[test]
@@ -849,10 +907,10 @@ mod tests {
         let term = render(&b, 12, 2, &mut st);
         let buf = term.backend().buffer();
         let theme = Theme::default();
-        let syms: String = (2..7).map(|x| buf[(x, 0)].symbol().to_owned()).collect();
+        let syms: String = (3..8).map(|x| buf[(x, 0)].symbol().to_owned()).collect();
         assert_eq!(syms, "a\u{b7}b\u{b7}c");
-        assert_eq!(buf[(3, 0)].fg, theme.dim);
-        assert_eq!(buf[(5, 0)].fg, theme.dim);
+        assert_eq!(buf[(4, 0)].fg, theme.dim);
+        assert_eq!(buf[(6, 0)].fg, theme.dim);
         assert!(is_invisible_format('\u{FEFF}') && !is_invisible_format('\u{301}'));
     }
 
@@ -862,11 +920,11 @@ mod tests {
         let b = Buffer::from_text("e\u{301}\u{202E}x");
         let st = EditorViewState::default();
         let g = EditorGeometry::new(&b, Rect::new(0, 0, 20, 3), &st);
-        // Cells from x = 2: "e\u{301}", "\u{b7}", "x".
-        assert_eq!(g.pos_at(2, 0, &b), Pos { line: 0, col: 0 });
-        assert_eq!(g.pos_at(3, 0, &b), Pos { line: 0, col: 2 });
-        assert_eq!(g.pos_at(4, 0, &b), Pos { line: 0, col: 3 });
-        assert_eq!(g.pos_at(5, 0, &b), Pos { line: 0, col: 4 });
+        // Cells from x = 3: "e\u{301}", "\u{b7}", "x".
+        assert_eq!(g.pos_at(3, 0, &b), Pos { line: 0, col: 0 });
+        assert_eq!(g.pos_at(4, 0, &b), Pos { line: 0, col: 2 });
+        assert_eq!(g.pos_at(5, 0, &b), Pos { line: 0, col: 3 });
+        assert_eq!(g.pos_at(6, 0, &b), Pos { line: 0, col: 4 });
     }
 
     #[test]
@@ -881,15 +939,15 @@ mod tests {
         // Tab 0..4, 東 4..6, 京 6..8, e 8, x 9. Left edge cuts 東.
         let term = render(&b, 10, 2, &mut st);
         let buf = term.backend().buffer();
-        assert_eq!(buf[(2, 0)].symbol(), " ");
-        assert_eq!(buf[(3, 0)].symbol(), "京");
-        assert_eq!(buf[(5, 0)].symbol(), "e\u{301}");
-        assert_eq!(buf[(6, 0)].symbol(), "x");
+        assert_eq!(buf[(3, 0)].symbol(), " ");
+        assert_eq!(buf[(4, 0)].symbol(), "京");
+        assert_eq!(buf[(6, 0)].symbol(), "e\u{301}");
+        assert_eq!(buf[(7, 0)].symbol(), "x");
         let g = EditorGeometry::new(&b, Rect::new(0, 0, 10, 2), &st);
-        assert_eq!(g.pos_at(2, 0, &b), Pos { line: 0, col: 1 });
-        assert_eq!(g.pos_at(4, 0, &b), Pos { line: 0, col: 2 });
-        assert_eq!(g.pos_at(5, 0, &b), Pos { line: 0, col: 3 });
-        assert_eq!(g.pos_at(6, 0, &b), Pos { line: 0, col: 5 });
+        assert_eq!(g.pos_at(3, 0, &b), Pos { line: 0, col: 1 });
+        assert_eq!(g.pos_at(5, 0, &b), Pos { line: 0, col: 2 });
+        assert_eq!(g.pos_at(6, 0, &b), Pos { line: 0, col: 3 });
+        assert_eq!(g.pos_at(7, 0, &b), Pos { line: 0, col: 5 });
     }
 
     #[test]
@@ -905,11 +963,13 @@ mod tests {
             search: None,
             visual: None,
             snippet_ranges: &[],
+            run_marks: &[],
+            spinner: "",
         };
         let st = EditorViewState::default();
         let area = Rect::new(3, 2, 30, 5);
-        // Gutter: 1 digit + 1 space = 2.
-        assert_eq!(view.cursor_screen_pos(area, &st), Some((3 + 2 + 4, 2)));
+        // Gutter: 1 digit, the run mark column, a space = 3.
+        assert_eq!(view.cursor_screen_pos(area, &st), Some((3 + 3 + 4, 2)));
     }
 
     #[test]
@@ -919,9 +979,9 @@ mod tests {
         b.set_cursor(Pos { line: 0, col: 1 });
         let mut st = EditorViewState::default();
         let term = render(&b, 20, 3, &mut st);
-        // Gutter: 1 digit + 1 space = 2.
-        assert_eq!(term.backend().buffer()[(2 + 4, 0)].symbol(), "x");
-        assert_eq!(term.backend().buffer()[(2 + 1, 0)].symbol(), " ");
+        // Gutter: 1 digit, the run mark column, a space = 3.
+        assert_eq!(term.backend().buffer()[(3 + 4, 0)].symbol(), "x");
+        assert_eq!(term.backend().buffer()[(3 + 1, 0)].symbol(), " ");
         let view = EditorView {
             buf: &b,
             tokens: &synced(&b, Dialect::Generic),
@@ -930,17 +990,19 @@ mod tests {
             search: None,
             visual: None,
             snippet_ranges: &[],
+            run_marks: &[],
+            spinner: "",
         };
         assert_eq!(
             view.cursor_screen_pos(Rect::new(0, 0, 20, 3), &st),
-            Some((2 + 4, 0))
+            Some((3 + 4, 0))
         );
         // A tab after text only reaches the next stop.
         let mut b = Buffer::from_text("ab\tx");
         b.set_tab_width(4);
         b.set_cursor(Pos { line: 0, col: 3 });
         let term = render(&b, 20, 3, &mut st);
-        assert_eq!(term.backend().buffer()[(2 + 4, 0)].symbol(), "x");
+        assert_eq!(term.backend().buffer()[(3 + 4, 0)].symbol(), "x");
     }
 
     #[test]
@@ -975,6 +1037,8 @@ mod tests {
             search: None,
             visual: None,
             snippet_ranges: &[],
+            run_marks: &[],
+            spinner: "",
         };
         for left in 0..12 {
             for text_w in 1..8 {
@@ -994,14 +1058,14 @@ mod tests {
             left_col: 1,
             ..EditorViewState::default()
         };
-        let term = render(&b, 7, 2, &mut st);
+        let term = render(&b, 8, 2, &mut st);
         assert_eq!(st.left_col, 1, "scroll must not have moved");
         let buf = term.backend().buffer();
-        // Text starts at x = 2. Column 0 is the right half of 東: blank.
-        assert_eq!(buf[(2, 0)].symbol(), " ");
-        // 京 occupies display columns 2..4 -> screen cells 3..5.
-        assert_eq!(buf[(3, 0)].symbol(), "京");
-        assert_eq!(buf[(5, 0)].symbol(), "x");
+        // Text starts at x = 3. Column 0 is the right half of 東: blank.
+        assert_eq!(buf[(3, 0)].symbol(), " ");
+        // 京 occupies display columns 2..4 -> screen cells 4..6.
+        assert_eq!(buf[(4, 0)].symbol(), "京");
+        assert_eq!(buf[(6, 0)].symbol(), "x");
     }
 
     #[test]
@@ -1009,12 +1073,12 @@ mod tests {
         let mut b = Buffer::from_text("東京x\nabc");
         b.set_cursor(Pos { line: 1, col: 0 });
         let mut st = EditorViewState::default();
-        // Width 5 = gutter 2 + 3 text cells: 東 fits, 京 is cut.
-        let term = render(&b, 5, 2, &mut st);
+        // Width 6 = gutter 3 + 3 text cells: 東 fits, 京 is cut.
+        let term = render(&b, 6, 2, &mut st);
         assert_eq!(st.left_col, 0);
         let buf = term.backend().buffer();
-        assert_eq!(buf[(2, 0)].symbol(), "東");
-        assert_eq!(buf[(4, 0)].symbol(), " ");
+        assert_eq!(buf[(3, 0)].symbol(), "東");
+        assert_eq!(buf[(5, 0)].symbol(), " ");
     }
 
     #[test]
@@ -1035,27 +1099,29 @@ mod tests {
             search: None,
             visual: None,
             snippet_ranges: &[],
+            run_marks: &[],
+            spinner: "",
         };
         view.render(buf.area, &mut buf, &mut st);
-        assert_eq!(buf[(2, 0)].symbol(), "東");
-        assert_eq!(buf[(2, 0)].bg, theme.selection_bg);
+        assert_eq!(buf[(3, 0)].symbol(), "東");
         assert_eq!(buf[(3, 0)].bg, theme.selection_bg);
+        assert_eq!(buf[(4, 0)].bg, theme.selection_bg);
         // 京 is unselected on the cursor line: both cells use the line bg.
-        assert_eq!(buf[(4, 0)].bg, theme.cursor_line_bg);
         assert_eq!(buf[(5, 0)].bg, theme.cursor_line_bg);
+        assert_eq!(buf[(6, 0)].bg, theme.cursor_line_bg);
     }
 
     #[test]
     fn visual_char_line_block_render() {
         use crate::editor::vim::VisualSpan;
         let theme = Theme::default();
-        // The cells of rows 0..3 (gutter "1 " of two cells) whose background
+        // The cells of rows 0..3 (gutter "1  " of three cells) whose background
         // is the selection's.
         let painted = |text: &str, span: VisualSpan| -> Vec<Vec<usize>> {
             let mut b = Buffer::from_text(text);
             // Keep the cursor line (with its own background) out of the way.
             b.set_cursor(Pos { line: 3, col: 0 });
-            let mut frame = Frame::empty(Rect::new(0, 0, 12, 4));
+            let mut frame = Frame::empty(Rect::new(0, 0, 13, 4));
             let view = EditorView {
                 buf: &b,
                 tokens: &synced(&b, Dialect::Generic),
@@ -1064,13 +1130,15 @@ mod tests {
                 search: None,
                 visual: Some(span),
                 snippet_ranges: &[],
+                run_marks: &[],
+                spinner: "",
             };
             view.render(frame.area, &mut frame, &mut EditorViewState::default());
             (0..3)
                 .map(|y| {
-                    (2..12)
+                    (3..13)
                         .filter(|&x| frame[(x, y)].bg == theme.selection_bg)
-                        .map(|x| usize::from(x - 2))
+                        .map(|x| usize::from(x - 3))
                         .collect()
                 })
                 .collect()
@@ -1132,6 +1200,8 @@ mod tests {
             search: None,
             visual: None,
             snippet_ranges: ranges,
+            run_marks: &[],
+            spinner: "",
         };
         view.render(frame.area, &mut frame, st);
         frame
@@ -1143,14 +1213,14 @@ mod tests {
         let theme = Theme::default();
         let mut st = EditorViewState::default();
         let frame = placeholder_frame("select a\nfrom t", &[(14..15, true)], &mut st, 24, 2);
-        // Gutter "2 " is 2 cells; `t` is column 5 -> x = 7.
-        let t = &frame[(7, 1)];
+        // Gutter "2  " is 3 cells; `t` is column 5 -> x = 8.
+        let t = &frame[(8, 1)];
         assert_eq!(t.symbol(), "t");
         assert_eq!(t.bg, theme.placeholder_bg);
         assert!(t.modifier.contains(Modifier::UNDERLINED));
         // Nothing on line 0 is highlighted, nor the rest of line 1.
         assert!((0..24u16).all(|x| frame[(x, 0)].bg != theme.placeholder_bg));
-        assert_ne!(frame[(6, 1)].bg, theme.placeholder_bg);
+        assert_ne!(frame[(7, 1)].bg, theme.placeholder_bg);
     }
 
     #[test]
@@ -1164,7 +1234,7 @@ mod tests {
         let mut b = Buffer::from_text("abcdefghij");
         b.set_cursor(Pos { line: 0, col: 5 });
         let ranges = [(5..8, false)];
-        let mut frame = Frame::empty(Rect::new(0, 0, 8, 1));
+        let mut frame = Frame::empty(Rect::new(0, 0, 9, 1));
         let view = EditorView {
             buf: &b,
             tokens: &synced(&b, Dialect::Generic),
@@ -1173,16 +1243,18 @@ mod tests {
             search: None,
             visual: None,
             snippet_ranges: &ranges,
+            run_marks: &[],
+            spinner: "",
         };
         view.render(frame.area, &mut frame, &mut st);
         assert_eq!(st.left_col, 4, "scroll must not have moved");
-        // Gutter is 2 cells; column 4 (`e`) at x = 2, so `f` at 3.
-        assert_eq!(frame[(2, 0)].symbol(), "e");
-        assert_ne!(frame[(2, 0)].bg, theme.placeholder_bg);
-        for (x, s) in [(3, "f"), (4, "g"), (5, "h")] {
+        // Gutter is 3 cells; column 4 (`e`) at x = 3, so `f` at 4.
+        assert_eq!(frame[(3, 0)].symbol(), "e");
+        assert_ne!(frame[(3, 0)].bg, theme.placeholder_bg);
+        for (x, s) in [(4, "f"), (5, "g"), (6, "h")] {
             assert_eq!(frame[(x, 0)].symbol(), s);
             assert_eq!(frame[(x, 0)].bg, theme.placeholder_bg, "x={x}");
         }
-        assert_ne!(frame[(6, 0)].bg, theme.placeholder_bg);
+        assert_ne!(frame[(7, 0)].bg, theme.placeholder_bg);
     }
 }

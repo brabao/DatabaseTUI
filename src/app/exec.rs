@@ -1,5 +1,6 @@
 //! Running statements: execute/cancel/fetch-more and the tab workers' events.
 
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -17,7 +18,7 @@ use crate::db::worker::{
     spawn_session, RunKind, SessionCommand, SessionEvent, SessionId, SessionSpec, TxOp, PAGE_SIZE,
 };
 use crate::db::DbError;
-use crate::editor::{Buffer, Pos};
+use crate::editor::{Buffer, Pos, RunMark};
 use crate::i18n::{tr, trf, Msg};
 use crate::output::{EntryUpdate, NewEntry, RunSource, RunStatus};
 use crate::result::{GridOutcome, GridVisual, ResultSet};
@@ -280,6 +281,12 @@ impl App {
             self.set_status(tr(Msg::NoStatement), MessageLevel::Warning);
             return;
         }
+        // Where each statement is written (before its parameters are
+        // filled in): the gutter marks them there.
+        let spans: Vec<Range<usize>> = located
+            .iter()
+            .map(|(sql, at)| *at..at + sql.len())
+            .collect();
         // The parameters come first: everything after (the checks, the
         // confirmations, the run) is about the statements with their values.
         let params = consent.params.take();
@@ -408,7 +415,13 @@ impl App {
             .session_database
             .clone()
             .or_else(|| tab.database.clone());
+        let count = run.statements.len();
         tab.pending = Some(run);
+        if spans.len() == count {
+            tab.mark_run(run_id, &spans);
+        } else {
+            tab.clear_run_marks();
+        }
         if let Some(c) = page_update {
             self.send_history(c);
         }
@@ -1377,6 +1390,7 @@ fn statement_event(
                 tab.draining = None;
             }
             let replaced = replaced_runs(tab, run_id);
+            tab.set_run_mark(run_id, index, RunMark::Running);
             let mut conn = None;
             if let Some(run) = tab.run_mut(run_id) {
                 conn = Some(run.connection_id.clone());
@@ -1531,6 +1545,7 @@ fn statement_event(
                     tab.results.finish_without_rows(index, is_last);
                 }
             }
+            tab.set_run_mark(run_id, index, RunMark::Ok);
             let mut cmds: Vec<HistoryCommand> = e.into_iter().collect();
             cmds.extend(
                 finish_statement(tab, run_id, index, false)
@@ -1549,6 +1564,12 @@ fn statement_event(
             // drain) reports this alone: older runs never start either.
             let replaced = replaced_runs(tab, run_id);
             let cancelled = error == DbError::Cancelled;
+            let mark = if cancelled {
+                RunMark::Cancelled
+            } else {
+                RunMark::Error
+            };
+            tab.set_run_mark(run_id, index, mark);
             let position = match &error {
                 DbError::Query { position, .. } => *position,
                 _ => None,
