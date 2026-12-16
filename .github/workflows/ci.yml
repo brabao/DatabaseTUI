@@ -4,7 +4,7 @@ name: CI
 # macOS runs where it adds coverage: on pull requests, which test the exact tree
 # that a rebase merge puts on main, and in the weekly run, which also keeps
 # main's macOS cache warm. A push to main runs the Linux jobs only. A macOS job
-# that never got a runner is re-run by retry-unacquired.yml (the `retry` job).
+# that never got a runner is re-run by retry-unacquired.yml.
 on:
   # Branches are covered by their pull requests; pushes only run on main.
   push:
@@ -129,26 +129,3 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
-
-  # A job that GitHub never handed a runner (cancelled after ~15 minutes with no
-  # step, "not acquired by Runner") fails the run. This asks
-  # retry-unacquired.yml, from the default branch, to re-run those jobs once the
-  # run is over (twice at most); a real failure is never re-run. Pull requests
-  # from forks and Dependabot get a read-only token: the dispatch then fails
-  # without failing the run.
-  retry:
-    needs: [fmt, clippy, test, msrv, doc, integration, install-script, deny]
-    if: always() && (contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'failure'))
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      actions: write
-    steps:
-      - name: Ask for a re-run of the jobs that never got a runner
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
-          RUN_ID: ${{ github.run_id }}
-        run: gh workflow run retry-unacquired.yml --ref "$DEFAULT_BRANCH" -f "run_id=$RUN_ID"

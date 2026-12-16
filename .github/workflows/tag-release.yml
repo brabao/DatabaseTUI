@@ -6,7 +6,8 @@ name: Tag release
 # publishes the release and then deploys the site (docs/RELEASING.md).
 #
 # A tag or a release created with GITHUB_TOKEN starts no workflow by itself;
-# a `workflow_dispatch` does, which is why the release is started that way.
+# a `workflow_dispatch` does, which is why the release is started that way, and
+# why the release's watcher (retry-unacquired.yml) is started here too.
 on:
   push:
     branches: [main]
@@ -72,3 +73,28 @@ jobs:
           echo "Tagged $SHA as v$VERSION."
           gh workflow run release.yml --ref "v$VERSION" -f publish=true
           echo "Started the Release workflow on v$VERSION." >> "$GITHUB_STEP_SUMMARY"
+      # A run started with GITHUB_TOKEN may not raise `workflow_run`, so the
+      # watcher that re-runs a macOS build GitHub never started
+      # (retry-unacquired.yml) is started here, with the Release run's id.
+      - name: Watch the release for builds that never get a runner
+        if: steps.tag.outputs.new == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.version.outputs.version }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          id=
+          for _ in $(seq 1 24); do
+            id=$(gh api "repos/$GH_REPO/actions/workflows/release.yml/runs?event=workflow_dispatch&branch=v$VERSION&per_page=1" \
+              --jq '.workflow_runs[0].id // empty')
+            [ -n "$id" ] && break
+            sleep 5
+          done
+          if [ -z "$id" ]; then
+            echo "::warning::the Release run of v$VERSION was not found: no watcher started"
+            exit 0
+          fi
+          gh workflow run retry-unacquired.yml --ref "$DEFAULT_BRANCH" -f "run_id=$id"
+          echo "Watching Release run $id for builds that never get a runner." >> "$GITHUB_STEP_SUMMARY"

@@ -69,20 +69,26 @@ release made with the workflow's `GITHUB_TOKEN` starts no other workflow on its 
 6. `site`: after a release published with `publish`, unless it is a pre-release, starts
    the "Site" workflow on the tag, since a release published by `GITHUB_TOKEN` does not
    start it through its `release` event.
-7. `retry`: only when a `build` was cancelled or failed. A job that GitHub never handed a
-   runner (cancelled after about 15 minutes with no step, "The job was not acquired by
-   Runner of type hosted") fails the run; this job starts "Retry unacquired jobs"
-   (`retry-unacquired.yml`, from `main`), which waits for the run to end and re-runs its
-   failed and cancelled jobs, at most twice, unless a job failed for real. A release
-   whose macOS build never got a runner then finishes by itself.
 
 Every job has read-only access to the repository except these: `attest` (`id-token: write`
 and `attestations: write`, to sign through Sigstore), `release` (`contents: write`, to
 create the release), `site` (`actions: write`, to start the Site workflow) and, in
 `tag-release.yml`, `tag` (`contents: write` and `actions: write`, to create the tag and
-start the release). `retry` and `retry-unacquired.yml` have `actions: write`, to start the
-retry and to re-run the jobs. Values from the event, such as the tag name, reach scripts only
-through environment variables. Release builds use no cache.
+start the release). `retry-unacquired.yml` has `actions: write`, to re-run jobs. Values
+from the event, such as the tag name, reach scripts only through environment variables.
+Release builds use no cache.
+
+### Builds that never get a runner
+
+GitHub's macOS runners are scarce. A job that GitHub never hands a runner is cancelled
+after about 15 minutes with no step ("The job was not acquired by Runner of type hosted"),
+and the whole run fails at once. "Retry unacquired jobs" (`retry-unacquired.yml`) then
+waits for the run to end and re-runs its failed and cancelled jobs, at most twice, unless
+a job failed for real, and watches each new attempt. It starts when a CI or Release run
+fails (`workflow_run`). For the release itself, `tag-release.yml` also starts it with the
+Release run's id, since a run started with `GITHUB_TOKEN` may not raise `workflow_run`. A
+release whose macOS build never got a runner then finishes by itself; after two misses,
+re-run its failed jobs by hand.
 
 ### Release notes
 
