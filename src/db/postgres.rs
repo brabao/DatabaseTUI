@@ -24,7 +24,7 @@
 //! statement only, never the agent's transaction.
 //!
 //! Agent sessions also bound how long they hold and wait for locks
-//! ([`AGENT_LIMITS`]): a Free-mode transaction left idle (the user away
+//! (`AGENT_LIMITS`): a Free-mode transaction left idle (the user away
 //! from the screen, a confirmation never answered) is ended by the server
 //! after `idle_in_transaction_session_timeout`, which rolls it back and
 //! closes the session, so its row locks never hold other sessions for
