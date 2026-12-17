@@ -39,6 +39,7 @@ Databases e abrir dali um console já ligado a ela, para começar a escrever a q
 
 - Banco de uma linha de conexão: o mesmo cálculo de `preferred_database` sem lista
   (banco configurado, senão `default_database`); para SQLite, `None`.
-- O botão usa o ícone de console novo já existente (`Icon::NewTab`) e fica habilitado
-  quando a seleção tem conexão.
+- O botão tem ícone próprio (`Icon::ConsoleHere`: `❯`, Nerd md-console), para não ficar
+  igual ao `+` de nova conexão ao lado; fica habilitado quando a seleção tem conexão e é o
+  primeiro a sair, depois do filtro, quando a borda é estreita.
 - Nome na configuração: `new_console` em `[keys.databases]`.
