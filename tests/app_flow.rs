@@ -7000,7 +7000,8 @@ fn n_on_a_mysql_schema_uses_it_as_database() {
         FakeBehaviour::new(host)
             .databases(&["app", "crm"])
             .schemas(&["app", "crm"])
-            .tables("crm", &["leads"]),
+            .tables("crm", &["leads"])
+            .columns("crm", "leads", &[("id", "int")]),
     );
     let mut t = TestApp::with_connections_toml(&fake_mysql_toml(host));
     t.plain(KeyCode::F(2));
@@ -7020,6 +7021,27 @@ fn n_on_a_mysql_schema_uses_it_as_database() {
     t.plain(KeyCode::Char('n'));
     let tab = t.app.tabs().active();
     assert_eq!(tab.title, "console-3");
+    assert_eq!(tab.database.as_deref(), Some("crm"));
+    // A column row (a leaf): the schema of the folder it is in.
+    t.key(KeyCode::Char('2'), KeyModifiers::ALT);
+    select_tree_row(&mut t, "leads");
+    t.plain(KeyCode::Enter);
+    screen_until(&mut t, tr(Msg::FolderColumns));
+    select_tree_row(&mut t, tr(Msg::FolderColumns));
+    t.plain(KeyCode::Enter);
+    screen_until(&mut t, "id");
+    let leaf = t
+        .app
+        .db_tree_rows()
+        .iter()
+        .position(|r| r.key.is_none() && r.label.starts_with("id"))
+        .expect("the column row");
+    while t.app.tree_selected_index() < leaf {
+        t.plain(KeyCode::Down);
+    }
+    t.plain(KeyCode::Char('n'));
+    let tab = t.app.tabs().active();
+    assert_eq!(tab.title, "console-4");
     assert_eq!(tab.database.as_deref(), Some("crm"));
 }
 

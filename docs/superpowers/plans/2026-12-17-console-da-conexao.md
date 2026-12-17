@@ -19,7 +19,7 @@ completion e grupo. Botão no topo do painel e documentação acompanham.
 - Textos: título `Msg::KeyNewConsoleHere` = "New console on this connection" / "Novo console nesta conexão";
   tooltip `Msg::TipNewConsoleHere` = "Open a console on the selected connection" /
   "Abre um console na conexão selecionada".
-- Ícone do botão: o existente `Icon::NewTab`.
+- Ícone do botão: `Icon::ConsoleHere` (`❯`), ver ruling no ledger.
 
 ## Review Focus
 

@@ -1,6 +1,5 @@
 ---
 source: tests/buttons_flow.rs
-assertion_line: 482
 expression: "t.screen_sized(80, 24)"
 ---
 ╭ Arquivos ── + +/ ✎ ✗ ╮ 📄  console-1  × +                                      
