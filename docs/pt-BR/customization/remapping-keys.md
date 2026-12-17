@@ -131,6 +131,7 @@ Os nomes, por tabela (a ordem da lista decide entre duas teclas suas):
 | `[keys.databases]` | `new_connection` | Nova conexão |
 | `[keys.databases]` | `edit_connection` | Editar conexão |
 | `[keys.databases]` | `delete_connection` | Excluir conexão |
+| `[keys.databases]` | `new_console` | Novo console nesta conexão |
 | `[keys.databases]` | `reload` | Recarregar metadados |
 | `[keys.result]` | `view_cell` | Ver valor |
 | `[keys.result]` | `prev_tab` | Resultado anterior |

@@ -17,7 +17,7 @@ expression: t.screen()
 │                        ││                                                                                            │
 │                        ││                                                                                            │
 ╰────────────────────────╯│                                                                                            │
-╭ Bancos ───── + ✎ ✗ ↻ ⌕ ╮│                                                                                            │
+╭ Bancos ─── + ❯ ✎ ✗ ↻ ⌕ ╮│                                                                                            │
 │▾ 🪶  fixture            ││                                                                                            │
 │  ▾ 📂  main             ││                                                                                            │
 │    ▸ customers         ││                                                                                            │

@@ -1168,6 +1168,8 @@ pub enum Msg {
     BtnReload,
     /// Button: create a connection.
     BtnNewConnection,
+    /// Button label (Databases): open a console on the selection.
+    BtnNewConsoleHere,
     /// Button: open the Copy as dialog.
     BtnCopyAs,
     /// Button: previous result or match.
@@ -1238,6 +1240,8 @@ pub enum Msg {
     TipFilterTree,
     /// Tooltip: Add a connection
     TipNewConnection,
+    /// Tooltip (Databases): open a console on the selection.
+    TipNewConsoleHere,
     /// Tooltip: Edit the selected connection
     TipEditConnection,
     /// Tooltip: Remove the selected connection
@@ -3036,6 +3040,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::BtnReload) => "Recarregar",
         (Locale::En, Msg::BtnNewConnection) => "New connection",
         (Locale::PtBr, Msg::BtnNewConnection) => "Nova conexão",
+        (Locale::En, Msg::BtnNewConsoleHere) => "New console",
+        (Locale::PtBr, Msg::BtnNewConsoleHere) => "Novo console",
         (Locale::En, Msg::BtnCopyAs) => "Copy as",
         (Locale::PtBr, Msg::BtnCopyAs) => "Copiar como",
         (Locale::En, Msg::BtnPrev) => "Previous",
@@ -3106,6 +3112,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::TipFilterTree) => "Filtra a árvore pelo nome",
         (Locale::En, Msg::TipNewConnection) => "Add a connection",
         (Locale::PtBr, Msg::TipNewConnection) => "Adiciona uma conexão",
+        (Locale::En, Msg::TipNewConsoleHere) => "Open a console on the selected connection",
+        (Locale::PtBr, Msg::TipNewConsoleHere) => "Abre um console na conexão selecionada",
         (Locale::En, Msg::TipEditConnection) => "Edit the selected connection",
         (Locale::PtBr, Msg::TipEditConnection) => "Edita a conexão selecionada",
         (Locale::En, Msg::TipDeleteConnection) => "Remove the selected connection",

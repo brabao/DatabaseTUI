@@ -78,6 +78,7 @@ changes only whitespace and keyword case, as a single undo step (see [Configurat
 | `a` | New connection |
 | `e` | Edit connection |
 | `d` | Delete connection |
+| `n` | New console on this connection |
 | `R` | Reload metadata |
 | `/` | Filter the tree |
 

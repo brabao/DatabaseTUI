@@ -80,6 +80,7 @@ arquivo inteiro, só muda espaços e a caixa das palavras-chave, num único pass
 | `a` | Nova conexão |
 | `e` | Editar conexão |
 | `d` | Excluir conexão |
+| `n` | Novo console nesta conexão |
 | `R` | Recarregar metadados |
 | `/` | Filtrar árvore |
 

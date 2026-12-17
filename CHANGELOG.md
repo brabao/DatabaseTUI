@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- In the Databases panel, `n` (or the new `❯` button on the panel's top border) opens a new
+  console already bound to the selected connection and focuses it. On a database, schema
+  or table row the console uses that row's database (on MySQL and MariaDB, the schema);
+  on the connection's own row, the database the connection picker would select first.
+  Remappable as `new_console` under `[keys.databases]`.
+
 ## [0.15.0] - 2026-12-16
 
 ### Added
