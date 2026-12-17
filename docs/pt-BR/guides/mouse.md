@@ -59,7 +59,7 @@ glifos da Nerd Font.
 | Barra de abas | o `●` de uma aba não salva a salva; o `×` de cada aba a fecha (com as mesmas confirmações do `Ctrl+W`); o `+` abre um console novo |
 | Barra de busca | `Aa` maiúsculas, `W` palavra inteira, `.*` regex, `↑` `↓` ocorrência anterior e próxima, `×` fecha; na linha de substituir, Substituir e Substituir tudo |
 | Arquivos, borda de cima | `+` arquivo novo, `+/` pasta nova, `✎` renomear, `✗` excluir, `⌕` filtrar |
-| Bancos, borda de cima | `+` conexão nova, `✎` editar, `✗` remover, `↻` recarregar, `⌕` filtrar |
+| Bancos, borda de cima | `+` conexão nova, `❯` console novo na conexão selecionada, `✎` editar, `✗` remover, `↻` recarregar, `⌕` filtrar |
 | Grade do Result, borda de cima | `◂` `▸` (abas de resultado), `⧉` copiar, `⎘` copiar como, `⌕` buscar (`↑` `↓` durante a busca), `⊡` ver valor, `⬚` selecionar tudo, `⤓` exportar |
 | Plano, borda de cima | `¶` árvore/texto, `⊡` detalhes, `⇕` expandir, `⧉` copiar plano |
 | Result vazio | `▶` Executar |

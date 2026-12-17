@@ -58,7 +58,7 @@ Nerd Font glyphs instead.
 | Tabs bar | the `●` of an unsaved tab saves it; `×` on each tab closes it (same confirmations as `Ctrl+W`); `+` opens a new console |
 | Find bar | `Aa` case, `W` whole word, `.*` regex, `↑` `↓` previous and next match, `×` close; on the replace line, Replace and Replace all |
 | Files, top border | `+` new file, `+/` new folder, `✎` rename, `✗` delete, `⌕` filter |
-| Databases, top border | `+` new connection, `✎` edit, `✗` delete, `↻` reload, `⌕` filter |
+| Databases, top border | `+` new connection, `❯` new console on the selected connection, `✎` edit, `✗` delete, `↻` reload, `⌕` filter |
 | Result grid, top border | `◂` `▸` (result tabs), `⧉` copy, `⎘` copy as, `⌕` search (`↑` `↓` while searching), `⊡` view value, `⬚` select all, `⤓` export |
 | Plan, top border | `¶` tree/text, `⊡` details, `⇕` expand, `⧉` copy plan |
 | Empty Result | `▶` Run |
