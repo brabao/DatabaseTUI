@@ -1336,6 +1336,7 @@ impl App {
             | Action::DbNewConnection
             | Action::DbEditConnection
             | Action::DbDeleteConnection
+            | Action::DbNewConsole
             | Action::DbReload => self.tree_command(a),
             Action::CommandPalette => self.modal = Some(Modal::Palette(PaletteState::new())),
             Action::Find => self.open_find(false),

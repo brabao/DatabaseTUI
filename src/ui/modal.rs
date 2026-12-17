@@ -4351,7 +4351,7 @@ mod tests {
             scroll: 0,
             vim: false,
         };
-        let area = Rect::new(0, 0, 100, 90);
+        let area = Rect::new(0, 0, 100, 100);
         let mut buf = Buffer::empty(area);
         let theme = Theme::default();
         ModalView {

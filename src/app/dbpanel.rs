@@ -161,12 +161,8 @@ impl App {
             .database
             .clone()
             .filter(|_| tab.connection_id.as_deref() == Some(cfg.id.as_str()));
-        let configured = match &cfg.params {
-            ConnectionParams::Network { database, .. } => database.clone(),
-            ConnectionParams::Sqlite { .. } => None,
-        };
         current
-            .or(configured)
+            .or_else(|| configured_database(cfg))
             .or_else(|| default_database(cfg))
             .and_then(|db| list.iter().position(|d| *d == db))
             .unwrap_or(0)
@@ -347,9 +343,35 @@ impl App {
             Action::DbEditConnection => conn.map_or(DbTreeAction::None, DbTreeAction::Edit),
             Action::DbDeleteConnection => conn.map_or(DbTreeAction::None, DbTreeAction::Delete),
             Action::DbReload => scope.map_or(DbTreeAction::None, DbTreeAction::Reload),
+            Action::DbNewConsole => {
+                self.open_console_on_selection();
+                return;
+            }
             _ => DbTreeAction::None,
         };
         self.tree_action(action);
+    }
+
+    /// Opens a console on the selected row's connection and focuses it,
+    /// leaving the tab it was on as it was. The database is the row's (a
+    /// MySQL/MariaDB schema is a database); on the connection's own row,
+    /// the one the picker offers first. A group row does nothing.
+    pub(super) fn open_console_on_selection(&mut self) {
+        let Some(meta) = self.tree.selected_meta_key(&self.cache) else {
+            return;
+        };
+        let Some(cfg) = self.store.get(&meta.conn).cloned() else {
+            return;
+        };
+        let database = match cfg.kind {
+            DriverKind::Mysql | DriverKind::Mariadb => self.tree.selected_schema(&self.cache),
+            _ => meta.database,
+        }
+        .or_else(|| configured_database(&cfg))
+        .or_else(|| default_database(&cfg));
+        self.tabs.open_console();
+        self.focus = Focus::Editor;
+        self.use_connection(&cfg.id, database);
     }
 
     /// Opens the new-connection form, in `group`.
@@ -883,5 +905,13 @@ impl App {
                 self.forget_deleted_password(&c);
             }
         }
+    }
+}
+
+/// The database saved with `cfg` (`None` for SQLite and when unset).
+fn configured_database(cfg: &ConnectionConfig) -> Option<String> {
+    match &cfg.params {
+        ConnectionParams::Network { database, .. } => database.clone(),
+        ConnectionParams::Sqlite { .. } => None,
     }
 }
