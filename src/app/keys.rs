@@ -158,6 +158,9 @@ pub enum Action {
     DbEditConnection,
     /// Databases: delete the selected connection.
     DbDeleteConnection,
+    /// Databases: open a console on the selected row's connection (and
+    /// database).
+    DbNewConsole,
     /// Reload metadata: in the Databases panel, the selected connection's
     /// or database's (`R`); elsewhere (the palette), the active tab's,
     /// without touching the tree.
@@ -264,6 +267,7 @@ impl Action {
         Action::DbNewConnection,
         Action::DbEditConnection,
         Action::DbDeleteConnection,
+        Action::DbNewConsole,
         Action::DbReload,
         Action::CommandPalette,
         Action::Find,
@@ -375,6 +379,7 @@ impl Action {
             Action::DbNewConnection => Msg::KeyNewConnection,
             Action::DbEditConnection => Msg::KeyEditConnection,
             Action::DbDeleteConnection => Msg::KeyDeleteConnection,
+            Action::DbNewConsole => Msg::KeyNewConsoleHere,
             Action::DbReload => Msg::KeyReloadConnection,
             Action::CommandPalette => Msg::KeyCommandPalette,
             Action::Find => Msg::KeyFind,
@@ -463,6 +468,7 @@ impl Action {
             Action::DbNewConnection => "new_connection",
             Action::DbEditConnection => "edit_connection",
             Action::DbDeleteConnection => "delete_connection",
+            Action::DbNewConsole => "new_console",
             Action::DbReload => "reload",
             Action::CommandPalette => "command_palette",
             Action::Find => "find",
@@ -1102,6 +1108,7 @@ pub const DEFAULT_BINDINGS: &[DefaultBinding] = &[
         &[key(KeyCode::Char('d'))],
         DATABASES,
     ),
+    bind(Action::DbNewConsole, &[key(KeyCode::Char('n'))], DATABASES),
     bind(Action::DbReload, &[key(KeyCode::Char('R'))], DATABASES),
     bind(
         Action::PrevResultTab,
@@ -2130,6 +2137,7 @@ mod tests {
             | Action::DbNewConnection
             | Action::DbEditConnection
             | Action::DbDeleteConnection
+            | Action::DbNewConsole
             | Action::DbReload
             | Action::CommandPalette
             | Action::Find
@@ -2355,6 +2363,8 @@ mod tests {
             (KeyCode::Char('e'), n, dbs, Some(DbEditConnection)),
             (KeyCode::Char('d'), n, dbs, Some(DbDeleteConnection)),
             (KeyCode::Char('R'), shift, dbs, Some(DbReload)),
+            (KeyCode::Char('n'), n, dbs, Some(DbNewConsole)),
+            (KeyCode::Char('n'), n, files, None),
             (KeyCode::Char('r'), n, dbs, None),
             (KeyCode::Enter, n, dbs, Some(DbToggle)),
             (KeyCode::Char('a'), ctrl, res, Some(ResultSelectAll)),

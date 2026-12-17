@@ -6928,3 +6928,109 @@ fn rescan_on_list_open_and_save_a_linked_connection() {
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.contains("[connection.docker]"), "{text}");
 }
+
+// --- New console on the Databases selection (`n`) ---
+
+/// Moves the Databases selection to the first row labelled `label`.
+fn select_tree_row(t: &mut TestApp, label: &str) {
+    let rows = t.app.db_tree_rows();
+    let target = rows
+        .iter()
+        .position(|r| r.label == label)
+        .unwrap_or_else(|| panic!("no row {label:?} in {rows:?}"));
+    while t.app.tree_selected_index() > target {
+        t.plain(KeyCode::Up);
+    }
+    while t.app.tree_selected_index() < target {
+        t.plain(KeyCode::Down);
+    }
+}
+
+#[test]
+fn n_on_a_connection_opens_a_console_there() {
+    let mut t = TestApp::new();
+    t.key(KeyCode::Char('2'), KeyModifiers::ALT);
+    assert_eq!(t.app.focus(), Focus::Databases);
+    t.plain(KeyCode::Char('n'));
+    assert_eq!(t.app.tabs().len(), 2);
+    let tab = t.app.tabs().active();
+    assert_eq!(tab.title, "console-2");
+    assert_eq!(tab.connection_id.as_deref(), Some("c1"));
+    assert_eq!(tab.database, None);
+    assert_eq!(t.app.focus(), Focus::Editor);
+    // The tab it was on is left as it was.
+    t.key(KeyCode::PageUp, KeyModifiers::CONTROL);
+    assert_eq!(t.app.tabs().active().connection_id, None);
+    // The new console runs on the connection without asking.
+    t.key(KeyCode::PageDown, KeyModifiers::CONTROL);
+    t.type_str("select 1");
+    t.plain(KeyCode::F(5));
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    t.pump_until("run done", TIMEOUT, |a| {
+        a.tabs().active().running.is_none() && TestApp::result_rows(a) == 1
+    });
+}
+
+#[test]
+fn n_on_a_postgres_database_opens_it_there() {
+    let (mut t, _server) = two_databases_expanded("n_on_a_postgres_database_opens_it_there");
+    // A row inside `other` (its schema) uses `other`.
+    select_tree_row(&mut t, "other");
+    t.plain(KeyCode::Down);
+    t.plain(KeyCode::Char('n'));
+    let tab = t.app.tabs().active();
+    assert_eq!(tab.title, "console-2");
+    assert_eq!(tab.connection_id.as_deref(), Some("f1"));
+    assert_eq!(tab.database.as_deref(), Some("other"));
+    // The connection's own row: the database F6 would offer first.
+    t.key(KeyCode::Char('2'), KeyModifiers::ALT);
+    select_tree_row(&mut t, "fake");
+    t.plain(KeyCode::Char('n'));
+    let tab = t.app.tabs().active();
+    assert_eq!(tab.title, "console-3");
+    assert_eq!(tab.database.as_deref(), Some("app"));
+    assert!(t.screen().contains(" fake/app "), "{}", t.screen());
+}
+
+#[test]
+fn n_on_a_mysql_schema_uses_it_as_database() {
+    let host = "fake://n_on_a_mysql_schema_uses_it_as_database";
+    register_fake(
+        DriverKind::Mysql,
+        FakeBehaviour::new(host)
+            .databases(&["app", "crm"])
+            .schemas(&["app", "crm"])
+            .tables("crm", &["leads"]),
+    );
+    let mut t = TestApp::with_connections_toml(&fake_mysql_toml(host));
+    t.plain(KeyCode::F(2));
+    t.plain(KeyCode::Enter);
+    screen_until(&mut t, "crm");
+    select_tree_row(&mut t, "crm");
+    t.plain(KeyCode::Char('n'));
+    let tab = t.app.tabs().active();
+    assert_eq!(tab.connection_id.as_deref(), Some("f1"));
+    assert_eq!(tab.database.as_deref(), Some("crm"));
+    // A table row: the schema it is in.
+    t.key(KeyCode::Char('2'), KeyModifiers::ALT);
+    select_tree_row(&mut t, "crm");
+    t.plain(KeyCode::Enter);
+    screen_until(&mut t, "leads");
+    select_tree_row(&mut t, "leads");
+    t.plain(KeyCode::Char('n'));
+    let tab = t.app.tabs().active();
+    assert_eq!(tab.title, "console-3");
+    assert_eq!(tab.database.as_deref(), Some("crm"));
+}
+
+#[test]
+fn n_on_a_group_does_nothing() {
+    let mut t = TestApp::with_connections_toml(
+        "[[connection]]\nid = \"a\"\nname = \"a\"\ngroup = \"gestcom\"\nkind = \"sqlite\"\npath = \"/nonexistent/a.db\"\n",
+    );
+    t.key(KeyCode::Char('2'), KeyModifiers::ALT);
+    select_tree_row(&mut t, "gestcom");
+    t.plain(KeyCode::Char('n'));
+    assert_eq!(t.app.tabs().len(), 1);
+    assert_eq!(t.app.focus(), Focus::Databases);
+}

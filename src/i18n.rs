@@ -224,6 +224,8 @@ pub enum Msg {
     KeyDeleteConnection,
     /// Key help (Databases): reload the connection's metadata.
     KeyReloadConnection,
+    /// Key help (Databases): open a console on the selected connection.
+    KeyNewConsoleHere,
     /// Key help (Output): open the SQL in a new console.
     KeyReopenSql,
     /// Key help (Result): show the previous result tab.
@@ -1877,6 +1879,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::KeyDeleteConnection) => "Excluir conexão",
         (Locale::En, Msg::KeyReloadConnection) => "Reload metadata",
         (Locale::PtBr, Msg::KeyReloadConnection) => "Recarregar metadados",
+        (Locale::En, Msg::KeyNewConsoleHere) => "New console on this connection",
+        (Locale::PtBr, Msg::KeyNewConsoleHere) => "Novo console nesta conexão",
         (Locale::En, Msg::KeyReopenSql) => "Open SQL in a new console",
         (Locale::PtBr, Msg::KeyReopenSql) => "Abrir SQL em novo console",
         (Locale::En, Msg::KeyPrevResult) => "Previous result",
