@@ -14,6 +14,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use crate::i18n::{tr, trf, Msg};
 use crate::ssh::{SshEnv, SshError};
@@ -123,10 +124,78 @@ fn private_dir(_path: &Path, _uid: u32) -> Result<(), SshError> {
     Err(SshError::Unsupported("SSH tunnels need Unix sockets"))
 }
 
+/// How long a MongoDB CA bundle may go unused before [`remove_ca_leftovers`] removes it.
+const CA_BUNDLE_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
+
+/// Removes the MongoDB CA bundle files under `root` that nothing needs any more, without
+/// following links: regular files `mongo-ca-<16 hex>.pem.<pid>-<n>.tmp` of processes that no
+/// longer run (never this one's), and `mongo-ca-<16 hex>.pem` not modified for more than
+/// [`CA_BUNDLE_MAX_AGE`]. The names are those `db::mongo::connect::ca_bundle` writes, which
+/// renews the time of a bundle it reuses. Errors are ignored: a leftover only takes room.
+///
+/// A race is accepted: another instance that has been idle for 24 hours may have its bundle
+/// removed just as it connects; the driver reads the file only when it builds the client,
+/// so the cost is one failed connect that the next attempt fixes.
+pub(crate) fn remove_ca_leftovers(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let me = std::process::id();
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(meta) = entry.path().symlink_metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let stale = match ca_bundle_name(&name) {
+            Some(None) => meta
+                .modified()
+                .ok()
+                .and_then(|m| SystemTime::now().duration_since(m).ok())
+                .is_some_and(|age| age > CA_BUNDLE_MAX_AGE),
+            Some(Some(pid)) => pid != me && !alive(pid),
+            None => false,
+        };
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// What a file name is among the CA bundle files: `Some(None)` for
+/// `mongo-ca-<16 hex>.pem`, `Some(Some(pid))` for its temporary
+/// `mongo-ca-<16 hex>.pem.<pid>-<n>.tmp`, `None` for anything else.
+fn ca_bundle_name(name: &str) -> Option<Option<u32>> {
+    let rest = name.strip_prefix("mongo-ca-")?;
+    let (hex, rest) = rest.split_at_checked(16)?;
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let rest = rest.strip_prefix(".pem")?;
+    if rest.is_empty() {
+        return Some(None);
+    }
+    let (pid, n) = rest
+        .strip_prefix('.')?
+        .strip_suffix(".tmp")?
+        .split_once('-')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(pid) || !digits(n) {
+        return None;
+    }
+    Some(Some(pid.parse().ok()?))
+}
+
 /// Removes the tunnel directories (`t<pid>-<n>`) under `root` whose
-/// process no longer runs. Errors are ignored: a leftover only takes
+/// process no longer runs, and the stale CA bundle files
+/// ([`remove_ca_leftovers`]). Errors are ignored: a leftover only takes
 /// room.
 pub(super) fn remove_leftovers(root: &Path) {
+    remove_ca_leftovers(root);
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
@@ -284,6 +353,44 @@ pub(super) use stub::{Listener, Stream};
 pub(super) mod tests {
     use super::*;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    #[test]
+    fn stale_ca_bundles_and_their_temporaries_are_removed() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let hex = "0123456789abcdef";
+        let old = root.join(format!("mongo-ca-{hex}.pem"));
+        let fresh = root.join("mongo-ca-fedcba9876543210.pem");
+        let dead_tmp = root.join(format!("mongo-ca-{hex}.pem.{}-3.tmp", dead_pid()));
+        let my_tmp = root.join(format!("mongo-ca-{hex}.pem.{}-4.tmp", std::process::id()));
+        let other = root.join("notes.pem");
+        let short = root.join("mongo-ca-0123.pem");
+        for f in [&old, &fresh, &dead_tmp, &my_tmp, &other, &short] {
+            std::fs::write(f, "x").unwrap();
+        }
+        let day_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600);
+        for f in [&old, &other, &short] {
+            std::fs::File::options()
+                .write(true)
+                .open(f)
+                .unwrap()
+                .set_modified(day_ago)
+                .unwrap();
+        }
+        remove_ca_leftovers(root);
+        assert!(!old.exists() && !dead_tmp.exists());
+        assert!(fresh.exists() && my_tmp.exists() && other.exists() && short.exists());
+        // The tunnel cleanup does it too.
+        std::fs::write(&old, "x").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(day_ago)
+            .unwrap();
+        remove_leftovers(root);
+        assert!(!old.exists());
+    }
 
     /// A pid no process has: above `pid_max` where it can be read, else
     /// one of a child that was spawned and reaped.

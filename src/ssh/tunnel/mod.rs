@@ -47,6 +47,7 @@ use crate::config::connections::{ConnectionConfig, ConnectionParams, PasswordMod
 use crate::i18n::{tr, Msg};
 use crate::secrets::{Secret, Secrets, SshSecretKind};
 
+pub(crate) use socket::remove_ca_leftovers;
 pub use socket::socket_root;
 use socket::{Listener, TunnelDir};
 

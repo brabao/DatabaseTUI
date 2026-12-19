@@ -13,7 +13,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime};
 
 use base64::Engine as _;
 use mongodb::options::{AuthMechanism, ClientOptions, Credential, Socks5Proxy, Tls, TlsOptions};
@@ -24,6 +25,7 @@ use crate::db::net::redact;
 use crate::db::{ConnectTarget, DbError};
 use crate::i18n::{tr, Msg};
 use crate::mongo::uri::{self, effective_tls, TlsChoice};
+use crate::ssh::tunnel::remove_ca_leftovers;
 use crate::ssh::tunnel::socks::SocksFront;
 use crate::ssh::SshEnv;
 
@@ -50,7 +52,8 @@ pub(crate) async fn open(target: &ConnectTarget) -> Result<DriverBackend, DbErro
             let bundle = tokio::task::spawn_blocking(move || {
                 let dir = crate::ssh::tunnel::socket_root(&SshEnv::from_process())
                     .map_err(|e| DbError::Connect(e.localized()))?;
-                ca_bundle(&dir, tls_ca.as_deref()).map_err(|e| DbError::Connect(e.to_string()))
+                prepare_ca_bundle(&dir, tls_ca.as_deref(), &CA_CLEANED)
+                    .map_err(|e| DbError::Connect(e.to_string()))
             })
             .await
             .map_err(|e| DbError::Connect(e.to_string()))??;
@@ -238,11 +241,29 @@ fn driver_limit(timeout: Duration) -> Duration {
         .max(timeout / 2)
 }
 
+/// Set once per process, by the first connect with verified TLS, when the stale CA bundle
+/// files have been removed.
+static CA_CLEANED: OnceLock<()> = OnceLock::new();
+
+/// Removes the stale CA bundle files from `dir` (once, tracked by `cleaned`), then returns
+/// [`ca_bundle`]. The files are born here, so the cleanup lives here and not only with the
+/// SSH tunnels' leftovers, which most connections never open.
+fn prepare_ca_bundle(
+    dir: &Path,
+    tls_ca: Option<&Path>,
+    cleaned: &OnceLock<()>,
+) -> std::io::Result<PathBuf> {
+    cleaned.get_or_init(|| remove_ca_leftovers(dir));
+    ca_bundle(dir, tls_ca)
+}
+
 /// Writes the CA bundle verified TLS trusts and returns its path: the system's root
 /// certificates as PEM, then the text of `tls_ca` (which must hold at least one
 /// certificate), in `dir/mongo-ca-<the first 16 hex digits of the SHA-256 of the
 /// contents>.pem`, owner-only (0600). The file is written to a temporary name and renamed,
-/// so a reader never sees half of it; when a file of that name exists, it is kept as is.
+/// so a reader never sees half of it; when a file of that name exists, it is kept as is and
+/// only its modification time is renewed, which keeps `remove_ca_leftovers` (files unused for
+/// 24 hours) from removing a bundle in use.
 /// Fails with [`std::io::ErrorKind::InvalidData`] when there is no root at all (no system
 /// roots and no `tls_ca`) or `tls_ca` holds no certificate. Blocking I/O.
 pub(crate) fn ca_bundle(dir: &Path, tls_ca: Option<&Path>) -> std::io::Result<PathBuf> {
@@ -275,6 +296,10 @@ pub(crate) fn ca_bundle(dir: &Path, tls_ca: Option<&Path>) -> std::io::Result<Pa
     let name = format!("mongo-ca-{hex}.pem");
     let path = dir.join(&name);
     if path.exists() {
+        // Renewed so the cleanup of unused bundles leaves it; a failure only risks that.
+        if let Ok(file) = std::fs::File::options().write(true).open(&path) {
+            let _ = file.set_modified(SystemTime::now());
+        }
         return Ok(path);
     }
     // A name of this process and call: two connects writing the same bundle at once each
@@ -584,8 +609,7 @@ mod tests {
         }
         let ca_pem = include_str!("../../../tests/fixtures/tls/ca.pem");
         let dir = tempfile::tempdir().unwrap();
-        let ca = dir.path().join("mine.pem");
-        std::fs::write(&ca, ca_pem).unwrap();
+        let ca = test_ca(dir.path());
         let a = ca_bundle(dir.path(), Some(&ca)).unwrap();
         let name = a.file_name().unwrap().to_str().unwrap();
         assert!(
@@ -602,10 +626,9 @@ mod tests {
             std::fs::metadata(&a).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        // Same contents, same file, not written again.
-        let written = std::fs::metadata(&a).unwrap().modified().unwrap();
+        // Same contents, same file: reused, only its time renewed.
         assert_eq!(ca_bundle(dir.path(), Some(&ca)).unwrap(), a);
-        assert_eq!(std::fs::metadata(&a).unwrap().modified().unwrap(), written);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), text);
         assert_ne!(ca_bundle(dir.path(), None).unwrap(), a);
         // No temporary file is left behind.
         assert!(std::fs::read_dir(dir.path()).unwrap().all(|e| !e
@@ -619,5 +642,54 @@ mod tests {
         let e = ca_bundle(dir.path(), Some(&junk)).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
         assert!(e.to_string().contains("junk.pem"), "{e}");
+    }
+
+    fn test_ca(dir: &Path) -> PathBuf {
+        let ca = dir.join("mine.pem");
+        std::fs::write(&ca, include_str!("../../../tests/fixtures/tls/ca.pem")).unwrap();
+        ca
+    }
+
+    #[test]
+    fn a_reused_bundle_is_touched() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = test_ca(dir.path());
+        let path = ca_bundle(dir.path(), Some(&ca)).unwrap();
+        let day_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(day_ago)
+            .unwrap();
+        assert_eq!(ca_bundle(dir.path(), Some(&ca)).unwrap(), path);
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(modified.elapsed().unwrap() < std::time::Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_connect_without_a_tunnel_removes_stale_bundles_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = test_ca(dir.path());
+        let stale = |name: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, "x").unwrap();
+            let day_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600);
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(day_ago)
+                .unwrap();
+            p
+        };
+        let first = stale("mongo-ca-0123456789abcdef.pem");
+        let cleaned = OnceLock::new();
+        let bundle = prepare_ca_bundle(dir.path(), Some(&ca), &cleaned).unwrap();
+        assert!(!first.exists() && bundle.exists());
+        // Once per process: a later connect does not walk the directory again.
+        let second = stale("mongo-ca-fedcba9876543210.pem");
+        prepare_ca_bundle(dir.path(), Some(&ca), &cleaned).unwrap();
+        assert!(second.exists());
     }
 }
