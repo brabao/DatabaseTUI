@@ -5,7 +5,8 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use crossterm::event::KeyCode;
+use crossterm::event::{KeyCode, KeyModifiers};
+use databasetui::app::layout::Focus;
 use databasetui::db::testing::{register_fake_docs, FakeDocs};
 
 use common::app::{TestApp, TIMEOUT};
@@ -74,4 +75,89 @@ fn mongo_tree_snapshot() {
     }
     insta::assert_snapshot!("tree_80x24", screen);
     rerun_in_english(CHILD, "mongo_tree_snapshot");
+}
+
+/// Moves the Databases selection to the first row labelled `label`.
+fn select_tree_row(t: &mut TestApp, label: &str) {
+    let rows = t.app.db_tree_rows();
+    let target = rows
+        .iter()
+        .position(|r| r.label == label)
+        .unwrap_or_else(|| panic!("no row {label:?} in {rows:?}"));
+    while t.app.tree_selected_index() > target {
+        t.plain(KeyCode::Up);
+    }
+    while t.app.tree_selected_index() < target {
+        t.plain(KeyCode::Down);
+    }
+}
+
+/// Runs `db.getName()` in the active tab: the shell answers with the
+/// database its session is on.
+fn shell_database(t: &mut TestApp) -> String {
+    t.type_str("db.getName()");
+    t.plain(KeyCode::F(5));
+    t.pump_until("the run", TIMEOUT, |a| {
+        a.tabs().active().running.is_none() && TestApp::result_rows(a) == 1
+    });
+    let rs = TestApp::result(&t.app).unwrap();
+    format!("{:?}", rs.rows()[0][0])
+}
+
+/// `n` (the new-console button's action) on a MongoDB row opens a shell
+/// console on that connection, in the row's database as the picker would
+/// set it.
+#[test]
+fn n_opens_a_mongo_console_on_the_selected_database() {
+    let host = "fake://mongo_tree_flow_n";
+    register_fake_docs(FakeDocs::new(host).collection("loja", "a", vec![bson::doc! {"_id": 1}]));
+    let toml = format!(
+        "{}[[connection]]\nid = \"m2\"\nname = \"mongo2\"\nkind = \"mongodb\"\n\
+         host = \"{host}\"\nport = 27017\nuser = \"\"\npassword = \"none\"\n\
+         database = \"loja\"\n",
+        SAVED.replace("fake://mongo_tree_flow", host)
+    );
+    let mut t = TestApp::with_connections_toml(&toml);
+    // A connection row never connected, without a database: the session's
+    // default database (`test`).
+    t.key(KeyCode::Char('2'), KeyModifiers::ALT);
+    select_tree_row(&mut t, "mongo");
+    t.plain(KeyCode::Char('n'));
+    let tab = t.app.tabs().active();
+    assert_eq!(tab.title, "console-2");
+    assert_eq!(tab.connection_id.as_deref(), Some("m1"));
+    assert_eq!(tab.database, None);
+    assert_eq!(t.app.focus(), Focus::Editor);
+    assert!(shell_database(&mut t).contains("\"test\""));
+    // With a database saved in the connection: that one.
+    t.key(KeyCode::Char('2'), KeyModifiers::ALT);
+    select_tree_row(&mut t, "mongo2");
+    t.plain(KeyCode::Char('n'));
+    assert_eq!(t.app.tabs().active().title, "console-3");
+    assert_eq!(t.app.tabs().active().database.as_deref(), Some("loja"));
+    assert!(shell_database(&mut t).contains("\"loja\""));
+    // A database row: that database.
+    t.key(KeyCode::Char('2'), KeyModifiers::ALT);
+    select_tree_row(&mut t, "mongo");
+    t.plain(KeyCode::Enter);
+    screen_until(&mut t, "loja");
+    select_tree_row(&mut t, "loja");
+    t.plain(KeyCode::Char('n'));
+    let tab = t.app.tabs().active();
+    assert_eq!(tab.title, "console-4");
+    assert_eq!(tab.connection_id.as_deref(), Some("m1"));
+    assert_eq!(tab.database.as_deref(), Some("loja"));
+    assert!(t.screen().contains(" mongo/loja "), "{}", t.screen());
+    assert!(shell_database(&mut t).contains("\"loja\""));
+    // A collection row: the database it is in.
+    t.key(KeyCode::Char('2'), KeyModifiers::ALT);
+    select_tree_row(&mut t, "loja");
+    t.plain(KeyCode::Enter);
+    screen_until(&mut t, "▸ a");
+    select_tree_row(&mut t, "a");
+    t.plain(KeyCode::Char('n'));
+    let tab = t.app.tabs().active();
+    assert_eq!(tab.title, "console-5");
+    assert_eq!(tab.connection_id.as_deref(), Some("m1"));
+    assert_eq!(tab.database.as_deref(), Some("loja"));
 }

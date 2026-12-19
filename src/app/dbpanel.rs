@@ -359,8 +359,9 @@ impl App {
 
     /// Opens a console on the selected row's connection and focuses it,
     /// leaving the tab it was on as it was. The database is the row's (a
-    /// MySQL/MariaDB schema is a database); on the connection's own row,
-    /// the one the picker offers first. A group row does nothing.
+    /// MySQL/MariaDB schema or a MongoDB database, the tree's schema
+    /// level); on the connection's own row, the one the picker offers
+    /// first. A group row does nothing.
     pub(super) fn open_console_on_selection(&mut self) {
         let Some(meta) = self.tree.selected_meta_key(&self.cache) else {
             return;
@@ -369,7 +370,9 @@ impl App {
             return;
         };
         let database = match cfg.kind {
-            DriverKind::Mysql | DriverKind::Mariadb => self.tree.selected_schema(&self.cache),
+            DriverKind::Mysql | DriverKind::Mariadb | DriverKind::Mongodb => {
+                self.tree.selected_schema(&self.cache)
+            }
             _ => meta.database,
         }
         .or_else(|| configured_database(&cfg))
