@@ -22,7 +22,7 @@ use crate::editor::{Buffer, Pos, RunMark};
 use crate::i18n::{tr, trf, Msg};
 use crate::lang::{split_statements, Language};
 use crate::output::{EntryUpdate, NewEntry, RunSource, RunStatus};
-use crate::result::{GridOutcome, GridVisual, ResultSet};
+use crate::result::{GridOutcome, GridState, GridVisual, ResultSet};
 use crate::result_text::{TextFlavor, TextView};
 use crate::sql::params::{BoundParams, Origin, RunParams};
 use crate::sql::safety::{destructive, DestructiveReason};
@@ -721,10 +721,29 @@ impl App {
     /// The grid's visual keys with the vim keymap (`GRID_VIM_HELP`): `v`,
     /// `V` and `Ctrl+v` start, switch or leave a visual mode, `o` goes to
     /// the selection's other corner and `Esc` leaves visual mode. Any other
-    /// key, or another panel, does nothing.
+    /// key, or another panel, does nothing. In the text view the visual
+    /// keys only say how to get back to the grid.
     pub(super) fn grid_visual_key(&mut self, k: &KeyEvent) {
         let grid = self.focus == Focus::Bottom && self.vis.bottom == Some(BottomTab::Result);
         if !grid || self.shows_plan() {
+            return;
+        }
+        let edit: fn(&mut GridState) = match (k.code, k.modifiers - KeyModifiers::SHIFT) {
+            (KeyCode::Char('v'), KeyModifiers::NONE) => |g| g.toggle_visual(GridVisual::Cells),
+            (KeyCode::Char('V'), KeyModifiers::NONE) => |g| g.toggle_visual(GridVisual::Rows),
+            (KeyCode::Char('v' | 'V'), KeyModifiers::CONTROL) => {
+                |g| g.toggle_visual(GridVisual::Columns)
+            }
+            (KeyCode::Char('o'), KeyModifiers::NONE) => |g| g.other_corner(),
+            (KeyCode::Esc, _) => |g| g.leave_visual(),
+            _ => return,
+        };
+        if self.shows_text() {
+            // The visual keys are the grid's, like its other actions;
+            // `Esc` has no visual mode to leave there.
+            if k.code != KeyCode::Esc {
+                self.say_grid_only();
+            }
             return;
         }
         let Some(t) = self.tabs.active_mut().results.active_mut() else {
@@ -733,18 +752,7 @@ impl App {
         if t.rs.columns().is_empty() || t.rs.error.is_some() {
             return;
         }
-        let mods = k.modifiers - KeyModifiers::SHIFT;
-        let g = &mut t.grid;
-        match (k.code, mods) {
-            (KeyCode::Char('v'), KeyModifiers::NONE) => g.toggle_visual(GridVisual::Cells),
-            (KeyCode::Char('V'), KeyModifiers::NONE) => g.toggle_visual(GridVisual::Rows),
-            (KeyCode::Char('v' | 'V'), KeyModifiers::CONTROL) => {
-                g.toggle_visual(GridVisual::Columns);
-            }
-            (KeyCode::Char('o'), KeyModifiers::NONE) => g.other_corner(),
-            (KeyCode::Esc, _) => g.leave_visual(),
-            _ => {}
-        }
+        edit(&mut t.grid);
     }
 
     /// Result: shows the previous result tab.

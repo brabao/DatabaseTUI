@@ -648,7 +648,8 @@ impl App {
 
     /// Result: shows the result tab shown as text, or as the grid again
     /// (nothing on a plan, which has its own text). MongoDB rows read as
-    /// documents, the others as the JSON export's objects.
+    /// documents, the others as the JSON export's objects. Showing the
+    /// text ends the grid's visual mode.
     pub(super) fn toggle_result_text(&mut self) {
         let flavor = match self.active_language() {
             Language::MongoShell => TextFlavor::Documents,
@@ -666,6 +667,8 @@ impl App {
                 if let Some(s) = t.search.as_mut() {
                     s.editing = false;
                 }
+                // The text has no cells to select: a visual selection ends.
+                t.grid.leave_visual();
                 Some(TextView::new(flavor))
             }
         };
@@ -686,12 +689,18 @@ impl App {
         if !GRID_ONLY.contains(&a) || !self.shows_text() {
             return false;
         }
+        self.say_grid_only();
+        true
+    }
+
+    /// Says that what was asked works in the grid, and which key goes back
+    /// to it.
+    pub(super) fn say_grid_only(&mut self) {
         let key = self.bindings.key_hint(Action::ResultText);
         self.set_status(
             trf(Msg::ResultTextGridOnly, &[("key", &key)]),
             MessageLevel::Warning,
         );
-        true
     }
 
     /// Result, text view: copies the whole text.

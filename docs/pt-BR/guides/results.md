@@ -19,7 +19,9 @@ entre a grade e uma visão de texto: o que o statement imprimiu e depois cada li
 carregada como JSON indentado (documentos do MongoDB em Extended JSON relaxado). Para um
 statement que falhou, a visão de texto mostra o que ele imprimiu, seguido do erro. Rolar
 além do fim carrega mais linhas, como na grade, e `y` copia o texto inteiro; `t` de novo
-volta para a grade. Um statement do MongoDB que só imprime já abre em texto.
+volta para a grade. Um statement do MongoDB que só imprime já abre em texto. As ações
+próprias da grade (busca, seleção, Copiar como, Ver valor, os modos visuais do vim) só
+dizem qual tecla volta para a grade, e mostrar o texto encerra um modo visual.
 
 ## Totais da seleção
 
