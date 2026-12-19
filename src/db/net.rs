@@ -918,6 +918,7 @@ mod tests {
             via: None,
             read_only: false,
             agent: false,
+            mongo: crate::config::settings::MongoSettings::default(),
         };
         let driver = fake_driver(&target.config).unwrap();
         let lease = crate::ssh::tunnel::paths_only_lease(std::path::Path::new("/nowhere"), 5432);

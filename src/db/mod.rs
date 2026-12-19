@@ -22,6 +22,7 @@ use async_trait::async_trait;
 use futures_util::future::BoxFuture;
 
 use crate::config::connections::{ConnectionConfig, ConnectionParams, PasswordMode};
+use crate::config::settings::MongoSettings;
 use crate::plan::RawPlan;
 use crate::secrets::{Secret, Secrets};
 use crate::ssh::prompt::DenyPrompter;
@@ -207,6 +208,8 @@ pub struct ConnectTarget {
     /// server also checks by preparing it first (a prepared statement
     /// holds exactly one).
     pub agent: bool,
+    /// The `[mongodb]` settings (the MongoDB driver's engine limits).
+    pub mongo: MongoSettings,
 }
 
 impl ConnectTarget {
@@ -225,6 +228,7 @@ impl ConnectTarget {
             via: self.via.clone(),
             read_only: self.read_only,
             agent: self.agent,
+            mongo: self.mongo,
         }
     }
 }
@@ -254,6 +258,9 @@ pub struct ConnectContext {
     /// open ([`Tunnels::lease_existing`]): it never starts one, so it never
     /// asks an SSH question.
     pub interactive: bool,
+    /// The `[mongodb]` settings, handed to MongoDB sessions through
+    /// [`ConnectTarget::mongo`]; headless callers use the defaults.
+    pub mongo: MongoSettings,
 }
 
 impl ConnectContext {
@@ -267,6 +274,7 @@ impl ConnectContext {
             prompter: Arc::new(DenyPrompter),
             progress: None,
             interactive: true,
+            mongo: MongoSettings::default(),
         }
     }
 }
@@ -598,6 +606,7 @@ async fn connect_with(
         via: via.clone(),
         read_only: access.read_only,
         agent: access.agent || access.read_only,
+        mongo: ctx.mongo,
     };
     let connected = tokio::time::timeout(timeout, driver.connect(&target))
         .await
@@ -703,6 +712,7 @@ mod tests {
             via: None,
             read_only: false,
             agent: true,
+            mongo: MongoSettings::default(),
         };
         let d = t.duplicate();
         assert!(d.agent);

@@ -5,7 +5,7 @@
 mod common;
 
 use common::docs::{headings, read, repo};
-use databasetui::config::settings::{AiSettings, Settings};
+use databasetui::config::settings::{AiSettings, MongoSettings, Settings};
 use databasetui::ui::theme::{ColorMode, Theme};
 
 /// `(section, key)` pairs; the section is `""` for the top level.
@@ -178,6 +178,17 @@ fn complete_example_is_valid() {
         let (ai, ai_warnings) = AiSettings::from_toml(value_of(&text).get("ai"));
         assert_eq!(ai_warnings, Vec::<String>::new(), "{lang}: [ai] warnings");
         assert_ne!(ai, AiSettings::default(), "{lang}: [ai] is the defaults");
+        let (mongo, mongo_warnings) = MongoSettings::from_toml(value_of(&text).get("mongodb"));
+        assert_eq!(
+            mongo_warnings,
+            Vec::<String>::new(),
+            "{lang}: [mongodb] warnings"
+        );
+        assert_ne!(
+            mongo,
+            MongoSettings::default(),
+            "{lang}: [mongodb] is the defaults"
+        );
         let warnings = Theme::resolve(settings.theme.as_ref(), ColorMode::TrueColor).1;
         assert!(warnings.is_empty(), "{lang}: theme warnings: {warnings:?}");
 

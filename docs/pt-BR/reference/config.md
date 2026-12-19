@@ -84,6 +84,16 @@ inválido gera um aviso e fica no padrão.
 |---|---|---|---|---|
 | `inside_statement` | string | `"ask"` | `"ask"`, `"smallest"`, `"largest"` | `ask` pergunta qual parte executar; `smallest` executa a parte mais interna; `largest` executa o statement inteiro, como antes, e desliga o recurso |
 
+## `[mongodb]`
+
+Conexões MongoDB. Um valor inválido gera um aviso e fica o padrão.
+
+| Chave | Tipo | Padrão | Valores | Significado |
+|---|---|---|---|---|
+| `sample_size` | inteiro | `100` | 1 a 10000 | Documentos amostrados de cada coleção para inferir os campos na árvore de Databases |
+| `memory_limit_mb` | inteiro | `256` | 16 a 4096 | Memória que o JavaScript de uma aba pode usar, em MB; passando dela o statement falha e a aba continua |
+| `stack_limit_kb` | inteiro | `1024` | 512 a 4096 | Pilha que o JavaScript de uma aba pode usar, em KB (recursão profunda falha passando dela) |
+
 ## `[theme]`
 
 Escolhe uma paleta embutida e pode trocar cores individuais; veja [Tema](../customization/theme.md)
@@ -205,6 +215,11 @@ sqlite = ["${}", ":name", "?"]
 
 [execution]
 inside_statement = "ask"
+
+[mongodb]
+sample_size = 200
+memory_limit_mb = 512
+stack_limit_kb = 2048
 
 [theme]
 name = "dark"

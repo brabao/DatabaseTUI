@@ -270,6 +270,67 @@ impl ExecutionSettings {
     }
 }
 
+/// The `[mongodb]` table, read leniently by [`MongoSettings::from_toml`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MongoSettings {
+    /// Documents sampled per collection to infer its fields (1 to 10 000).
+    pub sample_size: u32,
+    /// The JavaScript engine's heap limit per tab, in MiB (16 to 4096).
+    pub memory_limit_mb: u32,
+    /// The JavaScript engine's stack limit, in KiB (512 to 4096).
+    pub stack_limit_kb: u32,
+}
+
+/// `[mongodb] sample_size`.
+const MONGO_SAMPLE_SIZE: std::ops::RangeInclusive<u64> = 1..=10_000;
+/// `[mongodb] memory_limit_mb`.
+const MONGO_MEMORY_LIMIT_MB: std::ops::RangeInclusive<u64> = 16..=4096;
+/// `[mongodb] stack_limit_kb`.
+const MONGO_STACK_LIMIT_KB: std::ops::RangeInclusive<u64> = 512..=4096;
+
+impl Default for MongoSettings {
+    fn default() -> Self {
+        MongoSettings {
+            sample_size: 100,
+            memory_limit_mb: 256,
+            stack_limit_kb: 1024,
+        }
+    }
+}
+
+impl MongoSettings {
+    /// Reads the `[mongodb]` table (`None` when absent), with a warning for each value it
+    /// ignores; unknown keys are ignored, as in `[execution]`.
+    pub fn from_toml(value: Option<&toml::Value>) -> (MongoSettings, Vec<String>) {
+        let mut mongo = MongoSettings::default();
+        let mut warnings = Vec::new();
+        let Some(value) = value else {
+            return (mongo, warnings);
+        };
+        let Some(table) = value.as_table() else {
+            warnings.push(ai_invalid("mongodb", value));
+            return (mongo, warnings);
+        };
+        let mut read = |key: &str, range: &std::ops::RangeInclusive<u64>, slot: &mut u32| {
+            if let Some(n) = ranged_int(table, "mongodb", key, range, &mut warnings) {
+                *slot = n as u32;
+            }
+        };
+        read("sample_size", &MONGO_SAMPLE_SIZE, &mut mongo.sample_size);
+        read(
+            "memory_limit_mb",
+            &MONGO_MEMORY_LIMIT_MB,
+            &mut mongo.memory_limit_mb,
+        );
+        read(
+            "stack_limit_kb",
+            &MONGO_STACK_LIMIT_KB,
+            &mut mongo.stack_limit_kb,
+        );
+        (mongo, warnings)
+    }
+}
+
 /// How much reasoning effort the model spends (`effort` of a provider).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -433,12 +494,25 @@ impl AiSettings {
             Some(toml::Value::Table(agent)) => {
                 let d = AgentSettings::default();
                 ai.agent = AgentSettings {
-                    max_rows: ranged_int(agent, "max_rows", &AI_MAX_ROWS, &mut warnings)
-                        .map_or(d.max_rows, |v| v as usize),
-                    max_steps: ranged_int(agent, "max_steps", &AI_MAX_STEPS, &mut warnings)
-                        .map_or(d.max_steps, |v| v as usize),
+                    max_rows: ranged_int(
+                        agent,
+                        "ai.agent",
+                        "max_rows",
+                        &AI_MAX_ROWS,
+                        &mut warnings,
+                    )
+                    .map_or(d.max_rows, |v| v as usize),
+                    max_steps: ranged_int(
+                        agent,
+                        "ai.agent",
+                        "max_steps",
+                        &AI_MAX_STEPS,
+                        &mut warnings,
+                    )
+                    .map_or(d.max_steps, |v| v as usize),
                     query_timeout: ranged_int(
                         agent,
+                        "ai.agent",
                         "query_timeout",
                         &AI_QUERY_TIMEOUT_SECS,
                         &mut warnings,
@@ -463,10 +537,11 @@ fn ai_invalid(key: &str, value: &toml::Value) -> String {
     trf(Msg::AiSettingInvalid, &[("key", &key), ("value", &value)])
 }
 
-/// Reads `[ai.agent] <key>` as an integer within `range`; a bad value adds a
+/// Reads `[<section>] <key>` as an integer within `range`; a bad value adds a
 /// warning and gives `None` (the default).
 fn ranged_int(
     table: &toml::Table,
+    section: &str,
     key: &str,
     range: &std::ops::RangeInclusive<u64>,
     warnings: &mut Vec<String>,
@@ -475,7 +550,7 @@ fn ranged_int(
     match value.as_integer().and_then(|n| u64::try_from(n).ok()) {
         Some(n) if range.contains(&n) => Some(n),
         _ => {
-            warnings.push(ai_invalid(&format!("ai.agent.{key}"), value));
+            warnings.push(ai_invalid(&format!("{section}.{key}"), value));
             None
         }
     }
@@ -560,6 +635,9 @@ pub struct Settings {
     /// [`ExecutionSettings::from_toml`].
     #[serde(skip)]
     pub execution: ExecutionSettings,
+    /// `[mongodb]`, read leniently by [`MongoSettings::from_toml`].
+    #[serde(skip)]
+    pub mongodb: MongoSettings,
     /// The raw `[theme]` value, validated field by field by
     /// [`crate::ui::theme::Theme::resolve`] so a bad color never discards
     /// the rest of the file. `None` when the section is absent.
@@ -596,6 +674,7 @@ impl Default for Settings {
             format: FormatSettings::default(),
             parameters: ParameterSettings::default(),
             execution: ExecutionSettings::default(),
+            mongodb: MongoSettings::default(),
             theme: None,
             color_mode: ColorMode::default(),
             keys: KeySettings::default(),
@@ -641,6 +720,9 @@ impl Settings {
                 let (execution, more) = ExecutionSettings::from_toml(raw.get("execution"));
                 settings.execution = execution;
                 warnings.extend(more);
+                let (mongodb, more) = MongoSettings::from_toml(raw.get("mongodb"));
+                settings.mongodb = mongodb;
+                warnings.extend(more);
                 Ok((settings, warnings))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -671,6 +753,56 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mongodb_is_lenient() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let load = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            Settings::load(&path)
+        };
+        let (s, warn) = load("language = \"en\"\n");
+        assert_eq!((s.mongodb, warn), (MongoSettings::default(), None));
+        assert_eq!(
+            MongoSettings::default(),
+            MongoSettings {
+                sample_size: 100,
+                memory_limit_mb: 256,
+                stack_limit_kb: 1024
+            }
+        );
+        let (s, warn) =
+            load("[mongodb]\nsample_size = 500\nmemory_limit_mb = 64\nstack_limit_kb = 512\n");
+        assert_eq!(
+            s.mongodb,
+            MongoSettings {
+                sample_size: 500,
+                memory_limit_mb: 64,
+                stack_limit_kb: 512
+            }
+        );
+        assert_eq!(warn, None);
+        for bad in [
+            "sample_size = 0",
+            "sample_size = 10001",
+            "memory_limit_mb = 8",
+            "stack_limit_kb = 256",
+            "stack_limit_kb = \"big\"",
+        ] {
+            let (s, warn) = load(&format!("language = \"en\"\n[mongodb]\n{bad}\n"));
+            assert_eq!(s.mongodb, MongoSettings::default(), "{bad}");
+            assert_eq!(
+                s.language.as_deref(),
+                Some("en"),
+                "the rest of the file stays"
+            );
+            let key = format!("mongodb.{}", bad.split(' ').next().unwrap());
+            assert!(warn.unwrap().contains(&key), "{bad}");
+        }
+        let (_, warn) = load("mongodb = 1\n");
+        assert!(warn.unwrap().contains("mongodb"));
+    }
 
     #[test]
     fn execution_is_lenient() {

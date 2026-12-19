@@ -24,7 +24,8 @@
 //! an error's position (the first `eval_script` frame of its stack) is always in the
 //! statement.
 //!
-//! **Limits.** [`MEMORY_LIMIT`] of heap and [`STACK_LIMIT`] of QuickJS stack per engine; an
+//! **Limits.** The configured [`EngineLimits`] (by default [`MEMORY_LIMIT`] of heap and
+//! [`STACK_LIMIT`] of QuickJS stack) per engine; an
 //! out-of-memory or a stack overflow is an error of the statement and the context stays
 //! usable. Statements are evaluated in sloppy mode, as in mongosh. Every statement runs
 //! under a generation number: the [`Interrupter`] holds the highest interrupted generation,
@@ -68,6 +69,7 @@ use tokio::sync::{oneshot, watch};
 
 use self::convert::{construct, to_bson, ConvertError, Limits};
 use self::shell::{point_db, shell_name, Cursors};
+use crate::config::settings::MongoSettings;
 use crate::db::mongo::backend::{CursorRequest, DocStream, MongoBackend};
 use crate::db::mongo::barrier::Policy;
 use crate::db::mongo::convert::relaxed_json;
@@ -75,16 +77,43 @@ use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
 use crate::mongo::{rewrite_declarations, Rewritten};
 
-/// The engine's heap limit (plan decision 14).
+/// The default heap limit (plan decision 14); `[mongodb] memory_limit_mb` overrides it.
 pub const MEMORY_LIMIT: usize = 256 << 20;
-/// The QuickJS stack limit (plan decision 14).
+/// The default QuickJS stack limit (plan decision 14); `[mongodb] stack_limit_kb` overrides it.
 pub const STACK_LIMIT: usize = 1 << 20;
 /// The most bytes of `print` output kept per statement (plan decision 13).
 pub const LOG_LIMIT: usize = 1 << 20;
 
-/// The stack of the engine thread: room for [`STACK_LIMIT`] of JavaScript plus the
-/// recursion of the bounded conversions.
-const THREAD_STACK: usize = 8 << 20;
+/// What the engine thread's stack has beyond the JavaScript stack limit: room for the
+/// recursion of the bounded conversions (8 MiB in all at the default limit).
+const THREAD_STACK_EXTRA: usize = 7 << 20;
+
+/// The limits of one engine (plan decision 8 of stage 2b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineLimits {
+    /// Heap limit in bytes.
+    pub memory: usize,
+    /// QuickJS stack limit in bytes.
+    pub stack: usize,
+}
+
+impl Default for EngineLimits {
+    fn default() -> Self {
+        EngineLimits {
+            memory: MEMORY_LIMIT,
+            stack: STACK_LIMIT,
+        }
+    }
+}
+
+impl From<&MongoSettings> for EngineLimits {
+    fn from(s: &MongoSettings) -> Self {
+        EngineLimits {
+            memory: (s.memory_limit_mb as usize) << 20,
+            stack: (s.stack_limit_kb as usize) << 10,
+        }
+    }
+}
 
 /// The shell prelude: a function expression called once with the host object.
 const PRELUDE: &str = include_str!("prelude.js");
@@ -103,6 +132,8 @@ pub struct EngineConfig {
     pub runtime: Handle,
     /// The session's interrupter; the engine checks it, cancel handles hold clones.
     pub interrupter: Interrupter,
+    /// The heap and stack limits.
+    pub limits: EngineLimits,
 }
 
 /// The statement's final value (plan decision 23).
@@ -218,14 +249,15 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Starts the engine thread (8 MiB stack) with a fresh runtime and context.
+    /// Starts the engine thread (its stack is the configured stack limit plus 7 MiB) with a fresh runtime and context.
     pub fn start(cfg: EngineConfig) -> Result<Engine, DbError> {
         let interrupter = cfg.interrupter.clone();
+        let thread_stack = cfg.limits.stack + THREAD_STACK_EXTRA;
         let (requests, rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("dbtui-js".into())
-            .stack_size(THREAD_STACK)
+            .stack_size(thread_stack)
             .spawn(move || match Worker::new(cfg) {
                 Ok(worker) => {
                     let _ = ready_tx.send(Ok(()));
@@ -355,6 +387,8 @@ struct Shared {
     /// Cursors closed while an error was kept: dropped (closed on the server) once the
     /// statement is over, so that no I/O follows a refusal.
     closing: RefCell<Vec<shell::Cursor>>,
+    /// The heap limit, for [`Shared::unclamp`] and the out-of-memory message.
+    memory: usize,
 }
 
 impl Shared {
@@ -374,6 +408,7 @@ impl Shared {
             stops: Cell::new(0),
             clamped: Cell::new(None),
             closing: RefCell::default(),
+            memory: cfg.limits.memory,
         }
     }
 
@@ -429,12 +464,17 @@ impl Shared {
         }
     }
 
+    /// The heap limit as QuickJS takes it.
+    fn memory_limit(&self) -> qjs::size_t {
+        qjs::size_t::try_from(self.memory).unwrap_or(qjs::size_t::MAX)
+    }
+
     /// Puts back the heap limit [`Shared::clamp`] lowered (the garbage collection stays
     /// off until [`Shared::unclamp`]).
     fn lift(&self) {
         if self.clamped.get().is_some() {
             // SAFETY: as in `clamp`.
-            unsafe { qjs::JS_SetMemoryLimit(self.rt.get(), memory_limit()) };
+            unsafe { qjs::JS_SetMemoryLimit(self.rt.get(), self.memory_limit()) };
         }
     }
 
@@ -443,7 +483,7 @@ impl Shared {
         if let Some(threshold) = self.clamped.take() {
             // SAFETY: as in `clamp`.
             unsafe {
-                qjs::JS_SetMemoryLimit(self.rt.get(), memory_limit());
+                qjs::JS_SetMemoryLimit(self.rt.get(), self.memory_limit());
                 qjs::JS_SetGCThreshold(self.rt.get(), threshold);
             }
             ctx.run_gc();
@@ -560,8 +600,8 @@ impl Worker {
         let shared = Rc::new(Shared::new(&cfg));
         let failed = |e: rquickjs::Error| engine_lost(&format!("cannot start the engine: {e}"));
         let runtime = Runtime::new().map_err(failed)?;
-        runtime.set_memory_limit(MEMORY_LIMIT);
-        runtime.set_max_stack_size(STACK_LIMIT);
+        runtime.set_memory_limit(cfg.limits.memory);
+        runtime.set_max_stack_size(cfg.limits.stack);
         let watch = shared.clone();
         runtime.set_interrupt_handler(Some(Box::new(move || watch.should_stop())));
         let context = Context::full(&runtime).map_err(failed)?;
@@ -684,7 +724,7 @@ impl Worker {
         let Some(value) = exception else {
             return match err {
                 rquickjs::Error::WouldBlock => query(tr(Msg::MongoPromisePending).into(), None),
-                rquickjs::Error::Allocation => out_of_memory(ctx),
+                rquickjs::Error::Allocation => out_of_memory(ctx, self.shared.memory),
                 other => query(other.to_string(), None),
             };
         };
@@ -697,7 +737,7 @@ impl Worker {
         };
         let message = ex.message().unwrap_or_default();
         if value.is_uncatchable_error() && message == "out of memory" {
-            return out_of_memory(ctx);
+            return out_of_memory(ctx, self.shared.memory);
         }
         let name = ex
             .get::<_, Coerced<String>>("name")
@@ -806,21 +846,16 @@ fn install<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, database: &str) -> rquickjs
     point_db(ctx, database)
 }
 
-/// [`MEMORY_LIMIT`] as QuickJS takes it.
-fn memory_limit() -> qjs::size_t {
-    qjs::size_t::try_from(MEMORY_LIMIT).unwrap_or(qjs::size_t::MAX)
-}
-
 /// Runs every queued job, whatever each one throws.
 fn drain_jobs(ctx: &Ctx<'_>) {
     while ctx.drain_jobs().is_err() {}
 }
 
 /// The out-of-memory error; collects the garbage the statement left.
-fn out_of_memory(ctx: &Ctx<'_>) -> DbError {
+fn out_of_memory(ctx: &Ctx<'_>, memory: usize) -> DbError {
     ctx.run_gc();
     DbError::Query {
-        message: trf(Msg::MongoOutOfMemory, &[("mb", &(MEMORY_LIMIT >> 20))]),
+        message: trf(Msg::MongoOutOfMemory, &[("mb", &(memory >> 20))]),
         position: None,
     }
 }
@@ -874,7 +909,13 @@ mod test_support {
     use crate::db::testing::{fake_docs_backend, register_fake_docs, FakeDocs};
 
     /// The configuration of an engine on the fake document server at `host`.
-    fn config(host: &str, policy: Policy, database: &str, runtime: Handle) -> EngineConfig {
+    fn config(
+        host: &str,
+        policy: Policy,
+        database: &str,
+        runtime: Handle,
+        limits: EngineLimits,
+    ) -> EngineConfig {
         EngineConfig {
             backend: fake_docs_backend(host).unwrap(),
             policy,
@@ -882,6 +923,7 @@ mod test_support {
             tag: "t".into(),
             runtime,
             interrupter: Interrupter::new(),
+            limits,
         }
     }
 
@@ -898,7 +940,17 @@ mod test_support {
     }
 
     fn start(host: &str, policy: Policy, database: &str) -> Engine {
-        Engine::start(config(host, policy, database, Handle::current())).unwrap()
+        start_with(host, policy, database, EngineLimits::default())
+    }
+
+    fn start_with(host: &str, policy: Policy, database: &str, limits: EngineLimits) -> Engine {
+        Engine::start(config(host, policy, database, Handle::current(), limits)).unwrap()
+    }
+
+    /// Like [`engine`] (a read-only engine on `test`), with `limits`.
+    pub(super) fn engine_with_limits(host: &str, limits: EngineLimits) -> Engine {
+        register_fake_docs(FakeDocs::new(host));
+        start_with(host, Policy::ReadOnly, "test", limits)
     }
 
     /// Runs `f` in a fresh context with the host object and the prelude, on this thread
@@ -909,7 +961,13 @@ mod test_support {
         let tokio = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let cfg = config(HOST, Policy::ReadOnly, "test", tokio.handle().clone());
+        let cfg = config(
+            HOST,
+            Policy::ReadOnly,
+            "test",
+            tokio.handle().clone(),
+            EngineLimits::default(),
+        );
         let rt = Runtime::new().unwrap();
         let ctx = Context::full(&rt).unwrap();
         let shared = Rc::new(Shared::new(&cfg));
@@ -1596,7 +1654,7 @@ mod bson_tests {
 mod shell_tests {
     use bson::doc;
 
-    use super::test_support::{engine_on, scalar};
+    use super::test_support::{engine_on, engine_with_limits, scalar};
     use super::*;
     use crate::db::mongo::barrier::OpClass;
     use crate::db::testing::{register_fake_docs, FakeDocs, FakeDocsServer};
@@ -2340,5 +2398,55 @@ mod shell_tests {
             e.set_database("outro").await,
             Err(DbError::Query { .. })
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn limits_come_from_the_config() {
+        // An engine with a 16 MiB heap: a 32 MiB string is an error naming 16 MB.
+        let e = engine_with_limits(
+            "fake://engine-limits",
+            EngineLimits {
+                memory: 16 << 20,
+                stack: STACK_LIMIT,
+            },
+        );
+        let err = e
+            .eval("'x'.repeat(32 << 20).length", 1)
+            .await
+            .result
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("16"), "{err}");
+        assert!(
+            e.eval("1 + 1", 2).await.result.is_ok(),
+            "the context stays usable"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deep_values_convert_at_the_smallest_stack() {
+        // Nearly `MAX_DEPTH` levels converted to BSON, as the final value and through
+        // `print`, at the smallest `stack_limit_kb` (decision 8): no stack overflow error.
+        let e = engine_with_limits(
+            "fake://engine-small-stack",
+            EngineLimits {
+                memory: MEMORY_LIMIT,
+                stack: 512 << 10,
+            },
+        );
+        let depth = crate::db::mongo::convert::MAX_DEPTH - 1;
+        let js = format!("let v = 1; for (let i = 0; i < {depth}; i++) v = {{v}}; v");
+        let r = e.eval(&js, 1).await.result;
+        assert!(r.is_ok(), "{:?}", r.err());
+        let r = e.eval(&format!("{js}; print(v)"), 2).await.result;
+        assert!(r.is_ok(), "{:?}", r.err());
+        // A recursion too deep for the stack is still an error, not a crash.
+        let err = e
+            .eval("(function f(n) { return f(n + 1) })(0)", 3)
+            .await
+            .result
+            .err()
+            .unwrap();
+        assert!(matches!(err, DbError::Query { .. }), "{err:?}");
     }
 }

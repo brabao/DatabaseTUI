@@ -1866,6 +1866,7 @@ mod tests {
             via: None,
             read_only: false,
             agent: false,
+            mongo: crate::config::settings::MongoSettings::default(),
         }
     }
 

@@ -50,7 +50,8 @@ use super::backend::{DocStream, MongoBackend};
 use super::barrier::Policy;
 use super::convert::{scalar_rows, Shape};
 use super::engine::{
-    op_comment, CursorSource, Engine, EngineConfig, Evaluated, Final, Interrupter, PendingCursor,
+    op_comment, CursorSource, Engine, EngineConfig, EngineLimits, Evaluated, Final, Interrupter,
+    PendingCursor,
 };
 use crate::config::connections::ConnectionParams;
 use crate::db::types::{
@@ -96,6 +97,8 @@ pub struct MongoSession {
     engine: Option<Engine>,
     /// The engine was given up: the next statement says the context is gone.
     context_lost: bool,
+    /// The JavaScript engine's heap and stack limits (`[mongodb]`).
+    limits: EngineLimits,
 }
 
 impl MongoSession {
@@ -131,6 +134,7 @@ impl MongoSession {
             interrupter: Arc::default(),
             engine: None,
             context_lost: false,
+            limits: EngineLimits::from(&target.mongo),
         }
     }
 
@@ -270,6 +274,7 @@ impl MongoSession {
                     tag: self.tag.clone(),
                     runtime: Handle::current(),
                     interrupter: self.interrupter(),
+                    limits: self.limits,
                 };
                 // `Engine::start` waits for the thread to have the prelude ready.
                 tokio::task::spawn_blocking(move || Engine::start(cfg))
@@ -715,6 +720,24 @@ mod tests {
         });
         let res = s.execute(js, tx).await;
         (collect.await.unwrap(), res)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_session_takes_the_engine_limits_from_the_target() {
+        register_fake_docs(FakeDocs::new("fake://sess-limits"));
+        let mut ctx = ctx();
+        ctx.mongo.memory_limit_mb = 16;
+        let mut s = open_session(
+            &config("fake://sess-limits"),
+            None,
+            &ctx,
+            Duration::from_secs(10),
+            false,
+        )
+        .await
+        .unwrap();
+        let (_, res) = run(&mut s, "'x'.repeat(32 << 20).length").await;
+        assert!(res.unwrap_err().to_string().contains("16"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

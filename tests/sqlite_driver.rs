@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use databasetui::config::connections::{ConnectionConfig, ConnectionParams, TxDefault};
+use databasetui::config::settings::MongoSettings;
 use databasetui::db::types::*;
 use databasetui::db::{
     driver_for, open_session, CancelHandle, ConnectContext, ConnectTarget, DbError, Session,
@@ -43,6 +44,7 @@ async fn open_as(path: PathBuf, read_only: bool) -> Result<Box<dyn Session>, DbE
         via: None,
         read_only,
         agent: read_only,
+        mongo: MongoSettings::default(),
     };
     driver_for(DriverKind::Sqlite)
         .unwrap()
