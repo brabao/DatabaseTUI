@@ -337,3 +337,40 @@ fn text_view_snapshot() {
     insta::assert_snapshot!("text_view_80x24", screen);
     rerun_in_english(ENGLISH_RUN, "text_view_snapshot");
 }
+
+#[test]
+fn each_statement_of_a_mongo_run_gets_its_mark_on_its_line() {
+    use databasetui::editor::RunMark;
+    let mut t = app_on("mongo-flow-run-marks", vec![doc! {"_id": 1}]);
+    // Four statements as the shell splits them: a multi-line call, two on
+    // one line (one mark, the worst), then one that throws.
+    t.type_str("db.c.find({\n  _id: 1\n})\n\n  print(1); db.c.countDocuments()\nthrow 1");
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::F(5));
+    t.pump_until("the run", TIMEOUT, |a| a.tabs().active().running.is_none());
+    assert_eq!(
+        t.app.tabs().active().gutter_marks(),
+        vec![(0, RunMark::Ok), (4, RunMark::Ok), (5, RunMark::Error)]
+    );
+    let s = t.screen();
+    assert!(s.contains("1✓ db.c.find({"), "{s}");
+    assert!(s.contains("5✓   print(1);"), "{s}");
+    assert!(s.contains("6✗ throw 1"), "{s}");
+    // A cancelled statement: the spinner while it runs, then its own mark,
+    // on the line it starts on (the cursor's statement).
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::Delete);
+    t.type_str("db.c.find()\n\nwhile (true) {}");
+    t.plain(KeyCode::F(5));
+    t.pump_until("running", TIMEOUT, |a| {
+        a.tabs().active().gutter_marks() == vec![(2, RunMark::Running)]
+    });
+    t.plain(KeyCode::F(9));
+    t.pump_until("cancelled", TIMEOUT, |a| {
+        a.tabs().active().running.is_none()
+    });
+    assert_eq!(
+        t.app.tabs().active().gutter_marks(),
+        vec![(2, RunMark::Cancelled)]
+    );
+}
