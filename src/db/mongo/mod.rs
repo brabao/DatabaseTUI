@@ -54,16 +54,11 @@ impl Driver for MongoDriver {
     }
 
     async fn connect(&self, target: &ConnectTarget) -> Result<Box<dyn Session>, DbError> {
-        let (backend, front): (Arc<dyn MongoBackend>, _) = match &self.backend {
-            Some(backend) => (backend.clone(), None),
-            None => {
-                let (backend, front) = connect::open(target).await?;
-                (Arc::new(backend), front)
-            }
+        let backend: Arc<dyn MongoBackend> = match &self.backend {
+            Some(backend) => backend.clone(),
+            None => Arc::new(connect::open(target).await?),
         };
         let version = backend.server_version().await?;
-        Ok(Box::new(
-            MongoSession::new(backend, target, version).with_front(front),
-        ))
+        Ok(Box::new(MongoSession::new(backend, target, version)))
     }
 }

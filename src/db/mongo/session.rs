@@ -30,9 +30,11 @@
 //! the engine has not answered three seconds after a cancel, the session answers
 //! [`DbError::Cancelled`] and gives the engine up: its thread keeps running, detached, until
 //! the script ends by itself, which it may never do (a core stays busy until the app
-//! exits). The next statement starts a fresh engine, with a fresh interrupter (an engine's
-//! interrupter is spent once the engine is dropped) and the database the session is on, and
-//! says first that the variables of earlier statements are gone.
+//! exits). Its clone of the backend keeps the backend's SOCKS5 front, and so an SSH tunnel,
+//! open for as long (plan decision 18). The next statement starts a fresh engine, with a
+//! fresh interrupter (an engine's interrupter is spent once the engine is dropped) and the
+//! database the session is on, and says first that the variables of earlier statements are
+//! gone.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -59,7 +61,6 @@ use crate::db::{CancelHandle, ConnectTarget, DbError, Session};
 use crate::i18n::{tr, trf, Msg};
 use crate::mongo::{parse, ShellCommand};
 use crate::plan::RawPlan;
-use crate::ssh::tunnel::socks::SocksFront;
 
 /// The most documents (or values) in one batch sent to the worker.
 const BATCH: usize = 100;
@@ -95,9 +96,6 @@ pub struct MongoSession {
     engine: Option<Engine>,
     /// The engine was given up: the next statement says the context is gone.
     context_lost: bool,
-    /// The SOCKS5 front the client reaches the server through over an SSH tunnel; it
-    /// stops (closing those connections) when the session is dropped.
-    _front: Option<SocksFront>,
 }
 
 impl MongoSession {
@@ -133,15 +131,7 @@ impl MongoSession {
             interrupter: Arc::default(),
             engine: None,
             context_lost: false,
-            _front: None,
         }
-    }
-
-    /// The session keeping `front`, the SOCKS5 front its client goes through, open for as
-    /// long as it lives.
-    pub(crate) fn with_front(mut self, front: Option<SocksFront>) -> MongoSession {
-        self._front = front;
-        self
     }
 
     /// The interrupter cancels go to now.

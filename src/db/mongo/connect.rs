@@ -39,11 +39,9 @@ const DRIVER_LIMIT_MARGIN: Duration = Duration::from_secs(1);
 const DEFAULT_AUTH_SOURCE: &str = "admin";
 
 /// Connects to `target` with the official driver: the CA bundle for verified TLS, the
-/// SOCKS5 front through an SSH tunnel, the options, then the client. The front, when there
-/// is one, must live as long as the session.
-pub(crate) async fn open(
-    target: &ConnectTarget,
-) -> Result<(DriverBackend, Option<SocksFront>), DbError> {
+/// SOCKS5 front through an SSH tunnel, the options, then the client. The backend owns the
+/// front, when there is one, so it stays open while any clone of the backend lives.
+pub(crate) async fn open(target: &ConnectTarget) -> Result<DriverBackend, DbError> {
     let net = Network::of(target)?;
     let ca_file = match effective_tls(net.tls, &net.mongo) {
         TlsChoice::Full => {
@@ -69,8 +67,7 @@ pub(crate) async fn open(
         None => None,
     };
     let opts = client_options(target, front.as_ref(), ca_file).await?;
-    let backend = DriverBackend::connect(opts).await?;
-    Ok((backend, front))
+    DriverBackend::connect(opts, front).await
 }
 
 /// The fields of a network connection the driver needs.
@@ -334,11 +331,13 @@ mod tests {
     use crate::config::connections::{
         ConnectionConfig, ConnectionParams, MongoParams, PasswordMode, TlsMode, TxDefault,
     };
+    use crate::db::mongo::backend::MongoBackend;
     use crate::db::types::DriverKind;
     use crate::i18n::{tr, Msg};
     use crate::secrets::Secret;
     use crate::ssh::tunnel::paths_only_lease;
     use mongodb::options::{AuthMechanism, ServerAddress, Tls};
+    use std::sync::Arc;
 
     /// A connection to `db:27017`, database `loja`.
     fn target(user: &str, tls: TlsMode, mongo: MongoParams) -> ConnectTarget {
@@ -497,6 +496,31 @@ mod tests {
         assert_eq!(credential_source(None, None, Some("loja")), "loja");
         assert_eq!(credential_source(Some(""), None, None), "admin");
         assert_eq!(credential_source(None, None, None), "admin");
+    }
+
+    #[tokio::test]
+    async fn the_backend_owns_the_front() {
+        let dir = tempfile::tempdir().unwrap();
+        let lease = paths_only_lease(dir.path(), 27017);
+        let front = SocksFront::start(lease, "db", 27017).await.unwrap();
+        let addr = front.addr();
+        let opts = ClientOptions::parse("mongodb://db:27017").await.unwrap();
+        let backend: Arc<dyn MongoBackend> = Arc::new(DriverBackend::offline(opts, Some(front)));
+        let clone = backend.clone(); // as an engine or a cancel handle holds it
+        drop(backend);
+        assert!(
+            tokio::net::TcpStream::connect(addr).await.is_ok(),
+            "open while a clone lives"
+        );
+        drop(clone);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while tokio::net::TcpStream::connect(addr).await.is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the front is still open"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
 
     #[tokio::test]

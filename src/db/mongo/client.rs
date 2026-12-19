@@ -30,6 +30,7 @@ use crate::db::net::redact;
 use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
 use crate::secrets::Secret;
+use crate::ssh::tunnel::socks::SocksFront;
 
 /// How long connecting waits when the options set no server selection limit.
 const DEFAULT_CONNECT_LIMIT: Duration = Duration::from_secs(30);
@@ -51,6 +52,13 @@ pub(crate) struct DriverBackend {
     version: String,
     /// The password, filtered out of every message.
     secret: Arc<Option<Secret>>,
+    /// The SOCKS5 front the driver reaches the server through over an SSH tunnel. It closes
+    /// (with those connections) when the last clone of the backend is dropped, so an engine
+    /// or a [`CancelHandle`](crate::db::CancelHandle) holding one never talks through a
+    /// closed port. Known cost (plan decision 18): an engine the session's watchdog gave up
+    /// keeps its clone, and with it this front and the tunnel's lease, until its script ends
+    /// or the app exits.
+    _front: Option<SocksFront>,
 }
 
 impl DriverBackend {
@@ -58,30 +66,53 @@ impl DriverBackend {
     /// the options' server selection limit: past it the driver says why no server could be
     /// used, and [`DbError::Timeout`] only comes [`TIMEOUT_GRACE`] later, for a server that
     /// accepted the connection and never answered.
-    pub(crate) async fn connect(opts: ClientOptions) -> Result<DriverBackend, DbError> {
+    ///
+    /// `front` is the SOCKS5 front `opts` point the driver at, when there is one; the
+    /// backend keeps it open for as long as any clone of it lives.
+    pub(crate) async fn connect(
+        opts: ClientOptions,
+        front: Option<SocksFront>,
+    ) -> Result<DriverBackend, DbError> {
+        let limit = opts
+            .server_selection_timeout
+            .unwrap_or(DEFAULT_CONNECT_LIMIT)
+            + TIMEOUT_GRACE;
+        let mut backend = DriverBackend::client(opts, front)?;
+        let info = tokio::time::timeout(
+            limit,
+            backend
+                .client
+                .database("admin")
+                .run_command(doc! {"buildInfo": 1}),
+        )
+        .await
+        .map_err(|_| DbError::Timeout)?
+        .map_err(|e| connect_error(&e, &backend.secret))?;
+        backend.version = info.get_str("version").unwrap_or_default().to_owned();
+        Ok(backend)
+    }
+
+    /// A backend over `opts` that has not talked to the server: the driver connects at the
+    /// first operation, and the version is empty.
+    #[cfg(test)]
+    pub(crate) fn offline(opts: ClientOptions, front: Option<SocksFront>) -> DriverBackend {
+        DriverBackend::client(opts, front).expect("the driver accepts the options")
+    }
+
+    /// The driver's [`Client`] for `opts`, which connects lazily, with no version yet.
+    fn client(opts: ClientOptions, front: Option<SocksFront>) -> Result<DriverBackend, DbError> {
         let secret = Arc::new(
             opts.credential
                 .as_ref()
                 .and_then(|c| c.password.clone())
                 .map(Secret::new),
         );
-        let limit = opts
-            .server_selection_timeout
-            .unwrap_or(DEFAULT_CONNECT_LIMIT)
-            + TIMEOUT_GRACE;
         let client = Client::with_options(opts).map_err(|e| connect_error(&e, &secret))?;
-        let info = tokio::time::timeout(
-            limit,
-            client.database("admin").run_command(doc! {"buildInfo": 1}),
-        )
-        .await
-        .map_err(|_| DbError::Timeout)?
-        .map_err(|e| connect_error(&e, &secret))?;
-        let version = info.get_str("version").unwrap_or_default().to_owned();
         Ok(DriverBackend {
             client,
-            version,
+            version: String::new(),
             secret,
+            _front: front,
         })
     }
 
