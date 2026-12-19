@@ -374,3 +374,24 @@ fn each_statement_of_a_mongo_run_gets_its_mark_on_its_line() {
         vec![(2, RunMark::Cancelled)]
     );
 }
+
+/// The agent's Free mode, whose session sets the lock limits, never starts
+/// on a MongoDB tab: neither the mode nor a question opens a conversation
+/// or an agent session.
+#[test]
+fn no_agent_session_on_a_mongo_tab() {
+    let mut t = app();
+    palette(&mut t, tr(Msg::KeyAiToggleMode));
+    assert_eq!(status(&t).as_deref(), Some(tr(Msg::AiMongoLater)));
+    assert!(t.app.ai_conversation().is_none());
+    // A question, in a fresh app (the status line holds the last message).
+    let mut t = app();
+    t.key(KeyCode::Char('5'), KeyModifiers::ALT);
+    t.type_str("count the documents");
+    t.plain(KeyCode::Enter);
+    assert_eq!(status(&t).as_deref(), Some(tr(Msg::AiMongoLater)));
+    assert!(t.app.ai_conversation().is_none());
+    assert!(t.app.ai_question_id().is_none());
+    assert!(t.app.ai_session_id().is_none());
+    assert!(t.app.ai_transaction().is_none());
+}
