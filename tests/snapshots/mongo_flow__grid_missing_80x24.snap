@@ -4,7 +4,7 @@ expression: screen
 ---
 ╭ Arquivos ────────────╮ 📄  console-1●                                          
 │  📄  a.sql            │╭ 🍃  mongo ────────────────────────────────────────────╮
-│                      ││1 db.c.find()                                         │
+│                      ││1✓ db.c.find()                                        │
 │                      ││                                                      │
 │                      ││                                                      │
 │                      ││                                                      │
