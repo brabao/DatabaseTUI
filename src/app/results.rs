@@ -616,7 +616,10 @@ impl App {
             FindOutcome::Found((row, col), wrapped) => {
                 t.grid.row = row;
                 t.grid.col = col;
-                t.grid.anchor = None;
+                // In visual mode the jump extends the selection, as in vim.
+                if t.grid.visual.is_none() {
+                    t.grid.anchor = None;
+                }
                 if wrapped {
                     self.set_status(tr(Msg::VimSearchWrapped), MessageLevel::Info);
                 }

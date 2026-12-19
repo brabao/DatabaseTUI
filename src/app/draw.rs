@@ -367,7 +367,7 @@ impl App {
         f.render_widget(bar, r.tabs_bar);
 
         let editor_focused = focused(Focus::Editor);
-        let vim = self.vim_status();
+        let vim = self.editor_vim_label();
         let mut block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
@@ -379,7 +379,7 @@ impl App {
         if let Some(header) = self.editor_header() {
             block = block.title_top(header);
         }
-        if let Some((label, _)) = &vim {
+        if let Some(label) = vim {
             block = block.title_top(
                 Line::styled(format!(" {label} "), Style::default().fg(theme.accent))
                     .right_aligned(),
@@ -392,6 +392,7 @@ impl App {
         let vim_on = self.keymap == Keymap::Vim;
         let vim_shared = &self.vim;
         let buttons_on = self.buttons_on();
+        let spinner = self.spinner();
         let tab = self.tabs.active_mut();
         tab.sync_tokens(lang);
         // The vim command line takes the editor's last line while open,
@@ -442,6 +443,7 @@ impl App {
                 .and_then(|item| part_span(&tab.buffer, item)),
             _ => tab.vim.visual_span(&tab.buffer),
         };
+        let run_marks = tab.gutter_marks();
         // The find bar's matches while it is open, else vim's (only those
         // on the lines the view is about to show).
         let search = match tab.find.as_ref() {
@@ -469,6 +471,8 @@ impl App {
                 search,
                 visual,
                 snippet_ranges: &snippet_ranges,
+                run_marks: &run_marks,
+                spinner,
             },
             text_area,
             &mut tab.view,
@@ -510,6 +514,8 @@ impl App {
                 search: None,
                 visual: None,
                 snippet_ranges: &[],
+                run_marks: &[],
+                spinner: "",
             };
             if let Some(pos) = view.cursor_screen_pos(text_area, &tab.view) {
                 f.set_cursor_position(pos);

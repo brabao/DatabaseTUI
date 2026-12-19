@@ -302,6 +302,16 @@ impl App {
                 true,
                 1,
             ),
+            // Any row of a connection, like reload.
+            b(
+                Action::DbNewConsole,
+                Icon::ConsoleHere,
+                Msg::BtnNewConsoleHere,
+                Msg::TipNewConsoleHere,
+                reload,
+                // Gives way before the older buttons, after filter.
+                3,
+            ),
             b(
                 Action::DbEditConnection,
                 Icon::EditConnection,

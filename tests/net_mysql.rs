@@ -2131,3 +2131,55 @@ fn agent_sessions_let_the_server_count_statements() {
         }
     });
 }
+
+/// The AI agent's sessions, in both modes, wait at most 10 seconds for a
+/// lock (`innodb_lock_wait_timeout`, `lock_wait_timeout`) and, on MariaDB,
+/// have the server end a transaction left idle for 10 minutes
+/// (`idle_transaction_timeout`); the editor's keep the server's defaults.
+#[test]
+fn agent_sessions_bound_lock_waits_and_idle_transactions() {
+    let rt = Runtime::new().unwrap();
+    let limits = "select cast(concat(@@session.innodb_lock_wait_timeout, ' ', \
+                  @@session.lock_wait_timeout) as char)";
+    let idle = "select cast(@@session.idle_transaction_timeout as char)";
+    for t in targets() {
+        let mariadb = product(&t) == Product::Mariadb;
+        rt.block_on(async {
+            let mut s = open(&t).await;
+            // The servers' defaults: `lock_wait_timeout` is a year on
+            // MySQL, a day on MariaDB.
+            let defaults = if mariadb { "50 86400" } else { "50 31536000" };
+            assert_eq!(
+                one_row(&mut s, limits).await,
+                [Value::Text(defaults.into())],
+                "{}: the editor's session",
+                t.name
+            );
+        });
+        for read_only in [true, false] {
+            let who = format!("{} read_only={read_only}", t.name);
+            let (tx, rx) = mpsc::channel();
+            let spec = SessionSpec::agent(config(&t), None, read_only, ctx(), CONNECT);
+            let h = spawn_session(rt.handle(), ID, spec, tx);
+            collect_until(&rx, |e| matches!(e, SessionEvent::TxState { .. }), CONNECT);
+            let mut checks = vec![(1, limits, "10 10")];
+            if mariadb {
+                checks.push((2, idle, "600"));
+            }
+            for (run, sql, want) in checks {
+                exec(&h, run, sql);
+                let evs = collect_until(&rx, |e| is_end(e, run), CONNECT);
+                let rows: Vec<Vec<Value>> = evs
+                    .iter()
+                    .filter_map(|e| match e {
+                        SessionEvent::Rows { rows, .. } => Some(rows.clone()),
+                        _ => None,
+                    })
+                    .flatten()
+                    .collect();
+                assert_eq!(rows, [[Value::Text(want.into())]], "{who}: {evs:?}");
+            }
+            h.send(SessionCommand::Close);
+        }
+    }
+}

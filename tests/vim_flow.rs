@@ -128,19 +128,119 @@ fn global_keys_work_in_insert() {
     });
     assert_eq!(mode(&t), Mode::Insert);
 
+    // Switching tabs leaves insert mode in the tab left: its insert is one
+    // undo step of its own.
     t.keys("<C-t>");
     assert_eq!(t.app.tabs().len(), 2);
     assert_eq!(mode(&t), Mode::Normal);
+    assert_eq!(t.app.tabs().iter().next().unwrap().vim.mode(), Mode::Normal);
     t.keys("<C-PageUp>");
     assert_eq!(t.app.tabs().active_index(), 0);
-    assert_eq!(mode(&t), Mode::Insert);
-    t.keys(" x<Esc>");
-    assert_eq!(text(&t), "select 1; x");
     assert_eq!(mode(&t), Mode::Normal);
-    // The whole insert, before and after switching tabs, is one undo step.
+    assert!(!t.app.tabs().active().buffer.in_group());
+    t.keys("A x<Esc>");
+    assert_eq!(text(&t), "select 1; x");
+    t.keys("u");
+    assert_eq!(text(&t), "select 1;");
     t.keys("u");
     assert_eq!(text(&t), "");
+}
+
+#[test]
+fn leaving_the_editor_goes_back_to_normal() {
+    let mut t = TestApp::vim();
+    t.keys("iab");
+    assert_eq!(mode(&t), Mode::Insert);
+    // A panel takes the focus: the editor leaves insert mode, as `Esc`
+    // would, and the status bar no longer says INSERT.
+    t.plain(KeyCode::F(1));
+    assert_eq!(t.app.focus(), Focus::Files);
+    assert_eq!(mode(&t), Mode::Normal);
     assert!(!t.app.tabs().active().buffer.in_group());
+    let screen = t.screen();
+    let last = screen.lines().last().unwrap().to_string();
+    assert!(last.contains(tr(Msg::VimNormal)), "{last}");
+    assert!(!screen.contains(tr(Msg::VimInsert)), "{screen}");
+    // Back in the editor: still normal, and the insert is one undo step
+    // that `.` repeats.
+    t.key(KeyCode::Right, KeyModifiers::ALT);
+    assert_eq!(t.app.focus(), Focus::Editor);
+    assert_eq!(mode(&t), Mode::Normal);
+    t.keys("x");
+    assert_eq!(text(&t), "a");
+    t.keys("u");
+    assert_eq!(text(&t), "ab");
+    t.keys("u");
+    assert_eq!(text(&t), "");
+}
+
+#[test]
+fn leaving_the_editor_keeps_a_visual_selection() {
+    let mut t = TestApp::vim();
+    t.keys("iabc<Esc>0vl");
+    assert_eq!(mode(&t), Mode::Visual);
+    // Away from the editor the selection stays (a run or the AI's editor
+    // context still read it); the status bar shows the panel's mode.
+    t.plain(KeyCode::F(2));
+    assert_eq!(t.app.focus(), Focus::Databases);
+    assert_eq!(mode(&t), Mode::Visual);
+    assert_eq!(
+        t.app.tabs().active().run_selection(),
+        Some(("ab".to_string(), 0))
+    );
+    let last = t.screen().lines().last().unwrap().to_string();
+    assert!(last.trim_start().starts_with(tr(Msg::VimNormal)), "{last}");
+    // Back: the same visual mode and selection.
+    t.key(KeyCode::Right, KeyModifiers::ALT);
+    assert_eq!(t.app.focus(), Focus::Editor);
+    assert_eq!(mode(&t), Mode::Visual);
+    t.keys("d");
+    assert_eq!(text(&t), "c");
+}
+
+#[test]
+fn leaving_ends_a_counted_or_block_insert_as_esc_does() {
+    let mut t = TestApp::vim();
+    // A count: the text is repeated.
+    t.keys("3ia");
+    t.plain(KeyCode::F(1));
+    assert_eq!(mode(&t), Mode::Normal);
+    assert_eq!(text(&t), "aaa");
+    // A block insert: copied to every line of the block, and `.` repeats
+    // the whole command.
+    let mut t = TestApp::vim();
+    t.keys("ix<CR>y<CR>z<Esc>gg<C-v>jjI-- ");
+    t.plain(KeyCode::F(1));
+    assert_eq!(mode(&t), Mode::Normal);
+    assert_eq!(text(&t), "-- x\n-- y\n-- z");
+    t.key(KeyCode::Right, KeyModifiers::ALT);
+    t.keys("u");
+    assert_eq!(text(&t), "x\ny\nz");
+}
+
+#[test]
+fn a_modal_keeps_insert_mode() {
+    let mut t = TestApp::vim();
+    t.keys("iab");
+    t.plain(KeyCode::F(12));
+    assert!(matches!(t.app.modal(), Some(Modal::Help { .. })));
+    t.plain(KeyCode::Esc);
+    assert!(t.app.modal().is_none());
+    assert_eq!(mode(&t), Mode::Insert);
+    t.keys("c<Esc>");
+    assert_eq!(text(&t), "abc");
+}
+
+#[test]
+fn standard_keymap_keeps_the_editor_as_it_was() {
+    let mut t = TestApp::new();
+    t.type_str("abc");
+    t.key(KeyCode::Left, KeyModifiers::SHIFT);
+    let before = t.app.tabs().active().buffer.selection();
+    assert!(before.is_some());
+    t.plain(KeyCode::F(1));
+    assert_eq!(t.app.focus(), Focus::Files);
+    assert_eq!(t.app.tabs().active().buffer.selection(), before);
 }
 
 #[test]
@@ -865,6 +965,101 @@ fn grid_hjkl_and_counts() {
     assert!(grid_cursor(&t).0 > 4);
     t.keys("<C-u>");
     assert_eq!(grid_cursor(&t).0, 4);
+}
+
+/// The active result tab's grid.
+fn grid(t: &TestApp) -> databasetui::result::GridState {
+    t.app.tabs().active().results.active().unwrap().grid
+}
+
+/// The mode label at the start of the status bar.
+fn status_mode(t: &mut TestApp) -> String {
+    let screen = t.screen();
+    let last = screen.lines().last().unwrap();
+    last.trim_start()
+        .split("  ")
+        .next()
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+#[test]
+fn grid_visual_modes() {
+    use databasetui::result::GridVisual;
+    let mut t = TestApp::vim();
+    run_and_focus_result(&mut t, "select x, x * 2 from n;");
+    assert_eq!(status_mode(&mut t), tr(Msg::VimNormal));
+    // `v`: plain moves extend from where it started.
+    t.keys("vjl");
+    assert_eq!(grid(&t).visual, Some(GridVisual::Cells));
+    assert_eq!(grid(&t).anchor, Some((0, 0)));
+    assert_eq!(grid_cursor(&t), (1, 1));
+    assert_eq!(status_mode(&mut t), tr(Msg::VimVisual));
+    // `o` swaps the corners; a count still works.
+    t.keys("o");
+    assert_eq!(grid_cursor(&t), (0, 0));
+    t.keys("2j");
+    assert_eq!(grid_cursor(&t), (2, 0));
+    assert_eq!(grid(&t).anchor, Some((1, 1)));
+    // `V` and `Ctrl+v` switch, keeping the anchor.
+    t.keys("V");
+    assert_eq!(grid(&t).visual, Some(GridVisual::Rows));
+    assert_eq!(status_mode(&mut t), tr(Msg::VimVisualLine));
+    t.keys("<C-v>");
+    assert_eq!(grid(&t).visual, Some(GridVisual::Columns));
+    assert_eq!(status_mode(&mut t), tr(Msg::VimVisualBlock));
+    // `Esc` leaves it; the focus stays.
+    t.keys("<Esc>");
+    assert_eq!(grid(&t).visual, None);
+    assert_eq!(grid(&t).anchor, None);
+    assert_eq!(t.app.focus(), Focus::Bottom);
+    assert_eq!(status_mode(&mut t), tr(Msg::VimNormal));
+    // `y` copies the selection and leaves visual mode.
+    t.keys("ggVjy");
+    assert_eq!(
+        t.app.status_message().map(|(m, _)| m.to_string()),
+        Some(trf(Msg::CopiedRows, &[("n", &2), ("format", &"TSV")]))
+    );
+    assert_eq!(grid(&t).visual, None);
+    assert_eq!(grid(&t).anchor, None);
+    // A search jump extends the selection, as in vim.
+    t.keys("gg0v/77<CR>");
+    assert_eq!(grid_cursor(&t), (76, 0));
+    assert_eq!(grid(&t).anchor, Some((0, 0)));
+    assert_eq!(grid(&t).visual, Some(GridVisual::Cells));
+    // The first `Esc` drops the search, the second the visual mode.
+    t.keys("<Esc><Esc>");
+    assert_eq!(grid(&t).visual, None);
+    // Leaving the panel keeps the visual mode and its selection for when
+    // the grid is back; meanwhile the status bar shows the editor's mode.
+    t.keys("ggvj");
+    t.key(KeyCode::Up, KeyModifiers::ALT);
+    assert_eq!(t.app.focus(), Focus::Editor);
+    assert_eq!(status_mode(&mut t), tr(Msg::VimNormal));
+    assert_eq!(grid(&t).visual, Some(GridVisual::Cells));
+    t.key(KeyCode::Down, KeyModifiers::ALT);
+    assert_eq!(t.app.focus(), Focus::Bottom);
+    assert_eq!(status_mode(&mut t), tr(Msg::VimVisual));
+    assert_eq!(grid(&t).anchor, Some((0, 0)));
+    assert_eq!(grid_cursor(&t), (1, 0));
+    // Switching to the standard keymap leaves it.
+    t.app.set_keymap(Keymap::Standard);
+    assert_eq!(grid(&t).visual, None);
+}
+
+#[test]
+fn grid_without_vim_has_no_visual_mode() {
+    let mut t = TestApp::new();
+    t.pick_connection();
+    t.type_str("select x from n;");
+    t.plain(KeyCode::F(5));
+    t.pump_until("result loaded", TIMEOUT, |a| TestApp::result_rows(a) > 0);
+    t.plain(KeyCode::F(3));
+    assert_eq!(t.app.focus(), Focus::Bottom);
+    t.plain(KeyCode::Char('v'));
+    t.key(KeyCode::Char('v'), KeyModifiers::CONTROL);
+    assert_eq!(grid(&t).visual, None);
 }
 
 /// The text right after the mode label on the status bar.

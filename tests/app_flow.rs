@@ -22,6 +22,7 @@ use databasetui::db::types::Value;
 use databasetui::db::types::{DriverKind, Product, ServerVersion, TxMode, TxState};
 use databasetui::db::worker::SessionEvent;
 use databasetui::db::DbError;
+use databasetui::editor::RunMark;
 use databasetui::i18n::{tr, trf, Msg};
 use databasetui::metadata::{LoadState, MetaKey};
 use databasetui::output::HistoryStore;
@@ -893,6 +894,72 @@ fn multi_statement_selection_opens_result_tabs() {
     assert_eq!(t.app.tabs().active().results.len(), 1);
     let s = t.screen();
     assert!(!s.contains("#1"), "{s}");
+}
+
+/// The run marks the active editor's gutter shows, by line.
+fn run_marks(t: &TestApp) -> Vec<(usize, RunMark)> {
+    t.app.tabs().active().gutter_marks()
+}
+
+fn run_and_wait(t: &mut TestApp) {
+    t.plain(KeyCode::F(5));
+    t.pump_until("run done", TIMEOUT, |a| a.tabs().active().running.is_none());
+}
+
+#[test]
+fn every_statement_of_a_run_gets_a_mark_beside_its_line_number() {
+    let mut t = TestApp::new();
+    t.pick_connection();
+    t.type_str("select 1;\n\n  select 2; select 3;\nselec 4;");
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    run_and_wait(&mut t);
+    // Line 2 holds two statements: one mark. Line 3 failed.
+    assert_eq!(
+        run_marks(&t),
+        vec![(0, RunMark::Ok), (2, RunMark::Ok), (3, RunMark::Error)]
+    );
+    let s = t.screen();
+    assert!(s.contains("1✓ select 1;"), "{s}");
+    assert!(s.contains("2  "), "{s}");
+    assert!(s.contains("3✓   select 2;"), "{s}");
+    assert!(s.contains("4✗ selec 4;"), "{s}");
+    // Moving the cursor or selecting keeps them.
+    t.plain(KeyCode::Up);
+    t.key(KeyCode::Right, KeyModifiers::SHIFT);
+    assert_eq!(run_marks(&t).len(), 3);
+    // Any change to the text clears them all, an undo too.
+    t.plain(KeyCode::End);
+    t.plain(KeyCode::Char(' '));
+    assert!(run_marks(&t).is_empty());
+    assert!(!t.screen().contains('✓'));
+    t.key(KeyCode::Char('z'), KeyModifiers::CONTROL);
+    assert_eq!(
+        t.app.tabs().active().buffer.text(),
+        "select 1;\n\n  select 2; select 3;\nselec 4;"
+    );
+    assert!(run_marks(&t).is_empty());
+    // A new run shows only its own marks.
+    t.key(KeyCode::Home, KeyModifiers::CONTROL);
+    run_and_wait(&mut t);
+    assert_eq!(run_marks(&t), vec![(0, RunMark::Ok)]);
+}
+
+#[test]
+fn a_running_statement_shows_the_spinner_and_a_cancelled_one_its_own_mark() {
+    let mut t = TestApp::new();
+    t.pick_connection();
+    t.type_str(LONG_QUERY);
+    t.plain(KeyCode::F(5));
+    t.pump_until("running", TIMEOUT, |a| {
+        a.tabs().active().gutter_marks() == vec![(0, RunMark::Running)]
+    });
+    let s = t.screen();
+    assert!(SPINNER.iter().any(|f| s.contains(&format!("1{f} "))), "{s}");
+    t.plain(KeyCode::F(9));
+    t.pump_until("cancelled", TIMEOUT, |a| {
+        a.tabs().active().running.is_none()
+    });
+    assert_eq!(run_marks(&t), vec![(0, RunMark::Cancelled)]);
 }
 
 #[test]
@@ -7024,4 +7091,132 @@ fn choosing_a_mongo_database_in_the_tree_uses_it() {
     t.pump_until("the collections", TIMEOUT, |_| {
         server.ops().contains(&"listCollections loja".to_string())
     });
+}
+
+// --- New console on the Databases selection (`n`) ---
+
+/// Moves the Databases selection to the first row labelled `label`.
+fn select_tree_row(t: &mut TestApp, label: &str) {
+    let rows = t.app.db_tree_rows();
+    let target = rows
+        .iter()
+        .position(|r| r.label == label)
+        .unwrap_or_else(|| panic!("no row {label:?} in {rows:?}"));
+    while t.app.tree_selected_index() > target {
+        t.plain(KeyCode::Up);
+    }
+    while t.app.tree_selected_index() < target {
+        t.plain(KeyCode::Down);
+    }
+}
+
+#[test]
+fn n_on_a_connection_opens_a_console_there() {
+    let mut t = TestApp::new();
+    t.key(KeyCode::Char('2'), KeyModifiers::ALT);
+    assert_eq!(t.app.focus(), Focus::Databases);
+    t.plain(KeyCode::Char('n'));
+    assert_eq!(t.app.tabs().len(), 2);
+    let tab = t.app.tabs().active();
+    assert_eq!(tab.title, "console-2");
+    assert_eq!(tab.connection_id.as_deref(), Some("c1"));
+    assert_eq!(tab.database, None);
+    assert_eq!(t.app.focus(), Focus::Editor);
+    // The tab it was on is left as it was.
+    t.key(KeyCode::PageUp, KeyModifiers::CONTROL);
+    assert_eq!(t.app.tabs().active().connection_id, None);
+    // The new console runs on the connection without asking.
+    t.key(KeyCode::PageDown, KeyModifiers::CONTROL);
+    t.type_str("select 1");
+    t.plain(KeyCode::F(5));
+    assert!(t.app.modal().is_none(), "{:?}", t.app.modal());
+    t.pump_until("run done", TIMEOUT, |a| {
+        a.tabs().active().running.is_none() && TestApp::result_rows(a) == 1
+    });
+}
+
+#[test]
+fn n_on_a_postgres_database_opens_it_there() {
+    let (mut t, _server) = two_databases_expanded("n_on_a_postgres_database_opens_it_there");
+    // A row inside `other` (its schema) uses `other`.
+    select_tree_row(&mut t, "other");
+    t.plain(KeyCode::Down);
+    t.plain(KeyCode::Char('n'));
+    let tab = t.app.tabs().active();
+    assert_eq!(tab.title, "console-2");
+    assert_eq!(tab.connection_id.as_deref(), Some("f1"));
+    assert_eq!(tab.database.as_deref(), Some("other"));
+    // The connection's own row: the database F6 would offer first.
+    t.key(KeyCode::Char('2'), KeyModifiers::ALT);
+    select_tree_row(&mut t, "fake");
+    t.plain(KeyCode::Char('n'));
+    let tab = t.app.tabs().active();
+    assert_eq!(tab.title, "console-3");
+    assert_eq!(tab.database.as_deref(), Some("app"));
+    assert!(t.screen().contains(" fake/app "), "{}", t.screen());
+}
+
+#[test]
+fn n_on_a_mysql_schema_uses_it_as_database() {
+    let host = "fake://n_on_a_mysql_schema_uses_it_as_database";
+    register_fake(
+        DriverKind::Mysql,
+        FakeBehaviour::new(host)
+            .databases(&["app", "crm"])
+            .schemas(&["app", "crm"])
+            .tables("crm", &["leads"])
+            .columns("crm", "leads", &[("id", "int")]),
+    );
+    let mut t = TestApp::with_connections_toml(&fake_mysql_toml(host));
+    t.plain(KeyCode::F(2));
+    t.plain(KeyCode::Enter);
+    screen_until(&mut t, "crm");
+    select_tree_row(&mut t, "crm");
+    t.plain(KeyCode::Char('n'));
+    let tab = t.app.tabs().active();
+    assert_eq!(tab.connection_id.as_deref(), Some("f1"));
+    assert_eq!(tab.database.as_deref(), Some("crm"));
+    // A table row: the schema it is in.
+    t.key(KeyCode::Char('2'), KeyModifiers::ALT);
+    select_tree_row(&mut t, "crm");
+    t.plain(KeyCode::Enter);
+    screen_until(&mut t, "leads");
+    select_tree_row(&mut t, "leads");
+    t.plain(KeyCode::Char('n'));
+    let tab = t.app.tabs().active();
+    assert_eq!(tab.title, "console-3");
+    assert_eq!(tab.database.as_deref(), Some("crm"));
+    // A column row (a leaf): the schema of the folder it is in.
+    t.key(KeyCode::Char('2'), KeyModifiers::ALT);
+    select_tree_row(&mut t, "leads");
+    t.plain(KeyCode::Enter);
+    screen_until(&mut t, tr(Msg::FolderColumns));
+    select_tree_row(&mut t, tr(Msg::FolderColumns));
+    t.plain(KeyCode::Enter);
+    screen_until(&mut t, "id");
+    let leaf = t
+        .app
+        .db_tree_rows()
+        .iter()
+        .position(|r| r.key.is_none() && r.label.starts_with("id"))
+        .expect("the column row");
+    while t.app.tree_selected_index() < leaf {
+        t.plain(KeyCode::Down);
+    }
+    t.plain(KeyCode::Char('n'));
+    let tab = t.app.tabs().active();
+    assert_eq!(tab.title, "console-4");
+    assert_eq!(tab.database.as_deref(), Some("crm"));
+}
+
+#[test]
+fn n_on_a_group_does_nothing() {
+    let mut t = TestApp::with_connections_toml(
+        "[[connection]]\nid = \"a\"\nname = \"a\"\ngroup = \"gestcom\"\nkind = \"sqlite\"\npath = \"/nonexistent/a.db\"\n",
+    );
+    t.key(KeyCode::Char('2'), KeyModifiers::ALT);
+    select_tree_row(&mut t, "gestcom");
+    t.plain(KeyCode::Char('n'));
+    assert_eq!(t.app.tabs().len(), 1);
+    assert_eq!(t.app.focus(), Focus::Databases);
 }

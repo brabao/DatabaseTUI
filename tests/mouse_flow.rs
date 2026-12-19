@@ -758,7 +758,8 @@ fn cell(t: &mut TestApp, line: usize, col: usize) -> (u16, u16) {
     t.screen();
     let r = rects(t).editor;
     let tab = t.app.tabs().active();
-    let gutter = tab.buffer.line_count().to_string().len() + 1;
+    // The digits, the run mark column and a space.
+    let gutter = tab.buffer.line_count().to_string().len() + 2;
     let x = usize::from(r.x) + 1 + gutter + col - tab.view.left_col;
     let y = usize::from(r.y) + 1 + line - tab.view.top_line;
     (u16::try_from(x).unwrap(), u16::try_from(y).unwrap())
@@ -1208,7 +1209,7 @@ fn click_after_the_gutter_grew_lands_on_the_char() {
         )));
         assert_eq!(t.app.tabs().active().buffer.line_count(), 10);
         let r = rects(&t).editor;
-        let (x, y) = (r.x + 1 + 3 + 2, r.y + 1 + 1);
+        let (x, y) = (r.x + 1 + 4 + 2, r.y + 1 + 1);
         t.click(x, y);
         assert_eq!(cursor(&t), (1, 2), "vim {vim}");
     }

@@ -23,6 +23,15 @@
 //! cancelled (as psql's `ON_ERROR_ROLLBACK`): an error undoes that
 //! statement only, never the agent's transaction.
 //!
+//! Agent sessions also bound how long they hold and wait for locks
+//! (`AGENT_LIMITS`): a Free-mode transaction left idle (the user away
+//! from the screen, a confirmation never answered) is ended by the server
+//! after `idle_in_transaction_session_timeout`, which rolls it back and
+//! closes the session, so its row locks never hold other sessions for
+//! long; and a statement waiting for a lock gives up after
+//! `lock_timeout`, rather than queueing others behind it. A server or role
+//! that already sets a stricter value keeps it.
+//!
 //! Known limitation: sqlx sends `TimeZone=UTC` (and `DateStyle=ISO, MDY`)
 //! in the startup packet, so `timestamptz` values show in UTC rather than
 //! in the server's configured zone as psql would show them; `RESET
@@ -108,6 +117,16 @@ const AGENT_SAVEPOINT: &str = "SAVEPOINT dbtui_agent";
 const AGENT_RELEASE: &str = "RELEASE SAVEPOINT dbtui_agent";
 /// Undoes what ran since [`AGENT_SAVEPOINT`] and drops it.
 const AGENT_UNDO: &str = "ROLLBACK TO SAVEPOINT dbtui_agent; RELEASE SAVEPOINT dbtui_agent";
+
+/// Sets the lock limits of an agent session (see the module docs):
+/// `idle_in_transaction_session_timeout` 10 minutes and `lock_timeout` 10
+/// seconds, each only where the session's value is off (0) or looser.
+/// `pg_settings` gives both in milliseconds.
+const AGENT_LIMITS: &str = "SELECT pg_catalog.set_config(s.name, l.ms || 'ms', false) \
+     FROM pg_catalog.pg_settings s \
+     JOIN (VALUES ('idle_in_transaction_session_timeout', 600000), ('lock_timeout', 10000)) \
+     AS l(name, ms) ON l.name = s.name \
+     WHERE s.setting::int8 = 0 OR s.setting::int8 > l.ms";
 
 /// What a cancel request needs; deliberately no reference to the session's
 /// connection.
@@ -235,6 +254,10 @@ impl Driver for PostgresDriver {
                 .execute(&mut conn)
                 .await
                 .map_err(|e| connect_error(e, secret))?;
+            // Best effort: a compatible server without these settings (or
+            // without `pg_settings`) still serves the agent; a lost
+            // connection fails the next statement.
+            let _ = sqlx::raw_sql(AGENT_LIMITS).execute(&mut conn).await;
         }
         let mut version = ServerVersion::new(Product::Postgres, version);
         version.numeric = version_numbers(num).or(version.numeric);

@@ -537,6 +537,14 @@ impl ResultTabs {
         }
     }
 
+    /// Takes every result tab's grid out of visual mode (the keymap went
+    /// back to standard).
+    pub fn leave_visual(&mut self) {
+        for t in &mut self.tabs {
+            t.grid.leave_visual();
+        }
+    }
+
     /// Shows tab `i` (a click); nothing happens when there is no such tab.
     pub fn set_active(&mut self, i: usize) {
         if i < self.tabs.len() {
@@ -583,6 +591,18 @@ pub enum GridOutcome {
     NeedMore,
 }
 
+/// A visual mode of the grid (vim keymap): what the anchor and the cursor
+/// select.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GridVisual {
+    /// `v`: the rectangle between them.
+    Cells,
+    /// `V`: their rows, every column.
+    Rows,
+    /// `Ctrl+v`: their columns, every row.
+    Columns,
+}
+
 /// Cursor and scroll position of the grid.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GridState {
@@ -597,6 +617,8 @@ pub struct GridState {
     /// Other corner of the selected rectangle (`(row, col)`), when a range
     /// is being selected; the cursor is the corner that moves.
     pub anchor: Option<(usize, usize)>,
+    /// The visual mode on, if any; it always has an anchor.
+    pub visual: Option<GridVisual>,
 }
 
 /// Whether the first [`CELL_READ_LIMIT`] characters of `v`, as the grid draws
@@ -741,22 +763,69 @@ pub fn selected_data(rs: &ResultSet, r: &CellRange) -> (Vec<Column>, Vec<Vec<Val
 impl GridState {
     /// The selected rectangle: anchor to cursor, or just the current cell
     /// when there is no anchor.
+    /// In the rows and columns visual modes the other dimension is open
+    /// ended (up to `usize::MAX`): [`clamp_range`] limits it to what is
+    /// loaded, so whole columns grow as more rows arrive.
     pub fn selection(&self) -> CellRange {
         let (ar, ac) = self.anchor.unwrap_or((self.row, self.col));
-        CellRange {
-            rows: ar.min(self.row)..=ar.max(self.row),
-            cols: ac.min(self.col)..=ac.max(self.col),
+        let rows = ar.min(self.row)..=ar.max(self.row);
+        let cols = ac.min(self.col)..=ac.max(self.col);
+        match self.visual {
+            Some(GridVisual::Rows) => CellRange {
+                rows,
+                cols: 0..=usize::MAX,
+            },
+            Some(GridVisual::Columns) => CellRange {
+                rows: 0..=usize::MAX,
+                cols,
+            },
+            Some(GridVisual::Cells) | None => CellRange { rows, cols },
+        }
+    }
+
+    /// `v`, `V` or `Ctrl+v`: starts visual mode `kind` at the cursor
+    /// (dropping any other selection), switches to it from another visual
+    /// mode keeping the anchor, or leaves it when it is the one on.
+    pub fn toggle_visual(&mut self, kind: GridVisual) {
+        match self.visual {
+            Some(on) if on == kind => self.leave_visual(),
+            Some(_) => self.visual = Some(kind),
+            None => {
+                self.anchor = Some((self.row, self.col));
+                self.visual = Some(kind);
+            }
+        }
+    }
+
+    /// Leaves visual mode and drops its selection (`Esc`, a copy, the
+    /// standard keymap). Nothing happens outside visual mode.
+    pub fn leave_visual(&mut self) {
+        if self.visual.take().is_some() {
+            self.anchor = None;
+        }
+    }
+
+    /// `o` in visual mode: the cursor goes to the anchor's corner and the
+    /// anchor to the cursor's, keeping the selection.
+    pub fn other_corner(&mut self) {
+        if self.visual.is_none() {
+            return;
+        }
+        if let Some(a) = self.anchor.replace((self.row, self.col)) {
+            (self.row, self.col) = a;
         }
     }
 
     /// Puts the cursor on `(row, col)` (a click on a cell). With `extend`
-    /// the selection's anchor stays (or starts at the old cursor); without
-    /// it the selection is dropped.
+    /// the selection's anchor stays (or starts at the old cursor), in its
+    /// visual mode if any; without it the selection (and visual mode) is
+    /// dropped.
     pub fn select(&mut self, row: usize, col: usize, extend: bool) {
         if extend {
             self.anchor.get_or_insert((self.row, self.col));
         } else {
             self.anchor = None;
+            self.visual = None;
         }
         self.row = row;
         self.col = col;
@@ -810,9 +879,11 @@ impl GridState {
     }
 
     /// Selects every loaded cell (`Ctrl+A`): the anchor goes to the first
-    /// cell and the cursor to the last. Nothing happens without rows.
+    /// cell and the cursor to the last, out of visual mode. Nothing happens
+    /// without rows.
     pub fn select_all(&mut self, rs: &ResultSet) {
         if !rs.rows.is_empty() && !rs.columns.is_empty() {
+            self.visual = None;
             self.anchor = Some((0, 0));
             self.row = rs.rows.len() - 1;
             self.col = rs.columns.len() - 1;
@@ -821,21 +892,27 @@ impl GridState {
 
     /// Selects whole columns over every loaded row (a click on a header,
     /// `Ctrl+Space`): the columns from `from` to `to`, with the cursor on
-    /// the first row of `to` and the anchor on the last row of `from`.
-    /// Nothing happens without rows.
+    /// the first row of `to` and the anchor on the last row of `from`, out
+    /// of visual mode. Nothing happens without rows.
     pub fn select_columns(&mut self, rs: &ResultSet, from: usize, to: usize) {
         let (rows, cols) = (rs.rows.len(), rs.columns.len());
         if rows == 0 || cols == 0 {
             return;
         }
+        self.visual = None;
         self.anchor = Some((rows - 1, from.min(cols - 1)));
         self.row = 0;
         self.col = to.min(cols - 1);
     }
 
     /// The columns the selection covers, as `select_columns` wants them:
-    /// the anchor's column (or the cursor's) and the cursor's.
+    /// the anchor's column (or the cursor's) and the cursor's; every column
+    /// in the rows visual mode, which selects them all (`select_columns`
+    /// clamps the open end).
     pub fn selected_columns(&self) -> (usize, usize) {
+        if self.visual == Some(GridVisual::Rows) {
+            return (0, usize::MAX);
+        }
         (self.anchor.map_or(self.col, |a| a.1), self.col)
     }
 
@@ -843,13 +920,13 @@ impl GridState {
     /// `Home`/`End` go to the first/last column, `Top` to the first cell and
     /// `Bottom` to the last loaded cell (asking for more rows when the
     /// result is incomplete), `Row(n)` to row `n` in the same column. With
-    /// `extend` the move keeps (or sets) the selection's anchor; without it
-    /// the anchor is dropped.
+    /// `extend`, or in visual mode, the move keeps (or sets) the
+    /// selection's anchor; without them the anchor is dropped.
     pub fn nav(&mut self, rs: &ResultSet, n: NavInput, page: usize) -> GridOutcome {
         if rs.columns.is_empty() || rs.error.is_some() {
             return GridOutcome::Moved;
         }
-        if n.extend {
+        if n.extend || self.visual.is_some() {
             self.anchor.get_or_insert((self.row, self.col));
         } else {
             self.anchor = None;
@@ -1588,6 +1665,98 @@ mod tests {
         let mut st = GridState::default();
         st.select_columns(&empty, 0, 0);
         assert_eq!(st.anchor, None);
+    }
+
+    #[test]
+    fn visual_modes_select_cells_rows_and_columns() {
+        let rs = grid_3x3();
+        let mut st = GridState {
+            row: 1,
+            col: 1,
+            ..Default::default()
+        };
+        let cells = |st: &GridState| clamp_range(&rs, &st.selection());
+        // `v` starts at the cursor; plain moves extend.
+        st.toggle_visual(GridVisual::Cells);
+        assert_eq!(st.visual, Some(GridVisual::Cells));
+        assert_eq!(cells(&st), Some((1..2, 1..2)));
+        go(&mut st, &rs, Nav::Down, 5);
+        go(&mut st, &rs, Nav::Right, 5);
+        assert_eq!(cells(&st), Some((1..3, 1..3)));
+        // `o` goes to the other corner: the same rectangle.
+        st.other_corner();
+        assert_eq!((st.row, st.col), (1, 1));
+        assert_eq!(st.anchor, Some((2, 2)));
+        assert_eq!(cells(&st), Some((1..3, 1..3)));
+        // `V`: the rows, every column; `Ctrl+v`: the columns, every row.
+        st.toggle_visual(GridVisual::Rows);
+        assert_eq!(st.visual, Some(GridVisual::Rows));
+        assert_eq!(cells(&st), Some((1..3, 0..3)));
+        st.toggle_visual(GridVisual::Columns);
+        assert_eq!(cells(&st), Some((0..3, 1..3)));
+        // The same key again leaves it, and the selection with it.
+        st.toggle_visual(GridVisual::Columns);
+        assert_eq!(st.visual, None);
+        assert_eq!(st.anchor, None);
+        // A new visual mode starts at the cursor, not at an old anchor.
+        st.nav(&rs, shift(Nav::Up), 5);
+        assert!(st.anchor.is_some());
+        st.toggle_visual(GridVisual::Cells);
+        assert_eq!(st.anchor, Some((st.row, st.col)));
+        st.leave_visual();
+        assert_eq!((st.visual, st.anchor), (None, None));
+        // `o` outside visual mode does nothing.
+        st.other_corner();
+        assert_eq!(st.anchor, None);
+    }
+
+    #[test]
+    fn whole_columns_of_a_rows_selection_are_every_column() {
+        let rs = grid_3x3();
+        let mut st = GridState {
+            row: 1,
+            col: 1,
+            ..Default::default()
+        };
+        // `V` highlights every column, so `Ctrl+Space` takes them all.
+        st.toggle_visual(GridVisual::Rows);
+        let (from, to) = st.selected_columns();
+        st.select_columns(&rs, from, to);
+        assert_eq!(clamp_range(&rs, &st.selection()), Some((0..3, 0..3)));
+        // The other modes keep the anchor's and the cursor's columns.
+        let mut st = GridState {
+            col: 2,
+            ..Default::default()
+        };
+        st.toggle_visual(GridVisual::Cells);
+        st.col = 1;
+        assert_eq!(st.selected_columns(), (2, 1));
+    }
+
+    #[test]
+    fn other_selections_leave_visual_mode() {
+        let rs = grid_3x3();
+        let mut st = GridState::default();
+        // A click without Shift drops it; with Shift it extends it.
+        st.toggle_visual(GridVisual::Rows);
+        st.select(2, 2, true);
+        assert_eq!(st.visual, Some(GridVisual::Rows));
+        assert_eq!(st.anchor, Some((0, 0)));
+        st.select(1, 1, false);
+        assert_eq!((st.visual, st.anchor), (None, None));
+        // Select all and whole columns are selections of their own.
+        st.toggle_visual(GridVisual::Rows);
+        st.select_all(&rs);
+        assert_eq!(st.visual, None);
+        assert_eq!(clamp_range(&rs, &st.selection()), Some((0..3, 0..3)));
+        st.toggle_visual(GridVisual::Cells);
+        let (from, to) = st.selected_columns();
+        st.select_columns(&rs, from, to);
+        assert_eq!(st.visual, None);
+        // Whole columns reach the last loaded row (the totals' "partial").
+        let mut st = GridState::default();
+        st.toggle_visual(GridVisual::Columns);
+        assert_eq!(*st.selection().rows.end(), usize::MAX);
     }
 
     #[test]

@@ -3,7 +3,7 @@ title: Editor
 description: "The SQL editor: tabs, running statements, query parameters, find and replace, command palette."
 ---
 
-The editor holds your SQL files and consoles as tabs. This page covers tabs and consoles, query parameters, find and replace, the command palette, how the session and drafts are saved, and where indentation settings come from.
+The editor holds your SQL files and consoles as tabs. This page covers tabs and consoles, query parameters, how each run is marked beside the line numbers, find and replace, the command palette, how the session and drafts are saved, and where indentation settings come from.
 
 ![Editing SQL in tabs](../../media/editor.gif)
 
@@ -71,6 +71,18 @@ production and ANALYZE confirmations apply to the part. `[execution]` in `config
 picks the behavior (see [Configuration](../reference/config.md#execution)): `"ask"` asks,
 `"smallest"` always runs the innermost part and `"largest"` always runs the whole
 statement, which turns the feature off.
+
+## Run marks beside the line numbers
+
+After a run, each statement that ran gets a mark beside its line number: `✓` when it worked,
+`✗` when the database returned an error, `⊘` when it was cancelled, and a spinner while it is
+still running. A selection with several statements marks each one, so an `UPDATE` or `DELETE`
+that returns no rows still shows how it went without opening the Output. When two statements
+start on the same line, the line shows the worse of the two.
+
+The marks show the last run of the tab only: a new run replaces them. They stay while you move
+the cursor, select or scroll, and go away as soon as the text changes (typing, deleting,
+pasting, undo). They are not saved with the tab.
 
 ## Find and replace
 

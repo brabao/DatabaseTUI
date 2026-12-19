@@ -181,9 +181,9 @@ mod tests {
         };
         let mut g = EditorGeometry::new(&b, area, &st);
         // Above: one line up per event, the pointer's column kept.
-        assert_eq!(drag_point(&mut g, &b, 5, 1), p(9, 2));
+        assert_eq!(drag_point(&mut g, &b, 6, 1), p(9, 2));
         assert_eq!(g.top_line, 9);
-        assert_eq!(drag_point(&mut g, &b, 5, 0), p(8, 2));
+        assert_eq!(drag_point(&mut g, &b, 6, 0), p(8, 2));
         assert_eq!(g.top_line, 8);
         // Inside: no scrolling.
         assert_eq!(drag_point(&mut g, &b, 3, 3), p(9, 0));

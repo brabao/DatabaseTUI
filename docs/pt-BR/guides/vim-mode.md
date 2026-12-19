@@ -25,6 +25,14 @@ enquanto um operador ou um char (`r`, `f`, `t`, …) está pendente; o teclado p
 saída do app devolvem ao terminal o formato de cursor dele. No normal, `Esc` (ou
 `Ctrl+C`) só cancela teclas pendentes.
 
+Levar o foco para um painel, ou trocar de aba, encerra uma inserção na aba que você deixa
+como o `Esc` encerra: um contador ou uma inserção em bloco é aplicado e o comando inteiro
+é um passo de desfazer (que o `.` repete). Um modo visual continua, com a seleção, e
+ainda está lá quando você volta; enquanto isso, rodar (`F5`) e o contexto do editor da IA
+usam essa seleção. Um comando pendente ou a linha `:` são descartados. Abrir um diálogo
+(a paleta, a ajuda, "Salvar como") mantém o modo, inserção incluída. Com um painel em
+foco, a barra de status mostra o modo desse painel.
+
 ## Comandos
 
 O que não está na lista é ignorado em silêncio no normal, como o vim sem
@@ -198,3 +206,11 @@ Em Arquivos, Bancos, Resultado e Saída o teclado vim acrescenta `h j k l`,
 abre) e andam entre colunas na grade. O contador pendente aparece na barra de status.
 `Esc` num painel cancela um contador, filtro ou busca pendente e nunca tira o foco do
 painel; saia dele com `F1`–`F4`, `Alt`+setas ou `Tab`.
+
+A grade de resultado começa no normal, em que as teclas só movem. `v` seleciona um
+intervalo de células, `V` linhas inteiras e `Ctrl+v` colunas inteiras (todas as linhas
+carregadas, crescendo conforme chegam mais); a barra de status mostra VISUAL, VISUAL DE
+LINHA ou VISUAL DE BLOCO. Num modo visual, todo movimento estende a seleção, `o` vai para
+o outro canto, `y` copia e volta ao normal, e `Esc` ou a mesma tecla de novo saem dele.
+Sair do painel mantém o modo visual e a seleção para quando você voltar.
+Veja a [tabela Resultado](../reference/shortcuts.md#resultado-painel-em-foco).

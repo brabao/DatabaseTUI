@@ -61,7 +61,7 @@ fn files_and_databases_buttons_on_top_border() {
     assert!(files.contains("+ +/ ✎ ✗ ⌕ ╮"), "{files}");
     let dbs = line_with(&mut t, &format!("╭ {}", tr(Msg::DbTreeTitle)));
     assert!(
-        dbs.contains("+ ✎ ✗ ↻ ⌕ ╮") || dbs.contains("+ ✎ ✗ ↻ ╮"),
+        dbs.contains("+ ❯ ✎ ✗ ↻ ⌕ ╮") || dbs.contains("+ ❯ ✎ ✗ ↻ ╮"),
         "{dbs}"
     );
 }

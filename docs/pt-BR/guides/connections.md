@@ -129,6 +129,13 @@ da aba fica `[conexão/database] título`. Escolher outra database abre uma sess
 PostgreSQL e executa `USE` no MySQL e no MariaDB; um `USE` que você mesmo executa também
 atualiza o rótulo. Os arquivos e a sessão lembram a database de cada aba.
 
+Para começar um console numa conexão sem passar pelo `F6`, selecione-a no painel Bancos e
+aperte `n`: um console novo abre nessa conexão e ganha o foco. Numa linha de database,
+schema ou tabela, o console usa a database daquela linha (no MySQL e no MariaDB, o schema é
+a database); na linha da própria conexão, a database configurada na conexão (no PostgreSQL
+sem uma, o nome do usuário, como ao conectar). O botão `❯` na borda de cima do painel faz o
+mesmo.
+
 ## Versões do servidor
 
 Servidores mais antigos que PostgreSQL 13, MySQL 8.0, MariaDB 10.6

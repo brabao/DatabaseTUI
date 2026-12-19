@@ -15,7 +15,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Widget, Wrap};
 
 use crate::ai::agent::ConversationId;
-use crate::app::keys::{Action, Bindings, Keymaps, PanelScope, Scope, COMPLETION_HELP};
+use crate::app::keys::{
+    Action, Bindings, Keymaps, PanelScope, Scope, COMPLETION_HELP, GRID_VIM_HELP,
+};
 use crate::app::nav::NAV_HELP;
 use crate::app::tx::{AfterTx, TxTarget};
 use crate::config::connections::{display_order, sections, ConnectionConfig};
@@ -2627,6 +2629,9 @@ fn help_lines(t: &Theme, vim: bool, bindings: &Bindings) -> Vec<Line<'static>> {
         out.extend(
             help_entries(bindings, |s| s == Scope::Panel(panel), vim).map(|(k, m)| entry(&k, m)),
         );
+        if vim && panel == PanelScope::Result {
+            out.extend(GRID_VIM_HELP.iter().map(|(k, m)| entry(k, *m)));
+        }
     }
     out.push(Line::raw(""));
     out.push(heading(Msg::HelpNavigation));
@@ -4565,7 +4570,7 @@ mod tests {
             let has = |lines: &[String], s: &str| lines.iter().any(|l| l.contains(s));
             assert!(on.iter().any(|l| l == tr(Msg::HelpVim)));
             assert!(!off.iter().any(|l| l == tr(Msg::HelpVim)));
-            for (keys, m) in crate::app::keys::VIM_HELP {
+            for (keys, m) in crate::app::keys::VIM_HELP.iter().chain(GRID_VIM_HELP) {
                 assert!(has(&on, keys) && has(&on, tr(*m)), "{keys}");
                 assert!(!has(&off, tr(*m)), "{keys}");
             }

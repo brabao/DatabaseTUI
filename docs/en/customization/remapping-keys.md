@@ -130,6 +130,7 @@ The names, by table (the list order decides between two of your keys):
 | `[keys.databases]` | `new_connection` | New connection |
 | `[keys.databases]` | `edit_connection` | Edit connection |
 | `[keys.databases]` | `delete_connection` | Delete connection |
+| `[keys.databases]` | `new_console` | New console on this connection |
 | `[keys.databases]` | `reload` | Reload metadata |
 | `[keys.result]` | `view_cell` | View value |
 | `[keys.result]` | `prev_tab` | Previous result |

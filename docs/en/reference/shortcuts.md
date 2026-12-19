@@ -78,6 +78,7 @@ changes only whitespace and keyword case, as a single undo step (see [Configurat
 | `a` | New connection |
 | `e` | Edit connection |
 | `d` | Delete connection |
+| `n` | New console on this connection |
 | `R` | Reload metadata |
 | `/` | Filter the tree |
 
@@ -108,6 +109,19 @@ indented JSON (MongoDB documents in relaxed Extended JSON). The movement keys sc
 (`Home`/`End` and `←`/`→` sideways), scrolling past the end loads more rows like the
 grid does, and `y` copies the whole text; `t` again goes back to the grid. A MongoDB
 statement that only prints opens in text.
+
+With the vim keymap the grid also has visual modes, shown on the status bar:
+
+| Key | Action |
+|---|---|
+| `v / V / Ctrl+v` | Select cells / whole rows / whole columns |
+| `o` | Go to the other corner of the selection |
+| `Esc` | Leave visual mode |
+
+In a visual mode every movement key extends the selection (counts too), a search jump
+(`n` / `N`) extends it as well, and `y` copies it and goes back to normal mode. Pressing
+the same key again leaves the mode, another visual key switches to it. Leaving the panel
+keeps the mode and its selection for when you come back.
 
 ## Plan (panel focused, on a result tab that shows a plan)
 

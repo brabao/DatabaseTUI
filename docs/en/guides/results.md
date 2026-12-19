@@ -25,7 +25,8 @@ A MongoDB statement that only prints opens in text.
 
 Select several cells (drag, `Shift`+click or `Shift` plus the arrows, `Ctrl+A`), or a
 whole column by clicking its header (`Shift`+click on another header takes the columns in
-between; `Ctrl+Space` does the same from the keyboard), and the status bar shows, after
+between; `Ctrl+Space` does the same from the keyboard; with the vim keymap, also `v`,
+`V` and `Ctrl+v`, see [Vim mode](vim-mode.md#panels)), and the status bar shows, after
 the result's summary:
 
 ```

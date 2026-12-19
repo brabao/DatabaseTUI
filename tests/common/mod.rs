@@ -14,7 +14,7 @@ pub mod net;
 pub mod screen;
 pub mod ssh_server;
 
-use databasetui::app::keys::{Chord, COMPLETION_HELP, DEFAULT_BINDINGS, VIM_HELP};
+use databasetui::app::keys::{Chord, COMPLETION_HELP, DEFAULT_BINDINGS, GRID_VIM_HELP, VIM_HELP};
 use databasetui::app::nav::NAV_HELP;
 use databasetui::i18n::tr;
 
@@ -64,7 +64,7 @@ pub fn check(page: &str) {
     for (nav, standard, vim) in NAV_HELP {
         find(tr(nav.title()), &[standard.to_string(), vim.to_string()]);
     }
-    for (keys, msg) in COMPLETION_HELP.iter().chain(VIM_HELP) {
+    for (keys, msg) in COMPLETION_HELP.iter().chain(VIM_HELP).chain(GRID_VIM_HELP) {
         let labels: Vec<String> = keys.split(" / ").map(str::to_string).collect();
         find(tr(*msg), &labels);
     }

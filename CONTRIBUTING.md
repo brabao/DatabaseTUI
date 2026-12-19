@@ -155,6 +155,29 @@ We use [Conventional Commits](https://www.conventionalcommits.org/): `feat:`,
 4. CI (fmt, clippy, tests on Linux and macOS, the MSRV 1.94 check, rustdoc, the
    integration tests, cargo-deny, and the installer test with shellcheck) must pass.
 
+### Where CI runs
+
+GitHub's Apple silicon macOS pool (`macos-latest`) often leaves a job waiting 15 minutes
+for a runner and then cancels it; the Intel pool (`macos-15-intel`) starts at once but is
+slower. So `.github/workflows/ci.yml` runs:
+
+- **Pull requests**: everything. On macOS, `test (macos-latest)` is the required check and
+  runs on the Intel pool, so a merge never waits on the Apple silicon pool; `test
+  (macos-arm64)` runs the same tests on Apple silicon, the Macs users have, without being
+  required. Both run `cargo test` and `scripts/test-install.sh`.
+- **A push to `main`** (a merged pull request): the Linux jobs and `test (macos-latest)` on
+  the Intel pool, which starts at once and keeps `main`'s cache warm for pull requests (a
+  cold Intel build of the tests takes about 15 minutes). Apple silicon is left to the pull
+  request, which ran on the same tree, since pull requests are merged by rebase.
+- **Every Monday**: everything on `main`, macOS included, to catch a new stable toolchain
+  or runner image without waiting for a pull request, and to keep `main`'s caches fresh.
+
+A job that GitHub never handed a runner is cancelled after about 15 minutes with no step
+("The job was not acquired by Runner of type hosted"), and the run fails. "Retry unacquired
+jobs" (`.github/workflows/retry-unacquired.yml`) starts when a CI or Release run fails,
+and re-runs those jobs, at most twice. A real failure is never re-run. See
+[docs/RELEASING.md](docs/RELEASING.md#builds-that-never-get-a-runner).
+
 ## Adding a database driver
 
 Drivers live in `src/db/` and implement the `Driver` and `Session` traits
@@ -345,7 +368,8 @@ shellcheck install.sh scripts/*.sh
 scripts/test-install.sh            # SH=dash or SH=bash to pick the shell
 ```
 
-The CI's `install-script` job runs both on Ubuntu and macOS. A change to
+The CI's `install-script` job runs both on Ubuntu; on macOS, the `test (macos-…)` jobs run
+`scripts/test-install.sh`. A change to
 `release.yml`, `install.sh`, `scripts/test-install.sh`, `scripts/release-notes.sh`,
 `Cargo.toml` or `Cargo.lock` also runs the release workflow as a dry run on the pull
 request: it builds and packages every target and keeps the archives as workflow

@@ -25,6 +25,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Internal: the core no longer assumes every connection speaks SQL (`lang`, engine capabilities, absent fields and late columns in results), preparing MongoDB support. No visible change.
 
+## [0.16.0] - 2026-12-17
+
+### Added
+
+- In the Databases panel, `n` (or the new `❯` button on the panel's top border) opens a new
+  console already bound to the selected connection and focuses it. On a database, schema
+  or table row the console uses that row's database (on MySQL and MariaDB, the schema);
+  on the connection's own row, the connection's configured database.
+  Remappable as `new_console` under `[keys.databases]`.
+
+## [0.15.0] - 2026-12-16
+
+### Added
+
+- The AI agent's Free mode no longer holds row locks indefinitely: the server ends an agent
+  transaction left idle for 10 minutes (PostgreSQL's `idle_in_transaction_session_timeout`,
+  MariaDB's `idle_transaction_timeout`), rolling it back, and the status bar and the agent
+  are told. The agent's statements wait at most 10 seconds for a lock (`lock_timeout`;
+  `innodb_lock_wait_timeout` and `lock_wait_timeout` on MySQL and MariaDB) instead of
+  queueing other sessions behind them. A stricter value set on the server stays, and the
+  agent cannot change these settings.
+
+### Fixed
+
+- PostgreSQL: a session the server ended for being idle in a transaction
+  (`idle_in_transaction_session_timeout`) or idle (`idle_session_timeout`) is reported as a
+  lost connection, with its transaction rolled back, instead of as an error of the next
+  statement on a connection that no longer works.
+
+## [0.14.0] - 2026-12-16
+
+### Added
+
+- Run marks in the editor: after a run, each statement that ran shows a mark beside its line
+  number: `✓` done, `✗` error, `⊘` cancelled, and a spinner while it runs. A selection with
+  several statements marks each one. The marks show the tab's last run only and go away as
+  soon as the text changes. The line number column is one cell wider to hold them.
+
+## [0.13.0] - 2026-12-16
+
+### Added
+
+- Visual modes in the result grid with the vim keymap: `v` selects a range of cells, `V`
+  whole rows and `Ctrl+v` whole columns (every loaded row). Movement keys, counts and
+  search jumps extend the selection, `o` goes to its other corner, `y` copies it and goes
+  back to normal mode, and `Esc` or the same key again leaves it. Leaving the panel keeps
+  the mode and its selection for when you come back. The status bar shows the grid's
+  mode (NORMAL, VISUAL, VISUAL LINE, VISUAL BLOCK) while it has the focus.
+
+### Changed
+
+- With the vim keymap, moving the focus from the editor to a panel, or switching tabs,
+  ends an insert in the tab you leave as `Esc` does (a count or a block insert is
+  applied, one undo step). A visual selection stays for when you come back. A dialog
+  keeps the mode. The status bar shows the focused panel's mode. Before, the editor
+  stayed in insert mode and the status bar kept saying INSERT over the panels.
+
 ## [0.12.0] - 2026-12-11
 
 ### Added

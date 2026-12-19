@@ -2113,17 +2113,17 @@ fn popup_stays_right_of_the_gutter_when_scrolled() {
         })
         .unwrap_or_else(|| panic!("no popup: {screen}"));
     // The popup's left border, and where the text starts on the line
-    // above it (after the line number and its space).
+    // above it (after the line number, the run mark column and a space).
     let left = col - 2;
     let line = &rows[row - 2];
     let digit = line
-        .windows(3)
-        .position(|w| w == ['1', ' ', 'x'])
+        .windows(4)
+        .position(|w| w == ['1', ' ', ' ', 'x'])
         .unwrap_or_else(|| panic!("no line 1: {screen}"));
     assert!(
-        left >= digit + 2,
+        left >= digit + 3,
         "popup at {left}, text at {}: {screen}",
-        digit + 2
+        digit + 3
     );
 }
 

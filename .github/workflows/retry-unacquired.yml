@@ -1,0 +1,119 @@
+name: Retry unacquired jobs
+
+# GitHub's macOS arm64 runners are often short: a job then waits ~15 minutes,
+# is cancelled with no step run ("The job was not acquired by Runner of type
+# hosted even after multiple attempts"), and GitHub fails its whole run at once,
+# skipping every job still waiting, even `if: always()` ones. So the re-run is
+# asked from outside the run:
+#
+#   - `workflow_run`: when a CI or Release run ends in failure;
+#   - `workflow_dispatch` with the run's id: tag-release.yml starts it for the
+#     Release run it starts itself, since a run started with GITHUB_TOKEN may
+#     not raise `workflow_run`.
+#
+# It waits until the run is over, then re-runs its failed and cancelled jobs
+# (and the jobs that need them) when, and only when:
+#
+#   - the run is CI or Release and its conclusion is `failure`;
+#   - at least one job was cancelled without running a step (never acquired);
+#   - no job failed for real (a red test stays red for its author to fix);
+#   - the run is on its first or second attempt (at most two re-runs).
+#
+# After a re-run it keeps watching the same run, so a second miss is caught
+# too. It reads the run and asks for the re-run through the API; it checks out
+# no code and uses nothing from the run but its id.
+on:
+  workflow_run:
+    workflows: [CI, Release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Id of the CI or Release run to watch
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# One watcher per run; a second one (both triggers for the same run) waits and
+# then finds nothing left to do.
+concurrency:
+  group: retry-unacquired-${{ inputs.run_id || github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 200
+    permissions:
+      actions: write
+    steps:
+      - name: Re-run the jobs that never got a runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ inputs.run_id || github.event.workflow_run.id }}
+        run: |
+          case "$RUN_ID" in
+            '' | *[!0-9]*) echo "::error::run_id must be a run id (digits only)"; exit 1 ;;
+          esac
+          run="repos/$GH_REPO/actions/runs/$RUN_ID"
+          json="$RUNNER_TEMP/run.json"
+
+          # Waits up to an hour for the run to be over; a macOS job alone can
+          # wait 15 minutes for a runner before it builds.
+          wait_for_run() {
+            for _ in $(seq 1 240); do
+              gh api "$run" > "$json"
+              [ "$(jq -r .status "$json")" = completed ] && return 0
+              sleep 15
+            done
+            echo "::warning::run $RUN_ID is not over after an hour: left as it is"
+            return 1
+          }
+
+          while wait_for_run; do
+            path=$(jq -r .path "$json")
+            conclusion=$(jq -r .conclusion "$json")
+            attempt=$(jq -r .run_attempt "$json")
+            url=$(jq -r .html_url "$json")
+            echo "Run: $url (attempt $attempt, $conclusion, $path)"
+            case "$path" in
+              .github/workflows/ci.yml | .github/workflows/release.yml) ;;
+              *) echo "::error::$path is not CI or Release"; exit 1 ;;
+            esac
+            if [ "$conclusion" != failure ]; then
+              echo "Conclusion $conclusion: nothing to re-run."
+              exit 0
+            fi
+
+            jobs=$(gh api "$run/jobs?filter=latest&per_page=100" \
+              --jq '.jobs[] | [.conclusion, (.steps | length), .name] | @tsv')
+            printf '%s\n' "$jobs"
+            unacquired=$(printf '%s\n' "$jobs" | awk -F'\t' '$1 == "cancelled" && $2 == 0' | wc -l)
+            failed=$(printf '%s\n' "$jobs" | awk -F'\t' '$1 == "failure"' | wc -l)
+            if [ "$unacquired" -eq 0 ]; then
+              echo "No job waiting for a runner was cancelled: nothing to re-run."
+              exit 0
+            fi
+            if [ "$failed" -gt 0 ]; then
+              echo "::notice::$failed job(s) failed for real: not re-run."
+              exit 0
+            fi
+            if [ "$attempt" -ge 3 ]; then
+              echo "::warning::$unacquired job(s) never got a runner, already on attempt $attempt: not re-run again. Re-run $url by hand."
+              exit 0
+            fi
+            if ! gh api -X POST "$run/rerun-failed-jobs" --silent; then
+              echo "::warning::the re-run of $url was refused (already re-run?)"
+              exit 0
+            fi
+            echo "Attempt $attempt: re-ran $unacquired job(s) that never got a runner: $url" | tee -a "$GITHUB_STEP_SUMMARY"
+            # Watch the new attempt, once GitHub has started it.
+            for _ in $(seq 1 40); do
+              sleep 15
+              [ "$(gh api "$run" --jq .run_attempt)" -gt "$attempt" ] && break
+            done
+          done

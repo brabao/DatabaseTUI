@@ -680,6 +680,19 @@ fn databases_new_connection_button() {
     assert!(matches!(t.app.modal(), Some(Modal::ConnectionForm(_))));
 }
 
+#[test]
+fn databases_new_console_button_opens_a_console() {
+    let mut t = TestApp::with_buttons();
+    press(&mut t, Action::DbNewConsole, Focus::Databases);
+    assert_eq!(t.app.tabs().len(), 2);
+    assert_eq!(t.app.tabs().active().connection_id.as_deref(), Some("c1"));
+    assert_eq!(t.app.focus(), Focus::Editor);
+    // Nothing to open a console on in an empty tree.
+    let t = TestApp::with_connections_toml("ai_notice_accepted = true\n");
+    let mut t = buttons_on(t);
+    assert!(panel_hit(&mut t, Action::DbNewConsole, Focus::Databases).is_none());
+}
+
 /// Expands the fixture connection and selects its first child.
 fn select_child_node(t: &mut TestApp) {
     t.plain(KeyCode::F(2));

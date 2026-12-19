@@ -137,13 +137,22 @@ pub fn redact(msg: &str, secret: Option<&Secret>) -> String {
     }
 }
 
+/// PostgreSQL's SQLSTATE `25P03`: the server ended the session, rolling
+/// its transaction back, after `idle_in_transaction_session_timeout`.
+pub const IDLE_IN_TRANSACTION_TIMEOUT: &str = "25P03";
+/// PostgreSQL's SQLSTATE `57P05` (14+): the server ended the session after
+/// `idle_session_timeout`.
+pub const IDLE_SESSION_TIMEOUT: &str = "57P05";
+
 /// Whether `e` means the connection is gone.
 ///
 /// I/O, TLS and protocol errors, a closed pool or a crashed worker, and
 /// the server errors that end the session: SQLSTATE class `08`
 /// (connection exception) and PostgreSQL's `57P01` (terminated by an
-/// administrator), `57P02` (crash shutdown) and `57P03` (cannot connect
-/// now).
+/// administrator), `57P02` (crash shutdown), `57P03` (cannot connect
+/// now), [`IDLE_IN_TRANSACTION_TIMEOUT`] and [`IDLE_SESSION_TIMEOUT`]. The
+/// server sends the last two as it closes the connection, so the next
+/// statement reads them before it would see the closed socket.
 pub fn is_connection_lost(e: &sqlx::Error) -> bool {
     match e {
         sqlx::Error::Io(_)
@@ -152,7 +161,15 @@ pub fn is_connection_lost(e: &sqlx::Error) -> bool {
         | sqlx::Error::PoolClosed
         | sqlx::Error::WorkerCrashed => true,
         sqlx::Error::Database(db) => db.code().is_some_and(|c| {
-            c.starts_with("08") || matches!(c.as_ref(), "57P01" | "57P02" | "57P03")
+            c.starts_with("08")
+                || matches!(
+                    c.as_ref(),
+                    "57P01"
+                        | "57P02"
+                        | "57P03"
+                        | IDLE_IN_TRANSACTION_TIMEOUT
+                        | IDLE_SESSION_TIMEOUT
+                )
         }),
         _ => false,
     }

@@ -4,14 +4,14 @@ expression: "without_timing(&t.screen_sized(80, 24))"
 ---
 ╭ Arquivos ── + +/ ✎ ✗ ╮ 📄  console-1●  × +                                     
 │  📄  a.sql            │╭ 🪶  fixture ─ ▶ ■  ◇ ◆ ≡  ✓ ↺  ⌕ ─────────────────────╮
-│                      ││1 select name from customers                          │
+│                      ││1✓ select name from customers                         │
 │                      ││                                                      │
 │                      ││                                                      │
 │                      ││                                                      │
 │                      ││                                                      │
 │                      ││                                                      │
 ╰──────────────────────╯│                                                      │
-╭ Bancos ─── + ✎ ✗ ↻ ⌕ ╮│                                                      │
+╭ Bancos ─ + ❯ ✎ ✗ ↻ ⌕ ╮│                                                      │
 │▾ 🪶  fixture          ││                                                      │
 │  ▸ 📁  main           ││                                                      │
 │                      ││                                                      │

@@ -244,6 +244,8 @@ pub enum Msg {
     KeyDeleteConnection,
     /// Key help (Databases): reload the connection's metadata.
     KeyReloadConnection,
+    /// Key help (Databases): open a console on the selected connection.
+    KeyNewConsoleHere,
     /// Key help (Output): open the SQL in a new console.
     KeyReopenSql,
     /// Key help (Result): show the previous result tab.
@@ -334,6 +336,12 @@ pub enum Msg {
     /// Completion help note (vim only): the keys in insert mode; arg `key`
     /// (the palette's key).
     CompletionHelpVimNote,
+    /// Result grid help with vim: `v / V / Ctrl+v`.
+    GridHelpVisual,
+    /// Result grid help with vim: `o`.
+    GridHelpOtherCorner,
+    /// Result grid help with vim: `Esc`.
+    GridHelpLeaveVisual,
     /// Vim help: `i a I A o O`.
     VimHelpInsert,
     /// Vim help: `v V Ctrl+v`.
@@ -1294,6 +1302,8 @@ pub enum Msg {
     BtnReload,
     /// Button: create a connection.
     BtnNewConnection,
+    /// Button label (Databases): open a console on the selection.
+    BtnNewConsoleHere,
     /// Button: open the Copy as dialog.
     BtnCopyAs,
     /// Button: previous result or match.
@@ -1366,6 +1376,8 @@ pub enum Msg {
     TipFilterTree,
     /// Tooltip: Add a connection
     TipNewConnection,
+    /// Tooltip (Databases): open a console on the selection.
+    TipNewConsoleHere,
     /// Tooltip: Edit the selected connection
     TipEditConnection,
     /// Tooltip: Remove the selected connection
@@ -2011,6 +2023,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::KeyDeleteConnection) => "Excluir conexão",
         (Locale::En, Msg::KeyReloadConnection) => "Reload metadata",
         (Locale::PtBr, Msg::KeyReloadConnection) => "Recarregar metadados",
+        (Locale::En, Msg::KeyNewConsoleHere) => "New console on this connection",
+        (Locale::PtBr, Msg::KeyNewConsoleHere) => "Novo console nesta conexão",
         (Locale::En, Msg::KeyReopenSql) => "Open SQL in a new console",
         (Locale::PtBr, Msg::KeyReopenSql) => "Abrir SQL em novo console",
         (Locale::En, Msg::KeyPrevResult) => "Previous result",
@@ -2111,6 +2125,12 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         }
         (Locale::En, Msg::HelpVim) => "Vim",
         (Locale::PtBr, Msg::HelpVim) => "Vim",
+        (Locale::En, Msg::GridHelpVisual) => "Select cells / whole rows / whole columns",
+        (Locale::PtBr, Msg::GridHelpVisual) => "Selecionar células / linhas / colunas inteiras",
+        (Locale::En, Msg::GridHelpOtherCorner) => "Go to the other corner of the selection",
+        (Locale::PtBr, Msg::GridHelpOtherCorner) => "Ir para o outro canto da seleção",
+        (Locale::En, Msg::GridHelpLeaveVisual) => "Leave visual mode",
+        (Locale::PtBr, Msg::GridHelpLeaveVisual) => "Sair do modo visual",
         (Locale::En, Msg::VimHelpInsert) => "Enter insert mode",
         (Locale::PtBr, Msg::VimHelpInsert) => "Entrar no modo de inserção",
         (Locale::En, Msg::VimHelpVisual) => "Visual, visual line and visual block",
@@ -3382,6 +3402,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::BtnReload) => "Recarregar",
         (Locale::En, Msg::BtnNewConnection) => "New connection",
         (Locale::PtBr, Msg::BtnNewConnection) => "Nova conexão",
+        (Locale::En, Msg::BtnNewConsoleHere) => "New console",
+        (Locale::PtBr, Msg::BtnNewConsoleHere) => "Novo console",
         (Locale::En, Msg::BtnCopyAs) => "Copy as",
         (Locale::PtBr, Msg::BtnCopyAs) => "Copiar como",
         (Locale::En, Msg::BtnPrev) => "Previous",
@@ -3454,6 +3476,8 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::TipFilterTree) => "Filtra a árvore pelo nome",
         (Locale::En, Msg::TipNewConnection) => "Add a connection",
         (Locale::PtBr, Msg::TipNewConnection) => "Adiciona uma conexão",
+        (Locale::En, Msg::TipNewConsoleHere) => "Open a console on the selected connection",
+        (Locale::PtBr, Msg::TipNewConsoleHere) => "Abre um console na conexão selecionada",
         (Locale::En, Msg::TipEditConnection) => "Edit the selected connection",
         (Locale::PtBr, Msg::TipEditConnection) => "Edita a conexão selecionada",
         (Locale::En, Msg::TipDeleteConnection) => "Remove the selected connection",

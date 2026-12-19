@@ -80,6 +80,7 @@ arquivo inteiro, só muda espaços e a caixa das palavras-chave, num único pass
 | `a` | Nova conexão |
 | `e` | Editar conexão |
 | `d` | Excluir conexão |
+| `n` | Novo console nesta conexão |
 | `R` | Recarregar metadados |
 | `/` | Filtrar árvore |
 
@@ -110,6 +111,19 @@ carregada como JSON indentado (documentos do MongoDB em Extended JSON relaxado).
 de movimento rolam o texto (`Home`/`End` e `←`/`→` para os lados), rolar além do fim
 carrega mais linhas como na grade, e `y` copia o texto inteiro; `t` de novo volta para a
 grade. Um statement do MongoDB que só imprime já abre em texto.
+
+Com o teclado vim, a grade também tem modos visuais, mostrados na barra de status:
+
+| Tecla | Ação |
+|---|---|
+| `v / V / Ctrl+v` | Selecionar células / linhas / colunas inteiras |
+| `o` | Ir para o outro canto da seleção |
+| `Esc` | Sair do modo visual |
+
+Num modo visual, toda tecla de movimento estende a seleção (contagens também), um salto
+da busca (`n` / `N`) também a estende, e `y` copia e volta ao modo normal. A mesma tecla de
+novo sai do modo; outra tecla visual troca para ela. Sair do painel mantém o modo e a
+seleção para quando você voltar.
 
 ## Plano (painel em foco, numa aba de resultado que mostra um plano)
 

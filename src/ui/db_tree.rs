@@ -143,6 +143,16 @@ impl NodeKey {
         }
     }
 
+    /// The schema the node is or is in (`None` above the schema level).
+    fn schema(&self) -> Option<&str> {
+        match self {
+            NodeKey::Group(_) | NodeKey::Conn(_) | NodeKey::Database { .. } => None,
+            NodeKey::Schema { schema, .. }
+            | NodeKey::Table { schema, .. }
+            | NodeKey::Folder { schema, .. } => Some(schema),
+        }
+    }
+
     /// Whether the node belongs to the metadata worker of `key`.
     fn in_scope(&self, key: &MetaKey) -> bool {
         self.conn() == Some(key.conn.as_str()) && self.database() == key.database.as_deref()
@@ -907,6 +917,20 @@ impl DbTree {
         let lines = self.lines(cache);
         let idx = self.resolve(&lines);
         lines.get(idx).and_then(|l| l.conn.clone())
+    }
+
+    /// The schema the selected row is or is in (a leaf's: its folder's);
+    /// `None` above the schema level.
+    pub fn selected_schema(&self, cache: &MetadataCache) -> Option<String> {
+        let lines = self.lines(cache);
+        if lines.is_empty() {
+            return None;
+        }
+        let key = match row_id(&lines, self.resolve(&lines)) {
+            RowId::Node(k) => k,
+            RowId::Leaf { parent, .. } => parent,
+        };
+        key.schema().map(str::to_string)
     }
 
     /// The connection and database the selected row belongs to

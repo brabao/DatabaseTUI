@@ -1,11 +1,13 @@
 //! Running statements: execute/cancel/fetch-more and the tab workers' events.
 
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use jiff::Timestamp;
 
 use super::history::HistoryCommand;
-use super::layout::{compute, BottomTab};
+use super::layout::{compute, BottomTab, Focus};
 use super::nav::NavInput;
 use super::tabs::{EditorTab, Outcome, PendingRun};
 use super::{App, Control, PendingConnect};
@@ -16,11 +18,11 @@ use crate::db::worker::{
     spawn_session, RunKind, SessionCommand, SessionEvent, SessionId, SessionSpec, TxOp, PAGE_SIZE,
 };
 use crate::db::DbError;
-use crate::editor::{Buffer, Pos};
+use crate::editor::{Buffer, Pos, RunMark};
 use crate::i18n::{tr, trf, Msg};
 use crate::lang::{split_statements, Language};
 use crate::output::{EntryUpdate, NewEntry, RunSource, RunStatus};
-use crate::result::{GridOutcome, ResultSet};
+use crate::result::{GridOutcome, GridVisual, ResultSet};
 use crate::result_text::{TextFlavor, TextView};
 use crate::sql::params::{BoundParams, Origin, RunParams};
 use crate::sql::safety::{destructive, DestructiveReason};
@@ -291,6 +293,12 @@ impl App {
             self.set_status(tr(Msg::NoStatement), MessageLevel::Warning);
             return;
         }
+        // Where each statement is written (before its parameters are
+        // filled in): the gutter marks them there.
+        let spans: Vec<Range<usize>> = located
+            .iter()
+            .map(|(sql, at)| *at..at + sql.len())
+            .collect();
         // The parameters come first: everything after (the checks, the
         // confirmations, the run) is about the statements with their values.
         let params = consent.params.take();
@@ -431,7 +439,13 @@ impl App {
             .session_database
             .clone()
             .or_else(|| tab.database.clone());
+        let count = run.statements.len();
         tab.pending = Some(run);
+        if spans.len() == count {
+            tab.mark_run(run_id, &spans);
+        } else {
+            tab.clear_run_marks();
+        }
         if let Some(c) = page_update {
             self.send_history(c);
         }
@@ -701,6 +715,35 @@ impl App {
         if let Some(t) = self.tabs.active_mut().results.active_mut() {
             let (from, to) = t.grid.selected_columns();
             t.grid.select_columns(&t.rs, from, to);
+        }
+    }
+
+    /// The grid's visual keys with the vim keymap (`GRID_VIM_HELP`): `v`,
+    /// `V` and `Ctrl+v` start, switch or leave a visual mode, `o` goes to
+    /// the selection's other corner and `Esc` leaves visual mode. Any other
+    /// key, or another panel, does nothing.
+    pub(super) fn grid_visual_key(&mut self, k: &KeyEvent) {
+        let grid = self.focus == Focus::Bottom && self.vis.bottom == Some(BottomTab::Result);
+        if !grid || self.shows_plan() {
+            return;
+        }
+        let Some(t) = self.tabs.active_mut().results.active_mut() else {
+            return;
+        };
+        if t.rs.columns().is_empty() || t.rs.error.is_some() {
+            return;
+        }
+        let mods = k.modifiers - KeyModifiers::SHIFT;
+        let g = &mut t.grid;
+        match (k.code, mods) {
+            (KeyCode::Char('v'), KeyModifiers::NONE) => g.toggle_visual(GridVisual::Cells),
+            (KeyCode::Char('V'), KeyModifiers::NONE) => g.toggle_visual(GridVisual::Rows),
+            (KeyCode::Char('v' | 'V'), KeyModifiers::CONTROL) => {
+                g.toggle_visual(GridVisual::Columns);
+            }
+            (KeyCode::Char('o'), KeyModifiers::NONE) => g.other_corner(),
+            (KeyCode::Esc, _) => g.leave_visual(),
+            _ => {}
         }
     }
 
@@ -1376,6 +1419,7 @@ fn statement_event(
                 tab.draining = None;
             }
             let replaced = replaced_runs(tab, run_id);
+            tab.set_run_mark(run_id, index, RunMark::Running);
             let mut conn = None;
             if let Some(run) = tab.run_mut(run_id) {
                 conn = Some(run.connection_id.clone());
@@ -1557,6 +1601,7 @@ fn statement_event(
                     }
                 }
             }
+            tab.set_run_mark(run_id, index, RunMark::Ok);
             let mut cmds: Vec<HistoryCommand> = e.into_iter().collect();
             cmds.extend(
                 finish_statement(tab, run_id, index, false)
@@ -1575,6 +1620,12 @@ fn statement_event(
             // drain) reports this alone: older runs never start either.
             let replaced = replaced_runs(tab, run_id);
             let cancelled = error == DbError::Cancelled;
+            let mark = if cancelled {
+                RunMark::Cancelled
+            } else {
+                RunMark::Error
+            };
+            tab.set_run_mark(run_id, index, mark);
             let position = match &error {
                 DbError::Query { position, .. } => *position,
                 _ => None,

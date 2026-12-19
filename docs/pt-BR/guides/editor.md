@@ -3,7 +3,7 @@ title: Editor
 description: "O editor SQL: abas, execução de statements, parâmetros na query, buscar e substituir, paleta de comandos."
 ---
 
-O editor guarda seus arquivos SQL e consoles como abas. Esta página cobre abas e consoles, parâmetros na query, buscar e substituir, a paleta de comandos, como a sessão e os rascunhos são salvos e de onde vêm os ajustes de indentação.
+O editor guarda seus arquivos SQL e consoles como abas. Esta página cobre abas e consoles, parâmetros na query, como cada execução é marcada ao lado dos números de linha, buscar e substituir, a paleta de comandos, como a sessão e os rascunhos são salvos e de onde vêm os ajustes de indentação.
 
 ![Editando SQL em abas](../../media/editor.gif)
 
@@ -71,6 +71,18 @@ produção e de ANALYZE valem para a parte. `[execution]` no `config.toml` escol
 comportamento (veja [Configuração](../reference/config.md#execution)): `"ask"` pergunta,
 `"smallest"` executa sempre a parte mais interna e `"largest"` executa sempre o statement
 inteiro, o que desliga o recurso.
+
+## Marcas de execução ao lado dos números de linha
+
+Depois de uma execução, cada statement executado ganha uma marca ao lado do número da sua linha:
+`✓` quando deu certo, `✗` quando o banco devolveu um erro, `⊘` quando foi cancelado e um
+spinner enquanto ainda está executando. Uma seleção com vários statements marca cada um, então
+um `UPDATE` ou `DELETE` que não devolve linhas mostra como foi sem precisar abrir o Output.
+Quando dois statements começam na mesma linha, a linha mostra o pior dos dois.
+
+As marcas mostram só a última execução da aba: uma nova execução as substitui. Elas ficam
+enquanto você move o cursor, seleciona ou rola o texto, e somem assim que o texto muda
+(digitar, apagar, colar, desfazer). Elas não são salvas com a aba.
 
 ## Buscar e substituir
 
