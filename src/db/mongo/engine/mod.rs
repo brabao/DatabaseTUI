@@ -3,10 +3,12 @@
 //! **Thread.** Each session that runs a statement owns one [`Engine`]: an OS thread with an
 //! 8 MiB stack that owns the QuickJS runtime and context (neither is `Send`) and takes
 //! requests over a channel. The context persists across statements, so variables a
-//! statement defines are there for the next one; top-level `const`/`let` become `var` of
-//! the same length first ([`rewrite_declarations`]), or running the same statement twice
-//! would fail with "redeclaration". Backend calls (from the shell API) run on the session's
-//! tokio runtime with `Handle::block_on` from this thread.
+//! statement defines are there for the next one. Before the evaluation, a top-level
+//! `const`/`let` becomes a `var` of the same length and a top-level `class X` becomes
+//! `var X = class X` ([`rewrite_declarations`], which maps error positions back to the
+//! text typed), or running the same statement twice would fail with "redeclaration".
+//! Backend calls (from the shell API) run on the session's tokio runtime with
+//! `Handle::block_on` from this thread.
 //!
 //! **Sandbox.** The context has the standard intrinsics only: no `quickjs-libc` (no `std`,
 //! `os`, `scriptArgs`), no module loader (`import()` rejects), no timers, no network. The
@@ -71,7 +73,7 @@ use crate::db::mongo::barrier::Policy;
 use crate::db::mongo::convert::relaxed_json;
 use crate::db::DbError;
 use crate::i18n::{tr, trf, Msg};
-use crate::mongo::rewrite_declarations;
+use crate::mongo::{rewrite_declarations, Rewritten};
 
 /// The engine's heap limit (plan decision 14).
 pub const MEMORY_LIMIT: usize = 256 << 20;
@@ -589,9 +591,10 @@ impl Worker {
                     // interrupted: only the engine's drop stops this.
                     self.shared.generation.set(u64::MAX);
                     self.shared.stops.set(0);
-                    let out = self
-                        .context
-                        .with(|ctx| point_db(&ctx, &db).map_err(|e| self.error(&ctx, "", e)));
+                    let out = self.context.with(|ctx| {
+                        point_db(&ctx, &db)
+                            .map_err(|e| self.error(&ctx, &Rewritten::unchanged(""), e))
+                    });
                     let _ = reply.send(out);
                 }
             }
@@ -603,9 +606,9 @@ impl Worker {
         self.shared.stops.set(0);
         *self.shared.kept.borrow_mut() = None;
         *self.shared.log.borrow_mut() = Log::default();
-        let src = rewrite_declarations(stmt);
+        let stmt = rewrite_declarations(stmt);
         let result = self.context.with(|ctx| {
-            let result = self.statement(&ctx, stmt, src);
+            let result = self.statement(&ctx, &stmt);
             // The next statement has the whole heap again.
             self.shared.unclamp(&ctx);
             result
@@ -621,15 +624,15 @@ impl Worker {
         Evaluated { log, result }
     }
 
-    fn statement<'js>(&self, ctx: &Ctx<'js>, stmt: &str, src: String) -> Result<Final, DbError> {
+    fn statement<'js>(&self, ctx: &Ctx<'js>, stmt: &Rewritten) -> Result<Final, DbError> {
         let mut opts = EvalOptions::default();
         opts.strict = false;
-        let outcome =
-            ctx.eval_with_options::<Value, _>(src, opts)
-                .and_then(|v| match v.as_promise() {
-                    Some(p) => p.finish::<Value>(),
-                    None => Ok(v),
-                });
+        let outcome = ctx
+            .eval_with_options::<Value, _>(stmt.src.as_str(), opts)
+            .and_then(|v| match v.as_promise() {
+                Some(p) => p.finish::<Value>(),
+                None => Ok(v),
+            });
         // Read the exception first: a job that throws would replace it.
         let outcome = outcome.map_err(|e| self.error(ctx, stmt, e));
         // Reactions the statement queued and did not wait for run now, not in the next one.
@@ -665,7 +668,7 @@ impl Worker {
     }
 
     /// The statement error of a failed evaluation.
-    fn error<'js>(&self, ctx: &Ctx<'js>, stmt: &str, err: rquickjs::Error) -> DbError {
+    fn error<'js>(&self, ctx: &Ctx<'js>, stmt: &Rewritten, err: rquickjs::Error) -> DbError {
         let exception = match err {
             rquickjs::Error::Exception => Some(ctx.catch()),
             _ => None,
@@ -840,10 +843,11 @@ fn classify(b: Bson) -> Final {
     }
 }
 
-/// The byte offset in `stmt` of the first `eval_script:LINE:COLUMN` of a QuickJS stack
-/// (plan decision 26); lines and columns count from 1, columns in UTF-8 bytes (as
-/// QuickJS-ng counts them).
-fn stack_position(stmt: &str, stack: &str) -> Option<usize> {
+/// The byte offset in the statement typed of the first `eval_script:LINE:COLUMN` of a
+/// QuickJS stack (plan decision 26); lines and columns count from 1, columns in UTF-8 bytes
+/// (as QuickJS-ng counts them). They point into [`Rewritten::src`], the text evaluated, and
+/// [`Rewritten::original`] takes the byte back to the original.
+fn stack_position(stmt: &Rewritten, stack: &str) -> Option<usize> {
     const MARK: &str = "eval_script:";
     let at = stack.find(MARK)? + MARK.len();
     let mut nums = stack[at..]
@@ -852,15 +856,16 @@ fn stack_position(stmt: &str, stack: &str) -> Option<usize> {
         .map(|n| n.parse::<usize>().ok());
     let line = nums.next()??;
     let column = nums.next()??;
+    let src = &stmt.src;
     let line_start = if line <= 1 {
         0
     } else {
-        stmt.match_indices('\n').nth(line - 2)?.0 + 1
+        src.match_indices('\n').nth(line - 2)?.0 + 1
     };
-    let rest = &stmt[line_start..];
+    let rest = &src[line_start..];
     let line_text = &rest[..rest.find('\n').unwrap_or(rest.len())];
     let offset = line_text.floor_char_boundary(column.saturating_sub(1));
-    Some(line_start + offset)
+    Some(stmt.original(line_start + offset))
 }
 
 #[cfg(test)]
@@ -1000,6 +1005,48 @@ mod tests {
             assert!(e.eval("let k = 1", n).await.result.is_ok());
         }
         assert_eq!(scalar(&e, "ids.length + k", 3).await, Bson::Int32(3));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rerunning_a_class_works() {
+        let e = engine("fake://engine-class", Policy::ReadsOnly);
+        assert!(e
+            .eval("class A { m() { return 1 } }", 1)
+            .await
+            .result
+            .is_ok());
+        assert!(e
+            .eval("class A { m() { return 2 } }", 2)
+            .await
+            .result
+            .is_ok());
+        assert_eq!(scalar(&e, "new A().m()", 3).await, Bson::Int32(2));
+        assert!(e.eval("class B {} B.x = 7", 4).await.result.is_ok());
+        assert_eq!(scalar(&e, "B.x", 5).await, Bson::Int32(7));
+        // The error position points into the text typed: the same statement in parentheses is
+        // not rewritten, and its position is one byte further.
+        let pos = |r: Option<DbError>| match r {
+            Some(DbError::Query {
+                position: Some(p), ..
+            }) => p,
+            other => panic!("{other:?}"),
+        };
+        let declared = pos(e
+            .eval("class E { static x = noSuch() }", 6)
+            .await
+            .result
+            .err());
+        let wrapped = pos(e
+            .eval("(class E { static x = noSuch() })", 7)
+            .await
+            .result
+            .err());
+        assert_eq!(declared + 1, wrapped);
+        assert!(declared >= "class E { static x = ".len());
+        // Past the `;` inserted after the body too.
+        let src = "class F {} nope";
+        let after = pos(e.eval(src, 8).await.result.err());
+        assert_eq!(after, src.find("nope").unwrap());
     }
 
     #[tokio::test(flavor = "multi_thread")]

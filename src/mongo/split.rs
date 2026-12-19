@@ -136,18 +136,61 @@ pub fn classify(stmt: &str) -> StatementKind {
     }
 }
 
-/// Turns a top-level `const` or `let` declaration into a `var` of the same
-/// length, so the statement can run again in the persistent context (which
-/// refuses to redeclare a lexical binding) and error positions hold.
+/// A statement ready for the persistent context (see [`rewrite_declarations`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rewritten {
+    /// The text to evaluate.
+    pub src: String,
+    /// Where text was inserted, in order: (byte of the original, bytes inserted). At most
+    /// two entries (`var X = ` and the `;` after the class body).
+    inserted: Vec<(usize, usize)>,
+}
+
+impl Rewritten {
+    /// `stmt` as it is: every byte maps to itself.
+    pub fn unchanged(stmt: &str) -> Self {
+        Rewritten {
+            src: stmt.to_string(),
+            inserted: Vec::new(),
+        }
+    }
+
+    /// The byte of the original statement that byte `at` of [`Rewritten::src`] comes from
+    /// (a byte inside inserted text maps to where it was inserted).
+    pub fn original(&self, at: usize) -> usize {
+        let mut shift = 0;
+        for &(pos, len) in &self.inserted {
+            let start = pos + shift;
+            if at < start {
+                break;
+            }
+            if at < start + len {
+                return pos;
+            }
+            shift += len;
+        }
+        at - shift
+    }
+}
+
+/// Rewrites a top-level declaration so the statement can run again in the persistent
+/// context, which refuses to redeclare a lexical binding.
 ///
-/// Only the first significant token counts, and `let` only when a binding
-/// follows (an identifier, `[` or `{`): `let = 1` is plain JavaScript.
-pub fn rewrite_declarations(stmt: &str) -> String {
-    let mut sig = tokenize(stmt)
-        .into_iter()
+/// Only the first significant token counts. A `const` or `let` becomes a `var` of the same
+/// length (`let` only when a binding follows: an identifier, `[` or `{`; `let = 1` is plain
+/// JavaScript). A `class X` becomes `var X = class X`, and, when anything significant
+/// follows the `}` that closes the class body, a `;` goes right after that `}`
+/// (`class A {} A.x = 1` is one valid line, `var A = class A {} A.x = 1` is not). The body
+/// is the first `{` outside every `()`, `[]` and `{}` after the name, so an `extends`
+/// expression stays out of it. Anonymous classes are left alone. Error positions go back to
+/// the original through [`Rewritten::original`].
+pub fn rewrite_declarations(stmt: &str) -> Rewritten {
+    let tokens = tokenize(stmt);
+    let mut sig = tokens
+        .iter()
         .filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment));
     let Some(first) = sig.next() else {
-        return stmt.to_string();
+        return Rewritten::unchanged(stmt);
     };
     let replacement = match &stmt[first.start..first.end] {
         "const" => "var  ",
@@ -156,18 +199,63 @@ pub fn rewrite_declarations(stmt: &str) -> String {
                 n.kind == TokenKind::Identifier || matches!(&stmt[n.start..n.end], "[" | "{")
             });
             if !binds {
-                return stmt.to_string();
+                return Rewritten::unchanged(stmt);
             }
             "var"
         }
-        _ => return stmt.to_string(),
+        "class" => return rewrite_class(stmt, first.start, sig),
+        _ => return Rewritten::unchanged(stmt),
     };
-    format!(
-        "{}{}{}",
-        &stmt[..first.start],
-        replacement,
-        &stmt[first.end..]
-    )
+    // Same length: every byte maps to itself.
+    Rewritten {
+        src: format!(
+            "{}{}{}",
+            &stmt[..first.start],
+            replacement,
+            &stmt[first.end..]
+        ),
+        inserted: Vec::new(),
+    }
+}
+
+/// `class X …` starting at byte `at` of `stmt`, with `sig` the significant tokens after
+/// `class`, as `var X = class X …` (see [`rewrite_declarations`]).
+fn rewrite_class<'t>(stmt: &str, at: usize, mut sig: impl Iterator<Item = &'t Token>) -> Rewritten {
+    let Some(name) = sig.next().filter(|n| n.kind == TokenKind::Identifier) else {
+        return Rewritten::unchanged(stmt);
+    };
+    let prefix = format!("var {} = ", &stmt[name.start..name.end]);
+    let mut inserted = vec![(at, prefix.len())];
+    // The `}` that closes the body, and whether anything significant follows it.
+    let mut depth = 0usize;
+    let mut in_body = false;
+    let mut close = None;
+    for t in sig.by_ref() {
+        if t.kind != TokenKind::Punct {
+            continue;
+        }
+        match &stmt[t.start..t.end] {
+            "{" if depth == 0 && !in_body => {
+                in_body = true;
+                depth = 1;
+            }
+            "(" | "[" | "{" | "${" => depth += 1,
+            ")" | "]" | "}" => {
+                depth = depth.saturating_sub(1);
+                if in_body && depth == 0 {
+                    close = Some(t.end);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut src = format!("{}{prefix}{}", &stmt[..at], &stmt[at..]);
+    if let (Some(end), Some(_)) = (close, sig.next()) {
+        src.insert(end + prefix.len(), ';');
+        inserted.push((end, 1));
+    }
+    Rewritten { src, inserted }
 }
 
 #[cfg(test)]
@@ -261,10 +349,70 @@ mod tests {
             ("x.let = 1", "x.let = 1"),
             ("let = 5", "let = 5"),
             ("let [a] = o", "var [a] = o"),
-            ("class A {}", "class A {}"),
         ] {
-            assert_eq!(rewrite_declarations(src), want, "{src}");
-            assert_eq!(rewrite_declarations(src).len(), src.len());
+            let r = rewrite_declarations(src);
+            assert_eq!(r.src, want, "{src}");
+            assert_eq!(r.src.len(), src.len());
+            assert!(r.inserted.is_empty(), "{src}");
+            assert_eq!(r.original(4), 4, "{src}");
         }
+    }
+
+    #[test]
+    fn a_top_level_class_becomes_a_var() {
+        let r = rewrite_declarations("class A extends B { m() {} }");
+        assert_eq!(r.src, "var A = class A extends B { m() {} }");
+        assert_eq!(r.original(8), 0, "`class` maps to itself");
+        assert_eq!(
+            r.original(r.src.find("B {").unwrap()),
+            "class A extends ".len()
+        );
+        assert_eq!(
+            r.original(2),
+            0,
+            "inside the insertion: where it was inserted"
+        );
+        for same in ["class {}", "x = class A {}", "// c\nclass", "classy = 1"] {
+            assert_eq!(rewrite_declarations(same).src, same, "{same}");
+        }
+        let c = rewrite_declarations("// c\nclass K {}");
+        assert_eq!(c.src, "// c\nvar K = class K {}");
+        // Something after the body: a `;` keeps it a separate statement.
+        let t = rewrite_declarations("class A extends mix({a: 1}) { m() {} } A.x = 1");
+        assert_eq!(
+            t.src,
+            "var A = class A extends mix({a: 1}) { m() {} }; A.x = 1"
+        );
+        let x = t.src.find("A.x").unwrap();
+        assert_eq!(
+            t.original(x),
+            "class A extends mix({a: 1}) { m() {} } ".len()
+        );
+        assert_eq!(
+            rewrite_declarations("class A { m() {} } // done").src,
+            "var A = class A { m() {} } // done"
+        );
+        assert_eq!(
+            rewrite_declarations("class A { m() {").src,
+            "var A = class A { m() {",
+            "no pair: no `;`"
+        );
+    }
+
+    #[test]
+    fn an_anonymous_or_extends_only_class_is_left_alone() {
+        for same in ["class extends B {}", "class {} x = 1"] {
+            let r = rewrite_declarations(same);
+            assert_eq!(r.src, same, "{same}");
+            assert!(r.inserted.is_empty(), "{same}");
+        }
+    }
+
+    #[test]
+    fn unchanged_maps_every_byte_to_itself() {
+        let r = Rewritten::unchanged("db.c.find()");
+        assert_eq!(r.src, "db.c.find()");
+        assert_eq!(r.original(5), 5);
+        assert_eq!(r, rewrite_declarations("db.c.find()"));
     }
 }

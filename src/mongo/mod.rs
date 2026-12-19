@@ -11,4 +11,4 @@ pub mod uri;
 
 pub use lexer::{tokenize, tokenize_from, LexState};
 pub use shell::{parse, ShellCommand};
-pub use split::{classify, rewrite_declarations, split_statements, statement_at};
+pub use split::{classify, rewrite_declarations, split_statements, statement_at, Rewritten};
