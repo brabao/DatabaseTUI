@@ -131,10 +131,11 @@ atualiza o rótulo. Os arquivos e a sessão lembram a database de cada aba.
 
 Para começar um console numa conexão sem passar pelo `F6`, selecione-a no painel Bancos e
 aperte `n`: um console novo abre nessa conexão e ganha o foco. Numa linha de database,
-schema ou tabela, o console usa a database daquela linha (no MySQL e no MariaDB, o schema é
-a database); na linha da própria conexão, a database configurada na conexão (no PostgreSQL
-sem uma, o nome do usuário, como ao conectar). O botão `❯` na borda de cima do painel faz o
-mesmo.
+schema, tabela ou coleção, o console usa a database daquela linha (no MySQL e no MariaDB, o
+schema é a database); na linha da própria conexão, a database configurada na conexão (no
+PostgreSQL sem uma, o nome do usuário, como ao conectar; no MongoDB sem uma, `test`, como no
+mongosh). Numa conexão MongoDB o console recebe JavaScript no estilo do mongosh, como
+qualquer aba nela. O botão `❯` na borda de cima do painel faz o mesmo.
 
 ## Versões do servidor
 
