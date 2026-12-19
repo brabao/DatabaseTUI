@@ -2729,3 +2729,27 @@ Task 16):
   nos dois (`secret_options_are_masked_while_typed`).
 - (d) `do f(); while (x)` virava dois statements: `while` continua o statement só quando fecha
   um `do` pendente (`do_while_is_one_statement`).
+
+## Integração da main (`c12b0ba`, depois da Task 3)
+
+A `main` chegou à 0.16.0 com modos visuais na grade, marca de execução por statement ao lado
+do número da linha e o console aberto na seleção do painel Databases (`n` e o botão `❯`). Ela
+foi integrada por merge em `c12b0ba`, seguida de adaptações ao MongoDB (`d9a097e`..`2d64013`).
+Correções que valem para as tasks seguintes:
+
+1. Global Constraints (snapshots): os quatro `mongo_flow__*` mudaram de novo no merge (`1 ` →
+   `1✓ `, a marca de execução da `main`). Toda tela de execução do Mongo mostra essa coluna.
+2. Global Constraints (`CHANGELOG.md` só na Task 16): `3dd45eb` já editou a entrada do
+   MongoDB em `[Unreleased]` (o `n`). `[Unreleased]` fica acima das seções lançadas.
+3. Decisão 10, "Pontos que o compilador não acusa" e Task 13: há um quinto lugar com a regra
+   "o nível de schema é o database", `App::open_console_on_selection` em `src/app/dbpanel.rs`;
+   a Task 13 também o troca por `catalog_from_tab` (e `switch_database`, no mesmo arquivo, se
+   tiver a mesma regra).
+4. Task 11: as pastas de campos e índices são linhas novas para o `n`. Depois do snapshot de
+   `mongo_tree_fields_snapshot`, `n` numa linha de campo abre um console MongoShell da conexão
+   no database da pasta (afirmar `connection_id` e `database`). Os snapshots novos da árvore
+   mostram a calha do editor uma célula mais larga (esperado).
+5. Task 15: com `do … while` num statement só, a execução ganha uma marca só; acrescentar
+   esse caso a `tests/mongo_flow.rs::each_statement_of_a_mongo_run_gets_its_mark_on_its_line`.
+6. Task 16: o texto do CHANGELOG a substituir já tem a cláusula do `n` ("(`n` on one opens a
+   console in that database)"); a redação nova a mantém.
