@@ -63,8 +63,9 @@
 //! collections of BSON documents, [`register_fake_docs`] registers it by host, and
 //! [`fake_docs_backend`] gives the [`MongoBackend`] the engine and session tests run against;
 //! a `mongodb` connection to its host opens a real `MongoSession` over it.
-//! It answers equality filters, one-key sorts, `skip`, `limit`, inclusion and exclusion
-//! projections and `$match`/`$limit` pipelines; anything else is a
+//! It is strict: it answers only equality filters on plain first-level keys (no operators,
+//! dotted paths or `null`), one-key sorts, `skip`, `limit`, inclusion and exclusion
+//! projections, `$match`/`$limit`/`$sample` pipelines; anything else is a
 //! [`DbError::Query`]. [`FakeDocsServer`] records every operation, its comment and the
 //! comments `kill_ops` was asked to kill.
 //!
@@ -1132,6 +1133,10 @@ pub struct FakeDocs {
     deny_list_databases: bool,
     /// What `kill_ops` fails with, if anything.
     kill_ops_error: Option<DbError>,
+    /// What `list_indexes` answers per `(database, collection)`.
+    indexes: Vec<(String, String, Vec<Document>)>,
+    /// The error every `aggregate` cursor of a `(database, collection)` opens with.
+    aggregate_failures: Vec<(String, String, DbError)>,
 }
 
 impl FakeDocs {
@@ -1145,6 +1150,8 @@ impl FakeDocs {
             hold_reads: false,
             deny_list_databases: false,
             kill_ops_error: None,
+            indexes: Vec::new(),
+            aggregate_failures: Vec::new(),
         }
     }
 
@@ -1202,6 +1209,22 @@ impl FakeDocs {
         self.kill_ops_error = Some(error);
         self
     }
+
+    /// What `list_indexes` answers for `db.coll`; without a call it answers the `_id_` index
+    /// alone.
+    pub fn indexes(mut self, db: &str, coll: &str, docs: Vec<Document>) -> Self {
+        self.indexes.retain(|(d, c, _)| !(d == db && c == coll));
+        self.indexes.push((db.to_owned(), coll.to_owned(), docs));
+        self
+    }
+
+    /// Makes every `aggregate` cursor on `db.coll` fail with `error` (the operation is
+    /// recorded first).
+    pub fn fail_aggregate(mut self, db: &str, coll: &str, error: DbError) -> Self {
+        self.aggregate_failures
+            .push((db.to_owned(), coll.to_owned(), error));
+        self
+    }
 }
 
 #[derive(Default)]
@@ -1209,6 +1232,7 @@ struct DocsLog {
     ops: Vec<String>,
     comments: Vec<String>,
     killed: Vec<String>,
+    cursors: Vec<CursorRequest>,
 }
 
 struct DocsState {
@@ -1261,6 +1285,11 @@ impl FakeDocsServer {
         lock(&self.0.log).comments.clone()
     }
 
+    /// Every [`CursorRequest`] `open_cursor` received, in order (refused ones included).
+    pub fn cursor_requests(&self) -> Vec<CursorRequest> {
+        lock(&self.0.log).cursors.clone()
+    }
+
     /// The comments `kill_ops` was asked to kill, in order.
     pub fn killed(&self) -> Vec<String> {
         lock(&self.0.log).killed.clone()
@@ -1305,6 +1334,43 @@ fn as_f64(b: &Bson) -> Option<f64> {
     }
 }
 
+/// Refuses what the fake cannot answer: only equality on first-level keys without `.` or
+/// `$`, against values that are not `null` nor an operator document.
+fn check_filter(filter: &Document) -> Result<(), DbError> {
+    let supported = filter.iter().all(|(k, v)| {
+        !k.contains('.')
+            && !k.starts_with('$')
+            && match v {
+                Bson::Null => false,
+                Bson::Document(d) => d.keys().next().is_none_or(|first| !first.starts_with('$')),
+                _ => true,
+            }
+    });
+    if supported {
+        Ok(())
+    } else {
+        Err(fake_query("fake: unsupported filter"))
+    }
+}
+
+/// Refuses projections other than first-level keys without `.` or `$` set to a number or
+/// a boolean.
+fn check_projection(projection: &Document) -> Result<(), DbError> {
+    let supported = projection.iter().all(|(k, v)| {
+        !k.contains('.')
+            && !k.starts_with('$')
+            && matches!(
+                v,
+                Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) | Bson::Boolean(_)
+            )
+    });
+    if supported {
+        Ok(())
+    } else {
+        Err(fake_query("fake: unsupported projection"))
+    }
+}
+
 /// Equality as the server sees it: numbers compare by value across types.
 fn bson_eq(a: &Bson, b: &Bson) -> bool {
     match (as_f64(a), as_f64(b)) {
@@ -1344,7 +1410,9 @@ fn truthy(b: &Bson) -> bool {
 fn project(doc: Document, projection: &Document) -> Document {
     let id_kept = projection.get("_id").is_none_or(truthy);
     let others: Vec<_> = projection.iter().filter(|(k, _)| *k != "_id").collect();
-    let inclusion = others.iter().any(|(_, v)| truthy(v));
+    // `{_id: 1}` alone is an inclusion of `_id` only.
+    let inclusion = others.iter().any(|(_, v)| truthy(v))
+        || (others.is_empty() && projection.get("_id").is_some_and(truthy));
     let mut out = Document::new();
     for (k, v) in doc {
         let keep = if k == "_id" {
@@ -1361,7 +1429,11 @@ fn project(doc: Document, projection: &Document) -> Document {
     out
 }
 
-fn run_find(mut docs: Vec<Document>, spec: &FindSpec) -> Vec<Document> {
+fn run_find(mut docs: Vec<Document>, spec: &FindSpec) -> Result<Vec<Document>, DbError> {
+    check_filter(&spec.filter)?;
+    if let Some(p) = &spec.projection {
+        check_projection(p)?;
+    }
     docs.retain(|d| matches_filter(d, &spec.filter));
     if let Some((key, dir)) = spec.sort.as_ref().and_then(|s| s.iter().next()) {
         let desc = as_f64(dir).is_some_and(|n| n < 0.0);
@@ -1379,10 +1451,10 @@ fn run_find(mut docs: Vec<Document>, spec: &FindSpec) -> Vec<Document> {
     if let Some(limit) = spec.limit.filter(|n| *n != 0) {
         docs.truncate(usize::try_from(limit.unsigned_abs()).unwrap_or(usize::MAX));
     }
-    match &spec.projection {
+    Ok(match &spec.projection {
         Some(p) => docs.into_iter().map(|d| project(d, p)).collect(),
         None => docs,
-    }
+    })
 }
 
 fn run_pipeline(mut docs: Vec<Document>, pipeline: &[Document]) -> Result<Vec<Document>, DbError> {
@@ -1390,11 +1462,19 @@ fn run_pipeline(mut docs: Vec<Document>, pipeline: &[Document]) -> Result<Vec<Do
         let mut it = stage.iter();
         match (it.next(), it.next()) {
             (Some((name, Bson::Document(f))), None) if name == "$match" => {
+                check_filter(f)?;
                 docs.retain(|d| matches_filter(d, f));
             }
             (Some((name, n)), None) if name == "$limit" => {
                 let n = as_f64(n).unwrap_or(0.0).max(0.0) as usize;
                 docs.truncate(n);
+            }
+            (Some((name, Bson::Document(f))), None) if name == "$sample" => {
+                let size = f.get("size").filter(|_| f.len() == 1).and_then(as_f64);
+                match size {
+                    Some(n) if n >= 1.0 && n.fract() == 0.0 => docs.truncate(n as usize),
+                    _ => return Err(fake_query("fake: unsupported stage")),
+                }
             }
             _ => return Err(fake_query("fake: unsupported stage")),
         }
@@ -1454,12 +1534,15 @@ impl MongoBackend for FakeDocsBackend {
         req: &CursorRequest,
         comment: &str,
     ) -> Result<Box<dyn DocStream>, DbError> {
-        let (op, ns, docs) = match req {
-            CursorRequest::Find { db, coll, spec } => (
-                format!("find {db}.{coll}"),
-                format!("{db}.{coll}"),
-                run_find(self.0.docs_of(db, coll), spec),
-            ),
+        lock(&self.0.log).cursors.push(req.clone());
+        let (ns, docs) = match req {
+            CursorRequest::Find { db, coll, spec } => {
+                self.0.record(format!("find {db}.{coll}"), comment);
+                (
+                    format!("{db}.{coll}"),
+                    run_find(self.0.docs_of(db, coll), spec)?,
+                )
+            }
             CursorRequest::Aggregate {
                 db, coll, pipeline, ..
             } => {
@@ -1468,11 +1551,20 @@ impl MongoBackend for FakeDocsBackend {
                     None => (db.clone(), Vec::new()),
                 };
                 self.0.record(format!("aggregate {ns}"), comment);
-                let docs = run_pipeline(docs, pipeline)?;
-                return Ok(Box::new(FakeDocStream::new(&self.0, ns, docs)));
+                if let Some(c) = coll {
+                    let failure = self
+                        .0
+                        .spec
+                        .aggregate_failures
+                        .iter()
+                        .find(|(d, n, _)| d == db && n == c);
+                    if let Some((_, _, error)) = failure {
+                        return Err(error.clone());
+                    }
+                }
+                (ns, run_pipeline(docs, pipeline)?)
             }
         };
-        self.0.record(op, comment);
         Ok(Box::new(FakeDocStream::new(&self.0, ns, docs)))
     }
 
@@ -1493,7 +1585,7 @@ impl MongoBackend for FakeDocsBackend {
             limit: limit.map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
             ..Default::default()
         };
-        Ok(run_find(self.0.docs_of(db, coll), &spec).len() as u64)
+        Ok(run_find(self.0.docs_of(db, coll), &spec)?.len() as u64)
     }
 
     async fn estimated_count(&self, db: &str, coll: &str, comment: &str) -> Result<u64, DbError> {
@@ -1511,6 +1603,7 @@ impl MongoBackend for FakeDocsBackend {
     ) -> Result<Vec<Bson>, DbError> {
         self.0.record(format!("distinct {db}.{coll}"), comment);
         self.0.maybe_hold().await;
+        check_filter(&filter)?;
         let mut out: Vec<Bson> = Vec::new();
         for d in self.0.docs_of(db, coll) {
             if !matches_filter(&d, &filter) {
@@ -1532,7 +1625,16 @@ impl MongoBackend for FakeDocsBackend {
         comment: &str,
     ) -> Result<Vec<Document>, DbError> {
         self.0.record(format!("listIndexes {db}.{coll}"), comment);
-        Ok(vec![doc! {"v": 2, "key": {"_id": 1}, "name": "_id_"}])
+        let custom = self
+            .0
+            .spec
+            .indexes
+            .iter()
+            .find(|(d, c, _)| d == db && c == coll);
+        Ok(match custom {
+            Some((_, _, docs)) => docs.clone(),
+            None => vec![doc! {"v": 2, "key": {"_id": 1}, "name": "_id_"}],
+        })
     }
 
     async fn run_command(&self, db: &str, cmd: Document) -> Result<Document, DbError> {
@@ -1820,5 +1922,179 @@ mod tests {
         assert!(b.list_databases("k").await.is_err());
         assert!(server.ops().contains(&"command d ping".to_string()));
         assert!(server.ops().contains(&"listDatabases".to_string()));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fake_docs_refuses_what_it_cannot_answer() {
+        register_fake_docs(FakeDocs::new("fake://docs-strict").collection(
+            "loja",
+            "p",
+            vec![doc! {"_id": 1, "a": {"b": 1}}],
+        ));
+        let b = fake_docs_backend("fake://docs-strict").unwrap();
+        for filter in [
+            doc! {"a": {"$gt": 1}},
+            doc! {"$or": [{"a": 1}]},
+            doc! {"a.b": 1},
+            doc! {"a": null},
+        ] {
+            let spec = FindSpec {
+                filter: filter.clone(),
+                ..Default::default()
+            };
+            let req = CursorRequest::Find {
+                db: "loja".into(),
+                coll: "p".into(),
+                spec,
+            };
+            let err = b.open_cursor(&req, "c").await.err().expect("refused");
+            assert!(
+                err.to_string().contains("fake: unsupported filter"),
+                "{filter}: {err}"
+            );
+            let err = b
+                .count_documents("loja", "p", filter.clone(), None, None, "c")
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("fake: unsupported filter"),
+                "{filter}: {err}"
+            );
+        }
+        for projection in [doc! {"a.b": 1}, doc! {"a": {"$slice": 1}}] {
+            let spec = FindSpec {
+                projection: Some(projection.clone()),
+                ..Default::default()
+            };
+            let req = CursorRequest::Find {
+                db: "loja".into(),
+                coll: "p".into(),
+                spec,
+            };
+            let err = b.open_cursor(&req, "c").await.err().expect("refused");
+            assert!(
+                err.to_string().contains("fake: unsupported projection"),
+                "{projection}"
+            );
+        }
+        // Equality on a plain subdocument is still understood.
+        let spec = FindSpec {
+            filter: doc! {"a": {"b": 1}},
+            ..Default::default()
+        };
+        let req = CursorRequest::Find {
+            db: "loja".into(),
+            coll: "p".into(),
+            spec,
+        };
+        assert_eq!(
+            b.open_cursor(&req, "c")
+                .await
+                .unwrap()
+                .next_batch(9)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fake_docs_sample_indexes_and_failures() {
+        let server = register_fake_docs(
+            FakeDocs::new("fake://docs-sample")
+                .collection(
+                    "loja",
+                    "p",
+                    (1..=5).map(|n| doc! {"_id": n, "k": n}).collect(),
+                )
+                .indexes(
+                    "loja",
+                    "p",
+                    vec![doc! {"v": 2, "key": {"k": 1}, "name": "k_1", "unique": true}],
+                )
+                .collection("loja", "q", vec![doc! {"_id": 1}])
+                .fail_aggregate(
+                    "loja",
+                    "q",
+                    DbError::Query {
+                        message: "boom".into(),
+                        position: None,
+                    },
+                ),
+        );
+        let b = fake_docs_backend("fake://docs-sample").unwrap();
+        let sample = CursorRequest::Aggregate {
+            db: "loja".into(),
+            coll: Some("p".into()),
+            pipeline: vec![doc! {"$sample": {"size": 2}}],
+            batch_size: Some(2),
+            max_time_ms: Some(15_000),
+            hint: None,
+        };
+        let docs = b
+            .open_cursor(&sample, "c")
+            .await
+            .unwrap()
+            .next_batch(10)
+            .await
+            .unwrap();
+        assert_eq!(docs, vec![doc! {"_id": 1, "k": 1}, doc! {"_id": 2, "k": 2}]);
+        assert_eq!(
+            b.list_indexes("loja", "p", "c").await.unwrap()[0]
+                .get_str("name")
+                .unwrap(),
+            "k_1"
+        );
+        let failing = CursorRequest::Aggregate {
+            db: "loja".into(),
+            coll: Some("q".into()),
+            pipeline: vec![doc! {"$sample": {"size": 2}}],
+            batch_size: None,
+            max_time_ms: None,
+            hint: None,
+        };
+        assert!(b
+            .open_cursor(&failing, "c")
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("boom"));
+        assert_eq!(server.cursor_requests(), vec![sample, failing]);
+        let only_id = FindSpec {
+            projection: Some(doc! {"_id": 1}),
+            ..Default::default()
+        };
+        let req = CursorRequest::Find {
+            db: "loja".into(),
+            coll: "p".into(),
+            spec: only_id,
+        };
+        assert_eq!(
+            b.open_cursor(&req, "c")
+                .await
+                .unwrap()
+                .next_batch(1)
+                .await
+                .unwrap(),
+            vec![doc! {"_id": 1}]
+        );
+        // A collection without `indexes(..)` keeps the default `_id_` index; a malformed
+        // `$sample` is an unsupported stage.
+        assert_eq!(
+            b.list_indexes("loja", "q", "c").await.unwrap(),
+            vec![doc! {"v": 2, "key": {"_id": 1}, "name": "_id_"}]
+        );
+        let bad = CursorRequest::Aggregate {
+            db: "loja".into(),
+            coll: Some("p".into()),
+            pipeline: vec![doc! {"$sample": {"size": 0}}],
+            batch_size: None,
+            max_time_ms: None,
+            hint: None,
+        };
+        let err = b.open_cursor(&bad, "c").await.err().unwrap();
+        assert!(err.to_string().contains("fake: unsupported stage"), "{err}");
     }
 }
