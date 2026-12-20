@@ -95,21 +95,6 @@ fn mongo_tree_snapshot() {
     rerun_in_english(CHILD, "mongo_tree_snapshot");
 }
 
-/// Moves the Databases selection to the first row labelled `label`.
-fn select_tree_row(t: &mut TestApp, label: &str) {
-    let rows = t.app.db_tree_rows();
-    let target = rows
-        .iter()
-        .position(|r| r.label == label)
-        .unwrap_or_else(|| panic!("no row {label:?} in {rows:?}"));
-    while t.app.tree_selected_index() > target {
-        t.plain(KeyCode::Up);
-    }
-    while t.app.tree_selected_index() < target {
-        t.plain(KeyCode::Down);
-    }
-}
-
 /// Runs `db.getName()` in the active tab: the shell answers with the
 /// database its session is on.
 fn shell_database(t: &mut TestApp) -> String {
@@ -139,7 +124,7 @@ fn n_opens_a_mongo_console_on_the_selected_database() {
     // A connection row never connected, without a database: the session's
     // default database (`test`).
     t.key(KeyCode::Char('2'), KeyModifiers::ALT);
-    select_tree_row(&mut t, "mongo");
+    t.select_tree_row("mongo");
     t.plain(KeyCode::Char('n'));
     let tab = t.app.tabs().active();
     assert_eq!(tab.title, "console-2");
@@ -149,17 +134,17 @@ fn n_opens_a_mongo_console_on_the_selected_database() {
     assert!(shell_database(&mut t).contains("\"test\""));
     // With a database saved in the connection: that one.
     t.key(KeyCode::Char('2'), KeyModifiers::ALT);
-    select_tree_row(&mut t, "mongo2");
+    t.select_tree_row("mongo2");
     t.plain(KeyCode::Char('n'));
     assert_eq!(t.app.tabs().active().title, "console-3");
     assert_eq!(t.app.tabs().active().database.as_deref(), Some("loja"));
     assert!(shell_database(&mut t).contains("\"loja\""));
     // A database row: that database.
     t.key(KeyCode::Char('2'), KeyModifiers::ALT);
-    select_tree_row(&mut t, "mongo");
+    t.select_tree_row("mongo");
     t.plain(KeyCode::Enter);
     screen_until(&mut t, "loja");
-    select_tree_row(&mut t, "loja");
+    t.select_tree_row("loja");
     t.plain(KeyCode::Char('n'));
     let tab = t.app.tabs().active();
     assert_eq!(tab.title, "console-4");
@@ -169,10 +154,10 @@ fn n_opens_a_mongo_console_on_the_selected_database() {
     assert!(shell_database(&mut t).contains("\"loja\""));
     // A collection row: the database it is in.
     t.key(KeyCode::Char('2'), KeyModifiers::ALT);
-    select_tree_row(&mut t, "loja");
+    t.select_tree_row("loja");
     t.plain(KeyCode::Enter);
     screen_until(&mut t, "▸ a");
-    select_tree_row(&mut t, "a");
+    t.select_tree_row("a");
     t.plain(KeyCode::Char('n'));
     let tab = t.app.tabs().active();
     assert_eq!(tab.title, "console-5");
@@ -272,7 +257,7 @@ fn mongo_tree_fields_snapshot() {
     }
     // `n` on a field row: a shell console of that connection, in the
     // database of the field's collection.
-    select_tree_row(&mut t, "cliente.nome  string");
+    t.select_tree_row("cliente.nome  string");
     t.plain(KeyCode::Char('n'));
     let tab = t.app.tabs().active();
     assert_eq!(tab.connection_id.as_deref(), Some("m1"));

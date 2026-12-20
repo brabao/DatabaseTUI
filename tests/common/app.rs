@@ -433,6 +433,21 @@ impl TestApp {
         }
     }
 
+    /// Moves the Databases selection to the first row labelled `label`.
+    pub fn select_tree_row(&mut self, label: &str) {
+        let rows = self.app.db_tree_rows();
+        let target = rows
+            .iter()
+            .position(|r| r.label == label)
+            .unwrap_or_else(|| panic!("no row {label:?} in {rows:?}"));
+        while self.app.tree_selected_index() > target {
+            self.plain(KeyCode::Up);
+        }
+        while self.app.tree_selected_index() < target {
+            self.plain(KeyCode::Down);
+        }
+    }
+
     /// Sends the keys written in vim notation (`"d2w<Esc>"`, `"<C-t>"`);
     /// returns what the last one did to the main loop.
     pub fn keys(&mut self, notation: &str) -> Control {

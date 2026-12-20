@@ -7095,21 +7095,6 @@ fn choosing_a_mongo_database_in_the_tree_uses_it() {
 
 // --- New console on the Databases selection (`n`) ---
 
-/// Moves the Databases selection to the first row labelled `label`.
-fn select_tree_row(t: &mut TestApp, label: &str) {
-    let rows = t.app.db_tree_rows();
-    let target = rows
-        .iter()
-        .position(|r| r.label == label)
-        .unwrap_or_else(|| panic!("no row {label:?} in {rows:?}"));
-    while t.app.tree_selected_index() > target {
-        t.plain(KeyCode::Up);
-    }
-    while t.app.tree_selected_index() < target {
-        t.plain(KeyCode::Down);
-    }
-}
-
 #[test]
 fn n_on_a_connection_opens_a_console_there() {
     let mut t = TestApp::new();
@@ -7139,7 +7124,7 @@ fn n_on_a_connection_opens_a_console_there() {
 fn n_on_a_postgres_database_opens_it_there() {
     let (mut t, _server) = two_databases_expanded("n_on_a_postgres_database_opens_it_there");
     // A row inside `other` (its schema) uses `other`.
-    select_tree_row(&mut t, "other");
+    t.select_tree_row("other");
     t.plain(KeyCode::Down);
     t.plain(KeyCode::Char('n'));
     let tab = t.app.tabs().active();
@@ -7148,7 +7133,7 @@ fn n_on_a_postgres_database_opens_it_there() {
     assert_eq!(tab.database.as_deref(), Some("other"));
     // The connection's own row: the database F6 would offer first.
     t.key(KeyCode::Char('2'), KeyModifiers::ALT);
-    select_tree_row(&mut t, "fake");
+    t.select_tree_row("fake");
     t.plain(KeyCode::Char('n'));
     let tab = t.app.tabs().active();
     assert_eq!(tab.title, "console-3");
@@ -7171,27 +7156,27 @@ fn n_on_a_mysql_schema_uses_it_as_database() {
     t.plain(KeyCode::F(2));
     t.plain(KeyCode::Enter);
     screen_until(&mut t, "crm");
-    select_tree_row(&mut t, "crm");
+    t.select_tree_row("crm");
     t.plain(KeyCode::Char('n'));
     let tab = t.app.tabs().active();
     assert_eq!(tab.connection_id.as_deref(), Some("f1"));
     assert_eq!(tab.database.as_deref(), Some("crm"));
     // A table row: the schema it is in.
     t.key(KeyCode::Char('2'), KeyModifiers::ALT);
-    select_tree_row(&mut t, "crm");
+    t.select_tree_row("crm");
     t.plain(KeyCode::Enter);
     screen_until(&mut t, "leads");
-    select_tree_row(&mut t, "leads");
+    t.select_tree_row("leads");
     t.plain(KeyCode::Char('n'));
     let tab = t.app.tabs().active();
     assert_eq!(tab.title, "console-3");
     assert_eq!(tab.database.as_deref(), Some("crm"));
     // A column row (a leaf): the schema of the folder it is in.
     t.key(KeyCode::Char('2'), KeyModifiers::ALT);
-    select_tree_row(&mut t, "leads");
+    t.select_tree_row("leads");
     t.plain(KeyCode::Enter);
     screen_until(&mut t, tr(Msg::FolderColumns));
-    select_tree_row(&mut t, tr(Msg::FolderColumns));
+    t.select_tree_row(tr(Msg::FolderColumns));
     t.plain(KeyCode::Enter);
     screen_until(&mut t, "id");
     let leaf = t
@@ -7215,7 +7200,7 @@ fn n_on_a_group_does_nothing() {
         "[[connection]]\nid = \"a\"\nname = \"a\"\ngroup = \"gestcom\"\nkind = \"sqlite\"\npath = \"/nonexistent/a.db\"\n",
     );
     t.key(KeyCode::Char('2'), KeyModifiers::ALT);
-    select_tree_row(&mut t, "gestcom");
+    t.select_tree_row("gestcom");
     t.plain(KeyCode::Char('n'));
     assert_eq!(t.app.tabs().len(), 1);
     assert_eq!(t.app.focus(), Focus::Databases);
