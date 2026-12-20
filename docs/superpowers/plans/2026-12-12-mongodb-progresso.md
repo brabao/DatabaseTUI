@@ -394,7 +394,7 @@ antes da execução, correções em `a1e94f5`, seção "Revisão independente do
 | 13. autocomplete do Mongo no editor | concluída, revisão limpa | `4a340d0`, `351c620` |
 | 14. estrutura contra MongoDB 6.0 e 8.0 | concluída, revisão limpa | `ccdb0cc` |
 | 15. resíduos da revisão final da 2a | concluída, revisão limpa | `d98d297` |
-| 16. documentação e verificação final | pendente | — |
+| 16. documentação e verificação final | concluída, revisão limpa | `d3a619a` |
 
 Merge da `main` 0.16.0 entre as Tasks 3 e 4: `c12b0ba`, adaptações `d9a097e`..`2d64013`,
 revisão limpa. Correções para as tasks seguintes na seção "Integração da main" do plano.
