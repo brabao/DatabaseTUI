@@ -329,6 +329,31 @@ impl MongoSettings {
         );
         (mongo, warnings)
     }
+
+    /// Reads only `[mongodb]` from the file at `path`, for the front ends that have no
+    /// settings UI (CLI, MCP). The rest of the file is not validated. A missing file gives
+    /// the defaults silently; an unreadable or invalid one gives the defaults and a warning.
+    pub fn load(path: &Path) -> (MongoSettings, Vec<String>) {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return (MongoSettings::default(), Vec::new())
+            }
+            Err(e) => {
+                return (
+                    MongoSettings::default(),
+                    vec![Settings::warning(&e.to_string())],
+                )
+            }
+        };
+        match toml::from_str::<toml::Table>(&text) {
+            Ok(raw) => MongoSettings::from_toml(raw.get("mongodb")),
+            Err(e) => (
+                MongoSettings::default(),
+                vec![Settings::warning(e.message())],
+            ),
+        }
+    }
 }
 
 /// How much reasoning effort the model spends (`effort` of a provider).
@@ -753,6 +778,36 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mongo_settings_load_reads_only_the_mongodb_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[editor]\ntab_width = \"x\"\n[mongodb]\nsample_size = 5\nstack_limit_kb = 1\n",
+        )
+        .unwrap();
+        let (m, warnings) = MongoSettings::load(&path);
+        assert_eq!(m.sample_size, 5);
+        assert_eq!(m.stack_limit_kb, MongoSettings::default().stack_limit_kb);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("stack_limit_kb"), "{warnings:?}");
+    }
+
+    #[test]
+    fn mongo_settings_load_missing_is_silent_and_bad_toml_warns() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            MongoSettings::load(&dir.path().join("none.toml")),
+            (MongoSettings::default(), vec![])
+        );
+        let bad = dir.path().join("config.toml");
+        std::fs::write(&bad, "[mongodb\n").unwrap();
+        let (m, warnings) = MongoSettings::load(&bad);
+        assert_eq!(m, MongoSettings::default());
+        assert_eq!(warnings.len(), 1);
+    }
 
     #[test]
     fn mongodb_is_lenient() {
