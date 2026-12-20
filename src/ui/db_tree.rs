@@ -1301,6 +1301,7 @@ mod tests {
                 name: "idx_orders_customer".into(),
                 columns: vec!["customer_id".into()],
                 unique: false,
+                ..Default::default()
             }],
             foreign_keys: vec![ForeignKey {
                 name: None,

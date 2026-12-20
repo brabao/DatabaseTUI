@@ -714,7 +714,8 @@ fn metadata_lists() {
                 [IndexInfo {
                     name: "ci".into(),
                     columns: vec!["p_id".into()],
-                    unique: false
+                    unique: false,
+                    ..Default::default()
                 }]
             );
             let fk = ForeignKey {

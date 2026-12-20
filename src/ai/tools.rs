@@ -648,6 +648,7 @@ mod tests {
                 name: "orders_pk".into(),
                 columns: vec!["id".into()],
                 unique: true,
+                ..Default::default()
             }],
             foreign_keys: vec![],
         };

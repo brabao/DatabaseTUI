@@ -833,7 +833,8 @@ fn metadata_lists() {
                 [IndexInfo {
                     name: "ci".into(),
                     columns: vec!["p_id".into()],
-                    unique: false
+                    unique: false,
+                    ..Default::default()
                 }]
             );
             let fk = ForeignKey {
@@ -899,7 +900,8 @@ fn metadata_composite_keys_in_order() {
                 [IndexInfo {
                     name: "PRIMARY".into(),
                     columns: vec!["b".into(), "a".into()],
-                    unique: true
+                    unique: true,
+                    ..Default::default()
                 }]
             );
             assert!(p.columns.iter().all(|c| c.primary_key));

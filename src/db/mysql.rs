@@ -1015,6 +1015,7 @@ fn indexes_of(rows: Vec<(String, i64, Option<String>)>) -> Vec<IndexInfo> {
                 name,
                 columns: vec![column],
                 unique: non_unique == 0,
+                ..Default::default()
             }),
         }
     }
@@ -2079,17 +2080,20 @@ mod tests {
                 IndexInfo {
                     name: s("PRIMARY"),
                     columns: vec![s("b"), s("a")],
-                    unique: true
+                    unique: true,
+                    ..Default::default()
                 },
                 IndexInfo {
                     name: s("f"),
                     columns: vec![s("(lower(x))")],
-                    unique: false
+                    unique: false,
+                    ..Default::default()
                 },
                 IndexInfo {
                     name: s("u"),
                     columns: vec![s("")],
-                    unique: true
+                    unique: true,
+                    ..Default::default()
                 },
             ]
         );

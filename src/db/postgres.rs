@@ -762,6 +762,7 @@ async fn query_table(
                 name,
                 columns,
                 unique,
+                ..Default::default()
             })
             .collect(),
         foreign_keys,

@@ -303,7 +303,7 @@ pub struct TableColumns {
 }
 
 /// An index.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IndexInfo {
     /// Index name.
     pub name: String,
@@ -311,6 +311,10 @@ pub struct IndexInfo {
     pub columns: Vec<String>,
     /// Whether the index enforces uniqueness.
     pub unique: bool,
+    /// Documents expire this many seconds after the indexed date (MongoDB TTL index).
+    pub ttl_seconds: Option<i64>,
+    /// The index covers only the documents or rows a filter selects.
+    pub partial: bool,
 }
 
 /// A foreign key constraint.

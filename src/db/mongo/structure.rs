@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use bson::{Bson, Document};
 
 use crate::db::mongo::convert::bson_type_name;
-use crate::db::types::ColumnInfo;
+use crate::db::types::{ColumnInfo, IndexInfo};
 
 /// The deepest field path listed, in names (`a.b.c`).
 pub const MAX_PATH_DEPTH: usize = 3;
@@ -207,6 +207,59 @@ impl Inference {
     }
 }
 
+/// Converts the documents of `listIndexes` into [`IndexInfo`], in the server's order.
+///
+/// A document without `name` or `key` is skipped. A numeric key value is a direction
+/// (`"<key>"` when positive, `"<key> -1"` when negative) and a text one a kind
+/// (`"<key> 2dsphere"`). In a text index `_fts` and `_ftsx` are left out and the names in
+/// `weights` stand in for `_fts` as `"<field> text"`. `_id_` is unique although the server
+/// does not say so.
+pub fn indexes(docs: &[Document]) -> Vec<IndexInfo> {
+    docs.iter().filter_map(index_of).collect()
+}
+
+/// One `listIndexes` document as an [`IndexInfo`], or `None` without `name` or `key`.
+fn index_of(doc: &Document) -> Option<IndexInfo> {
+    let name = doc.get_str("name").ok()?;
+    let key = doc.get_document("key").ok()?;
+    let mut columns = Vec::new();
+    for (field, value) in key {
+        match (field.as_str(), value) {
+            ("_ftsx", _) => {}
+            ("_fts", _) => {
+                if let Ok(weights) = doc.get_document("weights") {
+                    columns.extend(weights.keys().map(|f| format!("{f} text")));
+                }
+            }
+            (_, Bson::String(kind)) => columns.push(format!("{field} {kind}")),
+            (_, value) => match number(value) {
+                Some(n) if n < 0.0 => columns.push(format!("{field} -1")),
+                _ => columns.push(field.clone()),
+            },
+        }
+    }
+    Some(IndexInfo {
+        name: name.to_string(),
+        columns,
+        unique: name == "_id_" || doc.get_bool("unique").unwrap_or(false),
+        ttl_seconds: doc
+            .get("expireAfterSeconds")
+            .and_then(number)
+            .map(|n| n as i64),
+        partial: doc.contains_key("partialFilterExpression"),
+    })
+}
+
+/// A numeric BSON value as `f64` (the server stores `Int32`, `Int64` or `Double`).
+fn number(value: &Bson) -> Option<f64> {
+    match value {
+        Bson::Int32(n) => Some(f64::from(*n)),
+        Bson::Int64(n) => Some(*n as f64),
+        Bson::Double(n) => Some(*n),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,6 +364,53 @@ mod tests {
                 row("x", "array|object", false),
                 row("x[].b", "int", true), // one of the two elements has no `b`
                 row("x.c", "int", true),   // `x` is an array in one document
+            ]
+        );
+    }
+
+    #[test]
+    fn indexes_mark_unique_ttl_and_partial() {
+        let docs = [
+            doc! {"v": 2, "key": {"_id": 1}, "name": "_id_"},
+            doc! {"v": 2, "key": {"email": 1}, "name": "email_1", "unique": true},
+            doc! {"v": 2, "key": {"criado": -1}, "name": "criado_-1", "expireAfterSeconds": 3600},
+            doc! {"v": 2, "key": {"status": 1, "total": -1}, "name": "st", "partialFilterExpression": {"status": "pago"}},
+            // The server returns `weights` sorted by name.
+            doc! {"v": 2, "key": {"_fts": "text", "_ftsx": 1}, "name": "txt", "weights": {"corpo": 1, "titulo": 1}},
+            doc! {"v": 2, "key": {"loja": 1, "_fts": "text", "_ftsx": 1}, "name": "ltxt", "weights": {"nome": 1}},
+            doc! {"v": 2, "key": {"loc": "2dsphere"}, "name": "geo"},
+            doc! {"v": 2, "key": {"h": "hashed"}, "name": "h"},
+            // Directions and TTLs in the other numeric types the server may store.
+            doc! {"v": 2, "key": {"a": 1.0, "b": -1_i64}, "name": "ab", "expireAfterSeconds": 60_i64},
+            doc! {"v": 2, "key": {"c": 1_i64}, "name": "c", "expireAfterSeconds": 90.0},
+            doc! {"v": 2, "name": "broken"},
+        ];
+        let got: Vec<_> = indexes(&docs)
+            .into_iter()
+            .map(|i| {
+                (
+                    i.name,
+                    i.columns.join(","),
+                    i.unique,
+                    i.ttl_seconds,
+                    i.partial,
+                )
+            })
+            .collect();
+        let s = |x: &str| x.to_string();
+        assert_eq!(
+            got,
+            vec![
+                (s("_id_"), s("_id"), true, None, false),
+                (s("email_1"), s("email"), true, None, false),
+                (s("criado_-1"), s("criado -1"), false, Some(3600), false),
+                (s("st"), s("status,total -1"), false, None, true),
+                (s("txt"), s("corpo text,titulo text"), false, None, false),
+                (s("ltxt"), s("loja,nome text"), false, None, false),
+                (s("geo"), s("loc 2dsphere"), false, None, false),
+                (s("h"), s("h hashed"), false, None, false),
+                (s("ab"), s("a,b -1"), false, Some(60), false),
+                (s("c"), s("c"), false, Some(90), false),
             ]
         );
     }

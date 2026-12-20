@@ -780,6 +780,7 @@ mod tests {
                     name: "orders_pkey".into(),
                     columns: vec!["id".into()],
                     unique: true,
+                    ..Default::default()
                 }],
                 foreign_keys: vec![fk("orders", "customers")],
             },
