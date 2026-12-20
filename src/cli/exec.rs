@@ -16,11 +16,12 @@ use super::{Command, ConnArgs, OutFormat, SqlSource, TargetSpec};
 use crate::config::connections::{
     group_key, ConnectionConfig, ConnectionParams, ConnectionStore, PasswordMode,
 };
+use crate::db::types::DriverKind;
 use crate::db::ConnectContext;
 use crate::headless::access::{self, WriteFlags};
 use crate::headless::run::{self, QueryOutcome};
 use crate::headless::target::{self, Target};
-use crate::headless::{password, CliError, ErrorCode};
+use crate::headless::{self, password, CliError, ErrorCode};
 use crate::i18n::{self, Locale};
 use crate::lang::{classify, Language};
 use crate::output::{HistoryStore, NewEntry, RunSource, RunStatus, HISTORY_CAP};
@@ -91,14 +92,14 @@ async fn dispatch(
     match cmd {
         Command::Connections { .. } | Command::Mcp(_) => unreachable!("handled above"),
         Command::Schemas { conn, .. } => {
-            let mut w = Work::open(&store, peers, &conn).await?;
+            let mut w = Work::open(&paths, &store, peers, &conn, &mut *err).await?;
             let s = w
                 .bounded(|s| Box::pin(async move { run::list_schemas(s).await }))
                 .await?;
             render::schemas(out, f, &s).map_err(io_error)
         }
         Command::Tables { conn, schema, .. } => {
-            let mut w = Work::open(&store, peers, &conn).await?;
+            let mut w = Work::open(&paths, &store, peers, &conn, &mut *err).await?;
             let t = w
                 .bounded(move |s| {
                     Box::pin(async move {
@@ -113,11 +114,12 @@ async fn dispatch(
             render::tables(out, f, &t).map_err(io_error)
         }
         Command::Describe { conn, table, .. } => {
-            let mut w = Work::open(&store, peers, &conn).await?;
+            let mut w = Work::open(&paths, &store, peers, &conn, &mut *err).await?;
+            let lang = Language::for_kind(w.target.cfg.kind);
             let d = w
                 .bounded(move |s| {
                     Box::pin(async move {
-                        let (schema, name) = run::split_table(&table);
+                        let (schema, name) = run::split_name(lang, &table);
                         let schema = match schema {
                             Some(x) => x.to_owned(),
                             None => run::default_schema(s).await?,
@@ -137,15 +139,11 @@ async fn dispatch(
             ..
         } => {
             let sql = read_sql(&sql)?;
-            let (target, ctx) = prepare(&store, peers, &conn)?;
-            // The access rules read SQL: no other language runs here yet.
-            let dialect = match Language::for_kind(target.cfg.kind) {
-                Language::Sql(d) => d,
-                Language::MongoShell => return Err(target::mongodb_unsupported()),
-            };
-            let plan = access::decide(
+            let (target, ctx) = prepare(&paths, &store, peers, &conn, &mut *err)?;
+            let lang = Language::for_kind(target.cfg.kind);
+            let plan = access::decide_in(
+                lang,
                 &sql,
-                dialect,
                 target.cfg.production,
                 WriteFlags {
                     write,
@@ -179,7 +177,7 @@ async fn dispatch(
                 let _ = writeln!(err, "databasetui: warning: could not record history: {e}");
             }
             let outcome = result?;
-            render::query(out, err, f, &outcome, limit, dialect).map_err(io_error)
+            render::query(out, err, f, &outcome, limit, lang).map_err(io_error)
         }
     }
 }
@@ -249,16 +247,19 @@ fn read_password_line() -> Result<String, CliError> {
 }
 
 /// The target of `conn`, with its password put where the connection will
-/// find it, and the connection context.
+/// find it, and the connection context. A MongoDB target reads `[mongodb]`
+/// from `config.toml`, writing its warnings to `err`; other targets never
+/// read it.
 fn prepare(
+    paths: &AppPaths,
     store: &ConnectionStore,
     peers: &[ConnectionConfig],
     conn: &ConnArgs,
+    err: &mut dyn Write,
 ) -> Result<(Target, ConnectContext), CliError> {
     let mut target = match &conn.target {
         TargetSpec::Saved(key) => {
             let cfg = target::find_saved(&store.connections, key, conn.group.as_deref())?;
-            target::ensure_supported(cfg)?;
             Target {
                 cfg: cfg.clone(),
                 ad_hoc: false,
@@ -290,7 +291,10 @@ fn prepare(
     if let Some(s) = secret {
         secrets.remember(&target.cfg.id, s);
     }
-    let ctx = ConnectContext::headless(secrets, Tunnels::new(SshEnv::from_process()));
+    let mut ctx = ConnectContext::headless(secrets, Tunnels::new(SshEnv::from_process()));
+    if target.cfg.kind == DriverKind::Mongodb {
+        ctx.mongo = headless::mongo_settings(&paths.config_dir, err);
+    }
     Ok((target, ctx))
 }
 
@@ -350,11 +354,13 @@ struct Work {
 
 impl Work {
     async fn open(
+        paths: &AppPaths,
         store: &ConnectionStore,
         peers: &[ConnectionConfig],
         conn: &ConnArgs,
+        err: &mut dyn Write,
     ) -> Result<Work, CliError> {
-        let (target, ctx) = prepare(store, peers, conn)?;
+        let (target, ctx) = prepare(paths, store, peers, conn, err)?;
         let deadline = Instant::now() + conn.timeout;
         let connect = run::connect(&target, conn.database.as_deref(), &ctx, conn.timeout, true);
         let session = tokio::select! {
@@ -452,7 +458,6 @@ pub(crate) async fn record(paths: &AppPaths, entry: NewEntry) -> anyhow::Result<
 mod tests {
     use super::*;
     use crate::config::connections::{TlsMode, TxDefault};
-    use crate::db::types::DriverKind;
 
     fn conn(name: &str, group: Option<&str>) -> ConnectionConfig {
         ConnectionConfig {

@@ -14,7 +14,7 @@ use crate::config::connections::{display_order, ConnectionConfig};
 use crate::db::types::{SchemaInfo, TableInfo};
 use crate::headless::run::{Describe, QueryOutcome};
 use crate::headless::CliError;
-use crate::sql::Dialect;
+use crate::lang::Language;
 
 /// The most bytes of compact JSON a `query` or `execute` result may take.
 pub const MAX_RESULT_BYTES: usize = 64 * 1024;
@@ -26,11 +26,7 @@ pub fn ok(v: Json) -> CallToolResult {
 
 /// A failed call, as the CLI prints it with `--format json`.
 pub fn err(e: &CliError) -> CallToolResult {
-    let mut body = json!({"code": e.code.as_str(), "message": e.message});
-    if let Some(h) = &e.hint {
-        body["hint"] = json!(h);
-    }
-    CallToolResult::structured_error(json!({ "error": body }))
+    CallToolResult::structured_error(render::error_json(e))
 }
 
 /// What a render function printed with `--format json`, parsed back.
@@ -43,11 +39,12 @@ fn rendered(f: impl FnOnce(&mut Vec<u8>) -> io::Result<()>) -> Json {
     }
 }
 
-/// A `query` or `execute` result, cut to [`MAX_RESULT_BYTES`].
-pub fn query(o: QueryOutcome, dialect: Dialect) -> Json {
+/// A `query` or `execute` result in `lang` (MongoDB documents as Extended
+/// JSON, with the script's `log`), cut to [`MAX_RESULT_BYTES`].
+pub fn query(o: QueryOutcome, lang: Language) -> Json {
     let implicit_commit = o.implicit_commit;
     let mut v =
-        rendered(|out| render::query(out, &mut io::sink(), OutFormat::Json, &o, None, dialect));
+        rendered(|out| render::query(out, &mut io::sink(), OutFormat::Json, &o, None, lang));
     if implicit_commit {
         v["implicit_commit"] = json!(true);
     }
@@ -161,7 +158,7 @@ mod tests {
 
     #[test]
     fn query_json_matches_cli() {
-        let v = query(outcome(rows(2, 3)), Dialect::Sqlite);
+        let v = query(outcome(rows(2, 3)), Language::Sql(Dialect::Sqlite));
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
         for k in [
             "columns",
@@ -180,7 +177,7 @@ mod tests {
 
     #[test]
     fn big_result_is_cut_to_budget() {
-        let v = query(outcome(rows(500, 1024)), Dialect::Sqlite);
+        let v = query(outcome(rows(500, 1024)), Language::Sql(Dialect::Sqlite));
         assert!(serde_json::to_vec(&v).unwrap().len() <= MAX_RESULT_BYTES);
         assert_eq!(v["truncated"], true);
         let n = v["rows"].as_array().unwrap().len();
@@ -190,7 +187,7 @@ mod tests {
 
     #[test]
     fn one_huge_row_is_kept() {
-        let v = query(outcome(rows(1, 1 << 20)), Dialect::Sqlite);
+        let v = query(outcome(rows(1, 1 << 20)), Language::Sql(Dialect::Sqlite));
         assert_eq!(v["rows"].as_array().unwrap().len(), 1);
         assert_eq!(v["truncated"], false);
     }
@@ -199,7 +196,7 @@ mod tests {
     fn truncated_by_limit_stays_truncated() {
         let mut o = outcome(rows(3, 1));
         o.truncated = true;
-        assert_eq!(query(o, Dialect::Sqlite)["truncated"], true);
+        assert_eq!(query(o, Language::Sql(Dialect::Sqlite))["truncated"], true);
     }
 
     #[test]
@@ -208,7 +205,7 @@ mod tests {
         o.columns.clear();
         o.summary.rows_affected = Some(4);
         o.implicit_commit = true;
-        let v = query(o, Dialect::Mysql);
+        let v = query(o, Language::Sql(Dialect::Mysql));
         assert_eq!(v["rows_affected"], 4);
         assert_eq!(v["implicit_commit"], true);
     }
@@ -221,6 +218,11 @@ mod tests {
         assert_eq!(
             r.structured_content.unwrap(),
             serde_json::json!({"error": {"code": "read_only", "message": "no", "hint": "do this"}})
+        );
+        let r = err(&CliError::new(ErrorCode::Database, "boom").with_log(vec!["a".into()]));
+        assert_eq!(
+            r.structured_content.unwrap()["error"]["log"],
+            serde_json::json!(["a"])
         );
     }
 

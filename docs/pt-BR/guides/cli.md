@@ -27,6 +27,35 @@ databasetui <comando> --help
 escolhe outro banco dessa conexão. O `query` roda exatamente uma instrução; mande várias
 em chamadas separadas.
 
+Numa conexão MongoDB, o `query` recebe um script no estilo do mongosh: os statements rodam
+em ordem, e o resultado é o do último; o que o `print` escreveu volta como `log`. Cada
+chamada começa com um contexto JavaScript novo, então uma variável ou um `use` não passa
+para a próxima. O `schemas` lista os databases, o `tables` as coleções e o `describe` os
+campos e índices de uma coleção: ele recebe o nome inteiro da coleção (`a.b` é a coleção
+`a.b`, nunca a `b` de um database `a`), e o `-d` escolhe o database.
+
+```sh
+databasetui query -c eventos -d loja "
+const pagos = {status: 'pago'}
+print('pedidos pagos:', db.pedidos.countDocuments(pagos))
+db.pedidos.find(pagos, {total: 1}).sort({_id: -1}).limit(2)"
+```
+
+```json
+{
+  "columns": [{"name": "_id", "type": "objectId"}, {"name": "total", "type": "double"}],
+  "rows": [
+    {"_id": {"$oid": "65a1b2c3d4e5f60718293a4b"}, "total": 120.5},
+    {"_id": {"$oid": "65a1b2c3d4e5f60718293a4a"}, "total": 89.9}
+  ],
+  "row_count": 2,
+  "truncated": false,
+  "rows_affected": null,
+  "elapsed_ms": 18,
+  "log": ["pedidos pagos: 1532"]
+}
+```
+
 ## Regras de acesso
 
 | Comando | Conexão normal | Conexão de produção |
@@ -44,6 +73,12 @@ CONCURRENTLY` ou `VACUUM`) e mudanças de configuração da sessão são recusad
 no MariaDB, DDL faz commit sozinho; roda com `--write`, e a saída avisa que não pôde ser
 desfeito.
 
+Em conexões MongoDB toda chamada só lê: `--write` e `--allow-production` não mudam nada
+ali. Um script que escreve (`insertOne`, `updateMany`, `drop` e afins, mesmo dentro de
+`try`/`catch`) é recusado antes de qualquer coisa chegar ao servidor, com o código
+`read_only` (código de saída 3). A escrita no MongoDB pela linha de comando chega numa
+versão futura.
+
 Todo `query` que chega ao banco fica registrado no Output da TUI, marcado `[CLI]`.
 
 ## Conexões e senhas
@@ -57,10 +92,18 @@ pasta dele. Para uma conexão que não está salva, use `--url`:
 databasetui query --url postgres://app@db.interno:5432/vendas "select 1"
 databasetui query --url "mysql://app@10.0.0.5/loja?ssl-mode=require" "select 1"
 databasetui tables --url sqlite:./demo.db
+databasetui query --url mongodb://app@mongo.interno/loja "db.pedidos.countDocuments()"
+databasetui tables --url mongodb+srv://app@cluster0.example.net/loja
 ```
 
 Uma conexão `--url` conta como produção, a menos que você passe `--not-production`. Senha
 dentro da URL é recusada: ela apareceria na lista de processos e no histórico do shell.
+
+Uma URL `mongodb://` recebe um host só, na porta 27017 se ela não disser outra; um
+endereço com vários hosts é recusado (dê um host só, ou um endereço `mongodb+srv://`). Sem
+usuário (`mongodb://mongo.interno/loja`) nenhuma senha é usada; com usuário, a senha vem
+dos lugares abaixo, como nos outros bancos. Opções como `authSource`, `replicaSet`, `tls`
+e `tlsCAFile` são lidas da URL, e sem database nela a sessão começa em `test`.
 
 A senha nunca vai na linha de comando. A CLI usa a primeira destas:
 
@@ -133,6 +176,13 @@ tabela grande não encha o contexto de um agente; um resultado cortado avisa
 (`"truncated": true`, ou uma linha no stderr nos formatos de arquivo). `--timeout` limita
 conexão mais execução (padrão 30 segundos).
 
+No MongoDB, `json` e `jsonl` escrevem cada documento em Extended JSON relaxado
+(`{"$oid": ...}`, `{"$date": ...}`, `{"$numberDecimal": ...}`), com os campos na ordem do
+documento e sem os campos que ele não tem; os outros formatos escrevem o texto da grade. O
+que o script imprimiu vai num array `log` depois de `elapsed_ms` no `json` (sempre
+presente no MongoDB, talvez vazio; nunca no SQL), numa primeira linha `{"log": [...]}` no
+`jsonl` quando há algo, acima da grade no `table` e no stderr nos outros formatos.
+
 ## Erros e códigos de saída
 
 | Código | Significado |
@@ -155,6 +205,10 @@ Os códigos são `usage`, `read_only`, `production`, `destructive`, `rejected`,
 outros formatos, a mensagem e a dica vão para o stderr. As mensagens da CLI são em
 inglês, para ficarem estáveis para agentes e scripts.
 
+Quando um script MongoDB falha, o que ele imprimiu antes do erro vem num array `log`
+dentro de `error` (só quando há algo), ou no stderr antes da mensagem nos outros formatos.
+Quando o erro tem uma posição, a mensagem dá a linha e a coluna no script inteiro.
+
 ## Usando com um agente de IA
 
 Um agente com terminal só precisa saber que a ferramenta existe. Acrescente isto ao
@@ -165,7 +219,8 @@ Um agente com terminal só precisa saber que a ferramenta existe. Acrescente ist
 Use a CLI `databasetui` para olhar os bancos (rode `databasetui --help` primeiro).
 Liste-os com `databasetui connections`, explore com `tables` e `describe` e consulte com
 `databasetui query -c <nome> "<sql>"`. Ela é só leitura; não use --write a menos que eu
-peça uma alteração.
+peça uma alteração. Em conexões MongoDB, o `query` recebe um script no estilo do mongosh
+e só lê.
 ```
 
 Se o app do agente suporta MCP, o [servidor MCP](mcp.md) é a escolha mais segura: lá você

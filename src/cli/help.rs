@@ -10,7 +10,7 @@ Commands (run without one to open the TUI):
   schemas       List the schemas of a connection
   tables        List the tables and views of a schema
   describe      Show a table's columns, keys and indexes
-  query         Run one SQL statement
+  query         Run one SQL statement (on MongoDB, a mongosh-style script)
   mcp           Serve these operations to MCP clients (Claude, Codex, Grok, ...)
   update        Install the latest release over this copy (--check: only check)
   help <cmd>    Show a command's options (same as <cmd> --help)
@@ -21,6 +21,12 @@ Access rules (query):
   --write --allow-production     also writes on production connections; destructive
                                  statements (DROP, TRUNCATE, DELETE/UPDATE without WHERE)
                                  are always refused on production
+  MongoDB                        always read-only: the flags change nothing, and a
+                                 write is refused before it reaches the server
+
+MongoDB: query takes a mongosh-style script (several statements; the result is the
+last one's, and what print wrote comes back as the log). describe takes the whole
+collection name (a.b is the collection a.b); the database comes from -d.
 
 Groups: saved connections can be in a group (a company or client folder).
   --group <name>                 only the connections of that group (any case): lists
@@ -66,6 +72,8 @@ Connection:
       --url <url>           ad-hoc connection instead: postgres://user@host:port/db,
                             mysql://..., mariadb://..., sqlite:<path>; options
                             ?sslmode=disable|prefer|require|verify-ca|verify-full.
+                            MongoDB: mongodb://[user@]host[:port]/[db] (port 27017 by
+                            default; one host only) or mongodb+srv://[user@]host/[db].
                             Counts as production unless --not-production. No password
                             in the URL: use DATABASETUI_PASSWORD or --password-stdin
       --not-production      the --url connection is not a production one
@@ -159,7 +167,8 @@ Filter:
         CommandName::Describe => (
             "databasetui describe (-c <name> | --url <url>) <table | schema.table> [options]",
             "Shows a table's columns (type, nullable, default, primary key), its foreign\n\
-             keys in both directions and its indexes.",
+             keys in both directions and its indexes. On MongoDB, a collection's fields\n\
+             and indexes: give the whole collection name, and the database with -d.",
             "",
             "table, json, jsonl, csv, tsv, markdown",
             "databasetui describe -c sales public.orders -f json",
@@ -168,7 +177,11 @@ Filter:
             "databasetui query (-c <name> | --url <url>) (<sql> | - | --file <path>) [options]",
             "Runs exactly one SQL statement, in its own transaction: committed when it\n\
              succeeds, rolled back on an error, a timeout or Ctrl+C. Read-only unless\n\
-             --write. Use - to read the SQL from standard input.",
+             --write. Use - to read the SQL from standard input.\n\n\
+             On MongoDB, runs a mongosh-style script, always read-only: several\n\
+             statements, the result of the last one, and what print wrote as the log\n\
+             (\"log\" in JSON; above the table, or on stderr in the other formats).\n\
+             Documents come out as Extended JSON in json and jsonl.",
             "\
 Query:
       --limit <rows>        at most this many rows (default 200, 0 for no limit); a cut
@@ -180,7 +193,8 @@ Query:
 ",
             "table, json, jsonl, csv, tsv, markdown, sql, html",
             "databasetui query -c sales \"select * from orders where id = 42\"\n  \
-             databasetui query -c sales --write \"update orders set status = 'paid' where id = 42\"",
+             databasetui query -c sales --write \"update orders set status = 'paid' where id = 42\"\n  \
+             databasetui query -c events \"db.orders.find({status: 'paid'}).limit(5)\"",
         ),
         CommandName::Mcp => unreachable!("returned above"),
     };

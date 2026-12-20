@@ -69,4 +69,5 @@ fn command_help_explains_options() {
     for want in ["--limit", "--format", "--file", "--write", "Example"] {
         assert!(text.contains(want), "missing {want}: {text}");
     }
+    assert!(text.contains("mongodb://"), "{text}");
 }

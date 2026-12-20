@@ -311,7 +311,7 @@ impl Server {
         if let Err(e) = record(&self.paths, entry).await {
             eprintln!("databasetui: warning: could not record history: {e}");
         }
-        result.map(|o| reply::query(o, dialect))
+        result.map(|o| reply::query(o, Language::Sql(dialect)))
     }
 }
 

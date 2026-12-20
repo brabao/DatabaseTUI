@@ -11,6 +11,7 @@ use crate::db::types::{Column, DriverKind, ForeignKey, SchemaInfo, TableInfo, Ta
 use crate::export::{ExportOptions, Exporter, Format};
 use crate::headless::run::{Describe, QueryOutcome};
 use crate::headless::CliError;
+use crate::lang::Language;
 use crate::sql::Dialect;
 
 /// Widest a cell of the `table` format gets, in characters.
@@ -41,20 +42,24 @@ fn export_format(f: OutFormat) -> Option<Format> {
     })
 }
 
-/// Writes `rows` under `columns` in an export format.
+/// The language of the CLI's own lists, which are no query results.
+const LISTS: Language = Language::Sql(Dialect::Postgres);
+
+/// Writes `rows` under `columns` in an export format. The results of a
+/// MongoDB script are documents: the JSON formats write them as Extended
+/// JSON, and `sql` uses the generic dialect.
 fn export(
     out: &mut dyn Write,
     format: Format,
     columns: &[Column],
     rows: &[Vec<Value>],
-    dialect: Dialect,
+    lang: Language,
 ) -> io::Result<()> {
     let opts = ExportOptions {
         headers: true,
         table: "result".into(),
-        dialect,
-        // The CLI writes documents as Extended JSON from Task 10 on.
-        documents: false,
+        dialect: lang.sql_dialect().unwrap_or(Dialect::Generic),
+        documents: lang == Language::MongoShell,
     };
     let mut e = Exporter::new(&mut *out, format, opts, columns)?;
     e.write_rows(rows)?;
@@ -63,12 +68,12 @@ fn export(
 }
 
 /// The rows as JSON objects, converted exactly as the JSON export does.
-fn json_rows(columns: &[Column], rows: &[Vec<Value>]) -> io::Result<Json> {
+fn json_rows(columns: &[Column], rows: &[Vec<Value>], lang: Language) -> io::Result<Json> {
     if columns.is_empty() {
         return Ok(json!([]));
     }
     let mut buf = Vec::new();
-    export(&mut buf, Format::Json, columns, rows, Dialect::Postgres)?;
+    export(&mut buf, Format::Json, columns, rows, lang)?;
     serde_json::from_slice(&buf).map_err(io::Error::other)
 }
 
@@ -123,33 +128,44 @@ fn cut(v: &Value) -> Value {
     Value::Text(s)
 }
 
-/// Prints a `query` result.
+/// Prints a `query` result. A MongoDB script's log (what `print` wrote)
+/// is a `log` array in `json`, a first `{"log": [...]}` line in `jsonl`
+/// when not empty, the lines above the grid in `table`, and lines on
+/// stderr in the other formats; SQL has no log.
 pub fn query(
     out: &mut dyn Write,
     err: &mut dyn Write,
     f: OutFormat,
     o: &QueryOutcome,
     limit: Option<usize>,
-    dialect: Dialect,
+    lang: Language,
 ) -> io::Result<()> {
+    let mongo = lang == Language::MongoShell;
     let Some(format) = export_format(f) else {
         let columns: Vec<Json> = o
             .columns
             .iter()
             .map(|c| json!({"name": c.name, "type": c.type_name}))
             .collect();
-        return write_json(
-            out,
-            &json!({
-                "columns": columns,
-                "rows": json_rows(&o.columns, &o.rows)?,
-                "row_count": o.rows.len(),
-                "truncated": o.truncated,
-                "rows_affected": o.summary.rows_affected,
-                "elapsed_ms": o.elapsed.as_millis() as u64,
-            }),
-        );
+        let mut v = json!({
+            "columns": columns,
+            "rows": json_rows(&o.columns, &o.rows, lang)?,
+            "row_count": o.rows.len(),
+            "truncated": o.truncated,
+            "rows_affected": o.summary.rows_affected,
+            "elapsed_ms": o.elapsed.as_millis() as u64,
+        });
+        if mongo {
+            v["log"] = json!(o.log);
+        }
+        return write_json(out, &v);
     };
+    match f {
+        OutFormat::Jsonl if !o.log.is_empty() => writeln!(out, "{}", json!({"log": o.log}))?,
+        OutFormat::Jsonl => {}
+        OutFormat::Table => write_log(out, &o.log)?,
+        _ => write_log(err, &o.log)?,
+    }
     if o.columns.is_empty() {
         let target: &mut dyn Write = if f == OutFormat::Table { out } else { err };
         for line in write_lines(o) {
@@ -164,12 +180,20 @@ pub fn query(
     }
     if f == OutFormat::Table {
         let rows: Vec<Vec<Value>> = o.rows.iter().map(|r| r.iter().map(cut).collect()).collect();
-        export(out, format, &o.columns, &rows, dialect)?;
+        export(out, format, &o.columns, &rows, lang)?;
         return writeln!(out, "{}", rows_line(o, limit));
     }
-    export(out, format, &o.columns, &o.rows, dialect)?;
+    export(out, format, &o.columns, &o.rows, lang)?;
     if o.truncated {
         writeln!(err, "databasetui: {}", rows_line(o, limit))?;
+    }
+    Ok(())
+}
+
+/// Writes a script's log, one line each, without a prefix.
+fn write_log(w: &mut dyn Write, log: &[String]) -> io::Result<()> {
+    for line in log {
+        writeln!(w, "{line}")?;
     }
     Ok(())
 }
@@ -202,7 +226,7 @@ fn list(
         .into_iter()
         .map(|item| item.into_iter().map(cell).collect())
         .collect();
-    export(out, format, &columns, &rows, Dialect::Postgres)
+    export(out, format, &columns, &rows, LISTS)
 }
 
 /// A JSON value as a grid cell.
@@ -459,8 +483,24 @@ pub fn describe(out: &mut dyn Write, f: OutFormat, d: &Describe) -> io::Result<(
     Ok(())
 }
 
+/// An error as JSON: `{"error": {"code", "message", "hint"?, "log"?}}`,
+/// with `hint` when there is one and `log` (what a MongoDB script printed
+/// before it failed) when it is not empty. The CLI prints it with the JSON
+/// formats, and the MCP server returns it.
+pub fn error_json(e: &CliError) -> Json {
+    let mut body = json!({"code": e.code.as_str(), "message": e.message});
+    if let Some(h) = &e.hint {
+        body["hint"] = json!(h);
+    }
+    if !e.log.is_empty() {
+        body["log"] = json!(e.log);
+    }
+    json!({ "error": body })
+}
+
 /// Prints an error: JSON on standard output for the JSON formats (so an
-/// agent always reads valid JSON), one or two lines on stderr otherwise.
+/// agent always reads valid JSON), the log lines and one or two lines on
+/// stderr otherwise.
 pub fn error(
     out: &mut dyn Write,
     err: &mut dyn Write,
@@ -468,17 +508,14 @@ pub fn error(
     e: &CliError,
 ) -> io::Result<()> {
     if matches!(f, OutFormat::Json | OutFormat::Jsonl) {
-        let mut body = json!({"code": e.code.as_str(), "message": e.message});
-        if let Some(h) = &e.hint {
-            body["hint"] = json!(h);
-        }
-        let v = json!({ "error": body });
+        let v = error_json(e);
         return if f == OutFormat::Jsonl {
             writeln!(out, "{v}")
         } else {
             write_json(out, &v)
         };
     }
+    write_log(err, &e.log)?;
     writeln!(err, "databasetui: {}", e.message)?;
     if let Some(h) = &e.hint {
         writeln!(err, "{h}")?;
@@ -549,7 +586,7 @@ mod tests {
             OutFormat::Json,
             &o,
             None,
-            Dialect::Postgres,
+            Language::Sql(Dialect::Postgres),
         )
         .unwrap();
         let v: Json = serde_json::from_slice(&out).unwrap();
@@ -566,6 +603,119 @@ mod tests {
                 "elapsed_ms"
             ]
         );
+    }
+
+    #[test]
+    fn query_json_of_documents_is_extended_json_in_document_order() {
+        let o = QueryOutcome {
+            log: vec!["hi".into()],
+            ..outcome_named(
+                &["_id", "z", "b", "a"],
+                vec![vec![
+                    Value::Other("ObjectId(\"65a1b2c3d4e5f60718293a4b\")".into()),
+                    Value::Int(2),
+                    Value::Missing,
+                    Value::Int(1),
+                ]],
+            )
+        };
+        let mut out = Vec::new();
+        query(
+            &mut out,
+            &mut io::sink(),
+            OutFormat::Json,
+            &o,
+            None,
+            Language::MongoShell,
+        )
+        .unwrap();
+        let v: Json = serde_json::from_slice(&out).unwrap();
+        assert_eq!(
+            v["rows"][0],
+            json!({"_id": {"$oid": "65a1b2c3d4e5f60718293a4b"}, "z": 2, "a": 1})
+        );
+        let keys: Vec<&str> = v["rows"][0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["_id", "z", "a"]);
+        assert_eq!(v["log"], json!(["hi"]));
+        // SQL has no `log`.
+        let mut out = Vec::new();
+        query(
+            &mut out,
+            &mut io::sink(),
+            OutFormat::Json,
+            &outcome_named(&["x"], vec![]),
+            None,
+            Language::Sql(Dialect::Postgres),
+        )
+        .unwrap();
+        assert!(serde_json::from_slice::<Json>(&out)
+            .unwrap()
+            .get("log")
+            .is_none());
+    }
+
+    #[test]
+    fn mongo_log_goes_above_the_table_and_to_stderr_otherwise() {
+        let o = QueryOutcome {
+            log: vec!["hi".into()],
+            ..outcome_named(&["n"], vec![vec![Value::Int(1)]])
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        query(
+            &mut out,
+            &mut err,
+            OutFormat::Table,
+            &o,
+            None,
+            Language::MongoShell,
+        )
+        .unwrap();
+        assert!(String::from_utf8(out).unwrap().starts_with("hi\n"));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        query(
+            &mut out,
+            &mut err,
+            OutFormat::Csv,
+            &o,
+            None,
+            Language::MongoShell,
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(err).unwrap(), "hi\n");
+        assert!(!String::from_utf8(out).unwrap().contains("hi"));
+        let mut out = Vec::new();
+        query(
+            &mut out,
+            &mut io::sink(),
+            OutFormat::Jsonl,
+            &o,
+            None,
+            Language::MongoShell,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap().lines().next(),
+            Some(r#"{"log":["hi"]}"#)
+        );
+    }
+
+    #[test]
+    fn errors_carry_the_log() {
+        let e = CliError::new(ErrorCode::Database, "boom").with_log(vec!["a".into()]);
+        let mut out = Vec::new();
+        error(&mut out, &mut io::sink(), OutFormat::Json, &e).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Json>(&out).unwrap()["error"]["log"],
+            json!(["a"])
+        );
+        let mut err = Vec::new();
+        error(&mut io::sink(), &mut err, OutFormat::Table, &e).unwrap();
+        assert_eq!(String::from_utf8(err).unwrap(), "a\ndatabasetui: boom\n");
     }
 
     fn write_outcome(affected: u64, implicit_commit: bool) -> QueryOutcome {
@@ -586,7 +736,15 @@ mod tests {
 
     fn run_query(f: OutFormat, o: &QueryOutcome, limit: Option<usize>) -> (String, String) {
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        query(&mut out, &mut err, f, o, limit, Dialect::Postgres).unwrap();
+        query(
+            &mut out,
+            &mut err,
+            f,
+            o,
+            limit,
+            Language::Sql(Dialect::Postgres),
+        )
+        .unwrap();
         (
             String::from_utf8(out).unwrap(),
             String::from_utf8(err).unwrap(),

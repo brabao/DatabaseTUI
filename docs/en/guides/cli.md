@@ -27,6 +27,35 @@ databasetui <command> --help
 database of that connection. `query` runs exactly one statement; send several in
 separate calls.
 
+On a MongoDB connection, `query` takes a mongosh-style script instead: its statements run
+in order, and the result is the last one's; what `print` wrote comes back as the `log`.
+Each call starts with a fresh JavaScript context, so a variable or a `use` does not carry
+over to the next one. `schemas` lists the databases, `tables` the collections, and
+`describe` a collection's fields and indexes: it takes the whole collection name (`a.b`
+is the collection `a.b`, never `b` in a database `a`), and `-d` picks the database.
+
+```sh
+databasetui query -c events -d shop "
+const paid = {status: 'paid'}
+print('paid orders:', db.orders.countDocuments(paid))
+db.orders.find(paid, {total: 1}).sort({_id: -1}).limit(2)"
+```
+
+```json
+{
+  "columns": [{"name": "_id", "type": "objectId"}, {"name": "total", "type": "double"}],
+  "rows": [
+    {"_id": {"$oid": "65a1b2c3d4e5f60718293a4b"}, "total": 120.5},
+    {"_id": {"$oid": "65a1b2c3d4e5f60718293a4a"}, "total": 89.9}
+  ],
+  "row_count": 2,
+  "truncated": false,
+  "rows_affected": null,
+  "elapsed_ms": 18,
+  "log": ["paid orders: 1532"]
+}
+```
+
 ## Access rules
 
 | Command | Normal connection | Production connection |
@@ -44,6 +73,12 @@ CONCURRENTLY` or `VACUUM`) and session settings are refused. On MySQL and MariaD
 commits by itself; it runs with `--write`, and the output says it could not be rolled
 back.
 
+On MongoDB connections every call only reads: `--write` and `--allow-production` change
+nothing there. A script that writes (`insertOne`, `updateMany`, `drop` and the like, even
+inside `try`/`catch`) is refused before anything reaches the server, with the code
+`read_only` (exit code 3). Writing to MongoDB from the command line arrives in a later
+version.
+
 Every `query` that reaches the database is recorded in the TUI's Output, marked `[CLI]`.
 
 ## Connections and passwords
@@ -57,10 +92,19 @@ connection that is not saved, use `--url`:
 databasetui query --url postgres://app@db.internal:5432/sales "select 1"
 databasetui query --url "mysql://app@10.0.0.5/shop?ssl-mode=require" "select 1"
 databasetui tables --url sqlite:./demo.db
+databasetui query --url mongodb://app@mongo.internal/shop "db.orders.countDocuments()"
+databasetui tables --url mongodb+srv://app@cluster0.example.net/shop
 ```
 
 A `--url` connection counts as production unless you add `--not-production`. A password
 inside the URL is refused: it would show in the process list and the shell history.
+
+A `mongodb://` URL takes one host, on port 27017 unless it says another; an address with
+several hosts is refused (give one host, or a `mongodb+srv://` address). Without a user
+(`mongodb://mongo.internal/shop`) no password is used; with one, the password comes from
+the places below, as for the other databases. Options such as `authSource`,
+`replicaSet`, `tls` and `tlsCAFile` are read from the URL, and without a database in it
+the session starts in `test`.
 
 The password never goes on the command line. The CLI takes the first of:
 
@@ -132,6 +176,13 @@ and JSON when another program reads it, which is the case for an agent. `query` 
 does not flood an agent; a cut result says so (`"truncated": true`, or a line on stderr
 for the file formats). `--timeout` limits connecting plus running (default 30 seconds).
 
+On MongoDB, `json` and `jsonl` write each document as relaxed Extended JSON
+(`{"$oid": ...}`, `{"$date": ...}`, `{"$numberDecimal": ...}`), with its fields in the
+document's order and without the fields it lacks; the other formats write the grid's text.
+What the script printed goes in a `log` array after `elapsed_ms` in `json` (always there
+on MongoDB, maybe empty; never on SQL), in a first `{"log": [...]}` line in `jsonl` when
+there is something, above the grid in `table`, and on stderr in the other formats.
+
 ## Errors and exit codes
 
 | Code | Meaning |
@@ -153,6 +204,11 @@ The codes are `usage`, `read_only`, `production`, `destructive`, `rejected`,
 `connection`, `password_required`, `ssh`, `docker`, `database`, `timeout` and `interrupted`. In the
 other formats the message and the hint go to stderr.
 
+When a MongoDB script fails, what it printed before the error comes in a `log` array inside
+`error` (only when there is something), or on stderr before the message in the other
+formats. When the error has a position, the message gives its line and column in the
+whole script.
+
 ## Using it from an AI agent
 
 An agent with a terminal needs only to know the tool exists. Add this to your project's
@@ -163,7 +219,8 @@ An agent with a terminal needs only to know the tool exists. Add this to your pr
 Use the `databasetui` CLI to look at the databases (run `databasetui --help` first).
 List them with `databasetui connections`, explore with `tables` and `describe`, and
 query with `databasetui query -c <name> "<sql>"`. It is read-only; do not use --write
-unless I ask for a change.
+unless I ask for a change. On MongoDB connections, `query` takes a mongosh-style script
+and only reads.
 ```
 
 If the agent's app supports MCP, the [MCP server](mcp.md) is the stronger choice: there

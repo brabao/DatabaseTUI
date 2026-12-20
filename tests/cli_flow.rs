@@ -312,25 +312,49 @@ const MONGO_TOML: &str = "\n[[connection]]\nid = \"m1\"\nname = \"mongo\"\nkind 
     host = \"fake://cli-mongo\"\nport = 27017\nuser = \"\"\npassword = \"none\"\n";
 
 #[test]
-fn cli_refuses_mongodb_connections() {
+fn cli_takes_mongodb_scripts_up_to_the_connection() {
     let h = Home::new();
     let path = h.config_dir().join("connections.toml");
     let mut toml = std::fs::read_to_string(&path).unwrap();
     toml.push_str(MONGO_TOML);
     std::fs::write(&path, toml).unwrap();
-    let o = h.run(&["query", "-c", "mongo", "db.c.find()", "--format", "json"]);
+    let o = h.run(&[
+        "query",
+        "-c",
+        "mongo",
+        "// only a comment",
+        "--format",
+        "json",
+    ]);
     assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
-    let e = &json(&o)["error"];
-    assert_eq!(e["code"], "rejected");
     assert_eq!(
-        e["message"],
-        "MongoDB connections are not supported by the CLI and the MCP server yet."
+        json(&o)["error"]["message"],
+        "Nothing to run: the script has no statement."
     );
-    assert_eq!(
-        e["hint"],
-        "Use the TUI for now; CLI and MCP support arrives in a later version."
-    );
-    // The SQL connections around it still work.
+    let o = h.run(&[
+        "query",
+        "--url",
+        "mongodb://ana:pw@h/db",
+        "db.c.find()",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+    // A bad [mongodb] is a warning only for MongoDB connections.
+    std::fs::write(
+        h.config_dir().join("config.toml"),
+        "[mongodb]\nsample_size = 0\n",
+    )
+    .unwrap();
     let o = h.run(&["query", "-c", "demo", "select 1 as one"]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(!stderr(&o).contains("warning"), "{}", stderr(&o));
+    // `--timeout` takes whole seconds (args.rs).
+    let o = h.run(&["query", "-c", "mongo", "db.c.find()", "--timeout", "1"]);
+    assert!(
+        stderr(&o).contains("databasetui: warning: ") && stderr(&o).contains("sample_size"),
+        "{}",
+        stderr(&o)
+    );
+    assert!(!stderr(&o).contains("not supported"), "{}", stderr(&o));
 }

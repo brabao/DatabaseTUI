@@ -28,6 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   JSON, after what the statement printed; MongoDB documents in Extended JSON.
 - MongoDB results exported or copied as JSON or JSON Lines are written in
   relaxed Extended JSON (`$oid`, `$date`, …), in the order of each document's keys.
+- The command line opens MongoDB connections, read-only: `query` runs a
+  mongosh-style script (several statements; the last one's result; what `print` wrote in
+  `log`), `tables`, `schemas` and `describe` list databases, collections and their fields,
+  and `--url` accepts `mongodb://` and `mongodb+srv://`. `config.toml`'s `[mongodb]` applies.
 
 ### Changed
 
