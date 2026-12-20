@@ -129,7 +129,8 @@ fn is_ident_start(c: char) -> bool {
     c == '$' || c == '_' || c.is_alphabetic()
 }
 
-fn is_ident_part(c: char) -> bool {
+/// Whether `c` can continue a JavaScript identifier.
+pub(crate) fn is_ident_part(c: char) -> bool {
     is_ident_start(c) || c.is_alphanumeric()
 }
 

@@ -995,6 +995,7 @@ mod tests {
 
     use super::test_support::{engine, scalar};
     use super::*;
+    use crate::mongo::methods;
 
     #[tokio::test(flavor = "multi_thread")]
     async fn values_and_the_persistent_context() {
@@ -1370,6 +1371,36 @@ mod tests {
                 assert_eq!(message, "ReferenceError: nope is not defined");
             }
             other => panic!("{:?}", other.err()),
+        }
+    }
+
+    /// The "not a method" error lists the methods of `mongo::methods`, and the globals are
+    /// functions.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn method_lists_match_the_shell() {
+        /// The names a "not a method" message lists: the text after its last ": ", split on
+        /// ", ".
+        fn listed(msg: &Bson) -> Vec<String> {
+            let text = msg.as_str().expect("a message");
+            let names = &text[text.rfind(": ").expect("a list") + 2..];
+            names.split(", ").map(str::to_owned).collect()
+        }
+        let e = engine("fake://engine-methods", Policy::ReadsOnly);
+        for (js, want) in [
+            ("db.zz()", methods::DATABASE),
+            ("db.c.zz()", methods::COLLECTION),
+            ("db.c.find().zz()", methods::FIND_CURSOR),
+            ("db.c.aggregate([]).zz()", methods::AGGREGATE_CURSOR),
+        ] {
+            let msg = scalar(&e, &format!("try {{ {js} }} catch (e) {{ e.message }}"), 1).await;
+            assert_eq!(listed(&msg), want, "{js}");
+        }
+        for g in methods::GLOBALS {
+            assert_eq!(
+                scalar(&e, &format!("typeof {g}"), 2).await,
+                Bson::String("function".into()),
+                "{g}"
+            );
         }
     }
 }

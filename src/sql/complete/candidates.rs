@@ -125,6 +125,18 @@ pub enum MetaStatus {
     Failed,
 }
 
+impl MetaStatus {
+    /// The status of a schema that has loaded as far as `state`.
+    pub fn of(state: &LoadState) -> MetaStatus {
+        match state {
+            LoadState::Loaded => MetaStatus::Ready,
+            LoadState::Pending => MetaStatus::Loading,
+            LoadState::Failed(_) => MetaStatus::Failed,
+            LoadState::NeedsLogin => MetaStatus::NeedsLogin,
+        }
+    }
+}
+
 /// The case keywords are inserted in.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -374,12 +386,7 @@ fn status(ctx: &Context, cat: &Catalog) -> MetaStatus {
             || cat.schemas().iter().any(|x| x.name == s)
     };
     for s in schemas.into_iter().filter(|s| known(s)) {
-        let this = match cat.state(s) {
-            LoadState::Loaded => MetaStatus::Ready,
-            LoadState::Pending => MetaStatus::Loading,
-            LoadState::Failed(_) => MetaStatus::Failed,
-            LoadState::NeedsLogin => MetaStatus::NeedsLogin,
-        };
+        let this = MetaStatus::of(&cat.state(s));
         if severity(this) > severity(status) {
             status = this;
         }
@@ -941,8 +948,9 @@ fn rank(mut cands: Vec<Cand<'_>>, empty_prefix: bool) -> Vec<Cand<'_>> {
     cands
 }
 
-/// Alphabetical order without case, then with it.
-fn alphabetical(a: &str, b: &str) -> Ordering {
+/// Alphabetical order without case, then with it (the MongoDB shell's
+/// autocomplete ranks with it too).
+pub(crate) fn alphabetical(a: &str, b: &str) -> Ordering {
     // Many labels repeat (the same column in many tables) and most are
     // ASCII: both are cheap to compare.
     if a == b {

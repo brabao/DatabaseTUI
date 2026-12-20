@@ -13,6 +13,7 @@ pub mod context;
 pub mod dialect;
 pub mod joins;
 
+pub(crate) use candidates::alphabetical;
 pub use candidates::{
     complete, render_insertion, replace_range, Completion, Insertion, Item, ItemKind, KeywordCase,
     MetaStatus, Request, MAX_ITEMS,
