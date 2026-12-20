@@ -4,8 +4,9 @@
 //! JSON; [`barrier`] classifies operations; [`backend`] is the trait the engine and the
 //! session use for all I/O; [`engine`] is the embedded JavaScript engine that runs a
 //! session's statements; [`session`] is the [`Session`] over it, which
-//! [`MongoDriver`] opens. The official driver is the production backend: `client` wraps it
-//! and `connect` builds its options (TLS, credentials, the SSH tunnel's SOCKS5 front).
+//! [`MongoDriver`] opens; [`structure`] infers a collection's fields from sampled documents.
+//! The official driver is the production backend: `client` wraps it and `connect` builds its
+//! options (TLS, credentials, the SSH tunnel's SOCKS5 front).
 
 pub mod backend;
 pub mod barrier;
@@ -14,6 +15,7 @@ mod connect;
 pub mod convert;
 pub mod engine;
 pub mod session;
+pub mod structure;
 
 use std::sync::Arc;
 
