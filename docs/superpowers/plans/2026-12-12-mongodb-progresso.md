@@ -390,7 +390,7 @@ antes da execução, correções em `a1e94f5`, seção "Revisão independente do
 | 9. índices com TTL e parcial | concluída, revisão limpa | `18c19d8` |
 | 10. `describe_table` e `schema_columns` | concluída, revisão limpa | `5111fdf` |
 | 11. campos e índices na árvore | concluída, revisão limpa | `f8bce33` |
-| 12. autocomplete do shell, puro | pendente | — |
+| 12. autocomplete do shell, puro | concluída, revisão limpa | `9a46db4` |
 | 13. autocomplete do Mongo no editor | pendente | — |
 | 14. estrutura contra MongoDB 6.0 e 8.0 | pendente | — |
 | 15. resíduos da revisão final da 2a | pendente | — |
@@ -417,7 +417,8 @@ Decisões de execução da 2b:
   falso trata regex e arrays no filtro como igualdade (Task 3); `class A extends class {} {}`
   deixou de rodar (Task 6, raro); `select_tree_row` duplicado entre dois testes (merge); uma
   chave com ponto (`"a.b"`) e o caminho `a` → `b` dão o mesmo nome de coluna (Task 8); os
-  caminhos de erro de `describe_table` sem teste (Task 10).
+  caminhos de erro de `describe_table` sem teste (Task 10); a análise do autocomplete do
+  Mongo entra em pânico com um cursor fora de um limite de caractere (Task 12).
 
 ## Fork do driver
 
