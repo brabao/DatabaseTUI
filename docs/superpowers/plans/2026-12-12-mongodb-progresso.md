@@ -462,6 +462,7 @@ vai com a sua task.
 | 2. `class extends class`/`function` e `let static`/`let yield` | concluída, revisão limpa | `f3ccfeb` |
 | 3. marcas de índice (TTL, parcial) no CLI e no MCP, "único" na árvore | concluída, revisão limpa | `905df95` |
 | 4. JSON na ordem em que foi montado (`preserve_order`) | concluída, revisão limpa | `18a03c9` |
+| 5. Extended JSON na exportação e no copiar como JSON | concluída, revisão limpa | `8872791` |
 
 ## Fork do driver
 
