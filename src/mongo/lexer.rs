@@ -267,6 +267,26 @@ fn scan_number(b: &[u8], mut i: usize) -> usize {
     i
 }
 
+/// Updates the open `${` substitutions of template literals for the punctuation token
+/// `punct`, with `braces` holding, for each open `${`, the depth of `{` opened inside it:
+/// `${` opens one, `{` and `}` nest inside the innermost one, and the `}` at its depth 0
+/// closes it. Returns whether `punct` closed one (the template text goes on after it).
+///
+/// Only `{` and `}` count: a `)` or `]` never closes a `${`, whatever it closes.
+pub(crate) fn track_substitutions(braces: &mut Vec<usize>, punct: &str) -> bool {
+    match (punct, braces.last_mut()) {
+        ("${", _) => braces.push(0),
+        ("{", Some(depth)) => *depth += 1,
+        ("}", Some(0)) => {
+            braces.pop();
+            return true;
+        }
+        ("}", Some(depth)) => *depth -= 1,
+        _ => {}
+    }
+    false
+}
+
 /// Splits `src` into tokens, starting in top-level code. It never fails and
 /// the tokens cover the whole input.
 pub fn tokenize(src: &str) -> Vec<Token> {
@@ -326,7 +346,7 @@ pub fn tokenize_from(src: &str, state: LexState) -> (Vec<Token>, LexState) {
                     });
                     i = end + 2;
                     st.mode = Mode::Normal;
-                    st.braces.push(0);
+                    track_substitutions(&mut st.braces, "${");
                     st.divides = false;
                     st.prev_dot = false;
                     continue;
@@ -404,23 +424,10 @@ pub fn tokenize_from(src: &str, state: LexState) -> (Vec<Token>, LexState) {
                 } else if matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | ',' | '.' | ':') {
                     kind = TokenKind::Punct;
                     i += 1;
-                    match c {
-                        '{' => {
-                            if let Some(depth) = st.braces.last_mut() {
-                                *depth += 1;
-                            }
-                        }
-                        '}' => match st.braces.last_mut() {
-                            Some(0) => {
-                                // The `}` that closes a `${`: the template
-                                // text goes on after it.
-                                st.braces.pop();
-                                st.mode = Mode::Template;
-                            }
-                            Some(depth) => *depth -= 1,
-                            None => {}
-                        },
-                        _ => {}
+                    if track_substitutions(&mut st.braces, &src[start..i]) {
+                        // The `}` that closes a `${`: the template text goes
+                        // on after it.
+                        st.mode = Mode::Template;
                     }
                     st.divides = matches!(c, ')' | ']' | '}');
                 } else {

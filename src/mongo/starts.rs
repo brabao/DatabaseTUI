@@ -17,10 +17,12 @@ const LOOKAHEAD: usize = 8;
 /// ends by looking at most one token of code past it (the first token of the
 /// next statement). So a start stays a start of any text that keeps the same
 /// bytes up to the end of that token, and a few past it that the lexer may
-/// read to end it: there the lexer is in plain code (no comment, string or
-/// template is open: a statement never ends inside one) and the splitter
-/// starts afresh, as it does at the start of a text. Each start is kept with
-/// that length, the prefix it needs.
+/// read to end it: there the lexer is in top-level code (no comment, string,
+/// template or `${` substitution is open: a statement never ends inside one,
+/// and the splitter counts a substitution open until the `}` that closes it,
+/// as the lexer does, whatever `)` or `]` comes first) and the splitter starts
+/// afresh, as it does at the start of a text. Each start is kept with that
+/// length, the prefix it needs.
 #[derive(Debug, Default, Clone)]
 pub struct StatementStarts {
     /// The text the starts were found in.
@@ -210,13 +212,22 @@ mod tests {
         ("a block comment left open", "show dbs", "/* show dbs"),
     ];
 
+    /// A `)` and a `]` that close past a `${`: the substitution is still open at the line
+    /// breaks after them, so no statement starts there.
+    const PAST_A_SUBSTITUTION: &str = "'s;'[`t ${☕ x?.5:1x++\n{}.sért())]/0x1\ndb.c.find();}`/\n";
+
     #[test]
     fn reused_starts_match_a_split_from_scratch() {
         let mut starts = StatementStarts::default();
-        let mut text = SCRIPT.to_string();
-        for &c in &cuts(&text) {
-            check(&mut starts, &text, c, "the script");
+        for (text, what) in [
+            (PAST_A_SUBSTITUTION, "brackets closing past a `${`"),
+            (SCRIPT, "the script"),
+        ] {
+            for &c in &cuts(text) {
+                check(&mut starts, text, c, what);
+            }
         }
+        let mut text = SCRIPT.to_string();
         for (what, marker, replacement) in EDITS {
             // Every start of the text kept, as with the cursor at its end.
             check(&mut starts, &text, text.len(), "before the edit");
@@ -251,5 +262,139 @@ mod tests {
         // An edit at the top: what follows it is split again.
         let edited = format!("x\n{typed}");
         assert_eq!(starts.window_start(&edited, edited.len()), script.len() + 2);
+    }
+
+    /// A xorshift generator: the random test needs no dependency and draws the same
+    /// sequence on every run.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        /// A number in `0..n`.
+        fn below(&mut self, n: usize) -> usize {
+            usize::try_from(self.next() % n as u64).expect("below n")
+        }
+
+        /// A fragment: half the time one of [`NESTING`], so that brackets, templates and
+        /// their `${` meet often.
+        fn fragment(&mut self) -> &'static str {
+            let items = if self.below(2) == 0 {
+                NESTING
+            } else {
+                FRAGMENTS
+            };
+            items[self.below(items.len())]
+        }
+
+        /// A char boundary of `text`.
+        fn boundary(&mut self, text: &str) -> usize {
+            let mut at = self.below(text.len() + 1);
+            while !text.is_char_boundary(at) {
+                at -= 1;
+            }
+            at
+        }
+    }
+
+    /// What the random scripts are made of: where the lexer reads ahead or keeps state
+    /// across a line (regular expression or division, `?.5`, `1.`, `0x1`, comments,
+    /// strings, templates and their `${ }`), what the splitter reads (do/while, else,
+    /// brackets, operators, line breaks, `;`) and multibyte chars.
+    const FRAGMENTS: &[&str] = &[
+        "db.c.find({a: 1})",
+        "db.",
+        ".sort({b: -1})",
+        "db.getSiblingDB('x').",
+        "db.getCollection(\"a\").find()",
+        "x",
+        "sért",
+        " ",
+        "\n",
+        "\n  ",
+        ";",
+        ",",
+        ":",
+        "+",
+        "x++",
+        "(",
+        ")",
+        "[",
+        "]",
+        "{",
+        "}",
+        "${",
+        "`",
+        "`t ${db.y} z`",
+        "`a ${ {b: `c ${d}`} } e`",
+        "/re;[/]g/.test(s)",
+        "a / b / c",
+        "/",
+        "x?.5:1",
+        "?.",
+        "1.",
+        "1.5",
+        ".5",
+        "0x1f",
+        "do f(); while (x)",
+        "do {",
+        "} while (i < 3)",
+        "while (y) {}",
+        "if (x) f(); else g()",
+        "else",
+        "// c; d\n",
+        "/* b;\n c */",
+        "/*",
+        "*/",
+        "'s;\\'q'",
+        "\"d\\\n\"",
+        "'",
+        "\\",
+        "☕",
+        "é",
+        "return ",
+        "use loja",
+        "show dbs",
+    ];
+
+    /// The fragments that open and close brackets, templates and `${`.
+    const NESTING: &[&str] = &[
+        "(", ")", "[", "]", "{", "}", "${", "`", "`t ${x", "})]", "}`/", "x", "\n",
+    ];
+
+    #[test]
+    fn random_edits_keep_the_context_of_a_whole_analysis() {
+        const ROUNDS: usize = 500;
+        const EDITS: usize = 6;
+        const CURSORS: usize = 4;
+        let mut rng = Rng(0xd1b5_4a32_d192_ed03);
+        for round in 0..ROUNDS {
+            let mut text: String = (0..=rng.below(14)).map(|_| rng.fragment()).collect();
+            let mut starts = StatementStarts::default();
+            let what = format!("round {round}");
+            for _ in 0..EDITS {
+                // Every start of the text kept, as with the cursor at its end.
+                check(&mut starts, &text, text.len(), &what);
+                let at = rng.boundary(&text);
+                let mut end = (at + rng.below(12)).min(text.len());
+                while !text.is_char_boundary(end) {
+                    end += 1;
+                }
+                match rng.below(3) {
+                    0 => text.insert_str(at, rng.fragment()),
+                    1 => text.replace_range(at..end, ""),
+                    _ => text.replace_range(at..end, rng.fragment()),
+                }
+                for _ in 0..CURSORS {
+                    let cut = rng.boundary(&text);
+                    check(&mut starts, &text, cut, &what);
+                }
+            }
+        }
     }
 }

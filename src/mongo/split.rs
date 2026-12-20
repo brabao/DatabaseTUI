@@ -6,6 +6,7 @@ use std::ops::Range;
 use crate::db::types::StatementKind;
 use crate::lang::token::{Token, TokenKind};
 
+use super::lexer::track_substitutions;
 use super::shell::{self, ShellCommand};
 use super::tokenize;
 
@@ -20,7 +21,10 @@ use super::tokenize;
 /// `do`: a `while` after a `;` or a line break continues the statement when
 /// the statement holds a `do` outside every bracket that no `while` has closed
 /// yet (`do f(); while (x)`); without one, `a(); while (x) {}` is two
-/// statements. Ranges are byte ranges
+/// statements. Nor does a statement end inside the `${ }` of a template, as the lexer reads
+/// it: only `{` and `}` count there, so a stray `)` or `]` that closes past the `${` (code
+/// that cannot run) does not end the substitution, and the text runs as one statement up
+/// to past the `}` that does, where the error is reported. Ranges are byte ranges
 /// without surrounding whitespace and without the `;`, and start at the
 /// first token of code (or at a comment before it on the same line); segments holding only
 /// comments are dropped.
@@ -38,6 +42,9 @@ pub fn split_statements(src: &str) -> Vec<Range<usize>> {
     let mut last: Option<Token> = None;
     // The `do` keywords outside every bracket of the segment still without their `while`.
     let mut open_do = 0usize;
+    // The `${` open, as the lexer counts them: a statement never ends inside one, even
+    // where a stray `)` or `]` has brought `depth` back to 0.
+    let mut substitutions = Vec::new();
     for (i, &t) in tokens.iter().enumerate() {
         let text = &src[t.start..t.end];
         let mut flush = false;
@@ -52,15 +59,18 @@ pub fn split_statements(src: &str) -> Vec<Range<usize>> {
                 if text.contains('\n') {
                     lead = None;
                 }
-                if depth == 0 && has_code && text.contains('\n') {
+                if depth == 0 && substitutions.is_empty() && has_code && text.contains('\n') {
                     flush = !last.is_some_and(|l| continues(src, l))
                         && !next().is_some_and(|n| continued_by(src, *n, open_do));
                 }
             }
-            TokenKind::Semicolon if depth == 0 => {
+            TokenKind::Semicolon if depth == 0 && substitutions.is_empty() => {
                 flush = !next().is_some_and(|n| is_clause(src, *n, open_do));
             }
             _ => {
+                if t.kind == TokenKind::Punct {
+                    track_substitutions(&mut substitutions, text);
+                }
                 match (t.kind, text) {
                     (TokenKind::Punct, "(" | "[" | "{" | "${") => depth += 1,
                     (TokenKind::Punct, ")" | "]" | "}") => depth = depth.saturating_sub(1),
@@ -369,6 +379,12 @@ mod tests {
         );
         assert_eq!(texts("/a;b/.test(s)"), ["/a;b/.test(s)"]);
         assert_eq!(texts("/* x;\n y */ f()"), ["/* x;\n y */ f()"]);
+    }
+
+    #[test]
+    fn a_bracket_closing_past_a_substitution_does_not_end_it() {
+        assert_eq!(texts("x = `a ${b)\nc}`\nd"), ["x = `a ${b)\nc}`", "d"]);
+        assert_eq!(texts("`${f(]\n;g}` ; h"), ["`${f(]\n;g}`", "h"]);
     }
 
     #[test]
