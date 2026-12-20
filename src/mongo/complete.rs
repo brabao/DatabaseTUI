@@ -79,6 +79,13 @@ impl Context {
 /// The most calls and members walked back from the cursor (deeper chains get nothing).
 pub const MAX_CHAIN: usize = 32;
 
+/// The keywords an expression or a statement follows (`new Obj`, `await db`,
+/// `else db`...): a global name fits after them, `use` and `show` excepted.
+const EXPRESSION_KEYWORDS: &[&str] = &[
+    "await", "case", "delete", "do", "else", "in", "new", "of", "return", "throw", "typeof",
+    "void", "yield",
+];
+
 /// What `show` takes.
 const SHOW: &[&str] = &["collections", "databases", "dbs", "tables"];
 
@@ -103,7 +110,9 @@ const OWN_KEYS: &[&str] = &["then", "toString", "toJSON", "valueOf"];
 ///   `getCollection` count only as a string literal without a backslash; at most
 ///   [`MAX_CHAIN`] calls and members are walked;
 /// - `use` or `show` as the only token: databases, or what `show` takes;
-/// - nothing, `(`, `,`, `[`, `{`, `${`, `:`, an operator or `return`: a global name.
+/// - nothing, `(`, `,`, `[`, `{`, `${`, `:`, an operator or a keyword an expression or a
+///   statement follows (`return`, `new`, `await`, `typeof`, `void`, `delete`, `throw`,
+///   `case`, `in`, `of`, `yield`, `else`, `do`): a global name.
 ///
 /// Anything else fits nothing. With [`Want::None`] the prefix is empty and
 /// `start == word_end == cursor`.
@@ -161,7 +170,7 @@ fn want_after(src: &str, toks: &[Token]) -> Want {
             let global = match last.kind {
                 TokenKind::Operator | TokenKind::Semicolon => true,
                 TokenKind::Punct => matches!(text(last), "(" | "," | "[" | "{" | "${" | ":"),
-                TokenKind::Keyword => text(last) == "return",
+                TokenKind::Keyword => EXPRESSION_KEYWORDS.contains(&text(last)),
                 _ => false,
             };
             if global {
@@ -570,6 +579,9 @@ mod tests {
             database: d.map(str::to_owned),
         };
         let find = Want::Cursor { aggregate: false };
+        let global = || Want::Global {
+            statement_start: false,
+        };
         for (src, want, prefix) in [
             ("db.|", db(None), ""),
             ("db.pe|", db(None), "pe"),
@@ -607,6 +619,31 @@ mod tests {
             ("var |", Want::None, ""),
             ("obj.|", Want::None, ""),
             ("foo.db.|", Want::None, ""),
+            // `?.` reads as a member access, `${` as an opener.
+            ("db?.pe|", db(None), "pe"),
+            ("db.c?.find()?.|", Want::Cursor { aggregate: false }, ""),
+            ("`n: ${d|", global(), "d"),
+            ("`n: ${db.|", db(None), ""),
+            // The database's `aggregate` returns the aggregate cursor.
+            ("db.aggregate([]).|", Want::Cursor { aggregate: true }, ""),
+            // `getCollection` names a collection only with a string literal.
+            ("db.getCollection(x).|", Want::None, ""),
+            ("db.getCollection('a' + b).|", Want::None, ""),
+            // After a keyword that takes an expression or starts a statement.
+            ("new Obj|", global(), "Obj"),
+            ("await d|", global(), "d"),
+            ("x = typeof d|", global(), "d"),
+            ("void d|", global(), "d"),
+            ("delete d|", global(), "d"),
+            ("throw d|", global(), "d"),
+            ("switch (x) { case d|", global(), "d"),
+            ("if (k in d|", global(), "d"),
+            ("for (const k of d|", global(), "d"),
+            ("function* g() { yield d|", global(), "d"),
+            ("if (x) f(); else d|", global(), "d"),
+            ("do d|", global(), "d"),
+            ("return d|", global(), "d"),
+            ("if d|", Want::None, ""),
         ] {
             let c = at(src);
             assert_eq!((c.want, c.prefix.as_str()), (want, prefix), "{src:?}");
@@ -713,6 +750,10 @@ mod tests {
         assert_eq!(labels(&run("use |", true)), [("loja", 's'), ("test", 's')]);
         assert_eq!(labels(&run("show |", true)).len(), 4);
         assert_eq!(labels(&run("Obj|", false)), [("ObjectId", 'f')]);
+        assert_eq!(labels(&run("new Obj|", false)), [("ObjectId", 'f')]);
+        for src in ["await d|", "throw d|", "if (x) f()\nelse d|", "case d|"] {
+            assert_eq!(labels(&run(src, false))[0], ("db", 'k'), "{src:?}");
+        }
         assert!(
             run("|", false).items.is_empty(),
             "globals need a typed char"
