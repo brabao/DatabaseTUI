@@ -448,6 +448,18 @@ de CLI/MCP com filtros); CLI e MCP lerem `[mongodb]` (decisão 8); `class A exte
 chave com ponto (Task 8) fica como limitação documentada. Os demais Minors são cosméticos, só
 de teste ou inalcançáveis pelo app, e ficam como estão.
 
+## Etapa 2c — CLI, MCP e guia: em andamento
+
+Plano `2026-12-20-mongodb-etapa-2c.md` (14 tarefas; revisado por um revisor independente
+antes da execução, correções em `3a34671`, seção "Revisão independente do plano"). Uma
+varredura de conflitos antes da Task 1 achou 18 ajustes (2 graves: um teste existente que
+quebraria com "único" e um teste de ordem de chaves que passava antes da mudança); cada um
+vai com a sua task.
+
+| Task | Estado | Commits |
+|---|---|---|
+| 1. servidor falso estrito (regex e arrays) e lotes contados | concluída, revisão limpa | `e57ee04` |
+
 ## Fork do driver
 
 Não é mais necessário (spec §4.3 e §7.3, decisão 2): o `mongodb` 3.10.x já usa `ring`, e as
