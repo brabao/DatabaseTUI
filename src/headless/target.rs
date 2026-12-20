@@ -5,9 +5,10 @@ use std::path::PathBuf;
 
 use super::{CliError, ErrorCode};
 use crate::config::connections::{
-    group_key, ConnectionConfig, ConnectionParams, PasswordMode, TlsMode, TxDefault,
+    group_key, ConnectionConfig, ConnectionParams, MongoParams, PasswordMode, TlsMode, TxDefault,
 };
 use crate::db::types::DriverKind;
+use crate::mongo;
 
 /// The resolved connection of a command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,8 +149,12 @@ pub fn parse_url(url: &str, production: bool) -> Result<ConnectionConfig, CliErr
             },
         ));
     }
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("mongodb://") || lower.starts_with("mongodb+srv://") {
+        return parse_mongodb_url(url, make);
+    }
     let (scheme, rest) = url.split_once("://").ok_or_else(|| {
-        bad("expected postgres://, postgresql://, mysql://, mariadb:// or sqlite:<path>")
+        bad("expected postgres://, postgresql://, mysql://, mariadb://, mongodb://, mongodb+srv:// or sqlite:<path>")
     })?;
     let (kind, default_port) = match scheme {
         "postgres" | "postgresql" => (DriverKind::Postgres, 5432),
@@ -169,14 +174,7 @@ pub fn parse_url(url: &str, production: bool) -> Result<ConnectionConfig, CliErr
         .rsplit_once('@')
         .ok_or_else(|| bad("the URL needs a user (user@host)"))?;
     if user.contains(':') {
-        return Err(CliError::new(
-            ErrorCode::Usage,
-            "invalid --url: a password in the URL would show in the process list and the shell history",
-        )
-        .with_hint(format!(
-            "Remove it from the URL and set {} or pass --password-stdin.",
-            super::password::URL_PASSWORD_VAR
-        )));
+        return Err(password_in_url());
     }
     let user = decode(user).ok_or_else(|| bad("bad %-escape in the user"))?;
     if user.is_empty() {
@@ -249,6 +247,71 @@ pub fn parse_url(url: &str, production: bool) -> Result<ConnectionConfig, CliErr
     ))
 }
 
+/// The refusal of a password written in a `--url`; it never repeats the password.
+fn password_in_url() -> CliError {
+    CliError::new(
+        ErrorCode::Usage,
+        "invalid --url: a password in the URL would show in the process list and the shell history",
+    )
+    .with_hint(format!(
+        "Remove it from the URL and set {} or pass --password-stdin.",
+        super::password::URL_PASSWORD_VAR
+    ))
+}
+
+/// Builds the connection of a `mongodb://` or `mongodb+srv://` `--url`: one host
+/// (an SRV address stands for the whole cluster), no password, the user's password
+/// asked for only when the URL names a user.
+fn parse_mongodb_url(
+    url: &str,
+    make: impl Fn(DriverKind, String, ConnectionParams) -> ConnectionConfig,
+) -> Result<ConnectionConfig, CliError> {
+    let uri = mongo::uri::parse(url)
+        .map_err(|e| CliError::new(ErrorCode::Usage, format!("invalid --url: {}", e.message())))?;
+    if uri.password.is_some() {
+        return Err(password_in_url());
+    }
+    if uri.other_hosts > 0 {
+        return Err(CliError::new(
+            ErrorCode::Usage,
+            format!(
+                "invalid --url: {} hosts; give one host, or a mongodb+srv:// address",
+                uri.other_hosts + 1
+            ),
+        ));
+    }
+    let id = match &uri.database {
+        Some(d) => format!("url:{}/{d}", uri.host),
+        None => format!("url:{}", uri.host),
+    };
+    let password = if uri.user.is_empty() {
+        PasswordMode::None
+    } else {
+        PasswordMode::Ask
+    };
+    Ok(make(
+        DriverKind::Mongodb,
+        id,
+        ConnectionParams::Network {
+            host: uri.host,
+            port: uri.port.unwrap_or(27017),
+            user: uri.user,
+            database: uri.database,
+            password,
+            tls: uri.tls.unwrap_or(TlsMode::Prefer),
+            tls_ca: uri.tls_ca.map(PathBuf::from),
+            ssh: None,
+            docker: None,
+            mongo: Some(MongoParams {
+                srv: uri.srv,
+                auth_source: uri.auth_source,
+                replica_set: uri.replica_set,
+                options: uri.options,
+            }),
+        },
+    ))
+}
+
 /// Decodes `%XX` escapes; `None` for a broken escape or invalid UTF-8.
 fn decode(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
@@ -269,6 +332,80 @@ fn decode(s: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn parses_mongodb_urls() {
+        let c = parse_url(
+            "mongodb://ana@db.local:27018/loja?authSource=admin&tls=true",
+            false,
+        )
+        .unwrap();
+        assert_eq!(c.kind, DriverKind::Mongodb);
+        assert_eq!(c.id, "url:db.local/loja");
+        let ConnectionParams::Network {
+            host,
+            port,
+            user,
+            database,
+            password,
+            tls,
+            mongo,
+            ..
+        } = &c.params
+        else {
+            panic!("not a network connection")
+        };
+        assert_eq!(
+            (host.as_str(), *port, user.as_str()),
+            ("db.local", 27018, "ana")
+        );
+        assert_eq!(database.as_deref(), Some("loja"));
+        assert_eq!(*password, PasswordMode::Ask);
+        // `uri::parse` maps tls=true to VerifyFull.
+        assert_eq!(*tls, TlsMode::VerifyFull);
+        assert_eq!(
+            mongo.as_ref().unwrap().auth_source.as_deref(),
+            Some("admin")
+        );
+
+        let s = parse_url("mongodb+srv://cluster0.example.net/", false).unwrap();
+        let ConnectionParams::Network {
+            port,
+            user,
+            password,
+            tls,
+            mongo,
+            ..
+        } = &s.params
+        else {
+            panic!("not a network connection")
+        };
+        assert!(mongo.as_ref().unwrap().srv);
+        assert_eq!(
+            (*port, user.as_str(), *password),
+            (27017, "", PasswordMode::None)
+        );
+        assert_eq!(*tls, TlsMode::Prefer);
+    }
+
+    #[test]
+    fn mongodb_urls_refuse_a_password_and_several_hosts() {
+        let e = parse_url("mongodb://ana:segredo@h/db", false).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Usage);
+        assert!(e.hint.clone().unwrap().contains("DATABASETUI_PASSWORD"));
+        assert!(
+            !format!("{} {}", e.message, e.hint.clone().unwrap_or_default()).contains("segredo")
+        );
+        let e = parse_url("mongodb://h1,h2,h3/db", false).unwrap_err();
+        assert_eq!(
+            e.message,
+            "invalid --url: 3 hosts; give one host, or a mongodb+srv:// address"
+        );
+        assert!(parse_url("just text", false)
+            .unwrap_err()
+            .message
+            .contains("mongodb+srv://"));
+    }
     use super::*;
 
     fn conn(id: &str, name: &str) -> ConnectionConfig {
