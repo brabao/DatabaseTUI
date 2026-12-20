@@ -101,28 +101,6 @@ pub fn find_saved<'a>(
     })
 }
 
-/// `Ok` when the CLI and the MCP server can use `cfg`: MongoDB connections
-/// are refused with [`mongodb_unsupported`] until they speak its shell.
-pub fn ensure_supported(cfg: &ConnectionConfig) -> Result<(), CliError> {
-    match cfg.kind {
-        DriverKind::Mongodb => Err(mongodb_unsupported()),
-        DriverKind::Sqlite | DriverKind::Postgres | DriverKind::Mysql | DriverKind::Mariadb => {
-            Ok(())
-        }
-    }
-}
-
-/// The error the CLI and the MCP server answer a MongoDB connection with
-/// ([`ErrorCode::Rejected`]): what [`ensure_supported`] refuses it with, and
-/// what a path that reached the shell's language without it returns.
-pub fn mongodb_unsupported() -> CliError {
-    CliError::new(
-        ErrorCode::Rejected,
-        "MongoDB connections are not supported by the CLI and the MCP server yet.",
-    )
-    .with_hint("Use the TUI for now; CLI and MCP support arrives in a later version.")
-}
-
 /// Builds an ad-hoc connection from a URL (design §8.2).
 pub fn parse_url(url: &str, production: bool) -> Result<ConnectionConfig, CliError> {
     let bad = |what: &str| CliError::new(ErrorCode::Usage, format!("invalid --url: {what}"));
@@ -445,36 +423,6 @@ mod tests {
         assert!(
             e.message.contains("Prod") && e.message.contains("prod"),
             "{e:?}"
-        );
-    }
-
-    #[test]
-    fn mongodb_is_not_supported_yet() {
-        for kind in [
-            DriverKind::Sqlite,
-            DriverKind::Postgres,
-            DriverKind::Mysql,
-            DriverKind::Mariadb,
-        ] {
-            let c = ConnectionConfig {
-                kind,
-                ..conn("a", "A")
-            };
-            assert_eq!(ensure_supported(&c), Ok(()), "{kind:?}");
-        }
-        let mongo = ConnectionConfig {
-            kind: DriverKind::Mongodb,
-            ..conn("m", "M")
-        };
-        let e = ensure_supported(&mongo).unwrap_err();
-        assert_eq!(e.code, ErrorCode::Rejected);
-        assert_eq!(
-            e.message,
-            "MongoDB connections are not supported by the CLI and the MCP server yet."
-        );
-        assert_eq!(
-            e.hint.as_deref(),
-            Some("Use the TUI for now; CLI and MCP support arrives in a later version.")
         );
     }
 

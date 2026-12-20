@@ -74,7 +74,8 @@ Coisas que o databasetui não faz, ou faz diferente do que você poderia esperar
 - O autocomplete sugere coleções, métodos e databases, mas ainda não os campos de uma
   coleção nem os operadores `$` dentro de filtros e pipelines.
 - Operações que mudam o banco são recusadas por enquanto, e os modos de linha de comando e
-  MCP ainda não abrem conexões MongoDB; os dois chegam numa versão futura.
+  MCP só leem (veja os guias da [CLI](../guides/cli.md) e do [MCP](../guides/mcp.md)); a
+  escrita chega numa versão futura.
 
 ## Autocomplete
 

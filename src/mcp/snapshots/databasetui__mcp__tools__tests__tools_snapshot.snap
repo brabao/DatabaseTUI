@@ -5,7 +5,7 @@ expression: "serde_json::to_string_pretty(&tools(&policy(true, false))).unwrap()
 [
   {
     "name": "list_connections",
-    "description": "List the saved connections this server can use: name, group, engine, target, database, whether it is a production connection, and \"access\": \"read\" or \"write\" (what this server allows on it). Start here. Never shows a password.",
+    "description": "List the saved connections this server can use: name, group, engine, target, database, whether it is a production connection, \"access\": \"read\" or \"write\" (what this server allows on it), and \"language\": \"sql\" or \"mongodb-shell\" (what query takes). Start here. Never shows a password.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -106,7 +106,7 @@ expression: "serde_json::to_string_pretty(&tools(&policy(true, false))).unwrap()
         },
         "table": {
           "type": "string",
-          "description": "Table or view name; schema.table also works."
+          "description": "Table, or schema.table when schema is not given. On MongoDB, the whole collection name (dots included); the database goes in schema."
         },
         "schema": {
           "type": "string",
@@ -132,7 +132,7 @@ expression: "serde_json::to_string_pretty(&tools(&policy(true, false))).unwrap()
   },
   {
     "name": "query",
-    "description": "Run exactly one read-only SQL statement (SELECT, WITH, SHOW, EXPLAIN, ...) and return its columns and rows as JSON. The database itself enforces read-only: a statement that writes is refused before it runs. Select only the columns you need.",
+    "description": "Run exactly one read-only SQL statement (SELECT, WITH, SHOW, EXPLAIN, ...), or on a MongoDB connection a mongosh-style JavaScript script, and return its columns and rows as JSON. The database itself enforces read-only: a statement that writes is refused before it runs. Select only the columns you need.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -146,7 +146,11 @@ expression: "serde_json::to_string_pretty(&tools(&policy(true, false))).unwrap()
         },
         "sql": {
           "type": "string",
-          "description": "Exactly one SQL statement, in the connection's dialect."
+          "description": "Exactly one SQL statement, in the connection's dialect. On MongoDB, a mongosh-style script (see script)."
+        },
+        "script": {
+          "type": "string",
+          "description": "A mongosh-style script for a MongoDB connection (several statements allowed; the last one's result is returned). A synonym of sql: give one of the two."
         },
         "database": {
           "type": "string",
@@ -160,8 +164,7 @@ expression: "serde_json::to_string_pretty(&tools(&policy(true, false))).unwrap()
         }
       },
       "required": [
-        "connection",
-        "sql"
+        "connection"
       ],
       "additionalProperties": false
     },
@@ -174,7 +177,7 @@ expression: "serde_json::to_string_pretty(&tools(&policy(true, false))).unwrap()
   },
   {
     "name": "execute",
-    "description": "Run exactly one SQL statement that may write (INSERT, UPDATE, DELETE, DDL), in its own transaction: committed when it succeeds, rolled back on an error or a timeout. Returns rows_affected, and the rows of a RETURNING clause. Production connections are read-only here. Use query for reads.",
+    "description": "Run exactly one SQL statement that may write (INSERT, UPDATE, DELETE, DDL), in its own transaction: committed when it succeeds, rolled back on an error or a timeout. Returns rows_affected, and the rows of a RETURNING clause. Production connections are read-only here. Use query for reads. On MongoDB connections it only reads, like query.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -188,7 +191,11 @@ expression: "serde_json::to_string_pretty(&tools(&policy(true, false))).unwrap()
         },
         "sql": {
           "type": "string",
-          "description": "Exactly one SQL statement, in the connection's dialect."
+          "description": "Exactly one SQL statement, in the connection's dialect. On MongoDB, a mongosh-style script (see script)."
+        },
+        "script": {
+          "type": "string",
+          "description": "A mongosh-style script for a MongoDB connection (several statements allowed; the last one's result is returned). A synonym of sql: give one of the two."
         },
         "database": {
           "type": "string",
@@ -202,8 +209,7 @@ expression: "serde_json::to_string_pretty(&tools(&policy(true, false))).unwrap()
         }
       },
       "required": [
-        "connection",
-        "sql"
+        "connection"
       ],
       "additionalProperties": false
     },

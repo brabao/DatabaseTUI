@@ -19,6 +19,13 @@ use crate::lang::Language;
 /// The most bytes of compact JSON a `query` or `execute` result may take.
 pub const MAX_RESULT_BYTES: usize = 64 * 1024;
 
+/// The most bytes a MongoDB script's `log` may take in a reply, cut mark
+/// included: the rows are worth more than the log.
+pub const MAX_LOG_BYTES: usize = 16 * 1024;
+
+/// The last line of a log cut to [`MAX_LOG_BYTES`].
+const LOG_CUT: &str = "… log cut at 16 KB for this reply";
+
 /// A successful result.
 pub fn ok(v: Json) -> CallToolResult {
     CallToolResult::structured(v)
@@ -40,8 +47,10 @@ fn rendered(f: impl FnOnce(&mut Vec<u8>) -> io::Result<()>) -> Json {
 }
 
 /// A `query` or `execute` result in `lang` (MongoDB documents as Extended
-/// JSON, with the script's `log`), cut to [`MAX_RESULT_BYTES`].
-pub fn query(o: QueryOutcome, lang: Language) -> Json {
+/// JSON, with the script's `log`), its log always cut to [`MAX_LOG_BYTES`]
+/// first, then cut to [`MAX_RESULT_BYTES`].
+pub fn query(mut o: QueryOutcome, lang: Language) -> Json {
+    cap_log(&mut o.log);
     let implicit_commit = o.implicit_commit;
     let mut v =
         rendered(|out| render::query(out, &mut io::sink(), OutFormat::Json, &o, None, lang));
@@ -50,6 +59,25 @@ pub fn query(o: QueryOutcome, lang: Language) -> Json {
     }
     fit(&mut v);
     v
+}
+
+/// Keeps the whole lines of `log` from the start while they fit in
+/// [`MAX_LOG_BYTES`] with the [`LOG_CUT`] line, which ends a cut log. The
+/// first line that does not fit ends it.
+fn cap_log(log: &mut Vec<String>) {
+    if log.iter().map(String::len).sum::<usize>() <= MAX_LOG_BYTES {
+        return;
+    }
+    let mut used = LOG_CUT.len();
+    let keep = log
+        .iter()
+        .take_while(|line| {
+            used += line.len();
+            used <= MAX_LOG_BYTES
+        })
+        .count();
+    log.truncate(keep);
+    log.push(LOG_CUT.to_owned());
 }
 
 /// Drops rows from the end of `v` until its compact JSON fits the budget,
@@ -85,14 +113,24 @@ fn fit(v: &mut Json) {
     v["truncated"] = json!(true);
 }
 
-/// The connections, each with what the server allows on it.
+/// The name of `lang` in `list_connections`: what `query` takes.
+fn language_name(lang: Language) -> &'static str {
+    match lang {
+        Language::Sql(_) => "sql",
+        Language::MongoShell => "mongodb-shell",
+    }
+}
+
+/// The connections, each with what the server allows on it and the
+/// language it speaks.
 pub fn connections(cs: &[ConnectionConfig], p: &Policy) -> Json {
     let mut list = rendered(|out| render::connections(out, OutFormat::Json, cs));
     if let Some(items) = list.as_array_mut() {
         // The list is in display order (groups first), not file order.
         for (item, i) in items.iter_mut().zip(display_order(cs)) {
             let c = &cs[i];
-            item["access"] = json!(access(c.production, p));
+            item["access"] = json!(access(c.kind, c.production, p));
+            item["language"] = json!(language_name(Language::for_kind(c.kind)));
         }
     }
     json!({ "connections": list })
@@ -117,7 +155,7 @@ pub fn describe(d: &Describe) -> Json {
 mod tests {
     use super::*;
     use crate::config::connections::{
-        ConnectionConfig, ConnectionParams, PasswordMode, TlsMode, TxDefault,
+        ConnectionConfig, ConnectionParams, MongoParams, PasswordMode, TlsMode, TxDefault,
     };
     use crate::db::types::{Column, DriverKind, ExecSummary, StatementKind, Value};
     use crate::headless::run::QueryOutcome;
@@ -260,6 +298,69 @@ mod tests {
         assert_eq!(item["access"], "read");
         assert_eq!(item["password"], "keyring");
         assert!(!v.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn mongo_replies_carry_log_and_language_and_cut_the_log_first() {
+        let o = QueryOutcome {
+            log: vec!["x".repeat(1000); 40],
+            ..outcome(vec![
+                vec![Value::Int(1)],
+                vec![Value::Int(2)],
+                vec![Value::Int(3)],
+            ])
+        };
+        let v = query(o, Language::MongoShell);
+        let log = v["log"].as_array().unwrap();
+        assert_eq!(log.last().unwrap(), "… log cut at 16 KB for this reply");
+        assert!(log.len() < 40);
+        let bytes: usize = log.iter().map(|l| l.as_str().unwrap().len()).sum();
+        assert!(bytes <= MAX_LOG_BYTES, "{bytes}");
+        assert_eq!(v["row_count"], 3);
+        // The literal of `connections_carry_access_and_no_password`, as MongoDB on production.
+        let c = ConnectionConfig {
+            id: "m1".into(),
+            name: "mongo".into(),
+            group: None,
+            transactions: TxDefault::Default,
+            ai_notice_accepted: false,
+            kind: DriverKind::Mongodb,
+            production: true,
+            params: ConnectionParams::Network {
+                host: "db".into(),
+                port: 27017,
+                user: String::new(),
+                database: Some("loja".into()),
+                password: PasswordMode::None,
+                tls: TlsMode::Prefer,
+                tls_ca: None,
+                ssh: None,
+                docker: None,
+                mongo: Some(MongoParams::default()),
+            },
+        };
+        let l = connections(
+            &[c],
+            &Policy {
+                write: true,
+                allow_production: true,
+                max_rows: 100,
+            },
+        );
+        assert_eq!(l["connections"][0]["language"], "mongodb-shell");
+        assert_eq!(l["connections"][0]["access"], "read");
+    }
+
+    #[test]
+    fn a_log_within_the_budget_is_kept_whole_and_sql_has_none() {
+        let o = QueryOutcome {
+            log: vec!["x".repeat(MAX_LOG_BYTES / 2); 2],
+            ..outcome(vec![])
+        };
+        let v = query(o, Language::MongoShell);
+        assert_eq!(v["log"].as_array().unwrap().len(), 2);
+        let v = query(outcome(vec![]), Language::Sql(Dialect::Sqlite));
+        assert!(v.get("log").is_none(), "{v}");
     }
 
     #[test]

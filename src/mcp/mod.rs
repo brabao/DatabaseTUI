@@ -18,6 +18,7 @@ use crate::cli::exec::load_store;
 use crate::cli::McpArgs;
 use crate::config::connections::{group_key, ConnectionConfig};
 use crate::db::ConnectContext;
+use crate::headless;
 use crate::headless::target::{check_group, find_saved};
 use crate::i18n::{self, Locale};
 use crate::paths::AppPaths;
@@ -111,10 +112,11 @@ pub fn run(args: McpArgs) -> i32 {
         Err(e) => return fail(1, format!("cannot start the async runtime: {e}")),
     };
     let code = rt.block_on(async move {
-        let ctx = ConnectContext::headless(
+        let mut ctx = ConnectContext::headless(
             Secrets::new(Arc::new(KeyringStore::new())),
             Tunnels::new(SshEnv::from_process()),
         );
+        ctx.mongo = headless::mongo_settings(&paths.config_dir, &mut std::io::stderr());
         let server = server::Server {
             policy: tools::Policy {
                 write: args.write,

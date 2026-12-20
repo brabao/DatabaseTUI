@@ -23,9 +23,7 @@ use crate::cli::exec::{history_entry, load_store, record, resolve_secret};
 use crate::config::connections::{group_key, ConnectionConfig};
 use crate::headless::password;
 use crate::headless::run::{self, QueryOutcome};
-use crate::headless::target::{
-    check_group, ensure_supported, find_saved, mongodb_unsupported, Target,
-};
+use crate::headless::target::{check_group, find_saved, Target};
 use crate::headless::{CliError, ErrorCode};
 use crate::lang::Language;
 use crate::output::RunSource;
@@ -100,7 +98,6 @@ impl Server {
     fn target(&self, v: &Visible, conn: &Conn) -> Result<Target, CliError> {
         let cfg = find_saved(&v.connections, &conn.connection, conn.group.as_deref())
             .map_err(lookup_hint)?;
-        ensure_supported(cfg)?;
         let target = Target {
             cfg: cfg.clone(),
             ad_hoc: false,
@@ -166,12 +163,13 @@ impl Server {
                 schema,
             } => {
                 let t = self.target(&v, &conn)?;
+                let lang = Language::for_kind(t.cfg.kind);
                 let d = self
                     .lookup(&t, &v, &conn, deadline, &ct, move |s| {
                         let (schema, table) = match &schema {
                             Some(x) => (Some(x.clone()), table.clone()),
                             None => {
-                                let (sc, tb) = run::split_table(&table);
+                                let (sc, tb) = run::split_name(lang, &table);
                                 (sc.map(str::to_owned), tb.to_owned())
                             }
                         };
@@ -233,7 +231,8 @@ impl Server {
         r.map_err(|e| explain(e, target, &v.connections))
     }
 
-    /// `query` (`execute = false`) or `execute`.
+    /// `query` (`execute = false`) or `execute`, which only reads on
+    /// MongoDB.
     #[allow(clippy::too_many_arguments)]
     async fn statement(
         &self,
@@ -247,12 +246,9 @@ impl Server {
     ) -> Result<Json, CliError> {
         let target = self.target(v, conn)?;
         let kind = target.cfg.kind;
-        // The access rules read SQL: no other language runs here yet.
-        let dialect = match Language::for_kind(kind) {
-            Language::Sql(d) => d,
-            Language::MongoShell => return Err(mongodb_unsupported()),
-        };
-        let plan = plan(&sql, dialect, target.cfg.production, execute, &self.policy)?;
+        let lang = Language::for_kind(kind);
+        // MongoDB always plans read-only: it runs on the cached session.
+        let plan = plan(&sql, lang, target.cfg.production, execute, &self.policy)?;
         let at = Timestamp::now();
         let started = Instant::now();
         let result: Result<QueryOutcome, CliError> = match plan {
@@ -311,7 +307,7 @@ impl Server {
         if let Err(e) = record(&self.paths, entry).await {
             eprintln!("databasetui: warning: could not record history: {e}");
         }
-        result.map(|o| reply::query(o, Language::Sql(dialect)))
+        result.map(|o| reply::query(o, lang))
     }
 }
 
@@ -341,5 +337,190 @@ impl ServerHandler for Server {
         let call = tools::parse(&request.name, request.arguments.as_ref(), &self.policy)
             .map_err(|m| ErrorData::invalid_params(m, None))?;
         Ok(self.run(call, context.ct).await.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::testing::{register_fake_docs, FakeDocs};
+    use crate::db::ConnectContext;
+    use crate::i18n::{trf, with_locale, Locale, Msg};
+    use crate::secrets::{MemorySecretStore, Secrets};
+    use crate::ssh::{SshEnv, Tunnels};
+    use bson::doc;
+    use serde_json::json;
+    use std::path::Path;
+
+    /// A server over a `connections.toml` with one MongoDB connection,
+    /// `mongo`, to the fake document server at `host`.
+    fn server(host: &str, write: bool) -> (tempfile::TempDir, Server) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::under(dir.path()).unwrap();
+        std::fs::write(
+            paths.config_dir.join("connections.toml"),
+            format!(
+                "[[connection]]\nid = \"m1\"\nname = \"mongo\"\nkind = \"mongodb\"\n\
+                 host = \"{host}\"\nport = 27017\nuser = \"\"\npassword = \"none\"\n\
+                 database = \"loja\"\n"
+            ),
+        )
+        .unwrap();
+        let env = SshEnv::isolated(Path::new("/nonexistent/dbtui-tests"));
+        let ctx = ConnectContext::headless(
+            Secrets::new(Arc::new(MemorySecretStore::new())),
+            Tunnels::new(env),
+        );
+        let s = Server {
+            policy: Policy {
+                write,
+                allow_production: false,
+                max_rows: 1000,
+            },
+            paths,
+            only: vec![],
+            groups: vec![],
+            group_names: vec![],
+            timeout: Duration::from_secs(5),
+            sessions: Arc::new(Sessions::new(ctx, super::super::IDLE)),
+        };
+        (dir, s)
+    }
+
+    fn conn(name: &str) -> Conn {
+        Conn {
+            connection: name.into(),
+            database: None,
+            group: None,
+        }
+    }
+
+    fn query(script: &str) -> Call {
+        Call::Query {
+            conn: conn("mongo"),
+            sql: script.into(),
+            limit: 10,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mcp_mongo_script_on_the_cached_session_is_fresh_each_call() {
+        let _srv = register_fake_docs(FakeDocs::new("fake://mcp-fresh").collection(
+            "loja",
+            "c",
+            vec![doc! {"_id": 1}],
+        ));
+        let (_d, s) = server("fake://mcp-fresh", false);
+        let v = s
+            .dispatch(
+                query("var x = 1; use outro; print(db.getName())"),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        // `use` logs its own line, translated: the locale of lib tests is
+        // process-wide, and whichever test runs first may set pt-BR.
+        let log = v["log"].as_array().unwrap();
+        assert_eq!(log.len(), 2, "{v}");
+        assert_eq!(log[1], "outro");
+        let switched =
+            |l: Locale| with_locale(l, || trf(Msg::MongoSwitchedDb, &[("name", &"outro")]));
+        assert!(
+            log[0] == switched(Locale::En) || log[0] == switched(Locale::PtBr),
+            "{v}"
+        );
+        let e = s
+            .dispatch(query("x"), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(e.message.contains("x is not defined"), "{e:?}");
+        let v = s
+            .dispatch(query("db.c.find()"), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(v["rows"], json!([{"_id": 1}]));
+        assert_eq!(s.sessions.opened(), 1, "one cached session");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mcp_mongo_execute_only_reads() {
+        let srv =
+            register_fake_docs(FakeDocs::new("fake://mcp-exec").collection("loja", "c", vec![]));
+        let (_d, s) = server("fake://mcp-exec", true);
+        let e = s
+            .dispatch(
+                Call::Execute {
+                    conn: conn("mongo"),
+                    sql: "db.c.insertOne({a: 1})".into(),
+                    limit: 10,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::ReadOnly);
+        assert!(
+            srv.ops().iter().all(|op| !op.contains("loja.c")),
+            "{:?}",
+            srv.ops()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mcp_mongo_describe_takes_the_name_whole() {
+        register_fake_docs(FakeDocs::new("fake://mcp-describe").collection(
+            "outro",
+            "a.b",
+            vec![doc! {"_id": 1, "k": 2}],
+        ));
+        let (_d, s) = server("fake://mcp-describe", false);
+        let v = s
+            .dispatch(
+                Call::Describe {
+                    conn: conn("mongo"),
+                    table: "a.b".into(),
+                    schema: Some("outro".into()),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(v["columns"].as_array().unwrap().len(), 2, "{v}");
+        // Without schema, the database is the session's: never collection
+        // `b` of a database `a`.
+        let v = s
+            .dispatch(
+                Call::Describe {
+                    conn: Conn {
+                        connection: "mongo".into(),
+                        database: Some("outro".into()),
+                        group: None,
+                    },
+                    table: "a.b".into(),
+                    schema: None,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(v["columns"].as_array().unwrap().len(), 2, "{v}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mcp_mongo_infinite_loop_times_out_and_the_next_call_works() {
+        register_fake_docs(FakeDocs::new("fake://mcp-loop"));
+        let (_d, mut s) = server("fake://mcp-loop", false);
+        s.timeout = Duration::from_secs(1);
+        let e = s
+            .dispatch(query("while (true) {}"), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::Timeout);
+        s.timeout = Duration::from_secs(5);
+        assert!(s
+            .dispatch(query("1"), CancellationToken::new())
+            .await
+            .is_ok());
+        assert_eq!(s.sessions.opened(), 2, "the timed-out session was replaced");
     }
 }

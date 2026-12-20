@@ -64,16 +64,16 @@ pub enum Call {
     Query {
         /// The connection.
         conn: Conn,
-        /// One statement.
+        /// One SQL statement, or a MongoDB script (`sql` or `script`).
         sql: String,
         /// Rows to return.
         limit: usize,
     },
-    /// `execute`: may write.
+    /// `execute`: may write (MongoDB only reads).
     Execute {
         /// The connection.
         conn: Conn,
-        /// One statement.
+        /// One SQL statement, or a MongoDB script (`sql` or `script`).
         sql: String,
         /// Rows to return (`RETURNING`).
         limit: usize,
@@ -87,6 +87,13 @@ const GROUP: &str = "Group (company or client folder) of the connection, as list
                      a name.";
 const DATABASE: &str =
     "A database other than the connection's own (optional; MySQL/MariaDB call it a schema too).";
+const TABLE: &str = "Table, or schema.table when schema is not given. On MongoDB, the whole \
+                     collection name (dots included); the database goes in schema.";
+const SQL: &str = "Exactly one SQL statement, in the connection's dialect. On MongoDB, a \
+                   mongosh-style script (see script).";
+const SCRIPT: &str = "A mongosh-style script for a MongoDB connection (several statements \
+                      allowed; the last one's result is returned). A synonym of sql: give one \
+                      of the two.";
 
 fn string(description: &str) -> Json {
     json!({ "type": "string", "description": description })
@@ -137,8 +144,9 @@ pub fn tools(p: &Policy) -> Vec<Tool> {
         Tool::new(
             "list_connections",
             "List the saved connections this server can use: name, group, engine, target, \
-             database, whether it is a production connection, and \"access\": \"read\" or \
-             \"write\" (what this server allows on it). Start here. Never shows a password.",
+             database, whether it is a production connection, \"access\": \"read\" or \
+             \"write\" (what this server allows on it), and \"language\": \"sql\" or \
+             \"mongodb-shell\" (what query takes). Start here. Never shows a password.",
             schema(
                 &[("group", string("Only the connections of this group."))],
                 &[],
@@ -176,7 +184,7 @@ pub fn tools(p: &Policy) -> Vec<Tool> {
                 &[
                     conn.clone(),
                     group.clone(),
-                    ("table", string("Table or view name; schema.table also works.")),
+                    ("table", string(TABLE)),
                     ("schema", string("Schema name (optional).")),
                     db.clone(),
                 ],
@@ -186,18 +194,20 @@ pub fn tools(p: &Policy) -> Vec<Tool> {
         .annotate(read_only()),
         Tool::new(
             "query",
-            "Run exactly one read-only SQL statement (SELECT, WITH, SHOW, EXPLAIN, ...) and return \
-             its columns and rows as JSON. The database itself enforces read-only: a statement \
-             that writes is refused before it runs. Select only the columns you need.",
+            "Run exactly one read-only SQL statement (SELECT, WITH, SHOW, EXPLAIN, ...), or on a \
+             MongoDB connection a mongosh-style JavaScript script, and return its columns and \
+             rows as JSON. The database itself enforces read-only: a statement that writes is \
+             refused before it runs. Select only the columns you need.",
             schema(
                 &[
                     conn.clone(),
                     group.clone(),
-                    ("sql", string("Exactly one SQL statement, in the connection's dialect.")),
+                    ("sql", string(SQL)),
+                    ("script", string(SCRIPT)),
                     db.clone(),
                     ("limit", limit(p.max_rows)),
                 ],
-                &["connection", "sql"],
+                &["connection"],
             ),
         )
         .annotate(read_only()),
@@ -216,17 +226,18 @@ pub fn tools(p: &Policy) -> Vec<Tool> {
                     "Run exactly one SQL statement that may write (INSERT, UPDATE, DELETE, DDL), in \
                      its own transaction: committed when it succeeds, rolled back on an error or a \
                      timeout. Returns rows_affected, and the rows of a RETURNING clause. {production} \
-                     Use query for reads."
+                     Use query for reads. On MongoDB connections it only reads, like query."
                 ),
                 schema(
                     &[
                         conn,
                         group,
-                        ("sql", string("Exactly one SQL statement, in the connection's dialect.")),
+                        ("sql", string(SQL)),
+                        ("script", string(SCRIPT)),
                         db,
                         ("limit", limit(p.max_rows)),
                     ],
-                    &["connection", "sql"],
+                    &["connection"],
                 ),
             )
             .annotate(
@@ -267,13 +278,16 @@ pub fn instructions(p: &Policy, groups: &[String]) -> String {
         ),
     };
     format!(
-        "SQL databases, through the user's saved connections. Connections are organized in \
-         groups (usually a company or client): when the user names a group, pass it as group.\
-         {scope} Start with list_connections; \
-         explore with list_schemas, list_tables and describe_table before writing SQL. One \
-         statement per call, each in its own transaction. {access} Select only the columns you \
-         need and keep limit small (default {DEFAULT_LIMIT}). Errors come back as \
-         {{\"error\": {{\"code\", \"message\", \"hint\"}}}}: follow the hint."
+        "SQL and MongoDB databases, through the user's saved connections. Connections are \
+         organized in groups (usually a company or client): when the user names a group, pass \
+         it as group.{scope} Start with list_connections: each connection says its language, \
+         \"sql\" or \"mongodb-shell\". Explore with list_schemas, list_tables and \
+         describe_table before writing a statement. SQL: one statement per call, each in its \
+         own transaction. MongoDB: pass a mongosh-style script (in script or sql); it may have \
+         several statements, runs in a fresh context on every call, returns the last \
+         statement's result plus what print() wrote in log, and only reads. {access} Select \
+         only the columns you need and keep limit small (default {DEFAULT_LIMIT}). Errors come \
+         back as {{\"error\": {{\"code\", \"message\", \"hint\"}}}}: follow the hint."
     )
 }
 
@@ -289,8 +303,8 @@ pub fn parse(name: &str, args: Option<&Map<String, Json>>, p: &Policy) -> Result
         "list_schemas" => &["connection", "group", "database"],
         "list_tables" => &["connection", "group", "schema", "database"],
         "describe_table" => &["connection", "group", "table", "schema", "database"],
-        "query" => &["connection", "group", "sql", "database", "limit"],
-        "execute" if p.write => &["connection", "group", "sql", "database", "limit"],
+        "query" => &["connection", "group", "sql", "script", "database", "limit"],
+        "execute" if p.write => &["connection", "group", "sql", "script", "database", "limit"],
         _ => return Err(format!("unknown tool '{name}'")),
     };
     if let Some(extra) = a.map.keys().find(|k| !allowed.contains(&k.as_str())) {
@@ -319,12 +333,12 @@ pub fn parse(name: &str, args: Option<&Map<String, Json>>, p: &Policy) -> Result
         },
         "query" => Call::Query {
             conn: conn()?,
-            sql: a.required("sql")?,
+            sql: a.statement()?,
             limit: a.limit(p.max_rows)?,
         },
         _ => Call::Execute {
             conn: conn()?,
-            sql: a.required("sql")?,
+            sql: a.statement()?,
             limit: a.limit(p.max_rows)?,
         },
     })
@@ -346,6 +360,17 @@ impl Args<'_> {
     fn required(&self, k: &str) -> Result<String, String> {
         self.optional(k)?
             .ok_or_else(|| format!("'{k}' is required (a non-empty string)"))
+    }
+
+    /// `sql` or its synonym `script`: exactly one of the two.
+    fn statement(&self) -> Result<String, String> {
+        match (self.optional("sql")?, self.optional("script")?) {
+            (Some(_), Some(_)) => Err("give either 'sql' or 'script', not both".into()),
+            (Some(s), None) | (None, Some(s)) => Ok(s),
+            (None, None) => {
+                Err("'sql' (or 'script') is required: the statement or script to run.".into())
+            }
+        }
     }
 
     fn limit(&self, max_rows: usize) -> Result<usize, String> {
@@ -524,6 +549,38 @@ mod tests {
         // `execute` does not exist on a read-only server.
         assert!(e("execute", json!({"connection": "s", "sql": "x"})).contains("execute"));
         assert!(parse("query", None, &p).unwrap_err().contains("connection"));
+    }
+
+    #[test]
+    fn script_is_a_synonym_of_sql() {
+        let p = policy(false, false);
+        let args = |v: Json| v.as_object().cloned();
+        let a = parse(
+            "query",
+            args(json!({"connection": "m", "script": "db.c.find()"})).as_ref(),
+            &p,
+        )
+        .unwrap();
+        let b = parse(
+            "query",
+            args(json!({"connection": "m", "sql": "db.c.find()"})).as_ref(),
+            &p,
+        )
+        .unwrap();
+        assert_eq!(a, b);
+        assert_eq!(
+            parse(
+                "query",
+                args(json!({"connection": "m", "sql": "1", "script": "1"})).as_ref(),
+                &p
+            )
+            .unwrap_err(),
+            "give either 'sql' or 'script', not both"
+        );
+        assert_eq!(
+            parse("query", args(json!({"connection": "m"})).as_ref(), &p).unwrap_err(),
+            "'sql' (or 'script') is required: the statement or script to run."
+        );
     }
 
     #[test]

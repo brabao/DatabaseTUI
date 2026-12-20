@@ -32,6 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   mongosh-style script (several statements; the last one's result; what `print` wrote in
   `log`), `tables`, `schemas` and `describe` list databases, collections and their fields,
   and `--url` accepts `mongodb://` and `mongodb+srv://`. `config.toml`'s `[mongodb]` applies.
+- The MCP server opens MongoDB connections, read-only: `query` (and `execute`, which only
+  reads there) takes a mongosh-style script as `script` or `sql`, each call in a fresh
+  context, with what `print` wrote in `log`; `list_connections` says each connection's
+  `language`.
 
 ### Changed
 

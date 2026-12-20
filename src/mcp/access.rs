@@ -1,20 +1,22 @@
 //! The CLI's access rules ([`crate::headless::access`]) as the MCP server
 //! applies them: `query` never writes, `execute` writes as the server's
 //! flags allow, with hints that speak of the server instead of the CLI's
-//! flags.
+//! flags. MongoDB only reads, through either tool.
 
 use super::tools::Policy;
-use crate::headless::access::{decide, WriteFlags};
+use crate::db::types::DriverKind;
+use crate::headless::access::{decide_in, WriteFlags};
 use crate::headless::{CliError, ErrorCode};
-use crate::sql::Dialect;
+use crate::lang::Language;
 
 pub use crate::headless::access::Plan;
 
-/// Decides whether and how `sql` runs on a connection (`production`),
-/// called by `query` (`execute = false`) or `execute`.
+/// Decides whether and how `sql`, in language `lang`, runs on a connection
+/// (`production`), called by `query` (`execute = false`) or `execute`. A
+/// MongoDB script always runs read-only, from either tool.
 pub fn plan(
     sql: &str,
-    dialect: Dialect,
+    lang: Language,
     production: bool,
     execute: bool,
     p: &Policy,
@@ -23,7 +25,7 @@ pub fn plan(
         write: execute,
         allow_production: execute && p.allow_production,
     };
-    decide(sql, dialect, production, flags).map_err(|e| match e.code {
+    decide_in(lang, sql, production, flags).map_err(|e| match e.code {
         ErrorCode::ReadOnly => {
             let hint = if p.write {
                 "Use the execute tool for statements that write."
@@ -56,9 +58,11 @@ pub fn plan(
     })
 }
 
-/// What the server allows on a connection: `"write"` or `"read"`.
-pub fn access(production: bool, p: &Policy) -> &'static str {
-    if p.write && (!production || p.allow_production) {
+/// What the server allows on a connection of `kind`: `"write"` or
+/// `"read"` (always `"read"` for MongoDB).
+pub fn access(kind: DriverKind, production: bool, p: &Policy) -> &'static str {
+    let writable = Language::for_kind(kind) != Language::MongoShell;
+    if writable && p.write && (!production || p.allow_production) {
         "write"
     } else {
         "read"
@@ -69,6 +73,7 @@ pub fn access(production: bool, p: &Policy) -> &'static str {
 mod tests {
     use super::*;
     use crate::headless::ErrorCode;
+    use crate::sql::Dialect;
 
     fn p(write: bool, allow_production: bool) -> Policy {
         Policy {
@@ -82,7 +87,7 @@ mod tests {
     fn query_refuses_writes_with_mcp_hint() {
         let e = plan(
             "delete from t",
-            Dialect::Sqlite,
+            Language::Sql(Dialect::Sqlite),
             false,
             false,
             &p(false, false),
@@ -93,7 +98,7 @@ mod tests {
         assert!(e.hint.as_deref().unwrap().contains("read-only"), "{e:?}");
         let e = plan(
             "delete from t",
-            Dialect::Sqlite,
+            Language::Sql(Dialect::Sqlite),
             false,
             false,
             &p(true, false),
@@ -106,7 +111,7 @@ mod tests {
     fn query_refuses_cte_delete() {
         let e = plan(
             "with x as (delete from t returning *) select * from x",
-            Dialect::Postgres,
+            Language::Sql(Dialect::Postgres),
             false,
             false,
             &p(true, true),
@@ -119,7 +124,7 @@ mod tests {
     fn execute_on_production_without_flag() {
         let e = plan(
             "delete from t where a = 1",
-            Dialect::Postgres,
+            Language::Sql(Dialect::Postgres),
             true,
             true,
             &p(true, false),
@@ -135,7 +140,14 @@ mod tests {
 
     #[test]
     fn execute_drop_on_mysql_production() {
-        let e = plan("drop table t", Dialect::Mysql, true, true, &p(true, true)).unwrap_err();
+        let e = plan(
+            "drop table t",
+            Language::Sql(Dialect::Mysql),
+            true,
+            true,
+            &p(true, true),
+        )
+        .unwrap_err();
         assert_eq!(e.code, ErrorCode::Destructive);
         assert!(!e.hint.as_deref().unwrap().contains("CLI"), "{e:?}");
     }
@@ -145,7 +157,7 @@ mod tests {
         assert_eq!(
             plan(
                 "delete from t where a = 1",
-                Dialect::Sqlite,
+                Language::Sql(Dialect::Sqlite),
                 false,
                 true,
                 &p(true, false)
@@ -155,16 +167,35 @@ mod tests {
             })
         );
         assert_eq!(
-            plan("select 1", Dialect::Sqlite, true, true, &p(true, false)),
+            plan(
+                "select 1",
+                Language::Sql(Dialect::Sqlite),
+                true,
+                true,
+                &p(true, false)
+            ),
             Ok(Plan::ReadOnly)
         );
     }
 
     #[test]
     fn access_per_connection() {
-        assert_eq!(access(false, &p(false, false)), "read");
-        assert_eq!(access(false, &p(true, false)), "write");
-        assert_eq!(access(true, &p(true, false)), "read");
-        assert_eq!(access(true, &p(true, true)), "write");
+        let pg = DriverKind::Postgres;
+        assert_eq!(access(pg, false, &p(false, false)), "read");
+        assert_eq!(access(pg, false, &p(true, false)), "write");
+        assert_eq!(access(pg, true, &p(true, false)), "read");
+        assert_eq!(access(pg, true, &p(true, true)), "write");
+        assert_eq!(access(DriverKind::Mongodb, false, &p(true, true)), "read");
+    }
+
+    #[test]
+    fn mongo_runs_read_only_from_either_tool() {
+        let script = "db.c.insertOne({a: 1})";
+        for execute in [false, true] {
+            assert_eq!(
+                plan(script, Language::MongoShell, true, execute, &p(true, true)),
+                Ok(Plan::ReadOnly)
+            );
+        }
     }
 }

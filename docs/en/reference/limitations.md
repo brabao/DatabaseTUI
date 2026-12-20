@@ -73,7 +73,8 @@ Things databasetui does not do, or does differently from what you might expect, 
 - Autocomplete suggests collections, methods and databases, but not yet the fields of a
   collection or the `$` operators inside filters and pipelines.
 - Operations that change the database are refused for now, and the command line and MCP
-  modes do not open MongoDB connections yet; both come in a future version.
+  modes only read (see the [CLI](../guides/cli.md) and [MCP](../guides/mcp.md) guides);
+  writing comes in a future version.
 
 ## Autocomplete
 

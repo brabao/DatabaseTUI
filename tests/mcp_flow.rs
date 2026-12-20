@@ -730,22 +730,21 @@ const MONGO_TOML: &str = "\n[[connection]]\nid = \"m1\"\nname = \"mongo\"\nkind 
     host = \"fake://cli-mongo\"\nport = 27017\nuser = \"\"\npassword = \"none\"\n";
 
 #[test]
-fn mcp_query_on_mongodb_is_rejected() {
+fn mcp_lists_mongodb_with_its_language_and_rejects_an_empty_script() {
     let h = Home::new();
     let path = h.home().join("config").join("connections.toml");
     let mut toml = std::fs::read_to_string(&path).unwrap();
     toml.push_str(MONGO_TOML);
     std::fs::write(&path, toml).unwrap();
-    let mut m = Mcp::legacy(&h, &[]);
-    let r = m.call(
-        "query",
-        json!({"connection": "mongo", "sql": "db.c.find()"}),
-    );
-    let e = tool_err(&r);
-    assert_eq!(e["code"], "rejected", "{r}");
+    let mut m = Mcp::legacy(&h, &["--write"]);
+    let r = m.call("list_connections", json!({}));
+    let list = ok(&r)["connections"].as_array().unwrap().clone();
+    let mongo = list.iter().find(|c| c["name"] == "mongo").unwrap();
+    assert_eq!(mongo["language"], "mongodb-shell");
+    assert_eq!(mongo["access"], "read");
+    let r = m.call("query", json!({"connection": "mongo", "script": "// nada"}));
     assert_eq!(
-        e["message"], "MongoDB connections are not supported by the CLI and the MCP server yet.",
-        "{r}"
+        tool_err(&r)["message"],
+        "Nothing to run: the script has no statement."
     );
-    assert!(e["hint"].as_str().unwrap().contains("TUI"), "{r}");
 }

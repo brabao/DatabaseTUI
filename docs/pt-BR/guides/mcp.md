@@ -74,6 +74,12 @@ escrita mandada para o `query`. Instruções destrutivas (`DROP`, `TRUNCATE`, e
 confirmação. Cada chamada é uma instrução na sua própria transação: confirmada quando dá
 certo, desfeita num erro, num tempo esgotado ou num cancelamento.
 
+Conexões MongoDB só leem, seja qual for a forma como o servidor foi iniciado: o `execute`
+roda ali como o `query`, e o `list_connections` diz `"access": "read"` para elas. Um
+script que escreve (`insertOne`, `updateMany`, `drop` e afins, mesmo dentro de
+`try`/`catch`) é recusado antes de qualquer coisa chegar ao servidor, com o código
+`read_only`. A escrita no MongoDB pelo MCP chega numa versão futura.
+
 Outras opções:
 
 - `--group acme,globex` — o servidor só enxerga as conexões desses [grupos](#grupos).
@@ -116,12 +122,12 @@ o `group` de cada conexão e, com `group`, lista só aquele grupo.
 
 | Ferramenta | O que faz |
 |---|---|
-| `list_connections` | as conexões que o servidor enxerga, com `"access": "read"` ou `"write"` em cada uma; `docker` diz o container que a conexão segue (veja [Containers Docker](connections.md#containers-docker)) |
+| `list_connections` | as conexões que o servidor enxerga, com `"access": "read"` ou `"write"` e `"language": "sql"` ou `"mongodb-shell"` (o que o `query` recebe) em cada uma; `docker` diz o container que a conexão segue (veja [Containers Docker](connections.md#containers-docker)) |
 | `list_schemas` | os schemas de uma conexão (os bancos, no MySQL e no MariaDB) |
 | `list_tables` | as tabelas e views de um schema (padrão: o schema padrão da conexão) |
-| `describe_table` | as colunas de uma tabela, as chaves estrangeiras nos dois sentidos e os índices |
-| `query` | uma instrução só de leitura; devolve as colunas e as linhas |
-| `execute` | uma instrução que pode escrever (só com `--write`); devolve `rows_affected` |
+| `describe_table` | as colunas de uma tabela, as chaves estrangeiras nos dois sentidos e os índices; no MongoDB, os campos e índices de uma coleção |
+| `query` | uma instrução só de leitura, ou um script MongoDB, em `sql` ou `script`; devolve as colunas e as linhas |
+| `execute` | uma instrução que pode escrever (só com `--write`), em `sql` ou `script`; devolve `rows_affected`; no MongoDB só lê |
 
 Cada ferramenta recebe `connection` (o nome de uma conexão salva, em qualquer caixa, ou o
 id), um `group` opcional (quando dois grupos têm uma conexão com esse nome) e um `database`
@@ -158,6 +164,16 @@ marcadas `[MCP]`. Instruções recusadas pelas regras nunca chegam ao banco e n�
 gravadas.
 
 ## Tenha em mente
+
+No MongoDB, o `query` recebe um script no estilo do mongosh, em `script` ou `sql`: os
+statements rodam em ordem, e o resultado é o do último, com o que o `print` escreveu num
+array `log`. Cada chamada começa com um contexto JavaScript novo no database da conexão,
+então uma variável ou um `use` não passa para a chamada seguinte. O `log` de uma resposta
+guarda as primeiras linhas até 16 KiB, e depois uma linha dizendo que foi cortado. Os
+documentos voltam em Extended JSON relaxado (`{"$oid": ...}`, `{"$date": ...}`), com os
+campos na ordem do documento. O `describe_table` recebe o nome inteiro da coleção (`a.b` é
+a coleção `a.b`, nunca a `b` de um database `a`); o database vai em `schema` ou
+`database`.
 
 As permissões impedem o agente de escrever onde você não deixou, e a senha guardada no
 keyring ou na configuração do cliente fica fora da conversa do agente. Mas um agente que
