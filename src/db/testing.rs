@@ -1137,6 +1137,10 @@ pub struct FakeDocs {
     indexes: Vec<(String, String, Vec<Document>)>,
     /// The error every `aggregate` cursor of a `(database, collection)` opens with.
     aggregate_failures: Vec<(String, String, DbError)>,
+    /// The error `list_indexes` fails with per `(database, collection)`.
+    list_indexes_failures: Vec<(String, String, DbError)>,
+    /// Whether `$sample` answers every document, whatever its `size`.
+    oversample: bool,
 }
 
 impl FakeDocs {
@@ -1152,6 +1156,8 @@ impl FakeDocs {
             kill_ops_error: None,
             indexes: Vec::new(),
             aggregate_failures: Vec::new(),
+            list_indexes_failures: Vec::new(),
+            oversample: false,
         }
     }
 
@@ -1223,6 +1229,21 @@ impl FakeDocs {
     pub fn fail_aggregate(mut self, db: &str, coll: &str, error: DbError) -> Self {
         self.aggregate_failures
             .push((db.to_owned(), coll.to_owned(), error));
+        self
+    }
+
+    /// Makes `list_indexes` on `db.coll` fail with `error` (the operation is recorded
+    /// first).
+    pub fn fail_list_indexes(mut self, db: &str, coll: &str, error: DbError) -> Self {
+        self.list_indexes_failures
+            .push((db.to_owned(), coll.to_owned(), error));
+        self
+    }
+
+    /// Makes `$sample` answer every document of the collection, whatever its `size` (a
+    /// broken server).
+    pub fn oversample(mut self) -> Self {
+        self.oversample = true;
         self
     }
 }
@@ -1457,7 +1478,12 @@ fn run_find(mut docs: Vec<Document>, spec: &FindSpec) -> Result<Vec<Document>, D
     })
 }
 
-fn run_pipeline(mut docs: Vec<Document>, pipeline: &[Document]) -> Result<Vec<Document>, DbError> {
+/// `pipeline` over `docs`; with `oversample`, `$sample` keeps every document.
+fn run_pipeline(
+    mut docs: Vec<Document>,
+    pipeline: &[Document],
+    oversample: bool,
+) -> Result<Vec<Document>, DbError> {
     for stage in pipeline {
         let mut it = stage.iter();
         match (it.next(), it.next()) {
@@ -1472,6 +1498,7 @@ fn run_pipeline(mut docs: Vec<Document>, pipeline: &[Document]) -> Result<Vec<Do
             (Some((name, Bson::Document(f))), None) if name == "$sample" => {
                 let size = f.get("size").filter(|_| f.len() == 1).and_then(as_f64);
                 match size {
+                    Some(_) if oversample => {}
                     Some(n) if n >= 1.0 && n.fract() == 0.0 => docs.truncate(n as usize),
                     _ => return Err(fake_query("fake: unsupported stage")),
                 }
@@ -1480,6 +1507,18 @@ fn run_pipeline(mut docs: Vec<Document>, pipeline: &[Document]) -> Result<Vec<Do
         }
     }
     Ok(docs)
+}
+
+/// The error `failures` holds for `db.coll`, if any.
+fn failure<'f>(
+    failures: &'f [(String, String, DbError)],
+    db: &str,
+    coll: &str,
+) -> Option<&'f DbError> {
+    failures
+        .iter()
+        .find(|(d, c, _)| d == db && c == coll)
+        .map(|(_, _, error)| error)
 }
 
 struct FakeDocsBackend(Arc<DocsState>);
@@ -1551,18 +1590,13 @@ impl MongoBackend for FakeDocsBackend {
                     None => (db.clone(), Vec::new()),
                 };
                 self.0.record(format!("aggregate {ns}"), comment);
-                if let Some(c) = coll {
-                    let failure = self
-                        .0
-                        .spec
-                        .aggregate_failures
-                        .iter()
-                        .find(|(d, n, _)| d == db && n == c);
-                    if let Some((_, _, error)) = failure {
-                        return Err(error.clone());
-                    }
+                if let Some(error) = coll
+                    .as_ref()
+                    .and_then(|c| failure(&self.0.spec.aggregate_failures, db, c))
+                {
+                    return Err(error.clone());
                 }
-                (ns, run_pipeline(docs, pipeline)?)
+                (ns, run_pipeline(docs, pipeline, self.0.spec.oversample)?)
             }
         };
         Ok(Box::new(FakeDocStream::new(&self.0, ns, docs)))
@@ -1625,6 +1659,9 @@ impl MongoBackend for FakeDocsBackend {
         comment: &str,
     ) -> Result<Vec<Document>, DbError> {
         self.0.record(format!("listIndexes {db}.{coll}"), comment);
+        if let Some(error) = failure(&self.0.spec.list_indexes_failures, db, coll) {
+            return Err(error.clone());
+        }
         let custom = self
             .0
             .spec

@@ -587,7 +587,8 @@ impl Session for MongoSession {
 
 /// The fields of `db.coll` inferred from a sample of `size` documents (plan decision 2): the
 /// barrier first, then an `aggregate` with a single `$sample` stage under [`SAMPLE_TIME_MS`],
-/// read [`SAMPLE_BATCH`] documents at a time, each batch added to the inference and let go.
+/// read [`SAMPLE_BATCH`] documents at a time, each batch added to the inference and let go,
+/// until the cursor ends or `size` documents are read.
 async fn sample(
     backend: Arc<dyn MongoBackend>,
     policy: Policy,
@@ -609,14 +610,17 @@ async fn sample(
     };
     let mut stream = backend.open_cursor(&req, &comment).await?;
     let mut inference = Inference::new();
-    loop {
-        let batch = stream.next_batch(SAMPLE_BATCH).await?;
+    // At most `size` documents, even from a server that answers more.
+    let mut left = size;
+    while left > 0 {
+        let batch = stream.next_batch(SAMPLE_BATCH.min(left)).await?;
         if batch.is_empty() {
             break;
         }
-        for doc in &batch {
+        for doc in batch.iter().take(left) {
             inference.add(doc);
         }
+        left = left.saturating_sub(batch.len());
     }
     Ok(inference.columns())
 }
@@ -1356,6 +1360,66 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_sample_stops_at_its_size() {
+        // A broken server that answers more than `$sample` asked for: what is past the size
+        // (`tarde`) is not read.
+        let docs: Vec<Document> = (0..6)
+            .map(|i| match i {
+                5 => doc! {"_id": i, "tarde": true},
+                _ => doc! {"_id": i},
+            })
+            .collect();
+        register_fake_docs(
+            FakeDocs::new("fake://sess-oversample")
+                .collection("loja", "c", docs)
+                .oversample(),
+        );
+        let mut ctx = ctx();
+        ctx.mongo.sample_size = 3;
+        let mut s = open_session(
+            &config("fake://sess-oversample"),
+            None,
+            &ctx,
+            Duration::from_secs(10),
+            true,
+        )
+        .await
+        .unwrap();
+        let d = s.describe_table("loja", "c").await.unwrap();
+        let names: Vec<&str> = d.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["_id"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn describe_fails_with_the_sample_or_the_index_listing() {
+        let bad = |message: &str| DbError::Query {
+            message: message.into(),
+            position: None,
+        };
+        let server = register_fake_docs(
+            FakeDocs::new("fake://sess-describe-fails")
+                .collection("loja", "a", vec![doc! {"_id": 1}])
+                .collection("loja", "b", vec![doc! {"_id": 1}])
+                .fail_aggregate("loja", "a", bad("bad sample"))
+                .fail_list_indexes("loja", "b", bad("no listIndexes")),
+        );
+        let mut s = open("fake://sess-describe-fails", false).await;
+        assert_eq!(
+            s.describe_table("loja", "a").await.unwrap_err(),
+            bad("bad sample")
+        );
+        assert!(
+            !server.ops().contains(&"listIndexes loja.a".to_string()),
+            "{:?}",
+            server.ops()
+        );
+        assert_eq!(
+            s.describe_table("loja", "b").await.unwrap_err(),
+            bad("no listIndexes")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn describe_a_view_skips_indexes_and_a_missing_collection_errs() {
         let server = register_fake_docs(
             FakeDocs::new("fake://sess-view")
@@ -1396,7 +1460,9 @@ mod tests {
                 position: None,
             },
         );
-        register_fake_docs(fake);
+        // A system collection: listed by the server, neither shown nor sampled.
+        fake = fake.collection("loja", "system.views", vec![doc! {"_id": "loja.v"}]);
+        let server = register_fake_docs(fake);
         let counting = Arc::new(CountingBackend::new(
             fake_docs_backend("fake://sess-schema").unwrap(),
             Duration::from_millis(30),
@@ -1413,6 +1479,8 @@ mod tests {
         );
         assert!(cols[3].columns.is_empty());
         assert_eq!(cols[4].columns[1].name, "f4");
+        // One sample per collection shown, none of `system.views`.
+        assert_eq!(server.cursor_requests().len(), 10);
         assert!(
             (2..=4).contains(&counting.max_in_flight()),
             "{}",
