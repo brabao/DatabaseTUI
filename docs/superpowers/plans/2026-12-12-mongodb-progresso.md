@@ -463,6 +463,7 @@ vai com a sua task.
 | 3. marcas de índice (TTL, parcial) no CLI e no MCP, "único" na árvore | concluída, revisão limpa | `905df95` |
 | 4. JSON na ordem em que foi montado (`preserve_order`) | concluída, revisão limpa | `18a03c9` |
 | 5. Extended JSON na exportação e no copiar como JSON | concluída, revisão limpa | `8872791` |
+| 6. `[mongodb]` lido sem a UI | concluída, revisão limpa | `550fcad` |
 
 ## Fork do driver
 
