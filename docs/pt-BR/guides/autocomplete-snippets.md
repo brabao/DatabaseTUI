@@ -44,6 +44,18 @@ citado conforme o dialeto (`"…"` no PostgreSQL e no SQLite, crases no MySQL e 
 MariaDB), e digitar `"Ped` completa `"Pedido"`. `keyword_case` (abaixo) define a caixa
 das palavras-chave.
 
+### MongoDB
+
+Numa conexão MongoDB a lista segue o shell: depois de `db.`, as coleções do banco da aba e os
+métodos de banco; depois de uma coleção, os métodos dela; depois de `find(...)`,
+`aggregate(...)` e dos métodos de cursor que encadeiam (`sort`, `limit`, ...), os métodos do
+cursor; depois de `use `, os bancos; no começo de um statement, `db`, `use`, `show` e as
+funções do shell (`ObjectId`, `ISODate`, `print`, ...). Uma coleção cujo nome não é um nome
+simples de JavaScript (`itens-pedido`, ou um nome de método, como `stats`) é escrita como
+`db.getCollection("itens-pedido")`. Só os nomes das coleções carregam em segundo plano; campos
+e operadores `$` dentro de filtros e pipelines chegam numa versão futura, e o MongoDB ainda não
+tem snippets.
+
 ## Abrir e fechar
 
 A lista abre sozinha 60 ms depois da última tecla quando há algo a

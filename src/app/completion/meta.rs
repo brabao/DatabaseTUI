@@ -173,18 +173,30 @@ impl App {
         }
     }
 
+    /// Whether the tabs of connection `conn` give completion its catalog:
+    /// on MySQL, MariaDB and MongoDB the schema level of the metadata is
+    /// the database, and a tab's database is its search path (see
+    /// [`App::completion_catalog`]). The one place that says which kinds
+    /// those are. `false` for a connection that is not saved.
+    pub(in crate::app) fn catalog_from_tab(&self, conn: &str) -> bool {
+        self.store.get(conn).is_some_and(|c| {
+            matches!(
+                c.kind,
+                DriverKind::Mysql | DriverKind::Mariadb | DriverKind::Mongodb
+            )
+        })
+    }
+
     /// The metadata key completion uses for tab `tab_id`, and its search
-    /// path when the tab gives it: on MySQL and MariaDB, the tab's
-    /// database (the session's, else the one picked, else the
-    /// connection's default); elsewhere `None`
-    /// (the server's search path is loaded). `None` without a connection.
+    /// path when the tab gives it: on MySQL, MariaDB and MongoDB, the
+    /// tab's database (the session's, else the one picked, else the
+    /// connection's default; on MongoDB, else `test`, where the shell's
+    /// `db` points, so the path is never empty); elsewhere `None` (the
+    /// server's search path is loaded). `None` without a connection.
     pub fn completion_catalog(&self, tab_id: u64) -> Option<(MetaKey, Option<Vec<String>>)> {
         let tab = self.tabs.get(tab_id)?;
         let cfg = self.store.get(tab.connection_id.as_deref()?)?;
-        if matches!(
-            cfg.kind,
-            DriverKind::Mysql | DriverKind::Mariadb | DriverKind::Mongodb
-        ) {
+        if self.catalog_from_tab(&cfg.id) {
             // The connection's default database until the tab picks or
             // uses one, as the driver connects to it.
             let default = match &cfg.params {
@@ -193,12 +205,15 @@ impl App {
                 }
                 ConnectionParams::Sqlite { .. } => None,
             };
+            let mongo_default = (cfg.kind == DriverKind::Mongodb)
+                .then(|| crate::db::mongo::DEFAULT_DATABASE.to_string());
             let database = tab
                 .use_pending
                 .clone()
                 .or_else(|| tab.session_database.clone())
                 .or_else(|| tab.database.clone())
-                .or(default);
+                .or(default)
+                .or(mongo_default);
             let key = MetaKey::new(&cfg.id, None);
             return Some((key, Some(database.into_iter().collect())));
         }
@@ -237,13 +252,10 @@ impl App {
         interactive: bool,
         retry: Retry,
     ) {
-        let Some(cfg) = self.store.get(&key.conn) else {
+        if self.store.get(&key.conn).is_none() {
             return;
-        };
-        let from_tab = matches!(
-            cfg.kind,
-            DriverKind::Mysql | DriverKind::Mariadb | DriverKind::Mongodb
-        );
+        }
+        let from_tab = self.catalog_from_tab(&key.conn);
         let load = self.completion_loads.entry(key.clone()).or_default();
         let fresh = load.path.is_none() && load.schemas.is_empty();
         // A new generation takes an interactive worker itself, sending
@@ -423,22 +435,39 @@ impl App {
     }
 
     /// Marks `schema` of `key` as loading and asks for its tables, columns
-    /// and foreign keys.
+    /// and foreign keys. On MongoDB only the collection names: the key is
+    /// marked [`set_tables_only`] and only its tables are asked for
+    /// (sampling the fields of every collection is not for completion).
+    ///
+    /// [`set_tables_only`]: crate::metadata::MetadataCache::set_tables_only
     fn ask_schema(&mut self, key: &MetaKey, schema: &str, interactive: bool) {
+        let mongo = self
+            .store
+            .get(&key.conn)
+            .is_some_and(|c| c.kind == DriverKind::Mongodb);
+        if mongo {
+            self.cache.set_tables_only(key);
+        }
         self.cache.set_schema_state(key, schema, LoadState::Pending);
         if let Some(load) = self.completion_loads.get_mut(key) {
             load.schemas.insert(schema.to_string());
         }
         let schema = schema.to_string();
-        for request in [
-            MetadataRequest::Tables {
-                schema: schema.clone(),
-            },
-            MetadataRequest::Columns {
-                schema: schema.clone(),
-            },
-            MetadataRequest::ForeignKeys { schema },
-        ] {
+        let tables = MetadataRequest::Tables {
+            schema: schema.clone(),
+        };
+        let requests = if mongo {
+            vec![tables]
+        } else {
+            vec![
+                tables,
+                MetadataRequest::Columns {
+                    schema: schema.clone(),
+                },
+                MetadataRequest::ForeignKeys { schema },
+            ]
+        };
+        for request in requests {
             self.send_meta(key, request, Asker::Completion, interactive);
         }
     }
@@ -460,12 +489,9 @@ impl App {
         let Some(load) = self.completion_loads.get(key) else {
             return;
         };
-        let from_tab = self.store.get(&key.conn).is_some_and(|c| {
-            matches!(
-                c.kind,
-                DriverKind::Mysql | DriverKind::Mariadb | DriverKind::Mongodb
-            )
-        });
+        // A MongoDB tab's path is never empty: its path never waits on
+        // the list of databases (only MySQL and MariaDB get there).
+        let from_tab = self.catalog_from_tab(&key.conn);
         let path_pending = load.path == Some(LoadState::Pending);
         match (request, result) {
             (MetadataRequest::SearchPath, Ok(MetadataResponse::SearchPath(path))) if !from_tab => {
@@ -733,13 +759,7 @@ impl App {
         }
         let interactive = self.meta.get(&key).is_some_and(|w| w.interactive);
         self.new_generation(&key, interactive);
-        let from_tab = self.store.get(&key.conn).is_some_and(|c| {
-            matches!(
-                c.kind,
-                DriverKind::Mysql | DriverKind::Mariadb | DriverKind::Mongodb
-            )
-        });
-        if !from_tab {
+        if !self.catalog_from_tab(&key.conn) {
             self.send_meta(
                 &key,
                 MetadataRequest::SearchPath,

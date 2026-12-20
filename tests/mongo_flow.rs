@@ -128,12 +128,16 @@ fn sql_features_answer_cleanly_on_a_mongo_tab() {
 }
 
 #[test]
-fn runs_without_parameters_completion_or_confirmation() {
+fn runs_without_parameters_snippets_or_confirmation() {
     let mut t = app();
     t.type_str("db.");
     t.key(KeyCode::Char(' '), KeyModifiers::CONTROL);
+    t.pump_until("the list", TIMEOUT, |a| {
+        a.tabs().active().completion.is_some()
+    });
+    t.plain(KeyCode::Esc);
     assert!(t.app.tabs().active().completion.is_none());
-    // No snippets either: `sel` stays what was typed.
+    // No snippets: `sel` stays what was typed.
     t.type_str("sel");
     t.plain(KeyCode::Tab);
     assert!(!t.app.tabs().active().buffer.text().contains("SELECT"));

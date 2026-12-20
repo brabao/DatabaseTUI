@@ -43,6 +43,18 @@ case, a space, a reserved word) is quoted for the dialect (`"…"` on PostgreSQL
 SQLite, backticks on MySQL and MariaDB), and typing `"Ped` completes `"Pedido"`.
 `keyword_case` (below) decides the case of keywords.
 
+### MongoDB
+
+On a MongoDB connection the list follows the shell: after `db.`, the collections of the
+tab's database and the database methods; after a collection, its methods; after `find(...)`,
+`aggregate(...)` and the cursor methods that chain (`sort`, `limit`, ...), the cursor's
+methods; after `use `, the databases; at the start of a statement, `db`, `use`, `show` and the
+shell's functions (`ObjectId`, `ISODate`, `print`, ...). A collection whose name is not a plain
+JavaScript name (`order-items`, or one named like a method, such as `stats`) is written as
+`db.getCollection("order-items")`. Only collection names load in the background; fields and
+`$` operators inside filters and pipelines come in a later version, and MongoDB has no
+snippets yet.
+
 ## Opening and closing
 
 The list opens by itself 60 ms after the last key when there

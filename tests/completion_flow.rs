@@ -15,8 +15,8 @@ use databasetui::app::event::AppEvent;
 use databasetui::app::layout::Focus;
 use databasetui::app::App;
 use databasetui::db::testing::{
-    register_fake, register_fake_ssh, FakeBehaviour, FakeConnect, FakeExec, FakeServer, FakeSsh,
-    FAKE_SSH_PREFIX,
+    register_fake, register_fake_docs, register_fake_ssh, FakeBehaviour, FakeConnect, FakeDocs,
+    FakeExec, FakeServer, FakeSsh, FAKE_SSH_PREFIX,
 };
 use databasetui::db::types::{DriverKind, ForeignKey, StatementKind};
 use databasetui::db::worker::MetadataRequest;
@@ -1144,7 +1144,15 @@ fn list(t: &TestApp) -> Option<&CompletionState> {
 }
 
 fn labels(t: &TestApp) -> Vec<String> {
-    list(t)
+    labels_of(&t.app)
+}
+
+/// The labels of the active tab's open list, from inside `pump_until`.
+fn labels_of(app: &App) -> Vec<String> {
+    app.tabs()
+        .active()
+        .completion
+        .as_ref()
         .map(|l| l.items.iter().map(|i| i.label.clone()).collect())
         .unwrap_or_default()
 }
@@ -2140,4 +2148,285 @@ fn keyword_named_column_in_cte() {
     for col in ["next", "skip", "first", "key", "rows", "zone", "current"] {
         assert!(got.contains(&col.to_string()), "{col}: {got:?}");
     }
+}
+
+// ---- MongoDB (plan 2b, task 13) ----
+
+/// A MongoDB connection `f1` with no database of its own.
+fn mongo_toml(host: &str) -> String {
+    format!(
+        "[[connection]]\nid = \"f1\"\nname = \"mongo\"\nkind = \"mongodb\"\nhost = \"{host}\"\n\
+         port = 27017\nuser = \"\"\npassword = \"none\"\n"
+    )
+}
+
+/// An app on [`mongo_toml`] whose session restores one empty console on `f1`, on
+/// `database` when given (none: the tab never chose one).
+fn mongo_tab(host: &str, database: Option<&str>) -> TestApp {
+    let database = database
+        .map(|d| format!("database = \"{d}\"\n"))
+        .unwrap_or_default();
+    let session = format!(
+        "version = 1\nactive = 0\n\
+         [panels]\nfiles = false\ndatabases = false\nbottom = \"output\"\nfullscreen = false\n\
+         [[tabs]]\nkey = \"s1\"\ntitle = \"console-1\"\nconnection = \"f1\"\n{database}text = \"\"\n"
+    );
+    let t = TestApp::with_connections_toml(&mongo_toml(host)).restart(|p| {
+        std::fs::write(p.data_dir.join("session.toml"), session).unwrap();
+    });
+    assert_eq!(t.app.tabs().active().connection_id.as_deref(), Some("f1"));
+    t
+}
+
+/// The metadata key of [`mongo_tab`]: the connection itself.
+fn mongo_key() -> MetaKey {
+    MetaKey::new("f1", None)
+}
+
+fn cursor_col(t: &TestApp) -> usize {
+    t.app.tabs().active().buffer.cursor().col
+}
+
+#[test]
+fn mongo_completion_lists_collections_and_methods() {
+    let host = "fake://mongo_completion_lists_collections_and_methods";
+    register_fake_docs(FakeDocs::new(host).collection(
+        "test",
+        "pedidos",
+        vec![bson::doc! {"_id": 1}],
+    ));
+    let mut t = mongo_tab(host, Some("test"));
+    t.type_str("db.");
+    t.app.poll_timers(later());
+    t.pump_until("the collections", TIMEOUT, |a| {
+        labels_of(a).first().map(String::as_str) == Some("pedidos")
+    });
+    assert!(
+        labels(&t).contains(&"getSiblingDB".to_string()),
+        "{:?}",
+        labels(&t)
+    );
+    t.type_str("pe");
+    assert_eq!(selected_label(&t).as_deref(), Some("pedidos"));
+    t.plain(KeyCode::Enter);
+    assert_eq!((text(&t), cursor_col(&t)), ("db.pedidos".to_string(), 10));
+    t.type_str(".fi");
+    t.app.poll_timers(later());
+    assert_eq!(selected_label(&t).as_deref(), Some("find"));
+    t.plain(KeyCode::Enter);
+    assert_eq!(
+        (text(&t), cursor_col(&t)),
+        ("db.pedidos.find()".to_string(), 16)
+    );
+    t.plain(KeyCode::End);
+    t.type_str(".so");
+    t.app.poll_timers(later());
+    assert_eq!(selected_label(&t).as_deref(), Some("sort"));
+    t.plain(KeyCode::Enter);
+    assert_eq!(
+        (text(&t), cursor_col(&t)),
+        ("db.pedidos.find().sort()".to_string(), 23)
+    );
+}
+
+/// Text that is not ASCII before the cursor (a comment, a string and a
+/// collection name): the analysis gets byte offsets on char boundaries and
+/// what accepting writes lands where the chars are.
+#[test]
+fn mongo_completion_after_non_ascii_text() {
+    let host = "fake://mongo_completion_after_non_ascii_text";
+    register_fake_docs(FakeDocs::new(host).collection("test", "açaí", vec![bson::doc! {"_id": 1}]));
+    let mut t = mongo_tab(host, Some("test"));
+    let before = "// café ☕\nprint(\"é\")\n";
+    t.type_str(before);
+    t.type_str("db.a");
+    t.app.poll_timers(later());
+    t.pump_until("the collection", TIMEOUT, |a| {
+        labels_of(a).first().map(String::as_str) == Some("açaí")
+    });
+    t.plain(KeyCode::Enter);
+    let written = "db.getCollection(\"açaí\")";
+    assert_eq!(
+        (text(&t), cursor_col(&t)),
+        (format!("{before}{written}"), written.chars().count())
+    );
+    t.type_str(".fi");
+    t.app.poll_timers(later());
+    assert_eq!(selected_label(&t).as_deref(), Some("find"));
+    t.plain(KeyCode::Enter);
+    let line = format!("{written}.find()");
+    assert_eq!(
+        (text(&t), cursor_col(&t)),
+        (format!("{before}{line}"), line.chars().count() - 1)
+    );
+}
+
+#[test]
+fn accepting_an_odd_collection_name_runs() {
+    let host = "fake://accepting_an_odd_collection_name_runs";
+    register_fake_docs(FakeDocs::new(host).collection("test", "a-b", vec![bson::doc! {"_id": 1}]));
+    let mut t = mongo_tab(host, Some("test"));
+    t.type_str("db.a");
+    t.app.poll_timers(later());
+    t.pump_until("the collection", TIMEOUT, |a| {
+        labels_of(a).first().map(String::as_str) == Some("a-b")
+    });
+    t.plain(KeyCode::Enter);
+    let written = "db.getCollection(\"a-b\")";
+    assert_eq!(
+        (text(&t), cursor_col(&t)),
+        (written.to_string(), written.len())
+    );
+    t.type_str(".find()");
+    assert_eq!(text(&t), format!("{written}.find()"));
+    t.plain(KeyCode::F(5));
+    t.pump_until("the row", TIMEOUT, |a| {
+        a.tabs().active().running.is_none() && TestApp::result_rows(a) == 1
+    });
+}
+
+#[test]
+fn mongo_completion_loads_names_only() {
+    let host = "fake://mongo_completion_loads_names_only";
+    let server = register_fake(
+        DriverKind::Mongodb,
+        FakeBehaviour::new(host).tables("test", &["pedidos"]),
+    );
+    let mut t = mongo_tab(host, None);
+    let key = mongo_key();
+    // The tab's quiet load first: `Ctrl+Space` then finds it loaded and
+    // asks for nothing again.
+    t.pump_until("the names", TIMEOUT, |a| loaded(a, &key, "test"));
+    t.type_str("db.");
+    ctrl_space(&mut t);
+    let tab = t.app.tabs().active().id;
+    assert_eq!(
+        t.app.completion_catalog(tab),
+        Some((key.clone(), Some(vec!["test".to_string()])))
+    );
+    t.pump_until("the list", TIMEOUT, |a| {
+        labels_of(a).contains(&"pedidos".to_string())
+    });
+    assert_eq!(count(&server, &tables("test")), 1);
+    let requests = server.metadata_requests();
+    assert!(
+        !requests.iter().any(|r| matches!(
+            r,
+            MetadataRequest::Columns { .. }
+                | MetadataRequest::ForeignKeys { .. }
+                | MetadataRequest::SearchPath
+        )),
+        "{requests:?}"
+    );
+}
+
+#[test]
+fn mongo_use_lists_databases() {
+    let host = "fake://mongo_use_lists_databases";
+    register_fake_docs(
+        FakeDocs::new(host)
+            .collection("loja", "a", vec![bson::doc! {"_id": 1}])
+            .collection("test", "b", vec![bson::doc! {"_id": 1}]),
+    );
+    let mut t = mongo_tab(host, Some("test"));
+    t.type_str("use ");
+    ctrl_space(&mut t);
+    t.pump_until("the databases", TIMEOUT, |a| {
+        labels_of(a) == ["loja", "test"]
+    });
+    assert!(list(&t)
+        .unwrap()
+        .items
+        .iter()
+        .all(|i| i.kind == ItemKind::Schema));
+    t.plain(KeyCode::Enter);
+    assert_eq!(text(&t), "use loja");
+}
+
+#[test]
+fn sibling_database_collections_load_quietly() {
+    let host = "fake://sibling_database_collections_load_quietly";
+    let server = register_fake_docs(
+        FakeDocs::new(host)
+            .collection("test", "a", vec![bson::doc! {"_id": 1}])
+            .collection("loja", "clientes", vec![bson::doc! {"_id": 1}]),
+    );
+    let mut t = mongo_tab(host, Some("test"));
+    t.type_str("db.getSiblingDB('loja').");
+    t.app.poll_timers(later());
+    t.pump_until("loja's collections", TIMEOUT, |a| {
+        labels_of(a).first().map(String::as_str) == Some("clientes")
+    });
+    assert!(server.ops().contains(&"listCollections loja".to_string()));
+    assert!(
+        !labels(&t).contains(&"a".to_string()),
+        "not the tab's database"
+    );
+    assert!(t.app.modal().is_none(), "loaded quietly");
+}
+
+#[test]
+fn mongo_ddl_refreshes_completion() {
+    // `FakeExec::Ddl` stands in for stage 3's first MongoDB DDL (decision 23).
+    let host = "fake://mongo_ddl_refreshes_completion";
+    let server = register_fake(
+        DriverKind::Mongodb,
+        FakeBehaviour::new(host)
+            .tables("test", &["pedidos"])
+            .respond("db.createCollection('x')", FakeExec::Ddl),
+    );
+    let mut t = mongo_tab(host, None);
+    let key = mongo_key();
+    t.pump_until("the names", TIMEOUT, |a| loaded(a, &key, "test"));
+    t.type_str("db.");
+    ctrl_space(&mut t);
+    assert_eq!(count(&server, &tables("test")), 1);
+    run_text(&mut t, "db.createCollection('x')");
+    t.pump_until("the run", TIMEOUT, |a| {
+        ok_entries(a, "db.createCollection('x')") == 1
+    });
+    t.pump_until("the reload", TIMEOUT, |a| {
+        count(&server, &tables("test")) == 2 && loaded(a, &key, "test")
+    });
+    assert!(!server
+        .metadata_requests()
+        .contains(&MetadataRequest::SearchPath));
+}
+
+#[test]
+fn typing_db_dot_before_names_arrive_opens_when_they_do() {
+    let host = "fake://typing_db_dot_before_names_arrive_opens_when_they_do";
+    let hold = Arc::new(Notify::new());
+    register_fake(
+        DriverKind::Mongodb,
+        FakeBehaviour::new(host)
+            .meta_hold(hold.clone())
+            .tables("test", &["pedidos"]),
+    );
+    let mut t = mongo_tab(host, None);
+    let started = Instant::now();
+    t.type_str("db.");
+    t.app.poll_timers(later());
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "typing never waits"
+    );
+    assert_eq!(text(&t), "db.");
+    // The database methods show at once; the collections are still loading.
+    let open = list(&t).expect("the list opens with the methods");
+    assert_eq!(open.status, MetaStatus::Loading);
+    assert!(labels(&t).contains(&"getName".to_string()));
+    assert!(!labels(&t).contains(&"pedidos".to_string()));
+    // Let every answer through, one per signal: the collections join the open list.
+    let deadline = Instant::now() + TIMEOUT;
+    while labels(&t).first().map(String::as_str) != Some("pedidos") {
+        assert!(
+            Instant::now() < deadline,
+            "the names never came: {:?}",
+            labels(&t)
+        );
+        hold.notify_one();
+        t.pump_for(Duration::from_millis(20));
+    }
+    assert_eq!(list(&t).unwrap().status, MetaStatus::Ready);
 }

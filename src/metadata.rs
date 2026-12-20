@@ -68,7 +68,8 @@ pub fn default_database(cfg: &ConnectionConfig) -> Option<String> {
 pub enum LoadState {
     /// Asked for (or never asked): not complete yet.
     Pending,
-    /// Its tables, columns and foreign keys all arrived.
+    /// Its tables, columns and foreign keys all arrived (its tables, on a
+    /// key that loads only those: see [`MetadataCache::set_tables_only`]).
     Loaded,
     /// Loading failed; the message says why.
     Failed(String),
@@ -372,6 +373,10 @@ struct ConnMeta {
     details: HashMap<(String, String), TableDetail>,
     /// Foreign keys of every schema of the key, by what they reference.
     fks_to: FksTo,
+    /// Whether a schema of the key is [`LoadState::Loaded`] once its
+    /// tables arrive, without columns or foreign keys (see
+    /// [`MetadataCache::set_tables_only`]).
+    tables_only: bool,
 }
 
 impl ConnMeta {
@@ -391,10 +396,12 @@ impl ConnMeta {
     }
 
     /// Makes `schema` [`LoadState::Loaded`] once its tables, columns and
-    /// foreign keys all arrived since the last refresh.
+    /// foreign keys all arrived since the last refresh (only its tables,
+    /// on a key marked [`tables_only`](Self::tables_only)).
     fn update_state(&mut self, schema: &str) {
+        let tables_only = self.tables_only;
         if let Some(meta) = self.by_schema.get_mut(schema) {
-            if meta.arrived.all() {
+            if meta.arrived.all() || (tables_only && meta.arrived.tables) {
                 meta.state = Some(LoadState::Loaded);
             }
         }
@@ -541,6 +548,15 @@ impl MetadataCache {
             .entry(schema.to_string())
             .or_default()
             .state = Some(state);
+    }
+
+    /// Marks `key` as one whose schemas load with their tables alone: a
+    /// schema of it becomes [`LoadState::Loaded`] once its tables arrive,
+    /// without waiting for columns or foreign keys (MongoDB completion
+    /// asks for the collection names only). A [`clear`](Self::clear) of the
+    /// key drops the mark.
+    pub fn set_tables_only(&mut self, key: &MetaKey) {
+        self.entry(key).tables_only = true;
     }
 
     /// Forgets how far `schema` has loaded, as if never asked (its
@@ -1202,6 +1218,59 @@ mod tests {
         let cat = Catalog::new(&c, &k, None);
         assert_eq!(cat.state("app"), LoadState::Failed("boom".into()));
         assert_eq!(cat.state("x"), LoadState::NeedsLogin);
+    }
+
+    #[test]
+    fn tables_only_keys_load_with_their_tables() {
+        let key = MetaKey::new("m", None);
+        let mut c = MetadataCache::default();
+        c.set_tables_only(&key);
+        c.set_schema_state(&key, "test", LoadState::Pending);
+        c.apply(
+            &key,
+            0,
+            MetadataResponse::Tables {
+                schema: "test".into(),
+                tables: vec![],
+            },
+        );
+        assert_eq!(c.schema_state(&key, "test"), Some(&LoadState::Loaded));
+        let generation = c.refresh(&key);
+        assert_eq!(c.schema_state(&key, "test"), Some(&LoadState::Pending));
+        c.apply(
+            &key,
+            generation,
+            MetadataResponse::Tables {
+                schema: "test".into(),
+                tables: vec![],
+            },
+        );
+        assert_eq!(c.schema_state(&key, "test"), Some(&LoadState::Loaded));
+        // Any other key still waits for its columns and foreign keys.
+        let sql = MetaKey::new("p", None);
+        c.set_schema_state(&sql, "public", LoadState::Pending);
+        c.apply(
+            &sql,
+            0,
+            MetadataResponse::Tables {
+                schema: "public".into(),
+                tables: vec![],
+            },
+        );
+        assert_eq!(c.schema_state(&sql, "public"), Some(&LoadState::Pending));
+        // A clear forgets the mark: the key waits for all three again.
+        c.clear(&key);
+        let generation = c.generation(&key);
+        c.set_schema_state(&key, "test", LoadState::Pending);
+        c.apply(
+            &key,
+            generation,
+            MetadataResponse::Tables {
+                schema: "test".into(),
+                tables: vec![],
+            },
+        );
+        assert_eq!(c.schema_state(&key, "test"), Some(&LoadState::Pending));
     }
 
     /// The column names of the search path's schemas, each with its

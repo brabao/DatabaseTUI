@@ -261,14 +261,7 @@ impl App {
     fn switch_database(&mut self, cfg: &ConnectionConfig, database: Option<String>) {
         let active = self.tabs.active().id;
         let use_in_session = match (&self.tabs.active().session, &database) {
-            (Some(s), Some(db))
-                if matches!(
-                    cfg.kind,
-                    DriverKind::Mysql | DriverKind::Mariadb | DriverKind::Mongodb
-                ) =>
-            {
-                Some((s.clone(), db.clone()))
-            }
+            (Some(s), Some(db)) if self.catalog_from_tab(&cfg.id) => Some((s.clone(), db.clone())),
             _ => None,
         };
         match use_in_session {
@@ -369,11 +362,10 @@ impl App {
         let Some(cfg) = self.store.get(&meta.conn).cloned() else {
             return;
         };
-        let database = match cfg.kind {
-            DriverKind::Mysql | DriverKind::Mariadb | DriverKind::Mongodb => {
-                self.tree.selected_schema(&self.cache)
-            }
-            _ => meta.database,
+        let database = if self.catalog_from_tab(&cfg.id) {
+            self.tree.selected_schema(&self.cache)
+        } else {
+            meta.database
         }
         .or_else(|| configured_database(&cfg))
         .or_else(|| default_database(&cfg));
