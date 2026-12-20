@@ -467,6 +467,7 @@ vai com a sua task.
 | 7. um contexto limpo por chamada (`Session::reset_context`) | concluída, revisão limpa | `00cd74a` |
 | 8. scripts Mongo no núcleo sem UI (vários statements, log, contexto limpo, só leitura) | concluída, revisão limpa | `a60347f` |
 | 9. `--url mongodb://` e `mongodb+srv://` | concluída, revisão limpa | `1e48a88` |
+| 10. a frente do CLI | concluída, revisão limpa | `2216415` |
 
 ## Fork do driver
 
