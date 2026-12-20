@@ -116,7 +116,14 @@ const OWN_KEYS: &[&str] = &["then", "toString", "toJSON", "valueOf"];
 ///
 /// Anything else fits nothing. With [`Want::None`] the prefix is empty and
 /// `start == word_end == cursor`.
+///
+/// A `cursor` past the end of `src` reads as at its end, and one inside a char as at that
+/// char's start.
 pub fn analyze(src: &str, cursor: usize) -> Context {
+    let mut cursor = cursor.min(src.len());
+    while !src.is_char_boundary(cursor) {
+        cursor -= 1;
+    }
     let nothing = Context {
         want: Want::None,
         prefix: String::new(),
@@ -650,6 +657,60 @@ mod tests {
         }
         let deep = format!("db.c.find(){}.|", ".sort({})".repeat(MAX_CHAIN + 1));
         assert_eq!(at(&deep).want, Want::None);
+    }
+
+    #[test]
+    fn any_cursor_is_read_without_panicking() {
+        let global = Want::Global {
+            statement_start: false,
+        };
+        // Non-ASCII before the cursor.
+        let src = "// é ☕\ndb.ação.f";
+        let c = analyze(src, src.len());
+        assert_eq!((c.want, c.prefix.as_str()), (Want::Collection, "f"));
+        // Inside a multibyte char: read from that char's start.
+        let c = analyze("db.\u{e7}", 4);
+        assert_eq!(
+            (c.want, c.prefix.as_str(), c.start, c.word_end),
+            (Want::Database { database: None }, "", 3, 5)
+        );
+        let c = analyze("x = ☕", 6);
+        assert_eq!((c.want, c.start, c.word_end), (global.clone(), 4, 4));
+        // Past the end: read at the end.
+        let c = analyze("db.pe", 99);
+        assert_eq!(
+            (c.want, c.prefix.as_str(), c.start, c.word_end),
+            (Want::Database { database: None }, "pe", 3, 5)
+        );
+        let c = analyze("", 3);
+        assert_eq!((c.start, c.word_end), (0, 0));
+        // Unterminated strings, templates, regular expressions and comments: nothing fits.
+        for src in [
+            "db.c.find({a: 'x",
+            "db.c.find({a: \"x",
+            "x = `a",
+            "x = `a ${b} c",
+            "x = /ab",
+            "/* db.",
+            "// db.",
+        ] {
+            let c = analyze(src, src.len());
+            assert_eq!((c.want, c.start), (Want::None, src.len()), "{src:?}");
+        }
+        // Unclosed brackets: the name inside them.
+        for (src, prefix) in [
+            ("db.c.find({a: d", "d"),
+            ("db.c.find(", ""),
+            ("x = [1, [d", "d"),
+            ("x = `a ${d", "d"),
+        ] {
+            let c = analyze(src, src.len());
+            assert_eq!(
+                (c.want, c.prefix.as_str()),
+                (global.clone(), prefix),
+                "{src:?}"
+            );
+        }
     }
 
     #[test]
