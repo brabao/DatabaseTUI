@@ -466,6 +466,7 @@ vai com a sua task.
 | 6. `[mongodb]` lido sem a UI | concluída, revisão limpa | `550fcad` |
 | 7. um contexto limpo por chamada (`Session::reset_context`) | concluída, revisão limpa | `00cd74a` |
 | 8. scripts Mongo no núcleo sem UI (vários statements, log, contexto limpo, só leitura) | concluída, revisão limpa | `a60347f` |
+| 9. `--url mongodb://` e `mongodb+srv://` | concluída, revisão limpa | `1e48a88` |
 
 ## Fork do driver
 
