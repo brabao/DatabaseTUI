@@ -389,7 +389,7 @@ antes da execução, correções em `a1e94f5`, seção "Revisão independente do
 | 8. inferir campos de uma amostra | concluída, revisão limpa | `c4aba02` |
 | 9. índices com TTL e parcial | concluída, revisão limpa | `18c19d8` |
 | 10. `describe_table` e `schema_columns` | concluída, revisão limpa | `5111fdf` |
-| 11. campos e índices na árvore | pendente | — |
+| 11. campos e índices na árvore | concluída, revisão limpa | `f8bce33` |
 | 12. autocomplete do shell, puro | pendente | — |
 | 13. autocomplete do Mongo no editor | pendente | — |
 | 14. estrutura contra MongoDB 6.0 e 8.0 | pendente | — |
@@ -408,6 +408,11 @@ Decisões de execução da 2b:
 - `scripts/check-tls-deps.sh` roda só nas tasks que mudam `Cargo.toml` ou `Cargo.lock`, e uma
   vez na verificação final (Task 16): o script só olha a árvore de dependências, que sem essas
   mudanças não muda.
+- Task 11: o painel Databases tem 24 colunas no layout padrão, então campos e índices longos
+  aparecem cortados (como as colunas SQL). O teste de integração do plano esperava ver os
+  rótulos inteiros na tela, o que nunca passaria; ele passou a afirmar a sequência exata de
+  linhas da árvore (os rótulos inteiros) e, na tela 80x24, só o que cabe. Os snapshots mostram
+  o corte, que é o que o usuário vê.
 - Itens menores das revisões ficam para a triagem do fim da etapa. Prioritários: o servidor
   falso trata regex e arrays no filtro como igualdade (Task 3); `class A extends class {} {}`
   deixou de rodar (Task 6, raro); `select_tree_row` duplicado entre dois testes (merge); uma
