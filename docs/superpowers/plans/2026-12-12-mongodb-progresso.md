@@ -392,7 +392,7 @@ antes da execução, correções em `a1e94f5`, seção "Revisão independente do
 | 11. campos e índices na árvore | concluída, revisão limpa | `f8bce33` |
 | 12. autocomplete do shell, puro | concluída, revisão limpa | `9a46db4` |
 | 13. autocomplete do Mongo no editor | concluída, revisão limpa | `4a340d0`, `351c620` |
-| 14. estrutura contra MongoDB 6.0 e 8.0 | pendente | — |
+| 14. estrutura contra MongoDB 6.0 e 8.0 | concluída, revisão limpa | `ccdb0cc` |
 | 15. resíduos da revisão final da 2a | pendente | — |
 | 16. documentação e verificação final | pendente | — |
 
