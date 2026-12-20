@@ -302,7 +302,8 @@ As que mudam o texto do spec entram nele na Task 16 (nota "Emenda 2b" nas seçõ
     230 KB), e `analyze` recebe o texto a partir do último começo guardado que está antes do
     cursor e cujo primeiro token de código termina antes de `E` (o divisor é uma varredura para
     a frente que olha um token adiante, então esse começo continua válido). Sem um começo assim,
-    o buffer é dividido de novo (~7,5 ms, uma vez). O bench mede o caminho do app com o cache
+    o texto até o cursor é dividido de novo (15–19 ms medidos, uma vez: a divisão a frio lexa
+    duas vezes; reduzir isso fica para a triagem do fim da etapa). O bench mede o caminho do app com o cache
     quente depois de uma edição. Motivo: a edição acontece perto do cursor, então quase toda
     tecla reaproveita os começos; aceitar 7,5 ms por tecla ou registrar como limitação deixaria
     o editor lento justamente nos scripts grandes que o orçamento existe para proteger. Custo

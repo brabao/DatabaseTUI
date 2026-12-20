@@ -391,7 +391,7 @@ antes da execução, correções em `a1e94f5`, seção "Revisão independente do
 | 10. `describe_table` e `schema_columns` | concluída, revisão limpa | `5111fdf` |
 | 11. campos e índices na árvore | concluída, revisão limpa | `f8bce33` |
 | 12. autocomplete do shell, puro | concluída, revisão limpa | `9a46db4` |
-| 13. autocomplete do Mongo no editor | pendente | — |
+| 13. autocomplete do Mongo no editor | concluída, revisão limpa | `4a340d0`, `351c620` |
 | 14. estrutura contra MongoDB 6.0 e 8.0 | pendente | — |
 | 15. resíduos da revisão final da 2a | pendente | — |
 | 16. documentação e verificação final | pendente | — |
@@ -413,6 +413,10 @@ Decisões de execução da 2b:
   rótulos inteiros na tela, o que nunca passaria; ele passou a afirmar a sequência exata de
   linhas da árvore (os rótulos inteiros) e, na tela 80x24, só o que cabe. Os snapshots mostram
   o corte, que é o que o usuário vê.
+- Task 13, desempenho do autocomplete do Mongo (decisão 24 do plano): o plano B como escrito
+  ficava em ~7,5 ms por tecla num script de 10 000 linhas; os começos de statement passaram a
+  ser reaproveitados entre edições, e cada lista cai para 0,1–0,7 ms (release). Um teste
+  compara o caminho incremental com a divisão do zero depois de 15 tipos de edição.
 - Itens menores das revisões ficam para a triagem do fim da etapa. Prioritários: o servidor
   falso trata regex e arrays no filtro como igualdade (Task 3); `class A extends class {} {}`
   deixou de rodar (Task 6, raro); `select_tree_row` duplicado entre dois testes (merge); uma
