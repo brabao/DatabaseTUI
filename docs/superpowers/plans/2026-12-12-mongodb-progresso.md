@@ -387,7 +387,7 @@ antes da execução, correções em `a1e94f5`, seção "Revisão independente do
 | 6. `class` no nível zero roda de novo | concluída, revisão limpa | `8cc8b37` |
 | 7. `[mongodb]` no `config.toml` | concluída, revisão limpa | `cd333b1` |
 | 8. inferir campos de uma amostra | concluída, revisão limpa | `c4aba02` |
-| 9. índices com TTL e parcial | pendente | — |
+| 9. índices com TTL e parcial | concluída, revisão limpa | `18c19d8` |
 | 10. `describe_table` e `schema_columns` | pendente | — |
 | 11. campos e índices na árvore | pendente | — |
 | 12. autocomplete do shell, puro | pendente | — |
