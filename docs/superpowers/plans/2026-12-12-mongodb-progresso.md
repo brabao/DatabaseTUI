@@ -379,13 +379,13 @@ antes da execução, correções em `a1e94f5`, seção "Revisão independente do
 
 | Task | Estado | Commits |
 |---|---|---|
-| 1. helpers de teste compartilhados | pendente | — |
-| 2. trocar um resultado mantendo o log | pendente | — |
-| 3. servidor falso estrito, `$sample` e índices | pendente | — |
-| 4. frente SOCKS5 no `DriverBackend` | pendente | — |
-| 5. limpar arquivos de CA antigos | pendente | — |
-| 6. `class` no nível zero roda de novo | pendente | — |
-| 7. `[mongodb]` no `config.toml` | pendente | — |
+| 1. helpers de teste compartilhados | concluída, revisão limpa | `104cd27` |
+| 2. trocar um resultado mantendo o log | concluída, revisão limpa | `f011b57` |
+| 3. servidor falso estrito, `$sample` e índices | concluída, revisão limpa | `6fd5a5a` |
+| 4. frente SOCKS5 no `DriverBackend` | concluída, revisão limpa | `b7cb0f7` |
+| 5. limpar arquivos de CA antigos | concluída, revisão limpa | `a54e016` |
+| 6. `class` no nível zero roda de novo | concluída, revisão limpa | `8cc8b37` |
+| 7. `[mongodb]` no `config.toml` | concluída, revisão limpa | `cd333b1` |
 | 8. inferir campos de uma amostra | pendente | — |
 | 9. índices com TTL e parcial | pendente | — |
 | 10. `describe_table` e `schema_columns` | pendente | — |
@@ -395,6 +395,22 @@ antes da execução, correções em `a1e94f5`, seção "Revisão independente do
 | 14. estrutura contra MongoDB 6.0 e 8.0 | pendente | — |
 | 15. resíduos da revisão final da 2a | pendente | — |
 | 16. documentação e verificação final | pendente | — |
+
+Merge da `main` 0.16.0 entre as Tasks 3 e 4: `c12b0ba`, adaptações `d9a097e`..`2d64013`,
+revisão limpa. Correções para as tasks seguintes na seção "Integração da main" do plano.
+
+Decisões de execução da 2b:
+
+- O merge `c12b0ba` sozinho falha dois snapshots de `mongo_flow` (a marca de execução da
+  `main`), corrigidos logo depois em `d9a097e`. Fica como exceção registrada à regra "cada
+  commit passa sozinho": a branch já é pública e reescrever o merge exigiria force-push.
+  Custo: um commit que não serve para `git bisect`.
+- `scripts/check-tls-deps.sh` roda só nas tasks que mudam `Cargo.toml` ou `Cargo.lock`, e uma
+  vez na verificação final (Task 16): o script só olha a árvore de dependências, que sem essas
+  mudanças não muda.
+- Itens menores das revisões ficam para a triagem do fim da etapa. Prioritários: o servidor
+  falso trata regex e arrays no filtro como igualdade (Task 3); `class A extends class {} {}`
+  deixou de rodar (Task 6, raro); `select_tree_row` duplicado entre dois testes (merge).
 
 ## Fork do driver
 
