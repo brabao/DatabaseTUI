@@ -75,9 +75,9 @@ os nomes valem acima dos números.
   cliente ou ferramenta de banco ("mongosh" pode); os dois idiomas têm os mesmos títulos
   (`tests/docs_links.rs`). Comandos e opções novos documentados nos dois idiomas na mesma
   task que os cria.
-- Snapshots `insta`: mudam só os listados nas tasks (Task 3: os dois
-  `mongo_tree_flow__tree_fields_*` se o rótulo cortado mudar e `describe_json`; Task 4: os de
-  JSON cuja ordem de chaves muda; Task 11: `tools_snapshot`). Toda mudança revisada com
+- Snapshots `insta`: mudam só os listados nas tasks (Task 3: o pt-BR
+  `mongo_tree_flow__tree_fields_80x24`; Task 4: `tools_snapshot`, o único snapshot em JSON,
+  só na ordem das chaves; Task 11: `tools_snapshot`). Toda mudança revisada com
   `cargo insta review`, conferindo que a diferença é a descrita.
 - Testes que rodam o motor ou a sessão Mongo usam `#[tokio::test(flavor = "multi_thread")]`.
   O registro de falsos (`db::testing`) só existe no processo de teste: testes com `FakeDocs`
@@ -95,16 +95,18 @@ os nomes valem acima dos números.
 ## Review Focus
 
 1. **Um statement do meio que devolve cursor** (`db.a.find(); print("x"); db.b.find()`).
-   Esperado: o cursor do meio é fechado sem ler tudo (a sessão vê o canal fechado), o log tem
-   `x`, o resultado é o de `db.b`. Task 8 (`mongo_an_earlier_cursor_is_dropped`).
+   Esperado: o cursor do meio é fechado depois de poucos lotes (a sessão vê o canal fechado;
+   `FakeDocsServer::batches` conta os lotes lidos), o log tem `x`, o resultado é o de `db.b`.
+   Task 8 (`mongo_an_earlier_cursor_is_dropped`).
 2. **Escrita por qualquer caminho**: `insertOne` direto, dentro de `try/catch`, pela
    ferramenta `execute`, com `--write --allow-production`, numa conexão de produção.
-   Esperado: recusada antes do servidor, nada enviado (`FakeDocsServer::ops` sem escrita);
-   com `try/catch` o script segue e o `catch` vê a recusa. Task 8
+   Esperado: recusada antes do servidor, nada enviado (nenhuma operação sobre a coleção em
+   `FakeDocsServer::ops`); a recusa não é capturável (spec, decisão 31): com `try/catch` o
+   `catch` não roda e a chamada termina em `read_only` com a dica `MONGO_WRITES_LATER`. Task 8
    (`mongo_writes_are_refused_by_every_route`) e Task 12 (`mongo_cli_write_is_refused`).
 3. **Log enorme ou laço infinito.** Esperado: o log total de uma chamada para em 1 MiB com a
-   linha "… output cut at 1 MB"; no MCP o log da resposta para em 16 KiB antes de cortar
-   linhas; `while(true){}` termina com `timeout` (código 4) e a sessão em cache do MCP é
+   linha `tr(Msg::MongoOutputCut)` ("… output cut at 1 MB" em inglês); no MCP o log da
+   resposta sempre para em 16 KiB, antes de qualquer corte de linhas; `while(true){}` termina com `timeout` (código 4) e a sessão em cache do MCP é
    trocada. Task 8 (`mongo_script_log_is_capped`), Task 11
    (`mcp_mongo_infinite_loop_times_out_and_the_next_call_works`).
 4. **Documentos com tipos difíceis**: ObjectId, data fora do intervalo ISO, Decimal128, UUID,
@@ -143,8 +145,9 @@ As que mudam o texto do spec entram nele na Task 14 (nota "Emenda 2c" nas seçõ
 3. **Um script, vários statements, o resultado do último.** `run_script` (privada de
    `headless::run`) divide com `mongo::split_statements` e chama `session.execute` para cada
    faixa, na mesma sessão, com um `cancel_handle` novo por statement (a geração muda a cada
-   `execute`). Statements antes do último: o log é guardado e o receptor é largado no primeiro
-   `Columns`/`Rows` (a sessão fecha o cursor; nenhuma linha é lida além do primeiro lote).
+   `execute`). Statements antes do último rodam com um canal de capacidade 1: o log é guardado
+   e o receptor é largado no primeiro `Columns`/`Rows` (a sessão vê o canal fechado e larga o
+   cursor; com capacidade 1, no máximo uns poucos lotes de 100 são lidos antes disso).
    O último roda como hoje (limite, `CancelThenDrain`). `elapsed` é o total; `summary` é o do
    último. Um erro num statement para o script e devolve o erro com o log até ali. O prazo e a
    interrupção valem para o script inteiro. Motivo: §7.10 ("scripts com vários statements; o
@@ -165,9 +168,10 @@ As que mudam o texto do spec entram nele na Task 14 (nota "Emenda 2c" nas seçõ
    linha `{"log":[…]}` no stdout só quando o log não está vazio, depois os documentos (quem
    lê JSON Lines continua lendo só JSON). Teto:
    `LOG_LIMIT` (1 MiB) somado em todos os statements da chamada; o que passa vira uma linha
-   `tr(Msg::MongoOutputCut)` ("… output cut at 1 MB"). No MCP, antes de cortar linhas,
-   `reply::fit` corta o log a `MAX_LOG_BYTES` = 16 KiB (linhas inteiras do começo) e acrescenta
-   "… log cut at 16 KB for this reply". Motivo: §7.10 nomeia o campo; o teto do motor já é
+   `tr(Msg::MongoOutputCut)` ("… output cut at 1 MB" em inglês). No MCP, o log é **sempre**
+   cortado a `MAX_LOG_BYTES` = 16 KiB (linhas inteiras do começo, mais a linha "… log cut at
+   16 KB for this reply"), antes da conferência dos 64 KiB de `fit`, que hoje sai cedo quando a
+   resposta cabe; só depois `fit` corta linhas. Motivo: §7.10 nomeia o campo; o teto do motor já é
    1 MiB por statement; a resposta MCP tem 64 KiB e as linhas valem mais que o log. Custo se
    errada: a forma do JSON muda depois (quebra quem já consome).
 6. **Erros de script: posição e log.** `DbError::Query { position: Some(p) }` de um statement
@@ -192,7 +196,9 @@ As que mudam o texto do spec entram nele na Task 14 (nota "Emenda 2c" nas seçõ
    `default_schema` (que no Mongo cai em `current_database`, o `home`). `run::describe` não
    devolve "No table" quando `server_version().product == Product::Mongodb` (coleção vazia
    tem zero campos; coleção inexistente já é `MongoNoCollection`). Motivo: nomes de coleção
-   com ponto são comuns (`system.profile`, `a.b`); adivinhar o corte erra em silêncio.
+   com ponto são comuns (`a.b`, `logs.2026`); adivinhar o corte erra em silêncio. (As
+   coleções `system.*` continuam fora das listagens da sessão, e `describe` delas dá
+   `MongoNoCollection`; a documentação não as promete.)
    Custo se errada: `describe db.coll` não funciona como atalho (documentado: use `-d`).
 10. **Coleções continuam `type: "table"`** (views `"view"`) no `tables` do CLI e no
     `list_tables` do MCP. Motivo: o contrato JSON existente; o `kind` da conexão já diz que é
@@ -235,8 +241,9 @@ As que mudam o texto do spec entram nele na Task 14 (nota "Emenda 2c" nas seçõ
 15. **`serde_json` com `preserve_order`.** Task própria. Todo `serde_json::Value` passa a
     guardar a ordem de inserção: os documentos saem na ordem do servidor no CLI e no MCP, e as
     linhas SQL na ordem das colunas (hoje saem em ordem alfabética). Nenhuma crate nova
-    (`indexmap` já está no `Cargo.lock`); o `Cargo.lock` muda só na lista de dependências de
-    `serde_json`. A igualdade de `Map` continua sem ordem; testes que comparam texto JSON
+    (`indexmap` e `foldhash` já estão no `Cargo.lock`); o `Cargo.lock` muda só na lista de
+    dependências de `serde_json`. Contraria a decisão 32 do spec (que escolheu escrever o
+    Extended JSON à mão por causa da ordem); a Task 14 registra a "Emenda 2c" nela. A igualdade de `Map` continua sem ordem; testes que comparam texto JSON
     podem mudar. Motivo: `_id` primeiro e a ordem do documento são o que o usuário espera;
     a alternativa (escrever o JSON à mão sem `Value`) espalharia código. Custo se errada:
     reverter a feature e os snapshots da Task 4.
@@ -265,9 +272,20 @@ As que mudam o texto do spec entram nele na Task 14 (nota "Emenda 2c" nas seçõ
     ttyd 1.7.7 (binário estático da release) e JetBrains Mono fora do repositório e roda
     `scripts/demos.sh mongodb`. Se a gravação local falhar (Chrome do VHS, fonte), a
     alternativa é o workflow `Demos` na branch publicada (`gh workflow run demos.yml -f
-    names=mongodb`), baixar o artefato e commitar. Motivo: um caminho só para todos os GIFs
-    (mesmo tema, fonte e tamanho); nada novo no repositório além do tape e do seed.
-    Custo se errada: o GIF fica para depois sem bloquear o resto (a Task 14 não depende dele).
+    names=mongodb`), baixar o artefato e commitar (precisa de permissão de Actions).
+    O `demos.sh` passa a semear o Postgres só quando `pg18` está entre os serviços; a
+    instalação usa `GOBIN=~/.local/bin` (o `vhs` no `PATH`) e a gravação, como root, roda com
+    `VHS_NO_SANDBOX=true` (o Chrome do VHS não abre sem isso). A conexão `mongo` nova na casa
+    das demos muda a árvore e as listas de conexões das outras demos (`connections`, `mcp`,
+    `overview`) na próxima vez que forem gravadas; aceito: elas não são regravadas agora.
+    **A Task 13 tem de produzir `docs/media/mongodb.gif` antes da Task 14**, porque
+    `tests/docs_links.rs::relative_links_resolve` falha com um link de imagem para arquivo
+    ausente. Se gravar for impossível (local e workflow falharem), a Task 14 não põe o GIF no
+    guia nem no README, e o plano registra o GIF como adiado em "Deixado para as próximas
+    etapas"; nenhum texto ou teste cita um arquivo que não existe.
+    Motivo: um caminho só para todos os GIFs (mesmo tema, fonte e tamanho); nada novo no
+    repositório além do tape e do seed. Custo se errada: o GIF fica para depois, e a Task 14
+    segue o ramo sem GIF.
 21. **Guia novo nos dois idiomas, com a mesma estrutura.** `docs/{en,pt-BR}/guides/mongodb.md`:
     conectar (URI, Atlas `mongodb+srv://`, SSH), o editor (métodos suportados, `use`,
     `print`), resultados e a visão de texto, segurança (a tabela de §7.8 e o papel `read`
@@ -294,42 +312,48 @@ As que mudam o texto do spec entram nele na Task 14 (nota "Emenda 2c" nas seçõ
 
 | Arquivo | Responsabilidade | Task |
 |---|---|---|
-| `src/db/testing.rs` | falso estrito: regex, array | 1 |
+| `src/db/testing.rs` | falso estrito: regex, array; `FakeDocsServer::batches` | 1 |
 | `src/mongo/split.rs`, `src/db/mongo/engine/mod.rs` (teste) | `class extends class`, `let static/yield` | 2 |
 | `src/i18n.rs`, `src/ui/db_tree.rs` (teste), `src/cli/render.rs`, snapshots | marcas de índice | 3 |
 | `Cargo.toml`, `Cargo.lock`, snapshots de JSON | `preserve_order` | 4 |
-| `src/db/mongo/convert.rs`, `src/result_text.rs`, `src/export/{mod,job}.rs`, `src/ui/modal.rs`, `src/app/results.rs`, `src/headless/run.rs` (teste), `src/cli/render.rs` | Extended JSON na exportação | 5 |
+| `src/db/mongo/convert.rs`, `src/result_text.rs`, `src/export/{mod,job}.rs`, `src/ui/modal.rs`, `src/app/results.rs`, `src/headless/run.rs` (teste), `src/cli/render.rs`, `tests/mongo_flow.rs` | Extended JSON na exportação | 5 |
 | `src/config/settings.rs`, `src/headless/mod.rs` | `[mongodb]` sem a UI | 6 |
 | `src/db/mod.rs`, `src/db/net.rs`, `src/db/mongo/session.rs` | `reset_context` | 7 |
 | `src/headless/{run,access,error}.rs` | scripts Mongo no núcleo | 8 |
 | `src/headless/target.rs` | `--url mongodb://` (9); a guarda apagada (11) | 9, 11 |
-| `src/cli/{exec,render,help}.rs`, `tests/cli_flow.rs`, `docs/*/guides/cli.md` | frente do CLI | 10 |
+| `src/cli/{exec,render,help}.rs`, `src/mcp/{reply,server}.rs` (assinatura de `reply::query`), `tests/{cli_flow,cli}.rs`, `docs/*/guides/cli.md` | frente do CLI | 10 |
 | `src/mcp/{mod,server,tools,reply,access}.rs`, `tests/mcp_flow.rs`, `docs/*/guides/mcp.md` | frente do MCP | 11 |
-| `tests/common/{mod,mongo}.rs`, `tests/{net_mongo,net_cli,net_mcp}.rs` | integração | 12 |
+| `tests/common/{mod,mongo,net}.rs`, `tests/{net_mongo,net_cli,net_mcp}.rs` | integração | 12 |
 | `demos/{mongodb.tape,seed/mongo.js,README.md,home/config/connections.toml}`, `scripts/demos.sh`, `docs/media/mongodb.{gif,png}`, `site/public/media/mongodb.{webm,mp4}` | GIF | 13 |
 | `docs/{en,pt-BR}/guides/mongodb.md`, README (en, pt-BR), `docs/*/{overview,guides/connections,reference/limitations}.md`, `CONTRIBUTING.md`, `docs/ARCHITECTURE.md`, `CHANGELOG.md`, site, spec, progresso | documentação | 14 |
 
 ---
 
-### Task 1: servidor de documentos falso estrito (regex e arrays)
+### Task 1: servidor de documentos falso estrito (regex e arrays) e lotes contados
 
 **Files:**
-- Modify: `src/db/testing.rs` (`check_filter`, o percurso de `matches_filter`, testes)
+- Modify: `src/db/testing.rs` (`check_filter`, `check_array_equality`, `FakeDocStream`,
+  `FakeDocsServer::batches`, testes)
 
 **Interfaces:**
 - Produces: `fn check_filter(filter: &Document) -> Result<(), DbError>` recusa também
   `Bson::RegularExpression` e `Bson::Array` como valor; `fn check_array_equality(filter:
   &Document, docs: &[Document]) -> Result<(), DbError>` (privada) recusa quando, para alguma
-  chave do filtro, algum documento examinado tem `Bson::Array` nesse campo. Os três pontos
-  que chamam `check_filter` (find, aggregate `$match`, `count_documents`) chamam também
-  `check_array_equality` sobre os documentos da coleção antes de filtrar. Erro:
-  `fake_query("fake: unsupported filter")`.
+  chave do filtro, algum documento examinado tem `Bson::Array` nesse campo. Os pontos que
+  chamam `check_filter` (`run_find`, que serve find e `count_documents`; o `$match` de
+  `run_pipeline`; `distinct`) chamam também `check_array_equality` sobre os documentos da
+  coleção antes de filtrar. Erro: `fake_query("fake: unsupported filter")`.
+- Produces: `impl FakeDocsServer { pub fn batches(&self, ns: &str) -> usize }` — quantas
+  vezes `next_batch` de um cursor sobre `ns` (`"db.coll"`) devolveu ao menos um documento.
+  Contador próprio no estado do servidor (um `HashMap<String, usize>`), **nunca** em `ops()`,
+  cujas listas exatas outros testes conferem. A Task 8 usa.
 
 - [ ] **Step 1: Escrever os testes que falham**
 
 Em `fake_docs_refuses_what_it_cannot_answer`, a lista de filtros ganha
-`doc! {"a": Bson::RegularExpression(Regex { pattern: "^x".into(), options: String::new() })}`
-e `doc! {"a": [1, 2]}`. Teste novo:
+`doc! {"a": Bson::RegularExpression(Regex { pattern: "^x".try_into().unwrap(), options:
+"".try_into().unwrap() })}` (no bson 3.1 os dois campos são `CString`, como em
+`result_text.rs`) e `doc! {"a": [1, 2]}`. Testes novos:
 
 ```rust
 #[tokio::test(flavor = "multi_thread")]
@@ -350,13 +374,33 @@ async fn fake_docs_refuses_equality_on_an_array_field() {
         b.count_documents("loja", "p", doc! {"_id": 2}, None, None, "c").await.unwrap(),
         1
     );
+    let err = b.distinct("loja", "p", "_id", doc! {"tags": "x"}, "c").await.unwrap_err();
+    assert!(err.to_string().contains("fake: unsupported filter"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fake_docs_counts_batches_per_namespace() {
+    let docs: Vec<Document> = (0..250).map(|i| doc! {"_id": i}).collect();
+    let srv = register_fake_docs(FakeDocs::new("fake://docs-batches").collection("loja", "p", docs));
+    let b = fake_docs_backend("fake://docs-batches").unwrap();
+    let req = CursorRequest::Find { db: "loja".into(), coll: "p".into(), spec: FindSpec::default() };
+    let mut stream = b.open_cursor(&req, "c").await.unwrap();
+    assert_eq!(stream.next_batch(100).await.unwrap().len(), 100);
+    assert_eq!(stream.next_batch(100).await.unwrap().len(), 100);
+    assert_eq!(srv.batches("loja.p"), 2);
+    assert_eq!(srv.batches("loja.q"), 0);
+    drop(stream);
+    assert_eq!(srv.ops(), ["find loja.p", "close loja.p"]);
 }
 ```
 
+(A ordem dos argumentos de `distinct` é a da assinatura de `MongoBackend::distinct`; o
+formato de `ops()` é o do doc de `FakeDocsServer::ops`.)
+
 - [ ] **Step 2: Rodar e ver falhar**
 
-Run: `cargo test --lib -- fake_docs_refuses`
-Expected: FAIL (o regex e o array passam; a contagem devolve 1).
+Run: `cargo test --lib -- fake_docs_refuses fake_docs_counts_batches`
+Expected: FAIL (o regex e o array passam; a contagem devolve 1; `batches` não existe).
 
 - [ ] **Step 3: Implementar**
 
@@ -370,7 +414,7 @@ semântica que o falso não tem: trocar o filtro por igualdade num campo escalar
 
 ```bash
 git add src/db/testing.rs
-git commit -m "test(mongo): the fake document server refuses regex and array filters"
+git commit -m "test(mongo): strict fake filters and per-namespace batch counts"
 ```
 
 ### Task 2: declarações do nível zero (`class extends class`, `let static`)
@@ -419,14 +463,14 @@ fn let_accepts_static_and_yield_but_class_does_not() {
 }
 ```
 
-`rerunning_a_class_works` ganha, no fim:
+`rerunning_a_class_works` ganha, no fim (o teste já usa as gerações até 8):
 
 ```rust
-assert!(e.eval("class C extends class {} {}", 6).await.result.is_ok());
-assert!(e.eval("class C extends class {} {}", 7).await.result.is_ok());
-assert!(e.eval("let static = 1", 8).await.result.is_ok());
-assert!(e.eval("let static = 2", 9).await.result.is_ok());
-assert_eq!(scalar(&e, "static", 10).await, Bson::Int32(2));
+assert!(e.eval("class C extends class {} {}", 9).await.result.is_ok());
+assert!(e.eval("class C extends class {} {}", 10).await.result.is_ok());
+assert!(e.eval("let static = 1", 11).await.result.is_ok());
+assert!(e.eval("let static = 2", 12).await.result.is_ok());
+assert_eq!(scalar(&e, "static", 13).await, Bson::Int32(2));
 ```
 
 - [ ] **Step 2: Rodar e ver falhar**
@@ -453,8 +497,9 @@ git commit -m "fix(mongo): rerun classes extending class expressions and let sta
 **Files:**
 - Modify: `src/i18n.rs` (`(Locale::PtBr, Msg::IndexUnique)`), `src/ui/db_tree.rs` (teste perto
   da linha 2548), `src/cli/render.rs` (`describe`), `CHANGELOG.md`
-- Snapshots: `src/cli/snapshots/*describe_json*.snap`, `src/cli/snapshots/*describe*` de
-  texto se houver, `tests/snapshots/mongo_tree_flow__tree_fields_80x24.snap` (pt)
+- Snapshots: só `tests/snapshots/mongo_tree_flow__tree_fields_80x24.snap` (o pt-BR: `_id_
+  (_id) u…` vira `_id_ (_id) ú…`); o `_en` não muda. `describe_json` (apesar do nome, a
+  saída de texto) não muda: o índice da fixture é só único.
 
 **Interfaces:**
 - Produces: JSON de cada índice `{"name", "columns", "unique", "ttl_seconds", "partial"}`
@@ -478,7 +523,7 @@ fn describe_marks_ttl_and_partial_indexes() {
                 ttl_seconds: Some(3600),
                 partial: true,
             }],
-            ..detail_with_one_column() // o helper do teste `describe_json`
+            ..describe_fixture().detail
         },
         fks_to: vec![],
     };
@@ -493,13 +538,13 @@ fn describe_marks_ttl_and_partial_indexes() {
 }
 ```
 
-(Se o teste `describe_json` não tiver um helper, criar `fn detail_with_one_column() ->
-TableDetail` no módulo de testes e usá-lo nos dois.) Em `src/ui/db_tree.rs`, o teste que
-espera `"_id_ (_id) unique"` em pt passa a esperar `"_id_ (_id) único"`.
+(`describe_fixture() -> Describe` é o helper que já existe no módulo de testes.) Em
+`src/ui/db_tree.rs`, `mongo_tables_have_fields_and_indexes` (que chama
+`i18n::init(Locale::PtBr)`) passa a esperar `("_id_ (_id) único", "")`.
 
 - [ ] **Step 2: Rodar e ver falhar**
 
-Run: `cargo test --lib -- describe_marks_ttl _id_`
+Run: `cargo test --lib -- describe_marks_ttl mongo_tables_have_fields_and_indexes`
 Expected: FAIL.
 
 - [ ] **Step 3: Implementar**
@@ -510,8 +555,7 @@ marcas.
 - [ ] **Step 4: Rodar e revisar os snapshots**
 
 Run: `cargo test`
-Expected: FAIL só em `describe_json` (dois campos novos em cada índice, `null`/`false`) e,
-se o corte mudar, em `mongo_tree_flow__tree_fields_80x24` (`u…` vira `ú…`).
+Expected: FAIL só em `mongo_tree_flow__tree_fields_80x24` (pt-BR: `u…` vira `ú…`).
 `cargo insta review`: aceitar só isso. Rodar `cargo test` de novo: PASS.
 
 - [ ] **Step 5: CHANGELOG**
@@ -531,8 +575,8 @@ git commit -m "feat(describe): TTL and partial index marks in the CLI and MCP"
 **Files:**
 - Modify: `Cargo.toml` (`serde_json = { version = "1", features = ["preserve_order"] }`),
   `Cargo.lock`, `src/cli/render.rs` (teste)
-- Snapshots: os de JSON que mudarem de ordem (esperados: `src/mcp/snapshots/*tools_snapshot*`,
-  `src/cli/snapshots/*describe_json*`, os `connections_*` em JSON)
+- Snapshots: `src/mcp/snapshots/databasetui__mcp__tools__tests__tools_snapshot.snap`, o
+  único snapshot em JSON (os `describe_json` e `connections_*` do CLI são texto e não mudam)
 
 **Interfaces:**
 - Produces: `serde_json::Map` preserva a ordem de inserção em todo o crate. O que as Tasks 5,
@@ -565,13 +609,14 @@ Expected: FAIL (`"a"` sai antes de `"z"`).
 - [ ] **Step 3: Ligar a feature**
 
 Trocar a linha do `Cargo.toml`; o primeiro `cargo build` atualiza o `Cargo.lock`, onde só a
-lista de dependências de `serde_json` ganha `indexmap`. Conferir que `cargo tree -i indexmap`
+lista de dependências de `serde_json` ganha `indexmap` (e `foldhash`, também já presente).
+Conferir que `cargo tree -i indexmap`
 mostra a mesma versão de antes e que nenhum pacote novo entrou (`git diff Cargo.lock`).
 
 - [ ] **Step 4: Rodar e revisar**
 
 Run: `cargo test`
-Expected: FAIL só em snapshots de JSON e em testes que comparam texto JSON; em cada um a
+Expected: FAIL só em `tools_snapshot` e em testes que comparam texto JSON; em cada um a
 diferença é só a ordem das chaves. `cargo insta review` aceitando só isso; testes de texto
 ajustados para a nova ordem. Depois: PASS.
 
@@ -592,9 +637,10 @@ git commit -m "feat(json): keep the order of keys in JSON output"
   testes), `src/result_text.rs` (usa `convert::document_json`), `src/export/mod.rs`
   (`ExportOptions::documents`, `Exporter`), os literais de `ExportOptions` (`src/ui/modal.rs`
   ~860 e ~2921, `src/app/results.rs` ~129 e ~749, `src/headless/run.rs` ~652,
-  `src/export/job.rs` ~745, `src/cli/render.rs` ~52), `src/ui/modal.rs`
-  (`ExportFormState::new` e o campo), `src/app/results.rs` (`copy_selection`, `open_export`),
-  `CHANGELOG.md`
+  `src/export/job.rs` ~745, `src/cli/render.rs` ~52, e os testes de `src/export/mod.rs` ~825,
+  ~1013, ~1077, ~1174, ~1213), `src/ui/modal.rs` (`ExportFormState::new` e o campo),
+  `src/app/results.rs` (`copy_selection`, `open_export`), `CHANGELOG.md`
+- Test: `src/export/mod.rs`, `tests/mongo_flow.rs`
 
 **Interfaces:**
 - Produces:
@@ -649,12 +695,38 @@ fn json_export_of_documents_is_extended_json() {
 }
 ```
 
-Em `src/app/results.rs`, um teste de `copy_selection` numa aba Mongo
-em `JsonLines` espera `{"$oid":…}` no texto copiado (`mongo_copy_as_json_is_extended_json`).
+Em `tests/mongo_flow.rs`, com os helpers do arquivo (`app_on`, `run`) e o padrão de
+`copy_cell_and_range` de `tests/app_flow.rs` (uma célula só copia o `full_text`, por isso a
+seleção tem duas linhas):
+
+```rust
+#[test]
+fn mongo_copy_as_json_lines_is_extended_json() {
+    use databasetui::clipboard::osc52_sequence;
+    let a = ObjectId::parse_str("65a1b2c3d4e5f60718293a4b").unwrap();
+    let b = ObjectId::parse_str("65a1b2c3d4e5f60718293a4c").unwrap();
+    let mut t = app_on("mongo-copy-json", vec![doc! {"_id": a, "n": 1}, doc! {"_id": b, "n": 2}]);
+    run(&mut t, "db.c.find()");
+    t.key(KeyCode::Down, KeyModifiers::ALT); // the grid
+    t.key(KeyCode::Down, KeyModifiers::SHIFT); // two rows
+    t.key(KeyCode::Right, KeyModifiers::SHIFT); // both columns (Shift extends, app/nav.rs)
+    t.key(KeyCode::Char('Y'), KeyModifiers::SHIFT);
+    assert!(matches!(t.app.modal(), Some(Modal::CopyAs(_))));
+    // TSV -> JSON -> JSON Lines (the order of `Format::ALL`).
+    t.plain(KeyCode::Right);
+    t.plain(KeyCode::Right);
+    t.plain(KeyCode::Enter);
+    let out = t.app.take_terminal_output();
+    let want = "{\"_id\":{\"$oid\":\"65a1b2c3d4e5f60718293a4b\"},\"n\":1}\n\
+                {\"_id\":{\"$oid\":\"65a1b2c3d4e5f60718293a4c\"},\"n\":2}\n";
+    assert!(out.contains(&osc52_sequence(want).unwrap()), "{out:?}");
+}
+```
 
 - [ ] **Step 2: Rodar e ver falhar**
 
-Run: `cargo test --lib -- json_export_of_documents mongo_copy_as_json`
+Run: `cargo test --lib json_export_of_documents` e
+`cargo test --test mongo_flow mongo_copy_as_json_lines`
 Expected: FAIL (o campo `documents` não existe).
 
 - [ ] **Step 3: Mover e implementar**
@@ -759,36 +831,70 @@ git commit -m "feat(config): read [mongodb] without the TUI"
 
 - [ ] **Step 1: Escrever os testes que falham**
 
-Em `src/db/mongo/session.rs`, com os helpers de teste do módulo:
+Em `src/db/mongo/session.rs`, com os helpers que o módulo de testes já tem:
+`open(host, read_only) -> Box<dyn Session>` (sobre `config(host)`, cujo `database` é `None`:
+o `home` é `DEFAULT_DATABASE`, `"test"`), `target(host) -> ConnectTarget` e
+`run(&mut Box<dyn Session>, js) -> (Vec<SinkMsg>, Result<ExecSummary, DbError>)`:
 
 ```rust
 #[tokio::test(flavor = "multi_thread")]
 async fn reset_context_forgets_variables_and_use() {
-    let mut s = session_on("fake://session-reset"); // helper do módulo: FakeDocs com "loja"
-    run(&mut s, "var x = 1").await.unwrap();
-    run(&mut s, "use outro").await.unwrap();
+    register_fake_docs(FakeDocs::new("fake://sess-reset"));
+    let mut s = open("fake://sess-reset", true).await;
+    assert!(run(&mut s, "var x = 1").await.1.is_ok());
+    assert!(run(&mut s, "use outro").await.1.is_ok());
     assert_eq!(s.current_database(), Some("outro"));
     s.reset_context();
-    assert_eq!(s.current_database(), Some("loja"));
-    let err = run(&mut s, "x").await.unwrap_err();
-    assert!(err.to_string().contains("x is not defined"), "{err}");
-    let out = run(&mut s, "db.getName()").await.unwrap();
-    assert_eq!(out.scalar(), Some(Bson::String("loja".into())));
+    assert_eq!(s.current_database(), Some(DEFAULT_DATABASE));
+    let (_, res) = run(&mut s, "x").await;
+    assert!(
+        matches!(&res, Err(DbError::Query { message, .. }) if message.contains("x is not defined")),
+        "{res:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn reset_context_after_a_lost_engine_shows_no_notice() {
-    let mut s = session_on("fake://session-reset-lost");
-    s.lose_engine();
-    s.reset_context();
-    let out = run(&mut s, "1").await.unwrap();
-    assert!(out.log.is_empty(), "{:?}", out.log);
+    register_fake_docs(FakeDocs::new("fake://sess-reset-lost"));
+    let mut m = MongoSession::new(
+        fake_docs_backend("fake://sess-reset-lost").unwrap(),
+        &target("fake://sess-reset-lost"),
+        "8.0.4".into(),
+    );
+    m.lose_engine(); // private: reachable only on the concrete type
+    m.reset_context();
+    let mut s: Box<dyn Session> = Box::new(m);
+    let (msgs, res) = run(&mut s, "1").await;
+    assert!(res.is_ok(), "{res:?}");
+    assert!(!msgs.iter().any(|m| matches!(m, SinkMsg::Log(_))), "{msgs:?}");
 }
 ```
 
-(Usar os nomes reais dos helpers de teste de `session.rs`; `run` devolve log e resultado.)
-Em `src/db/net.rs`, `tunneled_forwards_reset_context`: um `Tunneled` sobre uma sessão
-roteirizada que conta chamadas de `reset_context` vê 1.
+Em `src/db/net.rs`, ao lado do teste que já monta `Tunneled::new(driver.connect(&target)
+.await.unwrap(), crate::ssh::tunnel::paths_only_lease(Path::new("/nowhere"), 5432))`:
+
+```rust
+#[tokio::test(flavor = "multi_thread")]
+async fn tunneled_forwards_reset_context() {
+    register_fake_docs(FakeDocs::new("fake://net-reset"));
+    // A MongoDB config at the fake host (the literal of `config` in the session tests).
+    let target = ConnectTarget { config: mongo_config("fake://net-reset"), ..fake_target() };
+    let driver = fake_driver(&target.config).unwrap();
+    let lease = crate::ssh::tunnel::paths_only_lease(Path::new("/nowhere"), 27017);
+    let mut s = Tunneled::new(driver.connect(&target).await.unwrap(), lease);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    assert!(s.execute("use outro", tx).await.is_ok());
+    while rx.try_recv().is_ok() {}
+    assert_eq!(s.current_database(), Some("outro"));
+    s.reset_context();
+    assert_eq!(s.current_database(), Some("test"));
+}
+```
+
+(`mongo_config(host) -> ConnectionConfig` é um helper novo do módulo de testes, com o mesmo
+literal de `config` dos testes de `session.rs`; `fake_target()` é o `ConnectTarget` que o
+teste vizinho monta, extraído para um helper. Sem o repasse, o padrão vazio deixa
+`current_database` em `"outro"`.)
 
 - [ ] **Step 2: Rodar e ver falhar**
 
@@ -861,11 +967,14 @@ async fn mongo_an_earlier_cursor_is_dropped() {
     let o = mongo_run("fake://run-drop", "db.a.find(); print('x'); db.b.find()", None).await.unwrap();
     assert_eq!(o.log, ["x"]);
     assert_eq!(o.rows, [vec![Value::Text("b".into())]]);
-    // The cursor on `a` was closed, not read to the end.
-    assert!(srv.ops().contains(&"close loja.a".to_owned()), "{:?}", srv.ops());
+    // The cursor on `a` was dropped after a few batches: reading it all is 50 batches of 100.
+    // (`close loja.a` alone proves nothing: the fake records it on every drop.)
+    // A few: the engine may peek one document, and one batch may be in flight at the drop.
+    assert!(srv.batches("loja.a") < 10, "{}", srv.batches("loja.a"));
 }
 
 async fn mongo_each_call_starts_a_fresh_context() {
+    register_fake_docs(FakeDocs::new("fake://run-fresh"));
     // On one session (as the MCP's cache): `execute_on` twice.
     let mut s = connect(&mongo_target("fake://run-fresh"), None, &ctx(), Duration::from_secs(5), true).await.unwrap();
     execute_on(s.as_mut(), DriverKind::Mongodb, "var x = 1; use outro", Plan::ReadOnly, None, far(), pending()).await.unwrap();
@@ -880,8 +989,11 @@ async fn mongo_writes_are_refused_by_every_route() {
     assert_eq!(e.code, ErrorCode::ReadOnly);
     assert_eq!(e.hint.as_deref(), Some(MONGO_WRITES_LATER));
     assert_eq!(e.log, ["before"]);
-    let o = mongo_run("fake://run-writes", "try { db.c.insertOne({}) } catch (err) { print('caught') }", None).await.unwrap();
-    assert_eq!(o.log, ["caught"]);
+    // The barrier's refusal cannot be caught (spec decision 31): `catch` never runs.
+    let e = mongo_run("fake://run-writes", "try { db.c.insertOne({}) } catch (err) { print('caught') }", None).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::ReadOnly);
+    assert_eq!(e.hint.as_deref(), Some(MONGO_WRITES_LATER));
+    assert!(e.log.is_empty(), "{:?}", e.log);
     // A write plan never reaches the session.
     let mut s = connect(&mongo_target("fake://run-writes"), None, &ctx(), Duration::from_secs(5), true).await.unwrap();
     let e = execute_on(s.as_mut(), DriverKind::Mongodb, "db.c.find()", Plan::Write { implicit_commit: false }, None, far(), pending()).await.unwrap_err();
@@ -905,7 +1017,9 @@ async fn mongo_script_log_is_capped() {
     let o = mongo_run("fake://run-log", script, None).await.unwrap();
     let bytes: usize = o.log.iter().map(String::len).sum();
     assert!(bytes <= LOG_LIMIT + 64, "{bytes}");
-    assert_eq!(o.log.last().map(String::as_str), Some("… output cut at 1 MB"));
+    // Translated text: the locale is process-wide in lib tests (another test may set pt-BR).
+    assert_eq!(o.log.last().map(String::as_str), Some(tr(Msg::MongoOutputCut)));
+    assert!(!o.log.iter().any(|l| l == "z"), "nothing after the cut");
 }
 
 async fn mongo_describe_takes_the_collection_name_whole() {
@@ -926,8 +1040,8 @@ async fn mongo_describe_takes_the_collection_name_whole() {
 ```
 
 (`far()` = `Instant::now() + Duration::from_secs(10)`; `pending()` =
-`std::future::pending::<()>()`; se `FakeDocs` não aceita uma coleção vazia em
-`describe_table`, usar a forma que o falso tem para "coleção existente sem documentos".)
+`std::future::pending::<()>()`. `FakeDocs::collection` com `vec![]` cria uma coleção que
+existe e está vazia.)
 
 Em `src/headless/access.rs`:
 
@@ -946,9 +1060,25 @@ fn mongo_is_always_read_only_and_needs_a_statement() {
 }
 ```
 
-Em `src/headless/error.rs`, `op_refused_gets_the_writes_later_hint`: `from_db(DbError::OpRefused
-{ .. })` tem `code == ReadOnly` e `hint == Some(MONGO_WRITES_LATER)`. O teste
-`connect_refuses_mongodb_before_anything_else` é apagado.
+Em `src/headless/error.rs`:
+
+```rust
+#[test]
+fn op_refused_gets_the_writes_later_hint() {
+    let e = CliError::from_db(DbError::OpRefused {
+        op: "db.c.insertOne".into(),
+        class: crate::db::mongo::barrier::OpClass::Write,
+        read_only: true,
+    });
+    assert_eq!(e.code, ErrorCode::ReadOnly);
+    assert_eq!(e.hint.as_deref(), Some(MONGO_WRITES_LATER));
+    assert!(e.log.is_empty());
+    // Other errors keep no hint.
+    assert_eq!(CliError::from_db(DbError::Timeout).hint, None);
+}
+```
+
+O teste `connect_refuses_mongodb_before_anything_else` é apagado.
 
 - [ ] **Step 2: Rodar e ver falhar**
 
@@ -965,7 +1095,7 @@ para cada faixa r de split_statements(script), i = índice:
     último = (i == n-1)
     roda session.execute(&script[r]) com o laço de hoje (interrupção, prazo, rx, exec),
         um cancel_handle por statement
-    não-último: guarda Log; no primeiro Columns/Rows larga rx (sem cancel)
+    não-último: canal de capacidade 1; guarda Log; no primeiro Columns/Rows larga rx (sem cancel)
     último: take() como hoje, com o limite e cancel_on_limit
     log total > LOG_LIMIT → corta e põe tr(Msg::MongoOutputCut) uma vez
     erro → posição (linha, coluna) se Query{position}, with_log(log), reset_context, devolve
@@ -999,8 +1129,12 @@ git commit -m "feat(headless): run read-only MongoDB scripts with their log"
 
 **Interfaces:**
 - Produces: `parse_url` aceita `mongodb://` e `mongodb+srv://` (decisão 12). A mensagem de
-  esquema desconhecido passa a "expected postgres://, postgresql://, mysql://, mariadb://,
-  mongodb://, mongodb+srv:// or sqlite:<path>".
+  URL sem `://` (`target.rs` ~151) passa a "expected postgres://, postgresql://, mysql://,
+  mariadb://, mongodb://, mongodb+srv:// or sqlite:<path>"; a de esquema desconhecido
+  ("unknown scheme '…'") fica como está.
+- Entre esta task e a 10, `tables`/`describe --url mongodb://` já funcionam pelo CLI com o
+  `[mongodb]` padrão (a guarda de `prepare` só olha conexões salvas); é inofensivo, só leitura,
+  e a Task 10 completa.
 
 - [ ] **Step 1: Escrever os testes que falham**
 
@@ -1014,7 +1148,7 @@ fn parses_mongodb_urls() {
     assert_eq!((host.as_str(), *port, user.as_str()), ("db.local", 27018, "ana"));
     assert_eq!(database.as_deref(), Some("loja"));
     assert_eq!(*password, PasswordMode::Ask);
-    assert_eq!(*tls, TlsMode::VerifyFull); // o que `uri::parse` dá para tls=true
+    assert_eq!(*tls, TlsMode::VerifyFull); // `uri::parse` maps tls=true to VerifyFull
     assert_eq!(mongo.as_ref().unwrap().auth_source.as_deref(), Some("admin"));
 
     let s = parse_url("mongodb+srv://cluster0.example.net/", false).unwrap();
@@ -1033,9 +1167,6 @@ fn mongodb_urls_refuse_a_password_and_several_hosts() {
     assert_eq!(e.message, "invalid --url: 3 hosts; give one host, or a mongodb+srv:// address");
 }
 ```
-
-(`TlsMode` esperado para `tls=true`: o que `mongo::uri::parse` já devolve; conferir no teste
-de `uri.rs` e usar o mesmo valor.)
 
 - [ ] **Step 2: Rodar e ver falhar**
 
@@ -1064,8 +1195,11 @@ git commit -m "feat(cli): --url accepts mongodb:// and mongodb+srv://"
 
 **Files:**
 - Modify: `src/cli/exec.rs` (`dispatch`, `prepare`, `Work::open`), `src/cli/render.rs`
-  (`query`, `error`, `export`), `src/cli/help.rs` (`COMMANDS`, `CONNECTION_OPTIONS`),
-  `tests/cli_flow.rs`, `docs/en/guides/cli.md`, `docs/pt-BR/guides/cli.md`, `CHANGELOG.md`
+  (`query`, `error`, `export`, o teste `query_json_keeps_column_order` da Task 4),
+  `src/cli/help.rs` (`COMMANDS`, `CONNECTION_OPTIONS`), `src/mcp/reply.rs` (`query(o, lang)`,
+  `err` com `log`, e as cinco chamadas `query(…, Dialect::…)` dos seus testes),
+  `src/mcp/server.rs` (a chamada `reply::query(o, …)` de `statement`), `tests/cli_flow.rs`,
+  `tests/cli.rs`, `docs/en/guides/cli.md`, `docs/pt-BR/guides/cli.md`, `CHANGELOG.md`
 
 **Interfaces:**
 - Consumes: `decide_in`, `split_name`, `QueryOutcome::log`, `CliError::log` (Task 8);
@@ -1145,7 +1279,10 @@ Em `tests/cli_flow.rs` (binário; nada conecta), no lugar de `cli_refuses_mongod
 #[test]
 fn cli_takes_mongodb_scripts_up_to_the_connection() {
     let h = Home::new();
-    // … acrescenta MONGO_TOML como hoje …
+    let path = h.config_dir().join("connections.toml");
+    let mut toml = std::fs::read_to_string(&path).unwrap();
+    toml.push_str(MONGO_TOML);
+    std::fs::write(&path, toml).unwrap();
     let o = h.run(&["query", "-c", "mongo", "// only a comment", "--format", "json"]);
     assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
     assert_eq!(json(&o)["error"]["message"], "Nothing to run: the script has no statement.");
@@ -1155,18 +1292,21 @@ fn cli_takes_mongodb_scripts_up_to_the_connection() {
     std::fs::write(h.config_dir().join("config.toml"), "[mongodb]\nsample_size = 0\n").unwrap();
     let o = h.run(&["query", "-c", "demo", "select 1 as one"]);
     assert!(!stderr(&o).contains("warning"), "{}", stderr(&o));
-    let o = h.run(&["query", "-c", "mongo", "db.c.find()", "--timeout", "1s"]);
+    // `--timeout` takes whole seconds (args.rs).
+    let o = h.run(&["query", "-c", "mongo", "db.c.find()", "--timeout", "1"]);
     assert!(stderr(&o).contains("databasetui: warning: ") && stderr(&o).contains("sample_size"), "{}", stderr(&o));
     assert!(!stderr(&o).contains("not supported"), "{}", stderr(&o));
 }
 ```
 
-Os testes de `help` (se houver snapshot do texto de ajuda) mudam com o texto novo.
+Em `tests/cli.rs`, `command_help_explains_options` ganha
+`assert!(text.contains("mongodb://"), "{text}")` sobre a saída de `query --help` (não há
+snapshot do texto de ajuda).
 
 - [ ] **Step 2: Rodar e ver falhar**
 
 Run: `cargo test --lib -- query_json_of_documents mongo_log_goes errors_carry_the_log`
-Expected: FAIL.
+Expected: FAIL. (`tests/cli_flow.rs` e `tests/cli.rs` falham também até o Step 3.)
 
 - [ ] **Step 3: Implementar e escrever a ajuda**
 
@@ -1177,12 +1317,16 @@ o database vem de `-d`.
 
 - [ ] **Step 4: Documentar no guia do CLI (en e pt-BR, mesmos títulos)**
 
-`docs/*/guides/cli.md`: em "Commands", o parágrafo de MongoDB (script, somente leitura,
-`--write` não muda nada, `describe` com `-d`); em "Connections and passwords", as URLs
-`mongodb://` e `mongodb+srv://`; em "Output formats", Extended JSON nos formatos JSON e onde
-vai o log; em "Errors and exit codes", a recusa de escrita (código 3) e o `log` no erro.
-Seção nova `## MongoDB` antes de "Using it from an AI agent" com um exemplo de script de três
-linhas e sua saída JSON.
+`docs/*/guides/cli.md`, sem seção nova: em "Commands", o parágrafo de MongoDB (`query` recebe
+um script mongosh, vários statements, resultado do último; `describe` com o nome inteiro da
+coleção e `-d`), com um exemplo de script de três linhas e sua saída JSON; em "Access
+rules", uma linha na tabela ou um parágrafo logo abaixo: em MongoDB toda chamada só lê,
+`--write` e `--allow-production` não mudam nada, e a escrita é recusada antes do servidor
+(código 3); em "Connections and passwords", as URLs `mongodb://` e `mongodb+srv://`; em
+"Output formats", Extended JSON nos formatos JSON e onde vai o log; em "Errors and exit
+codes", o `log` no erro; no bloco de exemplo sob "Databases" (o texto para o arquivo de
+instruções do agente), a frase "On MongoDB connections, `query` takes a mongosh-style script
+and only reads." e a equivalente em pt-BR.
 
 - [ ] **Step 5: Rodar tudo**
 
@@ -1197,7 +1341,7 @@ mongosh-style script (several statements; the last one's result; what `print` wr
 and `--url` accepts `mongodb://` and `mongodb+srv://`. `config.toml`'s `[mongodb]` applies."
 
 ```bash
-git add src/cli src/mcp/reply.rs src/mcp/server.rs tests/cli_flow.rs docs/en/guides/cli.md docs/pt-BR/guides/cli.md CHANGELOG.md
+git add src/cli src/mcp/reply.rs src/mcp/server.rs tests/cli_flow.rs tests/cli.rs docs/en/guides/cli.md docs/pt-BR/guides/cli.md CHANGELOG.md
 git commit -m "feat(cli): read-only MongoDB scripts"
 ```
 
@@ -1220,7 +1364,9 @@ git commit -m "feat(cli): read-only MongoDB scripts"
     `mcp::access::access(kind: DriverKind, production: bool, p: &Policy) -> &'static str`
     (`"read"` para Mongo).
   - `reply::query(o: QueryOutcome, lang: Language) -> Json`; `pub const MAX_LOG_BYTES: usize
-    = 16 * 1024`; `fit` corta o log primeiro (decisão 5), depois as linhas.
+    = 16 * 1024`; `query` **sempre** corta o log a `MAX_LOG_BYTES` (decisão 5) antes de chamar
+    `fit`, cuja saída cedo quando a resposta cabe em 64 KiB fica como está; só então `fit`
+    corta linhas.
   - `reply::connections` acrescenta `"language"` (`"sql"`/`"mongodb-shell"`) e usa o
     `access` novo; `reply::err` escreve `log` quando houver.
   - `Server::statement` usa `plan(&sql, Language::for_kind(kind), …)`; para Mongo, sempre
@@ -1250,6 +1396,13 @@ Textos exatos (`tools.rs`):
 - `TABLE` (de `describe_table`): "Table, or schema.table when schema is not given. On
   MongoDB, the whole collection name (dots included); the database goes in schema."
 - `execute`: a descrição ganha " On MongoDB connections it only reads, like query."
+- `query`: a descrição passa a "Run exactly one read-only SQL statement (SELECT, WITH, SHOW,
+  EXPLAIN, ...), or on a MongoDB connection a mongosh-style JavaScript script, and return its
+  columns and rows as JSON. The database itself enforces read-only: a statement that writes
+  is refused before it runs. Select only the columns you need." (spec §7.10: o agente sabe
+  pela ferramenta que Mongo recebe JavaScript do shell.)
+- `list_connections`: a descrição ganha, depois de `"write"` (what this server allows on
+  it)": ", and \"language\": \"sql\" or \"mongodb-shell\" (what query takes)".
 
 - [ ] **Step 1: Escrever os testes que falham**
 
@@ -1288,7 +1441,28 @@ fn mongo_replies_carry_log_and_language_and_cut_the_log_first() {
     assert_eq!(log.last().unwrap(), "… log cut at 16 KB for this reply");
     assert!(log.len() < 40);
     assert_eq!(v["row_count"], 3);
-    let c = mongo_connection(); // ConnectionConfig kind Mongodb, production true
+    // The literal of `connections_carry_access_and_no_password`, as MongoDB on production.
+    let c = ConnectionConfig {
+        id: "m1".into(),
+        name: "mongo".into(),
+        group: None,
+        transactions: TxDefault::Default,
+        ai_notice_accepted: false,
+        kind: DriverKind::Mongodb,
+        production: true,
+        params: ConnectionParams::Network {
+            host: "db".into(),
+            port: 27017,
+            user: String::new(),
+            database: Some("loja".into()),
+            password: PasswordMode::None,
+            tls: TlsMode::Prefer,
+            tls_ca: None,
+            ssh: None,
+            docker: None,
+            mongo: Some(MongoParams::default()),
+        },
+    };
     let l = connections(&[c], &Policy { write: true, allow_production: true, max_rows: 100 });
     assert_eq!(l["connections"][0]["language"], "mongodb-shell");
     assert_eq!(l["connections"][0]["access"], "read");
@@ -1297,8 +1471,9 @@ fn mongo_replies_carry_log_and_language_and_cut_the_log_first() {
 
 Em `src/mcp/server.rs`, módulo de testes novo, em processo (`#[tokio::test(flavor =
 "multi_thread")]`): `fn server(host: &str, write: bool) -> (tempfile::TempDir, Server)` monta
-`AppPaths::under(dir)`, escreve um `connections.toml` com a conexão `mongo` (`kind =
-"mongodb"`, `host = "<host>"`, `user = ""`, `password = "none"`, `database = "loja"`), e
+`AppPaths::under(dir)`, escreve um `connections.toml` com a conexão `mongo` (`id = "m1"`, `kind =
+"mongodb"`, `host = "<host>"`, `port = 27017` — `port` não tem padrão —, `user = ""`,
+`password = "none"`, `database = "loja"`), e
 `Server { policy, paths, only: vec![], groups: vec![], group_names: vec![], timeout:
 Duration::from_secs(5), sessions: Arc::new(Sessions::new(ConnectContext::headless(…),
 IDLE)) }`.
@@ -1309,7 +1484,8 @@ async fn mcp_mongo_script_on_the_cached_session_is_fresh_each_call() {
     let (_d, s) = server("fake://mcp-fresh", false);
     let call = |script: &str| Call::Query { conn: conn("mongo"), sql: script.into(), limit: 10 };
     let v = s.dispatch(call("var x = 1; use outro; print(db.getName())"), CancellationToken::new()).await.unwrap();
-    assert_eq!(v["log"], json!(["outro"]));
+    // `use` logs its own line; translated text, since the locale is process-wide in lib tests.
+    assert_eq!(v["log"], json!([trf(Msg::MongoSwitchedDb, &[("name", &"outro")]), "outro"]));
     let e = s.dispatch(call("x"), CancellationToken::new()).await.unwrap_err();
     assert!(e.message.contains("x is not defined"));
     let v = s.dispatch(call("db.c.find()"), CancellationToken::new()).await.unwrap();
@@ -1346,7 +1522,8 @@ async fn mcp_mongo_infinite_loop_times_out_and_the_next_call_works() {
 ```
 
 (`conn(name) -> Conn` com `database: None, group: None`. O campo `log` vem na raiz da
-resposta, como `rows`; o nome exato das chaves de `describe` é o de `render::describe`.)
+resposta, como `rows`; `describe` devolve o JSON de `render::describe`, cuja lista de campos é
+`columns`.)
 
 Em `tests/mcp_flow.rs` (binário; nada conecta), no lugar de
 `mcp_query_on_mongodb_is_rejected`:
@@ -1354,9 +1531,15 @@ Em `tests/mcp_flow.rs` (binário; nada conecta), no lugar de
 ```rust
 #[test]
 fn mcp_lists_mongodb_with_its_language_and_rejects_an_empty_script() {
-    // … Home + MONGO_TOML como hoje; Mcp::legacy(&h, &["--write"]) …
+    let h = Home::new();
+    let path = h.home().join("config").join("connections.toml");
+    let mut toml = std::fs::read_to_string(&path).unwrap();
+    toml.push_str(MONGO_TOML);
+    std::fs::write(&path, toml).unwrap();
+    let mut m = Mcp::legacy(&h, &["--write"]);
     let r = m.call("list_connections", json!({}));
-    let mongo = /* o item com name == "mongo" */;
+    let list = ok(&r)["connections"].as_array().unwrap().clone();
+    let mongo = list.iter().find(|c| c["name"] == "mongo").unwrap();
     assert_eq!(mongo["language"], "mongodb-shell");
     assert_eq!(mongo["access"], "read");
     let r = m.call("query", json!({"connection": "mongo", "script": "// nada"}));
@@ -1400,17 +1583,28 @@ git commit -m "feat(mcp): read-only MongoDB scripts"
 
 **Files:**
 - Create: `tests/common/mongo.rs`
-- Modify: `tests/common/mod.rs` (`pub mod mongo;` e a lista do doc), `tests/net_mongo.rs`
+- Modify: `tests/common/mod.rs` (`pub mod mongo;` e a lista do doc), `tests/common/net.rs`
+  (`MONGO_NO_AUTH` público), `tests/net_mongo.rs`
   (usa `common::mongo`), `tests/net_cli.rs`, `tests/net_mcp.rs`, `CONTRIBUTING.md`
 
 **Interfaces:**
 - Produces (`tests/common/mongo.rs`, movidos de `tests/net_mongo.rs` sem mudar o corpo):
   `pub const DB: &str = "dbtui"`, `pub fn client_options(t: &Target) -> ClientOptions`,
   `pub fn client(t: &Target) -> Client`, `pub struct Scratch` com `new` e `database`,
-  `pub async fn seed(t: &Target, name: &str, docs: Vec<Document>)`. `net_cli` e `net_mcp`
-  (testes `#[test]` síncronos que rodam o binário) semeiam e contam com
-  `tokio::runtime::Runtime::new().unwrap().block_on(...)`.
+  `pub async fn seed(t: &Target, db: &str, name: &str, docs: Vec<Document>)` — ganha o
+  parâmetro `db` (hoje fixa `DB`; as chamadas de `net_mongo` passam `DB`), para o teste do
+  nome com ponto num database próprio. `net_cli` e `net_mcp` (testes `#[test]` síncronos que
+  rodam o binário) semeiam e contam com `tokio::runtime::Runtime::new().unwrap().block_on(...)`.
 - `kind()` de `net_cli` e `net_mcp`: `DriverKind::Mongodb => "mongodb"`.
+- O TOML das conexões Mongo não serve no molde SQL de hoje (`saved()` em `net_cli`,
+  `Mcp::start` em `net_mcp` escrevem `user = "dbtui"`, `password = "keyring"`, sem
+  `[connection.mongo]`). `pub fn mongo_toml(id: &str, name: &str, t: &Target, production:
+  bool) -> String` em `tests/common/mongo.rs`, no molde de `common::net::config(t)`: para
+  `mongo60` (`common::net::MONGO_NO_AUTH`, que passa a `pub`), `user = ""` e `password = "none"`; para `mongo80`,
+  `user = "dbtui"`, `password = "keyring"` (a senha por `DATABASETUI_PASSWORD`, como os alvos
+  pg) e uma tabela `[connection.mongo]` com `auth_source = "admin"`; `database = "dbtui"`,
+  `port = t.port`, `tls = "disable"`. `saved()` e `Mcp::start` chamam `mongo_toml` quando
+  `t.kind == DriverKind::Mongodb`.
 
 - [ ] **Step 1: Mover os helpers**
 
@@ -1430,11 +1624,13 @@ Em `tests/net_cli.rs`, para cada alvo de `running(&MONGO)` (o `mongo80` com a se
   "db.<c>.insertOne({x: 1})"` → exit 3, `error.code == "read_only"`, `error.hint ==
   MONGO_WRITES_LATER`; depois, pelo `client`, `count_documents({}) == 0`.
 - `mongo_cli_url_tables_and_dotted_describe`: `--url mongodb://localhost:27060/<db>` (só
-  `mongo60`, sem autenticação): `tables` lista `a.b`; `describe a.b` lista `_id` e o campo
-  semeado.
+  `mongo60`, sem autenticação), com `<db>` um database próprio do teste (`seed(t, &db, "a.b",
+  …)`, apagado no fim pelo `Scratch`): `tables` lista `a.b`; `describe a.b` lista `_id` e o
+  campo semeado.
 
 Em `tests/net_mcp.rs`, para cada alvo:
-- `mongo_mcp_fresh_context_and_read_only`: `query {script: "var x = 1"}`, depois
+- `mongo_mcp_fresh_context_and_read_only` (servidor `Mcp::start(t, &["--write"])`, para a
+  ferramenta `execute` existir): `query {script: "var x = 1"}`, depois
   `query {script: "typeof x"}` → a única linha tem `"undefined"`; `execute {script:
   "db.<c>.deleteMany({})"}` → `read_only`, e a coleção continua com os documentos.
 
@@ -1464,9 +1660,10 @@ git commit -m "test: CLI and MCP against MongoDB 6.0 and 8.0"
   `site/public/media/mongodb.webm`, `site/public/media/mongodb.mp4`
 
 **Interfaces:**
-- `demos.sh`: `grep -q '^# needs: mongo' "${tapes[@]}" && services+=(mongo60)`; depois do
-  `up --wait`, se `mongo60` está em `services`, `docker compose exec -T mongo60 mongosh
-  --quiet shop <demos/seed/mongo.js`. O comentário do topo ganha a linha de `# needs: mongo`.
+- `demos.sh`: `grep -q '^# needs: mongo' "${tapes[@]}" && services+=(mongo60)`; o seed do
+  Postgres (`psql_dbtui <demos/seed/postgres.sql`, hoje rodado sempre que há serviço) passa a
+  rodar só quando `pg18` está em `services`; depois do `up --wait`, se `mongo60` está em
+  `services`, `docker compose exec -T mongo60 mongosh --quiet shop <demos/seed/mongo.js`. O comentário do topo ganha a linha de `# needs: mongo`.
   A limpeza não apaga o database (o `mongo60` que o script subiu desce inteiro; um que já
   rodava fica com `shop`, como o `pg18` fica com o seed).
 - `demos/seed/mongo.js`: `db.dropDatabase()` e então `customers` (6 documentos: `_id`
@@ -1489,9 +1686,11 @@ git commit -m "test: CLI and MCP against MongoDB 6.0 and 8.0"
 - [ ] **Step 1: Instalar as ferramentas no ambiente (fora do repositório)**
 
 ```bash
-go install github.com/charmbracelet/vhs@v0.12.2
+mkdir -p ~/.local/bin && export PATH="$HOME/.local/bin:$PATH"
+GOBIN="$HOME/.local/bin" go install github.com/charmbracelet/vhs@v0.12.2
 curl -fsSL -o ~/.local/bin/ttyd https://github.com/tsl0922/ttyd/releases/download/1.7.7/ttyd.x86_64 && chmod +x ~/.local/bin/ttyd
-# JetBrains Mono: o pacote fonts-jetbrains-mono, ou o zip da release em ~/.local/share/fonts + fc-cache
+# JetBrains Mono, Chrome, ffmpeg, Docker e a imagem mongo:6.0 já estão neste ambiente
+# (conferir com `fc-list | grep -i jetbrains` e `google-chrome --version`).
 ```
 
 Expected: `vhs --version` e `ttyd --version` respondem.
@@ -1503,12 +1702,16 @@ Expected: limpo.
 
 - [ ] **Step 3: Gravar**
 
-Run: `scripts/demos.sh mongodb`
+Run: `VHS_NO_SANDBOX=true scripts/demos.sh mongodb` (como root, o Chrome do VHS só abre sem
+sandbox)
 Expected: os quatro arquivos gerados; o GIF mostra cada passo do roteiro sem tela de erro
-(abrir e conferir quadro a quadro com `ffmpeg -i docs/media/mongodb.gif -vf fps=1
-/tmp/f%02d.png` no diretório temporário). Se o VHS não conseguir abrir o navegador, rodar
-`gh workflow run demos.yml --ref <branch> -f names=mongodb` depois do push, baixar o artefato
-(`gh run download`) e copiar os quatro arquivos.
+(conferir quadro a quadro com `ffmpeg -i docs/media/mongodb.gif -vf fps=1 <tmp>/f%02d.png`,
+num diretório temporário). Se a gravação local falhar, rodar `gh workflow run demos.yml
+--ref <branch> -f names=mongodb` depois do push (precisa de permissão de Actions), baixar o
+artefato (`gh run download`) e copiar os quatro arquivos. **Se os dois caminhos falharem**,
+a task termina sem os arquivos gerados: commita o tape, o seed, a conexão e o `demos.sh`
+(com a linha de `demos/README.md`), e registra "GIF do MongoDB adiado" para a Task 14 (que
+segue o ramo sem GIF, decisão 20).
 
 - [ ] **Step 4: Rodar tudo**
 
@@ -1520,6 +1723,8 @@ Expected: PASS.
 ```bash
 git add demos scripts/demos.sh docs/media/mongodb.gif docs/media/mongodb.png site/public/media/mongodb.webm site/public/media/mongodb.mp4
 git commit -m "docs(demos): MongoDB recording"
+# sem GIF: o mesmo add sem os quatro arquivos gerados, e a mensagem
+# "docs(demos): MongoDB tape and seed (recording deferred)"
 ```
 
 ### Task 14: documentação e verificação final
@@ -1530,7 +1735,8 @@ git commit -m "docs(demos): MongoDB recording"
   `docs/{en,pt-BR}/guides/connections.md`, `docs/{en,pt-BR}/reference/limitations.md`,
   `docs/ARCHITECTURE.md`, `CHANGELOG.md`, `site/astro.config.mjs` (barra lateral e
   `description`), `site/src/i18n.ts` (33, 46), `site/src/i18n/landing.ts` (33, 44, 102, 123,
-  130, 185), `site/src/data/features.ts` (370, 489, 495),
+  130, 185), `site/src/data/features.ts` (370; as linhas 489 e 495 ficam: falam do `EXPLAIN`,
+  que o MongoDB não tem nesta versão),
   `docs/superpowers/specs/2026-12-12-mongodb-design.md`,
   `docs/superpowers/plans/2026-12-12-mongodb-progresso.md`
 
@@ -1545,19 +1751,27 @@ Conteúdo:
   leitura, script e `log`, `script` como sinônimo, contexto novo por chamada, Extended JSON,
   `describe` com `-d`), `## Settings` (`[mongodb]`: `sample_size`, `memory_limit_mb`,
   `stack_limit_kb`, link para a referência de configuração), `## Limitations` (link para
-  `reference/limitations.md#mongodb`). O GIF no topo.
-- **README** (en e pt-BR): a linha 12 inclui MongoDB entre os bancos; parágrafo curto e o GIF
-  `docs/media/mongodb.gif` numa seção `## MongoDB` depois da seção do MCP; o guia na lista de
-  "Documentation/Guides".
+  `reference/limitations.md#mongodb`). O GIF no topo, **só se a Task 13 gerou
+  `docs/media/mongodb.gif`** (`tests/docs_links.rs::relative_links_resolve` falha com link
+  para imagem ausente).
+- **README** (en e pt-BR): a linha 12 inclui MongoDB entre os bancos; parágrafo curto numa
+  seção `## MongoDB` depois da seção do MCP, com o GIF `docs/media/mongodb.gif` só se ele
+  existe; o guia na lista de "Documentation/Guides".
+- **Sem GIF** (a Task 13 registrou "adiado"): o guia e o README não têm imagem; "Deixado para
+  as próximas etapas" deste plano e o progresso ganham "GIF do MongoDB: gravar com
+  `scripts/demos.sh mongodb` (o tape e o seed já estão) e pôr no guia e no README"; nenhum
+  texto cita `docs/media/mongodb.gif`.
 - `overview.md`: MongoDB entre os bancos. `guides/connections.md` linha 21: troca "preview:
   reads only; its guide comes in a future version" por "reads only for now; see the MongoDB
   guide" (e o equivalente pt-BR) com link. `reference/limitations.md`, seção `## MongoDB`:
   troca "the command line and MCP modes do not open MongoDB connections yet" por "the command
   line and MCP modes only read" e acrescenta: um script devolve só o último resultado; nome de
-  coleção com ponto em `describe` é inteiro; o log da resposta MCP para em 16 KB.
+  coleção com ponto em `describe` é inteiro; as coleções `system.*` não aparecem nas
+  listagens nem no `describe`; o log da resposta MCP para em 16 KB.
 - **Site**: `guides/mongodb` na barra lateral (depois de `guides/connections`), a
   `description` e os textos que contam os bancos passam a cinco (`'4'` → `'5'` em
-  `landing.ts:102` e a lista ao lado).
+  `landing.ts:102` e `landing.ts:185`, com a lista ao lado incluindo MongoDB); em
+  `features.ts:370` o título da funcionalidade de conexões inclui MongoDB.
 - `docs/ARCHITECTURE.md`: seção "MongoDB (stage 2c)" depois da da 2b: o caminho
   `decide_in` → `execute_on` → `run_script` (divisão, um `execute` por statement, cursores do
   meio largados, log somado e cortado, `reset_context` no começo e no fim), por que a sessão em
@@ -1567,7 +1781,9 @@ Conteúdo:
 - `CHANGELOG.md` `[Unreleased]`: o item de MongoDB da 2a/2b ganha "A guide in English and
   Portuguese."; conferir que os itens das Tasks 3, 5, 10 e 11 estão lá.
 - Spec: "Status" ganha "etapa 2c implementada (data)"; notas "Emenda 2c, 2026-12-20" em §7.10
-  (decisões 3, 4, 5, 6, 7, 9 deste plano) e §7.6 (decisão 14: só os formatos JSON); §13 ganha
+  (decisões 3, 4, 5, 6, 7, 9 deste plano), em §7.6 (decisão 14: só os formatos JSON) e na
+  decisão 32 de §12 (o `serde_json` passa a ter `preserve_order`, decisão 15 deste plano; o
+  escritor de Extended JSON do app continua, e a ordem deixa de depender dele); §13 ganha
   "Resolvido no plano da etapa 2c".
 - Progresso: seção "Etapa 2c" com o que foi feito e o que fica (abaixo).
 
@@ -1605,7 +1821,9 @@ git commit -m "docs(mongo): MongoDB guide, README and stage 2c notes"
   e a dica `MONGO_WRITES_LATER` some; `access` do Mongo segue a política.
 - 4: IA sobre conexões Mongo (o agente usa o mesmo `run_script`).
 - Sem etapa: resultados intermediários de um script (hoje só o último); chave de documento com
-  ponto (`"a.b"`) continua uma limitação documentada.
+  ponto (`"a.b"`) continua uma limitação documentada; `describe` de coleções `system.*`.
+- Condicional: se a Task 13 não conseguir gravar, o GIF do MongoDB (decisão 20) fica aqui,
+  com o tape e o seed prontos.
 
 ## Revisão do plano
 
@@ -1638,7 +1856,91 @@ git commit -m "docs(mongo): MongoDB guide, README and stage 2c notes"
   `headless::mongo_settings` (6 → 10, 11), `Session::reset_context` (7 → 8),
   `decide_in`/`split_name`/`QueryOutcome::log`/`CliError::log`/`MONGO_WRITES_LATER` (8 → 10,
   11, 12), `render::query(.., lang)` e `reply::query(o, lang)` (10 → 11),
-  `common::mongo` (12).
+  `FakeDocsServer::batches` (1 → 8), `common::mongo::{seed(t, db, name, docs), mongo_toml}`
+  (12).
 - **Review Focus:** cada linha tem teste na task dona (8; 8 e 12; 8 e 11; 5 e 10; 8).
 - **Proporção:** os blocos de código são testes; as implementações ficam em assinaturas e
   regras, com o algoritmo de `run_script` em texto (o único que a assinatura não decide).
+
+## Revisão independente do plano
+
+Uma revisão independente do plano (commit `aba5d65`) deu "pronto, com correções": 1 crítico,
+13 importantes, 12 menores. Cada achado foi conferido contra o código em `5c51c96` antes da
+mudança; todos se confirmaram. Onde a revisão deixava escolha, valeu a decisão do controlador
+(anotada abaixo).
+
+Crítico:
+
+1. **A recusa da barreira não é capturável** (spec, decisão 31; `engine/mod.rs` doc do módulo
+   e o teste que confere que o `catch` nunca roda). O plano esperava que
+   `try { insertOne } catch { print('caught') }` terminasse bem. Corrigido: em
+   `mongo_writes_are_refused_by_every_route` essa chamada termina em `read_only`, com a dica
+   `MONGO_WRITES_LATER`, log vazio e nenhuma operação sobre `loja.c`; Review Focus 2 reescrito.
+
+Importantes:
+
+1. **`use outro` também escreve no log** (`Msg::MongoSwitchedDb`): o log esperado do teste do
+   MCP é `[trf(MongoSwitchedDb, outro), "outro"]`.
+2. **Texto traduzido comparado como literal inglês** é instável nos testes da biblioteca (o
+   locale é do processo, e `mongo_tables_have_fields_and_indexes` chama
+   `i18n::init(PtBr)`): `mongo_script_log_is_capped` compara com `tr(Msg::MongoOutputCut)` e o
+   teste do MCP com `trf(Msg::MongoSwitchedDb, …)`.
+3. **`fake://run-fresh` nunca era registrado:** o teste registra o `FakeDocs`.
+4. **`close loja.a` não prova nada** (o falso grava `close` em todo drop, lido ou não). A
+   Task 1 ganha `FakeDocsServer::batches(ns)`, contador à parte, nunca em `ops()` (decisão do
+   controlador); a decisão 3 fixa capacidade 1 no canal dos statements antes do último; o
+   teste exige menos de 10 lotes (ler tudo são 50). Não "no máximo um": o motor pode espiar um
+   documento e um lote pode estar em voo quando o receptor some.
+5. **Task 7 usava helpers inexistentes:** os testes usam os reais (`open`, `target`, `run` que
+   devolve `(Vec<SinkMsg>, Result<…>)`), o `home` de `config(host)` é `"test"`, `lose_engine`
+   é chamado no `MongoSession` concreto antes de virar `Box<dyn Session>`, e o teste do
+   `Tunneled` usa uma sessão Mongo falsa com `paths_only_lease`.
+6. **`--timeout 1s` é inválido** (o argumento é um inteiro de segundos): `--timeout 1`.
+7. **`fit` sai cedo quando a resposta cabe em 64 KiB**, então o log de 40 KB não seria cortado.
+   Decisão 5 e Task 11: o log é sempre cortado a `MAX_LOG_BYTES` antes da conferência dos
+   64 KiB (decisão do controlador).
+8. **`port` não tem padrão** no `connections.toml`: o servidor de teste do MCP escreve
+   `port = 27017`.
+9. **Spec §7.10 pede que a ferramenta diga que Mongo recebe JavaScript do shell:** textos
+   novos para `query` e `list_connections` (`language`), no `tools_snapshot`.
+10. **O TOML das conexões de integração era o do SQL:** `mongo_toml` em `tests/common/mongo.rs`
+    (`mongo60` sem usuário; `mongo80` com `auth_source = "admin"`), `Mcp::start(t,
+    &["--write"])` para `execute`, e `seed` ganha o parâmetro `db`.
+11. **Gravação do GIF:** o seed do Postgres só com `pg18`, `GOBIN=~/.local/bin` para o `vhs`
+    ficar no `PATH`, `VHS_NO_SANDBOX=true` como root (as três, decisão do controlador).
+12. **"A Task 14 não depende do GIF" era falso** (`relative_links_resolve` confere imagens). A
+    Task 13 precisa gerar o GIF antes da 14; se local e workflow falharem, a 14 deixa o GIF fora
+    do guia e do README e o plano o registra como adiado (decisão 20, Tasks 13 e 14, "Deixado").
+13. **`Regex` do bson 3.1 tem campos `CString`:** `.try_into().unwrap()`, como em
+    `result_text.rs`.
+
+Menores:
+
+1. `describe_json` é a saída de texto e não muda; o helper é `describe_fixture()`; o filtro de
+   teste é `mongo_tables_have_fields_and_indexes`; só o snapshot pt-BR da árvore muda.
+2. O único snapshot em JSON é `tools_snapshot`; o `Cargo.lock` também lista `foldhash` (já
+   presente) em `serde_json`.
+3. `distinct` também chama `check_filter`: entra na Task 1 e no teste.
+4. As gerações novas de `rerunning_a_class_works` vão de 9 a 13.
+5. A mensagem que muda na Task 9 é a da URL sem `://`, não a de esquema desconhecido.
+6. Coleções `system.*` ficam fora das listagens: o exemplo `system.profile` saiu da decisão 9 e
+   a limitação entrou na documentação.
+7. "Emenda 2c" na decisão 32 do spec (Task 14, decisão 15); `features.ts:489/495` não mudam
+   (falam de `EXPLAIN`, que o Mongo não tem); `landing.ts:185` também passa a cinco.
+8. A conexão `mongo` da casa das demos muda as outras demos na próxima gravação: aceito e
+   anotado na decisão 20 (decisão do controlador).
+9. Literais de `ExportOptions` nos testes de `export/mod.rs` listados; o teste de cópia seleciona
+   duas linhas e duas colunas (uma célula só copia o `full_text`) e virou
+   `mongo_copy_as_json_lines_is_extended_json` em `tests/mongo_flow.rs`, com as teclas e o
+   texto exatos.
+10. A Task 10 lista `src/mcp/{reply,server}.rs` e as cinco chamadas de `query` dos testes de
+    `reply.rs`.
+11. Entre as Tasks 9 e 10, `tables`/`describe --url mongodb://` já rodam sem a guarda e com o
+    `[mongodb]` padrão: inofensivo, só leitura; anotado na Task 9.
+12. O texto do MongoDB no `cli.md` entra em "Access rules" e no bloco "Databases", não numa
+    seção nova (decisão do controlador).
+
+Testes que estavam em prosa e ficaram concretos: os da Task 7 (item 5), o
+`op_refused_gets_the_writes_later_hint` de `error.rs`, a cópia em JSON Lines (menor 9), os
+blocos de `cli_flow`/`mcp_flow` que diziam "como hoje", e o `TlsMode` da Task 9
+(`VerifyFull`, o que `uri::parse` dá para `tls=true`).
