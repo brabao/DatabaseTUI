@@ -1,14 +1,15 @@
 //! The embedded JavaScript engine of MongoDB connections (QuickJS-ng through `rquickjs`).
 //!
-//! **Thread.** Each session that runs a statement owns one [`Engine`]: an OS thread with an
-//! 8 MiB stack that owns the QuickJS runtime and context (neither is `Send`) and takes
-//! requests over a channel. The context persists across statements, so variables a
-//! statement defines are there for the next one. Before the evaluation, a top-level
-//! `const`/`let` becomes a `var` of the same length and a top-level `class X` becomes
-//! `var X = class X` ([`rewrite_declarations`], which maps error positions back to the
-//! text typed), or running the same statement twice would fail with "redeclaration".
-//! Backend calls (from the shell API) run on the session's tokio runtime with
-//! `Handle::block_on` from this thread.
+//! **Thread.** Each session that runs a statement owns one [`Engine`]: an OS thread whose
+//! stack is the configured JavaScript stack limit plus 7 MiB (8 MiB at the default), that
+//! owns the QuickJS runtime and context (neither is `Send`) and takes requests over a
+//! channel. The context persists across statements, so variables a statement defines are
+//! there for the next one. Before the evaluation, a top-level `const`/`let` becomes a `var`
+//! of the same length and a top-level `class X` becomes `var X = class X`
+//! ([`rewrite_declarations`], which maps error positions back to the text typed), or
+//! running the same statement twice would fail with "redeclaration". Backend calls (from
+//! the shell API) run on the session's tokio runtime with `Handle::block_on` from this
+//! thread.
 //!
 //! **Sandbox.** The context has the standard intrinsics only: no `quickjs-libc` (no `std`,
 //! `os`, `scriptArgs`), no module loader (`import()` rejects), no timers, no network. The
@@ -249,7 +250,8 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Starts the engine thread (its stack is the configured stack limit plus 7 MiB) with a fresh runtime and context.
+    /// Starts the engine thread (its stack is the configured stack limit plus 7 MiB) with a
+    /// fresh runtime and context.
     pub fn start(cfg: EngineConfig) -> Result<Engine, DbError> {
         let interrupter = cfg.interrupter.clone();
         let thread_stack = cfg.limits.stack + THREAD_STACK_EXTRA;

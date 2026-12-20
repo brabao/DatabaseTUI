@@ -791,20 +791,21 @@ the rest is `db::mongo`.
 
 - **One engine thread per session.** `db::mongo::engine::Engine` is an OS thread whose
   stack is the configured JavaScript stack plus 7 MiB. It owns the QuickJS-ng runtime and
-  context (`rquickjs`; neither is `Send`) and takes requests over a channel, so `Session: Send` asks nothing of the engine. It starts
-  with the session's first `execute`: a metadata session never has one. The context lives
-  with the tab, so a variable a statement defines is there for the next one (top-level
-  `const`/`let` become `var` of the same length, and a top-level `class X` becomes
-  `var X = class X` (error positions mapped back), or running the same statement again
-  would fail with "redeclaration"). The shell API is synchronous like the official shell:
-  its host functions run backend calls on the session's tokio runtime with
-  `Handle::block_on`, which is allowed because the engine thread is not a runtime worker.
-  Limits: by default 256 MiB of heap and 1 MiB of QuickJS stack, set in `[mongodb]`
-  (`memory_limit_mb`, `stack_limit_kb`); the conversions between JavaScript
-  and BSON stop at 100 levels of nesting and 16 MiB, and look at the interrupter every 1024
-  values, so a cyclic or huge value is an error of the statement, never a stack overflow
-  of the app. Dropping the engine interrupts every generation and closes the channel
-  without joining the thread, which would block a tokio worker.
+  context (`rquickjs`; neither is `Send`) and takes requests over a channel, so
+  `Session: Send` asks nothing of the engine. It starts with the session's first
+  `execute`: a metadata session never has one. The context lives with the tab, so a
+  variable a statement defines is there for the next one (top-level `const`/`let` become
+  `var` of the same length, and a top-level `class X` becomes `var X = class X` (error
+  positions mapped back), or running the same statement again would fail with
+  "redeclaration"). The shell API is synchronous like the official shell: its host
+  functions run backend calls on the session's tokio runtime with `Handle::block_on`,
+  which is allowed because the engine thread is not a runtime worker. Limits: by default
+  256 MiB of heap and 1 MiB of QuickJS stack, set in `[mongodb]` (`memory_limit_mb`,
+  `stack_limit_kb`); the conversions between JavaScript and BSON stop at 100 levels of
+  nesting and 16 MiB, and look at the interrupter every 1024 values, so a cyclic or huge
+  value is an error of the statement, never a stack overflow of the app. Dropping the
+  engine interrupts every generation and closes the channel without joining the thread,
+  which would block a tokio worker.
 - **Prelude and barrier.** `engine/prelude.js` builds `db`, collections and cursors
   (`Proxy`s that answer an unknown method with the list of the real ones) and the BSON
   constructors over one frozen host object, `__dbtui`, of plain Rust functions. User code can
