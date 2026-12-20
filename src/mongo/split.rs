@@ -204,8 +204,9 @@ impl Rewritten {
 ///
 /// Only the first significant token counts. A `const` or `let` becomes a `var` of the same
 /// length (`let` only when a binding follows: an identifier, `[` or `{`; `let = 1` is plain
-/// JavaScript). A `class X` becomes `var X = class X`, and, when anything significant
-/// follows the `}` that closes the class body, a `;` goes right after that `}`
+/// JavaScript; `of`, `async` and `await` count as identifiers). A `class X` becomes
+/// `var X = class X`, and, when anything significant other than a `;` follows the `}` that
+/// closes the class body, a `;` goes right after that `}`
 /// (`class A {} A.x = 1` is one valid line, `var A = class A {} A.x = 1` is not). The body
 /// is the first `{` outside every `()`, `[]` and `{}` after the name, so an `extends`
 /// expression stays out of it. Anonymous classes are left alone. Error positions go back to
@@ -222,7 +223,7 @@ pub fn rewrite_declarations(stmt: &str) -> Rewritten {
         "const" => "var  ",
         "let" => {
             let binds = sig.next().is_some_and(|n| {
-                n.kind == TokenKind::Identifier || matches!(&stmt[n.start..n.end], "[" | "{")
+                is_binding_name(stmt, n) || matches!(&stmt[n.start..n.end], "[" | "{")
             });
             if !binds {
                 return Rewritten::unchanged(stmt);
@@ -244,10 +245,18 @@ pub fn rewrite_declarations(stmt: &str) -> Rewritten {
     }
 }
 
+/// Whether `t` can name a binding: an identifier, or one of the words the lexer reads as
+/// keywords that JavaScript still lets name one (`of`, `async`, `await`).
+fn is_binding_name(stmt: &str, t: &Token) -> bool {
+    t.kind == TokenKind::Identifier
+        || (t.kind == TokenKind::Keyword
+            && matches!(&stmt[t.start..t.end], "of" | "async" | "await"))
+}
+
 /// `class X …` starting at byte `at` of `stmt`, with `sig` the significant tokens after
 /// `class`, as `var X = class X …` (see [`rewrite_declarations`]).
 fn rewrite_class<'t>(stmt: &str, at: usize, mut sig: impl Iterator<Item = &'t Token>) -> Rewritten {
-    let Some(name) = sig.next().filter(|n| n.kind == TokenKind::Identifier) else {
+    let Some(name) = sig.next().filter(|n| is_binding_name(stmt, n)) else {
         return Rewritten::unchanged(stmt);
     };
     let prefix = format!("var {} = ", &stmt[name.start..name.end]);
@@ -277,7 +286,7 @@ fn rewrite_class<'t>(stmt: &str, at: usize, mut sig: impl Iterator<Item = &'t To
         }
     }
     let mut src = format!("{}{prefix}{}", &stmt[..at], &stmt[at..]);
-    if let (Some(end), Some(_)) = (close, sig.next()) {
+    if let (Some(end), Some(_)) = (close, sig.next().filter(|n| n.kind != TokenKind::Semicolon)) {
         src.insert(end + prefix.len(), ';');
         inserted.push((end, 1));
     }
@@ -462,6 +471,19 @@ mod tests {
             "var A = class A { m() {",
             "no pair: no `;`"
         );
+        let s = rewrite_declarations("class A {}; A.x = 1");
+        assert_eq!(s.src, "var A = class A {}; A.x = 1", "a `;` already there");
+        assert_eq!(s.inserted, [(0, "var A = ".len())]);
+    }
+
+    #[test]
+    fn names_lexed_as_keywords_are_declared_too() {
+        for name in ["of", "async", "await"] {
+            let class = rewrite_declarations(&format!("class {name} {{}}"));
+            assert_eq!(class.src, format!("var {name} = class {name} {{}}"));
+            let r = rewrite_declarations(&format!("let {name} = 1"));
+            assert_eq!(r.src, format!("var {name} = 1"));
+        }
     }
 
     #[test]
