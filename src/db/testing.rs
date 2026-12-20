@@ -1254,6 +1254,9 @@ struct DocsLog {
     comments: Vec<String>,
     killed: Vec<String>,
     cursors: Vec<CursorRequest>,
+    /// Batches with at least one document served, per namespace (`db.coll`); kept apart
+    /// from `ops` because tests assert its exact lists.
+    batches: HashMap<String, usize>,
 }
 
 struct DocsState {
@@ -1311,6 +1314,12 @@ impl FakeDocsServer {
         lock(&self.0.log).cursors.clone()
     }
 
+    /// How many times `next_batch` of a cursor over `ns` (`db.coll`) returned at least one
+    /// document.
+    pub fn batches(&self, ns: &str) -> usize {
+        lock(&self.0.log).batches.get(ns).copied().unwrap_or(0)
+    }
+
     /// The comments `kill_ops` was asked to kill, in order.
     pub fn killed(&self) -> Vec<String> {
         lock(&self.0.log).killed.clone()
@@ -1356,13 +1365,13 @@ fn as_f64(b: &Bson) -> Option<f64> {
 }
 
 /// Refuses what the fake cannot answer: only equality on first-level keys without `.` or
-/// `$`, against values that are not `null` nor an operator document.
+/// `$`, against values that are not `null`, a regex, an array nor an operator document.
 fn check_filter(filter: &Document) -> Result<(), DbError> {
     let supported = filter.iter().all(|(k, v)| {
         !k.contains('.')
             && !k.starts_with('$')
             && match v {
-                Bson::Null => false,
+                Bson::Null | Bson::RegularExpression(_) | Bson::Array(_) => false,
                 Bson::Document(d) => d.keys().next().is_none_or(|first| !first.starts_with('$')),
                 _ => true,
             }
@@ -1372,6 +1381,27 @@ fn check_filter(filter: &Document) -> Result<(), DbError> {
     } else {
         Err(fake_query("fake: unsupported filter"))
     }
+}
+
+/// Refuses a filter key whose field is an array in any of `docs`: the server matches
+/// equality against array elements, which the fake does not model.
+fn check_array_equality(filter: &Document, docs: &[Document]) -> Result<(), DbError> {
+    let on_array = docs.iter().any(|d| {
+        filter
+            .keys()
+            .any(|k| matches!(d.get(k), Some(Bson::Array(_))))
+    });
+    if on_array {
+        Err(fake_query("fake: unsupported filter"))
+    } else {
+        Ok(())
+    }
+}
+
+/// The whole strict filter check, for the documents the filter is about to run over.
+fn check_filter_over(filter: &Document, docs: &[Document]) -> Result<(), DbError> {
+    check_filter(filter)?;
+    check_array_equality(filter, docs)
 }
 
 /// Refuses projections other than first-level keys without `.` or `$` set to a number or
@@ -1451,7 +1481,7 @@ fn project(doc: Document, projection: &Document) -> Document {
 }
 
 fn run_find(mut docs: Vec<Document>, spec: &FindSpec) -> Result<Vec<Document>, DbError> {
-    check_filter(&spec.filter)?;
+    check_filter_over(&spec.filter, &docs)?;
     if let Some(p) = &spec.projection {
         check_projection(p)?;
     }
@@ -1488,7 +1518,7 @@ fn run_pipeline(
         let mut it = stage.iter();
         match (it.next(), it.next()) {
             (Some((name, Bson::Document(f))), None) if name == "$match" => {
-                check_filter(f)?;
+                check_filter_over(f, &docs)?;
                 docs.retain(|d| matches_filter(d, f));
             }
             (Some((name, n)), None) if name == "$limit" => {
@@ -1637,9 +1667,10 @@ impl MongoBackend for FakeDocsBackend {
     ) -> Result<Vec<Bson>, DbError> {
         self.0.record(format!("distinct {db}.{coll}"), comment);
         self.0.maybe_hold().await;
-        check_filter(&filter)?;
+        let docs = self.0.docs_of(db, coll);
+        check_filter_over(&filter, &docs)?;
         let mut out: Vec<Bson> = Vec::new();
-        for d in self.0.docs_of(db, coll) {
+        for d in docs {
             if !matches_filter(&d, &filter) {
                 continue;
             }
@@ -1728,7 +1759,14 @@ impl FakeDocStream {
 impl DocStream for FakeDocStream {
     async fn next_batch(&mut self, max: usize) -> Result<Vec<Document>, DbError> {
         self.state.maybe_hold().await;
-        Ok(self.docs.by_ref().take(max).collect())
+        let batch: Vec<Document> = self.docs.by_ref().take(max).collect();
+        if !batch.is_empty() {
+            *lock(&self.state.log)
+                .batches
+                .entry(self.ns.clone())
+                .or_default() += 1;
+        }
+        Ok(batch)
     }
 }
 
@@ -1962,6 +2000,62 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn fake_docs_refuses_equality_on_an_array_field() {
+        register_fake_docs(FakeDocs::new("fake://docs-array").collection(
+            "loja",
+            "p",
+            vec![
+                doc! {"_id": 1, "tags": ["x", "y"]},
+                doc! {"_id": 2, "tags": "x"},
+            ],
+        ));
+        let b = fake_docs_backend("fake://docs-array").unwrap();
+        let err = b
+            .count_documents("loja", "p", doc! {"tags": "x"}, None, None, "c")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("fake: unsupported filter"),
+            "{err}"
+        );
+        // A field that is never an array still filters.
+        assert_eq!(
+            b.count_documents("loja", "p", doc! {"_id": 2}, None, None, "c")
+                .await
+                .unwrap(),
+            1
+        );
+        let err = b
+            .distinct("loja", "p", "_id", doc! {"tags": "x"}, "c")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("fake: unsupported filter"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fake_docs_counts_batches_per_namespace() {
+        let docs: Vec<Document> = (0..250).map(|i| doc! {"_id": i}).collect();
+        let srv =
+            register_fake_docs(FakeDocs::new("fake://docs-batches").collection("loja", "p", docs));
+        let b = fake_docs_backend("fake://docs-batches").unwrap();
+        let req = CursorRequest::Find {
+            db: "loja".into(),
+            coll: "p".into(),
+            spec: FindSpec::default(),
+        };
+        let mut stream = b.open_cursor(&req, "c").await.unwrap();
+        assert_eq!(stream.next_batch(100).await.unwrap().len(), 100);
+        assert_eq!(stream.next_batch(100).await.unwrap().len(), 100);
+        assert_eq!(srv.batches("loja.p"), 2);
+        assert_eq!(srv.batches("loja.q"), 0);
+        drop(stream);
+        assert_eq!(srv.ops(), ["find loja.p", "close loja.p"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn fake_docs_refuses_what_it_cannot_answer() {
         register_fake_docs(FakeDocs::new("fake://docs-strict").collection(
             "loja",
@@ -1974,6 +2068,11 @@ mod tests {
             doc! {"$or": [{"a": 1}]},
             doc! {"a.b": 1},
             doc! {"a": null},
+            doc! {"a": Bson::RegularExpression(bson::Regex {
+                pattern: "^x".try_into().unwrap(),
+                options: "".try_into().unwrap(),
+            })},
+            doc! {"a": [1, 2]},
         ] {
             let spec = FindSpec {
                 filter: filter.clone(),
