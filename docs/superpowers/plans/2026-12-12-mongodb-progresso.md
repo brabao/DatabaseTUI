@@ -386,7 +386,7 @@ antes da execução, correções em `a1e94f5`, seção "Revisão independente do
 | 5. limpar arquivos de CA antigos | concluída, revisão limpa | `a54e016` |
 | 6. `class` no nível zero roda de novo | concluída, revisão limpa | `8cc8b37` |
 | 7. `[mongodb]` no `config.toml` | concluída, revisão limpa | `cd333b1` |
-| 8. inferir campos de uma amostra | pendente | — |
+| 8. inferir campos de uma amostra | concluída, revisão limpa | `c4aba02` |
 | 9. índices com TTL e parcial | pendente | — |
 | 10. `describe_table` e `schema_columns` | pendente | — |
 | 11. campos e índices na árvore | pendente | — |
@@ -410,7 +410,8 @@ Decisões de execução da 2b:
   mudanças não muda.
 - Itens menores das revisões ficam para a triagem do fim da etapa. Prioritários: o servidor
   falso trata regex e arrays no filtro como igualdade (Task 3); `class A extends class {} {}`
-  deixou de rodar (Task 6, raro); `select_tree_row` duplicado entre dois testes (merge).
+  deixou de rodar (Task 6, raro); `select_tree_row` duplicado entre dois testes (merge); uma
+  chave com ponto (`"a.b"`) e o caminho `a` → `b` dão o mesmo nome de coluna (Task 8).
 
 ## Fork do driver
 
