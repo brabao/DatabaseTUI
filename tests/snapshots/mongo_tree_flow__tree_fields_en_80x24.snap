@@ -1,0 +1,28 @@
+---
+source: tests/mongo_tree_flow.rs
+expression: screen
+---
+╭ Files ───────────────╮ 📄  console-1                                           
+│  📄  a.sql            │╭──────────────────────────────────────────────────────╮
+│                      ││1                                                     │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+│                      ││                                                      │
+╰──────────────────────╯│                                                      │
+╭ Databases ───────────╮│                                                      │
+│▾ 🍃  mongo            ││                                                      │
+│  ▾ 📂  loja           ││                                                      │
+│    ▾ pedidos         ││                                                      │
+│      ▾ fields        │╰──────────────────────────────────────────────────────╯
+│          🔑  _id  int │╭────────────────────────────────────────────── Result ╮
+│          cliente  obj││No result yet. Press F5 to run.                       │
+│          cliente.nome││                                                      │
+│          itens  array││                                                      │
+│          itens[].sku ││                                                      │
+│      ▾ indexes       ││                                                      │
+│          _id_ (_id) u││                                                      │
+│          cliente.nome││                                                      │
+╰──────────────────────╯╰──────────────────────────────────────────────────────╯
+ F12 / ? Help   Ctrl+Q Quit   F5 / Ctrl+Enter Run statement   F6 Choose connect…

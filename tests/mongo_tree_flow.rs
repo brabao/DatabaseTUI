@@ -19,7 +19,25 @@ const SAVED: &str = "[[connection]]\nid = \"m1\"\nname = \"mongo\"\nkind = \"mon
 fn screen_until(t: &mut TestApp, text: &str) {
     let deadline = Instant::now() + TIMEOUT;
     while !t.screen().contains(text) {
-        assert!(Instant::now() < deadline, "timed out waiting for {text:?}");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {text:?}:\n{}",
+            t.screen()
+        );
+        t.pump_for(Duration::from_millis(20));
+    }
+}
+
+/// Feeds events until the Databases panel has a row labelled `label` (the
+/// whole label: the panel cuts long ones on screen).
+fn row_until(t: &mut TestApp, label: &str) {
+    let deadline = Instant::now() + TIMEOUT;
+    while !t.app.db_tree_rows().iter().any(|r| r.label == label) {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for row {label:?}:\n{}",
+            t.screen()
+        );
         t.pump_for(Duration::from_millis(20));
     }
 }
@@ -160,4 +178,106 @@ fn n_opens_a_mongo_console_on_the_selected_database() {
     assert_eq!(tab.title, "console-5");
     assert_eq!(tab.connection_id.as_deref(), Some("m1"));
     assert_eq!(tab.database.as_deref(), Some("loja"));
+}
+
+const FIELDS: &str = "[[connection]]\nid = \"m1\"\nname = \"mongo\"\nkind = \"mongodb\"\n\
+    host = \"fake://mongo_tree_fields\"\nport = 27017\nuser = \"\"\npassword = \"none\"\n";
+
+/// A collection expanded: its sampled fields and its indexes, without the
+/// keys folder of the SQL engines; `n` on a field opens a console in the
+/// collection's database.
+#[test]
+fn mongo_tree_fields_snapshot() {
+    const CHILD: &str = "MONGO_TREE_FIELDS_EN";
+    let english = english_run(CHILD);
+    register_fake_docs(
+        FakeDocs::new("fake://mongo_tree_fields")
+            .collection(
+                "loja",
+                "pedidos",
+                vec![
+                    bson::doc! {"_id": 1, "cliente": {"nome": "Ana"}, "itens": [{"sku": "a"}]},
+                    bson::doc! {"_id": 2, "cliente": {"nome": "Bia"}, "itens": []},
+                ],
+            )
+            .indexes(
+                "loja",
+                "pedidos",
+                vec![
+                    bson::doc! {"v": 2, "key": {"_id": 1}, "name": "_id_"},
+                    bson::doc! {
+                        "v": 2, "key": {"cliente.nome": 1}, "name": "cliente.nome_1", "unique": true
+                    },
+                ],
+            ),
+    );
+    let mut t = TestApp::with_connections_toml(FIELDS);
+    t.plain(KeyCode::F(2));
+    t.plain(KeyCode::Enter); // the connection
+    screen_until(&mut t, "loja");
+    t.plain(KeyCode::Down);
+    t.plain(KeyCode::Enter); // loja
+    screen_until(&mut t, "pedidos");
+    t.plain(KeyCode::Down);
+    t.plain(KeyCode::Enter); // pedidos: its description loads
+    let (fields, indexes) = if english {
+        ("fields", "indexes")
+    } else {
+        ("campos", "índices")
+    };
+    screen_until(&mut t, indexes);
+    t.plain(KeyCode::Down);
+    t.plain(KeyCode::Enter); // fields
+    row_until(&mut t, "cliente.nome  string");
+    for _ in 0..5 {
+        t.plain(KeyCode::Down); // _id, cliente, cliente.nome, itens, itens[].sku
+    }
+    t.plain(KeyCode::Down);
+    t.plain(KeyCode::Enter); // indexes
+    row_until(&mut t, "cliente.nome_1 (cliente.nome) unique");
+    let rows = t.app.db_tree_rows();
+    let below: Vec<&str> = rows
+        .iter()
+        .skip_while(|r| r.label != "pedidos")
+        .skip(1)
+        .map(|r| r.label.as_str())
+        .collect();
+    assert_eq!(
+        below,
+        [
+            fields,
+            "_id  int",
+            "cliente  object",
+            "cliente.nome  string",
+            "itens  array",
+            "itens[].sku  string",
+            indexes,
+            "_id_ (_id) unique",
+            "cliente.nome_1 (cliente.nome) unique",
+        ]
+    );
+    // At 80 columns the panel cuts the longer rows; these fit whole.
+    let screen = t.screen_sized(80, 24);
+    for line in [fields, "_id  int", "itens  array", indexes] {
+        assert!(screen.contains(line), "{line}:\n{screen}");
+    }
+    // No keys folder: neither its row nor its collapsed marker on screen.
+    let keys = databasetui::i18n::tr(databasetui::i18n::Msg::FolderKeys);
+    assert!(rows.iter().all(|r| r.label != keys), "{rows:?}");
+    assert!(!screen.contains(&format!("▸ {keys}")), "{screen}");
+    if english {
+        insta::assert_snapshot!("tree_fields_en_80x24", screen);
+    } else {
+        insta::assert_snapshot!("tree_fields_80x24", screen);
+    }
+    // `n` on a field row: a shell console of that connection, in the
+    // database of the field's collection.
+    select_tree_row(&mut t, "cliente.nome  string");
+    t.plain(KeyCode::Char('n'));
+    let tab = t.app.tabs().active();
+    assert_eq!(tab.connection_id.as_deref(), Some("m1"));
+    assert_eq!(tab.database.as_deref(), Some("loja"));
+    if !english {
+        rerun_in_english(CHILD, "mongo_tree_fields_snapshot");
+    }
 }

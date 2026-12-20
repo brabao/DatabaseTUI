@@ -113,6 +113,8 @@ pub enum Msg {
     DbTreeLoading,
     /// Tree folder listing a table's columns.
     FolderColumns,
+    /// Tree folder listing a MongoDB collection's sampled fields.
+    FolderFields,
     /// Tree folder listing a table's keys.
     FolderKeys,
     /// Tree folder listing a table's indexes.
@@ -121,6 +123,11 @@ pub enum Msg {
     ViewSuffix,
     /// Marker of a unique index in the tree.
     IndexUnique,
+    /// Marker of a TTL index in the tree; arg `secs` (seconds until a
+    /// document expires).
+    IndexTtl,
+    /// Marker of a partial index in the tree.
+    IndexPartial,
     /// A result's row count in the status bar's summary; args `n`, `more`
     /// (`+` when more rows exist, else empty).
     ResultTitle,
@@ -1869,12 +1876,17 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
         (Locale::PtBr, Msg::DbTreeLoading) => "carregando…",
         (Locale::En, Msg::FolderColumns) => "columns",
         (Locale::PtBr, Msg::FolderColumns) => "colunas",
+        (Locale::En, Msg::FolderFields) => "fields",
+        (Locale::PtBr, Msg::FolderFields) => "campos",
         (Locale::En, Msg::FolderKeys) => "keys",
         (Locale::PtBr, Msg::FolderKeys) => "chaves",
         (Locale::En, Msg::FolderIndexes) => "indexes",
         (Locale::PtBr, Msg::FolderIndexes) => "índices",
         (Locale::En | Locale::PtBr, Msg::ViewSuffix) => "(view)",
         (Locale::En | Locale::PtBr, Msg::IndexUnique) => "unique",
+        (Locale::En | Locale::PtBr, Msg::IndexTtl) => "TTL {secs}s",
+        (Locale::En, Msg::IndexPartial) => "partial",
+        (Locale::PtBr, Msg::IndexPartial) => "parcial",
         (Locale::En, Msg::ResultTitle) => "{n}{more} rows",
         (Locale::PtBr, Msg::ResultTitle) => "{n}{more} linhas",
         (Locale::En, Msg::ResultStopped) => "stopped",

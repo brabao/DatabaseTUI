@@ -10,6 +10,8 @@
 //! connection lists its databases (asked to its default database's
 //! worker, the default listed first and marked `*`), and each database has
 //! its own worker. MySQL, MariaDB and SQLite go connection -> schema.
+//! MongoDB goes connection -> database (its schema level) -> collection,
+//! whose folders are its sampled fields and its indexes (no keys folder).
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -28,7 +30,7 @@ use crate::config::connections::{group_key, sections, ConnectionConfig};
 use crate::db::worker::{MetadataRequest, MetadataResponse};
 use crate::db::DbError;
 use crate::fuzzy::{fold, with_ancestors};
-use crate::i18n::{tr, Msg};
+use crate::i18n::{tr, trf, Msg};
 use crate::metadata::{default_database, has_database_level, MetaKey, MetadataCache};
 use crate::ui::hit::{follow, HitMap, Target};
 use crate::ui::icons::{glyph, Icon, IconSet};
@@ -38,7 +40,7 @@ use crate::ui::theme::{engine_color, folder_color, Theme};
 /// A table sub-folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FolderKind {
-    /// The table's columns.
+    /// The table's columns (a MongoDB collection's sampled fields).
     Columns,
     /// Primary and foreign keys.
     Keys,
@@ -623,6 +625,14 @@ impl DbTree {
         let Some(schemas) = cache.schemas(key) else {
             return;
         };
+        // A MongoDB collection has no foreign keys, and its `_id` is
+        // already marked among the fields: no keys folder.
+        let mongo = self.kind_of(&key.conn) == Some(crate::db::types::DriverKind::Mongodb);
+        let folders: &[FolderKind] = if mongo {
+            &[FolderKind::Columns, FolderKind::Indexes]
+        } else {
+            &[FolderKind::Columns, FolderKind::Keys, FolderKind::Indexes]
+        };
         let mut push = |row: TreeRow| {
             out.push(TreeLine {
                 row,
@@ -665,7 +675,7 @@ impl DbTree {
                 let columns = cache
                     .columns(key, &s.name, &t.name)
                     .unwrap_or(&detail.columns);
-                for folder in [FolderKind::Columns, FolderKind::Keys, FolderKind::Indexes] {
+                for &folder in folders {
                     let fkey = NodeKey::Folder {
                         conn: key.conn.clone(),
                         database: key.database.clone(),
@@ -675,6 +685,7 @@ impl DbTree {
                     };
                     let open = self.expanded.contains(&fkey);
                     let name = match folder {
+                        FolderKind::Columns if mongo => tr(Msg::FolderFields),
                         FolderKind::Columns => tr(Msg::FolderColumns),
                         FolderKind::Keys => tr(Msg::FolderKeys),
                         FolderKind::Indexes => tr(Msg::FolderIndexes),
@@ -1205,6 +1216,14 @@ fn folder_leaves(
                 if i.unique {
                     label.push(' ');
                     label.push_str(tr(Msg::IndexUnique));
+                }
+                if let Some(secs) = i.ttl_seconds {
+                    label.push(' ');
+                    label.push_str(&trf(Msg::IndexTtl, &[("secs", &secs)]));
+                }
+                if i.partial {
+                    label.push(' ');
+                    label.push_str(tr(Msg::IndexPartial));
                 }
                 (label, "")
             })
@@ -2396,5 +2415,140 @@ mod tests {
         let (buf, _) = draw_set(&tree, &cache, IconSet::Emoji, 30, 6);
         let text: Vec<String> = (0..6).map(|y| row_text(&buf, y)).collect();
         insta::assert_snapshot!(text.join("\n"));
+    }
+
+    fn mongo_conn() -> ConnectionConfig {
+        ConnectionConfig {
+            id: "m1".into(),
+            name: "Mongo".into(),
+            group: None,
+            kind: DriverKind::Mongodb,
+            production: false,
+            transactions: TxDefault::Default,
+            ai_notice_accepted: false,
+            params: ConnectionParams::Network {
+                host: "db".into(),
+                port: 27017,
+                user: String::new(),
+                database: None,
+                password: Default::default(),
+                tls: Default::default(),
+                tls_ca: None,
+                ssh: None,
+                docker: None,
+                mongo: None,
+            },
+        }
+    }
+
+    #[test]
+    fn mongo_tables_have_fields_and_indexes() {
+        i18n::init(Locale::PtBr);
+        let key = MetaKey::new("m1", None);
+        let mut tree = DbTree::default();
+        let mut cache = MetadataCache::default();
+        tree.set_connections(&[mongo_conn()]);
+        cache.apply(
+            &key,
+            0,
+            MetadataResponse::Schemas(vec![SchemaInfo {
+                name: "main".into(),
+            }]),
+        );
+        cache.apply(
+            &key,
+            0,
+            MetadataResponse::Tables {
+                schema: "main".into(),
+                tables: vec![info("orders", TableType::Table)],
+            },
+        );
+        let field = |name: &str, ty: &str, pk: bool| ColumnInfo {
+            name: name.into(),
+            type_name: ty.into(),
+            nullable: !pk,
+            primary_key: pk,
+            generated: false,
+        };
+        let index = |name: &str, cols: &[&str], unique, ttl_seconds, partial| IndexInfo {
+            name: name.into(),
+            columns: cols.iter().map(|c| c.to_string()).collect(),
+            unique,
+            ttl_seconds,
+            partial,
+        };
+        cache.apply(
+            &key,
+            0,
+            MetadataResponse::Table(TableDetail {
+                table: info("orders", TableType::Table),
+                columns: vec![
+                    field("_id", "objectId", true),
+                    field("end.cidade", "string|null", false),
+                ],
+                indexes: vec![
+                    index("_id_", &["_id"], true, None, false),
+                    index("ttl", &["criado -1"], false, Some(3600), false),
+                    index("st", &["status", "total -1"], false, None, true),
+                ],
+                foreign_keys: vec![],
+            }),
+        );
+        let node = |folder: Option<FolderKind>| {
+            let (conn, database, schema, table) = (
+                "m1".to_string(),
+                None,
+                "main".to_string(),
+                "orders".to_string(),
+            );
+            match folder {
+                None => NodeKey::Table {
+                    conn,
+                    database,
+                    schema,
+                    table,
+                },
+                Some(folder) => NodeKey::Folder {
+                    conn,
+                    database,
+                    schema,
+                    table,
+                    folder,
+                },
+            }
+        };
+        let schema = NodeKey::Schema {
+            conn: "m1".into(),
+            database: None,
+            schema: "main".into(),
+        };
+        for k in [
+            NodeKey::Conn("m1".into()),
+            schema,
+            node(None),
+            node(Some(FolderKind::Columns)),
+            node(Some(FolderKind::Indexes)),
+        ] {
+            assert_eq!(tree.toggle(&k, &cache), None);
+        }
+        let rows = tree.rows(&cache);
+        let below: Vec<(&str, &str)> = rows
+            .iter()
+            .skip_while(|r| r.label != "orders")
+            .skip(1)
+            .map(|r| (r.label.as_str(), r.icon))
+            .collect();
+        assert_eq!(
+            below,
+            [
+                ("campos", ""),
+                ("_id  objectId", "🔑"),
+                ("end.cidade  string|null", ""),
+                ("índices", ""),
+                ("_id_ (_id) unique", ""),
+                ("ttl (criado -1) TTL 3600s", ""),
+                ("st (status, total -1) parcial", ""),
+            ]
+        );
     }
 }
