@@ -293,6 +293,22 @@ As que mudam o texto do spec entram nele na Task 16 (nota "Emenda 2b" nas seçõ
     orçamento, `analyze` passa a receber só o texto a partir do começo do statement do cursor,
     achado por `split_statements` guardado por geração do buffer (o mesmo cache por geração do
     `TokenCache`), e a decisão é anotada aqui. Motivo: medir antes de complicar.
+    **Medido na Task 13 (release, 10 000 linhas):** `analyze` no texto inteiro leva ~15 ms;
+    `analyze` a partir do começo do statement do cursor, ~3 µs; mas `tokenize` e
+    `split_statements` no buffer inteiro custam ~7,5 ms cada, e toda tecla muda a geração do
+    buffer, então o plano B como escrito ficaria em ~7,5 ms por tecla, ainda acima do orçamento.
+    **Decisão:** os começos de statement ficam guardados com o texto em que foram achados; na
+    próxima análise, uma comparação de prefixo comum acha o primeiro byte mudado `E` (~10 µs em
+    230 KB), e `analyze` recebe o texto a partir do último começo guardado que está antes do
+    cursor e cujo primeiro token de código termina antes de `E` (o divisor é uma varredura para
+    a frente que olha um token adiante, então esse começo continua válido). Sem um começo assim,
+    o buffer é dividido de novo (~7,5 ms, uma vez). O bench mede o caminho do app com o cache
+    quente depois de uma edição. Motivo: a edição acontece perto do cursor, então quase toda
+    tecla reaproveita os começos; aceitar 7,5 ms por tecla ou registrar como limitação deixaria
+    o editor lento justamente nos scripts grandes que o orçamento existe para proteger. Custo
+    se errado: um começo reaproveitado inválido daria um contexto errado; um teste compara, para
+    edições dentro de comentários, strings, templates e antes do cursor, o resultado
+    incremental com a divisão completa.
 25. **Integração com `schema_columns`:** o teste usa um database só dele
     (`dbtui_<teste>_<pid>`), apagado no fim, em vez de filtrar as coleções de `dbtui`. Motivo:
     os testes de `net_mongo.rs` rodam em paralelo no database `dbtui` e criam e apagam
