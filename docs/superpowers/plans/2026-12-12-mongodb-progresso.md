@@ -388,7 +388,7 @@ antes da execução, correções em `a1e94f5`, seção "Revisão independente do
 | 7. `[mongodb]` no `config.toml` | concluída, revisão limpa | `cd333b1` |
 | 8. inferir campos de uma amostra | concluída, revisão limpa | `c4aba02` |
 | 9. índices com TTL e parcial | concluída, revisão limpa | `18c19d8` |
-| 10. `describe_table` e `schema_columns` | pendente | — |
+| 10. `describe_table` e `schema_columns` | concluída, revisão limpa | `5111fdf` |
 | 11. campos e índices na árvore | pendente | — |
 | 12. autocomplete do shell, puro | pendente | — |
 | 13. autocomplete do Mongo no editor | pendente | — |
@@ -411,7 +411,8 @@ Decisões de execução da 2b:
 - Itens menores das revisões ficam para a triagem do fim da etapa. Prioritários: o servidor
   falso trata regex e arrays no filtro como igualdade (Task 3); `class A extends class {} {}`
   deixou de rodar (Task 6, raro); `select_tree_row` duplicado entre dois testes (merge); uma
-  chave com ponto (`"a.b"`) e o caminho `a` → `b` dão o mesmo nome de coluna (Task 8).
+  chave com ponto (`"a.b"`) e o caminho `a` → `b` dão o mesmo nome de coluna (Task 8); os
+  caminhos de erro de `describe_table` sem teste (Task 10).
 
 ## Fork do driver
 
