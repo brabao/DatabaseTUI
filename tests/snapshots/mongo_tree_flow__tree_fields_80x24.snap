@@ -22,7 +22,7 @@ expression: screen
 │          itens  array││                                                      │
 │          itens[].sku ││                                                      │
 │      ▾ índices       ││                                                      │
-│          _id_ (_id) u││                                                      │
+│          _id_ (_id) ú││                                                      │
 │          cliente.nome││                                                      │
 ╰──────────────────────╯╰──────────────────────────────────────────────────────╯
  F12 / ? Ajuda   Ctrl+Q Sair   F5 / Ctrl+Enter Executar   F6 Escolher conexão  …

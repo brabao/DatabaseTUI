@@ -219,7 +219,10 @@ fn mongo_tree_fields_snapshot() {
     }
     t.plain(KeyCode::Down);
     t.plain(KeyCode::Enter); // indexes
-    row_until(&mut t, "cliente.nome_1 (cliente.nome) unique");
+    let unique = databasetui::i18n::tr(databasetui::i18n::Msg::IndexUnique);
+    let id_index = format!("_id_ (_id) {unique}");
+    let name_index = format!("cliente.nome_1 (cliente.nome) {unique}");
+    row_until(&mut t, &name_index);
     let rows = t.app.db_tree_rows();
     let below: Vec<&str> = rows
         .iter()
@@ -237,8 +240,8 @@ fn mongo_tree_fields_snapshot() {
             "itens  array",
             "itens[].sku  string",
             indexes,
-            "_id_ (_id) unique",
-            "cliente.nome_1 (cliente.nome) unique",
+            id_index.as_str(),
+            name_index.as_str(),
         ]
     );
     // At 80 columns the panel cuts the longer rows; these fit whole.

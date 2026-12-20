@@ -371,7 +371,7 @@ pub fn describe(out: &mut dyn Write, f: OutFormat, d: &Describe) -> io::Result<(
                 "columns": cols,
                 "foreign_keys": t.foreign_keys.iter().map(fk_json).collect::<Vec<_>>(),
                 "referenced_by": d.fks_to.iter().map(fk_to_json).collect::<Vec<_>>(),
-                "indexes": t.indexes.iter().map(|i| json!({"name": i.name, "columns": i.columns, "unique": i.unique})).collect::<Vec<_>>(),
+                "indexes": t.indexes.iter().map(|i| json!({"name": i.name, "columns": i.columns, "unique": i.unique, "ttl_seconds": i.ttl_seconds, "partial": i.partial})).collect::<Vec<_>>(),
             }),
         );
     }
@@ -440,9 +440,17 @@ pub fn describe(out: &mut dyn Write, f: OutFormat, d: &Describe) -> io::Result<(
         heading(out, "Indexes")?;
         for i in &t.indexes {
             let unique = if i.unique { " unique" } else { "" };
+            let ttl = i
+                .ttl_seconds
+                .map_or(String::new(), |s| format!(" TTL {s}s"));
+            let partial = if i.partial { " partial" } else { "" };
             item(
                 out,
-                format!("{} ({}){unique}", i.name, i.columns.join(", ")),
+                format!(
+                    "{} ({}){unique}{ttl}{partial}",
+                    i.name,
+                    i.columns.join(", ")
+                ),
             )?;
         }
     }
@@ -804,6 +812,33 @@ mod tests {
         let mut out = Vec::new();
         describe(&mut out, OutFormat::Table, &describe_fixture()).unwrap();
         insta::assert_snapshot!(String::from_utf8(out).unwrap());
+    }
+
+    #[test]
+    fn describe_marks_ttl_and_partial_indexes() {
+        let d = Describe {
+            detail: TableDetail {
+                indexes: vec![IndexInfo {
+                    name: "at_1".into(),
+                    columns: vec!["at".into()],
+                    unique: true,
+                    ttl_seconds: Some(3600),
+                    partial: true,
+                }],
+                ..describe_fixture().detail
+            },
+            fks_to: vec![],
+        };
+        let mut out = Vec::new();
+        describe(&mut out, OutFormat::Json, &d).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["indexes"][0]["ttl_seconds"], 3600);
+        assert_eq!(v["indexes"][0]["partial"], true);
+        let mut out = Vec::new();
+        describe(&mut out, OutFormat::Table, &d).unwrap();
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains("at_1 (at) unique TTL 3600s partial"));
     }
 
     #[test]

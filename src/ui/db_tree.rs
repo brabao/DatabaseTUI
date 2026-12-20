@@ -2545,7 +2545,7 @@ mod tests {
                 ("_id  objectId", "🔑"),
                 ("end.cidade  string|null", ""),
                 ("índices", ""),
-                ("_id_ (_id) unique", ""),
+                ("_id_ (_id) único", ""),
                 ("ttl (criado -1) TTL 3600s", ""),
                 ("st (status, total -1) parcial", ""),
             ]

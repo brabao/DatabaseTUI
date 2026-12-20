@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `describe` (CLI) and `describe_table` (MCP) report `ttl_seconds` and `partial` for each index.
 - Internal: the core no longer assumes every connection speaks SQL (`lang`, engine capabilities, absent fields and late columns in results), preparing MongoDB support. No visible change.
 
 ## [0.16.0] - 2026-12-17
