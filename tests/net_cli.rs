@@ -1,17 +1,21 @@
 //! The CLI mode (`databasetui query`, `describe`, ...) against the servers
 //! of `compose.yaml`: passwords from the environment, `--url`, structure,
-//! a write over the row limit, the production rules and an SSH tunnel.
-//! Skipped unless `DBTUI_IT=1` (run `scripts/it.sh pg18 mysql84
-//! ssh-bastion`, or any subset).
+//! a write over the row limit, the production rules, an SSH tunnel, and
+//! read-only MongoDB scripts. Skipped unless `DBTUI_IT=1` (run
+//! `scripts/it.sh pg18 mysql84 mongo60 mongo80 ssh-bastion`, or any subset).
 
 mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use bson::oid::ObjectId;
+use bson::{doc, DateTime, Decimal128};
 use databasetui::db::types::DriverKind;
+use databasetui::headless::error::MONGO_WRITES_LATER;
 
-use common::net::{enabled, running, service_running, Target, MY, PASSWORD, PG};
+use common::mongo::{client, mongo_toml, seed, Scratch, DB};
+use common::net::{enabled, running, service_running, Target, MONGO, MY, PASSWORD, PG};
 
 /// The test-only key of user `dbtui` on the SSH servers.
 const USER_KEY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ssh/id_ed25519");
@@ -99,13 +103,18 @@ fn kind(t: &Target) -> &'static str {
         DriverKind::Postgres => "postgres",
         DriverKind::Mysql => "mysql",
         DriverKind::Mariadb => "mariadb",
-        DriverKind::Sqlite | DriverKind::Mongodb => unreachable!(),
+        DriverKind::Mongodb => "mongodb",
+        DriverKind::Sqlite => unreachable!(),
     }
 }
 
 /// A saved connection `name` to `t` (user and database `dbtui`, password
-/// from the keyring, which the CLI finds in the environment first).
+/// from the keyring, which the CLI finds in the environment first; on
+/// MongoDB, [`mongo_toml`]).
 fn saved(name: &str, t: &Target, production: bool) -> String {
+    if t.kind == DriverKind::Mongodb {
+        return mongo_toml(&format!("{name}-id"), name, t, production);
+    }
     format!(
         "[[connection]]\nid = \"{name}-id\"\nname = \"{name}\"\nkind = \"{}\"\nproduction = {production}\n\
          host = \"127.0.0.1\"\nport = {}\nuser = \"dbtui\"\ndatabase = \"dbtui\"\npassword = \"keyring\"\n\n",
@@ -133,6 +142,20 @@ fn my_targets() -> Vec<Target> {
     } else {
         Vec::new()
     }
+}
+
+fn mongo_targets() -> Vec<Target> {
+    if enabled() {
+        running(&MONGO)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Runs `f` to the end on a runtime of its own (the tests here are
+/// synchronous: they run the binary).
+fn block_on<F: std::future::Future>(f: F) -> F::Output {
+    tokio::runtime::Runtime::new().unwrap().block_on(f)
 }
 
 #[test]
@@ -276,4 +299,116 @@ fn query_through_ssh_tunnel() {
     ));
     assert_eq!(v["rows"][0]["one"], 1, "{}", t.name);
     let _: PathBuf = home.path().join("known_hosts");
+}
+
+#[test]
+fn mongo_cli_script_json_and_log() {
+    for t in mongo_targets() {
+        let scratch = Scratch::new(&t, "cli_script_json_and_log");
+        let id = ObjectId::new();
+        block_on(seed(
+            &t,
+            DB,
+            scratch.name(),
+            vec![doc! {
+                "_id": id,
+                "at": DateTime::parse_rfc3339_str("2026-12-12T10:00:00Z").unwrap(),
+                "n": 9_007_199_254_740_993_i64,
+                "d": "1.10".parse::<Decimal128>().unwrap(),
+            }],
+        ));
+        let home = Home::new(&saved("m", &t, false));
+        let script = format!("print('hi'); db.{}.find()", scratch.name());
+        let v = ok(&home.run(
+            &["query", "-c", "m", "-d", DB, "--format", "json", &script],
+            &[("DATABASETUI_PASSWORD_M", PASSWORD)],
+        ));
+        assert_eq!(v["log"], serde_json::json!(["hi"]), "{}: {v}", t.name);
+        let row = &v["rows"][0];
+        assert_eq!(row["_id"]["$oid"], id.to_hex(), "{}: {v}", t.name);
+        assert_eq!(
+            row["at"],
+            serde_json::json!({"$date": "2026-12-12T10:00:00.000Z"}),
+            "{}: {v}",
+            t.name
+        );
+        assert_eq!(row["n"], 9_007_199_254_740_993_u64, "{}: {v}", t.name);
+        assert_eq!(
+            row["d"],
+            serde_json::json!({"$numberDecimal": "1.10"}),
+            "{}: {v}",
+            t.name
+        );
+        let keys: Vec<&str> = row
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["_id", "at", "n", "d"], "{}: {v}", t.name);
+        drop(scratch);
+    }
+}
+
+#[test]
+fn mongo_cli_write_is_refused() {
+    for t in mongo_targets() {
+        let scratch = Scratch::new(&t, "cli_write_is_refused");
+        let home = Home::new(&saved("prod-m", &t, true));
+        let o = home.run(
+            &[
+                "query",
+                "--write",
+                "--allow-production",
+                "-c",
+                "prod-m",
+                &format!("db.{}.insertOne({{x: 1}})", scratch.name()),
+            ],
+            &[("DATABASETUI_PASSWORD_PROD_M", PASSWORD)],
+        );
+        let v = json(&o);
+        assert_eq!(o.status.code(), Some(3), "{}: {v}", t.name);
+        assert_eq!(v["error"]["code"], "read_only", "{}: {v}", t.name);
+        assert_eq!(v["error"]["hint"], MONGO_WRITES_LATER, "{}: {v}", t.name);
+        let count = block_on(async {
+            client(&t)
+                .database(DB)
+                .collection::<bson::Document>(scratch.name())
+                .count_documents(doc! {})
+                .await
+                .unwrap()
+        });
+        assert_eq!(count, 0, "{}", t.name);
+        drop(scratch);
+    }
+}
+
+#[test]
+fn mongo_cli_url_tables_and_dotted_describe() {
+    let Some(t) = mongo_targets().into_iter().find(|t| t.name == "mongo60") else {
+        return;
+    };
+    // A database of its own: `tables` lists all of it.
+    let scratch = Scratch::database(&t, "cli_dotted");
+    let db = scratch.db().to_owned();
+    block_on(seed(&t, &db, "a.b", vec![doc! {"_id": 1, "cidade": "Rio"}]));
+    let home = Home::new("");
+    let url = format!("mongodb://localhost:{}/{db}", t.port);
+    let v = ok(&home.run(&["tables", "--url", &url], &[]));
+    let names: Vec<&str> = v
+        .as_array()
+        .unwrap_or_else(|| panic!("{v}"))
+        .iter()
+        .filter_map(|x| x["name"].as_str())
+        .collect();
+    assert_eq!(names, ["a.b"], "{v}");
+    let v = ok(&home.run(&["describe", "--url", &url, "a.b"], &[]));
+    let columns: Vec<&str> = v["columns"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{v}"))
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .collect();
+    assert_eq!(columns, ["_id", "cidade"], "{v}");
+    drop(scratch);
 }

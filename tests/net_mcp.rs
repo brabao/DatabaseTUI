@@ -1,7 +1,8 @@
 //! The MCP server (`databasetui mcp`) against the servers of
-//! `compose.yaml`: a query, the session kept open between calls, and a
-//! write through `execute`. Skipped unless `DBTUI_IT=1` (run
-//! `scripts/it.sh pg18 mysql84`, or any subset).
+//! `compose.yaml`: a query, the session kept open between calls, a write
+//! through `execute`, and MongoDB scripts (a fresh context per call, read
+//! only). Skipped unless `DBTUI_IT=1` (run `scripts/it.sh pg18 mysql84
+//! mongo60 mongo80`, or any subset).
 
 mod common;
 
@@ -10,22 +11,26 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
+use bson::doc;
 use databasetui::db::types::DriverKind;
 use serde_json::{json, Value};
 
-use common::net::{enabled, running, Target, MY, PASSWORD, PG};
+use common::mongo::{client, mongo_toml, seed, Scratch, DB};
+use common::net::{enabled, running, Target, MONGO, MY, PASSWORD, PG};
 
 fn kind(t: &Target) -> &'static str {
     match t.kind {
         DriverKind::Postgres => "postgres",
         DriverKind::Mysql => "mysql",
         DriverKind::Mariadb => "mariadb",
-        DriverKind::Sqlite | DriverKind::Mongodb => unreachable!(),
+        DriverKind::Mongodb => "mongodb",
+        DriverKind::Sqlite => unreachable!(),
     }
 }
 
 /// A running `databasetui mcp` with one saved connection `db` to `t`
-/// (password from `DATABASETUI_PASSWORD_DB`), past the handshake.
+/// (password from `DATABASETUI_PASSWORD_DB`; on MongoDB, [`mongo_toml`]),
+/// past the handshake.
 struct Mcp {
     _dir: tempfile::TempDir,
     child: Child,
@@ -38,16 +43,17 @@ impl Mcp {
     fn start(t: &Target, args: &[&str]) -> Mcp {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("config")).unwrap();
-        std::fs::write(
-            dir.path().join("config/connections.toml"),
+        let connections = if t.kind == DriverKind::Mongodb {
+            mongo_toml("db-id", "db", t, false)
+        } else {
             format!(
                 "[[connection]]\nid = \"db-id\"\nname = \"db\"\nkind = \"{}\"\nproduction = false\n\
                  host = \"127.0.0.1\"\nport = {}\nuser = \"dbtui\"\ndatabase = \"dbtui\"\npassword = \"keyring\"\n",
                 kind(t),
                 t.port
-            ),
-        )
-        .unwrap();
+            )
+        };
+        std::fs::write(dir.path().join("config/connections.toml"), connections).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_databasetui"))
             .arg("mcp")
             .args(args)
@@ -117,6 +123,13 @@ impl Mcp {
         assert_ne!(result["isError"], true, "{name}: {r}");
         assert!(result.is_object(), "{name}: {r}");
         result["structuredContent"].clone()
+    }
+
+    /// Calls a tool that must fail and returns its structured error.
+    fn call_err(&mut self, name: &str, args: Value) -> Value {
+        let r = self.request("tools/call", json!({"name": name, "arguments": args}));
+        assert_eq!(r["result"]["isError"], true, "{name}: {r}");
+        r["result"]["structuredContent"]["error"].clone()
     }
 
     fn scalar(&mut self, sql: &str) -> Value {
@@ -194,5 +207,37 @@ fn mysql_query_and_session_reuse() {
 fn mysql_execute_commits() {
     for t in targets(&MY) {
         execute_commits(&t);
+    }
+}
+
+#[test]
+fn mongo_mcp_fresh_context_and_read_only() {
+    for t in targets(&MONGO) {
+        let scratch = Scratch::new(&t, "mcp_fresh_context_and_read_only");
+        let docs = (0..3).map(|i| doc! {"_id": i}).collect();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(seed(&t, DB, scratch.name(), docs));
+        let mut m = Mcp::start(&t, &["--write"]);
+        m.call("query", json!({"connection": "db", "script": "var x = 1"}));
+        // The next call runs in a fresh JavaScript context: `x` is gone.
+        let v = m.call("query", json!({"connection": "db", "script": "typeof x"}));
+        let rows = v["rows"].as_array().unwrap_or_else(|| panic!("{v}"));
+        assert_eq!(rows.len(), 1, "{}: {v}", t.name);
+        let cells: Vec<&Value> = rows[0].as_object().unwrap().values().collect();
+        assert_eq!(cells, [&json!("undefined")], "{}: {v}", t.name);
+        // `execute` reads only on MongoDB: the write is refused before the server.
+        let script = format!("db.{}.deleteMany({{}})", scratch.name());
+        let e = m.call_err("execute", json!({"connection": "db", "script": script}));
+        assert_eq!(e["code"], "read_only", "{}: {e}", t.name);
+        let count = rt.block_on(async {
+            client(&t)
+                .database(DB)
+                .collection::<bson::Document>(scratch.name())
+                .count_documents(doc! {})
+                .await
+                .unwrap()
+        });
+        assert_eq!(count, 3, "{}", t.name);
+        drop(scratch);
     }
 }

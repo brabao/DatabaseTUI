@@ -21,23 +21,20 @@ use databasetui::db::worker::*;
 use databasetui::db::{open_session, ConnectContext, DbError, Session};
 use databasetui::ssh::tunnel::socks::SocksFront;
 use databasetui::ssh::tunnel::LeaseRequest;
-use mongodb::options::{ClientOptions, Credential, IndexOptions, ServerAddress};
+use mongodb::options::IndexOptions;
 use mongodb::{Client, IndexModel};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc as tmpsc;
 
 use common::bastion::BastionHome;
-use common::net::{config, ctx, ctx_with, enabled, running, service_running, Target};
-use common::net::{MONGO, PASSWORD};
+use common::mongo::{client, seed, Scratch, DB};
+use common::net::{config, ctx, ctx_with, enabled, running, service_running, Target, MONGO};
 
 const CONNECT: Duration = Duration::from_secs(10);
 
 /// The test CA that signed the certificate of `mongo80`.
 const TEST_CA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls/ca.pem");
-
-/// The database every test works in.
-const DB: &str = "dbtui";
 
 /// The port MongoDB listens on inside the compose network.
 const INNER_PORT: u16 = 27017;
@@ -60,122 +57,6 @@ fn secured() -> Option<Target> {
 fn version_prefix(t: &Target) -> String {
     let digits = t.name.trim_start_matches("mongo");
     format!("{}.{}", &digits[..1], &digits[1..])
-}
-
-/// Driver options for the test's own client on `t`: straight to the published port,
-/// as `dbtui` (in `admin`) when the server has authentication.
-fn client_options(t: &Target) -> ClientOptions {
-    let mut opts = ClientOptions::builder()
-        .hosts(vec![ServerAddress::Tcp {
-            host: "127.0.0.1".into(),
-            port: Some(t.port),
-        }])
-        .direct_connection(true)
-        .build();
-    if let ConnectionParams::Network { user, .. } = &config(t).params {
-        if !user.is_empty() {
-            opts.credential = Some(
-                Credential::builder()
-                    .username(user.clone())
-                    .password(PASSWORD.to_owned())
-                    .source("admin".to_owned())
-                    .build(),
-            );
-        }
-    }
-    opts
-}
-
-/// The test's own client on `t`, to seed and check data.
-fn client(t: &Target) -> Client {
-    Client::with_options(client_options(t)).unwrap()
-}
-
-/// Collections of one test on one target, dropped when this goes out of scope (also when
-/// the test panics).
-struct Scratch {
-    opts: ClientOptions,
-    names: Vec<String>,
-    /// The database the collections live in (`DB` unless made by `Scratch::database`).
-    db: String,
-    /// Drop the whole database instead of the collections.
-    whole: bool,
-}
-
-impl Scratch {
-    /// The collection `t_<test>_<pid>` on `t` (and any other name pushed later).
-    fn new(t: &Target, test: &str) -> Scratch {
-        Scratch {
-            opts: client_options(t),
-            names: vec![format!("t_{test}_{}", std::process::id())],
-            db: DB.to_owned(),
-            whole: false,
-        }
-    }
-
-    /// A database of its own, `dbtui_<test>_<pid>`, dropped whole at the end.
-    fn database(t: &Target, test: &str) -> Scratch {
-        Scratch {
-            opts: client_options(t),
-            names: Vec::new(),
-            db: format!("dbtui_{test}_{}", std::process::id()),
-            whole: true,
-        }
-    }
-
-    /// The database the test works in.
-    fn db(&self) -> &str {
-        &self.db
-    }
-
-    /// The main collection's name.
-    fn name(&self) -> &str {
-        &self.names[0]
-    }
-
-    /// Also drop `name` at the end.
-    fn also(&mut self, name: String) -> &str {
-        self.names.push(name);
-        self.names.last().unwrap()
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        // A runtime of its own: the test's may be gone (or be unwinding).
-        let (opts, names) = (self.opts.clone(), std::mem::take(&mut self.names));
-        let (db_name, whole) = (self.db.clone(), self.whole);
-        let dropped = std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            rt.block_on(async {
-                let db = Client::with_options(opts).unwrap().database(&db_name);
-                if whole {
-                    db.drop().await.unwrap();
-                    return;
-                }
-                for name in names {
-                    db.collection::<Document>(&name).drop().await.unwrap();
-                }
-            });
-        })
-        .join();
-        if dropped.is_err() && !std::thread::panicking() {
-            panic!("could not drop the test collections");
-        }
-    }
-}
-
-/// Inserts `docs` into collection `name` of `t`.
-async fn seed(t: &Target, name: &str, docs: Vec<Document>) {
-    client(t)
-        .database(DB)
-        .collection::<Document>(name)
-        .insert_many(docs)
-        .await
-        .unwrap_or_else(|e| panic!("{}: seeding {name}: {e}", t.name));
 }
 
 async fn open_with(
@@ -360,7 +241,7 @@ async fn large_cursor_pages_and_late_columns() {
                 }
             })
             .collect();
-        seed(&t, scratch.name(), docs).await;
+        seed(&t, DB, scratch.name(), docs).await;
 
         let (tx, rx) = mpsc::channel();
         let spec = SessionSpec {
@@ -627,7 +508,7 @@ async fn cancel_kills_the_server_operation() {
     for t in targets() {
         let scratch = Scratch::new(&t, "cancel_kills_the_server_operation");
         let name = scratch.name().to_owned();
-        seed(&t, &name, vec![doc! {"_id": 1}]).await;
+        seed(&t, DB, &name, vec![doc! {"_id": 1}]).await;
         let watcher = client(&t);
         let mut s = open(&t).await;
         let js = format!(
@@ -681,7 +562,7 @@ async fn the_barrier_holds_against_the_server() {
         let mut scratch = Scratch::new(&t, "the_barrier_holds_against_the_server");
         let name = scratch.name().to_owned();
         let out = scratch.also(format!("{name}_out")).to_owned();
-        seed(&t, &name, (0..3).map(|i| doc! {"_id": i}).collect()).await;
+        seed(&t, DB, &name, (0..3).map(|i| doc! {"_id": i}).collect()).await;
         let refused = [
             format!("db.{name}.insertOne({{x: 1}})"),
             format!("db.{name}.deleteMany({{}})"),
@@ -727,7 +608,7 @@ async fn the_barrier_holds_against_the_server() {
 async fn use_and_show() {
     for t in targets() {
         let scratch = Scratch::new(&t, "use_and_show");
-        seed(&t, scratch.name(), vec![doc! {"_id": 1}]).await;
+        seed(&t, DB, scratch.name(), vec![doc! {"_id": 1}]).await;
         let mut s = open_with(&config(&t), Some("test"), &ctx(), false).await;
         assert_eq!(s.current_database(), Some("test"), "{}", t.name);
         run(&mut s, &format!("use {DB}")).await.unwrap();
@@ -781,6 +662,7 @@ async fn describe_infers_fields_and_indexes() {
         let name = scratch.name().to_string();
         seed(
             &t,
+            DB,
             &name,
             vec![
                 doc! {"_id": 1, "email": "a@x", "end": {"cidade": "Rio"}, "itens": [{"sku": "a", "qtd": 2}],
@@ -940,6 +822,7 @@ async fn the_sample_size_is_honored() {
         let name = scratch.name().to_string();
         seed(
             &t,
+            DB,
             &name,
             (0..20)
                 .map(|i| doc! {"_id": i, "a": 1, format!("k{i}"): i})

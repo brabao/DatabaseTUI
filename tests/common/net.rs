@@ -76,7 +76,7 @@ pub const MONGO: [Target; 2] = [
 ];
 
 /// The MongoDB server that runs without authentication.
-const MONGO_NO_AUTH: &str = "mongo60";
+pub const MONGO_NO_AUTH: &str = "mongo60";
 
 /// The password of user `dbtui` on every server (see `compose.yaml`).
 pub const PASSWORD: &str = "p@ss:w/ord ção\"'\\";

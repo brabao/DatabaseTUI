@@ -72,7 +72,9 @@ tests connect with no user and no password), and `mongo80` has user `dbtui`, def
 `admin`, and TLS optional (`preferTLS`) with the certificate of `tests/fixtures/tls`,
 signed by the test CA there (`ca.pem`, for the names `localhost`, `mongo60`, `mongo80`
 and `127.0.0.1`). The MongoDB tests (`tests/net_mongo.rs`) work in collections named
-after the test and the process id, which they drop at the end. The two SSH servers
+after the test and the process id, which they drop at the end; `tests/net_cli.rs` and
+`tests/net_mcp.rs` also run against `mongo60` and `mongo80`
+(`scripts/it.sh mongo60 mongo80`). The two SSH servers
 (`tests/net_ssh.rs`) are OpenSSH on Alpine, built by Compose the first time they start:
 user `dbtui` with the same password and the test-only key of `tests/fixtures/ssh`.
 `ssh-bastion` reaches every other service by name; `ssh-inner` is not published, so only
