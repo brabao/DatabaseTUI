@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use bson::{doc, Document};
+use bson::{doc, DateTime, Document};
 use databasetui::config::connections::{
     ConnectionConfig, ConnectionParams, PasswordMode, SshParams, TlsMode,
 };
@@ -21,8 +21,8 @@ use databasetui::db::worker::*;
 use databasetui::db::{open_session, ConnectContext, DbError, Session};
 use databasetui::ssh::tunnel::socks::SocksFront;
 use databasetui::ssh::tunnel::LeaseRequest;
-use mongodb::options::{ClientOptions, Credential, ServerAddress};
-use mongodb::Client;
+use mongodb::options::{ClientOptions, Credential, IndexOptions, ServerAddress};
+use mongodb::{Client, IndexModel};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc as tmpsc;
@@ -96,6 +96,10 @@ fn client(t: &Target) -> Client {
 struct Scratch {
     opts: ClientOptions,
     names: Vec<String>,
+    /// The database the collections live in (`DB` unless made by `Scratch::database`).
+    db: String,
+    /// Drop the whole database instead of the collections.
+    whole: bool,
 }
 
 impl Scratch {
@@ -104,7 +108,24 @@ impl Scratch {
         Scratch {
             opts: client_options(t),
             names: vec![format!("t_{test}_{}", std::process::id())],
+            db: DB.to_owned(),
+            whole: false,
         }
+    }
+
+    /// A database of its own, `dbtui_<test>_<pid>`, dropped whole at the end.
+    fn database(t: &Target, test: &str) -> Scratch {
+        Scratch {
+            opts: client_options(t),
+            names: Vec::new(),
+            db: format!("dbtui_{test}_{}", std::process::id()),
+            whole: true,
+        }
+    }
+
+    /// The database the test works in.
+    fn db(&self) -> &str {
+        &self.db
     }
 
     /// The main collection's name.
@@ -123,13 +144,18 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         // A runtime of its own: the test's may be gone (or be unwinding).
         let (opts, names) = (self.opts.clone(), std::mem::take(&mut self.names));
+        let (db_name, whole) = (self.db.clone(), self.whole);
         let dropped = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap();
             rt.block_on(async {
-                let db = Client::with_options(opts).unwrap().database(DB);
+                let db = Client::with_options(opts).unwrap().database(&db_name);
+                if whole {
+                    db.drop().await.unwrap();
+                    return;
+                }
                 for name in names {
                     db.collection::<Document>(&name).drop().await.unwrap();
                 }
@@ -723,5 +749,213 @@ async fn use_and_show() {
             t.name
         );
         drop(scratch);
+    }
+}
+
+/// Creates `model` on `db.coll` of `t` with the test's own client.
+async fn index(t: &Target, db: &str, coll: &str, keys: Document, options: IndexOptions) {
+    let model = IndexModel::builder().keys(keys).options(options).build();
+    client(t)
+        .database(db)
+        .collection::<Document>(coll)
+        .create_index(model)
+        .await
+        .unwrap_or_else(|e| panic!("{}: index on {coll}: {e}", t.name));
+}
+
+fn column<'a>(d: &'a TableDetail, name: &str) -> &'a ColumnInfo {
+    d.columns
+        .iter()
+        .find(|c| c.name == name)
+        .unwrap_or_else(|| panic!("{name}: {:?}", d.columns))
+}
+
+fn names(columns: &[ColumnInfo]) -> Vec<&str> {
+    columns.iter().map(|c| c.name.as_str()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn describe_infers_fields_and_indexes() {
+    for t in targets() {
+        let scratch = Scratch::new(&t, "describe");
+        let name = scratch.name().to_string();
+        seed(
+            &t,
+            &name,
+            vec![
+                doc! {"_id": 1, "email": "a@x", "end": {"cidade": "Rio"}, "itens": [{"sku": "a", "qtd": 2}],
+                "criado": DateTime::now(), "status": "pago"},
+                doc! {"_id": 2, "email": "b@x", "end": null, "criado": DateTime::now(), "status": "aberto"},
+            ],
+        )
+        .await;
+        index(
+            &t,
+            DB,
+            &name,
+            doc! {"email": 1},
+            IndexOptions::builder().unique(true).build(),
+        )
+        .await;
+        index(
+            &t,
+            DB,
+            &name,
+            doc! {"criado": 1},
+            IndexOptions::builder()
+                .expire_after(Duration::from_secs(3600))
+                .build(),
+        )
+        .await;
+        index(
+            &t,
+            DB,
+            &name,
+            doc! {"status": 1},
+            IndexOptions::builder()
+                .partial_filter_expression(doc! {"status": "pago"})
+                .build(),
+        )
+        .await;
+        for read_only in [false, true] {
+            let what = format!("{} read_only={read_only}", t.name);
+            let mut s = open_with(&config(&t), None, &ctx(), read_only).await;
+            let d = s
+                .describe_table(DB, &name)
+                .await
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(d.table.kind, TableType::Table, "{what}");
+            assert!(column(&d, "_id").primary_key, "{what}");
+            assert_eq!(column(&d, "end").type_name, "object|null", "{what}");
+            let cidade = column(&d, "end.cidade");
+            assert_eq!(
+                (cidade.type_name.as_str(), cidade.nullable),
+                ("string", true),
+                "{what}"
+            );
+            assert_eq!(column(&d, "itens[].sku").type_name, "string", "{what}");
+            assert!(column(&d, "itens").nullable, "{what}");
+            assert_eq!(column(&d, "criado").type_name, "date", "{what}");
+            let marks: Vec<_> = d
+                .indexes
+                .iter()
+                .map(|i| {
+                    (
+                        i.name.as_str(),
+                        i.columns.join(","),
+                        i.unique,
+                        i.ttl_seconds,
+                        i.partial,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                marks,
+                [
+                    ("_id_", "_id".to_string(), true, None, false),
+                    ("email_1", "email".to_string(), true, None, false),
+                    ("criado_1", "criado".to_string(), false, Some(3600), false),
+                    ("status_1", "status".to_string(), false, None, true),
+                ],
+                "{what}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn views_and_schema_columns() {
+    for t in targets() {
+        // A database of its own: `schema_columns` reads all of it (decision 25).
+        let scratch = Scratch::database(&t, "views");
+        let db = scratch.db().to_string();
+        let client = client(&t);
+        client
+            .database(&db)
+            .collection::<Document>("pessoas")
+            .insert_many(vec![doc! {"_id": 1, "email": "a@x", "senha": "s"}])
+            .await
+            .unwrap();
+        client
+            .database(&db)
+            .create_collection("so_email")
+            .view_on("pessoas".to_string())
+            .pipeline(vec![doc! {"$project": {"email": 1}}])
+            .await
+            .unwrap();
+        let mut s = open_with(&config(&t), None, &ctx(), true).await;
+        let v = s
+            .describe_table(&db, "so_email")
+            .await
+            .unwrap_or_else(|e| panic!("{}: {e}", t.name));
+        assert_eq!(
+            (v.table.kind, v.indexes.len()),
+            (TableType::View, 0),
+            "{}",
+            t.name
+        );
+        assert_eq!(names(&v.columns), ["_id", "email"], "{}", t.name);
+        let all = s
+            .schema_columns(&db)
+            .await
+            .unwrap_or_else(|e| panic!("{}: {e}", t.name));
+        let got: Vec<(&str, Vec<&str>)> = all
+            .iter()
+            .map(|tc| (tc.table.as_str(), names(&tc.columns)))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("pessoas", vec!["_id", "email", "senha"]),
+                ("so_email", vec!["_id", "email"])
+            ],
+            "{}",
+            t.name
+        );
+        // Nothing was written.
+        let pessoas = client.database(&db).collection::<Document>("pessoas");
+        assert_eq!(
+            pessoas.count_documents(doc! {}).await.unwrap(),
+            1,
+            "{}",
+            t.name
+        );
+        let mut listed: Vec<String> = client
+            .database(&db)
+            .list_collection_names()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|n| !n.starts_with("system."))
+            .collect();
+        listed.sort();
+        assert_eq!(listed, ["pessoas", "so_email"], "{}", t.name);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sample_size_is_honored() {
+    for t in targets() {
+        let scratch = Scratch::new(&t, "sample_size");
+        let name = scratch.name().to_string();
+        seed(
+            &t,
+            &name,
+            (0..20)
+                .map(|i| doc! {"_id": i, "a": 1, format!("k{i}"): i})
+                .collect(),
+        )
+        .await;
+        let mut c = ctx();
+        c.mongo.sample_size = 1;
+        let mut s = open_with(&config(&t), None, &c, true).await;
+        let d = s
+            .describe_table(DB, &name)
+            .await
+            .unwrap_or_else(|e| panic!("{}: {e}", t.name));
+        let got = names(&d.columns);
+        assert_eq!(got.len(), 3, "{}: {got:?}", t.name);
+        assert_eq!(&got[..2], ["_id", "a"], "{}", t.name);
+        assert!(got[2].starts_with('k'), "{}: {got:?}", t.name);
     }
 }
