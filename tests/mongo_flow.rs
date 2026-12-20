@@ -137,13 +137,14 @@ fn runs_without_parameters_snippets_or_confirmation() {
     });
     t.plain(KeyCode::Esc);
     assert!(t.app.tabs().active().completion.is_none());
-    // No snippets: `sel` stays what was typed.
+    // No snippets: `sel` stays what was typed, and the `Tab` indents.
     t.type_str("sel");
     t.plain(KeyCode::Tab);
-    assert!(!t.app.tabs().active().buffer.text().contains("SELECT"));
-    for _ in 0..3 {
+    assert_eq!(t.app.tabs().active().buffer.text(), "db.sel  ");
+    for _ in 0..5 {
         t.plain(KeyCode::Backspace);
     }
+    assert_eq!(t.app.tabs().active().buffer.text(), "db.");
     t.type_str("c.find({s: `${'x'}`})");
     t.keys("<F5>");
     t.pump_until("rows", TIMEOUT, |a| {

@@ -930,13 +930,16 @@ impl App {
     /// prefix, where the list offers snippets, the snippet expands; `false`
     /// otherwise (the `Tab` indents).
     fn expand_typed_snippet(&mut self, tab_id: u64) -> bool {
+        // MongoDB has no snippets: its `Tab` analyzes nothing.
+        if self.sql_dialect_of(tab_id).is_none() {
+            return false;
+        }
         let Some(tab) = self.tabs.get(tab_id) else {
             return false;
         };
         if tab.buffer.selection().is_some() {
             return false;
         }
-        // MongoDB has no snippets.
         let Some(Analyzed {
             analysis: Analysis::Sql { context, dialect },
             enter,
