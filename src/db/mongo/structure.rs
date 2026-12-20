@@ -77,6 +77,7 @@ impl Inference {
     }
 
     /// How many documents were added.
+    #[cfg(test)]
     pub fn documents(&self) -> usize {
         self.nodes[ROOT].seen
     }
@@ -248,7 +249,13 @@ fn index_of(doc: &Document) -> Option<IndexInfo> {
     Some(IndexInfo {
         name: name.to_string(),
         columns,
-        unique: name == "_id_" || doc.get_bool("unique").unwrap_or(false),
+        // A legacy index may hold `unique: 1`.
+        unique: name == "_id_"
+            || match doc.get("unique") {
+                Some(Bson::Boolean(b)) => *b,
+                Some(other) => number(other).is_some_and(|n| n != 0.0),
+                None => false,
+            },
         ttl_seconds: doc
             .get("expireAfterSeconds")
             .and_then(number)
@@ -403,6 +410,12 @@ mod tests {
             // Directions and TTLs in the other numeric types the server may store.
             doc! {"v": 2, "key": {"a": 1.0, "b": -1_i64}, "name": "ab", "expireAfterSeconds": 60_i64},
             doc! {"v": 2, "key": {"c": 1_i64}, "name": "c", "expireAfterSeconds": 90.0},
+            // A legacy numeric `unique`: true when not zero.
+            doc! {"v": 1, "key": {"u1": 1}, "name": "u1", "unique": 1},
+            doc! {"v": 1, "key": {"u2": 1}, "name": "u2", "unique": 1_i64},
+            doc! {"v": 1, "key": {"u3": 1}, "name": "u3", "unique": 1.0},
+            doc! {"v": 1, "key": {"u0": 1}, "name": "u0", "unique": 0},
+            doc! {"v": 1, "key": {"uf": 1}, "name": "uf", "unique": false},
             doc! {"v": 2, "name": "broken"},
         ];
         let got: Vec<_> = indexes(&docs)
@@ -431,6 +444,11 @@ mod tests {
                 (s("h"), s("h hashed"), false, None, false),
                 (s("ab"), s("a,b -1"), false, Some(60), false),
                 (s("c"), s("c"), false, Some(90), false),
+                (s("u1"), s("u1"), true, None, false),
+                (s("u2"), s("u2"), true, None, false),
+                (s("u3"), s("u3"), true, None, false),
+                (s("u0"), s("u0"), false, None, false),
+                (s("uf"), s("uf"), false, None, false),
             ]
         );
     }
