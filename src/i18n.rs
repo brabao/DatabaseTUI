@@ -1086,6 +1086,8 @@ pub enum Msg {
     MongoContextLost,
     /// MongoDB connect: a `mongodb+srv://` connection with an SSH tunnel.
     MongoSrvWithSsh,
+    /// MongoDB metadata: collection `{name}` is not in database `{db}`.
+    MongoNoCollection,
     /// SSH resolution line: the agent is used.
     FormSshAgent,
     /// SSH resolution line: this key is used (`{key}`).
@@ -3204,6 +3206,10 @@ pub(crate) fn text(l: Locale, msg: Msg) -> &'static str {
             "mongodb+srv:// não passa por túnel SSH: o túnel chega a um único host. Use o host e \
              a porta de um membro."
         }
+        (Locale::En, Msg::MongoNoCollection) => {
+            "collection '{name}' does not exist in database '{db}'"
+        }
+        (Locale::PtBr, Msg::MongoNoCollection) => "a coleção '{name}' não existe no banco '{db}'",
         (Locale::En | Locale::PtBr, Msg::FormSshAgent) => "agent",
         (Locale::En, Msg::FormSshKeyNamed) => "key {key}",
         (Locale::PtBr, Msg::FormSshKeyNamed) => "chave {key}",

@@ -4,7 +4,8 @@
 //! JSON; [`barrier`] classifies operations; [`backend`] is the trait the engine and the
 //! session use for all I/O; [`engine`] is the embedded JavaScript engine that runs a
 //! session's statements; [`session`] is the [`Session`] over it, which
-//! [`MongoDriver`] opens; [`structure`] infers a collection's fields from sampled documents.
+//! [`MongoDriver`] opens; [`structure`] infers a collection's fields from sampled documents
+//! and reads its indexes.
 //! The official driver is the production backend: `client` wraps it and `connect` builds its
 //! options (TLS, credentials, the SSH tunnel's SOCKS5 front).
 
@@ -25,6 +26,9 @@ use self::backend::MongoBackend;
 use self::session::MongoSession;
 use crate::db::types::DriverKind;
 use crate::db::{ConnectTarget, DbError, Driver, Session};
+
+/// The database `db` starts on when the connection names none, as in mongosh.
+pub const DEFAULT_DATABASE: &str = "test";
 
 /// The MongoDB driver: opens a [`MongoSession`] over a [`MongoBackend`].
 #[derive(Default)]

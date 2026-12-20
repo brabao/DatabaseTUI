@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use bson::{Bson, Document};
+use bson::{doc, Bson, Document};
 
 use crate::db::mongo::convert::bson_type_name;
 use crate::db::types::{ColumnInfo, IndexInfo};
@@ -207,6 +207,13 @@ impl Inference {
     }
 }
 
+/// The pipeline that samples `size` documents of a collection: a single `$sample` stage,
+/// which the barrier classes as a read.
+pub fn sample_pipeline(size: usize) -> Vec<Document> {
+    let size = i64::try_from(size).unwrap_or(i64::MAX);
+    vec![doc! {"$sample": {"size": size}}]
+}
+
 /// Converts the documents of `listIndexes` into [`IndexInfo`], in the server's order.
 ///
 /// A document without `name` or `key` is skipped. A numeric key value is a direction
@@ -263,7 +270,20 @@ fn number(value: &Bson) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::mongo::barrier::{class_of, Op, OpClass};
     use bson::doc;
+
+    #[test]
+    fn the_sample_is_a_read() {
+        assert_eq!(
+            sample_pipeline(100),
+            vec![doc! {"$sample": {"size": 100_i64}}]
+        );
+        assert_eq!(
+            class_of(Op::Aggregate(&sample_pipeline(100))),
+            OpClass::Read
+        );
+    }
 
     fn cols(docs: &[Document]) -> Vec<(String, String, bool, bool)> {
         let mut inf = Inference::new();

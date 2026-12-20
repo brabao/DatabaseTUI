@@ -25,6 +25,13 @@
 //! of the statement that opened it, so cancelling the later one stops its read in the
 //! process but does not kill that `getMore` on the server, which ends by itself.
 //!
+//! **Structure.** `describe_table` and `schema_columns` infer a collection's fields from a
+//! sample of its documents (`aggregate` with a single `$sample` stage, under `maxTimeMS`),
+//! read 16 documents at a time; `schema_columns` samples at most four collections at once,
+//! and a collection whose sample fails with a query error (a broken view) has no fields there
+//! rather than failing the database (plan decisions 2 to 5). Every operation the session
+//! makes by itself (the listings and the sample) goes through the barrier first.
+//!
 //! **Watchdog.** QuickJS-ng drops the interrupt in a few shapes of code (a job that queues
 //! itself again inside a loop that catches everything, see the engine's documentation). When
 //! the engine has not answered three seconds after a cancel, the session answers
@@ -45,18 +52,21 @@ use async_trait::async_trait;
 use bson::{doc, Bson, Document};
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::runtime::Handle;
+use tokio::task::JoinSet;
 
-use super::backend::{DocStream, MongoBackend};
-use super::barrier::Policy;
+use super::backend::{CursorRequest, DatabaseEntry, DocStream, MongoBackend};
+use super::barrier::{class_of, Op, OpClass, Policy};
 use super::convert::{scalar_rows, Shape};
 use super::engine::{
     op_comment, CursorSource, Engine, EngineConfig, EngineLimits, Evaluated, Final, Interrupter,
     PendingCursor,
 };
+use super::structure::{self, sample_pipeline, Inference};
+use super::DEFAULT_DATABASE;
 use crate::config::connections::ConnectionParams;
 use crate::db::types::{
-    ExecSummary, ForeignKey, Product, RowSink, SchemaInfo, ServerVersion, SinkMsg, StatementKind,
-    TableColumns, TableDetail, TableInfo, TableType, TxMode, TxState,
+    ColumnInfo, ExecSummary, ForeignKey, Product, RowSink, SchemaInfo, ServerVersion, SinkMsg,
+    StatementKind, TableColumns, TableDetail, TableInfo, TableType, TxMode, TxState,
 };
 use crate::db::{CancelHandle, ConnectTarget, DbError, Session};
 use crate::i18n::{tr, trf, Msg};
@@ -72,8 +82,15 @@ const BATCH: usize = 100;
 /// still gives the tab back quickly.
 pub const WATCHDOG: Duration = Duration::from_secs(3);
 
-/// The database `db` starts on when the connection names none, as in mongosh.
-const DEFAULT_DATABASE: &str = "test";
+/// The most collections `schema_columns` samples at the same time (spec §7.7).
+const SAMPLE_PARALLEL: usize = 4;
+
+/// The server-side time limit of one sample, in milliseconds: a heavy view cannot hold the
+/// metadata worker longer.
+const SAMPLE_TIME_MS: u64 = 15_000;
+
+/// The sampled documents read (and added to the inference) at a time.
+const SAMPLE_BATCH: usize = 16;
 
 /// A session on a MongoDB server (see the module documentation).
 pub struct MongoSession {
@@ -99,6 +116,8 @@ pub struct MongoSession {
     context_lost: bool,
     /// The JavaScript engine's heap and stack limits (`[mongodb]`).
     limits: EngineLimits,
+    /// The documents sampled per collection to infer its fields (`[mongodb]`).
+    sample_size: usize,
 }
 
 impl MongoSession {
@@ -135,6 +154,7 @@ impl MongoSession {
             engine: None,
             context_lost: false,
             limits: EngineLimits::from(&target.mongo),
+            sample_size: usize::try_from(target.mongo.sample_size).unwrap_or(usize::MAX),
         }
     }
 
@@ -146,6 +166,11 @@ impl MongoSession {
     /// The operation comment of the current generation.
     fn comment(&self) -> String {
         op_comment(&self.tag, self.generation)
+    }
+
+    /// `Ok` when the barrier lets operation `op` of class `class` through (plan decision 3).
+    fn allow(&self, op: &str, class: OpClass) -> Result<(), DbError> {
+        self.policy.check(op, class)
     }
 
     /// Runs statement `sql` of generation `generation`.
@@ -177,7 +202,7 @@ impl MongoSession {
             }
             Some(ShellCommand::ShowDatabases) => {
                 let comment = self.comment();
-                let dbs = race(&stop, generation, self.backend.list_databases(&comment)).await?;
+                let dbs = race(&stop, generation, self.databases(&comment)).await?;
                 let docs = dbs
                     .into_iter()
                     .map(|e| {
@@ -324,12 +349,19 @@ impl MongoSession {
         Ok(())
     }
 
+    /// The databases the user may see (`listDatabases`).
+    async fn databases(&self, comment: &str) -> Result<Vec<DatabaseEntry>, DbError> {
+        self.allow("listDatabases", class_of(Op::ListDatabases))?;
+        self.backend.list_databases(comment).await
+    }
+
     /// The collections and views of `db` by name, without the `system.*` ones.
     async fn collections(
         &self,
         db: &str,
         comment: &str,
     ) -> Result<Vec<(String, TableType)>, DbError> {
+        self.allow("listCollections", class_of(Op::ListCollections))?;
         let infos = self.backend.list_collections(db, comment).await?;
         let mut out: Vec<(String, TableType)> = infos
             .iter()
@@ -435,7 +467,7 @@ impl Session for MongoSession {
     }
 
     async fn list_schemas(&mut self) -> Result<Vec<SchemaInfo>, DbError> {
-        match self.backend.list_databases(&self.comment()).await {
+        match self.databases(&self.comment()).await {
             Ok(dbs) => Ok(dbs
                 .into_iter()
                 .map(|d| SchemaInfo { name: d.name })
@@ -462,16 +494,40 @@ impl Session for MongoSession {
     }
 
     async fn describe_table(&mut self, schema: &str, table: &str) -> Result<TableDetail, DbError> {
-        // Sampled fields and indexes arrive in stage 2b.
+        let comment = self.comment();
+        let colls = self.collections(schema, &comment).await?;
+        let Some(kind) = colls.into_iter().find(|(n, _)| n == table).map(|(_, k)| k) else {
+            return Err(DbError::Query {
+                message: trf(Msg::MongoNoCollection, &[("name", &table), ("db", &schema)]),
+                position: None,
+            });
+        };
+        let columns = sample(
+            self.backend.clone(),
+            self.policy,
+            schema.to_string(),
+            table.to_string(),
+            self.sample_size,
+            comment.clone(),
+        )
+        .await?;
+        // The server refuses `listIndexes` on a view (code 166): a view has none.
+        let indexes = if kind == TableType::View {
+            Vec::new()
+        } else {
+            let op = format!("db.{table}.getIndexes");
+            self.allow(&op, class_of(Op::ListIndexes))?;
+            structure::indexes(&self.backend.list_indexes(schema, table, &comment).await?)
+        };
         Ok(TableDetail {
             table: TableInfo {
                 schema: schema.to_string(),
                 name: table.to_string(),
-                kind: TableType::Table,
+                kind,
                 partition_of: None,
             },
-            columns: Vec::new(),
-            indexes: Vec::new(),
+            columns,
+            indexes,
             foreign_keys: Vec::new(),
         })
     }
@@ -484,9 +540,85 @@ impl Session for MongoSession {
         Ok(Vec::new())
     }
 
-    async fn schema_columns(&mut self, _schema: &str) -> Result<Vec<TableColumns>, DbError> {
-        Ok(Vec::new())
+    async fn schema_columns(&mut self, schema: &str) -> Result<Vec<TableColumns>, DbError> {
+        let comment = self.comment();
+        let colls = self.collections(schema, &comment).await?;
+        let mut out: Vec<TableColumns> = colls
+            .iter()
+            .map(|(name, _)| TableColumns {
+                table: name.clone(),
+                columns: Vec::new(),
+            })
+            .collect();
+        let mut pending = colls.into_iter().map(|(name, _)| name).enumerate();
+        let mut running = JoinSet::new();
+        loop {
+            while running.len() < SAMPLE_PARALLEL {
+                let Some((index, coll)) = pending.next() else {
+                    break;
+                };
+                let sampled = sample(
+                    self.backend.clone(),
+                    self.policy,
+                    schema.to_string(),
+                    coll,
+                    self.sample_size,
+                    comment.clone(),
+                );
+                running.spawn(async move { (index, sampled.await) });
+            }
+            let Some(joined) = running.join_next().await else {
+                break;
+            };
+            let (index, sampled) = joined.map_err(|e| DbError::ConnectionLost(e.to_string()))?;
+            match sampled {
+                Ok(columns) => out[index].columns = columns,
+                // A broken view: no fields, the rest of the database still listed.
+                Err(DbError::Query { .. }) => {}
+                Err(e) => {
+                    running.abort_all();
+                    return Err(e);
+                }
+            }
+        }
+        Ok(out)
     }
+}
+
+/// The fields of `db.coll` inferred from a sample of `size` documents (plan decision 2): the
+/// barrier first, then an `aggregate` with a single `$sample` stage under [`SAMPLE_TIME_MS`],
+/// read [`SAMPLE_BATCH`] documents at a time, each batch added to the inference and let go.
+async fn sample(
+    backend: Arc<dyn MongoBackend>,
+    policy: Policy,
+    db: String,
+    coll: String,
+    size: usize,
+    comment: String,
+) -> Result<Vec<ColumnInfo>, DbError> {
+    let pipeline = sample_pipeline(size);
+    let op = format!("db.{coll}.aggregate");
+    policy.check(&op, class_of(Op::Aggregate(&pipeline)))?;
+    let req = CursorRequest::Aggregate {
+        db,
+        coll: Some(coll),
+        pipeline,
+        batch_size: Some(u32::try_from(size.min(1000)).unwrap_or(1000)),
+        max_time_ms: Some(SAMPLE_TIME_MS),
+        hint: None,
+    };
+    let mut stream = backend.open_cursor(&req, &comment).await?;
+    let mut inference = Inference::new();
+    loop {
+        let batch = stream.next_batch(SAMPLE_BATCH).await?;
+        if batch.is_empty() {
+            break;
+        }
+        for doc in &batch {
+            inference.add(doc);
+        }
+    }
+    Ok(inference.columns())
 }
 
 /// The summary of a statement that changed nothing.
@@ -644,6 +776,7 @@ async fn send_values(out: &mut Out, values: &[Bson]) {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -653,7 +786,8 @@ mod tests {
     use crate::config::connections::{
         ConnectionConfig, ConnectionParams, PasswordMode, TlsMode, TxDefault,
     };
-    use crate::db::testing::{register_fake_docs, FakeDocs};
+    use crate::config::settings::MongoSettings;
+    use crate::db::testing::{fake_docs_backend, register_fake_docs, FakeDocs};
     use crate::db::types::{DriverKind, Value};
     use crate::db::{open_session, ConnectContext};
     use crate::secrets::{MemorySecretStore, Secrets};
@@ -702,6 +836,151 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    /// The connect target of [`config`]`(host)`, with the default `[mongodb]` settings.
+    fn target(host: &str) -> ConnectTarget {
+        ConnectTarget {
+            config: config(host),
+            database: None,
+            password: None,
+            timeout: Duration::from_secs(10),
+            via: None,
+            read_only: false,
+            agent: false,
+            mongo: MongoSettings::default(),
+        }
+    }
+
+    /// A backend that delegates to another, sleeps `delay` before each batch and counts the
+    /// cursors open at the same time.
+    struct CountingBackend {
+        inner: Arc<dyn MongoBackend>,
+        delay: Duration,
+        open: Arc<AtomicUsize>,
+        max: Arc<AtomicUsize>,
+    }
+
+    impl CountingBackend {
+        fn new(inner: Arc<dyn MongoBackend>, delay: Duration) -> CountingBackend {
+            CountingBackend {
+                inner,
+                delay,
+                open: Arc::default(),
+                max: Arc::default(),
+            }
+        }
+
+        /// The most cursors that were open at the same time.
+        fn max_in_flight(&self) -> usize {
+            self.max.load(Ordering::SeqCst)
+        }
+    }
+
+    /// A cursor of [`CountingBackend`]: slow, and counted until dropped.
+    struct CountingStream {
+        inner: Box<dyn DocStream>,
+        delay: Duration,
+        open: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl DocStream for CountingStream {
+        async fn next_batch(&mut self, max: usize) -> Result<Vec<Document>, DbError> {
+            tokio::time::sleep(self.delay).await;
+            self.inner.next_batch(max).await
+        }
+    }
+
+    impl Drop for CountingStream {
+        fn drop(&mut self) {
+            self.open.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl MongoBackend for CountingBackend {
+        async fn server_version(&self) -> Result<String, DbError> {
+            self.inner.server_version().await
+        }
+
+        async fn list_databases(&self, comment: &str) -> Result<Vec<DatabaseEntry>, DbError> {
+            self.inner.list_databases(comment).await
+        }
+
+        async fn list_collections(
+            &self,
+            db: &str,
+            comment: &str,
+        ) -> Result<Vec<Document>, DbError> {
+            self.inner.list_collections(db, comment).await
+        }
+
+        async fn open_cursor(
+            &self,
+            req: &CursorRequest,
+            comment: &str,
+        ) -> Result<Box<dyn DocStream>, DbError> {
+            let inner = self.inner.open_cursor(req, comment).await?;
+            let now = self.open.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max.fetch_max(now, Ordering::SeqCst);
+            Ok(Box::new(CountingStream {
+                inner,
+                delay: self.delay,
+                open: self.open.clone(),
+            }))
+        }
+
+        async fn count_documents(
+            &self,
+            db: &str,
+            coll: &str,
+            filter: Document,
+            skip: Option<u64>,
+            limit: Option<u64>,
+            comment: &str,
+        ) -> Result<u64, DbError> {
+            self.inner
+                .count_documents(db, coll, filter, skip, limit, comment)
+                .await
+        }
+
+        async fn estimated_count(
+            &self,
+            db: &str,
+            coll: &str,
+            comment: &str,
+        ) -> Result<u64, DbError> {
+            self.inner.estimated_count(db, coll, comment).await
+        }
+
+        async fn distinct(
+            &self,
+            db: &str,
+            coll: &str,
+            key: &str,
+            filter: Document,
+            comment: &str,
+        ) -> Result<Vec<Bson>, DbError> {
+            self.inner.distinct(db, coll, key, filter, comment).await
+        }
+
+        async fn list_indexes(
+            &self,
+            db: &str,
+            coll: &str,
+            comment: &str,
+        ) -> Result<Vec<Document>, DbError> {
+            self.inner.list_indexes(db, coll, comment).await
+        }
+
+        async fn run_command(&self, db: &str, cmd: Document) -> Result<Document, DbError> {
+            self.inner.run_command(db, cmd).await
+        }
+
+        async fn kill_ops(&self, comment: &str) -> Result<usize, DbError> {
+            self.inner.kill_ops(comment).await
+        }
     }
 
     /// Runs `js`, collecting the sink in a task of its own while `execute` runs (a channel
@@ -980,7 +1259,15 @@ mod tests {
         );
         assert!(s.search_path().await.unwrap().is_empty());
         assert!(s.foreign_keys("loja").await.unwrap().is_empty());
-        assert!(s.schema_columns("loja").await.unwrap().is_empty());
+        // Every collection and view, by name, `system.*` left out; nothing in them to sample.
+        let empty = |table: &str| TableColumns {
+            table: table.into(),
+            columns: Vec::new(),
+        };
+        assert_eq!(
+            s.schema_columns("loja").await.unwrap(),
+            [empty("a"), empty("v")]
+        );
         // Without permission for listDatabases: the connection's database (here, none: "test").
         register_fake_docs(
             FakeDocs::new("fake://sess-meta-deny")
@@ -997,6 +1284,152 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["test"]
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn describe_samples_fields_and_lists_indexes() {
+        let docs: Vec<Document> = (0..8)
+            .map(|i| {
+                if i == 6 {
+                    doc! {"_id": i, "email": "x", "tarde": true}
+                } else {
+                    doc! {"_id": i, "email": "x"}
+                }
+            })
+            .collect();
+        let server = register_fake_docs(
+            FakeDocs::new("fake://sess-describe")
+                .collection("loja", "c", docs)
+                .indexes(
+                    "loja",
+                    "c",
+                    vec![
+                        doc! {"v": 2, "key": {"_id": 1}, "name": "_id_"},
+                        doc! {"v": 2, "key": {"email": 1}, "name": "email_1", "unique": true},
+                    ],
+                ),
+        );
+        let mut ctx = ctx();
+        ctx.mongo.sample_size = 5; // the fake samples the first five: `tarde` is not seen
+        let mut s = open_session(
+            &config("fake://sess-describe"),
+            None,
+            &ctx,
+            Duration::from_secs(10),
+            true,
+        )
+        .await
+        .unwrap();
+        let d = s.describe_table("loja", "c").await.unwrap();
+        assert_eq!(d.table.kind, TableType::Table);
+        let names: Vec<&str> = d.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["_id", "email"]);
+        assert!(d.columns[0].primary_key);
+        assert_eq!(
+            d.indexes
+                .iter()
+                .map(|i| (i.name.as_str(), i.unique))
+                .collect::<Vec<_>>(),
+            [("_id_", true), ("email_1", true)]
+        );
+        assert!(d.foreign_keys.is_empty());
+        assert_eq!(
+            server.cursor_requests(),
+            vec![CursorRequest::Aggregate {
+                db: "loja".into(),
+                coll: Some("c".into()),
+                pipeline: sample_pipeline(5),
+                batch_size: Some(5),
+                max_time_ms: Some(15_000),
+                hint: None
+            }]
+        );
+        let ops = server.ops();
+        for op in [
+            "listCollections loja",
+            "aggregate loja.c",
+            "close loja.c",
+            "listIndexes loja.c",
+        ] {
+            assert!(ops.contains(&op.to_string()), "{op}: {ops:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn describe_a_view_skips_indexes_and_a_missing_collection_errs() {
+        let server = register_fake_docs(
+            FakeDocs::new("fake://sess-view")
+                .collection("loja", "c", vec![doc! {"_id": 1}])
+                .view("loja", "v"),
+        );
+        let mut s = open("fake://sess-view", false).await;
+        let v = s.describe_table("loja", "v").await.unwrap();
+        assert_eq!((v.table.kind, v.indexes.len()), (TableType::View, 0));
+        assert!(!server.ops().contains(&"listIndexes loja.v".to_string()));
+        let err = s.describe_table("loja", "nope").await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            trf(
+                Msg::MongoNoCollection,
+                &[("name", &"nope"), ("db", &"loja")]
+            )
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn schema_columns_samples_every_collection_four_at_a_time() {
+        // Ten collections, `c3` fails like a broken view, every batch takes 30 ms; a wrapper
+        // backend counts the cursors open at once.
+        let mut fake = FakeDocs::new("fake://sess-schema");
+        for i in 0..10 {
+            fake = fake.collection(
+                "loja",
+                &format!("c{i}"),
+                vec![doc! {"_id": 1, format!("f{i}"): i}],
+            );
+        }
+        fake = fake.fail_aggregate(
+            "loja",
+            "c3",
+            DbError::Query {
+                message: "bad view".into(),
+                position: None,
+            },
+        );
+        register_fake_docs(fake);
+        let counting = Arc::new(CountingBackend::new(
+            fake_docs_backend("fake://sess-schema").unwrap(),
+            Duration::from_millis(30),
+        ));
+        let mut s = MongoSession::new(
+            counting.clone(),
+            &target("fake://sess-schema"),
+            "8.0.4".into(),
+        );
+        let cols = s.schema_columns("loja").await.unwrap();
+        assert_eq!(
+            cols.iter().map(|t| t.table.as_str()).collect::<Vec<_>>(),
+            (0..10).map(|i| format!("c{i}")).collect::<Vec<_>>()
+        );
+        assert!(cols[3].columns.is_empty());
+        assert_eq!(cols[4].columns[1].name, "f4");
+        assert!(
+            (2..=4).contains(&counting.max_in_flight()),
+            "{}",
+            counting.max_in_flight()
+        );
+        // Anything but a query error stops the whole schema.
+        register_fake_docs(
+            FakeDocs::new("fake://sess-schema-lost")
+                .collection("loja", "a", vec![])
+                .collection("loja", "b", vec![])
+                .fail_aggregate("loja", "b", DbError::ConnectionLost("gone".into())),
+        );
+        let mut s = open("fake://sess-schema-lost", false).await;
+        assert!(matches!(
+            s.schema_columns("loja").await,
+            Err(DbError::ConnectionLost(_))
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread")]
