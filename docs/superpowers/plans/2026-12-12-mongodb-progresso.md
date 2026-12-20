@@ -459,6 +459,7 @@ vai com a sua task.
 | Task | Estado | Commits |
 |---|---|---|
 | 1. servidor falso estrito (regex e arrays) e lotes contados | concluída, revisão limpa | `e57ee04` |
+| 2. `class extends class`/`function` e `let static`/`let yield` | concluída, revisão limpa | `f3ccfeb` |
 
 ## Fork do driver
 
