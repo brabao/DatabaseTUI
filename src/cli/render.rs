@@ -521,6 +521,50 @@ mod tests {
         }
     }
 
+    fn outcome_named(names: &[&str], rows: Vec<Vec<Value>>) -> QueryOutcome {
+        let mut o = outcome(rows, false);
+        o.columns = names
+            .iter()
+            .map(|n| Column {
+                name: (*n).into(),
+                type_name: "text".into(),
+            })
+            .collect();
+        o
+    }
+
+    #[test]
+    fn query_json_keeps_column_order() {
+        let o = outcome_named(
+            &["z", "a", "m"],
+            vec![vec![Value::Int(1), Value::Int(2), Value::Int(3)]],
+        );
+        let mut out = Vec::new();
+        query(
+            &mut out,
+            &mut io::sink(),
+            OutFormat::Json,
+            &o,
+            None,
+            Dialect::Postgres,
+        )
+        .unwrap();
+        let v: Json = serde_json::from_slice(&out).unwrap();
+        let keys = |j: &Json| -> Vec<String> { j.as_object().unwrap().keys().cloned().collect() };
+        assert_eq!(keys(&v["rows"][0]), ["z", "a", "m"]);
+        assert_eq!(
+            keys(&v),
+            [
+                "columns",
+                "rows",
+                "row_count",
+                "truncated",
+                "rows_affected",
+                "elapsed_ms"
+            ]
+        );
+    }
+
     fn write_outcome(affected: u64, implicit_commit: bool) -> QueryOutcome {
         QueryOutcome {
             columns: vec![],

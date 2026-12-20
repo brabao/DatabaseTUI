@@ -7,15 +7,15 @@ expression: "serde_json::to_string_pretty(&tools(&policy(true, false))).unwrap()
     "name": "list_connections",
     "description": "List the saved connections this server can use: name, group, engine, target, database, whether it is a production connection, and \"access\": \"read\" or \"write\" (what this server allows on it). Start here. Never shows a password.",
     "inputSchema": {
-      "additionalProperties": false,
+      "type": "object",
       "properties": {
         "group": {
-          "description": "Only the connections of this group.",
-          "type": "string"
+          "type": "string",
+          "description": "Only the connections of this group."
         }
       },
       "required": [],
-      "type": "object"
+      "additionalProperties": false
     },
     "annotations": {
       "readOnlyHint": true,
@@ -28,25 +28,25 @@ expression: "serde_json::to_string_pretty(&tools(&policy(true, false))).unwrap()
     "name": "list_schemas",
     "description": "List the schemas of a connection (the databases, on MySQL and MariaDB).",
     "inputSchema": {
-      "additionalProperties": false,
+      "type": "object",
       "properties": {
         "connection": {
-          "description": "Name (any case) or id of a saved connection, as list_connections shows it.",
-          "type": "string"
-        },
-        "database": {
-          "description": "A database other than the connection's own (optional; MySQL/MariaDB call it a schema too).",
-          "type": "string"
+          "type": "string",
+          "description": "Name (any case) or id of a saved connection, as list_connections shows it."
         },
         "group": {
-          "description": "Group (company or client folder) of the connection, as list_connections shows it; give it when the user names one, or when two connections share a name.",
-          "type": "string"
+          "type": "string",
+          "description": "Group (company or client folder) of the connection, as list_connections shows it; give it when the user names one, or when two connections share a name."
+        },
+        "database": {
+          "type": "string",
+          "description": "A database other than the connection's own (optional; MySQL/MariaDB call it a schema too)."
         }
       },
       "required": [
         "connection"
       ],
-      "type": "object"
+      "additionalProperties": false
     },
     "annotations": {
       "readOnlyHint": true,
@@ -59,29 +59,29 @@ expression: "serde_json::to_string_pretty(&tools(&policy(true, false))).unwrap()
     "name": "list_tables",
     "description": "List the tables and views of a schema, with their type.",
     "inputSchema": {
-      "additionalProperties": false,
+      "type": "object",
       "properties": {
         "connection": {
-          "description": "Name (any case) or id of a saved connection, as list_connections shows it.",
-          "type": "string"
-        },
-        "database": {
-          "description": "A database other than the connection's own (optional; MySQL/MariaDB call it a schema too).",
-          "type": "string"
+          "type": "string",
+          "description": "Name (any case) or id of a saved connection, as list_connections shows it."
         },
         "group": {
-          "description": "Group (company or client folder) of the connection, as list_connections shows it; give it when the user names one, or when two connections share a name.",
-          "type": "string"
+          "type": "string",
+          "description": "Group (company or client folder) of the connection, as list_connections shows it; give it when the user names one, or when two connections share a name."
         },
         "schema": {
-          "description": "Schema name (optional; default: the connection's default schema, such as public or main).",
-          "type": "string"
+          "type": "string",
+          "description": "Schema name (optional; default: the connection's default schema, such as public or main)."
+        },
+        "database": {
+          "type": "string",
+          "description": "A database other than the connection's own (optional; MySQL/MariaDB call it a schema too)."
         }
       },
       "required": [
         "connection"
       ],
-      "type": "object"
+      "additionalProperties": false
     },
     "annotations": {
       "readOnlyHint": true,
@@ -94,34 +94,34 @@ expression: "serde_json::to_string_pretty(&tools(&policy(true, false))).unwrap()
     "name": "describe_table",
     "description": "Describe one table or view: columns (type, nullable, default, primary key), foreign keys in both directions and indexes. Use it instead of guessing column names.",
     "inputSchema": {
-      "additionalProperties": false,
+      "type": "object",
       "properties": {
         "connection": {
-          "description": "Name (any case) or id of a saved connection, as list_connections shows it.",
-          "type": "string"
-        },
-        "database": {
-          "description": "A database other than the connection's own (optional; MySQL/MariaDB call it a schema too).",
-          "type": "string"
+          "type": "string",
+          "description": "Name (any case) or id of a saved connection, as list_connections shows it."
         },
         "group": {
-          "description": "Group (company or client folder) of the connection, as list_connections shows it; give it when the user names one, or when two connections share a name.",
-          "type": "string"
-        },
-        "schema": {
-          "description": "Schema name (optional).",
-          "type": "string"
+          "type": "string",
+          "description": "Group (company or client folder) of the connection, as list_connections shows it; give it when the user names one, or when two connections share a name."
         },
         "table": {
-          "description": "Table or view name; schema.table also works.",
-          "type": "string"
+          "type": "string",
+          "description": "Table or view name; schema.table also works."
+        },
+        "schema": {
+          "type": "string",
+          "description": "Schema name (optional)."
+        },
+        "database": {
+          "type": "string",
+          "description": "A database other than the connection's own (optional; MySQL/MariaDB call it a schema too)."
         }
       },
       "required": [
         "connection",
         "table"
       ],
-      "type": "object"
+      "additionalProperties": false
     },
     "annotations": {
       "readOnlyHint": true,
@@ -134,36 +134,36 @@ expression: "serde_json::to_string_pretty(&tools(&policy(true, false))).unwrap()
     "name": "query",
     "description": "Run exactly one read-only SQL statement (SELECT, WITH, SHOW, EXPLAIN, ...) and return its columns and rows as JSON. The database itself enforces read-only: a statement that writes is refused before it runs. Select only the columns you need.",
     "inputSchema": {
-      "additionalProperties": false,
+      "type": "object",
       "properties": {
         "connection": {
-          "description": "Name (any case) or id of a saved connection, as list_connections shows it.",
-          "type": "string"
-        },
-        "database": {
-          "description": "A database other than the connection's own (optional; MySQL/MariaDB call it a schema too).",
-          "type": "string"
+          "type": "string",
+          "description": "Name (any case) or id of a saved connection, as list_connections shows it."
         },
         "group": {
-          "description": "Group (company or client folder) of the connection, as list_connections shows it; give it when the user names one, or when two connections share a name.",
-          "type": "string"
-        },
-        "limit": {
-          "description": "Most rows to return (default 200, at most 1000). A cut result says \"truncated\": true.",
-          "maximum": 1000,
-          "minimum": 1,
-          "type": "integer"
+          "type": "string",
+          "description": "Group (company or client folder) of the connection, as list_connections shows it; give it when the user names one, or when two connections share a name."
         },
         "sql": {
-          "description": "Exactly one SQL statement, in the connection's dialect.",
-          "type": "string"
+          "type": "string",
+          "description": "Exactly one SQL statement, in the connection's dialect."
+        },
+        "database": {
+          "type": "string",
+          "description": "A database other than the connection's own (optional; MySQL/MariaDB call it a schema too)."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000,
+          "description": "Most rows to return (default 200, at most 1000). A cut result says \"truncated\": true."
         }
       },
       "required": [
         "connection",
         "sql"
       ],
-      "type": "object"
+      "additionalProperties": false
     },
     "annotations": {
       "readOnlyHint": true,
@@ -176,36 +176,36 @@ expression: "serde_json::to_string_pretty(&tools(&policy(true, false))).unwrap()
     "name": "execute",
     "description": "Run exactly one SQL statement that may write (INSERT, UPDATE, DELETE, DDL), in its own transaction: committed when it succeeds, rolled back on an error or a timeout. Returns rows_affected, and the rows of a RETURNING clause. Production connections are read-only here. Use query for reads.",
     "inputSchema": {
-      "additionalProperties": false,
+      "type": "object",
       "properties": {
         "connection": {
-          "description": "Name (any case) or id of a saved connection, as list_connections shows it.",
-          "type": "string"
-        },
-        "database": {
-          "description": "A database other than the connection's own (optional; MySQL/MariaDB call it a schema too).",
-          "type": "string"
+          "type": "string",
+          "description": "Name (any case) or id of a saved connection, as list_connections shows it."
         },
         "group": {
-          "description": "Group (company or client folder) of the connection, as list_connections shows it; give it when the user names one, or when two connections share a name.",
-          "type": "string"
-        },
-        "limit": {
-          "description": "Most rows to return (default 200, at most 1000). A cut result says \"truncated\": true.",
-          "maximum": 1000,
-          "minimum": 1,
-          "type": "integer"
+          "type": "string",
+          "description": "Group (company or client folder) of the connection, as list_connections shows it; give it when the user names one, or when two connections share a name."
         },
         "sql": {
-          "description": "Exactly one SQL statement, in the connection's dialect.",
-          "type": "string"
+          "type": "string",
+          "description": "Exactly one SQL statement, in the connection's dialect."
+        },
+        "database": {
+          "type": "string",
+          "description": "A database other than the connection's own (optional; MySQL/MariaDB call it a schema too)."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000,
+          "description": "Most rows to return (default 200, at most 1000). A cut result says \"truncated\": true."
         }
       },
       "required": [
         "connection",
         "sql"
       ],
-      "type": "object"
+      "additionalProperties": false
     },
     "annotations": {
       "readOnlyHint": false,
