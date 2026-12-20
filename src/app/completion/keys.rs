@@ -63,7 +63,7 @@ pub(in crate::app) struct KeyWatch {
 enum Analysis {
     /// SQL, in the tab's dialect.
     Sql { context: Context, dialect: Dialect },
-    /// The MongoDB shell.
+    /// The MongoDB shell (its offsets count from the cursor's statement).
     Mongo(MongoContext),
 }
 
@@ -628,8 +628,9 @@ impl App {
     /// statements as the whole text would, unless taking it out changes
     /// how the text after it lexes (it held half of a quote or comment),
     /// when the statement may be cut where the buffer's segment ends. In
-    /// the MongoDB shell the cache gives the whole buffer, which
-    /// [`mongo_complete::analyze`] splits itself.
+    /// the MongoDB shell the cache gives the whole buffer, and
+    /// [`mongo_complete::analyze`] reads it from the cursor's statement,
+    /// found by the tab's [`StatementStarts`](crate::mongo::StatementStarts).
     fn analyze_at(&mut self, tab_id: u64) -> Option<Analyzed> {
         let lang = self.language_of(tab_id);
         let tab = self.tabs.get_mut(tab_id)?;
@@ -647,7 +648,8 @@ impl App {
         // From here on, bytes are in `text`, which starts at `start`. The
         // window starts at a char boundary at or before the cut and copies
         // the buffer up to it unchanged, so `cut` is a char boundary of
-        // `text` too (what `mongo_complete::analyze` slices at).
+        // `text` too (what `mongo_complete::analyze` slices at), as is the
+        // statement start it is given text from (a token's start).
         let cut = cut_at - start;
         // The context, the byte of `text` its ranges count from, and those
         // ranges (`Enter`'s, `Tab`'s) from there.
@@ -665,9 +667,12 @@ impl App {
                 )
             }
             Language::MongoShell => {
-                let context = mongo_complete::analyze(&text, cut);
-                let (from, to) = (context.start, context.word_end);
-                (Analysis::Mongo(context), 0, from..cut, from..to)
+                // Only from the cursor's statement (decision 24): its
+                // offsets count from `from`.
+                let from = tab.mongo_starts.window_start(&text, cut);
+                let context = mongo_complete::analyze(&text[from..], cut - from);
+                let (name, to) = (context.start, context.word_end);
+                (Analysis::Mongo(context), from, name..cut - from, name..to)
             }
         };
         // Bytes from `base` → chars of the buffer: the same before the

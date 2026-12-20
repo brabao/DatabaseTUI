@@ -3,9 +3,11 @@
 //! mostly distinct (a number suffix, 3 000 tables per name, plus `id` and
 //! `created_at` everywhere) or all 200 000 distinct.
 //!
-//! The MongoDB shell has the same budget (plan 2b, decision 24): its analysis
-//! reads the script from the start, so a script of 10 000 lines with the
-//! cursor at the end, over a database of 10 000 collections.
+//! The MongoDB shell has the same budget (plan 2b, decision 24): a script of
+//! 10 000 lines with the cursor at the end, over a database of 10 000
+//! collections, measured as the app computes a list after one key: the
+//! tab's statement starts, warm, reused past an edit near the end, then the
+//! analysis of the cursor's statement and the list.
 //!
 //! Ignored by default; run it with
 //! `cargo test --release --test complete_bench -- --ignored --nocapture`.
@@ -17,6 +19,7 @@ use databasetui::db::types::{ColumnInfo, SchemaInfo, TableColumns, TableInfo, Ta
 use databasetui::db::worker::MetadataResponse;
 use databasetui::metadata::{Catalog, LoadState, MetaKey, MetadataCache};
 use databasetui::mongo::complete as mongo_complete;
+use databasetui::mongo::StatementStarts;
 use databasetui::snippets::SnippetStore;
 use databasetui::sql::complete::{analyze, complete, KeywordCase, Request};
 use databasetui::sql::Dialect;
@@ -271,9 +274,16 @@ fn mongo_ten_thousand_lines_under_budget() {
     let script = "db.c00042.find({a: 1})\n".repeat(10_000);
     let mut over = Vec::new();
     for tail in ["db.", "db.c0004", "db.c00042.f", "db.c00042.find()."] {
+        // The tab's starts, warm from a list at the end of the script.
+        let mut starts = StatementStarts::default();
+        let start = Instant::now();
+        starts.window_start(&script, script.len());
+        eprintln!("mongo warm-up split: {:.3?}", start.elapsed());
+        // One edit near the end, then the list, as the app computes it.
         let src = format!("{script}{tail}");
         let start = Instant::now();
-        let ctx = mongo_complete::analyze(&src, src.len());
+        let from = starts.window_start(&src, src.len());
+        let ctx = mongo_complete::analyze(&src[from..], src.len() - from);
         let list = mongo_complete::complete(&mongo_complete::Request {
             context: &ctx,
             catalog: Some(&cat),

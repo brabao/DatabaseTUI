@@ -16,6 +16,7 @@ use crate::editor::tokens::TokenCache;
 use crate::editor::vim::{Vim, VisualSpan};
 use crate::editor::{Buffer, EditorViewState, FindState, Pos, RunMark, SnippetSession};
 use crate::lang::{classify, Language};
+use crate::mongo::StatementStarts;
 use crate::output::{NewEntry, RunSource, RunStatus};
 use crate::result::ResultTabs;
 use crate::workspace::LoadedFile;
@@ -272,6 +273,9 @@ pub struct EditorTab {
     /// The buffer's tokens, shared by the highlighting, the statement
     /// under the cursor and the completion; see [`EditorTab::sync_tokens`].
     pub tokens: TokenCache,
+    /// The statement starts the MongoDB completion last found in the
+    /// buffer, reused across edits (see [`StatementStarts`]).
+    pub mongo_starts: StatementStarts,
     /// The find/replace bar, while open.
     pub find: Option<FindState>,
     /// The completion list, while open.
@@ -414,6 +418,7 @@ impl EditorTab {
             draft_on_disk: false,
             view: EditorViewState::default(),
             tokens: TokenCache::new(),
+            mongo_starts: StatementStarts::default(),
             find: None,
             completion: None,
             completion_due: None,
