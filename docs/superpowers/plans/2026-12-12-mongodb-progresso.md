@@ -469,6 +469,7 @@ vai com a sua task.
 | 9. `--url mongodb://` e `mongodb+srv://` | concluída, revisão limpa | `1e48a88` |
 | 10. a frente do CLI | concluída, revisão limpa | `2216415` |
 | 11. a frente do MCP | concluída, revisão limpa | `70a948d` |
+| 12. CLI e MCP contra o MongoDB 6.0 e 8.0 | concluída, revisão limpa | `d00fc12` |
 
 ## Fork do driver
 
