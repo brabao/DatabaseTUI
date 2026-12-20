@@ -530,7 +530,15 @@ mod tests {
         let lease = paths_only_lease(dir.path(), 27017);
         let front = SocksFront::start(lease, "db", 27017).await.unwrap();
         let addr = front.addr();
-        let opts = ClientOptions::parse("mongodb://db:27017").await.unwrap();
+        // A closed local port: the driver's monitors, which start at once, are refused
+        // there without resolving a name.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .unwrap()
+            .port();
+        let opts = ClientOptions::parse(format!("mongodb://127.0.0.1:{port}"))
+            .await
+            .unwrap();
         let backend: Arc<dyn MongoBackend> = Arc::new(DriverBackend::offline(opts, Some(front)));
         let clone = backend.clone(); // as an engine or a cancel handle holds it
         drop(backend);

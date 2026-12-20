@@ -77,7 +77,7 @@ impl DriverBackend {
             .server_selection_timeout
             .unwrap_or(DEFAULT_CONNECT_LIMIT)
             + TIMEOUT_GRACE;
-        let mut backend = DriverBackend::client(opts, front)?;
+        let mut backend = DriverBackend::from_options(opts, front)?;
         let info = tokio::time::timeout(
             limit,
             backend
@@ -92,15 +92,21 @@ impl DriverBackend {
         Ok(backend)
     }
 
-    /// A backend over `opts` that has not talked to the server: the driver connects at the
-    /// first operation, and the version is empty.
+    /// A backend over `opts` that has run no operation, so its version is empty. The
+    /// driver's monitors still start connecting to the hosts of `opts` in the background,
+    /// at once.
     #[cfg(test)]
     pub(crate) fn offline(opts: ClientOptions, front: Option<SocksFront>) -> DriverBackend {
-        DriverBackend::client(opts, front).expect("the driver accepts the options")
+        DriverBackend::from_options(opts, front).expect("the driver accepts the options")
     }
 
-    /// The driver's [`Client`] for `opts`, which connects lazily, with no version yet.
-    fn client(opts: ClientOptions, front: Option<SocksFront>) -> Result<DriverBackend, DbError> {
+    /// A backend over the driver's [`Client`] for `opts`, with no version yet. Creating the
+    /// client runs no operation, but starts the driver's monitors, which begin connecting
+    /// to the hosts of `opts` in the background at once.
+    fn from_options(
+        opts: ClientOptions,
+        front: Option<SocksFront>,
+    ) -> Result<DriverBackend, DbError> {
         let secret = Arc::new(
             opts.credential
                 .as_ref()
