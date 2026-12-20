@@ -464,6 +464,7 @@ vai com a sua task.
 | 4. JSON na ordem em que foi montado (`preserve_order`) | concluída, revisão limpa | `18a03c9` |
 | 5. Extended JSON na exportação e no copiar como JSON | concluída, revisão limpa | `8872791` |
 | 6. `[mongodb]` lido sem a UI | concluída, revisão limpa | `550fcad` |
+| 7. um contexto limpo por chamada (`Session::reset_context`) | concluída, revisão limpa | `00cd74a` |
 
 ## Fork do driver
 
