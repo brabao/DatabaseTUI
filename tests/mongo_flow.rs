@@ -377,6 +377,19 @@ fn each_statement_of_a_mongo_run_gets_its_mark_on_its_line() {
         t.app.tabs().active().gutter_marks(),
         vec![(2, RunMark::Cancelled)]
     );
+    // `do … while` over several lines is one statement: one mark.
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::Delete);
+    t.type_str("do {\n  print(1)\n}\nwhile (false)\ndb.c.countDocuments()");
+    t.key(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    t.plain(KeyCode::F(5));
+    t.pump_until("the do-while run", TIMEOUT, |a| {
+        a.tabs().active().running.is_none()
+    });
+    assert_eq!(
+        t.app.tabs().active().gutter_marks(),
+        vec![(0, RunMark::Ok), (4, RunMark::Ok)]
+    );
 }
 
 /// The agent's Free mode, whose session sets the lock limits, never starts

@@ -207,7 +207,8 @@ pub enum TestState {
 }
 
 /// State of the new/edit connection form. `Debug` shows the pasted URI
-/// masked ([`uri::masked`]).
+/// masked ([`uri::masked`]), and the Mongo options with their secret values
+/// masked ([`uri::masked_options`]).
 pub struct ConnectionFormState {
     /// Id of the connection being edited, `None` for a new one.
     pub editing: Option<String>,
@@ -320,8 +321,8 @@ pub struct ConnectionFormState {
 
 impl fmt::Debug for ConnectionFormState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Every field as the derived `Debug` shows it, but the URI, which may hold a
-        // password while it is refused or being typed.
+        // Every field as the derived `Debug` shows it, but the URI and the Mongo options,
+        // which may hold a secret while it is refused or being typed.
         f.debug_struct("ConnectionFormState")
             .field("editing", &self.editing)
             .field("original_kind", &self.original_kind)
@@ -362,7 +363,7 @@ impl fmt::Debug for ConnectionFormState {
             .field("mongo_srv", &self.mongo_srv)
             .field("auth_source", &self.auth_source)
             .field("replica_set", &self.replica_set)
-            .field("mongo_options", &self.mongo_options)
+            .field("mongo_options", &uri::masked_options(&self.mongo_options))
             .field("uri_note", &self.uri_note)
             .field("docker_picker", &self.docker_picker)
             .field("docker_hints", &self.docker_hints)
@@ -1577,7 +1578,11 @@ fn body_rows(
             ),
             FormField::AuthSource => (Msg::FormAuthSource, text_field(&f.auth_source)),
             FormField::ReplicaSet => (Msg::FormReplicaSet, text_field(&f.replica_set)),
-            FormField::MongoOptions => (Msg::FormMongoOptions, text_field(&f.mongo_options)),
+            // Secret options drawn masked while typed (saving refuses them).
+            FormField::MongoOptions => (
+                Msg::FormMongoOptions,
+                text_field(&uri::masked_options(&f.mongo_options)),
+            ),
             FormField::Path => (Msg::FormPath, text_field(&f.path)),
             FormField::Host => (Msg::FormHost, hinted(field, &f.host)),
             FormField::Port => (Msg::FormPort, hinted(field, &f.port)),
@@ -1867,7 +1872,7 @@ pub(super) fn form_cursor(
         FormField::Uri => shown(&uri::masked(&f.uri)),
         FormField::AuthSource => shown(&f.auth_source),
         FormField::ReplicaSet => shown(&f.replica_set),
-        FormField::MongoOptions => shown(&f.mongo_options),
+        FormField::MongoOptions => shown(&uri::masked_options(&f.mongo_options)),
         FormField::TlsCa => shown(&f.tls_ca),
         FormField::SshHost => shown(&f.ssh_host),
         FormField::SshUser => shown(&f.ssh_user),
@@ -2051,6 +2056,31 @@ mod tests {
         f.field = FormField::Uri;
         f.paste("mongodb://h/?password=x");
         assert!(matches!(&f.uri_note, Some((t, true)) if t.contains("password")));
+    }
+
+    #[test]
+    fn secret_options_are_masked_while_typed() {
+        let mut f = mongo_form();
+        f.field = FormField::MongoOptions;
+        f.mongo_options = "appName=x&password=hunter2".into();
+        let debug = format!("{f:?}");
+        assert!(
+            !debug.contains("hunter2") && debug.contains("password=•••••••"),
+            "{debug}"
+        );
+        let rows = body_rows(&f, &Theme::default(), IconSet::None, 100);
+        let drawn: String = rows
+            .iter()
+            .flat_map(|(_, line)| line.spans.iter().map(|s| s.content.to_string()))
+            .collect();
+        assert!(
+            !drawn.contains("hunter2") && drawn.contains("password=•••••••"),
+            "{drawn}"
+        );
+        assert_eq!(
+            f.mongo_options, "appName=x&password=hunter2",
+            "only the drawing changes"
+        );
     }
 
     #[test]

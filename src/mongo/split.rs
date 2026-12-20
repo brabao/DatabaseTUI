@@ -16,7 +16,11 @@ use super::tokenize;
 /// the next one continues it (it starts with `.`, `?.`, an operator, `,`, a
 /// closing bracket, `:`, `else`, `catch` or `finally`); a `;` followed by
 /// `else`, `catch` or `finally` does not end it either
-/// (`if (x) f(); else g()`). Ranges are byte ranges
+/// (`if (x) f(); else g()`). Neither does one followed by the `while` of a
+/// `do`: a `while` after a `;` or a line break continues the statement when
+/// the statement holds a `do` outside every bracket that no `while` has closed
+/// yet (`do f(); while (x)`); without one, `a(); while (x) {}` is two
+/// statements. Ranges are byte ranges
 /// without surrounding whitespace and without the `;`, and start at the
 /// first token of code (or at a comment before it on the same line); segments holding only
 /// comments are dropped.
@@ -32,6 +36,8 @@ pub fn split_statements(src: &str) -> Vec<Range<usize>> {
     let mut lead: Option<usize> = None;
     // Last significant token (not whitespace, not comment) of the segment.
     let mut last: Option<Token> = None;
+    // The `do` keywords outside every bracket of the segment still without their `while`.
+    let mut open_do = 0usize;
     for (i, &t) in tokens.iter().enumerate() {
         let text = &src[t.start..t.end];
         let mut flush = false;
@@ -48,19 +54,21 @@ pub fn split_statements(src: &str) -> Vec<Range<usize>> {
                 }
                 if depth == 0 && has_code && text.contains('\n') {
                     flush = !last.is_some_and(|l| continues(src, l))
-                        && !next().is_some_and(|n| continued_by(src, *n));
+                        && !next().is_some_and(|n| continued_by(src, *n, open_do));
                 }
             }
             TokenKind::Semicolon if depth == 0 => {
-                flush = !next().is_some_and(|n| is_clause(src, *n));
+                flush = !next().is_some_and(|n| is_clause(src, *n, open_do));
             }
             _ => {
-                if t.kind == TokenKind::Punct {
-                    match text {
-                        "(" | "[" | "{" | "${" => depth += 1,
-                        ")" | "]" | "}" => depth = depth.saturating_sub(1),
-                        _ => {}
+                match (t.kind, text) {
+                    (TokenKind::Punct, "(" | "[" | "{" | "${") => depth += 1,
+                    (TokenKind::Punct, ")" | "]" | "}") => depth = depth.saturating_sub(1),
+                    (TokenKind::Keyword, "do") if depth == 0 => open_do += 1,
+                    (TokenKind::Keyword, "while") if depth == 0 => {
+                        open_do = open_do.saturating_sub(1);
                     }
+                    _ => {}
                 }
                 has_code |= t.kind != TokenKind::Comment;
                 if t.kind != TokenKind::Comment {
@@ -82,6 +90,7 @@ pub fn split_statements(src: &str) -> Vec<Range<usize>> {
             has_code = false;
             last = None;
             lead = None;
+            open_do = 0;
         }
     }
     if let (Some((s, e)), true) = (span, has_code) {
@@ -100,21 +109,28 @@ fn continues(src: &str, t: Token) -> bool {
     }
 }
 
-/// Whether a line starting with `t` continues the previous one.
-fn continued_by(src: &str, t: Token) -> bool {
+/// Whether a line starting with `t` continues the previous one, with
+/// `open_do` the `do` keywords of the statement still without their `while`.
+fn continued_by(src: &str, t: Token, open_do: usize) -> bool {
     let text = &src[t.start..t.end];
     match t.kind {
         TokenKind::Operator => true,
         TokenKind::Punct => matches!(text, "." | "," | ")" | "]" | "}" | ":"),
-        _ => is_clause(src, t),
+        _ => is_clause(src, t, open_do),
     }
 }
 
-/// Whether `t` is `else`, `catch` or `finally`: the clause that continues the
-/// statement before it, past a line break or a `;`.
-fn is_clause(src: &str, t: Token) -> bool {
+/// Whether `t` is `else`, `catch` or `finally`, or `while` when `open_do` (the
+/// `do` keywords of the statement still without their `while`) is not zero:
+/// the clause that continues the statement before it, past a line break or a
+/// `;`.
+fn is_clause(src: &str, t: Token, open_do: usize) -> bool {
     matches!(t.kind, TokenKind::Keyword | TokenKind::Identifier)
-        && matches!(&src[t.start..t.end], "else" | "catch" | "finally")
+        && match &src[t.start..t.end] {
+            "else" | "catch" | "finally" => true,
+            "while" => open_do > 0,
+            _ => false,
+        }
 }
 
 /// Returns the statement the cursor at byte `offset` belongs to.
@@ -310,6 +326,39 @@ mod tests {
         assert_eq!(texts("a(); b()"), ["a()", "b()"]);
         assert_eq!(texts("a();\nb()"), ["a()", "b()"]);
         assert_eq!(texts("a(); elsewhere()"), ["a()", "elsewhere()"]);
+    }
+
+    #[test]
+    fn do_while_is_one_statement() {
+        let parts = |src: &str| -> Vec<String> {
+            split_statements(src)
+                .into_iter()
+                .map(|r| src[r].to_string())
+                .collect()
+        };
+        assert_eq!(parts("do f(); while (x)"), ["do f(); while (x)"]);
+        assert_eq!(
+            parts("do f()\nwhile (x)\ng()"),
+            ["do f()\nwhile (x)", "g()"]
+        );
+        assert_eq!(
+            parts("do { a(); while (z) {} } while (x)"),
+            ["do { a(); while (z) {} } while (x)"]
+        );
+        // A `while` that closes no `do` still starts a statement.
+        assert_eq!(
+            parts("do { f() } while (x); while (y) {}"),
+            ["do { f() } while (x)", "while (y) {}"]
+        );
+        assert_eq!(parts("a(); while (x) {}"), ["a()", "while (x) {}"]);
+        assert_eq!(parts("a()\nwhile (x) {}"), ["a()", "while (x) {}"]);
+        // A property named `do` opens no loop.
+        assert_eq!(parts("a.do(); while (x) {}"), ["a.do()", "while (x) {}"]);
+        // A `do` left open ends with its statement.
+        assert_eq!(
+            parts("do f()\ng(); while (x) {}"),
+            ["do f()", "g()", "while (x) {}"]
+        );
     }
 
     #[test]

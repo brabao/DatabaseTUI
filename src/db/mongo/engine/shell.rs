@@ -275,7 +275,7 @@ impl Method {
     }
 
     /// The operation the barrier classifies; `None` for a command that is not a document.
-    fn op<'a>(self, shape: &'a Shape) -> Option<Op<'a>> {
+    fn op<'a>(self, shape: &'a Shape<'_>) -> Option<Op<'a>> {
         use Method::*;
         Some(match self {
             Find => Op::Find,
@@ -299,7 +299,7 @@ impl Method {
             FindOneAndUpdate => Op::FindOneAndUpdate,
             FindOneAndReplace => Op::FindOneAndReplace,
             FindOneAndDelete => Op::FindOneAndDelete,
-            BulkWrite => Op::BulkWrite(&shape.items),
+            BulkWrite => Op::BulkWrite(shape.items),
             CreateIndex => Op::CreateIndex,
             DropIndex => Op::DropIndex,
             Drop => Op::Drop,
@@ -316,24 +316,25 @@ impl Method {
 /// document is empty, `items` keeps every item of an array (`bulkWrite` classifies one
 /// that is not a document as destructive), `list` only its documents (a pipeline with any
 /// other item is refused before it runs), and a command is a document or a command name
-/// (`db.runCommand("ping")`).
-struct Shape {
+/// (`db.runCommand("ping")`). The items are borrowed from the arguments; only the
+/// documents of `list` are copied.
+struct Shape<'a> {
     filter: Document,
-    /// The first argument's items, when it is an array.
-    items: Vec<Bson>,
-    /// The documents among `items`.
+    /// The first argument's items, when it is an array (else empty).
+    items: &'a [Bson],
+    /// Copies of the documents among `items`.
     list: Vec<Document>,
     /// Whether the first argument is an array of documents only (`list` is all of it).
     whole_list: bool,
     command: Option<Document>,
 }
 
-impl Shape {
-    fn of(args: &[Option<Bson>]) -> Shape {
+impl<'a> Shape<'a> {
+    fn of(args: &'a [Option<Bson>]) -> Shape<'a> {
         let first = args.first().and_then(Option::as_ref);
-        let items = match first {
-            Some(Bson::Array(items)) => items.clone(),
-            _ => Vec::new(),
+        let items: &[Bson] = match first {
+            Some(Bson::Array(items)) => items,
+            _ => &[],
         };
         let list: Vec<Document> = items
             .iter()
@@ -358,16 +359,16 @@ impl Shape {
 }
 
 /// One call of `__dbtui.call`, past the barrier: the operation's name (for messages), its
-/// class, where it goes and its converted arguments.
-struct Call {
+/// class, where it goes and its converted arguments (borrowed, as [`Shape`] borrows them).
+struct Call<'a> {
     op: String,
     class: OpClass,
     db: String,
     coll: Option<String>,
-    values: Vec<Option<Bson>>,
+    values: &'a [Option<Bson>],
 }
 
-impl Call {
+impl Call<'_> {
     /// Argument `i`; `None` when missing, `undefined` or `null`.
     fn get(&self, i: usize) -> Option<&Bson> {
         self.values
@@ -535,7 +536,7 @@ impl Shared {
             class,
             db,
             coll,
-            values,
+            values: &values,
         };
         match method {
             Some(method) => self.run(ctx, method, shape, call),
@@ -553,7 +554,7 @@ impl Shared {
 
     /// The refusal of a write that got past the check (none can with today's policies, which
     /// refuse every class but `Read`): there is no write path in this stage.
-    fn refuse(&self, ctx: &Ctx<'_>, call: &Call) -> rquickjs::Error {
+    fn refuse(&self, ctx: &Ctx<'_>, call: &Call<'_>) -> rquickjs::Error {
         self.abort(
             ctx,
             DbError::OpRefused {
@@ -638,8 +639,8 @@ impl Shared {
         &self,
         ctx: &Ctx<'js>,
         method: Method,
-        shape: Shape,
-        args: Call,
+        shape: Shape<'_>,
+        args: Call<'_>,
     ) -> rquickjs::Result<Value<'js>> {
         use Method::*;
         let bad = |message: String| throw_error(ctx, true, &message);
@@ -1195,4 +1196,30 @@ pub(super) fn point_db(ctx: &Ctx<'_>, name: &str) -> rquickjs::Result<()> {
     }
     drop(ctx.catch());
     globals.prop("db", Property::from(db))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shape_borrows_the_first_argument() {
+        let args = vec![Some(Bson::Array(vec![
+            Bson::Document(doc! {"a": 1}),
+            Bson::Int32(2),
+        ]))];
+        let shape = Shape::of(&args);
+        let Some(Bson::Array(items)) = &args[0] else {
+            unreachable!()
+        };
+        assert!(std::ptr::eq(shape.items, items.as_slice()), "not a copy");
+        assert_eq!(
+            (shape.list.as_slice(), shape.whole_list),
+            (&[doc! {"a": 1}][..], false)
+        );
+        let filter = [Some(Bson::Document(doc! {"x": 1}))];
+        let shape = Shape::of(&filter);
+        assert!(shape.items.is_empty() && shape.list.is_empty() && !shape.whole_list);
+        assert_eq!(shape.filter, doc! {"x": 1});
+    }
 }

@@ -5,6 +5,8 @@
 //! [`ParsedUri`] as plain strings: the password is a [`Secret`], and
 //! [`connection_string`] has no room for a user or a password.
 
+use std::ops::Range;
+
 use crate::config::connections::{MongoParams, TlsMode};
 use crate::i18n::{trf, Msg};
 use crate::secrets::Secret;
@@ -306,33 +308,54 @@ pub fn parse(uri: &str) -> Result<ParsedUri, UriError> {
 }
 
 /// `uri` as the form shows it, with each character of a secret as `•`: the password of
-/// the user info, and the value of every option that holds a secret. It reads a URI that
-/// [`parse`] refuses, or one half typed, failing closed: the password runs from the first
-/// `:` after the scheme to the LAST `@` (a password with an unencoded `@`, `/` or `?` is
-/// hidden whole, at the cost of hiding more than the password when an option's value
-/// holds an `@`).
+/// the user info, and the value of every option that holds a secret anywhere after the
+/// scheme (a `name=value` after a `?` or a `&`, its value running to the next `&`, so an
+/// `@` in it changes nothing). It reads a URI that [`parse`] refuses, or one half typed,
+/// failing closed: the password runs from the first `:` after the scheme to the LAST `@`
+/// (a password with an unencoded `@`, `/` or `?` is hidden whole, at the cost of hiding
+/// more than the password when an option's value holds an `@`), and the text right after
+/// the scheme reads as an option too (when the text from the scheme to the first `=` has
+/// `password` in it, the value after that `=` is hidden as well).
 pub fn masked(uri: &str) -> String {
     let start = uri.find("://").map_or(0, |i| i + 3);
-    let mut hidden: Vec<std::ops::Range<usize>> = Vec::new();
-    let mut query_from = start;
+    let mut hidden = secret_values(uri, start);
     if let Some(at) = uri[start..].rfind('@').map(|i| start + i) {
         if let Some(colon) = uri[start..at].find(':').map(|i| start + i) {
             hidden.push(colon + 1..at);
         }
-        query_from = at;
     }
-    if let Some(q) = uri[query_from..].find('?').map(|i| query_from + i + 1) {
-        let mut at = q;
-        for pair in uri[q..].split('&') {
-            if let Some((name, _)) = pair.split_once('=') {
-                if is_secret_option(name) {
-                    hidden.push(at + name.len() + 1..at + pair.len());
-                }
-            }
-            at += pair.len() + 1;
-        }
-    }
-    uri.char_indices()
+    bullets(uri, &hidden)
+}
+
+/// The Mongo options field (`k=v&k=v`, the first pair without a `?` in front of it, or
+/// with one) as the form shows it: the value of every option that holds a secret has each
+/// character as `•`, so the field keeps its length in characters and the cursor its place.
+pub fn masked_options(options: &str) -> String {
+    bullets(options, &secret_values(options, 0))
+}
+
+/// The byte ranges of the values of the secret options of `text[from..]`
+/// ([`is_secret_option`]): a pair starts at `from` and right after every `?` or `&`, and
+/// its value runs from the first `=` to the next `&` or the end. Nothing else counts, not
+/// even an `@`: a value holding one is hidden whole. A pair with no `=` yet (a name still
+/// being typed) hides nothing.
+fn secret_values(text: &str, from: usize) -> Vec<Range<usize>> {
+    let after_separator = text[from..]
+        .match_indices(['?', '&'])
+        .map(|(i, _)| from + i + 1);
+    std::iter::once(from)
+        .chain(after_separator)
+        .filter_map(|pair| {
+            let end = text[pair..].find('&').map_or(text.len(), |i| pair + i);
+            let (name, _) = text[pair..end].split_once('=')?;
+            is_secret_option(name).then(|| pair + name.len() + 1..end)
+        })
+        .collect()
+}
+
+/// `text` with every character that starts inside one of the `hidden` ranges as `•`.
+fn bullets(text: &str, hidden: &[Range<usize>]) -> String {
+    text.char_indices()
         .map(|(i, c)| {
             if hidden.iter().any(|r| r.contains(&i)) {
                 '•'
@@ -563,6 +586,51 @@ mod tests {
             ("", ""),
         ] {
             assert_eq!(masked(uri), want, "{uri}");
+        }
+    }
+
+    #[test]
+    fn masked_hides_secret_options_anywhere() {
+        for (uri, want) in [
+            (
+                "mongodb://h/?password=secret&appName=x@y",
+                "mongodb://h/?password=••••••&appName=x@y",
+            ),
+            ("mongodb://h/?password=a@b", "mongodb://h/?password=•••"),
+            (
+                "mongodb://h/?appName=a@b&tlsCertificateKeyFilePassword=k",
+                "mongodb://h/?appName=a@b&tlsCertificateKeyFilePassword=•",
+            ),
+            (
+                "mongodb://u:p@h/?appName=x&proxyPassword=zz",
+                "mongodb://u:•@h/?appName=x&proxyPassword=••",
+            ),
+        ] {
+            assert_eq!(masked(uri), want, "{uri}");
+        }
+        assert_eq!(
+            masked_options("appName=x&password=abc&w=1"),
+            "appName=x&password=•••&w=1"
+        );
+        assert_eq!(masked_options("passw"), "passw", "a name still being typed");
+        assert_eq!(masked_options("PASSWORD=ab"), "PASSWORD=••");
+        // The first pair, with nothing or a `?` before it.
+        for (options, want) in [
+            ("password=x&appName=y", "password=•&appName=y"),
+            ("?password=x", "?password=•"),
+            (
+                "tlsCertificateKeyFile=/k.pem",
+                "tlsCertificateKeyFile=••••••",
+            ),
+            (
+                "?tlsCertificateKeyFile=/k.pem",
+                "?tlsCertificateKeyFile=••••••",
+            ),
+            ("password=é?ü&w=1", "password=•••&w=1"),
+        ] {
+            let got = masked_options(options);
+            assert_eq!(got, want, "{options}");
+            assert_eq!(got.chars().count(), options.chars().count(), "{options}");
         }
     }
 
