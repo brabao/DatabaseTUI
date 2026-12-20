@@ -461,6 +461,7 @@ vai com a sua task.
 | 1. servidor falso estrito (regex e arrays) e lotes contados | concluída, revisão limpa | `e57ee04` |
 | 2. `class extends class`/`function` e `let static`/`let yield` | concluída, revisão limpa | `f3ccfeb` |
 | 3. marcas de índice (TTL, parcial) no CLI e no MCP, "único" na árvore | concluída, revisão limpa | `905df95` |
+| 4. JSON na ordem em que foi montado (`preserve_order`) | concluída, revisão limpa | `18a03c9` |
 
 ## Fork do driver
 
