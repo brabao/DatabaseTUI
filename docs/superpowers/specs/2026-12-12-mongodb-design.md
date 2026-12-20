@@ -1,7 +1,8 @@
 # MongoDB — Design
 
 Data: 2026-12-12
-Status: aprovado (2026-12-12); etapa 1 implementada; etapa 2a implementada (2026-12-13)
+Status: aprovado (2026-12-12); etapa 1 implementada; etapa 2a implementada (2026-12-13); etapa 2b
+implementada (2026-12-20)
 Base: v0.12.0 (`89cb511`).
 Spec geral: `docs/superpowers/specs/2026-11-28-databasetui-design.md` (§5.2, 7.3, 7.4).
 Specs relacionados: M4 (`2026-11-30-m4-bancos-de-rede-design.md`), MCP
@@ -413,7 +414,12 @@ a 3.10.x já usa `ring`, e as raízes do sistema entram por arquivo.
   `eval` de módulos, sem acesso a arquivos, rede, processos ou ambiente. Limite de
   memória de 256 MB e de pilha de 1 MB por contexto (constantes na etapa 2a;
   configuráveis em `[mongodb]` do `config.toml` a partir da 2b, junto com `sample_size`);
-  estourar vira erro da execução, não do app. A conversão entre JS e BSON tem limite de
+  estourar vira erro da execução, não do app. (Emenda 2b, 2026-12-13: os nomes em `[mongodb]`
+  são `memory_limit_mb`, de 16 a 4096, padrão 256, e `stack_limit_kb`, de 512 a 4096, padrão
+  1024, ao lado de `sample_size`; os nomes dizem a unidade, como `connect_timeout_secs`. O
+  mínimo da pilha é 512 KiB porque as conversões recursivas em Rust gastam a mesma pilha da
+  thread que o QuickJS mede; a pilha da thread do motor passa a ser o limite configurado mais
+  7 MiB.) A conversão entre JS e BSON tem limite de
   profundidade (100 níveis, como o servidor) e de tamanho (16 MB, o limite de documento do
   MongoDB) e olha o cancelamento durante a conversão: um objeto cíclico ou aninhado demais é
   erro do statement, nunca um estouro de pilha do app. O script roda em modo não estrito,
@@ -556,16 +562,36 @@ a 3.10.x já usa `ring`, e as raízes do sistema entram por arquivo.
   DataGrip, que erra muito em coleções heterogêneas. Campos aninhados aparecem com
   caminho (`endereco.cidade`) até 3 níveis; arrays de documentos com `[]`
   (`itens[].sku`). O tipo é a união dos tipos vistos (`string|null`) e `nullable` é
-  verdadeiro quando algum documento não tem o campo ou tem `null`.
+  verdadeiro quando algum documento não tem o campo ou tem `null`. (Emenda 2b, 2026-12-13:
+  **nível** é cada nome do caminho, e `[]` não conta: `a.b.c` tem 3 e é o último listado; só
+  arrays percorrem elementos que são documentos, os 100 primeiros, e no máximo 1000 caminhos
+  por coleção. O tipo une os nomes da grade na ordem em que aparecem, com `null` por último.
+  Para caminhos aninhados, `nullable` é "não chega a um valor": o campo foi visto `null`,
+  apareceu menos vezes que o pai (no nível zero, os documentos amostrados; abaixo de `pai.`,
+  as vezes em que `pai` apareceu; abaixo de `pai[].`, os elementos vistos dos arrays `pai`)
+  ou o pai é anulável. Motivo: o texto acima fixava o formato, não uma regra que um teste
+  pudesse fixar para campos aninhados e arrays.)
 - `describe_table` responde com esses campos (`ColumnInfo`) e os índices de
   `listIndexes` (`IndexInfo`; únicos, TTL e parciais marcados). `foreign_keys`
   responde vazio. `schema_columns` faz a amostra de todas as coleções do database, em
-  paralelo com no máximo 4 por vez.
+  paralelo com no máximo 4 por vez. (Emenda 2b, 2026-12-13: `IndexInfo` ganha
+  `ttl_seconds: Option<i64>`, de `expireAfterSeconds`, e `partial: bool`; as colunas de um
+  índice do Mongo seguem o `key` (`a`, `a -1`, `a 2dsphere`), um índice de texto lista as
+  chaves de `weights` como `campo text` no lugar de `_fts`/`_ftsx`, e `_id_` é único.
+  Motivo: o `IndexInfo` só tinha `unique`, e campos tipados são mais claros que um texto
+  livre. A saída do CLI e do MCP não muda na 2b.)
 - **Realce** pelo lexer de §7.5.
 - **Autocomplete, etapa 2b:** depois de `db.`, as coleções e os métodos de database;
   depois de `db.<coleção>.`, os métodos de coleção; depois de `).`, os de cursor; e
   `use ` → databases. Vem da mesma `Catalog`, com uma análise de contexto própria em
-  `src/mongo/complete.rs`, no molde de `sql::complete` (pura, sem I/O).
+  `src/mongo/complete.rs`, no molde de `sql::complete` (pura, sem I/O). (Emenda 2b,
+  2026-12-13: o autocomplete do Mongo carrega só os nomes das coleções, nunca os campos:
+  pedir campos amostraria todas as coleções do database a cada aba aberta, e a 2b não
+  completa campos. Depois de `).`, os métodos de cursor só vêm depois de uma chamada que
+  devolve cursor (`find`, `aggregate` e os modificadores de cursor; sem `sort`, `limit`,
+  `skip` e `project` no de `aggregate`); depois de qualquer outra chamada (`findOne().`,
+  `countDocuments().`), nada, porque `findOne()` devolve documento e oferecer `sort` ali
+  seria errado. `show ` → `collections`, `databases`, `dbs`, `tables` entra também.)
 - **Autocomplete, etapa 4:** dentro de um filtro ou de um estágio de pipeline, os campos
   da coleção e os operadores `$` que cabem naquela posição.
 
@@ -899,3 +925,8 @@ inexistente, certificados de teste, regras de divisão de statements) estão na 
 Resolvido no plano da etapa 2a (`docs/superpowers/plans/2026-12-12-mongodb-etapa-2a.md`):
 as features e o `rust-version` (§7.2), as teclas da visão de texto, as mensagens em
 `i18n`, o formato do erro de método inexistente e os certificados de teste do Mongo.
+
+Resolvido no plano da etapa 2b (`docs/superpowers/plans/2026-12-13-mongodb-etapa-2b.md`):
+a regra exata da inferência de campos (nível, tipo, `nullable`, ordem e limites, §7.7), as
+marcas de índice no `IndexInfo` (§7.7), os contextos, o filtro e a inserção do autocomplete
+(§7.7) e os nomes e faixas de `[mongodb]` (§7.4).

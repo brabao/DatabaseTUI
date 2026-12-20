@@ -63,6 +63,19 @@ Coisas que o databasetui não faz, ou faz diferente do que você poderia esperar
   databasetui faz depois de `CALL`, `SET … autocommit` e `USE` para acompanhar o estado da
   transação, zeram o `SHOW WARNINGS`, que então não descreve mais o seu statement.
 
+## MongoDB
+
+- Os campos de uma coleção no painel Bancos vêm de uma amostra dos seus documentos
+  (100 por padrão, `sample_size` em [`[mongodb]`](config.md#mongodb)), então um campo que
+  poucos documentos têm pode não aparecer, e a amostra muda a cada vez que a coleção carrega.
+- Os caminhos de campo vão até 3 nomes (`a.b.c`), e só os 100 primeiros elementos de cada
+  array são olhados. Um campo cujo nome tem ponto (`"a.b"`) aparece com o mesmo nome do
+  campo `b` dentro do documento `a`, na árvore e na descrição da coleção.
+- O autocomplete sugere coleções, métodos e databases, mas ainda não os campos de uma
+  coleção nem os operadores `$` dentro de filtros e pipelines.
+- Operações que mudam o banco são recusadas por enquanto, e os modos de linha de comando e
+  MCP ainda não abrem conexões MongoDB; os dois chegam numa versão futura.
+
 ## Autocomplete
 
 - `SET search_path` e `ATTACH` digitados numa aba não mudam as sugestões

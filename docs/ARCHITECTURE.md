@@ -15,8 +15,8 @@ section numbers below refer to it.
 | `clipboard` | Internal clipboard, OSC 52 sequences (1,000,000 base64 byte cap) and the `arboard` system clipboard on its own thread |
 | `lang` | The language of a connection (`Language::Sql(Dialect)` or `Language::MongoShell`, picked with `Language::for_kind`): the single entry point for the text functions that depend on it (`tokenize`, `tokenize_from`, `split_statements`, `statement_at`, `classify`) and the neutral `TokenKind` and `LexState` the editor highlights with. For SQL it delegates to `sql`, for MongoDB to `mongo` |
 | `sql` | Tolerant lexer (highlighting, per dialect), statement splitting, "statement under the cursor", classification, the SQL-only features (formatter input, `EXPLAIN`, parameters, the subquery under the cursor, production rules; callers get the dialect with `Language::sql_dialect()`), the safety rules (`sql::safety`: destructive statements, PostgreSQL statements that cannot run in a transaction, MySQL implicit commits) and the autocompletion core (`sql::complete`, see [Completion (M6)](#completion-m6)) |
-| `mongo` | The text of a MongoDB script, pure, no I/O: the JavaScript lexer (`mongo::lexer`), statement splitting and the top-level `const`/`let` rewrite (`mongo::split`), the shell commands `use`, `show` and `it` (`mongo::shell`) and the connection URI (`mongo::uri`: a pasted URI into form fields, and the string the driver parses, without credentials or TLS options). See [MongoDB (stage 2a)](#mongodb-stage-2a) |
-| `db` | `Driver`/`Session` traits, neutral types, the per-tab session worker (`db::worker`), one file per SQL driver (`sqlite`, `postgres`, `mysql` for MySQL and MariaDB), what the network drivers share (`db::net`), the transaction tracker (`db::tx`) and the MongoDB driver (`db::mongo`: `convert` for BSON to grid values and relaxed Extended JSON, `barrier` for the operation classes, `backend` for the server operations the shell needs, `engine` for the embedded JavaScript engine and its shell API, `session` for `MongoSession`, `client` and `connect` for the official driver and its options) |
+| `mongo` | The text of a MongoDB script, pure, no I/O: the JavaScript lexer (`mongo::lexer`), statement splitting and the top-level `const`/`let`/`class` rewrite (`mongo::split`), the statement starts an editor tab keeps across edits (`mongo::starts`), the shell commands `use`, `show` and `it` (`mongo::shell`), the method lists of the shell's objects and its global functions, one source for the "not a method" error and autocomplete (`mongo::methods`), the context and the candidates of autocomplete (`mongo::complete`) and the connection URI (`mongo::uri`: a pasted URI into form fields, the string the driver parses, without credentials or TLS options, and the masked drawing of a URI or of its options). See [MongoDB (stage 2a)](#mongodb-stage-2a) and [MongoDB (stage 2b)](#mongodb-stage-2b) |
+| `db` | `Driver`/`Session` traits, neutral types, the per-tab session worker (`db::worker`), one file per SQL driver (`sqlite`, `postgres`, `mysql` for MySQL and MariaDB), what the network drivers share (`db::net`), the transaction tracker (`db::tx`) and the MongoDB driver (`db::mongo`: `convert` for BSON to grid values and relaxed Extended JSON, `barrier` for the operation classes, `structure` for the fields inferred from sampled documents and the conversion of indexes, `backend` for the server operations the shell needs, `engine` for the embedded JavaScript engine and its shell API, `session` for `MongoSession`, `client` and `connect` for the official driver and its options) |
 | `ai` | The AI agent: `ai::guard` (the statement guard of the two modes), `ai::types` and `ai::provider` (neutral messages and the `Provider` trait), `ai::anthropic` (request body, SSE reader, HTTP over rustls), `ai::tools` (tool specs, parsing and result shaping), `ai::prompt`, `ai::conversation` (the append-only history) and `ai::agent` (the loop, `spawn_turn`). The App side is `app::ai` (conversations, the agent's session, Free mode, the key and notice) |
 | `secrets` | Database and SSH secrets: the `Secret` type, the process memory layer and the OS keyring behind `SecretStore` |
 | `ssh` | SSH tunnels: `ssh::config` (`ssh_config` resolver), `ssh::known_hosts`, `ssh::auth`, `ssh::keys`, `ssh::hop` (login to a hop, chain, `ProxyCommand`), `ssh::tunnel` (shared tunnels and private sockets; `ssh::tunnel::socks`, the SOCKS5 front of a lease for the MongoDB driver), `ssh::prompt` (live questions), `ssh::deadline`, `ssh::env` (`SshEnv`) |
@@ -504,6 +504,8 @@ them back to the buffer, or searches for the statement when the text moved.
 Autocomplete is split so that the hard part is a pure function and everything with I/O
 or timing lives in the app. The design is in
 [`docs/superpowers/specs/2026-12-02-m6-autocomplete-snippets-design.md`](superpowers/specs/2026-12-02-m6-autocomplete-snippets-design.md).
+The MongoDB shell has its own pure analyzer, `mongo::complete`, over the same `Catalog`
+and list types; see [MongoDB (stage 2b)](#mongodb-stage-2b).
 
 ### `sql::complete`: the core
 
@@ -787,16 +789,18 @@ A MongoDB connection (`DriverKind::Mongodb`) speaks the JavaScript of the MongoD
 not a read is refused before anything leaves the process. The text side is `mongo` (pure);
 the rest is `db::mongo`.
 
-- **One engine thread per session.** `db::mongo::engine::Engine` is an OS thread (8 MiB
-  stack) that owns the QuickJS-ng runtime and context (`rquickjs`; neither is `Send`) and
-  takes requests over a channel, so `Session: Send` asks nothing of the engine. It starts
+- **One engine thread per session.** `db::mongo::engine::Engine` is an OS thread whose
+  stack is the configured JavaScript stack plus 7 MiB. It owns the QuickJS-ng runtime and
+  context (`rquickjs`; neither is `Send`) and takes requests over a channel, so `Session: Send` asks nothing of the engine. It starts
   with the session's first `execute`: a metadata session never has one. The context lives
   with the tab, so a variable a statement defines is there for the next one (top-level
-  `const`/`let` become `var` of the same length first, or running the same statement again
+  `const`/`let` become `var` of the same length, and a top-level `class X` becomes
+  `var X = class X` (error positions mapped back), or running the same statement again
   would fail with "redeclaration"). The shell API is synchronous like the official shell:
   its host functions run backend calls on the session's tokio runtime with
   `Handle::block_on`, which is allowed because the engine thread is not a runtime worker.
-  Limits: 256 MiB of heap and 1 MiB of QuickJS stack; the conversions between JavaScript
+  Limits: by default 256 MiB of heap and 1 MiB of QuickJS stack, set in `[mongodb]`
+  (`memory_limit_mb`, `stack_limit_kb`); the conversions between JavaScript
   and BSON stop at 100 levels of nesting and 16 MiB, and look at the interrupter every 1024
   values, so a cyclic or huge value is an error of the statement, never a stack overflow
   of the app. Dropping the engine interrupts every generation and closes the channel
@@ -877,3 +881,113 @@ the rest is `db::mongo`.
   implements it over the official driver's `Client`; `db::testing` has a fake document
   server (`FakeDocs`, `register_fake_docs`) that runs the engine, the barrier and cancelling
   without Docker, and `tests/net_mongo.rs` runs against MongoDB 6.0 and 8.0.
+
+## MongoDB (stage 2b)
+
+Stage 2b browses: the Databases tree and `describe_table` show each collection's fields,
+inferred from a sample of its documents, and its indexes; the editor completes collections,
+methods and databases; `config.toml` gets a `[mongodb]` table. Nothing writes to the server.
+
+- **The sample** (`db::mongo::session`). A collection's fields come from an `aggregate` with
+  a single `$sample` stage of `sample_size` documents, opened through the same
+  `MongoBackend::open_cursor` the shell uses (the trait has no new method), with a
+  `maxTimeMS` of 15 s so a heavy view cannot hold the metadata worker, and read 16
+  documents at a time, each batch added to the inference and let go. Every operation the
+  session makes on its own, outside JavaScript (`listDatabases`, `listCollections`,
+  `listIndexes` and the sample), first goes through `Policy::check` with the class
+  `barrier::class_of` gives it, before any I/O: the shell and the session follow one rule.
+  `schema_columns` samples every collection and view of the database, in name order, in a
+  `tokio::task::JoinSet` with at most 4 in flight. A collection whose sample fails with a
+  query error (a broken view) is listed without fields and the rest of the database still
+  is; any other error (a lost connection, a cancel) aborts the answer.
+- **Inference** (`db::mongo::structure::Inference`). A path joins document keys with `.` and
+  marks the elements of an array of documents with `[]` (`items[].sku`). Its level is the
+  number of names in it (`[]` does not count) and the deepest listed is 3
+  (`MAX_PATH_DEPTH`): `a.b.c` is listed, its children are not. Only arrays walk their
+  elements, and only the elements that are documents; an array inside an array stays
+  `array`. The type is the union of the names `convert::bson_type_name` gives (those of the
+  grid) in the order seen, joined by `|`, with `null` always last (`string|null`). A field
+  is `nullable` when it was seen `null`, when it appeared fewer times than its parent (at the
+  top level, the sampled documents; below `a.`, the times `a` appeared with any type, `null`
+  included; below `a[].`, the elements seen in the arrays `a`), or when its parent is
+  nullable: it does not always reach a value. `_id` comes first, the rest in the order
+  seen, each nested path right after its parent; `primary_key` is set only on `_id`. Every
+  walk is bounded: the first 100 elements of each array (`ARRAY_SCAN`) and at most 1000
+  paths per collection (`MAX_FIELDS`; later ones are ignored), so a huge or deeply nested
+  document costs no more than those limits. Keys are joined as they are, so a key that holds
+  a dot (`"a.b"`) has the same name as the nested path `a` → `b`.
+- **`describe_table`, views and indexes.** The kind (collection or view) comes from
+  `listCollections` (`system.*` hidden); a name that is not there is a query error. A view
+  gets no `listIndexes` (the server refuses it on a view, code 166) and answers no indexes.
+  Any other error of the sample or of the indexes fails the description, and the tree shows
+  it on the node. `structure::indexes` turns `listIndexes` into `IndexInfo`s, which gained
+  `ttl_seconds` and `partial` (the SQL drivers fill them with `..Default::default()`): the
+  columns follow the index's `key` (`a` ascending, `a -1` descending, `a 2dsphere`,
+  `a hashed`, ...); a text index lists the fields of its `weights` as `a text` in place of
+  `_fts` and `_ftsx`; `ttl_seconds` comes from `expireAfterSeconds`; `_id_` is unique. The
+  CLI and MCP output do not show the new flags yet.
+- **The tree** (`ui::db_tree`). A collection has two folders, fields and indexes, and no
+  keys folder (a collection has no foreign keys, and `_id` already shows with 🔑 among the
+  fields). The fields come from the node's own `describe_table`, never from
+  `MetadataCache` columns. An index row is `name (columns)` followed by `unique`,
+  `TTL {secs}s` and `partial`, in that order. Field and index rows wider than the panel
+  are cut at its edge, as SQL rows are.
+- **Autocomplete** (`mongo::complete`, pure). `app::completion` asks
+  `mongo::complete::analyze` for the context at the cursor and `mongo::complete::complete`
+  for the list, over the same `metadata::Catalog` as SQL and with the list types of
+  `sql::complete` (`Completion`, `Item`, `ItemKind`, `Insertion`, `MetaStatus`,
+  `MAX_ITEMS`). `analyze` reads the statement's tokens up to the cursor and answers a
+  `Want`: global names (`db`, the shell's functions and, at a statement start, `use` and
+  `show`); after `db.` or `db.getSiblingDB("x").`, collections and database methods (those
+  of `x` loaded quietly); after a collection (`db.c.`, `db.getCollection("x").`,
+  `db["x"].`, `db.a.b.`), collection methods; after a call that returns a cursor (`find`,
+  `aggregate` and the cursor methods that chain), that cursor's methods (no `sort`,
+  `limit`, `skip` or `project` on an aggregation cursor); after any other call
+  (`findOne().`), nothing; after `use `, databases; after `show `, its four words. Inside
+  a string, comment, regular expression or template text, and inside the arguments of
+  `getCollection`/`getSiblingDB`, nothing. The method lists are `mongo::methods`, the
+  same lists the engine's "not a method" error shows, checked against the prelude by a
+  test. A collection name is written as it is only when the prelude's proxy resolves it to
+  that collection (every segment between dots a JavaScript name, the first not a database
+  method, none after it a collection method, none `then`, `toString`, `toJSON` or
+  `valueOf`); otherwise as `getCollection("<name>")`. The metadata key of a MongoDB tab
+  always names a database: the pending `use`, else the session's, else the one picked,
+  else the connection's, else `test` (`db::mongo::DEFAULT_DATABASE`, where the shell's `db`
+  points). `App::catalog_from_tab` is the one place that says which kinds take their
+  catalog from the tab (MySQL, MariaDB and MongoDB). A MongoDB key is marked with
+  `MetadataCache::set_tables_only`: only the collection names load (`Tables`), never
+  `Columns` or `ForeignKeys`, so opening a tab never samples a database.
+- **Only the cursor's statement is read** (`mongo::starts::StatementStarts`, one per editor
+  tab). In the MongoDB shell the token cache gives the whole buffer as the completion
+  window, and `analyze` from the buffer's start costs about 15 ms per key in 10,000 lines;
+  splitting the buffer on every key would cost about 7.5 ms. So a tab keeps the statement
+  starts with the text they were found in. The next analysis finds the first changed byte
+  with a common-prefix compare and keeps the starts whose first token of code (plus a few
+  bytes the lexer may read past it) ends before that byte: the splitter is a forward scan
+  that decides where a statement ends by looking one token past it, so such a start is
+  still a start. `analyze` gets the text from the last start kept before the cursor, and
+  only the text from there to the cursor is split again; with no start kept, the text up
+  to the cursor is split once. A test compares the incremental start with a full split
+  after edits inside comments, strings, templates and before the cursor, and
+  `tests/complete_bench.rs` holds the shell to the SQL budget (5 ms per list, a script of
+  10,000 lines, `db.` over 10,000 collections, release build).
+- **`[mongodb]`** (`config::settings::MongoSettings`: `sample_size`, `memory_limit_mb`,
+  `stack_limit_kb`), read leniently like `[execution]`: a bad value warns and keeps its
+  default, unknown keys are ignored. It travels `Settings` → `App` → `ConnectContext` →
+  `ConnectTarget` → `MongoSession`, which keeps the sample size and gives its engine
+  `EngineLimits`. The CLI and the MCP do not read `config.toml` and use the defaults.
+- **The SOCKS5 front belongs to the `DriverBackend`**, not to the session: `connect::open`
+  hands it to the backend, which lives while any clone of the `Arc<dyn MongoBackend>` does
+  (the engine, the `CancelHandle`), so a `killOp` never goes out through a closed port. A
+  script the watchdog gave up keeps its clone, and with it the front and the tunnel's
+  lease, until it ends or the process exits.
+- **CA bundle leftovers.** `ssh::tunnel::socket::remove_ca_leftovers` removes
+  `mongo-ca-<16 hex>.pem.<pid>-<n>.tmp` files of processes that no longer run and bundles
+  not modified for more than 24 hours. It runs once per process from `connect::open`,
+  before the bundle is written, and with the tunnels' own cleanup (`remove_leftovers`);
+  reusing a bundle renews its modification time.
+- **Shell text.** `do … while (x)` is one statement: a `while` after a `;` or a line break
+  continues the statement when it closes a `do` still open outside every bracket
+  (`a(); while (x) {}` stays two). The shell's host functions borrow the converted
+  arguments (`Shape<'a>`, `Call<'a>`): only the documents of a list are copied, never the
+  whole array.

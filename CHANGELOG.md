@@ -17,8 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `aggregate`, `countDocuments`, `distinct`, `use`, `show dbs`, `show collections`,
   variables and loops, with documents in the result grid. For now every operation that
   changes the database is refused before it is sent, and the Databases tree lists
-  databases and collections (`n` on one opens a console in that database). MongoDB 6.0
-  or newer.
+  databases and collections (`n` on one opens a console in that database), with each
+  collection's fields (inferred from a sample of its documents) and its indexes (unique,
+  TTL and partial marked). Autocomplete suggests collections, methods and databases.
+  MongoDB 6.0 or newer.
+- `[mongodb]` in `config.toml`: how many documents are sampled per collection
+  (`sample_size`) and the memory and stack a tab's JavaScript may use (`memory_limit_mb`,
+  `stack_limit_kb`).
 - A text view of the result (`t` in the Result panel, or its Text button): the rows as
   JSON, after what the statement printed; MongoDB documents in Extended JSON.
 

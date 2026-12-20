@@ -62,6 +62,19 @@ Things databasetui does not do, or does differently from what you might expect, 
   runs after `CALL`, `SET … autocommit` and `USE` to follow the transaction state, reset
   `SHOW WARNINGS`, which then no longer describes your statement.
 
+## MongoDB
+
+- The fields of a collection in the Databases tree come from a sample of its documents
+  (100 by default, `sample_size` under [`[mongodb]`](config.md#mongodb)), so a field that
+  few documents have may not show, and the sample changes each time the collection loads.
+- Field paths go at most 3 names deep (`a.b.c`), and only the first 100 elements of each
+  array are looked at. A field whose name holds a dot (`"a.b"`) shows with the same name as
+  the field `b` inside the document `a`, in the tree and in the collection's description.
+- Autocomplete suggests collections, methods and databases, but not yet the fields of a
+  collection or the `$` operators inside filters and pipelines.
+- Operations that change the database are refused for now, and the command line and MCP
+  modes do not open MongoDB connections yet; both come in a future version.
+
 ## Autocomplete
 
 - `SET search_path` and `ATTACH` typed in a tab do not change the
