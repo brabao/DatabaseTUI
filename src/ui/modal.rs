@@ -715,6 +715,8 @@ pub struct ExportFormState {
     pub error: Option<Msg>,
     /// Dialect used to quote SQL INSERT output.
     pub dialect: Dialect,
+    /// The rows are MongoDB documents ([`ExportOptions::documents`]).
+    pub documents: bool,
     /// The export job (its id) this dialog shows connecting: the fields
     /// are read-only, the dialog says `Connecting…` and `Esc` cancels the
     /// export. `None` while the form is being filled.
@@ -736,12 +738,14 @@ impl ExportFormState {
             field: ExportField::Format,
             error: None,
             dialect: req.options.dialect,
+            documents: req.options.documents,
             connecting: Some(id),
         }
     }
 
     /// A dialog on the format field, exporting the loaded rows to
-    /// `~/{stem}.{extension}`.
+    /// `~/{stem}.{extension}`; `documents`: the rows are MongoDB documents
+    /// ([`ExportOptions::documents`]).
     pub fn new(
         format: Format,
         stem: &str,
@@ -749,6 +753,7 @@ impl ExportFormState {
         table: String,
         headers: bool,
         dialect: Dialect,
+        documents: bool,
     ) -> Self {
         ExportFormState {
             format,
@@ -761,6 +766,7 @@ impl ExportFormState {
             field: ExportField::Format,
             error: None,
             dialect,
+            documents,
             connecting: None,
         }
     }
@@ -861,6 +867,7 @@ impl ExportFormState {
                 headers: self.headers,
                 table: table.to_string(),
                 dialect: self.dialect,
+                documents: self.documents,
             },
             source: None,
         })
@@ -2828,6 +2835,7 @@ mod tests {
             "t".into(),
             true,
             Dialect::Sqlite,
+            false,
         ))
     }
 
@@ -2922,6 +2930,7 @@ mod tests {
                         headers: false,
                         table: "people".into(),
                         dialect: Dialect::Sqlite,
+                        documents: false,
                     }
                 );
             }
@@ -4020,6 +4029,7 @@ mod tests {
             "t".into(),
             true,
             Dialect::Generic,
+            false,
         );
         st.path = format!("/var/folders/{}/T/big.csv", "y".repeat(150));
         st.connecting = Some(1);

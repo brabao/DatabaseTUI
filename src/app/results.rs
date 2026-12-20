@@ -108,7 +108,9 @@ impl App {
         if self.shows_text() {
             return self.copy_result_text();
         }
-        let dialect = insert_dialect(self.active_language());
+        let lang = self.active_language();
+        let dialect = insert_dialect(lang);
+        let documents = lang == Language::MongoShell;
         let cap = self.copy_cap();
         let copied = {
             let Some(tab) = self.tabs.active().results.active() else {
@@ -130,6 +132,7 @@ impl App {
                     headers: self.copy_headers,
                     table: guess_table(&tab.sql, dialect).unwrap_or_else(|| DEFAULT_TABLE.into()),
                     dialect,
+                    documents,
                 };
                 let n = rows.len();
                 format_range(
@@ -265,6 +268,7 @@ impl App {
             table,
             self.export_headers,
             dialect,
+            lang == Language::MongoShell,
         );
         self.modal = Some(Modal::Export(st));
     }
@@ -750,6 +754,7 @@ mod tests {
             headers: true,
             table: "t".into(),
             dialect: Dialect::Generic,
+            documents: false,
         };
         for f in Format::ALL {
             assert_eq!(

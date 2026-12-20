@@ -53,6 +53,8 @@ fn export(
         headers: true,
         table: "result".into(),
         dialect,
+        // The CLI writes documents as Extended JSON from Task 10 on.
+        documents: false,
     };
     let mut e = Exporter::new(&mut *out, format, opts, columns)?;
     e.write_rows(rows)?;

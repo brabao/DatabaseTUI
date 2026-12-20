@@ -653,6 +653,7 @@ mod tests {
                 headers: true,
                 table: "t".into(),
                 dialect: crate::sql::Dialect::Generic,
+                documents: false,
             },
             &columns,
             &rows,

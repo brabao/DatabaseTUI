@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `stack_limit_kb`).
 - A text view of the result (`t` in the Result panel, or its Text button): the rows as
   JSON, after what the statement printed; MongoDB documents in Extended JSON.
+- MongoDB results exported or copied as JSON or JSON Lines are written in
+  relaxed Extended JSON (`$oid`, `$date`, …), in the order of each document's keys.
 
 ### Changed
 

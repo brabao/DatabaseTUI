@@ -746,6 +746,7 @@ mod tests {
             headers: true,
             table: "people".into(),
             dialect: Dialect::Sqlite,
+            documents: false,
         }
     }
 

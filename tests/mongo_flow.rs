@@ -13,6 +13,7 @@ use databasetui::db::testing::{register_fake_docs, FakeDocs};
 use databasetui::i18n::{tr, trf, Msg};
 use databasetui::result_text::TextView;
 use databasetui::ui::button_bar::ButtonId;
+use databasetui::ui::modal::Modal;
 
 use common::app::{TestApp, TIMEOUT};
 use common::screen::{english_run, rerun_in_english, without_timing};
@@ -412,4 +413,46 @@ fn no_agent_session_on_a_mongo_tab() {
     assert!(t.app.ai_question_id().is_none());
     assert!(t.app.ai_session_id().is_none());
     assert!(t.app.ai_transaction().is_none());
+}
+
+/// Copying a range of a MongoDB result as JSON Lines writes each document in
+/// relaxed Extended JSON, not the grid's text.
+#[test]
+fn mongo_copy_as_json_lines_is_extended_json() {
+    use databasetui::clipboard::osc52_sequence;
+    let a = ObjectId::parse_str("65a1b2c3d4e5f60718293a4b").unwrap();
+    let b = ObjectId::parse_str("65a1b2c3d4e5f60718293a4c").unwrap();
+    let mut t = app_on(
+        "mongo-copy-json",
+        vec![doc! {"_id": a, "n": 1}, doc! {"_id": b, "n": 2}],
+    );
+    run(&mut t, "db.c.find()");
+    t.key(KeyCode::Down, KeyModifiers::ALT); // the grid
+    t.key(KeyCode::Down, KeyModifiers::SHIFT); // two rows
+    t.key(KeyCode::Right, KeyModifiers::SHIFT); // both columns (Shift extends, app/nav.rs)
+    t.key(KeyCode::Char('Y'), KeyModifiers::SHIFT);
+    assert!(matches!(t.app.modal(), Some(Modal::CopyAs(_))));
+    // TSV -> JSON -> JSON Lines (the order of `Format::ALL`).
+    t.plain(KeyCode::Right);
+    t.plain(KeyCode::Right);
+    t.plain(KeyCode::Enter);
+    let out = t.app.take_terminal_output();
+    let want = "{\"_id\":{\"$oid\":\"65a1b2c3d4e5f60718293a4b\"},\"n\":1}\n\
+                {\"_id\":{\"$oid\":\"65a1b2c3d4e5f60718293a4c\"},\"n\":2}\n";
+    assert!(out.contains(&osc52_sequence(want).unwrap()), "{out:?}");
+}
+
+/// The export dialog of a MongoDB result exports its rows as documents
+/// (Extended JSON in JSON and JSON Lines).
+#[test]
+fn mongo_export_dialog_exports_documents() {
+    let mut t = app_on("mongo-export-json", vec![doc! {"_id": 1}]);
+    run(&mut t, "db.c.find()");
+    t.key(KeyCode::Down, KeyModifiers::ALT); // the grid
+    t.plain(KeyCode::Char('e'));
+    let Some(Modal::Export(st)) = t.app.modal() else {
+        panic!("{:?}", t.app.modal());
+    };
+    assert!(st.documents);
+    assert!(st.validate().unwrap().options.documents);
 }

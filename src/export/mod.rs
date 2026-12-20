@@ -9,6 +9,7 @@ pub mod job;
 
 use std::io::{self, Write};
 
+use crate::db::mongo::convert::document_json;
 use crate::db::types::{Column, Value};
 use crate::i18n::{tr, Msg};
 use crate::result::{flat_char, text_width};
@@ -87,6 +88,10 @@ pub struct ExportOptions {
     pub table: String,
     /// Dialect used to quote identifiers and encode bytes in SQL.
     pub dialect: Dialect,
+    /// Rows are MongoDB documents: JSON and JSON Lines write each one in
+    /// relaxed Extended JSON ([`document_json`]) instead of the grid's
+    /// text. The other formats ignore it.
+    pub documents: bool,
 }
 
 /// A cell of the buffered aligned-text output.
@@ -214,9 +219,9 @@ impl<W: Write> Exporter<W> {
                 }
                 Format::Json => {
                     let sep = if self.rows == 0 { "[\n  " } else { ",\n  " };
-                    write!(self.w, "{sep}{}", json_object(&self.keys, row))?;
+                    write!(self.w, "{sep}{}", self.json_row(row))?;
                 }
-                Format::JsonLines => writeln!(self.w, "{}", json_object(&self.keys, row))?,
+                Format::JsonLines => writeln!(self.w, "{}", self.json_row(row))?,
                 Format::Markdown => {
                     let cells: Vec<String> = row.iter().map(|v| md_field(&v.full_text())).collect();
                     writeln!(self.w, "| {} |", cells.join(" | "))?;
@@ -247,6 +252,17 @@ impl<W: Write> Exporter<W> {
             self.rows += 1;
         }
         Ok(())
+    }
+
+    /// `row` as one compact JSON object: a document in Extended JSON with
+    /// `documents`, else the grid's values under the unique keys.
+    fn json_row(&self, row: &[Value]) -> String {
+        if self.opts.documents {
+            // Document fields are unique: the raw names are the keys.
+            document_json(&self.names, row)
+        } else {
+            json_object(&self.keys, row)
+        }
     }
 
     /// Number of rows written (or buffered) so far.
@@ -826,6 +842,7 @@ mod tests {
             headers: true,
             table: "people".into(),
             dialect: Dialect::Sqlite,
+            documents: false,
         }
     }
 
@@ -1008,6 +1025,79 @@ mod tests {
     }
 
     #[test]
+    fn json_export_of_documents_is_extended_json() {
+        let columns = cols(&["_id", "at", "n", "far", "d", "u", "big", "nan", "gone"]);
+        let row = vec![
+            Value::Other("ObjectId(\"65a1b2c3d4e5f60718293a4b\")".into()),
+            Value::Timestamp("2026-12-12T10:00:00.000Z".into()),
+            Value::Int(1),
+            Value::Other(r#"{"$date":{"$numberLong":"253402300800000"}}"#.into()),
+            Value::Decimal("1.10".into()),
+            Value::Uuid("6f1c1e2a-1b2c-4d3e-8f40-5a6b7c8d9e0f".into()),
+            Value::Int(9_007_199_254_740_993),
+            Value::Float(f64::NAN),
+            Value::Missing,
+        ];
+        let opts = ExportOptions {
+            headers: true,
+            table: "t".into(),
+            dialect: Dialect::Generic,
+            documents: true,
+        };
+        let out = to_string(
+            Format::JsonLines,
+            &opts,
+            &columns,
+            std::slice::from_ref(&row),
+        );
+        assert_eq!(
+            out.trim_end(),
+            concat!(
+                r#"{"_id":{"$oid":"65a1b2c3d4e5f60718293a4b"},"at":{"$date":"2026-12-12T10:00:00.000Z"},"#,
+                r#""n":1,"far":{"$date":{"$numberLong":"253402300800000"}},"d":{"$numberDecimal":"1.10"},"#,
+                r#""u":{"$uuid":"6f1c1e2a-1b2c-4d3e-8f40-5a6b7c8d9e0f"},"big":9007199254740993,"#,
+                r#""nan":{"$numberDouble":"NaN"}}"#
+            )
+        );
+        // Without `documents` the grid's text stays.
+        let plain = ExportOptions {
+            documents: false,
+            ..opts
+        };
+        let out = to_string(
+            Format::JsonLines,
+            &plain,
+            &columns[..1],
+            &[row[..1].to_vec()],
+        );
+        assert!(
+            out.contains(r#""ObjectId(\"65a1b2c3d4e5f60718293a4b\")""#),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn json_documents_take_in_late_columns() {
+        let opts = ExportOptions {
+            documents: true,
+            ..opts()
+        };
+        let mut ex = Exporter::new(Vec::new(), Format::Json, opts, &cols(&["_id"])).unwrap();
+        ex.write_rows(&[vec![Value::Other(
+            "ObjectId(\"65a1b2c3d4e5f60718293a4b\")".into(),
+        )]])
+        .unwrap();
+        assert_eq!(ex.add_columns(&cols(&["n"])), 0);
+        ex.write_rows(&[vec![Value::Missing, Value::Int(2)]])
+            .unwrap();
+        let out = String::from_utf8(ex.finish().unwrap()).unwrap();
+        assert_eq!(
+            out,
+            "[\n  {\"_id\":{\"$oid\":\"65a1b2c3d4e5f60718293a4b\"}},\n  {\"n\":2}\n]\n"
+        );
+    }
+
+    #[test]
     fn csv_and_text_without_headers() {
         let (c, r) = fixture();
         let o = ExportOptions {
@@ -1078,6 +1168,7 @@ mod tests {
             headers: true,
             table: "public.Orders".into(),
             dialect: Dialect::Sqlite,
+            documents: false,
         };
         assert_eq!(
             to_string(Format::SqlInsert, &o, &c, &r),

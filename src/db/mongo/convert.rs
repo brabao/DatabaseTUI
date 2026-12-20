@@ -1,4 +1,5 @@
-//! BSON to grid values and columns, and the relaxed Extended JSON writer.
+//! BSON to grid values and columns, the relaxed Extended JSON writer, and grid rows of
+//! documents back to Extended JSON ([`document_json`]).
 //!
 //! The writer is the single implementation of Extended JSON output in the app. It keeps the
 //! key order of documents (`Bson::into_relaxed_extjson` goes through `serde_json::Map`, which
@@ -8,10 +9,12 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
+use bson::oid::ObjectId;
 use bson::spec::BinarySubtype;
-use bson::{Binary, Bson, Document};
+use bson::{Binary, Bson, DateTime, Decimal128, Document};
 
 use crate::db::types::{Column, Value};
+use crate::export::{json_or_string, json_string};
 
 /// Maximum nesting depth converted or written, as in the MongoDB server.
 pub const MAX_DEPTH: usize = 100;
@@ -218,6 +221,72 @@ fn write_value(out: &mut String, b: &Bson, depth: usize) {
         // One-key leaves: the `bson` crate has the exact relaxed form.
         leaf => out.push_str(&leaf.clone().into_relaxed_extjson().to_string()),
     }
+}
+
+/// A row as relaxed Extended JSON, keys `names` in column order, `Missing` left out
+/// (plan decision 22): `Other("ObjectId(\"…\")")` becomes `{"$oid": …}`,
+/// `Timestamp` `{"$date": …}`, `Uuid` `{"$uuid": …}`, `Bytes` `$binary`
+/// subtype 00 and `Decimal` `$numberDecimal`; `Json` and any other `Other`
+/// text are embedded when they parse as JSON, and are strings otherwise.
+/// Compact; the text view indents it with `export::pretty_json`, which keeps
+/// the key order, and the JSON exports of documents (`ExportOptions::documents`)
+/// write it as it is.
+pub fn document_json(names: &[String], row: &[Value]) -> String {
+    let mut out = String::from("{");
+    let mut first = true;
+    for (name, v) in names.iter().zip(row) {
+        if matches!(v, Value::Missing) {
+            continue;
+        }
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        out.push_str(&json_string(name));
+        out.push(':');
+        out.push_str(&value_json(v));
+    }
+    out.push('}');
+    out
+}
+
+/// One grid value of a document as relaxed Extended JSON: the BSON it came
+/// from is rebuilt and written by the app's one Extended JSON writer
+/// ([`relaxed_json`]); text that already is Extended JSON is embedded.
+fn value_json(v: &Value) -> String {
+    let bson = match v {
+        Value::Missing | Value::Null => Bson::Null,
+        Value::Bool(b) => Bson::Boolean(*b),
+        Value::Int(i) => Bson::Int64(*i),
+        Value::Float(f) => Bson::Double(*f),
+        Value::Decimal(s) => match s.parse::<Decimal128>() {
+            Ok(d) => Bson::Decimal128(d),
+            Err(_) => return json_string(s),
+        },
+        Value::Bytes(b) => Bson::Binary(Binary {
+            subtype: BinarySubtype::Generic,
+            bytes: b.clone(),
+        }),
+        Value::Timestamp(s) => match s.parse::<jiff::Timestamp>() {
+            Ok(ts) => Bson::DateTime(DateTime::from_millis(ts.as_millisecond())),
+            Err(_) => return json_string(s),
+        },
+        // The grid shows the plain UUID; as text it is the shell's `$uuid`.
+        Value::Uuid(s) => return format!("{{\"$uuid\":{}}}", json_string(s)),
+        Value::Other(s) => match object_id(s) {
+            Some(oid) => Bson::ObjectId(oid),
+            None => return json_or_string(s),
+        },
+        Value::Json(s) => return json_or_string(s),
+        Value::Text(s) | Value::Date(s) | Value::Time(s) => return json_string(s),
+    };
+    relaxed_json(&bson)
+}
+
+/// The id in `ObjectId("…")`, the grid's text of an object id.
+fn object_id(s: &str) -> Option<ObjectId> {
+    let hex = s.strip_prefix("ObjectId(\"")?.strip_suffix("\")")?;
+    ObjectId::parse_str(hex).ok()
 }
 
 /// The columns of a document result and how to turn documents into rows.
@@ -594,5 +663,54 @@ mod tests {
             rows,
             vec![vec![Value::Int(1)], vec![Value::Null], vec![Value::Int(2)]]
         );
+    }
+
+    #[test]
+    fn documents_come_back_as_extended_json() {
+        let keys = ["_id", "n", "at", "u", "sub", "gone"].map(String::from);
+        let row = [
+            Value::Other("ObjectId(\"65f0a1b2c3d4e5f6a7b8c9d0\")".into()),
+            Value::Int(1),
+            Value::Timestamp("2026-12-12T10:00:00.000Z".into()),
+            Value::Uuid("12121212-1212-1212-1212-121212121212".into()),
+            Value::Json("{\"a\":[1,2]}".into()),
+            Value::Missing,
+        ];
+        assert_eq!(
+            document_json(&keys, &row),
+            concat!(
+                r#"{"_id":{"$oid":"65f0a1b2c3d4e5f6a7b8c9d0"},"n":1,"at":{"$date":"2026-12-12T10:00:00.000Z"},"#,
+                r#""u":{"$uuid":"12121212-1212-1212-1212-121212121212"},"sub":{"a":[1,2]}}"#,
+            )
+        );
+        let other = ["d", "b", "x"].map(String::from);
+        let row = [
+            Value::Decimal("10.50".into()),
+            Value::Bytes(vec![1, 2]),
+            Value::Other("not json".into()),
+        ];
+        assert_eq!(
+            document_json(&other, &row),
+            r#"{"d":{"$numberDecimal":"10.50"},"b":{"$binary":{"base64":"AQI=","subType":"00"}},"x":"not json"}"#
+        );
+    }
+
+    #[test]
+    fn grid_values_of_every_bson_type_read_back() {
+        // What the grid holds for a document, written back as text, is the
+        // document's own relaxed Extended JSON.
+        let d = doc! {
+            "_id": ObjectId::parse_str("65f0a1b2c3d4e5f6a7b8c9d0").unwrap(),
+            "f": 2.5, "inf": f64::INFINITY, "s": "q\"", "t": true, "z": null,
+            "ts": Timestamp { time: 1, increment: 2 },
+            "re": Regex { pattern: "a".try_into().unwrap(), options: "i".try_into().unwrap() },
+            "far": DateTime::from_millis(253_402_300_800_000),
+            "old": DateTime::from_millis(-1),
+            "sub": {"b": 1, "a": [DateTime::from_millis(0)]},
+        };
+        let keys: Vec<String> = d.keys().cloned().collect();
+        let row: Vec<Value> = d.values().map(to_value).collect();
+        let expected = relaxed_json(&Bson::Document(d));
+        assert_eq!(document_json(&keys, &row), expected);
     }
 }

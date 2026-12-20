@@ -10,14 +10,10 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use bson::oid::ObjectId;
-use bson::spec::BinarySubtype;
-use bson::{Binary, Bson, DateTime, Decimal128};
-
 use crate::app::nav::{half, Nav, NavInput};
-use crate::db::mongo::convert::relaxed_json;
-use crate::db::types::{Column, Value};
-use crate::export::{json_object, json_or_string, json_string, pretty_json, unique_keys};
+use crate::db::mongo::convert::document_json;
+use crate::db::types::Value;
+use crate::export::{json_object, pretty_json, unique_keys};
 use crate::i18n::{tr, Msg};
 use crate::result::{GridOutcome, ResultSet};
 
@@ -33,94 +29,27 @@ pub enum TextFlavor {
     Rows,
 }
 
-/// A row as relaxed Extended JSON, keys in column order, `Missing` left out
-/// (plan decision 22): `Other("ObjectId(\"…\")")` becomes `{"$oid": …}`,
-/// `Timestamp` `{"$date": …}`, `Uuid` `{"$uuid": …}`, `Bytes` `$binary`
-/// subtype 00 and `Decimal` `$numberDecimal`; `Json` and any other `Other`
-/// text are embedded when they parse as JSON, and are strings otherwise.
-/// Compact; the view indents it with `export::pretty_json`, which keeps the
-/// key order.
-pub fn document_json(columns: &[Column], row: &[Value]) -> String {
-    let mut out = String::from("{");
-    let mut first = true;
-    for (c, v) in columns.iter().zip(row) {
-        if matches!(v, Value::Missing) {
-            continue;
-        }
-        if !first {
-            out.push(',');
-        }
-        first = false;
-        out.push_str(&json_string(&c.name));
-        out.push(':');
-        out.push_str(&value_json(v));
-    }
-    out.push('}');
-    out
-}
-
-/// One grid value of a document as relaxed Extended JSON: the BSON it came
-/// from is rebuilt and written by the app's one Extended JSON writer
-/// ([`relaxed_json`]); text that already is Extended JSON is embedded.
-fn value_json(v: &Value) -> String {
-    let bson = match v {
-        Value::Missing | Value::Null => Bson::Null,
-        Value::Bool(b) => Bson::Boolean(*b),
-        Value::Int(i) => Bson::Int64(*i),
-        Value::Float(f) => Bson::Double(*f),
-        Value::Decimal(s) => match s.parse::<Decimal128>() {
-            Ok(d) => Bson::Decimal128(d),
-            Err(_) => return json_string(s),
-        },
-        Value::Bytes(b) => Bson::Binary(Binary {
-            subtype: BinarySubtype::Generic,
-            bytes: b.clone(),
-        }),
-        Value::Timestamp(s) => match s.parse::<jiff::Timestamp>() {
-            Ok(ts) => Bson::DateTime(DateTime::from_millis(ts.as_millisecond())),
-            Err(_) => return json_string(s),
-        },
-        // The grid shows the plain UUID; as text it is the shell's `$uuid`.
-        Value::Uuid(s) => return format!("{{\"$uuid\":{}}}", json_string(s)),
-        Value::Other(s) => match object_id(s) {
-            Some(oid) => Bson::ObjectId(oid),
-            None => return json_or_string(s),
-        },
-        Value::Json(s) => return json_or_string(s),
-        Value::Text(s) | Value::Date(s) | Value::Time(s) => return json_string(s),
-    };
-    relaxed_json(&bson)
-}
-
-/// The id in `ObjectId("…")`, the grid's text of an object id.
-fn object_id(s: &str) -> Option<ObjectId> {
-    let hex = s.strip_prefix("ObjectId(\"")?.strip_suffix("\")")?;
-    ObjectId::parse_str(hex).ok()
-}
-
 /// Writes rows of one result as compact JSON objects.
-enum RowWriter<'a> {
-    /// Relaxed Extended JSON ([`document_json`]).
-    Documents(&'a [Column]),
+enum RowWriter {
+    /// Relaxed Extended JSON ([`document_json`]), with the column names.
+    Documents(Vec<String>),
     /// The JSON export's objects, with its keys.
     Rows(Vec<String>),
 }
 
-impl RowWriter<'_> {
-    fn new(flavor: TextFlavor, rs: &ResultSet) -> RowWriter<'_> {
+impl RowWriter {
+    fn new(flavor: TextFlavor, rs: &ResultSet) -> RowWriter {
+        let names: Vec<String> = rs.columns().iter().map(|c| c.name.clone()).collect();
         match flavor {
-            TextFlavor::Documents => RowWriter::Documents(rs.columns()),
-            TextFlavor::Rows => {
-                let names: Vec<String> = rs.columns().iter().map(|c| c.name.clone()).collect();
-                RowWriter::Rows(unique_keys(&names))
-            }
+            TextFlavor::Documents => RowWriter::Documents(names),
+            TextFlavor::Rows => RowWriter::Rows(unique_keys(&names)),
         }
     }
 
     /// `row`, indented with 2 spaces.
     fn pretty(&self, row: &[Value]) -> String {
         let compact = match self {
-            RowWriter::Documents(columns) => document_json(columns, row),
+            RowWriter::Documents(names) => document_json(names, row),
             RowWriter::Rows(keys) => json_object(keys, row),
         };
         pretty_json(&compact)
@@ -338,70 +267,13 @@ impl TextView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::types::Column;
 
     fn col(n: &str) -> Column {
         Column {
             name: n.into(),
             type_name: String::new(),
         }
-    }
-
-    #[test]
-    fn documents_come_back_as_extended_json() {
-        let cols = [
-            col("_id"),
-            col("n"),
-            col("at"),
-            col("u"),
-            col("sub"),
-            col("gone"),
-        ];
-        let row = [
-            Value::Other("ObjectId(\"65f0a1b2c3d4e5f6a7b8c9d0\")".into()),
-            Value::Int(1),
-            Value::Timestamp("2026-12-12T10:00:00.000Z".into()),
-            Value::Uuid("12121212-1212-1212-1212-121212121212".into()),
-            Value::Json("{\"a\":[1,2]}".into()),
-            Value::Missing,
-        ];
-        assert_eq!(
-            document_json(&cols, &row),
-            concat!(
-                r#"{"_id":{"$oid":"65f0a1b2c3d4e5f6a7b8c9d0"},"n":1,"at":{"$date":"2026-12-12T10:00:00.000Z"},"#,
-                r#""u":{"$uuid":"12121212-1212-1212-1212-121212121212"},"sub":{"a":[1,2]}}"#,
-            )
-        );
-        let other = [col("d"), col("b"), col("x")];
-        let row = [
-            Value::Decimal("10.50".into()),
-            Value::Bytes(vec![1, 2]),
-            Value::Other("not json".into()),
-        ];
-        assert_eq!(
-            document_json(&other, &row),
-            r#"{"d":{"$numberDecimal":"10.50"},"b":{"$binary":{"base64":"AQI=","subType":"00"}},"x":"not json"}"#
-        );
-    }
-
-    #[test]
-    fn grid_values_of_every_bson_type_read_back() {
-        use crate::db::mongo::convert::to_value;
-        use bson::{doc, Regex, Timestamp};
-        // What the grid holds for a document, written back as text, is the
-        // document's own relaxed Extended JSON.
-        let d = doc! {
-            "_id": ObjectId::parse_str("65f0a1b2c3d4e5f6a7b8c9d0").unwrap(),
-            "f": 2.5, "inf": f64::INFINITY, "s": "q\"", "t": true, "z": null,
-            "ts": Timestamp { time: 1, increment: 2 },
-            "re": Regex { pattern: "a".try_into().unwrap(), options: "i".try_into().unwrap() },
-            "far": DateTime::from_millis(253_402_300_800_000),
-            "old": DateTime::from_millis(-1),
-            "sub": {"b": 1, "a": [DateTime::from_millis(0)]},
-        };
-        let cols: Vec<Column> = d.keys().map(|k| col(k)).collect();
-        let row: Vec<Value> = d.values().map(to_value).collect();
-        let expected = relaxed_json(&Bson::Document(d));
-        assert_eq!(document_json(&cols, &row), expected);
     }
 
     #[test]
