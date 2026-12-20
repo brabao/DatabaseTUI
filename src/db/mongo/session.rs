@@ -41,7 +41,8 @@
 //! open for as long (plan decision 18). The next statement starts a fresh engine, with a
 //! fresh interrupter (an engine's interrupter is spent once the engine is dropped) and the
 //! database the session is on, and says first that the variables of earlier statements are
-//! gone.
+//! gone. [`Session::reset_context`] drops the engine the same way, back on the connection's
+//! database and without that notice (the CLI and the MCP server want a fresh context).
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -457,6 +458,14 @@ impl Session for MongoSession {
         Some(&self.database)
     }
 
+    fn reset_context(&mut self) {
+        // The next statement starts a fresh engine on the home database, and says nothing:
+        // the caller asked for the fresh context.
+        self.lose_engine();
+        self.context_lost = false;
+        self.database = self.home.clone();
+    }
+
     async fn list_databases(&mut self) -> Result<Vec<String>, DbError> {
         Ok(self
             .list_schemas()
@@ -787,11 +796,9 @@ mod tests {
     use bson::doc;
 
     use super::*;
-    use crate::config::connections::{
-        ConnectionConfig, ConnectionParams, PasswordMode, TlsMode, TxDefault,
-    };
+    use crate::config::connections::{ConnectionConfig, ConnectionParams};
     use crate::config::settings::MongoSettings;
-    use crate::db::testing::{fake_docs_backend, register_fake_docs, FakeDocs};
+    use crate::db::testing::{fake_docs_backend, fake_mongo_config, register_fake_docs, FakeDocs};
     use crate::db::types::{DriverKind, Value};
     use crate::db::{open_session, ConnectContext};
     use crate::secrets::{MemorySecretStore, Secrets};
@@ -799,27 +806,7 @@ mod tests {
 
     /// A MongoDB connection to the fake document server at `host`, without a password.
     fn config(host: &str) -> ConnectionConfig {
-        ConnectionConfig {
-            id: host.into(),
-            name: "mongo".into(),
-            group: None,
-            kind: DriverKind::Mongodb,
-            production: false,
-            transactions: TxDefault::Default,
-            ai_notice_accepted: false,
-            params: ConnectionParams::Network {
-                host: host.into(),
-                port: 27017,
-                user: String::new(),
-                database: None,
-                password: PasswordMode::None,
-                tls: TlsMode::Prefer,
-                tls_ca: None,
-                ssh: None,
-                docker: None,
-                mongo: None,
-            },
-        }
+        fake_mongo_config(host)
     }
 
     /// Passwords in memory only, no SSH.
@@ -1536,6 +1523,41 @@ mod tests {
             matches!(opened, Err(DbError::Connect(_))),
             "{:?}",
             opened.err()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reset_context_forgets_variables_and_use() {
+        register_fake_docs(FakeDocs::new("fake://sess-reset"));
+        let mut s = open("fake://sess-reset", true).await;
+        assert!(run(&mut s, "var x = 1").await.1.is_ok());
+        assert!(run(&mut s, "use outro").await.1.is_ok());
+        assert_eq!(s.current_database(), Some("outro"));
+        s.reset_context();
+        assert_eq!(s.current_database(), Some(DEFAULT_DATABASE));
+        let (_, res) = run(&mut s, "x").await;
+        assert!(
+            matches!(&res, Err(DbError::Query { message, .. }) if message.contains("x is not defined")),
+            "{res:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reset_context_after_a_lost_engine_shows_no_notice() {
+        register_fake_docs(FakeDocs::new("fake://sess-reset-lost"));
+        let mut m = MongoSession::new(
+            fake_docs_backend("fake://sess-reset-lost").unwrap(),
+            &target("fake://sess-reset-lost"),
+            "8.0.4".into(),
+        );
+        m.lose_engine(); // private: reachable only on the concrete type
+        m.reset_context();
+        let mut s: Box<dyn Session> = Box::new(m);
+        let (msgs, res) = run(&mut s, "1").await;
+        assert!(res.is_ok(), "{res:?}");
+        assert!(
+            !msgs.iter().any(|m| matches!(m, SinkMsg::Log(_))),
+            "{msgs:?}"
         );
     }
 }

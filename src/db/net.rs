@@ -651,6 +651,9 @@ impl Session for Tunneled {
     fn current_database(&self) -> Option<&str> {
         self.inner.current_database()
     }
+    fn reset_context(&mut self) {
+        self.inner.reset_context()
+    }
     fn sync_after(&self) -> bool {
         self.inner.sync_after()
     }
@@ -874,6 +877,20 @@ mod tests {
         assert_eq!(connect_failed_through(auth.clone(), &lease), auth);
     }
 
+    /// A connect target for `config`, without a database or password, as the app makes one.
+    fn target(config: crate::config::connections::ConnectionConfig) -> ConnectTarget {
+        ConnectTarget {
+            config,
+            database: None,
+            password: None,
+            timeout: Duration::from_secs(5),
+            via: None,
+            read_only: false,
+            agent: false,
+            mongo: crate::config::settings::MongoSettings::default(),
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_session_through_a_dead_tunnel_says_so() {
         use crate::config::connections::{
@@ -890,36 +907,27 @@ mod tests {
                 FakeExec::Fail(DbError::ConnectionLost("eof".into())),
             ),
         );
-        let target = ConnectTarget {
-            config: ConnectionConfig {
-                id: "t".into(),
-                name: "t".into(),
-                group: None,
-                kind: DriverKind::Postgres,
-                production: false,
-                transactions: TxDefault::Default,
-                ai_notice_accepted: false,
-                params: ConnectionParams::Network {
-                    host: host.into(),
-                    port: 5432,
-                    user: "u".into(),
-                    database: None,
-                    password: PasswordMode::None,
-                    tls: TlsMode::Prefer,
-                    tls_ca: None,
-                    ssh: None,
-                    docker: None,
-                    mongo: None,
-                },
+        let target = target(ConnectionConfig {
+            id: "t".into(),
+            name: "t".into(),
+            group: None,
+            kind: DriverKind::Postgres,
+            production: false,
+            transactions: TxDefault::Default,
+            ai_notice_accepted: false,
+            params: ConnectionParams::Network {
+                host: host.into(),
+                port: 5432,
+                user: "u".into(),
+                database: None,
+                password: PasswordMode::None,
+                tls: TlsMode::Prefer,
+                tls_ca: None,
+                ssh: None,
+                docker: None,
+                mongo: None,
             },
-            database: None,
-            password: None,
-            timeout: Duration::from_secs(5),
-            via: None,
-            read_only: false,
-            agent: false,
-            mongo: crate::config::settings::MongoSettings::default(),
-        };
+        });
         let driver = fake_driver(&target.config).unwrap();
         let lease = crate::ssh::tunnel::paths_only_lease(std::path::Path::new("/nowhere"), 5432);
         let mut s = Tunneled::new(driver.connect(&target).await.unwrap(), lease.clone());
@@ -942,6 +950,27 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
         assert!(s.execute("select 1", tx).await.is_ok());
         assert!(s.has_database_level());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tunneled_forwards_reset_context() {
+        use crate::db::testing::{fake_driver, fake_mongo_config, register_fake_docs, FakeDocs};
+        let host = "fake://net-reset";
+        register_fake_docs(FakeDocs::new(host));
+        let target = target(fake_mongo_config(host));
+        let driver = fake_driver(&target.config).unwrap();
+        let lease = crate::ssh::tunnel::paths_only_lease(std::path::Path::new("/nowhere"), 27017);
+        let mut s = Tunneled::new(driver.connect(&target).await.unwrap(), lease);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        assert!(s.execute("use outro", tx).await.is_ok());
+        while rx.try_recv().is_ok() {}
+        assert_eq!(s.current_database(), Some("outro"));
+        // Without the forward, the trait's empty default leaves the session on `outro`.
+        s.reset_context();
+        assert_eq!(
+            s.current_database(),
+            Some(crate::db::mongo::DEFAULT_DATABASE)
+        );
     }
 
     #[test]

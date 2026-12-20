@@ -439,6 +439,9 @@ pub trait Session: Send {
     fn current_database(&self) -> Option<&str> {
         None
     }
+    /// Forgets what earlier statements left behind (variables, `use`), so the next statement
+    /// starts as on a new session. Only sessions with a script context (MongoDB) do anything.
+    fn reset_context(&mut self) {}
     /// Whether the last executed statement may have changed session state
     /// the session cannot track by itself; the caller then calls
     /// [`Session::sync_state`].

@@ -89,7 +89,9 @@ use super::types::{
 };
 use super::worker::MetadataRequest;
 use super::{CancelHandle, ConnectTarget, DbError, Driver, Release, Session};
-use crate::config::connections::{ConnectionConfig, ConnectionParams};
+use crate::config::connections::{
+    ConnectionConfig, ConnectionParams, PasswordMode, TlsMode, TxDefault,
+};
 use crate::plan::{PlanFormat, PlanNote, RawPlan};
 use crate::ssh::{PromptRequest, SshError};
 
@@ -1346,6 +1348,32 @@ pub fn register_fake_docs(docs: FakeDocs) -> FakeDocsServer {
 pub fn fake_docs_backend(host: &str) -> Option<Arc<dyn MongoBackend>> {
     let state = lock(docs_registry()).get(host)?.clone();
     Some(Arc::new(FakeDocsBackend(state)))
+}
+
+/// A MongoDB connection to the fake document server at `host`, without a password or a
+/// database (its home database is the default one).
+pub fn fake_mongo_config(host: &str) -> ConnectionConfig {
+    ConnectionConfig {
+        id: host.into(),
+        name: "mongo".into(),
+        group: None,
+        kind: DriverKind::Mongodb,
+        production: false,
+        transactions: TxDefault::Default,
+        ai_notice_accepted: false,
+        params: ConnectionParams::Network {
+            host: host.into(),
+            port: 27017,
+            user: String::new(),
+            database: None,
+            password: PasswordMode::None,
+            tls: TlsMode::Prefer,
+            tls_ca: None,
+            ssh: None,
+            docker: None,
+            mongo: None,
+        },
+    }
 }
 
 fn fake_query(message: &str) -> DbError {
